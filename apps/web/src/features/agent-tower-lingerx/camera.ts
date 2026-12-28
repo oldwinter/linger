@@ -99,11 +99,12 @@ export class Camera {
   private center = new T.Vector3();
   private panOffset = new T.Vector3();
   private desiredPan = new T.Vector3();
-  private panBounds = new T.Vector3(24, 18, 24);
+  private towerHalfExtents = new T.Vector3(8, 8, 5);
   private scratchRight = new T.Vector3();
   private scratchUp = new T.Vector3();
   private scratchFrameCenter = new T.Vector3();
   private scratchTargetCenter = new T.Vector3();
+  private baseSize = 0;
   private size = 0;
   private lastAspect = 1;
   private yaw = 0.19;
@@ -143,15 +144,67 @@ export class Camera {
     return this.panOffset;
   }
 
+  /**
+   * Compute orthonormal camera screen-right and screen-up basis vectors from
+   * the target (desired) yaw & pitch so burst input calculations stay exact
+   * before the next render frame.
+   */
+  private computeTargetAxes(right: T.Vector3, up: T.Vector3) {
+    const yaw = this.detail?.yaw ?? this.desiredYaw;
+    const pitch = this.detail?.pitch ?? this.desiredPitch;
+    const cosY = Math.cos(yaw),
+      sinY = Math.sin(yaw);
+    const cosP = Math.cos(pitch),
+      sinP = Math.sin(pitch);
+    right.set(cosY, 0, -sinY).normalize();
+    up.set(-sinY * sinP, cosP, -cosY * sinP).normalize();
+  }
+
+  /**
+   * Constrain pan offset inside the projected tower envelope so the building
+   * stays comfortably reachable in the camera frustum at every zoom level
+   * (including zoom 4.5 in both orthographic and perspective modes).
+   */
   private clampPan() {
-    const bx = this.detail ? 2.2 : this.panBounds.x;
-    const by = this.detail ? 1.6 : this.panBounds.y;
-    const bz = this.detail ? 2.2 : this.panBounds.z;
-    this.desiredPan.set(
-      T.MathUtils.clamp(this.desiredPan.x, -bx, bx),
-      T.MathUtils.clamp(this.desiredPan.y, -by, by),
-      T.MathUtils.clamp(this.desiredPan.z, -bz, bz),
+    this.computeTargetAxes(this.scratchRight, this.scratchUp);
+    const right = this.scratchRight;
+    const up = this.scratchUp;
+    const ext = this.towerHalfExtents;
+
+    const projHalfX =
+      Math.abs(right.x) * ext.x +
+      Math.abs(right.y) * ext.y +
+      Math.abs(right.z) * ext.z;
+    const projHalfY =
+      Math.abs(up.x) * ext.x + Math.abs(up.y) * ext.y + Math.abs(up.z) * ext.z;
+
+    const activeZoom = this.detail?.zoom ?? this.zoom;
+    const targetH =
+      this.baseSize > 0
+        ? this.baseSize / Math.max(OVERVIEW_ZOOM_MIN, activeZoom)
+        : this.size || 16;
+    const targetW = targetH * Math.max(0.2, this.lastAspect);
+
+    // Keep the camera target center within the tower footprint (leaving at
+    // least half of the viewport overlapping the building at high zoom, and
+    // tightening smoothly when zoomed out).
+    const maxRight = this.detail
+      ? 1.35
+      : Math.max(0.5, Math.min(projHalfX, projHalfX + targetW * 0.15));
+    const maxUp = this.detail
+      ? 0.9
+      : Math.max(0.5, Math.min(projHalfY, projHalfY + targetH * 0.15));
+
+    const curRight = T.MathUtils.clamp(
+      this.desiredPan.dot(right),
+      -maxRight,
+      maxRight,
     );
+    const curUp = T.MathUtils.clamp(this.desiredPan.dot(up), -maxUp, maxUp);
+    this.desiredPan
+      .copy(right)
+      .multiplyScalar(curRight)
+      .addScaledVector(up, curUp);
   }
 
   reset(focus: Focus) {
@@ -195,6 +248,7 @@ export class Camera {
         0.09,
         0.44,
       );
+      this.clampPan();
       return;
     }
     this.desiredYaw = T.MathUtils.clamp(
@@ -207,16 +261,20 @@ export class Camera {
       0.07,
       1.1,
     );
+    this.clampPan();
   }
 
   pan(dx: number, dy: number, viewportHeight: number) {
     this.interrupt();
     this.isSettled = false;
     const height = Math.max(1, viewportHeight);
-    const scale = (this.size || 16) / height;
-    const cam = this.current;
-    this.scratchRight.setFromMatrixColumn(cam.matrixWorld, 0).normalize();
-    this.scratchUp.setFromMatrixColumn(cam.matrixWorld, 1).normalize();
+    const activeZoom = this.detail?.zoom ?? this.zoom;
+    const targetSize =
+      this.baseSize > 0
+        ? this.baseSize / Math.max(OVERVIEW_ZOOM_MIN, activeZoom)
+        : this.size || 16;
+    const scale = targetSize / height;
+    this.computeTargetAxes(this.scratchRight, this.scratchUp);
     this.desiredPan
       .addScaledVector(this.scratchRight, -dx * scale)
       .addScaledVector(this.scratchUp, dy * scale);
@@ -244,20 +302,23 @@ export class Camera {
 
     if (
       nextZoom !== oldZoom &&
-      this.size > 0 &&
+      (this.baseSize > 0 || this.size > 0) &&
       (Math.abs(ndcX) > 1e-4 || Math.abs(ndcY) > 1e-4)
     ) {
-      const ratio = oldZoom / nextZoom;
-      const halfH = this.size * 0.5;
-      const halfW = halfH * this.lastAspect;
-      const cam = this.current;
-      this.scratchRight.setFromMatrixColumn(cam.matrixWorld, 0).normalize();
-      this.scratchUp.setFromMatrixColumn(cam.matrixWorld, 1).normalize();
+      // Compute anchor compensation from accumulated target frustum extents
+      // (baseSize / zoom) rather than stale damped `this.size`, so rapid wheel
+      // bursts telescope cleanly without cursor drift.
+      const base = this.baseSize > 0 ? this.baseSize : this.size * oldZoom;
+      const halfHBefore = (base / oldZoom) * 0.5;
+      const halfHAfter = (base / nextZoom) * 0.5;
+      const deltaH = halfHBefore - halfHAfter;
+      const deltaW = deltaH * this.lastAspect;
+      this.computeTargetAxes(this.scratchRight, this.scratchUp);
       this.desiredPan
-        .addScaledVector(this.scratchRight, ndcX * halfW * (1 - ratio))
-        .addScaledVector(this.scratchUp, ndcY * halfH * (1 - ratio));
-      this.clampPan();
+        .addScaledVector(this.scratchRight, ndcX * deltaW)
+        .addScaledVector(this.scratchUp, ndcY * deltaH);
     }
+    this.clampPan();
   }
 
   update(
@@ -268,11 +329,19 @@ export class Camera {
     detail?: Detail,
   ) {
     this.lastAspect = aspect;
-    this.panBounds.set(
-      plan.width * 0.75 + 8,
-      elevation(plan.roof) * 0.75 + 6,
-      plan.depth * 0.75 + 8,
-    );
+    const focusSuite = this.focus.room
+      ? plan.suites.find((s) => s.id === this.focus.room)
+      : undefined;
+    const halfW = focusSuite
+      ? focusSuite.width * 0.5 + 0.8
+      : plan.width * 0.5 + 1.2;
+    const halfH =
+      this.focus.floor === null
+        ? Math.max(3, (elevation(plan.roof) + 3.2) * 0.5)
+        : 2.4;
+    const halfD = plan.depth * 0.5 + 0.8;
+    this.towerHalfExtents.set(halfW, halfH, halfD);
+
     const k = !this.size || reduce ? 1 : 1 - Math.exp(-dt * 7);
     if (this.detail?.kind !== detail?.kind) {
       const desk = detail?.kind === "desk";
@@ -292,7 +361,6 @@ export class Camera {
     const targetPitch = this.detail?.pitch ?? this.desiredPitch;
     this.yaw += (targetYaw - this.yaw) * k;
     this.pitch += (targetPitch - this.pitch) * k;
-    this.panOffset.lerp(this.desiredPan, k);
     const { center, size, fov } = detail
       ? detailFraming(detail, aspect, this.perspective)
       : framing(
@@ -304,6 +372,9 @@ export class Camera {
           this.perspective,
           this.scratchFrameCenter,
         );
+    this.baseSize = size;
+    this.clampPan();
+    this.panOffset.lerp(this.desiredPan, k);
     const targetSize = size / (this.detail?.zoom ?? this.zoom);
     this.size += (targetSize - this.size) * k;
     this.scratchTargetCenter.copy(center).add(this.panOffset);

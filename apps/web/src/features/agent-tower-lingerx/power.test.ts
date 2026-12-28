@@ -68,6 +68,26 @@ describe("Studio scheduling", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("wakes an idle 12fps loop on the next animation frame without resetting to 60fps live", () => {
+    vi.useFakeTimers();
+    const paint = vi.fn();
+    const loop = new PowerLoop(paint);
+    loop.show(true);
+    vi.advanceTimersByTime(4100);
+    loop.setBusy(false);
+    expect(loop.state()).toBe("idle");
+    expect(loop.cadence()).toBe(12);
+
+    paint.mockClear();
+    loop.wake();
+    // Renders within one 60Hz frame (< 20ms) instead of waiting for the 84ms idle tick.
+    vi.advanceTimersByTime(20);
+    expect(paint).toHaveBeenCalledTimes(1);
+    expect(loop.state()).toBe("idle");
+
+    loop.show(false);
+  });
+
   it("ignores form fields and modifier shortcuts for resetKey and nextApprovalKey", () => {
     for (const options of [
       { shiftKey: true },

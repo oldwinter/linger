@@ -1,5 +1,5 @@
 import * as T from "three";
-import { plane, texture } from "./geometry";
+import { markSharedTexture, plane, texture } from "./geometry";
 export const channels = [
   "build",
   "graph",
@@ -18,7 +18,7 @@ export const channels = [
 const DRAW_HZ = 2.5;
 
 export class Screens {
-  readonly atlas = texture(1024, 432, () => {});
+  readonly atlas = markSharedTexture(texture(1024, 432, () => {}));
   private last = -1;
   private targets = new Map<T.Mesh, number>();
   uploads = 0;

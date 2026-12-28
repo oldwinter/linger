@@ -1152,7 +1152,8 @@ function RoomShellContent({
       const studio = "/t/" + encodeURIComponent(tenantId) + "/studio";
       void navigate(
         tower
-          ? location.pathname === studio && location.hash === "#tower"
+          ? location.pathname === studio &&
+            (location.hash === "#tower" || location.hash.startsWith("#tower?"))
             ? studio
             : studio + "#tower"
           : `/t/${tenantId}/settings/general`,

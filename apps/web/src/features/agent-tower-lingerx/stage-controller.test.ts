@@ -8,11 +8,17 @@ import {
 } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { Effects } from "./fx";
-import { clearSurfaceCache, surface } from "./geometry";
+import {
+  clearSurfaceCache,
+  disposeTree,
+  markSharedTexture,
+  surface,
+} from "./geometry";
 import { clearSharedModelCache, Models, sharedModelCacheSize } from "./models";
 import { clearRigCache, rig } from "./pose";
 import { Screens } from "./screens";
-import { elevation } from "./tower-builder";
+import { buildTower, elevation } from "./tower-builder";
+import { Crew } from "./crew-director";
 import { Resonance } from "./resonance";
 import { overview } from "./camera";
 import { plan } from "./plan";
@@ -78,6 +84,7 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
           resize = cb;
         }
         observe() {}
+        unobserve() {}
         disconnect() {}
       },
     );
@@ -552,27 +559,523 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
     }
   });
 
-  it("retains decoded GLTF templates across persistent Models re-entry and clears on idle/sign-out", async () => {
-    const object = new T.Mesh(new T.BoxGeometry(), new T.MeshBasicMaterial());
-    const release = vi.spyOn(object.geometry, "dispose");
-    const loadSpy = vi
-      .spyOn(GLTFLoader.prototype, "loadAsync")
-      .mockResolvedValue({ scene: new T.Group().add(object) } as GLTF);
-    const first = new Models({ persistent: true });
-    first.dispose();
-    expect(sharedModelCacheSize()).toBe(0);
+  it("disposes GPU geometries/materials/textures on every unmount while caching renderer-agnostic GLB bytes", async () => {
+    function makeRiggedGltf(onSkin?: ReturnType<typeof vi.fn>) {
+      const names = [
+        "Hips",
+        "Spine",
+        "Head",
+        "LeftArm",
+        "LeftForeArm",
+        "LeftHand",
+        "RightArm",
+        "RightForeArm",
+        "RightHand",
+        "LeftUpLeg",
+        "LeftLeg",
+        "LeftFoot",
+        "RightUpLeg",
+        "RightLeg",
+        "RightFoot",
+      ];
+      const bones = names.map((name, i) => {
+        const bone = new T.Bone();
+        bone.name = name;
+        bone.position.set(0, i === 0 ? 1 : 0.2, 0);
+        return bone;
+      });
+      const root = new T.Group();
+      root.add(bones[0]!);
+      for (let i = 1; i < bones.length; i++) bones[0]!.add(bones[i]!);
+      const geo = new T.BoxGeometry(0.4, 0.4, 0.4);
+      const vertexCount = geo.attributes.position!.count;
+      const skinIndices = new Uint16Array(vertexCount * 4);
+      const skinWeights = new Float32Array(vertexCount * 4);
+      for (let i = 0; i < vertexCount; i++) {
+        skinWeights[i * 4] = 1;
+      }
+      geo.setAttribute(
+        "skinIndex",
+        new T.Uint16BufferAttribute(skinIndices, 4),
+      );
+      geo.setAttribute(
+        "skinWeight",
+        new T.Float32BufferAttribute(skinWeights, 4),
+      );
+      const map = new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+      const mat = new T.MeshStandardMaterial({ map });
+      const mesh = new T.SkinnedMesh(geo, mat);
+      if (onSkin) {
+        mesh.getVertexPosition =
+          onSkin as unknown as typeof mesh.getVertexPosition;
+      }
+      mesh.bind(new T.Skeleton(bones));
+      root.add(mesh);
+      root.updateMatrixWorld(true);
+      const walkClip = new T.AnimationClip("walk", 1, [
+        new T.QuaternionKeyframeTrack(
+          "LeftUpLeg.quaternion",
+          [0, 0.5, 1],
+          [0, 0, 0, 1, 0.1, 0, 0, 0.995, 0, 0, 0, 1],
+        ),
+      ]);
+      return {
+        gltf: { scene: root, animations: [walkClip] } as unknown as GLTF,
+        geo,
+        mat,
+        map,
+      };
+    }
 
-    const a = new Models({ persistent: true });
-    // Trigger pool load through internal cache by mocking rig() bypass via reject-free minimal group
-    vi.spyOn(a, "instance").mockImplementationOnce(async () => {
-      await loadSpy("asset-a");
-      return undefined;
-    });
-    await a.instance("codex");
-    a.dispose();
-    // Explicit clear disposes cleanly without throwing
+    const fetchSpy = vi
+      .spyOn(T.FileLoader.prototype, "loadAsync")
+      .mockImplementation(async () => new ArrayBuffer(16));
+
+    const disposedRenderers: number[] = [];
+    const activeGeoListeners: number[] = [];
+    const skinSpy = vi.fn((_i: number, target: T.Vector3) =>
+      target.set(0, 0.1, 0),
+    );
+    vi.spyOn(GLTFLoader.prototype, "parseAsync").mockImplementation(
+      async () => {
+        const { gltf, geo, mat, map } = makeRiggedGltf(skinSpy);
+        // Simulate Three.js WebGLRenderer attaching dispose listeners to every
+        // GPU BufferGeometry, Material, and Texture it uploads.
+        const idx = disposedRenderers.length;
+        disposedRenderers.push(0);
+        activeGeoListeners.push(3);
+        const onDispose = () => {
+          disposedRenderers[idx] = (disposedRenderers[idx] ?? 0) + 1;
+          activeGeoListeners[idx] = (activeGeoListeners[idx] ?? 0) - 1;
+        };
+        geo.addEventListener("dispose", onDispose);
+        mat.addEventListener("dispose", onDispose);
+        map.addEventListener("dispose", onDispose);
+        return gltf;
+      },
+    );
+
+    // Run 3 mount/unmount cycles through the real persistent Models pipeline.
+    for (let cycle = 0; cycle < 3; cycle++) {
+      const models = new Models({ persistent: true });
+      const body = await models.instance("codex");
+      expect(body).toBeDefined();
+      models.dispose();
+    }
+
+    // Every single parsed GPU resource fired its dispose listener on unmount (0 leaked renderers).
+    expect(disposedRenderers.length).toBeGreaterThanOrEqual(6);
+    expect(activeGeoListeners.every((remaining) => remaining === 0)).toBe(true);
+    // Raw GLB bytes were fetched only once per URL (outfit + walk), not per mount!
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(sharedModelCacheSize()).toBe(2);
+
     clearSharedModelCache();
     expect(sharedModelCacheSize()).toBe(0);
-    expect(release).not.toHaveBeenCalled();
+  });
+
+  it("cancels active walk and settles relocated agents at their new desk coordinates", async () => {
+    const first = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "idle", members: ["a"] }],
+        signals: [],
+      },
+      "auto",
+    );
+    const second = plan(
+      {
+        people: [
+          { id: "a", name: "Ada", outfit: "codex" },
+          { id: "b", name: "Bram", outfit: "claude" },
+        ],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "idle", members: ["a", "b"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    expect(second.slots[0]!.x).not.toBe(first.slots[0]!.x);
+
+    const root = new T.Group();
+    const screens = new Screens();
+    const tower = buildTower(root, first, "loft", false, screens);
+    const models = new Models();
+    vi.spyOn(models, "instance").mockImplementation(async () => ({
+      pivot: new T.Group(),
+      animate: vi.fn(),
+      stride: 1,
+    }));
+    const crew = new Crew(root, models, tower, screens, first, vi.fn());
+    try {
+      await Promise.resolve();
+      const ada = crew.people.get(first.slots[0]!.key)!;
+      const oldX = first.slots[0]!.x;
+      // Advance > 8s of idle time so Ada begins walking away from her desk.
+      for (let i = 0; i < 24; i++) {
+        crew.tick(i * 0.5, 0.5, null, null, null, null, false);
+      }
+      expect(Math.abs(ada.group.position.x - oldX)).toBeGreaterThan(0.1);
+
+      // Layout update relocates Ada's desk and marks her working.
+      tower.syncDesks(second);
+      crew.update(second);
+      crew.tick(15, 0.016, null, null, null, null, false);
+      const relocated = crew.people.get(second.slots[0]!.key)!;
+      expect(relocated.group.position.x).toBeCloseTo(second.slots[0]!.x, 5);
+      expect(relocated.group.position.z).toBeCloseTo(second.slots[0]!.z, 5);
+    } finally {
+      crew.dispose();
+      disposeTree(root);
+      screens.dispose();
+      models.dispose();
+    }
+  });
+
+  it("keeps shared screen atlas and surface textures alive across incremental desk rebuilds", () => {
+    const shared = new T.DataTexture(new Uint8Array([1, 2, 3, 4]), 1, 1);
+    const privateTex = new T.DataTexture(new Uint8Array([1, 2, 3, 4]), 1, 1);
+    markSharedTexture(shared);
+    const sharedDisposed = vi.fn();
+    const privateDisposed = vi.fn();
+    shared.addEventListener("dispose", sharedDisposed);
+    privateTex.addEventListener("dispose", privateDisposed);
+    const group = new T.Group().add(
+      new T.Mesh(new T.BoxGeometry(), new T.MeshBasicMaterial({ map: shared })),
+      new T.Mesh(
+        new T.BoxGeometry(),
+        new T.MeshBasicMaterial({ map: privateTex }),
+      ),
+    );
+    disposeTree(group);
+    expect(sharedDisposed).not.toHaveBeenCalled();
+    expect(privateDisposed).toHaveBeenCalledOnce();
+    shared.dispose();
+
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(undefined);
+    const one = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const two = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [
+          { actor: "a", room: "r0", state: "working", task: "t1" },
+          { actor: "a", room: "r0", state: "working", task: "t2" },
+        ],
+      },
+      "auto",
+    );
+    const controller = new AgentTowerStageController(host, events);
+    const atlasDisposed = vi.fn();
+    try {
+      controller.updateScene({ ...scene, plan: one, reduce: true });
+      vi.advanceTimersByTime(32);
+      const root = gpu.render.mock.calls[0]![0] as T.Scene;
+      const canvasTextures = new Set<T.CanvasTexture>();
+      root.traverse((obj) => {
+        const mesh = obj as T.Mesh;
+        const mat = mesh.material as T.MeshBasicMaterial | undefined;
+        if (
+          mat?.map instanceof T.CanvasTexture &&
+          mat.map.image?.width === 1024
+        ) {
+          canvasTextures.add(mat.map);
+        }
+      });
+      expect(canvasTextures.size).toBe(1);
+      const atlas = [...canvasTextures][0]!;
+      atlas.addEventListener("dispose", atlasDisposed);
+
+      // Incremental desk rebuild must NOT dispose the live shared screen atlas.
+      controller.updateScene({ ...scene, plan: two, reduce: true });
+      vi.advanceTimersByTime(32);
+      expect(controller.rebuilds).toBe(1);
+      expect(atlasDisposed).not.toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+    // Full controller teardown disposes the screen atlas cleanly.
+    expect(atlasDisposed).toHaveBeenCalledOnce();
+  });
+
+  it("handles two-touch pinch zoom without clearing selection and resets drag cleanly on window blur", () => {
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(undefined);
+    const office = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [],
+        signals: [],
+      },
+      "auto",
+    );
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      controller.updateScene({ ...scene, plan: office, reduce: true });
+      vi.advanceTimersByTime(32);
+      const canvas = host.querySelector("canvas")!;
+      canvas.setPointerCapture = vi.fn();
+      canvas.releasePointerCapture = vi.fn();
+      const touchEvent = (
+        type: string,
+        pointerId: number,
+        clientX: number,
+        clientY: number,
+      ) =>
+        Object.assign(
+          new MouseEvent(type, { clientX, clientY, bubbles: true }),
+          { pointerId, pointerType: "touch" },
+        );
+
+      const camBeforeObj = gpu.render.mock.calls.at(
+        -1,
+      )?.[1] as T.OrthographicCamera;
+      const frustumBefore = camBeforeObj.right - camBeforeObj.left;
+      canvas.dispatchEvent(touchEvent("pointerdown", 1, 400, 400));
+      canvas.dispatchEvent(touchEvent("pointerdown", 2, 500, 400));
+      canvas.dispatchEvent(touchEvent("pointermove", 2, 650, 400));
+      canvas.dispatchEvent(touchEvent("pointerup", 2, 650, 400));
+      canvas.dispatchEvent(touchEvent("pointerup", 1, 400, 400));
+      vi.advanceTimersByTime(32);
+      const camAfterObj = gpu.render.mock.calls.at(
+        -1,
+      )?.[1] as T.OrthographicCamera;
+      const frustumAfter = camAfterObj.right - camAfterObj.left;
+      expect(frustumAfter).toBeLessThan(frustumBefore);
+      // Multitouch pinch lift must not clear selection.
+      expect(events.select).not.toHaveBeenCalled();
+
+      // Right-drag interrupted by window blur must reset cleanly so a new pointerId still works.
+      canvas.dispatchEvent(
+        Object.assign(
+          new MouseEvent("pointerdown", {
+            button: 2,
+            clientX: 200,
+            clientY: 200,
+          }),
+          { pointerId: 7, pointerType: "mouse" },
+        ),
+      );
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+      const targetSlot = office.slots[0]!;
+      vi.spyOn(T.Raycaster.prototype, "setFromCamera").mockImplementation(
+        function (this: T.Raycaster) {
+          this.ray.origin.set(
+            targetSlot.x + 3,
+            elevation(targetSlot.floor) + 1.36,
+            targetSlot.z,
+          );
+          this.ray.direction.set(-1, 0, 0);
+        },
+      );
+      canvas.dispatchEvent(
+        Object.assign(
+          new MouseEvent("pointerdown", {
+            button: 0,
+            clientX: 300,
+            clientY: 300,
+          }),
+          { pointerId: 8, pointerType: "mouse" },
+        ),
+      );
+      canvas.dispatchEvent(
+        Object.assign(
+          new MouseEvent("pointerup", {
+            button: 0,
+            clientX: 300,
+            clientY: 300,
+          }),
+          { pointerId: 8, pointerType: "mouse" },
+        ),
+      );
+      expect(events.select).toHaveBeenCalledWith(targetSlot.key);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("wakes settled 12fps idle immediately on hover and approval state updates", () => {
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(undefined);
+    const idleOffice = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "idle", members: ["a"] }],
+        signals: [],
+      },
+      "auto",
+    );
+    const approvalOffice = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "idle", members: ["a"] }],
+        signals: [
+          {
+            actor: "a",
+            room: "r0",
+            state: "needs_you",
+            decision: "dec-1",
+            work: "w1",
+          },
+        ],
+      },
+      "auto",
+    );
+    const controller = new AgentTowerStageController(host, events);
+    try {
+      controller.updateScene({ ...scene, plan: idleOffice });
+      vi.advanceTimersByTime(4500);
+      gpu.render.mockClear();
+
+      controller.highlight(idleOffice.slots[0]!.key);
+      vi.advanceTimersByTime(20);
+      expect(gpu.render).toHaveBeenCalled();
+
+      vi.advanceTimersByTime(4500);
+      gpu.render.mockClear();
+      controller.updateScene({ ...scene, plan: approvalOffice });
+      vi.advanceTimersByTime(20);
+      expect(gpu.render).toHaveBeenCalled();
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("syncs sibling resonance arcs and resets empty-tower overflow and loading counters", () => {
+    vi.spyOn(Models.prototype, "instance").mockResolvedValue(undefined);
+    const overflowSpy = vi.fn();
+    const loadingSpy = vi.fn();
+    const stageEvents = {
+      ...events,
+      overflow: overflowSpy,
+      loading: loadingSpy,
+    };
+    const one = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const two = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [
+          { actor: "a", room: "r0", state: "working", task: "t1" },
+          { actor: "a", room: "r0", state: "working", task: "t2" },
+        ],
+      },
+      "auto",
+    );
+    const empty = plan(
+      { people: [], home: "Studio", rooms: [], signals: [] },
+      "auto",
+    );
+    const controller = new AgentTowerStageController(host, stageEvents);
+    try {
+      controller.updateScene({
+        ...scene,
+        plan: one,
+        selected: one.slots[0]!.key,
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      const root = gpu.render.mock.calls[0]![0] as T.Scene;
+      const countArcs = () => {
+        let count = 0;
+        root.traverse((obj) => {
+          if (obj instanceof Resonance) count++;
+        });
+        return count;
+      };
+      expect(countArcs()).toBe(0);
+
+      // Incrementally adding a sibling task creates the Resonance arc immediately.
+      controller.updateScene({
+        ...scene,
+        plan: two,
+        selected: two.slots[0]!.key,
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(controller.rebuilds).toBe(1);
+      expect(countArcs()).toBe(1);
+
+      // Incrementally removing the sibling task removes the Resonance arc immediately.
+      controller.updateScene({
+        ...scene,
+        plan: one,
+        selected: one.slots[0]!.key,
+        reduce: true,
+      });
+      vi.advanceTimersByTime(32);
+      expect(countArcs()).toBe(0);
+
+      // Crowd pins on a narrow host so overflow > 0, then replace with an empty tower
+      // and confirm both overflow (0) and loading ({0, 0}) reset cleanly.
+      const crowded = plan(
+        {
+          people: Array.from({ length: 12 }, (_, idx) => ({
+            id: `p${idx}`,
+            name: `Agent ${idx}`,
+            outfit: "codex" as const,
+          })),
+          home: "Studio",
+          rooms: [
+            {
+              id: "r0",
+              title: "Lab",
+              state: "idle",
+              members: Array.from({ length: 12 }, (_, idx) => `p${idx}`),
+            },
+          ],
+          signals: [],
+        },
+        "auto",
+      );
+      Object.defineProperty(host, "clientWidth", { value: 180 });
+      resize();
+      const pinEls: HTMLButtonElement[] = [];
+      for (const s of crowded.slots) {
+        const el = document.createElement("button");
+        Object.defineProperties(el, {
+          offsetWidth: { value: 120 },
+          offsetHeight: { value: 36 },
+        });
+        pinEls.push(el);
+        controller.bind(s.key, el);
+      }
+      controller.updateScene({ ...scene, plan: crowded, reduce: true });
+      vi.advanceTimersByTime(32);
+      expect(
+        overflowSpy.mock.calls.some(([count]) => (count as number) > 0),
+      ).toBe(true);
+
+      overflowSpy.mockClear();
+      loadingSpy.mockClear();
+      for (const s of crowded.slots) controller.bind(s.key, null);
+      controller.updateScene({ ...scene, plan: empty, reduce: true });
+      vi.advanceTimersByTime(32);
+      expect(loadingSpy).toHaveBeenLastCalledWith({ loaded: 0, total: 0 });
+      expect(overflowSpy).toHaveBeenLastCalledWith(0);
+    } finally {
+      controller.dispose();
+    }
   });
 });

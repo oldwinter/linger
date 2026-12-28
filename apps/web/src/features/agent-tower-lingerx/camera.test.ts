@@ -148,3 +148,97 @@ it("supports bounded damped pan, expanded zoom bounds, zoom-to-cursor, and inter
     camera.current.position.distanceTo(posBeforeInterrupt),
   ).toBeGreaterThan(0);
 });
+
+it.each([false, true])(
+  "keeps the cursor-anchored world point pinned across a 6-event Ctrl-wheel burst (perspective %s)",
+  (perspective) => {
+    const tower = building(4, 4);
+    const width = 1000;
+    const height = 700;
+    const cursorX = 750;
+    const cursorY = 300;
+    const ndcX = (cursorX / width) * 2 - 1;
+    const ndcY = 1 - (cursorY / height) * 2;
+    const camera = new Camera();
+    camera.perspective = perspective;
+    camera.update(tower, width / height, 0.016, true);
+
+    // Intersect the initial cursor ray with the camera-facing target plane
+    // passing through the camera's initial lookAt point.
+    const raycaster = new T.Raycaster();
+    raycaster.setFromCamera(new T.Vector2(ndcX, ndcY), camera.current);
+    const viewDir = new T.Vector3();
+    camera.current.getWorldDirection(viewDir);
+    const frameTarget = framing(
+      tower,
+      overview,
+      width / height,
+      0.13,
+      0.285,
+      perspective,
+    ).center;
+    const plane = new T.Plane().setFromNormalAndCoplanarPoint(
+      viewDir,
+      frameTarget,
+    );
+    const anchor = new T.Vector3();
+    expect(raycaster.ray.intersectPlane(plane, anchor)).not.toBeNull();
+
+    // Burst 6 wheel events before any frame update ticks.
+    for (let i = 0; i < 6; i++) {
+      camera.dollyAt(-120, ndcX, ndcY, 0.0025);
+    }
+    camera.update(tower, width / height, 0.016, true);
+
+    const projected = anchor.clone().project(camera.current);
+    const px = ((projected.x + 1) * width) / 2;
+    const py = ((1 - projected.y) * height) / 2;
+    expect(Math.abs(px - cursorX)).toBeLessThan(2);
+    expect(Math.abs(py - cursorY)).toBeLessThan(2);
+  },
+);
+
+it.each([false, true])(
+  "clamps extreme panning at zoom 4.5 so the tower stays inside the frustum (perspective %s)",
+  (perspective) => {
+    const tower = building(4, 4);
+    const aspect = 1000 / 700;
+    const directions: [number, number][] = [
+      [900, 0],
+      [-900, 0],
+      [0, 900],
+      [0, -900],
+      [900, 900],
+      [-900, -900],
+    ];
+    for (const [dx, dy] of directions) {
+      const camera = new Camera();
+      camera.perspective = perspective;
+      camera.update(tower, aspect, 0.016, true);
+      camera.dolly(-100_000);
+      expect(camera.zoomLevel).toBeCloseTo(OVERVIEW_ZOOM_MAX, 5);
+      camera.update(tower, aspect, 0.016, true);
+      for (let i = 0; i < 5; i++) {
+        camera.pan(dx, dy, 700);
+      }
+      camera.update(tower, aspect, 0.016, true);
+      camera.current.updateMatrixWorld(true);
+      const frustum = new T.Frustum().setFromProjectionMatrix(
+        new T.Matrix4().multiplyMatrices(
+          camera.current.projectionMatrix,
+          camera.current.matrixWorldInverse,
+        ),
+      );
+      let visibleFloors = 0;
+      for (let f = 0; f <= tower.roof; f++) {
+        const y0 = elevation(f);
+        const box = new T.Box3(
+          new T.Vector3(-tower.width / 2, y0, -tower.depth / 2),
+          new T.Vector3(tower.width / 2, y0 + 4.8, tower.depth / 2),
+        );
+        if (frustum.intersectsBox(box)) visibleFloors++;
+      }
+      expect(visibleFloors).toBeGreaterThanOrEqual(1);
+    }
+  },
+);

@@ -2,6 +2,13 @@ import * as T from "three";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 
+const sharedTextures = new WeakSet<T.Texture>();
+
+export function markSharedTexture<Tex extends T.Texture>(tex: Tex): Tex {
+  sharedTextures.add(tex);
+  return tex;
+}
+
 export function disposeTree(root: T.Object3D, shared = false) {
   const resources = new Set<{ dispose: () => void }>();
   root.traverse((node) => {
@@ -24,7 +31,8 @@ export function disposeTree(root: T.Object3D, shared = false) {
       : [node.material]) {
       resources.add(mat);
       for (const texture of Object.values(mat))
-        if (texture instanceof T.Texture) resources.add(texture);
+        if (texture instanceof T.Texture && !sharedTextures.has(texture))
+          resources.add(texture);
     }
   });
   for (const resource of resources) resource.dispose();

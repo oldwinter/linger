@@ -1442,4 +1442,61 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       "night",
     );
   });
+
+  it("clears removed-actor selection and strips stale 3D handoff params while keeping Canvas link clean", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let includeWorking = true;
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => {
+        const base = makeSevenStateSnapshot();
+        return includeWorking
+          ? base
+          : {
+              ...base,
+              agents: base.agents.filter(
+                (agent) => agent.actor_id !== "actor-working",
+              ),
+            };
+      })
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () => ({
+        events: [],
+        generated_at: "2026-12-05T10:10:00Z",
+        redacted: true,
+        summary: {
+          active_duration_sec: 0,
+          approvals_pending: 0,
+          completed_count: 0,
+          errors_count: 0,
+          waiting_quota_count: 0,
+        },
+        window_hours: 12,
+      }));
+
+    const { queryClient } = renderStudio(runtime);
+
+    // Select actor-working in 2D: 3D link carries actor+room handoff, Canvas stays plain #canvas.
+    fireEvent.click(await screen.findByTestId("studio-desk-actor-working"));
+    expect(
+      await screen.findByTestId("live-studio-approval-drawer"),
+    ).toBeVisible();
+    const towerLink = screen.getByRole("link", { name: /^3D/ });
+    const canvasLink = screen.getByRole("link", { name: /Canvas/i });
+    expect(towerLink.getAttribute("href")).toContain(
+      "#tower?actor=actor-working&room=room-main",
+    );
+    expect(canvasLink.getAttribute("href")).toMatch(/#canvas$/);
+
+    // Authoritative snapshot removes actor-working: drawer closes and 3D link strips stale params.
+    includeWorking = false;
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("live-studio-approval-drawer"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(towerLink.getAttribute("href")).toMatch(/#tower$/);
+    expect(canvasLink.getAttribute("href")).toMatch(/#canvas$/);
+  });
 });

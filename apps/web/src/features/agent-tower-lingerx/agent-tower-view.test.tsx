@@ -280,19 +280,20 @@ it("renders unknown and null agent states under StrictMode without crashing by f
   }
 });
 
-it("shows per-floor approval badges, jumps approvals via Next Approval button and N key, and inspects 1F without hijacking to cafe", () => {
+it("shows per-floor approval badges strictly for validated approvals, excludes waiting_for_input without decisions, jumps via N, and inspects 1F without hijacking to cafe", () => {
   vi.spyOn(tower, "useTower").mockImplementation((_tenant, layout, clothes) => {
     const building = plan(
       {
         people: [
           { name: "Nova", id: "a", outfit: clothes.a ?? "codex" },
           { name: "Lyra", id: "b", outfit: clothes.b ?? "claude" },
+          { name: "Orion", id: "c", outfit: clothes.c ?? "gemini" },
         ],
-        rooms: ["Design", "Launch", "Research"].map((title, idx) => ({
+        rooms: ["Design", "Launch", "Research", "Ops"].map((title, idx) => ({
           id: title,
           title,
           state: "idle",
-          members: [idx < 2 ? "a" : "b"],
+          members: [idx < 2 ? "a" : idx === 2 ? "b" : "c"],
         })),
         signals: [
           {
@@ -309,6 +310,13 @@ it("shows per-floor approval badges, jumps approvals via Next Approval button an
             decision: "d2",
             work: "w2",
           },
+          {
+            // Non-approval waiting_for_input (no matching pending decision)
+            actor: "c",
+            room: "Ops",
+            state: "needs_you",
+            work: "w3",
+          },
         ],
         home: "Home",
       },
@@ -316,10 +324,24 @@ it("shows per-floor approval badges, jumps approvals via Next Approval button an
     );
     return {
       building,
-      inbox: { decisions: [] },
+      inbox: {
+        decisions: [
+          {
+            decision_id: "d1",
+            room_id: "Design",
+            card: { status: "pending", requester: { id: "a" } },
+          },
+          {
+            decision_id: "d2",
+            room_id: "Research",
+            card: { status: "pending", requester: { id: "b" } },
+          },
+        ],
+      },
       online: true,
       quota: false,
       routines: 0,
+      ready: true,
     } as unknown as ReturnType<typeof tower.useTower>;
   });
 
@@ -334,11 +356,13 @@ it("shows per-floor approval badges, jumps approvals via Next Approval button an
     </MemoryRouter>,
   );
   try {
-    // Per-floor approval badges appear on 2F (Design) and 3F (Research)
+    // Per-floor approval badges appear on 2F (Design) and 3F (Research) ONLY,
+    // excluding Orion's non-approval waiting_for_input station.
     expect(screen.getByTestId("floor-approval-badge-2")).toHaveTextContent("1");
     expect(screen.getByTestId("floor-approval-badge-3")).toHaveTextContent("1");
+    expect(screen.getByTestId("tower-next-approval")).toHaveTextContent("2");
 
-    // Next approval button selects first approval, then N cycles to the second
+    // Next approval button selects first approval, then N cycles strictly over the 2 validated approvals
     fireEvent.click(screen.getByTestId("tower-next-approval"));
     const firstCard = within(screen.getByTestId("tower-card")).getByRole(
       "heading",
@@ -350,6 +374,16 @@ it("shows per-floor approval badges, jumps approvals via Next Approval button an
       "heading",
     ).textContent;
     expect(secondCard).not.toBe(firstCard);
+
+    fireEvent.keyDown(window, { key: "n" });
+    const thirdCard = within(screen.getByTestId("tower-card")).getByRole(
+      "heading",
+    ).textContent;
+    expect(thirdCard).toBe(firstCard);
+
+    // Canvas link remains plain #canvas (no unused actor/room query params)
+    const canvasLink = screen.getByRole("link", { name: "Canvas" });
+    expect(canvasLink.getAttribute("href")).toBe("/t/north/studio#canvas");
 
     // Clicking 1F inspects 1F normally without entering the cafe visit modal/controls
     fireEvent.click(button("Café & lounge"));
@@ -367,6 +401,112 @@ it("shows per-floor approval badges, jumps approvals via Next Approval button an
     expect(pin.className).toContain("bg-app-surface");
   } finally {
     unmount();
+  }
+});
+
+it("preserves cold-load #tower?actor&room handoff past @studio placeholder, reacts to mounted hash updates, and clears parent selection when a selected actor is removed", () => {
+  const state = {
+    ready: false,
+    people: [] as { name: string; id: string; outfit: "codex" | "claude" }[],
+    rooms: [] as {
+      id: string;
+      title: string;
+      state: "idle";
+      members: string[];
+    }[],
+  };
+  const onSelectionChange = vi.fn();
+  vi.spyOn(tower, "useTower").mockImplementation((_tenant, layout, clothes) => {
+    const building = plan(
+      {
+        people: state.people.map((p) => ({
+          ...p,
+          outfit: clothes[p.id] ?? p.outfit,
+        })),
+        rooms: state.rooms,
+        signals: [],
+        home: "Home",
+      },
+      layout,
+    );
+    return {
+      building,
+      inbox: { decisions: [] },
+      online: true,
+      quota: false,
+      routines: 0,
+      ready: state.ready,
+    } as unknown as ReturnType<typeof tower.useTower>;
+  });
+
+  const renderAt = (selection: {
+    actorId?: string | null;
+    roomId?: string | null;
+  }) => (
+    <MemoryRouter
+      initialEntries={["/t/north/studio#tower?actor=a&room=Design"]}
+    >
+      <Routes>
+        <Route
+          path="/t/:tenantId/studio"
+          element={
+            <AgentTowerView
+              StudioApprovalDrawer={Drawer}
+              initialSelection={selection}
+              onSelectionChange={onSelectionChange}
+            />
+          }
+        />
+      </Routes>
+    </MemoryRouter>
+  );
+
+  const app = render(renderAt({ actorId: "a", roomId: "Design" }));
+  try {
+    // Placeholder phase: no card yet and handoff not prematurely consumed.
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+
+    // Real snapshot resolves: cold-load handoff selects Nova (actor a).
+    state.ready = true;
+    state.people = [
+      { name: "Nova", id: "a", outfit: "codex" },
+      { name: "Lyra", id: "b", outfit: "claude" },
+    ];
+    state.rooms = [
+      { id: "Design", title: "Design", state: "idle", members: ["a"] },
+      { id: "Research", title: "Research", state: "idle", members: ["b"] },
+    ];
+    app.rerender(renderAt({ actorId: "a", roomId: "Design" }));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+
+    // Hash/selection update while mounted switches selection to Lyra (actor b).
+    app.rerender(renderAt({ actorId: "b", roomId: "Research" }));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+
+    // Manual click on Nova while URL selection prop still points to b does NOT snap back.
+    fireEvent.click(button("Nova"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+
+    // Removing the currently selected actor closes the card and returning to 2D clears parent selection.
+    onSelectionChange.mockClear();
+    state.people = [{ name: "Lyra", id: "b", outfit: "claude" }];
+    state.rooms = [
+      { id: "Research", title: "Research", state: "idle", members: ["b"] },
+    ];
+    app.rerender(renderAt({ actorId: "b", roomId: "Research" }));
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "2D" }));
+    expect(onSelectionChange).toHaveBeenCalledWith(
+      expect.objectContaining({ actorId: null }),
+    );
+  } finally {
+    app.unmount();
   }
 });
 

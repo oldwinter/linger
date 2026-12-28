@@ -85,10 +85,21 @@ export function useTower(
     ],
     [roomOptions.queryKey, agentOptions.queryKey, tenantId, inboxKey],
   );
-  const { data: agents, isError: agentError } = useQuery(agentOptions);
+  const {
+    data: agents,
+    isError: agentError,
+    isPending: agentsPending,
+  } = useQuery(agentOptions);
   const { data: another } = useQuery(anotherMeQueryOptions(client, tenantId));
-  const { data: rooms, isError: roomError } = useQuery(roomOptions);
-  const { data: snapshot } = useLiveStudioSnapshot(tenantId, visible);
+  const {
+    data: rooms,
+    isError: roomError,
+    isPending: roomsPending,
+  } = useQuery(roomOptions);
+  const { data: snapshot, isPending: snapshotPending } = useLiveStudioSnapshot(
+    tenantId,
+    visible,
+  );
   const { data: inbox, error: inboxError } = useNeedsYouInbox(
     tenantId,
     visible,
@@ -198,6 +209,7 @@ export function useTower(
     building,
     inbox,
     visible,
+    ready: !agentsPending && !roomsPending && !snapshotPending,
     inboxReady: cache.getQueryState(inboxKey)?.status === "success",
     canReview:
       available &&

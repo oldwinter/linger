@@ -10,7 +10,7 @@ import wrapper from "./assets/draco_wasm_wrapper.js.txt?url";
 import armature from "./assets/walk-armature.glb?url";
 import { outfits, type Outfit } from "./wardrobe";
 import { disposeTree, Batch } from "./geometry";
-import { rig } from "./pose";
+import { clearRigCache, rig } from "./pose";
 
 const bundled = new Set([
   armature,
@@ -27,10 +27,20 @@ interface FittedBounds {
   position: T.Vector3;
 }
 
-const fittedBoundsCache = new WeakMap<T.Object3D, FittedBounds>();
+const fittedBoundsByScene = new WeakMap<T.Object3D, FittedBounds>();
+const fittedBoundsByKey = new Map<string, FittedBounds>();
+const MAX_FITTED_BOUNDS_KEYS = 48;
 
-function measureFit(source: T.Object3D, sample: T.Object3D): FittedBounds {
-  let fit = fittedBoundsCache.get(source);
+function measureFit(
+  source: T.Object3D,
+  sample: T.Object3D,
+  cacheKey?: string,
+): FittedBounds {
+  if (cacheKey) {
+    const byKey = fittedBoundsByKey.get(cacheKey);
+    if (byKey) return byKey;
+  }
+  let fit = fittedBoundsByScene.get(source);
   if (fit) return fit;
   sample.updateMatrixWorld(true);
   const bounds = new T.Box3().setFromObject(sample, true);
@@ -39,7 +49,14 @@ function measureFit(source: T.Object3D, sample: T.Object3D): FittedBounds {
   const position = bounds.getCenter(new T.Vector3()).multiplyScalar(-scale);
   position.y = -bounds.min.y * scale;
   fit = { scale, position };
-  fittedBoundsCache.set(source, fit);
+  fittedBoundsByScene.set(source, fit);
+  if (cacheKey) {
+    if (fittedBoundsByKey.size >= MAX_FITTED_BOUNDS_KEYS) {
+      const oldest = fittedBoundsByKey.keys().next().value;
+      if (oldest !== undefined) fittedBoundsByKey.delete(oldest);
+    }
+    fittedBoundsByKey.set(cacheKey, fit);
+  }
   return fit;
 }
 
@@ -76,90 +93,93 @@ export function standIn() {
   return root;
 }
 
-class ModelAssetPool {
-  private manager = new T.LoadingManager().setURLModifier((url) =>
+/**
+ * Renderer-agnostic asset cache shared across `#tower` mount/unmount cycles.
+ *
+ * Caches ONLY raw GLB ArrayBuffer bytes + the warm DRACOLoader worker pool
+ * (alongside pure-JS `BakedRig` and `FittedBounds` tables). GPU-bound
+ * `BufferGeometry` / `Material` / `Texture` instances are owned strictly by
+ * each active `Models` instance and disposed immediately on stage unmount so
+ * Three.js `WebGLRenderer` dispose listeners can never be pinned across mounts.
+ */
+class SharedAssetByteCache {
+  readonly manager = new T.LoadingManager().setURLModifier((url) =>
     localResource(url),
   );
-  private decoder = new DRACOLoader(this.manager).setWorkerLimit(3);
-  private loader = new GLTFLoader(this.manager).setDRACOLoader(this.decoder);
-  private cache = new Map<string, Promise<GLTF>>();
+  readonly decoder = new DRACOLoader(this.manager).setWorkerLimit(3);
+  private fileLoader = new T.FileLoader(this.manager).setResponseType(
+    "arraybuffer",
+  );
+  private bytes = new Map<string, Promise<ArrayBuffer>>();
   private disposed = false;
 
   constructor(private readonly maxEntries = MAX_SHARED_ASSETS) {}
 
-  load(url: string): Promise<GLTF> {
-    const existing = this.cache.get(url);
+  fetchBytes(url: string): Promise<ArrayBuffer> {
+    const existing = this.bytes.get(url);
     if (existing) {
-      // Refresh LRU order on access.
-      this.cache.delete(url);
-      this.cache.set(url, existing);
+      this.bytes.delete(url);
+      this.bytes.set(url, existing);
       return existing;
     }
-    const task = this.loader.loadAsync(url).catch((error) => {
-      if (this.cache.get(url) === task) this.cache.delete(url);
-      throw error;
-    });
-    this.cache.set(url, task);
+    const task = this.fileLoader
+      .loadAsync(url)
+      .then((data) => {
+        if (data instanceof ArrayBuffer) return data;
+        throw new Error("Expected binary model buffer");
+      })
+      .catch((error) => {
+        if (this.bytes.get(url) === task) this.bytes.delete(url);
+        throw error;
+      });
+    this.bytes.set(url, task);
     this.evictOverflow(url);
     return task;
   }
 
   private evictOverflow(keepUrl: string) {
-    while (this.cache.size > this.maxEntries) {
+    while (this.bytes.size > this.maxEntries) {
       let evictKey: string | undefined;
-      for (const key of this.cache.keys()) {
+      for (const key of this.bytes.keys()) {
         if (key !== armature && key !== keepUrl) {
           evictKey = key;
           break;
         }
       }
       if (!evictKey) break;
-      const evicted = this.cache.get(evictKey);
-      this.cache.delete(evictKey);
-      if (evicted) {
-        void evicted.then(
-          (gltf) => disposeTree(gltf.scene),
-          () => {},
-        );
-      }
+      this.bytes.delete(evictKey);
     }
   }
 
   get size() {
-    return this.cache.size;
+    return this.bytes.size;
   }
 
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
-    const tasks = [...this.cache.values()];
-    this.cache.clear();
-    for (const task of tasks)
-      void task.then(
-        (gltf) => disposeTree(gltf.scene),
-        () => {},
-      );
-    void Promise.allSettled(tasks).then(() => this.decoder.dispose());
+    this.bytes.clear();
+    this.decoder.dispose();
   }
 }
 
-let sharedPool: ModelAssetPool | undefined;
+let sharedByteCache: SharedAssetByteCache | undefined;
 let sharedRefs = 0;
 let idleTimer: number | undefined;
 
-function acquireSharedPool() {
+function acquireSharedCache() {
   if (idleTimer !== undefined) {
     window.clearTimeout(idleTimer);
     idleTimer = undefined;
   }
   sharedRefs++;
-  sharedPool ??= new ModelAssetPool(MAX_SHARED_ASSETS);
-  return sharedPool;
+  sharedByteCache ??= new SharedAssetByteCache(MAX_SHARED_ASSETS);
+  return sharedByteCache;
 }
 
-function releaseSharedPool() {
+function releaseSharedCache() {
   sharedRefs = Math.max(0, sharedRefs - 1);
-  if (sharedRefs === 0 && sharedPool && idleTimer === undefined) {
+  if (sharedRefs === 0 && sharedByteCache && idleTimer === undefined) {
     idleTimer = window.setTimeout(() => {
       idleTimer = undefined;
       if (sharedRefs === 0) clearSharedModelCache();
@@ -172,13 +192,15 @@ export function clearSharedModelCache() {
     window.clearTimeout(idleTimer);
     idleTimer = undefined;
   }
-  sharedPool?.dispose();
-  sharedPool = undefined;
+  sharedByteCache?.dispose();
+  sharedByteCache = undefined;
   sharedRefs = 0;
+  fittedBoundsByKey.clear();
+  clearRigCache();
 }
 
 export function sharedModelCacheSize() {
-  return sharedPool?.size ?? 0;
+  return sharedByteCache?.size ?? 0;
 }
 
 export interface ModelsOptions {
@@ -187,21 +209,83 @@ export interface ModelsOptions {
 }
 
 export class Models {
-  private pool: ModelAssetPool;
-  private persistent: boolean;
+  private shared?: SharedAssetByteCache;
+  private ownManager?: T.LoadingManager;
+  private ownDecoder?: DRACOLoader;
+  private loader: GLTFLoader;
+  private sceneCache = new Map<string, Promise<GLTF>>();
+  private resolvedScenes = new Set<T.Object3D>();
   private closed = false;
 
   constructor(options: ModelsOptions = {}) {
-    this.persistent = options.persistent ?? false;
-    this.pool = this.persistent
-      ? acquireSharedPool()
-      : new ModelAssetPool(options.maxEntries ?? MAX_SHARED_ASSETS);
+    if (options.persistent) {
+      this.shared = acquireSharedCache();
+      this.loader = new GLTFLoader(this.shared.manager).setDRACOLoader(
+        this.shared.decoder,
+      );
+    } else {
+      this.ownManager = new T.LoadingManager().setURLModifier((url) =>
+        localResource(url),
+      );
+      this.ownDecoder = new DRACOLoader(this.ownManager).setWorkerLimit(3);
+      this.loader = new GLTFLoader(this.ownManager).setDRACOLoader(
+        this.ownDecoder,
+      );
+    }
+  }
+
+  private load(url: string): Promise<GLTF> {
+    let task = this.sceneCache.get(url);
+    if (task) return task;
+    if (this.shared) {
+      const resolved = localResource(url);
+      task = this.shared
+        .fetchBytes(url)
+        .then((bytes) => {
+          if (this.closed) {
+            return { scene: new T.Group(), animations: [] } as unknown as GLTF;
+          }
+          // Pass a fresh slice so DRACOLoader worker transfer never detaches
+          // the cached ArrayBuffer.
+          return this.loader.parseAsync(bytes.slice(0), resolved);
+        })
+        .then((gltf) => {
+          if (this.closed) {
+            disposeTree(gltf.scene);
+          } else {
+            this.resolvedScenes.add(gltf.scene);
+          }
+          return gltf;
+        })
+        .catch((error) => {
+          if (this.sceneCache.get(url) === task) this.sceneCache.delete(url);
+          throw error;
+        });
+    } else {
+      task = this.loader
+        .loadAsync(url)
+        .then((gltf) => {
+          if (this.closed) {
+            disposeTree(gltf.scene);
+          } else {
+            this.resolvedScenes.add(gltf.scene);
+          }
+          return gltf;
+        })
+        .catch((error) => {
+          if (this.sceneCache.get(url) === task) this.sceneCache.delete(url);
+          throw error;
+        });
+    }
+    this.sceneCache.set(url, task);
+    return task;
   }
 
   async instance(outfit: Outfit) {
+    const modelUrl = outfits[outfit].model;
     const [base, walk] = await Promise.all([
-      this.pool.load(outfits[outfit].model),
-      this.pool.load(armature),
+      this.load(modelUrl),
+      this.load(armature),
     ]);
     if (this.closed) return;
     const model = clone(base.scene);
@@ -213,17 +297,29 @@ export class Models {
     });
     const pivot = new T.Group();
     pivot.add(model);
-    const fit = measureFit(base.scene, model);
+    const cacheKey = this.shared ? modelUrl : undefined;
+    const fit = measureFit(base.scene, model, cacheKey);
     pivot.scale.setScalar(fit.scale);
     pivot.position.copy(fit.position);
     pivot.updateMatrixWorld(true);
-    return { pivot, ...rig(pivot, walk, base.scene) };
+    return { pivot, ...rig(pivot, walk, cacheKey ?? base.scene) };
   }
 
   dispose() {
     if (this.closed) return;
     this.closed = true;
-    if (this.persistent) releaseSharedPool();
-    else this.pool.dispose();
+    // Immediately and synchronously dispose every resolved GPU BufferGeometry,
+    // Material, and Texture owned by this mount so disposed WebGLRenderers are
+    // never retained across mounts (in-flight loads dispose on resolution).
+    for (const scene of this.resolvedScenes) disposeTree(scene);
+    this.resolvedScenes.clear();
+    const tasks = [...this.sceneCache.values()];
+    this.sceneCache.clear();
+    if (this.shared) {
+      releaseSharedCache();
+    } else if (this.ownDecoder) {
+      const decoder = this.ownDecoder;
+      void Promise.allSettled(tasks).then(() => decoder.dispose());
+    }
   }
 }

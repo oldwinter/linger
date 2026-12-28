@@ -128,6 +128,18 @@ interface StudioSelectionHandoff {
   actorId?: string | null;
   roomId?: string | null;
 }
+function makeHandoffKey(actorId?: string | null, roomId?: string | null) {
+  return `${actorId ?? ""}\0${roomId ?? ""}`;
+}
+function parseHashSelection(hash: string): StudioSelectionHandoff {
+  const [, query = ""] = hash.split("?");
+  if (!query) return {};
+  const params = new URLSearchParams(query);
+  return {
+    actorId: params.get("actor"),
+    roomId: params.get("room"),
+  };
+}
 interface StudioProps {
   StudioApprovalDrawer: typeof ApprovalDrawer;
   initialSelection?: StudioSelectionHandoff;
@@ -164,7 +176,7 @@ function Headquarters({
     total: 0,
   });
   const [hiddenPins, setHiddenPins] = useState(0);
-  const handoffApplied = useRef(false);
+  const appliedHandoffKey = useRef<string | null>(null);
   const {
     building,
     inbox,
@@ -174,6 +186,7 @@ function Headquarters({
     quota,
     canReview,
     visible = true,
+    ready = true,
     inboxReady = true,
     refreshDesks,
   } = useTower(tenant, layout, clothes, simple);
@@ -211,7 +224,10 @@ function Headquarters({
     rooms.set(room.id, room);
   }
   for (const slot of building.slots) {
-    if (slot.state === "needs_you") {
+    if (
+      canReview !== false &&
+      pendingFor(slot, inbox.decisions) !== undefined
+    ) {
       floorApprovals.set(slot.floor, (floorApprovals.get(slot.floor) ?? 0) + 1);
       approvalSlots.push(slot);
     }
@@ -243,10 +259,11 @@ function Headquarters({
   if (approving && !approveOpen) setPanel(null);
   // A suspended activity query briefly has no running tasks. Keep the desk
   // identity, not the disappearing projection, until we have a fresh read.
+  const deskRemoved = !visit && !!desk && !owner && ready;
   if (!visible && desk && !visit && !fallback) {
     setPanel(null);
     setPosition({ ...position, visit: { stop: "checking", guest: soloist() } });
-  } else if (!visit && desk && !owner) {
+  } else if (deskRemoved) {
     setPosition({ focus: suite ? focus : overview });
     setPanel(null);
   }
@@ -263,12 +280,11 @@ function Headquarters({
   const select = (key: string | null, next = focus) => {
     const slot = key ? building.slots.find((s) => s.key === key) : undefined;
     if (visit && !slot) return;
+    const nextActor = slot?.id ?? null;
+    const nextRoom = slot?.room ?? next.room ?? null;
     setPosition({ focus: next, desk: slot ? deskIdentity(slot) : undefined });
     setPanel(null);
-    onSelectionChange?.({
-      actorId: slot?.id ?? null,
-      roomId: slot?.room ?? next.room ?? null,
-    });
+    onSelectionChange?.({ actorId: nextActor, roomId: nextRoom });
   };
   const jumpNextApproval = () => {
     if (!approvalSlots.length) return;
@@ -276,28 +292,45 @@ function Headquarters({
     const nextSlot = approvalSlots[(currentIdx + 1) % approvalSlots.length]!;
     select(nextSlot.key, roomOf(nextSlot));
   };
+  const hashSelection = parseHashSelection(location.hash);
+  const resolvedSelection =
+    initialSelection ??
+    (hashSelection.actorId || hashSelection.roomId ? hashSelection : undefined);
+  const handoffKey = makeHandoffKey(
+    resolvedSelection?.actorId,
+    resolvedSelection?.roomId,
+  );
+  const isPlaceholderOnly =
+    building.slots.length === 0 &&
+    building.suites.every((s) => s.id === homeId);
   useEffect(() => {
-    if (handoffApplied.current) return;
-    const targetActor = initialSelection?.actorId;
-    const targetRoom = initialSelection?.roomId;
+    const targetActor = resolvedSelection?.actorId;
+    const targetRoom = resolvedSelection?.roomId;
     if (!targetActor && !targetRoom) {
-      handoffApplied.current = true;
+      appliedHandoffKey.current = handoffKey;
       return;
     }
-    if (!building.slots.length && !building.suites.length) return;
-    handoffApplied.current = true;
+    if (appliedHandoffKey.current === handoffKey) return;
     const slot = targetActor
       ? (building.slots.find(
           (s) => s.id === targetActor && (!targetRoom || s.room === targetRoom),
         ) ?? building.slots.find((s) => s.id === targetActor))
       : undefined;
+    const matchingRoom = targetRoom
+      ? building.suites.find((s) => s.id === targetRoom && s.id !== homeId)
+      : undefined;
+    // Do not consume cold-load URL handoff against the empty @studio placeholder
+    // before real roster/room/snapshot data arrives.
+    if (!slot && !matchingRoom && (!ready || isPlaceholderOnly)) return;
+    appliedHandoffKey.current = handoffKey;
     if (slot) {
-      setPosition({ focus: roomOf(slot), desk: deskIdentity(slot) });
+      setPosition((prev) =>
+        prev.desk?.id === slot.id && prev.desk.room === slot.room
+          ? prev
+          : { focus: roomOf(slot), desk: deskIdentity(slot) },
+      );
       return;
     }
-    const matchingRoom = targetRoom
-      ? building.suites.find((s) => s.id === targetRoom)
-      : undefined;
     if (matchingRoom) {
       setPosition({
         focus: { floor: matchingRoom.floor, room: matchingRoom.id },
@@ -306,8 +339,11 @@ function Headquarters({
   }, [
     building.slots,
     building.suites,
-    initialSelection?.actorId,
-    initialSelection?.roomId,
+    handoffKey,
+    isPlaceholderOnly,
+    ready,
+    resolvedSelection?.actorId,
+    resolvedSelection?.roomId,
   ]);
   function travel(target: Destination, guest?: string) {
     if (approveOpen) return;
@@ -669,23 +705,19 @@ function Headquarters({
             aria-label={t(m.switchView)}
           >
             <span className={choice(true)}>3D</span>
-            <Link className={pill} to={location.pathname}>
-              2D
-            </Link>
             <Link
               className={pill}
-              to={
-                actor?.id || current.room
-                  ? "#canvas?" +
-                    new URLSearchParams({
-                      ...(actor?.id ? { actor: actor.id } : {}),
-                      ...(actor?.room || current.room
-                        ? { room: (actor?.room ?? current.room)! }
-                        : {}),
-                    }).toString()
-                  : "#canvas"
-              }
+              onClick={() => {
+                onSelectionChange?.({
+                  actorId: actor?.id ?? null,
+                  roomId: actor?.room ?? current.room ?? null,
+                });
+              }}
+              to={location.pathname}
             >
+              2D
+            </Link>
+            <Link className={pill} to="#canvas">
               {t(cm.canvasViewTab)}
             </Link>
             <div className="hidden items-center border-l border-border pl-1 md:flex">

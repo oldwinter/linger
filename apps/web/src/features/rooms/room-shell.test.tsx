@@ -378,6 +378,15 @@ describe("Room shell Account menu", () => {
       expect(router.state.location.pathname).toBe("/t/tenant-northstar/studio");
       fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
       await waitFor(() => expect(router.state.location.hash).toBe(""));
+      await act(async () => {
+        await router.navigate(
+          "/t/tenant-northstar/studio#tower?actor=b&room=rb",
+        );
+      });
+      expect(router.state.location.hash).toBe("#tower?actor=b&room=rb");
+      fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      await waitFor(() => expect(router.state.location.hash).toBe(""));
+      expect(router.state.location.pathname).toBe("/t/tenant-northstar/studio");
     } finally {
       layer.remove();
       localStorage.removeItem(modeStorageKey);

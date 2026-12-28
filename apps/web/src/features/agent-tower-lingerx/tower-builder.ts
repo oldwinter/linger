@@ -513,7 +513,9 @@ export function buildTower(
       for (const child of [...state.layer.children]) {
         disposeTree(child);
       }
-      const deskBatch = new Batch(state.layer, maps);
+      // Keep desk-layer glow textures local to this layer so rebuilding one
+      // floor's desks never disposes shared textures used by other floors.
+      const deskBatch = new Batch(state.layer);
       const entries: ReturnType<typeof desk>[] = [];
       for (const slot of floorSlots) {
         const entry = desk(deskBatch, slot, p, screens, deskIndex++);

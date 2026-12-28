@@ -25,6 +25,21 @@ export class PowerLoop {
     this.schedule();
   }
 
+  /**
+   * Immediately paint one animation frame without waiting for the 12 FPS idle
+   * timer, used for hover rings and approval badge/state updates.
+   */
+  wake() {
+    if (!this.visible) return;
+    if (this.timer !== null) {
+      window.clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.frame === null) {
+      this.frame = requestAnimationFrame(this.tick);
+    }
+  }
+
   setBusy(value: boolean) {
     this.busy = value;
     this.settled = !value;

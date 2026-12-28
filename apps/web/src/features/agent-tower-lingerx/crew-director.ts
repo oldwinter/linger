@@ -137,7 +137,8 @@ export class Crew {
   private journey = 0;
   private passenger?: Person;
   private scratchSphere = new T.Sphere(new T.Vector3(), 2.2);
-  private lastProgress: LoadingProgress = { loaded: 0, total: 0 };
+  private scratchActiveSiblings = new Set<string>();
+  private lastProgress: LoadingProgress = { loaded: -1, total: -1 };
 
   constructor(
     private root: T.Group,
@@ -234,6 +235,15 @@ export class Crew {
     }
   }
 
+  private cancelWalk(person: Person, slot: Slot) {
+    if (this.passenger === person) this.passenger = undefined;
+    person.path = undefined;
+    person.step = 0;
+    person.back = false;
+    person.pause = 0;
+    person.group.position.set(slot.x, elevation(slot.floor), slot.z);
+  }
+
   /**
    * Incrementally diff seats in place when tasks, decisions, or assignments
    * change, recycling loaded bodies across seat-key transitions instead of
@@ -270,20 +280,23 @@ export class Crew {
         if (fallbackIdx >= 0) {
           const reused = outgoing.splice(fallbackIdx, 1)[0]!;
           person = reused.person;
-          if (!person.path) {
-            person.group.position.set(slot.x, elevation(slot.floor), slot.z);
-          }
+          const moved =
+            person.slot.x !== slot.x ||
+            person.slot.z !== slot.z ||
+            person.slot.floor !== slot.floor;
+          if (moved || person.path) this.cancelWalk(person, slot);
         } else {
           person = this.createPerson(slot, index);
         }
         membershipChanged = true;
       } else if (
-        !person.path &&
-        (person.slot.x !== slot.x ||
-          person.slot.z !== slot.z ||
-          person.slot.floor !== slot.floor)
+        person.slot.x !== slot.x ||
+        person.slot.z !== slot.z ||
+        person.slot.floor !== slot.floor
       ) {
-        person.group.position.set(slot.x, elevation(slot.floor), slot.z);
+        // Cancel any active walk/return path so returning agents never settle
+        // at obsolete desk coordinates after a layout shift.
+        this.cancelWalk(person, slot);
         membershipChanged = true;
       }
       nextPeople.set(slot.key, person);
@@ -385,7 +398,8 @@ export class Crew {
     const floorVisible = options?.floorVisible;
     const selectedPerson = selected ? this.people.get(selected) : undefined;
     const hoverPerson = hover ? this.people.get(hover) : undefined;
-    const activeSiblings = new Set<string>();
+    const activeSiblings = this.scratchActiveSiblings;
+    activeSiblings.clear();
     if (selectedPerson) {
       for (const sibling of selectedPerson.slot.siblings)
         activeSiblings.add(sibling);
@@ -439,6 +453,7 @@ export class Crew {
             p.path = undefined;
             p.elapsed = 0;
             this.passenger = undefined;
+            pos.set(s.x, elevation(s.floor), s.z);
           } else {
             p.back = true;
             p.step = path.length - 2;
