@@ -114,7 +114,10 @@ function truncateCompactLabel(
 }
 
 /** Strips structural DNS/mDNS/Tailscale suffixes while keeping raw IPs intact. */
-export function normalizeComputerHostName(displayName: string): string {
+export function normalizeComputerHostName(
+  displayName: string | null | undefined,
+): string {
+  if (typeof displayName !== "string") return "";
   const trimmed = displayName.trim();
   if (!trimmed) return "";
   const stripped = trimmed
@@ -125,9 +128,10 @@ export function normalizeComputerHostName(displayName: string): string {
 
 /** Extracts a concise teammate owner name (e.g., `Alice Wang` -> `Alice`). */
 export function deriveOwnerShortName(
-  displayName: string | undefined,
+  displayName: string | null | undefined,
 ): string | undefined {
-  const trimmed = displayName?.trim();
+  if (typeof displayName !== "string") return undefined;
+  const trimmed = displayName.trim();
   if (!trimmed) return undefined;
   const firstToken = trimmed.split(/\s+/u)[0] ?? trimmed;
   return truncateCompactLabel(firstToken, MAX_OWNER_LABEL_CHARS);
@@ -193,23 +197,38 @@ function longestSharedBoundaryPrefix(left: string, right: string): number {
  * `MacBook-Air` -> `Pro` and `Air`) without breaking unique names.
  */
 export function deriveShortComputerLabels(
-  computers: readonly {
-    readonly computer_id: string;
-    readonly display_name: string;
-    readonly owner_label?: string;
-  }[],
+  computers: readonly (
+    | {
+        readonly computer_id: string;
+        readonly display_name?: string | null;
+        readonly owner_label?: string | null;
+      }
+    | null
+    | undefined
+  )[],
 ): ReadonlyMap<string, string> {
-  const normalized = computers.map((computer) => {
+  const normalized: { id: string; base: string }[] = [];
+  for (const computer of computers ?? []) {
+    if (
+      !computer ||
+      typeof computer !== "object" ||
+      typeof computer.computer_id !== "string" ||
+      !computer.computer_id.trim()
+    ) {
+      continue;
+    }
     const host =
       normalizeComputerHostName(computer.display_name) || computer.computer_id;
-    const base = computer.owner_label
-      ? stripLeadingOwnerPrefix(host, computer.owner_label)
-      : host;
-    return {
+    const ownerLabel =
+      typeof computer.owner_label === "string"
+        ? computer.owner_label.trim()
+        : "";
+    const base = ownerLabel ? stripLeadingOwnerPrefix(host, ownerLabel) : host;
+    normalized.push({
       id: computer.computer_id,
       base,
-    };
-  });
+    });
+  }
 
   const proposed = new Map<string, string>();
   for (const entry of normalized) {
@@ -295,10 +314,22 @@ function collectRawComputers(
   options?: BuildComputerDirectoryOptions,
 ): RawComputerEntry[] {
   const byId = new Map<string, RawComputerEntry>();
-  for (const computer of ownedComputers) {
+  for (const computer of ownedComputers ?? []) {
+    if (
+      !computer ||
+      typeof computer !== "object" ||
+      typeof computer.computer_id !== "string" ||
+      !computer.computer_id.trim()
+    ) {
+      continue;
+    }
+    const displayName =
+      typeof computer.display_name === "string" && computer.display_name.trim()
+        ? computer.display_name
+        : computer.computer_id;
     byId.set(computer.computer_id, {
       computerId: computer.computer_id,
-      displayName: computer.display_name,
+      displayName,
       isRemoteTeammate: false,
       online: computer.status === "online",
       platform: computer.platform,
@@ -313,15 +344,21 @@ function collectRawComputers(
 
   const agentByActorId = new Map<string, TeamHubTenantAgent>();
   for (const agent of agents) {
-    if (agent?.actor?.id) {
-      agentByActorId.set(agent.actor.id, agent);
+    const actorId = agent?.actor?.id;
+    if (typeof actorId === "string" && actorId) {
+      agentByActorId.set(actorId, agent);
     }
   }
 
   const currentActorId = options?.currentActorId;
   for (const snapshot of availability) {
     const runtimeStatus = snapshot?.local_runtime_status;
-    if (!runtimeStatus?.computer_id) continue;
+    if (
+      typeof runtimeStatus?.computer_id !== "string" ||
+      !runtimeStatus.computer_id.trim()
+    ) {
+      continue;
+    }
     const computerId = runtimeStatus.computer_id;
     const existing = byId.get(computerId);
     if (existing && !existing.isRemoteTeammate) {
@@ -331,7 +368,9 @@ function collectRawComputers(
 
     const agent = agentByActorId.get(snapshot.actor_id);
     const ownerDisplayName =
-      agent?.created_by?.display_name?.trim() || undefined;
+      typeof agent?.created_by?.display_name === "string"
+        ? agent.created_by.display_name.trim() || undefined
+        : undefined;
     const createdByCurrentUser = Boolean(
       currentActorId && agent?.created_by?.id === currentActorId,
     );
@@ -339,7 +378,10 @@ function collectRawComputers(
     const ownerLabel = isRemoteTeammate
       ? deriveOwnerShortName(ownerDisplayName)
       : undefined;
-    const displayName = runtimeStatus.display_name?.trim() || computerId;
+    const displayName =
+      typeof runtimeStatus.display_name === "string"
+        ? runtimeStatus.display_name.trim() || computerId
+        : computerId;
     const online = runtimeStatus.computer_status === "online";
 
     if (!existing) {
@@ -549,17 +591,26 @@ export function hasUnownedLocalPlacement(
   agents: readonly TeamHubTenantAgent[],
   ownedComputers: readonly LocalComputerSummary[],
 ): boolean {
-  if (agents.length === 0) return false;
-  const ownedIds = new Set(
-    ownedComputers.map((computer) => computer.computer_id),
-  );
+  if (!Array.isArray(agents) || agents.length === 0) return false;
+  const ownedIds = new Set<string>();
+  for (const computer of ownedComputers ?? []) {
+    if (
+      computer &&
+      typeof computer === "object" &&
+      typeof computer.computer_id === "string" &&
+      computer.computer_id.trim()
+    ) {
+      ownedIds.add(computer.computer_id);
+    }
+  }
   return agents.some((agent) => {
     const placement = agent?.runtime?.placement;
     const computerId = placement?.computer_id;
     return (
       placement?.type === "local" &&
-      Boolean(computerId) &&
-      !ownedIds.has(computerId!)
+      typeof computerId === "string" &&
+      computerId.trim().length > 0 &&
+      !ownedIds.has(computerId)
     );
   });
 }
