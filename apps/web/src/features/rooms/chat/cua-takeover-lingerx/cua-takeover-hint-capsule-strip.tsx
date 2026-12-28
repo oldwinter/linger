@@ -52,8 +52,26 @@ export function CuaTakeoverHintCapsuleStrip({
   roomId,
 }: CuaTakeoverHintCapsuleStripProps) {
   const t = useT();
-  const capsuleId = capsule.capsuleId?.trim() ?? "";
-  const summary = sanitizeTakeoverCapsuleSummary(capsule.summary);
+  const safeCapsule = capsule && typeof capsule === "object" ? capsule : null;
+  const capsuleId =
+    typeof safeCapsule?.capsuleId === "string"
+      ? safeCapsule.capsuleId.trim()
+      : "";
+  const summary = sanitizeTakeoverCapsuleSummary(safeCapsule?.summary);
+  const appName =
+    typeof safeCapsule?.appName === "string" ? safeCapsule.appName.trim() : "";
+  const expiresAt =
+    typeof safeCapsule?.expiresAt === "string"
+      ? safeCapsule.expiresAt
+      : undefined;
+  const capsuleRoomId =
+    typeof safeCapsule?.roomId === "string" && safeCapsule.roomId.trim()
+      ? safeCapsule.roomId.trim()
+      : undefined;
+  const agentId =
+    typeof safeCapsule?.agentId === "string" && safeCapsule.agentId.trim()
+      ? safeCapsule.agentId.trim()
+      : undefined;
   const [settledId, setSettledId] = useState<string | null>(null);
   const [expiredId, setExpiredId] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<
@@ -71,8 +89,8 @@ export function CuaTakeoverHintCapsuleStrip({
   }, []);
 
   useEffect(() => {
-    if (!capsuleId || !capsule.expiresAt) return;
-    const expiresMs = Date.parse(capsule.expiresAt);
+    if (!capsuleId || !expiresAt) return;
+    const expiresMs = Date.parse(expiresAt);
     if (!Number.isFinite(expiresMs)) return;
     const delayMs = expiresMs - Date.now();
     if (delayMs <= 0) return;
@@ -87,23 +105,31 @@ export function CuaTakeoverHintCapsuleStrip({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [capsule.expiresAt, capsuleId]);
+  }, [expiresAt, capsuleId]);
 
   if (
-    capsule.sensitiveSkipped ||
+    !safeCapsule ||
+    safeCapsule.sensitiveSkipped ||
     !capsuleId ||
     !summary ||
     settledId === capsuleId ||
     expiredId === capsuleId ||
-    isTakeoverCapsuleExpired(capsule)
+    isTakeoverCapsuleExpired(safeCapsule)
   ) {
     return null;
   }
 
-  const effectiveRoomId = roomId ?? capsule.roomId;
+  const effectiveRoomId = roomId ?? capsuleRoomId;
 
   async function runCapsuleAction(kind: "remember" | "dismiss") {
-    if (busyRef.current || pendingAction !== null || !controlsAvailable) return;
+    if (
+      !safeCapsule ||
+      busyRef.current ||
+      pendingAction !== null ||
+      !controlsAvailable
+    ) {
+      return;
+    }
     busyRef.current = true;
     setPendingAction(kind);
     setActionError(null);
@@ -111,18 +137,18 @@ export function CuaTakeoverHintCapsuleStrip({
       const res =
         kind === "remember"
           ? onRemember
-            ? await onRemember(capsule)
+            ? await onRemember(safeCapsule)
             : await rememberCuaTakeoverHint({
                 capsuleId,
                 ...(effectiveRoomId ? { roomId: effectiveRoomId } : {}),
-                ...(capsule.agentId ? { agentId: capsule.agentId } : {}),
+                ...(agentId ? { agentId } : {}),
               })
           : onDismiss
-            ? await onDismiss(capsule)
+            ? await onDismiss(safeCapsule)
             : await dismissCuaTakeoverHint({
                 capsuleId,
                 ...(effectiveRoomId ? { roomId: effectiveRoomId } : {}),
-                ...(capsule.agentId ? { agentId: capsule.agentId } : {}),
+                ...(agentId ? { agentId } : {}),
               });
       if (!mountedRef.current) return;
       if (res && !res.ok) {
@@ -152,14 +178,14 @@ export function CuaTakeoverHintCapsuleStrip({
     <section
       aria-label={t(m.capsuleAriaLabel)}
       className={cn(
-        "mb-2 overflow-hidden rounded-xl border border-border bg-card shadow-xs transition-colors duration-150 motion-reduce:transition-none",
+        "mb-2 min-w-0 max-w-full overflow-hidden rounded-xl border border-border bg-card shadow-xs transition-colors duration-150 motion-reduce:transition-none",
         className,
       )}
       data-capsule-id={capsuleId}
       data-testid="cua-takeover-hint-capsule"
     >
-      <div className="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-        <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
+      <div className="flex min-w-0 max-w-full flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+        <div className="flex min-w-0 max-w-full flex-1 items-start gap-2.5 sm:items-center">
           <span
             aria-hidden="true"
             className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted/70 text-foreground/80 ring-1 ring-border sm:mt-0"
@@ -167,29 +193,30 @@ export function CuaTakeoverHintCapsuleStrip({
             <Icon icon={SparklesIcon} size={14} />
           </span>
 
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {capsule.appName ? (
+          <div className="min-w-0 max-w-full flex-1">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+              {appName ? (
                 <span
-                  className="inline-flex shrink-0 items-center rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                  className="inline-block min-w-0 max-w-full truncate rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium leading-4 text-muted-foreground"
                   data-testid="cua-takeover-hint-app"
+                  title={appName}
                 >
-                  {capsule.appName}
+                  {appName}
                 </span>
               ) : null}
               <p
-                className="min-w-0 text-xs font-medium leading-5 text-foreground"
+                className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-xs font-medium leading-5 text-foreground"
                 data-testid="cua-takeover-hint-summary"
               >
                 {summary}
               </p>
             </div>
-            <p className="mt-0.5 text-[11px] leading-4 text-muted-foreground">
+            <p className="mt-0.5 min-w-0 max-w-full break-words text-[11px] leading-4 text-muted-foreground">
               {t(m.capsulePrivacyHint)}
             </p>
             {actionError ? (
               <p
-                className="mt-1 text-[11px] leading-4 text-app-danger"
+                className="mt-1 min-w-0 max-w-full break-words text-[11px] leading-4 text-app-danger"
                 role="alert"
               >
                 {actionError}
@@ -198,7 +225,7 @@ export function CuaTakeoverHintCapsuleStrip({
           </div>
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 pl-9 sm:pl-0">
+        <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center gap-1.5 pl-9 sm:pl-0">
           <Button
             data-testid="cua-takeover-hint-remember"
             data-voice-risk="confirm"
