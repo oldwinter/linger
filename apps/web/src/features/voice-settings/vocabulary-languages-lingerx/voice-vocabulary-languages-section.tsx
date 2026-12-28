@@ -220,6 +220,10 @@ export function VoiceVocabularyAndLanguagesSection({
       latestSettings: VoiceSettingsWire,
     ) => PlannedPatch,
     errorMessage: string,
+    options?: {
+      readonly forceFresh?: boolean;
+      readonly skipEnsureFresh?: boolean;
+    },
   ): Promise<VocabularyMutationOutcome> {
     if (saveLockRef.current || !settingsLoaded) {
       return { ok: false };
@@ -235,7 +239,11 @@ export function VoiceVocabularyAndLanguagesSection({
         queryClient,
         requestTenantId,
         async ({ ensureFreshSettings, publishSettings }) => {
-          const latestSettings = await ensureFreshSettings(client, settings);
+          const latestSettings = options?.skipEnsureFresh
+            ? settings
+            : await ensureFreshSettings(client, settings, {
+                forceFresh: options?.forceFresh,
+              });
           const planned = planAction(requestTenantId, latestSettings);
           if (planned.kind !== "patch") {
             return planned;
@@ -336,6 +344,7 @@ export function VoiceVocabularyAndLanguagesSection({
           t,
         ),
       t(m.vocabSaveFailed),
+      { forceFresh: true },
     );
   }
 
@@ -366,6 +375,7 @@ export function VoiceVocabularyAndLanguagesSection({
         successMessage: t(m.spokenSaved),
       }),
       t(m.spokenSaveFailed),
+      { skipEnsureFresh: true },
     );
     return outcome.ok;
   }
@@ -381,6 +391,7 @@ export function VoiceVocabularyAndLanguagesSection({
         successMessage: t(m.summaryLanguageSaved),
       }),
       t(m.summaryLanguageSaveFailed),
+      { skipEnsureFresh: true },
     );
     return outcome.ok;
   }

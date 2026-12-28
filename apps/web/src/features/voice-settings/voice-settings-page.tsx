@@ -538,6 +538,7 @@ export function VoiceSettingsPage() {
                   computerId={computerId}
                   computerName={resolvedComputer?.display_name}
                   computerOffline={resolvedComputer?.status === "offline"}
+                  key={tenantId}
                   localInUse={savedSource === "local"}
                   onSwitchToCloud={switchToCloud}
                   tenantId={tenantId}

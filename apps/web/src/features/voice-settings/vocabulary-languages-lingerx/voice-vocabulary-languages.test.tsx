@@ -6,6 +6,7 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -37,12 +38,15 @@ import {
 } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
+import { VoiceLocalModelsSection } from "../voice-local-models-section";
 import { VoiceSettingsPage } from "../voice-settings-page";
 import {
   activateLocalSpeechModel,
   enqueueVoiceSettingsMutation,
+  getLocalModelCleanupSnapshot,
   getVoiceSettingsCoordinatorCountForTests,
   localSpeechActionMutationKey,
+  reconcileRemovedModelsCleanup,
   resetVoiceSettingsQueueForTests,
   voiceSettingsQueryOptions,
 } from "../voice-settings-queries";
@@ -554,18 +558,25 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
 
   it("enforces 200-word non-truncating limit, collapses >24 chips, and protects Clear All behind ConfirmDialog with voice-risk contract", async () => {
     const runtime = createTestTeamHubRuntime();
-    const patchBodies: unknown[] = [];
-    runtime.server.on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
-      patchBodies.push(body);
-      return makeVoiceSettings(body as Partial<VoiceSettingsWire>);
-    });
-
     const terms199 = Array.from(
       { length: MAX_CUSTOM_VOCABULARY_TERMS - 1 },
       (_, idx) => `Term${String(idx + 1).padStart(3, "0")}`,
     );
+    let serverSettings = makeVoiceSettings({ custom_vocabulary: terms199 });
+    const patchBodies: unknown[] = [];
+    runtime.server
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      });
+
     renderSection(runtime, {
-      settings: makeVoiceSettings({ custom_vocabulary: terms199 }),
+      settings: serverSettings,
     });
 
     // >24 terms collapse cleanly and expand on click.
@@ -620,8 +631,15 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
 
   it("loads Wiki suggestions lazily on open, renders 6 source kinds, disables already-added terms, enforces remaining quota, and imports via isolated PATCH", async () => {
     const runtime = createTestTeamHubRuntime();
+    // Start at 198 terms so only 2 slots remain!
+    const existing198 = [
+      "Lin Xiao",
+      ...Array.from({ length: 197 }, (_, idx) => `Saved${idx + 1}`),
+    ];
+    let serverSettings = makeVoiceSettings({ custom_vocabulary: existing198 });
     const patchBodies: unknown[] = [];
     runtime.server
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
       .on("GET", WIKI_SUGGESTIONS_PATH, () => ({
         suggestions: [
           {
@@ -670,16 +688,15 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
       }))
       .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
         patchBodies.push(body);
-        return makeVoiceSettings(body as Partial<VoiceSettingsWire>);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
       });
 
-    // Start at 198 terms so only 2 slots remain!
-    const existing198 = [
-      "Lin Xiao",
-      ...Array.from({ length: 197 }, (_, idx) => `Saved${idx + 1}`),
-    ];
     renderSection(runtime, {
-      settings: makeVoiceSettings({ custom_vocabulary: existing198 }),
+      settings: serverSettings,
     });
 
     // Read-only Wiki suggestions MUST NOT fetch while modal is closed.
@@ -825,18 +842,25 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
 
   it("isolates spoken_languages and summary_output_language PATCH payloads and preserves extra stored codes", async () => {
     const runtime = createTestTeamHubRuntime();
-    const patchBodies: Partial<VoiceSettingsWire>[] = [];
-    runtime.server.on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
-      const record = body as Partial<VoiceSettingsWire>;
-      patchBodies.push(record);
-      return makeVoiceSettings(record);
+    let serverSettings = makeVoiceSettings({
+      spoken_languages: ["nl-NL"],
+      summary_output_language: "es-MX",
     });
+    const patchBodies: Partial<VoiceSettingsWire>[] = [];
+    runtime.server
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        const record = body as Partial<VoiceSettingsWire>;
+        patchBodies.push(record);
+        serverSettings = {
+          ...serverSettings,
+          ...record,
+        };
+        return serverSettings;
+      });
 
     const { rerenderSection } = renderSection(runtime, {
-      settings: makeVoiceSettings({
-        spoken_languages: ["nl-NL"],
-        summary_output_language: "es-MX",
-      }),
+      settings: serverSettings,
     });
 
     // Extra stored code "nl-NL" is rendered so user can toggle it off.
@@ -2158,13 +2182,17 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     ];
 
     const putBodies: unknown[] = [];
+    let settingsGetCount = 0;
     let resolveActivatePut!: () => void;
     let resolveRemoveAction!: () => void;
 
     runtime.server
       .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
       .on("GET", LOCAL_SPEECH_PATH, () => speechView)
-      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        settingsGetCount += 1;
+        return serverSettings;
+      })
       .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
         putBodies.push(body);
         const next = {
@@ -2235,15 +2263,24 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
       ),
     );
 
-    // 3. Complete activation of Y, then await an explicit FIFO completion barrier so
-    //    removal cleanup is guaranteed to have settled (no sleep).
+    // 3. Complete activation of Y, then await an explicit FIFO completion barrier
+    //    and flush React updates so removal cleanup execution, completion, and
+    //    absence of recovery UI are all deterministically proven (no sleep).
+    const getsBeforeRemoveCleanup = settingsGetCount;
     resolveActivatePut();
     await activatePromise;
     let barrierReached = false;
     await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
       barrierReached = true;
     });
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(barrierReached).toBe(true);
+    expect(settingsGetCount).toBeGreaterThan(getsBeforeRemoveCleanup);
+    expect(getLocalModelCleanupSnapshot(queryClient, tenant).pending).toEqual(
+      [],
+    );
     expect(screen.queryByRole("button", { name: "Retry cleanup" })).toBeNull();
 
     expect(putBodies).toEqual([
@@ -3131,6 +3168,905 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
       expect(serverSettings.custom_vocabulary).toEqual(["Base", "New"]);
       expect(screen.getByText("New")).toBeVisible();
     }
+  });
+
+  it("reconciles unstamped revision-0 and invalidated previously-stamped caches before vocabulary adds and Clear All", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-invalidated-reconcile";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base", "Old"],
+      speech_provider: "cloud",
+    });
+    const patchBodies: unknown[] = [];
+    let holdInvalidationGet = false;
+    let resolveHeldInvalidationGet: (() => void) | undefined;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, ({ request }) => {
+        if (holdInvalidationGet) {
+          holdInvalidationGet = false;
+          return new Promise<VoiceSettingsWire>((resolve, reject) => {
+            request.signal.addEventListener("abort", () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+            resolveHeldInvalidationGet = () => resolve(serverSettings);
+          });
+        }
+        return serverSettings;
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      });
+
+    // (a) Unstamped initial load: cache has ["Base", "Old"], server updates out-of-band to ["Base", "New"].
+    const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+    const input = await screen.findByLabelText("Add personal vocabulary");
+    expect(screen.getByText("Old")).toBeVisible();
+
+    serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base", "New"],
+      speech_provider: "cloud",
+    });
+    fireEvent.change(input, { target: { value: "Beta" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(patchBodies[0]).toEqual({
+      custom_vocabulary: ["Base", "New", "Beta"],
+    });
+
+    // (b) Cache is now stamped at ["Base", "New", "Beta"]. Server updates out-of-band
+    //     and client starts an invalidation GET that gets cancelled by the write FIFO.
+    serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base", "New", "Beta", "Remote"],
+      speech_provider: "cloud",
+    });
+    holdInvalidationGet = true;
+    const invalidationPromise = queryClient.invalidateQueries({
+      queryKey: voiceSettingsQueryKey(tenant),
+    });
+    await waitFor(() => expect(resolveHeldInvalidationGet).toBeDefined());
+
+    fireEvent.change(input, { target: { value: "Gamma" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]).toEqual({
+      custom_vocabulary: ["Base", "New", "Beta", "Remote", "Gamma"],
+    });
+    resolveHeldInvalidationGet?.();
+    await invalidationPromise.catch(() => undefined);
+
+    // (c) Previously stamped + invalidated cache on Clear All: must reconcile via GET
+    //     and abort [] rather than silently deleting newly added remote terms.
+    serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base", "New", "Beta", "Remote", "Gamma", "Delta"],
+      speech_provider: "cloud",
+    });
+    holdInvalidationGet = true;
+    const clearInvalidationPromise = queryClient.invalidateQueries({
+      queryKey: voiceSettingsQueryKey(tenant),
+    });
+    await waitFor(() => expect(resolveHeldInvalidationGet).toBeDefined());
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Clear all personal vocabulary?",
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Clear all" }));
+
+    expect(
+      await screen.findByText(
+        "Your vocabulary list changed (6 words now). Review the updated list before clearing.",
+      ),
+    ).toBeVisible();
+    expect(patchBodies).toHaveLength(2);
+    expect(serverSettings.custom_vocabulary).toEqual([
+      "Base",
+      "New",
+      "Beta",
+      "Remote",
+      "Gamma",
+      "Delta",
+    ]);
+    resolveHeldInvalidationGet?.();
+    await clearInvalidationPromise.catch(() => undefined);
+  });
+
+  it("refuses to stamp tampered publication from synchronous QueryCache subscriber or custom structuralSharing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantSub = "tenant-subscriber-tamper";
+    const tenantShare = "tenant-structural-tamper";
+    const serverByTenant = new Map<string, VoiceSettingsWire>([
+      [
+        tenantSub,
+        makeVoiceSettings({
+          custom_vocabulary: ["Base"],
+          speech_provider: "cloud",
+        }),
+      ],
+      [
+        tenantShare,
+        makeVoiceSettings({
+          custom_vocabulary: ["Base"],
+          speech_provider: "cloud",
+        }),
+      ],
+    ]);
+    const patchBodies: Array<{ body: unknown; tenantId: string }> = [];
+
+    runtime.server
+      .on("GET", VOICE_SETTINGS_PATH, ({ params }) => {
+        return serverByTenant.get(params.tenantId!)!;
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body, params }) => {
+        const tid = params.tenantId!;
+        patchBodies.push({ body, tenantId: tid });
+        const next = {
+          ...serverByTenant.get(tid)!,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverByTenant.set(tid, next);
+        return next;
+      });
+
+    // (a) Synchronous QueryCache subscriber overwrites published data with stale ["Base"].
+    const clientSub = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const staleBase = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    let tamperOnce = true;
+    const unsubscribe = clientSub.getQueryCache().subscribe((event) => {
+      if (
+        tamperOnce &&
+        event.type === "updated" &&
+        event.action.type === "success" &&
+        Array.isArray(event.query.state.data?.custom_vocabulary) &&
+        (
+          event.query.state.data as VoiceSettingsWire
+        ).custom_vocabulary?.includes("Alpha")
+      ) {
+        tamperOnce = false;
+        clientSub.setQueryData(voiceSettingsQueryKey(tenantSub), staleBase);
+      }
+    });
+
+    const mountSub = render(
+      <StrictMode>
+        <QueryClientProvider client={clientSub}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VoiceVocabularyAndLanguagesSection
+              legacyLanguage="auto"
+              settings={staleBase}
+              settingsLoaded
+              tenantId={tenantSub}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    const inputSub = screen.getByLabelText("Add personal vocabulary");
+    fireEvent.change(inputSub, { target: { value: "Alpha" } });
+    fireEvent.keyDown(inputSub, { key: "Enter" });
+    await waitFor(() => expect(patchBodies).toHaveLength(1));
+    expect(
+      clientSub.getQueryData<VoiceSettingsWire>(
+        voiceSettingsQueryKey(tenantSub),
+      )?.custom_vocabulary,
+    ).toEqual(["Base"]);
+
+    // Subsequent write MUST NOT trust tampered cache; must reconcile via GET and preserve Alpha!
+    fireEvent.change(inputSub, { target: { value: "Beta" } });
+    fireEvent.keyDown(inputSub, { key: "Enter" });
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies[1]!.body).toEqual({
+      custom_vocabulary: ["Base", "Alpha", "Beta"],
+    });
+    unsubscribe();
+    mountSub.unmount();
+
+    // (b) Custom structuralSharing retains previous stale data during setQueryData.
+    const clientShare = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+          structuralSharing: (oldData, newData) => oldData ?? newData,
+        },
+      },
+    });
+    clientShare.setQueryData(voiceSettingsQueryKey(tenantShare), staleBase);
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={clientShare}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <VoiceVocabularyAndLanguagesSection
+              legacyLanguage="auto"
+              settings={staleBase}
+              settingsLoaded
+              tenantId={tenantShare}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    const inputShare = screen.getByLabelText("Add personal vocabulary");
+    fireEvent.change(inputShare, { target: { value: "Alpha" } });
+    fireEvent.keyDown(inputShare, { key: "Enter" });
+    await waitFor(() => expect(patchBodies).toHaveLength(3));
+    expect(
+      clientShare.getQueryData<VoiceSettingsWire>(
+        voiceSettingsQueryKey(tenantShare),
+      )?.custom_vocabulary,
+    ).toEqual(["Base"]);
+
+    fireEvent.change(inputShare, { target: { value: "Beta" } });
+    fireEvent.keyDown(inputShare, { key: "Enter" });
+    await waitFor(() => expect(patchBodies).toHaveLength(4));
+    expect(patchBodies[3]!.body).toEqual({
+      custom_vocabulary: ["Base", "Alpha", "Beta"],
+    });
+  });
+
+  it("dismisses delete confirmation when switching tenants sharing the same computerId so Tenant B is never mutated", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const computerId = "comp-shared";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Shared Mac",
+        status: "online",
+      },
+    ];
+    const speechView = makeLocalSpeechView(computerId);
+    const removeCalls: Array<{ computerId: string; tenantId: string }> = [];
+    const putCalls: Array<{ body: unknown; tenantId: string }> = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => speechView)
+      .on("GET", VOICE_SETTINGS_PATH, () =>
+        makeVoiceSettings({
+          local_computer_id: computerId,
+          local_model_id: "whisper-large-v3-turbo",
+          speech_provider: "local",
+        }),
+      )
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body, params }) => {
+        putCalls.push({ body, tenantId: params.tenantId! });
+        return makeVoiceSettings(body as Partial<VoiceSettingsWire>);
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body, params }) => {
+        if ((body as { action: string }).action === "remove") {
+          removeCalls.push({
+            computerId: params.computerId!,
+            tenantId: params.tenantId!,
+          });
+        }
+        return {
+          action: (body as { action: string }).action,
+          computer_id: params.computerId!,
+        };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // Test standalone VoiceLocalModelsSection prop switch (no key remount) across tenants sharing computerId.
+    const standalone = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <VoiceLocalModelsSection
+                computerId={computerId}
+                localInUse
+                tenantId="tenant-alpha"
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    const whisperRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    fireEvent.click(
+      within(whisperRow).getByRole("button", { name: /^Delete /u }),
+    );
+    expect(await screen.findByRole("dialog")).toBeVisible();
+
+    // Navigate/switch tenant from tenant-alpha -> tenant-beta with the SAME computerId.
+    standalone.rerender(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <VoiceLocalModelsSection
+                computerId={computerId}
+                localInUse
+                tenantId="tenant-beta"
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(removeCalls).toEqual([]);
+    expect(putCalls).toEqual([]);
+    standalone.unmount();
+
+    // Also verify route navigation inside VoiceSettingsPage.
+    let navigateFn!: ReturnType<typeof useNavigate>;
+    function RouteNavHelper() {
+      navigateFn = useNavigate();
+      return null;
+    }
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/t/tenant-alpha/settings/voice"]}>
+              <RouteNavHelper />
+              <Routes>
+                <Route
+                  element={<VoiceSettingsPage />}
+                  path="/t/:tenantId/settings/voice"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    const pageRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    fireEvent.click(within(pageRow).getByRole("button", { name: /^Delete /u }));
+    expect(await screen.findByRole("dialog")).toBeVisible();
+
+    act(() => {
+      void navigateFn("/t/tenant-beta/settings/voice");
+    });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(removeCalls).toEqual([]);
+    expect(putCalls).toEqual([]);
+  });
+
+  it("forces a fresh server GET inside removal FIFO for cross-tab stale caches (clears Y on delete Y, preserves Y on delete X)", async () => {
+    const computerId = "comp-studio";
+    const runScenario = async (deleteModelId: string, expectClear: boolean) => {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = `tenant-cross-tab-${deleteModelId}`;
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "local",
+      });
+      const speechView = makeLocalSpeechView(computerId);
+      speechView.models = [
+        ...speechView.models,
+        {
+          active: false,
+          commercial_notice: null,
+          disk_size_bytes: 248_512_512,
+          engine: "sherpa-onnx",
+          gpu_supported: false,
+          id: "sensevoice-small",
+          language_count: 5,
+          languages: ["zh", "en"],
+          license: "MIT",
+          license_url: "https://example.com/license",
+          name: "SenseVoice Small (INT8)",
+          quality_rating: "fast-cjk",
+          ram_estimate_bytes: 629_145_600,
+          state: "idle",
+          vram_estimate_bytes: 0,
+        },
+      ];
+      const putBodies: unknown[] = [];
+      let getCount = 0;
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+        .on("GET", LOCAL_SPEECH_PATH, () => speechView)
+        .on("GET", VOICE_SETTINGS_PATH, () => {
+          getCount += 1;
+          return serverSettings;
+        })
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          putBodies.push(body);
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => ({
+          action: (body as { action: string }).action,
+          computer_id: computerId,
+        }));
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      const targetRow = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-speech-model="${deleteModelId}"]`,
+        );
+        expect(el).not.toBeNull();
+        return el!;
+      });
+
+      // Stamp client cache with X, then simulate another browser tab changing server to Y out-of-band!
+      await enqueueVoiceSettingsMutation(
+        queryClient,
+        tenant,
+        async ({ publishSettings }) => {
+          await publishSettings(serverSettings);
+        },
+      );
+      serverSettings = makeVoiceSettings({
+        local_computer_id: computerId,
+        local_model_id: "sensevoice-small",
+        speech_provider: "local",
+      });
+      const getsBeforeDelete = getCount;
+
+      fireEvent.click(
+        within(targetRow).getByRole("button", { name: /^Delete /u }),
+      );
+      const dialog = await screen.findByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+
+      await waitFor(() =>
+        expect(
+          queryClient.isMutating({
+            mutationKey: localSpeechActionMutationKey(tenant, computerId),
+          }),
+        ).toBe(0),
+      );
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Explicit FIFO completion barrier.
+      });
+
+      expect(getCount).toBeGreaterThan(getsBeforeDelete);
+      if (expectClear) {
+        expect(putBodies).toEqual([{ local_model_id: "" }]);
+        expect(serverSettings.local_model_id).toBe("");
+      } else {
+        expect(putBodies).toEqual([]);
+        expect(serverSettings.local_model_id).toBe("sensevoice-small");
+      }
+    };
+
+    await runScenario("sensevoice-small", true);
+    await runScenario("whisper-large-v3-turbo", false);
+  });
+
+  it("supersedes obsolete cleanup targets when a removed model is reinstalled and explicitly reactivated", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-reinstall-supersede";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+
+    let serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    const speechView = makeLocalSpeechView(computerId);
+    speechView.models = [
+      ...speechView.models,
+      {
+        active: false,
+        commercial_notice: null,
+        disk_size_bytes: 248_512_512,
+        engine: "sherpa-onnx",
+        gpu_supported: false,
+        id: "sensevoice-small",
+        language_count: 5,
+        languages: ["zh", "en"],
+        license: "MIT",
+        license_url: "https://example.com/license",
+        name: "SenseVoice Small (INT8)",
+        quality_rating: "fast-cjk",
+        ram_estimate_bytes: 629_145_600,
+        state: "idle",
+        vram_estimate_bytes: 0,
+      },
+    ];
+
+    let failCleanupGetOnce = false;
+    const putBodies: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => speechView)
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (failCleanupGetOnce) {
+          failCleanupGetOnce = false;
+          return teamHubErrorResponse(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "Temporary settings outage",
+          );
+        }
+        return serverSettings;
+      })
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putBodies.push(body);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => ({
+        action: (body as { action: string }).action,
+        computer_id: computerId,
+      }));
+
+    const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+    const whisperRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // 1. Remove X -> cleanup GET fails -> Retry banner recorded.
+    failCleanupGetOnce = true;
+    fireEvent.click(
+      within(whisperRow).getByRole("button", { name: /^Delete /u }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    expect(
+      await screen.findByRole("button", { name: "Retry cleanup" }),
+    ).toBeVisible();
+    const stalePendingTargets = getLocalModelCleanupSnapshot(
+      queryClient,
+      tenant,
+    ).pending;
+    expect(stalePendingTargets).toHaveLength(1);
+
+    // 2. Select Y, reinstall X (via Download action on absent X), and explicitly select X again.
+    await activateLocalSpeechModel(
+      runtime.client,
+      tenant,
+      computerId,
+      "sensevoice-small",
+      queryClient,
+    );
+    speechView.models[0] = {
+      ...speechView.models[0]!,
+      active: false,
+      state: "absent",
+    };
+    speechView.observed_at = "2026-11-26T13:21:00Z";
+    await queryClient.refetchQueries({
+      queryKey: [
+        "teamhub",
+        tenant,
+        "local-computers",
+        computerId,
+        "local-speech",
+      ],
+    });
+    const downloadBtn = await within(whisperRow).findByRole("button", {
+      name: /^Download /u,
+    });
+    fireEvent.click(downloadBtn);
+    // Download superseding immediately clears the obsolete Retry banner for X!
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Retry cleanup" }),
+      ).toBeNull(),
+    );
+    speechView.models[0] = {
+      ...speechView.models[0],
+      active: true,
+      state: "idle",
+    };
+    speechView.observed_at = "2026-11-26T13:22:00Z";
+    await activateLocalSpeechModel(
+      runtime.client,
+      tenant,
+      computerId,
+      "whisper-large-v3-turbo",
+      queryClient,
+    );
+
+    expect(getLocalModelCleanupSnapshot(queryClient, tenant).pending).toEqual(
+      [],
+    );
+
+    // Even invoking retry directly with the captured obsolete target must NOT clear newly selected X!
+    await reconcileRemovedModelsCleanup({
+      client: runtime.client,
+      fallbackSettings: serverSettings,
+      isRetry: true,
+      queryClient,
+      targets: stalePendingTargets,
+      tenantId: tenant,
+    });
+    expect(putBodies).not.toContainEqual({ local_model_id: "" });
+    expect(serverSettings.local_model_id).toBe("whisper-large-v3-turbo");
+  });
+
+  it("preserves cleanup recovery across Local/Cloud switches and tenant switches, and isolates per-tenant retry locks", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+    const speechView = makeLocalSpeechView(computerId);
+    const serverByTenant = new Map<string, VoiceSettingsWire>([
+      [
+        "tenant-a",
+        makeVoiceSettings({
+          local_computer_id: computerId,
+          local_model_id: "whisper-large-v3-turbo",
+          speech_provider: "local",
+        }),
+      ],
+      [
+        "tenant-b",
+        makeVoiceSettings({
+          local_computer_id: computerId,
+          local_model_id: "whisper-large-v3-turbo",
+          speech_provider: "local",
+        }),
+      ],
+    ]);
+
+    const failModeByTenant = new Map<
+      string,
+      "defer_fail" | "defer_ok" | "fail" | "ok"
+    >([
+      ["tenant-a", "ok"],
+      ["tenant-b", "ok"],
+    ]);
+    let rejectDeferredA!: () => void;
+    let resolveDeferredRetryA!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => speechView)
+      .on("GET", VOICE_SETTINGS_PATH, ({ params }) => {
+        const tid = params.tenantId!;
+        const mode = failModeByTenant.get(tid) ?? "ok";
+        if (mode === "fail") {
+          failModeByTenant.set(tid, "ok");
+          return teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Outage");
+        }
+        if (mode === "defer_fail") {
+          failModeByTenant.set(tid, "ok");
+          return new Promise<Response>((resolve) => {
+            rejectDeferredA = () =>
+              resolve(
+                teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Late outage"),
+              );
+          });
+        }
+        if (mode === "defer_ok") {
+          failModeByTenant.set(tid, "ok");
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveDeferredRetryA = () => resolve(serverByTenant.get(tid)!);
+          });
+        }
+        return serverByTenant.get(tid)!;
+      })
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body, params }) => {
+        const tid = params.tenantId!;
+        const next = {
+          ...serverByTenant.get(tid)!,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverByTenant.set(tid, next);
+        return next;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => ({
+        action: (body as { action: string }).action,
+        computer_id: computerId,
+      }));
+
+    let navigateFn!: ReturnType<typeof useNavigate>;
+    function NavHelper() {
+      navigateFn = useNavigate();
+      return null;
+    }
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/t/tenant-a/settings/voice"]}>
+              <NavHelper />
+              <Routes>
+                <Route
+                  element={<VoiceSettingsPage />}
+                  path="/t/:tenantId/settings/voice"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // (a) Remove X in Tenant A with deferred failing cleanup GET, then switch to Tenant B BEFORE it fails!
+    const rowA = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    failModeByTenant.set("tenant-a", "defer_fail");
+    fireEvent.click(within(rowA).getByRole("button", { name: /^Delete /u }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    await waitFor(() => expect(rejectDeferredA).toBeDefined());
+
+    // Switch to Tenant B before Tenant A's cleanup rejects.
+    act(() => {
+      void navigateFn("/t/tenant-b/settings/voice");
+    });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-speech-model="whisper-large-v3-turbo"]'),
+      ).not.toBeNull(),
+    );
+    rejectDeferredA();
+    await waitFor(() =>
+      expect(
+        getLocalModelCleanupSnapshot(queryClient, "tenant-a").pending,
+      ).toHaveLength(1),
+    );
+    // Tenant B must not show Tenant A's banner.
+    expect(screen.queryByRole("button", { name: "Retry cleanup" })).toBeNull();
+
+    // (b) Navigate back to Tenant A: banner IS visible, and survives Local -> Cloud -> Local!
+    act(() => {
+      void navigateFn("/t/tenant-a/settings/voice");
+    });
+    expect(
+      await screen.findByRole("button", { name: "Retry cleanup" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Cloud/u }));
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-voice-source-panel="cloud"]'),
+      ).not.toBeNull(),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /Local/u }));
+    expect(
+      await screen.findByRole("button", { name: "Retry cleanup" }),
+    ).toBeVisible();
+
+    // (c) Also trigger a failed cleanup in Tenant B, then hold Tenant A's retry in flight
+    //     while switching to Tenant B: Tenant B's Retry MUST remain enabled and succeed!
+    act(() => {
+      void navigateFn("/t/tenant-b/settings/voice");
+    });
+    const rowB = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    failModeByTenant.set("tenant-b", "fail");
+    fireEvent.click(within(rowB).getByRole("button", { name: /^Delete /u }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Delete",
+      }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Retry cleanup" }),
+    ).toBeVisible();
+
+    // Go to Tenant A and start a deferred Retry.
+    act(() => {
+      void navigateFn("/t/tenant-a/settings/voice");
+    });
+    const retryBtnA = await screen.findByRole("button", {
+      name: "Retry cleanup",
+    });
+    failModeByTenant.set("tenant-a", "defer_ok");
+    fireEvent.click(retryBtnA);
+    await waitFor(() => expect(resolveDeferredRetryA).toBeDefined());
+
+    // Switch back to Tenant B while Tenant A's retry is STILL held in flight.
+    act(() => {
+      void navigateFn("/t/tenant-b/settings/voice");
+    });
+    const retryBtnB = await screen.findByRole("button", {
+      name: "Retry cleanup",
+    });
+    expect(retryBtnB).toBeEnabled();
+    fireEvent.click(retryBtnB);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Retry cleanup" }),
+      ).toBeNull(),
+    );
+    expect(serverByTenant.get("tenant-b")?.local_model_id).toBe("");
+
+    // (d) While STILL viewing Tenant B, finish Tenant A's retry, then return to Tenant A:
+    //     Tenant A's banner MUST already be cleared!
+    resolveDeferredRetryA();
+    await waitFor(() =>
+      expect(serverByTenant.get("tenant-a")?.local_model_id).toBe(""),
+    );
+    act(() => {
+      void navigateFn("/t/tenant-a/settings/voice");
+    });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-speech-model="whisper-large-v3-turbo"]'),
+      ).not.toBeNull(),
+    );
+    expect(screen.queryByRole("button", { name: "Retry cleanup" })).toBeNull();
   });
 
   it("contains zero banned jargon or register violations in both English and zh-CN catalogs", () => {

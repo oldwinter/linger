@@ -4,7 +4,15 @@ import {
   RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -66,13 +74,17 @@ import {
   activateLocalSpeechModel,
   actOnLocalComputerSpeech,
   DEFAULT_VOICE_SETTINGS,
-  enqueueVoiceSettingsMutation,
+  getLocalModelCleanupSnapshot,
   localSpeechActionMutationKey,
   localSpeechQueryKey,
   localSpeechQueryOptions,
-  putVoiceSettings,
+  markLocalModelCleanupObservedAbsent,
+  reconcileRemovedModelsCleanup,
+  recordLocalModelRemoval,
   refreshLocalComputerSpeech,
   refreshVoiceMediaPolicy,
+  subscribeLocalModelCleanup,
+  supersedeLocalModelCleanup,
   visibleLocalSpeechModels,
   voiceSettingsQueryKey,
   voiceSettingsQueryOptions,
@@ -104,13 +116,8 @@ interface LocalSpeechActionVariables {
   requestTenantId?: string;
 }
 
-interface PendingRemovedModelCleanup {
-  readonly computerId: string;
-  readonly modelId: string;
-  readonly tenantId: string;
-}
-
 interface LocalSpeechActionContext {
+  removedObservedAt?: string;
   requestedFrom: RequestedVoiceModelSnapshot;
   seq?: number;
 }
@@ -118,6 +125,7 @@ interface LocalSpeechActionContext {
 interface UseLocalSpeechModelVariables {
   computerId: string;
   model: TeamHubLocalSpeechModel;
+  requestTenantId?: string;
 }
 
 interface UseLocalSpeechModelContext {
@@ -125,8 +133,9 @@ interface UseLocalSpeechModelContext {
 }
 
 interface ScopedSpeechModelTarget {
-  computerId: string;
-  model: TeamHubLocalSpeechModel;
+  readonly computerId: string;
+  readonly model: TeamHubLocalSpeechModel;
+  readonly tenantId: string;
 }
 
 /**
@@ -152,45 +161,44 @@ export function VoiceLocalModelsSection({
   >({});
   const [deleteTarget, setDeleteTarget] =
     useState<ScopedSpeechModelTarget | null>(null);
-  const [dialogComputerId, setDialogComputerId] = useState(computerId);
-  if (dialogComputerId !== computerId) {
-    setDialogComputerId(computerId);
+  const dialogScopeKey = `${tenantId}\u0000${computerId ?? ""}`;
+  const [trackedDialogScopeKey, setTrackedDialogScopeKey] =
+    useState(dialogScopeKey);
+  if (trackedDialogScopeKey !== dialogScopeKey) {
+    setTrackedDialogScopeKey(dialogScopeKey);
     if (deleteTarget !== null) setDeleteTarget(null);
   }
   const [refreshingByComputer, setRefreshingByComputer] = useState<
     Record<string, number>
   >({});
-  const [failedCleanups, setFailedCleanups] = useState<
-    readonly PendingRemovedModelCleanup[]
-  >([]);
-  const [retryingCleanup, setRetryingCleanup] = useState(false);
-  const mountedRef = useRef(true);
   const activeTenantRef = useRef(tenantId);
-  const cleanupRetryLockRef = useRef(false);
+  const activeComputerRef = useRef(computerId);
 
   useEffect(() => {
-    mountedRef.current = true;
     activeTenantRef.current = tenantId;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, [tenantId]);
+    activeComputerRef.current = computerId;
+  }, [computerId, tenantId]);
 
-  function setRetryingCleanupIfMounted(next: boolean) {
-    if (mountedRef.current) {
-      setRetryingCleanup(next);
-    }
-  }
-
-  const activeFailedCleanups = failedCleanups.filter(
-    (entry) => entry.tenantId === tenantId,
+  const subscribeCleanup = useCallback(
+    (onStoreChange: () => void) =>
+      subscribeLocalModelCleanup(queryClient, tenantId, onStoreChange),
+    [queryClient, tenantId],
   );
+  const cleanupSnapshot = useSyncExternalStore(
+    subscribeCleanup,
+    () => getLocalModelCleanupSnapshot(queryClient, tenantId),
+    () => getLocalModelCleanupSnapshot(queryClient, tenantId),
+  );
+  const activeFailedCleanups = cleanupSnapshot.pending;
+  const retryingCleanup = cleanupSnapshot.retrying;
 
   const actionError = computerId
     ? (actionErrorByComputer[computerId] ?? null)
     : null;
   const activeDeleteTarget =
-    deleteTarget && deleteTarget.computerId === computerId
+    deleteTarget &&
+    deleteTarget.tenantId === tenantId &&
+    deleteTarget.computerId === computerId
       ? deleteTarget
       : null;
 
@@ -260,83 +268,49 @@ export function VoiceLocalModelsSection({
     view,
   );
 
-  async function reconcileRemovedModelsSelection(
-    targetTenantId: string,
-    targets: readonly PendingRemovedModelCleanup[],
-    isRetry: boolean,
-  ) {
-    if (targets.length === 0) return;
-    if (isRetry) {
-      if (cleanupRetryLockRef.current) return;
-      cleanupRetryLockRef.current = true;
-      setRetryingCleanupIfMounted(true);
+  useEffect(() => {
+    if (
+      !computerId ||
+      !view?.available ||
+      cleanupSnapshot.pending.length === 0
+    ) {
+      return;
     }
-    try {
-      await enqueueVoiceSettingsMutation(
-        queryClient,
-        targetTenantId,
-        async ({ ensureFreshSettings, publishSettings }) => {
-          const latestSettings = await ensureFreshSettings(client, settings);
-          const stillTargetsRemovedModel = targets.some((target) => {
-            const matchesConfiguredComputer =
-              !latestSettings.local_computer_id ||
-              latestSettings.local_computer_id === target.computerId;
-            return (
-              matchesConfiguredComputer &&
-              latestSettings.local_model_id === target.modelId
-            );
-          });
-          if (!stillTargetsRemovedModel) {
-            return;
-          }
-          // The Human's Cloud or Local choice stays; only the removed model
-          // stops being the saved one.
-          const updated = await putVoiceSettings(client, targetTenantId, {
-            local_model_id: "",
-          });
-          await publishSettings(updated);
-          await refreshVoiceMediaPolicy(client, targetTenantId);
-        },
-      );
-      if (mountedRef.current && activeTenantRef.current === targetTenantId) {
-        const resolvedKeys = new Set(
-          targets.map(
-            (item) => `${item.tenantId}:${item.computerId}:${item.modelId}`,
-          ),
-        );
-        setFailedCleanups((current) =>
-          current.filter(
-            (item) =>
-              !resolvedKeys.has(
-                `${item.tenantId}:${item.computerId}:${item.modelId}`,
-              ),
-          ),
+    const modelsById = new Map(
+      voiceInventoryItems(view.models).map((item) => [item.id, item]),
+    );
+    for (const pending of cleanupSnapshot.pending) {
+      if (pending.computerId !== computerId) continue;
+      const model = modelsById.get(pending.modelId);
+      if (!model) continue;
+      if (model.state === "absent") {
+        if (!pending.observedAbsent) {
+          markLocalModelCleanupObservedAbsent(
+            queryClient,
+            tenantId,
+            computerId,
+            pending.modelId,
+          );
+        }
+      } else if (
+        model.state === "downloading" ||
+        pending.observedAbsent ||
+        (pending.removedObservedAt !== undefined &&
+          view.observed_at !== undefined &&
+          view.observed_at > pending.removedObservedAt &&
+          (model.state === "idle" ||
+            model.state === "loaded" ||
+            model.state === "loading"))
+      ) {
+        supersedeLocalModelCleanup(
+          tenantId,
+          computerId,
+          pending.modelId,
+          queryClient,
         );
       }
-    } catch {
-      if (mountedRef.current && activeTenantRef.current === targetTenantId) {
-        setFailedCleanups((current) => {
-          const existingKeys = new Set(
-            current.map(
-              (item) => `${item.tenantId}:${item.computerId}:${item.modelId}`,
-            ),
-          );
-          const additions = targets.filter(
-            (item) =>
-              !existingKeys.has(
-                `${item.tenantId}:${item.computerId}:${item.modelId}`,
-              ),
-          );
-          return additions.length > 0 ? [...current, ...additions] : current;
-        });
-      }
-    } finally {
-      if (isRetry) {
-        cleanupRetryLockRef.current = false;
-        setRetryingCleanupIfMounted(false);
-      }
     }
-  }
+  }, [cleanupSnapshot.pending, computerId, queryClient, tenantId, view]);
 
   const actionMutation = useMutation<
     unknown,
@@ -390,7 +364,8 @@ export function VoiceLocalModelsSection({
       }
       setComputerActionError(targetComputerId, speechActionErrorCopy(code, t));
     },
-    onMutate: ({ computerId: targetComputerId, request }) => {
+    onMutate: ({ computerId: targetComputerId, request, requestTenantId }) => {
+      const actionTenantId = requestTenantId ?? tenantId;
       clearComputerActionError(targetComputerId);
       const seq = request.model_id
         ? actionState.beginAction(
@@ -400,11 +375,17 @@ export function VoiceLocalModelsSection({
           )
         : undefined;
       const targetView = queryClient.getQueryData<TeamHubLocalSpeechView>(
-        localSpeechQueryKey(tenantId, targetComputerId),
+        localSpeechQueryKey(actionTenantId, targetComputerId),
       );
+      const resolvedView =
+        targetView ??
+        (actionTenantId === tenantId && targetComputerId === computerId
+          ? view
+          : undefined);
       return {
+        removedObservedAt: resolvedView?.observed_at,
         requestedFrom: requestedVoiceModelSnapshot(
-          targetView ?? (targetComputerId === computerId ? view : undefined),
+          resolvedView,
           request.model_id,
         ),
         seq,
@@ -415,6 +396,7 @@ export function VoiceLocalModelsSection({
       { computerId: targetComputerId, request, requestTenantId },
       context,
     ) => {
+      const actionTenantId = requestTenantId ?? tenantId;
       if (request.model_id) {
         actionState.recordAccepted({
           action: request.action,
@@ -424,27 +406,42 @@ export function VoiceLocalModelsSection({
           seq: context.seq,
         });
       }
-      if (request.action === "remove" && request.model_id) {
-        const cleanupTenantId = requestTenantId ?? tenantId;
-        void reconcileRemovedModelsSelection(
-          cleanupTenantId,
-          [
-            {
-              computerId: targetComputerId,
-              modelId: request.model_id,
-              tenantId: cleanupTenantId,
-            },
-          ],
-          false,
+      if (
+        request.model_id &&
+        (request.action === "download" || request.action === "load")
+      ) {
+        supersedeLocalModelCleanup(
+          actionTenantId,
+          targetComputerId,
+          request.model_id,
+          queryClient,
         );
+      }
+      if (request.action === "remove" && request.model_id) {
+        const removalTarget = recordLocalModelRemoval(
+          queryClient,
+          actionTenantId,
+          targetComputerId,
+          request.model_id,
+          context.removedObservedAt,
+        );
+        void reconcileRemovedModelsCleanup({
+          client,
+          fallbackSettings: settings,
+          isRetry: false,
+          queryClient,
+          targets: [removalTarget],
+          tenantId: actionTenantId,
+        });
       }
     },
     onSettled: (
       _accepted,
       _error,
-      { computerId: targetComputerId, request },
+      { computerId: targetComputerId, request, requestTenantId },
       context,
     ) => {
+      const actionTenantId = requestTenantId ?? tenantId;
       if (request.model_id) {
         actionState.clearPending(
           targetComputerId,
@@ -455,10 +452,10 @@ export function VoiceLocalModelsSection({
       }
       if (targetComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localSpeechQueryKey(tenantId, targetComputerId),
+          queryKey: localSpeechQueryKey(actionTenantId, targetComputerId),
         });
       }
-      void refreshVoiceMediaPolicy(client, tenantId);
+      void refreshVoiceMediaPolicy(client, actionTenantId);
     },
   });
 
@@ -468,11 +465,15 @@ export function VoiceLocalModelsSection({
     UseLocalSpeechModelVariables,
     UseLocalSpeechModelContext
   >({
-    mutationFn: async ({ computerId: targetComputerId, model }) => {
+    mutationFn: async ({
+      computerId: targetComputerId,
+      model,
+      requestTenantId,
+    }) => {
       if (!targetComputerId) throw new Error("No computer selected");
       return activateLocalSpeechModel(
         client,
-        tenantId,
+        requestTenantId ?? tenantId,
         targetComputerId,
         model.id,
         queryClient,
@@ -493,19 +494,31 @@ export function VoiceLocalModelsSection({
       const seq = actionState.beginAction(targetComputerId, model.id, "use");
       return { seq };
     },
+    onSuccess: (
+      _result,
+      { computerId: targetComputerId, model, requestTenantId },
+    ) => {
+      supersedeLocalModelCleanup(
+        requestTenantId ?? tenantId,
+        targetComputerId,
+        model.id,
+        queryClient,
+      );
+    },
     onSettled: (
       _accepted,
       _error,
-      { computerId: targetComputerId, model },
+      { computerId: targetComputerId, model, requestTenantId },
       context,
     ) => {
+      const actionTenantId = requestTenantId ?? tenantId;
       actionState.clearPending(targetComputerId, model.id, context?.seq);
       void queryClient.invalidateQueries({
-        queryKey: voiceSettingsQueryKey(tenantId),
+        queryKey: voiceSettingsQueryKey(actionTenantId),
       });
       if (targetComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localSpeechQueryKey(tenantId, targetComputerId),
+          queryKey: localSpeechQueryKey(actionTenantId, targetComputerId),
         });
       }
     },
@@ -562,6 +575,7 @@ export function VoiceLocalModelsSection({
         include_gpu_engine: settings.use_gpu && model.gpu_supported,
         model_id: model.id,
       },
+      requestTenantId: tenantId,
     });
   }
 
@@ -575,12 +589,13 @@ export function VoiceLocalModelsSection({
     actionMutation.mutate({
       computerId,
       request: { action: "cancel", model_id: model.id },
+      requestTenantId: tenantId,
     });
   }
 
   function handleUse(model: TeamHubLocalSpeechModel) {
     if (!computerId) return;
-    useModelMutation.mutate({ computerId, model });
+    useModelMutation.mutate({ computerId, model, requestTenantId: tenantId });
   }
 
   function handleRetryLoad(model: TeamHubLocalSpeechModel) {
@@ -588,17 +603,31 @@ export function VoiceLocalModelsSection({
     actionMutation.mutate({
       computerId,
       request: { action: "load", model_id: model.id },
+      requestTenantId: tenantId,
     });
   }
 
   function handleConfirmDelete() {
     if (!activeDeleteTarget) return;
-    const { computerId: targetComputerId, model: target } = activeDeleteTarget;
+    const {
+      computerId: targetComputerId,
+      model: target,
+      tenantId: targetTenantId,
+    } = activeDeleteTarget;
+    if (
+      targetTenantId !== tenantId ||
+      targetComputerId !== computerId ||
+      targetTenantId !== activeTenantRef.current ||
+      targetComputerId !== activeComputerRef.current
+    ) {
+      setDeleteTarget(null);
+      return;
+    }
     setDeleteTarget(null);
     actionMutation.mutate({
       computerId: targetComputerId,
       request: { action: "remove", model_id: target.id },
-      requestTenantId: tenantId,
+      requestTenantId: targetTenantId,
     });
   }
 
@@ -849,11 +878,14 @@ export function VoiceLocalModelsSection({
             data-voice-risk="confirm"
             loading={retryingCleanup}
             onClick={() => {
-              void reconcileRemovedModelsSelection(
+              void reconcileRemovedModelsCleanup({
+                client,
+                fallbackSettings: settings,
+                isRetry: true,
+                queryClient,
+                targets: activeFailedCleanups,
                 tenantId,
-                activeFailedCleanups,
-                true,
-              );
+              });
             }}
             size="compact"
             tone="secondary"
@@ -904,7 +936,7 @@ export function VoiceLocalModelsSection({
               loadFailed={runtimeFailed && model.id === failedModelId}
               model={model}
               onCancel={() => handleCancel(model)}
-              onDelete={() => setDeleteTarget({ computerId, model })}
+              onDelete={() => setDeleteTarget({ computerId, model, tenantId })}
               onDownload={() => handleDownload(model)}
               onUse={() => handleUse(model)}
               pendingAction={pendingAction}
