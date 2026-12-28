@@ -2506,3 +2506,85 @@ COMMIT;
 		}
 	}
 }
+
+// TestGetRoomLastConversationAtHistoryPostgres grows unrelated rooms while
+// keeping the buried conversation and its 100,001-row runtime tail fixed.
+func TestGetRoomLastConversationAtHistoryPostgres(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	pool := quietWakeOpenIsolatedPool(t)
+	ctx := t.Context()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, sql, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`SET TIME ZONE 'UTC';
+SET max_parallel_workers_per_gather=2;
+SET random_page_cost=4;
+SET seq_page_cost=1;
+INSERT INTO accounts(id,email,password_hash) VALUES ('acct_1','history@plan.test','hash');
+INSERT INTO actors(id,tenant_id,kind,display_name,account_id)
+VALUES ('actor_human_1','tenant_1','human','Human','acct_1');
+INSERT INTO rooms(id,tenant_id,name,created_by_actor_id)
+SELECT r,'tenant_1',r,'actor_human_1'
+FROM unnest(ARRAY['allfilt','humantip','noqual','hot','cold','tiny','chatter','noise']) t(r)`)
+	seed := func(rooms string) {
+		t.Helper()
+		exec(`INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,message_kind,created_at)
+SELECT r||'_'||g,'tenant_1',r,'actor_human_1','hi','[{"type":"text","content":"hi"}]',
+       CASE WHEN g=hit OR r='hot' THEN 'conversation' ELSE 'agent_runtime' END,
+       '2026-01-01'::timestamptz+g*interval '1 second'
+FROM (VALUES ` + rooms + `) rooms(r,n,hit)
+CROSS JOIN LATERAL generate_series(1,n) g`)
+		exec("VACUUM ANALYZE messages")
+	}
+	seed(`('hot',8000,1),('cold',120,1),('tiny',1,1),('chatter',36,3),('noise',8000,0),('allfilt',100002,1)`)
+	capture := &sqlCaptureDB{pool: pool}
+	if _, err := store.New(capture).GetRoomLastConversationAt(ctx, "tiny"); err != nil {
+		t.Fatal(err)
+	}
+	at := func(seconds int) pgtype.Timestamptz {
+		return pgtype.Timestamptz{Time: time.Date(2026, 1, 1, 0, 0, seconds, 0, time.UTC), Valid: true}
+	}
+	check := func(stage, room string, want pgtype.Timestamptz, maxVisits float64, maxBuffers int64) {
+		t.Helper()
+		for _, profile := range []struct{ name, settings string }{
+			{"default", "SET work_mem='4MB'; SET hash_mem_multiplier=2"},
+			{"low", "SET work_mem='256kB'; SET hash_mem_multiplier=1"},
+		} {
+			exec(profile.settings)
+			for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+				t.Run(stage+"/"+room+"/"+profile.name+"/"+mode, func(t *testing.T) {
+					got, rows, err := quietWakeQueryPrepared(ctx, conn, mode, "history_result", capture.lastSQL, room)
+					if err != nil || rows != 1 || !quietWakeTimestamptzEqual(got, want) {
+						t.Fatalf("got %s (%d rows, %v), want one %s", quietWakeFormatTimestamptz(got), rows, err, quietWakeFormatTimestamptz(want))
+					}
+					res, err := quietWakeExplainPreparedJSON(ctx, conn, mode, "history_plan", capture.lastSQL, room)
+					if err != nil {
+						t.Fatal(err)
+					}
+					p := res.Envelope.Plan
+					stats := quietWakeCollectPGStats(p)
+					buffers := p.SharedHitBlks + p.SharedReadBlks
+					t.Logf("visits=%.0f buffers=%d temp=%d/%d max_loops=%.0f", stats.TotalVisits, buffers, p.TempReadBlks, p.TempWrittenBlks, stats.MaxLoops)
+					if stats.TotalVisits > maxVisits || buffers > maxBuffers || p.TempReadBlks != 0 || p.TempWrittenBlks != 0 {
+						t.Errorf("history exceeded %.0f visits, %d buffers or zero temporary blocks", maxVisits, maxBuffers)
+					}
+				})
+			}
+		}
+	}
+	// Allow one index entry and one heap visit per target message plus
+	// bounded probes. A scan of all 316,161 rows cannot meet this budget.
+	check("before", "allfilt", at(1), 220000, 5000)
+	seed(`('humantip',100001,100001),('noqual',100001,0)`)
+	check("after", "allfilt", at(1), 220000, 5000)
+	check("after", "noqual", pgtype.Timestamptz{Valid: true, InfinityModifier: pgtype.NegativeInfinity}, 220000, 5000)
+	check("after", "humantip", at(100001), 250, 40)
+}

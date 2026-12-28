@@ -64,6 +64,20 @@ recent AS MATERIALIZED (
 boundary AS MATERIALIZED (
   SELECT r.created_at, r.id FROM recent r ORDER BY r.created_at, r.id LIMIT 1
 ),
+-- Read the oldest key only on fallback. Two time ranges keep the bitmap
+-- smaller when messages from many rooms share the same heap pages.
+history_bounds AS MATERIALIZED (
+  SELECT f.created_at AS first_at, b.created_at AS last_at, b.id,
+    CASE
+      WHEN NOT isfinite(f.created_at) OR NOT isfinite(b.created_at) THEN f.created_at
+      -- Halve the span before making an interval, which could otherwise overflow.
+      ELSE f.created_at + (extract(epoch FROM b.created_at) - extract(epoch FROM f.created_at)) / 2 * interval '1 second'
+    END AS mid_at
+  FROM boundary b CROSS JOIN (
+    SELECT m.created_at FROM messages m WHERE m.room_id=(SELECT target.id FROM target)
+    ORDER BY m.created_at, m.id LIMIT 1
+  ) f
+),
 room_conv AS MATERIALIZED (
   SELECT m.id, m.created_at, m.author_actor_id, m.local_run_id, a.kind AS author_kind
   FROM (
@@ -71,11 +85,21 @@ room_conv AS MATERIALIZED (
     FROM recent r WHERE r.message_kind='conversation'
     UNION ALL
     SELECT h.id, h.created_at, h.author_actor_id, h.local_run_id
-    -- Separate the two index ranges so PG can combine their bitmaps when
-    -- a room's messages are scattered across many heap pages.
-    FROM boundary b JOIN messages h
-      ON h.created_at < b.created_at OR (h.created_at=b.created_at AND h.id < b.id)
-    WHERE h.room_id=(SELECT target.id FROM target) AND h.message_kind='conversation'
+    FROM history_bounds b
+    CROSS JOIN LATERAL (VALUES
+      (b.first_at, b.mid_at, false),
+      (b.mid_at, b.last_at, true)
+    ) part(lo, hi, final_part)
+    -- Keep each bounded lookup parameterized. Flattening this join lets
+    -- PostgreSQL scan unrelated rooms before applying the time bounds.
+    CROSS JOIN LATERAL (
+      SELECT m.id, m.created_at, m.author_actor_id, m.local_run_id
+      FROM messages m
+      WHERE m.room_id=(SELECT target.id FROM target) AND m.message_kind='conversation'
+        AND m.created_at >= part.lo
+        AND (m.created_at < part.hi OR (part.final_part AND m.created_at=part.hi AND m.id < b.id))
+      OFFSET 0
+    ) h
   ) m
   JOIN actors a ON a.id=m.author_actor_id
 ),
