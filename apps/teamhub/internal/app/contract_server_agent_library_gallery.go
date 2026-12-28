@@ -1,38 +1,41 @@
 package app
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
 const (
-	cliActionCodeGalleryClear       = "gallery.clear"
-	agentGalleryMaxCursorBytes      = 1024
-	agentGalleryMaxRationaleRunes   = 240
-	agentGalleryMaxDryRunLookupPage = 50
+	cliActionCodeGalleryClear     = "gallery.clear"
+	agentGalleryMaxCursorBytes    = 1024
+	agentGalleryMaxRationaleRunes = 240
 )
 
 type agentLibraryGalleryService interface {
 	ListGallery(ctx context.Context, input document.ListGalleryInput) (document.GalleryPage, error)
-	HideGalleryItem(ctx context.Context, input document.HideGalleryItemInput) error
-	RestoreGalleryItem(ctx context.Context, input document.RestoreGalleryItemInput) (document.RestoreGalleryItemResult, error)
-	RestoreAllGallery(ctx context.Context, input document.RestoreAllGalleryInput) (document.RestoreAllGalleryResult, error)
-	ClearGallery(ctx context.Context, input document.ClearGalleryInput) (document.ClearGalleryResult, error)
+	InspectGalleryItem(ctx context.Context, accountID, tenantID, documentVersionID string) (document.GalleryItemState, error)
+	HideAgentGalleryItem(ctx context.Context, input document.HideAgentGalleryItemInput) (document.HideAgentGalleryItemResult, error)
+	RestoreAgentGalleryItem(ctx context.Context, input document.RestoreAgentGalleryItemInput) (document.RestoreGalleryItemResult, error)
+	PlanRestoreAllGallery(ctx context.Context, accountID, tenantID string) (document.GalleryRestoreAllPlan, error)
+	RestoreAllAgentGallery(ctx context.Context, input document.RestoreAllAgentGalleryInput) (document.RestoreAllGalleryResult, error)
+	PlanClearGallery(ctx context.Context, input document.ClearGalleryInput) (document.GalleryClearPlan, error)
+	ClearAgentGallery(ctx context.Context, input document.ClearAgentGalleryInput) (document.ClearGalleryResult, error)
 }
 
 var _ agentLibraryGalleryService = (*document.Service)(nil)
@@ -74,7 +77,71 @@ func (a *App) registerLibraryGalleryCliActionHandlers() {
 	_ = a.cliActions.Register(cliActionCodeGalleryClear, a.galleryClearExecutor())
 }
 
+// decodeAgentGalleryJSONObject enforces that a gallery POST body is a single
+// JSON object (rejecting top-level null, arrays, primitives, or empty bodies),
+// rejects explicit null values for any present field, rejects forbidden
+// execution-authority claims, rejects unknown fields, and rejects NUL bytes.
+func (a *App) decodeAgentGalleryJSONObject(c *gin.Context, target any) bool {
+	if c.Request == nil || c.Request.Body == nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must be a JSON object")
+		return false
+	}
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, agentregistry.AgentRequestMaxBytes)
+	data, err := io.ReadAll(body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, teamhubagentapi.AgentApiErrorCodePayloadTooLarge, "Request body exceeds maximum allowed size")
+			return false
+		}
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body could not be read")
+		return false
+	}
+	if !utf8.Valid(data) || jsonContainsNUL(data) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body contains invalid characters")
+		return false
+	}
+	rawDec := json.NewDecoder(bytes.NewReader(data))
+	var raw map[string]json.RawMessage
+	if err := rawDec.Decode(&raw); err != nil || raw == nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must be a JSON object")
+		return false
+	}
+	if err := rawDec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must contain one JSON object")
+		return false
+	}
+	if claim := agentExecutionClaim(raw); claim != "" {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Agent commands cannot supply execution authority: "+claim)
+		return false
+	}
+	for key, value := range raw {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request fields must not be null")
+			return false
+		}
+		_ = key
+	}
+
+	typedDec := json.NewDecoder(bytes.NewReader(data))
+	typedDec.DisallowUnknownFields()
+	if err := typedDec.Decode(target); err != nil {
+		if claim := agentExecutionClaimFromDecodeError(err); claim != "" {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Agent commands cannot supply execution authority: "+claim)
+			return false
+		}
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body is invalid")
+		return false
+	}
+	if err := typedDec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must contain one JSON object")
+		return false
+	}
+	return true
+}
+
 func (a *App) listAgentLibraryGallery(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "gallery_list", "Library Gallery")
 	if !ok {
 		return
@@ -91,24 +158,25 @@ func (a *App) listAgentLibraryGallery(c *gin.Context) {
 	if a.writeAgentLibraryGalleryError(c, "list agent Library Gallery images", err) {
 		return
 	}
-	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, projectAgentLibraryGalleryPage(page))
 }
 
 func (a *App) hideAgentLibraryGalleryItem(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "gallery_hide", "Library Gallery hide")
 	if !ok {
 		return
 	}
 	var req teamhubagentapi.AgentLibraryGalleryHideRequest
-	if !a.decodeAgentRequest(c, &req) {
+	if !a.decodeAgentGalleryJSONObject(c, &req) {
 		return
 	}
 	if !validAgentGalleryOpaqueID(req.DocumentVersionId) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "document_version_id must be a valid opaque identifier")
 		return
 	}
-	if _, ok := resolveGalleryOperationID(c, req.OperationId); !ok {
+	operationID, ok := resolveGalleryOperationID(c, req.OperationId)
+	if !ok {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "operation_id must be valid and match any X-TeamHub-Operation-Id or Idempotency-Key header")
 		return
 	}
@@ -120,73 +188,79 @@ func (a *App) hideAgentLibraryGalleryItem(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if derefBool(req.DryRun) || expectedVersion != "" {
-		item, state, err := lookupAgentGalleryItemState(c.Request.Context(), svc, ownerAccountID, auth.TenantID, req.DocumentVersionId, false)
+	if derefBool(req.DryRun) {
+		item, err := svc.InspectGalleryItem(c.Request.Context(), ownerAccountID, auth.TenantID, req.DocumentVersionId)
 		if a.writeAgentLibraryGalleryError(c, "inspect agent Library Gallery image for hide", err) {
 			return
 		}
-		currentVersion := galleryItemStateVersion(auth.TenantID, req.DocumentVersionId, state)
-		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Library Gallery image") {
+		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, item.StateVersion, "Library Gallery image") {
 			return
 		}
-		if derefBool(req.DryRun) {
-			affectedCount := 0
-			riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
-			if state == "visible" {
-				affectedCount = 1
-				riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange)
-			}
-			sanitizedFilename := truncateRunesStr(SanitizeAgentSensitiveText(item.Filename), 200)
-			summary := fmt.Sprintf("Soft-hide Library Gallery image %s (%s); source conversation remains untouched", req.DocumentVersionId, sanitizedFilename)
-			if affectedCount == 0 {
-				summary = fmt.Sprintf("Library Gallery image %s (%s) is already hidden (no-op)", req.DocumentVersionId, sanitizedFilename)
-			}
-			a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
-				Action:               "gallery_hide",
-				AffectedCount:        affectedCount,
-				ExpectedStateVersion: currentVersion,
-				RiskFlags:            riskFlags,
-				ResourceType:         "library_gallery_item",
-				TargetID:             req.DocumentVersionId,
-				TargetName:           sanitizedFilename,
-				StateBefore:          state,
-				StateAfter:           "hidden",
-				Summary:              summary,
-				Changes: []teamhubagentapi.AgentDryRunDiffChange{
-					dryRunDiffChange("visibility", state, "hidden"),
-				},
-			})
-			return
+		state := "visible"
+		affectedCount := 1
+		riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{
+			teamhubagentapi.AgentDryRunRiskFlagMetadataChange,
 		}
-	}
-	if err := svc.HideGalleryItem(c.Request.Context(), document.HideGalleryItemInput{
-		AccountID:         ownerAccountID,
-		TenantID:          auth.TenantID,
-		DocumentVersionID: req.DocumentVersionId,
-	}); a.writeAgentLibraryGalleryError(c, "hide agent Library Gallery image", err) {
+		if item.Hidden {
+			state = "hidden"
+			affectedCount = 0
+			riskFlags = []teamhubagentapi.AgentDryRunRiskFlag{}
+		}
+		sanitizedFilename := sanitizeAgentGalleryText(item.Filename, 200)
+		summary := fmt.Sprintf("Soft-hide Library Gallery image %s (%s); source conversation remains untouched", req.DocumentVersionId, sanitizedFilename)
+		if affectedCount == 0 {
+			summary = fmt.Sprintf("Library Gallery image %s (%s) is already hidden (no-op)", req.DocumentVersionId, sanitizedFilename)
+		}
+		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
+			Action:               "gallery_hide",
+			AffectedCount:        affectedCount,
+			ExpectedStateVersion: item.StateVersion,
+			RiskFlags:            riskFlags,
+			ResourceType:         "library_gallery_item",
+			TargetID:             req.DocumentVersionId,
+			TargetName:           sanitizedFilename,
+			StateBefore:          state,
+			StateAfter:           "hidden",
+			Summary:              summary,
+			Changes: []teamhubagentapi.AgentDryRunDiffChange{
+				dryRunDiffChange("visibility", state, "hidden"),
+			},
+		})
 		return
 	}
-	c.Header("Cache-Control", "no-store")
+
+	result, err := svc.HideAgentGalleryItem(c.Request.Context(), document.HideAgentGalleryItemInput{
+		AccountID:            ownerAccountID,
+		TenantID:             auth.TenantID,
+		DocumentVersionID:    req.DocumentVersionId,
+		ExpectedStateVersion: expectedVersion,
+		OperationID:          operationID,
+	})
+	if a.writeAgentLibraryGalleryError(c, "hide agent Library Gallery image", err) {
+		return
+	}
 	c.JSON(http.StatusOK, teamhubagentapi.AgentLibraryGalleryHideResult{
-		DocumentVersionId: req.DocumentVersionId,
-		Hidden:            true,
+		DocumentVersionId: result.DocumentVersionID,
+		Hidden:            result.Hidden,
 	})
 }
 
 func (a *App) restoreAgentLibraryGalleryItem(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "gallery_restore", "Library Gallery restore")
 	if !ok {
 		return
 	}
 	var req teamhubagentapi.AgentLibraryGalleryRestoreRequest
-	if !a.decodeAgentRequest(c, &req) {
+	if !a.decodeAgentGalleryJSONObject(c, &req) {
 		return
 	}
 	if !validAgentGalleryOpaqueID(req.DocumentVersionId) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "document_version_id must be a valid opaque identifier")
 		return
 	}
-	if _, ok := resolveGalleryOperationID(c, req.OperationId); !ok {
+	operationID, ok := resolveGalleryOperationID(c, req.OperationId)
+	if !ok {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "operation_id must be valid and match any X-TeamHub-Operation-Id or Idempotency-Key header")
 		return
 	}
@@ -198,54 +272,55 @@ func (a *App) restoreAgentLibraryGalleryItem(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if derefBool(req.DryRun) || expectedVersion != "" {
-		item, state, err := lookupAgentGalleryItemState(c.Request.Context(), svc, ownerAccountID, auth.TenantID, req.DocumentVersionId, true)
+	if derefBool(req.DryRun) {
+		item, err := svc.InspectGalleryItem(c.Request.Context(), ownerAccountID, auth.TenantID, req.DocumentVersionId)
 		if a.writeAgentLibraryGalleryError(c, "inspect agent Library Gallery image for restore", err) {
 			return
 		}
-		currentVersion := galleryItemStateVersion(auth.TenantID, req.DocumentVersionId, state)
-		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Library Gallery image") {
+		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, item.StateVersion, "Library Gallery image") {
 			return
 		}
-		if derefBool(req.DryRun) {
-			affectedCount := 0
-			riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
-			if state == "hidden" {
-				affectedCount = 1
-				riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange)
-			}
-			sanitizedFilename := truncateRunesStr(SanitizeAgentSensitiveText(item.Filename), 200)
-			summary := fmt.Sprintf("Restore soft-hidden Library Gallery image %s (%s)", req.DocumentVersionId, sanitizedFilename)
-			if affectedCount == 0 {
-				summary = fmt.Sprintf("Library Gallery image %s (%s) is already visible (no-op)", req.DocumentVersionId, sanitizedFilename)
-			}
-			a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
-				Action:               "gallery_restore",
-				AffectedCount:        affectedCount,
-				ExpectedStateVersion: currentVersion,
-				RiskFlags:            riskFlags,
-				ResourceType:         "library_gallery_item",
-				TargetID:             req.DocumentVersionId,
-				TargetName:           sanitizedFilename,
-				StateBefore:          state,
-				StateAfter:           "visible",
-				Summary:              summary,
-				Changes: []teamhubagentapi.AgentDryRunDiffChange{
-					dryRunDiffChange("visibility", state, "visible"),
-				},
-			})
-			return
+		state := "visible"
+		affectedCount := 0
+		riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
+		if item.Hidden {
+			state = "hidden"
+			affectedCount = 1
+			riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange)
 		}
+		sanitizedFilename := sanitizeAgentGalleryText(item.Filename, 200)
+		summary := fmt.Sprintf("Restore soft-hidden Library Gallery image %s (%s)", req.DocumentVersionId, sanitizedFilename)
+		if affectedCount == 0 {
+			summary = fmt.Sprintf("Library Gallery image %s (%s) is already visible (no-op)", req.DocumentVersionId, sanitizedFilename)
+		}
+		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
+			Action:               "gallery_restore",
+			AffectedCount:        affectedCount,
+			ExpectedStateVersion: item.StateVersion,
+			RiskFlags:            riskFlags,
+			ResourceType:         "library_gallery_item",
+			TargetID:             req.DocumentVersionId,
+			TargetName:           sanitizedFilename,
+			StateBefore:          state,
+			StateAfter:           "visible",
+			Summary:              summary,
+			Changes: []teamhubagentapi.AgentDryRunDiffChange{
+				dryRunDiffChange("visibility", state, "visible"),
+			},
+		})
+		return
 	}
-	result, err := svc.RestoreGalleryItem(c.Request.Context(), document.RestoreGalleryItemInput{
-		AccountID:         ownerAccountID,
-		TenantID:          auth.TenantID,
-		DocumentVersionID: req.DocumentVersionId,
+
+	result, err := svc.RestoreAgentGalleryItem(c.Request.Context(), document.RestoreAgentGalleryItemInput{
+		AccountID:            ownerAccountID,
+		TenantID:             auth.TenantID,
+		DocumentVersionID:    req.DocumentVersionId,
+		ExpectedStateVersion: expectedVersion,
+		OperationID:          operationID,
 	})
 	if a.writeAgentLibraryGalleryError(c, "restore agent Library Gallery image", err) {
 		return
 	}
-	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubagentapi.AgentLibraryGalleryRestoreResult{
 		DocumentVersionId: result.DocumentVersionID,
 		Restored:          result.Restored,
@@ -253,15 +328,17 @@ func (a *App) restoreAgentLibraryGalleryItem(c *gin.Context) {
 }
 
 func (a *App) restoreAllAgentLibraryGalleryItems(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "gallery_restore_all", "Library Gallery restore-all")
 	if !ok {
 		return
 	}
 	var req teamhubagentapi.AgentLibraryGalleryRestoreAllRequest
-	if !a.decodeAgentRequest(c, &req) {
+	if !a.decodeAgentGalleryJSONObject(c, &req) {
 		return
 	}
-	if _, ok := resolveGalleryOperationID(c, req.OperationId); !ok {
+	operationID, ok := resolveGalleryOperationID(c, req.OperationId)
+	if !ok {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "operation_id must be valid and match any X-TeamHub-Operation-Id or Idempotency-Key header")
 		return
 	}
@@ -273,63 +350,56 @@ func (a *App) restoreAllAgentLibraryGalleryItems(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if derefBool(req.DryRun) || expectedVersion != "" {
-		page, err := svc.ListGallery(c.Request.Context(), document.ListGalleryInput{
-			AccountID:  ownerAccountID,
-			TenantID:   auth.TenantID,
-			Origin:     document.GalleryOriginAll,
-			HiddenOnly: true,
-			Limit:      1,
-		})
+	if derefBool(req.DryRun) {
+		plan, err := svc.PlanRestoreAllGallery(c.Request.Context(), ownerAccountID, auth.TenantID)
 		if a.writeAgentLibraryGalleryError(c, "inspect hidden Library Gallery images for restore-all", err) {
 			return
 		}
-		latestVersionID, latestCreatedAt := galleryPageLatestMarker(page)
-		currentVersion := galleryRestoreAllStateVersion(auth.TenantID, page.TotalCount, latestVersionID, latestCreatedAt)
-		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Library Gallery hidden items") {
+		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, plan.StateVersion, "Library Gallery hidden items") {
 			return
 		}
-		if derefBool(req.DryRun) {
-			riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
-			if page.TotalCount > 0 {
-				riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange)
-			}
-			summary := fmt.Sprintf("Restore %d soft-hidden Library Gallery image(s)", page.TotalCount)
-			if page.TotalCount == 0 {
-				summary = "No soft-hidden Library Gallery images to restore (no-op)"
-			}
-			a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
-				Action:               "gallery_restore_all",
-				AffectedCount:        page.TotalCount,
-				ExpectedStateVersion: currentVersion,
-				RiskFlags:            riskFlags,
-				ResourceType:         "library_gallery",
-				TargetID:             auth.TenantID,
-				TargetName:           "Library Gallery",
-				StateBefore:          "hidden",
-				StateAfter:           "visible",
-				Summary:              summary,
-				Changes: []teamhubagentapi.AgentDryRunDiffChange{
-					dryRunDiffChange("hidden_count", strconv.Itoa(page.TotalCount), "0"),
-				},
-			})
-			return
+		riskFlags := []teamhubagentapi.AgentDryRunRiskFlag{}
+		if plan.HiddenCount > 0 {
+			riskFlags = append(riskFlags, teamhubagentapi.AgentDryRunRiskFlagMetadataChange)
 		}
+		summary := fmt.Sprintf("Restore %d soft-hidden Library Gallery image(s)", plan.HiddenCount)
+		if plan.HiddenCount == 0 {
+			summary = "No soft-hidden Library Gallery images to restore (no-op)"
+		}
+		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
+			Action:               "gallery_restore_all",
+			AffectedCount:        plan.HiddenCount,
+			ExpectedStateVersion: plan.StateVersion,
+			RiskFlags:            riskFlags,
+			ResourceType:         "library_gallery",
+			TargetID:             auth.TenantID,
+			TargetName:           "Library Gallery",
+			StateBefore:          "hidden",
+			StateAfter:           "visible",
+			Summary:              summary,
+			Changes: []teamhubagentapi.AgentDryRunDiffChange{
+				dryRunDiffChange("hidden_count", strconv.Itoa(plan.HiddenCount), "0"),
+			},
+		})
+		return
 	}
-	result, err := svc.RestoreAllGallery(c.Request.Context(), document.RestoreAllGalleryInput{
-		AccountID: ownerAccountID,
-		TenantID:  auth.TenantID,
+
+	result, err := svc.RestoreAllAgentGallery(c.Request.Context(), document.RestoreAllAgentGalleryInput{
+		AccountID:            ownerAccountID,
+		TenantID:             auth.TenantID,
+		ExpectedStateVersion: expectedVersion,
+		OperationID:          operationID,
 	})
 	if a.writeAgentLibraryGalleryError(c, "restore all agent Library Gallery images", err) {
 		return
 	}
-	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, teamhubagentapi.AgentLibraryGalleryRestoreAllResult{
 		RestoredCount: result.RestoredCount,
 	})
 }
 
 func (a *App) clearAgentLibraryGallery(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	auth, _, ownerAccountID, ok := a.authorizeUserArtifactOwnerAction(c, "gallery_clear", "Library Gallery clear")
 	if !ok {
 		return
@@ -340,7 +410,7 @@ func (a *App) clearAgentLibraryGallery(c *gin.Context) {
 		return
 	}
 	var req teamhubagentapi.AgentLibraryGalleryClearRequest
-	if !a.decodeAgentRequest(c, &req) {
+	if !a.decodeAgentGalleryJSONObject(c, &req) {
 		return
 	}
 	operationID, ok := resolveGalleryOperationID(c, req.OperationId)
@@ -379,20 +449,16 @@ func (a *App) clearAgentLibraryGallery(c *gin.Context) {
 	if !ok {
 		return
 	}
-	page, err := svc.ListGallery(c.Request.Context(), document.ListGalleryInput{
-		AccountID:  ownerAccountID,
-		TenantID:   auth.TenantID,
-		Origin:     origin,
-		RoomID:     roomID,
-		HiddenOnly: false,
-		Limit:      1,
+	plan, err := svc.PlanClearGallery(c.Request.Context(), document.ClearGalleryInput{
+		AccountID: ownerAccountID,
+		TenantID:  auth.TenantID,
+		Origin:    origin,
+		RoomID:    roomID,
 	})
 	if a.writeAgentLibraryGalleryError(c, "preflight clear agent Library Gallery images", err) {
 		return
 	}
-	latestVersionID, latestCreatedAt := galleryPageLatestMarker(page)
-	currentVersion := galleryClearStateVersion(auth.TenantID, origin, roomID, page.TotalCount, latestVersionID, latestCreatedAt)
-	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, currentVersion, "Library Gallery") {
+	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, plan.StateVersion, "Library Gallery") {
 		return
 	}
 
@@ -402,23 +468,18 @@ func (a *App) clearAgentLibraryGallery(c *gin.Context) {
 	if roomID != "" {
 		roomLabel = roomID
 		targetID = roomID
-		for _, room := range page.Rooms {
-			if room.ID == roomID {
-				if clean := truncateRunesStr(SanitizeAgentSensitiveText(room.Name), 200); clean != "" {
-					targetName = clean
-				}
-				break
-			}
+		if clean := sanitizeAgentGalleryText(plan.RoomName, 200); clean != "" {
+			targetName = clean
 		}
 	}
 
-	summary := galleryClearSummary(page.TotalCount, origin, roomID)
+	summary := galleryClearSummary(plan.VisibleCount, origin, roomID)
 	if derefBool(req.DryRun) {
 		a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 			Action:               "gallery_clear",
 			RequiresConfirmation: true,
-			AffectedCount:        page.TotalCount,
-			ExpectedStateVersion: currentVersion,
+			AffectedCount:        plan.VisibleCount,
+			ExpectedStateVersion: plan.StateVersion,
 			RiskFlags: []teamhubagentapi.AgentDryRunRiskFlag{
 				teamhubagentapi.AgentDryRunRiskFlagConfirmationRequired,
 			},
@@ -431,13 +492,13 @@ func (a *App) clearAgentLibraryGallery(c *gin.Context) {
 			Changes: []teamhubagentapi.AgentDryRunDiffChange{
 				dryRunDiffChange("origin", string(origin), string(origin)),
 				dryRunDiffChange("room_id", roomLabel, roomLabel),
-				dryRunDiffChange("visible_count", strconv.Itoa(page.TotalCount), "0"),
+				dryRunDiffChange("visible_count", strconv.Itoa(plan.VisibleCount), "0"),
 			},
 		})
 		return
 	}
 
-	if page.TotalCount == 0 {
+	if plan.VisibleCount == 0 {
 		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "No visible Library Gallery images match the selected filter")
 		return
 	}
@@ -464,12 +525,12 @@ func (a *App) clearAgentLibraryGallery(c *gin.Context) {
 		ActionCode:           cliActionCodeGalleryClear,
 		Domain:               "gallery",
 		RiskLevel:            "high",
-		ExpectedStateVersion: currentVersion,
+		ExpectedStateVersion: plan.StateVersion,
 		Params:               paramsBytes,
 		FrozenDiff: []typedcard.CliActionDiffItem{
 			{Field: "origin", Before: string(origin), After: string(origin)},
 			{Field: "room_id", Before: roomLabel, After: roomLabel},
-			{Field: "visible_count", Before: strconv.Itoa(page.TotalCount), After: "0"},
+			{Field: "visible_count", Before: strconv.Itoa(plan.VisibleCount), After: "0"},
 		},
 		AgentRationale: derefString(req.Rationale),
 		TargetSummary:  summary,
@@ -502,13 +563,11 @@ func (a *App) checkGalleryClearTOCTOU(ctx context.Context, req typedcard.CliActi
 	if svc == nil {
 		return errors.New("library gallery service is unavailable")
 	}
-	page, err := svc.ListGallery(ctx, document.ListGalleryInput{
-		AccountID:  req.SponsorAccountID,
-		TenantID:   params.TenantID,
-		Origin:     origin,
-		RoomID:     params.RoomID,
-		HiddenOnly: false,
-		Limit:      1,
+	plan, err := svc.PlanClearGallery(ctx, document.ClearGalleryInput{
+		AccountID: req.SponsorAccountID,
+		TenantID:  params.TenantID,
+		Origin:    origin,
+		RoomID:    params.RoomID,
 	})
 	if errors.Is(err, document.ErrNotFound) {
 		return fmt.Errorf("%w: library gallery is no longer accessible", ErrCliActionStateConflict)
@@ -516,12 +575,10 @@ func (a *App) checkGalleryClearTOCTOU(ctx context.Context, req typedcard.CliActi
 	if err != nil {
 		return err
 	}
-	if page.TotalCount == 0 {
+	if plan.VisibleCount == 0 {
 		return fmt.Errorf("%w: no visible library gallery images remain in the selected scope", ErrCliActionStateConflict)
 	}
-	latestVersionID, latestCreatedAt := galleryPageLatestMarker(page)
-	currentVersion := galleryClearStateVersion(params.TenantID, origin, params.RoomID, page.TotalCount, latestVersionID, latestCreatedAt)
-	if req.ExpectedStateVersion == "" || subtle.ConstantTimeCompare([]byte(currentVersion), []byte(req.ExpectedStateVersion)) != 1 {
+	if req.ExpectedStateVersion == "" || subtle.ConstantTimeCompare([]byte(plan.StateVersion), []byte(req.ExpectedStateVersion)) != 1 {
 		return fmt.Errorf("%w: library gallery contents changed before approval", ErrCliActionStateConflict)
 	}
 	return nil
@@ -549,13 +606,17 @@ func (a *App) executeGalleryClear(
 	if svc == nil {
 		return cliActionFailed("library gallery service is unavailable")
 	}
-	result, err := svc.ClearGallery(ctx, document.ClearGalleryInput{
-		AccountID: req.SponsorAccountID,
-		TenantID:  params.TenantID,
-		Origin:    origin,
-		RoomID:    params.RoomID,
+	result, err := svc.ClearAgentGallery(ctx, document.ClearAgentGalleryInput{
+		AccountID:            req.SponsorAccountID,
+		TenantID:             params.TenantID,
+		Origin:               origin,
+		RoomID:               params.RoomID,
+		ExpectedStateVersion: req.ExpectedStateVersion,
 	})
 	if err != nil {
+		if errors.Is(err, document.ErrVersionConflict) {
+			return cliActionFailed("state_conflict: library gallery contents changed before approval")
+		}
 		if errors.Is(err, document.ErrNotFound) {
 			return cliActionFailed("library gallery is no longer accessible")
 		}
@@ -729,48 +790,6 @@ func (a *App) parseAgentGalleryListInput(c *gin.Context, ownerAccountID, tenantI
 	}, true
 }
 
-func lookupAgentGalleryItemState(
-	ctx context.Context,
-	svc agentLibraryGalleryService,
-	accountID, tenantID, documentVersionID string,
-	searchHiddenFirst bool,
-) (document.GalleryItem, string, error) {
-	modes := []bool{false, true}
-	if searchHiddenFirst {
-		modes = []bool{true, false}
-	}
-	for _, hiddenOnly := range modes {
-		cursor := ""
-		for range agentGalleryMaxDryRunLookupPage {
-			page, err := svc.ListGallery(ctx, document.ListGalleryInput{
-				AccountID:  accountID,
-				TenantID:   tenantID,
-				Origin:     document.GalleryOriginAll,
-				HiddenOnly: hiddenOnly,
-				Cursor:     cursor,
-				Limit:      document.MaxGalleryPageLimit,
-			})
-			if err != nil {
-				return document.GalleryItem{}, "", err
-			}
-			for _, item := range page.Items {
-				if item.DocumentVersionID == documentVersionID {
-					state := "visible"
-					if hiddenOnly {
-						state = "hidden"
-					}
-					return item, state, nil
-				}
-			}
-			if !page.HasMore || page.NextCursor == "" || page.NextCursor == cursor {
-				break
-			}
-			cursor = page.NextCursor
-		}
-	}
-	return document.GalleryItem{}, "", document.ErrNotFound
-}
-
 func resolveGalleryOperationID(c *gin.Context, bodyOperationID *string) (string, bool) {
 	var operationID string
 	if bodyOperationID != nil {
@@ -828,70 +847,6 @@ func validAgentGalleryOpaqueID(id string) bool {
 	return true
 }
 
-func galleryPageLatestMarker(page document.GalleryPage) (string, time.Time) {
-	if len(page.Items) == 0 {
-		return "", time.Time{}
-	}
-	return page.Items[0].DocumentVersionID, page.Items[0].CreatedAt
-}
-
-func galleryClearStateVersion(
-	tenantID string,
-	origin document.GalleryOriginFilter,
-	roomID string,
-	totalCount int,
-	latestVersionID string,
-	latestCreatedAt time.Time,
-) string {
-	latestTS := ""
-	if !latestCreatedAt.IsZero() {
-		latestTS = latestCreatedAt.UTC().Format(time.RFC3339Nano)
-	}
-	payload := fmt.Sprintf(
-		"galv1\x00%s\x00%s\x00%s\x00%d\x00%s\x00%s",
-		strings.TrimSpace(tenantID),
-		strings.TrimSpace(string(origin)),
-		strings.TrimSpace(roomID),
-		totalCount,
-		strings.TrimSpace(latestVersionID),
-		latestTS,
-	)
-	sum := sha256.Sum256([]byte(payload))
-	return "galv1:" + hex.EncodeToString(sum[:16])
-}
-
-func galleryRestoreAllStateVersion(
-	tenantID string,
-	hiddenCount int,
-	latestVersionID string,
-	latestCreatedAt time.Time,
-) string {
-	latestTS := ""
-	if !latestCreatedAt.IsZero() {
-		latestTS = latestCreatedAt.UTC().Format(time.RFC3339Nano)
-	}
-	payload := fmt.Sprintf(
-		"galrav1\x00%s\x00%d\x00%s\x00%s",
-		strings.TrimSpace(tenantID),
-		hiddenCount,
-		strings.TrimSpace(latestVersionID),
-		latestTS,
-	)
-	sum := sha256.Sum256([]byte(payload))
-	return "galrav1:" + hex.EncodeToString(sum[:16])
-}
-
-func galleryItemStateVersion(tenantID, documentVersionID, visibility string) string {
-	payload := fmt.Sprintf(
-		"galitemv1\x00%s\x00%s\x00%s",
-		strings.TrimSpace(tenantID),
-		strings.TrimSpace(documentVersionID),
-		strings.TrimSpace(visibility),
-	)
-	sum := sha256.Sum256([]byte(payload))
-	return "galitemv1:" + hex.EncodeToString(sum[:16])
-}
-
 func galleryClearSummary(totalCount int, origin document.GalleryOriginFilter, roomID string) string {
 	scope := "origin=" + string(origin)
 	if roomID != "" {
@@ -905,6 +860,39 @@ func galleryClearSummary(totalCount int, origin document.GalleryOriginFilter, ro
 		noun = "image"
 	}
 	return fmt.Sprintf("Soft-hide %d visible Library Gallery %s (%s); reversible via restore-all", totalCount, noun, scope)
+}
+
+func stripGalleryControlAndBidi(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	valid := strings.ToValidUTF8(raw, "")
+	return strings.Map(func(r rune) rune {
+		if isBidiControlRune(r) {
+			return -1
+		}
+		switch r {
+		case '\n', '\r', '\t', '\u2028', '\u2029':
+			return ' '
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, valid)
+}
+
+func sanitizeAgentGalleryText(raw string, maxRunes int) string {
+	if raw == "" {
+		return ""
+	}
+	// Strip control and bidi override runes before secret/path redaction so
+	// directional controls cannot split host path prefixes or token patterns.
+	cleaned := stripGalleryControlAndBidi(raw)
+	cleaned = SanitizeAgentSensitiveText(cleaned)
+	cleaned = stripGalleryControlAndBidi(cleaned)
+	collapsed := strings.Join(strings.Fields(cleaned), " ")
+	return truncateRunesStr(collapsed, maxRunes)
 }
 
 func projectAgentLibraryGalleryPage(page document.GalleryPage) teamhubagentapi.AgentLibraryGalleryListResponse {
@@ -928,19 +916,19 @@ func projectAgentLibraryGalleryPage(page document.GalleryPage) teamhubagentapi.A
 			DocumentId:        item.DocumentID,
 			MessageId:         item.MessageID,
 			RoomId:            item.RoomID,
-			RoomName:          truncateRunesStr(SanitizeAgentSensitiveText(item.RoomName), 200),
+			RoomName:          sanitizeAgentGalleryText(item.RoomName, 200),
 			ParentRoomId:      parentRoomID,
-			Filename:          truncateRunesStr(SanitizeAgentSensitiveText(item.Filename), 255),
-			MediaType:         truncateRunesStr(SanitizeAgentSensitiveText(item.MediaType), 128),
+			Filename:          sanitizeAgentGalleryText(item.Filename, 255),
+			MediaType:         sanitizeAgentGalleryText(item.MediaType, 128),
 			SizeBytes:         item.SizeBytes,
-			Sha256:            truncateRunesStr(SanitizeAgentSensitiveText(item.SHA256), 64),
+			Sha256:            sanitizeAgentGalleryText(item.SHA256, 64),
 			ImageWidth:        item.ImageWidth,
 			ImageHeight:       item.ImageHeight,
 			Origin:            origin,
 			Author: teamhubagentapi.AgentLibraryGalleryAuthor{
 				Id:          item.Author.ID,
 				Kind:        authorKind,
-				DisplayName: truncateRunesStr(SanitizeAgentSensitiveText(item.Author.DisplayName), 120),
+				DisplayName: sanitizeAgentGalleryText(item.Author.DisplayName, 120),
 			},
 			CreatedAt: item.CreatedAt.UTC(),
 		})
@@ -949,7 +937,7 @@ func projectAgentLibraryGalleryPage(page document.GalleryPage) teamhubagentapi.A
 	for _, room := range page.Rooms {
 		rooms = append(rooms, teamhubagentapi.AgentLibraryGalleryRoomSummary{
 			Id:         room.ID,
-			Name:       truncateRunesStr(SanitizeAgentSensitiveText(room.Name), 200),
+			Name:       sanitizeAgentGalleryText(room.Name, 200),
 			ImageCount: room.ImageCount,
 		})
 	}
@@ -976,6 +964,10 @@ func (a *App) writeAgentLibraryGalleryError(c *gin.Context, action string, err e
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request is invalid")
 	case errors.Is(err, document.ErrNotFound):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Library Gallery resource was not found")
+	case errors.Is(err, document.ErrVersionConflict):
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Library Gallery state changed since the plan was computed; rerun with --dry-run to inspect the current state")
+	case errors.Is(err, document.ErrIdempotencyConflict):
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "This operation_id was already used with different Library Gallery input")
 	default:
 		if a.logger != nil {
 			a.logger.Error(action, "request_id", c.GetString("request_id"), "error", err)

@@ -92,6 +92,7 @@ func (a *App) writeAgentAPIErrorWithIssues(
 	if len(issues) > 0 {
 		model.Issues = &issues
 	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(status, teamhubagentapi.AgentApiErrorEnvelope{Error: model})
 }
 
@@ -108,6 +109,7 @@ func (a *App) writeAgentAPIErrorWithDetails(
 	if requestID == "" {
 		requestID = idgen.New("request")
 	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(status, teamhubagentapi.AgentApiErrorEnvelope{Error: teamhubagentapi.AgentApiError{
 		Code: code, Message: message, RequestId: requestID, Details: details,
 	}})

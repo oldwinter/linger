@@ -281,10 +281,19 @@ func SanitizeAgentSensitiveText(value string) string {
 }
 
 // SanitizeAgentRationale strips ASCII/C1 control characters and Unicode bidi
-// override/isolate characters, redacts host paths and file:// URLs, collapses
-// whitespace to single spaces, trims, and truncates to at most 240 runes.
+// override/isolate characters, redacts host paths, file:// URLs, and embedded
+// credentials/secrets, collapses whitespace to single spaces, trims, and
+// truncates to at most 240 runes.
 func SanitizeAgentRationale(raw string) string {
-	return typedcard.SanitizeCliActionRationale(raw)
+	if raw == "" {
+		return ""
+	}
+	// Strip control and bidi override runes first so directional characters
+	// cannot split path or secret patterns, then apply sensitive-text redaction
+	// and final single-line truncation.
+	cleaned := typedcard.SanitizeCliActionRationale(raw)
+	cleaned = SanitizeAgentSensitiveText(cleaned)
+	return typedcard.SanitizeCliActionRationale(cleaned)
 }
 
 // StripHostPaths redacts local host filesystem paths (/Users/..., /home/...,
@@ -406,11 +415,22 @@ func (a *App) createAndWriteCliConfirmation(
 			sanitizedSummary = req.ActionCode
 		}
 	}
+	var sanitizedDiff []typedcard.CliActionDiffItem
+	if len(spec.FrozenDiff) > 0 {
+		sanitizedDiff = make([]typedcard.CliActionDiffItem, 0, len(spec.FrozenDiff))
+		for _, item := range spec.FrozenDiff {
+			sanitizedDiff = append(sanitizedDiff, typedcard.CliActionDiffItem{
+				Field:  sanitizeDryRunFieldText(item.Field, 120),
+				Before: sanitizeDryRunFieldText(item.Before, 500),
+				After:  sanitizeDryRunFieldText(item.After, 500),
+			})
+		}
+	}
 	view := typedcard.CliActionConfirmationView{
 		ActionCode:     req.ActionCode,
 		Domain:         req.Domain,
 		RiskLevel:      spec.RiskLevel,
-		FrozenDiff:     spec.FrozenDiff,
+		FrozenDiff:     sanitizedDiff,
 		AgentRationale: sanitizedRationale,
 		TargetSummary:  sanitizedTarget,
 		ActionDigest:   digest,

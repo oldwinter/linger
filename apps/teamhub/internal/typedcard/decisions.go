@@ -354,8 +354,15 @@ func (s *Service) CreateDecision(
 		return CreateResult{}, err
 	}
 	if found {
-		if replay.DecisionID, replay.ExpiresAt, replay.DecisionView, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
+		var (
+			status  string
+			expired bool
+		)
+		if replay.DecisionID, status, replay.ExpiresAt, expired, replay.DecisionView, err = decisionMetaOfMessage(ctx, tx, replay.MessageID); err != nil {
 			return CreateResult{}, err
+		}
+		if command.CliActionConfirmation != nil && (status != "pending" || expired) {
+			return CreateResult{}, ErrConflict
 		}
 		return replay, tx.Commit(ctx)
 	}
@@ -422,6 +429,16 @@ func (s *Service) CreateDecision(
 		return CreateResult{}, err
 	}
 	if found {
+		if command.CliActionConfirmation != nil {
+			replayBody := pending.Body
+			if len(replayBody) == 0 {
+				replayBody = []byte("{}")
+			}
+			if err := idempotency.Save(ctx, tx, idempotency.AgentKey(author.ID, operation, idempotencyKey), requestHash,
+				idempotency.Record{ResourceID: pending.MessageID, Status: http.StatusOK, Body: replayBody}); err != nil {
+				return CreateResult{}, err
+			}
+		}
 		return pending, tx.Commit(ctx)
 	}
 	content, err := messagecreation.Normalize([]messagecreation.Segment{

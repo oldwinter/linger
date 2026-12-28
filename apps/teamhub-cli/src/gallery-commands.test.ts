@@ -5,12 +5,14 @@ import { Ajv } from "ajv";
 import addFormats from "ajv-formats";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
+import { formatCommandError } from "./command-errors.js";
 import {
   EXIT_CODE_PENDING_CONFIRMATION,
   pendingConfirmationOutputSchema,
 } from "./confirmation-contract.js";
 import { commandSchema, findCommand } from "./domain-commands.js";
 import { dryRunPlanOutputSchema } from "./dry-run-contract.js";
+import { CliError } from "./errors.js";
 import { dispatchMcpToolCall } from "./mcp/tools.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
 import { openAPIContract } from "./test-support/openapi-requests.js";
@@ -510,5 +512,315 @@ describe("Library Image Gallery CLI commands", () => {
       expect(blocked.action_receipt?.outcome, writeCmd.command).toBe("denied");
     }
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("round-trips 200-char CJK query pagination without hitting cursor length limits", async () => {
+    const cjkQuery = "\u56fe".repeat(200);
+    const compactCursor = Buffer.from(
+      JSON.stringify({
+        kind: "gallery",
+        principal_hash: "a".repeat(64),
+        filter: "gf2:" + "b".repeat(32),
+        updated: "2026-12-28T08:00:00Z",
+        id: "doc_ver_01",
+      }),
+    ).toString("base64url");
+    expect(Buffer.byteLength(compactCursor, "utf8")).toBeLessThanOrEqual(1024);
+
+    const page1 = await runGallery(
+      ["gallery", "list", "--query", cjkQuery, "--limit", "1", "--json"],
+      async (req) => {
+        expect(req.url.searchParams.get("q")).toBe(cjkQuery);
+        await validateRequest(req.request.clone());
+        const response = Response.json({
+          ...SAMPLE_LIST_RESPONSE,
+          has_more: true,
+          next_cursor: compactCursor,
+        });
+        await validateResponse(req.request.clone(), response.clone());
+        return response;
+      },
+    );
+    expect(page1.code, page1.stderr).toBe(0);
+    const parsedPage1 = JSON.parse(page1.stdout) as {
+      has_more: boolean;
+      next_cursor: string;
+    };
+    expect(parsedPage1.has_more).toBe(true);
+    expect(parsedPage1.next_cursor).toBe(compactCursor);
+
+    const page2 = await runGallery(
+      [
+        "gallery",
+        "list",
+        "--query",
+        cjkQuery,
+        "--limit",
+        "1",
+        "--cursor",
+        parsedPage1.next_cursor,
+        "--json",
+      ],
+      async (req) => {
+        expect(req.url.searchParams.get("q")).toBe(cjkQuery);
+        expect(req.url.searchParams.get("cursor")).toBe(compactCursor);
+        await validateRequest(req.request.clone());
+        const response = Response.json(SAMPLE_LIST_RESPONSE);
+        await validateResponse(req.request.clone(), response.clone());
+        return response;
+      },
+    );
+    expect(page2.code, page2.stderr).toBe(0);
+  });
+
+  it("round-trips MCP describe_capability input_schema keys directly into invoke_capability for all 5 gallery commands", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "teamhub-gallery-mcp-rt-"));
+    roots.push(cwd);
+    const env = writeCliConfig(path.join(cwd, "config"), {
+      scope: { kind: "room", id: "room_ctx" },
+    });
+
+    const recorded: Array<{
+      method: string;
+      path: string;
+      search: string;
+      body: Record<string, unknown>;
+    }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const req =
+        input instanceof Request ? input : new Request(String(input), init);
+      const url = new URL(req.url);
+      const raw = await req.clone().text();
+      const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      recorded.push({
+        method: req.method,
+        path: url.pathname,
+        search: url.search,
+        body,
+      });
+      if (url.pathname === "/api/agent/v1/library/gallery") {
+        return Response.json(SAMPLE_LIST_RESPONSE);
+      }
+      if (url.pathname === "/api/agent/v1/library/gallery/hide") {
+        return Response.json({
+          document_version_id: "doc_ver_01",
+          hidden: true,
+        });
+      }
+      if (url.pathname === "/api/agent/v1/library/gallery/restore") {
+        return Response.json({
+          document_version_id: "doc_ver_01",
+          restored: true,
+        });
+      }
+      if (url.pathname === "/api/agent/v1/library/gallery/restore-all") {
+        return Response.json({ restored_count: 2 });
+      }
+      if (url.pathname === "/api/agent/v1/library/gallery/clear") {
+        return Response.json(
+          body.dry_run === true
+            ? SAMPLE_CLEAR_DRY_RUN_PLAN
+            : SAMPLE_CLEAR_RECEIPT,
+        );
+      }
+      return Response.json({ error: { code: "not_found" } }, { status: 404 });
+    });
+
+    const runtime = { cwd, env, fetch: fetchMock, readOnly: false };
+
+    const cases: ReadonlyArray<{
+      readonly command: string;
+      readonly args: Record<string, unknown>;
+    }> = [
+      {
+        command: "gallery list",
+        args: {
+          origin: "generated",
+          room_id: "room_design",
+          query: "poster",
+          hidden_only: true,
+          limit: 10,
+          cursor: "cur_1",
+        },
+      },
+      {
+        command: "gallery hide",
+        args: {
+          document_version_id: "doc_ver_01",
+          expected_state_version: "galitemv1:11111111111111111111111111111111",
+        },
+      },
+      {
+        command: "gallery restore",
+        args: {
+          document_version_id: "doc_ver_01",
+          expected_state_version: "galitemv1:22222222222222222222222222222222",
+        },
+      },
+      {
+        command: "gallery restore-all",
+        args: {
+          expected_state_version: "galrav1:33333333333333333333333333333333",
+        },
+      },
+      {
+        command: "gallery clear",
+        args: {
+          origin: "generated",
+          room_id: "room_design",
+          rationale: "Tidy old drafts",
+          expected_state_version: "galv1:44444444444444444444444444444444",
+          dry_run: true,
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const desc = await dispatchMcpToolCall(
+        "describe_capability",
+        { command: tc.command },
+        runtime,
+      );
+      expect(desc.isError, tc.command).toBeUndefined();
+      const described = JSON.parse(desc.content[0].text) as {
+        input_schema: { properties: Record<string, unknown> };
+      };
+      // Every key passed in tc.args MUST be advertised by describe_capability!
+      for (const key of Object.keys(tc.args)) {
+        expect(
+          described.input_schema.properties,
+          `${tc.command} missing ${key} in describe_capability`,
+        ).toHaveProperty(key);
+      }
+
+      const invoked = await dispatchMcpToolCall(
+        "invoke_capability",
+        { command: tc.command, args: tc.args },
+        runtime,
+      );
+      expect(
+        invoked.isError,
+        `${tc.command}: ${invoked.content[0]?.text}`,
+      ).toBeUndefined();
+    }
+
+    expect(recorded).toHaveLength(5);
+    expect(recorded[0]!.search).toContain("q=poster");
+    expect(recorded[1]!.body.expected_state_version).toBe(
+      "galitemv1:11111111111111111111111111111111",
+    );
+    expect(recorded[2]!.body.expected_state_version).toBe(
+      "galitemv1:22222222222222222222222222222222",
+    );
+    expect(recorded[3]!.body.expected_state_version).toBe(
+      "galrav1:33333333333333333333333333333333",
+    );
+    expect(recorded[4]!.body).toMatchObject({
+      origin: "generated",
+      room_id: "room_design",
+      rationale: "Tidy old drafts",
+      expected_state_version: "galv1:44444444444444444444444444444444",
+      dry_run: true,
+    });
+  });
+
+  it("preserves target args and scope flags in 409 version_conflict suggested_command (and omits incomplete commands)", async () => {
+    const conflictResponse = () =>
+      Response.json(
+        {
+          error: {
+            code: "version_conflict",
+            message: "Library Gallery state changed",
+            request_id: "req_gal_409",
+          },
+        },
+        { status: 409 },
+      );
+
+    const hideConflict = await runGallery(
+      [
+        "gallery",
+        "hide",
+        "doc_ver_01",
+        "--expected-version",
+        "galitemv1:stale",
+        "--json",
+      ],
+      conflictResponse,
+    );
+    expect(hideConflict.code).toBe(3);
+    expect(JSON.parse(hideConflict.stderr).error.suggested_command).toBe(
+      "teamhub gallery hide doc_ver_01 --dry-run --json",
+    );
+
+    const restoreConflict = await runGallery(
+      [
+        "gallery",
+        "restore",
+        "doc_ver_01",
+        "--expected-version",
+        "galitemv1:stale",
+        "--json",
+      ],
+      conflictResponse,
+    );
+    expect(restoreConflict.code).toBe(3);
+    expect(JSON.parse(restoreConflict.stderr).error.suggested_command).toBe(
+      "teamhub gallery restore doc_ver_01 --dry-run --json",
+    );
+
+    const restoreAllConflict = await runGallery(
+      [
+        "gallery",
+        "restore-all",
+        "--expected-version",
+        "galrav1:stale",
+        "--json",
+      ],
+      conflictResponse,
+    );
+    expect(restoreAllConflict.code).toBe(3);
+    expect(JSON.parse(restoreAllConflict.stderr).error.suggested_command).toBe(
+      "teamhub gallery restore-all --dry-run --json",
+    );
+
+    const clearScopedConflict = await runGallery(
+      [
+        "gallery",
+        "clear",
+        "--origin",
+        "generated",
+        "--room-id",
+        "room_design",
+        "--expected-version",
+        "galv1:stale",
+        "--json",
+      ],
+      conflictResponse,
+    );
+    expect(clearScopedConflict.code).toBe(3);
+    expect(JSON.parse(clearScopedConflict.stderr).error.suggested_command).toBe(
+      "teamhub gallery clear --origin generated --room-id room_design --dry-run --json",
+    );
+
+    // Without validated input context, incomplete target/scope commands are omitted.
+    const rawErr = new CliError("version_conflict", "conflict", {
+      http_status: 409,
+    });
+    expect(
+      formatCommandError(rawErr, { command: "gallery hide" }).suggested_command,
+    ).toBeUndefined();
+    expect(
+      formatCommandError(rawErr, { command: "gallery restore" })
+        .suggested_command,
+    ).toBeUndefined();
+    expect(
+      formatCommandError(rawErr, { command: "gallery clear" })
+        .suggested_command,
+    ).toBeUndefined();
+    expect(
+      formatCommandError(rawErr, { command: "gallery restore-all" })
+        .suggested_command,
+    ).toBe("teamhub gallery restore-all --dry-run --json");
   });
 });

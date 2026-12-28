@@ -348,7 +348,7 @@ export const galleryCommandDefinitions: readonly CommandDefinition[] = [
       properties: {
         origin: { enum: ["all", "generated", "uploaded"] },
         room_id: { type: "string", minLength: 1, maxLength: 64 },
-        q: { type: "string", maxLength: 200 },
+        query: { type: "string", maxLength: 200 },
         hidden_only: { type: "boolean" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
         cursor: { type: "string", minLength: 1, maxLength: 1024 },
@@ -409,7 +409,7 @@ export const galleryCommandDefinitions: readonly CommandDefinition[] = [
         input: {
           ...(origin !== undefined ? { origin } : {}),
           ...(roomId !== undefined ? { room_id: roomId } : {}),
-          ...(query !== undefined ? { q: query } : {}),
+          ...(query !== undefined ? { query } : {}),
           ...(hiddenOnly ? { hidden_only: true } : {}),
           ...(limit !== undefined ? { limit } : {}),
           ...(cursor !== undefined ? { cursor } : {}),
@@ -431,7 +431,8 @@ export const galleryCommandDefinitions: readonly CommandDefinition[] = [
       }
       const roomId = readOptionalString(input, "room_id");
       if (roomId !== undefined) query.room_id = roomId;
-      const q = readOptionalString(input, "q");
+      const q =
+        readOptionalString(input, "query") ?? readOptionalString(input, "q");
       if (q !== undefined) query.q = q;
       const hiddenOnly = readOptionalBoolean(input, "hidden_only");
       if (hiddenOnly !== undefined) query.hidden_only = hiddenOnly;

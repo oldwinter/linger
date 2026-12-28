@@ -839,6 +839,22 @@ function convertObjectArgsToArgv(
       continue;
     }
 
+    if (
+      normalizedKey === "expected_state_version" &&
+      Object.hasOwn(allowedOptions, "--expected-version")
+    ) {
+      if (emittedFlagNames.has("--expected-version")) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          'Conflicting arguments: do not pass both "expected_version" and "expected_state_version".',
+        );
+      }
+      const str = scalarToCliString(value, key);
+      emittedFlagNames.add("--expected-version");
+      flagTokens.push(`--expected-version=${str}`);
+      continue;
+    }
+
     if (normalizedKey.endsWith("_ms") && normalizedKey.length > 3) {
       const baseKey = normalizedKey.slice(0, -3);
       const baseFlagName = keyToFlagName(baseKey);

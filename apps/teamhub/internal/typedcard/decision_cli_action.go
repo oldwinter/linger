@@ -584,7 +584,7 @@ func reusePendingCliActionConfirmation(
    AND kind='cli_action_confirmation' AND request->>'action_digest'=$4
    AND room_id=$5 AND status='pending' AND expires_at>clock_timestamp()
    AND alter_ego_task_id IS NOT DISTINCT FROM $6
- ORDER BY created_at DESC LIMIT 1`,
+ ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
 		tenantID, agentActorID, deciderActorID, actionDigest, roomID, optionalText(alterEgoTaskID),
 	).Scan(&pending.MessageID, &pending.DecisionID, &expiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -672,22 +672,24 @@ func verifyCliActionExecutionOwnership(
 	return nil
 }
 
-func decisionMetaOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, *time.Time, json.RawMessage, error) {
+func decisionMetaOfMessage(ctx context.Context, tx pgx.Tx, messageID string) (string, string, *time.Time, bool, json.RawMessage, error) {
 	var (
 		id        string
+		status    string
 		expiresAt pgtype.Timestamptz
+		expired   bool
 		view      json.RawMessage
 	)
-	err := tx.QueryRow(ctx, `SELECT id, expires_at, view FROM decisions WHERE message_id=$1`, messageID).Scan(&id, &expiresAt, &view)
+	err := tx.QueryRow(ctx, `SELECT id, status, expires_at, (expires_at IS NOT NULL AND expires_at <= clock_timestamp()) AS expired, view FROM decisions WHERE message_id=$1`, messageID).Scan(&id, &status, &expiresAt, &expired, &view)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil, nil, ErrIdempotencyConflict
+		return "", "", nil, false, nil, ErrIdempotencyConflict
 	}
 	if err != nil {
-		return "", nil, nil, err
+		return "", "", nil, false, nil, err
 	}
 	if expiresAt.Valid {
 		exp := expiresAt.Time.UTC()
-		return id, &exp, view, nil
+		return id, status, &exp, expired, view, nil
 	}
-	return id, nil, view, nil
+	return id, status, nil, expired, view, nil
 }

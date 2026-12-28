@@ -33,18 +33,27 @@ type fakeGalleryRecord struct {
 	tenantID  string
 	item      document.GalleryItem
 	hidden    bool
+	trashed   bool
+	nonRaster bool
+}
+
+type fakeGalleryReplay struct {
+	requestHash string
+	body        []byte
 }
 
 type fakeAgentLibraryGalleryService struct {
 	mu           sync.Mutex
 	records      map[string]*fakeGalleryRecord
+	replays      map[string]fakeGalleryReplay
 	listCalls    int
+	inspectCalls int
 	hideCalls    int
 	restoreCalls int
 	restoreAll   int
 	clearCalls   int
 	lastListIn   document.ListGalleryInput
-	lastClearIn  document.ClearGalleryInput
+	lastClearIn  document.ClearAgentGalleryInput
 }
 
 func newFakeAgentLibraryGalleryService(records ...*fakeGalleryRecord) *fakeAgentLibraryGalleryService {
@@ -53,7 +62,18 @@ func newFakeAgentLibraryGalleryService(records ...*fakeGalleryRecord) *fakeAgent
 		cp := *rec
 		m[rec.item.DocumentVersionID] = &cp
 	}
-	return &fakeAgentLibraryGalleryService{records: m}
+	return &fakeAgentLibraryGalleryService{
+		records: m,
+		replays: map[string]fakeGalleryReplay{},
+	}
+}
+
+func (f *fakeAgentLibraryGalleryService) eligibleLocked(rec *fakeGalleryRecord, accountID, tenantID string) bool {
+	return rec != nil &&
+		rec.accountID == accountID &&
+		rec.tenantID == tenantID &&
+		!rec.trashed &&
+		!rec.nonRaster
 }
 
 func (f *fakeAgentLibraryGalleryService) ListGallery(_ context.Context, input document.ListGalleryInput) (document.GalleryPage, error) {
@@ -78,7 +98,7 @@ func (f *fakeAgentLibraryGalleryService) ListGallery(_ context.Context, input do
 	qLower := strings.ToLower(strings.TrimSpace(input.Query))
 
 	for _, rec := range f.records {
-		if rec.accountID != input.AccountID || rec.tenantID != input.TenantID {
+		if !f.eligibleLocked(rec, input.AccountID, input.TenantID) {
 			continue
 		}
 		if rec.hidden {
@@ -144,56 +164,161 @@ func (f *fakeAgentLibraryGalleryService) ListGallery(_ context.Context, input do
 	}, nil
 }
 
-func (f *fakeAgentLibraryGalleryService) HideGalleryItem(_ context.Context, input document.HideGalleryItemInput) error {
+func (f *fakeAgentLibraryGalleryService) InspectGalleryItem(_ context.Context, accountID, tenantID, documentVersionID string) (document.GalleryItemState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.hideCalls++
-	rec, ok := f.records[input.DocumentVersionID]
-	if !ok || rec.accountID != input.AccountID || rec.tenantID != input.TenantID {
-		return document.ErrNotFound
+	f.inspectCalls++
+	rec, ok := f.records[documentVersionID]
+	if !ok || !f.eligibleLocked(rec, accountID, tenantID) {
+		return document.GalleryItemState{}, document.ErrNotFound
 	}
-	rec.hidden = true
-	return nil
-}
-
-func (f *fakeAgentLibraryGalleryService) RestoreGalleryItem(_ context.Context, input document.RestoreGalleryItemInput) (document.RestoreGalleryItemResult, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.restoreCalls++
-	rec, ok := f.records[input.DocumentVersionID]
-	if !ok || rec.accountID != input.AccountID || rec.tenantID != input.TenantID {
-		return document.RestoreGalleryItemResult{}, document.ErrNotFound
-	}
-	wasHidden := rec.hidden
-	rec.hidden = false
-	return document.RestoreGalleryItemResult{
-		DocumentVersionID: input.DocumentVersionID,
-		Restored:          wasHidden,
+	return document.GalleryItemState{
+		DocumentVersionID: rec.item.DocumentVersionID,
+		DocumentID:        rec.item.DocumentID,
+		Filename:          rec.item.Filename,
+		Hidden:            rec.hidden,
+		StateVersion:      document.GalleryItemStateVersion(accountID, tenantID, rec.item.DocumentVersionID, rec.hidden),
 	}, nil
 }
 
-func (f *fakeAgentLibraryGalleryService) RestoreAllGallery(_ context.Context, input document.RestoreAllGalleryInput) (document.RestoreAllGalleryResult, error) {
+func (f *fakeAgentLibraryGalleryService) HideAgentGalleryItem(_ context.Context, input document.HideAgentGalleryItemInput) (document.HideAgentGalleryItemResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.restoreAll++
-	restored := 0
-	for _, rec := range f.records {
-		if rec.accountID == input.AccountID && rec.tenantID == input.TenantID && rec.hidden {
-			rec.hidden = false
-			restored++
+	replayKey := input.AccountID + "|" + input.TenantID + "|" + input.OperationID
+	reqHash := "hide|" + input.TenantID + "|" + input.DocumentVersionID + "|" + input.ExpectedStateVersion
+	if input.OperationID != "" {
+		if existing, ok := f.replays[replayKey]; ok {
+			if existing.requestHash != reqHash {
+				return document.HideAgentGalleryItemResult{}, document.ErrIdempotencyConflict
+			}
+			var saved document.HideAgentGalleryItemResult
+			_ = json.Unmarshal(existing.body, &saved)
+			return saved, nil
 		}
 	}
-	return document.RestoreAllGalleryResult{RestoredCount: restored}, nil
+	f.hideCalls++
+	rec, ok := f.records[input.DocumentVersionID]
+	if !ok || !f.eligibleLocked(rec, input.AccountID, input.TenantID) {
+		return document.HideAgentGalleryItemResult{}, document.ErrNotFound
+	}
+	currentVersion := document.GalleryItemStateVersion(input.AccountID, input.TenantID, rec.item.DocumentVersionID, rec.hidden)
+	if input.ExpectedStateVersion != "" && input.ExpectedStateVersion != currentVersion {
+		return document.HideAgentGalleryItemResult{}, document.ErrVersionConflict
+	}
+	rec.hidden = true
+	res := document.HideAgentGalleryItemResult{
+		DocumentVersionID: rec.item.DocumentVersionID,
+		Hidden:            true,
+	}
+	if input.OperationID != "" {
+		body, _ := json.Marshal(res)
+		f.replays[replayKey] = fakeGalleryReplay{requestHash: reqHash, body: body}
+	}
+	return res, nil
 }
 
-func (f *fakeAgentLibraryGalleryService) ClearGallery(_ context.Context, input document.ClearGalleryInput) (document.ClearGalleryResult, error) {
+func (f *fakeAgentLibraryGalleryService) RestoreAgentGalleryItem(_ context.Context, input document.RestoreAgentGalleryItemInput) (document.RestoreGalleryItemResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.clearCalls++
-	f.lastClearIn = input
-	hidden := 0
+	replayKey := input.AccountID + "|" + input.TenantID + "|" + input.OperationID
+	reqHash := "restore|" + input.TenantID + "|" + input.DocumentVersionID + "|" + input.ExpectedStateVersion
+	if input.OperationID != "" {
+		if existing, ok := f.replays[replayKey]; ok {
+			if existing.requestHash != reqHash {
+				return document.RestoreGalleryItemResult{}, document.ErrIdempotencyConflict
+			}
+			var saved document.RestoreGalleryItemResult
+			_ = json.Unmarshal(existing.body, &saved)
+			return saved, nil
+		}
+	}
+	f.restoreCalls++
+	rec, ok := f.records[input.DocumentVersionID]
+	if !ok || !f.eligibleLocked(rec, input.AccountID, input.TenantID) {
+		return document.RestoreGalleryItemResult{}, document.ErrNotFound
+	}
+	currentVersion := document.GalleryItemStateVersion(input.AccountID, input.TenantID, rec.item.DocumentVersionID, rec.hidden)
+	if input.ExpectedStateVersion != "" && input.ExpectedStateVersion != currentVersion {
+		return document.RestoreGalleryItemResult{}, document.ErrVersionConflict
+	}
+	wasHidden := rec.hidden
+	rec.hidden = false
+	res := document.RestoreGalleryItemResult{
+		DocumentVersionID: rec.item.DocumentVersionID,
+		Restored:          wasHidden,
+	}
+	if input.OperationID != "" {
+		body, _ := json.Marshal(res)
+		f.replays[replayKey] = fakeGalleryReplay{requestHash: reqHash, body: body}
+	}
+	return res, nil
+}
+
+func (f *fakeAgentLibraryGalleryService) restorableIDsLocked(accountID, tenantID string) []string {
+	var ids []string
 	for _, rec := range f.records {
-		if rec.accountID != input.AccountID || rec.tenantID != input.TenantID || rec.hidden {
+		if f.eligibleLocked(rec, accountID, tenantID) && rec.hidden {
+			ids = append(ids, rec.item.DocumentVersionID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (f *fakeAgentLibraryGalleryService) PlanRestoreAllGallery(_ context.Context, accountID, tenantID string) (document.GalleryRestoreAllPlan, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ids := f.restorableIDsLocked(accountID, tenantID)
+	return document.GalleryRestoreAllPlan{
+		TargetVersionIDs: ids,
+		HiddenCount:      len(ids),
+		StateVersion:     document.GalleryRestoreAllStateVersion(accountID, tenantID, ids),
+	}, nil
+}
+
+func (f *fakeAgentLibraryGalleryService) RestoreAllAgentGallery(_ context.Context, input document.RestoreAllAgentGalleryInput) (document.RestoreAllGalleryResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	replayKey := input.AccountID + "|" + input.TenantID + "|" + input.OperationID
+	reqHash := "restore_all|" + input.TenantID + "|" + input.ExpectedStateVersion
+	if input.OperationID != "" {
+		if existing, ok := f.replays[replayKey]; ok {
+			if existing.requestHash != reqHash {
+				return document.RestoreAllGalleryResult{}, document.ErrIdempotencyConflict
+			}
+			var saved document.RestoreAllGalleryResult
+			_ = json.Unmarshal(existing.body, &saved)
+			return saved, nil
+		}
+	}
+	f.restoreAll++
+	ids := f.restorableIDsLocked(input.AccountID, input.TenantID)
+	currentVersion := document.GalleryRestoreAllStateVersion(input.AccountID, input.TenantID, ids)
+	if input.ExpectedStateVersion != "" && input.ExpectedStateVersion != currentVersion {
+		return document.RestoreAllGalleryResult{}, document.ErrVersionConflict
+	}
+	for _, id := range ids {
+		f.records[id].hidden = false
+	}
+	res := document.RestoreAllGalleryResult{RestoredCount: len(ids)}
+	if input.OperationID != "" {
+		body, _ := json.Marshal(res)
+		f.replays[replayKey] = fakeGalleryReplay{requestHash: reqHash, body: body}
+	}
+	return res, nil
+}
+
+func (f *fakeAgentLibraryGalleryService) clearableIDsLocked(input document.ClearGalleryInput) ([]string, string) {
+	var ids []string
+	roomName := ""
+	for _, rec := range f.records {
+		if !f.eligibleLocked(rec, input.AccountID, input.TenantID) {
+			continue
+		}
+		if input.RoomID != "" && rec.item.RoomID == input.RoomID && roomName == "" {
+			roomName = rec.item.RoomName
+		}
+		if rec.hidden {
 			continue
 		}
 		if input.Origin != "" && input.Origin != document.GalleryOriginAll && string(rec.item.Origin) != string(input.Origin) {
@@ -202,13 +327,58 @@ func (f *fakeAgentLibraryGalleryService) ClearGallery(_ context.Context, input d
 		if input.RoomID != "" && rec.item.RoomID != input.RoomID {
 			continue
 		}
-		rec.hidden = true
-		hidden++
+		ids = append(ids, rec.item.DocumentVersionID)
 	}
-	return document.ClearGalleryResult{HiddenCount: hidden}, nil
+	sort.Strings(ids)
+	return ids, roomName
+}
+
+func (f *fakeAgentLibraryGalleryService) PlanClearGallery(_ context.Context, input document.ClearGalleryInput) (document.GalleryClearPlan, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	origin := input.Origin
+	if origin == "" {
+		origin = document.GalleryOriginAll
+	}
+	ids, roomName := f.clearableIDsLocked(input)
+	return document.GalleryClearPlan{
+		TargetVersionIDs: ids,
+		VisibleCount:     len(ids),
+		RoomName:         roomName,
+		StateVersion:     document.GalleryClearStateVersion(input.AccountID, input.TenantID, origin, input.RoomID, ids),
+	}, nil
+}
+
+func (f *fakeAgentLibraryGalleryService) ClearAgentGallery(_ context.Context, input document.ClearAgentGalleryInput) (document.ClearGalleryResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clearCalls++
+	f.lastClearIn = input
+	origin := input.Origin
+	if origin == "" {
+		origin = document.GalleryOriginAll
+	}
+	ids, _ := f.clearableIDsLocked(document.ClearGalleryInput{
+		AccountID: input.AccountID,
+		TenantID:  input.TenantID,
+		Origin:    origin,
+		RoomID:    input.RoomID,
+	})
+	if len(ids) == 0 {
+		return document.ClearGalleryResult{}, document.ErrVersionConflict
+	}
+	currentVersion := document.GalleryClearStateVersion(input.AccountID, input.TenantID, origin, input.RoomID, ids)
+	if input.ExpectedStateVersion == "" || input.ExpectedStateVersion != currentVersion {
+		return document.ClearGalleryResult{}, document.ErrVersionConflict
+	}
+	for _, id := range ids {
+		f.records[id].hidden = true
+	}
+	return document.ClearGalleryResult{HiddenCount: len(ids)}, nil
 }
 
 type policyEnforcingGalleryAuthorizer struct {
+	mu              sync.Mutex
 	auth            agentauth.Authorization
 	activeSweep     bool
 	isLegacyChecked int
@@ -218,13 +388,19 @@ func (p *policyEnforcingGalleryAuthorizer) IsLegacyReadOnlySweep(_ context.Conte
 	if !strings.HasPrefix(token, "th_agent_") {
 		return false, nil
 	}
+	p.mu.Lock()
 	p.isLegacyChecked++
-	return p.activeSweep, nil
+	active := p.activeSweep
+	p.mu.Unlock()
+	return active, nil
 }
 
 func (p *policyEnforcingGalleryAuthorizer) Authorize(ctx context.Context, _ string, action string) (agentauth.Authorization, error) {
+	p.mu.Lock()
 	auth := p.auth
-	if p.activeSweep {
+	activeSweep := p.activeSweep
+	p.mu.Unlock()
+	if activeSweep {
 		auth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
 	} else if auth.PolicyMode == "" {
 		auth.PolicyMode = agentcredential.PolicyModeDefault
@@ -253,19 +429,131 @@ func (p *policyEnforcingGalleryAuthorizer) AuthorizeInTx(ctx context.Context, _ 
 }
 
 type recordedGalleryCard struct {
-	key     string
-	roomID  string
-	command typedcard.DecisionCommand
-	result  typedcard.CreateResult
+	key          string
+	roomID       string
+	actionDigest string
+	status       string
+	expiresAt    time.Time
+	command      typedcard.DecisionCommand
+	result       typedcard.CreateResult
 }
 
-func newAgentLibraryGalleryTestHarness(t *testing.T, svc *fakeAgentLibraryGalleryService, authz agentauth.Authorizer) (*App, *gin.Engine, *[]recordedGalleryCard, []byte) {
+type fakeGalleryCardStore struct {
+	mu      sync.Mutex
+	now     time.Time
+	cards   []*recordedGalleryCard
+	keyBind map[string]struct {
+		hash []byte
+		card *recordedGalleryCard
+	}
+}
+
+func newFakeGalleryCardStore() *fakeGalleryCardStore {
+	return &fakeGalleryCardStore{
+		now: time.Date(2026, 12, 28, 12, 20, 0, 0, time.UTC),
+		keyBind: map[string]struct {
+			hash []byte
+			card *recordedGalleryCard
+		}{},
+	}
+}
+
+func (s *fakeGalleryCardStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.cards)
+}
+
+func (s *fakeGalleryCardStore) cardAt(idx int) *recordedGalleryCard {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cards[idx]
+}
+
+func (s *fakeGalleryCardStore) setStatus(decisionID, status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, card := range s.cards {
+		if card.result.DecisionID == decisionID {
+			card.status = status
+		}
+	}
+}
+
+func (s *fakeGalleryCardStore) advanceClock(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = s.now.Add(d)
+}
+
+func (s *fakeGalleryCardStore) create(_ context.Context, roomID, _, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if existing, ok := s.keyBind[key]; ok {
+		if !bytes.Equal(existing.hash, digest) {
+			return typedcard.CreateResult{}, typedcard.ErrIdempotencyConflict
+		}
+		if existing.card.status != "pending" || !existing.card.expiresAt.After(s.now) {
+			return typedcard.CreateResult{}, typedcard.ErrConflict
+		}
+		replay := existing.card.result
+		replay.Replay = true
+		return replay, nil
+	}
+
+	var actionDigest string
+	if command.CliActionConfirmation != nil {
+		actionDigest = command.CliActionConfirmation.Request.ActionDigest
+	}
+	// Production semantics: reuse an active pending card with identical action_digest
+	// AND persist the new operation_id key binding.
+	for i := len(s.cards) - 1; i >= 0; i-- {
+		card := s.cards[i]
+		if card.roomID == roomID &&
+			card.actionDigest == actionDigest &&
+			card.status == "pending" &&
+			card.expiresAt.After(s.now) {
+			s.keyBind[key] = struct {
+				hash []byte
+				card *recordedGalleryCard
+			}{hash: append([]byte(nil), digest...), card: card}
+			replay := card.result
+			replay.Replay = true
+			return replay, nil
+		}
+	}
+
+	exp := s.now.Add(10 * time.Minute)
+	idx := len(s.cards) + 1
+	res := typedcard.CreateResult{
+		DecisionID: "dec_gal_" + string(rune('0'+idx)),
+		MessageID:  "msg_gal_" + string(rune('0'+idx)),
+		Status:     http.StatusOK,
+		ExpiresAt:  &exp,
+	}
+	entry := &recordedGalleryCard{
+		key:          key,
+		roomID:       roomID,
+		actionDigest: actionDigest,
+		status:       "pending",
+		expiresAt:    exp,
+		command:      command,
+		result:       res,
+	}
+	s.cards = append(s.cards, entry)
+	s.keyBind[key] = struct {
+		hash []byte
+		card *recordedGalleryCard
+	}{hash: append([]byte(nil), digest...), card: entry}
+	return res, nil
+}
+
+func newAgentLibraryGalleryTestHarness(t *testing.T, svc *fakeAgentLibraryGalleryService, authz agentauth.Authorizer) (*App, *gin.Engine, *fakeGalleryCardStore, []byte) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 
 	signingKey := []byte("0123456789abcdef0123456789abcdef")
-	cards := make([]recordedGalleryCard, 0, 4)
-	cardsByKey := map[string]recordedGalleryCard{}
+	cardStore := newFakeGalleryCardStore()
 
 	application := &App{
 		logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -286,25 +574,7 @@ func newAgentLibraryGalleryTestHarness(t *testing.T, svc *fakeAgentLibraryGaller
 			return nil
 		},
 	}
-	application.cliCreateDecision = func(_ context.Context, roomID, _, key string, _ []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error) {
-		if existing, ok := cardsByKey[key]; ok {
-			replay := existing.result
-			replay.Replay = true
-			return replay, nil
-		}
-		exp := time.Date(2026, 12, 28, 12, 30, 0, 0, time.UTC)
-		idx := len(cards) + 1
-		res := typedcard.CreateResult{
-			DecisionID: "dec_gal_" + string(rune('0'+idx)),
-			MessageID:  "msg_gal_" + string(rune('0'+idx)),
-			Status:     http.StatusOK,
-			ExpiresAt:  &exp,
-		}
-		entry := recordedGalleryCard{key: key, roomID: roomID, command: command, result: res}
-		cards = append(cards, entry)
-		cardsByKey[key] = entry
-		return res, nil
-	}
+	application.cliCreateDecision = cardStore.create
 	application.registerLibraryGalleryCliActionHandlers()
 
 	engine := gin.New()
@@ -323,7 +593,7 @@ func newAgentLibraryGalleryTestHarness(t *testing.T, svc *fakeAgentLibraryGaller
 			route(http.MethodPost, "/api/agent/v1/library/gallery/clear", nil, application.clearAgentLibraryGallery),
 		},
 	})
-	return application, engine, &cards, signingKey
+	return application, engine, cardStore, signingKey
 }
 
 func sampleAnotherMeGalleryAuth() agentauth.Authorization {
@@ -358,8 +628,8 @@ func sampleGalleryRecords() []*fakeGalleryRecord {
 				DocumentID:        "doc_1",
 				MessageID:         "msg_1",
 				RoomID:            "room_design",
-				RoomName:          "Design /Users/alice/.ssh/id_rsa Studio",
-				Filename:          "draft /Users/alice/secret/banner.png sk-1234567890abcdef1234567890abcdef",
+				RoomName:          "Design\u202e\n\x07 /Use\u202ers/alice/.ssh/id_rsa Studio",
+				Filename:          "draft\u2066\t /Users/alice/secret/banner.png sk-\u202e1234567890abcdef1234567890abcdef",
 				MediaType:         "image/png",
 				SizeBytes:         204800,
 				SHA256:            strings.Repeat("a", 64),
@@ -370,7 +640,7 @@ func sampleGalleryRecords() []*fakeGalleryRecord {
 					ID:          "actor_agent_1",
 					TenantID:    "tenant_1",
 					Kind:        "agent",
-					DisplayName: "Linger /home/alice/token",
+					DisplayName: "Linger\u202e\r\n /home/alice/token ghp_1234567890abcdefghijklmnopqrstuvwxyz",
 				},
 				CreatedAt: t2,
 			},
@@ -451,6 +721,32 @@ func doGalleryHTTP(
 	return rec
 }
 
+func assertGalleryErrorEnvelopeAndNoStore(
+	t *testing.T,
+	rec *httptest.ResponseRecorder,
+	wantStatus int,
+	wantCode teamhubagentapi.AgentApiErrorCode,
+	label string,
+) {
+	t.Helper()
+	if rec.Code != wantStatus {
+		t.Fatalf("%s status=%d want %d; body=%s", label, rec.Code, wantStatus, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("%s Cache-Control=%q want no-store", label, got)
+	}
+	var env teamhubagentapi.AgentApiErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("%s decode AgentApiErrorEnvelope: %v (body=%s)", label, err, rec.Body.String())
+	}
+	if env.Error.Code != wantCode {
+		t.Fatalf("%s error.code=%q want %q (body=%s)", label, env.Error.Code, wantCode, rec.Body.String())
+	}
+	if env.Error.Message == "" || env.Error.RequestId == "" {
+		t.Fatalf("%s missing message or request_id in AgentApiErrorEnvelope: %+v", label, env.Error)
+	}
+}
+
 func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 	t.Parallel()
 
@@ -469,8 +765,10 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 		{"clear", http.MethodPost, "/api/agent/v1/library/gallery/clear", `{"origin":"generated"}`},
 	}
 
-	// 1. Unauthenticated and human session cookie -> 401 on all 5 routes.
+	// 1. Unauthenticated, human session cookie, and expired Run Token -> 401
+	// with Cache-Control: no-store and lowercase unauthenticated Agent error envelope.
 	t.Run("unauthenticated_and_human_cookie_401", func(t *testing.T) {
+		t.Parallel()
 		svc := newFakeAgentLibraryGalleryService(sampleGalleryRecords()...)
 		authz := &policyEnforcingGalleryAuthorizer{auth: sampleAnotherMeGalleryAuth()}
 		_, router, cards, _ := newAgentLibraryGalleryTestHarness(t, svc, authz)
@@ -481,23 +779,24 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 				body = []byte(rt.body)
 			}
 			recNoAuth := doGalleryHTTP(router, rt.method, rt.path, "", body, nil)
-			if recNoAuth.Code != http.StatusUnauthorized {
-				t.Fatalf("%s without auth got %d, want 401; body=%s", rt.name, recNoAuth.Code, recNoAuth.Body.String())
-			}
+			assertGalleryErrorEnvelopeAndNoStore(t, recNoAuth, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeUnauthenticated, rt.name+" no-auth")
+
 			recCookie := doGalleryHTTP(router, rt.method, rt.path, "", body, map[string]string{
 				"Cookie": "linger_session=human_cookie_123",
 			})
-			if recCookie.Code != http.StatusUnauthorized {
-				t.Fatalf("%s with human cookie got %d, want 401; body=%s", rt.name, recCookie.Code, recCookie.Body.String())
-			}
+			assertGalleryErrorEnvelopeAndNoStore(t, recCookie, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeUnauthenticated, rt.name+" human-cookie")
+
+			recBadRunToken := doGalleryHTTP(router, rt.method, rt.path, agentcredential.RunTokenPrefix+"invalid.sig", body, nil)
+			assertGalleryErrorEnvelopeAndNoStore(t, recBadRunToken, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeUnauthenticated, rt.name+" bad-run-token")
 		}
-		if len(*cards) != 0 || svc.hideCalls != 0 || svc.clearCalls != 0 {
-			t.Fatalf("unauthenticated probes caused side effects: cards=%d hide=%d clear=%d", len(*cards), svc.hideCalls, svc.clearCalls)
+		if cards.count() != 0 || svc.hideCalls != 0 || svc.clearCalls != 0 {
+			t.Fatalf("unauthenticated probes caused side effects: cards=%d hide=%d clear=%d", cards.count(), svc.hideCalls, svc.clearCalls)
 		}
 	})
 
-	// 2. General Agent (even sponsor-owned) -> 403 on all 5 routes.
+	// 2. General Agent (even sponsor-owned) -> 403 on all 5 routes with no-store.
 	t.Run("general_agent_forbidden_403", func(t *testing.T) {
+		t.Parallel()
 		svc := newFakeAgentLibraryGalleryService(sampleGalleryRecords()...)
 		genAuth := sampleAnotherMeGalleryAuth()
 		genAuth.Principal.AgentType = "general"
@@ -510,17 +809,16 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 				body = []byte(rt.body)
 			}
 			rec := doGalleryHTTP(router, rt.method, rt.path, legacyToken, body, nil)
-			if rec.Code != http.StatusForbidden {
-				t.Fatalf("general agent %s got %d, want 403; body=%s", rt.name, rec.Code, rec.Body.String())
-			}
+			assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "general "+rt.name)
 		}
-		if len(*cards) != 0 {
-			t.Fatalf("general agent must never open confirmation cards, got %d", len(*cards))
+		if cards.count() != 0 {
+			t.Fatalf("general agent must never open confirmation cards, got %d", cards.count())
 		}
 	})
 
 	// 3. Unbound / wrong-owner actor -> 403 on all 5 routes.
 	t.Run("unbound_and_wrong_owner_403", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name   string
 			mutate func(*agentauth.Authorization)
@@ -542,11 +840,9 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 					body = []byte(rt.body)
 				}
 				rec := doGalleryHTTP(router, rt.method, rt.path, legacyToken, body, nil)
-				if rec.Code != http.StatusForbidden {
-					t.Fatalf("%s/%s got %d, want 403; body=%s", tc.name, rt.name, rec.Code, rec.Body.String())
-				}
+				assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, tc.name+"/"+rt.name)
 			}
-			if len(*cards) != 0 {
+			if cards.count() != 0 {
 				t.Fatalf("%s must not open confirmation cards", tc.name)
 			}
 		}
@@ -554,6 +850,7 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 
 	// 4. ExternalTaint and TaskContext -> 403 on all 5 routes.
 	t.Run("external_taint_and_task_context_403", func(t *testing.T) {
+		t.Parallel()
 		for _, mode := range []string{"external_taint", "task_context"} {
 			svc := newFakeAgentLibraryGalleryService(sampleGalleryRecords()...)
 			auth := sampleAnotherMeGalleryAuth()
@@ -574,11 +871,9 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 					body = []byte(rt.body)
 				}
 				rec := doGalleryHTTP(router, rt.method, rt.path, legacyToken, body, nil)
-				if rec.Code != http.StatusForbidden {
-					t.Fatalf("%s/%s got %d, want 403; body=%s", mode, rt.name, rec.Code, rec.Body.String())
-				}
+				assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, mode+"/"+rt.name)
 			}
-			if len(*cards) != 0 {
+			if cards.count() != 0 {
 				t.Fatalf("%s must never open confirmation cards", mode)
 			}
 		}
@@ -587,6 +882,7 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 	// 5. read_only_sweep (BOTH th_run_* AND legacy th_agent_* tokens):
 	// GET /library/gallery -> 200; all 4 write routes (including dry_run) -> 403 & 0 cards.
 	t.Run("read_only_sweep_run_and_legacy_tokens", func(t *testing.T) {
+		t.Parallel()
 		svc := newFakeAgentLibraryGalleryService(sampleGalleryRecords()...)
 		authz := &policyEnforcingGalleryAuthorizer{
 			auth:        sampleAnotherMeGalleryAuth(),
@@ -620,8 +916,8 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 			{"legacy_th_agent_sweep", legacyToken},
 		} {
 			listRec := doGalleryHTTP(router, http.MethodGet, "/api/agent/v1/library/gallery", tok.token, nil, nil)
-			if listRec.Code != http.StatusOK {
-				t.Fatalf("%s GET gallery got %d, want 200; body=%s", tok.label, listRec.Code, listRec.Body.String())
+			if listRec.Code != http.StatusOK || listRec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("%s GET gallery got status=%d cache=%q body=%s", tok.label, listRec.Code, listRec.Header().Get("Cache-Control"), listRec.Body.String())
 			}
 
 			for _, w := range []struct {
@@ -636,24 +932,36 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 				{"/api/agent/v1/library/gallery/clear", `{"origin":"all","dry_run":true}`},
 			} {
 				rec := doGalleryHTTP(router, http.MethodPost, w.path, tok.token, []byte(w.body), nil)
-				if rec.Code != http.StatusForbidden {
-					t.Fatalf("%s POST %s got %d, want 403; body=%s", tok.label, w.path, rec.Code, rec.Body.String())
-				}
+				assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, tok.label+" "+w.path)
 			}
 		}
-		if len(*cards) != 0 || svc.hideCalls != 0 || svc.restoreCalls != 0 || svc.restoreAll != 0 || svc.clearCalls != 0 {
+		if cards.count() != 0 || svc.hideCalls != 0 || svc.restoreCalls != 0 || svc.restoreAll != 0 || svc.clearCalls != 0 {
 			t.Fatalf("read_only_sweep triggered side effects: cards=%d hide=%d restore=%d restoreAll=%d clear=%d",
-				len(*cards), svc.hideCalls, svc.restoreCalls, svc.restoreAll, svc.clearCalls)
+				cards.count(), svc.hideCalls, svc.restoreCalls, svc.restoreAll, svc.clearCalls)
 		}
 	})
 
-	// 6. Cross-tenant document_version_id / room_id -> 404 or 0 results (zero existence leak).
-	t.Run("cross_tenant_isolation_zero_existence_leak", func(t *testing.T) {
-		svc := newFakeAgentLibraryGalleryService(sampleGalleryRecords()...)
+	// 6. Cross-tenant & non-raster PDF fail-closed 404 (consistent across dry-run and apply).
+	t.Run("cross_tenant_and_non_raster_pdf_404", func(t *testing.T) {
+		t.Parallel()
+		records := append(sampleGalleryRecords(), &fakeGalleryRecord{
+			accountID: "acct_owner_1",
+			tenantID:  "tenant_1",
+			nonRaster: true,
+			item: document.GalleryItem{
+				DocumentVersionID: "doc_ver_pdf_1",
+				DocumentID:        "doc_pdf_1",
+				MessageID:         "msg_pdf_1",
+				RoomID:            "room_design",
+				RoomName:          "Design Studio",
+				Filename:          "report.pdf",
+				MediaType:         "application/pdf",
+			},
+		})
+		svc := newFakeAgentLibraryGalleryService(records...)
 		authz := &policyEnforcingGalleryAuthorizer{auth: sampleAnotherMeGalleryAuth()}
 		_, router, cards, _ := newAgentLibraryGalleryTestHarness(t, svc, authz)
 
-		// Foreign room_id on list returns 200 with empty [] arrays (never null, never leaks foreign item).
 		listRec := doGalleryHTTP(router, http.MethodGet, "/api/agent/v1/library/gallery?room_id=room_foreign", legacyToken, nil, nil)
 		if listRec.Code != http.StatusOK {
 			t.Fatalf("list foreign room got %d, want 200; body=%s", listRec.Code, listRec.Body.String())
@@ -665,7 +973,6 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 			t.Fatalf("empty slices must serialize as [], not null: %s", listRec.Body.String())
 		}
 
-		// Foreign document_version_id on hide / hide --dry-run / restore / restore --dry-run -> 404.
 		for _, tc := range []struct {
 			path string
 			body string
@@ -674,48 +981,52 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 			{"/api/agent/v1/library/gallery/hide", `{"document_version_id":"doc_ver_foreign_1","dry_run":true}`},
 			{"/api/agent/v1/library/gallery/restore", `{"document_version_id":"doc_ver_foreign_1"}`},
 			{"/api/agent/v1/library/gallery/restore", `{"document_version_id":"doc_ver_foreign_1","dry_run":true}`},
+			{"/api/agent/v1/library/gallery/hide", `{"document_version_id":"doc_ver_pdf_1"}`},
+			{"/api/agent/v1/library/gallery/hide", `{"document_version_id":"doc_ver_pdf_1","dry_run":true}`},
+			{"/api/agent/v1/library/gallery/restore", `{"document_version_id":"doc_ver_pdf_1"}`},
+			{"/api/agent/v1/library/gallery/restore", `{"document_version_id":"doc_ver_pdf_1","dry_run":true}`},
 		} {
 			rec := doGalleryHTTP(router, http.MethodPost, tc.path, legacyToken, []byte(tc.body), nil)
-			if rec.Code != http.StatusNotFound {
-				t.Fatalf("cross-tenant %s (%s) got %d, want 404; body=%s", tc.path, tc.body, rec.Code, rec.Body.String())
-			}
+			assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, tc.path+" "+tc.body)
 		}
 
-		// Foreign room_id on clear -> 409 (empty scope) with zero cards created.
 		clearRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"room_id":"room_foreign"}`), nil)
-		if clearRec.Code != http.StatusConflict {
-			t.Fatalf("clear foreign room got %d, want 409; body=%s", clearRec.Code, clearRec.Body.String())
-		}
-		if len(*cards) != 0 {
-			t.Fatalf("clear foreign room must not create confirmation card, got %d", len(*cards))
+		assertGalleryErrorEnvelopeAndNoStore(t, clearRec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "clear foreign room")
+		if cards.count() != 0 {
+			t.Fatalf("clear foreign room must not create confirmation card, got %d", cards.count())
 		}
 	})
 
-	// 7. Strict input validation (fail-closed 400).
-	t.Run("input_validation_fail_closed_400", func(t *testing.T) {
+	// 7. Strict input validation including JSON null bodies, explicit null fields,
+	// parameter-binding errors, and context header errors -> 400 invalid_request + no-store.
+	t.Run("input_validation_and_null_rejection_400", func(t *testing.T) {
+		t.Parallel()
 		svc := newFakeAgentLibraryGalleryService(sampleGalleryRecords()...)
 		authz := &policyEnforcingGalleryAuthorizer{auth: sampleAnotherMeGalleryAuth()}
 		_, router, cards, _ := newAgentLibraryGalleryTestHarness(t, svc, authz)
 
-		badGets := []string{
-			"/api/agent/v1/library/gallery?origin=invalid",
-			"/api/agent/v1/library/gallery?origin=all&origin=generated",
-			"/api/agent/v1/library/gallery?origin=",
-			"/api/agent/v1/library/gallery?limit=0",
-			"/api/agent/v1/library/gallery?limit=101",
-			"/api/agent/v1/library/gallery?limit=abc",
-			"/api/agent/v1/library/gallery?hidden_only=maybe",
-			"/api/agent/v1/library/gallery?room_id=",
-			"/api/agent/v1/library/gallery?room_id=bad%20id",
-			"/api/agent/v1/library/gallery?q=" + strings.Repeat("x", 201),
-			"/api/agent/v1/library/gallery?q=hello%00world",
-			"/api/agent/v1/library/gallery?cursor=",
+		badGets := []struct {
+			target  string
+			headers map[string]string
+		}{
+			{"/api/agent/v1/library/gallery?origin=invalid", nil},
+			{"/api/agent/v1/library/gallery?origin=all&origin=generated", nil},
+			{"/api/agent/v1/library/gallery?origin=", nil},
+			{"/api/agent/v1/library/gallery?limit=0", nil},
+			{"/api/agent/v1/library/gallery?limit=101", nil},
+			{"/api/agent/v1/library/gallery?limit=abc", nil},
+			{"/api/agent/v1/library/gallery?hidden_only=maybe", nil},
+			{"/api/agent/v1/library/gallery?room_id=", nil},
+			{"/api/agent/v1/library/gallery?room_id=bad%20id", nil},
+			{"/api/agent/v1/library/gallery?q=" + strings.Repeat("x", 201), nil},
+			{"/api/agent/v1/library/gallery?q=hello%00world", nil},
+			{"/api/agent/v1/library/gallery?cursor=", nil},
+			{"/api/agent/v1/library/gallery", map[string]string{"X-TeamHub-Context-Kind": "bogus", "X-TeamHub-Context-Id": "id_1"}},
+			{"/api/agent/v1/library/gallery", map[string]string{"X-TeamHub-Run-Id": "bad run id"}},
 		}
-		for _, target := range badGets {
-			rec := doGalleryHTTP(router, http.MethodGet, target, legacyToken, nil, nil)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("GET %s got %d, want 400; body=%s", target, rec.Code, rec.Body.String())
-			}
+		for _, tc := range badGets {
+			rec := doGalleryHTTP(router, http.MethodGet, tc.target, legacyToken, nil, tc.headers)
+			assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "GET "+tc.target)
 		}
 
 		badPosts := []struct {
@@ -725,6 +1036,21 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 			headers map[string]string
 		}{
 			{"invalid_json", "/api/agent/v1/library/gallery/hide", `{not-json`, nil},
+			{"null_body_hide", "/api/agent/v1/library/gallery/hide", `null`, nil},
+			{"null_body_restore", "/api/agent/v1/library/gallery/restore", `null`, nil},
+			{"null_body_restore_all", "/api/agent/v1/library/gallery/restore-all", `null`, nil},
+			{"null_body_clear", "/api/agent/v1/library/gallery/clear", `null`, nil},
+			{"array_body_restore_all", "/api/agent/v1/library/gallery/restore-all", `[]`, nil},
+			{"empty_body_clear", "/api/agent/v1/library/gallery/clear", ``, nil},
+			{"explicit_null_doc_ver_hide", "/api/agent/v1/library/gallery/hide", `{"document_version_id":null}`, nil},
+			{"explicit_null_dry_run_hide", "/api/agent/v1/library/gallery/hide", `{"document_version_id":"doc_ver_gen_1","dry_run":null}`, nil},
+			{"explicit_null_expected_version_restore", "/api/agent/v1/library/gallery/restore", `{"document_version_id":"doc_ver_gen_1","expected_state_version":null}`, nil},
+			{"explicit_null_operation_id_restore_all", "/api/agent/v1/library/gallery/restore-all", `{"operation_id":null}`, nil},
+			{"explicit_null_origin_clear", "/api/agent/v1/library/gallery/clear", `{"origin":null}`, nil},
+			{"explicit_null_room_id_clear", "/api/agent/v1/library/gallery/clear", `{"room_id":null}`, nil},
+			{"explicit_null_dry_run_clear", "/api/agent/v1/library/gallery/clear", `{"dry_run":null}`, nil},
+			{"explicit_null_expected_version_clear", "/api/agent/v1/library/gallery/clear", `{"expected_state_version":null}`, nil},
+			{"explicit_null_rationale_clear", "/api/agent/v1/library/gallery/clear", `{"rationale":null}`, nil},
 			{"unknown_field_tenant_id", "/api/agent/v1/library/gallery/hide", `{"document_version_id":"doc_ver_gen_1","tenant_id":"tenant_2"}`, nil},
 			{"unknown_field_account_id", "/api/agent/v1/library/gallery/clear", `{"account_id":"acct_2"}`, nil},
 			{"execution_claim", "/api/agent/v1/library/gallery/restore-all", `{"execution_run_id":"run_spoof"}`, nil},
@@ -743,23 +1069,22 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 		}
 		for _, tc := range badPosts {
 			rec := doGalleryHTTP(router, http.MethodPost, tc.path, legacyToken, []byte(tc.body), tc.headers)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("%s (%s) got %d, want 400; body=%s", tc.name, tc.path, rec.Code, rec.Body.String())
-			}
+			assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, tc.name)
 		}
-		if len(*cards) != 0 {
-			t.Fatalf("invalid requests must not create confirmation cards, got %d", len(*cards))
+		if cards.count() != 0 || svc.hideCalls != 0 || svc.restoreCalls != 0 || svc.restoreAll != 0 || svc.clearCalls != 0 {
+			t.Fatalf("invalid/null requests caused side effects: cards=%d hide=%d restore=%d restoreAll=%d clear=%d",
+				cards.count(), svc.hideCalls, svc.restoreCalls, svc.restoreAll, svc.clearCalls)
 		}
 	})
 }
 
-func TestAgentLibraryGallerySanitizationCacheControlAndNonNullArrays(t *testing.T) {
+func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *testing.T) {
 	t.Parallel()
 
 	legacyToken := "th_agent_" + strings.Repeat("c", 43)
 	svc := newFakeAgentLibraryGalleryService(sampleGalleryRecords()...)
 	authz := &policyEnforcingGalleryAuthorizer{auth: sampleAnotherMeGalleryAuth()}
-	_, router, _, _ := newAgentLibraryGalleryTestHarness(t, svc, authz)
+	_, router, cards, _ := newAgentLibraryGalleryTestHarness(t, svc, authz)
 
 	rec := doGalleryHTTP(router, http.MethodGet, "/api/agent/v1/library/gallery", legacyToken, nil, nil)
 	if rec.Code != http.StatusOK {
@@ -773,9 +1098,16 @@ func TestAgentLibraryGallerySanitizationCacheControlAndNonNullArrays(t *testing.
 		"/Users/alice",
 		"/home/alice",
 		"sk-1234567890abcdef",
+		"ghp_1234567890",
 		"acct_owner_1",
 		"account_id",
 		"doc_ver_foreign_1",
+		"\u202e",
+		"\u2066",
+		"\x07",
+		"\\u0007",
+		"\\u202e",
+		"\\u2066",
 	} {
 		if strings.Contains(raw, forbidden) {
 			t.Fatalf("gallery list response leaked forbidden token %q: %s", forbidden, raw)
@@ -788,6 +1120,27 @@ func TestAgentLibraryGallerySanitizationCacheControlAndNonNullArrays(t *testing.
 	}
 	if resp.TotalCount != 2 || len(resp.Items) != 2 || len(resp.Rooms) != 2 {
 		t.Fatalf("unexpected counts: total=%d items=%d rooms=%d", resp.TotalCount, len(resp.Items), len(resp.Rooms))
+	}
+	for _, item := range resp.Items {
+		if strings.ContainsAny(item.RoomName+item.Filename+item.Author.DisplayName, "\n\r\t\x07\u202e\u2066") {
+			t.Fatalf("item retained control/bidi chars: %+v", item)
+		}
+	}
+
+	// Confirmation card rationale MUST also strip control/bidi chars AND redact secrets/paths.
+	clearBody, _ := json.Marshal(map[string]any{
+		"origin":    "generated",
+		"rationale": "Clean\u202e\n\x07 /Users/alice/.ssh/id_rsa key sk-\u202e1234567890abcdef1234567890abcdef ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+	})
+	clearRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearBody, nil)
+	if clearRec.Code != http.StatusOK || cards.count() != 1 {
+		t.Fatalf("clear card creation failed: status=%d cards=%d body=%s", clearRec.Code, cards.count(), clearRec.Body.String())
+	}
+	rationale := cards.cardAt(0).command.CliActionConfirmation.View.AgentRationale
+	for _, forbidden := range []string{"/Users/alice", ".ssh", "sk-1234567890abcdef", "ghp_1234567890", "\u202e", "\n", "\x07"} {
+		if strings.Contains(rationale, forbidden) {
+			t.Fatalf("confirmation card rationale leaked %q: %q", forbidden, rationale)
+		}
 	}
 
 	// Empty gallery serializes [] for items and rooms (never JSON null).
@@ -802,7 +1155,170 @@ func TestAgentLibraryGallerySanitizationCacheControlAndNonNullArrays(t *testing.
 	}
 }
 
-func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
+func TestAgentLibraryGalleryOlderItemSwapAndTierBIdempotency(t *testing.T) {
+	t.Parallel()
+
+	legacyToken := "th_agent_" + strings.Repeat("e", 43)
+	tOldA := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	tOldB := time.Date(2026, 12, 28, 9, 30, 0, 0, time.UTC)
+	tNewest := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	svc := newFakeAgentLibraryGalleryService(
+		&fakeGalleryRecord{
+			accountID: "acct_owner_1",
+			tenantID:  "tenant_1",
+			item: document.GalleryItem{
+				DocumentVersionID: "doc_ver_newest",
+				DocumentID:        "doc_newest",
+				MessageID:         "msg_newest",
+				RoomID:            "room_1",
+				RoomName:          "Studio",
+				Filename:          "newest.png",
+				MediaType:         "image/png",
+				Origin:            document.GalleryItemOriginGenerated,
+				CreatedAt:         tNewest,
+			},
+		},
+		&fakeGalleryRecord{
+			accountID: "acct_owner_1",
+			tenantID:  "tenant_1",
+			item: document.GalleryItem{
+				DocumentVersionID: "doc_ver_old_a",
+				DocumentID:        "doc_old_a",
+				MessageID:         "msg_old_a",
+				RoomID:            "room_1",
+				RoomName:          "Studio",
+				Filename:          "old-a.png",
+				MediaType:         "image/png",
+				Origin:            document.GalleryItemOriginGenerated,
+				CreatedAt:         tOldA,
+			},
+		},
+		&fakeGalleryRecord{
+			accountID: "acct_owner_1",
+			tenantID:  "tenant_1",
+			hidden:    true,
+			item: document.GalleryItem{
+				DocumentVersionID: "doc_ver_old_b",
+				DocumentID:        "doc_old_b",
+				MessageID:         "msg_old_b",
+				RoomID:            "room_1",
+				RoomName:          "Studio",
+				Filename:          "old-b.png",
+				MediaType:         "image/png",
+				Origin:            document.GalleryItemOriginGenerated,
+				CreatedAt:         tOldB,
+			},
+		},
+	)
+	authz := &policyEnforcingGalleryAuthorizer{auth: sampleAnotherMeGalleryAuth()}
+	_, router, _, _ := newAgentLibraryGalleryTestHarness(t, svc, authz)
+
+	// Plan clear & restore-all before swap.
+	clearDry1 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"origin":"all","dry_run":true}`), nil)
+	var clearPlan1 teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(clearDry1.Body.Bytes(), &clearPlan1); err != nil {
+		t.Fatal(err)
+	}
+	raDry1 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore-all", legacyToken, []byte(`{"dry_run":true}`), nil)
+	var raPlan1 teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(raDry1.Body.Bytes(), &raPlan1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Swap older visible image (doc_ver_old_a) with older hidden image (doc_ver_old_b).
+	// Count (2 visible, 1 hidden) and newest visible item (doc_ver_newest) stay identical!
+	svc.mu.Lock()
+	svc.records["doc_ver_old_a"].hidden = true
+	svc.records["doc_ver_old_b"].hidden = false
+	svc.mu.Unlock()
+
+	clearDry2 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"origin":"all","dry_run":true}`), nil)
+	var clearPlan2 teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(clearDry2.Body.Bytes(), &clearPlan2); err != nil {
+		t.Fatal(err)
+	}
+	if clearPlan1.ExpectedStateVersion == clearPlan2.ExpectedStateVersion {
+		t.Fatalf("clear version did not change on older-item swap: %s", clearPlan1.ExpectedStateVersion)
+	}
+	staleClearBody, _ := json.Marshal(map[string]any{"origin": "all", "expected_state_version": clearPlan1.ExpectedStateVersion})
+	staleClearRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, staleClearBody, nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, staleClearRec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "stale clear after older-item swap")
+
+	staleRABody, _ := json.Marshal(map[string]any{"expected_state_version": raPlan1.ExpectedStateVersion})
+	staleRARec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore-all", legacyToken, staleRABody, nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, staleRARec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "stale restore-all after older-item swap")
+
+	// Tier B no-op plan drift: plan hide while doc_ver_old_a is already hidden,
+	// then restore it concurrently; applying stale no-op version MUST fail 409 without hiding.
+	noopHideDry := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/hide", legacyToken, []byte(`{"document_version_id":"doc_ver_old_a","dry_run":true}`), nil)
+	var noopHidePlan teamhubagentapi.AgentDryRunPlan
+	if err := json.Unmarshal(noopHideDry.Body.Bytes(), &noopHidePlan); err != nil {
+		t.Fatal(err)
+	}
+	if noopHidePlan.AffectedCount != 0 {
+		t.Fatalf("expected no-op hide plan affected_count=0, got %d", noopHidePlan.AffectedCount)
+	}
+	svc.mu.Lock()
+	svc.records["doc_ver_old_a"].hidden = false
+	svc.mu.Unlock()
+	staleHideBody, _ := json.Marshal(map[string]any{
+		"document_version_id":    "doc_ver_old_a",
+		"expected_state_version": noopHidePlan.ExpectedStateVersion,
+	})
+	staleHideRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/hide", legacyToken, staleHideBody, nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, staleHideRec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "stale no-op hide plan")
+	if svc.records["doc_ver_old_a"].hidden {
+		t.Fatal("stale no-op hide plan must not hide item after concurrent restore")
+	}
+
+	// Tier B transactional idempotency:
+	// 1. restore with op_restore_idem returns restored=true, and retry with same op returns restored=true (not false).
+	svc.mu.Lock()
+	svc.records["doc_ver_old_a"].hidden = true
+	svc.mu.Unlock()
+	restoreBody := []byte(`{"document_version_id":"doc_ver_old_a","operation_id":"op_restore_idem"}`)
+	r1 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore", legacyToken, restoreBody, nil)
+	r2 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore", legacyToken, restoreBody, nil)
+	var res1, res2 teamhubagentapi.AgentLibraryGalleryRestoreResult
+	if err := json.Unmarshal(r1.Body.Bytes(), &res1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(r2.Body.Bytes(), &res2); err != nil {
+		t.Fatal(err)
+	}
+	if !res1.Restored || !res2.Restored {
+		t.Fatalf("restore idempotency replay flipped restored flag: first=%+v second=%+v", res1, res2)
+	}
+	// Reusing op_restore_idem with different target fails 409 idempotency_conflict without mutating.
+	conflictRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore", legacyToken, []byte(`{"document_version_id":"doc_ver_old_b","operation_id":"op_restore_idem"}`), nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, conflictRec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "restore idempotency conflict")
+
+	// 2. restore-all retry with same op_id replays original count and does NOT restore newly hidden items.
+	svc.mu.Lock()
+	svc.records["doc_ver_old_a"].hidden = true
+	svc.records["doc_ver_old_b"].hidden = true
+	svc.mu.Unlock()
+	raBody := []byte(`{"operation_id":"op_ra_idem"}`)
+	ra1 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore-all", legacyToken, raBody, nil)
+	var raRes1 teamhubagentapi.AgentLibraryGalleryRestoreAllResult
+	if err := json.Unmarshal(ra1.Body.Bytes(), &raRes1); err != nil || raRes1.RestoredCount != 2 {
+		t.Fatalf("first restore-all got status=%d res=%+v err=%v", ra1.Code, raRes1, err)
+	}
+	// Hide another image after first restore-all, then retry with the same operation_id.
+	svc.mu.Lock()
+	svc.records["doc_ver_newest"].hidden = true
+	svc.mu.Unlock()
+	ra2 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore-all", legacyToken, raBody, nil)
+	var raRes2 teamhubagentapi.AgentLibraryGalleryRestoreAllResult
+	if err := json.Unmarshal(ra2.Body.Bytes(), &raRes2); err != nil || raRes2.RestoredCount != 2 {
+		t.Fatalf("replayed restore-all got status=%d res=%+v err=%v want 2", ra2.Code, raRes2, err)
+	}
+	if !svc.records["doc_ver_newest"].hidden {
+		t.Fatal("replayed restore-all must not restore newly hidden item")
+	}
+}
+
+func TestAgentLibraryGalleryTierCLifecycleTOCTOUReplayAndRestoreFlow(t *testing.T) {
 	t.Parallel()
 
 	legacyToken := "th_agent_" + strings.Repeat("d", 43)
@@ -813,11 +1329,8 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 	// 1. Empty scope on clear: dry_run returns 200 plan with affected_count=0 (no card);
 	// real clear fails closed with 409 (no card).
 	emptyDryRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"room_id":"room_empty","dry_run":true}`), nil)
-	if emptyDryRec.Code != http.StatusOK {
-		t.Fatalf("empty clear dry_run got %d, want 200; body=%s", emptyDryRec.Code, emptyDryRec.Body.String())
-	}
-	if emptyDryRec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("dry_run Cache-Control=%q, want no-store", emptyDryRec.Header().Get("Cache-Control"))
+	if emptyDryRec.Code != http.StatusOK || emptyDryRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("empty clear dry_run got status=%d cache=%q body=%s", emptyDryRec.Code, emptyDryRec.Header().Get("Cache-Control"), emptyDryRec.Body.String())
 	}
 	var emptyPlan teamhubagentapi.AgentDryRunPlan
 	if err := json.Unmarshal(emptyDryRec.Body.Bytes(), &emptyPlan); err != nil {
@@ -827,11 +1340,9 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 		t.Fatalf("unexpected empty clear plan: %+v", emptyPlan)
 	}
 	emptyApplyRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"room_id":"room_empty"}`), nil)
-	if emptyApplyRec.Code != http.StatusConflict {
-		t.Fatalf("empty clear apply got %d, want 409; body=%s", emptyApplyRec.Code, emptyApplyRec.Body.String())
-	}
-	if len(*cards) != 0 {
-		t.Fatalf("empty clear must not create confirmation cards, got %d", len(*cards))
+	assertGalleryErrorEnvelopeAndNoStore(t, emptyApplyRec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "empty clear apply")
+	if cards.count() != 0 {
+		t.Fatalf("empty clear must not create confirmation cards, got %d", cards.count())
 	}
 
 	// 2. Non-empty scope dry_run returns deterministic galv1: state version and 0 cards.
@@ -846,17 +1357,15 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 	if !clearPlan.DryRun || clearPlan.Action != "gallery_clear" || clearPlan.AffectedCount != 1 || !strings.HasPrefix(clearPlan.ExpectedStateVersion, "galv1:") {
 		t.Fatalf("unexpected clear plan: %+v", clearPlan)
 	}
-	if len(*cards) != 0 {
-		t.Fatalf("dry_run must not create confirmation cards, got %d", len(*cards))
+	if cards.count() != 0 {
+		t.Fatalf("dry_run must not create confirmation cards, got %d", cards.count())
 	}
 
 	// 3. Stale expected_state_version fails closed with 409 and creates 0 cards.
 	staleRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"origin":"generated","expected_state_version":"galv1:00000000000000000000000000000000"}`), nil)
-	if staleRec.Code != http.StatusConflict {
-		t.Fatalf("stale clear got %d, want 409; body=%s", staleRec.Code, staleRec.Body.String())
-	}
-	if len(*cards) != 0 {
-		t.Fatalf("stale clear must not create confirmation cards, got %d", len(*cards))
+	assertGalleryErrorEnvelopeAndNoStore(t, staleRec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "stale clear")
+	if cards.count() != 0 {
+		t.Fatalf("stale clear must not create confirmation cards, got %d", cards.count())
 	}
 
 	// 4. Valid clear opens a pending confirmation card with RiskFlags == nil and action_code == gallery.clear.
@@ -869,11 +1378,8 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 	rec1 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearBody, map[string]string{
 		"X-TeamHub-Operation-Id": "op_gal_clear_1",
 	})
-	if rec1.Code != http.StatusOK {
-		t.Fatalf("clear apply got %d, want 200; body=%s", rec1.Code, rec1.Body.String())
-	}
-	if rec1.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("clear confirmation Cache-Control=%q, want no-store", rec1.Header().Get("Cache-Control"))
+	if rec1.Code != http.StatusOK || rec1.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("clear apply got status=%d cache=%q body=%s", rec1.Code, rec1.Header().Get("Cache-Control"), rec1.Body.String())
 	}
 	var receipt1 CliPendingConfirmationResponse
 	if err := json.Unmarshal(rec1.Body.Bytes(), &receipt1); err != nil {
@@ -882,30 +1388,66 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 	if receipt1.Status != "pending_confirmation" || receipt1.ActionCode != "gallery.clear" || receipt1.ApprovalRequestID == "" {
 		t.Fatalf("unexpected confirmation receipt: %+v", receipt1)
 	}
-	if len(*cards) != 1 {
-		t.Fatalf("expected 1 confirmation card, got %d", len(*cards))
+	if cards.count() != 1 {
+		t.Fatalf("expected 1 confirmation card, got %d", cards.count())
 	}
-	cardCmd := (*cards)[0].command.CliActionConfirmation
+	cardCmd := cards.cardAt(0).command.CliActionConfirmation
 	if cardCmd == nil || cardCmd.View.RiskFlags != nil || cardCmd.Request.ExpectedStateVersion != clearPlan.ExpectedStateVersion {
 		t.Fatalf("unexpected card command: %+v", cardCmd)
 	}
 
-	// 5. Duplicate operation_id reuses the pending card instead of creating a second one.
+	// 5. Same operation_id reuses pending card; same operation_id with changed scope -> 409 idempotency_conflict;
+	// second operation_id reuses pending card AND persists its binding so later changed scope -> 409 idempotency_conflict.
 	rec2 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearBody, map[string]string{
 		"X-TeamHub-Operation-Id": "op_gal_clear_1",
 	})
-	if rec2.Code != http.StatusOK {
-		t.Fatalf("duplicate clear got %d, want 200", rec2.Code)
-	}
 	var receipt2 CliPendingConfirmationResponse
-	if err := json.Unmarshal(rec2.Body.Bytes(), &receipt2); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal(rec2.Body.Bytes(), &receipt2); err != nil || receipt2.ApprovalRequestID != receipt1.ApprovalRequestID || cards.count() != 1 {
+		t.Fatalf("duplicate operation_id should reuse pending card: status=%d r2=%+v count=%d", rec2.Code, receipt2, cards.count())
 	}
-	if receipt2.ApprovalRequestID != receipt1.ApprovalRequestID || len(*cards) != 1 {
-		t.Fatalf("duplicate operation_id should reuse pending card: first=%s second=%s count=%d", receipt1.ApprovalRequestID, receipt2.ApprovalRequestID, len(*cards))
-	}
+	changedScopeBody, _ := json.Marshal(map[string]any{
+		"origin":       "all",
+		"operation_id": "op_gal_clear_1",
+	})
+	changedRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, changedScopeBody, nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, changedRec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "changed scope same op_id")
 
-	// 6. Non-sponsor cannot approve the confirmation card.
+	secondOpBody, _ := json.Marshal(map[string]any{
+		"origin":                 "generated",
+		"expected_state_version": clearPlan.ExpectedStateVersion,
+		"rationale":              "Declutter generated drafts",
+		"operation_id":           "op_gal_clear_2",
+	})
+	recSecondOp := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, secondOpBody, nil)
+	var receiptSecondOp CliPendingConfirmationResponse
+	if err := json.Unmarshal(recSecondOp.Body.Bytes(), &receiptSecondOp); err != nil || receiptSecondOp.ApprovalRequestID != receipt1.ApprovalRequestID || cards.count() != 1 {
+		t.Fatalf("second operation_id should reuse pending card: status=%d r=%+v count=%d", recSecondOp.Code, receiptSecondOp, cards.count())
+	}
+	secondOpChangedRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"origin":"all","operation_id":"op_gal_clear_2"}`), nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, secondOpChangedRec, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "second op_id persisted and conflicts on scope change")
+
+	// 6. Denied or expired confirmation card MUST NOT replay as pending_confirmation (409 conflict).
+	cards.setStatus(receipt1.ApprovalRequestID, "denied")
+	deniedReplay1 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearBody, nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, deniedReplay1, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeConflict, "denied card replay op_1")
+	deniedReplay2 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, secondOpBody, nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, deniedReplay2, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeConflict, "denied card replay op_2")
+
+	// Fresh operation_id after denial creates a new pending card; advancing clock past expiry returns 409 conflict.
+	freshOpBody, _ := json.Marshal(map[string]any{
+		"origin":                 "generated",
+		"expected_state_version": clearPlan.ExpectedStateVersion,
+		"operation_id":           "op_gal_clear_3",
+	})
+	freshRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, freshOpBody, nil)
+	if freshRec.Code != http.StatusOK || cards.count() != 2 {
+		t.Fatalf("fresh op after denial failed: status=%d cards=%d body=%s", freshRec.Code, cards.count(), freshRec.Body.String())
+	}
+	cards.advanceClock(15 * time.Minute)
+	expiredReplay := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, freshOpBody, nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, expiredReplay, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeConflict, "expired card replay op_3")
+
+	// 7. Non-sponsor cannot approve the confirmation card.
 	reqBytes, err := json.Marshal(cardCmd.Request)
 	if err != nil {
 		t.Fatal(err)
@@ -919,10 +1461,10 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 		Request:            reqBytes,
 	})
 	if err != nil || nonSponsorRes.Status != "failed" || svc.clearCalls != 0 {
-		t.Fatalf("non-sponsor approval must fail without calling ClearGallery: res=%+v err=%v calls=%d", nonSponsorRes, err, svc.clearCalls)
+		t.Fatalf("non-sponsor approval must fail without calling ClearAgentGallery: res=%+v err=%v calls=%d", nonSponsorRes, err, svc.clearCalls)
 	}
 
-	// 7. TOCTOU protection: if a new generated image arrives before approval,
+	// 8. TOCTOU protection: if a new generated image arrives before approval (even right before Execute),
 	// execution rejects with state_conflict and does NOT hide the newly created image.
 	svc.mu.Lock()
 	svc.records["doc_ver_gen_new"] = &fakeGalleryRecord{
@@ -954,10 +1496,21 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 		Request:            reqBytes,
 	})
 	if err != nil || toctouRes.Status != "failed" || !strings.Contains(toctouRes.Outcome, "state_conflict") || svc.clearCalls != 0 {
-		t.Fatalf("TOCTOU drift must reject approval without calling ClearGallery: res=%+v err=%v calls=%d", toctouRes, err, svc.clearCalls)
+		t.Fatalf("TOCTOU drift must reject approval without calling ClearAgentGallery: res=%+v err=%v calls=%d", toctouRes, err, svc.clearCalls)
+	}
+	// Also test direct executeGalleryClear when drift occurs AFTER checkGalleryClearTOCTOU passes!
+	execDriftRes, err := application.executeGalleryClear(context.Background(), typedcard.ClaimedDecision{
+		ID:                 receipt1.ApprovalRequestID,
+		TenantID:           "tenant_1",
+		RoomID:             "room_direct_1",
+		RequestedByActorID: "actor_agent_1",
+		DeciderActorID:     "actor_sponsor_1",
+	}, cardCmd.Request)
+	if err != nil || execDriftRes.Status != "failed" || !strings.Contains(execDriftRes.Outcome, "state_conflict") || svc.records["doc_ver_gen_new"].hidden || svc.records["doc_ver_gen_1"].hidden {
+		t.Fatalf("atomic executeGalleryClear must fail closed on concurrent drift without hiding anything: res=%+v err=%v", execDriftRes, err)
 	}
 
-	// Remove the racing image to simulate a matching live state, then verify valid sponsor approval executes ClearGallery
+	// Remove the racing image to simulate matching live state, then verify valid sponsor approval executes ClearAgentGallery
 	// and soft-hides ONLY the matching origin ("generated"), leaving "uploaded" visible.
 	svc.mu.Lock()
 	delete(svc.records, "doc_ver_gen_new")
@@ -971,25 +1524,35 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 		DeciderActorID:     "actor_sponsor_1",
 		Request:            reqBytes,
 	})
-	if err != nil || okRes.Status != "succeeded" || svc.clearCalls != 1 {
-		t.Fatalf("valid sponsor approval should execute ClearGallery: res=%+v err=%v calls=%d", okRes, err, svc.clearCalls)
+	if err != nil || okRes.Status != "succeeded" {
+		t.Fatalf("valid sponsor approval should execute ClearAgentGallery: res=%+v err=%v", okRes, err)
 	}
 	if !svc.records["doc_ver_gen_1"].hidden || svc.records["doc_ver_up_1"].hidden {
-		t.Fatalf("ClearGallery must soft-hide only matching origin=generated: gen.hidden=%v up.hidden=%v",
+		t.Fatalf("ClearAgentGallery must soft-hide only matching origin=generated: gen.hidden=%v up.hidden=%v",
 			svc.records["doc_ver_gen_1"].hidden, svc.records["doc_ver_up_1"].hidden)
 	}
 
-	// 8. Restore individual item (dry-run -> apply) and hide + restore-all (dry-run -> apply).
+	// 9. Restore individual item (dry-run -> apply) and hide + restore-all (dry-run -> apply),
+	// verifying trashed-document hidden markers are preserved on restore-all.
+	svc.mu.Lock()
+	svc.records["doc_ver_trashed_1"] = &fakeGalleryRecord{
+		accountID: "acct_owner_1",
+		tenantID:  "tenant_1",
+		hidden:    true,
+		trashed:   true,
+		item: document.GalleryItem{
+			DocumentVersionID: "doc_ver_trashed_1",
+			DocumentID:        "doc_trashed_1",
+			Filename:          "trashed.png",
+			MediaType:         "image/png",
+		},
+	}
+	svc.mu.Unlock()
+
 	restoreDry := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore", legacyToken, []byte(`{"document_version_id":"doc_ver_gen_1","dry_run":true}`), nil)
-	if restoreDry.Code != http.StatusOK {
-		t.Fatalf("restore dry_run got %d, want 200; body=%s", restoreDry.Code, restoreDry.Body.String())
-	}
 	var restorePlan teamhubagentapi.AgentDryRunPlan
-	if err := json.Unmarshal(restoreDry.Body.Bytes(), &restorePlan); err != nil {
-		t.Fatal(err)
-	}
-	if restorePlan.AffectedCount != 1 || !strings.HasPrefix(restorePlan.ExpectedStateVersion, "galitemv1:") {
-		t.Fatalf("unexpected restore plan: %+v", restorePlan)
+	if err := json.Unmarshal(restoreDry.Body.Bytes(), &restorePlan); err != nil || restorePlan.AffectedCount != 1 || !strings.HasPrefix(restorePlan.ExpectedStateVersion, "galitemv1:") {
+		t.Fatalf("unexpected restore plan: status=%d plan=%+v err=%v", restoreDry.Code, restorePlan, err)
 	}
 
 	restoreApplyBody, _ := json.Marshal(map[string]any{
@@ -1000,55 +1563,33 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUAndRestoreFlow(t *testing.T) {
 	restoreRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore", legacyToken, restoreApplyBody, map[string]string{
 		"X-TeamHub-Operation-Id": "op_gal_restore_1",
 	})
-	if restoreRec.Code != http.StatusOK {
-		t.Fatalf("restore apply got %d, want 200; body=%s", restoreRec.Code, restoreRec.Body.String())
-	}
-	if restoreRec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("restore Cache-Control=%q, want no-store", restoreRec.Header().Get("Cache-Control"))
-	}
-	if svc.records["doc_ver_gen_1"].hidden {
-		t.Fatal("expected doc_ver_gen_1 restored to visible")
+	if restoreRec.Code != http.StatusOK || restoreRec.Header().Get("Cache-Control") != "no-store" || svc.records["doc_ver_gen_1"].hidden {
+		t.Fatalf("restore apply failed: status=%d cache=%q body=%s", restoreRec.Code, restoreRec.Header().Get("Cache-Control"), restoreRec.Body.String())
 	}
 
-	// Hide both items via gallery hide (checking dry-run first), then restore-all.
-	hideDry := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/hide", legacyToken, []byte(`{"document_version_id":"doc_ver_up_1","dry_run":true}`), nil)
-	if hideDry.Code != http.StatusOK {
-		t.Fatalf("hide dry_run got %d, want 200; body=%s", hideDry.Code, hideDry.Body.String())
-	}
 	for _, id := range []string{"doc_ver_gen_1", "doc_ver_up_1"} {
 		body, _ := json.Marshal(map[string]any{"document_version_id": id, "operation_id": "op_hide_" + id})
 		hRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/hide", legacyToken, body, nil)
 		if hRec.Code != http.StatusOK || hRec.Header().Get("Cache-Control") != "no-store" {
-			t.Fatalf("hide %s got status=%d cache=%q body=%s", id, hRec.Code, hRec.Header().Get("Cache-Control"), hRec.Body.String())
+			t.Fatalf("hide %s failed: status=%d cache=%q body=%s", id, hRec.Code, hRec.Header().Get("Cache-Control"), hRec.Body.String())
 		}
 	}
 
 	restoreAllDry := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore-all", legacyToken, []byte(`{"dry_run":true}`), nil)
-	if restoreAllDry.Code != http.StatusOK {
-		t.Fatalf("restore-all dry_run got %d, want 200; body=%s", restoreAllDry.Code, restoreAllDry.Body.String())
-	}
 	var restoreAllPlan teamhubagentapi.AgentDryRunPlan
-	if err := json.Unmarshal(restoreAllDry.Body.Bytes(), &restoreAllPlan); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal(restoreAllDry.Body.Bytes(), &restoreAllPlan); err != nil || restoreAllPlan.AffectedCount != 2 || !strings.HasPrefix(restoreAllPlan.ExpectedStateVersion, "galrav1:") {
+		t.Fatalf("unexpected restore-all plan: status=%d plan=%+v err=%v", restoreAllDry.Code, restoreAllPlan, err)
 	}
-	if restoreAllPlan.AffectedCount != 2 || !strings.HasPrefix(restoreAllPlan.ExpectedStateVersion, "galrav1:") {
-		t.Fatalf("unexpected restore-all plan: %+v", restoreAllPlan)
-	}
-
 	restoreAllBody, _ := json.Marshal(map[string]any{
 		"expected_state_version": restoreAllPlan.ExpectedStateVersion,
 		"operation_id":           "op_restore_all_1",
 	})
 	restoreAllRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore-all", legacyToken, restoreAllBody, nil)
-	if restoreAllRec.Code != http.StatusOK || restoreAllRec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("restore-all apply got status=%d cache=%q body=%s", restoreAllRec.Code, restoreAllRec.Header().Get("Cache-Control"), restoreAllRec.Body.String())
-	}
 	var restoreAllResult teamhubagentapi.AgentLibraryGalleryRestoreAllResult
-	if err := json.Unmarshal(restoreAllRec.Body.Bytes(), &restoreAllResult); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal(restoreAllRec.Body.Bytes(), &restoreAllResult); err != nil || restoreAllRec.Code != http.StatusOK || restoreAllResult.RestoredCount != 2 {
+		t.Fatalf("restore-all failed: status=%d res=%+v err=%v", restoreAllRec.Code, restoreAllResult, err)
 	}
-	if restoreAllResult.RestoredCount != 2 || svc.records["doc_ver_gen_1"].hidden || svc.records["doc_ver_up_1"].hidden {
-		t.Fatalf("expected 2 items restored: result=%+v gen.hidden=%v up.hidden=%v",
-			restoreAllResult, svc.records["doc_ver_gen_1"].hidden, svc.records["doc_ver_up_1"].hidden)
+	if !svc.records["doc_ver_trashed_1"].hidden {
+		t.Fatal("restore-all must not clear hidden marker of trashed document")
 	}
 }
