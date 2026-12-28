@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
@@ -147,5 +149,43 @@ func TestSkillPublishConfirmationHashBindsAllSecurityFields(t *testing.T) {
 	resp := skillPublishConfirmationResponse("room_1", "msg_1", "dec_1", true, stored)
 	if !resp.Replayed || resp.Action != "install" || resp.Source != stored.Source || resp.AllowedToolsStatus != "elevated" {
 		t.Fatalf("unexpected replay response: %+v", resp)
+	}
+}
+
+func TestSkillPublishConfirmationHashDetectsAllowedToolsOverflowAndUnbalancedMutation(t *testing.T) {
+	t.Parallel()
+
+	hundredBenign := make([]string, 100)
+	for i := range 100 {
+		hundredBenign[i] = fmt.Sprintf("ReadTool%03d", i+1)
+	}
+	baseRaw := strings.Join(hundredBenign, " ")
+
+	_, status100, _, digest100 := skill.ParseAndClassifyAllowedTools(baseRaw)
+	_, status101Benign, _, digest101Benign := skill.ParseAndClassifyAllowedTools(baseRaw + " ReadTool101")
+	_, status101Elevated, _, digest101Elevated := skill.ParseAndClassifyAllowedTools(baseRaw + " Bash(*) Computer Write")
+	_, statusUnbalanced, _, digestUnbalanced := skill.ParseAndClassifyAllowedTools("Read(foo Bash Write Edit Computer")
+
+	if status100 != skill.AllowedToolsStatusDeclared {
+		t.Fatalf("100 benign status = %q, want %q", status100, skill.AllowedToolsStatusDeclared)
+	}
+	for name, st := range map[string]string{
+		"101 benign":   status101Benign,
+		"101 elevated": status101Elevated,
+		"unbalanced":   statusUnbalanced,
+	} {
+		if st != skill.AllowedToolsStatusElevated {
+			t.Fatalf("%s status = %q, want %q", name, st, skill.AllowedToolsStatusElevated)
+		}
+	}
+
+	pkgDigest := strings.Repeat("a", 64)
+	hash100 := skillPublishConfirmationHash("room_1", "op-1", pkgDigest, "install", "https://github.com/acme/skills/demo", digest100)
+	hash101Benign := skillPublishConfirmationHash("room_1", "op-1", pkgDigest, "install", "https://github.com/acme/skills/demo", digest101Benign)
+	hash101Elevated := skillPublishConfirmationHash("room_1", "op-1", pkgDigest, "install", "https://github.com/acme/skills/demo", digest101Elevated)
+	hashUnbalanced := skillPublishConfirmationHash("room_1", "op-1", pkgDigest, "install", "https://github.com/acme/skills/demo", digestUnbalanced)
+
+	if hash100 == hash101Benign || hash100 == hash101Elevated || hash101Benign == hash101Elevated || hash100 == hashUnbalanced {
+		t.Fatalf("confirmation hash failed to distinguish mutated allowed-tools past limit or unbalanced expression")
 	}
 }

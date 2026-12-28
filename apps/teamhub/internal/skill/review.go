@@ -2,9 +2,12 @@ package skill
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -19,9 +22,11 @@ const (
 	AllowedToolsStatusEmpty    = "empty"
 	AllowedToolsStatusElevated = "elevated"
 
-	maxAllowedToolsCount = 100
-	maxAllowedToolRunes  = 120
-	maxSkillSourceRunes  = 240
+	maxAllowedToolsCount       = 100
+	maxAllowedToolRunes        = 120
+	maxTrackedUniqueTools      = 4096
+	maxSkillSourceRunes        = 240
+	malformedAllowedToolMarker = "[malformed-allowed-tool]"
 )
 
 var (
@@ -32,58 +37,58 @@ var (
 	sourceWindowsPathPattern   = regexp.MustCompile(`[A-Za-z]:\\[^\s'"<>)}\]]+`)
 )
 
-// parseRawAllowedTools splits a SKILL.md allowed-tools frontmatter value into
-// deduplicated raw tokens BEFORE any display truncation so security
-// classification inspects the complete, untruncated grant expression.
-func parseRawAllowedTools(raw string) []string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return []string{}
+type allowedToolDisplayEntry struct {
+	text     string
+	elevated bool
+}
+
+func isASCIIAllowedToolDelimiter(r rune) bool {
+	return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f'
+}
+
+func isSuspiciousAllowedToolRune(r rune) bool {
+	if r == utf8.RuneError || r < 0x20 || r == 0x7f {
+		return true
 	}
-	var tokens []string
-	var current strings.Builder
+	if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
+		return true
+	}
+	return r > 0x7f && unicode.IsSpace(r)
+}
+
+// forEachRawAllowedToolToken splits a SKILL.md allowed-tools frontmatter value
+// on top-level ASCII whitespace and commas, streaming every raw token slice
+// without truncation or character loss so classification and hashing inspect
+// the complete expression.
+func forEachRawAllowedToolToken(raw string, visit func(token string)) {
 	depth := 0
-	flush := func() {
-		item := strings.TrimSpace(current.String())
-		current.Reset()
-		if item == "" {
-			return
+	start := -1
+	for i := 0; i < len(raw); {
+		r, width := utf8.DecodeRuneInString(raw[i:])
+		if depth == 0 && isASCIIAllowedToolDelimiter(r) {
+			if start >= 0 {
+				visit(raw[start:i])
+				start = -1
+			}
+			i += width
+			continue
 		}
-		tokens = append(tokens, item)
-	}
-	for _, r := range trimmed {
-		switch {
-		case r == '(':
+		if start < 0 {
+			start = i
+		}
+		switch r {
+		case '(':
 			depth++
-			current.WriteRune(r)
-		case r == ')':
+		case ')':
 			if depth > 0 {
 				depth--
 			}
-			current.WriteRune(r)
-		case depth == 0 && (r == ',' || unicode.IsSpace(r)):
-			flush()
-		default:
-			if r >= 0x20 && r != 0x7f {
-				current.WriteRune(r)
-			}
 		}
+		i += width
 	}
-	flush()
-
-	seen := make(map[string]struct{}, len(tokens))
-	unique := make([]string, 0, len(tokens))
-	for _, token := range tokens {
-		if _, dup := seen[token]; dup {
-			continue
-		}
-		seen[token] = struct{}{}
-		unique = append(unique, token)
-		if len(unique) >= maxAllowedToolsCount {
-			break
-		}
+	if start >= 0 {
+		visit(raw[start:])
 	}
-	return unique
 }
 
 func truncateAllowedToolDisplay(raw string) string {
@@ -94,59 +99,212 @@ func truncateAllowedToolDisplay(raw string) string {
 	return string(runes[:maxAllowedToolRunes-3]) + "..."
 }
 
-// ParseAllowedTools splits a SKILL.md allowed-tools frontmatter value into a
-// bounded, deduplicated list of display tool patterns, preserving parenthesized
-// scopes such as "Bash(git status)".
-func ParseAllowedTools(raw string) []string {
-	rawTokens := parseRawAllowedTools(raw)
-	display := make([]string, 0, len(rawTokens))
-	seen := make(map[string]struct{}, len(rawTokens))
-	for _, token := range rawTokens {
-		truncated := truncateAllowedToolDisplay(token)
-		if _, dup := seen[truncated]; dup {
-			continue
+func formatAllowedToolDisplay(raw string) string {
+	needsEscape := false
+	for i := 0; i < len(raw); {
+		r, width := utf8.DecodeRuneInString(raw[i:])
+		if (r == utf8.RuneError && width == 1) || isSuspiciousAllowedToolRune(r) {
+			needsEscape = true
+			break
 		}
-		seen[truncated] = struct{}{}
-		display = append(display, truncated)
+		i += width
 	}
-	return display
+	formatted := raw
+	if needsEscape {
+		var b strings.Builder
+		b.Grow(len(raw) + 8)
+		for i := 0; i < len(raw); {
+			r, width := utf8.DecodeRuneInString(raw[i:])
+			switch {
+			case r == utf8.RuneError && width == 1:
+				fmt.Fprintf(&b, "\\x%02x", raw[i])
+			case r == '\n':
+				b.WriteString(`\n`)
+			case r == '\r':
+				b.WriteString(`\r`)
+			case r == '\t':
+				b.WriteString(`\t`)
+			case r < 0x20 || r == 0x7f:
+				fmt.Fprintf(&b, "\\x%02x", r)
+			case isSuspiciousAllowedToolRune(r):
+				if r <= 0xffff {
+					fmt.Fprintf(&b, "\\u%04x", r)
+				} else {
+					fmt.Fprintf(&b, "\\U%08x", r)
+				}
+			default:
+				b.WriteRune(r)
+			}
+			i += width
+		}
+		formatted = b.String()
+	}
+	formatted = strings.TrimSpace(formatted)
+	if formatted == "" {
+		return malformedAllowedToolMarker
+	}
+	return truncateAllowedToolDisplay(formatted)
 }
 
-// ParseAndClassifyAllowedTools parses raw allowed-tools tokens, classifies
-// every raw token BEFORE truncation (treating any wildcard/glob or oversized
-// raw token fail-closed as elevated), and returns bounded display strings plus
-// a canonical digest over the raw token set.
+func formatAllowedToolsOverflowMarker(omittedCount, totalCount int, totalCapped bool) string {
+	if totalCapped {
+		return truncateAllowedToolDisplay(fmt.Sprintf(
+			"[overflow: >%d tools exceed %d-tool limit]",
+			maxTrackedUniqueTools,
+			maxAllowedToolsCount,
+		))
+	}
+	if omittedCount < 1 {
+		omittedCount = 1
+	}
+	unit := "tools"
+	if omittedCount == 1 {
+		unit = "tool"
+	}
+	return truncateAllowedToolDisplay(fmt.Sprintf(
+		"[+%d %s omitted; %d total exceed %d-tool limit]",
+		omittedCount,
+		unit,
+		totalCount,
+		maxAllowedToolsCount,
+	))
+}
+
+// ParseAllowedTools splits a SKILL.md allowed-tools frontmatter value into a
+// bounded, deduplicated list of display tool patterns, preserving parenthesized
+// scopes such as "Bash(git status)" and surfacing overflow or elevated grants
+// when the declaration exceeds the display budget.
+func ParseAllowedTools(raw string) []string {
+	displayTools, _, _, _ := ParseAndClassifyAllowedTools(raw)
+	return displayTools
+}
+
+// ParseAndClassifyAllowedTools parses all raw allowed-tools tokens without
+// silent truncation, classifies every raw token fail-closed before display
+// formatting (treating wildcards, oversized tokens, unbalanced or malformed
+// syntax, and declarations exceeding the tool budget as elevated), and returns
+// bounded display strings plus a canonical digest over the complete raw token
+// stream.
 func ParseAndClassifyAllowedTools(raw string) (displayTools []string, status string, elevated []string, canonicalDigest string) {
-	rawTokens := parseRawAllowedTools(raw)
 	h := sha256.New()
-	for _, token := range rawTokens {
-		_, _ = h.Write([]byte(token))
-		_, _ = h.Write([]byte{0})
-	}
-	canonicalDigest = hex.EncodeToString(h.Sum(nil))
-	if len(rawTokens) == 0 {
-		return []string{}, AllowedToolsStatusEmpty, nil, canonicalDigest
-	}
-	displayTools = make([]string, 0, len(rawTokens))
-	seenDisplay := make(map[string]struct{}, len(rawTokens))
+	var lenBuf [8]byte
+
+	seenRaw := make(map[string]struct{})
+	ordered := make([]allowedToolDisplayEntry, 0)
+	orderedIdx := make(map[string]int)
+	elevatedList := make([]string, 0)
 	seenElevated := make(map[string]struct{})
-	for _, rawToken := range rawTokens {
-		truncated := truncateAllowedToolDisplay(rawToken)
-		if _, dup := seenDisplay[truncated]; !dup {
-			seenDisplay[truncated] = struct{}{}
-			displayTools = append(displayTools, truncated)
+
+	totalUniqueRaw := 0
+	overflow := false
+	dedupCapped := false
+
+	forEachRawAllowedToolToken(raw, func(rawToken string) {
+		if _, dup := seenRaw[rawToken]; dup {
+			return
 		}
-		if isElevatedAllowedTool(rawToken) {
-			if _, dup := seenElevated[truncated]; !dup {
-				seenElevated[truncated] = struct{}{}
-				elevated = append(elevated, truncated)
+		if len(seenRaw) < maxTrackedUniqueTools {
+			seenRaw[rawToken] = struct{}{}
+		} else {
+			dedupCapped = true
+		}
+
+		totalUniqueRaw++
+		if totalUniqueRaw > maxAllowedToolsCount {
+			overflow = true
+		}
+
+		// Length-prefix each token so embedded NUL bytes cannot collide with
+		// token boundaries in the confirmation digest.
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(rawToken)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(rawToken))
+
+		tokenElevated := isElevatedAllowedTool(rawToken)
+		display := formatAllowedToolDisplay(rawToken)
+
+		if idx, exists := orderedIdx[display]; exists {
+			if tokenElevated {
+				ordered[idx].elevated = true
+			}
+		} else if len(ordered) < maxAllowedToolsCount {
+			orderedIdx[display] = len(ordered)
+			ordered = append(ordered, allowedToolDisplayEntry{
+				text:     display,
+				elevated: tokenElevated,
+			})
+		}
+
+		if tokenElevated {
+			if _, exists := seenElevated[display]; !exists && len(elevatedList) < maxAllowedToolsCount {
+				seenElevated[display] = struct{}{}
+				elevatedList = append(elevatedList, display)
 			}
 		}
+	})
+
+	canonicalDigest = hex.EncodeToString(h.Sum(nil))
+	if totalUniqueRaw == 0 {
+		return []string{}, AllowedToolsStatusEmpty, nil, canonicalDigest
 	}
-	if len(elevated) > 0 {
-		return displayTools, AllowedToolsStatusElevated, elevated, canonicalDigest
+
+	if !overflow {
+		displayTools = make([]string, 0, len(ordered))
+		for _, entry := range ordered {
+			displayTools = append(displayTools, entry.text)
+			if entry.elevated {
+				elevated = append(elevated, entry.text)
+			}
+		}
+		if len(elevated) > 0 {
+			return displayTools, AllowedToolsStatusElevated, elevated, canonicalDigest
+		}
+		return displayTools, AllowedToolsStatusDeclared, nil, canonicalDigest
 	}
-	return displayTools, AllowedToolsStatusDeclared, nil, canonicalDigest
+
+	// Declarations past maxAllowedToolsCount always fail closed as elevated.
+	// Reserve one display slot for the overflow marker and prioritize elevated
+	// grants so trailing dangerous tools remain visible inside the card cap and
+	// elevated stays a unique subset of displayTools.
+	maxToolSlots := maxAllowedToolsCount - 1
+	shownElevated := elevatedList
+	if len(shownElevated) > maxToolSlots {
+		shownElevated = shownElevated[:maxToolSlots]
+	}
+	shownElevatedSet := make(map[string]struct{}, len(shownElevated))
+	for _, item := range shownElevated {
+		shownElevatedSet[item] = struct{}{}
+	}
+
+	benignBudget := maxToolSlots - len(shownElevated)
+	shownBenign := make([]string, 0, benignBudget)
+	for _, entry := range ordered {
+		if len(shownBenign) >= benignBudget {
+			break
+		}
+		if entry.elevated {
+			continue
+		}
+		if _, dup := shownElevatedSet[entry.text]; dup {
+			continue
+		}
+		shownBenign = append(shownBenign, entry.text)
+	}
+
+	omittedCount := totalUniqueRaw - (len(shownElevated) + len(shownBenign))
+	overflowMarker := formatAllowedToolsOverflowMarker(omittedCount, totalUniqueRaw, dedupCapped)
+
+	displayTools = make([]string, 0, 1+len(shownElevated)+len(shownBenign))
+	elevated = make([]string, 0, 1+len(shownElevated))
+	if _, exists := shownElevatedSet[overflowMarker]; !exists {
+		displayTools = append(displayTools, overflowMarker)
+		elevated = append(elevated, overflowMarker)
+	}
+	displayTools = append(displayTools, shownElevated...)
+	elevated = append(elevated, shownElevated...)
+	displayTools = append(displayTools, shownBenign...)
+
+	return displayTools, AllowedToolsStatusElevated, elevated, canonicalDigest
 }
 
 // ClassifyAllowedTools distinguishes empty, scoped/declared, and elevated or
@@ -155,11 +313,46 @@ func ClassifyAllowedTools(tools []string) (string, []string) {
 	if len(tools) == 0 {
 		return AllowedToolsStatusEmpty, nil
 	}
+	seenRaw := make(map[string]struct{})
+	seenElevated := make(map[string]struct{})
 	var elevated []string
+	totalUnique := 0
+	dedupCapped := false
 	for _, tool := range tools {
-		if isElevatedAllowedTool(tool) {
-			elevated = append(elevated, truncateAllowedToolDisplay(tool))
+		if strings.Trim(tool, " ") == "" {
+			continue
 		}
+		if _, dup := seenRaw[tool]; dup {
+			continue
+		}
+		if len(seenRaw) < maxTrackedUniqueTools {
+			seenRaw[tool] = struct{}{}
+		} else {
+			dedupCapped = true
+		}
+		totalUnique++
+		if isElevatedAllowedTool(tool) {
+			display := formatAllowedToolDisplay(tool)
+			if _, dup := seenElevated[display]; !dup && len(elevated) < maxAllowedToolsCount {
+				seenElevated[display] = struct{}{}
+				elevated = append(elevated, display)
+			}
+		}
+	}
+	if totalUnique == 0 {
+		return AllowedToolsStatusEmpty, nil
+	}
+	if totalUnique > maxAllowedToolsCount {
+		maxToolSlots := maxAllowedToolsCount - 1
+		if len(elevated) > maxToolSlots {
+			elevated = elevated[:maxToolSlots]
+		}
+		omittedCount := totalUnique - maxToolSlots
+		marker := formatAllowedToolsOverflowMarker(omittedCount, totalUnique, dedupCapped)
+		if !slices.Contains(elevated, marker) {
+			elevated = append([]string{marker}, elevated...)
+		}
+		return AllowedToolsStatusElevated, elevated
 	}
 	if len(elevated) > 0 {
 		return AllowedToolsStatusElevated, elevated
@@ -167,34 +360,120 @@ func ClassifyAllowedTools(tools []string) (string, []string) {
 	return AllowedToolsStatusDeclared, nil
 }
 
-func isElevatedAllowedTool(tool string) bool {
-	trimmed := strings.TrimSpace(tool)
-	if trimmed == "" {
+func isValidAllowedToolBaseChar(b byte, first bool) bool {
+	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	if first {
 		return false
 	}
-	// Fail closed on oversized tokens so truncation can never downgrade an
-	// expression whose trailing wildcard or scope was cut off.
-	if utf8.RuneCountInString(trimmed) > maxAllowedToolRunes {
-		return true
+	return b == '_' || b == '.' || b == ':' || b == '/' || b == '-'
+}
+
+func isValidAllowedToolBase(base string) bool {
+	if base == "" {
+		return false
 	}
-	// Any wildcard or glob pattern anywhere in the grant is unbounded/elevated.
-	if strings.ContainsAny(trimmed, "*?[]") {
-		return true
+	for i := 0; i < len(base); i++ {
+		if !isValidAllowedToolBaseChar(base[i], i == 0) {
+			return false
+		}
 	}
-	normalized := strings.ToLower(trimmed)
-	base := normalized
-	if idx := strings.IndexByte(base, '('); idx >= 0 {
-		base = strings.TrimSpace(base[:idx])
-	}
-	switch base {
+	return true
+}
+
+func isElevatedAllowedToolBase(base string) bool {
+	normalized := strings.ToLower(base)
+	switch normalized {
 	case "bash", "shell", "sh", "zsh", "cmd", "powershell", "terminal",
 		"computer", "browser", "ui_exec", "run_command",
 		"write", "edit", "multiedit", "notebookedit", "apply_patch",
 		"webfetch", "websearch", "agent", "task":
 		return true
 	}
-	if strings.HasPrefix(base, "mcp__computer") || strings.HasPrefix(base, "mcp__browser") {
+	return strings.HasPrefix(normalized, "mcp__computer") || strings.HasPrefix(normalized, "mcp__browser")
+}
+
+func isElevatedAllowedTool(tool string) bool {
+	trimmed := strings.Trim(tool, " ")
+	if trimmed == "" {
+		return false
+	}
+	// Fail closed on oversized tokens so truncation can never downgrade an
+	// expression whose trailing wildcard, scope, or syntax error was cut off.
+	if utf8.RuneCountInString(trimmed) > maxAllowedToolRunes {
 		return true
+	}
+	// Reject wildcards, globs, quotes, escapes, and shell separators fail-closed
+	// so parser divergence across runtimes cannot hide elevated tools.
+	if strings.ContainsAny(trimmed, "*?[]\"'`\\;|&$<>") {
+		return true
+	}
+	openIdx := -1
+	closeIdx := -1
+	depth := 0
+	for i := 0; i < len(trimmed); {
+		r, width := utf8.DecodeRuneInString(trimmed[i:])
+		if (r == utf8.RuneError && width == 1) || isSuspiciousAllowedToolRune(r) {
+			return true
+		}
+		switch r {
+		case '(':
+			if depth > 0 || closeIdx >= 0 {
+				return true
+			}
+			depth = 1
+			openIdx = i
+		case ')':
+			if depth == 0 {
+				return true
+			}
+			depth = 0
+			closeIdx = i
+		}
+		i += width
+	}
+	if depth != 0 {
+		return true
+	}
+
+	base := trimmed
+	rawScope := ""
+	if openIdx >= 0 {
+		if openIdx == 0 || closeIdx != len(trimmed)-1 {
+			return true
+		}
+		base = trimmed[:openIdx]
+		rawScope = trimmed[openIdx+1 : closeIdx]
+		if strings.TrimSpace(rawScope) == "" {
+			return true
+		}
+	}
+	if !isValidAllowedToolBase(base) {
+		return true
+	}
+	if isElevatedAllowedToolBase(base) {
+		return true
+	}
+	if colonIdx := strings.IndexByte(base, ':'); colonIdx >= 0 && isElevatedAllowedToolBase(base[:colonIdx]) {
+		return true
+	}
+	// A parenthesized scope containing whitespace or commas can be split into
+	// independent tokens by delimiter-only runtimes; fail closed if any inner
+	// word names an elevated tool.
+	if rawScope != "" && strings.ContainsAny(rawScope, " ,") {
+		parts := strings.FieldsFunc(rawScope, func(r rune) bool {
+			return r == ' ' || r == ','
+		})
+		for _, part := range parts {
+			candidate := part
+			if colonIdx := strings.IndexByte(candidate, ':'); colonIdx >= 0 {
+				candidate = candidate[:colonIdx]
+			}
+			if isElevatedAllowedToolBase(candidate) {
+				return true
+			}
+		}
 	}
 	return false
 }
