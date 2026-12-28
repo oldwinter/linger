@@ -1192,19 +1192,35 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 		}
 	}
 
-	// Signed URL containing parentheses in room_name and in a 240-char path-prefixed rationale.
+	// Signed URL containing parentheses in room_name and in a 240-char path-prefixed rationale,
+	// plus Markdown-link boundary preservation and whole-key non-secret param preservation.
 	const signedParenURL = "https://blob.example.test/images/photo(1).png?sv=2024&sig=sample"
 	svc.mu.Lock()
-	svc.records["doc_ver_gen_1"].item.RoomName = "Gallery " + signedParenURL
+	svc.records["doc_ver_gen_1"].item.RoomName = "[doc](" + signedParenURL + ")\u2014NOT approved [b](https://example.com/ok)"
+	svc.records["doc_ver_up_1"].item.RoomName = "https://example.com/photo(1).png?show-token=false"
 	svc.mu.Unlock()
 	parenListRec := doGalleryHTTP(router, http.MethodGet, "/api/agent/v1/library/gallery", legacyToken, nil, nil)
 	if parenListRec.Code != http.StatusOK {
 		t.Fatalf("GET gallery with paren signed URL got %d, want 200", parenListRec.Code)
 	}
-	for _, forbidden := range []string{"blob.example.test", "photo(1)", "sv=2024", "sig=", "sample"} {
+	for _, forbidden := range []string{"blob.example.test", "sv=2024", "sig=", "sample"} {
 		if strings.Contains(parenListRec.Body.String(), forbidden) {
 			t.Fatalf("gallery list leaked paren signed URL fragment %q: %s", forbidden, parenListRec.Body.String())
 		}
+	}
+	var parenListResp teamhubagentapi.AgentLibraryGalleryListResponse
+	if err := json.Unmarshal(parenListRec.Body.Bytes(), &parenListResp); err != nil {
+		t.Fatalf("decode paren list response: %v", err)
+	}
+	roomNamesByID := make(map[string]string, len(parenListResp.Items))
+	for _, item := range parenListResp.Items {
+		roomNamesByID[item.DocumentVersionId] = item.RoomName
+	}
+	if got, want := roomNamesByID["doc_ver_gen_1"], "[doc]([REDACTED_URL])\u2014NOT approved [b](https://example.com/ok)"; got != want {
+		t.Fatalf("gallery list room_name boundary mismatch: got %q want %q", got, want)
+	}
+	if got, want := roomNamesByID["doc_ver_up_1"], "https://example.com/photo(1).png?show-token=false"; got != want {
+		t.Fatalf("gallery list unsigned show-token URL altered: got %q want %q", got, want)
 	}
 	const twoShortPaths = "/Users/a/1 /Users/a/2 "
 	padLen := 240 - len(twoShortPaths) - len(signedParenURL) - 1
@@ -1222,6 +1238,20 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 		if strings.Contains(parenCardRationale, forbidden) {
 			t.Fatalf("240-char path-prefixed confirmation rationale leaked %q: %q", forbidden, parenCardRationale)
 		}
+	}
+
+	// Confirmation card rationale preserves Markdown boundary text after signed URL (e.g., )—NOT approved)
+	// and preserves unsigned hyphenated query parameters like show-token=false.
+	clearBoundaryBody, _ := json.Marshal(map[string]any{
+		"origin":    "all",
+		"rationale": "[doc](https://blob.example.test/photo.png?sig=sample)\u2014NOT approved [b](https://example.com/photo(1).png?show-token=false)",
+	})
+	clearBoundaryRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearBoundaryBody, nil)
+	if clearBoundaryRec.Code != http.StatusOK || cards.count() != 3 {
+		t.Fatalf("clear boundary rationale card creation failed: status=%d cards=%d body=%s", clearBoundaryRec.Code, cards.count(), clearBoundaryRec.Body.String())
+	}
+	if got, want := cards.cardAt(2).command.CliActionConfirmation.View.AgentRationale, "[doc]([REDACTED_URL])\u2014NOT approved [b](https://example.com/photo(1).png?show-token=false)"; got != want {
+		t.Fatalf("confirmation card boundary rationale mismatch: got %q want %q", got, want)
 	}
 
 	// Empty gallery serializes [] for items and rooms (never JSON null).

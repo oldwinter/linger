@@ -256,23 +256,64 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 		t.Fatalf("SanitizeAgentRationale leaked host path: %q", got)
 	}
 
-	// Signed URLs containing internal parentheses and bare sig=/token= fallbacks must be redacted.
+	// Signed URLs containing internal parentheses and bare sig=/token= fallbacks must be redacted
+	// without swallowing surrounding Markdown link punctuation or adjacent links.
 	for _, sample := range []string{
 		"Review https://blob.example.test/images/photo(1).png?sv=2024&sig=sample now",
 		"See (https://blob.example.test/images/photo(1).png?sv=2024&sig=sample).",
 		"Pic [img](https://blob.example.test/images/photo(1).png?sv=2024&sig=sample)",
 		"Bare params sv=2024&sig=sample and token=tok_sample_123",
+		"sig=sample",
+		"token=secret",
 	} {
 		got := SanitizeAgentRationale(sample)
-		for _, leaked := range []string{"blob.example.test", "photo(1)", "sv=2024&sig", "sig=sample", "sample", "tok_sample_123"} {
+		for _, leaked := range []string{"blob.example.test", "photo(1)", "sv=2024&sig", "sig=sample", "sample", "tok_sample_123", "token=secret"} {
 			if strings.Contains(got, leaked) {
 				t.Fatalf("SanitizeAgentRationale(%q) leaked %q in %q", sample, leaked, got)
 			}
 		}
 	}
-	// Non-signed URL with parentheses stays intact.
-	if got := SanitizeAgentSensitiveText("Docs https://example.com/docs/v(1)/readme.md"); !strings.Contains(got, "https://example.com/docs/v(1)/readme.md") {
-		t.Fatalf("SanitizeAgentSensitiveText altered safe URL: %q", got)
+	// Balanced URL boundary scanning preserves surrounding text and adjacent unsigned Markdown links.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   "[doc](https://blob.example.test/photo.png?sig=sample)\u2014NOT approved",
+			want: "[doc]([REDACTED_URL])\u2014NOT approved",
+		},
+		{
+			in:   "([doc](https://blob.example.test/photo.png?sig=sample)\u2014NOT approved)",
+			want: "([doc]([REDACTED_URL])\u2014NOT approved)",
+		},
+		{
+			in:   "[doc](https://blob.example.test/images/photo(1).png?sv=2024&sig=sample)\u2014NOT approved",
+			want: "[doc]([REDACTED_URL])\u2014NOT approved",
+		},
+		{
+			in:   "[a](https://blob.example.test/a.png?sig=1)[b](https://example.com/ok)",
+			want: "[a]([REDACTED_URL])[b](https://example.com/ok)",
+		},
+	} {
+		if got := SanitizeAgentRationale(tc.in); got != tc.want {
+			t.Fatalf("SanitizeAgentRationale(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got := SanitizeAgentSensitiveText(tc.in); got != tc.want {
+			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	// Non-signed URLs and hyphenated parameter names like show-token=false stay completely intact.
+	for _, safe := range []string{
+		"Docs https://example.com/docs/v(1)/readme.md",
+		"https://example.com/photo(1).png?show-token=false",
+		"photo(1).png?show-token=false",
+	} {
+		if got := SanitizeAgentSensitiveText(safe); got != safe {
+			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want unchanged", safe, got)
+		}
+		if got := SanitizeAgentRationale(safe); got != safe {
+			t.Fatalf("SanitizeAgentRationale(%q) = %q, want unchanged", safe, got)
+		}
 	}
 	// 240-char rationale starting with two short home paths + trailing signed URL must redact BEFORE truncation.
 	const signedParenURL = "https://blob.example.test/images/photo(1).png?sv=2024&sig=sample"

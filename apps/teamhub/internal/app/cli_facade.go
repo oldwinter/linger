@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -264,60 +265,82 @@ func (a *App) authorizeUserArtifactOwnerAction(
 
 var (
 	agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
-	agentURLCandidatePattern     = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
-	agentURLSignedParamPattern   = regexp.MustCompile(`(?i)[?#&](?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=`)
-	agentSignedParamPattern      = regexp.MustCompile(`(?i)\b(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)\s*=\s*[^\s&"'<>)\]]+`)
+	agentURLSignedParamPattern   = regexp.MustCompile(`(?i)[?#&;](?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=`)
+	agentSignedParamPattern      = regexp.MustCompile(`(?i)(^|[?#&;\s])(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)\s*=\s*[^\s&;,"'<>)\]]+`)
 )
 
-func splitTrailingURLWrapper(candidate string) (string, string) {
-	end := len(candidate)
-	openParens := strings.Count(candidate, "(")
-	closeParens := strings.Count(candidate, ")")
-	openBrackets := strings.Count(candidate, "[")
-	closeBrackets := strings.Count(candidate, "]")
-	openBraces := strings.Count(candidate, "{")
-	closeBraces := strings.Count(candidate, "}")
-	for end > 0 {
-		switch candidate[end-1] {
-		case '.', ',', ';', ':':
-			end--
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func httpSchemeLenAt(value string, pos int) int {
+	if pos > 0 && isASCIIAlphaNum(value[pos-1]) {
+		return 0
+	}
+	rest := value[pos:]
+	if len(rest) >= 8 && strings.EqualFold(rest[:8], "https://") {
+		return 8
+	}
+	if len(rest) >= 7 && strings.EqualFold(rest[:7], "http://") {
+		return 7
+	}
+	return 0
+}
+
+func scanBoundedURLCandidate(value string, start, schemeLen int) int {
+	j := start + schemeLen
+	parenDepth := 0
+	for j < len(value) {
+		r, size := utf8.DecodeRuneInString(value[j:])
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			break
+		}
+		switch r {
+		case '<', '>', '"', '\'', '`', '[', ']', '{', '}':
+			goto trimTrailing
+		case '(':
+			parenDepth++
 		case ')':
-			if closeParens > openParens {
-				closeParens--
-				end--
-				continue
+			if parenDepth == 0 {
+				goto trimTrailing
 			}
-			return candidate[:end], candidate[end:]
-		case ']':
-			if closeBrackets > openBrackets {
-				closeBrackets--
-				end--
-				continue
-			}
-			return candidate[:end], candidate[end:]
-		case '}':
-			if closeBraces > openBraces {
-				closeBraces--
-				end--
-				continue
-			}
-			return candidate[:end], candidate[end:]
+			parenDepth--
+		}
+		j += size
+	}
+trimTrailing:
+	end := j
+	for end > start+schemeLen {
+		switch value[end-1] {
+		case '.', ',', ';', ':', '!', '?':
+			end--
 		default:
-			return candidate[:end], candidate[end:]
+			return end
 		}
 	}
-	return candidate[:end], candidate[end:]
+	return end
 }
 
 func redactSignedDownloadURLs(value string) string {
-	cleaned := agentURLCandidatePattern.ReplaceAllStringFunc(value, func(candidate string) string {
-		urlPart, suffix := splitTrailingURLWrapper(candidate)
-		if agentURLSignedParamPattern.MatchString(urlPart) {
-			return "[REDACTED_URL]" + suffix
+	var out strings.Builder
+	out.Grow(len(value))
+	for i := 0; i < len(value); {
+		schemeLen := httpSchemeLenAt(value, i)
+		if schemeLen == 0 {
+			out.WriteByte(value[i])
+			i++
+			continue
 		}
-		return candidate
-	})
-	return agentSignedParamPattern.ReplaceAllString(cleaned, "[REDACTED]")
+		end := scanBoundedURLCandidate(value, i, schemeLen)
+		candidate := value[i:end]
+		if agentURLSignedParamPattern.MatchString(candidate) {
+			out.WriteString("[REDACTED_URL]")
+		} else {
+			out.WriteString(candidate)
+		}
+		i = end
+	}
+	return agentSignedParamPattern.ReplaceAllString(out.String(), "${1}[REDACTED]")
 }
 
 // SanitizeAgentSensitiveText strips NUL/invalid UTF-8 bytes, signed download
