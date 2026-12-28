@@ -34,7 +34,10 @@ export interface HelperSpawnSpec {
 
 const DARWIN_READY_TIMEOUT_MS = 2_000;
 const TASKKILL_FALLBACK_TIMEOUT_MS = 2_500;
+const MAX_STDERR_RAW_LINE_CHARS = 16_384;
 const NODE_SCRIPT_EXTENSIONS = new Set([".mjs", ".cjs", ".js"]);
+const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/iu;
+const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/iu;
 
 function isWaylandSession(env: NodeJS.ProcessEnv): boolean {
   const sessionType = env.XDG_SESSION_TYPE?.trim().toLowerCase();
@@ -165,6 +168,98 @@ export function sanitizeHelperStderr(raw: string): string {
       /(\bBasic[ \t]+)(?!\[REDACTED\])[^\s,;"'&<>)}\]]+/giu,
       "$1[REDACTED]",
     );
+}
+
+/**
+ * Line-buffered rolling stderr tail that sanitizes whole completed lines
+ * before trimming so secrets split across streamed `data` events (mid-header,
+ * mid-scheme, mid-token, or across tail boundaries) are never leaked.
+ */
+export class StderrTailBuffer {
+  private readonly maxTailChars: number;
+  private sanitizedLines = "";
+  private currentLine = "";
+  private currentLineTruncated = false;
+  private inPemBlock = false;
+
+  constructor(maxTailChars = 2_048) {
+    this.maxTailChars = Math.max(64, Math.trunc(maxTailChars));
+  }
+
+  append(chunk: string): void {
+    if (!chunk) return;
+    let offset = 0;
+    while (offset < chunk.length) {
+      const nlIndex = chunk.indexOf("\n", offset);
+      if (nlIndex === -1) {
+        this.appendPartialLine(chunk.slice(offset));
+        return;
+      }
+      this.appendPartialLine(chunk.slice(offset, nlIndex));
+      this.flushCurrentLine();
+      offset = nlIndex + 1;
+    }
+  }
+
+  read(): string {
+    const trailing = this.currentLine
+      ? this.inPemBlock
+        ? "[REDACTED]"
+        : sanitizeHelperStderr(this.currentLine)
+      : "";
+    const combined = sanitizeHelperStderr(this.sanitizedLines + trailing);
+    const trimmed = combined.trim();
+    return trimmed.length > this.maxTailChars
+      ? trimmed.slice(-this.maxTailChars)
+      : trimmed;
+  }
+
+  clear(): void {
+    this.sanitizedLines = "";
+    this.currentLine = "";
+    this.currentLineTruncated = false;
+    this.inPemBlock = false;
+  }
+
+  private appendPartialLine(segment: string): void {
+    if (!segment || this.currentLineTruncated) return;
+    const remaining = MAX_STDERR_RAW_LINE_CHARS - this.currentLine.length;
+    if (remaining <= 0) {
+      this.currentLineTruncated = true;
+      return;
+    }
+    if (segment.length <= remaining) {
+      this.currentLine += segment;
+    } else {
+      this.currentLine += segment.slice(0, remaining);
+      this.currentLineTruncated = true;
+    }
+  }
+
+  private flushCurrentLine(): void {
+    const rawLine = this.currentLine;
+    this.currentLine = "";
+    this.currentLineTruncated = false;
+
+    let safeLine: string;
+    if (this.inPemBlock) {
+      safeLine = "[REDACTED]";
+      if (PEM_END_RE.test(rawLine)) {
+        this.inPemBlock = false;
+      }
+    } else if (PEM_BEGIN_RE.test(rawLine)) {
+      safeLine = sanitizeHelperStderr(rawLine);
+      if (!PEM_END_RE.test(rawLine)) {
+        this.inPemBlock = true;
+      }
+    } else {
+      safeLine = sanitizeHelperStderr(rawLine);
+    }
+
+    const next = `${this.sanitizedLines}${safeLine}\n`;
+    this.sanitizedLines =
+      next.length > this.maxTailChars ? next.slice(-this.maxTailChars) : next;
+  }
 }
 
 /**

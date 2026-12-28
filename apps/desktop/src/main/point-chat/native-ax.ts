@@ -25,6 +25,7 @@ import {
 import {
   resolveSpawnSpec,
   sanitizeHelperStderr,
+  StderrTailBuffer,
   terminateHelperProcess,
   type HelperSpawnSpec,
 } from "./native-ax-spawn.js";
@@ -104,7 +105,7 @@ class JsonLinePointBridge implements PointNativeBridge {
   private ready = false;
   private startPromise: Promise<boolean> | null = null;
   private stdoutBuffer = "";
-  private stderrTail = "";
+  private readonly stderrBuffer = new StderrTailBuffer(MAX_STDERR_TAIL_CHARS);
   private nextRequestSeq = 0;
   private consecutiveTimeouts = 0;
   private forceColdReadyBudgetNextSpawn = false;
@@ -523,15 +524,6 @@ class JsonLinePointBridge implements PointNativeBridge {
     return this.startPromise;
   }
 
-  private appendStderrTail(chunk: string): void {
-    if (!chunk) return;
-    const sanitized = sanitizeHelperStderr(this.stderrTail + chunk);
-    this.stderrTail =
-      sanitized.length > MAX_STDERR_TAIL_CHARS
-        ? sanitized.slice(-MAX_STDERR_TAIL_CHARS)
-        : sanitized;
-  }
-
   private spawnHelper(): Promise<boolean> {
     if (this.disposed || this.disabled) return Promise.resolve(false);
     this.clearIdleTimer();
@@ -561,6 +553,7 @@ class JsonLinePointBridge implements PointNativeBridge {
           this.teardownChild(true);
         } else {
           this.ready = true;
+          this.stderrBuffer.clear();
           this.forceColdReadyBudgetNextSpawn = false;
           this.scheduleIdleShutdown();
         }
@@ -589,11 +582,11 @@ class JsonLinePointBridge implements PointNativeBridge {
       this.ready = false;
       this.consecutiveTimeouts = 0;
       this.stdoutBuffer = "";
-      this.stderrTail = "";
+      this.stderrBuffer.clear();
       this.unsupportedOptionalOps.clear();
 
       const readyTimer = setTimeout(() => {
-        const stderr = sanitizeHelperStderr(this.stderrTail.trim());
+        const stderr = sanitizeHelperStderr(this.stderrBuffer.read());
         this.log?.warn("point-chat native helper ready banner timed out", {
           command: this.spec.command,
           timeoutMs: readyBudget.timeoutMs,
@@ -616,7 +609,7 @@ class JsonLinePointBridge implements PointNativeBridge {
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => {
         if (this.child !== child) return;
-        this.appendStderrTail(chunk);
+        this.stderrBuffer.append(chunk);
       });
 
       child.stdout.setEncoding("utf8");
@@ -644,7 +637,7 @@ class JsonLinePointBridge implements PointNativeBridge {
 
       child.on("exit", (code) => {
         if (!settled) {
-          const stderr = sanitizeHelperStderr(this.stderrTail.trim());
+          const stderr = sanitizeHelperStderr(this.stderrBuffer.read());
           if (code !== null && code !== 0) {
             this.log?.warn("point-chat native helper exited before ready", {
               command: this.spec.command,
@@ -821,7 +814,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.ready = false;
     this.consecutiveTimeouts = 0;
     this.stdoutBuffer = "";
-    this.stderrTail = "";
+    this.stderrBuffer.clear();
     this.clearIdleTimer();
     this.failAllPending();
   }
@@ -842,7 +835,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.ready = false;
     this.consecutiveTimeouts = 0;
     this.stdoutBuffer = "";
-    this.stderrTail = "";
+    this.stderrBuffer.clear();
     this.failAllPending();
     if (!child) return;
     const pid = typeof child.pid === "number" ? child.pid : undefined;

@@ -11,12 +11,13 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { fileLogger } from "../log.js";
 import { tempDirectory } from "../test-support.js";
 import {
   createPointNativeBridge,
   type PointNativeBridge,
 } from "./native-ax.js";
-import { sanitizeHelperStderr } from "./native-ax-spawn.js";
+import { sanitizeHelperStderr, StderrTailBuffer } from "./native-ax-spawn.js";
 import {
   buildWindowsUiaChildEnv,
   cleanupWindowsUiaCacheArtifactsForPid,
@@ -283,7 +284,7 @@ describe("windows-uia-helper", () => {
     expect(existsSync(validDll)).toBe(true);
   });
 
-  it("redacts sensitive headers, cookies, tokens, and URL credentials from captured stderr before logging", async () => {
+  it("redacts sensitive headers, cookies, tokens, and URL credentials across streamed multi-chunk stderr and fileLogger output", async () => {
     const direct = sanitizeHelperStderr(
       [
         "Authorization: Bearer synthetic-secret-xyz",
@@ -309,45 +310,122 @@ describe("windows-uia-helper", () => {
     }
     expect(direct).toContain("[REDACTED]");
 
+    // Streamed StderrTailBuffer splits: mid-header, mid-scheme, mid-token, and tail-truncation boundary.
+    const buf = new StderrTailBuffer(256);
+    for (const chunk of [
+      "Authoriz",
+      "ation: Be",
+      "arer synthetic-split-bearer-1\n",
+      "Ba",
+      "sic synthetic-split-basic-2\n",
+      "Coo",
+      "kie: session=synthetic-split-cookie-3; path=/\n",
+      "Set-Coo",
+      "kie: sid=synthetic-split-setcookie-4\n",
+      `${"x".repeat(400)} Authorization: Be`,
+      "arer synthetic-boundary-bearer-5",
+    ]) {
+      buf.append(chunk);
+    }
+    const streamedTail = buf.read();
+    expect(streamedTail).toContain("[REDACTED]");
+    for (const marker of [
+      "synthetic-split-bearer-1",
+      "synthetic-split-basic-2",
+      "synthetic-split-cookie-3",
+      "synthetic-split-setcookie-4",
+      "synthetic-boundary-bearer-5",
+    ]) {
+      expect(streamedTail).not.toContain(marker);
+    }
+
+    // Real child process emitting separate timed stderr data events through createPointNativeBridge + fileLogger.
     const dir = tempDirectory();
-    const slowHelperPath = path.join(dir, "slow-secret-stderr.mjs");
+    const logDir = path.join(dir, "logs");
+    mkdirSync(logDir, { recursive: true });
+    const logger = fileLogger(logDir);
+    const warnSpy = vi.fn();
+    const bridgeLog = {
+      info: (...args: unknown[]) => {
+        const [msg, fields] = args;
+        logger.info(
+          typeof msg === "string" ? msg : "point-chat",
+          fields && typeof fields === "object"
+            ? (fields as Record<string, unknown>)
+            : undefined,
+        );
+      },
+      warn: (...args: unknown[]) => {
+        warnSpy(...args);
+        const [msg, fields] = args;
+        logger.warn(
+          typeof msg === "string" ? msg : "point-chat",
+          fields && typeof fields === "object"
+            ? (fields as Record<string, unknown>)
+            : undefined,
+        );
+      },
+    };
+
+    const slowHelperPath = path.join(dir, "slow-streamed-secret-stderr.mjs");
     writeFileSync(
       slowHelperPath,
       `
-      process.stderr.write("diagnostic-startup-stall Authorization: Bearer ");
-      process.stderr.write("synthetic-secret-xyz\\nCookie: session=abc123\\n");
+      const chunks = [
+        "diagnostic-startup-stall Authoriz",
+        "ation: Be",
+        "arer synthetic-stream-bearer\\nBa",
+        "sic synthetic-stream-basic\\nCoo",
+        "kie: session=synthetic-stream-cookie\\nSet-Coo",
+        "kie: sid=synthetic-stream-setcookie",
+      ];
+      chunks.forEach((chunk, idx) => {
+        setTimeout(() => process.stderr.write(chunk), idx * 25);
+      });
       setInterval(() => {}, 10_000);
       `,
       "utf8",
     );
 
-    const log = createSilentLog();
     const slowBridge = track(
       createPointNativeBridge({
         platform: "darwin",
         helperBinaryPath: slowHelperPath,
-        readyTimeoutMs: 600,
-        log,
+        readyTimeoutMs: 700,
+        log: bridgeLog,
       }),
     );
 
     await slowBridge.warmup();
-    const timeoutCall = log.warn.mock.calls.find(
+    const timeoutCall = warnSpy.mock.calls.find(
       (args) => args[0] === "point-chat native helper ready banner timed out",
     );
     expect(timeoutCall).toBeDefined();
     const loggedTimeoutText = JSON.stringify(timeoutCall);
     expect(loggedTimeoutText).toContain("diagnostic-startup-stall");
     expect(loggedTimeoutText).toContain("[REDACTED]");
-    expect(loggedTimeoutText).not.toContain("synthetic-secret-xyz");
-    expect(loggedTimeoutText).not.toContain("abc123");
+    for (const marker of [
+      "synthetic-stream-bearer",
+      "synthetic-stream-basic",
+      "synthetic-stream-cookie",
+      "synthetic-stream-setcookie",
+    ]) {
+      expect(loggedTimeoutText).not.toContain(marker);
+    }
 
-    const crashHelperPath = path.join(dir, "crash-secret-stderr.mjs");
+    const crashHelperPath = path.join(dir, "crash-streamed-secret-stderr.mjs");
     writeFileSync(
       crashHelperPath,
       `
-      process.stderr.write("Authorization: Bearer synthetic-secret-xyz\\nCookie: session=abc123\\n");
-      process.exit(1);
+      const chunks = [
+        "Authorization: Be",
+        "arer synthetic-crash-bearer\\nCoo",
+        "kie: session=synthetic-crash-cookie\\n",
+      ];
+      chunks.forEach((chunk, idx) => {
+        setTimeout(() => process.stderr.write(chunk), idx * 25);
+      });
+      setTimeout(() => process.exit(1), chunks.length * 25 + 40);
       `,
       "utf8",
     );
@@ -355,19 +433,38 @@ describe("windows-uia-helper", () => {
       createPointNativeBridge({
         platform: "darwin",
         helperBinaryPath: crashHelperPath,
-        readyTimeoutMs: 1_000,
-        log,
+        readyTimeoutMs: 1_500,
+        log: bridgeLog,
       }),
     );
     await crashBridge.warmup();
-    const exitCall = log.warn.mock.calls.find(
+    const exitCall = warnSpy.mock.calls.find(
       (args) => args[0] === "point-chat native helper exited before ready",
     );
     expect(exitCall).toBeDefined();
     const loggedExitText = JSON.stringify(exitCall);
     expect(loggedExitText).toContain("[REDACTED]");
-    expect(loggedExitText).not.toContain("synthetic-secret-xyz");
-    expect(loggedExitText).not.toContain("abc123");
+    expect(loggedExitText).not.toContain("synthetic-crash-bearer");
+    expect(loggedExitText).not.toContain("synthetic-crash-cookie");
+
+    await logger.close();
+    const logFiles = readdirSync(logDir).filter((f) => f.endsWith(".log"));
+    expect(logFiles.length).toBeGreaterThan(0);
+    const persistedLog = logFiles
+      .map((f) => readFileSync(path.join(logDir, f), "utf8"))
+      .join("\n");
+    expect(persistedLog).toContain("diagnostic-startup-stall");
+    expect(persistedLog).toContain("[REDACTED]");
+    for (const marker of [
+      "synthetic-stream-bearer",
+      "synthetic-stream-basic",
+      "synthetic-stream-cookie",
+      "synthetic-stream-setcookie",
+      "synthetic-crash-bearer",
+      "synthetic-crash-cookie",
+    ]) {
+      expect(persistedLog).not.toContain(marker);
+    }
   });
 
   const describeWin32 = process.platform === "win32" ? describe : describe.skip;
