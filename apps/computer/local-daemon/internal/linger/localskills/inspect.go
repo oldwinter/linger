@@ -161,9 +161,9 @@ func inspectCandidate(root, source string, currentUID int) *Candidate {
 	}
 	fallbackName := safeCandidateName(filepath.Base(source))
 	sourceInfo, sourceInfoErr := os.Lstat(source)
-	irregularSource := sourceInfoErr == nil && sourceInfo.Mode()&os.ModeIrregular != 0
-	canonicalRoot, rootErr := filepath.EvalSymlinks(root)
-	canonicalSource, sourceErr := filepath.EvalSymlinks(source)
+	irregularSource := sourceInfoErr == nil && sourceInfo.Mode()&os.ModeIrregular != 0 && !isDirectoryJunction(source, sourceInfo)
+	canonicalRoot, rootErr := resolveCanonicalPath(root)
+	canonicalSource, sourceErr := resolveCanonicalPath(source)
 	var (
 		dir           *skillDir
 		dirErr        error

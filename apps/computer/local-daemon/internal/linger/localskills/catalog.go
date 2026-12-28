@@ -222,18 +222,19 @@ func (c *Catalog) packageSkill(_ context.Context, command Command) (packagedOutc
 		if errors.Is(sourceInfoErr, os.ErrNotExist) {
 			continue
 		}
-		if sourceInfoErr != nil || sourceInfo.Mode()&os.ModeIrregular != 0 {
+		isJunction := sourceInfoErr == nil && isDirectoryJunction(source, sourceInfo)
+		if sourceInfoErr != nil || (sourceInfo.Mode()&os.ModeIrregular != 0 && !isJunction) {
 			unsafeErr := &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 			if recordErr(unsafeErr) {
 				return packagedOutcome{}, unsafeErr
 			}
 			continue
 		}
-		if !sourceInfo.IsDir() && sourceInfo.Mode()&os.ModeSymlink == 0 {
+		if !sourceInfo.IsDir() && sourceInfo.Mode()&os.ModeSymlink == 0 && !isJunction {
 			continue
 		}
-		canonicalRoot, rootErr := filepath.EvalSymlinks(root)
-		canonicalSource, sourceErr := filepath.EvalSymlinks(source)
+		canonicalRoot, rootErr := resolveCanonicalPath(root)
+		canonicalSource, sourceErr := resolveCanonicalPath(source)
 		if rootErr != nil || sourceErr != nil || !isPathInside(canonicalRoot, canonicalSource) {
 			unsafeErr := &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"}
 			if recordErr(unsafeErr) {
@@ -459,7 +460,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 	roots := c.skillRootsForRuntime(command.RuntimeType)
 	canonicalRoots := make([]string, len(roots))
 	for i, root := range roots {
-		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		if resolved, err := resolveCanonicalPath(root); err == nil {
 			canonicalRoots[i] = filepath.Clean(resolved)
 		}
 	}
@@ -504,7 +505,7 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 		}
 		scannedEntries += count
 		for _, source := range directories {
-			nativePath, evalErr := filepath.EvalSymlinks(source)
+			nativePath, evalErr := resolveCanonicalPath(source)
 			if evalErr == nil && nativePath != "" {
 				nativePath = filepath.Clean(nativePath)
 				if seenReadyDirs[nativePath] {
