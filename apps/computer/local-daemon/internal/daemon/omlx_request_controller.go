@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -49,6 +50,9 @@ func parseCanonicalOMLXURL(raw string) (origin, path string, ok bool) {
 	host := strings.ToLower(u.Hostname())
 	if host == "" {
 		return "", "", false
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		host = addr.String()
 	}
 
 	portStr := u.Port()

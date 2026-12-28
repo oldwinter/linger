@@ -1590,12 +1590,33 @@ export function registerOMLXPrefixWarmupHooks(pi) {
 
 const OMLX_API_ENDPOINT_SUFFIX_RE =
   /\/+(?:chat\/+completions|completions|responses|messages|embeddings|models)$/iu;
+const OMLX_TRAILING_V1_SEGMENT_RE = /\/+v1$/iu;
 
 function normalizeOmlxBasePath(rawPathname) {
   return String(rawPathname ?? "")
     .replace(/\/+$/u, "")
     .replace(OMLX_API_ENDPOINT_SUFFIX_RE, "")
     .replace(/\/+$/u, "");
+}
+
+function canonicalizeOmlxUrlParts(origin, basePath) {
+  const rootUrl = origin + basePath;
+  if (OMLX_TRAILING_V1_SEGMENT_RE.test(basePath)) {
+    const mountPath = basePath.replace(OMLX_TRAILING_V1_SEGMENT_RE, "");
+    const publishedUrl = origin + mountPath + "/v1";
+    return {
+      origin,
+      rootUrl,
+      publishedUrl,
+      baseUrl: publishedUrl,
+    };
+  }
+  return {
+    origin,
+    rootUrl,
+    publishedUrl: "",
+    baseUrl: rootUrl,
+  };
 }
 
 function parseLoopbackOmlxHttpBase(rawUrl) {
@@ -1626,36 +1647,195 @@ function parseLoopbackOmlxHttpBase(rawUrl) {
     if (/^\/+p(?:\/|$)/u.test(parsed.pathname)) {
       return undefined;
     }
-    return {
-      origin: parsed.origin,
-      baseUrl: parsed.origin + normalizeOmlxBasePath(parsed.pathname),
-    };
+    return canonicalizeOmlxUrlParts(
+      parsed.origin,
+      normalizeOmlxBasePath(parsed.pathname),
+    );
   } catch {
     return undefined;
   }
 }
 
-function resolvePendingOmlxConfig(queue, reqTarget) {
-  if (!queue || queue.length === 0) {
-    return undefined;
+function findMatchingOmlxEntries(entries, reqTarget) {
+  if (!entries || entries.length === 0) {
+    return { matches: [], matchedPublished: false };
   }
-  let idx = queue.findIndex((entry) => entry.baseUrl === reqTarget.baseUrl);
-  if (idx < 0) {
-    idx = queue.findIndex(
+  // Pass 1: match normalized published URLs (only final /v1 normalized) across
+  // all entries before falling back to raw-root matching.
+  if (reqTarget.publishedUrl) {
+    const barePublished = entries.filter(
       (entry) =>
-        reqTarget.baseUrl.length === entry.baseUrl.length + 3 &&
-        reqTarget.baseUrl.startsWith(entry.baseUrl) &&
-        reqTarget.baseUrl.slice(-3).toLowerCase() === "/v1",
+        entry.publishedUrl === "" &&
+        entry.rootUrl + "/v1" === reqTarget.publishedUrl,
     );
+    if (barePublished.length > 0) {
+      return { matches: barePublished, matchedPublished: true };
+    }
+    const exactPublished = entries.filter(
+      (entry) =>
+        entry.publishedUrl !== "" &&
+        entry.publishedUrl === reqTarget.publishedUrl,
+    );
+    if (exactPublished.length > 0) {
+      return { matches: exactPublished, matchedPublished: true };
+    }
+    const mountedV1BarePublished = entries.filter(
+      (entry) => entry.rootUrl + "/v1" === reqTarget.publishedUrl,
+    );
+    if (mountedV1BarePublished.length > 0) {
+      return { matches: mountedV1BarePublished, matchedPublished: true };
+    }
   }
-  if (idx < 0) {
-    idx = queue.findIndex((entry) => entry.baseUrl === entry.origin);
+  // Pass 2: raw-root fallback only when Pass 1 finds no published match.
+  const exactRoot = entries.filter(
+    (entry) => entry.rootUrl === reqTarget.rootUrl,
+  );
+  if (exactRoot.length > 0) {
+    return { matches: exactRoot, matchedPublished: false };
   }
-  if (idx < 0) {
+  const bareOrigin = entries.filter((entry) => entry.rootUrl === entry.origin);
+  return { matches: bareOrigin, matchedPublished: false };
+}
+
+function resolvedOmlxEmittedBaseUrl(cfg, reqTarget, matchedPublished) {
+  return matchedPublished && cfg.rootUrl !== reqTarget.rootUrl
+    ? reqTarget.publishedUrl
+    : reqTarget.rootUrl;
+}
+
+function resolvePendingOmlxConfig(queue, reqTarget) {
+  const { matches, matchedPublished } = findMatchingOmlxEntries(
+    queue,
+    reqTarget,
+  );
+  if (matches.length === 0) {
     return undefined;
   }
-  const [cfg] = queue.splice(idx, 1);
-  return cfg;
+  const cfg = matches[0];
+  const idx = queue.indexOf(cfg);
+  if (idx >= 0) {
+    queue.splice(idx, 1);
+  }
+  return {
+    cfg,
+    baseUrl: resolvedOmlxEmittedBaseUrl(cfg, reqTarget, matchedPublished),
+  };
+}
+
+function areCompatibleOmlxTargets(ctxTarget, eventTarget) {
+  if (ctxTarget.origin !== eventTarget.origin) {
+    return false;
+  }
+  if (
+    ctxTarget.rootUrl === ctxTarget.origin ||
+    ctxTarget.rootUrl === eventTarget.rootUrl
+  ) {
+    return true;
+  }
+  if (
+    eventTarget.publishedUrl &&
+    ((ctxTarget.publishedUrl !== "" &&
+      ctxTarget.publishedUrl === eventTarget.publishedUrl) ||
+      ctxTarget.rootUrl + "/v1" === eventTarget.publishedUrl)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractResponseOmlxContext(event, ctx) {
+  const rawEventUrls = [
+    event?.url,
+    event?.baseUrl,
+    event?.baseURL,
+    event?.request?.url,
+  ]
+    .map((v) => (v instanceof URL ? v.href : v))
+    .filter((v) => typeof v === "string" && v.trim() !== "");
+  const rawCtxUrls = [ctx?.model?.baseUrl, ctx?.model?.baseURL]
+    .map((v) => (v instanceof URL ? v.href : v))
+    .filter((v) => typeof v === "string" && v.trim() !== "");
+
+  let eventTarget;
+  for (const raw of rawEventUrls) {
+    const parsed = parseLoopbackOmlxHttpBase(raw);
+    if (!parsed) {
+      return { invalid: true };
+    }
+    if (!eventTarget) {
+      eventTarget = parsed;
+    } else if (
+      !areCompatibleOmlxTargets(eventTarget, parsed) &&
+      !areCompatibleOmlxTargets(parsed, eventTarget)
+    ) {
+      return { invalid: true };
+    } else if (
+      eventTarget.rootUrl === eventTarget.origin &&
+      parsed.rootUrl !== parsed.origin
+    ) {
+      eventTarget = parsed;
+    }
+  }
+
+  let ctxTarget;
+  for (const raw of rawCtxUrls) {
+    const parsed = parseLoopbackOmlxHttpBase(raw);
+    if (!parsed) {
+      return { invalid: true };
+    }
+    if (!ctxTarget) {
+      ctxTarget = parsed;
+    } else if (
+      !areCompatibleOmlxTargets(ctxTarget, parsed) &&
+      !areCompatibleOmlxTargets(parsed, ctxTarget)
+    ) {
+      return { invalid: true };
+    } else if (
+      ctxTarget.rootUrl === ctxTarget.origin &&
+      parsed.rootUrl !== parsed.origin
+    ) {
+      ctxTarget = parsed;
+    }
+  }
+
+  if (
+    eventTarget &&
+    ctxTarget &&
+    !areCompatibleOmlxTargets(ctxTarget, eventTarget)
+  ) {
+    return { invalid: true };
+  }
+
+  const target =
+    eventTarget && (eventTarget.rootUrl !== eventTarget.origin || !ctxTarget)
+      ? eventTarget
+      : ctxTarget;
+  const requestObj =
+    event?.request && typeof event.request === "object"
+      ? event.request
+      : undefined;
+  const requestKey =
+    typeof event?.requestKey === "string" && event.requestKey.trim()
+      ? event.requestKey.trim()
+      : typeof event?.correlationId === "string" && event.correlationId.trim()
+        ? event.correlationId.trim()
+        : "";
+  const model =
+    typeof event?.model === "string" && event.model.trim()
+      ? event.model.trim()
+      : typeof ctx?.model?.id === "string" && ctx.model.id.trim()
+        ? ctx.model.id.trim()
+        : "";
+  const ctxObj = ctx && typeof ctx === "object" ? ctx : undefined;
+
+  return {
+    invalid: false,
+    target,
+    requestObj,
+    requestKey,
+    model,
+    ctxObj,
+  };
 }
 
 function parseStrictLoopbackOrigin(rawUrl) {
@@ -1804,7 +1984,6 @@ export function registerOMLXRequestTracking(pi) {
   const fallbackStates = new Set();
   const seenRequestIds = new Set();
   const pendingConfigsByOrigin = new Map();
-  let pendingFallbackConfig = null;
   const listeners = [];
 
   const unsubscribeAll = () => {
@@ -1874,9 +2053,6 @@ export function registerOMLXRequestTracking(pi) {
         /* Best effort. */
       }
     }
-    if (pendingConfigsByOrigin.size === 0) {
-      pendingFallbackConfig = null;
-    }
     maybeUnsubscribe();
   };
 
@@ -1925,20 +2101,23 @@ export function registerOMLXRequestTracking(pi) {
         return;
       }
       const queue = pendingConfigsByOrigin.get(origin);
-      const cfg = resolvePendingOmlxConfig(queue, reqTarget);
-      if (!cfg) {
+      const resolved = resolvePendingOmlxConfig(queue, reqTarget);
+      if (!resolved) {
         return;
       }
+      const { cfg, baseUrl } = resolved;
       if (queue.length === 0) {
         pendingConfigsByOrigin.delete(origin);
       }
-      if (pendingFallbackConfig === cfg || pendingConfigsByOrigin.size === 0) {
-        pendingFallbackConfig = null;
-      }
       const streamState = {
         origin: cfg.origin,
-        baseUrl: reqTarget.baseUrl,
+        rootUrl: reqTarget.rootUrl,
+        publishedUrl: reqTarget.publishedUrl,
+        baseUrl,
         model: cfg.model,
+        requestObj: cfg.requestObj,
+        requestKey: cfg.requestKey,
+        ctx: cfg.ctx,
         send: cfg.send,
         requestId: "",
         firstTokenSent: false,
@@ -1976,7 +2155,6 @@ export function registerOMLXRequestTracking(pi) {
 
   const resetWindow = () => {
     pendingConfigsByOrigin.clear();
-    pendingFallbackConfig = null;
     seenRequestIds.clear();
     clearFallbackStates();
     maybeUnsubscribe();
@@ -1984,7 +2162,6 @@ export function registerOMLXRequestTracking(pi) {
 
   const shutdownAll = () => {
     pendingConfigsByOrigin.clear();
-    pendingFallbackConfig = null;
     seenRequestIds.clear();
     clearFallbackStates();
     for (const streamState of [...inFlightStreams]) {
@@ -2038,7 +2215,7 @@ export function registerOMLXRequestTracking(pi) {
     }
     return undefined;
   });
-  pi.on("after_provider_response", (event) => {
+  pi.on("after_provider_response", (event, ctx) => {
     const requestId = sanitizeOmlxRequestId(
       readRawResponseHeader(event?.headers, OMLX_REQUEST_ID_HEADER),
     );
@@ -2050,33 +2227,118 @@ export function registerOMLXRequestTracking(pi) {
         return undefined;
       }
     }
-    if (inFlightStreams.size === 1) {
-      const [singleStream] = inFlightStreams;
-      if (singleStream && !singleStream.ended && !singleStream.requestId) {
-        pendingFallbackConfig = null;
-        emitStarted(singleStream, requestId);
-        return undefined;
-      }
-    }
-    const cfg = pendingFallbackConfig;
-    if (!cfg) {
+    const respCtx = extractResponseOmlxContext(event, ctx);
+    if (respCtx.invalid) {
       return undefined;
     }
-    pendingFallbackConfig = null;
-    const pendingQueue = pendingConfigsByOrigin.get(cfg.origin);
-    if (pendingQueue && pendingQueue.length > 0) {
-      const idx = pendingQueue.indexOf(cfg);
-      pendingQueue.splice(idx >= 0 ? idx : 0, 1);
-      if (pendingQueue.length === 0) {
-        pendingConfigsByOrigin.delete(cfg.origin);
+
+    const unattributedStreams = [...inFlightStreams].filter(
+      (streamState) => !streamState.ended && !streamState.requestId,
+    );
+    const allPending = [];
+    for (const [origin, queue] of pendingConfigsByOrigin.entries()) {
+      for (const cfg of queue) {
+        allPending.push({ origin, queue, cfg });
       }
     }
+    if (unattributedStreams.length === 0 && allPending.length === 0) {
+      return undefined;
+    }
+
+    const filterByIdentity = (items, getMeta) => {
+      let next = items;
+      if (respCtx.requestKey) {
+        const byKey = next.filter(
+          (item) => getMeta(item).requestKey === respCtx.requestKey,
+        );
+        if (byKey.length > 0) {
+          next = byKey;
+        } else if (next.some((item) => getMeta(item).requestKey)) {
+          return [];
+        }
+      }
+      if (respCtx.requestObj) {
+        const byReq = next.filter(
+          (item) => getMeta(item).requestObj === respCtx.requestObj,
+        );
+        if (byReq.length > 0) {
+          next = byReq;
+        } else if (next.some((item) => getMeta(item).requestObj)) {
+          return [];
+        }
+      }
+      if (respCtx.model) {
+        next = next.filter((item) => getMeta(item).model === respCtx.model);
+      }
+      if (next.length > 1 && respCtx.ctxObj) {
+        const byCtx = next.filter(
+          (item) => getMeta(item).ctx === respCtx.ctxObj,
+        );
+        if (byCtx.length > 0) {
+          next = byCtx;
+        }
+      }
+      return next;
+    };
+
+    let matchedStreams = unattributedStreams;
+    if (respCtx.target) {
+      const sameOriginStreams = matchedStreams.filter(
+        (streamState) => streamState.origin === respCtx.target.origin,
+      );
+      matchedStreams = findMatchingOmlxEntries(
+        sameOriginStreams,
+        respCtx.target,
+      ).matches;
+    }
+    matchedStreams = filterByIdentity(matchedStreams, (s) => s);
+
+    let matchedPending = allPending;
+    let matchedPublished = false;
+    if (respCtx.target) {
+      const queue = pendingConfigsByOrigin.get(respCtx.target.origin) ?? [];
+      const res = findMatchingOmlxEntries(queue, respCtx.target);
+      matchedPublished = res.matchedPublished;
+      matchedPending = res.matches.map((cfg) => ({
+        origin: respCtx.target.origin,
+        queue,
+        cfg,
+      }));
+    }
+    matchedPending = filterByIdentity(matchedPending, (item) => item.cfg);
+
+    // Decline attribution when the response context remains ambiguous across
+    // multiple candidates rather than cross-attributing or dropping siblings.
+    if (matchedStreams.length + matchedPending.length !== 1) {
+      return undefined;
+    }
+
+    if (matchedStreams.length === 1) {
+      emitStarted(matchedStreams[0], requestId);
+      return undefined;
+    }
+
+    const chosen = matchedPending[0];
+    const idx = chosen.queue.indexOf(chosen.cfg);
+    if (idx >= 0) {
+      chosen.queue.splice(idx, 1);
+    }
+    if (chosen.queue.length === 0) {
+      pendingConfigsByOrigin.delete(chosen.origin);
+    }
     maybeUnsubscribe();
+    const resolvedBaseUrl = respCtx.target
+      ? resolvedOmlxEmittedBaseUrl(chosen.cfg, respCtx.target, matchedPublished)
+      : chosen.cfg.rootUrl;
     const fallbackState = {
-      origin: cfg.origin,
-      baseUrl: cfg.baseUrl,
-      model: cfg.model,
-      send: cfg.send,
+      origin: chosen.cfg.origin,
+      rootUrl: respCtx.target ? respCtx.target.rootUrl : chosen.cfg.rootUrl,
+      publishedUrl: respCtx.target
+        ? respCtx.target.publishedUrl
+        : chosen.cfg.publishedUrl,
+      baseUrl: resolvedBaseUrl,
+      model: chosen.cfg.model,
+      send: chosen.cfg.send,
       requestId: "",
       firstTokenSent: false,
       ended: false,
@@ -2102,25 +2364,38 @@ export function registerOMLXRequestTracking(pi) {
     if (!baseTarget) {
       return;
     }
-    let resolvedBaseUrl = baseTarget.baseUrl;
-    if (resolvedBaseUrl === baseTarget.origin) {
+    let resolvedTarget = baseTarget;
+    if (resolvedTarget.rootUrl === resolvedTarget.origin) {
       const eventTarget = parseLoopbackOmlxHttpBase(
         event?.baseUrl ?? event?.baseURL ?? event?.url,
       );
       if (eventTarget && eventTarget.origin === baseTarget.origin) {
-        resolvedBaseUrl = eventTarget.baseUrl;
+        resolvedTarget = eventTarget;
       }
     }
+    const requestObj =
+      event?.request && typeof event.request === "object"
+        ? event.request
+        : undefined;
+    const requestKey =
+      typeof event?.requestKey === "string" && event.requestKey.trim()
+        ? event.requestKey.trim()
+        : typeof event?.correlationId === "string" && event.correlationId.trim()
+          ? event.correlationId.trim()
+          : "";
     const cfg = {
-      origin: baseTarget.origin,
-      baseUrl: resolvedBaseUrl,
+      origin: resolvedTarget.origin,
+      rootUrl: resolvedTarget.rootUrl,
+      publishedUrl: resolvedTarget.publishedUrl,
       model: typeof model.id === "string" ? model.id.trim() : "",
+      requestObj,
+      requestKey,
+      ctx,
       send: ctx.ui.setStatus.bind(ctx.ui),
     };
     const queue = pendingConfigsByOrigin.get(cfg.origin) ?? [];
     queue.push(cfg);
     pendingConfigsByOrigin.set(cfg.origin, queue);
-    pendingFallbackConfig = cfg;
     ensureListeners();
   });
 

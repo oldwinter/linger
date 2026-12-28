@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,6 +35,12 @@ func TestNormalizeOMLXOrigin(t *testing.T) {
 		{name: "uppercase_scheme_multi_slash_V1", raw: "HTTP://127.0.0.1:8000///V1/", want: "http://127.0.0.1:8000"},
 		{name: "surrounding_whitespace", raw: "  http://LOCALHOST:8000/V1///  ", want: "http://localhost:8000"},
 		{name: "ipv6_with_port_and_double_slash_V1", raw: "http://[::1]:8000//V1", want: "http://[::1]:8000"},
+		{name: "ipv6_expanded_with_port_and_v1", raw: "http://[0:0:0:0:0:0:0:1]:8000/v1", want: "http://[::1]:8000"},
+		{name: "ipv6_expanded_padded_with_double_slash_V1", raw: "http://[0000:0000:0000:0000:0000:0000:0000:0001]:8000//V1/", want: "http://[::1]:8000"},
+		{name: "ipv6_expanded_default_http_port", raw: "http://[0:0:0:0:0:0:0:1]:80/V1/", want: "http://[::1]"},
+		{name: "ipv6_expanded_without_port", raw: "http://[0:0:0:0:0:0:0:1]/v1", want: "http://[::1]"},
+		{name: "ipv6_expanded_mounted_v1_strips_once", raw: "http://[0:0:0:0:0:0:0:1]:8000/custom/v1/v1", want: "http://[::1]:8000/custom/v1"},
+		{name: "ipv4_mapped_ipv6_not_unmapped_to_ipv4", raw: "http://[::ffff:127.0.0.1]:8000/v1", want: "http://[::ffff:127.0.0.1]:8000"},
 		{name: "ipv6_default_http_port", raw: "http://[::1]:80/V1/", want: "http://[::1]"},
 		{name: "ipv6_without_port", raw: "http://[::1]/v1", want: "http://[::1]"},
 		{name: "ipv4_default_http_port", raw: "http://127.0.0.1:80//v1", want: "http://127.0.0.1"},
@@ -64,6 +72,21 @@ func TestNormalizeOMLXOrigin(t *testing.T) {
 				t.Fatalf("normalizeOMLXOrigin(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
+	}
+
+	rootTests := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "http://[0:0:0:0:0:0:0:1]:8000", want: "http://[::1]:8000"},
+		{raw: "http://[0:0:0:0:0:0:0:1]:8000/custom/v1", want: "http://[::1]:8000/custom/v1"},
+		{raw: "http://[0:0:0:0:0:0:0:1]:8000/custom/V1/", want: "http://[::1]:8000/custom/V1"},
+		{raw: "http://[::ffff:127.0.0.1]:8000/v1", want: "http://[::ffff:127.0.0.1]:8000/v1"},
+	}
+	for _, tc := range rootTests {
+		if got := normalizeOMLXRoot(tc.raw); got != tc.want {
+			t.Fatalf("normalizeOMLXRoot(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }
 
@@ -850,5 +873,304 @@ process.stdout.write(JSON.stringify(results));
 	unexpectedMu.Unlock()
 	if len(gotUnexpected) > 0 {
 		t.Fatalf("unexpected paths hit during JS tracker replay: %v", gotUnexpected)
+	}
+}
+
+func TestOMLXRequestControllerExpandedIPv6BackendMatchesJSCompactReplay(t *testing.T) {
+	t.Parallel()
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node required for expanded IPv6 JS request tracker replay test: %v", err)
+	}
+
+	piMCPPath, err := filepath.Abs(filepath.Join("..", "..", "..", "tools", "pi-mcp.mjs"))
+	if err != nil {
+		t.Fatalf("resolve pi-mcp.mjs path: %v", err)
+	}
+
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Fatalf("listen tcp6 [::1]:0: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	expandedOrigin := fmt.Sprintf("http://[0:0:0:0:0:0:0:1]:%d", port)
+	compactOrigin := fmt.Sprintf("http://[::1]:%d", port)
+
+	scratch := t.TempDir()
+	cacheOffExt, err := native.WritePiOMLXCacheStoreOffExtension(scratch)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("WritePiOMLXCacheStoreOffExtension: %v", err)
+	}
+	structuredExt, err := native.WritePiStructuredOutputExtension(scratch, json.RawMessage(`{"type":"object"}`), 0)
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("WritePiStructuredOutputExtension: %v", err)
+	}
+
+	type mountCase struct {
+		name           string
+		mountPrefix    string
+		configBaseURL  string
+		publishedPath  string
+		requestID      string
+		processedValue int64
+		prefillHits    atomic.Int32
+		abortHits      atomic.Int32
+	}
+	mounts := []*mountCase{
+		{
+			name:           "root",
+			mountPrefix:    "",
+			configBaseURL:  "",
+			publishedPath:  "/v1",
+			requestID:      "req-ipv6-root",
+			processedValue: 401,
+		},
+		{
+			name:           "custom_v1",
+			mountPrefix:    "/custom/v1",
+			configBaseURL:  "/custom/v1/v1",
+			publishedPath:  "/custom/v1/v1",
+			requestID:      "req-ipv6-lower",
+			processedValue: 402,
+		},
+		{
+			name:           "custom_V1",
+			mountPrefix:    "/custom/V1",
+			configBaseURL:  "/custom/V1",
+			publishedPath:  "/custom/V1/v1",
+			requestID:      "req-ipv6-upper",
+			processedValue: 403,
+		},
+	}
+
+	var unexpectedMu sync.Mutex
+	var unexpectedPaths []string
+	srv := &httptest.Server{
+		Listener: ln,
+		Config: &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for _, m := range mounts {
+					switch {
+					case r.Method == http.MethodPost && r.URL.Path == m.publishedPath+"/chat/completions":
+						w.Header().Set("Content-Type", "text/event-stream")
+						w.Header().Set("X-oMLX-Request-ID", m.requestID)
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte("data: [DONE]\n\n"))
+						return
+					case r.Method == http.MethodGet && r.URL.Path == m.mountPrefix+"/admin/api/activity":
+						m.prefillHits.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						payload, _ := json.Marshal(map[string]any{
+							"active_models": map[string]any{
+								"models": []map[string]any{
+									{
+										"id": "Qwen3.5-9B",
+										"prefilling": []map[string]any{
+											{
+												"request_id": m.requestID,
+												"processed":  m.processedValue,
+												"total":      1000,
+												"speed":      900.0,
+												"phase":      "prefill",
+											},
+										},
+									},
+								},
+							},
+						})
+						_, _ = w.Write(payload)
+						return
+					case r.Method == http.MethodPost && r.URL.Path == m.mountPrefix+"/admin/api/models/Qwen3.5-9B/requests/"+m.requestID+"/abort":
+						m.abortHits.Add(1)
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{"aborted":true}`))
+						return
+					}
+				}
+				unexpectedMu.Lock()
+				unexpectedPaths = append(unexpectedPaths, r.Method+" "+r.URL.Path)
+				unexpectedMu.Unlock()
+				http.NotFound(w, r)
+			}),
+		},
+	}
+	srv.Start()
+	defer srv.Close()
+
+	backends := make([]*localmodels.OMLXBackend, 0, len(mounts))
+	for _, m := range mounts {
+		b, bErr := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+			BaseURL: expandedOrigin + m.configBaseURL,
+			APIKey:  "admin-secret",
+		})
+		if bErr != nil {
+			t.Fatalf("NewOMLXBackend(%s): %v", m.name, bErr)
+		}
+		t.Cleanup(func() { _ = b.Close(context.Background()) })
+		backends = append(backends, b)
+	}
+	ctrl := &daemonOMLXRequestController{
+		provider: fakeOMLXBackendsLibrary{backends: backends},
+	}
+
+	driver := filepath.Join(scratch, "replay_trackers_ipv6.mjs")
+	script := `
+import { pathToFileURL } from "node:url";
+
+const [piMcpPath, cacheOffPath, structuredPath, serverUrl] = process.argv.slice(2);
+const { OMLX_REQUEST_STATUS_KEY, registerOMLXRequestTracking } = await import(pathToFileURL(piMcpPath).href);
+const { default: registerCacheOff } = await import(pathToFileURL(cacheOffPath).href);
+const { default: registerStructured } = await import(pathToFileURL(structuredPath).href);
+
+const trackers = [
+  { name: "pi-mcp", register: registerOMLXRequestTracking },
+  { name: "pi_omlx_cache_off", register: registerCacheOff },
+  { name: "pi_structured_output", register: registerStructured },
+];
+const mounts = [
+  { name: "root", baseUrl: serverUrl + "/v1" },
+  { name: "custom_v1", baseUrl: serverUrl + "/custom/v1/v1" },
+  { name: "custom_V1", baseUrl: serverUrl + "/custom/V1/v1" },
+];
+
+const results = [];
+for (const tracker of trackers) {
+  const hooks = new Map();
+  const pi = {
+    on(name, fn) {
+      const list = hooks.get(name) ?? [];
+      list.push(fn);
+      hooks.set(name, list);
+    },
+  };
+  const emit = (name, event, ctx) => {
+    for (const fn of hooks.get(name) ?? []) {
+      fn(event, ctx);
+    }
+  };
+  tracker.register(pi);
+  for (const mount of mounts) {
+    const started = [];
+    const ctx = {
+      model: {
+        provider: "localmodels-lib-omlx-qwen35",
+        id: "Qwen3.5-9B",
+        api: "openai-completions",
+        baseUrl: mount.baseUrl,
+      },
+      ui: {
+        setStatus(key, text) {
+          if (key === OMLX_REQUEST_STATUS_KEY) {
+            const parsed = JSON.parse(text);
+            if (parsed.state === "started") {
+              started.push(parsed);
+            }
+          }
+        },
+      },
+    };
+    emit("before_provider_request", { payload: { stream: true } }, ctx);
+    const resp = await fetch(mount.baseUrl + "/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    await resp.text();
+    results.push({ tracker: tracker.name, mount: mount.name, started });
+  }
+  emit("session_shutdown", {}, {});
+}
+process.stdout.write(JSON.stringify(results));
+`
+	if err := os.WriteFile(driver, []byte(script), 0o600); err != nil {
+		t.Fatalf("write expanded IPv6 replay driver: %v", err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, driver, piMCPPath, cacheOffExt, structuredExt, expandedOrigin)
+	cmd.Env = append(os.Environ(),
+		native.PiOMLXCacheStoreOffEnvKey+"=1",
+		native.PiOMLXCacheOffEnvKey+"=1",
+	)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("node expanded IPv6 replay driver failed: %v\n%s", runErr, out)
+	}
+
+	type startedEvent struct {
+		State     string `json:"state"`
+		RequestID string `json:"requestId"`
+		Model     string `json:"model"`
+		BaseURL   string `json:"baseUrl"`
+	}
+	type trackerResult struct {
+		Tracker string         `json:"tracker"`
+		Mount   string         `json:"mount"`
+		Started []startedEvent `json:"started"`
+	}
+	var results []trackerResult
+	if err := json.Unmarshal(out, &results); err != nil {
+		t.Fatalf("decode expanded IPv6 node replay output: %v\nraw: %s", err, out)
+	}
+	if len(results) != 9 {
+		t.Fatalf("got %d tracker*mount results, want 9", len(results))
+	}
+
+	mountByName := make(map[string]*mountCase, len(mounts))
+	for _, m := range mounts {
+		mountByName[m.name] = m
+	}
+
+	for _, res := range results {
+		m := mountByName[res.Mount]
+		if m == nil {
+			t.Fatalf("unknown mount %q", res.Mount)
+		}
+		if len(res.Started) != 1 {
+			t.Fatalf("%s/%s emitted %d started events, want 1", res.Tracker, res.Mount, len(res.Started))
+		}
+		ev := res.Started[0]
+		wantBaseURL := compactOrigin + m.publishedPath
+		if ev.BaseURL != wantBaseURL {
+			t.Fatalf("%s/%s emitted baseUrl=%q, want compact IPv6 %q", res.Tracker, res.Mount, ev.BaseURL, wantBaseURL)
+		}
+		if ev.RequestID != m.requestID {
+			t.Fatalf("%s/%s emitted requestId=%q, want %q", res.Tracker, res.Mount, ev.RequestID, m.requestID)
+		}
+
+		for _, other := range mounts {
+			other.prefillHits.Store(0)
+			other.abortHits.Store(0)
+		}
+
+		sample, found, err := ctrl.PollPrefill(context.Background(), ev.BaseURL, ev.RequestID)
+		if err != nil || !found || sample.Processed != m.processedValue {
+			t.Fatalf("%s/%s expanded IPv6 PollPrefill(%q, %q) = (%+v, %v, %v), want processed=%d",
+				res.Tracker, res.Mount, ev.BaseURL, ev.RequestID, sample, found, err, m.processedValue)
+		}
+		if err := ctrl.AbortRequest(context.Background(), ev.BaseURL, ev.Model, ev.RequestID); err != nil {
+			t.Fatalf("%s/%s expanded IPv6 AbortRequest(%q, %q) = %v, want nil",
+				res.Tracker, res.Mount, ev.BaseURL, ev.RequestID, err)
+		}
+
+		for _, other := range mounts {
+			want := int32(0)
+			if other.name == m.name {
+				want = 1
+			}
+			if other.prefillHits.Load() != want || other.abortHits.Load() != want {
+				t.Fatalf("%s/%s expanded IPv6 replay hits on %s = %d/%d, want %d/%d",
+					res.Tracker, res.Mount, other.name, other.prefillHits.Load(), other.abortHits.Load(), want, want)
+			}
+		}
+	}
+
+	unexpectedMu.Lock()
+	gotUnexpected := append([]string(nil), unexpectedPaths...)
+	unexpectedMu.Unlock()
+	if len(gotUnexpected) > 0 {
+		t.Fatalf("unexpected paths hit during expanded IPv6 JS tracker replay: %v", gotUnexpected)
 	}
 }

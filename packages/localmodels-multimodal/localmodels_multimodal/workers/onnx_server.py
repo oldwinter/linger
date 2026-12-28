@@ -235,7 +235,7 @@ _IPV6_UNSUPPORTED_ERRNOS = frozenset(
 
 
 def _is_valid_port(port_text: str) -> bool:
-    if not port_text or not port_text.isascii() or not port_text.isdigit():
+    if not port_text or len(port_text) > 5 or not port_text.isascii() or not port_text.isdigit():
         return False
     port = int(port_text)
     return 1 <= port <= 65535

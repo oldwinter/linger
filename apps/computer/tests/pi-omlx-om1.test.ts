@@ -1460,3 +1460,513 @@ it("emits validated published baseUrl including pathname across all three tracke
     server.close();
   }
 });
+
+it("canonicalizes final /v1 segment with two-pass sibling lookup across all three JS trackers and declines ambiguous fallback attribution without Undici", async () => {
+  const { OMLX_REQUEST_STATUS_KEY, registerOMLXRequestTracking } = await import(
+    new URL("../tools/pi-mcp.mjs", import.meta.url).href
+  );
+
+  const undiciChannels = [
+    "undici:request:create",
+    "undici:request:headers",
+    "undici:request:trailers",
+    "undici:request:error",
+  ];
+  const anySubscribed = () =>
+    undiciChannels.some((name) => diagnosticsChannel(name).hasSubscribers);
+
+  const prevCacheOff = process.env.LINGER_PI_OMLX_CACHE_OFF;
+  const prevCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
+  const tempDir = mkdtempSync(path.join(tmpdir(), "pi-omlx-v1-canon-test-"));
+
+  const server = createServer((req, res) => {
+    req.resume();
+    const reqPath = (req.url ?? "").split("?", 1)[0] ?? "";
+    if (
+      /\/(?:chat\/+completions|completions|responses|messages)$/iu.test(reqPath)
+    ) {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "X-oMLX-Request-ID": `req-${reqPath.replace(/[^A-Za-z0-9]+/gu, "-")}`,
+      });
+      res.flushHeaders();
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const makePi = () => {
+    const hooks = new Map<
+      string,
+      Array<(event: unknown, ctx: unknown) => void>
+    >();
+    return {
+      pi: {
+        on(name: string, handler: (event: unknown, ctx: unknown) => void) {
+          const list = hooks.get(name) ?? [];
+          list.push(handler);
+          hooks.set(name, list);
+        },
+      },
+      emit(name: string, event: unknown, ctx?: unknown) {
+        for (const fn of hooks.get(name) ?? []) {
+          fn(event, ctx);
+        }
+      },
+    };
+  };
+
+  try {
+    process.env.LINGER_PI_OMLX_CACHE_OFF = "1";
+    const cacheOffUrl = new URL(
+      "../local-daemon/internal/provider/native/pi_omlx_cache_off.mjs",
+      import.meta.url,
+    );
+    const { default: registerCacheOffExt } = await import(
+      `${cacheOffUrl.href}?canon=${Date.now()}`
+    );
+
+    const structuredSrc = readFileSync(
+      new URL(
+        "../local-daemon/internal/provider/native/pi_structured_output.mjs",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    writeFileSync(path.join(tempDir, "structured.json"), "{}");
+    const structuredCopy = path.join(tempDir, "pi_structured_output.mjs");
+    writeFileSync(structuredCopy, structuredSrc);
+    process.env.LINGER_PI_OMLX_CACHE_STORE_OFF = "1";
+    process.env.LINGER_PI_OMLX_CACHE_OFF = "1";
+    const { default: registerStructuredExt } = await import(
+      `${pathToFileURL(structuredCopy).href}?canon=${Date.now()}`
+    );
+
+    const trackers = [
+      { name: "pi-mcp", register: registerOMLXRequestTracking },
+      { name: "pi_omlx_cache_off", register: registerCacheOffExt },
+      { name: "pi_structured_output", register: registerStructuredExt },
+    ];
+
+    for (const tracker of trackers) {
+      const { pi, emit } = makePi();
+      tracker.register(pi);
+
+      // 1. Queued /v1 matches actual /V1, //v1, and ///V1/ fetches and emits
+      //    canonical /v1 started + ended events cleanly.
+      for (const fetchPath of [
+        "/V1/chat/completions",
+        "//v1/chat/completions",
+        "///V1//chat/completions",
+      ]) {
+        const frames: Array<{
+          state: string;
+          requestId?: string;
+          model?: string;
+          baseUrl?: string;
+        }> = [];
+        const ctx = {
+          model: {
+            provider: "localmodels-lib-omlx-qwen35",
+            id: "Qwen3.5-9B-MLX-4bit",
+            api: "openai-completions",
+            baseUrl: `${origin}/v1`,
+          },
+          ui: {
+            setStatus(key: string, text: string) {
+              if (key === OMLX_REQUEST_STATUS_KEY) {
+                frames.push(JSON.parse(text));
+              }
+            },
+          },
+        };
+        emit("before_provider_request", { payload: { stream: true } }, ctx);
+        const resp = await fetch(`${origin}${fetchPath}`, {
+          method: "POST",
+          body: "{}",
+        });
+        await resp.text();
+        const started = frames.filter((f) => f.state === "started");
+        expect(started, `${tracker.name} ${fetchPath}`).toHaveLength(1);
+        expect(started[0]?.baseUrl, `${tracker.name} ${fetchPath}`).toBe(
+          `${origin}/v1`,
+        );
+        expect(
+          frames.filter((f) => f.state === "ended"),
+          `${tracker.name} ${fetchPath}`,
+        ).toHaveLength(1);
+      }
+
+      // 2. Concurrent waiting siblings /custom and /custom/v1 (tested with both
+      //    published URLs and bare roots, in both queue orders):
+      //    /custom/v1/V1/chat/completions MUST match /custom/v1 (never /custom)
+      //    and /custom/V1/chat/completions MUST match /custom.
+      for (const siblingCase of [
+        {
+          label: "published_parent_then_child",
+          parentBaseUrl: `${origin}/custom/v1`,
+          childBaseUrl: `${origin}/custom/v1/v1`,
+          parentFirst: true,
+        },
+        {
+          label: "published_child_then_parent",
+          parentBaseUrl: `${origin}/custom/v1`,
+          childBaseUrl: `${origin}/custom/v1/v1`,
+          parentFirst: false,
+        },
+        {
+          label: "bare_parent_then_child",
+          parentBaseUrl: `${origin}/custom`,
+          childBaseUrl: `${origin}/custom/v1`,
+          parentFirst: true,
+        },
+        {
+          label: "bare_child_then_parent",
+          parentBaseUrl: `${origin}/custom`,
+          childBaseUrl: `${origin}/custom/v1`,
+          parentFirst: false,
+        },
+      ]) {
+        const parentFrames: Array<{
+          state: string;
+          requestId?: string;
+          model?: string;
+          baseUrl?: string;
+        }> = [];
+        const childFrames: Array<{
+          state: string;
+          requestId?: string;
+          model?: string;
+          baseUrl?: string;
+        }> = [];
+        const parentCtx = {
+          model: {
+            provider: "localmodels-lib-omlx-qwen35",
+            id: "model-parent",
+            api: "openai-completions",
+            baseUrl: siblingCase.parentBaseUrl,
+          },
+          ui: {
+            setStatus(key: string, text: string) {
+              if (key === OMLX_REQUEST_STATUS_KEY) {
+                parentFrames.push(JSON.parse(text));
+              }
+            },
+          },
+        };
+        const childCtx = {
+          model: {
+            provider: "localmodels-lib-omlx-qwen35",
+            id: "model-child",
+            api: "openai-completions",
+            baseUrl: siblingCase.childBaseUrl,
+          },
+          ui: {
+            setStatus(key: string, text: string) {
+              if (key === OMLX_REQUEST_STATUS_KEY) {
+                childFrames.push(JSON.parse(text));
+              }
+            },
+          },
+        };
+        if (siblingCase.parentFirst) {
+          emit(
+            "before_provider_request",
+            { payload: { stream: true } },
+            parentCtx,
+          );
+          emit(
+            "before_provider_request",
+            { payload: { stream: true } },
+            childCtx,
+          );
+        } else {
+          emit(
+            "before_provider_request",
+            { payload: { stream: true } },
+            childCtx,
+          );
+          emit(
+            "before_provider_request",
+            { payload: { stream: true } },
+            parentCtx,
+          );
+        }
+
+        const childResp = await fetch(
+          `${origin}/custom/v1/V1/chat/completions`,
+          {
+            method: "POST",
+            body: "{}",
+          },
+        );
+        await childResp.text();
+        expect(
+          childFrames.filter((f) => f.state === "started"),
+          `${tracker.name}/${siblingCase.label} child`,
+        ).toEqual([
+          {
+            state: "started",
+            requestId: "req--custom-v1-V1-chat-completions",
+            model: "model-child",
+            baseUrl: `${origin}/custom/v1/v1`,
+          },
+        ]);
+        expect(
+          parentFrames,
+          `${tracker.name}/${siblingCase.label} parent untouched after child fetch`,
+        ).toHaveLength(0);
+
+        const parentResp = await fetch(`${origin}/custom/V1/chat/completions`, {
+          method: "POST",
+          body: "{}",
+        });
+        await parentResp.text();
+        expect(
+          parentFrames.filter((f) => f.state === "started"),
+          `${tracker.name}/${siblingCase.label} parent`,
+        ).toEqual([
+          {
+            state: "started",
+            requestId: "req--custom-V1-chat-completions",
+            model: "model-parent",
+            baseUrl: `${origin}/custom/v1`,
+          },
+        ]);
+      }
+
+      // 3. Preserves uppercase mount /custom/V1 when normalizing only final /V1.
+      {
+        const upperFrames: Array<{
+          state: string;
+          requestId?: string;
+          baseUrl?: string;
+        }> = [];
+        const upperCtx = {
+          model: {
+            provider: "localmodels-lib-omlx-qwen35",
+            id: "model-upper",
+            api: "openai-completions",
+            baseUrl: `${origin}/custom/V1/v1`,
+          },
+          ui: {
+            setStatus(key: string, text: string) {
+              if (key === OMLX_REQUEST_STATUS_KEY) {
+                upperFrames.push(JSON.parse(text));
+              }
+            },
+          },
+        };
+        emit(
+          "before_provider_request",
+          { payload: { stream: true } },
+          upperCtx,
+        );
+        const resp = await fetch(`${origin}/custom/V1/V1/chat/completions`, {
+          method: "POST",
+          body: "{}",
+        });
+        await resp.text();
+        expect(
+          upperFrames.filter((f) => f.state === "started"),
+          `${tracker.name} uppercase mount`,
+        ).toEqual([
+          {
+            state: "started",
+            requestId: "req--custom-V1-V1-chat-completions",
+            model: "model-upper",
+            baseUrl: `${origin}/custom/V1/v1`,
+          },
+        ]);
+      }
+
+      emit("session_shutdown", {}, {});
+      expect(anySubscribed(), `${tracker.name} unsubscribed`).toBe(false);
+    }
+
+    // 4. pi-mcp.mjs after_provider_response without Undici:
+    //    Two concurrent pending hooks match cleanly by endpoint URL, while
+    //    ambiguous responses decline attribution without dropping sibling entries.
+    {
+      const { pi, emit } = makePi();
+      expect(registerOMLXRequestTracking(pi)).toBe(true);
+      const parentFrames: Array<{
+        state: string;
+        requestId?: string;
+        model?: string;
+        baseUrl?: string;
+      }> = [];
+      const childFrames: Array<{
+        state: string;
+        requestId?: string;
+        model?: string;
+        baseUrl?: string;
+      }> = [];
+      const parentCtx = {
+        model: {
+          provider: "localmodels-lib-omlx-qwen35",
+          id: "model-parent",
+          api: "openai-completions",
+          baseUrl: `${origin}/custom/v1`,
+        },
+        ui: {
+          setStatus(key: string, text: string) {
+            if (key === OMLX_REQUEST_STATUS_KEY) {
+              parentFrames.push(JSON.parse(text));
+            }
+          },
+        },
+      };
+      const childCtx = {
+        model: {
+          provider: "localmodels-lib-omlx-qwen35",
+          id: "model-child",
+          api: "openai-completions",
+          baseUrl: `${origin}/custom/v1/v1`,
+        },
+        ui: {
+          setStatus(key: string, text: string) {
+            if (key === OMLX_REQUEST_STATUS_KEY) {
+              childFrames.push(JSON.parse(text));
+            }
+          },
+        },
+      };
+
+      emit("before_provider_request", { payload: { stream: true } }, parentCtx);
+      emit("before_provider_request", { payload: { stream: true } }, childCtx);
+      expect(anySubscribed()).toBe(true);
+
+      // Ambiguous fallback without URL or ctx MUST decline attribution and drop neither entry.
+      emit("after_provider_response", {
+        headers: { "X-oMLX-Request-ID": "req-ambig-unscoped" },
+      });
+      expect(parentFrames).toHaveLength(0);
+      expect(childFrames).toHaveLength(0);
+      expect(anySubscribed()).toBe(true);
+
+      // Non-loopback response URL MUST fail closed and drop neither entry.
+      emit("after_provider_response", {
+        url: "https://api.example.com/v1/chat/completions",
+        headers: { "X-oMLX-Request-ID": "req-remote-ignored" },
+      });
+      expect(parentFrames).toHaveLength(0);
+      expect(childFrames).toHaveLength(0);
+
+      // Child endpoint URL matches child cleanly while leaving parent intact.
+      emit("after_provider_response", {
+        url: `${origin}/custom/v1/V1/chat/completions`,
+        headers: { "X-oMLX-Request-ID": "req-fallback-child" },
+      });
+      expect(childFrames).toEqual([
+        {
+          state: "started",
+          requestId: "req-fallback-child",
+          model: "model-child",
+          baseUrl: `${origin}/custom/v1/v1`,
+        },
+      ]);
+      expect(parentFrames).toHaveLength(0);
+      expect(anySubscribed()).toBe(true);
+
+      // Parent endpoint URL matches parent cleanly and unsubscribes once empty.
+      emit("after_provider_response", {
+        url: `${origin}/custom/V1/chat/completions`,
+        headers: { "X-oMLX-Request-ID": "req-fallback-parent" },
+      });
+      expect(parentFrames).toEqual([
+        {
+          state: "started",
+          requestId: "req-fallback-parent",
+          model: "model-parent",
+          baseUrl: `${origin}/custom/v1`,
+        },
+      ]);
+      expect(anySubscribed()).toBe(false);
+
+      emit("message_end", { message: { role: "assistant" } }, parentCtx);
+      expect(childFrames).toContainEqual({
+        state: "ended",
+        requestId: "req-fallback-child",
+      });
+      expect(parentFrames).toContainEqual({
+        state: "ended",
+        requestId: "req-fallback-parent",
+      });
+      emit("session_shutdown", {}, parentCtx);
+    }
+
+    // 5. Ambiguous identical-endpoint pending hooks without Undici decline
+    //    cross-attribution and preserve both entries (while distinct ctx objects
+    //    or distinct request objects disambiguate cleanly).
+    {
+      const { pi, emit } = makePi();
+      expect(registerOMLXRequestTracking(pi)).toBe(true);
+      const frames: Array<{
+        state: string;
+        requestId?: string;
+        model?: string;
+        baseUrl?: string;
+      }> = [];
+      const sharedCtx = {
+        model: {
+          provider: "localmodels-lib-omlx-qwen35",
+          id: "Qwen3.5-9B-MLX-4bit",
+          api: "openai-completions",
+          baseUrl: `${origin}/v1`,
+        },
+        ui: {
+          setStatus(key: string, text: string) {
+            if (key === OMLX_REQUEST_STATUS_KEY) {
+              frames.push(JSON.parse(text));
+            }
+          },
+        },
+      };
+      emit("before_provider_request", { payload: { stream: true } }, sharedCtx);
+      emit("before_provider_request", { payload: { stream: true } }, sharedCtx);
+
+      // Two indistinguishable pending entries for the same endpoint + ctx:
+      // decline attribution without dropping either pending entry.
+      emit(
+        "after_provider_response",
+        {
+          url: `${origin}/v1/chat/completions`,
+          headers: { "X-oMLX-Request-ID": "req-same-endpoint-ambig" },
+        },
+        sharedCtx,
+      );
+      expect(frames).toHaveLength(0);
+      expect(anySubscribed()).toBe(true);
+
+      // Both preserved pending entries still match real Undici fetches cleanly.
+      const [resp1, resp2] = await Promise.all([
+        fetch(`${origin}/v1/chat/completions`, { method: "POST", body: "{}" }),
+        fetch(`${origin}/v1/chat/completions`, { method: "POST", body: "{}" }),
+      ]);
+      await Promise.all([resp1.text(), resp2.text()]);
+      expect(frames.filter((f) => f.state === "started")).toHaveLength(2);
+      expect(frames.filter((f) => f.state === "ended")).toHaveLength(2);
+      expect(anySubscribed()).toBe(false);
+      emit("session_shutdown", {}, sharedCtx);
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+    if (prevCacheOff === undefined) {
+      delete process.env.LINGER_PI_OMLX_CACHE_OFF;
+    } else {
+      process.env.LINGER_PI_OMLX_CACHE_OFF = prevCacheOff;
+    }
+    if (prevCacheStoreOff === undefined) {
+      delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
+    } else {
+      process.env.LINGER_PI_OMLX_CACHE_STORE_OFF = prevCacheStoreOff;
+    }
+    server.close();
+  }
+});

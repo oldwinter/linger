@@ -6,12 +6,33 @@ delete process.env.LINGER_PI_OMLX_CACHE_OFF;
 const OMLX_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/;
 const OMLX_API_ENDPOINT_SUFFIX_RE =
   /\/+(?:chat\/+completions|completions|responses|messages|embeddings|models)$/iu;
+const OMLX_TRAILING_V1_SEGMENT_RE = /\/+v1$/iu;
 
 function normalizeOmlxBasePath(rawPathname) {
   return String(rawPathname ?? "")
     .replace(/\/+$/u, "")
     .replace(OMLX_API_ENDPOINT_SUFFIX_RE, "")
     .replace(/\/+$/u, "");
+}
+
+function canonicalizeOmlxUrlParts(origin, basePath) {
+  const rootUrl = origin + basePath;
+  if (OMLX_TRAILING_V1_SEGMENT_RE.test(basePath)) {
+    const mountPath = basePath.replace(OMLX_TRAILING_V1_SEGMENT_RE, "");
+    const publishedUrl = origin + mountPath + "/v1";
+    return {
+      origin,
+      rootUrl,
+      publishedUrl,
+      baseUrl: publishedUrl,
+    };
+  }
+  return {
+    origin,
+    rootUrl,
+    publishedUrl: "",
+    baseUrl: rootUrl,
+  };
 }
 
 function parseStrictLoopbackOrigin(rawUrl) {
@@ -88,32 +109,72 @@ function isLoopbackHttpBase(rawUrl) {
     if (!isLoopback || /^\/+p(?:\/|$)/u.test(parsed.pathname)) {
       return undefined;
     }
-    return {
-      origin: parsed.origin,
-      baseUrl: parsed.origin + normalizeOmlxBasePath(parsed.pathname),
-    };
+    return canonicalizeOmlxUrlParts(
+      parsed.origin,
+      normalizeOmlxBasePath(parsed.pathname),
+    );
   } catch {
     return undefined;
   }
 }
 
-function resolvePendingOmlxConfig(queue, reqTarget) {
-  if (!queue || queue.length === 0) return undefined;
-  let idx = queue.findIndex((entry) => entry.baseUrl === reqTarget.baseUrl);
-  if (idx < 0) {
-    idx = queue.findIndex(
+function findMatchingOmlxEntries(entries, reqTarget) {
+  if (!entries || entries.length === 0) {
+    return { matches: [], matchedPublished: false };
+  }
+  // Pass 1: match normalized published URLs (only final /v1 normalized) across
+  // all entries before falling back to raw-root matching.
+  if (reqTarget.publishedUrl) {
+    const barePublished = entries.filter(
       (entry) =>
-        reqTarget.baseUrl.length === entry.baseUrl.length + 3 &&
-        reqTarget.baseUrl.startsWith(entry.baseUrl) &&
-        reqTarget.baseUrl.slice(-3).toLowerCase() === "/v1",
+        entry.publishedUrl === "" &&
+        entry.rootUrl + "/v1" === reqTarget.publishedUrl,
     );
+    if (barePublished.length > 0) {
+      return { matches: barePublished, matchedPublished: true };
+    }
+    const exactPublished = entries.filter(
+      (entry) =>
+        entry.publishedUrl !== "" &&
+        entry.publishedUrl === reqTarget.publishedUrl,
+    );
+    if (exactPublished.length > 0) {
+      return { matches: exactPublished, matchedPublished: true };
+    }
+    const mountedV1BarePublished = entries.filter(
+      (entry) => entry.rootUrl + "/v1" === reqTarget.publishedUrl,
+    );
+    if (mountedV1BarePublished.length > 0) {
+      return { matches: mountedV1BarePublished, matchedPublished: true };
+    }
   }
-  if (idx < 0) {
-    idx = queue.findIndex((entry) => entry.baseUrl === entry.origin);
+  // Pass 2: raw-root fallback only when Pass 1 finds no published match.
+  const exactRoot = entries.filter(
+    (entry) => entry.rootUrl === reqTarget.rootUrl,
+  );
+  if (exactRoot.length > 0) {
+    return { matches: exactRoot, matchedPublished: false };
   }
-  if (idx < 0) return undefined;
-  const [cfg] = queue.splice(idx, 1);
-  return cfg;
+  const bareOrigin = entries.filter((entry) => entry.rootUrl === entry.origin);
+  return { matches: bareOrigin, matchedPublished: false };
+}
+
+function resolvePendingOmlxConfig(queue, reqTarget) {
+  const { matches, matchedPublished } = findMatchingOmlxEntries(
+    queue,
+    reqTarget,
+  );
+  if (matches.length === 0) return undefined;
+  const cfg = matches[0];
+  const idx = queue.indexOf(cfg);
+  if (idx >= 0) queue.splice(idx, 1);
+  return {
+    cfg,
+    baseUrl:
+      matchedPublished && cfg.rootUrl !== reqTarget.rootUrl
+        ? reqTarget.publishedUrl
+        : reqTarget.rootUrl,
+  };
 }
 
 function readHeaderValue(rawHeaders, targetLower) {
@@ -234,12 +295,13 @@ export default function registerOMLXCacheStoreOffExtension(pi) {
       const reqTarget = isLoopbackHttpBase(origin + path);
       if (!reqTarget || reqTarget.origin !== origin) return;
       const queue = pendingByOrigin.get(origin);
-      const cfg = resolvePendingOmlxConfig(queue, reqTarget);
-      if (!cfg) return;
+      const resolved = resolvePendingOmlxConfig(queue, reqTarget);
+      if (!resolved) return;
+      const { cfg, baseUrl } = resolved;
       if (queue.length === 0) pendingByOrigin.delete(origin);
       const state = {
         origin: cfg.origin,
-        baseUrl: reqTarget.baseUrl,
+        baseUrl,
         model: cfg.model,
         send: cfg.send,
         requestId: "",
@@ -294,18 +356,19 @@ export default function registerOMLXCacheStoreOffExtension(pi) {
     if (!hasStrictLoopbackTarget(event, ctx)) return;
     const baseTarget = isLoopbackHttpBase(baseRaw);
     if (!baseTarget || typeof ctx?.ui?.setStatus !== "function") return;
-    let resolvedBaseUrl = baseTarget.baseUrl;
-    if (resolvedBaseUrl === baseTarget.origin) {
+    let resolvedTarget = baseTarget;
+    if (resolvedTarget.rootUrl === resolvedTarget.origin) {
       const eventTarget = isLoopbackHttpBase(
         event?.baseUrl ?? event?.baseURL ?? event?.url,
       );
       if (eventTarget && eventTarget.origin === baseTarget.origin) {
-        resolvedBaseUrl = eventTarget.baseUrl;
+        resolvedTarget = eventTarget;
       }
     }
     const cfg = {
-      origin: baseTarget.origin,
-      baseUrl: resolvedBaseUrl,
+      origin: resolvedTarget.origin,
+      rootUrl: resolvedTarget.rootUrl,
+      publishedUrl: resolvedTarget.publishedUrl,
       model: typeof ctx?.model?.id === "string" ? ctx.model.id.trim() : "",
       send: ctx.ui.setStatus.bind(ctx.ui),
     };
