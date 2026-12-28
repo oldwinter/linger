@@ -5,6 +5,22 @@ import (
 	"strings"
 )
 
+type opaqueScanState uint8
+
+const (
+	scanStateNormal opaqueScanState = iota
+	scanStateTools
+	scanStateToolItem
+	scanStateToolFunction
+	scanStateFunctions
+	scanStateFunctionItem
+	scanStateResponseFormat
+	scanStateTextConfig
+	scanStateOutputConfig
+	scanStateSchemaWrapper
+	scanStateJSONSchema
+)
+
 // findOpaqueMultimodalFieldDeep traverses the entire JSON request document
 // recursively in Strict mode so opaque multimodal blocks, non-canonical media
 // types, Gemini inlineData/thoughtSignature fields, malformed file_id/url
@@ -14,22 +30,23 @@ func findOpaqueMultimodalFieldDeep(doc map[string]any, trusted opaqueTokenChecke
 	if doc == nil {
 		return "", false
 	}
-	return scanOpaqueTreeValue(doc, trusted, 0, false)
+	return scanOpaqueTreeValue(doc, trusted, 0, scanStateNormal)
 }
 
-func scanOpaqueTreeValue(v any, trusted opaqueTokenChecker, depth int, inSchemaBranch bool) (string, bool) {
+func scanOpaqueTreeValue(v any, trusted opaqueTokenChecker, depth int, state opaqueScanState) (string, bool) {
 	if depth > maxStrictJSONDepth {
 		return "nesting_depth_exceeded", true
 	}
 	switch typed := v.(type) {
 	case []any:
+		elemState := nextOpaqueArrayElementState(state)
 		for _, item := range typed {
-			if field, opaque := scanOpaqueTreeValue(item, trusted, depth+1, inSchemaBranch); opaque {
+			if field, opaque := scanOpaqueTreeValue(item, trusted, depth+1, elemState); opaque {
 				return field, true
 			}
 		}
 	case map[string]any:
-		if field, opaque := checkObjectOpaqueMultimodalDeep(typed, trusted, depth, inSchemaBranch); opaque {
+		if field, opaque := checkObjectOpaqueMultimodalDeep(typed, trusted, depth); opaque {
 			return field, true
 		}
 		keys := make([]string, 0, len(typed))
@@ -39,8 +56,7 @@ func scanOpaqueTreeValue(v any, trusted opaqueTokenChecker, depth int, inSchemaB
 		slices.Sort(keys)
 		for _, k := range keys {
 			sub := typed[k]
-			nextSchemaBranch := inSchemaBranch || (depth == 0 && isTopLevelSchemaContainerKey(k))
-			if nextSchemaBranch && isJSONSchemaDictKey(k) {
+			if state == scanStateJSONSchema && isJSONSchemaDictKey(k) {
 				if dictMap, isMap := sub.(map[string]any); isMap {
 					if field, opaque := scanJSONSchemaPropertyDict(dictMap, trusted, depth+1); opaque {
 						return field, true
@@ -48,7 +64,8 @@ func scanOpaqueTreeValue(v any, trusted opaqueTokenChecker, depth int, inSchemaB
 					continue
 				}
 			}
-			if field, opaque := scanOpaqueTreeValue(sub, trusted, depth+1, nextSchemaBranch); opaque {
+			nextState := nextOpaqueMapChildState(depth, state, k)
+			if field, opaque := scanOpaqueTreeValue(sub, trusted, depth+1, nextState); opaque {
 				return field, true
 			}
 		}
@@ -56,29 +73,95 @@ func scanOpaqueTreeValue(v any, trusted opaqueTokenChecker, depth int, inSchemaB
 	return "", false
 }
 
-func isTopLevelSchemaContainerKey(key string) bool {
-	switch key {
-	case "tools", "functions", "response_format", "text", "output_config":
-		return true
+func nextOpaqueArrayElementState(state opaqueScanState) opaqueScanState {
+	switch state {
+	case scanStateTools:
+		return scanStateToolItem
+	case scanStateFunctions:
+		return scanStateFunctionItem
+	case scanStateJSONSchema:
+		return scanStateJSONSchema
 	default:
-		return false
+		return scanStateNormal
 	}
+}
+
+func nextOpaqueMapChildState(depth int, state opaqueScanState, key string) opaqueScanState {
+	if depth == 0 {
+		switch key {
+		case "tools":
+			return scanStateTools
+		case "functions":
+			return scanStateFunctions
+		case "response_format":
+			return scanStateResponseFormat
+		case "text":
+			return scanStateTextConfig
+		case "output_config":
+			return scanStateOutputConfig
+		default:
+			return scanStateNormal
+		}
+	}
+	switch state {
+	case scanStateToolItem:
+		switch key {
+		case "function":
+			return scanStateToolFunction
+		case "parameters", "input_schema":
+			return scanStateJSONSchema
+		}
+	case scanStateToolFunction, scanStateFunctionItem:
+		if key == "parameters" {
+			return scanStateJSONSchema
+		}
+	case scanStateResponseFormat:
+		switch key {
+		case "json_schema":
+			return scanStateSchemaWrapper
+		case "schema":
+			return scanStateJSONSchema
+		}
+	case scanStateTextConfig, scanStateOutputConfig:
+		if key == "format" {
+			return scanStateSchemaWrapper
+		}
+	case scanStateSchemaWrapper:
+		if key == "schema" {
+			return scanStateJSONSchema
+		}
+	case scanStateJSONSchema:
+		if isJSONSchemaRecursiveChildKey(key) {
+			return scanStateJSONSchema
+		}
+	}
+	return scanStateNormal
 }
 
 func isJSONSchemaDictKey(key string) bool {
 	switch key {
-	case "properties", "$defs", "definitions", "patternProperties":
+	case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
 		return true
 	default:
 		return false
 	}
 }
 
-// scanJSONSchemaPropertyDict inspects a JSON Schema properties/$defs map
-// without misinterpreting benign parameter names (such as a tool parameter
-// named "image_url", "file_id", "mime_type", or "signature") as multimodal
-// containers, while still failing closed if any entry is not a schema object
-// or contains a nested opaque multimodal/token payload.
+func isJSONSchemaRecursiveChildKey(key string) bool {
+	switch key {
+	case "items", "prefixItems", "additionalProperties", "additionalItems",
+		"contains", "not", "if", "then", "else", "anyOf", "oneOf", "allOf":
+		return true
+	default:
+		return false
+	}
+}
+
+// scanJSONSchemaPropertyDict inspects a genuine JSON Schema properties/$defs
+// map without misinterpreting benign parameter names (such as a tool parameter
+// named "image_url", "file_id", "mime_type", "signature", or "source") as
+// multimodal containers, while still failing closed if any entry is not a
+// schema object or contains a nested opaque multimodal/token payload.
 func scanJSONSchemaPropertyDict(dict map[string]any, trusted opaqueTokenChecker, depth int) (string, bool) {
 	if depth > maxStrictJSONDepth {
 		return "nesting_depth_exceeded", true
@@ -91,11 +174,11 @@ func scanJSONSchemaPropertyDict(dict map[string]any, trusted opaqueTokenChecker,
 	for _, k := range keys {
 		val := dict[k]
 		if !isLikelyJSONSchemaNode(val) {
-			if field, opaque := checkObjectOpaqueMultimodalDeep(map[string]any{k: val}, trusted, depth, false); opaque {
+			if field, opaque := checkObjectOpaqueMultimodalDeep(map[string]any{k: val}, trusted, depth); opaque {
 				return field, true
 			}
 		}
-		if field, opaque := scanOpaqueTreeValue(val, trusted, depth+1, true); opaque {
+		if field, opaque := scanOpaqueTreeValue(val, trusted, depth+1, scanStateJSONSchema); opaque {
 			return field, true
 		}
 	}
@@ -106,6 +189,11 @@ func isLikelyJSONSchemaNode(v any) bool {
 	obj, ok := v.(map[string]any)
 	if !ok {
 		return false
+	}
+	for k := range obj {
+		if hasForbiddenSchemaPayloadKey(k) {
+			return false
+		}
 	}
 	if t, hasType := obj["type"]; hasType {
 		switch typed := t.(type) {
@@ -126,12 +214,45 @@ func isLikelyJSONSchemaNode(v any) bool {
 			return false
 		}
 	}
-	for _, kw := range []string{"$ref", "anyOf", "oneOf", "allOf", "enum", "const", "not", "properties"} {
-		if _, exists := obj[kw]; exists {
+	if len(obj) == 0 {
+		return true
+	}
+	for k := range obj {
+		if isJSONSchemaKeyword(k) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasForbiddenSchemaPayloadKey(key string) bool {
+	if isMediaTypeFieldKey(key) || isThoughtSignatureFieldKey(key) {
+		return true
+	}
+	switch key {
+	case "url", "file_url", "fileUrl", "file_uri", "fileUri", "file_id", "fileId",
+		"file_data", "fileData", "inlineData", "inline_data", "image_url", "source",
+		"file", "data", "b64_json", "input_audio", "signature", "encrypted_content",
+		"encrypted_index":
+		return true
+	default:
+		return false
+	}
+}
+
+func isJSONSchemaKeyword(key string) bool {
+	switch key {
+	case "$ref", "$schema", "$id", "$defs", "definitions", "anyOf", "oneOf", "allOf",
+		"not", "if", "then", "else", "properties", "patternProperties", "additionalProperties",
+		"additionalItems", "dependentSchemas", "items", "prefixItems", "contains",
+		"enum", "const", "required", "description", "title", "default", "examples",
+		"format", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+		"minLength", "maxLength", "minItems", "maxItems", "uniqueItems", "nullable",
+		"readOnly", "writeOnly", "deprecated":
+		return true
+	default:
+		return false
+	}
 }
 
 func isJSONSchemaPrimitiveType(t string) bool {
@@ -143,11 +264,20 @@ func isJSONSchemaPrimitiveType(t string) bool {
 	}
 }
 
+func isMultimodalBlockType(lowerType string) bool {
+	switch lowerType {
+	case "document", "image", "input_image", "image_url", "file", "input_file",
+		"audio", "input_audio", "video", "input_video":
+		return true
+	default:
+		return false
+	}
+}
+
 func checkObjectOpaqueMultimodalDeep(
 	m map[string]any,
 	trusted opaqueTokenChecker,
 	depth int,
-	inSchemaBranch bool,
 ) (string, bool) {
 	lowerType := normalizeSourceType(stringField(m, "type"))
 
@@ -162,8 +292,8 @@ func checkObjectOpaqueMultimodalDeep(
 			return field, true
 		}
 	}
-	if srcVal, hasSrc := m["source"]; hasSrc {
-		if field, opaque := checkOpaqueSourceDeep(srcVal, trusted, depth+1, inSchemaBranch); opaque {
+	if srcVal, hasSrc := m["source"]; hasSrc && srcVal != nil {
+		if field, opaque := checkSourceFieldDeep(srcVal, lowerType, trusted, depth+1); opaque {
 			return field, true
 		}
 	}
@@ -213,6 +343,26 @@ func checkObjectOpaqueMultimodalDeep(
 		if field, opaque := checkOpaqueAudioObject(audioVal); opaque {
 			return field, true
 		}
+	}
+	return "", false
+}
+
+// checkSourceFieldDeep distinguishes plain non-media string metadata fields
+// (such as metadata.source="web", which are still scanned for secrets/PII as
+// text slots) from structured multimodal source objects and malformed source
+// fields on media blocks.
+func checkSourceFieldDeep(v any, parentBlockType string, trusted opaqueTokenChecker, depth int) (string, bool) {
+	if _, isMap := v.(map[string]any); isMap {
+		return checkOpaqueSourceDeep(v, trusted, depth)
+	}
+	if isMultimodalBlockType(parentBlockType) {
+		return "document.source", true
+	}
+	if s, isStr := v.(string); isStr {
+		if isDataURI(s) && isOpaqueFileDataValue(s) {
+			return "document.source", true
+		}
+		return "", false
 	}
 	return "", false
 }
@@ -390,7 +540,7 @@ func checkRequiredAuditableMediaTypes(obj map[string]any, prefix string) (string
 	return "", false
 }
 
-func checkOpaqueSourceDeep(v any, trusted opaqueTokenChecker, depth int, inSchemaBranch bool) (string, bool) {
+func checkOpaqueSourceDeep(v any, trusted opaqueTokenChecker, depth int) (string, bool) {
 	src, ok := v.(map[string]any)
 	if !ok {
 		return "document.source", true
@@ -404,7 +554,7 @@ func checkOpaqueSourceDeep(v any, trusted opaqueTokenChecker, depth int, inSchem
 		}
 	}
 	if contentVal, hasContent := src["content"]; hasContent {
-		if field, opaque := scanOpaqueTreeValue(contentVal, trusted, depth+1, inSchemaBranch); opaque {
+		if field, opaque := scanOpaqueTreeValue(contentVal, trusted, depth+1, scanStateNormal); opaque {
 			return field, true
 		}
 	}

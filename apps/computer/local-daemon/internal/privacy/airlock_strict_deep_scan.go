@@ -629,18 +629,29 @@ func sanitizeDataURIParameters(raw string) (string, bool) {
 	}
 	trimmed := strings.TrimSpace(raw)
 	header, payload, found := strings.Cut(trimmed[5:], ",")
-	if !found || !strings.ContainsRune(header, ';') {
+	if !found || len(header) == 0 || !strings.ContainsRune(header, ';') {
+		return raw, false
+	}
+	// Reject prose such as "Data: apples; pears, plums" where whitespace follows
+	// "data:" instead of an RFC 2397 mediatype or parameter delimiter.
+	if header[0] == ' ' || header[0] == '\t' || header[0] == '\r' || header[0] == '\n' {
 		return raw, false
 	}
 	parts := strings.Split(header, ";")
 	base := strings.TrimSpace(parts[0])
+	hasBase64 := strings.EqualFold(base, "base64")
+	if base != "" && !hasBase64 && !isValidRFC2397BaseMediaType(base) {
+		return raw, false
+	}
 	kept := make([]string, 0, len(parts))
 	kept = append(kept, base)
-	hasBase64 := strings.EqualFold(base, "base64")
 	dropped := false
 
 	for _, part := range parts[1:] {
 		tok := strings.TrimSpace(part)
+		if tok == "" {
+			return raw, false
+		}
 		if strings.EqualFold(tok, "base64") {
 			if !hasBase64 {
 				hasBase64 = true
@@ -651,8 +662,12 @@ func sanitizeDataURIParameters(raw string) (string, bool) {
 			continue
 		}
 		k, v, hasEq := strings.Cut(tok, "=")
+		attr := strings.TrimSpace(k)
+		if !hasEq || !isValidRFC2045Token(attr) || !isValidDataURIParamValue(v) {
+			return raw, false
+		}
 		valNorm := unquoteMIMEParamValue(v)
-		if hasEq && strings.EqualFold(strings.TrimSpace(k), "charset") && isAllowedTextCharset(valNorm) {
+		if strings.EqualFold(attr, "charset") && isAllowedTextCharset(valNorm) {
 			kept = append(kept, "charset="+valNorm)
 			continue
 		}
@@ -662,6 +677,66 @@ func sanitizeDataURIParameters(raw string) (string, bool) {
 		return raw, false
 	}
 	return "data:" + strings.Join(kept, ";") + "," + payload, true
+}
+
+func isValidRFC2397BaseMediaType(base string) bool {
+	major, minor, ok := strings.Cut(base, "/")
+	if !ok || strings.ContainsRune(minor, '/') {
+		return false
+	}
+	return isValidRFC2045Token(major) && isValidRFC2045Token(minor)
+}
+
+func isValidRFC2045Token(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '&', '^', '_', '.', '+', '-':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isValidDataURIParamValue(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		for i := 1; i < len(trimmed)-1; i++ {
+			c := trimmed[i]
+			if c == 0 || c == '\r' || c == '\n' {
+				return false
+			}
+			if c == '\\' {
+				if i+1 >= len(trimmed)-1 {
+					return false
+				}
+				i++
+				continue
+			}
+			if c == '"' {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c <= 0x20 || c >= 0x7f || c == ';' || c == ',' || c == '"' || c == '<' || c == '>' {
+			return false
+		}
+	}
+	return true
 }
 
 // captureOpenAIChatThoughtSignatures captures upstream-issued Gemini
@@ -713,8 +788,59 @@ func captureThoughtSignaturesInObject(vault *Vault, sessionID string, v any, dep
 	}
 }
 
+var (
+	thoughtSignatureSnakeBytes = []byte("thought_signature")
+	thoughtSignatureCamelBytes = []byte("thoughtSignature")
+	utf8BOMBytes               = []byte("\xef\xbb\xbf")
+	sseDataBytes               = []byte("data")
+	sseDataColonBytes          = []byte("data:")
+	sseDoneBytes               = []byte("[DONE]")
+)
+
+// scratchByteBuffer provides reusable byte storage backed by an inline 512-byte
+// scratch array so typical SSE lines and events incur zero heap allocations.
+type scratchByteBuffer struct {
+	buf     []byte
+	scratch [512]byte
+}
+
+func (b *scratchByteBuffer) Len() int { return len(b.buf) }
+
+func (b *scratchByteBuffer) Bytes() []byte { return b.buf }
+
+func (b *scratchByteBuffer) Reset() {
+	if b.buf == nil || cap(b.buf) > 4096 {
+		b.buf = b.scratch[:0]
+		return
+	}
+	b.buf = b.buf[:0]
+}
+
+func (b *scratchByteBuffer) appendBytes(p []byte) {
+	if b.buf == nil {
+		b.buf = b.scratch[:0]
+	}
+	b.buf = append(b.buf, p...)
+}
+
+func (b *scratchByteBuffer) appendByte(c byte) {
+	if b.buf == nil {
+		b.buf = b.scratch[:0]
+	}
+	b.buf = append(b.buf, c)
+}
+
+func indexCRLF(p []byte, start int) int {
+	for i := start; i < len(p); i++ {
+		if p[i] == '\n' || p[i] == '\r' {
+			return i
+		}
+	}
+	return -1
+}
+
 func rawJSONHasThoughtSignature(body []byte) bool {
-	return bytes.Contains(body, []byte("thought_signature")) || bytes.Contains(body, []byte("thoughtSignature"))
+	return bytes.Contains(body, thoughtSignatureSnakeBytes) || bytes.Contains(body, thoughtSignatureCamelBytes)
 }
 
 func captureOpenAIChatThoughtSignaturesFromRawJSON(vault *Vault, sessionID string, body []byte) {

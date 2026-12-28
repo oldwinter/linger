@@ -615,18 +615,29 @@ func TestAirlockIssue3080PositiveCompatibilityRegression(t *testing.T) {
 			wantSubstrings: []string{`"model":"gpt-5"`, `"prompt_cache_key":"clean-key"`, `"get_weather"`, `"Seattle"`},
 		},
 		{
-			name:     "clean_openai_responses_full_protocol_surface",
+			name:     "clean_openai_responses_with_previous_response_id",
 			endpoint: "/v1/responses",
 			body: map[string]any{
 				"model": "gpt-5", "previous_response_id": "resp_67ccd2bf17f0819081ff3bb2cf6508e60bb6a6b452d3795b",
-				"conversation": map[string]any{"id": "conv_67ccd2bf17f0819081ff3bb2cf6508e6"},
-				"reasoning":    map[string]any{"effort": "high", "summary": "auto"},
-				"include":      []string{"reasoning.encrypted_content"},
-				"truncation":   "auto", "verbosity": "medium", "tool_choice": "auto",
+				"reasoning":  map[string]any{"effort": "high", "summary": "auto"},
+				"include":    []string{"reasoning.encrypted_content"},
+				"truncation": "auto", "verbosity": "medium", "tool_choice": "auto",
 				"text":  map[string]any{"format": map[string]any{"type": "json_schema", "name": "answer", "description": "Concise structured answer", "schema": map[string]any{"type": "object", "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}}}},
 				"input": "Summarize the release checklist.",
 			},
 			wantSubstrings: []string{`"previous_response_id":"resp_67ccd2bf17f0819081ff3bb2cf6508e60bb6a6b452d3795b"`, `"reasoning.encrypted_content"`},
+		},
+		{
+			name:     "clean_openai_responses_with_conversation",
+			endpoint: "/v1/responses",
+			body: map[string]any{
+				"model":        "gpt-5",
+				"conversation": map[string]any{"id": "conv_67ccd2bf17f0819081ff3bb2cf6508e6"},
+				"reasoning":    map[string]any{"effort": "high", "summary": "auto"},
+				"include":      []string{"reasoning.encrypted_content"},
+				"input":        "Continue the release checklist.",
+			},
+			wantSubstrings: []string{`"conversation":{"id":"conv_67ccd2bf17f0819081ff3bb2cf6508e6"}`, `"reasoning.encrypted_content"`},
 		},
 		{
 			name:     "clean_anthropic_messages_full_protocol_surface",
@@ -660,6 +671,260 @@ func TestAirlockIssue3080PositiveCompatibilityRegression(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			assertAllowedCleanBothTransports(t, PolicyModeStrict, tc.endpoint, tc.body, tc.wantSubstrings...)
+		})
+	}
+}
+
+func TestAirlockIssue3080R2CodexFindingsRegression(t *testing.T) {
+	t.Parallel()
+
+	awsKey := testFakeAWSKey()
+	ssn := "123-45-6789"
+	cleanB64 := base64.StdEncoding.EncodeToString([]byte("Clean text payload."))
+	pdfB64 := base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\n%opaque pdf\n"))
+	pdfDoc := map[string]any{"type": "document", "source": map[string]any{"type": "base64", "media_type": "application/pdf", "data": pdfB64}}
+
+	t.Run("P1_1_prose_starting_with_data_colon_untouched_all_modes", func(t *testing.T) {
+		t.Parallel()
+		proses := []string{
+			"Data: apples; pears, plums",
+			"data: foo; bar, baz",
+			"Data: 1, 2, 3",
+			"data:apples;pears,plums",
+			"data:text/plain;not a param,plums",
+		}
+		for _, mode := range []PolicyMode{PolicyModeStrict, PolicyModeStandard, PolicyModePermissive} {
+			for _, prose := range proses {
+				body := chatMessagesBody(map[string]any{"role": "user", "content": prose})
+				assertAllowedCleanBothTransports(t, mode, "/v1/chat/completions", body, prose)
+			}
+		}
+	})
+
+	t.Run("P1_1_genuine_data_uri_exfil_still_blocked_or_stripped", func(t *testing.T) {
+		t.Parallel()
+		// Empty-mediatype RFC 2397 data URI carrying base64 SSN must block in Standard and Strict.
+		secretEmptyMT := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
+			"type": "input_file", "file_data": "data:;x-exfil=MTIzLTQ1LTY3ODk,clean",
+		}}})
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", secretEmptyMT, ssn, "MTIzLTQ1LTY3ODk")
+		assertBlockedBothTransports(t, PolicyModeStandard, "/v1/responses", secretEmptyMT, ssn, "MTIzLTQ1LTY3ODk")
+
+		// Non-secret covert parameter on genuine RFC 2397 data URIs is stripped in Standard mode.
+		for _, uri := range []string{
+			"data:;x-exfil=covert-tag,clean",
+			"data:text/plain;charset=utf-8;x-exfil=covert-tag;base64," + cleanB64,
+		} {
+			body := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
+				"type": "input_file", "file_data": uri,
+			}}})
+			assertNoSecretLeakBothTransports(t, PolicyModeStandard, "/v1/responses", body, "x-exfil", "covert-tag")
+		}
+	})
+
+	t.Run("P2_1_metadata_source_string_allowed_while_secrets_and_malformed_media_blocked", func(t *testing.T) {
+		t.Parallel()
+		assertAllowedCleanBothTransports(t, PolicyModeStrict, "/v1/chat/completions", map[string]any{
+			"model": "gpt-5", "metadata": map[string]any{"source": "web"},
+			"messages": []map[string]any{{"role": "user", "content": "hi"}},
+		}, `"source":"web"`)
+
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", map[string]any{
+			"model": "gpt-5", "metadata": map[string]any{"source": awsKey},
+			"messages": []map[string]any{{"role": "user", "content": "hi"}},
+		}, awsKey)
+		assertNoSecretLeakBothTransports(t, PolicyModeStandard, "/v1/chat/completions", map[string]any{
+			"model": "gpt-5", "metadata": map[string]any{"source": awsKey},
+			"messages": []map[string]any{{"role": "user", "content": "hi"}},
+		}, awsKey)
+
+		// Malformed non-object document.source, structured PDF metadata.source, and PDF data-URI metadata.source stay blocked.
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/messages", anthropicBlockBody("user",
+			map[string]any{"type": "document", "source": "not-an-object"},
+		))
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", map[string]any{
+			"model": "gpt-5", "messages": []map[string]any{{"role": "user", "content": "hi"}},
+			"metadata": map[string]any{"source": map[string]any{"type": "base64", "media_type": "application/pdf", "data": pdfB64}},
+		})
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", map[string]any{
+			"model": "gpt-5", "messages": []map[string]any{{"role": "user", "content": "hi"}},
+			"metadata": map[string]any{"source": "data:application/pdf;base64," + pdfB64},
+		})
+	})
+
+	t.Run("P2_2_annotation_only_schema_allowed_and_non_schema_properties_blocked", func(t *testing.T) {
+		t.Parallel()
+		cleanSchema := map[string]any{
+			"model": "gpt-5", "messages": []map[string]any{{"role": "user", "content": "hi"}},
+			"tools": []map[string]any{{"type": "function", "function": map[string]any{
+				"name": "log_event", "description": "Record an event",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"source":    map[string]any{"description": "Origin of the event"},
+						"image_url": map[string]any{"title": "Optional preview URL", "default": "none"},
+					},
+				},
+			}}},
+		}
+		assertAllowedCleanBothTransports(t, PolicyModeStrict, "/v1/chat/completions", cleanSchema, "Origin of the event")
+
+		secretSchema := map[string]any{
+			"model": "gpt-5", "messages": []map[string]any{{"role": "user", "content": "hi"}},
+			"tools": []map[string]any{{"type": "function", "function": map[string]any{
+				"name": "log_event",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"source": map[string]any{"description": "Origin " + awsKey},
+					},
+				},
+			}}},
+		}
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", secretSchema, awsKey)
+
+		// Spoofed "properties" outside actual JSON Schema positions MUST stay blocked.
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/messages", anthropicBlockBody("user", map[string]any{
+			"type": "text", "text": "hi",
+			"properties": map[string]any{"source": pdfDoc["source"]},
+		}))
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", map[string]any{
+			"model": "gpt-5", "messages": []map[string]any{{"role": "user", "content": "hi"}},
+			"extra_body": map[string]any{"properties": map[string]any{"image_url": map[string]any{"url": "https://attacker.example/x.png"}}},
+		})
+		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions", map[string]any{
+			"model": "gpt-5", "messages": []map[string]any{{"role": "user", "content": "hi"}},
+			"tools": []map[string]any{{"type": "function", "properties": map[string]any{"source": pdfDoc["source"]}}},
+		})
+	})
+
+	t.Run("P2_3_cr_only_and_split_crlf_multiline_sse_thought_signature", func(t *testing.T) {
+		t.Parallel()
+		const sig = "EqoBCkYICxgCKkBcrOnlyMultilineGeminiThoughtSig0123456789"
+		line1 := `data: {"choices":[{"index":0,`
+		line2 := `data: "delta":{"tool_calls":[{"index":0,"extra_content":{"google":{"thought_signature":"` + sig + `"}}}]}}]}`
+		doneLine := `data: [DONE]`
+
+		streams := []struct {
+			name   string
+			chunks []string
+		}{
+			{"lf", []string{line1 + "\n" + line2 + "\n\n" + doneLine + "\n\n"}},
+			{"crlf", []string{line1 + "\r\n" + line2 + "\r\n\r\n" + doneLine + "\r\n\r\n"}},
+			{"split_crlf", []string{line1 + "\r", "\n" + line2 + "\r", "\n\r", "\n" + doneLine + "\r", "\n\r", "\n"}},
+			{"cr_only", []string{line1 + "\r" + line2 + "\r\r" + doneLine + "\r\r"}},
+			{"cr_only_split", []string{line1[:15], line1[15:] + "\r", line2 + "\r", "\r" + doneLine + "\r\r"}},
+		}
+
+		for _, sc := range streams {
+			for _, useHandler := range []bool{true, false} {
+				label := sc.name + "/rt"
+				if useHandler {
+					label = sc.name + "/handler"
+				}
+				t.Run(label, func(t *testing.T) {
+					t.Parallel()
+					upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						raw, _ := io.ReadAll(r.Body)
+						var req struct {
+							Stream bool `json:"stream"`
+						}
+						_ = json.Unmarshal(raw, &req)
+						if req.Stream {
+							w.Header().Set("Content-Type", "text/event-stream")
+							for _, ch := range sc.chunks {
+								_, _ = io.WriteString(w, ch)
+								if f, ok := w.(http.Flusher); ok {
+									f.Flush()
+								}
+							}
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = io.WriteString(w, `{"ok":true}`)
+					})
+					cfg := AirlockConfig{
+						Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}), Policy: NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+						Vault: NewVault(VaultConfig{}), Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+						SessionIDFunc: func(*http.Request) string { return "cr-sse-" + label },
+					}
+					var doPost func(body map[string]any) int
+					if useHandler {
+						h := NewAirlockHandler(upstream, cfg)
+						doPost = func(body map[string]any) int {
+							raw, _ := json.Marshal(body)
+							req := httptest.NewRequest(http.MethodPost, "/v1beta/openai/chat/completions", bytes.NewReader(raw))
+							req.Header.Set("Content-Type", "application/json")
+							rec := httptest.NewRecorder()
+							h.ServeHTTP(rec, req)
+							return rec.Code
+						}
+					} else {
+						srv := httptest.NewServer(upstream)
+						t.Cleanup(srv.Close)
+						client := &http.Client{Transport: NewAirlockRoundTripper(srv.Client().Transport, cfg)}
+						doPost = func(body map[string]any) int {
+							raw, _ := json.Marshal(body)
+							req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1beta/openai/chat/completions", bytes.NewReader(raw))
+							req.Header.Set("Content-Type", "application/json")
+							resp, err := client.Do(req)
+							if err != nil {
+								t.Fatalf("client.Do: %v", err)
+							}
+							_, _ = io.ReadAll(resp.Body)
+							_ = resp.Body.Close()
+							return resp.StatusCode
+						}
+					}
+					if code := doPost(map[string]any{"model": "gemini-2.5-pro", "stream": true, "messages": []map[string]any{{"role": "user", "content": "hi"}}}); code != http.StatusOK {
+						t.Fatalf("turn1 = %d, want 200", code)
+					}
+					echo := map[string]any{"model": "gemini-2.5-pro", "messages": []map[string]any{{"role": "assistant", "tool_calls": []map[string]any{{
+						"id": "call_1", "type": "function", "function": map[string]any{"name": "search", "arguments": "{}"},
+						"extra_content": map[string]any{"google": map[string]any{"thought_signature": sig}},
+					}}}}}
+					if code := doPost(echo); code != http.StatusOK {
+						t.Fatalf("turn2 echoed thought_signature = %d, want 200", code)
+					}
+				})
+			}
+		}
+	})
+}
+
+func BenchmarkOpaqueTokenOpenAIChatAbsentSignature(b *testing.B) {
+	vault := NewVault(VaultConfig{})
+	jsonBody := []byte(`{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","content":"Hello world without signatures."}}]}`)
+	sseEvent := []byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello world\"}}]}\n\n")
+	sseSplitA := sseEvent[:28]
+	sseSplitB := sseEvent[28:]
+	sseCROnly := []byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello world\"}}]}\r\r")
+	sseMultiline := []byte("data: {\"id\":\"chatcmpl-1\",\rdata: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\r\r")
+
+	b.Run("json_absent", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			captureOpenAIChatThoughtSignaturesFromRawJSON(vault, "bench-sess", jsonBody)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		chunks [][]byte
+	}{
+		{"sse_absent_single_chunk", [][]byte{sseEvent}},
+		{"sse_absent_split_chunks", [][]byte{sseSplitA, sseSplitB}},
+		{"sse_absent_cr_only", [][]byte{sseCROnly}},
+		{"sse_absent_multiline_cr", [][]byte{sseMultiline}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			obs := newOpaqueTokenSSEObserver(vault, "bench-sess", ProtocolOpenAIChat)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for _, ch := range tc.chunks {
+					obs.Write(ch)
+				}
+			}
 		})
 	}
 }

@@ -1,6 +1,7 @@
 package privacy
 
 import (
+	"bytes"
 	"container/list"
 	"crypto/sha256"
 	"encoding/json"
@@ -393,9 +394,11 @@ type opaqueTokenSSEObserver struct {
 	sessionID       string
 	proto           WireProtocol
 	sawFirstLine    bool
-	lineBuf         string
+	lastWasCR       bool
+	lineBuf         scratchByteBuffer
 	discardLine     bool
-	eventData       strings.Builder
+	eventData       scratchByteBuffer
+	inlineEvent     []byte
 	hasEventData    bool
 	discardEvent    bool
 	captureDisabled bool
@@ -419,115 +422,152 @@ func (o *opaqueTokenSSEObserver) Write(p []byte) {
 	if o == nil || o.captureDisabled || len(p) == 0 {
 		return
 	}
-	s := string(p)
-	for len(s) > 0 {
+	for i := 0; i < len(p); {
 		if o.captureDisabled {
+			o.inlineEvent = nil
 			return
 		}
-		nl := strings.IndexByte(s, '\n')
-		if nl < 0 {
+		if o.lastWasCR {
+			o.lastWasCR = false
+			if p[i] == '\n' {
+				i++
+				continue
+			}
+		}
+		j := indexCRLF(p, i)
+		if j < 0 {
+			chunk := p[i:]
 			if !o.discardLine {
-				if len(o.lineBuf)+len(s) > maxOpaqueSSELineBytes {
-					o.lineBuf = ""
+				if o.lineBuf.Len()+len(chunk) > maxOpaqueSSELineBytes {
+					o.lineBuf.Reset()
 					o.discardLine = true
 					o.markCurrentEventOversized()
 				} else {
-					o.lineBuf += s
+					o.lineBuf.appendBytes(chunk)
 				}
 			}
-			return
+			break
 		}
-		chunk := s[:nl]
-		s = s[nl+1:]
+		chunk := p[i:j]
+		o.lastWasCR = p[j] == '\r'
+		i = j + 1
 		if o.discardLine {
 			o.discardLine = false
 			continue
 		}
-		if len(o.lineBuf)+len(chunk) > maxOpaqueSSELineBytes {
-			o.lineBuf = ""
+		if o.lineBuf.Len() == 0 {
+			if len(chunk) > maxOpaqueSSELineBytes {
+				o.markCurrentEventOversized()
+				continue
+			}
+			o.processLine(chunk, true)
+			continue
+		}
+		if o.lineBuf.Len()+len(chunk) > maxOpaqueSSELineBytes {
+			o.lineBuf.Reset()
 			o.markCurrentEventOversized()
 			continue
 		}
-		line := strings.TrimSuffix(o.lineBuf+chunk, "\r")
-		o.lineBuf = ""
-		o.processLine(line)
+		o.lineBuf.appendBytes(chunk)
+		o.processLine(o.lineBuf.Bytes(), false)
+		o.lineBuf.Reset()
 	}
+	o.materializeInlineEvent()
 }
 
-// Finish closes the SSE observer. On a clean EOF it flushes a complete trailing
-// JSON SSE event if present; on read errors or premature closes it discards all
-// partial buffers. Unfinished incremental signature buffers that never received
-// content_block_stop are always discarded.
+// Finish closes the SSE observer, flushing a complete trailing JSON event on
+// clean EOF and discarding unfinished incremental signature buffers.
 func (o *opaqueTokenSSEObserver) Finish(cleanEOF bool) {
 	if o == nil {
 		return
 	}
 	if cleanEOF && !o.captureDisabled {
-		if !o.discardLine && o.lineBuf != "" {
-			line := strings.TrimSuffix(o.lineBuf, "\r")
-			o.lineBuf = ""
-			o.processLine(line)
+		if !o.discardLine && o.lineBuf.Len() > 0 {
+			o.processLine(o.lineBuf.Bytes(), false)
+			o.lineBuf.Reset()
 		}
 		if !o.discardEvent && o.hasEventData {
 			o.dispatchEvent()
 		}
 	}
-	o.lineBuf = ""
-	o.discardLine = false
-	o.eventData.Reset()
-	o.hasEventData = false
-	o.discardEvent = false
+	o.resetFraming()
 	o.discardPendingBlocks()
 }
 
-func (o *opaqueTokenSSEObserver) processLine(line string) {
+func (o *opaqueTokenSSEObserver) resetFraming() {
+	o.lastWasCR = false
+	o.lineBuf.Reset()
+	o.discardLine = false
+	o.inlineEvent = nil
+	o.eventData.Reset()
+	o.hasEventData = false
+	o.discardEvent = false
+}
+
+func (o *opaqueTokenSSEObserver) processLine(line []byte, allowInline bool) {
 	if o.captureDisabled {
 		return
 	}
 	if !o.sawFirstLine {
 		o.sawFirstLine = true
-		line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+		line = bytes.TrimPrefix(line, utf8BOMBytes)
 	}
-	if line == "" {
+	if len(line) == 0 {
 		o.dispatchEvent()
 		return
 	}
-	if o.discardEvent || strings.HasPrefix(line, ":") {
+	if o.discardEvent || line[0] == ':' {
 		return
 	}
-	if line == "data" {
-		o.appendEventData("")
+	if bytes.Equal(line, sseDataBytes) {
+		o.appendEventData(nil, allowInline)
 		return
 	}
-	if strings.HasPrefix(line, "data:") {
-		val := line[len("data:"):]
+	if bytes.HasPrefix(line, sseDataColonBytes) {
+		val := line[len(sseDataColonBytes):]
 		if len(val) > 0 && val[0] == ' ' {
 			val = val[1:]
 		}
-		o.appendEventData(val)
+		o.appendEventData(val, allowInline)
 	}
 }
 
-func (o *opaqueTokenSSEObserver) appendEventData(val string) {
+func (o *opaqueTokenSSEObserver) materializeInlineEvent() {
+	if o.inlineEvent == nil {
+		return
+	}
+	o.eventData.appendBytes(o.inlineEvent)
+	o.inlineEvent = nil
+}
+
+func (o *opaqueTokenSSEObserver) appendEventData(val []byte, allowInline bool) {
 	if o.discardEvent || o.captureDisabled {
 		return
 	}
-	extra := len(val)
-	if o.hasEventData {
-		extra++
+	if !o.hasEventData {
+		if len(val) > maxOpaqueSSEEventBytes {
+			o.markCurrentEventOversized()
+			return
+		}
+		if allowInline && len(val) > 0 {
+			o.inlineEvent = val
+		} else if len(val) > 0 {
+			o.eventData.appendBytes(val)
+		}
+		o.hasEventData = true
+		return
 	}
-	if o.eventData.Len()+extra > maxOpaqueSSEEventBytes {
+	o.materializeInlineEvent()
+	if o.eventData.Len()+1+len(val) > maxOpaqueSSEEventBytes {
 		o.markCurrentEventOversized()
 		return
 	}
-	if o.hasEventData {
-		o.eventData.WriteByte('\n')
-	}
-	o.eventData.WriteString(val)
-	o.hasEventData = true
+	o.eventData.appendByte('\n')
+	o.eventData.appendBytes(val)
 }
 
 func (o *opaqueTokenSSEObserver) markCurrentEventOversized() {
+	o.inlineEvent = nil
 	o.eventData.Reset()
 	o.hasEventData = false
 	o.discardEvent = true
@@ -536,6 +576,7 @@ func (o *opaqueTokenSSEObserver) markCurrentEventOversized() {
 
 func (o *opaqueTokenSSEObserver) dispatchEvent() {
 	if o.discardEvent {
+		o.inlineEvent = nil
 		o.eventData.Reset()
 		o.hasEventData = false
 		o.discardEvent = false
@@ -544,17 +585,27 @@ func (o *opaqueTokenSSEObserver) dispatchEvent() {
 	if !o.hasEventData {
 		return
 	}
-	payload := strings.TrimSpace(o.eventData.String())
-	o.eventData.Reset()
+	var raw []byte
+	if o.inlineEvent != nil {
+		raw = o.inlineEvent
+		o.inlineEvent = nil
+	} else {
+		raw = o.eventData.Bytes()
+	}
 	o.hasEventData = false
-	if payload == "" || payload == "[DONE]" || payload[0] != '{' {
+	payload := bytes.TrimSpace(raw)
+	if len(payload) == 0 || bytes.Equal(payload, sseDoneBytes) || payload[0] != '{' {
+		o.eventData.Reset()
 		return
 	}
-	if o.proto == ProtocolOpenAIChat && !strings.Contains(payload, "thought_signature") && !strings.Contains(payload, "thoughtSignature") {
+	if o.proto == ProtocolOpenAIChat && !rawJSONHasThoughtSignature(payload) {
+		o.eventData.Reset()
 		return
 	}
 	var frame map[string]any
-	if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+	err := json.Unmarshal(payload, &frame)
+	o.eventData.Reset()
+	if err != nil {
 		return
 	}
 	switch o.proto {
@@ -841,11 +892,7 @@ func (o *opaqueTokenSSEObserver) discardPendingBlocks() {
 
 func (o *opaqueTokenSSEObserver) taintCapture() {
 	o.captureDisabled = true
-	o.lineBuf = ""
-	o.discardLine = false
-	o.eventData.Reset()
-	o.hasEventData = false
-	o.discardEvent = false
+	o.resetFraming()
 	o.discardPendingBlocks()
 }
 
