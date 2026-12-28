@@ -425,19 +425,72 @@ internal class WorldRadioHttpDataSource(
     }
 
     /**
+     * Session-scoped [HttpDataSource] view passed to every [TransferListener] callback so a stale
+     * session's `onTransferEnd` always observes its own URI/code/headers and can close only itself
+     * (never observing or closing a newer session after adapter reuse).
+     */
+    private inner class SessionDataSourceView(
+        private val session: TransferSession,
+    ) : HttpDataSource {
+        override fun addTransferListener(transferListener: TransferListener) {
+            this@WorldRadioHttpDataSource.addTransferListener(transferListener)
+        }
+
+        override fun open(dataSpec: DataSpec): Long =
+            this@WorldRadioHttpDataSource.open(dataSpec)
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            readFromSession(session, buffer, offset, length)
+
+        override fun getUri(): Uri? =
+            synchronized(session.ioLock) { session.finalUri ?: session.dataSpec.uri }
+
+        override fun getResponseCode(): Int =
+            synchronized(session.ioLock) { session.openedResponseCode }
+
+        override fun getResponseHeaders(): Map<String, List<String>> =
+            synchronized(session.ioLock) { session.openedResponseHeaders }
+
+        override fun setRequestProperty(name: String, value: String) {
+            this@WorldRadioHttpDataSource.setRequestProperty(name, value)
+        }
+
+        override fun clearRequestProperty(name: String) {
+            this@WorldRadioHttpDataSource.clearRequestProperty(name)
+        }
+
+        override fun clearAllRequestProperties() {
+            this@WorldRadioHttpDataSource.clearAllRequestProperties()
+        }
+
+        override fun close() {
+            detachIfCurrent(session)
+            session.cancelAndCloseIo()
+            val endErr = session.emitEnd()
+            if (endErr != null) {
+                throw endErr
+            }
+        }
+    }
+
+    /**
      * Per-open isolated transfer session:
-     * - Owns its own [DataSpec], OkHttp [Call]/[Response]/[InputStream], URI, and byte counters
-     *   so a superseded or closed `open()` can never mutate or close a newer session's resources.
+     * - Owns its own [DataSpec], OkHttp [Call]/[Response]/[InputStream], URI, cached response
+     *   metadata, byte counters, skip-completion flag, and single-reader lock so a superseded
+     *   or closed `open()` can never mutate or close a newer session's resources.
      * - Serializes all [TransferListener] callbacks through a single non-blocking FIFO trampoline
-     *   without holding any lock across listener invocations, eliminating cross-thread close()
-     *   deadlocks and isolating throwing listeners while keeping per-listener start/end pairing exact.
+     *   without holding any lock across listener invocations, passing [callbackView] so stale
+     *   callbacks stay bound to this session.
      */
     private inner class TransferSession(
         val dataSpec: DataSpec,
         val listeners: List<TransferListener>,
     ) {
         val canceled = AtomicBoolean(false)
+        val readyForRead = AtomicBoolean(false)
+        val readingInProgress = AtomicBoolean(false)
         val ioLock = Any()
+        val callbackView: SessionDataSourceView = SessionDataSourceView(this)
 
         private val eventLock = Any()
         private val eventQueue = ArrayDeque<TransferEvent>()
@@ -451,6 +504,8 @@ internal class WorldRadioHttpDataSource(
         var response: Response? = null
         var responseByteStream: InputStream? = null
         var finalUri: Uri? = null
+        var openedResponseCode: Int = -1
+        var openedResponseHeaders: Map<String, List<String>> = emptyMap()
         var bytesToRead: Long = C.LENGTH_UNSET.toLong()
         var bytesRead: Long = 0L
 
@@ -560,6 +615,7 @@ internal class WorldRadioHttpDataSource(
                 draining = true
                 ev
             }
+            var releasedCleanly = false
             try {
                 while (current != null) {
                     val err = dispatchEventOutsideLock(current)
@@ -570,16 +626,18 @@ internal class WorldRadioHttpDataSource(
                         val ev = eventQueue.removeFirstOrNull()
                         if (ev == null) {
                             draining = false
+                            releasedCleanly = true
                         }
                         ev
                     }
                 }
                 return firstError
-            } catch (t: Throwable) {
-                synchronized(eventLock) {
-                    draining = false
+            } finally {
+                if (!releasedCleanly) {
+                    synchronized(eventLock) {
+                        draining = false
+                    }
                 }
-                throw t
             }
         }
 
@@ -591,7 +649,7 @@ internal class WorldRadioHttpDataSource(
                         if (canceled.get()) break
                         try {
                             listeners[i].onTransferInitializing(
-                                this@WorldRadioHttpDataSource,
+                                callbackView,
                                 dataSpec,
                                 true,
                             )
@@ -607,7 +665,7 @@ internal class WorldRadioHttpDataSource(
                         try {
                             startedListeners[i] = true
                             listeners[i].onTransferStart(
-                                this@WorldRadioHttpDataSource,
+                                callbackView,
                                 dataSpec,
                                 true,
                             )
@@ -623,7 +681,7 @@ internal class WorldRadioHttpDataSource(
                         if (!startedListeners[i] || endedListeners[i]) continue
                         try {
                             listeners[i].onBytesTransferred(
-                                this@WorldRadioHttpDataSource,
+                                callbackView,
                                 dataSpec,
                                 true,
                                 event.count,
@@ -640,7 +698,7 @@ internal class WorldRadioHttpDataSource(
                         endedListeners[i] = true
                         try {
                             listeners[i].onTransferEnd(
-                                this@WorldRadioHttpDataSource,
+                                callbackView,
                                 dataSpec,
                                 true,
                             )
@@ -674,12 +732,12 @@ internal class WorldRadioHttpDataSource(
 
     override fun getResponseCode(): Int {
         val session = synchronized(sessionLock) { activeSession } ?: return -1
-        return synchronized(session.ioLock) { session.response?.code ?: -1 }
+        return synchronized(session.ioLock) { session.openedResponseCode }
     }
 
     override fun getResponseHeaders(): Map<String, List<String>> {
         val session = synchronized(sessionLock) { activeSession } ?: return emptyMap()
-        return synchronized(session.ioLock) { session.response?.headers?.toMultimap() ?: emptyMap() }
+        return synchronized(session.ioLock) { session.openedResponseHeaders }
     }
 
     override fun setRequestProperty(name: String, value: String) {
@@ -707,7 +765,9 @@ internal class WorldRadioHttpDataSource(
 
     private fun publishSessionResponse(
         session: TransferSession,
-        resp: Response,
+        resp: Response?,
+        responseCode: Int,
+        responseHeaders: Map<String, List<String>>,
         stream: InputStream?,
         parsedFinalUri: Uri,
         resolvedBytesToRead: Long,
@@ -717,6 +777,8 @@ internal class WorldRadioHttpDataSource(
         } else {
             synchronized(session.ioLock) {
                 session.response = resp
+                session.openedResponseCode = responseCode
+                session.openedResponseHeaders = responseHeaders
                 session.responseByteStream = stream
                 session.finalUri = parsedFinalUri
                 session.bytesToRead = resolvedBytesToRead
@@ -819,14 +881,26 @@ internal class WorldRadioHttpDataSource(
         }
 
         val responseCode = resp.code
+        val responseHeaders = resp.headers.toMultimap()
         if (!resp.isSuccessful) {
             if (responseCode == 416) {
                 val documentSize = parseDocumentSize(resp.header("Content-Range"))
                 if (documentSize >= 0L && dataSpec.position == documentSize) {
-                    val emptyLength = if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else 0L
-                    if (!publishSessionResponse(session, resp, responseBody?.byteStream(), parsedFinalUri, emptyLength)) {
-                        runCatching { openedStream.close() }
-                        session.clearActiveCall(openedStream.call)
+                    val returnLength = if (dataSpec.length != C.LENGTH_UNSET.toLong()) dataSpec.length else 0L
+                    // Release the 416 error response body immediately and cap readable bytes to 0
+                    // so read() always returns C.RESULT_END_OF_INPUT and never exposes error payload.
+                    runCatching { openedStream.close() }
+                    session.clearActiveCall(openedStream.call)
+                    if (!publishSessionResponse(
+                            session = session,
+                            resp = null,
+                            responseCode = responseCode,
+                            responseHeaders = responseHeaders,
+                            stream = null,
+                            parsedFinalUri = parsedFinalUri,
+                            resolvedBytesToRead = 0L,
+                        )
+                    ) {
                         throw HttpDataSource.HttpDataSourceException.createForIOException(
                             InterruptedIOException("World Radio request canceled."),
                             dataSpec,
@@ -843,17 +917,18 @@ internal class WorldRadioHttpDataSource(
                     if (!startedOk || !isCurrentActive(session)) {
                         detachIfCurrent(session)
                         session.cancelAndCloseIo()
-                        session.emitEnd()
+                        val endErr = session.emitEnd()
+                        if (endErr != null) throw endErr
                         throw HttpDataSource.HttpDataSourceException.createForIOException(
                             InterruptedIOException("World Radio request canceled."),
                             dataSpec,
                             HttpDataSource.HttpDataSourceException.TYPE_OPEN,
                         )
                     }
-                    return emptyLength
+                    session.readyForRead.set(true)
+                    return returnLength
                 }
             }
-            val headers = resp.headers.toMultimap()
             val errorBody = runCatching {
                 responseBody?.byteStream()?.use { readBoundedErrorBody(it) } ?: ByteArray(0)
             }.getOrDefault(ByteArray(0))
@@ -869,38 +944,45 @@ internal class WorldRadioHttpDataSource(
                 responseCode,
                 resp.message,
                 cause,
-                headers,
+                responseHeaders,
                 dataSpec,
                 errorBody,
             )
         }
 
         val rawStream = responseBody?.byteStream()
-        val appEncodings = headerTokens(resp, "Content-Encoding")
-        val networkEncodings = resp.networkResponse?.let { headerTokens(it, "Content-Encoding") }.orEmpty()
+        // Inspect the raw wire Content-Encoding header chain FIRST (networkResponse retains all
+        // header lines even when OkHttp transparently stripped Content-Encoding on application resp).
+        val rawEncodingHeaders = resp.networkResponse?.headers("Content-Encoding")
+            ?: resp.headers("Content-Encoding")
+        val rawEncodings = parseHeaderTokens(rawEncodingHeaders)
+        val appEncodings = parseHeaderTokens(resp.headers("Content-Encoding"))
+        val rawGzipCount = rawEncodings.count { it == "gzip" || it == "x-gzip" }
         val appGzipCount = appEncodings.count { it == "gzip" || it == "x-gzip" }
-        val hasAppGzip = appGzipCount == 1
+        val hasUnsupportedRawEncoding = rawGzipCount > 1 ||
+            rawEncodings.any { it != "gzip" && it != "x-gzip" && it != "identity" }
         val hasUnsupportedAppEncoding = appGzipCount > 1 ||
             appEncodings.any { it != "gzip" && it != "x-gzip" && it != "identity" }
-        val transparentlyGunzipped = appGzipCount == 0 && networkEncodings.any { it == "gzip" || it == "x-gzip" }
 
-        if (hasUnsupportedAppEncoding) {
+        if (hasUnsupportedRawEncoding || hasUnsupportedAppEncoding) {
             runCatching { openedStream.close() }
             detachIfCurrent(session)
             session.cancelAndCloseIo()
             throw HttpDataSource.HttpDataSourceException(
-                "Unsupported Content-Encoding for World Radio stream: ${appEncodings.joinToString(",")}",
+                "Unsupported Content-Encoding for World Radio stream: ${(rawEncodings.ifEmpty { appEncodings }).joinToString(",")}",
                 dataSpec,
                 PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN,
             )
         }
 
+        val isRawGzip = rawGzipCount == 1
+        val needsManualGunzip = appGzipCount == 1
         val effectiveStream: InputStream?
         val bytesToSkip: Long
         val resolvedBytesToRead: Long
-        if (hasAppGzip) {
-            // Application response is still gzip-compressed (e.g., OkHttp skips transparent gzip on Range).
+        if (isRawGzip) {
+            // Enforce identical 206 completeness check for BOTH transparent OkHttp gunzip and manual gunzip.
             if (responseCode == 206) {
                 val parsedRange = parseContentRange(resp.header("Content-Range"))
                 if (parsedRange == null || !parsedRange.isCompleteMember) {
@@ -915,7 +997,7 @@ internal class WorldRadioHttpDataSource(
                     )
                 }
             }
-            effectiveStream = if (method == "HEAD" || rawStream == null) {
+            effectiveStream = if (!needsManualGunzip || method == "HEAD" || rawStream == null) {
                 rawStream
             } else {
                 try {
@@ -933,11 +1015,6 @@ internal class WorldRadioHttpDataSource(
             }
             bytesToSkip = if (responseCode == 200 && dataSpec.position != 0L) dataSpec.position else 0L
             // Never cap decoded gzip output at compressed Content-Length / DataSpec wire range length.
-            resolvedBytesToRead = C.LENGTH_UNSET.toLong()
-        } else if (transparentlyGunzipped) {
-            // OkHttp already decompressed the stream; do not double-decode or trust compressed wire lengths.
-            effectiveStream = rawStream
-            bytesToSkip = if (responseCode == 200 && dataSpec.position != 0L) dataSpec.position else 0L
             resolvedBytesToRead = C.LENGTH_UNSET.toLong()
         } else {
             effectiveStream = rawStream
@@ -957,7 +1034,16 @@ internal class WorldRadioHttpDataSource(
             }
         }
 
-        if (!publishSessionResponse(session, resp, effectiveStream, parsedFinalUri, resolvedBytesToRead)) {
+        if (!publishSessionResponse(
+                session = session,
+                resp = resp,
+                responseCode = responseCode,
+                responseHeaders = responseHeaders,
+                stream = effectiveStream,
+                parsedFinalUri = parsedFinalUri,
+                resolvedBytesToRead = resolvedBytesToRead,
+            )
+        ) {
             runCatching { effectiveStream?.close() }
             runCatching { openedStream.close() }
             session.clearActiveCall(openedStream.call)
@@ -1008,63 +1094,94 @@ internal class WorldRadioHttpDataSource(
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN,
             )
         }
+        session.readyForRead.set(true)
         return resolvedBytesToRead
     }
 
     @Throws(HttpDataSource.HttpDataSourceException::class)
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (length == 0) return 0
         val session = synchronized(sessionLock) { activeSession } ?: return C.RESULT_END_OF_INPUT
+        return readFromSession(session, buffer, offset, length)
+    }
+
+    @Throws(HttpDataSource.HttpDataSourceException::class)
+    private fun readFromSession(
+        session: TransferSession,
+        buffer: ByteArray,
+        offset: Int,
+        length: Int,
+    ): Int {
         if (session.canceled.get()) {
             return C.RESULT_END_OF_INPUT
         }
-        val spec = session.dataSpec
-        if (streamClient.isAirGapped()) {
-            session.cancelAndCloseIo()
-            throw HttpDataSource.HttpDataSourceException(
-                "World Radio stream aborted while Air-Gap mode is active.",
-                spec,
-                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-                HttpDataSource.HttpDataSourceException.TYPE_READ,
-            )
+        if (!session.readyForRead.get()) {
+            throw IllegalStateException("World Radio DataSource read() called before open/skip completed.")
         }
-
-        var readLength = length
-        val stream: InputStream
-        synchronized(session.ioLock) {
-            if (session.canceled.get()) return C.RESULT_END_OF_INPUT
-            if (session.bytesToRead != C.LENGTH_UNSET.toLong()) {
-                val bytesRemaining = session.bytesToRead - session.bytesRead
-                if (bytesRemaining <= 0L) return C.RESULT_END_OF_INPUT
-                readLength = min(readLength.toLong(), bytesRemaining).toInt()
+        if (!session.readingInProgress.compareAndSet(false, true)) {
+            throw IllegalStateException("Concurrent or re-entrant read() on WorldRadioHttpDataSource is not allowed.")
+        }
+        try {
+            if (length == 0) return 0
+            if (session.canceled.get()) {
+                return C.RESULT_END_OF_INPUT
             }
-            stream = session.responseByteStream ?: return C.RESULT_END_OF_INPUT
-        }
-
-        val read = try {
-            stream.read(buffer, offset, readLength)
-        } catch (ioe: IOException) {
-            if (session.canceled.get()) return C.RESULT_END_OF_INPUT
-            throw HttpDataSource.HttpDataSourceException.createForIOException(
-                ioe,
-                spec,
-                HttpDataSource.HttpDataSourceException.TYPE_READ,
-            )
-        }
-        if (read == -1) return C.RESULT_END_OF_INPUT
-        val (emitted, listenerErr) = session.emitBytes(read)
-        if (!emitted) {
-            return C.RESULT_END_OF_INPUT
-        }
-        synchronized(session.ioLock) {
-            if (!session.canceled.get()) {
-                session.bytesRead += read.toLong()
+            val spec = session.dataSpec
+            if (streamClient.isAirGapped()) {
+                session.cancelAndCloseIo()
+                throw HttpDataSource.HttpDataSourceException(
+                    "World Radio stream aborted while Air-Gap mode is active.",
+                    spec,
+                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                    HttpDataSource.HttpDataSourceException.TYPE_READ,
+                )
             }
+
+            var readLength = length
+            val stream: InputStream
+            synchronized(session.ioLock) {
+                if (session.canceled.get()) return C.RESULT_END_OF_INPUT
+                if (session.bytesToRead != C.LENGTH_UNSET.toLong()) {
+                    val bytesRemaining = session.bytesToRead - session.bytesRead
+                    if (bytesRemaining <= 0L) return C.RESULT_END_OF_INPUT
+                    readLength = min(readLength.toLong(), bytesRemaining).toInt()
+                }
+                stream = session.responseByteStream ?: return C.RESULT_END_OF_INPUT
+            }
+
+            val read = try {
+                stream.read(buffer, offset, readLength)
+            } catch (ioe: IOException) {
+                if (session.canceled.get()) return C.RESULT_END_OF_INPUT
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    ioe,
+                    spec,
+                    HttpDataSource.HttpDataSourceException.TYPE_READ,
+                )
+            }
+            if (read == -1) return C.RESULT_END_OF_INPUT
+            // Commit byte accounting BEFORE invoking TransferListener callbacks so bounds remain exact.
+            val accepted = synchronized(session.ioLock) {
+                if (session.canceled.get()) {
+                    false
+                } else {
+                    session.bytesRead += read.toLong()
+                    true
+                }
+            }
+            if (!accepted) {
+                return C.RESULT_END_OF_INPUT
+            }
+            val (emitted, listenerErr) = session.emitBytes(read)
+            if (!emitted) {
+                return C.RESULT_END_OF_INPUT
+            }
+            if (listenerErr != null) {
+                throw listenerErr
+            }
+            return read
+        } finally {
+            session.readingInProgress.set(false)
         }
-        if (listenerErr != null) {
-            throw listenerErr
-        }
-        return read
     }
 
     override fun close() {
@@ -1138,8 +1255,8 @@ internal class WorldRadioHttpDataSource(
         }
     }
 
-    private fun headerTokens(resp: Response, name: String): List<String> =
-        resp.headers(name)
+    private fun parseHeaderTokens(headerValues: List<String>): List<String> =
+        headerValues
             .flatMap { it.split(',') }
             .map { it.trim().lowercase(Locale.ROOT) }
             .filter { it.isNotEmpty() }
@@ -1184,8 +1301,8 @@ internal class WorldRadioHttpDataSource(
     }
 
     companion object {
-        private val CONTENT_RANGE_WITH_START_AND_END = Regex("""^bytes (\d+)-(\d+)/(\d+|\*)$""")
-        private val CONTENT_RANGE_UNSATISFIED = Regex("""^bytes \*/(\d+)$""")
+        private val CONTENT_RANGE_WITH_START_AND_END = Regex("""^bytes (\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
+        private val CONTENT_RANGE_UNSATISFIED = Regex("""^bytes \*/(\d+)$""", RegexOption.IGNORE_CASE)
 
         /**
          * Shared overflow-safe RFC 9110 `Content-Range` parser used identically on Android and JVM.

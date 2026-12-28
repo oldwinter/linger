@@ -584,8 +584,11 @@ object WorldRadioPlaybackMachine {
 
     /**
      * Pure state reducer applying a [WorldRadioPlaybackBus.ServiceState] snapshot to [WorldRadioUiState].
-     * Ignores late snapshots or ICY metadata from stopped or superseded stream generations, and never
-     * lets late metadata overwrite ambient, offline, or Air-Gapped states.
+     * - Preserves active local ambient playback.
+     * - Handles service destruction/reset (`bus.resetGeneration >= activeStreamGeneration`) by
+     *   clearing stream metadata and returning `IDLE` (or `OFFLINE_BLOCKED` when offline/Air-Gapped)
+     *   while preserving terminal `ERROR` states.
+     * - Ignores late snapshots or ICY metadata from stopped or superseded stream generations.
      */
     fun applyBusSnapshot(
         state: WorldRadioUiState,
@@ -593,6 +596,37 @@ object WorldRadioPlaybackMachine {
         activeStreamGeneration: Long,
     ): WorldRadioUiState {
         if (state.ambientPlaying) return state
+
+        val serviceReset = !bus.streamActive &&
+            bus.resetGeneration > 0L &&
+            activeStreamGeneration > 0L &&
+            bus.resetGeneration >= activeStreamGeneration
+        if (serviceReset) {
+            if (state.playbackStatus == WorldRadioPlaybackStatus.ERROR) {
+                return state.copy(
+                    icyTitle = "",
+                    retryAttempt = 0,
+                    networkMode = WorldRadioNetworkMode.IDLE,
+                )
+            }
+            if (state.isEffectivelyOffline) {
+                return state.copy(
+                    playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
+                    playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
+                    icyTitle = "",
+                    retryAttempt = 0,
+                    networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
+                )
+            }
+            return state.copy(
+                playbackStatus = WorldRadioPlaybackStatus.IDLE,
+                playbackReason = defaultIdleReason(state),
+                icyTitle = "",
+                retryAttempt = 0,
+                networkMode = WorldRadioNetworkMode.IDLE,
+            )
+        }
+
         if (state.isEffectivelyOffline) {
             return state.copy(
                 playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,

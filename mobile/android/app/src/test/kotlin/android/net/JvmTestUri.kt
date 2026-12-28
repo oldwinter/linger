@@ -58,5 +58,10 @@ internal class JvmTestUri private constructor() : Uri() {
             instance.raw = url
             return instance
         }
+
+        fun emptyBundle(): android.os.Bundle {
+            val (unsafe, allocate) = unsafeAndAllocate
+            return allocate.invoke(unsafe, android.os.Bundle::class.java) as android.os.Bundle
+        }
     }
 }

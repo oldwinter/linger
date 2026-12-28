@@ -8,12 +8,15 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.metadata.icy.IcyInfo
 import androidx.media3.session.MediaSession
@@ -35,9 +38,12 @@ import java.util.concurrent.atomic.AtomicReference
  * and lock-screen "Skip Next = Roam Next Station" commands decoupled and lifecycle-safe.
  */
 object WorldRadioPlaybackBus {
+    private const val MEDIA_ID_GEN_PREFIX = "gen:"
+
     data class ServiceState(
         val streamGeneration: Long = 0L,
         val streamActive: Boolean = false,
+        val resetGeneration: Long = 0L,
         val playbackState: Int = Player.STATE_IDLE,
         val isPlaying: Boolean = false,
         val playWhenReady: Boolean = false,
@@ -45,6 +51,7 @@ object WorldRadioPlaybackBus {
         val stationName: String = "",
         val stationLocation: String = "",
         val lastErrorSeq: Long = 0L,
+        val lastErrorGeneration: Long = 0L,
         val lastErrorMessage: String? = null,
     )
 
@@ -57,6 +64,32 @@ object WorldRadioPlaybackBus {
     // Survives MediaSessionService destroy/recreate so enabling Air-Gap remains enforced fail-closed.
     private val airGappedFlag = AtomicBoolean(false)
     private val airGapCancelListener = AtomicReference<(() -> Unit)?>(null)
+
+    /**
+     * Encodes the monotonic [streamGeneration] into a [MediaItem.mediaId] string that survives
+     * MediaController -> MediaSession Binder IPC and [Timeline.Window] snapshots.
+     */
+    fun encodeStreamMediaId(streamGeneration: Long, stationUuid: String): String =
+        "$MEDIA_ID_GEN_PREFIX$streamGeneration:$stationUuid"
+
+    /**
+     * Extracts the originating stream generation from [mediaItem] (from `mediaId` or in-process tag).
+     * Returns `null` when untagged so callbacks fail closed rather than guessing from current bus state.
+     */
+    fun extractStreamGeneration(mediaItem: MediaItem?): Long? {
+        if (mediaItem == null) return null
+        val id = mediaItem.mediaId
+        if (id.startsWith(MEDIA_ID_GEN_PREFIX)) {
+            val rest = id.substring(MEDIA_ID_GEN_PREFIX.length)
+            val sep = rest.indexOf(':')
+            if (sep > 0) {
+                rest.substring(0, sep).toLongOrNull()?.takeIf { it > 0L }?.let { return it }
+            }
+        }
+        val tag = mediaItem.localConfiguration?.tag
+        if (tag is Long && tag > 0L) return tag
+        return null
+    }
 
     fun isAirGapped(): Boolean = airGappedFlag.get()
 
@@ -114,15 +147,21 @@ object WorldRadioPlaybackBus {
         return nextGen
     }
 
+    fun clearIcyTitle() {
+        _state.update { prev ->
+            if (prev.icyTitle.isEmpty()) prev else prev.copy(icyTitle = "")
+        }
+    }
+
     fun updatePlayerSnapshot(
         playbackState: Int,
         isPlaying: Boolean,
         playWhenReady: Boolean,
-        expectedGeneration: Long? = null,
+        expectedGeneration: Long,
     ) {
+        if (expectedGeneration <= 0L) return
         _state.update { prev ->
-            if (!prev.streamActive) return@update prev
-            if (expectedGeneration != null && prev.streamGeneration != expectedGeneration) return@update prev
+            if (!prev.streamActive || prev.streamGeneration != expectedGeneration) return@update prev
             if (airGappedFlag.get() && (isPlaying || playWhenReady)) return@update prev
             prev.copy(
                 playbackState = playbackState,
@@ -132,22 +171,25 @@ object WorldRadioPlaybackBus {
         }
     }
 
-    fun updateIcyTitle(rawTitle: String?, expectedGeneration: Long? = null) {
-        if (airGappedFlag.get()) return
+    fun updateIcyTitle(rawTitle: String?, expectedGeneration: Long) {
+        if (airGappedFlag.get() || expectedGeneration <= 0L) return
         val sanitized = WorldRadioCatalogEngine.sanitizeIcyTitle(rawTitle)
         if (sanitized.isEmpty()) return
         _state.update { prev ->
-            if (!prev.streamActive) return@update prev
-            if (expectedGeneration != null && prev.streamGeneration != expectedGeneration) return@update prev
+            if (!prev.streamActive || prev.streamGeneration != expectedGeneration) return@update prev
+            if (sanitized.equals(prev.stationName, ignoreCase = true)) return@update prev
             if (prev.icyTitle == sanitized) prev else prev.copy(icyTitle = sanitized)
         }
     }
 
-    fun reportError(message: String?) {
+    fun reportError(message: String?, expectedGeneration: Long) {
+        if (expectedGeneration <= 0L) return
         _state.update { prev ->
+            if (!prev.streamActive || prev.streamGeneration != expectedGeneration) return@update prev
             prev.copy(
                 isPlaying = false,
                 lastErrorSeq = prev.lastErrorSeq + 1L,
+                lastErrorGeneration = expectedGeneration,
                 lastErrorMessage = message ?: "Stream playback error",
             )
         }
@@ -159,7 +201,14 @@ object WorldRadioPlaybackBus {
 
     fun reset() {
         _state.update { prev ->
-            ServiceState(streamGeneration = prev.streamGeneration + 1L)
+            val nextGen = prev.streamGeneration + 1L
+            ServiceState(
+                streamGeneration = nextGen,
+                streamActive = false,
+                resetGeneration = nextGen,
+                lastErrorSeq = prev.lastErrorSeq,
+                lastErrorGeneration = prev.lastErrorGeneration,
+            )
         }
     }
 
@@ -167,6 +216,80 @@ object WorldRadioPlaybackBus {
         airGappedFlag.set(false)
         airGapCancelListener.set(null)
         _state.value = ServiceState()
+    }
+}
+
+/**
+ * Origin-bound [AnalyticsListener] bridging [ExoPlayer] callbacks to [WorldRadioPlaybackBus].
+ * Extracts the originating stream generation strictly from [AnalyticsListener.EventTime]'s
+ * [Timeline] window (falling back only to `currentTimeline`/`player.currentMediaItem` when
+ * the event timeline is empty) and NEVER derives an event's generation from the bus's current state.
+ */
+@OptIn(UnstableApi::class)
+internal class WorldRadioPlayerEventBridge(
+    private val player: Player,
+) : AnalyticsListener {
+    private val scratchWindow = Timeline.Window()
+
+    internal fun extractOriginGeneration(eventTime: AnalyticsListener.EventTime): Long? {
+        mediaItemFromTimeline(eventTime.timeline, eventTime.windowIndex)?.let { item ->
+            return WorldRadioPlaybackBus.extractStreamGeneration(item)
+        }
+        mediaItemFromTimeline(eventTime.currentTimeline, eventTime.currentWindowIndex)?.let { item ->
+            return WorldRadioPlaybackBus.extractStreamGeneration(item)
+        }
+        return WorldRadioPlaybackBus.extractStreamGeneration(player.currentMediaItem)
+    }
+
+    private fun mediaItemFromTimeline(timeline: Timeline, windowIndex: Int): MediaItem? {
+        if (timeline.isEmpty || windowIndex < 0 || windowIndex >= timeline.windowCount) return null
+        return runCatching { timeline.getWindow(windowIndex, scratchWindow).mediaItem }.getOrNull()
+    }
+
+    override fun onPlaybackStateChanged(eventTime: AnalyticsListener.EventTime, state: Int) {
+        val originGen = extractOriginGeneration(eventTime) ?: return
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = state,
+            isPlaying = player.isPlaying,
+            playWhenReady = player.playWhenReady,
+            expectedGeneration = originGen,
+        )
+    }
+
+    override fun onIsPlayingChanged(eventTime: AnalyticsListener.EventTime, isPlaying: Boolean) {
+        val originGen = extractOriginGeneration(eventTime) ?: return
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = player.playbackState,
+            isPlaying = isPlaying,
+            playWhenReady = player.playWhenReady,
+            expectedGeneration = originGen,
+        )
+    }
+
+    override fun onMetadata(eventTime: AnalyticsListener.EventTime, metadata: Metadata) {
+        if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
+        val originGen = extractOriginGeneration(eventTime) ?: return
+        for (i in 0 until metadata.length()) {
+            val entry = metadata.get(i)
+            if (entry is IcyInfo) {
+                WorldRadioPlaybackBus.updateIcyTitle(entry.title, expectedGeneration = originGen)
+            }
+        }
+    }
+
+    override fun onMediaMetadataChanged(eventTime: AnalyticsListener.EventTime, mediaMetadata: MediaMetadata) {
+        if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
+        val originGen = extractOriginGeneration(eventTime) ?: return
+        val title = mediaMetadata.title?.toString()
+            ?: mediaMetadata.displayTitle?.toString()
+        if (!title.isNullOrBlank()) {
+            WorldRadioPlaybackBus.updateIcyTitle(title, expectedGeneration = originGen)
+        }
+    }
+
+    override fun onPlayerError(eventTime: AnalyticsListener.EventTime, error: PlaybackException) {
+        val originGen = extractOriginGeneration(eventTime) ?: return
+        WorldRadioPlaybackBus.reportError(error.errorCodeName, expectedGeneration = originGen)
     }
 }
 
@@ -227,49 +350,7 @@ class WorldRadioPlaybackService : MediaSessionService() {
         airGapTeardownCallback = onAirGapEnabled
         WorldRadioPlaybackBus.setAirGapCancelListener(onAirGapEnabled)
 
-        player.addListener(object : Player.Listener {
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                WorldRadioPlaybackBus.updatePlayerSnapshot(
-                    playbackState = playbackState,
-                    isPlaying = player.isPlaying,
-                    playWhenReady = player.playWhenReady,
-                )
-            }
-
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                WorldRadioPlaybackBus.updatePlayerSnapshot(
-                    playbackState = player.playbackState,
-                    isPlaying = isPlaying,
-                    playWhenReady = player.playWhenReady,
-                )
-            }
-
-            override fun onMetadata(metadata: Metadata) {
-                if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
-                val gen = WorldRadioPlaybackBus.state.value.streamGeneration
-                for (i in 0 until metadata.length()) {
-                    val entry = metadata.get(i)
-                    if (entry is IcyInfo) {
-                        WorldRadioPlaybackBus.updateIcyTitle(entry.title, expectedGeneration = gen)
-                    }
-                }
-            }
-
-            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
-                if (player.mediaItemCount == 0 || !player.playWhenReady || WorldRadioPlaybackBus.isAirGapped()) return
-                val title = mediaMetadata.title?.toString()
-                    ?: mediaMetadata.displayTitle?.toString()
-                val bus = WorldRadioPlaybackBus.state.value
-                val stationName = bus.stationName
-                if (!title.isNullOrBlank() && !title.equals(stationName, ignoreCase = true)) {
-                    WorldRadioPlaybackBus.updateIcyTitle(title, expectedGeneration = bus.streamGeneration)
-                }
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                WorldRadioPlaybackBus.reportError(error.errorCodeName)
-            }
-        })
+        player.addAnalyticsListener(WorldRadioPlayerEventBridge(player))
 
         // Wrap ExoPlayer so lock-screen & notification Skip Next triggers Roam Next Station.
         val sessionPlayer = object : ForwardingPlayer(player) {

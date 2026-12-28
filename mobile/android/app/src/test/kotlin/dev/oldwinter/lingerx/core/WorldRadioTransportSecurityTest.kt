@@ -2,11 +2,18 @@ package dev.oldwinter.lingerx.core
 
 import android.net.JvmTestUri
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Metadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.extractor.metadata.icy.IcyInfo
 import okhttp3.ConnectionSpec
 import okhttp3.CookieJar
 import okhttp3.Dns
@@ -27,10 +34,11 @@ import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.lang.reflect.Proxy
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Proxy
+import java.net.Proxy as NetProxy
 import java.net.Socket
 import java.net.SocketAddress
 import java.nio.charset.StandardCharsets
@@ -46,6 +54,7 @@ import java.util.zip.GZIPOutputStream
 import javax.net.SocketFactory
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -280,7 +289,7 @@ class WorldRadioTransportSecurityTest {
     @Test
     fun `production stream client enforces NO_PROXY disabled auto redirects NO_COOKIES MODERN_TLS and GuardedDns`() {
         val prod = WorldRadioHttpStreamClient.createProduction()
-        assertEquals(Proxy.NO_PROXY, prod.client.proxy)
+        assertEquals(NetProxy.NO_PROXY, prod.client.proxy)
         assertFalse(prod.client.followRedirects)
         assertFalse(prod.client.followSslRedirects)
         assertEquals(CookieJar.NO_COOKIES, prod.client.cookieJar)
@@ -530,7 +539,7 @@ class WorldRadioTransportSecurityTest {
         val canceled = AtomicBoolean(false)
         val cancelHop1Hits = AtomicInteger(0)
 
-        val server = startLocalTlsServer { req ->
+        val server = startLocalTlsServer(allowClientCancellationIo = true) { req ->
             observed.add(req)
             when (req.path) {
                 "/range-check" -> LocalTlsReply(
@@ -609,7 +618,7 @@ class WorldRadioTransportSecurityTest {
     @Test
     fun `air-gap cancelAll immediately aborts an already-opened live streaming socket blocked in read`() {
         val releaseServer = CountDownLatch(1)
-        val server = startRawLocalTlsServer { _, out ->
+        val server = startRawLocalTlsServer(allowClientCancellationIo = true) { _, out ->
             // Write HTTP 200 streaming headers and 5 bytes, then stall like an infinite live radio stream.
             out.write(
                 ("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\nAUDIO")
@@ -791,7 +800,7 @@ class WorldRadioTransportSecurityTest {
 
     @Test
     fun `closing or superseded open cannot corrupt current transfer state or newer open response`() {
-        val server = startLocalTlsServer { req ->
+        val server = startLocalTlsServer(allowClientCancellationIo = true) { req ->
             when (req.path) {
                 "/first" -> LocalTlsReply(
                     statusLine = "200 OK",
@@ -899,7 +908,7 @@ class WorldRadioTransportSecurityTest {
 
     @Test
     fun `cross-thread close awaited inside callbacks never deadlocks and sync close stops bytes batch`() {
-        val server = startLocalTlsServer {
+        val server = startLocalTlsServer(allowClientCancellationIo = true) {
             LocalTlsReply(
                 statusLine = "200 OK",
                 headers = mapOf("Content-Type" to "audio/mpeg"),
@@ -1069,7 +1078,7 @@ class WorldRadioTransportSecurityTest {
 
     @Test
     fun `throwing listener isolates other listeners preserves exact start-end pairing and propagates first error`() {
-        val server = startLocalTlsServer {
+        val server = startLocalTlsServer(allowClientCancellationIo = true) {
             LocalTlsReply(
                 statusLine = "200 OK",
                 headers = mapOf("Content-Type" to "audio/mpeg"),
@@ -1189,7 +1198,7 @@ class WorldRadioTransportSecurityTest {
         val gzipLarge = gzipBytes(largePlain.toByteArray(StandardCharsets.US_ASCII))
         assertTrue("Expected gzipLarge (${gzipLarge.size}) < plain (${largePlain.length})", gzipLarge.size < largePlain.length)
 
-        val server = startRawLocalTlsServer { reqLine, out ->
+        val server = startRawLocalTlsServer(allowClientCancellationIo = true) { reqLine, out ->
             when {
                 reqLine.contains("/gzip-200") -> {
                     val hdr = "HTTP/1.1 200 OK\r\n" +
@@ -1612,6 +1621,595 @@ class WorldRadioTransportSecurityTest {
         assertEquals("", afterStaleSnapshot.icyTitle)
     }
 
+    @Test
+    fun `stale session onTransferEnd sees only its own URI and close inside it cannot close newer session`() {
+        val server = startLocalTlsServer(allowClientCancellationIo = true) { req ->
+            when (req.path) {
+                "/a" -> LocalTlsReply(
+                    statusLine = "200 OK",
+                    headers = mapOf("Content-Type" to "audio/mpeg"),
+                    body = "AAAA_PAYLOAD".toByteArray(StandardCharsets.UTF_8),
+                )
+                "/b" -> LocalTlsReply(
+                    statusLine = "200 OK",
+                    headers = mapOf("Content-Type" to "audio/mpeg"),
+                    body = "BBBB_STREAM_13".toByteArray(StandardCharsets.UTF_8),
+                )
+                else -> LocalTlsReply(statusLine = "404 Not Found")
+            }
+        }
+        try {
+            val streamClient = buildTestTlsStreamClient(
+                publicServerPort = server.port,
+                dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
+            )
+
+            // Repro 1 (immediateReuseEndClose): Pause inside A.bytes, another thread closes A and opens B,
+            // then release A.bytes -> A.end sees /a and calling callbackSource.close() inside A.end MUST leave B intact!
+            val ds = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
+            val aEnteredBytes = CountDownLatch(1)
+            val bOpened = CountDownLatch(1)
+            val aEndSeenUri = AtomicReference<String?>(null)
+            val aEndRan = CountDownLatch(1)
+            ds.addTransferListener(object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                    if (dataSpec.uri.toString().endsWith("/a")) {
+                        aEnteredBytes.countDown()
+                        assertTrue("Timed out waiting for B to open", bOpened.await(5, TimeUnit.SECONDS))
+                    }
+                }
+                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+                    if (dataSpec.uri.toString().endsWith("/a")) {
+                        aEndSeenUri.set(source.uri?.toString())
+                        // Calling close() on the callback's DataSource view MUST NOT close session B!
+                        source.close()
+                        aEndRan.countDown()
+                    }
+                }
+            })
+
+            val readerErr = AtomicReference<Throwable?>(null)
+            ds.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/a")))
+            val readerA = Thread({
+                try {
+                    ds.read(ByteArray(4), 0, 4)
+                } catch (t: Throwable) {
+                    readerErr.set(t)
+                }
+            }, "reader-session-a").apply { isDaemon = true }
+            readerA.start()
+            try {
+                assertTrue("Session A did not reach onBytesTransferred", aEnteredBytes.await(5, TimeUnit.SECONDS))
+                ds.close()
+                val lenB = ds.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/b")))
+                assertEquals(14L, lenB)
+                bOpened.countDown()
+                assertTrue("A.end did not complete", aEndRan.await(5, TimeUnit.SECONDS))
+                readerA.join(2_000L)
+                assertFalse(readerA.isAlive)
+                assertNull("Reader A failed unexpectedly: ${readerErr.get()}", readerErr.get())
+
+                assertEquals("A.end must observe /a, never /b", "https://origin.radio.test:${server.port}/a", aEndSeenUri.get())
+                assertEquals("B's URI must remain /b after A.end called close()", "https://origin.radio.test:${server.port}/b", ds.uri?.toString())
+                assertEquals(200, ds.responseCode)
+                assertEquals("BBBB_STREAM_13", String(readAllFromDataSource(ds), StandardCharsets.UTF_8))
+            } finally {
+                bOpened.countDown()
+                ds.close()
+                readerA.join(2_000L)
+            }
+
+            // Repro 2 (listenerEndSeesNextUriOnSequentialSupersession): Sequential open(A) -> open(B)
+            // delivers A.end with /a (never /b).
+            val dsSeq = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
+            val seqEndUri = AtomicReference<String?>(null)
+            dsSeq.addTransferListener(object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {}
+                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+                    if (dataSpec.uri.toString().endsWith("/a")) {
+                        seqEndUri.set(source.uri?.toString())
+                    }
+                }
+            })
+            try {
+                dsSeq.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/a")))
+                dsSeq.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/b")))
+                assertEquals("Sequential supersession A.end must observe /a", "https://origin.radio.test:${server.port}/a", seqEndUri.get())
+                assertEquals("https://origin.radio.test:${server.port}/b", dsSeq.uri?.toString())
+            } finally {
+                dsSeq.close()
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `transparent gzip rejects wildcard 206 and repeated Content-Encoding gzip header lines fail-closed`() {
+        val gzipOnce = gzipBytes("ABCDEF".toByteArray(StandardCharsets.US_ASCII))
+        val gzipTwice = gzipBytes(gzipOnce)
+        val server = startRawLocalTlsServer(allowClientCancellationIo = true) { reqLine, out ->
+            when {
+                reqLine.contains("/transparent-gzip-wildcard-206") -> {
+                    val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                        "Content-Type: audio/mpeg\r\n" +
+                        "Content-Encoding: gzip\r\n" +
+                        "Content-Range: bytes 0-${gzipOnce.size - 1}/*\r\n" +
+                        "Content-Length: ${gzipOnce.size}\r\n" +
+                        "Connection: close\r\n\r\n"
+                    out.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+                    out.write(gzipOnce)
+                    out.flush()
+                }
+                reqLine.contains("/repeated-gzip-200") -> {
+                    // Two separate Content-Encoding: gzip header lines (double-compressed payload).
+                    val hdr = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: audio/mpeg\r\n" +
+                        "Content-Encoding: gzip\r\n" +
+                        "Content-Encoding: gzip\r\n" +
+                        "Content-Length: ${gzipTwice.size}\r\n" +
+                        "Connection: close\r\n\r\n"
+                    out.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+                    out.write(gzipTwice)
+                    out.flush()
+                }
+                else -> {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                    out.flush()
+                }
+            }
+        }
+        try {
+            val streamClient = buildTestTlsStreamClient(
+                publicServerPort = server.port,
+                dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
+            )
+
+            // Repro 1 (transparentGzipWildcard): FLAG_ALLOW_GZIP without Range + 206 wildcard Content-Range -> TYPE_OPEN failure!
+            val dsWildcard = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
+            try {
+                val spec = DataSpec.Builder()
+                    .setUri(JvmTestUri.of("https://origin.radio.test:${server.port}/transparent-gzip-wildcard-206"))
+                    .setFlags(DataSpec.FLAG_ALLOW_GZIP)
+                    .build()
+                dsWildcard.open(spec)
+                fail("Expected transparent gzip 206 with wildcard Content-Range to fail closed")
+            } catch (ex: HttpDataSource.HttpDataSourceException) {
+                assertEquals(HttpDataSource.HttpDataSourceException.TYPE_OPEN, ex.type)
+            } finally {
+                dsWildcard.close()
+            }
+
+            // Repro 2 (repeatedEncodingFields): two separate Content-Encoding: gzip lines -> TYPE_OPEN failure!
+            val dsRepeated = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
+            try {
+                val spec = DataSpec.Builder()
+                    .setUri(JvmTestUri.of("https://origin.radio.test:${server.port}/repeated-gzip-200"))
+                    .setFlags(DataSpec.FLAG_ALLOW_GZIP)
+                    .build()
+                dsRepeated.open(spec)
+                fail("Expected repeated Content-Encoding: gzip header lines to fail closed")
+            } catch (ex: HttpDataSource.HttpDataSourceException) {
+                assertEquals(HttpDataSource.HttpDataSourceException.TYPE_OPEN, ex.type)
+            } finally {
+                dsRepeated.close()
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `eof 416 bounded range returns requested length without leaking error response body and parses case-insensitive Content-Range`() {
+        // [P3-4] Case-insensitive Content-Range unit matching (RFC 9110 Section 14.1).
+        assertEquals(6L, WorldRadioHttpDataSource.resolveUncompressedContentLength(null, "Bytes 10-15/16"))
+        assertEquals(6L, WorldRadioHttpDataSource.parseDocumentSize("BYTES */6"))
+        assertEquals(16L, WorldRadioHttpDataSource.parseDocumentSize("ByTeS 10-15/16"))
+
+        val server = startRawLocalTlsServer(allowClientCancellationIo = true) { reqLine, out ->
+            if (reqLine.contains("/eof-416")) {
+                val hdr = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                    "Content-Type: text/plain\r\n" +
+                    "Content-Range: BYTES */6\r\n" +
+                    "Content-Length: 5\r\n" +
+                    "Connection: close\r\n\r\n" +
+                    "ERROR"
+                out.write(hdr.toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+            } else {
+                out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+            }
+        }
+        try {
+            val streamClient = buildTestTlsStreamClient(
+                publicServerPort = server.port,
+                dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
+            )
+
+            // Repro (eof416Bounded): position=6, length=5, 416 Content-Range: BYTES */6 with body "ERROR":
+            // open() returns 5L (Media3 DefaultHttpDataSource contract), read() immediately returns -1 (NEVER leaks "ERROR"!).
+            val ds = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
+            try {
+                val opened = ds.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/eof-416"), 6L, 5L))
+                assertEquals(5L, opened)
+                assertEquals(416, ds.responseCode)
+                val buf = ByteArray(16)
+                assertEquals("416 at exact EOF must never read error body", C.RESULT_END_OF_INPUT, ds.read(buf, 0, buf.size))
+            } finally {
+                ds.close()
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `read rejects calls during skip and rejects concurrent or re-entrant reads without exceeding DataSpec bounds`() {
+        val server = startLocalTlsServer(allowClientCancellationIo = true) {
+            LocalTlsReply(
+                statusLine = "200 OK",
+                headers = mapOf("Content-Type" to "audio/mpeg"),
+                body = "0123456789ABCDEF".toByteArray(StandardCharsets.UTF_8),
+            )
+        }
+        try {
+            val streamClient = buildTestTlsStreamClient(
+                publicServerPort = server.port,
+                dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
+            )
+
+            // 1. readDuringSkip: Calling read() inside onTransferStart AND inside skip's onBytesTransferred throws IllegalStateException.
+            val dsSkip = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
+            val startReadCaught = AtomicReference<Throwable?>(null)
+            val skipBytesReadCaught = AtomicReference<Throwable?>(null)
+            dsSkip.addTransferListener(object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+                    try {
+                        source.read(ByteArray(2), 0, 2)
+                    } catch (t: Throwable) {
+                        startReadCaught.set(t)
+                    }
+                }
+                override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                    if (skipBytesReadCaught.get() == null) {
+                        try {
+                            source.read(ByteArray(2), 0, 2)
+                        } catch (t: Throwable) {
+                            skipBytesReadCaught.set(t)
+                        }
+                    }
+                }
+                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+            })
+            try {
+                // position=4 on HTTP 200 triggers skipFully(4).
+                dsSkip.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/skip"), 4L, 6L))
+                assertTrue("Expected read() during onTransferStart to throw IllegalStateException", startReadCaught.get() is IllegalStateException)
+                assertTrue("Expected read() during skip onBytesTransferred to throw IllegalStateException", skipBytesReadCaught.get() is IllegalStateException)
+                assertEquals("456789", String(readAllFromDataSource(dsSkip), StandardCharsets.UTF_8))
+            } finally {
+                dsSkip.close()
+            }
+
+            // 2. boundedReadReentry: Re-entrant read() inside onBytesTransferred throws IllegalStateException
+            //    and never causes total returned bytes to exceed DataSpec.length (4).
+            val dsReentry = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
+            val reentryCaught = AtomicReference<Throwable?>(null)
+            dsReentry.addTransferListener(object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                    if (reentryCaught.get() == null) {
+                        try {
+                            source.read(ByteArray(4), 0, 4)
+                        } catch (t: Throwable) {
+                            reentryCaught.set(t)
+                        }
+                    }
+                }
+                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+            })
+            try {
+                assertEquals(4L, dsReentry.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/reentry"), 0L, 4L)))
+                val all = readAllFromDataSource(dsReentry)
+                assertEquals("0123", String(all, StandardCharsets.UTF_8))
+                assertTrue("Expected re-entrant read() to throw IllegalStateException", reentryCaught.get() is IllegalStateException)
+            } finally {
+                dsReentry.close()
+            }
+
+            // 3. twoReadersBoundedWithBarrier: Second concurrent reader while reader 1 is inside onBytesTransferred
+            //    is rejected immediately with IllegalStateException, and reader 1 finishes with exact 4-byte bound.
+            val dsTwo = WorldRadioHttpDataSource(streamClient, uriParser = JvmTestUri::of)
+            val reader1Entered = CountDownLatch(1)
+            val reader2Done = CountDownLatch(1)
+            val reader2Err = AtomicReference<Throwable?>(null)
+            dsTwo.addTransferListener(object : TransferListener {
+                override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+                override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+                    reader1Entered.countDown()
+                    assertTrue("Timed out waiting for concurrent reader 2", reader2Done.await(5, TimeUnit.SECONDS))
+                }
+                override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {}
+            })
+            val reader2 = Thread({
+                try {
+                    assertTrue(reader1Entered.await(5, TimeUnit.SECONDS))
+                    dsTwo.read(ByteArray(4), 0, 4)
+                } catch (t: Throwable) {
+                    reader2Err.set(t)
+                } finally {
+                    reader2Done.countDown()
+                }
+            }, "concurrent-reader-2").apply { isDaemon = true }
+            try {
+                assertEquals(4L, dsTwo.open(DataSpec(JvmTestUri.of("https://origin.radio.test:${server.port}/two"), 0L, 4L)))
+                reader2.start()
+                val all = readAllFromDataSource(dsTwo)
+                reader2.join(2_000L)
+                assertFalse(reader2.isAlive)
+                assertEquals("0123", String(all, StandardCharsets.UTF_8))
+                assertTrue("Expected concurrent second reader to throw IllegalStateException", reader2Err.get() is IllegalStateException)
+            } finally {
+                reader1Entered.countDown()
+                reader2Done.countDown()
+                dsTwo.close()
+                reader2.join(2_000L)
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun `compiled service AnalyticsListener drops late Station A icy playing metadata and error events after switch to B`() {
+        val genA = WorldRadioPlaybackBus.updateStationContext("Station A", "Tokyo, JP")
+        val itemA = MediaItem.Builder()
+            .setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(genA, "st-a"))
+            .build()
+        val genB = WorldRadioPlaybackBus.updateStationContext("Station B", "Paris, FR")
+        val itemB = MediaItem.Builder()
+            .setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(genB, "st-b"))
+            .build()
+
+        var playerState = Player.STATE_READY
+        var playerIsPlaying = true
+        var playerPlayWhenReady = true
+        var playerCurrentItem: MediaItem? = itemA
+        val fakePlayer = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, _ ->
+            when (method.name) {
+                "getPlaybackState" -> playerState
+                "isPlaying" -> playerIsPlaying
+                "getPlayWhenReady" -> playerPlayWhenReady
+                "getMediaItemCount" -> 1
+                "getCurrentMediaItem" -> playerCurrentItem
+                else -> defaultValueForReturnType(method.returnType)
+            }
+        } as Player
+
+        val bridge = WorldRadioPlayerEventBridge(fakePlayer)
+        val eventTimeA = singleWindowEventTime(itemA)
+        val eventTimeB = singleWindowEventTime(itemB)
+
+        val bufferingB = WorldRadioUiState(
+            isOnline = true,
+            playbackStatus = WorldRadioPlaybackStatus.BUFFERING,
+            networkMode = WorldRadioNetworkMode.STREAMING_HTTPS,
+            retryAttempt = 1,
+        )
+
+        // 1. actualServiceListenerLateIcy: late IcyInfo("Song A") from Station A MUST NOT pollute Station B!
+        bridge.onMetadata(eventTimeA, Metadata(IcyInfo("Song A".toByteArray(StandardCharsets.UTF_8), "Song A", null)))
+        assertEquals("", WorldRadioPlaybackBus.state.value.icyTitle)
+
+        // 2. actualServiceListenerLatePlaying: late STATE_READY / isPlaying=true from Station A MUST NOT flip B to PLAYING!
+        bridge.onPlaybackStateChanged(eventTimeA, Player.STATE_READY)
+        bridge.onIsPlayingChanged(eventTimeA, true)
+        val afterLatePlayA = WorldRadioPlaybackMachine.applyBusSnapshot(bufferingB, WorldRadioPlaybackBus.state.value, genB)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, afterLatePlayA.playbackStatus)
+        assertEquals(1, afterLatePlayA.retryAttempt)
+
+        // 3. delayedTitleUsingServiceCallbackGeneration: late MediaMetadata("Song A") and late error from A MUST be dropped!
+        bridge.onMediaMetadataChanged(eventTimeA, MediaMetadata.Builder().setTitle("Song A").build())
+        val seqBeforeErrA = WorldRadioPlaybackBus.state.value.lastErrorSeq
+        bridge.onPlayerError(eventTimeA, TestPlaybackException("late-err-a", PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        assertEquals("", WorldRadioPlaybackBus.state.value.icyTitle)
+        assertEquals("Late Station A error must NOT increment lastErrorSeq or auto-skip B", seqBeforeErrA, WorldRadioPlaybackBus.state.value.lastErrorSeq)
+
+        // 4. Genuine Station B events ARE accepted cleanly.
+        playerCurrentItem = itemB
+        bridge.onPlaybackStateChanged(eventTimeB, Player.STATE_READY)
+        bridge.onIsPlayingChanged(eventTimeB, true)
+        bridge.onMetadata(eventTimeB, Metadata(IcyInfo("Song B".toByteArray(StandardCharsets.UTF_8), "Song B", null)))
+        val afterB = WorldRadioPlaybackMachine.applyBusSnapshot(bufferingB, WorldRadioPlaybackBus.state.value, genB)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, afterB.playbackStatus)
+        assertEquals("Song B", afterB.icyTitle)
+        assertEquals(0, afterB.retryAttempt)
+
+        // 5. Genuine Station B error increments lastErrorSeq tagged with genB.
+        bridge.onPlayerError(eventTimeB, TestPlaybackException("real-err-b", PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+        assertEquals(seqBeforeErrA + 1L, WorldRadioPlaybackBus.state.value.lastErrorSeq)
+        assertEquals(genB, WorldRadioPlaybackBus.state.value.lastErrorGeneration)
+    }
+
+    @Test
+    fun `service reset transitions playing UI to IDLE preserving ambient and error and offline clears bus title`() {
+        // [P2-5] serviceResetWhilePlaying: PLAYING with "Before reset" -> bus.reset() -> IDLE with cleared title.
+        val gen1 = WorldRadioPlaybackBus.updateStationContext("FIP Paris", "Paris, FR")
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_READY, isPlaying = true, playWhenReady = true, expectedGeneration = gen1)
+        WorldRadioPlaybackBus.updateIcyTitle("Before reset", expectedGeneration = gen1)
+
+        val playing = WorldRadioUiState(
+            isOnline = true,
+            playbackStatus = WorldRadioPlaybackStatus.PLAYING,
+            networkMode = WorldRadioNetworkMode.STREAMING_HTTPS,
+            icyTitle = "Before reset",
+            retryAttempt = 1,
+        )
+        WorldRadioPlaybackBus.reset()
+        val afterReset = WorldRadioPlaybackMachine.applyBusSnapshot(playing, WorldRadioPlaybackBus.state.value, gen1)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, afterReset.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.IDLE, afterReset.networkMode)
+        assertEquals("", afterReset.icyTitle)
+        assertEquals(0, afterReset.retryAttempt)
+
+        // Service reset MUST preserve active local ambient playback and terminal ERROR state.
+        val ambient = playing.copy(
+            ambientPlaying = true,
+            playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
+            networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
+            icyTitle = "",
+        )
+        assertEquals(ambient, WorldRadioPlaybackMachine.applyBusSnapshot(ambient, WorldRadioPlaybackBus.state.value, gen1))
+
+        val errored = playing.copy(
+            playbackStatus = WorldRadioPlaybackStatus.ERROR,
+            playbackReason = WorldRadioPlaybackReason.ALL_RETRIES_FAILED,
+            networkMode = WorldRadioNetworkMode.IDLE,
+            icyTitle = "Stale",
+        )
+        val afterResetError = WorldRadioPlaybackMachine.applyBusSnapshot(errored, WorldRadioPlaybackBus.state.value, gen1)
+        assertEquals(WorldRadioPlaybackStatus.ERROR, afterResetError.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.ALL_RETRIES_FAILED, afterResetError.playbackReason)
+        assertEquals("", afterResetError.icyTitle)
+
+        // [P3-2] offlineThenOnlineSameBus: going offline clears bus title too so reconnecting on same generation
+        // with BUFFERING cannot resurrect "Before disconnect" without fresh ICY metadata.
+        val gen2 = WorldRadioPlaybackBus.updateStationContext("Tokyo Jazz", "Tokyo, JP")
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_READY, isPlaying = true, playWhenReady = true, expectedGeneration = gen2)
+        WorldRadioPlaybackBus.updateIcyTitle("Before disconnect", expectedGeneration = gen2)
+        assertEquals("Before disconnect", WorldRadioPlaybackBus.state.value.icyTitle)
+
+        val offlineUi = WorldRadioPlaybackMachine.applyNetworkOnlineChange(
+            playing.copy(icyTitle = "Before disconnect"),
+            online = false,
+        )
+        WorldRadioPlaybackBus.clearIcyTitle()
+        assertEquals("", offlineUi.icyTitle)
+        assertEquals("", WorldRadioPlaybackBus.state.value.icyTitle)
+
+        val onlineAgainUi = WorldRadioPlaybackMachine.applyNetworkOnlineChange(offlineUi, online = true)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(Player.STATE_BUFFERING, isPlaying = false, playWhenReady = true, expectedGeneration = gen2)
+        val bufferingAfterReconnect = WorldRadioPlaybackMachine.applyBusSnapshot(onlineAgainUi, WorldRadioPlaybackBus.state.value, gen2)
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, bufferingAfterReconnect.playbackStatus)
+        assertEquals("Reconnect buffering must NEVER resurrect stale pre-disconnect title", "", bufferingAfterReconnect.icyTitle)
+    }
+
+    @Test
+    fun `tls hostname verification rejects trusted certificate with mismatched SAN hostname`() {
+        // Server presents a certificate trusted by client TrustManager, but its SAN is ONLY other.radio.test.
+        val wrongHostServer = startRawLocalTlsServer(
+            sslContext = testTlsFixture.wrongHostServerSslContext,
+            allowClientCancellationIo = true,
+        ) { _, out ->
+            out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK".toByteArray(StandardCharsets.US_ASCII))
+            out.flush()
+        }
+        try {
+            val streamClient = buildTestTlsStreamClient(
+                publicServerPort = wrongHostServer.port,
+                dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
+            )
+            try {
+                streamClient.openStream("https://origin.radio.test:${wrongHostServer.port}/stream")
+                fail("Expected SSLPeerUnverifiedException when dialing origin.radio.test against other.radio.test cert")
+            } catch (_: SSLPeerUnverifiedException) {
+                // Expected: hostname verification rejected mismatched SAN despite trusted cert chain.
+            }
+        } finally {
+            wrongHostServer.close()
+        }
+    }
+
+    @Test
+    fun `serverReportsNonCancellationIoError fails close when handler throws unexpected IOException`() {
+        val server = startRawLocalTlsServer(allowClientCancellationIo = false) { _, _ ->
+            throw java.io.IOException("synthetic-handler-io-failure")
+        }
+        val streamClient = buildTestTlsStreamClient(
+            publicServerPort = server.port,
+            dnsOverrides = mapOf("origin.radio.test" to listOf(SYNTHETIC_PUBLIC_IP)),
+        )
+        runCatching {
+            streamClient.openStream("https://origin.radio.test:${server.port}/trigger-error").use {}
+        }
+        try {
+            server.close()
+            fail("Expected server.close() to report non-cancellation handler IOException")
+        } catch (err: AssertionError) {
+            assertTrue(
+                "Expected AssertionError mentioning synthetic-handler-io-failure, got: ${err.message}",
+                err.message.orEmpty().contains("synthetic-handler-io-failure"),
+            )
+        }
+    }
+
+    private class TestPlaybackException(
+        message: String,
+        errorCode: Int,
+    ) : PlaybackException(message, null, errorCode, JvmTestUri.emptyBundle(), 0L)
+
+    private fun singleWindowEventTime(mediaItem: MediaItem): AnalyticsListener.EventTime {
+        val timeline = object : Timeline() {
+            override fun getWindowCount(): Int = 1
+            override fun getWindow(windowIndex: Int, window: Window, defaultPositionProjectionUs: Long): Window {
+                window.set(
+                    /* uid = */ mediaItem.mediaId,
+                    /* mediaItem = */ mediaItem,
+                    /* manifest = */ null,
+                    /* presentationStartTimeMs = */ C.TIME_UNSET,
+                    /* windowStartTimeMs = */ C.TIME_UNSET,
+                    /* elapsedRealtimeEpochOffsetMs = */ C.TIME_UNSET,
+                    /* isSeekable = */ false,
+                    /* isDynamic = */ true,
+                    /* liveConfiguration = */ null,
+                    /* defaultPositionUs = */ 0L,
+                    /* durationUs = */ C.TIME_UNSET,
+                    /* firstPeriodIndex = */ 0,
+                    /* lastPeriodIndex = */ 0,
+                    /* positionInFirstPeriodUs = */ 0L,
+                )
+                return window
+            }
+            override fun getPeriodCount(): Int = 1
+            override fun getPeriod(periodIndex: Int, period: Period, setIds: Boolean): Period =
+                period.set(mediaItem.mediaId, mediaItem.mediaId, 0, C.TIME_UNSET, 0L)
+            override fun getIndexOfPeriod(uid: Any): Int = if (uid == mediaItem.mediaId) 0 else C.INDEX_UNSET
+            override fun getUidOfPeriod(periodIndex: Int): Any = mediaItem.mediaId
+        }
+        return AnalyticsListener.EventTime(
+            /* realtimeMs = */ 1L,
+            /* timeline = */ timeline,
+            /* windowIndex = */ 0,
+            /* mediaPeriodId = */ null,
+            /* eventPlaybackPositionMs = */ 0L,
+            /* currentTimeline = */ timeline,
+            /* currentWindowIndex = */ 0,
+            /* currentMediaPeriodId = */ null,
+            /* currentPlaybackPositionMs = */ 0L,
+            /* totalBufferedDurationMs = */ 0L,
+        )
+    }
+
+    private fun defaultValueForReturnType(returnType: Class<*>): Any? = when (returnType) {
+        java.lang.Boolean.TYPE -> false
+        java.lang.Integer.TYPE -> 0
+        java.lang.Long.TYPE -> 0L
+        java.lang.Float.TYPE -> 0f
+        java.lang.Double.TYPE -> 0.0
+        else -> null
+    }
+
     private fun recordingListener(target: MutableList<String>): TransferListener = object : TransferListener {
         override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
             target.add("init")
@@ -1782,6 +2380,7 @@ class WorldRadioTransportSecurityTest {
     private class LocalTlsServer(
         private val serverSocket: SSLServerSocket,
         private val running: AtomicBoolean,
+        private val shuttingDown: AtomicBoolean,
         private val acceptThread: Thread,
         private val acceptedSockets: CopyOnWriteArrayList<Socket>,
         private val workerThreads: CopyOnWriteArrayList<Thread>,
@@ -1790,27 +2389,34 @@ class WorldRadioTransportSecurityTest {
         val port: Int get() = serverSocket.localPort
 
         override fun close() {
+            shuttingDown.set(true)
             running.set(false)
+            // 1. Close listening ServerSocket and join acceptThread BEFORE iterating acceptedSockets
+            //    so no newly accepted socket can slip past cleanup.
             runCatching { serverSocket.close() }
+            runCatching { acceptThread.join(2_000L) }
+            // 2. Close every accepted socket and join all worker threads (socket soTimeout <= join timeout).
             for (sock in acceptedSockets) {
                 runCatching { sock.close() }
             }
-            runCatching { acceptThread.join(2_000L) }
             for (worker in workerThreads) {
                 runCatching { worker.join(2_000L) }
             }
             assertFalse("LocalTlsServer accept thread must terminate cleanly", acceptThread.isAlive)
             val aliveWorkers = workerThreads.filter { it.isAlive }
             assertTrue("All LocalTlsServer worker threads must terminate cleanly (alive=${aliveWorkers.size})", aliveWorkers.isEmpty())
-            assertTrue(
-                "Unexpected TLS server worker errors: ${workerErrors.map { it.toString() }}",
-                workerErrors.isEmpty(),
-            )
+            if (workerErrors.isNotEmpty()) {
+                val first = workerErrors.first()
+                throw AssertionError("Unexpected TLS server worker errors (${workerErrors.size}): $first", first)
+            }
         }
     }
 
-    private fun startLocalTlsServer(handler: (CapturedHttpRequest) -> LocalTlsReply): LocalTlsServer =
-        startRawLocalTlsServer { reqLine, out ->
+    private fun startLocalTlsServer(
+        allowClientCancellationIo: Boolean = false,
+        handler: (CapturedHttpRequest) -> LocalTlsReply,
+    ): LocalTlsServer =
+        startRawLocalTlsServer(allowClientCancellationIo = allowClientCancellationIo) { reqLine, out ->
             val parts = reqLine.split(' ')
             val method = parts.getOrElse(0) { "GET" }
             val path = parts.getOrElse(1) { "/" }
@@ -1834,11 +2440,16 @@ class WorldRadioTransportSecurityTest {
     private val currentParsedHeaders = ThreadLocal<Map<String, String>>()
     private val currentServerPort = ThreadLocal<Int>()
 
-    private fun startRawLocalTlsServer(handler: (reqLine: String, out: OutputStream) -> Unit): LocalTlsServer {
-        val srv = testTlsFixture.serverSslContext.serverSocketFactory
+    private fun startRawLocalTlsServer(
+        sslContext: SSLContext = testTlsFixture.serverSslContext,
+        allowClientCancellationIo: Boolean = false,
+        handler: (reqLine: String, out: OutputStream) -> Unit,
+    ): LocalTlsServer {
+        val srv = sslContext.serverSocketFactory
             .createServerSocket(0, 16, InetAddress.getByName("127.0.0.1")) as SSLServerSocket
         srv.enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
         val running = AtomicBoolean(true)
+        val shuttingDown = AtomicBoolean(false)
         val acceptedSockets = CopyOnWriteArrayList<Socket>()
         val workerThreads = CopyOnWriteArrayList<Thread>()
         val workerErrors = CopyOnWriteArrayList<Throwable>()
@@ -1854,7 +2465,7 @@ class WorldRadioTransportSecurityTest {
                 val worker = Thread({
                     try {
                         sock.use { conn ->
-                            conn.soTimeout = 3_000
+                            conn.soTimeout = 1_500
                             val reader = BufferedReader(InputStreamReader(conn.getInputStream(), StandardCharsets.US_ASCII))
                             val reqLine = reader.readLine() ?: return@use
                             val headers = LinkedHashMap<String, String>()
@@ -1877,8 +2488,9 @@ class WorldRadioTransportSecurityTest {
                             }
                         }
                     } catch (t: Throwable) {
-                        // Ignore expected socket abort/EOF exceptions from client cancellations or server shutdown.
-                        if (t !is java.io.IOException) {
+                        val expectedTeardownIo = t is java.io.IOException &&
+                            (shuttingDown.get() || allowClientCancellationIo)
+                        if (!expectedTeardownIo) {
                             workerErrors.add(t)
                         }
                     }
@@ -1888,12 +2500,13 @@ class WorldRadioTransportSecurityTest {
             }
         }, "world-radio-tls-accept").apply { isDaemon = true }
         acceptThread.start()
-        return LocalTlsServer(srv, running, acceptThread, acceptedSockets, workerThreads, workerErrors)
+        return LocalTlsServer(srv, running, shuttingDown, acceptThread, acceptedSockets, workerThreads, workerErrors)
     }
 
     private data class EphemeralTlsFixture(
         val tempDir: File,
         val serverSslContext: SSLContext,
+        val wrongHostServerSslContext: SSLContext,
         val clientSslContext: SSLContext,
         val trustManager: X509TrustManager,
     ) : AutoCloseable {
@@ -1912,13 +2525,72 @@ class WorldRadioTransportSecurityTest {
         @BeforeClass
         fun setUpTlsFixture() {
             val dir = Files.createTempDirectory("lingerx-worldradio-tls-test").toFile()
-            val keystoreFile = File(dir, "test-radio.p12")
             val password = "test-ephemeral-password".toCharArray()
             val keytoolBin = resolveKeytoolPath()
+
+            val primaryKeystoreFile = File(dir, "test-radio.p12")
+            generateEphemeralKeystore(
+                keytoolBin = keytoolBin,
+                keystoreFile = primaryKeystoreFile,
+                alias = "radio",
+                password = password,
+                dname = "CN=origin.radio.test",
+                sanExt = "SAN=dns:origin.radio.test,dns:cdn.radio.test,dns:rebind.radio.test,ip:127.0.0.1",
+            )
+            val wrongHostKeystoreFile = File(dir, "test-wrong-host.p12")
+            generateEphemeralKeystore(
+                keytoolBin = keytoolBin,
+                keystoreFile = wrongHostKeystoreFile,
+                alias = "wronghost",
+                password = password,
+                dname = "CN=other.radio.test",
+                sanExt = "SAN=dns:other.radio.test",
+            )
+
+            val primaryKs = KeyStore.getInstance("PKCS12")
+            primaryKeystoreFile.inputStream().use { primaryKs.load(it, password) }
+            val wrongHostKs = KeyStore.getInstance("PKCS12")
+            wrongHostKeystoreFile.inputStream().use { wrongHostKs.load(it, password) }
+
+            // Client TrustStore trusts BOTH certificates so wrong-host test exercises hostname verification strictly.
+            val trustKs = KeyStore.getInstance("PKCS12").apply { load(null, password) }
+            trustKs.setCertificateEntry("radio", primaryKs.getCertificate("radio"))
+            trustKs.setCertificateEntry("wronghost", wrongHostKs.getCertificate("wronghost"))
+
+            val primaryKmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(primaryKs, password)
+            }
+            val wrongHostKmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(wrongHostKs, password)
+            }
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(trustKs)
+            }
+            val tm = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+            val serverCtx = SSLContext.getInstance("TLS").apply {
+                init(primaryKmf.keyManagers, null, null)
+            }
+            val wrongHostServerCtx = SSLContext.getInstance("TLS").apply {
+                init(wrongHostKmf.keyManagers, null, null)
+            }
+            val clientCtx = SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(tm), null)
+            }
+            testTlsFixture = EphemeralTlsFixture(dir, serverCtx, wrongHostServerCtx, clientCtx, tm)
+        }
+
+        private fun generateEphemeralKeystore(
+            keytoolBin: String,
+            keystoreFile: File,
+            alias: String,
+            password: CharArray,
+            dname: String,
+            sanExt: String,
+        ) {
             val proc = ProcessBuilder(
                 keytoolBin,
                 "-genkeypair",
-                "-alias", "radio",
+                "-alias", alias,
                 "-keyalg", "EC",
                 "-groupname", "secp256r1",
                 "-sigalg", "SHA256withECDSA",
@@ -1927,30 +2599,12 @@ class WorldRadioTransportSecurityTest {
                 "-keystore", keystoreFile.absolutePath,
                 "-storepass", String(password),
                 "-keypass", String(password),
-                "-dname", "CN=origin.radio.test",
-                "-ext", "SAN=dns:origin.radio.test,dns:cdn.radio.test,dns:rebind.radio.test,ip:127.0.0.1",
+                "-dname", dname,
+                "-ext", sanExt,
             ).redirectErrorStream(true).start()
             val out = proc.inputStream.bufferedReader().readText()
             val exit = proc.waitFor()
             assertEquals("keytool failed: $out", 0, exit)
-
-            val ks = KeyStore.getInstance("PKCS12")
-            keystoreFile.inputStream().use { ks.load(it, password) }
-
-            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-                init(ks, password)
-            }
-            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
-                init(ks)
-            }
-            val tm = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-            val serverCtx = SSLContext.getInstance("TLS").apply {
-                init(kmf.keyManagers, null, null)
-            }
-            val clientCtx = SSLContext.getInstance("TLS").apply {
-                init(null, arrayOf(tm), null)
-            }
-            testTlsFixture = EphemeralTlsFixture(dir, serverCtx, clientCtx, tm)
         }
 
         @JvmStatic

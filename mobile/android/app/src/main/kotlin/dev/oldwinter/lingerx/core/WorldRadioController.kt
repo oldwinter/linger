@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -67,7 +68,7 @@ class WorldRadioController(
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
-    private var pendingPlayStation: WorldRadioStation? = null
+    private var pendingPlayRequest: Pair<WorldRadioStation, Long>? = null
 
     private var bufferWatchdogJob: Job? = null
     private var tickerJob: Job? = null
@@ -88,10 +89,10 @@ class WorldRadioController(
 
     private val ambientEngine = WorldRadioAmbientEngine(appContext) {
         scope.launch(Dispatchers.Main) {
-            _state.update { st ->
+            val committed = _state.updateAndGet { st ->
                 if (!st.ambientPlaying) st else WorldRadioPlaybackMachine.applyStopAmbient(st)
             }
-            syncTimersLoop()
+            syncTimersLoop(committed)
         }
     }
 
@@ -152,13 +153,13 @@ class WorldRadioController(
             is WorldRadioPlaybackMachine.PlaybackGateDecision.Deny -> {
                 stopExoPlayerOnly()
                 bufferWatchdogJob?.cancel()
-                _state.update { st ->
+                val committed = _state.updateAndGet { st ->
                     WorldRadioPlaybackMachine.applyPlayRequestDenied(st, station, decision)
                 }
                 if (decision.reason == WorldRadioPlaybackReason.NON_HTTPS_BLOCKED) {
                     showToast(strings(R.string.world_radio_err_non_https), true)
                 }
-                syncTimersLoop()
+                syncTimersLoop(committed)
             }
 
             is WorldRadioPlaybackMachine.PlaybackGateDecision.AllowHttps -> {
@@ -168,7 +169,7 @@ class WorldRadioController(
                 recordRecentUuid(station.stationUuid)
                 val nextAutoRoamSec = current.prefs.autoRoamMinutes * 60
                 val attempt = if (resetRetries) 0 else current.retryAttempt
-                _state.update { st ->
+                val committed = _state.updateAndGet { st ->
                     st.copy(
                         currentStation = station,
                         ambientPlaying = false,
@@ -184,13 +185,14 @@ class WorldRadioController(
                         networkMode = WorldRadioNetworkMode.STREAMING_HTTPS,
                     )
                 }
-                activeStreamGeneration = WorldRadioPlaybackBus.updateStationContext(
+                val streamGen = WorldRadioPlaybackBus.updateStationContext(
                     name = station.name,
                     location = listOf(station.city, station.country).filter { it.isNotBlank() }.joinToString(", "),
                 )
-                startBufferingWatchdog(station)
-                dispatchToMediaController(station)
-                syncTimersLoop()
+                activeStreamGeneration = streamGen
+                startBufferingWatchdog(station, expectedGeneration = streamGen)
+                dispatchToMediaController(station, streamGeneration = streamGen)
+                syncTimersLoop(committed)
             }
         }
     }
@@ -205,7 +207,7 @@ class WorldRadioController(
         if (st.playbackStatus == WorldRadioPlaybackStatus.PLAYING || st.playbackStatus == WorldRadioPlaybackStatus.BUFFERING) {
             bufferWatchdogJob?.cancel()
             mc?.pause()
-            _state.update {
+            val committed = _state.updateAndGet {
                 it.copy(
                     playbackStatus = WorldRadioPlaybackStatus.PAUSED,
                     playbackReason = WorldRadioPlaybackReason.NONE,
@@ -213,7 +215,7 @@ class WorldRadioController(
                     networkMode = WorldRadioNetworkMode.IDLE,
                 )
             }
-            syncTimersLoop()
+            syncTimersLoop(committed)
             return
         }
         val target = st.currentStation ?: st.filteredStations.firstOrNull() ?: st.allStations.firstOrNull()
@@ -227,7 +229,7 @@ class WorldRadioController(
     fun roamNext(autoTriggered: Boolean = false) {
         val st = _state.value
         if (st.isEffectivelyOffline) {
-            _state.update {
+            val committed = _state.updateAndGet {
                 it.copy(
                     playbackStatus = if (it.ambientPlaying) {
                         WorldRadioPlaybackStatus.AMBIENT_LOCAL
@@ -244,7 +246,7 @@ class WorldRadioController(
                     },
                 )
             }
-            syncTimersLoop()
+            syncTimersLoop(committed)
             return
         }
         val pool = st.filteredStations.ifEmpty { st.allStations }
@@ -285,7 +287,7 @@ class WorldRadioController(
         stopExoPlayerOnly()
         bufferWatchdogJob?.cancel()
         if (ambientEngine.start()) {
-            _state.update {
+            val committed = _state.updateAndGet {
                 it.copy(
                     ambientPlaying = true,
                     playbackStatus = WorldRadioPlaybackStatus.AMBIENT_LOCAL,
@@ -295,30 +297,30 @@ class WorldRadioController(
                     networkMode = WorldRadioNetworkMode.LOCAL_AMBIENT,
                 )
             }
-            syncTimersLoop()
+            syncTimersLoop(committed)
         }
     }
 
     fun stopAmbient() {
         ambientEngine.stop()
-        _state.update { WorldRadioPlaybackMachine.applyStopAmbient(it) }
-        syncTimersLoop()
+        val committed = _state.updateAndGet { WorldRadioPlaybackMachine.applyStopAmbient(it) }
+        syncTimersLoop(committed)
     }
 
     fun setAirGappedMode(enabled: Boolean) {
         if (!enabled) {
             refreshNetworkStatus()
         }
-        // Update controller state first so any error emitted when in-flight sockets cancel
-        // observes airGappedMode=true, then propagate fail-closed to the playback service
+        // Update controller state atomically first so any error emitted when in-flight sockets
+        // cancel observes airGappedMode=true, then propagate fail-closed to the playback service
         // BEFORE stopping ExoPlayer so sockets abort immediately and MediaSession cannot resume.
-        _state.update { st -> WorldRadioPlaybackMachine.applyAirGappedMode(st, enabled) }
+        val committed = _state.updateAndGet { st -> WorldRadioPlaybackMachine.applyAirGappedMode(st, enabled) }
         WorldRadioPlaybackBus.setAirGapped(enabled)
         if (enabled) {
             stopExoPlayerOnly()
             bufferWatchdogJob?.cancel()
         }
-        syncTimersLoop()
+        syncTimersLoop(committed)
     }
 
     fun setLanguageFilterMode(mode: WorldRadioLanguageFilterMode) {
@@ -582,27 +584,34 @@ class WorldRadioController(
     private fun observePlaybackBus() {
         scope.launch(Dispatchers.Main) {
             WorldRadioPlaybackBus.state.collect { bus ->
-                val cur = _state.value
-                if (cur.ambientPlaying) return@collect
-
                 if (bus.lastErrorSeq > lastObservedErrorSeq) {
                     lastObservedErrorSeq = bus.lastErrorSeq
-                    handleActiveStreamFailure()
+                    val activeGen = activeStreamGeneration
+                    if (activeGen > 0L && bus.lastErrorGeneration == activeGen && !_state.value.ambientPlaying) {
+                        handleActiveStreamFailure(expectedGeneration = activeGen)
+                    }
                     return@collect
                 }
 
-                val next = WorldRadioPlaybackMachine.applyBusSnapshot(
-                    state = cur,
-                    bus = bus,
-                    activeStreamGeneration = activeStreamGeneration,
-                )
-                if (next.playbackStatus == WorldRadioPlaybackStatus.PLAYING) {
+                val expectedGen = activeStreamGeneration
+                val isServiceReset = !bus.streamActive &&
+                    bus.resetGeneration > 0L &&
+                    expectedGen > 0L &&
+                    bus.resetGeneration >= expectedGen
+                val committed = _state.updateAndGet { cur ->
+                    WorldRadioPlaybackMachine.applyBusSnapshot(
+                        state = cur,
+                        bus = bus,
+                        activeStreamGeneration = expectedGen,
+                    )
+                }
+                if (isServiceReset && !committed.ambientPlaying) {
+                    activeStreamGeneration = 0L
+                    bufferWatchdogJob?.cancel()
+                } else if (committed.playbackStatus == WorldRadioPlaybackStatus.PLAYING) {
                     bufferWatchdogJob?.cancel()
                 }
-                if (next != cur) {
-                    _state.value = next
-                }
-                syncTimersLoop()
+                syncTimersLoop(committed)
             }
         }
 
@@ -613,26 +622,28 @@ class WorldRadioController(
         }
     }
 
-    private fun startBufferingWatchdog(station: WorldRadioStation) {
+    private fun startBufferingWatchdog(station: WorldRadioStation, expectedGeneration: Long) {
         bufferWatchdogJob?.cancel()
         bufferWatchdogJob = scope.launch(Dispatchers.Main) {
             delay(WorldRadioPlaybackMachine.BUFFER_TIMEOUT_MS)
             val st = _state.value
-            if (st.playbackStatus == WorldRadioPlaybackStatus.BUFFERING &&
+            if (activeStreamGeneration == expectedGeneration &&
+                st.playbackStatus == WorldRadioPlaybackStatus.BUFFERING &&
                 st.currentStation?.stationUuid == station.stationUuid
             ) {
-                handleActiveStreamFailure()
+                handleActiveStreamFailure(expectedGeneration = expectedGeneration)
             }
         }
     }
 
-    private fun handleActiveStreamFailure() {
+    private fun handleActiveStreamFailure(expectedGeneration: Long? = null) {
+        if (expectedGeneration != null && expectedGeneration != activeStreamGeneration) return
         bufferWatchdogJob?.cancel()
         val st = _state.value
         val failed = st.currentStation ?: return
         if (st.isEffectivelyOffline) {
             stopExoPlayerOnly()
-            _state.update {
+            val committed = _state.updateAndGet {
                 it.copy(
                     playbackStatus = WorldRadioPlaybackStatus.OFFLINE_BLOCKED,
                     playbackReason = WorldRadioPlaybackReason.OFFLINE_AIRGAPPED,
@@ -641,7 +652,7 @@ class WorldRadioController(
                     networkMode = WorldRadioNetworkMode.OFFLINE_BLOCKED,
                 )
             }
-            syncTimersLoop()
+            syncTimersLoop(committed)
             return
         }
 
@@ -668,7 +679,7 @@ class WorldRadioController(
             is WorldRadioPlaybackMachine.FailureRecoveryDecision.StopWithError -> {
                 failedSessionUuids.addAll(decision.failedUuids)
                 stopExoPlayerOnly()
-                _state.update {
+                val committed = _state.updateAndGet {
                     it.copy(
                         playbackStatus = WorldRadioPlaybackStatus.ERROR,
                         playbackReason = decision.reason,
@@ -677,18 +688,18 @@ class WorldRadioController(
                         networkMode = WorldRadioNetworkMode.IDLE,
                     )
                 }
-                syncTimersLoop()
+                syncTimersLoop(committed)
             }
         }
     }
 
-    private fun dispatchToMediaController(station: WorldRadioStation) {
+    private fun dispatchToMediaController(station: WorldRadioStation, streamGeneration: Long) {
         val existing = mediaController
         if (existing != null) {
-            applyStationToController(existing, station)
+            applyStationToController(existing, station, streamGeneration)
             return
         }
-        pendingPlayStation = station
+        pendingPlayRequest = station to streamGeneration
         if (controllerFuture != null) return
 
         val token = SessionToken(appContext, ComponentName(appContext, WorldRadioPlaybackService::class.java))
@@ -699,32 +710,44 @@ class WorldRadioController(
                 val mc = runCatching { future.get() }.getOrNull()
                 if (mc != null) {
                     mediaController = mc
-                    val pending = pendingPlayStation
-                    pendingPlayStation = null
-                    if (_state.value.airGappedMode) {
+                    val pending = pendingPlayRequest
+                    pendingPlayRequest = null
+                    val currentState = _state.value
+                    if (currentState.airGappedMode) {
                         runCatching {
                             mc.pause()
                             mc.stop()
                             mc.clearMediaItems()
                         }
-                    } else if (pending != null && !_state.value.ambientPlaying && !_state.value.isEffectivelyOffline) {
-                        applyStationToController(mc, pending)
+                    } else if (pending != null &&
+                        pending.second == activeStreamGeneration &&
+                        !currentState.ambientPlaying &&
+                        !currentState.isEffectivelyOffline
+                    ) {
+                        applyStationToController(mc, pending.first, pending.second)
                     }
                 } else {
                     controllerFuture = null
-                    handleActiveStreamFailure()
+                    val pendingGen = pendingPlayRequest?.second
+                    pendingPlayRequest = null
+                    handleActiveStreamFailure(expectedGeneration = pendingGen)
                 }
             },
             ContextCompat.getMainExecutor(appContext),
         )
     }
 
-    private fun applyStationToController(controller: MediaController, station: WorldRadioStation) {
+    private fun applyStationToController(
+        controller: MediaController,
+        station: WorldRadioStation,
+        streamGeneration: Long,
+    ) {
         if (!station.isPlayableOnAndroid) return
         val safeStreamUrl = WorldRadioUrlGuard.validateHttpsStreamUrl(station.url) ?: return
         val subtitle = listOf(station.city, station.country).filter { it.isNotBlank() }.joinToString(", ")
         val item = MediaItem.Builder()
-            .setMediaId(station.stationUuid)
+            .setMediaId(WorldRadioPlaybackBus.encodeStreamMediaId(streamGeneration, station.stationUuid))
+            .setTag(streamGeneration)
             .setUri(safeStreamUrl)
             .setMediaMetadata(
                 MediaMetadata.Builder()
@@ -740,7 +763,7 @@ class WorldRadioController(
     }
 
     private fun stopExoPlayerOnly() {
-        pendingPlayStation = null
+        pendingPlayRequest = null
         activeStreamGeneration = WorldRadioPlaybackBus.clearActiveStreamMetadata()
         mediaController?.let { mc ->
             runCatching {
@@ -755,8 +778,8 @@ class WorldRadioController(
         status == WorldRadioPlaybackStatus.PLAYING ||
             status == WorldRadioPlaybackStatus.AMBIENT_LOCAL
 
-    private fun syncTimersLoop() {
-        if (isPlayingAny(_state.value.playbackStatus)) {
+    private fun syncTimersLoop(snapshot: WorldRadioUiState = _state.value) {
+        if (isPlayingAny(snapshot.playbackStatus)) {
             if (tickerJob?.isActive != true) {
                 startTimersLoop()
             }
@@ -976,11 +999,14 @@ class WorldRadioController(
                 caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
             }.getOrDefault(true)
         }
-        _state.update { st -> WorldRadioPlaybackMachine.applyNetworkOnlineChange(st, online) }
+        val committed = _state.updateAndGet { st -> WorldRadioPlaybackMachine.applyNetworkOnlineChange(st, online) }
+        if (!online) {
+            WorldRadioPlaybackBus.clearIcyTitle()
+        }
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            syncTimersLoop()
+            syncTimersLoop(committed)
         } else {
-            scope.launch(Dispatchers.Main) { syncTimersLoop() }
+            scope.launch(Dispatchers.Main) { syncTimersLoop(_state.value) }
         }
     }
 
