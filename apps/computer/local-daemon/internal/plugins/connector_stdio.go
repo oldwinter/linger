@@ -52,23 +52,38 @@ type stdioRPCResult struct {
 }
 
 func startStdioMCPSession(ctx context.Context, execPath string, args []string, env map[string]string) (*stdioRPCSession, error) {
+	s, err, closeErr := startStdioMCPSessionAttached(ctx, execPath, args, env, nil)
+	if err != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+	return s, nil
+}
+
+func startStdioMCPSessionAttached(
+	ctx context.Context,
+	execPath string,
+	args []string,
+	env map[string]string,
+	onSession func(*stdioRPCSession),
+) (session *stdioRPCSession, err error, closeErr error) {
 	s, err := startStdioRPC(ctx, execPath, args, env)
 	if err != nil {
-		return nil, err
+		return nil, err, nil
+	}
+	if onSession != nil {
+		onSession(s)
 	}
 	initCtx, cancel := context.WithTimeout(ctx, defaultConnectorTimeout)
 	defer cancel()
 	initResult, err := s.call(initCtx, "initialize", mcpInitializeParams())
 	if err != nil {
-		_ = s.close()
-		return nil, err
+		return nil, err, s.close()
 	}
 	s.authorization = browserAuthorizationState(initResult)
 	if err := s.write(initCtx, mcpRequest{Method: "notifications/initialized", Params: map[string]any{}}); err != nil {
-		_ = s.close()
-		return nil, err
+		return nil, err, s.close()
 	}
-	return s, nil
+	return s, nil, nil
 }
 
 // startStdioRPC owns only framing and child process cleanup. Protocol handshakes belong to callers.
@@ -125,19 +140,21 @@ func (s *stdioRPCSession) readLoop() {
 		// The sole reader owns Wait and releases the whole process group.
 		_ = process.Wait(s.cmd)
 		// A close deadline belongs to its caller. Retain the OS handles and
-		// keep reaping verified descendants until the entire group exits.
-		for delay := 10 * time.Millisecond; !process.WaitEmpty(s.cmd, 0); delay = min(2*delay, time.Second) {
-			_ = process.Signal(s.cmd, syscall.SIGKILL)
-			if s.lineageOpID != "" {
-				process.ReapOperationLineage(s.lineageOpID, "")
+		// keep reaping verified descendants until the entire group and any
+		// tracked cross-PGID descendants actually exit.
+		for delay := 10 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+			groupEmpty := process.WaitEmpty(s.cmd, 0)
+			if !groupEmpty {
+				_ = process.Signal(s.cmd, syscall.SIGKILL)
 			}
-			if process.WaitEmpty(s.cmd, 0) {
+			lineageRemaining := 0
+			if s.lineageOpID != "" {
+				lineageRemaining = process.ReapOperationLineage(s.lineageOpID, "").Remaining
+			}
+			if (groupEmpty || process.WaitEmpty(s.cmd, 0)) && lineageRemaining == 0 {
 				break
 			}
 			time.Sleep(delay)
-		}
-		if s.lineageOpID != "" {
-			process.ReapOperationLineage(s.lineageOpID, "")
 		}
 		process.Release(s.cmd)
 		close(s.reaped)

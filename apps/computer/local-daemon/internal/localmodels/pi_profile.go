@@ -2304,24 +2304,45 @@ func ManagedPiHasModel(stateDir, qualifiedModel string) bool {
 	return providerHasModel(readManagedPiModels(ManagedPiDir(stateDir)), providerID, modelID)
 }
 
+func baseURLMatchesGatewayURL(baseURL, gatewayURL string) bool {
+	if baseURL == "" || gatewayURL == "" {
+		return false
+	}
+	baseParsed, err1 := url.Parse(baseURL)
+	gwParsed, err2 := url.Parse(gatewayURL)
+	if err1 != nil || err2 != nil || baseParsed.Host == "" || gwParsed.Host == "" {
+		return false
+	}
+	return strings.EqualFold(baseParsed.Scheme, gwParsed.Scheme) && strings.EqualFold(baseParsed.Host, gwParsed.Host)
+}
+
 func isActiveByokProvider(stateDir, providerID, baseURL string, overlay *OverlayState) bool {
 	hosted := isHostedPiProvider(providerID)
 	if creds, err := loadEndpointCredentials(stateDir, hosted); err == nil && creds != nil {
 		if hosted && creds.providerID() != providerID {
 			return false
 		}
-		if directBase, _, direct := DirectPiByokTarget(*creds); !direct || baseURL != directBase {
-			if overlay == nil || overlay.GatewayURL == "" {
-				return false
-			}
+		if directBase, _, direct := DirectPiByokTarget(*creds); direct && baseURL == directBase {
+			return true
 		}
-		return true
+		if isLiveByokProxyBaseURL(providerID, baseURL) {
+			return true
+		}
+		if overlay != nil && overlay.GatewayURL != "" && baseURLMatchesGatewayURL(baseURL, overlay.GatewayURL) {
+			return true
+		}
+		return false
 	}
 	if hosted {
 		return false
 	}
-	if _, loopback := parseLoopbackHTTPURL(baseURL, true); loopback && (overlay == nil || overlay.GatewayURL == "") {
-		return false
+	if _, loopback := parseLoopbackHTTPURL(baseURL, true); loopback {
+		if isLiveByokProxyBaseURL(providerID, baseURL) {
+			return true
+		}
+		if overlay == nil || overlay.GatewayURL == "" || !baseURLMatchesGatewayURL(baseURL, overlay.GatewayURL) {
+			return false
+		}
 	}
 	return true
 }
@@ -2513,9 +2534,14 @@ func SyncExternalGatewayPiProfile(
 	defer unlockModels()
 
 	existing := readManagedPiModels(piDir)
+	savedHostedID := ""
+	if hostedCreds, err := loadEndpointCredentials(stateDir, true); err == nil && hostedCreds != nil {
+		savedHostedID = hostedCreds.providerID()
+	}
 	providers := make(map[string]piProviderEntry, len(existing)+2)
 	for id, entry := range existing {
-		if strings.HasPrefix(id, localPiProviderPrefix) || id == byokPiProviderID || hostedProviderID.MatchString(id) {
+		if strings.HasPrefix(id, localPiProviderPrefix) || id == byokPiProviderID ||
+			(hostedProviderID.MatchString(id) && (savedHostedID == "" || id == savedHostedID)) {
 			providers[id] = entry
 		}
 	}

@@ -479,6 +479,7 @@ type ModelSource struct {
 	verifySubscriptionRuntime  func(context.Context, string) error
 	mu                         sync.Mutex
 	closed                     bool
+	closedFlag                 atomic.Bool
 	byokGeneration             uint64
 	settingsSyncMu             sync.RWMutex
 	settingsSyncMissed         atomic.Bool
@@ -598,6 +599,7 @@ func (m *ModelSource) currentTool() *Tool {
 func (m *ModelSource) Close() {
 	m.mu.Lock()
 	m.closed = true
+	m.closedFlag.Store(true)
 	m.resetByokProbeStateLocked()
 	proxies := m.detachAllByokProxiesLocked()
 	m.mu.Unlock()
@@ -888,6 +890,12 @@ func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.M
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return wire.ModelSourceStatus{}, &ModelSourceError{
+			Code:    CodeToolFailed,
+			Message: "Model source controller is closed.",
+		}
+	}
 	persistedPaths := provider.PersistedRuntimePaths(m.stateDir, SavedRuntimePaths(m.stateDir), apply.RuntimePaths)
 
 	status, err := func() (wire.ModelSourceStatus, error) {
@@ -1288,6 +1296,12 @@ func (m *ModelSource) applyByokLocked(creds ByokCredentials, aliasUpdate byokAli
 }
 
 func (m *ModelSource) ensureByokTargetLocked(creds ByokCredentials) (piBaseURL, piAPI string, gatewayURL *string, err error) {
+	if m.closed {
+		return "", "", nil, &ModelSourceError{
+			Code:    CodeToolFailed,
+			Message: "Model source controller is closed.",
+		}
+	}
 	piBaseURL, piAPI, direct := DirectPiByokTarget(creds)
 	airlockActive := m.airlockActive()
 	providerID := creds.providerID()

@@ -12,6 +12,7 @@ import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { Select, SelectItem } from "@/components/ui/select";
 import { SegmentedTabs } from "@/components/ui/segmented-tabs";
 import {
   SettingsCard,
@@ -423,12 +424,11 @@ export function PluginsPage() {
         actions={
           <>
             {computers.length > 1 ? (
-              <select
+              <Select
                 aria-label={t(pluginsMessages.computerLabel)}
-                className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                onChange={(event) => {
+                className="h-8 text-xs"
+                onValueChange={(nextId) => {
                   setConfigurePluginId(null);
-                  const nextId = event.target.value;
                   setSearchParams(
                     (prev) => {
                       const next = new URLSearchParams(prev);
@@ -440,16 +440,17 @@ export function PluginsPage() {
                   );
                 }}
                 value={selectedComputer.computer_id}
+                variant="pill"
               >
                 {computers.map((computer) => (
-                  <option
+                  <SelectItem
                     key={computer.computer_id}
                     value={computer.computer_id}
                   >
                     {computer.display_name}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             ) : null}
             <Hint
               align="end"

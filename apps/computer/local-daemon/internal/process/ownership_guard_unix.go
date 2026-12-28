@@ -5,6 +5,7 @@ package process
 import (
 	"errors"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 )
@@ -821,7 +822,27 @@ func signalOwnedGroupWith(
 	}
 
 	// Shared or unverified PGID: strictly forbid -pgid group signaling and
-	// deliver signals per-PID with atomic pre-signal revalidation + kill.
+	// deliver signals per-PID leaves-first (bottom-up, with rootPID strictly
+	// last) with atomic pre-signal revalidation + kill so no parent exits and
+	// reparents live descendants to PID 1 before leaves are signaled.
+	if len(eligible) > 1 {
+		depths := make(map[int]int, len(eligible))
+		for _, p := range eligible {
+			depths[p.PID] = len(collectAncestorInfos(p.PID, byPID))
+		}
+		slices.SortStableFunc(eligible, func(a, b lineageProcessInfo) int {
+			if a.PID == rootPID && b.PID != rootPID {
+				return 1
+			}
+			if b.PID == rootPID && a.PID != rootPID {
+				return -1
+			}
+			if depths[a.PID] != depths[b.PID] {
+				return depths[b.PID] - depths[a.PID]
+			}
+			return b.PID - a.PID
+		})
+	}
 	for _, p := range eligible {
 		if p.StartToken == "" {
 			continue

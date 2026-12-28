@@ -66,6 +66,7 @@ func (r *platformResource) attach(cmd *exec.Cmd) error {
 	}
 	return winprocess.Resume(cmd.Process.Pid)
 }
+func (*platformResource) processGroupID() int { return 0 }
 func (r *platformResource) signal(syscall.Signal, int, string, bool, LineageTags) error {
 	if r.handle == 0 {
 		return os.ErrProcessDone

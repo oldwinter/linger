@@ -123,6 +123,7 @@ describe("ChannelsSettingsPage", () => {
   );
 
   it("renders the plugin view and submits only the selected opaque response", async () => {
+    await import("@/components/ui/select-popup");
     vi.useFakeTimers();
     try {
       const view = (status: string, ...parts: object[]) => ({
@@ -233,9 +234,9 @@ describe("ChannelsSettingsPage", () => {
       expect(screen.getByText("Waiting")).toBeVisible();
       await advance(1600);
       await click("Use");
-      fireEvent.change(screen.getByRole("combobox", { name: "Workspace" }), {
-        target: { value: "ws-1" },
-      });
+      fireEvent.click(screen.getByRole("combobox", { name: "Workspace" }));
+      await advance(0);
+      fireEvent.click(screen.getByRole("option", { name: "Design" }));
       await click("Continue");
       const input = screen.getByLabelText("Access token");
       expect(input).toHaveAttribute("type", "password");

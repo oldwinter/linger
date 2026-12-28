@@ -243,7 +243,6 @@ type dialDeps struct {
 
 func dialControlForNetguard(
 	requirePrivate bool,
-	publicOnly bool,
 	allowedFakeIPs map[netip.Addr]struct{},
 	airgapEnabled func() bool,
 ) func(string, string, syscall.RawConn) error {
@@ -253,9 +252,6 @@ func dialControlForNetguard(
 			return ErrDisallowedIP
 		}
 		addr := addrPort.Addr()
-		if publicOnly && IsPrivateIP(addr) {
-			return ErrDisallowedIP
-		}
 		if err := ValidateDialAddr(addr, requirePrivate); err != nil {
 			if !requirePrivate && !airgapEnabled() && len(allowedFakeIPs) > 0 && IsTUNFakeIP(addr) {
 				if _, ok := allowedFakeIPs[addr.Unmap()]; ok {
@@ -265,6 +261,25 @@ func dialControlForNetguard(
 			return err
 		}
 		return nil
+	}
+}
+
+func dialControlWithPublicOnly(
+	base func(string, string, syscall.RawConn) error,
+	publicOnly bool,
+) func(string, string, syscall.RawConn) error {
+	if !publicOnly {
+		return base
+	}
+	return func(network, address string, c syscall.RawConn) error {
+		addrPort, err := netip.ParseAddrPort(address)
+		if err != nil {
+			return ErrDisallowedIP
+		}
+		if IsPrivateIP(addrPort.Addr()) {
+			return ErrDisallowedIP
+		}
+		return base(network, address, c)
 	}
 }
 
@@ -320,11 +335,7 @@ func filterDialAddrsWithFakeIP(
 // and enforces ValidateDialAddr / FilterDialAddrs at connect time to prevent
 // DNS rebinding and SSRF.
 func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Context, network, address string) (net.Conn, error) {
-	return guardedDial(requirePrivate, false, timeout)
-}
-
-func guardedDial(requirePrivate, publicOnly bool, timeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
-	return dialContextWithDeps(requirePrivate, timeout, dialDeps{publicOnly: publicOnly})
+	return dialContextWithDeps(requirePrivate, timeout, dialDeps{})
 }
 
 func dialContextWithDeps(
@@ -347,7 +358,10 @@ func dialContextWithDeps(
 	baseDialer := &net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
-		Control:   dialControlForNetguard(requirePrivate, deps.publicOnly, nil, airgapActive),
+		Control:   dialControlForNetguard(requirePrivate, nil, airgapActive),
+	}
+	if deps.publicOnly {
+		baseDialer.Control = dialControlWithPublicOnly(baseDialer.Control, true)
 	}
 	rawDial := baseDialer.DialContext
 	if deps.rawDial != nil {
@@ -405,7 +419,10 @@ func dialContextWithDeps(
 			perDial := &net.Dialer{
 				Timeout:   timeout,
 				KeepAlive: 30 * time.Second,
-				Control:   dialControlForNetguard(requirePrivate, deps.publicOnly, allowedFakeIPs, airgapActive),
+				Control:   dialControlForNetguard(requirePrivate, allowedFakeIPs, airgapActive),
+			}
+			if deps.publicOnly {
+				perDial.Control = dialControlWithPublicOnly(perDial.Control, true)
 			}
 			dialFn = perDial.DialContext
 		}
@@ -449,6 +466,10 @@ func NewHTTPClient(_, requirePrivate bool, timeout time.Duration) *http.Client {
 // resolution for endpoints selected by untrusted OAuth discovery metadata.
 func NewPublicHTTPClient(timeout time.Duration) *http.Client {
 	client := NewHTTPClient(true, false, timeout)
-	client.Transport.(*http.Transport).DialContext = guardedDial(false, true, timeout)
+	dialTimeout := timeout
+	if dialTimeout <= 0 {
+		dialTimeout = 30 * time.Second
+	}
+	client.Transport.(*http.Transport).DialContext = dialContextWithDeps(false, dialTimeout, dialDeps{publicOnly: true})
 	return client
 }

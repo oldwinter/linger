@@ -572,7 +572,7 @@ describe("VoiceKeyDialog", () => {
     });
     expect(
       await screen.findByText(
-        /recordings are sent to the self-hosted linger model runtime/i,
+        /recordings are sent to the self-hosted lingerx model runtime/i,
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/runs speech recognition locally/i)).toBeNull();

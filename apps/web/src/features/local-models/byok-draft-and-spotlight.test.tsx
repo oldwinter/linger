@@ -887,4 +887,47 @@ describe("Models BYOK draft retention & FeaturedModelSpotlight controls", () => 
     expect(within(section).queryByText("In use")).toBeNull();
     expect(screen.queryByText(/Active: Subscription/u)).toBeNull();
   });
+
+  it("blocks BYOK submission before POST when the qualified model selector would exceed 120 bytes", async () => {
+    await renderModelsInDataRouter({
+      source: {
+        byok: { configured: false, key_saved: false },
+        mode: "local",
+        runtime: "pi",
+        runtime_model: "qwen-local",
+      },
+      view: labView(),
+    });
+
+    const tabs = await screen.findByRole("tablist", { name: "Model source" });
+    fireEvent.click(within(tabs).getByRole("tab", { name: "BYOK" }));
+
+    fireEvent.change(await screen.findByLabelText("API URL"), {
+      target: { value: "https://api.acme.test/v1/chat/completions" },
+    });
+    fireEvent.change(screen.getByLabelText("API key"), {
+      target: { value: "sk-length-check" },
+    });
+
+    const modelInput = screen.getByRole("combobox", { name: "Model" });
+    const submitButton = screen.getByRole("button", {
+      name: "Save & Switch to BYOK",
+    });
+
+    // 104 bytes -> "localmodels-byok/" (17) + 104 = 121 bytes > 120: disabled with inline error.
+    fireEvent.change(modelInput, { target: { value: "m".repeat(104) } });
+    expect(modelInput).toHaveAttribute("aria-invalid", "true");
+    expect(
+      screen.getByText("Model ID must be at most 103 characters."),
+    ).toBeVisible();
+    expect(submitButton).toBeDisabled();
+
+    // 103 bytes -> "localmodels-byok/" (17) + 103 = 120 bytes: allowed.
+    fireEvent.change(modelInput, { target: { value: "m".repeat(103) } });
+    expect(modelInput).not.toHaveAttribute("aria-invalid");
+    expect(
+      screen.queryByText("Model ID must be at most 103 characters."),
+    ).toBeNull();
+    expect(submitButton).toBeEnabled();
+  });
 });

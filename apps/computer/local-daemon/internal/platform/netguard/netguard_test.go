@@ -388,7 +388,7 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 	})
 
 	t.Run("socket control blocks arbitrary Fake-IPs not in the per-dial allowlist", func(t *testing.T) {
-		ctrl := dialControlForNetguard(false, false, map[netip.Addr]struct{}{fakeIP: {}}, func() bool { return false })
+		ctrl := dialControlForNetguard(false, map[netip.Addr]struct{}{fakeIP: {}}, func() bool { return false })
 		if err := ctrl("tcp4", "198.18.0.42:443", nil); err != nil {
 			t.Fatalf("expected allowlisted Fake-IP to pass control, got %v", err)
 		}
@@ -397,6 +397,13 @@ func TestDialContextTUNFakeIPPolicy1756(t *testing.T) {
 		}
 		if err := ctrl("tcp4", "169.254.169.254:80", nil); !errors.Is(err, ErrDisallowedIP) {
 			t.Fatalf("expected IMDS to fail control, got %v", err)
+		}
+		pubCtrl := dialControlWithPublicOnly(ctrl, true)
+		if err := pubCtrl("tcp4", "192.168.1.10:443", nil); !errors.Is(err, ErrDisallowedIP) {
+			t.Fatalf("expected private IP to fail public-only control, got %v", err)
+		}
+		if err := pubCtrl("tcp4", "93.184.216.34:443", nil); err != nil {
+			t.Fatalf("expected public IP to pass public-only control, got %v", err)
 		}
 	})
 

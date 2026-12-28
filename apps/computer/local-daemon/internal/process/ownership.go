@@ -24,6 +24,46 @@ type ownership struct {
 	lineageRootPID   int
 	lineageRootToken string
 	lineageTags      LineageTags
+	watchStop        chan struct{}
+	watchOnce        sync.Once
+}
+
+func (o *ownership) stopWatcher() {
+	if o == nil || o.watchStop == nil {
+		return
+	}
+	o.watchOnce.Do(func() {
+		close(o.watchStop)
+	})
+}
+
+func (o *ownership) watchDescendants(pgid, rootPID int, rootToken string, tags LineageTags) {
+	delays := []time.Duration{15 * time.Millisecond, 30 * time.Millisecond, 50 * time.Millisecond}
+	step := 0
+	for {
+		delay := delays[min(step, len(delays)-1)]
+		if step < len(delays)-1 {
+			step++
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-o.watchStop:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		o.mu.Lock()
+		started := o.started
+		rootExited := o.rootExited
+		o.mu.Unlock()
+		if !started {
+			return
+		}
+		snapshotLaunchDescendantsPlatform(pgid, rootPID, rootToken, rootExited, tags)
+		if rootExited {
+			return
+		}
+	}
 }
 
 // Keys represent launches, not reusable operating-system process numbers.
@@ -58,6 +98,7 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		err = cmd.Start()
 	}
 	var trackedPID int
+	var trackedPGID int
 	var trackedToken string
 	var trackedTags LineageTags
 	if err == nil {
@@ -69,7 +110,9 @@ func start(cmd *exec.Cmd, options runOptions) error {
 			if tags, ok := extractLineageTagsFromEnv(cmd.Env); ok {
 				lease.lineageTracked = true
 				lease.lineageTags = tags
+				lease.watchStop = make(chan struct{})
 				trackedPID = cmd.Process.Pid
+				trackedPGID = lease.resource.processGroupID()
 				trackedToken = lease.lineageRootToken
 				trackedTags = tags
 			}
@@ -78,6 +121,9 @@ func start(cmd *exec.Cmd, options runOptions) error {
 	lease.mu.Unlock()
 	if trackedPID > 1 {
 		trackLineageProcessPlatform(trackedPID, trackedToken, trackedTags)
+		if trackedPGID > 1 && trackedToken != "" {
+			go lease.watchDescendants(trackedPGID, trackedPID, trackedToken, trackedTags)
+		}
 	}
 	if err != nil {
 		// Wait must run outside the lock: it may wait for a concurrent Cancel.
@@ -130,27 +176,21 @@ func Signal(cmd *exec.Cmd, signal syscall.Signal) error {
 		return os.ErrProcessDone
 	}
 	tracked := lease.lineageTracked
+	pgid := lease.resource.processGroupID()
 	rootPID := lease.lineageRootPID
-	rootToken := lease.lineageRootToken
-	if lease.rootExited {
-		rootToken = ""
-	}
+	immutableRootToken := lease.lineageRootToken
+	rootExited := lease.rootExited
 	tags := lease.lineageTags
 	lease.mu.Unlock()
 	if tracked && (signal == syscall.SIGTERM || signal == syscall.SIGKILL) {
-		snapshotRootPID := rootPID
-		snapshotRootToken := rootToken
-		if snapshotRootToken == "" {
-			snapshotRootPID = 0
-		}
-		snapshotLineageDescendantsPlatform(snapshotRootPID, snapshotRootToken, tags)
+		snapshotLaunchDescendantsPlatform(pgid, rootPID, immutableRootToken, rootExited, tags)
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
 	if !lease.started {
 		return os.ErrProcessDone
 	}
-	rootToken = lease.lineageRootToken
+	rootToken := lease.lineageRootToken
 	if lease.rootExited {
 		rootToken = ""
 	}
@@ -197,6 +237,7 @@ func WaitEmpty(cmd *exec.Cmd, budget time.Duration) bool {
 func Release(cmd *exec.Cmd) {
 	if v, ok := launches.LoadAndDelete(cmd); ok {
 		lease := v.(*ownership)
+		lease.stopWatcher()
 		lease.mu.Lock()
 		defer lease.mu.Unlock()
 		lease.resource.close()

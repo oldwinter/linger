@@ -24,6 +24,7 @@ func preparePlatform(cmd *exec.Cmd) {
 }
 func (*platformResource) create(*exec.Cmd, runOptions) error { return nil }
 func (r *platformResource) attach(cmd *exec.Cmd) error       { r.group = cmd.Process.Pid; return nil }
+func (r *platformResource) processGroupID() int              { return r.group }
 func (r *platformResource) signal(sig syscall.Signal, rootPID int, rootStartToken string, tracked bool, tags LineageTags) error {
 	if r.group <= 0 {
 		return os.ErrProcessDone

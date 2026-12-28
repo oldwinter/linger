@@ -12,6 +12,8 @@ func trackLineageProcessPlatform(int, string, LineageTags) {}
 
 func snapshotLineageDescendantsPlatform(int, string, LineageTags) {}
 
+func snapshotLaunchDescendantsPlatform(int, int, string, bool, LineageTags) {}
+
 func snapshotOperationLineagePlatform(string) {}
 
 func snapshotTrackedLineageEntriesPlatform() []TrackedLineageEntry {

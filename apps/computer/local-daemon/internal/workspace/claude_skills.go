@@ -18,20 +18,6 @@ type ClaudeSkill struct {
 	Enabled                         bool
 }
 
-// DiscoverClaudeSkills reads the Computer user's own Claude Skill trees without
-// importing their files. The sources are:
-//
-//   - active Linger plugin Skills under the Computer user home;
-//   - personal Skills the user wrote or installed under `<configHome>/skills`;
-//   - Skills carried by a plugin the user actually installed, as recorded in
-//     `plugins/installed_plugins.json`.
-//
-// `<configHome>/skills/synced` and `plugins/marketplaces` are deliberately not
-// sources. The first holds claude.ai account-synced Skills, which the Runtime
-// disables through syncClaudeAiSkills/syncClaudeAiPlugins; inheriting them by
-// another route would quietly reverse that decision. The second is a
-// marketplace checkout, so a Skill living there has been fetched, not
-// installed.
 type claudeDirRoot struct {
 	path string
 	fold string
@@ -86,6 +72,20 @@ func matchesClaudeRoot(roots []claudeDirRoot, targetPath string, targetInfo os.F
 	return false
 }
 
+// DiscoverClaudeSkills reads the Computer user's own Claude Skill trees without
+// importing their files. The sources are:
+//
+//   - active Linger plugin Skills under the Computer user home;
+//   - personal Skills the user wrote or installed under `<configHome>/skills`;
+//   - Skills carried by a plugin the user actually installed, as recorded in
+//     `plugins/installed_plugins.json`.
+//
+// `<configHome>/skills/synced` and `plugins/marketplaces` are deliberately not
+// sources. The first holds claude.ai account-synced Skills, which the Runtime
+// disables through syncClaudeAiSkills/syncClaudeAiPlugins; inheriting them by
+// another route would quietly reverse that decision. The second is a
+// marketplace checkout, so a Skill living there has been fetched, not
+// installed.
 func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSkill, error) {
 	pluginRoot := ""
 	if len(pluginRoots) > 0 {

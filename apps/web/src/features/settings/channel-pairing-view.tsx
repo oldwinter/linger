@@ -4,6 +4,7 @@ import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { Select, SelectItem } from "@/components/ui/select";
 import { useTranslation } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
@@ -116,22 +117,24 @@ function PairingField({
       </label>
       <div className="flex gap-2">
         {select ? (
-          <select
-            id={id}
-            className={style}
-            value={value}
+          <Select
+            aria-label={label}
+            className="h-9 min-w-0 flex-1"
             disabled={busy}
-            onChange={(e) => setValue(e.target.value)}
+            id={id}
+            onValueChange={(nextValue) => {
+              setValue(nextValue);
+              onEdit();
+            }}
+            placeholder={t(messages.pairingChoose)}
+            value={value}
           >
-            <option disabled value="">
-              {t(messages.pairingChoose)}
-            </option>
             {part.options?.map((option) => (
-              <option key={option.value} value={option.value}>
+              <SelectItem key={option.value} value={option.value}>
                 {textFor(option, language)}
-              </option>
+              </SelectItem>
             ))}
-          </select>
+          </Select>
         ) : (
           <input
             id={id}

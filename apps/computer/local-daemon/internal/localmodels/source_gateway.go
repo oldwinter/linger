@@ -50,41 +50,45 @@ func (m *ModelSource) ReconcileOnStartup(ctx context.Context) bool {
 	}
 	if before != nil && before.Mode == "subscription" && before.NeedsCleanup {
 		m.mu.Lock()
-		current := ReadOverlay(m.stateDir)
-		if current != nil && current.Mode == "subscription" && current.NeedsCleanup {
-			previousPaths := m.readExecutableRuntimePaths()
-			if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
-				Schema:       modelSourceSchema,
-				Mode:         "subscription",
-				Runtime:      current.Runtime,
-				RuntimeModel: "",
-				GatewayURL:   nil,
-				Environment:  map[string]string{},
-				RuntimePaths: previousPaths,
-			}); err != nil {
-				slog.Warn("model_source.startup_subscription_cleanup_failed", "error", err)
+		if !m.closed {
+			current := ReadOverlay(m.stateDir)
+			if current != nil && current.Mode == "subscription" && current.NeedsCleanup {
+				previousPaths := m.readExecutableRuntimePaths()
+				if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
+					Schema:       modelSourceSchema,
+					Mode:         "subscription",
+					Runtime:      current.Runtime,
+					RuntimeModel: "",
+					GatewayURL:   nil,
+					Environment:  map[string]string{},
+					RuntimePaths: previousPaths,
+				}); err != nil {
+					slog.Warn("model_source.startup_subscription_cleanup_failed", "error", err)
+				}
 			}
 		}
 		m.mu.Unlock()
 	}
 	if before != nil && before.Mode == "local" && (before.NeedsCleanup || NormalizeLocalPiModel(before.RuntimeModel) != before.RuntimeModel) {
 		m.mu.Lock()
-		current := ReadOverlay(m.stateDir)
-		if current != nil && current.Mode == "local" {
-			normalizedModel := NormalizeLocalPiModel(current.RuntimeModel)
-			if current.NeedsCleanup || normalizedModel != current.RuntimeModel {
-				previousPaths := m.readExecutableRuntimePaths()
-				if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
-					Schema:       modelSourceSchema,
-					Mode:         "local",
-					Runtime:      "pi",
-					RuntimeModel: normalizedModel,
-					RemoteAudio:  current.RemoteAudio,
-					GatewayURL:   nil,
-					Environment:  map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(m.stateDir)},
-					RuntimePaths: previousPaths,
-				}); err != nil {
-					slog.Warn("model_source.startup_local_cleanup_failed", "error", err)
+		if !m.closed {
+			current := ReadOverlay(m.stateDir)
+			if current != nil && current.Mode == "local" {
+				normalizedModel := NormalizeLocalPiModel(current.RuntimeModel)
+				if current.NeedsCleanup || normalizedModel != current.RuntimeModel {
+					previousPaths := m.readExecutableRuntimePaths()
+					if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
+						Schema:       modelSourceSchema,
+						Mode:         "local",
+						Runtime:      "pi",
+						RuntimeModel: normalizedModel,
+						RemoteAudio:  current.RemoteAudio,
+						GatewayURL:   nil,
+						Environment:  map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(m.stateDir)},
+						RuntimePaths: previousPaths,
+					}); err != nil {
+						slog.Warn("model_source.startup_local_cleanup_failed", "error", err)
+					}
 				}
 			}
 		}
@@ -117,6 +121,12 @@ func (m *ModelSource) EnsureGateway(ctx context.Context, runtimeType string) err
 func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, model string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if m.closedFlag.Load() {
+		return &ModelSourceError{
+			Code:    CodeToolFailed,
+			Message: "Model source controller is closed.",
+		}
 	}
 	if m.stateDir == "" || m.oneShot || runtimeType != "pi" {
 		return nil
@@ -158,6 +168,12 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return &ModelSourceError{
+			Code:    CodeToolFailed,
+			Message: "Model source controller is closed.",
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

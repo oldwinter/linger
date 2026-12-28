@@ -67,6 +67,22 @@ import {
 } from "./locmodel-ux-lingerx/byok-alias-helpers";
 import { localModelsUxMessages as ux } from "./locmodel-ux-lingerx/local-models-ux.messages";
 
+const MAX_RUNTIME_MODEL_SELECTOR_BYTES = 120;
+const BYOK_SELECTOR_PREFIX_BYTES = "localmodels-byok/".length;
+const HOSTED_SELECTOR_PREFIX_BYTES = "localmodels-byok-".length + 24 + 1;
+const REMOTE_KIT_SELECTOR_PREFIX_BYTES =
+  "localmodels-lib-remote.".length + 24 + 1;
+const utf8Encoder = new TextEncoder();
+
+function maxRawModelIdBytes(hosted: boolean, kit: boolean | undefined): number {
+  const prefixBytes = hosted
+    ? kit
+      ? REMOTE_KIT_SELECTOR_PREFIX_BYTES
+      : HOSTED_SELECTOR_PREFIX_BYTES
+    : BYOK_SELECTOR_PREFIX_BYTES;
+  return MAX_RUNTIME_MODEL_SELECTOR_BYTES - prefixBytes;
+}
+
 const LazyExternalCheckupStrip = lazy(async () => ({
   default: (await import("./health-checkup/checkup-strip"))
     .LocalModelCheckupStrip,
@@ -429,9 +445,14 @@ export function ByokPanel({
       (unchanged && models.isIdle ? status.self_hosted?.kit : undefined))
     : undefined;
   const audio = kit && (models.data?.audio ?? status.self_hosted?.kit);
+  const maxModelIdBytes = maxRawModelIdBytes(hosted, kit);
+  const modelIdTooLong =
+    trimmedModelId !== "" &&
+    utf8Encoder.encode(trimmedModelId).length > maxModelIdBytes;
   const complete = Boolean(
     input &&
     trimmedModelId !== "" &&
+    !modelIdTooLong &&
     (!hosted ||
       (kit !== undefined &&
         (models.data
@@ -735,7 +756,10 @@ export function ByokPanel({
 
           <ByokRow htmlFor={`${ids}-model`} label={t(m.model)}>
             <ByokCombobox
-              aria-describedby={models.isError ? modelHintId : undefined}
+              aria-describedby={
+                modelIdTooLong || models.isError ? modelHintId : undefined
+              }
+              aria-invalid={modelIdTooLong || undefined}
               disabled={disabled}
               id={`${ids}-model`}
               label={t(m.model)}
@@ -773,7 +797,14 @@ export function ByokPanel({
               }
               value={modelId}
             />
-            {models.isError ? (
+            {modelIdTooLong ? (
+              <p
+                className="mt-1.5 text-xs text-app-danger [overflow-wrap:anywhere]"
+                id={modelHintId}
+              >
+                {t(m.byokModelIdTooLong, { max: maxModelIdBytes })}
+              </p>
+            ) : models.isError ? (
               <p
                 className="mt-1.5 text-xs text-app-danger [overflow-wrap:anywhere]"
                 id={modelHintId}

@@ -597,6 +597,9 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 						ContextWindow: currentPub.Byok.ContextWindow,
 						ReuseSavedKey: &reuse,
 					}
+					if !validByokInput(*switchReq.Byok) {
+						return cliActionFailed("BYOK configuration or model_id exceeds the supported length")
+					}
 				}
 				commandRuntime := modelSourceCommandRuntime(switchReq, directPi)
 				command, err := convertJSON[nodeservicesinternal.ModelSourceApplyCommand](httpapi.ModelSourceSwitchRequest{
@@ -610,7 +613,7 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 					return cliActionFailed("model source switch refused or failed")
 				}
 				publicStatus, pubErr := publicModelSourceStatus(status)
-				if pubErr != nil || strings.TrimSpace(status.RuntimeModel) == "" || !modelSourceAppliedMatchesRequest(switchReq, publicStatus) {
+				if pubErr != nil || strings.TrimSpace(status.RuntimeModel) == "" || len(status.RuntimeModel) > maxRuntimeModelSelectorLen || !modelSourceAppliedMatchesRequest(switchReq, publicStatus) {
 					return cliActionFailed("model source apply returned an unexpected or incomplete status")
 				}
 				resultMode = string(status.Mode)
@@ -639,6 +642,9 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 						return cliActionFailed("invalid model or reasoning_effort for selected runtime")
 					}
 					if resolvedModel != "" {
+						if len(resolvedModel) > maxRuntimeModelSelectorLen {
+							return cliActionFailed("selected model exceeds the supported length")
+						}
 						targetModel = resolvedModel
 					}
 					if effortPtr != nil || resolvedEffort != "" {
@@ -658,6 +664,8 @@ func (a *App) modelsSourceSwitchExecutor() CliActionHandler {
 			)
 			if !runAgentSwitch {
 				skippedAgents = preSkippedAgents
+			} else if len(targetModel) > maxRuntimeModelSelectorLen {
+				return cliActionFailed("selected model exceeds the supported length")
 			} else if a.cliComputerRuntimeSwitcher != nil || a.agents != nil {
 				switchInput := agentregistry.ComputerRuntimeSwitch{
 					TenantID:        computer.Owner.TenantID,

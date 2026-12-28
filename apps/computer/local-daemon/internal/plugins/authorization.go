@@ -234,11 +234,16 @@ func (m *Manager) runAuthorization(ctx context.Context, key connectorKey, job *b
 			ok = result.status == "ready" && len(result.tools) > 0
 		}
 	} else if m.canLaunch(key.plugin, localGrant) {
-		session, err := startStdioMCPSession(ctx, c.executablePath, c.spec.Args, c.env)
-		if err == nil {
-			job.attachSession(session)
+		session, initErr, initCloseErr := startStdioMCPSessionAttached(ctx, c.executablePath, c.spec.Args, c.env, job.attachSession)
+		if initErr != nil {
+			closeErr = initCloseErr
+			if closeErr != nil {
+				job.setCleanupErr(closeErr)
+				slog.Warn("local_plugin.authorization_cleanup_unconfirmed", "plugin_id", key.plugin, "connector_id", key.connector, "error", closeErr)
+			}
+		} else {
 			if session.authorization != "" && ctx.Err() == nil && !job.isStopping() {
-				_, err = session.call(ctx, "io.linger/authorize", struct{}{})
+				_, err := session.call(ctx, "io.linger/authorize", struct{}{})
 				ok = err == nil
 			}
 			closeErr = session.close()

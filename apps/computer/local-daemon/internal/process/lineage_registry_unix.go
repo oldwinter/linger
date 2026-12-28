@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -512,6 +513,221 @@ func snapshotLineageDescendantsPlatform(rootPID int, rootStartToken string, tags
 		return
 	}
 	snapshotLineageDescendantsFromSnapshot(rootPID, rootStartToken, tags, os.Getpid(), snapshot, lineageRegistry)
+}
+
+func snapshotLaunchDescendantsPlatform(pgid, rootPID int, immutableRootToken string, rootExited bool, tags LineageTags) {
+	if tags.OperationID == "" && (rootExited || immutableRootToken == "" || rootPID <= 1) {
+		return
+	}
+	snapshot, err := snapshotLineageProcesses()
+	if err != nil || len(snapshot) == 0 {
+		return
+	}
+	snapshotLaunchDescendantsFromSnapshot(
+		pgid,
+		rootPID,
+		immutableRootToken,
+		rootExited,
+		tags,
+		os.Getpid(),
+		snapshot,
+		lineageRegistry,
+		isProtectedByLiveResident,
+	)
+}
+
+func startTokenNotBefore(candidate, root string) bool {
+	if candidate == "" || root == "" {
+		return false
+	}
+	cSecStr, cFracStr, cDot := strings.Cut(candidate, ".")
+	rSecStr, rFracStr, rDot := strings.Cut(root, ".")
+	if cDot != rDot {
+		return false
+	}
+	cSec, err1 := strconv.ParseUint(cSecStr, 10, 64)
+	rSec, err2 := strconv.ParseUint(rSecStr, 10, 64)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if !cDot {
+		return cSec >= rSec
+	}
+	cFrac, err3 := strconv.ParseUint(cFracStr, 10, 64)
+	rFrac, err4 := strconv.ParseUint(rFracStr, 10, 64)
+	if err3 != nil || err4 != nil {
+		return false
+	}
+	return cSec > rSec || (cSec == rSec && cFrac >= rFrac)
+}
+
+// snapshotLaunchDescendantsFromSnapshot records verified descendants for a
+// tracked launch created by process.Start with an exclusive Setpgid process
+// group (pgid == rootPID). In addition to standard env-tagged descendants, it
+// pins strictly unreadable-env (e.g. macOS SIP Apple binaries with nil Env and
+// no tag conflict) descendants that are provably inside this launch's exclusive
+// process group (either via live PPID chain from the birth-verified root or as
+// a PPID=1 orphan born at/after rootStartToken while the kernel prevents PID
+// reuse of pgid). It fails closed on any foreign daemon, other active op, live
+// resident, reused rootPID, or partially-parsed/conflicting environment.
+func snapshotLaunchDescendantsFromSnapshot(
+	pgid int,
+	rootPID int,
+	immutableRootToken string,
+	rootExited bool,
+	tags LineageTags,
+	selfPID int,
+	snapshot []lineageProcessInfo,
+	store *lineageRegistryStore,
+	isProtectedResident func(pid int, opID string, ancestorPIDs []int) bool,
+) {
+	if len(snapshot) == 0 || store == nil {
+		return
+	}
+	liveRootPID := rootPID
+	liveRootToken := immutableRootToken
+	if rootExited || liveRootToken == "" {
+		liveRootPID = 0
+		liveRootToken = ""
+	}
+	snapshotLineageDescendantsFromSnapshot(liveRootPID, liveRootToken, tags, selfPID, snapshot, store)
+
+	if pgid <= 1 || tags.OperationID == "" || immutableRootToken == "" || rootPID <= 1 {
+		return
+	}
+	byPID := make(map[int]lineageProcessInfo, len(snapshot))
+	for _, p := range snapshot {
+		byPID[p.PID] = p
+	}
+	targetInstance := tags.DaemonInstance
+	if targetInstance == "" {
+		targetInstance = CurrentDaemonInstanceID()
+	}
+	targetPID := tags.DaemonPID
+	if targetPID <= 1 {
+		targetPID = selfPID
+	}
+	selfAncestors := buildAncestors(selfPID, byPID)
+	selfPGID := byPID[selfPID].PGID
+	targetDaemonPGID := byPID[targetPID].PGID
+	if pgid == selfPID || pgid == selfPGID || pgid == targetDaemonPGID {
+		return
+	}
+	rootProc, rootExists := byPID[rootPID]
+	if rootExists && !isVerifiedRootProcess(rootProc, rootPID, immutableRootToken) {
+		// rootPID was reused by an unrelated process; fail closed.
+		return
+	}
+	rootAliveVerified := !rootExited && rootExists && isVerifiedRootProcess(rootProc, rootPID, immutableRootToken)
+
+	existingEntries, activeOps := store.snapshotWithActiveOps(nil)
+	regIndex := indexRegistryEntriesByIdentity(existingEntries)
+	if isProtectedResident == nil {
+		isProtectedResident = isProtectedByLiveResident
+	}
+
+	// Refuse SIP/unreadable-env expansion inside a shared PGID containing any
+	// foreign daemon, other active operation, tag conflict, or protected resident.
+	for _, p := range snapshot {
+		if p.PGID != pgid {
+			continue
+		}
+		if p.EnvTagConflict {
+			return
+		}
+		if processOwnedByDifferentOrMissingDaemon(p, targetInstance, targetPID) ||
+			hasForeignRegistryDaemon(p.PID, p.StartToken, targetInstance, targetPID, regIndex) {
+			return
+		}
+		if hasOtherOpEnv(p, tags.OperationID) ||
+			hasOtherActiveRegistryOp(p.PID, p.StartToken, tags.OperationID, activeOps, regIndex) {
+			return
+		}
+		if !isVerifiedRootProcess(p, rootPID, immutableRootToken) {
+			if isProtectedResident(p.PID, "", collectAncestorsSlice(p.PID, byPID)) {
+				return
+			}
+		}
+	}
+
+	isCandidateSIPDescendant := func(p lineageProcessInfo) bool {
+		if p.PID <= 1 || p.PID == selfPID || selfAncestors[p.PID] || p.isDaemonBinary() {
+			return false
+		}
+		if p.PGID != pgid || p.StartToken == "" {
+			return false
+		}
+		if !p.EnvReadFailed || len(p.Env) != 0 || p.EnvTagConflict {
+			return false
+		}
+		if p.PID == rootPID && !isVerifiedRootProcess(p, rootPID, immutableRootToken) {
+			return false
+		}
+		return !isProtectedResident(p.PID, "", collectAncestorsSlice(p.PID, byPID))
+	}
+
+	pinned := make(map[int]lineageProcessInfo)
+	if rootAliveVerified {
+		verifiedTree := map[int]bool{rootPID: true}
+		for _, p := range snapshot {
+			if p.PGID != pgid || p.StartToken == "" {
+				continue
+			}
+			if hasMatchingOwnerRegistryEntry(p.PID, p.StartToken, tags.OperationID, targetInstance, targetPID, true, regIndex) {
+				verifiedTree[p.PID] = true
+			}
+		}
+		for changed := true; changed; {
+			changed = false
+			for _, p := range snapshot {
+				if verifiedTree[p.PID] || p.PGID != pgid || !verifiedTree[p.PPID] {
+					continue
+				}
+				if p.PID <= 1 || p.PID == selfPID || selfAncestors[p.PID] || p.isDaemonBinary() || p.StartToken == "" {
+					continue
+				}
+				if isCandidateSIPDescendant(p) {
+					verifiedTree[p.PID] = true
+					pinned[p.PID] = p
+					changed = true
+				} else if p.envKnown() && (!p.isManaged() || p.envValue(EnvOperationID) == tags.OperationID) {
+					verifiedTree[p.PID] = true
+					changed = true
+				}
+			}
+		}
+	} else if !rootExists {
+		// Root exited before a descendant snapshot ran, and the kernel cannot
+		// recycle PID == pgid while any process holds PGID == pgid. Pin strictly
+		// unreadable-env orphans in this exclusive PGID born at or after root.
+		for _, p := range snapshot {
+			if p.PPID != 1 || !isCandidateSIPDescendant(p) {
+				continue
+			}
+			if !startTokenNotBefore(p.StartToken, immutableRootToken) {
+				continue
+			}
+			pinned[p.PID] = p
+		}
+	}
+
+	if len(pinned) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	batch := make([]lineageRegistryEntry, 0, len(pinned))
+	for _, p := range pinned {
+		batch = append(batch, lineageRegistryEntry{
+			PID:            p.PID,
+			StartToken:     p.StartToken,
+			OperationID:    tags.OperationID,
+			DaemonInstance: targetInstance,
+			DaemonPID:      targetPID,
+			RecordedAt:     now,
+			ancestorKeys:   ancestorRegistryKeys(collectAncestorInfos(p.PID, byPID)),
+		})
+	}
+	store.recordBatch(batch)
 }
 
 func registryEntriesAsTracked(entries []lineageRegistryEntry) []TrackedLineageEntry {

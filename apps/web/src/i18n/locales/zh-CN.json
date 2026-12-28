@@ -10287,6 +10287,7 @@
     "byokMagpieActiveNoticeGeneric": "Magpie 已统一接管支持的运行时。仅当你需要让 Pi 绕过 Magpie 直连单个自定义 API 端点时，才需要在此配置手动 BYOK。",
     "byokMagpieReadyNotice": "上方已检测到就绪的 Magpie 网关。启用接管即可零表单统一路由多个服务商，或在下方展开仅为 Pi 配置单个直连端点。",
     "byokMaskApiKey": "隐藏 API 密钥",
+    "byokModelIdTooLong": "模型 ID 最多支持 {max} 个字符。",
     "byokNativeArchLabel": "架构与量化",
     "byokNativeBuildLabel": "构建信息",
     "byokNativeCapabilitiesLabel": "能力",

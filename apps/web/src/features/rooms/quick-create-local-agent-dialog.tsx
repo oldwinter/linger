@@ -227,7 +227,10 @@ export function QuickCreateLocalAgentDialog({
     modelOptions.find(
       (item) => item.id === (pluginId ? modelId : placement.model?.id),
     ) ?? defaultModel;
-  const selectedEffort = resolveReasoningEffort(selectedModel, effort);
+  const selectedEffort = resolveReasoningEffort(
+    selectedModel,
+    pluginId ? effort : (effort ?? placement.effort),
+  );
   const selectedComputerId = selectedComputer?.computer_id ?? "";
   const allowedEfforts = selectedModel?.allowed_reasoning_effort ?? [];
   const pending =

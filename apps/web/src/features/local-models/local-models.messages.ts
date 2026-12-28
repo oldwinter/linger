@@ -446,6 +446,7 @@ export const localModelsMessages = defineMessages("localModels", {
     "You have unsaved changes. Leave this page and discard them?",
   byokDiscardChanges: "Discard",
   model: "Model",
+  byokModelIdTooLong: "Model ID must be at most {max} characters.",
   listModels: "List models",
   byokContextTokens: "{tokens}-token context",
   byokContextKilo: "{thousands}K context",

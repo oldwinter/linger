@@ -14,8 +14,10 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -225,11 +227,29 @@ func TestVersionProbeBoundsInheritedOutput(t *testing.T) {
 	}
 	start := time.Now()
 	probeExecutableVersion(t.Context(), launcher, map[string]string{"READY": ready})
-	if _, err := os.Stat(ready); err != nil {
+	rawPID, err := os.ReadFile(ready)
+	if err != nil {
 		t.Fatal("launcher did not start the child", err)
 	}
 	if elapsed := time.Since(start); elapsed > defaultVersionTimeout+time.Second {
 		t.Fatalf("version probe waited for inherited stdout for %v", elapsed)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("invalid child pid %q: %v", string(rawPID), err)
+	}
+	child, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Release() })
+	// Keep the test process alive briefly and confirm the orphaned sleep child
+	// is actually terminated rather than left running under PID 1.
+	for deadline := time.Now().Add(time.Second); child.Signal(syscall.Signal(0)) == nil; {
+		if time.Now().After(deadline) {
+			t.Fatalf("version probe left spawned sleep child (pid=%d) alive", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

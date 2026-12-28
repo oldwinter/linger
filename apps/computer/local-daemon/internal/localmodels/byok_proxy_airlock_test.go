@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
 
 func TestIsLocalPiProxyChecksBoundUpstream(t *testing.T) {
@@ -958,5 +961,225 @@ func TestAirlockConcurrentByokAndSelfHostedProxiesDoNotEvictEachOther(t *testing
 	hostedRes := <-hostedResCh
 	if hostedRes.err != nil || hostedRes.status != http.StatusOK || !strings.Contains(hostedRes.body, "hosted-part-2") {
 		t.Fatalf("self-hosted stream interrupted: status=%d err=%v body=%q", hostedRes.status, hostedRes.err, hostedRes.body)
+	}
+}
+
+func TestEnsureGatewayForModelRacingCloseLeaksNoProxy(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	stateDir := t.TempDir()
+	creds := ByokCredentials{
+		selfHosted:    true,
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       upstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-hosted-race",
+		ModelID:       "qwen3-race",
+		ContextWindow: 65536,
+		KeySaved:      true,
+	}
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "subscription",
+		"runtime":       "claude",
+		"runtime_model": "claude-sonnet-4-5",
+		"gateway_url":   nil,
+		"environment":   map[string]string{},
+	})
+
+	airlock := &stubAirlockProvider{
+		cfg: &privacy.AirlockConfig{
+			Detector: privacy.NewHybridDetector(privacy.DetectorConfig{}),
+			Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+			Vault:    privacy.NewVault(privacy.VaultConfig{}),
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	}
+	airlock.active.Store(true)
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     upstream.Client(),
+		Airlock:        airlock,
+	})
+
+	// First ensure a live proxy so we also verify Close tears down existing
+	// listeners while a concurrent Ensure is stalled before acquiring m.mu.
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", creds.selector()); err != nil {
+		ms.Close()
+		t.Fatalf("initial EnsureGatewayForModel: %v", err)
+	}
+	firstURL := readManagedPiModels(ManagedPiDir(stateDir))[creds.providerID()].BaseURL
+	parsedFirst, err := url.Parse(firstURL)
+	if err != nil || parsedFirst.Host == "" {
+		ms.Close()
+		t.Fatalf("invalid proxy url %q: %v", firstURL, err)
+	}
+
+	// Mutate saved credentials so the next EnsureGatewayForModel passes the
+	// unlocked fast path and blocks in ms.waiting right before m.mu.Lock().
+	creds.ModelID = "qwen3-race-v2"
+	if err := SaveByokCredentials(stateDir, creds); err != nil {
+		ms.Close()
+		t.Fatal(err)
+	}
+
+	reachedWaiting := make(chan struct{})
+	releaseWaiting := make(chan struct{})
+	ms.waiting = func() {
+		close(reachedWaiting)
+		<-releaseWaiting
+	}
+
+	ensureDone := make(chan error, 1)
+	go func() {
+		ensureDone <- ms.EnsureGatewayForModel(t.Context(), "pi", creds.selector())
+	}()
+
+	<-reachedWaiting
+	ms.Close()
+	close(releaseWaiting)
+
+	if err := <-ensureDone; err == nil {
+		t.Fatal("expected EnsureGatewayForModel racing Close to fail closed, got nil")
+	}
+	ms.mu.Lock()
+	closed := ms.closed
+	proxyCount := len(ms.byokProxies)
+	ms.mu.Unlock()
+	if !closed || proxyCount != 0 {
+		t.Fatalf("after Close race: closed=%v proxyCount=%d, want true / 0", closed, proxyCount)
+	}
+	if ms.hasDirectByokProxy.Load() || ms.hasHostedByokProxy.Load() {
+		t.Fatal("expected proxy presence flags cleared after Close")
+	}
+	if conn, dialErr := net.DialTimeout("tcp", parsedFirst.Host, 200*time.Millisecond); dialErr == nil {
+		_ = conn.Close()
+		t.Fatalf("proxy listener %s still accepted TCP connection after Close", parsedFirst.Host)
+	}
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", creds.selector()); err == nil {
+		t.Fatal("expected post-Close EnsureGatewayForModel fast path to return error")
+	}
+}
+
+func TestSubscriptionPrimaryWithSecondarySelfHostedAirlockCatalogAndFallback(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	stateDir := t.TempDir()
+	hostedCreds := ByokCredentials{
+		selfHosted:    true,
+		Schema:        byokCredentialsSchema,
+		Protocol:      "openai-chat",
+		BaseURL:       upstream.URL,
+		Path:          "/v1",
+		Endpoint:      "/chat/completions",
+		APIKey:        "sk-hosted-sub",
+		ModelID:       "qwen3-32b-airlock",
+		ContextWindow: 65536,
+		KeySaved:      true,
+	}
+	if err := SaveByokCredentials(stateDir, hostedCreds); err != nil {
+		t.Fatal(err)
+	}
+	writeModelSourceJSON(t, stateDir, map[string]any{
+		"schema":        modelSourceSchema,
+		"mode":          "subscription",
+		"runtime":       "claude",
+		"runtime_model": "claude-sonnet-4-5",
+		"gateway_url":   nil,
+		"environment":   map[string]string{},
+	})
+
+	airlock := &stubAirlockProvider{
+		cfg: &privacy.AirlockConfig{
+			Detector: privacy.NewHybridDetector(privacy.DetectorConfig{}),
+			Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+			Vault:    privacy.NewVault(privacy.VaultConfig{}),
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	}
+	airlock.active.Store(true)
+
+	ms := NewModelSource(ModelSourceOptions{
+		StateDirectory: stateDir,
+		HTTPClient:     upstream.Client(),
+		Airlock:        airlock,
+	})
+	defer ms.Close()
+
+	// Materialize the secondary self-hosted Airlock endpoint while primary
+	// source remains subscription (overlay.GatewayURL == "").
+	if err := ms.EnsureGatewayForModel(t.Context(), "pi", hostedCreds.selector()); err != nil {
+		t.Fatalf("EnsureGatewayForModel(hosted): %v", err)
+	}
+	// Refresh external gateway with setDefault=false; hosted provider must stay intact.
+	if _, written, err := SyncExternalGatewayPiProfile(stateDir, "", []ExternalGatewayModel{{
+		ID:            "anthropic/claude-sonnet-4-5",
+		DisplayName:   "Claude Sonnet 4.5",
+		ContextWindow: 200000,
+	}}, "http://127.0.0.1:41234/v1", "", false, ""); err != nil || written != 1 {
+		t.Fatalf("SyncExternalGatewayPiProfile: written=%d err=%v", written, err)
+	}
+
+	overlay := ReadOverlay(stateDir)
+	if overlay == nil || overlay.Mode != "subscription" || overlay.GatewayURL != "" {
+		t.Fatalf("expected subscription primary overlay with empty GatewayURL, got %+v", overlay)
+	}
+
+	// 1. Direct ManagedPiCatalogModels discovery must include the live secondary
+	//    self-hosted Airlock model even though primary overlay.GatewayURL is "".
+	managed := ManagedPiCatalogModels(stateDir, overlay)
+	hasManaged := false
+	for _, m := range managed {
+		if m.ID == hostedCreds.selector() {
+			hasManaged = true
+		}
+	}
+	if !hasManaged {
+		t.Fatalf("ManagedPiCatalogModels dropped secondary self-hosted Airlock model %q; got %+v", hostedCreds.selector(), managed)
+	}
+
+	// 2. Fallback discovery via PiCatalog.MergeWithContext(managedProbe=false)
+	//    must also surface the secondary self-hosted Airlock model.
+	piCat := NewPiCatalog(t.TempDir())
+	merged := piCat.MergeWithContext(
+		[]provider.RuntimeDiagnostic{{Type: "pi", Status: "authentication_required"}},
+		overlay,
+		nil,
+		nil,
+		stateDir,
+		nil,
+		false,
+	)
+	hasMerged := false
+	for _, m := range merged[0].Models {
+		if m.ID == hostedCreds.selector() {
+			hasMerged = true
+		}
+	}
+	if !hasMerged {
+		t.Fatalf("PiCatalog.MergeWithContext fallback discovery dropped secondary self-hosted Airlock model %q; got %+v", hostedCreds.selector(), merged[0].Models)
+	}
+
+	// 3. Once the secondary proxy closes, stale loopback entries must not be
+	//    advertised.
+	ms.Close()
+	for _, m := range ManagedPiCatalogModels(stateDir, overlay) {
+		if m.ID == hostedCreds.selector() {
+			t.Fatalf("closed secondary self-hosted Airlock proxy %q must not remain in ManagedPiCatalogModels", m.ID)
+		}
 	}
 }

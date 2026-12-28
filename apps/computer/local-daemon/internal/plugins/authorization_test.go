@@ -302,7 +302,7 @@ while IFS= read -r line; do
   *'"tools/list"'*)
    echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"locked","data":{"code":"authentication_required"}}}' ;;
   *'"io.linger/authorize"'*)
-   /bin/sh -c 'trap "" TERM; /bin/sleep 30' &
+   /bin/sh -c 'trap "" TERM; /bin/sleep 30 & echo $! > "$HOME/sleep_pid"; wait' &
    echo $! > "$HOME/grandchild"
    wait ;;
  esac
@@ -326,22 +326,26 @@ done
 			if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", AuthorizeConnector: "chat", Fingerprint: fp}); err != nil {
 				t.Fatal(err)
 			}
-			var grandchild *os.Process
-			for deadline := time.Now().Add(3 * time.Second); ; {
-				data, _ := os.ReadFile(filepath.Join(root, "grandchild"))
-				if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
-					grandchild, err = os.FindProcess(pid)
-					if err != nil {
-						t.Fatal(err)
+			waitForPIDFile := func(name string) *os.Process {
+				t.Helper()
+				for deadline := time.Now().Add(3 * time.Second); ; {
+					data, _ := os.ReadFile(filepath.Join(root, name))
+					if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+						proc, err := os.FindProcess(pid)
+						if err != nil {
+							t.Fatal(err)
+						}
+						t.Cleanup(func() { _ = proc.Release() })
+						return proc
 					}
-					defer grandchild.Release()
-					break
+					if time.Now().After(deadline) {
+						t.Fatalf("authorization %s never started", name)
+					}
+					time.Sleep(10 * time.Millisecond)
 				}
-				if time.Now().After(deadline) {
-					t.Fatal("authorization grandchild never started")
-				}
-				time.Sleep(10 * time.Millisecond)
 			}
+			grandchild := waitForPIDFile("grandchild")
+			sleepChild := waitForPIDFile("sleep_pid")
 			if action == "disable" {
 				if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", Enabled: boolPtrForTest(false), Fingerprint: fp}); err != nil {
 					t.Fatalf("disable failed: %v", err)
@@ -349,13 +353,16 @@ done
 			} else {
 				m.Close()
 			}
-			// Because disable/Close now waits for verified reaping, the grandchild
-			// should already be dead (allow a brief scheduling grace for OS reap).
-			for deadline := time.Now().Add(time.Second); grandchild.Signal(syscall.Signal(0)) == nil; {
-				if time.Now().After(deadline) {
-					t.Fatalf("authorization grandchild survived %s", action)
+			// Because disable/Close now waits for verified reaping, both the
+			// intermediate shell and its leaf sleep process must be gone while
+			// the Go test process stays alive.
+			for name, proc := range map[string]*os.Process{"grandchild": grandchild, "sleep_pid": sleepChild} {
+				for deadline := time.Now().Add(time.Second); proc.Signal(syscall.Signal(0)) == nil; {
+					if time.Now().After(deadline) {
+						t.Fatalf("authorization %s (pid=%d) survived %s", name, proc.Pid, action)
+					}
+					time.Sleep(10 * time.Millisecond)
 				}
-				time.Sleep(10 * time.Millisecond)
 			}
 			m.writeMu.Lock()
 			draining := len(m.drainingAuths)
@@ -364,5 +371,88 @@ done
 				t.Fatalf("expected drainingAuths to clear after verified reap, got %d", draining)
 			}
 		})
+	}
+}
+
+func TestStdioAuthorizationDisableDuringInitializeReapsDescendants(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	root := t.TempDir()
+	put := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("sample.json", `{"id":"sample","name":"Sample","connectors":[{"id":"chat","name":"Chat","transport":"stdio","command":"demo"}]}`)
+	// First probe completes initialize normally so authorization is discoverable.
+	// Once $HOME/hang-init exists, initialize spawns a SIGTERM-resistant child
+	// and never responds, exercising disable during init handshake.
+	put("demo", `#!/bin/sh
+trap '' TERM
+while IFS= read -r line; do
+ case "$line" in
+  *'"initialize"'*)
+   if test -f "$HOME/hang-init"; then
+     /bin/sh -c 'trap "" TERM; /bin/sleep 30 & echo $! > "$HOME/init_leaf"; wait' &
+     echo $! > "$HOME/init_child"
+     wait
+   fi
+   echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"experimental":{"io.linger/authorization":{"state":"required"}},"tools":{}}}}' ;;
+  *'"tools/list"'*)
+   echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"locked","data":{"code":"authentication_required"}}}' ;;
+ esac
+done
+`)
+	m := NewManager(Options{
+		ComputerID:       "test-computer",
+		StateDirectory:   filepath.Join(root, "state"),
+		PluginsDirectory: root,
+		Environment:      func() map[string]string { return map[string]string{"HOME": root, "PATH": root} },
+	})
+	defer m.Close()
+	ctx := t.Context()
+	if _, err := m.Configure(ctx, ConfigureInput{PluginID: LocalPolicyPluginID, AllowUnverified: boolPtrForTest(true)}); err != nil {
+		t.Fatal(err)
+	}
+	fp := consent(t, m, "sample")
+	if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", Enabled: boolPtrForTest(true), Fingerprint: fp}); err != nil {
+		t.Fatal(err)
+	}
+	put("hang-init", "")
+	if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", AuthorizeConnector: "chat", Fingerprint: fp}); err != nil {
+		t.Fatal(err)
+	}
+	waitForPIDFile := func(name string) *os.Process {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); ; {
+			data, _ := os.ReadFile(filepath.Join(root, name))
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				proc, err := os.FindProcess(pid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = proc.Release() })
+				return proc
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("init %s never started", name)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	initChild := waitForPIDFile("init_child")
+	initLeaf := waitForPIDFile("init_leaf")
+	if _, err := m.Configure(ctx, ConfigureInput{PluginID: "sample", Enabled: boolPtrForTest(false), Fingerprint: fp}); err != nil {
+		t.Fatalf("disable during initialize failed: %v", err)
+	}
+	for name, proc := range map[string]*os.Process{"init_child": initChild, "init_leaf": initLeaf} {
+		for deadline := time.Now().Add(time.Second); proc.Signal(syscall.Signal(0)) == nil; {
+			if time.Now().After(deadline) {
+				t.Fatalf("init %s (pid=%d) survived disable", name, proc.Pid)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 }

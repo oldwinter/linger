@@ -62,6 +62,51 @@ func DirectPiByokTarget(creds ByokCredentials) (baseURL, api string, direct bool
 	return "", api, false
 }
 
+type activeByokProxyEntry struct {
+	providerID string
+	piBaseURL  string
+}
+
+var (
+	activeByokProxiesMu sync.RWMutex
+	activeByokProxies   = map[*byokPathProxy]activeByokProxyEntry{}
+)
+
+func registerActiveByokProxy(p *byokPathProxy) {
+	if p == nil {
+		return
+	}
+	activeByokProxiesMu.Lock()
+	activeByokProxies[p] = activeByokProxyEntry{
+		providerID: p.creds.providerID(),
+		piBaseURL:  p.PiBaseURL(p.creds.Protocol),
+	}
+	activeByokProxiesMu.Unlock()
+}
+
+func unregisterActiveByokProxy(p *byokPathProxy) {
+	if p == nil {
+		return
+	}
+	activeByokProxiesMu.Lock()
+	delete(activeByokProxies, p)
+	activeByokProxiesMu.Unlock()
+}
+
+func isLiveByokProxyBaseURL(providerID, baseURL string) bool {
+	if providerID == "" || baseURL == "" {
+		return false
+	}
+	activeByokProxiesMu.RLock()
+	defer activeByokProxiesMu.RUnlock()
+	for _, entry := range activeByokProxies {
+		if entry.providerID == providerID && entry.piBaseURL == baseURL {
+			return true
+		}
+	}
+	return false
+}
+
 // byokPathProxy is an in-process loopback reverse proxy used when a BYOK user
 // specifies a non-standard custom endpoint path or when the Privacy Airlock is
 // active for outbound cloud traffic.
@@ -278,14 +323,16 @@ func startByokPathProxyWithAirlock(
 	go func() {
 		_ = server.Serve(listener)
 	}()
-	return &byokPathProxy{
+	p := &byokPathProxy{
 		addr:            boundAddr,
 		capabilityToken: capabilityToken,
 		airlockActive:   airlockActive,
 		creds:           creds,
 		server:          server,
 		transport:       ownedTransport,
-	}, nil
+	}
+	registerActiveByokProxy(p)
+	return p, nil
 }
 
 // sanitizeByokQuery drops client query parameters on all BYOK proxy routes
@@ -397,6 +444,7 @@ func (p *byokPathProxy) Close() {
 	if p == nil || p.server == nil {
 		return
 	}
+	unregisterActiveByokProxy(p)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := p.server.Shutdown(ctx); err != nil {
