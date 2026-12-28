@@ -115,6 +115,20 @@ func roomNotifiedStatus(resultJSON json.RawMessage) string {
 	return ""
 }
 
+func roomOriginalHandoffStatus(resultJSON json.RawMessage) string {
+	if len(resultJSON) == 0 {
+		return ""
+	}
+	var env map[string]any
+	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
+		return ""
+	}
+	if s, ok := env["room_original_handoff_status"].(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
 func hasNotifiedDelegatedStatus(resultJSON json.RawMessage, targetStatus string) bool {
 	current := currentDelegatedNotifiedStatus(resultJSON)
 	if current == "" {
@@ -168,54 +182,107 @@ func decisionStatusHandoffMessageID(decisionID, noticeStatus string) string {
 	return "message_" + hex.EncodeToString(digest[:16])
 }
 
-// decisionRoomHandoffMessageID preserves BASE's exact decisionHandoffMessageID
-// for initial terminal/pending Room handoffs (failed_pending_confirmation,
-// direct succeeded, direct confirmed failed, denied, expired, and all
-// non-Skill decisions) so an unmodified BASE worker resuming Room handoff
-// always sees originalID occupied and never emits a wrong or duplicate notice.
-// Distinct deterministic status-scoped IDs are used strictly for follow-up
-// transitions: reconciled failed->succeeded corrections and confirmed failed
-// finalizations after an earlier failed_pending_confirmation notice.
-func decisionRoomHandoffMessageID(decisionID, kind string, viewJSON, resultJSON json.RawMessage, noticeStatus string) string {
-	if isSkillPublishView(kind, viewJSON) {
-		if noticeStatus == "succeeded" && isReconciledFromFailed(resultJSON) {
-			return decisionStatusHandoffMessageID(decisionID, "reconciled_succeeded")
-		}
-		if noticeStatus == "failed" && hadPendingConfirmation(resultJSON) {
-			return decisionStatusHandoffMessageID(decisionID, "confirmed_failed")
-		}
+// originalRoomHandoffAlreadyCoversStatus reports whether an already-persisted
+// Room message at BASE's original decisionHandoffMessageID(decisionID) already
+// represents noticeStatus (or a higher-rank status) so no follow-up message
+// should be emitted.
+func originalRoomHandoffAlreadyCoversStatus(
+	existingBody string,
+	decision decisionRecord,
+	noticeStatus, noticeText string,
+) bool {
+	if noticeText != "" && strings.HasSuffix(existingBody, " "+noticeText) {
+		return true
 	}
-	return decisionHandoffMessageID(decisionID)
+	if origStatus := roomOriginalHandoffStatus(decision.Result); origStatus != "" {
+		return decisionNotificationRank(origStatus) >= decisionNotificationRank(noticeStatus)
+	}
+	switch noticeStatus {
+	case "succeeded":
+		return !isReconciledFromFailed(decision.Result) && !hadPendingConfirmation(decision.Result)
+	case "failed":
+		return !hadPendingConfirmation(decision.Result)
+	default:
+		return true
+	}
 }
 
 // resolveRoomHandoffPublishTarget returns the deterministic Room handoff
-// Message ID to publish for decision and whether publishing should proceed.
+// Message ID to publish for decision, whether that target is BASE's original
+// handoff ID, and whether publishing should proceed.
+//
+// For Skill publish decisions backed by PostgreSQL, first-vs-followup ID
+// selection is grounded strictly in whether BASE's originalID row actually
+// exists in messages: if originalID is absent, ANY status writes into
+// originalID first so subsequent unmodified BASE retries deduplicate against
+// originalID; if originalID exists with a different prior outcome (such as
+// pending or legacy BASE failed), the follow-up status uses its deterministic
+// status-scoped ID (reconciled_succeeded or confirmed_failed).
 // Caller holds FOR UPDATE OF decision, card.
 func resolveRoomHandoffPublishTarget(
 	ctx context.Context,
 	tx pgx.Tx,
 	decisionID string,
 	decision decisionRecord,
-	noticeStatus string,
+	noticeStatus, noticeText string,
 	recordRoomStatus bool,
-) (string, bool, error) {
+) (string, bool, bool, error) {
 	if hasNotifiedRoomStatus(decision.Result, noticeStatus) {
-		return "", false, nil
+		return "", false, false, nil
 	}
-	targetID := decisionRoomHandoffMessageID(decisionID, decision.Kind, decision.View, decision.Result, noticeStatus)
-	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, targetID).Scan(&exists); err != nil {
-		return "", false, err
-	}
-	if exists {
-		if recordRoomStatus && isSkillPublishView(decision.Kind, decision.View) {
-			if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, noticeStatus); err != nil {
-				return "", false, err
-			}
+	originalID := decisionHandoffMessageID(decisionID)
+	if !recordRoomStatus || !isSkillPublishView(decision.Kind, decision.View) {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, originalID).Scan(&exists); err != nil {
+			return "", false, false, err
 		}
-		return "", false, nil
+		if exists {
+			return "", false, false, nil
+		}
+		return originalID, true, true, nil
 	}
-	return targetID, true, nil
+
+	var existingBody string
+	err := tx.QueryRow(ctx, `SELECT body FROM messages WHERE id=$1`, originalID).Scan(&existingBody)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return originalID, true, true, nil
+	}
+	if err != nil {
+		return "", false, false, err
+	}
+
+	if originalRoomHandoffAlreadyCoversStatus(existingBody, decision, noticeStatus, noticeText) {
+		originalStatus := ""
+		if noticeText != "" && strings.HasSuffix(existingBody, " "+noticeText) {
+			originalStatus = noticeStatus
+		}
+		if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, noticeStatus, originalStatus); err != nil {
+			return "", false, false, err
+		}
+		return "", false, false, nil
+	}
+
+	var followUpTag string
+	switch noticeStatus {
+	case "succeeded":
+		followUpTag = "reconciled_succeeded"
+	case "failed":
+		followUpTag = "confirmed_failed"
+	default:
+		return "", false, false, nil
+	}
+	followUpID := decisionStatusHandoffMessageID(decisionID, followUpTag)
+	var followUpExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, followUpID).Scan(&followUpExists); err != nil {
+		return "", false, false, err
+	}
+	if followUpExists {
+		if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, noticeStatus, ""); err != nil {
+			return "", false, false, err
+		}
+		return "", false, false, nil
+	}
+	return followUpID, false, true, nil
 }
 
 func recordRoomNotificationSkippedInTx(ctx context.Context, tx pgx.Tx, decisionID, reason string) error {
@@ -241,8 +308,9 @@ WHERE id = $1
 	return err
 }
 
-func recordRoomNotifiedStatusInTx(ctx context.Context, tx pgx.Tx, decisionID string, currentResult json.RawMessage, targetStatus string) error {
+func recordRoomNotifiedStatusInTx(ctx context.Context, tx pgx.Tx, decisionID string, currentResult json.RawMessage, targetStatus, originalHandoffStatus string) error {
 	targetStatus = strings.TrimSpace(targetStatus)
+	originalHandoffStatus = strings.TrimSpace(originalHandoffStatus)
 	if targetStatus == "" || hasNotifiedRoomStatus(currentResult, targetStatus) {
 		return nil
 	}
@@ -250,6 +318,9 @@ func recordRoomNotifiedStatusInTx(ctx context.Context, tx pgx.Tx, decisionID str
 	patch := map[string]any{
 		"room_notified_status": targetStatus,
 		"room_notified_at":     stamp,
+	}
+	if originalHandoffStatus != "" && roomOriginalHandoffStatus(currentResult) == "" {
+		patch["room_original_handoff_status"] = originalHandoffStatus
 	}
 	if targetStatus == "failed_pending_confirmation" {
 		patch["had_pending_confirmation"] = true

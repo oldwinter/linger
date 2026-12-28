@@ -405,12 +405,16 @@ func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult jso
 				"delegated_notified_status",
 				"room_notified_at",
 				"room_notified_status",
+				"room_original_handoff_status",
 				"room_notification_skipped_reason",
 				"room_notification_skipped_at",
 			} {
 				if val, ok := prev[field].(string); ok && strings.TrimSpace(val) != "" {
 					stored[field] = val
 				}
+			}
+			if hadPending, ok := prev["had_pending_confirmation"].(bool); ok && hadPending {
+				stored["had_pending_confirmation"] = true
 			}
 		}
 	}

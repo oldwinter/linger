@@ -1111,13 +1111,16 @@ func (s *Service) runDecisionWithOutcome(ctx context.Context, decisionID string)
 		if err != nil {
 			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, nil, err
 		}
-		var ownershipLost bool
-		cleanupOutcome, finalStatus, ownershipLost, cleanupErr, err = s.finishDecisionWithCleanup(ctx, claim, result)
+		out, err := s.finishDecisionWithCleanup(ctx, claim, result)
 		if err != nil {
 			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, nil, err
 		}
-		if ownershipLost && isSkillPublishView(claim.Kind, claim.View) {
+		cleanupOutcome, finalStatus, cleanupErr = out.cleanupOutcome, out.finalStatus, out.cleanupErr
+		if out.ownershipLost && isSkillPublishView(claim.Kind, claim.View) {
 			return DecisionNotice{}, cleanupOutcome, finalStatus, nil, cleanupErr
+		}
+		if out.handedOffInTx {
+			return out.notice, cleanupOutcome, finalStatus, nil, cleanupErr
 		}
 	} else if isTerminalCleanupStatus(claim.Status) &&
 		shouldRunDecisionCleanup(claim.Kind, claim.Status, claim.View, claim.Request, claim.Answer) {
@@ -1201,29 +1204,56 @@ func encodeDecisionStoredResult(result DecisionResult) ([]byte, error) {
 	return json.Marshal(stored)
 }
 
+type finishDecisionOutcome struct {
+	cleanupOutcome DecisionCleanupOutcome
+	finalStatus    string
+	ownershipLost  bool
+	handedOffInTx  bool
+	notice         DecisionNotice
+	cleanupErr     error
+}
+
 // finishDecision records how a claimed run ended and triggers post-commit
 // cleanup when the decision terminates in failed status without taking effect.
 func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, result DecisionResult) error {
-	_, _, _, cleanupErr, err := s.finishDecisionWithCleanup(ctx, claim, result)
+	out, err := s.finishDecisionWithCleanup(ctx, claim, result)
 	if err != nil {
 		return err
 	}
-	return cleanupErr
+	return out.cleanupErr
 }
 
-func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDecision, result DecisionResult) (DecisionCleanupOutcome, string, bool, error, error) {
+func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDecision, result DecisionResult) (finishDecisionOutcome, error) {
 	if result.Status != "succeeded" && result.Status != "failed" && result.Status != "unknown" {
-		return DecisionCleanupOutcomeSkipped, "", false, nil, ErrInvalid
+		return finishDecisionOutcome{}, ErrInvalid
 	}
 	encoded, err := encodeDecisionStoredResult(result)
 	if err != nil {
-		return DecisionCleanupOutcomeSkipped, "", false, nil, err
+		return finishDecisionOutcome{}, err
 	}
 	tx, err := s.beginTx(ctx)
 	if err != nil {
-		return DecisionCleanupOutcomeSkipped, "", false, nil, err
+		return finishDecisionOutcome{}, err
 	}
 	defer tx.Rollback(ctx)
+
+	var isRoomSkillFailure bool
+	if s.pool != nil && result.Status == "failed" && isSkillPublishView(claim.Kind, claim.View) {
+		var dbRoomID string
+		if err := tx.QueryRow(ctx, `SELECT room_id, alter_ego_task_id IS NULL FROM decisions WHERE id=$1`, claim.ID).Scan(&dbRoomID, &isRoomSkillFailure); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return finishDecisionOutcome{}, err
+		}
+		if isRoomSkillFailure && dbRoomID != "" {
+			// Follow canonical typedcard lock order (room-membership ->
+			// decisions/message_cards -> unified-agent-skill-policy -> rooms)
+			// so an unfenced failed/pending commit can atomically occupy BASE's
+			// original Room handoff ID in the exact same transaction.
+			if err := store.New(tx).AcquireAdvisoryTransactionLock(ctx, "room-membership|"+dbRoomID); err != nil {
+				return finishDecisionOutcome{}, err
+			}
+		}
+	}
+
 	cleanupView, cleanupRequest, cleanupAnswer := claim.View, claim.Request, claim.Answer
 	if result.Status == "failed" {
 		if reconciler := s.decisionFailureReconciler(claim.Kind); reconciler != nil {
@@ -1238,16 +1268,16 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 				&currentStatus, &dbClaimToken, &dbView, &dbRequest, &dbAnswer,
 			)
 			if errors.Is(err, pgx.ErrNoRows) {
-				return DecisionCleanupOutcomeSkipped, "", true, nil, nil
+				return finishDecisionOutcome{ownershipLost: true}, nil
 			}
 			if err != nil {
-				return DecisionCleanupOutcomeSkipped, "", false, nil, err
+				return finishDecisionOutcome{}, err
 			}
 			if currentStatus != "executing" {
-				return DecisionCleanupOutcomeSkipped, currentStatus, true, nil, nil
+				return finishDecisionOutcome{finalStatus: currentStatus, ownershipLost: true}, nil
 			}
 			if claim.ClaimToken != "" && dbClaimToken != claim.ClaimToken {
-				return DecisionCleanupOutcomeSkipped, currentStatus, true, nil, nil
+				return finishDecisionOutcome{finalStatus: currentStatus, ownershipLost: true}, nil
 			}
 			claimForReconcile := claim
 			if len(dbView) > 0 {
@@ -1264,20 +1294,20 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 			}
 			reconciled, ok, reconcileErr := reconciler(ctx, tx, claimForReconcile)
 			if reconcileErr != nil {
-				return DecisionCleanupOutcomeSkipped, currentStatus, false, nil, reconcileErr
+				return finishDecisionOutcome{finalStatus: currentStatus}, reconcileErr
 			}
 			if ok {
 				if reconciled.Status == "succeeded" {
 					result = reconciled
 					encoded, err = encodeDecisionStoredResult(result)
 					if err != nil {
-						return DecisionCleanupOutcomeSkipped, currentStatus, false, nil, err
+						return finishDecisionOutcome{finalStatus: currentStatus}, err
 					}
 				} else if strings.TrimSpace(reconciled.FenceStatus) != "" {
 					result.FenceStatus = strings.TrimSpace(reconciled.FenceStatus)
 					encoded, err = encodeDecisionStoredResult(result)
 					if err != nil {
-						return DecisionCleanupOutcomeSkipped, currentStatus, false, nil, err
+						return finishDecisionOutcome{finalStatus: currentStatus}, err
 					}
 				}
 			}
@@ -1295,18 +1325,34 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 		err, rowsAffected = execErr, tag.RowsAffected()
 	}
 	if err != nil {
-		return DecisionCleanupOutcomeSkipped, "", false, nil, err
+		return finishDecisionOutcome{}, err
 	}
 	if rowsAffected == 0 {
-		return DecisionCleanupOutcomeSkipped, "", true, nil, nil
+		return finishDecisionOutcome{ownershipLost: true}, nil
 	}
 	if result.Announce != nil && result.Status == "succeeded" {
 		if err := result.Announce(ctx, store.New(tx)); err != nil {
-			return DecisionCleanupOutcomeSkipped, "", false, nil, err
+			return finishDecisionOutcome{}, err
 		}
 	}
+	var (
+		handedOffInTx bool
+		inTxNotice    DecisionNotice
+	)
+	if isRoomSkillFailure && result.Status == "failed" && result.FenceStatus == "pending" {
+		// Atomically commit failed/pending AND occupy BASE's original Room
+		// handoff ID (or record room_deleted skip) in the same transaction.
+		// If locking message_cards or publishing fails, rollback keeps the
+		// decision executing so BASE can never claim an unoccupied originalID.
+		notice, _, handOffErr := handOffDecisionInTxWithOptions(ctx, tx, claim.ID, true)
+		if handOffErr != nil {
+			return finishDecisionOutcome{finalStatus: claim.Status}, handOffErr
+		}
+		handedOffInTx = true
+		inTxNotice = notice
+	}
 	if err := tx.Commit(ctx); err != nil {
-		return DecisionCleanupOutcomeSkipped, "", false, nil, err
+		return finishDecisionOutcome{}, err
 	}
 	var (
 		cleanupOutcome = DecisionCleanupOutcomeSkipped
@@ -1320,7 +1366,13 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 			cleanupOutcome, cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, cleanupRequest)
 		}
 	}
-	return cleanupOutcome, result.Status, false, cleanupErr, nil
+	return finishDecisionOutcome{
+		cleanupOutcome: cleanupOutcome,
+		finalStatus:    result.Status,
+		handedOffInTx:  handedOffInTx,
+		notice:         inTxNotice,
+		cleanupErr:     cleanupErr,
+	}, nil
 }
 
 // ExpireDecision expires a decision nobody made in time, or a connection
@@ -1509,6 +1561,7 @@ func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID s
 		return DecisionNotice{}, roomHandoffOutcomeNone, err
 	}
 	handoffMsgID := decisionHandoffMessageID(decisionID)
+	usedOriginalID := true
 	if notice.AlterEgoTaskID == "" && notice.Text != "" {
 		if !roomLive {
 			if recordRoomStatus && isSkillPublishView(decision.Kind, decision.View) {
@@ -1518,7 +1571,7 @@ func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID s
 			}
 			return notice, roomHandoffOutcomeTerminalSkipped, nil
 		}
-		targetID, shouldPublish, resolveErr := resolveRoomHandoffPublishTarget(ctx, tx, decisionID, decision, notice.Status, recordRoomStatus)
+		targetID, isOriginalID, shouldPublish, resolveErr := resolveRoomHandoffPublishTarget(ctx, tx, decisionID, decision, notice.Status, notice.Text, recordRoomStatus)
 		if resolveErr != nil {
 			return DecisionNotice{}, roomHandoffOutcomeNone, resolveErr
 		}
@@ -1526,6 +1579,7 @@ func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID s
 			return notice, roomHandoffOutcomeAlreadyDelivered, nil
 		}
 		handoffMsgID = targetID
+		usedOriginalID = isOriginalID
 	}
 	queries := store.New(tx)
 	if roomLive {
@@ -1543,7 +1597,11 @@ func handOffDecisionInTxWithOptions(ctx context.Context, tx pgx.Tx, decisionID s
 			return DecisionNotice{}, roomHandoffOutcomeNone, err
 		}
 		if recordRoomStatus && isSkillPublishView(decision.Kind, decision.View) {
-			if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, notice.Status); err != nil {
+			originalStatus := ""
+			if usedOriginalID {
+				originalStatus = notice.Status
+			}
+			if err := recordRoomNotifiedStatusInTx(ctx, tx, decisionID, decision.Result, notice.Status, originalStatus); err != nil {
 				return DecisionNotice{}, roomHandoffOutcomeNone, err
 			}
 		}
