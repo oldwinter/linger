@@ -262,3 +262,127 @@ func NormalizeOMLXActionSelectedFiles(files []string) ([]string, error) {
 	}
 	return slices.Clone(cleaned), nil
 }
+
+const maxSelectiveStageWalkDepth = 8
+
+// CommitStagedSelectedDownloadFiles filters regular files staged inside
+// stageModelsDir against the validated selected allowlist, rejects any symlink
+// along either stageModelsDir or weightsDir, and atomically places ONLY the
+// selected files into weightsDir via PlaceSelectedDownloadFileAtomic without
+// touching or wiping pre-existing weights.
+func CommitStagedSelectedDownloadFiles(stageModelsDir, weightsDir string, selected []string) (int, error) {
+	validSelected, err := ValidateSelectedDownloadFiles(selected)
+	if err != nil {
+		return 0, err
+	}
+	if len(validSelected) == 0 {
+		return 0, nil
+	}
+	cleanWeights := filepath.Clean(strings.TrimSpace(weightsDir))
+	if err := ValidateSelectedDownloadTargetsInDir(cleanWeights, validSelected); err != nil {
+		return 0, err
+	}
+	cleanStage := filepath.Clean(strings.TrimSpace(stageModelsDir))
+	if cleanStage == "" || cleanStage == "." {
+		return 0, nil
+	}
+	info, statErr := os.Lstat(cleanStage)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%w: cannot stat selective download stage directory", ErrInvalidSelectedDownloadFiles)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return 0, fmt.Errorf("%w: selective download stage directory is invalid or a symlink", ErrInvalidSelectedDownloadFiles)
+	}
+
+	allow := make(map[string]struct{}, len(validSelected))
+	for _, rel := range validSelected {
+		allow[rel] = struct{}{}
+	}
+
+	type stagedMatch struct {
+		srcAbs  string
+		destRel string
+	}
+	var matches []stagedMatch
+	var walkStage func(absDir, relPrefix string, depth int) error
+	walkStage = func(absDir, relPrefix string, depth int) error {
+		if depth > maxSelectiveStageWalkDepth {
+			return fmt.Errorf("%w: selective download stage exceeded maximum nesting depth", ErrInvalidSelectedDownloadFiles)
+		}
+		entries, readErr := os.ReadDir(absDir)
+		if readErr != nil {
+			return fmt.Errorf("%w: cannot read selective download stage directory", ErrInvalidSelectedDownloadFiles)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "" || name == "." || name == ".." || strings.Contains(name, "..") {
+				return fmt.Errorf("%w: invalid entry inside selective download stage", ErrInvalidSelectedDownloadFiles)
+			}
+			childAbs := filepath.Join(absDir, name)
+			childInfo, lstatErr := os.Lstat(childAbs)
+			if lstatErr != nil {
+				return fmt.Errorf("%w: cannot inspect staged file", ErrInvalidSelectedDownloadFiles)
+			}
+			if childInfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: symlink refused inside selective download stage", ErrInvalidSelectedDownloadFiles)
+			}
+			childRel := name
+			if relPrefix != "" {
+				childRel = relPrefix + "/" + name
+			}
+			if childInfo.IsDir() {
+				if err := walkStage(childAbs, childRel, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
+			if !childInfo.Mode().IsRegular() {
+				continue
+			}
+			if _, ok := allow[childRel]; ok {
+				matches = append(matches, stagedMatch{srcAbs: childAbs, destRel: childRel})
+				continue
+			}
+			// Support <model-subdir>/<selected-rel> layouts written by downloaders
+			// that group each model's shards in a subdirectory under models/.
+			if first, rest, hasSlash := strings.Cut(childRel, "/"); hasSlash && first != "" {
+				if _, ok := allow[rest]; ok {
+					matches = append(matches, stagedMatch{srcAbs: childAbs, destRel: childRel})
+				}
+			}
+		}
+		return nil
+	}
+	if err := walkStage(cleanStage, "", 0); err != nil {
+		return 0, err
+	}
+
+	placed := 0
+	for _, m := range matches {
+		srcInfo, lstatErr := os.Lstat(m.srcAbs)
+		if lstatErr != nil || srcInfo.Mode()&os.ModeSymlink != 0 || !srcInfo.Mode().IsRegular() {
+			return placed, fmt.Errorf("%w: staged file became unsafe before placement", ErrInvalidSelectedDownloadFiles)
+		}
+		f, openErr := os.Open(m.srcAbs)
+		if openErr != nil {
+			return placed, fmt.Errorf("open staged selected file: %w", openErr)
+		}
+		_, placeErr := PlaceSelectedDownloadFileAtomic(cleanWeights, m.destRel, f, 0)
+		_ = f.Close()
+		if placeErr != nil {
+			return placed, placeErr
+		}
+		placed++
+	}
+	return placed, nil
+}
+
+// VerifySelectedDownloadFilesInDir verifies that weightsDir and every selected
+// target path remain free of symlinks and path traversal after a direct-writing
+// downloader finishes.
+func VerifySelectedDownloadFilesInDir(weightsDir string, selected []string) error {
+	return ValidateSelectedDownloadTargetsInDir(weightsDir, selected)
+}

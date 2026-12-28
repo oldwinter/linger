@@ -376,6 +376,12 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 			} else if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
 				diagnostic = nested
 			}
+		} else if diagnostic.StatusCode != nil && *diagnostic.StatusCode == 503 && allowlistedOMLXMetalOOMCode(diagnostic.Code, diagnostic.Type) == "" {
+			if nested, ok := ParseStructuredAPIError(event.ErrorMessage); ok {
+				if oomCode := allowlistedOMLXMetalOOMCode(nested.Code, nested.Type); oomCode != "" {
+					diagnostic.Code = oomCode
+				}
+			}
 		}
 		if diagnostic.StatusCode == nil {
 			diagnostic.StatusCode = event.StatusCode
@@ -576,13 +582,18 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	var errorDiagnostics RuntimeFailureDiagnostics
 	invalidToolCall := false
 	if message.StopReason == "error" {
-		if apiErr, ok := ParseStructuredAPIError(message.ErrorMessage); ok {
+		apiErr, hasAPIErr := ParseStructuredAPIError(message.ErrorMessage)
+		diagErr, hasDiagErr := piStructuredErrorFromDiagnostics(message.Diagnostics)
+		if hasAPIErr {
+			if apiErr.StatusCode == nil && hasDiagErr && diagErr.StatusCode != nil && *diagErr.StatusCode == 503 && allowlistedOMLXMetalOOMCode(apiErr.Code, apiErr.Type) != "" {
+				apiErr.StatusCode = intPointer(503)
+			}
 			errorFailureCode, errorDiagnostics = ClassifyStructuredAPIError(apiErr)
 			if piIsInvalidToolCallToken(apiErr.Code) || piIsInvalidToolCallToken(apiErr.Type) {
 				invalidToolCall = true
 			}
 		}
-		if diagErr, ok := piStructuredErrorFromDiagnostics(message.Diagnostics); ok {
+		if hasDiagErr {
 			if piIsInvalidToolCallToken(diagErr.Code) || piIsInvalidToolCallToken(diagErr.Type) {
 				invalidToolCall = true
 			}
@@ -590,6 +601,13 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 				_, diagDiag := ClassifyStructuredAPIError(diagErr)
 				if errorDiagnostics.StatusCode == nil && diagDiag.StatusCode != nil {
 					errorDiagnostics.StatusCode = intPointer(*diagDiag.StatusCode)
+				}
+				if errorFailureCode == "model_service_error" &&
+					errorDiagnostics.StatusCode != nil && *errorDiagnostics.StatusCode == 503 &&
+					canonicalAllowlistedOMLXMetalOOMCode(errorDiagnostics.Code) == "" {
+					if oomCode := allowlistedOMLXMetalOOMCode(diagErr.Code, diagErr.Type); oomCode != "" {
+						errorDiagnostics.Code = oomCode
+					}
 				}
 			} else {
 				if diagErr.StatusCode == nil && errorDiagnostics.StatusCode != nil {

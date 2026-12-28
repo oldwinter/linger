@@ -749,12 +749,6 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	if err := json.Unmarshal(command.Payload, &request); err != nil {
 		return errors.New("invalid local models command")
 	}
-	var selectedFilesExt struct {
-		SelectedFiles []string `json:"selected_files,omitempty"`
-	}
-	if err := json.Unmarshal(command.Payload, &selectedFilesExt); err != nil {
-		return errors.New("invalid local models command selected_files")
-	}
 	expiresAt, err := time.Parse(time.RFC3339Nano, request.ExpiresAt)
 	if err != nil {
 		return errors.New("invalid local models command expiry")
@@ -768,7 +762,7 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	action := localmodels.Action{
 		Name:           request.Action,
 		Model:          request.ModelID,
-		SelectedFiles:  selectedFilesExt.SelectedFiles,
+		SelectedFiles:  request.SelectedFiles,
 		UnloadFirst:    request.UnloadFirst,
 		Force:          request.Force != nil && *request.Force,
 		DeferUntilIdle: request.DeferUntilIdle != nil && *request.DeferUntilIdle,
@@ -845,7 +839,7 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 func validLocalModelAction(action localmodels.Action) bool {
 	switch action.Name {
 	case localmodels.ActionRefresh:
-		return action.Model == "" && len(action.UnloadFirst) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
+		return action.Model == "" && len(action.UnloadFirst) == 0 && len(action.SelectedFiles) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
 	case localmodels.ActionDownload:
 		if !localmodels.ValidModelID(action.Model) || len(action.UnloadFirst) != 0 || action.Force || action.DeferUntilIdle || action.ForceTerminate {
 			return false
@@ -859,7 +853,7 @@ func validLocalModelAction(action localmodels.Action) bool {
 	case localmodels.ActionCancel, localmodels.ActionUnload, localmodels.ActionRemove:
 		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && len(action.SelectedFiles) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
 	case localmodels.ActionLoad:
-		if !localmodels.ValidModelID(action.Model) || action.DeferUntilIdle || action.ForceTerminate {
+		if !localmodels.ValidModelID(action.Model) || len(action.SelectedFiles) != 0 || action.DeferUntilIdle || action.ForceTerminate {
 			return false
 		}
 		for _, other := range action.UnloadFirst {
@@ -869,7 +863,7 @@ func validLocalModelAction(action localmodels.Action) bool {
 		}
 		return true
 	case localmodels.ActionUpgradeEngine:
-		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && !action.Force && !(action.DeferUntilIdle && action.ForceTerminate)
+		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && len(action.SelectedFiles) == 0 && !action.Force && !(action.DeferUntilIdle && action.ForceTerminate)
 	}
 	return false
 }

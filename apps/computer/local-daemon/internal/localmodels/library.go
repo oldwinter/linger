@@ -3341,6 +3341,7 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		}
 		return nil, true
 	case ActionDownload:
+		action.StagingDir = ""
 		if len(action.SelectedFiles) > 0 {
 			cleanedFiles, filesErr := NormalizeOMLXActionSelectedFiles(action.SelectedFiles)
 			if filesErr != nil {
@@ -5042,6 +5043,32 @@ func (l *Library) startLibraryStreamWithFence(
 	if tool == nil || !tool.installed() {
 		return nil, &wire.LocalModelActionRefusal{Code: CodeToolNotInstalled}
 	}
+	var stageBaseDir string
+	stagedAction := action
+	if action.Name == ActionDownload && len(action.SelectedFiles) > 0 && strings.TrimSpace(tool.BaseDirectory) != "" {
+		if err := os.MkdirAll(tool.BaseDirectory, 0o700); err != nil {
+			return nil, &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "could not prepare weights base directory"}
+		}
+		if modelsDir := l.ModelsDir(); modelsDir != "" {
+			if targetErr := ValidateSelectedDownloadTargetsInDir(modelsDir, action.SelectedFiles); targetErr != nil {
+				return nil, &wire.LocalModelActionRefusal{
+					Code:   "INVALID_SELECTED_FILES",
+					Detail: "selected_files resolves outside the weights directory or through a symlink",
+				}
+			}
+		}
+		stageDir, mkErr := os.MkdirTemp(tool.BaseDirectory, ".omlx-selective-stage-*")
+		if mkErr != nil {
+			return nil, &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "could not create selective download staging directory"}
+		}
+		stageBaseDir = stageDir
+		stagedAction.StagingDir = stageDir
+	}
+	defer func() {
+		if !ok && stageBaseDir != "" {
+			_ = os.RemoveAll(stageBaseDir)
+		}
+	}()
 	failure := &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "the Computer could not start the model task"}
 	if tool.hasManagement() {
 		release := l.holdKit()
@@ -5054,7 +5081,7 @@ func (l *Library) startLibraryStreamWithFence(
 		if err != nil {
 			return nil, failure
 		}
-		job, err := client.startJob(ctx, libraryActions, action)
+		job, err := client.startJob(ctx, libraryActions, stagedAction)
 		if err != nil {
 			return nil, failure
 		}
@@ -5079,14 +5106,18 @@ func (l *Library) startLibraryStreamWithFence(
 			if err != nil && l.ctx.Err() == nil {
 				l.scheduleBackgroundRefresh()
 			}
-			return jobTailResult{exitCode: code}
+			return jobTailResult{exitCode: code, selectiveStageDir: stageBaseDir}
 		}, nil
 	}
 	output, err := legacyOutput(l.jobDirectory)
 	if err != nil {
 		return nil, failure
 	}
-	cmd := tool.command(l.environment, action)
+	runTool := *tool
+	if stageBaseDir != "" {
+		runTool.BaseDirectory = stageBaseDir
+	}
+	cmd := runTool.command(l.environment, stagedAction)
 	cmd.Stdout, cmd.Stderr = output, output
 	process.Prepare(cmd)
 	err = cmd.Start()
@@ -5117,7 +5148,9 @@ func (l *Library) startLibraryStreamWithFence(
 	exited, done := legacyExitWithDone(cmd)
 	ok = true
 	return func(consume func([]byte) bool) jobTailResult {
-		return l.tailLegacyWithDone(action, output.Name(), exited, done, consume)
+		res := l.tailLegacyWithDone(action, output.Name(), exited, done, consume)
+		res.selectiveStageDir = stageBaseDir
+		return res
 	}, nil
 }
 
@@ -5220,9 +5253,10 @@ func (l *Library) launchJobWithOptions(
 }
 
 type jobTailResult struct {
-	exitCode   int
-	stderrTail []string
-	suppressed int
+	exitCode          int
+	stderrTail        []string
+	suppressed        int
+	selectiveStageDir string
 }
 
 // Older installed Kits publish both upgrades and model actions to JSONL.
@@ -5461,9 +5495,39 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	}
 	tailRes := <-ended
 	reaped = true
+	if tailRes.selectiveStageDir != "" {
+		defer func(dir string) { _ = os.RemoveAll(dir) }(tailRes.selectiveStageDir)
+	}
 	exitCode := tailRes.exitCode
 	if l.ctx.Err() != nil {
 		return
+	}
+	if action.Name == ActionDownload && len(action.SelectedFiles) > 0 && final != nil && final.Event == "result" {
+		weightsDir := l.ModelsDir()
+		if weightsDir != "" {
+			var commitErr error
+			if tailRes.selectiveStageDir != "" {
+				var placed int
+				placed, commitErr = CommitStagedSelectedDownloadFiles(
+					filepath.Join(tailRes.selectiveStageDir, "models"),
+					weightsDir,
+					action.SelectedFiles,
+				)
+				if commitErr == nil && placed == 0 {
+					commitErr = VerifySelectedDownloadFilesInDir(weightsDir, action.SelectedFiles)
+				}
+			} else {
+				commitErr = VerifySelectedDownloadFilesInDir(weightsDir, action.SelectedFiles)
+			}
+			if commitErr != nil {
+				slog.Warn("local_models.selective_download_commit_failed", "model", action.Model, "error", redact.Text(commitErr.Error()))
+				final = &libraryEvent{
+					Event:  "error",
+					Code:   "DOWNLOAD_FAILED",
+					Detail: "selective download placement failed safety verification",
+				}
+			}
+		}
 	}
 	if !answered {
 		noEventAttrs := []any{"action", action.Name, "model", action.Model, "exit_code", exitCode}

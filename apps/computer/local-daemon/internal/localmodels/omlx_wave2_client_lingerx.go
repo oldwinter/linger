@@ -12,12 +12,16 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
 // OMLXHFRecommendationItem is one sanitized hardware-matched model entry
 // returned by GET /admin/api/hf/recommendations.
 type OMLXHFRecommendationItem struct {
 	ID                  string   `json:"id"`
+	RepoID              string   `json:"repo_id,omitempty"`
+	CatalogModelID      string   `json:"catalog_model_id,omitempty"`
 	Name                string   `json:"name,omitempty"`
 	Category            string   `json:"category,omitempty"`
 	Quantization        string   `json:"quantization,omitempty"`
@@ -325,6 +329,7 @@ func ParseOMLXHFRecommendations(body []byte, now time.Time) (OMLXHFRecommendatio
 		if id == "" {
 			continue
 		}
+		repoID := normalizeHFRepoSlug(firstNonEmpty(r.RepoID, r.ID, r.ModelID))
 		rawFiles := r.SelectedFiles
 		if len(rawFiles) == 0 {
 			rawFiles = r.Files
@@ -337,6 +342,7 @@ func ParseOMLXHFRecommendations(body []byte, now time.Time) (OMLXHFRecommendatio
 		}
 		items = append(items, OMLXHFRecommendationItem{
 			ID:                  id,
+			RepoID:              repoID,
 			Name:                sanitizeOMLXDisplayString(firstNonEmpty(r.Name, r.DisplayName), 160),
 			Category:            sanitizeOMLXDisplayString(firstNonEmpty(r.Category, r.UseCase, r.Role), 64),
 			Quantization:        sanitizeOMLXDisplayString(firstNonEmpty(r.Quantization, r.QuantTier, r.Quant), 64),
@@ -363,6 +369,120 @@ func ParseOMLXHFRecommendations(body []byte, now time.Time) (OMLXHFRecommendatio
 		Truncated:           truncated,
 		ObservedAt:          now.UTC().Format(time.RFC3339),
 	}, nil
+}
+
+func normalizeHFRepoSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 256 {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		parsed, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		host := strings.ToLower(parsed.Hostname())
+		switch host {
+		case "huggingface.co", "www.huggingface.co", "hf.co", "www.hf.co", "hf-mirror.com", "www.hf-mirror.com":
+		default:
+			return ""
+		}
+		parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+		if len(parts) < 2 {
+			return ""
+		}
+		s = parts[0] + "/" + parts[1]
+	}
+	parts := strings.Split(s, "/")
+	if len(parts) != 2 {
+		return ""
+	}
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return ""
+		}
+		for i := 0; i < len(seg); i++ {
+			b := seg[i]
+			if b <= 0x20 || b >= 0x7f || b == '\\' || b == '?' || b == '#' || b == '%' {
+				return ""
+			}
+		}
+	}
+	return parts[0] + "/" + parts[1]
+}
+
+// ResolveOMLXRecommendationCatalogModelIDs maps each HF recommendation item to
+// its canonical local catalog model ID (satisfying ValidModelID) using the
+// live catalog snapshot while preserving repo_id intact. Unmapped or ambiguous
+// recommendations keep CatalogModelID empty so callers never pass unvalidated
+// Hugging Face slugs directly to download endpoints.
+func ResolveOMLXRecommendationCatalogModelIDs(res OMLXHFRecommendationsResult, snap *wire.LocalModelsSnapshot) OMLXHFRecommendationsResult {
+	if !res.Supported || len(res.Recommendations) == 0 || snap == nil || len(snap.Models) == 0 {
+		return res
+	}
+	byExactID := make(map[string][]wire.LocalModel, len(snap.Models))
+	byRepo := make(map[string][]wire.LocalModel, len(snap.Models))
+	for _, m := range snap.Models {
+		id := strings.TrimSpace(m.ID)
+		if !ValidModelID(id) {
+			continue
+		}
+		byExactID[id] = append(byExactID[id], m)
+		if slug := normalizeHFRepoSlug(m.SourceURL); slug != "" {
+			key := strings.ToLower(slug)
+			byRepo[key] = append(byRepo[key], m)
+		}
+	}
+
+	resolved := make([]OMLXHFRecommendationItem, len(res.Recommendations))
+	copy(resolved, res.Recommendations)
+	for i := range resolved {
+		item := &resolved[i]
+		item.CatalogModelID = ""
+		if ValidModelID(item.ID) {
+			if exact := byExactID[item.ID]; len(exact) == 1 {
+				item.CatalogModelID = exact[0].ID
+				continue
+			}
+		}
+		slug := item.RepoID
+		if slug == "" {
+			slug = normalizeHFRepoSlug(item.ID)
+		}
+		if slug == "" {
+			continue
+		}
+		candidates := byRepo[strings.ToLower(slug)]
+		if len(candidates) == 0 {
+			continue
+		}
+		var omlxOnly []wire.LocalModel
+		for _, c := range candidates {
+			if isStrictOMLXEngine(c.Engine) {
+				omlxOnly = append(omlxOnly, c)
+			}
+		}
+		if len(omlxOnly) > 0 {
+			candidates = omlxOnly
+		}
+		if len(candidates) == 1 {
+			item.CatalogModelID = candidates[0].ID
+			continue
+		}
+		if quant := strings.TrimSpace(item.Quantization); quant != "" {
+			var quantMatched []wire.LocalModel
+			for _, c := range candidates {
+				if strings.EqualFold(strings.TrimSpace(c.Quant), quant) {
+					quantMatched = append(quantMatched, c)
+				}
+			}
+			if len(quantMatched) == 1 {
+				item.CatalogModelID = quantMatched[0].ID
+			}
+		}
+	}
+	res.Recommendations = resolved
+	return res
 }
 
 // FetchOMLXMoEOffloadFit proxies read-only GET /admin/api/models/{id}/moe-offload-fit

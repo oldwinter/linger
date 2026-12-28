@@ -177,21 +177,39 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 	matched := false
 	scanAPIErrorEnvelopes(rest, func(body apiErrorEnvelope) bool {
 		has413 := (statusCode != nil && *statusCode == 413) || apiErrorPayloadHasHTTPStatus(body.apiErrorPayload, 413)
+		has503 := (statusCode != nil && *statusCode == 503) || apiErrorPayloadHasHTTPStatus(body.apiErrorPayload, 503)
 		if nested, ok := decodeAPIErrorObject(body.Error); ok {
 			if has413 && (nested.StatusCode == nil || *nested.StatusCode != 413) {
 				nested.StatusCode = intPointer(413)
 			} else if nested.StatusCode == nil {
-				nested.StatusCode = statusCode
+				if statusCode != nil {
+					nested.StatusCode = statusCode
+				} else if has503 && allowlistedOMLXMetalOOMCode(nested.Code, nested.Type) != "" {
+					nested.StatusCode = intPointer(503)
+				}
 			}
 			parsed = nested
+			matched = true
+			return true
+		}
+		if errCode := decodeAllowlistedMetalOOMString(body.Error); errCode != "" {
+			effStatus := statusCode
+			if has413 {
+				effStatus = intPointer(413)
+			} else if effStatus == nil && has503 {
+				effStatus = intPointer(503)
+			}
+			parsed = StructuredAPIError{Code: errCode, StatusCode: effStatus}
 			matched = true
 			return true
 		}
 		if top, ok := structuredAPIErrorFromPayload(body.apiErrorPayload); ok {
 			if has413 {
 				top.StatusCode = intPointer(413)
-			} else {
+			} else if statusCode != nil {
 				top.StatusCode = statusCode
+			} else if has503 && allowlistedOMLXMetalOOMCode(top.Code, top.Type) != "" {
+				top.StatusCode = intPointer(503)
 			}
 			parsed = top
 			matched = true
@@ -249,6 +267,8 @@ func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
 				out.StatusCode = apiErrorPayloadHTTPStatus(nestedPayload)
 			}
 		}
+	} else if errCode := decodeAllowlistedMetalOOMString(body.Error); errCode != "" {
+		out.Code = errCode
 	}
 	if out.Code == "" {
 		out.Code = top.Code
@@ -281,6 +301,8 @@ func decodeAPIErrorObject(raw json.RawMessage) (StructuredAPIError, bool) {
 	if apiErrorPayloadHasHTTPStatus(payload, 413) {
 		out.StatusCode = intPointer(413)
 		ok = true
+	} else if ok && apiErrorPayloadHasHTTPStatus(payload, 503) && allowlistedOMLXMetalOOMCode(out.Code, out.Type) != "" {
+		out.StatusCode = intPointer(503)
 	} else if !ok {
 		if status := apiErrorPayloadHTTPStatus(payload); status != nil {
 			out.StatusCode = status
@@ -344,6 +366,14 @@ func ClassifyStructuredAPIError(apiErr StructuredAPIError) (string, RuntimeFailu
 	if apiErr.StatusCode != nil && isHTTPErrorStatus(int64(*apiErr.StatusCode)) {
 		statusCode = intPointer(*apiErr.StatusCode)
 	}
+	// Preserve strictly allowlisted structured Metal OOM codes on HTTP 503 so
+	// downstream local-daemon oMLX provenance classification receives both the
+	// 503 status and structured OOM evidence without ever leaking raw prose.
+	if statusCode != nil && *statusCode == 503 {
+		if oomCode := allowlistedOMLXMetalOOMCode(apiErr.Code, apiErr.Type); oomCode != "" {
+			return "model_service_error", RuntimeFailureDiagnostics{Code: oomCode, StatusCode: statusCode}
+		}
+	}
 	if code, diag := classifyStructuredErrorToken(apiErr.Code); code != "" {
 		diag.StatusCode = statusCode
 		return code, diag
@@ -376,11 +406,54 @@ func retryDiagnostics(apiErr StructuredAPIError) *RuntimeFailureDiagnostics {
 	case "rate_limited":
 		diag.Code = "rateLimitExceeded"
 	case "model_service_error":
-		diag.Code = "internalServerError"
+		if canonicalAllowlistedOMLXMetalOOMCode(diag.Code) == "" {
+			diag.Code = "internalServerError"
+		}
 	case "network_error":
 		diag.Code = "httpConnectionFailed"
 	}
 	return diag.Sanitized()
+}
+
+func canonicalAllowlistedOMLXMetalOOMCode(raw string) string {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	switch normalized {
+	case "omlx_metal_oom",
+		"metal_oom",
+		"metal_out_of_memory",
+		"metal_memory_pressure",
+		"metal_memory_limit",
+		"out_of_memory",
+		"oom",
+		"memory_limit_exceeded",
+		"insufficient_memory",
+		"gpu_memory_exhausted",
+		"kv_cache_oom",
+		"memory_guard_rejected",
+		"memory_pressure":
+		return normalized
+	default:
+		return ""
+	}
+}
+
+func allowlistedOMLXMetalOOMCode(code, errType string) string {
+	if matched := canonicalAllowlistedOMLXMetalOOMCode(code); matched != "" {
+		return matched
+	}
+	return canonicalAllowlistedOMLXMetalOOMCode(errType)
+}
+
+func decodeAllowlistedMetalOOMString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(trimmed, &text) != nil {
+		return ""
+	}
+	return canonicalAllowlistedOMLXMetalOOMCode(text)
 }
 
 func classifyStructuredErrorToken(token string) (string, RuntimeFailureDiagnostics) {

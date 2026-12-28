@@ -40,6 +40,8 @@ function mapOmlxHfRecommendationItem(
   const data = raw as Record<string, unknown>;
   const id = asOptionalNonEmptyString(data.id);
   if (!id) return undefined;
+  const repoId = asOptionalNonEmptyString(data.repo_id);
+  const catalogModelId = asOptionalNonEmptyString(data.catalog_model_id);
   const name = asOptionalNonEmptyString(data.name);
   const category = asOptionalNonEmptyString(data.category);
   const quantization = asOptionalNonEmptyString(data.quantization);
@@ -51,6 +53,8 @@ function mapOmlxHfRecommendationItem(
   const reason = asOptionalNonEmptyString(data.reason);
   return {
     id,
+    ...(repoId ? { repoId } : {}),
+    ...(catalogModelId ? { catalogModelId } : {}),
     ...(name ? { name } : {}),
     ...(category ? { category } : {}),
     ...(quantization ? { quantization } : {}),
@@ -191,10 +195,13 @@ export function mapOmlxDownloadModelData(
   data: Record<string, unknown>,
   fallbackModelId: string,
 ): OmlxDownloadModelData {
+  const reason = asOptionalNonEmptyString(data.reason);
   const modelId = asOptionalNonEmptyString(data.model_id) ?? fallbackModelId;
   const selectedFiles = asOptionalStringList(data.selected_files);
   const weightsDir = asOptionalNonEmptyString(data.weights_dir);
   return {
+    supported: data.supported === true,
+    ...(reason ? { reason } : {}),
     modelId,
     accepted: data.accepted === true,
     ...(selectedFiles ? { selectedFiles } : {}),

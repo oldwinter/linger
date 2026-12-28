@@ -1,6 +1,7 @@
 package localmodels
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -37,6 +38,8 @@ type OMLXSelectiveDownloadRequest struct {
 // OMLXSelectiveDownloadResult is the control-socket response payload for
 // POST /v1/local-models/omlx/download.
 type OMLXSelectiveDownloadResult struct {
+	Supported     bool     `json:"supported"`
+	Reason        string   `json:"reason,omitempty"`
 	ModelID       string   `json:"model_id"`
 	Accepted      bool     `json:"accepted"`
 	SelectedFiles []string `json:"selected_files,omitempty"`
@@ -262,6 +265,9 @@ func handleOMLXHFRecommendations(w http.ResponseWriter, r *http.Request, opts OM
 		})
 		return
 	}
+	if opts.Library != nil && res.Supported {
+		res = ResolveOMLXRecommendationCatalogModelIDs(res, opts.Library.Snapshot())
+	}
 	writeLocalModelsControlOK(w, res)
 }
 
@@ -418,12 +424,15 @@ func decodeOMLXCacheProbeRequest(body io.Reader) (OMLXCacheProbeRequest, int, st
 	if limited.N == 0 {
 		return OMLXCacheProbeRequest{}, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe request exceeds maximum allowed size."
 	}
-	// Reject trailing tokens after the JSON object without buffering unbounded input.
+	// Reject trailing tokens or trailing whitespace past the raw envelope cap.
+	// Check limited.N == 0 even when Decode returns io.EOF, because trailing
+	// whitespace exhausting LimitedReader terminates in EOF without a token.
 	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		if limited.N == 0 {
-			return OMLXCacheProbeRequest{}, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe request exceeds maximum allowed size."
-		}
+	trailingErr := dec.Decode(&trailing)
+	if limited.N == 0 {
+		return OMLXCacheProbeRequest{}, http.StatusRequestEntityTooLarge, "prompt_too_large", "Cache probe request exceeds maximum allowed size."
+	}
+	if trailingErr != io.EOF {
 		return OMLXCacheProbeRequest{}, http.StatusBadRequest, "invalid_json", "Cache probe request body must contain a single JSON object."
 	}
 	if len(req.Prompt) > MaxOMLXCacheProbePromptBytes {
@@ -525,9 +534,15 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 		writeLocalModelsControlError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Download request body is too large.")
 		return
 	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	var req OMLXSelectiveDownloadRequest
-	if json.Unmarshal(raw, &req) != nil {
+	if err := dec.Decode(&req); err != nil {
 		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_json", "Download request body must be a valid JSON object.")
+		return
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_json", "Download request body must contain a single JSON object.")
 		return
 	}
 	modelID := strings.TrimSpace(req.ModelID)
@@ -538,6 +553,15 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 	validFiles, filesErr := NormalizeOMLXActionSelectedFiles(req.SelectedFiles)
 	if filesErr != nil {
 		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_selected_files", "selected_files contains an invalid or disallowed relative filename.")
+		return
+	}
+	if !isAppleSiliconPlatform(opts.HostPlatform, opts.HostArch) {
+		writeLocalModelsControlOK(w, OMLXSelectiveDownloadResult{
+			Supported: false,
+			Reason:    OMLXDegradeReasonUnsupportedPlatform,
+			ModelID:   modelID,
+			Accepted:  false,
+		})
 		return
 	}
 	if airgap.Enabled() {
@@ -593,6 +617,7 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 		return
 	}
 	writeLocalModelsControlOK(w, OMLXSelectiveDownloadResult{
+		Supported:     true,
 		ModelID:       modelID,
 		Accepted:      true,
 		SelectedFiles: validFiles,

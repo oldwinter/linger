@@ -216,7 +216,7 @@ func TestDaemonHandleLocalModelsCommandForwardsSelectedFiles(t *testing.T) {
 		owners:      []ComputerOwner{{TenantID: "tenant-1", OwnerActorID: "owner-1"}},
 	}
 
-	sendCmd := func(selected []string) protocol.Event {
+	sendCmd := func(actionName string, modelID string, selected []string) protocol.Event {
 		t.Helper()
 		body := map[string]any{
 			"type":             "execute",
@@ -228,11 +228,21 @@ func TestDaemonHandleLocalModelsCommandForwardsSelectedFiles(t *testing.T) {
 			"owner_actor_id":   "owner-1",
 			"connection_epoch": 1,
 			"expires_at":       time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano),
-			"action":           localmodels.ActionDownload,
-			"model_id":         "qwen3-8b:4bit",
+			"action":           actionName,
 			"selected_files":   selected,
 		}
+		if modelID != "" {
+			body["model_id"] = modelID
+		}
 		raw, _ := json.Marshal(body)
+		// Prove the production strict wire decoder accepts CapabilityLocalModelsExecute with selected_files.
+		if _, err := wire.Discriminate(raw, wire.AgentToDaemonMessages); err != nil {
+			t.Fatalf("wire.Discriminate failed: %v", err)
+		}
+		var wireCheck wire.CapabilityLocalModelsExecute
+		if err := wire.Decode(raw, &wireCheck); err != nil {
+			t.Fatalf("strict wire.Decode failed on selected_files frame: %v", err)
+		}
 		stream := &browserEventStream{}
 		d.localModelsStream = stream
 		cmd := protocol.Command{
@@ -244,7 +254,7 @@ func TestDaemonHandleLocalModelsCommandForwardsSelectedFiles(t *testing.T) {
 			Payload:         raw,
 		}
 		if err := d.handleLocalModelsCommand(context.Background(), stream, cmd); err != nil {
-			t.Fatalf("handleLocalModelsCommand(%v): %v", selected, err)
+			t.Fatalf("handleLocalModelsCommand(%s, %v): %v", actionName, selected, err)
 		}
 		if len(stream.events) != 1 {
 			t.Fatalf("expected 1 response event, got %+v", stream.events)
@@ -252,8 +262,8 @@ func TestDaemonHandleLocalModelsCommandForwardsSelectedFiles(t *testing.T) {
 		return stream.events[0]
 	}
 
-	// 1. Valid selected_files forwarded end-to-end into localModels.Act.
-	evOK := sendCmd([]string{"model-00001-of-00002.safetensors"})
+	// 1. Valid selected_files forwarded end-to-end through strict wire.Decode into localModels.Act.
+	evOK := sendCmd(localmodels.ActionDownload, "qwen3-8b:4bit", []string{"model-00001-of-00002.safetensors"})
 	if evOK.Type != protocol.EventCapabilityLocalModelsAccepted {
 		t.Fatalf("expected accepted event, got %+v", evOK)
 	}
@@ -266,15 +276,119 @@ func TestDaemonHandleLocalModelsCommandForwardsSelectedFiles(t *testing.T) {
 	}
 
 	// 2. Traversal selected_files refused fail-closed before calling localModels.Act.
-	evBad := sendCmd([]string{"../evil.safetensors"})
+	evBad := sendCmd(localmodels.ActionDownload, "qwen3-8b:4bit", []string{"../evil.safetensors"})
 	if evBad.Type != protocol.EventCapabilityLocalModelsRefused {
 		t.Fatalf("expected refusal event for traversal selected_files, got %+v", evBad)
 	}
+
+	// 3. selected_files on ANY non-download action is refused fail-closed before calling localModels.Act.
+	for _, tc := range []struct {
+		action string
+		model  string
+	}{
+		{localmodels.ActionRefresh, ""},
+		{localmodels.ActionLoad, "qwen3-8b:4bit"},
+		{localmodels.ActionUnload, "qwen3-8b:4bit"},
+		{localmodels.ActionRemove, "qwen3-8b:4bit"},
+		{localmodels.ActionCancel, "qwen3-8b:4bit"},
+		{localmodels.ActionUpgradeEngine, "qwen3-8b:4bit"},
+	} {
+		evNonDL := sendCmd(tc.action, tc.model, []string{"config.json"})
+		if evNonDL.Type != protocol.EventCapabilityLocalModelsRefused {
+			t.Fatalf("action=%s with selected_files must be refused, got %+v", tc.action, evNonDL)
+		}
+	}
+
 	fakeLM.mu.Lock()
 	countAfterBad := len(fakeLM.actions)
 	fakeLM.mu.Unlock()
 	if countAfterBad != 1 {
-		t.Fatalf("invalid traversal command must not call localModels.Act, got %d total calls", countAfterBad)
+		t.Fatalf("invalid/non-download selected_files commands must not call localModels.Act, got %d total calls", countAfterBad)
+	}
+}
+
+func TestRawPiHTTP503MetalOOMFlowsEndToEndToDaemonRetryAndLocalHealth(t *testing.T) {
+	stateDir := t.TempDir()
+	d := &Daemon{stateDirectory: stateDir}
+	if err := d.InitLocalHealth(nil); err != nil {
+		t.Fatalf("InitLocalHealth: %v", err)
+	}
+	t.Cleanup(d.CloseLocalHealth)
+
+	runRawPiMessage := func(engine, rawErrorMessage string) (retryable bool, detail string, recordedMetalOOM bool) {
+		parsed, ok := native.ParseStructuredAPIError(rawErrorMessage)
+		if !ok {
+			t.Fatalf("ParseStructuredAPIError(%q) = false", rawErrorMessage)
+		}
+		failureCode, diag := native.ClassifyStructuredAPIError(parsed)
+		res := provider.Result{
+			Status:      "failed",
+			FailureCode: failureCode,
+			Diagnostics: diag,
+		}
+		spec := provider.OperationSpec{
+			Provider:    "pi",
+			Model:       "omlx/qwen3-8b:4bit",
+			LocalEngine: engine,
+		}
+		payload := terminalPayloadForWithQuotaAndWorktree(spec, res, true, false, usageProviderFeatures{}, nil)
+		var decoded struct {
+			Retryable bool `json:"retryable"`
+			Failure   struct {
+				Code   string `json:"code"`
+				Detail string `json:"detail"`
+			} `json:"failure"`
+		}
+		if err := json.Unmarshal(payload, &decoded); err != nil {
+			t.Fatalf("decode terminal payload: %v", err)
+		}
+		if res.Diagnostics.StatusCode != nil {
+			if cls, ok := localmodels.ClassifyOMLXStructuredFailure(d.resolveOperationLocalEngine(spec), *res.Diagnostics.StatusCode, res.Diagnostics.Code, nil); ok && cls.IsMetalOOM {
+				d.recordHealthOMLXMetalOOM(spec.Model, engine, cls)
+				recordedMetalOOM = true
+			}
+		}
+		return decoded.Retryable, decoded.Failure.Detail, recordedMetalOOM
+	}
+
+	// 1. Negative raw Pi cases MUST NOT classify as Metal OOM or record incidents.
+	for _, tc := range []struct {
+		name   string
+		engine string
+		raw    string
+	}{
+		{"generic_omlx_503_service_unavailable", localmodels.EngineOMLX, `503 {"error":{"code":"service_unavailable","message":"Metal OOM prose only"}}`},
+		{"generic_mlx_503_metal_oom", localmodels.EngineMLX, `503 {"error":{"code":"metal_oom","type":"out_of_memory"}}`},
+		{"llamacpp_503_metal_oom", "llama.cpp", `503 {"error":{"code":"metal_oom","type":"out_of_memory"}}`},
+		{"omlx_500_metal_oom", localmodels.EngineOMLX, `500 {"error":{"code":"metal_oom","message":"server crash"}}`},
+	} {
+		retryable, detail, recorded := runRawPiMessage(tc.engine, tc.raw)
+		if retryable || recorded || strings.Contains(detail, localmodels.OMLXFailureCodeMetalOOM) {
+			t.Fatalf("%s must not classify as Metal OOM: retryable=%v recorded=%v detail=%q", tc.name, retryable, recorded, detail)
+		}
+	}
+	if rec := d.LocalHealth().Recorder(); rec != nil {
+		rec.Flush()
+	}
+	beforeIncidents, err := d.LocalHealth().Store().ListIncidents(time.Now().Add(-time.Hour).UnixMilli(), time.Now().Add(time.Minute).UnixMilli(), "omlx/qwen3-8b:4bit")
+	if err != nil || len(beforeIncidents) != 0 {
+		t.Fatalf("expected 0 incidents after negative cases, got %+v err=%v", beforeIncidents, err)
+	}
+
+	// 2. Genuine raw Pi structured HTTP 503 metal_oom on oMLX -> retryable + omlx_metal_oom detail + localhealth incident!
+	retryable, detail, recorded := runRawPiMessage(
+		localmodels.EngineOMLX,
+		`503 {"error":{"code":"metal_oom","type":"out_of_memory","message":"Metal memory limit exceeded"}}`,
+	)
+	if !retryable || !recorded || !strings.Contains(detail, localmodels.OMLXFailureCodeMetalOOM) {
+		t.Fatalf("raw Pi 503 metal_oom lost classification: retryable=%v recorded=%v detail=%q", retryable, recorded, detail)
+	}
+	if rec := d.LocalHealth().Recorder(); rec != nil {
+		rec.Flush()
+	}
+	agg, err := d.LocalHealth().Store().ComputeWindowAggregate(time.Now().Add(-time.Hour).UnixMilli(), time.Now().Add(time.Minute).UnixMilli(), "omlx/qwen3-8b:4bit")
+	if err != nil || agg.Metrics.OOMStepdownCount != 1 {
+		t.Fatalf("expected OOMStepdownCount=1 after raw Pi 503 metal_oom, got %+v err=%v", agg, err)
 	}
 }
 
@@ -293,11 +407,14 @@ func TestValidLocalModelActionSelectedFilesValidation(t *testing.T) {
 	}) {
 		t.Fatal("path traversal in SelectedFiles must be rejected")
 	}
-	if validLocalModelAction(localmodels.Action{
-		Name:          localmodels.ActionRemove,
-		Model:         "qwen3-8b:4bit",
-		SelectedFiles: []string{"config.json"},
-	}) {
-		t.Fatal("SelectedFiles on non-download action must be rejected")
+	for _, action := range []localmodels.Action{
+		{Name: localmodels.ActionRefresh, SelectedFiles: []string{"config.json"}},
+		{Name: localmodels.ActionLoad, Model: "qwen3-8b:4bit", SelectedFiles: []string{"config.json"}},
+		{Name: localmodels.ActionRemove, Model: "qwen3-8b:4bit", SelectedFiles: []string{"config.json"}},
+		{Name: localmodels.ActionUpgradeEngine, Model: "qwen3-8b:4bit", SelectedFiles: []string{"config.json"}},
+	} {
+		if validLocalModelAction(action) {
+			t.Fatalf("SelectedFiles on non-download action %q must be rejected", action.Name)
+		}
 	}
 }

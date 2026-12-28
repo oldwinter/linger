@@ -613,6 +613,8 @@ describe("LocalModelsUxBridge model presets IPC", () => {
               recommendations: [
                 {
                   id: "mlx-community/Qwen3-14B-oQe",
+                  repo_id: "mlx-community/Qwen3-14B-oQe",
+                  catalog_model_id: "qwen3-14b:oQe",
                   name: "Qwen3 14B",
                   quantization: "oQe",
                   estimated_tok_s: 38.4,
@@ -700,11 +702,26 @@ describe("LocalModelsUxBridge model presets IPC", () => {
           model_id?: string;
           selected_files?: string[];
         };
+        if (body.model_id === "unsupported-host-model:4bit") {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              data: {
+                supported: false,
+                reason: "unsupported_platform",
+                model_id: body.model_id,
+                accepted: false,
+              },
+            },
+          };
+        }
         return {
           status: 200,
           body: {
             ok: true,
             data: {
+              supported: true,
               model_id: body.model_id ?? "qwen3-8b:4bit",
               accepted: true,
               selected_files: body.selected_files,
@@ -806,12 +823,23 @@ describe("LocalModelsUxBridge model presets IPC", () => {
       data?: {
         supported: boolean;
         chipGeneration?: string;
-        recommendations: readonly { id: string; quantization?: string }[];
+        recommendations: readonly {
+          id: string;
+          repoId?: string;
+          catalogModelId?: string;
+          quantization?: string;
+        }[];
       };
     };
     expect(recsRes.ok).toBe(true);
     expect(recsRes.data?.supported).toBe(true);
     expect(recsRes.data?.chipGeneration).toBe("M4 Pro");
+    expect(recsRes.data?.recommendations[0]?.repoId).toBe(
+      "mlx-community/Qwen3-14B-oQe",
+    );
+    expect(recsRes.data?.recommendations[0]?.catalogModelId).toBe(
+      "qwen3-14b:oQe",
+    );
     expect(recsRes.data?.recommendations[0]?.quantization).toBe("oQe");
 
     const moeRes = (await moeHandler?.({
@@ -867,13 +895,15 @@ describe("LocalModelsUxBridge model presets IPC", () => {
     })) as { ok: boolean };
     expect(escaped65536Res.ok).toBe(true);
 
-    // Selective file-list download IPC + Zod validation.
+    // Selective file-list download IPC + Zod validation using resolved catalogModelId.
     const dlRes = (await downloadHandler?.({
-      modelId: "qwen3-8b:4bit",
+      modelId: recsRes.data?.recommendations[0]?.catalogModelId ?? "",
       selectedFiles: ["config.json", "model-00001-of-00002.safetensors"],
     })) as {
       ok: boolean;
       data?: {
+        supported: boolean;
+        reason?: string;
         modelId: string;
         accepted: boolean;
         selectedFiles?: readonly string[];
@@ -881,12 +911,38 @@ describe("LocalModelsUxBridge model presets IPC", () => {
       };
     };
     expect(dlRes.ok).toBe(true);
+    expect(dlRes.data?.supported).toBe(true);
     expect(dlRes.data?.accepted).toBe(true);
+    expect(dlRes.data?.modelId).toBe("qwen3-14b:oQe");
     expect(dlRes.data?.selectedFiles).toEqual([
       "config.json",
       "model-00001-of-00002.safetensors",
     ]);
     expect(dlRes.data?.weightsDir).toBe("/tmp/linger-test/models");
+
+    // Unsupported-platform download response preserves supported=false and reason.
+    const unsupportedDlRes = (await downloadHandler?.({
+      modelId: "unsupported-host-model:4bit",
+    })) as {
+      ok: boolean;
+      data?: {
+        supported: boolean;
+        reason?: string;
+        modelId: string;
+        accepted: boolean;
+      };
+    };
+    expect(unsupportedDlRes.ok).toBe(true);
+    expect(unsupportedDlRes.data?.supported).toBe(false);
+    expect(unsupportedDlRes.data?.reason).toBe("unsupported_platform");
+    expect(unsupportedDlRes.data?.accepted).toBe(false);
+
+    // Raw HF owner/repo slug MUST be rejected by strict catalog modelId Zod regex.
+    expect(() =>
+      downloadHandler?.({
+        modelId: "mlx-community/Qwen3-14B-oQe",
+      }),
+    ).toThrow();
 
     for (const badFiles of [
       ["../evil.safetensors"],

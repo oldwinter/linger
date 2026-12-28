@@ -205,6 +205,8 @@ export type LocalModelPresetResult<T> =
 
 export interface OmlxHfRecommendationItem {
   readonly id: string;
+  readonly repoId?: string;
+  readonly catalogModelId?: string;
   readonly name?: string;
   readonly category?: string;
   readonly quantization?: string;
@@ -295,6 +297,8 @@ export interface OmlxDownloadModelRequest {
 }
 
 export interface OmlxDownloadModelData {
+  readonly supported: boolean;
+  readonly reason?: string;
   readonly modelId: string;
   readonly accepted: boolean;
   readonly selectedFiles?: readonly string[];

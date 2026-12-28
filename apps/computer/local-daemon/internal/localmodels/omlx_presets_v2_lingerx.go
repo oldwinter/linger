@@ -66,6 +66,12 @@ var (
 	// ErrSpeculativeMoEOffloadConflict indicates DFlash/MTP speculative
 	// decoding cannot be enabled while MoE SSD offload is enabled on the model.
 	ErrSpeculativeMoEOffloadConflict = errors.New("speculative decoding (dflash/mtp) cannot be enabled while MoE SSD offload is enabled")
+
+	// ErrMutuallyExclusivePrerequisiteRejected indicates an upstream oMLX
+	// server rejected or did not support a required disable prerequisite
+	// (such as turning off speculative decoding before enabling LoRA/MoE), so
+	// dependent mutually-exclusive enables were aborted fail-closed.
+	ErrMutuallyExclusivePrerequisiteRejected = errors.New("required mutually-exclusive disable prerequisite was rejected by oMLX; dependent settings aborted")
 )
 
 // ModelPresetFieldPresence records which configurable fields were explicitly
@@ -107,10 +113,12 @@ type OMLXV2ExplicitClears struct {
 // OMLXSettingsFieldGroup binds one LingerX preset field name and capability
 // token to the exact upstream oMLX PUT /admin/api/models/{id}/settings keys it owns.
 type OMLXSettingsFieldGroup struct {
-	PresetField string
-	Capability  string
-	APIKeys     []string
-	Patch       map[string]any
+	PresetField     string
+	Capability      string
+	APIKeys         []string
+	OptionalKeys    []string
+	DependsOnGroups []string
+	Patch           map[string]any
 }
 
 // OMLXSettingsApplyReport summarizes the outcome of pushing managed oMLX v0.8.9
@@ -182,6 +190,15 @@ func (b *OMLXBackend) lifecycleSnapshot() omlxLifecycleSnapshot {
 		closed:            b.backendClosedLocked(),
 		processGeneration: b.processGeneration,
 	}
+}
+
+// CurrentProcessGeneration returns the backend's current managed
+// processGeneration token for binding live conflict probes and settings writes.
+func (b *OMLXBackend) CurrentProcessGeneration() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.lifecycleSnapshot().processGeneration
 }
 
 // IsExplicitlyStoppedOrClosed reports whether this oMLX backend was explicitly
@@ -755,12 +772,16 @@ func BuildOMLXModelSettingsGroups(
 		prevSpec = prev.SpeculativeDecoding
 		prevDrafter = prev.SpeculativeDrafter
 	}
+	disablingSpec := false
+	enablingSpec := false
 	if targetSpec != "" || prevSpec != "" || targetDrafter != "" || prevDrafter != "" ||
 		clears.ClearSpeculativeDecoding || clears.ClearSpeculativeDrafter {
 		var patch map[string]any
+		var optionalKeys []string
 		keys := []string{"speculative_decoding", "speculative_enabled", "speculative_drafter"}
 		switch targetSpec {
 		case ModelPresetSpeculativeDecodingDFlash, ModelPresetSpeculativeDecodingMTP:
+			enablingSpec = true
 			patch = map[string]any{
 				"speculative_decoding": targetSpec,
 				"speculative_enabled":  true,
@@ -769,20 +790,24 @@ func BuildOMLXModelSettingsGroups(
 				patch["speculative_drafter"] = targetDrafter
 			} else if prevDrafter != "" || clears.ClearSpeculativeDrafter {
 				patch["speculative_drafter"] = nil
+				optionalKeys = []string{"speculative_drafter"}
 			}
 		case ModelPresetSpeculativeDecodingOff, "":
+			disablingSpec = true
 			patch = map[string]any{
 				"speculative_decoding": ModelPresetSpeculativeDecodingOff,
 				"speculative_enabled":  false,
 				"speculative_drafter":  nil,
 			}
+			optionalKeys = []string{"speculative_drafter"}
 		}
 		if len(patch) > 0 {
 			groups = append(groups, OMLXSettingsFieldGroup{
-				PresetField: "speculative_decoding",
-				Capability:  "speculative_decoding",
-				APIKeys:     keys,
-				Patch:       patch,
+				PresetField:  "speculative_decoding",
+				Capability:   "speculative_decoding",
+				APIKeys:      keys,
+				OptionalKeys: optionalKeys,
+				Patch:        patch,
 			})
 		}
 	}
@@ -795,16 +820,24 @@ func BuildOMLXModelSettingsGroups(
 	if prev != nil {
 		prevLoRA = prev.LoRAAdapter
 	}
+	disablingLoRA := false
 	if targetLoRA != "" || prevLoRA != "" || clears.ClearLoRAAdapter {
 		var val any
+		var deps []string
 		if targetLoRA != "" {
 			val = targetLoRA
+			if disablingSpec {
+				deps = append(deps, "speculative_decoding")
+			}
+		} else {
+			disablingLoRA = true
 		}
 		groups = append(groups, OMLXSettingsFieldGroup{
-			PresetField: "lora_adapter",
-			Capability:  "lora_adapter",
-			APIKeys:     []string{"lora_adapter"},
-			Patch:       map[string]any{"lora_adapter": val},
+			PresetField:     "lora_adapter",
+			Capability:      "lora_adapter",
+			APIKeys:         []string{"lora_adapter"},
+			DependsOnGroups: deps,
+			Patch:           map[string]any{"lora_adapter": val},
 		})
 	}
 
@@ -814,17 +847,40 @@ func BuildOMLXModelSettingsGroups(
 		targetMoE = &v
 	}
 	prevMoE := prev != nil && prev.MoEOffloadEnabled != nil
+	disablingMoE := false
 	if targetMoE != nil || prevMoE || clears.ClearMoEOffloadEnabled {
 		val := false
+		var deps []string
 		if targetMoE != nil {
 			val = *targetMoE
 		}
+		if val {
+			if disablingSpec {
+				deps = append(deps, "speculative_decoding")
+			}
+		} else {
+			disablingMoE = true
+		}
 		groups = append(groups, OMLXSettingsFieldGroup{
-			PresetField: "moe_offload_enabled",
-			Capability:  "moe_offload_enabled",
-			APIKeys:     []string{"moe_offload_enabled"},
-			Patch:       map[string]any{"moe_offload_enabled": val},
+			PresetField:     "moe_offload_enabled",
+			Capability:      "moe_offload_enabled",
+			APIKeys:         []string{"moe_offload_enabled"},
+			DependsOnGroups: deps,
+			Patch:           map[string]any{"moe_offload_enabled": val},
 		})
+	}
+
+	if enablingSpec && (disablingLoRA || disablingMoE) {
+		for i := range groups {
+			if groups[i].PresetField == "speculative_decoding" {
+				if disablingLoRA {
+					groups[i].DependsOnGroups = appendUniqueSorted(groups[i].DependsOnGroups, "lora_adapter")
+				}
+				if disablingMoE {
+					groups[i].DependsOnGroups = appendUniqueSorted(groups[i].DependsOnGroups, "moe_offload_enabled")
+				}
+			}
+		}
 	}
 
 	return groups
@@ -958,7 +1014,13 @@ func StripUnsupportedPresetFields(preset ModelPreset, fallback *ModelPreset, uns
 	return out
 }
 
-func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, patch map[string]any) (int, []byte, error) {
+func (b *OMLXBackend) putModelSettingsRawForGeneration(
+	ctx context.Context,
+	servedID string,
+	patch map[string]any,
+	pinnedGen uint64,
+	hasPinnedGen bool,
+) (int, []byte, error) {
 	if b == nil {
 		return 0, nil, errors.New("omlx backend is nil")
 	}
@@ -970,6 +1032,9 @@ func (b *OMLXBackend) putModelSettingsRaw(ctx context.Context, servedID string, 
 		return 0, nil, err
 	}
 	defer done()
+	if hasPinnedGen && expectGen != pinnedGen {
+		return 0, nil, errOMLXGenerationChanged
+	}
 	endpoint := strings.TrimRight(strings.TrimSpace(baseURL), "/") + "/admin/api/models/" + url.PathEscape(servedID) + "/settings"
 	if validatedLoopbackURL(endpoint) == "" {
 		return 0, nil, errors.New("refusing non-loopback omlx settings request")
@@ -1032,14 +1097,114 @@ func appendUniqueSorted(dst []string, items ...string) []string {
 	return out
 }
 
+func stripOptionalKeysFromGroup(g OMLXSettingsFieldGroup, dropKeys map[string]struct{}) (OMLXSettingsFieldGroup, bool) {
+	if len(g.OptionalKeys) == 0 || len(dropKeys) == 0 {
+		return g, false
+	}
+	optSet := make(map[string]struct{}, len(g.OptionalKeys))
+	for _, k := range g.OptionalKeys {
+		optSet[k] = struct{}{}
+	}
+	strippedAny := false
+	nextPatch := make(map[string]any, len(g.Patch))
+	for k, v := range g.Patch {
+		if _, dropped := dropKeys[k]; dropped {
+			if _, isOpt := optSet[k]; !isOpt {
+				return g, false
+			}
+			strippedAny = true
+			continue
+		}
+		nextPatch[k] = v
+	}
+	if !strippedAny || len(nextPatch) == 0 {
+		return g, false
+	}
+	nextAPIKeys := make([]string, 0, len(g.APIKeys))
+	for _, k := range g.APIKeys {
+		if _, dropped := dropKeys[k]; dropped {
+			continue
+		}
+		nextAPIKeys = append(nextAPIKeys, k)
+	}
+	nextOptional := make([]string, 0, len(g.OptionalKeys))
+	for _, k := range g.OptionalKeys {
+		if _, dropped := dropKeys[k]; dropped {
+			continue
+		}
+		nextOptional = append(nextOptional, k)
+	}
+	out := g
+	out.Patch = nextPatch
+	out.APIKeys = nextAPIKeys
+	out.OptionalKeys = nextOptional
+	return out, true
+}
+
+func hasBlockedDependentGroup(groups []OMLXSettingsFieldGroup, rejectedGroups map[string]bool) bool {
+	for _, g := range groups {
+		for _, dep := range g.DependsOnGroups {
+			if rejectedGroups[dep] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func orderGroupsPrerequisitesFirst(groups []OMLXSettingsFieldGroup) []OMLXSettingsFieldGroup {
+	if len(groups) <= 1 {
+		return slices.Clone(groups)
+	}
+	isPrereq := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		for _, dep := range g.DependsOnGroups {
+			isPrereq[dep] = true
+		}
+	}
+	prereqs := make([]OMLXSettingsFieldGroup, 0, len(groups))
+	others := make([]OMLXSettingsFieldGroup, 0, len(groups))
+	dependents := make([]OMLXSettingsFieldGroup, 0, len(groups))
+	for _, g := range groups {
+		switch {
+		case isPrereq[g.PresetField] && len(g.DependsOnGroups) == 0:
+			prereqs = append(prereqs, g)
+		case len(g.DependsOnGroups) > 0:
+			dependents = append(dependents, g)
+		default:
+			others = append(others, g)
+		}
+	}
+	out := make([]OMLXSettingsFieldGroup, 0, len(groups))
+	out = append(out, prereqs...)
+	out = append(out, others...)
+	out = append(out, dependents...)
+	return out
+}
+
 // ConfigureModelSettingsWithDegradation sends grouped settings patches to
 // loopback PUT /admin/api/models/{id}/settings and gracefully degrades on
-// older oMLX HTTP 422 (extra_forbidden) or 404/501 responses by retrying the
-// supported subset without blocking model loads.
+// older oMLX HTTP 422 (extra_forbidden) or 404/405/501 responses while
+// enforcing strict mutual-exclusion prerequisite atomicity (never dropping a
+// disable prerequisite and applying a conflicting enable alone).
 func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 	ctx context.Context,
 	modelID string,
 	groups []OMLXSettingsFieldGroup,
+) (OMLXSettingsApplyReport, error) {
+	return b.ConfigureModelSettingsWithDegradationForGeneration(ctx, modelID, groups, 0, false)
+}
+
+// ConfigureModelSettingsWithDegradationForGeneration sends grouped settings
+// patches pinned to an expected processGeneration (when hasPinnedGen is true)
+// so a mid-flight recovery or tuning restart aborts before PUT rather than
+// writing against an unvalidated new process generation.
+func (b *OMLXBackend) ConfigureModelSettingsWithDegradationForGeneration(
+	ctx context.Context,
+	modelID string,
+	groups []OMLXSettingsFieldGroup,
+	pinnedGen uint64,
+	hasPinnedGen bool,
 ) (OMLXSettingsApplyReport, error) {
 	var report OMLXSettingsApplyReport
 	if len(groups) == 0 {
@@ -1057,10 +1222,11 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 	}
 
 	remaining := slices.Clone(groups)
-	maxAttempts := len(groups) + 1
+	rejectedGroups := make(map[string]bool)
+	maxAttempts := len(groups)*2 + 2
 	for attempt := 0; attempt < maxAttempts && len(remaining) > 0; attempt++ {
 		patch := mergeOMLXSettingsGroups(remaining)
-		statusCode, body, err := b.putModelSettingsRaw(ctx, served, patch)
+		statusCode, body, err := b.putModelSettingsRawForGeneration(ctx, served, patch, pinnedGen, hasPinnedGen)
 		report.StatusCode = statusCode
 		if err != nil {
 			return report, err
@@ -1075,8 +1241,12 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 		}
 		if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed || statusCode == http.StatusNotImplemented {
 			for _, g := range remaining {
+				rejectedGroups[g.PresetField] = true
 				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
 				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
+			}
+			if hasBlockedDependentGroup(remaining, rejectedGroups) {
+				return report, ErrMutuallyExclusivePrerequisiteRejected
 			}
 			report.Degraded = len(report.UnsupportedFields) > 0
 			return report, nil
@@ -1093,48 +1263,99 @@ func (b *OMLXBackend) ConfigureModelSettingsWithDegradation(
 		var nextRemaining []OMLXSettingsFieldGroup
 		matchedAny := false
 		for _, g := range remaining {
-			rejected := false
+			hitKeys := make(map[string]struct{})
 			for _, apiKey := range g.APIKeys {
 				if _, hit := rejectedSet[apiKey]; hit {
-					rejected = true
-					break
+					hitKeys[apiKey] = struct{}{}
 				}
 			}
-			if rejected {
-				matchedAny = true
-				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
-				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
+			if len(hitKeys) == 0 {
+				nextRemaining = append(nextRemaining, g)
 				continue
 			}
-			nextRemaining = append(nextRemaining, g)
+			matchedAny = true
+			// If ONLY auxiliary optional keys (such as speculative_drafter when
+			// disabling speculative decoding) were rejected, strip ONLY those
+			// optional keys and keep the primary disable setting intact!
+			if stripped, ok := stripOptionalKeysFromGroup(g, hitKeys); ok {
+				nextRemaining = append(nextRemaining, stripped)
+				continue
+			}
+			rejectedGroups[g.PresetField] = true
+			report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
+			report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
 		}
 		if matchedAny {
+			if hasBlockedDependentGroup(nextRemaining, rejectedGroups) {
+				return report, ErrMutuallyExclusivePrerequisiteRejected
+			}
 			remaining = nextRemaining
 			continue
 		}
 
 		// Older or custom 422 response without parseable Pydantic extra_forbidden
-		// field locs: probe each remaining group individually so supported fields
-		// still succeed while rejected fields degrade cleanly.
+		// field locs: probe prerequisite disable groups FIRST and abort before
+		// applying any dependent enable group if its prerequisite fails.
 		if len(remaining) == 1 {
-			report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, remaining[0].PresetField)
-			report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, remaining[0].Capability)
+			g := remaining[0]
+			if len(g.OptionalKeys) > 0 {
+				dropAllOpt := make(map[string]struct{}, len(g.OptionalKeys))
+				for _, k := range g.OptionalKeys {
+					dropAllOpt[k] = struct{}{}
+				}
+				if stripped, ok := stripOptionalKeysFromGroup(g, dropAllOpt); ok {
+					remaining = []OMLXSettingsFieldGroup{stripped}
+					continue
+				}
+			}
+			report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
+			report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
 			report.Degraded = len(report.UnsupportedFields) > 0
 			return report, nil
 		}
-		for _, g := range remaining {
-			subCode, _, subErr := b.putModelSettingsRaw(ctx, served, g.Patch)
+		ordered := orderGroupsPrerequisitesFirst(remaining)
+		appliedSet := make(map[string]bool, len(ordered))
+		for _, g := range ordered {
+			for _, dep := range g.DependsOnGroups {
+				if rejectedGroups[dep] || !appliedSet[dep] {
+					return report, ErrMutuallyExclusivePrerequisiteRejected
+				}
+			}
+			subCode, subBody, subErr := b.putModelSettingsRawForGeneration(ctx, served, g.Patch, pinnedGen, hasPinnedGen)
 			report.StatusCode = subCode
 			if subErr != nil {
 				return report, subErr
 			}
+			if subCode == http.StatusUnprocessableEntity && len(g.OptionalKeys) > 0 {
+				dropKeys := make(map[string]struct{}, len(g.OptionalKeys))
+				for _, k := range ParseOMLX422ExtraForbiddenKeys(subBody) {
+					dropKeys[k] = struct{}{}
+				}
+				if len(dropKeys) == 0 {
+					for _, k := range g.OptionalKeys {
+						dropKeys[k] = struct{}{}
+					}
+				}
+				if stripped, ok := stripOptionalKeysFromGroup(g, dropKeys); ok {
+					subCode, _, subErr = b.putModelSettingsRawForGeneration(ctx, served, stripped.Patch, pinnedGen, hasPinnedGen)
+					report.StatusCode = subCode
+					if subErr != nil {
+						return report, subErr
+					}
+				}
+			}
 			switch {
 			case subCode >= 200 && subCode < 300:
+				appliedSet[g.PresetField] = true
 				report.AppliedFields = appendUniqueSorted(report.AppliedFields, g.PresetField)
 				report.AppliedGroups = appendUniqueSorted(report.AppliedGroups, g.PresetField)
 			case subCode == http.StatusUnprocessableEntity || subCode == http.StatusNotFound || subCode == http.StatusMethodNotAllowed || subCode == http.StatusNotImplemented:
+				rejectedGroups[g.PresetField] = true
 				report.UnsupportedFields = appendUniqueSorted(report.UnsupportedFields, g.PresetField)
 				report.DegradedCapabilities = appendUniqueSorted(report.DegradedCapabilities, g.Capability)
+				if hasBlockedDependentGroup(ordered, rejectedGroups) {
+					return report, ErrMutuallyExclusivePrerequisiteRejected
+				}
 			default:
 				return report, &omlxHTTPStatusError{op: "settings", statusCode: subCode}
 			}
@@ -1308,6 +1529,22 @@ func (b *OMLXBackend) ApplyModelPresetV2SettingsWithDegradation(
 	prev *ModelPreset,
 	clears OMLXV2ExplicitClears,
 ) (OMLXSettingsApplyReport, error) {
+	return b.ApplyModelPresetV2SettingsForGeneration(ctx, modelID, target, prev, clears, 0, false)
+}
+
+// ApplyModelPresetV2SettingsForGeneration applies managed oMLX v0.8.9/Wave-2
+// preset settings pinned to pinnedGen (when hasPinnedGen is true) so an
+// intervening recovery or tuning restart aborts with errOMLXGenerationChanged
+// before issuing any HTTP PUT against an unvalidated new process generation.
+func (b *OMLXBackend) ApplyModelPresetV2SettingsForGeneration(
+	ctx context.Context,
+	modelID string,
+	target *ModelPreset,
+	prev *ModelPreset,
+	clears OMLXV2ExplicitClears,
+	pinnedGen uint64,
+	hasPinnedGen bool,
+) (OMLXSettingsApplyReport, error) {
 	if b == nil || !b.IsManaged() {
 		return OMLXSettingsApplyReport{}, nil
 	}
@@ -1322,7 +1559,7 @@ func (b *OMLXBackend) ApplyModelPresetV2SettingsWithDegradation(
 	if len(groups) == 0 {
 		return OMLXSettingsApplyReport{}, nil
 	}
-	report, err := b.ConfigureModelSettingsWithDegradation(ctx, modelID, groups)
+	report, err := b.ConfigureModelSettingsWithDegradationForGeneration(ctx, modelID, groups, pinnedGen, hasPinnedGen)
 	if err != nil {
 		return report, err
 	}

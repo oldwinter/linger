@@ -627,6 +627,45 @@ func freezeLoadedManagedPresetsBeforeDeferredDiskEdit(opts ModelPresetsHTTPOptio
 	return nil
 }
 
+func writeOMLXApplyPresetError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrSpeculativeLoRAConflict):
+		writeLocalModelsControlError(w, http.StatusConflict, "speculative_lora_conflict", err.Error())
+	case errors.Is(err, ErrSpeculativeMoEOffloadConflict):
+		writeLocalModelsControlError(w, http.StatusConflict, "speculative_moe_offload_conflict", err.Error())
+	case errors.Is(err, ErrMutuallyExclusivePrerequisiteRejected):
+		writeLocalModelsControlError(w, http.StatusConflict, "mutually_exclusive_prerequisite_rejected", err.Error())
+	case errors.Is(err, ErrSpeculativeConflictStateUnknown):
+		writeLocalModelsControlError(w, http.StatusServiceUnavailable, "speculative_conflict_check_unavailable", err.Error())
+	default:
+		writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(err.Error()))
+	}
+}
+
+func revalidateOMLXLiveConflictsForGeneration(
+	ctx context.Context,
+	omlx *OMLXBackend,
+	modelID string,
+	baseCaps ModelPresetCapabilities,
+	target *ModelPreset,
+) (ModelPresetCapabilities, uint64, bool, error) {
+	if target == nil || target.IsEmpty() || !presetEnablesMutuallyExclusiveFeature(*target) {
+		return baseCaps, omlx.CurrentProcessGeneration(), false, nil
+	}
+	snap := omlx.ProbeModelLiveConflicts(ctx, modelID)
+	freshCaps := baseCaps
+	freshCaps.HasActiveLoRA = false
+	freshCaps.MoEOffloadEnabled = false
+	freshCaps.HasActiveSpeculative = false
+	freshCaps.LiveConflictsUnknown = false
+	freshCaps.LiveConflictsUnknownReason = ""
+	freshCaps = ApplyModelOMLXLiveConflictSnapshot(freshCaps, snap, true)
+	if _, _, valErr := ClampAndValidateModelPreset(*target, freshCaps); valErr != nil {
+		return freshCaps, snap.ProcessGeneration, snap.Readable, valErr
+	}
+	return freshCaps, snap.ProcessGeneration, true, nil
+}
+
 func applyPresetAndReloadLoadedModel(
 	ctx context.Context,
 	opts ModelPresetsHTTPOptions,
@@ -636,6 +675,8 @@ func applyPresetAndReloadLoadedModel(
 	targetPreset *ModelPreset,
 	prevEffective *ModelPreset,
 	explicitClears OMLXV2ExplicitClears,
+	validatedGen uint64,
+	hasValidatedGen bool,
 	updateDisk func(ModelPreset) (ModelPreset, error),
 	rollbackDisk func() (superseded bool, err error),
 ) (restartedOMLX bool, savedAfterDegrade *ModelPreset, v2Report OMLXSettingsApplyReport, err error) {
@@ -775,7 +816,33 @@ func applyPresetAndReloadLoadedModel(
 		preAppliedOMLX = applyRes.Applied
 		preAppliedOMLXEpoch = applyRes.Epoch
 
-		settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsWithDegradation(ctx, modelID, effectiveTarget, prevEffective, explicitClears)
+		// Bind live conflict validation GET and settings PUT to ONE explicit
+		// processGeneration: stable saves keep strictly 1 GET, while any
+		// recovery or tuning restart that advances generation MUST revalidate
+		// live conflicts on the new generation before issuing PUT.
+		needsConflictPin := effectiveTarget != nil && presetEnablesMutuallyExclusiveFeature(*effectiveTarget)
+		pinnedGen := validatedGen
+		hasPinnedGen := hasValidatedGen && needsConflictPin
+		if needsConflictPin && (!hasPinnedGen || applyRes.CfgChanged || omlx.CurrentProcessGeneration() != pinnedGen) {
+			freshCaps, nextGen, nextPinned, revalErr := revalidateOMLXLiveConflictsForGeneration(ctx, omlx, modelID, caps, effectiveTarget)
+			if revalErr != nil {
+				return false, nil, OMLXSettingsApplyReport{}, rollbackAll(revalErr)
+			}
+			caps = freshCaps
+			pinnedGen = nextGen
+			hasPinnedGen = nextPinned
+		}
+
+		settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsForGeneration(ctx, modelID, effectiveTarget, prevEffective, explicitClears, pinnedGen, hasPinnedGen)
+		if errors.Is(settingsErr, errOMLXGenerationChanged) && needsConflictPin {
+			_, nextGen, nextPinned, revalErr := revalidateOMLXLiveConflictsForGeneration(ctx, omlx, modelID, caps, effectiveTarget)
+			if revalErr != nil {
+				return false, nil, settingsReport, rollbackAll(revalErr)
+			}
+			pinnedGen = nextGen
+			hasPinnedGen = nextPinned
+			settingsReport, settingsErr = omlx.ApplyModelPresetV2SettingsForGeneration(ctx, modelID, effectiveTarget, prevEffective, explicitClears, pinnedGen, hasPinnedGen)
+		}
 		if len(settingsReport.AppliedGroups) > 0 {
 			appliedV2Groups = appendUniqueSorted(appliedV2Groups, settingsReport.AppliedGroups...)
 		} else if len(settingsReport.AppliedFields) > 0 {
@@ -888,7 +955,13 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		return
 	}
 	row, _, caps, defaults := resolveModelPresetContext(opts, modelID, req.Engine)
+	var (
+		validatedConflictGen    uint64
+		hasValidatedConflictGen bool
+	)
 	enrichLiveSpeculativeConflicts := func() {
+		validatedConflictGen = 0
+		hasValidatedConflictGen = false
 		if opts.Library == nil || caps.Engine != EngineOMLX || !caps.Managed || caps.ReadOnly {
 			return
 		}
@@ -917,6 +990,10 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 		}
 		snap := omlx.ProbeModelLiveConflicts(r.Context(), modelID)
 		caps = ApplyModelOMLXLiveConflictSnapshot(caps, snap, true)
+		if snap.Readable {
+			validatedConflictGen = snap.ProcessGeneration
+			hasValidatedConflictGen = true
+		}
 	}
 	if presenceErr := validateOMLXV2FieldPresence(presence, caps); presenceErr != nil {
 		switch {
@@ -1060,11 +1137,13 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 			targetPtr,
 			prevEffective,
 			explicitClears,
+			validatedConflictGen,
+			hasValidatedConflictGen,
 			patchTx.Update,
 			patchTx.Rollback,
 		)
 		if applyErr != nil {
-			writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(applyErr.Error()))
+			writeOMLXApplyPresetError(w, applyErr)
 			return
 		}
 		v2Report = settingsReport
@@ -1090,7 +1169,42 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 				writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", "Managed oMLX backend is unavailable to apply runtime settings immediately.")
 				return
 			}
-			settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsWithDegradation(r.Context(), modelID, targetPtr, prevSavedPtr, explicitClears)
+			needsConflictPin := targetPtr != nil && presetEnablesMutuallyExclusiveFeature(*targetPtr)
+			pinnedGen := validatedConflictGen
+			hasPinnedGen := hasValidatedConflictGen && needsConflictPin
+			if needsConflictPin && (!hasPinnedGen || omlx.CurrentProcessGeneration() != pinnedGen) {
+				freshCaps, nextGen, nextPinned, revalErr := revalidateOMLXLiveConflictsForGeneration(r.Context(), omlx, modelID, caps, targetPtr)
+				if revalErr != nil {
+					_, _ = patchTx.Rollback()
+					writeOMLXApplyPresetError(w, revalErr)
+					return
+				}
+				caps = freshCaps
+				pinnedGen = nextGen
+				hasPinnedGen = nextPinned
+			}
+			settingsReport, settingsErr := omlx.ApplyModelPresetV2SettingsForGeneration(r.Context(), modelID, targetPtr, prevSavedPtr, explicitClears, pinnedGen, hasPinnedGen)
+			if errors.Is(settingsErr, errOMLXGenerationChanged) || (errors.Is(settingsErr, errOMLXProcessExited) && omlx.NeedsManagedRecovery()) {
+				if omlx.NeedsManagedRecovery() {
+					if recErr := omlx.EnsureManagedProcessReady(r.Context()); recErr != nil {
+						settingsErr = recErr
+					}
+				}
+				if errors.Is(settingsErr, errOMLXGenerationChanged) || errors.Is(settingsErr, errOMLXProcessExited) {
+					if needsConflictPin {
+						freshCaps, nextGen, nextPinned, revalErr := revalidateOMLXLiveConflictsForGeneration(r.Context(), omlx, modelID, caps, targetPtr)
+						if revalErr != nil {
+							_, _ = patchTx.Rollback()
+							writeOMLXApplyPresetError(w, revalErr)
+							return
+						}
+						caps = freshCaps
+						pinnedGen = nextGen
+						hasPinnedGen = nextPinned
+					}
+					settingsReport, settingsErr = omlx.ApplyModelPresetV2SettingsForGeneration(r.Context(), modelID, targetPtr, prevSavedPtr, explicitClears, pinnedGen, hasPinnedGen)
+				}
+			}
 			if settingsErr != nil {
 				var rbErrs []error
 				if _, rbErr := patchTx.Rollback(); rbErr != nil {
@@ -1108,7 +1222,7 @@ func handlePutModelPreset(w http.ResponseWriter, r *http.Request, opts ModelPres
 					writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(fmt.Sprintf("%v (rollback failed: %v)", settingsErr, errors.Join(rbErrs...))))
 					return
 				}
-				writeLocalModelsControlError(w, http.StatusInternalServerError, "apply_preset_failed", redact.Text(settingsErr.Error()))
+				writeOMLXApplyPresetError(w, settingsErr)
 				return
 			}
 			v2Report = settingsReport
@@ -1373,6 +1487,8 @@ func handleDeleteModelPreset(w http.ResponseWriter, r *http.Request, opts ModelP
 			nil,
 			prevEffective,
 			OMLXV2ExplicitClears{},
+			0,
+			false,
 			nil,
 			rollbackDelete,
 		)

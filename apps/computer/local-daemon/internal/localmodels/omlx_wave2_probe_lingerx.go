@@ -54,7 +54,8 @@ const (
 
 // OMLXLiveConflictSnapshot captures the explicit tri-state result of reading
 // loopback GET /admin/api/models/{id}/settings for bidirectional DFlash/MTP
-// vs LoRA/MoE SSD offload mutual-exclusion enforcement.
+// vs LoRA/MoE SSD offload mutual-exclusion enforcement, bound to the exact
+// managed processGeneration observed during the probe.
 type OMLXLiveConflictSnapshot struct {
 	Readable          bool
 	Reason            string
@@ -62,6 +63,7 @@ type OMLXLiveConflictSnapshot struct {
 	MoEOffload        OMLXConflictProbeStatus
 	ActiveSpeculative OMLXConflictProbeStatus
 	SpeculativeMode   string
+	ProcessGeneration uint64
 }
 
 func unknownOMLXLiveConflictSnapshot(reason string) OMLXLiveConflictSnapshot {
@@ -381,7 +383,8 @@ func (b *OMLXBackend) ProbeCache(ctx context.Context, req OMLXCacheProbeRequest)
 // ProbeModelLiveConflicts inspects live loopback
 // GET /admin/api/models/{id}/settings on this oMLX backend and returns an
 // explicit tri-state conflict snapshot (active LoRA, MoE SSD offload, and
-// active speculative decoding). Any transport, auth, HTTP, or JSON decode
+// active speculative decoding) bound to the observed processGeneration. Any
+// transport, auth, HTTP, generation-change, JSON decode, or invalid field-type
 // failure returns Readable=false with Unknown statuses so callers never
 // collapse unknown live state to false.
 func (b *OMLXBackend) ProbeModelLiveConflicts(ctx context.Context, modelID string) OMLXLiveConflictSnapshot {
@@ -392,13 +395,18 @@ func (b *OMLXBackend) ProbeModelLiveConflicts(ctx context.Context, modelID strin
 	if !ValidOMLXServedModelPathSegment(served) {
 		return unknownOMLXLiveConflictSnapshot("invalid_model_id")
 	}
-	baseURL := strings.TrimSuffix(validatedLoopbackURL(b.currentBaseURL()), "/v1")
+	reqCtx, expectGen, exited, rawBaseURL, done, reqErr := b.beginCurrentManagedRequest(ctx)
+	if reqErr != nil {
+		return unknownOMLXLiveConflictSnapshot(OMLXDegradeReasonNotRunning)
+	}
+	defer done()
+	baseURL := strings.TrimSuffix(validatedLoopbackURL(rawBaseURL), "/v1")
 	if baseURL == "" {
 		return unknownOMLXLiveConflictSnapshot(OMLXDegradeReasonNotRunning)
 	}
 	endpoint := baseURL + "/admin/api/models/" + url.PathEscape(served) + "/settings"
 	body, statusCode, err := doOMLXWave2LoopbackRequest(
-		ctx,
+		reqCtx,
 		http.MethodGet,
 		endpoint,
 		b.apiKey,
@@ -407,6 +415,9 @@ func (b *OMLXBackend) ProbeModelLiveConflicts(ctx context.Context, modelID strin
 		defaultOMLXUpdateCheckTimeout,
 		maxOMLXMoEFitResponseBytes,
 	)
+	if cause := b.terminationCauseForBaseURL(expectGen, exited, rawBaseURL); cause != nil {
+		return unknownOMLXLiveConflictSnapshot("omlx_generation_changed")
+	}
 	if err != nil {
 		if errors.Is(err, ErrOMLXRedirectBlocked) {
 			return unknownOMLXLiveConflictSnapshot("upstream_redirect_blocked")
@@ -430,7 +441,11 @@ func (b *OMLXBackend) ProbeModelLiveConflicts(ctx context.Context, modelID strin
 	if json.Unmarshal(trimmed, &settings) != nil {
 		return unknownOMLXLiveConflictSnapshot("live_settings_invalid_json")
 	}
-	return DetectOMLXSettingsLiveConflicts(settings)
+	snap := DetectOMLXSettingsLiveConflicts(settings)
+	if snap.Readable {
+		snap.ProcessGeneration = expectGen
+	}
+	return snap
 }
 
 // DetectModelSpeculativeConflicts inspects live loopback settings and returns
@@ -444,7 +459,9 @@ func (b *OMLXBackend) DetectModelSpeculativeConflicts(ctx context.Context, model
 
 // DetectOMLXSettingsLiveConflicts inspects an upstream oMLX model settings
 // object for active LoRA adapters, enabled MoE SSD offload flags, and active
-// DFlash/MTP speculative decoding.
+// DFlash/MTP speculative decoding. Present conflict-relevant keys with
+// unexpected JSON types or unrecognized representations fail closed as Unknown
+// (Readable=false) rather than silently collapsing to false.
 func DetectOMLXSettingsLiveConflicts(settings map[string]any) OMLXLiveConflictSnapshot {
 	snap := OMLXLiveConflictSnapshot{
 		Readable:          true,
@@ -456,63 +473,118 @@ func DetectOMLXSettingsLiveConflicts(settings map[string]any) OMLXLiveConflictSn
 		return snap
 	}
 	for _, key := range []string{"lora_adapter", "lora_path", "adapter_path", "active_lora", "lora"} {
-		if raw, ok := settings[key]; ok {
-			switch v := raw.(type) {
+		raw, ok := settings[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" && !strings.EqualFold(trimmed, "none") && !strings.EqualFold(trimmed, "off") {
+				snap.ActiveLoRA = OMLXConflictStatusTrue
+			}
+		case bool:
+			if v {
+				snap.ActiveLoRA = OMLXConflictStatusTrue
+			}
+		default:
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:" + key)
+		}
+	}
+	if rawList, ok := settings["lora_adapters"]; ok && rawList != nil {
+		list, ok := rawList.([]any)
+		if !ok {
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:lora_adapters")
+		}
+		for _, elem := range list {
+			switch item := elem.(type) {
 			case string:
-				trimmed := strings.TrimSpace(v)
+				trimmed := strings.TrimSpace(item)
 				if trimmed != "" && !strings.EqualFold(trimmed, "none") && !strings.EqualFold(trimmed, "off") {
 					snap.ActiveLoRA = OMLXConflictStatusTrue
 				}
-			case bool:
-				if v {
+			case map[string]any:
+				if len(item) > 0 {
 					snap.ActiveLoRA = OMLXConflictStatusTrue
 				}
+			default:
+				return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:lora_adapters")
 			}
 		}
 	}
-	if rawList, ok := settings["lora_adapters"]; ok {
-		if list, ok := rawList.([]any); ok && len(list) > 0 {
-			snap.ActiveLoRA = OMLXConflictStatusTrue
+	for _, key := range []string{"moe_offload_enabled", "ssd_offload_enabled"} {
+		raw, ok := settings[key]
+		if !ok || raw == nil {
+			continue
+		}
+		v, isBool := raw.(bool)
+		if !isBool {
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:" + key)
+		}
+		if v {
+			snap.MoEOffload = OMLXConflictStatusTrue
 		}
 	}
-	for _, key := range []string{"moe_offload_enabled", "moe_offload", "moe_ssd_offload", "ssd_offload_enabled", "expert_offload", "expert_ssd_offload"} {
-		if raw, ok := settings[key]; ok {
-			switch v := raw.(type) {
-			case bool:
-				if v {
-					snap.MoEOffload = OMLXConflictStatusTrue
-				}
-			case string:
-				lower := strings.ToLower(strings.TrimSpace(v))
-				if lower != "" && lower != "off" && lower != "false" && lower != "none" && lower != "disabled" && lower != "0" {
-					snap.MoEOffload = OMLXConflictStatusTrue
-				}
+	for _, key := range []string{"moe_offload", "moe_ssd_offload", "expert_offload", "expert_ssd_offload"} {
+		raw, ok := settings[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case bool:
+			if v {
+				snap.MoEOffload = OMLXConflictStatusTrue
 			}
+		case string:
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "", "off", "false", "none", "disabled":
+			case "on", "true", "enabled", "ssd", "auto", "disk", "paged":
+				snap.MoEOffload = OMLXConflictStatusTrue
+			default:
+				return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_value:" + key)
+			}
+		default:
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:" + key)
 		}
 	}
 	specDisabledExplicit := false
-	if rawEnabled, ok := settings["speculative_enabled"]; ok {
-		if enabled, ok := rawEnabled.(bool); ok {
-			if enabled {
-				snap.ActiveSpeculative = OMLXConflictStatusTrue
-			} else {
-				specDisabledExplicit = true
-			}
+	if rawEnabled, ok := settings["speculative_enabled"]; ok && rawEnabled != nil {
+		enabled, isBool := rawEnabled.(bool)
+		if !isBool {
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:speculative_enabled")
+		}
+		if enabled {
+			snap.ActiveSpeculative = OMLXConflictStatusTrue
+		} else {
+			specDisabledExplicit = true
 		}
 	}
-	if !specDisabledExplicit {
-		for _, key := range []string{"speculative_decoding", "speculative_mode", "speculative_method"} {
-			if raw, ok := settings[key]; ok {
-				if mode, ok := raw.(string); ok {
-					lower := strings.ToLower(strings.TrimSpace(mode))
-					if lower != "" && lower != "off" && lower != "false" && lower != "none" && lower != "disabled" {
-						snap.ActiveSpeculative = OMLXConflictStatusTrue
-						if snap.SpeculativeMode == "" {
-							snap.SpeculativeMode = lower
-						}
-					}
+	if rawDrafter, ok := settings["speculative_drafter"]; ok && rawDrafter != nil {
+		if _, isStr := rawDrafter.(string); !isStr {
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:speculative_drafter")
+		}
+	}
+	for _, key := range []string{"speculative_decoding", "speculative_mode", "speculative_method"} {
+		raw, ok := settings[key]
+		if !ok || raw == nil {
+			continue
+		}
+		mode, isStr := raw.(string)
+		if !isStr {
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:" + key)
+		}
+		lower := strings.ToLower(strings.TrimSpace(mode))
+		switch lower {
+		case "", "off", "false", "none", "disabled":
+		case "dflash", "mtp", "ngram", "draft", "eagle", "medusa", "on", "true", "enabled":
+			if !specDisabledExplicit {
+				snap.ActiveSpeculative = OMLXConflictStatusTrue
+				if snap.SpeculativeMode == "" {
+					snap.SpeculativeMode = lower
 				}
 			}
+		default:
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_value:" + key)
 		}
 	}
 	return snap

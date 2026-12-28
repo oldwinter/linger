@@ -115,6 +115,7 @@ type Action struct {
 	Name           string   `json:"action,omitempty"`
 	Model          string   `json:"model,omitempty"`
 	SelectedFiles  []string `json:"selected_files,omitempty"`
+	StagingDir     string   `json:"staging_dir,omitempty"`
 	UnloadFirst    []string `json:"unload_first,omitempty"`
 	Force          bool     `json:"force,omitempty"`
 	RespectLeases  bool     `json:"-"`

@@ -3,6 +3,7 @@ package native
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestParseStructuredAPIErrorVariants(t *testing.T) {
@@ -423,4 +424,223 @@ func TestDecodeAPIErrorData(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
+	t.Parallel()
+
+	t.Run("positive_503_allowlisted_metal_oom_shapes", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			raw      string
+			wantCode string
+		}{
+			{
+				name:     "nested_error_code_metal_oom",
+				raw:      `503 {"error":{"code":"metal_oom","type":"out_of_memory","message":"Metal memory limit exceeded"}}`,
+				wantCode: "metal_oom",
+			},
+			{
+				name:     "nested_type_metal_oom_with_service_unavailable_code",
+				raw:      `503 {"error":{"code":"service_unavailable","type":"metal_oom","message":"Metal OOM"}}`,
+				wantCode: "metal_oom",
+			},
+			{
+				name:     "string_error_metal_oom",
+				raw:      `503 {"error":"metal_oom"}`,
+				wantCode: "metal_oom",
+			},
+			{
+				name:     "json_embedded_503_kv_cache_oom",
+				raw:      `{"status":503,"error":{"code":"kv_cache_oom","message":"KV cache full"}}`,
+				wantCode: "kv_cache_oom",
+			},
+			{
+				name:     "provider_wrapped_503_omlx_metal_oom",
+				raw:      `oMLX API error (503): {"code":"omlx_metal_oom","message":"pressure"}`,
+				wantCode: "omlx_metal_oom",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, ok := ParseStructuredAPIError(tc.raw)
+				if !ok {
+					t.Fatalf("ParseStructuredAPIError(%q) = false", tc.raw)
+				}
+				failureCode, diag := ClassifyStructuredAPIError(parsed)
+				if failureCode != "model_service_error" || diag.Code != tc.wantCode || diag.StatusCode == nil || *diag.StatusCode != 503 {
+					t.Fatalf("ClassifyStructuredAPIError(%+v) = (%q, %+v), want model_service_error + code=%q status=503", parsed, failureCode, diag, tc.wantCode)
+				}
+				retryDiag := retryDiagnostics(parsed)
+				if retryDiag == nil || retryDiag.Code != tc.wantCode || retryDiag.StatusCode == nil || *retryDiag.StatusCode != 503 {
+					t.Fatalf("retryDiagnostics(%+v) = %+v, want code=%q status=503", parsed, retryDiag, tc.wantCode)
+				}
+			})
+		}
+	})
+
+	t.Run("negative_non_oom_503_and_non_503_oom_and_arbitrary_codes", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			raw         string
+			wantFailure string
+			wantDiag    string
+			wantStatus  int
+		}{
+			{
+				name:        "generic_503_service_unavailable_no_oom_code",
+				raw:         `503 {"error":{"code":"service_unavailable","message":"Metal memory limit exceeded"}}`,
+				wantFailure: "model_service_error",
+				wantDiag:    "",
+				wantStatus:  503,
+			},
+			{
+				name:        "prose_only_503_never_classified_as_oom",
+				raw:         `503 {"error":{"message":"Metal OOM out of memory"}}`,
+				wantFailure: "",
+				wantDiag:    "",
+				wantStatus:  503,
+			},
+			{
+				name:        "http_500_metal_oom_not_503",
+				raw:         `500 {"error":{"code":"metal_oom","message":"crash"}}`,
+				wantFailure: "",
+				wantDiag:    "",
+				wantStatus:  500,
+			},
+			{
+				name:        "arbitrary_unallowlisted_code_never_leaked",
+				raw:         `503 {"error":{"code":"secret_prompt_token_12345","message":"boom"}}`,
+				wantFailure: "",
+				wantDiag:    "",
+				wantStatus:  503,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, ok := ParseStructuredAPIError(tc.raw)
+				if !ok {
+					t.Fatalf("ParseStructuredAPIError(%q) = false", tc.raw)
+				}
+				failureCode, diag := ClassifyStructuredAPIError(parsed)
+				if failureCode != tc.wantFailure || diag.Code != tc.wantDiag || diag.StatusCode == nil || *diag.StatusCode != tc.wantStatus {
+					t.Fatalf("ClassifyStructuredAPIError(%+v) = (%q, %+v), want (%q, code=%q status=%d)", parsed, failureCode, diag, tc.wantFailure, tc.wantDiag, tc.wantStatus)
+				}
+			})
+		}
+	})
+
+	t.Run("raw_pi_message_end_and_retry_events_preserve_503_metal_oom", func(t *testing.T) {
+		t.Parallel()
+		parseMsg := func(payload map[string]any) piWireMessage {
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var msg piWireMessage
+			if err := json.Unmarshal(raw, &msg); err != nil {
+				t.Fatal(err)
+			}
+			return msg
+		}
+
+		// 1. Raw message_end errorMessage carrying 503 metal_oom.
+		turn := newTestPiTurn(t)
+		msg := parseMsg(map[string]any{
+			"role":         "assistant",
+			"model":        "omlx/qwen3-8b:4bit",
+			"stopReason":   "error",
+			"errorMessage": `503 {"error":{"code":"metal_oom","type":"out_of_memory","message":"Metal memory limit exceeded"}}`,
+		})
+		turn.applyMessageEnd(msg, time.Unix(1_700_000_000, 0))
+		outcome := turn.outcomeFor(time.Unix(1_700_000_000, 0), statusFailed, msg.ErrorMessage)
+		if outcome.FailureCode != "model_service_error" || outcome.Diagnostics.Code != "metal_oom" ||
+			outcome.Diagnostics.StatusCode == nil || *outcome.Diagnostics.StatusCode != 503 {
+			t.Fatalf("raw message_end outcome = FailureCode=%q Diagnostics=%+v", outcome.FailureCode, outcome.Diagnostics)
+		}
+
+		// 2. Split: errorMessage carries {"error":{"code":"metal_oom"}} and diagnostics carries status=503.
+		turnSplit := newTestPiTurn(t)
+		msgSplit := parseMsg(map[string]any{
+			"role":         "assistant",
+			"model":        "omlx/qwen3-8b:4bit",
+			"stopReason":   "error",
+			"errorMessage": `{"error":{"code":"metal_oom"}}`,
+			"diagnostics": []any{
+				map[string]any{
+					"type":    "provider_error",
+					"details": map[string]any{"status": 503},
+				},
+			},
+		})
+		turnSplit.applyMessageEnd(msgSplit, time.Unix(1_700_000_000, 0))
+		if turnSplit.failureCode != "model_service_error" || turnSplit.diagnostics.Code != "metal_oom" ||
+			turnSplit.diagnostics.StatusCode == nil || *turnSplit.diagnostics.StatusCode != 503 {
+			t.Fatalf("split message_end got failureCode=%q diag=%+v", turnSplit.failureCode, turnSplit.diagnostics)
+		}
+
+		// 3. Split: errorMessage carries generic 503 service_unavailable and diagnostics carries metal_oom.
+		turnDiagCode := newTestPiTurn(t)
+		msgDiagCode := parseMsg(map[string]any{
+			"role":         "assistant",
+			"model":        "omlx/qwen3-8b:4bit",
+			"stopReason":   "error",
+			"errorMessage": `503 {"error":{"code":"service_unavailable"}}`,
+			"diagnostics": []any{
+				map[string]any{
+					"type":    "provider_error",
+					"error":   map[string]any{"code": "metal_oom"},
+					"details": map[string]any{"status": 503},
+				},
+			},
+		})
+		turnDiagCode.applyMessageEnd(msgDiagCode, time.Unix(1_700_000_000, 0))
+		if turnDiagCode.failureCode != "model_service_error" || turnDiagCode.diagnostics.Code != "metal_oom" ||
+			turnDiagCode.diagnostics.StatusCode == nil || *turnDiagCode.diagnostics.StatusCode != 503 {
+			t.Fatalf("diagnostics-code merge got failureCode=%q diag=%+v", turnDiagCode.failureCode, turnDiagCode.diagnostics)
+		}
+
+		// 4. Negative raw message_end: generic 503 service_unavailable keeps Diagnostics.Code empty.
+		turnGeneric := newTestPiTurn(t)
+		msgGeneric := parseMsg(map[string]any{
+			"role":         "assistant",
+			"model":        "omlx/qwen3-8b:4bit",
+			"stopReason":   "error",
+			"errorMessage": `503 {"error":{"code":"service_unavailable","message":"starting up"}}`,
+		})
+		turnGeneric.applyMessageEnd(msgGeneric, time.Unix(1_700_000_000, 0))
+		if turnGeneric.failureCode != "model_service_error" || turnGeneric.diagnostics.Code != "" ||
+			turnGeneric.diagnostics.StatusCode == nil || *turnGeneric.diagnostics.StatusCode != 503 {
+			t.Fatalf("generic 503 message_end got failureCode=%q diag=%+v", turnGeneric.failureCode, turnGeneric.diagnostics)
+		}
+
+		// 5. Raw auto_retry_start event preserves 503 metal_oom on EventRetry diagnostics.
+		turnRetry := newTestPiTurn(t)
+		retryRaw, _ := json.Marshal(map[string]any{
+			"type":         "auto_retry_start",
+			"errorMessage": `503 {"error":{"code":"metal_oom","type":"out_of_memory"}}`,
+		})
+		var retryFrame piEventFrame
+		if err := json.Unmarshal(retryRaw, &retryFrame); err != nil {
+			t.Fatal(err)
+		}
+		turnRetry.apply(retryFrame, time.Unix(1_700_000_000, 0))
+		select {
+		case ev := <-turnRetry.events:
+			if ev.Kind != EventRetry || ev.Diagnostics == nil || ev.Diagnostics.Code != "metal_oom" ||
+				ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 503 {
+				t.Fatalf("auto_retry_start emitted unexpected event: %+v diag=%+v", ev, ev.Diagnostics)
+			}
+		default:
+			t.Fatal("expected EventRetry from auto_retry_start")
+		}
+
+		// 6. noteFailure preserves 503 metal_oom on terminal error event.
+		turnFail := newTestPiTurn(t)
+		turnFail.noteFailure(`503 {"error":{"code":"metal_oom","message":"Metal memory limit"}}`)
+		if turnFail.failureCode != "model_service_error" || turnFail.diagnostics.Code != "metal_oom" ||
+			turnFail.diagnostics.StatusCode == nil || *turnFail.diagnostics.StatusCode != 503 {
+			t.Fatalf("noteFailure got failureCode=%q diag=%+v", turnFail.failureCode, turnFail.diagnostics)
+		}
+	})
 }

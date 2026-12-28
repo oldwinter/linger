@@ -255,9 +255,21 @@ function isSafeSelectedDownloadFile(value: string): boolean {
   return true;
 }
 
+const localCatalogModelIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+
+const omlxDownloadModelIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(160)
+  .refine(
+    (v) => localCatalogModelIdPattern.test(v),
+    "Invalid local catalog model ID",
+  );
+
 const omlxDownloadModelRequestSchema = z
   .object({
-    modelId: modelIdFieldSchema,
+    modelId: omlxDownloadModelIdSchema,
     selectedFiles: z
       .array(
         z

@@ -210,8 +210,17 @@ type fakeScript struct {
 	// MarkCancelled makes this call (a cancel) mark the download cancelled.
 	MarkCancelled bool `json:"mark_cancelled,omitempty"`
 	// AvailableFiles simulates remote repository shards for selective download
-	// tests, placing only files matching --file flags into <base-dir>/models.
+	// tests, writing files into <base-dir>/models (which Library stages privately
+	// and commits through production CommitStagedSelectedDownloadFiles).
 	AvailableFiles []string `json:"available_files,omitempty"`
+	// IgnoreFileFilter makes the fake downloader write all AvailableFiles into
+	// its staged base-dir even when --file flags were supplied, verifying that
+	// production Library selective commit filters and places ONLY requested files.
+	IgnoreFileFilter bool `json:"ignore_file_filter,omitempty"`
+	// StageSymlinkTarget, when non-empty, places a symlink at AvailableFiles[0]
+	// inside the staged models dir pointing to StageSymlinkTarget to verify
+	// production CommitStagedSelectedDownloadFiles rejects symlink escapes.
+	StageSymlinkTarget string `json:"stage_symlink_target,omitempty"`
 }
 
 type fakeLine struct {
@@ -362,14 +371,35 @@ func runFakeToolCore(ioCtx fakeToolIO, args []string) int {
 		}
 		if baseDir != "" {
 			weightsDir := filepath.Join(baseDir, "models")
-			filtered, filterErr := FilterSelectedDownloadFiles(weightsDir, script.AvailableFiles, selected)
-			if filterErr != nil {
-				_, _ = fmt.Fprintln(ioCtx.stderr, filterErr.Error())
-				return 2
+			filesToWrite := script.AvailableFiles
+			if len(selected) > 0 && !script.IgnoreFileFilter {
+				selectedSet := make(map[string]struct{}, len(selected))
+				for _, s := range selected {
+					selectedSet[s] = struct{}{}
+				}
+				filtered := make([]string, 0, len(script.AvailableFiles))
+				for _, cand := range script.AvailableFiles {
+					if _, ok := selectedSet[cand]; ok {
+						filtered = append(filtered, cand)
+					}
+				}
+				filesToWrite = filtered
 			}
-			for _, rel := range filtered {
-				if _, placeErr := PlaceSelectedDownloadFileAtomic(weightsDir, rel, strings.NewReader("shard:"+rel), 4096); placeErr != nil {
-					_, _ = fmt.Fprintln(ioCtx.stderr, placeErr.Error())
+			for i, rel := range filesToWrite {
+				dst := filepath.Join(weightsDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+					_, _ = fmt.Fprintln(ioCtx.stderr, err.Error())
+					return 2
+				}
+				if i == 0 && script.StageSymlinkTarget != "" {
+					if err := os.Symlink(script.StageSymlinkTarget, dst); err != nil {
+						_, _ = fmt.Fprintln(ioCtx.stderr, err.Error())
+						return 2
+					}
+					continue
+				}
+				if err := os.WriteFile(dst, []byte("shard:"+rel), 0o600); err != nil {
+					_, _ = fmt.Fprintln(ioCtx.stderr, err.Error())
 					return 2
 				}
 			}
