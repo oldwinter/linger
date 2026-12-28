@@ -273,8 +273,8 @@ export function VoiceSettingsPage() {
             patch,
           );
           await publishSettings(updated);
-          const isCapturedComputerOnline = () => {
-            if (!requestComputerId || !requestComputerOnline) return false;
+          const getOnlineComputersState = () => {
+            if (!requestComputerId || !requestComputerOnline) return undefined;
             const computersState =
               queryClient.getQueryState<TeamHubLocalComputerPage>(
                 localComputersQueryKey(requestTenantId),
@@ -289,31 +289,58 @@ export function VoiceSettingsPage() {
                   item.status === "online",
               ),
             );
-            if (!listedOnline) return false;
-            const computersUpdatedAt = computersState?.dataUpdatedAt ?? 0;
-            const inventoryStates = [
+            return listedOnline ? computersState : undefined;
+          };
+          const isCapturedComputerListedOnline = () =>
+            Boolean(getOnlineComputersState());
+          const isCapturedComputerConfirmedOnline = (
+            fetchedSpeechView?: TeamHubLocalSpeechView,
+          ) => {
+            const computersState = getOnlineComputersState();
+            if (!computersState || !requestComputerId) return false;
+            const liveSpeechState =
               queryClient.getQueryState<TeamHubLocalSpeechView>(
                 localSpeechQueryKey(requestTenantId, requestComputerId),
-              ),
-              queryClient.getQueryState<TeamHubLocalTtsView>(
-                localTtsQueryKey(requestTenantId, requestComputerId),
-              ),
-            ];
+              );
+            const liveTtsState = queryClient.getQueryState<TeamHubLocalTtsView>(
+              localTtsQueryKey(requestTenantId, requestComputerId),
+            );
+            const inventoryStates = [liveSpeechState, liveTtsState];
+            let latestOnlineAt = computersState.dataUpdatedAt;
             for (const inv of inventoryStates) {
               const computer = inv?.data?.computer;
-              const isNotOlderThanComputers =
-                inv !== undefined &&
-                (inv.dataUpdatedAt > computersUpdatedAt ||
-                  (inv.dataUpdatedAt === computersUpdatedAt &&
-                    !inv.isInvalidated));
               if (
-                isNotOlderThanComputers &&
+                inv &&
+                !inv.isInvalidated &&
+                computer &&
+                computer.computer_id === requestComputerId &&
+                computer.status === "online" &&
+                inv.dataUpdatedAt > latestOnlineAt
+              ) {
+                latestOnlineAt = inv.dataUpdatedAt;
+              }
+            }
+            for (const inv of inventoryStates) {
+              const computer = inv?.data?.computer;
+              const isNotOlderThanLatestOnline =
+                inv !== undefined &&
+                (inv.dataUpdatedAt > latestOnlineAt ||
+                  (inv.dataUpdatedAt === latestOnlineAt && !inv.isInvalidated));
+              if (
+                isNotOlderThanLatestOnline &&
                 computer &&
                 computer.computer_id === requestComputerId &&
                 computer.status !== "online"
               ) {
                 return false;
               }
+            }
+            if (
+              !liveSpeechState &&
+              fetchedSpeechView?.computer?.computer_id === requestComputerId &&
+              fetchedSpeechView.computer.status !== "online"
+            ) {
+              return false;
             }
             return true;
           };
@@ -327,8 +354,9 @@ export function VoiceSettingsPage() {
             forwardConfigure &&
             requestLocalSpeech &&
             requestComputerId &&
-            isCapturedComputerOnline()
+            isCapturedComputerListedOnline()
               ? speechState &&
+                speechState.status === "success" &&
                 !speechState.isInvalidated &&
                 speechState.fetchStatus !== "fetching" &&
                 speechState.data !== undefined
@@ -352,9 +380,8 @@ export function VoiceSettingsPage() {
             forwardConfigure &&
             requestLocalSpeech &&
             requestComputerId &&
-            isCapturedComputerOnline() &&
+            isCapturedComputerConfirmedOnline(speechView) &&
             latestSpeechView?.available &&
-            latestSpeechView.computer?.status !== "offline" &&
             latestSpeechView.viewer_is_owner &&
             !latestSpeechView.remote,
           );
@@ -370,7 +397,7 @@ export function VoiceSettingsPage() {
             forwardTtsConfigure &&
             requestLocalSpeech &&
             requestComputerId &&
-            isCapturedComputerOnline() &&
+            isCapturedComputerConfirmedOnline(speechView) &&
             !isRemoteAudio(
               queryClient,
               localTtsQueryKey(requestTenantId, requestComputerId),
