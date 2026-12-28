@@ -14,6 +14,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -1117,64 +1118,54 @@ function RoomShellContent({
     rooms,
     tenantId,
   ]);
+  const handleGlobalShortcutKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    const tower =
+      event.shiftKey && event.key.toLowerCase() === "o" && !event.repeat;
+    if (
+      event.defaultPrevented ||
+      !(event.metaKey || event.ctrlKey) ||
+      event.altKey ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      (!tower && (event.shiftKey || event.key !== ","))
+    ) {
+      return;
+    }
+    if (
+      onShortcutsSettings ||
+      isEditableEventTarget(event.target) ||
+      isEditableEventTarget(document.activeElement) ||
+      hasOpenModalDialog() ||
+      (tower &&
+        (simpleMode ||
+          document.querySelector('[data-activity-popover-open="true"]') ||
+          !readExperimentalFeatures(identity.account.id)["live-studio"]))
+    ) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    setAccountMenuOpen(false);
+    closeGlobalSearch();
+    setCreateRoomOpen(false);
+    setMobileNavigationOpen(false);
+    const studio = "/t/" + encodeURIComponent(tenantId) + "/studio";
+    const onStudio = location.pathname === studio;
+    const studioSearch = onStudio ? location.search : "";
+    void navigate(
+      tower
+        ? onStudio && isTowerHash(location.hash)
+          ? studio + studioSearch
+          : studio + studioSearch + "#tower"
+        : `/t/${tenantId}/settings/general`,
+    );
+  });
   useEffect(() => {
     if (inert) return;
-    function onKeyDown(event: KeyboardEvent) {
-      const tower =
-        event.shiftKey && event.key.toLowerCase() === "o" && !event.repeat;
-      if (
-        event.defaultPrevented ||
-        !(event.metaKey || event.ctrlKey) ||
-        event.altKey ||
-        event.isComposing ||
-        event.keyCode === 229 ||
-        (!tower && (event.shiftKey || event.key !== ","))
-      ) {
-        return;
-      }
-      if (
-        onShortcutsSettings ||
-        isEditableEventTarget(event.target) ||
-        isEditableEventTarget(document.activeElement) ||
-        hasOpenModalDialog() ||
-        (tower &&
-          (simpleMode ||
-            document.querySelector('[data-activity-popover-open="true"]') ||
-            !readExperimentalFeatures(identity.account.id)["live-studio"]))
-      ) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      setAccountMenuOpen(false);
-      closeGlobalSearch();
-      setCreateRoomOpen(false);
-      setMobileNavigationOpen(false);
-      const studio = "/t/" + encodeURIComponent(tenantId) + "/studio";
-      const onStudio = location.pathname === studio;
-      const studioSearch = onStudio ? location.search : "";
-      void navigate(
-        tower
-          ? onStudio && isTowerHash(location.hash)
-            ? studio + studioSearch
-            : studio + studioSearch + "#tower"
-          : `/t/${tenantId}/settings/general`,
-      );
-    }
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [
-    closeGlobalSearch,
-    identity.account.id,
-    inert,
-    location.hash,
-    location.pathname,
-    location.search,
-    navigate,
-    onShortcutsSettings,
-    simpleMode,
-    tenantId,
-  ]);
+    window.addEventListener("keydown", handleGlobalShortcutKeyDown, true);
+    return () =>
+      window.removeEventListener("keydown", handleGlobalShortcutKeyDown, true);
+  }, [inert]);
   // Voice page actions wait while a route is loading: lazy routes commit
   // their URL only once their code has arrived.
   const navigating = useRef(false);

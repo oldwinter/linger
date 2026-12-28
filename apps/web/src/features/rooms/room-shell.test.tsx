@@ -392,11 +392,15 @@ describe("Room shell Account menu", () => {
       await act(async () => {
         await router.navigate("/t/tenant-northstar/studio?filter=today#tower");
       });
-      fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      });
       await waitFor(() => expect(router.state.location.hash).toBe(""));
       expect(router.state.location.search).toBe("?filter=today");
 
-      fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      });
       await waitFor(() => expect(router.state.location.hash).toBe("#tower"));
       expect(router.state.location.search).toBe("?filter=today");
 
@@ -405,14 +409,18 @@ describe("Room shell Account menu", () => {
           "/t/tenant-northstar/studio?filter=today#tower?actor=b&room=rb",
         );
       });
-      fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      });
       await waitFor(() => expect(router.state.location.hash).toBe(""));
       expect(router.state.location.search).toBe("?filter=today");
 
       await act(async () => {
         await router.navigate("/t/tenant-northstar/studio?filter=today#canvas");
       });
-      fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "o", ctrlKey: true, shiftKey: true });
+      });
       await waitFor(() => expect(router.state.location.hash).toBe("#tower"));
       expect(router.state.location.search).toBe("?filter=today");
     } finally {
