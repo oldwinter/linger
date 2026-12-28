@@ -143,13 +143,17 @@ export function localSpeechActionMutationKey(
   return ["teamhub", tenantId, "local-speech-action", computerId] as const;
 }
 
-let nextVoiceSettingsEpoch = 0;
+let globalVoiceSettingsRevision = 0;
+let globalVoiceSettingsWriteEpoch = 0;
+let evictedHighWaterRevision = 0;
 
 interface TenantVoiceSettingsCoordinator {
-  epoch: number;
-  inFlightCount: number;
+  activeReaders: number;
+  authoritativeRevision: number;
+  inFlightWriters: number;
   needsReconcile: boolean;
   tail: Promise<void> | null;
+  writeEpoch: number;
 }
 
 const voiceSettingsCoordinatorByTenant = new Map<
@@ -157,24 +161,77 @@ const voiceSettingsCoordinatorByTenant = new Map<
   TenantVoiceSettingsCoordinator
 >();
 
+/**
+ * Tracks each QueryClient's last published authoritative revision per tenant
+ * (WeakMap so garbage-collected QueryClients never leak).
+ */
+const clientRevisionsByQueryClient = new WeakMap<
+  QueryClient,
+  Map<string, number>
+>();
+
+function getClientRevision(queryClient: QueryClient, tenantId: string): number {
+  return clientRevisionsByQueryClient.get(queryClient)?.get(tenantId) ?? 0;
+}
+
+function setClientRevision(
+  queryClient: QueryClient,
+  tenantId: string,
+  revision: number,
+): void {
+  let tenantMap = clientRevisionsByQueryClient.get(queryClient);
+  if (!tenantMap) {
+    tenantMap = new Map<string, number>();
+    clientRevisionsByQueryClient.set(queryClient, tenantMap);
+  }
+  tenantMap.set(tenantId, revision);
+}
+
 function getOrCreateVoiceSettingsCoordinator(
   tenantId: string,
 ): TenantVoiceSettingsCoordinator {
   let state = voiceSettingsCoordinatorByTenant.get(tenantId);
   if (!state) {
     state = {
-      epoch: ++nextVoiceSettingsEpoch,
-      inFlightCount: 0,
+      activeReaders: 0,
+      authoritativeRevision: evictedHighWaterRevision,
+      inFlightWriters: 0,
       needsReconcile: false,
       tail: null,
+      writeEpoch: globalVoiceSettingsWriteEpoch,
     };
     voiceSettingsCoordinatorByTenant.set(tenantId, state);
   }
   return state;
 }
 
-function bumpVoiceSettingsEpoch(state: TenantVoiceSettingsCoordinator): void {
-  state.epoch = ++nextVoiceSettingsEpoch;
+function bumpAuthoritativeRevision(
+  state: TenantVoiceSettingsCoordinator,
+): number {
+  globalVoiceSettingsRevision += 1;
+  state.authoritativeRevision = globalVoiceSettingsRevision;
+  return state.authoritativeRevision;
+}
+
+function bumpWriteEpoch(state: TenantVoiceSettingsCoordinator): void {
+  globalVoiceSettingsWriteEpoch += 1;
+  state.writeEpoch = globalVoiceSettingsWriteEpoch;
+}
+
+function maybeEvictVoiceSettingsCoordinator(tenantId: string): void {
+  const entry = voiceSettingsCoordinatorByTenant.get(tenantId);
+  if (!entry) return;
+  if (
+    entry.activeReaders === 0 &&
+    entry.inFlightWriters === 0 &&
+    !entry.needsReconcile &&
+    entry.tail === null
+  ) {
+    if (entry.authoritativeRevision > evictedHighWaterRevision) {
+      evictedHighWaterRevision = entry.authoritativeRevision;
+    }
+    voiceSettingsCoordinatorByTenant.delete(tenantId);
+  }
 }
 
 async function fetchVoiceSettingsRaw(
@@ -201,9 +258,10 @@ export interface VoiceSettingsMutationContext {
 
 /**
  * Serializes all voice-settings writes per tenant in strict FIFO order,
- * cancels overlapping GET refetches, maintains an epoch guard so late GETs
- * cannot overwrite acknowledged writes, and tracks ambiguous failures for
- * pre-write reconciliation.
+ * cancels overlapping GET refetches, maintains per-QueryClient authoritative
+ * revision tracking so stale GETs or lagging QueryClients cannot overwrite
+ * acknowledged writes, and reconciles ambiguous failures before subsequent
+ * replacement writes.
  */
 export function enqueueVoiceSettingsMutation<T>(
   queryClient: QueryClient | undefined,
@@ -212,35 +270,53 @@ export function enqueueVoiceSettingsMutation<T>(
 ): Promise<T> {
   const state = getOrCreateVoiceSettingsCoordinator(tenantId);
   const queryKey = voiceSettingsQueryKey(tenantId);
-  state.inFlightCount += 1;
-  bumpVoiceSettingsEpoch(state);
+  state.inFlightWriters += 1;
+  bumpWriteEpoch(state);
 
   const run = async (): Promise<T> => {
-    bumpVoiceSettingsEpoch(state);
+    bumpWriteEpoch(state);
     if (queryClient) {
       await queryClient.cancelQueries({ queryKey });
     }
+    const installAuthoritativeIntoCache = async (
+      updated: TeamHubVoiceSettings,
+      revision: number,
+    ): Promise<void> => {
+      if (queryClient) {
+        await queryClient.cancelQueries({ queryKey });
+        queryClient.setQueryData(queryKey, updated);
+        setClientRevision(queryClient, tenantId, revision);
+      }
+    };
     const context: VoiceSettingsMutationContext = {
-      ensureFreshSettings: async (client, fallback) => {
-        if (!state.needsReconcile) {
-          return (
-            queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey) ??
-            fallback
-          );
+      ensureFreshSettings: async (client, _fallback) => {
+        const cached =
+          queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey);
+        const clientRev = queryClient
+          ? getClientRevision(queryClient, tenantId)
+          : 0;
+        const requiresReconcile =
+          state.needsReconcile ||
+          !queryClient ||
+          cached === undefined ||
+          clientRev < state.authoritativeRevision;
+        if (!requiresReconcile) {
+          return cached;
         }
         const fresh = await fetchVoiceSettingsRaw(client, tenantId);
-        await context.publishSettings(fresh);
+        await installAuthoritativeIntoCache(fresh, state.authoritativeRevision);
+        if (queryClient) {
+          state.needsReconcile = false;
+        }
         return fresh;
       },
       getLatestSettings: (fallback) =>
         queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey) ?? fallback,
       publishSettings: async (updated) => {
+        const revision = bumpAuthoritativeRevision(state);
+        bumpWriteEpoch(state);
+        await installAuthoritativeIntoCache(updated, revision);
         if (queryClient) {
-          await queryClient.cancelQueries({ queryKey });
-        }
-        bumpVoiceSettingsEpoch(state);
-        if (queryClient) {
-          queryClient.setQueryData(queryKey, updated);
           state.needsReconcile = false;
         }
       },
@@ -251,10 +327,11 @@ export function enqueueVoiceSettingsMutation<T>(
     } catch (error) {
       failed = true;
       state.needsReconcile = true;
-      bumpVoiceSettingsEpoch(state);
+      bumpAuthoritativeRevision(state);
+      bumpWriteEpoch(state);
       throw error;
     } finally {
-      state.inFlightCount = Math.max(0, state.inFlightCount - 1);
+      state.inFlightWriters = Math.max(0, state.inFlightWriters - 1);
       if (failed && queryClient) {
         void queryClient.invalidateQueries({ queryKey });
       }
@@ -272,13 +349,20 @@ export function enqueueVoiceSettingsMutation<T>(
     if (state.tail === nextTail) {
       state.tail = null;
     }
+    maybeEvictVoiceSettingsCoordinator(tenantId);
   });
   return result;
 }
 
+export function getVoiceSettingsCoordinatorCountForTests(): number {
+  return voiceSettingsCoordinatorByTenant.size;
+}
+
 export function resetVoiceSettingsQueueForTests(): void {
   voiceSettingsCoordinatorByTenant.clear();
-  nextVoiceSettingsEpoch += 1;
+  globalVoiceSettingsRevision = 0;
+  globalVoiceSettingsWriteEpoch = 0;
+  evictedHighWaterRevision = 0;
 }
 
 export function voiceSettingsQueryOptions(
@@ -288,24 +372,30 @@ export function voiceSettingsQueryOptions(
   return queryOptions({
     queryFn: async ({ client: queryClient, signal }) => {
       const state = getOrCreateVoiceSettingsCoordinator(tenantId);
-      const startedWhileBusy = state.inFlightCount > 0;
-      const startEpoch = state.epoch;
-      const fetched = await fetchVoiceSettingsRaw(client, tenantId, signal);
-      if (
-        startedWhileBusy ||
-        state.epoch !== startEpoch ||
-        state.inFlightCount > 0
-      ) {
-        const cached = queryClient.getQueryData<TeamHubVoiceSettings>(
-          voiceSettingsQueryKey(tenantId),
-        );
-        if (cached !== undefined) {
-          return cached;
+      const startedWhileWriting = state.inFlightWriters > 0;
+      const startWriteEpoch = state.writeEpoch;
+      const startAuthoritativeRevision = state.authoritativeRevision;
+      state.activeReaders += 1;
+      try {
+        const fetched = await fetchVoiceSettingsRaw(client, tenantId, signal);
+        const isStale =
+          startedWhileWriting ||
+          state.inFlightWriters > 0 ||
+          state.writeEpoch !== startWriteEpoch ||
+          state.authoritativeRevision !== startAuthoritativeRevision;
+        if (isStale) {
+          const cached = queryClient.getQueryData<TeamHubVoiceSettings>(
+            voiceSettingsQueryKey(tenantId),
+          );
+          if (cached !== undefined) {
+            return cached;
+          }
         }
         return fetched;
+      } finally {
+        state.activeReaders = Math.max(0, state.activeReaders - 1);
+        maybeEvictVoiceSettingsCoordinator(tenantId);
       }
-      state.needsReconcile = false;
-      return fetched;
     },
     queryKey: voiceSettingsQueryKey(tenantId),
     refetchOnWindowFocus: true,

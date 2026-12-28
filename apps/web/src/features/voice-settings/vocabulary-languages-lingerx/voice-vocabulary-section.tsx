@@ -37,7 +37,9 @@ export interface VoiceVocabularySectionProps {
   readonly onAddVocabulary: (
     candidateTerms: readonly string[],
   ) => Promise<VocabularyMutationOutcome>;
-  readonly onClearVocabulary: () => Promise<boolean>;
+  readonly onClearVocabulary: (
+    confirmedTerms: readonly string[],
+  ) => Promise<VocabularyMutationOutcome>;
   readonly onRemoveVocabulary: (term: string) => Promise<boolean>;
   readonly settingsLoaded: boolean;
   readonly tenantId: string;
@@ -145,13 +147,16 @@ export function VoiceVocabularySection({
   async function handleConfirmClearAll() {
     if (controlsDisabled) return;
     setClearError(null);
-    const saved = await onClearVocabulary();
+    const confirmedSnapshot = [...terms];
+    const result = await onClearVocabulary(confirmedSnapshot);
     if (!mountedRef.current) return;
-    if (saved) {
+    if (result.ok) {
       setClearOpen(false);
       setExpanded(false);
+    } else if (result.closeDialog) {
+      setClearOpen(false);
     } else {
-      setClearError(t(m.vocabSaveFailed));
+      setClearError(result.errorMessage ?? t(m.vocabSaveFailed));
     }
   }
 

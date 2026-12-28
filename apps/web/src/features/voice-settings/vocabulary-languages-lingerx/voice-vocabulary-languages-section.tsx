@@ -4,7 +4,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { SettingsCard, SettingsSection } from "@/features/settings/settings-ui";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { enqueueVoiceSettingsMutation } from "../voice-settings-queries";
@@ -19,6 +21,8 @@ import {
 import { VoiceLanguagesSection } from "./voice-languages-section";
 import { voiceVocabularyLanguagesMessages as m } from "./voice-vocabulary-languages.messages";
 import {
+  haveSameVocabularyTerms,
+  MAX_SPOKEN_LANGUAGES,
   normalizeWireCustomVocabulary,
   normalizeWireSpokenLanguages,
   normalizeWireSummaryOutputLanguage,
@@ -44,6 +48,11 @@ interface FeedbackState {
 }
 
 type PlannedPatch =
+  | {
+      readonly closeDialog?: boolean;
+      readonly kind: "feedback_error";
+      readonly message: string;
+    }
   | { readonly kind: "validation_error"; readonly message: string }
   | { readonly kind: "noop" }
   | {
@@ -51,6 +60,111 @@ type PlannedPatch =
       readonly run: () => Promise<VoiceSettingsWire>;
       readonly successMessage: string;
     };
+
+function planAddVocabularyPatch(
+  client: TeamHubClient,
+  requestTenantId: string,
+  latestSettings: VoiceSettingsWire,
+  candidateTerms: readonly string[],
+  t: Translate,
+): PlannedPatch {
+  const latestTerms = normalizeWireCustomVocabulary(
+    latestSettings.custom_vocabulary,
+  );
+  const plan = planVocabularyMerge(latestTerms, candidateTerms);
+  if (!plan.ok) {
+    return {
+      kind: "validation_error",
+      message: describeVocabularyAddError(plan, t),
+    };
+  }
+  return {
+    kind: "patch",
+    run: () => patchCustomVocabulary(client, requestTenantId, plan.next),
+    successMessage: t(m.vocabSavedAdded, { count: plan.addedCount }),
+  };
+}
+
+function planRemoveVocabularyPatch(
+  client: TeamHubClient,
+  requestTenantId: string,
+  latestSettings: VoiceSettingsWire,
+  term: string,
+  t: Translate,
+): PlannedPatch {
+  const latestTerms = normalizeWireCustomVocabulary(
+    latestSettings.custom_vocabulary,
+  );
+  const next = removeVocabularyTerm(latestTerms, term);
+  if (next.length === latestTerms.length) {
+    return { kind: "noop" };
+  }
+  return {
+    kind: "patch",
+    run: () => patchCustomVocabulary(client, requestTenantId, next),
+    successMessage: t(m.vocabSavedRemoved),
+  };
+}
+
+function planClearVocabularyPatch(
+  client: TeamHubClient,
+  requestTenantId: string,
+  latestSettings: VoiceSettingsWire,
+  confirmedTerms: readonly string[],
+  t: Translate,
+): PlannedPatch {
+  const latestTerms = normalizeWireCustomVocabulary(
+    latestSettings.custom_vocabulary,
+  );
+  if (latestTerms.length === 0) {
+    return { kind: "noop" };
+  }
+  if (!haveSameVocabularyTerms(latestTerms, confirmedTerms)) {
+    return {
+      closeDialog: true,
+      kind: "feedback_error",
+      message: t(m.vocabClearChangedNotice, {
+        count: latestTerms.length,
+      }),
+    };
+  }
+  return {
+    kind: "patch",
+    run: () => patchCustomVocabulary(client, requestTenantId, []),
+    successMessage: t(m.vocabSavedCleared),
+  };
+}
+
+function planToggleSpokenLanguagePatch(
+  client: TeamHubClient,
+  requestTenantId: string,
+  latestSettings: VoiceSettingsWire,
+  code: string,
+  desiredSelected: boolean,
+  t: Translate,
+): PlannedPatch {
+  const latestSpoken = normalizeWireSpokenLanguages(
+    latestSettings.spoken_languages,
+  );
+  const plan = planSpokenLanguageChange(latestSpoken, code, desiredSelected);
+  if (!plan.ok) {
+    if (plan.reason === "limit_reached") {
+      return {
+        kind: "feedback_error",
+        message: t(m.spokenLimitHint, { max: MAX_SPOKEN_LANGUAGES }),
+      };
+    }
+    return { kind: "noop" };
+  }
+  if (!plan.changed) {
+    return { kind: "noop" };
+  }
+  return {
+    kind: "patch",
+    run: () => patchSpokenLanguages(client, requestTenantId, plan.next),
+    successMessage: t(m.spokenSaved),
+  };
+}
 
 export function VoiceVocabularyAndLanguagesSection({
   legacyLanguage,
@@ -144,6 +258,16 @@ export function VoiceVocabularyAndLanguagesSection({
       if (outcome.kind === "validation_error") {
         return { errorMessage: outcome.message, ok: false };
       }
+      if (outcome.kind === "feedback_error") {
+        if (isCurrentView) {
+          setFeedback({ message: outcome.message, tone: "danger" });
+        }
+        return {
+          closeDialog: outcome.closeDialog,
+          errorMessage: outcome.message,
+          ok: false,
+        };
+      }
       if (outcome.kind === "noop") {
         return { ok: isCurrentView };
       }
@@ -171,53 +295,48 @@ export function VoiceVocabularyAndLanguagesSection({
   function handleAddVocabulary(
     candidateTerms: readonly string[],
   ): Promise<VocabularyMutationOutcome> {
-    return runSerializedPatch((requestTenantId, latestSettings) => {
-      const latestTerms = normalizeWireCustomVocabulary(
-        latestSettings.custom_vocabulary,
-      );
-      const plan = planVocabularyMerge(latestTerms, candidateTerms);
-      if (!plan.ok) {
-        return {
-          kind: "validation_error",
-          message: describeVocabularyAddError(plan, t),
-        };
-      }
-      return {
-        kind: "patch",
-        run: () => patchCustomVocabulary(client, requestTenantId, plan.next),
-        successMessage: t(m.vocabSavedAdded, { count: plan.addedCount }),
-      };
-    }, t(m.vocabSaveFailed));
+    return runSerializedPatch(
+      (requestTenantId, latestSettings) =>
+        planAddVocabularyPatch(
+          client,
+          requestTenantId,
+          latestSettings,
+          candidateTerms,
+          t,
+        ),
+      t(m.vocabSaveFailed),
+    );
   }
 
   async function handleRemoveVocabulary(term: string): Promise<boolean> {
     const outcome = await runSerializedPatch(
-      (requestTenantId, latestSettings) => {
-        const latestTerms = normalizeWireCustomVocabulary(
-          latestSettings.custom_vocabulary,
-        );
-        const next = removeVocabularyTerm(latestTerms, term);
-        return {
-          kind: "patch",
-          run: () => patchCustomVocabulary(client, requestTenantId, next),
-          successMessage: t(m.vocabSavedRemoved),
-        };
-      },
+      (requestTenantId, latestSettings) =>
+        planRemoveVocabularyPatch(
+          client,
+          requestTenantId,
+          latestSettings,
+          term,
+          t,
+        ),
       t(m.vocabSaveFailed),
     );
     return outcome.ok;
   }
 
-  async function handleClearVocabulary(): Promise<boolean> {
-    const outcome = await runSerializedPatch(
-      (requestTenantId) => ({
-        kind: "patch",
-        run: () => patchCustomVocabulary(client, requestTenantId, []),
-        successMessage: t(m.vocabSavedCleared),
-      }),
+  function handleClearVocabulary(
+    confirmedTerms: readonly string[],
+  ): Promise<VocabularyMutationOutcome> {
+    return runSerializedPatch(
+      (requestTenantId, latestSettings) =>
+        planClearVocabularyPatch(
+          client,
+          requestTenantId,
+          latestSettings,
+          confirmedTerms,
+          t,
+        ),
       t(m.vocabSaveFailed),
     );
-    return outcome.ok;
   }
 
   async function handleToggleSpokenLanguage(
@@ -225,24 +344,15 @@ export function VoiceVocabularyAndLanguagesSection({
     desiredSelected: boolean,
   ): Promise<boolean> {
     const outcome = await runSerializedPatch(
-      (requestTenantId, latestSettings) => {
-        const latestSpoken = normalizeWireSpokenLanguages(
-          latestSettings.spoken_languages,
-        );
-        const plan = planSpokenLanguageChange(
-          latestSpoken,
+      (requestTenantId, latestSettings) =>
+        planToggleSpokenLanguagePatch(
+          client,
+          requestTenantId,
+          latestSettings,
           code,
           desiredSelected,
-        );
-        if (!plan.ok || !plan.changed) {
-          return { kind: "noop" };
-        }
-        return {
-          kind: "patch",
-          run: () => patchSpokenLanguages(client, requestTenantId, plan.next),
-          successMessage: t(m.spokenSaved),
-        };
-      },
+          t,
+        ),
       t(m.spokenSaveFailed),
     );
     return outcome.ok;

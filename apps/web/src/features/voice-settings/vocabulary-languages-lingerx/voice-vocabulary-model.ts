@@ -409,21 +409,41 @@ export function planVocabularyAddition(
   return planVocabularyMerge(existing, splitVocabularyDraft(rawInput));
 }
 
+/**
+ * Removes ONLY the exact targeted vocabulary entry (no normalized-key fallback)
+ * so repeated removals of an already-deleted term never delete a distinct
+ * server-valid sibling that collides under local Unicode case-folding.
+ */
 export function removeVocabularyTerm(
   existing: readonly string[],
   termToRemove: string,
 ): string[] {
-  const normalizedExisting = normalizeWireCustomVocabulary(existing);
-  const trimmedTarget = termToRemove.trim();
-  // Prefer removing only the exact targeted entry so server-valid pairs that
-  // collide under future Unicode case-folding are never both deleted.
-  if (normalizedExisting.includes(trimmedTarget)) {
-    return normalizedExisting.filter((term) => term !== trimmedTarget);
-  }
-  const targetKey = normalizeVocabularyKey(termToRemove);
-  return normalizedExisting.filter(
-    (term) => normalizeVocabularyKey(term) !== targetKey,
+  return normalizeWireCustomVocabulary(existing).filter(
+    (term) => term !== termToRemove,
   );
+}
+
+/**
+ * Checks whether two normalized vocabulary lists contain the exact same set of
+ * string entries (used to verify Clear All against the snapshot confirmed by
+ * the user).
+ */
+export function haveSameVocabularyTerms(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  const normalizedLeft = normalizeWireCustomVocabulary(left);
+  const normalizedRight = normalizeWireCustomVocabulary(right);
+  if (normalizedLeft.length !== normalizedRight.length) {
+    return false;
+  }
+  const rightSet = new Set(normalizedRight);
+  for (const term of normalizedLeft) {
+    if (!rightSet.has(term)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function planSpokenLanguageChange(

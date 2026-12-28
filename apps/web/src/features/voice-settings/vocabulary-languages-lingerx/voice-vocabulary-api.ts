@@ -22,6 +22,7 @@ export type UpdateVoiceSettingsRequestWire =
   components["schemas"]["UpdateVoiceSettingsRequest"];
 
 export interface VocabularyMutationOutcome {
+  readonly closeDialog?: boolean;
   readonly errorMessage?: string;
   readonly ok: boolean;
 }

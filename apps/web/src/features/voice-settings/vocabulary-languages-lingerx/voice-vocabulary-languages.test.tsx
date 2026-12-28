@@ -34,7 +34,10 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { VoiceSettingsPage } from "../voice-settings-page";
 import {
   activateLocalSpeechModel,
+  enqueueVoiceSettingsMutation,
+  getVoiceSettingsCoordinatorCountForTests,
   resetVoiceSettingsQueueForTests,
+  voiceSettingsQueryOptions,
 } from "../voice-settings-queries";
 import { voiceSettingsQueryKey } from "../voice-settings-query-keys";
 import {
@@ -408,6 +411,10 @@ describe("voice-vocabulary-model pure guards", () => {
     expect(removeVocabularyTerm([turkishDottedCapitalI, "i"], "i")).toEqual([
       turkishDottedCapitalI,
     ]);
+    // Exact-match-only removal: repeated removal of an already-removed colliding
+    // term never falls back to normalized-key matching or deletes its sibling.
+    expect(removeVocabularyTerm(["i"], turkishDottedCapitalI)).toEqual(["i"]);
+    expect(removeVocabularyTerm(["\u0277"], "\uA7DD")).toEqual(["\u0277"]);
   });
 
   it("enforces strict spoken and summary language validation", () => {
@@ -1961,6 +1968,611 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     );
     expect(patchBodies).toHaveLength(1);
     expect(input).toHaveValue("Beta");
+  });
+
+  it("reconciles lagging QueryClient (populated and empty) after another QueryClient writes while GET was in flight", async () => {
+    for (const startClientBEmpty of [false, true]) {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = startClientBEmpty
+        ? "tenant-multi-qc-empty"
+        : "tenant-multi-qc-populated";
+      let serverSettings = makeVoiceSettings({
+        custom_vocabulary: ["Base"],
+        speech_provider: "cloud",
+      });
+      const patchBodies: unknown[] = [];
+      let holdNextGet = false;
+      let resolveSlowGetB!: (value: VoiceSettingsWire) => void;
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () =>
+          makeVoicePolicy({
+            active_speech_provider: "cloud",
+            local_speech_available: false,
+            local_speech_enabled: false,
+            local_speech_ready: false,
+          }),
+        )
+        .on("GET", VOICE_SETTINGS_PATH, () => {
+          if (holdNextGet) {
+            holdNextGet = false;
+            return new Promise<VoiceSettingsWire>((resolve) => {
+              resolveSlowGetB = resolve;
+            });
+          }
+          return serverSettings;
+        })
+        .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+          patchBodies.push(body);
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        });
+
+      const clientA = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const clientB = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      clientA.setQueryData(voiceSettingsQueryKey(tenant), serverSettings);
+      if (!startClientBEmpty) {
+        clientB.setQueryData(voiceSettingsQueryKey(tenant), serverSettings);
+      }
+
+      // 1. Client B starts a slow GET reading stale ["Base"].
+      holdNextGet = true;
+      const slowGetB = clientB.fetchQuery({
+        ...voiceSettingsQueryOptions(runtime.client, tenant),
+        staleTime: 0,
+      });
+      await waitFor(() => expect(resolveSlowGetB).toBeDefined());
+
+      // 2. Client A saves ["Base", "Alpha"] via shared FIFO while Client B's GET is in flight.
+      const mountA = render(
+        <StrictMode>
+          <QueryClientProvider client={clientA}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <VoiceVocabularyAndLanguagesSection
+                legacyLanguage="auto"
+                settings={serverSettings}
+                settingsLoaded
+                tenantId={tenant}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      const inputA = screen.getByLabelText("Add personal vocabulary");
+      fireEvent.change(inputA, { target: { value: "Alpha" } });
+      fireEvent.keyDown(inputA, { key: "Enter" });
+      await waitFor(() =>
+        expect(patchBodies).toEqual([{ custom_vocabulary: ["Base", "Alpha"] }]),
+      );
+      mountA.unmount();
+
+      // 3. Client B's slow GET finishes returning stale ["Base"].
+      resolveSlowGetB(
+        makeVoiceSettings({
+          custom_vocabulary: ["Base"],
+          speech_provider: "cloud",
+        }),
+      );
+      await slowGetB;
+
+      // 4. Client B now adds "Beta" -> MUST reconcile ["Base", "Alpha"] from server first!
+      const staleSettingsB =
+        clientB.getQueryData<VoiceSettingsWire>(
+          voiceSettingsQueryKey(tenant),
+        ) ?? makeVoiceSettings({ custom_vocabulary: ["Base"] });
+      render(
+        <StrictMode>
+          <QueryClientProvider client={clientB}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <VoiceVocabularyAndLanguagesSection
+                legacyLanguage="auto"
+                settings={staleSettingsB}
+                settingsLoaded
+                tenantId={tenant}
+              />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      const inputB = screen.getByLabelText("Add personal vocabulary");
+      fireEvent.change(inputB, { target: { value: "Beta" } });
+      fireEvent.keyDown(inputB, { key: "Enter" });
+
+      await waitFor(() => expect(patchBodies).toHaveLength(2));
+      expect(patchBodies).toEqual([
+        { custom_vocabulary: ["Base", "Alpha"] },
+        { custom_vocabulary: ["Base", "Alpha", "Beta"] },
+      ]);
+      expect(serverSettings.custom_vocabulary).toEqual([
+        "Base",
+        "Alpha",
+        "Beta",
+      ]);
+    }
+  });
+
+  it("keeps newly activated model Y when removing previously selected model X completes concurrently", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-remove-vs-activate";
+    const computerId = "comp-studio";
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status: "online",
+      },
+    ];
+
+    let serverSettings = makeVoiceSettings({
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    const speechView = makeLocalSpeechView(computerId);
+    speechView.models = [
+      ...speechView.models,
+      {
+        active: false,
+        commercial_notice: null,
+        disk_size_bytes: 248_512_512,
+        engine: "sherpa-onnx",
+        gpu_supported: false,
+        id: "sensevoice-small",
+        language_count: 5,
+        languages: ["zh", "en"],
+        license: "MIT",
+        license_url: "https://example.com/license",
+        name: "SenseVoice Small (INT8)",
+        quality_rating: "fast-cjk",
+        ram_estimate_bytes: 629_145_600,
+        state: "idle",
+        vram_estimate_bytes: 0,
+      },
+    ];
+
+    const putBodies: unknown[] = [];
+    let resolveActivatePut!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => speechView)
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        putBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (
+          (body as { local_model_id?: string }).local_model_id ===
+          "sensevoice-small"
+        ) {
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveActivatePut = () => resolve(next);
+          });
+        }
+        return next;
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => ({
+        action: (body as { action: string }).action,
+        computer_id: computerId,
+      }));
+
+    const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+    const whisperRow = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        '[data-speech-model="whisper-large-v3-turbo"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const deleteWhisperBtn = within(whisperRow).getByRole("button", {
+      name: /^Delete /u,
+    });
+
+    // 1. Start activating model Y (sensevoice-small) while holding its PUT in flight.
+    const activatePromise = activateLocalSpeechModel(
+      runtime.client,
+      tenant,
+      computerId,
+      "sensevoice-small",
+      queryClient,
+    );
+    await waitFor(() => expect(resolveActivatePut).toBeDefined());
+
+    // 2. Concurrently remove previously selected model X (whisper-large-v3-turbo).
+    fireEvent.click(deleteWhisperBtn);
+    const confirmDialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Delete" }),
+    );
+    await waitFor(() =>
+      expect(
+        runtime.server.requestsTo("POST", LOCAL_SPEECH_ACTION_PATH).length,
+      ).toBeGreaterThanOrEqual(1),
+    );
+
+    // 3. Complete activation of Y; removal cleanup runs after Y inside FIFO and MUST NOT clear Y!
+    resolveActivatePut();
+    await activatePromise;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(putBodies).toEqual([
+      {
+        local_computer_id: computerId,
+        local_model_id: "sensevoice-small",
+        speech_provider: "local",
+      },
+    ]);
+    expect(serverSettings.local_model_id).toBe("sensevoice-small");
+    expect(
+      queryClient.getQueryData<VoiceSettingsWire>(voiceSettingsQueryKey(tenant))
+        ?.local_model_id,
+    ).toBe("sensevoice-small");
+  });
+
+  it("does not clear needsReconcile when an ordinary queryFn GET resolves but is discarded before cache publication", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-cancelled-queryfn";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    const patchBodies: unknown[] = [];
+    let failFirstPatch = true;
+
+    runtime.server
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (failFirstPatch) {
+          failFirstPatch = false;
+          return teamHubErrorResponse(504, "GATEWAY_TIMEOUT", "Lost response");
+        }
+        return next;
+      });
+
+    const { queryClient } = renderSection(runtime, {
+      settings: serverSettings,
+      tenantId: tenant,
+    });
+    const input = screen.getByLabelText("Add personal vocabulary");
+
+    // 1. Ambiguous failure: server commits ["Base", "Alpha"], client cache stays ["Base"].
+    fireEvent.change(input, { target: { value: "Alpha" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(
+      await screen.findByText("Could not save personal vocabulary. Try again."),
+    ).toBeVisible();
+    expect(
+      queryClient.getQueryData<VoiceSettingsWire>(voiceSettingsQueryKey(tenant))
+        ?.custom_vocabulary,
+    ).toEqual(["Base"]);
+
+    // 2. Simulate an ordinary queryFn GET whose transport resolves ["Base", "Alpha"]
+    //    but whose result is cancelled/discarded before being written into cache.
+    const opts = voiceSettingsQueryOptions(runtime.client, tenant);
+    const controller = new AbortController();
+    const discarded = await opts.queryFn!({
+      client: queryClient,
+      meta: undefined,
+      queryKey: opts.queryKey,
+      signal: controller.signal,
+    });
+    expect(discarded.custom_vocabulary).toEqual(["Base", "Alpha"]);
+    // Cache is STILL ["Base"] because publication was cancelled.
+    expect(
+      queryClient.getQueryData<VoiceSettingsWire>(voiceSettingsQueryKey(tenant))
+        ?.custom_vocabulary,
+    ).toEqual(["Base"]);
+
+    // 3. Immediately add "Beta": FIFO MUST still reconcile ["Base", "Alpha"] from server!
+    fireEvent.change(input, { target: { value: "Beta" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies).toEqual([
+      { custom_vocabulary: ["Base", "Alpha"] },
+      { custom_vocabulary: ["Base", "Alpha", "Beta"] },
+    ]);
+  });
+
+  it("uses exact-match-only chip removal so repeated removal after remount never deletes a colliding sibling", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-exact-remove";
+    const dottedI = "\u0130";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: [dottedI, "i"],
+      speech_provider: "cloud",
+    });
+    const patchBodies: unknown[] = [];
+    let resolveFirstRemove!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (patchBodies.length === 1) {
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveFirstRemove = () => resolve(next);
+          });
+        }
+        return next;
+      });
+
+    const first = renderVoiceSettingsPage(runtime, tenant);
+    const removeDotted1 = await screen.findByRole("button", {
+      name: `Remove ${dottedI}`,
+    });
+    fireEvent.click(removeDotted1);
+    await waitFor(() => expect(resolveFirstRemove).toBeDefined());
+
+    // Remount before removal finishes (stale UI still shows dottedI), click Remove dottedI again.
+    first.unmount();
+    renderVoiceSettingsPage(runtime, tenant, first.queryClient);
+    const removeDotted2 = await screen.findByRole("button", {
+      name: `Remove ${dottedI}`,
+    });
+    fireEvent.click(removeDotted2);
+
+    resolveFirstRemove();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: `Remove ${dottedI}` }),
+      ).toBeNull(),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Only 1 PATCH sent; second removal was an exact-match no-op, preserving "i"!
+    expect(patchBodies).toEqual([{ custom_vocabulary: ["i"] }]);
+    expect(serverSettings.custom_vocabulary).toEqual(["i"]);
+    expect(screen.getByRole("button", { name: "Remove i" })).toBeVisible();
+  });
+
+  it("aborts Clear All and surfaces a review notice if FIFO reconciliation finds extra terms", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-clear-stale-snapshot";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    const patchBodies: unknown[] = [];
+    let holdNextGet = false;
+    let resolveHeldGet: (() => void) | undefined;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (holdNextGet) {
+          holdNextGet = false;
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveHeldGet = () => resolve(serverSettings);
+          });
+        }
+        return serverSettings;
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (patchBodies.length === 1) {
+          holdNextGet = true;
+          return teamHubErrorResponse(504, "GATEWAY_TIMEOUT", "Lost response");
+        }
+        return next;
+      });
+
+    renderVoiceSettingsPage(runtime, tenant);
+    const input = await screen.findByLabelText("Add personal vocabulary");
+    expect(screen.getByText("1 / 200 words")).toBeVisible();
+
+    // 1. Ambiguous add commits "Alpha" on server while UI stays at 1 term ("Base").
+    fireEvent.change(input, { target: { value: "Alpha" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(
+      await screen.findByText("Could not save personal vocabulary. Try again."),
+    ).toBeVisible();
+    expect(screen.getByText("1 / 200 words")).toBeVisible();
+
+    // 2. User opens Clear All (confirming 1 word) and clicks confirm.
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Clear all personal vocabulary?",
+    });
+    expect(within(dialog).getByText(/all 1 saved words/)).toBeVisible();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Clear all" }));
+
+    // 3. FIFO reconciles ["Base", "Alpha"] (2 words) != confirmed ["Base"] -> aborts []!
+    expect(
+      await screen.findByText(
+        "Your vocabulary list changed (2 words now). Review the updated list before clearing.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("2 / 200 words")).toBeVisible();
+    expect(screen.getByText("Alpha")).toBeVisible();
+    expect(patchBodies).toEqual([{ custom_vocabulary: ["Base", "Alpha"] }]);
+    expect(serverSettings.custom_vocabulary).toEqual(["Base", "Alpha"]);
+    resolveHeldGet?.();
+  });
+
+  it("evicts idle coordinator entries after 500 read-only and 500 write tenants while keeping lagging clients safe", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const stateByTenant = new Map<string, VoiceSettingsWire>();
+    runtime.server
+      .on("GET", VOICE_SETTINGS_PATH, ({ params }) => {
+        return (
+          stateByTenant.get(params.tenantId!) ??
+          makeVoiceSettings({ custom_vocabulary: ["Base"] })
+        );
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body, params }) => {
+        const current =
+          stateByTenant.get(params.tenantId!) ??
+          makeVoiceSettings({ custom_vocabulary: ["Base"] });
+        const next = {
+          ...current,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        stateByTenant.set(params.tenantId!, next);
+        return next;
+      });
+
+    const clientA = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const clientB = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // 500 read-only tenants.
+    for (let i = 0; i < 500; i += 1) {
+      await clientA.fetchQuery(
+        voiceSettingsQueryOptions(runtime.client, `ro-${i}`),
+      );
+    }
+
+    // 500 write tenants.
+    const sampleTenant = "wr-499";
+    clientB.setQueryData(
+      voiceSettingsQueryKey(sampleTenant),
+      makeVoiceSettings({ custom_vocabulary: ["Base"] }),
+    );
+    for (let i = 0; i < 500; i += 1) {
+      const tid = `wr-${i}`;
+      await enqueueVoiceSettingsMutation(
+        clientA,
+        tid,
+        async ({ publishSettings }) => {
+          const updated = makeVoiceSettings({
+            custom_vocabulary: ["Base", `Term-${i}`],
+          });
+          stateByTenant.set(tid, updated);
+          await publishSettings(updated);
+        },
+      );
+    }
+
+    // Wait one microtask turn for tail.finally eviction hooks to flush.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+
+    // Lagging Client B (which never caught up to wr-499) must STILL reconcile after eviction!
+    let reconciledVocab: readonly string[] | undefined;
+    await enqueueVoiceSettingsMutation(
+      clientB,
+      sampleTenant,
+      async ({ ensureFreshSettings }) => {
+        const fresh = await ensureFreshSettings(
+          runtime.client,
+          makeVoiceSettings({ custom_vocabulary: ["Base"] }),
+        );
+        reconciledVocab = fresh.custom_vocabulary;
+      },
+    );
+    expect(reconciledVocab).toEqual(["Base", "Term-499"]);
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+  });
+
+  it("surfaces 8-language quota error instead of silently succeeding when a queued spoken-language toggle exceeds limit", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-spoken-quota";
+    const seven = ["zh", "en", "ja", "ko", "yue", "es", "fr"];
+    let serverSettings = makeVoiceSettings({
+      spoken_languages: seven,
+      speech_provider: "cloud",
+    });
+    const patchBodies: unknown[] = [];
+    let resolveEighthPatch!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (patchBodies.length === 1) {
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveEighthPatch = () => resolve(next);
+          });
+        }
+        return next;
+      });
+
+    const first = renderVoiceSettingsPage(runtime, tenant);
+    const germanBtn = await screen.findByRole("button", { name: "German" });
+    fireEvent.click(germanBtn);
+    await waitFor(() => expect(resolveEighthPatch).toBeDefined());
+
+    // Remount while 8th language (de) is still in flight; stale UI still shows 7 languages.
+    first.unmount();
+    renderVoiceSettingsPage(runtime, tenant, first.queryClient);
+    const portugueseBtn = await screen.findByRole("button", {
+      name: "Portuguese",
+    });
+    expect(portugueseBtn).toBeEnabled();
+    fireEvent.click(portugueseBtn);
+
+    // Resolve first 8th-language PATCH -> second queued toggle hits 8-language quota and shows error!
+    resolveEighthPatch();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Maximum 8 languages selected. Deselect one to pick another.",
+    );
+    expect(patchBodies).toEqual([{ spoken_languages: [...seven, "de"] }]);
+    expect(serverSettings.spoken_languages).toEqual([...seven, "de"]);
   });
 
   it("contains zero banned jargon or register violations in both English and zh-CN catalogs", () => {

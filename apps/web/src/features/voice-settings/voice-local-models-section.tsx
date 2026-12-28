@@ -65,13 +65,14 @@ import {
   activateLocalSpeechModel,
   actOnLocalComputerSpeech,
   DEFAULT_VOICE_SETTINGS,
+  enqueueVoiceSettingsMutation,
   localSpeechActionMutationKey,
   localSpeechQueryKey,
   localSpeechQueryOptions,
+  putVoiceSettings,
   refreshLocalComputerSpeech,
   refreshVoiceMediaPolicy,
   visibleLocalSpeechModels,
-  updateVoiceSettings,
   voiceSettingsQueryKey,
   voiceSettingsQueryOptions,
 } from "./voice-settings-queries";
@@ -310,30 +311,31 @@ export function VoiceLocalModelsSection({
         });
       }
       if (clearSelectedModelOnSuccess) {
-        const latestSettings =
-          queryClient.getQueryData<TeamHubVoiceSettings>(
-            voiceSettingsQueryKey(tenantId),
-          ) ?? settings;
-        const matchesConfiguredComputer =
-          !latestSettings.local_computer_id ||
-          latestSettings.local_computer_id === targetComputerId;
-        const stillTargetsRemovedModel =
-          matchesConfiguredComputer &&
-          (!latestSettings.local_model_id ||
-            latestSettings.local_model_id === request.model_id);
-        if (stillTargetsRemovedModel) {
-          // The Human's Cloud or Local choice stays; only the removed model
-          // stops being the saved one.
-          void updateVoiceSettings(client, tenantId, { local_model_id: "" })
-            .then((updated) => {
-              queryClient.setQueryData(
-                voiceSettingsQueryKey(tenantId),
-                updated,
-              );
-              return refreshVoiceMediaPolicy(client, tenantId);
-            })
-            .catch(() => undefined);
-        }
+        const removedModelId = request.model_id;
+        void enqueueVoiceSettingsMutation(
+          queryClient,
+          tenantId,
+          async ({ ensureFreshSettings, publishSettings }) => {
+            const latestSettings = await ensureFreshSettings(client, settings);
+            const matchesConfiguredComputer =
+              !latestSettings.local_computer_id ||
+              latestSettings.local_computer_id === targetComputerId;
+            const stillTargetsRemovedModel =
+              matchesConfiguredComputer &&
+              (!latestSettings.local_model_id ||
+                latestSettings.local_model_id === removedModelId);
+            if (!stillTargetsRemovedModel) {
+              return;
+            }
+            // The Human's Cloud or Local choice stays; only the removed model
+            // stops being the saved one.
+            const updated = await putVoiceSettings(client, tenantId, {
+              local_model_id: "",
+            });
+            await publishSettings(updated);
+            await refreshVoiceMediaPolicy(client, tenantId);
+          },
+        ).catch(() => undefined);
       }
     },
     onSettled: (

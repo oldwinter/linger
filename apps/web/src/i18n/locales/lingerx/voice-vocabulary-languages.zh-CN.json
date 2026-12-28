@@ -16,6 +16,7 @@
     "vocabClearConfirmTitle": "清空专属常用词？",
     "vocabClearConfirmDescription": "将清空你个人空间中已保存的 {count} 个常用词。之后随时可以重新添加或从 Wiki 导入。",
     "vocabClearConfirmAction": "确认清空",
+    "vocabClearChangedNotice": "你的专属常用词已更新（当前共 {count} 个），请确认最新列表后再清空。",
     "vocabErrorEmpty": "请先输入至少一个词汇。",
     "vocabErrorInvalidChars": "词汇不能包含不可见的控制或格式字符。",
     "vocabErrorTooLong": "单个词汇长度不能超过 {max} 个字符。",

@@ -23,6 +23,8 @@ export const voiceVocabularyLanguagesMessages = defineMessages(
     vocabClearConfirmDescription:
       "This removes all {count} saved words from your personal space. You can add or import them again anytime.",
     vocabClearConfirmAction: "Clear all",
+    vocabClearChangedNotice:
+      "Your vocabulary list changed ({count} words now). Review the updated list before clearing.",
     vocabErrorEmpty: "Enter at least one word before adding.",
     vocabErrorInvalidChars:
       "Words cannot include invisible formatting or control characters.",
