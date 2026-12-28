@@ -500,7 +500,8 @@ func userArtifactOwnerAction(action string) bool {
 		"studio_snapshot", "studio_timelapse",
 		"widgets_list", "widgets_create", "widgets_update", "widgets_delete",
 		"inbox_needs_you_list", "inbox_needs_you_snooze", "inbox_needs_you_unsnooze",
-		"briefing_context", "briefing_barge_in", "briefing_latest", "briefing_generate", "briefing_audio":
+		"briefing_context", "briefing_barge_in", "briefing_latest", "briefing_generate", "briefing_audio",
+		"gallery_list", "gallery_hide", "gallery_restore", "gallery_restore_all", "gallery_clear":
 		return true
 	}
 	return false

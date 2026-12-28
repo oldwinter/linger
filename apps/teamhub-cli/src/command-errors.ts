@@ -309,10 +309,56 @@ function safeWaitApprovalSuggestedCommand(
   return `teamhub wait approval ${candidate} --json`;
 }
 
+const GALLERY_OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
+const GALLERY_VALID_ORIGINS = new Set(["all", "generated", "uploaded"]);
+
+function buildVersionConflictDryRunSuggestion(
+  command: string | undefined,
+  input?: Record<string, unknown>,
+): string | undefined {
+  if (command === undefined || !DRY_RUN_SUPPORTED_COMMANDS.has(command)) {
+    return undefined;
+  }
+  if (command === "gallery hide" || command === "gallery restore") {
+    const versionId =
+      typeof input?.document_version_id === "string"
+        ? input.document_version_id
+        : undefined;
+    if (!versionId || !GALLERY_OPAQUE_ID_RE.test(versionId)) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub ${command} ${versionId} --dry-run --json`,
+    );
+  }
+  if (command === "gallery clear") {
+    if (input === undefined) {
+      return undefined;
+    }
+    const parts = ["teamhub", "gallery", "clear"];
+    if (typeof input.origin === "string") {
+      if (!GALLERY_VALID_ORIGINS.has(input.origin)) {
+        return undefined;
+      }
+      parts.push("--origin", input.origin);
+    }
+    if (typeof input.room_id === "string") {
+      if (!GALLERY_OPAQUE_ID_RE.test(input.room_id)) {
+        return undefined;
+      }
+      parts.push("--room-id", input.room_id);
+    }
+    parts.push("--dry-run", "--json");
+    return sanitizeSuggestedCommand(parts.join(" "));
+  }
+  return sanitizeSuggestedCommand(`teamhub ${command} --dry-run --json`);
+}
+
 export function classifyErrorRecovery(
   error: CliError,
   sanitizedNextCommand?: string,
   command?: string,
+  input?: Record<string, unknown>,
 ): ErrorRecoveryGuidance {
   const httpStatus =
     typeof error.details.http_status === "number"
@@ -452,10 +498,8 @@ export function classifyErrorRecovery(
           ? "teamhub tracking-items list --json"
           : code === "task_finish_conflict"
             ? "teamhub task check --json"
-            : code === "version_conflict" &&
-                command !== undefined &&
-                DRY_RUN_SUPPORTED_COMMANDS.has(command)
-              ? sanitizeSuggestedCommand(`teamhub ${command} --dry-run --json`)
+            : code === "version_conflict"
+              ? buildVersionConflictDryRunSuggestion(command, input)
               : undefined;
     const suggested = sanitizedNextCommand ?? staticCmd;
     return {
@@ -570,7 +614,12 @@ export function classifyErrorRecovery(
 
 export function formatCommandError(
   error: CliError,
-  context: { command?: string; target?: CommandTarget; usage?: string[] },
+  context: {
+    command?: string;
+    target?: CommandTarget;
+    input?: Record<string, unknown>;
+    usage?: string[];
+  },
 ): CommandError {
   const code: string = error.code;
   const hasIssues =
@@ -663,6 +712,7 @@ export function formatCommandError(
     error,
     typeof details.next_command === "string" ? details.next_command : undefined,
     context.command,
+    context.input,
   );
   return {
     code: error.code,

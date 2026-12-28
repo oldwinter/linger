@@ -11,152 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const canHideGalleryDocumentVersion = `-- name: CanHideGalleryDocumentVersion :one
-WITH principal AS MATERIALIZED (
-    SELECT actor.id, actor.tenant_id
-    FROM actors actor
-    WHERE actor.account_id = $1::text
-      AND actor.tenant_id = $2::text
-      AND actor.kind = 'human'
-),
-target_doc AS MATERIALIZED (
-    SELECT
-        d.id AS document_id,
-        d.tenant_id,
-        d.owner_actor_id,
-        d.owner_actor_kind
-    FROM document_versions v
-    JOIN documents d
-      ON d.id = v.document_id
-     AND d.tenant_id = v.tenant_id
-     AND d.status = 'active'
-    WHERE v.id = $3::text
-      AND v.tenant_id = $2::text
-)
-SELECT (
-    EXISTS (
-        SELECT 1
-        FROM target_doc td
-        JOIN principal p
-          ON p.tenant_id = td.tenant_id
-        WHERE td.owner_actor_id = p.id
-           OR (
-               td.owner_actor_kind = 'agent'
-               AND EXISTS (
-                   SELECT 1
-                   FROM agent_registrations reg
-                   WHERE reg.actor_id = td.owner_actor_id
-                     AND reg.tenant_id = td.tenant_id
-                     AND COALESCE(
-                         reg.user_artifact_owner_actor_id,
-                         reg.represented_human_actor_id,
-                         reg.created_by_actor_id
-                     ) = p.id
-               )
-           )
-           OR EXISTS (
-               SELECT 1
-               FROM document_direct_collaborators collab
-               WHERE collab.document_id = td.document_id
-                 AND collab.tenant_id = td.tenant_id
-                 AND collab.target_actor_id = p.id
-                 AND collab.status = 'active'
-           )
-           OR EXISTS (
-               SELECT 1
-               FROM document_context_bindings binding
-               JOIN rooms room
-                 ON room.id = binding.room_id
-                AND room.tenant_id = binding.tenant_id
-                AND room.deletion_started_at IS NULL
-               JOIN active_room_members member
-                 ON member.room_id = binding.room_id
-                AND member.tenant_id = binding.tenant_id
-                AND member.actor_id = p.id
-               WHERE binding.document_id = td.document_id
-                 AND binding.tenant_id = td.tenant_id
-                 AND binding.status = 'active'
-                 AND binding.binding_kind = 'room'
-           )
-           OR EXISTS (
-               SELECT 1
-               FROM document_context_bindings binding
-               JOIN work_items item
-                 ON item.id = binding.work_item_id
-                AND item.tenant_id = binding.tenant_id
-               WHERE binding.document_id = td.document_id
-                 AND binding.tenant_id = td.tenant_id
-                 AND binding.status = 'active'
-                 AND binding.binding_kind = 'task'
-                 AND (
-                     item.created_by_actor_id = p.id
-                     OR EXISTS (
-                         SELECT 1
-                         FROM work_item_assignments assignment
-                         WHERE assignment.work_item_id = item.id
-                           AND assignment.tenant_id = item.tenant_id
-                           AND assignment.actor_id = p.id
-                     )
-                     OR EXISTS (
-                         SELECT 1
-                         FROM work_item_description_references reference
-                         WHERE reference.work_item_id = item.id
-                           AND reference.tenant_id = item.tenant_id
-                           AND reference.actor_id = p.id
-                     )
-                     OR EXISTS (
-                         SELECT 1
-                         FROM work_item_comment_references reference
-                         WHERE reference.work_item_id = item.id
-                           AND reference.tenant_id = item.tenant_id
-                           AND reference.actor_id = p.id
-                     )
-                     OR EXISTS (
-                         SELECT 1
-                         FROM work_item_access_grants grant_row
-                         WHERE grant_row.work_item_id = item.id
-                           AND grant_row.tenant_id = item.tenant_id
-                           AND grant_row.actor_id = p.id
-                     )
-                 )
-           )
-           OR EXISTS (
-               SELECT 1
-               FROM document_context_bindings binding
-               JOIN personal_wikis wiki
-                 ON wiki.id = binding.wiki_id
-                AND wiki.tenant_id = binding.tenant_id
-                AND wiki.deleted_at IS NULL
-                AND wiki.owner_actor_id = p.id
-               WHERE binding.document_id = td.document_id
-                 AND binding.tenant_id = td.tenant_id
-                 AND binding.status = 'active'
-                 AND binding.binding_kind IN ('wiki_source', 'wiki_page')
-           )
-    )
-    OR EXISTS (
-        SELECT 1
-        FROM gallery_hidden_items hidden
-        WHERE hidden.account_id = $1::text
-          AND hidden.tenant_id = $2::text
-          AND hidden.document_version_id = $3::text
-    )
-)::boolean
-`
-
-type CanHideGalleryDocumentVersionParams struct {
-	AccountID         string `json:"account_id"`
-	TenantID          string `json:"tenant_id"`
-	DocumentVersionID string `json:"document_version_id"`
-}
-
-func (q *Queries) CanHideGalleryDocumentVersion(ctx context.Context, arg CanHideGalleryDocumentVersionParams) (bool, error) {
-	row := q.db.QueryRow(ctx, canHideGalleryDocumentVersion, arg.AccountID, arg.TenantID, arg.DocumentVersionID)
-	var column_1 bool
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
 const canRestoreGalleryDocumentVersion = `-- name: CanRestoreGalleryDocumentVersion :one
 WITH principal AS MATERIALIZED (
     SELECT actor.id, actor.tenant_id
@@ -1154,6 +1008,272 @@ func (q *Queries) CountLibraryGalleryImages(ctx context.Context, arg CountLibrar
 	return column_1, err
 }
 
+const getLibraryGalleryAccessibleRoomName = `-- name: GetLibraryGalleryAccessibleRoomName :one
+SELECT COALESCE(parent_room.name, r.name)::text AS room_name
+FROM rooms r
+LEFT JOIN rooms parent_room
+  ON parent_room.id = r.parent_room_id
+ AND parent_room.tenant_id = r.tenant_id
+JOIN active_room_members arm
+  ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+ AND arm.tenant_id = r.tenant_id
+ AND arm.actor_id = $1::text
+WHERE r.id = $2::text
+  AND r.tenant_id = $3::text
+  AND r.deletion_started_at IS NULL
+  AND r.deleted_at IS NULL
+  AND (
+      r.parent_room_id IS NULL
+      OR (
+          parent_room.id IS NOT NULL
+          AND parent_room.deletion_started_at IS NULL
+          AND parent_room.deleted_at IS NULL
+      )
+  )
+`
+
+type GetLibraryGalleryAccessibleRoomNameParams struct {
+	ActorID  string `json:"actor_id"`
+	RoomID   string `json:"room_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) GetLibraryGalleryAccessibleRoomName(ctx context.Context, arg GetLibraryGalleryAccessibleRoomNameParams) (string, error) {
+	row := q.db.QueryRow(ctx, getLibraryGalleryAccessibleRoomName, arg.ActorID, arg.RoomID, arg.TenantID)
+	var room_name string
+	err := row.Scan(&room_name)
+	return room_name, err
+}
+
+const getLibraryGalleryItemState = `-- name: GetLibraryGalleryItemState :one
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $3::text
+      AND actor.kind = 'human'
+),
+target_version AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        d.id AS document_id,
+        COALESCE(NULLIF(v.filename, ''), d.title)::text AS filename,
+        d.tenant_id,
+        d.owner_actor_id,
+        d.owner_actor_kind
+    FROM document_versions v
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    WHERE v.id = $4::text
+      AND v.tenant_id = $3::text
+      AND lower(split_part(v.media_type, ';', 1)) IN (
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/avif'
+      )
+      AND lower(v.filename) NOT LIKE '%.svg'
+),
+accessible_target AS MATERIALIZED (
+    SELECT
+        tv.document_version_id,
+        tv.document_id,
+        tv.filename,
+        tv.tenant_id
+    FROM target_version tv
+    JOIN principal p
+      ON p.tenant_id = tv.tenant_id
+    WHERE tv.owner_actor_id = p.id
+       OR (
+           tv.owner_actor_kind = 'agent'
+           AND EXISTS (
+               SELECT 1
+               FROM agent_registrations reg
+               WHERE reg.actor_id = tv.owner_actor_id
+                 AND reg.tenant_id = tv.tenant_id
+                 AND COALESCE(
+                     reg.user_artifact_owner_actor_id,
+                     reg.represented_human_actor_id,
+                     reg.created_by_actor_id
+                 ) = p.id
+           )
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM document_direct_collaborators collab
+           WHERE collab.document_id = tv.document_id
+             AND collab.tenant_id = tv.tenant_id
+             AND collab.target_actor_id = p.id
+             AND collab.status = 'active'
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM document_context_bindings binding
+           JOIN rooms room
+             ON room.id = binding.room_id
+            AND room.tenant_id = binding.tenant_id
+            AND room.deletion_started_at IS NULL
+           JOIN active_room_members member
+             ON member.room_id = binding.room_id
+            AND member.tenant_id = binding.tenant_id
+            AND member.actor_id = p.id
+           WHERE binding.document_id = tv.document_id
+             AND binding.tenant_id = tv.tenant_id
+             AND binding.status = 'active'
+             AND binding.binding_kind = 'room'
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM document_context_bindings binding
+           JOIN work_items item
+             ON item.id = binding.work_item_id
+            AND item.tenant_id = binding.tenant_id
+           WHERE binding.document_id = tv.document_id
+             AND binding.tenant_id = tv.tenant_id
+             AND binding.status = 'active'
+             AND binding.binding_kind = 'task'
+             AND (
+                 item.created_by_actor_id = p.id
+                 OR EXISTS (
+                     SELECT 1
+                     FROM work_item_assignments assignment
+                     WHERE assignment.work_item_id = item.id
+                       AND assignment.tenant_id = item.tenant_id
+                       AND assignment.actor_id = p.id
+                 )
+                 OR EXISTS (
+                     SELECT 1
+                     FROM work_item_description_references reference
+                     WHERE reference.work_item_id = item.id
+                       AND reference.tenant_id = item.tenant_id
+                       AND reference.actor_id = p.id
+                 )
+                 OR EXISTS (
+                     SELECT 1
+                     FROM work_item_comment_references reference
+                     WHERE reference.work_item_id = item.id
+                       AND reference.tenant_id = item.tenant_id
+                       AND reference.actor_id = p.id
+                 )
+                 OR EXISTS (
+                     SELECT 1
+                     FROM work_item_access_grants grant_row
+                     WHERE grant_row.work_item_id = item.id
+                       AND grant_row.tenant_id = item.tenant_id
+                       AND grant_row.actor_id = p.id
+                 )
+             )
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM document_context_bindings binding
+           JOIN personal_wikis wiki
+             ON wiki.id = binding.wiki_id
+            AND wiki.tenant_id = binding.tenant_id
+            AND wiki.deleted_at IS NULL
+            AND wiki.owner_actor_id = p.id
+           WHERE binding.document_id = tv.document_id
+             AND binding.tenant_id = tv.tenant_id
+             AND binding.status = 'active'
+             AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+       )
+)
+SELECT
+    at.document_version_id,
+    at.document_id,
+    at.filename,
+    EXISTS (
+        SELECT 1
+        FROM gallery_hidden_items hidden
+        WHERE hidden.account_id = $1::text
+          AND hidden.tenant_id = at.tenant_id
+          AND hidden.document_version_id = at.document_version_id
+    )::boolean AS is_hidden
+FROM accessible_target at
+WHERE EXISTS (
+    SELECT 1
+    FROM messages m
+    JOIN rooms r
+      ON r.id = m.room_id
+     AND r.tenant_id = m.tenant_id
+     AND r.deletion_started_at IS NULL
+     AND r.deleted_at IS NULL
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = r.parent_room_id
+     AND parent_room.tenant_id = r.tenant_id
+    JOIN active_room_members arm
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = m.tenant_id
+     AND arm.actor_id = $2::text
+    JOIN actors author
+      ON author.id = m.author_actor_id
+     AND author.tenant_id = m.tenant_id
+    WHERE m.tenant_id = at.tenant_id
+      AND m.message_kind = 'conversation'
+      AND m.attachments <> '[]'::jsonb
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(m.attachments) item(value)
+          WHERE item.value->>'document_id' = at.document_id
+            AND item.value->>'document_version_id' = at.document_version_id
+      )
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(m.segments) segment(value)
+          WHERE segment.value->>'document_id' = at.document_id
+            AND (
+                (segment.value->>'type' = 'file'
+                 AND segment.value->>'document_version_id' = at.document_version_id)
+                OR (segment.value->>'type' = 'document'
+                    AND segment.value->>'presentation' = 'card')
+            )
+      )
+)
+`
+
+type GetLibraryGalleryItemStateParams struct {
+	AccountID         string `json:"account_id"`
+	ActorID           string `json:"actor_id"`
+	TenantID          string `json:"tenant_id"`
+	DocumentVersionID string `json:"document_version_id"`
+}
+
+type GetLibraryGalleryItemStateRow struct {
+	DocumentVersionID string `json:"document_version_id"`
+	DocumentID        string `json:"document_id"`
+	Filename          string `json:"filename"`
+	IsHidden          bool   `json:"is_hidden"`
+}
+
+func (q *Queries) GetLibraryGalleryItemState(ctx context.Context, arg GetLibraryGalleryItemStateParams) (GetLibraryGalleryItemStateRow, error) {
+	row := q.db.QueryRow(ctx, getLibraryGalleryItemState,
+		arg.AccountID,
+		arg.ActorID,
+		arg.TenantID,
+		arg.DocumentVersionID,
+	)
+	var i GetLibraryGalleryItemStateRow
+	err := row.Scan(
+		&i.DocumentVersionID,
+		&i.DocumentID,
+		&i.Filename,
+		&i.IsHidden,
+	)
+	return i, err
+}
+
 const hideLibraryGalleryItem = `-- name: HideLibraryGalleryItem :exec
 INSERT INTO gallery_hidden_items (account_id, tenant_id, document_version_id)
 VALUES (
@@ -1173,6 +1293,312 @@ type HideLibraryGalleryItemParams struct {
 func (q *Queries) HideLibraryGalleryItem(ctx context.Context, arg HideLibraryGalleryItemParams) error {
 	_, err := q.db.Exec(ctx, hideLibraryGalleryItem, arg.AccountID, arg.TenantID, arg.DocumentVersionID)
 	return err
+}
+
+const hideLibraryGalleryItemsByID = `-- name: HideLibraryGalleryItemsByID :execrows
+INSERT INTO gallery_hidden_items (account_id, tenant_id, document_version_id)
+SELECT
+    $1::text,
+    $2::text,
+    version_id
+FROM unnest($3::text[]) AS version_id
+ON CONFLICT (account_id, tenant_id, document_version_id) DO NOTHING
+`
+
+type HideLibraryGalleryItemsByIDParams struct {
+	AccountID          string   `json:"account_id"`
+	TenantID           string   `json:"tenant_id"`
+	DocumentVersionIds []string `json:"document_version_ids"`
+}
+
+func (q *Queries) HideLibraryGalleryItemsByID(ctx context.Context, arg HideLibraryGalleryItemsByIDParams) (int64, error) {
+	result, err := q.db.Exec(ctx, hideLibraryGalleryItemsByID, arg.AccountID, arg.TenantID, arg.DocumentVersionIds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const listClearableLibraryGalleryVersionIDs = `-- name: ListClearableLibraryGalleryVersionIDs :many
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $2::text
+      AND actor.kind = 'human'
+),
+owned_agent_actors AS MATERIALIZED (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    JOIN principal p
+      ON reg.tenant_id = p.tenant_id
+    WHERE COALESCE(
+        reg.user_artifact_owner_actor_id,
+        reg.represented_human_actor_id,
+        reg.created_by_actor_id
+    ) = p.id
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT r.id AS room_id
+    FROM rooms r
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = r.parent_room_id
+     AND parent_room.tenant_id = r.tenant_id
+    JOIN active_room_members arm
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = r.tenant_id
+     AND arm.actor_id = $3::text
+    WHERE r.tenant_id = $2::text
+      AND r.deletion_started_at IS NULL
+      AND r.deleted_at IS NULL
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+      AND (
+          $4::text = ''
+          OR r.id = $4::text
+          OR r.parent_room_id = $4::text
+      )
+),
+hidden_versions AS MATERIALIZED (
+    SELECT hidden.document_version_id
+    FROM gallery_hidden_items hidden
+    WHERE hidden.account_id = $1::text
+      AND hidden.tenant_id = $2::text
+),
+message_attachments AS MATERIALIZED (
+    SELECT
+        m.tenant_id,
+        m.segments,
+        author.kind AS author_actor_kind,
+        item.value->>'document_id' AS document_id,
+        item.value->>'document_version_id' AS document_version_id
+    FROM messages m
+    JOIN accessible_rooms ar
+      ON ar.room_id = m.room_id
+    JOIN actors author
+      ON author.id = m.author_actor_id
+     AND author.tenant_id = m.tenant_id
+    CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
+    WHERE m.tenant_id = $2::text
+      AND m.message_kind = 'conversation'
+      AND m.attachments <> '[]'::jsonb
+),
+filtered_versions AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        v.document_id,
+        d.owner_actor_id AS document_owner_actor_id,
+        d.owner_actor_kind AS document_owner_actor_kind
+    FROM document_versions v
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    LEFT JOIN hidden_versions hv
+      ON hv.document_version_id = v.id
+    WHERE v.tenant_id = $2::text
+      AND hv.document_version_id IS NULL
+      AND lower(split_part(v.media_type, ';', 1)) IN (
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/avif'
+      )
+      AND lower(v.filename) NOT LIKE '%.svg'
+),
+candidate_rows AS MATERIALIZED (
+    SELECT DISTINCT
+        fv.document_version_id,
+        fv.document_id,
+        (
+            fv.document_owner_actor_id = p.id
+            OR (
+                fv.document_owner_actor_kind = 'agent'
+                AND EXISTS (
+                    SELECT 1
+                    FROM owned_agent_actors oa
+                    WHERE oa.actor_id = fv.document_owner_actor_id
+                )
+            )
+        ) AS is_directly_accessible
+    FROM message_attachments ma
+    JOIN principal p ON true
+    JOIN filtered_versions fv
+      ON fv.document_version_id = ma.document_version_id
+     AND fv.document_id = ma.document_id
+    WHERE EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(ma.segments) segment(value)
+          WHERE segment.value->>'document_id' = fv.document_id
+            AND (
+                (segment.value->>'type' = 'file'
+                 AND segment.value->>'document_version_id' = fv.document_version_id)
+                OR (segment.value->>'type' = 'document'
+                    AND segment.value->>'presentation' = 'card')
+            )
+      )
+      AND (
+          $5::text = 'all'
+          OR (
+              $5::text = 'generated'
+              AND (fv.document_owner_actor_kind = 'agent' OR ma.author_actor_kind = 'agent')
+          )
+          OR (
+              $5::text = 'uploaded'
+              AND fv.document_owner_actor_kind <> 'agent'
+              AND ma.author_actor_kind <> 'agent'
+          )
+      )
+),
+unchecked_docs AS MATERIALIZED (
+    SELECT DISTINCT cr.document_id
+    FROM candidate_rows cr
+    WHERE NOT cr.is_directly_accessible
+),
+principal_member_rooms AS MATERIALIZED (
+    SELECT room.id AS room_id
+    FROM active_room_members member
+    JOIN principal p
+      ON member.tenant_id = p.tenant_id
+     AND member.actor_id = p.id
+    JOIN rooms room
+      ON room.id = member.room_id
+     AND room.tenant_id = member.tenant_id
+     AND room.deletion_started_at IS NULL
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+),
+principal_direct_collaborators AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM document_direct_collaborators collab
+    JOIN principal p
+      ON collab.tenant_id = p.tenant_id
+     AND collab.target_actor_id = p.id
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+      AND collab.status = 'active'
+),
+granted_unchecked_docs AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM unchecked_docs ud
+    JOIN principal_direct_collaborators collab
+      ON collab.document_id = ud.document_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'room'
+    JOIN principal_member_rooms pmr
+      ON pmr.room_id = binding.room_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'task'
+    JOIN work_items item
+      ON item.id = binding.work_item_id
+     AND item.tenant_id = binding.tenant_id
+    WHERE item.created_by_actor_id = p.id
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_assignments assignment
+           WHERE assignment.work_item_id = item.id
+             AND assignment.tenant_id = item.tenant_id
+             AND assignment.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_description_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_comment_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_access_grants grant_row
+           WHERE grant_row.work_item_id = item.id
+             AND grant_row.tenant_id = item.tenant_id
+             AND grant_row.actor_id = p.id
+       )
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN personal_wikis wiki
+      ON wiki.tenant_id = p.tenant_id
+     AND wiki.owner_actor_id = p.id
+     AND wiki.deleted_at IS NULL
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.wiki_id = wiki.id
+     AND binding.status = 'active'
+     AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+)
+SELECT cr.document_version_id
+FROM candidate_rows cr
+WHERE cr.is_directly_accessible
+   OR EXISTS (
+       SELECT 1
+       FROM granted_unchecked_docs gud
+       WHERE gud.document_id = cr.document_id
+   )
+ORDER BY cr.document_version_id ASC
+`
+
+type ListClearableLibraryGalleryVersionIDsParams struct {
+	AccountID    string `json:"account_id"`
+	TenantID     string `json:"tenant_id"`
+	ActorID      string `json:"actor_id"`
+	RoomIDFilter string `json:"room_id_filter"`
+	OriginFilter string `json:"origin_filter"`
+}
+
+func (q *Queries) ListClearableLibraryGalleryVersionIDs(ctx context.Context, arg ListClearableLibraryGalleryVersionIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listClearableLibraryGalleryVersionIDs,
+		arg.AccountID,
+		arg.TenantID,
+		arg.ActorID,
+		arg.RoomIDFilter,
+		arg.OriginFilter,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var document_version_id string
+		if err := rows.Scan(&document_version_id); err != nil {
+			return nil, err
+		}
+		items = append(items, document_version_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listLibraryGalleryImages = `-- name: ListLibraryGalleryImages :many
@@ -1954,6 +2380,251 @@ func (q *Queries) ListLibraryGalleryRooms(ctx context.Context, arg ListLibraryGa
 	return items, nil
 }
 
+const listRestorableLibraryGalleryVersionIDs = `-- name: ListRestorableLibraryGalleryVersionIDs :many
+WITH principal AS MATERIALIZED (
+    SELECT actor.id, actor.tenant_id
+    FROM actors actor
+    WHERE actor.account_id = $1::text
+      AND actor.tenant_id = $2::text
+      AND actor.kind = 'human'
+),
+owned_agent_actors AS MATERIALIZED (
+    SELECT reg.actor_id
+    FROM agent_registrations reg
+    JOIN principal p
+      ON reg.tenant_id = p.tenant_id
+    WHERE COALESCE(
+        reg.user_artifact_owner_actor_id,
+        reg.represented_human_actor_id,
+        reg.created_by_actor_id
+    ) = p.id
+),
+hidden_candidates AS MATERIALIZED (
+    SELECT
+        v.id AS document_version_id,
+        d.id AS document_id,
+        (
+            d.owner_actor_id = p.id
+            OR (
+                d.owner_actor_kind = 'agent'
+                AND EXISTS (
+                    SELECT 1
+                    FROM owned_agent_actors oa
+                    WHERE oa.actor_id = d.owner_actor_id
+                )
+            )
+        ) AS is_directly_accessible
+    FROM gallery_hidden_items hidden
+    JOIN principal p
+      ON p.tenant_id = hidden.tenant_id
+    JOIN document_versions v
+      ON v.id = hidden.document_version_id
+     AND v.tenant_id = hidden.tenant_id
+    JOIN documents d
+      ON d.id = v.document_id
+     AND d.tenant_id = v.tenant_id
+     AND d.status = 'active'
+     AND d.purged_at IS NULL
+    WHERE hidden.account_id = $1::text
+      AND hidden.tenant_id = $2::text
+      AND lower(split_part(v.media_type, ';', 1)) IN (
+          'image/png',
+          'image/jpeg',
+          'image/webp',
+          'image/gif',
+          'image/avif'
+      )
+      AND lower(v.filename) NOT LIKE '%.svg'
+),
+accessible_rooms AS MATERIALIZED (
+    SELECT r.id AS room_id
+    FROM rooms r
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = r.parent_room_id
+     AND parent_room.tenant_id = r.tenant_id
+    JOIN active_room_members arm
+      ON arm.room_id = COALESCE(r.parent_room_id, r.id)
+     AND arm.tenant_id = r.tenant_id
+     AND arm.actor_id = $3::text
+    WHERE EXISTS (SELECT 1 FROM hidden_candidates)
+      AND r.tenant_id = $2::text
+      AND r.deletion_started_at IS NULL
+      AND r.deleted_at IS NULL
+      AND (
+          r.parent_room_id IS NULL
+          OR (
+              parent_room.id IS NOT NULL
+              AND parent_room.deletion_started_at IS NULL
+              AND parent_room.deleted_at IS NULL
+          )
+      )
+),
+matched_hidden AS MATERIALIZED (
+    SELECT DISTINCT
+        hc.document_version_id,
+        hc.document_id,
+        hc.is_directly_accessible
+    FROM messages m
+    JOIN accessible_rooms ar
+      ON ar.room_id = m.room_id
+    JOIN actors author
+      ON author.id = m.author_actor_id
+     AND author.tenant_id = m.tenant_id
+    CROSS JOIN LATERAL jsonb_array_elements(m.attachments) item(value)
+    JOIN hidden_candidates hc
+      ON hc.document_id = item.value->>'document_id'
+     AND hc.document_version_id = item.value->>'document_version_id'
+    WHERE EXISTS (SELECT 1 FROM hidden_candidates)
+      AND m.tenant_id = $2::text
+      AND m.message_kind = 'conversation'
+      AND m.attachments <> '[]'::jsonb
+      AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(m.segments) segment(value)
+          WHERE segment.value->>'document_id' = hc.document_id
+            AND (
+                (segment.value->>'type' = 'file'
+                 AND segment.value->>'document_version_id' = hc.document_version_id)
+                OR (segment.value->>'type' = 'document'
+                    AND segment.value->>'presentation' = 'card')
+            )
+      )
+),
+unchecked_docs AS MATERIALIZED (
+    SELECT DISTINCT mh.document_id
+    FROM matched_hidden mh
+    WHERE NOT mh.is_directly_accessible
+),
+principal_member_rooms AS MATERIALIZED (
+    SELECT room.id AS room_id
+    FROM active_room_members member
+    JOIN principal p
+      ON member.tenant_id = p.tenant_id
+     AND member.actor_id = p.id
+    JOIN rooms room
+      ON room.id = member.room_id
+     AND room.tenant_id = member.tenant_id
+     AND room.deletion_started_at IS NULL
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+),
+principal_direct_collaborators AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM document_direct_collaborators collab
+    JOIN principal p
+      ON collab.tenant_id = p.tenant_id
+     AND collab.target_actor_id = p.id
+    WHERE EXISTS (SELECT 1 FROM unchecked_docs)
+      AND collab.status = 'active'
+),
+granted_unchecked_docs AS MATERIALIZED (
+    SELECT collab.document_id
+    FROM unchecked_docs ud
+    JOIN principal_direct_collaborators collab
+      ON collab.document_id = ud.document_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'room'
+    JOIN principal_member_rooms pmr
+      ON pmr.room_id = binding.room_id
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.status = 'active'
+     AND binding.binding_kind = 'task'
+    JOIN work_items item
+      ON item.id = binding.work_item_id
+     AND item.tenant_id = binding.tenant_id
+    WHERE item.created_by_actor_id = p.id
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_assignments assignment
+           WHERE assignment.work_item_id = item.id
+             AND assignment.tenant_id = item.tenant_id
+             AND assignment.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_description_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_comment_references reference
+           WHERE reference.work_item_id = item.id
+             AND reference.tenant_id = item.tenant_id
+             AND reference.actor_id = p.id
+       )
+       OR EXISTS (
+           SELECT 1
+           FROM work_item_access_grants grant_row
+           WHERE grant_row.work_item_id = item.id
+             AND grant_row.tenant_id = item.tenant_id
+             AND grant_row.actor_id = p.id
+       )
+    UNION
+    SELECT binding.document_id
+    FROM unchecked_docs ud
+    JOIN principal p ON true
+    JOIN personal_wikis wiki
+      ON wiki.tenant_id = p.tenant_id
+     AND wiki.owner_actor_id = p.id
+     AND wiki.deleted_at IS NULL
+    JOIN document_context_bindings binding
+      ON binding.document_id = ud.document_id
+     AND binding.tenant_id = p.tenant_id
+     AND binding.wiki_id = wiki.id
+     AND binding.status = 'active'
+     AND binding.binding_kind IN ('wiki_source', 'wiki_page')
+)
+SELECT mh.document_version_id
+FROM matched_hidden mh
+WHERE mh.is_directly_accessible
+   OR EXISTS (
+       SELECT 1
+       FROM granted_unchecked_docs gud
+       WHERE gud.document_id = mh.document_id
+   )
+ORDER BY mh.document_version_id ASC
+`
+
+type ListRestorableLibraryGalleryVersionIDsParams struct {
+	AccountID string `json:"account_id"`
+	TenantID  string `json:"tenant_id"`
+	ActorID   string `json:"actor_id"`
+}
+
+func (q *Queries) ListRestorableLibraryGalleryVersionIDs(ctx context.Context, arg ListRestorableLibraryGalleryVersionIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRestorableLibraryGalleryVersionIDs, arg.AccountID, arg.TenantID, arg.ActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var document_version_id string
+		if err := rows.Scan(&document_version_id); err != nil {
+			return nil, err
+		}
+		items = append(items, document_version_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const resolveGalleryHumanActor = `-- name: ResolveGalleryHumanActor :one
 
 SELECT actor.id
@@ -2225,6 +2896,27 @@ type RestoreLibraryGalleryItemParams struct {
 
 func (q *Queries) RestoreLibraryGalleryItem(ctx context.Context, arg RestoreLibraryGalleryItemParams) (int64, error) {
 	result, err := q.db.Exec(ctx, restoreLibraryGalleryItem, arg.AccountID, arg.TenantID, arg.DocumentVersionID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const restoreLibraryGalleryItemsByID = `-- name: RestoreLibraryGalleryItemsByID :execrows
+DELETE FROM gallery_hidden_items
+WHERE account_id = $1::text
+  AND tenant_id = $2::text
+  AND document_version_id = ANY($3::text[])
+`
+
+type RestoreLibraryGalleryItemsByIDParams struct {
+	AccountID          string   `json:"account_id"`
+	TenantID           string   `json:"tenant_id"`
+	DocumentVersionIds []string `json:"document_version_ids"`
+}
+
+func (q *Queries) RestoreLibraryGalleryItemsByID(ctx context.Context, arg RestoreLibraryGalleryItemsByIDParams) (int64, error) {
+	result, err := q.db.Exec(ctx, restoreLibraryGalleryItemsByID, arg.AccountID, arg.TenantID, arg.DocumentVersionIds)
 	if err != nil {
 		return 0, err
 	}

@@ -136,6 +136,25 @@ func requestOriginFields(r *http.Request, peer, client string) []any {
 	return []any{"user_agent", ua, "peer_ip", peer, "client_ip", client, "traceparent", trace}
 }
 
+const maxRequestIDLength = 128
+
+// isValidRequestID enforces the OpenAPI AgentApiError.request_id contract
+// (^[A-Za-z0-9._:-]{1,128}$), rejecting path separators, whitespace, control
+// characters, and oversized caller-supplied correlation IDs.
+func isValidRequestID(value string) bool {
+	if len(value) == 0 || len(value) > maxRequestIDLength {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '.' && b != '_' && b != ':' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) requestContext() gin.HandlerFunc {
 	trusted := make([]netip.Prefix, 0, len(a.cfg.TrustedProxies))
 	for _, value := range a.cfg.TrustedProxies {
@@ -147,7 +166,7 @@ func (a *App) requestContext() gin.HandlerFunc {
 	}
 	return func(c *gin.Context) {
 		requestID := c.GetHeader("X-Request-ID")
-		if requestID == "" {
+		if !isValidRequestID(requestID) {
 			requestID = idgen.New("request")
 		}
 		c.Set("request_id", requestID)

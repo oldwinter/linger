@@ -2609,38 +2609,53 @@ operations:
   - method: GET
     path: /v0/tenants/{tenantId}/library/gallery
     operation_id: listLibraryGalleryImages
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Library masonry image gallery browse and filter surface.
+    domain: gallery
+    status: mapped
+    tier: A
+    mapped_cli:
+      - gallery
+      - list
+    server_action: gallery_list
   - method: POST
     path: /v0/tenants/{tenantId}/library/gallery/clear
     operation_id: clearLibraryGalleryImages
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Per-account Library gallery UI soft-hide batch action; source messages remain untouched.
+    domain: gallery
+    status: mapped
+    tier: C
+    mapped_cli:
+      - gallery
+      - clear
+    server_action: gallery_clear
   - method: POST
     path: /v0/tenants/{tenantId}/library/gallery/restore-all
     operation_id: restoreAllLibraryGalleryImages
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Per-account Library gallery UI batch restore action removing all soft-hide tombstones in one Tenant.
+    domain: gallery
+    status: mapped
+    tier: B
+    mapped_cli:
+      - gallery
+      - restore-all
+    server_action: gallery_restore_all
   - method: DELETE
     path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}
     operation_id: hideLibraryGalleryImage
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Per-account Library gallery UI soft-hide action; source message and document remain untouched.
+    domain: gallery
+    status: mapped
+    tier: B
+    mapped_cli:
+      - gallery
+      - hide
+    server_action: gallery_hide
   - method: POST
     path: /v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore
     operation_id: restoreLibraryGalleryImage
-    domain: docs
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Per-account Library gallery UI restore action removing one soft-hide tombstone.
+    domain: gallery
+    status: mapped
+    tier: B
+    mapped_cli:
+      - gallery
+      - restore
+    server_action: gallery_restore
   - method: POST
     path: /v0/tenants/{tenantId}/life-alchemy/flashback/action
     operation_id: recordLifeAlchemyFlashbackAction

@@ -62,6 +62,24 @@ func agentExecutionClaimFromDecodeError(err error) string {
 	return ""
 }
 
+func isAgentLibraryGalleryPath(path string) bool {
+	return path == "/api/agent/v1/library/gallery" || strings.HasPrefix(path, "/api/agent/v1/library/gallery/")
+}
+
+func (a *App) writeAgentTargetError(
+	c *gin.Context,
+	status int,
+	agentCode teamhubagentapi.AgentApiErrorCode,
+	legacyCode string,
+	message string,
+) {
+	if c.Request != nil && c.Request.URL != nil && isAgentLibraryGalleryPath(c.Request.URL.Path) {
+		a.writeAgentAPIError(c, status, agentCode, message)
+		return
+	}
+	a.writeError(c, status, legacyCode, message)
+}
+
 // writeAgentExecutionClaimError writes the standard execution-authority error
 // when err resulted from a caller supplying a forbidden execution claim field.
 func (a *App) writeAgentExecutionClaimError(c *gin.Context, err error) bool {
@@ -69,7 +87,7 @@ func (a *App) writeAgentExecutionClaimError(c *gin.Context, err error) bool {
 	if !errors.As(err, &claimErr) {
 		return false
 	}
-	a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", claimErr.Error())
+	a.writeAgentTargetError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "INVALID_REQUEST", claimErr.Error())
 	return true
 }
 
@@ -83,12 +101,15 @@ func (a *App) writeAgentExecutionClaimError(c *gin.Context, err error) bool {
 // their own route-specific body size bounds.
 func (a *App) agentAPITarget(c *gin.Context) {
 	isAgentAPI := strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/")
+	if isAgentLibraryGalleryPath(c.Request.URL.Path) {
+		c.Header("Cache-Control", "no-store")
+	}
 	var token string
 	if isAgentAPI {
 		var ok bool
 		token, ok = strictAgentBearer(c)
 		if !ok || (!strings.HasPrefix(token, "th_agent_") && !strings.HasPrefix(token, agentcredential.RunTokenPrefix)) {
-			a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "An Agent identity credential is required")
+			a.writeAgentTargetError(c, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeUnauthenticated, "UNAUTHENTICATED", "An Agent identity credential is required")
 			c.Abort()
 			return
 		}
@@ -99,7 +120,7 @@ func (a *App) agentAPITarget(c *gin.Context) {
 	tenants, agents := c.Request.Header.Values("X-TeamHub-Expected-Tenant-Id"), c.Request.Header.Values("X-TeamHub-Expected-Agent-Id")
 	if len(tenants) != 0 || len(agents) != 0 {
 		if len(tenants) != 1 || len(agents) != 1 || tenants[0] == "" || agents[0] == "" || len(tenants[0]) > 128 || len(agents[0]) > 128 || strings.ContainsAny(tenants[0]+agents[0], " ,\t\r\n") {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Expected Agent identity requires one tenant and Agent identifier")
+			a.writeAgentTargetError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "INVALID_REQUEST", "Expected Agent identity requires one tenant and Agent identifier")
 			c.Abort()
 			return
 		}
@@ -122,7 +143,7 @@ func (a *App) agentAPITarget(c *gin.Context) {
 		}
 		claims, err := agentcredential.ParseAndVerifyRunToken(token, signingKey, time.Now())
 		if err != nil {
-			a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent Run Token is invalid or expired")
+			a.writeAgentTargetError(c, http.StatusUnauthorized, teamhubagentapi.AgentApiErrorCodeUnauthenticated, "UNAUTHENTICATED", "Agent Run Token is invalid or expired")
 			c.Abort()
 			return
 		}
@@ -147,7 +168,7 @@ func (a *App) agentAPITarget(c *gin.Context) {
 	// domain authorization enforces Stage 1 Fail-Closed active-run verification.
 	if runIDs := c.Request.Header.Values("X-TeamHub-Run-Id"); isAgentAPI && len(runIDs) != 0 {
 		if len(runIDs) != 1 || !agentRunIDPattern.MatchString(runIDs[0]) {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Specify one Run identifier")
+			a.writeAgentTargetError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "INVALID_REQUEST", "Specify one Run identifier")
 			c.Abort()
 			return
 		}
@@ -157,7 +178,7 @@ func (a *App) agentAPITarget(c *gin.Context) {
 	kinds, ids := c.Request.Header.Values("X-TeamHub-Context-Kind"), c.Request.Header.Values("X-TeamHub-Context-Id")
 	if len(kinds) != 0 || len(ids) != 0 {
 		if len(kinds) != 1 || len(ids) != 1 || ids[0] == "" || len(ids[0]) > 256 || strings.ContainsAny(ids[0], " ,\t\r\n") {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Specify one business context kind and identifier")
+			a.writeAgentTargetError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "INVALID_REQUEST", "Specify one business context kind and identifier")
 			c.Abort()
 			return
 		}
@@ -165,7 +186,7 @@ func (a *App) agentAPITarget(c *gin.Context) {
 		case "room", "task", "document", "thread":
 			c.Request = c.Request.WithContext(agentauth.WithTarget(c.Request.Context(), kinds[0], ids[0]))
 		default:
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Unsupported business context kind")
+			a.writeAgentTargetError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "INVALID_REQUEST", "Unsupported business context kind")
 			c.Abort()
 			return
 		}

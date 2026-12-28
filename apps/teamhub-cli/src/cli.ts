@@ -182,6 +182,7 @@ export async function runCli(
   let json = args.includes("--json");
   let selected = findCommand(args);
   let target: CommandTarget | undefined;
+  let normalizedInput: Record<string, unknown> | undefined;
   // The Operation ID of a write handed to its executor: from then on a
   // failure this CLI cannot explain may follow a completed write.
   let dispatched: string | undefined;
@@ -382,6 +383,7 @@ export async function runCli(
       normalized: NormalizedCommandInput & { operationId?: string },
     ): Promise<number> => {
       const { input, scope } = normalized;
+      normalizedInput = input;
       target = normalized.target;
       const config: TeamHubConfig = {
         ...withScope(configured, scope as TeamHubConfig["scope"]),
@@ -509,6 +511,7 @@ export async function runCli(
     const formatted = formatCommandError(failure, {
       command: selected?.command.join(" "),
       target,
+      ...(normalizedInput ? { input: normalizedInput } : {}),
       // A malformed command line shows how the command is written.
       ...(failure.code === "usage" && selected
         ? {

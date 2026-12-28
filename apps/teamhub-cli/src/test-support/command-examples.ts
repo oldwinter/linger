@@ -794,6 +794,11 @@ export const commandExamples: Record<string, string[]> = {
   brief_today: ["--window-hours", "24", "--limit", "5"],
   room_catchup: ["--room-id", "room_one", "--since", "6h", "--limit", "10"],
   skills_preflight: ["--commands", "pulse goals,brief today", "--offline"],
+  gallery_list: ["--origin", "generated", "--limit", "10"],
+  gallery_hide: ["doc_ver_example_1"],
+  gallery_restore: ["doc_ver_example_1"],
+  gallery_restore_all: [],
+  gallery_clear: ["--origin", "generated", "--rationale", "Declutter drafts"],
   ...briefingCommandExamples,
 };
 
@@ -1752,6 +1757,74 @@ export async function optionalAgentDomainMockResponse(
       updated_at: "2026-12-14T10:00:00Z",
       date: "2026-12-14",
       content: "# CLI Parity Sync\nShipped Personal Wiki CLI parity.",
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery") {
+    return Response.json({
+      items: [
+        {
+          document_version_id: "doc_ver_example_1",
+          document_id: "doc_example_1",
+          message_id: "msg_example_1",
+          room_id: "room_one",
+          room_name: "Design Studio",
+          filename: "hero-banner.png",
+          media_type: "image/png",
+          size_bytes: 245760,
+          sha256:
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          image_width: 1024,
+          image_height: 768,
+          origin: "generated",
+          author: {
+            id: "actor_agent_1",
+            kind: "agent",
+            display_name: "Linger",
+          },
+          created_at: "2026-12-14T10:00:00Z",
+        },
+      ],
+      total_count: 1,
+      hidden_count: 0,
+      rooms: [
+        {
+          id: "room_one",
+          name: "Design Studio",
+          image_count: 1,
+        },
+      ],
+      has_more: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery/hide") {
+    const body = (await request.json()) as { document_version_id: string };
+    return Response.json({
+      document_version_id: body.document_version_id,
+      hidden: true,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery/restore") {
+    const body = (await request.json()) as { document_version_id: string };
+    return Response.json({
+      document_version_id: body.document_version_id,
+      restored: true,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery/restore-all") {
+    return Response.json({
+      restored_count: 2,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery/clear") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_gal_clear_1",
+      room_id: "room_one",
+      message_id: "msg_gal_clear_1",
+      expires_at: "2026-12-14T10:15:00Z",
+      action_code: "gallery.clear",
+      action_summary:
+        "Soft-hide 1 visible Library Gallery image (origin=generated); reversible via restore-all",
     });
   }
   const sawMock = await studioAlchemyWidgetsMockResponse(endpoint, request);

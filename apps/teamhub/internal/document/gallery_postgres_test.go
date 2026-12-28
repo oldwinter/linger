@@ -1735,6 +1735,22 @@ func TestLibraryGalleryPostgresExplainPlansNoQuadraticDocumentScan(t *testing.T)
 				})
 			}),
 		},
+		{
+			name: "ListClearableLibraryGalleryVersionIDs/bob",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.ListClearableLibraryGalleryVersionIDs(ctx, store.ListClearableLibraryGalleryVersionIDsParams{
+					AccountID: accountBob, TenantID: tenantID, ActorID: actorBob, OriginFilter: "all",
+				})
+			}),
+		},
+		{
+			name: "ListRestorableLibraryGalleryVersionIDs/alice",
+			query: capture(func(q *store.Queries) {
+				_, _ = q.ListRestorableLibraryGalleryVersionIDs(ctx, store.ListRestorableLibraryGalleryVersionIDsParams{
+					AccountID: accountAlice, TenantID: tenantID, ActorID: actorAlice,
+				})
+			}),
+		},
 	}
 
 	guardedRelations := map[string]bool{
@@ -1840,5 +1856,397 @@ func TestLibraryGalleryPostgresExplainPlansNoQuadraticDocumentScan(t *testing.T)
 				}
 			})
 		}
+	}
+}
+
+func TestLibraryGalleryAgentParityPostgres(t *testing.T) {
+	pool, _ := setupIsolatedGalleryPool(t)
+	env := seedGalleryFixture(t, pool)
+	ctx := t.Context()
+
+	baseTime := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	pngBytes := encodeTestPNG(t, 200, 150)
+
+	vOldA := env.putAndPostImage("msg_ag_old_a", env.roomPub, true, "old-a.png", "image/png", pngBytes, baseTime, 1)
+	vOldB := env.putAndPostImage("msg_ag_old_b", env.roomPub, true, "old-b.png", "image/png", pngBytes, baseTime.Add(1*time.Minute), 2)
+	vNewest := env.putAndPostImage("msg_ag_newest", env.roomPub, true, "newest.png", "image/png", pngBytes, baseTime.Add(5*time.Minute), 3)
+	vTrashed := env.putAndPostImage("msg_ag_trashed", env.roomPrivA, false, "trashed.png", "image/png", pngBytes, baseTime.Add(2*time.Minute), 4)
+	pdfDoc := env.putAndPostImage("msg_ag_pdf", env.roomPub, false, "spec.pdf", "application/pdf", []byte("%PDF-1.4\n"), baseTime.Add(3*time.Minute), 5)
+
+	// P2-2 & P2-3: Accessible PDF conversation attachment fails closed with ErrNotFound
+	// across InspectGalleryItem, HideAgentGalleryItem, HideGalleryItem, and RestoreAgentGalleryItem
+	// without inserting any tombstone into gallery_hidden_items.
+	if _, err := env.svc.InspectGalleryItem(ctx, env.accountA, env.tenantID, pdfDoc.DocumentVersionID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("InspectGalleryItem(pdf) err=%v want ErrNotFound", err)
+	}
+	if _, err := env.svc.HideAgentGalleryItem(ctx, HideAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: pdfDoc.DocumentVersionID, OperationID: "op_pdf_hide",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("HideAgentGalleryItem(pdf) err=%v want ErrNotFound", err)
+	}
+	if err := env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: pdfDoc.DocumentVersionID,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("HideGalleryItem(pdf) err=%v want ErrNotFound", err)
+	}
+	if _, err := env.svc.RestoreAgentGalleryItem(ctx, RestoreAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: pdfDoc.DocumentVersionID, OperationID: "op_pdf_restore",
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RestoreAgentGalleryItem(pdf) err=%v want ErrNotFound", err)
+	}
+	var pdfTombstone bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM gallery_hidden_items WHERE document_version_id = $1)`, pdfDoc.DocumentVersionID).Scan(&pdfTombstone); err != nil || pdfTombstone {
+		t.Fatalf("PDF must never receive hidden tombstone: exists=%v err=%v", pdfTombstone, err)
+	}
+
+	// P1-1: Full-set state version detects older-item swap even when count and newest item stay identical.
+	if _, err := env.svc.HideAgentGalleryItem(ctx, HideAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldB.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("hide vOldB: %v", err)
+	}
+	clearPlanBefore, err := env.svc.PlanClearGallery(ctx, ClearGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated,
+	})
+	if err != nil || clearPlanBefore.VisibleCount != 2 {
+		t.Fatalf("PlanClearGallery before swap=%+v err=%v", clearPlanBefore, err)
+	}
+	raPlanBefore, err := env.svc.PlanRestoreAllGallery(ctx, env.accountA, env.tenantID)
+	if err != nil || raPlanBefore.HiddenCount != 1 {
+		t.Fatalf("PlanRestoreAllGallery before swap=%+v err=%v", raPlanBefore, err)
+	}
+	// Swap older visible (vOldA) with older hidden (vOldB).
+	if _, err := env.svc.HideAgentGalleryItem(ctx, HideAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldA.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("hide vOldA: %v", err)
+	}
+	if _, err := env.svc.RestoreAgentGalleryItem(ctx, RestoreAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldB.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("restore vOldB: %v", err)
+	}
+	clearPlanAfter, err := env.svc.PlanClearGallery(ctx, ClearGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated,
+	})
+	if err != nil || clearPlanAfter.VisibleCount != 2 {
+		t.Fatalf("PlanClearGallery after swap=%+v err=%v", clearPlanAfter, err)
+	}
+	if clearPlanAfter.StateVersion == clearPlanBefore.StateVersion {
+		t.Fatalf("clear state version failed to change after older-item swap: %s", clearPlanBefore.StateVersion)
+	}
+	raPlanAfter, err := env.svc.PlanRestoreAllGallery(ctx, env.accountA, env.tenantID)
+	if err != nil || raPlanAfter.HiddenCount != 1 {
+		t.Fatalf("PlanRestoreAllGallery after swap=%+v err=%v", raPlanAfter, err)
+	}
+	if raPlanAfter.StateVersion == raPlanBefore.StateVersion {
+		t.Fatalf("restore-all state version failed to change after older-item swap: %s", raPlanBefore.StateVersion)
+	}
+	// Applying stale pre-swap version MUST fail closed with ErrVersionConflict.
+	if _, err := env.svc.ClearAgentGallery(ctx, ClearAgentGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated, ExpectedStateVersion: clearPlanBefore.StateVersion,
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("stale ClearAgentGallery err=%v want ErrVersionConflict", err)
+	}
+	if _, err := env.svc.RestoreAllAgentGallery(ctx, RestoreAllAgentGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, ExpectedStateVersion: raPlanBefore.StateVersion,
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("stale RestoreAllAgentGallery err=%v want ErrVersionConflict", err)
+	}
+
+	// P1-2: Tier B no-op plan drift fails closed on concurrent state change;
+	// Tier C ClearAgentGallery hides strictly approved IDs and rejects newly arrived image.
+	noopState, err := env.svc.InspectGalleryItem(ctx, env.accountA, env.tenantID, vOldA.DocumentVersionID)
+	if err != nil || !noopState.Hidden {
+		t.Fatalf("InspectGalleryItem(vOldA)=%+v err=%v want hidden=true", noopState, err)
+	}
+	if _, err := env.svc.RestoreAgentGalleryItem(ctx, RestoreAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldA.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("restore vOldA concurrently: %v", err)
+	}
+	if _, err := env.svc.HideAgentGalleryItem(ctx, HideAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldA.DocumentVersionID, ExpectedStateVersion: noopState.StateVersion,
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("stale no-op hide err=%v want ErrVersionConflict", err)
+	}
+
+	approvedPlan, err := env.svc.PlanClearGallery(ctx, ClearGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated,
+	})
+	if err != nil || approvedPlan.VisibleCount != 3 {
+		t.Fatalf("approved clear plan=%+v err=%v want 3", approvedPlan, err)
+	}
+	// New image arrives before ClearAgentGallery executes -> MUST fail with ErrVersionConflict and hide 0 rows!
+	vArrived := env.putAndPostImage("msg_ag_arrived", env.roomPub, true, "arrived.png", "image/png", pngBytes, baseTime.Add(10*time.Minute), 6)
+	if _, err := env.svc.ClearAgentGallery(ctx, ClearAgentGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated, ExpectedStateVersion: approvedPlan.StateVersion,
+	}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("ClearAgentGallery after new arrival err=%v want ErrVersionConflict", err)
+	}
+	// Re-plan with all 4 visible generated images and execute ClearAgentGallery atomically.
+	freshPlan, err := env.svc.PlanClearGallery(ctx, ClearGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated,
+	})
+	if err != nil || freshPlan.VisibleCount != 4 {
+		t.Fatalf("fresh clear plan=%+v err=%v want 4", freshPlan, err)
+	}
+	cleared, err := env.svc.ClearAgentGallery(ctx, ClearAgentGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated, ExpectedStateVersion: freshPlan.StateVersion,
+	})
+	if err != nil || cleared.HiddenCount != 4 {
+		t.Fatalf("ClearAgentGallery=%+v err=%v want 4", cleared, err)
+	}
+
+	// P1-3: Transactional Tier B operation_id idempotency against real command_replays table.
+	r1, err := env.svc.RestoreAgentGalleryItem(ctx, RestoreAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldA.DocumentVersionID, OperationID: "op_pg_restore_1",
+	})
+	if err != nil || !r1.Restored {
+		t.Fatalf("first RestoreAgentGalleryItem=%+v err=%v want restored=true", r1, err)
+	}
+	// Retrying with identical operation_id MUST replay restored=true instead of flipping to false.
+	r2, err := env.svc.RestoreAgentGalleryItem(ctx, RestoreAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldA.DocumentVersionID, OperationID: "op_pg_restore_1",
+	})
+	if err != nil || !r2.Restored {
+		t.Fatalf("replayed RestoreAgentGalleryItem=%+v err=%v want restored=true", r2, err)
+	}
+	// Reusing op_pg_restore_1 with a different target OR different action MUST fail with ErrIdempotencyConflict.
+	if _, err := env.svc.RestoreAgentGalleryItem(ctx, RestoreAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldB.DocumentVersionID, OperationID: "op_pg_restore_1",
+	}); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("different target reuse err=%v want ErrIdempotencyConflict", err)
+	}
+	if _, err := env.svc.HideAgentGalleryItem(ctx, HideAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vOldA.DocumentVersionID, OperationID: "op_pg_restore_1",
+	}); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("cross-action reuse err=%v want ErrIdempotencyConflict", err)
+	}
+
+	// P2-4: Hide vTrashed, then trash its document. RestoreAllAgentGallery must restore ONLY
+	// the 3 remaining accessible hidden items (vOldB, vNewest, vArrived) and preserve vTrashed's tombstone!
+	if _, err := env.svc.HideAgentGalleryItem(ctx, HideAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vTrashed.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("hide vTrashed before trash: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE documents SET status = 'trashed' WHERE id = $1`, vTrashed.DocumentID); err != nil {
+		t.Fatalf("trash document: %v", err)
+	}
+
+	ra1, err := env.svc.RestoreAllAgentGallery(ctx, RestoreAllAgentGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, OperationID: "op_pg_ra_1",
+	})
+	if err != nil || ra1.RestoredCount != 3 {
+		t.Fatalf("RestoreAllAgentGallery=%+v err=%v want 3", ra1, err)
+	}
+	var trashedStillHidden bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM gallery_hidden_items WHERE account_id=$1 AND tenant_id=$2 AND document_version_id=$3)`,
+		env.accountA, env.tenantID, vTrashed.DocumentVersionID).Scan(&trashedStillHidden); err != nil || !trashedStillHidden {
+		t.Fatalf("trashed hidden marker was unexpectedly cleared by restore-all: exists=%v err=%v", trashedStillHidden, err)
+	}
+	// Hide vNewest again, then retry op_pg_ra_1: must replay RestoredCount=3 and leave vNewest hidden!
+	if _, err := env.svc.HideAgentGalleryItem(ctx, HideAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vNewest.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("re-hide vNewest: %v", err)
+	}
+	ra2, err := env.svc.RestoreAllAgentGallery(ctx, RestoreAllAgentGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, OperationID: "op_pg_ra_1",
+	})
+	if err != nil || ra2.RestoredCount != 3 {
+		t.Fatalf("replayed RestoreAllAgentGallery=%+v err=%v want 3", ra2, err)
+	}
+	newestState, err := env.svc.InspectGalleryItem(ctx, env.accountA, env.tenantID, vNewest.DocumentVersionID)
+	if err != nil || !newestState.Hidden {
+		t.Fatalf("replayed restore-all restored newly hidden item: state=%+v err=%v", newestState, err)
+	}
+	// Restore vNewest cleanly, then run restore-all with 0 accessible hidden items and confirm vTrashed tombstone survives!
+	if _, err := env.svc.RestoreAgentGalleryItem(ctx, RestoreAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: vNewest.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("restore vNewest: %v", err)
+	}
+	raEmpty, err := env.svc.RestoreAllAgentGallery(ctx, RestoreAllAgentGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, OperationID: "op_pg_ra_empty",
+	})
+	if err != nil || raEmpty.RestoredCount != 0 {
+		t.Fatalf("empty RestoreAllAgentGallery=%+v err=%v want 0", raEmpty, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM gallery_hidden_items WHERE account_id=$1 AND tenant_id=$2 AND document_version_id=$3)`,
+		env.accountA, env.tenantID, vTrashed.DocumentVersionID).Scan(&trashedStillHidden); err != nil || !trashedStillHidden {
+		t.Fatalf("empty restore-all cleared trashed hidden marker: exists=%v err=%v", trashedStillHidden, err)
+	}
+	_ = vArrived
+
+	// P2-5: 200-character CJK query pagination round-trip with cursor <= 1024 bytes.
+	cjkQuery := strings.Repeat("\u56fe", MaxGalleryQueryRunes)
+	cjk1 := env.putAndPostImage("msg_ag_cjk_1", env.roomPub, true, "cjk-1.png", "image/png", pngBytes, baseTime.Add(20*time.Minute), 20)
+	cjk2 := env.putAndPostImage("msg_ag_cjk_2", env.roomPub, true, "cjk-2.png", "image/png", pngBytes, baseTime.Add(21*time.Minute), 21)
+	if _, err := pool.Exec(ctx, `UPDATE documents SET title = $1 WHERE id IN ($2, $3)`, cjkQuery, cjk1.DocumentID, cjk2.DocumentID); err != nil {
+		t.Fatalf("update titles to 200-char CJK query: %v", err)
+	}
+
+	cjkPage1, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, Query: cjkQuery, Limit: 1,
+	})
+	if err != nil || !cjkPage1.HasMore || len(cjkPage1.Items) != 1 || cjkPage1.TotalCount != 2 {
+		t.Fatalf("200-char CJK page 1=%+v err=%v", cjkPage1, err)
+	}
+	if len(cjkPage1.NextCursor) == 0 || len(cjkPage1.NextCursor) > 1024 {
+		t.Fatalf("200-char CJK NextCursor length=%d exceeds 1024 bytes", len(cjkPage1.NextCursor))
+	}
+	cjkPage2, err := env.svc.ListGallery(ctx, ListGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginAll, Query: cjkQuery, Cursor: cjkPage1.NextCursor, Limit: 1,
+	})
+	if err != nil || cjkPage2.HasMore || len(cjkPage2.Items) != 1 || cjkPage2.TotalCount != 2 {
+		t.Fatalf("200-char CJK page 2=%+v err=%v", cjkPage2, err)
+	}
+	gotIDs := []string{cjkPage1.Items[0].DocumentVersionID, cjkPage2.Items[0].DocumentVersionID}
+	slices.Sort(gotIDs)
+	wantIDs := []string{cjk1.DocumentVersionID, cjk2.DocumentVersionID}
+	slices.Sort(wantIDs)
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("200-char CJK pagination IDs=%v want %v", gotIDs, wantIDs)
+	}
+}
+
+func TestLibraryGalleryConcurrencyLocksAndDMLDriftPostgres(t *testing.T) {
+	pool, _ := setupIsolatedGalleryPool(t)
+	env := seedGalleryFixture(t, pool)
+	ctx := t.Context()
+
+	baseTime := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	pngBytes := encodeTestPNG(t, 160, 120)
+	v1 := env.putAndPostImage("msg_lock_1", env.roomPub, true, "lock-1.png", "image/png", pngBytes, baseTime, 1)
+	v2 := env.putAndPostImage("msg_lock_2", env.roomPub, true, "lock-2.png", "image/png", pngBytes, baseTime.Add(time.Minute), 2)
+
+	// 1. UI writers acquire the same gallery-mutation|<tenant>|<account> advisory lock
+	// as agent writers, so a concurrent UI HideGalleryItem blocks until ClearAgentGallery commits.
+	plan, err := env.svc.PlanClearGallery(ctx, ClearGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated,
+	})
+	if err != nil || plan.VisibleCount != 2 {
+		t.Fatalf("PlanClearGallery=%+v err=%v want 2", plan, err)
+	}
+
+	hookEntered := make(chan struct{})
+	releaseClear := make(chan struct{})
+	env.svc.testHooks.beforeGalleryAgentDML = func(_ context.Context, action string) {
+		if action == "clear" {
+			close(hookEntered)
+			<-releaseClear
+		}
+	}
+
+	clearDone := make(chan error, 1)
+	go func() {
+		res, err := env.svc.ClearAgentGallery(ctx, ClearAgentGalleryInput{
+			AccountID:            env.accountA,
+			TenantID:             env.tenantID,
+			Origin:               GalleryOriginGenerated,
+			ExpectedStateVersion: plan.StateVersion,
+		})
+		if err == nil && res.HiddenCount != 2 {
+			err = fmt.Errorf("expected HiddenCount=2, got %d", res.HiddenCount)
+		}
+		clearDone <- err
+	}()
+
+	<-hookEntered
+
+	uiDone := make(chan error, 1)
+	go func() {
+		uiDone <- env.svc.HideGalleryItem(ctx, HideGalleryItemInput{
+			AccountID:         env.accountA,
+			TenantID:          env.tenantID,
+			DocumentVersionID: v1.DocumentVersionID,
+		})
+	}()
+
+	select {
+	case err := <-uiDone:
+		t.Fatalf("UI HideGalleryItem completed while agent clear held advisory lock (err=%v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(releaseClear)
+	if err := <-clearDone; err != nil {
+		t.Fatalf("ClearAgentGallery failed: %v", err)
+	}
+	if err := <-uiDone; err != nil {
+		t.Fatalf("UI HideGalleryItem after unlock failed: %v", err)
+	}
+	env.svc.testHooks.beforeGalleryAgentDML = nil
+
+	// 2. DML affected-count drift guard on RestoreAllAgentGallery:
+	// if one of the 2 planned hidden rows disappears out-of-band before DML runs,
+	// RestoreAllAgentGallery rolls back with ErrVersionConflict, leaves the second
+	// row hidden, and saves ZERO replay record in command_replays.
+	env.svc.testHooks.beforeGalleryAgentDML = func(hctx context.Context, action string) {
+		if action == "restore_all" {
+			if _, err := pool.Exec(hctx, `DELETE FROM gallery_hidden_items WHERE account_id=$1 AND tenant_id=$2 AND document_version_id=$3`,
+				env.accountA, env.tenantID, v1.DocumentVersionID); err != nil {
+				t.Errorf("out-of-band delete: %v", err)
+			}
+		}
+	}
+	_, err = env.svc.RestoreAllAgentGallery(ctx, RestoreAllAgentGalleryInput{
+		AccountID:   env.accountA,
+		TenantID:    env.tenantID,
+		OperationID: "op_pg_drift_ra_1",
+	})
+	env.svc.testHooks.beforeGalleryAgentDML = nil
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("RestoreAllAgentGallery affected-count drift err=%v want ErrVersionConflict", err)
+	}
+	// v2 must STILL be hidden (rolled back) and op_pg_drift_ra_1 must NOT be saved in command_replays!
+	var v2StillHidden, replaySaved bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM gallery_hidden_items WHERE account_id=$1 AND tenant_id=$2 AND document_version_id=$3)`,
+		env.accountA, env.tenantID, v2.DocumentVersionID).Scan(&v2StillHidden); err != nil || !v2StillHidden {
+		t.Fatalf("v2 should remain hidden after rollback: exists=%v err=%v", v2StillHidden, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM command_replays WHERE scope=$1 AND operation=$2 AND key=$3)`,
+		"account:"+env.accountA, GalleryAgentIdempotencyOperation(env.tenantID), "op_pg_drift_ra_1").Scan(&replaySaved); err != nil || replaySaved {
+		t.Fatalf("rolled-back restore-all must not persist replay: saved=%v err=%v", replaySaved, err)
+	}
+
+	// 3. DML affected-count drift guard on ClearAgentGallery:
+	// restore v2 first so both v1 and v2 are visible, then inject an out-of-band hide
+	// on v1 before ClearAgentGallery DML runs -> rolls back with ErrVersionConflict and leaves v2 visible.
+	if _, err := env.svc.RestoreAgentGalleryItem(ctx, RestoreAgentGalleryItemInput{
+		AccountID: env.accountA, TenantID: env.tenantID, DocumentVersionID: v2.DocumentVersionID,
+	}); err != nil {
+		t.Fatalf("restore v2: %v", err)
+	}
+	clearPlan2, err := env.svc.PlanClearGallery(ctx, ClearGalleryInput{
+		AccountID: env.accountA, TenantID: env.tenantID, Origin: GalleryOriginGenerated,
+	})
+	if err != nil || clearPlan2.VisibleCount != 2 {
+		t.Fatalf("clearPlan2=%+v err=%v want 2", clearPlan2, err)
+	}
+	env.svc.testHooks.beforeGalleryAgentDML = func(hctx context.Context, action string) {
+		if action == "clear" {
+			if _, err := pool.Exec(hctx, `INSERT INTO gallery_hidden_items(account_id, tenant_id, document_version_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+				env.accountA, env.tenantID, v1.DocumentVersionID); err != nil {
+				t.Errorf("out-of-band insert: %v", err)
+			}
+		}
+	}
+	_, err = env.svc.ClearAgentGallery(ctx, ClearAgentGalleryInput{
+		AccountID:            env.accountA,
+		TenantID:             env.tenantID,
+		Origin:               GalleryOriginGenerated,
+		ExpectedStateVersion: clearPlan2.StateVersion,
+	})
+	env.svc.testHooks.beforeGalleryAgentDML = nil
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("ClearAgentGallery affected-count drift err=%v want ErrVersionConflict", err)
+	}
+	var v2HiddenAfterRollback bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM gallery_hidden_items WHERE account_id=$1 AND tenant_id=$2 AND document_version_id=$3)`,
+		env.accountA, env.tenantID, v2.DocumentVersionID).Scan(&v2HiddenAfterRollback); err != nil || v2HiddenAfterRollback {
+		t.Fatalf("v2 should remain visible after ClearAgentGallery rollback: hidden=%v err=%v", v2HiddenAfterRollback, err)
 	}
 }

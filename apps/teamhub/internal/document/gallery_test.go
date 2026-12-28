@@ -346,3 +346,77 @@ func TestGalleryCursorAcrossRestoreUpgrade(t *testing.T) {
 		})
 	}
 }
+
+func TestGalleryCursorBoundedFor200CharCJKQuery(t *testing.T) {
+	t.Parallel()
+
+	cjkQuery := strings.Repeat("\u56fe", MaxGalleryQueryRunes)
+	input := ListGalleryInput{
+		AccountID: "acc_1",
+		TenantID:  "ten_1",
+		Origin:    GalleryOriginAll,
+		RoomID:    "room_design_1",
+		Query:     cjkQuery,
+	}
+	key, first, err := galleryPageCursor(input, GalleryOriginAll, cjkQuery)
+	if err != nil || first != nil {
+		t.Fatalf("first page cursor err=%v cursor=%+v", err, first)
+	}
+	if !strings.HasPrefix(key, "gf2:") {
+		t.Fatalf("expected hashed gf2 filter key for 200-char CJK query, got %q", key)
+	}
+
+	stamp := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	token, err := encodeCursor(cursorState{
+		Kind:          "gallery",
+		PrincipalHash: principalHash(input.AccountID),
+		Filter:        key,
+		Updated:       stamp,
+		ID:            "doc_ver_cjk_page_1",
+	})
+	if err != nil {
+		t.Fatalf("encodeCursor: %v", err)
+	}
+	if len(token) > 1024 {
+		t.Fatalf("200-char CJK cursor length=%d exceeds 1024-byte limit", len(token))
+	}
+
+	input.Cursor = token
+	nextKey, decoded, err := galleryPageCursor(input, GalleryOriginAll, cjkQuery)
+	if err != nil || nextKey != key || decoded == nil || decoded.ID != "doc_ver_cjk_page_1" || !decoded.Updated.Equal(stamp) {
+		t.Fatalf("round-trip decode failed: key=%q decoded=%+v err=%v", nextKey, decoded, err)
+	}
+
+	// Changing a single rune in the 200-char CJK query must fail cursor verification.
+	alteredQuery := "\u753b" + strings.Repeat("\u56fe", MaxGalleryQueryRunes-1)
+	if _, _, err := galleryPageCursor(input, GalleryOriginAll, alteredQuery); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("altered 200-char CJK query err=%v want ErrInvalidInput", err)
+	}
+}
+
+func TestGalleryStateVersionsCoverEntireTargetSet(t *testing.T) {
+	t.Parallel()
+
+	// Swapping an older visible image for another older image while keeping
+	// count (3) and newest item ("ver_newest") identical MUST change the version.
+	clearA := GalleryClearStateVersion("acc_1", "ten_1", GalleryOriginAll, "", []string{"ver_newest", "ver_mid", "ver_old_a"})
+	clearB := GalleryClearStateVersion("acc_1", "ten_1", GalleryOriginAll, "", []string{"ver_newest", "ver_mid", "ver_old_b"})
+	if clearA == clearB {
+		t.Fatalf("clear state version failed to detect older-item swap: %s", clearA)
+	}
+	// Deterministic regardless of slice order.
+	clearAReordered := GalleryClearStateVersion("acc_1", "ten_1", GalleryOriginAll, "", []string{"ver_old_a", "ver_newest", "ver_mid"})
+	if clearA != clearAReordered {
+		t.Fatalf("clear state version not order-independent: %s vs %s", clearA, clearAReordered)
+	}
+
+	raA := GalleryRestoreAllStateVersion("acc_1", "ten_1", []string{"ver_newest", "ver_old_a"})
+	raB := GalleryRestoreAllStateVersion("acc_1", "ten_1", []string{"ver_newest", "ver_old_b"})
+	if raA == raB {
+		t.Fatalf("restore-all state version failed to detect older-item swap: %s", raA)
+	}
+	raAReordered := GalleryRestoreAllStateVersion("acc_1", "ten_1", []string{"ver_old_a", "ver_newest"})
+	if raA != raAReordered {
+		t.Fatalf("restore-all state version not order-independent: %s vs %s", raA, raAReordered)
+	}
+}
