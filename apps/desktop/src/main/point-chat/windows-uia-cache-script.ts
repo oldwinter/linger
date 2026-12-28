@@ -26,19 +26,22 @@ $currentUserSid = $currentUserSidObj.Value
 $systemSidObj = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
 $adminsSidObj = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
 $trustedSids = @($currentUserSid, 'S-1-5-18', 'S-1-5-32-544')
-$untrustedWriteMask = [int](
-  [System.Security.AccessControl.FileSystemRights]::Write -bor
-  [System.Security.AccessControl.FileSystemRights]::Modify -bor
-  [System.Security.AccessControl.FileSystemRights]::Delete -bor
-  [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
-  [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor
-  [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor
-  [System.Security.AccessControl.FileSystemRights]::FullControl
+$untrustedWriteMask = [int64](
+  ([int64][System.Security.AccessControl.FileSystemRights]::Write) -bor
+  ([int64][System.Security.AccessControl.FileSystemRights]::Modify) -bor
+  ([int64][System.Security.AccessControl.FileSystemRights]::Delete) -bor
+  ([int64][System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles) -bor
+  ([int64][System.Security.AccessControl.FileSystemRights]::ChangePermissions) -bor
+  ([int64][System.Security.AccessControl.FileSystemRights]::TakeOwnership) -bor
+  ([int64][System.Security.AccessControl.FileSystemRights]::FullControl) -bor
+  0x10000000L -bor
+  0x40000000L -bor
+  0x02000000L
 )
 
 function Test-SafePathNoReparse([string]$targetPath) {
   if ([string]::IsNullOrWhiteSpace($targetPath)) { return $false }
-  if ($targetPath.IndexOf([char]0) -ge 0) { return $false }
+  if ($targetPath -match '[\x00-\x1F\x7F]') { return $false }
   if ($targetPath -match '^[\\/]{2}') { return $false }
   if ($targetPath -notmatch '^[A-Za-z]:[\\/]') { return $false }
   if ($targetPath.IndexOf(':', 2) -ge 0) { return $false }
@@ -82,7 +85,8 @@ function Test-TrustedSecurity([System.Security.AccessControl.FileSystemSecurity]
       $sid = $rule.IdentityReference.Value
       if ($sid -notin $trustedSids) {
         if ($requireProtected) { return $false }
-        if (([int]$rule.FileSystemRights -band $untrustedWriteMask) -ne 0) { return $false }
+        $rightsBits = ([int64]([int]$rule.FileSystemRights)) -band 0xFFFFFFFFL
+        if (($rightsBits -band $untrustedWriteMask) -ne 0) { return $false }
       }
     }
     return $true
@@ -91,30 +95,36 @@ function Test-TrustedSecurity([System.Security.AccessControl.FileSystemSecurity]
   }
 }
 
-function Set-PrivateDirAcl([string]$dirPath) {
+function New-PrivateDirSecurity {
   $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
   $prop = [System.Security.AccessControl.PropagationFlags]::None
   $allow = [System.Security.AccessControl.AccessControlType]::Allow
   $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
-  $acl = [System.IO.Directory]::GetAccessControl($dirPath)
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
   $acl.SetAccessRuleProtection($true, $false)
-  foreach ($existing in @($acl.Access)) { [void]$acl.RemoveAccessRule($existing) }
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($currentUserSidObj, $rights, $inherit, $prop, $allow)))
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSidObj, $rights, $inherit, $prop, $allow)))
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSidObj, $rights, $inherit, $prop, $allow)))
-  [System.IO.Directory]::SetAccessControl($dirPath, $acl)
+  return $acl
 }
 
-function Set-PrivateFileAcl([string]$filePath) {
+function New-PrivateFileSecurity {
   $allow = [System.Security.AccessControl.AccessControlType]::Allow
   $rights = [System.Security.AccessControl.FileSystemRights]::FullControl
-  $acl = [System.IO.File]::GetAccessControl($filePath)
+  $acl = New-Object System.Security.AccessControl.FileSecurity
   $acl.SetAccessRuleProtection($true, $false)
-  foreach ($existing in @($acl.Access)) { [void]$acl.RemoveAccessRule($existing) }
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($currentUserSidObj, $rights, $allow)))
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSidObj, $rights, $allow)))
   $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSidObj, $rights, $allow)))
-  [System.IO.File]::SetAccessControl($filePath, $acl)
+  return $acl
+}
+
+function Set-PrivateDirAcl([string]$dirPath) {
+  [System.IO.Directory]::SetAccessControl($dirPath, (New-PrivateDirSecurity))
+}
+
+function Set-PrivateFileAcl([string]$filePath) {
+  [System.IO.File]::SetAccessControl($filePath, (New-PrivateFileSecurity))
 }
 
 function Ensure-PrivateCacheDir([string]$dirPath) {
@@ -124,13 +134,12 @@ function Ensure-PrivateCacheDir([string]$dirPath) {
     if ($existed) {
       $existingAcl = [System.IO.Directory]::GetAccessControl($dirPath)
       if (-not (Test-TrustedSecurity $existingAcl $false)) { return $false }
-      if (-not $existingAcl.AreAccessRulesProtected) {
+      if (-not (Test-TrustedSecurity $existingAcl $true)) {
         Set-PrivateDirAcl $dirPath
       }
     } else {
-      [void][System.IO.Directory]::CreateDirectory($dirPath)
+      [void][System.IO.Directory]::CreateDirectory($dirPath, (New-PrivateDirSecurity))
       if (-not (Test-SafePathNoReparse $dirPath)) { return $false }
-      Set-PrivateDirAcl $dirPath
     }
     if (-not (Test-SafePathNoReparse $dirPath)) { return $false }
     $verifiedAcl = [System.IO.Directory]::GetAccessControl($dirPath)
@@ -316,7 +325,7 @@ if (-not [string]::IsNullOrWhiteSpace($cacheDir) -and (Ensure-PrivateCacheDir $c
       $prevTemp = $env:TEMP
       $prevTmp = $env:TMP
       try {
-        [void][System.IO.Directory]::CreateDirectory($compileTmpDir)
+        [void][System.IO.Directory]::CreateDirectory($compileTmpDir, (New-PrivateDirSecurity))
         if (Test-SafePathNoReparse $compileTmpDir) {
           $env:TEMP = $compileTmpDir
           $env:TMP = $compileTmpDir

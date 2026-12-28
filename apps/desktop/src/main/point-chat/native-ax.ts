@@ -577,6 +577,7 @@ class JsonLinePointBridge implements PointNativeBridge {
         child = spawn(this.spec.command, [...this.spec.args], {
           stdio: ["pipe", "pipe", "pipe"],
           ...(this.spec.env ? { env: this.spec.env } : {}),
+          shell: false,
           windowsHide: true,
         });
       } catch (err) {

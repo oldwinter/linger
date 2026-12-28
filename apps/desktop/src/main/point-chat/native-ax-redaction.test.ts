@@ -50,6 +50,83 @@ describe("native-ax stderr redaction hardening", () => {
     expect(afterPem).not.toContain("SECRET_PEM_BODY_1");
   });
 
+  it("tracks >16KB PEM BEGIN followed by >=70 trailing chars, boundary-split BEGIN, and same-line END+BEGIN", () => {
+    // 1. >16KB line where BEGIN is followed in the same chunk by >= 70 chars.
+    const longFollowBuf = new StderrTailBuffer(2_048);
+    longFollowBuf.append("x".repeat(17_000));
+    longFollowBuf.append(
+      `-----BEGIN PRIVATE KEY-----${"a".repeat(100)}\nSECRET_AFTER_LONG_BEGIN\n`,
+    );
+    expect(JSON.stringify(longFollowBuf)).not.toContain(
+      "SECRET_AFTER_LONG_BEGIN",
+    );
+    expect(longFollowBuf.read()).not.toContain("SECRET_AFTER_LONG_BEGIN");
+    expect(longFollowBuf.read()).toContain("[REDACTED]");
+
+    // 2. BEGIN marker split directly across the 16,384-char truncation boundary.
+    const splitBoundaryBuf = new StderrTailBuffer(2_048);
+    splitBoundaryBuf.append(`${"x".repeat(16_374)}-----BEGIN PRIVATE KEY----`);
+    splitBoundaryBuf.append("-\nSECRET_SPLIT_16K_BOUNDARY\n");
+    expect(JSON.stringify(splitBoundaryBuf)).not.toContain(
+      "SECRET_SPLIT_16K_BOUNDARY",
+    );
+    expect(splitBoundaryBuf.read()).not.toContain("SECRET_SPLIT_16K_BOUNDARY");
+    expect(splitBoundaryBuf.read()).toContain("[REDACTED]");
+
+    // 3. Same-line END + BEGIN inside an active PEM block (both single chunk and split mid-BEGIN).
+    const sameLineBuf = new StderrTailBuffer(2_048);
+    sameLineBuf.append("-----BEGIN PRIVATE KEY-----\n");
+    sameLineBuf.append("FIRST_KEY_SECRET\n");
+    sameLineBuf.append(
+      "-----END PRIVATE KEY----- -----BEGIN PRIVATE KEY-----\n",
+    );
+    sameLineBuf.append("SECOND_KEY_SECRET_AFTER_SAME_LINE\n");
+    expect(JSON.stringify(sameLineBuf)).not.toContain("FIRST_KEY_SECRET");
+    expect(JSON.stringify(sameLineBuf)).not.toContain(
+      "SECOND_KEY_SECRET_AFTER_SAME_LINE",
+    );
+    expect(sameLineBuf.read()).not.toContain(
+      "SECOND_KEY_SECRET_AFTER_SAME_LINE",
+    );
+
+    const splitSameLineBuf = new StderrTailBuffer(2_048);
+    splitSameLineBuf.append("-----BEGIN PRIVATE KEY-----\n");
+    splitSameLineBuf.append("-----END PRIVATE KEY----- -----BEG");
+    splitSameLineBuf.append("IN PRIVATE KEY-----\n");
+    splitSameLineBuf.append("THIRD_KEY_SECRET_SPLIT_SAME_LINE\n");
+    expect(JSON.stringify(splitSameLineBuf)).not.toContain(
+      "THIRD_KEY_SECRET_SPLIT_SAME_LINE",
+    );
+    expect(splitSameLineBuf.read()).not.toContain(
+      "THIRD_KEY_SECRET_SPLIT_SAME_LINE",
+    );
+  });
+
+  it("redacts quoted inline API/auth headers with spaces across split chunks", () => {
+    const doubleQuoted = new StderrTailBuffer(512);
+    doubleQuoted.append('err X-API-Key: "SECRET1');
+    expect(JSON.stringify(doubleQuoted)).not.toContain("SECRET1");
+    doubleQuoted.append(" SECRET2");
+    expect(JSON.stringify(doubleQuoted)).not.toContain("SECRET2");
+    doubleQuoted.append(' SECRET3" benign_suffix');
+    expect(JSON.stringify(doubleQuoted)).not.toContain("SECRET3");
+    const renderedDouble = doubleQuoted.read();
+    expect(renderedDouble).toContain('X-API-Key: "[REDACTED]" benign_suffix');
+    expect(renderedDouble).not.toContain("SECRET1");
+    expect(renderedDouble).not.toContain("SECRET2");
+    expect(renderedDouble).not.toContain("SECRET3");
+
+    const singleQuoted = new StderrTailBuffer(512);
+    singleQuoted.append("warn x-auth-token='TOK1");
+    expect(JSON.stringify(singleQuoted)).not.toContain("TOK1");
+    singleQuoted.append(" TOK2' ok");
+    expect(JSON.stringify(singleQuoted)).not.toContain("TOK2");
+    const renderedSingle = singleQuoted.read();
+    expect(renderedSingle).toContain("x-auth-token='[REDACTED]' ok");
+    expect(renderedSingle).not.toContain("TOK1");
+    expect(renderedSingle).not.toContain("TOK2");
+  });
+
   it("redacts unclosed-quote env/CLI secrets and additional header/query/scheme patterns", () => {
     const cases: readonly {
       readonly chunks: readonly string[];

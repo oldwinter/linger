@@ -359,11 +359,19 @@ const WIN_DRIVE_ROOTED_RE = /^[a-zA-Z]:[\\/]/;
 const WIN_NORMALIZED_ROOTED_RE = /^[a-zA-Z]:\\/;
 const DOUBLE_SLASH_PREFIX_RE = /^[\\/]{2}/;
 
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function isUncOrRelativePath(
   rawPath: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  if (!rawPath || rawPath.includes("\0")) return true;
+  if (!rawPath || hasAsciiControlChar(rawPath)) return true;
   if (DOUBLE_SLASH_PREFIX_RE.test(rawPath)) return true;
   if (rawPath.indexOf(":", 2) !== -1) return true;
   if (rawPath.split(/[\\/]/).includes("..")) return true;
@@ -593,8 +601,9 @@ export function buildWindowsUiaChildEnv(
   cacheDir: string | undefined,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
-  if (cacheDir && isSafeWindowsCacheDir(cacheDir)) {
-    env[WINDOWS_UIA_CACHE_DIR_ENV] = cacheDir;
+  const trimmed = cacheDir?.trim();
+  if (trimmed && isSafeWindowsCacheDir(trimmed)) {
+    env[WINDOWS_UIA_CACHE_DIR_ENV] = trimmed;
   } else {
     delete env[WINDOWS_UIA_CACHE_DIR_ENV];
   }

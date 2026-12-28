@@ -36,11 +36,12 @@ export interface HelperSpawnSpec {
 const DARWIN_READY_TIMEOUT_MS = 2_000;
 const TASKKILL_FALLBACK_TIMEOUT_MS = 2_500;
 const MAX_STDERR_RAW_LINE_CHARS = 16_384;
-const TRUNCATED_PEM_TAIL_WINDOW_CHARS = 96;
 const DEFAULT_WINDOWS_SYSTEM_ROOT = "C:\\Windows";
 const NODE_SCRIPT_EXTENSIONS = new Set([".mjs", ".cjs", ".js"]);
-const PEM_BEGIN_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/iu;
-const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/iu;
+const PEM_MARKER_RE =
+  /-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/giu;
+const PEM_PREFIX_TAIL_RE =
+  /(?:-----(?:(?:B|BE|BEG|BEGI|BEGIN|E|EN|END)(?: [A-Z0-9 ]{0,64}(?:-{1,4})?)?)?|-{1,5})$/iu;
 const LOOPBACK_URL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const URL_PORT_RE = /^\d{1,5}$/u;
 const INCOMPLETE_URL_USERINFO_RE =
@@ -244,7 +245,11 @@ export function sanitizeHelperStderr(raw: string): string {
       "$1[REDACTED]",
     )
     .replace(
-      /(\b(?:x-api-key|api-key|x-auth-token|x-access-token)[ \t]*[:=][ \t]*["']?)(?!\[REDACTED\])[^\s,;"'&<>)}\]\r\n]+/giu,
+      /(\b(?:x-api-key|api-key|x-auth-token|x-access-token)[ \t]*[:=][ \t]*(["']))(?:\\.|(?!\2)[^\\\r\n])+/giu,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /(\b(?:x-api-key|api-key|x-auth-token|x-access-token)[ \t]*[:=][ \t]*)(?!\[REDACTED\])[^\s,;"'&<>)}\]\r\n]+/giu,
       "$1[REDACTED]",
     )
     .replace(
@@ -272,7 +277,7 @@ export class StderrTailBuffer {
   private sanitizedLines = "";
   private currentLine = "";
   private currentLineTruncated = false;
-  private truncatedTailWindow = "";
+  private pemPrefixCarry = "";
   private inPemBlock = false;
 
   constructor(maxTailChars = 2_048) {
@@ -311,40 +316,39 @@ export class StderrTailBuffer {
     this.sanitizedLines = "";
     this.currentLine = "";
     this.currentLineTruncated = false;
-    this.truncatedTailWindow = "";
+    this.pemPrefixCarry = "";
     this.inPemBlock = false;
   }
 
-  private trackTruncatedPemTransitions(segment: string): void {
-    const nextWindow = this.truncatedTailWindow + segment;
-    this.truncatedTailWindow =
-      nextWindow.length > TRUNCATED_PEM_TAIL_WINDOW_CHARS
-        ? nextWindow.slice(-TRUNCATED_PEM_TAIL_WINDOW_CHARS)
-        : nextWindow;
-    if (!this.inPemBlock && PEM_BEGIN_RE.test(this.truncatedTailWindow)) {
-      this.inPemBlock = true;
-    } else if (this.inPemBlock && PEM_END_RE.test(this.truncatedTailWindow)) {
-      this.inPemBlock = false;
+  private advancePemState(segment: string): boolean {
+    const window = this.pemPrefixCarry + segment;
+    let sawMarker = false;
+    let lastMatchEnd = 0;
+    for (const match of window.matchAll(PEM_MARKER_RE)) {
+      sawMarker = true;
+      this.inPemBlock = match[1]!.toUpperCase() === "BEGIN";
+      lastMatchEnd = (match.index ?? 0) + match[0].length;
     }
+    const remainder = window.slice(lastMatchEnd);
+    const tailMatch = PEM_PREFIX_TAIL_RE.exec(remainder);
+    this.pemPrefixCarry = tailMatch ? tailMatch[0] : "";
+    return sawMarker;
   }
 
   private appendPartialLine(segment: string): void {
     if (!segment) return;
-    if (this.currentLineTruncated) {
-      this.trackTruncatedPemTransitions(segment);
+    const wasInPemBlock = this.inPemBlock;
+    const sawPemMarker = this.advancePemState(segment);
+    if (wasInPemBlock || this.inPemBlock || sawPemMarker) {
+      this.currentLine = "[REDACTED]";
       return;
     }
-    if (this.inPemBlock) {
-      if (PEM_END_RE.test(segment)) {
-        this.inPemBlock = false;
-      }
-      this.currentLine = "[REDACTED]";
+    if (this.currentLineTruncated) {
       return;
     }
     const remaining = MAX_STDERR_RAW_LINE_CHARS - this.currentLine.length;
     if (remaining <= 0) {
       this.currentLineTruncated = true;
-      this.trackTruncatedPemTransitions(segment);
       return;
     }
     const combined =
@@ -353,13 +357,6 @@ export class StderrTailBuffer {
         : this.currentLine + segment.slice(0, remaining);
     if (segment.length > remaining) {
       this.currentLineTruncated = true;
-      this.truncatedTailWindow = combined.slice(
-        -TRUNCATED_PEM_TAIL_WINDOW_CHARS,
-      );
-      this.trackTruncatedPemTransitions(segment.slice(remaining));
-    }
-    if (PEM_BEGIN_RE.test(combined) && !PEM_END_RE.test(combined)) {
-      this.inPemBlock = true;
     }
     this.currentLine = sanitizeHelperStderr(combined);
   }
@@ -370,7 +367,7 @@ export class StderrTailBuffer {
       : sanitizeHelperStderr(this.currentLine);
     this.currentLine = "";
     this.currentLineTruncated = false;
-    this.truncatedTailWindow = "";
+    this.pemPrefixCarry = "";
 
     const next = `${this.sanitizedLines}${safeLine}\n`;
     this.sanitizedLines =

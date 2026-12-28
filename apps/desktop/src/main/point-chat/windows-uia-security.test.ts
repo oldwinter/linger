@@ -23,6 +23,7 @@ import {
   resolveWindowsTaskkillPath,
 } from "./native-ax-spawn.js";
 import {
+  buildWindowsUiaChildEnv,
   hasValidWindowsUiaCacheEntry,
   isSafeWindowsCacheDir,
   resolveExpectedWindowsPowerShellArch,
@@ -64,6 +65,11 @@ describe("Windows UIA security hardening", () => {
       "C:relative",
       "C:\\Users\\test\\cache:stream",
       "C:\\Users\\test\\cache\\..\\escape",
+      "C:\\Users\\test\\cache\rname",
+      "C:\\Users\\test\\cache\nname",
+      "C:\\Users\\test\\cache\tname",
+      "C:\\Users\\test\\cache\u001bname",
+      "C:\\Users\\test\\cache\u007fname",
     ];
     for (const bad of unsafePaths) {
       expect(
@@ -80,6 +86,14 @@ describe("Windows UIA security hardening", () => {
         }),
       ).toBeUndefined();
     }
+
+    const trimmedEnv = buildWindowsUiaChildEnv(
+      {},
+      "  C:\\Users\\test\\cache-dir  ",
+    );
+    expect(trimmedEnv.LINGER_POINT_CHAT_CACHE_DIR).toBe(
+      "C:\\Users\\test\\cache-dir",
+    );
   });
 
   it("resolves absolute SystemRoot paths for powershell.exe and taskkill.exe and rejects unsafe env overrides", () => {
@@ -304,6 +318,56 @@ describe("Windows UIA security hardening", () => {
         expect(untrustedListed).not.toBeNull();
         expect(readdirSync(untrustedDir)).toHaveLength(0);
         untrustedBridge.dispose();
+
+        // 6. Explicit Win32 generic SDDL ACEs (GA for BUILTIN\Users, GW for Everyone,
+        // and inherit-only raw unmapped GW bit 0x40000000) fail closed.
+        const genericCases = [
+          {
+            name: "sddl-ga-users",
+            extraAce: "(A;OICI;GA;;;BU)",
+          },
+          {
+            name: "sddl-gw-everyone",
+            extraAce: "(A;OICI;GW;;;WD)",
+          },
+          {
+            name: "sddl-io-gw-everyone",
+            extraAce: "(A;OICIIO;GW;;;WD)",
+          },
+        ] as const;
+
+        for (const tc of genericCases) {
+          const genericDir = path.join(root, tc.name);
+          mkdirSync(genericDir, { recursive: true });
+          execFileSync(
+            resolveWindowsPowerShellPath(process.env),
+            [
+              "-NoLogo",
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              `$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ` +
+                `$sec = New-Object System.Security.AccessControl.DirectorySecurity; ` +
+                `$sec.SetSecurityDescriptorSddlForm("D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$me)${tc.extraAce}", [System.Security.AccessControl.AccessControlSections]::Access); ` +
+                `[System.IO.Directory]::SetAccessControl('${genericDir.replace(/'/g, "''")}', $sec)`,
+            ],
+            { windowsHide: true },
+          );
+          const genericBridge = track(
+            createPointNativeBridge({
+              platform: "win32",
+              cacheDir: genericDir,
+              log,
+            }),
+          );
+          const genericListed = await genericBridge.listVisibleWindows?.({
+            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+            excludePids: [process.pid],
+          });
+          expect(genericListed).not.toBeNull();
+          expect(readdirSync(genericDir)).toHaveLength(0);
+          genericBridge.dispose();
+        }
       }, 120_000);
     },
   );
