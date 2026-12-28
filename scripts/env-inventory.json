@@ -348,6 +348,7 @@
       "owner": "docs",
       "description": "Optional loopback Local Media Gateway relay settings read by TeamHub to reach the co-located Local Computer Daemon's on-demand mflux image generation service without pushing large images over 4 MiB WebSocket frames.",
       "names": [
+        "TEAMHUB_LOCAL_MEDIA_GATEWAY_COMPUTER_ID",
         "TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE",
         "TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN",
         "TEAMHUB_LOCAL_MEDIA_GATEWAY_URL"

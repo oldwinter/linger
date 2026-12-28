@@ -334,6 +334,11 @@ type LocalMediaConfig struct {
 	// GatewayToken is TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN: Bearer token for
 	// GatewayURL.
 	GatewayToken string
+	// GatewayComputerID is TEAMHUB_LOCAL_MEDIA_GATEWAY_COMPUTER_ID: trusted
+	// Local Computer ID bound to the co-located local media gateway. Required
+	// whenever GatewayURL is configured so static loopback routing fails closed
+	// for any other computer placement.
+	GatewayComputerID string
 	// GatewayDescriptorFile is TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE: path to the
 	// Daemon's private gateway.json descriptor for dynamic loopback discovery.
 	GatewayDescriptorFile string
@@ -608,6 +613,7 @@ func applyEnvironment(cfg *Config) {
 	applyRoomDocumentEnvironment(&cfg.RoomDocument)
 	setNonemptyEnvironment(&cfg.LocalMedia.GatewayURL, "TEAMHUB_LOCAL_MEDIA_GATEWAY_URL")
 	setNonemptyEnvironment(&cfg.LocalMedia.GatewayToken, "TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN")
+	setNonemptyEnvironment(&cfg.LocalMedia.GatewayComputerID, "TEAMHUB_LOCAL_MEDIA_GATEWAY_COMPUTER_ID")
 	setNonemptyEnvironment(&cfg.LocalMedia.GatewayDescriptorFile, "TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE")
 }
 
@@ -672,6 +678,7 @@ func validate(cfg *Config) error {
 		}
 		cfg.NodeServicesURL = strings.TrimRight(cfg.NodeServicesURL, "/")
 	}
+	cfg.LocalMedia.GatewayComputerID = strings.TrimSpace(cfg.LocalMedia.GatewayComputerID)
 	cfg.RunnerGatewayURL = strings.TrimSpace(cfg.RunnerGatewayURL)
 	if cfg.RunnerGatewayURL != "" {
 		if cfg.RunnerSigningKey == "" {

@@ -23,10 +23,11 @@ const localMediaMaxResponseHeaderBytes = 64 << 10
 
 // resolveGatewayForComputer resolves the co-located local-media loopback
 // endpoint only when the gateway explicitly belongs to targetComputerID.
-// When targetComputerID is empty, when GatewayComputerID mismatches, or when
-// gateway.json lacks computer_id or belongs to a different computer, it fails
-// closed with ErrComputerMismatch so callers never execute or leak state on a
-// co-located daemon owned by another computer.
+// When targetComputerID is empty, when an explicit static GatewayURL lacks a
+// matching non-blank GatewayComputerID, when GatewayComputerID mismatches, or
+// when gateway.json lacks computer_id or belongs to a different computer, it
+// fails closed with ErrComputerMismatch so callers never execute or leak state
+// on a co-located daemon owned by another computer.
 func (s *Service) resolveGatewayForComputer(targetComputerID string) (string, string, error) {
 	target := strings.TrimSpace(targetComputerID)
 	if target == "" {
@@ -37,7 +38,8 @@ func (s *Service) resolveGatewayForComputer(targetComputerID string) (string, st
 		}
 	}
 
-	if cfgBoundID := strings.TrimSpace(s.cfg.GatewayComputerID); cfgBoundID != "" && cfgBoundID != target {
+	cfgBoundID := strings.TrimSpace(s.cfg.GatewayComputerID)
+	if cfgBoundID != "" && cfgBoundID != target {
 		return "", "", &UpstreamError{
 			Sentinel: ErrComputerMismatch,
 			Code:     "LOCAL_MEDIA_COMPUTER_MISMATCH",
@@ -46,6 +48,13 @@ func (s *Service) resolveGatewayForComputer(targetComputerID string) (string, st
 	}
 
 	if rawURL := strings.TrimSpace(s.cfg.GatewayURL); rawURL != "" {
+		if cfgBoundID == "" || cfgBoundID != target {
+			return "", "", &UpstreamError{
+				Sentinel: ErrComputerMismatch,
+				Code:     "LOCAL_MEDIA_COMPUTER_MISMATCH",
+				Message:  "Target computer does not match the co-located local media gateway.",
+			}
+		}
 		validated := validatedLoopbackURL(rawURL)
 		if validated == "" {
 			return "", "", &UpstreamError{

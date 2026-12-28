@@ -34,6 +34,7 @@ func (a *App) registerLocalMedia(cfg config.Config, deps Deps) {
 	a.localMedia = localmedia.NewService(localmedia.Config{
 		GatewayURL:            cfg.LocalMedia.GatewayURL,
 		GatewayToken:          cfg.LocalMedia.GatewayToken,
+		GatewayComputerID:     cfg.LocalMedia.GatewayComputerID,
 		GatewayDescriptorFile: cfg.LocalMedia.GatewayDescriptorFile,
 	})
 }

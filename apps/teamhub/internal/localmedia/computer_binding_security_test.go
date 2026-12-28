@@ -347,3 +347,94 @@ func TestComputerBindingEnforcesConfigGatewayComputerIDAndUnconfiguredFallback(t
 		t.Fatalf("unconfigured ListModelsByType(empty ComputerID) err = %v, want ErrComputerMismatch", err)
 	}
 }
+
+func TestStaticGatewayURLRequiresNonBlankMatchingGatewayComputerID(t *testing.T) {
+	const token = "static-binding-token"
+	var upstreamCalls atomic.Int64
+	srv := newCountingMockLocalMediaServer(t, token, &upstreamCalls)
+	defer srv.Close()
+
+	descPath := filepath.Join(t.TempDir(), "gateway.json")
+	writeGatewayDescriptor(t, descPath, map[string]string{
+		"url":         srv.URL,
+		"token":       token,
+		"computer_id": "comp_owner_A",
+	})
+
+	scopeA := OwnerScope{TenantID: "tenant_A", AgentID: "agent_A", ComputerID: "comp_owner_A"}
+	scopeB := OwnerScope{TenantID: "tenant_B", AgentID: "agent_B", ComputerID: "comp_remote_B"}
+
+	cases := []struct {
+		name              string
+		gatewayComputerID string
+		descriptorFile    string
+		scope             OwnerScope
+	}{
+		{
+			name:              "empty GatewayComputerID",
+			gatewayComputerID: "",
+			scope:             scopeA,
+		},
+		{
+			name:              "whitespace-only GatewayComputerID",
+			gatewayComputerID: "  \t\r\n ",
+			scope:             scopeA,
+		},
+		{
+			name:              "mismatched GatewayComputerID",
+			gatewayComputerID: "comp_other_C",
+			scope:             scopeA,
+		},
+		{
+			name:              "remote caller against bound static URL",
+			gatewayComputerID: "comp_owner_A",
+			scope:             scopeB,
+		},
+		{
+			name:              "static URL with empty GatewayComputerID does not fall through to descriptor",
+			gatewayComputerID: "",
+			descriptorFile:    descPath,
+			scope:             scopeA,
+		},
+		{
+			name:              "static URL with whitespace GatewayComputerID does not fall through to descriptor",
+			gatewayComputerID: "   \t ",
+			descriptorFile:    descPath,
+			scope:             scopeA,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewService(Config{
+				GatewayURL:            srv.URL,
+				GatewayToken:          token,
+				GatewayComputerID:     tc.gatewayComputerID,
+				GatewayDescriptorFile: tc.descriptorFile,
+				HTTPClient:            srv.Client(),
+			})
+			// Seed stale ownership to ensure GetJob and DownloadArtifact still fail closed
+			// before checking ownership or contacting the upstream daemon.
+			svc.recordOwnership(tc.scope, "lmjob_static_seed", "limg_owner_a_1", "lmart_static_seed", "lart_owner_a_img")
+			assertAllMethodsFailClosedWithComputerMismatch(t, svc, tc.scope, "lmjob_static_seed", "lmart_static_seed", &upstreamCalls)
+		})
+	}
+
+	// Padded matching GatewayComputerID is trimmed and allows matching caller placement.
+	upstreamCalls.Store(0)
+	paddedSvc := NewService(Config{
+		GatewayURL:        srv.URL,
+		GatewayToken:      token,
+		GatewayComputerID: "  comp_owner_A \t ",
+		HTTPClient:        srv.Client(),
+	})
+	if _, err := paddedSvc.ListModelsByType(t.Context(), scopeA, "image", ""); err != nil {
+		t.Fatalf("padded matching GatewayComputerID ListModelsByType err = %v", err)
+	}
+	if _, err := paddedSvc.RunOCR(t.Context(), scopeA, OCRRequest{ImageBytes: samplePNG}); err != nil {
+		t.Fatalf("padded matching GatewayComputerID RunOCR err = %v", err)
+	}
+	if upstreamCalls.Load() != 2 {
+		t.Fatalf("padded matching GatewayComputerID upstreamCalls = %d, want 2", upstreamCalls.Load())
+	}
+}
