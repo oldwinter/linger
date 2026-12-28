@@ -1208,7 +1208,7 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 			if currentStatus != "executing" {
 				return nil, nil
 			}
-			if claim.ClaimToken != "" && dbClaimToken != "" && dbClaimToken != claim.ClaimToken {
+			if claim.ClaimToken != "" && dbClaimToken != claim.ClaimToken {
 				return nil, nil
 			}
 			claimForReconcile := claim
@@ -1237,9 +1237,18 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 			}
 		}
 	}
-	tag, err := tx.Exec(ctx, `UPDATE decisions SET status=$2, result=$3, finished_at=clock_timestamp()
+	var rowsAffected int64
+	if claim.ClaimToken != "" {
+		tag, execErr := tx.Exec(ctx, `UPDATE decisions SET status=$2, result=$3, finished_at=clock_timestamp()
+ WHERE id=$1 AND status='executing' AND coalesce(result->>'claim_token', '')=$4`,
+			claim.ID, result.Status, encoded, claim.ClaimToken)
+		err, rowsAffected = execErr, tag.RowsAffected()
+	} else {
+		tag, execErr := tx.Exec(ctx, `UPDATE decisions SET status=$2, result=$3, finished_at=clock_timestamp()
  WHERE id=$1 AND status='executing'`, claim.ID, result.Status, encoded)
-	if err != nil || tag.RowsAffected() == 0 {
+		err, rowsAffected = execErr, tag.RowsAffected()
+	}
+	if err != nil || rowsAffected == 0 {
 		return nil, err
 	}
 	if result.Announce != nil && result.Status == "succeeded" {

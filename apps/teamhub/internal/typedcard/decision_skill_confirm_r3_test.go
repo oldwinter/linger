@@ -12,13 +12,52 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
 )
 
 type statusLockFakeTx struct {
 	pgx.Tx
-	db *lockOrderFakeDB
+	db                *lockOrderFakeDB
+	pendingClaimToken string
+}
+
+func (t *statusLockFakeTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(sql, "UPDATE decisions SET status='executing'") && len(args) >= 2 {
+		tag, err := t.Tx.Exec(ctx, sql, args...)
+		if err == nil {
+			if token, ok := args[1].(string); ok {
+				t.pendingClaimToken = token
+			}
+		}
+		return tag, err
+	}
+	if strings.Contains(sql, "AND coalesce(result->>'claim_token', '')=$4") && len(args) >= 4 {
+		snap := t.db.snapshot()
+		var stored struct {
+			ClaimToken string `json:"claim_token"`
+		}
+		_ = json.Unmarshal(snap.result, &stored)
+		wantToken, _ := args[3].(string)
+		if stored.ClaimToken != wantToken {
+			return pgconn.NewCommandTag("UPDATE 0"), nil
+		}
+	}
+	return t.Tx.Exec(ctx, sql, args...)
+}
+
+func (t *statusLockFakeTx) Commit(ctx context.Context) error {
+	if err := t.Tx.Commit(ctx); err != nil {
+		return err
+	}
+	if t.pendingClaimToken != "" {
+		raw, _ := json.Marshal(map[string]any{"claim_token": t.pendingClaimToken})
+		t.db.stateMu.Lock()
+		t.db.state.result = raw
+		t.db.stateMu.Unlock()
+	}
+	return nil
 }
 
 func (t *statusLockFakeTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
@@ -419,6 +458,71 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 				t.Fatalf("succeeded blob %q missing: %v", key, openErr)
 			}
 			_ = rc.Close()
+		}
+	})
+
+	t.Run("R5-P2-1 cleared or missing stored claim_token aborts finishDecision without mutating status reconciling or deleting blobs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			mutatedResult json.RawMessage
+		}{
+			{name: "cleared NULL result", mutatedResult: nil},
+			{name: "empty JSON object result", mutatedResult: json.RawMessage(`{}`)},
+			{name: "replaced non-empty claim token", mutatedResult: json.RawMessage(`{"claim_token":"claim_other_worker"}`)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				artifacts, err := artifactstore.NewLocalStore(t.TempDir(), 1024*1024)
+				if err != nil {
+					t.Fatal(err)
+				}
+				state, key1, key2 := newExecutingSkillState(t, artifacts)
+				db := newLockOrderFakeDB(t, state)
+				svc := &Service{
+					txBeginner: func(ctx context.Context) (pgx.Tx, error) {
+						tx, beginErr := db.begin(ctx)
+						if beginErr != nil {
+							return nil, beginErr
+						}
+						return &statusLockFakeTx{Tx: tx, db: db}, nil
+					},
+				}
+				reconcilerCalls := 0
+				cleanupCalls := 0
+				svc.RegisterDecisionFailureReconciler(DecisionKindAgentChange, func(context.Context, pgx.Tx, ClaimedDecision) (DecisionResult, bool, error) {
+					reconcilerCalls++
+					return DecisionResult{}, false, nil
+				})
+				svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+					cleanupCalls++
+					return nil
+				})
+				svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
+					Rerun: true,
+					Run: func(context.Context, ClaimedDecision) (DecisionResult, error) {
+						db.stateMu.Lock()
+						db.state.result = tc.mutatedResult
+						db.stateMu.Unlock()
+						return DecisionResult{Status: "failed", Outcome: "stale failure after claim cleared"}, nil
+					},
+				})
+
+				if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
+					t.Fatalf("RunDecision: %v", err)
+				}
+				if snap := db.snapshot(); snap.status != "executing" {
+					t.Fatalf("status = %q, want executing (aborted finishDecision)", snap.status)
+				}
+				if reconcilerCalls != 0 || cleanupCalls != 0 {
+					t.Fatalf("reconcilerCalls=%d cleanupCalls=%d, want (0, 0)", reconcilerCalls, cleanupCalls)
+				}
+				for _, key := range []string{key1, key2} {
+					rc, openErr := artifacts.Open(t.Context(), key)
+					if openErr != nil {
+						t.Fatalf("staged blob %q missing after aborted finishDecision: %v", key, openErr)
+					}
+					_ = rc.Close()
+				}
+			})
 		}
 	})
 }

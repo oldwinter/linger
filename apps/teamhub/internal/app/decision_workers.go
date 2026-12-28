@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/riverqueue/river"
@@ -27,10 +28,12 @@ func (*decisionRunWorker) Timeout(*river.Job[jobs.DecisionRunArgs]) time.Duratio
 
 func (w *decisionRunWorker) Work(ctx context.Context, job *river.Job[jobs.DecisionRunArgs]) error {
 	notice, err := w.app.typedCards.RunDecision(ctx, job.Args.DecisionID)
-	if err != nil {
-		return err
+	if notice.AlterEgoTaskID != "" && notice.Text != "" {
+		if deliverErr := w.app.deliverDecisionNotice(ctx, notice); deliverErr != nil {
+			return errors.Join(err, deliverErr)
+		}
 	}
-	return w.app.deliverDecisionNotice(ctx, notice)
+	return err
 }
 
 // decisionExpireWorker expires a decision nobody made in time; expiring it

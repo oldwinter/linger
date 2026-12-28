@@ -56,21 +56,22 @@ type ZoneContextProvider func(ctx context.Context, tenantID, accountID, agentAct
 
 // Service runs Agent registration commands and reads.
 type Service struct {
-	pool                     *pgxpool.Pool
-	queries                  *store.Queries
-	artifacts                artifactstore.ObjectStore
-	collaboration            *collaboration.Service
-	agentManagement          roomagent.AgentManagement
-	workItems                HelperWorkItemService
-	logger                   *slog.Logger
-	anotherMeState           anotherMePlacementState
-	zoneContextMu            sync.RWMutex
-	zoneContextProvider      ZoneContextProvider
-	agentSharedRoomCheck     func(ctx context.Context, tenantID, agentActorID, ownerActorID string) (bool, error)
-	skillPublishUploader     func(context.Context, skillUploadCaller, string, string, string, skill.Package, []storedSkillPackageFile, SkillPackageUploadOptions) (idempotency.Result, bool, error)
-	skillPublishReplayLookup func(ctx context.Context, tenantID, agentActorID, decisionID, packageSHA256 string) ([]byte, string, bool, error)
-	stagedObjectRefChecker   func(ctx context.Context, decisionID, objectKey string) (bool, error)
-	stagedCleanupTimeout     time.Duration
+	pool                         *pgxpool.Pool
+	queries                      *store.Queries
+	artifacts                    artifactstore.ObjectStore
+	collaboration                *collaboration.Service
+	agentManagement              roomagent.AgentManagement
+	workItems                    HelperWorkItemService
+	logger                       *slog.Logger
+	anotherMeState               anotherMePlacementState
+	zoneContextMu                sync.RWMutex
+	zoneContextProvider          ZoneContextProvider
+	agentSharedRoomCheck         func(ctx context.Context, tenantID, agentActorID, ownerActorID string) (bool, error)
+	skillPublishUploader         func(context.Context, skillUploadCaller, string, string, string, skill.Package, []storedSkillPackageFile, SkillPackageUploadOptions) (idempotency.Result, bool, error)
+	skillPublishReplayLookup     func(ctx context.Context, tenantID, agentActorID, decisionID, packageSHA256 string) ([]byte, string, bool, error)
+	stagedObjectRefChecker       func(ctx context.Context, decisionID, objectKey string) (bool, error)
+	stagedCleanupTimeout         time.Duration
+	maxSkillCleanupFenceAccounts int
 }
 
 // SetZoneContextProvider attaches a live read-only Project Context Zone
