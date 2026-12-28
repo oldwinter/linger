@@ -263,15 +263,21 @@ export class WikiRefreshCandidateService {
           ? { autoFormatVariables: input.autoFormatVariables }
           : {}),
       };
-      if (meetingOptions.summaryTemplatePromptInstructions) {
+      if (
+        meetingOptions.summaryTemplatePromptInstructions ||
+        meetingOptions.summaryTemplateAllowedVariables
+      ) {
         validateMeetingTemplateVariables(
-          meetingOptions.summaryTemplatePromptInstructions,
+          meetingOptions.summaryTemplatePromptInstructions ?? "",
           meetingOptions.summaryTemplateAllowedVariables,
         );
       }
-      if (meetingOptions.autoFormatInstructions) {
+      if (
+        meetingOptions.autoFormatInstructions ||
+        meetingOptions.autoFormatVariables
+      ) {
         validateMeetingTemplateVariables(
-          meetingOptions.autoFormatInstructions,
+          meetingOptions.autoFormatInstructions ?? "",
           meetingOptions.autoFormatVariables,
         );
       }

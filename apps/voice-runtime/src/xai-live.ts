@@ -276,6 +276,7 @@ export const newCallNote =
 
 export class XaiLiveSession implements LiveSession {
   readonly #audioTransport: "binary" | "json";
+  #unwatchAirgap?: () => void;
   private readonly queue: LiveEvent[] = [];
   private queuedBytes = 0;
   private readonly waiters: Array<() => void> = [];
@@ -332,9 +333,12 @@ export class XaiLiveSession implements LiveSession {
 
   private constructor(
     private readonly socket: WebSocket,
+    private readonly url: string,
     audioTransport: "binary" | "json" = "binary",
+    unwatchAirgap?: () => void,
   ) {
     this.#audioTransport = audioTransport;
+    this.#unwatchAirgap = unwatchAirgap;
     socket.on("message", (raw, binary) => {
       if (binary) return;
       let event: unknown;
@@ -355,6 +359,8 @@ export class XaiLiveSession implements LiveSession {
     });
     socket.on("close", (code: number, reason: Buffer) => {
       if (this.closing) this.end();
+      else if (isVoiceAirgapBlockedUrl(this.url))
+        this.fail("airgap_blocked", false);
       // The close code and reason say why xAI ended the session; they never
       // carry call audio or words.
       else
@@ -368,9 +374,15 @@ export class XaiLiveSession implements LiveSession {
   }
 
   static async open(options: XaiLiveOptions): Promise<XaiLiveSession> {
+    // Fetched in parallel with the handshake; attach catch early so an
+    // air-gap rejection never leaves an unhandled setup rejection.
+    const setup: Promise<LiveSetup> =
+      "setup" in options ? options.setup : Promise.resolve(options);
+    setup.catch(() => undefined);
     const url = new URL(options.webSocketUrl);
     url.searchParams.set("model", options.model);
-    if (isVoiceAirgapBlockedUrl(url.toString())) {
+    const urlString = url.toString();
+    if (isVoiceAirgapBlockedUrl(urlString)) {
       throw new LiveSessionError("airgap_blocked", false);
     }
     const socket = new WebSocket(url, {
@@ -378,43 +390,76 @@ export class XaiLiveSession implements LiveSession {
       handshakeTimeout: options.handshakeTimeoutMs ?? 5_000,
       agent: providerAgent(url, options.proxy),
     });
-    watchVoiceCloudSocket(socket, url.toString());
-    // Fetched in parallel with the handshake; awaited once the socket is open.
-    const setup: Promise<LiveSetup> =
-      "setup" in options ? options.setup : Promise.resolve(options);
-    setup.catch(() => undefined);
+    let unwatchAirgap: (() => void) | undefined;
     try {
       await new Promise<void>((resolve, reject) => {
-        socket.once("open", () => resolve());
-        socket.once("unexpected-response", (_request, response) => {
+        let settled = false;
+        const finish = (error?: LiveSessionError) => {
+          if (settled) return;
+          settled = true;
+          socket.off("open", onOpen);
+          socket.off("unexpected-response", onUnexpectedResponse);
+          socket.off("error", onError);
+          socket.off("close", onClose);
+          if (error) reject(error);
+          else resolve();
+        };
+        const onOpen = () => finish();
+        const onUnexpectedResponse = (
+          _request: unknown,
+          response: { statusCode?: number; resume: () => void },
+        ) => {
           const status = response.statusCode ?? 0;
           response.resume();
-          reject(
+          finish(
             new LiveSessionError(
               `live_http_${status}`,
               status === 429 || status >= 500,
             ),
           );
-        });
-        socket.once("error", (error) =>
-          reject(
+        };
+        const onError = (error: Error) =>
+          finish(
             new LiveSessionError(
               /timed? ?out/i.test(error.message)
                 ? "live_connect_timeout"
                 : "live_connect_failed",
               true,
             ),
-          ),
-        );
+          );
+        const onClose = () =>
+          finish(
+            isVoiceAirgapBlockedUrl(urlString)
+              ? new LiveSessionError("airgap_blocked", false)
+              : new LiveSessionError("live_socket_closed", true),
+          );
+        socket.once("open", onOpen);
+        socket.once("unexpected-response", onUnexpectedResponse);
+        socket.once("error", onError);
+        socket.once("close", onClose);
+        unwatchAirgap = watchVoiceCloudSocket(socket, urlString);
+        if (settled) {
+          unwatchAirgap();
+          unwatchAirgap = undefined;
+        }
       });
     } catch (error) {
+      unwatchAirgap?.();
+      unwatchAirgap = undefined;
+      socket.on("error", () => undefined);
       socket.terminate();
       throw error;
     }
-    const session = new XaiLiveSession(socket, options.audioTransport);
+    const session = new XaiLiveSession(
+      socket,
+      urlString,
+      options.audioTransport,
+      unwatchAirgap,
+    );
     try {
       await session.configure({ ...options, ...(await setup) });
     } catch (error) {
+      session.end();
       socket.terminate();
       throw error;
     }
@@ -1203,6 +1248,8 @@ export class XaiLiveSession implements LiveSession {
 
   private end() {
     this.ended = true;
+    this.#unwatchAirgap?.();
+    this.#unwatchAirgap = undefined;
     this.wake();
   }
 

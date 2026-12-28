@@ -1654,10 +1654,15 @@ func TestProgressPublishDoesNotBlockSnapshotOrClose(t *testing.T) {
 		})
 		// Background Kit sync can briefly hold refreshMu. Require the lock
 		// acquisition to complete while phaseStarted is still blocked in Publish.
+		var refreshSnap *wire.LocalModelsSnapshot
 		assertCompletes(t, "Refresh lock acquisition during phaseStarted", func() {
 			lib.refreshMu.Lock()
-			lib.refreshMu.Unlock()
+			defer lib.refreshMu.Unlock()
+			refreshSnap = lib.Snapshot()
 		})
+		if refreshSnap == nil {
+			t.Error("Snapshot returned nil while holding refreshMu")
+		}
 		assertCompletes(t, "Close during phaseStarted", func() {
 			lib.Close()
 		})

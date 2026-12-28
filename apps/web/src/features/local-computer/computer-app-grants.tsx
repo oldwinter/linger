@@ -17,6 +17,45 @@ import {
 import { ComputerRow, RowMark } from "./computer-row";
 import { computersMessages } from "./computers.messages";
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeAppGrants<
+  T extends {
+    id: string;
+    app_name: string;
+    bundle_id: string;
+    agent_display_name: string;
+  },
+>(raw: unknown): T[] {
+  if (!Array.isArray(raw)) return [];
+  const normalized: T[] = [];
+  for (const entry of raw) {
+    if (!isPlainObject(entry)) continue;
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    if (!id) continue;
+    const bundleId =
+      typeof entry.bundle_id === "string" ? entry.bundle_id.trim() : "";
+    const appName =
+      typeof entry.app_name === "string" && entry.app_name.trim()
+        ? entry.app_name.trim()
+        : bundleId || id;
+    const agentDisplayName =
+      typeof entry.agent_display_name === "string"
+        ? entry.agent_display_name.trim()
+        : "";
+    normalized.push({
+      ...(entry as T),
+      agent_display_name: agentDisplayName,
+      app_name: appName,
+      bundle_id: bundleId,
+      id,
+    });
+  }
+  return normalized;
+}
+
 /** Persistent per-app desktop grants on one Local Computer, with Revoke actions. */
 export function ComputerAppGrants({
   computerId,
@@ -62,7 +101,7 @@ export function ComputerAppGrants({
     },
   });
 
-  const items = Array.isArray(grants.data?.items) ? grants.data.items : [];
+  const items = normalizeAppGrants<AppGrantItem>(grants.data?.items);
   // Nothing granted yet is nothing to show; the Access list just omits it.
   if (items.length === 0 && !grants.isError && !revokeMutation.isError) {
     return null;

@@ -351,6 +351,7 @@ export class VoiceTrackWorker {
         ctx.shutdown("voice publisher absent");
       }
     }, 1_000);
+    idleTimer.unref?.();
     ctx.addShutdownCallback(async () => {
       clearInterval(idleTimer);
       this.shutdownDeadlineMs = Date.now() + shutdownFlushTimeoutMs;
@@ -425,18 +426,25 @@ export class VoiceTrackWorker {
       publisherGeneration,
     );
     try {
+      const opening = this.dictation
+        ? DictationASRStream.open(
+            this.asr,
+            controller.signal,
+            this.dictationFlushTimeoutMs,
+          )
+        : this.asr.open(controller.signal);
       const opened = await withTimeout<ASRStream>(
-        this.dictation
-          ? DictationASRStream.open(
-              this.asr,
-              controller.signal,
-              this.dictationFlushTimeoutMs,
-            )
-          : this.asr.open(controller.signal),
+        opening,
         5_000,
         "ASR connection timed out",
         "asr_connect_timeout",
-      );
+      ).catch((error: unknown) => {
+        // Abort the in-flight open immediately and close any stream that
+        // resolves after the connect timeout so sockets and timers never leak.
+        controller.abort();
+        void opening.then((late) => late.close()).catch(() => undefined);
+        throw error;
+      });
       asr = opened;
       if (asr instanceof DictationASRStream) current.dictation = asr;
       if (publisherGeneration > 0) {
@@ -787,14 +795,20 @@ export class VoiceTrackWorker {
       ).catch(() => undefined);
     }
     await asr?.close().catch(() => undefined);
-    await Promise.race([
-      audioTask?.catch(() => undefined) ?? Promise.resolve(),
-      new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
-    ]);
-    await Promise.race([
-      eventTask?.catch(() => undefined) ?? Promise.resolve(),
-      new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
-    ]);
+    if (audioTask) {
+      await withTimeout(
+        audioTask.catch(() => undefined),
+        1_000,
+        "Voice audio task drain timed out",
+      ).catch(() => undefined);
+    }
+    if (eventTask) {
+      await withTimeout(
+        eventTask.catch(() => undefined),
+        1_000,
+        "Voice event task drain timed out",
+      ).catch(() => undefined);
+    }
   }
 
   private async forwardEvents(
@@ -1395,6 +1409,8 @@ export const withTimeout = async <T>(
   message: string,
   code?: string,
 ): Promise<T> => {
+  // Prevent unhandled rejections if `task` fails after the timeout rejects.
+  void task.catch(() => undefined);
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -1408,7 +1424,7 @@ export const withTimeout = async <T>(
       }),
     ]);
   } finally {
-    if (timeout) clearTimeout(timeout);
+    if (timeout !== undefined) clearTimeout(timeout);
   }
 };
 

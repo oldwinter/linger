@@ -7,6 +7,7 @@ import {
   screen,
   session,
   type IpcMainEvent,
+  type RenderProcessGoneDetails,
 } from "electron";
 
 import { GLOBAL_DICTATION_CAPSULE_IPC } from "../../shared/global-dictation-api.js";
@@ -14,6 +15,7 @@ import capsuleHtml from "../../shell/global-dictation-capsule-lingerx.html";
 import { attachAirgapSessionGuard } from "../airgap-guard.js";
 import { markTransientOverlayWindow } from "../dock-visibility-lingerx.js";
 import { headlessDisplay } from "../headless.js";
+import type { Logger } from "../log.js";
 import type { VoiceWindowArea, VoiceWindowPlatform } from "../voice-window.js";
 import {
   dictationCapsuleBounds,
@@ -36,14 +38,17 @@ export interface ElectronDictationCapsuleOptions {
   readonly preloadPath: string;
   readonly platform?: VoiceWindowPlatform;
   readonly callbacks: ElectronDictationCapsuleCallbacks;
+  readonly log?: Logger;
 }
 
 export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView {
   readonly #preloadPath: string;
   readonly #platform: VoiceWindowPlatform;
   readonly #callbacks: ElectronDictationCapsuleCallbacks;
+  readonly #log?: Logger;
 
   #window: BrowserWindow | null = null;
+  #detachWindowListeners: (() => void) | null = null;
   #visible = false;
   #expanded = false;
   #ready = false;
@@ -73,6 +78,7 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
     this.#preloadPath = options.preloadPath;
     this.#platform = options.platform ?? process.platform;
     this.#callbacks = options.callbacks;
+    this.#log = options.log;
   }
 
   showInactive(payload: GlobalDictationCapsulePayload): void {
@@ -130,6 +136,8 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
     this.#pendingPayload = null;
     this.#unbindIpc();
     this.#unbindScreen();
+    this.#detachWindowListeners?.();
+    this.#detachWindowListeners = null;
     if (this.#window && !this.#window.isDestroyed()) {
       this.#window.destroy();
     }
@@ -224,19 +232,76 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
 
     const wc = win.webContents;
     wc.setWindowOpenHandler(() => ({ action: "deny" }));
-    wc.on("will-navigate", (event) => event.preventDefault());
-    wc.on("will-attach-webview", (event) => event.preventDefault());
-    wc.once("did-finish-load", () => {
+    const preventNavigation = (event: Electron.Event): void =>
+      event.preventDefault();
+    const onDidFinishLoad = (): void => {
+      if (
+        this.#destroyed ||
+        this.#window !== win ||
+        win.isDestroyed() ||
+        wc.isDestroyed()
+      ) {
+        return;
+      }
       this.#ready = true;
-      if (this.#pendingPayload && !win.isDestroyed()) {
+      if (this.#pendingPayload) {
         wc.send(GLOBAL_DICTATION_CAPSULE_IPC.stateEvent, this.#pendingPayload);
       }
-    });
-    win.once("closed", () => {
+    };
+    const detachListeners = (): void => {
+      if (this.#detachWindowListeners === detachListeners) {
+        this.#detachWindowListeners = null;
+      }
+      if (!wc.isDestroyed()) {
+        wc.removeListener("will-navigate", preventNavigation);
+        wc.removeListener("will-attach-webview", preventNavigation);
+        wc.removeListener("did-finish-load", onDidFinishLoad);
+        wc.removeListener("render-process-gone", onRenderProcessGone);
+      }
+      if (!win.isDestroyed()) {
+        win.removeListener("closed", onClosed);
+      }
+    };
+    const onRenderProcessGone = (
+      _event: Electron.Event,
+      details?: RenderProcessGoneDetails,
+    ): void => {
+      if (this.#destroyed || this.#window !== win) return;
+      this.#log?.warn("global_dictation.capsule_render_process_gone", {
+        reason: details?.reason ?? "unknown",
+        ...(typeof details?.exitCode === "number"
+          ? { exit_code: details.exitCode }
+          : {}),
+      });
+      detachListeners();
       this.#window = null;
       this.#visible = false;
       this.#ready = false;
-    });
+      this.#pendingPayload = null;
+      if (!win.isDestroyed()) {
+        try {
+          win.destroy();
+        } catch {
+          // Ignore teardown errors on an already failing BrowserWindow.
+        }
+      }
+    };
+    const onClosed = (): void => {
+      detachListeners();
+      if (this.#window === win) {
+        this.#window = null;
+        this.#visible = false;
+        this.#ready = false;
+        this.#pendingPayload = null;
+      }
+    };
+
+    wc.on("will-navigate", preventNavigation);
+    wc.on("will-attach-webview", preventNavigation);
+    wc.once("did-finish-load", onDidFinishLoad);
+    wc.on("render-process-gone", onRenderProcessGone);
+    win.once("closed", onClosed);
+    this.#detachWindowListeners = detachListeners;
 
     this.#window = win;
     void win.loadURL(GLOBAL_DICTATION_CAPSULE_URL).catch(() => undefined);

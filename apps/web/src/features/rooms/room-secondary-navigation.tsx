@@ -42,7 +42,9 @@ import {
 } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { Spinner } from "@/components/ui/spinner";
+// LingerX: dynamic shell/python activity loading ring in sidebar rows.
+import { AgentActivityLoadingRing } from "./activity-ring-lingerx/agent-activity-loading-ring";
+import type { RoomRunningActivityKind } from "./activity-ring-lingerx/activity-ring-classifier";
 import { showToast } from "@/components/ui/toast-store";
 import { useCoreModuleEnabled } from "@/features/core-modules";
 import { jumpPath } from "@/features/jump/jump-path";
@@ -308,6 +310,7 @@ export function RoomSecondaryNavigation({
   failedRoomIds = [],
   failedRoomsByRoomId,
   runningCount,
+  runningRoomActivities,
   runningRoomIds = [],
   runningTasks = EMPTY_RUNNING_TASKS,
   runningTasksByRoom,
@@ -343,6 +346,8 @@ export function RoomSecondaryNavigation({
   failedRoomsByRoomId?: ReadonlyMap<string, TenantFailedRoomRun>;
   /** Unified deduplicated Action Center Running count. */
   runningCount?: number;
+  /** LingerX: server-classified bounded tool activity per running Room (shell/python). */
+  runningRoomActivities?: Readonly<Record<string, RoomRunningActivityKind>>;
   runningRoomIds?: readonly string[];
   runningTasks?: readonly TenantRunningTask[];
   runningTasksByRoom?: ReadonlyMap<string, readonly TenantRunningTask[]>;
@@ -1823,6 +1828,9 @@ export function RoomSecondaryNavigation({
                     accountId={accountId}
                     active={visibleAnotherMeRoom.id === activeRoomId}
                     activeRoomId={activeRoomId}
+                    activityKind={
+                      runningRoomActivities?.[visibleAnotherMeRoom.id]
+                    }
                     archivingSideChatId={archivingSideChatId}
                     canCreateSideChat={
                       layoutPolicy.showSecondarySidebarChannelTree &&
@@ -2492,6 +2500,9 @@ export function RoomSecondaryNavigation({
                                 ) : null}
                                 {!isGroupCollapsed ? (
                                   <RoomRowStatus
+                                    activityKind={
+                                      runningRoomActivities?.[room.id]
+                                    }
                                     duration={durationFor(room.id)}
                                     failed={
                                       failedRooms.has(room.id) &&
@@ -2822,6 +2833,7 @@ export function RoomSecondaryNavigation({
                       >
                         <DirectRoomLink
                           active={room.id === activeRoomId}
+                          activityKind={runningRoomActivities?.[room.id]}
                           activityLabel={parentActivityLabel}
                           activityTitle={parentActivityTitle}
                           computerIdentity={agentComputer}
@@ -3710,6 +3722,7 @@ function RoomRowTitle({
 
 function DirectRoomLink({
   active,
+  activityKind,
   activityLabel,
   activityTitle,
   computerIdentity,
@@ -3725,6 +3738,7 @@ function DirectRoomLink({
   tenantId,
 }: {
   active: boolean;
+  activityKind?: RoomRunningActivityKind;
   activityLabel?: string;
   activityTitle?: string;
   computerIdentity?: AgentComputerIdentity;
@@ -3812,6 +3826,7 @@ function DirectRoomLink({
           ) : null}
           {!hideStatus ? (
             <RoomRowStatus
+              activityKind={activityKind}
               duration={duration}
               failed={failed}
               room={room}
@@ -3873,6 +3888,7 @@ function AnotherMeCard({
   accountId,
   active,
   activeRoomId,
+  activityKind,
   archivingSideChatId,
   canCreateSideChat = false,
   channelRooms = [],
@@ -3907,6 +3923,7 @@ function AnotherMeCard({
   accountId?: string;
   active: boolean;
   activeRoomId?: string;
+  activityKind?: RoomRunningActivityKind;
   archivingSideChatId?: string | null;
   canCreateSideChat?: boolean;
   channelRooms?: readonly TeamHubRoomListItem[];
@@ -4325,8 +4342,11 @@ function AnotherMeCard({
           </span>
           {!isAnotherMeCollapsed ? (
             <RoomRowStatus
+              activityKind={activityKind}
               duration={duration}
               failed={failed && !failedRun}
+              onAccentSurface={active}
+              ringSize="md"
               room={room}
               working={working}
             />
@@ -4450,13 +4470,19 @@ function AnotherMeCard({
 }
 
 function RoomRowStatus({
+  activityKind,
   duration,
   failed = false,
+  onAccentSurface = false,
+  ringSize = "sidebar",
   room,
   working,
 }: {
+  activityKind?: RoomRunningActivityKind;
   duration?: WorkingDuration;
   failed?: boolean;
+  onAccentSurface?: boolean;
+  ringSize?: "sidebar" | "md";
   room: TeamHubRoomListItem;
   working: boolean;
 }) {
@@ -4482,19 +4508,16 @@ function RoomRowStatus({
               {duration.short}
             </span>
           ) : null}
-          <span className="flex size-4 shrink-0 items-center justify-center">
-            {working ? (
-              <span
-                aria-label={
-                  duration?.speech ?? t(roomListMessages.agentWorking)
-                }
-                className="flex text-app-muted"
-                role="img"
-                title={duration?.speech ?? t(roomListMessages.agentWorking)}
-              >
-                <Spinner size={14} />
-              </span>
-            ) : (
+          {working ? (
+            <AgentActivityLoadingRing
+              activity={activityKind ?? "thinking"}
+              data-testid={`room-activity-ring-${room.id}`}
+              onAccentSurface={onAccentSurface}
+              size={ringSize}
+              thinkingLabel={duration?.speech}
+            />
+          ) : (
+            <span className="flex size-4 shrink-0 items-center justify-center">
               <span
                 aria-label={t(roomListMessages.lastRunFailed)}
                 className="flex text-app-danger"
@@ -4503,8 +4526,8 @@ function RoomRowStatus({
               >
                 <Icon icon={AlertCircleIcon} size={14} />
               </span>
-            )}
-          </span>
+            </span>
+          )}
         </span>
       ) : null}
     </span>

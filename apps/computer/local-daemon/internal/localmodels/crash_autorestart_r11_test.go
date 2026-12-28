@@ -90,6 +90,7 @@ func TestR11DualUnsupportedSettles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewOMLXBackend: %v", err)
 		}
+		t.Cleanup(func() { _ = backend.Close(context.Background()) })
 		return backend
 	}
 
@@ -162,6 +163,7 @@ func TestR11StatusReadFailureNeverFalseSuccess(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewOMLXBackend: %v", err)
 			}
+			defer backend.Close(context.Background())
 			backend.loadPollInterval = 20 * time.Millisecond
 			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 			defer cancel()

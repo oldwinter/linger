@@ -9,9 +9,11 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"maps"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -237,8 +239,59 @@ func isProtectedMacWindowFocusTool(tool string) bool {
 	}
 }
 
+func isCuaElementInteractionTool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "click", "double_click", "right_click", "move_cursor", "drag", "type_text", "set_value", "scroll", "press_key", "hotkey":
+		return true
+	default:
+		return false
+	}
+}
+
+func parsePositiveIntValue(raw any) int {
+	switch v := raw.(type) {
+	case float64:
+		if v > 0 && v == float64(int(v)) {
+			return int(v)
+		}
+	case int:
+		if v > 0 {
+			return v
+		}
+	case int64:
+		if v > 0 {
+			return int(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func appendUniquePositiveInt(dst []int, value int) []int {
+	if value <= 0 || slices.Contains(dst, value) {
+		return dst
+	}
+	return append(dst, value)
+}
+
+func isEmptyDesktopIdentity(d *permission.Desktop) bool {
+	if d == nil {
+		return true
+	}
+	return d.App == "" && d.BundleID == "" && d.ProcessName == "" &&
+		d.ExeBase == "" && d.AUMID == "" && d.HostedExeBase == "" &&
+		d.HostedAUMID == "" && d.WMClass == ""
+}
+
 func matchProtectedMacAppRef(raw string) (bundleID, label string, matched bool) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
 	if trimmed == "" {
 		return "", "", false
 	}
@@ -249,8 +302,9 @@ func matchProtectedMacAppRef(raw string) (bundleID, label string, matched bool) 
 	if strings.ContainsAny(norm, `/\`) {
 		norm = strings.ToLower(windowsPathBase(trimmed))
 	}
+	norm = strings.TrimRight(norm, ". \t")
 	norm = strings.TrimSuffix(norm, ".app")
-	norm = strings.TrimSpace(norm)
+	norm = strings.TrimSpace(strings.TrimRight(norm, ". \t"))
 	if hit, ok := protectedMacAppNameAliases[norm]; ok {
 		return hit.bundleID, hit.label, true
 	}
@@ -306,11 +360,12 @@ func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string,
 		}
 		return nil
 	}
-	checkMap := func(actionTool string, m map[string]any) error {
-		if m == nil {
+	var checkMap func(actionTool string, m map[string]any, depth int) error
+	checkMap = func(actionTool string, m map[string]any, depth int) error {
+		if m == nil || depth > 4 {
 			return nil
 		}
-		if err := checkStringFields(m, "bundle_id", "bundleId"); err != nil {
+		if err := checkStringFields(m, "bundle_id", "bundleId", "app_id", "appId", "aumid"); err != nil {
 			return err
 		}
 		// Independently validate EVERY explicit pid, window_id, and
@@ -336,26 +391,33 @@ func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string,
 				resolvedAllowedTarget = true
 			}
 		}
-		if token, _ := m["element_token"].(string); strings.TrimSpace(token) != "" {
-			if key, ok := op.reads.window(token); ok {
-				if key.pid > 0 {
-					allowed, err := checkPID(int(key.pid))
-					if err != nil {
-						return err
+		for _, tokKey := range []string{"element_token", "elementToken"} {
+			if token, _ := m[tokKey].(string); strings.TrimSpace(token) != "" {
+				if key, ok := op.reads.window(token); ok {
+					if key.pid > 0 {
+						allowed, err := checkPID(int(key.pid))
+						if err != nil {
+							return err
+						}
+						if allowed {
+							resolvedAllowedTarget = true
+						}
 					}
-					if allowed {
-						resolvedAllowedTarget = true
+					if key.window > 0 {
+						allowed, err := checkWindowID(int(key.window))
+						if err != nil {
+							return err
+						}
+						if allowed {
+							resolvedAllowedTarget = true
+						}
 					}
 				}
-				if key.window > 0 {
-					allowed, err := checkWindowID(int(key.window))
-					if err != nil {
-						return err
-					}
-					if allowed {
-						resolvedAllowedTarget = true
-					}
-				}
+			}
+		}
+		if targetMap, ok := m["target"].(map[string]any); ok {
+			if err := checkMap(actionTool, targetMap, depth+1); err != nil {
+				return err
 			}
 		}
 		// Never short-circuit app-targeting selectors when an allowed pid is
@@ -364,31 +426,32 @@ func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string,
 		// "Keychain Access"}}) must still be hard-denied, while element-action
 		// labels (click/type_text/scroll) and allowed-app window titles remain
 		// unblocked.
+		if err := checkStringFields(m, "app", "app_name", "application", "exe", "executable", "process", "process_name", "path", "launch_path", "target"); err != nil {
+			return err
+		}
 		switch {
 		case isProtectedMacAppLaunchOrControlTool(actionTool):
-			return checkStringFields(m, "name", "app", "app_name", "application", "path", "launch_path")
+			return checkStringFields(m, "name")
 		case isProtectedMacWindowFocusTool(actionTool):
-			if err := checkStringFields(m, "name", "app", "app_name", "application", "path", "launch_path"); err != nil {
+			if err := checkStringFields(m, "name"); err != nil {
 				return err
 			}
 			if !resolvedAllowedTarget {
 				return checkStringFields(m, "title")
 			}
-		case strings.EqualFold(strings.TrimSpace(actionTool), "run_script"):
-			return checkStringFields(m, "app", "app_name", "application")
 		}
 		return nil
 	}
-	if err := checkMap(tool, payload); err != nil {
+	if err := checkMap(tool, payload, 0); err != nil {
 		return err
 	}
 	if nested, ok := payload["args"].(map[string]any); ok {
-		if err := checkMap(tool, nested); err != nil {
+		if err := checkMap(tool, nested, 1); err != nil {
 			return err
 		}
 	}
 	if readStep, ok := payload["read"].(map[string]any); ok {
-		if err := checkMap("get_window_state", readStep); err != nil {
+		if err := checkMap("get_window_state", readStep, 1); err != nil {
 			return err
 		}
 	}
@@ -396,7 +459,7 @@ func (op *operation) checkProtectedMacArgsFast(ctx context.Context, tool string,
 		for _, item := range actions {
 			step, _ := item.(map[string]any)
 			stepTool := firstStringField(step, "tool", "action", "type")
-			if err := checkMap(stepTool, step); err != nil {
+			if err := checkMap(stepTool, step, 1); err != nil {
 				return err
 			}
 		}
@@ -441,6 +504,7 @@ func (op *operation) resolveCrossOSAppTarget(ctx context.Context, tool string, a
 }
 
 func (op *operation) resolveDarwinAppTargetForBlock(ctx context.Context, tool string, args json.RawMessage) *permission.Desktop {
+	ctx = withDarwinAppBundleLookupCache(ctx)
 	if tool == "get_desktop_state" || tool == "screenshot" {
 		if frontPID, err := frontmostPID(ctx); err == nil && frontPID > 0 {
 			if bundleID, appName, ok := pidAppIdentity(ctx, frontPID); ok {
@@ -453,6 +517,15 @@ func (op *operation) resolveDarwinAppTargetForBlock(ctx context.Context, tool st
 		}
 		return nil
 	}
+	var payload map[string]any
+	if json.Unmarshal(args, &payload) == nil && payload != nil {
+		// Sweep the union of all explicit macOS identifiers before falling back
+		// to resolveAppTarget so decoy bundle_id/pid/window_id fields or
+		// window-mismatch denials never mask a user-blocked or protected app.
+		if blocked := op.findBlockedDarwinTarget(ctx, tool, payload); blocked != nil {
+			return blocked
+		}
+	}
 	target := op.resolveAppTarget(ctx, tool, args)
 	if target != nil {
 		if target.ProcessName == "" && target.App != "" {
@@ -460,18 +533,206 @@ func (op *operation) resolveDarwinAppTargetForBlock(ctx context.Context, tool st
 		}
 		return target
 	}
-	// If launch_app named an app whose bundle could not be resolved locally,
-	// still check process_name block rules so blocked names are hard-denied.
-	if tool == "launch_app" {
-		var payload map[string]any
-		if json.Unmarshal(args, &payload) == nil && payload != nil {
-			name, _ := payload["name"].(string)
-			name = strings.TrimSpace(name)
-			if name != "" {
-				cand := &permission.Desktop{App: name, ProcessName: name}
+	return nil
+}
+
+func (op *operation) findBlockedDarwinTarget(ctx context.Context, tool string, payload map[string]any) *permission.Desktop {
+	if payload == nil {
+		return nil
+	}
+	if blocked := op.findBlockedDarwinStepTarget(ctx, tool, payload, 0); blocked != nil {
+		return blocked
+	}
+	if nested, ok := payload["args"].(map[string]any); ok {
+		if blocked := op.findBlockedDarwinStepTarget(ctx, tool, nested, 1); blocked != nil {
+			return blocked
+		}
+	}
+	if readStep, ok := payload["read"].(map[string]any); ok {
+		if blocked := op.findBlockedDarwinStepTarget(ctx, "get_window_state", readStep, 1); blocked != nil {
+			return blocked
+		}
+	}
+	if actions, ok := payload["actions"].([]any); ok {
+		for _, item := range actions {
+			step, _ := item.(map[string]any)
+			stepTool := firstStringField(step, "tool", "action", "type")
+			if blocked := op.findBlockedDarwinStepTarget(ctx, stepTool, step, 1); blocked != nil {
+				return blocked
+			}
+		}
+	}
+	if tool == "run_script" {
+		scriptBody := loadScriptBodyForBlockCheck(payload)
+		for _, match := range scriptGetAppLiteral.FindAllStringSubmatch(scriptBody, -1) {
+			if len(match) != 2 {
+				continue
+			}
+			if blocked := op.checkDarwinAppRefBlocked(ctx, match[1], true); blocked != nil {
+				return blocked
+			}
+		}
+		for _, match := range protectedMacScriptAppLiteral.FindAllStringSubmatch(scriptBody, -1) {
+			ref := firstNonEmptyCuaToken(match[1], match[2])
+			if blocked := op.checkDarwinAppRefBlocked(ctx, ref, true); blocked != nil {
+				return blocked
+			}
+		}
+	}
+	return nil
+}
+
+func stripMacAppSuffix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= 4 && strings.EqualFold(trimmed[len(trimmed)-4:], ".app") {
+		return strings.TrimSpace(trimmed[:len(trimmed)-4])
+	}
+	return trimmed
+}
+
+func (op *operation) checkDarwinAppRefBlocked(ctx context.Context, raw string, resolveByName bool) *permission.Desktop {
+	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if trimmed == "" {
+		return nil
+	}
+	if bundleID, label, matched := matchProtectedMacAppRef(trimmed); matched {
+		return &permission.Desktop{BundleID: bundleID, App: label, ProcessName: label}
+	}
+	base := windowsPathBase(trimmed)
+	appName := stripMacAppSuffix(base)
+	if appName == "" {
+		appName = trimmed
+	}
+	direct := &permission.Desktop{
+		BundleID:    trimmed,
+		App:         appName,
+		ProcessName: firstNonEmptyCuaToken(base, trimmed),
+	}
+	if op.isBlockedDesktopTarget(direct) {
+		return direct
+	}
+	if resolveByName {
+		if resolvedBundle, resolvedName, ok := lookupAppBundleByNameCached(ctx, trimmed); ok && strings.TrimSpace(resolvedBundle) != "" {
+			cand := &permission.Desktop{
+				BundleID:    strings.TrimSpace(resolvedBundle),
+				App:         firstNonEmptyCuaToken(resolvedName, appName),
+				ProcessName: firstNonEmptyCuaToken(resolvedName, appName),
+			}
+			if op.isBlockedDesktopTarget(cand) {
+				return cand
+			}
+		}
+	}
+	return nil
+}
+
+func (op *operation) findBlockedDarwinStepTarget(ctx context.Context, actionTool string, step map[string]any, depth int) *permission.Desktop {
+	if step == nil || depth > 4 {
+		return nil
+	}
+	var (
+		pids       []int
+		wids       []int
+		bundleRefs []string
+		appRefs    []string
+		nameRefs   []string
+	)
+	for _, k := range slices.Sorted(maps.Keys(step)) {
+		v := step[k]
+		if v == nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "pid":
+			pids = appendUniquePositiveInt(pids, parsePositiveIntValue(v))
+		case "window_id", "windowid":
+			wids = appendUniquePositiveInt(wids, parsePositiveIntValue(v))
+		case "element_token", "elementtoken":
+			if token, ok := v.(string); ok && strings.TrimSpace(token) != "" {
+				if key, found := op.reads.window(token); found {
+					pids = appendUniquePositiveInt(pids, int(key.pid))
+					wids = appendUniquePositiveInt(wids, int(key.window))
+				}
+			}
+		case "bundle_id", "bundleid", "app_id", "appid":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				bundleRefs = append(bundleRefs, s)
+			}
+		case "app", "app_name", "appname", "application", "exe", "executable", "process", "process_name", "processname", "path", "launch_path", "launchpath":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				appRefs = append(appRefs, s)
+			}
+		case "name":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				nameRefs = append(nameRefs, s)
+			}
+		case "target":
+			switch typed := v.(type) {
+			case string:
+				if strings.TrimSpace(typed) != "" {
+					appRefs = append(appRefs, typed)
+				}
+			case map[string]any:
+				if blocked := op.findBlockedDarwinStepTarget(ctx, actionTool, typed, depth+1); blocked != nil {
+					return blocked
+				}
+			}
+		}
+	}
+
+	for _, pid := range pids {
+		if bundleID, appName, ok := pidAppIdentity(ctx, pid); ok {
+			cand := &permission.Desktop{
+				BundleID:    strings.TrimSpace(bundleID),
+				App:         firstNonEmptyCuaToken(appName, bundleID),
+				ProcessName: firstNonEmptyCuaToken(appName, bundleID),
+			}
+			if op.isBlockedDesktopTarget(cand) {
+				return cand
+			}
+		}
+	}
+	for _, wid := range wids {
+		if ownerPID, found, err := windowOwnerPID(ctx, wid); err == nil && found && ownerPID > 0 {
+			if bundleID, appName, ok := pidAppIdentity(ctx, ownerPID); ok {
+				cand := &permission.Desktop{
+					BundleID:    strings.TrimSpace(bundleID),
+					App:         firstNonEmptyCuaToken(appName, bundleID),
+					ProcessName: firstNonEmptyCuaToken(appName, bundleID),
+				}
 				if op.isBlockedDesktopTarget(cand) {
 					return cand
 				}
+			}
+		}
+	}
+	for _, ref := range bundleRefs {
+		if blocked := op.checkDarwinAppRefBlocked(ctx, ref, false); blocked != nil {
+			return blocked
+		}
+	}
+	for _, ref := range appRefs {
+		if blocked := op.checkDarwinAppRefBlocked(ctx, ref, true); blocked != nil {
+			return blocked
+		}
+	}
+	includeName := !isCuaElementInteractionTool(actionTool)
+	if includeName {
+		for _, ref := range nameRefs {
+			if blocked := op.checkDarwinAppRefBlocked(ctx, ref, true); blocked != nil {
+				return blocked
+			}
+		}
+	}
+	if own, _ := step["agent_browser"].(bool); own {
+		if b, err := pickAgentBrowser(firstStringField(step, "bundle_id", "bundleId")); err == nil {
+			cand := &permission.Desktop{
+				BundleID:    b.Bundle,
+				App:         browserDisplayName(b),
+				ProcessName: browserDisplayName(b),
+			}
+			if op.isBlockedDesktopTarget(cand) {
+				return cand
 			}
 		}
 	}
@@ -490,7 +751,7 @@ func (op *operation) resolveWindowsAppTarget(ctx context.Context, tool string, a
 	case "get_desktop_state", "screenshot":
 		return op.resolveWindowsForegroundTarget(ctx)
 	default:
-		return op.resolveWindowsStepTarget(ctx, payload)
+		return op.resolveWindowsStepTargetForTool(ctx, tool, payload)
 	}
 }
 
@@ -499,143 +760,344 @@ func (op *operation) resolveWindowsForegroundTarget(ctx context.Context) *permis
 	if err != nil || (frontPID <= 0 && frontWID <= 0) {
 		return &permission.Desktop{SkipPerAppGate: true}
 	}
-	return windowsDesktopFromPIDAndWindow(int64(frontPID), frontWID)
-}
-
-func windowsDesktopFromPIDAndWindow(pid, wid int64) *permission.Desktop {
-	d := &permission.Desktop{SkipPerAppGate: true}
-	if wid > 0 {
-		id := windowsInspectWindow(pid, wid)
-		d.ExeBase = strings.TrimSpace(id.ExeBase)
-		d.AUMID = strings.TrimSpace(id.AUMID)
-		d.HostedExeBase = strings.TrimSpace(id.HostedExeBase)
-		d.HostedAUMID = strings.TrimSpace(id.HostedAUMID)
-		if pid <= 0 && id.PID > 0 {
-			pid = id.PID
-		}
-	}
-	if pid > 0 && d.ExeBase == "" {
-		d.ExeBase = strings.TrimSpace(windowsProcessExeBase(pid))
-	}
-	d.ProcessName = firstNonEmptyCuaToken(d.HostedExeBase, d.ExeBase)
-	d.App = d.ProcessName
-	return d
-}
-
-func (op *operation) resolveWindowsStepTarget(ctx context.Context, step map[string]any) *permission.Desktop {
-	if step == nil {
-		return op.resolveWindowsForegroundTarget(ctx)
-	}
-	var pid int64
-	if pids := positiveIntFields(step, "pid"); len(pids) > 0 {
-		pid = int64(pids[0])
-	}
-	var wid int64
-	if wids := positiveIntFields(step, "window_id", "windowId"); len(wids) > 0 {
-		wid = int64(wids[0])
-	}
-	if token, _ := step["element_token"].(string); token != "" {
-		if key, ok := op.reads.window(token); ok {
-			if pid == 0 && key.pid > 0 {
-				pid = key.pid
-			}
-			if wid == 0 && key.window > 0 {
-				wid = key.window
-			}
-		}
-	}
-
-	var d *permission.Desktop
-	if pid > 0 || wid > 0 {
-		d = windowsDesktopFromPIDAndWindow(pid, wid)
-	} else {
-		d = &permission.Desktop{SkipPerAppGate: true}
-	}
-	if appName := firstStringField(step, "app", "name", "exe"); appName != "" {
-		if d.App == "" {
-			d.App = appName
-		}
-		if d.ProcessName == "" {
-			d.ProcessName = appName
-		}
-		if d.ExeBase == "" && strings.HasSuffix(strings.ToLower(appName), ".exe") {
-			d.ExeBase = appName
-		}
-	}
-	if aumid := firstStringField(step, "aumid"); aumid != "" {
-		if d.AUMID == "" {
-			d.AUMID = aumid
-		}
-	}
-	if bundle := firstStringField(step, "bundle_id", "bundleId"); bundle != "" {
-		if d.BundleID == "" {
-			d.BundleID = bundle
-		}
-		if d.AUMID == "" && strings.Contains(bundle, "!") {
-			d.AUMID = bundle
-		}
-	}
-	for _, key := range []string{"path", "launch_path"} {
-		rawPath := firstStringField(step, key)
-		if rawPath == "" {
-			continue
-		}
-		base := windowsPathBase(rawPath)
-		cand := &permission.Desktop{SkipPerAppGate: true}
-		if base != "" {
-			cand.ExeBase = base
-			cand.ProcessName = base
-			cand.App = base
-		}
-		if strings.Contains(rawPath, "!") {
-			cand.AUMID = rawPath
-		}
-		// Immediately surface any blocked path/launch_path so pairing an
-		// allowed path with a blocked launch_path (or vice versa) never bypasses.
+	cands := windowsDesktopCandidatesFromPIDAndWindow(int64(frontPID), frontWID)
+	for _, cand := range cands {
 		if op.isBlockedDesktopTarget(cand) {
 			return cand
 		}
-		if base != "" {
-			if d.ExeBase == "" {
-				d.ExeBase = base
-			} else if !strings.EqualFold(d.ExeBase, base) && d.HostedExeBase == "" {
-				d.HostedExeBase = base
-			}
-			if d.ProcessName == "" {
-				d.ProcessName = base
-			}
-			if d.App == "" {
-				d.App = base
-			}
-		}
-		if strings.Contains(rawPath, "!") {
-			if d.AUMID == "" {
-				d.AUMID = rawPath
-			} else if !strings.EqualFold(d.AUMID, rawPath) && d.HostedAUMID == "" {
-				d.HostedAUMID = rawPath
+	}
+	if len(cands) > 0 {
+		return cands[0]
+	}
+	return &permission.Desktop{SkipPerAppGate: true}
+}
+
+func windowsDesktopCandidatesFromWindowID(wid int64) []*permission.Desktop {
+	if wid <= 0 {
+		return nil
+	}
+	// Pass 0 for pid so a caller-supplied decoy pid cannot contaminate HWND
+	// inspection results.
+	id := windowsInspectWindow(0, wid)
+	var out []*permission.Desktop
+	d := &permission.Desktop{
+		ExeBase:        strings.TrimSpace(id.ExeBase),
+		AUMID:          strings.TrimSpace(id.AUMID),
+		HostedExeBase:  strings.TrimSpace(id.HostedExeBase),
+		HostedAUMID:    strings.TrimSpace(id.HostedAUMID),
+		SkipPerAppGate: true,
+	}
+	d.ProcessName = firstNonEmptyCuaToken(d.HostedExeBase, d.ExeBase)
+	d.App = d.ProcessName
+	if !isEmptyDesktopIdentity(d) {
+		out = append(out, d)
+	}
+	if id.PID > 0 && d.ExeBase == "" {
+		out = append(out, windowsDesktopCandidatesFromPID(id.PID)...)
+	}
+	if id.HostedPID > 0 && d.HostedExeBase == "" {
+		out = append(out, windowsDesktopCandidatesFromPID(id.HostedPID)...)
+	}
+	for _, exe := range []string{d.HostedExeBase, d.ExeBase} {
+		if exe != "" && !isApplicationFrameHostName(exe) {
+			if spec := resolveCanonicalWindowsAppSpec(exe); spec != nil {
+				out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
 			}
 		}
 	}
-	if d.App == "" && d.ProcessName == "" && d.ExeBase == "" && d.AUMID == "" && d.HostedExeBase == "" && d.HostedAUMID == "" && d.BundleID == "" {
+	return out
+}
+
+func windowsDesktopCandidatesFromPID(pid int64) []*permission.Desktop {
+	if pid <= 0 {
+		return nil
+	}
+	exe := strings.TrimSpace(windowsProcessExeBase(pid))
+	aumid := strings.TrimSpace(windowsProcessAUMID(pid))
+	if exe == "" && aumid == "" {
+		return nil
+	}
+	var out []*permission.Desktop
+	d := &permission.Desktop{
+		App:            exe,
+		ProcessName:    exe,
+		ExeBase:        exe,
+		AUMID:          aumid,
+		SkipPerAppGate: true,
+	}
+	out = append(out, d)
+	if exe != "" && !isApplicationFrameHostName(exe) {
+		if spec := resolveCanonicalWindowsAppSpec(exe); spec != nil {
+			out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+		}
+	}
+	if aumid != "" {
+		if spec := resolveCanonicalWindowsAppSpec(aumid); spec != nil {
+			out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+		}
+	}
+	return out
+}
+
+func windowsDesktopCandidatesFromPIDAndWindow(pid, wid int64) []*permission.Desktop {
+	var out []*permission.Desktop
+	if wid > 0 {
+		out = append(out, windowsDesktopCandidatesFromWindowID(wid)...)
+	}
+	if pid > 0 {
+		out = append(out, windowsDesktopCandidatesFromPID(pid)...)
+	}
+	return out
+}
+
+func windowsDesktopCandidatesFromString(raw string, expandCanonical bool) []*permission.Desktop {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var out []*permission.Desktop
+	base := windowsPathBase(trimmed)
+	aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed)
+	if aumid == "" && strings.Contains(base, "!") {
+		aumid = base
+	}
+	unquoted := strings.Trim(trimmed, `"'`)
+	cand := &permission.Desktop{
+		App:            firstNonEmptyCuaToken(base, unquoted),
+		ProcessName:    firstNonEmptyCuaToken(base, unquoted),
+		ExeBase:        base,
+		AUMID:          firstNonEmptyCuaToken(aumid, unquoted),
+		BundleID:       unquoted,
+		SkipPerAppGate: true,
+	}
+	out = append(out, cand)
+	if unquoted != "" && !strings.EqualFold(unquoted, cand.ProcessName) {
+		out = append(out, &permission.Desktop{
+			App:            unquoted,
+			ProcessName:    unquoted,
+			AUMID:          firstNonEmptyCuaToken(aumid, unquoted),
+			BundleID:       unquoted,
+			SkipPerAppGate: true,
+		})
+	}
+	if expandCanonical {
+		if spec := resolveCanonicalWindowsAppSpec(trimmed); spec != nil {
+			out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+		}
+		if base != "" && !strings.EqualFold(base, trimmed) {
+			if spec := resolveCanonicalWindowsAppSpec(base); spec != nil {
+				out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+			}
+		}
+	}
+	return out
+}
+
+func windowsDesktopCandidatesFromLaunchArgValues(raw any) []*permission.Desktop {
+	var items []string
+	switch typed := raw.(type) {
+	case []any:
+		for _, entry := range typed {
+			if s, ok := entry.(string); ok {
+				items = append(items, s)
+			}
+		}
+	case []string:
+		items = typed
+	default:
+		return nil
+	}
+	var out []*permission.Desktop
+	for _, item := range items {
+		trimmed := strings.Trim(strings.TrimSpace(item), `"'`)
+		if trimmed == "" {
+			continue
+		}
+		if aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed); aumid != "" {
+			out = append(out, &permission.Desktop{
+				AUMID:          aumid,
+				SkipPerAppGate: true,
+			})
+			if spec := resolveCanonicalWindowsAppSpec(aumid); spec != nil {
+				out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+			}
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if scheme, _, hasColon := strings.Cut(lower, ":"); hasColon {
+			switch scheme {
+			case "ms-settings", "calculator", "ms-calculator", "ms-photos":
+				if spec := resolveCanonicalWindowsAppSpec(trimmed); spec != nil {
+					out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func windowsAgentBrowserDesktopCandidates(selector string) []*permission.Desktop {
+	switch normalizeWindowsBrowserSelector(selector) {
+	case "windows.chrome":
+		return []*permission.Desktop{{App: "Chrome", ProcessName: "chrome.exe", ExeBase: "chrome.exe", BundleID: "com.google.Chrome", SkipPerAppGate: true}}
+	case "windows.edge":
+		return []*permission.Desktop{{App: "Edge", ProcessName: "msedge.exe", ExeBase: "msedge.exe", BundleID: "com.microsoft.edgemac", SkipPerAppGate: true}}
+	case "windows.firefox":
+		return []*permission.Desktop{{App: "Firefox", ProcessName: "firefox.exe", ExeBase: "firefox.exe", BundleID: "org.mozilla.firefox", SkipPerAppGate: true}}
+	default:
+		return nil
+	}
+}
+
+func (op *operation) collectWindowsStepCandidates(tool string, step map[string]any, depth int) []*permission.Desktop {
+	if step == nil || depth > 4 {
+		return nil
+	}
+	var (
+		pids        []int
+		wids        []int
+		stringRefs  []string
+		nameRefs    []string
+		hasRole     bool
+		out         []*permission.Desktop
+		agentBrowse bool
+	)
+	for _, k := range slices.Sorted(maps.Keys(step)) {
+		v := step[k]
+		if v == nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "pid":
+			pids = appendUniquePositiveInt(pids, parsePositiveIntValue(v))
+		case "window_id", "windowid":
+			wids = appendUniquePositiveInt(wids, parsePositiveIntValue(v))
+		case "element_token", "elementtoken":
+			if token, ok := v.(string); ok && strings.TrimSpace(token) != "" {
+				if key, found := op.reads.window(token); found {
+					pids = appendUniquePositiveInt(pids, int(key.pid))
+					wids = appendUniquePositiveInt(wids, int(key.window))
+				}
+			}
+		case "role":
+			if s, ok := v.(string); !ok || strings.TrimSpace(s) != "" {
+				hasRole = true
+			}
+		case "agent_browser":
+			if b, ok := v.(bool); ok && b {
+				agentBrowse = true
+			}
+		case "app", "app_name", "appname", "application",
+			"exe", "executable", "process", "process_name", "processname",
+			"path", "launch_path", "launchpath",
+			"aumid", "bundle_id", "bundleid", "app_id", "appid":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				stringRefs = append(stringRefs, s)
+			}
+		case "name":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				nameRefs = append(nameRefs, s)
+			}
+		case "target":
+			switch typed := v.(type) {
+			case string:
+				if strings.TrimSpace(typed) != "" {
+					stringRefs = append(stringRefs, typed)
+				}
+			case map[string]any:
+				out = append(out, op.collectWindowsStepCandidates(tool, typed, depth+1)...)
+			}
+		}
+	}
+
+	for _, wid := range wids {
+		out = append(out, windowsDesktopCandidatesFromWindowID(int64(wid))...)
+	}
+	for _, pid := range pids {
+		out = append(out, windowsDesktopCandidatesFromPID(int64(pid))...)
+	}
+	for _, ref := range stringRefs {
+		out = append(out, windowsDesktopCandidatesFromString(ref, true)...)
+	}
+	includeName := !isCuaElementInteractionTool(tool) || (len(pids) == 0 && len(wids) == 0 && !hasRole)
+	if includeName {
+		for _, ref := range nameRefs {
+			out = append(out, windowsDesktopCandidatesFromString(ref, true)...)
+		}
+	}
+
+	lowerTool := strings.ToLower(strings.TrimSpace(tool))
+	if lowerTool == "launch_app" || lowerTool == "open_application" || lowerTool == "" {
+		if selector := windowsLaunchSelector(step); selector != "" {
+			if spec := resolveCanonicalWindowsAppSpec(selector); spec != nil {
+				for _, attempt := range buildWindowsLaunchAttempts(step, spec) {
+					for _, key := range []string{"aumid", "bundle_id", "name", "path", "launch_path"} {
+						if s, ok := attempt[key].(string); ok && strings.TrimSpace(s) != "" {
+							out = append(out, windowsDesktopCandidatesFromString(s, false)...)
+						}
+					}
+				}
+			}
+		}
+		out = append(out, windowsDesktopCandidatesFromLaunchArgValues(step["urls"])...)
+		out = append(out, windowsDesktopCandidatesFromLaunchArgValues(step["additional_arguments"])...)
+		if agentBrowse {
+			for _, ref := range append(slices.Clone(stringRefs), nameRefs...) {
+				out = append(out, windowsAgentBrowserDesktopCandidates(ref)...)
+			}
+		}
+	}
+	return out
+}
+
+func (op *operation) resolveWindowsStepTargetForTool(ctx context.Context, tool string, step map[string]any) *permission.Desktop {
+	if step == nil {
 		return op.resolveWindowsForegroundTarget(ctx)
 	}
-	return d
+	cands := op.collectWindowsStepCandidates(tool, step, 0)
+	for _, cand := range cands {
+		if op.isBlockedDesktopTarget(cand) {
+			return cand
+		}
+	}
+	if len(cands) > 0 {
+		return cands[0]
+	}
+	return op.resolveWindowsForegroundTarget(ctx)
+}
+
+// checkBlockedWindowsLaunchAttempts enforces blocked-app rules across both the
+// original launch_app payload and every post-expansion attempt generated by
+// buildWindowsLaunchAttempts before any Windows driver RPC runs.
+func (op *operation) checkBlockedWindowsLaunchAttempts(ctx context.Context, arguments map[string]any, attempts []map[string]any) error {
+	if op == nil {
+		return nil
+	}
+	store := op.blockedAppsStore()
+	if store == nil || !store.HasRulesOrFailClosed() {
+		return nil
+	}
+	if store.IsFailClosed() {
+		return codedErrorf(
+			permission.CodeCuaAppBlockedByUser,
+			"%s: %w",
+			permission.FormatCuaAppBlockedMessage("", true),
+			errNotSent,
+		)
+	}
+	if err := op.blockedTargetError(op.resolveWindowsStepTargetForTool(ctx, "launch_app", arguments)); err != nil {
+		return err
+	}
+	for _, attempt := range attempts {
+		if err := op.blockedTargetError(op.resolveWindowsStepTargetForTool(ctx, "launch_app", attempt)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func windowsPathBase(raw string) string {
-	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
-	if trimmed == "" {
-		return ""
-	}
-	normalized := strings.ReplaceAll(trimmed, `\`, "/")
-	normalized = strings.TrimRight(normalized, "/")
-	if normalized == "" {
-		return ""
-	}
-	if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
-		return strings.TrimSpace(normalized[idx+1:])
-	}
-	return normalized
+	return permission.NormalizeWindowsAppPathBase(raw)
 }
 
 func windowsWindowIdentityToCuaApp(w windowsWindowIdentity) permission.CuaAppIdentity {
@@ -718,10 +1180,10 @@ func (op *operation) recheckWindowsPostCaptureBlocked(ctx context.Context, tool 
 			errNotSent,
 		)
 	}
-	if tool == "get_desktop_state" || tool == "screenshot" || arguments == nil || arguments["window_id"] == nil {
+	if tool == "get_desktop_state" || tool == "screenshot" || arguments == nil || (arguments["window_id"] == nil && arguments["windowId"] == nil) {
 		return op.checkWindowsWholeScreenCaptureBlocked(ctx)
 	}
-	return op.blockedTargetError(op.resolveWindowsStepTarget(ctx, arguments))
+	return op.blockedTargetError(op.resolveWindowsStepTargetForTool(ctx, tool, arguments))
 }
 
 func resultContainsImage(result json.RawMessage) bool {
@@ -753,7 +1215,8 @@ func (op *operation) resolveWindowsRunActionsTarget(ctx context.Context, payload
 	if actions, ok := payload["actions"].([]any); ok {
 		for _, item := range actions {
 			step, _ := item.(map[string]any)
-			t := op.resolveWindowsStepTarget(ctx, step)
+			stepTool := firstStringField(step, "tool", "action", "type")
+			t := op.resolveWindowsStepTargetForTool(ctx, stepTool, step)
 			if first == nil && t != nil {
 				first = t
 			}
@@ -763,7 +1226,7 @@ func (op *operation) resolveWindowsRunActionsTarget(ctx context.Context, payload
 		}
 	}
 	if readStep, ok := payload["read"].(map[string]any); ok && len(readStep) > 0 {
-		t := op.resolveWindowsStepTarget(ctx, readStep)
+		t := op.resolveWindowsStepTargetForTool(ctx, "get_window_state", readStep)
 		if op.isBlockedDesktopTarget(t) {
 			return t
 		}
@@ -783,7 +1246,7 @@ func (op *operation) resolveWindowsRunScriptTarget(ctx context.Context, payload 
 	}
 	var first *permission.Desktop
 	if scriptArgs, ok := payload["args"].(map[string]any); ok && len(scriptArgs) > 0 {
-		t := op.resolveWindowsStepTarget(ctx, scriptArgs)
+		t := op.resolveWindowsStepTargetForTool(ctx, "run_script", scriptArgs)
 		if op.isBlockedDesktopTarget(t) {
 			return t
 		}
@@ -798,19 +1261,13 @@ func (op *operation) resolveWindowsRunScriptTarget(ctx context.Context, payload 
 		if ref == "" {
 			continue
 		}
-		cand := &permission.Desktop{
-			App:            ref,
-			ProcessName:    ref,
-			ExeBase:        ref,
-			AUMID:          ref,
-			BundleID:       ref,
-			SkipPerAppGate: true,
-		}
-		if op.isBlockedDesktopTarget(cand) {
-			return cand
-		}
-		if first == nil {
-			first = cand
+		for _, cand := range windowsDesktopCandidatesFromString(ref, true) {
+			if op.isBlockedDesktopTarget(cand) {
+				return cand
+			}
+			if first == nil {
+				first = cand
+			}
 		}
 	}
 	if first != nil {
@@ -1047,11 +1504,12 @@ func (op *operation) resolveLinuxAppTarget(ctx context.Context, tool string, arg
 	switch tool {
 	case "run_actions":
 		if payload != nil {
+			var first *permission.Desktop
 			if actions, ok := payload["actions"].([]any); ok {
-				var first *permission.Desktop
 				for _, item := range actions {
 					step, _ := item.(map[string]any)
-					t := op.resolveLinuxStepTarget(step, windows)
+					stepTool := firstStringField(step, "tool", "action", "type")
+					t := op.resolveLinuxStepTargetForTool(stepTool, step, windows)
 					if first == nil && t != nil {
 						first = t
 					}
@@ -1059,16 +1517,25 @@ func (op *operation) resolveLinuxAppTarget(ctx context.Context, tool string, arg
 						return t
 					}
 				}
-				if first != nil {
-					return first
+			}
+			if readStep, ok := payload["read"].(map[string]any); ok && len(readStep) > 0 {
+				t := op.resolveLinuxStepTargetForTool("get_window_state", readStep, windows)
+				if op.isBlockedDesktopTarget(t) {
+					return t
 				}
+				if first == nil {
+					first = t
+				}
+			}
+			if first != nil {
+				return first
 			}
 		}
 		return &permission.Desktop{SkipPerAppGate: true}
 	case "run_script":
 		var first *permission.Desktop
 		if scriptArgs, ok := payload["args"].(map[string]any); ok && len(scriptArgs) > 0 {
-			t := op.resolveLinuxStepTarget(scriptArgs, windows)
+			t := op.resolveLinuxStepTargetForTool("run_script", scriptArgs, windows)
 			if op.isBlockedDesktopTarget(t) {
 				return t
 			}
@@ -1082,10 +1549,11 @@ func (op *operation) resolveLinuxAppTarget(ctx context.Context, tool string, arg
 			if ref == "" {
 				continue
 			}
+			base := windowsPathBase(ref)
 			cand := &permission.Desktop{
-				App:            ref,
-				ProcessName:    ref,
-				WMClass:        ref,
+				App:            firstNonEmptyCuaToken(base, ref),
+				ProcessName:    firstNonEmptyCuaToken(base, ref),
+				WMClass:        firstNonEmptyCuaToken(base, ref),
 				SkipPerAppGate: true,
 			}
 			if op.isBlockedDesktopTarget(cand) {
@@ -1111,7 +1579,7 @@ func (op *operation) resolveLinuxAppTarget(ctx context.Context, tool string, arg
 		}
 		return resolveLinuxActiveDesktop(windows)
 	default:
-		return op.resolveLinuxStepTarget(payload, windows)
+		return op.resolveLinuxStepTargetForTool(tool, payload, windows)
 	}
 }
 
@@ -1135,77 +1603,162 @@ func linuxDesktopFromWindow(w linuxWindowInfo) *permission.Desktop {
 	}
 }
 
-func (op *operation) resolveLinuxStepTarget(step map[string]any, windows []linuxWindowInfo) *permission.Desktop {
-	if step == nil {
-		return resolveLinuxActiveDesktop(windows)
-	}
-	if wids := positiveIntFields(step, "window_id", "windowId"); len(wids) > 0 {
-		for _, w := range windows {
-			if w.WindowID == int64(wids[0]) {
-				return linuxDesktopFromWindow(w)
+func linuxTopWindowAtPoint(windows []linuxWindowInfo, x, y int) *linuxWindowInfo {
+	var top *linuxWindowInfo
+	for i := range windows {
+		w := windows[i]
+		if (!w.IsOnScreen && !w.Active) || w.Bounds == nil {
+			continue
+		}
+		if pointInLinuxBounds(w.Bounds, x, y) {
+			if top == nil || linuxWindowHigherInStack(w, *top) {
+				cp := w
+				top = &cp
 			}
 		}
 	}
-	if pids := positiveIntFields(step, "pid"); len(pids) > 0 {
-		for _, w := range windows {
-			if w.PID == pids[0] {
-				return linuxDesktopFromWindow(w)
-			}
-		}
+	return top
+}
+
+func (op *operation) collectLinuxStepCandidates(tool string, step map[string]any, windows []linuxWindowInfo, depth int) []*permission.Desktop {
+	if step == nil || depth > 4 {
+		return nil
 	}
-	explicitApp := firstStringField(step, "application", "app", "name", "wm_class", "class", "bundle_id")
-	if explicitApp != "" {
-		for _, w := range windows {
-			if matchesLinuxAppName(w.AppName, explicitApp) || matchesLinuxAppName(w.Class, explicitApp) || matchesLinuxAppName(w.WMClass, explicitApp) {
-				d := linuxDesktopFromWindow(w)
-				if op.isBlockedDesktopTarget(d) {
-					return d
+	var (
+		wids     []int
+		pids     []int
+		appRefs  []string
+		nameRefs []string
+		titles   []string
+		hasRole  bool
+		out      []*permission.Desktop
+	)
+	for _, k := range slices.Sorted(maps.Keys(step)) {
+		v := step[k]
+		if v == nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "window_id", "windowid":
+			wids = appendUniquePositiveInt(wids, parsePositiveIntValue(v))
+		case "pid":
+			pids = appendUniquePositiveInt(pids, parsePositiveIntValue(v))
+		case "element_token", "elementtoken":
+			if token, ok := v.(string); ok && strings.TrimSpace(token) != "" {
+				if key, found := op.reads.window(token); found {
+					pids = appendUniquePositiveInt(pids, int(key.pid))
+					wids = appendUniquePositiveInt(wids, int(key.window))
 				}
 			}
-		}
-		return &permission.Desktop{
-			App:            explicitApp,
-			ProcessName:    explicitApp,
-			WMClass:        explicitApp,
-			BundleID:       explicitApp,
-			SkipPerAppGate: true,
+		case "role":
+			if s, ok := v.(string); !ok || strings.TrimSpace(s) != "" {
+				hasRole = true
+			}
+		case "application", "app", "app_name", "appname", "wm_class", "wmclass", "class",
+			"bundle_id", "bundleid", "exe", "executable", "process", "process_name", "processname",
+			"path", "launch_path", "launchpath":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				appRefs = append(appRefs, s)
+			}
+		case "name":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				nameRefs = append(nameRefs, s)
+			}
+		case "title":
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				titles = append(titles, s)
+			}
+		case "target":
+			switch typed := v.(type) {
+			case string:
+				if strings.TrimSpace(typed) != "" {
+					appRefs = append(appRefs, typed)
+				}
+			case map[string]any:
+				out = append(out, op.collectLinuxStepCandidates(tool, typed, windows, depth+1)...)
+			}
 		}
 	}
-	if title := firstStringField(step, "title"); title != "" {
-		matches := matchLinuxWindowsByTitle(windows, title)
-		var first *permission.Desktop
-		for _, w := range matches {
-			d := linuxDesktopFromWindow(w)
-			if first == nil {
-				first = d
-			}
-			if op.isBlockedDesktopTarget(d) {
-				return d
+
+	for _, wid := range wids {
+		for _, w := range windows {
+			if w.WindowID == int64(wid) {
+				out = append(out, linuxDesktopFromWindow(w))
 			}
 		}
-		if first != nil {
-			return first
+	}
+	for _, pid := range pids {
+		for _, w := range windows {
+			if w.PID == pid {
+				out = append(out, linuxDesktopFromWindow(w))
+			}
+		}
+	}
+	includeName := !isCuaElementInteractionTool(tool) || (len(pids) == 0 && len(wids) == 0 && !hasRole)
+	allAppRefs := appRefs
+	if includeName {
+		allAppRefs = append(slices.Clone(appRefs), nameRefs...)
+	}
+	for _, ref := range allAppRefs {
+		trimmed := strings.Trim(strings.TrimSpace(ref), `"'`)
+		if trimmed == "" {
+			continue
+		}
+		base := windowsPathBase(trimmed)
+		for _, w := range windows {
+			if matchesLinuxAppName(w.AppName, trimmed) || matchesLinuxAppName(w.Class, trimmed) || matchesLinuxAppName(w.WMClass, trimmed) ||
+				(base != "" && (matchesLinuxAppName(w.AppName, base) || matchesLinuxAppName(w.Class, base) || matchesLinuxAppName(w.WMClass, base))) {
+				out = append(out, linuxDesktopFromWindow(w))
+			}
+		}
+		token := firstNonEmptyCuaToken(base, trimmed)
+		out = append(out, &permission.Desktop{
+			App:            token,
+			ProcessName:    token,
+			WMClass:        token,
+			BundleID:       trimmed,
+			SkipPerAppGate: true,
+		})
+	}
+	if !isCuaElementInteractionTool(tool) || (len(pids) == 0 && len(wids) == 0) {
+		for _, title := range titles {
+			for _, w := range matchLinuxWindowsByTitle(windows, title) {
+				out = append(out, linuxDesktopFromWindow(w))
+			}
 		}
 	}
 	if xVals := positiveIntFields(step, "x"); len(xVals) > 0 {
 		if yVals := positiveIntFields(step, "y"); len(yVals) > 0 {
-			var top *linuxWindowInfo
-			for i := range windows {
-				w := windows[i]
-				if (!w.IsOnScreen && !w.Active) || w.Bounds == nil {
-					continue
-				}
-				if pointInLinuxBounds(w.Bounds, xVals[0], yVals[0]) {
-					if top == nil || linuxWindowHigherInStack(w, *top) {
-						cp := w
-						top = &cp
+			if top := linuxTopWindowAtPoint(windows, xVals[0], yVals[0]); top != nil {
+				out = append(out, linuxDesktopFromWindow(*top))
+			}
+			if toXVals := positiveIntFields(step, "to_x"); len(toXVals) > 0 {
+				if toYVals := positiveIntFields(step, "to_y"); len(toYVals) > 0 {
+					if top := linuxTopWindowAtPoint(windows, toXVals[0], toYVals[0]); top != nil {
+						out = append(out, linuxDesktopFromWindow(*top))
+					}
+					if mid := linuxTopWindowAtPoint(windows, (xVals[0]+toXVals[0])/2, (yVals[0]+toYVals[0])/2); mid != nil {
+						out = append(out, linuxDesktopFromWindow(*mid))
 					}
 				}
 			}
-			if top != nil {
-				return linuxDesktopFromWindow(*top)
-			}
 		}
+	}
+	return out
+}
+
+func (op *operation) resolveLinuxStepTargetForTool(tool string, step map[string]any, windows []linuxWindowInfo) *permission.Desktop {
+	if step == nil {
+		return resolveLinuxActiveDesktop(windows)
+	}
+	cands := op.collectLinuxStepCandidates(tool, step, windows, 0)
+	for _, cand := range cands {
+		if op.isBlockedDesktopTarget(cand) {
+			return cand
+		}
+	}
+	if len(cands) > 0 {
+		return cands[0]
 	}
 	return resolveLinuxActiveDesktop(windows)
 }
@@ -1224,10 +1777,12 @@ func (op *operation) checkLinuxLeaseTargetBlocked(lease *localLinuxLease, target
 		)
 	}
 	if trimmed := strings.TrimSpace(targetApp); trimmed != "" {
+		base := windowsPathBase(trimmed)
+		token := firstNonEmptyCuaToken(base, trimmed)
 		if err := op.blockedTargetError(&permission.Desktop{
-			App:            trimmed,
-			ProcessName:    trimmed,
-			WMClass:        trimmed,
+			App:            token,
+			ProcessName:    token,
+			WMClass:        token,
 			SkipPerAppGate: true,
 		}); err != nil {
 			return err
@@ -1248,14 +1803,18 @@ func (op *operation) checkLinuxLeaseTargetBlocked(lease *localLinuxLease, target
 	if targetWindowID > 0 {
 		for _, w := range windows {
 			if w.WindowID == targetWindowID {
-				return op.blockedTargetError(linuxDesktopFromWindow(w))
+				if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
+					return blockErr
+				}
 			}
 		}
 	}
 	if targetPID > 0 {
 		for _, w := range windows {
 			if w.PID == targetPID {
-				return op.blockedTargetError(linuxDesktopFromWindow(w))
+				if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
+					return blockErr
+				}
 			}
 		}
 	}
@@ -1269,8 +1828,7 @@ func (op *operation) checkLinuxLeaseTargetBlocked(lease *localLinuxLease, target
 		}
 	}
 	if strings.TrimSpace(targetTitle) != "" {
-		candidates := filterLinuxWindows(windows, targetPID, targetApp)
-		for _, w := range matchLinuxWindowsByTitle(candidates, targetTitle) {
+		for _, w := range matchLinuxWindowsByTitle(windows, targetTitle) {
 			if blockErr := op.blockedTargetError(linuxDesktopFromWindow(w)); blockErr != nil {
 				return blockErr
 			}
@@ -1436,6 +1994,9 @@ func resolveListedWindowIdentity(ctx context.Context, goos string, item listedWi
 		if id.ExeBase == "" && item.PID > 0 {
 			id.ExeBase = strings.TrimSpace(windowsProcessExeBase(int64(item.PID)))
 		}
+		if id.AUMID == "" && item.PID > 0 {
+			id.AUMID = strings.TrimSpace(windowsProcessAUMID(int64(item.PID)))
+		}
 		if proc := firstNonEmptyCuaToken(id.HostedExeBase, id.ExeBase); proc != "" {
 			id.ProcessName = proc
 		}
@@ -1522,6 +2083,9 @@ func (m *Manager) isWindowIdentityBlocked(ctx context.Context, pid int, bundleID
 			if id.ExeBase == "" && pid > 0 {
 				id.ExeBase = strings.TrimSpace(windowsProcessExeBase(int64(pid)))
 			}
+			if id.AUMID == "" && pid > 0 {
+				id.AUMID = strings.TrimSpace(windowsProcessAUMID(int64(pid)))
+			}
 			if proc := firstNonEmptyCuaToken(id.HostedExeBase, id.ExeBase); proc != "" {
 				id.ProcessName = proc
 			}
@@ -1561,9 +2125,10 @@ func (m *Manager) isForegroundWindowBlocked(ctx context.Context) bool {
 		}
 	case "windows":
 		if pid, wid, err := windowsForegroundWindow(ctx); err == nil && (pid > 0 || wid > 0) {
-			d := windowsDesktopFromPIDAndWindow(int64(pid), wid)
-			if blocked, _, _, _ := store.MatchDesktop(d); blocked {
-				return true
+			for _, d := range windowsDesktopCandidatesFromPIDAndWindow(int64(pid), wid) {
+				if blocked, _, _, _ := store.MatchDesktop(d); blocked {
+					return true
+				}
 			}
 		}
 		windows, err := windowsEnumerateVisibleWindows()

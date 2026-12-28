@@ -210,13 +210,20 @@ func TestOMLXIdleUnloadStallHealthAndNonBlockingConcurrency(t *testing.T) {
 		t.Fatalf("idleTTLSetting = %d, want 300", gotTTL)
 	}
 
-	// Two-level health check: healthy initially, then /admin/api/activity stall makes IsLoadedHealthy=false even though /health is 200.
+	// Two-level health check: healthy initially; a first poll carrying only
+	// wall-clock oldest_active_seconds without last_activity_age_seconds sets a
+	// watermark without false-killing, and sustained zero-progress past
+	// StallTimeout makes IsLoadedHealthy=false even though /health is 200.
 	if !library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
 		t.Fatal("IsLoadedHealthy = false before stall, want true")
 	}
 	mu.Lock()
 	stalled = true
 	mu.Unlock()
+	if !library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
+		t.Fatal("IsLoadedHealthy = false on first active poll with wall-clock oldest_active_seconds only, want true")
+	}
+	clock.Advance(31 * time.Second)
 	if library.IsLoadedHealthy(context.Background(), qwen.PiModel) {
 		t.Fatal("IsLoadedHealthy = true while /admin/api/activity reports stalled inference loop, want false")
 	}

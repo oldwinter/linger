@@ -35,6 +35,25 @@ function storeKey(roomId: string, segmentKey: string): string {
   return `${roomId}\0${segmentKey}`;
 }
 
+function normalizeSummaryRecord(
+  value: unknown,
+): ActivityGroupSummaryRecord | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const zh = typeof record.zh === "string" ? record.zh.trim() : "";
+  const en = typeof record.en === "string" ? record.en.trim() : "";
+  if (!zh && !en) {
+    return null;
+  }
+  const model =
+    typeof record.model === "string" && record.model.trim()
+      ? record.model.trim()
+      : undefined;
+  return model ? { en, model, zh } : { en, zh };
+}
+
 interface RoomBatchState {
   api: TeamHubApi;
   queued: Map<string, ActivitySummaryRequestItem>;
@@ -299,17 +318,33 @@ class ActivitySummaryStore {
           return;
         }
         readOnly = true;
-        if (!payload) continue;
-        const pending = new Set(payload.pending);
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+          continue;
+        }
+        const pending = new Set<string>();
+        if (Array.isArray(payload.pending)) {
+          for (const pendingKey of payload.pending) {
+            if (typeof pendingKey === "string" && pendingKey) {
+              pending.add(pendingKey);
+            }
+          }
+        }
+        const rawSummaries =
+          payload.summaries &&
+          typeof payload.summaries === "object" &&
+          !Array.isArray(payload.summaries)
+            ? (payload.summaries as Record<string, unknown>)
+            : null;
         for (const item of items) {
           const key = item.segment_key;
-          const value = payload.summaries?.[key];
-          if (value && (value.zh?.trim() || value.en?.trim())) {
-            this.put(roomId, key, {
-              zh: value.zh?.trim() ?? "",
-              en: value.en?.trim() ?? "",
-              ...(value.model ? { model: value.model } : {}),
-            });
+          const rawValue =
+            rawSummaries &&
+            Object.prototype.hasOwnProperty.call(rawSummaries, key)
+              ? rawSummaries[key]
+              : undefined;
+          const normalized = normalizeSummaryRecord(rawValue);
+          if (normalized) {
+            this.put(roomId, key, normalized);
           }
           if (pending.has(key) && !this.get(roomId, key)) {
             state.pendingItems.set(key, item);

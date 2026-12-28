@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import WebSocket from "ws";
+import { isVoiceAirgapBlockedUrl, watchVoiceCloudSocket } from "./airgap.js";
 import {
   LiveSessionError,
   outputStatus,
@@ -28,6 +29,7 @@ const phraseReady = (delta: string) =>
 
 interface Options {
   apiKey: string;
+  webSocketUrl?: string;
   proxy?: ProviderProxy;
   setup: Promise<LiveSetup>;
 }
@@ -90,6 +92,8 @@ export class OpenAILiveSession implements LiveSession {
   readonly #seen = new Set<string>();
   readonly #tools = new Set<string>();
   #error?: LiveSessionError;
+  #unwatchAirgap?: () => void;
+  #startTimer?: ReturnType<typeof setTimeout>;
   #closed = false;
   #closing = false;
   #ready = false;
@@ -122,26 +126,27 @@ export class OpenAILiveSession implements LiveSession {
   });
 
   static async open(options: Options) {
-    const session = new OpenAILiveSession(options);
+    const url = options.webSocketUrl ?? endpoint;
+    if (isVoiceAirgapBlockedUrl(url)) {
+      void options.setup.catch(() => undefined);
+      throw new LiveSessionError("airgap_blocked", false);
+    }
+    const session = new OpenAILiveSession(options, url);
     await session.#started;
     return session;
   }
 
-  private constructor(options: Options) {
-    const ws = (this.#socket = new WebSocket(endpoint, {
+  private constructor(options: Options, url: string) {
+    const ws = (this.#socket = new WebSocket(url, {
       headers: { Authorization: `Bearer ${options.apiKey}` },
-      agent: providerAgent(endpoint, options.proxy),
+      agent: providerAgent(url, options.proxy),
       handshakeTimeout: 10_000,
       perMessageDeflate: false,
       maxPayload: 8 << 20,
     }));
-    const timeout = setTimeout(
+    this.#startTimer = setTimeout(
       () => this.#fail("live_session_timeout", true),
       15_000,
-    );
-    void this.#started.then(
-      () => clearTimeout(timeout),
-      () => clearTimeout(timeout),
     );
     ws.on("unexpected-response", (_req, res) => {
       const status = res.statusCode ?? 0;
@@ -150,7 +155,11 @@ export class OpenAILiveSession implements LiveSession {
     });
     ws.on("error", () => this.#fail("live_socket_error", true));
     ws.on("close", () =>
-      this.#closing ? this.#end() : this.#fail("live_socket_closed", true),
+      this.#closing
+        ? this.#end()
+        : isVoiceAirgapBlockedUrl(url)
+          ? this.#fail("airgap_blocked", false)
+          : this.#fail("live_socket_closed", true),
     );
     ws.on("message", (data) => {
       try {
@@ -161,6 +170,13 @@ export class OpenAILiveSession implements LiveSession {
         this.#fail("live_invalid_event", false);
       }
     });
+    const unwatch = watchVoiceCloudSocket(ws, url);
+    if (this.#closed) {
+      unwatch();
+      void options.setup.catch(() => undefined);
+      return;
+    }
+    this.#unwatchAirgap = unwatch;
     // Fetch the context and negotiate TLS concurrently.
     const opened = new Promise<void>((resolve) =>
       ws.once("open", () => {
@@ -222,13 +238,21 @@ export class OpenAILiveSession implements LiveSession {
   #end() {
     if (this.#closed) return;
     this.#closed = true;
+    clearTimeout(this.#startTimer);
+    this.#startTimer = undefined;
     clearTimeout(this.#inputTimer);
+    this.#inputTimer = undefined;
     clearTimeout(this.#partialTimer);
+    this.#partialTimer = undefined;
     clearTimeout(this.#captionTimer);
+    this.#captionTimer = undefined;
     clearTimeout(this.#ownershipTimer);
+    this.#ownershipTimer = undefined;
+    this.#unwatchAirgap?.();
+    this.#unwatchAirgap = undefined;
     this.#events.push(null);
     this.#resolveEnd();
-    this.#socket.terminate();
+    if (this.#socket.readyState !== WebSocket.CLOSED) this.#socket.terminate();
   }
 
   abandon(code: string) {
@@ -240,8 +264,11 @@ export class OpenAILiveSession implements LiveSession {
     this.#commitInput();
     this.#send({ type: "session.close" });
     const timer = setTimeout(() => this.#end(), 2000);
-    await this.#ended;
-    clearTimeout(timer);
+    try {
+      await this.#ended;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   appendAudio(frame: Int16Array, meta?: LiveAudioFrameMeta) {
@@ -394,6 +421,8 @@ export class OpenAILiveSession implements LiveSession {
       case "session.started":
         if (e.session?.model !== model)
           return this.#fail("live_session_rejected", false);
+        clearTimeout(this.#startTimer);
+        this.#startTimer = undefined;
         this.#ready = true;
         this.#resolveStart();
         return;

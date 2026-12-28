@@ -167,6 +167,7 @@ const fixture = async (
       scope: "web" as const,
     })),
     onAutoInstallPreferenceChanged: vi.fn(),
+    onUpdatePreferencesChanged: vi.fn(),
   };
   let bundleState: BundleUpdaterState = { kind: "idle" };
   let bundleLastCheckSucceeded = false;
@@ -175,8 +176,11 @@ const fixture = async (
     ...stubModule("BundleUpdater"),
     state: () => bundleState,
     lastCheckSucceeded: () => bundleLastCheckSucceeded,
-    shouldManageUpdates: () => bundleManagesUpdates,
+    shouldManageUpdates: vi.fn<() => Promise<boolean> | boolean>(
+      () => bundleManagesUpdates,
+    ),
     check: vi.fn(async () => {}),
+    onPreferencesChanged: vi.fn(),
   };
   const bundleStore = {
     ...stubModule("BundleStore"),
@@ -202,6 +206,7 @@ const fixture = async (
     rollbackNotice: () => undefined,
     dismissRollbackNotice: vi.fn(),
     onAutoInstallPreferenceChanged: vi.fn(),
+    resetPendingUpdates: vi.fn(),
     completedUpdate: () => completedUpdate,
     dismissCompletedUpdate: vi.fn((version?: string) => {
       if (!completedUpdate) return;
@@ -209,6 +214,7 @@ const fixture = async (
       completedUpdate = undefined;
     }),
     waitForStaging: vi.fn(async () => {}),
+    waitForPureLocalmodelsApply: vi.fn(async () => {}),
   };
   const diagnostics = {
     ...stubModule("Diagnostics"),
@@ -2662,6 +2668,499 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
     expect(() =>
       f.invoke(IPC.aboutRestartApp, "https://evil.example.com"),
     ).toThrow("Not allowed");
+
+    await f.host.stop("quit");
+  });
+
+  it("resets shell updater, bundle updater, and release orchestrator on channel or mirror change so old-channel updates cannot apply", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+    const diff = {
+      changedModules: ["backend"] as const,
+      nodeDepsChanged: false,
+      requiresDrain: true,
+      scope: "backend" as const,
+      action: "restart-services" as const,
+    };
+    f.setBundleUpdate({
+      kind: "staged",
+      version: "0.4.1-stable",
+      changedModules: ["backend"],
+    });
+    f.setOrchestrator({ kind: "waiting", version: "0.4.1-stable", diff });
+    f.orchestrator.resetPendingUpdates.mockImplementation(() => {
+      f.setOrchestrator({ kind: "idle" });
+    });
+    f.bundleUpdater.onPreferencesChanged.mockImplementation(
+      (opts?: { resetPending?: boolean }) => {
+        if (opts?.resetPending) {
+          f.setBundleUpdate({ kind: "idle" });
+        }
+      },
+    );
+
+    expect(await f.invoke(IPC.updateState)).toEqual({
+      kind: "waiting",
+      version: "0.4.1-stable",
+      scope: "backend",
+      action: "restart-services",
+    });
+
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledOnce();
+    expect(f.updater.onUpdatePreferencesChanged).toHaveBeenCalledWith({
+      recheck: false,
+      resetPending: true,
+    });
+    expect(f.bundleUpdater.onPreferencesChanged).toHaveBeenCalledWith({
+      recheck: false,
+      resetPending: true,
+    });
+    // Main process authoritatively drives the single serialized post-switch check
+    // (bundleUpdater only when V2 manages updates, never competing shell + bundle).
+    await vi.waitFor(() =>
+      expect(f.bundleUpdater.check).toHaveBeenCalledOnce(),
+    );
+    expect(f.updater.check).not.toHaveBeenCalled();
+    expect(await f.invoke(IPC.updateState)).toEqual({ kind: "idle" });
+
+    // Installing after channel switch must NOT invoke orchestrator.applyStaged().
+    await f.invoke(IPC.updateInstall);
+    expect(f.orchestrator.applyStaged).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
+
+  it("synchronously invalidates pending updates before async resolveLocalMode settles during updateSetChannel and updateSetPreferences", async () => {
+    let pauseLocalMode = false;
+    const localModeGate: { resolve?: (value: boolean) => void } = {};
+    const releaseLocalMode = (value: boolean) => {
+      const fn = localModeGate.resolve;
+      localModeGate.resolve = undefined;
+      fn?.(value);
+    };
+    const isLocalMode = vi.fn(async () => {
+      if (!pauseLocalMode) return true;
+      return await new Promise<boolean>((resolve) => {
+        localModeGate.resolve = resolve;
+      });
+    });
+
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0", isLocalMode },
+    );
+    f.setBundleManagesUpdates(true);
+    const diff = {
+      changedModules: ["backend"] as const,
+      nodeDepsChanged: false,
+      requiresDrain: true,
+      scope: "backend" as const,
+      action: "restart-services" as const,
+    };
+    const armOldChannelPending = (version: string) => {
+      f.setUpdate({ kind: "ready", version });
+      f.setBundleUpdate({
+        kind: "staged",
+        version,
+        changedModules: ["backend"],
+      });
+      f.setOrchestrator({ kind: "ready", version, diff });
+    };
+    f.orchestrator.resetPendingUpdates.mockImplementation(() => {
+      f.setOrchestrator({ kind: "idle" });
+    });
+    f.updater.onUpdatePreferencesChanged.mockImplementation(
+      (opts?: { resetPending?: boolean }) => {
+        if (opts?.resetPending) {
+          f.setUpdate({ kind: "idle" });
+        }
+      },
+    );
+    f.bundleUpdater.onPreferencesChanged.mockImplementation(
+      (opts?: { resetPending?: boolean }) => {
+        if (opts?.resetPending) {
+          f.setBundleUpdate({ kind: "idle" });
+        }
+      },
+    );
+
+    // 1. Pause resolveLocalMode() directly during updateSetChannel: pending updates MUST already be invalidated BEFORE resolveLocalMode resolves.
+    armOldChannelPending("0.4.1-stable");
+    pauseLocalMode = true;
+    const setChannelPromise = Promise.resolve(
+      f.invoke(IPC.updateSetChannel, SERVER, "daily"),
+    );
+    await vi.waitFor(() => expect(localModeGate.resolve).toBeDefined());
+
+    // Before resolveLocalMode resolves, every pending update is already cleared and no check has started yet.
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(1);
+    expect(f.updater.onUpdatePreferencesChanged).toHaveBeenCalledWith({
+      recheck: false,
+      resetPending: true,
+    });
+    expect(f.bundleUpdater.onPreferencesChanged).toHaveBeenCalledWith({
+      recheck: false,
+      resetPending: true,
+    });
+    expect(f.updater.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.state()).toEqual({ kind: "idle" });
+    expect(f.orchestrator.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.check).not.toHaveBeenCalled();
+
+    // Resolving resolveLocalMode lets updateSetChannel finish and trigger strictly 1 serialized check (bundleUpdater only, not shell + bundle).
+    pauseLocalMode = false;
+    releaseLocalMode(true);
+    await setChannelPromise;
+    await vi.waitFor(() =>
+      expect(f.bundleUpdater.check).toHaveBeenCalledTimes(1),
+    );
+    expect(f.updater.check).not.toHaveBeenCalled();
+
+    // 2. Pause resolveLocalMode() directly during updateSetPreferences (mirror change): pending updates MUST already be invalidated BEFORE resolveLocalMode resolves.
+    armOldChannelPending("0.4.2-daily");
+    pauseLocalMode = true;
+    const setMirrorPromise = Promise.resolve(
+      f.invoke(IPC.updateSetPreferences, SERVER, {
+        updateMirrorUrl: "https://mirror.example.com",
+      }),
+    );
+
+    // Wait until post-commit resolveLocalMode() pauses on isLocalMode directly.
+    await vi.waitFor(() => expect(localModeGate.resolve).toBeDefined());
+
+    // BEFORE resolveLocalMode resolves, old-channel updates MUST already be synchronously invalidated.
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(2);
+    expect(f.updater.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.state()).toEqual({ kind: "idle" });
+    expect(f.orchestrator.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.check).toHaveBeenCalledTimes(1);
+
+    pauseLocalMode = false;
+    releaseLocalMode(true);
+    await setMirrorPromise;
+    await vi.waitFor(() =>
+      expect(f.bundleUpdater.check).toHaveBeenCalledTimes(2),
+    );
+    expect(f.updater.check).not.toHaveBeenCalled();
+
+    // 3. Channel change via updateSetPreferences also invalidates synchronously BEFORE resolveLocalMode settles AND authoritatively triggers the main-process recheck even without renderer check().
+    armOldChannelPending("0.4.3-daily");
+    pauseLocalMode = true;
+    const setPrefsChannelPromise = Promise.resolve(
+      f.invoke(IPC.updateSetPreferences, SERVER, { channel: "latest" }),
+    );
+    await vi.waitFor(() => expect(localModeGate.resolve).toBeDefined());
+
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(3);
+    expect(f.updater.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.state()).toEqual({ kind: "idle" });
+    expect(f.orchestrator.state()).toEqual({ kind: "idle" });
+    expect(f.bundleUpdater.check).toHaveBeenCalledTimes(2);
+
+    pauseLocalMode = false;
+    releaseLocalMode(true);
+    await setPrefsChannelPromise;
+    await vi.waitFor(() =>
+      expect(f.bundleUpdater.check).toHaveBeenCalledTimes(3),
+    );
+    expect(f.updater.check).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
+
+  it("aborts superseded rapid source switches paused on shouldManageUpdates so strictly 1 check runs for the final channel", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    const manageGates: Array<(managed: boolean) => void> = [];
+    const checkedChannels: string[] = [];
+
+    f.bundleUpdater.shouldManageUpdates.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          manageGates.push(resolve);
+        }),
+    );
+    f.bundleUpdater.check.mockImplementation(async () => {
+      checkedChannels.push(f.host.ctx.config.get().updateChannel ?? "stable");
+    });
+
+    // Two rapid back-to-back source switches that both pause on shouldManageUpdates().
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    await vi.waitFor(() => expect(manageGates.length).toBe(1));
+
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "latest" });
+    await vi.waitFor(() => expect(manageGates.length).toBe(2));
+
+    // Resolve the superseded first switch BEFORE the second switch, then resolve the second.
+    manageGates[0]!(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(f.bundleUpdater.check).not.toHaveBeenCalled();
+
+    manageGates[1]!(true);
+    await vi.waitFor(() =>
+      expect(f.bundleUpdater.check).toHaveBeenCalledTimes(1),
+    );
+    expect(checkedChannels).toEqual(["latest"]);
+    expect(f.updater.check).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
+
+  it("emits a structured failure state when post-switch background recheck rejects raw, while ignoring stale superseded rejections", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+
+    let rejectStaleCheck!: (error: Error) => void;
+    let checkCall = 0;
+    f.bundleUpdater.check.mockImplementation(async () => {
+      checkCall += 1;
+      if (checkCall === 1) {
+        await new Promise<void>((_resolve, reject) => {
+          rejectStaleCheck = reject;
+        });
+        return;
+      }
+      if (checkCall === 2) {
+        return;
+      }
+      throw new Error("Raw network stack failure");
+    });
+
+    // 1. Switch 1 starts a check that will later reject raw, superseded immediately by Switch 2.
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    await vi.waitFor(() => expect(checkCall).toBe(1));
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "latest" });
+    await vi.waitFor(() => expect(checkCall).toBe(2));
+
+    f.send.mockClear();
+    rejectStaleCheck(new Error("Stale switch 1 raw rejection"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Superseded rejection MUST be ignored (no failure emitted or stored).
+    expect(f.send).not.toHaveBeenCalledWith(
+      IPC.updateStateEvent,
+      expect.objectContaining({ kind: "failed" }),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({ kind: "idle" });
+
+    // 2. Current Switch 3 rejects raw without updater setting a failed state -> structured failure MUST be emitted.
+    f.send.mockClear();
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "stable" });
+    await vi.waitFor(() =>
+      expect(f.send).toHaveBeenCalledWith(
+        IPC.updateStateEvent,
+        expect.objectContaining({
+          kind: "failed",
+          phase: "check",
+          error: "Raw network stack failure",
+        }),
+      ),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toMatchObject({
+      kind: "failed",
+      phase: "check",
+      error: "Raw network stack failure",
+    });
+
+    // A subsequent manual check clears the synthesized source-recheck failure.
+    f.bundleUpdater.check.mockResolvedValueOnce(undefined);
+    await f.invoke(IPC.updateCheck, SERVER);
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({ kind: "idle" });
+
+    await f.host.stop("quit");
+  });
+
+  it("ignores a late-failing background source recheck after a newer manual check on the same source reaches ready", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+
+    let rejectBackgroundRecheck!: (error: Error) => void;
+    let checkCalls = 0;
+    f.bundleUpdater.check.mockImplementation(async () => {
+      checkCalls += 1;
+      if (checkCalls === 1) {
+        await new Promise<void>((_resolve, reject) => {
+          rejectBackgroundRecheck = reject;
+        });
+        return;
+      }
+      f.setOrchestrator({
+        kind: "ready",
+        version: "0.5.0",
+        diff: {
+          changedModules: ["web"],
+          nodeDepsChanged: false,
+          scope: "web",
+          action: "reload-page",
+          requiresDrain: false,
+        },
+      });
+    });
+
+    // 1. Source change kicks off a background recheck on daily that hangs.
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    await vi.waitFor(() => expect(checkCalls).toBe(1));
+
+    // 2. Manual check on the SAME source succeeds and transitions update state to ready.
+    await f.invoke(IPC.updateCheck, SERVER);
+    expect(checkCalls).toBe(2);
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({
+      kind: "ready",
+      version: "0.5.0",
+      scope: "web",
+      action: "reload-page",
+    });
+
+    // 3. Earlier background recheck now rejects raw -> MUST NOT emit a contradicting `failed` push or overwrite `ready`.
+    f.send.mockClear();
+    rejectBackgroundRecheck(new Error("Late background recheck failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(f.send).not.toHaveBeenCalledWith(
+      IPC.updateStateEvent,
+      expect.objectContaining({ kind: "failed" }),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({
+      kind: "ready",
+      version: "0.5.0",
+      scope: "web",
+      action: "reload-page",
+    });
+
+    await f.host.stop("quit");
+  });
+
+  it("does not invalidate an active background source recheck on idle no-op install or cancel-download clicks, but does on effective actions", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+
+    let rejectRecheck!: (error: Error) => void;
+    f.bundleUpdater.check.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectRecheck = reject;
+        }),
+    );
+
+    // 1. Background source recheck is in flight while all updaters are idle.
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    await vi.waitFor(() => expect(rejectRecheck).toBeDefined());
+
+    // Idle no-op clicks must NOT bump updateCheckSeq or suppress the pending recheck failure.
+    await f.invoke(IPC.updateInstall, SERVER);
+    await f.invoke(IPC.updateInstallNow, SERVER);
+    await f.invoke(IPC.updateCancelDownload, SERVER);
+
+    f.send.mockClear();
+    rejectRecheck(new Error("Background recheck failed after idle clicks"));
+    await vi.waitFor(() =>
+      expect(f.send).toHaveBeenCalledWith(
+        IPC.updateStateEvent,
+        expect.objectContaining({
+          kind: "failed",
+          phase: "check",
+          error: "Background recheck failed after idle clicks",
+        }),
+      ),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toMatchObject({
+      kind: "failed",
+      phase: "check",
+      error: "Background recheck failed after idle clicks",
+    });
+
+    // 2. An effective cancel-download while downloading DOES bump updateCheckSeq and suppresses stale recheck failure.
+    let rejectSecondRecheck!: (error: Error) => void;
+    f.bundleUpdater.check.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectSecondRecheck = reject;
+        }),
+    );
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "stable" });
+    await vi.waitFor(() => expect(rejectSecondRecheck).toBeDefined());
+
+    f.setUpdate({ kind: "downloading", version: "0.5.0" });
+    await f.invoke(IPC.updateCancelDownload, SERVER);
+    expect(f.updater.cancelDownload).toHaveBeenCalledOnce();
+    f.setUpdate({ kind: "idle" });
+
+    f.send.mockClear();
+    rejectSecondRecheck(new Error("Stale recheck after effective cancel"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(f.send).not.toHaveBeenCalledWith(
+      IPC.updateStateEvent,
+      expect.objectContaining({ kind: "failed" }),
+    );
+    expect(await f.invoke(IPC.updateState, SERVER)).toEqual({ kind: "idle" });
+
+    await f.host.stop("quit");
+  });
+
+  it("serializes post-source-switch recheck behind an in-flight pure-localmodels apply so bundleUpdater observes post-commit current.json", async () => {
+    const f = await fixture(
+      {},
+      { withV2Updaters: true, shellVersion: "0.4.0" },
+    );
+    f.setBundleManagesUpdates(true);
+
+    let currentAppVersion = "1.0.0";
+    let releasePureLocalmodelsApply!: () => void;
+    const pureLocalmodelsGate = new Promise<void>((resolve) => {
+      releasePureLocalmodelsApply = resolve;
+    });
+    f.orchestrator.waitForPureLocalmodelsApply.mockImplementation(
+      () => pureLocalmodelsGate,
+    );
+
+    const observedAtCheck: Array<{ channel: string; appVersion: string }> = [];
+    f.bundleUpdater.check.mockImplementation(async () => {
+      observedAtCheck.push({
+        channel: f.host.ctx.config.get().updateChannel ?? "stable",
+        appVersion: currentAppVersion,
+      });
+    });
+
+    // Switch source while pure-localmodels apply is finishing its commit.
+    await f.invoke(IPC.updateSetPreferences, SERVER, { channel: "daily" });
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(1);
+    expect(f.orchestrator.waitForPureLocalmodelsApply).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(f.bundleUpdater.check).not.toHaveBeenCalled();
+
+    // A second source switch supersedes the first while still waiting.
+    await f.invoke(IPC.updateSetChannel, SERVER, "latest");
+    expect(f.orchestrator.resetPendingUpdates).toHaveBeenCalledTimes(2);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(f.bundleUpdater.check).not.toHaveBeenCalled();
+
+    // Pure-localmodels commits 2.0.0 and settles -> only the final channel checks, observing 2.0.0.
+    currentAppVersion = "2.0.0";
+    releasePureLocalmodelsApply();
+
+    await vi.waitFor(() => expect(observedAtCheck.length).toBe(1));
+    expect(observedAtCheck).toEqual([
+      { channel: "latest", appVersion: "2.0.0" },
+    ]);
+    expect(f.updater.check).not.toHaveBeenCalled();
 
     await f.host.stop("quit");
   });

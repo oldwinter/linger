@@ -10,7 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,8 +37,16 @@ func TestSearchToolsInterleavesToolkitsAndProjectsDelegatedConnections(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(provider.searches) != 2 || provider.searches[0].UserID != "linger:test:account:owner" || provider.searches[0].ConnectedAccountID != "ca-gmail" || provider.searches[1].ConnectedAccountID != "ca-slack" {
-		t.Fatalf("search must use the server-resolved owner and granted connection: %+v", provider.searches)
+	searches := provider.recordedSearches()
+	if len(searches) != 2 {
+		t.Fatalf("search must query both apps: %+v", searches)
+	}
+	byAccount := map[string]composio.ToolSearchRequest{}
+	for _, req := range searches {
+		byAccount[req.ConnectedAccountID] = req
+	}
+	if byAccount["ca-gmail"].UserID != "linger:test:account:owner" || byAccount["ca-slack"].UserID != "linger:test:account:owner" {
+		t.Fatalf("search must use the server-resolved owner and granted connection: %+v", searches)
 	}
 	if len(tools) != 3 || tools[0].ToolSlug != "GMAIL_ONE" || tools[1].ToolSlug != "SLACK_ONE" || tools[2].ToolSlug != "GMAIL_TWO" {
 		t.Fatalf("unexpected fair search result: %+v", tools)
@@ -78,8 +89,13 @@ func TestSearchToolsKeepsAppsThatShareAToolkitApart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(provider.searches) != 2 || provider.searches[1].ConnectedAccountID != "ca-calendar" || provider.searches[1].Limit != maxSearchLimit {
-		t.Fatalf("each app must search with its own connection: %+v", provider.searches)
+	searches := provider.recordedSearches()
+	byAccount := map[string]composio.ToolSearchRequest{}
+	for _, req := range searches {
+		byAccount[req.ConnectedAccountID] = req
+	}
+	if len(searches) != 2 || byAccount["ca-mail"].ToolkitSlug != "outlook" || byAccount["ca-calendar"].Limit != maxSearchLimit {
+		t.Fatalf("each app must search with its own connection: %+v", searches)
 	}
 	var calendar []string
 	for _, found := range tools {
@@ -194,13 +210,22 @@ func composioHTTPError(t *testing.T, statusCode int) error {
 }
 
 type fakeToolProvider struct {
+	mu             sync.Mutex
 	toolsByToolkit map[string][]composio.Tool
 	searches       []composio.ToolSearchRequest
 }
 
 func (provider *fakeToolProvider) SearchTools(_ context.Context, input composio.ToolSearchRequest) ([]composio.Tool, error) {
+	provider.mu.Lock()
 	provider.searches = append(provider.searches, input)
+	provider.mu.Unlock()
 	return provider.toolsByToolkit[input.ToolkitSlug], nil
+}
+
+func (provider *fakeToolProvider) recordedSearches() []composio.ToolSearchRequest {
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	return slices.Clone(provider.searches)
 }
 func (*fakeToolProvider) GetTool(context.Context, string, string) (composio.Tool, error) {
 	return composio.Tool{}, nil
@@ -278,6 +303,7 @@ type reconcileCall struct {
 }
 
 type fakeConnectionAuthority struct {
+	mu    sync.Mutex
 	calls []reconcileCall
 	err   error
 }
@@ -295,7 +321,9 @@ func (*fakeConnectionAuthority) SetAutoRemindersTx(context.Context, pgx.Tx, stri
 }
 
 func (f *fakeConnectionAuthority) ScheduleConnectionReconcile(_ context.Context, connectionID string, expectedRevision int64) error {
+	f.mu.Lock()
 	f.calls = append(f.calls, reconcileCall{connectionID: connectionID, revision: expectedRevision})
+	f.mu.Unlock()
 	return f.err
 }
 
@@ -641,4 +669,271 @@ func TestExecuteConfirmedDistinguishesErrorsAndRevalidatesGrant(t *testing.T) {
 	if status != "failed" || !strings.Contains(outcome, "no longer use") || len(raceProvider.executed) != 0 {
 		t.Fatalf("revoked during status check: status=%q outcome=%q executed=%v", status, outcome, raceProvider.executed)
 	}
+}
+
+type concurrentSearchProvider struct {
+	fakeToolProvider
+	statusDelay    time.Duration
+	searchDelay    time.Duration
+	minConcurrent  int32
+	statusByConn   map[string]composio.ConnectionStatus
+	statusErrByID  map[string]error
+	searchErrByApp map[string]error
+	toolsByToolkit map[string][]composio.Tool
+
+	statusInFlight    atomic.Int32
+	statusMaxInFlight atomic.Int32
+	searchInFlight    atomic.Int32
+	searchMaxInFlight atomic.Int32
+
+	statusBarrierOnce sync.Once
+	statusBarrier     chan struct{}
+	searchBarrierOnce sync.Once
+	searchBarrier     chan struct{}
+}
+
+func trackPeak(curPtr, maxPtr *atomic.Int32) (int32, func()) {
+	cur := curPtr.Add(1)
+	for {
+		prev := maxPtr.Load()
+		if cur <= prev || maxPtr.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	return cur, func() { curPtr.Add(-1) }
+}
+
+func (p *concurrentSearchProvider) GetConnectionStatusForToolkit(ctx context.Context, upstreamID, _ string) (composio.ConnectionStatus, error) {
+	cur, done := trackPeak(&p.statusInFlight, &p.statusMaxInFlight)
+	defer done()
+	if p.statusBarrier != nil && p.minConcurrent > 1 {
+		if cur >= p.minConcurrent {
+			p.statusBarrierOnce.Do(func() { close(p.statusBarrier) })
+		}
+		select {
+		case <-p.statusBarrier:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if p.statusDelay > 0 {
+		timer := time.NewTimer(p.statusDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if err := p.statusErrByID[upstreamID]; err != nil {
+		return "", err
+	}
+	if st, ok := p.statusByConn[upstreamID]; ok {
+		return st, nil
+	}
+	return composio.ConnectionActive, nil
+}
+
+func (p *concurrentSearchProvider) SearchTools(ctx context.Context, input composio.ToolSearchRequest) ([]composio.Tool, error) {
+	cur, done := trackPeak(&p.searchInFlight, &p.searchMaxInFlight)
+	defer done()
+	if p.searchBarrier != nil && p.minConcurrent > 1 {
+		if cur >= p.minConcurrent {
+			p.searchBarrierOnce.Do(func() { close(p.searchBarrier) })
+		}
+		select {
+		case <-p.searchBarrier:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if p.searchDelay > 0 {
+		timer := time.NewTimer(p.searchDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if err := p.searchErrByApp[input.ToolkitSlug]; err != nil {
+		return nil, err
+	}
+	return p.toolsByToolkit[input.ToolkitSlug], nil
+}
+
+func TestFilterActiveConnectionsRunsConcurrentlyWithOrderAndFailClosedAuth(t *testing.T) {
+	t.Run("probes run concurrently while preserving input order and scheduling reconcile", func(t *testing.T) {
+		connections := []externalsource.AgentToolConnection{
+			{ID: "conn_1", Revision: 1, AppKey: "slack", ToolkitSlug: "slack", UpstreamConnectionID: "ca_1"},
+			{ID: "conn_2", Revision: 2, AppKey: "gmail", ToolkitSlug: "gmail", UpstreamConnectionID: "ca_2"},
+			{ID: "conn_3", Revision: 3, AppKey: "github", ToolkitSlug: "github", UpstreamConnectionID: "ca_3"},
+			{ID: "conn_4", Revision: 4, AppKey: "notion", ToolkitSlug: "notion", UpstreamConnectionID: "ca_4"},
+			{ID: "conn_5", Revision: 5, AppKey: "linear", ToolkitSlug: "linear", UpstreamConnectionID: "ca_5"},
+			{ID: "conn_6", Revision: 6, AppKey: "discord", ToolkitSlug: "discord", UpstreamConnectionID: "ca_6"},
+		}
+		authority := &fakeConnectionAuthority{}
+		provider := &concurrentSearchProvider{
+			statusDelay:   15 * time.Millisecond,
+			minConcurrent: 2,
+			statusBarrier: make(chan struct{}),
+			statusByConn: map[string]composio.ConnectionStatus{
+				"ca_1": composio.ConnectionActive,
+				"ca_2": composio.ConnectionExpired,
+				"ca_3": composio.ConnectionActive,
+				"ca_4": composio.ConnectionFailed,
+				"ca_5": composio.ConnectionActive,
+				"ca_6": composio.ConnectionActive,
+			},
+		}
+		svc := &Service{
+			logger:                slog.New(slog.DiscardHandler),
+			connections:           authority,
+			provider:              provider,
+			statusCheckRetryDelay: time.Millisecond,
+		}
+
+		started := time.Now()
+		active, err := svc.filterActiveConnections(t.Context(), connections)
+		elapsed := time.Since(started)
+		if err != nil {
+			t.Fatalf("filterActiveConnections failed: %v", err)
+		}
+		gotIDs := make([]string, len(active))
+		for i, c := range active {
+			gotIDs[i] = c.ID
+		}
+		wantIDs := []string{"conn_1", "conn_3", "conn_5", "conn_6"}
+		if !reflect.DeepEqual(gotIDs, wantIDs) {
+			t.Fatalf("active order mismatch: got=%v want=%v", gotIDs, wantIDs)
+		}
+		if peak := provider.statusMaxInFlight.Load(); peak < 2 || peak > defaultSearchConcurrency {
+			t.Fatalf("expected concurrent status probes in [2, %d], got %d", defaultSearchConcurrency, peak)
+		}
+		if elapsed >= 5*time.Second {
+			t.Fatalf("filterActiveConnections exceeded hang guard: elapsed=%v peak=%d", elapsed, provider.statusMaxInFlight.Load())
+		}
+		authority.mu.Lock()
+		reconciled := slices.Clone(authority.calls)
+		authority.mu.Unlock()
+		if len(reconciled) != 2 {
+			t.Fatalf("expected 2 reconcile calls for expired/failed connections, got %+v", reconciled)
+		}
+	})
+
+	t.Run("fails closed when any connection status probe fails authorization", func(t *testing.T) {
+		connections := []externalsource.AgentToolConnection{
+			{ID: "conn_1", Revision: 1, AppKey: "gmail", ToolkitSlug: "gmail", UpstreamConnectionID: "ca_1"},
+			{ID: "conn_2", Revision: 2, AppKey: "slack", ToolkitSlug: "slack", UpstreamConnectionID: "ca_2"},
+			{ID: "conn_3", Revision: 3, AppKey: "github", ToolkitSlug: "github", UpstreamConnectionID: "ca_3"},
+		}
+		provider := &concurrentSearchProvider{
+			statusDelay: 15 * time.Millisecond,
+			statusErrByID: map[string]error{
+				"ca_2": composioHTTPError(t, http.StatusUnauthorized),
+			},
+		}
+		svc := &Service{
+			logger:                slog.New(slog.DiscardHandler),
+			provider:              provider,
+			statusCheckRetryDelay: time.Millisecond,
+		}
+		active, err := svc.filterActiveConnections(t.Context(), connections)
+		if active != nil {
+			t.Fatalf("expected nil active connections on auth failure, got %+v", active)
+		}
+		var domain *Error
+		if !errors.As(err, &domain) || domain.Code != "provider_auth_failed" {
+			t.Fatalf("err=%v want provider_auth_failed", err)
+		}
+		if domain.Stage != "connection_status" || domain.ConnectionCount != 3 || domain.AppCount != 3 {
+			t.Fatalf("diagnostics = (stage=%q conns=%d apps=%d), want (connection_status, 3, 3)", domain.Stage, domain.ConnectionCount, domain.AppCount)
+		}
+	})
+}
+
+func TestSearchToolsRunsConcurrentlyAcrossAppsWithDeterministicOrder(t *testing.T) {
+	t.Run("multi-app search runs concurrently and preserves round-robin interleaving", func(t *testing.T) {
+		apps := []string{"discord", "github", "gmail", "linear", "notion", "slack"}
+		connections := make([]externalsource.AgentToolConnection, 0, len(apps))
+		toolsByToolkit := make(map[string][]composio.Tool, len(apps))
+		// Supply connections in reverse order to verify deterministic sorting by app key.
+		for i := len(apps) - 1; i >= 0; i-- {
+			app := apps[i]
+			connections = append(connections, externalsource.AgentToolConnection{
+				ID:                   "conn_" + app,
+				AppKey:               app,
+				ToolkitSlug:          app,
+				UpstreamConnectionID: "ca_" + app,
+				UserID:               "owner",
+			})
+			prefix := strings.ToUpper(app)
+			toolsByToolkit[app] = []composio.Tool{
+				tool(prefix+"_ONE", app),
+				tool(prefix+"_TWO", app),
+			}
+		}
+
+		provider := &concurrentSearchProvider{
+			searchDelay:    15 * time.Millisecond,
+			minConcurrent:  2,
+			searchBarrier:  make(chan struct{}),
+			toolsByToolkit: toolsByToolkit,
+		}
+		svc := &Service{provider: provider}
+
+		started := time.Now()
+		got, err := svc.searchTools(t.Context(), connections, "find items", 9)
+		elapsed := time.Since(started)
+		if err != nil {
+			t.Fatalf("searchTools failed: %v", err)
+		}
+		wantSlugs := []string{
+			"DISCORD_ONE", "GITHUB_ONE", "GMAIL_ONE", "LINEAR_ONE", "NOTION_ONE", "SLACK_ONE",
+			"DISCORD_TWO", "GITHUB_TWO", "GMAIL_TWO",
+		}
+		gotSlugs := make([]string, len(got))
+		for i, item := range got {
+			gotSlugs[i] = item.ToolSlug
+		}
+		if !reflect.DeepEqual(gotSlugs, wantSlugs) {
+			t.Fatalf("interleaving order mismatch:\ngot:  %v\nwant: %v", gotSlugs, wantSlugs)
+		}
+		if peak := provider.searchMaxInFlight.Load(); peak < 2 || peak > defaultSearchConcurrency {
+			t.Fatalf("expected concurrent app searches in [2, %d], got %d", defaultSearchConcurrency, peak)
+		}
+		if elapsed >= 5*time.Second {
+			t.Fatalf("multi-app searchTools exceeded hang guard: elapsed=%v peak=%d", elapsed, provider.searchMaxInFlight.Load())
+		}
+	})
+
+	t.Run("preserves per-app error semantics and deadline propagation", func(t *testing.T) {
+		connections := []externalsource.AgentToolConnection{
+			{ID: "conn_gmail", AppKey: "gmail", ToolkitSlug: "gmail", UpstreamConnectionID: "ca_gmail"},
+			{ID: "conn_slack", AppKey: "slack", ToolkitSlug: "slack", UpstreamConnectionID: "ca_slack"},
+		}
+		provider := &concurrentSearchProvider{
+			searchDelay: 10 * time.Millisecond,
+			toolsByToolkit: map[string][]composio.Tool{
+				"gmail": {tool("GMAIL_LIST", "gmail")},
+			},
+			searchErrByApp: map[string]error{
+				"slack": context.DeadlineExceeded,
+			},
+		}
+		svc := &Service{provider: provider}
+		tools, err := svc.searchTools(t.Context(), connections, "search", 10)
+		if tools != nil {
+			t.Fatalf("expected nil tools on error, got %+v", tools)
+		}
+		var domain *Error
+		if !errors.As(err, &domain) || domain.Code != "provider_unavailable" || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err=%v want provider_unavailable wrapping DeadlineExceeded", err)
+		}
+		if domain.Stage != "tool_search" || domain.ConnectionCount != 2 || domain.AppCount != 2 {
+			t.Fatalf("diagnostics = (stage=%q conns=%d apps=%d), want (tool_search, 2, 2)", domain.Stage, domain.ConnectionCount, domain.AppCount)
+		}
+	})
 }

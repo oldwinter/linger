@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 )
 
@@ -447,18 +448,61 @@ func isSweepSymlinkPath(target string) bool {
 	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
+// windowsErrorInvalidName is Win32 ERROR_INVALID_NAME (0x7B = 123), returned by
+// Windows stat calls when a path segment contains glob wildcards ('*' or '?').
+// Defined via syscall.Errno so this file compiles cleanly on darwin, linux, and
+// windows.
+const windowsErrorInvalidName = syscall.Errno(123)
+
 func hasWindowsGlobWildcard(p string) bool {
 	trimmed := strings.TrimPrefix(p, `\\?\`)
 	return strings.ContainsAny(trimmed, "*?")
 }
 
+func lastPathSegment(p string) string {
+	trimmed := strings.TrimPrefix(p, `\\?\`)
+	trimmed = strings.TrimRight(trimmed, `/\`)
+	if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
+func isWindowsWildcardInvalidNameErr(goos, cur string, err error) bool {
+	if goos != "windows" || !errors.Is(err, windowsErrorInvalidName) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Path != "" {
+		return strings.ContainsAny(lastPathSegment(pathErr.Path), "*?")
+	}
+	return hasWindowsGlobWildcard(cur)
+}
+
 func evalSweepSymlinksWithMissingTail(target string) (string, error) {
+	return evalSweepSymlinksWithMissingTailUsing(target, runtime.GOOS, filepath.EvalSymlinks)
+}
+
+func evalSweepSymlinksWithMissingTailUsing(target, goos string, evalSymlinks func(string) (string, error)) (string, error) {
 	cleaned := filepath.Clean(target)
 	var missing []string
 	cur := cleaned
 	for {
-		resolved, err := filepath.EvalSymlinks(cur)
+		resolved, err := evalSymlinks(cur)
 		if err == nil {
+			if len(missing) > 0 {
+				// On Windows, syscall.ENOTDIR aliases ERROR_PATH_NOT_FOUND, which
+				// satisfies errors.Is(err, os.ErrNotExist). Verify that the deepest
+				// existing ancestor is actually a directory before rejoining
+				// missing child segments onto it.
+				info, statErr := os.Stat(resolved)
+				if statErr != nil {
+					return "", statErr
+				}
+				if !info.IsDir() {
+					return "", syscall.ENOTDIR
+				}
+			}
 			parts := make([]string, 0, len(missing)+1)
 			parts = append(parts, resolved)
 			for i := len(missing) - 1; i >= 0; i-- {
@@ -466,12 +510,8 @@ func evalSweepSymlinksWithMissingTail(target string) (string, error) {
 			}
 			return filepath.Clean(filepath.Join(parts...)), nil
 		}
-		if !errors.Is(err, os.ErrNotExist) {
-			// On Windows, glob wildcards such as '*' and '?' in a non-existent
-			// tail segment fail with ERROR_INVALID_NAME instead of os.ErrNotExist.
-			if runtime.GOOS != "windows" || !hasWindowsGlobWildcard(cur) {
-				return "", err
-			}
+		if !errors.Is(err, os.ErrNotExist) && !isWindowsWildcardInvalidNameErr(goos, cur, err) {
+			return "", err
 		}
 		if isSweepSymlinkPath(cur) {
 			return "", errors.New("dangling symlink cannot be resolved safely")

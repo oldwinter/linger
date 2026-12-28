@@ -236,6 +236,12 @@ function MobileNeedsYouSection({
   );
 }
 
+function safeNonNegativeInt(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
+}
+
 function MobileZonesSection({
   activeZonesById,
   onInspectZone,
@@ -281,6 +287,39 @@ function MobileZonesSection({
           {zoneGroups.map((group) => {
             const liveZone = activeZonesById.get(group.zoneId) ?? null;
             const hex = normalizeZoneColor(group.color);
+            const validItems = Array.isArray(group.items)
+              ? group.items.filter((item): item is OpsCanvasMobileOutlineItem =>
+                  Boolean(
+                    item &&
+                    typeof item === "object" &&
+                    typeof item.nodeId === "string",
+                  ),
+                )
+              : [];
+            const fallbackRoomCount = liveZone
+              ? liveZone.memberRoomIds.length
+              : validItems.filter(
+                  (item) => item.kind === "room" || item.kind === "side_chat",
+                ).length;
+            const fallbackAgentCount = liveZone
+              ? liveZone.memberAgentIds.length
+              : validItems.filter((item) => item.kind === "agent").length;
+            const fallbackRefCount = liveZone
+              ? liveZone.sharedWikiRefs.length
+              : 0;
+            const memberRoomCount = safeNonNegativeInt(
+              group.memberRoomCount,
+              fallbackRoomCount,
+            );
+            const memberAgentCount = safeNonNegativeInt(
+              group.memberAgentCount,
+              fallbackAgentCount,
+            );
+            const sharedWikiRefCount = safeNonNegativeInt(
+              group.sharedWikiRefCount,
+              fallbackRefCount,
+            );
+            const redLightCount = safeNonNegativeInt(group.redLightCount, 0);
             return (
               <li
                 className={
@@ -314,10 +353,10 @@ function MobileZonesSection({
                           {t(m.zoneStatusPaused)}
                         </StatusPill>
                       ) : null}
-                      {group.redLightCount > 0 ? (
+                      {redLightCount > 0 ? (
                         <StatusPill tone="warning">
                           {t(m.mobileZoneRedLights, {
-                            count: group.redLightCount,
+                            count: redLightCount,
                           })}
                         </StatusPill>
                       ) : null}
@@ -331,13 +370,13 @@ function MobileZonesSection({
                           simple
                             ? m.mobileZoneAssistantCount
                             : m.mobileZoneAgentCount,
-                          { count: group.memberAgentCount },
+                          { count: memberAgentCount },
                         ),
                         refs: t(m.mobileZoneRefsShort, {
-                          count: group.sharedWikiRefCount,
+                          count: sharedWikiRefCount,
                         }),
                         rooms: t(m.mobileZoneRoomCount, {
-                          count: group.memberRoomCount,
+                          count: memberRoomCount,
                         }),
                       })}
                     </p>
@@ -386,47 +425,39 @@ function MobileZonesSection({
                   ) : null}
                 </div>
 
-                {Array.isArray(group.items) && group.items.length > 0 ? (
+                {validItems.length > 0 ? (
                   <ul className="space-y-1.5 border-t border-border pt-2">
-                    {group.items
-                      .filter((item): item is OpsCanvasMobileOutlineItem =>
-                        Boolean(
-                          item &&
-                          typeof item === "object" &&
-                          typeof item.nodeId === "string",
-                        ),
-                      )
-                      .map((item) => {
-                        const roomHref = item.roomId
-                          ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.roomId)}/chat`
-                          : null;
-                        return (
-                          <li
-                            className="flex items-center justify-between gap-2"
-                            key={`${group.zoneId}:${item.nodeId}`}
-                          >
-                            <div className="flex min-w-0 flex-1 items-center gap-2">
-                              <CalmStatusDot
-                                size="xs"
-                                tone={statusToCalmTone(item.status)}
-                              />
-                              <span className="truncate font-medium text-app-ink">
-                                {projectedById.get(item.nodeId)?.title ??
-                                  item.title}
-                              </span>
-                            </div>
-                            {roomHref ? (
-                              <Link
-                                className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-2xs font-medium text-app-ink hover:bg-app-hover"
-                                to={roomHref}
-                              >
-                                <span>{t(m.openRoom)}</span>
-                                <Icon icon={ArrowRight01Icon} size={11} />
-                              </Link>
-                            ) : null}
-                          </li>
-                        );
-                      })}
+                    {validItems.map((item) => {
+                      const roomHref = item.roomId
+                        ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.roomId)}/chat`
+                        : null;
+                      return (
+                        <li
+                          className="flex items-center justify-between gap-2"
+                          key={`${group.zoneId}:${item.nodeId}`}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <CalmStatusDot
+                              size="xs"
+                              tone={statusToCalmTone(item.status)}
+                            />
+                            <span className="truncate font-medium text-app-ink">
+                              {projectedById.get(item.nodeId)?.title ??
+                                item.title}
+                            </span>
+                          </div>
+                          {roomHref ? (
+                            <Link
+                              className="inline-flex h-7 shrink-0 items-center gap-0.5 rounded-lg border border-border bg-app-surface-soft px-2 text-2xs font-medium text-app-ink hover:bg-app-hover"
+                              to={roomHref}
+                            >
+                              <span>{t(m.openRoom)}</span>
+                              <Icon icon={ArrowRight01Icon} size={11} />
+                            </Link>
+                          ) : null}
+                        </li>
+                      );
+                    })}
                   </ul>
                 ) : null}
               </li>

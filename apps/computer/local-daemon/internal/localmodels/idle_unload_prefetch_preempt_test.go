@@ -1059,7 +1059,7 @@ func TestAcquireUseCheckedPanicDoesNotLeakLeasesOrPreempt(t *testing.T) {
 			modelB = "qwen-panic-pub-b"
 			piB    = "localmodels-lib/qwen-panic-pub-b"
 		)
-		lib, _ := newDriftedPrefetchTestLibrary(t, modelA, piA, fastStageDoneScript())
+		lib, fake := newDriftedPrefetchTestLibrary(t, modelA, piA, fastStageDoneScript())
 		lib.mu.Lock()
 		lib.current.Models = append(lib.current.Models, wire.LocalModel{
 			ID:      modelB,
@@ -1074,13 +1074,17 @@ func TestAcquireUseCheckedPanicDoesNotLeakLeasesOrPreempt(t *testing.T) {
 			t.Fatal("AcquireUseChecked(\"\") failed")
 		}
 
+		var publishPanics atomic.Int32
 		lib.mu.Lock()
 		lib.pendingEngineUpgrades[modelA] = pendingEngineUpgrade{
 			action: Action{Name: ActionUpgradeEngine, Model: modelA, DeferUntilIdle: true},
 			staged: true,
 		}
 		lib.mu.Unlock()
-		lib.publish = func(wire.LocalModelsSnapshot) { panic("injected publish panic") }
+		lib.publish = func(wire.LocalModelsSnapshot) {
+			publishPanics.Add(1)
+			panic("injected publish panic")
+		}
 
 		panicked := false
 		func() {
@@ -1091,14 +1095,27 @@ func TestAcquireUseCheckedPanicDoesNotLeakLeasesOrPreempt(t *testing.T) {
 			}()
 			release()
 		}()
-		if !panicked {
-			t.Fatal("expected release() to propagate injected publish panic")
+		if panicked {
+			t.Fatal("expected publishSafely to contain injected publish panic during release()")
+		}
+		if got := publishPanics.Load(); got < 1 {
+			t.Fatalf("injected publish panics = %d, want >= 1", got)
 		}
 		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
 			t.Fatalf("ActiveInferenceLeaseCount after panicking publish = %d, want 0", got)
 		}
-		if got := lib.ActiveJobCount(); got != 0 {
-			t.Fatalf("ActiveJobCount after panicking publish = %d, want 0", got)
+		waitFor(t, "staged deferred upgrade completes cleanly after contained publish panic", func() bool {
+			lib.mu.Lock()
+			clean := len(lib.engineUpgrades) == 0 &&
+				len(lib.jobs) == 0 &&
+				len(lib.activeUpgradeModels) == 0 &&
+				len(lib.pendingEngineUpgrades) == 0 &&
+				lib.activePreLaunch == 0
+			lib.mu.Unlock()
+			return clean && !lib.HasPendingUnload() && lib.ActiveJobCount() == 0
+		})
+		if swaps := len(callsWithPrefix(fake, "upgrade ")) - countStageOnlyCalls(fake, modelA); swaps < 1 {
+			t.Fatalf("swap calls after contained publish panic = %d, want >= 1; calls=%v", swaps, fake.calls())
 		}
 		assertPrefetchPreemptZero(t, lib, "after panicking publish on deferred upgrade release")
 	})
@@ -1219,10 +1236,144 @@ func TestUnstagedDeferredEngineUpgradeHandoffBlocksBackgroundPrefetch(t *testing
 			row := modelState(record.last(), modelID)
 			return row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available
 		})
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancelWait()
+		if err := lib.WaitPendingUnloads(waitCtx); err != nil {
+			t.Fatalf("WaitPendingUnloads returned %v, want nil", err)
+		}
 		if got := lib.ActiveJobCount(); got != 0 {
 			t.Fatalf("final ActiveJobCount = %d, want 0", got)
 		}
 		assertPrefetchPreemptZero(t, lib, "after deferred unstaged upgrade completed")
+	})
+
+	t.Run("delayed_publish_observes_cleared_swap_barrier_and_zero_active_jobs", func(t *testing.T) {
+		const (
+			modelID = "qwen-upgrade-delayed-publish"
+			piModel = "localmodels-lib/qwen-upgrade-delayed-publish"
+		)
+		fake := newFakeTool(t)
+		writeEngineUpgradeCapableKit(t, fake)
+
+		beforeRow := modelWithEngineUpdate(modelID, "loaded", true, "")
+		beforeRow["pi_model"] = piModel
+		beforeRow["concurrency"] = 1
+		fake.write("status.json", status(beforeRow))
+
+		afterRow := model(modelID, "loaded")
+		afterRow["pi_model"] = piModel
+		afterRow["engine"] = "polystrata"
+		afterRow["engine_label"] = "PolyStrata 0.2.20-poly.1 · CUDA"
+		afterRow["concurrency"] = 1
+		afterRow["engine_update"] = map[string]any{"available": false, "upgradeable": false}
+		afterStatus, _ := json.Marshal(status(afterRow))
+
+		fake.script("upgrade-stage", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_start","engine_tag":"polystrata-0.2.20-poly.1-cu128","total":100}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"stage_done","engine_tag":"polystrata-0.2.20-poly.1-cu128","ok":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":[],"failed":[],"rolled_back":[]}`)},
+			},
+		})
+		fake.script("upgrade", fakeScript{
+			Lines: []fakeLine{
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_swap_start","model_id":"` + modelID + `","was_loaded":true}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"model_done","model_id":"` + modelID + `","ok":true,"was_loaded":true,"rolled_back":false}`)},
+				{Line: json.RawMessage(`{"schema":"localmodels.library-upgrade-event/v1","event":"result","ok":true,"upgraded":["` + modelID + `"],"failed":[],"rolled_back":[]}`)},
+			},
+			StatusAfter: afterStatus,
+		})
+
+		record := &recorder{}
+		publishEntered := make(chan struct{})
+		releasePublish := make(chan struct{})
+		var (
+			gatedOnce         sync.Once
+			publishSawActive  atomic.Int32
+			publishSawPending atomic.Bool
+			lib               *Library
+		)
+		lib = New(Options{
+			Tool:             &fake.tool,
+			Environment:      map[string]string{"LOCALMODELS_FAKE_TOOL": "1", "GORACE": "atexit_sleep_ms=0", "PYTHONHOME": "/elsewhere", "PATH": os.Getenv("PATH")},
+			JobDirectory:     filepath.Join(t.TempDir(), "jobs"),
+			RuntimeChanged:   record.runtimeChanged,
+			ProgressInterval: 10 * time.Millisecond,
+			Publish: func(snap wire.LocalModelsSnapshot) {
+				record.publish(snap)
+				if row := modelState(snap, modelID); row != nil && row.State == "loaded" && row.EngineUpdate != nil && !row.EngineUpdate.Available {
+					gatedOnce.Do(func() {
+						publishSawActive.Store(int32(lib.ActiveJobCount()))
+						publishSawPending.Store(lib.HasPendingUnload())
+						close(publishEntered)
+						select {
+						case <-releasePublish:
+						case <-t.Context().Done():
+						}
+					})
+				}
+			},
+		})
+		t.Cleanup(func() {
+			select {
+			case <-releasePublish:
+			default:
+				close(releasePublish)
+			}
+			lib.Close()
+		})
+
+		lib.Refresh(t.Context())
+		_, releaseLease, ok := lib.AcquireUseChecked(piModel)
+		if !ok {
+			t.Fatal("AcquireUseChecked failed")
+		}
+		refusal, answered := lib.Act(t.Context(), Action{
+			Name:           ActionUpgradeEngine,
+			Model:          modelID,
+			DeferUntilIdle: true,
+		}, soon())
+		if !answered || refusal != nil {
+			releaseLease()
+			t.Fatalf("Act(upgrade_engine, defer_until_idle) = (%+v, %v), want accepted", refusal, answered)
+		}
+
+		releaseLease()
+
+		select {
+		case <-publishEntered:
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for gated final upgrade Publish callback")
+		}
+
+		// Even while the final Publish callback is still blocked, the swap
+		// unload barrier must already be cleared so ActiveJobCount is 0,
+		// WaitPendingUnloads returns immediately, and leases can be acquired.
+		if got := publishSawActive.Load(); got != 0 {
+			t.Fatalf("ActiveJobCount inside final Publish = %d, want 0", got)
+		}
+		if publishSawPending.Load() {
+			t.Fatal("HasPendingUnload inside final Publish = true, want false")
+		}
+		if got := lib.ActiveJobCount(); got != 0 {
+			t.Fatalf("ActiveJobCount while final Publish blocked = %d, want 0", got)
+		}
+		if lib.HasPendingUnload() {
+			t.Fatal("HasPendingUnload while final Publish blocked = true, want false")
+		}
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancelWait()
+		if err := lib.WaitPendingUnloads(waitCtx); err != nil {
+			t.Fatalf("WaitPendingUnloads while final Publish blocked returned %v, want nil", err)
+		}
+		_, relAfter, granted := lib.AcquireUseChecked(piModel)
+		if !granted {
+			t.Fatalf("AcquireUseChecked(%q) while final Publish blocked = false, want true", piModel)
+		}
+		relAfter()
+
+		close(releasePublish)
+		assertPrefetchPreemptZero(t, lib, "after delayed final publish unblocked")
 	})
 
 	t.Run("enter_pre_launch_cancels_in_flight_background_prefetch", func(t *testing.T) {
@@ -3106,6 +3257,11 @@ func TestMultiModelAcquireUseRollbackTriggersLastLeaseZeroHandoff(t *testing.T) 
 		if releaseBUnload != nil {
 			releaseBUnload()
 			releaseBUnload = nil
+		}
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancelWait()
+		if err := lib.WaitPendingUnloads(waitCtx); err != nil {
+			t.Fatalf("WaitPendingUnloads returned %v, want nil", err)
 		}
 		if got := lib.ActiveInferenceLeaseCount(); got != 0 {
 			t.Fatalf("ActiveInferenceLeaseCount = %d, want 0", got)
