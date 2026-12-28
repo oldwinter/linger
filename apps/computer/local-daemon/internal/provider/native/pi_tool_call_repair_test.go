@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -46,6 +47,8 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			`<tool_call>{"name": "write", "arguments": {"path": "a.txt", "content": "foo </tool_call> bar"}}</tool_call>`,
 			`<tool_call>{"name": "write", "arguments": {"content": "escaped \" </tool_call> \\\" end"}}</tool_call>`,
 			"<tool_call>\n```json\n{\"name\": \"write\", \"arguments\": {\"content\": \"hello\\n</tool_call>\\tworld\"}}\n```\n</tool_call>",
+			"<tool_call>\u00a0" + `{"name":"write","arguments":{"content":"</tool_call>TAIL"}}</tool_call>`,
+			"<tool_call>\n```json" + strings.Repeat(" ", 40) + "\n" + `{"name":"write","arguments":{"content":"</tool_call>TAIL"}}` + "\n```\n</tool_call>",
 		}
 		for _, input := range cases {
 			scan := piExtractRawToolCallBlocks(input)
@@ -90,6 +93,22 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"   \t<tool_call>{}</tool_call>",
 			"    ```tool_call\n    {}\n    ```",
 			"\t```tool_call\n\t{}\n\t```",
+			"- ~~~xml\n  <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n  ~~~",
+			"1. ```xml\n   <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n   ```",
+			"*     <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"- Example:\n  <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"- ```tool_call\n  {\"name\":\"read\"}\n  ```",
+			"> Example:\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"> > Nested quote:\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"- > Quote in list:\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"> - List in quote:\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"<think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call></think>Visible",
+			"    <think>\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n</think>Visible",
+			"<think><analysis><tool_call>{\"name\":\"read\"}</tool_call></analysis></think>Visible",
+			"<think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"<|analysis|><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call><|final|>Visible",
+			"<|channel|>analysis<|message|><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call><|channel|>final<|message|>Visible",
+			"<|channel|>\u00a0analysis<|message|><tool_call>{\"name\":\"read\"}</tool_call><|end|>Visible",
 		}
 		for _, text := range ignored {
 			scan := piExtractRawToolCallBlocks(text)
@@ -118,26 +137,60 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 		if scan := piExtractRawToolCallBlocks(indentedBody); len(scan.Blocks) != 1 || !piHasUnrecoveredRawToolCall(indentedBody) {
 			t.Fatalf("indented JSON body inside top-level tag: scan = %+v", scan)
 		}
+
+		// Public top-level <tool_call> after a closed private block, list, or blank-terminated quote still extracts.
+		for _, validAfterContext := range []string{
+			"<think>plan</think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"<think>\n> quote inside think\n```xml\n</think>\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"- Checked step 1\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"> Example:\n\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+		} {
+			if scan := piExtractRawToolCallBlocks(validAfterContext); len(scan.Blocks) != 1 || !piHasUnrecoveredRawToolCall(validAfterContext) {
+				t.Fatalf("validAfterContext %q: scan = %+v", validAfterContext, scan)
+			}
+		}
 	})
 
 	t.Run("flags unclosed, malformed fenced, and oversized raw tool calls while ignoring non-JSON xml prose", func(t *testing.T) {
 		t.Parallel()
 		detected := []string{
 			`<tool_call>{}`,
+			"Working. <tool_call>",
+			"Working. <tool_call>   ",
+			`Working. <tool_call>"name":"read"</tool_call>`,
+			"Working. <tool_call>" + strings.Repeat(" ", 513) + "{",
+			"Working. <tool_call>{" + strings.Repeat("x", 262144),
+			strings.Repeat("a", piRawToolCallMaxScanBytes+64) + `<tool_call>{"name":"read"}</tool_call>`,
+			`Working. <tool_call>{<tool_call>{}</tool_call>TAIL}</tool_call>`,
 			"```tool_call\n{}\n```",
 			"```tool_call\n{broken",
 			"```tool_call\nread(path='a.go')\n```",
 			"Let me check.\n<tool_call>{}",
 			"Let me check.\n<tool_call>\n```json\n{\"name\":\"read\"",
 			`<tool_call>{"name":"read","arguments":{"path":"` + strings.Repeat("a", piRawToolCallMaxBlockBytes+64) + `"}}</tool_call>`,
+			`<tool_call>{"name":"read","arguments":{"path":"` + strings.Repeat("\u4f8b", 11000) + `"}}</tool_call>`,
 		}
 		for _, text := range detected {
 			if !piHasUnrecoveredRawToolCall(text) {
-				t.Fatalf("piHasUnrecoveredRawToolCall(%q) = false, want true", text)
+				t.Fatalf("piHasUnrecoveredRawToolCall(len=%d) = false, want true", len(text))
 			}
 		}
 		if piHasUnrecoveredRawToolCall("<tool_call>plain prose example</tool_call>") {
 			t.Fatal("expected non-JSON prose inside <tool_call> not to trigger leak detection")
+		}
+		if piHasUnrecoveredRawToolCall(strings.Repeat("plain prose without tool calls\n", 10000)) {
+			t.Fatal("expected >256 KiB plain prose without tool calls not to trigger leak detection")
+		}
+
+		// UTF-8 byte boundary parity with JS: 11,000 copies of U+4F8B (33,039 UTF-8 bytes > 32 KiB)
+		// exceeds block bounds, while 10,000 copies (30,039 UTF-8 bytes <= 32 KiB) extracts 1 block.
+		overCJK := `<tool_call>{"name":"read","arguments":{"path":"` + strings.Repeat("\u4f8b", 11000) + `"}}</tool_call>`
+		if scan := piExtractRawToolCallBlocks(overCJK); !scan.ExceededBounds || len(scan.Blocks) != 0 {
+			t.Fatalf("overCJK scan = %+v, want ExceededBounds with 0 blocks", scan)
+		}
+		okCJK := `<tool_call>{"name":"read","arguments":{"path":"` + strings.Repeat("\u4f8b", 10000) + `"}}</tool_call>`
+		if scan := piExtractRawToolCallBlocks(okCJK); scan.ExceededBounds || scan.Malformed || len(scan.Blocks) != 1 {
+			t.Fatalf("okCJK scan = %+v, want 1 clean block", scan)
 		}
 	})
 
@@ -174,7 +227,6 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			strings.Repeat("> <tool_call>{\"name\":\"read\"}</tool_call>\n", 4_000),
 			strings.Repeat("    <tool_call>{\"name\":\"read\"}</tool_call>\n", 4_000),
 		}
-		start := time.Now()
 		for idx, in := range inputs {
 			scan := piExtractRawToolCallBlocks(in)
 			maxLinearSteps := 8*len(in) + 64
@@ -183,12 +235,80 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			}
 			_ = piHasUnrecoveredRawToolCall(in)
 		}
-		// Keep a generous -race-safe runaway ceiling alongside deterministic O(n) step verification
-		// so 208-vCPU -race contention and shared CI VMs never flake on wall-clock jitter.
-		if elapsed := time.Since(start); elapsed > 2500*time.Millisecond {
-			t.Fatalf("adversarial scan took %v, expected < 2.5s under -race", elapsed)
+
+		// Deterministic paragraph-order invariance: a 445-run paragraph followed by
+		// 50,000 one-tick paragraphs must execute the exact same O(n) step count in
+		// either order without retained map-clear overhead.
+		var largePara strings.Builder
+		for i := 1; i <= 445; i++ {
+			largePara.WriteString(strings.Repeat("`", i))
+			largePara.WriteByte('x')
+		}
+		largePara.WriteString("\n\n")
+		tinyParas := strings.Repeat("`\n\n", 50_000)
+		firstScan := piExtractRawToolCallBlocks(largePara.String() + tinyParas)
+		lastScan := piExtractRawToolCallBlocks(tinyParas + largePara.String())
+		if firstScan.ExceededBounds || firstScan.Malformed || lastScan.ExceededBounds || lastScan.Malformed {
+			t.Fatalf("unexpected order scan flags: first=%+v last=%+v", firstScan, lastScan)
+		}
+		if firstScan.scanSteps != lastScan.scanSteps {
+			t.Fatalf("paragraph order changed deterministic step count: largeFirst=%d largeLast=%d", firstScan.scanSteps, lastScan.scanSteps)
+		}
+		maxOrderSteps := 8*(largePara.Len()+len(tinyParas)) + 64
+		if firstScan.scanSteps > maxOrderSteps {
+			t.Fatalf("order scanSteps = %d, exceeds linear O(n) bound %d", firstScan.scanSteps, maxOrderSteps)
 		}
 	})
+}
+
+func BenchmarkR2Order(b *testing.B) {
+	var p strings.Builder
+	for i := 1; i <= 445; i++ {
+		p.WriteString(strings.Repeat("`", i))
+		p.WriteByte('x')
+	}
+	p.WriteString("\n\n")
+	q := strings.Repeat("`\n\n", 50_000)
+	steps := piExtractRawToolCallBlocks(p.String() + q).scanSteps
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"largeFirst", p.String() + q},
+		{"largeLast", q + p.String()},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.text)))
+			for b.Loop() {
+				s := piExtractRawToolCallBlocks(tc.text)
+				if s.ExceededBounds || s.Malformed || len(s.Blocks) != 0 || s.scanSteps != steps {
+					b.Fatal(len(tc.text), s.scanSteps)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkR2Paragraphs(b *testing.B) {
+	var para strings.Builder
+	for k := 1; k <= 35; k++ {
+		para.WriteString(strings.Repeat("`", k))
+		para.WriteByte('x')
+	}
+	para.WriteString("\n\n")
+	unit := para.String()
+	for _, count := range []int{1, 10, 60, 180, 360} {
+		text := strings.Repeat(unit, count)
+		b.Run(fmt.Sprintf("paras_%d", count), func(b *testing.B) {
+			b.SetBytes(int64(len(text)))
+			for b.Loop() {
+				s := piExtractRawToolCallBlocks(text)
+				if s.ExceededBounds || s.Malformed || len(s.Blocks) != 0 {
+					b.Fatal(s)
+				}
+			}
+		})
+	}
 }
 
 func TestPiIsLocalRawToolCallModel(t *testing.T) {
@@ -586,6 +706,36 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 				text:   `<tool_call>{"name":"undeclared","arguments":{"text":"foo </tool_call> bar"}}</tool_call>`,
 				deltas: []string{`<tool_call>{"name":"undeclared","arguments":{"text":"foo `, `</tool_call> bar"}}`, `</tool_call>`},
 			},
+			{
+				name:   "bare unclosed tool_call opener after prose",
+				text:   "Working. <tool_call>",
+				deltas: []string{"Working. ", "<tool_", "call>"},
+			},
+			{
+				name:   "missing opening brace json-like body",
+				text:   `Working. <tool_call>"name":"read"</tool_call>`,
+				deltas: []string{"Working. ", `<tool_call>"name":`, `"read"</tool_call>`},
+			},
+			{
+				name:   "513 spaces before unclosed json brace",
+				text:   "Working. <tool_call>" + strings.Repeat(" ", 513) + "{",
+				deltas: []string{"Working. <tool_call>", strings.Repeat(" ", 513), "{"},
+			},
+			{
+				name:   "nested malformed json tool_call never leaks TAIL",
+				text:   `Working. <tool_call>{<tool_call>{}</tool_call>TAIL}</tool_call>`,
+				deltas: []string{"Working. <tool_call>{", "<tool_call>{}</tool_call>", "TAIL}</tool_call>"},
+			},
+			{
+				name:   "nbsp-prefixed json with quoted closing tag never leaks TAIL",
+				text:   "<tool_call>\u00a0" + `{"name":"absent","arguments":{"x":"</tool_call>TAIL"}}</tool_call>`,
+				deltas: []string{"<tool_call>", "\u00a0", `{"name":"absent","arguments":{"x":"</tool_call>`, `TAIL"}}</tool_call>`},
+			},
+			{
+				name:   "padded inner json fence header with quoted closing tag never leaks TAIL",
+				text:   "<tool_call>\n```json" + strings.Repeat(" ", 40) + "\n" + `{"name":"absent","arguments":{"x":"</tool_call>TAIL"}}` + "\n```\n</tool_call>",
+				deltas: []string{"<tool_call>\n```json" + strings.Repeat(" ", 40) + "\n", `{"name":"absent","arguments":{"x":"</tool_call>TAIL"}}`, "\n```\n</tool_call>"},
+			},
 		}
 		for _, tc := range cases {
 			outcome, prompts, streamed := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
@@ -608,7 +758,7 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			if len(prompts) != 2 || prompts[1] != piRawToolCallRetryText {
 				t.Fatalf("%s: prompts = %q, want 2 prompts with raw retry", tc.name, prompts)
 			}
-			if strings.Contains(streamed, "<tool_call>") || strings.Contains(streamed, "```tool_call") || strings.Contains(streamed, "</tool_call>") {
+			if strings.Contains(streamed, "<tool_call>") || strings.Contains(streamed, "```tool_call") || strings.Contains(streamed, "</tool_call>") || strings.Contains(streamed, "TAIL") {
 				t.Fatalf("%s: streamed deltas leaked raw tool_call markup: %q", tc.name, streamed)
 			}
 
@@ -627,7 +777,7 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			if len(failedPrompts) != 1+piMaxInvalidToolCallRetries {
 				t.Fatalf("%s exhausted: prompts = %d, want %d", tc.name, len(failedPrompts), 1+piMaxInvalidToolCallRetries)
 			}
-			if strings.Contains(failedStreamed, "<tool_call>") || strings.Contains(failedStreamed, "```tool_call") || strings.Contains(failedStreamed, "</tool_call>") {
+			if strings.Contains(failedStreamed, "<tool_call>") || strings.Contains(failedStreamed, "```tool_call") || strings.Contains(failedStreamed, "</tool_call>") || strings.Contains(failedStreamed, "TAIL") {
 				t.Fatalf("%s exhausted: streamed deltas leaked raw tool_call markup: %q", tc.name, failedStreamed)
 			}
 		}
@@ -709,13 +859,16 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 		}
 	})
 
-	t.Run("local model markdown code fence and indented code examples do not trigger retry", func(t *testing.T) {
-		examples := []string{
+	t.Run("local model markdown code fence, list/quote containers, and private spans do not trigger retry", func(t *testing.T) {
+		preservedExamples := []string{
 			"Use this format:\n```xml\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n```",
 			"Indented example:\n    <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"Tab example:\n\t<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"- ~~~xml\n  <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n  ~~~",
+			"1. ```xml\n   <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n   ```",
+			"> Example:\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 		}
-		for _, text := range examples {
+		for _, text := range preservedExamples {
 			outcome, prompts, _ := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
 				{
 					provider: "localmodels-lib-qwen3-8b",
@@ -728,6 +881,40 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			}
 			if len(prompts) != 1 {
 				t.Fatalf("markdown example %q: prompts count = %d, want 1", text, len(prompts))
+			}
+		}
+
+		privateExamples := []struct {
+			text string
+			want string
+		}{
+			{
+				text: "<think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call></think>Visible",
+				want: "Visible",
+			},
+			{
+				text: "    <think>\nNOTE\n</think>Visible",
+				want: "    Visible",
+			},
+			{
+				text: "\t<|analysis|><tool_call>{\"name\":\"read\"}</tool_call><|final|>Visible",
+				want: "\tVisible",
+			},
+		}
+		for _, tc := range privateExamples {
+			outcome, prompts, streamed := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
+				{
+					provider: "localmodels-lib-qwen3-8b",
+					model:    "qwen3-8b",
+					text:     tc.text,
+					deltas:   []string{tc.text[:6], tc.text[6:]},
+				},
+			})
+			if outcome.Status != statusCompleted || outcome.Output != tc.want || streamed != tc.want {
+				t.Fatalf("private example %q: outcome=%+v streamed=%q, want %q", tc.text, outcome, streamed, tc.want)
+			}
+			if len(prompts) != 1 {
+				t.Fatalf("private example %q: prompts=%d, want 1", tc.text, len(prompts))
 			}
 		}
 	})

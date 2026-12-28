@@ -282,6 +282,8 @@ func (t *piTurn) resetForContinuation() {
 	t.truncatedReason = ""
 	t.invalidToolCall = false
 	t.rawToolCallLeak = false
+	t.textID = ""
+	t.filter = piMarkupFilter{leadPassthrough: t.oneShot}
 	t.requestMaxTokens = 0
 	t.turnIndex = 0
 	t.sawTurnStart = false

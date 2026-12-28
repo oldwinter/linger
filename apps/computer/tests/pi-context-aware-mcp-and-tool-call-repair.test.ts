@@ -1196,9 +1196,34 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       malformed: true,
       exceededBounds: false,
     });
+
+    // Non-breaking space before JSON and 40-space padded inner ```json header keep quote tracking active.
+    for (const padded of [
+      '<tool_call>\u00a0{"name": "write", "arguments": {"path": "doc.md", "content": "</tool_call>TAIL"}}</tool_call>',
+      `<tool_call>\n\`\`\`json${" ".repeat(40)}\n{"name": "write", "arguments": {"path": "doc.md", "content": "</tool_call>TAIL"}}\n\`\`\`\n</tool_call>`,
+    ]) {
+      const repairedPadded = piMcp.repairRawToolCallsFromMessage(
+        {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: padded }],
+        },
+        pi,
+        { model: localQwen },
+      );
+      expect(repairedPadded).toBeDefined();
+      expect(repairedPadded!.message.content).toEqual([
+        {
+          type: "toolCall",
+          id: expect.stringMatching(/^repaired_tc_[0-9a-f]{12}_1$/u),
+          name: "write",
+          arguments: { path: "doc.md", content: "</tool_call>TAIL" },
+        },
+      ]);
+    }
   });
 
-  it("strictly ignores <tool_call> inside markdown code fences, 4-space/tab indented code, inline backticks, and blockquotes", () => {
+  it("strictly ignores <tool_call> inside markdown code fences, list/quote containers, lazy continuations, indented code, inline backticks, and private spans", () => {
     const { pi } = makeMockPi();
     const examples = [
       'Example XML:\n```xml\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n```',
@@ -1210,12 +1235,28 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       'Literal ` backtick before blockquote:\n> ` <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       'Inline code: `<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>`',
       '> <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '> Example:\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '> > Nested quote:\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '- > Quote in list:\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '> - List in quote:\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '- ~~~xml\n  <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>\n  ~~~',
+      '1. ```xml\n   <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>\n   ```',
+      '*     <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '- Example:\n  <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '- ```tool_call\n  {"name": "read", "arguments": {"path": "fixture.txt"}}\n  ```',
       '    <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       '\t<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       ' \t<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       '  \t<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       '   \t<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       '    ```tool_call\n    {"name": "read", "arguments": {"path": "a.ts"}}\n    ```',
+      '<think><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call></think>Visible',
+      '    <think>\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>\n</think>Visible',
+      '<think><analysis><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call></analysis></think>Visible',
+      '<think><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '<|analysis|><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call><|final|>Visible',
+      '<|channel|>analysis<|message|><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call><|channel|>final<|message|>Visible',
+      '<|channel|>\u00a0analysis<|message|><tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call><|end|>Visible',
     ];
 
     for (const text of examples) {
@@ -1243,6 +1284,36 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
     const indentedBody =
       '<tool_call>\n    {"name": "read", "arguments": {"path": "a.ts"}}\n</tool_call>';
     expect(piMcp.extractRawToolCallBlocks(indentedBody).blocks).toHaveLength(1);
+
+    // Public top-level <tool_call> after closed <think>, list, or blank-terminated quote still repairs,
+    // and literal <think> inside a JSON string argument is preserved untouched.
+    for (const validAfter of [
+      '<think>plan</think><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '<think>\n> quote\n```xml\n</think>\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '- Checked step 1\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '> Example:\n\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+    ]) {
+      expect(piMcp.extractRawToolCallBlocks(validAfter).blocks).toHaveLength(1);
+    }
+    const writeWithThinkLiteral = piMcp.repairRawToolCallsFromMessage(
+      {
+        role: "assistant",
+        stopReason: "stop",
+        content: [
+          {
+            type: "text",
+            text: '<tool_call>{"name": "write", "arguments": {"path": "t.txt", "content": "<think>literal</think>"}}</tool_call>',
+          },
+        ],
+      },
+      pi,
+      { model: localQwen },
+    );
+    expect(writeWithThinkLiteral?.message.content[0]).toMatchObject({
+      type: "toolCall",
+      name: "write",
+      arguments: { path: "t.txt", content: "<think>literal</think>" },
+    });
   });
 
   it("fails closed on unregistered tools, deferred/inactive tools, invalid_tool_call, prototype pollution, malformed/truncated/oversized/over-depth payloads, and non-stop turns", () => {
@@ -1337,6 +1408,29 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
         { model: localQwen },
       ),
     ).toBeUndefined();
+
+    // UTF-8 byte bounds match Go: 11,000 copies of U+4F8B (11,039 UTF-16 units, 33,039 UTF-8 bytes > 32 KiB)
+    // is rejected, while 10,000 copies (30,039 UTF-8 bytes <= 32 KiB) is accepted.
+    const overCjkJson = JSON.stringify({
+      name: "read",
+      arguments: { path: "\u4f8b".repeat(11_000) },
+    });
+    expect(overCjkJson.length).toBeLessThan(
+      piMcp.RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+    );
+    expect(Buffer.byteLength(overCjkJson, "utf8")).toBeGreaterThan(
+      piMcp.RAW_TOOL_CALL_MAX_BLOCK_CHARS,
+    );
+    expect(piMcp.repairRawToolCallJson(overCjkJson)).toBeNull();
+    expect(
+      piMcp.extractRawToolCallBlocks(`<tool_call>${overCjkJson}</tool_call>`)
+        .exceededBounds,
+    ).toBe(true);
+    const okCjkJson = JSON.stringify({
+      name: "read",
+      arguments: { path: "\u4f8b".repeat(10_000) },
+    });
+    expect(piMcp.repairRawToolCallJson(okCjkJson)).toHaveLength(1);
 
     // Oversized text (> RAW_TOOL_CALL_MAX_SCAN_CHARS)
     const hugeText =
@@ -1479,7 +1573,6 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       `${"[".repeat(10_000)}${"]".repeat(10_000)}`,
     ];
 
-    const startMs = performance.now();
     for (const input of adversarialInputs) {
       const stats: { steps?: number } = {};
       piMcp.extractRawToolCallBlocks(input, { stats });
@@ -1496,19 +1589,26 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       );
       piMcp.repairRawToolCallJson(input);
     }
-    const elapsedMs = performance.now() - startMs;
-    expect(elapsedMs).toBeLessThan(2500);
 
-    // Deterministic O(n) step verification on 20,000+ unmatched backtick runs.
-    for (const tickInput of [
-      increasingRuns,
-      manyUnmatched,
-      strictlyUnmatched,
-    ]) {
-      const stats: { steps?: number } = {};
-      piMcp.extractRawToolCallBlocks(tickInput, { stats });
-      expect(stats.steps!).toBeLessThanOrEqual(tickInput.length * 8 + 64);
-    }
+    // Deterministic O(n) step and paragraph-order invariance verification (no map.clear() asymmetry).
+    const largePara = `${Array.from({ length: 445 }, (_, i) => `${"`".repeat(i + 1)}x`).join("")}\n\n`;
+    const tinyParas = "`\n\n".repeat(50_000);
+    const firstStats: { steps?: number } = {};
+    const lastStats: { steps?: number } = {};
+    expect(
+      piMcp.extractRawToolCallBlocks(largePara + tinyParas, {
+        stats: firstStats,
+      }).blocks,
+    ).toEqual([]);
+    expect(
+      piMcp.extractRawToolCallBlocks(tinyParas + largePara, {
+        stats: lastStats,
+      }).blocks,
+    ).toEqual([]);
+    expect(firstStats.steps).toBe(lastStats.steps);
+    expect(firstStats.steps!).toBeLessThanOrEqual(
+      (largePara.length + tinyParas.length) * 8 + 64,
+    );
   });
 
   it("managedExtension wires registerLocalRawToolCallRepair on non-warmup runs", async () => {

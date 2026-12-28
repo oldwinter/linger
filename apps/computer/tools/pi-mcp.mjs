@@ -6000,15 +6000,52 @@ export const RAW_TOOL_CALL_MAX_CALLS = 8;
 export const RAW_TOOL_CALL_MAX_JSON_DEPTH = 16;
 
 const RAW_TOOL_CALL_MAX_NAME_CHARS = 128;
+const RAW_TOOL_CALL_ANGLE_LIMIT = 64;
+const RAW_TOOL_CALL_PRIVATE_MAX_DEPTH = 32;
 const RAW_TOOL_CALL_FORBIDDEN_KEYS = new Set([
   "__proto__",
   "constructor",
   "prototype",
 ]);
+const RAW_PRIVATE_BLOCK_TAGS = new Set([
+  "think",
+  "thinking",
+  "scratchpad",
+  "thought",
+  "reasoning",
+  "analysis",
+]);
+const RAW_TOOL_BLOCK_TAGS = new Set([
+  "tool_call",
+  "tool_response",
+  "function_call",
+  "invoke",
+]);
+const RAW_PRIVATE_DIRECT_TOKENS = new Set([
+  "analysis",
+  "commentary",
+  "thought",
+  "thinking",
+  "reasoning",
+  "scratchpad",
+  "internal",
+  "function_call",
+]);
+const RAW_HARMONY_WS_OR_CF_RE = /^[\s\p{Cf}]/u;
 const RAW_TOOL_CALL_OPEN_TAG = "<tool_call>";
 const RAW_TOOL_CALL_CLOSE_TAG = "</tool_call>";
 const RAW_SPECIAL_TOOL_CALL_OPEN_TAG = "<|tool_call|>";
 const RAW_SPECIAL_TOOL_CALL_CLOSE_TAG = "<|/tool_call|>";
+
+function exceedsUtf8Bytes(str, maxBytes) {
+  if (str.length > maxBytes) {
+    return true;
+  }
+  if (str.length * 3 <= maxBytes) {
+    return false;
+  }
+  return Buffer.byteLength(str, "utf8") > maxBytes;
+}
 
 /**
  * Reports whether raw textual `<tool_call>` recovery is enabled for a model.
@@ -6021,6 +6058,16 @@ export function isLocalModelForRawToolCallRepair(model) {
 
 function asciiLowerCharCode(code) {
   return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+function isNameCharCode(code) {
+  return (
+    (code >= 97 && code <= 122) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 45
+  );
 }
 
 function matchesAsciiCaseInsensitiveAt(text, pos, lowerTarget) {
@@ -6043,30 +6090,137 @@ function findLineEnd(text, pos) {
   return idx === -1 ? text.length : idx;
 }
 
-function matchFenceOpenAtLineStart(text, lineStart) {
-  const len = text.length;
-  let i = lineStart;
-  let spaces = 0;
-  while (i < len && text.charCodeAt(i) === 32 && spaces < 3) {
-    i += 1;
-    spaces += 1;
+function nextTabCol(col, code) {
+  return code === 9 ? col + (4 - (col % 4)) : col + 1;
+}
+
+function isLineBlankRange(text, start, lineEnd) {
+  for (let i = start; i < lineEnd; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 13) {
+      return false;
+    }
   }
-  if (i >= len) {
-    return null;
+  return true;
+}
+
+function advanceSpacesMaxCols(text, pos, lineEnd, col, maxColExclusive) {
+  let p = pos;
+  let c = col;
+  while (p < lineEnd) {
+    const code = text.charCodeAt(p);
+    if (code !== 32 && code !== 9) {
+      break;
+    }
+    const next = nextTabCol(c, code);
+    if (next >= maxColExclusive) {
+      break;
+    }
+    c = next;
+    p += 1;
+  }
+  return { pos: p, col: c };
+}
+
+function advanceAllSpaces(text, pos, lineEnd, col) {
+  let p = pos;
+  let c = col;
+  while (p < lineEnd) {
+    const code = text.charCodeAt(p);
+    if (code !== 32 && code !== 9) {
+      break;
+    }
+    c = nextTabCol(c, code);
+    p += 1;
+  }
+  return { pos: p, col: c };
+}
+
+function isThematicBreakAt(text, pos, lineEnd) {
+  if (pos >= lineEnd) {
+    return false;
+  }
+  const marker = text[pos];
+  if (marker !== "-" && marker !== "*" && marker !== "_") {
+    return false;
+  }
+  let count = 0;
+  for (let i = pos; i < lineEnd; i += 1) {
+    const ch = text[i];
+    if (ch === marker) {
+      count += 1;
+    } else if (ch !== " " && ch !== "\t" && ch !== "\r") {
+      return false;
+    }
+  }
+  return count >= 3;
+}
+
+function isSetextUnderlineAt(text, pos, lineEnd) {
+  if (pos >= lineEnd) {
+    return false;
+  }
+  const marker = text[pos];
+  if (marker !== "=" && marker !== "-") {
+    return false;
+  }
+  let count = 0;
+  for (let i = pos; i < lineEnd; i += 1) {
+    const ch = text[i];
+    if (ch === marker) {
+      count += 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      if (count === 0) {
+        return false;
+      }
+      for (let j = i + 1; j < lineEnd; j += 1) {
+        const tail = text[j];
+        if (tail !== " " && tail !== "\t" && tail !== "\r") {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+  return count > 0;
+}
+
+function isAtxHeadingAt(text, pos, lineEnd) {
+  let count = 0;
+  let i = pos;
+  while (i < lineEnd && text[i] === "#" && count < 7) {
+    count += 1;
+    i += 1;
+  }
+  if (count < 1 || count > 6) {
+    return false;
+  }
+  if (i >= lineEnd) {
+    return true;
   }
   const ch = text[i];
+  return ch === " " || ch === "\t" || ch === "\r";
+}
+
+function matchFenceOpenAtPos(text, pos, lineEnd) {
+  if (pos >= lineEnd) {
+    return null;
+  }
+  const ch = text[pos];
   if (ch !== "`" && ch !== "~") {
     return null;
   }
   let count = 0;
-  while (i + count < len && text[i + count] === ch) {
+  while (pos + count < lineEnd && text[pos + count] === ch) {
     count += 1;
   }
   if (count < 3) {
     return null;
   }
-  const lineEnd = findLineEnd(text, i + count);
-  const infoRaw = text.slice(i + count, lineEnd).replace(/\r$/u, "");
+  const infoRaw = text.slice(pos + count, lineEnd).replace(/\r$/u, "");
   // CommonMark rejects backtick info strings that contain another backtick.
   if (ch === "`" && infoRaw.includes("`")) {
     return null;
@@ -6075,89 +6229,514 @@ function matchFenceOpenAtLineStart(text, lineStart) {
     fenceChar: ch,
     fenceLen: count,
     info: infoRaw.trim().toLowerCase(),
-    contentStart: lineEnd < len ? lineEnd + 1 : len,
+    contentStart: lineEnd < text.length ? lineEnd + 1 : text.length,
   };
 }
 
-function isMatchingFenceCloseAtLineStart(text, lineStart, fenceChar, fenceLen) {
-  const len = text.length;
-  let i = lineStart;
-  let spaces = 0;
-  while (i < len && text.charCodeAt(i) === 32 && spaces < 3) {
-    i += 1;
-    spaces += 1;
-  }
+function matchFenceCloseAtPos(text, pos, lineEnd, fenceChar, fenceLen) {
   let count = 0;
-  while (i + count < len && text[i + count] === fenceChar) {
+  while (pos + count < lineEnd && text[pos + count] === fenceChar) {
     count += 1;
   }
   if (count < fenceLen) {
     return -1;
   }
-  let j = i + count;
-  while (j < len) {
+  for (let j = pos + count; j < lineEnd; j += 1) {
     const c = text.charCodeAt(j);
-    if (c === 32 || c === 9 || c === 13) {
-      j += 1;
+    if (c !== 32 && c !== 9 && c !== 13) {
+      return -1;
+    }
+  }
+  return lineEnd < text.length ? lineEnd + 1 : text.length;
+}
+
+function matchListMarkerAt(text, pos, lineEnd, col, interruptingParagraph) {
+  if (pos >= lineEnd) {
+    return null;
+  }
+  const ch = text[pos];
+  const code = text.charCodeAt(pos);
+  let markerEnd;
+  let afterMarkerCol;
+  let isOrdered = false;
+  let isOne = false;
+
+  if (ch === "-" || ch === "*" || ch === "+") {
+    if (isThematicBreakAt(text, pos, lineEnd)) {
+      return null;
+    }
+    markerEnd = pos + 1;
+    afterMarkerCol = col + 1;
+  } else if (code >= 48 && code <= 57) {
+    let d = pos;
+    while (d < lineEnd && d - pos < 9) {
+      const dc = text.charCodeAt(d);
+      if (dc < 48 || dc > 57) {
+        break;
+      }
+      d += 1;
+    }
+    if (d === pos || d >= lineEnd || (text[d] !== "." && text[d] !== ")")) {
+      return null;
+    }
+    isOrdered = true;
+    isOne = d - pos === 1 && ch === "1";
+    markerEnd = d + 1;
+    afterMarkerCol = col + (markerEnd - pos);
+  } else {
+    return null;
+  }
+
+  if (interruptingParagraph && isOrdered && !isOne) {
+    return null;
+  }
+  if (markerEnd < lineEnd) {
+    const nextCode = text.charCodeAt(markerEnd);
+    if (nextCode !== 32 && nextCode !== 9 && nextCode !== 13) {
+      return null;
+    }
+  }
+  const ws = advanceAllSpaces(text, markerEnd, lineEnd, afterMarkerCol);
+  const restBlank = isLineBlankRange(text, ws.pos, lineEnd);
+  if (interruptingParagraph && restBlank) {
+    return null;
+  }
+  if (restBlank) {
+    return {
+      nextPos: ws.pos,
+      nextCol: ws.col,
+      contentCol: afterMarkerCol + 1,
+    };
+  }
+  if (ws.col - afterMarkerCol > 4) {
+    const firstCode = text.charCodeAt(markerEnd);
+    return {
+      nextPos: markerEnd + 1,
+      nextCol:
+        firstCode === 32
+          ? afterMarkerCol + 1
+          : nextTabCol(afterMarkerCol, firstCode),
+      contentCol: afterMarkerCol + 1,
+    };
+  }
+  return {
+    nextPos: ws.pos,
+    nextCol: ws.col,
+    contentCol: ws.col,
+  };
+}
+
+function isLazyContinuationRemainder(text, pos, col, baseCol, lineEnd) {
+  if (isLineBlankRange(text, pos, lineEnd)) {
+    return false;
+  }
+  const adv = advanceSpacesMaxCols(text, pos, lineEnd, col, baseCol + 4);
+  const p = adv.pos;
+  const c = adv.col;
+  if (p >= lineEnd) {
+    return false;
+  }
+  if (text[p] === " " || text[p] === "\t" || c - baseCol > 3) {
+    return true;
+  }
+  if (text[p] === ">") {
+    return false;
+  }
+  if (matchFenceOpenAtPos(text, p, lineEnd) !== null) {
+    return false;
+  }
+  if (isThematicBreakAt(text, p, lineEnd) || isAtxHeadingAt(text, p, lineEnd)) {
+    return false;
+  }
+  if (matchListMarkerAt(text, p, lineEnd, c, true) !== null) {
+    return false;
+  }
+  return true;
+}
+
+function readHarmonyChannelAfterHeader(text, pos, limit) {
+  let i = pos;
+  let steps = 0;
+  let crossedNewline = false;
+  while (i < limit) {
+    const cp = text.codePointAt(i);
+    const width = cp !== undefined && cp > 0xffff ? 2 : 1;
+    const ch = text.slice(i, i + width);
+    steps += width;
+    if (ch === "\n") {
+      crossedNewline = true;
+    }
+    if (RAW_HARMONY_WS_OR_CF_RE.test(ch)) {
+      i += width;
       continue;
     }
-    if (c === 10) {
-      return j + 1;
-    }
-    return -1;
+    break;
   }
-  return len;
+  const nameStart = i;
+  while (i < limit && isNameCharCode(text.charCodeAt(i))) {
+    steps += 1;
+    i += 1;
+  }
+  const name = text
+    .slice(nameStart, Math.min(i, nameStart + 128))
+    .toLowerCase();
+  const isPrivate = name !== "" && name !== "final";
+  if (matchesAsciiCaseInsensitiveAt(text, i, "<|message|>")) {
+    steps += 11;
+    i += 11;
+  }
+  return { nextPos: i, isPrivate, crossedNewline, steps };
 }
 
-function isIndentedCodeLineAtLineStart(text, lineStart) {
-  const len = text.length;
-  let cols = 0;
-  for (let i = lineStart; i < len; i += 1) {
-    const c = text.charCodeAt(i);
-    if (c === 32) {
-      cols += 1;
-      if (cols >= 4) {
-        return true;
+function skipHarmonySuppressedChannel(text, pos, limit) {
+  let i = pos;
+  let steps = 0;
+  let crossedNewline = false;
+  while (i < limit) {
+    steps += 1;
+    const ch = text[i];
+    if (ch === "\n") {
+      crossedNewline = true;
+      i += 1;
+      continue;
+    }
+    if (ch !== "<") {
+      i += 1;
+      continue;
+    }
+    let k = i + 1;
+    while (
+      k < limit &&
+      k - i < RAW_TOOL_CALL_ANGLE_LIMIT - 1 &&
+      (isNameCharCode(text.charCodeAt(k)) || text[k] === "|")
+    ) {
+      steps += 1;
+      k += 1;
+    }
+    if (k < limit && text[k] === ">") {
+      const body = text.slice(i + 1, k);
+      const core = body.replace(/^\|+|\|+$/gu, "");
+      if (
+        core !== "" &&
+        !core.includes("|") &&
+        (body.startsWith("|") || body.endsWith("|"))
+      ) {
+        const lowerCore = core.toLowerCase();
+        if (
+          lowerCore === "end" ||
+          lowerCore === "return" ||
+          lowerCore === "final"
+        ) {
+          return { nextPos: k + 1, crossedNewline, steps };
+        }
+        if (lowerCore === "channel") {
+          const chan = readHarmonyChannelAfterHeader(text, k + 1, limit);
+          steps += chan.steps;
+          if (chan.crossedNewline) {
+            crossedNewline = true;
+          }
+          if (!chan.isPrivate) {
+            return { nextPos: chan.nextPos, crossedNewline, steps };
+          }
+          i = chan.nextPos;
+          continue;
+        }
       }
-    } else if (c === 9) {
-      cols += 4 - (cols % 4);
-      if (cols >= 4) {
-        return true;
+      i = k + 1;
+      continue;
+    }
+    i += 1;
+  }
+  return { nextPos: limit, crossedNewline, steps };
+}
+
+function skipPrivateControlSpanAt(text, pos, limit) {
+  if (pos >= limit || text[pos] !== "<") {
+    return null;
+  }
+  let steps = 0;
+  let crossedNewline = false;
+  let j = pos + 1;
+  while (
+    j < limit &&
+    j - pos < RAW_TOOL_CALL_ANGLE_LIMIT - 1 &&
+    (isNameCharCode(text.charCodeAt(j)) || text[j] === "|")
+  ) {
+    steps += 1;
+    j += 1;
+  }
+  if (j >= limit) {
+    return null;
+  }
+  const body = text.slice(pos + 1, j);
+  const lowerBody = body.toLowerCase();
+  const c = text[j];
+
+  if (
+    body !== "" &&
+    RAW_PRIVATE_BLOCK_TAGS.has(lowerBody) &&
+    (c === ">" ||
+      c === " " ||
+      c === "\t" ||
+      c === "\n" ||
+      c === "\r" ||
+      c === "/")
+  ) {
+    let cursor = j;
+    if (c !== ">") {
+      let attrQuote = "";
+      let lastChar = c;
+      if (c === "\n") {
+        crossedNewline = true;
+      }
+      cursor += 1;
+      let closedHeader = false;
+      while (cursor < limit) {
+        steps += 1;
+        const ch = text[cursor];
+        if (ch === "\n") {
+          crossedNewline = true;
+        }
+        if (attrQuote !== "") {
+          if (ch === attrQuote) {
+            attrQuote = "";
+            lastChar = ch;
+          }
+          cursor += 1;
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          attrQuote = ch;
+          lastChar = ch;
+          cursor += 1;
+          continue;
+        }
+        if (ch === ">") {
+          closedHeader = true;
+          cursor += 1;
+          if (lastChar === "/") {
+            return { endPos: cursor, crossedNewline, steps };
+          }
+          break;
+        }
+        lastChar = ch;
+        cursor += 1;
+      }
+      if (!closedHeader) {
+        return { endPos: limit, crossedNewline, steps };
       }
     } else {
-      return false;
+      cursor += 1;
+    }
+
+    const stack = [lowerBody];
+    let mismatch = false;
+    while (cursor < limit) {
+      steps += 1;
+      const ch = text[cursor];
+      if (ch === "\n") {
+        crossedNewline = true;
+      }
+      if (ch !== "<") {
+        cursor += 1;
+        continue;
+      }
+      if (cursor + 2 < limit && text[cursor + 1] === "/") {
+        let k = cursor + 2;
+        while (
+          k < limit &&
+          k - cursor < RAW_TOOL_CALL_ANGLE_LIMIT &&
+          isNameCharCode(text.charCodeAt(k))
+        ) {
+          steps += 1;
+          k += 1;
+        }
+        if (k < limit && text[k] === ">") {
+          const closeName = text.slice(cursor + 2, k).toLowerCase();
+          if (
+            RAW_PRIVATE_BLOCK_TAGS.has(closeName) ||
+            RAW_TOOL_BLOCK_TAGS.has(closeName)
+          ) {
+            cursor = k + 1;
+            if (
+              !mismatch &&
+              stack.length > 0 &&
+              stack[stack.length - 1] === closeName
+            ) {
+              stack.pop();
+              if (stack.length === 0) {
+                return { endPos: cursor, crossedNewline, steps };
+              }
+            } else {
+              mismatch = true;
+            }
+            continue;
+          }
+        }
+      }
+      let k = cursor + 1;
+      while (
+        k < limit &&
+        k - cursor < RAW_TOOL_CALL_ANGLE_LIMIT - 1 &&
+        isNameCharCode(text.charCodeAt(k))
+      ) {
+        steps += 1;
+        k += 1;
+      }
+      if (k > cursor + 1 && k < limit) {
+        const nestedName = text.slice(cursor + 1, k).toLowerCase();
+        const nc = text[k];
+        if (
+          (RAW_PRIVATE_BLOCK_TAGS.has(nestedName) ||
+            RAW_TOOL_BLOCK_TAGS.has(nestedName)) &&
+          (nc === ">" ||
+            nc === " " ||
+            nc === "\t" ||
+            nc === "\n" ||
+            nc === "\r" ||
+            nc === "/")
+        ) {
+          if (nc === ">") {
+            cursor = k + 1;
+            if (stack.length >= RAW_TOOL_CALL_PRIVATE_MAX_DEPTH || mismatch) {
+              mismatch = true;
+            } else {
+              stack.push(nestedName);
+            }
+            continue;
+          }
+          let attrQuote = "";
+          let lastChar = nc;
+          if (nc === "\n") {
+            crossedNewline = true;
+          }
+          k += 1;
+          let closedAttr = false;
+          while (k < limit) {
+            steps += 1;
+            const ac = text[k];
+            if (ac === "\n") {
+              crossedNewline = true;
+            }
+            if (attrQuote !== "") {
+              if (ac === attrQuote) {
+                attrQuote = "";
+                lastChar = ac;
+              }
+              k += 1;
+              continue;
+            }
+            if (ac === "'" || ac === '"') {
+              attrQuote = ac;
+              lastChar = ac;
+              k += 1;
+              continue;
+            }
+            if (ac === ">") {
+              closedAttr = true;
+              k += 1;
+              if (lastChar !== "/") {
+                if (
+                  stack.length >= RAW_TOOL_CALL_PRIVATE_MAX_DEPTH ||
+                  mismatch
+                ) {
+                  mismatch = true;
+                } else {
+                  stack.push(nestedName);
+                }
+              }
+              break;
+            }
+            lastChar = ac;
+            k += 1;
+          }
+          if (!closedAttr) {
+            return { endPos: limit, crossedNewline, steps };
+          }
+          cursor = k;
+          continue;
+        }
+      }
+      cursor += 1;
+    }
+    return { endPos: limit, crossedNewline, steps };
+  }
+
+  if (c === ">" && body.length >= 2 && body.startsWith("|")) {
+    const core = body.replace(/^\|+|\|+$/gu, "");
+    if (core !== "" && !core.includes("|")) {
+      const lowerCore = core.toLowerCase();
+      let cursor = j + 1;
+      let enterSuppress = false;
+      if (lowerCore === "channel") {
+        const chan = readHarmonyChannelAfterHeader(text, cursor, limit);
+        steps += chan.steps;
+        if (chan.crossedNewline) {
+          crossedNewline = true;
+        }
+        cursor = chan.nextPos;
+        if (!chan.isPrivate) {
+          return { endPos: cursor, crossedNewline, steps };
+        }
+        enterSuppress = true;
+      } else if (
+        lowerCore !== "tool_call" &&
+        RAW_PRIVATE_DIRECT_TOKENS.has(lowerCore)
+      ) {
+        enterSuppress = true;
+      }
+      if (enterSuppress) {
+        const sup = skipHarmonySuppressedChannel(text, cursor, limit);
+        steps += sup.steps;
+        if (sup.crossedNewline) {
+          crossedNewline = true;
+        }
+        return { endPos: sup.nextPos, crossedNewline, steps };
+      }
     }
   }
-  return false;
+  return null;
 }
 
-function isBlockquoteAtLineStart(text, lineStart) {
-  const len = text.length;
-  let i = lineStart;
-  let spaces = 0;
-  while (i < len && text.charCodeAt(i) === 32 && spaces < 3) {
-    i += 1;
-    spaces += 1;
+function lineInterruptsInlineParagraph(text, lineStart, limit) {
+  const lineEnd = Math.min(limit, findLineEnd(text, lineStart));
+  if (isLineBlankRange(text, lineStart, lineEnd)) {
+    return true;
   }
-  return i < len && text[i] === ">";
+  const adv = advanceSpacesMaxCols(text, lineStart, lineEnd, 0, 4);
+  const p = adv.pos;
+  const c = adv.col;
+  if (p >= lineEnd || text[p] === " " || text[p] === "\t" || c > 3) {
+    return false;
+  }
+  if (text[p] === ">") {
+    return true;
+  }
+  if (matchFenceOpenAtPos(text, p, lineEnd) !== null) {
+    return true;
+  }
+  if (isThematicBreakAt(text, p, lineEnd) || isAtxHeadingAt(text, p, lineEnd)) {
+    return true;
+  }
+  return matchListMarkerAt(text, p, lineEnd, c, true) !== null;
 }
 
-// Lazily indexes backtick runs per paragraph in a single linear pass so
-// inline code span matching runs in strictly O(N) time even on adversarial
-// inputs with thousands of unmatched backtick runs.
+// Lazily indexes backtick runs per paragraph in a single linear pass using
+// generation-stamped buckets so paragraph resets are strictly O(1) without
+// clearing retained maps across paragraphs.
 function createInlineCodeIndex() {
   let paraStart = -1;
   let paraEnd = -1;
+  let gen = 0;
   let steps = 0;
-  const runsByLen = new Map();
-  const cursors = new Map();
+  const buckets = new Map();
 
   const ensureParagraph = (text, start) => {
     if (start >= paraStart && start < paraEnd) {
       return;
     }
-    runsByLen.clear();
-    cursors.clear();
+    gen += 1;
+    steps += 1;
     paraStart = start;
     const len = text.length;
     let i = start;
@@ -6165,31 +6744,23 @@ function createInlineCodeIndex() {
       steps += 1;
       if (text[i] === "\n") {
         const lineStart = i + 1;
-        if (lineStart >= len) {
-          paraEnd = len;
-          return;
-        }
         if (
-          isBlockquoteAtLineStart(text, lineStart) ||
-          matchFenceOpenAtLineStart(text, lineStart) !== null
+          lineStart >= len ||
+          lineInterruptsInlineParagraph(text, lineStart, len)
         ) {
-          paraEnd = lineStart;
-          return;
-        }
-        let j = lineStart;
-        while (
-          j < len &&
-          (text[j] === " " || text[j] === "\t" || text[j] === "\r")
-        ) {
-          steps += 1;
-          j += 1;
-        }
-        if (j >= len || text[j] === "\n") {
           paraEnd = lineStart;
           return;
         }
         i += 1;
         continue;
+      }
+      if (text[i] === "<") {
+        const priv = skipPrivateControlSpanAt(text, i, len);
+        if (priv) {
+          steps += priv.steps;
+          i = priv.endPos;
+          continue;
+        }
       }
       if (text[i] === "`") {
         const runStart = i;
@@ -6198,13 +6769,16 @@ function createInlineCodeIndex() {
           i += 1;
         }
         const runLen = i - runStart;
-        let list = runsByLen.get(runLen);
-        if (!list) {
-          list = [];
-          runsByLen.set(runLen, list);
-          cursors.set(runLen, 0);
+        let bucket = buckets.get(runLen);
+        if (!bucket) {
+          bucket = { gen, cursor: 0, starts: [] };
+          buckets.set(runLen, bucket);
+        } else if (bucket.gen !== gen) {
+          bucket.gen = gen;
+          bucket.cursor = 0;
+          bucket.starts.length = 0;
         }
-        list.push(runStart);
+        bucket.starts.push(runStart);
         continue;
       }
       i += 1;
@@ -6227,25 +6801,26 @@ function createInlineCodeIndex() {
         return -1;
       }
       ensureParagraph(text, start);
-      const runs = runsByLen.get(tickLen);
-      if (!runs) {
+      const bucket = buckets.get(tickLen);
+      if (!bucket || bucket.gen !== gen) {
         return -1;
       }
-      let cursor = cursors.get(tickLen) ?? 0;
-      while (cursor < runs.length && runs[cursor] <= start) {
+      while (
+        bucket.cursor < bucket.starts.length &&
+        bucket.starts[bucket.cursor] <= start
+      ) {
         steps += 1;
-        cursor += 1;
+        bucket.cursor += 1;
       }
-      cursors.set(tickLen, cursor);
-      if (cursor < runs.length) {
-        return runs[cursor] + tickLen;
+      if (bucket.cursor < bucket.starts.length) {
+        return bucket.starts[bucket.cursor] + tickLen;
       }
       return -1;
     },
   };
 }
 
-function payloadLooksJsonLike(raw) {
+function payloadLooksToolAttempt(raw) {
   let trimmed = raw.trim();
   if (trimmed.startsWith("```")) {
     const firstNewline = trimmed.indexOf("\n");
@@ -6260,7 +6835,29 @@ function payloadLooksJsonLike(raw) {
       }
     }
   }
-  return trimmed.startsWith("{") || trimmed.startsWith("[");
+  if (!trimmed) {
+    return false;
+  }
+  if (
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    trimmed.startsWith('"')
+  ) {
+    return true;
+  }
+  if (trimmed.endsWith("}") || trimmed.endsWith("]")) {
+    return true;
+  }
+  if (trimmed.includes('":')) {
+    return true;
+  }
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.startsWith("<function=") ||
+    lower.startsWith("<function ") ||
+    lower.startsWith("<tool=") ||
+    lower.startsWith("<invoke")
+  );
 }
 
 function findTagBlockClose(
@@ -6268,22 +6865,59 @@ function findTagBlockClose(
   contentStart,
   openLower,
   closeLower,
-  maxBlockChars,
+  maxBlockBytes,
 ) {
-  const limit = Math.min(
+  const charCap = Math.min(
     text.length,
-    contentStart + maxBlockChars + closeLower.length,
+    contentStart + maxBlockBytes + closeLower.length,
   );
-  const jsonLike = payloadLooksJsonLike(
-    text.slice(contentStart, Math.min(limit, contentStart + 512)),
-  );
+  const jsonLike = payloadLooksToolAttempt(text.slice(contentStart, charCap));
   let inString = false;
   let escaped = false;
   let fallbackClose = -1;
   let steps = 0;
-  for (let i = contentStart; i < limit; i += 1) {
+  let utf8Bytes = 0;
+  for (let i = contentStart; i < charCap; i += 1) {
     steps += 1;
     const ch = text[i];
+    if (ch === "<") {
+      if (!inString) {
+        if (matchesAsciiCaseInsensitiveAt(text, i, closeLower)) {
+          return { closePos: i, nested: false, exceeded: false, steps };
+        }
+        if (matchesAsciiCaseInsensitiveAt(text, i, openLower)) {
+          return { closePos: -1, nested: true, exceeded: false, steps };
+        }
+      } else if (
+        !jsonLike &&
+        fallbackClose === -1 &&
+        matchesAsciiCaseInsensitiveAt(text, i, closeLower)
+      ) {
+        fallbackClose = i;
+      }
+    }
+
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      utf8Bytes += 1;
+    } else if (code < 0x800) {
+      utf8Bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < charCap) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        utf8Bytes += 4;
+        i += 1;
+        steps += 1;
+      } else {
+        utf8Bytes += 3;
+      }
+    } else {
+      utf8Bytes += 3;
+    }
+    if (utf8Bytes > maxBlockBytes) {
+      return { closePos: -1, nested: false, exceeded: true, steps };
+    }
+
     if (inString) {
       if (escaped) {
         escaped = false;
@@ -6291,41 +6925,28 @@ function findTagBlockClose(
         escaped = true;
       } else if (ch === '"') {
         inString = false;
-      } else if (
-        !jsonLike &&
-        fallbackClose === -1 &&
-        ch === "<" &&
-        matchesAsciiCaseInsensitiveAt(text, i, closeLower)
-      ) {
-        fallbackClose = i;
       }
       continue;
     }
     if (ch === '"') {
       inString = true;
-      continue;
-    }
-    if (ch === "<") {
-      if (matchesAsciiCaseInsensitiveAt(text, i, closeLower)) {
-        return { closePos: i, nested: false, steps };
-      }
-      if (matchesAsciiCaseInsensitiveAt(text, i, openLower)) {
-        return { closePos: -1, nested: true, steps };
-      }
     }
   }
   if (!jsonLike && fallbackClose !== -1) {
-    return { closePos: fallbackClose, nested: false, steps };
+    return { closePos: fallbackClose, nested: false, exceeded: false, steps };
   }
-  return { closePos: -1, nested: false, steps };
+  const exceeded = exceedsUtf8Bytes(text.slice(contentStart), maxBlockBytes);
+  return { closePos: -1, nested: false, exceeded, steps };
 }
 
 /**
  * Single-pass strictly linear-time O(N) scanner for top-level raw
  * `<tool_call>...</tool_call>`, `<|tool_call|>...<|/tool_call|>`, and fenced
- * `tool_call` blocks. Skips opaque markdown code fences, CommonMark 4-space/tab
- * indented code lines, inline backtick spans, and `>` blockquotes so
- * documentation examples are never treated as executable tool calls.
+ * `tool_call` blocks. Skips private reasoning/channel spans, opaque markdown
+ * code fences (including inside list items and blockquotes), CommonMark
+ * indented code lines, inline backtick spans, list items, and blockquotes
+ * (including lazy continuation lines). Scan and block bounds are measured in
+ * UTF-8 bytes to match the Go daemon scanner.
  */
 export function extractRawToolCallBlocks(
   text,
@@ -6339,63 +6960,260 @@ export function extractRawToolCallBlocks(
     if (isPlainRecord(stats)) stats.steps = 0;
     return { blocks: [], malformed: false, exceededBounds: false };
   }
-  if (text.length > maxScanChars) {
+  if (exceedsUtf8Bytes(text, maxScanChars)) {
     if (isPlainRecord(stats)) stats.steps = 1;
     return { blocks: [], malformed: false, exceededBounds: true };
   }
   const blocks = [];
   const inlineCodeIndex = createInlineCodeIndex();
+  const containers = [];
+  let leaf = "none";
+  let fenceChar = "";
+  let fenceLen = 0;
   let steps = 0;
   let malformed = false;
   let exceededBounds = false;
   const len = text.length;
   let i = 0;
   let atLineStart = true;
+  let allowToolCallOnLine = true;
 
   while (i < len) {
     steps += 1;
     if (atLineStart) {
-      if (
-        isIndentedCodeLineAtLineStart(text, i) ||
-        isBlockquoteAtLineStart(text, i)
-      ) {
-        const lineEnd = findLineEnd(text, i);
-        steps += lineEnd - i;
+      const lineEnd = findLineEnd(text, i);
+      let pos = i;
+      let col = 0;
+      let baseCol = 0;
+      let matched = 0;
+
+      while (matched < containers.length) {
+        const c = containers[matched];
+        if (c.kind === "quote") {
+          const adv = advanceSpacesMaxCols(
+            text,
+            pos,
+            lineEnd,
+            col,
+            baseCol + 4,
+          );
+          if (
+            adv.col - baseCol <= 3 &&
+            adv.pos < lineEnd &&
+            text[adv.pos] === ">"
+          ) {
+            pos = adv.pos + 1;
+            col = adv.col + 1;
+            if (pos < lineEnd && text[pos] === " ") {
+              pos += 1;
+              col += 1;
+              baseCol = col;
+            } else if (pos < lineEnd && text[pos] === "\t") {
+              baseCol = col + 1;
+              col = nextTabCol(col, 9);
+              pos += 1;
+            } else {
+              baseCol = col;
+            }
+            matched += 1;
+            continue;
+          }
+          break;
+        }
+        if (isLineBlankRange(text, pos, lineEnd)) {
+          pos = lineEnd;
+          matched += 1;
+          continue;
+        }
+        let p = pos;
+        let pc = col;
+        while (
+          p < lineEnd &&
+          pc < c.contentCol &&
+          (text[p] === " " || text[p] === "\t")
+        ) {
+          pc = nextTabCol(pc, text.charCodeAt(p));
+          p += 1;
+        }
+        if (pc >= c.contentCol) {
+          pos = p;
+          col = pc;
+          baseCol = c.contentCol;
+          matched += 1;
+          continue;
+        }
+        break;
+      }
+
+      steps += pos - i;
+
+      let lazyQuote = false;
+      if (matched < containers.length) {
+        if (leaf === "fence") {
+          containers.length = matched;
+          leaf = "none";
+        } else if (
+          leaf === "paragraph" &&
+          containers.some((c) => c.kind === "quote") &&
+          isLazyContinuationRemainder(text, pos, col, baseCol, lineEnd)
+        ) {
+          lazyQuote = true;
+        } else {
+          containers.length = matched;
+          leaf = "none";
+        }
+      }
+
+      if (leaf === "fence") {
+        const adv = advanceSpacesMaxCols(text, pos, lineEnd, col, baseCol + 4);
+        if (adv.col - baseCol <= 3) {
+          const closeEnd = matchFenceCloseAtPos(
+            text,
+            adv.pos,
+            lineEnd,
+            fenceChar,
+            fenceLen,
+          );
+          if (closeEnd !== -1) {
+            steps += closeEnd - pos;
+            leaf = "none";
+            i = closeEnd;
+            atLineStart = true;
+            continue;
+          }
+        }
+        allowToolCallOnLine = false;
+        i = pos;
+        atLineStart = false;
+        continue;
+      }
+
+      if (lazyQuote) {
+        allowToolCallOnLine = false;
+        i = pos;
+        atLineStart = false;
+        continue;
+      }
+
+      while (true) {
+        const adv = advanceSpacesMaxCols(text, pos, lineEnd, col, baseCol + 4);
+        const p = adv.pos;
+        const pc = adv.col;
+        if (
+          p >= lineEnd ||
+          text[p] === " " ||
+          text[p] === "\t" ||
+          pc - baseCol > 3
+        ) {
+          break;
+        }
+        if (text[p] === ">") {
+          containers.push({ kind: "quote", contentCol: 0 });
+          leaf = "none";
+          pos = p + 1;
+          col = pc + 1;
+          if (pos < lineEnd && text[pos] === " ") {
+            pos += 1;
+            col += 1;
+            baseCol = col;
+          } else if (pos < lineEnd && text[pos] === "\t") {
+            baseCol = col + 1;
+            col = nextTabCol(col, 9);
+            pos += 1;
+          } else {
+            baseCol = col;
+          }
+          continue;
+        }
+        const listMatch = matchListMarkerAt(
+          text,
+          p,
+          lineEnd,
+          pc,
+          leaf === "paragraph",
+        );
+        if (listMatch) {
+          containers.push({ kind: "list", contentCol: listMatch.contentCol });
+          leaf = "none";
+          pos = listMatch.nextPos;
+          col = listMatch.nextCol;
+          baseCol = listMatch.contentCol;
+          continue;
+        }
+        break;
+      }
+
+      if (isLineBlankRange(text, pos, lineEnd)) {
+        leaf = "none";
+        steps += lineEnd - pos;
         i = lineEnd < len ? lineEnd + 1 : len;
         atLineStart = true;
         continue;
       }
-      const fence = matchFenceOpenAtLineStart(text, i);
-      if (fence) {
-        steps += fence.contentStart - i;
-        const blockStart = i;
-        let lineCursor = fence.contentStart;
-        let closeEnd = -1;
-        let closeLineStart = -1;
-        while (lineCursor < len) {
-          const matchedEnd = isMatchingFenceCloseAtLineStart(
-            text,
-            lineCursor,
-            fence.fenceChar,
-            fence.fenceLen,
-          );
-          if (matchedEnd !== -1) {
-            steps += matchedEnd - lineCursor;
-            closeLineStart = lineCursor;
-            closeEnd = matchedEnd;
-            break;
-          }
-          const nextEnd = findLineEnd(text, lineCursor);
-          steps += nextEnd - lineCursor + 1;
-          lineCursor = nextEnd < len ? nextEnd + 1 : len;
+
+      const sp = advanceAllSpaces(text, pos, lineEnd, col);
+      steps += sp.pos - pos;
+      if (sp.col - baseCol >= 4) {
+        if (leaf !== "paragraph") {
+          leaf = "indented";
         }
-        if (fence.info === "tool_call") {
+        allowToolCallOnLine = false;
+        i = sp.pos;
+        atLineStart = false;
+        continue;
+      }
+
+      if (
+        (leaf === "paragraph" && isSetextUnderlineAt(text, sp.pos, lineEnd)) ||
+        isThematicBreakAt(text, sp.pos, lineEnd) ||
+        isAtxHeadingAt(text, sp.pos, lineEnd)
+      ) {
+        leaf = "none";
+        allowToolCallOnLine = false;
+        i = sp.pos;
+        atLineStart = false;
+        continue;
+      }
+
+      const fence = matchFenceOpenAtPos(text, sp.pos, lineEnd);
+      if (fence) {
+        steps += fence.contentStart - sp.pos;
+        if (fence.info === "tool_call" && containers.length === 0) {
+          const blockStart = i;
+          let lineCursor = fence.contentStart;
+          let closeEnd = -1;
+          let closeLineStart = -1;
+          while (lineCursor < len) {
+            const cLineEnd = findLineEnd(text, lineCursor);
+            const cAdv = advanceSpacesMaxCols(text, lineCursor, cLineEnd, 0, 4);
+            if (
+              cAdv.col <= 3 &&
+              (cAdv.pos >= cLineEnd ||
+                (text[cAdv.pos] !== " " && text[cAdv.pos] !== "\t"))
+            ) {
+              const matchedEnd = matchFenceCloseAtPos(
+                text,
+                cAdv.pos,
+                cLineEnd,
+                fence.fenceChar,
+                fence.fenceLen,
+              );
+              if (matchedEnd !== -1) {
+                steps += matchedEnd - lineCursor;
+                closeLineStart = lineCursor;
+                closeEnd = matchedEnd;
+                break;
+              }
+            }
+            steps += cLineEnd - lineCursor + 1;
+            lineCursor = cLineEnd < len ? cLineEnd + 1 : len;
+          }
           if (closeEnd === -1) {
             malformed = true;
             break;
           }
           const raw = text.slice(fence.contentStart, closeLineStart);
-          if (raw.length > maxBlockChars) {
+          if (exceedsUtf8Bytes(raw, maxBlockChars)) {
             exceededBounds = true;
             break;
           }
@@ -6409,15 +7227,41 @@ export function extractRawToolCallBlocks(
           atLineStart = true;
           continue;
         }
-        // Opaque non-tool_call markdown code fence: skip completely.
-        i = closeEnd === -1 ? len : closeEnd;
+        leaf = "fence";
+        fenceChar = fence.fenceChar;
+        fenceLen = fence.fenceLen;
+        allowToolCallOnLine = false;
+        i = fence.contentStart;
         atLineStart = true;
+        continue;
+      }
+
+      leaf = "paragraph";
+      allowToolCallOnLine = containers.length === 0;
+      i = sp.pos;
+      atLineStart = false;
+      continue;
+    }
+
+    const ch = text[i];
+    if (ch === "<") {
+      const priv = skipPrivateControlSpanAt(text, i, len);
+      if (priv) {
+        steps += priv.steps;
+        i = priv.endPos;
+        if (i > 0 && text[i - 1] === "\n") {
+          atLineStart = true;
+        } else {
+          atLineStart = false;
+          if (priv.crossedNewline && leaf !== "fence") {
+            allowToolCallOnLine = containers.length === 0;
+          }
+        }
         continue;
       }
     }
 
-    const ch = text[i];
-    if (ch === "`") {
+    if (leaf !== "fence" && ch === "`") {
       const spanEnd = inlineCodeIndex.findEnd(text, i);
       if (spanEnd !== -1) {
         i = spanEnd;
@@ -6432,7 +7276,7 @@ export function extractRawToolCallBlocks(
       continue;
     }
 
-    if (ch === "<") {
+    if (allowToolCallOnLine && ch === "<") {
       let openLower = "";
       let closeLower = "";
       let kind = "";
@@ -6452,6 +7296,7 @@ export function extractRawToolCallBlocks(
         const {
           closePos,
           nested,
+          exceeded,
           steps: tagSteps,
         } = findTagBlockClose(
           text,
@@ -6462,7 +7307,7 @@ export function extractRawToolCallBlocks(
         );
         steps += tagSteps;
         if (nested || closePos === -1) {
-          if (!nested && text.length - contentStart > maxBlockChars) {
+          if (!nested && exceeded) {
             exceededBounds = true;
           } else {
             malformed = true;
@@ -6470,7 +7315,7 @@ export function extractRawToolCallBlocks(
           break;
         }
         const raw = text.slice(contentStart, closePos);
-        if (raw.length > maxBlockChars) {
+        if (exceedsUtf8Bytes(raw, maxBlockChars)) {
           exceededBounds = true;
           break;
         }
@@ -6642,11 +7487,11 @@ function parseSafeJsonObject(raw, { maxBlockChars, maxDepth }) {
     return null;
   }
   let body = raw.trim();
-  if (body.length === 0 || body.length > maxBlockChars) {
+  if (body.length === 0 || exceedsUtf8Bytes(body, maxBlockChars)) {
     return null;
   }
   body = unwrapSingleInnerJsonFence(body);
-  if (body.length === 0 || body.length > maxBlockChars) {
+  if (body.length === 0 || exceedsUtf8Bytes(body, maxBlockChars)) {
     return null;
   }
   if (body[0] !== "{" && body[0] !== "[") {
