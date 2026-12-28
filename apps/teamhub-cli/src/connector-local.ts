@@ -1,4 +1,5 @@
 import path from "node:path";
+import { sanitizeSuggestedCommand } from "./command-errors.js";
 import { readConnectorFile, saveConnectorBytes } from "./connector-files.js";
 import { displayText } from "./display-text.js";
 import { savedFiles, type GenerationProvider } from "./connector-media.js";
@@ -305,20 +306,76 @@ async function formatLocalJobResult(
   });
 }
 
+// A failed status read can be repeated by ID. A lost submit response cannot
+// be replayed safely, even when the transport reports a connection failure.
+async function requestLocalVideo(
+  runtime: ConnectorRuntime,
+  input: Json,
+  endpoint: string,
+  body: string | Blob,
+  jobId?: string,
+): Promise<Json> {
+  let response: Response;
+  try {
+    response = await runtime.context.client.request(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+  } catch (error) {
+    if (
+      !(error instanceof CliError) ||
+      (error.code !== "connection_failed" &&
+        error.details.http_status !== 408 &&
+        error.details.http_status !== 502 &&
+        error.details.http_status !== 504)
+    )
+      throw error;
+    throw videoResponseLost(input, jobId);
+  }
+  try {
+    const data = await readJsonBody(response);
+    requiredString(data.request_id, "local media request ID");
+    return data;
+  } catch {
+    throw videoResponseLost(input, jobId);
+  }
+}
+
+function videoResponseLost(input: Json, jobId?: string): CliError {
+  if (!jobId) {
+    return new CliError(
+      "outcome_unknown",
+      "Local video submission outcome is unknown. Received no job ID. Check the Local Computer before submitting again to avoid a duplicate job.",
+      { dispatched: true, retryable: false },
+    );
+  }
+  const next =
+    sanitizeSuggestedCommand(localResumeCommand(input, jobId)) ??
+    localResumeCommand({ ...input, output: undefined }, jobId);
+  return new CliError(
+    "connection_failed",
+    `The local status check for video job ${jobId} timed out or was interrupted. Completion is pending confirmation. Check this job again without resubmitting.`,
+    { request_id: jobId, next_command: next, retryable: true },
+  );
+}
+
 async function checkLocalJob(
   input: Json,
   runtime: ConnectorRuntime,
 ): Promise<Json> {
   const jobId = (input.jobIds as string[])[0]!;
-  const response = await runtime.context.client.request(
-    `/api/agent/v1/computer/local-media/jobs/${encodeURIComponent(jobId)}`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{}",
-    },
-  );
-  const data = await readJsonBody(response);
+  const endpoint = `/api/agent/v1/computer/local-media/jobs/${encodeURIComponent(jobId)}`;
+  const data =
+    input.type === "video"
+      ? await requestLocalVideo(runtime, input, endpoint, "{}", jobId)
+      : await readJsonBody(
+          await runtime.context.client.request(endpoint, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+          }),
+        );
   return formatLocalJobResult(data, input, runtime);
 }
 
@@ -510,15 +567,14 @@ async function generateLocalVideo(
     disallow_soft_yield: parameters.disallow_soft_yield,
   });
 
-  const response = await runtime.context.client.request(
+  const data = await requestLocalVideo(
+    runtime,
+    input,
     "/api/agent/v1/computer/local-media/videos/generations",
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    },
+    // The HTTP client only retries repeatable bodies on an upgrade fence.
+    // Keep even a fenced generation POST single-shot.
+    new Blob([JSON.stringify(body)], { type: "application/json" }),
   );
-  const data = await readJsonBody(response);
   return formatLocalJobResult(data, { ...input, model }, runtime);
 }
 

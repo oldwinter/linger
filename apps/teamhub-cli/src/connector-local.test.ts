@@ -41,10 +41,10 @@ async function createLocalMediaFixture(
     },
   );
 
-  const run = async (args: readonly string[]) => {
+  const run = async (args: readonly string[], json = true) => {
     const stdout: string[] = [];
     const stderr: string[] = [];
-    const code = await runCli([...args, "--json"], {
+    const code = await runCli(json ? [...args, "--json"] : [...args], {
       cwd,
       env: cliEnv,
       fetch: fetcher,
@@ -59,8 +59,8 @@ async function createLocalMediaFixture(
     const err = stderr.join("");
     return {
       code,
-      result: out.trim() ? JSON.parse(out) : undefined,
-      error: err.trim() ? JSON.parse(err) : undefined,
+      result: json && out.trim() ? JSON.parse(out) : undefined,
+      error: json && err.trim() ? JSON.parse(err) : undefined,
       rawStdout: out,
       rawStderr: err,
     };
@@ -69,7 +69,14 @@ async function createLocalMediaFixture(
   await import("node:fs/promises").then(({ mkdir }) =>
     mkdir(cwd, { recursive: true }),
   );
-  return { cwd, seenUrls, fetcher, run };
+  return {
+    cwd,
+    seenUrls,
+    fetcher,
+    run,
+    switchAccount: (token: string) =>
+      writeCliConfig(path.join(root, "cli"), { token }),
+  };
 }
 
 describe("image-gen --provider local", () => {
@@ -387,13 +394,11 @@ describe("video-gen --provider local", () => {
   });
 
   it("submits async wan2.1-t2v-1.3b job under ExclusiveLease and saves MP4 on --job poll", async () => {
-    const f = await createLocalMediaFixture((url, init) => {
+    const f = await createLocalMediaFixture(async (url, init) => {
       if (
         url.endsWith("/api/agent/v1/computer/local-media/videos/generations")
       ) {
-        const body = JSON.parse(
-          typeof init?.body === "string" ? init.body : "{}",
-        ) as Record<string, unknown>;
+        const body = await new Response(init?.body).json();
         expect(body).toMatchObject({
           model: "wan2.1-t2v-1.3b",
           prompt: "snow falling softly over cedar trees",
@@ -494,6 +499,138 @@ describe("video-gen --provider local", () => {
       yieldedModels: ["Qwen3.5-9B-oQ4e"],
     });
     expect(await readFile(path.join(f.cwd, "cedars.mp4"))).toEqual(mp4Bytes);
+  });
+
+  const submit = ["video-gen", "--provider", "local", "--prompt", "snowfall"];
+  const job = "lmjob_vid_pending";
+  const model = "wan2.1-t2v-1.3b";
+  const poll = [
+    "video-gen",
+    "--provider",
+    "local",
+    "--model",
+    model,
+    "--job",
+    job,
+  ];
+  const resume = `teamhub video-gen --provider local --model ${model} --job '${job}'`;
+
+  it("keeps the job through JSON and human poll timeouts and completes with one submit", async () => {
+    let submits = 0;
+    const states = ["timeout", "gateway", "running", "completed"];
+    const f = await createLocalMediaFixture((url, init) => {
+      expect(init?.method).toBe("POST");
+      if (url.endsWith("/videos/generations")) {
+        submits++;
+        return Response.json(
+          { request_id: job, model, status: "queued" },
+          { status: 202 },
+        );
+      }
+      expect(url.endsWith(`/jobs/${job}`)).toBe(true);
+      const status = states.shift();
+      if (status === "timeout") throw new DOMException("test", "TimeoutError");
+      if (status === "gateway") return new Response(null, { status: 504 });
+      return Response.json({ request_id: job, model, status });
+    });
+    expect((await f.run(submit)).result).toMatchObject({
+      requestId: job,
+      status: "queued",
+      nextCommand: resume,
+    });
+    const interrupted = await f.run([...poll, "--output", "snow fall.mp4"]);
+    expect(interrupted.error.error).toMatchObject({
+      code: "connection_failed",
+      message: expect.stringContaining("pending"),
+      details: {
+        request_id: job,
+        next_command:
+          resume + ` --output '${path.join(f.cwd, "snow fall.mp4")}'`,
+      },
+    });
+    const human = await f.run(poll, false);
+    expect(human.rawStderr).toContain("pending");
+    expect(human.rawStderr).toContain(resume);
+    expect((await f.run(poll)).result).toMatchObject({
+      requestId: job,
+      status: "running",
+      nextCommand: resume,
+    });
+    expect((await f.run(poll)).result).toMatchObject({
+      requestId: job,
+      status: "completed",
+    });
+    expect(states).toHaveLength(0);
+    expect(submits).toBe(1);
+    expect(f.fetcher).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(["timeout", "disconnect", "body", "gateway"])(
+    "reports unknown after a submit %s with one POST and no retry",
+    async (failure) => {
+      const f = await createLocalMediaFixture(() => {
+        if (failure === "gateway") return new Response(null, { status: 504 });
+        if (failure === "body")
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new TypeError("disconnected"));
+              },
+            }),
+          );
+        if (failure === "timeout")
+          throw new DOMException("test", "TimeoutError");
+        throw new TypeError("disconnected");
+      });
+      const result = await f.run(submit);
+      expect(result.code).toBe(1);
+      expect(result.error.error).toMatchObject({
+        code: "outcome_unknown",
+        retryable: false,
+        next_action: "inspect_error",
+        details: { dispatched: true, retryable: false },
+      });
+      expect(result.error.error.message).toContain("no job ID");
+      expect(result.rawStderr).not.toContain("--job");
+      expect(f.fetcher).toHaveBeenCalledTimes(1);
+      expect(f.seenUrls[0]).toMatch(/\/videos\/generations$/u);
+      expect(f.fetcher.mock.calls[0]![1]?.method).toBe("POST");
+    },
+  );
+
+  it("uses the current account for each poll and does not turn a denial into a pending job", async () => {
+    const f = await createLocalMediaFixture((url, init) => {
+      const auth = new Headers(init?.headers).get("authorization");
+      if (
+        url.endsWith("/videos/generations") &&
+        auth === "Bearer th_agent_local_test"
+      )
+        return Response.json({ request_id: job, model, status: "queued" });
+      expect(auth).toBe("Bearer th_agent_other");
+      expect(url.endsWith(`/jobs/${job}`)).toBe(true);
+      return Response.json(
+        { error: { code: "not_found", message: "private job status" } },
+        { status: 404 },
+      );
+    });
+    expect((await f.run(submit)).result.requestId).toBe(job);
+    f.switchAccount("th_agent_other");
+    const denied = await f.run(poll);
+    expect(denied.error.error.code).toBe("not_found");
+    expect(denied.rawStderr).not.toMatch(
+      /private job status|queued|pending|--job/u,
+    );
+    expect(denied.rawStdout).toBe("");
+    expect(f.fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not replay a generation POST even on an upgrade fence", async () => {
+    const f = await createLocalMediaFixture(() =>
+      Response.json({ error: { code: "service_upgrading" } }, { status: 503 }),
+    );
+    const rejected = await f.run(submit);
+    expect(rejected.error.error.code).toBe("service_upgrading");
+    expect(f.fetcher).toHaveBeenCalledTimes(1);
   });
 
   it("rejects 14B OOM video models and --file inputs before calling network", async () => {
