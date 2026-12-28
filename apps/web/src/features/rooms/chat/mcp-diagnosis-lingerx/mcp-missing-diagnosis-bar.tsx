@@ -124,13 +124,11 @@ export function McpMissingDiagnosisHost({
   const currentSignature = diagnosis?.signature ?? null;
 
   const [sessionState, setSessionState] = useState<{
-    readonly appearanceEpoch: number;
     readonly lastNonNullSignature: string | null;
     readonly nonNullEpoch: number;
     readonly roomKey: string;
     readonly signature: string | null;
   }>(() => ({
-    appearanceEpoch: 0,
     lastNonNullSignature: currentSignature,
     nonNullEpoch: 0,
     roomKey: effectiveRoomKey,
@@ -139,10 +137,6 @@ export function McpMissingDiagnosisHost({
 
   const roomChanged = sessionState.roomKey !== effectiveRoomKey;
   const signatureChanged = sessionState.signature !== currentSignature;
-  const nextAppearanceEpoch =
-    roomChanged || signatureChanged
-      ? sessionState.appearanceEpoch + 1
-      : sessionState.appearanceEpoch;
   const switchedNonNullDiagnosis =
     roomChanged ||
     (currentSignature !== null &&
@@ -161,7 +155,6 @@ export function McpMissingDiagnosisHost({
     nextLastNonNullSignature !== sessionState.lastNonNullSignature
   ) {
     setSessionState({
-      appearanceEpoch: nextAppearanceEpoch,
       lastNonNullSignature: nextLastNonNullSignature,
       nonNullEpoch: nextNonNullEpoch,
       roomKey: effectiveRoomKey,
@@ -173,30 +166,25 @@ export function McpMissingDiagnosisHost({
     () => new Set<string>(),
   );
   const [retryErrorState, setRetryErrorState] = useState<{
-    readonly appearanceEpoch: number;
     readonly message: string;
+    readonly nonNullEpoch: number;
     readonly roomKey: string;
     readonly signature: string;
   } | null>(null);
 
   const retryingLockKeysRef = useRef<Set<string>>(new Set());
   const activeRoomKeyRef = useRef(effectiveRoomKey);
-  const activeSignatureRef = useRef<string | null>(currentSignature);
-  const activeAppearanceEpochRef = useRef(nextAppearanceEpoch);
+  const activeLastNonNullSignatureRef = useRef<string | null>(
+    nextLastNonNullSignature,
+  );
   const activeNonNullEpochRef = useRef(nextNonNullEpoch);
   const mountedRef = useRef(true);
 
   useLayoutEffect(() => {
     activeRoomKeyRef.current = effectiveRoomKey;
-    activeSignatureRef.current = currentSignature;
-    activeAppearanceEpochRef.current = nextAppearanceEpoch;
+    activeLastNonNullSignatureRef.current = nextLastNonNullSignature;
     activeNonNullEpochRef.current = nextNonNullEpoch;
-  }, [
-    currentSignature,
-    effectiveRoomKey,
-    nextAppearanceEpoch,
-    nextNonNullEpoch,
-  ]);
+  }, [effectiveRoomKey, nextLastNonNullSignature, nextNonNullEpoch]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -218,7 +206,7 @@ export function McpMissingDiagnosisHost({
     retryErrorState !== null &&
     retryErrorState.roomKey === effectiveRoomKey &&
     retryErrorState.signature === diagnosis.signature &&
-    retryErrorState.appearanceEpoch === nextAppearanceEpoch
+    retryErrorState.nonNullEpoch === nextNonNullEpoch
       ? retryErrorState.message
       : null;
 
@@ -239,7 +227,8 @@ export function McpMissingDiagnosisHost({
     });
     setRetryErrorState((current) =>
       current?.roomKey === targetRoomKey &&
-      current.signature === targetSignature
+      current.signature === targetSignature &&
+      current.nonNullEpoch === targetNonNullEpoch
         ? null
         : current,
     );
@@ -250,12 +239,12 @@ export function McpMissingDiagnosisHost({
       if (
         mountedRef.current &&
         activeRoomKeyRef.current === targetRoomKey &&
-        activeSignatureRef.current === targetSignature &&
+        activeLastNonNullSignatureRef.current === targetSignature &&
         activeNonNullEpochRef.current === targetNonNullEpoch
       ) {
         setRetryErrorState({
-          appearanceEpoch: activeAppearanceEpochRef.current,
           message: resolveUserSafeRetryError(error, t),
+          nonNullEpoch: targetNonNullEpoch,
           roomKey: targetRoomKey,
           signature: targetSignature,
         });

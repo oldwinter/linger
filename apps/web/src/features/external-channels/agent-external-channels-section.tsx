@@ -143,40 +143,44 @@ function AgentExternalChannelsSectionBody({
   const [bindingSigningSecret, setBindingSigningSecret] = useState("");
   const [bindingMirrorOwner, setBindingMirrorOwner] = useState(true);
   const scopeKey = `${tenantId}:${agentId}`;
-  const [createBindingError, setCreateBindingError] = useState<string | null>(
-    null,
-  );
-  const [bindingErrorsState, setBindingErrorsState] = useState<{
-    readonly errors: Readonly<Record<string, string>>;
+  const [createBindingErrorState, setCreateBindingErrorState] = useState<{
+    readonly error: string | null;
     readonly scopeKey: string;
-  }>(() => ({ errors: {}, scopeKey }));
+  }>(() => ({ error: null, scopeKey }));
+  const createBindingError =
+    createBindingErrorState.scopeKey === scopeKey
+      ? createBindingErrorState.error
+      : null;
+  function setCreateBindingError(message: string | null) {
+    setCreateBindingErrorState({ error: message, scopeKey });
+  }
+
+  const [bindingErrorsState, setBindingErrorsState] = useState<{
+    readonly errors: ReadonlyMap<string, string>;
+    readonly scopeKey: string;
+  }>(() => ({ errors: new Map<string, string>(), scopeKey }));
   const bindingErrors =
-    bindingErrorsState.scopeKey === scopeKey ? bindingErrorsState.errors : {};
+    bindingErrorsState.scopeKey === scopeKey
+      ? bindingErrorsState.errors
+      : new Map<string, string>();
 
   function setBindingRowError(bindingId: string, message: string) {
-    setBindingErrorsState((current) => ({
-      errors: {
-        ...(current.scopeKey === scopeKey ? current.errors : {}),
-        [bindingId]: message,
-      },
-      scopeKey,
-    }));
+    setBindingErrorsState((current) => {
+      const next = new Map(
+        current.scopeKey === scopeKey ? current.errors : undefined,
+      );
+      next.set(bindingId, message);
+      return { errors: next, scopeKey };
+    });
   }
 
   function clearBindingRowError(bindingId: string) {
     setBindingErrorsState((current) => {
-      if (
-        current.scopeKey !== scopeKey ||
-        !Object.hasOwn(current.errors, bindingId)
-      ) {
+      if (current.scopeKey !== scopeKey || !current.errors.has(bindingId)) {
         return current;
       }
-      const next: Record<string, string> = {};
-      for (const [id, msg] of Object.entries(current.errors)) {
-        if (id !== bindingId) {
-          next[id] = msg;
-        }
-      }
+      const next = new Map(current.errors);
+      next.delete(bindingId);
       return { errors: next, scopeKey };
     });
   }
@@ -740,7 +744,6 @@ function AgentExternalChannelsSectionBody({
           <Button
             aria-expanded={showAddBinding}
             onClick={() => {
-              setCreateBindingError(null);
               setShowAddBinding((open) => !open);
             }}
             size="compact"
@@ -881,12 +884,6 @@ function AgentExternalChannelsSectionBody({
               <span>{t(m.bindingMirrorOwnerLabel)}</span>
             </label>
 
-            {createBindingError ? (
-              <p className="text-xs text-destructive" role="alert">
-                {createBindingError}
-              </p>
-            ) : null}
-
             <div className="flex justify-end gap-2">
               <Button
                 disabled={creatingBinding}
@@ -898,6 +895,16 @@ function AgentExternalChannelsSectionBody({
               </Button>
             </div>
           </form>
+        ) : null}
+
+        {createBindingError ? (
+          <p
+            className="border-t border-border/60 px-3 py-2 text-xs text-app-danger"
+            data-testid="create-binding-error"
+            role="alert"
+          >
+            {createBindingError}
+          </p>
         ) : null}
 
         {bindingsQuery.isLoading ? (
@@ -923,7 +930,7 @@ function AgentExternalChannelsSectionBody({
           <div className="p-3 text-xs text-app-muted">{t(m.bindingsEmpty)}</div>
         ) : (
           bindings.map((binding) => {
-            const rowError = bindingErrors[binding.id];
+            const rowError = bindingErrors.get(binding.id);
             return (
               <div key={binding.id}>
                 <BindingRow

@@ -212,18 +212,34 @@ function resolveSegmentIdentity(
   };
 }
 
-function allocateUniqueKey(usedKeys: Set<string>, baseKey: string): string {
-  if (!usedKeys.has(baseKey)) {
-    usedKeys.add(baseKey);
+interface UniqueKeyAllocator {
+  readonly nextSuffixByBase: Map<string, number>;
+  readonly usedKeys: Set<string>;
+}
+
+function createUniqueKeyAllocator(): UniqueKeyAllocator {
+  return {
+    nextSuffixByBase: new Map<string, number>(),
+    usedKeys: new Set<string>(),
+  };
+}
+
+function allocateUniqueKey(
+  allocator: UniqueKeyAllocator,
+  baseKey: string,
+): string {
+  if (!allocator.usedKeys.has(baseKey)) {
+    allocator.usedKeys.add(baseKey);
     return baseKey;
   }
-  let occurrence = 2;
+  let occurrence = allocator.nextSuffixByBase.get(baseKey) ?? 2;
   let candidate = `${baseKey}#${occurrence}`;
-  while (usedKeys.has(candidate)) {
+  while (allocator.usedKeys.has(candidate)) {
     occurrence += 1;
     candidate = `${baseKey}#${occurrence}`;
   }
-  usedKeys.add(candidate);
+  allocator.nextSuffixByBase.set(baseKey, occurrence + 1);
+  allocator.usedKeys.add(candidate);
   return candidate;
 }
 
@@ -234,8 +250,8 @@ export function projectRuntimeChatPresentation(
     return { items: [] };
   }
   const placedMessageIds = new Set<string>();
-  const usedStatusKeys = new Set<string>();
-  const usedThinkingKeys = new Set<string>();
+  const topLevelKeyAllocator = createUniqueKeyAllocator();
+  const thinkingKeyAllocator = createUniqueKeyAllocator();
   const items: RuntimeChatPresentationItem[] = [];
   const activities = new Map<string, MutableActivity>();
   let currentPlan: RuntimePlanPresentation | undefined;
@@ -248,7 +264,7 @@ export function projectRuntimeChatPresentation(
     | "waiting_background"
     | undefined;
   let currentTitle: string | undefined;
-  let lastValidOrdinal: bigint | undefined;
+  let runningMaxValidOrdinal: bigint | undefined;
   let latestUsage: TeamHubUsageUpdatedEvent | undefined;
   let segment: MutableSegment | undefined;
 
@@ -281,7 +297,10 @@ export function projectRuntimeChatPresentation(
           : { progress: { ...activity.progress } }),
         title: activity.title,
       }));
-    const statusKey = allocateUniqueKey(usedStatusKeys, segment.segmentId);
+    const statusKey = allocateUniqueKey(
+      topLevelKeyAllocator,
+      segment.segmentId,
+    );
     items.push({
       key: statusKey,
       segmentId: segment.segmentId,
@@ -313,8 +332,12 @@ export function projectRuntimeChatPresentation(
     for (const messageId of segment.messageIds) {
       if (!placedMessageIds.has(messageId)) {
         placedMessageIds.add(messageId);
+        const messageKey = allocateUniqueKey(
+          topLevelKeyAllocator,
+          `output:${statusKey}:${messageId}`,
+        );
         items.push({
-          key: `output:${statusKey}:${messageId}`,
+          key: messageKey,
           messageId,
           segmentId: segment.segmentId,
           type: "message",
@@ -364,9 +387,9 @@ export function projectRuntimeChatPresentation(
     const ordinalInfo = buildEventOrdinalSortKey(
       record.event_ordinal,
       recordIndex,
-      lastValidOrdinal,
+      runningMaxValidOrdinal,
     );
-    lastValidOrdinal = ordinalInfo.nextLastValidOrdinal;
+    runningMaxValidOrdinal = ordinalInfo.nextMaxValidOrdinal;
     if (event.type === "usage.updated") {
       latestUsage = event;
       continue;
@@ -419,7 +442,7 @@ export function projectRuntimeChatPresentation(
               ? `thinking:${ordinalInfo.validOrdinal.toString()}`
               : `thinking:fallback:${recordIndex}`;
           const thinkingKey = allocateUniqueKey(
-            usedThinkingKeys,
+            thinkingKeyAllocator,
             baseThinkingKey,
           );
           selected.marks.push({

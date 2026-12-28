@@ -2076,11 +2076,12 @@ describe("LibraryGalleryView", () => {
     expect(getToastsSnapshot()).toHaveLength(0);
   });
 
-  it("blocks Lightbox double-click hide across fast (~70ms) DELETE settlement and auto-advancement in StrictMode", async () => {
+  it("blocks Lightbox double-click hide across controlled fast DELETE settlement and auto-advancement in explicit StrictMode", async () => {
     const runtime = createTestTeamHubRuntime();
     const itemA = makeGalleryItem(1, { filename: "fast-hide-a.png" });
     const itemB = makeGalleryItem(2, { filename: "fast-hide-b.png" });
     const deletedIds: string[] = [];
+    let resolveDeleteA!: () => void;
 
     runtime.server
       .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
@@ -2097,35 +2098,90 @@ describe("LibraryGalleryView", () => {
         "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
         async ({ params }) => {
           deletedIds.push(params.documentVersionId!);
-          await new Promise((resolve) => setTimeout(resolve, 70));
+          if (params.documentVersionId === "ver-1") {
+            await new Promise<void>((resolve) => {
+              resolveDeleteA = resolve;
+            });
+          }
           return { hidden_count: deletedIds.length };
         },
       );
 
-    renderGallery(runtime);
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+        ],
+      },
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
     const cardA = (await screen.findAllByTestId("gallery-card"))[0]!;
     fireEvent.click(
       within(cardA).getByRole("button", { name: "Inspect fast-hide-a.png" }),
     );
     const lbHide = await screen.findByTestId("gallery-lightbox-hide");
 
-    // Click 1 hides A (settles in ~70ms and auto-advances to B).
+    // Click 1 starts Hide A, then explicitly settle Hide A BEFORE click 2.
     fireEvent.click(lbHide, { detail: 1 });
-    await new Promise((resolve) => setTimeout(resolve, 90));
+    await waitFor(() => expect(resolveDeleteA).toBeDefined());
+    resolveDeleteA();
+    await waitFor(() => {
+      expect(
+        getToastsSnapshot().some((toast) => toast.action?.label === "Undo"),
+      ).toBe(true);
+    });
     expect(
       screen.getByRole("heading", { name: "fast-hide-b.png" }),
     ).toBeVisible();
 
-    // Second click of the double-click gesture (detail: 2) right after fast settlement MUST NOT hide B!
+    // Only AFTER Hide A has settled, dispatch second click (detail: 2) -> MUST NOT hide B!
     fireEvent.click(screen.getByTestId("gallery-lightbox-hide"), { detail: 2 });
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => setTimeout(resolve, 25));
     expect(deletedIds).toEqual(["ver-1"]);
     expect(
       screen.getByRole("heading", { name: "fast-hide-b.png" }),
     ).toBeVisible();
   });
 
-  it("deduplicates fast (~60ms) uncached Lightbox downloads in StrictMode", async () => {
+  it("deduplicates fast uncached Lightbox downloads after controlled settlement in explicit StrictMode", async () => {
     const runtime = createTestTeamHubRuntime();
     const itemA = makeGalleryItem(1, { filename: "uncached-fast.png" });
 
@@ -2165,17 +2221,62 @@ describe("LibraryGalleryView", () => {
       },
     }));
 
+    let resolveFetch!: (value: { blob: Blob; mediaType: string }) => void;
     const fetchSpy = vi
       .spyOn(runtime.client, "downloadDocumentVersion")
-      .mockImplementation(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        return {
-          blob: new Blob(["hello"], { type: "image/png" }),
-          mediaType: "image/png",
-        };
-      });
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
 
-    renderGallery(runtime);
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+        ],
+      },
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
     fireEvent.click(
       within((await screen.findAllByTestId("gallery-card"))[0]!).getByRole(
         "button",
@@ -2184,10 +2285,19 @@ describe("LibraryGalleryView", () => {
     );
     const dlBtn = await screen.findByTestId("gallery-lightbox-download");
 
+    // Click 1 starts uncached fetch, then explicitly settle download 1 BEFORE click 2.
     fireEvent.click(dlBtn);
-    await new Promise((resolve) => setTimeout(resolve, 65));
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+    resolveFetch({
+      blob: new Blob(["hello"], { type: "image/png" }),
+      mediaType: "image/png",
+    });
+    await waitFor(() => expect(downloadHandler).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(dlBtn).not.toBeDisabled());
+
+    // Only AFTER download 1 has settled and button re-enabled, dispatch click 2 within cooldown!
     fireEvent.click(dlBtn);
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => setTimeout(resolve, 25));
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(downloadHandler).toHaveBeenCalledTimes(1);
@@ -2455,5 +2565,548 @@ describe("LibraryGalleryView", () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("coordinates Clear authoritative refresh across gallery unmount and remount with the same QueryClient in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "remount-a.png" });
+    const itemB = makeGalleryItem(2, { filename: "remount-b.png" });
+    const itemC = makeGalleryItem(3, { filename: "remount-c.png" });
+
+    let serverItems = [itemA, itemB, itemC];
+    let resolveOldHide!: () => void;
+    let resolveClearRefresh!: () => void;
+    let holdClearRefresh = false;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", async () => {
+        if (holdClearRefresh) {
+          holdClearRefresh = false;
+          await new Promise<void>((resolve) => {
+            resolveClearRefresh = resolve;
+          });
+        }
+        return {
+          hidden_count: 3 - serverItems.length,
+          items: serverItems,
+          page: { has_more: false },
+          rooms:
+            serverItems.length > 0
+              ? [
+                  {
+                    id: "room-studio",
+                    image_count: serverItems.length,
+                    name: "Shared Studio",
+                  },
+                ]
+              : [],
+          total_count: serverItems.length,
+        };
+      })
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async () => {
+          await new Promise<void>((resolve) => {
+            resolveOldHide = resolve;
+          });
+          return { hidden_count: 1 };
+        },
+      )
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", () => {
+        serverItems = [];
+        holdClearRefresh = true;
+        return { hidden_count: 3 };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+        ],
+      },
+    );
+
+    let setMountEpoch!: (epoch: number) => void;
+    function RemountHarness() {
+      const [mountEpoch, setEpoch] = useState(1);
+      setMountEpoch = setEpoch;
+      return (
+        <LibraryGalleryView key={mountEpoch} tenantId="tenant-northstar" />
+      );
+    }
+
+    const router = createMemoryRouter(
+      [{ element: <RemountHarness />, path: "/t/:tenantId/library" }],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // 1. Start Hide A in Mount 1.
+    const cardA = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+    )!;
+    fireEvent.click(within(cardA).getByTestId("gallery-card-hide"));
+    await waitFor(() => expect(resolveOldHide).toBeDefined());
+
+    // 2. Unmount and remount gallery with the same QueryClient & tenant.
+    act(() => {
+      setMountEpoch(2);
+    });
+    expect(await screen.findByTestId("gallery-clear-button")).toBeVisible();
+
+    // 3. Complete Clear in Mount 2 while holding its authoritative refresh GET.
+    fireEvent.click(screen.getByTestId("gallery-clear-button"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(resolveClearRefresh).toBeDefined());
+
+    // 4. Settle old Hide from Mount 1 -> MUST NOT cancel Clear's refresh or restore B/C!
+    resolveOldHide();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    resolveClearRefresh();
+
+    await waitFor(() => {
+      expect(screen.queryAllByTestId("gallery-card")).toHaveLength(0);
+    });
+  });
+
+  it("prevents stale pre-Clear background GET from resurrecting hidden image A when overlapping Clear fails in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "stale-a.png" });
+    const itemB = makeGalleryItem(2, { filename: "stale-b.png" });
+    const itemC = makeGalleryItem(3, { filename: "stale-c.png" });
+
+    let serverItems = [itemA, itemB, itemC];
+    let getCount = 0;
+    let resolveStaleGet!: () => void;
+    let resolveHideA!: () => void;
+    let rejectClearPost!: () => void;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", async () => {
+        getCount += 1;
+        const snapshot = [...serverItems];
+        if (getCount === 2) {
+          // Stale background GET captured pre-Hide snapshot [A, B, C].
+          await new Promise<void>((resolve) => {
+            resolveStaleGet = resolve;
+          });
+          return {
+            hidden_count: 0,
+            items: snapshot,
+            page: { has_more: false },
+            rooms: [
+              { id: "room-studio", image_count: 3, name: "Shared Studio" },
+            ],
+            total_count: 3,
+          };
+        }
+        return {
+          hidden_count: 3 - serverItems.length,
+          items: serverItems,
+          page: { has_more: false },
+          rooms: [
+            {
+              id: "room-studio",
+              image_count: serverItems.length,
+              name: "Shared Studio",
+            },
+          ],
+          total_count: serverItems.length,
+        };
+      })
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async ({ params }) => {
+          await new Promise<void>((resolve) => {
+            resolveHideA = resolve;
+          });
+          serverItems = serverItems.filter(
+            (i) => i.document_version_id !== params.documentVersionId,
+          );
+          return { hidden_count: 1 };
+        },
+      )
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", async () => {
+        await new Promise<void>((resolve) => {
+          rejectClearPost = resolve;
+        });
+        return new Response(
+          JSON.stringify({
+            error: { code: "INTERNAL_ERROR", message: "clear failed" },
+          }),
+          { headers: { "content-type": "application/json" }, status: 500 },
+        );
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+        ],
+      },
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const cardA = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+    )!;
+
+    // 1. Start Hide A + background GET capturing stale [A, B, C].
+    fireEvent.click(within(cardA).getByTestId("gallery-card-hide"));
+    void queryClient.refetchQueries({
+      queryKey: ["teamhub", "documents", "gallery", "tenant-northstar"],
+    });
+    await waitFor(() => {
+      expect(resolveHideA).toBeDefined();
+      expect(resolveStaleGet).toBeDefined();
+    });
+
+    // 2. Hold Clear POST, complete Hide A, reject Clear POST, then release stale GET [A, B, C].
+    fireEvent.click(screen.getByTestId("gallery-clear-button"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(rejectClearPost).toBeDefined());
+
+    resolveHideA();
+    await waitFor(() => {
+      const ids = screen
+        .getAllByTestId("gallery-card")
+        .map((el) => el.getAttribute("data-gallery-version-id"));
+      expect(ids).toEqual(["ver-2", "ver-3"]);
+    });
+
+    rejectClearPost();
+    resolveStaleGet();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // UI MUST reconcile to [B, C] and NEVER resurrect A!
+    await waitFor(() => {
+      const ids = screen
+        .getAllByTestId("gallery-card")
+        .map((el) => el.getAttribute("data-gallery-version-id"));
+      expect(ids).toEqual(["ver-2", "ver-3"]);
+    });
+  });
+
+  it("immediately rejects retained Hide Undo on Clear POST success while refresh GET is held, and surfaces Clear refresh GET failures in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "undo-a.png" });
+    const itemB = makeGalleryItem(2, { filename: "undo-b.png" });
+    let serverItems = [itemA, itemB];
+    let restoreCalls = 0;
+    let failRefreshGet = false;
+    let holdClearRefresh = false;
+    let resolveClearRefresh!: () => void;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", async () => {
+        if (holdClearRefresh) {
+          holdClearRefresh = false;
+          await new Promise<void>((resolve) => {
+            resolveClearRefresh = resolve;
+          });
+        }
+        if (failRefreshGet) {
+          return new Response(
+            JSON.stringify({
+              error: { code: "INTERNAL_ERROR", message: "refresh failed" },
+            }),
+            { headers: { "content-type": "application/json" }, status: 500 },
+          );
+        }
+        return {
+          hidden_count: 2 - serverItems.length,
+          items: serverItems,
+          page: { has_more: false },
+          rooms:
+            serverItems.length > 0
+              ? [
+                  {
+                    id: "room-studio",
+                    image_count: serverItems.length,
+                    name: "Shared Studio",
+                  },
+                ]
+              : [],
+          total_count: serverItems.length,
+        };
+      })
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        ({ params }) => {
+          serverItems = serverItems.filter(
+            (i) => i.document_version_id !== params.documentVersionId,
+          );
+          return { hidden_count: 1 };
+        },
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+        () => {
+          restoreCalls += 1;
+          return { restored: true };
+        },
+      )
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", () => {
+        serverItems = [];
+        holdClearRefresh = true;
+        return { hidden_count: 2 };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+        ],
+      },
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // (a) Hide A succeeds -> retain its Undo callback -> Clear POST succeeds while refresh GET is held!
+    const cardA = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+    )!;
+    fireEvent.click(within(cardA).getByTestId("gallery-card-hide"));
+    let retainedUndo!: () => void;
+    await waitFor(() => {
+      const undoToast = getToastsSnapshot().find(
+        (toast) => toast.action?.label === "Undo",
+      );
+      expect(undoToast).toBeDefined();
+      retainedUndo = undoToast!.action!.onClick;
+    });
+
+    failRefreshGet = true;
+    fireEvent.click(screen.getByTestId("gallery-clear-button"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(resolveClearRefresh).toBeDefined());
+
+    // Invoke retained Undo callback while Clear's refresh GET is STILL pending -> 0 restore POSTs!
+    retainedUndo();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(restoreCalls).toBe(0);
+
+    // (b) Release Clear's refresh GET to fail -> stale items are purged and refresh error is surfaced!
+    resolveClearRefresh();
+    expect(await screen.findByTestId("gallery-error-state")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.queryAllByTestId("gallery-card")).toHaveLength(0);
+    expect(getToastsSnapshot().some((toast) => toast.tone === "danger")).toBe(
+      true,
+    );
+  });
+
+  it("closes Clear confirmation dialog and isolates pending ownership across same-tenant account switches in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "acct1-img.png" });
+    let clearPosts = 0;
+    let resolveAcct1Clear!: () => void;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+        hidden_count: 0,
+        items: clearPosts > 0 ? [] : [itemA],
+        page: { has_more: false },
+        rooms:
+          clearPosts > 0
+            ? []
+            : [{ id: "room-studio", image_count: 1, name: "Shared Studio" }],
+        total_count: clearPosts > 0 ? 0 : 1,
+      }))
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", async () => {
+        clearPosts += 1;
+        await new Promise<void>((resolve) => {
+          resolveAcct1Clear = resolve;
+        });
+        return { hidden_count: 1 };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const setIdentityAccount = (accountId: string) => {
+      queryClient.setQueryData(
+        teamHubIdentityQueryOptions(runtime.client).queryKey,
+        {
+          account: {
+            created_at: "2026-12-25T00:00:00Z",
+            email: `${accountId}@example.test`,
+            id: accountId,
+          },
+          actors: [
+            {
+              created_at: "2026-12-25T00:00:00Z",
+              display_name: accountId,
+              id: `actor-${accountId}`,
+              kind: "human",
+              tenant_id: "tenant-northstar",
+            },
+          ],
+        },
+      );
+    };
+    setIdentityAccount("account-1");
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // 1. Submit Clear under Account 1 in tenant-northstar.
+    fireEvent.click(await screen.findByTestId("gallery-clear-button"));
+    const dialog1 = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog1).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(clearPosts).toBe(1));
+
+    // 2. Switch to Account 2 within the SAME tenant -> dialog MUST close immediately!
+    act(() => {
+      setIdentityAccount("account-2");
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // 3. Complete Account 1's Clear POST -> Account 2 sees NO stale dialog and NO 2nd POST!
+    resolveAcct1Clear();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(clearPosts).toBe(1);
   });
 });

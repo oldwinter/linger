@@ -1013,4 +1013,119 @@ describe("AgentExternalChannelsSection", () => {
       "Alpha toggle rejected",
     );
   });
+
+  it("handles prototype-property binding IDs such as __proto__ safely without crashing in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+      () => ({
+        items: [
+          {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: true },
+            enabled: false,
+            id: "__proto__",
+            provider: "slack" as const,
+            relay_route_id: "route-proto",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: "T_PROTO",
+            workspace_name: "Proto Workspace",
+          },
+        ],
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByRole("button", { name: "Enable Proto Workspace" }),
+    ).toBeVisible();
+    expect(screen.queryByTestId("binding-error-__proto__")).toBeNull();
+  });
+
+  it("keeps create-binding failure alert visible if the form is collapsed while POST is pending in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let rejectCreate!: () => void;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({ items: [] }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        async () => {
+          await new Promise<void>((resolve) => {
+            rejectCreate = resolve;
+          });
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "CONFLICT",
+                message: "Workspace already connected",
+              },
+            }),
+            {
+              headers: { "content-type": "application/json" },
+              status: 409,
+            },
+          );
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Connect channel" }),
+    );
+    const workspaceInput = screen.getByLabelText("Workspace / repo / org ID");
+    fireEvent.change(workspaceInput, { target: { value: "T_COLLAPSE" } });
+    fireEvent.submit(workspaceInput.closest("form")!);
+    await waitFor(() => expect(rejectCreate).toBeDefined());
+
+    // Collapse the create form while POST is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.queryByLabelText("Workspace / repo / org ID"),
+    ).not.toBeInTheDocument();
+
+    // Reject POST -> failure alert MUST render visibly outside the collapsed form!
+    rejectCreate();
+    expect(await screen.findByTestId("create-binding-error")).toHaveTextContent(
+      "Workspace already connected",
+    );
+  });
 });

@@ -36,16 +36,21 @@ export function parseValidEventOrdinal(ordinal: unknown): bigint | undefined {
 export function buildEventOrdinalSortKey(
   ordinal: unknown,
   inputIndex: number,
-  lastValidOrdinal: bigint | undefined,
+  runningMaxValidOrdinal: bigint | undefined,
 ): {
-  readonly nextLastValidOrdinal: bigint | undefined;
+  readonly nextMaxValidOrdinal: bigint | undefined;
   readonly sortKey: EventOrdinalSortKey;
   readonly validOrdinal: bigint | undefined;
 } {
   const validOrdinal = parseValidEventOrdinal(ordinal);
   if (validOrdinal !== undefined) {
+    const nextMaxValidOrdinal =
+      runningMaxValidOrdinal === undefined ||
+      validOrdinal > runningMaxValidOrdinal
+        ? validOrdinal
+        : runningMaxValidOrdinal;
     return {
-      nextLastValidOrdinal: validOrdinal,
+      nextMaxValidOrdinal,
       sortKey: {
         hasAnchor: true,
         inputIndex,
@@ -55,20 +60,20 @@ export function buildEventOrdinalSortKey(
       validOrdinal,
     };
   }
-  if (lastValidOrdinal !== undefined) {
+  if (runningMaxValidOrdinal !== undefined) {
     return {
-      nextLastValidOrdinal: lastValidOrdinal,
+      nextMaxValidOrdinal: runningMaxValidOrdinal,
       sortKey: {
         hasAnchor: true,
         inputIndex,
-        primary: lastValidOrdinal,
+        primary: runningMaxValidOrdinal,
         subIndex: inputIndex + 1,
       },
       validOrdinal: undefined,
     };
   }
   return {
-    nextLastValidOrdinal: undefined,
+    nextMaxValidOrdinal: undefined,
     sortKey: {
       hasAnchor: false,
       inputIndex,
@@ -103,14 +108,14 @@ export function compareEventOrdinalSortKeys(
 export function sortRecordsByEventOrdinal<
   T extends { readonly event_ordinal?: unknown },
 >(records: readonly T[]): readonly T[] {
-  let lastValidOrdinal: bigint | undefined;
+  let runningMaxValidOrdinal: bigint | undefined;
   const indexed = records.map((record, inputIndex) => {
     const built = buildEventOrdinalSortKey(
       record?.event_ordinal,
       inputIndex,
-      lastValidOrdinal,
+      runningMaxValidOrdinal,
     );
-    lastValidOrdinal = built.nextLastValidOrdinal;
+    runningMaxValidOrdinal = built.nextMaxValidOrdinal;
     return { record, sortKey: built.sortKey };
   });
   indexed.sort((left, right) =>

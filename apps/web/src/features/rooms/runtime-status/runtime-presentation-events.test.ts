@@ -748,3 +748,106 @@ it("disambiguates colliding normalized thinking ordinals ['1', '01'] and repeate
   expect(new Set(statusKeys).size).toBe(4);
   expect(statusKeys).toEqual(["A", "segment-fallback-2", "A#2", "A#2#2"]);
 });
+
+it("anchors negative ordinals to running max valid ordinal for ['50', '10', '-1'] across string, number, and bigint", () => {
+  for (const negOrdinal of ["-1", -1, -1n] as unknown as string[]) {
+    const presentation = projectRuntimeChatPresentation([
+      {
+        event: {
+          activity_id: "act-50",
+          kind: "tool",
+          title: "Fifty",
+          type: "activity.started",
+        },
+        event_ordinal: "50",
+        segment_id: "seg-max",
+      },
+      {
+        event: {
+          activity_id: "act-10",
+          kind: "tool",
+          title: "Ten",
+          type: "activity.started",
+        },
+        event_ordinal: "10",
+        segment_id: "seg-max",
+      },
+      {
+        event: {
+          activity_id: "act-neg",
+          kind: "tool",
+          title: "Negative",
+          type: "activity.started",
+        },
+        event_ordinal: negOrdinal,
+        segment_id: "seg-max",
+      },
+    ]);
+
+    const statusItem = presentation.items[0];
+    expect(statusItem?.type).toBe("status");
+    if (statusItem?.type === "status") {
+      expect(statusItem.activities?.map((a) => a.activityId)).toEqual([
+        "act-10",
+        "act-50",
+        "act-neg",
+      ]);
+    }
+  }
+});
+
+it("allocates all top-level status and message keys from one shared unique namespace for ['A', null, 'A', 'output:A#2:m3']", () => {
+  const presentation = projectRuntimeChatPresentation([
+    outputRecord("1", "A", "m1"),
+    {
+      event: {
+        output_id: "m2",
+        output_kind: "message",
+        surface: "room_timeline",
+        type: "presentation.output_created",
+      },
+      event_ordinal: "2",
+      message_id: "m2",
+      segment_id: null,
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+    outputRecord("3", "A", "m3"),
+    outputRecord("4", "output:A#2:m3", "m4"),
+  ]);
+
+  const allKeys = presentation.items.map((item) => item.key);
+  expect(allKeys).toHaveLength(8);
+  expect(new Set(allKeys).size).toBe(8);
+});
+
+it("allocates 6,000 colliding normalized thinking keys in linear amortized O(1) time", () => {
+  const records: TeamHubRuntimePresentationEventRecord[] = [];
+  for (let index = 0; index < 6_000; index += 1) {
+    records.push({
+      event: {
+        status: "thinking",
+        title: `Step ${index}`,
+        type: "status.changed",
+      },
+      event_ordinal: index % 2 === 0 ? "1" : "01",
+      segment_id: "seg-perf",
+    });
+  }
+
+  const startMs = performance.now();
+  const presentation = projectRuntimeChatPresentation(records);
+  const elapsedMs = performance.now() - startMs;
+
+  const statusItem = presentation.items[0];
+  expect(statusItem?.type).toBe("status");
+  if (statusItem?.type === "status") {
+    const keys = (statusItem.marks ?? [])
+      .filter((mark) => mark.type === "thinking")
+      .map((mark) => mark.key);
+    expect(keys).toHaveLength(6_000);
+    expect(new Set(keys).size).toBe(6_000);
+    expect(keys[0]).toBe("thinking:1");
+    expect(keys[1]).toBe("thinking:1#2");
+    expect(keys[5_999]).toBe("thinking:1#6000");
+  }
+  expect(elapsedMs).toBeLessThan(200);
+});

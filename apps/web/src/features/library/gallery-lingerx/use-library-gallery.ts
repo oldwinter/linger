@@ -3,12 +3,13 @@
 import {
   hashKey,
   type InfiniteData,
+  type QueryClient,
   useInfiniteQuery,
   useMutation,
   useMutationState,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { artifactPreviewCache } from "@/features/rooms/files/artifact-preview-cache";
 import { loadArtifactPreview } from "@/features/rooms/files/artifact-preview-loader";
@@ -179,6 +180,111 @@ function withoutVersions(
   };
 }
 
+interface GalleryTenantCoordinator {
+  activeClearPosts: number;
+  clearSuccessEpoch: number;
+  readonly clearEpochListeners: Set<() => void>;
+  hideOverlappedPendingClear: boolean;
+  inFlightAuthoritativeClearRefreshes: number;
+}
+
+const galleryCoordinators = new WeakMap<
+  QueryClient,
+  Map<string, GalleryTenantCoordinator>
+>();
+
+function getGalleryTenantCoordinator(
+  queryClient: QueryClient,
+  tenantId: string,
+): GalleryTenantCoordinator {
+  let byTenant = galleryCoordinators.get(queryClient);
+  if (!byTenant) {
+    byTenant = new Map<string, GalleryTenantCoordinator>();
+    galleryCoordinators.set(queryClient, byTenant);
+  }
+  let entry = byTenant.get(tenantId);
+  if (!entry) {
+    entry = {
+      activeClearPosts: 0,
+      clearEpochListeners: new Set(),
+      clearSuccessEpoch: 0,
+      hideOverlappedPendingClear: false,
+      inFlightAuthoritativeClearRefreshes: 0,
+    };
+    byTenant.set(tenantId, entry);
+  }
+  return entry;
+}
+
+function maybeEvictGalleryCoordinator(
+  queryClient: QueryClient,
+  tenantId: string,
+  entry: GalleryTenantCoordinator,
+): void {
+  if (
+    entry.activeClearPosts === 0 &&
+    entry.inFlightAuthoritativeClearRefreshes === 0 &&
+    !entry.hideOverlappedPendingClear &&
+    entry.clearEpochListeners.size === 0 &&
+    entry.clearSuccessEpoch === 0
+  ) {
+    galleryCoordinators.get(queryClient)?.delete(tenantId);
+  }
+}
+
+export function getGalleryClearEpoch(
+  queryClient: QueryClient,
+  tenantId: string,
+): number {
+  return (
+    galleryCoordinators.get(queryClient)?.get(tenantId)?.clearSuccessEpoch ?? 0
+  );
+}
+
+export function subscribeGalleryClearEpoch(
+  queryClient: QueryClient,
+  tenantId: string,
+  listener: () => void,
+): () => void {
+  const entry = getGalleryTenantCoordinator(queryClient, tenantId);
+  entry.clearEpochListeners.add(listener);
+  return () => {
+    entry.clearEpochListeners.delete(listener);
+    maybeEvictGalleryCoordinator(queryClient, tenantId, entry);
+  };
+}
+
+function withoutClearedScope(
+  data: GalleryData,
+  origin: TeamHubLibraryGalleryOriginFilter,
+  roomId?: string,
+): GalleryData {
+  const rawPages = Array.isArray(data?.pages) ? data.pages : [];
+  const matchingIds = new Set<string>();
+  for (const page of rawPages) {
+    for (const item of validGalleryItems(page?.items)) {
+      const originMatches = origin === "all" || item.origin === origin;
+      const roomMatches =
+        !roomId || item.room_id === roomId || item.parent_room_id === roomId;
+      if (originMatches && roomMatches) {
+        matchingIds.add(item.document_version_id);
+      }
+    }
+  }
+  const updated = withoutVersions(data, matchingIds, 1);
+  if (origin === "all" && !roomId) {
+    return {
+      ...updated,
+      pages: updated.pages.map((page) => ({
+        ...page,
+        page: { ...page.page, has_more: false, next_cursor: undefined },
+        total_count: 0,
+      })),
+    };
+  }
+  return updated;
+}
+
 export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -284,9 +390,6 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     [firstPage?.rooms],
   );
 
-  const clearVersionByTenantRef = useRef<Map<string, number>>(new Map());
-  const activeClearCountByTenantRef = useRef<Map<string, number>>(new Map());
-
   const hideMutation = useMutation<
     void,
     Error,
@@ -311,8 +414,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
     onMutate: ({ targetTenantId }) => {
       const effectiveTenantId = targetTenantId ?? tenantId;
       return {
-        clearVersion:
-          clearVersionByTenantRef.current.get(effectiveTenantId) ?? 0,
+        clearVersion: getGalleryClearEpoch(queryClient, effectiveTenantId),
         sourceKey: queryKey,
       };
     },
@@ -320,20 +422,19 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       const effectiveTenantId = targetTenantId ?? tenantId;
       const effectiveTenantKey =
         libraryGalleryTenantQueryKey(effectiveTenantId);
-      const currentClearVersion =
-        clearVersionByTenantRef.current.get(effectiveTenantId) ?? 0;
-      const clearInFlight =
-        (activeClearCountByTenantRef.current.get(effectiveTenantId) ?? 0) > 0;
+      const coordinator = getGalleryTenantCoordinator(
+        queryClient,
+        effectiveTenantId,
+      );
 
-      // A Clear succeeded after this Hide started: never cancel Clear's
-      // authoritative refresh or patch stale pre-Clear pages back into view.
-      if (currentClearVersion !== context.clearVersion) {
-        if (
-          queryClient.isFetching({
-            exact: true,
-            queryKey: context.sourceKey,
-          }) === 0
-        ) {
+      // A Clear succeeded after this Hide started (even across remounts), or an
+      // authoritative post-Clear refresh is currently in flight: never cancel
+      // Clear's refresh and never patch stale pre-Clear pages back into view.
+      if (
+        coordinator.clearSuccessEpoch !== context.clearVersion ||
+        coordinator.inFlightAuthoritativeClearRefreshes > 0
+      ) {
+        if (coordinator.inFlightAuthoritativeClearRefreshes === 0) {
           void queryClient.invalidateQueries({
             queryKey: effectiveTenantKey,
           });
@@ -341,27 +442,28 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         return;
       }
 
-      if (!clearInFlight) {
-        await queryClient.cancelQueries({
-          exact: true,
-          queryKey: context.sourceKey,
-        });
-        if (
-          (clearVersionByTenantRef.current.get(effectiveTenantId) ?? 0) !==
-          context.clearVersion
-        ) {
-          if (
-            queryClient.isFetching({
-              exact: true,
-              queryKey: context.sourceKey,
-            }) === 0
-          ) {
-            void queryClient.invalidateQueries({
-              queryKey: effectiveTenantKey,
-            });
-          }
-          return;
+      if (coordinator.activeClearPosts > 0) {
+        coordinator.hideOverlappedPendingClear = true;
+      }
+
+      // Cancel any stale pre-Clear background fetch so it cannot overwrite the
+      // Hide removal if a pending Clear POST later fails.
+      await queryClient.cancelQueries({
+        exact: true,
+        queryKey: context.sourceKey,
+      });
+
+      // Re-check after awaiting cancelQueries in case Clear succeeded concurrently.
+      if (
+        coordinator.clearSuccessEpoch !== context.clearVersion ||
+        coordinator.inFlightAuthoritativeClearRefreshes > 0
+      ) {
+        if (coordinator.inFlightAuthoritativeClearRefreshes === 0) {
+          void queryClient.invalidateQueries({
+            queryKey: effectiveTenantKey,
+          });
         }
+        return;
       }
 
       queryClient.setQueriesData<GalleryData>(
@@ -454,12 +556,15 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
   >({
     mutationFn: async ({ origin, roomId, targetTenantId }) => {
       const effectiveTenantId = targetTenantId ?? tenantId;
-      activeClearCountByTenantRef.current.set(
+      const effectiveTenantKey =
+        libraryGalleryTenantQueryKey(effectiveTenantId);
+      const coordinator = getGalleryTenantCoordinator(
+        queryClient,
         effectiveTenantId,
-        (activeClearCountByTenantRef.current.get(effectiveTenantId) ?? 0) + 1,
       );
+      coordinator.activeClearPosts += 1;
       try {
-        return await teamHubData(
+        const result = await teamHubData(
           client.api.POST("/v0/tenants/{tenantId}/library/gallery/clear", {
             body: {
               origin,
@@ -468,25 +573,68 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
             params: { path: { tenantId: effectiveTenantId } },
           }),
         );
-      } finally {
-        const remaining =
-          (activeClearCountByTenantRef.current.get(effectiveTenantId) ?? 1) - 1;
-        if (remaining <= 0) {
-          activeClearCountByTenantRef.current.delete(effectiveTenantId);
-        } else {
-          activeClearCountByTenantRef.current.set(effectiveTenantId, remaining);
+        // Immediately upon Clear POST succeeding (BEFORE awaiting the follow-up
+        // refresh GET), advance the shared Clear epoch, notify listeners so
+        // retained Undo callbacks reject immediately, and purge cleared items
+        // from visible caches so stale rows never linger if refresh fails.
+        coordinator.clearSuccessEpoch += 1;
+        coordinator.hideOverlappedPendingClear = false;
+        queryClient.setQueriesData<GalleryData>(
+          {
+            predicate: (entry) =>
+              entry.queryKey[effectiveTenantKey.length] !== "hidden",
+            queryKey: effectiveTenantKey,
+          },
+          (data) => data && withoutClearedScope(data, origin, roomId),
+        );
+        for (const listener of [...coordinator.clearEpochListeners]) {
+          listener();
         }
+        return result;
+      } catch (error) {
+        if (coordinator.hideOverlappedPendingClear) {
+          coordinator.hideOverlappedPendingClear = false;
+          void queryClient.invalidateQueries({
+            queryKey: effectiveTenantKey,
+          });
+        }
+        throw error;
+      } finally {
+        coordinator.activeClearPosts = Math.max(
+          0,
+          coordinator.activeClearPosts - 1,
+        );
+        maybeEvictGalleryCoordinator(
+          queryClient,
+          effectiveTenantId,
+          coordinator,
+        );
       }
     },
-    onSuccess: (_result, variables) => {
+    onSuccess: async (_result, variables) => {
       const effectiveTenantId = variables.targetTenantId ?? tenantId;
-      clearVersionByTenantRef.current.set(
+      const effectiveTenantKey =
+        libraryGalleryTenantQueryKey(effectiveTenantId);
+      const coordinator = getGalleryTenantCoordinator(
+        queryClient,
         effectiveTenantId,
-        (clearVersionByTenantRef.current.get(effectiveTenantId) ?? 0) + 1,
       );
-      return queryClient.invalidateQueries({
-        queryKey: libraryGalleryTenantQueryKey(effectiveTenantId),
-      });
+      coordinator.inFlightAuthoritativeClearRefreshes += 1;
+      try {
+        await queryClient.invalidateQueries({
+          queryKey: effectiveTenantKey,
+        });
+      } finally {
+        coordinator.inFlightAuthoritativeClearRefreshes = Math.max(
+          0,
+          coordinator.inFlightAuthoritativeClearRefreshes - 1,
+        );
+        maybeEvictGalleryCoordinator(
+          queryClient,
+          effectiveTenantId,
+          coordinator,
+        );
+      }
     },
   });
 
