@@ -11,10 +11,10 @@ import (
 )
 
 // wakeTaskWithSystemInput gives a delegated Task's AlterEgo a card result
-// through the Task input path: it wakes a Task that is not
-// running, or queues as the running Task's next turn.
-func (a *App) wakeTaskWithSystemInput(ctx context.Context, agentID, taskID, notice string) error {
-	_, err := a.taskDelegation.SendSystemInput(ctx, agentID, taskID, notice)
+// through the Task input path at most once per decisionID: it wakes a Task
+// that is not running, or queues as the running Task's next turn.
+func (a *App) wakeTaskWithSystemInput(ctx context.Context, decisionID, agentID, taskID, notice string) error {
+	_, err := a.taskDelegation.SendDecisionSystemInput(ctx, decisionID, agentID, taskID, notice)
 	if errors.Is(err, taskdelegation.ErrNotFound) {
 		// The Task is archived or gone; nobody is waiting for the result.
 		return nil

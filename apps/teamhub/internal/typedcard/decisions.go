@@ -1100,7 +1100,7 @@ func (s *Service) RunDecision(ctx context.Context, decisionID string) (DecisionN
 		}
 	} else if isTerminalCleanupStatus(claim.Status) &&
 		shouldRunDecisionCleanup(claim.Kind, claim.Status, claim.View, claim.Request, claim.Answer) {
-		cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, claim.Status, claim.Request)
+		_, cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, claim.Status, claim.Request)
 	}
 	notice, err := s.HandOffDecision(ctx, decisionID)
 	if err != nil {
@@ -1265,7 +1265,7 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 		// explicit approval answer digest pass verification so a swapped or
 		// empty-answer request can never delete another batch's staged objects.
 		if shouldRunDecisionCleanup(claim.Kind, result.Status, cleanupView, cleanupRequest, cleanupAnswer) {
-			cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, cleanupRequest)
+			_, cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, cleanupRequest)
 		}
 	}
 	return cleanupErr, nil
@@ -1342,7 +1342,7 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 	if err := tx.Commit(ctx); err != nil {
 		return false, 0, err
 	}
-	_ = s.runDecisionCleanup(ctx, kind, location.TenantID, decisionID, "expired", request)
+	_, _ = s.runDecisionCleanup(ctx, kind, location.TenantID, decisionID, "expired", request)
 	s.notifyDecisionSettled(ctx, DecisionSettledEvent{
 		TenantID:           location.TenantID,
 		DecisionID:         decisionID,
@@ -1360,9 +1360,43 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 // DecisionNotice tells a delegated Task's AlterEgo how its decision ended;
 // the caller appends Text to the Task's private inbox.
 type DecisionNotice struct {
+	DecisionID        string
 	AgentManagementID string
 	AlterEgoTaskID    string
 	Text              string
+}
+
+func hasDelegatedNotifiedMarker(resultJSON json.RawMessage) bool {
+	if len(resultJSON) == 0 {
+		return false
+	}
+	var env map[string]any
+	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
+		return false
+	}
+	stamp, ok := env["delegated_notified_at"].(string)
+	return ok && strings.TrimSpace(stamp) != ""
+}
+
+// MarkDelegatedNoticeDelivered records a durable marker in decisions.result so
+// retries on an already-terminal decision never re-emit duplicate delegated
+// Task notifications.
+func (s *Service) MarkDelegatedNoticeDelivered(ctx context.Context, decisionID string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(decisionID) == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.pool.Exec(ctx, `UPDATE decisions
+SET result = CASE
+		WHEN jsonb_typeof(result) = 'object' THEN result
+		ELSE '{}'::jsonb
+	END || jsonb_build_object('delegated_notified_at', to_jsonb($2::text))
+WHERE id = $1
+  AND alter_ego_task_id IS NOT NULL`, decisionID, stamp)
+	return err
 }
 
 // decisionRecord is the stored decision the projection and notices read.
@@ -1424,8 +1458,12 @@ func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (Dec
 	if err != nil {
 		return DecisionNotice{}, err
 	}
+	notice.DecisionID = decisionID
 	notice.AlterEgoTaskID = decision.AlterEgoTaskID.String
 	if !decisionEnded(decision.Status) && (decision.Kind != DecisionKindRuntimePermission || decision.Status != "approved") {
+		return DecisionNotice{}, nil
+	}
+	if notice.AlterEgoTaskID != "" && hasDelegatedNotifiedMarker(decision.Result) {
 		return DecisionNotice{}, nil
 	}
 	if isNonBlockingSearchKeyTip(decision.Kind, decision.View) {

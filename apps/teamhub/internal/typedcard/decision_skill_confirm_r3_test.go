@@ -257,9 +257,9 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 			},
 		})
 		cleanupCalls := 0
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) (DecisionCleanupOutcome, error) {
 			cleanupCalls++
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 		reconcilerCalls := 0
 		svc.RegisterDecisionFailureReconciler(DecisionKindAgentChange, func(_ context.Context, tx pgx.Tx, claim ClaimedDecision) (DecisionResult, bool, error) {
@@ -321,9 +321,9 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 			},
 		})
 		cleanupCalls := 0
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) (DecisionCleanupOutcome, error) {
 			cleanupCalls++
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 		svc.RegisterDecisionFailureReconciler(DecisionKindAgentChange, func(context.Context, pgx.Tx, ClaimedDecision) (DecisionResult, bool, error) {
 			return DecisionResult{}, false, reconcileErr
@@ -367,9 +367,9 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 			},
 		})
 		cleanupCalls := 0
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) (DecisionCleanupOutcome, error) {
 			cleanupCalls++
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 		if _, err := svc.RunDecision(t.Context(), state.id); err != nil {
 			t.Fatalf("RunDecision(empty answer): %v", err)
@@ -403,10 +403,10 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 		lockErr := errors.New("lock timeout 55P03")
 		failCleanup := true
 		cleanupCalls := 0
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, raw json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, raw json.RawMessage) (DecisionCleanupOutcome, error) {
 			cleanupCalls++
 			if failCleanup {
-				return lockErr
+				return DecisionCleanupOutcomeSkipped, lockErr
 			}
 			var req AgentChangeRequest
 			if json.Unmarshal(raw, &req) == nil && req.SkillPublish != nil {
@@ -414,21 +414,21 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 					_ = artifacts.Delete(ctx, f.ObjectKey)
 				}
 			}
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 
 		// First RunDecision commits failed, hands off notice, and returns retryable cleanup error.
-		if _, err := svc.RunDecision(t.Context(), state.id); !errors.Is(err, lockErr) {
-			t.Fatalf("first RunDecision err = %v, want %v", err, lockErr)
+		if _, err := svc.RunDecision(t.Context(), state.id); !errors.Is(err, lockErr) || !errors.Is(err, ErrDecisionCleanupDeferred) {
+			t.Fatalf("first RunDecision err = %v, want ErrDecisionCleanupDeferred wrapping %v", err, lockErr)
 		}
 		if snap := db.snapshot(); snap.status != "failed" {
 			t.Fatalf("status = %q, want failed", snap.status)
 		}
 		// Release lock and retry via SweepPendingSkillPublishCleanups -> cleans 2/2 -> 0/2!
 		failCleanup = false
-		cleaned, err := svc.SweepPendingSkillPublishCleanups(t.Context())
-		if err != nil || cleaned != 1 {
-			t.Fatalf("SweepPendingSkillPublishCleanups = (%d, %v), want (1, nil)", cleaned, err)
+		stats, err := svc.SweepPendingSkillPublishCleanups(t.Context())
+		if err != nil || stats.Cleaned != 1 || stats.Reconciled != 0 || stats.Skipped != 0 || stats.Deferred != 0 {
+			t.Fatalf("SweepPendingSkillPublishCleanups = (%+v, %v), want ({Cleaned:1}, nil)", stats, err)
 		}
 		for _, key := range []string{key1, key2} {
 			if _, openErr := artifacts.Open(t.Context(), key); openErr == nil {
@@ -442,9 +442,9 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 		db2 := newLockOrderFakeDB(t, state2)
 		svc2 := &Service{txBeginner: db2.begin}
 		succeededCleanupCalls := 0
-		svc2.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+		svc2.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) (DecisionCleanupOutcome, error) {
 			succeededCleanupCalls++
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 		if _, err := svc2.RunDecision(t.Context(), state2.id); err != nil {
 			t.Fatalf("RunDecision(succeeded): %v", err)
@@ -492,9 +492,9 @@ func TestDecisionIDValidationAndFailureReconcilerInFinishDecision(t *testing.T) 
 					reconcilerCalls++
 					return DecisionResult{}, false, nil
 				})
-				svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+				svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) (DecisionCleanupOutcome, error) {
 					cleanupCalls++
-					return nil
+					return DecisionCleanupOutcomeCleaned, nil
 				})
 				svc.RegisterDecisionExecutor(DecisionKindAgentChange, DecisionExecutor{
 					Rerun: true,

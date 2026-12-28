@@ -64,19 +64,23 @@ func (s *Service) DeleteStagedSkillPackageFiles(ctx context.Context, tenantID, d
 	}
 	batchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.effectiveStagedCleanupTimeout())
 	defer cancel()
-	_ = s.deleteValidatedStagedSkillFiles(batchCtx, tenantID, decisionID, "", refs, true)
+	_, _ = s.deleteValidatedStagedSkillFiles(batchCtx, tenantID, decisionID, "", refs, true)
 }
 
-func (s *Service) deleteValidatedStagedSkillFiles(batchCtx context.Context, tenantID, decisionID, status string, refs []typedcard.StagedSkillFileRef, requireDecisionBound bool) error {
+func (s *Service) deleteValidatedStagedSkillFiles(batchCtx context.Context, tenantID, decisionID, status string, refs []typedcard.StagedSkillFileRef, requireDecisionBound bool) (typedcard.DecisionCleanupOutcome, error) {
 	validKeys := s.filterOwnedStagedObjectKeys(tenantID, decisionID, status, refs, requireDecisionBound)
 	if len(validKeys) == 0 {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	deleteKeys, refErr := s.resolveUnreferencedStagedKeys(batchCtx, decisionID, status, validKeys)
 	if len(deleteKeys) == 0 {
-		return refErr
+		return typedcard.DecisionCleanupOutcomeSkipped, refErr
 	}
-	return errors.Join(refErr, s.deleteStagedKeysInBatch(batchCtx, decisionID, status, deleteKeys))
+	deleteErr := errors.Join(refErr, s.deleteStagedKeysInBatch(batchCtx, decisionID, status, deleteKeys))
+	if deleteErr != nil {
+		return typedcard.DecisionCleanupOutcomeSkipped, deleteErr
+	}
+	return typedcard.DecisionCleanupOutcomeCleaned, nil
 }
 
 func hasDecisionBoundStagedSkillKey(keys []string) bool {
@@ -259,9 +263,9 @@ func (s *Service) isCleanupDecisionPayloadLockValid(decisionID, dbStatus string,
 // transaction before deleting and persisting completion progress. It returns a
 // non-nil error only when cleanup could not complete due to a retryable lock,
 // fencing-cap deferral, database, or object-store failure.
-func (s *Service) CleanupSkillPublishDecision(ctx context.Context, tenantID, decisionID, status string, rawRequest json.RawMessage) error {
+func (s *Service) CleanupSkillPublishDecision(ctx context.Context, tenantID, decisionID, status string, rawRequest json.RawMessage) (typedcard.DecisionCleanupOutcome, error) {
 	if s == nil || s.artifacts == nil || (len(rawRequest) == 0 && s.pool == nil) {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	batchCtx, cancel := batchCleanupContext(ctx, s.effectiveStagedCleanupTimeout())
 	defer cancel()
@@ -272,7 +276,7 @@ func (s *Service) CleanupSkillPublishDecision(ctx context.Context, tenantID, dec
 
 	pub, ok := decodeSkillPublishRequest(rawRequest)
 	if !ok || len(pub.StagedFiles) == 0 {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	return s.deleteValidatedStagedSkillFiles(batchCtx, tenantID, decisionID, status, pub.StagedFiles, false)
 }

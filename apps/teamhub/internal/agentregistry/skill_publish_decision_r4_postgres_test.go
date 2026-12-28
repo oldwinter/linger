@@ -196,8 +196,9 @@ func TestSkillPublishDecisionPostgresR4BaseWriterFence(t *testing.T) {
 		// Wait until BASE already passed idempotency.Replay (holding exclusive policy lock!).
 		<-basePassedReplay
 
-		// Start R4 fail RunDecision: finishDecision("failed") commits the fence row BEFORE BASE reaches idempotency.Save!
-		// Release BASE once decisions.status transitions to failed so cleanup can acquire shared policy lock cleanly.
+		// Start R7 fail RunDecision: finishDecision now acquires AcquireUnifiedSkillPolicySharedLock
+		// BEFORE checking command_replays, so it waits for BASE (holding the exclusive policy lock)
+		// to commit and then reconciles directly to succeeded with 2/2 blobs intact!
 		var r4Err error
 		wg.Add(1)
 		go func() {
@@ -208,10 +209,11 @@ func TestSkillPublishDecisionPostgresR4BaseWriterFence(t *testing.T) {
 			}()
 		}()
 
+		// Wait until finishDecision is waiting on BASE's exclusive policy advisory lock.
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			var st string
-			if pool.QueryRow(ctx, `SELECT status FROM decisions WHERE id=$1`, decisionID).Scan(&st) == nil && st == "failed" {
+			var waiting int
+			if pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`).Scan(&waiting) == nil && waiting > 0 {
 				break
 			}
 			time.Sleep(15 * time.Millisecond)
@@ -219,23 +221,25 @@ func TestSkillPublishDecisionPostgresR4BaseWriterFence(t *testing.T) {
 		close(releaseBase)
 		wg.Wait()
 
-		// BASE MUST hit command_replays_pkey 23505 unique violation and roll back its manifest!
-		var pgErr *pgconn.PgError
-		if !errors.As(baseErr, &pgErr) || pgErr.Code != "23505" {
-			t.Fatalf("BASE mid-tx err = %v, want PG unique violation 23505 on command_replays_pkey", baseErr)
+		if baseErr != nil {
+			t.Fatalf("BASE mid-tx commit err = %v, want nil", baseErr)
 		}
 		if r4Err != nil {
-			t.Fatalf("R4 fail RunDecision err = %v, want nil", r4Err)
+			t.Fatalf("R7 fail RunDecision err = %v, want nil", r4Err)
 		}
+		var status string
 		var manifestCount int
+		if err := pool.QueryRow(ctx, `SELECT status FROM decisions WHERE id=$1`, decisionID).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM skill_manifests sm JOIN skills s ON s.skill_id=sm.skill_id WHERE s.tenant_id=$1`, f.tenantID).Scan(&manifestCount); err != nil {
 			t.Fatal(err)
 		}
-		if manifestCount != 0 {
-			t.Fatalf("rolled-back BASE left %d manifests, want 0", manifestCount)
+		if status != "succeeded" || manifestCount != 1 {
+			t.Fatalf("got status=%q manifests=%d, want (succeeded, 1)", status, manifestCount)
 		}
-		if remaining := countReadableStagedObjects(t, artifacts, refs[0].ObjectKey, refs[1].ObjectKey); remaining != 0 {
-			t.Fatalf("staged blobs = %d / 2, want 0 / 2", remaining)
+		if remaining := countReadableStagedObjects(t, artifacts, refs[0].ObjectKey, refs[1].ObjectKey); remaining != 2 {
+			t.Fatalf("live published blobs = %d / 2, want 2 / 2 INTACT", remaining)
 		}
 	})
 
@@ -412,8 +416,8 @@ func TestSkillPublishDecisionPostgresR4EmptyAnswerFailClosed(t *testing.T) {
 			t.Fatalf("untagged BASE blobs deleted despite {} answer: %d / 2 remain, want 2 / 2 INTACT", remaining)
 		}
 		// Direct CleanupSkillPublishDecision on failed decision with {} answer must also skip!
-		if err := f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decisionID, "failed", nil); err != nil {
-			t.Fatalf("CleanupSkillPublishDecision err = %v, want nil (fail-closed skip)", err)
+		if outcome, err := f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decisionID, "failed", nil); err != nil || outcome != typedcard.DecisionCleanupOutcomeSkipped {
+			t.Fatalf("CleanupSkillPublishDecision = (%q, %v), want (skipped, nil)", outcome, err)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refs[0].ObjectKey, refs[1].ObjectKey); remaining != 2 {
 			t.Fatalf("direct cleanup deleted untagged BASE blobs despite {} answer: %d / 2 remain", remaining)
@@ -426,8 +430,8 @@ func TestSkillPublishDecisionPostgresR4EmptyAnswerFailClosed(t *testing.T) {
 			decDenied, f.sponsorActorID); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decDenied, "denied", nil); err != nil {
-			t.Fatalf("CleanupSkillPublishDecision(denied): %v", err)
+		if outcome, err := f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decDenied, "denied", nil); err != nil || outcome != typedcard.DecisionCleanupOutcomeCleaned {
+			t.Fatalf("CleanupSkillPublishDecision(denied) = (%q, %v), want (cleaned, nil)", outcome, err)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refsDenied[0].ObjectKey, refsDenied[1].ObjectKey); remaining != 0 {
 			t.Fatalf("denied Sks1 decision leaked %d / 2 blobs", remaining)
@@ -447,6 +451,10 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 		f := newPGSkillPublishFixture(t, pool, artifacts, "r4_lock_run")
 		f.agents.stagedCleanupTimeout = 200 * time.Millisecond
 		decisionID, refs, _ := f.createApprovedSkillDecision(t, "op_lock_run")
+		decFailed, refsFailed, _ := f.createApprovedSkillDecision(t, "op_lock_run_failed")
+		if _, err := pool.Exec(ctx, `UPDATE decisions SET status='failed', finished_at=clock_timestamp(), result='{"outcome":"policy conflict"}'::jsonb WHERE id=$1`, decFailed); err != nil {
+			t.Fatal(err)
+		}
 
 		// Force terminal failure (Sponsor account removed) so finishDecision commits failed and runs cleanup.
 		if _, err := pool.Exec(ctx, `UPDATE actors SET account_id=NULL WHERE id=$1`, f.sponsorActorID); err != nil {
@@ -458,31 +466,37 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer func() { _ = lockTx.Rollback(ctx) }()
 		if err := store.New(lockTx).AcquireUnifiedSkillPolicyExclusiveLock(ctx); err != nil {
-			_ = lockTx.Rollback(ctx)
 			t.Fatal(err)
 		}
 
+		// Part 1: finish-stage lock timeout keeps decision executing with 2/2 blobs intact.
 		_, firstErr := f.cards.RunDecision(ctx, decisionID)
 		if !errors.Is(firstErr, context.DeadlineExceeded) {
-			_ = lockTx.Rollback(ctx)
 			t.Fatalf("first RunDecision during lock contention err = %v, want context.DeadlineExceeded", firstErr)
 		}
 		var status string
 		if err := pool.QueryRow(ctx, `SELECT status FROM decisions WHERE id=$1`, decisionID).Scan(&status); err != nil {
-			_ = lockTx.Rollback(ctx)
 			t.Fatal(err)
 		}
-		if status != "failed" {
-			_ = lockTx.Rollback(ctx)
-			t.Fatalf("status = %q, want failed", status)
+		if status != "executing" {
+			t.Fatalf("status = %q, want executing while finishDecision lock timed out", status)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refs[0].ObjectKey, refs[1].ObjectKey); remaining != 2 {
-			_ = lockTx.Rollback(ctx)
 			t.Fatalf("expected 2 / 2 blobs still present while lock held, got %d / 2", remaining)
 		}
 
-		// Release lock, then re-run RunDecision -> MUST reclaim 2/2 -> 0/2!
+		// Part 2: cleanup-stage lock timeout on an already-failed row returns ErrDecisionCleanupDeferred.
+		_, cleanupTimeoutErr := f.cards.RunDecision(ctx, decFailed)
+		if !errors.Is(cleanupTimeoutErr, context.DeadlineExceeded) || !errors.Is(cleanupTimeoutErr, typedcard.ErrDecisionCleanupDeferred) {
+			t.Fatalf("already-failed RunDecision during lock contention err = %v, want ErrDecisionCleanupDeferred + DeadlineExceeded", cleanupTimeoutErr)
+		}
+		if remaining := countReadableStagedObjects(t, artifacts, refsFailed[0].ObjectKey, refsFailed[1].ObjectKey); remaining != 2 {
+			t.Fatalf("expected 2 / 2 blobs on already-failed row while lock held, got %d / 2", remaining)
+		}
+
+		// Release lock, then re-run RunDecision on BOTH -> MUST reclaim 2/2 -> 0/2!
 		if err := lockTx.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -491,6 +505,12 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refs[0].ObjectKey, refs[1].ObjectKey); remaining != 0 {
 			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain after retry RunDecision", remaining)
+		}
+		if _, err := f.cards.RunDecision(ctx, decFailed); err != nil {
+			t.Fatalf("retry already-failed RunDecision after lock release: %v", err)
+		}
+		if remaining := countReadableStagedObjects(t, artifacts, refsFailed[0].ObjectKey, refsFailed[1].ObjectKey); remaining != 0 {
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain on already-failed row after retry RunDecision", remaining)
 		}
 	})
 
@@ -512,9 +532,11 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 		t.Cleanup(lockTimeoutPool.Close)
 
 		f := newPGSkillPublishFixture(t, pool, artifacts, "r4_lock_55p03")
-		// Wire agents service on the lock_timeout pool so AcquireUnifiedSkillPolicySharedLock hits real 55P03.
+		// Wire both services on the lock_timeout pool (matching production's shared pool)
+		// so AcquireUnifiedSkillPolicySharedLock hits real PG17 SQLSTATE 55P03 in BOTH
+		// finishDecision AND post-commit cleanup!
 		agents55P03 := New(lockTimeoutPool, artifacts, nil, nil, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-		cards55P03 := typedcard.New(pool)
+		cards55P03 := typedcard.New(lockTimeoutPool)
 		cards55P03.RegisterDecisionExecutor(typedcard.DecisionKindAgentChange, typedcard.DecisionExecutor{
 			Rerun: true,
 			Run:   agents55P03.RunAgentChangeDecision,
@@ -528,8 +550,12 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 			t.Fatalf("control succeeded RunDecision: %v", err)
 		}
 
-		// Failing decision under 55P03 lock contention.
+		// Failing decisions under 55P03 lock contention: one at finish-stage, one already-failed at cleanup-stage.
 		decFail, refsFail, _ := f.createApprovedSkillDecision(t, "op_lock_55p03")
+		decFailCleanup, refsFailCleanup, _ := f.createApprovedSkillDecision(t, "op_lock_55p03_cleanup")
+		if _, err := pool.Exec(ctx, `UPDATE decisions SET status='failed', finished_at=clock_timestamp(), result='{"outcome":"policy conflict"}'::jsonb WHERE id=$1`, decFailCleanup); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := pool.Exec(ctx, `UPDATE actors SET account_id=NULL WHERE id=$1`, f.sponsorActorID); err != nil {
 			t.Fatal(err)
 		}
@@ -538,8 +564,8 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer func() { _ = lockTx.Rollback(ctx) }()
 		if err := store.New(lockTx).AcquireUnifiedSkillPolicyExclusiveLock(ctx); err != nil {
-			_ = lockTx.Rollback(ctx)
 			t.Fatal(err)
 		}
 
@@ -547,11 +573,22 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 		var pgErr *pgconn.PgError
 		if !errors.As(err55P03, &pgErr) || pgErr.Code != "55P03" {
 			_ = lockTx.Rollback(ctx)
-			t.Fatalf("RunDecision err = %v, want PG SQLSTATE 55P03", err55P03)
+			t.Fatalf("finish-stage RunDecision err = %v, want PG SQLSTATE 55P03", err55P03)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refsFail[0].ObjectKey, refsFail[1].ObjectKey); remaining != 2 {
 			_ = lockTx.Rollback(ctx)
-			t.Fatalf("expected 2 / 2 blobs while lock held, got %d / 2", remaining)
+			t.Fatalf("expected 2 / 2 blobs on finish-stage decision while lock held, got %d / 2", remaining)
+		}
+
+		_, cleanup55P03 := cards55P03.RunDecision(ctx, decFailCleanup)
+		var cleanupPgErr *pgconn.PgError
+		if !errors.Is(cleanup55P03, typedcard.ErrDecisionCleanupDeferred) || !errors.As(cleanup55P03, &cleanupPgErr) || cleanupPgErr.Code != "55P03" {
+			_ = lockTx.Rollback(ctx)
+			t.Fatalf("cleanup-stage RunDecision err = %v, want ErrDecisionCleanupDeferred + PG SQLSTATE 55P03", cleanup55P03)
+		}
+		if remaining := countReadableStagedObjects(t, artifacts, refsFailCleanup[0].ObjectKey, refsFailCleanup[1].ObjectKey); remaining != 2 {
+			_ = lockTx.Rollback(ctx)
+			t.Fatalf("expected 2 / 2 blobs on cleanup-stage decision while lock held, got %d / 2", remaining)
 		}
 
 		// Release lock and run DB-backed SweepPendingSkillPublishCleanups on a brand-new typedcard.Service
@@ -562,12 +599,19 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 		freshCards := typedcard.New(pool)
 		freshCards.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
 
-		cleaned, sweepErr := freshCards.SweepPendingSkillPublishCleanups(ctx)
-		if sweepErr != nil || cleaned < 1 {
-			t.Fatalf("SweepPendingSkillPublishCleanups = (%d, %v), want (>=1, nil)", cleaned, sweepErr)
+		stats, sweepErr := freshCards.SweepPendingSkillPublishCleanups(ctx)
+		if sweepErr != nil || stats.Cleaned < 1 {
+			t.Fatalf("SweepPendingSkillPublishCleanups = (%+v, %v), want (Cleaned>=1, nil)", stats, sweepErr)
+		}
+		if remaining := countReadableStagedObjects(t, artifacts, refsFailCleanup[0].ObjectKey, refsFailCleanup[1].ObjectKey); remaining != 0 {
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain after DB-backed sweeper", remaining)
+		}
+		// Retry decFail after lock release -> commits failed and cleans 2/2 -> 0/2.
+		if _, err := f.cards.RunDecision(ctx, decFail); err != nil {
+			t.Fatalf("retry RunDecision(decFail) after lock release: %v", err)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refsFail[0].ObjectKey, refsFail[1].ObjectKey); remaining != 0 {
-			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain after DB-backed sweeper", remaining)
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain on decFail after retry", remaining)
 		}
 		// Succeeded control blobs MUST remain 2/2 INTACT after both RunDecision and SweepPendingSkillPublishCleanups!
 		if _, err := f.cards.RunDecision(ctx, decSucceeded); err != nil {

@@ -292,7 +292,57 @@ func (s *Service) collectUnreferencedStagedKeysLockedInTx(batchCtx context.Conte
 	return unreferenced, nil
 }
 
-func (s *Service) cleanupCommittedSkillPublishDecision(batchCtx context.Context, callerTenantID, decisionID, status string) error {
+func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage) ([]byte, error) {
+	stored := map[string]any{"outcome": res.Outcome}
+	if res.Data != nil {
+		stored["data"] = res.Data
+	}
+	if len(prevResult) > 0 {
+		var prev map[string]any
+		if json.Unmarshal(prevResult, &prev) == nil && prev != nil {
+			if notifiedAt, ok := prev["delegated_notified_at"].(string); ok && strings.TrimSpace(notifiedAt) != "" {
+				stored["delegated_notified_at"] = notifiedAt
+			}
+		}
+	}
+	return json.Marshal(stored)
+}
+
+func (s *Service) reconcileFailedDecisionToSucceededInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	claim typedcard.ClaimedDecision,
+	pub typedcard.AgentSkillPublishRequest,
+	prevResult json.RawMessage,
+	insertedScopes []string,
+) (bool, error) {
+	if len(pub.PackageSHA256) != 64 {
+		return false, nil
+	}
+	replayed, found, err := s.lookupCommittedSkillPublishReplayWithDB(ctx, tx, claim, pub)
+	if err != nil || !found {
+		return false, err
+	}
+	encoded, err := encodeReconciledDecisionResult(replayed, prevResult)
+	if err != nil {
+		return false, err
+	}
+	if delErr := deleteInsertedSkillPublishFencesInTx(ctx, tx, claim.TenantID, claim.RequestedByActorID, claim.ID, insertedScopes); delErr != nil {
+		return false, delErr
+	}
+	tag, err := tx.Exec(ctx, `UPDATE decisions
+SET status = 'succeeded',
+    result = $2::jsonb,
+    finished_at = coalesce(finished_at, clock_timestamp())
+WHERE id = $1
+  AND status = 'failed'`, claim.ID, encoded)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+func (s *Service) cleanupCommittedSkillPublishDecision(batchCtx context.Context, callerTenantID, decisionID, status string) (typedcard.DecisionCleanupOutcome, error) {
 	// Lock order strictly matches uploadAgentSkillPackageTx and finishDecision:
 	// decisions FOR UPDATE -> AcquireUnifiedSkillPolicySharedLock -> command_replays.
 	tx, err := s.pool.Begin(batchCtx)
@@ -300,94 +350,121 @@ func (s *Service) cleanupCommittedSkillPublishDecision(batchCtx context.Context,
 		if s.logger != nil {
 			s.logger.Error("begin committed Skill cleanup tx", "decision_id", decisionID, "status", status, "error", err)
 		}
-		return err
+		return typedcard.DecisionCleanupOutcomeSkipped, err
 	}
 	defer tx.Rollback(batchCtx)
 
 	var (
 		dbStatus      string
 		dbTenant      string
+		dbRoomID      string
 		dbRequestedBy string
+		dbDeciderID   string
 		dbView        json.RawMessage
 		dbRequest     json.RawMessage
 		dbAnswer      json.RawMessage
 		dbResult      json.RawMessage
 	)
-	scanErr := tx.QueryRow(batchCtx, `SELECT status, tenant_id, requested_by_actor_id, view, request, answer, result
+	scanErr := tx.QueryRow(batchCtx, `SELECT status, tenant_id, room_id, requested_by_actor_id, decider_actor_id, view, request, answer, result
 FROM decisions
 WHERE id = $1
 FOR UPDATE`, decisionID).Scan(
-		&dbStatus, &dbTenant, &dbRequestedBy, &dbView, &dbRequest, &dbAnswer, &dbResult,
+		&dbStatus, &dbTenant, &dbRoomID, &dbRequestedBy, &dbDeciderID, &dbView, &dbRequest, &dbAnswer, &dbResult,
 	)
 	if errors.Is(scanErr, pgx.ErrNoRows) {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	if scanErr != nil {
 		if s.logger != nil {
 			s.logger.Error("load decision row for staged Skill cleanup", "decision_id", decisionID, "status", status, "error", scanErr)
 		}
-		return scanErr
+		return typedcard.DecisionCleanupOutcomeSkipped, scanErr
 	}
 	if !isTerminalCleanupDecisionStatus(dbStatus) {
 		if s.logger != nil {
 			s.logger.Warn("skip staged Skill cleanup because decision is not in terminal non-succeeded status", "decision_id", decisionID, "db_status", dbStatus, "status", status)
 		}
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	if strings.TrimSpace(callerTenantID) != "" && callerTenantID != dbTenant {
 		if s.logger != nil {
 			s.logger.Warn("skip staged Skill cleanup due to decision tenant mismatch", "decision_id", decisionID, "status", dbStatus)
 		}
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	if hasStagedCleanupCompletedMarker(dbResult) {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	if !s.isCleanupDecisionPayloadLockValid(decisionID, dbStatus, dbView, dbRequest, dbAnswer) {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	pub, ok := decodeSkillPublishRequest(dbRequest)
 	if !ok || len(pub.StagedFiles) == 0 {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	dedupKeys := deduplicateStagedObjectKeys(pub.StagedFiles)
 	validKeys := s.filterOwnedStagedObjectKeys(dbTenant, decisionID, dbStatus, pub.StagedFiles, false)
 	if len(validKeys) == 0 {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 
 	if err := store.New(tx).AcquireUnifiedSkillPolicySharedLock(batchCtx); err != nil {
 		if s.logger != nil {
 			s.logger.Error("lock skill policy for staged Skill cleanup reference check", "decision_id", decisionID, "status", dbStatus, "error", err)
 		}
-		return err
+		return typedcard.DecisionCleanupOutcomeSkipped, err
+	}
+
+	claim := typedcard.ClaimedDecision{
+		ID:                 decisionID,
+		Kind:               typedcard.DecisionKindAgentChange,
+		TenantID:           dbTenant,
+		RoomID:             dbRoomID,
+		RequestedByActorID: dbRequestedBy,
+		DeciderActorID:     dbDeciderID,
+		Status:             dbStatus,
+		View:               dbView,
+		Request:            dbRequest,
+		Answer:             dbAnswer,
 	}
 
 	// Prove exhaustive account fencing inside the locked transaction BEFORE any
 	// staged blob may be deleted on any failed (or approved-answer) decision.
 	needsFence := dbStatus == "failed" || hasApproveDecisionAnswer(dbAnswer)
 	if needsFence {
-		_, completedReplay, fenceErr := s.ensureSkillPublishFailedFencesInTx(batchCtx, tx, dbTenant, dbRequestedBy, decisionID)
+		insertedScopes, completedReplay, fenceErr := s.ensureSkillPublishFailedFencesInTx(batchCtx, tx, dbTenant, dbRequestedBy, decisionID)
 		if fenceErr != nil {
 			if s.logger != nil {
 				s.logger.Warn("defer staged Skill cleanup because exhaustive account fencing could not be proven", "decision_id", decisionID, "status", dbStatus, "error", fenceErr)
 			}
-			return fenceErr
+			return typedcard.DecisionCleanupOutcomeSkipped, fenceErr
 		}
 		if completedReplay {
+			if dbStatus == "failed" {
+				promoted, promoteErr := s.reconcileFailedDecisionToSucceededInTx(batchCtx, tx, claim, pub, dbResult, insertedScopes)
+				if promoteErr != nil {
+					return typedcard.DecisionCleanupOutcomeSkipped, promoteErr
+				}
+				if promoted {
+					if commitErr := tx.Commit(batchCtx); commitErr != nil {
+						return typedcard.DecisionCleanupOutcomeSkipped, commitErr
+					}
+					return typedcard.DecisionCleanupOutcomeReconciled, nil
+				}
+			}
 			if s.logger != nil {
 				s.logger.Warn("skip staged Skill cleanup because a completed Skill publication replay exists", "decision_id", decisionID, "status", dbStatus)
 			}
-			return nil
+			return typedcard.DecisionCleanupOutcomeSkipped, nil
 		}
 	}
 
 	deleteKeys, refErr := s.collectUnreferencedStagedKeysLockedInTx(batchCtx, tx, decisionID, dbStatus, validKeys)
 	if refErr != nil {
-		return refErr
+		return typedcard.DecisionCleanupOutcomeSkipped, refErr
 	}
 	if len(deleteKeys) == 0 {
-		return nil
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 
 	// Commit the fence rows (and release DB locks) BEFORE unlinking any files in
@@ -396,11 +473,11 @@ FOR UPDATE`, decisionID).Scan(
 		if s.logger != nil {
 			s.logger.Error("commit staged Skill cleanup fence tx", "decision_id", decisionID, "status", dbStatus, "error", err)
 		}
-		return err
+		return typedcard.DecisionCleanupOutcomeSkipped, err
 	}
 
 	if deleteErr := s.deleteStagedKeysInBatch(batchCtx, decisionID, dbStatus, deleteKeys); deleteErr != nil {
-		return deleteErr
+		return typedcard.DecisionCleanupOutcomeSkipped, deleteErr
 	}
 
 	// Mark cleanup persistently completed ONLY when every staged file in the
@@ -410,28 +487,31 @@ FOR UPDATE`, decisionID).Scan(
 			if s.logger != nil {
 				s.logger.Error("record staged Skill cleanup completion marker", "decision_id", decisionID, "status", dbStatus, "error", err)
 			}
-			return err
+			return typedcard.DecisionCleanupOutcomeSkipped, err
 		}
 	}
-	return nil
+	return typedcard.DecisionCleanupOutcomeCleaned, nil
 }
 
 func (s *Service) markStagedCleanupCompleted(ctx context.Context, decisionID string) error {
 	completedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	_, err := s.pool.Exec(ctx, `UPDATE decisions
-SET result = coalesce(result, '{}'::jsonb) || jsonb_build_object('staged_cleanup_completed_at', to_jsonb($2::text))
+SET result = CASE
+		WHEN jsonb_typeof(result) = 'object' THEN result
+		ELSE '{}'::jsonb
+	END || jsonb_build_object('staged_cleanup_completed_at', to_jsonb($2::text))
 WHERE id = $1
   AND status IN ('failed', 'denied', 'expired')`, decisionID, completedAt)
 	return err
 }
 
-// ReconcileCommittedSkillPublishInTx inspects command_replays inside
-// finishDecision's locked transaction (while holding decisions FOR UPDATE) so a
-// racing failed completion promotes to succeeded whenever an approved Skill
-// publication already committed for this decision. When no publication
-// committed and every eligible account fits within the bounded fencing cap, it
-// inserts reserved command_replays fence rows atomically in the same
-// transaction so paused unmodified BASE writers hit an idempotency conflict.
+// ReconcileCommittedSkillPublishInTx acquires the shared unified Skill policy
+// lock inside finishDecision's locked transaction (strict lock order:
+// decisions FOR UPDATE -> AcquireUnifiedSkillPolicySharedLock ->
+// command_replays) so any in-flight unmodified BASE publish finishes before
+// command_replays is inspected. When a committed publication exists, it
+// promotes the decision directly to succeeded; otherwise it inserts reserved
+// command_replays fence rows across all eligible accounts within the cap.
 func (s *Service) ReconcileCommittedSkillPublishInTx(ctx context.Context, tx pgx.Tx, claim typedcard.ClaimedDecision) (typedcard.DecisionResult, bool, error) {
 	if s == nil || tx == nil || len(claim.Request) == 0 {
 		return typedcard.DecisionResult{}, false, nil
@@ -439,6 +519,11 @@ func (s *Service) ReconcileCommittedSkillPublishInTx(ctx context.Context, tx pgx
 	pub, ok := decodeSkillPublishRequest(claim.Request)
 	if !ok {
 		return typedcard.DecisionResult{}, false, nil
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, s.effectiveStagedCleanupTimeout())
+	defer cancel()
+	if err := store.New(tx).AcquireUnifiedSkillPolicySharedLock(lockCtx); err != nil {
+		return typedcard.DecisionResult{}, false, err
 	}
 	if len(pub.PackageSHA256) == 64 {
 		if replayed, found, err := s.lookupCommittedSkillPublishReplayWithDB(ctx, tx, claim, pub); err != nil || found {

@@ -201,7 +201,7 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 
 		var cleanedTenant, cleanedID, cleanedStatus string
 		var cleanedKeys []string
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(_ context.Context, tenantID, decisionID, status string, raw json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(_ context.Context, tenantID, decisionID, status string, raw json.RawMessage) (DecisionCleanupOutcome, error) {
 			cleanedTenant = tenantID
 			cleanedID = decisionID
 			cleanedStatus = status
@@ -211,7 +211,7 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 					cleanedKeys = append(cleanedKeys, f.ObjectKey)
 				}
 			}
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 
 		if _, err := svc.DecideDecision(t.Context(), "acc_decider", "dec_1", DecisionAnswerCommand{
@@ -232,7 +232,7 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 
 		var cleanedTenant, cleanedID, cleanedStatus string
 		var cleanedKeys []string
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(_ context.Context, tenantID, decisionID, status string, raw json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(_ context.Context, tenantID, decisionID, status string, raw json.RawMessage) (DecisionCleanupOutcome, error) {
 			cleanedTenant = tenantID
 			cleanedID = decisionID
 			cleanedStatus = status
@@ -242,7 +242,7 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 					cleanedKeys = append(cleanedKeys, f.ObjectKey)
 				}
 			}
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 
 		expired, wait, err := svc.ExpireDecision(t.Context(), "dec_1")
@@ -259,9 +259,9 @@ func TestSkillConfirmationCleanupRunsOnBothDenialAndExpiry(t *testing.T) {
 		svc := &Service{txBeginner: db.begin, jobInserter: noopInsertJob}
 
 		called := false
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(context.Context, string, string, string, json.RawMessage) (DecisionCleanupOutcome, error) {
 			called = true
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 
 		if _, err := svc.DecideDecision(t.Context(), "acc_decider", "dec_1", DecisionAnswerCommand{
@@ -371,7 +371,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 	}
 
 	registerLocalStoreCleanup := func(svc *Service, artifacts *artifactstore.LocalStore, calls *int, gotStatus *string, gotCtxErr *error, gotDeadline *bool) {
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, tenantID, decisionID, status string, raw json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, tenantID, decisionID, status string, raw json.RawMessage) (DecisionCleanupOutcome, error) {
 			*calls++
 			*gotStatus = status
 			*gotCtxErr = ctx.Err()
@@ -384,7 +384,7 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 					}
 				}
 			}
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 	}
 
@@ -629,13 +629,13 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 
 		var gotErr error
 		var hasDeadline bool
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, _ json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, _ json.RawMessage) (DecisionCleanupOutcome, error) {
 			gotErr = ctx.Err()
 			_, hasDeadline = ctx.Deadline()
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 
-		_ = svc.runDecisionCleanup(canceledCtx, DecisionKindAgentChange, "tenant_1", "dec_canceled", "failed", []byte(`{}`))
+		_, _ = svc.runDecisionCleanup(canceledCtx, DecisionKindAgentChange, "tenant_1", "dec_canceled", "failed", []byte(`{}`))
 		if gotErr != nil || !hasDeadline {
 			t.Fatalf("cleanup ctx = (err=%v, hasDeadline=%v), want (nil, true)", gotErr, hasDeadline)
 		}
@@ -649,12 +649,12 @@ func TestSkillConfirmationCleanupOnFinishDecision(t *testing.T) {
 
 		var gotDeadline time.Time
 		var hasDeadline bool
-		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, _ json.RawMessage) error {
+		svc.RegisterDecisionCleanup(DecisionKindAgentChange, func(ctx context.Context, _, _, _ string, _ json.RawMessage) (DecisionCleanupOutcome, error) {
 			gotDeadline, hasDeadline = ctx.Deadline()
-			return nil
+			return DecisionCleanupOutcomeCleaned, nil
 		})
 
-		_ = svc.runDecisionCleanup(shortHTTP, DecisionKindAgentChange, "tenant_1", "dec_http_short", "failed", []byte(`{}`))
+		_, _ = svc.runDecisionCleanup(shortHTTP, DecisionKindAgentChange, "tenant_1", "dec_http_short", "failed", []byte(`{}`))
 		if !hasDeadline || !gotDeadline.After(httpDeadline) {
 			t.Fatalf("cleanup deadline = (%v, %v), want detached past short HTTP deadline %v", gotDeadline, hasDeadline, httpDeadline)
 		}

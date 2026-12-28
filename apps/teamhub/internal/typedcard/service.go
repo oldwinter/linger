@@ -24,6 +24,11 @@ var (
 	ErrRunStopped           = errors.New("source run was stopped")
 	ErrIdempotencyConflict  = errors.New("typed card idempotency key reused")
 	ErrRuntimeModelRequired = errors.New("typed card runtime model required")
+	// ErrDecisionCleanupDeferred wraps a post-commit staged-resource cleanup
+	// failure after the decision itself has already durably committed and
+	// handed off. Periodic sweeps and explicit RunDecision retries reclaim the
+	// remaining objects without re-running the executor or re-notifying Tasks.
+	ErrDecisionCleanupDeferred = errors.New("decision post-commit resource cleanup deferred")
 	// ErrAssigneeNotMember is the ErrInvalid a caller can name: the card's
 	// assignee is not a human member of its Room.
 	ErrAssigneeNotMember = fmt.Errorf("%w: assignee is not a human Room member", ErrInvalid)
@@ -100,13 +105,29 @@ type DecisionSettledEvent struct {
 // DecisionSettledHook reacts post-commit after a Human decides a Typed Card.
 type DecisionSettledHook func(ctx context.Context, event DecisionSettledEvent) error
 
+// DecisionCleanupOutcome classifies what a post-commit cleanup hook did for one
+// terminal non-succeeded decision.
+type DecisionCleanupOutcome string
+
+const (
+	// DecisionCleanupOutcomeSkipped reports that nothing was deleted or promoted
+	// (for example already cleaned, still live-referenced, or fail-closed skip).
+	DecisionCleanupOutcomeSkipped DecisionCleanupOutcome = "skipped"
+	// DecisionCleanupOutcomeCleaned reports that unreferenced staged objects were
+	// deleted for a terminal non-succeeded decision.
+	DecisionCleanupOutcomeCleaned DecisionCleanupOutcome = "cleaned"
+	// DecisionCleanupOutcomeReconciled reports that a terminal failed decision was
+	// promoted to succeeded after finding a committed publication replay.
+	DecisionCleanupOutcomeReconciled DecisionCleanupOutcome = "reconciled"
+)
+
 // DecisionCleanupHook releases staged resources after a decision terminates
 // without taking effect (explicit denial, expiry, or terminal failed execution).
 // tenantID is the authoritative tenant column from the committed decision row.
 // Returning a non-nil error marks the cleanup retryable (for example after lock
-// contention or storage timeouts); already-deleted objects and intentional
-// fail-closed skips return nil.
-type DecisionCleanupHook func(ctx context.Context, tenantID, decisionID, status string, request json.RawMessage) error
+// contention, fencing-cap deferral, or storage timeouts); already-deleted
+// objects and intentional fail-closed skips return nil.
+type DecisionCleanupHook func(ctx context.Context, tenantID, decisionID, status string, request json.RawMessage) (DecisionCleanupOutcome, error)
 
 type pendingDecisionCleanup struct {
 	kind       string
@@ -175,22 +196,22 @@ func (s *Service) effectiveDecisionCleanupTimeout() time.Duration {
 	return decisionCleanupTimeout
 }
 
-func (s *Service) runDecisionCleanup(ctx context.Context, kind, tenantID, decisionID, status string, request json.RawMessage) error {
+func (s *Service) runDecisionCleanup(ctx context.Context, kind, tenantID, decisionID, status string, request json.RawMessage) (DecisionCleanupOutcome, error) {
 	if s == nil || kind == "" {
-		return nil
+		return DecisionCleanupOutcomeSkipped, nil
 	}
 	s.mu.RLock()
 	hook := s.cleanups[kind]
 	s.mu.RUnlock()
 	if hook == nil {
-		return nil
+		return DecisionCleanupOutcomeSkipped, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.effectiveDecisionCleanupTimeout())
 	defer cancel()
-	err := hook(cleanupCtx, tenantID, decisionID, status, request)
+	outcome, err := hook(cleanupCtx, tenantID, decisionID, status, request)
 	if decisionID != "" {
 		s.mu.Lock()
 		if err != nil {
@@ -211,7 +232,13 @@ func (s *Service) runDecisionCleanup(ctx context.Context, kind, tenantID, decisi
 		}
 		s.mu.Unlock()
 	}
-	return err
+	if err != nil {
+		return DecisionCleanupOutcomeSkipped, fmt.Errorf("%w: %w", ErrDecisionCleanupDeferred, err)
+	}
+	if outcome == "" {
+		outcome = DecisionCleanupOutcomeSkipped
+	}
+	return outcome, nil
 }
 
 // OnDecisionSettled registers a post-commit hook invoked after a Human commits

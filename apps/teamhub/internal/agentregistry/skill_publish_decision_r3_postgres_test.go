@@ -133,8 +133,8 @@ func TestSkillPublishDecisionPostgresR3SameTenantBatchSwap(t *testing.T) {
 			t.Fatalf("decA status = %q, want failed", status)
 		}
 		// Direct CleanupSkillPublishDecision must ALSO reject due to approved answer mismatch + decB key binding.
-		if err := f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decA, "failed", sealedSwappedReq); err != nil {
-			t.Fatalf("CleanupSkillPublishDecision: %v", err)
+		if outcome, err := f.agents.CleanupSkillPublishDecision(ctx, f.tenantID, decA, "failed", sealedSwappedReq); err != nil || outcome != typedcard.DecisionCleanupOutcomeSkipped {
+			t.Fatalf("CleanupSkillPublishDecision = (%q, %v), want (skipped, nil)", outcome, err)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refsB[0].ObjectKey, refsB[1].ObjectKey); remaining != 2 {
 			t.Fatalf("Decision B blobs deleted by request-only reseal: %d / 2 remain, want 2 / 2 INTACT", remaining)

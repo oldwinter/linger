@@ -229,9 +229,9 @@ func TestSkillPublishDecisionPostgresR6AlreadyFailedRowFencing(t *testing.T) {
 			case "cleanup_sweep":
 				freshCards := typedcard.New(pool)
 				freshCards.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
-				cleaned, err := freshCards.SweepPendingSkillPublishCleanups(ctx)
-				if err != nil || cleaned < 1 {
-					t.Fatalf("SweepPendingSkillPublishCleanups = (%d, %v), want (>=1, nil)", cleaned, err)
+				stats, err := freshCards.SweepPendingSkillPublishCleanups(ctx)
+				if err != nil || stats.Cleaned < 1 {
+					t.Fatalf("SweepPendingSkillPublishCleanups = (%+v, %v), want (Cleaned>=1, nil)", stats, err)
 				}
 			}
 
@@ -281,12 +281,17 @@ func TestSkillPublishDecisionPostgresR6AlreadyFailedRowFencing(t *testing.T) {
 		}
 		freshCards := typedcard.New(pool)
 		freshCards.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
-		if _, err := freshCards.SweepPendingSkillPublishCleanups(ctx); err != nil {
-			t.Fatalf("SweepPendingSkillPublishCleanups: %v", err)
+		sweepStats, err := freshCards.SweepPendingSkillPublishCleanups(ctx)
+		if err != nil || sweepStats.Cleaned != 0 {
+			t.Fatalf("SweepPendingSkillPublishCleanups = (%+v, %v), want (Cleaned=0, nil)", sweepStats, err)
 		}
+		var status string
 		var resultJSON json.RawMessage
-		if err := pool.QueryRow(ctx, `SELECT result FROM decisions WHERE id=$1`, decisionID).Scan(&resultJSON); err != nil {
+		if err := pool.QueryRow(ctx, `SELECT status, result FROM decisions WHERE id=$1`, decisionID).Scan(&status, &resultJSON); err != nil {
 			t.Fatal(err)
+		}
+		if status != "succeeded" {
+			t.Fatalf("status = %q, want succeeded after completed-replay reconciliation", status)
 		}
 		if hasStagedCleanupCompletedMarker(resultJSON) {
 			t.Fatalf("completed-replay row must NOT be marked staged_cleanup_completed_at: %s", string(resultJSON))
@@ -385,9 +390,9 @@ func TestSkillPublishDecisionPostgresR6SweepPaginationCompletionAndMalformedJSON
 		// Sweep 1 on fresh service must drain ALL 201 decisions (including oldest/201st)!
 		sweep1 := typedcard.New(pool)
 		sweep1.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
-		cleaned1, err := sweep1.SweepPendingSkillPublishCleanups(ctx)
-		if err != nil || cleaned1 != totalDecisions {
-			t.Fatalf("sweep 1 = (%d, %v), want (%d, nil)", cleaned1, err, totalDecisions)
+		stats1, err := sweep1.SweepPendingSkillPublishCleanups(ctx)
+		if err != nil || stats1.Cleaned != totalDecisions || stats1.Reconciled != 0 || stats1.Skipped != 0 || stats1.Deferred != 0 {
+			t.Fatalf("sweep 1 = (%+v, %v), want ({Cleaned:%d}, nil)", stats1, err, totalDecisions)
 		}
 		if gotDeletes := len(hooked.calls()); gotDeletes != totalDecisions*2 {
 			t.Fatalf("sweep 1 delete calls = %d, want %d", gotDeletes, totalDecisions*2)
@@ -403,10 +408,10 @@ func TestSkillPublishDecisionPostgresR6SweepPaginationCompletionAndMalformedJSON
 			beforeCalls := len(hooked.calls())
 			fresh := typedcard.New(pool)
 			fresh.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
-			cleaned, sweepErr := fresh.SweepPendingSkillPublishCleanups(ctx)
+			stats, sweepErr := fresh.SweepPendingSkillPublishCleanups(ctx)
 			afterCalls := len(hooked.calls())
-			if sweepErr != nil || cleaned != 0 || afterCalls != beforeCalls {
-				t.Fatalf("sweep %d = (cleaned=%d, err=%v, newDeletes=%d), want (0, nil, 0)", round, cleaned, sweepErr, afterCalls-beforeCalls)
+			if sweepErr != nil || stats != (typedcard.SkillPublishCleanupSweepStats{}) || afterCalls != beforeCalls {
+				t.Fatalf("sweep %d = (stats=%+v, err=%v, newDeletes=%d), want (zero, nil, 0)", round, stats, sweepErr, afterCalls-beforeCalls)
 			}
 		}
 	})
@@ -442,9 +447,9 @@ func TestSkillPublishDecisionPostgresR6SweepPaginationCompletionAndMalformedJSON
 		// Sweep 1: rows 0..199 defer with transient error, YET row 200 (#201) MUST still be reached and cleaned!
 		sweep1 := typedcard.New(pool)
 		sweep1.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
-		cleaned1, err1 := sweep1.SweepPendingSkillPublishCleanups(ctx)
-		if !errors.Is(err1, transientDelErr) || cleaned1 != 1 {
-			t.Fatalf("sweep 1 = (cleaned=%d, err=%v), want (1, transientDelErr)", cleaned1, err1)
+		stats1, err1 := sweep1.SweepPendingSkillPublishCleanups(ctx)
+		if !errors.Is(err1, transientDelErr) || stats1.Cleaned != 1 || stats1.Deferred != 200 {
+			t.Fatalf("sweep 1 = (stats=%+v, err=%v), want ({Cleaned:1 Deferred:200}, transientDelErr)", stats1, err1)
 		}
 		if rem := countReadableStagedObjects(t, local, allRefs[200][0].ObjectKey, allRefs[200][1].ObjectKey); rem != 0 {
 			t.Fatalf("row #201 starved behind 200 deferred rows: %d / 2 blobs remain", rem)
@@ -460,9 +465,9 @@ func TestSkillPublishDecisionPostgresR6SweepPaginationCompletionAndMalformedJSON
 		hooked.mu.Unlock()
 		sweep2 := typedcard.New(pool)
 		sweep2.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
-		cleaned2, err2 := sweep2.SweepPendingSkillPublishCleanups(ctx)
-		if err2 != nil || cleaned2 != 200 {
-			t.Fatalf("sweep 2 = (cleaned=%d, err=%v), want (200, nil)", cleaned2, err2)
+		stats2, err2 := sweep2.SweepPendingSkillPublishCleanups(ctx)
+		if err2 != nil || stats2.Cleaned != 200 || stats2.Deferred != 0 {
+			t.Fatalf("sweep 2 = (stats=%+v, err=%v), want ({Cleaned:200}, nil)", stats2, err2)
 		}
 		if newDeletes := len(hooked.calls()) - beforeSweep2; newDeletes != 400 {
 			t.Fatalf("sweep 2 deletes = %d, want 400 (0 redundant deletes on row #201)", newDeletes)
@@ -506,9 +511,9 @@ WHERE id=$1`, validDec); err != nil {
 
 		fresh := typedcard.New(pool)
 		fresh.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
-		cleaned, sweepErr := fresh.SweepPendingSkillPublishCleanups(ctx)
-		if sweepErr != nil || cleaned != 1 {
-			t.Fatalf("SweepPendingSkillPublishCleanups with malformed JSON = (cleaned=%d, err=%v), want (1, nil)", cleaned, sweepErr)
+		stats, sweepErr := fresh.SweepPendingSkillPublishCleanups(ctx)
+		if sweepErr != nil || stats.Cleaned != 1 {
+			t.Fatalf("SweepPendingSkillPublishCleanups with malformed JSON = (stats=%+v, err=%v), want (Cleaned=1, nil)", stats, sweepErr)
 		}
 		if rem := countReadableStagedObjects(t, local, validRefs[0].ObjectKey, validRefs[1].ObjectKey); rem != 0 {
 			t.Fatalf("valid row blobs = %d / 2, want 0 / 2", rem)

@@ -267,8 +267,8 @@ func TestCleanupSkillPublishDecisionDeletesStagedObjectsOnDenialExpiryAndFailure
 				StagedFiles:       refs,
 			})
 
-			if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, status, reqBytes); err != nil {
-				t.Fatalf("CleanupSkillPublishDecision(%s): %v", status, err)
+			if outcome, err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, status, reqBytes); err != nil || outcome != typedcard.DecisionCleanupOutcomeCleaned {
+				t.Fatalf("CleanupSkillPublishDecision(%s) = (%q, %v), want (cleaned, nil)", status, outcome, err)
 			}
 
 			if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 0 {
@@ -385,8 +385,8 @@ func TestRunSkillPublishDecisionNeverDeletesPreCommitAndPostCommitCleanupReclaim
 			}
 
 			// Once finishDecision commits failed, post-commit cleanup deletes all staged blobs.
-			if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req)); err != nil {
-				t.Fatalf("CleanupSkillPublishDecision(failed): %v", err)
+			if outcome, err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req)); err != nil || outcome != typedcard.DecisionCleanupOutcomeCleaned {
+				t.Fatalf("CleanupSkillPublishDecision(failed) = (%q, %v), want (cleaned, nil)", outcome, err)
 			}
 			if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 0 {
 				t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after post-commit failed cleanup", remaining)
@@ -519,8 +519,8 @@ func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) 
 				return key == key1 || key == key2, nil
 			},
 		}
-		if err := svcLive.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); err != nil {
-			t.Fatalf("CleanupSkillPublishDecision(live): %v", err)
+		if outcome, err := svcLive.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); err != nil || outcome != typedcard.DecisionCleanupOutcomeSkipped {
+			t.Fatalf("CleanupSkillPublishDecision(live) = (%q, %v), want (skipped, nil)", outcome, err)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
 			t.Fatalf("live blobs deleted: %d / 2 readable, want 2 / 2", remaining)
@@ -533,7 +533,7 @@ func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) 
 				return true, errors.New("db unavailable")
 			},
 		}
-		if err := svcErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); err == nil {
+		if _, err := svcErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); err == nil {
 			t.Fatal("expected retryable error on reference check failure")
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, key1, key2); remaining != 2 {
@@ -588,8 +588,8 @@ func TestSkillPublishDecisionProtectsCommittedAndCrossTenantBlobs(t *testing.T) 
 				{Path: "SKILL.md", ObjectKey: keyA1},
 			},
 		})
-		if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_A", decA1, "failed", reqBytes); err != nil {
-			t.Fatalf("CleanupSkillPublishDecision(cross-tenant): %v", err)
+		if outcome, err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_A", decA1, "failed", reqBytes); err != nil || outcome != typedcard.DecisionCleanupOutcomeCleaned {
+			t.Fatalf("CleanupSkillPublishDecision(cross-tenant) = (%q, %v), want (cleaned, nil)", outcome, err)
 		}
 
 		calls := hooked.calls()
@@ -674,8 +674,8 @@ func TestRunSkillPublishDecisionObjectReadErrorClassification(t *testing.T) {
 		if err != nil || res.Status != "failed" {
 			t.Fatalf("got (%+v, %v), want terminal failed with nil err", res, err)
 		}
-		if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req)); err != nil {
-			t.Fatalf("CleanupSkillPublishDecision(missing): %v", err)
+		if outcome, err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, req)); err != nil || outcome != typedcard.DecisionCleanupOutcomeCleaned {
+			t.Fatalf("CleanupSkillPublishDecision(missing) = (%q, %v), want (cleaned, nil)", outcome, err)
 		}
 		if remaining := countReadableStagedObjects(t, local, key1, key2); remaining != 0 {
 			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 still readable after post-commit cleanup", remaining)
@@ -795,7 +795,7 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 		batchCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		started := time.Now()
-		if err := svc.CleanupSkillPublishDecision(batchCtx, "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+		if _, err := svc.CleanupSkillPublishDecision(batchCtx, "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles: []typedcard.StagedSkillFileRef{
@@ -839,7 +839,7 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 			logger:    slog.New(slog.NewTextHandler(&logBuf, nil)),
 		}
 
-		if err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+		if outcome, err := svc.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles: []typedcard.StagedSkillFileRef{
@@ -848,8 +848,8 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 				{Path: "helper.sh", ObjectKey: key2},
 				{Path: "helper-dup.sh", ObjectKey: key2},
 			},
-		})); err != nil {
-			t.Fatalf("CleanupSkillPublishDecision(notfound): %v", err)
+		})); err != nil || outcome != typedcard.DecisionCleanupOutcomeCleaned {
+			t.Fatalf("CleanupSkillPublishDecision(notfound) = (%q, %v), want (cleaned, nil)", outcome, err)
 		}
 
 		calls := hooked.calls()
@@ -879,7 +879,7 @@ func TestSkillCleanupBatchDeadlineDedupAndNonBatchRollbackDetachment(t *testing.
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		if err := svc.CleanupSkillPublishDecision(canceledCtx, "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
+		if _, err := svc.CleanupSkillPublishDecision(canceledCtx, "tenant_1", decisionID, "failed", mustMarshalSkillPublishRequest(t, typedcard.AgentSkillPublishRequest{
 			AgentManagementID: "agent_mgmt_1",
 			PackageSHA256:     canonical,
 			StagedFiles:       refs,

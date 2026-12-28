@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -555,6 +557,76 @@ func (s *Service) SendSystemInput(ctx context.Context, agentManagementID, taskID
 	})
 	if err != nil {
 		return ChangeResult{}, mapTaskExecutionError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ChangeResult{}, err
+	}
+	return ChangeResult{
+		TaskID: taskID, Status: result.Status, Delivery: result.Delivery, ExecutionRevision: result.ExecutionRevision,
+	}, nil
+}
+
+// SendDecisionSystemInput wakes a delegated Task's AlterEgo with one decision
+// notice at most once per decisionID by recording an atomic idempotency receipt
+// in command_replays inside the same transaction as AppendTaskInput.
+func (s *Service) SendDecisionSystemInput(ctx context.Context, decisionID, agentManagementID, taskID, body string) (ChangeResult, error) {
+	decisionID = strings.TrimSpace(decisionID)
+	if decisionID == "" {
+		return s.SendSystemInput(ctx, agentManagementID, taskID, body)
+	}
+	if s == nil || s.pool == nil {
+		return ChangeResult{}, ErrUnavailable
+	}
+	agentManagementID = strings.TrimSpace(agentManagementID)
+	taskID = strings.TrimSpace(taskID)
+	body = strings.TrimSpace(body)
+	if agentManagementID == "" || taskID == "" || body == "" {
+		return ChangeResult{}, ErrInvalid
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ChangeResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	idemKey := idempotency.AgentKey(agentManagementID, "deliverDecisionNotice:"+taskID, decisionID)
+	if err := idempotency.Lock(ctx, tx, idemKey); err != nil {
+		return ChangeResult{}, err
+	}
+	if _, _, found, err := idempotency.Stored(ctx, tx, idemKey); err != nil {
+		return ChangeResult{}, err
+	} else if found {
+		if err := tx.Commit(ctx); err != nil {
+			return ChangeResult{}, err
+		}
+		return ChangeResult{TaskID: taskID, Delivery: "replayed", Replay: true}, nil
+	}
+	queries := store.New(tx)
+	if _, err := queries.GetDelegatedTaskForAlterEgo(ctx, store.GetDelegatedTaskForAlterEgoParams{
+		AgentManagementID: agentManagementID, TaskID: taskID,
+	}); errors.Is(err, pgx.ErrNoRows) {
+		return ChangeResult{}, ErrNotFound
+	} else if err != nil {
+		return ChangeResult{}, err
+	}
+	if runes := []rune(body); len(runes) > taskexecution.MaxTaskInputRunes {
+		body = string(runes[:taskexecution.MaxTaskInputRunes-len("\n[truncated]")]) + "\n[truncated]"
+	}
+	result, err := taskexecution.AppendTaskInput(ctx, queries, taskexecution.TaskInput{
+		TaskID: taskID, Cause: taskexecution.TaskInputSystem, Body: body,
+	})
+	if err != nil {
+		return ChangeResult{}, mapTaskExecutionError(err)
+	}
+	reqHash := idempotency.HashRequest(map[string]string{
+		"decision_id": decisionID,
+		"task_id":     taskID,
+	})
+	if err := idempotency.Save(ctx, tx, idemKey, reqHash, idempotency.Record{
+		ResourceID: taskID,
+		Status:     http.StatusOK,
+		Body:       []byte(`{"delivered":true}`),
+	}); err != nil {
+		return ChangeResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return ChangeResult{}, err

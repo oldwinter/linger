@@ -189,7 +189,7 @@ func TestSkillPublishDecisionR4RollbackDeadlineEmptyAnswerAndCleanupError(t *tes
 		svcDelErr := &Service{
 			artifacts: &hookObjectStore{ObjectStore: local, deleteErrBy: map[string]error{key1: delErr}},
 		}
-		if err := svcDelErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); !errors.Is(err, delErr) {
+		if _, err := svcDelErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); !errors.Is(err, delErr) {
 			t.Fatalf("CleanupSkillPublishDecision(delete err) = %v, want %v", err, delErr)
 		}
 
@@ -200,7 +200,7 @@ func TestSkillPublishDecisionR4RollbackDeadlineEmptyAnswerAndCleanupError(t *tes
 				return true, refErr
 			},
 		}
-		if err := svcRefErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); !errors.Is(err, refErr) {
+		if _, err := svcRefErr.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); !errors.Is(err, refErr) {
 			t.Fatalf("CleanupSkillPublishDecision(ref err) = %v, want %v", err, refErr)
 		}
 
@@ -210,8 +210,8 @@ func TestSkillPublishDecisionR4RollbackDeadlineEmptyAnswerAndCleanupError(t *tes
 				deleteErrBy: map[string]error{key1: artifactstore.ErrNotFound, key2: os.ErrNotExist},
 			},
 		}
-		if err := svcNotFound.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); err != nil {
-			t.Fatalf("CleanupSkillPublishDecision(benign not found) = %v, want nil", err)
+		if outcome, err := svcNotFound.CleanupSkillPublishDecision(t.Context(), "tenant_1", decisionID, "failed", reqBytes); err != nil || outcome != typedcard.DecisionCleanupOutcomeCleaned {
+			t.Fatalf("CleanupSkillPublishDecision(benign not found) = (%q, %v), want (cleaned, nil)", outcome, err)
 		}
 	})
 }
