@@ -20,7 +20,7 @@ import { Screens } from "./screens";
 import { buildTower, elevation } from "./tower-builder";
 import { Crew } from "./crew-director";
 import { Resonance } from "./resonance";
-import { overview } from "./camera";
+import { Camera, overview } from "./camera";
 import { plan } from "./plan";
 
 const gpu = vi.hoisted(() => ({
@@ -1196,6 +1196,114 @@ describe("Stage lifecycle with real geometry and a recording renderer", () => {
       projectSpy.mockRestore();
     } finally {
       controller.dispose();
+    }
+  });
+
+  it("keeps real buildTower mesh vertices inside NDC [-1, 1] at zoom 4.5 across (160, 0) and (160, 200) orbits in ortho and perspective", () => {
+    const offices = [
+      plan(
+        {
+          people: [{ id: "a", name: "Ada", outfit: "codex" }],
+          home: "Studio",
+          rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+          signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+        },
+        "auto",
+      ),
+      plan(
+        {
+          people: [{ id: "a", name: "Ada", outfit: "codex" }],
+          home: "Studio",
+          rooms: ["office", "empty", "queue"].map((id) => ({
+            id,
+            title: id,
+            state: "idle",
+            members: [],
+          })),
+          signals: [
+            ...Array.from({ length: 4 }, (_, i) => ({
+              actor: "a",
+              room: "office",
+              state: "needs_you" as const,
+              decision: `o${i}`,
+            })),
+            ...Array.from({ length: 4 }, (_, i) => ({
+              actor: "a",
+              room: "queue",
+              state: "needs_you" as const,
+              decision: `q${i}`,
+            })),
+          ],
+        },
+        "auto",
+      ),
+    ];
+
+    const aspect = 1000 / 700;
+    const orbits: [number, number][] = [
+      [160, 0],
+      [160, 200],
+    ];
+    const diagonals: [number, number][] = [
+      [720, 540],
+      [-720, -540],
+      [720, -540],
+      [-720, 540],
+    ];
+    const tmp = new T.Vector3();
+
+    for (const office of offices) {
+      const root = new T.Group();
+      const screens = new Screens();
+      buildTower(root, office, "loft", false, screens);
+      root.updateMatrixWorld(true);
+      const vertices: T.Vector3[] = [];
+      root.traverse((obj) => {
+        if (!(obj instanceof T.Mesh)) return;
+        const pos = obj.geometry.getAttribute("position");
+        if (!pos) return;
+        const step = Math.max(1, Math.floor(pos.count / 12));
+        for (let i = 0; i < pos.count; i += step) {
+          tmp.fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld);
+          vertices.push(tmp.clone());
+        }
+      });
+      expect(vertices.length).toBeGreaterThan(200);
+      try {
+        for (const perspective of [false, true]) {
+          for (const [ox, oy] of orbits) {
+            for (const [dx, dy] of diagonals) {
+              const camera = new Camera();
+              camera.perspective = perspective;
+              camera.update(office, aspect, 0.016, true);
+              camera.orbit(ox, oy);
+              camera.dolly(-100_000);
+              camera.update(office, aspect, 0.016, true);
+              for (let i = 0; i < 5; i++) camera.pan(dx, dy, 700);
+              camera.update(office, aspect, 0.016, true);
+              camera.current.updateMatrixWorld(true);
+              let visible = 0;
+              for (const v of vertices) {
+                tmp.copy(v).project(camera.current);
+                if (
+                  tmp.x >= -1 &&
+                  tmp.x <= 1 &&
+                  tmp.y >= -1 &&
+                  tmp.y <= 1 &&
+                  tmp.z >= -1 &&
+                  tmp.z <= 1
+                ) {
+                  visible++;
+                }
+              }
+              expect(visible).toBeGreaterThan(0);
+            }
+          }
+        }
+      } finally {
+        disposeTree(root);
+        screens.dispose();
+      }
     }
   });
 });

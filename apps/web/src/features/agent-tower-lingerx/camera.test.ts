@@ -302,7 +302,7 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-  "keeps real tower floor-slab geometry vertices inside NDC [-1, 1] after orbit (160, 200), zoom 4.5, and five diagonal pans (perspective %s)",
+  "keeps real tower floor-slab geometry vertices inside NDC [-1, 1] after orbit (160, 200) and (160, 0), zoom 4.5, and five diagonal pans (perspective %s)",
   (perspective) => {
     const tower = building(4, 4);
     const sampleVerts: T.Vector3[] = [];
@@ -314,47 +314,52 @@ it.each([false, true])(
           const x = (ix / 4) * (tower.width * 0.5);
           const z = (iz / 4) * (tower.depth * 0.5);
           sampleVerts.push(new T.Vector3(x, y0, z));
-          sampleVerts.push(new T.Vector3(x, y0 + 4.4, z));
         }
       }
     }
     expect(sampleVerts.length).toBeGreaterThan(100);
 
     const aspect = 1000 / 700;
+    const orbits: [number, number][] = [
+      [160, 200],
+      [160, 0],
+    ];
     const diagonals: [number, number][] = [
       [720, 540],
       [-720, -540],
       [720, -540],
       [-720, 540],
     ];
-    for (const [dx, dy] of diagonals) {
-      const camera = new Camera();
-      camera.perspective = perspective;
-      camera.update(tower, aspect, 0.016, true);
-      camera.orbit(160, 200);
-      camera.dolly(-100_000);
-      expect(camera.zoomLevel).toBeCloseTo(OVERVIEW_ZOOM_MAX, 5);
-      camera.update(tower, aspect, 0.016, true);
-      for (let i = 0; i < 5; i++) {
-        camera.pan(dx, dy, 700);
-      }
-      camera.update(tower, aspect, 0.016, true);
-      camera.current.updateMatrixWorld(true);
-      let inViewport = 0;
-      for (const v of sampleVerts) {
-        tmp.copy(v).project(camera.current);
-        if (
-          tmp.x >= -1 &&
-          tmp.x <= 1 &&
-          tmp.y >= -1 &&
-          tmp.y <= 1 &&
-          tmp.z >= -1 &&
-          tmp.z <= 1
-        ) {
-          inViewport++;
+    for (const [ox, oy] of orbits) {
+      for (const [dx, dy] of diagonals) {
+        const camera = new Camera();
+        camera.perspective = perspective;
+        camera.update(tower, aspect, 0.016, true);
+        camera.orbit(ox, oy);
+        camera.dolly(-100_000);
+        expect(camera.zoomLevel).toBeCloseTo(OVERVIEW_ZOOM_MAX, 5);
+        camera.update(tower, aspect, 0.016, true);
+        for (let i = 0; i < 5; i++) {
+          camera.pan(dx, dy, 700);
         }
+        camera.update(tower, aspect, 0.016, true);
+        camera.current.updateMatrixWorld(true);
+        let inViewport = 0;
+        for (const v of sampleVerts) {
+          tmp.copy(v).project(camera.current);
+          if (
+            tmp.x >= -1 &&
+            tmp.x <= 1 &&
+            tmp.y >= -1 &&
+            tmp.y <= 1 &&
+            tmp.z >= -1 &&
+            tmp.z <= 1
+          ) {
+            inViewport++;
+          }
+        }
+        expect(inViewport).toBeGreaterThan(0);
       }
-      expect(inViewport).toBeGreaterThan(0);
     }
   },
 );

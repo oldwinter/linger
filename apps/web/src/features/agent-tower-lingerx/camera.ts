@@ -32,19 +32,14 @@ function cross2D(o: Point2D, a: Point2D, b: Point2D) {
   return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
 }
 
+const comparePoints2D = (a: Point2D, b: Point2D) => a.x - b.x || a.y - b.y;
+
 /**
- * Clamp `(u, v)` into the 2D convex hull of `points` (up to 8 projected 3D box
- * corners) using preallocated scratch buffers so steady-state frames incur
- * zero heap allocations.
+ * Build the 2D convex hull of `points` (up to 8 projected 3D box corners) into
+ * `hull` and return the hull vertex count, with zero heap allocations.
  */
-function clampPointToConvexHull(
-  u: number,
-  v: number,
-  points: Point2D[],
-  hull: Point2D[],
-  out: Point2D,
-) {
-  points.sort((a, b) => a.x - b.x || a.y - b.y);
+function buildConvexHull2D(points: Point2D[], hull: Point2D[]): number {
+  points.sort(comparePoints2D);
   let k = 0;
   for (let i = 0; i < points.length; i++) {
     const p = points[i]!;
@@ -57,7 +52,20 @@ function clampPointToConvexHull(
     while (k >= lower && cross2D(hull[k - 2]!, hull[k - 1]!, p) <= 1e-9) k--;
     hull[k++] = p;
   }
-  const count = k > 1 ? k - 1 : k;
+  return k > 1 ? k - 1 : k;
+}
+
+/**
+ * Clamp `(u, v)` into the precomputed CCW convex polygon `hull[0..count-1]`
+ * with zero heap allocations.
+ */
+function clampPointToHull(
+  u: number,
+  v: number,
+  hull: Point2D[],
+  count: number,
+  out: Point2D,
+) {
   if (count === 0) {
     out.x = 0;
     out.y = 0;
@@ -217,11 +225,14 @@ export class Camera {
   private center = new T.Vector3();
   private panOffset = new T.Vector3();
   private desiredPan = new T.Vector3();
-  private towerBoxMin = new T.Vector3(-8, 0, -5);
-  private towerBoxMax = new T.Vector3(8, 16, 5);
-  private lastFrameCenter = new T.Vector3(0, 8, 0);
+  private towerBoxMin = new T.Vector3(-8, -4.4, -5);
+  private towerBoxMax = new T.Vector3(8, 8.8, 5);
+  private slabMinFloor = 0;
+  private slabMaxFloor = 2;
+  private lastFrameCenter = new T.Vector3(0, 4, 0);
   private scratchRight = new T.Vector3();
   private scratchUp = new T.Vector3();
+  private scratchForward = new T.Vector3();
   private scratchFrame: FramingResult = {
     center: new T.Vector3(),
     size: 0,
@@ -233,6 +244,18 @@ export class Camera {
     y: 0,
   }));
   private scratchHull: Point2D[] = new Array<Point2D>(16);
+  private hullCount = 0;
+  private hullYaw = NaN;
+  private hullPitch = NaN;
+  private hullMinX = NaN;
+  private hullMinY = NaN;
+  private hullMinZ = NaN;
+  private hullMaxX = NaN;
+  private hullMaxY = NaN;
+  private hullMaxZ = NaN;
+  private hullFcX = NaN;
+  private hullFcY = NaN;
+  private hullFcZ = NaN;
   private scratchClamped: Point2D = { x: 0, y: 0 };
   private baseSize = 0;
   private size = 0;
@@ -275,11 +298,15 @@ export class Camera {
   }
 
   /**
-   * Compute orthonormal camera screen-right and screen-up basis vectors from
-   * the target (desired) yaw & pitch so burst input calculations stay exact
-   * before the next render frame.
+   * Compute orthonormal camera screen-right, screen-up, and eye-direction
+   * (from target toward camera) basis vectors from the target yaw & pitch so
+   * burst input calculations stay exact before the next render frame.
    */
-  private computeTargetAxes(right: T.Vector3, up: T.Vector3) {
+  private computeTargetAxes(
+    right: T.Vector3,
+    up: T.Vector3,
+    forward?: T.Vector3,
+  ) {
     const yaw = this.detail?.yaw ?? this.desiredYaw;
     const pitch = this.detail?.pitch ?? this.desiredPitch;
     const cosY = Math.cos(yaw),
@@ -288,18 +315,95 @@ export class Camera {
       sinP = Math.sin(pitch);
     right.set(cosY, 0, -sinY).normalize();
     up.set(-sinY * sinP, cosP, -cosY * sinP).normalize();
+    if (forward) {
+      forward.set(sinY * cosP, sinP, cosY * cosP).normalize();
+    }
   }
 
   /**
-   * Constrain pan offset inside the rotated 2D convex hull of the tower's 8
-   * projected 3D bounding-box corners so the viewport center ray always
-   * intersects the building volume at every orbit angle, zoom level (even 4.5),
-   * and projection mode (orthographic and perspective).
+   * Test whether at least one conservative inset point on an actual visible
+   * floor slab built by `buildTower()` projects strictly inside the central
+   * safe viewport `[-0.78, +0.78]` NDC and in front of the camera lens.
+   */
+  private hasVisibleFloorSlab(
+    cu: number,
+    cv: number,
+    right: T.Vector3,
+    up: T.Vector3,
+    forward: T.Vector3,
+    halfW: number,
+    halfH: number,
+    targetDist: number,
+    tanHalfFov: number,
+    aspect: number,
+  ): boolean {
+    const fc = this.lastFrameCenter;
+    const tx = fc.x + cu * right.x + cv * up.x;
+    const ty = fc.y + cu * right.y + cv * up.y;
+    const tz = fc.z + cu * right.z + cv * up.z;
+    const ex = tx + targetDist * forward.x;
+    const ey = ty + targetDist * forward.y;
+    const ez = tz + targetDist * forward.z;
+
+    const minX = this.towerBoxMin.x;
+    const maxX = this.towerBoxMax.x;
+    const minZ = this.towerBoxMin.z;
+    const maxZ = this.towerBoxMax.z;
+    const midX = (minX + maxX) * 0.5;
+    const midZ = (minZ + maxZ) * 0.5;
+    const insetX = (maxX - minX) * 0.4;
+    const insetZ = (maxZ - minZ) * 0.4;
+
+    const persp = this.perspective;
+    const limit = 0.78;
+    for (let f = this.slabMinFloor; f <= this.slabMaxFloor; f++) {
+      const py = elevation(f);
+      // Check center + 4 conservative inset corners on the actual oak slab.
+      for (let sample = 0; sample < 5; sample++) {
+        const px =
+          sample === 0 ? midX : sample & 1 ? midX - insetX : midX + insetX;
+        const pz =
+          sample === 0 ? midZ : sample <= 2 ? midZ - insetZ : midZ + insetZ;
+        const rx = px - ex;
+        const ry = py - ey;
+        const rz = pz - ez;
+        const depth = -(rx * forward.x + ry * forward.y + rz * forward.z);
+        if (depth <= 0.5) continue;
+        const lx = rx * right.x + ry * right.y + rz * right.z;
+        const ly = rx * up.x + ry * up.y + rz * up.z;
+        let ndcX: number;
+        let ndcY: number;
+        if (persp) {
+          const visHalfH = depth * tanHalfFov;
+          const visHalfW = visHalfH * aspect;
+          ndcX = lx / visHalfW;
+          ndcY = ly / visHalfH;
+        } else {
+          ndcX = lx / halfW;
+          ndcY = ly / halfH;
+        }
+        if (Math.abs(ndcX) <= limit && Math.abs(ndcY) <= limit) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Constrain pan offset against the actual visible floor slabs built by
+   * `buildTower()` (with zero empty air above the roof) in both orthographic
+   * and perspective projections across every orbit angle and zoom up to 4.5.
    */
   private clampPan() {
-    this.computeTargetAxes(this.scratchRight, this.scratchUp);
+    this.computeTargetAxes(
+      this.scratchRight,
+      this.scratchUp,
+      this.scratchForward,
+    );
     const right = this.scratchRight;
     const up = this.scratchUp;
+    const forward = this.scratchForward;
 
     if (this.detail) {
       const curRight = T.MathUtils.clamp(
@@ -315,52 +419,133 @@ export class Camera {
       return;
     }
 
-    // Project the 8 corners of the tower's 3D bounding box onto camera (right, up)
-    // and compute the closest point on their 2D convex hull `H`. Allowing a bounded
-    // offset of at most 55% of the target viewport half-extents outside `H` guarantees
-    // real building geometry stays inside central NDC [-0.55, +0.55] at every orbit
-    // angle and zoom level (including zoom 4.5) while keeping cursor-anchored zoom
-    // unclamped across normal interactive zooms.
     const min = this.towerBoxMin;
     const max = this.towerBoxMax;
     const fc = this.lastFrameCenter;
-    let idx = 0;
-    for (let sx = 0; sx <= 1; sx++) {
-      for (let sy = 0; sy <= 1; sy++) {
-        for (let sz = 0; sz <= 1; sz++) {
-          this.scratchCorner.set(
-            (sx ? max.x : min.x) - fc.x,
-            (sy ? max.y : min.y) - fc.y,
-            (sz ? max.z : min.z) - fc.z,
-          );
-          const pt = this.scratchProjPoints[idx++]!;
-          pt.x = this.scratchCorner.dot(right);
-          pt.y = this.scratchCorner.dot(up);
+    const yaw = this.desiredYaw;
+    const pitch = this.desiredPitch;
+    // Skip rebuilding the 8-corner convex hull when bounds and orbit are unchanged.
+    if (
+      this.hullCount === 0 ||
+      this.hullYaw !== yaw ||
+      this.hullPitch !== pitch ||
+      this.hullMinX !== min.x ||
+      this.hullMinY !== min.y ||
+      this.hullMinZ !== min.z ||
+      this.hullMaxX !== max.x ||
+      this.hullMaxY !== max.y ||
+      this.hullMaxZ !== max.z ||
+      this.hullFcX !== fc.x ||
+      this.hullFcY !== fc.y ||
+      this.hullFcZ !== fc.z
+    ) {
+      let idx = 0;
+      for (let sx = 0; sx <= 1; sx++) {
+        for (let sy = 0; sy <= 1; sy++) {
+          for (let sz = 0; sz <= 1; sz++) {
+            this.scratchCorner.set(
+              (sx ? max.x : min.x) - fc.x,
+              (sy ? max.y : min.y) - fc.y,
+              (sz ? max.z : min.z) - fc.z,
+            );
+            const pt = this.scratchProjPoints[idx++]!;
+            pt.x = this.scratchCorner.dot(right);
+            pt.y = this.scratchCorner.dot(up);
+          }
         }
       }
+      this.hullCount = buildConvexHull2D(
+        this.scratchProjPoints,
+        this.scratchHull,
+      );
+      this.hullYaw = yaw;
+      this.hullPitch = pitch;
+      this.hullMinX = min.x;
+      this.hullMinY = min.y;
+      this.hullMinZ = min.z;
+      this.hullMaxX = max.x;
+      this.hullMaxY = max.y;
+      this.hullMaxZ = max.z;
+      this.hullFcX = fc.x;
+      this.hullFcY = fc.y;
+      this.hullFcZ = fc.z;
     }
 
     const u = this.desiredPan.dot(right);
     const v = this.desiredPan.dot(up);
-    clampPointToConvexHull(
+    clampPointToHull(
       u,
       v,
-      this.scratchProjPoints,
       this.scratchHull,
+      this.hullCount,
       this.scratchClamped,
     );
+    const aspect = Math.max(0.2, this.lastAspect);
     const targetH =
       this.baseSize > 0
         ? this.baseSize / Math.max(OVERVIEW_ZOOM_MIN, this.zoom)
         : this.size || 16;
-    const marginY = targetH * 0.5 * 0.55;
-    const marginX = marginY * Math.max(0.2, this.lastAspect);
-    const du = T.MathUtils.clamp(u - this.scratchClamped.x, -marginX, marginX);
-    const dv = T.MathUtils.clamp(v - this.scratchClamped.y, -marginY, marginY);
-    this.desiredPan
-      .copy(right)
-      .multiplyScalar(this.scratchClamped.x + du)
-      .addScaledVector(up, this.scratchClamped.y + dv);
+    const halfH = targetH * 0.5;
+    const halfW = halfH * aspect;
+    const marginY = halfH * 0.55;
+    const marginX = halfW * 0.55;
+    let cu =
+      this.scratchClamped.x +
+      T.MathUtils.clamp(u - this.scratchClamped.x, -marginX, marginX);
+    let cv =
+      this.scratchClamped.y +
+      T.MathUtils.clamp(v - this.scratchClamped.y, -marginY, marginY);
+
+    // Guarantee actual solid floor-slab geometry stays inside the central safe
+    // viewport in both orthographic and perspective projections across every
+    // orbit angle (e.g. (160, 0) & (160, 200)) and zoom level (up to 4.5).
+    const tanHalfFov = Math.tan(T.MathUtils.degToRad(33 / 2));
+    const targetDist = this.perspective
+      ? halfH / tanHalfFov
+      : Math.max(75, targetH);
+    if (
+      (cu !== 0 || cv !== 0) &&
+      !this.hasVisibleFloorSlab(
+        cu,
+        cv,
+        right,
+        up,
+        forward,
+        halfW,
+        halfH,
+        targetDist,
+        tanHalfFov,
+        aspect,
+      )
+    ) {
+      let lo = 0;
+      let hi = 1;
+      for (let iter = 0; iter < 10; iter++) {
+        const mid = (lo + hi) * 0.5;
+        if (
+          this.hasVisibleFloorSlab(
+            cu * mid,
+            cv * mid,
+            right,
+            up,
+            forward,
+            halfW,
+            halfH,
+            targetDist,
+            tanHalfFov,
+            aspect,
+          )
+        ) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      cu *= lo;
+      cv *= lo;
+    }
+
+    this.desiredPan.copy(right).multiplyScalar(cu).addScaledVector(up, cv);
   }
 
   reset(focus: Focus) {
@@ -494,14 +679,20 @@ export class Camera {
     const boxMaxX = focusSuite
       ? focusSuite.x + focusSuite.width * 0.5
       : plan.width * 0.5;
-    const boxMinY = this.focus.floor === null ? 0 : elevation(this.focus.floor);
+    const boxMinY =
+      this.focus.floor === null ? elevation(0) : elevation(this.focus.floor);
     const boxMaxY =
       this.focus.floor === null
-        ? elevation(plan.roof) + 4.4
-        : elevation(this.focus.floor) + 4.4;
+        ? elevation(plan.roof)
+        : this.focus.floor < plan.roof
+          ? elevation(this.focus.floor) + 3.6
+          : elevation(this.focus.floor) + 0.1;
     const halfD = plan.depth * 0.5;
     this.towerBoxMin.set(boxMinX, boxMinY, -halfD);
     this.towerBoxMax.set(boxMaxX, boxMaxY, halfD);
+    this.slabMinFloor = this.focus.floor === null ? 0 : this.focus.floor;
+    this.slabMaxFloor =
+      this.focus.floor === null ? plan.roof : this.focus.floor;
 
     const k = !this.size || reduce ? 1 : 1 - Math.exp(-dt * 7);
     if (this.detail?.kind !== detail?.kind) {
@@ -570,12 +761,10 @@ export class Camera {
     }
 
     const half = this.size / 2;
-    Object.assign(this.ortho, {
-      top: half,
-      bottom: -half,
-      left: -half * aspect,
-      right: half * aspect,
-    });
+    this.ortho.top = half;
+    this.ortho.bottom = -half;
+    this.ortho.left = -half * aspect;
+    this.ortho.right = half * aspect;
     this.cinema.aspect = aspect;
     this.cinema.fov += (fov - this.cinema.fov) * k;
     const distance = this.perspective

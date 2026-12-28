@@ -88,25 +88,30 @@ export function useTower(
   const {
     data: agents,
     isError: agentError,
-    isPending: agentsPending,
+    isSuccess: agentsSuccess,
   } = useQuery(agentOptions);
   const { data: another } = useQuery(anotherMeQueryOptions(client, tenantId));
   const {
     data: rooms,
     isError: roomError,
-    isPending: roomsPending,
+    isSuccess: roomsSuccess,
   } = useQuery(roomOptions);
   const {
     data: snapshot,
-    isPending: snapshotPending,
+    isSuccess: snapshotSuccess,
     isPlaceholderData: snapshotPlaceholder,
   } = useLiveStudioSnapshot(tenantId, visible);
   const { data: inbox, error: inboxError } = useNeedsYouInbox(
     tenantId,
     visible,
   );
-  const { runningRoomIds, runningTasks, failedRooms, failedRoomIds } =
-    useRoomActivity(tenantId, visible);
+  const {
+    isHealthy: activityReady,
+    runningRoomIds,
+    runningTasks,
+    failedRooms,
+    failedRoomIds,
+  } = useRoomActivity(tenantId, visible);
 
   // Stabilize volatile array/record inputs via primitive serialization keys
   // so identical polling snapshots keep `building` referentially stable.
@@ -206,30 +211,31 @@ export function useTower(
       layout,
     ],
   );
+  const inboxReady = cache.getQueryState(inboxKey)?.status === "success";
   const snapshotActorIds = useMemo(
     () =>
-      !snapshotPending &&
-      !snapshotPlaceholder &&
-      Array.isArray(snapshot?.agents)
+      snapshotSuccess && !snapshotPlaceholder && Array.isArray(snapshot?.agents)
         ? new Set(
             snapshot.agents
               .map((a) => a?.actor_id)
               .filter((id): id is string => Boolean(id)),
           )
         : undefined,
-    [snapshot?.agents, snapshotPending, snapshotPlaceholder],
+    [snapshot?.agents, snapshotPlaceholder, snapshotSuccess],
   );
   return {
     building,
     inbox,
     visible,
     ready:
-      !agentsPending &&
-      !roomsPending &&
-      !snapshotPending &&
-      !snapshotPlaceholder,
+      agentsSuccess &&
+      roomsSuccess &&
+      snapshotSuccess &&
+      !snapshotPlaceholder &&
+      activityReady &&
+      inboxReady,
     snapshotActorIds,
-    inboxReady: cache.getQueryState(inboxKey)?.status === "success",
+    inboxReady,
     canReview:
       available &&
       !agentError &&

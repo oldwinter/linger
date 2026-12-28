@@ -10,6 +10,7 @@ import {
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -1605,6 +1606,31 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       expect(
         screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
       ).toContain("#tower?room=room-solo");
+
+      // P2-R3-06 & P3-R3-02: Select actor-working, Cmd+click Canvas (must preserve selection),
+      // then confirm authoritative room removal (room-main absent in tenant rooms) -> 3D link
+      // MUST drop room-main instead of reconstructing it from stale snapshot.agent.room_id!
+      fireEvent.click(await screen.findByTestId("studio-desk-actor-working"));
+      expect(
+        await screen.findByTestId("live-studio-approval-drawer"),
+      ).toBeVisible();
+      fireEvent.click(screen.getByRole("link", { name: /Canvas/i }), {
+        metaKey: true,
+      });
+      expect(
+        screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
+      ).toContain("#tower?actor=actor-working&room=room-main");
+
+      act(() => {
+        queryClient.setQueryData(tenantRoomsQueryKey(tenantId), {
+          items: [{ id: "room-other", name: "Other", archived_at: null }],
+        });
+      });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
+        ).toMatch(/#tower\?actor=actor-working$/),
+      );
     } finally {
       unmount();
       queryClient.clear();

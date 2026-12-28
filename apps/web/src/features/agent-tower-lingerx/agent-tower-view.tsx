@@ -25,6 +25,8 @@ import { hasOpenModalDialog } from "@/lib/modal-presence";
 import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import type { StudioApprovalDrawer as ApprovalDrawer } from "../live-studio/studio-approval-drawer";
 import {
+  buildTowerHash,
+  isUnmodifiedPrimaryClick,
   parseStudioHash,
   type StudioSelectionHandoff,
   type StudioSelectionStore,
@@ -172,8 +174,21 @@ function Headquarters({
     total: 0,
   });
   const [hiddenPins, setHiddenPins] = useState(0);
-  const [invalidatedSeq, setInvalidatedSeq] = useState(0);
+  const [pendingInvalidation, setPendingInvalidation] = useState<{
+    seq: number;
+    actorId: string;
+    roomId: string;
+  } | null>(null);
+  const lastHandledInvalidation = useRef(0);
+  const explicitRoomSelection = useRef(false);
   const appliedHandoffKey = useRef<string | null>(null);
+  const expectedSyncHash = useRef<string | null>(null);
+  useEffect(() => {
+    selectionStore?.setTowerMounted(true);
+    return () => {
+      selectionStore?.setTowerMounted(false);
+    };
+  }, [selectionStore]);
   const {
     building,
     inbox,
@@ -254,7 +269,9 @@ function Headquarters({
     panel.decisionId === decision.decision_id &&
     panel.roomId === decision.room_id;
   // An inbox refresh can remove this approval or replace it with a different one.
-  if (approving && !approveOpen) setPanel(null);
+  if ((approving && !approveOpen) || (panel === "outfit" && !actor)) {
+    setPanel(null);
+  }
   // A suspended activity query briefly has no running tasks. Keep the desk
   // identity, not the disappearing projection, until we have a fresh read.
   // Also close the card if an authoritative snapshot confirms the actor left.
@@ -270,16 +287,23 @@ function Headquarters({
       focus: suite && !actorMissingFromSnapshot ? focus : overview,
     });
     setPanel(null);
-    setInvalidatedSeq((seq) => seq + 1);
+    setPendingInvalidation((prev) => ({
+      seq: (prev?.seq ?? 0) + 1,
+      actorId: desk.id,
+      roomId: desk.room,
+    }));
   }
   const inboxIds = () => new Set(inbox.decisions.map((d) => d.decision_id));
   if (visit && !checking && !visit.seen && inboxReady) {
     setPosition({ ...position, visit: { ...visit, seen: inboxIds() } });
   }
   const parsedHash = parseStudioHash(location.hash);
-  const stripStaleHashParams = () => {
-    if (parsedHash.view === "#tower" && parsedHash.hasSelectionParams) {
-      void navigate(location.pathname + "#tower", { replace: true });
+  const syncTowerUrl = (next: StudioSelectionHandoff) => {
+    if (parsedHash.view !== "#tower") return;
+    const targetHash = buildTowerHash(next);
+    if (location.hash !== targetHash) {
+      expectedSyncHash.current = targetHash;
+      void navigate(location.pathname + targetHash, { replace: true });
     }
   };
   const syncSelection = (next: StudioSelectionHandoff) => {
@@ -288,20 +312,30 @@ function Headquarters({
   };
   const popover = panel === "theme" || panel === "layout" || panel === "perks";
   const open = (next: Focus) => {
+    const nextSel: StudioSelectionHandoff = {
+      actorId: null,
+      roomId: next.room ?? null,
+    };
+    explicitRoomSelection.current = Boolean(next.room);
     setPosition({ focus: next });
     setPanel(next.floor === 0 ? "energy" : null);
-    syncSelection({ actorId: null, roomId: next.room ?? null });
-    if (!next.room) stripStaleHashParams();
+    syncSelection(nextSel);
+    syncTowerUrl(nextSel);
   };
   const select = (key: string | null, next = focus) => {
     const slot = key ? building.slots.find((s) => s.key === key) : undefined;
     if (visit && !slot) return;
     const nextActor = slot?.id ?? null;
     const nextRoom = slot?.room ?? next.room ?? null;
+    const nextSel: StudioSelectionHandoff = {
+      actorId: nextActor,
+      roomId: nextRoom,
+    };
+    explicitRoomSelection.current = Boolean(!nextActor && nextRoom);
     setPosition({ focus: next, desk: slot ? deskIdentity(slot) : undefined });
     setPanel(null);
-    syncSelection({ actorId: nextActor, roomId: nextRoom });
-    if (!nextActor && !nextRoom) stripStaleHashParams();
+    syncSelection(nextSel);
+    syncTowerUrl(nextSel);
   };
   const jumpNextApproval = () => {
     if (!approvalSlots.length) return;
@@ -316,24 +350,45 @@ function Headquarters({
     resolvedSelection?.actorId,
     resolvedSelection?.roomId,
   );
-  // Propagate confirmed desk/actor invalidation to the shared selection store
-  // and strip stale ?actor=&room= hash params so shortcuts or view switches
-  // cannot resurrect an invalidated selection.
+  // Consume each desk/actor invalidation strictly ONCE for its specific
+  // sequence number so subsequent valid navigations (e.g. #tower?actor=b) are
+  // never poisoned. Record a tombstone on `selectionStore` so browser Back to
+  // an older history entry for the invalidated desk does not reopen idle A.
   useEffect(() => {
-    if (invalidatedSeq === 0) return;
+    if (
+      !pendingInvalidation ||
+      pendingInvalidation.seq === lastHandledInvalidation.current
+    ) {
+      return;
+    }
+    lastHandledInvalidation.current = pendingInvalidation.seq;
+    explicitRoomSelection.current = false;
+    selectionStore?.markInvalidated(
+      pendingInvalidation.actorId,
+      pendingInvalidation.roomId,
+    );
     selectionStore?.set({ actorId: null, roomId: null });
-    if (parsedHash.view === "#tower" && parsedHash.hasSelectionParams) {
+    const currentHash = parseStudioHash(location.hash);
+    if (currentHash.view === "#tower" && currentHash.hasSelectionParams) {
+      expectedSyncHash.current = "#tower";
       void navigate(location.pathname + "#tower", { replace: true });
     }
   }, [
-    invalidatedSeq,
+    location.hash,
     location.pathname,
     navigate,
-    parsedHash.hasSelectionParams,
-    parsedHash.view,
+    pendingInvalidation,
     selectionStore,
   ]);
   useEffect(() => {
+    if (
+      expectedSyncHash.current !== null &&
+      location.hash === expectedSyncHash.current
+    ) {
+      expectedSyncHash.current = null;
+      appliedHandoffKey.current = handoffKey;
+      return;
+    }
     const targetActor = resolvedSelection?.actorId;
     const targetRoom = resolvedSelection?.roomId;
     if (!targetActor && !targetRoom) {
@@ -341,6 +396,13 @@ function Headquarters({
       return;
     }
     if (appliedHandoffKey.current === handoffKey) return;
+    // Wait until ALL station-producing sources (agents, rooms, non-placeholder
+    // live snapshot, room activity, and inbox) have settled successfully so
+    // provisional `member_preview` desks or failed/pending fetches never lock
+    // the wrong desk identity or consume a fallback prematurely.
+    if (!ready) return;
+    appliedHandoffKey.current = handoffKey;
+
     const liveSlots =
       snapshotActorIds === undefined
         ? building.slots
@@ -356,44 +418,93 @@ function Headquarters({
     const matchingRoom = targetRoom
       ? building.suites.find((s) => s.id === targetRoom && s.id !== homeId)
       : undefined;
-    // While staggered cold-load queries (rooms, roster, live snapshot) are
-    // still hydrating, only consume an exact (actor, room) match (or exact
-    // real room match for room-only handoffs). Defer fallbacks and missing-
-    // target dismissal until all sources reach authoritative readiness.
-    if (!ready) {
-      if (targetActor && !exactSlot) return;
-      if (!targetActor && targetRoom && !matchingRoom) return;
-    }
-    appliedHandoffKey.current = handoffKey;
     const chosenSlot = exactSlot ?? fallbackSlot;
-    if (chosenSlot) {
+
+    // If this (actor, room) desk was previously invalidated and the actor has
+    // only an idle replacement (no active work/task/decision), reject stale
+    // history Back entries cleanly instead of reopening the idle agent.
+    const invalidatedIdle =
+      Boolean(targetActor) &&
+      Boolean(selectionStore?.isInvalidated(targetActor!, targetRoom)) &&
+      (!chosenSlot ||
+        (!chosenSlot.work && !chosenSlot.task && !chosenSlot.decision));
+
+    if (chosenSlot && !invalidatedIdle) {
+      explicitRoomSelection.current = false;
+      const canonical: StudioSelectionHandoff = {
+        actorId: chosenSlot.id,
+        roomId: chosenSlot.room,
+      };
       setPosition((prev) =>
-        prev.desk?.id === chosenSlot.id && prev.desk.room === chosenSlot.room
+        prev.desk?.id === chosenSlot.id &&
+        prev.desk.room === chosenSlot.room &&
+        prev.desk.work === chosenSlot.work &&
+        prev.desk.task === chosenSlot.task &&
+        prev.desk.decision === chosenSlot.decision
           ? prev
           : { focus: roomOf(chosenSlot), desk: deskIdentity(chosenSlot) },
       );
-      selectionStore?.set({
-        actorId: chosenSlot.id,
-        roomId: chosenSlot.room,
-      });
+      selectionStore?.set(canonical);
+      const currentHash = parseStudioHash(location.hash);
+      if (currentHash.view === "#tower") {
+        const canonicalHash = buildTowerHash(canonical);
+        if (location.hash !== canonicalHash) {
+          expectedSyncHash.current = canonicalHash;
+          void navigate(location.pathname + canonicalHash, { replace: true });
+        }
+      }
       return;
     }
-    const targetActorRemoved =
-      Boolean(targetActor) &&
-      snapshotActorIds !== undefined &&
-      !snapshotActorIds.has(targetActor!);
-    if (matchingRoom && !targetActorRemoved) {
-      setPosition({
-        focus: { floor: matchingRoom.floor, room: matchingRoom.id },
-      });
-      selectionStore?.set({ actorId: null, roomId: matchingRoom.id });
+
+    if (!targetActor && matchingRoom) {
+      explicitRoomSelection.current = true;
+      const canonical: StudioSelectionHandoff = {
+        actorId: null,
+        roomId: matchingRoom.id,
+      };
+      setPosition((prev) =>
+        !prev.desk &&
+        prev.focus.floor === matchingRoom.floor &&
+        prev.focus.room === matchingRoom.id
+          ? prev
+          : { focus: { floor: matchingRoom.floor, room: matchingRoom.id } },
+      );
+      selectionStore?.set(canonical);
+      const currentHash = parseStudioHash(location.hash);
+      if (currentHash.view === "#tower") {
+        const canonicalHash = buildTowerHash(canonical);
+        if (location.hash !== canonicalHash) {
+          expectedSyncHash.current = canonicalHash;
+          void navigate(location.pathname + canonicalHash, { replace: true });
+        }
+      }
       return;
     }
+
+    // Rejected handoff (actor absent, room absent, or invalidated history entry):
+    // clear local card, shared selection store, and stale URL params together.
+    explicitRoomSelection.current = false;
+    setPosition((prev) =>
+      !prev.desk &&
+      prev.focus.floor === null &&
+      prev.focus.room === null &&
+      !prev.visit
+        ? prev
+        : { focus: overview },
+    );
     selectionStore?.set({ actorId: null, roomId: null });
+    const currentHash = parseStudioHash(location.hash);
+    if (currentHash.view === "#tower" && currentHash.hasSelectionParams) {
+      expectedSyncHash.current = "#tower";
+      void navigate(location.pathname + "#tower", { replace: true });
+    }
   }, [
     building.slots,
     building.suites,
     handoffKey,
+    location.hash,
+    location.pathname,
+    navigate,
     ready,
     resolvedSelection?.actorId,
     resolvedSelection?.roomId,
@@ -772,10 +883,15 @@ function Headquarters({
             <Link
               className={pill}
               onClick={() => {
-                syncSelection({
-                  actorId: actor?.id ?? null,
-                  roomId: actor?.room ?? current.room ?? null,
-                });
+                // Only publish active selection (actor or explicitly chosen
+                // room) — never republish retained camera focus after a desk
+                // invalidation closed the card.
+                const nextSelection: StudioSelectionHandoff = actor
+                  ? { actorId: actor.id, roomId: actor.room }
+                  : explicitRoomSelection.current && current.room
+                    ? { actorId: null, roomId: current.room }
+                    : { actorId: null, roomId: null };
+                syncSelection(nextSelection);
               }}
               to={location.pathname}
             >
@@ -783,8 +899,10 @@ function Headquarters({
             </Link>
             <Link
               className={pill}
-              onClick={() => {
-                selectionStore?.set({ actorId: null, roomId: null });
+              onClick={(event) => {
+                if (isUnmodifiedPrimaryClick(event)) {
+                  selectionStore?.set({ actorId: null, roomId: null });
+                }
               }}
               to="#canvas"
             >

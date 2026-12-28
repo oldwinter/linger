@@ -1,6 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import {
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+} from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
 import { LiveStudioPage } from "../live-studio/live-studio-page";
 import { createStudioSelectionStore } from "../live-studio/studio-hash";
@@ -705,6 +711,149 @@ it("clears shared selection store immediately when a selected desk resolves or a
     app.rerender(view());
     expect(screen.queryByTestId("tower-card")).toBeNull();
     expect(store.get()).toEqual({ actorId: null, roomId: null });
+  } finally {
+    app.unmount();
+  }
+});
+
+it("defers provisional member_preview handoff until authoritative ready, consumes invalidations once, guards history Back, normalizes canonical URLs, and ignores modified Canvas clicks", () => {
+  const store = createStudioSelectionStore({ actorId: "a", roomId: "Design" });
+  const state = {
+    ready: false,
+    workActive: false,
+    snapshotActorIds: new Set(["a", "b"]),
+  };
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout) =>
+      ({
+        building: plan(
+          {
+            people: [
+              { name: "Nova", id: "a", outfit: "codex" },
+              { name: "Lyra", id: "b", outfit: "claude" },
+            ],
+            rooms: [
+              { id: "Design", title: "Design", state: "idle", members: ["a"] },
+              {
+                id: "Research",
+                title: "Research",
+                state: "idle",
+                members: ["b"],
+              },
+            ],
+            signals: state.workActive
+              ? [{ actor: "a", room: "Design", state: "working", work: "wa" }]
+              : [],
+            home: "Home",
+          },
+          layout,
+        ),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+        ready: state.ready,
+        snapshotActorIds: state.snapshotActorIds,
+      }) as unknown as ReturnType<typeof tower.useTower>,
+  );
+
+  let nav!: (to: string) => void;
+  let currentHash = "";
+  function Harness() {
+    const navigate = useNavigate();
+    const loc = useLocation();
+    nav = (to) => {
+      void navigate(to);
+    };
+    currentHash = loc.hash;
+    return (
+      <AgentTowerView StudioApprovalDrawer={Drawer} selectionStore={store} />
+    );
+  }
+
+  const app = render(
+    <MemoryRouter
+      initialEntries={["/t/north/studio#tower?actor=a&room=Design"]}
+    >
+      <Routes>
+        <Route path="/t/:tenantId/studio" element={<Harness />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  try {
+    // 1. P2-R3-01: Provisional member_preview while ready=false MUST NOT lock a workless desk.
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+
+    // 2. Authoritative ready arrives with active work `wa`: selects Nova/wa.
+    state.ready = true;
+    state.workActive = true;
+    app.rerender(
+      <MemoryRouter
+        initialEntries={["/t/north/studio#tower?actor=a&room=Design"]}
+      >
+        <Routes>
+          <Route path="/t/:tenantId/studio" element={<Harness />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova");
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Design" });
+
+    // 3. `wa` finishes leaving Nova idle: card closes, store clears, URL strips to #tower,
+    //    and clicking 2D tab does NOT republish retained camera focus (`Design`).
+    state.workActive = false;
+    app.rerender(
+      <MemoryRouter
+        initialEntries={["/t/north/studio#tower?actor=a&room=Design"]}
+      >
+        <Routes>
+          <Route path="/t/:tenantId/studio" element={<Harness />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+    expect(currentHash).toBe("#tower");
+
+    // 4. P2-R3-03: Navigating while mounted to a valid #tower?actor=b&room=Research
+    //    after a prior invalidation MUST NOT be stripped by sticky invalidation state!
+    act(() => nav("/t/north/studio#tower?actor=b&room=Research"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    expect(currentHash).toBe("#tower?actor=b&room=Research");
+    expect(store.get()).toEqual({ actorId: "b", roomId: "Research" });
+
+    // 5. P3-R3-02: Modified Cmd+click on Canvas link must NOT clear selectionStore.
+    fireEvent.click(screen.getByRole("link", { name: "Canvas" }), {
+      metaKey: true,
+    });
+    expect(store.get()).toEqual({ actorId: "b", roomId: "Research" });
+
+    // 6. P2-R3-05: Navigating to mismatched room (#tower?actor=b&room=Design)
+    //    resolves canonically to Research and normalizes the URL + store.
+    act(() => nav("/t/north/studio#tower?actor=b&room=Design"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    expect(store.get()).toEqual({ actorId: "b", roomId: "Research" });
+    expect(currentHash).toBe("#tower?actor=b&room=Research");
+
+    // 7. P2-R3-05: Navigating to absent actor (#tower?actor=gone&room=Research)
+    //    closes Lyra's card, clears store, and strips stale URL params together.
+    act(() => nav("/t/north/studio#tower?actor=gone&room=Research"));
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+    expect(currentHash).toBe("#tower");
+
+    // 8. P2-R3-04: History Back to older #tower?actor=a&room=Design after `wa`
+    //    was invalidated does NOT reopen idle Nova and strips the stale URL.
+    act(() => nav("/t/north/studio#tower?actor=a&room=Design"));
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+    expect(currentHash).toBe("#tower");
   } finally {
     app.unmount();
   }

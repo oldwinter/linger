@@ -31,6 +31,7 @@ import { liveStudioMessages as m } from "./live-studio.messages";
 import {
   buildTowerHash,
   createStudioSelectionStore,
+  isUnmodifiedPrimaryClick,
   parseStudioHash,
   type StudioSelectionHandoff,
   type StudioSelectionStore,
@@ -155,14 +156,20 @@ export function LiveStudioPage() {
   );
 
   // Synchronize route-driven hash transitions:
-  // - Entering plain #canvas (click or browser history) clears shared selection
-  //   so returning to #tower or 2D never resurrects an old selection.
-  // - Navigating to parameterized #tower?actor=...&room=... while mounted syncs
-  //   the shared selection so keyboard view toggles (Ctrl/Cmd+Shift+O) follow it.
+  // - Entering plain #canvas (click or browser history) always clears shared
+  //   selection so returning to #tower or 2D never resurrects an old selection.
+  // - While Tower is NOT yet mounted (e.g. still lazy-loading), seed pending
+  //   URL intent so immediate shortcut toggles stay responsive; once Tower IS
+  //   mounted, Tower owns canonical resolution/rejection and publishes directly
+  //   to `selectionStore`.
   useEffect(() => {
     if (hashView === "#canvas") {
       selectionStore.set({ actorId: null, roomId: null });
-    } else if (hashView === "#tower" && hasHashSelection) {
+    } else if (
+      hashView === "#tower" &&
+      hasHashSelection &&
+      !selectionStore.isTowerMounted()
+    ) {
       selectionStore.set({
         actorId: hashSelection.actorId ?? null,
         roomId: hashSelection.roomId ?? null,
@@ -188,6 +195,7 @@ export function LiveStudioPage() {
       if (!current.actorId && !current.roomId) return;
       let nextActorId = current.actorId ?? null;
       let nextRoomId = current.roomId ?? null;
+      let nextRoomCleared = Boolean(current.roomCleared);
       if (nextActorId) {
         const snapState =
           queryClient.getQueryState<LiveStudioSnapshotResponse>(snapshotKey);
@@ -198,6 +206,7 @@ export function LiveStudioPage() {
         ) {
           nextActorId = null;
           nextRoomId = null;
+          nextRoomCleared = false;
         }
       }
       if (nextRoomId) {
@@ -212,13 +221,19 @@ export function LiveStudioPage() {
           )
         ) {
           nextRoomId = null;
+          nextRoomCleared = Boolean(nextActorId);
         }
       }
       if (
         nextActorId !== (current.actorId ?? null) ||
-        nextRoomId !== (current.roomId ?? null)
+        nextRoomId !== (current.roomId ?? null) ||
+        nextRoomCleared !== Boolean(current.roomCleared)
       ) {
-        selectionStore.set({ actorId: nextActorId, roomId: nextRoomId });
+        selectionStore.set({
+          actorId: nextActorId,
+          roomId: nextRoomId,
+          ...(nextRoomCleared ? { roomCleared: true } : {}),
+        });
       }
     };
     pruneInvalidSelection();
@@ -239,6 +254,7 @@ export function LiveStudioPage() {
         : {
             actorId: sharedSelection.actorId ?? null,
             roomId: sharedSelection.roomId ?? null,
+            ...(sharedSelection.roomCleared ? { roomCleared: true } : {}),
           },
     [
       hasHashSelection,
@@ -321,6 +337,9 @@ function StudioCards({
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(
     () => initialSelection.roomId ?? null,
   );
+  const [roomCleared, setRoomCleared] = useState<boolean>(() =>
+    Boolean(initialSelection.roomCleared),
+  );
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [resolvedNotice, setResolvedNotice] = useState<string | null>(null);
   const timelapseHandleRef = useRef<StudioTimelapseHandle>(null);
@@ -363,16 +382,19 @@ function StudioCards({
   if (hasAuthoritativeSnapshot && selectedActorId && !selectedAgent) {
     setSelectedActorId(null);
     setSelectedRoomId(null);
+    setRoomCleared(false);
   }
 
   // Also reflect external room pruning (e.g. room archived/deleted) from the
-  // shared selection store when no actor is selected or room was cleared.
+  // shared selection store, marking `roomCleared` so we never reconstruct the
+  // removed room from a stale snapshot's `selectedAgent.room_id`.
   if (
-    selectedRoomId &&
+    (selectedRoomId || (!roomCleared && initialSelection.roomCleared)) &&
     initialSelection.roomId === null &&
     (selectedActorId ?? null) === (initialSelection.actorId ?? null)
   ) {
-    setSelectedRoomId(null);
+    if (selectedRoomId) setSelectedRoomId(null);
+    if (initialSelection.roomCleared && !roomCleared) setRoomCleared(true);
   }
 
   const selectActor = useCallback(
@@ -380,6 +402,7 @@ function StudioCards({
       const nextRoomId = nextActorId ? (roomId ?? null) : null;
       setSelectedActorId(nextActorId);
       setSelectedRoomId(nextRoomId);
+      setRoomCleared(false);
       onSelectionChange({
         actorId: nextActorId,
         roomId: nextRoomId,
@@ -397,16 +420,24 @@ function StudioCards({
   // Preserve the incoming roomId alongside a valid actorId (e.g., sibling
   // station in a different room than snapshot's representative room_id) as
   // well as room-only selections until explicitly changed in 2D or confirmed
-  // removed.
+  // removed. Never reconstruct an explicitly cleared/removed room from
+  // `selectedAgent.room_id`.
   const viewHandoff = useMemo<StudioSelectionHandoff>(() => {
     if (hasAuthoritativeSnapshot && selectedActorId && !selectedAgent) {
       return { actorId: null, roomId: null };
     }
     const actorId = selectedAgent?.actor_id ?? selectedActorId ?? null;
-    const roomId = selectedRoomId ?? selectedAgent?.room_id ?? null;
-    return { actorId, roomId };
+    const roomId = roomCleared
+      ? null
+      : (selectedRoomId ?? selectedAgent?.room_id ?? null);
+    return {
+      actorId,
+      roomId,
+      ...(roomCleared ? { roomCleared: true } : {}),
+    };
   }, [
     hasAuthoritativeSnapshot,
+    roomCleared,
     selectedActorId,
     selectedAgent,
     selectedRoomId,
@@ -453,8 +484,10 @@ function StudioCards({
           <Link
             aria-label={t(cm.canvasEntryAria)}
             className="ml-auto rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
-            onClick={() => {
-              selectionStore.set({ actorId: null, roomId: null });
+            onClick={(event) => {
+              if (isUnmodifiedPrimaryClick(event)) {
+                selectionStore.set({ actorId: null, roomId: null });
+              }
             }}
             to="#canvas"
           >
