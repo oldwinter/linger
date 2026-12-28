@@ -22,6 +22,7 @@ import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -5850,6 +5851,287 @@ class WorldRadioTransportSecurityTest {
             assertFalse(h.coordinator.hasPendingPlayIntentForTest())
             assertFalse(h.coordinator.hasPendingConnectionForTest())
             assertTrue(staleConn.canceled)
+        }
+    }
+
+    @Test
+    fun `cachedPlayerStoppedWhenOfflineFlipsBetweenSampleAndPlayCommit`() {
+        // [R16 P2-1] Play A on a connected cached controller (PLAYING) -> user selects B while online
+        // sample returns true -> background network callback publishes offline AFTER sample and BEFORE
+        // the BUFFERING CAS commits -> cached player MUST receive 1 stopAndClear call, UI shows B +
+        // OFFLINE_BLOCKED (and IDLE after reconnect), and A does NOT keep playing!
+        val stationA = testStation("st-a", "Station A", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Station B", "https://origin.radio.test/b.mp3")
+
+        val base = MutableStateFlow(
+            WorldRadioUiState(
+                isOnline = true,
+                allStations = listOf(stationA, stationB),
+                filteredStations = listOf(stationA, stationB),
+                currentStation = stationA,
+            ),
+        )
+        val flow = InterceptingMutableStateFlow(base)
+        val h = CoordinatorTestHarness(listOf(stationA, stationB), customStateFlow = flow)
+
+        // Start A on a connected cached controller and reach PLAYING.
+        h.coordinator.requestPlayStation(stationA)
+        val genA = h.coordinator.activeStreamGeneration
+        val ctrlA = FakeMediaControllerHandle()
+        h.connections.single().completeSuccess(ctrlA)
+        WorldRadioPlaybackBus.updatePlayerSnapshot(
+            playbackState = Player.STATE_READY,
+            isPlaying = true,
+            playWhenReady = true,
+            expectedGeneration = genA,
+        )
+        h.coordinator.handleBusSnapshot(WorldRadioPlaybackBus.state.value)
+        assertEquals(WorldRadioPlaybackStatus.PLAYING, h.state.value.playbackStatus)
+        assertTrue(h.timersActive)
+        assertEquals(0, ctrlA.stoppedCount)
+        assertEquals(listOf("st-a"), ctrlA.playedCalls.map { it.first.stationUuid })
+
+        // User selects B while sampleOnlineConnectivity() still returns true; offline lands BEFORE
+        // beginHttpsStationPlay's BUFFERING CAS commits!
+        flow.onBeforeCompareAndSet = { _, _ ->
+            h.networkOnline = false
+            h.coordinator.applyNetworkOnlineState(false)
+        }
+        h.coordinator.requestPlayStation(stationB, resetRetries = true)
+
+        assertEquals("Previous cached player MUST be stopped once", 1, ctrlA.stoppedCount)
+        assertEquals("Station B must NOT be dispatched while offline", listOf("st-a"), ctrlA.playedCalls.map { it.first.stationUuid })
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h.state.value.playbackStatus)
+        assertEquals(WorldRadioPlaybackReason.OFFLINE_AIRGAPPED, h.state.value.playbackReason)
+        assertEquals(WorldRadioNetworkMode.OFFLINE_BLOCKED, h.state.value.networkMode)
+        assertNotEquals(genA, h.coordinator.activeStreamGeneration)
+        assertFalse(WorldRadioPlaybackBus.state.value.streamActive)
+        assertFalse(h.watchdogActive)
+        assertFalse(h.timersActive)
+
+        // Reconnect online: UI cleanly shows B in IDLE while A remains stopped.
+        h.networkOnline = true
+        h.coordinator.onNetworkOnlineChanged(true)
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        assertEquals(1, ctrlA.stoppedCount)
+        assertFalse(h.timersActive)
+
+        // Control: ambient mode active + offline flips between sample and BUFFERING CAS -> preserves AMBIENT_LOCAL!
+        WorldRadioPlaybackBus.resetForTests()
+        val ambBase = MutableStateFlow(
+            WorldRadioUiState(
+                isOnline = true,
+                allStations = listOf(stationA, stationB),
+                filteredStations = listOf(stationA, stationB),
+                currentStation = stationA,
+            ),
+        )
+        val ambFlow = InterceptingMutableStateFlow(ambBase)
+        val hAmb = CoordinatorTestHarness(listOf(stationA, stationB), customStateFlow = ambFlow)
+        assertTrue(hAmb.coordinator.switchToAmbientLocal { true })
+        ambFlow.onBeforeCompareAndSet = { _, _ ->
+            hAmb.networkOnline = false
+            hAmb.coordinator.applyNetworkOnlineState(false)
+        }
+        hAmb.coordinator.requestPlayStation(stationB, resetRetries = true)
+        assertEquals(stationB, hAmb.state.value.currentStation)
+        assertTrue(hAmb.state.value.ambientPlaying)
+        assertEquals(WorldRadioPlaybackStatus.AMBIENT_LOCAL, hAmb.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.LOCAL_AMBIENT, hAmb.state.value.networkMode)
+        assertTrue(hAmb.timersActive)
+    }
+
+    @Test
+    fun `offlineTunerSubmissionRetiresPendingBindForPreviousStation`() {
+        // [R16 P2-2] A's controller bind is pending -> publish offline -> submit tuner query matching
+        // only B BEFORE queued connectivity reconciliation -> publish online & drain reconciliations ->
+        // complete A's old future at +1s -> B stays selected in IDLE with 0 plays of A and conn1 canceled!
+        val stationA = testStation("st-a", "Tokyo Jazz", "https://origin.radio.test/a.mp3")
+        val stationB = testStation("st-b", "Berlin Ambient", "https://origin.radio.test/b.mp3")
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB))
+        h.coordinator.requestPlayStation(stationA)
+        val genA = h.coordinator.activeStreamGeneration
+        assertTrue(h.coordinator.hasPendingPlayIntentForTest())
+        assertTrue(h.coordinator.hasPendingConnectionForTest())
+        val conn1 = h.connections.single()
+
+        // Publish offline on background path, then submit tuner query matching only B BEFORE reconciliation!
+        h.networkOnline = false
+        h.coordinator.applyNetworkOnlineState(false)
+        h.coordinator.applyFilteredStations(filtered = listOf(stationB), selectFirstIfMissing = false)
+        h.coordinator.submitTunerSelection(stationB)
+
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.OFFLINE_BLOCKED, h.state.value.playbackStatus)
+        assertFalse("Offline tuner submission must retire A's pendingPlayRequest", h.coordinator.hasPendingPlayIntentForTest())
+        assertFalse("Offline tuner submission must detach A's pendingConnection", h.coordinator.hasPendingConnectionForTest())
+        assertTrue("Offline tuner submission must cancel A's pendingConnection", conn1.canceled)
+        assertFalse(h.watchdogActive)
+        assertNotEquals(genA, h.coordinator.activeStreamGeneration)
+        assertFalse(WorldRadioPlaybackBus.state.value.streamActive)
+        val samplesAfterOfflineTuner = h.connectivitySamplesCount
+
+        // Publish online and drain both queued reconciliations -> B stays selected in IDLE, 0 resamples.
+        h.networkOnline = true
+        h.coordinator.applyNetworkOnlineState(true)
+        h.coordinator.reconcileConnectivityOnMain()
+        h.coordinator.reconcileConnectivityOnMain()
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        assertEquals(samplesAfterOfflineTuner, h.connectivitySamplesCount)
+        assertFalse(h.watchdogActive)
+
+        // +1s later, A's old future completes: MUST release handle, dispatch 0 plays, and keep B selected!
+        val ctrlA = FakeMediaControllerHandle()
+        conn1.completeSuccess(ctrlA)
+        assertTrue(ctrlA.released)
+        assertTrue("A's old future must NEVER start playing A after offline tuner selection of B", ctrlA.playedCalls.isEmpty())
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+    }
+
+    @Test
+    fun `dialSelectionWithoutAutoPlayDuringPendingBindRetiresPreviousBind`() {
+        // [R16 P2-3] A is binding (BUFFERING, pendingPlayRequest + pendingConnection active) ->
+        // dial/globe selects B with autoPlay=false -> A's pending request, connection, and watchdog
+        // MUST be retired/canceled immediately and UI shows B + IDLE (not stuck BUFFERING!) ->
+        // completing A's old future at +60s dispatches 0 plays of A and keeps B selected!
+        val stationA = testStation("st-a", "Tokyo Jazz", "https://origin.radio.test/a.mp3").copy(lat = 35.68, lon = 139.76)
+        val stationB = testStation("st-b", "London Soul", "https://origin.radio.test/b.mp3").copy(lat = 51.50, lon = -0.12)
+
+        val h = CoordinatorTestHarness(listOf(stationA, stationB))
+        h.coordinator.requestPlayStation(stationA)
+        val genA = h.coordinator.activeStreamGeneration
+        assertEquals(WorldRadioPlaybackStatus.BUFFERING, h.state.value.playbackStatus)
+        assertTrue(h.coordinator.hasPendingPlayIntentForTest())
+        assertTrue(h.coordinator.hasPendingConnectionForTest())
+        assertTrue(h.watchdogActive)
+        val connA = h.connections.single()
+
+        // Scrub dial / drag globe near London (station B) with autoPlay=false.
+        h.coordinator.tuneNearestToCoordinates(latDeg = 51.50, lonDeg = -0.12, autoPlay = false)
+
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals("Selecting B without autoPlay must not leave B stuck in BUFFERING", WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        assertEquals(WorldRadioNetworkMode.IDLE, h.state.value.networkMode)
+        assertFalse("A's pendingPlayRequest must be retired", h.coordinator.hasPendingPlayIntentForTest())
+        assertFalse("A's pendingConnection must be detached", h.coordinator.hasPendingConnectionForTest())
+        assertTrue("A's pendingConnection must be canceled", connA.canceled)
+        assertFalse("A's watchdog must be canceled", h.watchdogActive)
+        assertNotEquals(genA, h.coordinator.activeStreamGeneration)
+        assertFalse(WorldRadioPlaybackBus.state.value.streamActive)
+
+        // +60s later, A's old future resolves: MUST release handle and dispatch 0 plays of A!
+        val ctrlA = FakeMediaControllerHandle()
+        connA.completeSuccess(ctrlA)
+        assertTrue(ctrlA.released)
+        assertTrue(ctrlA.playedCalls.isEmpty())
+        assertEquals(stationB, h.state.value.currentStation)
+        assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+    }
+
+    @Test
+    fun `countryLockAndFavoritesFilterDuringPendingBindRetirePreviousBind`() {
+        // [R16 P2-3] Country lock or favorites-only filter switching currentStation from pending A to B
+        // MUST cleanly retire A's pending bind + watchdog, leave B in IDLE (never stuck BUFFERING
+        // without watchdog), and ignore A's old future resolving at +60s!
+        val stationA = testStation("st-a", "Berlin Beat", "https://origin.radio.test/a.mp3").copy(countryCode = "DE")
+        val stationB = testStation("st-b", "Tokyo Wave", "https://origin.radio.test/b.mp3").copy(countryCode = "JP")
+
+        // (1) Country lock switching from DE (station A) to JP (station B) while A is binding.
+        run {
+            WorldRadioPlaybackBus.resetForTests()
+            val h = CoordinatorTestHarness(listOf(stationA, stationB))
+            h.coordinator.requestPlayStation(stationA)
+            val genA = h.coordinator.activeStreamGeneration
+            assertTrue(h.coordinator.hasPendingPlayIntentForTest())
+            assertTrue(h.coordinator.hasPendingConnectionForTest())
+            assertTrue(h.watchdogActive)
+            val connA = h.connections.single()
+
+            h.state.value = h.state.value.copy(lockedCountryCode = "JP")
+            val match = WorldRadioCatalogEngine.filterStations(
+                stations = h.state.value.allStations,
+                prefs = h.state.value.prefs,
+                lockedCountryCode = "JP",
+                favoritesOnly = false,
+                tunerQuery = "",
+            )
+            h.coordinator.applyFilteredStations(filtered = match.stations, selectFirstIfMissing = true)
+
+            assertEquals(stationB, h.state.value.currentStation)
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+            assertFalse(h.coordinator.hasPendingPlayIntentForTest())
+            assertFalse(h.coordinator.hasPendingConnectionForTest())
+            assertTrue(connA.canceled)
+            assertFalse(h.watchdogActive)
+            assertNotEquals(genA, h.coordinator.activeStreamGeneration)
+            assertFalse(WorldRadioPlaybackBus.state.value.streamActive)
+
+            val ctrlA = FakeMediaControllerHandle()
+            connA.completeSuccess(ctrlA)
+            assertTrue(ctrlA.released)
+            assertTrue(ctrlA.playedCalls.isEmpty())
+            assertEquals(stationB, h.state.value.currentStation)
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        }
+
+        // (2) Favorites-only filter switching from non-favorite A to favorite B while A is binding.
+        run {
+            WorldRadioPlaybackBus.resetForTests()
+            val h = CoordinatorTestHarness(listOf(stationA, stationB))
+            val prefsWithFavB = WorldRadioPreferencesDto(favorites = listOf(stationB.toFavoriteDto()))
+            h.state.value = h.state.value.copy(prefs = prefsWithFavB)
+            h.coordinator.requestPlayStation(stationA)
+            val genA = h.coordinator.activeStreamGeneration
+            assertTrue(h.coordinator.hasPendingPlayIntentForTest())
+            assertTrue(h.coordinator.hasPendingConnectionForTest())
+            assertTrue(h.watchdogActive)
+            val connA = h.connections.single()
+
+            h.state.value = h.state.value.copy(favoritesOnly = true)
+            val match = WorldRadioCatalogEngine.filterStations(
+                stations = h.state.value.allStations,
+                prefs = prefsWithFavB,
+                lockedCountryCode = null,
+                favoritesOnly = true,
+                tunerQuery = "",
+            )
+            h.coordinator.applyFilteredStations(filtered = match.stations, selectFirstIfMissing = true)
+
+            assertEquals(stationB, h.state.value.currentStation)
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+            assertFalse(h.coordinator.hasPendingPlayIntentForTest())
+            assertFalse(h.coordinator.hasPendingConnectionForTest())
+            assertTrue(connA.canceled)
+            assertFalse(h.watchdogActive)
+            assertNotEquals(genA, h.coordinator.activeStreamGeneration)
+            assertFalse(WorldRadioPlaybackBus.state.value.streamActive)
+
+            val ctrlA = FakeMediaControllerHandle()
+            connA.completeSuccess(ctrlA)
+            assertTrue(ctrlA.released)
+            assertTrue(ctrlA.playedCalls.isEmpty())
+            assertEquals(stationB, h.state.value.currentStation)
+            assertEquals(WorldRadioPlaybackStatus.IDLE, h.state.value.playbackStatus)
+        }
+
+        // (3) Control: filter that keeps A selected (A is in JP) leaves A's active bind untouched!
+        run {
+            WorldRadioPlaybackBus.resetForTests()
+            val h = CoordinatorTestHarness(listOf(stationA, stationB))
+            h.coordinator.requestPlayStation(stationB)
+            val connB = h.connections.single()
+            h.coordinator.applyFilteredStations(filtered = listOf(stationB), selectFirstIfMissing = true)
+            assertEquals(stationB, h.state.value.currentStation)
+            assertEquals(WorldRadioPlaybackStatus.BUFFERING, h.state.value.playbackStatus)
+            assertTrue(h.coordinator.hasPendingPlayIntentForTest())
+            assertTrue(h.coordinator.hasPendingConnectionForTest())
+            assertFalse(connB.canceled)
+            assertTrue(h.watchdogActive)
         }
     }
 
