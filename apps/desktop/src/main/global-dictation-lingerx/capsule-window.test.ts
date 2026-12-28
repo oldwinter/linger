@@ -89,6 +89,21 @@ describe("Global Dictation floating capsule window geometry & options", () => {
       expect(opts.webPreferences?.nodeIntegration).toBe(false);
       expect(opts.transparent).toBe(platform !== "linux");
     }
+
+    expect(DICTATION_CAPSULE_COMPACT_SIZE).toEqual({ width: 348, height: 52 });
+    expect(DICTATION_CAPSULE_EXPANDED_SIZE).toEqual({
+      width: 440,
+      height: 164,
+    });
+    const localizedOpts = dictationCapsuleWindowOptions(
+      "darwin",
+      "/app/preload/capsule.cjs",
+      "linger-global-dictation",
+      { x: 0, y: 0, width: 1440, height: 900 },
+      undefined,
+      "LingerX Custom Title",
+    );
+    expect(localizedOpts.title).toBe("LingerX Custom Title");
   });
 });
 

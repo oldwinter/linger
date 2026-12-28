@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { dialogMessages } from "../main/dialogs.messages.js";
 import { gatewayMessages } from "../shell/gateway.messages.js";
+import { globalDictationCapsuleMessages } from "../shell/global-dictation-capsule-lingerx.messages.js";
 import { hudIslandMessages } from "../shell/hud-island.messages.js";
 import { mobileCompanionMessages } from "../shell/mobile-companion.messages.js";
 import { offlineMessages } from "../shell/offline.messages.js";
@@ -241,6 +242,7 @@ describe("desktop message catalogs", () => {
 // namespace lacks would show as the bare name.
 describe.each([
   ["gateway.html", gatewayMessages],
+  ["global-dictation-capsule-lingerx.html", globalDictationCapsuleMessages],
   ["hud-island.html", hudIslandMessages],
   ["mobile-companion.html", mobileCompanionMessages],
   ["setup.html", setupMessages],
