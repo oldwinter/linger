@@ -309,6 +309,13 @@ time.sleep(0.12)
 				t.Fatal("child A never attached to darwin watcher")
 			}
 			w.syncBarrier(newLaunchGuardState())
+			if tc.mode == "immediate" {
+				// Ensure the already-running exitSampleLoop completes initial
+				// admission of child A before hook stalls w.loop and triggers
+				// exitA; otherwise CPU scheduling delay turns immediate mode
+				// into a doubly-stalled queue before A is admitted.
+				w.syncExitSampler(time.Second)
+			}
 
 			var holdOnce sync.Once
 			var setupErr string
@@ -604,5 +611,44 @@ func TestR9P2_6_InheritedNilEnvWithCustomDirPreservesPWDWhenSanitizing(t *testin
 	}
 	if ownedCmd.Env != nil {
 		t.Fatalf("expected caller cmd.Env to remain nil, got %v", ownedCmd.Env)
+	}
+}
+
+// TestR12_DarwinBarrierSingleSlowDrainPassWithEmptyQueueDoesNotMarkFloodGap
+// verifies that when a single handleEvents pass inside the barrier drain loop
+// exceeds darwinMaxBarrierDrainDuration under CPU load and leaves kq empty,
+// the final non-blocking probe confirms dn == 0 instead of falsely marking a
+// continuous event flood observation gap.
+func TestR12_DarwinBarrierSingleSlowDrainPassWithEmptyQueueDoesNotMarkFloodGap(t *testing.T) {
+	w, resume := setupIsolatedDarwinWatcherForR9Test(t)
+	defer closeDarwinWatcherForTest(w)()
+	resume()
+
+	var calls int
+	hook := func() {
+		calls++
+		switch calls {
+		case 1:
+			// Queue one event so pass 0 of the barrier drain loop runs
+			// handleEvents while leaving kq empty afterward.
+			_, _ = keventRetryEINTR(w.kq, []unix.Kevent_t{{
+				Ident:  darwinBarrierUserIdent,
+				Filter: unix.EVFILT_USER,
+				Fflags: unix.NOTE_TRIGGER,
+			}}, nil, nil)
+		case 2:
+			// Simulate a single slow handleEvents pass exceeding the barrier
+			// drain wall-time budget with zero subsequent events queued.
+			time.Sleep(darwinMaxBarrierDrainDuration + 15*time.Millisecond)
+		}
+	}
+	w.onBeforeHandleEvents.Store(&hook)
+	defer w.onBeforeHandleEvents.Store(nil)
+
+	guard := newLaunchGuardState()
+	w.syncBarrier(guard)
+
+	if guard.hasObservationGap() {
+		t.Fatalf("unexpected observation gap after single slow drain pass with empty kq: %v", guard.gapReason.Load())
 	}
 }

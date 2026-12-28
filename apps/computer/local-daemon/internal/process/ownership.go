@@ -559,8 +559,15 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	}
 	var cancelErrMu sync.Mutex
 	var cancelErr error
+	cancelDone := make(chan struct{}, 1)
 	if cmd.Cancel != nil {
 		cmd.Cancel = func() error {
+			defer func() {
+				select {
+				case cancelDone <- struct{}{}:
+				default:
+				}
+			}()
 			err := Signal(cmd, syscall.SIGKILL)
 			if err != nil && !errors.Is(err, os.ErrProcessDone) {
 				cancelErrMu.Lock()
@@ -617,19 +624,42 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 				stopErr = errors.Join(stopErr, err)
 			}
 			mergeCancelErr()
+			// Wait for cmd.Wait() to finish while also observing any concurrent
+			// cmd.Cancel() error (for example when cmd.Cancel froze root and
+			// killed children before grace.C saw a single-process group and
+			// cmd.Cancel's deferred SIGCONT rollback error arrives shortly
+			// afterward). Once stopErr != nil, bound post-SIGKILL wait so a
+			// permanently stopped root can never hang Run indefinitely.
+			var postWait *time.Timer
+			var postWaitC <-chan time.Time
+			armPostWait := func() {
+				if postWait == nil {
+					postWait = time.NewTimer(250 * time.Millisecond)
+					postWaitC = postWait.C
+				}
+			}
 			if stopErr != nil {
-				// Bound the post-SIGKILL wait when termination or SIGCONT
-				// rollback failed so a permanently stopped root cannot hang
-				// Run indefinitely before cleanup/ownership retention runs.
-				postWait := time.NewTimer(250 * time.Millisecond)
+				armPostWait()
+			}
+		waitLoop:
+			for {
 				select {
 				case <-finished:
-				case <-postWait.C:
+					mergeCancelErr()
+					break waitLoop
+				case <-cancelDone:
+					mergeCancelErr()
+					if stopErr != nil {
+						armPostWait()
+					}
+				case <-postWaitC:
+					mergeCancelErr()
 					rootWaitTimedOut = true
+					break waitLoop
 				}
+			}
+			if postWait != nil {
 				postWait.Stop()
-			} else {
-				<-finished
 			}
 		}
 		grace.Stop()

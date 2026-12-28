@@ -2586,7 +2586,7 @@ func (w *darwinKqueueWatcher) handleEvents(events []unix.Kevent_t) (sawUser bool
 				// proof availability does not depend on goroutine scheduling
 				// order between w.loop and exitSampleLoop.
 				syncedExitSampler = true
-				w.syncExitSampler(5 * time.Millisecond)
+				w.syncExitSampler(50 * time.Millisecond)
 				s, ok = w.takeExitSample(entry.pid, entry.startAbs)
 			}
 			if ok {
@@ -2944,7 +2944,8 @@ func (w *darwinKqueueWatcher) loop(kq int) {
 			drainDeadline := time.Now().Add(darwinMaxBarrierDrainDuration)
 			var coveredSeq uint64
 			drainedCleanly := false
-			for pass := 0; pass < darwinMaxBarrierDrainPasses; pass++ {
+			budgetExhausted := false
+			for pass := 0; ; pass++ {
 				w.barrierMu.Lock()
 				preDrainSeq := w.barrierSeq
 				w.barrierMu.Unlock()
@@ -2972,7 +2973,7 @@ func (w *darwinKqueueWatcher) loop(kq int) {
 								if drainSawUser {
 									sawUser = true
 								}
-								if !time.Now().Before(drainDeadline) {
+								if budgetExhausted || pass+1 >= darwinMaxBarrierDrainPasses || !time.Now().Before(drainDeadline) {
 									break
 								}
 								continue
@@ -2990,8 +2991,15 @@ func (w *darwinKqueueWatcher) loop(kq int) {
 				if drainSawUser {
 					sawUser = true
 				}
-				if !time.Now().Before(drainDeadline) {
+				if budgetExhausted {
 					break
+				}
+				if pass+1 >= darwinMaxBarrierDrainPasses || !time.Now().Before(drainDeadline) {
+					// Perform one final non-blocking probe on the next
+					// iteration so a single slow handleEvents pass under CPU
+					// load does not report a continuous event flood when kq is
+					// already empty.
+					budgetExhausted = true
 				}
 			}
 			if !drainedCleanly {

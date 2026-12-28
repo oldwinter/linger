@@ -683,12 +683,12 @@ time.sleep(30)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		// Root forks child1 -> grandchild in root's PGID and exits cleanly
-		// while child1 and grandchild sleep briefly (150ms). Because root has
+		// while child1 and grandchild sleep briefly (500ms). Because root has
 		// already exited, pass 0 enters deliverPerPIDOrderedSignals with
 		// eligible=[grandchild, child1], fails SIGSTOP on child1 (recording
-		// errParentFreezeFailed into stopErr), and then child1 + grandchild
-		// exit cleanly so WaitEmpty sees groupEmpty==true. Run MUST NOT drop
-		// stopErr on the clean drain!
+		// errParentFreezeFailed into stopErr), and then pass 1 kills child1 +
+		// grandchild cleanly so WaitEmpty sees groupEmpty==true. Run MUST NOT
+		// drop stopErr on the clean drain!
 		dir := t.TempDir()
 		script := `
 import os, sys, time
@@ -699,7 +699,7 @@ if c1 == 0:
     if c2 == 0:
         with open(os.path.join(d, 'ready'), 'w') as f:
             f.write(str(os.getpid()))
-        time.sleep(0.15)
+        time.sleep(0.5)
         os._exit(0)
     os.waitpid(c2, 0)
     os._exit(0)
