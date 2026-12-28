@@ -36,13 +36,9 @@ func (s *CommentService) ReplyForAgent(ctx context.Context, input AgentReplyInpu
 		PrincipalID: "agent:" + input.AgentManagementID, ThreadID: input.ThreadID,
 		IdempotencyKey: input.IdempotencyKey, ParentCommentID: input.ParentCommentID,
 		Segments: input.Segments,
-	}, func(ctx context.Context, queries *store.Queries, threadID string, referenceActorIDs []string) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
-		scope, err := queries.GetRoomDocumentCommentReplyScope(ctx, threadID)
-		if err != nil {
-			return nil, err
-		}
+	}, func(ctx context.Context, queries *store.Queries, documentID string, referenceActorIDs []string) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
 		return prepareHumanAgentMentionReferences(
-			ctx, queries, scope.DocumentID, nil,
+			ctx, queries, documentID, nil,
 			mentionPrincipal{Kind: "agent", ID: input.AgentManagementID}, referenceActorIDs,
 		)
 	}, func(ctx context.Context, queries *store.Queries, threadID string) (replyAuthority, error) {

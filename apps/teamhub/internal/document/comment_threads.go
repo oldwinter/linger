@@ -131,13 +131,9 @@ func (s *CommentService) Reply(ctx context.Context, input ReplyInput) (CommentRe
 	return s.reply(ctx, replyMutationInput{
 		PrincipalID: input.AccountID, ThreadID: input.ThreadID, ParentCommentID: input.ParentCommentID,
 		Segments: input.Segments, DurableHead: input.DurableHead, CurrentContext: input.CurrentContext,
-	}, func(ctx context.Context, queries *store.Queries, threadID string, referenceActorIDs []string) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
-		scope, err := queries.GetRoomDocumentCommentReplyScope(ctx, threadID)
-		if err != nil {
-			return nil, err
-		}
+	}, func(ctx context.Context, queries *store.Queries, documentID string, referenceActorIDs []string) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
 		return prepareHumanAgentMentionReferences(
-			ctx, queries, scope.DocumentID, input.CurrentContext,
+			ctx, queries, documentID, input.CurrentContext,
 			mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
 		)
 	}, func(ctx context.Context, queries *store.Queries, threadID string) (replyAuthority, error) {
@@ -194,16 +190,22 @@ func (s *CommentService) reply(
 		}
 		return replay, nil
 	}
-	var referenceActors []store.ListCurrentRoomDocumentCommentReferenceActorsRow
-	if prepare != nil {
-		referenceActors, err = prepare(ctx, queries, input.ThreadID, referenceActorIDs)
-		if err != nil {
-			return CommentResult{}, err
-		}
-	}
 	authority, err := resolve(ctx, queries, input.ThreadID)
 	if err != nil {
 		return CommentResult{}, err
+	}
+	var referenceActors []store.ListCurrentRoomDocumentCommentReferenceActorsRow
+	if prepare != nil {
+		referenceActors, err = prepare(ctx, queries, authority.DocumentID, referenceActorIDs)
+		if err != nil {
+			return CommentResult{}, err
+		}
+		if len(referenceActors) > 0 {
+			authority, err = resolve(ctx, queries, input.ThreadID)
+			if err != nil {
+				return CommentResult{}, err
+			}
+		}
 	}
 	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
 	if err != nil {

@@ -37,17 +37,6 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 	}
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
-	scope, err := queries.GetRoomDocumentCommentMutationScope(ctx, input.CommentID)
-	if err != nil {
-		return CommentResult{}, err
-	}
-	referenceActors, err := prepareHumanAgentMentionReferences(
-		ctx, queries, scope.DocumentID, input.CurrentContext,
-		mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
-	)
-	if err != nil {
-		return CommentResult{}, err
-	}
 	authority, err := queries.GetRoomDocumentCommentMutationAuthority(ctx, store.GetRoomDocumentCommentMutationAuthorityParams{
 		AccountID: input.AccountID, CommentID: input.CommentID,
 	})
@@ -59,6 +48,27 @@ func (s *CommentService) Update(ctx context.Context, input UpdateInput) (Comment
 	}
 	if authority.DeletedAt.Valid || authority.VersionNumber != input.ExpectedVersion {
 		return CommentResult{}, ErrCommentConflict
+	}
+	referenceActors, err := prepareHumanAgentMentionReferences(
+		ctx, queries, authority.DocumentID, input.CurrentContext,
+		mentionPrincipal{Kind: "human", ID: input.AccountID}, referenceActorIDs,
+	)
+	if err != nil {
+		return CommentResult{}, err
+	}
+	if len(referenceActors) > 0 {
+		authority, err = queries.GetRoomDocumentCommentMutationAuthority(ctx, store.GetRoomDocumentCommentMutationAuthorityParams{
+			AccountID: input.AccountID, CommentID: input.CommentID,
+		})
+		if err != nil {
+			return CommentResult{}, err
+		}
+		if authority.CallerActorID != authority.AuthorActorID {
+			return CommentResult{}, ErrCommentForbidden
+		}
+		if authority.DeletedAt.Valid || authority.VersionNumber != input.ExpectedVersion {
+			return CommentResult{}, ErrCommentConflict
+		}
 	}
 	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.CallerActorID, input.CurrentContext)
 	if err != nil {
