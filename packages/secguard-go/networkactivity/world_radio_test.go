@@ -109,7 +109,11 @@ func TestSanitizeWorldRadioHost(t *testing.T) {
 }
 
 func TestRecordWorldRadioDownstreamAndBlocked(t *testing.T) {
-	l := &Ledger{nowMilli: func() int64 { return pinnedTimestampWithPort8443 }}
+	nextID, issuedIDs := newDeterministicTestIDs("feedface")
+	l := &Ledger{
+		nowMilli: func() int64 { return pinnedTimestampWithPort8443 },
+		newID:    nextID,
+	}
 	l.RecordWorldRadioDownstream("https://user:pw@ICE1.SomaFM.com:8000/groovesalad?token=leak#frag", 65536, "active")
 	l.RecordWorldRadioDownstream("ice1.somafm.com", 4096, "done")
 	l.RecordWorldRadioDownstream("bad host !!", -10, "error")
@@ -162,7 +166,7 @@ func TestRecordWorldRadioDownstreamAndBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	secrets := []string{"user", "pw", "groovesalad", "leak", "frag", "secret", "nope", "8000", "8443"}
-	assertNoSensitiveLeaks(t, encoded, secrets, pinnedTimestampWithPort8443)
+	assertNoSensitiveLeaks(t, encoded, secrets, pinnedTimestampWithPort8443, issuedIDs())
 }
 
 func TestDeviceWorldRadioConvenienceWrappers(t *testing.T) {

@@ -30,7 +30,8 @@ func TestStreamRedirectRetryAndMinimization(t *testing.T) {
 		_, _ = io.WriteString(w, "world")
 	}))
 	defer srv.Close()
-	l := &Ledger{}
+	nextID, issuedIDs := newDeterministicTestIDs("cafebabe")
+	l := &Ledger{newID: nextID}
 	ctx := l.WithScope(context.Background(), Scope{Owner: "account", Room: "r", Turn: "turn"}, nil)
 	c := &http.Client{Transport: ServerTransport(nil, "model", "prompt")}
 	for i := 0; i < 2; i++ {
@@ -63,7 +64,7 @@ func TestStreamRedirectRetryAndMinimization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertNoSensitiveLeaks(t, b, []string{"secret", "private", "prompt text", "hello", "Authorization", "account", "second", "pdf"}, 0)
+	assertNoSensitiveLeaks(t, b, []string{"secret", "private", "prompt text", "hello", "Authorization", "account", "second", "pdf"}, 0, issuedIDs())
 	if len(l.Snapshot("other")) != 0 {
 		t.Error("leaked account activity")
 	}

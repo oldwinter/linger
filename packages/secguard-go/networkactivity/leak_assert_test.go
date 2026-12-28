@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -28,18 +29,52 @@ type rawSpanReplacement struct {
 	replacement string
 }
 
+// newDeterministicTestIDs returns a race-safe deterministic 24-char lowercase
+// hex event ID generator for Ledger.newID along with a snapshot getter of all
+// IDs issued so far.
+func newDeterministicTestIDs(prefixHex string) (func() string, func() []string) {
+	var mu sync.Mutex
+	var issued []string
+	seq := 0
+	next := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		seq++
+		id := fmt.Sprintf("%s%016x", prefixHex, seq)
+		issued = append(issued, id)
+		return id
+	}
+	snapshot := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), issued...)
+	}
+	return next, snapshot
+}
+
 // assertNoSensitiveLeaks fails the test if encoded JSON events contain any
 // forbidden substring outside strictly validated top-level "at" integer
-// millisecond timestamps and 24-hex "id" nonces. When expectedAt > 0, every
-// event's "at" value must equal expectedAt exactly.
-func assertNoSensitiveLeaks(t *testing.T, encoded []byte, forbidden []string, expectedAt int64) {
+// millisecond timestamps and provenance-matched 24-hex "id" nonces. When
+// expectedAt > 0, every event's "at" value must equal expectedAt exactly. When
+// expectedIDs is non-empty, every event's "id" must match an expected ID to be
+// exempted; when expectedIDs is nil/empty, "id" is never exempted from leak
+// scanning.
+func assertNoSensitiveLeaks(t *testing.T, encoded []byte, forbidden []string, expectedAt int64, expectedIDs []string) {
 	t.Helper()
-	if err := checkEncodedEventsForLeaks(encoded, forbidden, expectedAt); err != nil {
+	if err := checkEncodedEventsForLeaks(encoded, forbidden, expectedAt, expectedIDs); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func checkEncodedEventsForLeaks(encoded []byte, forbidden []string, expectedAt int64) error {
+func checkEncodedEventsForLeaks(encoded []byte, forbidden []string, expectedAt int64, expectedIDs []string) error {
+	allowedIDs := make(map[string]struct{}, len(expectedIDs))
+	for _, expectedID := range expectedIDs {
+		if !isEventNonceHexID(expectedID) {
+			return fmt.Errorf("expected ID %q must be a 24-char lowercase hex nonce", expectedID)
+		}
+		allowedIDs[expectedID] = struct{}{}
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(encoded))
 	dec.UseNumber()
 
@@ -54,7 +89,7 @@ func checkEncodedEventsForLeaks(encoded []byte, forbidden []string, expectedAt i
 	var replacements []rawSpanReplacement
 	eventIdx := 0
 	for dec.More() {
-		if err := validateEventObjectForLeaks(dec, encoded, forbidden, expectedAt, eventIdx, &replacements); err != nil {
+		if err := validateEventObjectForLeaks(dec, encoded, forbidden, expectedAt, allowedIDs, eventIdx, &replacements); err != nil {
 			return err
 		}
 		eventIdx++
@@ -98,6 +133,7 @@ func validateEventObjectForLeaks(
 	encoded []byte,
 	forbidden []string,
 	expectedAt int64,
+	allowedIDs map[string]struct{},
 	eventIdx int,
 	replacements *[]rawSpanReplacement,
 ) error {
@@ -178,7 +214,14 @@ func validateEventObjectForLeaks(
 			if err != nil {
 				return fmt.Errorf("event[%d].id raw span: %w", eventIdx, err)
 			}
-			*replacements = append(*replacements, rawSpanReplacement{start: start, end: end, replacement: `""`})
+			if len(allowedIDs) > 0 {
+				if _, ok := allowedIDs[idStr]; !ok {
+					return fmt.Errorf("event[%d].id = %q is not in expected event IDs", eventIdx, idStr)
+				}
+				*replacements = append(*replacements, rawSpanReplacement{start: start, end: end, replacement: `""`})
+			} else if err := checkStringForLeaks(idStr, forbidden, fmt.Sprintf("event[%d].id", eventIdx)); err != nil {
+				return err
+			}
 		default:
 			if err := validateNestedValueForLeaks(dec, forbidden, fmt.Sprintf("event[%d].%s", eventIdx, key)); err != nil {
 				return err

@@ -97,6 +97,8 @@ type Ledger struct {
 	nextSinkID uint64
 	sinks      []sinkEntry
 	nowMilli   func() int64
+	newID      func() string
+	mappedIDs  map[string]string
 }
 
 func (l *Ledger) currentTimeMilli() int64 {
@@ -104,6 +106,41 @@ func (l *Ledger) currentTimeMilli() int64 {
 		return l.nowMilli()
 	}
 	return time.Now().UnixMilli()
+}
+
+func (l *Ledger) nextEventID() string {
+	if l == nil {
+		return newEventID()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.newID == nil {
+		return newEventID()
+	}
+	id := l.newID()
+	if l.mappedIDs == nil {
+		l.mappedIDs = make(map[string]string)
+	}
+	l.mappedIDs[id] = id
+	return id
+}
+
+func (l *Ledger) resolveEventIDLocked(existing string) string {
+	if l.newID == nil {
+		return existing
+	}
+	if mapped, ok := l.mappedIDs[existing]; ok {
+		return mapped
+	}
+	id := l.newID()
+	if l.mappedIDs == nil {
+		l.mappedIDs = make(map[string]string)
+	}
+	if existing != "" {
+		l.mappedIDs[existing] = id
+	}
+	l.mappedIDs[id] = id
+	return id
 }
 
 type key struct{}
@@ -179,7 +216,7 @@ func (l *Ledger) RecordBlockedWithReason(scope Scope, source, kind, targetHost, 
 		cleanedHost = sanitizeWorldRadioHost(targetHost)
 	}
 	l.record(Event{
-		ID:       newEventID(),
+		ID:       l.nextEventID(),
 		Source:   source,
 		Kind:     kind,
 		Target:   cleanedHost,
@@ -238,7 +275,7 @@ func (l *Ledger) RecordTransfer(
 		}
 	}
 	l.record(Event{
-		ID:        newEventID(),
+		ID:        l.nextEventID(),
 		Source:    source,
 		Kind:      kind,
 		Target:    cleanedHost,
@@ -286,6 +323,7 @@ func (l *Ledger) BlockedCount(owner, reason string) int {
 
 func (l *Ledger) record(e Event) {
 	l.mu.Lock()
+	e.ID = l.resolveEventIDLocked(e.ID)
 	e.At = l.currentTimeMilli()
 	obs := ObservedEvent{Owner: e.owner, Event: e}
 	sinks := l.snapshotSinksLocked()
@@ -433,7 +471,7 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if t.allow != nil {
 		blocked := Event{
-			ID:       newEventID(),
+			ID:       o.ledger.nextEventID(),
 			Source:   t.source,
 			Kind:     t.kind,
 			Target:   target(req.URL.Hostname()),
@@ -462,7 +500,7 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return base.RoundTrip(req)
 	}
-	e := Event{ID: newEventID(), Source: t.source, Kind: t.kind, Target: target(req.URL.Hostname()), Boundary: "unknown", Room: o.scope.Room, Turn: o.scope.Turn, owner: o.scope.Owner}
+	e := Event{ID: o.ledger.nextEventID(), Source: t.source, Kind: t.kind, Target: target(req.URL.Hostname()), Boundary: "unknown", Room: o.scope.Room, Turn: o.scope.Turn, owner: o.scope.Owner}
 	if blockedByAirgap(req) {
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -642,7 +680,7 @@ func NewSourceSocket(ledger *Ledger, scope Scope, peer net.Addr, host, source, k
 		kind = "unknown"
 	}
 	e := Event{
-		ID:       newEventID(),
+		ID:       ledger.nextEventID(),
 		Source:   source,
 		Kind:     kind,
 		Target:   target(host),
