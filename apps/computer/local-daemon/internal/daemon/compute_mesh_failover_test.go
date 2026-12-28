@@ -275,20 +275,17 @@ func TestComputeMeshStatusAtomicEndpointConsistencyAndCalmCooldownPeerLoss(t *te
 		t.Fatalf("expected migrate to router-eligible peer-p (ignoring nonexistent probe peer), got %+v", actMigrate)
 	}
 
-	// Pressure clears -> enter cooldown, and peer-p is removed.
+	// Pressure clears on the exact tick peer-p is removed -> FIRST calm cooldown tick must
+	// immediately reconcile rerouted_peer_id to "" and emit pause_background_models.
 	lowGPU := 5.0
 	fgMu.Lock()
 	fgCtx = computemesh.ForegroundContext{ProcessName: "Notes", IsFullscreen: false, ExternalGPUUtilPct: &lowGPU}
 	fgMu.Unlock()
 	ctrl.MeshRouter().RemovePeer("peer-p")
 	advance(2 * time.Second)
-	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
-
-	// Subsequent calm cooldown tick must clear rerouted_peer_id instead of reporting removed peer-p.
-	advance(5 * time.Second)
 	_, actCalmDrop := ctrl.RefreshComputeMeshOnce(context.Background())
 	if actCalmDrop.Kind != computemesh.YieldActionPauseBackgroundModels || actCalmDrop.State != computemesh.YieldStateCooldown || actCalmDrop.TargetPeerID != "" {
-		t.Fatalf("expected calm cooldown peer-loss reconciliation, got %+v", actCalmDrop)
+		t.Fatalf("first calm cooldown tick did not immediately reconcile peer-p removal: %+v", actCalmDrop)
 	}
 	statusCooldown, err := ctrl.Execute("mesh_status", nil)
 	if err != nil {
@@ -296,6 +293,13 @@ func TestComputeMeshStatusAtomicEndpointConsistencyAndCalmCooldownPeerLoss(t *te
 	}
 	gm := statusCooldown["game_mode"].(map[string]any)
 	if gm["state"] != string(computemesh.YieldStateCooldown) || gm["rerouted_peer_id"] != "" || statusCooldown["failover_target_id"] != "" {
-		t.Fatalf("cooldown mesh_status retained dead rerouted_peer_id: gm=%+v failover=%v", gm, statusCooldown["failover_target_id"])
+		t.Fatalf("first calm cooldown mesh_status retained dead rerouted_peer_id: gm=%+v failover=%v", gm, statusCooldown["failover_target_id"])
+	}
+
+	// Second calm cooldown tick must not emit a duplicate pause action.
+	advance(5 * time.Second)
+	_, actSecondCalm := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actSecondCalm.Kind != computemesh.YieldActionNone || actSecondCalm.State != computemesh.YieldStateCooldown || actSecondCalm.TargetPeerID != "" {
+		t.Fatalf("second calm cooldown tick emitted duplicate action or stale target: %+v", actSecondCalm)
 	}
 }

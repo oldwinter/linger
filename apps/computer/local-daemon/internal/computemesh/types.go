@@ -237,6 +237,13 @@ func resolveMemoryHeadroom(hw wire.SystemTelemetryHardware) memoryHeadroom {
 	}
 }
 
+func hasMeasuredOSPageSample(mem wire.SystemTelemetryMemory) bool {
+	return mem.ActiveAppsBytes > 0 ||
+		derefUint64Ptr(mem.OsWiredBytes) > 0 ||
+		derefUint64Ptr(mem.CompressedBytes) > 0 ||
+		mem.SwapIoMbS != nil
+}
+
 func applyMeasuredSystemRAMBounds(headroom uint64, mem wire.SystemTelemetryMemory) uint64 {
 	if mem.SystemRamAvailableBytes > 0 {
 		headroom = min(headroom, mem.SystemRamAvailableBytes)
@@ -247,10 +254,11 @@ func applyMeasuredSystemRAMBounds(headroom uint64, mem wire.SystemTelemetryMemor
 	if mem.SystemRamAvailableBytes == 0 {
 		if mem.SystemRamUsedBytes > 0 && mem.SystemRamUsedBytes < mem.SystemRamTotalBytes {
 			headroom = min(headroom, mem.SystemRamTotalBytes-mem.SystemRamUsedBytes)
-		} else if mem.SystemRamUsedBytes >= mem.SystemRamTotalBytes && mem.FreeHeadroomBytes == 0 {
-			// Avoid turning an unmeasured vm_stat sample (SystemRamAvailableBytes == 0
-			// synthesized into SystemRamUsedBytes == Total while FreeHeadroomBytes > 0)
-			// into synthetic 100% RAM exhaustion.
+		} else if mem.SystemRamUsedBytes >= mem.SystemRamTotalBytes && (mem.FreeHeadroomBytes == 0 || hasMeasuredOSPageSample(mem)) {
+			// Measured zero physical RAM availability clamps headroom to 0 even when
+			// segment math left positive FreeHeadroomBytes, while an unmeasured vm_stat
+			// miss (no OS page counters populated and FreeHeadroomBytes > 0) does not
+			// synthesize 100% RAM exhaustion.
 			headroom = 0
 		}
 	}
@@ -279,9 +287,10 @@ func discreteMemoryHeadroom(mem wire.SystemTelemetryMemory) memoryHeadroom {
 
 		hasDirectFree := mem.VramFreeBytes != nil
 		hasDirectUsed := mem.VramUsedBytes != nil
-		if !hasDirectFree && !hasDirectUsed && !gpuPoolProvenance {
-			// Total VRAM is known, but neither direct GPU free/used counters nor
-			// matching GPU pool provenance exist: free VRAM is unknown.
+		if !hasDirectFree && !hasDirectUsed {
+			// Total VRAM is known, but neither direct GPU free nor used counters were
+			// measured. Matching TotalBytes == VramTotalBytes proves pool identity, not
+			// that free VRAM was measured, so free capacity remains unknown.
 			return memoryHeadroom{
 				freeBytes:  0,
 				totalBytes: total,
@@ -311,20 +320,12 @@ func discreteMemoryHeadroom(mem wire.SystemTelemetryMemory) memoryHeadroom {
 				totalKnown: true,
 			}
 		}
-		if hasDirectUsed {
-			free := derivedFree
-			if gpuPoolProvenance && mem.FreeHeadroomBytes > 0 && mem.FreeHeadroomBytes < free {
-				free = mem.FreeHeadroomBytes
-			}
-			return memoryHeadroom{
-				freeBytes:  free,
-				totalBytes: total,
-				freeKnown:  true,
-				totalKnown: true,
-			}
+		free := derivedFree
+		if gpuPoolProvenance && mem.FreeHeadroomBytes > 0 && mem.FreeHeadroomBytes < free {
+			free = mem.FreeHeadroomBytes
 		}
 		return memoryHeadroom{
-			freeBytes:  min(mem.FreeHeadroomBytes, derivedFree),
+			freeBytes:  free,
 			totalBytes: total,
 			freeKnown:  true,
 			totalKnown: true,

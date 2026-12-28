@@ -2,6 +2,7 @@ package computemesh
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"reflect"
 	"sync"
@@ -482,7 +483,7 @@ func TestGameModeYieldControllerPeerLossSwitchAndCooldownReentry(t *testing.T) {
 
 	// Enter cooldown while migrated to peer-c, then pressure returns with peer-c GONE -> must fall back to pause!
 	now = now.Add(2 * time.Second)
-	_ = ctrl.Evaluate(calm, ForegroundContext{})
+	_ = ctrl.Evaluate(calm, ForegroundContext{PreferredPeerID: "peer-c"})
 	now = now.Add(5 * time.Second)
 	act = ctrl.Evaluate(busy, ForegroundContext{ProcessName: "Cyberpunk2077", IsFullscreen: true, PreferredPeerID: ""})
 	if act.Kind != YieldActionPauseBackgroundModels || act.TargetPeerID != "" || act.State != YieldStateYielding {
@@ -2092,6 +2093,609 @@ func TestR3FindingsRedToGreen(t *testing.T) {
 		actResume := ctrl.Evaluate(calm, ForegroundContext{})
 		if actResume.Kind != YieldActionResumeAfterCooldown || actResume.State != YieldStateNormal {
 			t.Fatalf("expected resume after cooldown, got %+v", actResume)
+		}
+	})
+}
+
+func TestR4FindingsRedToGreen(t *testing.T) {
+	t.Run("P2_1_FutureSampleClampingWritePathReanchorAndStickyExpiry", func(t *testing.T) {
+		// (a) Clock rollback 09:00 -> 08:00 followed by UpdateTelemetry at 08:00 and 08:01:01
+		// with no intervening read must re-anchor untouched Tailscale 9ms at 08:00 and expire it at 08:01:01.
+		t0900 := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+		t0800 := time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC)
+		now := t0900
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			Now:          func() time.Time { return now },
+		})
+		snap := makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false)
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-rollback",
+			Online:          true,
+			DiscoverySource: DiscoverySourceTailscale,
+			EndpointURL:     "http://100.64.0.70:8080/v1",
+			RTTMs:           9.0,
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceMDNS, URL: "http://192.168.1.70:8080/v1", RTTMs: 11.0},
+			},
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+
+		now = t0800
+		router.UpdateTelemetry("peer-rollback", snap, 500.0)
+		now = t0800.Add(61 * time.Second)
+		router.UpdateTelemetry("peer-rollback", snap, 500.0)
+
+		if dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatalf("SelectPeer selected expired Tailscale 9ms after write-path rollback: %+v", dec)
+		}
+		if dec, ok := router.SelectFailoverPeer(); ok {
+			t.Fatalf("SelectFailoverPeer selected expired Tailscale 9ms after write-path rollback: %+v", dec)
+		}
+
+		// (b) Future MeasuredAt (+1h) at ingestion must be clamped to now so a delayed first read at +61s expires it.
+		t1000 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		now = t1000
+		routerFuture := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			Now:          func() time.Time { return now },
+		})
+		if err := routerFuture.UpsertPeer(PeerNode{
+			PeerID:          "peer-future",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.71:8080/v1",
+			RTTMs:           2.0,
+			RTTMeasuredAt:   t1000.Add(time.Hour),
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceTailscale, URL: "http://100.64.0.71:8080/v1", RTTMs: 3.0, MeasuredAt: t1000.Add(time.Hour)},
+			},
+			LastSeenAt:   t1000.Add(time.Hour),
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer future: %v", err)
+		}
+		now = t1000.Add(61 * time.Second)
+		if dec, err := routerFuture.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatalf("future MeasuredAt extended freshness past TTL: %+v", dec)
+		}
+		if dec, ok := routerFuture.SelectFailoverPeer(); ok {
+			t.Fatalf("future MeasuredAt kept failover eligible past TTL: %+v", dec)
+		}
+
+		// (c) Previously observed expired endpoint must stay sticky-expired even if the clock rolls back later.
+		t1100 := time.Date(2026, 12, 28, 11, 0, 0, 0, time.UTC)
+		now = t1100
+		routerSticky := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			Now:          func() time.Time { return now },
+		})
+		if err := routerSticky.UpsertPeer(PeerNode{
+			PeerID:          "peer-sticky",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.72:8080/v1",
+			RTTMs:           2.0,
+			LastSeenAt:      now,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer sticky: %v", err)
+		}
+		// Observe expiry at +61s via read path (SnapshotPeers / SelectFailoverPeer).
+		now = t1100.Add(61 * time.Second)
+		_ = routerSticky.SnapshotPeers()
+		if _, ok := routerSticky.SelectFailoverPeer(); ok {
+			t.Fatal("expected peer-sticky to be expired at +61s")
+		}
+		// Roll clock back to +30s: expired endpoint must NOT revive!
+		now = t1100.Add(30 * time.Second)
+		if dec, err := routerSticky.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err == nil {
+			t.Fatalf("clock rollback revived previously observed expired peer in SelectPeer: %+v", dec)
+		}
+		if dec, ok := routerSticky.SelectFailoverPeer(); ok {
+			t.Fatalf("clock rollback revived previously observed expired peer in SelectFailoverPeer: %+v", dec)
+		}
+		// A brand-new valid telemetry measurement cleanly restores eligibility.
+		routerSticky.UpdateTelemetry("peer-sticky", snap, 2.0)
+		if dec, err := routerSticky.SelectPeer(RouteRequest{ModelID: "qwen3-8b"}); err != nil || dec.TargetPeerID != "peer-sticky" {
+			t.Fatalf("fresh valid UpdateTelemetry did not restore peer-sticky: dec=%+v err=%v", dec, err)
+		}
+	})
+
+	t.Run("P2_2_UMAMeasuredZeroSystemRamAvailableNotMaskedByPositiveHeadroom", func(t *testing.T) {
+		// Exact collector output for a 24 GiB Mac with 4 GiB wired, 4 GiB weights, 15 GiB active apps,
+		// no Metal working-set limit, and measured SystemRamAvailableBytes == 0:
+		// collector subtracts 4 GiB weights from 4 GiB wired -> OsWiredBytes=&0, ActiveAppsBytes=15 GiB,
+		// UsedBytes=19 GiB, FreeHeadroomBytes=5 GiB, SystemRamUsedBytes=24 GiB, SystemRamAvailableBytes=0.
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		zeroU64 := uint64(0)
+		measuredZeroNoWS := wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Platform:     "darwin",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:              24 * giB,
+				UsedBytes:               19 * giB,
+				FreeHeadroomBytes:       5 * giB,
+				ModelWeightsBytes:       4 * giB,
+				ActiveAppsBytes:         15 * giB,
+				OsWiredBytes:            &zeroU64,
+				CompressedBytes:         &zeroU64,
+				SystemRamTotalBytes:     24 * giB,
+				SystemRamUsedBytes:      24 * giB,
+				SystemRamAvailableBytes: 0,
+			},
+		}
+
+		free, total := freeAndTotalMemoryBytes(measuredZeroNoWS)
+		if free != 0 || total != 24*giB {
+			t.Fatalf("UMA measured zero SystemRamAvailableBytes free/total = (%d, %d), want (0, %d)", free, total, 24*giB)
+		}
+
+		router := NewMeshRouter(RouterConfig{Now: func() time.Time { return now }})
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "mac-zero-avail",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.73:8080/v1",
+			RTTMs:           2.0,
+			LastSeenAt:      now,
+			AvailableModels: []string{"qwen3-8b"},
+			Telemetry:       wire.SystemTelemetrySnapshot{Hardware: measuredZeroNoWS},
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+		if dec, err := router.SelectPeer(RouteRequest{
+			ModelID:             "qwen3-8b",
+			RequiredMemoryBytes: 4 * giB,
+			AllowColdLoad:       true,
+		}); err == nil {
+			t.Fatalf("UMA with measured zero SystemRamAvailableBytes admitted 4 GiB cold load: %+v", dec)
+		}
+		if dec, ok := router.SelectFailoverPeer(); ok {
+			t.Fatalf("UMA with measured zero SystemRamAvailableBytes won failover: %+v", dec)
+		}
+
+		ctrl := NewGameModeYieldController(GameModeConfig{
+			Enabled:           true,
+			EnterHoldDuration: 5 * time.Second,
+			CooldownDuration:  10 * time.Second,
+			Now:               func() time.Time { return now },
+		})
+		snap := wire.SystemTelemetrySnapshot{Hardware: measuredZeroNoWS}
+		_ = ctrl.Evaluate(snap, ForegroundContext{ProcessName: "Blender"})
+		now = now.Add(6 * time.Second)
+		act := ctrl.Evaluate(snap, ForegroundContext{ProcessName: "Blender"})
+		if act.Kind != YieldActionPauseBackgroundModels || act.ReasonCode != "vram_headroom_drop" {
+			t.Fatalf("UMA with measured zero SystemRamAvailableBytes missed Game-Mode yield: %+v", act)
+		}
+
+		// Missing vm_stat sample (even with sysctl MemoryPressure="normal" and SwapUsedBytes>0) must still
+		// report 14 GiB free on a 24 GiB Mac with 18 GiB working set and 4 GiB model weights.
+		missingVMStat := wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Platform:     "darwin",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:                 24 * giB,
+				UsedBytes:                  4 * giB,
+				FreeHeadroomBytes:          20 * giB,
+				RecommendedWorkingSetBytes: uptr(18 * giB),
+				ModelWeightsBytes:          4 * giB,
+				ActiveAppsBytes:            0,
+				OsWiredBytes:               &zeroU64,
+				CompressedBytes:            &zeroU64,
+				SwapUsedBytes:              uptr(512 << 20),
+				MemoryPressure:             "normal",
+				SystemRamTotalBytes:        24 * giB,
+				SystemRamUsedBytes:         24 * giB,
+				SystemRamAvailableBytes:    0,
+			},
+		}
+		freeMissing, totalMissing := freeAndTotalMemoryBytes(missingVMStat)
+		if freeMissing != 14*giB || totalMissing != 18*giB {
+			t.Fatalf("missing vm_stat with sysctl pressure/swap free/total = (%d, %d), want (%d, %d)", freeMissing, totalMissing, 14*giB, 18*giB)
+		}
+	})
+
+	t.Run("P2_3_DiscreteTotalOnlyWithoutMeasuredCountersIsUnknown", func(t *testing.T) {
+		// Exact collector output for a Linux total-only 8 GiB discrete GPU with no loaded weights
+		// and 24 GiB host RAM / 16 GiB available: collector sets TotalBytes=8GiB, UsedBytes=0, FreeHeadroomBytes=8GiB.
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		totalOnlyHW := wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Platform:     "linux",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:              8 * giB,
+				UsedBytes:               0,
+				FreeHeadroomBytes:       8 * giB,
+				VramTotalBytes:          uptr(8 * giB),
+				VramUsedBytes:           nil,
+				VramFreeBytes:           nil,
+				SystemRamTotalBytes:     24 * giB,
+				SystemRamUsedBytes:      8 * giB,
+				SystemRamAvailableBytes: 16 * giB,
+			},
+		}
+		h := resolveMemoryHeadroom(totalOnlyHW)
+		if h.freeKnown || h.freeBytes != 0 || !h.totalKnown || h.totalBytes != 8*giB {
+			t.Fatalf("total-only discrete GPU headroom = %+v, want freeKnown=false free=0 total=8GiB", h)
+		}
+
+		router := NewMeshRouter(RouterConfig{Now: func() time.Time { return now }})
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "linux-total-only",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.74:8080/v1",
+			RTTMs:           2.0,
+			LastSeenAt:      now,
+			AvailableModels: []string{"qwen3-8b"},
+			Telemetry:       wire.SystemTelemetrySnapshot{Hardware: totalOnlyHW},
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+		if dec, err := router.SelectPeer(RouteRequest{
+			ModelID:             "qwen3-8b",
+			RequiredMemoryBytes: 4 * giB,
+			AllowColdLoad:       true,
+		}); err == nil {
+			t.Fatalf("total-only discrete GPU admitted 4 GiB cold load: %+v", dec)
+		}
+		if dec, ok := router.SelectFailoverPeer(); ok {
+			t.Fatalf("total-only discrete GPU won failover: %+v", dec)
+		}
+
+		// Must not fire a bogus Game-Mode vram_headroom_drop pause when free VRAM is unknown.
+		ctrl := NewGameModeYieldController(GameModeConfig{
+			Enabled:           true,
+			EnterHoldDuration: 5 * time.Second,
+			Now:               func() time.Time { return now },
+		})
+		_ = ctrl.Evaluate(wire.SystemTelemetrySnapshot{Hardware: totalOnlyHW}, ForegroundContext{ProcessName: "Blender", ExternalVRAMBytes: 4 * giB})
+		now = now.Add(6 * time.Second)
+		if act := ctrl.Evaluate(wire.SystemTelemetrySnapshot{Hardware: totalOnlyHW}, ForegroundContext{ProcessName: "Blender", ExternalVRAMBytes: 4 * giB}); act.Kind != YieldActionNone {
+			t.Fatalf("total-only discrete GPU falsely paused Game-Mode: %+v", act)
+		}
+	})
+
+	t.Run("P3_1_DuplicateEndpointDedupPrefersNewestValidOverStaleLowerRTT", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL: 60 * time.Second,
+			Now:          func() time.Time { return now },
+		})
+		snap := makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false)
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-dup",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.75:8080/v1",
+			RTTMs:           9.0,
+			RTTMeasuredAt:   now,
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceMDNS, URL: "http://192.168.1.75:8080/v1", RTTMs: 1.0, MeasuredAt: now.Add(-61 * time.Second)},
+			},
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+
+		dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || dec.TargetPeerID != "peer-dup" {
+			t.Fatalf("SelectPeer rejected fresh 9ms primary due to stale 1ms duplicate: dec=%+v err=%v", dec, err)
+		}
+		if fo, ok := router.SelectFailoverPeer(); !ok || fo.TargetPeerID != "peer-dup" {
+			t.Fatalf("SelectFailoverPeer rejected fresh 9ms primary due to stale 1ms duplicate: fo=%+v ok=%v", fo, ok)
+		}
+		if gotRTT := router.SnapshotPeers()[0].RTTMs; gotRTT != 9.0 {
+			t.Fatalf("expected newest fresh 9ms RTT to win dedup, got %v", gotRTT)
+		}
+
+		// Even when both duplicates are fresh, strictly newer measurement wins over older lower RTT.
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-dup-newer",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.76:8080/v1",
+			RTTMs:           1.0,
+			RTTMeasuredAt:   now.Add(-10 * time.Second),
+			AltEndpoints: []PeerEndpoint{
+				{Source: DiscoverySourceMDNS, URL: "http://192.168.1.76:8080/v1", RTTMs: 9.0, MeasuredAt: now},
+			},
+			LastSeenAt:   now,
+			LoadedModels: []string{"qwen3-8b"},
+			Telemetry:    snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer newer: %v", err)
+		}
+		for _, p := range router.SnapshotPeers() {
+			if p.PeerID == "peer-dup-newer" && p.RTTMs != 9.0 {
+				t.Fatalf("expected strictly newer 9ms measurement to beat older 1ms duplicate, got %v", p.RTTMs)
+			}
+		}
+	})
+
+	t.Run("P3_2_StrictBracketStructureAndIPv6ZoneValidation", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{Now: func() time.Time { return now }})
+		snap := makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false)
+
+		malformedAlts := []PeerEndpoint{
+			{Source: DiscoverySourceMDNS, URL: "https://[fe80::1%25en0]]", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "https://[fe80::1%25en0]:80]", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "https://[fe80::1%25en0]]:80", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "https://[[fe80::1%25en0]]", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "https://[fe80::1%25en0]extra", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "https://[fe80::1%25en%2F0]", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "https://[fe80::1%25en%200]:443", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "https://[fe80::1%25en0:1]:443", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "https://[fe80::1%25]", RTTMs: 1.0},
+			{Source: DiscoverySourceMDNS, URL: "http://192.168.1.77:+80/v1", RTTMs: 1.0},
+		}
+		for _, alt := range malformedAlts {
+			if isValidEndpointURL(alt.URL) {
+				t.Fatalf("isValidEndpointURL accepted malformed URL %q", alt.URL)
+			}
+		}
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-brackets",
+			Online:          true,
+			DiscoverySource: DiscoverySourceTailscale,
+			EndpointURL:     "http://100.64.0.77:8080/v1",
+			RTTMs:           9.0,
+			AltEndpoints:    malformedAlts,
+			LastSeenAt:      now,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+		dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || dec.TargetEndpoint != "http://100.64.0.77:8080/v1" {
+			t.Fatalf("malformed bracket/zone URL beat valid 9ms primary in SelectPeer: dec=%+v err=%v", dec, err)
+		}
+		fo, ok := router.SelectFailoverPeer()
+		if !ok || fo.TargetEndpoint != "http://100.64.0.77:8080/v1" {
+			t.Fatalf("malformed bracket/zone URL beat valid 9ms primary in SelectFailoverPeer: fo=%+v ok=%v", fo, ok)
+		}
+
+		// Valid zoned IPv6 URLs (implicit and explicit port) must remain accepted.
+		for i, validURL := range []string{
+			"https://[fe80::1%25en0]",
+			"https://[fe80::1%25en0]:443",
+			"https://[fe80::1%25en0.1_a-b]:8443/v1",
+		} {
+			if err := router.UpsertPeer(PeerNode{
+				PeerID:          fmt.Sprintf("peer-v6-ok-%d", i),
+				Online:          true,
+				DiscoverySource: DiscoverySourceMDNS,
+				EndpointURL:     validURL,
+				RTTMs:           1.5,
+				LastSeenAt:      now,
+				LoadedModels:    []string{"qwen3-8b"},
+				Telemetry:       snap,
+			}); err != nil {
+				t.Fatalf("valid zoned IPv6 %q was rejected: %v", validURL, err)
+			}
+		}
+	})
+
+	t.Run("P3_3_TimedOutHalfOpenProbeTokenIgnoredBeforeNextProbeStarts", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL:         time.Minute,
+			FailureThreshold:     1,
+			OpenCooldown:         10 * time.Second,
+			HalfOpenProbeTimeout: 2 * time.Second,
+			Now:                  func() time.Time { return now },
+		})
+		snap := makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false)
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-probe-timeout",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.78:8080/v1",
+			RTTMs:           2.0,
+			LastSeenAt:      now,
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer: %v", err)
+		}
+
+		_ = router.RecordFailure("peer-probe-timeout")
+		now = now.Add(10 * time.Second)
+		router.UpdateTelemetry("peer-probe-timeout", snap, 2.0)
+
+		decA, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || decA.ProbeGeneration == 0 {
+			t.Fatalf("expected non-zero ProbeGeneration for Probe A, got dec=%+v err=%v", decA, err)
+		}
+
+		// Probe A times out at +12s BEFORE Probe B is reserved.
+		now = now.Add(2 * time.Second)
+		if applied := router.RecordProbeSuccess("peer-probe-timeout", decA.ProbeGeneration); applied {
+			t.Fatal("timed-out Probe A RecordProbeSuccess was applied before Probe B started")
+		}
+		if st := router.SnapshotPeers()[0].CircuitState; st != CircuitHalfOpen {
+			t.Fatalf("timed-out Probe A success closed circuit: state=%s", st)
+		}
+		if st, applied := router.RecordProbeFailure("peer-probe-timeout", decA.ProbeGeneration); applied || st != CircuitHalfOpen {
+			t.Fatalf("timed-out Probe A RecordProbeFailure mutated circuit: state=%s applied=%v", st, applied)
+		}
+
+		// Next SelectPeer reserves Probe B cleanly and settles normally.
+		decB, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || decB.ProbeGeneration <= decA.ProbeGeneration {
+			t.Fatalf("expected Probe B generation > %d, got dec=%+v err=%v", decA.ProbeGeneration, decB, err)
+		}
+		if applied := router.RecordProbeSuccess("peer-probe-timeout", decB.ProbeGeneration); !applied {
+			t.Fatal("active Probe B RecordProbeSuccess was not applied")
+		}
+		if st := router.SnapshotPeers()[0].CircuitState; st != CircuitClosed {
+			t.Fatalf("expected CircuitClosed after Probe B success, got %s", st)
+		}
+	})
+
+	t.Run("P3_4_RouterWideMonotonicProbeTokensAcrossPeerRemovalAndEviction", func(t *testing.T) {
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL:         time.Minute,
+			FailureThreshold:     1,
+			OpenCooldown:         10 * time.Second,
+			HalfOpenProbeTimeout: 5 * time.Second,
+			MaxPeers:             2,
+			Now:                  func() time.Time { return now },
+		})
+		snap := makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false)
+		peerP := func(ts time.Time) PeerNode {
+			return PeerNode{
+				PeerID:          "peer-p",
+				Online:          true,
+				DiscoverySource: DiscoverySourceMDNS,
+				EndpointURL:     "http://192.168.1.79:8080/v1",
+				RTTMs:           2.0,
+				LastSeenAt:      ts,
+				LoadedModels:    []string{"qwen3-8b"},
+				Telemetry:       snap,
+			}
+		}
+
+		// Reserve Probe A on peer-p.
+		_ = router.UpsertPeer(peerP(now))
+		_ = router.RecordFailure("peer-p")
+		now = now.Add(10 * time.Second)
+		router.UpdateTelemetry("peer-p", snap, 2.0)
+		decA, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || decA.ProbeGeneration == 0 {
+			t.Fatalf("Probe A failed: dec=%+v err=%v", decA, err)
+		}
+
+		// Remove peer-p, re-add peer-p, trip circuit, reserve Probe B: token MUST strictly increase.
+		router.RemovePeer("peer-p")
+		_ = router.UpsertPeer(peerP(now))
+		_ = router.RecordFailure("peer-p")
+		now = now.Add(10 * time.Second)
+		router.UpdateTelemetry("peer-p", snap, 2.0)
+		decB, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || decB.ProbeGeneration <= decA.ProbeGeneration {
+			t.Fatalf("re-inserted peer reused probe token: genA=%d genB=%d err=%v", decA.ProbeGeneration, decB.ProbeGeneration, err)
+		}
+
+		// Late Probe A must NOT settle Probe B; real Probe B settles cleanly.
+		if applied := router.RecordProbeSuccess("peer-p", decA.ProbeGeneration); applied {
+			t.Fatal("late Probe A settled re-inserted Probe B")
+		}
+		if applied := router.RecordProbeSuccess("peer-p", decB.ProbeGeneration); !applied {
+			t.Fatal("active Probe B failed to settle")
+		}
+
+		// Evict peer-p via capacity overflow, re-insert, trip circuit -> Probe C token MUST exceed genB.
+		_ = router.UpsertPeer(PeerNode{
+			PeerID:          "peer-keep-1",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.80:8080/v1",
+			RTTMs:           20.0,
+			LastSeenAt:      now.Add(-1 * time.Second),
+			Telemetry:       snap,
+		})
+		now = now.Add(2 * time.Second)
+		// Mark peer-p oldest so peer-keep-2 evicts peer-p (MaxPeers=2).
+		router.UpdateTelemetry("peer-keep-1", snap, 20.0)
+		_ = router.UpsertPeer(PeerNode{
+			PeerID:          "peer-keep-2",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.81:8080/v1",
+			RTTMs:           20.0,
+			LastSeenAt:      now,
+			Telemetry:       snap,
+		})
+		_ = router.UpsertPeer(peerP(now))
+		_ = router.RecordFailure("peer-p")
+		now = now.Add(10 * time.Second)
+		router.UpdateTelemetry("peer-p", snap, 2.0)
+		decC, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b", ExcludePeerIDs: []string{"peer-keep-1", "peer-keep-2"}})
+		if err != nil || decC.ProbeGeneration <= decB.ProbeGeneration {
+			t.Fatalf("evicted+re-inserted peer did not advance probe token: genB=%d genC=%d err=%v", decB.ProbeGeneration, decC.ProbeGeneration, err)
+		}
+	})
+
+	t.Run("P3_5_ReconcileTargetImmediatelyOnCooldownEntry", func(t *testing.T) {
+		calm := makeDiscreteTelemetry(24, 18, 10, 50, 0, 2, 0, false)
+		busy := makeDiscreteTelemetry(24, 14, 80, 68, 0, 2, 0, false)
+
+		// (a) Peer p vanishes on the exact tick pressure clears (Yielding -> Cooldown).
+		now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		ctrlDrop := NewGameModeYieldController(GameModeConfig{
+			Enabled:           true,
+			EnterHoldDuration: 5 * time.Second,
+			CooldownDuration:  30 * time.Second,
+			Now:               func() time.Time { return now },
+		})
+		_ = ctrlDrop.Evaluate(busy, ForegroundContext{ProcessName: "Game", IsFullscreen: true, PreferredPeerID: "peer-p"})
+		now = now.Add(5 * time.Second)
+		if act := ctrlDrop.Evaluate(busy, ForegroundContext{ProcessName: "Game", IsFullscreen: true, PreferredPeerID: "peer-p"}); act.Kind != YieldActionMigrateToPeer || act.TargetPeerID != "peer-p" {
+			t.Fatalf("expected migrate to peer-p, got %+v", act)
+		}
+		now = now.Add(2 * time.Second)
+		actEntryDrop := ctrlDrop.Evaluate(calm, ForegroundContext{PreferredPeerID: ""})
+		if actEntryDrop.Kind != YieldActionPauseBackgroundModels || actEntryDrop.State != YieldStateCooldown || actEntryDrop.TargetPeerID != "" {
+			t.Fatalf("first calm tick on cooldown entry did not immediately clear vanished peer-p: %+v (status=%+v)", actEntryDrop, ctrlDrop.Status())
+		}
+		if st := ctrlDrop.Status(); st.State != YieldStateCooldown || st.TargetPeerID != "" || st.CooldownRemainingS != 30 {
+			t.Fatalf("unexpected cooldown status after immediate peer-p drop: %+v", st)
+		}
+		// Second calm tick must NOT emit duplicate pause and must preserve cooldown deadline.
+		now = now.Add(10 * time.Second)
+		actSecond := ctrlDrop.Evaluate(calm, ForegroundContext{PreferredPeerID: ""})
+		if actSecond.Kind != YieldActionNone || actSecond.State != YieldStateCooldown || actSecond.TargetPeerID != "" {
+			t.Fatalf("second calm tick emitted duplicate action or stale target: %+v", actSecond)
+		}
+		if rem := ctrlDrop.Status().CooldownRemainingS; rem != 20 {
+			t.Fatalf("cooldown deadline shifted after entry reconciliation: remaining=%ds want 20s", rem)
+		}
+		now = now.Add(20 * time.Second)
+		if actResume := ctrlDrop.Evaluate(calm, ForegroundContext{}); actResume.Kind != YieldActionResumeAfterCooldown || actResume.State != YieldStateNormal {
+			t.Fatalf("expected resume after 30s cooldown, got %+v", actResume)
+		}
+
+		// (b) Peer switches from p to q on the exact tick pressure clears (Yielding -> Cooldown).
+		ctrlSwitch := NewGameModeYieldController(GameModeConfig{
+			Enabled:           true,
+			EnterHoldDuration: 5 * time.Second,
+			CooldownDuration:  30 * time.Second,
+			Now:               func() time.Time { return now },
+		})
+		_ = ctrlSwitch.Evaluate(busy, ForegroundContext{ProcessName: "Game", IsFullscreen: true, PreferredPeerID: "peer-p"})
+		now = now.Add(5 * time.Second)
+		if act := ctrlSwitch.Evaluate(busy, ForegroundContext{ProcessName: "Game", IsFullscreen: true, PreferredPeerID: "peer-p"}); act.Kind != YieldActionMigrateToPeer || act.TargetPeerID != "peer-p" {
+			t.Fatalf("expected migrate to peer-p, got %+v", act)
+		}
+		now = now.Add(2 * time.Second)
+		actEntrySwitch := ctrlSwitch.Evaluate(calm, ForegroundContext{PreferredPeerID: "peer-q"})
+		if actEntrySwitch.Kind != YieldActionMigrateToPeer || actEntrySwitch.State != YieldStateCooldown || actEntrySwitch.TargetPeerID != "peer-q" {
+			t.Fatalf("first calm tick on cooldown entry did not immediately switch to peer-q: %+v (status=%+v)", actEntrySwitch, ctrlSwitch.Status())
+		}
+		if st := ctrlSwitch.Status(); st.State != YieldStateCooldown || st.TargetPeerID != "peer-q" || st.CooldownRemainingS != 30 {
+			t.Fatalf("unexpected cooldown status after immediate switch to peer-q: %+v", st)
+		}
+		// Second calm tick with same peer-q emits no duplicate action.
+		now = now.Add(10 * time.Second)
+		if actSecondSwitch := ctrlSwitch.Evaluate(calm, ForegroundContext{PreferredPeerID: "peer-q"}); actSecondSwitch.Kind != YieldActionNone || actSecondSwitch.TargetPeerID != "peer-q" {
+			t.Fatalf("second calm tick with stable peer-q emitted duplicate action: %+v", actSecondSwitch)
+		}
+		now = now.Add(20 * time.Second)
+		if actResume := ctrlSwitch.Evaluate(calm, ForegroundContext{PreferredPeerID: "peer-q"}); actResume.Kind != YieldActionResumeAfterCooldown || actResume.State != YieldStateNormal {
+			t.Fatalf("expected resume after 30s cooldown, got %+v", actResume)
 		}
 	})
 }

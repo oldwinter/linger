@@ -255,11 +255,16 @@ func (c *GameModeYieldController) Evaluate(snap wire.SystemTelemetrySnapshot, fg
 			return c.reconcileYieldTargetLocked(peerID, now)
 		}
 		// Pressure cleared -> enter cooldown window before resuming local inference.
+		// Reconcile the exposed migration target immediately on entry so vanished or
+		// switched peers are never reported on the first calm cooldown tick.
 		c.state = YieldStateCooldown
 		c.cooldownSince = now
 		c.pressureSince = time.Time{}
 		c.reasonCode = "cooldown_waiting"
 		c.lastTransitionAt = now
+		if c.activeAction == YieldActionMigrateToPeer && c.targetPeerID != "" && peerID != c.targetPeerID {
+			return c.reconcileYieldTargetLocked(peerID, now)
+		}
 		return YieldAction{
 			Kind:           YieldActionNone,
 			State:          c.state,

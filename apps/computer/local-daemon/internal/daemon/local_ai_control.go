@@ -1323,13 +1323,6 @@ func (c *LocalAiController) RefreshComputeMeshOnce(ctx context.Context) (compute
 	return localPeer, action
 }
 
-func (c *LocalAiController) bestHealthyRemotePeerID() string {
-	if dec, ok := c.meshRouter.SelectFailoverPeer(); ok {
-		return dec.TargetPeerID
-	}
-	return ""
-}
-
 func (c *LocalAiController) resolveEligiblePreferredPeerID(requested string) string {
 	dec, ok := c.meshRouter.SelectFailoverPeer()
 	if !ok {
