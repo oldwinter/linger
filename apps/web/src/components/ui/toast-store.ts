@@ -74,15 +74,23 @@ export function showToast(options: ShowToastOptions): string {
     ...(options.onDismiss ? { onDismiss: options.onDismiss } : {}),
   };
 
-  // Keep an actionable notice reachable when background updates arrive.
+  // Include the incoming notice so a passive update cannot evict Undo or an error.
+  const candidates = [...toasts, record];
   const overflow =
-    toasts.length >= MAX_VISIBLE_TOASTS
-      ? (toasts.find((toast) => !toast.action && toast.tone !== "danger") ??
+    candidates.length > MAX_VISIBLE_TOASTS
+      ? (candidates.find((toast) => !toast.action && toast.tone !== "danger") ??
         toasts.find((toast) => !toast.action) ??
+        toasts.find((toast) => !timers.get(toast.id)?.pausedBy.size) ??
         toasts[0])
       : undefined;
+  if (overflow === record) {
+    record.onDismiss?.();
+    return id;
+  }
   if (overflow) clearTimer(overflow.id);
-  toasts = [...toasts.filter((toast) => toast !== overflow), record];
+  toasts = overflow
+    ? candidates.filter((toast) => toast !== overflow)
+    : candidates;
   scheduleTimer(id, durationMs);
   notify();
   overflow?.onDismiss?.();

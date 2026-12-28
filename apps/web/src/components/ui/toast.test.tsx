@@ -55,6 +55,33 @@ describe("ToastViewport", () => {
     expect(undo).toHaveBeenCalledOnce();
   });
 
+  it("keeps a full stack of actions and lets a new error displace an unfocused one", () => {
+    const onDismiss = vi.fn();
+    render(<ToastViewport />);
+    act(() => {
+      for (const message of ["First", "Second", "Third"]) {
+        showToast({ message, action: { label: "Undo", onClick: vi.fn() } });
+      }
+    });
+    const first = screen.getAllByRole("button", { name: "Undo" })[0]!;
+    first.focus();
+    let id = "";
+    act(() => {
+      id = showToast({ message: "Synced", tone: "success", onDismiss });
+      dismissToast(id);
+    });
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(screen.getAllByRole("status")).toHaveLength(3);
+    expect(screen.queryByText("Synced")).toBeNull();
+    act(() => {
+      showToast({ message: "Save failed", tone: "danger" });
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Save failed");
+    expect(first).toHaveFocus();
+    expect(screen.queryByText("Second")).toBeNull();
+    expect(screen.getByText("Third")).toBeVisible();
+  });
+
   it("shows a toast with status role and auto-dismisses after 4000ms", () => {
     vi.useFakeTimers();
     render(<ToastViewport />);
