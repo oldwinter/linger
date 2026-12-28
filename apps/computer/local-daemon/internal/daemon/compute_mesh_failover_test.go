@@ -1136,3 +1136,210 @@ func TestComputeMeshR12SnapshotBoundedLastSeenAndEqualTimestampStability(t *test
 		t.Fatalf("stale t1 valid replay hijacked paused Game-Mode: %+v", actStay)
 	}
 }
+
+func TestComputeMeshR13NestedRewindRecencyAndDirectRewoundOfflineYield(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 28, 22, 40, 0, 0, time.UTC)
+	var mu sync.Mutex
+	cur := t0.Add(-315 * time.Second)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	}
+	setNow := func(next time.Time) {
+		mu.Lock()
+		cur = next
+		mu.Unlock()
+	}
+
+	ctrl := NewLocalAiController("comp-mac-24gb")
+	ctrl.now = clock
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:                       true,
+		EnterHoldDuration:             5 * time.Second,
+		CooldownDuration:              30 * time.Second,
+		ExternalGPUUtilThresholdPct:   65.0,
+		FullscreenGPUUtilThresholdPct: 45.0,
+		Now:                           clock,
+	})
+
+	extGPU := 85.0
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		return computemesh.ForegroundContext{
+			ProcessName:        "Cyberpunk2077",
+			IsFullscreen:       true,
+			ExternalGPUUtilPct: &extGPU,
+		}
+	})
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: t0.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+
+	vramTotal := uint64(24) << 30
+	vramFree := uint64(18) << 30
+	vramUsed := uint64(6) << 30
+	peerSnap := wire.SystemTelemetrySnapshot{
+		ObservedAt: t0.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:        vramTotal,
+				UsedBytes:         vramUsed,
+				FreeHeadroomBytes: vramFree,
+				VramTotalBytes:    &vramTotal,
+				VramUsedBytes:     &vramUsed,
+				VramFreeBytes:     &vramFree,
+				MemoryPressure:    "normal",
+			},
+			Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	}
+
+	// P2-1 end-to-end: 64 explicit heartbeats (-315..0), rewind -7200, expire -7139,
+	// save healthy -7138, supersede offline -7130, rewind -14400, expire -14339,
+	// replay -7138 at -7138 catch-up -> Game Mode must NOT migrate!
+	for sec := -315; sec <= 0; sec += 5 {
+		ts := t0.Add(time.Duration(sec) * time.Second)
+		setNow(ts)
+		if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+			PeerID:          "peer-r13-nested",
+			DisplayName:     "Peer R13 Nested",
+			Online:          true,
+			DiscoverySource: computemesh.DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.50.30:18100/v1",
+			RTTMs:           8.0,
+			LastSeenAt:      ts,
+			Telemetry:       peerSnap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer sec=%d: %v", sec, err)
+		}
+	}
+	setNow(t0.Add(-7200 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+	setNow(t0.Add(-7139 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+
+	setNow(t0.Add(-7138 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r13-nested",
+		DisplayName:     "Healthy-7138",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.30:18100/v1",
+		RTTMs:           8.0,
+		LastSeenAt:      clock(),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer -7138: %v", err)
+	}
+	var saved7138 computemesh.PeerNode
+	for _, p := range ctrl.MeshRouter().SnapshotPeers() {
+		if p.PeerID == "peer-r13-nested" {
+			saved7138 = p.PeerNode
+		}
+	}
+
+	setNow(t0.Add(-7130 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r13-nested",
+		DisplayName:     "Offline-7130",
+		Online:          false,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.30:18100/v1",
+		RTTMs:           8.0,
+		LastSeenAt:      clock(),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer offline -7130: %v", err)
+	}
+
+	setNow(t0.Add(-14400 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+	setNow(t0.Add(-14339 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+
+	setNow(t0.Add(-7138 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(saved7138); err != nil {
+		t.Fatalf("replay saved7138: %v", err)
+	}
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+	setNow(t0.Add(-7132 * time.Second))
+	_, actNested := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actNested.Kind == computemesh.YieldActionMigrateToPeer || actNested.TargetPeerID != "" {
+		t.Fatalf("replayed -7138 hijacked Game-Mode migration: %+v", actNested)
+	}
+	status, err := ctrl.Execute("mesh_status", nil)
+	if err != nil {
+		t.Fatalf("mesh_status: %v", err)
+	}
+	if got := status["failover_target_id"]; got != "" {
+		t.Fatalf("mesh_status failover_target_id = %q after nested -7138 replay, want empty", got)
+	}
+
+	// P2-2 end-to-end: healthy peer at t0 migrating Game Mode -> rewind directly to -7200
+	// -> very first call at -7200 upserts offline stamped -7200 -> Game Mode pauses!
+	ctrl.MeshRouter().RemovePeer("peer-r13-nested")
+	setNow(t0)
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r13-rewound",
+		DisplayName:     "Healthy-T0",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.31:18100/v1",
+		RTTMs:           7.0,
+		LastSeenAt:      t0,
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer peer-r13-rewound: %v", err)
+	}
+	setNow(t0.Add(6 * time.Second))
+	_, actMig := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actMig.Kind != computemesh.YieldActionMigrateToPeer || actMig.TargetPeerID != "peer-r13-rewound" {
+		t.Fatalf("expected migration to peer-r13-rewound, got %+v", actMig)
+	}
+
+	rewound := t0.Add(-7200 * time.Second)
+	setNow(rewound)
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r13-rewound",
+		DisplayName:     "Offline-Rewound",
+		Online:          false,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.31:18100/v1",
+		RTTMs:           7.0,
+		LastSeenAt:      rewound,
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer direct rewound offline -7200: %v", err)
+	}
+	_, actPause := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actPause.Kind != computemesh.YieldActionPauseBackgroundModels || actPause.TargetPeerID != "" {
+		t.Fatalf("expected Game-Mode pause after direct rewound offline -7200, got %+v", actPause)
+	}
+
+	// Duplicate healthy -7200 replay right after stays rejected.
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r13-rewound",
+		DisplayName:     "Healthy-Dup-7200",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.31:18100/v1",
+		RTTMs:           7.0,
+		LastSeenAt:      rewound,
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer duplicate healthy -7200: %v", err)
+	}
+	_, actStayPaused := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actStayPaused.Kind != computemesh.YieldActionNone || actStayPaused.TargetPeerID != "" {
+		t.Fatalf("equal-stamp healthy -7200 hijacked paused Game-Mode: %+v", actStayPaused)
+	}
+}
