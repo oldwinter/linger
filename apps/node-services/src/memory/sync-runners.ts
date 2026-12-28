@@ -9,7 +9,9 @@ import { concurrencyLimit, createSubjectLane } from "./concurrency.js";
 import { assertDateString, localTimeZone } from "./date.js";
 import { withDirectoryLock } from "./filesystem-lock.js";
 import {
+  collectionJsonOptions,
   ensureDir,
+  ensureSafeMemoryDirectory,
   markMemoryChanged,
   readRecoverableJsonFile,
   writeAtomicJsonFile,
@@ -541,6 +543,7 @@ async function collectSessionlyCommand(
           await writeAtomicJsonFile(
             sessionlyCollectionPath(options, collection),
             collection,
+            collectionJsonOptions(options.memoryRoot),
           );
           collections.push(collection);
         }
@@ -557,6 +560,7 @@ async function collectSessionlyCommand(
     await writeAtomicJsonFile(
       sessionlyCollectionPath(options, collection),
       collection,
+      collectionJsonOptions(options.memoryRoot),
     );
   }
   return collections;
@@ -568,7 +572,11 @@ async function collectWeeklyUnlocked(
 ): Promise<WeeklyCollection> {
   const collection = await collectWeekly(options, memorySubjectKey);
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
-  await writeAtomicJsonFile(collectionPath, collection);
+  await writeAtomicJsonFile(
+    collectionPath,
+    collection,
+    collectionJsonOptions(options.memoryRoot),
+  );
   return collection;
 }
 
@@ -577,7 +585,11 @@ export async function collectWeeklyCommand(
   memorySubjectKey: string,
 ): Promise<WeeklyCollection> {
   const collectionPath = weeklyCollectionPath(options, memorySubjectKey);
-  return withDirectoryLock(path.dirname(collectionPath), () =>
+  const collectionDir = await ensureSafeMemoryDirectory(
+    options.memoryRoot,
+    path.dirname(collectionPath),
+  );
+  return withDirectoryLock(collectionDir, () =>
     collectWeeklyUnlocked(options, memorySubjectKey),
   );
 }
@@ -643,12 +655,21 @@ export async function ensureWeeklyCollection(
     isValidWeeklyCollection(raw, memorySubjectKey, options.weekStart)
       ? raw
       : undefined;
-  const initial = await readRecoverableJsonFile(collectionPath, validate);
+  const opts = collectionJsonOptions(options.memoryRoot);
+  const initial = await readRecoverableJsonFile(collectionPath, validate, opts);
   if (initial.status === "valid") {
     return initial.value;
   }
-  return withDirectoryLock(path.dirname(collectionPath), async () => {
-    const rechecked = await readRecoverableJsonFile(collectionPath, validate);
+  const collectionDir = await ensureSafeMemoryDirectory(
+    options.memoryRoot,
+    path.dirname(collectionPath),
+  );
+  return withDirectoryLock(collectionDir, async () => {
+    const rechecked = await readRecoverableJsonFile(
+      collectionPath,
+      validate,
+      opts,
+    );
     if (rechecked.status === "valid") {
       return rechecked.value;
     }

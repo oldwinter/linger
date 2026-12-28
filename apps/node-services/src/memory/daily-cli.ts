@@ -9,6 +9,8 @@ import { closeMemoryDatabase } from "./database.js";
 import { localTimeZone, previousDate } from "./date.js";
 import { withDirectoryLock } from "./filesystem-lock.js";
 import {
+  collectionJsonOptions,
+  ensureSafeMemoryDirectory,
   readRecoverableJsonFile,
   walkFiles,
   writeAtomicJsonFile,
@@ -345,12 +347,25 @@ export async function ensureDailyCollection(
   const collectionPath = dailyCollectionPath(options);
   const validate = (raw: unknown): DailyCollection | undefined =>
     isValidDailyCollection(raw, options) ? raw : undefined;
-  const initial = await readRecoverableJsonFile(collectionPath, validate);
+  const collectionOptions = collectionJsonOptions(options.memoryRoot);
+  const initial = await readRecoverableJsonFile(
+    collectionPath,
+    validate,
+    collectionOptions,
+  );
   if (initial.status === "valid") {
     return initial.value;
   }
-  return withDirectoryLock(path.dirname(collectionPath), async () => {
-    const rechecked = await readRecoverableJsonFile(collectionPath, validate);
+  const collectionDir = await ensureSafeMemoryDirectory(
+    options.memoryRoot,
+    path.dirname(collectionPath),
+  );
+  return withDirectoryLock(collectionDir, async () => {
+    const rechecked = await readRecoverableJsonFile(
+      collectionPath,
+      validate,
+      collectionOptions,
+    );
     if (rechecked.status === "valid") {
       return rechecked.value;
     }
@@ -377,7 +392,11 @@ async function collectAndPersistDailyUnlocked(
     ? await stagePocketNote(options.memoryRoot, options.subject, options.date)
     : false;
   const collection = await collectDaily(options, pocketNote);
-  await writeAtomicJsonFile(dailyCollectionPath(options), collection);
+  await writeAtomicJsonFile(
+    dailyCollectionPath(options),
+    collection,
+    collectionJsonOptions(options.memoryRoot),
+  );
   return collection;
 }
 
@@ -387,7 +406,11 @@ export async function collectAndPersistDaily(
   stage = true,
 ): Promise<DailyCollection> {
   const collectionPath = dailyCollectionPath(options);
-  return withDirectoryLock(path.dirname(collectionPath), () =>
+  const collectionDir = await ensureSafeMemoryDirectory(
+    options.memoryRoot,
+    path.dirname(collectionPath),
+  );
+  return withDirectoryLock(collectionDir, () =>
     collectAndPersistDailyUnlocked(options, stage),
   );
 }
@@ -504,8 +527,8 @@ async function writeDailyPrompt(
     options,
     collection,
   );
-  await writeTextFile(artifacts.promptPath, prompt);
-  await writeAtomicJsonFile(artifacts.schemaPath, schema);
+  await writeTextFile(artifacts.promptPath, prompt, options.memoryRoot);
+  await writeAtomicJsonFile(artifacts.schemaPath, schema, options.memoryRoot);
   return { instructions, input };
 }
 

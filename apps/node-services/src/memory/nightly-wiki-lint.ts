@@ -90,9 +90,9 @@ async function quarantine(file: string, reason: "name" | "content") {
   return null;
 }
 
-async function readPending(file: string) {
+async function readPending(file: string, memoryRoot: string) {
   try {
-    const value = await readJsonFile<unknown>(file);
+    const value = await readJsonFile<unknown>(file, { rootDir: memoryRoot });
     if (
       isRecord(value) &&
       typeof value.attempt === "number" &&
@@ -121,7 +121,7 @@ async function entries(directory: string) {
   }
 }
 
-async function dueSubject(directory: string, name: string) {
+async function dueSubject(memoryRoot: string, directory: string, name: string) {
   const file = path.join(directory, name);
   let subject: string;
   try {
@@ -129,7 +129,7 @@ async function dueSubject(directory: string, name: string) {
   } catch {
     return quarantine(file, "name");
   }
-  const pending = await readPending(file);
+  const pending = await readPending(file, memoryRoot);
   if (pending && pending.nextAttemptAt <= Date.now()) return subject;
 }
 
@@ -156,7 +156,7 @@ export async function retryDueNightlyWikiLints(
     for (const file of await entries(directory)) {
       if (!file.isFile() || !file.name.endsWith(".json")) continue;
       try {
-        const subject = await dueSubject(directory, file.name);
+        const subject = await dueSubject(memoryRoot, directory, file.name);
         if (!subject) continue;
         const dates = due.get(subject) ?? [];
         dates.push(date);
@@ -223,7 +223,7 @@ async function attemptLint(
     attempt: 1,
   };
   try {
-    const pending = await readPending(file);
+    const pending = await readPending(file, input.memoryRoot);
     if (input.signal?.aborted || pending === null || (retryOnly && !pending))
       return;
     if (pending) {
@@ -270,10 +270,14 @@ async function attemptLint(
         return;
       }
       const nextAttemptAt = Date.now() + delay * 60_000;
-      await writeAtomicJsonFile(file, {
-        attempt: fields.attempt,
-        nextAttemptAt,
-      });
+      await writeAtomicJsonFile(
+        file,
+        {
+          attempt: fields.attempt,
+          nextAttemptAt,
+        },
+        input.memoryRoot,
+      );
       writeMemoryLog("memory_nightly_wiki_lint_deferred", {
         ...fields,
         reason,

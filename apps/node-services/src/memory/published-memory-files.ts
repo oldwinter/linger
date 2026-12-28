@@ -226,6 +226,7 @@ export async function publishMemoryWiki(
       await writeAtomicJsonFile(
         path.join(state, "wiki-file-paths.json"),
         Object.fromEntries(paths),
+        state,
       );
     } finally {
       if (changed) await markMemoryChanged(dataRoot, agent);
