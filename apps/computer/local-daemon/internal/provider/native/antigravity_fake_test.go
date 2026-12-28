@@ -104,6 +104,45 @@ type agyFakeProcess struct {
 	pendingConfigSID  string
 }
 
+// agyFakeHangForever blocks the fake subprocess until externally terminated
+// without triggering Go's runtime.checkdead() under CGO_ENABLED=0 / GOMAXPROCS=1.
+func agyFakeHangForever() {
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+func agyFakeSignalGateStarted(gate string) error {
+	if gate == "" {
+		return nil
+	}
+	tmp := gate + ".started.tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, gate+".started")
+}
+
+func (f *agyFakeProcess) waitForGate(gate string) bool {
+	if gate == "" {
+		return true
+	}
+	if err := agyFakeSignalGateStarted(gate); err != nil {
+		fmt.Fprintf(os.Stderr, "write gate started marker: %v\n", err)
+		return false
+	}
+	for {
+		if _, err := os.Stat(gate); err == nil {
+			return true
+		}
+		select {
+		case <-f.closed:
+			return false
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 func (f *agyFakeProcess) send(value any) {
 	encoded, _ := json.Marshal(value)
 	f.out.Lock()
@@ -551,7 +590,16 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 				return
 			}
 			if f.mode == "load-hang" {
-				select {}
+				if err := agyFakeSignalGateStarted(os.Getenv(agyFakeGateEnv)); err != nil {
+					fmt.Fprintf(os.Stderr, "write gate started marker: %v\n", err)
+					os.Exit(1)
+				}
+				agyFakeHangForever()
+			}
+			if f.mode == "load-gate" {
+				if !f.waitForGate(os.Getenv(agyFakeGateEnv)) {
+					return
+				}
 			}
 			// Loading replays the stored conversation before answering; an
 			// id Antigravity never stored loads with nothing to replay.
@@ -579,7 +627,15 @@ func (f *agyFakeProcess) handle(id json.RawMessage, method string, params map[st
 				f.failWithData(id, -32603, "Failed to read session "+sessionID, map[string]any{"statusCode": 403, "code": "unauthorized"})
 				return
 			case "load-hang":
-				select {}
+				if err := agyFakeSignalGateStarted(os.Getenv(agyFakeGateEnv)); err != nil {
+					fmt.Fprintf(os.Stderr, "write gate started marker: %v\n", err)
+					os.Exit(1)
+				}
+				agyFakeHangForever()
+			case "load-gate":
+				if !f.waitForGate(os.Getenv(agyFakeGateEnv)) {
+					return
+				}
 			}
 		}
 		f.rememberMCPServers(params["mcpServers"])
@@ -790,7 +846,7 @@ func (f *agyFakeProcess) callMCPServers(sessionID, promptText string) error {
 }
 
 func (f *agyFakeProcess) prompt(id json.RawMessage, sessionID, promptText string) {
-	if gate := os.Getenv(agyFakeGateEnv); gate != "" {
+	if gate := os.Getenv(agyFakeGateEnv); gate != "" && f.mode != "load-gate" {
 		_ = os.WriteFile(gate+".started", []byte(strconv.Itoa(os.Getpid())), 0o600)
 		for {
 			if _, err := os.Stat(gate); err == nil {

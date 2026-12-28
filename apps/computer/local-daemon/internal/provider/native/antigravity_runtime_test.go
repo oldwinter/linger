@@ -971,24 +971,181 @@ func TestAntigravityPublishesRedactedToolProgressForOpenCalls(t *testing.T) {
 	}
 }
 
+func failOnPrematureAgyEvent(t *testing.T, run *Run, ev Event, ok bool) {
+	t.Helper()
+	if !ok {
+		select {
+		case out, outOK := <-run.Outcome:
+			if !outOK {
+				t.Fatal("resumed run closed events and outcome prematurely before session resolved")
+			}
+			if out.Diagnostics.ExitCode != nil {
+				t.Fatalf("resumed run closed events prematurely before session resolved (exit_code=%d): outcome=%+v", *out.Diagnostics.ExitCode, out)
+			}
+			t.Fatalf("resumed run closed events prematurely before session resolved: outcome=%+v", out)
+		case <-time.After(5 * time.Second):
+			t.Fatal("resumed run closed events prematurely before session resolved and timed out waiting for outcome")
+		}
+	}
+	t.Fatalf("resumed run emitted premature event before session resolved: %+v", ev)
+}
+
+func awaitAgyGateStartedBeforeSessionResolves(t *testing.T, gate string, run *Run, timeout time.Duration) {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	startedPath := gate + ".started"
+	for {
+		if _, err := os.Stat(startedPath); err == nil {
+			return
+		}
+		select {
+		case ev, ok := <-run.Events:
+			failOnPrematureAgyEvent(t, run, ev, ok)
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for fake session gate %s", startedPath)
+		}
+	}
+}
+
+func assertNoAgyEventBeforeSessionResolves(t *testing.T, run *Run, hold time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(hold)
+	defer timer.Stop()
+	select {
+	case ev, ok := <-run.Events:
+		failOnPrematureAgyEvent(t, run, ev, ok)
+	case <-timer.C:
+	}
+}
+
 func TestAntigravityResumedRunDefersTurnStartedUntilSessionResolvesAndCancelsCleanly(t *testing.T) {
 	shortenForTest(t, &antigravityExitWait, 100*time.Millisecond)
-	h := newAgyHarness(t, "load-hang", nil)
+	gate := filepath.Join(t.TempDir(), "load-hang.gate")
+	h := newAgyHarness(t, "load-hang", map[string]string{agyFakeGateEnv: gate})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	run, err := h.runtime.Start(ctx, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case ev := <-run.Events:
-		t.Fatalf("resumed run emitted premature event before session resolved: %+v", ev)
-	case <-time.After(150 * time.Millisecond):
-	}
+	awaitAgyGateStartedBeforeSessionResolves(t, gate, run, 5*time.Second)
+	assertNoAgyEventBeforeSessionResolves(t, run, 150*time.Millisecond)
 	cancel()
 	events, outcome := drainAgy(t, run)
 	if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
 		t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
+	}
+	requests := h.requests(t)
+	if len(requests["session/load"]) != 1 || len(requests["session/prompt"]) != 0 {
+		t.Fatalf("requests=%v, want 1 session/load and 0 session/prompt before cancel", requests)
+	}
+}
+
+func TestAntigravityResumedRunLoadHangSurvivesSingleProcsAcrossLoadAndResume(t *testing.T) {
+	shortenForTest(t, &antigravityExitWait, 100*time.Millisecond)
+	cases := []struct {
+		name         string
+		capabilities string
+		wantMethod   string
+	}{
+		{name: "session_load", wantMethod: "session/load"},
+		{name: "session_resume", capabilities: "full", wantMethod: "session/resume"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := filepath.Join(t.TempDir(), "load-hang.gate")
+			extra := map[string]string{
+				"GOMAXPROCS":   "1",
+				agyFakeGateEnv: gate,
+			}
+			if tc.capabilities != "" {
+				extra[agyFakeCapabilitiesEnv] = tc.capabilities
+			}
+			h := newAgyHarness(t, "load-hang", extra)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			run, err := h.runtime.Start(ctx, "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			awaitAgyGateStartedBeforeSessionResolves(t, gate, run, 5*time.Second)
+			assertNoAgyEventBeforeSessionResolves(t, run, 150*time.Millisecond)
+			cancel()
+			events, outcome := drainAgy(t, run)
+			if len(events) != 0 || outcome.Status != statusAborted || !outcome.ExitConfirmed {
+				t.Fatalf("events=%+v outcome=%+v, want clean abort with zero premature turn-started events", events, outcome)
+			}
+			requests := h.requests(t)
+			if len(requests[tc.wantMethod]) != 1 || len(requests["session/prompt"]) != 0 {
+				t.Fatalf("requests=%v, want 1 %s and 0 session/prompt before cancel", requests, tc.wantMethod)
+			}
+		})
+	}
+}
+
+func TestAntigravityResumedRunEmitsTurnStartedOnlyAfterSessionResolves(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		capabilities string
+		wantMethod   string
+	}{
+		{name: "session_load", wantMethod: "session/load"},
+		{name: "session_resume", capabilities: "full", wantMethod: "session/resume"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gate := filepath.Join(t.TempDir(), "load-gate.gate")
+			extra := map[string]string{
+				"GOMAXPROCS":   "1",
+				agyFakeGateEnv: gate,
+			}
+			if tc.capabilities != "" {
+				extra[agyFakeCapabilitiesEnv] = tc.capabilities
+			}
+			h := newAgyHarness(t, "load-gate", extra)
+			run, err := h.runtime.Start(t.Context(), "again", RunSpec{Dir: h.dir, ResumeID: "earlier-session", ExposeTurnStarted: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			awaitAgyGateStartedBeforeSessionResolves(t, gate, run, 5*time.Second)
+			assertNoAgyEventBeforeSessionResolves(t, run, 120*time.Millisecond)
+			releasedAt := time.Now()
+			if err := os.WriteFile(gate, []byte("go"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			events, outcome := drainAgy(t, run)
+			if outcome.Status != statusCompleted || outcome.SessionID != "earlier-session" || outcome.Output != "Found a.txt" || !outcome.ExitConfirmed {
+				t.Fatalf("outcome=%+v, want completed resumed run on earlier-session", outcome)
+			}
+			if len(events) == 0 {
+				t.Fatal("expected run.started and turn events after session resolved, got none")
+			}
+			var starts []Event
+			for _, ev := range events {
+				if ev.Kind == EventStatus && ev.TurnID != "" {
+					starts = append(starts, ev)
+				}
+				if ev.Kind == EventText && ev.Body == "earlier reply" {
+					t.Fatalf("replayed history leaked into turn events: %+v", ev)
+				}
+			}
+			if len(starts) != 1 || events[0].Kind != EventStatus || events[0].TurnID == "" || events[0].SessionID != "earlier-session" {
+				t.Fatalf("events[0]=%+v starts=%+v, want single leading run.started carrying earlier-session", events[0], starts)
+			}
+			if events[0].SentAt.Before(releasedAt) {
+				t.Fatalf("run.started SentAt=%v precedes gate release %v", events[0].SentAt, releasedAt)
+			}
+			requests := h.requests(t)
+			if len(requests[tc.wantMethod]) != 1 || len(requests["session/prompt"]) != 1 {
+				t.Fatalf("requests=%v, want 1 %s and 1 session/prompt", requests, tc.wantMethod)
+			}
+		})
 	}
 }
 
