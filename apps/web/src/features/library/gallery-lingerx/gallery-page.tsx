@@ -93,23 +93,62 @@ const ALL_ROOMS_VALUE = "__all__";
 const UNDO_TOAST_DURATION_MS = 5_000;
 const SEARCH_DEBOUNCE_MS = 200;
 const GALLERY_SEARCH_OWNER_STATE_KEY = "gallerySearchOwner";
+const GALLERY_SEARCH_OWNER_STAMP_NONCE_KEY = "gallerySearchOwnerStampNonce";
 const MAX_CLAIMED_URL_SEARCH_OWNERS = 200;
 
 interface GallerySearchOwner {
   readonly authScopeKey: string;
-  readonly clientInstanceId: number;
+  readonly clientInstanceId: string;
   readonly query: string;
   readonly tenantId: string;
 }
 
-function normalizeGallerySearchQuery(rawQuery: string): string {
-  const canonicalParams = buildGallerySearchParams(new URLSearchParams(), {
-    hiddenOnly: false,
-    origin: "generated",
-    query: rawQuery,
-    roomId: "",
-  });
-  return parseGalleryUrlState(canonicalParams).query;
+interface PendingSelfOwnerStamp {
+  readonly nonce: string;
+  readonly pathSearchHash: string;
+  readonly sourceNavigationIdentity: string;
+}
+
+const OWNER_STAMP_RUNTIME_PREFIX =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+let nextOwnerStampNonceSeq = 1;
+
+function createOwnerStampNonce(): string {
+  const seq = nextOwnerStampNonceSeq;
+  nextOwnerStampNonceSeq += 1;
+  return `${OWNER_STAMP_RUNTIME_PREFIX}:${seq}`;
+}
+
+// Per-component-instance WeakMap tracking the single in-flight self-triggered
+// owner-stamp `replace: true` nonce so genuine Back navigations between
+// identical consecutive URLs are never misclassified as self-stamps.
+const pendingSelfOwnerStamps = new WeakMap<object, PendingSelfOwnerStamp>();
+
+// Fixed-point idempotent normalization: handles trailing whitespace after
+// 200-char truncation and lone trailing UTF-16 high surrogates across
+// URLSearchParams round-trips so canonical(canonical(s)) === canonical(s).
+function canonicalizeGallerySearchOwnerQuery(rawQuery: string): string {
+  let curr = rawQuery;
+  for (let i = 0; i < 3; i += 1) {
+    const canonicalParams = buildGallerySearchParams(new URLSearchParams(), {
+      hiddenOnly: false,
+      origin: "generated",
+      query: curr,
+      roomId: "",
+    });
+    const parsed = parseGalleryUrlState(canonicalParams).query;
+    const withoutLoneSurrogate = parsed.replace(/[\uD800-\uDBFF]$/, "");
+    const roundTripped = (
+      new URLSearchParams({ q: withoutLoneSurrogate }).get("q") ?? ""
+    ).trim();
+    if (roundTripped === curr) {
+      return curr;
+    }
+    curr = roundTripped;
+  }
+  return curr;
 }
 
 // WeakMap keyed by QueryClient -> Map<entryKey, GallerySearchOwner> so direct
@@ -138,13 +177,22 @@ function readLocationSearchOwner(state: unknown): GallerySearchOwner | null {
     GALLERY_SEARCH_OWNER_STATE_KEY
   ];
   if (!candidate || typeof candidate !== "object") return null;
-  const { authScopeKey, clientInstanceId, query, tenantId } =
-    candidate as Partial<GallerySearchOwner>;
+  const { authScopeKey, clientInstanceId, query, tenantId } = candidate as {
+    readonly authScopeKey?: unknown;
+    readonly clientInstanceId?: unknown;
+    readonly query?: unknown;
+    readonly tenantId?: unknown;
+  };
+  const normalizedClientInstanceId =
+    typeof clientInstanceId === "string" && clientInstanceId.length > 0
+      ? clientInstanceId
+      : typeof clientInstanceId === "number" &&
+          Number.isFinite(clientInstanceId)
+        ? `legacy:${clientInstanceId}`
+        : null;
   if (
     typeof authScopeKey !== "string" ||
-    typeof clientInstanceId !== "number" ||
-    !Number.isInteger(clientInstanceId) ||
-    clientInstanceId <= 0 ||
+    normalizedClientInstanceId === null ||
     typeof query !== "string" ||
     typeof tenantId !== "string"
   ) {
@@ -152,15 +200,26 @@ function readLocationSearchOwner(state: unknown): GallerySearchOwner | null {
   }
   return {
     authScopeKey,
-    clientInstanceId,
-    query: normalizeGallerySearchQuery(query),
+    clientInstanceId: normalizedClientInstanceId,
+    query: canonicalizeGallerySearchOwnerQuery(query),
     tenantId,
   };
+}
+
+function readLocationSearchOwnerStampNonce(state: unknown): string | null {
+  if (!state || typeof state !== "object") return null;
+  const candidate = (state as Record<string, unknown>)[
+    GALLERY_SEARCH_OWNER_STAMP_NONCE_KEY
+  ];
+  return typeof candidate === "string" && candidate.length > 0
+    ? candidate
+    : null;
 }
 
 function withLocationSearchOwner(
   currentState: unknown,
   owner: GallerySearchOwner | null,
+  stampNonce?: string,
 ): Record<string, unknown> | undefined {
   const base =
     currentState && typeof currentState === "object"
@@ -168,9 +227,15 @@ function withLocationSearchOwner(
       : {};
   if (owner) {
     base[GALLERY_SEARCH_OWNER_STATE_KEY] = owner;
+    if (stampNonce !== undefined) {
+      base[GALLERY_SEARCH_OWNER_STAMP_NONCE_KEY] = stampNonce;
+    } else {
+      delete base[GALLERY_SEARCH_OWNER_STAMP_NONCE_KEY];
+    }
     return base;
   }
   delete base[GALLERY_SEARCH_OWNER_STATE_KEY];
+  delete base[GALLERY_SEARCH_OWNER_STAMP_NONCE_KEY];
   return Object.keys(base).length > 0 ? base : undefined;
 }
 
@@ -180,6 +245,7 @@ export function LibraryGalleryView({
   readonly tenantId: string;
 }) {
   const t = useT();
+  const [instanceToken] = useState(() => ({}));
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -211,30 +277,35 @@ export function LibraryGalleryView({
     [searchParams],
   );
   const { hiddenOnly, origin, query: urlQuery, roomId } = urlState;
+  const canonicalUrlQuery = urlQuery
+    ? canonicalizeGallerySearchOwnerQuery(urlQuery)
+    : "";
   const pathSearchHash = `${location.pathname}${location.search}${location.hash}`;
   const navigationIdentity = `${location.key}|${location.pathname}|${location.search}`;
-  const searchOwnershipEntryKey = `${location.key}|${location.pathname}${location.search}`;
+  const searchOwnershipEntryKey = `${location.key}|${location.pathname}|${canonicalUrlQuery}`;
 
   // Persistent cross-mount URL search ownership (location.state primary +
   // QueryClient-scoped WeakMap fallback) synchronously masks any `q` owned by
-  // another account, tenant, or QueryClient lifetime BEFORE building gallery
-  // filters — zero cross-scope `GET ?q=` even across overlapping nav commits,
-  // Back-after-switch, fresh QueryClients, >200 deep links, or remounts.
+  // another account, tenant, or QueryClient/runtime lifetime BEFORE building
+  // gallery filters — zero cross-scope `GET ?q=` even across overlapping nav
+  // commits, Back-after-switch, reloads, fresh QueryClients, >200 deep links, or remounts.
   const rawStateOwner = readLocationSearchOwner(location.state);
   const stateOwner =
-    urlQuery && rawStateOwner !== null && rawStateOwner.query === urlQuery
+    canonicalUrlQuery &&
+    rawStateOwner !== null &&
+    rawStateOwner.query === canonicalUrlQuery
       ? rawStateOwner
       : null;
   let isForeignUrlQuery = false;
   let ownerToStamp: GallerySearchOwner | null = null;
-  if (urlQuery) {
+  if (canonicalUrlQuery) {
     const claimedMap = getClaimedUrlSearchOwnerMap(queryClient);
     let owner = stateOwner ?? claimedMap.get(searchOwnershipEntryKey) ?? null;
     if (owner === null) {
       owner = {
         authScopeKey,
         clientInstanceId: queryClientId,
-        query: urlQuery,
+        query: canonicalUrlQuery,
         tenantId,
       };
       if (claimedMap.size >= MAX_CLAIMED_URL_SEARCH_OWNERS) {
@@ -257,28 +328,32 @@ export function LibraryGalleryView({
       ownerToStamp = owner;
     }
   }
-  const effectiveUrlQuery = isForeignUrlQuery ? "" : urlQuery;
+  const effectiveUrlQuery = isForeignUrlQuery ? "" : canonicalUrlQuery;
 
   // Draft search input preserves typed text across cold unresolved -> first
-  // resolved hydration and self-triggered stateless deep-link owner stamps,
-  // and synchronously resets on ANY external navigation identity change
-  // (including origin/room Back with unchanged `q`) or genuine scope switch.
+  // resolved hydration and nonce-matched self-triggered owner stamps, and
+  // synchronously resets on ANY external navigation identity change (including
+  // Back between identical consecutive URLs or origin/room Back with unchanged `q`).
+  const incomingStampNonce = readLocationSearchOwnerStampNonce(location.state);
+  const pendingSelfStamp = pendingSelfOwnerStamps.get(instanceToken) ?? null;
+  const isSelfOwnerStampTransition =
+    pendingSelfStamp !== null &&
+    incomingStampNonce !== null &&
+    pendingSelfStamp.nonce === incomingStampNonce &&
+    pendingSelfStamp.pathSearchHash === pathSearchHash &&
+    !isForeignUrlQuery;
   const [searchDraftState, setSearchDraftState] = useState<{
     readonly authScopeKey: string;
     readonly clientId: number;
-    readonly hadStateOwner: boolean;
-    readonly queryClientId: number;
+    readonly queryClientId: string;
     readonly syncedNavigationIdentity: string;
-    readonly syncedPathSearchHash: string;
     readonly tenantId: string;
     readonly value: string;
   }>(() => ({
     authScopeKey,
     clientId,
-    hadStateOwner: stateOwner !== null,
     queryClientId,
     syncedNavigationIdentity: navigationIdentity,
-    syncedPathSearchHash: pathSearchHash,
     tenantId,
     value: effectiveUrlQuery,
   }));
@@ -292,11 +367,6 @@ export function LibraryGalleryView({
         tenantId,
         searchDraftState.authScopeKey,
       ));
-  const isSelfOwnerStampTransition =
-    !searchDraftState.hadStateOwner &&
-    stateOwner !== null &&
-    !isForeignUrlQuery &&
-    searchDraftState.syncedPathSearchHash === pathSearchHash;
   const isDraftStale =
     !isSameDraftScope ||
     (!isSelfOwnerStampTransition &&
@@ -305,24 +375,19 @@ export function LibraryGalleryView({
     setSearchDraftState({
       authScopeKey,
       clientId,
-      hadStateOwner: stateOwner !== null,
       queryClientId,
       syncedNavigationIdentity: navigationIdentity,
-      syncedPathSearchHash: pathSearchHash,
       tenantId,
       value: effectiveUrlQuery,
     });
   } else if (
     searchDraftState.authScopeKey !== authScopeKey ||
-    searchDraftState.syncedNavigationIdentity !== navigationIdentity ||
-    searchDraftState.hadStateOwner !== (stateOwner !== null)
+    searchDraftState.syncedNavigationIdentity !== navigationIdentity
   ) {
     setSearchDraftState({
       ...searchDraftState,
       authScopeKey,
-      hadStateOwner: stateOwner !== null,
       syncedNavigationIdentity: navigationIdentity,
-      syncedPathSearchHash: pathSearchHash,
     });
   }
   const searchDraft = isDraftStale ? effectiveUrlQuery : searchDraftState.value;
@@ -494,7 +559,9 @@ export function LibraryGalleryView({
       const currentUrl = parseGalleryUrlState(searchParams);
       const nextUrl: GalleryUrlState = { ...currentUrl, ...patch };
       const canonicalParams = buildGallerySearchParams(searchParams, nextUrl);
-      const canonicalQuery = parseGalleryUrlState(canonicalParams).query;
+      const canonicalQuery = canonicalizeGallerySearchOwnerQuery(
+        parseGalleryUrlState(canonicalParams).query,
+      );
       const nextOwner: GallerySearchOwner | null = canonicalQuery
         ? {
             authScopeKey,
@@ -532,9 +599,28 @@ export function LibraryGalleryView({
     latestUpdateUrlStateRef.current = updateUrlState;
   }, [hiddenOnly, updateUrlState]);
 
+  // Consume any pending self-stamp nonce once its target location commits
+  // (or clear it if a different navigation superseded the in-flight replace).
+  useLayoutEffect(() => {
+    const pending = pendingSelfOwnerStamps.get(instanceToken);
+    if (!pending) return;
+    if (
+      isSelfOwnerStampTransition ||
+      pending.pathSearchHash !== pathSearchHash ||
+      pending.sourceNavigationIdentity !== navigationIdentity
+    ) {
+      pendingSelfOwnerStamps.delete(instanceToken);
+    }
+  }, [
+    instanceToken,
+    isSelfOwnerStampTransition,
+    navigationIdentity,
+    pathSearchHash,
+  ]);
+
   // Persist legitimately claimed stateless deep-link ownership into
-  // location.state so history entries remain owner-bound even after >200
-  // subsequent deep links evict them from the bounded WeakMap fallback.
+  // location.state (keyed by location.key so consecutive identical PUSHes each
+  // get stamped) with an explicit stampNonce correlating ONLY self-triggered replaces.
   const stampOwnerAuthScopeKey = ownerToStamp?.authScopeKey ?? null;
   const stampOwnerClientInstanceId = ownerToStamp?.clientInstanceId ?? null;
   const stampOwnerQuery = ownerToStamp?.query ?? null;
@@ -548,6 +634,12 @@ export function LibraryGalleryView({
     ) {
       return;
     }
+    const stampNonce = createOwnerStampNonce();
+    pendingSelfOwnerStamps.set(instanceToken, {
+      nonce: stampNonce,
+      pathSearchHash,
+      sourceNavigationIdentity: navigationIdentity,
+    });
     void navigate(
       {
         hash: location.hash,
@@ -556,20 +648,28 @@ export function LibraryGalleryView({
       },
       {
         replace: true,
-        state: withLocationSearchOwner(location.state, {
-          authScopeKey: stampOwnerAuthScopeKey,
-          clientInstanceId: stampOwnerClientInstanceId,
-          query: stampOwnerQuery,
-          tenantId: stampOwnerTenantId,
-        }),
+        state: withLocationSearchOwner(
+          location.state,
+          {
+            authScopeKey: stampOwnerAuthScopeKey,
+            clientInstanceId: stampOwnerClientInstanceId,
+            query: stampOwnerQuery,
+            tenantId: stampOwnerTenantId,
+          },
+          stampNonce,
+        ),
       },
     );
   }, [
+    instanceToken,
     location.hash,
+    location.key,
     location.pathname,
     location.search,
     location.state,
     navigate,
+    navigationIdentity,
+    pathSearchHash,
     stampOwnerAuthScopeKey,
     stampOwnerClientInstanceId,
     stampOwnerQuery,
@@ -587,7 +687,8 @@ export function LibraryGalleryView({
   // Schedule debounced search updates declaratively so a pending draft typed
   // before cold /v0/me hydration cleanly reschedules after first hydration.
   useEffect(() => {
-    const canonicalDraftQuery = normalizeGallerySearchQuery(searchDraft);
+    const canonicalDraftQuery =
+      canonicalizeGallerySearchOwnerQuery(searchDraft);
     if (canonicalDraftQuery === effectiveUrlQuery) {
       return;
     }
@@ -615,23 +716,13 @@ export function LibraryGalleryView({
       setSearchDraftState({
         authScopeKey,
         clientId,
-        hadStateOwner: stateOwner !== null,
         queryClientId,
         syncedNavigationIdentity: navigationIdentity,
-        syncedPathSearchHash: pathSearchHash,
         tenantId,
         value: nextValue,
       });
     },
-    [
-      authScopeKey,
-      clientId,
-      navigationIdentity,
-      pathSearchHash,
-      queryClientId,
-      stateOwner,
-      tenantId,
-    ],
+    [authScopeKey, clientId, navigationIdentity, queryClientId, tenantId],
   );
 
   const handleClearSearch = useCallback(() => {
@@ -639,10 +730,8 @@ export function LibraryGalleryView({
     setSearchDraftState({
       authScopeKey,
       clientId,
-      hadStateOwner: false,
       queryClientId,
       syncedNavigationIdentity: navigationIdentity,
-      syncedPathSearchHash: pathSearchHash,
       tenantId,
       value: "",
     });
@@ -652,7 +741,6 @@ export function LibraryGalleryView({
     clearPendingSearchTimer,
     clientId,
     navigationIdentity,
-    pathSearchHash,
     queryClientId,
     tenantId,
     updateUrlState,
@@ -1242,10 +1330,8 @@ export function LibraryGalleryView({
     setSearchDraftState({
       authScopeKey,
       clientId,
-      hadStateOwner: false,
       queryClientId,
       syncedNavigationIdentity: navigationIdentity,
-      syncedPathSearchHash: pathSearchHash,
       tenantId,
       value: "",
     });
@@ -1255,7 +1341,6 @@ export function LibraryGalleryView({
     clearPendingSearchTimer,
     clientId,
     navigationIdentity,
-    pathSearchHash,
     queryClientId,
     tenantId,
     updateUrlState,
