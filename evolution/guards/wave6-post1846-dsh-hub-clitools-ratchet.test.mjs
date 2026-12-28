@@ -920,4 +920,287 @@ describe("Guard 70 Surface 3 mutation-kill matrix (Curated Shared CLI Tools)", (
       );
     });
   });
+
+  test('M38: exec.Command(shellVar, "-c", userInput) indirect shell-eval flag bypass fails', () => {
+    withClonedRepo((dir) => {
+      fs.writeFileSync(
+        path.join(
+          dir,
+          "apps/computer/local-daemon/internal/linger/clitools/shell_var_flag.go",
+        ),
+        [
+          "package clitools",
+          'import "os/exec"',
+          "func bad(shellVar, userInput string) {",
+          '\t_ = exec.Command(shellVar, "-c", userInput).Run()',
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      assertKilledRule(
+        checkWave6Post1846DshHubClitoolsRatchet(dir),
+        "clitools-no-environ-or-shell",
+        dir,
+      );
+    });
+  });
+
+  test('M39: exec.CommandContext(ctx, shellVar, "/C", userInput) and Windows/POSIX/variadic shell-eval flags fail', () => {
+    const flagCases = [
+      {
+        name: "cmd /C",
+        body: 'func bad(ctx context.Context, shellVar, userInput string) { _ = exec.CommandContext(ctx, shellVar, "/C", userInput).Run() }',
+      },
+      {
+        name: "cmd /c lowercase",
+        body: 'func bad(ctx context.Context, shellVar, userInput string) { _ = exec.CommandContext(ctx, shellVar, "/c", userInput).Run() }',
+      },
+      {
+        name: "posix -lc",
+        body: 'func bad(ctx context.Context, shellVar, userInput string) { _ = exec.CommandContext(ctx, shellVar, "-lc", userInput).Run() }',
+      },
+      {
+        name: "powershell -Command",
+        body: 'func bad(ctx context.Context, shellVar, userInput string) { _ = exec.CommandContext(ctx, shellVar, "-NoProfile", "-Command", userInput).Run() }',
+      },
+      {
+        name: "powershell -EncodedCommand lowercase",
+        body: 'func bad(ctx context.Context, shellVar, userInput string) { _ = exec.CommandContext(ctx, shellVar, "-encodedcommand", userInput).Run() }',
+      },
+      {
+        name: "powershell -enc",
+        body: 'func bad(ctx context.Context, shellVar, userInput string) { _ = exec.CommandContext(ctx, shellVar, "-ENC", userInput).Run() }',
+      },
+      {
+        name: "variadic slice args with -c",
+        body: 'func bad(ctx context.Context, shellVar, userInput string) { args := []string{"-c", userInput}; _ = exec.CommandContext(ctx, shellVar, args...).Run() }',
+      },
+      {
+        name: "indirect flag variable",
+        body: 'func bad(ctx context.Context, shellVar, userInput string) { flag := "/C"; _ = exec.CommandContext(ctx, shellVar, flag, userInput).Run() }',
+      },
+    ];
+
+    for (const tc of flagCases) {
+      withClonedRepo((dir) => {
+        fs.writeFileSync(
+          path.join(
+            dir,
+            "apps/computer/local-daemon/internal/linger/clitools/shell_flag_bypass.go",
+          ),
+          [
+            "package clitools",
+            'import ("context"; "os/exec")',
+            tc.body,
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+        const res = checkWave6Post1846DshHubClitoolsRatchet(dir);
+        assert.equal(
+          res.ok,
+          false,
+          `Expected failure for shell-eval flag case: ${tc.name}`,
+        );
+        assertKilledRule(res, "clitools-no-environ-or-shell", dir);
+      });
+    }
+  });
+
+  test("M40: indirect shell interpreter bindings without -c fail (local :=, const, var, concat, filepath, LookPath, env, cross-file)", () => {
+    const bindingCases = [
+      {
+        name: "local := /bin/sh",
+        src: [
+          "package clitools",
+          'import "os/exec"',
+          "func bad() {",
+          '\tshell := "/bin/sh"',
+          '\t_ = exec.Command(shell, "script.sh").Run()',
+          "}",
+        ].join("\n"),
+      },
+      {
+        name: "package const /bin/bash",
+        src: [
+          "package clitools",
+          'import "os/exec"',
+          'const interp = "/bin/bash"',
+          'func bad() { _ = exec.Command(interp, "script.sh").Run() }',
+        ].join("\n"),
+      },
+      {
+        name: "grouped var block cmd.exe",
+        src: [
+          "package clitools",
+          'import ("context"; "os/exec")',
+          'var ( winShell string = "C:\\\\Windows\\\\System32\\\\cmd.exe" )',
+          'func bad(ctx context.Context) { _ = exec.CommandContext(ctx, winShell, "script.bat").Run() }',
+        ].join("\n"),
+      },
+      {
+        name: "string concat /bin/ + zsh",
+        src: [
+          "package clitools",
+          'import "os/exec"',
+          'func bad() { sh := "/bin/" + "zsh"; _ = exec.Command(sh, "script.zsh").Run() }',
+        ].join("\n"),
+      },
+      {
+        name: "filepath.Join + filepath.Base powershell.exe",
+        src: [
+          "package clitools",
+          'import ("os/exec"; "path/filepath")',
+          'func bad(root string) { sh := filepath.Base(filepath.Join(root, "powershell.exe")); _ = exec.Command(sh, "script.ps1").Run() }',
+        ].join("\n"),
+      },
+      {
+        name: "exec.LookPath(pwsh) inside if init",
+        src: [
+          "package clitools",
+          'import "os/exec"',
+          'func bad() { if sh, err := exec.LookPath("pwsh"); err == nil { _ = exec.Command(sh, "script.ps1").Run() } }',
+        ].join("\n"),
+      },
+      {
+        name: "os.Getenv(SHELL)",
+        src: [
+          "package clitools",
+          'import ("os"; "os/exec")',
+          'func bad() { sh := os.Getenv("SHELL"); _ = exec.Command(sh, "script.sh").Run() }',
+        ].join("\n"),
+      },
+      {
+        name: "multi-line exec.CommandContext with dash",
+        src: [
+          "package clitools",
+          'import ("context"; "os/exec")',
+          "func bad(ctx context.Context) {",
+          "\t_ = exec.CommandContext(",
+          "\t\tctx,",
+          '\t\t"/usr/bin/dash",',
+          '\t\t"script.sh",',
+          "\t).Run()",
+          "}",
+        ].join("\n"),
+      },
+      {
+        name: "helper returning /bin/fish",
+        src: [
+          "package clitools",
+          'import "os/exec"',
+          'func getShell() string { return "/usr/local/bin/fish" }',
+          'func bad() { _ = exec.Command(getShell(), "script.fish").Run() }',
+        ].join("\n"),
+      },
+      {
+        name: "clitools command struct with /bin/sh",
+        src: [
+          "package clitools",
+          'func bad() command { sh := "/bin/sh"; return command{path: sh, args: []string{"script.sh"}} }',
+        ].join("\n"),
+      },
+      {
+        name: "slice indexing args[0] / args[1:]",
+        src: [
+          "package clitools",
+          'import "os/exec"',
+          'func bad(userInput string) { args := []string{"/bin/sh", "-c", userInput}; _ = exec.Command(args[0], args[1:]...).Run() }',
+        ].join("\n"),
+      },
+      {
+        name: "exec.Cmd post-construction cmd.Path and cmd.Args mutation",
+        src: [
+          "package clitools",
+          'import "os/exec"',
+          'func bad(shellVar, userInput string) { cmd := exec.Command(shellVar); cmd.Args = append(cmd.Args, "-c", userInput); _ = cmd.Run() }',
+        ].join("\n"),
+      },
+      {
+        name: "syscall.Exec indirect shell",
+        src: [
+          "package clitools",
+          'import "syscall"',
+          'func bad() { sh := "/bin/sh"; _ = syscall.Exec(sh, []string{"sh", "script.sh"}, nil) }',
+        ].join("\n"),
+      },
+    ];
+
+    for (const tc of bindingCases) {
+      withClonedRepo((dir) => {
+        fs.writeFileSync(
+          path.join(
+            dir,
+            "apps/computer/local-daemon/internal/linger/clitools/shell_binding_bypass.go",
+          ),
+          `${tc.src}\n`,
+          "utf8",
+        );
+        const res = checkWave6Post1846DshHubClitoolsRatchet(dir);
+        assert.equal(
+          res.ok,
+          false,
+          `Expected failure for indirect shell binding case: ${tc.name}`,
+        );
+        assertKilledRule(res, "clitools-no-environ-or-shell", dir);
+      });
+    }
+
+    // Cross-file package-level shell binding within package clitools.
+    withClonedRepo((dir) => {
+      fs.writeFileSync(
+        path.join(
+          dir,
+          "apps/computer/local-daemon/internal/linger/clitools/shell_const_a.go",
+        ),
+        'package clitools\nconst sharedShell = "/bin/sh"\n',
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(
+          dir,
+          "apps/computer/local-daemon/internal/linger/clitools/shell_const_b.go",
+        ),
+        'package clitools\nimport "os/exec"\nfunc bad() { _ = exec.Command(sharedShell, "script.sh").Run() }\n',
+        "utf8",
+      );
+      assertKilledRule(
+        checkWave6Post1846DshHubClitoolsRatchet(dir),
+        "clitools-no-environ-or-shell",
+        dir,
+      );
+    });
+  });
+
+  test("M41: legitimate direct binary invocations and comments/strings continue to pass cleanly", () => {
+    withClonedRepo((dir) => {
+      fs.writeFileSync(
+        path.join(
+          dir,
+          "apps/computer/local-daemon/internal/linger/clitools/direct_binary_ok.go",
+        ),
+        [
+          "package clitools",
+          'import ("context"; "os/exec")',
+          '// exec.Command(shellVar, "-c", userInput)',
+          'var _ = `shell := "/bin/sh"; exec.Command(shell, "script.sh")`',
+          "func probeDirect(ctx context.Context, binaryPath, workDir string) error {",
+          '\tif err := exec.CommandContext(ctx, binaryPath, "--version").Run(); err != nil {',
+          "\t\treturn err",
+          "\t}",
+          '\tif err := exec.CommandContext(ctx, binaryPath, "-C", workDir, "status", "--json").Run(); err != nil {',
+          "\t\treturn err",
+          "\t}",
+          '\treturn exec.Command(binaryPath, "-config", "/config/tool.toml").Run()',
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const res = checkWave6Post1846DshHubClitoolsRatchet(dir);
+      assert.equal(res.ok, true, res.violations.join("\n"));
+      assert.deepEqual(res.violations, []);
+    });
+  });
 });

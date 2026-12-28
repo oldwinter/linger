@@ -20,6 +20,7 @@ import {
   escapeRegex,
   splitTopLevelOp,
   stripDeadFalseBranches,
+  unwrapOuterParens,
 } from "./wave4-static-analysis-helpers.mjs";
 import {
   hasLiveGoIf,
@@ -75,8 +76,39 @@ const MIN_DSH_EXTENSION_HANDLERS = 6;
 const MIN_CLI_TOOLS_HANDLERS = 4;
 
 const BARE_HTTP_CALL_RE = /\bhttp\.(?:DefaultClient|Get|Post|Head)\b/;
-const FORBIDDEN_SHELL_CMD_RE =
-  /\bexec\.Command(?:Context)?\s*\([^;\n]*["`](?:\/bin\/|\/usr\/bin\/)?(?:sh|bash|zsh|dash|cmd|cmd\.exe|powershell|powershell\.exe|pwsh|pwsh\.exe)["`]/i;
+
+const FORBIDDEN_SHELL_BASENAMES = new Set([
+  "sh",
+  "sh.exe",
+  "bash",
+  "bash.exe",
+  "zsh",
+  "zsh.exe",
+  "dash",
+  "fish",
+  "ash",
+  "ksh",
+  "csh",
+  "tcsh",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+]);
+const FORBIDDEN_ENV_SHELL_KEYS = new Set(["shell", "comspec"]);
+const ENV_SHELL_MARKER = "<env:SHELL>";
+const UNKNOWN_EXPR_PLACEHOLDER = "<unknown>";
+const MAX_RESOLVED_CANDIDATES = 16;
+
+// POSIX shell command flags (case-sensitive lowercase so -C chdir flags on
+// direct CLIs are not misclassified, while -c, -lc, -cl, -ic, -ec, -xc, -lic
+// are caught) + Windows cmd.exe (/c, /C, /k, /K) + PowerShell (-Command,
+// -EncodedCommand, -enc, -ec and /-prefixed variants, case-insensitive).
+const POSIX_SHELL_EVAL_FLAG_RE = /^-[eilux]*c[eilux]*$/;
+const WINDOWS_CMD_EVAL_FLAG_RE = /^\/[ck]$/i;
+const POWERSHELL_EVAL_FLAG_RE = /^[-/](?:command|encodedcommand|enc|ec)$/i;
 
 const GO_KEYWORDS = new Set([
   "if",
@@ -727,6 +759,1585 @@ function loadGoFile(repoRoot, relPath, violations) {
 
 function pushViolation(violations, ruleId, relPath, detail) {
   violations.push(`[${GUARD_ID}][${ruleId}] ${relPath}: ${detail}`);
+}
+
+// ---------------------------------------------------------------------------
+// Hardened Go shell-invocation analyzer for clitools (direct, flag-based,
+// and intra-file / intra-package indirect bindings)
+// ---------------------------------------------------------------------------
+
+function unquoteGoStringLiteral(expr) {
+  const s = expr.trim();
+  if (s.length < 2) return null;
+  if (s[0] === "`" && s[s.length - 1] === "`") {
+    if (s.indexOf("`", 1) !== s.length - 1) return null;
+    return s.slice(1, -1);
+  }
+  if (s[0] === '"' && s[s.length - 1] === '"') {
+    let out = "";
+    for (let i = 1; i < s.length - 1; i += 1) {
+      const ch = s[i];
+      if (ch === '"') return null;
+      if (ch !== "\\") {
+        out += ch;
+        continue;
+      }
+      if (i + 1 >= s.length - 1) return null;
+      const esc = s[i + 1];
+      i += 1;
+      switch (esc) {
+        case "\\":
+          out += "\\";
+          break;
+        case '"':
+          out += '"';
+          break;
+        case "n":
+          out += "\n";
+          break;
+        case "r":
+          out += "\r";
+          break;
+        case "t":
+          out += "\t";
+          break;
+        case "a":
+          out += "\x07";
+          break;
+        case "b":
+          out += "\b";
+          break;
+        case "f":
+          out += "\f";
+          break;
+        case "v":
+          out += "\v";
+          break;
+        case "x": {
+          const hex = s.slice(i + 1, i + 3);
+          if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 2;
+          break;
+        }
+        case "u": {
+          const hex = s.slice(i + 1, i + 5);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i += 4;
+          break;
+        }
+        case "U": {
+          const hex = s.slice(i + 1, i + 9);
+          if (!/^[0-9a-fA-F]{8}$/.test(hex)) return null;
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i += 8;
+          break;
+        }
+        default: {
+          if (/[0-7]/.test(esc)) {
+            const oct = s.slice(i, i + 3);
+            if (!/^[0-7]{3}$/.test(oct)) return null;
+            out += String.fromCharCode(parseInt(oct, 8));
+            i += 2;
+          } else {
+            out += esc;
+          }
+        }
+      }
+    }
+    return out;
+  }
+  return null;
+}
+
+function normalizeGoPath(p) {
+  const unified = p.replaceAll("\\", "/");
+  const isAbs = unified.startsWith("/");
+  const parts = [];
+  for (const seg of unified.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (!isAbs) {
+        parts.push("..");
+      }
+    } else {
+      parts.push(seg);
+    }
+  }
+  if (parts.length === 0) return isAbs ? "/" : ".";
+  return (isAbs ? "/" : "") + parts.join("/");
+}
+
+function shellExecutableBasename(value) {
+  if (!value) return "";
+  if (value === ENV_SHELL_MARKER) return ENV_SHELL_MARKER;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.endsWith("/") || trimmed.endsWith("\\")) return "";
+  const cleaned = normalizeGoPath(trimmed);
+  const segs = cleaned.split("/");
+  return (segs[segs.length - 1] ?? "").toLowerCase();
+}
+
+function isForbiddenShellExecutable(value) {
+  if (value === ENV_SHELL_MARKER) return true;
+  return FORBIDDEN_SHELL_BASENAMES.has(shellExecutableBasename(value));
+}
+
+function isForbiddenShellEvalFlag(value) {
+  if (!value || value === ENV_SHELL_MARKER) return false;
+  const trimmed = value.trim();
+  return (
+    POSIX_SHELL_EVAL_FLAG_RE.test(trimmed) ||
+    WINDOWS_CMD_EVAL_FLAG_RE.test(trimmed) ||
+    POWERSHELL_EVAL_FLAG_RE.test(trimmed)
+  );
+}
+
+function blankSpansPreservingNewlines(text, spans) {
+  if (spans.length === 0) return text;
+  const sorted = [...spans].sort((a, b) => a.start - b.start);
+  let out = "";
+  let cursor = 0;
+  for (const { start, end } of sorted) {
+    if (start > cursor) out += text.slice(cursor, start);
+    const slice = text.slice(Math.max(cursor, start), end);
+    out += slice.replace(/[^\n]/g, " ");
+    cursor = Math.max(cursor, end);
+  }
+  if (cursor < text.length) out += text.slice(cursor);
+  return out;
+}
+
+function addToMapSet(map, key, value, cap = MAX_RESOLVED_CANDIDATES) {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  if (set.size < cap) set.add(value);
+}
+
+function addToMapList(map, key, value, cap = 64) {
+  let list = map.get(key);
+  if (!list) {
+    list = [];
+    map.set(key, list);
+  }
+  if (list.length < cap) list.push(value);
+}
+
+function createBindingScope() {
+  return {
+    exprs: new Map(),
+    values: new Map(),
+    slices: new Map(),
+    cmdAliases: new Set(),
+    cmdCtxAliases: new Set(),
+    fnReturns: new Map(),
+    fnSliceReturns: new Map(),
+  };
+}
+
+function cloneBindingScope(base, shadowedNames = null) {
+  const cloneMapSet = (src) => {
+    const out = new Map();
+    for (const [k, v] of src.entries()) {
+      if (shadowedNames?.has(k)) continue;
+      out.set(k, new Set(v));
+    }
+    return out;
+  };
+  const cloneMapList = (src) => {
+    const out = new Map();
+    for (const [k, v] of src.entries()) {
+      if (shadowedNames?.has(k)) continue;
+      out.set(k, [...v]);
+    }
+    return out;
+  };
+  const cmdAliases = new Set();
+  for (const name of base.cmdAliases) {
+    if (!shadowedNames?.has(name)) cmdAliases.add(name);
+  }
+  const cmdCtxAliases = new Set();
+  for (const name of base.cmdCtxAliases) {
+    if (!shadowedNames?.has(name)) cmdCtxAliases.add(name);
+  }
+  return {
+    exprs: cloneMapSet(base.exprs),
+    values: cloneMapSet(base.values),
+    slices: cloneMapList(base.slices),
+    cmdAliases,
+    cmdCtxAliases,
+    fnReturns: cloneMapSet(base.fnReturns),
+    fnSliceReturns: cloneMapSet(base.fnSliceReturns),
+  };
+}
+
+function extractGoParamNames(receiver, params) {
+  const names = new Set();
+  const addFromList = (listText) => {
+    if (!listText || !listText.trim()) return;
+    const parts = splitTopLevelOp(listText, ",")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    let sawTypedParam = false;
+    for (let i = parts.length - 1; i >= 0; i -= 1) {
+      const m = /^([A-Za-z_]\w*)(?:\s+([\s\S]+))?$/.exec(parts[i]);
+      if (!m) {
+        sawTypedParam = false;
+        continue;
+      }
+      const ident = m[1];
+      const rest = (m[2] ?? "").trim();
+      if (rest) {
+        if (ident !== "_") names.add(ident);
+        sawTypedParam = true;
+      } else if (sawTypedParam) {
+        if (ident !== "_") names.add(ident);
+      }
+    }
+  };
+  addFromList(receiver);
+  addFromList(params);
+  return names;
+}
+
+function extractExecImportInfo(stripped, masked) {
+  const pkgNames = new Set(["exec"]);
+  let hasDotImport = false;
+  for (const m of stripped.matchAll(/\b([A-Za-z_]\w*)\s+"os\/exec"/g)) {
+    if (masked[m.index] === stripped[m.index] && m[1] !== "_") {
+      pkgNames.add(m[1]);
+    }
+  }
+  for (const m of stripped.matchAll(/(?:^|[\s;(])(\.)\s+"os\/exec"/g)) {
+    const dotPos = m.index + m[0].indexOf(".");
+    if (masked[dotPos] === ".") {
+      hasDotImport = true;
+    }
+  }
+  return { pkgNames, hasDotImport };
+}
+
+function parseDirectSliceLiteralElements(expr) {
+  const trimmed = unwrapOuterParens(expr);
+  const m = /^(?:\[[^\]]*\])string\s*\{/.exec(trimmed);
+  if (!m) return null;
+  const openBrace = m[0].length - 1;
+  const masked = maskGoLiterals(trimmed);
+  const closeBrace = skipBalanced(masked, openBrace, "{", "}");
+  if (closeBrace !== trimmed.length - 1) return null;
+  const inner = trimmed.slice(openBrace + 1, closeBrace);
+  return splitTopLevelOp(inner, ",")
+    .map((item) =>
+      item
+        .trim()
+        .replace(/^\d+\s*:/, "")
+        .trim(),
+    )
+    .filter(Boolean);
+}
+
+function parseCallExpr(expr) {
+  const trimmed = unwrapOuterParens(expr);
+  const m = /^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?|\[\]byte)\s*\(/.exec(trimmed);
+  if (!m) return null;
+  const openParen = m[0].length - 1;
+  const masked = maskGoLiterals(trimmed);
+  const closeParen = skipBalanced(masked, openParen, "(", ")");
+  if (closeParen !== trimmed.length - 1) return null;
+  const argsText = trimmed.slice(openParen + 1, closeParen);
+  const args = splitTopLevelOp(argsText, ",")
+    .map((a) => a.trim())
+    .filter(Boolean);
+  return { callee: m[1], args };
+}
+
+function combineStringCandidates(groups, joiner = "") {
+  let acc = [""];
+  for (let idx = 0; idx < groups.length; idx += 1) {
+    const group = groups[idx];
+    const next = [];
+    for (const prefix of acc) {
+      for (const piece of group) {
+        next.push(idx === 0 ? piece : `${prefix}${joiner}${piece}`);
+        if (next.length >= MAX_RESOLVED_CANDIDATES) break;
+      }
+      if (next.length >= MAX_RESOLVED_CANDIDATES) break;
+    }
+    acc = next;
+  }
+  return [...new Set(acc)];
+}
+
+function evaluateGoSprintf(fmtStr, argGroups) {
+  const segments = [];
+  let literal = "";
+  let argIdx = 0;
+  let i = 0;
+  while (i < fmtStr.length) {
+    if (fmtStr[i] !== "%") {
+      literal += fmtStr[i];
+      i += 1;
+      continue;
+    }
+    if (fmtStr[i + 1] === "%") {
+      literal += "%";
+      i += 2;
+      continue;
+    }
+    const verbMatch =
+      /^%(?:[-+# 0]*)(?:\d+|\*)?(?:\.(?:\d+|\*))?([svqTbcdoOqxXeEfFgGpU])/.exec(
+        fmtStr.slice(i),
+      );
+    if (!verbMatch) {
+      literal += fmtStr[i];
+      i += 1;
+      continue;
+    }
+    if (literal) {
+      segments.push([literal]);
+      literal = "";
+    }
+    const verb = verbMatch[1];
+    const group = argGroups[argIdx] ?? [];
+    argIdx += 1;
+    if ((verb === "s" || verb === "v") && group.length > 0) {
+      segments.push(group);
+    } else {
+      segments.push([UNKNOWN_EXPR_PLACEHOLDER]);
+    }
+    i += verbMatch[0].length;
+  }
+  if (literal) segments.push([literal]);
+  if (segments.length === 0) return [""];
+  return combineStringCandidates(segments);
+}
+
+function resolveGoStringExpr(
+  expr,
+  scope,
+  execImportInfo,
+  depth = 0,
+  visited = new Set(),
+) {
+  if (depth > 8 || !expr) return [];
+  const trimmed = unwrapOuterParens(expr);
+  if (!trimmed) return [];
+
+  const lit = unquoteGoStringLiteral(trimmed);
+  if (lit !== null) return [lit];
+
+  if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(trimmed)) {
+    if (visited.has(trimmed)) return [];
+    const nextVisited = new Set(visited);
+    nextVisited.add(trimmed);
+    const out = new Set();
+    const preResolved = scope.values.get(trimmed);
+    if (preResolved) {
+      for (const v of preResolved) out.add(v);
+    }
+    const boundExprs = scope.exprs.get(trimmed);
+    if (boundExprs) {
+      for (const e of boundExprs) {
+        for (const v of resolveGoStringExpr(
+          e,
+          scope,
+          execImportInfo,
+          depth + 1,
+          nextVisited,
+        )) {
+          out.add(v);
+          if (out.size >= MAX_RESOLVED_CANDIDATES) break;
+        }
+        if (out.size >= MAX_RESOLVED_CANDIDATES) break;
+      }
+    }
+    return [...out];
+  }
+
+  const plusParts = splitTopLevelOp(trimmed, "+");
+  if (plusParts.length > 1 && plusParts.every((p) => p.trim().length > 0)) {
+    const resolvedParts = plusParts.map((p) =>
+      resolveGoStringExpr(p, scope, execImportInfo, depth + 1, visited),
+    );
+    if (resolvedParts.every((vals) => vals.length === 0)) return [];
+    const groups = resolvedParts.map((vals) =>
+      vals.length > 0 ? vals : [UNKNOWN_EXPR_PLACEHOLDER],
+    );
+    return combineStringCandidates(groups);
+  }
+
+  const indexMatch = /^([\s\S]+?)\[\s*(\d+)\s*\]$/.exec(trimmed);
+  if (indexMatch) {
+    const baseExpr = indexMatch[1].trim();
+    const idx = Number.parseInt(indexMatch[2], 10);
+    const directElems = parseDirectSliceLiteralElements(baseExpr);
+    if (directElems && idx < directElems.length) {
+      return resolveGoStringExpr(
+        directElems[idx],
+        scope,
+        execImportInfo,
+        depth + 1,
+        visited,
+      );
+    }
+    if (
+      /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(baseExpr) &&
+      scope.slices.has(baseExpr)
+    ) {
+      const elems = scope.slices.get(baseExpr);
+      if (idx < elems.length) {
+        return resolveGoStringExpr(
+          elems[idx],
+          scope,
+          execImportInfo,
+          depth + 1,
+          visited,
+        );
+      }
+    }
+  }
+
+  const call = parseCallExpr(trimmed);
+  if (!call) return [];
+  const { callee, args } = call;
+
+  if ((callee === "string" || callee === "[]byte") && args.length === 1) {
+    return resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+  }
+
+  if (
+    (callee === "filepath.Base" || callee === "path.Base") &&
+    args.length === 1
+  ) {
+    const inner = resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+    return [
+      ...new Set(
+        inner
+          .map((s) => {
+            if (s === ENV_SHELL_MARKER) return s;
+            const strippedSlash = s.replace(/[\\/]+$/, "");
+            if (!strippedSlash) return "";
+            const cleaned = normalizeGoPath(strippedSlash);
+            return cleaned.split("/").at(-1) ?? "";
+          })
+          .filter(Boolean),
+      ),
+    ];
+  }
+
+  if (
+    (callee === "filepath.Clean" || callee === "path.Clean") &&
+    args.length === 1
+  ) {
+    const inner = resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+    return [
+      ...new Set(
+        inner.map((s) => (s === ENV_SHELL_MARKER ? s : normalizeGoPath(s))),
+      ),
+    ];
+  }
+
+  if (
+    (callee === "filepath.Join" || callee === "path.Join") &&
+    args.length >= 1
+  ) {
+    const resolvedArgs = args.map((a) =>
+      resolveGoStringExpr(a, scope, execImportInfo, depth + 1, visited),
+    );
+    if (resolvedArgs.every((vals) => vals.length === 0)) return [];
+    const groups = resolvedArgs.map((vals) =>
+      vals.length > 0 ? vals : [UNKNOWN_EXPR_PLACEHOLDER],
+    );
+    return [
+      ...new Set(
+        combineStringCandidates(groups, "/").map((p) => normalizeGoPath(p)),
+      ),
+    ];
+  }
+
+  if (callee === "strings.TrimSpace" && args.length === 1) {
+    return resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    ).map((s) => (s === ENV_SHELL_MARKER ? s : s.trim()));
+  }
+
+  if (callee === "strings.ToLower" && args.length === 1) {
+    return resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    ).map((s) => (s === ENV_SHELL_MARKER ? s : s.toLowerCase()));
+  }
+
+  if (callee === "strings.ToUpper" && args.length === 1) {
+    return resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    ).map((s) => (s === ENV_SHELL_MARKER ? s : s.toUpperCase()));
+  }
+
+  if (callee === "strings.Join" && args.length === 2) {
+    const elems = parseDirectSliceLiteralElements(args[0]);
+    const seps = resolveGoStringExpr(
+      args[1],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+    if (!elems || elems.length === 0 || seps.length === 0) return [];
+    const resolvedElems = elems.map((el) =>
+      resolveGoStringExpr(el, scope, execImportInfo, depth + 1, visited),
+    );
+    if (resolvedElems.every((vals) => vals.length === 0)) return [];
+    const groups = resolvedElems.map((vals) =>
+      vals.length > 0 ? vals : [UNKNOWN_EXPR_PLACEHOLDER],
+    );
+    const out = new Set();
+    for (const sep of seps) {
+      for (const joined of combineStringCandidates(groups, sep)) {
+        out.add(joined);
+        if (out.size >= MAX_RESOLVED_CANDIDATES) break;
+      }
+      if (out.size >= MAX_RESOLVED_CANDIDATES) break;
+    }
+    return [...out];
+  }
+
+  if (callee === "fmt.Sprintf" && args.length >= 1) {
+    const fmts = resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+    if (fmts.length === 0) return [];
+    const argGroups = args
+      .slice(1)
+      .map((a) =>
+        resolveGoStringExpr(a, scope, execImportInfo, depth + 1, visited),
+      );
+    const out = new Set();
+    for (const f of fmts) {
+      for (const rendered of evaluateGoSprintf(f, argGroups)) {
+        out.add(rendered);
+        if (out.size >= MAX_RESOLVED_CANDIDATES) break;
+      }
+      if (out.size >= MAX_RESOLVED_CANDIDATES) break;
+    }
+    return [...out];
+  }
+
+  const isLookPath =
+    (execImportInfo.hasDotImport && callee === "LookPath") ||
+    [...execImportInfo.pkgNames].some((pkg) => callee === `${pkg}.LookPath`);
+  if (isLookPath && args.length === 1) {
+    return resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+  }
+
+  if (callee === "find" && args.length === 2) {
+    return resolveGoStringExpr(
+      args[1],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+  }
+
+  if (
+    (callee === "os.Getenv" || callee === "os.LookupEnv") &&
+    args.length === 1
+  ) {
+    const keys = resolveGoStringExpr(
+      args[0],
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+    if (
+      keys.some((k) => FORBIDDEN_ENV_SHELL_KEYS.has(k.trim().toLowerCase()))
+    ) {
+      return [ENV_SHELL_MARKER];
+    }
+    return [];
+  }
+
+  if (scope.fnReturns.has(callee)) {
+    return [...scope.fnReturns.get(callee)];
+  }
+
+  return [];
+}
+
+function resolveGoStringSliceExpr(
+  expr,
+  scope,
+  execImportInfo,
+  depth = 0,
+  visited = new Set(),
+) {
+  if (depth > 8 || !expr) return [];
+  const trimmed = unwrapOuterParens(expr);
+  if (!trimmed) return [];
+
+  const directElems = parseDirectSliceLiteralElements(trimmed);
+  if (directElems) {
+    const out = new Set();
+    for (const el of directElems) {
+      for (const v of resolveGoStringExpr(
+        el,
+        scope,
+        execImportInfo,
+        depth + 1,
+        visited,
+      )) {
+        out.add(v);
+      }
+    }
+    return [...out];
+  }
+
+  const subSliceMatch =
+    /^([\s\S]+?)\[\s*(\d*)\s*:\s*(\d*)\s*(?::\s*\d+\s*)?\]$/.exec(trimmed);
+  if (subSliceMatch) {
+    const baseExpr = subSliceMatch[1].trim();
+    const lo = subSliceMatch[2] ? Number.parseInt(subSliceMatch[2], 10) : 0;
+    const hi = subSliceMatch[3]
+      ? Number.parseInt(subSliceMatch[3], 10)
+      : Infinity;
+    const directSlice = parseDirectSliceLiteralElements(baseExpr);
+    if (directSlice) {
+      const out = new Set();
+      for (const el of directSlice.slice(lo, hi)) {
+        for (const v of resolveGoStringExpr(
+          el,
+          scope,
+          execImportInfo,
+          depth + 1,
+          visited,
+        )) {
+          out.add(v);
+        }
+      }
+      return [...out];
+    }
+    if (
+      /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(baseExpr) &&
+      scope.slices.has(baseExpr)
+    ) {
+      const out = new Set();
+      for (const el of scope.slices.get(baseExpr).slice(lo, hi)) {
+        const t = el.trim();
+        const vals = t.endsWith("...")
+          ? resolveGoStringSliceExpr(
+              t.slice(0, -3),
+              scope,
+              execImportInfo,
+              depth + 1,
+              visited,
+            )
+          : resolveGoStringExpr(t, scope, execImportInfo, depth + 1, visited);
+        for (const v of vals) out.add(v);
+      }
+      return [...out];
+    }
+    return resolveGoStringSliceExpr(
+      baseExpr,
+      scope,
+      execImportInfo,
+      depth + 1,
+      visited,
+    );
+  }
+
+  const call = parseCallExpr(trimmed);
+  if (call) {
+    const { callee, args } = call;
+    if (callee === "append" && args.length >= 1) {
+      const out = new Set();
+      for (const v of resolveGoStringSliceExpr(
+        args[0],
+        scope,
+        execImportInfo,
+        depth + 1,
+        visited,
+      )) {
+        out.add(v);
+      }
+      for (const arg of args.slice(1)) {
+        const t = arg.trim();
+        const vals = t.endsWith("...")
+          ? resolveGoStringSliceExpr(
+              t.slice(0, -3),
+              scope,
+              execImportInfo,
+              depth + 1,
+              visited,
+            )
+          : resolveGoStringExpr(t, scope, execImportInfo, depth + 1, visited);
+        for (const v of vals) out.add(v);
+      }
+      return [...out];
+    }
+    if (callee === "slices.Clone" && args.length === 1) {
+      return resolveGoStringSliceExpr(
+        args[0],
+        scope,
+        execImportInfo,
+        depth + 1,
+        visited,
+      );
+    }
+    if (scope.fnSliceReturns.has(callee)) {
+      return [...scope.fnSliceReturns.get(callee)];
+    }
+    return [];
+  }
+
+  if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(trimmed)) {
+    const visitKey = `slice:${trimmed}`;
+    if (visited.has(visitKey)) return [];
+    const nextVisited = new Set(visited);
+    nextVisited.add(visitKey);
+    const out = new Set();
+    const elemExprs = scope.slices.get(trimmed);
+    if (elemExprs) {
+      for (const el of elemExprs) {
+        const t = el.trim();
+        const vals = t.endsWith("...")
+          ? resolveGoStringSliceExpr(
+              t.slice(0, -3),
+              scope,
+              execImportInfo,
+              depth + 1,
+              nextVisited,
+            )
+          : resolveGoStringExpr(
+              t,
+              scope,
+              execImportInfo,
+              depth + 1,
+              nextVisited,
+            );
+        for (const v of vals) out.add(v);
+      }
+    }
+    const boundExprs = scope.exprs.get(trimmed);
+    if (boundExprs) {
+      for (const e of boundExprs) {
+        for (const v of resolveGoStringSliceExpr(
+          e,
+          scope,
+          execImportInfo,
+          depth + 1,
+          nextVisited,
+        )) {
+          out.add(v);
+        }
+      }
+    }
+    return [...out];
+  }
+
+  return [];
+}
+
+function recordScopeBinding(scope, lhsNames, op, rhsRaw, execImportInfo) {
+  if (!rhsRaw) return;
+  if (op === "+=") {
+    if (lhsNames.length !== 1 || lhsNames[0] === "_") return;
+    const name = lhsNames[0];
+    const prevVals = resolveGoStringExpr(name, scope, execImportInfo);
+    const addVals = resolveGoStringExpr(rhsRaw, scope, execImportInfo);
+    if (addVals.length === 0) return;
+    if (prevVals.length === 0) {
+      for (const a of addVals) {
+        if (a.startsWith("/") || a.startsWith("\\")) {
+          addToMapSet(scope.values, name, `${UNKNOWN_EXPR_PLACEHOLDER}${a}`);
+        }
+      }
+      return;
+    }
+    for (const p of prevVals) {
+      for (const a of addVals) {
+        addToMapSet(scope.values, name, `${p}${a}`);
+      }
+    }
+    return;
+  }
+
+  const rhsParts = splitTopLevelOp(rhsRaw, ",").map((p) => p.trim());
+  const pairs = [];
+  if (rhsParts.length === lhsNames.length) {
+    for (let k = 0; k < lhsNames.length; k += 1) {
+      pairs.push([lhsNames[k], rhsParts[k]]);
+    }
+  } else if (rhsParts.length === 1 && lhsNames.length === 2) {
+    pairs.push([lhsNames[0], rhsParts[0]]);
+  } else {
+    return;
+  }
+
+  for (const [name, exprRaw] of pairs) {
+    if (!name || name === "_") continue;
+    const expr = unwrapOuterParens(exprRaw);
+    if (!expr) continue;
+
+    const isCmdAlias =
+      scope.cmdAliases.has(expr) ||
+      (execImportInfo.hasDotImport && expr === "Command") ||
+      [...execImportInfo.pkgNames].some((pkg) => expr === `${pkg}.Command`);
+    if (isCmdAlias) {
+      scope.cmdAliases.add(name);
+      continue;
+    }
+
+    const isCmdCtxAlias =
+      scope.cmdCtxAliases.has(expr) ||
+      (execImportInfo.hasDotImport && expr === "CommandContext") ||
+      [...execImportInfo.pkgNames].some(
+        (pkg) => expr === `${pkg}.CommandContext`,
+      );
+    if (isCmdCtxAlias) {
+      scope.cmdCtxAliases.add(name);
+      continue;
+    }
+
+    const sliceElems = parseDirectSliceLiteralElements(expr);
+    if (sliceElems) {
+      for (const el of sliceElems) addToMapList(scope.slices, name, el);
+      continue;
+    }
+
+    const call = parseCallExpr(expr);
+    if (call && call.callee === "append" && call.args.length >= 1) {
+      const baseArg = unwrapOuterParens(call.args[0]);
+      if (baseArg && baseArg !== name) {
+        const baseSlice = parseDirectSliceLiteralElements(baseArg);
+        if (baseSlice) {
+          for (const el of baseSlice) addToMapList(scope.slices, name, el);
+        } else if (scope.slices.has(baseArg)) {
+          for (const el of scope.slices.get(baseArg)) {
+            addToMapList(scope.slices, name, el);
+          }
+        }
+      }
+      for (const arg of call.args.slice(1)) {
+        addToMapList(scope.slices, name, arg.trim());
+      }
+      continue;
+    }
+
+    if (scope.slices.has(expr) && expr !== name) {
+      for (const el of scope.slices.get(expr)) {
+        addToMapList(scope.slices, name, el);
+      }
+    }
+
+    if (expr !== name) {
+      addToMapSet(scope.exprs, name, expr);
+    }
+  }
+}
+
+function extractGoScopeBindings(
+  strippedScope,
+  maskedScope,
+  scope,
+  execImportInfo,
+) {
+  const n = maskedScope.length;
+  const parenStack = [];
+  let i = 0;
+
+  while (i < n) {
+    const ch = maskedScope[i];
+    if (ch === "(") {
+      const before = maskedScope.slice(Math.max(0, i - 32), i).trimEnd();
+      const isDeclBlock = /(?:^|[\s;{}])(?:const|var)$/.test(before);
+      parenStack.push(isDeclBlock ? "decl" : "other");
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (parenStack.length > 0) parenStack.pop();
+      i += 1;
+      continue;
+    }
+
+    const prev = i > 0 ? maskedScope[i - 1] : "";
+    const next = i + 1 < n ? maskedScope[i + 1] : "";
+    let op = null;
+    let opLen = 0;
+    if (ch === ":" && next === "=") {
+      op = ":=";
+      opLen = 2;
+    } else if (ch === "+" && next === "=") {
+      op = "+=";
+      opLen = 2;
+    } else if (ch === "=" && next !== "=" && !/[=!<>:+\-*/%&|^]/.test(prev)) {
+      op = "=";
+      opLen = 1;
+    }
+
+    if (!op) {
+      i += 1;
+      continue;
+    }
+
+    let lhsStart = i - 1;
+    while (lhsStart >= 0 && !/[\n;{}()]/.test(maskedScope[lhsStart])) {
+      lhsStart -= 1;
+    }
+    lhsStart += 1;
+
+    let lhsText = maskedScope.slice(lhsStart, i).trim();
+    const insideDeclBlock =
+      parenStack.length > 0 && parenStack[parenStack.length - 1] === "decl";
+    const isForStmt = /^for\b/.test(lhsText);
+    const isDecl = insideDeclBlock || /^(?:const|var)\b/.test(lhsText);
+    lhsText = lhsText
+      .replace(/^(?:const|var|else\s+if|if|for|switch)\s+/, "")
+      .trim();
+
+    if (!lhsText) {
+      i += opLen;
+      continue;
+    }
+
+    const lhsNames = lhsText
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (lhsNames.length === 0) {
+      i += opLen;
+      continue;
+    }
+
+    let lhsValid = true;
+    if (isDecl) {
+      const last = lhsNames[lhsNames.length - 1];
+      const m = /^([A-Za-z_]\w*)(?:\s+[\s\S]+)?$/.exec(last);
+      if (!m) {
+        lhsValid = false;
+      } else {
+        lhsNames[lhsNames.length - 1] = m[1];
+      }
+    }
+    if (
+      !lhsValid ||
+      !lhsNames.every((name) =>
+        /^(?:_|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)$/.test(name),
+      )
+    ) {
+      i += opLen;
+      continue;
+    }
+
+    const rhsStart = i + opLen;
+    if (isForStmt && /^\s*range\b/.test(maskedScope.slice(rhsStart))) {
+      const rangeMatch = /^\s*range\b\s*/.exec(maskedScope.slice(rhsStart));
+      const rangeExprStart = rhsStart + rangeMatch[0].length;
+      let pos = rangeExprStart;
+      let pD = 0;
+      let bD = 0;
+      let cD = 0;
+      let rangeEnd = n;
+      while (pos < n) {
+        const c = maskedScope[pos];
+        if (c === "(") pD += 1;
+        else if (c === ")" && pD > 0) pD -= 1;
+        else if (c === "[") bD += 1;
+        else if (c === "]" && bD > 0) bD -= 1;
+        else if (c === "{") {
+          if (pD === 0 && bD === 0 && cD === 0) {
+            const beforeBrace = maskedScope.slice(rangeExprStart, pos).trim();
+            const isCompositeType =
+              /^(?:\[[^\]]*\]|map\[)/.test(beforeBrace) ||
+              /\b(?:struct|interface)$/.test(beforeBrace);
+            if (!isCompositeType) {
+              rangeEnd = pos;
+              break;
+            }
+          }
+          cD += 1;
+        } else if (c === "}" && cD > 0) cD -= 1;
+        pos += 1;
+      }
+      const rangeExpr = strippedScope.slice(rangeExprStart, rangeEnd).trim();
+      if (lhsNames.length >= 2 && lhsNames[1] !== "_") {
+        const directElems = parseDirectSliceLiteralElements(rangeExpr);
+        if (directElems) {
+          for (const el of directElems) {
+            addToMapSet(scope.exprs, lhsNames[1], el);
+          }
+        } else if (scope.slices.has(rangeExpr)) {
+          for (const el of scope.slices.get(rangeExpr)) {
+            addToMapSet(scope.exprs, lhsNames[1], el);
+          }
+        }
+      }
+      i += opLen;
+      continue;
+    }
+
+    let pos = rhsStart;
+    let pD = 0;
+    let bD = 0;
+    let cD = 0;
+    let rhsEnd = n;
+    while (pos < n) {
+      const c = maskedScope[pos];
+      if (pD === 0 && bD === 0 && cD === 0) {
+        if (c === ";" || c === "}" || c === ")") {
+          rhsEnd = pos;
+          break;
+        }
+        if (c === "\n") {
+          const beforeNl = maskedScope.slice(rhsStart, pos).trimEnd();
+          if (beforeNl.length > 0 && !/[+,]$/.test(beforeNl)) {
+            rhsEnd = pos;
+            break;
+          }
+        }
+      }
+      if (c === "(") pD += 1;
+      else if (c === ")" && pD > 0) pD -= 1;
+      else if (c === "[") bD += 1;
+      else if (c === "]" && bD > 0) bD -= 1;
+      else if (c === "{") cD += 1;
+      else if (c === "}" && cD > 0) cD -= 1;
+      pos += 1;
+    }
+
+    const rhsRaw = strippedScope.slice(rhsStart, rhsEnd).trim();
+    recordScopeBinding(scope, lhsNames, op, rhsRaw, execImportInfo);
+    i += opLen;
+  }
+}
+
+function extractDirectReturnExprs(rawBody) {
+  const masked = maskGoLiterals(rawBody);
+  const exprs = [];
+  const n = masked.length;
+  let i = 0;
+  while (i < n) {
+    // Skip nested func literal bodies so inner returns do not pollute outer fn.
+    if (
+      masked.startsWith("func", i) &&
+      (i === 0 || !isIdentChar(masked[i - 1])) &&
+      i + 4 < n &&
+      /[\s(]/.test(masked[i + 4])
+    ) {
+      const braceIdx = masked.indexOf("{", i + 4);
+      if (braceIdx >= 0) {
+        const closeIdx = skipBalanced(masked, braceIdx, "{", "}");
+        if (closeIdx >= 0) {
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+    }
+    if (
+      masked.startsWith("return", i) &&
+      (i === 0 || !isIdentChar(masked[i - 1])) &&
+      i + 6 < n &&
+      /\s/.test(masked[i + 6])
+    ) {
+      const exprStart = i + 6;
+      let pos = exprStart;
+      let pD = 0;
+      let bD = 0;
+      let cD = 0;
+      let exprEnd = n;
+      while (pos < n) {
+        const c = masked[pos];
+        if (pD === 0 && bD === 0 && cD === 0) {
+          if (c === ";" || c === "}") {
+            exprEnd = pos;
+            break;
+          }
+          if (c === "\n") {
+            const beforeNl = masked.slice(exprStart, pos).trimEnd();
+            if (beforeNl.length > 0 && !/[+,]$/.test(beforeNl)) {
+              exprEnd = pos;
+              break;
+            }
+          }
+        }
+        if (c === "(") pD += 1;
+        else if (c === ")" && pD > 0) pD -= 1;
+        else if (c === "[") bD += 1;
+        else if (c === "]" && bD > 0) bD -= 1;
+        else if (c === "{") cD += 1;
+        else if (c === "}" && cD > 0) cD -= 1;
+        pos += 1;
+      }
+      const expr = rawBody.slice(exprStart, exprEnd).trim();
+      if (expr) exprs.push(expr);
+      i = exprEnd;
+      continue;
+    }
+    i += 1;
+  }
+  return exprs;
+}
+
+function parseStructLiteralFields(bodyText) {
+  const fields = [];
+  for (const rawPart of splitTopLevelOp(bodyText, ",")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    let depth = 0;
+    let quote = null;
+    let colonIdx = -1;
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (quote) {
+        if (quote !== "`" && ch === "\\") i += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        continue;
+      }
+      if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+      else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) {
+        depth -= 1;
+      } else if (depth === 0 && ch === ":" && part[i + 1] !== "=") {
+        colonIdx = i;
+        break;
+      }
+    }
+    if (colonIdx >= 0) {
+      fields.push({
+        key: part.slice(0, colonIdx).trim(),
+        value: part.slice(colonIdx + 1).trim(),
+      });
+    } else {
+      fields.push({ key: null, value: part });
+    }
+  }
+  return fields;
+}
+
+function checkExecInvocation(
+  exeExpr,
+  cmdArgExprs,
+  scope,
+  execImportInfo,
+  findings,
+  label,
+) {
+  let isEnvTrampoline = false;
+  if (exeExpr) {
+    const exeVals = resolveGoStringExpr(exeExpr, scope, execImportInfo);
+    for (const val of exeVals) {
+      if (isForbiddenShellExecutable(val)) {
+        const display =
+          val === ENV_SHELL_MARKER
+            ? ENV_SHELL_MARKER
+            : shellExecutableBasename(val);
+        findings.add(`${label} invokes forbidden shell "${display}"`);
+      } else {
+        const base = shellExecutableBasename(val);
+        if (base === "env" || base === "env.exe") {
+          isEnvTrampoline = true;
+        }
+      }
+    }
+  }
+
+  let envCheckedFirstCmd = false;
+  for (const rawArg of cmdArgExprs) {
+    const trimmed = rawArg.trim();
+    if (!trimmed) continue;
+    const isVariadic = trimmed.endsWith("...");
+    const vals = isVariadic
+      ? resolveGoStringSliceExpr(trimmed.slice(0, -3), scope, execImportInfo)
+      : resolveGoStringExpr(trimmed, scope, execImportInfo);
+    let sawEnvCmdCandidate = false;
+    for (const val of vals) {
+      if (isForbiddenShellEvalFlag(val)) {
+        findings.add(
+          `${label} passes forbidden shell-eval flag "${val.trim()}"`,
+        );
+      }
+      if (isEnvTrampoline && !envCheckedFirstCmd) {
+        const t = val.trim();
+        if (t && !t.startsWith("-") && !t.includes("=")) {
+          sawEnvCmdCandidate = true;
+          if (isForbiddenShellExecutable(t)) {
+            findings.add(
+              `${label} invokes forbidden shell "${shellExecutableBasename(t)}" via env`,
+            );
+          }
+        }
+      }
+    }
+    if (sawEnvCmdCandidate) envCheckedFirstCmd = true;
+  }
+}
+
+function scanScopeForForbiddenShellCalls(
+  strippedScope,
+  maskedScope,
+  scope,
+  execImportInfo,
+  findings,
+) {
+  const pkgAlt = [...execImportInfo.pkgNames].map(escapeRegex).join("|");
+  const callSpecs = [
+    {
+      re: new RegExp(`\\b(?:${pkgAlt})\\.Command(Context)?\\s*\\(`, "g"),
+      isCtx: (m) => Boolean(m[1]),
+      label: (m) => (m[1] ? "exec.CommandContext" : "exec.Command"),
+      requireNotMember: true,
+    },
+  ];
+  if (execImportInfo.hasDotImport) {
+    callSpecs.push({
+      re: /(?<![.\w])Command(Context)?\s*\(/g,
+      isCtx: (m) => Boolean(m[1]),
+      label: (m) => (m[1] ? "exec.CommandContext" : "exec.Command"),
+      requireNotMember: false,
+    });
+  }
+  for (const alias of scope.cmdAliases) {
+    callSpecs.push({
+      re: new RegExp(`(?<![.\\w])${escapeRegex(alias)}\\s*\\(`, "g"),
+      isCtx: () => false,
+      label: () => "exec.Command",
+      requireNotMember: false,
+    });
+  }
+  for (const alias of scope.cmdCtxAliases) {
+    callSpecs.push({
+      re: new RegExp(`(?<![.\\w])${escapeRegex(alias)}\\s*\\(`, "g"),
+      isCtx: () => true,
+      label: () => "exec.CommandContext",
+      requireNotMember: false,
+    });
+  }
+
+  for (const spec of callSpecs) {
+    for (const m of maskedScope.matchAll(spec.re)) {
+      if (
+        spec.requireNotMember &&
+        m.index > 0 &&
+        maskedScope[m.index - 1] === "."
+      ) {
+        continue;
+      }
+      const openParen = m.index + m[0].length - 1;
+      const closeParen = skipBalanced(maskedScope, openParen, "(", ")");
+      if (closeParen < 0) continue;
+      const argsText = strippedScope.slice(openParen + 1, closeParen);
+      const args = splitTopLevelOp(argsText, ",")
+        .map((a) => a.trim())
+        .filter(Boolean);
+      const ctxVariant = spec.isCtx(m);
+      const exeExpr = ctxVariant ? args[1] : args[0];
+      const cmdArgExprs = ctxVariant ? args.slice(2) : args.slice(1);
+      checkExecInvocation(
+        exeExpr,
+        cmdArgExprs,
+        scope,
+        execImportInfo,
+        findings,
+        spec.label(m),
+      );
+    }
+  }
+
+  // Also detect direct exec.Cmd{Path: ..., Args: ...} struct literals.
+  const cmdStructPatterns = [new RegExp(`\\b(?:${pkgAlt})\\.Cmd\\s*\\{`, "g")];
+  if (execImportInfo.hasDotImport) {
+    cmdStructPatterns.push(/(?<![.\w])Cmd\s*\{/g);
+  }
+  for (const re of cmdStructPatterns) {
+    for (const m of maskedScope.matchAll(re)) {
+      if (m.index > 0 && maskedScope[m.index - 1] === ".") continue;
+      const openBrace = m.index + m[0].length - 1;
+      const closeBrace = skipBalanced(maskedScope, openBrace, "{", "}");
+      if (closeBrace < 0) continue;
+      const fields = parseStructLiteralFields(
+        strippedScope.slice(openBrace + 1, closeBrace),
+      );
+      const pathField = fields.find((f) => f.key === "Path");
+      const argsField = fields.find((f) => f.key === "Args");
+      let exeExpr = pathField?.value ?? null;
+      let argExprs = [];
+      if (argsField) {
+        const directElems = parseDirectSliceLiteralElements(argsField.value);
+        if (directElems && directElems.length > 0) {
+          if (!exeExpr) exeExpr = directElems[0];
+          else {
+            for (const v of resolveGoStringExpr(
+              directElems[0],
+              scope,
+              execImportInfo,
+            )) {
+              if (isForbiddenShellExecutable(v)) {
+                findings.add(
+                  `exec.Cmd invokes forbidden shell "${shellExecutableBasename(v)}"`,
+                );
+              }
+            }
+          }
+          argExprs = directElems.slice(1);
+        } else {
+          argExprs = [`${argsField.value}...`];
+        }
+      }
+      checkExecInvocation(
+        exeExpr,
+        argExprs,
+        scope,
+        execImportInfo,
+        findings,
+        "exec.Cmd",
+      );
+    }
+  }
+
+  // Also detect clitools internal command{path: ..., args: ...} struct literals.
+  for (const m of maskedScope.matchAll(/(?<![.\w])command\s*\{/g)) {
+    const openBrace = m.index + m[0].length - 1;
+    const closeBrace = skipBalanced(maskedScope, openBrace, "{", "}");
+    if (closeBrace < 0) continue;
+    const fields = parseStructLiteralFields(
+      strippedScope.slice(openBrace + 1, closeBrace),
+    );
+    const hasKeys = fields.some((f) => f.key !== null);
+    const pathExpr = hasKeys
+      ? (fields.find((f) => f.key === "path")?.value ?? null)
+      : (fields[0]?.value ?? null);
+    const argsExpr = hasKeys
+      ? (fields.find((f) => f.key === "args")?.value ?? null)
+      : (fields[2]?.value ?? null);
+    if (pathExpr || argsExpr) {
+      checkExecInvocation(
+        pathExpr,
+        argsExpr ? [`${argsExpr}...`] : [],
+        scope,
+        execImportInfo,
+        findings,
+        "clitools.command",
+      );
+    }
+  }
+
+  // Also detect direct syscall.Exec / os.StartProcess shell invocations.
+  for (const m of maskedScope.matchAll(
+    /\b(?:syscall\.Exec|os\.StartProcess)\s*\(/g,
+  )) {
+    if (m.index > 0 && maskedScope[m.index - 1] === ".") continue;
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = skipBalanced(maskedScope, openParen, "(", ")");
+    if (closeParen < 0) continue;
+    const argsText = strippedScope.slice(openParen + 1, closeParen);
+    const args = splitTopLevelOp(argsText, ",")
+      .map((a) => a.trim())
+      .filter(Boolean);
+    const label = m[0].slice(0, m[0].indexOf("(")).trim();
+    checkExecInvocation(
+      args[0] ?? null,
+      args[1] ? [`${args[1]}...`] : [],
+      scope,
+      execImportInfo,
+      findings,
+      label,
+    );
+  }
+
+  // Also detect post-construction cmd.Path / cmd.Args (or clitools command)
+  // mutations when the receiver is used as an exec.Cmd or clitools command.
+  for (const key of new Set([
+    ...scope.exprs.keys(),
+    ...scope.values.keys(),
+    ...scope.slices.keys(),
+  ])) {
+    const dotIdx = key.lastIndexOf(".");
+    if (dotIdx <= 0) continue;
+    const recv = key.slice(0, dotIdx);
+    const field = key.slice(dotIdx + 1);
+    if (
+      field !== "Path" &&
+      field !== "path" &&
+      field !== "Args" &&
+      field !== "args"
+    ) {
+      continue;
+    }
+    const recvEsc = escapeRegex(recv);
+    const recvUsedAsCmd = new RegExp(
+      `\\b${recvEsc}\\.(?:Run|Start|Output|CombinedOutput|run)\\s*\\(|\\b(?:runCommand|probe|probeCommand|execute|install)\\s*\\([^;\\n]*\\b${recvEsc}\\b|\\b${recvEsc}\\s+(?:\\*?\\w+\\.Cmd|\\*?command)\\b|\\b${recvEsc}\\s*:=\\s*(?:&?\\s*\\w+\\.Cmd|&?\\s*command|[^;\\n]*Command(?:Context)?\\s*\\()`,
+    ).test(maskedScope);
+    if (!recvUsedAsCmd) continue;
+    if (field === "Path" || field === "path") {
+      for (const val of resolveGoStringExpr(key, scope, execImportInfo)) {
+        if (isForbiddenShellExecutable(val)) {
+          const display =
+            val === ENV_SHELL_MARKER
+              ? ENV_SHELL_MARKER
+              : shellExecutableBasename(val);
+          findings.add(`${key} assigns forbidden shell "${display}"`);
+        }
+      }
+    } else {
+      for (const val of resolveGoStringSliceExpr(key, scope, execImportInfo)) {
+        if (isForbiddenShellEvalFlag(val)) {
+          findings.add(
+            `${key} includes forbidden shell-eval flag "${val.trim()}"`,
+          );
+        }
+      }
+    }
+  }
+}
+
+export function scanCliToolsPackageForForbiddenShells(parsedFiles) {
+  // Pass 1: collect package-level const/var bindings across all clitools files
+  // and simple helper return values so cross-file or helper-indirected shell
+  // invocations cannot evade Guard 70.
+  const packageScope = createBindingScope();
+  const fileMeta = parsedFiles.map((entry) => {
+    const fnSpans = entry.fns.map((fn) => ({
+      start: fn.headerStart,
+      end: fn.bodyClose + 1,
+    }));
+    const topLevelStripped = blankSpansPreservingNewlines(
+      entry.stripped,
+      fnSpans,
+    );
+    const topLevelMasked = blankSpansPreservingNewlines(entry.masked, fnSpans);
+    const execImportInfo = extractExecImportInfo(entry.stripped, entry.masked);
+    extractGoScopeBindings(
+      topLevelStripped,
+      topLevelMasked,
+      packageScope,
+      execImportInfo,
+    );
+    return { ...entry, topLevelStripped, topLevelMasked, execImportInfo };
+  });
+
+  for (const meta of fileMeta) {
+    for (const fn of meta.fns) {
+      if (fn.receiver !== "") continue;
+      if (fn.returnSig !== "string" && fn.returnSig !== "[]string") continue;
+      const shadowed = extractGoParamNames(fn.receiver, fn.params);
+      const fnScope = cloneBindingScope(packageScope, shadowed);
+      const bodyStripped = meta.stripped.slice(fn.bodyOpen + 1, fn.bodyClose);
+      const bodyMasked = meta.masked.slice(fn.bodyOpen + 1, fn.bodyClose);
+      extractGoScopeBindings(
+        bodyStripped,
+        bodyMasked,
+        fnScope,
+        meta.execImportInfo,
+      );
+      const returnExprs = extractDirectReturnExprs(bodyStripped);
+      for (const expr of returnExprs) {
+        if (fn.returnSig === "string") {
+          for (const val of resolveGoStringExpr(
+            expr,
+            fnScope,
+            meta.execImportInfo,
+          )) {
+            addToMapSet(packageScope.fnReturns, fn.name, val);
+          }
+        } else {
+          for (const val of resolveGoStringSliceExpr(
+            expr,
+            fnScope,
+            meta.execImportInfo,
+          )) {
+            addToMapSet(packageScope.fnSliceReturns, fn.name, val);
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2: scan every file's top-level code and each function's scoped body.
+  const findingsByRelPath = new Map();
+  for (const meta of fileMeta) {
+    const findings = new Set();
+    scanScopeForForbiddenShellCalls(
+      meta.topLevelStripped,
+      meta.topLevelMasked,
+      packageScope,
+      meta.execImportInfo,
+      findings,
+    );
+    for (const fn of meta.fns) {
+      const shadowed = extractGoParamNames(fn.receiver, fn.params);
+      const fnScope = cloneBindingScope(packageScope, shadowed);
+      const bodyStripped = meta.stripped.slice(fn.bodyOpen + 1, fn.bodyClose);
+      const bodyMasked = meta.masked.slice(fn.bodyOpen + 1, fn.bodyClose);
+      extractGoScopeBindings(
+        bodyStripped,
+        bodyMasked,
+        fnScope,
+        meta.execImportInfo,
+      );
+      scanScopeForForbiddenShellCalls(
+        bodyStripped,
+        bodyMasked,
+        fnScope,
+        meta.execImportInfo,
+        findings,
+      );
+    }
+    if (findings.size > 0) {
+      findingsByRelPath.set(meta.relPath, [...findings]);
+    }
+  }
+
+  return findingsByRelPath;
 }
 
 // ---------------------------------------------------------------------------
@@ -1769,7 +3380,8 @@ function checkSurface3CliTools(repoRoot, files, violations, metrics) {
     }
   }
 
-  // Package-wide scan of clitools/*.go: ban os.Environ() and shell command execution
+  // Package-wide scan of clitools/*.go: ban os.Environ() and direct/indirect
+  // shell command execution or shell-eval flags on exec.Command*.
   const cliToolsFiles = listNonTestGoFiles(repoRoot, SCANNED_DIRS.cliToolsDir);
   if (!cliToolsFiles || cliToolsFiles.length === 0) {
     pushViolation(
@@ -1780,10 +3392,11 @@ function checkSurface3CliTools(repoRoot, files, violations, metrics) {
     );
   } else {
     metrics.cliToolsPackageFiles = cliToolsFiles.length;
-    for (const entry of cliToolsFiles) {
+    const parsedCliToolsFiles = cliToolsFiles.map((entry) => {
       const raw = fs.readFileSync(entry.absPath, "utf8");
       const stripped = stripGoComments(raw);
       const masked = maskGoLiterals(raw);
+      const fns = extractGoFunctions(raw);
       if (/\bos\.Environ\s*\(/.test(masked)) {
         pushViolation(
           violations,
@@ -1792,15 +3405,19 @@ function checkSurface3CliTools(repoRoot, files, violations, metrics) {
           "clitools must never inherit the full host environment via os.Environ(); construct cmd.Env from an explicit allowlist.",
         );
       }
-      const shellMatches = [
-        ...stripped.matchAll(new RegExp(FORBIDDEN_SHELL_CMD_RE.source, "gi")),
-      ];
-      if (shellMatches.some((m) => masked[m.index] === stripped[m.index])) {
+      return { relPath: entry.relPath, raw, stripped, masked, fns };
+    });
+
+    const shellFindingsByFile =
+      scanCliToolsPackageForForbiddenShells(parsedCliToolsFiles);
+    for (const entry of parsedCliToolsFiles) {
+      const shellFindings = shellFindingsByFile.get(entry.relPath);
+      if (shellFindings && shellFindings.length > 0) {
         pushViolation(
           violations,
           "clitools-no-environ-or-shell",
           entry.relPath,
-          "clitools must execute resolved package-manager/tool binaries directly without invoking a shell interpreter.",
+          `clitools must execute resolved package-manager/tool binaries directly without invoking a shell interpreter or shell-eval flags (${shellFindings.join("; ")}).`,
         );
       }
     }
