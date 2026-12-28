@@ -75,7 +75,7 @@ export const evolutionReleaseVideoMessages = defineMessages(
     fallbackSummaryExpand: "Show full summary",
     fallbackSummaryCollapse: "Show less",
 
-    // 15 Version Metadata Sets (Title / Visual Motif / Summary)
+    // 16 Version Metadata Sets (Title / Visual Motif / Summary)
     release_v0_1_0_title: "Birth of the Fork · Local Roots",
     release_v0_1_0_motif: "Embossed Dossier & Cross-Screen Seal",
     release_v0_1_0_summary:
@@ -155,6 +155,13 @@ export const evolutionReleaseVideoMessages = defineMessages(
       "The Elevation Wire: Live Handoffs, Edge Silicon, Everyday Calm",
     release_v0_15_0_summary:
       "241 commits connecting live multi-agent collaboration with edge autonomy and everyday clarity: Live Studio 2D Agent Ops Canvas with persistent handoff wires (cut pending wires while active downstream tasks continue), conflict radar, Project Context Zones, JSON Canvas 1.0 export, and 3D room suites; unified macOS Floating Watch PiP with hard privacy fuse, color-tagged isolated browser containers, and Anarlog 3-view meetings; Android multi-engine SPI v2 with signed ARM64/Hexagon Split APK, FlashMoE model center, live HUD, Everyday/Engineering mobile parity, zero-DB standalone Unified Gateway (/v1/ocr, ASR verbose_json, local images, Responses), local mosaic redaction, box OCR, and zoomable offline infographics; CLI whoami/doctor, unified --dry-run plans, atomic --expected-version guards, event-driven approval wait, local teamhub mcp serve (linger://), os.Root Drop-Folder Inbox, lossless Wiki rollback, and site-wide Everyday Mode declutter.",
+
+    release_v0_16_0_title:
+      "Artifact Diff & Local Export, Blocked Apps Blacklist, Project Context Zones, Calm Composer & Local Silicon",
+    release_v0_16_0_motif:
+      "The Caliper Datum: Precision Boundaries, Local First",
+    release_v0_16_0_summary:
+      "49 commits sharpening everyday creative control, privacy boundaries, and on-device fluency: text, Markdown, and HTML artifacts gain Unified and Side-by-side before/after diff, lossless append-only restore, and local multi-format export without cloud conversion (.md, .docx, .pdf, .png); the idle chat composer declutters to 3 core controls while collapsed activity groups show one-line human summaries, paired with default 90% live quota guard for online Antigravity accounts and 24-hour approval-pause timeout exemption for scheduled automations; Computer Use adds a cross-platform Blocked Apps privacy blacklist (up to 200 apps, titleless running-app picker, instant frame purge, and fail-closed pause) alongside Live Studio Project Context Zones (drag in to mount read-only Wiki refs, drag out to revoke to zero bytes); Android introduces the Qualcomm Snapdragon Hexagon HTP pack with safe-mode one-tap reprobe, proximity earpiece, flip-to-mute, and lock-screen hidden captions; Apple Silicon Mac adds live oMLX prefill progress with surgical single-request abort without unloading the model; and CLI ships teamhub brief today, room catchup, offline skills preflight, MCP linger://brief/today, and 19.15 kB Brotli Room Chat savings.",
   },
 );
 
