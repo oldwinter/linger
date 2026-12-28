@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -79,6 +80,12 @@ func quietWakeFormatTimestamptz(ts pgtype.Timestamptz) string {
 
 func quietWakeOpenIsolatedPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	// Plain Go development tests may run offline. Once a database runner is
+	// selected, losing its URL must fail before requireTestDatabase can skip.
+	if testControlDatabaseURL() == "" && (os.Getenv("TEAMHUB_TEST_DATABASE") == "isolated" ||
+		os.Getenv("TEAMHUB_TEST_RUN_TOKEN") != "" || os.Getenv("TEAMHUB_ALLOW_EXTERNAL_TEST_DATABASE") == "1") {
+		t.Fatal("managed quiet-wake tests require TEST_DATABASE_URL")
+	}
 	databaseURL := newIntegrationDatabaseWithoutSkills(t)
 	pool, err := pgxpool.New(t.Context(), databaseURL)
 	if err != nil {
@@ -162,6 +169,9 @@ type quietWakePGExplainResult struct {
 
 type quietWakePGVisitStats struct {
 	TotalVisits   float64
+	JoinRows      float64
+	MaxLoops      float64
+	WakeVisits    float64
 	MaxNodeVisits float64
 	MaxNodeLabel  string
 	// MaxNodeMemKB is the highest per-node EXPLAIN memory metric
@@ -191,14 +201,24 @@ func quietWakeCollectPGStats(node quietWakePGPlanNode) quietWakePGVisitStats {
 	}
 	stats := quietWakePGVisitStats{
 		TotalVisits:        nodeVisits,
+		MaxLoops:           node.ActualLoops,
 		MaxNodeVisits:      nodeVisits,
 		MaxNodeLabel:       label,
 		MaxNodeMemKB:       nodeMem,
 		MaxNodeTempWritten: node.TempWrittenBlks,
 	}
+	if node.NodeType == "Nested Loop" || strings.HasSuffix(node.NodeType, " Join") {
+		stats.JoinRows = node.ActualRows * node.ActualLoops
+	}
+	if node.RelationName == "proactive_pending_wakes" {
+		stats.WakeVisits = nodeVisits
+	}
 	for _, child := range node.Plans {
 		cs := quietWakeCollectPGStats(child)
 		stats.TotalVisits += cs.TotalVisits
+		stats.JoinRows += cs.JoinRows
+		stats.MaxLoops = max(stats.MaxLoops, cs.MaxLoops)
+		stats.WakeVisits += cs.WakeVisits
 		if cs.MaxNodeVisits > stats.MaxNodeVisits {
 			stats.MaxNodeVisits = cs.MaxNodeVisits
 			stats.MaxNodeLabel = cs.MaxNodeLabel
@@ -1962,6 +1982,215 @@ func TestGetRoomLastConversationAtExplainPlanRegressionPostgres(t *testing.T) {
 	})
 }
 
+const quietWakeWorkSeedSQL = `
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source)
+VALUES ('pending_only', 'tenant_1', 'room_p1_zero_wake_2000_refs', 'actor_human_1', 'actor_agent_1', 'w', 'routine');
+
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
+SELECT id, 'tenant_1', id, 'actor_human_1'
+FROM unnest(ARRAY['tail', 'tiny', 'big', 'many', 'unique_keys', 'same_key', 'large_refs']) id;
+INSERT INTO agent_execution_contexts(context_key, tenant_id, agent_actor_id, agent_management_id,
+ context_kind, target_residency, room_id, membership_epoch_id, room_kind)
+SELECT 'ctx_'||id, tenant_id, 'actor_agent_1', 'agm_1', 'meta', 'active', id, 'ep_'||id, 'direct'
+FROM rooms WHERE id IN ('many', 'unique_keys', 'same_key', 'large_refs');
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source)
+SELECT 'pending_'||id, tenant_id, id, 'actor_human_1', 'actor_agent_1', 'w', 'routine'
+FROM rooms WHERE id IN ('tail', 'tiny', 'big', 'many', 'unique_keys', 'large_refs');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, created_at)
+SELECT room||g, 'tenant_1', room, 'actor_human_1', 'h', '[{"type":"text","content":"h"}]',
+ CASE WHEN room IN ('tail', 'big', 'tiny') THEN 'conversation' ELSE 'agent_runtime' END,
+ '2026-01-01'::timestamptz+g*interval '1 second'
+FROM (VALUES ('tail', 100001),('tiny', 1),('big', 20000),('many', 1),('same_key', 1),
+             ('unique_keys', 49999),('large_refs', 20000)) AS spec(room, n)
+CROSS JOIN LATERAL generate_series(1, n) g;
+INSERT INTO proactive_pending_wakes(id, tenant_id, room_id, author_actor_id, agent_actor_id, body, source, delivered_at, message_id, created_at)
+SELECT 'wake_'||room||g, 'tenant_1', room, 'actor_human_1', 'actor_agent_1', 'w', 'routine',
+ '2026-01-02', room||CASE WHEN room='unique_keys' THEN g ELSE 1 END,
+ '2026-01-01'::timestamptz+g*interval '1 second'
+FROM (VALUES ('many', 5001),('same_key', 50000),('unique_keys', 49999)) AS spec(room, n)
+CROSS JOIN LATERAL generate_series(1, n) g;
+INSERT INTO agent_local_runs(run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, status_room_id)
+SELECT 'run_'||room||g, 'ctx_'||room, 'succeeded', '{"type":"succeeded"}',
+ '2026-01-02', '2026-01-02', '2026-01-02', '2026-01-02', 1, room
+FROM (VALUES ('many', 128),('same_key', 1),('unique_keys', 1),('large_refs', 1)) AS spec(room, n)
+CROSS JOIN LATERAL generate_series(1, n) g;
+INSERT INTO agent_runtime_inputs(context_key, input_id, input_sequence, payload, payload_hash, source_kind, source_message_id, status, local_run_id)
+SELECT context_key, run_id, row_number() over (partition by context_key order by run_id),
+ CASE WHEN status_room_id='large_refs' THEN jsonb_build_object('invocationMessageIds',
+   (SELECT jsonb_agg('large_refs'||i) FROM generate_series(1, 20000) i)) ELSE '{}'::jsonb END,
+ decode(repeat('a', 64), 'hex'), 'inbox', status_room_id||'1', 'handled', run_id
+FROM agent_local_runs WHERE status_room_id IN ('many', 'same_key', 'unique_keys', 'large_refs');
+INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal, created_at)
+SELECT run_id, context_key, run_id, 'initial', 0, created_at
+FROM agent_local_runs WHERE status_room_id IN ('many', 'same_key', 'unique_keys', 'large_refs');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, message_kind, local_run_id, created_at)
+SELECT 'reply_'||run_id, 'tenant_1', status_room_id, 'actor_agent_1', 'a', '[{"type":"text","content":"h"}]', 'conversation', run_id, '2026-01-03'
+FROM agent_local_runs WHERE status_room_id IN ('many', 'same_key', 'unique_keys', 'large_refs');
+`
+
+// Run via make check-teamhub-integration. Exercise real prepared plans, including
+// the pending queue that Deliver has already locked by the time it calls us.
+func TestGetRoomLastConversationAtWorkPostgres(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	pool := quietWakeOpenIsolatedPool(t)
+	ctx := t.Context()
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("SET TIME ZONE 'UTC'; SET synchronize_seqscans=off; SET seq_page_cost=1")
+	exec(quietWakePlanRegressionSeedSQL)
+	exec(quietWakeWorkSeedSQL)
+	exec("VACUUM ANALYZE")
+	capture := &sqlCaptureDB{pool: pool}
+	if _, err := store.New(capture).GetRoomLastConversationAt(ctx, "tiny"); err != nil {
+		t.Fatal(err)
+	}
+	live := capture.lastSQL
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	at := func(seconds int) pgtype.Timestamptz {
+		return pgtype.Timestamptz{Time: start.Add(time.Duration(seconds) * time.Second), Valid: true}
+	}
+	reply := at(2 * 86400)
+	never := pgtype.Timestamptz{Valid: true, InfinityModifier: pgtype.NegativeInfinity}
+
+	// Use work counts for pass/fail. Wall clock comparisons belong in benchmarks.
+	type budget struct {
+		buffers                     int64
+		visits, joins, loops, wakes float64
+	}
+	check := func(name, room string, want pgtype.Timestamptz, limit budget) {
+		for _, profile := range []struct{ name, settings string }{
+			{"default", "SET work_mem='4MB'; SET hash_mem_multiplier=2; SET random_page_cost=4"},
+			{"low", "SET work_mem='256kB'; SET hash_mem_multiplier=1; SET random_page_cost=4"},
+			{"ssd", "SET work_mem='256kB'; SET hash_mem_multiplier=1; SET random_page_cost=1.1"},
+		} {
+			exec(profile.settings)
+			for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+				t.Run(name+"/"+profile.name+"/"+mode, func(t *testing.T) {
+					got, n, err := quietWakeQueryPrepared(ctx, conn, mode, "qw_result", live, room)
+					if err != nil || n != 1 || !quietWakeTimestamptzEqual(got, want) {
+						t.Fatalf("got %s (%d rows, %v), want one %s", quietWakeFormatTimestamptz(got), n, err, quietWakeFormatTimestamptz(want))
+					}
+					res, err := quietWakeExplainPreparedJSON(ctx, conn, mode, "qw_work", live, room)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if res.GenericPlans+res.CustomPlans != 1 || (res.GenericPlans == 1) != (mode == "force_generic_plan") {
+						t.Fatalf("wrong plan counts custom=%d generic=%d", res.CustomPlans, res.GenericPlans)
+					}
+					p := res.Envelope.Plan
+					stats := quietWakeCollectPGStats(p)
+					buffers := p.SharedHitBlks + p.SharedReadBlks
+					t.Logf("plan=%.3f exec=%.3f buffers=%d temp=%d/%d visits=%.0f joins=%.0f max_loops=%.0f wakes=%.0f",
+						res.Envelope.PlanningTime, res.Envelope.ExecutionTime, buffers, p.TempReadBlks, p.TempWrittenBlks,
+						stats.TotalVisits, stats.JoinRows, stats.MaxLoops, stats.WakeVisits)
+					if p.TempReadBlks != 0 || p.TempWrittenBlks != 0 || stats.MaxNodeTempWritten != 0 {
+						t.Errorf("unexpected temporary I/O %d/%d", p.TempReadBlks, p.TempWrittenBlks)
+					}
+					if buffers > limit.buffers {
+						t.Errorf("%d buffers > %d", buffers, limit.buffers)
+					}
+					if stats.TotalVisits > limit.visits || stats.JoinRows > limit.joins || stats.MaxLoops > limit.loops || stats.WakeVisits > limit.wakes {
+						t.Errorf("plan work exceeded budget %+v", limit)
+					}
+				})
+			}
+		}
+	}
+	fast := budget{80, 500, 100, 8, 4}
+	check("pending_2000", "room_p1_zero_wake_2000_refs", pgtype.Timestamptz{Time: time.Date(2026, 12, 20, 10, 5, 0, 0, time.UTC), Valid: true}, fast)
+	check("pending_20000", "large_refs", reply, fast)
+	check("same_50000", "same_key", never, fast)
+	check("many_128x5001", "many", never, budget{1500, 10000, 2000, 160, 8})
+	// Also force a miss in the ordered probe. The remaining 4,998 identical
+	// keys must still be deduplicated before they reach the 128 Runs.
+	exec("UPDATE proactive_pending_wakes SET message_id='unrelated' WHERE id IN ('wake_many1','wake_many2','wake_many3')")
+	check("many_late_match", "many", never, budget{1500, 30000, 2000, 160, 5010})
+	check("unique_first", "unique_keys", never, budget{2500, 110000, 100, 8, 4})
+	for _, pos := range []string{"25000", "49999", "missing"} {
+		exec("UPDATE agent_runtime_inputs SET source_message_id=$1 WHERE context_key='ctx_unique_keys'", "unique_keys"+pos)
+		want := never
+		if pos == "missing" {
+			want = reply
+		}
+		check("unique_"+pos, "unique_keys", want, budget{5500, 220000, 100, 8, 50010})
+	}
+	// Only a top-level string is a reference. Neither scalar nor nested values
+	// nor a pending entry can cause an exclusion.
+	exec(`UPDATE agent_runtime_inputs SET source_message_id=NULL,
+    payload='{"invocationMessageIds":[false,["unique_keys1"],null,{"id":"unique_keys1"},1]}'
+    WHERE context_key='ctx_unique_keys'`)
+	check("nested_miss", "unique_keys", reply, budget{5500, 220000, 100, 8, 50010})
+	exec(`UPDATE agent_runtime_inputs SET payload='{"invocationMessageIds":[false,["nested"],"unique_keys1"]}'
+    WHERE context_key='ctx_unique_keys'`)
+	check("mixed_hit", "unique_keys", never, budget{2500, 110000, 100, 8, 4})
+
+	exec(`INSERT INTO proactive_pending_wakes(id,tenant_id,room_id,author_actor_id,agent_actor_id,body,source,message_id,delivered_at,created_at)
+    VALUES ('large_delivered','tenant_1','large_refs','actor_human_1','actor_agent_1','w','routine','large_refs1','2026-01-02','2026-01-02')`)
+	large := budget{1500, 45000, 100, 8, 4}
+	check("delivered_20000", "large_refs", never, large)
+	exec("UPDATE proactive_pending_wakes SET message_id='missing' WHERE id='large_delivered'")
+	check("miss_20000", "large_refs", reply, large)
+	exec("UPDATE proactive_pending_wakes SET message_id='large_refs20000' WHERE id='large_delivered'")
+	check("array_end_20000", "large_refs", never, large)
+	exec("UPDATE messages SET message_kind='conversation' WHERE id='large_refs19999'")
+	check("human_override_20000", "large_refs", reply, large)
+	exec("UPDATE agent_runtime_inputs SET source_message_id='large_refs19999' WHERE context_key='ctx_large_refs'")
+	check("direct_human_20000", "large_refs", reply, fast)
+
+	prev := 0
+	for _, size := range []int{0, 31, 32, 33, 128, 4096} {
+		exec(`INSERT INTO messages(id,tenant_id,room_id,author_actor_id,body,segments,message_kind,created_at)
+    SELECT 'hidden_'||g,'tenant_1','tail','actor_human_1','h','[{"type":"text","content":"h"}]','agent_runtime',
+      '2026-01-04'::timestamptz+g*interval '1 second' FROM generate_series($1::int,$2::int) g`, prev+1, size)
+		prev = size
+		check(fmt.Sprintf("tail_%d", size), "tail", at(100001), budget{80 + int64(size)/8, 500 + float64(size)*2, 100, 8, 0})
+	}
+
+	// Exercise the actual extended protocol. Inspect all executions of this
+	// query, even if the warm-up room makes PostgreSQL keep replanning it.
+	exec("SET plan_cache_mode=auto; SET random_page_cost=4; SET work_mem='4MB'; SET hash_mem_multiplier=2")
+	expected := map[string]pgtype.Timestamptz{"tiny": at(1), "big": at(20000), "many": never}
+	for _, rooms := range [][2]string{{"big", "tiny"}, {"tiny", "big"}, {"many", "tiny"}} {
+		t.Run("auto_"+rooms[0]+"_to_"+rooms[1], func(t *testing.T) {
+			if err := conn.Conn().DeallocateAll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			queries := store.New(conn)
+			for k := range 46 {
+				room := rooms[0]
+				if k >= 6 {
+					room = rooms[1]
+				}
+				got, err := queries.GetRoomLastConversationAt(ctx, room)
+				want := expected[room]
+				if err != nil || !quietWakeTimestamptzEqual(got, want) {
+					t.Fatalf("call %d room %s: %v %v", k, room, got, err)
+				}
+			}
+			var custom, generic int
+			if err := conn.QueryRow(ctx, `SELECT custom_plans,generic_plans FROM pg_prepared_statements WHERE statement=$1`, live).Scan(&custom, &generic); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("custom=%d generic=%d", custom, generic)
+			if custom+generic != 46 || generic < 40 {
+				t.Errorf("expected cached plan after warm-up, custom=%d generic=%d", custom, generic)
+			}
+		})
+	}
+	exec("UPDATE messages SET message_kind='agent_runtime' WHERE room_id='tail' AND message_kind='conversation'")
+	exec("VACUUM ANALYZE messages")
+	check("tail_all_filtered", "tail", never, budget{12000, 220000, 100, 8, 0})
+}
+
 // TestGetRoomLastConversationAtMemoryBoundPostgres verifies R1 P2#1, R2 P2#1
 // (50,000 interleaved undelivered/sparse wakes), and R2 P2#2 (50,000 distinct
 // delivered wakes + matching agent_runtime messages with 8/9/40/duplicate refs
@@ -2246,16 +2475,8 @@ COMMIT;
 							sp.roomID, mode, loops)
 					}
 				}
-				if sp.expectWakeScanUnused {
-					if loops, ok := quietWakeFindPGCTELoops(resNew.Envelope.Plan, "CTE wake_started_runs"); ok {
-						// Under human-first Stage 2, wake_started_runs's proactive_pending_wakes scan is gated by One-Time Filter.
-						if badWakeScans := quietWakeFindPGSubplanNodes(resNew.Envelope.Plan, false, func(n quietWakePGPlanNode) bool {
-							return n.RelationName == "proactive_pending_wakes" && n.ActualLoops > 0 && n.ActualRows+n.RowsRemovedByFilter > 1
-						}); len(badWakeScans) > 0 {
-							t.Fatalf("expected wake scan gated on %s (%s) (CTE loops=%.0f), got: %v\nplan=%s",
-								sp.roomID, mode, loops, badWakeScans, resNew.RawJSON)
-						}
-					}
+				if sp.expectWakeScanUnused && stats.WakeVisits > 1 {
+					t.Fatalf("expected at most one wake probe on %s (%s), got %.0f visits", sp.roomID, mode, stats.WakeVisits)
 				}
 			})
 		}
