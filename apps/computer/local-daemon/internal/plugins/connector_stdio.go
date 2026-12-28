@@ -151,12 +151,17 @@ func (s *stdioRPCSession) readLoop() {
 			}
 			lineageRemaining := process.ReapLaunchLineage(s.cmd, 0).Remaining
 			if (groupEmpty || process.WaitEmpty(s.cmd, 0)) && lineageRemaining == 0 {
-				break
+				// Final stability check: flush watcher events and verify no
+				// late replacement child or group member appeared before release.
+				process.SnapshotLaunchDescendants(s.cmd)
+				if process.WaitEmpty(s.cmd, 0) && process.ReapLaunchLineage(s.cmd, 0).Remaining == 0 {
+					break
+				}
 			}
 			time.Sleep(delay)
 		}
 		if process.HasObservationGap(s.cmd) {
-			s.reapErr = mcpproxy.ErrCleanupUnconfirmed
+			s.reapErr = errors.Join(mcpproxy.ErrCleanupUnconfirmed, process.ErrCleanupUnconfirmed)
 		}
 		process.Release(s.cmd)
 		close(s.reaped)

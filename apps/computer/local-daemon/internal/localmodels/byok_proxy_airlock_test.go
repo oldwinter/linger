@@ -1870,3 +1870,213 @@ func TestUpgradeSyncAndNonReadyCatalogDropOversizedManagedSelectorsAndKeepSiblin
 		}
 	})
 }
+
+func TestR5LocalModelsWhitespacePaddedOversizedCustomSuffixAndGatewayPreservation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("P2-5_trailing_space_padded_121_byte_selector_and_override_pruned_in_both_syncs", func(t *testing.T) {
+		t.Parallel()
+		// len("localmodels-byok/") == 17; 103 + 1 trailing space = 104 -> 121 raw bytes (120 trimmed).
+		paddedByokModel := strings.Repeat("p", 103) + " "
+		if len(byokPiProviderID+"/"+paddedByokModel) != 121 {
+			t.Fatalf("unexpected raw selector len = %d", len(byokPiProviderID+"/"+paddedByokModel))
+		}
+
+		seedModelsJSON := func(t *testing.T, piDir string) {
+			t.Helper()
+			if err := os.MkdirAll(piDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.MarshalIndent(map[string]any{
+				"providers": map[string]any{
+					byokPiProviderID: map[string]any{
+						"baseUrl": "http://127.0.0.1:18095/v1",
+						"api":     "openai-completions",
+						"apiKey":  "!sk-padded",
+						"modelOverrides": map[string]any{
+							paddedByokModel: map[string]any{"maxTokens": 4096},
+							"gpt-4o-mini":   map[string]any{"maxTokens": 8192},
+						},
+						"models": []map[string]any{
+							{"id": paddedByokModel, "name": "Padded Oversized", "contextWindow": 128000, "maxTokens": 16384},
+							{"id": "gpt-4o-mini", "name": "GPT-4o Mini", "contextWindow": 128000, "maxTokens": 16384},
+						},
+					},
+				},
+			}, "", "  ")
+			if err != nil {
+				t.Fatal(err)
+			}
+			modelsPath := filepath.Join(piDir, "models.json")
+			if err := os.WriteFile(modelsPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			managedPiModelsCache.invalidate(modelsPath)
+		}
+
+		assertPaddedRemoved := func(t *testing.T, piDir, label string) {
+			t.Helper()
+			raw, err := os.ReadFile(filepath.Join(piDir, "models.json"))
+			if err != nil {
+				t.Fatalf("%s read models.json: %v", label, err)
+			}
+			if strings.Contains(string(raw), paddedByokModel) {
+				t.Fatalf("%s retained 121-byte whitespace-padded selector or override in models.json: %s", label, string(raw))
+			}
+			providers := readManagedPiModels(piDir)
+			if !providerHasModel(providers, byokPiProviderID, "gpt-4o-mini") {
+				t.Fatalf("%s dropped valid sibling gpt-4o-mini: %+v", label, providers[byokPiProviderID])
+			}
+		}
+
+		// Local sync.
+		stateDirLocal := t.TempDir()
+		piDirLocal := ManagedPiDir(stateDirLocal)
+		seedModelsJSON(t, piDirLocal)
+		if _, _, err := SyncLocalPiProfileWithUserHome(stateDirLocal, "", []DirectPiModelSpec{{
+			Provider:      "localmodels-lib-omlx-test",
+			Model:         "Qwen3-4B",
+			BaseURL:       "http://127.0.0.1:18124/v1",
+			ContextTokens: 32768,
+			Engine:        EngineOMLX,
+		}}, ""); err != nil {
+			t.Fatalf("SyncLocalPiProfileWithUserHome: %v", err)
+		}
+		assertPaddedRemoved(t, piDirLocal, "local_sync")
+
+		// External gateway sync.
+		stateDirGW := t.TempDir()
+		piDirGW := ManagedPiDir(stateDirGW)
+		seedModelsJSON(t, piDirGW)
+		if _, written, err := SyncExternalGatewayPiProfile(stateDirGW, "", []ExternalGatewayModel{{
+			ID:            "anthropic/claude-sonnet-4-5",
+			DisplayName:   "Claude Sonnet 4.5",
+			ContextWindow: 200000,
+		}}, "http://127.0.0.1:41236/v1", "", false, ""); err != nil || written != 1 {
+			t.Fatalf("SyncExternalGatewayPiProfile: written=%d err=%v", written, err)
+		}
+		assertPaddedRemoved(t, piDirGW, "external_gateway_sync")
+	})
+
+	t.Run("P2-6_custom_provider_with_localmodels_byok_suffix_never_filtered", func(t *testing.T) {
+		t.Parallel()
+		shortCustom := "custom/foo/localmodels-byok"
+		longCustom := "custom/" + strings.Repeat("x", 120) + "/localmodels-byok"
+		if IsByokRuntimeModel(shortCustom) || IsByokRuntimeModel(longCustom) {
+			t.Fatalf("IsByokRuntimeModel misclassified custom provider suffix: short=%v long=%v",
+				IsByokRuntimeModel(shortCustom), IsByokRuntimeModel(longCustom))
+		}
+		if !IsByokRuntimeModel("localmodels/localmodels-byok") || !IsByokRuntimeModel("localmodels-byok/gpt-5") {
+			t.Fatal("IsByokRuntimeModel failed to match genuine managed BYOK selectors")
+		}
+
+		oversizedManaged := byokPiProviderID + "/" + strings.Repeat("b", 104)
+		diag := []provider.RuntimeDiagnostic{{
+			Type:   "pi",
+			Status: "unavailable",
+			Models: []provider.RuntimeModel{
+				{ID: shortCustom, Label: "Short Custom"},
+				{ID: longCustom, Label: "Long Custom"},
+				{ID: oversizedManaged, Label: "Oversized Managed"},
+			},
+		}}
+		cat := NewPiCatalog(t.TempDir())
+		merged := cat.MergeWithContext(diag, nil, nil, nil, "", nil, false)
+		ids := make([]string, 0, len(merged[0].Models))
+		for _, m := range merged[0].Models {
+			ids = append(ids, m.ID)
+		}
+		if !slices.Contains(ids, shortCustom) || !slices.Contains(ids, longCustom) {
+			t.Fatalf("custom providers ending in /localmodels-byok were filtered out: %v", ids)
+		}
+		if slices.Contains(ids, oversizedManaged) {
+			t.Fatalf("oversized managed selector was not filtered: %v", ids)
+		}
+	})
+
+	t.Run("P2-7_external_gateway_sync_preserves_custom_provider_raw_fields_verbatim", func(t *testing.T) {
+		t.Parallel()
+		stateDir := t.TempDir()
+		piDir := ManagedPiDir(stateDir)
+		if err := os.MkdirAll(piDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		modelsPath := filepath.Join(piDir, "models.json")
+		seed := map[string]any{
+			"customTopLevel": "keep-me",
+			"providers": map[string]any{
+				"my-custom-provider": map[string]any{
+					"baseUrl":    "https://custom.example.com/v1",
+					"api":        "openai-completions",
+					"apiKey":     "custom-secret",
+					"authHeader": true,
+					"modelOverrides": map[string]any{
+						"my-model": map[string]any{"maxTokens": 4096},
+					},
+					"models": []map[string]any{
+						{
+							"id":            "my-model",
+							"name":          "My Custom Model",
+							"contextWindow": 64000,
+							"maxTokens":     8192,
+							"headers": map[string]any{
+								"X-Custom-Header": "preserve-verbatim",
+							},
+						},
+					},
+				},
+			},
+		}
+		rawSeed, err := json.MarshalIndent(seed, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(modelsPath, rawSeed, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, written, err := SyncExternalGatewayPiProfile(stateDir, "", []ExternalGatewayModel{{
+			ID:            "anthropic/claude-sonnet-4-5",
+			DisplayName:   "Claude Sonnet 4.5",
+			ContextWindow: 200000,
+		}}, "http://127.0.0.1:41237/v1", "", false, ""); err != nil || written != 1 {
+			t.Fatalf("SyncExternalGatewayPiProfile: written=%d err=%v", written, err)
+		}
+
+		rawAfter, err := os.ReadFile(modelsPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(rawAfter, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if parsed["customTopLevel"] != "keep-me" {
+			t.Fatalf("top-level custom field lost: %s", string(rawAfter))
+		}
+		provMap, ok := parsed["providers"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing providers object: %s", string(rawAfter))
+		}
+		custom, ok := provMap["my-custom-provider"].(map[string]any)
+		if !ok {
+			t.Fatalf("my-custom-provider lost: %s", string(rawAfter))
+		}
+		if custom["authHeader"] != true {
+			t.Fatalf("authHeader lost on custom provider: %#v", custom)
+		}
+		overrides, ok := custom["modelOverrides"].(map[string]any)
+		if !ok || overrides["my-model"] == nil {
+			t.Fatalf("modelOverrides lost on custom provider: %#v", custom)
+		}
+		modelsList, ok := custom["models"].([]any)
+		if !ok || len(modelsList) != 1 {
+			t.Fatalf("models lost on custom provider: %#v", custom)
+		}
+		modelObj, _ := modelsList[0].(map[string]any)
+		headers, ok := modelObj["headers"].(map[string]any)
+		if !ok || headers["X-Custom-Header"] != "preserve-verbatim" {
+			t.Fatalf("per-model headers lost on custom provider: %#v", modelObj)
+		}
+	})
+}

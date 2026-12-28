@@ -83,7 +83,7 @@ func start(cmd *exec.Cmd, options runOptions) error {
 		lease.started = err == nil
 		if err == nil && cmd.Process != nil {
 			lease.lineageRootPID = cmd.Process.Pid
-			lease.lineageRootToken = lookupProcessStartTokenPlatform(cmd.Process.Pid)
+			lease.lineageRootToken = lookupOwnedRootStartTokenPlatform(cmd.Process.Pid)
 			if preTracked {
 				lease.lineageTracked = true
 				trackedPID = cmd.Process.Pid
@@ -323,6 +323,49 @@ func WaitEmpty(cmd *exec.Cmd, budget time.Duration) bool {
 	}
 }
 
+func snapshotLaunchDescendantsBounded(lease *ownership, budget time.Duration) bool {
+	if lease == nil {
+		return true
+	}
+	lease.mu.Lock()
+	if !lease.started || !lease.lineageTracked {
+		lease.mu.Unlock()
+		return true
+	}
+	pgid := lease.resource.processGroupID()
+	rootPID := lease.lineageRootPID
+	immutableRootToken := lease.lineageRootToken
+	rootExited := lease.rootExited
+	tags := lease.lineageTags
+	guard := lease.lineageGuard
+	lease.mu.Unlock()
+	if !syncLaunchWatcherBarrierBoundedPlatform(lease, budget) {
+		return false
+	}
+	if pgid > 1 && immutableRootToken != "" {
+		snapshotLaunchDescendantsPlatform(pgid, rootPID, immutableRootToken, rootExited, tags, guard)
+	}
+	return true
+}
+
+func signalWithoutBarrier(cmd *exec.Cmd, signal syscall.Signal) error {
+	v, ok := launches.Load(cmd)
+	if !ok {
+		return os.ErrProcessDone
+	}
+	lease := v.(*ownership)
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if !lease.started {
+		return os.ErrProcessDone
+	}
+	rootToken := lease.lineageRootToken
+	if lease.rootExited {
+		rootToken = ""
+	}
+	return lease.resource.signal(signal, lease.lineageRootPID, rootToken, lease.lineageTracked, lease.lineageTags, lease.lineageGuard)
+}
+
 // Release drops the launch record and OS handles after the caller has reaped
 // the command. Callers requiring cleanup confirmation must use WaitEmpty first.
 func Release(cmd *exec.Cmd) {
@@ -330,6 +373,7 @@ func Release(cmd *exec.Cmd) {
 		lease := v.(*ownership)
 		unregisterLaunchWatcherPlatform(lease)
 		retireLaunchGuardPlatform(lease.lineageGuard)
+		evictLaunchWatcherCachePlatform(lease.launchID, lease.lineageRootPID)
 		if lease.lineageTracked && lease.launchID != "" {
 			pruneDeadLaunchEntriesPlatform(lease.launchID)
 		}
@@ -425,11 +469,17 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 		stopErr          error
 		lineageRemaining int
 		groupEmpty       bool
+		barrierTimedOut  bool
 	)
 	const maxSyncReapPasses = 6
 	for pass := 0; pass < maxSyncReapPasses; pass++ {
-		SnapshotLaunchDescendants(cmd)
-		if err := Signal(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		if tracked {
+			if !snapshotLaunchDescendantsBounded(lease, time.Until(cleanupDeadline)) {
+				barrierTimedOut = true
+				break
+			}
+		}
+		if err := signalWithoutBarrier(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			stopErr = errors.Join(stopErr, err)
 		}
 		var rep ReapReport
@@ -443,6 +493,23 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 			groupEmpty = WaitEmpty(cmd, max(time.Until(cleanupDeadline), 0))
 		}
 		if groupEmpty && lineageRemaining == 0 {
+			if tracked {
+				// Final stability verification: flush pending watcher commits
+				// and verify neither the process group nor this launch's
+				// lineage acquired any late replacement before Release.
+				if !snapshotLaunchDescendantsBounded(lease, time.Until(cleanupDeadline)) {
+					barrierTimedOut = true
+					break
+				}
+				if !WaitEmpty(cmd, 0) || hasLiveLaunchLineageTargetsPlatform(lease) {
+					groupEmpty = false
+					lineageRemaining = 1
+					if !time.Now().Before(cleanupDeadline) {
+						break
+					}
+					continue
+				}
+			}
 			break
 		}
 		if !time.Now().Before(cleanupDeadline) {
@@ -452,8 +519,8 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 			break
 		}
 	}
-	if groupEmpty && lineageRemaining == 0 {
-		hasGap := tracked && HasObservationGap(cmd)
+	if !barrierTimedOut && groupEmpty && lineageRemaining == 0 {
+		hasGap := tracked && lease != nil && lease.lineageGuard.hasObservationGap()
 		Release(cmd)
 		if hasGap {
 			return errors.Join(result, stopErr, ErrCleanupUnconfirmed)
@@ -478,13 +545,20 @@ func reapOwnedBackground(cmd *exec.Cmd, lease *ownership) {
 		SnapshotLaunchDescendants(cmd)
 		groupEmpty := WaitEmpty(cmd, 0)
 		if !groupEmpty {
-			_ = Signal(cmd, syscall.SIGKILL)
+			_ = signalWithoutBarrier(cmd, syscall.SIGKILL)
 		}
 		lineageRemaining := 0
 		if tracked {
 			lineageRemaining = reapLaunchLineagePlatform(lease).Remaining
 		}
 		if (groupEmpty || WaitEmpty(cmd, 0)) && lineageRemaining == 0 {
+			if tracked {
+				SnapshotLaunchDescendants(cmd)
+				if !WaitEmpty(cmd, 0) || hasLiveLaunchLineageTargetsPlatform(lease) {
+					time.Sleep(delay)
+					continue
+				}
+			}
 			Release(cmd)
 			return
 		}

@@ -117,6 +117,7 @@ func hasRegistryEntryForLaunch(
 	pid int,
 	startToken string,
 	launchID string,
+	opID string,
 	targetInstance string,
 	targetPID int,
 ) bool {
@@ -130,7 +131,10 @@ func hasRegistryEntryForLaunch(
 		if entry.DaemonPID <= 1 || (targetPID > 1 && entry.DaemonPID != targetPID) {
 			continue
 		}
-		if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+		if targetInstance != "" && entry.DaemonInstance != targetInstance {
+			continue
+		}
+		if opID != "" && entry.OperationID != opID {
 			continue
 		}
 		return true
@@ -320,14 +324,26 @@ func evaluateLaunchDirectWith(
 		if entry.DaemonPID <= 1 {
 			return directMatchVetoed, OwnershipNone
 		}
-		if entry.DaemonInstance != "" && currentInstance != "" && entry.DaemonInstance != currentInstance {
-			if entry.DaemonPID != selfPID && isAlive(entry.DaemonPID, byPID) {
-				return directMatchVetoed, OwnershipNone
-			}
-		} else if entry.DaemonPID != selfPID && isAlive(entry.DaemonPID, byPID) {
+		// Launch-specific reaping belongs strictly to the current running
+		// daemon instance and operation; persisted records from an older or
+		// foreign daemon instance (even when its numeric PID matched after a
+		// restart) must never be claimed here (stale-orphan cleanup handles
+		// prior daemon instances separately).
+		if currentInstance != "" && entry.DaemonInstance != "" && entry.DaemonInstance != currentInstance {
 			return directMatchVetoed, OwnershipNone
 		}
-		if entry.LaunchID == launchID {
+		if entry.DaemonPID != selfPID {
+			if isAlive(entry.DaemonPID, byPID) {
+				return directMatchVetoed, OwnershipNone
+			}
+			continue
+		}
+		if opID != "" && entry.OperationID != "" && entry.OperationID != opID {
+			return directMatchVetoed, OwnershipNone
+		}
+		if entry.LaunchID == launchID &&
+			(currentInstance == "" || entry.DaemonInstance == currentInstance) &&
+			(opID == "" || entry.OperationID == opID) {
 			hasAllowedRegistry = true
 		}
 	}
@@ -338,7 +354,11 @@ func evaluateLaunchDirectWith(
 	if hasAllowedRegistry {
 		return directMatchAllowed, OwnershipNativeLease
 	}
-	if p.envKnown() && p.isManaged() && p.envValue(EnvLaunchID) == launchID && (opID == "" || p.envValue(EnvOperationID) == opID) {
+	if p.envKnown() && p.isManaged() &&
+		p.envValue(EnvLaunchID) == launchID &&
+		p.envValue(EnvDaemonPID) == strconv.Itoa(selfPID) &&
+		(currentInstance == "" || p.envValue(EnvDaemonInstance) == currentInstance) &&
+		(opID == "" || p.envValue(EnvOperationID) == opID) {
 		return directMatchAllowed, OwnershipManagedEnv
 	}
 	return directMatchAbsent, OwnershipNone

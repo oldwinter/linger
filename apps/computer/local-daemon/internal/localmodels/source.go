@@ -1628,9 +1628,11 @@ func unavailableSnapshotError(snapshot wire.LocalModelsSnapshot) error {
 
 // IsByokRuntimeModel reports whether id names a Daemon-managed BYOK model.
 func IsByokRuntimeModel(id string) bool {
-	return isHostedPiModel(id) || id == "localmodels-byok" ||
-		strings.HasSuffix(id, "/localmodels-byok") ||
-		strings.HasPrefix(id, "localmodels-byok/")
+	if id == byokPiProviderID || id == "localmodels/"+byokPiProviderID {
+		return true
+	}
+	providerID, modelID, ok := strings.Cut(id, "/")
+	return ok && modelID != "" && isManagedByokPiProvider(providerID)
 }
 
 // An explicit server URL is independent, including a loopback URL.

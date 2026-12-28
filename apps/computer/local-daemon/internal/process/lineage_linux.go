@@ -337,6 +337,34 @@ func lookupProcessStartTokenPlatform(pid int) string {
 	return tok
 }
 
+// lookupOwnedRootStartTokenPlatform captures the kernel birth token of a
+// newly started direct child before cmd.Wait() has reaped it, tolerating
+// already-exited zombie state ("Z") so fast commands like /usr/bin/true never
+// lose their birth identity during start().
+func lookupOwnedRootStartTokenPlatform(pid int) string {
+	if pid <= 1 {
+		return ""
+	}
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	fi, err := os.Stat(procDir)
+	if err != nil {
+		return ""
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Getuid()) {
+		return ""
+	}
+	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+	if err != nil {
+		return ""
+	}
+	_, state, _, _, startToken, ok := parseLinuxProcStat(string(statBytes))
+	if !ok || state == "X" {
+		return ""
+	}
+	return startToken
+}
+
 func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	if pid <= 1 || expectedStartToken == "" {
 		return false

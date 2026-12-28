@@ -1261,14 +1261,10 @@ func RepairManagedPiModels(stateDir string) (bool, error) {
 }
 
 func isOversizedManagedByokModel(providerID, modelID string) bool {
-	if !isManagedByokPiProvider(providerID) {
+	if !isManagedByokPiProvider(providerID) || modelID == "" {
 		return false
 	}
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return false
-	}
-	return len(providerID)+1+len(trimmed) > maxRuntimeModelSelectorBytes
+	return len(providerID)+1+len(modelID) > maxRuntimeModelSelectorBytes
 }
 
 func filterOversizedManagedByokProvider(providerID string, entry piProviderEntry) (piProviderEntry, bool) {
@@ -1358,6 +1354,19 @@ func pruneOversizedManagedByokFromDoc(doc *strictPiModelsDoc) {
 	}
 }
 
+func marshalStrictPiModelsDoc(doc *strictPiModelsDoc) ([]byte, error) {
+	provBytes, err := json.Marshal(doc.rawProviders)
+	if err != nil {
+		return nil, err
+	}
+	nextFields := maps.Clone(doc.rawFields)
+	if nextFields == nil {
+		nextFields = make(map[string]json.RawMessage, 1)
+	}
+	nextFields["providers"] = provBytes
+	return json.MarshalIndent(nextFields, "", "  ")
+}
+
 // writeStrictPiModelsDoc serializes models.json while guaranteeing the written
 // file never exceeds maxPiModelsFileBytes (falling back from indented to compact
 // JSON when indentation alone crosses maxPiModelsFileBytes, and failing closed
@@ -1365,18 +1374,21 @@ func pruneOversizedManagedByokFromDoc(doc *strictPiModelsDoc) {
 func writeStrictPiModelsDoc(modelsPath string, doc *strictPiModelsDoc) error {
 	sanitizePiModelsDoc(doc)
 	pruneOversizedManagedByokFromDoc(doc)
-	provBytes, err := json.Marshal(doc.rawProviders)
-	if err != nil {
-		return err
-	}
-	nextFields := maps.Clone(doc.rawFields)
-	nextFields["providers"] = provBytes
-	encoded, err := json.MarshalIndent(nextFields, "", "  ")
+	encoded, err := marshalStrictPiModelsDoc(doc)
 	if err != nil {
 		return err
 	}
 	encoded = append(encoded, '\n')
 	if int64(len(encoded)) > maxPiModelsFileBytes {
+		provBytes, err := json.Marshal(doc.rawProviders)
+		if err != nil {
+			return err
+		}
+		nextFields := maps.Clone(doc.rawFields)
+		if nextFields == nil {
+			nextFields = make(map[string]json.RawMessage, 1)
+		}
+		nextFields["providers"] = provBytes
 		compact, err := json.Marshal(nextFields)
 		if err != nil {
 			return err
@@ -2519,7 +2531,8 @@ func readNonSecretPiModelsCatalog(piDir string, managedOnly bool, allowProvider 
 			if seen[qualifiedID] || len([]rune(qualifiedID)) > provider.MaxRuntimeModelTextRunes {
 				continue
 			}
-			if (providerID == byokPiProviderID || isHostedPiProvider(providerID)) && len(qualifiedID) > maxRuntimeModelSelectorBytes {
+			if (providerID == byokPiProviderID || isHostedPiProvider(providerID)) &&
+				(len(qualifiedID) > maxRuntimeModelSelectorBytes || len(providerID)+1+len(model.ID) > maxRuntimeModelSelectorBytes) {
 				continue
 			}
 			label := qualifiedID
@@ -2641,24 +2654,34 @@ func SyncExternalGatewayPiProfile(
 	defer unlockModels()
 
 	existing := readManagedPiModels(piDir)
+	doc, err := readStrictPiModelsDoc(modelsPath)
+	if err != nil {
+		return "", 0, err
+	}
 	savedHostedID := ""
 	if hostedCreds, err := loadEndpointCredentials(stateDir, true); err == nil && hostedCreds != nil {
 		savedHostedID = hostedCreds.providerID()
 	}
-	providers := make(map[string]piProviderEntry, len(existing)+2)
-	for id, entry := range existing {
+	for id := range doc.rawProviders {
 		switch {
 		case isPreservableUserPiProvider(id):
-			providers[id] = entry
+			// Preserve unrelated custom providers verbatim (authHeader, modelOverrides,
+			// per-model headers, unknown keys, exact numbers).
 		case strings.HasPrefix(id, localPiProviderPrefix):
-			providers[id] = entry
-		case id == byokPiProviderID || (hostedProviderID.MatchString(id) && (savedHostedID == "" || id == savedHostedID)):
-			filtered, _ := filterOversizedManagedByokProvider(id, entry)
-			if len(filtered.Models) > 0 {
-				providers[id] = filtered
-			}
+			// Preserve loaded local model providers verbatim.
+		case id == byokPiProviderID:
+			// Preserve BYOK provider (oversized managed entries pruned below).
+		case hostedProviderID.MatchString(id) && (savedHostedID == "" || id == savedHostedID):
+			// Preserve active/saved self-hosted provider (oversized entries pruned below).
+		case id == ExternalGatewayProviderMagpie:
+			// Replaced or removed below.
+		default:
+			delete(doc.rawProviders, id)
+			delete(doc.typedProviders, id)
 		}
 	}
+	sanitizePiModelsDoc(doc)
+	pruneOversizedManagedByokFromDoc(doc)
 
 	const apiName = "openai-completions"
 	compat := standardPiAdapter(apiName, cleanedURL, nil, nil).Compat
@@ -2728,13 +2751,17 @@ func SyncExternalGatewayPiProfile(
 	const softCapBytes = maxManagedPiModelsBytes - 16*1024
 	keptEntries := piEntries
 	for len(keptEntries) > 0 {
-		providers[ExternalGatewayProviderMagpie] = piProviderEntry{
+		gwRaw, encErr := json.Marshal(piProviderEntry{
 			BaseURL: cleanedURL,
 			API:     apiName,
 			APIKey:  escapePiConfigLiteral(keyLiteral),
 			Models:  keptEntries,
+		})
+		if encErr != nil {
+			return "", 0, encErr
 		}
-		encoded, encErr := json.MarshalIndent(piModelsFile{Providers: providers}, "", "  ")
+		doc.rawProviders[ExternalGatewayProviderMagpie] = gwRaw
+		encoded, encErr := marshalStrictPiModelsDoc(doc)
 		if encErr != nil {
 			return "", 0, encErr
 		}
@@ -2745,14 +2772,20 @@ func SyncExternalGatewayPiProfile(
 		keptEntries = keptEntries[:len(keptEntries)-step]
 	}
 	if len(keptEntries) == 0 {
-		delete(providers, ExternalGatewayProviderMagpie)
+		delete(doc.rawProviders, ExternalGatewayProviderMagpie)
 	}
 
-	if err := writePrivateJSON(modelsPath, piModelsFile{Providers: providers}); err != nil {
+	if err := writeStrictPiModelsDoc(modelsPath, doc); err != nil {
 		return "", 0, err
 	}
-	managedPiModelsCache.invalidate(modelsPath)
-	logPiCatalogWritten("external_gateway", existing, providers)
+	afterProviders := make(map[string]piProviderEntry, len(doc.rawProviders))
+	for id, rawEntry := range doc.rawProviders {
+		var entry piProviderEntry
+		if json.Unmarshal(rawEntry, &entry) == nil {
+			afterProviders[id] = entry
+		}
+	}
+	logPiCatalogWritten("external_gateway", existing, afterProviders)
 
 	if setDefault && len(keptEntries) > 0 {
 		chosen := keptEntries[0].ID

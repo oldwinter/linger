@@ -22,6 +22,16 @@ func unregisterLaunchWatcherPlatform(*ownership) {}
 
 func syncLaunchWatcherBarrierPlatform(*ownership) {}
 
+func syncLaunchWatcherBarrierBoundedPlatform(*ownership, time.Duration) bool {
+	return true
+}
+
+func evictLaunchWatcherCachePlatform(string, int) {}
+
+func hasLiveLaunchLineageTargetsPlatform(*ownership) bool {
+	return false
+}
+
 func invalidateLaunchGuardPlatform(*launchGuardState) {}
 
 func retireLaunchGuardPlatform(*launchGuardState) {}
@@ -49,6 +59,10 @@ func snapshotTrackedLineageWithPlatform(fn trackedLineageVisitor) {
 }
 
 func lookupProcessStartTokenPlatform(int) string {
+	return ""
+}
+
+func lookupOwnedRootStartTokenPlatform(int) string {
 	return ""
 }
 

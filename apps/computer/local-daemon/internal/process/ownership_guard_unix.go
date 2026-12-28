@@ -239,7 +239,7 @@ func hasMatchingOwnerRegistryEntry(
 		return false
 	}
 	for _, entry := range trackedEntriesForTarget(regIndex, pid, startToken) {
-		if ownerLaunchID != "" && entry.LaunchID != "" && entry.LaunchID != ownerLaunchID {
+		if ownerLaunchID != "" && entry.LaunchID != ownerLaunchID {
 			continue
 		}
 		if ownerOpID != "" && entry.OperationID != ownerOpID {
@@ -248,8 +248,14 @@ func hasMatchingOwnerRegistryEntry(
 		if entry.DaemonPID <= 1 || (targetPID > 1 && entry.DaemonPID != targetPID) {
 			continue
 		}
-		if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
-			continue
+		if targetInstance != "" {
+			if ownerLaunchID != "" {
+				if entry.DaemonInstance != targetInstance {
+					continue
+				}
+			} else if hasDifferentDaemonInstance(entry.DaemonInstance, targetInstance) {
+				continue
+			}
 		}
 		return true
 	}

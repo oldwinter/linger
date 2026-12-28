@@ -115,10 +115,15 @@ func (c *PiCatalog) Merge(diagnostics []provider.RuntimeDiagnostic, source *Over
 // saved endpoint alongside it.
 // External subscription Runtimes (Codex, Claude, Antigravity) are never
 // modified.
+func isManagedByokSelector(id string) bool {
+	providerID, modelID, ok := strings.Cut(id, "/")
+	return ok && modelID != "" && isManagedByokPiProvider(providerID)
+}
+
 func filterOversizedManagedByokModels(models []provider.RuntimeModel) ([]provider.RuntimeModel, bool) {
 	var filtered []provider.RuntimeModel
 	for i, model := range models {
-		if IsByokRuntimeModel(model.ID) && len(model.ID) > maxRuntimeModelSelectorBytes {
+		if isManagedByokSelector(model.ID) && len(model.ID) > maxRuntimeModelSelectorBytes {
 			if filtered == nil {
 				filtered = make([]provider.RuntimeModel, 0, len(models)-1)
 				filtered = append(filtered, models[:i]...)
@@ -343,7 +348,7 @@ func (c *PiCatalog) MergeWithContext(
 	models := make([]provider.RuntimeModel, 0, len(pi.Models))
 	updatedModels := false
 	for _, model := range pi.Models {
-		if IsByokRuntimeModel(model.ID) && len(model.ID) > maxRuntimeModelSelectorBytes {
+		if isManagedByokSelector(model.ID) && len(model.ID) > maxRuntimeModelSelectorBytes {
 			updatedModels = true
 			continue
 		}

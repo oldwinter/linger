@@ -40,11 +40,26 @@ const (
 var (
 	daemonInstanceOnce sync.Once
 	daemonInstanceID   string
+	launchNonceOnce    sync.Once
+	launchNonce        string
 	nextLaunchSeq      atomic.Uint64
+	nextGuardID        atomic.Uint64
 )
 
+func currentLaunchNonce() string {
+	launchNonceOnce.Do(func() {
+		var raw [8]byte
+		if _, err := rand.Read(raw[:]); err == nil {
+			launchNonce = hex.EncodeToString(raw[:])
+			return
+		}
+		launchNonce = strconv.FormatInt(time.Now().UTC().UnixNano(), 16)
+	})
+	return launchNonce
+}
+
 func newLaunchID() string {
-	return fmt.Sprintf("launch-%d-%d", os.Getpid(), nextLaunchSeq.Add(1))
+	return fmt.Sprintf("launch-%s-%d-%d", currentLaunchNonce(), os.Getpid(), nextLaunchSeq.Add(1))
 }
 
 func withEnvOverride(env []string, key, value string) []string {
@@ -59,22 +74,25 @@ func withEnvOverride(env []string, key, value string) []string {
 }
 
 // launchGuardState holds launch-scoped PGID taint, one-time orphan-sweep,
-// monotonic snapshot generation, and process-observation-gap state. It lives
-// on the *ownership lease rather than in a permanent global map and is retired
-// after unregistering the watcher and joining all in-flight scans.
+// monotonic snapshot generation, disputed orphan-entry keys, and
+// process-observation-gap state. It lives on the *ownership lease rather than
+// in a permanent global map and is retired after unregistering the watcher and
+// joining all in-flight scans.
 type launchGuardState struct {
+	id                uint64
 	scanMu            sync.Mutex
 	nextGen           atomic.Uint64
 	lastCommittedGen  uint64
 	tainted           bool
 	orphanSweepClosed bool
 	retired           bool
+	orphanEntryKeys   map[string]bool
 	observationGap    atomic.Bool
 	gapReason         atomic.Value
 }
 
 func newLaunchGuardState() *launchGuardState {
-	return &launchGuardState{}
+	return &launchGuardState{id: nextGuardID.Add(1)}
 }
 
 func (g *launchGuardState) markObservationGap(reason string) {

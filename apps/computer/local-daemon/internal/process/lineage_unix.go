@@ -49,9 +49,52 @@ type lineageReapOps struct {
 	snapshotRegistryWith func(fn func(entries []TrackedLineageEntry))
 	isAlive              func(pid int, byPID map[int]lineageProcessInfo) bool
 	isProtectedResident  func(pid int, opID string, ancestorPIDs []int) bool
+	beforeRescan         func() bool
 	signalProc           verifiedProcessSignaler
 	signalAtomic         atomicProcessSignaler
 	killPID              func(pid int, sig syscall.Signal) error
+}
+
+type reapRoundKeys struct {
+	matched  map[lineageTargetKey]bool
+	signaled map[lineageTargetKey]bool
+	killed   map[lineageTargetKey]bool
+}
+
+func runMultiRoundReap(maxRounds int, runRound func(round int) (ReapReport, reapRoundKeys, bool)) ReapReport {
+	if maxRounds <= 0 {
+		return ReapReport{}
+	}
+	allMatched := make(map[lineageTargetKey]bool)
+	allSignaled := make(map[lineageTargetKey]bool)
+	allKilled := make(map[lineageTargetKey]bool)
+	var finalReport ReapReport
+	for round := 0; round < maxRounds; round++ {
+		roundReport, keys, keepGoing := runRound(round)
+		for k := range keys.matched {
+			allMatched[k] = true
+		}
+		for k := range keys.signaled {
+			allSignaled[k] = true
+		}
+		for k := range keys.killed {
+			allKilled[k] = true
+		}
+		finalReport = roundReport
+		if len(allMatched) > finalReport.Matched {
+			finalReport.Matched = len(allMatched)
+		}
+		if len(allSignaled) > finalReport.Signaled {
+			finalReport.Signaled = len(allSignaled)
+		}
+		if len(allKilled) > finalReport.Killed {
+			finalReport.Killed = len(allKilled)
+		}
+		if !keepGoing || roundReport.Remaining == 0 || !hasNewTargetPendingSurvivor(roundReport.Survivors) {
+			break
+		}
+	}
+	return finalReport
 }
 
 func (ops lineageReapOps) registryLockProvider() func(func([]TrackedLineageEntry)) {
@@ -261,7 +304,7 @@ func recheckOperationLiveProcess(
 	}
 }
 
-func runOperationLineageReap(opID, currentInstance string, ops lineageReapOps) ReapReport {
+func runOperationLineageReapDetailed(opID, currentInstance string, ops lineageReapOps) (ReapReport, reapRoundKeys) {
 	if ops.selfPID <= 0 {
 		ops.selfPID = os.Getpid()
 	}
@@ -294,11 +337,23 @@ func runOperationLineageReap(opID, currentInstance string, ops lineageReapOps) R
 			)
 		}
 	}
-	return runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
+	return runLineageReapDetailed(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
 		registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 		sel := selectOperationLineageTargetsWith(opID, currentInstance, selfPID, registryEntries, ops.isAlive, activeOps)
 		return sel(snapshot, byPID, ancestors)
 	}, ops)
+}
+
+func runOperationLineageReap(opID, currentInstance string, ops lineageReapOps) ReapReport {
+	report, _ := runOperationLineageReapDetailed(opID, currentInstance, ops)
+	return report
+}
+
+func runOperationLineageReapMultiRound(opID, currentInstance string, maxRounds int, ops lineageReapOps) ReapReport {
+	return runMultiRoundReap(maxRounds, func(_ int) (ReapReport, reapRoundKeys, bool) {
+		rep, keys := runOperationLineageReapDetailed(opID, currentInstance, ops)
+		return rep, keys, true
+	})
 }
 
 func selectLaunchLineageTargetsWith(
@@ -349,7 +404,7 @@ func selectLaunchLineageTargetsWith(
 					matchedOps: matchedOps,
 				}
 			case directMatchVetoed:
-				if hasRegistryEntryForLaunch(regIndex, p.PID, p.StartToken, launchID, currentInstance, selfPID) {
+				if hasRegistryEntryForLaunch(regIndex, p.PID, p.StartToken, launchID, opID, currentInstance, selfPID) {
 					skipped++
 				}
 			}
@@ -446,14 +501,14 @@ func recheckLaunchLiveProcess(
 	}
 }
 
-func runLaunchLineageReap(
+func runLaunchLineageReapDetailed(
 	launchID string,
 	opID string,
 	rootPID int,
 	rootStartToken string,
 	currentInstance string,
 	ops lineageReapOps,
-) ReapReport {
+) (ReapReport, reapRoundKeys) {
 	if ops.selfPID <= 0 {
 		ops.selfPID = os.Getpid()
 	}
@@ -489,11 +544,45 @@ func runLaunchLineageReap(
 			)
 		}
 	}
-	return runLineageReapWith(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
+	return runLineageReapDetailed(func(snapshot []lineageProcessInfo, byPID map[int]lineageProcessInfo, ancestors map[int]bool) (map[int]matchedLineageTarget, int) {
 		registryEntries, activeOps := ops.snapshotRegistryAndActiveOps()
 		sel := selectLaunchLineageTargetsWith(launchID, opID, rootPID, rootStartToken, currentInstance, selfPID, registryEntries, ops.isAlive, activeOps)
 		return sel(snapshot, byPID, ancestors)
 	}, ops)
+}
+
+func hasLiveLaunchLineageTargetsPlatform(lease *ownership) bool {
+	launchID, opID, rootPID, rootToken, ok := extractLeaseReapIdentity(lease)
+	if !ok {
+		return false
+	}
+	snapshot, err := snapshotLineageProcesses()
+	if err != nil {
+		return true
+	}
+	if len(snapshot) == 0 {
+		return false
+	}
+	selfPID := os.Getpid()
+	byPID := make(map[int]lineageProcessInfo, len(snapshot))
+	for _, p := range snapshot {
+		byPID[p.PID] = p
+	}
+	ancestors := buildAncestors(selfPID, byPID)
+	registryEntries, activeOps := lineageRegistry.snapshotWithActiveOps(nil)
+	sel := selectLaunchLineageTargetsWith(
+		launchID,
+		opID,
+		rootPID,
+		rootToken,
+		CurrentDaemonInstanceID(),
+		selfPID,
+		registryEntries,
+		isProcessAliveInHost,
+		activeOps,
+	)
+	matched, _ := sel(snapshot, byPID, ancestors)
+	return len(matched) > 0
 }
 
 func extractLeaseReapIdentity(lease *ownership) (launchID, opID string, rootPID int, rootToken string, ok bool) {
@@ -517,16 +606,20 @@ func reapLaunchLineagePlatform(lease *ownership) ReapReport {
 	if !ok {
 		return ReapReport{}
 	}
-	var report ReapReport
 	const maxRounds = 4
-	for round := 0; round < maxRounds; round++ {
+	report := runMultiRoundReap(maxRounds, func(_ int) (ReapReport, reapRoundKeys, bool) {
 		syncLaunchWatcherBarrierPlatform(lease)
-		report = runLaunchLineageReap(launchID, opID, rootPID, rootToken, CurrentDaemonInstanceID(), defaultLineageReapOps())
-		if report.Remaining == 0 || !hasNewTargetPendingSurvivor(report.Survivors) {
-			break
+		ops := defaultLineageReapOps()
+		ops.beforeRescan = func() bool {
+			syncLaunchWatcherBarrierPlatform(lease)
+			return true
 		}
+		rep, keys := runLaunchLineageReapDetailed(launchID, opID, rootPID, rootToken, CurrentDaemonInstanceID(), ops)
+		return rep, keys, true
+	})
+	if report.Remaining == 0 {
+		lineageRegistry.pruneDeadForLaunch(launchID, probeProcessIdentity)
 	}
-	lineageRegistry.pruneDeadForLaunch(launchID, probeProcessIdentity)
 	return report
 }
 
@@ -536,12 +629,24 @@ func reapLaunchLineageBoundedPlatform(lease *ownership, budget time.Duration) Re
 		return ReapReport{}
 	}
 	deadline := time.Now().Add(max(budget, 0))
-	var report ReapReport
 	const maxRounds = 6
-	for round := 0; round < maxRounds; round++ {
-		syncLaunchWatcherBarrierPlatform(lease)
+	report := runMultiRoundReap(maxRounds, func(_ int) (ReapReport, reapRoundKeys, bool) {
 		rem := time.Until(deadline)
+		if !syncLaunchWatcherBarrierBoundedPlatform(lease, rem) {
+			return ReapReport{
+				Remaining: 1,
+				Survivors: []ReapSurvivor{{
+					Status: ProbeUnknown,
+					Code:   "watcher_barrier_pending",
+					Reason: "Watcher barrier timed out before lineage reap round",
+				}},
+			}, reapRoundKeys{}, false
+		}
+		rem = time.Until(deadline)
 		ops := defaultLineageReapOps()
+		ops.beforeRescan = func() bool {
+			return syncLaunchWatcherBarrierBoundedPlatform(lease, time.Until(deadline))
+		}
 		if rem <= 0 {
 			ops.termGrace = 0
 			ops.killGrace = 0
@@ -550,24 +655,18 @@ func reapLaunchLineageBoundedPlatform(lease *ownership, budget time.Duration) Re
 			ops.termGrace = min(lineageTermGrace, half)
 			ops.killGrace = min(lineageKillGrace, rem-ops.termGrace)
 		}
-		report = runLaunchLineageReap(launchID, opID, rootPID, rootToken, CurrentDaemonInstanceID(), ops)
-		if report.Remaining == 0 || !hasNewTargetPendingSurvivor(report.Survivors) || !time.Now().Before(deadline) {
-			break
-		}
+		rep, keys := runLaunchLineageReapDetailed(launchID, opID, rootPID, rootToken, CurrentDaemonInstanceID(), ops)
+		return rep, keys, time.Now().Before(deadline)
+	})
+	if report.Remaining == 0 {
+		lineageRegistry.pruneDeadForLaunch(launchID, probeProcessIdentity)
 	}
-	lineageRegistry.pruneDeadForLaunch(launchID, probeProcessIdentity)
 	return report
 }
 
 func reapOperationLineagePlatform(opID, _ string) ReapReport {
-	var report ReapReport
 	const maxRounds = 4
-	for round := 0; round < maxRounds; round++ {
-		report = runOperationLineageReap(opID, CurrentDaemonInstanceID(), defaultLineageReapOps())
-		if report.Remaining == 0 || !hasNewTargetPendingSurvivor(report.Survivors) {
-			break
-		}
-	}
+	report := runOperationLineageReapMultiRound(opID, CurrentDaemonInstanceID(), maxRounds, defaultLineageReapOps())
 	pruneAfterReap(report.Survivors)
 	return report
 }
@@ -1060,6 +1159,11 @@ func expandDescendantsFiltered(
 }
 
 func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport {
+	report, _ := runLineageReapDetailed(selector, ops)
+	return report
+}
+
+func runLineageReapDetailed(selector lineageSelector, ops lineageReapOps) (ReapReport, reapRoundKeys) {
 	if ops.selfPID <= 0 {
 		ops.selfPID = os.Getpid()
 	}
@@ -1091,10 +1195,10 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 				Code:   "probe_error",
 				Reason: "Failed to scan process table: " + err.Error(),
 			}},
-		}
+		}, reapRoundKeys{}
 	}
 	if len(snapshot) == 0 {
-		return ReapReport{}
+		return ReapReport{}, reapRoundKeys{}
 	}
 	byPID := make(map[int]lineageProcessInfo, len(snapshot))
 	for _, p := range snapshot {
@@ -1103,7 +1207,7 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 	ancestors := buildAncestors(ops.selfPID, byPID)
 	targets, skipped := selector(snapshot, byPID, ancestors)
 	if len(targets) == 0 {
-		return ReapReport{Skipped: skipped}
+		return ReapReport{Skipped: skipped}, reapRoundKeys{}
 	}
 
 	ownPGID := syscall.Getpgrp()
@@ -1117,7 +1221,7 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 		initialTargets[key] = t
 	}
 	if len(initialTargets) == 0 {
-		return ReapReport{Skipped: skipped}
+		return ReapReport{Skipped: skipped}, reapRoundKeys{}
 	}
 
 	// prepareTargetCheck performs all slow OS inspection (procfs/sysctl/ancestor
@@ -1265,14 +1369,32 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 		return signalAtomic(p.PID, p.StartToken, sig, runCritical)
 	}
 
+	keys := reapRoundKeys{
+		matched:  make(map[lineageTargetKey]bool, len(initialTargets)),
+		signaled: make(map[lineageTargetKey]bool, len(initialTargets)),
+		killed:   make(map[lineageTargetKey]bool),
+	}
+	for key := range initialTargets {
+		keys.matched[key] = true
+	}
 	report := ReapReport{
 		Matched: len(initialTargets),
 		Skipped: skipped,
 	}
 	sigtermSent := signalVerifiedTargets(initialTargets, byPID, syscall.SIGTERM, ops.selfPID, ownPGID, probeFn, signalOne)
+	for key := range sigtermSent {
+		keys.signaled[key] = true
+	}
 	report.Signaled = len(sigtermSent)
 
 	waitForTargetsGone(initialTargets, ops.termGrace, probeFn)
+
+	// Flush pending watcher commits BEFORE the Round-2 rescan so a replacement
+	// child spawned on SIGTERM is visible even when commit is delayed.
+	barrierPending := false
+	if ops.beforeRescan != nil && !ops.beforeRescan() {
+		barrierPending = true
+	}
 
 	// Round 2 (SIGKILL): re-scan to re-verify eligibility, but ONLY escalate
 	// targets from sigtermSent that ALREADY received SIGTERM in Round 1 and are
@@ -1294,6 +1416,7 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 			}
 			if _, seen := newlyDiscovered[key]; !seen {
 				newlyDiscovered[key] = fresh
+				keys.matched[key] = true
 			}
 		}
 	}
@@ -1321,9 +1444,15 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 		}
 		if len(escalate) > 0 {
 			killed := signalVerifiedTargets(escalate, rescanByPID, syscall.SIGKILL, ops.selfPID, ownPGID, probeFn, signalOne)
+			for key := range killed {
+				keys.killed[key] = true
+			}
 			report.Killed = len(killed)
 			waitForTargetsGone(escalate, ops.killGrace, probeFn)
 			if len(killed) > 0 {
+				if ops.beforeRescan != nil && !ops.beforeRescan() {
+					barrierPending = true
+				}
 				if postKillSnap, postErr := ops.snapshot(); postErr == nil && len(postKillSnap) > 0 {
 					postByPID := make(map[int]lineageProcessInfo, len(postKillSnap))
 					for _, p := range postKillSnap {
@@ -1401,7 +1530,15 @@ func runLineageReapWith(selector lineageSelector, ops lineageReapOps) ReapReport
 			})
 		}
 	}
-	return report
+	if barrierPending {
+		report.Remaining++
+		report.Survivors = append(report.Survivors, ReapSurvivor{
+			Status: ProbeUnknown,
+			Code:   "watcher_barrier_pending",
+			Reason: "Watcher barrier timed out before descendant rescan completed",
+		})
+	}
+	return report, keys
 }
 
 func signalVerifiedTargets(

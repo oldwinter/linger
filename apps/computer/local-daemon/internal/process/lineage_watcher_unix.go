@@ -154,10 +154,95 @@ func (h *launchWatcherHub) unregister(lease *ownership) {
 	if lease == nil {
 		return
 	}
+	lease.mu.Lock()
+	launchID := lease.launchID
+	rootPID := lease.lineageRootPID
+	lease.mu.Unlock()
+
 	h.mu.Lock()
 	delete(h.launches, lease)
+	h.evictLaunchLocked(launchID, rootPID)
 	h.mu.Unlock()
 	h.notifyWake()
+}
+
+func (h *launchWatcherHub) evictLaunch(launchID string, pids ...int) {
+	h.mu.Lock()
+	h.evictLaunchLocked(launchID, pids...)
+	h.mu.Unlock()
+}
+
+func (h *launchWatcherHub) evictLaunchLocked(launchID string, pids ...int) {
+	if len(h.metaCache) == 0 {
+		return
+	}
+	if len(h.launches) == 0 {
+		clear(h.metaCache)
+		return
+	}
+	pidSet := make(map[int]bool, len(pids))
+	for _, pid := range pids {
+		if pid > 1 {
+			pidSet[pid] = true
+		}
+	}
+	for k, v := range h.metaCache {
+		if pidSet[k.pid] || (launchID != "" && v.env[EnvLaunchID] == launchID) {
+			delete(h.metaCache, k)
+		}
+	}
+}
+
+func evictLaunchWatcherCachePlatform(launchID string, rootPID int) {
+	sharedLaunchWatcher.evictLaunch(launchID, rootPID)
+}
+
+// computePeriodicSweepTimeout computes the epoll/wait timeout in milliseconds
+// from an absolute monotonic deadline so frequent non-timeout wakes never
+// starve periodic child sweeps.
+func computePeriodicSweepTimeout(
+	now time.Time,
+	nextSweepAt time.Time,
+	activeCount int,
+	interval time.Duration,
+) (timeoutMs int, updatedNext time.Time) {
+	if activeCount <= 0 {
+		return -1, time.Time{}
+	}
+	if nextSweepAt.IsZero() {
+		nextSweepAt = now.Add(interval)
+	}
+	rem := nextSweepAt.Sub(now)
+	if rem <= 0 {
+		return 0, nextSweepAt
+	}
+	ms := int((rem + time.Millisecond - 1) / time.Millisecond)
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, nextSweepAt
+}
+
+func collectSortedUniqueGuards(specs []dueLaunchSpec) []*launchGuardState {
+	var guards []*launchGuardState
+	seen := make(map[*launchGuardState]bool, len(specs))
+	for _, spec := range specs {
+		if spec.guard == nil || seen[spec.guard] {
+			continue
+		}
+		seen[spec.guard] = true
+		guards = append(guards, spec.guard)
+	}
+	slices.SortFunc(guards, func(a, b *launchGuardState) int {
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	return guards
 }
 
 func (h *launchWatcherHub) loop() {
@@ -253,6 +338,19 @@ func (h *launchWatcherHub) scanSpecs(specs []dueLaunchSpec, forceFresh bool, now
 	if len(specs) == 0 {
 		return
 	}
+	// Serialize the entire per-launch capture -> enrich -> commit pipeline
+	// under guard.scanMu (acquired in deterministic guard.id order) so a later
+	// scan can never overtake an earlier scan paused inside enrichment.
+	guards := collectSortedUniqueGuards(specs)
+	for _, g := range guards {
+		g.scanMu.Lock()
+	}
+	defer func() {
+		for i := len(guards) - 1; i >= 0; i-- {
+			guards[i].scanMu.Unlock()
+		}
+	}()
+
 	basicScan := h.basicScan
 	if basicScan == nil {
 		basicScan = snapshotBasicProcessesPlatform
@@ -431,12 +529,18 @@ func (h *launchWatcherHub) scanSpecs(specs []dueLaunchSpec, forceFresh bool, now
 		enrich = enrichCandidateProcessPlatform
 	}
 
-	h.mu.Lock()
-	prevCache := maps.Clone(h.metaCache)
-	h.mu.Unlock()
+	var prevCache map[procMetaCacheKey]procMetaCacheVal
+	if !forceFresh {
+		h.mu.Lock()
+		prevCache = maps.Clone(h.metaCache)
+		h.mu.Unlock()
+	}
 
 	enriched := make([]lineageProcessInfo, 0, len(unionCandidates))
-	updatedCache := make(map[procMetaCacheKey]procMetaCacheVal, len(unionCandidates))
+	var updatedCache map[procMetaCacheKey]procMetaCacheVal
+	if !forceFresh {
+		updatedCache = make(map[procMetaCacheKey]procMetaCacheVal, len(unionCandidates))
+	}
 	for pid := range unionCandidates {
 		info, ok := basicByPID[pid]
 		if !ok {
@@ -462,24 +566,36 @@ func (h *launchWatcherHub) scanSpecs(specs []dueLaunchSpec, forceFresh bool, now
 			}
 		}
 		enrich(&info)
-		updatedCache[key] = procMetaCacheVal{
-			execPath:       info.ExecPath,
-			args:           info.Args,
-			env:            maps.Clone(info.Env),
-			envReadFailed:  info.EnvReadFailed,
-			envTagConflict: info.EnvTagConflict,
+		if updatedCache != nil {
+			updatedCache[key] = procMetaCacheVal{
+				execPath:       info.ExecPath,
+				args:           info.Args,
+				env:            maps.Clone(info.Env),
+				envReadFailed:  info.EnvReadFailed,
+				envTagConflict: info.EnvTagConflict,
+			}
 		}
 		enriched = append(enriched, info)
 	}
 
 	h.mu.Lock()
 	if !forceFresh {
-		h.metaCache = updatedCache
+		if len(h.launches) == 0 {
+			clear(h.metaCache)
+		} else {
+			h.metaCache = updatedCache
+		}
+	} else if len(h.launches) == 0 {
+		// Never accumulate metaCache entries on forced snapshots when no
+		// polling watcher is active (e.g. Darwin kqueue / Linux pidfd paths).
+		clear(h.metaCache)
 	} else {
-		// Merge freshly inspected candidates into the shared cache without
-		// discarding still-live entries belonging to other active watchers.
-		for k, v := range updatedCache {
-			h.metaCache[k] = v
+		// Prune stale PIDs from active polling cache.
+		for k := range h.metaCache {
+			p, ok := basicByPID[k.pid]
+			if !ok || p.StartToken != k.startToken || p.PPID != k.ppid || p.PGID != k.pgid || p.Name != k.name {
+				delete(h.metaCache, k)
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -502,7 +618,7 @@ func (h *launchWatcherHub) scanSpecs(specs []dueLaunchSpec, forceFresh bool, now
 				store,
 				isProtected,
 				spec.guard,
-				true,
+				false, // scanMu already held across capture + enrich + commit
 			)
 		} else {
 			snapshotLaunchDescendantsFromSnapshot(

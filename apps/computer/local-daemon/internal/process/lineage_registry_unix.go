@@ -67,6 +67,23 @@ func (s *lineageRegistryStore) fallbackGuard(opID string, pgid int, rootStartTok
 	return g
 }
 
+func (s *lineageRegistryStore) revokeGuardOrphansLocked(guard *launchGuardState) {
+	if guard == nil || len(guard.orphanEntryKeys) == 0 {
+		return
+	}
+	changed := false
+	for key := range guard.orphanEntryKeys {
+		if _, ok := s.entries[key]; ok {
+			delete(s.entries, key)
+			changed = true
+		}
+	}
+	clear(guard.orphanEntryKeys)
+	if changed {
+		s.persistLocked()
+	}
+}
+
 func (s *lineageRegistryStore) invalidateLaunchGuard(guard *launchGuardState) {
 	if s == nil || guard == nil {
 		return
@@ -75,10 +92,7 @@ func (s *lineageRegistryStore) invalidateLaunchGuard(guard *launchGuardState) {
 	defer s.mu.Unlock()
 	guard.tainted = true
 	guard.orphanSweepClosed = true
-	gen := guard.nextGen.Add(1)
-	if gen > guard.lastCommittedGen {
-		guard.lastCommittedGen = gen
-	}
+	s.revokeGuardOrphansLocked(guard)
 }
 
 // retireLaunchGuard joins all in-flight scans for guard and permanently marks
@@ -490,18 +504,24 @@ func (s *lineageRegistryStore) commitLaunchSnapshot(
 		}
 		if shouldInvalidate {
 			// Taint is a monotonic safety latch: even a delayed scan observing
-			// leader reuse or contamination must permanently latch taint.
+			// leader reuse or contamination must permanently latch taint and
+			// revoke any previously admitted disputed orphan-derived records.
 			guard.tainted = true
 			guard.orphanSweepClosed = true
+			s.revokeGuardOrphansLocked(guard)
+			if gen > 0 && gen < guard.lastCommittedGen {
+				return
+			}
 			if gen > guard.lastCommittedGen {
 				guard.lastCommittedGen = gen
 			}
-			// Stale invalidating scan still latches taint, and never inserts
-			// orphan or PGID-dependent entries.
-			if gen < guard.lastCommittedGen {
-				return
+			// Birth-verified, PGID-independent records (for example a
+			// replacement child carrying LINGERX_LAUNCH_ID or a birth-verified
+			// separate-session parent chain) do not depend on the launch PGID
+			// and are preserved across PGID drain/taint.
+			if len(pgidIndependent) > 0 {
+				s.recordBatchLocked(pgidIndependent)
 			}
-			s.recordBatchLocked(pgidIndependent)
 			return
 		}
 		if gen > 0 && gen < guard.lastCommittedGen {
@@ -511,19 +531,46 @@ func (s *lineageRegistryStore) commitLaunchSnapshot(
 		if gen > guard.lastCommittedGen {
 			guard.lastCommittedGen = gen
 		}
+		if len(pgidIndependent) > 0 {
+			s.recordBatchLocked(pgidIndependent)
+			if len(guard.orphanEntryKeys) > 0 {
+				for _, entry := range pgidIndependent {
+					delete(guard.orphanEntryKeys, lineageEntryKey(entry.PID, entry.StartToken))
+				}
+			}
+		}
+		if !guard.tainted {
+			s.recordBatchLocked(pgidDependent)
+		}
+		if claimOrphanSweep && !guard.tainted && !guard.orphanSweepClosed {
+			guard.orphanSweepClosed = true
+			if len(orphanDerived) > 0 {
+				s.ensureLoadedLocked()
+				candidateOrphanKeys := make([]string, 0, len(orphanDerived))
+				for _, entry := range orphanDerived {
+					key := lineageEntryKey(entry.PID, entry.StartToken)
+					if _, existed := s.entries[key]; !existed {
+						candidateOrphanKeys = append(candidateOrphanKeys, key)
+					}
+				}
+				s.recordBatchLocked(orphanDerived)
+				for _, key := range candidateOrphanKeys {
+					if _, inserted := s.entries[key]; inserted {
+						if guard.orphanEntryKeys == nil {
+							guard.orphanEntryKeys = make(map[string]bool)
+						}
+						guard.orphanEntryKeys[key] = true
+					}
+				}
+			}
+		}
+		return
 	}
 	toInsert := make([]lineageRegistryEntry, 0, len(pgidIndependent)+len(pgidDependent)+len(orphanDerived))
 	toInsert = append(toInsert, pgidIndependent...)
-	if guard == nil || !guard.tainted {
-		toInsert = append(toInsert, pgidDependent...)
-	}
+	toInsert = append(toInsert, pgidDependent...)
 	if claimOrphanSweep {
-		if guard == nil {
-			toInsert = append(toInsert, orphanDerived...)
-		} else if !guard.tainted && !guard.orphanSweepClosed {
-			guard.orphanSweepClosed = true
-			toInsert = append(toInsert, orphanDerived...)
-		}
+		toInsert = append(toInsert, orphanDerived...)
 	}
 	s.recordBatchLocked(toInsert)
 }
@@ -1010,7 +1057,7 @@ func snapshotLaunchDescendantsFromSnapshotWithGuard(
 			continue
 		}
 		if tags.LaunchID != "" {
-			if hasRegistryEntryForLaunch(regIndex, p.PID, p.StartToken, tags.LaunchID, targetInstance, targetPID) {
+			if hasRegistryEntryForLaunch(regIndex, p.PID, p.StartToken, tags.LaunchID, tags.OperationID, targetInstance, targetPID) {
 				verifiedTree[p.PID] = p
 			} else if p.envKnown() && p.isManaged() && p.envValue(EnvLaunchID) == tags.LaunchID &&
 				(tags.OperationID == "" || p.envValue(EnvOperationID) == tags.OperationID) {
