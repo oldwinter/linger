@@ -208,12 +208,25 @@ func (s *CommentService) reply(
 			return CommentResult{}, err
 		}
 	}
+	lockedAuthority, err := resolve(ctx, queries, input.ThreadID)
+	if err != nil {
+		return CommentResult{}, err
+	}
+	// Re-read reply authority in an independent READ COMMITTED statement once
+	// the Thread row lock is held so membership or document-access changes
+	// committed while waiting on FOR UPDATE OF thread are observed.
 	authority, err := resolve(ctx, queries, input.ThreadID)
 	if err != nil {
 		return CommentResult{}, err
 	}
-	if preflightDocumentID != "" && authority.DocumentID != preflightDocumentID {
+	if !sameReplyAuthority(lockedAuthority, authority) ||
+		(preflightDocumentID != "" && authority.DocumentID != preflightDocumentID) {
 		return CommentResult{}, pgx.ErrNoRows
+	}
+	if p, ok := agentcredential.PrincipalFromContext(ctx); ok {
+		if input.PrincipalID != "agent:"+p.AgentID || agentcredential.RevalidateInTx(ctx, tx, p) != nil {
+			return CommentResult{}, ErrCommentForbidden
+		}
 	}
 	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
 	if err != nil {
@@ -268,6 +281,16 @@ func (s *CommentService) reply(
 		return CommentResult{}, err
 	}
 	return result, nil
+}
+
+func sameReplyAuthority(locked, confirmed replyAuthority) bool {
+	return confirmed.ThreadID == locked.ThreadID &&
+		confirmed.DocumentID == locked.DocumentID &&
+		confirmed.TenantID == locked.TenantID &&
+		confirmed.RoomID == locked.RoomID &&
+		confirmed.CurrentAnchorID == locked.CurrentAnchorID &&
+		confirmed.ActorID == locked.ActorID &&
+		confirmed.ActorKind == locked.ActorKind
 }
 
 func projectThreads(ctx context.Context, queries *store.Queries, records []threadProjection) ([]Thread, error) {
