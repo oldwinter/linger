@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // ProviderAuthMode describes how an IM channel provider establishes credentials
@@ -34,19 +35,42 @@ type ProviderDescriptor struct {
 var telegramBotTokenRe = regexp.MustCompile(`^\d{3,20}:[A-Za-z0-9_-]{10,256}$`)
 
 const (
-	discordBotTokenMinLen      = 8
-	discordBotTokenMaxLen      = 512
-	feishuAppIDMaxLen          = 256
-	feishuAppSecretMaxLen      = 512
-	slackAppTokenMaxLen        = 512
-	slackBotTokenMaxLen        = 512
-	dingTalkClientIDMaxLen     = 256
-	dingTalkClientSecretMaxLen = 512
-	dingTalkCardTemplateMaxLen = 256
-	selfHostedURLMaxLen        = 2048
-	matrixTokenMaxLen          = 4096
-	mattermostTokenMaxLen      = 4096
+	discordBotTokenMinLen              = 8
+	discordBotTokenMaxLen              = 512
+	feishuAppIDMaxLen                  = 256
+	feishuAppSecretMaxLen              = 512
+	slackAppTokenMaxLen                = 512
+	slackBotTokenMaxLen                = 512
+	dingTalkClientIDMaxLen             = 256
+	dingTalkClientSecretMaxLen         = 512
+	dingTalkCardTemplateMaxLen         = 256
+	selfHostedURLMaxLen                = 2048
+	matrixTokenMaxLen                  = 4096
+	mattermostTokenMaxLen              = 4096
+	imChannelDisplayLabelMaxBytes      = 128
+	imChannelRemoteDisplayNameMaxBytes = 256
 )
+
+// normalizeUTF8DisplayText trims surrounding whitespace, drops invalid UTF-8
+// sequences and NUL bytes, and truncates to at most maxBytes on a UTF-8 rune
+// boundary (not grapheme-cluster boundaries) while preserving valid prefixes.
+func normalizeUTF8DisplayText(raw string, maxBytes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || maxBytes <= 0 {
+		return ""
+	}
+	if hasInvalidIMString(trimmed) {
+		trimmed = strings.TrimSpace(strings.ToValidUTF8(strings.ReplaceAll(trimmed, "\x00", ""), ""))
+	}
+	if len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(trimmed[end]) {
+		end--
+	}
+	return strings.TrimSpace(trimmed[:end])
+}
 
 var registeredProviders = []ProviderDescriptor{
 	{
@@ -261,10 +285,7 @@ func normalizeFeishuConfig(raw map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("%w: region must be feishu or lark", ErrInvalid)
 	}
 	if label, ok := raw["display_label"].(string); ok {
-		if trimmed := strings.TrimSpace(label); trimmed != "" {
-			if len(trimmed) > 128 {
-				trimmed = trimmed[:128]
-			}
+		if trimmed := normalizeUTF8DisplayText(label, imChannelDisplayLabelMaxBytes); trimmed != "" {
 			out["display_label"] = trimmed
 		}
 	}
@@ -318,10 +339,7 @@ func normalizeDisplayLabelConfig(raw map[string]any) (map[string]any, error) {
 		return out, nil
 	}
 	if label, ok := raw["display_label"].(string); ok {
-		if trimmed := strings.TrimSpace(label); trimmed != "" {
-			if len(trimmed) > 128 {
-				trimmed = trimmed[:128]
-			}
+		if trimmed := normalizeUTF8DisplayText(label, imChannelDisplayLabelMaxBytes); trimmed != "" {
 			out["display_label"] = trimmed
 		}
 	}
@@ -358,9 +376,17 @@ func normalizeDingTalkConfig(raw map[string]any) (map[string]any, error) {
 			}
 			maxLen := dingTalkCardTemplateMaxLen
 			if key == "display_label" {
-				maxLen = 128
-			}
-			if len(value) > maxLen {
+				maxLen = imChannelDisplayLabelMaxBytes
+				for _, r := range value {
+					if r < 0x20 || r == 0x7f {
+						return nil, fmt.Errorf("%w: %s contains control characters", ErrInvalid, key)
+					}
+				}
+				value = normalizeUTF8DisplayText(value, maxLen)
+				if value == "" {
+					continue
+				}
+			} else if len(value) > maxLen {
 				value = value[:maxLen]
 			}
 			if !isValidDingTalkCredential(value, maxLen) {
@@ -408,12 +434,10 @@ func normalizeSelfHostedConfig(raw map[string]any, field string) (map[string]any
 	if strings.TrimSpace(value) != "" {
 		out[field] = strings.TrimSpace(value)
 	}
-	if label, ok := raw["display_label"].(string); ok && strings.TrimSpace(label) != "" {
-		trimmed := strings.TrimSpace(label)
-		if len(trimmed) > 128 {
-			trimmed = trimmed[:128]
+	if label, ok := raw["display_label"].(string); ok {
+		if trimmed := normalizeUTF8DisplayText(label, imChannelDisplayLabelMaxBytes); trimmed != "" {
+			out["display_label"] = trimmed
 		}
-		out["display_label"] = trimmed
 	}
 	return out, nil
 }

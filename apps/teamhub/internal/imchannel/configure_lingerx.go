@@ -598,10 +598,7 @@ func (s *Service) ClaimPairingCode(ctx context.Context, bindingID string, input 
 		patchBytes = encoded
 	}
 
-	displayName := strings.TrimSpace(input.RemoteDisplayName)
-	if len(displayName) > 256 {
-		displayName = displayName[:256]
-	}
+	displayName := normalizeUTF8DisplayText(input.RemoteDisplayName, imChannelRemoteDisplayNameMaxBytes)
 
 	_, err = s.store.ClaimIMChannelPairingChallenge(ctx, store.ClaimIMChannelPairingChallengeParams{
 		RemoteUserID:      sender,
