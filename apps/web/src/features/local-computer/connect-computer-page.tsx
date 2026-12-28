@@ -62,6 +62,12 @@ interface EnrollmentAttempt {
   readonly tenantId: string;
 }
 
+interface ActiveEnrollAttempt {
+  readonly accountId: string;
+  readonly attemptId: number;
+  readonly sessionId: string;
+}
+
 interface ReplacementState {
   readonly contextKey: string;
   readonly reason: "removed" | "wrong-account";
@@ -69,6 +75,13 @@ interface ReplacementState {
 
 interface LatestConnectContext {
   readonly contextKey: string | null;
+}
+
+function sessionIdentityKey(session: {
+  readonly accountId: string;
+  readonly sessionId: string;
+}): string {
+  return `${session.accountId}:${session.sessionId}`;
 }
 
 class SupersededEnrollmentAttemptError extends Error {
@@ -124,6 +137,7 @@ export function ConnectComputerPage({
   const [sessionRemoved, setSessionRemoved] = useState(false);
   const [, setSessionCacheEpoch] = useState(0);
   const sessionRemovedRef = useRef(false);
+  const unverifiedSessionKeysRef = useRef(new Set<string>());
   const session = useQuery({
     ...sessionQueryOptions,
     enabled: !sessionRemoved,
@@ -139,13 +153,21 @@ export function ConnectComputerPage({
     tenants.data?.items.find(({ id }) => id === requestedTenantId) ??
     tenants.data?.items[0];
 
-  const verifiedSession =
+  const extractedSession =
     !sessionRemoved && session.status === "success"
       ? extractVerifiedSession(session.data)
       : null;
+  const sessionNeedsReverification =
+    extractedSession !== null &&
+    unverifiedSessionKeysRef.current.has(sessionIdentityKey(extractedSession));
+  const verifiedSession = sessionNeedsReverification ? null : extractedSession;
+  const sessionStalledWithoutData =
+    session.status === "pending" && session.fetchStatus === "idle";
   const sessionUnavailable =
     sessionRemoved ||
+    sessionNeedsReverification ||
     session.isError ||
+    sessionStalledWithoutData ||
     (session.status === "success" && verifiedSession === null);
   const contextKey =
     request && selectedTenant && verifiedSession
@@ -184,12 +206,14 @@ export function ConnectComputerPage({
   const mountedRef = useRef(false);
   const attemptSeqRef = useRef(0);
   const activeActionRef = useRef<ActiveAction | null>(null);
+  const activeEnrollAttemptRef = useRef<ActiveEnrollAttempt | null>(null);
   const latestContextRef = useRef<LatestConnectContext>({
     contextKey: null,
   });
   const sessionRefetchTrackerRef = useRef({
+    activeFetchPending: false,
     completedFetchGen: 0,
-    inconclusiveAttemptId: null as number | null,
+    fetchTargetSessionKey: null as string | null,
     startedFetchGen: 0,
   });
 
@@ -199,6 +223,7 @@ export function ConnectComputerPage({
       mountedRef.current = false;
       attemptSeqRef.current += 1;
       activeActionRef.current = null;
+      activeEnrollAttemptRef.current = null;
     };
   }, []);
 
@@ -214,56 +239,140 @@ export function ConnectComputerPage({
       ) {
         return;
       }
+      const liveQuery = queryClient
+        .getQueryCache()
+        .find({ queryKey: targetKey, exact: true });
       const tracker = sessionRefetchTrackerRef.current;
+
       if (event.type === "removed") {
+        // Ignore delayed GC of an evicted obsolete query instance when a
+        // different live replacement query already occupies this key.
+        if (liveQuery && liveQuery !== event.query) {
+          return;
+        }
         sessionRemovedRef.current = true;
-        tracker.inconclusiveAttemptId = attemptSeqRef.current;
+        if (tracker.activeFetchPending) {
+          tracker.activeFetchPending = false;
+          if (tracker.fetchTargetSessionKey) {
+            unverifiedSessionKeysRef.current.add(tracker.fetchTargetSessionKey);
+          }
+        }
+        if (activeEnrollAttemptRef.current) {
+          attemptSeqRef.current += 1;
+          activeEnrollAttemptRef.current = null;
+        }
         if (mountedRef.current) {
           setSessionRemoved(true);
           setSessionCacheEpoch((epoch) => epoch + 1);
         }
         return;
       }
+
+      if (liveQuery && liveQuery !== event.query) {
+        return;
+      }
+
       if (event.type === "added") {
         const addedState = event.query.state;
-        if (
-          sessionRemovedRef.current &&
-          (addedState.status !== "pending" ||
-            addedState.fetchStatus === "fetching")
-        ) {
-          sessionRemovedRef.current = false;
-          if (mountedRef.current) {
-            setSessionRemoved(false);
+        if (sessionRemovedRef.current) {
+          if (
+            addedState.status === "success" ||
+            addedState.status === "error"
+          ) {
+            sessionRemovedRef.current = false;
+            if (mountedRef.current) {
+              setSessionRemoved(false);
+              setSessionCacheEpoch((epoch) => epoch + 1);
+            }
+          } else if (
+            addedState.fetchStatus === "fetching" &&
+            mountedRef.current
+          ) {
+            // Rebind observer to the replacement fetching query without
+            // clearing sessionRemoved until a definitive settled result arrives.
             setSessionCacheEpoch((epoch) => epoch + 1);
           }
         }
         return;
       }
+
       if (event.type !== "updated") {
         return;
       }
+
       const state = event.query.state;
       const action = event.action;
       if (action.type === "fetch") {
+        const current = extractVerifiedSession(state.data);
         tracker.startedFetchGen += 1;
-        if (sessionRemovedRef.current) {
-          sessionRemovedRef.current = false;
-          if (mountedRef.current) {
-            setSessionRemoved(false);
-            setSessionCacheEpoch((epoch) => epoch + 1);
-          }
+        tracker.activeFetchPending = true;
+        tracker.fetchTargetSessionKey = current
+          ? sessionIdentityKey(current)
+          : activeEnrollAttemptRef.current
+            ? sessionIdentityKey(activeEnrollAttemptRef.current)
+            : null;
+        if (sessionRemovedRef.current && mountedRef.current) {
+          // Keep sessionRemoved true until a definitive settled result arrives
+          // so cancelling a recovery fetch never wedges the UI without retry.
+          setSessionCacheEpoch((epoch) => epoch + 1);
         }
         return;
       }
+
       if (action.type === "success") {
+        const returned = extractVerifiedSession(action.data);
         if (!action.manual) {
-          tracker.completedFetchGen = Math.max(
-            tracker.completedFetchGen + 1,
-            tracker.startedFetchGen,
-          );
-          if (tracker.inconclusiveAttemptId === attemptSeqRef.current) {
-            tracker.inconclusiveAttemptId = null;
+          tracker.activeFetchPending = false;
+          if (returned === null) {
+            // Malformed real fetch response permanently invalidates any active
+            // attempt and keeps the previously cached identity unverified.
+            if (tracker.fetchTargetSessionKey) {
+              unverifiedSessionKeysRef.current.add(
+                tracker.fetchTargetSessionKey,
+              );
+            }
+            if (activeEnrollAttemptRef.current) {
+              unverifiedSessionKeysRef.current.add(
+                sessionIdentityKey(activeEnrollAttemptRef.current),
+              );
+              attemptSeqRef.current += 1;
+              activeEnrollAttemptRef.current = null;
+            }
+          } else {
+            const returnedKey = sessionIdentityKey(returned);
+            unverifiedSessionKeysRef.current.delete(returnedKey);
+            if (
+              activeEnrollAttemptRef.current &&
+              sessionIdentityKey(activeEnrollAttemptRef.current) !== returnedKey
+            ) {
+              // Real fetch returned a different session identity: permanently
+              // invalidate the old attempt so manual cache writes cannot revive it.
+              attemptSeqRef.current += 1;
+              activeEnrollAttemptRef.current = null;
+            }
+            tracker.completedFetchGen = Math.max(
+              tracker.completedFetchGen + 1,
+              tracker.startedFetchGen,
+            );
           }
+          sessionRemovedRef.current = false;
+          if (mountedRef.current) {
+            setSessionRemoved(false);
+            setSessionCacheEpoch((epoch) => epoch + 1);
+          }
+          return;
+        }
+        // Manual setQueryData: never clears unverifiedSessionKeysRef or advances
+        // completedFetchGen, and permanently invalidates an active attempt if it
+        // writes a mismatched/malformed session.
+        if (
+          activeEnrollAttemptRef.current &&
+          (!returned ||
+            sessionIdentityKey(returned) !==
+              sessionIdentityKey(activeEnrollAttemptRef.current))
+        ) {
+          attemptSeqRef.current += 1;
+          activeEnrollAttemptRef.current = null;
         }
         if (sessionRemovedRef.current) {
           sessionRemovedRef.current = false;
@@ -274,17 +383,31 @@ export function ConnectComputerPage({
         }
         return;
       }
+
       if (
         action.type === "error" ||
-        (state.fetchStatus === "idle" &&
-          tracker.startedFetchGen > tracker.completedFetchGen)
+        (state.fetchStatus === "idle" && tracker.activeFetchPending)
       ) {
-        tracker.inconclusiveAttemptId = attemptSeqRef.current;
-      }
-      if (sessionRemovedRef.current && state.status === "error") {
-        sessionRemovedRef.current = false;
+        tracker.activeFetchPending = false;
+        if (tracker.fetchTargetSessionKey) {
+          unverifiedSessionKeysRef.current.add(tracker.fetchTargetSessionKey);
+        }
+        const current = extractVerifiedSession(state.data);
+        if (current) {
+          unverifiedSessionKeysRef.current.add(sessionIdentityKey(current));
+        }
+        if (activeEnrollAttemptRef.current) {
+          unverifiedSessionKeysRef.current.add(
+            sessionIdentityKey(activeEnrollAttemptRef.current),
+          );
+        }
+        if (action.type === "error" && sessionRemovedRef.current) {
+          sessionRemovedRef.current = false;
+          if (mountedRef.current) {
+            setSessionRemoved(false);
+          }
+        }
         if (mountedRef.current) {
-          setSessionRemoved(false);
           setSessionCacheEpoch((epoch) => epoch + 1);
         }
       }
@@ -298,6 +421,7 @@ export function ConnectComputerPage({
     if (contextChanged) {
       // Invalidate any in-flight enrollment tied to prior PKCE params, tenant, or session.
       attemptSeqRef.current += 1;
+      activeEnrollAttemptRef.current = null;
       if (activeActionRef.current?.kind === "enroll") {
         activeActionRef.current = null;
       }
@@ -313,7 +437,14 @@ export function ConnectComputerPage({
     ) {
       return null;
     }
-    return extractVerifiedSession(liveState.data);
+    const extracted = extractVerifiedSession(liveState.data);
+    if (
+      !extracted ||
+      unverifiedSessionKeysRef.current.has(sessionIdentityKey(extracted))
+    ) {
+      return null;
+    }
+    return extracted;
   }
 
   function isAttemptLiveSessionValidSync(attempt: EnrollmentAttempt): boolean {
@@ -321,8 +452,7 @@ export function ConnectComputerPage({
       !mountedRef.current ||
       attemptSeqRef.current !== attempt.attemptId ||
       latestContextRef.current.contextKey !== attempt.contextKey ||
-      sessionRefetchTrackerRef.current.inconclusiveAttemptId ===
-        attempt.attemptId
+      unverifiedSessionKeysRef.current.has(sessionIdentityKey(attempt))
     ) {
       return false;
     }
@@ -364,22 +494,26 @@ export function ConnectComputerPage({
         const afterState = queryClient.getQueryState(
           sessionQueryOptions.queryKey,
         );
-        // Require a real non-manual fetch success (not merely a manual
-        // setQueryData write followed by a cancelled/reverted refetch).
+        // Require a real non-manual fetch success matching a valid session
+        // (not merely a manual setQueryData write followed by cancellation).
         const fetchActuallySucceeded =
           sessionRefetchTrackerRef.current.completedFetchGen >
             completedBefore && afterState?.status === "success";
         verificationInconclusive = !fetchActuallySucceeded;
         if (verificationInconclusive) {
-          sessionRefetchTrackerRef.current.inconclusiveAttemptId =
-            attempt.attemptId;
+          unverifiedSessionKeysRef.current.add(sessionIdentityKey(attempt));
+          if (mountedRef.current) {
+            setSessionCacheEpoch((epoch) => epoch + 1);
+          }
         }
       } catch {
         // Cancelled or failed verification; never trust reverted cached success
-        // unless a subsequent real fetch succeeds.
+        // unless a subsequent matching real fetch succeeds.
         verificationInconclusive = true;
-        sessionRefetchTrackerRef.current.inconclusiveAttemptId =
-          attempt.attemptId;
+        unverifiedSessionKeysRef.current.add(sessionIdentityKey(attempt));
+        if (mountedRef.current) {
+          setSessionCacheEpoch((epoch) => epoch + 1);
+        }
       }
     }
   }
@@ -467,6 +601,9 @@ export function ConnectComputerPage({
       if (activeActionRef.current?.attemptId === attempt.attemptId) {
         activeActionRef.current = null;
       }
+      if (activeEnrollAttemptRef.current?.attemptId === attempt.attemptId) {
+        activeEnrollAttemptRef.current = null;
+      }
     },
   });
   const switchAccount = useLogout({
@@ -505,10 +642,12 @@ export function ConnectComputerPage({
     }
     setEnrollmentErrorContext(null);
     const attemptId = ++attemptSeqRef.current;
-    sessionRefetchTrackerRef.current = {
-      completedFetchGen: 0,
-      inconclusiveAttemptId: null,
-      startedFetchGen: 0,
+    // Preserve inconclusive verification state across attempts; never reset
+    // unverifiedSessionKeysRef or sessionRefetchTrackerRef here.
+    activeEnrollAttemptRef.current = {
+      accountId: liveSession.accountId,
+      attemptId,
+      sessionId: liveSession.sessionId,
     };
     activeActionRef.current = { attemptId, kind: "enroll" };
     try {
@@ -527,6 +666,9 @@ export function ConnectComputerPage({
     } catch (error) {
       if (activeActionRef.current?.attemptId === attemptId) {
         activeActionRef.current = null;
+      }
+      if (activeEnrollAttemptRef.current?.attemptId === attemptId) {
+        activeEnrollAttemptRef.current = null;
       }
       throw error;
     }
@@ -696,7 +838,10 @@ export function ConnectComputerPage({
             >
               <span>
                 {t(
-                  session.isError || sessionRemoved
+                  session.isError ||
+                    sessionRemoved ||
+                    sessionNeedsReverification ||
+                    sessionStalledWithoutData
                     ? authMessages.sessionExpired
                     : authMessages.sessionNotEstablished,
                 )}
@@ -704,8 +849,8 @@ export function ConnectComputerPage({
               <Button
                 disabled={session.isFetching}
                 onClick={() => {
-                  sessionRemovedRef.current = false;
-                  setSessionRemoved(false);
+                  // Do not clear sessionRemoved until a definitive settled
+                  // result arrives so a cancelled recovery fetch retains retry.
                   void session.refetch();
                 }}
                 size="compact"

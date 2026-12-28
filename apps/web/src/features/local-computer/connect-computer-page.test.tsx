@@ -32,6 +32,7 @@ import {
   getLogoutConfirmationSnapshot,
   useLogout,
 } from "@/features/auth/use-logout";
+import * as enrollmentEvents from "./local-computer-enrollment-events";
 
 import { ConnectComputerPage } from "./connect-computer-page";
 
@@ -1093,65 +1094,75 @@ describe("ConnectComputerPage", () => {
         .find({ queryKey: teamHubSessionQueryKey, exact: true });
       expect(sessionQuery?.promise).toBeDefined();
       const sessionPromise = sessionQuery!.promise!;
+      const originalDescriptor = Object.getOwnPropertyDescriptor(
+        sessionQuery,
+        "promise",
+      );
+      const publishSpy = vi.spyOn(
+        enrollmentEvents,
+        "publishLocalComputerEnrollment",
+      );
 
-      // Explicit continuation-registration barrier: intercept the await on
-      // sessionQuery.promise via a custom thenable so we resume strictly AFTER
-      // awaitPendingSessionRefetches registers its continuation on sessionPromise.
+      // Native-promise continuation barrier (P3-1): return the native
+      // sessionPromise directly (no custom thenable microtask shift) and notify
+      // via queueMicrotask once awaitPendingSessionRefetches reads it.
       let resolveContinuationAttached!: () => void;
       const continuationAttached = new Promise<void>((resolve) => {
         resolveContinuationAttached = resolve;
       });
-      const trackedThenable = {
-        then(
-          onFulfilled?: ((value: unknown) => unknown) | null,
-          onRejected?: ((reason: unknown) => unknown) | null,
-        ) {
-          const next = sessionPromise.then(onFulfilled, onRejected);
-          resolveContinuationAttached();
-          return next;
-        },
-      };
+      let notified = false;
       Object.defineProperty(sessionQuery, "promise", {
         configurable: true,
-        value: trackedThenable,
-        writable: true,
+        get() {
+          if (!notified) {
+            notified = true;
+            queueMicrotask(resolveContinuationAttached);
+          }
+          return sessionPromise;
+        },
       });
 
-      resolveEnrollment({
-        authorization_code: "c".repeat(43),
-        computer_id: "computer-1",
-        enrollment_id: "enrollment-microtask",
-        expires_at: "2026-07-30T12:00:00Z",
-      });
-      await continuationAttached;
-      Object.defineProperty(sessionQuery, "promise", {
-        configurable: true,
-        value: sessionPromise,
-        writable: true,
-      });
-      void sessionPromise.then(() => {
-        queryClient.setQueryData(teamHubSessionQueryKey, {
+      try {
+        resolveEnrollment({
+          authorization_code: "c".repeat(43),
+          computer_id: "computer-1",
+          enrollment_id: "enrollment-microtask",
+          expires_at: "2026-07-30T12:00:00Z",
+        });
+        await continuationAttached;
+        if (originalDescriptor) {
+          Object.defineProperty(sessionQuery, "promise", originalDescriptor);
+        }
+        void sessionPromise.then(() => {
+          queryClient.setQueryData(teamHubSessionQueryKey, {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s9",
+            identity: runtime.seed.identity,
+          });
+        });
+        resolveRefetch({
           account_id: runtime.seed.identity.account.id,
           created_at: "2026-10-15T00:00:00Z",
           expires_at: "2026-10-16T00:00:00Z",
-          id: "s9",
+          id: "s1",
           identity: runtime.seed.identity,
         });
-      });
-      resolveRefetch({
-        account_id: runtime.seed.identity.account.id,
-        created_at: "2026-10-15T00:00:00Z",
-        expires_at: "2026-10-16T00:00:00Z",
-        id: "s1",
-        identity: runtime.seed.identity,
-      });
-      await refetchPromise;
-      await flushPending(queryClient);
-      expect(navigateToCallback).not.toHaveBeenCalled();
+        await refetchPromise;
+        await flushPending(queryClient);
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+      } finally {
+        if (originalDescriptor) {
+          Object.defineProperty(sessionQuery, "promise", originalDescriptor);
+        }
+        publishSpy.mockRestore();
+      }
       cleanup();
     }
 
-    // P1-1 Variant B: cancelled session verification reverts cached success -> MUST reject redirect.
+    // P1-1 Variant B: cancelled session verification reverts cached success -> MUST reject publish and redirect.
     {
       const runtime = createTestTeamHubRuntime();
       let holdNextRefetch = false;
@@ -1205,41 +1216,53 @@ describe("ConnectComputerPage", () => {
         .getQueryCache()
         .find({ queryKey: teamHubSessionQueryKey, exact: true });
       const sessionPromise = sessionQuery!.promise!;
+      const originalDescriptor = Object.getOwnPropertyDescriptor(
+        sessionQuery,
+        "promise",
+      );
+      const publishSpy = vi.spyOn(
+        enrollmentEvents,
+        "publishLocalComputerEnrollment",
+      );
       let resolveContinuationAttached!: () => void;
       const continuationAttached = new Promise<void>((resolve) => {
         resolveContinuationAttached = resolve;
       });
-      const trackedThenable = {
-        then(
-          onFulfilled?: ((value: unknown) => unknown) | null,
-          onRejected?: ((reason: unknown) => unknown) | null,
-        ) {
-          const next = sessionPromise.then(onFulfilled, onRejected);
-          resolveContinuationAttached();
-          return next;
-        },
-      };
+      let notified = false;
       Object.defineProperty(sessionQuery, "promise", {
         configurable: true,
-        value: trackedThenable,
-        writable: true,
+        get() {
+          if (!notified) {
+            notified = true;
+            queueMicrotask(resolveContinuationAttached);
+          }
+          return sessionPromise;
+        },
       });
 
-      resolveEnrollment({
-        authorization_code: "c".repeat(43),
-        computer_id: "computer-1",
-        enrollment_id: "enrollment-cancelled-refetch",
-        expires_at: "2026-07-30T12:00:00Z",
-      });
-      await continuationAttached;
-      Object.defineProperty(sessionQuery, "promise", {
-        configurable: true,
-        value: sessionPromise,
-        writable: true,
-      });
-      await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
-      await flushPending(queryClient);
-      expect(navigateToCallback).not.toHaveBeenCalled();
+      try {
+        resolveEnrollment({
+          authorization_code: "c".repeat(43),
+          computer_id: "computer-1",
+          enrollment_id: "enrollment-cancelled-refetch",
+          expires_at: "2026-07-30T12:00:00Z",
+        });
+        await continuationAttached;
+        if (originalDescriptor) {
+          Object.defineProperty(sessionQuery, "promise", originalDescriptor);
+        }
+        await act(async () => {
+          await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
+        });
+        await flushPending(queryClient);
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+      } finally {
+        if (originalDescriptor) {
+          Object.defineProperty(sessionQuery, "promise", originalDescriptor);
+        }
+        publishSpy.mockRestore();
+      }
       cleanup();
     }
 
@@ -1285,11 +1308,11 @@ describe("ConnectComputerPage", () => {
       });
     };
 
-    // P1-1: manual setQueryData (bumping dataUpdateCount) + cancelled refetch MUST stay inconclusive (0 publishes, 0 redirects, 0 stale errors).
+    // P1-1 + P3-2: manual setQueryData + cancelled refetch MUST persist across attempts (0 publishes, 0 redirects, 0 second POST) until a real matching fetch succeeds, using independent per-attempt resolvers.
     {
       const runtime = createTestTeamHubRuntime();
       let holdNextRefetch = false;
-      let resolveRefetch!: (value: unknown) => void;
+      let resolveRefetch: ((value: unknown) => void) | undefined;
       runtime.server.on("GET", "/v0/session", () => {
         if (!holdNextRefetch) {
           return {
@@ -1304,68 +1327,193 @@ describe("ConnectComputerPage", () => {
           resolveRefetch = resolve;
         });
       });
-      let resolveEnrollment!: (value: unknown) => void;
-      serveEnrollment(
+      const enrollmentResolvers: ((value: unknown) => void)[] = [];
+      const createEnrollment = serveEnrollment(
         runtime,
         () =>
           new Promise((resolve) => {
-            resolveEnrollment = resolve;
+            enrollmentResolvers.push(resolve);
           }),
+      );
+      const publishSpy = vi.spyOn(
+        enrollmentEvents,
+        "publishLocalComputerEnrollment",
       );
       const navigateToCallback = vi.fn();
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       });
-      renderStrictPage(
+      try {
+        renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+
+        const connectButton = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        await waitFor(() => expect(connectButton).toBeEnabled());
+        fireEvent.click(connectButton);
+        await waitFor(() => expect(enrollmentResolvers).toHaveLength(1));
+
+        holdNextRefetch = true;
+        void queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+        await waitFor(() => expect(resolveRefetch).toBeDefined());
+
+        // Manual cache write bumps dataUpdateCount before cancellation.
+        act(() => {
+          queryClient.setQueryData(teamHubSessionQueryKey, (prev) => prev);
+        });
+        await act(async () => {
+          await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
+        });
+
+        enrollmentResolvers[0]!({
+          authorization_code: "c".repeat(43),
+          computer_id: "computer-1",
+          enrollment_id: "enrollment-manual-set-then-cancel",
+          expires_at: "2026-07-30T12:00:00Z",
+        });
+        await flushPending(queryClient);
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+
+        // P1-1: inconclusive verification MUST persist across subsequent Connect clicks
+        // (and after another manual setQueryData) with explicit Try again control visible.
+        expect(connectButton).toBeDisabled();
+        expect(screen.getByRole("alert")).toBeVisible();
+        const retryButton = screen.getByRole("button", { name: "Try again" });
+        expect(retryButton).toBeVisible();
+
+        act(() => {
+          queryClient.setQueryData(teamHubSessionQueryKey, (prev) => prev);
+        });
+        fireEvent.click(connectButton);
+        await flushPending(queryClient);
+        expect(createEnrollment).toHaveBeenCalledTimes(1);
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+
+        // Clicking Try again triggers a real matching fetch -> re-enables Connect -> 2nd independent enrollment succeeds.
+        holdNextRefetch = false;
+        fireEvent.click(retryButton);
+        await waitFor(() => expect(connectButton).toBeEnabled());
+        fireEvent.click(connectButton);
+        await waitFor(() => expect(enrollmentResolvers).toHaveLength(2));
+        enrollmentResolvers[1]!({
+          authorization_code: "d".repeat(43),
+          computer_id: "computer-1",
+          enrollment_id: "enrollment-after-real-refetch",
+          expires_at: "2026-07-30T12:00:00Z",
+        });
+        await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+        expect(publishSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        publishSpy.mockRestore();
+      }
+      cleanup();
+    }
+
+    // P1-2: mismatched (s9) or malformed ({}) real fetch permanently invalidates the old s1 attempt even if same-batch setQueryData restores s1.
+    for (const replacementPayload of [
+      "mismatched-s9",
+      "malformed-empty",
+    ] as const) {
+      const runtime = createTestTeamHubRuntime();
+      let fetchMode: "s1" | "hold" | "s9" | "empty" = "s1";
+      let resolveRefetch: ((value: unknown) => void) | undefined;
+      runtime.server.on("GET", "/v0/session", () => {
+        if (fetchMode === "s1") {
+          return {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s1",
+            identity: runtime.seed.identity,
+          };
+        }
+        if (fetchMode === "s9") {
+          return {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s9",
+            identity: runtime.seed.identity,
+          };
+        }
+        if (fetchMode === "empty") {
+          return {};
+        }
+        return new Promise((resolve) => {
+          resolveRefetch = resolve;
+        });
+      });
+      const enrollmentResolvers: ((value: unknown) => void)[] = [];
+      serveEnrollment(
         runtime,
-        navigateToCallback,
-        validConnectPath(),
-        false,
-        queryClient,
+        () =>
+          new Promise((resolve) => {
+            enrollmentResolvers.push(resolve);
+          }),
       );
+      const publishSpy = vi.spyOn(
+        enrollmentEvents,
+        "publishLocalComputerEnrollment",
+      );
+      const navigateToCallback = vi.fn();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      try {
+        renderStrictPage(
+          runtime,
+          navigateToCallback,
+          validConnectPath(),
+          false,
+          queryClient,
+        );
+        const connectButton = await screen.findByRole("button", {
+          name: "Connect computer",
+        });
+        await waitFor(() => expect(connectButton).toBeEnabled());
+        fireEvent.click(connectButton);
+        await waitFor(() => expect(enrollmentResolvers).toHaveLength(1));
 
-      const connectButton = await screen.findByRole("button", {
-        name: "Connect computer",
-      });
-      await waitFor(() => expect(connectButton).toBeEnabled());
-      fireEvent.click(connectButton);
-      await waitFor(() => expect(resolveEnrollment).toBeDefined());
+        fetchMode = "hold";
+        void queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
+        await waitFor(() => expect(resolveRefetch).toBeDefined());
+        const savedS1 = queryClient.getQueryData(teamHubSessionQueryKey);
+        act(() => {
+          queryClient.setQueryData(teamHubSessionQueryKey, savedS1);
+        });
+        await act(async () => {
+          await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
+        });
 
-      holdNextRefetch = true;
-      void queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
-      await waitFor(() => expect(resolveRefetch).toBeDefined());
+        // Replacement real fetch returns s9 or {}, then same-batch setQueryData restores s1 before commit.
+        fetchMode = replacementPayload === "mismatched-s9" ? "s9" : "empty";
+        await act(async () => {
+          await queryClient.refetchQueries({
+            queryKey: teamHubSessionQueryKey,
+          });
+          queryClient.setQueryData(teamHubSessionQueryKey, savedS1);
+        });
 
-      // Manual cache write bumps dataUpdateCount (like session-activity touch) before cancellation.
-      act(() => {
-        queryClient.setQueryData(teamHubSessionQueryKey, (prev) => prev);
-      });
-      await act(async () => {
-        await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
-      });
-
-      resolveEnrollment({
-        authorization_code: "c".repeat(43),
-        computer_id: "computer-1",
-        enrollment_id: "enrollment-manual-set-then-cancel",
-        expires_at: "2026-07-30T12:00:00Z",
-      });
-      await flushPending(queryClient);
-      expect(navigateToCallback).not.toHaveBeenCalled();
-
-      // A real qualifying replacement fetch succeeds -> next attempt succeeds cleanly.
-      holdNextRefetch = false;
-      await act(async () => {
-        await queryClient.refetchQueries({ queryKey: teamHubSessionQueryKey });
-      });
-      fireEvent.click(connectButton);
-      await waitFor(() => expect(resolveEnrollment).toBeDefined());
-      resolveEnrollment({
-        authorization_code: "d".repeat(43),
-        computer_id: "computer-1",
-        enrollment_id: "enrollment-after-real-refetch",
-        expires_at: "2026-07-30T12:00:00Z",
-      });
-      await waitFor(() => expect(navigateToCallback).toHaveBeenCalledOnce());
+        enrollmentResolvers[0]!({
+          authorization_code: "c".repeat(43),
+          computer_id: "computer-1",
+          enrollment_id: `enrollment-${replacementPayload}`,
+          expires_at: "2026-07-30T12:00:00Z",
+        });
+        await flushPending(queryClient);
+        expect(publishSpy).not.toHaveBeenCalled();
+        expect(navigateToCallback).not.toHaveBeenCalled();
+      } finally {
+        publishSpy.mockRestore();
+      }
       cleanup();
     }
 
@@ -1491,9 +1639,88 @@ describe("ConnectComputerPage", () => {
       expect(reboundQuery?.getObserversCount()).toBe(0);
     }
 
-    // P2-2 recovery via Try again button after idle removal.
+    // P2-1 (R4): delayed 300s GC of evicted s1 query MUST NOT disrupt healthy replacement s9.
     {
       const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { gcTime: 300_000, retry: false } },
+      });
+      const mounted = renderStrictPage(
+        runtime,
+        vi.fn(),
+        validConnectPath(),
+        false,
+        queryClient,
+      );
+      const connectButton = await screen.findByRole("button", {
+        name: "Connect computer",
+      });
+      await waitFor(() => expect(connectButton).toBeEnabled());
+
+      vi.useFakeTimers();
+      try {
+        act(() => {
+          queryClient.removeQueries({ queryKey: teamHubSessionQueryKey });
+          queryClient.setQueryData(teamHubSessionQueryKey, {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s9",
+            identity: {
+              ...runtime.seed.identity,
+              account: {
+                ...runtime.seed.identity.account,
+                email: "healthy-s9@example.com",
+              },
+            },
+          });
+        });
+        expect(screen.getByText(/Signed in as/)).toHaveTextContent(
+          "healthy-s9@example.com",
+        );
+        expect(connectButton).toBeEnabled();
+
+        // Advance timers past TanStack Query's 300s default GC window.
+        act(() => {
+          vi.advanceTimersByTime(300_000);
+        });
+        expect(screen.getByText(/Signed in as/)).toHaveTextContent(
+          "healthy-s9@example.com",
+        );
+        expect(connectButton).toBeEnabled();
+        expect(screen.queryByRole("alert")).toBeNull();
+        const liveS9 = queryClient
+          .getQueryCache()
+          .find({ queryKey: teamHubSessionQueryKey, exact: true });
+        expect(liveS9?.getObserversCount()).toBe(1);
+
+        mounted.unmount();
+        expect(liveS9?.getObserversCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      cleanup();
+    }
+
+    // P2-2 (R4): cancelling a recovery fetch after idle removal MUST keep alert + enabled Try again visible and allow recovery.
+    {
+      const runtime = createTestTeamHubRuntime();
+      let holdRecovery = false;
+      let resolveRecovery: ((value: unknown) => void) | undefined;
+      runtime.server.on("GET", "/v0/session", () => {
+        if (!holdRecovery) {
+          return {
+            account_id: runtime.seed.identity.account.id,
+            created_at: "2026-10-15T00:00:00Z",
+            expires_at: "2026-10-16T00:00:00Z",
+            id: "s-recovered",
+            identity: runtime.seed.identity,
+          };
+        }
+        return new Promise((resolve) => {
+          resolveRecovery = resolve;
+        });
+      });
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } },
       });
@@ -1517,7 +1744,24 @@ describe("ConnectComputerPage", () => {
       });
       expect(connectButton).toBeDisabled();
 
+      holdRecovery = true;
       fireEvent.click(retryButton);
+      await waitFor(() => expect(resolveRecovery).toBeDefined());
+      await act(async () => {
+        await queryClient.cancelQueries({ queryKey: teamHubSessionQueryKey });
+      });
+
+      // After cancelling recovery fetch (status=pending, fetchStatus=idle), alert + enabled Try again MUST remain actionable.
+      expect(screen.getByRole("alert")).toBeVisible();
+      const retryAfterCancel = screen.getByRole("button", {
+        name: "Try again",
+      });
+      expect(retryAfterCancel).toBeEnabled();
+      expect(connectButton).toBeDisabled();
+
+      // Next Try again click succeeds and restores the session.
+      holdRecovery = false;
+      fireEvent.click(retryAfterCancel);
       await waitFor(() => expect(connectButton).toBeEnabled());
       expect(await screen.findByText(/Signed in as/)).toHaveTextContent(
         "jenny",

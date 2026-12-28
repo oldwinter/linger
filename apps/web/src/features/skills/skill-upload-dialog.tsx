@@ -65,24 +65,89 @@ interface PublishedManifestState {
   readonly boundAgentIds: ReadonlySet<string>;
   readonly contentFingerprint: string;
   readonly displayName: string;
-  readonly file: File | null;
   readonly manifest: TeamHubSkillManifest;
 }
 
 interface UploadSubmitRequest {
   readonly attemptId: number;
-  readonly contentFingerprint: string;
+  readonly canonicalWriteMarkdown: string | null;
   readonly draftGen: number;
-  readonly existingPublication: PublishedManifestState | null;
   readonly file: File | null;
   readonly idempotencyKey: string;
+  readonly submitMode: SkillUploadDialogMode;
   readonly targetAgentIds: readonly string[];
+  readonly writeFingerprint: string | null;
 }
 
 interface SubmitKeyState {
   readonly contentFingerprint: string;
   readonly file: File | null;
   readonly key: string;
+}
+
+async function computeUploadFileFingerprint(
+  tenantId: string,
+  fixedAgentId: string | undefined,
+  file: File,
+): Promise<string> {
+  const [{ sha256 }, { bytesToHex }] = await Promise.all([
+    import("@noble/hashes/sha2.js"),
+    import("@noble/hashes/utils.js"),
+  ]);
+  const buffer =
+    typeof file.arrayBuffer === "function"
+      ? await file.arrayBuffer()
+      : await new Response(file).arrayBuffer();
+  const rawBytes = new Uint8Array(buffer);
+  const looksLikeZip =
+    file.name.toLowerCase().endsWith(".zip") ||
+    (rawBytes.byteLength >= 4 &&
+      rawBytes[0] === 0x50 &&
+      rawBytes[1] === 0x4b &&
+      (rawBytes[2] === 0x03 || rawBytes[2] === 0x05 || rawBytes[2] === 0x07));
+  if (looksLikeZip) {
+    try {
+      const { default: JSZip } = await import("jszip");
+      const zip = await JSZip.loadAsync(rawBytes);
+      const entries: {
+        readonly entry: { async(type: "uint8array"): Promise<Uint8Array> };
+        readonly normalizedPath: string;
+      }[] = [];
+      zip.forEach((relativePath, entry) => {
+        if (entry.dir) return;
+        const normalizedPath = relativePath
+          .replace(/\\/g, "/")
+          .replace(/^\.?\//, "");
+        entries.push({ entry, normalizedPath });
+      });
+      entries.sort((a, b) => a.normalizedPath.localeCompare(b.normalizedPath));
+      const hashedEntries = await Promise.all(
+        entries.map(async ({ entry, normalizedPath }) => {
+          const content = await entry.async("uint8array");
+          return [
+            normalizedPath,
+            content.byteLength,
+            bytesToHex(sha256(content)),
+          ];
+        }),
+      );
+      return JSON.stringify([
+        tenantId,
+        fixedAgentId ?? "",
+        "upload-zip",
+        hashedEntries,
+      ]);
+    } catch {
+      // Fall back to raw byte hash for malformed or non-ZIP files.
+    }
+  }
+  return JSON.stringify([
+    tenantId,
+    fixedAgentId ?? "",
+    "upload-raw",
+    rawBytes.byteLength,
+    bytesToHex(sha256(rawBytes)),
+  ]);
 }
 
 export function SkillUploadDialog(props: SkillUploadDialogProps) {
@@ -177,15 +242,88 @@ function ScopedSkillUploadDialog({
 
   const submitMutation = useMutation({
     mutationFn: async ({
-      existingPublication,
+      canonicalWriteMarkdown,
+      file,
       idempotencyKey,
+      submitMode,
       targetAgentIds,
+      writeFingerprint,
     }: UploadSubmitRequest) => {
+      if (fixedAgentId && !availableAgentIds.has(fixedAgentId)) {
+        throw new Error(t(m.bindingActionFailed));
+      }
+
+      let fileToUpload: File;
+      let displayName: string;
+      let resolvedContentFingerprint: string;
+      if (submitMode === "write") {
+        const slug = normalizeSkillSlug(name);
+        if (!isValidSkillName(slug)) {
+          throw new Error(t(m.skillNameInvalid));
+        }
+        if (!description.trim()) {
+          throw new Error(t(m.skillDescriptionRequired));
+        }
+        const markdown =
+          canonicalWriteMarkdown ??
+          buildSkillMarkdown({
+            body,
+            description,
+            name: slug,
+          });
+        fileToUpload = new File([markdown], "SKILL.md", {
+          type: "text/markdown",
+        });
+        displayName = slug;
+        resolvedContentFingerprint =
+          writeFingerprint ??
+          JSON.stringify([tenantId, fixedAgentId ?? "", "write", markdown]);
+      } else {
+        if (!file) {
+          throw new Error(t(m.choosePackageFile));
+        }
+        fileToUpload = file;
+        displayName =
+          file.name.replace(/\.(?:zip|md)$/i, "").trim() || file.name;
+        resolvedContentFingerprint = await computeUploadFileFingerprint(
+          tenantId,
+          fixedAgentId,
+          file,
+        );
+      }
+
+      const savedPublication = !fixedAgentId
+        ? publishedManifestRef.current
+        : null;
+      const existingPublication =
+        savedPublication !== null &&
+        savedPublication.contentFingerprint === resolvedContentFingerprint
+          ? savedPublication
+          : null;
+      if (!existingPublication) {
+        publishedManifestRef.current = null;
+      }
+
       if (existingPublication) {
+        const remainingAgentIds = targetAgentIds.filter(
+          (id) => !existingPublication.boundAgentIds.has(id),
+        );
+        if (remainingAgentIds.length === 0) {
+          return {
+            binding: undefined as TeamHubAgentSkillBinding | undefined,
+            contentFingerprint: resolvedContentFingerprint,
+            displayName: existingPublication.displayName,
+            existingPublication,
+            failedExtras: [] as string[],
+            manifest: existingPublication.manifest,
+            newlyPublishedManifest: false,
+            succeededAgentIds: [] as string[],
+          };
+        }
         let firstBinding: TeamHubAgentSkillBinding | undefined;
         const succeededAgentIds: string[] = [];
         const failedExtras: string[] = [];
-        for (const extraAgentId of targetAgentIds) {
+        for (const extraAgentId of remainingAgentIds) {
           try {
             const current = await queryClient.fetchQuery(
               agentSkillBindingsQueryOptions(client, tenantId, extraAgentId),
@@ -216,45 +354,14 @@ function ScopedSkillUploadDialog({
         await invalidateSkillQueries(queryClient, tenantId);
         return {
           binding: firstBinding,
+          contentFingerprint: resolvedContentFingerprint,
           displayName: existingPublication.displayName,
+          existingPublication,
           failedExtras,
           manifest: existingPublication.manifest,
           newlyPublishedManifest: false,
           succeededAgentIds,
         };
-      }
-
-      if (fixedAgentId && !availableAgentIds.has(fixedAgentId)) {
-        throw new Error(t(m.bindingActionFailed));
-      }
-
-      let fileToUpload: File;
-      let displayName: string;
-      if (mode === "write") {
-        const slug = normalizeSkillSlug(name);
-        if (!isValidSkillName(slug)) {
-          throw new Error(t(m.skillNameInvalid));
-        }
-        if (!description.trim()) {
-          throw new Error(t(m.skillDescriptionRequired));
-        }
-        const markdown = buildSkillMarkdown({
-          body,
-          description,
-          name: slug,
-        });
-        fileToUpload = new File([markdown], "SKILL.md", {
-          type: "text/markdown",
-        });
-        displayName = slug;
-      } else {
-        if (!selectedFile) {
-          throw new Error(t(m.choosePackageFile));
-        }
-        fileToUpload = selectedFile;
-        displayName =
-          selectedFile.name.replace(/\.(?:zip|md)$/i, "").trim() ||
-          selectedFile.name;
       }
 
       if (fixedAgentId) {
@@ -268,7 +375,9 @@ function ScopedSkillUploadDialog({
         await invalidateSkillQueries(queryClient, tenantId, fixedAgentId);
         return {
           binding,
+          contentFingerprint: resolvedContentFingerprint,
           displayName,
+          existingPublication: null,
           failedExtras: [] as string[],
           manifest: undefined as TeamHubSkillManifest | undefined,
           newlyPublishedManifest: false,
@@ -317,7 +426,9 @@ function ScopedSkillUploadDialog({
       await invalidateSkillQueries(queryClient, tenantId);
       return {
         binding: firstBinding,
+        contentFingerprint: resolvedContentFingerprint,
         displayName: manifest.package_name || displayName,
+        existingPublication: null,
         failedExtras,
         manifest,
         newlyPublishedManifest: true,
@@ -327,7 +438,9 @@ function ScopedSkillUploadDialog({
     onSuccess: (
       {
         binding,
+        contentFingerprint,
         displayName,
+        existingPublication,
         failedExtras,
         manifest,
         newlyPublishedManifest,
@@ -353,14 +466,13 @@ function ScopedSkillUploadDialog({
       }
       if (failedExtras.length > 0 && manifest) {
         const mergedBound = new Set<string>(
-          variables.existingPublication?.boundAgentIds ?? [],
+          existingPublication?.boundAgentIds ?? [],
         );
         for (const id of succeededAgentIds) mergedBound.add(id);
         publishedManifestRef.current = {
           boundAgentIds: mergedBound,
-          contentFingerprint: variables.contentFingerprint,
+          contentFingerprint,
           displayName,
-          file: variables.file,
           manifest,
         };
         setPartialWarning(
@@ -413,23 +525,26 @@ function ScopedSkillUploadDialog({
             name: normalizedWriteSlug,
           })
         : null;
-    const contentFingerprint =
+    const writeFingerprint =
+      mode === "write" && canonicalWriteMarkdown !== null
+        ? JSON.stringify([
+            tenantId,
+            fixedAgentId ?? "",
+            "write",
+            canonicalWriteMarkdown,
+          ])
+        : null;
+    const keyFingerprint =
       mode === "write"
-        ? canonicalWriteMarkdown !== null
-          ? JSON.stringify([
-              tenantId,
-              fixedAgentId ?? "",
-              "write",
-              canonicalWriteMarkdown,
-            ])
-          : JSON.stringify([
-              tenantId,
-              fixedAgentId ?? "",
-              "write-invalid",
-              normalizedWriteSlug,
-              description,
-              body,
-            ])
+        ? (writeFingerprint ??
+          JSON.stringify([
+            tenantId,
+            fixedAgentId ?? "",
+            "write-invalid",
+            normalizedWriteSlug,
+            description,
+            body,
+          ]))
         : JSON.stringify([
             tenantId,
             fixedAgentId ?? "",
@@ -438,38 +553,15 @@ function ScopedSkillUploadDialog({
             selectedFile?.size ?? -1,
             selectedFile?.lastModified ?? -1,
           ]);
-    const hasSubmittableContent =
-      mode === "write" ? canonicalWriteMarkdown !== null : currentFile !== null;
-    const existingPublication =
-      !fixedAgentId &&
-      hasSubmittableContent &&
-      publishedManifestRef.current !== null &&
-      publishedManifestRef.current.contentFingerprint === contentFingerprint &&
-      (mode !== "upload" || publishedManifestRef.current.file === currentFile)
-        ? publishedManifestRef.current
-        : null;
-    if (!existingPublication && hasSubmittableContent) {
-      publishedManifestRef.current = null;
-    }
-    const targetAgentIds = existingPublication
-      ? activeSelectedAgentIds.filter(
-          (id) => !existingPublication.boundAgentIds.has(id),
-        )
-      : activeSelectedAgentIds;
-    if (existingPublication && targetAgentIds.length === 0) {
-      publishedManifestRef.current = null;
-      handleClose();
-      return;
-    }
-    const sameContent =
+    const sameKeyTarget =
       submitKeyRef.current !== null &&
-      submitKeyRef.current.contentFingerprint === contentFingerprint &&
+      submitKeyRef.current.contentFingerprint === keyFingerprint &&
       (mode !== "upload" || submitKeyRef.current.file === currentFile);
-    const idempotencyKey = sameContent
+    const idempotencyKey = sameKeyTarget
       ? submitKeyRef.current!.key
       : createTeamHubIdempotencyKey();
     submitKeyRef.current = {
-      contentFingerprint,
+      contentFingerprint: keyFingerprint,
       file: currentFile,
       key: idempotencyKey,
     };
@@ -479,12 +571,13 @@ function ScopedSkillUploadDialog({
     try {
       submitMutation.mutate({
         attemptId,
-        contentFingerprint,
+        canonicalWriteMarkdown,
         draftGen,
-        existingPublication,
         file: currentFile,
         idempotencyKey,
-        targetAgentIds,
+        submitMode: mode,
+        targetAgentIds: activeSelectedAgentIds,
+        writeFingerprint,
       });
     } catch (error) {
       if (activeAttemptRef.current === attemptId) {

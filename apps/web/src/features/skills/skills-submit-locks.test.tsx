@@ -1275,6 +1275,173 @@ describe("Skills synchronous useRef submit locks & Idempotency-Key reuse (<Stric
         cleanup();
       }
 
+      // Part 1d (R4 P2-3): Re-selecting a byte-identical ZIP as a brand-new File instance after partial
+      // binding failure reuses the published manifest (0 duplicate POST, 0 duplicate bound PUTs), while a
+      // modified ZIP republishes cleanly and failed initial publish rotates Idempotency-Key.
+      {
+        const makeZipFile = async (
+          assetBody: string,
+          lastModified: number,
+        ): Promise<File> => {
+          const zip = new JSZip();
+          zip.file("SKILL.md", VALID_SKILL_MD);
+          zip.file("assets/a.txt", assetBody);
+          const bytes = await zip.generateAsync({ type: "arraybuffer" });
+          return new File([bytes], "qa-skill.zip", {
+            lastModified,
+            type: "application/zip",
+          });
+        };
+
+        const runtime = createTestTeamHubRuntime();
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        const onManifestPublished = vi.fn();
+        const onClose = vi.fn();
+        const putAttempts: string[] = [];
+        const postKeys: string[] = [];
+        let failFirstPost = true;
+        let failAgentB = true;
+        let versionSeq = 0;
+
+        runtime.server
+          .on("POST", CATALOG_ROUTE, ({ request }) => {
+            postKeys.push(request.headers.get("Idempotency-Key") ?? "");
+            if (failFirstPost) {
+              return teamHubErrorResponse(503, "UNAVAILABLE", "Try again");
+            }
+            versionSeq += 1;
+            return {
+              ...BASE_MANIFEST,
+              manifest_version: `2.0.${versionSeq}`,
+              package_name: "qa-skill",
+              skill_id: `skill-zip-${versionSeq}`,
+            };
+          })
+          .on("GET", BINDINGS_ROUTE, () => ({
+            binding_version: 3,
+            items: [],
+          }))
+          .on("PUT", BINDING_PUT_ROUTE, ({ params }) => {
+            putAttempts.push(params.agentId ?? "");
+            if (params.agentId === "agent-b" && failAgentB) {
+              return teamHubErrorResponse(503, "UNAVAILABLE", "Agent B busy");
+            }
+            return {
+              id: `binding-${params.agentId}`,
+              skill: {
+                ...BASE_MANIFEST,
+                manifest_version: `2.0.${versionSeq}`,
+                skill_id: `skill-zip-${versionSeq}`,
+              },
+            };
+          });
+
+        render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <SkillUploadDialog
+                  agents={[
+                    makeAgent("agent-a", "Alpha"),
+                    makeAgent("agent-b", "Beta"),
+                  ]}
+                  initialMode="upload"
+                  onClose={onClose}
+                  onManifestPublished={onManifestPublished}
+                  tenantId="tenant-qa"
+                />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        const fileInput = document.body.querySelector(
+          'input[type="file"]',
+        ) as HTMLInputElement;
+        fireEvent.click(screen.getByLabelText("Alpha"));
+        fireEvent.click(screen.getByLabelText("Beta"));
+
+        // 1. Initial publish fails (503) -> re-selecting a new File rotates Idempotency-Key.
+        const zip1 = await makeZipFile("asset-v1", 1_700_000_000_001);
+        fireEvent.change(fileInput, { target: { files: [zip1] } });
+        fireEvent.click(screen.getByRole("button", { name: "Upload & Bind" }));
+        await waitFor(() => expect(postKeys).toHaveLength(1));
+        expect(await screen.findByRole("alert")).toBeVisible();
+
+        failFirstPost = false;
+        const zip1CopyBeforePub = await makeZipFile(
+          "asset-v1",
+          1_700_000_000_002,
+        );
+        fireEvent.change(fileInput, { target: { files: [zip1CopyBeforePub] } });
+        fireEvent.click(screen.getByRole("button", { name: "Upload & Bind" }));
+        expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+        expect(postKeys).toHaveLength(2);
+        expect(postKeys[1]).not.toBe(postKeys[0]);
+        expect(putAttempts).toEqual(["agent-a", "agent-b"]);
+
+        // 2. Re-select a byte-identical ZIP as a brand-new File instance -> 0 duplicate Manifest POST, 0 duplicate Alpha PUT!
+        const zip1ByteIdentical = await makeZipFile(
+          "asset-v1",
+          1_700_000_000_999,
+        );
+        fireEvent.change(fileInput, { target: { files: [zip1ByteIdentical] } });
+        failAgentB = false;
+        fireEvent.click(screen.getByRole("button", { name: "Upload & Bind" }));
+        await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+        expect(postKeys).toHaveLength(2);
+        expect(putAttempts).toEqual(["agent-a", "agent-b", "agent-b"]);
+        expect(onManifestPublished).toHaveBeenCalledTimes(1);
+        cleanup();
+
+        // 3. Re-select a MODIFIED ZIP after partial failure -> publishes a fresh manifest & binds both agents.
+        const onCloseModified = vi.fn();
+        failAgentB = true;
+        render(
+          <StrictMode>
+            <QueryClientProvider client={queryClient}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <SkillUploadDialog
+                  agents={[
+                    makeAgent("agent-a", "Alpha"),
+                    makeAgent("agent-b", "Beta"),
+                  ]}
+                  initialMode="upload"
+                  onClose={onCloseModified}
+                  onManifestPublished={onManifestPublished}
+                  tenantId="tenant-qa"
+                />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+        const fileInputMod = document.body.querySelector(
+          'input[type="file"]',
+        ) as HTMLInputElement;
+        fireEvent.click(screen.getByLabelText("Alpha"));
+        fireEvent.click(screen.getByLabelText("Beta"));
+        fireEvent.change(fileInputMod, {
+          target: { files: [await makeZipFile("asset-v1", 1_700_000_001_000)] },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Upload & Bind" }));
+        expect(await screen.findByRole("status")).toHaveTextContent("Beta");
+        expect(postKeys).toHaveLength(3);
+
+        failAgentB = false;
+        fireEvent.change(fileInputMod, {
+          target: {
+            files: [await makeZipFile("asset-v2-changed", 1_700_000_002_000)],
+          },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Upload & Bind" }));
+        await waitFor(() => expect(onCloseModified).toHaveBeenCalledTimes(1));
+        expect(postKeys).toHaveLength(4);
+        expect(postKeys[3]).not.toBe(postKeys[2]);
+        cleanup();
+      }
+
       // Part 2: True synchronous MutationCache.prototype.build throw unlocks SkillUploadDialog for retry.
       {
         const runtime = createTestTeamHubRuntime();
