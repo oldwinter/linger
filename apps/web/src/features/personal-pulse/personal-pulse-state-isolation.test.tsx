@@ -10,6 +10,10 @@ import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
 
 import { clearToasts } from "@/components/ui/toast-store";
+import {
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -24,6 +28,7 @@ import type {
   PersonalIdeaListResponse,
   PersonalMomentsEdition,
 } from "./queries";
+import { personalPulseV2Messages as v2m } from "./v2-lingerx/personal-pulse-v2.messages";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -36,9 +41,28 @@ function deferred<T>() {
 }
 
 function createClient() {
-  return new QueryClient({
+  const client = new QueryClient({
     defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
   });
+  const identity = {
+    account: {
+      created_at: "2026-12-01T00:00:00Z",
+      display_name: "Isolation User",
+      email: "iso@example.test",
+      id: "acc_iso_default",
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+    actors: [],
+  };
+  client.setQueryData(teamHubSessionQueryKey, {
+    account_id: "acc_iso_default",
+    created_at: "2026-12-27T00:00:00Z",
+    expires_at: "2027-01-27T00:00:00Z",
+    id: "sess_iso_default",
+    identity,
+  });
+  client.setQueryData(teamHubIdentityQueryKey, identity);
+  return client;
 }
 
 function makeEdition(tenantId: string): PersonalMomentsEdition {
@@ -94,6 +118,7 @@ function makeIdeas(tenantId: string): PersonalIdeaListResponse {
         owner_actor_id: "act_human",
         status: "fresh",
         suggested_first_step: `First step ${tenantId}`,
+        suggestion_category: "manual",
         summary: `Summary for ${tenantId}`,
         tags: [],
         tenant_id: tenantId,
@@ -184,7 +209,7 @@ describe("Personal Pulse pages cross-tenant state isolation", () => {
     );
 
     expect(await screen.findByText("Moment tenant-a")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: translate(m.refresh) }));
+    fireEvent.click(screen.getByTestId("moments-refresh-btn"));
 
     await act(async () => {
       await router.navigate("/t/tenant-b/moments");
@@ -230,16 +255,14 @@ describe("Personal Pulse pages cross-tenant state isolation", () => {
 
     expect(await screen.findByText("Idea tenant-a")).toBeVisible();
     const captureInput = screen.getByPlaceholderText(
-      translate(m.capturePlaceholder),
+      translate(v2m.ideasCapturePlaceholder),
     );
     fireEvent.change(captureInput, {
       target: { value: "Tenant A spark draft" },
     });
     expect(captureInput).toHaveValue("Tenant A spark draft");
 
-    fireEvent.click(
-      screen.getByRole("button", { name: translate(m.distillButton) }),
-    );
+    fireEvent.click(screen.getByTestId("ideas-distill-btn"));
 
     await act(async () => {
       await router.navigate("/t/tenant-b/ideas");
@@ -247,7 +270,7 @@ describe("Personal Pulse pages cross-tenant state isolation", () => {
 
     expect(await screen.findByText("Idea tenant-b")).toBeVisible();
     expect(
-      screen.getByPlaceholderText(translate(m.capturePlaceholder)),
+      screen.getByPlaceholderText(translate(v2m.ideasCapturePlaceholder)),
     ).toHaveValue("");
 
     await act(async () => {
@@ -261,7 +284,7 @@ describe("Personal Pulse pages cross-tenant state isolation", () => {
     );
   });
 
-  it("GoalsPage clears modal/inspector drafts and discards late mutation failures on tenant switch", async () => {
+  it("GoalsPage clears inspector drafts and discards late mutation failures on tenant switch", async () => {
     clearToasts();
     const runtime = createTestTeamHubRuntime();
     runtime.server.on(
@@ -293,7 +316,7 @@ describe("Personal Pulse pages cross-tenant state isolation", () => {
       (await screen.findAllByRole("heading", { name: "Goal tenant-a" })).length,
     ).toBeGreaterThan(0);
     const steerInput = screen.getByPlaceholderText(
-      translate(m.goalSteerPlaceholder),
+      translate(v2m.goalCoachMessagePlaceholder),
     );
     fireEvent.change(steerInput, { target: { value: "Tenant A directive" } });
     expect(steerInput).toHaveValue("Tenant A directive");
@@ -310,7 +333,7 @@ describe("Personal Pulse pages cross-tenant state isolation", () => {
       (await screen.findAllByRole("heading", { name: "Goal tenant-b" })).length,
     ).toBeGreaterThan(0);
     expect(
-      screen.getByPlaceholderText(translate(m.goalSteerPlaceholder)),
+      screen.getByPlaceholderText(translate(v2m.goalCoachMessagePlaceholder)),
     ).toHaveValue("");
 
     await act(async () => {

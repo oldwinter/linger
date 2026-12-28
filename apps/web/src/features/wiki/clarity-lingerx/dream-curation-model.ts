@@ -1,6 +1,9 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
-import type { PersonalMomentsEdition } from "@/features/personal-pulse/queries";
+import type {
+  PersonalMomentsEdition,
+  PersonalPulseDreamCurationStatus,
+} from "@/features/personal-pulse/queries";
 import type {
   RecoverySnapshotListResponse,
   RecoverySnapshotSummary,
@@ -999,6 +1002,9 @@ export function parseValidRecoveryTriggerParam(
 }
 
 export interface DreamCurationInput {
+  readonly curationStatus?: PersonalPulseDreamCurationStatus | null;
+  readonly curationStatusError?: unknown;
+  readonly curationStatusPending?: boolean;
   readonly edition?: PersonalMomentsEdition | null;
   readonly editionError?: unknown;
   readonly editionPending?: boolean;
@@ -1010,8 +1016,12 @@ export interface DreamCurationInput {
 
 interface DreamCurationMetrics {
   readonly activeRuleCount: number;
+  readonly autoNightlyEnabled: boolean | null;
   readonly shadowRuleCount: number;
   readonly cluesCount: number;
+  readonly generating: boolean;
+  readonly lastSynthesizedAt: string | null;
+  readonly localMorningHour: number | null;
   readonly nightlySnapshotCount: number;
   readonly latestSnapshotAt: string | null;
   readonly latestSnapshotAssetCount: number | null;
@@ -1041,20 +1051,28 @@ function validSnapshots(
 }
 
 function validDreamingRules(
-  edition: PersonalMomentsEdition | null | undefined,
+  rawRules: readonly DreamingRule[] | null | undefined,
 ): DreamingRule[] {
-  if (!edition || !Array.isArray(edition.dreaming_rules)) {
+  if (!Array.isArray(rawRules)) {
     return [];
   }
-  return edition.dreaming_rules.filter(
+  return rawRules.filter(
     (rule): rule is DreamingRule =>
       Boolean(rule) && typeof rule === "object" && typeof rule.id === "string",
   );
 }
 
+function nonNegativeIntOrNull(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return Math.floor(value);
+}
+
 /**
- * Pure projection from Personal Pulse Moments and Nightly Dreaming Recovery
- * Snapshots into a discriminated 4-state UI summary.
+ * Pure projection from Personal Pulse Dream Curation Status (or legacy Moments
+ * Edition) and Nightly Dreaming Recovery Snapshots into a discriminated
+ * 4-state UI summary.
  */
 export function deriveDreamCurationSummary(
   input: DreamCurationInput,
@@ -1063,17 +1081,22 @@ export function deriveDreamCurationSummary(
     return { kind: "unavailable" };
   }
 
-  const editionOk = Boolean(input.edition) && !input.editionError;
+  const statusOk = Boolean(input.curationStatus) && !input.curationStatusError;
+  const legacyEditionOk = Boolean(input.edition) && !input.editionError;
+  const editionOk = statusOk || legacyEditionOk;
   const snapshotsOk = Boolean(input.snapshots) && !input.snapshotsError;
-  const editionFailed = Boolean(input.editionError);
+  const editionFailed = statusOk
+    ? false
+    : Boolean(input.curationStatusError) || Boolean(input.editionError);
   const snapshotsFailed = Boolean(input.snapshotsError);
+  const pulsePending = input.curationStatusPending ?? input.editionPending;
 
   if (!editionOk && !snapshotsOk) {
     if (editionFailed && snapshotsFailed) {
       return { kind: "unavailable" };
     }
     if (
-      input.editionPending === false &&
+      pulsePending === false &&
       input.snapshotsPending === false &&
       (editionFailed || snapshotsFailed)
     ) {
@@ -1082,22 +1105,63 @@ export function deriveDreamCurationSummary(
     return { kind: "loading" };
   }
 
-  const rules = editionOk ? validDreamingRules(input.edition) : [];
   let activeRuleCount = 0;
   let shadowRuleCount = 0;
-  for (const rule of rules) {
-    if (rule.status === "active") {
-      activeRuleCount += 1;
-    } else {
-      shadowRuleCount += 1;
-    }
-  }
+  let cluesCount = 0;
+  let autoNightlyEnabled: boolean | null = null;
+  let localMorningHour: number | null = null;
+  let lastSynthesizedAt: string | null = null;
+  let generating = false;
 
-  const rawClues = editionOk ? input.edition?.clues_count : 0;
-  const cluesCount =
-    typeof rawClues === "number" && Number.isFinite(rawClues) && rawClues > 0
-      ? Math.floor(rawClues)
-      : 0;
+  if (statusOk && input.curationStatus) {
+    const rules = validDreamingRules(input.curationStatus.dreaming_rules);
+    let derivedActive = 0;
+    let derivedShadow = 0;
+    for (const rule of rules) {
+      if (rule.status === "active") {
+        derivedActive += 1;
+      } else {
+        derivedShadow += 1;
+      }
+    }
+    activeRuleCount =
+      nonNegativeIntOrNull(input.curationStatus.active_proactive_rules) ??
+      derivedActive;
+    shadowRuleCount =
+      nonNegativeIntOrNull(input.curationStatus.shadow_proactive_rules) ??
+      derivedShadow;
+    cluesCount = nonNegativeIntOrNull(input.curationStatus.clues_count) ?? 0;
+    autoNightlyEnabled =
+      typeof input.curationStatus.auto_nightly_enabled === "boolean"
+        ? input.curationStatus.auto_nightly_enabled
+        : null;
+    const rawHour = nonNegativeIntOrNull(
+      input.curationStatus.local_morning_hour,
+    );
+    localMorningHour = rawHour !== null && rawHour <= 23 ? rawHour : null;
+    lastSynthesizedAt =
+      typeof input.curationStatus.last_synthesized_at === "string" &&
+      input.curationStatus.last_synthesized_at
+        ? input.curationStatus.last_synthesized_at
+        : null;
+    generating = input.curationStatus.generating === true;
+  } else if (legacyEditionOk && input.edition) {
+    const rules = validDreamingRules(input.edition.dreaming_rules);
+    for (const rule of rules) {
+      if (rule.status === "active") {
+        activeRuleCount += 1;
+      } else {
+        shadowRuleCount += 1;
+      }
+    }
+    cluesCount = nonNegativeIntOrNull(input.edition.clues_count) ?? 0;
+    lastSynthesizedAt =
+      typeof input.edition.generated_at === "string" &&
+      input.edition.generated_at
+        ? input.edition.generated_at
+        : null;
+    generating = input.edition.generating === true;
+  }
 
   const snapshotItems = snapshotsOk ? validSnapshots(input.snapshots) : [];
   const totalFromServer =
@@ -1129,11 +1193,15 @@ export function deriveDreamCurationSummary(
 
   const metrics: DreamCurationMetrics = {
     activeRuleCount,
+    autoNightlyEnabled,
     cluesCount,
     editionAvailable: editionOk,
+    generating,
+    lastSynthesizedAt,
     latestSnapshotAssetCount,
     latestSnapshotAt,
     latestSnapshotNote,
+    localMorningHour,
     nightlySnapshotCount,
     partialSourceUnavailable,
     shadowRuleCount,
