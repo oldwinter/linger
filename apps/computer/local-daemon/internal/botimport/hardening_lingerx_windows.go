@@ -20,6 +20,28 @@ func isSymlinkLoopErr(err error) bool {
 	return errors.Is(err, syscall.ELOOP) || errors.Is(err, windows.ERROR_CANT_RESOLVE_FILENAME)
 }
 
+func isReparsePoint(target string, info os.FileInfo) bool {
+	if info != nil {
+		if attr, ok := info.Sys().(*syscall.Win32FileAttributeData); ok && attr != nil {
+			if attr.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+				return true
+			}
+		}
+	}
+	if target == "" {
+		return false
+	}
+	utf16Path, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		return false
+	}
+	attrs, err := windows.GetFileAttributes(utf16Path)
+	if err != nil {
+		return false
+	}
+	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 // hasMultipleHardLinks fails closed on Windows when only an os.FileInfo is
 // available because Go's Win32FileAttributeData does not carry NumberOfLinks.
 // Callers on Windows must inspect the opened *os.File via verifyOpenedFileHandle.

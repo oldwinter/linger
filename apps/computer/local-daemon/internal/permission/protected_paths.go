@@ -66,6 +66,14 @@ func IsProtectedWorkspaceSegment(segment string) bool {
 	if lower == "" || lower == "." || lower == ".." {
 		return false
 	}
+	// Strip NTFS Alternate Data Stream suffix (for example ".git:stream" or
+	// ".env::$DATA") before matching protected workspace names.
+	if idx := strings.IndexByte(lower, ':'); idx >= 0 {
+		lower = lower[:idx]
+		if lower == "" || lower == "." || lower == ".." {
+			return false
+		}
+	}
 	if protectedWorkspaceSegments[lower] || strings.HasPrefix(lower, ".env.") {
 		return true
 	}
