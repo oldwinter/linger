@@ -429,6 +429,109 @@ describe("RearviewLedgerCard", () => {
     expect(screen.getByTestId("airgap-blocked-count").textContent).toBe("0");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it("locks Freeze and Milestone Ack against rapid synchronous double-clicks and releases after rejection and success (#3036)", async () => {
+    let rejectAck!: (err: Error) => void;
+    let resolveAck!: (val: {
+      count: number;
+      lastMilestone: number;
+      ackedMilestone: number;
+      pendingMilestoneAck: boolean;
+    }) => void;
+    const ackSpy = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectAck = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAck = resolve;
+          }),
+      );
+
+    let rejectFreeze!: (err: Error) => void;
+    let resolveFreeze!: (val: RearviewFreezeResult) => void;
+    const freezeSpy = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectFreeze = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFreeze = resolve;
+          }),
+      );
+
+    const client = createMockClient({ ack: ackSpy, freeze: freezeSpy });
+    render(
+      <MemoryRouter initialEntries={["/t/t1/settings/system"]}>
+        <RearviewLedgerCard client={client} tenantId="t1" />
+      </MemoryRouter>,
+    );
+
+    const milestoneBtn = await screen.findByTestId("rearview-milestone-dot");
+
+    // 1. Milestone Ack rapid double-click -> 1 call; rejects -> releases -> succeeds next.
+    fireEvent.click(milestoneBtn);
+    fireEvent.click(milestoneBtn);
+    expect(ackSpy).toHaveBeenCalledTimes(1);
+
+    rejectAck(new Error("lock contention"));
+    await waitFor(() => expect(milestoneBtn).toBeInTheDocument());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    fireEvent.click(milestoneBtn);
+    fireEvent.click(milestoneBtn);
+    expect(ackSpy).toHaveBeenCalledTimes(2);
+
+    resolveAck({
+      count: 100,
+      lastMilestone: 100,
+      ackedMilestone: 100,
+      pendingMilestoneAck: false,
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("rearview-milestone-dot")).toBeNull(),
+    );
+
+    // 2. Freeze rapid double-click -> 1 call; rejects -> releases -> succeeds next.
+    const freezeBtn = screen.getByTestId("rearview-freeze-button");
+    fireEvent.click(freezeBtn);
+    fireEvent.click(freezeBtn);
+    expect(freezeSpy).toHaveBeenCalledTimes(1);
+
+    rejectFreeze(new Error("disk full"));
+    await waitFor(() => expect(freezeBtn).not.toBeDisabled());
+
+    fireEvent.click(freezeBtn);
+    fireEvent.click(freezeBtn);
+    expect(freezeSpy).toHaveBeenCalledTimes(2);
+
+    resolveFreeze({
+      path: "/tmp/rearview/snapshots/rearview-locked.txt",
+      filename: "rearview-locked.txt",
+      lineCount: 3,
+      previewLines: ["2026-12-26T09:12Z rv_err12345 turn>read!>provider !"],
+      content: "2026-12-26T09:12Z rv_err12345 turn>read!>provider !\n",
+      filter: "all",
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("rearview-snapshot-dialog"),
+      ).toBeInTheDocument(),
+    );
+    await waitFor(() => expect(freezeBtn).not.toBeDisabled());
+  });
 });
 
 describe("rearview @mention picker, public-only composer chip, and settings search", () => {

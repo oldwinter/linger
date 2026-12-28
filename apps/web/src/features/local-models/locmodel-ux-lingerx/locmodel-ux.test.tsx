@@ -2811,4 +2811,84 @@ describe("Phase 2B-1 LocModel UX enhancements", () => {
       expect(byId("qwen3-14b:IQ3_S").model.id).toBe("qwen3-14b:IQ3_S");
     });
   });
+
+  describe("ResetDefaultsActionButton synchronous lock (#3036)", () => {
+    it("locks rapid synchronous double-clicks to 1 IPC call and releases after both rejection and success", async () => {
+      let rejectFirst!: (err: Error) => void;
+      let resolveSecond!: (val: {
+        ok: true;
+        data: {
+          restoredKeys: readonly string[];
+          restartedOmlx: boolean;
+          summary: string;
+        };
+      }) => void;
+      const resetDefaults = vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectFirst = reject;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveSecond = resolve;
+            }),
+        );
+      setDesktopLocalModelsUx({ resetDefaults }, "computer-lab");
+
+      const runtime = createTestTeamHubRuntime();
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const onResetComplete = vi.fn();
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <ResetDefaultsActionButton
+              client={runtime.client}
+              computerId="computer-lab"
+              isLocalDesktop
+              modelId="qwen3-8b:4bit"
+              onResetComplete={onResetComplete}
+              tenantId={tenantId}
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const btn = screen.getByRole("button", { name: /Reset defaults/i });
+
+      // Same-tick rapid double-click before React commits disabled -> 1 IPC call.
+      fireEvent.click(btn);
+      fireEvent.click(btn);
+      await waitFor(() => expect(resetDefaults).toHaveBeenCalledTimes(1));
+      await Promise.resolve();
+      expect(resetDefaults).toHaveBeenCalledTimes(1);
+
+      // Reject first call -> lock releases cleanly for next legitimate click.
+      rejectFirst(new Error("daemon busy"));
+      await waitFor(() => expect(btn).not.toBeDisabled());
+
+      fireEvent.click(btn);
+      fireEvent.click(btn);
+      await waitFor(() => expect(resetDefaults).toHaveBeenCalledTimes(2));
+      await Promise.resolve();
+      expect(resetDefaults).toHaveBeenCalledTimes(2);
+
+      resolveSecond({
+        ok: true,
+        data: {
+          restoredKeys: ["context_length"],
+          restartedOmlx: false,
+          summary: "Restored 1 override",
+        },
+      });
+      await waitFor(() => expect(onResetComplete).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(btn).not.toBeDisabled());
+    });
+  });
 });

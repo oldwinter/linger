@@ -120,14 +120,20 @@ export function UnifiedGatewayPage() {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const secretReqSeqRef = useRef(0);
-  const portSaveInFlightRef = useRef(false);
+  const lifecycleInFlightRef = useRef(false);
+  const configInFlightRef = useRef(false);
+  const rotateKeyInFlightRef = useRef(false);
+  const enteringGatewayModeRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       secretReqSeqRef.current += 1;
-      portSaveInFlightRef.current = false;
+      lifecycleInFlightRef.current = false;
+      configInFlightRef.current = false;
+      rotateKeyInFlightRef.current = false;
+      enteringGatewayModeRef.current = false;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -266,6 +272,9 @@ export function UnifiedGatewayPage() {
     onError: () => {
       setActionError(t(m.errorGeneric));
     },
+    onSettled: () => {
+      lifecycleInFlightRef.current = false;
+    },
   });
 
   const stopMutation = useMutation({
@@ -280,6 +289,9 @@ export function UnifiedGatewayPage() {
     onError: () => {
       setConfirmStopOpen(false);
       setActionError(t(m.errorGeneric));
+    },
+    onSettled: () => {
+      lifecycleInFlightRef.current = false;
     },
   });
 
@@ -311,10 +323,8 @@ export function UnifiedGatewayPage() {
       setConfirmLanEnableOpen(false);
       setActionError(t(m.errorGeneric));
     },
-    onSettled: (_data, _error, patch) => {
-      if (patch.port !== undefined) {
-        portSaveInFlightRef.current = false;
-      }
+    onSettled: () => {
+      configInFlightRef.current = false;
     },
   });
 
@@ -391,6 +401,9 @@ export function UnifiedGatewayPage() {
     },
     onError: () => {
       setActionError(t(m.errorRotateKeyFailed));
+    },
+    onSettled: () => {
+      rotateKeyInFlightRef.current = false;
     },
   });
 
@@ -488,9 +501,70 @@ export function UnifiedGatewayPage() {
     setAdvancedOpen(nextOpen);
   }
 
+  function handleStartGateway() {
+    if (
+      lifecycleInFlightRef.current ||
+      startMutation.isPending ||
+      stopMutation.isPending ||
+      !status?.daemonReachable
+    ) {
+      return;
+    }
+    lifecycleInFlightRef.current = true;
+    try {
+      startMutation.mutate();
+    } catch (err) {
+      lifecycleInFlightRef.current = false;
+      throw err;
+    }
+  }
+
+  function handleStopGateway() {
+    if (
+      lifecycleInFlightRef.current ||
+      startMutation.isPending ||
+      stopMutation.isPending
+    ) {
+      return;
+    }
+    lifecycleInFlightRef.current = true;
+    try {
+      stopMutation.mutate();
+    } catch (err) {
+      lifecycleInFlightRef.current = false;
+      throw err;
+    }
+  }
+
+  function mutateConfig(patch: DesktopUnifiedGatewayConfigPatch) {
+    if (configInFlightRef.current || configMutation.isPending) {
+      return;
+    }
+    configInFlightRef.current = true;
+    try {
+      configMutation.mutate(patch);
+    } catch (err) {
+      configInFlightRef.current = false;
+      throw err;
+    }
+  }
+
+  function handleRotateKey() {
+    if (rotateKeyInFlightRef.current || rotateKeyMutation.isPending) {
+      return;
+    }
+    rotateKeyInFlightRef.current = true;
+    try {
+      rotateKeyMutation.mutate();
+    } catch (err) {
+      rotateKeyInFlightRef.current = false;
+      throw err;
+    }
+  }
+
   function handleSavePort() {
     if (
-      portSaveInFlightRef.current ||
+      configInFlightRef.current ||
       configMutation.isPending ||
       !status?.daemonReachable
     ) {
@@ -508,12 +582,18 @@ export function UnifiedGatewayPage() {
       return;
     }
     setPortValidationError(null);
-    portSaveInFlightRef.current = true;
-    configMutation.mutate({ port: parsed });
+    mutateConfig({ port: parsed });
   }
 
   async function handleEnterGatewayMode(force = false) {
-    if (!gatewayModeBridge || enteringGatewayMode) return;
+    if (
+      !gatewayModeBridge ||
+      enteringGatewayModeRef.current ||
+      enteringGatewayMode
+    ) {
+      return;
+    }
+    enteringGatewayModeRef.current = true;
     setEnteringGatewayMode(true);
     try {
       if (!force) {
@@ -542,6 +622,7 @@ export function UnifiedGatewayPage() {
         setActionError(t(m.gatewayModeEnterError));
       }
     } finally {
+      enteringGatewayModeRef.current = false;
       if (mountedRef.current) {
         setEnteringGatewayMode(false);
       }
@@ -554,7 +635,7 @@ export function UnifiedGatewayPage() {
   ) {
     // Submit only the single changed model key so concurrent toggles or CLI
     // updates to other models are never overwritten by a stale full-map write.
-    configMutation.mutate({ modelExposure: { [model.id]: nextExposed } });
+    mutateConfig({ modelExposure: { [model.id]: nextExposed } });
   }
 
   const normalizedSearch = searchTerm.trim().toLocaleLowerCase();
@@ -727,7 +808,7 @@ export function UnifiedGatewayPage() {
               data-testid="unified-gateway-start-btn"
               disabled={!status.daemonReachable || isBusyToggle}
               loading={startMutation.isPending}
-              onClick={() => startMutation.mutate()}
+              onClick={handleStartGateway}
               size="default"
               tone="primary"
             >
@@ -1002,7 +1083,7 @@ export function UnifiedGatewayPage() {
                     setConfirmLanEnableOpen(true);
                     return;
                   }
-                  configMutation.mutate({ lanEnabled: false });
+                  mutateConfig({ lanEnabled: false });
                 }}
                 role="switch"
                 type="checkbox"
@@ -1318,7 +1399,7 @@ export function UnifiedGatewayPage() {
                       configMutation.isPending
                     }
                     onChange={(event) =>
-                      configMutation.mutate({
+                      mutateConfig({
                         allowUnauthenticatedLocalhost: event.target.checked,
                       })
                     }
@@ -1340,7 +1421,7 @@ export function UnifiedGatewayPage() {
                       !status.daemonReachable || configMutation.isPending
                     }
                     onChange={(event) =>
-                      configMutation.mutate({
+                      mutateConfig({
                         autoLoadIdle: event.target.checked,
                       })
                     }
@@ -1386,7 +1467,7 @@ export function UnifiedGatewayPage() {
           description={t(uxr.gatewayLanEnableDescription)}
           onCancel={() => setConfirmLanEnableOpen(false)}
           onConfirm={() =>
-            configMutation.mutate({
+            mutateConfig({
               lanEnabled: true,
               allowUnauthenticatedLocalhost: false,
             })
@@ -1403,7 +1484,7 @@ export function UnifiedGatewayPage() {
           confirmTone="danger"
           description={t(uxr.gatewayStopDescription)}
           onCancel={() => setConfirmStopOpen(false)}
-          onConfirm={() => stopMutation.mutate()}
+          onConfirm={handleStopGateway}
           pending={stopMutation.isPending}
           title={t(uxr.gatewayStopTitle)}
           voiceRisk="never"
@@ -1416,7 +1497,7 @@ export function UnifiedGatewayPage() {
           confirmTone="danger"
           description={t(m.apiKeyResetDialogDescription)}
           onCancel={() => setResetKeyOpen(false)}
-          onConfirm={() => rotateKeyMutation.mutate()}
+          onConfirm={handleRotateKey}
           pending={rotateKeyMutation.isPending}
           title={t(m.apiKeyResetDialogTitle)}
         />

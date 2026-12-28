@@ -23,6 +23,7 @@ import { MemoryPoolPanel } from "./memory-pool-panel";
 import { ModelPerfComparisonPanel } from "./model-perf-comparison-panel";
 import { SiliconInspectorPanel } from "./silicon-inspector-panel";
 import {
+  finiteNumber,
   formatInteger,
   formatMs,
   formatPercent,
@@ -43,7 +44,7 @@ const LazyCockpitCheckupJumpChip = lazy(() =>
 );
 
 function bottleneckTone(
-  severity: SystemTelemetryBottleneck["severity"],
+  severity: SystemTelemetryBottleneck["severity"] | null | undefined,
 ): string {
   switch (severity) {
     case "healthy":
@@ -82,11 +83,15 @@ export function MagpieCockpit({
   const reducedMotion = useReducedMotion();
   const [verbose, setVerbose] = useState(true);
 
-  const { hardware, inference } = snapshot;
-  const { bandwidth } = hardware;
+  const hardware = snapshot?.hardware;
+  const inference = snapshot?.inference;
+  const bandwidth = hardware?.bandwidth;
+  const bottleneck = inference?.bottleneck;
 
-  function bottleneckLabel(kind: SystemTelemetryBottleneck["kind"]): string {
-    switch (kind as string) {
+  function bottleneckLabel(
+    kind: SystemTelemetryBottleneck["kind"] | null | undefined,
+  ): string {
+    switch (kind as string | undefined) {
       case "idle":
         return t(m.bottleneckIdle);
       case "healthy":
@@ -108,42 +113,58 @@ export function MagpieCockpit({
       case "compute_bound":
         return t(m.bottleneckPrefillComputeBound);
       default:
-        return String(kind ?? "");
+        return typeof kind === "string" && kind.length > 0
+          ? kind
+          : t(m.unavailableValue);
     }
   }
 
+  const decodeTokS = finiteNumber(inference?.decode_tok_s);
+  const prefillTokS = finiteNumber(inference?.prefill_tok_s);
+  const bandwidthEfficiencyPct = finiteNumber(
+    inference?.bandwidth_efficiency_pct,
+  );
+  const ttftP50Ms = finiteNumber(inference?.ttft_p50_ms);
+  const prefixCacheHitPct = finiteNumber(inference?.prefix_cache_hit_rate_pct);
+  const kvCacheUsedPct = finiteNumber(inference?.kv_cache_used_pct);
+  const activeRequestsCount = finiteNumber(inference?.active_requests_count);
+  const queuedRequestsCount =
+    finiteNumber(inference?.queued_requests_count) ?? 0;
+  const activeSlots = finiteNumber(inference?.active_slots);
+  const totalSlots = finiteNumber(inference?.total_slots);
+
   const decodeSubline =
-    inference.bandwidth_efficiency_pct != null
+    bandwidthEfficiencyPct != null
       ? t(m.ceilingAndPrefill, {
-          pct: formatInteger(inference.bandwidth_efficiency_pct, language),
-          prefill: formatRate(inference.prefill_tok_s, language),
+          pct: formatInteger(bandwidthEfficiencyPct, language),
+          prefill: formatRate(prefillTokS, language),
         })
       : t(m.prefillOnly, {
-          prefill: formatRate(inference.prefill_tok_s, language),
+          prefill: formatRate(prefillTokS, language),
         });
 
   const ttftSubline =
-    inference.ttft_p50_ms != null
-      ? inference.prefix_cache_hit_rate_pct != null
+    ttftP50Ms != null
+      ? prefixCacheHitPct != null
         ? t(m.ttftP50AndHit, {
-            hit: formatPercent(inference.prefix_cache_hit_rate_pct, language),
-            p50: formatMs(inference.ttft_p50_ms, language),
+            hit: formatPercent(prefixCacheHitPct, language),
+            p50: formatMs(ttftP50Ms, language),
           })
-        : t(m.ttftP50Only, { p50: formatMs(inference.ttft_p50_ms, language) })
+        : t(m.ttftP50Only, { p50: formatMs(ttftP50Ms, language) })
       : t(m.ttftIdle);
 
   const batchSubline =
-    inference.kv_cache_used_pct != null
+    kvCacheUsedPct != null
       ? t(m.activeAndKv, {
-          active: formatInteger(inference.active_requests_count, language),
-          kv: formatPercent(inference.kv_cache_used_pct, language),
+          active: formatInteger(activeRequestsCount, language),
+          kv: formatPercent(kvCacheUsedPct, language),
         })
       : t(m.activeOnly, {
-          active: formatInteger(inference.active_requests_count, language),
+          active: formatInteger(activeRequestsCount, language),
         });
 
-  const deferredCount = inference.requests_deferred ?? 0;
-  const loadedModels = Array.isArray(inference.loaded_models)
+  const deferredCount = finiteNumber(inference?.requests_deferred) ?? 0;
+  const loadedModels = Array.isArray(inference?.loaded_models)
     ? inference.loaded_models.filter(
         (model): model is NonNullable<typeof model> =>
           Boolean(model && typeof model === "object"),
@@ -152,43 +173,55 @@ export function MagpieCockpit({
   const stalledModel = loadedModels.find((model) => model.stalled === true);
 
   const history: readonly SystemTelemetryHistorySample[] = Array.isArray(
-    snapshot.history,
+    snapshot?.history,
   )
     ? snapshot.history.filter(
         (sample): sample is SystemTelemetryHistorySample =>
           Boolean(sample && typeof sample === "object"),
       )
     : [];
-  const events = Array.isArray(snapshot.events)
+  const events = Array.isArray(snapshot?.events)
     ? snapshot.events.filter((ev): ev is NonNullable<typeof ev> =>
         Boolean(ev && typeof ev === "object"),
       )
     : [];
 
-  const decodeSeries = history.map((sample) => sample.decode_tok_s);
-  const ttftSeries = history.map((sample) => sample.ttft_ms);
-  const slotsSeries = history.map((sample) => sample.active_slots);
-  const activeWeightsGb =
-    hardware.memory.model_weights_bytes > 0
-      ? hardware.memory.model_weights_bytes / 1e9
-      : 0;
+  const decodeSeries = history.map((sample) =>
+    finiteNumber(sample.decode_tok_s),
+  );
+  const ttftSeries = history.map((sample) => finiteNumber(sample.ttft_ms));
+  const slotsSeries = history.map((sample) =>
+    finiteNumber(sample.active_slots),
+  );
+  const modelWeightsBytes =
+    finiteNumber(hardware?.memory?.model_weights_bytes) ?? 0;
+  const activeWeightsGb = modelWeightsBytes > 0 ? modelWeightsBytes / 1e9 : 0;
   const hasBandwidthSeries =
-    activeWeightsGb > 0 && history.some((sample) => sample.decode_tok_s > 0);
+    activeWeightsGb > 0 &&
+    history.some((sample) => (finiteNumber(sample.decode_tok_s) ?? 0) > 0);
   const bandwidthSeries = hasBandwidthSeries
-    ? history.map((sample) => sample.decode_tok_s * activeWeightsGb)
-    : history.map((sample) => sample.memory_used_pct);
+    ? history.map((sample) => {
+        const decode = finiteNumber(sample.decode_tok_s);
+        return decode != null ? decode * activeWeightsGb : null;
+      })
+    : history.map((sample) => finiteNumber(sample.memory_used_pct));
   const bandwidthSeriesMax = hasBandwidthSeries
-    ? (bandwidth.theoretical_gb_s ?? undefined)
+    ? (finiteNumber(bandwidth?.theoretical_gb_s) ?? undefined)
     : 100;
 
-  const powerSeries = history.map((sample) => sample.system_power_w);
-  const tempSeries = history.map((sample) => sample.gpu_temp_c);
+  const powerSeries = history.map((sample) =>
+    finiteNumber(sample.system_power_w),
+  );
+  const tempSeries = history.map((sample) => finiteNumber(sample.gpu_temp_c));
   const hasPowerSeries = powerSeries.filter((v) => v != null).length >= 2;
   const powerThermalSeries = hasPowerSeries ? powerSeries : tempSeries;
 
-  const currentPowerW = hardware.power.package_w ?? hardware.power.gpu_w;
+  const currentPowerW =
+    finiteNumber(hardware?.power?.package_w) ??
+    finiteNumber(hardware?.power?.gpu_w);
   const currentTempC =
-    hardware.thermal.gpu_temp_c ?? hardware.thermal.soc_temp_c;
+    finiteNumber(hardware?.thermal?.gpu_temp_c) ??
+    finiteNumber(hardware?.thermal?.soc_temp_c);
   const powerThermalReadout =
     currentPowerW != null && currentTempC != null
       ? t(m.powerThermalCompact, {
@@ -219,17 +252,19 @@ export function MagpieCockpit({
                 <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 tabular-nums">
                   {reducedMotion ? (
                     <span className="text-xl font-semibold tracking-tight text-foreground">
-                      {formatRate(inference.decode_tok_s, language)}
+                      {formatRate(decodeTokS, language)}
                     </span>
                   ) : (
                     <motionElem.span
                       animate={{ opacity: 1, y: 0 }}
                       className="text-xl font-semibold tracking-tight text-foreground"
                       initial={{ opacity: 0.72, y: -2 }}
-                      key={Math.round(inference.decode_tok_s * 2)}
+                      key={
+                        decodeTokS != null ? Math.round(decodeTokS * 2) : "na"
+                      }
                       transition={{ duration: 0.16 }}
                     >
-                      {formatRate(inference.decode_tok_s, language)}
+                      {formatRate(decodeTokS, language)}
                     </motionElem.span>
                   )}
                   <span className="text-xs text-muted-foreground">
@@ -258,10 +293,10 @@ export function MagpieCockpit({
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 tabular-nums">
                   <span className="text-xl font-semibold tracking-tight text-foreground">
-                    {formatMs(inference.ttft_live_ms, language)}
+                    {formatMs(inference?.ttft_live_ms, language)}
                   </span>
                   <span className="text-xs text-muted-foreground">
-                    / {formatMs(inference.ttft_p95_ms, language)}
+                    / {formatMs(inference?.ttft_p95_ms, language)}
                   </span>
                 </div>
                 <div className="truncate text-[11px] tabular-nums text-muted-foreground">
@@ -286,15 +321,16 @@ export function MagpieCockpit({
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 tabular-nums">
                   <span className="text-xl font-semibold tracking-tight text-foreground">
-                    {inference.active_slots}/{inference.total_slots}
+                    {formatInteger(activeSlots, language)}/
+                    {formatInteger(totalSlots, language)}
                   </span>
                   <span className="text-xs text-muted-foreground">
                     {t(m.slotsUnit)}
                   </span>
-                  {inference.queued_requests_count > 0 ? (
+                  {queuedRequestsCount > 0 ? (
                     <StatusPill tone="warning">
                       {t(m.queuedBadge, {
-                        count: inference.queued_requests_count,
+                        count: queuedRequestsCount,
                       })}
                     </StatusPill>
                   ) : null}
@@ -319,7 +355,7 @@ export function MagpieCockpit({
                     ariaLabel={t(m.sparklineSlotsAria)}
                     colorVar="var(--telemetry-compute)"
                     height={22}
-                    maxValue={Math.max(1, inference.total_slots)}
+                    maxValue={Math.max(1, totalSlots ?? 0)}
                     testId="sparkline-slots"
                     values={slotsSeries}
                     width={80}
@@ -345,7 +381,7 @@ export function MagpieCockpit({
                   data-session-odometer-value=""
                 >
                   <span className="text-xl font-semibold tracking-tight text-foreground">
-                    {formatInteger(inference.total_tokens_session, language)}
+                    {formatInteger(inference?.total_tokens_session, language)}
                   </span>
                   <span className="text-xs text-muted-foreground">
                     {t(m.tokensUnit)}
@@ -355,11 +391,11 @@ export function MagpieCockpit({
                   <span
                     className={cn(
                       "font-medium",
-                      bottleneckTone(inference.bottleneck.severity),
+                      bottleneckTone(bottleneck?.severity),
                     )}
-                    data-bottleneck-kind={inference.bottleneck.kind}
+                    data-bottleneck-kind={bottleneck?.kind ?? "unknown"}
                   >
-                    {bottleneckLabel(inference.bottleneck.kind)}
+                    {bottleneckLabel(bottleneck?.kind)}
                   </span>
                   {powerThermalReadout ? (
                     <span className="font-mono text-muted-foreground">
@@ -368,12 +404,13 @@ export function MagpieCockpit({
                   ) : null}
                   {tenantId &&
                   computerId &&
-                  inference.bottleneck.kind !== "idle" &&
-                  inference.bottleneck.severity !== "healthy" ? (
+                  bottleneck &&
+                  bottleneck.kind !== "idle" &&
+                  bottleneck.severity !== "healthy" ? (
                     <Suspense fallback={null}>
                       <LazyCockpitCheckupJumpChip
                         computerId={computerId}
-                        severity={inference.bottleneck.severity}
+                        severity={bottleneck.severity}
                         tenantId={tenantId}
                       />
                     </Suspense>
@@ -383,7 +420,7 @@ export function MagpieCockpit({
                   <TelemetrySparkline
                     ariaLabel={t(m.sparklinePowerThermalAria)}
                     colorVar={
-                      hardware.thermal.throttling
+                      hardware?.thermal?.throttling === true
                         ? "var(--telemetry-warn)"
                         : "var(--telemetry-apps)"
                     }
@@ -501,16 +538,18 @@ function BandwidthMetricTile({
   sparklineMax,
   sparklineValues,
 }: {
-  readonly bandwidth: SystemTelemetryHardware["bandwidth"];
+  readonly bandwidth: SystemTelemetryHardware["bandwidth"] | null | undefined;
   readonly language: Language;
   readonly sparklineValues: readonly (number | null | undefined)[];
   readonly sparklineMax?: number;
 }) {
   const { t } = useTranslation();
+  const effectiveDecodeGbS = finiteNumber(bandwidth?.effective_decode_gb_s);
+  const theoreticalGbS = finiteNumber(bandwidth?.theoretical_gb_s);
+  const utilizationPct = finiteNumber(bandwidth?.utilization_pct);
   const hasEffectiveBandwidth =
-    bandwidth.source === "estimated" && bandwidth.effective_decode_gb_s != null;
-  const hasTheoreticalBandwidth =
-    bandwidth.theoretical_gb_s != null && bandwidth.theoretical_gb_s > 0;
+    bandwidth?.source === "estimated" && effectiveDecodeGbS != null;
+  const hasTheoreticalBandwidth = theoreticalGbS != null && theoreticalGbS > 0;
 
   return (
     <div className="min-w-0">
@@ -538,25 +577,25 @@ function BandwidthMetricTile({
       <div className="mt-0.5 flex flex-wrap items-baseline gap-x-1 tabular-nums">
         <span className="text-xl font-semibold tracking-tight text-foreground">
           {hasEffectiveBandwidth
-            ? formatInteger(bandwidth.effective_decode_gb_s, language)
+            ? formatInteger(effectiveDecodeGbS, language)
             : t(m.unavailableValue)}
         </span>
         {hasTheoreticalBandwidth ? (
           <span className="text-xs text-muted-foreground">
-            / {formatInteger(bandwidth.theoretical_gb_s, language)} GB/s
+            / {formatInteger(theoreticalGbS, language)} GB/s
           </span>
         ) : null}
       </div>
       <div className="truncate text-[11px] tabular-nums text-muted-foreground">
         {hasEffectiveBandwidth &&
         hasTheoreticalBandwidth &&
-        bandwidth.utilization_pct != null
+        utilizationPct != null
           ? t(m.bandwidthEstimatedNote, {
-              pct: formatInteger(bandwidth.utilization_pct, language),
+              pct: formatInteger(utilizationPct, language),
             })
           : hasTheoreticalBandwidth
             ? t(m.bandwidthIdleNote, {
-                peak: formatInteger(bandwidth.theoretical_gb_s, language),
+                peak: formatInteger(theoreticalGbS, language),
               })
             : t(m.bandwidthUnavailable)}
       </div>

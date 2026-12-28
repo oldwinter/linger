@@ -71,8 +71,8 @@ export interface BenchmarkLeaderboardPanelProps {
   readonly client: TeamHubClient;
   readonly tenantId: string;
   readonly computerId: string;
-  readonly hardware: SystemTelemetryHardware;
-  readonly inference: SystemTelemetryInference;
+  readonly hardware: SystemTelemetryHardware | null | undefined;
+  readonly inference: SystemTelemetryInference | null | undefined;
 }
 
 /**
@@ -89,10 +89,15 @@ export function BenchmarkLeaderboardPanel({
   const { language, t } = useTranslation();
   const queryClient = useQueryClient();
 
+  const rawLoadedModels = inference?.loaded_models;
   const loadedModels = useMemo(
     () =>
-      Array.isArray(inference.loaded_models) ? inference.loaded_models : [],
-    [inference.loaded_models],
+      Array.isArray(rawLoadedModels)
+        ? rawLoadedModels.filter((model): model is NonNullable<typeof model> =>
+            Boolean(model && typeof model === "object" && model.id),
+          )
+        : [],
+    [rawLoadedModels],
   );
   const [selectedModelId, setSelectedModelId] = useState<string>("");
   const [optInSubmit, setOptInSubmit] = useState<boolean>(true);

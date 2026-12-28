@@ -11,6 +11,7 @@ import {
   parseValidTimestamp,
 } from "@/lib/date-format";
 
+import { finiteNumber } from "./system-monitor-format";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import type {
   SystemTelemetryEvent,
@@ -99,7 +100,11 @@ export function IncidentTimelineStrip({
   const filteredEvents = useMemo(() => {
     // Display newest events first.
     return [...safeEvents]
-      .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
+      .sort(
+        (a, b) =>
+          (finiteNumber(b.timestamp_ms) ?? 0) -
+          (finiteNumber(a.timestamp_ms) ?? 0),
+      )
       .filter((ev) => matchesFilter(ev, filter));
   }, [safeEvents, filter]);
 

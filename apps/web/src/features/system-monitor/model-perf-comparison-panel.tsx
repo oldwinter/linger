@@ -6,7 +6,12 @@ import type { Language, Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { formatInteger, formatMs, formatRate } from "./system-monitor-format";
+import {
+  finiteNumber,
+  formatInteger,
+  formatMs,
+  formatRate,
+} from "./system-monitor-format";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import {
   localPerfRollupQueryOptions,
@@ -110,8 +115,8 @@ export interface ModelPerfComparisonPanelProps {
   readonly client: TeamHubClient;
   readonly tenantId: string;
   readonly computerId: string;
-  readonly hardware: SystemTelemetryHardware;
-  readonly inference: SystemTelemetryInference;
+  readonly hardware: SystemTelemetryHardware | null | undefined;
+  readonly inference: SystemTelemetryInference | null | undefined;
 }
 
 /**
@@ -133,12 +138,12 @@ export function ModelPerfComparisonPanel({
     localPerfRollupQueryOptions(client, tenantId, computerId, windowRange),
   );
 
+  const loadedModelsInput = inference?.loaded_models;
   const rows = useMemo<readonly ComparisonModelRow[]>(() => {
     const byId = new Map<string, ComparisonModelRow>();
-    const loadedModels = Array.isArray(inference.loaded_models)
-      ? inference.loaded_models.filter(
-          (model): model is NonNullable<typeof model> =>
-            Boolean(model && typeof model.id === "string"),
+    const loadedModels = Array.isArray(loadedModelsInput)
+      ? loadedModelsInput.filter((model): model is NonNullable<typeof model> =>
+          Boolean(model && typeof model.id === "string"),
         )
       : [];
     const loadedById = new Map(loadedModels.map((model) => [model.id, model]));
@@ -151,11 +156,19 @@ export function ModelPerfComparisonPanel({
       : [];
 
     for (const item of rollupModels) {
-      const decode = item.decode_tok_s_p50 ?? item.decode_tok_s_avg ?? 0;
-      const prefill = item.prefill_tok_s_p50 ?? item.prefill_tok_s_avg ?? 0;
+      const decode =
+        finiteNumber(item.decode_tok_s_p50) ??
+        finiteNumber(item.decode_tok_s_avg) ??
+        0;
+      const prefill =
+        finiteNumber(item.prefill_tok_s_p50) ??
+        finiteNumber(item.prefill_tok_s_avg) ??
+        0;
+      const promptTokens = finiteNumber(item.prompt_tokens) ?? 0;
+      const cachedTokens = finiteNumber(item.cached_tokens) ?? 0;
       const cacheHitPct =
-        item.prompt_tokens > 0
-          ? Math.round((item.cached_tokens / item.prompt_tokens) * 1000) / 10
+        promptTokens > 0
+          ? Math.round((cachedTokens / promptTokens) * 1000) / 10
           : null;
       const loadedMatch = loadedById.get(item.model_id);
       const isLocal = Boolean(loadedMatch) || isKnownLocalEngine(item.engine);
@@ -172,23 +185,27 @@ export function ModelPerfComparisonPanel({
         executionTier: isLocal ? "local" : "proxy",
         prefillTokS: prefill,
         decodeTokS: decode,
-        requestCount: item.request_count,
-        decodeP50: item.decode_tok_s_p50,
-        decodeP95: item.decode_tok_s_p95,
-        ttftP50: item.ttft_ms_p50,
-        ttftP95: item.ttft_ms_p95,
+        requestCount: finiteNumber(item.request_count) ?? 0,
+        decodeP50: finiteNumber(item.decode_tok_s_p50),
+        decodeP95: finiteNumber(item.decode_tok_s_p95),
+        ttftP50: finiteNumber(item.ttft_ms_p50),
+        ttftP95: finiteNumber(item.ttft_ms_p95),
         cacheHitPct,
-        evictionCount: item.eviction_count,
-        errorCount: item.error_count,
+        evictionCount: finiteNumber(item.eviction_count) ?? 0,
+        errorCount: finiteNumber(item.error_count) ?? 0,
         isWarmOnly: false,
       });
     }
 
     for (const model of loadedModels) {
       const warmDecode =
-        model.avg_generation_tps ?? model.warm_decode_tok_s ?? 0;
+        finiteNumber(model.avg_generation_tps) ??
+        finiteNumber(model.warm_decode_tok_s) ??
+        0;
       const warmPrefill =
-        model.avg_prefill_tps ?? model.warm_prefill_tok_s ?? 0;
+        finiteNumber(model.avg_prefill_tps) ??
+        finiteNumber(model.warm_prefill_tok_s) ??
+        0;
       const existing = byId.get(model.id);
       if (existing) {
         byId.set(model.id, {
@@ -228,7 +245,7 @@ export function ModelPerfComparisonPanel({
         b.decodeTokS - a.decodeTokS ||
         a.name.localeCompare(b.name),
     );
-  }, [inference.loaded_models, rollupQuery.data?.models]);
+  }, [loadedModelsInput, rollupQuery.data?.models]);
 
   const localRows = useMemo(
     () => rows.filter((row) => row.executionTier === "local"),
@@ -239,8 +256,10 @@ export function ModelPerfComparisonPanel({
     [rows],
   );
 
-  const decodeCeiling = inference.theoretical_decode_ceiling_tok_s ?? null;
-  const theoreticalBw = hardware.bandwidth.theoretical_gb_s;
+  const decodeCeiling = finiteNumber(
+    inference?.theoretical_decode_ceiling_tok_s,
+  );
+  const theoreticalBw = finiteNumber(hardware?.bandwidth?.theoretical_gb_s);
 
   return (
     <section

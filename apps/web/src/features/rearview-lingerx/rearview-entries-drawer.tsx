@@ -217,6 +217,7 @@ export function RearviewEntriesDrawer({
   }>({ key: "", entries: EMPTY_DRAWER_ENTRIES, hasMore: false });
   const [loadingMore, setLoadingMore] = useState(false);
   const requestSeqRef = useRef(0);
+  const loadingMoreInFlightRef = useRef(false);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -248,6 +249,7 @@ export function RearviewEntriesDrawer({
   useEffect(() => {
     if (awaitingDebounce) return;
     const seq = ++requestSeqRef.current;
+    loadingMoreInFlightRef.current = false;
     void client
       .entries({
         filter,
@@ -281,9 +283,12 @@ export function RearviewEntriesDrawer({
   const hasMore = pageState.key === requestKey && pageState.hasMore;
 
   const handleLoadMore = useCallback(() => {
-    if (loadingMore || loading || !hasMore) return;
+    if (loadingMoreInFlightRef.current || loadingMore || loading || !hasMore) {
+      return;
+    }
     const seq = requestSeqRef.current;
     const nextOffset = entries.length;
+    loadingMoreInFlightRef.current = true;
     setLoadingMore(true);
     void client
       .entries({
@@ -321,6 +326,7 @@ export function RearviewEntriesDrawer({
       })
       .finally(() => {
         if (requestSeqRef.current === seq) {
+          loadingMoreInFlightRef.current = false;
           setLoadingMore(false);
         }
       });

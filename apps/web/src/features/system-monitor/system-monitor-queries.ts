@@ -12,6 +12,8 @@ import { reportTeamHubAuthenticationRequired } from "@/features/teamhub/teamhub-
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
+import { finiteNumber } from "./system-monitor-format";
+
 type Schemas = components["schemas"];
 export type SystemTelemetryView = Schemas["SystemTelemetryView"];
 export type SystemTelemetrySnapshot = Schemas["SystemTelemetrySnapshot"];
@@ -81,7 +83,7 @@ export function systemTelemetryQueryOptions(
           params: { path: { computerId, tenantId } },
           signal,
         }),
-      ),
+      ).then(normalizeSystemTelemetryView),
     queryKey: systemTelemetryQueryKey(tenantId, computerId),
     refetchOnMount: "always",
     refetchOnWindowFocus: false,
@@ -323,6 +325,332 @@ export interface UseSystemTelemetryStreamOptions {
   readonly eventSourceFactory?: EventSourceFactory;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function requiredFinite(value: unknown, fallback = 0): number {
+  return finiteNumber(value) ?? fallback;
+}
+
+function optionalString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function requiredString(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function normalizeMemory(raw: unknown): SystemTelemetryMemory {
+  const mem = asRecord(raw);
+  const pressure = mem?.memory_pressure;
+  const pinnedSource = mem?.pinned_retrieval_source;
+  return {
+    total_bytes: requiredFinite(mem?.total_bytes, 0),
+    used_bytes: requiredFinite(mem?.used_bytes, 0),
+    recommended_working_set_bytes: finiteNumber(
+      mem?.recommended_working_set_bytes,
+    ),
+    model_weights_bytes: requiredFinite(mem?.model_weights_bytes, 0),
+    kv_cache_bytes: requiredFinite(mem?.kv_cache_bytes, 0),
+    compute_buffer_bytes: requiredFinite(mem?.compute_buffer_bytes, 0),
+    pinned_retrieval_bytes: finiteNumber(mem?.pinned_retrieval_bytes),
+    pinned_retrieval_source:
+      pinnedSource === "measured" ||
+      pinnedSource === "estimated" ||
+      pinnedSource === "unavailable"
+        ? pinnedSource
+        : null,
+    multimodal_bytes: finiteNumber(mem?.multimodal_bytes),
+    voice_bytes: finiteNumber(mem?.voice_bytes),
+    os_wired_bytes: finiteNumber(mem?.os_wired_bytes),
+    active_apps_bytes: requiredFinite(mem?.active_apps_bytes, 0),
+    compressed_bytes: finiteNumber(mem?.compressed_bytes),
+    free_headroom_bytes: requiredFinite(mem?.free_headroom_bytes, 0),
+    vram_total_bytes: finiteNumber(mem?.vram_total_bytes),
+    vram_used_bytes: finiteNumber(mem?.vram_used_bytes),
+    vram_free_bytes: finiteNumber(mem?.vram_free_bytes),
+    system_ram_total_bytes: requiredFinite(mem?.system_ram_total_bytes, 0),
+    system_ram_used_bytes: requiredFinite(mem?.system_ram_used_bytes, 0),
+    system_ram_available_bytes: requiredFinite(
+      mem?.system_ram_available_bytes,
+      0,
+    ),
+    memory_pressure:
+      pressure === "normal" || pressure === "warning" || pressure === "critical"
+        ? pressure
+        : null,
+    swap_used_bytes: finiteNumber(mem?.swap_used_bytes),
+    swap_total_bytes: finiteNumber(mem?.swap_total_bytes),
+    swap_io_mb_s: finiteNumber(mem?.swap_io_mb_s),
+  };
+}
+
+function normalizeBandwidth(
+  raw: unknown,
+): SystemTelemetryHardware["bandwidth"] {
+  const bw = asRecord(raw);
+  const source = bw?.source;
+  return {
+    effective_decode_gb_s: finiteNumber(bw?.effective_decode_gb_s),
+    theoretical_gb_s: finiteNumber(bw?.theoretical_gb_s),
+    utilization_pct: finiteNumber(bw?.utilization_pct),
+    source:
+      source === "estimated" || source === "spec" || source === "unavailable"
+        ? source
+        : "unavailable",
+  };
+}
+
+function normalizeDisk(raw: unknown): SystemTelemetryHardware["disk"] {
+  const disk = asRecord(raw);
+  return {
+    total_bytes: finiteNumber(disk?.total_bytes),
+    free_bytes: finiteNumber(disk?.free_bytes),
+    model_cache_bytes: finiteNumber(disk?.model_cache_bytes),
+    read_mb_s: finiteNumber(disk?.read_mb_s),
+    write_mb_s: finiteNumber(disk?.write_mb_s),
+  };
+}
+
+function normalizeCpu(raw: unknown): SystemTelemetryHardware["cpu"] {
+  const cpu = asRecord(raw);
+  const rawLoadAvg = cpu?.load_avg;
+  const loadAvg = Array.isArray(rawLoadAvg)
+    ? rawLoadAvg.filter(
+        (v): v is number => typeof v === "number" && Number.isFinite(v),
+      )
+    : undefined;
+  const rawClusters = cpu?.clusters;
+  const clusters: SystemTelemetryCpuCluster[] = Array.isArray(rawClusters)
+    ? rawClusters
+        .map((item) => asRecord(item))
+        .filter((item): item is Record<string, unknown> => item !== null)
+        .map((cluster, index) => {
+          const kind = cluster.kind;
+          return {
+            id: requiredString(cluster.id, `cluster-${index}`),
+            name: requiredString(cluster.name, ""),
+            kind:
+              kind === "super" ||
+              kind === "performance" ||
+              kind === "efficiency" ||
+              kind === "generic"
+                ? kind
+                : "generic",
+            cores: requiredFinite(cluster.cores, 0),
+            load_pct: finiteNumber(cluster.load_pct),
+            freq_ghz: finiteNumber(cluster.freq_ghz),
+          };
+        })
+    : [];
+  return {
+    total_cores: requiredFinite(cpu?.total_cores, 0),
+    logical_threads: finiteNumber(cpu?.logical_threads),
+    load_pct: finiteNumber(cpu?.load_pct),
+    ...(loadAvg ? { load_avg: loadAvg } : {}),
+    clusters,
+  };
+}
+
+function normalizeGpu(raw: unknown): SystemTelemetryHardware["gpu"] {
+  const gpu = asRecord(raw);
+  return {
+    util_pct: finiteNumber(gpu?.util_pct),
+    renderer_pct: finiteNumber(gpu?.renderer_pct),
+    tiler_pct: finiteNumber(gpu?.tiler_pct),
+    alloc_system_bytes: finiteNumber(gpu?.alloc_system_bytes),
+    in_use_system_bytes: finiteNumber(gpu?.in_use_system_bytes),
+    freq_mhz: finiteNumber(gpu?.freq_mhz),
+    max_freq_mhz: finiteNumber(gpu?.max_freq_mhz),
+    ane_util_pct: finiteNumber(gpu?.ane_util_pct),
+  };
+}
+
+function normalizePower(raw: unknown): SystemTelemetryHardware["power"] {
+  const power = asRecord(raw);
+  return {
+    package_w: finiteNumber(power?.package_w),
+    limit_w: finiteNumber(power?.limit_w),
+    cpu_w: finiteNumber(power?.cpu_w),
+    gpu_w: finiteNumber(power?.gpu_w),
+    ane_w: finiteNumber(power?.ane_w),
+  };
+}
+
+function normalizeThermal(raw: unknown): SystemTelemetryThermal {
+  const thermal = asRecord(raw);
+  const state = thermal?.state;
+  return {
+    soc_temp_c: finiteNumber(thermal?.soc_temp_c),
+    gpu_temp_c: finiteNumber(thermal?.gpu_temp_c),
+    throttle_temp_c: finiteNumber(thermal?.throttle_temp_c),
+    state:
+      state === "nominal" ||
+      state === "fair" ||
+      state === "serious" ||
+      state === "critical"
+        ? state
+        : null,
+    throttling: thermal?.throttling === true,
+    cpu_speed_limit_pct: finiteNumber(thermal?.cpu_speed_limit_pct),
+    throttle_reason: optionalString(thermal?.throttle_reason),
+    fan_rpm: finiteNumber(thermal?.fan_rpm),
+    fan_max_rpm: finiteNumber(thermal?.fan_max_rpm),
+    fan_pct: finiteNumber(thermal?.fan_pct),
+  };
+}
+
+function normalizeHardware(raw: unknown): SystemTelemetryHardware {
+  const hw = asRecord(raw);
+  const archKind = hw?.architecture;
+  const platform = hw?.platform;
+  const cpuArch = hw?.arch;
+  return {
+    architecture:
+      archKind === "uma" || archKind === "discrete" || archKind === "host"
+        ? archKind
+        : "host",
+    platform:
+      platform === "darwin" || platform === "linux" || platform === "windows"
+        ? platform
+        : "linux",
+    arch: cpuArch === "arm64" || cpuArch === "x86_64" ? cpuArch : "x86_64",
+    hostname: requiredString(hw?.hostname, ""),
+    chip_name: requiredString(hw?.chip_name, ""),
+    os_label: requiredString(hw?.os_label, ""),
+    gpu_name: optionalString(hw?.gpu_name),
+    gpu_core_count: finiteNumber(hw?.gpu_core_count),
+    ane_cores: finiteNumber(hw?.ane_cores),
+    memory: normalizeMemory(hw?.memory),
+    bandwidth: normalizeBandwidth(hw?.bandwidth),
+    disk: normalizeDisk(hw?.disk),
+    cpu: normalizeCpu(hw?.cpu),
+    gpu: normalizeGpu(hw?.gpu),
+    power: normalizePower(hw?.power),
+    thermal: normalizeThermal(hw?.thermal),
+  };
+}
+
+function normalizeBottleneck(raw: unknown): SystemTelemetryBottleneck {
+  const bn = asRecord(raw);
+  const sev = bn?.severity;
+  return {
+    kind: (typeof bn?.kind === "string" && bn.kind
+      ? bn.kind
+      : "idle") as SystemTelemetryBottleneck["kind"],
+    severity:
+      sev === "healthy" ||
+      sev === "info" ||
+      sev === "warning" ||
+      sev === "critical"
+        ? sev
+        : "healthy",
+    dominant_factor_pct: finiteNumber(bn?.dominant_factor_pct),
+    reason_code: requiredString(bn?.reason_code, "idle"),
+  };
+}
+
+function normalizeInference(raw: unknown): SystemTelemetryInference {
+  const inf = asRecord(raw);
+  const loadedModels = Array.isArray(inf?.loaded_models)
+    ? inf.loaded_models.filter((item): item is SystemTelemetryLoadedModel =>
+        Boolean(item && typeof item === "object"),
+      )
+    : [];
+  const slots = Array.isArray(inf?.slots)
+    ? inf.slots.filter((item): item is SystemTelemetrySlot =>
+        Boolean(item && typeof item === "object"),
+      )
+    : [];
+  const requests = Array.isArray(inf?.requests)
+    ? inf.requests.filter((item): item is SystemTelemetryRequest =>
+        Boolean(item && typeof item === "object"),
+      )
+    : [];
+  return {
+    ttft_live_ms: finiteNumber(inf?.ttft_live_ms),
+    ttft_p50_ms: finiteNumber(inf?.ttft_p50_ms),
+    ttft_p95_ms: finiteNumber(inf?.ttft_p95_ms),
+    prefill_tok_s: requiredFinite(inf?.prefill_tok_s, 0),
+    decode_tok_s: requiredFinite(inf?.decode_tok_s, 0),
+    theoretical_decode_ceiling_tok_s: finiteNumber(
+      inf?.theoretical_decode_ceiling_tok_s,
+    ),
+    bandwidth_efficiency_pct: finiteNumber(inf?.bandwidth_efficiency_pct),
+    active_requests_count: requiredFinite(inf?.active_requests_count, 0),
+    queued_requests_count: requiredFinite(inf?.queued_requests_count, 0),
+    requests_deferred: finiteNumber(inf?.requests_deferred),
+    active_slots: requiredFinite(inf?.active_slots, 0),
+    total_slots: requiredFinite(inf?.total_slots, 0),
+    kv_cache_used_pct: finiteNumber(inf?.kv_cache_used_pct),
+    kv_cache_usage_ratio: finiteNumber(inf?.kv_cache_usage_ratio),
+    kv_cache_tokens_used: requiredFinite(inf?.kv_cache_tokens_used, 0),
+    kv_cache_tokens_capacity: requiredFinite(inf?.kv_cache_tokens_capacity, 0),
+    prefix_cache_hit_rate_pct: finiteNumber(inf?.prefix_cache_hit_rate_pct),
+    total_tokens_session: requiredFinite(inf?.total_tokens_session, 0),
+    loaded_models: loadedModels,
+    slots,
+    requests,
+    bottleneck: normalizeBottleneck(inf?.bottleneck),
+  };
+}
+
+/**
+ * Normalizes a partial or null-nested system telemetry snapshot at the API/SSE
+ * boundary so missing hardware sensors or warmup frames never crash the UI.
+ */
+export function normalizeSystemTelemetrySnapshot(
+  raw: unknown,
+): SystemTelemetrySnapshot {
+  const snap = asRecord(raw);
+  const history = Array.isArray(snap?.history)
+    ? snap.history.filter((item): item is SystemTelemetryHistorySample =>
+        Boolean(item && typeof item === "object"),
+      )
+    : undefined;
+  const events = Array.isArray(snap?.events)
+    ? snap.events.filter((item): item is SystemTelemetryEvent =>
+        Boolean(item && typeof item === "object"),
+      )
+    : undefined;
+  return {
+    observed_at: requiredString(snap?.observed_at, ""),
+    sample_interval_ms: finiteNumber(snap?.sample_interval_ms),
+    hardware: normalizeHardware(snap?.hardware),
+    inference: normalizeInference(snap?.inference),
+    ...(history !== undefined ? { history } : {}),
+    ...(typeof snap?.history_delta === "boolean"
+      ? { history_delta: snap.history_delta }
+      : {}),
+    ...(events !== undefined ? { events } : {}),
+    ...(typeof snap?.events_delta === "boolean"
+      ? { events_delta: snap.events_delta }
+      : {}),
+  };
+}
+
+export function normalizeSystemTelemetryView(
+  view: SystemTelemetryView,
+): SystemTelemetryView {
+  if (!view || typeof view !== "object") {
+    return view;
+  }
+  const rawTelemetry = view.telemetry;
+  if (!rawTelemetry || typeof rawTelemetry !== "object") {
+    return {
+      ...view,
+      telemetry: null,
+    };
+  }
+  return {
+    ...view,
+    telemetry: normalizeSystemTelemetrySnapshot(rawTelemetry),
+  };
+}
+
 function parseTelemetryEvent(data: string): SystemTelemetryView | null {
   try {
     const parsed: unknown = JSON.parse(data);
@@ -333,7 +661,7 @@ function parseTelemetryEvent(data: string): SystemTelemetryView | null {
       "online" in parsed &&
       "supported" in parsed
     ) {
-      return parsed as SystemTelemetryView;
+      return normalizeSystemTelemetryView(parsed as SystemTelemetryView);
     }
     return null;
   } catch {
@@ -344,36 +672,36 @@ function parseTelemetryEvent(data: string): SystemTelemetryView | null {
 function synthesizeHistorySample(
   snap: SystemTelemetrySnapshot,
 ): SystemTelemetryHistorySample {
-  const parsedTs = Date.parse(snap.observed_at);
+  const parsedTs = Date.parse(snap?.observed_at ?? "");
   const tsMs =
     Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : Date.now();
-  const totalBytes = snap.hardware.memory.total_bytes;
+  const hardware = snap?.hardware;
+  const memory = hardware?.memory;
+  const inference = snap?.inference;
+  const totalBytes = finiteNumber(memory?.total_bytes) ?? 0;
+  const usedBytes = finiteNumber(memory?.used_bytes) ?? 0;
   const memPct =
     totalBytes > 0
       ? Math.min(
           100,
-          Math.max(
-            0,
-            Math.round((snap.hardware.memory.used_bytes / totalBytes) * 1000) /
-              10,
-          ),
+          Math.max(0, Math.round((usedBytes / totalBytes) * 1000) / 10),
         )
       : 0;
   return {
     timestamp_ms: tsMs,
-    decode_tok_s: snap.inference.decode_tok_s,
-    prefill_tok_s: snap.inference.prefill_tok_s,
-    ttft_ms: snap.inference.ttft_live_ms ?? null,
+    decode_tok_s: finiteNumber(inference?.decode_tok_s) ?? 0,
+    prefill_tok_s: finiteNumber(inference?.prefill_tok_s) ?? 0,
+    ttft_ms: finiteNumber(inference?.ttft_live_ms),
     memory_used_pct: memPct,
-    swap_used_bytes: snap.hardware.memory.swap_used_bytes ?? null,
-    gpu_util_pct: snap.hardware.gpu.util_pct ?? null,
+    swap_used_bytes: finiteNumber(memory?.swap_used_bytes),
+    gpu_util_pct: finiteNumber(hardware?.gpu?.util_pct),
     system_power_w:
-      snap.hardware.power.package_w ?? snap.hardware.power.gpu_w ?? null,
+      finiteNumber(hardware?.power?.package_w) ??
+      finiteNumber(hardware?.power?.gpu_w),
     gpu_temp_c:
-      snap.hardware.thermal.gpu_temp_c ??
-      snap.hardware.thermal.soc_temp_c ??
-      null,
-    active_slots: snap.inference.active_slots,
+      finiteNumber(hardware?.thermal?.gpu_temp_c) ??
+      finiteNumber(hardware?.thermal?.soc_temp_c),
+    active_slots: finiteNumber(inference?.active_slots) ?? 0,
   };
 }
 
@@ -386,10 +714,11 @@ export function mergeTelemetryViewDelta(
   previous: SystemTelemetryView | null,
   incoming: SystemTelemetryView,
 ): SystemTelemetryView {
+  const normalizedIncoming = normalizeSystemTelemetryView(incoming);
   const prevTel = previous?.telemetry;
-  const nextTel = incoming.telemetry;
+  const nextTel = normalizedIncoming.telemetry;
   if (!nextTel) {
-    return incoming;
+    return normalizedIncoming;
   }
 
   let mergedHistory: SystemTelemetryHistorySample[];
@@ -397,10 +726,14 @@ export function mergeTelemetryViewDelta(
     if (nextTel.history_delta && prevTel?.history?.length) {
       const byTs = new Map<number, SystemTelemetryHistorySample>();
       for (const sample of prevTel.history) {
-        byTs.set(sample.timestamp_ms, sample);
+        if (sample && typeof sample === "object") {
+          byTs.set(sample.timestamp_ms, sample);
+        }
       }
       for (const sample of nextTel.history) {
-        byTs.set(sample.timestamp_ms, sample);
+        if (sample && typeof sample === "object") {
+          byTs.set(sample.timestamp_ms, sample);
+        }
       }
       mergedHistory = [...byTs.values()]
         .sort((a, b) => a.timestamp_ms - b.timestamp_ms)
@@ -410,7 +743,12 @@ export function mergeTelemetryViewDelta(
     }
   } else {
     // Graceful client-side rolling fallback for older Daemons without history[].
-    const prior = prevTel?.history ?? [];
+    const prior = Array.isArray(prevTel?.history)
+      ? prevTel.history.filter(
+          (sample): sample is SystemTelemetryHistorySample =>
+            Boolean(sample && typeof sample === "object"),
+        )
+      : [];
     const synthetic = synthesizeHistorySample(nextTel);
     const last = prior[prior.length - 1];
     mergedHistory =
@@ -431,11 +769,15 @@ export function mergeTelemetryViewDelta(
       mergedEvents = nextTel.events.slice(-MAX_INCIDENT_EVENTS);
     }
   } else {
-    mergedEvents = prevTel?.events ?? [];
+    mergedEvents = Array.isArray(prevTel?.events)
+      ? prevTel.events.filter((ev): ev is SystemTelemetryEvent =>
+          Boolean(ev && typeof ev === "object"),
+        )
+      : [];
   }
 
   return {
-    ...incoming,
+    ...normalizedIncoming,
     telemetry: {
       ...nextTel,
       history: mergedHistory,

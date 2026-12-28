@@ -13,6 +13,7 @@ import { useTranslation } from "@/i18n/use-translation";
 
 import {
   clampPct,
+  finiteNumber,
   formatInteger,
   formatMs,
   formatRate,
@@ -41,9 +42,9 @@ function stageBadgeTone(
 }
 
 function resolveDisplayedSlots(
-  inference: SystemTelemetryInference,
+  inference: SystemTelemetryInference | null | undefined,
 ): readonly SystemTelemetrySlot[] {
-  const slots = Array.isArray(inference.slots)
+  const slots = Array.isArray(inference?.slots)
     ? inference.slots.filter((slot): slot is SystemTelemetrySlot =>
         Boolean(slot && typeof slot === "object"),
       )
@@ -51,51 +52,49 @@ function resolveDisplayedSlots(
   if (slots.length > 0) {
     return slots.slice(0, 8);
   }
-  if (!(inference.total_slots > 0)) {
+  const totalSlots = finiteNumber(inference?.total_slots) ?? 0;
+  if (!(totalSlots > 0)) {
     return [];
   }
-  const requests = Array.isArray(inference.requests)
+  const requests = Array.isArray(inference?.requests)
     ? inference.requests.filter((request): request is SystemTelemetryRequest =>
         Boolean(request && typeof request === "object"),
       )
     : [];
-  const loadedModels = Array.isArray(inference.loaded_models)
+  const loadedModels = Array.isArray(inference?.loaded_models)
     ? inference.loaded_models.filter(
         (model): model is NonNullable<typeof model> =>
           Boolean(model && typeof model === "object"),
       )
     : [];
-  return Array.from(
-    { length: Math.min(8, inference.total_slots) },
-    (_, index) => {
-      const matchingReq = requests.find(
-        (request) =>
-          request.slot_id === index &&
-          (request.stage === "prefilling" || request.stage === "decoding"),
-      );
-      return {
-        id: index,
-        model_id: matchingReq?.model_id ?? loadedModels[0]?.id ?? "local",
-        busy: Boolean(matchingReq),
-        n_ctx: loadedModels[0]?.context_window ?? null,
-        prompt_tokens: matchingReq?.prompt_tokens ?? null,
-        prompt_processed: matchingReq?.prompt_processed ?? null,
-        cached_prompt_tokens: matchingReq?.cached_prompt_tokens ?? null,
-        decoded_tokens: matchingReq?.decoded_tokens ?? null,
-        live_decode_tok_s: matchingReq?.live_decode_tok_s ?? null,
-        client: matchingReq?.client ?? null,
-      };
-    },
-  );
+  return Array.from({ length: Math.min(8, totalSlots) }, (_, index) => {
+    const matchingReq = requests.find(
+      (request) =>
+        request.slot_id === index &&
+        (request.stage === "prefilling" || request.stage === "decoding"),
+    );
+    return {
+      id: index,
+      model_id: matchingReq?.model_id ?? loadedModels[0]?.id ?? "local",
+      busy: Boolean(matchingReq),
+      n_ctx: loadedModels[0]?.context_window ?? null,
+      prompt_tokens: matchingReq?.prompt_tokens ?? null,
+      prompt_processed: matchingReq?.prompt_processed ?? null,
+      cached_prompt_tokens: matchingReq?.cached_prompt_tokens ?? null,
+      decoded_tokens: matchingReq?.decoded_tokens ?? null,
+      live_decode_tok_s: matchingReq?.live_decode_tok_s ?? null,
+      client: matchingReq?.client ?? null,
+    };
+  });
 }
 
 export function InferenceLedgerPanel({
   inference,
 }: {
-  readonly inference: SystemTelemetryInference;
+  readonly inference: SystemTelemetryInference | null | undefined;
 }) {
   const { language, t } = useTranslation();
-  const requests = Array.isArray(inference.requests)
+  const requests = Array.isArray(inference?.requests)
     ? inference.requests.filter((request): request is SystemTelemetryRequest =>
         Boolean(request && typeof request === "object"),
       )
@@ -155,12 +154,12 @@ function SlotStripGrid({
   language,
   slots,
 }: {
-  readonly inference: SystemTelemetryInference;
+  readonly inference: SystemTelemetryInference | null | undefined;
   readonly language: Language;
   readonly slots: readonly SystemTelemetrySlot[];
 }) {
   const { t } = useTranslation();
-  const deferredCount = inference.requests_deferred ?? 0;
+  const deferredCount = finiteNumber(inference?.requests_deferred) ?? 0;
 
   const safeSlots = Array.isArray(slots)
     ? slots.filter((slot): slot is SystemTelemetrySlot =>
@@ -199,20 +198,23 @@ function SlotStripGrid({
     <div className="mt-3 space-y-2">
       <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
         {safeSlots.map((slot) => {
-          const loadedModels = Array.isArray(inference.loaded_models)
+          const loadedModels = Array.isArray(inference?.loaded_models)
             ? inference.loaded_models.filter(
                 (model): model is NonNullable<typeof model> =>
                   Boolean(model && typeof model === "object"),
               )
             : [];
+          const slotNCtx = finiteNumber(slot.n_ctx);
+          const modelCtx = finiteNumber(
+            loadedModels.find((model) => model.id === slot.model_id)
+              ?.context_window,
+          );
           const cap =
-            slot.n_ctx && slot.n_ctx > 0
-              ? slot.n_ctx
-              : (loadedModels.find((model) => model.id === slot.model_id)
-                  ?.context_window ?? 32_768);
-          const cached = slot.cached_prompt_tokens ?? 0;
-          const processed = slot.prompt_processed ?? 0;
-          const decoded = slot.decoded_tokens ?? 0;
+            slotNCtx && slotNCtx > 0 ? slotNCtx : (modelCtx ?? 32_768);
+          const cached = finiteNumber(slot.cached_prompt_tokens) ?? 0;
+          const processed = finiteNumber(slot.prompt_processed) ?? 0;
+          const decoded = finiteNumber(slot.decoded_tokens) ?? 0;
+          const liveDecode = finiteNumber(slot.live_decode_tok_s);
           const cachedPct = clampPct((cached / Math.max(1, cap)) * 100);
           const prefillPct = clampPct(
             (Math.max(0, processed - cached) / Math.max(1, cap)) * 100,
@@ -221,10 +223,10 @@ function SlotStripGrid({
 
           const statusDetail = !slot.busy
             ? t(m.slotIdle)
-            : slot.live_decode_tok_s != null && slot.live_decode_tok_s > 0
-              ? `${slot.client ? `${slot.client} · ` : ""}${formatRate(slot.live_decode_tok_s, language)} ${t(m.tokPerSec)}`
+            : liveDecode != null && liveDecode > 0
+              ? `${slot.client ? `${slot.client} \u00b7 ` : ""}${formatRate(liveDecode, language)} ${t(m.tokPerSec)}`
               : slot.client
-                ? `${slot.client} · ${t(m.slotPrefilling)}`
+                ? `${slot.client} \u00b7 ${t(m.slotPrefilling)}`
                 : t(m.slotBusy);
 
           return (
@@ -310,22 +312,21 @@ function RequestLedgerRow({
             ? t(m.stageCompleted)
             : String(request.stage ?? "");
 
-  const gw = Math.max(0, request.gateway_ms);
-  const pre = Math.max(0, request.prefill_ms);
-  const dec = Math.max(0, request.decode_ms);
+  const gw = Math.max(0, finiteNumber(request.gateway_ms) ?? 0);
+  const pre = Math.max(0, finiteNumber(request.prefill_ms) ?? 0);
+  const dec = Math.max(0, finiteNumber(request.decode_ms) ?? 0);
   const barTotal = Math.max(1, gw + pre + dec);
+  const promptTokens = finiteNumber(request.prompt_tokens) ?? 0;
+  const cachedPromptTokens = finiteNumber(request.cached_prompt_tokens) ?? 0;
   const cachedRatio =
-    request.prompt_tokens > 0 && request.cached_prompt_tokens > 0
-      ? Math.min(
-          1,
-          Math.max(0, request.cached_prompt_tokens / request.prompt_tokens),
-        )
+    promptTokens > 0 && cachedPromptTokens > 0
+      ? Math.min(1, Math.max(0, cachedPromptTokens / promptTokens))
       : 0;
   const cachedPre = pre * cachedRatio;
   const freshPre = Math.max(0, pre - cachedPre);
   const prefixHitPct =
-    request.prompt_tokens > 0
-      ? Math.round((request.cached_prompt_tokens / request.prompt_tokens) * 100)
+    promptTokens > 0
+      ? Math.round((cachedPromptTokens / promptTokens) * 100)
       : null;
 
   return (

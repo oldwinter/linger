@@ -1,15 +1,25 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { InferenceLedgerPanel } from "./inference-ledger-panel";
 import { MagpieCockpit } from "./magpie-cockpit";
+import { MemoryPoolPanel } from "./memory-pool-panel";
+import { ModelPerfComparisonPanel } from "./model-perf-comparison-panel";
 import { SiliconInspectorPanel } from "./silicon-inspector-panel";
-import type {
-  SystemTelemetryInference,
-  SystemTelemetrySnapshot,
+import {
+  mergeTelemetryViewDelta,
+  normalizeSystemTelemetrySnapshot,
+  normalizeSystemTelemetryView,
+  systemTelemetryPerfRollupPath,
+  type SystemTelemetryInference,
+  type SystemTelemetrySnapshot,
+  type SystemTelemetryView,
 } from "./system-monitor-queries";
 
 const GiB = 1024 ** 3;
@@ -220,5 +230,242 @@ describe("system-monitor chaos resilience (#593)", () => {
       screen.getByText(zhCN.systemMonitor.bottleneckMemoryBwBound),
     ).toBeVisible();
     expect(screen.queryByText("memory_bandwidth")).toBeNull();
+  });
+
+  it("survives null hardware sub-objects (power, thermal, gpu, disk, bandwidth) without crashing (#3035)", () => {
+    const base = makeSnapshot(makeInference(), "healthy");
+    const nullSubObjectsSnapshot = {
+      ...base,
+      hardware: {
+        ...base.hardware,
+        bandwidth: null,
+        disk: null,
+        gpu: null,
+        power: null,
+        thermal: null,
+      },
+    } as unknown as SystemTelemetrySnapshot;
+
+    // 1. Direct component rendering (bypassing query boundary) must not throw.
+    const { container } = render(
+      <MagpieCockpit snapshot={nullSubObjectsSnapshot} />,
+    );
+    expect(container.querySelector('[data-cockpit="magpie"]')).not.toBeNull();
+    expect(screen.getByText("Unavailable on this host")).toBeVisible();
+    expect(screen.getByText("Unavailable (rootless)")).toBeVisible();
+    expect(screen.getByText("Passive / Unavailable")).toBeVisible();
+    expect(container.textContent).not.toContain("NaN");
+    expect(container.textContent).not.toContain("undefined");
+    cleanup();
+
+    // 2. Verbose SiliconInspectorPanel renders sensor fallbacks safely.
+    render(
+      <SiliconInspectorPanel
+        hardware={nullSubObjectsSnapshot.hardware}
+        inference={nullSubObjectsSnapshot.inference}
+        verbose
+      />,
+    );
+    expect(screen.getByText(/Apple M6/i)).toBeVisible();
+    expect(screen.getAllByText("Unavailable").length).toBeGreaterThanOrEqual(4);
+    cleanup();
+
+    // 3. ModelPerfComparisonPanel survives null hardware.bandwidth safely.
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", systemTelemetryPerfRollupPath, () => ({
+      computer_id: "comp-1",
+      models: [],
+      online: true,
+      supported: true,
+      window: "7d",
+    }));
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ModelPerfComparisonPanel
+            client={runtime.client}
+            computerId="comp-1"
+            hardware={nullSubObjectsSnapshot.hardware}
+            inference={nullSubObjectsSnapshot.inference}
+            tenantId="tenant-1"
+          />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText("Model Throughput & Rollup")).toBeVisible();
+    cleanup();
+
+    // 4. Query/SSE boundary normalizer + delta synthesis handles null sub-objects cleanly.
+    const rawView: SystemTelemetryView = {
+      computer_id: "comp-1",
+      display_name: "Mac Studio",
+      online: true,
+      supported: true,
+      telemetry: nullSubObjectsSnapshot,
+      viewer_is_owner: true,
+    };
+    const merged = mergeTelemetryViewDelta(null, rawView);
+    expect(merged.telemetry?.hardware.power.package_w).toBeNull();
+    expect(merged.telemetry?.hardware.thermal.gpu_temp_c).toBeNull();
+    expect(merged.telemetry?.hardware.gpu.util_pct).toBeNull();
+    expect(merged.telemetry?.hardware.disk.free_bytes).toBeNull();
+    expect(merged.telemetry?.hardware.bandwidth.source).toBe("unavailable");
+    expect(merged.telemetry?.history).toHaveLength(1);
+    expect(merged.telemetry?.history?.[0]?.system_power_w).toBeNull();
+    expect(merged.telemetry?.history?.[0]?.gpu_temp_c).toBeNull();
+  });
+
+  it("survives empty hardware: {} with all nested keys omitted (#3035)", () => {
+    const emptyHardwareSnap = {
+      hardware: {},
+      inference: makeInference(),
+      observed_at: "2026-12-28T00:00:00Z",
+    } as unknown as SystemTelemetrySnapshot;
+
+    const { container } = render(
+      <MagpieCockpit snapshot={emptyHardwareSnap} />,
+    );
+    expect(container.querySelector('[data-cockpit="magpie"]')).not.toBeNull();
+    expect(container.textContent).toContain("\u2014");
+    expect(container.textContent).not.toContain("NaN");
+    expect(container.textContent).not.toContain("undefined");
+    cleanup();
+
+    const normalized = normalizeSystemTelemetrySnapshot(emptyHardwareSnap);
+    const { container: normContainer } = render(
+      <MagpieCockpit snapshot={normalized} />,
+    );
+    expect(
+      normContainer.querySelector('[data-cockpit="magpie"]'),
+    ).not.toBeNull();
+    expect(normContainer.textContent).toContain("\u2014");
+    expect(normContainer.textContent).not.toContain("NaN");
+  });
+
+  it("survives hardware: null and partial warmup snapshots with NaN fields (#3035)", () => {
+    const warmupSnapshot = {
+      events: null,
+      hardware: null,
+      history: [{ decode_tok_s: Number.NaN, ttft_ms: Number.NaN }],
+      inference: {
+        active_requests_count: Number.NaN,
+        active_slots: Number.NaN,
+        bottleneck: null,
+        decode_tok_s: Number.NaN,
+        loaded_models: null,
+        prefill_tok_s: Number.NaN,
+        requests: null,
+        slots: null,
+        total_slots: Number.NaN,
+        total_tokens_session: Number.NaN,
+      },
+      observed_at: "2026-12-28T00:00:00Z",
+    } as unknown as SystemTelemetrySnapshot;
+
+    // Direct render with raw warmup payload
+    const { container } = render(<MagpieCockpit snapshot={warmupSnapshot} />);
+    expect(container.querySelector('[data-cockpit="magpie"]')).not.toBeNull();
+    expect(container.textContent).toContain("\u2014");
+    expect(container.textContent).not.toContain("NaN");
+    expect(container.textContent).not.toContain("undefined");
+    cleanup();
+
+    // Direct MemoryPoolPanel with null hardware and null inference
+    const { container: memContainer } = render(
+      <MemoryPoolPanel hardware={null} inference={null} />,
+    );
+    expect(memContainer.textContent).toContain("\u2014");
+    expect(memContainer.textContent).not.toContain("NaN");
+    cleanup();
+
+    // Normalized boundary view preserves valid fallback structure
+    const normalizedView = normalizeSystemTelemetryView({
+      computer_id: "comp-warmup",
+      display_name: "Warming Mac",
+      online: true,
+      supported: true,
+      telemetry: warmupSnapshot,
+      viewer_is_owner: true,
+    });
+    expect(normalizedView.telemetry?.hardware.architecture).toBe("host");
+    expect(normalizedView.telemetry?.inference.bottleneck.kind).toBe("idle");
+    const { container: normContainer } = render(
+      <MagpieCockpit snapshot={normalizedView.telemetry!} />,
+    );
+    expect(normContainer.textContent).not.toContain("NaN");
+  });
+
+  it("preserves full Apple Silicon telemetry metrics without regression after normalization (#3035)", () => {
+    const base = makeSnapshot(
+      makeInference({
+        active_requests_count: 2,
+        active_slots: 2,
+        bandwidth_efficiency_pct: 78,
+        decode_tok_s: 54.6,
+        kv_cache_used_pct: 35,
+        prefill_tok_s: 420.5,
+        total_slots: 4,
+        total_tokens_session: 12_345,
+        ttft_live_ms: 88,
+        ttft_p50_ms: 81,
+        ttft_p95_ms: 124,
+      }),
+      "healthy",
+    );
+    const appleSilicon: SystemTelemetrySnapshot = {
+      ...base,
+      hardware: {
+        ...base.hardware,
+        chip_name: "Apple M4 Pro",
+        os_label: "macOS 26.0",
+        power: {
+          ane_w: 1.4,
+          cpu_w: 8.2,
+          gpu_w: 16.5,
+          limit_w: 60,
+          package_w: 26.1,
+        },
+        thermal: {
+          cpu_speed_limit_pct: 100,
+          fan_max_rpm: 4800,
+          fan_pct: 32,
+          fan_rpm: 1500,
+          gpu_temp_c: 58,
+          soc_temp_c: 56,
+          state: "nominal",
+          throttle_temp_c: 100,
+          throttling: false,
+        },
+      },
+    };
+
+    const normalizedView = normalizeSystemTelemetryView({
+      computer_id: "comp-m4",
+      display_name: "Mac Studio M4 Pro",
+      online: true,
+      supported: true,
+      telemetry: appleSilicon,
+      viewer_is_owner: true,
+    });
+
+    const { container } = render(
+      <MagpieCockpit snapshot={normalizedView.telemetry!} />,
+    );
+    expect(screen.getByText("Unified Memory Pool")).toBeVisible();
+    expect(screen.getByText("54.6")).toBeVisible();
+    expect(screen.getByText("12,345")).toBeVisible();
+    expect(screen.getByText("26.1 / 60 W")).toBeVisible();
+    expect(screen.getByText("58\u00b0C / 100\u00b0C")).toBeVisible();
+    expect(screen.getByText(/GPU 16\.5W/i)).toBeVisible();
+    expect(screen.getByText(/1,500 \/ 4,800 RPM/i)).toBeVisible();
+    expect(
+      container.querySelector("[data-working-set-marker]"),
+    ).toBeInTheDocument();
+    expect(
+      container.querySelector("[data-bandwidth-estimated]"),
+    ).toHaveTextContent("est.");
   });
 });

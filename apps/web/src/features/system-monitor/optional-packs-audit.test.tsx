@@ -522,4 +522,203 @@ describe("OptionalPacksAuditSection in NetworkActivityPanel", () => {
     expect(auditBox.textContent).not.toContain("fp:");
     expect(auditBox.textContent).not.toContain("· —");
   });
+
+  it("locks Review & install, Confirm & download, and Cancel against rapid double-clicks and releases after rejection and success (#3036)", async () => {
+    const voicePlan: OptionalPackPlanView = {
+      packId: "voice",
+      label: "Voice Calls & Meeting Recorder",
+      description: "Voice runtime",
+      mode: "expert",
+      required: false,
+      version: "0.16.20",
+      target: "darwin-arm64",
+      primaryDomain: "github.com",
+      primaryUrl: "https://github.com/oldwinter/linger/voice.tar.zst",
+      mirrorDomains: [],
+      mirrorUrls: [],
+      sizeBytes: 20_000_000,
+      sha256: "a".repeat(64),
+      format: "tar.zst",
+      extractTo: "extensions/voice",
+      ed25519Verified: true,
+      requiresCodesignVerification: false,
+    };
+
+    const snapshot: OptionalPacksSnapshotView = {
+      profile: "slim",
+      target: "darwin-arm64",
+      packs: [
+        {
+          id: "voice",
+          label: "Voice Calls & Meeting Recorder",
+          description: "Voice runtime",
+          mode: "expert",
+          required: false,
+          state: "not-installed",
+          supported: true,
+          extractTo: "extensions/voice",
+          requiresCodesignVerification: false,
+        },
+        {
+          id: "computer-use",
+          label: "Computer-Use & Browser Agent",
+          description: "Browser agent",
+          mode: "expert",
+          required: false,
+          state: "downloading",
+          supported: true,
+          extractTo: "extensions/computer-use",
+          requiresCodesignVerification: true,
+        },
+      ],
+      installAudit: null,
+      downloadHistory: [],
+    };
+
+    let rejectPreview!: (err: Error) => void;
+    let resolvePreview!: (plan: OptionalPackPlanView | null) => void;
+    const previewInstall = vi
+      .fn<
+        (
+          packId: "voice" | "computer-use" | "windows-shell",
+        ) => Promise<OptionalPackPlanView | null>
+      >()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectPreview = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolvePreview = resolve;
+          }),
+      );
+
+    let rejectInstall!: (err: Error) => void;
+    let resolveInstall!: (val: unknown) => void;
+    const install = vi
+      .fn<
+        (
+          packId: "voice" | "computer-use" | "windows-shell",
+          confirmed: boolean,
+        ) => Promise<unknown>
+      >()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectInstall = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveInstall = resolve;
+          }),
+      );
+
+    let rejectCancel!: (err: Error) => void;
+    let resolveCancel!: (val: boolean) => void;
+    const cancel = vi
+      .fn<
+        (packId: "voice" | "computer-use" | "windows-shell") => Promise<boolean>
+      >()
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectCancel = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveCancel = resolve;
+          }),
+      );
+
+    (window as TestDesktopWindow).lingerDesktop = {
+      optionalPacks: {
+        getSnapshot: vi.fn(async () => snapshot),
+        previewInstall,
+        install,
+        cancel,
+      },
+    };
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <OptionalPacksAuditSection local />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const section = await screen.findByTestId("optional-packs-audit");
+
+    // 1. Rapid double-click on Review & install -> 1 IPC call; unlocks after rejection and succeeds next.
+    const reviewBtn = within(section).getByRole("button", {
+      name: "Review & install Voice Calls & Meeting Recorder",
+    });
+    fireEvent.click(reviewBtn);
+    fireEvent.click(reviewBtn);
+    await waitFor(() => expect(previewInstall).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(previewInstall).toHaveBeenCalledTimes(1);
+
+    rejectPreview(new Error("preview network blip"));
+    await screen.findByRole("alert");
+
+    fireEvent.click(reviewBtn);
+    fireEvent.click(reviewBtn);
+    await waitFor(() => expect(previewInstall).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(previewInstall).toHaveBeenCalledTimes(2);
+    resolvePreview(voicePlan);
+
+    // 2. Rapid double-click on Confirm & download -> 1 IPC call; unlocks after rejection and succeeds next.
+    const previewBox = await screen.findByTestId("pack-install-preview");
+    const confirmBtn = within(previewBox).getByRole("button", {
+      name: "Confirm & download",
+    });
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(install).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(install).toHaveBeenCalledTimes(1);
+
+    rejectInstall(new Error("download failed"));
+    await screen.findByRole("alert");
+
+    fireEvent.click(confirmBtn);
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(install).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(install).toHaveBeenCalledTimes(2);
+    resolveInstall({ ...snapshot.packs[0]!, state: "installed" });
+    await waitFor(() =>
+      expect(screen.queryByTestId("pack-install-preview")).toBeNull(),
+    );
+
+    // 3. Rapid double-click on Cancel -> 1 IPC call; unlocks after rejection and succeeds next.
+    const cancelBtn = within(section).getByRole("button", {
+      name: "Cancel installing Computer-Use & Browser Agent",
+    });
+    fireEvent.click(cancelBtn);
+    fireEvent.click(cancelBtn);
+    await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    rejectCancel(new Error("cancel failed"));
+    await waitFor(() => expect(cancelBtn).not.toBeDisabled());
+
+    fireEvent.click(cancelBtn);
+    fireEvent.click(cancelBtn);
+    await waitFor(() => expect(cancel).toHaveBeenCalledTimes(2));
+    await Promise.resolve();
+    expect(cancel).toHaveBeenCalledTimes(2);
+    resolveCancel(true);
+    await waitFor(() => expect(cancelBtn).not.toBeDisabled());
+  });
 });

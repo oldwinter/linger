@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
@@ -307,6 +307,9 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
     null,
   );
   const [actionError, setActionError] = useState<string | null>(null);
+  const previewInFlightRef = useRef(false);
+  const installInFlightRef = useRef(false);
+  const cancelInFlightRef = useRef(false);
 
   const snapshotQuery = useQuery({
     queryKey: ["optional-packs-audit", local],
@@ -331,6 +334,9 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
     onError: (err: unknown) => {
       setActionError(err instanceof Error ? err.message : String(err));
     },
+    onSettled: () => {
+      previewInFlightRef.current = false;
+    },
   });
 
   const installMutation = useMutation({
@@ -348,17 +354,66 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
     onError: (err: unknown) => {
       setActionError(err instanceof Error ? err.message : String(err));
     },
+    onSettled: () => {
+      installInFlightRef.current = false;
+    },
   });
 
   const cancelMutation = useMutation({
     mutationFn: async (packId: "voice" | "computer-use" | "windows-shell") =>
       Boolean(await bridge?.cancel?.(packId)),
     onSettled: () => {
+      cancelInFlightRef.current = false;
       void queryClient.invalidateQueries({
         queryKey: ["optional-packs-audit"],
       });
     },
   });
+
+  function handlePreviewInstall(
+    packId: "voice" | "computer-use" | "windows-shell",
+  ) {
+    if (previewInFlightRef.current || previewMutation.isPending) {
+      return;
+    }
+    previewInFlightRef.current = true;
+    try {
+      previewMutation.mutate(packId);
+    } catch (err) {
+      previewInFlightRef.current = false;
+      throw err;
+    }
+  }
+
+  function handleInstallPack(
+    packId: "voice" | "computer-use" | "windows-shell",
+  ) {
+    if (installInFlightRef.current || installMutation.isPending) {
+      return;
+    }
+    installInFlightRef.current = true;
+    try {
+      installMutation.mutate(packId);
+    } catch (err) {
+      installInFlightRef.current = false;
+      throw err;
+    }
+  }
+
+  function handleCancelPack(
+    packId: "voice" | "computer-use" | "windows-shell",
+  ) {
+    if (cancelInFlightRef.current || cancelMutation.isPending) {
+      return;
+    }
+    cancelInFlightRef.current = true;
+    try {
+      cancelMutation.mutate(packId);
+    } catch (err) {
+      cancelInFlightRef.current = false;
+      throw err;
+    }
+  }
 
   if (!local || !bridge?.getSnapshot) return null;
   const snapshot = snapshotQuery.data;
@@ -484,7 +539,7 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
               tone="primary"
               data-voice-risk="never"
               disabled={installMutation.isPending}
-              onClick={() => installMutation.mutate(previewPlan.packId)}
+              onClick={() => handleInstallPack(previewPlan.packId)}
             >
               {t(m.packConfirmDownload)}
             </Button>
@@ -553,7 +608,7 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
                       data-voice-risk="never"
                       aria-label={t(ux.reviewInstallAria, { packName })}
                       disabled={previewMutation.isPending}
-                      onClick={() => previewMutation.mutate(pack.id)}
+                      onClick={() => handlePreviewInstall(pack.id)}
                     >
                       {t(m.packReviewInstall)}
                     </Button>
@@ -564,7 +619,8 @@ export function OptionalPacksAuditSection({ local }: { local: boolean }) {
                     tone="ghost"
                     data-voice-risk="never"
                     aria-label={t(ux.cancelInstallAria, { packName })}
-                    onClick={() => cancelMutation.mutate(pack.id)}
+                    disabled={cancelMutation.isPending}
+                    onClick={() => handleCancelPack(pack.id)}
                   >
                     {t(m.packCancelAction)}
                   </Button>
