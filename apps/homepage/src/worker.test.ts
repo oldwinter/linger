@@ -805,13 +805,113 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     expect(ps1).toContain("lingerx.cmd");
     expect(ps1).toContain("windows-x64-portable.zip");
 
-    // Scope CLI wrapper assertions specifically to active non-comment
-    // $cmdWrapper and WriteAllText statements so commented-out writes or
-    // whole-file matches on $uninstallLines cannot mask a regression.
-    const activePs1 = ps1
-      .split(/\r?\n/)
-      .filter((line) => !/^\s*#/.test(line))
-      .join("\n");
+    // Strip PowerShell <# ... #> multi-line block comments first, then single-line
+    // # comments outside string literals & here-strings so neither comment form can
+    // mask missing $cmdWrapper, WriteAllText, or $uninstallLines statements.
+    const stripPs1Comments = (src: string): string => {
+      let out = "";
+      let inSingle = false;
+      let inDouble = false;
+      let inHereSingle = false;
+      let inHereDouble = false;
+      let inBlock = false;
+      for (let i = 0; i < src.length; i += 1) {
+        const ch = src[i] ?? "";
+        const nxt = src[i + 1] ?? "";
+        if (inBlock) {
+          if (ch === "#" && nxt === ">") {
+            inBlock = false;
+            i += 1;
+            continue;
+          }
+          if (ch === "\n") out += "\n";
+          continue;
+        }
+        if (inHereSingle) {
+          out += ch;
+          if (ch === "\n" && src.slice(i + 1, i + 3) === "'@") {
+            out += "'@";
+            inHereSingle = false;
+            i += 2;
+          }
+          continue;
+        }
+        if (inHereDouble) {
+          out += ch;
+          if (ch === "\n" && src.slice(i + 1, i + 3) === '"@') {
+            out += '"@';
+            inHereDouble = false;
+            i += 2;
+          }
+          continue;
+        }
+        if (inSingle) {
+          out += ch;
+          if (ch === "'") {
+            if (nxt === "'") {
+              out += nxt;
+              i += 1;
+              continue;
+            }
+            inSingle = false;
+          }
+          continue;
+        }
+        if (inDouble) {
+          out += ch;
+          if (ch === "`" && i + 1 < src.length) {
+            out += nxt;
+            i += 1;
+            continue;
+          }
+          if (ch === '"') {
+            if (nxt === '"') {
+              out += nxt;
+              i += 1;
+              continue;
+            }
+            inDouble = false;
+          }
+          continue;
+        }
+        if (ch === "<" && nxt === "#") {
+          inBlock = true;
+          i += 1;
+          continue;
+        }
+        if (ch === "#") {
+          while (i < src.length && src[i] !== "\n") i += 1;
+          if (i < src.length) out += "\n";
+          continue;
+        }
+        if (ch === "@" && nxt === "'" && src[i + 2] === "\n") {
+          inHereSingle = true;
+          out += "@'\n";
+          i += 2;
+          continue;
+        }
+        if (ch === "@" && nxt === '"' && src[i + 2] === "\n") {
+          inHereDouble = true;
+          out += '@"\n';
+          i += 2;
+          continue;
+        }
+        if (ch === "'") inSingle = true;
+        else if (ch === '"') inDouble = true;
+        out += ch;
+      }
+      expect(inBlock, "unterminated PowerShell <# ... #> comment").toBe(false);
+      return out;
+    };
+
+    expect(
+      stripPs1Comments("<#\n[System.IO.File]::WriteAllText('a','b')\n#>\n"),
+    ).not.toContain("WriteAllText");
+    expect(
+      stripPs1Comments("# [System.IO.File]::WriteAllText('a','b')\n"),
+    ).not.toContain("WriteAllText");
+
+    const activePs1 = stripPs1Comments(ps1.replaceAll("\r\n", "\n"));
     const cmdWrapperMatches = [
       ...activePs1.matchAll(/^\s*\$cmdWrapper\s*=\s*"([^\n]+)"\s*$/gm),
     ];

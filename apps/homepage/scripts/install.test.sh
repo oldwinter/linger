@@ -77,10 +77,109 @@ assert not re.search(r"-o\s+\$metadataFile|-o\s+.*latest\.json", ps1_text, re.IG
 assert any("New-Item -ItemType Directory" in l for l in ps1_lines[dry_ret + 1:]), "install.ps1 missing New-Item -ItemType Directory after dry-run return"
 assert "if ($workDir -and (Test-Path -LiteralPath $workDir))" in ps1_text, "install.ps1 finally block must guard $workDir"
 
-# Scope CLI wrapper checks directly to active non-comment $cmdWrapper and
-# WriteAllText statements (commenting out either line or matching $uninstallLines must fail).
-active_ps1_lines = [l for l in ps1_lines if not re.match(r'^\s*#', l)]
-active_ps1_text = "\n".join(active_ps1_lines)
+# Strip PowerShell <# ... #> multi-line block comments first, then single-line
+# # comments outside string literals & here-strings, so commenting out $cmdWrapper,
+# WriteAllText, or $uninstallLines with either comment form fails the check.
+def strip_ps1_comments(src: str) -> str:
+    out = []
+    i, n = 0, len(src)
+    in_single = False
+    in_double = False
+    in_here_single = False
+    in_here_double = False
+    in_block = False
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if in_block:
+            if ch == "#" and nxt == ">":
+                in_block = False
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if in_here_single:
+            out.append(ch)
+            if ch == "\n" and src[i + 1:i + 3] == "'@":
+                out.append("'@")
+                in_here_single = False
+                i += 3
+                continue
+            i += 1
+            continue
+        if in_here_double:
+            out.append(ch)
+            if ch == "\n" and src[i + 1:i + 3] == '"@':
+                out.append('"@')
+                in_here_double = False
+                i += 3
+                continue
+            i += 1
+            continue
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if nxt == "'":
+                    out.append(nxt)
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == "`" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                if nxt == '"':
+                    out.append(nxt)
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "<" and nxt == "#":
+            in_block = True
+            i += 2
+            continue
+        if ch == "#":
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "@" and nxt == "'" and (i + 2 < n and src[i + 2] == "\n"):
+            in_here_single = True
+            out.append("@'\n")
+            i += 3
+            continue
+        if ch == "@" and nxt == '"' and (i + 2 < n and src[i + 2] == "\n"):
+            in_here_double = True
+            out.append('@"\n')
+            i += 3
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    assert not in_block, "unterminated PowerShell <# ... #> block comment"
+    return "".join(out)
+
+# Self-check: verify both <# ... #> block comments and # line comments hide commented code.
+assert "WriteAllText" not in strip_ps1_comments("<#\n[System.IO.File]::WriteAllText('a','b')\n#>\n")
+assert "WriteAllText" not in strip_ps1_comments("# [System.IO.File]::WriteAllText('a','b')\n")
+
+active_ps1_text = strip_ps1_comments(ps1_text)
 cmd_wrapper_matches = re.findall(r'^\s*\$cmdWrapper\s*=\s*"([^\n]+)"\s*$', active_ps1_text, re.MULTILINE)
 assert len(cmd_wrapper_matches) == 1, f"expected exactly one active $cmdWrapper assignment, found {len(cmd_wrapper_matches)}"
 expected_cmd_wrapper_ps = '@echo off`r`nsetlocal DisableDelayedExpansion`r`n`"%~dp0..\\resources\\computer\\linger-computer-daemon.exe`" cli %*`r`n'

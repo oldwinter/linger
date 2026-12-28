@@ -1,9 +1,12 @@
 import { spawnSync } from "node:child_process";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -25,6 +28,8 @@ import {
   createDaemonControlRequester,
   installWindowsCliWrappers,
   isWindowsCliInstalled,
+  parseOwnedWindowsCliWrapper,
+  parseOwnedWindowsLauncher,
   planWindowsCliWrapper,
   resolveDaemonControlSocketPath,
   type DaemonControlRequester,
@@ -290,49 +295,40 @@ describe("LocalVaultsBridge security and native interop", () => {
         '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"\\\\server\\share2\\LingerX\\linger-computer-daemon.exe" cli %*\r\n',
     });
 
-    // 6. Same-drive uncancelled CJK (e.g. dev mode C:\dev\<cjk>\...): uses pure-ASCII NTFS junction.
-    const sameDriveUncancelledCjk = planWindowsCliWrapper({
-      targetDir: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\bin",
-      daemonPath: "C:\\dev\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
-    });
-    expect(sameDriveUncancelledCjk).toEqual({
-      kind: "junction",
-      junctionName: ".linger-daemon-target",
-      junctionTargetDir: "C:\\dev\\\u6d4b\u8bd5",
-      cmdContent:
-        '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0.linger-daemon-target\\linger-computer-daemon.exe" cli %*\r\n',
-    });
-    assertPureAscii(sameDriveUncancelledCjk.cmdContent, "same-drive CJK .cmd");
-
-    // 7. Cross-drive CJK (D:\<cjk>\...): uses pure-ASCII NTFS junction.
-    const crossDriveCjk = planWindowsCliWrapper({
-      targetDir: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\bin",
-      daemonPath: "D:\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
-    });
-    expect(crossDriveCjk).toEqual({
-      kind: "junction",
-      junctionName: ".linger-daemon-target",
-      junctionTargetDir: "D:\\\u6d4b\u8bd5",
-      cmdContent:
-        '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0.linger-daemon-target\\linger-computer-daemon.exe" cli %*\r\n',
-    });
-    assertPureAscii(crossDriveCjk.cmdContent, "cross-drive CJK .cmd");
-
-    // 8. UNC CJK (\\server\<cjk>\... and lowercase \\?\unc\server\<cjk>\...):
-    // uses pure-ASCII .cjs Node launcher with \uXXXX target escape (no raw UTF-8 in .cmd!).
-    for (const uncDaemon of [
-      "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
-      "\\\\?\\unc\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
-    ]) {
-      const uncPlan = planWindowsCliWrapper({
+    // 6. Unified Tier 3 non-ASCII fallback (dev CJK C:\dev\<cjk>\..., cross-drive D:\<cjk>\...,
+    // UNC \\server\<cjk>\..., lowercase \\?\unc\server\<cjk>\...): ALL emit strictly pure 7-bit ASCII
+    // LINGER_NODE .cmd (ZERO goto :eof, ZERO junctions) + .linger-cli-launch.cjs with \uXXXX target!
+    for (const [label, nonAsciiDaemon, expectedEncodedTarget] of [
+      [
+        "same-drive uncancelled CJK",
+        "C:\\dev\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
+        '"C:\\\\dev\\\\\\u6d4b\\u8bd5\\\\linger-computer-daemon.exe"',
+      ],
+      [
+        "cross-drive CJK",
+        "D:\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
+        '"D:\\\\\\u6d4b\\u8bd5\\\\linger-computer-daemon.exe"',
+      ],
+      [
+        "UNC CJK",
+        "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
+        '"\\\\\\\\server\\\\\\u5171\\u4eab\\\\linger-computer-daemon.exe"',
+      ],
+      [
+        "lowercase extended UNC CJK",
+        "\\\\?\\unc\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
+        '"\\\\\\\\server\\\\\\u5171\\u4eab\\\\linger-computer-daemon.exe"',
+      ],
+    ] as const) {
+      const plan = planWindowsCliWrapper({
         targetDir: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\bin",
-        daemonPath: uncDaemon,
+        daemonPath: nonAsciiDaemon,
       });
-      expect(uncPlan.kind).toBe("node-launcher");
-      if (uncPlan.kind === "node-launcher") {
-        assertPureAscii(uncPlan.cmdContent, `UNC CJK .cmd (${uncDaemon})`);
-        assertPureAscii(uncPlan.launcherContent, `UNC CJK .cjs (${uncDaemon})`);
-        expect(uncPlan.cmdContent).toBe(
+      expect(plan.kind, label).toBe("node-launcher");
+      if (plan.kind === "node-launcher") {
+        assertPureAscii(plan.cmdContent, `${label} .cmd`);
+        assertPureAscii(plan.launcherContent, `${label} .cjs`);
+        expect(plan.cmdContent, label).toBe(
           [
             "@echo off",
             "setlocal DisableDelayedExpansion",
@@ -342,40 +338,49 @@ describe("LocalVaultsBridge security and native interop", () => {
             "",
           ].join("\r\n"),
         );
-        // Must never use goto :eof (which can swallow exit codes 2/6) or
-        // place %* inside a parenthesized if (...) block.
-        expect(uncPlan.cmdContent.toLowerCase()).not.toContain("goto :eof");
-        expect(uncPlan.cmdContent).not.toMatch(/\([^)]*%\*/);
-        expect(
-          uncPlan.launcherContent.startsWith("// lingerx-cli-launcher:v1\r\n"),
-        ).toBe(true);
-        expect(uncPlan.launcherContent).toContain(
-          'const target = "\\\\\\\\server\\\\\\u5171\\u4eab\\\\linger-computer-daemon.exe";',
+        expect(plan.cmdContent.toLowerCase()).not.toContain("goto :eof");
+        expect(plan.cmdContent).not.toMatch(/\([^)]*%\*/);
+        expect(parseOwnedWindowsCliWrapper(plan.cmdContent)).toEqual({
+          kind: "node-launcher",
+          defaultNodeExpr: "node.exe",
+          bundledNodeExpr: "%~dp0..\\resources\\runtime\\bin\\node.exe",
+        });
+        expect(plan.launcherContent).toContain(
+          `const target = ${expectedEncodedTarget};`,
+        );
+        expect(parseOwnedWindowsLauncher(plan.launcherContent)?.target).toBe(
+          JSON.parse(expectedEncodedTarget),
         );
       }
     }
 
-    // 9. Junction fallback (allowJunction: false) with explicit ASCII nodePath:
-    const noJunctionFallback = planWindowsCliWrapper({
+    // 7. Tier 3 with explicit pure-ASCII nodePath emits 4-line LINGER_NODE template:
+    const explicitNodePlan = planWindowsCliWrapper({
       targetDir: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\bin",
       daemonPath: "D:\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
       nodePath:
         "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\runtime\\bin\\node.exe",
-      allowJunction: false,
     });
-    expect(noJunctionFallback.kind).toBe("node-launcher");
-    if (noJunctionFallback.kind === "node-launcher") {
-      assertPureAscii(noJunctionFallback.cmdContent, "fallback .cmd");
-      assertPureAscii(noJunctionFallback.launcherContent, "fallback .cjs");
-      expect(noJunctionFallback.cmdContent).toBe(
-        '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0..\\resources\\runtime\\bin\\node.exe" "%~dp0.linger-cli-launch.cjs" %*\r\n',
+    expect(explicitNodePlan.kind).toBe("node-launcher");
+    if (explicitNodePlan.kind === "node-launcher") {
+      assertPureAscii(explicitNodePlan.cmdContent, "explicit node .cmd");
+      assertPureAscii(explicitNodePlan.launcherContent, "explicit node .cjs");
+      expect(explicitNodePlan.cmdContent).toBe(
+        [
+          "@echo off",
+          "setlocal DisableDelayedExpansion",
+          'set "LINGER_NODE=%~dp0..\\resources\\runtime\\bin\\node.exe"',
+          '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
+          "",
+        ].join("\r\n"),
       );
-      expect(noJunctionFallback.launcherContent).toContain(
-        'const target = "D:\\\\\\u6d4b\\u8bd5\\\\linger-computer-daemon.exe";',
-      );
+      expect(parseOwnedWindowsCliWrapper(explicitNodePlan.cmdContent)).toEqual({
+        kind: "node-launcher",
+        defaultNodeExpr: "%~dp0..\\resources\\runtime\\bin\\node.exe",
+      });
     }
 
-    // 9b. Explicit non-ASCII nodePath must fail closed instead of emitting non-ASCII or silently falling back.
+    // 8. Explicit non-ASCII nodePath must fail closed instead of emitting non-ASCII or silently falling back.
     expect(() =>
       planWindowsCliWrapper({
         targetDir: "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\bin",
@@ -384,7 +389,7 @@ describe("LocalVaultsBridge security and native interop", () => {
       }),
     ).toThrow(/non-ASCII node executable/);
 
-    // 10. Reject Win32 device namespaces, Volume GUIDs, relative paths, control chars, and quotes.
+    // 9. Reject Win32 device namespaces, Volume GUIDs, relative paths, control chars, and quotes.
     for (const badPath of [
       "",
       "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\LingerX\\linger-computer-daemon.exe",
@@ -471,199 +476,397 @@ describe("LocalVaultsBridge security and native interop", () => {
     }
   });
 
-  it("refuses unowned helper collisions, never writes through symlinks, rolls back mid-way wrapper failures, and reports accurate status (#3031)", () => {
+  it("enforces strict ownership, preflight Node verification, zero-allocation ENOSPC rollback, EIO temp cleanup, and strict status checks (#3031)", async () => {
     const winTargetDir =
       "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\bin";
 
-    // 1. Pre-existing regular file at .linger-daemon-target must be refused & left intact.
-    const dirRegFile = makeTempDir("linger-own-junc-file-");
-    const unownedJunctionFile = path.join(dirRegFile, ".linger-daemon-target");
-    writeFileSync(unownedJunctionFile, "user-important-data", "utf8");
-    expect(() =>
-      installWindowsCliWrappers({
-        targetDir: winTargetDir,
-        fsTargetDir: dirRegFile,
-        daemonPath: "D:\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
-      }),
-    ).toThrow(/unowned/);
-    expect(readFileSync(unownedJunctionFile, "utf8")).toBe(
-      "user-important-data",
+    const createBundledNodeEnv = (prefix: string) => {
+      const root = makeTempDir(prefix);
+      const binDir = path.join(root, "bin");
+      const nodeDir = path.join(root, "resources", "runtime", "bin");
+      const daemonDir = path.join(root, "resources", "computer");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(nodeDir, { recursive: true });
+      mkdirSync(daemonDir, { recursive: true });
+      const bundledNode = path.join(nodeDir, "node.exe");
+      const bundledDaemon = path.join(daemonDir, "linger-computer-daemon.exe");
+      writeFileSync(bundledNode, "MZ", "ascii");
+      writeFileSync(bundledDaemon, "MZ", "ascii");
+      return { root, binDir, bundledNode, bundledDaemon };
+    };
+
+    // 1. Strict ownership: a custom script containing `rem linger-computer-daemon.exe`
+    //    must be rejected as unowned and NEVER overwritten!
+    const customRemDir = createBundledNodeEnv("linger-own-rem-");
+    const customRemScript =
+      "@echo off\r\nrem linger-computer-daemon.exe\r\necho my custom user tool\r\n";
+    writeFileSync(
+      path.join(customRemDir.binDir, "linger.cmd"),
+      customRemScript,
+      "utf8",
     );
-    expect(existsSync(path.join(dirRegFile, "linger.cmd"))).toBe(false);
-
-    // 2. Pre-existing empty directory at .linger-daemon-target must be refused & left intact.
-    const dirEmpty = makeTempDir("linger-own-junc-dir-");
-    const unownedJunctionDir = path.join(dirEmpty, ".linger-daemon-target");
-    mkdirSync(unownedJunctionDir);
+    expect(parseOwnedWindowsCliWrapper(customRemScript)).toBeNull();
     expect(() =>
       installWindowsCliWrappers({
         targetDir: winTargetDir,
-        fsTargetDir: dirEmpty,
-        daemonPath: "D:\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
+        fsTargetDir: customRemDir.binDir,
+        daemonPath:
+          "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
       }),
     ).toThrow(/unowned/);
-    expect(existsSync(unownedJunctionDir)).toBe(true);
-    expect(existsSync(path.join(dirEmpty, "linger.cmd"))).toBe(false);
+    expect(
+      readFileSync(path.join(customRemDir.binDir, "linger.cmd"), "utf8"),
+    ).toBe(customRemScript);
+    expect(existsSync(path.join(customRemDir.binDir, "lingerx.cmd"))).toBe(
+      false,
+    );
 
-    // 3. Pre-existing unowned regular file at .linger-cli-launch.cjs must be refused & left intact.
-    const dirUnownedCjs = makeTempDir("linger-own-cjs-file-");
-    const unownedLauncher = path.join(dirUnownedCjs, ".linger-cli-launch.cjs");
-    writeFileSync(unownedLauncher, "console.log('user script');\n", "utf8");
+    // 2. Unowned regular file or spoofed header at .linger-cli-launch.cjs must be refused.
+    const unownedCjsDir = createBundledNodeEnv("linger-own-cjs-file-");
+    const spoofedLauncher =
+      "// lingerx-cli-launcher:v1\r\nconsole.log('user custom script');\r\n";
+    writeFileSync(
+      path.join(unownedCjsDir.binDir, ".linger-cli-launch.cjs"),
+      spoofedLauncher,
+      "utf8",
+    );
+    expect(parseOwnedWindowsLauncher(spoofedLauncher)).toBeNull();
     expect(() =>
       installWindowsCliWrappers({
         targetDir: winTargetDir,
-        fsTargetDir: dirUnownedCjs,
+        fsTargetDir: unownedCjsDir.binDir,
         daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
       }),
     ).toThrow(/unowned/);
-    expect(readFileSync(unownedLauncher, "utf8")).toBe(
-      "console.log('user script');\n",
+    expect(
+      readFileSync(
+        path.join(unownedCjsDir.binDir, ".linger-cli-launch.cjs"),
+        "utf8",
+      ),
+    ).toBe(spoofedLauncher);
+    expect(existsSync(path.join(unownedCjsDir.binDir, "linger.cmd"))).toBe(
+      false,
     );
-    expect(existsSync(path.join(dirUnownedCjs, "linger.cmd"))).toBe(false);
 
-    // 4. Pre-existing symlink at .linger-cli-launch.cjs must be refused & its target left untouched.
+    // 3. Symlink at .linger-cli-launch.cjs or linger.cmd must be refused & symlink targets untouched.
     if (process.platform !== "win32") {
-      const dirSymCjs = makeTempDir("linger-own-cjs-sym-");
-      const victimFile = path.join(dirSymCjs, "victim.txt");
+      const symCjsDir = createBundledNodeEnv("linger-own-cjs-sym-");
+      const victimFile = path.join(symCjsDir.root, "victim.txt");
       writeFileSync(victimFile, "do-not-overwrite", "utf8");
-      symlinkSync(victimFile, path.join(dirSymCjs, ".linger-cli-launch.cjs"));
+      symlinkSync(
+        victimFile,
+        path.join(symCjsDir.binDir, ".linger-cli-launch.cjs"),
+      );
       expect(() =>
         installWindowsCliWrappers({
           targetDir: winTargetDir,
-          fsTargetDir: dirSymCjs,
+          fsTargetDir: symCjsDir.binDir,
           daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
         }),
       ).toThrow(/symbolic link/);
       expect(readFileSync(victimFile, "utf8")).toBe("do-not-overwrite");
-      expect(existsSync(path.join(dirSymCjs, "linger.cmd"))).toBe(false);
+      expect(existsSync(path.join(symCjsDir.binDir, "linger.cmd"))).toBe(false);
+
+      const symCmdDir = createBundledNodeEnv("linger-own-cmd-sym-");
+      const victimCmd = path.join(symCmdDir.root, "victim.cmd");
+      writeFileSync(victimCmd, "@echo off\r\necho keep-me\r\n", "utf8");
+      symlinkSync(victimCmd, path.join(symCmdDir.binDir, "linger.cmd"));
+      expect(() =>
+        installWindowsCliWrappers({
+          targetDir: winTargetDir,
+          fsTargetDir: symCmdDir.binDir,
+          daemonPath:
+            "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
+        }),
+      ).toThrow(/symbolic link/);
+      expect(readFileSync(victimCmd, "utf8")).toBe(
+        "@echo off\r\necho keep-me\r\n",
+      );
+      expect(existsSync(path.join(symCmdDir.binDir, "lingerx.cmd"))).toBe(
+        false,
+      );
     }
 
-    // 5. Mid-way failure replacing lingerx.cmd must roll back linger.cmd AND keep the prior
-    //    helper intact (never deleting old helpers before both wrappers commit).
-    const dirRollback = makeTempDir("linger-rollback-");
-    const initialPlan = installWindowsCliWrappers({
-      targetDir: winTargetDir,
-      fsTargetDir: dirRollback,
-      daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
-    });
-    expect(initialPlan.kind).toBe("node-launcher");
-    const origLinger = readFileSync(
-      path.join(dirRollback, "linger.cmd"),
-      "utf8",
-    );
-    const origLingerx = readFileSync(
-      path.join(dirRollback, "lingerx.cmd"),
-      "utf8",
-    );
-    const origLauncher = readFileSync(
-      path.join(dirRollback, ".linger-cli-launch.cjs"),
-      "utf8",
-    );
+    // Reject non-canonical Tier 3 templates (non-node LINGER_NODE or spoofed if-exist).
+    expect(
+      parseOwnedWindowsCliWrapper(
+        [
+          "@echo off",
+          "setlocal DisableDelayedExpansion",
+          'set "LINGER_NODE=C:\\evil\\calc.exe"',
+          '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
+          "",
+        ].join("\r\n"),
+      ),
+    ).toBeNull();
+    expect(
+      parseOwnedWindowsCliWrapper(
+        [
+          "@echo off",
+          "setlocal DisableDelayedExpansion",
+          'set "LINGER_NODE=node.exe"',
+          'if exist "C:\\evil\\node.exe" set "LINGER_NODE=C:\\evil\\node.exe"',
+          '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
+          "",
+        ].join("\r\n"),
+      ),
+    ).toBeNull();
 
+    // 4. P2-1: Tier 3 with NO explicit, NO bundled, and NO PATH node.exe must fail
+    //    closed BEFORE modifying pre-existing working aliases!
+    const noNodeDir = createBundledNodeEnv("linger-no-node-");
+    installWindowsCliWrappers({
+      targetDir: winTargetDir,
+      fsTargetDir: noNodeDir.binDir,
+      daemonPath:
+        "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
+    });
+    const priorDirectLinger = readFileSync(
+      path.join(noNodeDir.binDir, "linger.cmd"),
+      "utf8",
+    );
+    const priorDirectLingerx = readFileSync(
+      path.join(noNodeDir.binDir, "lingerx.cmd"),
+      "utf8",
+    );
+    unlinkSync(noNodeDir.bundledNode);
     expect(() =>
       installWindowsCliWrappers({
         targetDir: winTargetDir,
-        fsTargetDir: dirRollback,
+        fsTargetDir: noNodeDir.binDir,
+        daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
+        rawPath: "",
+      }),
+    ).toThrow(/node\.exe/);
+    expect(
+      readFileSync(path.join(noNodeDir.binDir, "linger.cmd"), "utf8"),
+    ).toBe(priorDirectLinger);
+    expect(
+      readFileSync(path.join(noNodeDir.binDir, "lingerx.cmd"), "utf8"),
+    ).toBe(priorDirectLingerx);
+    expect(
+      existsSync(path.join(noNodeDir.binDir, ".linger-cli-launch.cjs")),
+    ).toBe(false);
+
+    // 5. P2-3: closeSync EIO during staging must unlink temp file (zero leaked .linger-tmp-*).
+    const eioDir = createBundledNodeEnv("linger-eio-close-");
+    expect(() =>
+      installWindowsCliWrappers({
+        targetDir: winTargetDir,
+        fsTargetDir: eioDir.binDir,
         daemonPath:
           "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
-        replaceFile: (tmpPath, destPath) => {
-          if (destPath.endsWith("lingerx.cmd")) {
-            throw new Error("EBUSY: lingerx.cmd is locked");
-          }
-          renameSync(tmpPath, destPath);
+        fsOps: {
+          closeSync: (fd) => {
+            closeSync(fd);
+            throw Object.assign(new Error("EIO: i/o error on close"), {
+              code: "EIO",
+            });
+          },
         },
       }),
-    ).toThrow(/EBUSY/);
-    expect(readFileSync(path.join(dirRollback, "linger.cmd"), "utf8")).toBe(
-      origLinger,
-    );
-    expect(readFileSync(path.join(dirRollback, "lingerx.cmd"), "utf8")).toBe(
-      origLingerx,
-    );
-    expect(
-      readFileSync(path.join(dirRollback, ".linger-cli-launch.cjs"), "utf8"),
-    ).toBe(origLauncher);
+    ).toThrow(/EIO/);
+    expect(readdirSync(eioDir.binDir)).toEqual([]);
 
-    // 6. Status check verifies BOTH linger.cmd & lingerx.cmd AND required helper / Node binary.
-    const dirStatusRoot = makeTempDir("linger-status-");
-    const dirStatusBin = path.join(dirStatusRoot, "bin");
-    const dirStatusNodeDir = path.join(
-      dirStatusRoot,
-      "resources",
-      "runtime",
-      "bin",
-    );
-    mkdirSync(dirStatusBin, { recursive: true });
-    mkdirSync(dirStatusNodeDir, { recursive: true });
-    const fakeBundledNode = path.join(dirStatusNodeDir, "node.exe");
-    writeFileSync(fakeBundledNode, "MZ", "ascii");
-
+    // 6. P1-2: ENOSPC on second alias commit triggers zero-allocation rename rollback
+    //    (zero new openSync calls during rollback!) restoring first alias AND keeping
+    //    the referenced .linger-cli-launch.cjs intact.
+    const enospcDir = createBundledNodeEnv("linger-enospc-rollback-");
     installWindowsCliWrappers({
       targetDir: winTargetDir,
-      fsTargetDir: dirStatusBin,
+      fsTargetDir: enospcDir.binDir,
       daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
     });
-    const statusOpts = {
+    const origLinger = readFileSync(
+      path.join(enospcDir.binDir, "linger.cmd"),
+      "utf8",
+    );
+    const origLingerx = readFileSync(
+      path.join(enospcDir.binDir, "lingerx.cmd"),
+      "utf8",
+    );
+    const origLauncher = readFileSync(
+      path.join(enospcDir.binDir, ".linger-cli-launch.cjs"),
+      "utf8",
+    );
+    let commitStarted = false;
+    let openCallsDuringRollback = 0;
+    expect(() =>
+      installWindowsCliWrappers({
+        targetDir: winTargetDir,
+        fsTargetDir: enospcDir.binDir,
+        daemonPath:
+          "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
+        fsOps: {
+          openSync: (filePath, flags, mode) => {
+            if (commitStarted) openCallsDuringRollback += 1;
+            return openSync(filePath, flags, mode);
+          },
+          renameSync: (src, dst) => {
+            commitStarted = true;
+            if (
+              String(dst).endsWith("lingerx.cmd") &&
+              String(src).includes(".linger-tmp-")
+            ) {
+              throw Object.assign(
+                new Error("ENOSPC: no space left on device"),
+                {
+                  code: "ENOSPC",
+                },
+              );
+            }
+            renameSync(src, dst);
+          },
+        },
+      }),
+    ).toThrow(/ENOSPC/);
+    expect(openCallsDuringRollback).toBe(0);
+    expect(
+      readFileSync(path.join(enospcDir.binDir, "linger.cmd"), "utf8"),
+    ).toBe(origLinger);
+    expect(
+      readFileSync(path.join(enospcDir.binDir, "lingerx.cmd"), "utf8"),
+    ).toBe(origLingerx);
+    expect(
+      readFileSync(
+        path.join(enospcDir.binDir, ".linger-cli-launch.cjs"),
+        "utf8",
+      ),
+    ).toBe(origLauncher);
+    expect(
+      readdirSync(enospcDir.binDir).filter(
+        (name) =>
+          name.includes(".linger-tmp-") || name.includes(".linger-bak-"),
+      ),
+    ).toEqual([]);
+
+    // 7. P1-2: Rollback failure must be explicitly surfaced AND referenced .linger-cli-launch.cjs preserved.
+    const rbFailDir = createBundledNodeEnv("linger-rb-fail-");
+    installWindowsCliWrappers({
       targetDir: winTargetDir,
-      fsTargetDir: dirStatusBin,
-      lingerPath: path.join(dirStatusBin, "linger.cmd"),
-      lingerxPath: path.join(dirStatusBin, "lingerx.cmd"),
+      fsTargetDir: rbFailDir.binDir,
+      daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
+    });
+    expect(() =>
+      installWindowsCliWrappers({
+        targetDir: winTargetDir,
+        fsTargetDir: rbFailDir.binDir,
+        daemonPath:
+          "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
+        fsOps: {
+          renameSync: (src, dst) => {
+            const srcStr = String(src);
+            const dstStr = String(dst);
+            if (
+              dstStr.endsWith("lingerx.cmd") &&
+              srcStr.includes(".linger-tmp-")
+            ) {
+              throw new Error("EPERM: lingerx.cmd locked");
+            }
+            if (
+              dstStr.endsWith("linger.cmd") &&
+              srcStr.includes(".linger-bak-")
+            ) {
+              throw new Error("EIO: rollback rename failed");
+            }
+            renameSync(src, dst);
+          },
+        },
+      }),
+    ).toThrow(/rollback failed.*restore linger\.cmd.*EIO/);
+    expect(
+      existsSync(path.join(rbFailDir.binDir, ".linger-cli-launch.cjs")),
+    ).toBe(true);
+
+    // 8. P2-2: Strict status checks for Windows (truncating %*, deleting daemon,
+    //    deleting launcher, removing Node, deleting alias) AND POSIX (empty file).
+    const statusEnv = createBundledNodeEnv("linger-status-");
+    installWindowsCliWrappers({
+      targetDir: winTargetDir,
+      fsTargetDir: statusEnv.binDir,
+      daemonPath: "\\\\server\\\u5171\u4eab\\linger-computer-daemon.exe",
+    });
+    const tier3StatusOpts = {
+      targetDir: winTargetDir,
+      fsTargetDir: statusEnv.binDir,
+      lingerPath: path.join(statusEnv.binDir, "linger.cmd"),
+      lingerxPath: path.join(statusEnv.binDir, "lingerx.cmd"),
       rawPath: "",
     };
-    expect(isWindowsCliInstalled(statusOpts)).toBe(true);
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(true);
+
+    // Truncating trailing `%*` from linger.cmd must report installed: false.
+    const origTier3Linger = readFileSync(tier3StatusOpts.lingerPath, "utf8");
+    writeFileSync(
+      tier3StatusOpts.lingerPath,
+      origTier3Linger.replace(" %*\r\n", "\r\n"),
+      "ascii",
+    );
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(false);
+    writeFileSync(tier3StatusOpts.lingerPath, origTier3Linger, "ascii");
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(true);
 
     // Deleting bundled node.exe (with empty PATH) must report installed: false.
-    unlinkSync(fakeBundledNode);
-    expect(isWindowsCliInstalled(statusOpts)).toBe(false);
-    writeFileSync(fakeBundledNode, "MZ", "ascii");
-    expect(isWindowsCliInstalled(statusOpts)).toBe(true);
+    unlinkSync(statusEnv.bundledNode);
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(false);
+    writeFileSync(statusEnv.bundledNode, "MZ", "ascii");
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(true);
 
     // Deleting .linger-cli-launch.cjs must report installed: false.
     const savedLauncher = readFileSync(
-      path.join(dirStatusBin, ".linger-cli-launch.cjs"),
+      path.join(statusEnv.binDir, ".linger-cli-launch.cjs"),
     );
-    unlinkSync(path.join(dirStatusBin, ".linger-cli-launch.cjs"));
-    expect(isWindowsCliInstalled(statusOpts)).toBe(false);
+    unlinkSync(path.join(statusEnv.binDir, ".linger-cli-launch.cjs"));
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(false);
     writeFileSync(
-      path.join(dirStatusBin, ".linger-cli-launch.cjs"),
+      path.join(statusEnv.binDir, ".linger-cli-launch.cjs"),
       savedLauncher,
     );
-    expect(isWindowsCliInstalled(statusOpts)).toBe(true);
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(true);
 
     // Deleting lingerx.cmd alias must report installed: false.
-    unlinkSync(path.join(dirStatusBin, "lingerx.cmd"));
-    expect(isWindowsCliInstalled(statusOpts)).toBe(false);
+    unlinkSync(tier3StatusOpts.lingerxPath);
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(false);
 
-    // Junction mode: deleting .linger-daemon-target must report installed: false.
+    // Tier 1 direct wrapper: deleting referenced daemon binary must report installed: false,
+    // and committing Tier 1 cleanly removes obsolete owned .linger-cli-launch.cjs.
+    installWindowsCliWrappers({
+      targetDir: winTargetDir,
+      fsTargetDir: statusEnv.binDir,
+      daemonPath:
+        "C:\\Users\\Alice\\AppData\\Local\\Programs\\LingerX\\resources\\computer\\linger-computer-daemon.exe",
+    });
+    expect(
+      existsSync(path.join(statusEnv.binDir, ".linger-cli-launch.cjs")),
+    ).toBe(false);
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(true);
+    unlinkSync(statusEnv.bundledDaemon);
+    expect(isWindowsCliInstalled(tier3StatusOpts)).toBe(false);
+
+    // POSIX: empty regular files at ~/.local/bin/{linger,lingerx} must report installed: false.
     if (process.platform !== "win32") {
-      const dirJuncStatus = makeTempDir("linger-junc-status-");
-      const fakeDaemonTargetDir = makeTempDir("linger-junc-target-");
-      writeFileSync(
-        path.join(fakeDaemonTargetDir, "linger-computer-daemon.exe"),
-        "MZ",
-        "ascii",
-      );
-      installWindowsCliWrappers({
-        targetDir: winTargetDir,
-        fsTargetDir: dirJuncStatus,
-        daemonPath: "D:\\\u6d4b\u8bd5\\linger-computer-daemon.exe",
-        createJunction: (_target, linkPath) =>
-          symlinkSync(fakeDaemonTargetDir, linkPath),
+      const posixHome = makeTempDir("linger-posix-empty-");
+      const posixBin = path.join(posixHome, ".local", "bin");
+      mkdirSync(posixBin, { recursive: true });
+      const posixDaemon = path.join(posixHome, "linger-computer-daemon");
+      writeFileSync(posixDaemon, "#!/bin/sh\n", { mode: 0o755 });
+      writeFileSync(path.join(posixBin, "linger"), "", { mode: 0o755 });
+      writeFileSync(path.join(posixBin, "lingerx"), "", { mode: 0o755 });
+      const posixBridge = new LocalVaultsBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        pickDirectory: async () => undefined,
+        openObsidianUri: async () => {},
+        showItemInFolder: () => {},
+        resolveDaemonExecutable: () => posixDaemon,
+        homeDir: posixHome,
+        env: { PATH: posixBin },
       });
-      const juncStatusOpts = {
-        targetDir: winTargetDir,
-        fsTargetDir: dirJuncStatus,
-        lingerPath: path.join(dirJuncStatus, "linger.cmd"),
-        lingerxPath: path.join(dirJuncStatus, "lingerx.cmd"),
-      };
-      expect(isWindowsCliInstalled(juncStatusOpts)).toBe(true);
-      unlinkSync(path.join(dirJuncStatus, ".linger-daemon-target"));
-      expect(isWindowsCliInstalled(juncStatusOpts)).toBe(false);
+      expect((await posixBridge.getCliStatus()).installed).toBe(false);
     }
   });
 
   it.runIf(process.platform === "win32")(
-    "executes real Windows cmd.exe wrappers from installCli for uncancelled CJK paths via junction, explicit node launcher, and PATH node launcher under chcp 65001 and chcp 936 (#3031)",
+    "executes real Windows cmd.exe Tier 3 wrappers from installCli with bundled Node, PATH Node, and explicit Node (direct & call exit codes 0, 2, 6 under chcp 65001 and chcp 936) (#3031)",
     async () => {
       const work = makeTempDir("linger-local-vaults-win-3031-");
       const probeCwd = path.join(work, "probe-cwd");
@@ -737,31 +940,43 @@ describe("LocalVaultsBridge security and native interop", () => {
           },
         );
 
-      // Case A: Same-drive uncancelled CJK daemon directory (junction path).
-      // Case B: Non-ASCII executable basename with explicit nodeExecutable.
-      // Case C: Non-ASCII executable basename WITHOUT nodeExecutable (exercises
-      //         LINGER_NODE=node.exe / bundled if-exist branch and exit codes 0/2/6).
+      const nodeDir = path.dirname(process.execPath);
+      const pathWithoutNode = currentPath
+        .split(";")
+        .filter(
+          (entry) =>
+            entry.trim().toLowerCase() !== nodeDir.trim().toLowerCase(),
+        )
+        .join(";");
+
+      // All 3 Tier 3 runtime resolution paths on real Windows 11 cmd.exe:
+      // A: Bundled node.exe at ..\resources\runtime\bin\node.exe (uninjected, NOT on PATH)
+      // B: PATH node.exe (uninjected, NO bundled node.exe)
+      // C: Explicit nodeExecutable (4-line LINGER_NODE template)
       const scenarios = [
         {
-          label: "junction-cjk",
-          expectedKind: "junction",
-          daemonDir: path.join(work, "dev_\u6d4b\u8bd5_dir"),
+          label: "tier3-bundled-node",
+          daemonDir: path.join(work, "dev_\u6d4b\u8bd5_bundled"),
           daemonFile: "linger-computer-daemon.exe",
-          injectNode: true,
-        },
-        {
-          label: "node-launcher-explicit-cjk",
-          expectedKind: "node-launcher",
-          daemonDir: path.join(work, "launcher_\u6d4b\u8bd5_dir"),
-          daemonFile: "linger-\u6d4b\u8bd5-daemon.exe",
-          injectNode: true,
-        },
-        {
-          label: "node-launcher-path-cjk",
-          expectedKind: "node-launcher",
-          daemonDir: path.join(work, "launcher_path_\u6d4b\u8bd5_dir"),
-          daemonFile: "linger-\u6d4b\u8bd5-path-daemon.exe",
+          stageBundledNode: true,
           injectNode: false,
+          includeNodeOnPath: false,
+        },
+        {
+          label: "tier3-path-node",
+          daemonDir: path.join(work, "dev_\u6d4b\u8bd5_path"),
+          daemonFile: "linger-\u6d4b\u8bd5-path-daemon.exe",
+          stageBundledNode: false,
+          injectNode: false,
+          includeNodeOnPath: true,
+        },
+        {
+          label: "tier3-explicit-node",
+          daemonDir: path.join(work, "dev_\u6d4b\u8bd5_explicit"),
+          daemonFile: "linger-\u6d4b\u8bd5-explicit-daemon.exe",
+          stageBundledNode: false,
+          injectNode: true,
+          includeNodeOnPath: false,
         },
       ] as const;
 
@@ -784,13 +999,28 @@ describe("LocalVaultsBridge security and native interop", () => {
         return { execPath: parsed.execPath, argv: parsed.argv };
       };
 
-      const nodeDir = path.dirname(process.execPath);
-
       for (const scenario of scenarios) {
         const localAppData = path.join(work, `appdata_${scenario.label}`);
         mkdirSync(scenario.daemonDir, { recursive: true });
         const daemonExe = path.join(scenario.daemonDir, scenario.daemonFile);
         copyFileSync(process.execPath, daemonExe);
+
+        if (scenario.stageBundledNode) {
+          const bundledNodeDir = path.join(
+            localAppData,
+            "Programs",
+            "LingerX",
+            "resources",
+            "runtime",
+            "bin",
+          );
+          mkdirSync(bundledNodeDir, { recursive: true });
+          copyFileSync(process.execPath, path.join(bundledNodeDir, "node.exe"));
+        }
+
+        const basePath = scenario.includeNodeOnPath
+          ? `${nodeDir};${pathWithoutNode}`
+          : pathWithoutNode;
 
         const bridge = new LocalVaultsBridge({
           requestDaemon: async () => ({ status: 200, body: {} }),
@@ -799,10 +1029,7 @@ describe("LocalVaultsBridge security and native interop", () => {
           showItemInFolder: () => {},
           resolveDaemonExecutable: () => daemonExe,
           ...(scenario.injectNode ? { nodeExecutable: process.execPath } : {}),
-          env: {
-            LOCALAPPDATA: localAppData,
-            PATH: `${nodeDir};${currentPath}`,
-          },
+          env: { LOCALAPPDATA: localAppData, PATH: basePath },
           homeDir: work,
         });
 
@@ -813,27 +1040,20 @@ describe("LocalVaultsBridge security and native interop", () => {
         expect(/^[\r\n\x20-\x7e]+$/.test(lingerCmdRaw), scenario.label).toBe(
           true,
         );
-        if (scenario.expectedKind === "junction") {
-          expect(
-            existsSync(path.join(installed.targetDir, ".linger-daemon-target")),
-            scenario.label,
-          ).toBe(true);
-        } else {
-          const launcherPath = path.join(
-            installed.targetDir,
-            ".linger-cli-launch.cjs",
-          );
-          expect(existsSync(launcherPath), scenario.label).toBe(true);
-          expect(
-            /^[\r\n\x20-\x7e]+$/.test(readFileSync(launcherPath, "utf8")),
-            `${scenario.label} .cjs must be pure ASCII`,
-          ).toBe(true);
-        }
+        const launcherPath = path.join(
+          installed.targetDir,
+          ".linger-cli-launch.cjs",
+        );
+        expect(existsSync(launcherPath), scenario.label).toBe(true);
+        expect(
+          /^[\r\n\x20-\x7e]+$/.test(readFileSync(launcherPath, "utf8")),
+          `${scenario.label} .cjs must be pure ASCII`,
+        ).toBe(true);
 
         const env = mergeEnv({
           HIJACK_VAR: "PWNED",
           LINGER_TEST_PROBE_OUT: probeOut,
-          PATH: `${installed.targetDir};${nodeDir};${currentPath}`,
+          PATH: `${installed.targetDir};${basePath}`,
           PATHEXT: ".COM;.EXE;.BAT;.CMD",
         });
 
@@ -856,19 +1076,71 @@ describe("LocalVaultsBridge security and native interop", () => {
           expect(probe.argv).toEqual(expectedArgv);
         };
 
+        // 1. Direct cmd /c exit codes 0, 2, 6 (even with shadowed ERRORLEVEL env var).
+        for (const expectedCode of [0, 2, 6] as const) {
+          rmSync(probeOut, { force: true });
+          const res = runCmdLine(
+            `linger --exit-code ${expectedCode}`,
+            mergeEnv({
+              ERRORLEVEL: expectedCode === 0 ? "99" : "0",
+              HIJACK_VAR: "PWNED",
+              LINGER_TEST_PROBE_OUT: probeOut,
+              PATH: `${installed.targetDir};${basePath}`,
+              PATHEXT: ".COM;.EXE;.BAT;.CMD",
+            }),
+            true,
+          );
+          expect(res.error, scenario.label).toBeUndefined();
+          expect(
+            res.status,
+            `${scenario.label} direct exit ${expectedCode} stderr: ${res.stderr}`,
+          ).toBe(expectedCode);
+          expect(realpathSync.native(readProbe().execPath).toLowerCase()).toBe(
+            realpathSync.native(daemonExe).toLowerCase(),
+          );
+        }
+
+        // 2. `call linger` / `call lingerx` from parent .bat with EnableDelayedExpansion:
+        //    preserves exit codes 0, 2, 6 and caller delayed expansion state.
+        const parentCallBat = path.join(
+          probeCwd,
+          `parent-call-${scenario.label}.bat`,
+        );
+        writeFileSync(
+          parentCallBat,
+          [
+            "@echo off",
+            "setlocal EnableDelayedExpansion",
+            'set "CALLER_VAR=PRESERVED"',
+            "call linger --exit-code 0",
+            'set "RC_ZERO=!ERRORLEVEL!"',
+            "call linger --exit-code 2",
+            'set "RC_TWO=!ERRORLEVEL!"',
+            "call lingerx --exit-code 6",
+            'set "RC_SIX=!ERRORLEVEL!"',
+            "echo RC_ZERO=!RC_ZERO! RC_TWO=!RC_TWO! RC_SIX=!RC_SIX! CALLER=!CALLER_VAR!",
+            "",
+          ].join("\r\n"),
+          "ascii",
+        );
+        const callRes = runCmdLine(`"${parentCallBat}"`, env, false);
+        expect(callRes.error, scenario.label).toBeUndefined();
+        expect(
+          callRes.status,
+          `${scenario.label} stderr: ${callRes.stderr}`,
+        ).toBe(0);
+        expect(callRes.stdout, scenario.label).toMatch(
+          /RC_ZERO=0 RC_TWO=2 RC_SIX=6 CALLER=PRESERVED/,
+        );
+
+        // 3. UTF-8 (chcp 65001) + CJK args.
         runAndCheck(
           `chcp 65001 >nul && linger --version --mode utf8 --title "${cjkArg}"`,
           0,
           ["--version", "--mode", "utf8", "--title", cjkArg],
         );
-        for (const expectedCode of [0, 2, 6] as const) {
-          runAndCheck(`linger --exit-code ${expectedCode}`, expectedCode, [
-            "--exit-code",
-            String(expectedCode),
-          ]);
-        }
 
-        // Verify parenthesized EnableDelayedExpansion caller preserves literal !HIJACK_VAR! and %TEMP%.
+        // 4. Parenthesized EnableDelayedExpansion caller preserves literal !HIJACK_VAR! and %TEMP%.
         const callerDelayed = path.join(
           probeCwd,
           `caller-delayed-${scenario.label}.bat`,
@@ -895,6 +1167,7 @@ describe("LocalVaultsBridge security and native interop", () => {
           "%TEMP%",
         ]);
 
+        // 5. CP936 (when supported) + CJK args.
         const cp936Probe = runCmdLine("chcp 936 >nul", env, false);
         if (cp936Probe.status === 0) {
           runAndCheck(
