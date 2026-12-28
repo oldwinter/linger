@@ -12,7 +12,6 @@ import { useT } from "@/i18n/use-translation";
 import { voiceVocabularyLanguagesMessages as m } from "./voice-vocabulary-languages.messages";
 import {
   MAX_SPOKEN_LANGUAGES,
-  planSpokenLanguageToggle,
   SPOKEN_LANGUAGE_PRESETS,
   SUMMARY_LANGUAGE_PRESETS,
 } from "./voice-vocabulary-model";
@@ -52,7 +51,10 @@ export interface VoiceLanguagesSectionProps {
   readonly busy: boolean;
   readonly legacyLanguage: string;
   readonly onClearSpokenLanguages: () => Promise<boolean>;
-  readonly onToggleSpokenLanguage: (code: string) => Promise<boolean>;
+  readonly onToggleSpokenLanguage: (
+    code: string,
+    desiredSelected: boolean,
+  ) => Promise<boolean>;
   readonly onUpdateSummaryOutputLanguage: (
     nextLanguage: string,
   ) => Promise<boolean>;
@@ -125,11 +127,9 @@ export function VoiceLanguagesSection({
       ? ` (${formatLanguageOptionLabel(legacyLanguage, t)})`
       : "";
 
-  function handleToggleSpoken(code: string) {
+  function handleToggleSpoken(code: string, desiredSelected: boolean) {
     if (controlsDisabled) return;
-    const plan = planSpokenLanguageToggle(spokenLanguages, code);
-    if (!plan.ok) return;
-    void onToggleSpokenLanguage(code);
+    void onToggleSpokenLanguage(code, desiredSelected);
   }
 
   return (
@@ -183,7 +183,7 @@ export function VoiceLanguagesSection({
                 data-spoken-language={code}
                 disabled={disabled}
                 key={code}
-                onClick={() => handleToggleSpoken(code)}
+                onClick={() => handleToggleSpoken(code, !selected)}
                 type="button"
               >
                 {selected ? (

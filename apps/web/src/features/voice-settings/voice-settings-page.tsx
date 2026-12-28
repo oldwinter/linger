@@ -55,6 +55,7 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubLocalSpeechView,
   TeamHubUpdateVoiceSettingsRequest,
   TeamHubVoiceMediaPolicy,
   TeamHubVoiceProvider,
@@ -74,14 +75,14 @@ import { voiceSettingsMessages as m } from "./voice-settings.messages";
 import {
   configureLocalComputerSpeech,
   DEFAULT_VOICE_SETTINGS,
+  enqueueVoiceSettingsMutation,
   isRemoteAudio,
   localSpeechQueryKey,
   localSpeechQueryOptions,
   localTtsQueryKey,
+  putVoiceSettings,
   refreshVoiceMediaPolicy,
   resolveSpeechComputer,
-  updateVoiceSettings,
-  voiceSettingsQueryKey,
   voiceSettingsQueryOptions,
 } from "./voice-settings-queries";
 import { configureLocalComputerTts } from "./voice-tts-queries";
@@ -89,33 +90,6 @@ import { speechLanguageOptions } from "./voice-speech-copy";
 import { type VoiceSource, VoiceSourceSwitch } from "./voice-settings-layout";
 
 const SYSTEM_DEFAULT_DEVICE_VALUE = "__system_default__";
-
-const voiceSettingsSaveQueueByTenant = new Map<string, Promise<void>>();
-
-/**
- * Serializes all voice-settings writes per tenant in FIFO order so parent
- * speech/TTS updates and child vocabulary/language PATCHes never overwrite
- * each other's TeamHub read-modify-upsert or React Query cache state.
- */
-function enqueueVoiceSettingsSave<T>(
-  tenantId: string,
-  task: () => Promise<T>,
-): Promise<T> {
-  const previous =
-    voiceSettingsSaveQueueByTenant.get(tenantId) ?? Promise.resolve();
-  const result = previous.then(task, task);
-  const tail = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  voiceSettingsSaveQueueByTenant.set(tenantId, tail);
-  void tail.finally(() => {
-    if (voiceSettingsSaveQueueByTenant.get(tenantId) === tail) {
-      voiceSettingsSaveQueueByTenant.delete(tenantId);
-    }
-  });
-  return result;
-}
 
 const VoiceVocabularyAndLanguagesSection = lazy(() =>
   import("./vocabulary-languages-lingerx/voice-vocabulary-languages-section").then(
@@ -248,96 +222,159 @@ export function VoiceSettingsPage() {
     tenantId,
   });
 
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const settingsInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const [saveErrorByTenant, setSaveErrorByTenant] = useState<
+    Readonly<Record<string, string | null>>
+  >({});
+  const [pendingTenants, setPendingTenants] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const inFlightTenantsRef = useRef<Set<string>>(new Set());
+  const saveError = saveErrorByTenant[tenantId] ?? null;
+  const savingCurrentTenant = pendingTenants.has(tenantId);
 
   const settingsMutation = useMutation({
     mutationFn: ({
       forwardConfigure,
       forwardTtsConfigure,
       patch,
+      requestComputerId,
+      requestComputerOnline,
+      requestLocalSpeech,
+      requestSpeechView,
       requestTenantId,
     }: {
       forwardConfigure?: boolean;
       forwardTtsConfigure?: boolean;
       patch: TeamHubUpdateVoiceSettingsRequest;
+      requestComputerId?: string;
+      requestComputerOnline: boolean;
+      requestLocalSpeech: boolean;
+      requestSpeechView?: TeamHubLocalSpeechView;
       requestTenantId: string;
     }) =>
-      enqueueVoiceSettingsSave(requestTenantId, async () => {
-        const updated = await updateVoiceSettings(
-          client,
-          requestTenantId,
-          patch,
-        );
-        queryClient.setQueryData(
-          voiceSettingsQueryKey(requestTenantId),
-          updated,
-        );
-        const speechView =
-          forwardConfigure && localSpeech && computerId && computerOnline
-            ? (speechQuery.data ??
-              (await queryClient
-                .ensureQueryData(
-                  localSpeechQueryOptions(client, requestTenantId, computerId),
-                )
-                .catch(() => undefined)))
-            : undefined;
-        const shouldForward = Boolean(
-          forwardConfigure &&
-          localSpeech &&
-          computerId &&
-          computerOnline &&
-          speechView?.available &&
-          speechView.viewer_is_owner &&
-          !speechView.remote,
-        );
-        if (shouldForward && computerId) {
-          await configureLocalComputerSpeech(
+      enqueueVoiceSettingsMutation(
+        queryClient,
+        requestTenantId,
+        async ({ publishSettings }) => {
+          const updated = await putVoiceSettings(
             client,
             requestTenantId,
-            computerId,
-            updated,
+            patch,
           );
-        }
-        const shouldForwardTts = Boolean(
-          forwardTtsConfigure &&
-          localSpeech &&
-          computerId &&
-          computerOnline &&
-          !isRemoteAudio(
-            queryClient,
-            localTtsQueryKey(requestTenantId, computerId),
-          ),
-        );
-        if (shouldForwardTts && computerId) {
-          await configureLocalComputerTts(
-            client,
+          await publishSettings(updated);
+          const speechView =
+            forwardConfigure &&
+            requestLocalSpeech &&
+            requestComputerId &&
+            requestComputerOnline
+              ? (requestSpeechView ??
+                (await queryClient
+                  .ensureQueryData(
+                    localSpeechQueryOptions(
+                      client,
+                      requestTenantId,
+                      requestComputerId,
+                    ),
+                  )
+                  .catch(() => undefined)))
+              : undefined;
+          const shouldForward = Boolean(
+            forwardConfigure &&
+            requestLocalSpeech &&
+            requestComputerId &&
+            requestComputerOnline &&
+            speechView?.available &&
+            speechView.viewer_is_owner &&
+            !speechView.remote,
+          );
+          if (shouldForward && requestComputerId) {
+            await configureLocalComputerSpeech(
+              client,
+              requestTenantId,
+              requestComputerId,
+              updated,
+            );
+          }
+          const shouldForwardTts = Boolean(
+            forwardTtsConfigure &&
+            requestLocalSpeech &&
+            requestComputerId &&
+            requestComputerOnline &&
+            !isRemoteAudio(
+              queryClient,
+              localTtsQueryKey(requestTenantId, requestComputerId),
+            ),
+          );
+          if (shouldForwardTts && requestComputerId) {
+            await configureLocalComputerTts(
+              client,
+              requestTenantId,
+              requestComputerId,
+              updated,
+            );
+          }
+          return {
+            forwarded: shouldForward,
+            forwardedTts: shouldForwardTts,
+            requestComputerId,
             requestTenantId,
-            computerId,
             updated,
-          );
-        }
-        return {
-          forwarded: shouldForward,
-          forwardedTts: shouldForwardTts,
-          requestTenantId,
-          updated,
-        };
-      }),
-    onError: () => setSaveError(t(m.errorSettingsSave)),
-    onMutate: () => setSaveError(null),
-    onSettled: () => {
-      settingsInFlightRef.current = false;
+          };
+        },
+      ),
+    onError: (_error, { requestTenantId }) => {
+      if (!mountedRef.current) return;
+      setSaveErrorByTenant((current) => ({
+        ...current,
+        [requestTenantId]: t(m.errorSettingsSave),
+      }));
     },
-    onSuccess: ({ forwarded, forwardedTts, requestTenantId }) => {
-      if (forwarded && computerId) {
+    onMutate: ({ requestTenantId }) => {
+      if (!mountedRef.current) return;
+      setSaveErrorByTenant((current) =>
+        current[requestTenantId]
+          ? { ...current, [requestTenantId]: null }
+          : current,
+      );
+      setPendingTenants((current) => {
+        if (current.has(requestTenantId)) return current;
+        const next = new Set(current);
+        next.add(requestTenantId);
+        return next;
+      });
+    },
+    onSettled: (_data, _error, { requestTenantId }) => {
+      inFlightTenantsRef.current.delete(requestTenantId);
+      if (!mountedRef.current) return;
+      setPendingTenants((current) => {
+        if (!current.has(requestTenantId)) return current;
+        const next = new Set(current);
+        next.delete(requestTenantId);
+        return next;
+      });
+    },
+    onSuccess: ({
+      forwarded,
+      forwardedTts,
+      requestComputerId,
+      requestTenantId,
+    }) => {
+      if (forwarded && requestComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localSpeechQueryKey(requestTenantId, computerId),
+          queryKey: localSpeechQueryKey(requestTenantId, requestComputerId),
         });
       }
-      if (forwardedTts && computerId) {
+      if (forwardedTts && requestComputerId) {
         void queryClient.invalidateQueries({
-          queryKey: localTtsQueryKey(requestTenantId, computerId),
+          queryKey: localTtsQueryKey(requestTenantId, requestComputerId),
         });
       }
       void refreshVoiceMediaPolicy(client, requestTenantId);
@@ -349,9 +386,16 @@ export function VoiceSettingsPage() {
     forwardTtsConfigure?: boolean;
     patch: TeamHubUpdateVoiceSettingsRequest;
   }) {
-    if (settingsInFlightRef.current || settingsMutation.isPending) return;
-    settingsInFlightRef.current = true;
-    settingsMutation.mutate({ ...variables, requestTenantId: tenantId });
+    if (inFlightTenantsRef.current.has(tenantId)) return;
+    inFlightTenantsRef.current.add(tenantId);
+    settingsMutation.mutate({
+      ...variables,
+      requestComputerId: computerId,
+      requestComputerOnline: computerOnline,
+      requestLocalSpeech: localSpeech,
+      requestSpeechView: speechQuery.data,
+      requestTenantId: tenantId,
+    });
   }
 
   function switchToCloud() {
@@ -365,7 +409,7 @@ export function VoiceSettingsPage() {
       <SettingRow label={t(m.languageLabel)}>
         <div className="min-w-0 sm:max-w-64">
           <LanguageSelect
-            disabled={settingsMutation.isPending}
+            disabled={savingCurrentTenant}
             onChange={(language) =>
               submitVoiceSettings({
                 forwardConfigure: true,
@@ -474,7 +518,7 @@ export function VoiceSettingsPage() {
                 <div className="flex justify-end">
                   <Button
                     disabled={!cloudKeyConfigured}
-                    loading={settingsMutation.isPending}
+                    loading={savingCurrentTenant}
                     onClick={switchToCloud}
                     size="compact"
                     tone="primary"
@@ -526,7 +570,7 @@ export function VoiceSettingsPage() {
                       : patch,
                   });
                 }}
-                savingSettings={settingsMutation.isPending}
+                savingSettings={savingCurrentTenant}
                 settings={settings}
                 tenantId={tenantId}
               />
@@ -555,7 +599,6 @@ export function VoiceSettingsPage() {
           )}
           <Suspense fallback={null}>
             <VoiceVocabularyAndLanguagesSection
-              enqueueSave={enqueueVoiceSettingsSave}
               key={tenantId}
               legacyLanguage={settings.language}
               onRetryLoadSettings={() => {

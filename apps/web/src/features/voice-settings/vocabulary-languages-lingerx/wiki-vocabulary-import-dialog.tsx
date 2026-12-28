@@ -1,6 +1,6 @@
 import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -15,6 +15,8 @@ import { useT } from "@/i18n/use-translation";
 import {
   classifyWikiSuggestionsError,
   voiceVocabularyWikiSuggestionsQueryOptions,
+  type VocabularyMutationOutcome,
+  type WikiSuggestionsErrorKind,
 } from "./voice-vocabulary-api";
 import { voiceVocabularyLanguagesMessages as m } from "./voice-vocabulary-languages.messages";
 import {
@@ -30,7 +32,9 @@ import {
 export interface WikiVocabularyImportDialogProps {
   readonly existingTerms: readonly string[];
   readonly onClose: () => void;
-  readonly onConfirmImport: (terms: readonly string[]) => Promise<boolean>;
+  readonly onConfirmImport: (
+    terms: readonly string[],
+  ) => Promise<VocabularyMutationOutcome>;
   readonly tenantId: string;
 }
 
@@ -269,6 +273,58 @@ function WikiSuggestionsList({
   );
 }
 
+function WikiSuggestionsStatusView({
+  errorKind,
+  isPending,
+  onRetry,
+}: {
+  readonly errorKind: WikiSuggestionsErrorKind | null;
+  readonly isPending: boolean;
+  readonly onRetry: () => void;
+}) {
+  const t = useT();
+  if (isPending) {
+    return (
+      <div
+        className="flex items-center gap-2 rounded-xl bg-muted/45 px-3 py-4 text-xs text-muted-foreground"
+        role="status"
+      >
+        <Spinner size={14} />
+        <span>{t(m.wikiLoading)}</span>
+      </div>
+    );
+  }
+  if (errorKind === "unsupported") {
+    return (
+      <div className="rounded-xl bg-muted/45 px-3 py-3">
+        <FormFeedback tone="info">{t(m.wikiUnsupported)}</FormFeedback>
+      </div>
+    );
+  }
+  if (errorKind === "unauthorized") {
+    return (
+      <div className="rounded-xl bg-muted/45 px-3 py-3">
+        <FormFeedback tone="danger">{t(m.wikiUnauthorized)}</FormFeedback>
+      </div>
+    );
+  }
+  if (errorKind === "failed") {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/45 px-3 py-3">
+        <FormFeedback tone="danger">{t(m.wikiLoadFailed)}</FormFeedback>
+        <Button onClick={onRetry} size="compact" tone="secondary" type="button">
+          {t(m.wikiRetryAction)}
+        </Button>
+      </div>
+    );
+  }
+  return (
+    <p className="rounded-xl bg-muted/45 px-3 py-4 text-xs text-muted-foreground">
+      {t(m.wikiEmpty)}
+    </p>
+  );
+}
+
 function WikiSuggestionsDialogFooter({
   disableConfirm,
   importing,
@@ -351,6 +407,14 @@ export function WikiVocabularyImportDialog({
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const importLockRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const suggestionsQuery = useQuery(
     voiceVocabularyWikiSuggestionsQueryOptions(client, tenantId, true),
@@ -511,17 +575,22 @@ export function WikiVocabularyImportDialog({
     setImporting(true);
     setImportError(null);
     try {
-      const saved = await onConfirmImport(chosenTerms);
-      if (saved) {
+      const result = await onConfirmImport(chosenTerms);
+      if (!mountedRef.current) return;
+      if (result.ok) {
         onClose();
       } else {
-        setImportError(t(m.vocabSaveFailed));
+        setImportError(result.errorMessage ?? t(m.vocabSaveFailed));
       }
     } catch {
-      setImportError(t(m.vocabSaveFailed));
+      if (mountedRef.current) {
+        setImportError(t(m.vocabSaveFailed));
+      }
     } finally {
       importLockRef.current = false;
-      setImporting(false);
+      if (mountedRef.current) {
+        setImporting(false);
+      }
     }
   }
 
@@ -557,40 +626,16 @@ export function WikiVocabularyImportDialog({
       trapFocus
     >
       <div className="space-y-3 px-5 py-4">
-        {suggestionsQuery.isPending ? (
-          <div
-            className="flex items-center gap-2 rounded-xl bg-muted/45 px-3 py-4 text-xs text-muted-foreground"
-            role="status"
-          >
-            <Spinner size={14} />
-            <span>{t(m.wikiLoading)}</span>
-          </div>
-        ) : errorKind === "unsupported" ? (
-          <div className="rounded-xl bg-muted/45 px-3 py-3">
-            <FormFeedback tone="info">{t(m.wikiUnsupported)}</FormFeedback>
-          </div>
-        ) : errorKind === "unauthorized" ? (
-          <div className="rounded-xl bg-muted/45 px-3 py-3">
-            <FormFeedback tone="danger">{t(m.wikiUnauthorized)}</FormFeedback>
-          </div>
-        ) : errorKind === "failed" ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/45 px-3 py-3">
-            <FormFeedback tone="danger">{t(m.wikiLoadFailed)}</FormFeedback>
-            <Button
-              onClick={() => {
-                void suggestionsQuery.refetch();
-              }}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {t(m.wikiRetryAction)}
-            </Button>
-          </div>
-        ) : suggestions.length === 0 ? (
-          <p className="rounded-xl bg-muted/45 px-3 py-4 text-xs text-muted-foreground">
-            {t(m.wikiEmpty)}
-          </p>
+        {suggestionsQuery.isPending ||
+        errorKind !== null ||
+        suggestions.length === 0 ? (
+          <WikiSuggestionsStatusView
+            errorKind={errorKind}
+            isPending={suggestionsQuery.isPending}
+            onRetry={() => {
+              void suggestionsQuery.refetch();
+            }}
+          />
         ) : (
           <>
             {initialRemaining === 0 ? (

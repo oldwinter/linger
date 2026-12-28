@@ -4,6 +4,7 @@ import {
   Cancel01Icon,
 } from "@hugeicons/core-free-icons";
 import {
+  useEffect,
   useRef,
   useState,
   type ClipboardEvent,
@@ -16,12 +17,15 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 
-import { describeVocabularyAddError } from "./voice-vocabulary-api";
+import {
+  describeVocabularyAddError,
+  type VocabularyMutationOutcome,
+} from "./voice-vocabulary-api";
 import { voiceVocabularyLanguagesMessages as m } from "./voice-vocabulary-languages.messages";
 import {
   MAX_CUSTOM_VOCABULARY_TERMS,
-  planVocabularyAddition,
-  planVocabularyMerge,
+  parseVocabularyCandidatesBatch,
+  parseVocabularyDraftBatch,
   VOCABULARY_COLLAPSE_THRESHOLD,
   VOCABULARY_WARNING_THRESHOLD,
 } from "./voice-vocabulary-model";
@@ -32,7 +36,7 @@ export interface VoiceVocabularySectionProps {
   readonly busy: boolean;
   readonly onAddVocabulary: (
     candidateTerms: readonly string[],
-  ) => Promise<boolean>;
+  ) => Promise<VocabularyMutationOutcome>;
   readonly onClearVocabulary: () => Promise<boolean>;
   readonly onRemoveVocabulary: (term: string) => Promise<boolean>;
   readonly settingsLoaded: boolean;
@@ -57,6 +61,14 @@ export function VoiceVocabularySection({
   const [clearOpen, setClearOpen] = useState(false);
   const [clearError, setClearError] = useState<string | null>(null);
   const isComposingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const count = terms.length;
   const nearLimit = count >= VOCABULARY_WARNING_THRESHOLD;
@@ -68,16 +80,19 @@ export function VoiceVocabularySection({
 
   async function handleAddDraft() {
     if (controlsDisabled) return;
-    const plan = planVocabularyAddition(terms, draft);
-    if (!plan.ok) {
-      setValidationError(describeVocabularyAddError(plan, t));
+    const parsed = parseVocabularyDraftBatch(draft);
+    if (!parsed.ok) {
+      setValidationError(describeVocabularyAddError(parsed, t));
       return;
     }
 
     setValidationError(null);
-    const saved = await onAddVocabulary(plan.addedTerms);
-    if (saved) {
+    const result = await onAddVocabulary(parsed.candidates);
+    if (!mountedRef.current) return;
+    if (result.ok) {
       setDraft("");
+    } else if (result.errorMessage) {
+      setValidationError(result.errorMessage);
     }
   }
 
@@ -115,19 +130,23 @@ export function VoiceVocabularySection({
 
   async function handleConfirmWikiImport(
     chosenTerms: readonly string[],
-  ): Promise<boolean> {
-    const plan = planVocabularyMerge(terms, chosenTerms);
-    if (!plan.ok) {
-      return false;
+  ): Promise<VocabularyMutationOutcome> {
+    const parsed = parseVocabularyCandidatesBatch(chosenTerms);
+    if (!parsed.ok) {
+      return {
+        errorMessage: describeVocabularyAddError(parsed, t),
+        ok: false,
+      };
     }
     setValidationError(null);
-    return onAddVocabulary(plan.addedTerms);
+    return onAddVocabulary(parsed.candidates);
   }
 
   async function handleConfirmClearAll() {
     if (controlsDisabled) return;
     setClearError(null);
     const saved = await onClearVocabulary();
+    if (!mountedRef.current) return;
     if (saved) {
       setClearOpen(false);
       setExpanded(false);

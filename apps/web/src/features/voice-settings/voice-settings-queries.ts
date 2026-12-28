@@ -143,18 +143,170 @@ export function localSpeechActionMutationKey(
   return ["teamhub", tenantId, "local-speech-action", computerId] as const;
 }
 
+let nextVoiceSettingsEpoch = 0;
+
+interface TenantVoiceSettingsCoordinator {
+  epoch: number;
+  inFlightCount: number;
+  needsReconcile: boolean;
+  tail: Promise<void> | null;
+}
+
+const voiceSettingsCoordinatorByTenant = new Map<
+  string,
+  TenantVoiceSettingsCoordinator
+>();
+
+function getOrCreateVoiceSettingsCoordinator(
+  tenantId: string,
+): TenantVoiceSettingsCoordinator {
+  let state = voiceSettingsCoordinatorByTenant.get(tenantId);
+  if (!state) {
+    state = {
+      epoch: ++nextVoiceSettingsEpoch,
+      inFlightCount: 0,
+      needsReconcile: false,
+      tail: null,
+    };
+    voiceSettingsCoordinatorByTenant.set(tenantId, state);
+  }
+  return state;
+}
+
+function bumpVoiceSettingsEpoch(state: TenantVoiceSettingsCoordinator): void {
+  state.epoch = ++nextVoiceSettingsEpoch;
+}
+
+async function fetchVoiceSettingsRaw(
+  client: TeamHubClient,
+  tenantId: string,
+  signal?: AbortSignal,
+): Promise<TeamHubVoiceSettings> {
+  return teamHubData(
+    client.api.GET(voiceSettingsPath, {
+      params: { path: { tenantId } },
+      signal,
+    }),
+  );
+}
+
+export interface VoiceSettingsMutationContext {
+  ensureFreshSettings: (
+    client: TeamHubClient,
+    fallback: TeamHubVoiceSettings,
+  ) => Promise<TeamHubVoiceSettings>;
+  getLatestSettings: (fallback: TeamHubVoiceSettings) => TeamHubVoiceSettings;
+  publishSettings: (updated: TeamHubVoiceSettings) => Promise<void>;
+}
+
+/**
+ * Serializes all voice-settings writes per tenant in strict FIFO order,
+ * cancels overlapping GET refetches, maintains an epoch guard so late GETs
+ * cannot overwrite acknowledged writes, and tracks ambiguous failures for
+ * pre-write reconciliation.
+ */
+export function enqueueVoiceSettingsMutation<T>(
+  queryClient: QueryClient | undefined,
+  tenantId: string,
+  task: (context: VoiceSettingsMutationContext) => Promise<T>,
+): Promise<T> {
+  const state = getOrCreateVoiceSettingsCoordinator(tenantId);
+  const queryKey = voiceSettingsQueryKey(tenantId);
+  state.inFlightCount += 1;
+  bumpVoiceSettingsEpoch(state);
+
+  const run = async (): Promise<T> => {
+    bumpVoiceSettingsEpoch(state);
+    if (queryClient) {
+      await queryClient.cancelQueries({ queryKey });
+    }
+    const context: VoiceSettingsMutationContext = {
+      ensureFreshSettings: async (client, fallback) => {
+        if (!state.needsReconcile) {
+          return (
+            queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey) ??
+            fallback
+          );
+        }
+        const fresh = await fetchVoiceSettingsRaw(client, tenantId);
+        await context.publishSettings(fresh);
+        return fresh;
+      },
+      getLatestSettings: (fallback) =>
+        queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey) ?? fallback,
+      publishSettings: async (updated) => {
+        if (queryClient) {
+          await queryClient.cancelQueries({ queryKey });
+        }
+        bumpVoiceSettingsEpoch(state);
+        if (queryClient) {
+          queryClient.setQueryData(queryKey, updated);
+          state.needsReconcile = false;
+        }
+      },
+    };
+    let failed = false;
+    try {
+      return await task(context);
+    } catch (error) {
+      failed = true;
+      state.needsReconcile = true;
+      bumpVoiceSettingsEpoch(state);
+      throw error;
+    } finally {
+      state.inFlightCount = Math.max(0, state.inFlightCount - 1);
+      if (failed && queryClient) {
+        void queryClient.invalidateQueries({ queryKey });
+      }
+    }
+  };
+
+  const previous = state.tail ?? Promise.resolve();
+  const result = previous.then(run, run);
+  const nextTail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  state.tail = nextTail;
+  void nextTail.finally(() => {
+    if (state.tail === nextTail) {
+      state.tail = null;
+    }
+  });
+  return result;
+}
+
+export function resetVoiceSettingsQueueForTests(): void {
+  voiceSettingsCoordinatorByTenant.clear();
+  nextVoiceSettingsEpoch += 1;
+}
+
 export function voiceSettingsQueryOptions(
   client: TeamHubClient,
   tenantId: string,
 ) {
   return queryOptions({
-    queryFn: ({ signal }) =>
-      teamHubData(
-        client.api.GET(voiceSettingsPath, {
-          params: { path: { tenantId } },
-          signal,
-        }),
-      ),
+    queryFn: async ({ client: queryClient, signal }) => {
+      const state = getOrCreateVoiceSettingsCoordinator(tenantId);
+      const startedWhileBusy = state.inFlightCount > 0;
+      const startEpoch = state.epoch;
+      const fetched = await fetchVoiceSettingsRaw(client, tenantId, signal);
+      if (
+        startedWhileBusy ||
+        state.epoch !== startEpoch ||
+        state.inFlightCount > 0
+      ) {
+        const cached = queryClient.getQueryData<TeamHubVoiceSettings>(
+          voiceSettingsQueryKey(tenantId),
+        );
+        if (cached !== undefined) {
+          return cached;
+        }
+        return fetched;
+      }
+      state.needsReconcile = false;
+      return fetched;
+    },
     queryKey: voiceSettingsQueryKey(tenantId),
     refetchOnWindowFocus: true,
     retry: false,
@@ -162,7 +314,7 @@ export function voiceSettingsQueryOptions(
   });
 }
 
-export async function updateVoiceSettings(
+export async function putVoiceSettings(
   client: TeamHubClient,
   tenantId: string,
   body: TeamHubUpdateVoiceSettingsRequest,
@@ -183,6 +335,23 @@ export async function updateVoiceSettings(
     publishSpeechConfigChanged(tenantId);
   }
   return updated;
+}
+
+export async function updateVoiceSettings(
+  client: TeamHubClient,
+  tenantId: string,
+  body: TeamHubUpdateVoiceSettingsRequest,
+  queryClient?: QueryClient,
+) {
+  return enqueueVoiceSettingsMutation(
+    queryClient,
+    tenantId,
+    async ({ publishSettings }) => {
+      const updated = await putVoiceSettings(client, tenantId, body);
+      await publishSettings(updated);
+      return updated;
+    },
+  );
 }
 
 export function localSpeechQueryOptions(
@@ -267,30 +436,38 @@ export async function activateLocalSpeechModel(
   modelId: string,
   queryClient?: QueryClient,
 ) {
-  const settings = await updateVoiceSettings(client, tenantId, {
-    local_computer_id: computerId,
-    local_model_id: modelId,
-    speech_provider: "local",
-  });
-  queryClient?.setQueryData(voiceSettingsQueryKey(tenantId), settings);
-  if (!isRemoteAudio(queryClient, localSpeechQueryKey(tenantId, computerId))) {
-    await configureLocalComputerSpeech(
-      client,
-      tenantId,
-      computerId,
-      settings,
-      modelId,
-    );
-    // Best-effort non-blocking prewarm so first-time runtime setup and weight
-    // loading happen before the user presses record.
-    void actOnLocalComputerSpeech(client, tenantId, computerId, {
-      action: "load",
-      model_id: modelId,
-      use_gpu: settings.use_gpu,
-    }).catch(() => undefined);
-  }
-  const policy = await refreshVoiceMediaPolicy(client, tenantId);
-  return { policy, settings };
+  return enqueueVoiceSettingsMutation(
+    queryClient,
+    tenantId,
+    async ({ publishSettings }) => {
+      const settings = await putVoiceSettings(client, tenantId, {
+        local_computer_id: computerId,
+        local_model_id: modelId,
+        speech_provider: "local",
+      });
+      await publishSettings(settings);
+      if (
+        !isRemoteAudio(queryClient, localSpeechQueryKey(tenantId, computerId))
+      ) {
+        await configureLocalComputerSpeech(
+          client,
+          tenantId,
+          computerId,
+          settings,
+          modelId,
+        );
+        // Best-effort non-blocking prewarm so first-time runtime setup and weight
+        // loading happen before the user presses record.
+        void actOnLocalComputerSpeech(client, tenantId, computerId, {
+          action: "load",
+          model_id: modelId,
+          use_gpu: settings.use_gpu,
+        }).catch(() => undefined);
+      }
+      const policy = await refreshVoiceMediaPolicy(client, tenantId);
+      return { policy, settings };
+    },
+  );
 }
 
 /**

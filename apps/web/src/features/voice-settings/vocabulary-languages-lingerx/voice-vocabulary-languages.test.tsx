@@ -8,7 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { StrictMode } from "react";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -32,6 +32,10 @@ import {
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { VoiceSettingsPage } from "../voice-settings-page";
+import {
+  activateLocalSpeechModel,
+  resetVoiceSettingsQueueForTests,
+} from "../voice-settings-queries";
 import { voiceSettingsQueryKey } from "../voice-settings-query-keys";
 import {
   voiceVocabularyWikiSuggestionsQueryKey,
@@ -48,8 +52,10 @@ import {
   normalizeWireSpokenLanguages,
   normalizeWireSummaryOutputLanguage,
   normalizeWireWikiSuggestions,
+  planSpokenLanguageChange,
   planSpokenLanguageToggle,
   planVocabularyAddition,
+  removeVocabularyTerm,
   validateCustomVocabularyTerm,
 } from "./voice-vocabulary-model";
 
@@ -236,6 +242,7 @@ function renderVoiceSettingsPage(
 afterEach(async () => {
   cleanup();
   resetVoiceUiForTest();
+  resetVoiceSettingsQueueForTests();
   vi.restoreAllMocks();
   await setLanguage("en");
 });
@@ -250,11 +257,12 @@ describe("voice-vocabulary-model pure guards", () => {
         123,
         {},
         "  Alpha  ",
+        "Alpha",
         "alpha",
         "Bad\u202ETerm",
         "Beta",
       ]),
-    ).toEqual(["Alpha", "Beta"]);
+    ).toEqual(["Alpha", "alpha", "Beta"]);
 
     expect(normalizeWireSpokenLanguages(null)).toEqual([]);
     expect(
@@ -372,13 +380,34 @@ describe("voice-vocabulary-model pure guards", () => {
     const turkishDottedCapitalI = "\u0130";
     expect(goSimpleLowercase(turkishDottedCapitalI)).toBe("i");
     expect(goSimpleLowercase(turkishDottedCapitalI)).not.toBe("i\u0307");
-    expect(normalizeWireCustomVocabulary([turkishDottedCapitalI, "i"])).toEqual(
-      [turkishDottedCapitalI],
-    );
     expect(planVocabularyAddition([turkishDottedCapitalI], "i")).toEqual({
       ok: false,
       reason: "duplicate_only",
     });
+
+    // Preserves existing server-stored entries verbatim across Unicode version drift
+    // (including U+A7DD/U+0277 and any pair that collides under local folding).
+    expect(planVocabularyAddition(["\uA7DD", "\u0277"], "new")).toEqual({
+      addedCount: 1,
+      addedTerms: ["new"],
+      next: ["\uA7DD", "\u0277", "new"],
+      ok: true,
+    });
+    expect(removeVocabularyTerm(["\uA7DD", "\u0277", "new"], "new")).toEqual([
+      "\uA7DD",
+      "\u0277",
+    ]);
+    expect(planVocabularyAddition([turkishDottedCapitalI, "i"], "new")).toEqual(
+      {
+        addedCount: 1,
+        addedTerms: ["new"],
+        next: [turkishDottedCapitalI, "i", "new"],
+        ok: true,
+      },
+    );
+    expect(removeVocabularyTerm([turkishDottedCapitalI, "i"], "i")).toEqual([
+      turkishDottedCapitalI,
+    ]);
   });
 
   it("enforces strict spoken and summary language validation", () => {
@@ -403,6 +432,16 @@ describe("voice-vocabulary-model pure guards", () => {
     });
     expect(planSpokenLanguageToggle(eight, "en")).toEqual({
       next: ["zh", "ja", "ko", "yue", "es", "fr", "de"],
+      ok: true,
+    });
+    expect(planSpokenLanguageChange(["zh"], "zh", true)).toEqual({
+      changed: false,
+      next: ["zh"],
+      ok: true,
+    });
+    expect(planSpokenLanguageChange([], "zh", false)).toEqual({
+      changed: false,
+      next: [],
       ok: true,
     });
   });
@@ -527,7 +566,7 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     fireEvent.click(addBtn);
 
     expect(
-      screen.getByText(
+      await screen.findByText(
         "Too many words to add. You can add up to 1 more (max 200).",
       ),
     ).toBeVisible();
@@ -1370,6 +1409,558 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
 
     expect(await screen.findByText("RecoveredTerm")).toBeVisible();
     expect(screen.getByLabelText("Add personal vocabulary")).toBeEnabled();
+  });
+
+  it("prevents a late voice-settings GET from overwriting an acknowledged vocabulary PATCH", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-late-get";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    let holdNextGet = false;
+    let resolveDelayedGet!: (value: VoiceSettingsWire) => void;
+    const patchBodies: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (holdNextGet) {
+          holdNextGet = false;
+          // Simulates a focus refetch that read stale ["Base"] before PATCH A.
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveDelayedGet = resolve;
+          });
+        }
+        return serverSettings;
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      });
+
+    const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+    const input = await screen.findByLabelText("Add personal vocabulary");
+    expect(screen.getByText("Base")).toBeVisible();
+
+    // Start a slow focus-refetch GET returning stale ["Base"].
+    holdNextGet = true;
+    const refetchPromise = queryClient.refetchQueries({
+      queryKey: voiceSettingsQueryKey(tenant),
+    });
+    await waitFor(() => expect(resolveDelayedGet).toBeDefined());
+
+    // While the GET is in flight, add "Alpha" via PATCH.
+    fireEvent.change(input, { target: { value: "Alpha" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.getByText("Alpha")).toBeVisible());
+
+    // Resolve the delayed GET with stale ["Base"] after PATCH already succeeded.
+    resolveDelayedGet(
+      makeVoiceSettings({
+        custom_vocabulary: ["Base"],
+        speech_provider: "cloud",
+      }),
+    );
+    await refetchPromise;
+
+    // Cache and UI must still hold ["Base", "Alpha"], and adding "Beta" must keep all 3.
+    expect(
+      queryClient.getQueryData<VoiceSettingsWire>(voiceSettingsQueryKey(tenant))
+        ?.custom_vocabulary,
+    ).toEqual(["Base", "Alpha"]);
+    expect(screen.getByText("Alpha")).toBeVisible();
+
+    fireEvent.change(input, { target: { value: "Beta" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.getByText("Beta")).toBeVisible());
+    expect(patchBodies).toEqual([
+      { custom_vocabulary: ["Base", "Alpha"] },
+      { custom_vocabulary: ["Base", "Alpha", "Beta"] },
+    ]);
+  });
+
+  it("serializes activateLocalSpeechModel against concurrent vocabulary PATCH via shared tenant FIFO", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-activate-fifo";
+    const computerId = "comp-studio";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      local_computer_id: computerId,
+      local_model_id: "whisper-large-v3-turbo",
+      speech_provider: "local",
+    });
+    const timeline: string[] = [];
+    let resolveActivatePut!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+      .on("GET", LOCAL_SPEECH_PATH, () => makeLocalSpeechView(computerId))
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+        timeline.push("activate-put:start");
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        return new Promise<VoiceSettingsWire>((resolve) => {
+          resolveActivatePut = () => {
+            timeline.push("activate-put:end");
+            resolve(next);
+          };
+        });
+      })
+      .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+        const action = (body as { action?: string }).action ?? "unknown";
+        if (action === "configure") {
+          timeline.push("activate-configure");
+        }
+        return { ok: true };
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        timeline.push("vocab-patch");
+        serverSettings = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        return serverSettings;
+      });
+
+    const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+    const input = await screen.findByLabelText("Add personal vocabulary");
+    expect(screen.getByText("Base")).toBeVisible();
+
+    // Start activateLocalSpeechModel PUT (held open), then concurrently add vocabulary.
+    const activatePromise = activateLocalSpeechModel(
+      runtime.client,
+      tenant,
+      computerId,
+      "sensevoice-small",
+      queryClient,
+    );
+    await waitFor(() => expect(resolveActivatePut).toBeDefined());
+
+    fireEvent.change(input, { target: { value: "ModelRaceWord" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await Promise.resolve();
+    expect(timeline).toEqual(["activate-put:start"]);
+
+    resolveActivatePut();
+    await activatePromise;
+    await waitFor(() =>
+      expect(screen.getByText("ModelRaceWord")).toBeVisible(),
+    );
+
+    expect(timeline).toEqual([
+      "activate-put:start",
+      "activate-put:end",
+      "activate-configure",
+      "vocab-patch",
+    ]);
+    expect(serverSettings.local_model_id).toBe("sensevoice-small");
+    expect(serverSettings.custom_vocabulary).toEqual(["Base", "ModelRaceWord"]);
+  });
+
+  it("preserves all batch candidates until FIFO execution after remount during pending removal", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-batch-remount";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    const patchBodies: unknown[] = [];
+    let resolveRemovePatch!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (patchBodies.length === 1) {
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveRemovePatch = () => resolve(next);
+          });
+        }
+        return next;
+      });
+
+    const first = renderVoiceSettingsPage(runtime, tenant);
+    const removeBtn = await screen.findByRole("button", {
+      name: "Remove Base",
+    });
+    fireEvent.click(removeBtn);
+    await waitFor(() => expect(resolveRemovePatch).toBeDefined());
+
+    // Unmount and remount while removal of Base is still pending (stale UI still shows Base).
+    first.unmount();
+    renderVoiceSettingsPage(runtime, tenant, first.queryClient);
+    const input = await screen.findByLabelText("Add personal vocabulary");
+    expect(screen.getByText("Base")).toBeVisible();
+
+    fireEvent.change(input, { target: { value: "Base, New" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    resolveRemovePatch();
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies).toEqual([
+      { custom_vocabulary: [] },
+      { custom_vocabulary: ["Base", "New"] },
+    ]);
+    await waitFor(() => expect(screen.getByText("New")).toBeVisible());
+    expect(screen.getByText("Base")).toBeVisible();
+  });
+
+  it("applies explicit desiredSelected idempotently when remounted during pending spoken-language save", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-spoken-idempotent";
+    let serverSettings = makeVoiceSettings({
+      spoken_languages: [],
+      speech_provider: "cloud",
+    });
+    const patchBodies: unknown[] = [];
+    let resolveFirstSpoken!: () => void;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        if (patchBodies.length === 1) {
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveFirstSpoken = () => resolve(next);
+          });
+        }
+        return next;
+      });
+
+    const first = renderVoiceSettingsPage(runtime, tenant);
+    const chineseBtn1 = await screen.findByRole("button", { name: "Chinese" });
+    fireEvent.click(chineseBtn1);
+    await waitFor(() => expect(resolveFirstSpoken).toBeDefined());
+
+    // Remount while PATCH ["zh"] is still in flight; stale UI still shows Chinese unselected.
+    first.unmount();
+    renderVoiceSettingsPage(runtime, tenant, first.queryClient);
+    const chineseBtn2 = await screen.findByRole("button", { name: "Chinese" });
+    expect(chineseBtn2).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(chineseBtn2);
+
+    resolveFirstSpoken();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Chinese" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      ),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Second click had desiredSelected=true -> idempotent no-op, never reverted to [].
+    expect(patchBodies).toEqual([{ spoken_languages: ["zh"] }]);
+    expect(serverSettings.spoken_languages).toEqual(["zh"]);
+  });
+
+  it("reconciles ambiguous mounted PATCH failures from server before sending subsequent replacement PATCHes", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-ambiguous-fail";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    const patchBodies: unknown[] = [];
+    let getCount = 0;
+    let holdNextGet = false;
+    let resolveHeldGet: (() => void) | undefined;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        getCount += 1;
+        if (holdNextGet) {
+          holdNextGet = false;
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveHeldGet = () => resolve(serverSettings);
+          });
+        }
+        return serverSettings;
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        // First PATCH commits on server, then drops the response (ambiguous failure).
+        serverSettings = next;
+        if (patchBodies.length === 1) {
+          holdNextGet = true;
+          return teamHubErrorResponse(
+            504,
+            "GATEWAY_TIMEOUT",
+            "Response lost after commit",
+          );
+        }
+        return next;
+      });
+
+    renderVoiceSettingsPage(runtime, tenant);
+    const input = await screen.findByLabelText("Add personal vocabulary");
+    expect(screen.getByText("Base")).toBeVisible();
+
+    // 1. Add "Alpha": server commits ["Base", "Alpha"] but client receives 504 timeout.
+    fireEvent.change(input, { target: { value: "Alpha" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(
+      await screen.findByText("Could not save personal vocabulary. Try again."),
+    ).toBeVisible();
+    // Unconditional invalidateQueries was triggered on failure (held open to simulate slow refetch).
+    await waitFor(() => expect(getCount).toBeGreaterThanOrEqual(2));
+
+    // 2. Immediately submit "Beta" before the background refetch resolves.
+    fireEvent.change(input, { target: { value: "Beta" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // Queue reconciles directly from server (["Base", "Alpha"]) and sends ["Base", "Alpha", "Beta"].
+    await waitFor(() => expect(patchBodies).toHaveLength(2));
+    expect(patchBodies).toEqual([
+      { custom_vocabulary: ["Base", "Alpha"] },
+      { custom_vocabulary: ["Base", "Alpha", "Beta"] },
+    ]);
+    await waitFor(() => expect(screen.getByText("Beta")).toBeVisible());
+    expect(screen.getByText("Alpha")).toBeVisible();
+    expect(screen.getByText("Base")).toBeVisible();
+    resolveHeldGet?.();
+  });
+
+  it("scopes parent VoiceSettingsPage pending state and error feedback per tenant across route switches", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const settingsByTenant: Record<string, VoiceSettingsWire> = {
+      "tenant-parent-a": makeVoiceSettings({
+        language: "auto",
+        speech_provider: "cloud",
+      }),
+      "tenant-parent-b": makeVoiceSettings({
+        language: "auto",
+        speech_provider: "cloud",
+      }),
+    };
+    let rejectTenantAPut!: () => void;
+    const putByTenant: Record<string, unknown[]> = {
+      "tenant-parent-a": [],
+      "tenant-parent-b": [],
+    };
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, ({ params }) => {
+        return settingsByTenant[params.tenantId!]!;
+      })
+      .on("PUT", VOICE_SETTINGS_PATH, ({ body, params }) => {
+        const tid = params.tenantId!;
+        putByTenant[tid]!.push(body);
+        if (tid === "tenant-parent-a") {
+          return new Promise((resolve) => {
+            rejectTenantAPut = () =>
+              resolve(
+                teamHubErrorResponse(
+                  503,
+                  "SERVICE_UNAVAILABLE",
+                  "Tenant A save failed",
+                ),
+              );
+          });
+        }
+        const updated = {
+          ...settingsByTenant[tid]!,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        settingsByTenant[tid] = updated;
+        return updated;
+      });
+
+    function TenantSwitcherShell() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button
+            onClick={() => void navigate("/t/tenant-parent-b/settings/voice")}
+            type="button"
+          >
+            Go Tenant B
+          </button>
+          <button
+            onClick={() => void navigate("/t/tenant-parent-a/settings/voice")}
+            type="button"
+          >
+            Go Tenant A
+          </button>
+          <VoiceSettingsPage />
+        </>
+      );
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter
+              initialEntries={["/t/tenant-parent-a/settings/voice"]}
+            >
+              <Routes>
+                <Route
+                  element={<TenantSwitcherShell />}
+                  path="/t/:tenantId/settings/voice"
+                />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // 1. Start delayed failing parent language save on tenant-parent-a.
+    const langSelectA = await screen.findByRole("combobox", {
+      name: "Language",
+    });
+    fireEvent.click(langSelectA);
+    fireEvent.click(await screen.findByRole("option", { name: "English" }));
+    await waitFor(() => expect(rejectTenantAPut).toBeDefined());
+    expect(langSelectA).toBeDisabled();
+
+    // 2. Switch to tenant-parent-b while tenant-parent-a is still pending:
+    // tenant-parent-b must NOT be disabled and can save immediately.
+    fireEvent.click(screen.getByRole("button", { name: "Go Tenant B" }));
+    const langSelectB = await screen.findByRole("combobox", {
+      name: "Language",
+    });
+    await waitFor(() => expect(langSelectB).toBeEnabled());
+
+    fireEvent.click(langSelectB);
+    fireEvent.click(await screen.findByRole("option", { name: "Japanese" }));
+    await waitFor(() =>
+      expect(putByTenant["tenant-parent-b"]).toEqual([{ language: "ja" }]),
+    );
+
+    // 3. Tenant A's save fails while user is viewing Tenant B:
+    // Tenant A's error alert must NEVER render on Tenant B.
+    rejectTenantAPut();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // 4. Navigating back to Tenant A displays Tenant A's scoped error.
+    fireEvent.click(screen.getByRole("button", { name: "Go Tenant A" }));
+    expect(await screen.findByRole("alert")).toBeVisible();
+  });
+
+  it("aborts replacement PATCH cleanly if post-failure reconciliation GET also fails", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-reconcile-get-fail";
+    let failGets = false;
+    const patchBodies: unknown[] = [];
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        if (failGets) {
+          return teamHubErrorResponse(
+            503,
+            "SERVICE_UNAVAILABLE",
+            "Reconcile GET failed",
+          );
+        }
+        return makeVoiceSettings({
+          custom_vocabulary: ["Base"],
+          speech_provider: "cloud",
+        });
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        patchBodies.push(body);
+        failGets = true;
+        return teamHubErrorResponse(504, "GATEWAY_TIMEOUT", "Lost response");
+      });
+
+    renderVoiceSettingsPage(runtime, tenant);
+    const input = await screen.findByLabelText("Add personal vocabulary");
+    expect(screen.getByText("Base")).toBeVisible();
+
+    fireEvent.change(input, { target: { value: "Alpha" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(
+      await screen.findByText("Could not save personal vocabulary. Try again."),
+    ).toBeVisible();
+    expect(patchBodies).toHaveLength(1);
+
+    // Next attempt tries to reconcile first; GET fails -> MUST NOT send stale PATCH ["Base", "Beta"].
+    fireEvent.change(input, { target: { value: "Beta" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(
+        screen.getByText("Could not save personal vocabulary. Try again."),
+      ).toBeVisible(),
+    );
+    expect(patchBodies).toHaveLength(1);
+    expect(input).toHaveValue("Beta");
   });
 
   it("contains zero banned jargon or register violations in both English and zh-CN catalogs", () => {

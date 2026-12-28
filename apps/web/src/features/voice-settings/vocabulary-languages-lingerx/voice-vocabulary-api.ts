@@ -21,31 +21,9 @@ export type VoiceSettingsWire = components["schemas"]["VoiceSettings"];
 export type UpdateVoiceSettingsRequestWire =
   components["schemas"]["UpdateVoiceSettingsRequest"];
 
-export type VoiceSettingsSaveQueue = <T>(
-  tenantId: string,
-  task: () => Promise<T>,
-) => Promise<T>;
-
-const standaloneSaveQueueByTenant = new Map<string, Promise<void>>();
-
-export function enqueueStandaloneVoiceSettingsSave<T>(
-  tenantId: string,
-  task: () => Promise<T>,
-): Promise<T> {
-  const previous =
-    standaloneSaveQueueByTenant.get(tenantId) ?? Promise.resolve();
-  const result = previous.then(task, task);
-  const tail = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  standaloneSaveQueueByTenant.set(tenantId, tail);
-  void tail.finally(() => {
-    if (standaloneSaveQueueByTenant.get(tenantId) === tail) {
-      standaloneSaveQueueByTenant.delete(tenantId);
-    }
-  });
-  return result;
+export interface VocabularyMutationOutcome {
+  readonly errorMessage?: string;
+  readonly ok: boolean;
 }
 
 const VOICE_SETTINGS_PATH = "/v0/tenants/{tenantId}/voice-settings";

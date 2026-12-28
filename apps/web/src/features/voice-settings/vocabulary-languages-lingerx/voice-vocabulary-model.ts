@@ -90,8 +90,19 @@ export type VocabularyAddPlan =
       readonly remaining?: number;
     };
 
+export type VocabularyBatchParseResult =
+  | { readonly candidates: readonly string[]; readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly reason: "empty" | "invalid_chars" | "too_long";
+    };
+
 export type SpokenLanguageTogglePlan =
   | { readonly next: string[]; readonly ok: true }
+  | { readonly ok: false; readonly reason: "invalid_code" | "limit_reached" };
+
+export type SpokenLanguageChangePlan =
+  | { readonly changed: boolean; readonly next: string[]; readonly ok: true }
   | { readonly ok: false; readonly reason: "invalid_code" | "limit_reached" };
 
 /**
@@ -178,19 +189,25 @@ export function isValidSummaryOutputLanguage(raw: string): boolean {
   return isValidStrictLanguageCode(code);
 }
 
+/**
+ * Sanitizes wire `custom_vocabulary` defensively while preserving distinct
+ * server-stored entries verbatim (collapsing only exact string duplicates).
+ * Never case-fold-deduplicates existing server entries against each other so
+ * Unicode version drift between client and server can never silently drop
+ * backend-valid vocabulary entries during unrelated edits.
+ */
 export function normalizeWireCustomVocabulary(raw: unknown): string[] {
   if (!Array.isArray(raw)) {
     return [];
   }
-  const seen = new Set<string>();
+  const seenExact = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== "string") continue;
     const checked = validateCustomVocabularyTerm(item);
     if (!checked.ok) continue;
-    const key = normalizeVocabularyKey(checked.value);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    if (seenExact.has(checked.value)) continue;
+    seenExact.add(checked.value);
     out.push(checked.value);
     if (out.length >= MAX_CUSTOM_VOCABULARY_TERMS) break;
   }
@@ -285,6 +302,45 @@ export function splitVocabularyDraft(rawInput: string): string[] {
     .filter((segment) => segment.length > 0);
 }
 
+/**
+ * Validates candidate terms and deduplicates only within the batch itself so
+ * render-time preflight never drops terms against a potentially stale cached
+ * vocabulary list while an earlier removal is in flight.
+ */
+export function parseVocabularyCandidatesBatch(
+  rawCandidates: readonly string[],
+): VocabularyBatchParseResult {
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const rawCandidate of rawCandidates) {
+    const checked = validateCustomVocabularyTerm(rawCandidate);
+    if (!checked.ok) {
+      if (checked.reason === "empty") continue;
+      return { ok: false, reason: checked.reason };
+    }
+    const key = normalizeVocabularyKey(checked.value);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(checked.value);
+  }
+  if (candidates.length === 0) {
+    return { ok: false, reason: "empty" };
+  }
+  return { candidates, ok: true };
+}
+
+export function parseVocabularyDraftBatch(
+  rawInput: string,
+): VocabularyBatchParseResult {
+  if (rawInput.trim().length === 0) {
+    if (hasDisallowedVocabularyChar(rawInput.replace(/[\r\n]/gu, ""))) {
+      return { ok: false, reason: "invalid_chars" };
+    }
+    return { ok: false, reason: "empty" };
+  }
+  return parseVocabularyCandidatesBatch(splitVocabularyDraft(rawInput));
+}
+
 export function planVocabularyMerge(
   existing: readonly string[],
   candidates: readonly string[],
@@ -357,10 +413,54 @@ export function removeVocabularyTerm(
   existing: readonly string[],
   termToRemove: string,
 ): string[] {
+  const normalizedExisting = normalizeWireCustomVocabulary(existing);
+  const trimmedTarget = termToRemove.trim();
+  // Prefer removing only the exact targeted entry so server-valid pairs that
+  // collide under future Unicode case-folding are never both deleted.
+  if (normalizedExisting.includes(trimmedTarget)) {
+    return normalizedExisting.filter((term) => term !== trimmedTarget);
+  }
   const targetKey = normalizeVocabularyKey(termToRemove);
-  return normalizeWireCustomVocabulary(existing).filter(
+  return normalizedExisting.filter(
     (term) => normalizeVocabularyKey(term) !== targetKey,
   );
+}
+
+export function planSpokenLanguageChange(
+  current: readonly string[],
+  code: string,
+  desiredSelected: boolean,
+): SpokenLanguageChangePlan {
+  const trimmed = code.trim();
+  if (!isValidStrictLanguageCode(trimmed)) {
+    return { ok: false, reason: "invalid_code" };
+  }
+  const normalizedCurrent = normalizeWireSpokenLanguages(current);
+  const targetKey = trimmed.toLowerCase();
+  const existingIndex = normalizedCurrent.findIndex(
+    (item) => item.toLowerCase() === targetKey,
+  );
+  if (desiredSelected) {
+    if (existingIndex >= 0) {
+      return { changed: false, next: normalizedCurrent, ok: true };
+    }
+    if (normalizedCurrent.length >= MAX_SPOKEN_LANGUAGES) {
+      return { ok: false, reason: "limit_reached" };
+    }
+    return {
+      changed: true,
+      next: [...normalizedCurrent, trimmed],
+      ok: true,
+    };
+  }
+  if (existingIndex < 0) {
+    return { changed: false, next: normalizedCurrent, ok: true };
+  }
+  return {
+    changed: true,
+    next: normalizedCurrent.filter((_, index) => index !== existingIndex),
+    ok: true,
+  };
 }
 
 export function planSpokenLanguageToggle(
@@ -373,22 +473,18 @@ export function planSpokenLanguageToggle(
   }
   const normalizedCurrent = normalizeWireSpokenLanguages(current);
   const targetKey = trimmed.toLowerCase();
-  const existingIndex = normalizedCurrent.findIndex(
+  const currentlySelected = normalizedCurrent.some(
     (item) => item.toLowerCase() === targetKey,
   );
-  if (existingIndex >= 0) {
-    return {
-      next: normalizedCurrent.filter((_, index) => index !== existingIndex),
-      ok: true,
-    };
+  const plan = planSpokenLanguageChange(
+    normalizedCurrent,
+    trimmed,
+    !currentlySelected,
+  );
+  if (!plan.ok) {
+    return plan;
   }
-  if (normalizedCurrent.length >= MAX_SPOKEN_LANGUAGES) {
-    return { ok: false, reason: "limit_reached" };
-  }
-  return {
-    next: [...normalizedCurrent, trimmed],
-    ok: true,
-  };
+  return { next: plan.next, ok: true };
 }
 
 export function availableWikiSourceKinds(
