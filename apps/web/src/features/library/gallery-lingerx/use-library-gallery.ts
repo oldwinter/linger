@@ -311,7 +311,11 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
       tracker.lastKnownSessionId = "";
       if (!generationChanged) {
         tracker.authGeneration += 1;
+        generationChanged = true;
       }
+    }
+    if (generationChanged) {
+      galleryScopeEpochs.delete(queryClient);
     }
     return tracker;
   }
@@ -340,12 +344,16 @@ function syncAuthTracker(queryClient: QueryClient): GalleryAuthTracker {
       tracker.lastKnownSessionId = sessionId;
       if (!generationChanged) {
         tracker.authGeneration += 1;
+        generationChanged = true;
       }
     } else if (tracker.lastKnownSessionId === "") {
       tracker.lastKnownSessionId = sessionId;
     }
   }
 
+  if (generationChanged) {
+    galleryScopeEpochs.delete(queryClient);
+  }
   return tracker;
 }
 
@@ -570,10 +578,17 @@ interface PostRefreshReconcileEntry {
   readonly tenantId: string;
 }
 
+interface GalleryScopeEpochs {
+  latestClearEpoch: number;
+  latestRestoreEpoch: number;
+  mutationEpoch: number;
+}
+
 interface GalleryScopeCoordinator {
   activeAuthoritativeClearRefreshes: number;
   readonly activeClearRefetchSets: Set<Set<string>>;
   readonly clearCommits: ActiveClearCommit[];
+  readonly epochs: GalleryScopeEpochs;
   fetchSequence: number;
   readonly hiddenTombstones: Map<string, number>;
   hideOverlappedPendingClear: boolean;
@@ -581,31 +596,100 @@ interface GalleryScopeCoordinator {
   readonly inFlightFetches: Set<ActiveGalleryFetch>;
   inFlightHideCount: number;
   inFlightRestoreCount: number;
-  latestClearEpoch: number;
-  latestRestoreEpoch: number;
-  mutationEpoch: number;
   readonly pendingClearRefreshQueryHashes: Set<string>;
+  readonly pendingCommitQueries: Set<object>;
   readonly postRefreshReconcileByHash: Map<string, PostRefreshReconcileEntry>;
   releaseClearAuthPin: (() => void) | null;
   readonly stateListeners: Set<() => void>;
   readonly undoTokens: Set<GalleryUndoToken>;
+  unsubscribeFetchCommitWatcher: (() => void) | null;
   unsubscribeProtectedRefreshWatcher: (() => void) | null;
   version: number;
 }
 
-// Per-Query WeakMaps (zero listeners, automatically GC'd with each Query)
-// tracking each live Query's latest authoritative mutation epoch and latest
-// started fetch sequence so stale pre-Restore baselines and late canceled
-// fetches can never contaminate active Clear reconciliation or tracking sets.
-const galleryQueryFetchEpoch = new WeakMap<
+interface PageReconcileOrigin {
+  readonly locallyRemovedRoomById: ReadonlyMap<string, string | undefined>;
+  readonly rawHiddenCount: number | undefined;
+  readonly rawRooms: readonly TeamHubLibraryGalleryPage["rooms"][number][];
+  readonly rawTotalCount: number | undefined;
+}
+
+// WeakMap-backed session epochs survive gallery unmount/remount coordinator
+// eviction within the same QueryClient + authenticated session, while releasing
+// automatically on session replacement or QueryClient GC.
+const galleryScopeEpochs = new WeakMap<
+  QueryClient,
+  Map<string, GalleryScopeEpochs>
+>();
+
+function getOrCreateScopeEpochs(
+  queryClient: QueryClient,
+  scopeKey: string,
+): GalleryScopeEpochs {
+  let byScope = galleryScopeEpochs.get(queryClient);
+  if (!byScope) {
+    byScope = new Map<string, GalleryScopeEpochs>();
+    galleryScopeEpochs.set(queryClient, byScope);
+  }
+  let epochs = byScope.get(scopeKey);
+  if (!epochs) {
+    epochs = { latestClearEpoch: 0, latestRestoreEpoch: 0, mutationEpoch: 0 };
+    byScope.set(scopeKey, epochs);
+  }
+  return epochs;
+}
+
+// Per-Query / per-Page WeakMaps (zero permanent listeners, auto-GC'd):
+// - `galleryQueryCommittedEpoch`: authoritative epoch published ONLY after a
+//   full multi-page infinite query commits cleanly (never on partial page 1).
+// - `galleryQueryPendingFetchEpoch`: provisional epoch discarded on error/cancel.
+// - `galleryQueryNeedsReconcile`: unresolved reconciliation marker cleared ONLY
+//   when an authoritative fresh GET commits (never by optimistic setQueryData).
+// - `galleryQueryLatestFetchSeq`: guards against canceled/superseded fetches.
+// - `galleryPageReconcileOrigin`: preserves raw server counts and locally
+//   removed version IDs across page assembly so each Hide reconciles once.
+const galleryQueryCommittedEpoch = new WeakMap<
   object,
   { readonly epoch: number; readonly scopeKey: string }
 >();
+const galleryQueryPendingFetchEpoch = new WeakMap<
+  object,
+  {
+    readonly epoch: number;
+    readonly scopeKey: string;
+    readonly tenantId: string;
+  }
+>();
+const galleryQueryNeedsReconcile = new WeakMap<
+  object,
+  { readonly minAuthoritativeEpoch: number; readonly scopeKey: string }
+>();
 const galleryQueryLatestFetchSeq = new WeakMap<object, number>();
+// Keyed on the stable Query instance (immune to TanStack Query's
+// `replaceEqualDeep` structural sharing cloning page objects) -> maps each
+// `pageParam` key to raw server counts + locally stripped IDs for that fetch.
+const galleryQueryPageOrigins = new WeakMap<
+  object,
+  Map<string, PageReconcileOrigin>
+>();
+
+function pageOriginKey(pageParam: unknown): string {
+  return typeof pageParam === "string" && pageParam.length > 0
+    ? pageParam
+    : "__page0__";
+}
 
 function getGalleryQueryDataEpoch(entry: object, scopeKey: string): number {
-  const rec = galleryQueryFetchEpoch.get(entry);
+  const rec = galleryQueryCommittedEpoch.get(entry);
   return rec && rec.scopeKey === scopeKey ? rec.epoch : 0;
+}
+
+function queryNeedsAuthoritativeReconcile(
+  entry: object,
+  scopeKey: string,
+): boolean {
+  const rec = galleryQueryNeedsReconcile.get(entry);
+  return rec !== undefined && rec.scopeKey === scopeKey;
 }
 
 const galleryCoordinators = new WeakMap<
@@ -635,6 +719,7 @@ function getOrCreateGalleryCoordinator(
       activeAuthoritativeClearRefreshes: 0,
       activeClearRefetchSets: new Set(),
       clearCommits: [],
+      epochs: getOrCreateScopeEpochs(queryClient, scopeKey),
       fetchSequence: 0,
       hiddenTombstones: new Map(),
       hideOverlappedPendingClear: false,
@@ -642,20 +727,94 @@ function getOrCreateGalleryCoordinator(
       inFlightFetches: new Set(),
       inFlightHideCount: 0,
       inFlightRestoreCount: 0,
-      latestClearEpoch: 0,
-      latestRestoreEpoch: 0,
-      mutationEpoch: 0,
       pendingClearRefreshQueryHashes: new Set(),
+      pendingCommitQueries: new Set(),
       postRefreshReconcileByHash: new Map(),
       releaseClearAuthPin: null,
       stateListeners: new Set(),
       undoTokens: new Set(),
+      unsubscribeFetchCommitWatcher: null,
       unsubscribeProtectedRefreshWatcher: null,
       version: 0,
     };
     byScope.set(scopeKey, entry);
   }
   return entry;
+}
+
+function teardownFetchCommitWatcher(
+  coordinator: GalleryScopeCoordinator,
+): void {
+  if (coordinator.unsubscribeFetchCommitWatcher) {
+    coordinator.unsubscribeFetchCommitWatcher();
+    coordinator.unsubscribeFetchCommitWatcher = null;
+  }
+}
+
+function ensureFetchCommitWatcher(
+  queryClient: QueryClient,
+  scopeKey: string,
+  coordinator: GalleryScopeCoordinator,
+): void {
+  if (coordinator.unsubscribeFetchCommitWatcher) return;
+  coordinator.unsubscribeFetchCommitWatcher = queryClient
+    .getQueryCache()
+    .subscribe((event) => {
+      if (event?.type !== "updated" && event?.type !== "removed") return;
+      const queryObj = event.query;
+      if (!coordinator.pendingCommitQueries.has(queryObj)) return;
+      if (event.type === "removed") {
+        coordinator.pendingCommitQueries.delete(queryObj);
+        galleryQueryPendingFetchEpoch.delete(queryObj);
+        if (coordinator.pendingCommitQueries.size === 0) {
+          teardownFetchCommitWatcher(coordinator);
+          maybeEvictGalleryCoordinator(queryClient, scopeKey, coordinator);
+        }
+        return;
+      }
+      if (queryObj.state.fetchStatus !== "idle") {
+        // Still fetching subsequent pages of an infinite query; never publish
+        // a provisional epoch until the entire assembled result commits!
+        return;
+      }
+      const action = event.action as
+        | { readonly manual?: boolean; readonly type?: string }
+        | undefined;
+      if (action?.type === "success" && action.manual === true) {
+        return;
+      }
+      const pending = galleryQueryPendingFetchEpoch.get(queryObj);
+      galleryQueryPendingFetchEpoch.delete(queryObj);
+      coordinator.pendingCommitQueries.delete(queryObj);
+
+      if (
+        action?.type === "success" &&
+        pending &&
+        pending.scopeKey === scopeKey &&
+        getCurrentGalleryScopeKey(queryClient, pending.tenantId) === scopeKey
+      ) {
+        galleryQueryCommittedEpoch.set(queryObj, {
+          epoch: pending.epoch,
+          scopeKey,
+        });
+        const reconcileMarker = galleryQueryNeedsReconcile.get(queryObj);
+        if (
+          reconcileMarker &&
+          reconcileMarker.scopeKey === scopeKey &&
+          pending.epoch >= reconcileMarker.minAuthoritativeEpoch
+        ) {
+          galleryQueryNeedsReconcile.delete(queryObj);
+        }
+        for (const activeSet of coordinator.activeClearRefetchSets) {
+          activeSet.add(queryObj.queryHash);
+        }
+      }
+
+      if (coordinator.pendingCommitQueries.size === 0) {
+        teardownFetchCommitWatcher(coordinator);
+        maybeEvictGalleryCoordinator(queryClient, scopeKey, coordinator);
+      }
+    });
 }
 
 function teardownProtectedRefreshWatcher(
@@ -670,6 +829,7 @@ function teardownProtectedRefreshWatcher(
 function reconcileAssembledMultiPageData(
   assembled: GalleryData,
   reconcile: PostRefreshReconcileEntry,
+  pageOrigins?: ReadonlyMap<string, PageReconcileOrigin>,
 ): GalleryData {
   const hiddenIds = reconcile.hiddenVersionIds;
   const rawPages = Array.isArray(assembled?.pages) ? assembled.pages : [];
@@ -677,42 +837,56 @@ function reconcileAssembledMultiPageData(
     return assembled;
   }
 
+  const pageParams = Array.isArray(assembled?.pageParams)
+    ? assembled.pageParams
+    : [];
+  const getOriginForIndex = (idx: number): PageReconcileOrigin | undefined =>
+    pageOrigins?.get(pageOriginKey(pageParams[idx]));
+
   const rawFirst = rawPages[0]!;
   const rawLast = rawPages[rawPages.length - 1]!;
-  const rawFirstHidden =
-    typeof rawFirst.hidden_count === "number"
+  const firstOrigin = getOriginForIndex(0);
+  const lastOrigin = getOriginForIndex(rawPages.length - 1);
+  const serverFirstHidden = firstOrigin
+    ? firstOrigin.rawHiddenCount
+    : typeof rawFirst.hidden_count === "number"
       ? rawFirst.hidden_count
       : undefined;
-  const rawLastHidden =
-    typeof rawLast.hidden_count === "number" ? rawLast.hidden_count : undefined;
+  const serverLastHidden = lastOrigin
+    ? lastOrigin.rawHiddenCount
+    : typeof rawLast.hidden_count === "number"
+      ? rawLast.hidden_count
+      : undefined;
+  // Compare RAW server hidden_count (never local reconcilePageAgainstMutations
+  // deltas) so a pre-Hide frozen page-2 snapshot delivered after overlapping
+  // Hides is not mistaken for server evidence of newer counts.
   const rawLastIsNewer =
     rawPages.length > 1 &&
-    rawLastHidden !== undefined &&
-    rawFirstHidden !== undefined &&
-    rawLastHidden > rawFirstHidden;
+    serverLastHidden !== undefined &&
+    serverFirstHidden !== undefined &&
+    serverLastHidden > serverFirstHidden;
 
   let nextPages: TeamHubLibraryGalleryPage[];
   let changed: boolean;
 
   if (rawLastIsNewer) {
-    // `rawLast` was fetched strictly later than `rawFirst` and already carries
-    // authoritative post-Hide counts. Strip `hiddenIds` from every page's items
-    // without letting earlier-page removals double-adjust `rawLast`'s counts,
-    // then apply `rawLast`'s counts adjusted solely for any `hiddenIds` still
-    // present inside `rawLast` itself.
-    const lastRemoved = new Set<string>();
-    const lastPerRoom = new Map<string, number>();
+    // `rawLast`'s server response is strictly newer than `rawFirst`. Strip
+    // `hiddenIds` from all pages and reconcile counts ONCE from `rawLast`'s
+    // raw server counts minus unique hidden IDs present on `rawLast` (either
+    // stripped now or already stripped locally by reconcilePageAgainstMutations).
+    const lastRemovedRoomById = new Map<string, string | undefined>();
+    if (lastOrigin) {
+      for (const [id, room] of lastOrigin.locallyRemovedRoomById) {
+        lastRemovedRoomById.set(id, room);
+      }
+    }
     const filteredPages = rawPages.map((page, idx) => {
       const items = validGalleryItems(page?.items);
       const nextItems = items.filter((item) => {
         const id = item.document_version_id;
         if (!hiddenIds.has(id)) return true;
-        if (idx === rawPages.length - 1 && !lastRemoved.has(id)) {
-          lastRemoved.add(id);
-          const room = item.parent_room_id ?? item.room_id;
-          if (room) {
-            lastPerRoom.set(room, (lastPerRoom.get(room) ?? 0) + 1);
-          }
+        if (idx === rawPages.length - 1 && !lastRemovedRoomById.has(id)) {
+          lastRemovedRoomById.set(id, item.parent_room_id ?? item.room_id);
         }
         return false;
       });
@@ -721,8 +895,17 @@ function reconcileAssembledMultiPageData(
         : { ...page, items: nextItems };
     });
 
+    const lastPerRoom = new Map<string, number>();
+    for (const room of lastRemovedRoomById.values()) {
+      if (room) {
+        lastPerRoom.set(room, (lastPerRoom.get(room) ?? 0) + 1);
+      }
+    }
+    const baseRooms = lastOrigin
+      ? lastOrigin.rawRooms
+      : validGalleryRooms(rawLast.rooms);
     const nextRooms: TeamHubLibraryGalleryPage["rooms"][number][] = [];
-    for (const room of validGalleryRooms(rawLast.rooms)) {
+    for (const room of baseRooms) {
       const currentCount =
         typeof room.image_count === "number" ? room.image_count : 0;
       const remaining = currentCount - (lastPerRoom.get(room.id) ?? 0);
@@ -732,10 +915,15 @@ function reconcileAssembledMultiPageData(
         );
       }
     }
-    const authoritativeHidden = rawLastHidden + lastRemoved.size;
+    const baseLastTotal = lastOrigin
+      ? lastOrigin.rawTotalCount
+      : typeof rawLast.total_count === "number"
+        ? rawLast.total_count
+        : undefined;
+    const authoritativeHidden = serverLastHidden + lastRemovedRoomById.size;
     const authoritativeTotal =
-      typeof rawLast.total_count === "number"
-        ? Math.max(0, rawLast.total_count - lastRemoved.size)
+      baseLastTotal !== undefined
+        ? Math.max(0, baseLastTotal - lastRemovedRoomById.size)
         : rawFirst.total_count;
 
     changed = true;
@@ -746,10 +934,90 @@ function reconcileAssembledMultiPageData(
       total_count: authoritativeTotal,
     }));
   } else {
-    const stripped =
-      hiddenIds.size > 0 ? withoutVersions(assembled, hiddenIds, 1) : assembled;
-    changed = stripped !== assembled;
-    nextPages = stripped.pages;
+    // All pages share the same server snapshot generation (or single page):
+    // deduplicate unique removed IDs across both newly stripped items and items
+    // already locally stripped by reconcilePageAgainstMutations so every
+    // overlapping Hide adjusts total_count and hidden_count exactly once!
+    const allRemovedRoomById = new Map<string, string | undefined>();
+    let hasLocalPreStripped = false;
+    for (let idx = 0; idx < rawPages.length; idx += 1) {
+      const origin = getOriginForIndex(idx);
+      if (origin && origin.locallyRemovedRoomById.size > 0) {
+        hasLocalPreStripped = true;
+        for (const [id, room] of origin.locallyRemovedRoomById) {
+          if (!allRemovedRoomById.has(id)) {
+            allRemovedRoomById.set(id, room);
+          }
+        }
+      }
+    }
+    let strippedAnyNow = false;
+    const filteredPages = rawPages.map((page) => {
+      const items = validGalleryItems(page?.items);
+      const nextItems = items.filter((item) => {
+        const id = item.document_version_id;
+        if (!hiddenIds.has(id)) return true;
+        strippedAnyNow = true;
+        if (!allRemovedRoomById.has(id)) {
+          allRemovedRoomById.set(id, item.parent_room_id ?? item.room_id);
+        }
+        return false;
+      });
+      return nextItems.length === items.length
+        ? page
+        : { ...page, items: nextItems };
+    });
+
+    if (!strippedAnyNow && !hasLocalPreStripped) {
+      changed = false;
+      nextPages = rawPages;
+    } else {
+      const perRoom = new Map<string, number>();
+      for (const room of allRemovedRoomById.values()) {
+        if (room) {
+          perRoom.set(room, (perRoom.get(room) ?? 0) + 1);
+        }
+      }
+      const baseRooms = firstOrigin
+        ? firstOrigin.rawRooms
+        : validGalleryRooms(rawFirst.rooms);
+      const nextRooms: TeamHubLibraryGalleryPage["rooms"][number][] = [];
+      for (const room of baseRooms) {
+        const currentCount =
+          typeof room.image_count === "number" ? room.image_count : 0;
+        const remaining = currentCount - (perRoom.get(room.id) ?? 0);
+        if (remaining > 0) {
+          nextRooms.push(
+            perRoom.has(room.id) ? { ...room, image_count: remaining } : room,
+          );
+        }
+      }
+      const baseFirstTotal = firstOrigin
+        ? firstOrigin.rawTotalCount
+        : typeof rawFirst.total_count === "number"
+          ? rawFirst.total_count
+          : undefined;
+      const authoritativeHidden =
+        serverFirstHidden !== undefined
+          ? serverFirstHidden + allRemovedRoomById.size
+          : undefined;
+      const authoritativeTotal =
+        baseFirstTotal !== undefined
+          ? Math.max(0, baseFirstTotal - allRemovedRoomById.size)
+          : rawFirst.total_count;
+
+      changed = true;
+      nextPages = filteredPages.map((page) => ({
+        ...page,
+        ...(authoritativeHidden !== undefined
+          ? { hidden_count: authoritativeHidden }
+          : {}),
+        rooms: nextRooms,
+        ...(authoritativeTotal !== undefined
+          ? { total_count: authoritativeTotal }
+          : {}),
+      }));
+    }
   }
 
   // Preserve the known post-Hide tenant `hidden_count` floor on stale single-
@@ -800,15 +1068,28 @@ function retireProtectedRefreshHash(
     getCurrentGalleryScopeKey(queryClient, reconcile.tenantId) === scopeKey
   ) {
     // Reconcile the assembled result against committed Hide tombstones and
-    // raw per-page counts synchronously BEFORE React flushes, then invalidate
-    // for authoritative server convergence without inventing historical items.
+    // raw per-page counts synchronously BEFORE React flushes, then mark the
+    // Query as requiring an authoritative refresh (never cleared by optimistic
+    // setQueryData) and invalidate for authoritative server convergence.
     if (reconcile.hiddenVersionIds.size > 0) {
       const cached = queryClient.getQueryCache().get(qHash);
-      const currentData = cached?.state.data as GalleryData | undefined;
-      if (cached && currentData) {
-        const patched = reconcileAssembledMultiPageData(currentData, reconcile);
-        if (patched !== currentData) {
-          queryClient.setQueryData(cached.queryKey, patched);
+      if (cached) {
+        galleryQueryNeedsReconcile.set(cached, {
+          minAuthoritativeEpoch: coordinator.epochs.mutationEpoch,
+          scopeKey,
+        });
+        const pageOrigins = galleryQueryPageOrigins.get(cached);
+        galleryQueryPageOrigins.delete(cached);
+        const currentData = cached.state.data as GalleryData | undefined;
+        if (currentData) {
+          const patched = reconcileAssembledMultiPageData(
+            currentData,
+            reconcile,
+            pageOrigins,
+          );
+          if (patched !== currentData) {
+            queryClient.setQueryData(cached.queryKey, patched);
+          }
         }
       }
     }
@@ -850,9 +1131,12 @@ function ensureProtectedRefreshWatcher(
         );
         return;
       }
-      const actionType = event.action?.type;
+      const action = event.action as
+        | { readonly manual?: boolean; readonly type?: string }
+        | undefined;
       if (
-        (actionType === "success" || actionType === "error") &&
+        ((action?.type === "success" && action.manual !== true) ||
+          action?.type === "error") &&
         event.query.state.fetchStatus === "idle"
       ) {
         retireProtectedRefreshHash(
@@ -879,6 +1163,19 @@ function maybeRetireIdleProtectedHashes(
     coordinator.activeAuthoritativeClearRefreshes > 0
   ) {
     return;
+  }
+  if (coordinator.pendingCommitQueries.size > 0) {
+    for (const qObj of [...coordinator.pendingCommitQueries]) {
+      const fetchStatus = (qObj as { state?: { fetchStatus?: string } }).state
+        ?.fetchStatus;
+      if (fetchStatus !== "fetching") {
+        coordinator.pendingCommitQueries.delete(qObj);
+        galleryQueryPendingFetchEpoch.delete(qObj);
+      }
+    }
+    if (coordinator.pendingCommitQueries.size === 0) {
+      teardownFetchCommitWatcher(coordinator);
+    }
   }
   const trackedHashes = new Set<string>([
     ...coordinator.pendingClearRefreshQueryHashes,
@@ -919,19 +1216,23 @@ function maybeEvictGalleryCoordinator(
     coordinator.inFlightFetches.size > 0 ||
     coordinator.activeAuthoritativeClearRefreshes > 0 ||
     coordinator.postRefreshReconcileByHash.size > 0 ||
+    coordinator.pendingCommitQueries.size > 0 ||
     coordinator.stateListeners.size > 0
   ) {
     return;
   }
   // Safe to clear temporary tombstones and clear commits once zero older
   // fetches, mutations, or pending post-refresh reconciliations remain in
-  // flight for this scope. Already-invalidated Undo tokens retain
-  // `token.invalidated = true` directly on their objects.
+  // flight for this scope. Session-scoped mutation/restore/clear epochs persist
+  // in `galleryScopeEpochs` (WeakMap<QueryClient, ...>) across remounts, and
+  // already-invalidated Undo tokens retain `token.invalidated = true`.
   teardownProtectedRefreshWatcher(coordinator);
+  teardownFetchCommitWatcher(coordinator);
   coordinator.activeClearRefetchSets.clear();
   coordinator.hiddenTombstones.clear();
   coordinator.clearCommits.length = 0;
   coordinator.pendingClearRefreshQueryHashes.clear();
+  coordinator.pendingCommitQueries.clear();
   coordinator.postRefreshReconcileByHash.clear();
   coordinator.hideOverlappedPendingClear = false;
   coordinator.undoTokens.clear();
@@ -1122,10 +1423,10 @@ export function subscribeGalleryClearNotification(
   listener: () => void,
 ): () => void {
   const coordinator = getOrCreateGalleryCoordinator(queryClient, scopeKey);
-  let lastSeenClearEpoch = coordinator.latestClearEpoch;
+  let lastSeenClearEpoch = coordinator.epochs.latestClearEpoch;
   const wrapped = () => {
-    if (coordinator.latestClearEpoch > lastSeenClearEpoch) {
-      lastSeenClearEpoch = coordinator.latestClearEpoch;
+    if (coordinator.epochs.latestClearEpoch > lastSeenClearEpoch) {
+      lastSeenClearEpoch = coordinator.epochs.latestClearEpoch;
       listener();
     }
   };
@@ -1153,11 +1454,13 @@ function reconcilePageAgainstMutations(
   page: TeamHubLibraryGalleryPage,
   coordinator: GalleryScopeCoordinator,
   startedEpoch: number,
+  originQuery?: object,
+  pageParam?: unknown,
 ): TeamHubLibraryGalleryPage {
   const newerClears = coordinator.clearCommits.filter(
     (commit) => commit.epoch > startedEpoch,
   );
-  const removed = new Set<string>();
+  const removedRoomById = new Map<string, string | undefined>();
   const perRoom = new Map<string, number>();
 
   const currentItems = validGalleryItems(page?.items);
@@ -1172,9 +1475,9 @@ function reconcilePageAgainstMutations(
     if (!hiddenAfterStart && !clearedAfterStart) {
       return true;
     }
-    if (!removed.has(id)) {
-      removed.add(id);
+    if (!removedRoomById.has(id)) {
       const room = item.parent_room_id ?? item.room_id;
+      removedRoomById.set(id, room);
       if (room) {
         perRoom.set(room, (perRoom.get(room) ?? 0) + 1);
       }
@@ -1185,12 +1488,13 @@ function reconcilePageAgainstMutations(
   const baseHiddenCount =
     typeof page?.hidden_count === "number" ? page.hidden_count : undefined;
 
-  if (removed.size === 0) {
+  if (removedRoomById.size === 0) {
     return page;
   }
 
+  const rawRooms = validGalleryRooms(page?.rooms);
   const nextRooms: TeamHubLibraryGalleryPage["rooms"][number][] = [];
-  for (const room of validGalleryRooms(page?.rooms)) {
+  for (const room of rawRooms) {
     const currentCount =
       typeof room.image_count === "number" ? room.image_count : 0;
     const remaining = currentCount - (perRoom.get(room.id) ?? 0);
@@ -1205,10 +1509,10 @@ function reconcilePageAgainstMutations(
   const baseTotalCount =
     typeof page?.total_count === "number" ? page.total_count : 0;
 
-  return {
+  const reconciled: TeamHubLibraryGalleryPage = {
     ...page,
     ...(baseHiddenCount !== undefined
-      ? { hidden_count: baseHiddenCount + removed.size }
+      ? { hidden_count: baseHiddenCount + removedRoomById.size }
       : {}),
     items: filteredItems,
     ...(clearedAllVisible
@@ -1217,8 +1521,23 @@ function reconcilePageAgainstMutations(
     rooms: nextRooms,
     total_count: clearedAllVisible
       ? 0
-      : Math.max(0, baseTotalCount - removed.size),
+      : Math.max(0, baseTotalCount - removedRoomById.size),
   };
+  if (originQuery) {
+    let byParam = galleryQueryPageOrigins.get(originQuery);
+    if (!byParam) {
+      byParam = new Map<string, PageReconcileOrigin>();
+      galleryQueryPageOrigins.set(originQuery, byParam);
+    }
+    byParam.set(pageOriginKey(pageParam), {
+      locallyRemovedRoomById: removedRoomById,
+      rawHiddenCount: baseHiddenCount,
+      rawRooms,
+      rawTotalCount:
+        typeof page?.total_count === "number" ? page.total_count : undefined,
+    });
+  }
+  return reconciled;
 }
 
 function withoutClearedScope(
@@ -1227,11 +1546,12 @@ function withoutClearedScope(
   roomId?: string,
   confirmedClearedCount = 0,
   filterCoversClearScope = false,
+  queryScopeSubsetOfClearScope = false,
   wasNetworkRefetchedDuringClear = false,
   preClearHiddenBaseline = 0,
   hasAuthoritativePreClearBaseline = false,
   isStalePreRestore = false,
-  freshGenerationHiddenBaseline = 0,
+  sourcePreClearHiddenBaseline = 0,
 ): GalleryData {
   const rawPages = Array.isArray(data?.pages) ? data.pages : [];
   const matchingIds = new Set<string>();
@@ -1248,21 +1568,28 @@ function withoutClearedScope(
   if (isStalePreRestore) {
     // This cached tab predates Restore All and never observed restored items:
     // reconcile its hidden_count to the post-Restore generation without
-    // double-subtracting unloaded counts or collapsing pagination.
+    // double-subtracting unloaded counts or collapsing pagination unless the
+    // Clear scope strictly covers this query's entire filter scope.
     const reconciledHiddenCount =
-      freshGenerationHiddenBaseline + confirmedClearedCount;
-    if (origin === "all" && !roomId) {
+      sourcePreClearHiddenBaseline + confirmedClearedCount;
+    if (queryScopeSubsetOfClearScope) {
       return {
         ...updated,
-        pages: updated.pages.map((page) => ({
-          ...page,
-          ...(typeof page?.hidden_count === "number"
-            ? { hidden_count: reconciledHiddenCount }
-            : {}),
-          page: { ...page.page, has_more: false, next_cursor: undefined },
-          rooms: [],
-          total_count: 0,
-        })),
+        pages: updated.pages.map((page) => {
+          const currentRooms = validGalleryRooms(page?.rooms);
+          const nextRooms = roomId
+            ? currentRooms.filter((room) => room.id !== roomId)
+            : [];
+          return {
+            ...page,
+            ...(typeof page?.hidden_count === "number"
+              ? { hidden_count: reconciledHiddenCount }
+              : {}),
+            page: { ...page.page, has_more: false, next_cursor: undefined },
+            rooms: nextRooms,
+            total_count: 0,
+          };
+        }),
       };
     }
     return {
@@ -1279,7 +1606,7 @@ function withoutClearedScope(
   // Only treat a cached snapshot as already reflecting this Clear commit if it
   // has ZERO remaining matching items AND was fetched from the network during
   // this Clear AND its hidden_count increased by at least `confirmedClearedCount`
-  // above the current generation's pre-Clear hidden baseline.
+  // above this query's (or active Clear source's) pre-Clear hidden baseline.
   const firstPageHiddenCount =
     typeof rawPages[0]?.hidden_count === "number"
       ? rawPages[0].hidden_count
@@ -1295,103 +1622,107 @@ function withoutClearedScope(
     0,
     effectiveClearedCount - matchingIds.size,
   );
-  const remainingLoadedIds = new Set<string>();
-  for (const page of updated.pages) {
-    for (const item of validGalleryItems(page?.items)) {
-      remainingLoadedIds.add(item.document_version_id);
-    }
-  }
-  const remainingLoadedCount = remainingLoadedIds.size;
+  // Require authoritative pre-Clear baseline (or exact cleared-scope match)
+  // before subtracting uncertain unloaded totals onto wider filters like All.
+  const canApplyUnloadedDelta =
+    unloadedClearedCount > 0 &&
+    (queryScopeSubsetOfClearScope ||
+      hasAuthoritativePreClearBaseline ||
+      !wasNetworkRefetchedDuringClear);
 
-  const withUnloadedReconciled =
-    unloadedClearedCount > 0
-      ? {
-          ...updated,
-          pages: updated.pages.map((page, pageIndex) => {
-            const baseHiddenCount =
-              typeof page?.hidden_count === "number"
-                ? page.hidden_count
-                : undefined;
-            const baseTotalCount =
-              typeof page?.total_count === "number" ? page.total_count : 0;
-            const nextTotalCount = filterCoversClearScope
+  const withUnloadedReconciled = canApplyUnloadedDelta
+    ? {
+        ...updated,
+        pages: updated.pages.map((page) => {
+          const baseHiddenCount =
+            typeof page?.hidden_count === "number"
+              ? page.hidden_count
+              : undefined;
+          const baseTotalCount =
+            typeof page?.total_count === "number" ? page.total_count : 0;
+          const nextTotalCount = queryScopeSubsetOfClearScope
+            ? 0
+            : filterCoversClearScope
               ? Math.max(0, baseTotalCount - unloadedClearedCount)
               : baseTotalCount;
-            const currentRooms = validGalleryRooms(page?.rooms);
-            let nextRooms = currentRooms;
-            if (filterCoversClearScope) {
-              // Reconcile targeted room FIRST before any zero-total shortcut
-              // so room-scoped Clear preserves unrelated room summaries (e.g.
-              // `Other Room (7)`) even when the cleared room reaches 0 items!
-              if (roomId) {
-                nextRooms = [];
-                for (const room of currentRooms) {
-                  const baseCount =
-                    typeof room.image_count === "number" ? room.image_count : 0;
-                  const remaining =
-                    room.id === roomId
-                      ? baseCount - unloadedClearedCount
-                      : baseCount;
-                  if (remaining > 0) {
-                    nextRooms.push(
-                      room.id === roomId
-                        ? { ...room, image_count: remaining }
-                        : room,
-                    );
-                  }
-                }
-              } else if (nextTotalCount === 0) {
-                nextRooms = [];
-              } else if (currentRooms.length === 1) {
-                const onlyRoom = currentRooms[0]!;
+          const currentRooms = validGalleryRooms(page?.rooms);
+          let nextRooms = currentRooms;
+          if (filterCoversClearScope) {
+            // Reconcile targeted room FIRST before any zero-total shortcut
+            // so room-scoped Clear preserves unrelated room summaries (e.g.
+            // `Other Room (7)`) even when the cleared room reaches 0 items!
+            if (roomId) {
+              nextRooms = [];
+              for (const room of currentRooms) {
+                const baseCount =
+                  typeof room.image_count === "number" ? room.image_count : 0;
                 const remaining =
-                  (typeof onlyRoom.image_count === "number"
-                    ? onlyRoom.image_count
-                    : 0) - unloadedClearedCount;
-                nextRooms =
-                  remaining > 0
-                    ? [{ ...onlyRoom, image_count: remaining }]
-                    : [];
+                  room.id === roomId
+                    ? baseCount - unloadedClearedCount
+                    : baseCount;
+                if (remaining > 0) {
+                  nextRooms.push(
+                    room.id === roomId
+                      ? { ...room, image_count: remaining }
+                      : room,
+                  );
+                }
               }
+            } else if (nextTotalCount === 0) {
+              nextRooms = [];
+            } else if (currentRooms.length === 1) {
+              const onlyRoom = currentRooms[0]!;
+              const remaining =
+                (typeof onlyRoom.image_count === "number"
+                  ? onlyRoom.image_count
+                  : 0) - unloadedClearedCount;
+              nextRooms =
+                remaining > 0 ? [{ ...onlyRoom, image_count: remaining }] : [];
             }
-            const exhaustedByLoaded =
-              filterCoversClearScope &&
-              (nextTotalCount === 0 ||
-                (hasAuthoritativePreClearBaseline &&
-                  pageIndex === updated.pages.length - 1 &&
-                  remainingLoadedCount >= nextTotalCount));
-            return {
-              ...page,
-              ...(baseHiddenCount !== undefined
-                ? { hidden_count: baseHiddenCount + unloadedClearedCount }
-                : {}),
-              ...(filterCoversClearScope
-                ? {
-                    ...(exhaustedByLoaded
-                      ? {
-                          page: {
-                            ...page.page,
-                            has_more: false,
-                            next_cursor: undefined,
-                          },
-                        }
-                      : {}),
-                    rooms: nextRooms,
-                    total_count: nextTotalCount,
-                  }
-                : {}),
-            };
-          }),
-        }
-      : updated;
+          }
+          // NEVER force `has_more = false` / wipe a valid `next_cursor` on a
+          // wider filter (like All after Clear Generated) based on local
+          // subtraction — even if computed `nextTotalCount` hits 0! Only
+          // exhaust pagination when the cleared scope strictly covers this
+          // query's entire filter scope.
+          return {
+            ...page,
+            ...(baseHiddenCount !== undefined
+              ? { hidden_count: baseHiddenCount + unloadedClearedCount }
+              : {}),
+            ...(filterCoversClearScope
+              ? {
+                  ...(queryScopeSubsetOfClearScope
+                    ? {
+                        page: {
+                          ...page.page,
+                          has_more: false,
+                          next_cursor: undefined,
+                        },
+                      }
+                    : {}),
+                  rooms: nextRooms,
+                  total_count: nextTotalCount,
+                }
+              : {}),
+          };
+        }),
+      }
+    : updated;
 
-  if (origin === "all" && !roomId) {
+  if (queryScopeSubsetOfClearScope) {
     return {
       ...withUnloadedReconciled,
       pages: withUnloadedReconciled.pages.map((page) => ({
         ...page,
         page: { ...page.page, has_more: false, next_cursor: undefined },
-        rooms: [],
+        ...(roomId
+          ? {
+              rooms: validGalleryRooms(page?.rooms).filter(
+                (room) => room.id !== roomId,
+              ),
+            }
+          : { rooms: [] }),
         total_count: 0,
       })),
     };
@@ -1435,6 +1766,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       const fetchSeq = coordinator.fetchSequence;
       if (originQuery) {
         galleryQueryLatestFetchSeq.set(originQuery, fetchSeq);
+        if (pageParam === undefined) {
+          galleryQueryPageOrigins.delete(originQuery);
+        }
       }
       const isOriginalFetchLive = (): boolean =>
         originQuery !== undefined &&
@@ -1456,7 +1790,22 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           coordinator.activeAuthoritativeClearRefreshes > 0 ||
           coordinator.pendingClearRefreshQueryHashes.has(qHash),
         queryHash: qHash,
-        startedEpoch: coordinator.mutationEpoch,
+        startedEpoch: coordinator.epochs.mutationEpoch,
+      };
+      const recordProvisionalCommitEpoch = (epoch: number) => {
+        if (!originQuery) return;
+        const prev = galleryQueryPendingFetchEpoch.get(originQuery);
+        const nextEpoch =
+          pageParam !== undefined && prev && prev.scopeKey === startedScopeKey
+            ? Math.min(prev.epoch, epoch)
+            : epoch;
+        galleryQueryPendingFetchEpoch.set(originQuery, {
+          epoch: nextEpoch,
+          scopeKey: startedScopeKey,
+          tenantId,
+        });
+        coordinator.pendingCommitQueries.add(originQuery);
+        ensureFetchCommitWatcher(queryClient, startedScopeKey, coordinator);
       };
       coordinator.inFlightFetches.add(fetchRecord);
       try {
@@ -1491,9 +1840,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         // overwrite the restored items with the stale pre-Restore snapshot.
         if (
           !filters.hiddenOnly &&
-          coordinator.latestRestoreEpoch > fetchRecord.startedEpoch
+          coordinator.epochs.latestRestoreEpoch > fetchRecord.startedEpoch
         ) {
-          const freshStartedEpoch = coordinator.mutationEpoch;
+          const freshStartedEpoch = coordinator.epochs.mutationEpoch;
           const freshPage = await teamHubData(
             client.api.GET("/v0/tenants/{tenantId}/library/gallery", {
               params: {
@@ -1516,26 +1865,16 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           if (!isOriginalFetchLive()) {
             throw new DOMException("Gallery query cancelled", "AbortError");
           }
-          galleryQueryFetchEpoch.set(originQuery!, {
-            epoch: freshStartedEpoch,
-            scopeKey: startedScopeKey,
-          });
-          for (const activeSet of coordinator.activeClearRefetchSets) {
-            activeSet.add(qHash);
-          }
+          recordProvisionalCommitEpoch(freshStartedEpoch);
           return reconcilePageAgainstMutations(
             freshPage,
             coordinator,
             freshStartedEpoch,
+            originQuery,
+            pageParam,
           );
         }
-        galleryQueryFetchEpoch.set(originQuery!, {
-          epoch: fetchRecord.startedEpoch,
-          scopeKey: startedScopeKey,
-        });
-        for (const activeSet of coordinator.activeClearRefetchSets) {
-          activeSet.add(qHash);
-        }
+        recordProvisionalCommitEpoch(fetchRecord.startedEpoch);
         if (filters.hiddenOnly) {
           return page;
         }
@@ -1543,6 +1882,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           page,
           coordinator,
           fetchRecord.startedEpoch,
+          originQuery,
+          pageParam,
         );
       } finally {
         coordinator.inFlightFetches.delete(fetchRecord);
@@ -1679,7 +2020,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       );
       coordinator.inFlightHideCount += 1;
       return {
-        hideStartedEpoch: coordinator.mutationEpoch,
+        hideStartedEpoch: coordinator.epochs.mutationEpoch,
         originScopeKey,
         releaseAuthPin,
         sourceKey: queryKey,
@@ -1705,8 +2046,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
 
       const effectiveTenantKey =
         libraryGalleryTenantQueryKey(effectiveTenantId);
-      coordinator.mutationEpoch += 1;
-      const hideEpoch = coordinator.mutationEpoch;
+      coordinator.epochs.mutationEpoch += 1;
+      const hideEpoch = coordinator.epochs.mutationEpoch;
       coordinator.hiddenTombstones.set(documentVersionId, hideEpoch);
 
       if (coordinator.inFlightClearCount > 0) {
@@ -1717,7 +2058,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       // authoritative refreshes (including remounted queries and page 2+),
       // plus any fetch started after a Clear that committed after this Hide began.
       const clearCommittedAfterHideStarted =
-        coordinator.latestClearEpoch > context.hideStartedEpoch;
+        coordinator.epochs.latestClearEpoch > context.hideStartedEpoch;
       const getAuthoritativeRefreshHashes = () => {
         const hashes = new Set<string>(
           coordinator.pendingClearRefreshQueryHashes,
@@ -1726,7 +2067,7 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           if (
             fetchRecord.isAuthoritativeClearRefresh ||
             (clearCommittedAfterHideStarted &&
-              fetchRecord.startedEpoch >= coordinator.latestClearEpoch)
+              fetchRecord.startedEpoch >= coordinator.epochs.latestClearEpoch)
           ) {
             hashes.add(fetchRecord.queryHash);
           }
@@ -1764,10 +2105,10 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       }
 
       // Always remove the hidden version from cached visible filter queries
-      // where it is present, recording the known post-Hide tenant hidden_count
-      // floor so stale protected refreshes (including single-page tabs like
-      // Generated) reconcile cleanly without double-counting already-current
-      // responses.
+      // where it is present, deriving the known post-Hide tenant hidden_count
+      // floor STRICTLY from the active source query (never borrowing max counts
+      // from unrelated stale inactive search/filter caches!).
+      const sourceHash = hashKey(context.sourceKey);
       let knownPostHideHiddenCount = 0;
       for (const entry of queryClient.getQueryCache().findAll({
         queryKey: effectiveTenantKey,
@@ -1782,21 +2123,11 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         );
         if (updated !== currentData) {
           queryClient.setQueryData(entry.queryKey, updated);
-          const nextHidden = updated.pages[0]?.hidden_count;
-          if (
-            typeof nextHidden === "number" &&
-            nextHidden > knownPostHideHiddenCount
-          ) {
-            knownPostHideHiddenCount = nextHidden;
-          }
-          if (
-            getGalleryQueryDataEpoch(entry, context.originScopeKey) >=
-            coordinator.latestRestoreEpoch
-          ) {
-            galleryQueryFetchEpoch.set(entry, {
-              epoch: hideEpoch,
-              scopeKey: context.originScopeKey,
-            });
+          if (entry.queryHash === sourceHash) {
+            const nextHidden = updated.pages[0]?.hidden_count;
+            if (typeof nextHidden === "number") {
+              knownPostHideHiddenCount = nextHidden;
+            }
           }
         }
       }
@@ -1840,13 +2171,15 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       }
 
       // Guarantee a replacement fetch whenever reconciliation cancelled any
-      // active query (including context.sourceKey) so multi-page items and
-      // Load More are never stranded.
+      // active query OR the source query still carries an unresolved
+      // reconciliation marker from an earlier failed corrective GET so missing
+      // offset-shifted items and Retry stay reachable.
       void queryClient.invalidateQueries({
         predicate: (entry) =>
-          (entry.queryHash !== hashKey(context.sourceKey) ||
+          (entry.queryHash !== sourceHash ||
             entry.state.data === undefined ||
-            cancelledFetchingHashes.has(entry.queryHash)) &&
+            cancelledFetchingHashes.has(entry.queryHash) ||
+            queryNeedsAuthoritativeReconcile(entry, context.originScopeKey)) &&
           !authoritativeAfterCancel.has(entry.queryHash),
         queryKey: effectiveTenantKey,
       });
@@ -1938,8 +2271,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
       // was in flight, the restore succeeded on the server—so keep stale toast
       // feedback suppressed in gallery-page.tsx while STILL revalidating
       // same-session caches to converge to the true server state.
-      coordinator.mutationEpoch += 1;
-      coordinator.latestRestoreEpoch = coordinator.mutationEpoch;
+      coordinator.epochs.mutationEpoch += 1;
+      coordinator.epochs.latestRestoreEpoch = coordinator.epochs.mutationEpoch;
       coordinator.hiddenTombstones.delete(documentVersionId);
       for (const reconcile of coordinator.postRefreshReconcileByHash.values()) {
         if (reconcile.hiddenVersionIds.delete(documentVersionId)) {
@@ -2047,8 +2380,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         queryClient,
         context.originScopeKey,
       );
-      coordinator.mutationEpoch += 1;
-      coordinator.latestRestoreEpoch = coordinator.mutationEpoch;
+      coordinator.epochs.mutationEpoch += 1;
+      coordinator.epochs.latestRestoreEpoch = coordinator.epochs.mutationEpoch;
       coordinator.hiddenTombstones.clear();
       coordinator.clearCommits.length = 0;
       for (const reconcile of coordinator.postRefreshReconcileByHash.values()) {
@@ -2134,16 +2467,16 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         queryClient,
         effectiveScopeKey,
       );
+      const sourceQueryHash = hashKey(queryKey);
       const refetchedDuringClear = new Set<string>();
       const preClearHiddenByHash = new Map<string, number>();
-      let freshGenerationHiddenBaseline = 0;
-      let highestFreshEpoch = -1;
+      let sourcePreClearHiddenBaseline = 0;
       for (const entry of queryClient
         .getQueryCache()
         .findAll({ queryKey: effectiveTenantKey })) {
         if (entry.queryKey[effectiveTenantKey.length] !== "hidden") {
           const entryEpoch = getGalleryQueryDataEpoch(entry, effectiveScopeKey);
-          if (entryEpoch < preClearCoordinator.latestRestoreEpoch) {
+          if (entryEpoch < preClearCoordinator.epochs.latestRestoreEpoch) {
             // Obsolete pre-Restore cache snapshot: never capture stale
             // inactive-tab counts as a pre-Clear baseline.
             continue;
@@ -2152,13 +2485,8 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           const existingHidden = existingData?.pages?.[0]?.hidden_count;
           if (typeof existingHidden === "number") {
             preClearHiddenByHash.set(entry.queryHash, existingHidden);
-            if (
-              entryEpoch > highestFreshEpoch ||
-              (entryEpoch === highestFreshEpoch &&
-                existingHidden > freshGenerationHiddenBaseline)
-            ) {
-              highestFreshEpoch = entryEpoch;
-              freshGenerationHiddenBaseline = existingHidden;
+            if (entry.queryHash === sourceQueryHash) {
+              sourcePreClearHiddenBaseline = existingHidden;
             }
           }
         }
@@ -2201,9 +2529,9 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
         queryClient,
         effectiveScopeKey,
       );
-      coordinator.mutationEpoch += 1;
-      const clearEpoch = coordinator.mutationEpoch;
-      coordinator.latestClearEpoch = clearEpoch;
+      coordinator.epochs.mutationEpoch += 1;
+      const clearEpoch = coordinator.epochs.mutationEpoch;
+      coordinator.epochs.latestClearEpoch = clearEpoch;
       coordinator.clearCommits.push({ epoch: clearEpoch, origin, roomId });
       coordinator.hideOverlappedPendingClear = false;
       for (const token of coordinator.undoTokens) {
@@ -2260,12 +2588,13 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           entry.queryHash,
         );
         const entryEpoch = getGalleryQueryDataEpoch(entry, effectiveScopeKey);
-        const isStalePreRestore = entryEpoch < coordinator.latestRestoreEpoch;
+        const isStalePreRestore =
+          entryEpoch < coordinator.epochs.latestRestoreEpoch;
         const hasAuthoritativePreClearBaseline =
           !isStalePreRestore && preClearHiddenByHash.has(entry.queryHash);
         const entryPreClearBaseline = hasAuthoritativePreClearBaseline
           ? preClearHiddenByHash.get(entry.queryHash)!
-          : freshGenerationHiddenBaseline;
+          : sourcePreClearHiddenBaseline;
         const entryOrigin = entry.queryKey[effectiveTenantKey.length + 1];
         const entryRoomId = entry.queryKey[effectiveTenantKey.length + 2];
         const entrySearchQuery = entry.queryKey[effectiveTenantKey.length + 3];
@@ -2273,17 +2602,24 @@ export function useLibraryGallery(tenantId: string, filters: GalleryFilters) {
           (entryOrigin === "all" || entryOrigin === origin) &&
           (!entryRoomId || entryRoomId === roomId) &&
           !entrySearchQuery;
+        // True ONLY when the cleared scope strictly encompasses every item
+        // this query can match (e.g. Clear All on any tab, Clear Generated on
+        // Generated, or room-scoped Clear on that same room).
+        const queryScopeSubsetOfClearScope =
+          (origin === "all" || entryOrigin === origin) &&
+          (!roomId || entryRoomId === roomId);
         const updated = withoutClearedScope(
           currentData,
           origin,
           roomId,
           confirmedClearedCount,
           filterCoversClearScope,
+          queryScopeSubsetOfClearScope,
           wasNetworkRefetchedDuringClear,
           entryPreClearBaseline,
           hasAuthoritativePreClearBaseline,
           isStalePreRestore,
-          freshGenerationHiddenBaseline,
+          sourcePreClearHiddenBaseline,
         );
         if (updated !== currentData) {
           queryClient.setQueryData(entry.queryKey, updated);
