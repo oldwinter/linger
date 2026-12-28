@@ -323,14 +323,20 @@ function CurationBarEditor({
 
 export function CurationBar({
   curation,
+  curationError = false,
   curationReady,
+  isRetrying = false,
   isSaving,
+  onRetryLoad,
   onSave,
   tenantId,
 }: {
   readonly curation: PersonalPulseCuration | undefined;
+  readonly curationError?: boolean;
   readonly curationReady: boolean;
+  readonly isRetrying?: boolean;
   readonly isSaving: boolean;
+  readonly onRetryLoad?: () => void;
   readonly onSave: (
     payload: UpdatePersonalPulseCurationRequest,
   ) => Promise<boolean>;
@@ -350,6 +356,7 @@ export function CurationBar({
     savedNotice: false,
   }));
   const saveInFlightRef = useRef(false);
+  const draftGenRef = useRef(0);
   const composingRef = useRef(false);
   const activeTenantRef = useRef(tenantId);
 
@@ -358,9 +365,11 @@ export function CurationBar({
   useEffect(() => {
     activeTenantRef.current = tenantId;
     saveInFlightRef.current = false;
+    draftGenRef.current += 1;
     return () => {
       activeTenantRef.current = "";
       saveInFlightRef.current = false;
+      draftGenRef.current += 1;
     };
   }, [tenantId]);
 
@@ -368,8 +377,14 @@ export function CurationBar({
     setEditorState((current) => ({ ...current, ...patch }));
   }
 
+  function editDraft(patch: Partial<CurationEditorState>) {
+    draftGenRef.current += 1;
+    setEditorState((current) => ({ ...current, ...patch }));
+  }
+
   function toggleExpanded() {
     if (!curationReady || !normalized) return;
+    draftGenRef.current += 1;
     if (editorState.expanded) {
       patchEditor({ expanded: false, localError: null });
       return;
@@ -387,6 +402,7 @@ export function CurationBar({
   }
 
   function removeMutedTopic(topic: string) {
+    draftGenRef.current += 1;
     setEditorState((current) => ({
       ...current,
       mutedTopics: current.mutedTopics.filter((item) => item !== topic),
@@ -430,11 +446,30 @@ export function CurationBar({
     }
     saveInFlightRef.current = true;
     const reqTenant = tenantId;
+    const submittedGen = draftGenRef.current;
+    const committedBaseline: PersonalPulseCuration = {
+      ...baseline,
+      ...validation.payload,
+    };
     try {
       const ok = await onSave(validation.payload);
       if (activeTenantRef.current !== reqTenant) return;
       if (ok) {
-        patchEditor({ expanded: false, savedNotice: true });
+        if (draftGenRef.current === submittedGen) {
+          patchEditor({
+            baseline: committedBaseline,
+            expanded: false,
+            savedNotice: true,
+          });
+        } else {
+          // User continued typing while save was in flight: keep newer edits open
+          // and advance baseline to the committed server state.
+          patchEditor({
+            baseline: committedBaseline,
+            localError: null,
+            savedNotice: false,
+          });
+        }
       } else {
         patchEditor({ localError: t(v2m.curationSaveFailed) });
       }
@@ -452,6 +487,40 @@ export function CurationBar({
         })
       : t(v2m.curationManualBadge)
     : "";
+
+  if (!curationReady && curationError) {
+    return (
+      <section
+        aria-label={t(v2m.curationBarAriaLabel)}
+        className="rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5"
+        data-testid="pulse-curation-bar"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span
+            className="inline-flex min-w-0 items-center gap-2 text-xs text-destructive [overflow-wrap:anywhere]"
+            role="alert"
+          >
+            <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+            {t(v2m.curationLoadError)}
+          </span>
+          {onRetryLoad ? (
+            <Button
+              className="rounded-lg"
+              data-testid="pulse-curation-retry"
+              data-voice-risk="confirm"
+              loading={isRetrying}
+              onClick={onRetryLoad}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(v2m.curationRetryButton)}
+            </Button>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section
@@ -534,8 +603,11 @@ export function CurationBar({
         <CurationBarEditor
           browserTz={browserTz}
           isSaving={isSaving}
-          onCancel={() => patchEditor({ expanded: false })}
-          onChange={patchEditor}
+          onCancel={() => {
+            draftGenRef.current += 1;
+            patchEditor({ expanded: false });
+          }}
+          onChange={editDraft}
           onCompositionChange={(composing) => {
             composingRef.current = composing;
           }}
@@ -651,11 +723,17 @@ function MomentSourcesPanel({
 export interface PromotingRuleState {
   readonly day: string;
   readonly draft: string;
+  readonly draftGen: number;
+  readonly editionIdentity: string;
+  readonly itemTitle: string;
   readonly key: string;
+  readonly topicSignature: string;
 }
 
 function MomentFeedbackFooter({
+  actionsDisabled,
   editionDay,
+  editionIdentity,
   feedbackNotice,
   isFeedbackPending,
   item,
@@ -667,7 +745,9 @@ function MomentFeedbackFooter({
   promotingRule,
   sourceLabel,
 }: {
+  readonly actionsDisabled: boolean;
   readonly editionDay: string;
+  readonly editionIdentity: string;
   readonly feedbackNotice?: MomentFeedbackNoticeV2;
   readonly isFeedbackPending: boolean;
   readonly item: PersonalMomentItem;
@@ -680,8 +760,7 @@ function MomentFeedbackFooter({
   readonly onPromoteRuleSubmit: (
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
-    ruleText: string,
-    editionDay: string,
+    rule: PromotingRuleState,
   ) => void;
   readonly onStartPromoteRule: (
     item: PersonalMomentItem,
@@ -692,10 +771,17 @@ function MomentFeedbackFooter({
 }) {
   const { t } = useTranslation();
   if (!feedbackNotice) return null;
+  const safeTitle = safeScalarString(item.title);
+  const currentTopicSignature =
+    typeof item.topic_signature === "string" ? item.topic_signature : "";
   const isPromotingThisItem =
+    !actionsDisabled &&
     promotingRule !== null &&
     promotingRule.day === editionDay &&
-    promotingRule.key === item.key;
+    promotingRule.editionIdentity === editionIdentity &&
+    promotingRule.key === item.key &&
+    promotingRule.itemTitle === safeTitle &&
+    promotingRule.topicSignature === currentTopicSignature;
 
   return (
     <>
@@ -722,9 +808,9 @@ function MomentFeedbackFooter({
           {feedbackNotice.action === "stay_silent" &&
           !feedbackNotice.isError ? (
             <button
-              className="rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground underline underline-offset-2 hover:bg-muted"
+              className="rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground underline underline-offset-2 hover:bg-muted disabled:opacity-50"
               data-voice-risk="confirm"
-              disabled={isFeedbackPending}
+              disabled={isFeedbackPending || actionsDisabled}
               onClick={() => onFeedback(item, "acknowledge")}
               type="button"
             >
@@ -734,8 +820,9 @@ function MomentFeedbackFooter({
 
           {feedbackNotice.canPromoteRule && !isPromotingThisItem ? (
             <button
-              className="rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground underline underline-offset-2 hover:bg-muted"
+              className="rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground underline underline-offset-2 hover:bg-muted disabled:opacity-50"
               data-voice-readonly=""
+              disabled={actionsDisabled}
               onClick={() => {
                 const actionText =
                   feedbackNotice.action === "tell_sooner"
@@ -779,15 +866,10 @@ function MomentFeedbackFooter({
           <Button
             className="rounded-lg"
             data-voice-risk="confirm"
-            disabled={!promotingRule.draft.trim()}
+            disabled={!promotingRule.draft.trim() || actionsDisabled}
             loading={isFeedbackPending}
             onClick={() =>
-              onPromoteRuleSubmit(
-                item,
-                feedbackNotice.action!,
-                promotingRule.draft.trim(),
-                editionDay,
-              )
+              onPromoteRuleSubmit(item, feedbackNotice.action!, promotingRule)
             }
             size="compact"
             tone="primary"
@@ -802,8 +884,10 @@ function MomentFeedbackFooter({
 }
 
 interface MomentCardV2Props {
+  readonly actionsDisabled?: boolean;
   readonly collapseSourcesLabel: string;
   readonly editionDay: string;
+  readonly editionIdentity: string;
   readonly expertMode: boolean;
   readonly feedbackNotice?: MomentFeedbackNoticeV2;
   readonly isDelegating: boolean;
@@ -824,8 +908,7 @@ interface MomentCardV2Props {
   readonly onPromoteRuleSubmit: (
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
-    ruleText: string,
-    editionDay: string,
+    rule: PromotingRuleState,
   ) => void;
   readonly onStartPromoteRule: (
     item: PersonalMomentItem,
@@ -838,8 +921,10 @@ interface MomentCardV2Props {
 }
 
 export function MomentCardV2({
+  actionsDisabled = false,
   collapseSourcesLabel,
   editionDay,
+  editionIdentity,
   expertMode,
   feedbackNotice,
   isDelegating,
@@ -886,7 +971,7 @@ export function MomentCardV2({
 
   const overflowMenuItems: ActionMenuItem[] = [
     {
-      disabled: isFeedbackPending,
+      disabled: isFeedbackPending || actionsDisabled,
       icon: <Icon icon={Clock01Icon} size={13} />,
       id: `${item.key}:follow_up_later`,
       label: t(v2m.momentActionSnooze8h),
@@ -894,7 +979,7 @@ export function MomentCardV2({
       voiceRisk: "confirm",
     },
     {
-      disabled: isFeedbackPending,
+      disabled: isFeedbackPending || actionsDisabled,
       icon: <Icon icon={Note01Icon} size={13} />,
       id: `${item.key}:keep_note`,
       label: t(v2m.momentActionSavePocketNote),
@@ -902,7 +987,7 @@ export function MomentCardV2({
       voiceRisk: "confirm",
     },
     {
-      disabled: isFeedbackPending,
+      disabled: isFeedbackPending || actionsDisabled,
       icon: <Icon icon={BellIcon} size={13} />,
       id: `${item.key}:tell_sooner`,
       label: t(v2m.momentActionTellSooner),
@@ -910,7 +995,7 @@ export function MomentCardV2({
       voiceRisk: "confirm",
     },
     {
-      disabled: isFeedbackPending,
+      disabled: isFeedbackPending || actionsDisabled,
       icon: <Icon icon={Tick02Icon} size={13} />,
       id: `${item.key}:acknowledge`,
       label: t(
@@ -1005,6 +1090,7 @@ export function MomentCardV2({
                   className="rounded-lg"
                   data-testid="moment-primary-delegate"
                   data-voice-risk="never"
+                  disabled={actionsDisabled}
                   loading={isDelegating}
                   onClick={() => onDelegatePrompt(item, primaryAction.prompt)}
                   size="compact"
@@ -1039,7 +1125,7 @@ export function MomentCardV2({
                 className="inline-flex items-center gap-1 rounded-md border border-border bg-app-surface-soft px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                 data-testid="moment-less-like-this"
                 data-voice-risk="confirm"
-                disabled={isFeedbackPending}
+                disabled={isFeedbackPending || actionsDisabled}
                 onClick={() => onFeedback(item, "stay_silent")}
                 type="button"
               >
@@ -1050,7 +1136,7 @@ export function MomentCardV2({
               <button
                 className="inline-flex items-center gap-1 rounded-md border border-border bg-app-surface-soft px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-border-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                 data-voice-risk="confirm"
-                disabled={isFeedbackPending}
+                disabled={isFeedbackPending || actionsDisabled}
                 onClick={() => onFeedback(item, "acknowledge")}
                 type="button"
               >
@@ -1072,7 +1158,9 @@ export function MomentCardV2({
         </div>
 
         <MomentFeedbackFooter
+          actionsDisabled={actionsDisabled}
           editionDay={editionDay}
+          editionIdentity={editionIdentity}
           feedbackNotice={feedbackNotice}
           isFeedbackPending={isFeedbackPending}
           item={item}

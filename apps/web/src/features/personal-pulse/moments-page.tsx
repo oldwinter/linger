@@ -10,6 +10,7 @@ import {
   Sun03Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
@@ -31,6 +32,7 @@ import {
 } from "@/features/rooms/action-center/use-needs-you-inbox";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -45,6 +47,7 @@ import {
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
+  isPulseAuthValidForEpoch,
   useMarkMomentsSeen,
   useMomentsEdition,
   usePersonalPulseCuration,
@@ -129,7 +132,11 @@ export function MomentsPage() {
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const authEpoch = usePulseAuthEpoch();
   return (
-    <MomentsPageContent key={`${tenantId}\0${authEpoch}`} tenantId={tenantId} />
+    <MomentsPageContent
+      authEpoch={authEpoch}
+      key={`${tenantId}\0${authEpoch}`}
+      tenantId={tenantId}
+    />
   );
 }
 
@@ -164,11 +171,14 @@ type MomentsDayViewAction =
   | {
       readonly day: string;
       readonly draft: string;
+      readonly editionIdentity: string;
       readonly key: string;
       readonly type: "update_promoting_draft";
     }
   | {
       readonly day: string;
+      readonly draftGen: number;
+      readonly editionIdentity: string;
       readonly key: string;
       readonly type: "clear_promoting_if_match";
     };
@@ -211,30 +221,40 @@ function momentsDayViewReducer(
     case "update_promoting_draft":
       return state.promotingRule &&
         state.promotingRule.day === action.day &&
+        state.promotingRule.editionIdentity === action.editionIdentity &&
         state.promotingRule.key === action.key
         ? {
             ...state,
-            promotingRule: { ...state.promotingRule, draft: action.draft },
+            promotingRule: {
+              ...state.promotingRule,
+              draft: action.draft,
+              draftGen: state.promotingRule.draftGen + 1,
+            },
           }
         : state;
     case "clear_promoting_if_match":
       return state.promotingRule &&
         state.promotingRule.day === action.day &&
-        state.promotingRule.key === action.key
+        state.promotingRule.editionIdentity === action.editionIdentity &&
+        state.promotingRule.key === action.key &&
+        state.promotingRule.draftGen === action.draftGen
         ? { ...state, promotingRule: null }
         : state;
   }
 }
 
-function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
+function useMomentsPageController(authEpoch: number, tenantId: string) {
   const { language, t } = useTranslation();
+  const queryClient = useQueryClient();
+  const runtime = useOptionalTeamHubRuntime();
   const labs = useExperimentalFeaturesControl();
   const lifeAlchemyEnabled = labs.isEffectiveEnabled("life-alchemy");
   const interfaceMode = useInterfaceMode();
   const expertMode = !(interfaceMode?.simple ?? true);
   const locale = formatLocale(language);
 
-  const activeScopeRef = useRef(tenantId);
+  const scopeKey = `${tenantId}\0${authEpoch}`;
+  const activeScopeRef = useRef(scopeKey);
   const scopeSeqRef = useRef(0);
   const refreshSeqRef = useRef(0);
   const markSeenSeqRef = useRef(0);
@@ -247,7 +267,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   useEffect(() => {
     const feedbackInFlightKeys = feedbackInFlightKeysRef.current;
     const delegateInFlightKeys = delegateInFlightKeysRef.current;
-    activeScopeRef.current = tenantId;
+    activeScopeRef.current = scopeKey;
     scopeSeqRef.current += 1;
     refreshInFlightRef.current = false;
     markReadInFlightRef.current = false;
@@ -262,7 +282,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       feedbackInFlightKeys.clear();
       delegateInFlightKeys.clear();
     };
-  }, [tenantId]);
+  }, [scopeKey]);
 
   const todayStr = dayKey(new Date());
   const [dayView, dispatchDayView] = useReducer(
@@ -329,6 +349,24 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
 
   const edition = editionQuery.data;
   const isGenerating = Boolean(edition?.generating);
+  const editionActionsDisabled = editionQuery.isPlaceholderData || !edition;
+  const editionIdentity = edition
+    ? `${tenantId}\0${authEpoch}\0${selectedDay}\0${safeScalarString(edition.reference_day)}\0${safeScalarString(edition.edition_slot)}`
+    : "";
+  const activeEditionIdentityRef = useRef(editionIdentity);
+  useEffect(() => {
+    activeEditionIdentityRef.current = editionIdentity;
+  }, [editionIdentity]);
+
+  useEffect(() => {
+    if (
+      promotingRule &&
+      (editionActionsDisabled ||
+        promotingRule.editionIdentity !== editionIdentity)
+    ) {
+      dispatchDayView({ rule: null, type: "set_promoting_rule" });
+    }
+  }, [editionActionsDisabled, editionIdentity, promotingRule]);
 
   useEffect(() => {
     if (wasGeneratingRef.current && !isGenerating && edition) {
@@ -357,17 +395,22 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     });
   }
 
+  function isCurrentScope(reqScope: string, scopeSeq: number): boolean {
+    return (
+      activeScopeRef.current === reqScope &&
+      scopeSeqRef.current === scopeSeq &&
+      isPulseAuthValidForEpoch(queryClient, runtime, authEpoch)
+    );
+  }
+
   async function handleSaveCuration(
     payload: Parameters<typeof updateCuration.mutateAsync>[0],
   ): Promise<boolean> {
-    const reqScope = tenantId;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     try {
       await updateCuration.mutateAsync(payload);
-      if (
-        activeScopeRef.current !== reqScope ||
-        scopeSeqRef.current !== scopeSeq
-      ) {
+      if (!isCurrentScope(reqScope, scopeSeq)) {
         return false;
       }
       showToast({ message: t(v2m.curationSavedNotice), tone: "success" });
@@ -381,16 +424,15 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     item: PersonalMomentItem,
     prompt: string,
   ) {
+    if (editionActionsDisabled) return;
     const reqDay = selectedDay;
     const scopedKey = dayScopedMomentKey(reqDay, item.key);
     if (delegateInFlightKeysRef.current.has(scopedKey)) return;
     delegateInFlightKeysRef.current.add(scopedKey);
-    const reqScope = tenantId;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     const isScopeStale = () =>
-      activeScopeRef.current !== reqScope ||
-      scopeSeqRef.current !== scopeSeq ||
-      activeDayRef.current !== reqDay;
+      !isCurrentScope(reqScope, scopeSeq) || activeDayRef.current !== reqDay;
     setFeedbackNotices((current) => {
       if (!current.has(scopedKey)) return current;
       const next = new Map(current);
@@ -440,23 +482,43 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     options?: {
       editionDay?: string;
       promoteToRule?: boolean;
+      rule?: PromotingRuleState;
       ruleText?: string;
     },
   ) {
-    const reqDay = options?.editionDay ?? selectedDay;
-    if (options?.promoteToRule && reqDay !== activeDayRef.current) {
-      return;
+    if (editionActionsDisabled) return;
+    const reqDay = options?.rule?.day ?? options?.editionDay ?? selectedDay;
+    const reqEditionIdentity =
+      options?.rule?.editionIdentity ?? editionIdentity;
+    if (options?.promoteToRule) {
+      const rule = options.rule;
+      const liveTitle = safeScalarString(item.title);
+      const liveTopic =
+        typeof item.topic_signature === "string" ? item.topic_signature : "";
+      if (
+        !rule ||
+        reqDay !== activeDayRef.current ||
+        !reqEditionIdentity ||
+        reqEditionIdentity !== activeEditionIdentityRef.current ||
+        rule.key !== item.key ||
+        rule.itemTitle !== liveTitle ||
+        rule.topicSignature !== liveTopic
+      ) {
+        dispatchDayView({ rule: null, type: "set_promoting_rule" });
+        return;
+      }
     }
     const momentKey = item.key;
     const scopedKey = dayScopedMomentKey(reqDay, momentKey);
     if (feedbackInFlightKeysRef.current.has(scopedKey)) return;
     feedbackInFlightKeysRef.current.add(scopedKey);
-    const reqScope = tenantId;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     const isScopeStale = () =>
-      activeScopeRef.current !== reqScope ||
-      scopeSeqRef.current !== scopeSeq ||
-      activeDayRef.current !== reqDay;
+      !isCurrentScope(reqScope, scopeSeq) ||
+      activeDayRef.current !== reqDay ||
+      (Boolean(options?.promoteToRule) &&
+        activeEditionIdentityRef.current !== reqEditionIdentity);
     setPendingFeedbackKeys((current) => {
       const next = new Set(current);
       next.add(scopedKey);
@@ -470,7 +532,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
         momentKey,
         momentKind: item.kind,
         promoteToRule: options?.promoteToRule,
-        ruleText: options?.ruleText,
+        ruleText: options?.rule?.draft.trim() ?? options?.ruleText,
         subjectTitle: safeScalarString(item.title),
         topicSignature: scope.topicSignature,
       });
@@ -501,9 +563,11 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
         });
         return next;
       });
-      if (options?.promoteToRule) {
+      if (options?.promoteToRule && options.rule) {
         dispatchDayView({
           day: reqDay,
+          draftGen: options.rule.draftGen,
+          editionIdentity: options.rule.editionIdentity,
           key: momentKey,
           type: "clear_promoting_if_match",
         });
@@ -534,13 +598,11 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   async function handleMarkEditionRead() {
     if (markReadInFlightRef.current) return;
     markReadInFlightRef.current = true;
-    const reqScope = tenantId;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     const reqSeq = ++markSeenSeqRef.current;
     const isStale = () =>
-      activeScopeRef.current !== reqScope ||
-      scopeSeqRef.current !== scopeSeq ||
-      markSeenSeqRef.current !== reqSeq;
+      !isCurrentScope(reqScope, scopeSeq) || markSeenSeqRef.current !== reqSeq;
     dispatchDayView({ error: null, type: "set_mark_seen_error" });
     try {
       await markMomentsSeen.mutateAsync();
@@ -559,15 +621,16 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
   async function handleRefreshEdition() {
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
-    const reqScope = tenantId;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     const reqSeq = ++refreshSeqRef.current;
     const isStale = () =>
-      activeScopeRef.current !== reqScope ||
-      scopeSeqRef.current !== scopeSeq ||
-      refreshSeqRef.current !== reqSeq;
+      !isCurrentScope(reqScope, scopeSeq) || refreshSeqRef.current !== reqSeq;
     dispatchDayView({ error: null, type: "set_refresh_error" });
     setPollGeneration((current) => current + 1);
+    if (curationQuery.isError && curationQuery.data === undefined) {
+      void curationQuery.refetch();
+    }
     try {
       await refreshMoments.mutateAsync({
         category,
@@ -653,12 +716,378 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
     serverHeadline ||
     (showEmptyQuietEdition ? t(v2m.momentsQuietHeadline) : t(m.momentsTitle));
 
+  return {
+    category,
+    curationQuery,
+    delegateBanner,
+    delegatingKeys,
+    dispatchDayView,
+    displayHeadline,
+    edition,
+    editionActionsDisabled,
+    editionHighlights,
+    editionIdentity,
+    editionQuery,
+    expandedSourceKeys,
+    expertMode,
+    feedbackNotices,
+    filterTabs,
+    handleDelegatePrompt,
+    handleFeedback,
+    handleMarkEditionRead,
+    handleRefreshEdition,
+    handleSaveCuration,
+    includeHidden,
+    isGenerating,
+    isViewingToday,
+    labs,
+    lifeAlchemyEnabled,
+    localEditionSlot,
+    locale,
+    markMomentsSeen,
+    markSeenError,
+    momentsList,
+    overflowExpanded,
+    overflowList,
+    pendingFeedbackKeys,
+    pendingNeedsYouCount,
+    promotingRule,
+    refreshError,
+    refreshMoments,
+    selectedDay,
+    serverNarration,
+    setCategory,
+    setIncludeHidden,
+    showEmptyQuietEdition,
+    switchSelectedDay,
+    todayStr,
+    toggleSources,
+    updateCuration,
+  };
+}
+
+type MomentsPageController = ReturnType<typeof useMomentsPageController>;
+
+function MomentsEditorialHeader({
+  ctrl,
+  tenantId,
+}: {
+  readonly ctrl: MomentsPageController;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const {
+    dispatchDayView,
+    displayHeadline,
+    edition,
+    editionHighlights,
+    editionQuery,
+    handleMarkEditionRead,
+    handleRefreshEdition,
+    isGenerating,
+    isViewingToday,
+    localEditionSlot,
+    locale,
+    markMomentsSeen,
+    markSeenError,
+    refreshError,
+    refreshMoments,
+    selectedDay,
+    serverNarration,
+    showEmptyQuietEdition,
+    switchSelectedDay,
+    todayStr,
+  } = ctrl;
+
+  return (
+    <header className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+            <Icon
+              className="text-muted-foreground"
+              icon={Sun03Icon}
+              size={13}
+            />
+            {t(editionBriefLabel(localEditionSlot))}
+          </span>
+          {edition ? (
+            <>
+              <span aria-hidden="true" className="text-border-hover">
+                ·
+              </span>
+              <span>
+                {formatEditorialDate(
+                  isViewingToday && typeof edition.generated_at === "string"
+                    ? edition.generated_at
+                    : undefined,
+                  safeScalarString(edition.reference_day),
+                  locale,
+                )}
+              </span>
+            </>
+          ) : null}
+          {edition && safeNonNegativeCount(edition.new_count) > 0 ? (
+            <StatusPill tone="info">
+              {t(m.editionNewCount, {
+                count: safeNonNegativeCount(edition.new_count),
+              })}
+            </StatusPill>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="inline-flex items-center rounded-lg border border-border bg-card p-0.5">
+            <button
+              aria-label={t(m.editionPreviousDay)}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-readonly=""
+              onClick={() => switchSelectedDay(shiftDayKey(selectedDay, -1))}
+              type="button"
+            >
+              <Icon icon={ArrowLeft01Icon} size={13} />
+            </button>
+            {!isViewingToday ? (
+              <button
+                className="rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-readonly=""
+                onClick={() => switchSelectedDay(todayStr)}
+                type="button"
+              >
+                {t(m.editionToday)}
+              </button>
+            ) : null}
+            <button
+              aria-label={t(m.editionNextDay)}
+              className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+              data-voice-readonly=""
+              disabled={isViewingToday}
+              onClick={() => {
+                const next = shiftDayKey(selectedDay, 1);
+                switchSelectedDay(next > todayStr ? todayStr : next);
+              }}
+              type="button"
+            >
+              <Icon icon={ArrowRight01Icon} size={13} />
+            </button>
+          </div>
+
+          {edition &&
+          safeNonNegativeCount(edition.new_count) > 0 &&
+          isViewingToday ? (
+            <Button
+              className="rounded-lg"
+              data-voice-risk="confirm"
+              loading={markMomentsSeen.isPending}
+              onClick={() => void handleMarkEditionRead()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {markMomentsSeen.isPending ? null : (
+                <Icon icon={Tick02Icon} size={13} />
+              )}
+              {t(m.markEditionRead)}
+            </Button>
+          ) : null}
+
+          <Button
+            className="rounded-lg"
+            data-testid="moments-refresh-btn"
+            data-voice-risk="confirm"
+            loading={editionQuery.isFetching || refreshMoments.isPending}
+            onClick={() => void handleRefreshEdition()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {editionQuery.isFetching || refreshMoments.isPending ? null : (
+              <Icon icon={RefreshIcon} size={13} />
+            )}
+            {t(v2m.refreshBriefButton)}
+          </Button>
+        </div>
+      </div>
+
+      {refreshError ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
+          role="alert"
+        >
+          <p className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+            <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+            {refreshError}
+          </p>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              className="rounded-lg"
+              data-voice-risk="confirm"
+              loading={refreshMoments.isPending}
+              onClick={() => void handleRefreshEdition()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.retry)}
+            </Button>
+            <Button
+              aria-label={t(m.close)}
+              className="size-6 rounded-md p-0 text-current"
+              data-voice-close=""
+              onClick={() =>
+                dispatchDayView({ error: null, type: "set_refresh_error" })
+              }
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={13} />
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {markSeenError ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
+          role="alert"
+        >
+          <p className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
+            <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
+            {markSeenError}
+          </p>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              className="rounded-lg"
+              data-voice-risk="confirm"
+              loading={markMomentsSeen.isPending}
+              onClick={() => void handleMarkEditionRead()}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.retry)}
+            </Button>
+            <Button
+              aria-label={t(m.close)}
+              className="size-6 rounded-md p-0 text-current"
+              data-voice-close=""
+              onClick={() =>
+                dispatchDayView({
+                  error: null,
+                  type: "set_mark_seen_error",
+                })
+              }
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={13} />
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Hero Brief */}
+      <div className="flex flex-col gap-4">
+        <div className="max-w-3xl">
+          {editionQuery.isPending && !edition ? (
+            <Skeleton className="h-8 w-3/4 rounded-lg" />
+          ) : (
+            <h1 className="font-slab text-2xl font-medium tracking-[-0.015em] text-foreground sm:text-[28px] sm:leading-[1.26] [overflow-wrap:anywhere]">
+              {displayHeadline}
+            </h1>
+          )}
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+            {serverNarration || t(v2m.momentsSubtitle)}
+          </p>
+
+          {editionHighlights.length > 0 ? (
+            <div className="mt-3.5 rounded-xl border border-border/80 bg-card px-4 py-3">
+              <p className="text-[11px] font-medium text-muted-foreground">
+                {t(v2m.momentsHighlightsTitle)}
+              </p>
+              <ul className="mt-1.5 flex flex-col gap-1.5 text-xs leading-relaxed text-foreground">
+                {editionHighlights.map((highlight, idx) => (
+                  <li
+                    className="flex items-start gap-2 [overflow-wrap:anywhere]"
+                    key={`${idx}-${highlight}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="mt-1.5 size-1.5 shrink-0 rounded-full bg-lake-500"
+                    />
+                    <span>{highlight}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </div>
+
+        {edition && !showEmptyQuietEdition && serverNarration ? (
+          <EditionAudioStrip narration={serverNarration} tenantId={tenantId} />
+        ) : null}
+
+        {isGenerating ? (
+          <MomentsGeneratingBanner
+            isRefreshing={refreshMoments.isPending}
+            onRetryRefresh={() => void handleRefreshEdition()}
+            pollingTimedOut={editionQuery.pollingTimedOut}
+          />
+        ) : null}
+      </div>
+    </header>
+  );
+}
+
+function MomentsStreamSection({
+  ctrl,
+  tenantId,
+}: {
+  readonly ctrl: MomentsPageController;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const {
+    category,
+    delegatingKeys,
+    dispatchDayView,
+    edition,
+    editionActionsDisabled,
+    editionIdentity,
+    editionQuery,
+    expandedSourceKeys,
+    expertMode,
+    feedbackNotices,
+    filterTabs,
+    handleDelegatePrompt,
+    handleFeedback,
+    includeHidden,
+    labs,
+    lifeAlchemyEnabled,
+    locale,
+    momentsList,
+    overflowExpanded,
+    overflowList,
+    pendingFeedbackKeys,
+    pendingNeedsYouCount,
+    promotingRule,
+    selectedDay,
+    setCategory,
+    setIncludeHidden,
+    showEmptyQuietEdition,
+    toggleSources,
+  } = ctrl;
+
   const renderMomentCard = (item: PersonalMomentItem) => {
     const scopedKey = dayScopedMomentKey(selectedDay, item.key);
     return (
       <MomentCardV2
+        actionsDisabled={editionActionsDisabled}
         collapseSourcesLabel={t(m.proofCollapse)}
         editionDay={selectedDay}
+        editionIdentity={editionIdentity}
         expertMode={expertMode}
         feedbackNotice={feedbackNotices.get(scopedKey)}
         isDelegating={delegatingKeys.has(scopedKey)}
@@ -689,23 +1118,37 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
           dispatchDayView({
             day: selectedDay,
             draft,
+            editionIdentity,
             key: item.key,
             type: "update_promoting_draft",
           })
         }
-        onPromoteRuleSubmit={(target, action, ruleText, reqDay) =>
+        onPromoteRuleSubmit={(target, action, rule) =>
           void handleFeedback(target, action, {
-            editionDay: reqDay,
+            editionDay: rule.day,
             promoteToRule: true,
-            ruleText,
+            rule,
+            ruleText: rule.draft.trim(),
           })
         }
-        onStartPromoteRule={(target, draft) =>
+        onStartPromoteRule={(target, draft) => {
+          if (editionActionsDisabled || !editionIdentity) return;
           dispatchDayView({
-            rule: { day: selectedDay, draft, key: target.key },
+            rule: {
+              day: selectedDay,
+              draft,
+              draftGen: 1,
+              editionIdentity,
+              itemTitle: safeScalarString(target.title),
+              key: target.key,
+              topicSignature:
+                typeof target.topic_signature === "string"
+                  ? target.topic_signature
+                  : "",
+            },
             type: "set_promoting_rule",
-          })
-        }
+          });
+        }}
         promotingRule={promotingRule}
         sourcesOpen={expandedSourceKeys.has(scopedKey)}
         tenantId={tenantId}
@@ -715,6 +1158,137 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
       />
     );
   };
+
+  return (
+    <section className="flex min-w-0 flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="text-sm font-medium text-foreground">
+            {t(v2m.momentsStreamTitle)}
+          </h2>
+          {edition && safeNonNegativeCount(edition.hidden_count) > 0 ? (
+            <button
+              className="rounded-md border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-readonly=""
+              onClick={() => setIncludeHidden((v) => !v)}
+              type="button"
+            >
+              {t(includeHidden ? m.hideHiddenMoments : m.showHiddenMoments, {
+                count: safeNonNegativeCount(edition.hidden_count),
+              })}
+            </button>
+          ) : null}
+        </div>
+        <SegmentedTabs
+          className="max-w-full flex-wrap"
+          items={filterTabs}
+          label={t(v2m.momentsStreamTitle)}
+          onChange={setCategory}
+          value={category}
+        />
+      </div>
+
+      {editionQuery.isError ? (
+        <div
+          className="flex flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
+          role="alert"
+        >
+          <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
+          <Button
+            className="rounded-lg"
+            onClick={() => void editionQuery.refetch()}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            {t(m.retry)}
+          </Button>
+        </div>
+      ) : editionQuery.isPending && !edition ? (
+        <div className="flex flex-col gap-3">
+          <Skeleton className="h-36 rounded-xl" />
+          <Skeleton className="h-36 rounded-xl" />
+        </div>
+      ) : momentsList.length > 0 || overflowList.length > 0 ? (
+        <div className="flex min-w-0 flex-col gap-4">
+          {momentsList.length > 0 ? (
+            <ol className="flex min-w-0 flex-col gap-3">
+              {momentsList.map(renderMomentCard)}
+            </ol>
+          ) : null}
+
+          <MomentsOverflowSection
+            count={overflowList.length}
+            expanded={overflowExpanded}
+            onToggle={() => dispatchDayView({ type: "toggle_overflow" })}
+            renderItems={() => overflowList.map(renderMomentCard)}
+          />
+        </div>
+      ) : (
+        <div className="flex flex-col items-start gap-3 rounded-xl border border-border bg-app-surface-soft/50 p-6">
+          <p className="text-sm font-medium text-foreground">
+            {t(v2m.momentsEmptyTitle)}
+          </p>
+          <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
+            {t(v2m.momentsEmptyBody)}
+          </p>
+          <div className="flex flex-wrap gap-2 pt-1">
+            <Link
+              className={buttonClassName({
+                className: "rounded-lg",
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={`/t/${encodeURIComponent(tenantId)}/ideas`}
+            >
+              <Icon icon={Idea01Icon} size={13} />
+              {t(v2m.momentsEmptyGoIdeas)}
+            </Link>
+            <Link
+              className={buttonClassName({
+                className: "rounded-lg",
+                size: "compact",
+                tone: pendingNeedsYouCount === 0 ? "primary" : "secondary",
+              })}
+              to={`/t/${encodeURIComponent(tenantId)}/goals`}
+            >
+              <Icon icon={Flag01Icon} size={13} />
+              {t(v2m.momentsEmptyGoGoals)}
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {edition && isFallbackEdition(edition) && !showEmptyQuietEdition ? (
+        <p
+          className="pt-1 text-center text-xs text-muted-foreground"
+          data-testid="moments-fallback-note"
+        >
+          {t(v2m.momentsFallbackNote)}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+function MomentsPageContent({
+  authEpoch,
+  tenantId,
+}: {
+  readonly authEpoch: number;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const ctrl = useMomentsPageController(authEpoch, tenantId);
+  const {
+    curationQuery,
+    delegateBanner,
+    dispatchDayView,
+    handleSaveCuration,
+    isGenerating,
+    pendingNeedsYouCount,
+    updateCuration,
+  } = ctrl;
 
   return (
     <main
@@ -738,257 +1312,20 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
         />
 
         {/* Editorial Masthead */}
-        <header className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
-            <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                <Icon
-                  className="text-muted-foreground"
-                  icon={Sun03Icon}
-                  size={13}
-                />
-                {t(editionBriefLabel(localEditionSlot))}
-              </span>
-              {edition ? (
-                <>
-                  <span aria-hidden="true" className="text-border-hover">
-                    ·
-                  </span>
-                  <span>
-                    {formatEditorialDate(
-                      isViewingToday && typeof edition.generated_at === "string"
-                        ? edition.generated_at
-                        : undefined,
-                      safeScalarString(edition.reference_day),
-                      locale,
-                    )}
-                  </span>
-                </>
-              ) : null}
-              {edition && safeNonNegativeCount(edition.new_count) > 0 ? (
-                <StatusPill tone="info">
-                  {t(m.editionNewCount, {
-                    count: safeNonNegativeCount(edition.new_count),
-                  })}
-                </StatusPill>
-              ) : null}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="inline-flex items-center rounded-lg border border-border bg-card p-0.5">
-                <button
-                  aria-label={t(m.editionPreviousDay)}
-                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  data-voice-readonly=""
-                  onClick={() =>
-                    switchSelectedDay(shiftDayKey(selectedDay, -1))
-                  }
-                  type="button"
-                >
-                  <Icon icon={ArrowLeft01Icon} size={13} />
-                </button>
-                {!isViewingToday ? (
-                  <button
-                    className="rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    data-voice-readonly=""
-                    onClick={() => switchSelectedDay(todayStr)}
-                    type="button"
-                  >
-                    {t(m.editionToday)}
-                  </button>
-                ) : null}
-                <button
-                  aria-label={t(m.editionNextDay)}
-                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
-                  data-voice-readonly=""
-                  disabled={isViewingToday}
-                  onClick={() => {
-                    const next = shiftDayKey(selectedDay, 1);
-                    switchSelectedDay(next > todayStr ? todayStr : next);
-                  }}
-                  type="button"
-                >
-                  <Icon icon={ArrowRight01Icon} size={13} />
-                </button>
-              </div>
-
-              {edition &&
-              safeNonNegativeCount(edition.new_count) > 0 &&
-              isViewingToday ? (
-                <Button
-                  className="rounded-lg"
-                  data-voice-risk="confirm"
-                  loading={markMomentsSeen.isPending}
-                  onClick={() => void handleMarkEditionRead()}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  {markMomentsSeen.isPending ? null : (
-                    <Icon icon={Tick02Icon} size={13} />
-                  )}
-                  {t(m.markEditionRead)}
-                </Button>
-              ) : null}
-
-              <Button
-                className="rounded-lg"
-                data-testid="moments-refresh-btn"
-                data-voice-risk="confirm"
-                loading={editionQuery.isFetching || refreshMoments.isPending}
-                onClick={() => void handleRefreshEdition()}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                {editionQuery.isFetching || refreshMoments.isPending ? null : (
-                  <Icon icon={RefreshIcon} size={13} />
-                )}
-                {t(v2m.refreshBriefButton)}
-              </Button>
-            </div>
-          </div>
-
-          {refreshError ? (
-            <div
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
-              role="alert"
-            >
-              <p className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
-                <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
-                {refreshError}
-              </p>
-              <div className="flex shrink-0 items-center gap-2">
-                <Button
-                  className="rounded-lg"
-                  data-voice-risk="confirm"
-                  loading={refreshMoments.isPending}
-                  onClick={() => void handleRefreshEdition()}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  {t(m.retry)}
-                </Button>
-                <Button
-                  aria-label={t(m.close)}
-                  className="size-6 rounded-md p-0 text-current"
-                  data-voice-close=""
-                  onClick={() =>
-                    dispatchDayView({ error: null, type: "set_refresh_error" })
-                  }
-                  size="compact"
-                  tone="ghost"
-                  type="button"
-                >
-                  <Icon icon={Cancel01Icon} size={13} />
-                </Button>
-              </div>
-            </div>
-          ) : null}
-
-          {markSeenError ? (
-            <div
-              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs text-destructive"
-              role="alert"
-            >
-              <p className="inline-flex min-w-0 items-center gap-1.5 [overflow-wrap:anywhere]">
-                <Icon className="shrink-0" icon={AlertCircleIcon} size={14} />
-                {markSeenError}
-              </p>
-              <div className="flex shrink-0 items-center gap-2">
-                <Button
-                  className="rounded-lg"
-                  data-voice-risk="confirm"
-                  loading={markMomentsSeen.isPending}
-                  onClick={() => void handleMarkEditionRead()}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  {t(m.retry)}
-                </Button>
-                <Button
-                  aria-label={t(m.close)}
-                  className="size-6 rounded-md p-0 text-current"
-                  data-voice-close=""
-                  onClick={() =>
-                    dispatchDayView({
-                      error: null,
-                      type: "set_mark_seen_error",
-                    })
-                  }
-                  size="compact"
-                  tone="ghost"
-                  type="button"
-                >
-                  <Icon icon={Cancel01Icon} size={13} />
-                </Button>
-              </div>
-            </div>
-          ) : null}
-
-          {/* Hero Brief */}
-          <div className="flex flex-col gap-4">
-            <div className="max-w-3xl">
-              {editionQuery.isPending && !edition ? (
-                <Skeleton className="h-8 w-3/4 rounded-lg" />
-              ) : (
-                <h1 className="font-slab text-2xl font-medium tracking-[-0.015em] text-foreground sm:text-[28px] sm:leading-[1.26] [overflow-wrap:anywhere]">
-                  {displayHeadline}
-                </h1>
-              )}
-              <p className="mt-2 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                {serverNarration || t(v2m.momentsSubtitle)}
-              </p>
-
-              {editionHighlights.length > 0 ? (
-                <div className="mt-3.5 rounded-xl border border-border/80 bg-card px-4 py-3">
-                  <p className="text-[11px] font-medium text-muted-foreground">
-                    {t(v2m.momentsHighlightsTitle)}
-                  </p>
-                  <ul className="mt-1.5 flex flex-col gap-1.5 text-xs leading-relaxed text-foreground">
-                    {editionHighlights.map((highlight, idx) => (
-                      <li
-                        className="flex items-start gap-2 [overflow-wrap:anywhere]"
-                        key={`${idx}-${highlight}`}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className="mt-1.5 size-1.5 shrink-0 rounded-full bg-lake-500"
-                        />
-                        <span>{highlight}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
-            </div>
-
-            {edition && !showEmptyQuietEdition && serverNarration ? (
-              <EditionAudioStrip
-                narration={serverNarration}
-                tenantId={tenantId}
-              />
-            ) : null}
-
-            {isGenerating ? (
-              <MomentsGeneratingBanner
-                isRefreshing={refreshMoments.isPending}
-                onRetryRefresh={() => void handleRefreshEdition()}
-                pollingTimedOut={editionQuery.pollingTimedOut}
-              />
-            ) : null}
-          </div>
-        </header>
+        <MomentsEditorialHeader ctrl={ctrl} tenantId={tenantId} />
 
         {/* One-line Natural Language Curation Bar */}
         <CurationBar
           curation={curationQuery.data}
+          curationError={
+            curationQuery.isError && curationQuery.data === undefined
+          }
           curationReady={
             curationQuery.isSuccess && curationQuery.data !== undefined
           }
+          isRetrying={curationQuery.isFetching}
           isSaving={updateCuration.isPending}
+          onRetryLoad={() => void curationQuery.refetch()}
           onSave={handleSaveCuration}
           tenantId={tenantId}
         />
@@ -1077,117 +1414,7 @@ function MomentsPageContent({ tenantId }: { readonly tenantId: string }) {
         ) : null}
 
         {/* Curated Moments Stream (<= 5 primary + collapsible overflow) */}
-        <section className="flex min-w-0 flex-col gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="text-sm font-medium text-foreground">
-                {t(v2m.momentsStreamTitle)}
-              </h2>
-              {edition && safeNonNegativeCount(edition.hidden_count) > 0 ? (
-                <button
-                  className="rounded-md border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  data-voice-readonly=""
-                  onClick={() => setIncludeHidden((v) => !v)}
-                  type="button"
-                >
-                  {t(
-                    includeHidden ? m.hideHiddenMoments : m.showHiddenMoments,
-                    {
-                      count: safeNonNegativeCount(edition.hidden_count),
-                    },
-                  )}
-                </button>
-              ) : null}
-            </div>
-            <SegmentedTabs
-              className="max-w-full flex-wrap"
-              items={filterTabs}
-              label={t(v2m.momentsStreamTitle)}
-              onChange={setCategory}
-              value={category}
-            />
-          </div>
-
-          {editionQuery.isError ? (
-            <div
-              className="flex flex-col items-start gap-3 rounded-xl border border-border bg-card p-5"
-              role="alert"
-            >
-              <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
-              <Button
-                className="rounded-lg"
-                onClick={() => void editionQuery.refetch()}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                {t(m.retry)}
-              </Button>
-            </div>
-          ) : editionQuery.isPending && !edition ? (
-            <div className="flex flex-col gap-3">
-              <Skeleton className="h-36 rounded-xl" />
-              <Skeleton className="h-36 rounded-xl" />
-            </div>
-          ) : momentsList.length > 0 || overflowList.length > 0 ? (
-            <div className="flex min-w-0 flex-col gap-4">
-              {momentsList.length > 0 ? (
-                <ol className="flex min-w-0 flex-col gap-3">
-                  {momentsList.map(renderMomentCard)}
-                </ol>
-              ) : null}
-
-              <MomentsOverflowSection
-                count={overflowList.length}
-                expanded={overflowExpanded}
-                onToggle={() => dispatchDayView({ type: "toggle_overflow" })}
-                renderItems={() => overflowList.map(renderMomentCard)}
-              />
-            </div>
-          ) : (
-            <div className="flex flex-col items-start gap-3 rounded-xl border border-border bg-app-surface-soft/50 p-6">
-              <p className="text-sm font-medium text-foreground">
-                {t(v2m.momentsEmptyTitle)}
-              </p>
-              <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
-                {t(v2m.momentsEmptyBody)}
-              </p>
-              <div className="flex flex-wrap gap-2 pt-1">
-                <Link
-                  className={buttonClassName({
-                    className: "rounded-lg",
-                    size: "compact",
-                    tone: "secondary",
-                  })}
-                  to={`/t/${encodeURIComponent(tenantId)}/ideas`}
-                >
-                  <Icon icon={Idea01Icon} size={13} />
-                  {t(v2m.momentsEmptyGoIdeas)}
-                </Link>
-                <Link
-                  className={buttonClassName({
-                    className: "rounded-lg",
-                    size: "compact",
-                    tone: pendingNeedsYouCount === 0 ? "primary" : "secondary",
-                  })}
-                  to={`/t/${encodeURIComponent(tenantId)}/goals`}
-                >
-                  <Icon icon={Flag01Icon} size={13} />
-                  {t(v2m.momentsEmptyGoGoals)}
-                </Link>
-              </div>
-            </div>
-          )}
-
-          {edition && isFallbackEdition(edition) && !showEmptyQuietEdition ? (
-            <p
-              className="pt-1 text-center text-xs text-muted-foreground"
-              data-testid="moments-fallback-note"
-            >
-              {t(v2m.momentsFallbackNote)}
-            </p>
-          ) : null}
-        </section>
+        <MomentsStreamSection ctrl={ctrl} tenantId={tenantId} />
       </div>
     </main>
   );

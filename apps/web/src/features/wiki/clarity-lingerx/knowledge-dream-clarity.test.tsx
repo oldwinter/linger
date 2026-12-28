@@ -7,9 +7,15 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  clearTeamHubQueries,
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "@/features/rooms/bootstrap-queries";
 
 import type {
   PersonalMomentsEdition,
@@ -1211,5 +1217,131 @@ describe("cross-tenant isolation, visual hierarchy, and voice-risk markers acros
         expect.objectContaining({ trigger: undefined }),
       );
     });
+  });
+
+  it("R3 P1-3: isolates Wiki DreamCurationCard nightly-snapshots across same-tenant account switches under StrictMode, remount, and clearTeamHubQueries with 0 Moments calls", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let currentAccount = "acc-a";
+    let wikiMomentsCalls = 0;
+    let snapshotCalls = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => {
+        wikiMomentsCalls += 1;
+        return makeEdition();
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/dream-curation-status",
+      () =>
+        makeCurationStatus({
+          local_morning_hour: currentAccount === "acc-a" ? 7 : 11,
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/recovery/snapshots",
+      () => {
+        snapshotCalls += 1;
+        return makeSnapshots({
+          items: [
+            {
+              asset_count: currentAccount === "acc-a" ? 4 : 9,
+              assets_summary: [],
+              composite_sha256: "b".repeat(64),
+              created_at: "2026-12-27T03:05:00.000Z",
+              id: `snap_${currentAccount}`,
+              note:
+                currentAccount === "acc-a"
+                  ? "Account A private planning note"
+                  : "Account B fresh planning note",
+              pinned: false,
+              redaction_count: 0,
+              scope: "workspace",
+              total_bytes: 12000,
+              trigger: "nightly_dreaming",
+            },
+          ],
+        });
+      },
+    );
+
+    const queryClient = createQueryClient();
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      account_id: "acc-a",
+      created_at: "2026-12-27T00:00:00Z",
+      expires_at: "2027-01-27T00:00:00Z",
+      id: "sess-a",
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, {
+      account: {
+        created_at: "2026-12-01T00:00:00Z",
+        display_name: "Account A",
+        email: "a@example.test",
+        id: "acc-a",
+        updated_at: "2026-12-01T00:00:00Z",
+      },
+      actors: [],
+    });
+
+    const renderCard = () =>
+      render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <InterfaceContext.Provider
+                value={makeInterfaceContextValue(false)}
+              >
+                <MemoryRouter initialEntries={[`/t/${tenantId}/library/wiki`]}>
+                  <DreamCurationCard tenantId={tenantId} />
+                </MemoryRouter>
+              </InterfaceContext.Provider>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+    const viewA = renderCard();
+    expect(
+      await screen.findByText("Account A private planning note"),
+    ).toBeVisible();
+    const callsAfterA = snapshotCalls;
+    expect(callsAfterA).toBeGreaterThanOrEqual(1);
+    viewA.unmount();
+
+    // Switch to Account B via clearTeamHubQueries + new session/identity -> MUST refetch snapshots
+    currentAccount = "acc-b";
+    act(() => {
+      clearTeamHubQueries(queryClient);
+      queryClient.setQueryData(teamHubSessionQueryKey, {
+        account_id: "acc-b",
+        created_at: "2026-12-27T00:00:00Z",
+        expires_at: "2027-01-27T00:00:00Z",
+        id: "sess-b",
+      });
+      queryClient.setQueryData(teamHubIdentityQueryKey, {
+        account: {
+          created_at: "2026-12-01T00:00:00Z",
+          display_name: "Account B",
+          email: "b@example.test",
+          id: "acc-b",
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+        actors: [],
+      });
+    });
+
+    const viewB = renderCard();
+    expect(
+      await screen.findByText("Account B fresh planning note"),
+    ).toBeVisible();
+    expect(screen.queryByText("Account A private planning note")).toBeNull();
+    expect(snapshotCalls).toBeGreaterThan(callsAfterA);
+    expect(wikiMomentsCalls).toBe(0);
+    viewB.unmount();
   });
 });

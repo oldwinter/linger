@@ -674,18 +674,22 @@ function GoalBoundariesPanel({
   const boundaries = goal.boundaries ?? {};
   const [draft, setDraft] = useState<BoundariesDraft | null>(null);
   const saveInFlightRef = useRef(false);
+  const draftGenRef = useRef(0);
   const activeGoalIdRef = useRef(goal.id);
 
   useEffect(() => {
     activeGoalIdRef.current = goal.id;
     saveInFlightRef.current = false;
+    draftGenRef.current += 1;
     return () => {
       activeGoalIdRef.current = "";
       saveInFlightRef.current = false;
+      draftGenRef.current += 1;
     };
   }, [goal.id]);
 
   function openBoundariesEditor() {
+    draftGenRef.current += 1;
     setDraft({
       budgetCap: safeScalarString(boundaries.budget_cap),
       contractRevision: goal.contract_revision,
@@ -693,6 +697,11 @@ function GoalBoundariesPanel({
       quietHours: safeScalarString(boundaries.quiet_hours),
       writePolicy: safeScalarString(boundaries.write_policy),
     });
+  }
+
+  function updateBoundariesDraft(patch: Partial<BoundariesDraft>) {
+    draftGenRef.current += 1;
+    setDraft((cur) => (cur ? { ...cur, ...patch } : cur));
   }
 
   async function handleSave(event: FormEvent) {
@@ -707,6 +716,7 @@ function GoalBoundariesPanel({
     }
     saveInFlightRef.current = true;
     const reqGoalId = goal.id;
+    const submittedGen = draftGenRef.current;
     try {
       const ok = await onUpdate({
         boundaries: {
@@ -717,7 +727,11 @@ function GoalBoundariesPanel({
         },
         expected_contract_revision: draft.contractRevision,
       });
-      if (ok && activeGoalIdRef.current === reqGoalId) {
+      if (
+        ok &&
+        activeGoalIdRef.current === reqGoalId &&
+        draftGenRef.current === submittedGen
+      ) {
         setDraft(null);
       }
     } finally {
@@ -782,9 +796,7 @@ function GoalBoundariesPanel({
               className="ui-field-control w-full text-xs text-foreground"
               maxLength={120}
               onChange={(event) =>
-                setDraft((cur) =>
-                  cur ? { ...cur, writePolicy: event.target.value } : cur,
-                )
+                updateBoundariesDraft({ writePolicy: event.target.value })
               }
               type="text"
               value={draft.writePolicy}
@@ -797,9 +809,7 @@ function GoalBoundariesPanel({
                 className="ui-field-control w-full text-xs text-foreground placeholder:text-app-placeholder"
                 maxLength={120}
                 onChange={(event) =>
-                  setDraft((cur) =>
-                    cur ? { ...cur, budgetCap: event.target.value } : cur,
-                  )
+                  updateBoundariesDraft({ budgetCap: event.target.value })
                 }
                 placeholder={t(m.fieldBudgetCapPlaceholder)}
                 type="text"
@@ -812,9 +822,7 @@ function GoalBoundariesPanel({
                 className="ui-field-control w-full text-xs text-foreground"
                 maxLength={80}
                 onChange={(event) =>
-                  setDraft((cur) =>
-                    cur ? { ...cur, quietHours: event.target.value } : cur,
-                  )
+                  updateBoundariesDraft({ quietHours: event.target.value })
                 }
                 type="text"
                 value={draft.quietHours}
@@ -827,9 +835,7 @@ function GoalBoundariesPanel({
               className="ui-field-control min-h-14 w-full text-xs text-foreground placeholder:text-app-placeholder"
               maxLength={400}
               onChange={(event) =>
-                setDraft((cur) =>
-                  cur ? { ...cur, notes: event.target.value } : cur,
-                )
+                updateBoundariesDraft({ notes: event.target.value })
               }
               placeholder={t(m.fieldNotesPlaceholder)}
               value={draft.notes}
@@ -839,7 +845,10 @@ function GoalBoundariesPanel({
             <Button
               className="rounded-lg"
               disabled={isMutating}
-              onClick={() => setDraft(null)}
+              onClick={() => {
+                draftGenRef.current += 1;
+                setDraft(null);
+              }}
               size="compact"
               tone="secondary"
               type="button"
@@ -924,15 +933,21 @@ export function GoalAdvancedConstraints({
     readonly note: string;
   } | null>(null);
   const lockInFlightRef = useRef(false);
+  const verifyingDraftGenRef = useRef(0);
+  const verifyingTargetIdRef = useRef<string | null>(null);
   const activeGoalIdRef = useRef(goal.id);
   const checkpoints = safeCheckpoints(goal.checkpoints);
 
   useEffect(() => {
     activeGoalIdRef.current = goal.id;
     lockInFlightRef.current = false;
+    verifyingDraftGenRef.current += 1;
+    verifyingTargetIdRef.current = null;
     return () => {
       activeGoalIdRef.current = "";
       lockInFlightRef.current = false;
+      verifyingDraftGenRef.current += 1;
+      verifyingTargetIdRef.current = null;
     };
   }, [goal.id]);
 
@@ -957,6 +972,8 @@ export function GoalAdvancedConstraints({
       return;
     }
     const reqGoalId = goal.id;
+    const submittedGen = verifyingDraftGenRef.current;
+    const submittedId = verifying.id;
     const evidenceNote =
       truncateCodePoints(verifying.note, GOAL_EVIDENCE_NOTE_MAX_CODE_POINTS) ||
       undefined;
@@ -965,7 +982,13 @@ export function GoalAdvancedConstraints({
       evidenceNote,
       verified: true,
     });
-    if (ok && activeGoalIdRef.current === reqGoalId) {
+    if (
+      ok &&
+      activeGoalIdRef.current === reqGoalId &&
+      verifyingDraftGenRef.current === submittedGen &&
+      verifyingTargetIdRef.current === submittedId
+    ) {
+      verifyingTargetIdRef.current = null;
       setVerifying(null);
     }
   }
@@ -1074,12 +1097,14 @@ export function GoalAdvancedConstraints({
                           className="rounded-md border border-border bg-app-surface-soft px-2 py-0.5 text-[11px] font-medium text-foreground hover:border-foreground"
                           data-voice-risk="confirm"
                           disabled={isMutating}
-                          onClick={() =>
+                          onClick={() => {
+                            verifyingDraftGenRef.current += 1;
+                            verifyingTargetIdRef.current = cp.id;
                             setVerifying({
                               id: cp.id,
                               note: cp.evidence_note ?? "",
-                            })
-                          }
+                            });
+                          }}
                           type="button"
                         >
                           {t(v2m.goalAdvancedEvidenceConfirm)}
@@ -1104,11 +1129,12 @@ export function GoalAdvancedConstraints({
                         <input
                           className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none"
                           maxLength={320}
-                          onChange={(event) =>
+                          onChange={(event) => {
+                            verifyingDraftGenRef.current += 1;
                             setVerifying((cur) =>
                               cur ? { ...cur, note: event.target.value } : cur,
-                            )
-                          }
+                            );
+                          }}
                           placeholder={t(
                             v2m.goalAdvancedEvidenceNotePlaceholder,
                           )}
@@ -1119,7 +1145,11 @@ export function GoalAdvancedConstraints({
                           aria-label={t(m.cancel)}
                           className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
                           data-voice-close=""
-                          onClick={() => setVerifying(null)}
+                          onClick={() => {
+                            verifyingDraftGenRef.current += 1;
+                            verifyingTargetIdRef.current = null;
+                            setVerifying(null);
+                          }}
                           type="button"
                         >
                           <Icon icon={Cancel01Icon} size={12} />

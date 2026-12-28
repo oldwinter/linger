@@ -1,4 +1,5 @@
 import {
+  type MutateOptions,
   type QueryClient,
   QueryObserver,
   useMutation,
@@ -42,11 +43,11 @@ import { getLanguage } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { dayKey } from "@/lib/date-format";
 
-const QUERY_ENTITY_ANCHOR_MAX_CODE_POINTS = 120;
-const QUERY_ENTITY_ANCHORS_MAX = 12;
-const QUERY_MOMENT_RULE_TEXT_MAX_CODE_POINTS = 280;
-const QUERY_MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS = 160;
-const QUERY_MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS = 128;
+export const ENTITY_ANCHOR_MAX_CODE_POINTS = 120;
+export const ENTITY_ANCHORS_MAX = 12;
+export const MOMENT_RULE_TEXT_MAX_CODE_POINTS = 200;
+export const MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS = 160;
+export const MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS = 160;
 
 function truncateQueryCodePoints(value: string, max: number): string {
   const trimmed = value.trim();
@@ -133,11 +134,54 @@ const PULSE_SENTINEL_QUERY_KEY = [
 
 let nextSentinelTokenId = 0;
 
+export interface PulseAuthStatusSnapshot {
+  readonly authEpoch: number;
+  readonly isMismatched: boolean;
+  readonly isSignedOut: boolean;
+}
+
+const DEFAULT_AUTH_STATUS_SNAPSHOT: PulseAuthStatusSnapshot = {
+  authEpoch: 1,
+  isMismatched: false,
+  isSignedOut: false,
+};
+
+interface AuthSourceSnapshot {
+  readonly effectiveAccountId: string | null | undefined;
+  readonly identityAccountId: string | null | undefined;
+  readonly mismatched: boolean;
+  readonly sessionAccountId: string | null | undefined;
+  readonly sessionId: string | null | undefined;
+  readonly signedOut: boolean;
+}
+
+interface PulseAuthOwnership {
+  readonly accountId: string | undefined;
+  readonly authEpoch: number;
+  readonly client: TeamHubClient;
+  readonly sentinelToken: number;
+  readonly sessionId: string | undefined;
+  readonly tenantId: string;
+}
+
+interface PulseRefreshExtra {
+  readonly mutationEpoch: number;
+  readonly refreshSeq: number;
+}
+
 interface PulseClientCoordinator {
   authEpoch: number;
+  authMismatched: boolean;
+  authSignedOut: boolean;
   hasAuthenticatedSignal: boolean;
   lastClient: TeamHubClient | null;
-  lastKnownAccountId: string | undefined;
+  lastCommittedCuration: Map<
+    string,
+    { readonly data: PersonalPulseCuration; readonly mutationEpoch: number }
+  >;
+  lastKnownEffectiveAccountId: string | undefined;
+  lastKnownIdentityAccountId: string | undefined;
+  lastKnownSessionAccountId: string | undefined;
   lastKnownSessionId: string | undefined;
   listeners: Set<() => void>;
   mountedUsers: number;
@@ -145,14 +189,15 @@ interface PulseClientCoordinator {
   refreshSeqs: Map<string, number>;
   seenSignOutGeneration: number;
   sentinelToken: number | null;
+  snapshot: PulseAuthStatusSnapshot;
   teardownActiveHooks: (() => void) | null;
 }
 
-interface PulseWriteGuard {
-  readonly authEpoch: number;
-  readonly mutationEpoch: number;
-  readonly refreshSeq: number;
-  readonly sentinelToken: number;
+class PulseAuthOwnershipError extends Error {
+  constructor(message = "Session changed") {
+    super(message);
+    this.name = "PulseAuthOwnershipError";
+  }
 }
 
 const coordinators = new WeakMap<QueryClient, PulseClientCoordinator>();
@@ -174,9 +219,14 @@ function getCoordinator(queryClient: QueryClient): PulseClientCoordinator {
   if (!coord) {
     coord = {
       authEpoch: 1,
+      authMismatched: false,
+      authSignedOut: false,
       hasAuthenticatedSignal: false,
       lastClient: null,
-      lastKnownAccountId: undefined,
+      lastCommittedCuration: new Map(),
+      lastKnownEffectiveAccountId: undefined,
+      lastKnownIdentityAccountId: undefined,
+      lastKnownSessionAccountId: undefined,
       lastKnownSessionId: undefined,
       listeners: new Set(),
       mountedUsers: 0,
@@ -184,6 +234,7 @@ function getCoordinator(queryClient: QueryClient): PulseClientCoordinator {
       refreshSeqs: new Map(),
       seenSignOutGeneration: globalSignOutGeneration,
       sentinelToken: null,
+      snapshot: DEFAULT_AUTH_STATUS_SNAPSHOT,
       teardownActiveHooks: null,
     };
     coordinators.set(queryClient, coord);
@@ -202,10 +253,7 @@ function queryKeyMatches(
   return true;
 }
 
-function readAuthSnapshot(queryClient: QueryClient): {
-  readonly accountId: string | null | undefined;
-  readonly sessionId: string | null | undefined;
-} {
+function readAuthSnapshot(queryClient: QueryClient): AuthSourceSnapshot {
   const session = queryClient.getQueryData<TeamHubSession | null>(
     teamHubSessionQueryKey,
   );
@@ -218,29 +266,74 @@ function readAuthSnapshot(queryClient: QueryClient): {
       : session && typeof session === "object" && typeof session.id === "string"
         ? session.id
         : undefined;
-  const accountId =
-    session === null || identity === null
+  const sessionAccountId =
+    session === null
       ? null
       : typeof session?.account_id === "string"
         ? session.account_id
         : typeof session?.identity?.account?.id === "string"
           ? session.identity.account.id
-          : typeof identity?.account?.id === "string"
-            ? identity.account.id
-            : undefined;
-  return { accountId, sessionId };
+          : undefined;
+  const identityAccountId =
+    identity === null
+      ? null
+      : typeof identity?.account?.id === "string"
+        ? identity.account.id
+        : undefined;
+  const signedOut =
+    sessionId === null ||
+    sessionAccountId === null ||
+    identityAccountId === null;
+  const mismatched =
+    !signedOut &&
+    sessionAccountId !== undefined &&
+    identityAccountId !== undefined &&
+    sessionAccountId !== identityAccountId;
+  const effectiveAccountId =
+    signedOut || mismatched
+      ? null
+      : (sessionAccountId ?? identityAccountId ?? undefined);
+  return {
+    effectiveAccountId,
+    identityAccountId,
+    mismatched,
+    sessionAccountId,
+    sessionId,
+    signedOut,
+  };
 }
 
 function advanceEpoch(coord: PulseClientCoordinator, clearKnownAuth: boolean) {
   coord.authEpoch += 1;
   coord.mutationEpochs.clear();
   coord.refreshSeqs.clear();
+  coord.lastCommittedCuration.clear();
   coord.sentinelToken = null;
   if (clearKnownAuth) {
+    coord.authMismatched = false;
     coord.hasAuthenticatedSignal = false;
-    coord.lastKnownAccountId = undefined;
+    coord.lastKnownEffectiveAccountId = undefined;
+    coord.lastKnownIdentityAccountId = undefined;
+    coord.lastKnownSessionAccountId = undefined;
     coord.lastKnownSessionId = undefined;
   }
+}
+
+function syncCoordinatorSnapshot(
+  coord: PulseClientCoordinator,
+): PulseAuthStatusSnapshot {
+  if (
+    coord.snapshot.authEpoch !== coord.authEpoch ||
+    coord.snapshot.isMismatched !== coord.authMismatched ||
+    coord.snapshot.isSignedOut !== coord.authSignedOut
+  ) {
+    coord.snapshot = {
+      authEpoch: coord.authEpoch,
+      isMismatched: coord.authMismatched,
+      isSignedOut: coord.authSignedOut,
+    };
+  }
+  return coord.snapshot;
 }
 
 function notifyListeners(coord: PulseClientCoordinator) {
@@ -250,27 +343,30 @@ function notifyListeners(coord: PulseClientCoordinator) {
 }
 
 /**
- * Synchronously reconciles the per-QueryClient authEpoch without side effects
- * on TanStack Query caches (safe to call from render / getSnapshot).
+ * Synchronously reconciles the per-QueryClient authEpoch & auth status without
+ * side effects on TanStack Query caches (safe to call from render / getSnapshot).
  *
  * Anti-regression rules:
- * - `undefined` (unloaded or 300s GC eviction) preserves `lastKnownSessionId`
- *   and `lastKnownAccountId` on the SAME `authEpoch`.
+ * - `undefined` (unloaded or 300s GC eviction) preserves `lastKnown*` on the
+ *   SAME `authEpoch`.
  * - Initial `undefined -> s1` hydration records `lastKnown*` on the SAME `authEpoch`.
  * - Explicit `null` sign-out, `queryClient.clear()`, `clearTeamHubQueries()`,
- *   `beginTeamHubSignOut()`, real session/account ID changes, or runtime client
- *   swaps advance `authEpoch`.
+ *   `beginTeamHubSignOut()`, runtime client swaps, independent changes on either
+ *   session or identity queries, or session/identity account disagreement
+ *   immediately advance `authEpoch` and suspend mismatched/signed-out writes.
  */
-function reconcileAuthEpoch(
+function reconcileAuthStatus(
   queryClient: QueryClient,
   runtime: TeamHubRuntime | null,
   options: {
     readonly notify: boolean;
     readonly trackRuntimeClient?: boolean;
   },
-): number {
+): PulseAuthStatusSnapshot {
   const coord = getCoordinator(queryClient);
   const prevEpoch = coord.authEpoch;
+  const prevMismatched = coord.authMismatched;
+  const prevSignedOut = coord.authSignedOut;
 
   if (coord.seenSignOutGeneration !== globalSignOutGeneration) {
     coord.seenSignOutGeneration = globalSignOutGeneration;
@@ -295,48 +391,103 @@ function reconcileAuthEpoch(
     coord.lastClient = nextClient;
   }
 
-  const { accountId, sessionId } = readAuthSnapshot(queryClient);
+  const snap = readAuthSnapshot(queryClient);
+  coord.authSignedOut = snap.signedOut;
 
-  if (sessionId === null || accountId === null) {
+  if (snap.signedOut) {
     if (
       coord.hasAuthenticatedSignal ||
+      coord.authMismatched ||
       coord.lastKnownSessionId !== undefined ||
-      coord.lastKnownAccountId !== undefined
+      coord.lastKnownSessionAccountId !== undefined ||
+      coord.lastKnownIdentityAccountId !== undefined ||
+      coord.lastKnownEffectiveAccountId !== undefined
     ) {
       advanceEpoch(coord, true);
     }
-  } else {
-    const sessionChanged =
-      coord.lastKnownSessionId !== undefined &&
-      sessionId !== undefined &&
-      sessionId !== coord.lastKnownSessionId;
-    const accountChanged =
-      coord.lastKnownAccountId !== undefined &&
-      accountId !== undefined &&
-      accountId !== coord.lastKnownAccountId;
-
-    if (sessionChanged || accountChanged) {
+    coord.authMismatched = false;
+  } else if (snap.mismatched) {
+    const mismatchChanged =
+      !coord.authMismatched ||
+      snap.sessionId !== coord.lastKnownSessionId ||
+      snap.sessionAccountId !== coord.lastKnownSessionAccountId ||
+      snap.identityAccountId !== coord.lastKnownIdentityAccountId;
+    if (mismatchChanged) {
       advanceEpoch(coord, false);
-      coord.lastKnownSessionId = sessionId;
-      coord.lastKnownAccountId = accountId;
+      coord.authMismatched = true;
+      coord.hasAuthenticatedSignal = true;
+      coord.lastKnownSessionId = snap.sessionId ?? undefined;
+      coord.lastKnownSessionAccountId = snap.sessionAccountId ?? undefined;
+      coord.lastKnownIdentityAccountId = snap.identityAccountId ?? undefined;
+      coord.lastKnownEffectiveAccountId = undefined;
+    }
+  } else {
+    const wasMismatched = coord.authMismatched;
+    const sessionIdChanged =
+      coord.lastKnownSessionId !== undefined &&
+      snap.sessionId !== undefined &&
+      snap.sessionId !== coord.lastKnownSessionId;
+    const sessionAccountChanged =
+      coord.lastKnownSessionAccountId !== undefined &&
+      snap.sessionAccountId !== undefined &&
+      snap.sessionAccountId !== coord.lastKnownSessionAccountId;
+    const identityAccountChanged =
+      coord.lastKnownIdentityAccountId !== undefined &&
+      snap.identityAccountId !== undefined &&
+      snap.identityAccountId !== coord.lastKnownIdentityAccountId;
+    const effectiveAccountChanged =
+      coord.lastKnownEffectiveAccountId !== undefined &&
+      snap.effectiveAccountId !== undefined &&
+      snap.effectiveAccountId !== coord.lastKnownEffectiveAccountId;
+
+    if (
+      wasMismatched ||
+      sessionIdChanged ||
+      sessionAccountChanged ||
+      identityAccountChanged ||
+      effectiveAccountChanged
+    ) {
+      advanceEpoch(coord, false);
+      coord.authMismatched = false;
+      coord.lastKnownSessionId = snap.sessionId ?? undefined;
+      coord.lastKnownSessionAccountId = snap.sessionAccountId ?? undefined;
+      coord.lastKnownIdentityAccountId = snap.identityAccountId ?? undefined;
+      coord.lastKnownEffectiveAccountId = snap.effectiveAccountId ?? undefined;
       coord.hasAuthenticatedSignal =
-        sessionId !== undefined || accountId !== undefined;
+        snap.sessionId !== undefined ||
+        snap.sessionAccountId !== undefined ||
+        snap.identityAccountId !== undefined;
     } else {
-      if (sessionId !== undefined) {
-        coord.lastKnownSessionId = sessionId;
+      if (snap.sessionId !== undefined) {
+        coord.lastKnownSessionId = snap.sessionId ?? undefined;
         coord.hasAuthenticatedSignal = true;
       }
-      if (accountId !== undefined) {
-        coord.lastKnownAccountId = accountId;
+      if (snap.sessionAccountId !== undefined) {
+        coord.lastKnownSessionAccountId = snap.sessionAccountId ?? undefined;
+        coord.hasAuthenticatedSignal = true;
+      }
+      if (snap.identityAccountId !== undefined) {
+        coord.lastKnownIdentityAccountId = snap.identityAccountId ?? undefined;
+        coord.hasAuthenticatedSignal = true;
+      }
+      if (snap.effectiveAccountId !== undefined) {
+        coord.lastKnownEffectiveAccountId =
+          snap.effectiveAccountId ?? undefined;
         coord.hasAuthenticatedSignal = true;
       }
     }
   }
 
-  if (options.notify && coord.authEpoch !== prevEpoch) {
+  const nextSnapshot = syncCoordinatorSnapshot(coord);
+  if (
+    options.notify &&
+    (coord.authEpoch !== prevEpoch ||
+      coord.authMismatched !== prevMismatched ||
+      coord.authSignedOut !== prevSignedOut)
+  ) {
     notifyListeners(coord);
   }
-  return coord.authEpoch;
+  return nextSnapshot;
 }
 
 function ensureSentinelInstalled(
@@ -379,18 +530,16 @@ function readMutationEpoch(
   );
 }
 
-function bumpMutationEpoch(
-  queryClient: QueryClient,
-  runtime: TeamHubRuntime | null,
+function bumpMutationEpochValue(
+  coord: PulseClientCoordinator,
+  authEpoch: number,
   tenantId: string,
   domain: PulseDomain,
-): { readonly authEpoch: number; readonly sentinelToken: number } {
-  const authEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
-  const coord = getCoordinator(queryClient);
-  const sentinelToken = ensureSentinelInstalled(queryClient, coord);
+): number {
   const key = domainScopeKey(authEpoch, tenantId, domain);
-  coord.mutationEpochs.set(key, (coord.mutationEpochs.get(key) ?? 0) + 1);
-  return { authEpoch, sentinelToken };
+  const next = (coord.mutationEpochs.get(key) ?? 0) + 1;
+  coord.mutationEpochs.set(key, next);
+  return next;
 }
 
 function bumpRefreshSeq(
@@ -405,74 +554,14 @@ function bumpRefreshSeq(
   return next;
 }
 
-function captureRefreshWriteGuard(
-  queryClient: QueryClient,
-  runtime: TeamHubRuntime | null,
-  tenantId: string,
-  domain: PulseDomain,
-): PulseWriteGuard {
-  const authEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
-  const coord = getCoordinator(queryClient);
-  const sentinelToken = ensureSentinelInstalled(queryClient, coord);
-  const mutationEpoch = readMutationEpoch(coord, authEpoch, tenantId, domain);
-  const refreshSeq = bumpRefreshSeq(coord, authEpoch, tenantId, domain);
-  return { authEpoch, mutationEpoch, refreshSeq, sentinelToken };
-}
-
-function isRefreshWriteStillValid(
-  queryClient: QueryClient,
-  runtime: TeamHubRuntime | null,
-  tenantId: string,
-  domain: PulseDomain,
-  guard: PulseWriteGuard,
-): boolean {
-  const liveEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
-  const coord = getCoordinator(queryClient);
-  if (
-    runtime?.client &&
-    coord.lastClient &&
-    runtime.client !== coord.lastClient
-  ) {
-    return false;
-  }
-  if (liveEpoch !== guard.authEpoch) return false;
-  if (coord.sentinelToken !== guard.sentinelToken) return false;
-  if (
-    readMutationEpoch(coord, liveEpoch, tenantId, domain) !==
-    guard.mutationEpoch
-  ) {
-    return false;
-  }
-  const currentSeq =
-    coord.refreshSeqs.get(domainScopeKey(liveEpoch, tenantId, domain)) ?? 0;
-  return currentSeq === guard.refreshSeq;
-}
-
-function isMutationAuthStillValid(
-  queryClient: QueryClient,
-  runtime: TeamHubRuntime | null,
-  origin: { readonly authEpoch: number; readonly sentinelToken: number },
-): boolean {
-  const liveEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
-  const coord = getCoordinator(queryClient);
-  if (
-    runtime?.client &&
-    coord.lastClient &&
-    runtime.client !== coord.lastClient
-  ) {
-    return false;
-  }
-  return (
-    liveEpoch === origin.authEpoch &&
-    coord.sentinelToken === origin.sentinelToken
-  );
-}
-
 export function getPulseAuthEpoch(
   queryClient: QueryClient,
   runtime: TeamHubRuntime | null,
 ): number {
-  const liveEpoch = reconcileAuthEpoch(queryClient, runtime, { notify: false });
+  const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
+  if (status.isMismatched || status.isSignedOut) {
+    return -1;
+  }
   const coord = getCoordinator(queryClient);
   if (
     runtime?.client &&
@@ -481,7 +570,300 @@ export function getPulseAuthEpoch(
   ) {
     return -1;
   }
-  return liveEpoch;
+  return status.authEpoch;
+}
+
+export function isPulseAuthValidForEpoch(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  expectedEpoch: number,
+  expectedSentinel?: number,
+): boolean {
+  const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
+  if (status.isMismatched || status.isSignedOut) return false;
+  if (status.authEpoch !== expectedEpoch) return false;
+  const coord = getCoordinator(queryClient);
+  if (
+    runtime?.client &&
+    coord.lastClient &&
+    runtime.client !== coord.lastClient
+  ) {
+    return false;
+  }
+  if (
+    expectedSentinel !== undefined &&
+    coord.sentinelToken !== expectedSentinel
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function captureAuthOwnership(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  tenantId: string,
+  expectedAuthEpoch: number,
+): PulseAuthOwnership | null {
+  if (!runtime || !tenantId) return null;
+  const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
+  if (status.isMismatched || status.isSignedOut) return null;
+  if (status.authEpoch !== expectedAuthEpoch) return null;
+  const coord = getCoordinator(queryClient);
+  if (coord.lastClient !== null && coord.lastClient !== runtime.client) {
+    return null;
+  }
+  const snap = readAuthSnapshot(queryClient);
+  if (snap.signedOut || snap.mismatched) return null;
+  const sentinelToken = ensureSentinelInstalled(queryClient, coord);
+  return {
+    accountId: snap.effectiveAccountId ?? coord.lastKnownEffectiveAccountId,
+    authEpoch: status.authEpoch,
+    client: runtime.client,
+    sentinelToken,
+    sessionId: snap.sessionId ?? coord.lastKnownSessionId,
+    tenantId,
+  };
+}
+
+function isAuthOwnershipValid(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  ownership: PulseAuthOwnership | null,
+): boolean {
+  if (!ownership || !runtime) return false;
+  if (runtime.client !== ownership.client) return false;
+  const status = reconcileAuthStatus(queryClient, runtime, { notify: false });
+  if (status.isMismatched || status.isSignedOut) return false;
+  if (status.authEpoch !== ownership.authEpoch) return false;
+  const coord = getCoordinator(queryClient);
+  if (coord.sentinelToken !== ownership.sentinelToken) return false;
+  if (coord.lastClient !== null && coord.lastClient !== ownership.client) {
+    return false;
+  }
+  const snap = readAuthSnapshot(queryClient);
+  if (snap.signedOut || snap.mismatched) return false;
+  if (ownership.accountId !== undefined) {
+    if (
+      snap.effectiveAccountId !== undefined &&
+      snap.effectiveAccountId !== ownership.accountId
+    ) {
+      return false;
+    }
+    if (
+      coord.lastKnownEffectiveAccountId !== undefined &&
+      coord.lastKnownEffectiveAccountId !== ownership.accountId
+    ) {
+      return false;
+    }
+  }
+  if (ownership.sessionId !== undefined) {
+    if (
+      snap.sessionId !== undefined &&
+      snap.sessionId !== ownership.sessionId
+    ) {
+      return false;
+    }
+    if (
+      coord.lastKnownSessionId !== undefined &&
+      coord.lastKnownSessionId !== ownership.sessionId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isRefreshWriteStillValid(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime | null,
+  domain: PulseDomain,
+  ownership: PulseAuthOwnership,
+  extra: PulseRefreshExtra,
+): boolean {
+  if (!isAuthOwnershipValid(queryClient, runtime, ownership)) return false;
+  const coord = getCoordinator(queryClient);
+  if (
+    readMutationEpoch(
+      coord,
+      ownership.authEpoch,
+      ownership.tenantId,
+      domain,
+    ) !== extra.mutationEpoch
+  ) {
+    return false;
+  }
+  const currentSeq =
+    coord.refreshSeqs.get(
+      domainScopeKey(ownership.authEpoch, ownership.tenantId, domain),
+    ) ?? 0;
+  return currentSeq === extra.refreshSeq;
+}
+
+async function runEpochOrderedRead<T>(options: {
+  readonly authEpoch: number;
+  readonly domain: PulseDomain;
+  readonly fetchData: (signal: AbortSignal) => Promise<T>;
+  readonly queryClient: QueryClient;
+  readonly runtime: TeamHubRuntime;
+  readonly signal: AbortSignal;
+  readonly tenantId: string;
+}): Promise<T> {
+  const coord = getCoordinator(options.queryClient);
+  const startSentinel = ensureSentinelInstalled(options.queryClient, coord);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (options.signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    if (
+      !isPulseAuthValidForEpoch(
+        options.queryClient,
+        options.runtime,
+        options.authEpoch,
+        startSentinel,
+      )
+    ) {
+      throw new PulseAuthOwnershipError();
+    }
+    const startMutationEpoch = readMutationEpoch(
+      coord,
+      options.authEpoch,
+      options.tenantId,
+      options.domain,
+    );
+    if (options.domain === "moments" || options.domain === "goals") {
+      bumpRefreshSeq(
+        coord,
+        options.authEpoch,
+        options.tenantId,
+        options.domain,
+      );
+    }
+    const data = await options.fetchData(options.signal);
+    if (options.signal.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    if (
+      !isPulseAuthValidForEpoch(
+        options.queryClient,
+        options.runtime,
+        options.authEpoch,
+        startSentinel,
+      )
+    ) {
+      throw new PulseAuthOwnershipError();
+    }
+    const endMutationEpoch = readMutationEpoch(
+      coord,
+      options.authEpoch,
+      options.tenantId,
+      options.domain,
+    );
+    if (endMutationEpoch === startMutationEpoch) {
+      return data;
+    }
+  }
+  throw new DOMException("Superseded read", "AbortError");
+}
+
+async function commitDomainMutation(
+  queryClient: QueryClient,
+  runtime: TeamHubRuntime,
+  ownership: PulseAuthOwnership,
+  domains: readonly PulseDomain[],
+  options?: {
+    readonly afterCancel?: () => void;
+    readonly extraInvalidationKeys?: readonly (readonly unknown[])[];
+  },
+): Promise<boolean> {
+  if (!isAuthOwnershipValid(queryClient, runtime, ownership)) return false;
+  const coord = getCoordinator(queryClient);
+  for (const domain of domains) {
+    bumpMutationEpochValue(
+      coord,
+      ownership.authEpoch,
+      ownership.tenantId,
+      domain,
+    );
+  }
+  await Promise.all(
+    domains.map((domain) =>
+      queryClient.cancelQueries({
+        queryKey: [
+          "personal-pulse",
+          domain,
+          ownership.tenantId,
+          ownership.authEpoch,
+        ],
+      }),
+    ),
+  );
+  if (!isAuthOwnershipValid(queryClient, runtime, ownership)) return false;
+  options?.afterCancel?.();
+  for (const domain of domains) {
+    void queryClient.invalidateQueries({
+      queryKey: [
+        "personal-pulse",
+        domain,
+        ownership.tenantId,
+        ownership.authEpoch,
+      ],
+    });
+  }
+  for (const extraKey of options?.extraInvalidationKeys ?? []) {
+    void queryClient.invalidateQueries({ queryKey: extraKey });
+  }
+  return true;
+}
+
+function patchCachedGoalLists(
+  queryClient: QueryClient,
+  tenantId: string,
+  authEpoch: number,
+  change:
+    | { readonly kind: "delete"; readonly goalId: string }
+    | { readonly goal: PersonalGoal; readonly kind: "upsert" },
+): void {
+  const entries = queryClient.getQueriesData<PersonalGoalListResponse>({
+    queryKey: ["personal-pulse", "goals", tenantId, authEpoch],
+  });
+  for (const [queryKey, cached] of entries) {
+    if (!cached || !Array.isArray(cached.items)) continue;
+    const meta = queryKey[4] as
+      | { readonly status?: GoalStatusFilter }
+      | undefined;
+    const filterStatus: GoalStatusFilter = meta?.status ?? "all";
+    const prevItems = cached.items.filter(
+      (item): item is PersonalGoal =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof item.id === "string",
+    );
+    let nextItems: PersonalGoal[];
+    if (change.kind === "delete") {
+      nextItems = prevItems.filter((item) => item.id !== change.goalId);
+    } else {
+      const target = change.goal;
+      const matchesBucket =
+        filterStatus === "all" || filterStatus === target.status;
+      const existingIdx = prevItems.findIndex((item) => item.id === target.id);
+      if (matchesBucket) {
+        if (existingIdx >= 0) {
+          nextItems = prevItems.map((item, idx) =>
+            idx === existingIdx ? target : item,
+          );
+        } else {
+          nextItems = [target, ...prevItems];
+        }
+      } else {
+        nextItems = prevItems.filter((item) => item.id !== target.id);
+      }
+    }
+    queryClient.setQueryData<PersonalGoalListResponse>(queryKey, {
+      ...cached,
+      items: nextItems,
+    });
+  }
 }
 
 function retainPulseClientHooks(
@@ -504,10 +886,10 @@ function retainPulseClientHooks(
       { enabled: false, queryKey: teamHubIdentityQueryKey },
     );
     const unsubSession = sessionObserver.subscribe(() => {
-      reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+      reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
     });
     const unsubIdentity = identityObserver.subscribe(() => {
-      reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+      reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
     });
     const unsubCache = queryClient.getQueryCache().subscribe((event) => {
       const key = event.query.queryKey;
@@ -515,7 +897,7 @@ function retainPulseClientHooks(
         event.type === "removed" &&
         queryKeyMatches(key, PULSE_SENTINEL_QUERY_KEY)
       ) {
-        reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+        reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
         ensureSentinelInstalled(queryClient, coord);
         return;
       }
@@ -524,11 +906,11 @@ function retainPulseClientHooks(
         (queryKeyMatches(key, teamHubSessionQueryKey) ||
           queryKeyMatches(key, teamHubIdentityQueryKey))
       ) {
-        reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+        reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
       }
     });
     const onSignOut = () => {
-      reconcileAuthEpoch(queryClient, getRuntime(), { notify: true });
+      reconcileAuthStatus(queryClient, getRuntime(), { notify: true });
     };
     activeSignOutNotifiers.add(onSignOut);
 
@@ -550,7 +932,7 @@ function retainPulseClientHooks(
   };
 }
 
-export function usePulseAuthEpoch(): number {
+export function usePulseAuthStatus(): PulseAuthStatusSnapshot {
   const queryClient = useQueryClient();
   const runtime = useOptionalTeamHubRuntime();
   const runtimeRef = useRef(runtime);
@@ -577,14 +959,155 @@ export function usePulseAuthEpoch(): number {
 
   const getSnapshot = useCallback(
     () =>
-      reconcileAuthEpoch(queryClient, runtime, {
+      reconcileAuthStatus(queryClient, runtime, {
         notify: false,
         trackRuntimeClient: true,
       }),
     [queryClient, runtime],
   );
 
-  return useSyncExternalStore(subscribe, getSnapshot, () => 1);
+  return useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    () => DEFAULT_AUTH_STATUS_SNAPSHOT,
+  );
+}
+
+export function usePulseAuthEpoch(): number {
+  return usePulseAuthStatus().authEpoch;
+}
+
+interface OwnedMutationEnvelope<TInput, TExtra> {
+  readonly extra: TExtra;
+  readonly input: TInput;
+  readonly ownership: PulseAuthOwnership;
+}
+
+type OwnedMutateArgs<TData, TInput> = undefined extends TInput
+  ? [input?: TInput, options?: MutateOptions<TData, Error, TInput, unknown>]
+  : [input: TInput, options?: MutateOptions<TData, Error, TInput, unknown>];
+
+function wrapOwnedMutateOptions<TData, TInput, TExtra>(
+  callOptions?: MutateOptions<TData, Error, TInput, unknown>,
+):
+  | MutateOptions<TData, Error, OwnedMutationEnvelope<TInput, TExtra>, unknown>
+  | undefined {
+  if (!callOptions) return undefined;
+  return {
+    onError: callOptions.onError
+      ? (error, env, onMutateResult, context) =>
+          callOptions.onError?.(error, env.input, onMutateResult, context)
+      : undefined,
+    onSettled: callOptions.onSettled
+      ? (data, error, env, onMutateResult, context) =>
+          callOptions.onSettled?.(
+            data,
+            error,
+            env.input,
+            onMutateResult,
+            context,
+          )
+      : undefined,
+    onSuccess: callOptions.onSuccess
+      ? (data, env, onMutateResult, context) =>
+          callOptions.onSuccess?.(data, env.input, onMutateResult, context)
+      : undefined,
+  };
+}
+
+function useAuthOwnedMutation<TData, TInput = void, TExtra = undefined>(
+  tenantId: string,
+  fn: (
+    input: TInput,
+    ownership: PulseAuthOwnership,
+    runtime: TeamHubRuntime,
+    extra: TExtra,
+  ) => Promise<TData>,
+  options?: {
+    readonly captureExtra?: (
+      ownership: PulseAuthOwnership,
+      queryClient: QueryClient,
+    ) => TExtra;
+  },
+) {
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const authStatus = usePulseAuthStatus();
+  const runtimeRef = useRef(runtime);
+
+  useEffect(() => {
+    runtimeRef.current = runtime;
+  }, [runtime]);
+
+  const baseMutation = useMutation<
+    TData,
+    Error,
+    OwnedMutationEnvelope<TInput, TExtra>
+  >({
+    mutationFn: async (envelope) => {
+      const liveRuntime = runtimeRef.current;
+      if (
+        !liveRuntime ||
+        !isAuthOwnershipValid(queryClient, liveRuntime, envelope.ownership)
+      ) {
+        throw new PulseAuthOwnershipError();
+      }
+      return await fn(
+        envelope.input,
+        envelope.ownership,
+        liveRuntime,
+        envelope.extra,
+      );
+    },
+  });
+
+  const { mutate: baseMutate, mutateAsync: baseMutateAsync } = baseMutation;
+  const captureExtra = options?.captureExtra;
+
+  function buildEnvelope(
+    input: TInput,
+  ): OwnedMutationEnvelope<TInput, TExtra> | null {
+    const ownership = captureAuthOwnership(
+      queryClient,
+      runtime,
+      tenantId,
+      authStatus.authEpoch,
+    );
+    if (!ownership) return null;
+    const extra = captureExtra
+      ? captureExtra(ownership, queryClient)
+      : (undefined as TExtra);
+    return { extra, input, ownership };
+  }
+
+  const mutate = (...args: OwnedMutateArgs<TData, TInput>): void => {
+    const input = args[0] as TInput;
+    const callOptions = args[1];
+    const envelope = buildEnvelope(input);
+    if (!envelope) {
+      return;
+    }
+    baseMutate(envelope, wrapOwnedMutateOptions(callOptions));
+  };
+
+  const mutateAsync = (
+    ...args: OwnedMutateArgs<TData, TInput>
+  ): Promise<TData> => {
+    const input = args[0] as TInput;
+    const callOptions = args[1];
+    const envelope = buildEnvelope(input);
+    if (!envelope) {
+      return Promise.reject(new PulseAuthOwnershipError());
+    }
+    return baseMutateAsync(envelope, wrapOwnedMutateOptions(callOptions));
+  };
+
+  return {
+    ...baseMutation,
+    mutate,
+    mutateAsync,
+    variables: baseMutation.variables?.input,
+  };
 }
 
 export function momentsEditionQueryKey(
@@ -665,9 +1188,11 @@ export function useMomentsEdition(
 ) {
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  const authEpoch = usePulseAuthEpoch();
+  const authStatus = usePulseAuthStatus();
+  const authEpoch = authStatus.authEpoch;
   const { language } = useTranslation();
   const effectiveDay = day ?? dayKey(new Date());
+  const expectedDayKey = day ?? "today";
   const pollGeneration = options?.pollGeneration ?? 0;
   const pollScope = `${authEpoch}:${tenantId}:${effectiveDay}:${language}:${pollGeneration}`;
   const pollTrackerRef = useRef<{ scope: string; startedAt: number | null }>({
@@ -677,41 +1202,57 @@ export function useMomentsEdition(
   const [timedOutScope, setTimedOutScope] = useState<string | null>(null);
 
   const query = useQuery({
-    enabled: Boolean(runtime && tenantId),
+    enabled:
+      Boolean(runtime && tenantId) &&
+      !authStatus.isMismatched &&
+      !authStatus.isSignedOut,
     placeholderData: (
       previousData: PersonalMomentsEdition | undefined,
       previousQuery,
-    ) =>
-      previousQuery?.queryKey[2] === tenantId &&
-      previousQuery?.queryKey[3] === authEpoch
-        ? previousData
-        : undefined,
+    ) => {
+      if (
+        previousQuery?.queryKey[2] !== tenantId ||
+        previousQuery?.queryKey[3] !== authEpoch
+      ) {
+        return undefined;
+      }
+      const prevMeta = previousQuery.queryKey[4] as
+        | { readonly day?: string }
+        | undefined;
+      return prevMeta?.day === expectedDayKey ? previousData : undefined;
+    },
     queryFn: async ({ signal }) => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      const coord = getCoordinator(queryClient);
-      ensureSentinelInstalled(queryClient, coord);
-      bumpRefreshSeq(coord, authEpoch, tenantId, "moments");
-      return await teamHubData(
-        runtime.client.api.GET(
-          "/v0/tenants/{tenantId}/personal-pulse/moments",
-          {
-            params: {
-              path: { tenantId },
-              query: {
-                category,
-                day: effectiveDay,
-                include_hidden: includeHidden || undefined,
-                locale: language,
-                refresh: false,
-                tz_offset_minutes: localTimezoneOffsetMinutes(),
+      return await runEpochOrderedRead({
+        authEpoch,
+        domain: "moments",
+        fetchData: async (abortSignal) =>
+          await teamHubData(
+            runtime.client.api.GET(
+              "/v0/tenants/{tenantId}/personal-pulse/moments",
+              {
+                params: {
+                  path: { tenantId },
+                  query: {
+                    category,
+                    day: effectiveDay,
+                    include_hidden: includeHidden || undefined,
+                    locale: language,
+                    refresh: false,
+                    tz_offset_minutes: localTimezoneOffsetMinutes(),
+                  },
+                },
+                signal: abortSignal,
               },
-            },
-            signal,
-          },
-        ),
-      );
+            ),
+          ),
+        queryClient,
+        runtime,
+        signal,
+        tenantId,
+      });
     },
     queryKey: momentsEditionQueryKey(
       tenantId,
@@ -756,27 +1297,19 @@ export function useMomentsEdition(
 }
 
 export function useRefreshMomentsEdition(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input: {
+  return useAuthOwnedMutation<
+    PersonalMomentsEdition,
+    {
       category?: MomentsCategoryFilter;
       day?: string;
       includeHidden?: boolean;
       locale?: string;
-    }): Promise<PersonalMomentsEdition> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const guard = captureRefreshWriteGuard(
-        queryClient,
-        runtime,
-        tenantId,
-        "moments",
-      );
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "moments", tenantId, guard.authEpoch],
-      });
+    },
+    PulseRefreshExtra
+  >(
+    tenantId,
+    async (input, ownership, runtime, extra) => {
       const category = input.category ?? "all";
       const effectiveDay = input.day ?? dayKey(new Date());
       const includeHidden = Boolean(input.includeHidden);
@@ -803,45 +1336,70 @@ export function useRefreshMomentsEdition(tenantId: string) {
         isRefreshWriteStillValid(
           queryClient,
           runtime,
-          tenantId,
           "moments",
-          guard,
+          ownership,
+          extra,
         )
       ) {
-        queryClient.setQueryData(
-          momentsEditionQueryKey(
+        await queryClient.cancelQueries({
+          queryKey: [
+            "personal-pulse",
+            "moments",
             tenantId,
-            category,
-            input.day,
-            includeHidden,
-            locale,
-            guard.authEpoch,
-          ),
-          edition,
-        );
+            ownership.authEpoch,
+          ],
+        });
+        if (
+          isRefreshWriteStillValid(
+            queryClient,
+            runtime,
+            "moments",
+            ownership,
+            extra,
+          )
+        ) {
+          queryClient.setQueryData(
+            momentsEditionQueryKey(
+              tenantId,
+              category,
+              input.day,
+              includeHidden,
+              locale,
+              ownership.authEpoch,
+            ),
+            edition,
+          );
+        }
       }
       return edition;
     },
-  });
+    {
+      captureExtra: (ownership, client) => {
+        const coord = getCoordinator(client);
+        return {
+          mutationEpoch: readMutationEpoch(
+            coord,
+            ownership.authEpoch,
+            tenantId,
+            "moments",
+          ),
+          refreshSeq: bumpRefreshSeq(
+            coord,
+            ownership.authEpoch,
+            tenantId,
+            "moments",
+          ),
+        };
+      },
+    },
+  );
 }
 
 export function useMarkMomentsSeen(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (): Promise<MarkPersonalMomentsSeenResponse> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(
-        queryClient,
-        runtime,
-        tenantId,
-        "moments",
-      );
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-      });
+  return useAuthOwnedMutation<MarkPersonalMomentsSeenResponse, void>(
+    tenantId,
+    async (_input, ownership, runtime) => {
       const res = await teamHubData(
         runtime.client.api.POST(
           "/v0/tenants/{tenantId}/personal-pulse/moments/seen",
@@ -850,22 +1408,17 @@ export function useMarkMomentsSeen(tenantId: string) {
           },
         ),
       );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "moments");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
+      await commitDomainMutation(queryClient, runtime, ownership, ["moments"]);
       return res;
     },
-  });
+  );
 }
 
 export function useRecordMomentFeedback(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input: {
+  return useAuthOwnedMutation<
+    PersonalMomentFeedbackResponse,
+    {
       momentKey: string;
       action: PersonalMomentFeedbackAction;
       subjectTitle?: string;
@@ -876,91 +1429,77 @@ export function useRecordMomentFeedback(tenantId: string) {
       snoozeHours?: number;
       topicSignature?: string;
       entityAnchors?: readonly string[];
-    }): Promise<PersonalMomentFeedbackResponse> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(
-        queryClient,
-        runtime,
-        tenantId,
-        "moments",
+    }
+  >(tenantId, async (input, ownership, runtime) => {
+    const topicSignature = input.topicSignature
+      ? truncateQueryCodePoints(
+          input.topicSignature,
+          MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS,
+        )
+      : "";
+    const seenAnchors = new Set<string>();
+    const entityAnchors: string[] = [];
+    for (const entry of input.entityAnchors ?? []) {
+      const truncated = truncateQueryCodePoints(
+        entry,
+        ENTITY_ANCHOR_MAX_CODE_POINTS,
       );
-      const topicSignature = input.topicSignature
-        ? truncateQueryCodePoints(
-            input.topicSignature,
-            QUERY_MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS,
-          )
-        : "";
-      const seenAnchors = new Set<string>();
-      const entityAnchors: string[] = [];
-      for (const entry of input.entityAnchors ?? []) {
-        const truncated = truncateQueryCodePoints(
-          entry,
-          QUERY_ENTITY_ANCHOR_MAX_CODE_POINTS,
-        );
-        if (!truncated) continue;
-        const lower = truncated.toLowerCase();
-        if (seenAnchors.has(lower)) continue;
-        seenAnchors.add(lower);
-        entityAnchors.push(truncated);
-        if (entityAnchors.length >= QUERY_ENTITY_ANCHORS_MAX) break;
-      }
-      const subjectTitle = input.subjectTitle
-        ? truncateQueryCodePoints(
-            input.subjectTitle,
-            QUERY_MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS,
-          ) || undefined
-        : undefined;
-      const ruleText = input.ruleText
-        ? truncateQueryCodePoints(
-            input.ruleText,
-            QUERY_MOMENT_RULE_TEXT_MAX_CODE_POINTS,
-          ) || undefined
-        : undefined;
-      const res = await teamHubData(
-        runtime.client.api.POST(
-          "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
-          {
-            body: {
-              action: input.action,
-              ...(entityAnchors.length > 0
-                ? { entity_anchors: entityAnchors }
-                : {}),
-              locale: getLanguage(),
-              moment_key: input.momentKey,
-              moment_kind: input.momentKind,
-              note: input.note,
-              promote_to_rule: Boolean(input.promoteToRule),
-              rule_text: ruleText,
-              snooze_hours: input.snoozeHours,
-              subject_title: subjectTitle,
-              ...(topicSignature ? { topic_signature: topicSignature } : {}),
-            },
-            params: { path: { tenantId } },
+      if (!truncated) continue;
+      const lower = truncated.toLowerCase();
+      if (seenAnchors.has(lower)) continue;
+      seenAnchors.add(lower);
+      entityAnchors.push(truncated);
+      if (entityAnchors.length >= ENTITY_ANCHORS_MAX) break;
+    }
+    const subjectTitle = input.subjectTitle
+      ? truncateQueryCodePoints(
+          input.subjectTitle,
+          MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS,
+        ) || undefined
+      : undefined;
+    const ruleText = input.ruleText
+      ? truncateQueryCodePoints(
+          input.ruleText,
+          MOMENT_RULE_TEXT_MAX_CODE_POINTS,
+        ) || undefined
+      : undefined;
+    const res = await teamHubData(
+      runtime.client.api.POST(
+        "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+        {
+          body: {
+            action: input.action,
+            ...(entityAnchors.length > 0
+              ? { entity_anchors: entityAnchors }
+              : {}),
+            locale: getLanguage(),
+            moment_key: input.momentKey,
+            moment_kind: input.momentKind,
+            note: input.note,
+            promote_to_rule: Boolean(input.promoteToRule),
+            rule_text: ruleText,
+            snooze_hours: input.snoozeHours,
+            subject_title: subjectTitle,
+            ...(topicSignature ? { topic_signature: topicSignature } : {}),
           },
-        ),
-      );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "moments");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: personalPulseCurationQueryKey(tenantId, origin.authEpoch),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: dreamCurationStatusQueryKey(tenantId, origin.authEpoch),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["teamhub", tenantId, "proactive-rules"],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["teamhub", tenantId, "pocket-notes"],
-        });
-      }
-      return res;
-    },
+          params: { path: { tenantId } },
+        },
+      ),
+    );
+    await commitDomainMutation(
+      queryClient,
+      runtime,
+      ownership,
+      ["moments", "curation"],
+      {
+        extraInvalidationKeys: [
+          dreamCurationStatusQueryKey(tenantId, ownership.authEpoch),
+          ["teamhub", tenantId, "proactive-rules"],
+          ["teamhub", tenantId, "pocket-notes"],
+        ],
+      },
+    );
+    return res;
   });
 }
 
@@ -969,14 +1508,28 @@ export function usePersonalPulseCuration(
   options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
-  const authEpoch = usePulseAuthEpoch();
+  const queryClient = useQueryClient();
+  const authStatus = usePulseAuthStatus();
+  const authEpoch = authStatus.authEpoch;
   return useQuery({
-    enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
+    enabled:
+      Boolean(runtime && tenantId) &&
+      !authStatus.isMismatched &&
+      !authStatus.isSignedOut &&
+      (options?.enabled ?? true),
     queryFn: async ({ signal }) => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      const coord = getCoordinator(queryClient);
+      const startSentinel = ensureSentinelInstalled(queryClient, coord);
+      const startMutationEpoch = readMutationEpoch(
+        coord,
+        authEpoch,
+        tenantId,
+        "curation",
+      );
+      const data = await teamHubData(
         runtime.client.api.GET(
           "/v0/tenants/{tenantId}/personal-pulse/curation",
           {
@@ -985,6 +1538,35 @@ export function usePersonalPulseCuration(
           },
         ),
       );
+      if (signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (
+        !isPulseAuthValidForEpoch(
+          queryClient,
+          runtime,
+          authEpoch,
+          startSentinel,
+        )
+      ) {
+        throw new PulseAuthOwnershipError();
+      }
+      const endMutationEpoch = readMutationEpoch(
+        coord,
+        authEpoch,
+        tenantId,
+        "curation",
+      );
+      if (endMutationEpoch !== startMutationEpoch) {
+        const committed = coord.lastCommittedCuration.get(
+          domainScopeKey(authEpoch, tenantId, "curation"),
+        );
+        if (committed) {
+          return committed.data;
+        }
+        throw new DOMException("Superseded read", "AbortError");
+      }
+      return data;
     },
     queryKey: personalPulseCurationQueryKey(tenantId, authEpoch),
     staleTime: 30_000,
@@ -992,45 +1574,51 @@ export function usePersonalPulseCuration(
 }
 
 export function useUpdatePersonalPulseCuration(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (
-      body: UpdatePersonalPulseCurationRequest,
-    ): Promise<PersonalPulseCuration> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(
-        queryClient,
-        runtime,
+  return useAuthOwnedMutation<
+    PersonalPulseCuration,
+    UpdatePersonalPulseCurationRequest
+  >(tenantId, async (body, ownership, runtime) => {
+    const data = await teamHubData(
+      runtime.client.api.PUT("/v0/tenants/{tenantId}/personal-pulse/curation", {
+        body,
+        params: { path: { tenantId } },
+      }),
+    );
+    if (isAuthOwnershipValid(queryClient, runtime, ownership)) {
+      const coord = getCoordinator(queryClient);
+      const curationEpoch = bumpMutationEpochValue(
+        coord,
+        ownership.authEpoch,
         tenantId,
         "curation",
       );
-      const data = await teamHubData(
-        runtime.client.api.PUT(
-          "/v0/tenants/{tenantId}/personal-pulse/curation",
-          {
-            body,
-            params: { path: { tenantId } },
-          },
-        ),
+      coord.lastCommittedCuration.set(
+        domainScopeKey(ownership.authEpoch, tenantId, "curation"),
+        { data, mutationEpoch: curationEpoch },
       );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "moments");
+      await queryClient.cancelQueries({
+        queryKey: personalPulseCurationQueryKey(tenantId, ownership.authEpoch),
+      });
+      if (isAuthOwnershipValid(queryClient, runtime, ownership)) {
         queryClient.setQueryData(
-          personalPulseCurationQueryKey(tenantId, origin.authEpoch),
+          personalPulseCurationQueryKey(tenantId, ownership.authEpoch),
           data,
         );
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: dreamCurationStatusQueryKey(tenantId, origin.authEpoch),
-        });
+        await commitDomainMutation(
+          queryClient,
+          runtime,
+          ownership,
+          ["moments"],
+          {
+            extraInvalidationKeys: [
+              dreamCurationStatusQueryKey(tenantId, ownership.authEpoch),
+            ],
+          },
+        );
       }
-      return data;
-    },
+    }
+    return data;
   });
 }
 
@@ -1039,9 +1627,15 @@ export function useDreamCurationStatus(
   options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
-  const authEpoch = usePulseAuthEpoch();
+  const authStatus = usePulseAuthStatus();
+  const authEpoch = authStatus.authEpoch;
   return useQuery({
-    enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
+    enabled:
+      Boolean(runtime && tenantId) &&
+      !authStatus.isMismatched &&
+      !authStatus.isSignedOut &&
+      (options?.enabled ?? true),
+    placeholderData: undefined,
     queryFn: async ({ signal }) => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
@@ -1069,10 +1663,16 @@ export function usePersonalIdeas(
   options?: { readonly enabled?: boolean },
 ) {
   const runtime = useOptionalTeamHubRuntime();
-  const authEpoch = usePulseAuthEpoch();
+  const queryClient = useQueryClient();
+  const authStatus = usePulseAuthStatus();
+  const authEpoch = authStatus.authEpoch;
   const { language } = useTranslation();
   return useQuery({
-    enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
+    enabled:
+      Boolean(runtime && tenantId) &&
+      !authStatus.isMismatched &&
+      !authStatus.isSignedOut &&
+      (options?.enabled ?? true),
     placeholderData: (
       previousData: PersonalIdeaListResponse | undefined,
       previousQuery,
@@ -1085,18 +1685,30 @@ export function usePersonalIdeas(
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
-        runtime.client.api.GET("/v0/tenants/{tenantId}/personal-pulse/ideas", {
-          params: {
-            path: { tenantId },
-            query: {
-              locale: language,
-              status,
-            },
-          },
-          signal,
-        }),
-      );
+      return await runEpochOrderedRead({
+        authEpoch,
+        domain: "ideas",
+        fetchData: async (abortSignal) =>
+          await teamHubData(
+            runtime.client.api.GET(
+              "/v0/tenants/{tenantId}/personal-pulse/ideas",
+              {
+                params: {
+                  path: { tenantId },
+                  query: {
+                    locale: language,
+                    status,
+                  },
+                },
+                signal: abortSignal,
+              },
+            ),
+          ),
+        queryClient,
+        runtime,
+        signal,
+        tenantId,
+      });
     },
     queryKey: personalIdeasQueryKey(tenantId, status, language, authEpoch),
     staleTime: 15_000,
@@ -1104,121 +1716,82 @@ export function usePersonalIdeas(
 }
 
 export function useCreatePersonalIdea(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (
-      body: components["schemas"]["CreatePersonalIdeaRequest"],
-    ): Promise<PersonalIdea> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-      const res = await teamHubData(
-        runtime.client.api.POST("/v0/tenants/{tenantId}/personal-pulse/ideas", {
-          body,
-          params: { path: { tenantId } },
-        }),
-      );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
-      return res;
-    },
+  return useAuthOwnedMutation<
+    PersonalIdea,
+    components["schemas"]["CreatePersonalIdeaRequest"]
+  >(tenantId, async (body, ownership, runtime) => {
+    const res = await teamHubData(
+      runtime.client.api.POST("/v0/tenants/{tenantId}/personal-pulse/ideas", {
+        body,
+        params: { path: { tenantId } },
+      }),
+    );
+    await commitDomainMutation(queryClient, runtime, ownership, [
+      "ideas",
+      "moments",
+    ]);
+    return res;
   });
 }
 
 export function useDistillPersonalIdeas(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input?: {
-      forceRefresh?: boolean;
-      locale?: string;
-    }): Promise<DistillPersonalIdeasResponse> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-      const res = await teamHubData(
-        runtime.client.api.POST(
-          "/v0/tenants/{tenantId}/personal-pulse/ideas/distill",
-          {
-            body: {
-              force_refresh: Boolean(input?.forceRefresh),
-              locale: input?.locale ?? getLanguage(),
-            },
-            params: { path: { tenantId } },
+  return useAuthOwnedMutation<
+    DistillPersonalIdeasResponse,
+    { forceRefresh?: boolean; locale?: string } | undefined
+  >(tenantId, async (input, ownership, runtime) => {
+    const res = await teamHubData(
+      runtime.client.api.POST(
+        "/v0/tenants/{tenantId}/personal-pulse/ideas/distill",
+        {
+          body: {
+            force_refresh: Boolean(input?.forceRefresh),
+            locale: input?.locale ?? getLanguage(),
           },
-        ),
-      );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
-      return res;
-    },
+          params: { path: { tenantId } },
+        },
+      ),
+    );
+    await commitDomainMutation(queryClient, runtime, ownership, [
+      "ideas",
+      "moments",
+    ]);
+    return res;
   });
 }
 
 export function useUpdatePersonalIdea(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input: {
+  return useAuthOwnedMutation<
+    PersonalIdea,
+    {
       ideaId: string;
       body: components["schemas"]["UpdatePersonalIdeaRequest"];
-    }): Promise<PersonalIdea> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-      const res = await teamHubData(
-        runtime.client.api.PATCH(
-          "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
-          {
-            body: input.body,
-            params: { path: { ideaId: input.ideaId, tenantId } },
-          },
-        ),
-      );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
-      return res;
-    },
+    }
+  >(tenantId, async (input, ownership, runtime) => {
+    const res = await teamHubData(
+      runtime.client.api.PATCH(
+        "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+        {
+          body: input.body,
+          params: { path: { ideaId: input.ideaId, tenantId } },
+        },
+      ),
+    );
+    await commitDomainMutation(queryClient, runtime, ownership, [
+      "ideas",
+      "moments",
+    ]);
+    return res;
   });
 }
 
 export function useDeletePersonalIdea(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (ideaId: string) => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
-      });
+  return useAuthOwnedMutation<void, string>(
+    tenantId,
+    async (ideaId, ownership, runtime) => {
       await teamHubDone(
         runtime.client.api.DELETE(
           "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
@@ -1227,62 +1800,52 @@ export function useDeletePersonalIdea(tenantId: string) {
           },
         ),
       );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
+      await commitDomainMutation(queryClient, runtime, ownership, [
+        "ideas",
+        "moments",
+      ]);
     },
-  });
+  );
 }
 
 export function usePromoteIdeaToGoal(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input: {
+  return useAuthOwnedMutation<
+    PromotePersonalIdeaResponse,
+    {
       ideaId: string;
       body?: components["schemas"]["PromotePersonalIdeaRequest"];
-    }): Promise<PromotePersonalIdeaResponse> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-      bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-      });
-      const res = await teamHubData(
-        runtime.client.api.POST(
-          "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote",
-          {
-            body: {
-              ...input.body,
-              locale: input.body?.locale ?? getLanguage(),
-            },
-            params: { path: { ideaId: input.ideaId, tenantId } },
+    }
+  >(tenantId, async (input, ownership, runtime) => {
+    const res = await teamHubData(
+      runtime.client.api.POST(
+        "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}/promote",
+        {
+          body: {
+            ...input.body,
+            locale: input.body?.locale ?? getLanguage(),
           },
-        ),
-      );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-        bumpMutationEpoch(queryClient, runtime, tenantId, "ideas");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "ideas", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
-      return res;
-    },
+          params: { path: { ideaId: input.ideaId, tenantId } },
+        },
+      ),
+    );
+    await commitDomainMutation(
+      queryClient,
+      runtime,
+      ownership,
+      ["ideas", "goals", "moments"],
+      {
+        afterCancel: () => {
+          if (res?.goal) {
+            patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
+              goal: res.goal,
+              kind: "upsert",
+            });
+          }
+        },
+      },
+    );
+    return res;
   });
 }
 
@@ -1293,10 +1856,15 @@ export function usePersonalGoals(
 ) {
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  const authEpoch = usePulseAuthEpoch();
+  const authStatus = usePulseAuthStatus();
+  const authEpoch = authStatus.authEpoch;
   const { language } = useTranslation();
   return useQuery({
-    enabled: Boolean(runtime && tenantId) && (options?.enabled ?? true),
+    enabled:
+      Boolean(runtime && tenantId) &&
+      !authStatus.isMismatched &&
+      !authStatus.isSignedOut &&
+      (options?.enabled ?? true),
     placeholderData: (
       previousData: PersonalGoalListResponse | undefined,
       previousQuery,
@@ -1309,21 +1877,30 @@ export function usePersonalGoals(
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      const coord = getCoordinator(queryClient);
-      ensureSentinelInstalled(queryClient, coord);
-      bumpRefreshSeq(coord, authEpoch, tenantId, "goals");
-      return await teamHubData(
-        runtime.client.api.GET("/v0/tenants/{tenantId}/personal-pulse/goals", {
-          params: {
-            path: { tenantId },
-            query: {
-              locale: language,
-              status,
-            },
-          },
-          signal,
-        }),
-      );
+      return await runEpochOrderedRead({
+        authEpoch,
+        domain: "goals",
+        fetchData: async (abortSignal) =>
+          await teamHubData(
+            runtime.client.api.GET(
+              "/v0/tenants/{tenantId}/personal-pulse/goals",
+              {
+                params: {
+                  path: { tenantId },
+                  query: {
+                    locale: language,
+                    status,
+                  },
+                },
+                signal: abortSignal,
+              },
+            ),
+          ),
+        queryClient,
+        runtime,
+        signal,
+        tenantId,
+      });
     },
     queryKey: personalGoalsQueryKey(tenantId, status, language, authEpoch),
     staleTime: 15_000,
@@ -1331,25 +1908,14 @@ export function usePersonalGoals(
 }
 
 export function useRefreshPersonalGoals(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input?: {
-      status?: GoalStatusFilter;
-      locale?: string;
-    }): Promise<PersonalGoalListResponse> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const guard = captureRefreshWriteGuard(
-        queryClient,
-        runtime,
-        tenantId,
-        "goals",
-      );
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "goals", tenantId, guard.authEpoch],
-      });
+  return useAuthOwnedMutation<
+    PersonalGoalListResponse,
+    { status?: GoalStatusFilter; locale?: string } | undefined,
+    PulseRefreshExtra
+  >(
+    tenantId,
+    async (input, ownership, runtime, extra) => {
       const status = input?.status ?? "all";
       const locale = input?.locale ?? getLanguage();
       const response = await teamHubData(
@@ -1365,102 +1931,132 @@ export function useRefreshPersonalGoals(tenantId: string) {
         }),
       );
       if (
-        isRefreshWriteStillValid(queryClient, runtime, tenantId, "goals", guard)
+        isRefreshWriteStillValid(
+          queryClient,
+          runtime,
+          "goals",
+          ownership,
+          extra,
+        )
       ) {
-        queryClient.setQueryData(
-          personalGoalsQueryKey(tenantId, status, locale, guard.authEpoch),
-          response,
-        );
+        await queryClient.cancelQueries({
+          queryKey: ["personal-pulse", "goals", tenantId, ownership.authEpoch],
+        });
+        if (
+          isRefreshWriteStillValid(
+            queryClient,
+            runtime,
+            "goals",
+            ownership,
+            extra,
+          )
+        ) {
+          queryClient.setQueryData(
+            personalGoalsQueryKey(
+              tenantId,
+              status,
+              locale,
+              ownership.authEpoch,
+            ),
+            response,
+          );
+        }
       }
       return response;
     },
-  });
+    {
+      captureExtra: (ownership, client) => {
+        const coord = getCoordinator(client);
+        return {
+          mutationEpoch: readMutationEpoch(
+            coord,
+            ownership.authEpoch,
+            tenantId,
+            "goals",
+          ),
+          refreshSeq: bumpRefreshSeq(
+            coord,
+            ownership.authEpoch,
+            tenantId,
+            "goals",
+          ),
+        };
+      },
+    },
+  );
 }
 
 export function useCreatePersonalGoal(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (
-      body: components["schemas"]["CreatePersonalGoalRequest"],
-    ): Promise<PersonalGoal> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-      });
-      const res = await teamHubData(
-        runtime.client.api.POST("/v0/tenants/{tenantId}/personal-pulse/goals", {
-          body,
-          params: { path: { tenantId } },
-        }),
-      );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
-      return res;
-    },
+  return useAuthOwnedMutation<
+    PersonalGoal,
+    components["schemas"]["CreatePersonalGoalRequest"]
+  >(tenantId, async (body, ownership, runtime) => {
+    const res = await teamHubData(
+      runtime.client.api.POST("/v0/tenants/{tenantId}/personal-pulse/goals", {
+        body,
+        params: { path: { tenantId } },
+      }),
+    );
+    await commitDomainMutation(
+      queryClient,
+      runtime,
+      ownership,
+      ["goals", "moments"],
+      {
+        afterCancel: () => {
+          patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
+            goal: res,
+            kind: "upsert",
+          });
+        },
+      },
+    );
+    return res;
   });
 }
 
 export function useUpdatePersonalGoal(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input: {
+  return useAuthOwnedMutation<
+    PersonalGoal,
+    {
       goalId: string;
       body: components["schemas"]["UpdatePersonalGoalRequest"];
-    }): Promise<PersonalGoal> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-      });
-      const res = await teamHubData(
-        runtime.client.api.PATCH(
-          "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
-          {
-            body: input.body,
-            params: { path: { goalId: input.goalId, tenantId } },
-          },
-        ),
-      );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
-      return res;
-    },
+    }
+  >(tenantId, async (input, ownership, runtime) => {
+    const res = await teamHubData(
+      runtime.client.api.PATCH(
+        "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+        {
+          body: input.body,
+          params: { path: { goalId: input.goalId, tenantId } },
+        },
+      ),
+    );
+    await commitDomainMutation(
+      queryClient,
+      runtime,
+      ownership,
+      ["goals", "moments"],
+      {
+        afterCancel: () => {
+          patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
+            goal: res,
+            kind: "upsert",
+          });
+        },
+      },
+    );
+    return res;
   });
 }
 
 export function useDeletePersonalGoal(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (goalId: string) => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-      });
+  return useAuthOwnedMutation<void, string>(
+    tenantId,
+    async (goalId, ownership, runtime) => {
       await teamHubDone(
         runtime.client.api.DELETE(
           "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
@@ -1469,17 +2065,22 @@ export function useDeletePersonalGoal(tenantId: string) {
           },
         ),
       );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-      }
+      await commitDomainMutation(
+        queryClient,
+        runtime,
+        ownership,
+        ["goals", "moments"],
+        {
+          afterCancel: () => {
+            patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
+              goalId,
+              kind: "delete",
+            });
+          },
+        },
+      );
     },
-  });
+  );
 }
 
 /**
@@ -1487,30 +2088,17 @@ export function useDeletePersonalGoal(tenantId: string) {
  * Used both for "Have assistant do it" on Ideas/Moments and coaching on Goals.
  */
 export function useSendToAnotherMe(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (text: string): Promise<{ roomId: string }> => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const originEpoch = reconcileAuthEpoch(queryClient, runtime, {
-        notify: false,
-      });
-      const coord = getCoordinator(queryClient);
-      const originSentinel = ensureSentinelInstalled(queryClient, coord);
+  return useAuthOwnedMutation<{ roomId: string }, string>(
+    tenantId,
+    async (text, ownership, runtime) => {
       const anotherMe = await teamHubData(
         runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
           params: { path: { tenantId } },
         }),
       );
-      if (
-        !isMutationAuthStillValid(queryClient, runtime, {
-          authEpoch: originEpoch,
-          sentinelToken: originSentinel,
-        })
-      ) {
-        throw new Error("Session changed");
+      if (!isAuthOwnershipValid(queryClient, runtime, ownership)) {
+        throw new PulseAuthOwnershipError();
       }
       if (!anotherMe.room_id) {
         throw new Error("Another Me room unavailable");
@@ -1529,9 +2117,12 @@ export function useSendToAnotherMe(tenantId: string) {
           },
         }),
       );
+      if (!isAuthOwnershipValid(queryClient, runtime, ownership)) {
+        throw new PulseAuthOwnershipError();
+      }
       return { roomId: anotherMe.room_id };
     },
-  });
+  );
 }
 
 /**
@@ -1540,10 +2131,13 @@ export function useSendToAnotherMe(tenantId: string) {
  * embeds active Goal guardrails in one server transaction.
  */
 export function useSpawnGoalWorkItem(tenantId: string) {
-  const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input: {
+  return useAuthOwnedMutation<
+    {
+      readonly goal: SpawnPersonalGoalWorkItemResponse["goal"];
+      readonly workItem: SpawnPersonalGoalWorkItemResponse["work_item"];
+    },
+    {
       goalId: string;
       goalTitle?: string;
       title: string;
@@ -1551,43 +2145,41 @@ export function useSpawnGoalWorkItem(tenantId: string) {
       checkpointId?: string;
       priority?: SpawnPersonalGoalWorkItemRequest["priority"];
       assignAnotherMe?: boolean;
-    }) => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      const origin = bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-      await queryClient.cancelQueries({
-        queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-      });
-      const response = await teamHubData(
-        runtime.client.api.POST(
-          "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
-          {
-            body: {
-              assign_another_me: input.assignAnotherMe ?? true,
-              checkpoint_id: input.checkpointId,
-              description: input.description,
-              locale: getLanguage(),
-              priority: input.priority ?? "medium",
-              title: input.title,
-            },
-            params: { path: { goalId: input.goalId, tenantId } },
+    }
+  >(tenantId, async (input, ownership, runtime) => {
+    const response = await teamHubData(
+      runtime.client.api.POST(
+        "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
+        {
+          body: {
+            assign_another_me: input.assignAnotherMe ?? true,
+            checkpoint_id: input.checkpointId,
+            description: input.description,
+            locale: getLanguage(),
+            priority: input.priority ?? "medium",
+            title: input.title,
           },
-        ),
-      );
-      if (isMutationAuthStillValid(queryClient, runtime, origin)) {
-        bumpMutationEpoch(queryClient, runtime, tenantId, "goals");
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "goals", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["personal-pulse", "moments", tenantId, origin.authEpoch],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["teamhub", tenantId, "work-items"],
-        });
-      }
-      return { goal: response.goal, workItem: response.work_item };
-    },
+          params: { path: { goalId: input.goalId, tenantId } },
+        },
+      ),
+    );
+    await commitDomainMutation(
+      queryClient,
+      runtime,
+      ownership,
+      ["goals", "moments"],
+      {
+        afterCancel: () => {
+          if (response?.goal) {
+            patchCachedGoalLists(queryClient, tenantId, ownership.authEpoch, {
+              goal: response.goal,
+              kind: "upsert",
+            });
+          }
+        },
+        extraInvalidationKeys: [["teamhub", tenantId, "work-items"]],
+      },
+    );
+    return { goal: response.goal, workItem: response.work_item };
   });
 }

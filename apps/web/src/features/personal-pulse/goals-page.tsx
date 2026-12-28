@@ -306,25 +306,29 @@ function useGoalsPageController(authEpoch: number, tenantId: string) {
     const allState = queryClient.getQueryState<PersonalGoalListResponse>(
       personalGoalsQueryKey(tenantId, "all", language, authEpoch),
     );
+    const countFromList = (data: PersonalGoalListResponse): number => {
+      const cachedSummary = safeNonNegativeCount(data.summary?.[bucket]);
+      return cachedSummary > 0
+        ? cachedSummary
+        : safeGoals(data.items).filter((g) => g.status === bucket).length;
+    };
+    const bucketFresh = Boolean(
+      bucketState?.data && !bucketState.isInvalidated,
+    );
+    const allFresh = Boolean(allState?.data && !allState.isInvalidated);
     const bucketAt = bucketState?.data ? bucketState.dataUpdatedAt : -1;
     const allAt = allState?.data ? allState.dataUpdatedAt : -1;
+    if (bucketFresh && !allFresh && bucketState?.data) {
+      return countFromList(bucketState.data);
+    }
+    if (allFresh && !bucketFresh && allState?.data) {
+      return countFromList(allState.data);
+    }
     if (bucketAt >= allAt && bucketState?.data) {
-      const cachedSummary = safeNonNegativeCount(
-        bucketState.data.summary?.[bucket],
-      );
-      return cachedSummary > 0
-        ? cachedSummary
-        : safeGoals(bucketState.data.items).filter((g) => g.status === bucket)
-            .length;
+      return countFromList(bucketState.data);
     }
     if (allState?.data) {
-      const cachedSummary = safeNonNegativeCount(
-        allState.data.summary?.[bucket],
-      );
-      return cachedSummary > 0
-        ? cachedSummary
-        : safeGoals(allState.data.items).filter((g) => g.status === bucket)
-            .length;
+      return countFromList(allState.data);
     }
     return goals.filter((g) => g.status === bucket).length;
   }
@@ -1404,19 +1408,23 @@ function GoalInspectorHeader({
   const { t } = useTranslation();
   const [briefDraft, setBriefDraft] = useState<GoalBriefDraft | null>(null);
   const actionInFlightRef = useRef(false);
+  const briefDraftGenRef = useRef(0);
   const activeGoalIdRef = useRef(goal.id);
   const isMutating = busyState.saving || busyState.deleting;
 
   useEffect(() => {
     activeGoalIdRef.current = goal.id;
     actionInFlightRef.current = false;
+    briefDraftGenRef.current += 1;
     return () => {
       activeGoalIdRef.current = "";
       actionInFlightRef.current = false;
+      briefDraftGenRef.current += 1;
     };
   }, [goal.id]);
 
   function openBriefDraft() {
+    briefDraftGenRef.current += 1;
     setBriefDraft({
       cadence: goal.cadence ?? "weekly",
       contractRevision: goal.contract_revision,
@@ -1424,6 +1432,16 @@ function GoalInspectorHeader({
       targetDate: safeText(goal.target_date),
       title: safeText(goal.title),
     });
+  }
+
+  function updateBriefDraft(patch: Partial<GoalBriefDraft>) {
+    briefDraftGenRef.current += 1;
+    setBriefDraft((cur) => (cur ? { ...cur, ...patch } : cur));
+  }
+
+  function cancelBriefDraft() {
+    briefDraftGenRef.current += 1;
+    setBriefDraft(null);
   }
 
   async function runHeaderUpdate(body: GoalUpdatePayload) {
@@ -1445,6 +1463,7 @@ function GoalInspectorHeader({
     const cleanedTitle = truncateCodePoints(briefDraft.title, 140);
     if (!cleanedTitle || goal.contract_locked) return;
     const reqGoalId = goal.id;
+    const submittedGen = briefDraftGenRef.current;
     const saved = await runHeaderUpdate({
       cadence: briefDraft.cadence,
       expected_contract_revision: briefDraft.contractRevision,
@@ -1452,7 +1471,11 @@ function GoalInspectorHeader({
       target_date: briefDraft.targetDate.trim(),
       title: cleanedTitle,
     });
-    if (saved && activeGoalIdRef.current === reqGoalId) {
+    if (
+      saved &&
+      activeGoalIdRef.current === reqGoalId &&
+      briefDraftGenRef.current === submittedGen
+    ) {
       setBriefDraft(null);
     }
   }
@@ -1501,7 +1524,7 @@ function GoalInspectorHeader({
               data-voice-readonly=""
               disabled={isMutating}
               onClick={() =>
-                briefDraft ? setBriefDraft(null) : openBriefDraft()
+                briefDraft ? cancelBriefDraft() : openBriefDraft()
               }
               size="compact"
               tone="secondary"
@@ -1584,10 +1607,8 @@ function GoalInspectorHeader({
           goalRevision={goal.contract_revision}
           isMutating={isMutating}
           isStale={isStaleBriefDraft}
-          onCancel={() => setBriefDraft(null)}
-          onChangeDraft={(patch) =>
-            setBriefDraft((cur) => (cur ? { ...cur, ...patch } : cur))
-          }
+          onCancel={cancelBriefDraft}
+          onChangeDraft={updateBriefDraft}
           onReloadLatest={openBriefDraft}
           onSubmit={(event) => void handleSaveBrief(event)}
         />
@@ -2088,7 +2109,8 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
   const { t } = useTranslation();
   const goalScopeKey = `${tenantId}\0${goal.id}`;
   const activeGoalScopeRef = useRef(goalScopeKey);
-  const goalSeqRef = useRef(0);
+  const newStepDraftGenRef = useRef(0);
+  const steerDraftGenRef = useRef(0);
   const locksRef = useRef({
     addStep: false,
     checkpointIds: new Set<string>(),
@@ -2101,7 +2123,8 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
     const locks = locksRef.current;
     const reset = (scope: string) => {
       activeGoalScopeRef.current = scope;
-      goalSeqRef.current += 1;
+      newStepDraftGenRef.current += 1;
+      steerDraftGenRef.current += 1;
       locks.spawn = false;
       locks.steer = false;
       locks.addStep = false;
@@ -2114,6 +2137,16 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
 
   const [newStepTitle, setNewStepTitle] = useState("");
   const [steerInput, setSteerInput] = useState("");
+
+  function handleNewStepTitleChange(next: string) {
+    newStepDraftGenRef.current += 1;
+    setNewStepTitle(next);
+  }
+
+  function handleSteerInputChange(next: string) {
+    steerDraftGenRef.current += 1;
+    setSteerInput(next);
+  }
 
   const checkpoints = safeCheckpoints(goal.checkpoints);
   const linkedSummaries = safeLinkedWorkItems(goal.linked_work_items);
@@ -2165,7 +2198,7 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
     }
     locksRef.current.addStep = true;
     const reqScope = goalScopeKey;
-    const reqSeq = ++goalSeqRef.current;
+    const submittedGen = newStepDraftGenRef.current;
     try {
       const saved = await onUpdate({
         checkpoints: normalizeGoalCheckpointsInput([
@@ -2177,7 +2210,7 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
       if (
         saved &&
         activeGoalScopeRef.current === reqScope &&
-        goalSeqRef.current === reqSeq
+        newStepDraftGenRef.current === submittedGen
       ) {
         setNewStepTitle("");
       }
@@ -2233,13 +2266,13 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
       return;
     locksRef.current.steer = true;
     const reqScope = goalScopeKey;
-    const reqSeq = ++goalSeqRef.current;
+    const submittedGen = steerDraftGenRef.current;
     try {
       const sent = await onSteer(text);
       if (
         sent &&
         activeGoalScopeRef.current === reqScope &&
-        goalSeqRef.current === reqSeq
+        steerDraftGenRef.current === submittedGen
       ) {
         setSteerInput("");
       }
@@ -2283,7 +2316,7 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
         linkedById={linkedById}
         newStepTitle={newStepTitle}
         onAddStep={(event) => void handleAddStep(event)}
-        onNewStepTitleChange={setNewStepTitle}
+        onNewStepTitleChange={handleNewStepTitleChange}
         onRemoveStep={(checkpointId) => void handleRemoveStep(checkpointId)}
         onVerifyCheckpoint={handleVerifyCheckpoint}
         verifiedCount={verifiedCount}
@@ -2306,7 +2339,7 @@ function GoalCoachInspector(props: GoalCoachInspectorProps) {
         <input
           className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
           maxLength={400}
-          onChange={(event) => setSteerInput(event.target.value)}
+          onChange={(event) => handleSteerInputChange(event.target.value)}
           placeholder={t(v2m.goalCoachMessagePlaceholder)}
           type="text"
           value={steerInput}

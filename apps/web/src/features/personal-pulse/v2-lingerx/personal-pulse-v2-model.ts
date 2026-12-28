@@ -4,36 +4,44 @@ import {
 } from "@/features/labs/experimental-features";
 import type { Message } from "@/i18n/messages";
 
-import type {
-  PersonalGoal,
-  PersonalGoalCheckpoint,
-  PersonalGoalLinkedWorkItem,
-  PersonalGoalRecommendation,
-  PersonalIdea,
-  PersonalIdeaEvidenceItem,
-  PersonalIdeaSuggestionCategory,
-  PersonalMomentItem,
-  PersonalMomentsEdition,
-  PersonalPulseCuration,
-  UpdatePersonalPulseCurationRequest,
+import {
+  ENTITY_ANCHOR_MAX_CODE_POINTS,
+  ENTITY_ANCHORS_MAX,
+  MOMENT_RULE_TEXT_MAX_CODE_POINTS,
+  MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS,
+  MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS,
+  type PersonalGoal,
+  type PersonalGoalCheckpoint,
+  type PersonalGoalLinkedWorkItem,
+  type PersonalGoalRecommendation,
+  type PersonalIdea,
+  type PersonalIdeaEvidenceItem,
+  type PersonalIdeaSuggestionCategory,
+  type PersonalMomentItem,
+  type PersonalMomentsEdition,
+  type PersonalPulseCuration,
+  type UpdatePersonalPulseCurationRequest,
 } from "../queries";
 import { personalPulseV2Messages as v2m } from "./personal-pulse-v2.messages";
+
+export {
+  ENTITY_ANCHOR_MAX_CODE_POINTS,
+  ENTITY_ANCHORS_MAX,
+  MOMENT_RULE_TEXT_MAX_CODE_POINTS,
+  MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS,
+  MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS,
+};
 
 export const CURATION_FOCUS_PROMPT_MAX_CODE_POINTS = 400;
 export const CURATION_MUTED_TOPICS_MAX = 32;
 export const CURATION_MUTED_TOPIC_MAX_CODE_POINTS = 120;
 export const CURATION_DEFAULT_MORNING_HOUR = 7;
-export const ENTITY_ANCHOR_MAX_CODE_POINTS = 120;
-export const ENTITY_ANCHORS_MAX = 12;
 export const GOAL_CHECKPOINT_TITLE_MAX_CODE_POINTS = 180;
 export const GOAL_CHECKPOINTS_MAX = 24;
 export const GOAL_EVIDENCE_NOTE_MAX_CODE_POINTS = 320;
 export const IDEA_TAG_MAX_CODE_POINTS = 32;
 export const IDEA_TAGS_MAX = 8;
 export const MOMENT_PRIMARY_MAX = 5;
-export const MOMENT_RULE_TEXT_MAX_CODE_POINTS = 200;
-export const MOMENT_SUBJECT_TITLE_MAX_CODE_POINTS = 160;
-export const MOMENT_TOPIC_SIGNATURE_MAX_CODE_POINTS = 160;
 
 export type IdeaCategoryFilter =
   | "all"
@@ -591,10 +599,50 @@ export function experimentalFeatureForPulseRoute(
   return undefined;
 }
 
+const PULSE_ROUTE_ORIGIN = "https://pulse.local";
+
+function extractCanonicalTenantSegments(
+  pathname: string,
+  currentTenantId?: string,
+): readonly string[] | null {
+  const segments: string[] = [];
+  for (const segment of pathname.split("/")) {
+    if (!segment) continue;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return null;
+    }
+    segments.push(segment);
+  }
+  if (segments.length < 2 || segments[0] !== "t") return null;
+  let decodedTenant: string;
+  try {
+    decodedTenant = decodeURIComponent(segments[1]!);
+  } catch {
+    return null;
+  }
+  if (!decodedTenant) return null;
+  if (currentTenantId !== undefined && decodedTenant !== currentTenantId) {
+    return null;
+  }
+  return segments;
+}
+
 /**
- * Strictly allows same-origin tenant-scoped routes (`/t/...`), rejecting
- * external URLs, protocol-relative `//`, `javascript:`, backslashes, and
- * control characters, while honoring disabled Lab feature gates.
+ * Strictly allows same-origin tenant-scoped routes (`/t/...`), canonicalizing
+ * dot segments and repeated slashes BEFORE validating tenant ownership and Lab
+ * gates, while rejecting external URLs, protocol-relative `//`, encoded path
+ * separators/dot segments (`%2f`/`%5c`/`%2e`), backslashes, and control chars.
  */
 export function resolveSafePulseRoutePath(
   routePath: string | null | undefined,
@@ -606,26 +654,56 @@ export function resolveSafePulseRoutePath(
 ): string | null {
   if (typeof routePath !== "string") return null;
   const trimmed = routePath.trim();
-  if (!trimmed.startsWith("/t/")) return null;
-  if (trimmed.startsWith("//") || trimmed.includes("\\")) return null;
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return null;
+  if (trimmed.includes("\\")) return null;
   for (let i = 0; i < trimmed.length; i += 1) {
     const code = trimmed.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) return null;
   }
-  const tenantMatch = /^\/t\/([^/?#]+)(?:\/|$|\?|#)/.exec(trimmed);
-  if (!tenantMatch) return null;
-  if (options.currentTenantId !== undefined) {
-    let decodedTenant: string;
-    try {
-      decodedTenant = decodeURIComponent(tenantMatch[1]!);
-    } catch {
-      return null;
-    }
-    if (decodedTenant !== options.currentTenantId) {
-      return null;
-    }
+
+  const rawPathEnd = trimmed.search(/[?#]/);
+  const rawPathname =
+    rawPathEnd === -1 ? trimmed : trimmed.slice(0, rawPathEnd);
+  const rawSuffix = rawPathEnd === -1 ? "" : trimmed.slice(rawPathEnd);
+  if (/%2f|%5c|%2e/i.test(rawPathname)) return null;
+
+  const collapsedPathname = rawPathname.replace(/\/{2,}/g, "/");
+  let parsedRaw: URL;
+  let parsedCollapsed: URL;
+  try {
+    parsedRaw = new URL(trimmed, PULSE_ROUTE_ORIGIN);
+    parsedCollapsed = new URL(
+      `${collapsedPathname}${rawSuffix}`,
+      PULSE_ROUTE_ORIGIN,
+    );
+  } catch {
+    return null;
   }
-  const requiredLab = experimentalFeatureForPulseRoute(trimmed);
+  if (
+    parsedRaw.origin !== PULSE_ROUTE_ORIGIN ||
+    parsedCollapsed.origin !== PULSE_ROUTE_ORIGIN
+  ) {
+    return null;
+  }
+
+  const rawSegments = extractCanonicalTenantSegments(
+    parsedRaw.pathname,
+    options.currentTenantId,
+  );
+  const collapsedSegments = extractCanonicalTenantSegments(
+    parsedCollapsed.pathname,
+    options.currentTenantId,
+  );
+  if (!rawSegments || !collapsedSegments) return null;
+  if (
+    rawSegments.length !== collapsedSegments.length ||
+    rawSegments.some((segment, idx) => segment !== collapsedSegments[idx])
+  ) {
+    return null;
+  }
+
+  const canonicalPath = `/${collapsedSegments.join("/")}`;
+  const requiredLab = experimentalFeatureForPulseRoute(canonicalPath);
   if (requiredLab) {
     if (options.isLabEnabled) {
       if (!options.isLabEnabled(requiredLab)) return null;
@@ -633,7 +711,7 @@ export function resolveSafePulseRoutePath(
       return null;
     }
   }
-  return trimmed;
+  return `${canonicalPath}${parsedCollapsed.search}${parsedCollapsed.hash}`;
 }
 
 export function resolveEvidenceRoutePath(

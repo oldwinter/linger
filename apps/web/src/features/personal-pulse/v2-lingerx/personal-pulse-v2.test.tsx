@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import {
   act,
   cleanup,
@@ -21,6 +25,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearToasts } from "@/components/ui/toast-store";
 import {
   clearTeamHubQueries,
+  teamHubIdentityQueryKey,
   teamHubSessionQueryKey,
 } from "@/features/rooms/bootstrap-queries";
 import {
@@ -157,6 +162,20 @@ function makeEdition(
     ],
     reference_day: "2026-12-27",
     summary_narration: "Good morning. Two things stand out today.",
+    ...overrides,
+  };
+}
+
+function makeCuration(
+  overrides: Partial<PersonalPulseCuration> = {},
+): PersonalPulseCuration {
+  return {
+    auto_nightly_enabled: true,
+    focus_prompt: "",
+    local_morning_hour: 7,
+    muted_topics: [],
+    timezone: "UTC",
+    updated_at: "2026-12-27T01:00:00Z",
     ...overrides,
   };
 }
@@ -2509,5 +2528,1329 @@ describe("Personal Pulse v2 R2 closure regressions (P1-P3 under StrictMode)", ()
       180,
     );
     goalsView.unmount();
+  });
+});
+
+function makeTestIdentity(accountId: string) {
+  return {
+    account: {
+      created_at: "2026-12-01T00:00:00Z",
+      display_name: `User ${accountId}`,
+      email: `${accountId}@example.test`,
+      id: accountId,
+      updated_at: "2026-12-01T00:00:00Z",
+    },
+    actors: [],
+  };
+}
+
+describe("Personal Pulse v2 R3 closure regressions (4 P1 + 7 P2 + 1 P3 under StrictMode)", () => {
+  it("R3 P1-1: synchronously captures auth ownership at submission and blocks same-tick and offline-resume cross-account deletes, captures, and delegations", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const runtime = createTestTeamHubRuntime();
+      const tenantId = runtime.seed.tenant.id;
+      let currentAccount = "acc-a";
+      const deletedIdeas: string[] = [];
+      const deletedGoals: string[] = [];
+      const createdIdeas: string[] = [];
+      const postedMessages: Array<{
+        account: string;
+        roomId: string;
+        text: string;
+      }> = [];
+
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-pulse/ideas",
+        (): PersonalIdeaListResponse => ({
+          counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+          items: [
+            makeIdea(tenantId, {
+              id: `idea_${currentAccount}`,
+              title: `Idea ${currentAccount}`,
+            }),
+          ],
+        }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/personal-pulse/ideas",
+        (req) => {
+          const body = req.body as Record<string, unknown>;
+          createdIdeas.push(
+            `${currentAccount}:${typeof body.title === "string" ? body.title : ""}`,
+          );
+          return makeIdea(tenantId, { id: "idea_created" });
+        },
+      );
+      runtime.server.on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+        (req) => {
+          deletedIdeas.push(`${currentAccount}:${req.params.ideaId}`);
+          return new Response(null, { status: 204 });
+        },
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/personal-pulse/goals",
+        (): PersonalGoalListResponse => ({
+          items: [
+            makeGoal(tenantId, {
+              contract_locked: false,
+              id: `goal_${currentAccount}`,
+              title: `Goal ${currentAccount}`,
+            }),
+          ],
+          recommendations: [],
+          summary: {
+            achieved: 0,
+            active: 1,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        }),
+      );
+      runtime.server.on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+        (req) => {
+          deletedGoals.push(`${currentAccount}:${req.params.goalId}`);
+          return new Response(null, { status: 204 });
+        },
+      );
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+        agent: {
+          display_name: "Another Me",
+          id: `agt_${currentAccount}`,
+        },
+        room_id: `room_${currentAccount}`,
+      }));
+      runtime.server.on("POST", "/v0/rooms/{roomId}/messages", (req) => {
+        const body = req.body as {
+          segments?: Array<{ text?: string }>;
+        };
+        const roomId = req.params.roomId ?? "";
+        postedMessages.push({
+          account: currentAccount,
+          roomId,
+          text: body.segments?.[0]?.text ?? "",
+        });
+        return {
+          created_at: "2026-12-28T00:00:00Z",
+          id: "msg_1",
+          room_id: roomId,
+        };
+      });
+
+      // Case A: Offline pause as A -> switch to B -> resume online: 0 cross-account DELETE/POST
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          mutations: { retry: false },
+          queries: { retry: false },
+        },
+      });
+      queryClient.setQueryData(
+        teamHubSessionQueryKey,
+        makeTestSession("sess-a", "acc-a"),
+      );
+      queryClient.setQueryData(
+        teamHubIdentityQueryKey,
+        makeTestIdentity("acc-a"),
+      );
+
+      const ideasView = render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+                <Routes>
+                  <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+                </Routes>
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      const ideaCardA = await screen.findByTestId("idea-card-idea_acc-a");
+      fireEvent.click(
+        within(ideaCardA).getByRole("button", { name: /Delete.*Idea acc-a/i }),
+      );
+      const ideaDialog = await screen.findByRole("dialog");
+      const ideaConfirmBtn = within(ideaDialog).getByRole("button", {
+        name: /^Delete$/i,
+      });
+
+      // Go offline while A is signed in, submit Delete + Capture -> queued/paused under A
+      onlineManager.setOnline(false);
+      fireEvent.click(ideaConfirmBtn);
+      fireEvent.change(screen.getByTestId("ideas-capture-input"), {
+        target: { value: "Private A Draft" },
+      });
+      fireEvent.click(screen.getByTestId("ideas-capture-submit"));
+
+      // Switch to B while offline, then resume online
+      currentAccount = "acc-b";
+      act(() => {
+        queryClient.setQueryData(
+          teamHubSessionQueryKey,
+          makeTestSession("sess-b", "acc-b"),
+        );
+        queryClient.setQueryData(
+          teamHubIdentityQueryKey,
+          makeTestIdentity("acc-b"),
+        );
+      });
+      await act(async () => {
+        onlineManager.setOnline(true);
+        await queryClient.resumePausedMutations();
+        await Promise.resolve();
+      });
+
+      expect(await screen.findByText("Idea acc-b")).toBeVisible();
+      expect(deletedIdeas).toEqual([]);
+      expect(createdIdeas).toEqual([]);
+      ideasView.unmount();
+
+      // Case B: Same-tick switch A -> B right after clicking Goal Delete & Goal Steering
+      currentAccount = "acc-a";
+      const qc2 = new QueryClient({
+        defaultOptions: {
+          mutations: { retry: false },
+          queries: { retry: false },
+        },
+      });
+      qc2.setQueryData(
+        teamHubSessionQueryKey,
+        makeTestSession("sess-a2", "acc-a"),
+      );
+      qc2.setQueryData(teamHubIdentityQueryKey, makeTestIdentity("acc-a"));
+
+      const goalsView = render(
+        <StrictMode>
+          <QueryClientProvider client={qc2}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+                <Routes>
+                  <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+                </Routes>
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      const inspectorA = await screen.findByTestId("goal-coach-inspector");
+      const steerInput = within(inspectorA).getByPlaceholderText(
+        /Tell your assistant how to adjust/i,
+      );
+      fireEvent.change(steerInput, {
+        target: { value: "Private A steering note" },
+      });
+      fireEvent.click(
+        within(inspectorA).getByRole("button", { name: /Delete goal/i }),
+      );
+      const goalDialog = await screen.findByRole("dialog");
+      const goalConfirmBtn = within(goalDialog).getByRole("button", {
+        name: /Delete/i,
+      });
+      const steerSubmitBtn = within(inspectorA).getByRole("button", {
+        name: /Send to assistant/i,
+      });
+
+      // Same-tick: click Delete & Steer as A, immediately switch to B before microtasks run
+      act(() => {
+        goalConfirmBtn.click();
+        steerSubmitBtn.click();
+        currentAccount = "acc-b";
+        qc2.setQueryData(
+          teamHubSessionQueryKey,
+          makeTestSession("sess-b2", "acc-b"),
+        );
+        qc2.setQueryData(teamHubIdentityQueryKey, makeTestIdentity("acc-b"));
+      });
+
+      expect(
+        (await screen.findAllByRole("heading", { name: "Goal acc-b" })).length,
+      ).toBeGreaterThan(0);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(deletedGoals).toEqual([]);
+      expect(postedMessages).toEqual([]);
+      expect(unhandled).toEqual([]);
+      goalsView.unmount();
+    } finally {
+      onlineManager.setOnline(true);
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("R3 P1-2: immediately invalidates Delete dialog and suspends writes when identity updates to B while session A remains cached", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let deleteCount = 0;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      (): PersonalIdeaListResponse => ({
+        counts: { dismissed: 0, fresh: 1, incubating: 0, promoted: 0 },
+        items: [makeIdea(tenantId, { id: "idea_a_only", title: "Idea A" })],
+      }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+      () => {
+        deleteCount += 1;
+        return new Response(null, { status: 204 });
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubSessionQueryKey,
+      makeTestSession("sess-a", "acc-a"),
+    );
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const cardA = await screen.findByTestId("idea-card-idea_a_only");
+    fireEvent.click(
+      within(cardA).getByRole("button", { name: /Delete.*Idea A/i }),
+    );
+    const dialog = await screen.findByRole("dialog");
+    const retainedConfirm = within(dialog).getByRole("button", {
+      name: /^Delete$/i,
+    });
+
+    // Session A remains cached while identity updates first to account B -> mismatch!
+    act(() => {
+      queryClient.setQueryData(
+        teamHubIdentityQueryKey,
+        makeTestIdentity("acc-b"),
+      );
+      retainedConfirm.click();
+    });
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText("Idea A")).toBeNull();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(deleteCount).toBe(0);
+    view.unmount();
+  });
+
+  it("R3 P1-4: removes cross-day placeholder actionability during deferred day switch so Dec 28 standing-rule draft cannot submit onto Dec 27", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const feedbackPosts: Array<Record<string, unknown>> = [];
+    let resolvePrevDay!: (edition: PersonalMomentsEdition) => void;
+    let firstDaySeen = "";
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      async (req) => {
+        const day = req.query.get("day") ?? "";
+        if (!firstDaySeen) firstDaySeen = day;
+        if (day !== firstDaySeen) {
+          return await new Promise<PersonalMomentsEdition>((resolve) => {
+            resolvePrevDay = resolve;
+          });
+        }
+        return makeEdition(tenantId, {
+          generated_at: "2026-12-28T08:00:00Z",
+          moments: [
+            {
+              category: "needs_you",
+              is_new: true,
+              key: "shared_key",
+              kind: "meeting_digest",
+              source_label: "Meetings",
+              summary: "Dec 28 summary",
+              timestamp: "2026-12-28T08:00:00Z",
+              title: "Dec 28 Item",
+              topic_signature: "sig-dec-28",
+            },
+          ],
+          reference_day: "2026-12-28",
+        });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration(),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+      (req) => {
+        feedbackPosts.push(req.body as Record<string, unknown>);
+        return {
+          action: "stay_silent",
+          moment_key: "shared_key",
+          saved_to_pocket_note: false,
+          updated_at: "2026-12-28T08:01:00Z",
+        };
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    expect(await screen.findByText("Dec 28 Item")).toBeVisible();
+
+    // Navigate to previous day while its GET is deferred -> Dec 28 card MUST NOT remain actionable
+    fireEvent.click(screen.getByRole("button", { name: /Previous day/i }));
+    await waitFor(() => expect(resolvePrevDay).toBeDefined());
+    expect(screen.queryByTestId("moment-card-shared_key")).toBeNull();
+
+    // Resolve previous day with same key but different title & topic signature
+    await act(async () => {
+      resolvePrevDay(
+        makeEdition(tenantId, {
+          generated_at: "2026-12-27T08:00:00Z",
+          moments: [
+            {
+              category: "needs_you",
+              is_new: false,
+              key: "shared_key",
+              kind: "meeting_digest",
+              source_label: "Meetings",
+              summary: "Dec 27 summary",
+              timestamp: "2026-12-27T08:00:00Z",
+              title: "Dec 27 Item",
+              topic_signature: "sig-dec-27",
+            },
+          ],
+          reference_day: "2026-12-27",
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText("Dec 27 Item")).toBeVisible();
+    expect(feedbackPosts).toEqual([]);
+    view.unmount();
+  });
+
+  it("R3 P2-1: cold Ideas and Goals list GETs started during DELETE never resurrect deleted rows and stay absent on remount", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let ideaDeleted = false;
+    let goalDeleted = false;
+    let deferColdIdeaGet = false;
+    let deferColdGoalGet = false;
+    let resolveIdeaDelete!: () => void;
+    const coldIdeaResolvers: Array<(res: PersonalIdeaListResponse) => void> =
+      [];
+    let resolveGoalDelete!: () => void;
+    const coldGoalResolvers: Array<(res: PersonalGoalListResponse) => void> =
+      [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas",
+      async () => {
+        if (deferColdIdeaGet) {
+          // Cold GET mounted during DELETE (deferred stale pre-delete snapshot)
+          return await new Promise<PersonalIdeaListResponse>((resolve) => {
+            coldIdeaResolvers.push(resolve);
+          });
+        }
+        return {
+          counts: {
+            dismissed: 0,
+            fresh: ideaDeleted ? 1 : 2,
+            incubating: 0,
+            promoted: 0,
+          },
+          items: ideaDeleted
+            ? [makeIdea(tenantId, { id: "idea_keep", title: "Keep Idea" })]
+            : [
+                makeIdea(tenantId, { id: "idea_del", title: "Delete Me Idea" }),
+                makeIdea(tenantId, { id: "idea_keep", title: "Keep Idea" }),
+              ],
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/ideas/{ideaId}",
+      async () => {
+        await new Promise<void>((resolve) => {
+          resolveIdeaDelete = resolve;
+        });
+        ideaDeleted = true;
+        return new Response(null, { status: 204 });
+      },
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async () => {
+        if (deferColdGoalGet) {
+          return await new Promise<PersonalGoalListResponse>((resolve) => {
+            coldGoalResolvers.push(resolve);
+          });
+        }
+        return {
+          items: goalDeleted
+            ? [makeGoal(tenantId, { id: "goal_keep", title: "Keep Goal" })]
+            : [
+                makeGoal(tenantId, { id: "goal_del", title: "Delete Me Goal" }),
+                makeGoal(tenantId, { id: "goal_keep", title: "Keep Goal" }),
+              ],
+          recommendations: [],
+          summary: {
+            achieved: 0,
+            active: goalDeleted ? 1 : 2,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      async () => {
+        await new Promise<void>((resolve) => {
+          resolveGoalDelete = resolve;
+        });
+        goalDeleted = true;
+        return new Response(null, { status: 204 });
+      },
+    );
+
+    // 1. Ideas cold GET during DELETE
+    const qcIdeas = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const ideasFirst = render(
+      <StrictMode>
+        <QueryClientProvider client={qcIdeas}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    const delCard = await screen.findByTestId("idea-card-idea_del");
+    fireEvent.click(
+      within(delCard).getByRole("button", { name: /Delete.*Delete Me Idea/i }),
+    );
+    const dlg = await screen.findByRole("dialog");
+    fireEvent.click(within(dlg).getByRole("button", { name: /^Delete$/i }));
+    await waitFor(() => expect(resolveIdeaDelete).toBeDefined());
+
+    // Remove cached ideas query and mount a cold list during in-flight DELETE
+    qcIdeas.removeQueries({ queryKey: ["personal-pulse", "ideas"] });
+    deferColdIdeaGet = true;
+    const ideasCold = render(
+      <StrictMode>
+        <QueryClientProvider client={qcIdeas}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    await waitFor(() => expect(coldIdeaResolvers.length).toBeGreaterThan(0));
+
+    // Complete DELETE, then resolve the older cold GET containing the deleted row
+    deferColdIdeaGet = false;
+    await act(async () => {
+      resolveIdeaDelete();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      for (const resolve of coldIdeaResolvers) {
+        resolve({
+          counts: { dismissed: 0, fresh: 2, incubating: 0, promoted: 0 },
+          items: [
+            makeIdea(tenantId, { id: "idea_del", title: "Delete Me Idea" }),
+            makeIdea(tenantId, { id: "idea_keep", title: "Keep Idea" }),
+          ],
+        });
+      }
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("Delete Me Idea")).toBeNull();
+    });
+    ideasCold.unmount();
+    ideasFirst.unmount();
+
+    // Remount -> deleted idea MUST stay absent
+    const ideasRemount = render(
+      <StrictMode>
+        <QueryClientProvider client={qcIdeas}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/ideas`]}>
+              <Routes>
+                <Route element={<IdeasPage />} path="/t/:tenantId/ideas" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(await screen.findByText("Keep Idea")).toBeVisible();
+    expect(screen.queryByText("Delete Me Idea")).toBeNull();
+    ideasRemount.unmount();
+
+    // 2. Goals cold GET during DELETE
+    const qcGoals = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const goalsFirst = render(
+      <StrictMode>
+        <QueryClientProvider client={qcGoals}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+              <Routes>
+                <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    const insp = await screen.findByTestId("goal-coach-inspector");
+    fireEvent.click(within(insp).getByRole("button", { name: /Delete goal/i }));
+    const gDlg = await screen.findByRole("dialog");
+    fireEvent.click(within(gDlg).getByRole("button", { name: /Delete/i }));
+    await waitFor(() => expect(resolveGoalDelete).toBeDefined());
+
+    qcGoals.removeQueries({ queryKey: ["personal-pulse", "goals"] });
+    deferColdGoalGet = true;
+    const goalsCold = render(
+      <StrictMode>
+        <QueryClientProvider client={qcGoals}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+              <Routes>
+                <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    await waitFor(() => expect(coldGoalResolvers.length).toBeGreaterThan(0));
+
+    deferColdGoalGet = false;
+    await act(async () => {
+      resolveGoalDelete();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      for (const resolve of coldGoalResolvers) {
+        resolve({
+          items: [
+            makeGoal(tenantId, { id: "goal_del", title: "Delete Me Goal" }),
+            makeGoal(tenantId, { id: "goal_keep", title: "Keep Goal" }),
+          ],
+          recommendations: [],
+          summary: {
+            achieved: 0,
+            active: 2,
+            locked_contracts: 0,
+            total_checkpoints: 1,
+            verified_checkpoints: 0,
+          },
+        });
+      }
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("Delete Me Goal")).toBeNull();
+    });
+    goalsCold.unmount();
+    goalsFirst.unmount();
+
+    const goalsRemount = render(
+      <StrictMode>
+        <QueryClientProvider client={qcGoals}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/goals`]}>
+              <Routes>
+                <Route element={<GoalsPage />} path="/t/:tenantId/goals" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    expect(
+      (await screen.findAllByRole("heading", { name: "Keep Goal" })).length,
+    ).toBeGreaterThan(0);
+    expect(screen.queryByText("Delete Me Goal")).toBeNull();
+    goalsRemount.unmount();
+  });
+
+  it("R3 P2-2: failed quick-create or failed Pause never strands initial or filter Goals list loading in pending/idle", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolveInitialGet!: (res: PersonalGoalListResponse) => void;
+    let resolvePausedGet!: (res: PersonalGoalListResponse) => void;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      async (req) => {
+        const status = req.query.get("status");
+        if (status === "paused") {
+          return await new Promise<PersonalGoalListResponse>((resolve) => {
+            resolvePausedGet = resolve;
+          });
+        }
+        return await new Promise<PersonalGoalListResponse>((resolve) => {
+          resolveInitialGet = resolve;
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      () => teamHubErrorResponse(500, "INTERNAL", "create failed"),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      () => teamHubErrorResponse(500, "INTERNAL", "pause failed"),
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    await waitFor(() => expect(resolveInitialGet).toBeDefined());
+
+    // Submit quick-create while initial GET is pending -> POST rejects -> initial GET MUST still complete
+    fireEvent.change(screen.getByTestId("goal-quick-create-input"), {
+      target: { value: "Failing New Goal" },
+    });
+    fireEvent.click(screen.getByTestId("goal-quick-create-submit"));
+    expect(await screen.findByRole("alert")).toBeVisible();
+
+    await act(async () => {
+      resolveInitialGet({
+        items: [
+          makeGoal(tenantId, {
+            contract_locked: false,
+            id: "goal_existing",
+            title: "Existing Active Goal",
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 1,
+          verified_checkpoints: 0,
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(
+      (
+        await screen.findAllByRole("heading", {
+          name: "Existing Active Goal",
+        })
+      ).length,
+    ).toBeGreaterThan(0);
+
+    // Switch to uncached Paused filter (deferred GET) and click Pause (rejects) -> Paused GET MUST NOT strand
+    fireEvent.click(screen.getByRole("tab", { name: /^Paused$/i }));
+    await waitFor(() => expect(resolvePausedGet).toBeDefined());
+    const insp = screen.getByTestId("goal-coach-inspector");
+    fireEvent.click(within(insp).getByRole("button", { name: /^Pause$/i }));
+    await waitFor(() => expect(within(insp).getByRole("alert")).toBeVisible());
+
+    await act(async () => {
+      resolvePausedGet({
+        items: [
+          makeGoal(tenantId, {
+            id: "goal_paused_1",
+            status: "paused",
+            title: "Paused Loaded Goal",
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 1,
+          verified_checkpoints: 0,
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(
+      (await screen.findAllByRole("heading", { name: "Paused Loaded Goal" }))
+        .length,
+    ).toBeGreaterThan(0);
+    view.unmount();
+  });
+
+  it("R3 P2-3: late background curation GET never overwrites a successful curation PUT", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let deferBgGet = false;
+    const bgGetResolvers: Array<(c: PersonalPulseCuration) => void> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      async () => {
+        if (deferBgGet) {
+          return await new Promise<PersonalPulseCuration>((resolve) => {
+            bgGetResolvers.push(resolve);
+          });
+        }
+        return makeCuration({ focus_prompt: "Original" });
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration({ focus_prompt: "Updated" }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={[`/t/${tenantId}/moments`]}>
+              <Routes>
+                <Route element={<MomentsPage />} path="/t/:tenantId/moments" />
+              </Routes>
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findByText("Original")).toBeVisible();
+    // Kick off a deferred background curation refetch
+    deferBgGet = true;
+    void queryClient.refetchQueries({
+      queryKey: ["personal-pulse", "curation", tenantId],
+    });
+    await waitFor(() => expect(bgGetResolvers.length).toBeGreaterThan(0));
+    deferBgGet = false;
+
+    // Save changed focus successfully via PUT
+    fireEvent.click(screen.getByTestId("pulse-curation-toggle"));
+    fireEvent.change(screen.getByTestId("pulse-curation-focus-input"), {
+      target: { value: "Updated" },
+    });
+    fireEvent.click(screen.getByTestId("pulse-curation-save"));
+    expect(await screen.findByText("Updated")).toBeVisible();
+
+    // Now resolve the older background GET with "Original"
+    await act(async () => {
+      for (const resolve of bgGetResolvers) {
+        resolve(makeCuration({ focus_prompt: "Original" }));
+      }
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("Updated")).toBeVisible();
+    fireEvent.click(screen.getByTestId("pulse-curation-toggle"));
+    expect(screen.getByTestId("pulse-curation-focus-input")).toHaveValue(
+      "Updated",
+    );
+    view.unmount();
+  });
+
+  it("R3 P2-4: earlier save success preserves newer typed drafts across all 5 editable forms (Goal brief, boundaries, new step, steering, curation focus)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let resolveGoalPatch: ((goal: PersonalGoal) => void) | undefined;
+    let resolveSteerMsg: ((res: unknown) => void) | undefined;
+    let resolveCurationPut: ((c: PersonalPulseCuration) => void) | undefined;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [
+          makeGoal(tenantId, {
+            contract_locked: false,
+            id: "goal_drafts",
+            title: "Original Goal",
+          }),
+        ],
+        recommendations: [],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 2,
+          verified_checkpoints: 1,
+        },
+      }),
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      async () =>
+        await new Promise<PersonalGoal>((resolve) => {
+          resolveGoalPatch = resolve;
+        }),
+    );
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/another-me", () => ({
+      agent: { display_name: "Another Me", id: "agt_1" },
+      room_id: "room_1",
+    }));
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/messages",
+      async () =>
+        await new Promise((resolve) => {
+          resolveSteerMsg = resolve;
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration({ focus_prompt: "Initial Focus" }),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      async () =>
+        await new Promise<PersonalPulseCuration>((resolve) => {
+          resolveCurationPut = resolve;
+        }),
+    );
+
+    // 1–4: GoalsPage forms
+    const goalsView = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    const inspector = await screen.findByTestId("goal-coach-inspector");
+
+    // (a) Goal brief
+    fireEvent.click(
+      within(inspector).getByRole("button", { name: /Edit brief/i }),
+    );
+    const briefTitleInput =
+      within(inspector).getByDisplayValue("Original Goal");
+    fireEvent.change(briefTitleInput, { target: { value: "Brief Save 1" } });
+    fireEvent.click(within(inspector).getByRole("button", { name: /^Save$/i }));
+    await waitFor(() => expect(resolveGoalPatch).toBeDefined());
+    const finishBriefPatch = resolveGoalPatch!;
+    resolveGoalPatch = undefined;
+    fireEvent.change(briefTitleInput, { target: { value: "Brief Save 2" } });
+    await act(async () => {
+      finishBriefPatch(
+        makeGoal(tenantId, {
+          contract_locked: false,
+          id: "goal_drafts",
+          title: "Brief Save 1",
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(briefTitleInput).toHaveValue("Brief Save 2");
+    fireEvent.click(
+      within(inspector).getByRole("button", { name: /^Cancel$/i }),
+    );
+
+    // (b) Goal boundaries
+    fireEvent.click(screen.getByTestId("goal-advanced-constraints-toggle"));
+    fireEvent.click(screen.getByTestId("goal-boundaries-edit-btn"));
+    const writePolicyInput = within(
+      screen.getByTestId("goal-advanced-constraints"),
+    ).getByLabelText(/Write policy guardrail/i);
+    fireEvent.change(writePolicyInput, { target: { value: "Policy 1" } });
+    const boundariesSaveBtn = within(
+      screen.getByTestId("goal-advanced-constraints"),
+    ).getByRole("button", { name: /^Save$/i });
+    await waitFor(() => expect(boundariesSaveBtn).not.toBeDisabled());
+    fireEvent.click(boundariesSaveBtn);
+    await waitFor(() => expect(resolveGoalPatch).toBeDefined());
+    const finishBoundariesPatch = resolveGoalPatch!;
+    resolveGoalPatch = undefined;
+    fireEvent.change(writePolicyInput, { target: { value: "Policy 2" } });
+    await act(async () => {
+      finishBoundariesPatch(
+        makeGoal(tenantId, { contract_locked: false, id: "goal_drafts" }),
+      );
+      await Promise.resolve();
+    });
+    expect(writePolicyInput).toHaveValue("Policy 2");
+
+    // (c) Goal new step
+    const stepInput = within(inspector).getByPlaceholderText(/Add a step/i);
+    fireEvent.change(stepInput, { target: { value: "Step 1" } });
+    const addStepBtn = within(inspector).getByRole("button", {
+      name: /^Add$/i,
+    });
+    await waitFor(() => expect(addStepBtn).not.toBeDisabled());
+    fireEvent.click(addStepBtn);
+    await waitFor(() => expect(resolveGoalPatch).toBeDefined());
+    const finishStepPatch = resolveGoalPatch!;
+    resolveGoalPatch = undefined;
+    fireEvent.change(stepInput, { target: { value: "Step 2" } });
+    await act(async () => {
+      finishStepPatch(
+        makeGoal(tenantId, { contract_locked: false, id: "goal_drafts" }),
+      );
+      await Promise.resolve();
+    });
+    expect(stepInput).toHaveValue("Step 2");
+
+    // (d) Goal steering input
+    const steerInput = within(inspector).getByPlaceholderText(
+      /Tell your assistant how to adjust/i,
+    );
+    fireEvent.change(steerInput, { target: { value: "Steer 1" } });
+    fireEvent.click(
+      within(inspector).getByRole("button", { name: /Send to assistant/i }),
+    );
+    await waitFor(() => expect(resolveSteerMsg).toBeDefined());
+    const finishSteerMsg = resolveSteerMsg!;
+    resolveSteerMsg = undefined;
+    fireEvent.change(steerInput, { target: { value: "Steer 2" } });
+    await act(async () => {
+      finishSteerMsg({
+        created_at: "2026-12-28T00:00:00Z",
+        id: "msg_steer",
+        room_id: "room_1",
+      });
+      await Promise.resolve();
+    });
+    expect(steerInput).toHaveValue("Steer 2");
+    goalsView.unmount();
+
+    // (e) Moments curation focus editor
+    const momentsView = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    expect(await screen.findByText("Initial Focus")).toBeVisible();
+    fireEvent.click(screen.getByTestId("pulse-curation-toggle"));
+    const focusInput = screen.getByTestId("pulse-curation-focus-input");
+    fireEvent.change(focusInput, { target: { value: "Focus Save 1" } });
+    fireEvent.click(screen.getByTestId("pulse-curation-save"));
+    await waitFor(() => expect(resolveCurationPut).toBeDefined());
+    const finishCurationPut = resolveCurationPut!;
+    resolveCurationPut = undefined;
+    fireEvent.change(focusInput, { target: { value: "Focus Save 2" } });
+    await act(async () => {
+      finishCurationPut(makeCuration({ focus_prompt: "Focus Save 1" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("pulse-curation-focus-input")).toHaveValue(
+      "Focus Save 2",
+    );
+    momentsView.unmount();
+  });
+
+  it("R3 P2-5 & P2-6: preserves valid 137- and 160-code-point topic signatures intact and rejects path-traversal cross-tenant routes after canonicalization", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = "tenant-a";
+    const sig137 = `topic:${"x".repeat(131)}`;
+    const sig160Unicode = `${"\u4e2d".repeat(80)}${"\u{1f680}".repeat(80)}`;
+    expect(countCodePoints(sig137)).toBe(137);
+    expect(countCodePoints(sig160Unicode)).toBe(160);
+
+    // P2-6 canonical traversal rejection matrix
+    expect(
+      resolveSafePulseRoutePath("/t/tenant-a/../tenant-b/goals", {
+        currentTenantId: "tenant-a",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSafePulseRoutePath("/t/tenant-a/%2e%2e/tenant-b/goals", {
+        currentTenantId: "tenant-a",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSafePulseRoutePath("/t/tenant-a//../tenant-b/goals", {
+        currentTenantId: "tenant-a",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSafePulseRoutePath("//evil.example/t/tenant-a/goals", {
+        currentTenantId: "tenant-a",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSafePulseRoutePath("/t/tenant-b/goals", {
+        currentTenantId: "tenant-a",
+      }),
+    ).toBeNull();
+    expect(
+      resolveSafePulseRoutePath("/t/tenant-a/goals", {
+        currentTenantId: "tenant-a",
+      }),
+    ).toBe("/t/tenant-a/goals");
+
+    const feedbackBodies: Array<Record<string, unknown>> = [];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () =>
+        makeEdition(tenantId, {
+          moments: [
+            {
+              category: "needs_you",
+              is_new: true,
+              key: "m_sig_137",
+              kind: "meeting_digest",
+              recommended_action: {
+                action_kind: "open",
+                label: "Traversal Link",
+                route_path: "/t/tenant-a/../tenant-b/goals",
+              },
+              route_path: "/t/tenant-a/../tenant-b/goals",
+              source_label: "Meetings",
+              summary: "Check signature preservation.",
+              timestamp: "2026-12-28T08:00:00Z",
+              title: "Signature 137 Card",
+              topic_signature: sig137,
+            },
+            {
+              category: "reflections",
+              is_new: false,
+              key: "m_sig_160",
+              kind: "pocket_reflection",
+              recommended_action: {
+                action_kind: "open",
+                label: "Safe Tenant A Link",
+                route_path: "/t/tenant-a/goals",
+              },
+              source_label: "Pocket Notes",
+              summary: "Unicode 160-code-point signature.",
+              timestamp: "2026-12-28T07:00:00Z",
+              title: "Signature 160 Card",
+              topic_signature: sig160Unicode,
+            },
+          ],
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => makeCuration(),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+      (req) => {
+        feedbackBodies.push(req.body as Record<string, unknown>);
+        return {
+          action: "stay_silent",
+          moment_key: String((req.body as Record<string, unknown>).moment_key),
+          saved_to_pocket_note: false,
+          updated_at: "2026-12-28T08:05:00Z",
+        };
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    const card137 = await screen.findByTestId("moment-card-m_sig_137");
+    const card160 = screen.getByTestId("moment-card-m_sig_160");
+
+    // Traversal link MUST NOT render an active link; valid tenant-a link MUST render
+    expect(
+      within(card137).queryByRole("link", { name: /Traversal Link/i }),
+    ).toBeNull();
+    expect(
+      within(card160).getByRole("link", { name: /Safe Tenant A Link/i }),
+    ).toHaveAttribute("href", "/t/tenant-a/goals");
+
+    // Both 137- and 160-code-point signatures round-trip without truncation
+    fireEvent.click(within(card137).getByTestId("moment-less-like-this"));
+    fireEvent.click(within(card160).getByTestId("moment-less-like-this"));
+    await waitFor(() => expect(feedbackBodies).toHaveLength(2));
+    expect(feedbackBodies[0]?.topic_signature).toBe(sig137);
+    expect(feedbackBodies[1]?.topic_signature).toBe(sig160Unicode);
+    view.unmount();
+  });
+
+  it("R3 P2-7: renders distinct curation error state with Retry button on initial GET failure and recovers cleanly on retry", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let shouldFail = true;
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      () => makeEdition(tenantId),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/curation",
+      () => {
+        if (shouldFail) {
+          return teamHubErrorResponse(500, "INTERNAL", "curation unavailable");
+        }
+        return makeCuration({ focus_prompt: "Recovered Focus" });
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/moments`);
+    const bar = await screen.findByTestId("pulse-curation-bar");
+
+    // Shows distinct error alert + Retry button, NOT permanent loading text
+    expect(await within(bar).findByRole("alert")).toHaveTextContent(
+      /Could not load your brief preferences/i,
+    );
+    expect(within(bar).queryByText(/Loading brief preferences/i)).toBeNull();
+    const retryBtn = within(bar).getByTestId("pulse-curation-retry");
+    expect(retryBtn).toHaveAttribute("data-voice-risk", "confirm");
+
+    // Clicking Retry recovers and hydrates cleanly
+    shouldFail = false;
+    fireEvent.click(retryBtn);
+    expect(await screen.findByText("Recovered Focus")).toBeVisible();
+    expect(screen.getByTestId("pulse-curation-toggle")).not.toBeDisabled();
+    view.unmount();
+  });
+
+  it("R3 P3-1: keeps fallback Goal tab counts coherent after marking an active goal achieved with zero-valued summaries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    let activeGoalAchieved = false;
+
+    const zeroSummary = {
+      achieved: 0,
+      active: 0,
+      locked_contracts: 0,
+      total_checkpoints: 0,
+      verified_checkpoints: 0,
+    };
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (req): PersonalGoalListResponse => {
+        const status = req.query.get("status") ?? "all";
+        const allGoals = [
+          makeGoal(tenantId, {
+            contract_locked: false,
+            id: "goal_a1",
+            status: activeGoalAchieved ? "achieved" : "active",
+            title: "Goal One",
+          }),
+          makeGoal(tenantId, {
+            contract_locked: false,
+            id: "goal_c1",
+            status: "achieved",
+            title: "Goal Two Done",
+          }),
+        ];
+        const filtered =
+          status === "all"
+            ? allGoals
+            : allGoals.filter((g) => g.status === status);
+        return {
+          items: filtered,
+          recommendations: [],
+          summary: zeroSummary,
+        };
+      },
+    );
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      () => {
+        activeGoalAchieved = true;
+        return makeGoal(tenantId, {
+          contract_locked: false,
+          id: "goal_a1",
+          status: "achieved",
+          title: "Goal One",
+        });
+      },
+    );
+
+    const view = renderStrictRoute(runtime, `/t/${tenantId}/goals`);
+    expect(
+      (await screen.findAllByRole("heading", { name: "Goal One" })).length,
+    ).toBeGreaterThan(0);
+
+    // Load All (1 active + 1 completed) -> mark Goal One achieved
+    fireEvent.click(screen.getByRole("tab", { name: /^All$/i }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("tab", { name: /Completed \(1\)/i }),
+      ).toBeVisible(),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("goal-coach-inspector")).getByRole("button", {
+        name: /Mark achieved/i,
+      }),
+    );
+
+    // Switch to In progress (active) and Paused -> BOTH must reflect Completed (2)
+    await waitFor(() =>
+      expect(
+        screen.getByRole("tab", { name: /Completed \(2\)/i }),
+      ).toBeVisible(),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^In progress/i }));
+    expect(
+      await screen.findByRole("tab", { name: /Completed \(2\)/i }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: /^Paused$/i }));
+    expect(
+      await screen.findByRole("tab", { name: /Completed \(2\)/i }),
+    ).toBeVisible();
+    view.unmount();
   });
 });

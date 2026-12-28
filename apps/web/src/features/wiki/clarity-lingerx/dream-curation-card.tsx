@@ -3,7 +3,10 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
-import { useDreamCurationStatus } from "@/features/personal-pulse/queries";
+import {
+  useDreamCurationStatus,
+  usePulseAuthStatus,
+} from "@/features/personal-pulse/queries";
 import { personalPulseV2Messages as v2m } from "@/features/personal-pulse/v2-lingerx/personal-pulse-v2.messages";
 import { formatMorningHour } from "@/features/personal-pulse/v2-lingerx/personal-pulse-v2-model";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
@@ -50,11 +53,16 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
 
-  const enabled = Boolean(runtime && tenantId);
+  const authStatus = usePulseAuthStatus();
+  const enabled =
+    Boolean(runtime && tenantId) &&
+    !authStatus.isMismatched &&
+    !authStatus.isSignedOut;
   const statusQuery = useDreamCurationStatus(tenantId, { enabled });
 
   const snapshotsQuery = useQuery({
     enabled,
+    placeholderData: undefined,
     queryFn: async ({ signal }) => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
@@ -72,7 +80,12 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
         }),
       );
     },
-    queryKey: ["wiki-dream-clarity", "nightly-snapshots", tenantId],
+    queryKey: [
+      "wiki-dream-clarity",
+      "nightly-snapshots",
+      tenantId,
+      authStatus.authEpoch,
+    ],
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 60_000,

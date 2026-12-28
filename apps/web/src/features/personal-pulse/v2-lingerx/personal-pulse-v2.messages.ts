@@ -50,6 +50,8 @@ export const personalPulseV2Messages = defineMessages(
     // Moments Curation Bar
     curationBarAriaLabel: "Brief preferences and schedule",
     curationLoadingPlaceholder: "Loading brief preferences…",
+    curationLoadError: "Could not load your brief preferences.",
+    curationRetryButton: "Retry",
     curationFocusPlaceholder: "Tell your assistant what to watch for lately…",
     curationAutoNightlyBadge: "Auto-organized nightly · {time}",
     curationManualBadge: "Manual updates",
