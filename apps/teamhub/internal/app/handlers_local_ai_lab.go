@@ -46,6 +46,9 @@ var (
 	forbiddenRawLocalAiPathEncodings = regexp.MustCompile(`(?i)%(?:2e|2f|5c|3f|23|0[0-9a-f]|1[0-9a-f]|7f)`)
 
 	lookupLocalAiComputer = func(ctx context.Context, a *App, computerID string) (agentruntimestate.LocalComputer, error) {
+		if a.localComputerGetter != nil {
+			return a.localComputerGetter(ctx, computerID)
+		}
 		if a.agentRuntimeState == nil {
 			return agentruntimestate.LocalComputer{}, errLocalAiComputersUnavailable
 		}

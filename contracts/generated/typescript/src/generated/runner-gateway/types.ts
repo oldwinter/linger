@@ -126,7 +126,8 @@ export type ServiceFeature =
   | "system_telemetry_pinned_source"
   | "runtime_catalog_diagnostic_codes"
   | "runtime_diagnostics_pending"
-  | "mcp_diagnosis";
+  | "mcp_diagnosis"
+  | "mcp_tools_baseline";
 export type JsonValue =
   | null
   | boolean
@@ -3352,6 +3353,10 @@ export interface RunnerHeartbeat {
    * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
    */
   dsh_extensions_supported?: boolean;
+  /**
+   * Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.
+   */
+  mcp_tools_baseline_supported?: boolean;
 }
 /**
  * Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.
@@ -3425,6 +3430,10 @@ export interface RunnerRuntimeDiagnostics {
    * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
    */
   dsh_extensions_supported?: boolean;
+  /**
+   * Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.
+   */
+  mcp_tools_baseline_supported?: boolean;
   /**
    * Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.
    */

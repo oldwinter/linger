@@ -30,9 +30,10 @@ const DEFAULT_SETTINGS_ROUTE = "/settings/services#mcp";
 export function resolveSafeMcpSettingsRoute(
   tenantId: string,
   route?: string,
+  computerId?: string,
 ): string {
   const trimmed = route?.trim() ?? "";
-  const safePath =
+  let safePath =
     trimmed &&
     !trimmed.includes("..") &&
     !trimmed.includes("://") &&
@@ -44,6 +45,18 @@ export function resolveSafeMcpSettingsRoute(
       trimmed.startsWith("/apps#"))
       ? trimmed
       : DEFAULT_SETTINGS_ROUTE;
+  const trimmedComputerId = computerId?.trim() ?? "";
+  if (
+    trimmedComputerId &&
+    safePath.startsWith("/settings/mcp") &&
+    !/(?:[?&])computerId=/u.test(safePath)
+  ) {
+    const hashIndex = safePath.indexOf("#");
+    const base = hashIndex >= 0 ? safePath.slice(0, hashIndex) : safePath;
+    const hash = hashIndex >= 0 ? safePath.slice(hashIndex) : "";
+    const sep = base.includes("?") ? "&" : "?";
+    safePath = `${base}${sep}computerId=${encodeURIComponent(trimmedComputerId)}${hash}`;
+  }
   return `/t/${encodeURIComponent(tenantId)}${safePath}`;
 }
 

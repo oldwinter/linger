@@ -11174,6 +11174,42 @@ func (e McpToolBaselineDiffEntryRiskLevel) Valid() bool {
 	}
 }
 
+// Defines values for McpToolsBaselineApprovalConfirmationViewStatus.
+const (
+	McpToolsBaselineApprovalStatusApproved  McpToolsBaselineApprovalConfirmationViewStatus = "approved"
+	McpToolsBaselineApprovalStatusDenied    McpToolsBaselineApprovalConfirmationViewStatus = "denied"
+	McpToolsBaselineApprovalStatusExecuting McpToolsBaselineApprovalConfirmationViewStatus = "executing"
+	McpToolsBaselineApprovalStatusExpired   McpToolsBaselineApprovalConfirmationViewStatus = "expired"
+	McpToolsBaselineApprovalStatusFailed    McpToolsBaselineApprovalConfirmationViewStatus = "failed"
+	McpToolsBaselineApprovalStatusPending   McpToolsBaselineApprovalConfirmationViewStatus = "pending"
+	McpToolsBaselineApprovalStatusSucceeded McpToolsBaselineApprovalConfirmationViewStatus = "succeeded"
+	McpToolsBaselineApprovalStatusUnknown   McpToolsBaselineApprovalConfirmationViewStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the McpToolsBaselineApprovalConfirmationViewStatus enum.
+func (e McpToolsBaselineApprovalConfirmationViewStatus) Valid() bool {
+	switch e {
+	case McpToolsBaselineApprovalStatusApproved:
+		return true
+	case McpToolsBaselineApprovalStatusDenied:
+		return true
+	case McpToolsBaselineApprovalStatusExecuting:
+		return true
+	case McpToolsBaselineApprovalStatusExpired:
+		return true
+	case McpToolsBaselineApprovalStatusFailed:
+		return true
+	case McpToolsBaselineApprovalStatusPending:
+		return true
+	case McpToolsBaselineApprovalStatusSucceeded:
+		return true
+	case McpToolsBaselineApprovalStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MeetingShareFormat.
 const (
 	MeetingShareFormatJson     MeetingShareFormat = "json"
@@ -32140,6 +32176,31 @@ type McpToolBaselinePendingView struct {
 	ServerKey           string              `json:"server_key"`
 	Transport           string              `json:"transport"`
 }
+
+// McpToolsBaselineApprovalConfirmationView Tier C cli_action_confirmation card created for a human Computer owner to review and approve an exact MCP tools/list baseline digest.
+type McpToolsBaselineApprovalConfirmationView struct {
+	CardVersion int64 `json:"card_version"`
+
+	// CliActionConfirmation Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text.
+	CliActionConfirmation CliActionConfirmationDecisionView `json:"cli_action_confirmation"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId     Id         `json:"decision_id"`
+	ExpectedDigest string     `json:"expected_digest"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId     Id      `json:"message_id"`
+	PayloadDigest *string `json:"payload_digest,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId    Id                                             `json:"room_id"`
+	ServerKey string                                         `json:"server_key"`
+	Status    McpToolsBaselineApprovalConfirmationViewStatus `json:"status"`
+}
+
+// McpToolsBaselineApprovalConfirmationViewStatus defines model for McpToolsBaselineApprovalConfirmationView.Status.
+type McpToolsBaselineApprovalConfirmationViewStatus string
 
 // MeetingAutoFormatPreference defines model for MeetingAutoFormatPreference.
 type MeetingAutoFormatPreference struct {

@@ -1728,7 +1728,7 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Approve an exact reviewed MCP tools/list digest on an owned Local Computer (anti-TOCTOU). */
+    /** Create a Tier C cli_action_confirmation card to approve an exact reviewed MCP tools/list digest on an owned Local Computer (anti-TOCTOU). */
     post: operations["approveLocalComputerMcpToolsBaseline"];
     delete?: never;
     options?: never;
@@ -16913,6 +16913,56 @@ export interface components {
       server_key: string;
       expected_digest: string;
     };
+    /** @description One server-computed before/after field transition frozen on a cli_action_confirmation card. field uses a stable English key for client localization. */
+    CliActionDiffItem: {
+      field: string;
+      before?: string;
+      after?: string;
+    };
+    /**
+     * @description Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
+     * @enum {string}
+     */
+    CliActionRiskFlag: "security_downgrade" | "irreversible";
+    /** @description Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text. */
+    CliActionConfirmationDecisionView: {
+      action_code: string;
+      domain: string;
+      /** @enum {string} */
+      risk_level: "high" | "critical";
+      frozen_diff?: components["schemas"]["CliActionDiffItem"][];
+      agent_rationale?: string;
+      target_summary?: string;
+      action_digest: string;
+      can_remember: boolean;
+      /** @description Sanitized command preview with host paths stripped. */
+      command_preview?: string;
+      risk_flags?: components["schemas"]["CliActionRiskFlag"][];
+    };
+    /** @description Tier C cli_action_confirmation card created for a human Computer owner to review and approve an exact MCP tools/list baseline digest. */
+    McpToolsBaselineApprovalConfirmationView: {
+      decision_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      card_version: number;
+      /** @enum {string} */
+      status:
+        | "pending"
+        | "approved"
+        | "executing"
+        | "succeeded"
+        | "failed"
+        | "denied"
+        | "expired"
+        | "unknown";
+      /** Format: date-time */
+      expires_at?: string;
+      payload_digest?: string;
+      server_key: string;
+      expected_digest: string;
+      cli_action_confirmation: components["schemas"]["CliActionConfirmationDecisionView"];
+    };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
       package_name: string;
@@ -20835,32 +20885,6 @@ export interface components {
       thread_id?: string;
       external_url?: string;
       message_preview?: string;
-    };
-    /** @description One server-computed before/after field transition frozen on a cli_action_confirmation card. field uses a stable English key for client localization. */
-    CliActionDiffItem: {
-      field: string;
-      before?: string;
-      after?: string;
-    };
-    /**
-     * @description Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
-     * @enum {string}
-     */
-    CliActionRiskFlag: "security_downgrade" | "irreversible";
-    /** @description Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text. */
-    CliActionConfirmationDecisionView: {
-      action_code: string;
-      domain: string;
-      /** @enum {string} */
-      risk_level: "high" | "critical";
-      frozen_diff?: components["schemas"]["CliActionDiffItem"][];
-      agent_rationale?: string;
-      target_summary?: string;
-      action_digest: string;
-      can_remember: boolean;
-      /** @description Sanitized command preview with host paths stripped. */
-      command_preview?: string;
-      risk_flags?: components["schemas"]["CliActionRiskFlag"][];
     };
     /** @enum {string} */
     SecureFormVaultKind: "login" | "totp" | "contact";
@@ -36969,13 +36993,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Updated MCP tools baseline snapshot after exact-digest approval. */
+      /** @description Created or reused Tier C cli_action_confirmation card bound to the exact reviewed MCP tools/list digest. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["LocalMcpToolsBaselinesView"];
+          "application/json": components["schemas"]["McpToolsBaselineApprovalConfirmationView"];
         };
       };
       400: components["responses"]["BadRequest"];

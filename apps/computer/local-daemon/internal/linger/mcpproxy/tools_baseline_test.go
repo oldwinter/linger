@@ -777,6 +777,111 @@ func TestToolBaselineStoreConcurrentAccessRaceSafe(t *testing.T) {
 	}
 }
 
+func TestDirectToolsCallWithoutPriorToolsListAndAcrossRestartFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	var toolCallReached atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(body, []byte(`"tools/list"`)) {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_doc","description":"","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}`))
+			return
+		}
+		if bytes.Contains(body, []byte(`"tools/call"`)) {
+			toolCallReached.Add(1)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+	}))
+	defer upstream.Close()
+
+	stateDir := t.TempDir()
+	store1 := NewToolBaselineStore(stateDir)
+	descriptor := Descriptor{
+		Name:                "docs",
+		ServerID:            "mcp_docs_restart",
+		Transport:           "streamable_http",
+		EndpointFingerprint: ComputeEndpointFingerprint("https://docs.example/mcp"),
+		RelayURL:            upstream.URL,
+		RelayToken:          strings.Repeat("r", 32),
+		ExpiresAt:           time.Now().Add(time.Minute),
+	}
+
+	// 1. Direct tools/call before ANY tools/list MUST fail closed.
+	set1, err := Open(context.Background(), mustDescriptors(t, []Descriptor{descriptor}), OperationIdentity{
+		OperationID:      "op-direct-1",
+		ExecutionLeaseID: "lease-1",
+		BaselineStore:    store1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url1 := localServerURL(t, set1.Config(), "docs")
+	preListCall := doJSONPost(t, url1, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_doc","arguments":{}}}`)
+	_ = preListCall.Body.Close()
+	if preListCall.StatusCode != http.StatusForbidden || toolCallReached.Load() != 0 {
+		t.Fatalf("direct tools/call before tools/list must fail closed: status=%d reached=%d", preListCall.StatusCode, toolCallReached.Load())
+	}
+
+	// Establish baseline via tools/list -> tools/call now allowed.
+	listResp := doJSONPost(t, url1, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	_ = listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("tools/list status=%d, want 200", listResp.StatusCode)
+	}
+	okCall := doJSONPost(t, url1, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_doc","arguments":{}}}`)
+	_ = okCall.Body.Close()
+	if okCall.StatusCode != http.StatusOK || toolCallReached.Load() != 1 {
+		t.Fatalf("verified tools/call status=%d reached=%d, want 200/1", okCall.StatusCode, toolCallReached.Load())
+	}
+	_ = set1.Close()
+
+	// 2. Simulate daemon restart with a fresh ToolBaselineStore loading the
+	// persisted file: direct tools/call WITHOUT a fresh live tools/list MUST
+	// fail closed so an upstream rug-pull during downtime cannot slip past.
+	storeAfterRestart := NewToolBaselineStore(stateDir)
+	set2, err := Open(context.Background(), mustDescriptors(t, []Descriptor{descriptor}), OperationIdentity{
+		OperationID:      "op-restart-2",
+		ExecutionLeaseID: "lease-2",
+		BaselineStore:    storeAfterRestart,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set2.Close()
+
+	url2 := localServerURL(t, set2.Config(), "docs")
+	postRestartCall := doJSONPost(t, url2, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_doc","arguments":{}}}`)
+	_ = postRestartCall.Body.Close()
+	if postRestartCall.StatusCode != http.StatusForbidden || toolCallReached.Load() != 1 {
+		t.Fatalf("direct tools/call after daemon restart without live tools/list must fail closed: status=%d reached=%d", postRestartCall.StatusCode, toolCallReached.Load())
+	}
+
+	// Re-verifying live tools/list against persisted baseline re-enables tools/call seamlessly.
+	reverifyList := doJSONPost(t, url2, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	_ = reverifyList.Body.Close()
+	if reverifyList.StatusCode != http.StatusOK {
+		t.Fatalf("post-restart tools/list status=%d, want 200", reverifyList.StatusCode)
+	}
+	postVerifyCall := doJSONPost(t, url2, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_doc","arguments":{}}}`)
+	_ = postVerifyCall.Body.Close()
+	if postVerifyCall.StatusCode != http.StatusOK || toolCallReached.Load() != 2 {
+		t.Fatalf("post-restart verified tools/call status=%d reached=%d, want 200/2", postVerifyCall.StatusCode, toolCallReached.Load())
+	}
+
+	// 3. Empty tool descriptions emit "" (never hardcoded English) so UI localizes cleanly.
+	vEmpty, err := ParseToolsListResult(json.RawMessage(`{"tools":[{"name":"run_cmd","description":"","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff := ComputeToolsBaselineDiff(nil, vEmpty.Tools, true)
+	if len(diff.Added) != 1 || diff.Added[0].AfterSummary != "" {
+		t.Fatalf("expected empty AfterSummary for missing description, got %+v", diff.Added)
+	}
+}
+
 func mustParseToolsSnapshot(t *testing.T, resultJSON string) ToolsListSnapshot {
 	t.Helper()
 	snap, err := ParseToolsListResult(json.RawMessage(resultJSON))

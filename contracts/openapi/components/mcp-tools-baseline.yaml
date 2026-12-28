@@ -208,3 +208,67 @@ components:
         expected_digest:
           type: string
           pattern: "^sha256:[0-9a-f]{64}$"
+    McpToolsBaselineApprovalConfirmationView:
+      type: object
+      additionalProperties: false
+      required:
+        - decision_id
+        - room_id
+        - message_id
+        - card_version
+        - status
+        - server_key
+        - expected_digest
+        - cli_action_confirmation
+      description: >-
+        Tier C cli_action_confirmation card created for a human Computer owner
+        to review and approve an exact MCP tools/list baseline digest.
+      properties:
+        decision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        card_version:
+          type: integer
+          format: int64
+          minimum: 1
+        status:
+          type: string
+          enum:
+            [
+              pending,
+              approved,
+              executing,
+              succeeded,
+              failed,
+              denied,
+              expired,
+              unknown,
+            ]
+          x-enum-varnames:
+            [
+              McpToolsBaselineApprovalStatusPending,
+              McpToolsBaselineApprovalStatusApproved,
+              McpToolsBaselineApprovalStatusExecuting,
+              McpToolsBaselineApprovalStatusSucceeded,
+              McpToolsBaselineApprovalStatusFailed,
+              McpToolsBaselineApprovalStatusDenied,
+              McpToolsBaselineApprovalStatusExpired,
+              McpToolsBaselineApprovalStatusUnknown,
+            ]
+        expires_at:
+          type: string
+          format: date-time
+        payload_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"
+        server_key:
+          type: string
+          pattern: "^mcp:[0-9a-f]{64}$"
+        expected_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"
+        cli_action_confirmation:
+          $ref: "./message-cards.yaml#/components/schemas/CliActionConfirmationDecisionView"

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -19,7 +20,7 @@ const (
 	mcpToolsBaselineApproveAction = "mcp_tools_baseline_approve"
 	mcpToolsBaselineRejectAction  = "mcp_tools_baseline_reject"
 
-	cliActionCodeMcpToolsBaselineApprove = "mcp.tools_baseline.approve"
+	cliActionCodeMcpToolsBaselineApprove = typedcard.HumanInitiatedCliActionCodeMcpToolsBaselineApprove
 )
 
 var (
@@ -30,6 +31,20 @@ var (
 type mcpToolsBaselineApproveParams struct {
 	ServerKey      string `json:"server_key"`
 	ExpectedDigest string `json:"expected_digest"`
+}
+
+func (a *App) createHumanCliActionConfirmation(
+	ctx context.Context,
+	tenantID, humanActorID, computerID string,
+	confirmation typedcard.CliActionConfirmationDecision,
+) (typedcard.HumanCliActionConfirmationResult, error) {
+	if a.humanCliActionCreator != nil {
+		return a.humanCliActionCreator(ctx, tenantID, humanActorID, computerID, confirmation)
+	}
+	if a.typedCards == nil {
+		return typedcard.HumanCliActionConfirmationResult{}, typedcard.ErrForbidden
+	}
+	return a.typedCards.CreateHumanCliActionConfirmation(ctx, tenantID, humanActorID, computerID, confirmation)
 }
 
 func (a *App) getLocalComputerMcpToolsBaselines(c *gin.Context) {
@@ -79,14 +94,97 @@ func (a *App) getLocalComputerMcpToolsBaselines(c *gin.Context) {
 }
 
 func (a *App) approveLocalComputerMcpToolsBaseline(c *gin.Context) {
-	a.decideLocalComputerMcpToolsBaseline(c, true, "Failed to approve updated MCP tools on this Computer")
+	c.Header("Cache-Control", "no-store")
+	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
+	humanActorID, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	var req httpapi.LocalMcpToolsBaselineDecisionRequest
+	if !a.decodeLocalAiLabJSON(c, &req, "Invalid MCP tools baseline decision payload.") {
+		return
+	}
+	serverKey := strings.TrimSpace(req.ServerKey)
+	expectedDigest := strings.ToLower(strings.TrimSpace(req.ExpectedDigest))
+	if !mcpToolsBaselineServerKeyPattern.MatchString(serverKey) || !mcpToolsBaselineDigestPattern.MatchString(expectedDigest) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Valid server_key and expected_digest are required")
+		return
+	}
+	if !online {
+		a.writeError(c, http.StatusServiceUnavailable, "COMPUTER_OFFLINE", "Computer must be online to confirm MCP tool changes")
+		return
+	}
+
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, mcpToolsBaselineListAction, nil)
+	if err != nil {
+		a.writeMcpToolsBaselineUpstreamError(c, err, "Failed to verify live MCP tool changes on this Computer")
+		return
+	}
+	view, valid := projectLocalMcpToolsBaselinesView(computer.ComputerID, true, raw)
+	if !valid {
+		a.writeError(c, http.StatusBadGateway, "DAEMON_REQUEST_FAILED", "Computer returned an invalid MCP tools baseline payload")
+		return
+	}
+	if view.FailClosed {
+		a.writeError(c, http.StatusServiceUnavailable, "MCP_BASELINE_STORE_CORRUPTED", "Local MCP tool trust records could not be verified on this Computer")
+		return
+	}
+
+	var matched *httpapi.McpToolBaselinePendingView
+	for i := range view.Pending {
+		if view.Pending[i].ServerKey == serverKey {
+			matched = &view.Pending[i]
+			break
+		}
+	}
+	if matched == nil ||
+		subtle.ConstantTimeCompare([]byte(strings.ToLower(matched.PendingDigest)), []byte(expectedDigest)) != 1 {
+		a.writeError(
+			c,
+			http.StatusConflict,
+			"MCP_BASELINE_DIGEST_MISMATCH",
+			"MCP server tools changed again before confirmation; refresh and review the latest changes",
+		)
+		return
+	}
+
+	sponsorAccountID := currentPrincipal(c).Session.AccountID
+	confirmation, err := buildMcpToolsBaselineConfirmationDecision(
+		computer.ComputerID,
+		humanActorID,
+		sponsorAccountID,
+		serverKey,
+		expectedDigest,
+		*matched,
+	)
+	if err != nil {
+		a.internalError(c, "build mcp tools baseline confirmation", err)
+		return
+	}
+
+	created, err := a.createHumanCliActionConfirmation(
+		c.Request.Context(),
+		tenantID,
+		humanActorID,
+		computer.ComputerID,
+		confirmation,
+	)
+	if a.writeTypedCardError(c, err) {
+		return
+	}
+	if err != nil {
+		a.internalError(c, "create mcp tools baseline confirmation", err)
+		return
+	}
+
+	c.JSON(http.StatusOK, toMcpToolsBaselineApprovalConfirmationView(serverKey, expectedDigest, created))
 }
 
 func (a *App) rejectLocalComputerMcpToolsBaseline(c *gin.Context) {
-	a.decideLocalComputerMcpToolsBaseline(c, false, "Failed to keep updated MCP tools blocked on this Computer")
-}
-
-func (a *App) decideLocalComputerMcpToolsBaseline(c *gin.Context, approve bool, fallbackErr string) {
 	c.Header("Cache-Control", "no-store")
 	tenantID, computerID := c.Param("tenantId"), c.Param("computerId")
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
@@ -111,21 +209,12 @@ func (a *App) decideLocalComputerMcpToolsBaseline(c *gin.Context, approve bool, 
 		return
 	}
 
-	payload := map[string]any{
+	raw, err := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, mcpToolsBaselineRejectAction, map[string]any{
 		"server_key":      serverKey,
 		"expected_digest": expectedDigest,
-	}
-	var (
-		raw map[string]any
-		err error
-	)
-	if approve {
-		raw, err = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, mcpToolsBaselineApproveAction, payload)
-	} else {
-		raw, err = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, mcpToolsBaselineRejectAction, payload)
-	}
+	})
 	if err != nil {
-		a.writeMcpToolsBaselineUpstreamError(c, err, fallbackErr)
+		a.writeMcpToolsBaselineUpstreamError(c, err, "Failed to keep updated MCP tools blocked on this Computer")
 		return
 	}
 	snapshotRaw := raw
@@ -140,6 +229,186 @@ func (a *App) decideLocalComputerMcpToolsBaseline(c *gin.Context, approve bool, 
 	c.JSON(http.StatusOK, view)
 }
 
+func buildMcpToolsBaselineConfirmationDecision(
+	computerID, humanActorID, sponsorAccountID, serverKey, expectedDigest string,
+	pending httpapi.McpToolBaselinePendingView,
+) (typedcard.CliActionConfirmationDecision, error) {
+	paramsJSON, err := json.Marshal(mcpToolsBaselineApproveParams{
+		ServerKey:      serverKey,
+		ExpectedDigest: expectedDigest,
+	})
+	if err != nil {
+		return typedcard.CliActionConfirmationDecision{}, err
+	}
+	cliReq := typedcard.CliActionConfirmationRequest{
+		ActionCode:           cliActionCodeMcpToolsBaselineApprove,
+		Domain:               "mcp",
+		ComputerID:           computerID,
+		ExpectedStateVersion: expectedDigest,
+		SponsorActorID:       humanActorID,
+		SponsorAccountID:     sponsorAccountID,
+		Params:               paramsJSON,
+	}
+	actionDigest, err := typedcard.ComputeCliActionDigest(cliReq)
+	if err != nil {
+		return typedcard.CliActionConfirmationDecision{}, err
+	}
+	cliReq.ActionDigest = actionDigest
+
+	frozenDiff := make([]typedcard.CliActionDiffItem, 0, 5)
+	serverLabel := strings.TrimSpace(pending.DisplayName)
+	if serverLabel == "" {
+		serverLabel = pending.ServerId
+	}
+	frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
+		Field: "mcp_server",
+		After: serverLabel,
+	})
+	if pending.Diff.Added != nil && len(*pending.Diff.Added) > 0 {
+		frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
+			Field: "added_tools",
+			After: summarizeFrozenToolEntries(*pending.Diff.Added),
+		})
+	}
+	if pending.Diff.Modified != nil && len(*pending.Diff.Modified) > 0 {
+		frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
+			Field: "changed_tools",
+			After: summarizeFrozenToolEntries(*pending.Diff.Modified),
+		})
+	}
+	if pending.Diff.Removed != nil && len(*pending.Diff.Removed) > 0 {
+		frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
+			Field:  "removed_tools",
+			Before: summarizeFrozenToolEntries(*pending.Diff.Removed),
+		})
+	}
+	frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
+		Field:  "risk_summary",
+		Before: shortDigestPrefix(pending.BaselineDigest),
+		After:  shortDigestPrefix(&pending.PendingDigest),
+	})
+
+	riskLevel := "high"
+	var riskFlags []string
+	if pending.Diff.ExemptClaimCount > 0 || pending.Diff.HighRiskCount > 0 {
+		riskLevel = "critical"
+		riskFlags = []string{typedcard.CliActionRiskFlagSecurityDowngrade}
+	}
+
+	return typedcard.CliActionConfirmationDecision{
+		Request: cliReq,
+		View: typedcard.CliActionConfirmationView{
+			ActionCode:    cliActionCodeMcpToolsBaselineApprove,
+			Domain:        "mcp",
+			RiskLevel:     riskLevel,
+			FrozenDiff:    frozenDiff,
+			TargetSummary: serverLabel,
+			ActionDigest:  actionDigest,
+			CanRemember:   false,
+			RiskFlags:     riskFlags,
+		},
+	}, nil
+}
+
+func summarizeFrozenToolEntries(entries []httpapi.McpToolBaselineDiffEntry) string {
+	const maxShown = 6
+	names := make([]string, 0, min(len(entries), maxShown))
+	for i, entry := range entries {
+		if i >= maxShown {
+			break
+		}
+		name := strings.TrimSpace(entry.Name)
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	if len(entries) > maxShown {
+		return fmt.Sprintf("%s (+%d)", strings.Join(names, ", "), len(entries)-maxShown)
+	}
+	return strings.Join(names, ", ")
+}
+
+func shortDigestPrefix(digest *string) string {
+	if digest == nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(*digest)
+	if len(trimmed) > 19 {
+		return trimmed[:19]
+	}
+	return trimmed
+}
+
+func toMcpToolsBaselineApprovalConfirmationView(
+	serverKey, expectedDigest string,
+	created typedcard.HumanCliActionConfirmationResult,
+) httpapi.McpToolsBaselineApprovalConfirmationView {
+	cliView := httpapi.CliActionConfirmationDecisionView{
+		ActionCode:   created.View.ActionCode,
+		ActionDigest: created.View.ActionDigest,
+		CanRemember:  false,
+		Domain:       created.View.Domain,
+		RiskLevel:    httpapi.CliActionConfirmationDecisionViewRiskLevel(created.View.RiskLevel),
+	}
+	if created.View.TargetSummary != "" {
+		summary := created.View.TargetSummary
+		cliView.TargetSummary = &summary
+	}
+	if created.View.CommandPreview != "" {
+		preview := created.View.CommandPreview
+		cliView.CommandPreview = &preview
+	}
+	if len(created.View.FrozenDiff) > 0 {
+		items := make([]httpapi.CliActionDiffItem, 0, len(created.View.FrozenDiff))
+		for _, item := range created.View.FrozenDiff {
+			entry := httpapi.CliActionDiffItem{Field: item.Field}
+			if item.Before != "" {
+				before := item.Before
+				entry.Before = &before
+			}
+			if item.After != "" {
+				after := item.After
+				entry.After = &after
+			}
+			items = append(items, entry)
+		}
+		cliView.FrozenDiff = &items
+	}
+	if len(created.View.RiskFlags) > 0 {
+		flags := make([]httpapi.CliActionRiskFlag, 0, len(created.View.RiskFlags))
+		for _, flag := range created.View.RiskFlags {
+			flags = append(flags, httpapi.CliActionRiskFlag(flag))
+		}
+		cliView.RiskFlags = &flags
+	}
+	status := httpapi.McpToolsBaselineApprovalConfirmationViewStatus(created.Status)
+	if status == "" {
+		status = httpapi.McpToolsBaselineApprovalStatusPending
+	}
+	out := httpapi.McpToolsBaselineApprovalConfirmationView{
+		DecisionId:            created.DecisionID,
+		RoomId:                created.RoomID,
+		MessageId:             created.MessageID,
+		CardVersion:           created.CardVersion,
+		Status:                status,
+		ExpiresAt:             created.ExpiresAt,
+		ServerKey:             serverKey,
+		ExpectedDigest:        expectedDigest,
+		CliActionConfirmation: cliView,
+	}
+	if created.PayloadDigest != "" {
+		digest := created.PayloadDigest
+		out.PayloadDigest = &digest
+	}
+	return out
+}
+
+func isMcpBaselineStorageErrorCode(code string) bool {
+	return code == "MCP_BASELINE_STORE_CORRUPTED" ||
+		code == "BASELINE_PERSIST_FAILED" ||
+		code == "MCP_BASELINE_UNAVAILABLE"
+}
+
 func (a *App) writeMcpToolsBaselineUpstreamError(c *gin.Context, err error, fallbackMsg string) {
 	var upstream *nodeServicesStatusError
 	if errors.As(err, &upstream) {
@@ -147,6 +416,14 @@ func (a *App) writeMcpToolsBaselineUpstreamError(c *gin.Context, err error, fall
 		msg := upstream.Message
 		if msg == "" {
 			msg = fallbackMsg
+		}
+		if code == "MCP_BASELINE_DIGEST_MISMATCH" {
+			a.writeError(c, http.StatusConflict, code, msg)
+			return
+		}
+		if isMcpBaselineStorageErrorCode(code) {
+			a.writeError(c, http.StatusServiceUnavailable, code, msg)
+			return
 		}
 		switch upstream.StatusCode {
 		case http.StatusBadRequest:
@@ -258,19 +535,23 @@ func (a *App) mcpToolsBaselineApproveExecutor() CliActionHandler {
 				return errors.New("invalid MCP server_key or expected_digest")
 			}
 			if req.ExpectedStateVersion != "" && subtle.ConstantTimeCompare([]byte(strings.ToLower(req.ExpectedStateVersion)), []byte(expectedDigest)) != 1 {
-				return errors.New("expected_state_version does not match expected_digest")
+				return ErrCliActionStateConflict
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return errors.New("local computer is unavailable for baseline verification")
+				return fmt.Errorf("%w: local computer is unavailable for baseline verification", ErrCliActionStorageUnavailable)
 			}
 			raw, err := a.dispatchDaemonLocalAiControl(ctx, computer, mcpToolsBaselineListAction, nil)
 			if err != nil {
-				return errors.New("could not inspect live MCP tool baseline on local computer")
+				var upstream *nodeServicesStatusError
+				if errors.As(err, &upstream) && isMcpBaselineStorageErrorCode(upstream.Code) {
+					return fmt.Errorf("%w: local MCP tool baseline store is unreadable or failed closed", ErrCliActionStorageUnavailable)
+				}
+				return fmt.Errorf("%w: could not inspect live MCP tool baseline on local computer", ErrCliActionStorageUnavailable)
 			}
 			view, valid := projectLocalMcpToolsBaselinesView(computer.ComputerID, true, raw)
 			if !valid || view.FailClosed {
-				return errors.New("local MCP tool baseline store is unavailable or failed closed")
+				return fmt.Errorf("%w: local MCP tool baseline store is unavailable or failed closed", ErrCliActionStorageUnavailable)
 			}
 			for _, item := range view.Pending {
 				if item.ServerKey == serverKey {
@@ -299,7 +580,7 @@ func (a *App) mcpToolsBaselineApproveExecutor() CliActionHandler {
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return cliActionFailed("local computer is unavailable")
+				return cliActionFailed("storage_unavailable: local computer is unavailable")
 			}
 			raw, err := a.dispatchDaemonLocalAiControl(ctx, computer, mcpToolsBaselineApproveAction, map[string]any{
 				"server_key":      serverKey,
@@ -307,10 +588,15 @@ func (a *App) mcpToolsBaselineApproveExecutor() CliActionHandler {
 			})
 			if err != nil {
 				var upstream *nodeServicesStatusError
-				if errors.As(err, &upstream) && upstream.Code == "MCP_BASELINE_DIGEST_MISMATCH" {
-					return cliActionFailed("MCP server tools changed again before approval; the server remains blocked")
+				if errors.As(err, &upstream) {
+					if upstream.Code == "MCP_BASELINE_DIGEST_MISMATCH" {
+						return cliActionFailed("state_conflict: MCP server tools changed again before approval; the server remains blocked")
+					}
+					if isMcpBaselineStorageErrorCode(upstream.Code) {
+						return cliActionFailed("storage_unavailable: local MCP tool baseline store could not be verified or saved")
+					}
 				}
-				return cliActionFailed("could not approve updated MCP tools on the local computer")
+				return cliActionFailed("storage_unavailable: could not approve updated MCP tools on the local computer")
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",

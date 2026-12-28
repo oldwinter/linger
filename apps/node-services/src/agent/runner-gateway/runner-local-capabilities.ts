@@ -38,6 +38,7 @@ import {
   FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   isCliToolsControlAction,
   isDshExtensionsControlAction,
+  isMcpToolsBaselineControlAction,
   isSupportedLocalRuntimeType,
   FIRST_MODEL_SOURCE_COMPUTER_VERSION,
   FIRST_RUNTIME_SETUP_COMPUTER_VERSION,
@@ -717,6 +718,14 @@ export class RunnerLocalCapabilities {
     ) {
       throw new LocalComputerCapabilityError(
         "Local Computer must be upgraded to support DeepSeek Harness extension management",
+      );
+    }
+    if (
+      isMcpToolsBaselineControlAction(command.action) &&
+      !connection.mcpToolsBaselineSupported
+    ) {
+      throw new LocalComputerCapabilityError(
+        "Local Computer must be upgraded to support MCP tool baseline protection",
       );
     }
     const timeoutMs = localAiControlTimeoutMs(command.action);

@@ -450,6 +450,7 @@ export const runnerGatewayEnvelopeSchema = {
         "runtime_catalog_diagnostic_codes",
         "runtime_diagnostics_pending",
         "mcp_diagnosis",
+        "mcp_tools_baseline",
       ],
     },
     McpFailureReason: {
@@ -9549,6 +9550,11 @@ export const runnerGatewayEnvelopeSchema = {
             "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
           type: "boolean",
         },
+        mcp_tools_baseline_supported: {
+          description:
+            "Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.",
+          type: "boolean",
+        },
       },
     },
     RunnerRuntimeDiagnostics: {
@@ -9615,6 +9621,11 @@ export const runnerGatewayEnvelopeSchema = {
         dsh_extensions_supported: {
           description:
             "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          type: "boolean",
+        },
+        mcp_tools_baseline_supported: {
+          description:
+            "Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.",
           type: "boolean",
         },
         byok_display_name: {

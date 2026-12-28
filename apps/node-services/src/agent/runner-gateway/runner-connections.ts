@@ -808,6 +808,7 @@ export class RunnerConnections {
       runtimeDiagnosticsRevision: 0,
       windowsGitBash,
       dshExtensionsSupported: false,
+      mcpToolsBaselineSupported: false,
       cliToolsSupported: false,
       byokDisplayNameSupported: false,
       localModelsRevision: 0,
@@ -1022,6 +1023,10 @@ export class RunnerConnections {
       if (typeof envelope.dsh_extensions_supported === "boolean") {
         connection.dshExtensionsSupported = envelope.dsh_extensions_supported;
       }
+      if (typeof envelope.mcp_tools_baseline_supported === "boolean") {
+        connection.mcpToolsBaselineSupported =
+          envelope.mcp_tools_baseline_supported;
+      }
       observeHostHeartbeat(this.owners, connection.runnerId, envelope);
       if (connection.operationReconciled) {
         const now = Date.now();
@@ -1088,6 +1093,10 @@ export class RunnerConnections {
         }
         if (typeof envelope.dsh_extensions_supported === "boolean") {
           connection.dshExtensionsSupported = envelope.dsh_extensions_supported;
+        }
+        if (typeof envelope.mcp_tools_baseline_supported === "boolean") {
+          connection.mcpToolsBaselineSupported =
+            envelope.mcp_tools_baseline_supported;
         }
         if (envelope.windows_git_bash !== undefined) {
           connection.windowsGitBash = envelope.windows_git_bash;

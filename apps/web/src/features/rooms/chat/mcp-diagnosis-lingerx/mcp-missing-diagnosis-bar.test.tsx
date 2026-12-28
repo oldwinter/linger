@@ -147,16 +147,22 @@ describe("selectActiveRoomMcpDiagnosis", () => {
     expect(clearedNextRun).toBeNull();
   });
 
-  it("restricts settings routes to safe tenant paths", () => {
+  it("restricts settings routes to safe tenant paths and preserves source computerId on /settings/mcp", () => {
     expect(resolveSafeMcpSettingsRoute("t1", "/settings/services#mcp")).toBe(
       "/t/t1/settings/services#mcp",
     );
-    expect(resolveSafeMcpSettingsRoute("t1", "https://evil.example/x")).toBe(
-      "/t/t1/settings/services#mcp",
+    expect(resolveSafeMcpSettingsRoute("t1", "/settings/mcp", "comp_b")).toBe(
+      "/t/t1/settings/mcp?computerId=comp_b",
     );
-    expect(resolveSafeMcpSettingsRoute("t1", "/settings/../admin")).toBe(
-      "/t/t1/settings/services#mcp",
-    );
+    expect(
+      resolveSafeMcpSettingsRoute("t1", "/settings/mcp#pending", "comp_b"),
+    ).toBe("/t/t1/settings/mcp?computerId=comp_b#pending");
+    expect(
+      resolveSafeMcpSettingsRoute("t1", "https://evil.example/x", "comp_b"),
+    ).toBe("/t/t1/settings/services#mcp");
+    expect(
+      resolveSafeMcpSettingsRoute("t1", "/settings/../admin", "comp_b"),
+    ).toBe("/t/t1/settings/services#mcp");
   });
 });
 
@@ -315,5 +321,39 @@ describe("McpMissingDiagnosisBar", () => {
     ).toContain(
       "GitHub\uff1a\u5de5\u5177\u5df2\u53d8\u66f4\uff0c\u9700\u786e\u8ba4",
     );
+  });
+
+  it("routes /settings/mcp diagnosis link to the originating computerId when provided", async () => {
+    const toolsChangedDiagnosis: ActiveRoomMcpDiagnosis = {
+      agentActorId: "actor_computer_b",
+      retryRunId: "run_b",
+      retryRunStatusId: "run_status_b",
+      retryable: false,
+      settingsRoute: "/settings/mcp",
+      signature: "run_status_b|1|github:tools_changed",
+      servers: [
+        {
+          server_id: "github",
+          display_name: "GitHub",
+          reason: "tools_changed",
+          detail: "MCP server tools changed and require approval",
+          retryable: false,
+        },
+      ],
+    };
+
+    await setLanguage("en");
+    render(
+      <MemoryRouter>
+        <McpMissingDiagnosisBar
+          computerId="comp_b"
+          diagnosis={toolsChangedDiagnosis}
+          tenantId="tenant_acme"
+        />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.getByTestId("mcp-diagnosis-settings-link").getAttribute("href"),
+    ).toBe("/t/tenant_acme/settings/mcp?computerId=comp_b");
   });
 });

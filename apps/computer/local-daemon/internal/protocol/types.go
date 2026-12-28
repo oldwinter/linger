@@ -95,6 +95,7 @@ type Event struct {
 	WindowsGitBash            *bool           `json:"windows_git_bash,omitempty"`
 	CLIToolsSupported         *bool           `json:"cli_tools_supported,omitempty"`
 	DshExtensionsSupported    *bool           `json:"dsh_extensions_supported,omitempty"`
+	McpToolsBaselineSupported *bool           `json:"mcp_tools_baseline_supported,omitempty"`
 	ActiveOperations          json.RawMessage `json:"active_operations,omitempty"`
 	AgentRunners              json.RawMessage `json:"agent_runners,omitempty"`
 	ByokDisplayName           *bool           `json:"byok_display_name,omitempty"`

@@ -75,6 +75,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "runtime_catalog_diagnostic_codes",
     "runtime_diagnostics_pending",
     "mcp_diagnosis",
+    "mcp_tools_baseline",
   ];
 
 export function buildWelcomeServiceFeatures(

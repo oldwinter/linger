@@ -11541,7 +11541,8 @@
     "actionErrorNotice": "暂时无法更新工具信任状态，请稍后重试。",
     "addedHeading": "新增工具",
     "approveAction": "信任更新工具",
-    "approvingAction": "正在更新…",
+    "approveInitialAction": "信任工具",
+    "approvingAction": "准备确认中…",
     "changeAnnotations": "权限声明变更",
     "changeDescription": "说明已修改",
     "changeExemptClaim": "新增免确认声明",
@@ -11551,9 +11552,25 @@
     "changeReadOnlyFlip": "只读标记变更",
     "changeTitle": "标题已修改",
     "changedHeading": "变更工具",
+    "confirmCancelAction": "取消",
+    "confirmDeniedNotice": "已取消确认，这些工具将继续保持拦截。",
+    "confirmExpiredNotice": "该确认请求在批准前已过期，准备好后请重新审核。",
+    "confirmModalInitialTitle": "确认信任新扩展工具",
+    "confirmModalSubtitle": "批准前请核对来自 {computer} 的锁定工具摘要。",
+    "confirmModalTitle": "确认信任扩展工具",
+    "confirmOwnerRequester": "你（电脑所有者）",
+    "confirmPendingTimeoutNotice": "{computer} 仍在应用批准结果，请稍后点击重试刷新。",
+    "confirmSubmitAction": "确认并信任",
+    "confirmSubmittingAction": "正在应用…",
     "conflictNotice": "在你查看期间，这些工具又发生了变化。下方已刷新为最新变更，请重新核对后再决定是否信任。",
+    "conflictRefreshFailedNotice": "这些工具再次发生了变化，且暂时无法刷新最新变更。请点击“重试”重新加载后再决定是否信任。",
     "failClosedDescription": "在本地信任记录文件修复前，这台电脑上的外部扩展工具将保持拦截。",
     "failClosedTitle": "无法校验已保存的扩展工具信任记录",
+    "loadErrorNotice": "无法检查 {computer} 上的扩展工具变更，请检查连接后重试。",
+    "noDescription": "未提供说明",
+    "otherComputersPendingHint": {
+      "other": "另有 {count} 台电脑也有待审核的扩展工具。"
+    },
     "pendingBadge": {
       "other": "{count} 个扩展待确认"
     },
@@ -11561,6 +11578,7 @@
     "rejectAction": "保持拦截",
     "rejectingAction": "正在更新…",
     "removedHeading": "移除工具",
+    "retryLoadAction": "重试",
     "riskBrowserControl": "可控制浏览器或屏幕",
     "riskConfirmationExempt": "请求跳过审批",
     "riskCredentialAccess": "可访问凭据",
@@ -11571,9 +11589,36 @@
     "riskNotReadOnly": "可能产生修改",
     "riskReadOnly": "只读",
     "sectionDescription": "{computer} 上有扩展工具自上次信任后发生了变更，在你确认前已暂停调用。",
+    "sectionDescriptionInitial": "{computer} 上首次发现高风险扩展工具，在你审核信任或保持拦截前会保持暂停。",
+    "sectionDescriptionMixed": "{computer} 上的扩展工具需要你的审核后，Agent 才能运行。",
+    "sectionDescriptionOffline": "{computer} 当前离线。请连接该电脑或切换到其他电脑查看扩展工具。",
     "sectionTitle": "待你确认的扩展工具变更",
+    "sectionTitleInitial": "待你审核的新扩展工具",
+    "selectedComputerHealthy": "{computer} 上的所有扩展工具均与已信任基线一致。",
     "statusBlocked": "待确认",
     "statusKeptBlocked": "已保持拦截",
+    "storageErrorNotice": "无法校验或保存 {computer} 上的本地工具信任文件。在修复该文件前，外部工具将继续保持拦截。",
+    "summaryAdded": {
+      "other": "新增 {count} 个"
+    },
+    "summaryChanged": {
+      "other": "变更 {count} 个"
+    },
+    "summaryDriftedPrefix": "相比上次信任已变更 · {details}",
+    "summaryExemptClaim": {
+      "other": "{count} 个请求跳过审批"
+    },
+    "summaryHighRisk": {
+      "other": "{count} 个高风险"
+    },
+    "summaryInitialPrefix": "首次审核 · {details}",
+    "summaryNoToolDiff": "工具定义已变更",
+    "summaryPartSeparator": "、",
+    "summaryRemoved": {
+      "other": "移除 {count} 个"
+    },
+    "summaryRiskSeparator": " · ",
+    "unsupportedErrorNotice": "请先更新这台电脑上的客户端，再审核扩展工具信任变更。",
     "updatedSummaryLabel": "现说明：{text}"
   },
   "meetingCompanion": {

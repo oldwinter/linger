@@ -53,7 +53,7 @@ approveLocalComputerMcpToolsBaseline:
   post:
     tags: [Local Computers]
     operationId: approveLocalComputerMcpToolsBaseline
-    summary: Approve an exact reviewed MCP tools/list digest on an owned Local Computer (anti-TOCTOU).
+    summary: Create a Tier C cli_action_confirmation card to approve an exact reviewed MCP tools/list digest on an owned Local Computer (anti-TOCTOU).
     requestBody:
       required: true
       content:
@@ -62,11 +62,11 @@ approveLocalComputerMcpToolsBaseline:
             $ref: "../components/mcp-tools-baseline.yaml#/components/schemas/LocalMcpToolsBaselineDecisionRequest"
     responses:
       "200":
-        description: Updated MCP tools baseline snapshot after exact-digest approval.
+        description: Created or reused Tier C cli_action_confirmation card bound to the exact reviewed MCP tools/list digest.
         content:
           application/json:
             schema:
-              $ref: "../components/mcp-tools-baseline.yaml#/components/schemas/LocalMcpToolsBaselinesView"
+              $ref: "../components/mcp-tools-baseline.yaml#/components/schemas/McpToolsBaselineApprovalConfirmationView"
       "400":
         $ref: "../components/common.yaml#/components/responses/BadRequest"
       "401":

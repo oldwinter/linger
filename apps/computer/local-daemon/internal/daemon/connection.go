@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/registration"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -575,6 +576,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.prestartRuntimeStages.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePrestartRuntimeStages))
 	d.activityProgress.Store(slices.Contains(command.ServiceFeatures, serviceFeatureActivityProgress))
 	d.mcpDiagnosis.Store(slices.Contains(command.ServiceFeatures, serviceFeatureMcpDiagnosis))
+	d.mcpToolsBaselineFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureMcpToolsBaseline))
 	d.modelResponseTelemetry.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTelemetry))
 	d.modelResponseTruncation.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTruncation))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
@@ -837,6 +839,10 @@ func (d *Daemon) updateRuntimeInventory(
 		supported := true
 		ev.DshExtensionsSupported = &supported
 	}
+	if d.mcpToolsBaselineFeature.Load() {
+		supported := true
+		ev.McpToolsBaselineSupported = &supported
+	}
 	if err := d.diagnosticsStream.Send(ctx, ev); err != nil {
 		return err
 	}
@@ -1008,6 +1014,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.prestartRuntimeStages.Store(false)
 		d.activityProgress.Store(false)
 		d.mcpDiagnosis.Store(false)
+		d.mcpToolsBaselineFeature.Store(false)
 		d.modelResponseTelemetry.Store(false)
 		d.modelResponseTruncation.Store(false)
 		d.localModelLoadingStatus.Store(false)
@@ -1195,11 +1202,17 @@ func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event
 	return event
 }
 
-// negotiatedMcpDiagnosis strips optional mcp_diagnosis payloads from
-// status.changed frames when replaying or delivering to an Agent Service
-// without serviceFeatureMcpDiagnosis.
+// negotiatedMcpDiagnosis strips optional mcp_diagnosis payloads when the Agent
+// Service does not advertise serviceFeatureMcpDiagnosis, and projects
+// tools_changed entries to legacy-safe policy_blocked when the Agent Service
+// advertises serviceFeatureMcpDiagnosis without serviceFeatureMcpToolsBaseline.
 func (d *Daemon) negotiatedMcpDiagnosis(event protocol.Event) protocol.Event {
-	if d.mcpDiagnosis.Load() || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"mcp_diagnosis"`)) {
+	if event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"mcp_diagnosis"`)) {
+		return event
+	}
+	allowDiagnosis := d.mcpDiagnosis.Load()
+	allowBaseline := d.mcpToolsBaselineFeature.Load()
+	if allowDiagnosis && allowBaseline {
 		return event
 	}
 	var body map[string]any
@@ -1210,7 +1223,39 @@ func (d *Daemon) negotiatedMcpDiagnosis(event protocol.Event) protocol.Event {
 	if kind != "status.changed" || body["mcp_diagnosis"] == nil {
 		return event
 	}
-	delete(body, "mcp_diagnosis")
+	if !allowDiagnosis {
+		delete(body, "mcp_diagnosis")
+		if rewritten, err := json.Marshal(body); err == nil {
+			event.Payload = rewritten
+		}
+		return event
+	}
+	diag, ok := body["mcp_diagnosis"].(map[string]any)
+	if !ok {
+		return event
+	}
+	changed := false
+	if servers, ok := diag["servers"].([]any); ok {
+		for _, item := range servers {
+			server, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if reason, _ := server["reason"].(string); reason == string(mcpproxy.ReasonToolsChanged) {
+				server["reason"] = string(mcpproxy.ReasonPolicyBlocked)
+				server["detail"] = "MCP server is blocked by policy"
+				server["retryable"] = false
+				changed = true
+			}
+		}
+	}
+	if route, _ := diag["settings_route"].(string); route == mcpproxy.ToolsBaselineSettingsRoute {
+		diag["settings_route"] = mcpproxy.DefaultSettingsRoute
+		changed = true
+	}
+	if !changed {
+		return event
+	}
 	if rewritten, err := json.Marshal(body); err == nil {
 		event.Payload = rewritten
 	}
@@ -1339,6 +1384,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	}
 	gates := d.diagnosticGates()
 	allowDSHExtensions := d.dshExtensions.Load()
+	allowMcpToolsBaseline := d.mcpToolsBaselineFeature.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
 	reportByokDisplayName := d.ByokDisplayNameReport()
 	// Always replay retained events BEFORE sending the post-welcome diagnostics
@@ -1411,6 +1457,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		d.reportRuntimeDiagnosticsPending.Load() ||
 		d.cliTools.Load() ||
 		allowDSHExtensions ||
+		allowMcpToolsBaseline ||
 		reportByokDisplayName != nil
 	if postWelcomeDiagEmpty && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
 		postWelcomeDiag = dshOnlyLegacyHelloDiagnostic(firstRuntimeDiagnosticCheckedAt(d.runtimeDiagnostics))
@@ -1457,6 +1504,10 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if allowDSHExtensions {
 		supported := true
 		ev.DshExtensionsSupported = &supported
+	}
+	if allowMcpToolsBaseline {
+		supported := true
+		ev.McpToolsBaselineSupported = &supported
 	}
 	if err := stream.Send(ctx, ev); err != nil {
 		return err
@@ -1874,6 +1925,7 @@ const serviceFeatureDSHRuntime = "dsh_runtime"
 const serviceFeatureCLITools = "cli_tools"
 const serviceFeatureRuntimeDiagnosticsPending = "runtime_diagnostics_pending"
 const serviceFeatureDSHExtensions = "dsh_extensions"
+const serviceFeatureMcpToolsBaseline = "mcp_tools_baseline"
 
 // serviceFeatureSystemTelemetryPinnedSource in runner.welcome's service_features
 // says the Agent Service accepts pinned_retrieval_source on system_telemetry snapshots.

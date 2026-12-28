@@ -422,6 +422,7 @@ type Daemon struct {
 	prestartRuntimeStages     atomic.Bool
 	activityProgress          atomic.Bool
 	mcpDiagnosis              atomic.Bool
+	mcpToolsBaselineFeature   atomic.Bool
 	mcpDiagnosisTimeout       time.Duration
 	mcpDiagnosisPostExitGrace time.Duration
 	modelResponseTelemetry    atomic.Bool

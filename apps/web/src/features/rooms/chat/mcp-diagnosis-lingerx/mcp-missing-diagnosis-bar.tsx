@@ -39,6 +39,10 @@ function formatReasonLabel(t: Translate, reason: McpFailureReason): string {
 }
 
 export interface McpMissingDiagnosisHostProps {
+  readonly agentComputerByActorId?: ReadonlyMap<
+    string,
+    { readonly computer: { readonly computerId: string } }
+  >;
   readonly redeliverRoomRun?: (runId: string) => Promise<unknown> | void;
   readonly runStatuses: readonly TeamHubRunStatus[];
   readonly runtimePresentationEventsByRunStatusId: Readonly<
@@ -52,6 +56,7 @@ export interface McpMissingDiagnosisHostProps {
  * static Room Chat bundle and renders 0px when all bound servers are healthy.
  */
 export function McpMissingDiagnosisHost({
+  agentComputerByActorId,
   redeliverRoomRun,
   runStatuses,
   runtimePresentationEventsByRunStatusId,
@@ -66,8 +71,12 @@ export function McpMissingDiagnosisHost({
     [runStatuses, runtimePresentationEventsByRunStatusId],
   );
   if (!diagnosis) return null;
+  const computerId = diagnosis.agentActorId
+    ? agentComputerByActorId?.get(diagnosis.agentActorId)?.computer.computerId
+    : undefined;
   return (
     <McpMissingDiagnosisBar
+      computerId={computerId}
       diagnosis={diagnosis}
       onRetry={
         diagnosis.retryable && diagnosis.retryRunId && redeliverRoomRun
@@ -82,6 +91,7 @@ export function McpMissingDiagnosisHost({
 }
 
 export interface McpMissingDiagnosisBarProps {
+  readonly computerId?: string;
   readonly diagnosis: ActiveRoomMcpDiagnosis | null;
   readonly onRetry?: () => Promise<void> | void;
   readonly tenantId: string;
@@ -93,6 +103,7 @@ export interface McpMissingDiagnosisBarProps {
  * by policy. Renders 0 pixels and 0 DOM nodes when all servers are healthy.
  */
 export function McpMissingDiagnosisBar({
+  computerId,
   diagnosis,
   onRetry,
   tenantId,
@@ -138,6 +149,7 @@ export function McpMissingDiagnosisBar({
   const settingsTo = resolveSafeMcpSettingsRoute(
     tenantId,
     diagnosis.settingsRoute,
+    computerId,
   );
   const showRetry = Boolean(diagnosis.retryable && onRetry);
 

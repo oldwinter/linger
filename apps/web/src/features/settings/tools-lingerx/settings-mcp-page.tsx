@@ -113,6 +113,8 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
 
   const activeTab = parseMcpTab(searchParams.get("tab"));
   const requestedAgentId = searchParams.get("agent")?.trim() ?? "";
+  const requestedComputerId =
+    searchParams.get("computerId")?.trim() || undefined;
 
   const [showAddForm, setShowAddForm] = useState(false);
   const [name, setName] = useState("");
@@ -299,6 +301,7 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
   function updateSearch(patch: {
     readonly tab?: McpHubTab;
     readonly agent?: string;
+    readonly computerId?: string;
   }) {
     if (patch.tab && patch.tab !== activeTab && showAddForm) {
       resetAddForm();
@@ -310,6 +313,10 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
     if (patch.agent !== undefined) {
       if (patch.agent) next.set("agent", patch.agent);
       else next.delete("agent");
+    }
+    if (patch.computerId !== undefined) {
+      if (patch.computerId) next.set("computerId", patch.computerId);
+      else next.delete("computerId");
     }
     setSearchParams(next, { replace: true });
   }
@@ -585,7 +592,13 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
         </div>
       ) : null}
 
-      <McpToolsBaselineReviewSection tenantId={tenantId} />
+      <McpToolsBaselineReviewSection
+        onSelectQueryComputer={(nextComputerId) =>
+          updateSearch({ computerId: nextComputerId })
+        }
+        queryComputerId={requestedComputerId}
+        tenantId={tenantId}
+      />
 
       {activeTab === "shared" ? (
         <>

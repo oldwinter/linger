@@ -143,6 +143,7 @@ func TestDaemonOpenOperationMCPEnforcesBaselineAndEmitsToolsChangedDiagnosis(t *
 		mcpDiagnosisTimeout: 2 * time.Second,
 	}
 	d.mcpDiagnosis.Store(true)
+	d.mcpToolsBaselineFeature.Store(true)
 
 	relays, err := json.Marshal([]mcpproxy.Descriptor{{
 		Name:                "docs",
@@ -229,5 +230,88 @@ func TestDaemonOpenOperationMCPEnforcesBaselineAndEmitsToolsChangedDiagnosis(t *
 		parsed.McpDiagnosis.Servers[0].Reason != mcpproxy.ReasonToolsChanged ||
 		parsed.McpDiagnosis.SettingsRoute != mcpproxy.ToolsBaselineSettingsRoute {
 		t.Fatalf("unexpected tools_changed diagnosis: %+v", parsed.McpDiagnosis)
+	}
+}
+
+func TestMixedVersionDaemonMcpToolsBaselineNegotiation(t *testing.T) {
+	t.Parallel()
+
+	d := &Daemon{}
+
+	// 1. Legacy Agent Service with neither mcp_diagnosis nor mcp_tools_baseline:
+	// heartbeat omits mcp_tools_baseline_supported, diagnosis frame is stripped.
+	hbLegacy, _ := d.buildHeartbeatPayload()
+	if hbLegacy.McpToolsBaselineSupported != nil {
+		t.Fatalf("legacy heartbeat must omit mcp_tools_baseline_supported, got %v", *hbLegacy.McpToolsBaselineSupported)
+	}
+
+	rawEvent := protocol.Event{
+		Type: protocol.EventOperationEvent,
+		Payload: json.RawMessage(`{
+			"type":"status.changed",
+			"status":"working",
+			"mcp_diagnosis":{
+				"status":"degraded",
+				"retryable":false,
+				"settings_route":"/settings/mcp",
+				"servers":[{
+					"server_id":"docs",
+					"display_name":"Docs",
+					"reason":"tools_changed",
+					"detail":"Tool definitions changed and require owner approval",
+					"retryable":false
+				}]
+			}
+		}`),
+	}
+
+	stripped := d.negotiatedMcpDiagnosis(rawEvent)
+	if strings.Contains(string(stripped.Payload), "mcp_diagnosis") {
+		t.Fatalf("expected mcp_diagnosis stripped when mcpDiagnosis=false, got %s", stripped.Payload)
+	}
+
+	// 2. Mixed-version Agent Service advertising ONLY mcp_diagnosis (no mcp_tools_baseline):
+	// heartbeat still omits mcp_tools_baseline_supported, and tools_changed is
+	// projected to legacy-safe policy_blocked + /settings/services#mcp so the
+	// older Agent Service does not reject the unknown enum and disconnect.
+	d.mcpDiagnosis.Store(true)
+	d.mcpToolsBaselineFeature.Store(false)
+
+	hbMid, _ := d.buildHeartbeatPayload()
+	if hbMid.McpToolsBaselineSupported != nil {
+		t.Fatalf("mid-version heartbeat must omit mcp_tools_baseline_supported, got %v", *hbMid.McpToolsBaselineSupported)
+	}
+	projected := d.negotiatedMcpDiagnosis(rawEvent)
+	var midParsed struct {
+		McpDiagnosis mcpproxy.DiagnosisSummary `json:"mcp_diagnosis"`
+	}
+	if err := json.Unmarshal(projected.Payload, &midParsed); err != nil {
+		t.Fatalf("unmarshal projected payload: %v", err)
+	}
+	if len(midParsed.McpDiagnosis.Servers) != 1 ||
+		midParsed.McpDiagnosis.Servers[0].Reason != mcpproxy.ReasonPolicyBlocked ||
+		midParsed.McpDiagnosis.SettingsRoute != mcpproxy.DefaultSettingsRoute {
+		t.Fatalf("expected legacy-safe policy_blocked projection, got %+v", midParsed.McpDiagnosis)
+	}
+
+	// 3. Modern Agent Service advertising mcp_diagnosis + mcp_tools_baseline:
+	// heartbeat advertises mcp_tools_baseline_supported=true and diagnosis
+	// preserves tools_changed + /settings/mcp.
+	d.mcpToolsBaselineFeature.Store(true)
+	hbModern, _ := d.buildHeartbeatPayload()
+	if hbModern.McpToolsBaselineSupported == nil || !*hbModern.McpToolsBaselineSupported {
+		t.Fatalf("modern heartbeat must advertise mcp_tools_baseline_supported=true, got %v", hbModern.McpToolsBaselineSupported)
+	}
+	preserved := d.negotiatedMcpDiagnosis(rawEvent)
+	var modernParsed struct {
+		McpDiagnosis mcpproxy.DiagnosisSummary `json:"mcp_diagnosis"`
+	}
+	if err := json.Unmarshal(preserved.Payload, &modernParsed); err != nil {
+		t.Fatalf("unmarshal modern payload: %v", err)
+	}
+	if len(modernParsed.McpDiagnosis.Servers) != 1 ||
+		modernParsed.McpDiagnosis.Servers[0].Reason != mcpproxy.ReasonToolsChanged ||
+		modernParsed.McpDiagnosis.SettingsRoute != mcpproxy.ToolsBaselineSettingsRoute {
+		t.Fatalf("expected preserved tools_changed diagnosis, got %+v", modernParsed.McpDiagnosis)
 	}
 }
