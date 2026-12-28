@@ -656,9 +656,10 @@ export class GlobalDictationController implements Module {
   /**
    * Called by the Electron capsule host when the overlay window closes or its
    * renderer exits unexpectedly so active dictation work is aborted cleanly
-   * and the temporary Escape shortcut is released.
+   * without double-closing the window and the temporary Escape shortcut is
+   * released.
    */
-  handleCapsuleVisibilityLost(): void {
+  handleCapsuleClosed(): void {
     this.#capsuleVisible = false;
     if (this.#disposed) {
       this.#syncEscapeHook();
@@ -689,6 +690,41 @@ export class GlobalDictationController implements Module {
     }
 
     this.#syncEscapeHook();
+    this.#emitState();
+  }
+
+  /**
+   * Called by the Electron capsule host when the native overlay window hides
+   * or reappears without closing (for example across desktop space switches).
+   * Transient hides release the Escape hook for non-active fallback/blocked
+   * capsules without aborting active dictation work, and native re-shows
+   * resynchronize visibility, latest state payload, and Escape.
+   */
+  handleCapsuleVisibilityChanged(visible: boolean): void {
+    if (this.#disposed) {
+      this.#capsuleVisible = false;
+      this.#syncEscapeHook();
+      return;
+    }
+
+    if (!visible) {
+      this.#capsuleVisible = false;
+      this.#syncEscapeHook();
+      this.#emitState();
+      return;
+    }
+
+    if (!this.#capsuleAllowedForCurrentState()) {
+      this.#hideCapsule();
+      this.#emitState();
+      return;
+    }
+
+    this.#capsuleVisible = Boolean(this.#capsuleView?.isVisible());
+    this.#syncCapsule("update");
+    if (!this.#capsuleView) {
+      this.#syncEscapeHook();
+    }
     this.#emitState();
   }
 
@@ -1603,13 +1639,19 @@ export class GlobalDictationController implements Module {
     this.#noticeMessage = message;
   }
 
+  #capsuleAllowedForCurrentState(): boolean {
+    if (this.#activeSession !== null) return true;
+    return (
+      this.#state === "listening" ||
+      this.#state === "transcribing" ||
+      this.#state === "injecting" ||
+      this.#state === "fallback_memory_only" ||
+      this.#state === "blocked"
+    );
+  }
+
   #isCapsuleVisible(): boolean {
-    if (!this.#capsuleVisible) return false;
-    if (!this.#capsuleView?.isVisible()) {
-      this.#capsuleVisible = false;
-      return false;
-    }
-    return true;
+    return this.#capsuleVisible && Boolean(this.#capsuleView?.isVisible());
   }
 
   #hideCapsule(): void {

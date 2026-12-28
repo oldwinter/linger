@@ -40,6 +40,7 @@ export interface ElectronDictationCapsuleCallbacks {
   readonly onToggleExpand: () => void;
   readonly onCancel: () => void;
   readonly onCopyLast: () => void;
+  readonly onVisibilityChanged?: (visible: boolean) => void;
   readonly onClosed?: () => void;
 }
 
@@ -101,9 +102,11 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
     if (!win) return;
     this.#reposition();
     win.setAlwaysOnTop(true, dictationCapsuleLevel(this.#platform));
-    if (!this.#visible) {
-      win.showInactive();
+    if (!this.#visible || !win.isVisible()) {
       this.#visible = true;
+      win.showInactive();
+      if (this.#destroyed || this.#window !== win || win.isDestroyed()) return;
+      this.#visible = win.isVisible();
     }
     this.#sendPayload(payload);
   }
@@ -319,7 +322,25 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
         wc.removeListener("render-process-gone", onRenderProcessGone);
       }
       if (!win.isDestroyed()) {
+        win.removeListener("show", onShow);
+        win.removeListener("hide", onHide);
         win.removeListener("closed", onClosed);
+      }
+    };
+    const onShow = (): void => {
+      if (this.#destroyed || this.#window !== win || win.isDestroyed()) return;
+      const changed = !this.#visible;
+      this.#visible = true;
+      if (changed) {
+        this.#callbacks.onVisibilityChanged?.(true);
+      }
+    };
+    const onHide = (): void => {
+      if (this.#destroyed || this.#window !== win || win.isDestroyed()) return;
+      const changed = this.#visible;
+      this.#visible = false;
+      if (changed) {
+        this.#callbacks.onVisibilityChanged?.(false);
       }
     };
     const onRenderProcessGone = (
@@ -367,6 +388,8 @@ export class ElectronDictationCapsuleView implements GlobalDictationCapsuleView 
     wc.on("did-start-navigation", onDidStartNavigation);
     wc.on("did-finish-load", onDidFinishLoad);
     wc.on("render-process-gone", onRenderProcessGone);
+    win.on("show", onShow);
+    win.on("hide", onHide);
     win.once("closed", onClosed);
     this.#detachWindowListeners = detachListeners;
 

@@ -274,6 +274,9 @@ function createHarness(opts: HarnessOptions = {}) {
     controller,
     host,
     clipboard,
+    setCapsuleVisible: (next: boolean) => {
+      capsuleVisible = next;
+    },
     capsuleView,
     capsulePayloads,
     escapeHook,
@@ -1572,7 +1575,7 @@ describe("GlobalDictationController", () => {
     await h.controller.handleShortcutRelease();
     expect(h.escapeHook.register).toHaveBeenCalledTimes(3);
     h.capsuleView.hide();
-    h.controller.handleCapsuleVisibilityLost();
+    h.controller.handleCapsuleClosed();
     expect(h.escapeHook.unregister).toHaveBeenCalledTimes(3);
 
     await h.host.stop("quit");
@@ -1649,7 +1652,7 @@ describe("GlobalDictationController", () => {
     const listenHideCallsBefore = vi.mocked(hListen.capsuleView.hide).mock.calls
       .length;
     // Simulate external close even before capsuleView.isVisible() flips.
-    hListen.controller.handleCapsuleVisibilityLost();
+    hListen.controller.handleCapsuleClosed();
 
     expect(listenSignal?.aborted).toBe(true);
     expect(hListen.captureCancelSpy).toHaveBeenCalledTimes(1);
@@ -1701,7 +1704,7 @@ describe("GlobalDictationController", () => {
     hTranscribe.capsuleView.hide();
     const transcribeHideCallsBefore = vi.mocked(hTranscribe.capsuleView.hide)
       .mock.calls.length;
-    hTranscribe.controller.handleCapsuleVisibilityLost();
+    hTranscribe.controller.handleCapsuleClosed();
 
     expect(transcribeSignal?.aborted).toBe(true);
     expect(hTranscribe.controller.getState().state).toBe("idle");
@@ -1751,7 +1754,7 @@ describe("GlobalDictationController", () => {
     expect(hProbe.getActiveEscapeCount()).toBe(1);
 
     hProbe.capsuleView.hide();
-    hProbe.controller.handleCapsuleVisibilityLost();
+    hProbe.controller.handleCapsuleClosed();
     expect(probeSignal?.aborted).toBe(true);
     expect(hProbe.controller.getState().state).toBe("idle");
     expect(hProbe.getActiveEscapeCount()).toBe(0);
@@ -1793,7 +1796,7 @@ describe("GlobalDictationController", () => {
     expect(hInject.getActiveEscapeCount()).toBe(1);
 
     hInject.capsuleView.hide();
-    hInject.controller.handleCapsuleVisibilityLost();
+    hInject.controller.handleCapsuleClosed();
     expect(injectSignal?.aborted).toBe(true);
     expect(hInject.controller.getState().state).toBe("idle");
     expect(hInject.getActiveEscapeCount()).toBe(0);
@@ -1820,7 +1823,7 @@ describe("GlobalDictationController", () => {
 
     const fallbackHideCallsBefore = vi.mocked(hInject.capsuleView.hide).mock
       .calls.length;
-    hInject.controller.handleCapsuleVisibilityLost();
+    hInject.controller.handleCapsuleClosed();
     expect(hInject.getActiveEscapeCount()).toBe(0);
     expect(hInject.controller.getState().capsuleVisible).toBe(false);
     expect(hInject.controller.getState().hasLastDictation).toBe(true);
@@ -1836,7 +1839,7 @@ describe("GlobalDictationController", () => {
 
     const blockedHideCallsBefore = vi.mocked(hInject.capsuleView.hide).mock
       .calls.length;
-    hInject.controller.handleCapsuleVisibilityLost();
+    hInject.controller.handleCapsuleClosed();
     expect(hInject.getActiveEscapeCount()).toBe(0);
     expect(hInject.controller.getState().capsuleVisible).toBe(false);
     expect(hInject.capsuleView.hide).toHaveBeenCalledTimes(
@@ -2073,7 +2076,7 @@ describe("GlobalDictationController", () => {
     expect(case1.getActiveEscapeCount()).toBe(1);
 
     case1.capsuleView.hide();
-    case1.controller.handleCapsuleVisibilityLost();
+    case1.controller.handleCapsuleClosed();
     expect(case1.controller.getState().state).toBe("idle");
     expect(case1.getActiveEscapeCount()).toBe(0);
 
@@ -2130,7 +2133,7 @@ describe("GlobalDictationController", () => {
     expect(case2.getActiveEscapeCount()).toBe(1);
 
     case2.capsuleView.hide();
-    case2.controller.handleCapsuleVisibilityLost();
+    case2.controller.handleCapsuleClosed();
     expect(case2.controller.getState().state).toBe("idle");
     expect(case2.getActiveEscapeCount()).toBe(0);
 
@@ -2197,5 +2200,170 @@ describe("GlobalDictationController", () => {
     expect(case3.controller.getState().state).toBe("idle");
     expect(case3.controller.getState().hasLastDictation).toBe(false);
     await case3.host.stop("quit");
+  });
+
+  it("keeps capsule visibility reads pure across transient hides and syncs payloads and Escape on native visibility transitions", async () => {
+    vi.useFakeTimers();
+
+    // 1. Even without visibility callbacks, reading visibility during a transient
+    //    hide (listening tick or fallback Escape check) never latches #capsuleVisible false.
+    const hPure = createHarness({ finalText: "pure visibility check" });
+    await hPure.host.start();
+    hPure.controller.updateSettings({
+      enabled: true,
+      mode: "hands_free",
+      autoInject: false,
+    });
+
+    await hPure.controller.handleShortcutPress();
+    expect(hPure.controller.getState().capsuleVisible).toBe(true);
+
+    hPure.setCapsuleVisible(false);
+    const payloadsBeforeHiddenTick = hPure.capsulePayloads.length;
+    hPure.setNow(1_001_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hPure.controller.getState().capsuleVisible).toBe(false);
+    expect(hPure.capsulePayloads).toHaveLength(payloadsBeforeHiddenTick);
+
+    hPure.setCapsuleVisible(true);
+    expect(hPure.controller.getState().capsuleVisible).toBe(true);
+    hPure.controller.setPreviewExpanded(true);
+    expect(hPure.capsulePayloads.at(-1)).toMatchObject({
+      state: "listening",
+      expanded: true,
+      elapsedMs: 1_000,
+    });
+
+    await hPure.controller.handleShortcutPress();
+    expect(hPure.controller.getState().state).toBe("fallback_memory_only");
+    expect(hPure.controller.getState().capsuleVisible).toBe(true);
+
+    // Triggering Escape while transiently hidden does not latch #capsuleVisible false.
+    hPure.setCapsuleVisible(false);
+    hPure.triggerEscape();
+    expect(hPure.controller.getState().state).toBe("fallback_memory_only");
+
+    hPure.setCapsuleVisible(true);
+    expect(hPure.controller.getState().capsuleVisible).toBe(true);
+    hPure.controller.setPreviewExpanded(false);
+    expect(hPure.capsulePayloads.at(-1)).toMatchObject({
+      state: "fallback_memory_only",
+      expanded: false,
+    });
+    hPure.triggerEscape();
+    await vi.waitFor(() => {
+      expect(hPure.controller.getState().state).toBe("idle");
+    });
+    expect(hPure.capsuleView.isVisible()).toBe(false);
+    await hPure.host.stop("quit");
+
+    // 2. Explicit handleCapsuleVisibilityChanged(false/true) separates transient
+    //    native hides from explicit close across listening, fallback, blocked, and idle.
+    const hSync = createHarness({ finalText: "native visibility sync" });
+    let activeEscapeCount = 0;
+    let onEscapeCallback: (() => void) | undefined;
+    vi.mocked(hSync.escapeHook.register).mockImplementation((cb) => {
+      activeEscapeCount += 1;
+      onEscapeCallback = cb;
+    });
+    vi.mocked(hSync.escapeHook.unregister).mockImplementation(() => {
+      activeEscapeCount -= 1;
+      onEscapeCallback = undefined;
+    });
+
+    await hSync.host.start();
+    hSync.controller.updateSettings({
+      enabled: true,
+      mode: "hold_to_talk",
+      autoInject: false,
+    });
+
+    await hSync.controller.handleShortcutPress();
+    expect(activeEscapeCount).toBe(1);
+
+    hSync.setCapsuleVisible(false);
+    hSync.controller.handleCapsuleVisibilityChanged(false);
+    expect(hSync.controller.getState().state).toBe("listening");
+    expect(hSync.controller.getState().capsuleVisible).toBe(false);
+    expect(hSync.captureCancelSpy).not.toHaveBeenCalled();
+    expect(activeEscapeCount).toBe(1);
+
+    hSync.setNow(1_001_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    hSync.setCapsuleVisible(true);
+    hSync.controller.handleCapsuleVisibilityChanged(true);
+    expect(hSync.controller.getState().capsuleVisible).toBe(true);
+    expect(hSync.capsulePayloads.at(-1)).toMatchObject({
+      state: "listening",
+      elapsedMs: 1_000,
+    });
+
+    await hSync.controller.handleShortcutRelease();
+    expect(hSync.controller.getState().state).toBe("fallback_memory_only");
+    expect(activeEscapeCount).toBe(1);
+
+    hSync.setCapsuleVisible(false);
+    hSync.controller.handleCapsuleVisibilityChanged(false);
+    expect(hSync.controller.getState().state).toBe("fallback_memory_only");
+    expect(hSync.controller.getState().capsuleVisible).toBe(false);
+    expect(activeEscapeCount).toBe(0);
+
+    hSync.setCapsuleVisible(true);
+    hSync.controller.handleCapsuleVisibilityChanged(true);
+    expect(hSync.controller.getState().capsuleVisible).toBe(true);
+    expect(activeEscapeCount).toBe(1);
+    expect(hSync.capsulePayloads.at(-1)).toMatchObject({
+      state: "fallback_memory_only",
+      hasLastDictation: true,
+    });
+
+    hSync.controller.setPreviewExpanded(true);
+    expect(hSync.capsulePayloads.at(-1)).toMatchObject({
+      state: "fallback_memory_only",
+      expanded: true,
+    });
+
+    onEscapeCallback?.();
+    await vi.waitFor(() => {
+      expect(hSync.controller.getState().state).toBe("idle");
+    });
+    expect(activeEscapeCount).toBe(0);
+
+    // Blocked capsule also unregisters Escape on native hide and re-registers on native show.
+    hSync.setMeetingActive(true);
+    await hSync.controller.handleShortcutPress();
+    expect(hSync.controller.getState().state).toBe("blocked");
+    expect(hSync.controller.getState().capsuleVisible).toBe(true);
+    expect(activeEscapeCount).toBe(1);
+
+    hSync.setCapsuleVisible(false);
+    hSync.controller.handleCapsuleVisibilityChanged(false);
+    expect(hSync.controller.getState().capsuleVisible).toBe(false);
+    expect(activeEscapeCount).toBe(0);
+
+    hSync.setCapsuleVisible(true);
+    hSync.controller.handleCapsuleVisibilityChanged(true);
+    expect(hSync.controller.getState().capsuleVisible).toBe(true);
+    expect(activeEscapeCount).toBe(1);
+    expect(hSync.capsulePayloads.at(-1)).toMatchObject({
+      state: "blocked",
+      blockedReason: "meeting_recording_active",
+    });
+
+    onEscapeCallback?.();
+    await vi.waitFor(() => {
+      expect(hSync.capsuleView.isVisible()).toBe(false);
+    });
+    expect(activeEscapeCount).toBe(0);
+    hSync.setMeetingActive(false);
+
+    // Native show while idle re-hides the capsule without registering Escape.
+    hSync.setCapsuleVisible(true);
+    hSync.controller.handleCapsuleVisibilityChanged(true);
+    expect(hSync.capsuleView.isVisible()).toBe(false);
+    expect(hSync.controller.getState().capsuleVisible).toBe(false);
+    expect(activeEscapeCount).toBe(0);
+
+    await hSync.host.stop("quit");
   });
 });
