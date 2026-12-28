@@ -96,7 +96,9 @@ async function seedStoreRelease(
   descriptor: LocalReleaseDescriptor,
   options: { readonly writeVerifiedMarkers?: boolean } = {},
 ): Promise<void> {
-  await store.writeReleaseDescriptor(descriptor);
+  await store.writeReleaseDescriptor(descriptor, {
+    allowOverwriteActive: true,
+  });
   if (options.writeVerifiedMarkers === false) return;
   for (const modId of ["web", "backend"] as const) {
     const entry = descriptor.modules[modId];

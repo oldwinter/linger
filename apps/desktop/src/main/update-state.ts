@@ -280,6 +280,7 @@ export function mergeDesktopUpdateState({
 export async function checkDesktopUpdates({
   updater,
   bundleUpdater,
+  shouldContinue,
 }: {
   readonly updater: {
     check(): Promise<void>;
@@ -288,16 +289,20 @@ export async function checkDesktopUpdates({
     shouldManageUpdates?(): Promise<boolean> | boolean;
     check(): Promise<void>;
   };
+  readonly shouldContinue?: () => boolean;
 }): Promise<void> {
+  if (shouldContinue && !shouldContinue()) return;
   if (bundleUpdater) {
     const managed = bundleUpdater.shouldManageUpdates
       ? await bundleUpdater.shouldManageUpdates()
       : false;
+    if (shouldContinue && !shouldContinue()) return;
     if (managed) {
       await bundleUpdater.check();
       return;
     }
   }
+  if (shouldContinue && !shouldContinue()) return;
   await updater.check();
 }
 
@@ -431,6 +436,54 @@ export async function cancelDownloadingDesktopUpdate({
   const kind = updater.state().kind;
   if (kind === "downloading" || kind === "checking") {
     await updater.cancelDownload?.();
+  }
+}
+
+/**
+ * Resets pending, staged, ready, waiting, and queued updates across the full
+ * desktop update stack (Shell updater, V2 BundleUpdater, and V2
+ * ReleaseOrchestrator) when the update channel or source URL changes.
+ */
+export function resetPendingDesktopUpdates({
+  updater,
+  bundleUpdater,
+  orchestrator,
+  recheckShell = false,
+  recheckBundle = false,
+}: {
+  readonly updater: {
+    onUpdatePreferencesChanged?(options?: {
+      readonly recheck?: boolean;
+      readonly resetPending?: boolean;
+    }): void;
+  };
+  readonly bundleUpdater?: {
+    onPreferencesChanged?(options?: {
+      readonly recheck?: boolean;
+      readonly resetPending?: boolean;
+    }): void;
+    check?(): Promise<void>;
+  };
+  readonly orchestrator?: {
+    resetPendingUpdates?(): void;
+  };
+  readonly recheckShell?: boolean;
+  readonly recheckBundle?: boolean;
+}): void {
+  orchestrator?.resetPendingUpdates?.();
+  updater.onUpdatePreferencesChanged?.({
+    recheck: recheckShell,
+    resetPending: true,
+  });
+  if (bundleUpdater) {
+    if (typeof bundleUpdater.onPreferencesChanged === "function") {
+      bundleUpdater.onPreferencesChanged({
+        recheck: recheckBundle,
+        resetPending: true,
+      });
+    } else if (recheckBundle) {
+      void bundleUpdater.check?.();
+    }
   }
 }
 

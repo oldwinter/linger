@@ -78,3 +78,70 @@ export function openDesktopWhatsNewPanel(): boolean {
     new CustomEvent(DESKTOP_WHATS_NEW_OPEN_EVENT, { cancelable: true }),
   );
 }
+
+export type DesktopUpdateDownloadCancelPhase =
+  | "started"
+  | "succeeded"
+  | "failed";
+
+export type DesktopUpdateDownloadCancelSource = "sheet" | "about";
+
+export interface DesktopUpdateDownloadCancelEvent {
+  readonly gen: number;
+  readonly phase: DesktopUpdateDownloadCancelPhase;
+  readonly source: DesktopUpdateDownloadCancelSource;
+}
+
+type DownloadCancelListener = (event: DesktopUpdateDownloadCancelEvent) => void;
+
+const downloadCancelListeners = new Set<DownloadCancelListener>();
+let nextDownloadCancelGen = 0;
+let activeDownloadCancelGen: number | null = null;
+
+function emitDownloadCancelEvent(
+  event: DesktopUpdateDownloadCancelEvent,
+): void {
+  for (const listener of [...downloadCancelListeners]) {
+    listener(event);
+  }
+}
+
+export function subscribeDesktopUpdateDownloadCanceled(
+  listener: DownloadCancelListener,
+): () => void {
+  downloadCancelListeners.add(listener);
+  return () => {
+    downloadCancelListeners.delete(listener);
+  };
+}
+
+/**
+ * Starts a monotonic cross-component download-cancel generation, superseding
+ * any older in-flight cancel attempt, and notifies subscribers.
+ */
+export function beginDesktopUpdateDownloadCancel(
+  source: DesktopUpdateDownloadCancelSource,
+): number {
+  const gen = ++nextDownloadCancelGen;
+  activeDownloadCancelGen = gen;
+  emitDownloadCancelEvent({ gen, phase: "started", source });
+  return gen;
+}
+
+/**
+ * Settles an active download-cancel generation (`"succeeded"` or `"failed"`).
+ * Superseded generations are ignored so stale settlements never clear or
+ * overwrite a newer cancel marker.
+ */
+export function settleDesktopUpdateDownloadCancel(
+  gen: number,
+  phase: "succeeded" | "failed",
+  source: DesktopUpdateDownloadCancelSource,
+): boolean {
+  if (activeDownloadCancelGen !== gen) {
+    return false;
+  }
+  activeDownloadCancelGen = null;
+  emitDownloadCancelEvent({ gen, phase, source });
+  return true;
+}
