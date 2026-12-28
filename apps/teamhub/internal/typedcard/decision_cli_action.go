@@ -243,12 +243,15 @@ func SanitizeJSONHostPaths(v any) any {
 func sanitizeCliActionRedactedText(raw string, maxRunes int) string {
 	// Strip control and bidi override runes before matching host path patterns
 	// so directional controls cannot split prefixes such as file:// or /Users/.
-	cleaned := StripHostPaths(stripControlAndBidi(raw))
+	cleaned := StripHostPaths(StripControlAndBidi(raw))
 	cleaned = strings.Join(strings.Fields(cleaned), " ")
 	return truncateRunes(cleaned, maxRunes)
 }
 
-func stripControlAndBidi(raw string) string {
+// StripControlAndBidi removes ASCII/C1 control characters and Unicode
+// bidirectional override/isolate controls without truncating, replacing line
+// breaks and tabs with spaces so downstream redaction sees full tokens.
+func StripControlAndBidi(raw string) string {
 	return strings.Map(func(r rune) rune {
 		if isBidiControlRune(r) {
 			return -1
@@ -265,7 +268,7 @@ func stripControlAndBidi(raw string) string {
 }
 
 func sanitizeCliActionPlainText(raw string, maxRunes int) string {
-	cleaned := strings.Join(strings.Fields(stripControlAndBidi(raw)), " ")
+	cleaned := strings.Join(strings.Fields(StripControlAndBidi(raw)), " ")
 	return truncateRunes(cleaned, maxRunes)
 }
 

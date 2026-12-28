@@ -1175,7 +1175,8 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 		}
 	}
 
-	// Confirmation card rationale MUST also strip control/bidi chars AND redact secrets/paths/signed URLs.
+	// Confirmation card rationale MUST also strip control/bidi chars AND redact secrets/paths/signed URLs,
+	// including signed URLs with internal parentheses and 240-char rationales starting with two short home paths.
 	clearBody, _ := json.Marshal(map[string]any{
 		"origin":    "generated",
 		"rationale": "Clean\u202e\n\x07 /Users/alice/.ssh/id_rsa key sk-\u202e1234567890abcdef1234567890abcdef ghp_1234567890abcdefghijklmnopqrstuvwxyz https://storage.example.com/obj?X-Amz-\u202eSignature=fixture&X-Amz-Credential=AKIA999",
@@ -1188,6 +1189,38 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 	for _, forbidden := range []string{"/Users/alice", ".ssh", "sk-1234567890abcdef", "ghp_1234567890", "X-Amz-Signature", "X-Amz-Credential", "AKIA999", "fixture", "\u202e", "\n", "\x07"} {
 		if strings.Contains(rationale, forbidden) {
 			t.Fatalf("confirmation card rationale leaked %q: %q", forbidden, rationale)
+		}
+	}
+
+	// Signed URL containing parentheses in room_name and in a 240-char path-prefixed rationale.
+	const signedParenURL = "https://blob.example.test/images/photo(1).png?sv=2024&sig=sample"
+	svc.mu.Lock()
+	svc.records["doc_ver_gen_1"].item.RoomName = "Gallery " + signedParenURL
+	svc.mu.Unlock()
+	parenListRec := doGalleryHTTP(router, http.MethodGet, "/api/agent/v1/library/gallery", legacyToken, nil, nil)
+	if parenListRec.Code != http.StatusOK {
+		t.Fatalf("GET gallery with paren signed URL got %d, want 200", parenListRec.Code)
+	}
+	for _, forbidden := range []string{"blob.example.test", "photo(1)", "sv=2024", "sig=", "sample"} {
+		if strings.Contains(parenListRec.Body.String(), forbidden) {
+			t.Fatalf("gallery list leaked paren signed URL fragment %q: %s", forbidden, parenListRec.Body.String())
+		}
+	}
+	const twoShortPaths = "/Users/a/1 /Users/a/2 "
+	padLen := 240 - len(twoShortPaths) - len(signedParenURL) - 1
+	longParenRationale := twoShortPaths + strings.Repeat("p", padLen) + " " + signedParenURL
+	clearParenBody, _ := json.Marshal(map[string]any{
+		"origin":    "uploaded",
+		"rationale": longParenRationale,
+	})
+	clearParenRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearParenBody, nil)
+	if clearParenRec.Code != http.StatusOK || cards.count() != 2 {
+		t.Fatalf("clear paren rationale card creation failed: status=%d cards=%d body=%s", clearParenRec.Code, cards.count(), clearParenRec.Body.String())
+	}
+	parenCardRationale := cards.cardAt(1).command.CliActionConfirmation.View.AgentRationale
+	for _, forbidden := range []string{"/Users/a/1", "/Users/a/2", "blob.example.test", "photo(1)", "sv=2024", "sig=", "sample"} {
+		if strings.Contains(parenCardRationale, forbidden) {
+			t.Fatalf("240-char path-prefixed confirmation rationale leaked %q: %q", forbidden, parenCardRationale)
 		}
 	}
 
@@ -1690,18 +1723,47 @@ func TestAgentLibraryGalleryFullRouterCORSAndWriteFenceEnvelopes(t *testing.T) {
 	router := application.routes()
 
 	// 1. CORS rejection on POST /api/agent/v1/library/gallery/clear with session cookie + Origin: null
-	// MUST return HTTP 403 + Cache-Control: no-store + lowercase AgentApiErrorEnvelope (code: forbidden).
-	corsReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/library/gallery/clear", bytes.NewReader([]byte(`{"origin":"all"}`)))
-	corsReq.Host = "app.example.test"
-	corsReq.Header.Set("Content-Type", "application/json")
-	corsReq.Header.Set("Origin", "null")
-	corsReq.AddCookie(&http.Cookie{Name: application.cfg.CookieName, Value: "session-cookie-value"})
-	corsRec := httptest.NewRecorder()
-	router.ServeHTTP(corsRec, corsReq)
-	assertGalleryErrorEnvelopeAndNoStore(t, corsRec, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "full-router CORS Origin:null")
+	// MUST return HTTP 403 + Cache-Control: no-store + lowercase AgentApiErrorEnvelope (code: forbidden),
+	// AND invalid/oversized X-Request-ID headers MUST be regenerated to a contract-valid request_id.
+	for _, badReqID := range []string{"trace/123", strings.Repeat("a", 150), "has space"} {
+		corsReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/library/gallery/clear", bytes.NewReader([]byte(`{"origin":"all"}`)))
+		corsReq.Host = "app.example.test"
+		corsReq.Header.Set("Content-Type", "application/json")
+		corsReq.Header.Set("Origin", "null")
+		corsReq.Header.Set("X-Request-ID", badReqID)
+		corsReq.AddCookie(&http.Cookie{Name: application.cfg.CookieName, Value: "session-cookie-value"})
+		corsRec := httptest.NewRecorder()
+		router.ServeHTTP(corsRec, corsReq)
+		assertGalleryErrorEnvelopeAndNoStore(t, corsRec, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "full-router CORS Origin:null badReqID="+badReqID)
+		gotReqID := corsRec.Header().Get("X-Request-ID")
+		if gotReqID == badReqID || !isValidRequestID(gotReqID) {
+			t.Fatalf("CORS response echoed invalid X-Request-ID: in=%q out=%q", badReqID, gotReqID)
+		}
+		var env teamhubagentapi.AgentApiErrorEnvelope
+		if err := json.Unmarshal(corsRec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode CORS envelope: %v", err)
+		}
+		if env.Error.RequestId != gotReqID || !isValidRequestID(env.Error.RequestId) {
+			t.Fatalf("CORS envelope request_id=%q header=%q want matching valid ID", env.Error.RequestId, gotReqID)
+		}
+	}
+
+	// Valid caller X-Request-ID is preserved intact.
+	validReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/library/gallery/clear", bytes.NewReader([]byte(`{"origin":"all"}`)))
+	validReq.Host = "app.example.test"
+	validReq.Header.Set("Content-Type", "application/json")
+	validReq.Header.Set("Origin", "null")
+	validReq.Header.Set("X-Request-ID", "req_valid.1:2-3")
+	validReq.AddCookie(&http.Cookie{Name: application.cfg.CookieName, Value: "session-cookie-value"})
+	validRec := httptest.NewRecorder()
+	router.ServeHTTP(validRec, validReq)
+	if got := validRec.Header().Get("X-Request-ID"); got != "req_valid.1:2-3" {
+		t.Fatalf("valid X-Request-ID was overwritten: got %q", got)
+	}
 
 	// 2. Active write-fence on gallery routes MUST return HTTP 503 + Cache-Control: no-store + Retry-After: 5
-	// + valid AgentApiErrorEnvelope (code: dependency_unavailable, details.retry_after_seconds: 5).
+	// + X-TeamHub-Write-Fence: upgrading + valid AgentApiErrorEnvelope (code: dependency_unavailable,
+	// details.retry_after_seconds: 5), and MUST regenerate invalid/oversized X-Request-ID headers.
 	if err := os.WriteFile(fenceFile, []byte(`{"appVersion":"0.1.99"}`), 0o600); err != nil {
 		t.Fatalf("write fence file: %v", err)
 	}
@@ -1710,19 +1772,32 @@ func TestAgentLibraryGalleryFullRouterCORSAndWriteFenceEnvelopes(t *testing.T) {
 		method string
 		path   string
 		body   []byte
+		reqID  string
 	}{
-		{http.MethodGet, "/api/agent/v1/library/gallery", nil},
-		{http.MethodPost, "/api/agent/v1/library/gallery/hide", []byte(`{"document_version_id":"doc_ver_gen_1"}`)},
-		{http.MethodPost, "/api/agent/v1/library/gallery/clear", []byte(`{"origin":"generated"}`)},
+		{http.MethodGet, "/api/agent/v1/library/gallery", nil, "trace/123"},
+		{http.MethodPost, "/api/agent/v1/library/gallery/hide", []byte(`{"document_version_id":"doc_ver_gen_1"}`), strings.Repeat("b", 150)},
+		{http.MethodPost, "/api/agent/v1/library/gallery/clear", []byte(`{"origin":"generated"}`), "trace/123"},
 	} {
-		rec := doGalleryHTTP(router, tc.method, tc.path, legacyToken, tc.body, nil)
+		rec := doGalleryHTTP(router, tc.method, tc.path, legacyToken, tc.body, map[string]string{
+			"X-Request-ID": tc.reqID,
+		})
 		assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "full-router write-fence "+tc.method+" "+tc.path)
 		if got := rec.Header().Get("Retry-After"); got != "5" {
 			t.Fatalf("write-fence %s %s Retry-After=%q want 5", tc.method, tc.path, got)
 		}
+		if got := rec.Header().Get("X-TeamHub-Write-Fence"); got != "upgrading" {
+			t.Fatalf("write-fence %s %s X-TeamHub-Write-Fence=%q want upgrading", tc.method, tc.path, got)
+		}
+		gotReqID := rec.Header().Get("X-Request-ID")
+		if gotReqID == tc.reqID || !isValidRequestID(gotReqID) {
+			t.Fatalf("write-fence %s %s echoed invalid X-Request-ID: in=%q out=%q", tc.method, tc.path, tc.reqID, gotReqID)
+		}
 		var env teamhubagentapi.AgentApiErrorEnvelope
 		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 			t.Fatalf("decode write-fence envelope: %v", err)
+		}
+		if env.Error.RequestId != gotReqID || !isValidRequestID(env.Error.RequestId) {
+			t.Fatalf("write-fence envelope request_id=%q header=%q want matching valid ID", env.Error.RequestId, gotReqID)
 		}
 		if env.Error.Details == nil || env.Error.Details.RetryAfterSeconds == nil || *env.Error.Details.RetryAfterSeconds != 5 {
 			t.Fatalf("write-fence details missing retry_after_seconds=5: %+v", env.Error.Details)

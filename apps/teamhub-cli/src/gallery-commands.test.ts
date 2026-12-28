@@ -430,6 +430,8 @@ describe("Library Image Gallery CLI commands", () => {
       ["gallery", "list", "--limit", "101"],
       ["gallery", "list", "--room-id", "bad id"],
       ["gallery", "list", "--room-id", "--hidden-only"],
+      ["gallery", "list", "--query", "--hidden-only"],
+      ["gallery", "list", "--query", "-draft"],
       ["gallery", "list", "--cursor", "--hidden-only"],
       ["gallery", "hide"],
       ["gallery", "hide", "../evil"],
@@ -883,6 +885,38 @@ describe("Library Image Gallery CLI commands", () => {
         },
       },
       {
+        label: "hide empty _positionals + named positional",
+        command: "gallery hide",
+        args: {
+          _positionals: [],
+          document_version_id: "doc_ver_A",
+        },
+      },
+      {
+        label: "hide named positional + empty _positionals",
+        command: "gallery hide",
+        args: {
+          document_version_id: "doc_ver_A",
+          _positionals: [],
+        },
+      },
+      {
+        label: "hide empty positionals + named positional",
+        command: "gallery hide",
+        args: {
+          positionals: [],
+          document_version_id: "doc_ver_A",
+        },
+      },
+      {
+        label: "restore named positional + empty positionals",
+        command: "gallery restore",
+        args: {
+          document_version_id: "doc_ver_A",
+          positionals: [],
+        },
+      },
+      {
         label: "restore _positionals + positionals",
         command: "gallery restore",
         args: {
@@ -910,5 +944,40 @@ describe("Library Image Gallery CLI commands", () => {
     }
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("accepts inline --query=-draft on CLI and {query: '-draft'} via MCP invoke_capability", async () => {
+    const cliRes = await runGallery(
+      ["gallery", "list", "--query=-draft", "--json"],
+      async (req) => {
+        expect(req.url.searchParams.get("q")).toBe("-draft");
+        await validateRequest(req.request.clone());
+        const response = Response.json(SAMPLE_LIST_RESPONSE);
+        await validateResponse(req.request.clone(), response.clone());
+        return response;
+      },
+    );
+    expect(cliRes.code, cliRes.stderr).toBe(0);
+
+    const cwd = await mkdtemp(path.join(tmpdir(), "teamhub-gallery-mcp-q-"));
+    roots.push(cwd);
+    const env = writeCliConfig(path.join(cwd, "config"), {
+      scope: { kind: "room", id: "room_ctx" },
+    });
+    let seenQuery: string | null = null;
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const req =
+        input instanceof Request ? input : new Request(String(input), init);
+      seenQuery = new URL(req.url).searchParams.get("q");
+      return Response.json(SAMPLE_LIST_RESPONSE);
+    });
+    const invoked = await dispatchMcpToolCall(
+      "invoke_capability",
+      { command: "gallery list", args: { query: "-draft" } },
+      { cwd, env, fetch: fetchMock, readOnly: false },
+    );
+    expect(invoked.isError, invoked.content[0]?.text).toBeUndefined();
+    expect(seenQuery).toBe("-draft");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -264,25 +264,72 @@ func (a *App) authorizeUserArtifactOwnerAction(
 
 var (
 	agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
-	agentSignedURLPattern        = regexp.MustCompile(`(?i)https?://[^\s"'<>)\]]+[?#&](?:[^\s"'<>)\]]*&)?(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=[^\s"'<>)\]]+`)
-	agentSignedParamPattern      = regexp.MustCompile(`(?i)\b(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|download_token|access_token|auth_token|refresh_token|signature)\s*=\s*[^\s&"'<>)\]]+`)
+	agentURLCandidatePattern     = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
+	agentURLSignedParamPattern   = regexp.MustCompile(`(?i)[?#&](?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=`)
+	agentSignedParamPattern      = regexp.MustCompile(`(?i)\b(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)\s*=\s*[^\s&"'<>)\]]+`)
 )
 
+func splitTrailingURLWrapper(candidate string) (string, string) {
+	end := len(candidate)
+	openParens := strings.Count(candidate, "(")
+	closeParens := strings.Count(candidate, ")")
+	openBrackets := strings.Count(candidate, "[")
+	closeBrackets := strings.Count(candidate, "]")
+	openBraces := strings.Count(candidate, "{")
+	closeBraces := strings.Count(candidate, "}")
+	for end > 0 {
+		switch candidate[end-1] {
+		case '.', ',', ';', ':':
+			end--
+		case ')':
+			if closeParens > openParens {
+				closeParens--
+				end--
+				continue
+			}
+			return candidate[:end], candidate[end:]
+		case ']':
+			if closeBrackets > openBrackets {
+				closeBrackets--
+				end--
+				continue
+			}
+			return candidate[:end], candidate[end:]
+		case '}':
+			if closeBraces > openBraces {
+				closeBraces--
+				end--
+				continue
+			}
+			return candidate[:end], candidate[end:]
+		default:
+			return candidate[:end], candidate[end:]
+		}
+	}
+	return candidate[:end], candidate[end:]
+}
+
 func redactSignedDownloadURLs(value string) string {
-	cleaned := agentSignedURLPattern.ReplaceAllString(value, "[REDACTED_URL]")
+	cleaned := agentURLCandidatePattern.ReplaceAllStringFunc(value, func(candidate string) string {
+		urlPart, suffix := splitTrailingURLWrapper(candidate)
+		if agentURLSignedParamPattern.MatchString(urlPart) {
+			return "[REDACTED_URL]" + suffix
+		}
+		return candidate
+	})
 	return agentSignedParamPattern.ReplaceAllString(cleaned, "[REDACTED]")
 }
 
-// SanitizeAgentSensitiveText strips NUL/invalid UTF-8 bytes, local host
-// filesystem paths, signed download URLs/tokens, and embedded credentials/secrets
+// SanitizeAgentSensitiveText strips NUL/invalid UTF-8 bytes, signed download
+// URLs/tokens, local host filesystem paths, and embedded credentials/secrets
 // from Agent-visible text.
 func SanitizeAgentSensitiveText(value string) string {
 	if value == "" {
 		return ""
 	}
 	cleaned := strings.ReplaceAll(strings.ToValidUTF8(value, ""), "\x00", "")
-	cleaned = StripHostPaths(cleaned)
 	cleaned = redactSignedDownloadURLs(cleaned)
+	cleaned = StripHostPaths(cleaned)
 	cleaned = agentruntimestate.RedactRoutineRunText(cleaned)
 	for _, pat := range agentSensitiveSecretPatterns {
 		cleaned = pat.ReplaceAllString(cleaned, "[REDACTED]")
@@ -294,17 +341,18 @@ func SanitizeAgentSensitiveText(value string) string {
 }
 
 // SanitizeAgentRationale strips ASCII/C1 control characters and Unicode bidi
-// override/isolate characters, redacts host paths, file:// URLs, and embedded
-// credentials/secrets, collapses whitespace to single spaces, trims, and
-// truncates to at most 240 runes.
+// override/isolate characters, redacts signed download URLs, host paths,
+// file:// URLs, and embedded credentials/secrets, collapses whitespace to
+// single spaces, trims, and performs the sole final truncation to at most 240
+// runes.
 func SanitizeAgentRationale(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	// Strip control and bidi override runes first so directional characters
-	// cannot split path or secret patterns, then apply sensitive-text redaction
-	// and final single-line truncation.
-	cleaned := typedcard.SanitizeCliActionRationale(raw)
+	// Strip control and bidi override runes without truncating first so
+	// directional controls cannot split path or secret patterns and path
+	// redaction expansion cannot clip trailing signed URLs before redaction.
+	cleaned := typedcard.StripControlAndBidi(raw)
 	cleaned = SanitizeAgentSensitiveText(cleaned)
 	return typedcard.SanitizeCliActionRationale(cleaned)
 }
@@ -419,8 +467,8 @@ func (a *App) createAndWriteCliConfirmation(
 	req.ActionDigest = digest
 
 	sanitizedRationale := SanitizeAgentRationale(spec.AgentRationale)
-	sanitizedTarget := SanitizeAgentRationale(StripHostPaths(spec.TargetSummary))
-	sanitizedSummary := SanitizeAgentRationale(StripHostPaths(spec.ActionSummary))
+	sanitizedTarget := SanitizeAgentRationale(spec.TargetSummary)
+	sanitizedSummary := SanitizeAgentRationale(spec.ActionSummary)
 	if sanitizedSummary == "" {
 		if sanitizedTarget != "" {
 			sanitizedSummary = sanitizedTarget
@@ -448,7 +496,7 @@ func (a *App) createAndWriteCliConfirmation(
 		TargetSummary:  sanitizedTarget,
 		ActionDigest:   digest,
 		CanRemember:    false,
-		CommandPreview: SanitizeAgentRationale(StripHostPaths(spec.CommandPreview)),
+		CommandPreview: SanitizeAgentRationale(spec.CommandPreview),
 		RiskFlags:      spec.RiskFlags,
 	}
 

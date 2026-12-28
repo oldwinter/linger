@@ -954,7 +954,7 @@ function convertObjectArgsToArgv(
     );
   }
 
-  if (explicitPositionals.length > 0 && positionalsByIndex.size > 0) {
+  if (explicitPositionalsSeen && positionalsByIndex.size > 0) {
     throw new McpProtocolError(
       JSONRPC_ERROR.INVALID_PARAMS,
       "Conflicting positional arguments: do not combine _positionals/positionals with named positional keys.",

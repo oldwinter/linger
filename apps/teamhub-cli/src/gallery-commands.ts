@@ -321,8 +321,8 @@ export const galleryCommandDefinitions: readonly CommandDefinition[] = [
       },
       "--query": {
         description:
-          "Optional filename or room search substring (up to 200 characters).",
-        rejectLeadingHyphen: true,
+          "Optional filename or room search substring (up to 200 characters; use --query=<text> for values starting with '-').",
+        rejectLeadingHyphen: "separate-token",
       },
       "--hidden-only": {
         description:

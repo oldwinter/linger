@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	writeFenceHeaderName           = "X-TeamHub-Write-Fence"
+	writeFenceHeaderValue          = "upgrading"
 	writeFenceRetryAfterSeconds    = "5"
 	writeFenceRetryAfterSecondsInt = 5
 	writeFenceErrorCode            = "service_upgrading"
@@ -47,6 +49,7 @@ func (a *App) writeFenceMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if writeFenceActive(fenceFile) && !isWriteFenceExempt(c.Request.Method, c.Request.URL.Path) {
 			c.Header("Retry-After", writeFenceRetryAfterSeconds)
+			c.Header(writeFenceHeaderName, writeFenceHeaderValue)
 			if isAgentLibraryGalleryPath(c.Request.URL.Path) {
 				retryAfter := writeFenceRetryAfterSecondsInt
 				a.writeAgentAPIErrorWithDetails(

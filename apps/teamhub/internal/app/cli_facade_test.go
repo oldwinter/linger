@@ -256,6 +256,42 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 		t.Fatalf("SanitizeAgentRationale leaked host path: %q", got)
 	}
 
+	// Signed URLs containing internal parentheses and bare sig=/token= fallbacks must be redacted.
+	for _, sample := range []string{
+		"Review https://blob.example.test/images/photo(1).png?sv=2024&sig=sample now",
+		"See (https://blob.example.test/images/photo(1).png?sv=2024&sig=sample).",
+		"Pic [img](https://blob.example.test/images/photo(1).png?sv=2024&sig=sample)",
+		"Bare params sv=2024&sig=sample and token=tok_sample_123",
+	} {
+		got := SanitizeAgentRationale(sample)
+		for _, leaked := range []string{"blob.example.test", "photo(1)", "sv=2024&sig", "sig=sample", "sample", "tok_sample_123"} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("SanitizeAgentRationale(%q) leaked %q in %q", sample, leaked, got)
+			}
+		}
+	}
+	// Non-signed URL with parentheses stays intact.
+	if got := SanitizeAgentSensitiveText("Docs https://example.com/docs/v(1)/readme.md"); !strings.Contains(got, "https://example.com/docs/v(1)/readme.md") {
+		t.Fatalf("SanitizeAgentSensitiveText altered safe URL: %q", got)
+	}
+	// 240-char rationale starting with two short home paths + trailing signed URL must redact BEFORE truncation.
+	const signedParenURL = "https://blob.example.test/images/photo(1).png?sv=2024&sig=sample"
+	const twoShortPaths = "/Users/a/1 /Users/a/2 "
+	padLen := 240 - len(twoShortPaths) - len(signedParenURL) - 1
+	boundaryRationale := twoShortPaths + strings.Repeat("x", padLen) + " " + signedParenURL
+	if utf8.RuneCountInString(boundaryRationale) != 240 {
+		t.Fatalf("test fixture length=%d want 240", utf8.RuneCountInString(boundaryRationale))
+	}
+	boundarySanitized := SanitizeAgentRationale(boundaryRationale)
+	if utf8.RuneCountInString(boundarySanitized) > 240 {
+		t.Fatalf("boundarySanitized exceeded 240 runes: %d", utf8.RuneCountInString(boundarySanitized))
+	}
+	for _, leaked := range []string{"/Users/a/1", "/Users/a/2", "blob.example.test", "photo(1)", "sv=2024", "sig=", "sample"} {
+		if strings.Contains(boundarySanitized, leaked) {
+			t.Fatalf("240-char path+signedURL rationale leaked %q in %q", leaked, boundarySanitized)
+		}
+	}
+
 	nested := map[string]any{
 		"path":   "/Users/alice/secret/file.go",
 		"items":  []any{"/home/bob/data", map[string]any{"win": `C:\Users\eve\creds.json`}},
