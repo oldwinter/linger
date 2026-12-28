@@ -28,6 +28,18 @@ func useTestKit(t *testing.T) {
 	kitfixture.Activate(t, PrepareInferenceKit)
 }
 
+// parallelUnlessWindows keeps heavy real-Kit model_server subprocess tests
+// parallel on POSIX hosts while serializing them on Windows. Real Kit status
+// endpoints spawn probe.py and service_probe.py (PowerShell/WMI/port scans),
+// which oversubscribe 4-vCPU Windows CI runners and Windows Defender when run
+// concurrently with other subprocess suites.
+func parallelUnlessWindows(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		t.Parallel()
+	}
+}
+
 var (
 	fakeToolSelfExecutable string
 	fakeCallLogMu          sync.Mutex

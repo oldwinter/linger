@@ -870,6 +870,19 @@ func (l *Library) invokeEngineUpgradeAfterFinalScanHook(action Action) {
 	}
 }
 
+// engineUpgradeChildStartedHooks lets package tests synchronously observe when
+// a legacy engine upgrade child process actually started (and receive its exit
+// completion channel) before launchEngineUpgradeJob releases Library.wg.
+var engineUpgradeChildStartedHooks sync.Map
+
+func (l *Library) invokeEngineUpgradeChildStartedHook(action Action, done <-chan struct{}) {
+	if raw, ok := engineUpgradeChildStartedHooks.Load(l); ok {
+		if hook, ok := raw.(func(Action, <-chan struct{})); ok && hook != nil {
+			hook(action, done)
+		}
+	}
+}
+
 func (l *Library) engineUpgradePreStartRefusalLocked(launchCtx context.Context, modelID string, gen uint64) (refusal *wire.LocalModelActionRefusal, blockedReason string, blocked bool) {
 	if l.closed || l.closing.Load() {
 		r := closedRefusal
@@ -1358,9 +1371,10 @@ func (l *Library) launchEngineUpgradeJob(launchCtx context.Context, action Actio
 		output = nil
 
 		slog.Info("local_models.engine_upgrade_started", "model", action.Model, "pid", cmd.Process.Pid, "deferred", opts.fromDeferred, "stage_only", action.StageOnly)
-		exited := legacyExit(cmd)
+		exited, done := legacyExitWithDone(cmd)
+		l.invokeEngineUpgradeChildStartedHook(action, done)
 		follow = func(consume func([]byte) bool) jobTailResult {
-			return l.tailLegacy(action, outputPath, exited, consume)
+			return l.tailLegacyWithDone(action, outputPath, exited, done, consume)
 		}
 	}
 
