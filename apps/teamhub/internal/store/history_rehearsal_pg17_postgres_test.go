@@ -359,6 +359,68 @@ func hrQueryLegacyRehearsal(ctx context.Context, conn *pgxpool.Conn, tenantID, a
 	return items, rows.Err()
 }
 
+func hrQueryPreparedRehearsal(
+	ctx context.Context,
+	conn *pgxpool.Conn,
+	planCacheMode string,
+	stmtName string,
+	querySQL string,
+	tenantID, actorID, agentID string,
+	warmupRuns int,
+) ([]store.ListSkillRehearsalSourcesRow, int64, int64, error) {
+	if _, err := conn.Exec(ctx, "SET plan_cache_mode = "+planCacheMode, pgx.QueryExecModeSimpleProtocol); err != nil {
+		return nil, 0, 0, fmt.Errorf("set plan_cache_mode=%s: %w", planCacheMode, err)
+	}
+	prepareSQL := fmt.Sprintf("PREPARE %s(text, text, text) AS %s", stmtName, querySQL)
+	if _, err := conn.Exec(ctx, prepareSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
+		return nil, 0, 0, fmt.Errorf("prepare %s: %w", stmtName, err)
+	}
+	defer func() {
+		_, _ = conn.Exec(ctx, "DEALLOCATE "+stmtName, pgx.QueryExecModeSimpleProtocol)
+	}()
+
+	execSQL := fmt.Sprintf("EXECUTE %s(%s, %s, %s)", stmtName, quoteLiteral(tenantID), quoteLiteral(actorID), quoteLiteral(agentID))
+	for range warmupRuns {
+		rows, err := conn.Query(ctx, execSQL, pgx.QueryExecModeSimpleProtocol)
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("warmup %s (%s): %w", stmtName, planCacheMode, err)
+		}
+		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, 0, 0, fmt.Errorf("warmup scan %s (%s): %w", stmtName, planCacheMode, err)
+		}
+		rows.Close()
+	}
+
+	rows, err := conn.Query(ctx, execSQL, pgx.QueryExecModeSimpleProtocol)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("execute %s (%s): %w", stmtName, planCacheMode, err)
+	}
+	items := []store.ListSkillRehearsalSourcesRow{}
+	for rows.Next() {
+		var r store.ListSkillRehearsalSourcesRow
+		if err := rows.Scan(&r.RunID, &r.CreatedAt, &r.Status, &r.RoomID, &r.RoomName, &r.MessageID); err != nil {
+			rows.Close()
+			return nil, 0, 0, err
+		}
+		items = append(items, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, 0, err
+	}
+	rows.Close()
+
+	var genericPlans, customPlans int64
+	statsSQL := fmt.Sprintf("SELECT generic_plans, custom_plans FROM pg_prepared_statements WHERE name = %s", quoteLiteral(stmtName))
+	if err := conn.QueryRow(ctx, statsSQL, pgx.QueryExecModeSimpleProtocol).Scan(&genericPlans, &customPlans); err != nil {
+		return nil, 0, 0, fmt.Errorf("read pg_prepared_statements for %s: %w", stmtName, err)
+	}
+	return items, genericPlans, customPlans, nil
+}
+
 func TestHistoryAndRehearsalDifferentialParityPostgres(t *testing.T) {
 	pool := hrSetupIsolatedPool(t, "hr_parity")
 	ctx := t.Context()
@@ -380,6 +442,7 @@ INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle) VALUES
   ('ag_a2', 'tenant_a', 'agent', 'Agent A2', NULL, 'ag_a2'),
   ('ag_tie', 'tenant_a', 'agent', 'Agent Tie', NULL, 'ag_tie'),
   ('ag_single', 'tenant_a', 'agent', 'Agent Single', NULL, 'ag_single'),
+  ('ag_cutoff200', 'tenant_a', 'agent', 'Agent Cutoff 200', NULL, 'ag_cutoff200'),
   ('ag_empty', 'tenant_a', 'agent', 'Agent Empty', NULL, 'ag_empty'),
   ('ag_b1', 'tenant_b', 'agent', 'Agent B1', NULL, 'ag_b1');
 
@@ -391,6 +454,7 @@ INSERT INTO agent_registrations(
   ('ag_a2', 'tenant_a', 'agm_a2', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
   ('ag_tie', 'tenant_a', 'agm_tie', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
   ('ag_single', 'tenant_a', 'agm_single', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
+  ('ag_cutoff200', 'tenant_a', 'agm_cutoff200', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
   ('ag_empty', 'tenant_a', 'agm_empty', 'active', 'test', 'local/qwen', 'h_a1', 'general', 'c1', 'pi', 'g1'),
   ('ag_b1', 'tenant_b', 'agm_b1', 'active', 'test', 'local/qwen', 'h_b1', 'general', 'c1', 'pi', 'g1');
 
@@ -420,6 +484,9 @@ INSERT INTO rooms(
 
 INSERT INTO rooms(id, tenant_id, name, created_by_actor_id)
 SELECT format('r_tie_%s', lpad(c::text, 2, '0')), 'tenant_a', format('Tie Room %s', c), 'h_a1'
+FROM generate_series(1, 20) c
+UNION ALL
+SELECT format('r_c200_%s', lpad(c::text, 2, '0')), 'tenant_a', format('Cutoff Room %s', c), 'h_a1'
 FROM generate_series(1, 20) c;
 
 -- Thread rooms covering every parent/thread leave-state combination.
@@ -536,7 +603,10 @@ INSERT INTO task_execution_generations(
 INSERT INTO task_execution_participants(
   task_id, tenant_id, generation, actor_id, agent_management_id, execution_context_ref
 ) VALUES
+  ('t_ok',    'tenant_a', 1, 'ag_a2', 'agm_a2', '{}'),
+  ('t_left',  'tenant_a', 1, 'ag_a2', 'agm_a2', '{}'),
   ('t_coord', 'tenant_a', 1, 'ag_a2', 'agm_a2', '{}'),
+  ('t_asgn',  'tenant_a', 1, 'ag_a2', 'agm_a2', '{}'),
   ('t_part',  'tenant_a', 1, 'ag_a1', 'agm_a1', '{}'),
   ('t_stale', 'tenant_a', 1, 'ag_a1', 'agm_a1', '{}'),
   ('t_stale', 'tenant_a', 2, 'ag_a2', 'agm_a2', '{}'),
@@ -620,10 +690,15 @@ INSERT INTO agent_execution_contexts(
   ('ctx_r_b',     'tenant_b', 'ag_b1',     'agm_b1',     'meta', 'active', 'r_b_live',  'ep_ab_live', 'collaboration')
 UNION ALL
 SELECT format('ctx_tie_%s', lpad(c::text, 2, '0')), 'tenant_a', 'ag_tie', 'agm_tie', 'meta', 'active', format('r_tie_%s', lpad(c::text, 2, '0')), format('ep_tie_%s', c), 'collaboration'
+FROM generate_series(1, 20) c
+UNION ALL
+SELECT format('ctx_c200_%s', lpad(c::text, 2, '0')), 'tenant_a', 'ag_cutoff200', 'agm_cutoff200', 'meta', 'active', format('r_c200_%s', lpad(c::text, 2, '0')), format('ep_c200_%s', c), 'collaboration'
 FROM generate_series(1, 20) c;
 
--- 25 runs in ctx_r_live, special runs (including th_pa_tl), 505 same-timestamp runs for ag_tie (crossing 12th and 200th),
--- and 260 single-context runs for ag_single.
+-- 25 runs in ctx_r_live, 6 special runs (including th_pa_tl), 505 same-timestamp runs for ag_tie (crossing 12th and 200th),
+-- 260 single-context runs for ag_single, and 221 runs across 20 contexts for ag_cutoff200 where ONLY global rank 200
+-- (run_c200_z_in_200, position #31 in overflowing ctx_c200_01) and rank 201 (run_c200_a_out_201, position #10 in ctx_c200_02)
+-- share an identical timestamp and are eligible in r_live while ranks 1..199 and 202..221 occupy r_archived.
 INSERT INTO agent_local_runs(
   run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at,
   attempt_count, status_room_id, external_taint
@@ -648,7 +723,9 @@ VALUES
   ('run_btw1',  'ctx_r_btw1', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:02:00Z', timestamptz '2026-03-03T01:02:01Z', timestamptz '2026-03-03T01:02:00Z', timestamptz '2026-03-03T01:02:01Z', 1, 'r_btw_h1',          NULL::jsonb),
   ('run_btw2',  'ctx_r_btw2', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:03:00Z', timestamptz '2026-03-03T01:03:01Z', timestamptz '2026-03-03T01:03:00Z', timestamptz '2026-03-03T01:03:01Z', 1, 'r_btw_h2',          NULL::jsonb),
   ('run_thdel', 'ctx_r_live', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:04:00Z', timestamptz '2026-03-03T01:04:01Z', timestamptz '2026-03-03T01:04:00Z', timestamptz '2026-03-03T01:04:01Z', 1, 'th_deleted_parent', NULL::jsonb),
-  ('run_patl',  'ctx_r_live', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:05:00Z', timestamptz '2026-03-03T01:05:01Z', timestamptz '2026-03-03T01:05:00Z', timestamptz '2026-03-03T01:05:01Z', 1, 'th_pa_tl',          NULL::jsonb)
+  ('run_patl',  'ctx_r_live', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-03-03T01:05:00Z', timestamptz '2026-03-03T01:05:01Z', timestamptz '2026-03-03T01:05:00Z', timestamptz '2026-03-03T01:05:01Z', 1, 'th_pa_tl',          NULL::jsonb),
+  ('run_c200_z_in_200',  'ctx_c200_01', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-06-01T00:00:00Z', timestamptz '2026-06-01T00:00:01Z', timestamptz '2026-06-01T00:00:00Z', timestamptz '2026-06-01T00:00:01Z', 1, 'r_live', NULL::jsonb),
+  ('run_c200_a_out_201', 'ctx_c200_02', 'succeeded', '{"type":"succeeded"}'::jsonb, timestamptz '2026-06-01T00:00:00Z', timestamptz '2026-06-01T00:00:01Z', timestamptz '2026-06-01T00:00:00Z', timestamptz '2026-06-01T00:00:01Z', 1, 'r_live', NULL::jsonb)
 UNION ALL
 SELECT format('z_tie_c01_%s', lpad(i::text, 3, '0')), 'ctx_tie_01',
        'succeeded', '{"type":"succeeded"}'::jsonb,
@@ -671,7 +748,54 @@ SELECT format('run_single_%s', lpad(i::text, 3, '0')), 'ctx_single',
        timestamptz '2026-04-01T00:00:00Z' + (i * interval '1 second'),
        timestamptz '2026-04-01T00:00:01Z' + (i * interval '1 second'),
        1, 'r_live', NULL::jsonb
-FROM generate_series(1, 260) i;
+FROM generate_series(1, 260) i
+UNION ALL
+-- ag_cutoff200: 30 runs in ctx_c200_01 (ranks 1..30), 9x18=162 runs in ctx_c200_02..19 (ranks 31..192),
+-- 7 runs in ctx_c200_20 (ranks 193..199), plus 20 older tail runs (ranks 202..221) so probe1 fills 200 rows.
+SELECT format('run_c200_top01_%s', lpad(i::text, 2, '0')), 'ctx_c200_01',
+       'succeeded', '{"type":"succeeded"}'::jsonb,
+       timestamptz '2026-06-02T00:00:00Z' + (i * interval '1 second'),
+       timestamptz '2026-06-02T00:00:01Z' + (i * interval '1 second'),
+       timestamptz '2026-06-02T00:00:00Z' + (i * interval '1 second'),
+       timestamptz '2026-06-02T00:00:01Z' + (i * interval '1 second'),
+       1, 'r_archived', NULL::jsonb
+FROM generate_series(1, 30) i
+UNION ALL
+SELECT format('run_c200_mid_%s_%s', lpad(c::text, 2, '0'), lpad(i::text, 2, '0')), format('ctx_c200_%s', lpad(c::text, 2, '0')),
+       'succeeded', '{"type":"succeeded"}'::jsonb,
+       timestamptz '2026-06-01T12:00:00Z' + ((c * 100 + i) * interval '1 second'),
+       timestamptz '2026-06-01T12:00:01Z' + ((c * 100 + i) * interval '1 second'),
+       timestamptz '2026-06-01T12:00:00Z' + ((c * 100 + i) * interval '1 second'),
+       timestamptz '2026-06-01T12:00:01Z' + ((c * 100 + i) * interval '1 second'),
+       1, 'r_archived', NULL::jsonb
+FROM generate_series(2, 19) c CROSS JOIN generate_series(1, 9) i
+UNION ALL
+SELECT format('run_c200_c20_hi_%s', lpad(i::text, 2, '0')), 'ctx_c200_20',
+       'succeeded', '{"type":"succeeded"}'::jsonb,
+       timestamptz '2026-06-01T06:00:00Z' + (i * interval '1 second'),
+       timestamptz '2026-06-01T06:00:01Z' + (i * interval '1 second'),
+       timestamptz '2026-06-01T06:00:00Z' + (i * interval '1 second'),
+       timestamptz '2026-06-01T06:00:01Z' + (i * interval '1 second'),
+       1, 'r_archived', NULL::jsonb
+FROM generate_series(1, 7) i
+UNION ALL
+SELECT format('run_c200_old_%s', lpad(c::text, 2, '0')), format('ctx_c200_%s', lpad(c::text, 2, '0')),
+       'succeeded', '{"type":"succeeded"}'::jsonb,
+       timestamptz '2026-05-15T00:00:00Z' + (c * interval '1 second'),
+       timestamptz '2026-05-15T00:00:01Z' + (c * interval '1 second'),
+       timestamptz '2026-05-15T00:00:00Z' + (c * interval '1 second'),
+       timestamptz '2026-05-15T00:00:01Z' + (c * interval '1 second'),
+       1, 'r_archived', NULL::jsonb
+FROM generate_series(3, 19) c
+UNION ALL
+SELECT format('run_c200_c20_old_%s', lpad(i::text, 2, '0')), 'ctx_c200_20',
+       'succeeded', '{"type":"succeeded"}'::jsonb,
+       timestamptz '2026-05-15T00:00:00Z' + (i * interval '1 second'),
+       timestamptz '2026-05-15T00:00:01Z' + (i * interval '1 second'),
+       timestamptz '2026-05-15T00:00:00Z' + (i * interval '1 second'),
+       timestamptz '2026-05-15T00:00:01Z' + (i * interval '1 second'),
+       1, 'r_archived', NULL::jsonb
+FROM generate_series(1, 3) i;
 
 INSERT INTO agent_runtime_inputs(
   context_key, input_id, input_sequence, payload, payload_hash,
@@ -699,9 +823,11 @@ VALUES
   ('ctx_r_live', 'inp_patl',  100,'{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_th_pa_hi', 'thread:th_pa_tl',        'handled')
 UNION ALL
 SELECT context_key, 'inp_' || run_id, row_number() OVER (PARTITION BY context_key ORDER BY run_id),
-       '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox', 'm_live_1', 'room:r_live', 'handled'
+       '{}'::jsonb, decode(repeat('33', 32), 'hex'), 'inbox',
+       CASE WHEN status_room_id = 'r_archived' THEN 'm_arch' ELSE 'm_live_1' END,
+       'room:' || status_room_id, 'handled'
 FROM agent_local_runs
-WHERE context_key LIKE 'ctx_tie_%' OR context_key = 'ctx_single';
+WHERE context_key LIKE 'ctx_tie_%' OR context_key = 'ctx_single' OR context_key LIKE 'ctx_c200_%';
 
 INSERT INTO agent_local_run_inputs(run_id, context_key, input_id, relation, ordinal)
 SELECT format('run_live_%s', lpad(i::text, 2, '0')), 'ctx_r_live', format('inp_live_%s', i), 'initial', 0
@@ -717,7 +843,7 @@ VALUES
 UNION ALL
 SELECT run_id, context_key, 'inp_' || run_id, 'initial', 0
 FROM agent_local_runs
-WHERE context_key LIKE 'ctx_tie_%' OR context_key = 'ctx_single';
+WHERE context_key LIKE 'ctx_tie_%' OR context_key = 'ctx_single' OR context_key LIKE 'ctx_c200_%';
 
 COMMIT;
 ANALYZE;
@@ -765,6 +891,63 @@ ANALYZE;
 		if canRead != visCase.wantRead || visThrough != visCase.wantSeq {
 			t.Fatalf("authoritative visibility(%s) = (%v, %d), want (%v, %d)",
 				visCase.inboxID, canRead, visThrough, visCase.wantRead, visCase.wantSeq)
+		}
+	}
+
+	// Verify task execution fixture satisfies real FK and unique constraints
+	// (task_execution_generations_result_participant_fk) without altering ag_a1's 4 isolated auth paths.
+	var missingResultParticipants int
+	if err := conn.QueryRow(ctx, `
+		SELECT count(*)
+		FROM task_execution_generations g
+		WHERE NOT EXISTS (
+			SELECT 1
+			FROM task_execution_participants p
+			WHERE p.task_id = g.task_id
+			  AND p.tenant_id = g.tenant_id
+			  AND p.generation = g.generation
+			  AND p.actor_id = g.result_agent_actor_id
+		)`).Scan(&missingResultParticipants); err != nil {
+		t.Fatalf("check task_execution_generations_result_participant_fk: %v", err)
+	}
+	if missingResultParticipants != 0 {
+		t.Fatalf("fixture has %d task_execution_generations rows missing result_agent_actor_id in task_execution_participants", missingResultParticipants)
+	}
+	for _, authPath := range []struct {
+		taskID             string
+		wantMember         bool
+		wantParticipating  bool
+		wantAssigned       bool
+		wantCoordinator    bool
+		wantParticipant    bool
+		wantCanReadForAgA1 bool
+	}{
+		{"t_ok", true, true, false, false, false, true},
+		{"t_left", true, false, false, false, false, false},
+		{"t_asgn", false, true, true, false, false, true},
+		{"t_coord", false, true, false, true, false, true},
+		{"t_part", false, true, false, false, true, true},
+		{"t_multi", true, true, true, true, true, true},
+	} {
+		var isMem, isParting, isAsgn, isCoord, isPart, canRead bool
+		if err := conn.QueryRow(ctx, `
+			SELECT
+				EXISTS(SELECT 1 FROM active_room_members m JOIN work_item_room_links l ON l.room_id = m.room_id AND l.work_item_id = $1 AND l.link_type = 'work' WHERE m.actor_id = 'ag_a1'),
+				room_actor_participating((SELECT room_id FROM work_item_room_links WHERE work_item_id = $1 AND link_type = 'work'), 'ag_a1'),
+				EXISTS(SELECT 1 FROM work_item_assignments a WHERE a.work_item_id = $1 AND a.actor_id = 'ag_a1'),
+				EXISTS(SELECT 1 FROM task_execution_generations g JOIN work_items wi ON wi.id = g.task_id AND wi.task_execution_generation = g.generation WHERE g.task_id = $1 AND g.coordinator_actor_id = 'ag_a1'),
+				EXISTS(SELECT 1 FROM task_execution_participants p JOIN work_items wi ON wi.id = p.task_id AND wi.task_execution_generation = p.generation WHERE p.task_id = $1 AND p.actor_id = 'ag_a1'),
+				actor_can_read_inbox('tenant_a', 'ag_a1', 'task:' || $1)`,
+			authPath.taskID,
+		).Scan(&isMem, &isParting, &isAsgn, &isCoord, &isPart, &canRead); err != nil {
+			t.Fatalf("verify 4-path fixture isolation for %s: %v", authPath.taskID, err)
+		}
+		if isMem != authPath.wantMember || isParting != authPath.wantParticipating ||
+			isAsgn != authPath.wantAssigned || isCoord != authPath.wantCoordinator ||
+			isPart != authPath.wantParticipant || canRead != authPath.wantCanReadForAgA1 {
+			t.Fatalf("task %s ag_a1 auth-path fixture drifted: got (mem=%v,parting=%v,asgn=%v,coord=%v,part=%v,read=%v), want (%v,%v,%v,%v,%v,%v)",
+				authPath.taskID, isMem, isParting, isAsgn, isCoord, isPart, canRead,
+				authPath.wantMember, authPath.wantParticipating, authPath.wantAssigned, authPath.wantCoordinator, authPath.wantParticipant, authPath.wantCanReadForAgA1)
 		}
 	}
 
@@ -895,6 +1078,7 @@ ANALYZE;
 				{"owner_overflow_and_filters", "tenant_a", "h_a1", "ag_a1"},
 				{"repeated_timestamps_across_12_and_200", "tenant_a", "h_a1", "ag_tie"},
 				{"single_context_over_200", "tenant_a", "h_a1", "ag_single"},
+				{"deterministic_rank_200_in_201_out", "tenant_a", "h_a1", "ag_cutoff200"},
 				{"other_human_no_authored_msgs", "tenant_a", "h_a2", "ag_a1"},
 				{"empty_agent", "tenant_a", "h_a1", "ag_empty"},
 				{"cross_tenant_actor", "tenant_a", "h_b1", "ag_a1"},
@@ -914,8 +1098,66 @@ ANALYZE;
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("ListSkillRehearsalSources(%s) mismatch:\n  got:  %+v\n  want: %+v", tc.name, got, want)
 				}
+				if tc.name == "deterministic_rank_200_in_201_out" {
+					if len(got) != 1 || got[0].RunID != "run_c200_z_in_200" {
+						t.Fatalf("ListSkillRehearsalSources(%s, %s): want exactly [run_c200_z_in_200], got %+v", tc.name, mode, got)
+					}
+				}
 			}
 		})
+	}
+
+	// Verify deterministic global rank 200 vs 201 cutoff explicitly via prepared statements
+	// across force_custom_plan, force_generic_plan, and warm auto (7 executions).
+	capture := &hrCaptureDB{db: conn}
+	if _, err := store.New(capture).ListSkillRehearsalSources(ctx, store.ListSkillRehearsalSourcesParams{
+		TenantID: "tenant_a", ActorID: "h_a1", AgentID: "ag_cutoff200",
+	}); err != nil {
+		t.Fatalf("capture live ListSkillRehearsalSources SQL: %v", err)
+	}
+	liveRehearsalSQL := capture.lastSQL
+	wantCutoff200, err := hrQueryLegacyRehearsal(ctx, conn, "tenant_a", "h_a1", "ag_cutoff200")
+	if err != nil {
+		t.Fatalf("legacy ag_cutoff200: %v", err)
+	}
+	if len(wantCutoff200) != 1 || wantCutoff200[0].RunID != "run_c200_z_in_200" {
+		t.Fatalf("legacy ag_cutoff200 oracle expected [run_c200_z_in_200], got %+v", wantCutoff200)
+	}
+	for _, prepCase := range []struct {
+		mode       string
+		warmupRuns int
+		wantGenMin int64
+		wantCusMin int64
+		wantTotal  int64
+	}{
+		{"force_custom_plan", 0, 0, 1, 1},
+		{"force_generic_plan", 0, 1, 0, 1},
+		{"auto", 6, 1, 1, 7},
+	} {
+		got, genPlans, custPlans, err := hrQueryPreparedRehearsal(
+			ctx, conn, prepCase.mode, "hr_c200_"+prepCase.mode, liveRehearsalSQL,
+			"tenant_a", "h_a1", "ag_cutoff200", prepCase.warmupRuns,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("ag_cutoff200 (%s): rows=%d run_id=%v generic_plans=%d custom_plans=%d",
+			prepCase.mode, len(got), func() string {
+				if len(got) > 0 {
+					return got[0].RunID
+				}
+				return ""
+			}(), genPlans, custPlans)
+		if !reflect.DeepEqual(got, wantCutoff200) {
+			t.Fatalf("ag_cutoff200 (%s) mismatch:\n  got:  %+v\n  want: %+v", prepCase.mode, got, wantCutoff200)
+		}
+		if len(got) != 1 || got[0].RunID != "run_c200_z_in_200" {
+			t.Fatalf("ag_cutoff200 (%s): expected rank 200 in and rank 201 out, got %+v", prepCase.mode, got)
+		}
+		if genPlans+custPlans != prepCase.wantTotal || genPlans < prepCase.wantGenMin || custPlans < prepCase.wantCusMin {
+			t.Fatalf("ag_cutoff200 (%s): plan cache counts generic=%d custom=%d, want total=%d gen>=%d cust>=%d",
+				prepCase.mode, genPlans, custPlans, prepCase.wantTotal, prepCase.wantGenMin, prepCase.wantCusMin)
+		}
 	}
 }
 
@@ -923,9 +1165,10 @@ func TestHistoryAndRehearsalPG17PlanRegressionPostgres(t *testing.T) {
 	pool := hrSetupIsolatedPool(t, "hr_plan")
 	ctx := t.Context()
 
-	// Seed multi-tenant scale dataset (120 rooms, 30 threads, 60 tasks, 12,000
-	// messages, 10,000 runs across 20 uniform contexts + 1 hot / 30 cold skewed
-	// contexts) so planner cliffs reproduce deterministically within a few seconds.
+	// Seed multi-tenant scale dataset (520 top-level rooms, 30 threads, 60 tasks,
+	// 12,030 messages, 15,200 runs across 20 uniform contexts + 1 hot / 30 cold
+	// skewed contexts + 400x13 fan-out contexts) so planner cliffs reproduce
+	// deterministically within a few seconds.
 	seedSQL := `
 BEGIN;
 SET LOCAL session_replication_role = replica;
@@ -1445,6 +1688,62 @@ COMMIT;
 		}
 		if buf > autoCase.maxBuf {
 			t.Fatalf("auto prepared %s final buf=%d > %d", autoCase.name, buf, autoCase.maxBuf)
+		}
+	}
+
+	// 5. Verify 400x13 fan-out (ag_fanout) result parity, exact 50-row cardinality,
+	// and strict descending order across force_custom_plan, force_generic_plan,
+	// and warm auto (7 executions).
+	wantFanout, err := hrQueryLegacyRehearsal(ctx, conn, "tenant_a", "h_pa1", "ag_fanout")
+	if err != nil {
+		t.Fatalf("legacy ag_fanout: %v", err)
+	}
+	if len(wantFanout) != 50 {
+		t.Fatalf("legacy ag_fanout oracle expected 50 rows, got %d", len(wantFanout))
+	}
+	for _, prepCase := range []struct {
+		mode       string
+		warmupRuns int
+		wantGenMin int64
+		wantCusMin int64
+		wantTotal  int64
+	}{
+		{"force_custom_plan", 0, 0, 1, 1},
+		{"force_generic_plan", 0, 1, 0, 1},
+		{"auto", 6, 1, 1, 7},
+	} {
+		got, genPlans, custPlans, err := hrQueryPreparedRehearsal(
+			ctx, conn, prepCase.mode, "hr_fanout_res_"+prepCase.mode, liveQ3SQL,
+			"tenant_a", "h_pa1", "ag_fanout", prepCase.warmupRuns,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 50 {
+			t.Fatalf("ag_fanout (%s): expected 50 rows, got %d", prepCase.mode, len(got))
+		}
+		t.Logf("ag_fanout result parity (%s): rows=%d first=%s last=%s generic_plans=%d custom_plans=%d",
+			prepCase.mode, len(got), got[0].RunID, got[len(got)-1].RunID, genPlans, custPlans)
+		if !reflect.DeepEqual(got, wantFanout) {
+			t.Fatalf("ag_fanout (%s) result mismatch vs legacy:\n  got:  %+v\n  want: %+v", prepCase.mode, got, wantFanout)
+		}
+		for i, row := range got {
+			wantRunID := fmt.Sprintf("runp_fo_%03d_13", 400-i)
+			if row.RunID != wantRunID {
+				t.Fatalf("ag_fanout (%s) row[%d]: got run_id=%s, want %s", prepCase.mode, i, row.RunID, wantRunID)
+			}
+			if i > 0 {
+				prev := got[i-1]
+				if prev.CreatedAt.Time.Before(row.CreatedAt.Time) ||
+					(prev.CreatedAt.Time.Equal(row.CreatedAt.Time) && prev.RunID <= row.RunID) {
+					t.Fatalf("ag_fanout (%s) order violation at row[%d]: prev=(%v,%s) cur=(%v,%s)",
+						prepCase.mode, i, prev.CreatedAt.Time, prev.RunID, row.CreatedAt.Time, row.RunID)
+				}
+			}
+		}
+		if genPlans+custPlans != prepCase.wantTotal || genPlans < prepCase.wantGenMin || custPlans < prepCase.wantCusMin {
+			t.Fatalf("ag_fanout (%s): plan cache counts generic=%d custom=%d, want total=%d gen>=%d cust>=%d",
+				prepCase.mode, genPlans, custPlans, prepCase.wantTotal, prepCase.wantGenMin, prepCase.wantCusMin)
 		}
 	}
 }
