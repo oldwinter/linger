@@ -134,7 +134,7 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				}
 			}
 		},
-		OnWelcome: func(welcome relaytransport.WelcomePayload) {
+		OnWelcomeSeq: func(welcome relaytransport.WelcomePayload, installSeq uint64) {
 			if c == nil {
 				return
 			}
@@ -143,12 +143,28 @@ func buildRelayTransport(cfg ClientConfig, c *Client) (*relaytransport.Transport
 				c.mu.Unlock()
 				return
 			}
+			if installSeq > 0 && installSeq <= c.lastWelcomeInstallSeq {
+				c.mu.Unlock()
+				return
+			}
+			if tr := c.relayTransport; tr != nil && installSeq > 0 {
+				if _, _, liveInstallSeq := tr.ActiveRouteWithSeq(); liveInstallSeq > installSeq {
+					c.mu.Unlock()
+					return
+				}
+			}
+			if installSeq > c.lastWelcomeInstallSeq {
+				c.lastWelcomeInstallSeq = installSeq
+			}
 			if welcome.VPN != nil {
 				c.applyWelcomeVPNEndpointsLocked(welcome.VPN)
 			}
+			cbSeq := c.onRelayWelcomeSeq
 			cb := c.onRelayWelcome
 			c.mu.Unlock()
-			if cb != nil {
+			if cbSeq != nil {
+				cbSeq(welcome, installSeq)
+			} else if cb != nil {
 				cb(welcome)
 			}
 		},

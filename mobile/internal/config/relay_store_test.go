@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
@@ -427,4 +428,163 @@ func TestHostRelayPinAndKeyAliasNormalizationAndConflictSafety(t *testing.T) {
 			t.Fatalf("expected rotated canonical static key only, got %v", rotated.RelayStaticPublicKeys)
 		}
 	})
+}
+
+type faultyHostPrefsBackend struct {
+	inner    *MemoryPreferencesBackend
+	mu       sync.Mutex
+	hostSets int
+	failNext bool
+	failErr  error
+}
+
+func (f *faultyHostPrefsBackend) Get(key string, v any) bool {
+	return f.inner.Get(key, v)
+}
+
+func (f *faultyHostPrefsBackend) Set(key string, v any) error {
+	f.mu.Lock()
+	if key == prefsHostsKey {
+		f.hostSets++
+		if f.failNext {
+			err := f.failErr
+			f.mu.Unlock()
+			return err
+		}
+	}
+	f.mu.Unlock()
+	return f.inner.Set(key, v)
+}
+
+func (f *faultyHostPrefsBackend) Delete(key string) error {
+	return f.inner.Delete(key)
+}
+
+func (f *faultyHostPrefsBackend) hostSetCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hostSets
+}
+
+func (f *faultyHostPrefsBackend) setFail(fail bool) {
+	f.mu.Lock()
+	f.failNext = fail
+	f.mu.Unlock()
+}
+
+func TestApplyHostRelayWelcomeUpdateAtomicAndFailureRollback(t *testing.T) {
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	oldKey := makeKey(1)
+	newKey := makeKey(2)
+	failedKey := makeKey(3)
+	oldPin := relaytransport.ComputeSPKIPin([]byte("config-atomic-old-pin"))
+	newPin := relaytransport.ComputeSPKIPin([]byte("config-atomic-new-pin"))
+	failedPin := relaytransport.ComputeSPKIPin([]byte("config-atomic-failed-pin"))
+	canonRelay := "wss://relay.example.test"
+
+	diskErr := errors.New("simulated preferences write failure")
+	prefs := &faultyHostPrefsBackend{
+		inner:   NewMemoryPreferencesBackend(),
+		failErr: diskErr,
+	}
+	secrets := NewMemorySecretsBackend()
+	store := NewStore(prefs, secrets)
+
+	initial := HostProfile{
+		ID:                    "atomic_host",
+		Mode:                  HostModeRelay,
+		HostPublicKey:         makeKey(9),
+		RelayURL:              canonRelay,
+		RelayURLs:             []string{canonRelay},
+		RelayListKnown:        true,
+		RelaySPKIPins:         map[string][]string{canonRelay + ":443": {oldPin}},
+		RelayStaticPublicKeys: map[string]string{canonRelay + ".": oldKey},
+		LANNoiseURLs:          []string{"ws://192.168.1.10:39081"},
+		VPNNoiseURLs:          []string{"ws://10.66.0.10:39081"},
+		PhoneID:               "phone_v1",
+	}
+	if err := store.UpsertHost(initial); err != nil {
+		t.Fatalf("UpsertHost: %v", err)
+	}
+	beforeSets := prefs.hostSetCount()
+
+	// 1. Valid rotation writes ALL fields in exactly ONE PreferencesBackend.Set call.
+	updated, err := store.ApplyHostRelayWelcomeUpdate(initial.ID, HostRelayWelcomeUpdate{
+		LANNoiseURLs:          []string{"ws://192.168.1.20:39081"},
+		RelayURLs:             []string{canonRelay},
+		VPNNoiseURLs:          []string{"ws://10.66.0.20:39081"},
+		PhoneID:               "phone_v2",
+		RelaySPKIPins:         map[string][]string{canonRelay + ":443": {newPin}},
+		RelayStaticPublicKeys: map[string]string{canonRelay + ".": newKey},
+	})
+	if err != nil || !updated {
+		t.Fatalf("ApplyHostRelayWelcomeUpdate: updated=%v err=%v", updated, err)
+	}
+	if gotCalls := prefs.hostSetCount() - beforeSets; gotCalls != 1 {
+		t.Fatalf("ApplyHostRelayWelcomeUpdate issued %d host Set calls, want 1", gotCalls)
+	}
+
+	assertConsistent := func(label string, wantPin, wantKey, wantLAN, wantVPN, wantPhone string) {
+		t.Helper()
+		for _, pair := range []struct {
+			src string
+			h   HostProfile
+		}{
+			{"in-memory", func() HostProfile { h, _ := store.Host(initial.ID); return h }()},
+			{"reloaded", func() HostProfile { h, _ := NewStore(prefs, secrets).Host(initial.ID); return h }()},
+		} {
+			if len(pair.h.RelaySPKIPins) != 1 || !slices.Equal(pair.h.RelaySPKIPins[canonRelay], []string{wantPin}) {
+				t.Fatalf("%s (%s): RelaySPKIPins = %v, want [%s]", label, pair.src, pair.h.RelaySPKIPins, wantPin)
+			}
+			if len(pair.h.RelayStaticPublicKeys) != 1 || pair.h.RelayStaticPublicKeys[canonRelay] != wantKey {
+				t.Fatalf("%s (%s): RelayStaticPublicKeys = %v, want %s", label, pair.src, pair.h.RelayStaticPublicKeys, wantKey)
+			}
+			if !slices.Equal(pair.h.LANNoiseURLs, []string{wantLAN}) {
+				t.Fatalf("%s (%s): LANNoiseURLs = %v, want [%s]", label, pair.src, pair.h.LANNoiseURLs, wantLAN)
+			}
+			if !slices.Equal(pair.h.VPNNoiseURLs, []string{wantVPN}) {
+				t.Fatalf("%s (%s): VPNNoiseURLs = %v, want [%s]", label, pair.src, pair.h.VPNNoiseURLs, wantVPN)
+			}
+			if pair.h.PhoneID != wantPhone {
+				t.Fatalf("%s (%s): PhoneID = %q, want %q", label, pair.src, pair.h.PhoneID, wantPhone)
+			}
+		}
+	}
+	assertConsistent("after valid rotation", newPin, newKey, "ws://192.168.1.20:39081", "ws://10.66.0.20:39081", "phone_v2")
+
+	// 2. Failing PreferencesBackend.Set leaves BOTH in-memory and reloaded stores strictly unchanged.
+	prefs.setFail(true)
+	updated, err = store.ApplyHostRelayWelcomeUpdate(initial.ID, HostRelayWelcomeUpdate{
+		LANNoiseURLs:          []string{"ws://192.168.1.99:39081"},
+		RelayURLs:             []string{"wss://other.example.test"},
+		VPNNoiseURLs:          []string{"ws://10.66.0.99:39081"},
+		PhoneID:               "phone_failed",
+		RelaySPKIPins:         map[string][]string{canonRelay: {failedPin}},
+		RelayStaticPublicKeys: map[string]string{canonRelay: failedKey},
+	})
+	if !errors.Is(err, diskErr) || updated {
+		t.Fatalf("failing ApplyHostRelayWelcomeUpdate = (updated=%v, err=%v), want (false, diskErr)", updated, err)
+	}
+	assertConsistent("after failed atomic rotation", newPin, newKey, "ws://192.168.1.20:39081", "ws://10.66.0.20:39081", "phone_v2")
+
+	// 3. Individual UpdateHost* helpers must also avoid mutating in-memory state when Set fails.
+	if ok, err := store.UpdateHostRelaySPKIPins(initial.ID, map[string][]string{canonRelay: {failedPin}}); !errors.Is(err, diskErr) || ok {
+		t.Fatalf("UpdateHostRelaySPKIPins fail = (%v, %v)", ok, err)
+	}
+	if ok, err := store.UpdateHostRelayStaticPublicKeys(initial.ID, map[string]string{canonRelay: failedKey}); !errors.Is(err, diskErr) || ok {
+		t.Fatalf("UpdateHostRelayStaticPublicKeys fail = (%v, %v)", ok, err)
+	}
+	if ok, err := store.UpdateHostRelayDiscovery(initial.ID, []string{"ws://192.168.1.88:39081"}, []string{"wss://other.example.test"}, "phone_bad", ""); !errors.Is(err, diskErr) || ok {
+		t.Fatalf("UpdateHostRelayDiscovery fail = (%v, %v)", ok, err)
+	}
+	if ok, err := store.UpdateHostVPNNoiseURLs(initial.ID, []string{"ws://10.66.0.88:39081"}); !errors.Is(err, diskErr) || ok {
+		t.Fatalf("UpdateHostVPNNoiseURLs fail = (%v, %v)", ok, err)
+	}
+	assertConsistent("after individual UpdateHost* failures", newPin, newKey, "ws://192.168.1.20:39081", "ws://10.66.0.20:39081", "phone_v2")
 }

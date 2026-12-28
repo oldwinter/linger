@@ -1313,3 +1313,104 @@ func TestTransportWelcomeBatchConflictFailClosedAndConsistentRotation(t *testing
 		}
 	})
 }
+
+func TestTransportOnWelcomeSeqSuppressesSupersededWelcomeFromNestedTryLANUpgrade(t *testing.T) {
+	t.Parallel()
+
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubOld, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubNew, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := EncodeKey(pubOld)
+	newKey := EncodeKey(pubNew)
+	oldPin := ComputeSPKIPin([]byte("nested-upgrade-old-pin"))
+	newPin := ComputeSPKIPin([]byte("nested-upgrade-new-pin"))
+	targetRelay := "wss://pinned.example.com"
+
+	relayGW := &mockGatewayServer{
+		key:     hostKey,
+		handler: http.NotFoundHandler(),
+		welcomeRelays: []RelayEndpoint{
+			{ID: "r_old", URL: targetRelay, SPKIPins: []string{oldPin}, StaticPublicKey: oldKey},
+		},
+	}
+	relaySrv := relayGW.start(t)
+	relayWS := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	lanGW := &mockGatewayServer{
+		key:     hostKey,
+		handler: http.NotFoundHandler(),
+		welcomeRelays: []RelayEndpoint{
+			{ID: "r_new", URL: targetRelay + ":443", SPKIPins: []string{newPin}, StaticPublicKey: newKey},
+		},
+	}
+	lanSrv := lanGW.start(t)
+	lanWS := "ws" + strings.TrimPrefix(lanSrv.URL, "http")
+
+	type seenWelcome struct {
+		seq uint64
+		key string
+	}
+	var (
+		mu       sync.Mutex
+		seen     []seenWelcome
+		upgraded atomic.Bool
+		tr       *Transport
+	)
+
+	tr, err = NewTransport(TransportConfig{
+		HostPublicKey:     hostKey.Public,
+		PhoneKey:          phoneKey,
+		RelayEndpoints:    []string{relayWS},
+		PreferredRoute:    RouteAuto,
+		KeepaliveInterval: -1,
+		OnRouteChanged: func(tier, _ string) {
+			if tier == RouteRelay && upgraded.CompareAndSwap(false, true) {
+				tr.UpdateEndpoints([]string{lanWS}, nil, nil)
+				ok, _, upErr := tr.TryLANUpgrade(context.Background())
+				if upErr != nil || !ok {
+					t.Errorf("nested TryLANUpgrade failed: ok=%v err=%v", ok, upErr)
+				}
+			}
+		},
+		OnWelcomeSeq: func(w WelcomePayload, seq uint64) {
+			_, keys, _ := ExtractRelaySecurityBatch(AdvertisedRelays(w.Relays, w.Relay))
+			mu.Lock()
+			seen = append(seen, seenWelcome{seq: seq, key: keys[targetRelay]})
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	if _, err := tr.EnsureConnected(context.Background()); err != nil {
+		t.Fatalf("EnsureConnected: %v", err)
+	}
+
+	mu.Lock()
+	gotSeen := append([]seenWelcome(nil), seen...)
+	mu.Unlock()
+	if len(gotSeen) != 1 || gotSeen[0].key != newKey || gotSeen[0].seq == 0 {
+		t.Fatalf("OnWelcomeSeq deliveries = %+v, want single delivery with new key %q", gotSeen, newKey)
+	}
+	if got := tr.StaticPublicKeyFor(targetRelay); got != newKey {
+		t.Fatalf("live StaticPublicKeyFor = %q, want %q", got, newKey)
+	}
+	if got := tr.SPKIPinsFor(targetRelay); len(got) != 1 || got[0] != newPin {
+		t.Fatalf("live SPKIPinsFor = %v, want [%s]", got, newPin)
+	}
+}

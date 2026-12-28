@@ -132,39 +132,6 @@ func canonicalOrderedSPKIPins(digests [][]byte) []string {
 	return out
 }
 
-func extractRelayStaticPublicKeysBatch(relays []RelayEndpoint) (map[string]string, error) {
-	if len(relays) == 0 {
-		return nil, nil
-	}
-	var out map[string]string
-	for _, r := range relays {
-		if strings.TrimSpace(r.URL) == "" {
-			continue
-		}
-		key := NormalizeRelayEndpointKey(r.URL)
-		rawPub := strings.TrimSpace(r.StaticPublicKey)
-		if key == "" || rawPub == "" {
-			continue
-		}
-		decoded, err := ParseKey(rawPub)
-		if err != nil {
-			return nil, fmt.Errorf("invalid relay static public key for %q: %w", r.URL, err)
-		}
-		canonical := EncodeKey(decoded)
-		if existing, exists := out[key]; exists {
-			if existing != canonical {
-				return nil, fmt.Errorf("%w: %s", ErrConflictingRelayStaticKey, key)
-			}
-			continue
-		}
-		if out == nil {
-			out = map[string]string{}
-		}
-		out[key] = canonical
-	}
-	return out, nil
-}
-
 // ExtractRelaySecurityBatch extracts validated per-endpoint SPKI pin lists and
 // canonical Ed25519 static public keys from a batch of RelayEndpoints.
 // Equivalent endpoint aliases with identical canonical pin sets or static keys are

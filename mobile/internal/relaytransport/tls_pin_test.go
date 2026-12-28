@@ -474,4 +474,24 @@ func TestExtractRelaySecurityBatchAndMergeStaticPublicKeys(t *testing.T) {
 			t.Fatalf("MergeRelayStaticPublicKeys rotation = %v, want single canonical key %q", got, keyB)
 		}
 	})
+
+	t.Run("merge_fails_closed_when_identical_static_key_has_conflicting_spki_pins", func(t *testing.T) {
+		orders := [][]RelayEndpoint{
+			{
+				{URL: "wss://relay.example.com", StaticPublicKey: keyB, SPKIPins: []string{pinA}},
+				{URL: "wss://relay.example.com:443", StaticPublicKey: keyB, SPKIPins: []string{pinB}},
+			},
+			{
+				{URL: "wss://relay.example.com:443", StaticPublicKey: keyB, SPKIPins: []string{pinB}},
+				{URL: "wss://relay.example.com", StaticPublicKey: keyB, SPKIPins: []string{pinA}},
+			},
+		}
+		for i, batch := range orders {
+			existing := map[string]string{"wss://relay.example.com": keyC}
+			got := MergeRelayStaticPublicKeys(existing, batch)
+			if len(got) != 1 || got["wss://relay.example.com"] != keyC {
+				t.Fatalf("order %d: MergeRelayStaticPublicKeys mutated dst despite conflicting SPKI pins: %v", i, got)
+			}
+		}
+	})
 }

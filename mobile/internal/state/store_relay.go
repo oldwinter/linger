@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -207,6 +208,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	prevClient := s.client
 	s.client = nil
 	s.lastCommittedRouteSeq = 0
+	s.lastWelcomeInstallSeq = 0
 	prevCache := s.cacheStore
 	s.cacheStore = nil
 	s.pendingRoutines = nil
@@ -237,6 +239,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	}
 	s.notify()
 
+	var clientPtr atomic.Pointer[api.Client]
 	client, err := api.NewClient(api.ClientConfig{
 		RelayURL:              profile.ManualRelayURL,
 		RelayURLs:             profile.EffectiveRelayURLs(),
@@ -257,8 +260,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		OnRTTUpdated: func(rtt time.Duration) {
 			s.handleRTTUpdated(myGen, rtt)
 		},
-		OnRelayWelcome: func(w relaytransport.WelcomePayload) {
-			_ = s.mergeRelayWelcome(profileID, myGen, profile.AddedAt, w)
+		OnRelayWelcomeSeq: func(w relaytransport.WelcomePayload, installSeq uint64) {
+			_ = s.mergeRelayWelcomeWithSeq(profileID, myGen, profile.AddedAt, installSeq, clientPtr.Load(), w)
 		},
 		OnRelayRevoked: func(err error) {
 			s.handleRelayRevokedForPairing(profileID, myGen, profile.HostPublicKey, profile.AddedAt, err)
@@ -270,6 +273,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		s.SetTransientError(api.PresentError(err))
 		return config.HostProfile{}, err
 	}
+	clientPtr.Store(client)
 
 	sess, welcome, err := client.PairViaRelay(connCtx, payload.Invite, s.deviceNameForPairing(), relaytransport.DefaultPlatform())
 	if err != nil {
@@ -348,7 +352,13 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	if s.connGen != myGen || !s.selectionCurrentLocked(connCtx) {
 		err = context.Canceled
 	} else if err = s.cfg.SavePairing(profile, func() error { return s.cfg.SaveNoisePrivateKey(profile.ID, phoneKey.Private) }); err == nil {
-		err = s.cfg.SetActiveHost(profile.ID)
+		if err = s.cfg.SetActiveHost(profile.ID); err == nil {
+			if tr := client.RelayTransport(); tr != nil {
+				if _, _, liveSeq := tr.ActiveRouteWithSeq(); liveSeq > s.lastWelcomeInstallSeq {
+					s.lastWelcomeInstallSeq = liveSeq
+				}
+			}
+		}
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -730,85 +740,110 @@ func (s *AppStore) handleRTTUpdated(myGen uint64, rtt time.Duration) {
 }
 
 func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time.Time, w relaytransport.WelcomePayload) error {
+	return s.mergeRelayWelcomeWithSeq(hostID, connGen, addedAt, 0, nil, w)
+}
+
+func (s *AppStore) mergeRelayWelcomeWithSeq(
+	hostID string,
+	connGen uint64,
+	addedAt time.Time,
+	installSeq uint64,
+	client *api.Client,
+	w relaytransport.WelcomePayload,
+) error {
 	nodes := relaytransport.AdvertisedRelays(w.Relays, w.Relay)
 	relayPins, relayStaticKeys, secErr := relaytransport.ExtractRelaySecurityBatch(nodes)
 
-	var (
-		persistErr   error
-		shouldNotify bool
-	)
+	isSupersededByLiveLocked := func() bool {
+		if installSeq == 0 {
+			return false
+		}
+		if installSeq <= s.lastWelcomeInstallSeq {
+			return true
+		}
+		liveClient := client
+		if liveClient == nil {
+			liveClient = s.client
+		}
+		if liveClient != nil {
+			if tr := liveClient.RelayTransport(); tr != nil {
+				_, _, liveSeq := tr.ActiveRouteWithSeq()
+				if liveSeq > installSeq {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	s.welcomePersistMu.Lock()
 	s.mu.Lock()
 	if s.connGen != connGen || s.phase == PhaseExpired {
 		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
+		return nil
+	}
+	if isSupersededByLiveLocked() {
+		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
 		return nil
 	}
 	if s.identityHostID != "" && s.identityHostID != hostID {
 		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
 		return nil
 	}
 	active, activeOK := s.cfg.ActiveHost()
 	if !activeOK || active.ID != hostID {
 		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
 		return nil
 	}
 	prof, ok := s.cfg.Host(hostID)
 	if !ok {
 		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
 		return nil
 	}
 	if !addedAt.IsZero() && !prof.AddedAt.Equal(addedAt) {
 		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
 		return nil
 	}
 	if !s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(prof.AddedAt) {
 		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
 		return nil
 	}
 	if secErr != nil {
 		s.transientError = api.PresentError(secErr)
 		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
 		s.notify()
 		return secErr
 	}
-	if len(relayPins) > 0 {
-		if _, err := s.cfg.UpdateHostRelaySPKIPins(hostID, relayPins); err != nil {
-			persistErr = err
-		}
-	}
-	if persistErr == nil && len(relayStaticKeys) > 0 {
-		if _, err := s.cfg.UpdateHostRelayStaticPublicKeys(hostID, relayStaticKeys); err != nil {
-			persistErr = err
-		}
-	}
-	if persistErr != nil {
-		s.transientError = api.PresentError(persistErr)
-		shouldNotify = true
-		s.mu.Unlock()
-		if shouldNotify {
-			s.notify()
-		}
-		return persistErr
-	}
-	updated, err := s.cfg.UpdateHostRelayDiscovery(hostID, w.LAN, w.RelayURLs(), w.PhoneID, "")
+	updated, err := s.cfg.ApplyHostRelayWelcomeUpdate(hostID, config.HostRelayWelcomeUpdate{
+		LANNoiseURLs:          w.LAN,
+		RelayURLs:             w.RelayURLs(),
+		VPNNoiseURLs:          w.VPN,
+		PhoneID:               w.PhoneID,
+		RelaySPKIPins:         relayPins,
+		RelayStaticPublicKeys: relayStaticKeys,
+	})
 	if err != nil {
-		s.transientError = api.PresentError(err)
-		shouldNotify = true
-		s.mu.Unlock()
-		if shouldNotify {
-			s.notify()
+		if isSupersededByLiveLocked() {
+			s.mu.Unlock()
+			s.welcomePersistMu.Unlock()
+			return nil
 		}
+		s.transientError = api.PresentError(err)
+		s.mu.Unlock()
+		s.welcomePersistMu.Unlock()
+		s.notify()
 		return err
 	}
-	if w.VPN != nil {
-		if _, err := s.cfg.UpdateHostVPNNoiseURLs(hostID, w.VPN); err != nil {
-			s.transientError = api.PresentError(err)
-			shouldNotify = true
-			s.mu.Unlock()
-			if shouldNotify {
-				s.notify()
-			}
-			return err
-		}
+	if installSeq > s.lastWelcomeInstallSeq {
+		s.lastWelcomeInstallSeq = installSeq
 	}
 	if updated && strings.TrimSpace(w.PhoneID) != "" && strings.TrimSpace(w.PhoneID) != prof.PhoneID && s.outboxSessionLocked().Verified {
 		if refreshed, exists := s.cfg.Host(hostID); exists {
@@ -816,6 +851,7 @@ func (s *AppStore) mergeRelayWelcome(hostID string, connGen uint64, addedAt time
 		}
 	}
 	s.mu.Unlock()
+	s.welcomePersistMu.Unlock()
 	return nil
 }
 

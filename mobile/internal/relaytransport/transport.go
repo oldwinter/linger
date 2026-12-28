@@ -114,6 +114,7 @@ type TransportConfig struct {
 	OnPendingRouteEvent   func(installSeq uint64, tier, endpoint string)
 	OnRTTUpdated          func(time.Duration)
 	OnWelcome             func(WelcomePayload)
+	OnWelcomeSeq          func(WelcomePayload, uint64)
 	OnApproved            func()
 	OnRevoked             func(error)
 	// RouteSeqClock is an optional shared monotonic sequence clock injected by
@@ -138,6 +139,7 @@ type Transport struct {
 	onPendingRouteEvent func(installSeq uint64, tier, endpoint string)
 	onRTTUpdated        func(time.Duration)
 	onWelcome           func(WelcomePayload)
+	onWelcomeSeq        func(WelcomePayload, uint64)
 	onApproved          func()
 	onRevoked           func(error)
 	closeCtx            context.Context
@@ -216,6 +218,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		onPendingRouteEvent:   cfg.OnPendingRouteEvent,
 		onRTTUpdated:          cfg.OnRTTUpdated,
 		onWelcome:             cfg.OnWelcome,
+		onWelcomeSeq:          cfg.OnWelcomeSeq,
 		onApproved:            cfg.OnApproved,
 		onRevoked:             cfg.OnRevoked,
 		closeCtx:              closeCtx,
@@ -1202,6 +1205,7 @@ type sessionInstallCallbacks struct {
 	shouldEmitEv   bool
 	ev             RouteEvent
 	welcomeCb      func(WelcomePayload)
+	welcomeSeqCb   func(WelcomePayload, uint64)
 	welcome        WelcomePayload
 	closeCandidate *Session
 	revokedCb      func(error)
@@ -1263,8 +1267,19 @@ func (c *sessionInstallCallbacks) emit() {
 			}
 		}
 	}
-	if c.welcomeCb != nil && (c.transport == nil || !c.transport.isClosed()) {
-		c.welcomeCb(c.welcome)
+	if (c.welcomeSeqCb != nil || c.welcomeCb != nil) && (c.transport == nil || !c.transport.isClosed()) {
+		isCurrent := true
+		if c.transport != nil {
+			liveTier, liveEp, liveInstallSeq := c.transport.ActiveRouteWithSeq()
+			isCurrent = liveTier == c.tier && liveEp == c.endpoint && c.installSeq == liveInstallSeq
+		}
+		if isCurrent {
+			if c.welcomeSeqCb != nil {
+				c.welcomeSeqCb(c.welcome, c.installSeq)
+			} else if c.welcomeCb != nil {
+				c.welcomeCb(c.welcome)
+			}
+		}
 	}
 }
 
@@ -1516,6 +1531,7 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 	eventSeqCb := t.onRouteEventSeq
 	pendingEventCb := t.onPendingRouteEvent
 	welcomeCb := t.onWelcome
+	welcomeSeqCb := t.onWelcomeSeq
 	t.mu.Unlock()
 
 	var emittedEv *RouteEvent
@@ -1540,6 +1556,7 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 		shouldEmitEv:   cbsShouldEmitEv,
 		ev:             cbsEv,
 		welcomeCb:      welcomeCb,
+		welcomeSeqCb:   welcomeSeqCb,
 		welcome:        welcome,
 	}
 	return true, emittedEv, installSeq, cbs, nil
@@ -1743,10 +1760,10 @@ func isTailscaleEndpointURL(raw string) bool {
 
 // MergeRelayStaticPublicKeys parses and canonicalizes every valid non-empty
 // static_public_key from relays and merges them into dst keyed by normalized relay URL.
-// If relays contains conflicting or invalid static keys for the same canonical
-// endpoint, the entire batch fails closed and dst is returned unmodified.
+// If relays contains conflicting or invalid SPKI pins or static keys for the same
+// canonical endpoint, the entire batch fails closed and dst is returned unmodified.
 func MergeRelayStaticPublicKeys(dst map[string]string, relays []RelayEndpoint) map[string]string {
-	batch, err := extractRelayStaticPublicKeysBatch(relays)
+	_, batch, err := ExtractRelaySecurityBatch(relays)
 	if err != nil || len(batch) == 0 {
 		return dst
 	}

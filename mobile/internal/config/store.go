@@ -560,14 +560,14 @@ func cloneHostProfile(h HostProfile) HostProfile {
 	if len(h.VPNNoiseURLs) > 0 {
 		h.VPNNoiseURLs = append([]string(nil), h.VPNNoiseURLs...)
 	}
-	if len(h.RelaySPKIPins) > 0 {
+	if h.RelaySPKIPins != nil {
 		pins := make(map[string][]string, len(h.RelaySPKIPins))
 		for k, v := range h.RelaySPKIPins {
 			pins[k] = append([]string(nil), v...)
 		}
 		h.RelaySPKIPins = pins
 	}
-	if len(h.RelayStaticPublicKeys) > 0 {
+	if h.RelayStaticPublicKeys != nil {
 		keys := make(map[string]string, len(h.RelayStaticPublicKeys))
 		for k, v := range h.RelayStaticPublicKeys {
 			keys[k] = v
@@ -870,6 +870,119 @@ func (h *HostProfile) SetAdvertisedRelays(urls []string) {
 	}
 }
 
+// HostRelayWelcomeUpdate groups all host metadata fields updated atomically
+// from a Noise_XK Welcome payload in a single persisted write.
+type HostRelayWelcomeUpdate struct {
+	LANNoiseURLs          []string
+	RelayURLs             []string
+	VPNNoiseURLs          []string
+	PhoneID               string
+	RelayHostID           string
+	RelaySPKIPins         map[string][]string
+	RelayStaticPublicKeys map[string]string
+}
+
+func (s *Store) commitHostMutationLocked(idx int, candidate HostProfile) error {
+	staged := make([]HostProfile, len(s.hosts))
+	copy(staged, s.hosts)
+	staged[idx] = candidate
+	if err := s.prefs.Set(prefsHostsKey, staged); err != nil {
+		return err
+	}
+	s.hosts[idx] = candidate
+	return nil
+}
+
+func mergeHostRelaySPKIPins(h *HostProfile, normalized map[string][]string) {
+	if len(normalized) == 0 {
+		return
+	}
+	if h.RelaySPKIPins == nil {
+		h.RelaySPKIPins = map[string][]string{}
+	}
+	for key, pins := range normalized {
+		for existingKey := range h.RelaySPKIPins {
+			if existingKey != key && relaytransport.NormalizeRelayEndpointKey(existingKey) == key {
+				delete(h.RelaySPKIPins, existingKey)
+			}
+		}
+		h.RelaySPKIPins[key] = append([]string(nil), pins...)
+	}
+}
+
+func mergeHostRelayStaticPublicKeys(h *HostProfile, normalized map[string]string) {
+	if len(normalized) == 0 {
+		return
+	}
+	if h.RelayStaticPublicKeys == nil {
+		h.RelayStaticPublicKeys = map[string]string{}
+	}
+	for key, staticKey := range normalized {
+		for existingKey := range h.RelayStaticPublicKeys {
+			if existingKey != key && relaytransport.NormalizeRelayEndpointKey(existingKey) == key {
+				delete(h.RelayStaticPublicKeys, existingKey)
+			}
+		}
+		h.RelayStaticPublicKeys[key] = staticKey
+	}
+}
+
+// ApplyHostRelayWelcomeUpdate applies all Welcome-advertised host updates
+// (SPKI pins, Noise static public keys, discovery URLs, PhoneID, and VPN Noise
+// URLs) onto a cloned profile and persists them in a single PreferencesBackend
+// write. In-memory state is swapped only after persistence succeeds.
+func (s *Store) ApplyHostRelayWelcomeUpdate(id string, update HostRelayWelcomeUpdate) (bool, error) {
+	var (
+		normalizedPins map[string][]string
+		normalizedKeys map[string]string
+		err            error
+	)
+	if len(update.RelaySPKIPins) > 0 {
+		normalizedPins, err = relaytransport.NormalizeRelaySPKIPinsMap(update.RelaySPKIPins)
+		if err != nil {
+			return false, err
+		}
+	}
+	if len(update.RelayStaticPublicKeys) > 0 {
+		normalizedKeys, err = relaytransport.NormalizeRelayStaticPublicKeysMap(update.RelayStaticPublicKeys)
+		if err != nil {
+			return false, err
+		}
+	}
+	var normalizedVPN []string
+	if update.VPNNoiseURLs != nil {
+		normalizedVPN = normalizeURLSlice(update.VPNNoiseURLs)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.hosts {
+		if s.hosts[i].ID == id {
+			candidate := cloneHostProfile(s.hosts[i])
+			mergeHostRelaySPKIPins(&candidate, normalizedPins)
+			mergeHostRelayStaticPublicKeys(&candidate, normalizedKeys)
+			if len(update.LANNoiseURLs) > 0 {
+				candidate.LANNoiseURLs = normalizeURLSlice(update.LANNoiseURLs)
+			}
+			candidate.SetAdvertisedRelays(update.RelayURLs)
+			if strings.TrimSpace(update.PhoneID) != "" {
+				candidate.PhoneID = strings.TrimSpace(update.PhoneID)
+			}
+			if strings.TrimSpace(update.RelayHostID) != "" {
+				candidate.RelayHostID = strings.TrimSpace(update.RelayHostID)
+			}
+			if update.VPNNoiseURLs != nil {
+				candidate.VPNNoiseURLs = normalizedVPN
+			}
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // UpdateHostRelayDiscovery updates dynamically advertised LAN Noise URLs, Relay
 // URLs, PhoneID, and RelayHostID received from a Noise_XK welcome payload.
 func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []string, phoneID, relayHostID string) (bool, error) {
@@ -877,17 +990,21 @@ func (s *Store) UpdateHostRelayDiscovery(id string, lanNoiseURLs, relayURLs []st
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
+			candidate := cloneHostProfile(s.hosts[i])
 			if len(lanNoiseURLs) > 0 {
-				s.hosts[i].LANNoiseURLs = normalizeURLSlice(lanNoiseURLs)
+				candidate.LANNoiseURLs = normalizeURLSlice(lanNoiseURLs)
 			}
-			s.hosts[i].SetAdvertisedRelays(relayURLs)
+			candidate.SetAdvertisedRelays(relayURLs)
 			if strings.TrimSpace(phoneID) != "" {
-				s.hosts[i].PhoneID = strings.TrimSpace(phoneID)
+				candidate.PhoneID = strings.TrimSpace(phoneID)
 			}
 			if strings.TrimSpace(relayHostID) != "" {
-				s.hosts[i].RelayHostID = strings.TrimSpace(relayHostID)
+				candidate.RelayHostID = strings.TrimSpace(relayHostID)
 			}
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -909,8 +1026,12 @@ func (s *Store) UpdateHostVPNNoiseURLs(id string, vpnNoiseURLs []string) (bool, 
 			if slices.Equal(s.hosts[i].VPNNoiseURLs, normalized) {
 				return false, nil
 			}
-			s.hosts[i].VPNNoiseURLs = normalized
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			candidate := cloneHostProfile(s.hosts[i])
+			candidate.VPNNoiseURLs = normalized
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 	}
 	return false, nil
@@ -933,18 +1054,12 @@ func (s *Store) UpdateHostRelaySPKIPins(id string, relayPins map[string][]string
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			if s.hosts[i].RelaySPKIPins == nil {
-				s.hosts[i].RelaySPKIPins = map[string][]string{}
+			candidate := cloneHostProfile(s.hosts[i])
+			mergeHostRelaySPKIPins(&candidate, normalized)
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
 			}
-			for key, pins := range normalized {
-				for existingKey := range s.hosts[i].RelaySPKIPins {
-					if existingKey != key && relaytransport.NormalizeRelayEndpointKey(existingKey) == key {
-						delete(s.hosts[i].RelaySPKIPins, existingKey)
-					}
-				}
-				s.hosts[i].RelaySPKIPins[key] = append([]string(nil), pins...)
-			}
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			return true, nil
 		}
 	}
 	return false, nil
@@ -968,18 +1083,12 @@ func (s *Store) UpdateHostRelayStaticPublicKeys(id string, relayKeys map[string]
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			if s.hosts[i].RelayStaticPublicKeys == nil {
-				s.hosts[i].RelayStaticPublicKeys = map[string]string{}
+			candidate := cloneHostProfile(s.hosts[i])
+			mergeHostRelayStaticPublicKeys(&candidate, normalized)
+			if err := s.commitHostMutationLocked(i, candidate); err != nil {
+				return false, err
 			}
-			for key, staticKey := range normalized {
-				for existingKey := range s.hosts[i].RelayStaticPublicKeys {
-					if existingKey != key && relaytransport.NormalizeRelayEndpointKey(existingKey) == key {
-						delete(s.hosts[i].RelayStaticPublicKeys, existingKey)
-					}
-				}
-				s.hosts[i].RelayStaticPublicKeys[key] = staticKey
-			}
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			return true, nil
 		}
 	}
 	return false, nil
