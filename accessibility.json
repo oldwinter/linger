@@ -1,0 +1,4271 @@
+{
+  "issue": "https://github.com/oldwinter/linger/issues/2896",
+  "base": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+  "head": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+  "system": "macOS 27.3.1 arm64",
+  "method": [
+    "Vite production builds from clean checkouts at the given revisions. Full Settings / About and Evolution Atlas routes at 1450 x 956, synthetic TeamHub and Desktop bridge, no live services.",
+    "The actual Desktop buildUpdateGuardReport used temporary BundleStore pointers and synthetic release descriptors without bundle markers. The bridge returned that output. Missing-target cases omit only targetVersion after evaluation.",
+    "Only About, Evolution Atlas and Back were exercised. Check, download, install, changes to settings and rollback were blocked and counted in the test bridge.",
+    "Chromium AX was read through Accessibility.getFullAXTree. Electron observations also read the actual test PID using macOS AXUIElement. The description is in AXCustomContent. AXDescription is empty. No VoiceOver speech, signed rebuild or live install was tested.",
+    "before and after PNGs are Electron panel captures. The after videos are separate headless Chromium recordings of the same scenario. The only unsafe release in the media is the local candidate."
+  ],
+  "observations": [
+    {
+      "sha": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+      "stage": "before",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+      "stage": "before",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+      "stage": "before",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+      "stage": "before",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+      "stage": "before",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+      "stage": "before",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Database changes prevent automatic rollback to 0.8.0. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+      "stage": "before",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "0225aa7b3349a5786e8ecdc1f8bcbe3190a7a85d",
+      "stage": "before",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法回滚至 0.8.0。当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "target-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "current-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "current-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "current-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "current-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "current-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "current-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "current-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "current-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "both-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "both-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "both-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "both-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "both-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "both-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "both-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "both-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "schema-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "schema-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "schema-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "schema-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "missing-target-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "Version Rollback",
+        "disabled": true,
+        "description": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "None",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Version Rollback",
+        "disabled": true,
+        "description": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "missing-target-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "Version Rollback",
+        "disabled": true,
+        "description": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "None",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Version Rollback",
+        "disabled": true,
+        "description": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "missing-target-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "版本回滚",
+        "disabled": true,
+        "description": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "暂无",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "版本回滚",
+        "disabled": true,
+        "description": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "missing-target-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "版本回滚",
+        "disabled": true,
+        "description": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "暂无",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "版本回滚",
+        "disabled": true,
+        "description": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "missing-schema-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "Version Rollback",
+        "disabled": true,
+        "description": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "None",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Version Rollback",
+        "disabled": true,
+        "description": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "missing-schema-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "Version Rollback",
+        "disabled": true,
+        "description": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "None",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Version Rollback",
+        "disabled": true,
+        "description": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data."
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "missing-schema-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "版本回滚",
+        "disabled": true,
+        "description": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "暂无",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "版本回滚",
+        "disabled": true,
+        "description": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "browser",
+      "engineVersion": "149.0.7827.55",
+      "scenario": "missing-schema-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "版本回滚",
+        "disabled": true,
+        "description": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "暂无",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "版本回滚",
+        "disabled": true,
+        "description": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。"
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "target-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "current-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "current-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "current-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "current-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "current-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "current-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "current-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "current-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "both-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "both-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "both-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "both-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "both-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "both-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "Automatic rollback to 0.8.0 is disabled because LingerX can’t confirm it’s safe. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "both-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "both-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": false,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "无法确认回滚至 0.8.0 是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "schema-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "schema-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Roll back to 0.8.0",
+        "disabled": true,
+        "description": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Roll back to 0.8.0"
+          },
+          {
+            "AXValue": "The local database is incompatible with 0.8.0. Automatic rollback is disabled to protect your data.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "schema-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "schema-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": "0.8.0"
+      },
+      "dom": {
+        "label": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "0.8.0",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "回滚至 0.8.0",
+        "disabled": true,
+        "description": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 168,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "回滚至 0.8.0"
+          },
+          {
+            "AXValue": "本地数据库与 0.8.0 不兼容。为保护本地数据，已禁用自动回滚。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "missing-target-1047",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "Version Rollback",
+        "disabled": true,
+        "description": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "None",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Version Rollback",
+        "disabled": true,
+        "description": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 166,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Version Rollback"
+          },
+          {
+            "AXValue": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "missing-target-1047",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "Version Rollback",
+        "disabled": true,
+        "description": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "None",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Version Rollback",
+        "disabled": true,
+        "description": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup."
+      },
+      "macOSAX": {
+        "elementCountVisited": 166,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Version Rollback"
+          },
+          {
+            "AXValue": "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "missing-target-1047",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "版本回滚",
+        "disabled": true,
+        "description": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "暂无",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "版本回滚",
+        "disabled": true,
+        "description": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 166,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "版本回滚"
+          },
+          {
+            "AXValue": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "missing-target-1047",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": false,
+        "currentEpoch": 1047,
+        "targetEpoch": 1047,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "rollback_unsafe",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "版本回滚",
+        "disabled": true,
+        "description": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "暂无",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "版本回滚",
+        "disabled": true,
+        "description": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 166,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "版本回滚"
+          },
+          {
+            "AXValue": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "missing-schema-1046",
+      "language": "en",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "Version Rollback",
+        "disabled": true,
+        "description": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "None",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Version Rollback",
+        "disabled": true,
+        "description": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data."
+      },
+      "macOSAX": {
+        "elementCountVisited": 166,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Version Rollback"
+          },
+          {
+            "AXValue": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "missing-schema-1046",
+      "language": "en",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "Version Rollback",
+        "disabled": true,
+        "description": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "None",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "Version Rollback",
+        "disabled": true,
+        "description": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data."
+      },
+      "macOSAX": {
+        "elementCountVisited": 166,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data."
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "Version Rollback"
+          },
+          {
+            "AXValue": "The local database is incompatible with the version saved for rollback on this computer. Automatic rollback is disabled to protect your data.",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "missing-schema-1046",
+      "language": "zh-CN",
+      "state": "first",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "版本回滚",
+        "disabled": true,
+        "description": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "暂无",
+        "source": true,
+        "calls": {
+          "report": 2,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "版本回滚",
+        "disabled": true,
+        "description": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 166,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "版本回滚"
+          },
+          {
+            "AXValue": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    },
+    {
+      "sha": "e8498b81fd56db4f8c7def707c3da0fdf419e5fd",
+      "stage": "after",
+      "engine": "electron",
+      "engineVersion": "44.7.2",
+      "scenario": "missing-schema-1046",
+      "language": "zh-CN",
+      "state": "back",
+      "guard": {
+        "currentSafe": true,
+        "targetSafe": true,
+        "currentEpoch": 1047,
+        "targetEpoch": 1046,
+        "omitTargetOnBridge": true,
+        "upgradedFrom": "0.12.0",
+        "reason": "schema_incompatible",
+        "available": false,
+        "bundleVerified": false,
+        "targetVersion": null
+      },
+      "dom": {
+        "label": "版本回滚",
+        "disabled": true,
+        "description": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+        "visibleReason": true,
+        "inView": true,
+        "overflow": 0,
+        "candidate": "暂无",
+        "source": true,
+        "calls": {
+          "report": 3,
+          "mutations": 0
+        },
+        "viewport": [
+          1450,
+          956
+        ]
+      },
+      "chromiumAX": {
+        "name": "版本回滚",
+        "disabled": true,
+        "description": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。"
+      },
+      "macOSAX": {
+        "elementCountVisited": 166,
+        "items": [
+          {
+            "AXCustomContent": [
+              "description",
+              "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。"
+            ],
+            "AXDescription": "",
+            "AXEnabled": false,
+            "role": "AXButton",
+            "title": "版本回滚"
+          },
+          {
+            "AXValue": "本地数据库与本机保留的回滚版本不兼容。为保护本地数据，已禁用自动回滚。",
+            "role": "AXStaticText"
+          }
+        ],
+        "trusted": true
+      }
+    }
+  ]
+}
