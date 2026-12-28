@@ -1,12 +1,8 @@
 import {
   AlertCircleIcon,
-  ArrowDown01Icon,
   ArrowRight01Icon,
-  ArrowUp01Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
-  Idea01Icon,
-  PlusSignIcon,
   RefreshIcon,
   SentIcon,
 } from "@hugeicons/core-free-icons";
@@ -35,10 +31,12 @@ import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
+import { IdeasCaptureBar, type IdeaCaptureDraft } from "./ideas-capture-bar";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
   getPulseAuthEpoch,
+  isPulseAuthValidForEpoch,
   useCreatePersonalIdea,
   useDeletePersonalIdea,
   useDistillPersonalIdeas,
@@ -77,15 +75,6 @@ const CATEGORY_FILTER_OPTIONS = [
   { id: "unblock", label: v2m.ideasCategoryUnblock },
   { id: "wiki_gap", label: v2m.ideasCategoryWikiGap },
 ] as const;
-
-interface IdeaCaptureDraft {
-  readonly expanded: boolean;
-  readonly firstStep: string;
-  readonly summary: string;
-  readonly tags: string;
-  readonly title: string;
-  readonly whyNow: string;
-}
 
 interface IdeaEditDraft {
   readonly firstStep: string;
@@ -128,6 +117,7 @@ export function IdeasPage() {
   const accountScope = authStatus.resolvedAccountId ?? "";
   return (
     <IdeasPageContent
+      accountScope={accountScope}
       authEpoch={authStatus.authEpoch}
       key={`${tenantId}\0${authStatus.authEpoch}\0${accountScope}`}
       tenantId={tenantId}
@@ -135,12 +125,18 @@ export function IdeasPage() {
   );
 }
 
-function useIdeasPageController(authEpoch: number, tenantId: string) {
+function useIdeasPageController(
+  accountScope: string,
+  authEpoch: number,
+  tenantId: string,
+) {
   const { language, t } = useTranslation();
   const queryClient = useQueryClient();
   const runtime = useOptionalTeamHubRuntime();
   const lifeAlchemyEnabled = useExperimentalFeature("life-alchemy");
-  const activeScopeRef = useRef(`${tenantId}\0${authEpoch}`);
+  const hasLivePrincipal = accountScope.length > 0;
+  const scopeKey = `${tenantId}\0${authEpoch}\0${accountScope}`;
+  const activeScopeRef = useRef(scopeKey);
   const scopeSeqRef = useRef(0);
   const distillSeqRef = useRef(0);
   const captureInFlightRef = useRef(false);
@@ -162,7 +158,7 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
   useEffect(() => {
     const ideaWriteInFlightIds = ideaWriteInFlightIdsRef.current;
     const runInFlightIds = runInFlightIdsRef.current;
-    activeScopeRef.current = `${tenantId}\0${authEpoch}`;
+    activeScopeRef.current = scopeKey;
     scopeSeqRef.current += 1;
     captureInFlightRef.current = false;
     distillInFlightRef.current = false;
@@ -180,7 +176,7 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
       ideaWriteInFlightIds.clear();
       runInFlightIds.clear();
     };
-  }, [authEpoch, tenantId]);
+  }, [scopeKey]);
 
   const [statusView, setStatusView] = useState<IdeasStatusView>("pending");
   const [categoryFilter, setCategoryFilter] =
@@ -297,11 +293,24 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
     });
   }
 
+  function canDispatchInCurrentScope(): boolean {
+    return (
+      hasLivePrincipal &&
+      isPulseAuthValidForEpoch(
+        queryClient,
+        runtime,
+        authEpoch,
+        undefined,
+        accountScope,
+      )
+    );
+  }
+
   function isCurrentScope(reqScope: string, scopeSeq: number): boolean {
     return (
       activeScopeRef.current === reqScope &&
       scopeSeqRef.current === scopeSeq &&
-      getPulseAuthEpoch(queryClient, runtime) === authEpoch
+      canDispatchInCurrentScope()
     );
   }
 
@@ -322,6 +331,7 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
   }
 
   function openDeleteDialog(target: PersonalIdea) {
+    if (!canDispatchInCurrentScope()) return;
     const liveEpoch = getPulseAuthEpoch(queryClient, runtime);
     if (liveEpoch !== authEpoch) return;
     const token = ++nextDeleteTokenRef.current;
@@ -337,11 +347,17 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
 
   async function handleCaptureSubmit(event: FormEvent) {
     event.preventDefault();
-    if (composingRef.current || captureInFlightRef.current) return;
+    if (
+      composingRef.current ||
+      captureInFlightRef.current ||
+      !canDispatchInCurrentScope()
+    ) {
+      return;
+    }
     const title = truncateCodePoints(captureDraft.title, 140);
     if (!title) return;
     captureInFlightRef.current = true;
-    const reqScope = `${tenantId}\0${authEpoch}`;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     const submittedGen = captureDraftGenRef.current;
     setBanner(null);
@@ -408,11 +424,17 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
 
   async function handleSaveIdeaEdit(event: FormEvent, ideaId: string) {
     event.preventDefault();
-    if (!editDraft || ideaWriteInFlightIdsRef.current.has(ideaId)) return;
+    if (
+      !hasLivePrincipal ||
+      !editDraft ||
+      ideaWriteInFlightIdsRef.current.has(ideaId)
+    ) {
+      return;
+    }
     const cleanedTitle = truncateCodePoints(editDraft.title, 140);
     if (!cleanedTitle) return;
     ideaWriteInFlightIdsRef.current.add(ideaId);
-    const reqScope = `${tenantId}\0${authEpoch}`;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     const submittedGen = editDraftGenRef.current;
     clearItemError(ideaId);
@@ -448,9 +470,9 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
   }
 
   async function handleDistill() {
-    if (distillInFlightRef.current) return;
+    if (distillInFlightRef.current || !canDispatchInCurrentScope()) return;
     distillInFlightRef.current = true;
-    const reqScope = `${tenantId}\0${authEpoch}`;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     const reqSeq = ++distillSeqRef.current;
     const isStale = () =>
@@ -490,9 +512,11 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
   }
 
   async function handlePromoteOneClick(idea: PersonalIdea) {
-    if (ideaWriteInFlightIdsRef.current.has(idea.id)) return;
+    if (!hasLivePrincipal || ideaWriteInFlightIdsRef.current.has(idea.id)) {
+      return;
+    }
     ideaWriteInFlightIdsRef.current.add(idea.id);
-    const reqScope = `${tenantId}\0${authEpoch}`;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     clearItemError(idea.id);
     setPromotingIdeaIds((current) => {
@@ -547,9 +571,9 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
   }
 
   async function handleRunWithAnotherMe(idea: PersonalIdea) {
-    if (runInFlightIdsRef.current.has(idea.id)) return;
+    if (!hasLivePrincipal || runInFlightIdsRef.current.has(idea.id)) return;
     runInFlightIdsRef.current.add(idea.id);
-    const reqScope = `${tenantId}\0${authEpoch}`;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     clearItemError(idea.id);
     setRunningIdeaIds((current) => {
@@ -609,9 +633,11 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
     idea: PersonalIdea,
     status: PersonalIdeaStatus,
   ) {
-    if (ideaWriteInFlightIdsRef.current.has(idea.id)) return;
+    if (!hasLivePrincipal || ideaWriteInFlightIdsRef.current.has(idea.id)) {
+      return;
+    }
     ideaWriteInFlightIdsRef.current.add(idea.id);
-    const reqScope = `${tenantId}\0${authEpoch}`;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     clearItemError(idea.id);
     setUpdatingIdeaIds((current) => {
@@ -650,7 +676,7 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
   async function handleConfirmDeleteIdea(capturedToken: number) {
     const liveEpoch = getPulseAuthEpoch(queryClient, runtime);
     if (!deletingIdea) return;
-    if (liveEpoch !== authEpoch) {
+    if (liveEpoch !== authEpoch || !canDispatchInCurrentScope()) {
       closeDeleteDialog();
       return;
     }
@@ -682,7 +708,7 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
     // Consume the single-use confirmation token synchronously before dispatch.
     activeDeleteTokenRef.current = null;
     ideaWriteInFlightIdsRef.current.add(targetIdeaId);
-    const reqScope = `${tenantId}\0${authEpoch}`;
+    const reqScope = scopeKey;
     const scopeSeq = scopeSeqRef.current;
     setDeleteError(null);
     try {
@@ -749,6 +775,7 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
     handleRunWithAnotherMe,
     handleSaveIdeaEdit,
     handleUpdateIdeaStatus,
+    hasLivePrincipal,
     ideasQuery,
     itemErrors,
     lifeAlchemyEnabled,
@@ -770,123 +797,6 @@ function useIdeasPageController(authEpoch: number, tenantId: string) {
     updatingIdeaIds,
     visibleIdeas,
   };
-}
-
-function IdeasCaptureBar({
-  captureDraft,
-  isPending,
-  onComposingChange,
-  onSubmit,
-  onToggleExpanded,
-  onUpdateDraft,
-}: {
-  readonly captureDraft: IdeaCaptureDraft;
-  readonly isPending: boolean;
-  readonly onComposingChange: (value: boolean) => void;
-  readonly onSubmit: (event: FormEvent) => void;
-  readonly onToggleExpanded: () => void;
-  readonly onUpdateDraft: (patch: Partial<IdeaCaptureDraft>) => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <form
-      className="rounded-xl border border-border bg-card p-3 transition-colors focus-within:border-border-hover"
-      onSubmit={onSubmit}
-    >
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5 pl-1.5">
-          <Icon
-            className="shrink-0 text-muted-foreground"
-            icon={Idea01Icon}
-            size={16}
-          />
-          <input
-            className="w-full min-w-0 bg-transparent text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
-            data-testid="ideas-capture-input"
-            maxLength={140}
-            onChange={(event) => onUpdateDraft({ title: event.target.value })}
-            onCompositionEnd={() => onComposingChange(false)}
-            onCompositionStart={() => onComposingChange(true)}
-            placeholder={t(v2m.ideasCapturePlaceholder)}
-            type="text"
-            value={captureDraft.title}
-          />
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-          <button
-            aria-expanded={captureDraft.expanded}
-            className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-app-surface-soft px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            data-voice-readonly=""
-            onClick={onToggleExpanded}
-            type="button"
-          >
-            {t(
-              captureDraft.expanded
-                ? v2m.ideasCaptureDetailsFold
-                : v2m.ideasCaptureDetailsToggle,
-            )}
-            <Icon
-              icon={captureDraft.expanded ? ArrowUp01Icon : ArrowDown01Icon}
-              size={12}
-            />
-          </button>
-          <Button
-            className="rounded-lg"
-            data-testid="ideas-capture-submit"
-            data-voice-risk="confirm"
-            disabled={!captureDraft.title.trim()}
-            loading={isPending}
-            size="compact"
-            tone="primary"
-            type="submit"
-          >
-            {isPending ? null : <Icon icon={PlusSignIcon} size={13} />}
-            {t(v2m.ideasCaptureSubmit)}
-          </Button>
-        </div>
-      </div>
-
-      {captureDraft.expanded ? (
-        <div className="mt-3 grid gap-2.5 border-t border-border/70 pt-3 sm:grid-cols-2">
-          <input
-            className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
-            maxLength={600}
-            onChange={(event) => onUpdateDraft({ summary: event.target.value })}
-            placeholder={t(m.captureSummaryPlaceholder)}
-            type="text"
-            value={captureDraft.summary}
-          />
-          <input
-            className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
-            maxLength={400}
-            onChange={(event) => onUpdateDraft({ whyNow: event.target.value })}
-            placeholder={t(m.captureWhyNowPlaceholder)}
-            type="text"
-            value={captureDraft.whyNow}
-          />
-          <input
-            className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
-            maxLength={320}
-            onChange={(event) =>
-              onUpdateDraft({ firstStep: event.target.value })
-            }
-            placeholder={t(m.captureFirstStepPlaceholder)}
-            type="text"
-            value={captureDraft.firstStep}
-          />
-          <input
-            className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
-            maxLength={120}
-            onChange={(event) => onUpdateDraft({ tags: event.target.value })}
-            placeholder={t(m.captureTagsPlaceholder)}
-            type="text"
-            value={captureDraft.tags}
-          />
-        </div>
-      ) : null}
-    </form>
-  );
 }
 
 function IdeaInlineEditForm({
@@ -1082,9 +992,11 @@ function IdeasEmptyState({
 }
 
 function IdeasPageContent({
+  accountScope,
   authEpoch,
   tenantId,
 }: {
+  readonly accountScope: string;
   readonly authEpoch: number;
   readonly tenantId: string;
 }) {
@@ -1110,6 +1022,7 @@ function IdeasPageContent({
     handleRunWithAnotherMe,
     handleSaveIdeaEdit,
     handleUpdateIdeaStatus,
+    hasLivePrincipal,
     ideasQuery,
     itemErrors,
     lifeAlchemyEnabled,
@@ -1130,7 +1043,7 @@ function IdeasPageContent({
     updateIdea,
     updatingIdeaIds,
     visibleIdeas,
-  } = useIdeasPageController(authEpoch, tenantId);
+  } = useIdeasPageController(accountScope, authEpoch, tenantId);
 
   return (
     <main
@@ -1164,6 +1077,7 @@ function IdeasPageContent({
             className="rounded-lg"
             data-testid="ideas-distill-btn"
             data-voice-risk="confirm"
+            disabled={!hasLivePrincipal}
             loading={distillIdeas.isPending}
             onClick={() => void handleDistill()}
             size="default"
@@ -1182,6 +1096,7 @@ function IdeasPageContent({
         </header>
 
         <IdeasCaptureBar
+          canSubmit={hasLivePrincipal}
           captureDraft={captureDraft}
           isPending={createIdea.isPending}
           onComposingChange={setComposing}

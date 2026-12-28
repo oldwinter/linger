@@ -19,6 +19,10 @@ import { translate } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
+  teamHubIdentityQueryKey,
+  teamHubSessionQueryKey,
+} from "./bootstrap-queries";
+import {
   agentRow,
   duplicateActors,
   groupByHost,
@@ -410,6 +414,14 @@ describe("Go null-safety resilience across RoomShell, Briefing, and Goals (#1155
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    queryClient.setQueryData(teamHubSessionQueryKey, {
+      account_id: runtime.seed.identity.account.id,
+      created_at: "2026-12-27T00:00:00Z",
+      expires_at: "2027-01-27T00:00:00Z",
+      id: "sess_go_null_safety_goals",
+      identity: runtime.seed.identity,
+    });
+    queryClient.setQueryData(teamHubIdentityQueryKey, runtime.seed.identity);
 
     render(
       <QueryClientProvider client={queryClient}>

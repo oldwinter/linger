@@ -43,6 +43,7 @@ import {
   editionSlotForDate,
   formatEditorialDate,
   resolveLocalEditionSlot,
+  shiftDayKey,
 } from "./moments-time";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
@@ -62,6 +63,10 @@ import {
   type PersonalMomentsEditionSlot,
 } from "./queries";
 import {
+  resolveMomentFeedbackFailureNotice,
+  resolveMomentFeedbackSuccessNotice,
+} from "./standing-rule-retry";
+import {
   CurationBar,
   MomentCardV2,
   MomentsGeneratingBanner,
@@ -80,15 +85,6 @@ import {
   safeScalarString,
   safeStringList,
 } from "./v2-lingerx/personal-pulse-v2-model";
-
-function shiftDayKey(rawDay: string, deltaDays: number): string {
-  const parts = rawDay.split("-").map(Number);
-  const year = parts[0] ?? new Date().getFullYear();
-  const month = (parts[1] ?? 1) - 1;
-  const day = parts[2] ?? 1;
-  const d = new Date(year, month, day + deltaDays);
-  return dayKey(d);
-}
 
 function editionBriefLabel(slot: PersonalMomentsEditionSlot | undefined) {
   switch (slot) {
@@ -561,30 +557,22 @@ function useMomentsPageController(authEpoch: number, tenantId: string) {
         topicSignature: scope.topicSignature,
       });
       if (isScopeStale()) return;
-      let confirmation = t(m.feedbackSavedAck);
-      let canPromoteRule = false;
-      if (res?.applied_rule_text) {
-        confirmation = t(m.feedbackSavedRule, { rule: res.applied_rule_text });
-      } else if (res?.saved_to_pocket_note) {
-        confirmation = t(v2m.momentSavedPocketToast);
-      } else if (action === "stay_silent") {
-        confirmation = t(v2m.momentMutedCooldownToast);
-        canPromoteRule = true;
-      } else if (action === "follow_up_later") {
-        confirmation = t(v2m.momentSnoozedToast);
-        canPromoteRule = true;
-      } else if (action === "tell_sooner") {
-        confirmation = t(v2m.momentTellSoonerToast);
-        canPromoteRule = true;
-      }
+      const notice = resolveMomentFeedbackSuccessNotice({
+        action,
+        appliedRuleText: res?.applied_rule_text,
+        defaultConfirmation: t(m.feedbackSavedAck),
+        mutedConfirmation: t(v2m.momentMutedCooldownToast),
+        ruleSavedConfirmation: res?.applied_rule_text
+          ? t(m.feedbackSavedRule, { rule: res.applied_rule_text })
+          : "",
+        savedPocketConfirmation: t(v2m.momentSavedPocketToast),
+        savedToPocketNote: res?.saved_to_pocket_note,
+        snoozedConfirmation: t(v2m.momentSnoozedToast),
+        tellSoonerConfirmation: t(v2m.momentTellSoonerToast),
+      });
       setFeedbackNotices((current) => {
         const next = new Map(current);
-        next.set(scopedKey, {
-          action,
-          canPromoteRule,
-          isError: false,
-          text: confirmation,
-        });
+        next.set(scopedKey, notice);
         return next;
       });
       if (options?.promoteToRule && options.rule) {
@@ -600,7 +588,16 @@ function useMomentsPageController(authEpoch: number, tenantId: string) {
       if (isScopeStale()) return;
       setFeedbackNotices((current) => {
         const next = new Map(current);
-        next.set(scopedKey, { isError: true, text: t(m.feedbackFailed) });
+        next.set(
+          scopedKey,
+          resolveMomentFeedbackFailureNotice({
+            action,
+            errorText: t(m.feedbackFailed),
+            previous: current.get(scopedKey),
+            promoteToRule: options?.promoteToRule,
+            ruleAction: options?.rule?.action,
+          }),
+        );
         return next;
       });
     } finally {
