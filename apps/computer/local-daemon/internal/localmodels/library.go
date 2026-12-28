@@ -3265,10 +3265,13 @@ func (l *Library) mergeConfiguredBackends(
 	// them would make the observer disarm their crash recovery merely
 	// because one backend read blipped. Preserved rows are CARRIED (stale):
 	// freshness metadata excludes them from promotion/stability/reset.
-	// Whenever an authoritative lastKnownProducerClaims entry exists for a
-	// failed backend (including an authoritative empty slice after a clean
-	// refresh without a model), restrict carry-forward strictly to that
-	// authoritative set instead of consulting cumulative HandlesModel state.
+	// Restrict carry-forward strictly to committed ownership:
+	//  - If an authoritative lastKnownProducerClaims entry exists for a failed
+	//    backend (including an authoritative empty slice after a clean refresh
+	//    without a model), carry ONLY IDs in that authoritative set;
+	//  - Otherwise (the backend has never had a committed read yet), carry ONLY
+	//    rows whose previous committed owner in prevView.backends explicitly
+	//    equals failed.backend — NEVER consulting cumulative HandlesModel state.
 	var preservedIDs []string
 	if merged.Available && len(failedBackends) > 0 {
 		prevView := l.currentEligibilityView()
@@ -3288,21 +3291,13 @@ func (l *Library) mergeConfiguredBackends(
 						}
 					}
 				}
-				handler, hasHandler := failed.backend.(interface{ HandlesModel(wire.LocalModel) bool })
 				for _, row := range prevView.snap.Models {
 					if hasAuthoritative {
 						if _, owned := authoritativeIDs[row.ID]; !owned {
 							continue
 						}
-					} else {
-						if !hasHandler || !handler.HandlesModel(row) {
-							continue
-						}
-						if prevView.backends != nil {
-							if prevOwner := prevView.backends[row.ID]; prevOwner != nil && prevOwner != failed.backend {
-								continue
-							}
-						}
+					} else if prevView.backends == nil || prevView.backends[row.ID] != failed.backend {
+						continue
 					}
 					recordProducer(row.ID, failed.backend)
 					checkMixedOwner(row, failed.backend)
@@ -3344,6 +3339,7 @@ func (l *Library) mergeConfiguredBackends(
 func (l *Library) applyPendingSnapshotMetaLocked(merged wire.LocalModelsSnapshot, meta *pendingSnapshotMeta, restoredStaleIDs []string) {
 	prevAmbiguous := l.ambiguousModelIDs
 	prevMixedOwner := l.mixedOwnerModelIDs
+	prevRawPeerClaims := l.rawPeerClaims
 	if l.carriedRows == nil {
 		l.carriedRows = make(map[string]bool)
 	}
@@ -3376,8 +3372,10 @@ func (l *Library) applyPendingSnapshotMetaLocked(merged wire.LocalModelsSnapshot
 	for _, id := range meta.preservedIDs {
 		preserved[id] = true
 	}
+	restoredSet := make(map[string]struct{}, len(restoredStaleIDs))
 	for _, id := range restoredStaleIDs {
 		preserved[id] = true
+		restoredSet[id] = struct{}{}
 		if prevAmbiguous != nil && prevAmbiguous[id] {
 			if meta.ambiguousIDs == nil {
 				meta.ambiguousIDs = make(map[string]bool)
@@ -3394,7 +3392,19 @@ func (l *Library) applyPendingSnapshotMetaLocked(merged wire.LocalModelsSnapshot
 	l.modelBackends = meta.producerByID
 	l.ambiguousModelIDs = meta.ambiguousIDs
 	l.mixedOwnerModelIDs = meta.mixedOwnerIDs
-	l.rawPeerClaims = cloneRawModelOwnershipClaims(meta.rawClaims)
+	nextRawClaims := cloneRawModelOwnershipClaims(meta.rawClaims)
+	if len(restoredSet) > 0 && len(prevRawPeerClaims) > 0 {
+		for _, prevClaim := range prevRawPeerClaims {
+			if _, ok := restoredSet[strings.TrimSpace(prevClaim.ModelID)]; ok {
+				copied := prevClaim
+				if len(prevClaim.FilePaths) > 0 {
+					copied.FilePaths = slices.Clone(prevClaim.FilePaths)
+				}
+				nextRawClaims = append(nextRawClaims, copied)
+			}
+		}
+	}
+	l.rawPeerClaims = nextRawClaims
 	if l.crashFailureKinds == nil {
 		l.crashFailureKinds = make(map[string]crashFailureKind)
 	}

@@ -560,6 +560,9 @@ func validatePeerClaimOverlap(
 			}
 		}
 	}
+	if claim.IndeterminateInventory {
+		return fmt.Errorf("%w: peer catalog model %q has indeterminate storage inventory", ErrInvalidSelectedDownloadFiles, otherID)
+	}
 	return nil
 }
 

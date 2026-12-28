@@ -1246,5 +1246,155 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 				t.Fatal("expected EventRetry")
 			}
 		})
+
+		// 16. R9 P2-3: Frame complete top-level JSON objects via json.RawMessage
+		// and decode fields via map[string]json.RawMessage so non-string optional
+		// fields (e.g. "message": [] or "message": {"nested":true}) never cause
+		// partial fallback scanning into nested objects like previousAttempt.
+		t.Run("r9_non_string_message_array_preserves_outer_500_ignores_previousAttempt_503", func(t *testing.T) {
+			rawMsg := `{"status":500,"message":[],"error":{"code":"metal_oom"},"previousAttempt":{"status":503}}`
+			if got := extractAllStructuredHTTPStatuses(rawMsg); len(got) != 1 || got[0] != 500 {
+				t.Fatalf("extractAllStructuredHTTPStatuses(%q) = %v, want [500]", rawMsg, got)
+			}
+			if parsed, ok := ParseStructuredAPIError(rawMsg); !ok || parsed.StatusCode == nil || *parsed.StatusCode != 500 {
+				t.Fatalf("ParseStructuredAPIError(%q) = (%+v, %v), want StatusCode=500", rawMsg, parsed, ok)
+			} else if fc, diag := ClassifyStructuredAPIError(parsed); fc == "model_service_error" || diag.Code == "metal_oom" || diag.StatusCode == nil || *diag.StatusCode != 500 {
+				t.Fatalf("ClassifyStructuredAPIError = (%q, %+v), want non-oom status=500", fc, diag)
+			}
+			if decoded, ok := decodeAPIErrorData(json.RawMessage(rawMsg)); !ok || decoded.StatusCode == nil || *decoded.StatusCode != 500 {
+				t.Fatalf("decodeAPIErrorData(%q) = (%+v, %v), want StatusCode=500", rawMsg, decoded, ok)
+			}
+
+			// Retry path via errorMessage:
+			turnR := newTestPiTurn(t)
+			raw, _ := json.Marshal(map[string]any{
+				"type":         "auto_retry_start",
+				"errorMessage": rawMsg,
+			})
+			var frame piEventFrame
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatal(err)
+			}
+			turnR.apply(frame, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turnR.events:
+				if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+					ev.Diagnostics.Code == "metal_oom" ||
+					ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 500 {
+					t.Fatalf("retry errorMessage with message:[] expected non-oom status=500, got %+v diag=%+v", ev, ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry")
+			}
+
+			// Retry path via structured event.error object:
+			turnRObj := newTestPiTurn(t)
+			rawObj, _ := json.Marshal(map[string]any{
+				"type":  "auto_retry_start",
+				"error": json.RawMessage(rawMsg),
+			})
+			var frameObj piEventFrame
+			if err := json.Unmarshal(rawObj, &frameObj); err != nil {
+				t.Fatal(err)
+			}
+			turnRObj.apply(frameObj, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turnRObj.events:
+				if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+					ev.Diagnostics.Code == "metal_oom" ||
+					ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 500 {
+					t.Fatalf("retry event.error with message:[] expected non-oom status=500, got %+v diag=%+v", ev, ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry")
+			}
+
+			// message_end path:
+			turnEnd := newTestPiTurn(t)
+			turnEnd.applyMessageEnd(parseMsg(map[string]any{
+				"role":         "assistant",
+				"model":        "omlx/qwen3-8b:4bit",
+				"stopReason":   "error",
+				"errorMessage": rawMsg,
+			}), time.Unix(1_700_000_000, 0))
+			if turnEnd.diagnostics.Code == "metal_oom" ||
+				turnEnd.diagnostics.StatusCode == nil || *turnEnd.diagnostics.StatusCode != 500 {
+				t.Fatalf("message_end with message:[] expected non-oom status=500, got failureCode=%q diag=%+v",
+					turnEnd.failureCode, turnEnd.diagnostics)
+			}
+		})
+
+		t.Run("r9_non_string_message_object_preserves_current_503_ignores_previousAttempt_413", func(t *testing.T) {
+			rawMsg := `{"status":503,"message":{"nested":true},"error":{"code":"metal_oom"},"previousAttempt":{"status":413}}`
+			if structuredErrorMessageIndicatesHTTP413(rawMsg) {
+				t.Fatalf("structuredErrorMessageIndicatesHTTP413(%q) = true, want false", rawMsg)
+			}
+			if got := extractAllStructuredHTTPStatuses(rawMsg); len(got) != 1 || got[0] != 503 {
+				t.Fatalf("extractAllStructuredHTTPStatuses(%q) = %v, want [503]", rawMsg, got)
+			}
+			if parsed, ok := ParseStructuredAPIError(rawMsg); !ok || parsed.StatusCode == nil || *parsed.StatusCode != 503 {
+				t.Fatalf("ParseStructuredAPIError(%q) = (%+v, %v), want StatusCode=503", rawMsg, parsed, ok)
+			} else if fc, diag := ClassifyStructuredAPIError(parsed); fc != "model_service_error" || diag.Code != "metal_oom" || diag.StatusCode == nil || *diag.StatusCode != 503 {
+				t.Fatalf("ClassifyStructuredAPIError = (%q, %+v), want model_service_error metal_oom 503", fc, diag)
+			}
+
+			// Retry path via errorMessage:
+			turnR := newTestPiTurn(t)
+			raw, _ := json.Marshal(map[string]any{
+				"type":         "auto_retry_start",
+				"errorMessage": rawMsg,
+			})
+			var frame piEventFrame
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatal(err)
+			}
+			turnR.apply(frame, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turnR.events:
+				if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+					ev.Diagnostics.Code != "metal_oom" ||
+					ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 503 {
+					t.Fatalf("retry errorMessage with message:{} expected 503 metal_oom, got %+v diag=%+v", ev, ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry")
+			}
+
+			// Retry path via structured event.error object:
+			turnRObj := newTestPiTurn(t)
+			rawObj, _ := json.Marshal(map[string]any{
+				"type":  "auto_retry_start",
+				"error": json.RawMessage(rawMsg),
+			})
+			var frameObj piEventFrame
+			if err := json.Unmarshal(rawObj, &frameObj); err != nil {
+				t.Fatal(err)
+			}
+			turnRObj.apply(frameObj, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turnRObj.events:
+				if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+					ev.Diagnostics.Code != "metal_oom" ||
+					ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 503 {
+					t.Fatalf("retry event.error with message:{} expected 503 metal_oom, got %+v diag=%+v", ev, ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry")
+			}
+
+			// message_end path:
+			turnEnd := newTestPiTurn(t)
+			turnEnd.applyMessageEnd(parseMsg(map[string]any{
+				"role":         "assistant",
+				"model":        "omlx/qwen3-8b:4bit",
+				"stopReason":   "error",
+				"errorMessage": rawMsg,
+			}), time.Unix(1_700_000_000, 0))
+			if turnEnd.failureCode != "model_service_error" || turnEnd.diagnostics.Code != "metal_oom" ||
+				turnEnd.diagnostics.StatusCode == nil || *turnEnd.diagnostics.StatusCode != 503 {
+				t.Fatalf("message_end with message:{} expected 503 metal_oom, got failureCode=%q diag=%+v",
+					turnEnd.failureCode, turnEnd.diagnostics)
+			}
+		})
 	})
 }

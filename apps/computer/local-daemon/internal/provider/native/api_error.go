@@ -127,21 +127,75 @@ func resolveContradictoryOr413HTTPStatus(statuses []int) (*int, bool) {
 	return nil, false
 }
 
-func extractAllAPIErrorDataStatuses(raw json.RawMessage) []int {
+func decodeJSONStringField(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(trimmed, &text) != nil {
+		return ""
+	}
+	return text
+}
+
+func apiErrorPayloadFromFields(fields map[string]json.RawMessage) apiErrorPayload {
+	return apiErrorPayload{
+		Code:                 fields["code"],
+		ErrorCode:            fields["errorCode"],
+		ErrorCodeSnake:       fields["error_code"],
+		Reason:               decodeJSONStringField(fields["reason"]),
+		Type:                 decodeJSONStringField(fields["type"]),
+		Status:               fields["status"],
+		StatusCode:           fields["statusCode"],
+		StatusCodeSnake:      fields["status_code"],
+		HTTPStatusShort:      fields["httpStatus"],
+		HTTPStatusShortSnake: fields["http_status"],
+		HTTPStatusCode:       fields["httpStatusCode"],
+		HTTPStatus:           fields["http_status_code"],
+		Message:              decodeJSONStringField(fields["message"]),
+	}
+}
+
+// parseAPIErrorPayload decodes a JSON object into apiErrorPayload via
+// map[string]json.RawMessage so non-string optional text fields (such as
+// "message": [] or "message": {...}) never fail decoding or drop HTTP status
+// and error-code fields.
+func parseAPIErrorPayload(raw json.RawMessage) (apiErrorPayload, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil
+		return apiErrorPayload{}, false
 	}
-	var body apiErrorEnvelope
-	if json.Unmarshal(trimmed, &body) != nil {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &fields) != nil {
+		return apiErrorPayload{}, false
+	}
+	return apiErrorPayloadFromFields(fields), true
+}
+
+func parseAPIErrorEnvelope(raw json.RawMessage) (apiErrorEnvelope, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return apiErrorEnvelope{}, false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &fields) != nil {
+		return apiErrorEnvelope{}, false
+	}
+	return apiErrorEnvelope{
+		apiErrorPayload: apiErrorPayloadFromFields(fields),
+		Error:           fields["error"],
+	}, true
+}
+
+func extractAllAPIErrorDataStatuses(raw json.RawMessage) []int {
+	body, ok := parseAPIErrorEnvelope(raw)
+	if !ok {
 		return nil
 	}
 	statuses := apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)
-	if nestedRaw := bytes.TrimSpace(body.Error); len(nestedRaw) > 0 && nestedRaw[0] == '{' {
-		var nestedPayload apiErrorPayload
-		if json.Unmarshal(nestedRaw, &nestedPayload) == nil {
-			statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
-		}
+	if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
+		statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
 	}
 	return statuses
 }
@@ -157,11 +211,8 @@ func extractAllStructuredHTTPStatuses(text string) []int {
 	}
 	scanAPIErrorEnvelopes(rest, func(body apiErrorEnvelope) bool {
 		statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)...)
-		if nestedRaw := bytes.TrimSpace(body.Error); len(nestedRaw) > 0 && nestedRaw[0] == '{' {
-			var nestedPayload apiErrorPayload
-			if json.Unmarshal(nestedRaw, &nestedPayload) == nil {
-				statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
-			}
+		if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
+			statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
 		}
 		return false
 	})
@@ -218,15 +269,19 @@ func scanAPIErrorEnvelopes(text string, visit func(apiErrorEnvelope) bool) {
 			break
 		}
 		rest = rest[idx:]
-		var body apiErrorEnvelope
+		var rawObj json.RawMessage
 		dec := json.NewDecoder(strings.NewReader(rest))
-		if dec.Decode(&body) == nil {
-			if visit(body) {
-				return
+		if dec.Decode(&rawObj) == nil {
+			if body, ok := parseAPIErrorEnvelope(rawObj); ok {
+				if visit(body) {
+					return
+				}
 			}
-			// Consume the entire decoded top-level JSON object as one unit so
-			// arbitrary nested metadata objects (such as previousAttempt,
-			// history, or details) are never re-scanned as standalone envelopes.
+			// Unconditionally consume the entire syntactically valid top-level
+			// JSON object as one unit so arbitrary nested metadata objects
+			// (such as previousAttempt, history, or details) are never
+			// re-scanned as standalone envelopes even when optional fields like
+			// message have non-string JSON types.
 			if advance := int(dec.InputOffset()); advance > 0 && advance <= len(rest) {
 				rest = rest[advance:]
 				continue
@@ -250,12 +305,9 @@ func structuredErrorMessageIndicatesHTTP413(text string) bool {
 			found = true
 			return true
 		}
-		if nestedRaw := bytes.TrimSpace(body.Error); len(nestedRaw) > 0 && nestedRaw[0] == '{' {
-			var nestedPayload apiErrorPayload
-			if json.Unmarshal(nestedRaw, &nestedPayload) == nil && apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
-				found = true
-				return true
-			}
+		if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok && apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
+			found = true
+			return true
 		}
 		return false
 	})
@@ -277,11 +329,8 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 			allStatuses = append(allStatuses, *statusCode)
 		}
 		allStatuses = append(allStatuses, apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)...)
-		if nestedRaw := bytes.TrimSpace(body.Error); len(nestedRaw) > 0 && nestedRaw[0] == '{' {
-			var nestedPayload apiErrorPayload
-			if json.Unmarshal(nestedRaw, &nestedPayload) == nil {
-				allStatuses = append(allStatuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
-			}
+		if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
+			allStatuses = append(allStatuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
 		}
 		unifiedStatus, unifiedDecided := resolveContradictoryOr413HTTPStatus(allStatuses)
 
@@ -346,12 +395,8 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 }
 
 func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return StructuredAPIError{}, false
-	}
-	var body apiErrorEnvelope
-	if json.Unmarshal(trimmed, &body) != nil {
+	body, ok := parseAPIErrorEnvelope(raw)
+	if !ok {
 		return StructuredAPIError{}, false
 	}
 	top, _ := structuredAPIErrorFromPayload(body.apiErrorPayload)
@@ -363,16 +408,13 @@ func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
 
 	allStatuses := apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)
 	var out StructuredAPIError
-	if nestedRaw := bytes.TrimSpace(body.Error); len(nestedRaw) > 0 && nestedRaw[0] == '{' {
-		var nestedPayload apiErrorPayload
-		if json.Unmarshal(nestedRaw, &nestedPayload) == nil {
-			out, _ = structuredAPIErrorFromPayload(nestedPayload)
-			allStatuses = append(allStatuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
-			if apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
-				out.StatusCode = intPointer(413)
-			} else {
-				out.StatusCode = apiErrorPayloadHTTPStatus(nestedPayload)
-			}
+	if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
+		out, _ = structuredAPIErrorFromPayload(nestedPayload)
+		allStatuses = append(allStatuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
+		if apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
+			out.StatusCode = intPointer(413)
+		} else {
+			out.StatusCode = apiErrorPayloadHTTPStatus(nestedPayload)
 		}
 	} else if errCode := decodeAllowlistedMetalOOMString(body.Error); errCode != "" {
 		out.Code = errCode
@@ -398,12 +440,8 @@ func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
 }
 
 func decodeAPIErrorObject(raw json.RawMessage) (StructuredAPIError, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return StructuredAPIError{}, false
-	}
-	var payload apiErrorPayload
-	if json.Unmarshal(trimmed, &payload) != nil {
+	payload, ok := parseAPIErrorPayload(raw)
+	if !ok {
 		return StructuredAPIError{}, false
 	}
 	out, ok := structuredAPIErrorFromPayload(payload)

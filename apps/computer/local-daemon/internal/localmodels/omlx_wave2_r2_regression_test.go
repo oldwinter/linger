@@ -4799,7 +4799,7 @@ func TestOMLXWave2R8RawPeerClaimsCatchRestoredPeerSymlinkOverlap(t *testing.T) {
 		t.Fatalf("preflight setup expected target fresh and peer carried, got target=%v peer=%v",
 			xView.carried["r8-target-x:4bit"], xView.carried["r8-peer-y:4bit"])
 	}
-	beforeCalls := len(fake.calls())
+	beforeDownloadCalls := countFakeToolCallsContaining(fake.calls(), "download")
 	recPre := httptest.NewRecorder()
 	handler.ServeHTTP(recPre, httptest.NewRequest(
 		http.MethodPost,
@@ -4809,8 +4809,8 @@ func TestOMLXWave2R8RawPeerClaimsCatchRestoredPeerSymlinkOverlap(t *testing.T) {
 	if recPre.Code != http.StatusBadRequest || !strings.Contains(recPre.Body.String(), "invalid_selected_files") {
 		t.Fatalf("preflight against restored-peer symlink claim expected 400 invalid_selected_files, got %d %s", recPre.Code, recPre.Body.String())
 	}
-	if len(fake.calls()) != beforeCalls {
-		t.Fatalf("blocked preflight must not spawn any tool call, calls grew %d -> %d", beforeCalls, len(fake.calls()))
+	if afterDownloadCalls := countFakeToolCallsContaining(fake.calls(), "download"); afterDownloadCalls != beforeDownloadCalls {
+		t.Fatalf("blocked preflight must not spawn any download tool call, download calls grew %d -> %d", beforeDownloadCalls, afterDownloadCalls)
 	}
 	if got, err := os.ReadFile(filepath.Join(sharedDir, "config.json")); err != nil || string(got) != string(origConfig) {
 		t.Fatalf("shared/config.json was modified after preflight rejection: got=%q err=%v", string(got), err)
@@ -4944,7 +4944,8 @@ func TestOMLXWave2R8RawPeerClaimsPast1024CapBlocksOverlap(t *testing.T) {
 	}
 
 	// Preflight against the exact same 1025-row status.json must ALSO reject with HTTP 400 and 0 new download calls.
-	beforeCalls := len(fake.calls())
+	// Count specifically download invocations so an asynchronous post-job supervisor status Refresh never flakes the check.
+	beforeDownloadCalls := countFakeToolCallsContaining(fake.calls(), "download")
 	recPre := httptest.NewRecorder()
 	handler.ServeHTTP(recPre, httptest.NewRequest(
 		http.MethodPost,
@@ -4954,8 +4955,8 @@ func TestOMLXWave2R8RawPeerClaimsPast1024CapBlocksOverlap(t *testing.T) {
 	if recPre.Code != http.StatusBadRequest || !strings.Contains(recPre.Body.String(), "invalid_selected_files") {
 		t.Fatalf("preflight against row-#1025 peer expected 400 invalid_selected_files, got %d %s", recPre.Code, recPre.Body.String())
 	}
-	if len(fake.calls()) != beforeCalls {
-		t.Fatalf("blocked preflight must not spawn any tool call, calls grew %d -> %d", beforeCalls, len(fake.calls()))
+	if afterDownloadCalls := countFakeToolCallsContaining(fake.calls(), "download"); afterDownloadCalls != beforeDownloadCalls {
+		t.Fatalf("blocked preflight must not spawn any download tool call, download calls grew %d -> %d", beforeDownloadCalls, afterDownloadCalls)
 	}
 }
 
@@ -5061,4 +5062,399 @@ func TestOMLXWave2R8TruncatedBaseRowPast1024BlocksOMLXBackendMixedOwner(t *testi
 	if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
 		t.Fatalf("blocked download must perform 0 download tool calls, saw: %s", calls)
 	}
+}
+
+func countFakeToolCallsContaining(calls []string, token string) int {
+	n := 0
+	for _, line := range calls {
+		if strings.Contains(line, token) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestOMLXWave2R9RawStorageClaimsCapturedBeforeSanitizeStorage verifies Codex
+// R8 finding #1: when sanitizeStorage drops an idle peer's storage to nil
+// (due to a benign /./ companion file path, >256 file entries, or unparseable
+// storage payload), public model.Storage remains nil while raw peer claims
+// captured before sanitizeStorage still block selective download overlap at
+// BOTH preflight and final fenced commit, preserving existing bytes.
+func TestOMLXWave2R9RawStorageClaimsCapturedBeforeSanitizeStorage(t *testing.T) {
+	runCase := func(t *testing.T, name string, buildPeerStorage func(aliasDir string) any) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			fake := newFakeTool(t)
+			modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+			sharedDir := filepath.Join(modelsDir, "shared-r9")
+			otherDir := filepath.Join(modelsDir, "other-r9")
+			aliasDir := filepath.Join(modelsDir, "alias-r9")
+			if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(otherDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(sharedDir, aliasDir); err != nil {
+				t.Fatalf("symlink alias-r9 -> shared-r9: %v", err)
+			}
+			origConfig := []byte(`{"owner":"r9-peer-original"}`)
+			if err := os.WriteFile(filepath.Join(sharedDir, "config.json"), origConfig, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			makeValidRow := func(id, engine, dir string) map[string]any {
+				row := model(id, "idle")
+				row["engine"] = engine
+				primary := filepath.Join(dir, "config.json")
+				row["storage"] = map[string]any{
+					"dir":           dir,
+					"dedicated_dir": true,
+					"primary_path":  primary,
+					"disk_bytes":    128,
+					"files_present": true,
+					"files": []map[string]any{
+						{"path": primary, "role": "other", "size_bytes": 128, "present": true},
+					},
+				}
+				return row
+			}
+
+			writeStatus := func(malformedPeer bool) {
+				rowX := makeValidRow("r9-target-x:4bit", "omlx", sharedDir)
+				var rowY map[string]any
+				if malformedPeer {
+					rowY = model("r9-peer-y:4bit", "idle")
+					rowY["engine"] = "llama.cpp"
+					rowY["storage"] = buildPeerStorage(aliasDir)
+				} else {
+					rowY = makeValidRow("r9-peer-y:4bit", "llama.cpp", otherDir)
+				}
+				st := status(rowX, rowY)
+				st["host"].(map[string]any)["models_dir"] = modelsDir
+				fake.write("status.json", st)
+			}
+
+			// Start with isolated peer Y so we can verify mid-copy fenced commit rejection first.
+			writeStatus(false)
+			lib := New(Options{
+				Tool:              &fake.tool,
+				Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+				StateDirectory:    t.TempDir(),
+				JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+				ProgressInterval:  20 * time.Millisecond,
+				IdleSweepInterval: time.Hour,
+			})
+			t.Cleanup(lib.Close)
+			lib.Refresh(context.Background())
+
+			fake.script("download", fakeScript{
+				AvailableFiles: []string{"config.json"},
+				Lines: []fakeLine{
+					{Line: progressLine("r9-target-x:4bit", "download", 1, 1)},
+					{Line: resultLine("r9-target-x:4bit")},
+				},
+			})
+			var hookFired atomic.Bool
+			lib.mu.Lock()
+			lib.testBeforeSelectiveCommitRename = func() {
+				hookFired.Store(true)
+				writeStatus(true)
+				lib.Refresh(context.Background())
+			}
+			lib.mu.Unlock()
+
+			handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+				Library:      lib,
+				HostPlatform: "darwin",
+				HostArch:     "arm64",
+			})
+			recStart := httptest.NewRecorder()
+			handler.ServeHTTP(recStart, httptest.NewRequest(
+				http.MethodPost,
+				"/v1/local-models/omlx/download",
+				strings.NewReader(`{"model_id":"r9-target-x:4bit","selected_files":["config.json"]}`),
+			))
+			if recStart.Code != http.StatusOK {
+				t.Fatalf("mid-copy setup download expected 200 OK, got %d %s", recStart.Code, recStart.Body.String())
+			}
+			waitFor(t, "mid-copy sanitized-peer overlap rejected", func() bool {
+				return hookFired.Load() && lib.ActiveJobCount() == 0
+			})
+			lib.mu.Lock()
+			lib.testBeforeSelectiveCommitRename = nil
+			commitErr := lib.selectiveCommitErrors["r9-target-x:4bit"]
+			lib.mu.Unlock()
+			if commitErr == nil || commitErr.Code != "DOWNLOAD_FAILED" {
+				t.Fatalf("expected DOWNLOAD_FAILED on mid-copy sanitized-peer overlap, got %+v", commitErr)
+			}
+			// Public row MUST still have nil storage (sanitizeStorage behavior preserved!).
+			if peerRow := lib.catalogRowForModel("r9-peer-y:4bit"); peerRow == nil || peerRow.Storage != nil {
+				t.Fatalf("expected sanitizeStorage to keep public peer storage nil, got %+v", peerRow)
+			}
+			if got, err := os.ReadFile(filepath.Join(sharedDir, "config.json")); err != nil || string(got) != string(origConfig) {
+				t.Fatalf("shared-r9/config.json was modified on mid-copy commit: got=%q err=%v", string(got), err)
+			}
+
+			// Preflight against the exact same status.json must ALSO fail closed with HTTP 400 and 0 new download calls.
+			beforeDownloadCalls := countFakeToolCallsContaining(fake.calls(), "download")
+			recPre := httptest.NewRecorder()
+			handler.ServeHTTP(recPre, httptest.NewRequest(
+				http.MethodPost,
+				"/v1/local-models/omlx/download",
+				strings.NewReader(`{"model_id":"r9-target-x:4bit","selected_files":["config.json"]}`),
+			))
+			if recPre.Code != http.StatusBadRequest || !strings.Contains(recPre.Body.String(), "invalid_selected_files") {
+				t.Fatalf("preflight against sanitized-peer storage expected 400 invalid_selected_files, got %d %s", recPre.Code, recPre.Body.String())
+			}
+			if afterDownloadCalls := countFakeToolCallsContaining(fake.calls(), "download"); afterDownloadCalls != beforeDownloadCalls {
+				t.Fatalf("blocked preflight must not spawn any download tool call, download calls grew %d -> %d", beforeDownloadCalls, afterDownloadCalls)
+			}
+			if got, err := os.ReadFile(filepath.Join(sharedDir, "config.json")); err != nil || string(got) != string(origConfig) {
+				t.Fatalf("shared-r9/config.json was modified after preflight rejection: got=%q err=%v", string(got), err)
+			}
+		})
+	}
+
+	runCase(t, "companion_file_with_dot_segment", func(aliasDir string) any {
+		primary := filepath.Join(aliasDir, "config.json")
+		return map[string]any{
+			"dir":           aliasDir,
+			"dedicated_dir": true,
+			"primary_path":  primary,
+			"disk_bytes":    256,
+			"files_present": true,
+			"files": []map[string]any{
+				{"path": primary, "role": "other", "size_bytes": 128, "present": true},
+				{"path": aliasDir + "/./extra.bin", "role": "other", "size_bytes": 128, "present": true},
+			},
+		}
+	})
+
+	runCase(t, "overflow_257_file_entries", func(aliasDir string) any {
+		primary := filepath.Join(aliasDir, "config.json")
+		files := make([]map[string]any, 0, 257)
+		files = append(files, map[string]any{
+			"path": primary, "role": "other", "size_bytes": 128, "present": true,
+		})
+		for i := 1; i < 257; i++ {
+			files = append(files, map[string]any{
+				"path":       filepath.Join(aliasDir, fmt.Sprintf("shard-%04d.safetensors", i)),
+				"role":       "weights",
+				"size_bytes": 64,
+				"present":    true,
+			})
+		}
+		return map[string]any{
+			"dir":           aliasDir,
+			"dedicated_dir": true,
+			"primary_path":  primary,
+			"disk_bytes":    257 * 64,
+			"files_present": true,
+			"files":         files,
+		}
+	})
+
+	runCase(t, "unparseable_indeterminate_storage_fails_closed", func(_ string) any {
+		return "corrupt-non-object-storage"
+	})
+}
+
+// TestOMLXWave2R9CanceledBackendReadNeverPoisonsCarryForwardViaHandlesModel
+// verifies Codex R8 finding #2: when Producer B has never committed a
+// snapshot yet, a canceled refresh where B returns X (populating cumulative
+// B.servedModels so B.HandlesModel(X) == true) MUST NOT cause a later refresh
+// where base removes X, A serves X, and B fails to falsely attribute X to B.
+func TestOMLXWave2R9CanceledBackendReadNeverPoisonsCarryForwardViaHandlesModel(t *testing.T) {
+	var (
+		aHasModel atomic.Bool
+		bOnline   atomic.Bool
+		blockA    atomic.Bool
+	)
+	aEntered := make(chan struct{}, 4)
+	bAnswered := make(chan struct{}, 4)
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			if blockA.Load() {
+				select {
+				case aEntered <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				return
+			}
+			if aHasModel.Load() {
+				_, _ = w.Write([]byte(`{"models":[{"id":"r9-cancel-x:4bit","loaded":false,"context_length":32768}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"models":[]}`))
+			}
+		case "/admin/api/hf/recommendations":
+			_, _ = w.Write([]byte(`{
+				"chip": "Apple M4 Max",
+				"memory_gb": 64,
+				"recommendations": [
+					{"id": "r9-cancel-x:4bit", "name": "R9 Cancel X", "quantization": "4bit"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srvA.Close)
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !bOnline.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"r9-cancel-x:4bit","loaded":false,"context_length":32768}]}`))
+			select {
+			case bAnswered <- struct{}{}:
+			default:
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srvB.Close)
+
+	bA, err := NewOMLXBackend(OMLXConfig{BaseURL: srvA.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bB, err := NewOMLXBackend(OMLXConfig{BaseURL: srvB.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeTool(t)
+	baseX := model("r9-cancel-x:4bit", "idle")
+	baseX["engine"] = "omlx"
+	baseOther := model("r9-other-base:4bit", "absent")
+	baseOther["engine"] = "llama.cpp"
+	fake.write("status.json", status(baseX, baseOther))
+
+	// Put B BEFORE A in Backends so during the canceled refresh B succeeds
+	// first (populating B.servedModels[r9-cancel-x:4bit]) and then A blocks
+	// until cancelCtx is canceled before library commits!
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{bB, bA},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+
+	// Step 1: Refresh 1 with base-only oMLX X, B offline (never committed), A empty.
+	lib.Refresh(context.Background())
+	if view1 := lib.currentEligibilityView(); view1.backends["r9-cancel-x:4bit"] != nil {
+		t.Fatalf("step 1: expected base-owned row (backends[X]==nil), got %v", view1.backends["r9-cancel-x:4bit"])
+	}
+
+	// Step 2: Canceled refresh where B comes online and answers X (populating
+	// cumulative B.servedModels), then A blocks until we cancel the refresh.
+	bOnline.Store(true)
+	blockA.Store(true)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	doneCancel := make(chan struct{})
+	go func() {
+		defer close(doneCancel)
+		lib.Refresh(cancelCtx)
+	}()
+	select {
+	case <-bAnswered:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for B to answer during canceled refresh")
+	}
+	select {
+	case <-aEntered:
+	case <-time.After(5 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for A to block during canceled refresh")
+	}
+	cancel()
+	select {
+	case <-doneCancel:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled Refresh to return")
+	}
+	blockA.Store(false)
+
+	// Prove cumulative B.HandlesModel(X) IS now true even though B never committed!
+	if !bB.HandlesModel(wire.LocalModel{ID: "r9-cancel-x:4bit"}) {
+		t.Fatal("expected cumulative bB.HandlesModel to report true after canceled read")
+	}
+
+	// Step 3: Base removes X, A serves X, and B fails again.
+	// Carry-forward MUST NOT consult cumulative B.HandlesModel!
+	fake.write("status.json", status(baseOther))
+	aHasModel.Store(true)
+	bOnline.Store(false)
+	lib.Refresh(context.Background())
+
+	if lib.IsAmbiguousModelID("r9-cancel-x:4bit") || lib.IsMixedOwnerModelID("r9-cancel-x:4bit") {
+		t.Fatalf("step 3: canceled B read must NOT poison A's model with ambiguity, got amb=%v mixed=%v",
+			lib.IsAmbiguousModelID("r9-cancel-x:4bit"), lib.IsMixedOwnerModelID("r9-cancel-x:4bit"))
+	}
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:           lib,
+		StandaloneBackend: bA,
+		HostPlatform:      "darwin",
+		HostArch:          "arm64",
+	})
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/hf-recommendations", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("step 3: hf-recommendations status=%d body=%s", recGet.Code, recGet.Body.String())
+	}
+	var recEnv struct {
+		OK   bool                        `json:"ok"`
+		Data OMLXHFRecommendationsResult `json:"data"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &recEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(recEnv.Data.Recommendations) != 1 || recEnv.Data.Recommendations[0].CatalogModelID != "r9-cancel-x:4bit" {
+		t.Fatalf("step 3: expected catalog_model_id=r9-cancel-x:4bit cleanly eligible, got %+v", recEnv.Data.Recommendations)
+	}
+
+	fake.script("download", fakeScript{
+		AvailableFiles: []string{"config.json"},
+		Lines: []fakeLine{
+			{Line: progressLine("r9-cancel-x:4bit", "download", 1, 1)},
+			{Line: resultLine("r9-cancel-x:4bit")},
+		},
+	})
+	recDL := httptest.NewRecorder()
+	handler.ServeHTTP(recDL, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"r9-cancel-x:4bit","selected_files":["config.json"]}`),
+	))
+	if recDL.Code != http.StatusOK {
+		t.Fatalf("step 3: expected download 200 OK for A's uniquely owned model, got %d %s", recDL.Code, recDL.Body.String())
+	}
+	destDir, _, err := ResolveSelectiveDownloadModelDir(lib.ModelsDir(), "r9-cancel-x:4bit", lib.catalogRowForModel("r9-cancel-x:4bit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "step 3 download committed cleanly", func() bool {
+		_, err := os.Stat(filepath.Join(destDir, "config.json"))
+		return err == nil && lib.ActiveJobCount() == 0
+	})
 }

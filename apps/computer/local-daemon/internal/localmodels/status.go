@@ -142,19 +142,22 @@ func mapStatus(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, error) 
 	return snapshot, err
 }
 
+const maxRawClaimFilePaths = 4096
+
 // rawModelOwnershipClaim captures a valid catalog row's identity, engine,
-// source URL, and raw storage path claims BEFORE the 1,024-row display cap,
-// backend merge eviction, or job-window row restoration. Because status.json
-// and backend snapshots are bounded in size, collecting compact claims across
-// all valid rows remains strictly bounded.
+// source URL, and raw storage path claims BEFORE sanitizeStorage, the
+// 1,024-row display cap, backend merge eviction, or job-window row restoration.
+// Because status.json and backend snapshots are bounded in size, collecting
+// compact claims across all valid rows remains strictly bounded.
 type rawModelOwnershipClaim struct {
-	ModelID      string
-	Engine       string
-	SourceURL    string
-	Dir          string
-	DedicatedDir bool
-	PrimaryPath  string
-	FilePaths    []string
+	ModelID                string
+	Engine                 string
+	SourceURL              string
+	Dir                    string
+	DedicatedDir           bool
+	PrimaryPath            string
+	FilePaths              []string
+	IndeterminateInventory bool
 }
 
 func rawModelClaimFromModel(model wire.LocalModel) rawModelOwnershipClaim {
@@ -172,6 +175,142 @@ func rawModelClaimFromModel(model wire.LocalModel) rawModelOwnershipClaim {
 			for _, f := range model.Storage.Files {
 				if p := strings.TrimSpace(f.Path); p != "" {
 					claim.FilePaths = append(claim.FilePaths, p)
+				}
+			}
+		}
+	}
+	return claim
+}
+
+func rawPathHasParentSegment(raw string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(raw), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeRawStorageClaimPath(rawVal json.RawMessage) (cleaned string, present bool, malformed bool) {
+	val := bytes.TrimSpace(rawVal)
+	if len(val) == 0 || bytes.Equal(val, []byte("null")) {
+		return "", false, false
+	}
+	var text string
+	if json.Unmarshal(val, &text) != nil {
+		return "", true, true
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", true, false
+	}
+	if rawPathHasParentSegment(text) {
+		return filepath.Clean(text), true, true
+	}
+	return filepath.Clean(text), true, false
+}
+
+// rawModelClaimFromModelAndRawStorage extracts compact ownership and storage
+// path claims directly from the raw status.json storage payload BEFORE
+// sanitizeStorage drops malformed/overflowed inventories for the public wire
+// contract. Public model.Storage remains strictly governed by sanitizeStorage.
+func rawModelClaimFromModelAndRawStorage(model wire.LocalModel, rawStorage json.RawMessage) rawModelOwnershipClaim {
+	claim := rawModelClaimFromModel(model)
+	if model.State == "absent" {
+		return claim
+	}
+	trimmed := bytes.TrimSpace(rawStorage)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return claim
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &fields) != nil {
+		claim.IndeterminateInventory = true
+		return claim
+	}
+	if rawDir, ok := fields["dir"]; ok {
+		dir, _, bad := decodeRawStorageClaimPath(rawDir)
+		if bad || (dir != "" && !filepath.IsAbs(dir)) {
+			claim.IndeterminateInventory = true
+		}
+		if dir != "" && claim.Dir == "" {
+			claim.Dir = dir
+		}
+	}
+	if rawDedicated, ok := fields["dedicated_dir"]; ok {
+		val := bytes.TrimSpace(rawDedicated)
+		if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
+			var dedicated bool
+			if json.Unmarshal(val, &dedicated) == nil {
+				claim.DedicatedDir = claim.DedicatedDir || dedicated
+			} else {
+				claim.IndeterminateInventory = true
+			}
+		}
+	}
+	if rawPrimary, ok := fields["primary_path"]; ok {
+		primary, _, bad := decodeRawStorageClaimPath(rawPrimary)
+		if bad || (primary != "" && !filepath.IsAbs(primary)) {
+			claim.IndeterminateInventory = true
+		}
+		if primary != "" && claim.PrimaryPath == "" {
+			claim.PrimaryPath = primary
+		}
+	}
+	if rawFilesVal, ok := fields["files"]; ok {
+		val := bytes.TrimSpace(rawFilesVal)
+		if len(val) > 0 && !bytes.Equal(val, []byte("null")) {
+			var rawEntries []json.RawMessage
+			if json.Unmarshal(val, &rawEntries) != nil {
+				claim.IndeterminateInventory = true
+				return claim
+			}
+			if len(rawEntries) > maxRawClaimFilePaths {
+				claim.IndeterminateInventory = true
+			}
+			limit := min(len(rawEntries), maxRawClaimFilePaths)
+			seen := make(map[string]struct{}, len(claim.FilePaths)+limit)
+			for _, p := range claim.FilePaths {
+				seen[p] = struct{}{}
+			}
+			for i := 0; i < limit; i++ {
+				var entryFields map[string]json.RawMessage
+				if json.Unmarshal(rawEntries[i], &entryFields) != nil {
+					claim.IndeterminateInventory = true
+					continue
+				}
+				presentFile := true
+				if rawPresent, hasPresent := entryFields["present"]; hasPresent {
+					pv := bytes.TrimSpace(rawPresent)
+					if len(pv) > 0 && !bytes.Equal(pv, []byte("null")) {
+						var b bool
+						if json.Unmarshal(pv, &b) == nil {
+							presentFile = b
+						} else {
+							claim.IndeterminateInventory = true
+						}
+					}
+				}
+				rawPath := entryFields["path"]
+				cleaned, _, bad := decodeRawStorageClaimPath(rawPath)
+				if bad {
+					claim.IndeterminateInventory = true
+				}
+				if cleaned == "" {
+					if presentFile {
+						claim.IndeterminateInventory = true
+					}
+					continue
+				}
+				if !filepath.IsAbs(cleaned) {
+					if presentFile {
+						claim.IndeterminateInventory = true
+					}
+					continue
+				}
+				if _, dup := seen[cleaned]; !dup {
+					seen[cleaned] = struct{}{}
+					claim.FilePaths = append(claim.FilePaths, cleaned)
 				}
 			}
 		}
@@ -329,11 +468,12 @@ func mapStatusWithPolicyAndRawClaims(encoded []byte, now time.Time, policy *kitp
 			}
 			continue
 		}
-		// Record every valid row's compact ownership and storage path claims
-		// BEFORE duplicate deduplication and BEFORE the 1,024-row display cap
-		// so downstream mixed-owner and physical path overlap checks never lose
-		// visibility of truncated or shadowed peer entries.
-		rawClaims = append(rawClaims, rawModelClaimFromModel(model))
+		// Record every valid row's compact ownership and raw storage path claims
+		// BEFORE sanitizeStorage drops malformed/overflowed inventories, BEFORE
+		// duplicate deduplication, and BEFORE the 1,024-row display cap so
+		// downstream mixed-owner and physical path overlap checks never lose
+		// visibility of truncated, sanitized-to-nil, or shadowed peer entries.
+		rawClaims = append(rawClaims, rawModelClaimFromModelAndRawStorage(model, entry.Storage))
 		if _, dup := seenModels[model.ID]; dup {
 			if duplicateIDs == nil {
 				duplicateIDs = make(map[string]bool)

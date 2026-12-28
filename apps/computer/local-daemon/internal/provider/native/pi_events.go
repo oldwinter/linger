@@ -53,18 +53,8 @@ type piAssistantUpdate struct {
 }
 
 type piWireDiagnostic struct {
-	Type  string `json:"type"`
-	Error *struct {
-		Code                 json.RawMessage `json:"code"`
-		Type                 string          `json:"type"`
-		Status               json.RawMessage `json:"status"`
-		StatusCode           json.RawMessage `json:"statusCode"`
-		StatusCodeSnake      json.RawMessage `json:"status_code"`
-		HTTPStatusShort      json.RawMessage `json:"httpStatus"`
-		HTTPStatusShortSnake json.RawMessage `json:"http_status"`
-		HTTPStatusCode       json.RawMessage `json:"httpStatusCode"`
-		HTTPStatus           json.RawMessage `json:"http_status_code"`
-	} `json:"error"`
+	Type    string                     `json:"type"`
+	Error   json.RawMessage            `json:"error"`
 	Details map[string]json.RawMessage `json:"details"`
 }
 
@@ -141,21 +131,8 @@ func collectAllDiagnosticHTTPStatuses(entries []piWireDiagnostic) []int {
 		if rawNestedErr, ok := entry.Details["error"]; ok {
 			statuses = append(statuses, extractAllAPIErrorDataStatuses(rawNestedErr)...)
 		}
-		if entry.Error != nil {
-			for _, raw := range []json.RawMessage{
-				entry.Error.Status,
-				entry.Error.StatusCode,
-				entry.Error.StatusCodeSnake,
-				entry.Error.HTTPStatusShort,
-				entry.Error.HTTPStatusShortSnake,
-				entry.Error.HTTPStatusCode,
-				entry.Error.HTTPStatus,
-				entry.Error.Code,
-			} {
-				if st, ok := integralNumber(raw); ok && isHTTPErrorStatus(st) {
-					statuses = append(statuses, int(st))
-				}
-			}
+		if errPayload, ok := parseAPIErrorPayload(entry.Error); ok {
+			statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(errPayload)...)
 		}
 	}
 	return statuses
@@ -174,26 +151,12 @@ func piStructuredErrorFromDiagnostics(entries []piWireDiagnostic) (StructuredAPI
 		}
 		var candidate StructuredAPIError
 		candidate.StatusCode = structuredHTTPErrorStatus(entry.Details)
-		if candidate.StatusCode == nil && entry.Error != nil {
-			for _, raw := range []json.RawMessage{
-				entry.Error.Status,
-				entry.Error.StatusCode,
-				entry.Error.StatusCodeSnake,
-				entry.Error.HTTPStatusShort,
-				entry.Error.HTTPStatusShortSnake,
-				entry.Error.HTTPStatusCode,
-				entry.Error.HTTPStatus,
-				entry.Error.Code,
-			} {
-				if n, ok := integralNumber(raw); ok && isHTTPErrorStatus(n) {
-					candidate.StatusCode = intPointer(int(n))
-					break
-				}
+		if errPayload, ok := parseAPIErrorPayload(entry.Error); ok {
+			if candidate.StatusCode == nil {
+				candidate.StatusCode = apiErrorPayloadHTTPStatus(errPayload)
 			}
-		}
-		if entry.Error != nil {
-			candidate.Code = structuredDiagnosticCode(entry.Error.Code)
-			candidate.Type = strings.TrimSpace(entry.Error.Type)
+			candidate.Code = structuredDiagnosticCode(errPayload.Code)
+			candidate.Type = strings.TrimSpace(errPayload.Type)
 		}
 		if candidate.Code == "" {
 			for _, key := range piDiagnosticCodeKeys {
@@ -231,10 +194,10 @@ func piDiagnosticsIndicateContextOverflow(entries []piWireDiagnostic) bool {
 		if piDiagnosticIsRecoveredFallback(entry) {
 			continue
 		}
-		if entry.Error != nil {
+		if errPayload, ok := parseAPIErrorPayload(entry.Error); ok {
 			if code, _ := ClassifyStructuredAPIError(StructuredAPIError{
-				Code: structuredDiagnosticCode(entry.Error.Code),
-				Type: strings.TrimSpace(entry.Error.Type),
+				Code: structuredDiagnosticCode(errPayload.Code),
+				Type: strings.TrimSpace(errPayload.Type),
 			}); code == "context_too_long" {
 				return true
 			}
