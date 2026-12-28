@@ -1,0 +1,475 @@
+package localtools
+
+import (
+	"encoding/base64"
+	"maps"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+)
+
+// windowsResolveLongPath is a test seam wrapping Win32 GetLongPathName so
+// Windows 8.3 short paths resolve to canonical long paths when present on disk.
+var windowsResolveLongPath = windowsResolveLongPathOS
+
+var windowsIndirectLauncherTokens = map[string]bool{
+	"cmd":               true,
+	"commandprompt":     true,
+	"powershell":        true,
+	"windowspowershell": true,
+	"pwsh":              true,
+	"explorer":          true,
+	"fileexplorer":      true,
+	"windowsexplorer":   true,
+	"wscript":           true,
+	"cscript":           true,
+	"mshta":             true,
+	"rundll32":          true,
+	"conhost":           true,
+	"wt":                true,
+	"windowsterminal":   true,
+	"start":             true,
+	"bash":              true,
+	"wsl":               true,
+}
+
+var windowsIndirectLauncher83Prefixes = []string{
+	"powers~",
+	"explor~",
+	"window~",
+	"wscrip~",
+	"cscrip~",
+	"rundll~",
+	"conhos~",
+}
+
+var windowsEmbeddedPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:[\\/]|\\\\)[^\r\n"'&|;<>]+?\.(?:appref-ms|exe|lnk|url|com|scr|pif|bat|cmd|msi)\b`)
+
+var windowsExecOrShortcutSuffixes = []string{
+	".appref-ms",
+	".exe",
+	".lnk",
+	".url",
+	".com",
+	".scr",
+	".pif",
+	".bat",
+	".cmd",
+	".msi",
+}
+
+func isWindowsIndirectLauncher(raw string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if trimmed == "" {
+		return false
+	}
+	firstTok := trimmed
+	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {
+		firstTok = fields[0]
+	}
+	if spec := resolveCanonicalWindowsAppSpec(firstTok); spec != nil {
+		switch spec.canonicalName {
+		case "Command Prompt", "PowerShell", "File Explorer", "Windows Terminal":
+			return true
+		}
+	}
+	base := strings.ToLower(permission.NormalizeWindowsAppPathBase(firstTok))
+	if base == "" {
+		base = strings.ToLower(strings.Trim(firstTok, `"'`))
+	}
+	for {
+		stripped := false
+		for _, suffix := range windowsExecOrShortcutSuffixes {
+			if strings.HasSuffix(base, suffix) {
+				base = strings.TrimRight(strings.TrimSuffix(base, suffix), ". \t")
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			break
+		}
+	}
+	clean := normalizeWindowsAppToken(base)
+	if windowsIndirectLauncherTokens[clean] {
+		return true
+	}
+	for _, pref := range windowsIndirectLauncher83Prefixes {
+		if strings.HasPrefix(base, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func anyWindowsIndirectLauncher(refs []string) bool {
+	for _, ref := range refs {
+		if isWindowsIndirectLauncher(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+func windowsDesktopCandidatesFromResolvedPath(raw string, expandCanonical bool) []*permission.Desktop {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	base := windowsPathBase(trimmed)
+	aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed)
+	if aumid == "" && strings.Contains(base, "!") {
+		aumid = base
+	}
+	unquoted := strings.Trim(trimmed, `"'`)
+	var out []*permission.Desktop
+	out = append(out, &permission.Desktop{
+		App:            firstNonEmptyCuaToken(base, unquoted),
+		ProcessName:    firstNonEmptyCuaToken(base, unquoted),
+		ExeBase:        base,
+		AUMID:          firstNonEmptyCuaToken(aumid, unquoted),
+		BundleID:       unquoted,
+		SkipPerAppGate: true,
+	})
+	if expandCanonical {
+		if spec := resolveCanonicalWindowsAppSpec(trimmed); spec != nil {
+			out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+		}
+		if base != "" && !strings.EqualFold(base, trimmed) {
+			if spec := resolveCanonicalWindowsAppSpec(base); spec != nil {
+				out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+			}
+		}
+	}
+	return out
+}
+
+func windowsExtraCandidatesFromString(raw string, expandCanonical bool) []*permission.Desktop {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if permission.IsGenericWebURI(trimmed) {
+		if exeBase := permission.ExtractGenericWebURIExeBase(trimmed); exeBase != "" {
+			return windowsDesktopCandidatesFromResolvedPath(exeBase, expandCanonical)
+		}
+		return nil
+	}
+	var out []*permission.Desktop
+	if filePath := permission.ExtractWindowsFileURIPath(trimmed); filePath != "" {
+		out = append(out, windowsDesktopCandidatesFromResolvedPath(filePath, expandCanonical)...)
+		if strings.Contains(filePath, "~") {
+			if longPath := strings.TrimSpace(windowsResolveLongPath(filePath)); longPath != "" && !strings.EqualFold(longPath, filePath) {
+				out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, expandCanonical)...)
+			}
+		}
+	}
+	if scheme := permission.ExtractWindowsCustomURIScheme(trimmed); scheme != "" {
+		out = append(out, &permission.Desktop{
+			App:            scheme,
+			ProcessName:    scheme,
+			ExeBase:        scheme,
+			SkipPerAppGate: true,
+		})
+		if expandCanonical {
+			if spec := resolveCanonicalWindowsAppSpec(trimmed); spec != nil {
+				out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+			} else if spec := resolveCanonicalWindowsAppSpec(scheme); spec != nil {
+				out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+			}
+		}
+	}
+	unquoted := strings.Trim(trimmed, `"'`)
+	if strings.Contains(unquoted, "~") {
+		if longPath := strings.TrimSpace(windowsResolveLongPath(unquoted)); longPath != "" && !strings.EqualFold(longPath, unquoted) {
+			out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, expandCanonical)...)
+		}
+	}
+	if strings.ContainsAny(unquoted, " \t") && isWindowsIndirectLauncher(unquoted) {
+		out = append(out, extractWindowsCommandArgCandidates(unquoted, true, 0)...)
+	}
+	return out
+}
+
+func extractStringSliceFieldValues(raw any) []string {
+	switch typed := raw.(type) {
+	case string:
+		if strings.TrimSpace(typed) != "" {
+			return []string{typed}
+		}
+	case []string:
+		return typed
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, entry := range typed {
+			if s, ok := entry.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func isPowerShellEncodedCommandFlag(tok string) bool {
+	const encodedCommandName = "encodedcommand"
+	low := strings.ToLower(strings.TrimSpace(tok))
+	if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
+		return false
+	}
+	flag := low[1:]
+	if flag == "e" || flag == "ec" {
+		return true
+	}
+	return len(flag) >= 2 && len(flag) <= len(encodedCommandName) && encodedCommandName[:len(flag)] == flag
+}
+
+func decodePowerShellEncodedCommand(raw string) string {
+	cleaned := strings.TrimSpace(strings.Trim(raw, `"'`))
+	if cleaned == "" || len(cleaned) > 24*1024 {
+		return ""
+	}
+	var decoded []byte
+	var err error
+	if decoded, err = base64.StdEncoding.DecodeString(cleaned); err != nil {
+		if decoded, err = base64.RawStdEncoding.DecodeString(cleaned); err != nil {
+			return ""
+		}
+	}
+	if len(decoded) == 0 || len(decoded) > 16*1024 {
+		return ""
+	}
+	if len(decoded)%2 == 0 {
+		zeroHigh := 0
+		units := make([]uint16, len(decoded)/2)
+		for i := range units {
+			lo := decoded[i*2]
+			hi := decoded[i*2+1]
+			if hi == 0 && lo != 0 {
+				zeroHigh++
+			}
+			units[i] = uint16(lo) | uint16(hi)<<8
+		}
+		if zeroHigh >= len(units)/2 {
+			return strings.TrimSpace(string(utf16.Decode(units)))
+		}
+	}
+	if utf8.Valid(decoded) {
+		return strings.TrimSpace(string(decoded))
+	}
+	return ""
+}
+
+func tokenizeWindowsShellString(input string) []string {
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	inQuote := byte(0)
+	for i := 0; i < len(input); i++ {
+		ch := input[i]
+		if inQuote != 0 {
+			if ch == inQuote {
+				// Treat doubled quotes inside a quoted literal as an escaped quote.
+				if i+1 < len(input) && input[i+1] == inQuote {
+					cur.WriteByte(ch)
+					i++
+					continue
+				}
+				flush()
+				inQuote = 0
+				continue
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			flush()
+			inQuote = ch
+		case ' ', '\t', '\r', '\n', '&', '|', ';', '(', ')', ',', '<', '>':
+			flush()
+		case '=':
+			// Keep query strings inside URIs intact while splitting CLI flags
+			// like -FilePath=C:\...\1Password.exe.
+			if strings.Contains(cur.String(), "://") {
+				cur.WriteByte(ch)
+			} else {
+				flush()
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	return tokens
+}
+
+func stripWindowsShellEscapes(tok string) string {
+	if !strings.ContainsAny(tok, "^`") {
+		return tok
+	}
+	return strings.NewReplacer("^", "", "`", "").Replace(tok)
+}
+
+func isWindowsShellFlagToken(tok string) bool {
+	trimmed := strings.TrimSpace(tok)
+	if trimmed == "" {
+		return true
+	}
+	if trimmed == "--" || trimmed == "-" || trimmed == "/" {
+		return true
+	}
+	if (trimmed[0] == '-' || trimmed[0] == '/') && !strings.ContainsAny(trimmed, `\.:~`) && len(trimmed) <= 24 {
+		return true
+	}
+	return false
+}
+
+func looksLikeWindowsExecutableOrShortcutRef(tok string) bool {
+	low := strings.ToLower(strings.Trim(strings.TrimSpace(tok), `"'`))
+	if low == "" {
+		return false
+	}
+	if permission.ExtractWindowsShellAppsFolderAUMID(low) != "" ||
+		permission.ExtractWindowsFileURIPath(low) != "" ||
+		permission.ExtractWindowsCustomURIScheme(low) != "" {
+		return true
+	}
+	if strings.Contains(low, "~") {
+		return true
+	}
+	base := strings.ToLower(permission.NormalizeWindowsAppPathBase(low))
+	for _, suffix := range windowsExecOrShortcutSuffixes {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) []*permission.Desktop {
+	if depth > 2 {
+		return nil
+	}
+	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if trimmed == "" {
+		return nil
+	}
+	if aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed); aumid != "" {
+		out := []*permission.Desktop{{AUMID: aumid, SkipPerAppGate: true}}
+		if spec := resolveCanonicalWindowsAppSpec(aumid); spec != nil {
+			out = append(out, windowsCanonicalSpecDesktopCandidates(spec)...)
+		}
+		return out
+	}
+	if permission.IsGenericWebURI(trimmed) {
+		if exeBase := permission.ExtractGenericWebURIExeBase(trimmed); exeBase != "" {
+			return windowsDesktopCandidatesFromResolvedPath(exeBase, true)
+		}
+		return nil
+	}
+	var out []*permission.Desktop
+	if filePath := permission.ExtractWindowsFileURIPath(trimmed); filePath != "" {
+		out = append(out, windowsDesktopCandidatesFromString(filePath, true)...)
+	}
+	if scheme := permission.ExtractWindowsCustomURIScheme(trimmed); scheme != "" {
+		out = append(out, windowsExtraCandidatesFromString(trimmed, true)...)
+	}
+	if isIndirect || looksLikeWindowsExecutableOrShortcutRef(trimmed) {
+		out = append(out, windowsDesktopCandidatesFromResolvedPath(trimmed, true)...)
+		if strings.Contains(trimmed, "~") {
+			if longPath := strings.TrimSpace(windowsResolveLongPath(trimmed)); longPath != "" && !strings.EqualFold(longPath, trimmed) {
+				out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, true)...)
+			}
+		}
+	}
+	// Extract any unquoted Windows executable/shortcut paths containing spaces
+	// (e.g. `Start-Process C:\Program Files\1Password\1Password.exe`).
+	for _, match := range windowsEmbeddedPathPattern.FindAllString(raw, -1) {
+		out = append(out, windowsDesktopCandidatesFromResolvedPath(match, true)...)
+		if strings.Contains(match, "~") {
+			if longPath := strings.TrimSpace(windowsResolveLongPath(match)); longPath != "" && !strings.EqualFold(longPath, match) {
+				out = append(out, windowsDesktopCandidatesFromResolvedPath(longPath, true)...)
+			}
+		}
+	}
+
+	tokens := tokenizeWindowsShellString(raw)
+	for i := 0; i < len(tokens); i++ {
+		tok := strings.TrimSpace(tokens[i])
+		if tok == "" {
+			continue
+		}
+		if isPowerShellEncodedCommandFlag(tok) && i+1 < len(tokens) {
+			if decoded := decodePowerShellEncodedCommand(tokens[i+1]); decoded != "" {
+				out = append(out, extractWindowsCommandArgCandidates(decoded, true, depth+1)...)
+			}
+			i++
+			continue
+		}
+		if isWindowsShellFlagToken(tok) || permission.IsGenericWebURI(tok) {
+			if exeBase := permission.ExtractGenericWebURIExeBase(tok); exeBase != "" {
+				out = append(out, windowsDesktopCandidatesFromResolvedPath(exeBase, true)...)
+			}
+			continue
+		}
+		unescaped := stripWindowsShellEscapes(tok)
+		for _, variant := range []string{tok, unescaped} {
+			if variant == "" {
+				continue
+			}
+			if variant == unescaped && unescaped == tok && tok != "" {
+				if isIndirect || looksLikeWindowsExecutableOrShortcutRef(variant) {
+					out = append(out, windowsDesktopCandidatesFromResolvedPath(variant, true)...)
+					out = append(out, windowsExtraCandidatesFromString(variant, true)...)
+				}
+				break
+			}
+			if isIndirect || looksLikeWindowsExecutableOrShortcutRef(variant) {
+				out = append(out, windowsDesktopCandidatesFromResolvedPath(variant, true)...)
+				out = append(out, windowsExtraCandidatesFromString(variant, true)...)
+			}
+		}
+	}
+	return out
+}
+
+func windowsDesktopCandidatesFromLaunchPayload(step map[string]any, launchRefs []string) []*permission.Desktop {
+	if step == nil {
+		return nil
+	}
+	isIndirect := anyWindowsIndirectLauncher(launchRefs)
+	var items []string
+	for _, k := range slices.Sorted(maps.Keys(step)) {
+		v := step[k]
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "urls", "url", "additional_arguments", "arguments", "args", "command", "cmd":
+			items = append(items, extractStringSliceFieldValues(v)...)
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	var out []*permission.Desktop
+	for i := 0; i < len(items); i++ {
+		item := items[i]
+		if isPowerShellEncodedCommandFlag(item) && i+1 < len(items) {
+			if decoded := decodePowerShellEncodedCommand(items[i+1]); decoded != "" {
+				out = append(out, extractWindowsCommandArgCandidates(decoded, true, 0)...)
+			}
+			i++
+			continue
+		}
+		out = append(out, extractWindowsCommandArgCandidates(item, isIndirect, 0)...)
+	}
+	return out
+}

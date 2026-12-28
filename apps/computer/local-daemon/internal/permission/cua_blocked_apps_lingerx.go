@@ -200,19 +200,7 @@ func hasSubstantiveTokenChar(s string) bool {
 }
 
 func stripAppSuffix(lower string) string {
-	s := trimWin32TrailingDotsAndSpace(strings.ToLower(trimCuaWrappingQuotesAndSpace(lower)))
-	for {
-		switch {
-		case strings.HasSuffix(s, ".exe"):
-			s = trimWin32TrailingDotsAndSpace(strings.TrimSuffix(s, ".exe"))
-		case strings.HasSuffix(s, ".app"):
-			s = trimWin32TrailingDotsAndSpace(strings.TrimSuffix(s, ".app"))
-		case strings.HasSuffix(s, ".desktop"):
-			s = trimWin32TrailingDotsAndSpace(strings.TrimSuffix(s, ".desktop"))
-		default:
-			return strings.TrimSpace(s)
-		}
-	}
+	return stripAppSuffixNormalized(lower)
 }
 
 func normalizeCuaBlockedPattern(matchKind, rawPattern string) (string, error) {
@@ -799,14 +787,8 @@ func cuaEntryMatchesIdentity(entry CuaBlockedAppEntry, id CuaAppIdentity) bool {
 			id.HostedExeBase,
 			id.AppName,
 		} {
-			cTrim := strings.ToLower(strings.TrimSpace(trimWin32TrailingDotsAndSpace(trimCuaWrappingQuotesAndSpace(cand))))
-			if cTrim != "" && (cTrim == patNorm || stripAppSuffix(cTrim) == patStem) {
+			if matchesWindowsProcessNameCandidate(patNorm, patStem, cand) {
 				return true
-			}
-			if base := strings.ToLower(NormalizeWindowsAppPathBase(cand)); base != "" && base != cTrim {
-				if base == patNorm || stripAppSuffix(base) == patStem {
-					return true
-				}
 			}
 		}
 		if strings.TrimSpace(id.WMClass) != "" {
