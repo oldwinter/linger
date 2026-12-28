@@ -310,7 +310,72 @@ describe("windows-uia-helper", () => {
     }
     expect(direct).toContain("[REDACTED]");
 
-    // Streamed StderrTailBuffer splits: mid-header, mid-scheme, mid-token, and tail-truncation boundary.
+    // Streamed StderrTailBuffer splits: verify immediate in-memory sanitization
+    // on unterminated lines (no '\n', no clear()) across all schemes and splits.
+    const unterminatedCases: readonly {
+      readonly chunks: readonly string[];
+      readonly forbidden: readonly string[];
+    }[] = [
+      {
+        chunks: [
+          "Authoriz",
+          "ation: Be",
+          "arer synthetic-unterm-bearer",
+          "-p2",
+        ],
+        forbidden: ["synthetic-unterm-bearer", "-p2"],
+      },
+      {
+        chunks: ["Proxy-Authoriz", "ation: Ba", "sic synthetic-unterm-proxy"],
+        forbidden: ["synthetic-unterm-proxy"],
+      },
+      {
+        chunks: ["Ba", "sic synthetic-unterm-basic", "Tail99"],
+        forbidden: ["synthetic-unterm-basic", "Tail99"],
+      },
+      {
+        chunks: ["Coo", "kie: session=synthetic-unterm-cookie", "; extra=abc"],
+        forbidden: ["synthetic-unterm-cookie", "extra=abc"],
+      },
+      {
+        chunks: ["Set-Coo", "kie: sid=synthetic-unterm-setcookie"],
+        forbidden: ["synthetic-unterm-setcookie"],
+      },
+      {
+        chunks: [
+          "?api_key=synthetic-unterm-key",
+          "Part2&token=synthetic-unterm-tok",
+          "TokSuffix99",
+        ],
+        forbidden: [
+          "synthetic-unterm-key",
+          "Part2",
+          "synthetic-unterm-tok",
+          "TokSuffix99",
+        ],
+      },
+      {
+        chunks: ["https://alice:synthetic-unterm-pass@example.com/hook"],
+        forbidden: ["synthetic-unterm-pass"],
+      },
+    ];
+    for (const tc of unterminatedCases) {
+      const unterminated = new StderrTailBuffer(256);
+      for (const chunk of tc.chunks) {
+        unterminated.append(chunk);
+        const internalSnapshot = JSON.stringify(unterminated);
+        for (const marker of tc.forbidden) {
+          expect(internalSnapshot).not.toContain(marker);
+        }
+      }
+      const rendered = unterminated.read();
+      expect(rendered).toContain("[REDACTED]");
+      for (const marker of tc.forbidden) {
+        expect(rendered).not.toContain(marker);
+      }
+    }
+
+    // Streamed StderrTailBuffer splits across completed lines and tail-truncation boundary.
     const buf = new StderrTailBuffer(256);
     for (const chunk of [
       "Authoriz",
@@ -327,6 +392,7 @@ describe("windows-uia-helper", () => {
     ]) {
       buf.append(chunk);
     }
+    const internalState = JSON.stringify(buf);
     const streamedTail = buf.read();
     expect(streamedTail).toContain("[REDACTED]");
     for (const marker of [
@@ -336,6 +402,7 @@ describe("windows-uia-helper", () => {
       "synthetic-split-setcookie-4",
       "synthetic-boundary-bearer-5",
     ]) {
+      expect(internalState).not.toContain(marker);
       expect(streamedTail).not.toContain(marker);
     }
 
@@ -380,23 +447,28 @@ describe("windows-uia-helper", () => {
         "kie: sid=synthetic-stream-setcookie",
       ];
       chunks.forEach((chunk, idx) => {
-        setTimeout(() => process.stderr.write(chunk), idx * 25);
+        setTimeout(() => process.stderr.write(chunk), idx * 45);
       });
       setInterval(() => {}, 10_000);
       `,
       "utf8",
     );
 
+    let timeoutDataEvents = 0;
     const slowBridge = track(
       createPointNativeBridge({
         platform: "darwin",
         helperBinaryPath: slowHelperPath,
-        readyTimeoutMs: 700,
+        readyTimeoutMs: 900,
         log: bridgeLog,
+        onHelperStderrChunk: () => {
+          timeoutDataEvents += 1;
+        },
       }),
     );
 
     await slowBridge.warmup();
+    expect(timeoutDataEvents).toBeGreaterThanOrEqual(2);
     const timeoutCall = warnSpy.mock.calls.find(
       (args) => args[0] === "point-chat native helper ready banner timed out",
     );
@@ -423,21 +495,26 @@ describe("windows-uia-helper", () => {
         "kie: session=synthetic-crash-cookie\\n",
       ];
       chunks.forEach((chunk, idx) => {
-        setTimeout(() => process.stderr.write(chunk), idx * 25);
+        setTimeout(() => process.stderr.write(chunk), idx * 45);
       });
-      setTimeout(() => process.exit(1), chunks.length * 25 + 40);
+      setTimeout(() => process.exit(1), chunks.length * 45 + 60);
       `,
       "utf8",
     );
+    let crashDataEvents = 0;
     const crashBridge = track(
       createPointNativeBridge({
         platform: "darwin",
         helperBinaryPath: crashHelperPath,
         readyTimeoutMs: 1_500,
         log: bridgeLog,
+        onHelperStderrChunk: () => {
+          crashDataEvents += 1;
+        },
       }),
     );
     await crashBridge.warmup();
+    expect(crashDataEvents).toBeGreaterThanOrEqual(2);
     const exitCall = warnSpy.mock.calls.find(
       (args) => args[0] === "point-chat native helper exited before ready",
     );

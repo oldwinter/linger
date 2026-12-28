@@ -100,6 +100,7 @@ class JsonLinePointBridge implements PointNativeBridge {
   private readonly idleTimeoutMs: number;
   private readonly hoverTimeoutMs: number;
   private readonly maxConsecutiveTimeouts: number;
+  private readonly onHelperStderrChunk?: () => void;
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private ready = false;
@@ -130,6 +131,7 @@ class JsonLinePointBridge implements PointNativeBridge {
       readonly idleTimeoutMs: number;
       readonly hoverTimeoutMs: number;
       readonly maxConsecutiveTimeouts: number;
+      readonly onHelperStderrChunk?: () => void;
     },
   ) {
     this.spec = spec;
@@ -139,6 +141,7 @@ class JsonLinePointBridge implements PointNativeBridge {
     this.idleTimeoutMs = options.idleTimeoutMs;
     this.hoverTimeoutMs = options.hoverTimeoutMs;
     this.maxConsecutiveTimeouts = options.maxConsecutiveTimeouts;
+    this.onHelperStderrChunk = options.onHelperStderrChunk;
   }
 
   async warmup(): Promise<void> {
@@ -609,6 +612,7 @@ class JsonLinePointBridge implements PointNativeBridge {
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => {
         if (this.child !== child) return;
+        this.onHelperStderrChunk?.();
         this.stderrBuffer.append(chunk);
       });
 
@@ -920,5 +924,6 @@ export function createPointNativeBridge(
     idleTimeoutMs,
     hoverTimeoutMs,
     maxConsecutiveTimeouts,
+    onHelperStderrChunk: options.onHelperStderrChunk,
   });
 }

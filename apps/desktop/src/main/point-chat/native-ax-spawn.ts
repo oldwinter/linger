@@ -163,17 +163,23 @@ export function resolveSpawnSpec(
 export function sanitizeHelperStderr(raw: string): string {
   if (!raw) return "";
   return redactCommandText(raw)
+    .replace(
+      /(\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:(?:Bearer|Basic|Token)[ \t]+)?)[^\r\n]+/giu,
+      "$1[REDACTED]",
+    )
     .replace(/(\b(?:set-)?cookie[ \t]*:[ \t]*)[^\r\n]+/giu, "$1[REDACTED]")
     .replace(
       /(\bBasic[ \t]+)(?!\[REDACTED\])[^\s,;"'&<>)}\]]+/giu,
       "$1[REDACTED]",
-    );
+    )
+    .replace(/\[REDACTED\](?!@)[^\s,;"'&<>)}\]\r\n]+/gu, "[REDACTED]");
 }
 
 /**
- * Line-buffered rolling stderr tail that sanitizes whole completed lines
- * before trimming so secrets split across streamed `data` events (mid-header,
- * mid-scheme, mid-token, or across tail boundaries) are never leaked.
+ * Line-buffered rolling stderr tail that sanitizes `currentLine` immediately
+ * on every chunk append so unterminated lines never retain raw secret tokens
+ * in memory, while still redacting secrets split across streamed `data` events
+ * (mid-header, mid-scheme, mid-token, or across tail boundaries).
  */
 export class StderrTailBuffer {
   private readonly maxTailChars: number;
@@ -223,38 +229,37 @@ export class StderrTailBuffer {
 
   private appendPartialLine(segment: string): void {
     if (!segment || this.currentLineTruncated) return;
+    if (this.inPemBlock) {
+      if (PEM_END_RE.test(segment)) {
+        this.inPemBlock = false;
+      }
+      this.currentLine = "[REDACTED]";
+      return;
+    }
     const remaining = MAX_STDERR_RAW_LINE_CHARS - this.currentLine.length;
     if (remaining <= 0) {
       this.currentLineTruncated = true;
       return;
     }
-    if (segment.length <= remaining) {
-      this.currentLine += segment;
-    } else {
-      this.currentLine += segment.slice(0, remaining);
+    const combined =
+      segment.length <= remaining
+        ? this.currentLine + segment
+        : this.currentLine + segment.slice(0, remaining);
+    if (segment.length > remaining) {
       this.currentLineTruncated = true;
     }
+    if (PEM_BEGIN_RE.test(combined) && !PEM_END_RE.test(combined)) {
+      this.inPemBlock = true;
+    }
+    this.currentLine = sanitizeHelperStderr(combined);
   }
 
   private flushCurrentLine(): void {
-    const rawLine = this.currentLine;
+    const safeLine = this.inPemBlock
+      ? "[REDACTED]"
+      : sanitizeHelperStderr(this.currentLine);
     this.currentLine = "";
     this.currentLineTruncated = false;
-
-    let safeLine: string;
-    if (this.inPemBlock) {
-      safeLine = "[REDACTED]";
-      if (PEM_END_RE.test(rawLine)) {
-        this.inPemBlock = false;
-      }
-    } else if (PEM_BEGIN_RE.test(rawLine)) {
-      safeLine = sanitizeHelperStderr(rawLine);
-      if (!PEM_END_RE.test(rawLine)) {
-        this.inPemBlock = true;
-      }
-    } else {
-      safeLine = sanitizeHelperStderr(rawLine);
-    }
 
     const next = `${this.sanitizedLines}${safeLine}\n`;
     this.sanitizedLines =

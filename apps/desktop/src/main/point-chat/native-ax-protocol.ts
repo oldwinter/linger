@@ -172,6 +172,7 @@ export interface PointNativeBridgeOptions {
   readonly readyTimeoutMs?: number;
   readonly coldReadyTimeoutMs?: number;
   readonly warmReadyTimeoutMs?: number;
+  readonly onHelperStderrChunk?: () => void;
 }
 
 export const NOOP_POINT_NATIVE_BRIDGE: PointNativeBridge = {
