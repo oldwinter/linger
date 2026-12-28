@@ -202,9 +202,10 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 	t.Parallel()
 
 	const (
-		completedSig = "EqoBCkYICxgCKkBcompletedSignatureBlock0Token0123456789"
-		partialSig   = "EqoBCkYICxgCKkBinterruptedPartialSignaturePrefix01234"
-		trailingBlob = "EuABCkYICxgCKkBunterminatedTrailingRedactedBlob012345"
+		completedSig   = "EqoBCkYICxgCKkBcompletedSignatureBlock0Token0123456789"
+		partialSig     = "EqoBCkYICxgCKkBinterruptedPartialSignaturePrefix01234"
+		trailingBlob   = "EuABCkYICxgCKkBunterminatedTrailingRedactedBlob012345"
+		trailingEncIdx = "Eo4BCioIunterminatedInlineCitationEncryptedIndex012345"
 	)
 
 	cases := []struct {
@@ -215,6 +216,7 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 		expectCompleted  bool
 		untrustedSig     string
 		untrustedRedBlob string
+		untrustedEncIdx  string
 	}{
 		{
 			name: "eof_before_content_block_stop_discards_partial_signature",
@@ -256,24 +258,37 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 			untrustedRedBlob: trailingBlob,
 		},
 		{
-			name: "content_block_start_inline_signature_and_redacted_thinking_without_stop_discarded",
+			name: "content_block_start_inline_signature_redacted_thinking_and_citations_without_stop_discarded",
 			chunks: []string{
 				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"Step.\",\"signature\":\"" + partialSig + "\"}}\n\n",
 				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"" + trailingBlob + "\"}}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"Ref.\",\"citations\":[\"non-map\",{\"type\":\"web_search_result_location\",\"encrypted_index\":\"" + trailingEncIdx + "\"}]}}\n\n",
 				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":9}\n\n",
 			},
 			untrustedSig:     partialSig,
 			untrustedRedBlob: trailingBlob,
+			untrustedEncIdx:  trailingEncIdx,
 		},
 		{
-			name: "content_block_start_inline_signature_and_redacted_thinking_message_stop_without_block_stop_discarded",
+			name: "content_block_start_inline_tokens_message_stop_without_block_stop_discarded",
 			chunks: []string{
 				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"Step.\",\"signature\":\"" + partialSig + "\"}}\n\n",
 				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"" + trailingBlob + "\"}}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"Ref.\",\"citations\":[{\"type\":\"web_search_result_location\",\"encrypted_index\":\"" + trailingEncIdx + "\"}]}}\n\n",
 				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 			},
 			untrustedSig:     partialSig,
 			untrustedRedBlob: trailingBlob,
+			untrustedEncIdx:  trailingEncIdx,
+		},
+		{
+			name: "content_block_start_inline_citation_truncated_json_discarded",
+			chunks: []string{
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"" + partialSig + "\"}}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"citations\":[{\"encrypted_index\":\"" + trailingEncIdx + "\"",
+			},
+			untrustedSig:    partialSig,
+			untrustedEncIdx: trailingEncIdx,
 		},
 	}
 
@@ -363,6 +378,27 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 				}
 			}
 
+			if tc.untrustedEncIdx != "" {
+				respCit, err := sendReq(anthropicBlockBody("assistant",
+					map[string]any{
+						"type": "text",
+						"text": "Ref.",
+						"citations": []map[string]any{
+							{"type": "web_search_result_location", "encrypted_index": tc.untrustedEncIdx},
+						},
+					},
+				))
+				if err != nil {
+					t.Fatalf("turnCit RoundTrip: %v", err)
+				}
+				bodyCit, _ := io.ReadAll(respCit.Body)
+				_ = respCit.Body.Close()
+				if respCit.StatusCode != http.StatusForbidden || upstreamCallsAfterTurn1 != 0 {
+					t.Fatalf("unterminated inline citation status=%d upstreamCalls=%d body=%s, want 403/0",
+						respCit.StatusCode, upstreamCallsAfterTurn1, string(bodyCit))
+				}
+			}
+
 			if tc.expectCompleted {
 				resp4, err := sendReq(anthropicBlockBody("assistant",
 					map[string]any{"type": "thinking", "thinking": "Done.", "signature": completedSig},
@@ -433,6 +469,7 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 		const (
 			inlineSig      = "EqoBCkYICxgCKkBinlineStartSignatureToken0123456789ABCDEF"
 			inlineRedacted = "EuABCkYICxgCKkBinlineStartRedactedThinkingBlob0123456789"
+			inlineEncIdx   = "Eo4BCioIinlineStartCitationEncryptedIndex0123456789"
 		)
 		vault := NewVault(VaultConfig{})
 		turn := 0
@@ -445,6 +482,8 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 				_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
 				_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\""+inlineRedacted+"\"}}\n\n")
 				_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"Cited.\",\"citations\":[{\"type\":\"web_search_result_location\",\"encrypted_index\":\""+inlineEncIdx+"\"}]}}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n")
 				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 				return
 			}
@@ -474,6 +513,13 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 		raw2, _ := json.Marshal(anthropicBlockBody("assistant",
 			map[string]any{"type": "thinking", "thinking": "Plan.", "signature": inlineSig},
 			map[string]any{"type": "redacted_thinking", "data": inlineRedacted},
+			map[string]any{
+				"type": "text",
+				"text": "Cited.",
+				"citations": []map[string]any{
+					{"type": "web_search_result_location", "encrypted_index": inlineEncIdx},
+				},
+			},
 		))
 		req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw2))
 		req2.Header.Set("Content-Type", "application/json")
@@ -637,6 +683,82 @@ func TestOpaqueTokenSSEObserverBoundsAndTainting(t *testing.T) {
 		}
 		if !vault.hasOpaqueToken("s-big-event", opaqueTokenSignature, "clean-after-reset") {
 			t.Fatalf("expected subsequent clean block after oversized event delimiter to be captured")
+		}
+	})
+
+	t.Run("inline_citation_overflow_in_content_block_start_taints_block_and_fails_strict_403", func(t *testing.T) {
+		t.Parallel()
+		citations := make([]map[string]any, 0, maxOpaqueCitationsPerBlock+2)
+		for i := 0; i < maxOpaqueCitationsPerBlock+2; i++ {
+			citations = append(citations, map[string]any{
+				"type":            "web_search_result_location",
+				"encrypted_index": fmt.Sprintf("Eo4BCioIinlineOverflowEncIdx%03d", i),
+			})
+		}
+		startFrame, err := json.Marshal(map[string]any{
+			"type":  "content_block_start",
+			"index": 0,
+			"content_block": map[string]any{
+				"type":      "text",
+				"text":      "Overflowed citations.",
+				"citations": citations,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal start frame: %v", err)
+		}
+
+		vault := NewVault(VaultConfig{})
+		turn := 0
+		turn2Calls := 0
+		handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			turn++
+			if turn == 1 {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: content_block_start\ndata: "+string(startFrame)+"\n\n")
+				_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
+			turn2Calls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}), AirlockConfig{
+			Detector:      NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:        NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:         vault,
+			Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			SessionIDFunc: func(*http.Request) string { return "inline-citation-overflow" },
+		})
+
+		raw1, _ := json.Marshal(map[string]any{
+			"model": "claude-sonnet-4-5", "stream": true,
+			"messages": []map[string]any{{"role": "user", "content": "Cite."}},
+		})
+		req1 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw1))
+		req1.Header.Set("Content-Type", "application/json")
+		rec1 := httptest.NewRecorder()
+		handler.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("turn1 status = %d, want 200", rec1.Code)
+		}
+
+		raw2, _ := json.Marshal(anthropicBlockBody("assistant",
+			map[string]any{
+				"type": "text",
+				"text": "Overflowed citations.",
+				"citations": []map[string]any{
+					{"type": "web_search_result_location", "encrypted_index": "Eo4BCioIinlineOverflowEncIdx000"},
+				},
+			},
+		))
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw2))
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		handler.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusForbidden || turn2Calls != 0 {
+			t.Fatalf("overflowed inline citation status=%d upstreamCalls=%d body=%s, want 403/0",
+				rec2.Code, turn2Calls, rec2.Body.String())
 		}
 	})
 }
