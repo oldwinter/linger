@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -292,16 +293,66 @@ func (s *Service) collectUnreferencedStagedKeysLockedInTx(batchCtx context.Conte
 	return unreferenced, nil
 }
 
+func parseStagedCleanupDeletedKeys(resultJSON json.RawMessage) map[string]struct{} {
+	deleted := make(map[string]struct{})
+	if len(resultJSON) == 0 {
+		return deleted
+	}
+	var env map[string]any
+	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
+		return deleted
+	}
+	rawList, ok := env["staged_cleanup_deleted_keys"].([]any)
+	if !ok {
+		return deleted
+	}
+	for _, entry := range rawList {
+		key, ok := entry.(string)
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if key != "" {
+			deleted[key] = struct{}{}
+		}
+	}
+	return deleted
+}
+
+func mergeSortedDeletedKeys(existing map[string]struct{}, added []string) []string {
+	merged := make(map[string]struct{}, len(existing)+len(added))
+	for k := range existing {
+		merged[k] = struct{}{}
+	}
+	for _, k := range added {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			merged[k] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(merged))
+	for k := range merged {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func encodeReconciledDecisionResult(res typedcard.DecisionResult, prevResult json.RawMessage) ([]byte, error) {
-	stored := map[string]any{"outcome": res.Outcome}
+	stored := map[string]any{
+		"outcome":                res.Outcome,
+		"reconciled_from_failed": true,
+	}
 	if res.Data != nil {
 		stored["data"] = res.Data
 	}
 	if len(prevResult) > 0 {
 		var prev map[string]any
 		if json.Unmarshal(prevResult, &prev) == nil && prev != nil {
-			if notifiedAt, ok := prev["delegated_notified_at"].(string); ok && strings.TrimSpace(notifiedAt) != "" {
-				stored["delegated_notified_at"] = notifiedAt
+			for _, field := range []string{"delegated_notified_at", "delegated_notified_status"} {
+				if val, ok := prev[field].(string); ok && strings.TrimSpace(val) != "" {
+					stored[field] = val
+				}
 			}
 		}
 	}
@@ -407,6 +458,31 @@ FOR UPDATE`, decisionID).Scan(
 	if len(validKeys) == 0 {
 		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
+	alreadyDeleted := parseStagedCleanupDeletedKeys(dbResult)
+	remainingKeys := make([]string, 0, len(validKeys))
+	for _, key := range validKeys {
+		if _, done := alreadyDeleted[key]; !done {
+			remainingKeys = append(remainingKeys, key)
+		}
+	}
+	if len(remainingKeys) == 0 {
+		if len(validKeys) == len(dedupKeys) {
+			completedAt := time.Now().UTC().Format(time.RFC3339Nano)
+			if _, execErr := tx.Exec(batchCtx, `UPDATE decisions
+SET result = CASE
+		WHEN jsonb_typeof(result) = 'object' THEN result
+		ELSE '{}'::jsonb
+	END || jsonb_build_object('staged_cleanup_completed_at', to_jsonb($2::text))
+WHERE id = $1
+  AND status IN ('failed', 'denied', 'expired')`, decisionID, completedAt); execErr != nil {
+				return typedcard.DecisionCleanupOutcomeSkipped, execErr
+			}
+			if commitErr := tx.Commit(batchCtx); commitErr != nil {
+				return typedcard.DecisionCleanupOutcomeSkipped, commitErr
+			}
+		}
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
+	}
 
 	if err := store.New(tx).AcquireUnifiedSkillPolicySharedLock(batchCtx); err != nil {
 		if s.logger != nil {
@@ -459,7 +535,7 @@ FOR UPDATE`, decisionID).Scan(
 		}
 	}
 
-	deleteKeys, refErr := s.collectUnreferencedStagedKeysLockedInTx(batchCtx, tx, decisionID, dbStatus, validKeys)
+	deleteKeys, refErr := s.collectUnreferencedStagedKeysLockedInTx(batchCtx, tx, decisionID, dbStatus, remainingKeys)
 	if refErr != nil {
 		return typedcard.DecisionCleanupOutcomeSkipped, refErr
 	}
@@ -476,32 +552,44 @@ FOR UPDATE`, decisionID).Scan(
 		return typedcard.DecisionCleanupOutcomeSkipped, err
 	}
 
-	if deleteErr := s.deleteStagedKeysInBatch(batchCtx, decisionID, dbStatus, deleteKeys); deleteErr != nil {
+	newlyDeleted, deleteErr := s.deleteStagedKeysInBatchWithProgress(batchCtx, decisionID, dbStatus, deleteKeys)
+	updatedDeleted := mergeSortedDeletedKeys(alreadyDeleted, newlyDeleted)
+	allComplete := deleteErr == nil && len(validKeys) == len(dedupKeys) && len(updatedDeleted) >= len(validKeys)
+	if len(newlyDeleted) > 0 || allComplete {
+		if persistErr := s.recordStagedCleanupProgress(batchCtx, decisionID, updatedDeleted, allComplete); persistErr != nil {
+			if s.logger != nil {
+				s.logger.Error("record staged Skill cleanup progress", "decision_id", decisionID, "status", dbStatus, "error", persistErr)
+			}
+			return typedcard.DecisionCleanupOutcomeSkipped, errors.Join(deleteErr, persistErr)
+		}
+	}
+	if deleteErr != nil {
 		return typedcard.DecisionCleanupOutcomeSkipped, deleteErr
 	}
-
-	// Mark cleanup persistently completed ONLY when every staged file in the
-	// request was owned, unreferenced, and deleted without error.
-	if len(validKeys) == len(dedupKeys) && len(deleteKeys) == len(validKeys) {
-		if err := s.markStagedCleanupCompleted(batchCtx, decisionID); err != nil {
-			if s.logger != nil {
-				s.logger.Error("record staged Skill cleanup completion marker", "decision_id", decisionID, "status", dbStatus, "error", err)
-			}
-			return typedcard.DecisionCleanupOutcomeSkipped, err
-		}
+	if len(newlyDeleted) == 0 {
+		return typedcard.DecisionCleanupOutcomeSkipped, nil
 	}
 	return typedcard.DecisionCleanupOutcomeCleaned, nil
 }
 
-func (s *Service) markStagedCleanupCompleted(ctx context.Context, decisionID string) error {
-	completedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.pool.Exec(ctx, `UPDATE decisions
+func (s *Service) recordStagedCleanupProgress(ctx context.Context, decisionID string, deletedKeys []string, completed bool) error {
+	patch := map[string]any{
+		"staged_cleanup_deleted_keys": deletedKeys,
+	}
+	if completed {
+		patch["staged_cleanup_completed_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	patchJSON, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE decisions
 SET result = CASE
 		WHEN jsonb_typeof(result) = 'object' THEN result
 		ELSE '{}'::jsonb
-	END || jsonb_build_object('staged_cleanup_completed_at', to_jsonb($2::text))
+	END || $2::jsonb
 WHERE id = $1
-  AND status IN ('failed', 'denied', 'expired')`, decisionID, completedAt)
+  AND status IN ('failed', 'denied', 'expired')`, decisionID, patchJSON)
 	return err
 }
 
@@ -535,9 +623,10 @@ func (s *Service) ReconcileCommittedSkillPublishInTx(ctx context.Context, tx pgx
 	}
 	insertedScopes, completedReplay, err := s.ensureSkillPublishFailedFencesInTx(ctx, tx, claim.TenantID, claim.RequestedByActorID, claim.ID)
 	if errors.Is(err, errSkillPublishFenceIncomplete) {
-		// Allow finishDecision to record terminal failed status while
-		// post-commit CleanupSkillPublishDecision defers blob deletion fail-closed.
-		return typedcard.DecisionResult{}, false, nil
+		// Allow finishDecision to record terminal failed status with
+		// fence_status=pending so Room/Task notices report pending confirmation
+		// while post-commit cleanup defers blob deletion fail-closed.
+		return typedcard.DecisionResult{Status: "failed", FenceStatus: "pending"}, true, nil
 	}
 	if err != nil {
 		return typedcard.DecisionResult{}, false, err

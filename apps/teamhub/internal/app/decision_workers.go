@@ -65,17 +65,17 @@ func (w *decisionExpireWorker) Work(ctx context.Context, job *river.Job[typedcar
 }
 
 // deliverDecisionNotice wakes the delegated Task whose AlterEgo asked for a
-// decision at most once per decision; a Room Agent was already told in the
-// card's Room.
+// decision at most once per (decisionID, status); a Room Agent was already
+// told in the card's Room.
 func (a *App) deliverDecisionNotice(ctx context.Context, notice typedcard.DecisionNotice) error {
 	if notice.AlterEgoTaskID == "" || notice.Text == "" {
 		return nil
 	}
-	if err := a.wakeTaskWithSystemInput(ctx, notice.DecisionID, notice.AgentManagementID, notice.AlterEgoTaskID, notice.Text); err != nil {
+	if err := a.wakeTaskWithSystemInput(ctx, notice.DecisionID, notice.Status, notice.AgentManagementID, notice.AlterEgoTaskID, notice.Text); err != nil {
 		return err
 	}
 	if a.typedCards != nil && strings.TrimSpace(notice.DecisionID) != "" {
-		_ = a.typedCards.MarkDelegatedNoticeDelivered(ctx, notice.DecisionID)
+		_ = a.typedCards.MarkDelegatedNoticeDelivered(ctx, notice.DecisionID, notice.Status)
 	}
 	return nil
 }
@@ -101,6 +101,7 @@ func (a *App) registerDecisionExecutors() {
 	})
 	a.typedCards.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, a.agents.CleanupSkillPublishDecision)
 	a.typedCards.RegisterDecisionFailureReconciler(typedcard.DecisionKindAgentChange, a.agents.ReconcileCommittedSkillPublishInTx)
+	a.typedCards.RegisterDecisionNoticeDeliverer(a.deliverDecisionNotice)
 	// A Tier C CLI action may have already mutated host or service state, so it
 	// never reruns automatically on worker restart.
 	a.typedCards.RegisterDecisionExecutor(typedcard.DecisionKindCliActionConfirmation, typedcard.DecisionExecutor{

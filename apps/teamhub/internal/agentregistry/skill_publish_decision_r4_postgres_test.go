@@ -591,27 +591,41 @@ func TestSkillPublishDecisionPostgresR4LockTimeoutRetryableCleanup(t *testing.T)
 			t.Fatalf("expected 2 / 2 blobs on cleanup-stage decision while lock held, got %d / 2", remaining)
 		}
 
-		// Release lock and run DB-backed SweepPendingSkillPublishCleanups on a brand-new typedcard.Service
-		// (empty in-memory pending map, simulating recovery after a process restart!).
+		// Simulate River exhausting all 5 attempts on decFail's decision.run job (state='discarded')
+		// and release the lock; then run DB-backed SweepPendingSkillPublishCleanups on a brand-new
+		// restarted typedcard.Service (ZERO manual RunDecision calls!).
+		if _, err := pool.Exec(ctx, `UPDATE river_job
+SET state = 'discarded', attempt = 5, finalized_at = now()
+WHERE kind = 'decision.run' AND args->>'decision_id' = $1`, decFail); err != nil {
+			t.Fatal(err)
+		}
 		if err := lockTx.Rollback(ctx); err != nil {
 			t.Fatal(err)
 		}
 		freshCards := typedcard.New(pool)
+		freshCards.RegisterDecisionExecutor(typedcard.DecisionKindAgentChange, typedcard.DecisionExecutor{
+			Rerun: true,
+			Run:   f.agents.RunAgentChangeDecision,
+		})
 		freshCards.RegisterDecisionCleanup(typedcard.DecisionKindAgentChange, f.agents.CleanupSkillPublishDecision)
+		freshCards.RegisterDecisionFailureReconciler(typedcard.DecisionKindAgentChange, f.agents.ReconcileCommittedSkillPublishInTx)
 
 		stats, sweepErr := freshCards.SweepPendingSkillPublishCleanups(ctx)
-		if sweepErr != nil || stats.Cleaned < 1 {
-			t.Fatalf("SweepPendingSkillPublishCleanups = (%+v, %v), want (Cleaned>=1, nil)", stats, sweepErr)
+		if sweepErr != nil || stats.Cleaned != 2 {
+			t.Fatalf("SweepPendingSkillPublishCleanups = (%+v, %v), want (Cleaned=2, nil)", stats, sweepErr)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refsFailCleanup[0].ObjectKey, refsFailCleanup[1].ObjectKey); remaining != 0 {
-			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain after DB-backed sweeper", remaining)
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain on decFailCleanup after DB-backed sweeper", remaining)
 		}
-		// Retry decFail after lock release -> commits failed and cleans 2/2 -> 0/2.
-		if _, err := f.cards.RunDecision(ctx, decFail); err != nil {
-			t.Fatalf("retry RunDecision(decFail) after lock release: %v", err)
+		var decFailStatus string
+		if err := pool.QueryRow(ctx, `SELECT status FROM decisions WHERE id=$1`, decFail).Scan(&decFailStatus); err != nil {
+			t.Fatal(err)
+		}
+		if decFailStatus != "failed" {
+			t.Fatalf("decFail status after automatic sweeper recovery = %q, want failed", decFailStatus)
 		}
 		if remaining := countReadableStagedObjects(t, artifacts, refsFail[0].ObjectKey, refsFail[1].ObjectKey); remaining != 0 {
-			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain on decFail after retry", remaining)
+			t.Fatalf("ORPHANED_STAGED_OBJECTS: %d / 2 remain on decFail after automatic sweeper recovery", remaining)
 		}
 		// Succeeded control blobs MUST remain 2/2 INTACT after both RunDecision and SweepPendingSkillPublishCleanups!
 		if _, err := f.cards.RunDecision(ctx, decSucceeded); err != nil {

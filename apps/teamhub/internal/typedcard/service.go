@@ -87,6 +87,15 @@ type Service struct {
 	connectorWriteDraftEditor ConnectorWriteDraftEditor
 	// decisionSettledHooks react post-commit after a Human decides a Typed Card.
 	decisionSettledHooks []DecisionSettledHook
+	// noticeDeliverer delivers delegated Task notices produced by background
+	// recovery and reconciliation sweeps (the app installs deliverDecisionNotice).
+	noticeDeliverer DecisionNoticeHook
+	// activeRuns tracks in-process RunDecision calls so background sweeps never
+	// race a concurrent non-River local execution.
+	activeRuns map[string]int
+	// lastSweepStamp ensures monotonic UTC round-robin timestamps across rapid
+	// consecutive sweeps.
+	lastSweepStamp string
 }
 
 // DecisionSettledEvent describes a Human decision committed on a Typed Card.
@@ -144,6 +153,65 @@ const maxPendingDecisionCleanups = 1024
 // failed status commits. Returning (result, true, nil) with result.Status ==
 // "succeeded" promotes the decision to succeeded and prevents stale failures.
 type DecisionFailureReconciler func(ctx context.Context, tx pgx.Tx, claim ClaimedDecision) (DecisionResult, bool, error)
+
+// DecisionNoticeHook delivers a delegated Task's decision outcome notice
+// produced after background reconciliation or stalled-execution recovery.
+type DecisionNoticeHook func(ctx context.Context, notice DecisionNotice) error
+
+// RegisterDecisionNoticeDeliverer installs the callback that delivers delegated
+// Task notices produced during maintenance sweeps.
+func (s *Service) RegisterDecisionNoticeDeliverer(hook DecisionNoticeHook) {
+	if s == nil || hook == nil {
+		return
+	}
+	s.mu.Lock()
+	s.noticeDeliverer = hook
+	s.mu.Unlock()
+}
+
+func (s *Service) deliverDecisionNotice(ctx context.Context, notice DecisionNotice) error {
+	if s == nil || notice.AlterEgoTaskID == "" || notice.Text == "" {
+		return nil
+	}
+	s.mu.RLock()
+	hook := s.noticeDeliverer
+	s.mu.RUnlock()
+	if hook == nil {
+		return nil
+	}
+	return hook(ctx, notice)
+}
+
+func (s *Service) beginActiveDecisionRun(decisionID string) func() {
+	if s == nil || decisionID == "" {
+		return func() {}
+	}
+	s.mu.Lock()
+	if s.activeRuns == nil {
+		s.activeRuns = make(map[string]int)
+	}
+	s.activeRuns[decisionID]++
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		if s.activeRuns[decisionID] <= 1 {
+			delete(s.activeRuns, decisionID)
+		} else {
+			s.activeRuns[decisionID]--
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *Service) isDecisionRunActive(decisionID string) bool {
+	if s == nil || decisionID == "" {
+		return false
+	}
+	s.mu.RLock()
+	active := s.activeRuns[decisionID] > 0
+	s.mu.RUnlock()
+	return active
+}
 
 // decisionCleanupTimeout bounds detached post-commit resource cleanup so
 // request cancellation or short caller request deadlines cannot strand staged

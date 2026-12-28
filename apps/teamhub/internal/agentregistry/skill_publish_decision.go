@@ -177,7 +177,15 @@ func (s *Service) resolveUnreferencedStagedKeys(batchCtx context.Context, decisi
 }
 
 func (s *Service) deleteStagedKeysInBatch(batchCtx context.Context, decisionID, status string, keys []string) error {
-	var deleteErr error
+	_, err := s.deleteStagedKeysInBatchWithProgress(batchCtx, decisionID, status, keys)
+	return err
+}
+
+func (s *Service) deleteStagedKeysInBatchWithProgress(batchCtx context.Context, decisionID, status string, keys []string) ([]string, error) {
+	var (
+		deleted   []string
+		deleteErr error
+	)
 	for _, key := range keys {
 		if batchCtx.Err() != nil {
 			if s.logger != nil {
@@ -188,6 +196,7 @@ func (s *Service) deleteStagedKeysInBatch(batchCtx context.Context, decisionID, 
 		}
 		if err := s.artifacts.Delete(batchCtx, key); err != nil {
 			if errors.Is(err, artifactstore.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+				deleted = append(deleted, key)
 				continue
 			}
 			if s.logger != nil {
@@ -197,9 +206,11 @@ func (s *Service) deleteStagedKeysInBatch(batchCtx context.Context, decisionID, 
 			if batchCtx.Err() != nil {
 				break
 			}
+			continue
 		}
+		deleted = append(deleted, key)
 	}
-	return deleteErr
+	return deleted, deleteErr
 }
 
 func deduplicateStagedObjectKeys(refs []typedcard.StagedSkillFileRef) []string {

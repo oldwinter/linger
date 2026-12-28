@@ -258,6 +258,9 @@ type DecisionResult struct {
 	// Status is succeeded, failed (it did not take effect), or unknown.
 	Status  string
 	Outcome string
+	// FenceStatus is optionally set to "pending" when a terminal failed Skill
+	// publish could not prove exhaustive legacy-writer fencing yet.
+	FenceStatus string
 	// Data is what the requesting Agent reads about the result.
 	Data any
 	// Announce, when set, runs in the transaction that records the result,
@@ -1072,41 +1075,58 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 // result, and hands it off. It returns the notice for a delegated Task's
 // AlterEgo, which the caller delivers.
 func (s *Service) RunDecision(ctx context.Context, decisionID string) (DecisionNotice, error) {
+	notice, _, _, err := s.runDecisionWithOutcome(ctx, decisionID)
+	return notice, err
+}
+
+func (s *Service) runDecisionWithOutcome(ctx context.Context, decisionID string) (DecisionNotice, DecisionCleanupOutcome, string, error) {
+	endRun := s.beginActiveDecisionRun(decisionID)
+	defer endRun()
 	if handled, err := s.deliverHerdrAnswer(ctx, decisionID); handled || err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", err
 	}
 	if handled, err := s.deliverHerdrCoreAnswer(ctx, decisionID); handled || err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", err
 	}
 	claim, executor, run, err := s.claimDecision(ctx, decisionID)
 	if errors.Is(err, ErrNotFound) {
-		return DecisionNotice{}, nil
+		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", nil
 	}
 	if err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, DecisionCleanupOutcomeSkipped, "", err
 	}
-	var cleanupErr error
+	var (
+		cleanupOutcome = DecisionCleanupOutcomeSkipped
+		cleanupErr     error
+		finalStatus    = claim.Status
+	)
 	if run {
 		if notice, ok, lockErr := s.checkClaimedDecisionPayloadLock(ctx, decisionID, claim); !ok {
-			return notice, lockErr
+			return notice, DecisionCleanupOutcomeSkipped, "failed", lockErr
 		}
 		result, err := executor.Run(ctx, claim)
 		if err != nil {
-			return DecisionNotice{}, err
+			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, err
 		}
-		cleanupErr, err = s.finishDecisionWithCleanup(ctx, claim, result)
+		cleanupOutcome, finalStatus, cleanupErr, err = s.finishDecisionWithCleanup(ctx, claim, result)
 		if err != nil {
-			return DecisionNotice{}, err
+			return DecisionNotice{}, DecisionCleanupOutcomeSkipped, claim.Status, err
 		}
 	} else if isTerminalCleanupStatus(claim.Status) &&
 		shouldRunDecisionCleanup(claim.Kind, claim.Status, claim.View, claim.Request, claim.Answer) {
-		_, cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, claim.Status, claim.Request)
+		cleanupOutcome, cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, claim.Status, claim.Request)
+		if cleanupOutcome == DecisionCleanupOutcomeReconciled {
+			finalStatus = "succeeded"
+		}
 	}
 	notice, err := s.HandOffDecision(ctx, decisionID)
 	if err != nil {
-		return DecisionNotice{}, err
+		return DecisionNotice{}, cleanupOutcome, finalStatus, err
 	}
-	return notice, cleanupErr
+	if cleanupOutcome == DecisionCleanupOutcomeReconciled && notice.AlterEgoTaskID == "" {
+		_ = s.MarkReconciledNoticeDelivered(ctx, decisionID)
+	}
+	return notice, cleanupOutcome, finalStatus, cleanupErr
 }
 
 // claimDecision marks an approved decision executing before its executor runs
@@ -1157,6 +1177,9 @@ func (s *Service) claimDecision(ctx context.Context, decisionID string) (Claimed
 
 func encodeDecisionStoredResult(result DecisionResult) ([]byte, error) {
 	stored := map[string]any{"outcome": truncateText(result.Outcome, 2000)}
+	if strings.TrimSpace(result.FenceStatus) != "" {
+		stored["fence_status"] = strings.TrimSpace(result.FenceStatus)
+	}
 	if result.Data != nil {
 		stored["data"] = result.Data
 	}
@@ -1166,24 +1189,24 @@ func encodeDecisionStoredResult(result DecisionResult) ([]byte, error) {
 // finishDecision records how a claimed run ended and triggers post-commit
 // cleanup when the decision terminates in failed status without taking effect.
 func (s *Service) finishDecision(ctx context.Context, claim ClaimedDecision, result DecisionResult) error {
-	cleanupErr, err := s.finishDecisionWithCleanup(ctx, claim, result)
+	_, _, cleanupErr, err := s.finishDecisionWithCleanup(ctx, claim, result)
 	if err != nil {
 		return err
 	}
 	return cleanupErr
 }
 
-func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDecision, result DecisionResult) (error, error) {
+func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDecision, result DecisionResult) (DecisionCleanupOutcome, string, error, error) {
 	if result.Status != "succeeded" && result.Status != "failed" && result.Status != "unknown" {
-		return nil, ErrInvalid
+		return DecisionCleanupOutcomeSkipped, "", nil, ErrInvalid
 	}
 	encoded, err := encodeDecisionStoredResult(result)
 	if err != nil {
-		return nil, err
+		return DecisionCleanupOutcomeSkipped, "", nil, err
 	}
 	tx, err := s.beginTx(ctx)
 	if err != nil {
-		return nil, err
+		return DecisionCleanupOutcomeSkipped, "", nil, err
 	}
 	defer tx.Rollback(ctx)
 	cleanupView, cleanupRequest, cleanupAnswer := claim.View, claim.Request, claim.Answer
@@ -1200,16 +1223,16 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 				&currentStatus, &dbClaimToken, &dbView, &dbRequest, &dbAnswer,
 			)
 			if errors.Is(err, pgx.ErrNoRows) {
-				return nil, nil
+				return DecisionCleanupOutcomeSkipped, "", nil, nil
 			}
 			if err != nil {
-				return nil, err
+				return DecisionCleanupOutcomeSkipped, "", nil, err
 			}
 			if currentStatus != "executing" {
-				return nil, nil
+				return DecisionCleanupOutcomeSkipped, currentStatus, nil, nil
 			}
 			if claim.ClaimToken != "" && dbClaimToken != claim.ClaimToken {
-				return nil, nil
+				return DecisionCleanupOutcomeSkipped, currentStatus, nil, nil
 			}
 			claimForReconcile := claim
 			if len(dbView) > 0 {
@@ -1226,13 +1249,21 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 			}
 			reconciled, ok, reconcileErr := reconciler(ctx, tx, claimForReconcile)
 			if reconcileErr != nil {
-				return nil, reconcileErr
+				return DecisionCleanupOutcomeSkipped, currentStatus, nil, reconcileErr
 			}
-			if ok && reconciled.Status == "succeeded" {
-				result = reconciled
-				encoded, err = encodeDecisionStoredResult(result)
-				if err != nil {
-					return nil, err
+			if ok {
+				if reconciled.Status == "succeeded" {
+					result = reconciled
+					encoded, err = encodeDecisionStoredResult(result)
+					if err != nil {
+						return DecisionCleanupOutcomeSkipped, currentStatus, nil, err
+					}
+				} else if strings.TrimSpace(reconciled.FenceStatus) != "" {
+					result.FenceStatus = strings.TrimSpace(reconciled.FenceStatus)
+					encoded, err = encodeDecisionStoredResult(result)
+					if err != nil {
+						return DecisionCleanupOutcomeSkipped, currentStatus, nil, err
+					}
 				}
 			}
 		}
@@ -1249,26 +1280,29 @@ func (s *Service) finishDecisionWithCleanup(ctx context.Context, claim ClaimedDe
 		err, rowsAffected = execErr, tag.RowsAffected()
 	}
 	if err != nil || rowsAffected == 0 {
-		return nil, err
+		return DecisionCleanupOutcomeSkipped, "", nil, err
 	}
 	if result.Announce != nil && result.Status == "succeeded" {
 		if err := result.Announce(ctx, store.New(tx)); err != nil {
-			return nil, err
+			return DecisionCleanupOutcomeSkipped, "", nil, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return DecisionCleanupOutcomeSkipped, "", nil, err
 	}
-	var cleanupErr error
+	var (
+		cleanupOutcome = DecisionCleanupOutcomeSkipped
+		cleanupErr     error
+	)
 	if result.Status == "failed" {
 		// Refuse to run cleanup unless both the stored payload_digest AND an
 		// explicit approval answer digest pass verification so a swapped or
 		// empty-answer request can never delete another batch's staged objects.
 		if shouldRunDecisionCleanup(claim.Kind, result.Status, cleanupView, cleanupRequest, cleanupAnswer) {
-			_, cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, cleanupRequest)
+			cleanupOutcome, cleanupErr = s.runDecisionCleanup(ctx, claim.Kind, claim.TenantID, claim.ID, result.Status, cleanupRequest)
 		}
 	}
-	return cleanupErr, nil
+	return cleanupOutcome, result.Status, cleanupErr, nil
 }
 
 // ExpireDecision expires a decision nobody made in time, or a connection
@@ -1361,12 +1395,25 @@ func (s *Service) ExpireDecision(ctx context.Context, decisionID string) (bool, 
 // the caller appends Text to the Task's private inbox.
 type DecisionNotice struct {
 	DecisionID        string
+	Status            string
 	AgentManagementID string
 	AlterEgoTaskID    string
 	Text              string
 }
 
-func hasDelegatedNotifiedMarker(resultJSON json.RawMessage) bool {
+func decisionNoticeStatus(status string, resultJSON json.RawMessage) string {
+	if status == "failed" && len(resultJSON) > 0 {
+		var env map[string]any
+		if json.Unmarshal(resultJSON, &env) == nil && env != nil {
+			if fs, ok := env["fence_status"].(string); ok && strings.TrimSpace(fs) == "pending" {
+				return "failed_pending_confirmation"
+			}
+		}
+	}
+	return status
+}
+
+func hasNotifiedDelegatedStatus(resultJSON json.RawMessage, noticeStatus string) bool {
 	if len(resultJSON) == 0 {
 		return false
 	}
@@ -1374,14 +1421,70 @@ func hasDelegatedNotifiedMarker(resultJSON json.RawMessage) bool {
 	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
 		return false
 	}
+	if notifiedStatus, ok := env["delegated_notified_status"].(string); ok && strings.TrimSpace(notifiedStatus) != "" {
+		return strings.TrimSpace(notifiedStatus) == noticeStatus
+	}
+	// Legacy rows that only recorded delegated_notified_at suppress repeat
+	// non-succeeded notices while still permitting a succeeded correction.
 	stamp, ok := env["delegated_notified_at"].(string)
-	return ok && strings.TrimSpace(stamp) != ""
+	if !ok || strings.TrimSpace(stamp) == "" {
+		return false
+	}
+	return noticeStatus != "succeeded"
 }
 
-// MarkDelegatedNoticeDelivered records a durable marker in decisions.result so
-// retries on an already-terminal decision never re-emit duplicate delegated
-// Task notifications.
-func (s *Service) MarkDelegatedNoticeDelivered(ctx context.Context, decisionID string) error {
+func isReconciledFromFailed(resultJSON json.RawMessage) bool {
+	if len(resultJSON) == 0 {
+		return false
+	}
+	var env map[string]any
+	if json.Unmarshal(resultJSON, &env) != nil || env == nil {
+		return false
+	}
+	reconciled, _ := env["reconciled_from_failed"].(bool)
+	return reconciled
+}
+
+// MarkDelegatedNoticeDelivered records a durable status-scoped marker in
+// decisions.result so retries for the same outcome never re-emit duplicate
+// delegated Task notifications while a later failed->succeeded promotion can
+// still deliver one correction notice.
+func (s *Service) MarkDelegatedNoticeDelivered(ctx context.Context, decisionID, noticeStatus string) error {
+	if s == nil || s.pool == nil || strings.TrimSpace(decisionID) == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	noticeStatus = strings.TrimSpace(noticeStatus)
+	if noticeStatus == "" {
+		noticeStatus = "final"
+	}
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	patch := map[string]any{
+		"delegated_notified_at":     stamp,
+		"delegated_notified_status": noticeStatus,
+	}
+	if noticeStatus == "succeeded" {
+		patch["reconciled_notice_delivered_at"] = stamp
+	}
+	patchJSON, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE decisions
+SET result = CASE
+		WHEN jsonb_typeof(result) = 'object' THEN result
+		ELSE '{}'::jsonb
+	END || $2::jsonb
+WHERE id = $1
+  AND alter_ego_task_id IS NOT NULL`, decisionID, patchJSON)
+	return err
+}
+
+// MarkReconciledNoticeDelivered records that a reconciled failed->succeeded
+// decision has delivered its post-promotion handoff notice.
+func (s *Service) MarkReconciledNoticeDelivered(ctx context.Context, decisionID string) error {
 	if s == nil || s.pool == nil || strings.TrimSpace(decisionID) == "" {
 		return nil
 	}
@@ -1393,9 +1496,9 @@ func (s *Service) MarkDelegatedNoticeDelivered(ctx context.Context, decisionID s
 SET result = CASE
 		WHEN jsonb_typeof(result) = 'object' THEN result
 		ELSE '{}'::jsonb
-	END || jsonb_build_object('delegated_notified_at', to_jsonb($2::text))
+	END || jsonb_build_object('reconciled_notice_delivered_at', to_jsonb($2::text))
 WHERE id = $1
-  AND alter_ego_task_id IS NOT NULL`, decisionID, stamp)
+  AND status = 'succeeded'`, decisionID, stamp)
 	return err
 }
 
@@ -1459,11 +1562,12 @@ func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (Dec
 		return DecisionNotice{}, err
 	}
 	notice.DecisionID = decisionID
+	notice.Status = decisionNoticeStatus(decision.Status, decision.Result)
 	notice.AlterEgoTaskID = decision.AlterEgoTaskID.String
 	if !decisionEnded(decision.Status) && (decision.Kind != DecisionKindRuntimePermission || decision.Status != "approved") {
 		return DecisionNotice{}, nil
 	}
-	if notice.AlterEgoTaskID != "" && hasDelegatedNotifiedMarker(decision.Result) {
+	if notice.AlterEgoTaskID != "" && hasNotifiedDelegatedStatus(decision.Result, notice.Status) {
 		return DecisionNotice{}, nil
 	}
 	if isNonBlockingSearchKeyTip(decision.Kind, decision.View) {
@@ -1477,13 +1581,24 @@ func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (Dec
 	if err != nil {
 		return DecisionNotice{}, err
 	}
+	handoffMsgID := decisionHandoffMessageID(decisionID)
 	if notice.AlterEgoTaskID == "" && notice.Text != "" {
 		var alreadyHandedOff bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, decisionHandoffMessageID(decisionID)).Scan(&alreadyHandedOff); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, handoffMsgID).Scan(&alreadyHandedOff); err != nil {
 			return DecisionNotice{}, err
 		}
 		if alreadyHandedOff {
-			return notice, nil
+			if decision.Status != "succeeded" || !isReconciledFromFailed(decision.Result) {
+				return notice, nil
+			}
+			handoffMsgID = decisionCorrectionHandoffMessageID(decisionID)
+			var alreadyCorrected bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1)`, handoffMsgID).Scan(&alreadyCorrected); err != nil {
+				return DecisionNotice{}, err
+			}
+			if alreadyCorrected {
+				return notice, nil
+			}
 		}
 	}
 	queries := store.New(tx)
@@ -1491,7 +1606,7 @@ func handOffDecisionInTx(ctx context.Context, tx pgx.Tx, decisionID string) (Dec
 		return DecisionNotice{}, err
 	}
 	if notice.AlterEgoTaskID == "" && notice.Text != "" && roomLive {
-		handoff, err := decisionHandoff(ctx, queries, decisionID, decision.TenantID, decision.RoomID, decision.MessageID,
+		handoff, err := decisionHandoffWithID(ctx, queries, handoffMsgID, decision.TenantID, decision.RoomID, decision.MessageID,
 			decision.DeciderActorID, decision.RequestedByActorID, " "+notice.Text)
 		if err != nil {
 			return DecisionNotice{}, err
@@ -1510,6 +1625,7 @@ func decisionEnded(status string) bool {
 type decisionStoredResult struct {
 	Outcome     string          `json:"outcome"`
 	OutcomeCode string          `json:"outcome_code,omitempty"`
+	FenceStatus string          `json:"fence_status,omitempty"`
 	Data        json.RawMessage `json:"data,omitempty"`
 }
 
@@ -1833,12 +1949,25 @@ func decisionHandoffMessageID(decisionID string) string {
 	return "message_" + hex.EncodeToString(digest[:16])
 }
 
+func decisionCorrectionHandoffMessageID(decisionID string) string {
+	digest := sha256.Sum256([]byte("decision-handoff:succeeded:" + decisionID))
+	return "message_" + hex.EncodeToString(digest[:16])
+}
+
 // decisionHandoff persists the hidden Message that hands a decision's result,
 // written as text, to the Agent waiting on it.
 func decisionHandoff(
 	ctx context.Context,
 	queries *store.Queries,
 	decisionID, tenantID, roomID, cardMessageID, humanID, agentID, text string,
+) (messagecreation.Persisted, error) {
+	return decisionHandoffWithID(ctx, queries, decisionHandoffMessageID(decisionID), tenantID, roomID, cardMessageID, humanID, agentID, text)
+}
+
+func decisionHandoffWithID(
+	ctx context.Context,
+	queries *store.Queries,
+	messageID, tenantID, roomID, cardMessageID, humanID, agentID, text string,
 ) (messagecreation.Persisted, error) {
 	human, err := queries.GetActor(ctx, store.GetActorParams{ID: humanID, TenantID: tenantID})
 	if err != nil {
@@ -1849,7 +1978,7 @@ func decisionHandoff(
 		return messagecreation.Persisted{}, err
 	}
 	return messagecreation.CardHandoff(ctx, queries, messagecreation.Draft{
-		ID: decisionHandoffMessageID(decisionID), TenantID: tenantID, RoomID: roomID, Author: human,
+		ID: messageID, TenantID: tenantID, RoomID: roomID, Author: human,
 		CardContextMessageID: cardMessageID, HumanWaiting: true,
 	}, agent, text)
 }
