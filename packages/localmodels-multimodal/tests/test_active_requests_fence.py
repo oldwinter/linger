@@ -63,6 +63,19 @@ def _http_json(
         conn.close()
 
 
+def _wait_idle_health(port: int, token: str, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+    """Poll /health briefly until active_requests settles to 0 after handler finally."""
+    deadline = time.monotonic() + timeout
+    last_status = 0
+    last_data: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        last_status, last_data = _http_json(port, "GET", "/health", token)
+        if last_status == 200 and last_data.get("active_requests") == 0:
+            return last_status, last_data
+        time.sleep(0.005)
+    return last_status, last_data
+
+
 class SherpaActiveRequestsFenceTests(unittest.TestCase):
     def test_sherpa_active_requests_fences_funasr_construction_until_loaded_models_updated(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -127,7 +140,7 @@ class SherpaActiveRequestsFenceTests(unittest.TestCase):
                 self.assertEqual(load_err, [])
                 self.assertEqual(load_result[0][0], 200)
 
-            st_after, after_health = _http_json(port, "GET", "/health", token)
+            st_after, after_health = _wait_idle_health(port, token)
             self.assertEqual(st_after, 200)
             self.assertEqual(after_health["active_requests"], 0)
             self.assertIn(MODEL_ID_KOKORO_V11, after_health["loaded_models"])
@@ -136,14 +149,14 @@ class SherpaActiveRequestsFenceTests(unittest.TestCase):
             # Error path must also return active_requests to 0 without leaking.
             st_err, _ = _http_json(port, "POST", "/v1/load", token, {"model": "unknown-model"})
             self.assertEqual(st_err, 400)
-            st_post_err, post_err_health = _http_json(port, "GET", "/health", token)
+            st_post_err, post_err_health = _wait_idle_health(port, token)
             self.assertEqual(st_post_err, 200)
             self.assertEqual(post_err_health["active_requests"], 0)
 
             # Unload must return active_requests to 0 only after loaded_models clears.
             st_unload, _ = _http_json(port, "POST", "/v1/unload", token, {"model": MODEL_ID_FUNASR_NANO})
             self.assertEqual(st_unload, 200)
-            st_post_unload, post_unload_health = _http_json(port, "GET", "/health", token)
+            st_post_unload, post_unload_health = _wait_idle_health(port, token)
             self.assertEqual(st_post_unload, 200)
             self.assertEqual(post_unload_health["active_requests"], 0)
             self.assertEqual(post_unload_health["loaded_models"], [MODEL_ID_KOKORO_V11])
@@ -213,7 +226,7 @@ class MlxActiveRequestsFenceTests(unittest.TestCase):
                 self.assertEqual(load_err, [])
                 self.assertEqual(load_result[0][0], 200)
 
-            st_after, after_health = _http_json(port, "GET", "/health", token)
+            st_after, after_health = _wait_idle_health(port, token)
             self.assertEqual(st_after, 200)
             self.assertEqual(after_health["active_requests"], 0)
             self.assertEqual(after_health["loaded_models"], [MODEL_ID_QWEN3_ASR_8BIT])
@@ -221,7 +234,7 @@ class MlxActiveRequestsFenceTests(unittest.TestCase):
             # Error path must not leak active_requests.
             st_err, _ = _http_json(port, "POST", "/v1/load", token, {"model": "unsupported-mlx"})
             self.assertEqual(st_err, 400)
-            st_post_err, post_err_health = _http_json(port, "GET", "/health", token)
+            st_post_err, post_err_health = _wait_idle_health(port, token)
             self.assertEqual(st_post_err, 200)
             self.assertEqual(post_err_health["active_requests"], 0)
 
@@ -302,22 +315,22 @@ class ONNXActiveRequestsFenceTests(unittest.TestCase):
                 self.assertEqual(emb_err, [])
                 self.assertEqual(emb_result[0][0], 200)
 
-            st_after, after_health = _http_json(port, "GET", "/health", token)
+            st_after, after_health = _wait_idle_health(port, token)
             self.assertEqual(st_after, 200)
             self.assertEqual(after_health["active_requests"], 0)
             self.assertIn(ONNX_MODEL_RERANKER_ID, after_health["loaded_models"])
             self.assertIn(ONNX_MODEL_EMBEDDING_ID, after_health["loaded_models"])
 
-            # Synchronous 400 validation error must clear active_requests BEFORE responding.
+            # Synchronous 400 validation error must clear active_requests in handler finally without leaking.
             st_400, _ = _http_json(port, "POST", "/v1/embeddings", token, {"input": 123})
             self.assertEqual(st_400, 400)
-            st_post_400, post_400_health = _http_json(port, "GET", "/health", token)
+            st_post_400, post_400_health = _wait_idle_health(port, token)
             self.assertEqual(st_post_400, 200)
             self.assertEqual(post_400_health["active_requests"], 0)
 
             st_ocr_400, _ = _http_json(port, "POST", "/v1/ocr", token, {"image_base64": ""})
             self.assertEqual(st_ocr_400, 400)
-            st_post_ocr, post_ocr_health = _http_json(port, "GET", "/health", token)
+            st_post_ocr, post_ocr_health = _wait_idle_health(port, token)
             self.assertEqual(st_post_ocr, 200)
             self.assertEqual(post_ocr_health["active_requests"], 0)
 
@@ -400,6 +413,249 @@ class ONNXActiveRequestsFenceTests(unittest.TestCase):
             self.assertEqual(final_health.get("active_requests"), 0)
             self.assertIn(ONNX_MODEL_EMBEDDING_ID, final_health.get("loaded_models", []))
             self.assertIn(ONNX_MODEL_RERANKER_ID, final_health.get("loaded_models", []))
+
+
+class _GatedWfileProxy:
+    """Wraps handler.wfile so tests can inspect /health mid-write and mid-flush."""
+
+    def __init__(
+        self,
+        wrapped: Any,
+        write_entered: threading.Event,
+        allow_write: threading.Event,
+        flush_entered: threading.Event,
+        allow_flush: threading.Event,
+    ) -> None:
+        self._wrapped = wrapped
+        self._write_entered = write_entered
+        self._allow_write = allow_write
+        self._flush_entered = flush_entered
+        self._allow_flush = allow_flush
+        self._body_gated = False
+        self._flush_gated = False
+
+    def write(self, data: bytes) -> Any:
+        # Gate on the JSON response body write (after headers have been written).
+        if not self._body_gated and data.startswith(b"{"):
+            self._body_gated = True
+            self._write_entered.set()
+            self._allow_write.wait(timeout=5.0)
+        return self._wrapped.write(data)
+
+    def flush(self) -> Any:
+        if self._body_gated and not self._flush_gated:
+            self._flush_gated = True
+            self._flush_entered.set()
+            self._allow_flush.wait(timeout=5.0)
+        return self._wrapped.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+class ActiveRequestsResponseWriteFenceTests(unittest.TestCase):
+    def _assert_active_during_write_and_flush(
+        self,
+        server: Any,
+        port: int,
+        token: str,
+        post_path: str,
+        post_payload: Dict[str, Any],
+        expected_status: int,
+    ) -> None:
+        write_entered = threading.Event()
+        allow_write = threading.Event()
+        flush_entered = threading.Event()
+        allow_flush = threading.Event()
+        base_handler_cls = server.RequestHandlerClass
+
+        class _GatedHandler(base_handler_cls):  # type: ignore[valid-type,misc]
+            def do_POST(self) -> None:  # noqa: N802
+                self.wfile = _GatedWfileProxy(
+                    self.wfile,
+                    write_entered,
+                    allow_write,
+                    flush_entered,
+                    allow_flush,
+                )
+                super().do_POST()
+
+        server.RequestHandlerClass = _GatedHandler
+        try:
+            result: List[Tuple[int, Dict[str, Any]]] = []
+            errs: List[BaseException] = []
+
+            def _run_post() -> None:
+                try:
+                    result.append(_http_json(port, "POST", post_path, token, post_payload))
+                except BaseException as exc:  # pragma: no cover
+                    errs.append(exc)
+
+            worker = threading.Thread(target=_run_post, daemon=True)
+            worker.start()
+
+            self.assertTrue(write_entered.wait(timeout=5.0), "response body wfile.write never entered")
+            st_mid_write, mid_write_health = _http_json(port, "GET", "/health", token, timeout=1.5)
+            self.assertEqual(st_mid_write, 200)
+            self.assertGreaterEqual(
+                mid_write_health["active_requests"],
+                1,
+                "active_requests dropped to 0 before response body write finished",
+            )
+            allow_write.set()
+
+            self.assertTrue(flush_entered.wait(timeout=5.0), "response wfile.flush never entered")
+            st_mid_flush, mid_flush_health = _http_json(port, "GET", "/health", token, timeout=1.5)
+            self.assertEqual(st_mid_flush, 200)
+            self.assertGreaterEqual(
+                mid_flush_health["active_requests"],
+                1,
+                "active_requests dropped to 0 before wfile.flush finished",
+            )
+            allow_flush.set()
+
+            worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errs, [])
+            self.assertEqual(result[0][0], expected_status)
+
+            st_after, after_health = _wait_idle_health(port, token)
+            self.assertEqual(st_after, 200)
+            self.assertEqual(after_health["active_requests"], 0)
+        finally:
+            allow_write.set()
+            allow_flush.set()
+            server.RequestHandlerClass = base_handler_cls
+
+    def test_sherpa_audio_http_active_requests_stays_elevated_through_write_and_flush(self) -> None:
+        backend = SherpaAudioBackend(use_gpu=False)
+        backend._tts_engine = object()
+        backend._active_model = MODEL_ID_KOKORO_V11
+
+        token = secrets.token_hex(16)
+        server = LoopbackAudioServer(token, backend, idle_seconds=0.0)
+        port = int(server.server_address[1])
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        # Success response (/v1/unload) and error response (/v1/load 400) both keep
+        # active_requests >= 1 through wfile.write + wfile.flush until finally:.
+        self._assert_active_during_write_and_flush(
+            server, port, token, "/v1/unload", {"model": MODEL_ID_FUNASR_NANO}, 200
+        )
+        self._assert_active_during_write_and_flush(
+            server, port, token, "/v1/load", {"model": "unknown-sherpa-model"}, 400
+        )
+
+    def test_mlx_audio_http_active_requests_stays_elevated_through_write_and_flush(self) -> None:
+        backend = MlxAudioBackend()
+        backend._tts_model = object()
+        backend._active_model = MODEL_ID_QWEN3_TTS_CUSTOMVOICE
+
+        token = secrets.token_hex(16)
+        server = LoopbackAudioServer(token, backend, idle_seconds=0.0)
+        port = int(server.server_address[1])
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        self._assert_active_during_write_and_flush(
+            server, port, token, "/v1/unload", {"model": MODEL_ID_QWEN3_ASR_8BIT}, 200
+        )
+        self._assert_active_during_write_and_flush(
+            server, port, token, "/v1/load", {"model": "unsupported-mlx-model"}, 400
+        )
+
+    def test_onnx_server_active_requests_stays_elevated_through_write_and_flush(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = onnx_server.ONNXInferenceRuntime(models_root=Path(tmp))
+            runtime._rerank_bundle = {"model_id": ONNX_MODEL_RERANKER_ID, "provider": "CPUExecutionProvider"}
+            runtime._active_provider = "CPUExecutionProvider"
+
+            token = secrets.token_hex(16)
+            server = onnx_server._ONNXHTTPServer(("127.0.0.1", 0), runtime, token)
+            port = int(server.server_address[1])
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+            thread.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            def _fast_embed(
+                texts: Any,
+                *,
+                dimensions: Any = None,
+                requested_model: Any = None,
+                cancel_check: Any = None,
+            ) -> Dict[str, Any]:
+                _ = (texts, dimensions, requested_model, cancel_check)
+                return {
+                    "object": "list",
+                    "model": ONNX_MODEL_EMBEDDING_ID,
+                    "provider": "CPUExecutionProvider",
+                    "latency_ms": 1,
+                    "data": [{"object": "embedding", "index": 0, "embedding": [1.0, 0.0]}],
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                }
+
+            with mock.patch.object(runtime, "_embed_impl", side_effect=_fast_embed):
+                self._assert_active_during_write_and_flush(
+                    server, port, token, "/v1/embeddings", {"input": ["hello"]}, 200
+                )
+            self._assert_active_during_write_and_flush(
+                server, port, token, "/v1/embeddings", {"input": 123}, 400
+            )
+
+    def test_synchronous_accept_loop_counter_fences_pre_handler_connection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio_backend = SherpaAudioBackend(use_gpu=False)
+            onnx_runtime = onnx_server.ONNXInferenceRuntime(models_root=Path(tmp))
+
+            for label, server in (
+                ("audio", LoopbackAudioServer(secrets.token_hex(16), audio_backend, idle_seconds=0.0)),
+                ("onnx", onnx_server._ONNXHTTPServer(("127.0.0.1", 0), onnx_runtime, secrets.token_hex(16))),
+            ):
+                with self.subTest(server=label):
+                    token = server.bearer_token if label == "audio" else server.auth_token
+                    port = int(server.server_address[1])
+                    pause_first = threading.Event()
+                    first_paused = threading.Event()
+                    release_first = threading.Event()
+                    pause_first.set()
+                    orig_finish = server.finish_request
+
+                    def _gated_finish(request: Any, client_address: Any, _orig: Any = orig_finish) -> None:
+                        if pause_first.is_set():
+                            pause_first.clear()
+                            first_paused.set()
+                            release_first.wait(timeout=5.0)
+                        _orig(request, client_address)
+
+                    server.finish_request = _gated_finish  # type: ignore[method-assign]
+                    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+                    thread.start()
+                    try:
+                        # Open a raw accepted connection whose handler is paused BEFORE
+                        # parse_request / do_POST even runs.
+                        raw_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                        try:
+                            self.assertTrue(first_paused.wait(timeout=5.0))
+                            st_mid, mid_health = _http_json(port, "GET", "/health", token, timeout=1.5)
+                            self.assertEqual(st_mid, 200)
+                            self.assertGreaterEqual(mid_health["active_requests"], 1)
+                        finally:
+                            raw_sock.close()
+                            release_first.set()
+
+                        st_after, after_health = _wait_idle_health(port, token)
+                        self.assertEqual(st_after, 200)
+                        self.assertEqual(after_health["active_requests"], 0)
+                    finally:
+                        release_first.set()
+                        server.shutdown()
+                        server.server_close()
 
 
 if __name__ == "__main__":

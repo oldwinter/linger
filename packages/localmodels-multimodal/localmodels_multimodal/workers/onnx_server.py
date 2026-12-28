@@ -1552,22 +1552,14 @@ class ONNXInferenceRuntime:
         }
 
 
-class _ONNXHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = False
+class _WorkRequestTrackingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer base tracking accepted connections and active work handlers."""
 
-    def __init__(
-        self,
-        server_address: Tuple[str, int],
-        runtime: ONNXInferenceRuntime,
-        auth_token: str,
-    ) -> None:
-        self.runtime = runtime
-        self.auth_token = auth_token
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._work_requests_lock = threading.Lock()
         self._active_work_requests = 0
         self._unclassified_requests: set[int] = set()
-        super().__init__(server_address, _ONNXRequestHandler)
+        super().__init__(*args, **kwargs)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         with self._work_requests_lock:
@@ -1602,6 +1594,21 @@ class _ONNXHTTPServer(ThreadingHTTPServer):
     def active_work_requests(self) -> int:
         with self._work_requests_lock:
             return self._active_work_requests + len(self._unclassified_requests)
+
+
+class _ONNXHTTPServer(_WorkRequestTrackingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        runtime: ONNXInferenceRuntime,
+        auth_token: str,
+    ) -> None:
+        self.runtime = runtime
+        self.auth_token = auth_token
+        super().__init__(server_address, _ONNXRequestHandler)
 
 
 class _ONNXRequestHandler(BaseHTTPRequestHandler):
@@ -1641,8 +1648,10 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(encoded)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(encoded)
+            self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
             return
@@ -1769,22 +1778,13 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         srv: _ONNXHTTPServer = self.server  # type: ignore[assignment]
-        if not self._check_security_and_auth():
-            srv.mark_request_classified(self.connection)
-            return
         srv.begin_work_request(self.connection)
-        work_ended = False
-
-        def _end_work_once() -> None:
-            nonlocal work_ended
-            if not work_ended:
-                work_ended = True
-                srv.end_work_request()
-
-        path = self.path.split("?", 1)[0]
-        runtime: ONNXInferenceRuntime = srv.runtime
-        cancel_check = self._make_cancel_check()
         try:
+            if not self._check_security_and_auth():
+                return
+            path = self.path.split("?", 1)[0]
+            runtime: ONNXInferenceRuntime = srv.runtime
+            cancel_check = self._make_cancel_check()
             if path == "/v1/embeddings":
                 body = self._read_json_body()
                 raw_input = body.get("input")
@@ -1806,7 +1806,6 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                     requested_model=model_name,
                     cancel_check=cancel_check,
                 )
-                _end_work_once()
                 self._send_json(HTTPStatus.OK, res)
                 return
 
@@ -1831,7 +1830,6 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                     requested_model=model_name,
                     cancel_check=cancel_check,
                 )
-                _end_work_once()
                 self._send_json(HTTPStatus.OK, res)
                 return
 
@@ -1867,27 +1865,23 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
                     requested_model=requested_model,
                     cancel_check=cancel_check,
                 )
-                _end_work_once()
                 self._send_json(HTTPStatus.OK, res)
                 return
 
-            _end_work_once()
             self._send_error_json(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Unknown endpoint.")
         except (ClientDisconnectedError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
             return
         except RequestValidationError as exc:
-            _end_work_once()
             self._send_error_json(exc.status, exc.code, exc.message)
         except Exception as exc:
-            _end_work_once()
             self._send_error_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 "INFERENCE_FAILED",
                 f"Local ONNX inference failed: {exc}",
             )
         finally:
-            _end_work_once()
+            srv.end_work_request()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

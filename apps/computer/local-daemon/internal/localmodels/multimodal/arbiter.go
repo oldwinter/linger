@@ -1604,7 +1604,11 @@ func (a *MemoryArbiter) AdmitResident(ctx context.Context, req ResidentAdmission
 		if delta > 0 && projected > a.safeBudgetBytes && enforceCeiling {
 			if !reconciledOnce && len(snap.resSummary.reconcilable) > 0 {
 				reconciledOnce = true
-				if a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable) {
+				reconciled := a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable)
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if reconciled {
 					continue
 				}
 			}
@@ -1919,9 +1923,16 @@ func (a *MemoryArbiter) AdmitLLM(ctx context.Context, req LLMAdmissionRequest) (
 		if projected > a.safeBudgetBytes && (enforceCeiling || hasResidentProviders) {
 			if !reconciledOnce && len(snap.resSummary.reconcilable) > 0 {
 				reconciledOnce = true
-				if a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable) {
+				reconciled := a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable)
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				if reconciled {
 					continue
 				}
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			if !req.DisallowResidentEvict && !evictedOnce && len(snap.resSummary.evictable) > 0 {
 				var projectedAfterEvict uint64
@@ -1929,6 +1940,9 @@ func (a *MemoryArbiter) AdmitLLM(ctx context.Context, req LLMAdmissionRequest) (
 					projectedAfterEvict = projected - snap.resSummary.evictableBytes
 				}
 				if projectedAfterEvict <= a.safeBudgetBytes || !enforceCeiling {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
 					claimed, retryNow, waitCh, claimErr := a.claimEvictionAuthority(snap.version, req.Pinned)
 					if claimErr != nil {
 						return nil, claimErr
@@ -1945,8 +1959,11 @@ func (a *MemoryArbiter) AdmitLLM(ctx context.Context, req LLMAdmissionRequest) (
 					}
 					if claimed {
 						evictedOnce = true
-						evicted, _ := a.runAuthorizedResidentEviction(ctx, snap.resSummary.evictable)
+						evicted, evErr := a.runAuthorizedResidentEviction(ctx, snap.resSummary.evictable)
 						evictedResidents = append(evictedResidents, evicted...)
+						if evErr != nil && ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
 						// Always re-evaluate against a fresh consistent snapshot
 						// after eviction so real remaining resident bytes govern admission.
 						continue
@@ -2953,6 +2970,11 @@ func (a *MemoryArbiter) evictResidentSnapshots(ctx context.Context, targets []re
 		if r.provider.Evict == nil {
 			continue
 		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return evicted, err
+			}
+		}
 		evictCtx, cancel := context.WithTimeout(ctx, a.unloadTimeout)
 		evErr := r.provider.Evict(evictCtx)
 		cancel()
@@ -3189,9 +3211,16 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 		if !reconciledOnce && len(snap.resSummary.reconcilable) > 0 &&
 			((exclusive && minRequired > a.safeBudgetBytes) || (!exclusive && totalBeforeYield > a.safeBudgetBytes)) {
 			reconciledOnce = true
-			if a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable) {
+			reconciled := a.reconcileResidentSnapshots(ctx, snap.resSummary.reconcilable)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if reconciled {
 				continue
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
 		var (
@@ -3217,11 +3246,17 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 				return nil, newArbiterLeaseError(ErrSoftYieldDisallowed, nil, "")
 			}
 			if len(evictableResidents) > 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				if err := a.claimSlotEvictionAuthority(ctx); err != nil {
 					return nil, err
 				}
 				evictedRes, evErr := a.runAuthorizedResidentEviction(ctx, evictableResidents)
 				if evErr != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
 					return nil, newArbiterLeaseError(ErrSoftYieldFailed, evErr, "")
 				}
 				for _, r := range evictableResidents {
@@ -3232,11 +3267,17 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 				didYieldAny = true
 			}
 			if len(unpinned) > 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				if a.isClosed() {
 					return nil, ErrArbiterClosed
 				}
 				yielded, unloadErr := a.unloadModels(ctx, unpinned)
 				if unloadErr != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
 					return nil, newArbiterLeaseError(ErrSoftYieldFailed, unloadErr, "")
 				}
 				for _, m := range unpinned {
@@ -3275,11 +3316,17 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 			projected := totalBeforeYield
 			// First evict conflicting evictable non-LLM resident weights (e.g. ONNX or sibling audio) if needed.
 			if len(evictableResidents) > 0 && projected > a.safeBudgetBytes {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				if err := a.claimSlotEvictionAuthority(ctx); err != nil {
 					return nil, err
 				}
 				evictedRes, evErr := a.runAuthorizedResidentEviction(ctx, evictableResidents)
 				if evErr != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
 					return nil, newArbiterLeaseError(ErrSoftYieldFailed, evErr, "")
 				}
 				for _, r := range evictableResidents {
@@ -3321,11 +3368,17 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 				)
 			}
 			if len(toUnload) > 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				if a.isClosed() {
 					return nil, ErrArbiterClosed
 				}
 				yielded, unloadErr := a.unloadModels(ctx, toUnload)
 				if unloadErr != nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
 					return nil, newArbiterLeaseError(ErrSoftYieldFailed, unloadErr, "")
 				}
 				for _, m := range toUnload {
@@ -3443,6 +3496,11 @@ func (a *MemoryArbiter) unloadModels(ctx context.Context, models []LoadedModelIn
 	}
 	yielded := make([]string, 0, len(models))
 	for _, m := range models {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return yielded, err
+			}
+		}
 		keys := []string{m.ID}
 		if norm := localmodels.NormalizeOMLXModelID(m.ID); norm != "" && norm != m.ID {
 			keys = append(keys, norm)

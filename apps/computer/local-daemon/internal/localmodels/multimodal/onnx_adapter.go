@@ -169,8 +169,9 @@ type onnxWorkerInstance struct {
 	accelEnabled         bool
 	loadedModels         map[string]bool
 	modelLoadGen         map[string]uint64
+	workerEpoch          uint64
 	pendingModels        map[string]int
-	ambiguousModels      map[string]bool
+	uncertainModels      map[string]struct{}
 	reconcileNeeded      map[string]bool
 	reconcileEpoch       uint64
 	reconcileRetryActive bool
@@ -181,9 +182,21 @@ type onnxWorkerInstance struct {
 	reaped               bool
 }
 
+func (w *onnxWorkerInstance) bumpWorkerEpoch() uint64 {
+	if w == nil {
+		return 0
+	}
+	w.workerEpoch++
+	return w.workerEpoch
+}
+
 func (w *onnxWorkerInstance) bumpModelLoadGen(modelID string) uint64 {
+	if w == nil {
+		return 0
+	}
+	w.workerEpoch++
 	trimmed := strings.TrimSpace(modelID)
-	if w == nil || trimmed == "" {
+	if trimmed == "" {
 		return 0
 	}
 	if w.modelLoadGen == nil {
@@ -191,6 +204,36 @@ func (w *onnxWorkerInstance) bumpModelLoadGen(modelID string) uint64 {
 	}
 	w.modelLoadGen[trimmed]++
 	return w.modelLoadGen[trimmed]
+}
+
+func (w *onnxWorkerInstance) markModelUncertain(modelID string) {
+	trimmed := strings.TrimSpace(modelID)
+	if w == nil || trimmed == "" {
+		return
+	}
+	if w.uncertainModels == nil {
+		w.uncertainModels = make(map[string]struct{})
+	}
+	w.uncertainModels[trimmed] = struct{}{}
+}
+
+func (w *onnxWorkerInstance) hasUncertainModels() bool {
+	return w != nil && len(w.uncertainModels) > 0
+}
+
+func (w *onnxWorkerInstance) hasInFlightLocked() bool {
+	if w == nil {
+		return false
+	}
+	if w.inFlight > 0 {
+		return true
+	}
+	for _, count := range w.pendingModels {
+		if count > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *onnxWorkerInstance) closeDrained() {
@@ -1863,7 +1906,7 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			writeONNXProxyError(w, http.StatusBadGateway, "ONNX_UPSTREAM_FAILED", "Local ONNX server response could not be read.")
 			return
 		}
-		completeHTTP = true
+		completeHTTP = callCtx.Err() == nil
 		if upResp.StatusCode == http.StatusOK {
 			var providerProbe struct {
 				Provider string `json:"provider"`
@@ -1874,9 +1917,9 @@ func (a *ONNXAdapter) handleProxyRetrieval(upstreamPath, requiredModelID string)
 			}
 			a.recordModelLoaded(inst, requiredModelID, provider)
 			succeeded = true
-			finishCall(false, true)
+			finishCall(false, completeHTTP)
 		} else {
-			finishCall(true, true)
+			finishCall(true, completeHTTP)
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1923,7 +1966,6 @@ func (a *ONNXAdapter) recordModelLoaded(inst *onnxWorkerInstance, modelID, provi
 			inst.loadedModels = make(map[string]bool)
 		}
 		inst.loadedModels[trimmed] = true
-		delete(inst.ambiguousModels, trimmed)
 		delete(inst.reconcileNeeded, trimmed)
 		inst.bumpModelLoadGen(trimmed)
 	}
@@ -1965,6 +2007,9 @@ func (a *ONNXAdapter) queryWorkerHealth(ctx context.Context, baseURL, token stri
 	if err != nil {
 		return onnxWorkerHealth{}, false
 	}
+	// Use a fresh connection so /health enters Python's single-threaded accept
+	// loop strictly behind any previously written request.
+	req.Close = true
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := a.client.Do(req)
 	if err != nil {
@@ -2029,6 +2074,31 @@ func (a *ONNXAdapter) reconcileModelHealth(
 	modelID string,
 	expectedLoadGen uint64,
 ) bool {
+	if a == nil || inst == nil || strings.TrimSpace(modelID) == "" {
+		return false
+	}
+	a.mu.Lock()
+	if a.closed.Load() ||
+		a.activeInst != inst ||
+		inst.stale || inst.stopping || inst.reaped ||
+		inst.hasInFlightLocked() {
+		a.mu.Unlock()
+		return false
+	}
+	startEpoch := inst.workerEpoch
+	a.mu.Unlock()
+	return a.reconcileModelHealthWithEpoch(ctx, inst, healthURL, healthTok, modelID, expectedLoadGen, startEpoch)
+}
+
+func (a *ONNXAdapter) reconcileModelHealthWithEpoch(
+	ctx context.Context,
+	inst *onnxWorkerInstance,
+	healthURL string,
+	healthTok string,
+	modelID string,
+	expectedLoadGen uint64,
+	startEpoch uint64,
+) bool {
 	trimmed := strings.TrimSpace(modelID)
 	if a == nil || inst == nil || trimmed == "" {
 		return false
@@ -2047,34 +2117,51 @@ func (a *ONNXAdapter) reconcileModelHealth(
 	a.mu.Lock()
 	if !a.closed.Load() &&
 		a.activeInst == inst &&
-		!inst.stale && !inst.stopping && !inst.reaped {
+		!inst.stale && !inst.stopping && !inst.reaped &&
+		!inst.hasInFlightLocked() &&
+		inst.workerEpoch == startEpoch {
 		var curGen uint64
 		if inst.modelLoadGen != nil {
 			curGen = inst.modelLoadGen[trimmed]
 		}
-		if curGen == expectedLoadGen && inst.pendingModels[trimmed] == 0 {
-			isAmbiguous := inst.ambiguousModels != nil && inst.ambiguousModels[trimmed]
-			if isAmbiguous && health.activeRequests == nil {
-				// Fail closed: ambiguous/unanswered dispatch requires an
+		if curGen == expectedLoadGen {
+			if inst.hasUncertainModels() && (health.activeRequests == nil || *health.activeRequests != 0) {
+				// Fail closed: uncertain/unanswered dispatches require an
 				// explicit active_requests==0 fence before /health may clear
 				// conservative residency.
 				a.mu.Unlock()
 				return false
 			}
 			reconciled = true
-			delete(inst.ambiguousModels, trimmed)
-			delete(inst.reconcileNeeded, trimmed)
-			if !health.loadedModels[trimmed] {
-				if inst.loadedModels[trimmed] {
-					delete(inst.loadedModels, trimmed)
-					notifyArbiter = true
+			if health.activeRequests != nil && *health.activeRequests == 0 {
+				inst.uncertainModels = nil
+				for id, loaded := range inst.loadedModels {
+					if loaded && !health.loadedModels[id] {
+						delete(inst.loadedModels, id)
+						notifyArbiter = true
+						if a.loadedModels != nil && a.loadedModels[id] {
+							delete(a.loadedModels, id)
+						}
+						if inst.lastRequestedModel == id {
+							inst.lastRequestedModel = ""
+						}
+					}
 				}
-				if a.loadedModels != nil && a.loadedModels[trimmed] {
-					delete(a.loadedModels, trimmed)
-					notifyArbiter = true
-				}
-				if inst.lastRequestedModel == trimmed {
-					inst.lastRequestedModel = ""
+				inst.reconcileNeeded = nil
+			} else {
+				delete(inst.reconcileNeeded, trimmed)
+				if !health.loadedModels[trimmed] {
+					if inst.loadedModels[trimmed] {
+						delete(inst.loadedModels, trimmed)
+						notifyArbiter = true
+					}
+					if a.loadedModels != nil && a.loadedModels[trimmed] {
+						delete(a.loadedModels, trimmed)
+						notifyArbiter = true
+					}
+					if inst.lastRequestedModel == trimmed {
+						inst.lastRequestedModel = ""
+					}
 				}
 			}
 		}
@@ -2086,31 +2173,53 @@ func (a *ONNXAdapter) reconcileModelHealth(
 	return reconciled
 }
 
-// reconcileWorkerHealth runs a generation-matched /health reconciliation
-// against the active ONNX worker, clearing conservatively retained models only
-// when /health explicitly reports them absent at matching per-model load
-// generations with zero in-flight requests and worker fence.
+// reconcileWorkerHealth runs a post-epoch worker-idle /health reconciliation
+// against the active ONNX worker, skipping targets with pending/in-flight
+// requests and clearing conservatively retained models only when /health
+// explicitly reports them absent at the exact matching workerEpoch and
+// per-model load generations with zero in-flight requests and active_requests
+// fence whenever uncertainModels is non-empty.
 func (a *ONNXAdapter) reconcileWorkerHealth(ctx context.Context) bool {
 	if a == nil {
 		return false
 	}
 	a.mu.Lock()
 	inst := a.activeInst
-	if a.closed.Load() || inst == nil || inst.stale || inst.stopping || inst.reaped || strings.TrimSpace(inst.serverURL) == "" {
+	if a.closed.Load() || inst == nil || inst.stale || inst.stopping || inst.reaped ||
+		strings.TrimSpace(inst.serverURL) == "" ||
+		inst.hasInFlightLocked() {
 		a.mu.Unlock()
 		return false
 	}
 	healthURL := inst.serverURL
 	healthTok := inst.serverToken
-	expectedGens := make(map[string]uint64, len(inst.loadedModels))
-	for id, isLoaded := range inst.loadedModels {
-		if !isLoaded || strings.TrimSpace(id) == "" {
-			continue
+	startEpoch := inst.workerEpoch
+	expectedGens := make(map[string]uint64, len(inst.loadedModels)+len(inst.uncertainModels)+len(inst.reconcileNeeded))
+	recordGen := func(id string) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			return
+		}
+		if _, dup := expectedGens[trimmed]; dup {
+			return
 		}
 		if inst.modelLoadGen != nil {
-			expectedGens[id] = inst.modelLoadGen[id]
+			expectedGens[trimmed] = inst.modelLoadGen[trimmed]
 		} else {
-			expectedGens[id] = 0
+			expectedGens[trimmed] = 0
+		}
+	}
+	for id, isLoaded := range inst.loadedModels {
+		if isLoaded {
+			recordGen(id)
+		}
+	}
+	for id := range inst.uncertainModels {
+		recordGen(id)
+	}
+	for id, needed := range inst.reconcileNeeded {
+		if needed {
+			recordGen(id)
 		}
 	}
 	a.mu.Unlock()
@@ -2125,29 +2234,31 @@ func (a *ONNXAdapter) reconcileWorkerHealth(ctx context.Context) bool {
 		return false
 	}
 	var (
-		reconciled      bool
-		notifyArbiter   bool
-		skippedUnfenced bool
+		reconciled    bool
+		notifyArbiter bool
 	)
 	a.mu.Lock()
 	if !a.closed.Load() &&
 		a.activeInst == inst &&
-		!inst.stale && !inst.stopping && !inst.reaped {
+		!inst.stale && !inst.stopping && !inst.reaped &&
+		!inst.hasInFlightLocked() &&
+		inst.workerEpoch == startEpoch {
+		if inst.hasUncertainModels() && (health.activeRequests == nil || *health.activeRequests != 0) {
+			a.mu.Unlock()
+			return false
+		}
+		if health.activeRequests != nil && *health.activeRequests == 0 {
+			inst.uncertainModels = nil
+		}
 		for id, expGen := range expectedGens {
 			var curGen uint64
 			if inst.modelLoadGen != nil {
 				curGen = inst.modelLoadGen[id]
 			}
-			if curGen != expGen || inst.pendingModels[id] > 0 {
-				continue
-			}
-			isAmbiguous := inst.ambiguousModels != nil && inst.ambiguousModels[id]
-			if isAmbiguous && health.activeRequests == nil {
-				skippedUnfenced = true
+			if curGen != expGen {
 				continue
 			}
 			reconciled = true
-			delete(inst.ambiguousModels, id)
 			delete(inst.reconcileNeeded, id)
 			if !health.loadedModels[id] {
 				if inst.loadedModels[id] {
@@ -2163,12 +2274,15 @@ func (a *ONNXAdapter) reconcileWorkerHealth(ctx context.Context) bool {
 				}
 			}
 		}
+		if health.activeRequests != nil && *health.activeRequests == 0 {
+			inst.reconcileNeeded = nil
+		}
 	}
 	a.mu.Unlock()
 	if notifyArbiter {
 		a.notifyArbiterResidentChanged()
 	}
-	return reconciled && !skippedUnfenced
+	return reconciled
 }
 
 func (a *ONNXAdapter) reconcileResidentHealth(ctx context.Context) bool {
@@ -2178,18 +2292,9 @@ func (a *ONNXAdapter) reconcileResidentHealth(ctx context.Context) bool {
 	a.mu.Lock()
 	inst := a.activeInst
 	if a.closed.Load() || inst == nil || inst.stale || inst.stopping || inst.reaped ||
-		strings.TrimSpace(inst.serverURL) == "" || len(inst.reconcileNeeded) == 0 {
-		a.mu.Unlock()
-		return false
-	}
-	anyIdleReconcilable := false
-	for id := range inst.reconcileNeeded {
-		if inst.pendingModels[id] == 0 {
-			anyIdleReconcilable = true
-			break
-		}
-	}
-	if !anyIdleReconcilable {
+		strings.TrimSpace(inst.serverURL) == "" ||
+		len(inst.reconcileNeeded) == 0 ||
+		inst.hasInFlightLocked() {
 		a.mu.Unlock()
 		return false
 	}
@@ -2200,9 +2305,15 @@ func (a *ONNXAdapter) reconcileResidentHealth(ctx context.Context) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return false
+	}
 	probeCtx, cancel := context.WithTimeout(ctx, onnxPreEvictHealthTimeout)
 	defer cancel()
 	_ = a.reconcileWorkerHealth(probeCtx)
+	if ctx.Err() != nil {
+		return false
+	}
 	a.mu.Lock()
 	curBreakdown, _ := a.residentMemoryBreakdownLocked()
 	curBytes := curBreakdown.TotalBytes
@@ -2245,7 +2356,7 @@ func (a *ONNXAdapter) scheduleHealthReconcileRetry(inst *onnxWorkerInstance) {
 			500 * time.Millisecond,
 			1 * time.Second,
 		}
-		for cycle := 0; cycle < 2; cycle++ {
+		for {
 			for _, delay := range backoffs {
 				timer := time.NewTimer(delay)
 				select {
@@ -2262,9 +2373,13 @@ func (a *ONNXAdapter) scheduleHealthReconcileRetry(inst *onnxWorkerInstance) {
 					a.activeInst == inst &&
 					!inst.stale && !inst.stopping && !inst.reaped &&
 					len(inst.reconcileNeeded) > 0
+				busy := inst.hasInFlightLocked()
 				a.mu.Unlock()
 				if !stillValid {
 					return
+				}
+				if busy {
+					continue
 				}
 				if a.reconcileWorkerHealth(closeCtx) {
 					a.mu.Lock()
@@ -2466,6 +2581,8 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 						active.pendingModels[trimmedModel]++
 						active.lastRequestedModel = trimmedModel
 						active.bumpModelLoadGen(trimmedModel)
+					} else {
+						active.bumpWorkerEpoch()
 					}
 				}
 				a.stopIdleTimerLocked()
@@ -2532,6 +2649,8 @@ func (a *ONNXAdapter) acquireServerForModel(ctx context.Context, targetModelID s
 						active.pendingModels[trimmedModel]++
 						active.lastRequestedModel = trimmedModel
 						active.bumpModelLoadGen(trimmedModel)
+					} else {
+						active.bumpWorkerEpoch()
 					}
 				}
 				a.stopIdleTimerLocked()
@@ -2649,6 +2768,7 @@ func (a *ONNXAdapter) releaseCallWithReconcile(inst *onnxWorkerInstance, modelID
 		healthURL            string
 		healthTok            string
 		expectedLoadGen      uint64
+		startEpoch           uint64
 	)
 	trimmedModel := strings.TrimSpace(modelID)
 	a.mu.Lock()
@@ -2674,27 +2794,39 @@ func (a *ONNXAdapter) releaseCallWithReconcile(inst *onnxWorkerInstance, modelID
 		if reconcileHealth && !a.closed.Load() && inst != nil && trimmedModel != "" &&
 			!inst.stale && !inst.stopping && !inst.reaped &&
 			strings.TrimSpace(inst.serverURL) != "" {
+			if inst.loadedModels == nil {
+				inst.loadedModels = make(map[string]bool)
+			}
+			inst.loadedModels[trimmedModel] = true
+			if a.loadedModels == nil {
+				a.loadedModels = make(map[string]bool)
+			}
+			a.loadedModels[trimmedModel] = true
+			// Advance both workerEpoch and modelLoadGen on every dispatch
+			// failure/cancel/timeout so any /health probe captured before or
+			// during this POST is guaranteed rejected.
+			expectedLoadGen = inst.bumpModelLoadGen(trimmedModel)
+			startEpoch = inst.workerEpoch
 			if inst.reconcileNeeded == nil {
 				inst.reconcileNeeded = make(map[string]bool)
 			}
 			inst.reconcileNeeded[trimmedModel] = true
 			inst.reconcileEpoch++
 			if !completeHTTPResp {
-				if inst.ambiguousModels == nil {
-					inst.ambiguousModels = make(map[string]bool)
-				}
-				inst.ambiguousModels[trimmedModel] = true
+				inst.markModelUncertain(trimmedModel)
 			}
-			if inst.pendingModels[trimmedModel] == 0 {
+			if !inst.hasInFlightLocked() {
 				needsHealthReconcile = true
 				healthURL = inst.serverURL
 				healthTok = inst.serverToken
-				if inst.modelLoadGen != nil {
-					expectedLoadGen = inst.modelLoadGen[trimmedModel]
-				}
 			} else {
 				needsDeferredRetry = true
 			}
+		} else if !reconcileHealth && !a.closed.Load() && inst != nil &&
+			!inst.stale && !inst.stopping && !inst.reaped &&
+			strings.TrimSpace(inst.serverURL) != "" &&
+			len(inst.reconcileNeeded) > 0 {
+			needsDeferredRetry = true
 		}
 	} else if !a.closed.Load() && inst != nil && inst.stale && inst.inFlight == 0 && !inst.stopping {
 		a.markStoppingLocked(inst)
@@ -2714,7 +2846,7 @@ func (a *ONNXAdapter) releaseCallWithReconcile(inst *onnxWorkerInstance, modelID
 		return
 	}
 	if needsHealthReconcile {
-		if !a.reconcileModelHealth(context.Background(), inst, healthURL, healthTok, trimmedModel, expectedLoadGen) {
+		if !a.reconcileModelHealthWithEpoch(context.Background(), inst, healthURL, healthTok, trimmedModel, expectedLoadGen, startEpoch) {
 			a.scheduleHealthReconcileRetry(inst)
 		}
 		return
@@ -2962,6 +3094,7 @@ func (a *ONNXAdapter) startServerLocked(
 		accelEnabled:       hardwareAccelEnabled,
 		loadedModels:       make(map[string]bool),
 		modelLoadGen:       loadGen,
+		workerEpoch:        1,
 		pendingModels:      pending,
 		lastRequestedModel: strings.TrimSpace(targetModelID),
 	}
