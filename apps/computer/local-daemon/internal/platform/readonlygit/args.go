@@ -34,14 +34,8 @@ type Prepared struct {
 	prefix []string
 }
 
-// Prepare enumerates repo-local filter and diff drivers once for the target
-// worktree and allowlisted globalArgs (--no-pager, --literal-pathspecs, and
-// -C <dir>), failing closed on any other global option or dangling -C.
-func Prepare(ctx context.Context, dir string, env, globalArgs []string) (*Prepared, error) {
-	if err := validateGlobalArgs(globalArgs); err != nil {
-		return nil, err
-	}
-	prefix := []string{
+func baseHardenedPrefix() []string {
+	return []string{
 		"--no-pager", "--no-optional-locks",
 		"-c", "core.fsmonitor=false",
 		"-c", "diff.external=",
@@ -55,7 +49,16 @@ func Prepare(ctx context.Context, dir string, env, globalArgs []string) (*Prepar
 		"-c", "gpg.ssh.program=false",
 		"-c", "gpg.x509.program=false",
 	}
-	prefix = append(prefix, globalArgs...)
+}
+
+// Prepare enumerates repo-local filter and diff drivers once for the target
+// worktree and allowlisted globalArgs (--no-pager, --literal-pathspecs, and
+// -C <dir>), failing closed on any other global option or dangling -C.
+func Prepare(ctx context.Context, dir string, env, globalArgs []string) (*Prepared, error) {
+	if err := validateGlobalArgs(globalArgs); err != nil {
+		return nil, err
+	}
+	prefix := append(baseHardenedPrefix(), globalArgs...)
 	// List names only. Unlike --get-regexp, an empty result still exits zero.
 	query := append([]string(nil), prefix...)
 	query = append(query, "config", "--includes", "--null", "--name-only", "--list")
@@ -84,8 +87,8 @@ func Prepare(ctx context.Context, dir string, env, globalArgs []string) (*Prepar
 // Args validates a read-only Git subcommand invocation and returns the hardened
 // argument slice using this Prepared configuration prefix.
 func (p *Prepared) Args(subcommandArgs []string) ([]string, error) {
-	if p == nil {
-		return nil, errors.New("prepared readonlygit configuration is nil")
+	if p == nil || len(p.prefix) == 0 {
+		return nil, errors.New("prepared readonlygit configuration is uninitialized")
 	}
 	sub, err := validateSubcommandArgs(subcommandArgs)
 	if err != nil {
@@ -103,11 +106,62 @@ func (p *Prepared) Args(subcommandArgs []string) ([]string, error) {
 	return append(out, subcommandArgs[1:]...), nil
 }
 
+// IndexOnlyArgs validates a pure index-read Git command (currently only
+// ls-files with index-only flags) and allowlisted globalArgs (--no-pager,
+// --literal-pathspecs, and -C <dir>), returning the shared hardened prefix
+// without running worktree driver discovery.
+func IndexOnlyArgs(globalArgs []string, subcommand string, subArgs ...string) ([]string, error) {
+	if err := validateGlobalArgs(globalArgs); err != nil {
+		return nil, err
+	}
+	subcommandArgs := make([]string, 0, 1+len(subArgs))
+	subcommandArgs = append(subcommandArgs, subcommand)
+	subcommandArgs = append(subcommandArgs, subArgs...)
+	sub, err := validateSubcommandArgs(subcommandArgs)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateIndexOnlyCommand(sub, subArgs); err != nil {
+		return nil, err
+	}
+	base := baseHardenedPrefix()
+	out := make([]string, 0, len(base)+len(globalArgs)+len(subcommandArgs))
+	out = append(out, base...)
+	out = append(out, globalArgs...)
+	out = append(out, subcommandArgs...)
+	return out, nil
+}
+
+func validateIndexOnlyCommand(sub string, subArgs []string) error {
+	if sub != "ls-files" {
+		return fmt.Errorf("unsupported index-only read-only git subcommand %q", sub)
+	}
+	// Restrict ls-files flags to pure index-read options so callers cannot
+	// trigger worktree clean filters (for example via -m or --modified).
+	for _, arg := range subArgs {
+		if arg == "--" {
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			continue
+		}
+		switch arg {
+		case "-z", "-c", "--cached", "--full-name", "--deduplicate":
+		default:
+			return fmt.Errorf("unsupported index-only ls-files flag %q", arg)
+		}
+	}
+	return nil
+}
+
 func validateSubcommandArgs(subcommandArgs []string) (string, error) {
 	if len(subcommandArgs) == 0 {
 		return "", errors.New("missing git subcommand")
 	}
 	sub := subcommandArgs[0]
+	if strings.TrimSpace(sub) == "" {
+		return "", errors.New("missing git subcommand")
+	}
 	if strings.HasPrefix(sub, "-") {
 		return "", errors.New("unexpected git option before subcommand")
 	}

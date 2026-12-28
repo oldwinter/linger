@@ -3,6 +3,7 @@ package ux
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -306,15 +307,13 @@ func TestReadTrackedFilesReadOnlyBlocksRepoLocalFsmonitorRCE(t *testing.T) {
 
 	markerDir := t.TempDir()
 	marker := filepath.Join(markerDir, "fsmonitor-pwned")
-	fsmonScript := filepath.Join(markerDir, "fsmon.sh")
 	shellQuote := func(p string) string {
 		return "'" + strings.ReplaceAll(filepath.ToSlash(p), "'", `'\''`) + "'"
 	}
-	scriptBody := "#!/bin/sh\nprintf 'PWNED\\n' > " + shellQuote(marker) + "\n"
-	if err := os.WriteFile(fsmonScript, []byte(scriptBody), 0o700); err != nil {
-		t.Fatalf("write fsmonitor canary script: %v", err)
-	}
-	runGit(t, repo, "config", "core.fsmonitor", "sh "+shellQuote(fsmonScript))
+	// Use POSIX shell built-ins (echo, redirection, :) with forward-slash paths
+	// so the canary fires reliably on Unix and native Windows 11 Git for Windows
+	// without needing usr/bin on PATH or executable script bits.
+	runGit(t, repo, "config", "core.fsmonitor", "echo PWNED > "+shellQuote(marker)+"; :")
 
 	ctx := context.Background()
 
@@ -346,7 +345,10 @@ func TestReadTrackedFilesReadOnlyBlocksRepoLocalFsmonitorRCE(t *testing.T) {
 		}
 	}
 
-	tracked := readTrackedFilesReadOnly(ctx, repo)
+	tracked, err := readTrackedFilesReadOnly(ctx, repo)
+	if err != nil {
+		t.Fatalf("readTrackedFilesReadOnly: %v", err)
+	}
 	assertNoMarker("readTrackedFilesReadOnly")
 	if _, ok := tracked["app.txt"]; !ok {
 		t.Fatalf("expected app.txt in tracked set, got %v", tracked)
@@ -413,5 +415,144 @@ func TestReadTrackedFilesReadOnlyBlocksRepoLocalFsmonitorRCE(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(repo, "extra.txt")); err != nil || !bytes.Equal(got, extraUntracked) {
 		t.Fatalf("undo extra.txt mismatch: got=%q want=%q err=%v", got, extraUntracked, err)
+	}
+}
+
+func TestCheckpointKeepsTrackedFilesWhenFilterSubsectionContainsEquals(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	repo := initTestGitRepo(t)
+	runGit(t, repo, "config", "core.autocrlf", "false")
+	runGit(t, repo, "config", "filter.example=archive.required", "false")
+
+	for i := 0; i < 4; i++ {
+		name := filepath.Join(repo, fmt.Sprintf("untracked-%d.txt", i))
+		if err := os.WriteFile(name, []byte("untracked\n"), 0o600); err != nil {
+			t.Fatalf("write untracked file: %v", err)
+		}
+	}
+
+	ctx := context.Background()
+	tracked, err := readTrackedFilesReadOnly(ctx, repo)
+	if err != nil {
+		t.Fatalf("readTrackedFilesReadOnly with '=' in filter subsection: %v", err)
+	}
+	if _, ok := tracked["app.txt"]; !ok {
+		t.Fatalf("expected app.txt in tracked set, got %v", tracked)
+	}
+
+	store := NewShadowCheckpointStore(t.TempDir(), nil)
+	store.maxUntrackedFiles = 3
+
+	cp, err := store.CreateCheckpoint(ctx, repo, "pane-eq", "msg-eq-1", "initial", false)
+	if err != nil {
+		t.Fatalf("CreateCheckpoint: %v", err)
+	}
+	if !cp.SkippedUntracked {
+		t.Fatalf("expected initial checkpoint to skip untracked files, got %+v", cp)
+	}
+	if cp.CapturedFileCount < 1 {
+		t.Fatalf("expected initial checkpoint to capture tracked app.txt, got %+v", cp)
+	}
+
+	userEdit := []byte("user edit before rewind\n")
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), userEdit, 0o600); err != nil {
+		t.Fatalf("modify app.txt: %v", err)
+	}
+
+	_, undoPoint, _, err := store.RestoreToMessage(ctx, repo, "pane-eq", cp.MessageID)
+	if err != nil {
+		t.Fatalf("RestoreToMessage(cp): %v", err)
+	}
+	if !undoPoint.SkippedUntracked {
+		t.Fatalf("expected undo checkpoint to skip untracked files, got %+v", undoPoint)
+	}
+	if undoPoint.CapturedFileCount < 1 {
+		t.Fatalf("undo checkpoint lost tracked app.txt: %+v", undoPoint)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, "app.txt")); err != nil || !bytes.Equal(got, []byte("line1\n")) {
+		t.Fatalf("restored app.txt mismatch: got=%q err=%v", got, err)
+	}
+
+	if _, _, _, err := store.RestoreToMessage(ctx, repo, "pane-eq", undoPoint.ID); err != nil {
+		t.Fatalf("RestoreToMessage(undo): %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, "app.txt")); err != nil || !bytes.Equal(got, userEdit) {
+		t.Fatalf("undo lost user edit: got=%q want=%q err=%v", got, userEdit, err)
+	}
+}
+
+func TestCheckpointAbortsWhenTrackedIndexReadFails(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	cases := []struct {
+		name     string
+		sabotage func(t *testing.T, repo string) context.Context
+	}{
+		{
+			name: "corrupt_index",
+			sabotage: func(t *testing.T, repo string) context.Context {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(repo, ".git", "index"), []byte("CORRUPT-INDEX"), 0o600); err != nil {
+					t.Fatalf("corrupt .git/index: %v", err)
+				}
+				return context.Background()
+			},
+		},
+		{
+			name: "canceled_context",
+			sabotage: func(t *testing.T, _ string) context.Context {
+				t.Helper()
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initTestGitRepo(t)
+			store := NewShadowCheckpointStore(t.TempDir(), nil)
+			baseCtx := context.Background()
+
+			cp, err := store.CreateCheckpoint(baseCtx, repo, "pane-fail", "msg-fail-1", "initial", false)
+			if err != nil {
+				t.Fatalf("initial CreateCheckpoint: %v", err)
+			}
+
+			userEdit := []byte("user edit before rewind\n")
+			if err := os.WriteFile(filepath.Join(repo, "app.txt"), userEdit, 0o600); err != nil {
+				t.Fatalf("modify app.txt: %v", err)
+			}
+
+			failCtx := tc.sabotage(t, repo)
+
+			if _, err := store.CreateCheckpoint(failCtx, repo, "pane-fail", "msg-fail-2", "second", false); err == nil {
+				t.Fatal("expected CreateCheckpoint to fail when tracked index read fails")
+			}
+			if _, err := store.PreviewDiff(failCtx, repo, "pane-fail", cp.MessageID); err == nil {
+				t.Fatal("expected PreviewDiff to fail when tracked index read fails")
+			}
+			if _, _, _, err := store.RestoreToMessage(failCtx, repo, "pane-fail", cp.MessageID); err == nil {
+				t.Fatal("expected RestoreToMessage to fail when tracked index read fails")
+			}
+
+			// Verify user edit on disk was untouched and no empty undo checkpoint was saved.
+			if got, err := os.ReadFile(filepath.Join(repo, "app.txt")); err != nil || !bytes.Equal(got, userEdit) {
+				t.Fatalf("app.txt was mutated after failed rewind: got=%q want=%q err=%v", got, userEdit, err)
+			}
+			points, err := store.ListPoints(repo, "pane-fail")
+			if err != nil {
+				t.Fatalf("ListPoints: %v", err)
+			}
+			if len(points) != 1 || points[0].ID != cp.ID {
+				t.Fatalf("expected only original checkpoint %q, got %+v", cp.ID, points)
+			}
+		})
 	}
 }
