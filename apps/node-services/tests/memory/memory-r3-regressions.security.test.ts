@@ -403,7 +403,7 @@ describe("Memory R3 regressions for Codex R2 findings (#2982)", () => {
         await expect(
           readJsonFile(readTarget, { rootDir: root }),
         ).rejects.toBeInstanceOf(UnsafeDirectoryError);
-        expect(openCount).toBe(1);
+        expect(openCount).toBe(0);
       } finally {
         lstatSpy.mockRestore();
         openSpy.mockRestore();

@@ -57,6 +57,18 @@ export function hasFileIdentity(stat: {
   );
 }
 
+export function sameFileIdentity(
+  left: { readonly dev?: bigint; readonly ino?: bigint },
+  right: { readonly dev?: bigint; readonly ino?: bigint },
+): boolean {
+  return (
+    hasFileIdentity(left) &&
+    hasFileIdentity(right) &&
+    left.dev === right.dev &&
+    left.ino === right.ino
+  );
+}
+
 // Optional Windows drive-letter prefix, including extended-length \\?\C:\ and \\.\C:\ forms.
 const WINDOWS_DRIVE_PREFIX_RE =
   /^(?:(?:\\\\|\/\/)[?.](?:\\|\/))?[A-Za-z]:(?:[\\/]|$)/u;
@@ -388,35 +400,15 @@ async function verifyCanonicalEntry(
       }
       assertSingleLinkRegularFile(canonicalMetadata, errorMessage);
     }
-    if (
-      typeof metadata.dev !== "bigint" ||
-      typeof metadata.ino !== "bigint" ||
-      typeof canonicalMetadata.dev !== "bigint" ||
-      typeof canonicalMetadata.ino !== "bigint" ||
-      metadata.dev !== canonicalMetadata.dev ||
-      metadata.ino !== canonicalMetadata.ino
-    ) {
+    if (!sameFileIdentity(metadata, canonicalMetadata)) {
       throw new UnsafeDirectoryError(errorMessage);
     }
-    const metaHasId = hasFileIdentity(metadata);
-    const canonicalHasId = hasFileIdentity(canonicalMetadata);
-    if (metaHasId !== canonicalHasId) {
-      throw new UnsafeDirectoryError(errorMessage);
-    }
-    const sameFileIdentity =
-      metaHasId &&
-      canonicalHasId &&
-      metadata.dev === canonicalMetadata.dev &&
-      metadata.ino === canonicalMetadata.ino;
     const resolvedName = path.basename(resolved);
     const canonicalName = path.basename(canonical);
     const allowShortName =
-      process.platform === "win32" &&
-      sameFileIdentity &&
-      isWindowsShortName(resolvedName);
+      process.platform === "win32" && isWindowsShortName(resolvedName);
     const allowDarwinCaseFold =
       process.platform === "darwin" &&
-      sameFileIdentity &&
       canonicalName.toLowerCase() === resolvedName.toLowerCase();
     if (
       !allowShortName &&

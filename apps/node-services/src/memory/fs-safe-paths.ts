@@ -21,8 +21,11 @@ import {
   hasFileIdentity,
   hasUnsafeAlternateDataStream,
   isNonLinkReadlinkError,
+  sameFileIdentity,
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
+
+export { sameFileIdentity };
 
 /** Maximum bytes safe JSON readers/writers allow by default for state files. */
 export const MAX_RECOVERABLE_JSON_BYTES = 16 * 1024 * 1024;
@@ -486,18 +489,6 @@ export async function readHandleBounded(
   }
   if (totalBytes === 0) return Buffer.alloc(0);
   return Buffer.concat(chunks, totalBytes);
-}
-
-export function sameFileIdentity(
-  left: BigIntStats,
-  right: BigIntStats,
-): boolean {
-  return (
-    hasFileIdentity(left) &&
-    hasFileIdentity(right) &&
-    left.dev === right.dev &&
-    left.ino === right.ino
-  );
 }
 
 async function isConcurrentRegularReplace(

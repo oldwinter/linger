@@ -13,7 +13,12 @@ import {
   hasUnsafeAlternateDataStream,
   UnsafeDirectoryError,
 } from "./filesystem-lock.js";
-import { TempCleanupError, unlinkTempFileVerified } from "./fs-safe-ops.js";
+import {
+  combineTempCleanupError,
+  resolveOperationErrorWithCleanup,
+  TempCleanupError,
+  unlinkTempFileVerified,
+} from "./fs-safe-ops.js";
 import {
   createFileTooLargeError,
   MAX_COLLECTION_JSON_BYTES,
@@ -107,6 +112,7 @@ async function writeTempFileSynced(
   let closed = false;
   let completed = false;
   let primaryError: unknown;
+  let cleanupError: unknown;
   try {
     tempStat = await handle.stat({ bigint: true });
     assertSingleLinkRegularFile(tempStat, message);
@@ -126,23 +132,25 @@ async function writeTempFileSynced(
     return tempStat;
   } catch (error) {
     primaryError = error;
-    throw error;
   } finally {
     if (!closed) {
       await handle.close().catch(() => undefined);
     }
     if (!completed) {
-      await unlinkTempFileVerified({
-        temporary,
-        expectedCanonicalDir:
-          options?.expectedCanonicalDir ?? path.dirname(temporary),
-        ...(tempStat ? { expectedStat: tempStat } : {}),
-        message,
-      }).catch((cleanupError: unknown) => {
-        if (primaryError === undefined) throw cleanupError;
-      });
+      try {
+        await unlinkTempFileVerified({
+          temporary,
+          expectedCanonicalDir:
+            options?.expectedCanonicalDir ?? path.dirname(temporary),
+          ...(tempStat ? { expectedStat: tempStat } : {}),
+          message,
+        });
+      } catch (error) {
+        cleanupError = error;
+      }
     }
   }
+  throw resolveOperationErrorWithCleanup(primaryError, cleanupError);
 }
 
 async function verifyTempFileBeforePublish(
@@ -170,15 +178,13 @@ async function renameAtomicVerified(params: {
   readonly destCanonicalDir: string;
   readonly destLeafName: string;
   readonly destPath?: string;
-  readonly destReverify?: () => Promise<void>;
+  readonly destReverify: () => Promise<void>;
   readonly message: string;
 }): Promise<void> {
   let delayMs = WINDOWS_RENAME_INITIAL_DELAY_MS;
   for (let attempt = 1; ; attempt += 1) {
     assertDirectoryLock();
-    if (params.destReverify) {
-      await params.destReverify();
-    }
+    await params.destReverify();
     await verifyTempFileBeforePublish(
       params.temporary,
       params.tempCanonicalDir,
@@ -243,6 +249,7 @@ export async function markMemoryChanged(
   );
   let renamed = false;
   let primaryError: unknown;
+  let cleanupError: unknown;
   try {
     await renameAtomicVerified({
       temporary,
@@ -270,18 +277,22 @@ export async function markMemoryChanged(
     renamed = true;
   } catch (error) {
     primaryError = error;
-    throw error;
   } finally {
     if (!renamed) {
-      await unlinkTempFileVerified({
-        temporary,
-        expectedCanonicalDir: canonicalDir,
-        expectedStat: tempStat,
-        message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
-      }).catch((cleanupError: unknown) => {
-        if (primaryError === undefined) throw cleanupError;
-      });
+      try {
+        await unlinkTempFileVerified({
+          temporary,
+          expectedCanonicalDir: canonicalDir,
+          expectedStat: tempStat,
+          message: UNSAFE_MEMORY_OUTPUT_MESSAGE,
+        });
+      } catch (error) {
+        cleanupError = error;
+      }
     }
+  }
+  if (!renamed) {
+    throw resolveOperationErrorWithCleanup(primaryError, cleanupError);
   }
 }
 
@@ -332,6 +343,7 @@ async function writeAtomicPayload(
   });
   let renamed = false;
   let primaryError: unknown;
+  let cleanupError: unknown;
   try {
     await renameAtomicVerified({
       temporary,
@@ -340,40 +352,40 @@ async function writeAtomicPayload(
       destCanonicalDir: canonicalDir,
       destLeafName: leafName,
       destPath: options.preserveDestinationPath ? filePath : target,
-      ...(options.preserveDestinationPath
-        ? {
-            destReverify: async () => {
-              const rechecked = await resolveSafeParentForOperation(filePath, {
-                rootDir: options.rootDir,
-                createParents: false,
-                message,
-              });
-              if (
-                comparablePath(rechecked.canonicalDir) !==
-                comparablePath(canonicalDir)
-              ) {
-                throw new UnsafeDirectoryError(message);
-              }
-            },
-          }
-        : {}),
+      destReverify: async () => {
+        const rechecked = await resolveSafeParentForOperation(filePath, {
+          rootDir: options.rootDir,
+          createParents: false,
+          message,
+        });
+        if (
+          comparablePath(rechecked.canonicalDir) !==
+          comparablePath(canonicalDir)
+        ) {
+          throw new UnsafeDirectoryError(message);
+        }
+      },
       message,
     });
     renamed = true;
   } catch (error) {
     primaryError = error;
-    throw error;
   } finally {
     if (!renamed) {
-      await unlinkTempFileVerified({
-        temporary,
-        expectedCanonicalDir: stagingCanonicalDir,
-        expectedStat: tempStat,
-        message,
-      }).catch((cleanupError: unknown) => {
-        if (primaryError === undefined) throw cleanupError;
-      });
+      try {
+        await unlinkTempFileVerified({
+          temporary,
+          expectedCanonicalDir: stagingCanonicalDir,
+          expectedStat: tempStat,
+          message,
+        });
+      } catch (error) {
+        cleanupError = error;
+      }
     }
+  }
+  if (!renamed) {
+    throw resolveOperationErrorWithCleanup(primaryError, cleanupError);
   }
 }
 
@@ -589,6 +601,7 @@ async function preserveCorruptSnapshot(
   let tempWritten = false;
   let result: string | undefined;
   let primaryError: UnsafeDirectoryError | TempCleanupError | undefined;
+  let caughtError: unknown;
   let deferredCleanupError: Error | undefined;
   try {
     if (
@@ -678,6 +691,7 @@ async function preserveCorruptSnapshot(
     }
   } catch (error) {
     assertDirectoryLock();
+    caughtError = error;
     if (
       error instanceof UnsafeDirectoryError ||
       error instanceof TempCleanupError
@@ -697,7 +711,11 @@ async function preserveCorruptSnapshot(
         });
       } catch (error) {
         deferredCleanupError =
-          error instanceof Error ? error : new Error(String(error));
+          caughtError !== undefined && error instanceof TempCleanupError
+            ? combineTempCleanupError(caughtError, error)
+            : error instanceof Error
+              ? error
+              : new Error(String(error));
       }
     }
   }

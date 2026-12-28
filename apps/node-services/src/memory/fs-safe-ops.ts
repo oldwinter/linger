@@ -35,8 +35,18 @@ export interface SafeFilePathOptions {
 
 export class TempCleanupError extends Error {
   readonly code?: string;
+  readonly primaryError?: unknown;
+  readonly cleanupError?: unknown;
 
-  constructor(message: string, options?: { cause?: unknown; code?: string }) {
+  constructor(
+    message: string,
+    options?: {
+      cause?: unknown;
+      code?: string;
+      primaryError?: unknown;
+      cleanupError?: unknown;
+    },
+  ) {
     super(
       message,
       options?.cause !== undefined ? { cause: options.cause } : undefined,
@@ -45,7 +55,50 @@ export class TempCleanupError extends Error {
     if (options?.code !== undefined) {
       this.code = options.code;
     }
+    if (options?.primaryError !== undefined) {
+      this.primaryError = options.primaryError;
+    }
+    if (options?.cleanupError !== undefined) {
+      this.cleanupError = options.cleanupError;
+    }
   }
+}
+
+function toError(value: unknown): Error {
+  if (value instanceof Error) return value;
+  if (typeof value === "string") return new Error(value);
+  return new Error("Unknown error", { cause: value });
+}
+
+export function combineTempCleanupError(
+  primaryError: unknown,
+  cleanupError: TempCleanupError,
+): TempCleanupError {
+  const primarySummary = toError(primaryError).message;
+  return new TempCleanupError(
+    `${cleanupError.message} after operation failed: ${primarySummary}`,
+    {
+      cause: primaryError,
+      ...(cleanupError.code !== undefined ? { code: cleanupError.code } : {}),
+      primaryError,
+      cleanupError,
+    },
+  );
+}
+
+export function resolveOperationErrorWithCleanup(
+  primaryError: unknown,
+  cleanupError: unknown,
+): Error {
+  if (cleanupError instanceof TempCleanupError) {
+    if (primaryError === undefined) return cleanupError;
+    if (primaryError instanceof UnsafeDirectoryError) return primaryError;
+    return combineTempCleanupError(primaryError, cleanupError);
+  }
+  if (primaryError !== undefined) {
+    return toError(primaryError);
+  }
+  return toError(cleanupError);
 }
 
 function isMissingPathError(error: unknown): boolean {
