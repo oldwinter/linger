@@ -43,21 +43,15 @@ const PROVIDERS: readonly ExternalChannelProvider[] = [
   "linear",
 ];
 
-export function externalAskersQueryKey(tenantId: string, agentId: string) {
+function externalAskersQueryKey(tenantId: string, agentId: string) {
   return ["agent-external-askers", tenantId, agentId] as const;
 }
 
-export function externalChannelBindingsQueryKey(
-  tenantId: string,
-  agentId: string,
-) {
+function externalChannelBindingsQueryKey(tenantId: string, agentId: string) {
   return ["agent-external-channel-bindings", tenantId, agentId] as const;
 }
 
-export function externalConversationLinksQueryKey(
-  tenantId: string,
-  agentId: string,
-) {
+function externalConversationLinksQueryKey(tenantId: string, agentId: string) {
   return ["agent-external-conversation-links", tenantId, agentId] as const;
 }
 
@@ -112,6 +106,7 @@ function AgentExternalChannelsSectionBody({
   const allowAskerSubmittingRef = useRef(false);
   const createBindingSubmittingRef = useRef(false);
   const confirmSubmittingRef = useRef(false);
+  const toggleBindingInFlightIdsRef = useRef<Set<string>>(new Set());
   // Keep plaintext signing secret strictly in a short-lived ref instead of
   // TanStack Query MutationCache variables so secrets never persist in cache.
   const pendingSigningSecretRef = useRef<string | null>(null);
@@ -119,9 +114,11 @@ function AgentExternalChannelsSectionBody({
 
   useEffect(() => {
     mountedRef.current = true;
+    const toggleBindingInFlightIds = toggleBindingInFlightIdsRef.current;
     return () => {
       mountedRef.current = false;
       pendingSigningSecretRef.current = null;
+      toggleBindingInFlightIds.clear();
     };
   }, []);
 
@@ -269,7 +266,30 @@ function AgentExternalChannelsSectionBody({
     onError: (error) => {
       setBindingError(errorText(error));
     },
+    onSettled: (_data, _error, variables) => {
+      toggleBindingInFlightIdsRef.current.delete(variables.bindingId);
+    },
   });
+
+  function handleToggleBinding(binding: ExternalChannelBinding) {
+    if (
+      toggleBinding.isPending ||
+      deleteBinding.isPending ||
+      toggleBindingInFlightIdsRef.current.has(binding.id)
+    ) {
+      return;
+    }
+    toggleBindingInFlightIdsRef.current.add(binding.id);
+    try {
+      toggleBinding.mutate({
+        bindingId: binding.id,
+        enabled: !binding.enabled,
+      });
+    } catch (error) {
+      toggleBindingInFlightIdsRef.current.delete(binding.id);
+      throw error;
+    }
+  }
 
   const deleteBinding = useMutation({
     mutationFn: (binding: ExternalChannelBinding) =>
@@ -840,12 +860,7 @@ function AgentExternalChannelsSectionBody({
               busy={toggleBinding.isPending || deleteBinding.isPending}
               key={binding.id}
               onDelete={() => openConfirm({ kind: "delete-binding", binding })}
-              onToggle={() =>
-                toggleBinding.mutate({
-                  bindingId: binding.id,
-                  enabled: !binding.enabled,
-                })
-              }
+              onToggle={() => handleToggleBinding(binding)}
             />
           ))
         )}
@@ -1027,7 +1042,7 @@ function BindingRow({
   return (
     <SettingsRow>
       <SettingsRowText description={details} title={workspaceLabel} />
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
         <Button
           aria-label={
             binding.enabled

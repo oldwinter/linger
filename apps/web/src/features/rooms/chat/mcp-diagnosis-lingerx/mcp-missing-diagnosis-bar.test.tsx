@@ -1,4 +1,11 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { StrictMode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -259,5 +266,121 @@ describe("McpMissingDiagnosisBar", () => {
     expect(
       screen.getByTestId("mcp-diagnosis-settings-link").textContent,
     ).toContain("Check settings");
+  });
+
+  it("deduplicates rapid double-clicks synchronously in StrictMode and unlocks after settlement", async () => {
+    let resolveFirst!: () => void;
+    let callCount = 0;
+    const onRetry = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<void>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+
+    render(
+      <StrictMode>
+        <MemoryRouter>
+          <McpMissingDiagnosisBar
+            diagnosis={sampleDiagnosis}
+            onRetry={onRetry}
+            tenantId="tenant_acme"
+          />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    const retryButton = screen.getByTestId("mcp-diagnosis-retry");
+    fireEvent.click(retryButton);
+    fireEvent.click(retryButton);
+    fireEvent.click(retryButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    resolveFirst();
+    await waitFor(() => {
+      expect(screen.getByTestId("mcp-diagnosis-retry")).not.toBeDisabled();
+    });
+
+    fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+    await waitFor(() => {
+      expect(onRetry).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("catches retry failures with zero unhandled rejections and renders visible alert feedback in StrictMode", async () => {
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    try {
+      const onRetry = vi
+        .fn<() => Promise<void>>()
+        .mockRejectedValueOnce(new Error("The server ran into a problem."))
+        .mockRejectedValueOnce("non-error-failure")
+        .mockResolvedValueOnce(undefined);
+
+      const { rerender } = render(
+        <StrictMode>
+          <MemoryRouter>
+            <McpMissingDiagnosisBar
+              diagnosis={sampleDiagnosis}
+              onRetry={onRetry}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </StrictMode>,
+      );
+
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      const alert = await screen.findByTestId("mcp-diagnosis-retry-error");
+      expect(alert).toHaveAttribute("role", "alert");
+      expect(alert.textContent).toBe("The server ran into a problem.");
+      expect(screen.getByTestId("mcp-diagnosis-retry")).not.toBeDisabled();
+
+      // Non-Error rejection falls back to localized retry failure copy.
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("mcp-diagnosis-retry-error").textContent,
+        ).toBe("Resend failed. Try again.");
+      });
+
+      // Next successful retry clears the error alert cleanly.
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      await waitFor(() => {
+        expect(screen.queryByTestId("mcp-diagnosis-retry-error")).toBeNull();
+      });
+
+      // Changing diagnosis signature also clears stale retry errors.
+      onRetry.mockRejectedValueOnce(new Error("Temporary outage"));
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      expect(
+        await screen.findByTestId("mcp-diagnosis-retry-error"),
+      ).toHaveTextContent("Temporary outage");
+
+      rerender(
+        <StrictMode>
+          <MemoryRouter>
+            <McpMissingDiagnosisBar
+              diagnosis={{
+                ...sampleDiagnosis,
+                signature: "run_status_2|1|github:timeout",
+              }}
+              onRetry={onRetry}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </StrictMode>,
+      );
+      expect(screen.queryByTestId("mcp-diagnosis-retry-error")).toBeNull();
+      expect(unhandledRejections).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
   });
 });

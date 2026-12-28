@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setLanguage } from "@/i18n/language";
@@ -148,5 +149,64 @@ describe("Skill publish and install confirmation card", () => {
         requestId: "decision_skill_1",
       }),
     );
+  });
+
+  it("degrades cleanly in StrictMode when Go serializes allowed_tools or package_sha256 as null", async () => {
+    const onDecision = vi.fn();
+    render(
+      <StrictMode>
+        <RoomMessageCard
+          card={makeSkillCard({
+            allowed_tools: null as unknown as string[],
+            allowed_tools_status: "scoped" as unknown as "declared",
+            elevated_tools: null as unknown as string[],
+            package_sha256: null as unknown as string,
+          })}
+          currentActorId={sponsor.id}
+          messageId="msg_skill_null_1"
+          onDecision={onDecision}
+          roomId="room_1"
+          tenantId="tenant_acme"
+        />
+      </StrictMode>,
+    );
+
+    expect(
+      await screen.findByTestId("skill-confirm-review-summary"),
+    ).toBeTruthy();
+    expect(
+      screen.getByTestId("skill-confirm-allowed-tools-status"),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Package details/i }));
+    expect(screen.getByTestId("skill-confirm-digest").textContent).toBe("—");
+  });
+
+  it("filters null entries in allowed_tools and handles undefined package_sha256 in StrictMode", async () => {
+    render(
+      <StrictMode>
+        <RoomMessageCard
+          card={makeSkillCard({
+            allowed_tools: ["Read", null, "", "Glob"] as unknown as string[],
+            allowed_tools_status: "declared",
+            package_sha256: undefined as unknown as string,
+          })}
+          currentActorId={sponsor.id}
+          messageId="msg_skill_null_2"
+          onDecision={vi.fn()}
+          roomId="room_1"
+          tenantId="tenant_acme"
+        />
+      </StrictMode>,
+    );
+
+    const toolsSection = await screen.findByTestId(
+      "skill-confirm-allowed-tools",
+    );
+    expect(toolsSection.textContent).toContain("Read");
+    expect(toolsSection.textContent).toContain("Glob");
+    expect(toolsSection.querySelectorAll("li")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: /Package details/i }));
+    expect(screen.getByTestId("skill-confirm-digest").textContent).toBe("—");
   });
 });

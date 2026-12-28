@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -621,5 +622,129 @@ describe("AgentExternalChannelsSection", () => {
     expect(allowPosts).toBe(1);
     expect(bindingPosts).toBe(1);
     expect(revokeDeletes).toBe(1);
+  });
+
+  it("wraps long unbreakable workspace_id descriptions and deduplicates rapid toggleBinding PATCH clicks in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const longWorkspaceId =
+      "ws_extremely_long_unbreakable_workspace_identifier_9876543210abcdef";
+    let enabled = false;
+    let patchCalls = 0;
+    let resolvePatch!: () => void;
+    let failNextPatch = false;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled,
+              id: "binding-long-ws",
+              provider: "slack" as const,
+              relay_route_id: "route-long-ws-1234567890",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: longWorkspaceId,
+              workspace_name: "Enterprise Slack",
+            },
+          ],
+        }),
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+        async () => {
+          patchCalls += 1;
+          await new Promise<void>((resolve) => {
+            resolvePatch = resolve;
+          });
+          if (failNextPatch) {
+            return new Response(
+              JSON.stringify({
+                error: { code: "INTERNAL", message: "Toggle failed" },
+              }),
+              {
+                status: 500,
+                headers: { "content-type": "application/json" },
+              },
+            );
+          }
+          enabled = !enabled;
+          return {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: true },
+            enabled,
+            id: "binding-long-ws",
+            provider: "slack" as const,
+            relay_route_id: "route-long-ws-1234567890",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: longWorkspaceId,
+            workspace_name: "Enterprise Slack",
+          };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const description = await screen.findByText(new RegExp(longWorkspaceId));
+    expect(description.className).toContain("min-w-0");
+    expect(description.className).toContain("[overflow-wrap:anywhere]");
+
+    const toggleButton = screen.getByRole("button", {
+      name: "Enable Enterprise Slack",
+    });
+    expect(toggleButton.parentElement?.className).toContain("shrink-0");
+
+    // Rapid double-click fires strictly 1 PATCH.
+    fireEvent.click(toggleButton);
+    fireEvent.click(toggleButton);
+    await waitFor(() => expect(patchCalls).toBe(1));
+    resolvePatch();
+
+    const disableButton = await screen.findByRole("button", {
+      name: "Disable Enterprise Slack",
+    });
+    expect(patchCalls).toBe(1);
+
+    // Failed PATCH unlocks cleanly so the user can retry.
+    failNextPatch = true;
+    fireEvent.click(disableButton);
+    fireEvent.click(disableButton);
+    await waitFor(() => expect(patchCalls).toBe(2));
+    resolvePatch();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Toggle failed|server/i,
+    );
+
+    failNextPatch = false;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Disable Enterprise Slack" }),
+    );
+    await waitFor(() => expect(patchCalls).toBe(3));
+    resolvePatch();
+    expect(
+      await screen.findByRole("button", { name: "Enable Enterprise Slack" }),
+    ).toBeVisible();
   });
 });

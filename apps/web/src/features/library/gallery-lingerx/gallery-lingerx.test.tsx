@@ -10,6 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
@@ -1376,5 +1377,249 @@ describe("LibraryGalleryView", () => {
     renderGallery(runtime);
     expect(await screen.findByTestId("gallery-empty-state")).toBeVisible();
     expect(screen.queryByText("Loading images…")).toBeNull();
+  });
+
+  it("deduplicates rapid double-clicks on hide, confirm clear, and lightbox download/copy in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "alpha.png" });
+    const itemB = makeGalleryItem(2, { filename: "beta.png" });
+
+    let deleteCalls = 0;
+    let resolveDelete!: () => void;
+    let failDelete = true;
+
+    let clearCalls = 0;
+    let resolveClear!: () => void;
+    let failClear = true;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+        hidden_count: 0,
+        items: [itemA, itemB],
+        page: { has_more: false },
+        rooms: [{ id: "room-studio", image_count: 2, name: "Shared Studio" }],
+        total_count: 2,
+      }))
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async () => {
+          deleteCalls += 1;
+          await new Promise<void>((resolve) => {
+            resolveDelete = resolve;
+          });
+          if (failDelete) {
+            return teamHubErrorResponse(500, "INTERNAL", "hide failed");
+          }
+          return { hidden_count: 1 };
+        },
+      )
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", async () => {
+        clearCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveClear = resolve;
+        });
+        if (failClear) {
+          return teamHubErrorResponse(500, "INTERNAL", "clear failed");
+        }
+        return { hidden_count: 2 };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+        ],
+      },
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <div data-testid="library-document-scroll">
+              <LibraryGalleryView tenantId="tenant-northstar" />
+            </div>
+          ),
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const cards = await screen.findAllByTestId("gallery-card");
+    const hideButton = within(cards[0]!).getByTestId("gallery-card-hide");
+
+    // 1. Rapid double-click on Hide fires strictly 1 DELETE and unlocks after failure.
+    fireEvent.click(hideButton);
+    fireEvent.click(hideButton);
+    await waitFor(() => expect(deleteCalls).toBe(1));
+    resolveDelete();
+    await waitFor(() => {
+      expect(getToastsSnapshot().some((toast) => toast.tone === "danger")).toBe(
+        true,
+      );
+    });
+
+    // Unlocked after settlement so subsequent retry succeeds.
+    failDelete = false;
+    fireEvent.click(
+      within((await screen.findAllByTestId("gallery-card"))[0]!).getByTestId(
+        "gallery-card-hide",
+      ),
+    );
+    await waitFor(() => expect(deleteCalls).toBe(2));
+    resolveDelete();
+
+    // 2. Rapid double-click on Confirm Clear fires strictly 1 POST /clear and unlocks after failure.
+    fireEvent.click(await screen.findByTestId("gallery-clear-button"));
+    const dialog = await screen.findByRole("dialog");
+    const confirmClear = within(dialog).getByRole("button", {
+      name: /Clear gallery/i,
+    });
+    fireEvent.click(confirmClear);
+    fireEvent.click(confirmClear);
+    await waitFor(() => expect(clearCalls).toBe(1));
+    resolveClear();
+    await waitFor(() => expect(confirmClear).not.toBeDisabled());
+
+    failClear = false;
+    fireEvent.click(confirmClear);
+    await waitFor(() => expect(clearCalls).toBe(2));
+    resolveClear();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // 3. Lightbox Download & Copy rapid double-clicks deduplicate cleanly and unlock after completion.
+    artifactPreviewCache.clear();
+    const downloadHandler = vi.fn();
+    setArtifactDownloadHandlerForTest(downloadHandler);
+    let downloadFetchCalls = 0;
+    let resolveDownloadFetch!: () => void;
+    const downloadVersionSpy = vi
+      .spyOn(runtime.client, "downloadDocumentVersion")
+      .mockImplementation(async () => {
+        downloadFetchCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveDownloadFetch = resolve;
+        });
+        return {
+          blob: new Blob(["png-bytes"], { type: "image/png" }),
+          mediaType: "image/png",
+        };
+      });
+
+    // Return a preview without a cached blob so download falls back to downloadDocumentVersion.
+    loadArtifactPreviewMock.mockImplementation(async ({ versionId }) => ({
+      blob: undefined as unknown as Blob,
+      decision: { kind: "image" as const },
+      dispose: vi.fn(),
+      objectUrl: `blob:gallery-no-blob-${versionId}`,
+      version: {
+        created_at: "2026-12-25T10:00:00Z",
+        created_by: {
+          display_name: "Linger",
+          id: "agent-1",
+          kind: "agent" as const,
+          tenant_id: "tenant-northstar",
+        },
+        document_id: `doc-${versionId}`,
+        filename: "alpha.png",
+        id: versionId,
+        media_type: "image/png",
+        representation_format: "binary" as const,
+        sha256: "a".repeat(64),
+        size_bytes: 11,
+        source: "agent_publication" as const,
+        version_number: 1,
+      },
+    }));
+
+    const cardOpen = (await screen.findAllByTestId("gallery-card"))[0]!;
+    fireEvent.click(
+      within(cardOpen).getByRole("button", { name: /^Inspect /i }),
+    );
+    const downloadButton = await screen.findByTestId(
+      "gallery-lightbox-download",
+    );
+    fireEvent.click(downloadButton);
+    fireEvent.click(downloadButton);
+    await waitFor(() => expect(downloadFetchCalls).toBe(1));
+    resolveDownloadFetch();
+    await waitFor(() => expect(downloadHandler).toHaveBeenCalledTimes(1));
+
+    // Unlocked after download finishes so a second download runs cleanly.
+    fireEvent.click(downloadButton);
+    await waitFor(() => expect(downloadFetchCalls).toBe(2));
+    resolveDownloadFetch();
+    await waitFor(() => expect(downloadHandler).toHaveBeenCalledTimes(2));
+
+    // Copy deduplication
+    let resolveClipboardWrite!: () => void;
+    const writeSpy = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveClipboardWrite = resolve;
+        }),
+    );
+    vi.stubGlobal(
+      "ClipboardItem",
+      class MockClipboardItem {
+        constructor(
+          public readonly items: Record<string, Blob | Promise<Blob>>,
+        ) {}
+      },
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write: writeSpy },
+    });
+    downloadVersionSpy.mockResolvedValue({
+      blob: new Blob(["png-bytes"], { type: "image/png" }),
+      mediaType: "image/png",
+    });
+
+    const copyButton = screen.getByTestId("gallery-lightbox-copy");
+    fireEvent.click(copyButton);
+    fireEvent.click(copyButton);
+    await waitFor(() => expect(writeSpy).toHaveBeenCalledTimes(1));
+    resolveClipboardWrite();
+    expect(
+      await screen.findByTestId("gallery-lightbox-copy-status"),
+    ).toHaveTextContent("Image copied to clipboard.");
+
+    // Unlocked after completion so a subsequent copy triggers a second write.
+    fireEvent.click(copyButton);
+    await waitFor(() => expect(writeSpy).toHaveBeenCalledTimes(2));
+    resolveClipboardWrite();
   });
 });

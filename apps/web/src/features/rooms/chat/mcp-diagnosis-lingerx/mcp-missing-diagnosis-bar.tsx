@@ -4,11 +4,12 @@ import {
   RefreshIcon,
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { runtimeStatusMessages } from "@/features/rooms/runtime-status/runtime-status.messages";
 import type {
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
@@ -110,6 +111,20 @@ export function McpMissingDiagnosisBar({
   >();
   const [expanded, setExpanded] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [retryErrorState, setRetryErrorState] = useState<{
+    readonly message: string;
+    readonly signature: string;
+  } | null>(null);
+  const retryingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      retryingRef.current = false;
+    };
+  }, []);
 
   if (!diagnosis || diagnosis.servers.length === 0) {
     return null;
@@ -117,6 +132,11 @@ export function McpMissingDiagnosisBar({
   if (dismissedSignature === diagnosis.signature) {
     return null;
   }
+
+  const retryError =
+    retryErrorState?.signature === diagnosis.signature
+      ? retryErrorState.message
+      : null;
 
   const itemSeparator = t(m.itemSeparator);
   const inlineDetails = diagnosis.servers
@@ -147,12 +167,26 @@ export function McpMissingDiagnosisBar({
   const showRetry = Boolean(diagnosis.retryable && onRetry);
 
   async function handleRetry() {
-    if (!onRetry || retrying) return;
+    if (!diagnosis || !onRetry || retryingRef.current) return;
+    const activeSignature = diagnosis.signature;
+    retryingRef.current = true;
     setRetrying(true);
+    setRetryErrorState(null);
     try {
       await onRetry();
+    } catch (error) {
+      if (mountedRef.current) {
+        const message =
+          error instanceof Error && error.message.trim().length > 0
+            ? error.message.trim()
+            : t(runtimeStatusMessages.resendFailed);
+        setRetryErrorState({ message, signature: activeSignature });
+      }
     } finally {
-      setRetrying(false);
+      retryingRef.current = false;
+      if (mountedRef.current) {
+        setRetrying(false);
+      }
     }
   }
 
@@ -234,7 +268,10 @@ export function McpMissingDiagnosisBar({
               className="size-7 shrink-0 text-app-subtle hover:text-app-ink"
               data-testid="mcp-diagnosis-dismiss"
               data-voice-close=""
-              onClick={() => setDismissedSignature(diagnosis.signature)}
+              onClick={() => {
+                setRetryErrorState(null);
+                setDismissedSignature(diagnosis.signature);
+              }}
               size="compactIcon"
               title={t(m.dismiss)}
               tone="ghost"
@@ -244,6 +281,16 @@ export function McpMissingDiagnosisBar({
             </Button>
           </div>
         </div>
+
+        {retryError ? (
+          <p
+            className="mt-1.5 border-t border-app-border pt-1.5 text-[11.5px] leading-4 text-app-danger [overflow-wrap:anywhere]"
+            data-testid="mcp-diagnosis-retry-error"
+            role="alert"
+          >
+            {retryError}
+          </p>
+        ) : null}
 
         {expanded && hasExpandedDetails ? (
           <ul

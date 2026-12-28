@@ -478,3 +478,108 @@ it("projects loading_local_model stage on queued status and clears it on working
   expect(started.currentStage).toBeUndefined();
   expect(started.items[0]).not.toHaveProperty("stage");
 });
+
+it("handles missing, null, and empty segment_id records without crashing", () => {
+  const missingSegmentId = {
+    event: { status: "working", type: "status.changed" },
+    event_ordinal: "1",
+  } as unknown as TeamHubRuntimePresentationEventRecord;
+
+  const singleMissing = projectRuntimeChatPresentation([missingSegmentId]);
+  expect(singleMissing.currentStatus).toBe("working");
+  expect(singleMissing.items).toEqual([
+    expect.objectContaining({
+      key: "segment-fallback-1",
+      segmentId: "segment-fallback-1",
+      status: "working",
+      type: "status",
+    }),
+  ]);
+
+  const nullSegmentId = {
+    event: {
+      activity_id: "act-legacy-1",
+      kind: "tool",
+      title: "Checking status",
+      type: "activity.started",
+    },
+    event_ordinal: "2",
+    segment_id: null,
+  } as unknown as TeamHubRuntimePresentationEventRecord;
+
+  const emptySegmentId = {
+    event: {
+      activity_id: "act-legacy-1",
+      outcome: "succeeded",
+      type: "activity.finished",
+    },
+    event_ordinal: "3",
+    segment_id: "   ",
+  } as unknown as TeamHubRuntimePresentationEventRecord;
+
+  const sequence = projectRuntimeChatPresentation([
+    missingSegmentId,
+    nullSegmentId,
+    emptySegmentId,
+    statusRecord("4", "thinking", "Summarizing", "segment-explicit"),
+  ]);
+  expect(sequence.currentStatus).toBe("thinking");
+  expect(sequence.items).toHaveLength(2);
+  expect(sequence.items[0]).toMatchObject({
+    activities: [
+      {
+        activityId: "act-legacy-1",
+        kind: "tool",
+        outcome: "succeeded",
+        title: "Checking status",
+      },
+    ],
+    segmentId: "segment-fallback-1",
+    status: "working",
+    type: "status",
+  });
+  expect(sequence.items[1]).toMatchObject({
+    segmentId: "segment-explicit",
+    status: "thinking",
+    title: "Summarizing",
+    type: "status",
+  });
+});
+
+it("handles malformed legacy plan and ordinal fields defensively", () => {
+  const result = projectRuntimeChatPresentation([
+    {
+      event: {
+        explanation: "Legacy plan",
+        steps: null,
+        type: "plan.updated",
+      },
+      event_ordinal: undefined,
+      segment_id: "",
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+    {
+      event: {
+        activity_id: "act-1",
+        content: null,
+        kind: "command",
+        title: "Run check",
+        type: "activity.started",
+      },
+      event_ordinal: "not-a-number",
+      segment_id: null,
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+  ]);
+  expect(result.items).toHaveLength(1);
+  expect(result.items[0]).toMatchObject({
+    activities: [
+      {
+        activityId: "act-1",
+        kind: "command",
+        title: "Run check",
+      },
+    ],
+    plan: { explanation: "Legacy plan", steps: [] },
+    segmentId: "segment-fallback-0",
+    type: "status",
+  });
+});

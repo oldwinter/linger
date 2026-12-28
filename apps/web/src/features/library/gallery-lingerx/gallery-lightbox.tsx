@@ -120,9 +120,16 @@ export function GalleryLightbox({
     readonly versionId: string;
   } | null>(null);
   const copyFeedbackTimerRef = useRef<number | null>(null);
+  const downloadInFlightRef = useRef(false);
+  const copyInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      downloadInFlightRef.current = false;
+      copyInFlightRef.current = false;
       if (copyFeedbackTimerRef.current !== null) {
         window.clearTimeout(copyFeedbackTimerRef.current);
       }
@@ -245,7 +252,8 @@ export function GalleryLightbox({
   if (!item) return null;
 
   async function handleDownload() {
-    if (!item || downloading) return;
+    if (!item || downloadInFlightRef.current || downloading) return;
+    downloadInFlightRef.current = true;
     setDownloading(true);
     try {
       const blob =
@@ -259,47 +267,65 @@ export function GalleryLightbox({
     } catch {
       showToast({ message: t(m.downloadFailedToast), tone: "danger" });
     } finally {
+      downloadInFlightRef.current = false;
       setDownloading(false);
     }
   }
 
   function handleCopy() {
-    if (!item) return;
+    if (!item || copyInFlightRef.current) return;
+    copyInFlightRef.current = true;
     const targetVersionId = item.document_version_id;
     // Start clipboard.write synchronously inside the click handler (before any
     // await) so Safari/WebKit preserves user gesture activation while transcoding.
-    const sourceBlobPromise = image.blob
-      ? Promise.resolve(image.blob)
-      : client
-          .downloadDocumentVersion(targetVersionId, {
-            expectedSizeBytes: item.size_bytes,
-          })
-          .then((result) => result.blob);
+    try {
+      const sourceBlobPromise = image.blob
+        ? Promise.resolve(image.blob)
+        : client
+            .downloadDocumentVersion(targetVersionId, {
+              expectedSizeBytes: item.size_bytes,
+            })
+            .then((result) => result.blob);
 
-    const scheduleFeedbackReset = () => {
-      if (copyFeedbackTimerRef.current !== null) {
-        window.clearTimeout(copyFeedbackTimerRef.current);
-      }
-      copyFeedbackTimerRef.current = window.setTimeout(() => {
-        copyFeedbackTimerRef.current = null;
-        setCopyFeedback((current) =>
-          current?.versionId === targetVersionId ? null : current,
-        );
-      }, 3_000);
-    };
+      const scheduleFeedbackReset = () => {
+        if (copyFeedbackTimerRef.current !== null) {
+          window.clearTimeout(copyFeedbackTimerRef.current);
+        }
+        copyFeedbackTimerRef.current = window.setTimeout(() => {
+          copyFeedbackTimerRef.current = null;
+          if (mountedRef.current) {
+            setCopyFeedback((current) =>
+              current?.versionId === targetVersionId ? null : current,
+            );
+          }
+        }, 3_000);
+      };
 
-    void copyImageBlobToClipboard(sourceBlobPromise).then(
-      () => {
-        setCopyFeedback({ status: "copied", versionId: targetVersionId });
-        scheduleFeedbackReset();
-        showToast({ message: t(m.copiedImageToast), tone: "success" });
-      },
-      () => {
+      void copyImageBlobToClipboard(sourceBlobPromise)
+        .then(
+          () => {
+            if (!mountedRef.current) return;
+            setCopyFeedback({ status: "copied", versionId: targetVersionId });
+            scheduleFeedbackReset();
+            showToast({ message: t(m.copiedImageToast), tone: "success" });
+          },
+          () => {
+            if (!mountedRef.current) return;
+            setCopyFeedback({ status: "failed", versionId: targetVersionId });
+            scheduleFeedbackReset();
+            showToast({ message: t(m.copyImageFailedToast), tone: "danger" });
+          },
+        )
+        .finally(() => {
+          copyInFlightRef.current = false;
+        });
+    } catch {
+      copyInFlightRef.current = false;
+      if (mountedRef.current) {
         setCopyFeedback({ status: "failed", versionId: targetVersionId });
-        scheduleFeedbackReset();
         showToast({ message: t(m.copyImageFailedToast), tone: "danger" });
-      },
-    );
+      }
+    }
   }
 
   const activeCopyStatus =

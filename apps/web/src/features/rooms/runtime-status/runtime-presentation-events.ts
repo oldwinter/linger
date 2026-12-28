@@ -165,9 +165,49 @@ interface MutableSegment {
   title?: string;
 }
 
+function asReadonlyArray<T>(
+  value: readonly T[] | null | undefined,
+): readonly T[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function normalizeSegmentId(
+  segmentId: unknown,
+  fallbackOrdinal: unknown,
+  currentSegmentId?: string,
+): string {
+  if (typeof segmentId === "string") {
+    const trimmed = segmentId.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  if (currentSegmentId) return currentSegmentId;
+  const ordinal =
+    typeof fallbackOrdinal === "string" || typeof fallbackOrdinal === "number"
+      ? String(fallbackOrdinal).trim()
+      : "";
+  return ordinal ? `segment-fallback-${ordinal}` : "segment-fallback";
+}
+
+function parseEventOrdinal(ordinal: unknown, fallbackIndex: number): bigint {
+  if (typeof ordinal === "bigint") return ordinal;
+  if (typeof ordinal === "number" && Number.isSafeInteger(ordinal)) {
+    return BigInt(ordinal);
+  }
+  if (typeof ordinal === "string") {
+    const trimmed = ordinal.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      return BigInt(trimmed);
+    }
+  }
+  return BigInt(fallbackIndex);
+}
+
 export function projectRuntimeChatPresentation(
   records: readonly TeamHubRuntimePresentationEventRecord[],
 ): RuntimeChatPresentation {
+  if (!records || records.length === 0) {
+    return { items: [] };
+  }
   const placedMessageIds = new Set<string>();
   const items: RuntimeChatPresentationItem[] = [];
   const activities = new Map<string, MutableActivity>();
@@ -257,8 +297,18 @@ export function projectRuntimeChatPresentation(
     segment = undefined;
   };
 
-  const selectSegment = (record: TeamHubRuntimePresentationEventRecord) => {
-    if (segment?.segmentId === record.segment_id) return segment;
+  const selectSegment = (
+    record: TeamHubRuntimePresentationEventRecord,
+    fallbackIndex: number,
+  ): MutableSegment => {
+    const normalizedSegmentId = normalizeSegmentId(
+      record.segment_id,
+      record.event_ordinal ?? fallbackIndex,
+      segment?.segmentId,
+    );
+    if (segment !== undefined && segment.segmentId === normalizedSegmentId) {
+      return segment;
+    }
     flushSegment();
     segment = {
       activityIds: new Set(
@@ -269,7 +319,7 @@ export function projectRuntimeChatPresentation(
       ...(currentPlan === undefined ? {} : { plan: currentPlan }),
       marks: [],
       outputs: [],
-      segmentId: record.segment_id,
+      segmentId: normalizedSegmentId,
       ...(currentQueueAhead === undefined
         ? {}
         : { queueAhead: currentQueueAhead }),
@@ -280,13 +330,17 @@ export function projectRuntimeChatPresentation(
     return segment;
   };
 
-  for (const record of records) {
-    const event = record.event;
+  for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
+    const record = records[recordIndex];
+    const event = record?.event;
+    if (!record || !event || typeof event.type !== "string") {
+      continue;
+    }
     if (event.type === "usage.updated") {
       latestUsage = event;
       continue;
     }
-    const selected = selectSegment(record);
+    const selected = selectSegment(record, recordIndex);
     if (event.type === "status.changed") {
       if (event.status === "stopped") {
         selected.status ??= currentStatus ?? "working";
@@ -294,7 +348,11 @@ export function projectRuntimeChatPresentation(
         selected.stage = undefined;
         selected.queueAhead = undefined;
         selected.terminalOutcome = event.outcome;
-        selected.unconfirmedInputIds = event.unconfirmed_input_ids;
+        selected.unconfirmedInputIds = Array.isArray(
+          event.unconfirmed_input_ids,
+        )
+          ? event.unconfirmed_input_ids
+          : undefined;
         selected.failure =
           event.outcome === "failed" ? event.failure : undefined;
         currentStage = undefined;
@@ -311,7 +369,7 @@ export function projectRuntimeChatPresentation(
           selected.marks.at(-1)?.type === "thinking";
         currentTitle =
           event.status === "thinking"
-            ? event.title?.trim() ||
+            ? (typeof event.title === "string" ? event.title.trim() : "") ||
               (continuedThought ? currentTitle : undefined)
             : event.status === "queued"
               ? event.title
@@ -325,8 +383,13 @@ export function projectRuntimeChatPresentation(
         selected.terminalOutcome = undefined;
         selected.failure = undefined;
         if (event.status === "thinking") {
+          const thinkingKeyOrdinal =
+            typeof record.event_ordinal === "string" &&
+            record.event_ordinal.trim().length > 0
+              ? record.event_ordinal
+              : String(recordIndex);
           selected.marks.push({
-            key: `thinking:${record.event_ordinal}`,
+            key: `thinking:${thinkingKeyOrdinal}`,
             ...(currentTitle === undefined ? {} : { title: currentTitle }),
             type: "thinking",
           });
@@ -350,12 +413,15 @@ export function projectRuntimeChatPresentation(
         ...(event.explanation === undefined
           ? {}
           : { explanation: event.explanation }),
-        steps: event.steps.map((step) => ({ ...step })),
+        steps: asReadonlyArray(event.steps).map((step) => ({ ...step })),
       };
       selected.plan = currentPlan;
       continue;
     }
     if (event.type === "activity.started") {
+      if (typeof event.activity_id !== "string" || !event.activity_id) {
+        continue;
+      }
       // A live activity (such as context_compaction) arriving after a stopped
       // marker in the same segment supersedes the terminal outcome so Stop stays visible.
       if (selected.terminalOutcome !== undefined) {
@@ -367,17 +433,16 @@ export function projectRuntimeChatPresentation(
         }
       }
       activities.set(event.activity_id, {
-        activityEntries:
-          event.content?.map((block) => ({
-            block: { ...block },
-            type: "content" as const,
-          })) ?? [],
+        activityEntries: asReadonlyArray(event.content).map((block) => ({
+          block: { ...block },
+          type: "content" as const,
+        })),
         activityId: event.activity_id,
         kind: event.kind,
         ...(event.progress === undefined
           ? {}
           : { progress: { ...event.progress } }),
-        startOrdinal: BigInt(record.event_ordinal),
+        startOrdinal: parseEventOrdinal(record.event_ordinal, recordIndex),
         title: event.title,
       });
       selected.activityIds.add(event.activity_id);
@@ -385,6 +450,9 @@ export function projectRuntimeChatPresentation(
       continue;
     }
     if (event.type === "activity.updated") {
+      if (typeof event.activity_id !== "string" || !event.activity_id) {
+        continue;
+      }
       const activity = activities.get(event.activity_id);
       if (activity) {
         activity.detail = event.detail;
@@ -411,12 +479,16 @@ export function projectRuntimeChatPresentation(
       continue;
     }
     if (event.type === "activity.finished") {
+      if (typeof event.activity_id !== "string" || !event.activity_id) {
+        continue;
+      }
       const activity = activities.get(event.activity_id);
       if (activity) {
         activity.outcome = event.outcome;
-        if (event.content) {
+        const finishedContent = asReadonlyArray(event.content);
+        if (finishedContent.length > 0) {
           activity.activityEntries.push(
-            ...event.content.map((block) => ({
+            ...finishedContent.map((block) => ({
               block: { ...block },
               type: "content" as const,
             })),

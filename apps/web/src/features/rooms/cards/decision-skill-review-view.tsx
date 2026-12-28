@@ -38,9 +38,50 @@ export function SkillReviewDecision({
 }: SkillReviewDecisionProps) {
   const t = useT();
   const isInstall = review.action === "install";
-  const elevatedSet = new Set(review.elevated_tools ?? []);
+  const allowedTools = Array.isArray(review.allowed_tools)
+    ? review.allowed_tools.filter(
+        (tool): tool is string => typeof tool === "string" && tool.length > 0,
+      )
+    : [];
+  const elevatedTools = Array.isArray(review.elevated_tools)
+    ? review.elevated_tools.filter(
+        (tool): tool is string => typeof tool === "string" && tool.length > 0,
+      )
+    : [];
+  const elevatedSet = new Set(elevatedTools);
   const isElevated = review.allowed_tools_status === "elevated";
   const isEmptyTools = review.allowed_tools_status === "empty";
+  const skillName =
+    typeof review.skill_name === "string" && review.skill_name.trim().length > 0
+      ? review.skill_name
+      : "—";
+  const manifestVersion =
+    typeof review.manifest_version === "string" &&
+    review.manifest_version.trim().length > 0
+      ? review.manifest_version.trim()
+      : null;
+  const source =
+    typeof review.source === "string" && review.source.trim().length > 0
+      ? review.source
+      : "—";
+  const description =
+    typeof review.description === "string" &&
+    review.description.trim().length > 0
+      ? review.description
+      : undefined;
+  const fileCount =
+    typeof review.file_count === "number" && Number.isFinite(review.file_count)
+      ? review.file_count
+      : 0;
+  const packageSha256 =
+    typeof review.package_sha256 === "string"
+      ? review.package_sha256.trim()
+      : "";
+  const digestDisplay = packageSha256
+    ? packageSha256.length > 16
+      ? `${packageSha256.slice(0, 16)}…`
+      : packageSha256
+    : "—";
 
   return (
     <CardBox
@@ -79,10 +120,10 @@ export function SkillReviewDecision({
             className="min-w-0 font-medium text-app-ink [overflow-wrap:anywhere]"
             data-testid="skill-confirm-name"
           >
-            {review.skill_name}
-            {review.manifest_version ? (
+            {skillName}
+            {manifestVersion ? (
               <span className="ml-1.5 font-normal text-app-muted">
-                v{review.manifest_version}
+                v{manifestVersion}
               </span>
             ) : null}
           </dd>
@@ -94,7 +135,7 @@ export function SkillReviewDecision({
             className="min-w-0 font-mono text-[11.5px] text-app-ink [overflow-wrap:anywhere]"
             data-testid="skill-confirm-source"
           >
-            {review.source}
+            {source}
           </dd>
         </dl>
 
@@ -142,25 +183,27 @@ export function SkillReviewDecision({
                     : skillReviewMessages.skillAllowedToolsScoped,
                 )}
               </p>
-              <ul className="mt-2 flex flex-wrap gap-1.5">
-                {review.allowed_tools.map((tool) => {
-                  const elevated = elevatedSet.has(tool);
-                  return (
-                    <li
-                      className={cn(
-                        "inline-flex max-w-full items-center rounded-md border px-2 py-0.5 font-mono text-[11px] [overflow-wrap:anywhere]",
-                        elevated
-                          ? "border-app-warning/60 bg-app-surface font-semibold text-app-ink"
-                          : "border-app-border bg-app-surface-soft text-app-body",
-                      )}
-                      data-elevated={elevated ? "true" : "false"}
-                      key={tool}
-                    >
-                      {tool}
-                    </li>
-                  );
-                })}
-              </ul>
+              {allowedTools.length > 0 ? (
+                <ul className="mt-2 flex flex-wrap gap-1.5">
+                  {allowedTools.map((tool, index) => {
+                    const elevated = elevatedSet.has(tool);
+                    return (
+                      <li
+                        className={cn(
+                          "inline-flex max-w-full items-center rounded-md border px-2 py-0.5 font-mono text-[11px] [overflow-wrap:anywhere]",
+                          elevated
+                            ? "border-app-warning/60 bg-app-surface font-semibold text-app-ink"
+                            : "border-app-border bg-app-surface-soft text-app-body",
+                        )}
+                        data-elevated={elevated ? "true" : "false"}
+                        key={`${tool}-${index}`}
+                      >
+                        {tool}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
             </>
           )}
         </section>
@@ -168,17 +211,17 @@ export function SkillReviewDecision({
         <ApprovalDetails
           open={open}
           onOpenChange={onOpenChange}
-          detail={review.description}
+          detail={description}
           title={t(skillReviewMessages.skillReviewDetails)}
         >
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-[11px] border border-app-border bg-app-surface px-3 py-2 text-xs leading-5">
-            {review.description ? (
+            {description ? (
               <>
                 <dt className="text-app-muted">
                   {t(cardsMessages.fieldDescription)}
                 </dt>
                 <dd className="min-w-0 text-app-ink [overflow-wrap:anywhere]">
-                  {review.description}
+                  {description}
                 </dd>
               </>
             ) : null}
@@ -186,13 +229,16 @@ export function SkillReviewDecision({
               {t(skillReviewMessages.skillFieldFiles)}
             </dt>
             <dd className="min-w-0 text-app-ink">
-              {t(cardsMessages.fileCount, { count: review.file_count })}
+              {t(cardsMessages.fileCount, { count: fileCount })}
             </dd>
             <dt className="text-app-muted">
               {t(skillReviewMessages.skillFieldDigest)}
             </dt>
-            <dd className="min-w-0 font-mono text-[11px] text-app-muted [overflow-wrap:anywhere]">
-              {review.package_sha256.slice(0, 16)}…
+            <dd
+              className="min-w-0 font-mono text-[11px] text-app-muted [overflow-wrap:anywhere]"
+              data-testid="skill-confirm-digest"
+            >
+              {digestDisplay}
             </dd>
           </dl>
         </ApprovalDetails>
