@@ -1353,7 +1353,10 @@ LIMIT sqlc.arg(limit_rows)::integer;
 
 -- name: ListPulseSynthesisCandidateOwners :many
 -- Active human actors that have Pulse state, curation, goals, or ideas and may
--- be due for scheduled morning or incremental async synthesis.
+-- be due for scheduled morning or incremental async synthesis. Excludes owners
+-- ineligible for both paths (nightly disabled without an eligible incremental
+-- window), currently in-flight synthesis watermarks, and owners with an active
+-- River synthesis job, using deterministic NULL-safe keyset pagination.
 SELECT
     actor.tenant_id,
     actor.id AS owner_actor_id,
@@ -1378,7 +1381,7 @@ LEFT JOIN LATERAL (
     FROM public.personal_pulse_editions e
     WHERE e.tenant_id = actor.tenant_id
       AND e.owner_actor_id = actor.id
-    ORDER BY e.generated_at DESC
+    ORDER BY e.generated_at DESC, e.edition_day DESC, e.locale ASC
     LIMIT 1
 ) latest ON true
 WHERE actor.kind = 'human'
@@ -1394,7 +1397,52 @@ WHERE actor.kind = 'human'
           WHERE i.tenant_id = actor.tenant_id AND i.owner_actor_id = actor.id AND i.status IN ('fresh', 'incubating')
       )
   )
-ORDER BY latest.generated_at ASC NULLS FIRST, actor.id ASC
+  AND (
+      coalesce(cur.auto_nightly_enabled, true) = true
+      OR (
+          latest.generated_at IS NOT NULL
+          AND latest.generated_at <= sqlc.arg(incremental_cutoff)::timestamptz
+      )
+  )
+  AND NOT (
+      st.synthesis_requested_at IS NOT NULL
+      AND st.synthesis_requested_at >= sqlc.arg(in_flight_cutoff)::timestamptz
+      AND (latest.generated_at IS NULL OR st.synthesis_requested_at >= latest.generated_at)
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.river_job job
+      WHERE job.kind = 'maintenance.personal_pulse_synthesize'
+        AND job.args->>'tenant_id' = actor.tenant_id
+        AND job.args->>'owner_actor_id' = actor.id
+        AND job.state IN ('available', 'pending', 'retryable', 'running', 'scheduled')
+  )
+  AND (
+      NOT sqlc.arg(has_cursor)::boolean
+      OR (
+          NOT sqlc.arg(cursor_has_generated_at)::boolean
+          AND (
+              latest.generated_at IS NOT NULL
+              OR (actor.tenant_id COLLATE "C", actor.id COLLATE "C")
+                 > (sqlc.arg(cursor_tenant_id)::text COLLATE "C", sqlc.arg(cursor_owner_actor_id)::text COLLATE "C")
+          )
+      )
+      OR (
+          sqlc.arg(cursor_has_generated_at)::boolean
+          AND latest.generated_at IS NOT NULL
+          AND (latest.generated_at, actor.tenant_id COLLATE "C", actor.id COLLATE "C")
+              > (
+                  sqlc.narg(cursor_generated_at)::timestamptz,
+                  sqlc.arg(cursor_tenant_id)::text COLLATE "C",
+                  sqlc.arg(cursor_owner_actor_id)::text COLLATE "C"
+              )
+      )
+  )
+ORDER BY
+    (latest.generated_at IS NOT NULL) ASC,
+    latest.generated_at ASC NULLS FIRST,
+    actor.tenant_id COLLATE "C" ASC,
+    actor.id COLLATE "C" ASC
 LIMIT sqlc.arg(limit_rows)::integer;
 
 -- name: CountOwnerPulseSignalsSince :one
