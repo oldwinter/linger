@@ -559,41 +559,14 @@ func (w *darwinKqueueWatcher) stripParentProofsForKeyLocked(key darwinParentWatc
 	}
 }
 
-// pruneUnreferencedRevokedProofsLocked removes targeted revocation tombstones
-// that are no longer referenced by any active/pending watch or stored sample.
-// Caller must hold exitSamplesMu.
-func (w *darwinKqueueWatcher) pruneUnreferencedRevokedProofsLocked() {
-	if len(w.revokedParentProofs) == 0 {
-		return
-	}
-	referenced := make(map[darwinParentWatchKey]bool, len(w.exitWatchMeta)+len(w.pendingExitMeta))
-	for _, m := range w.exitWatchMeta {
-		if m != nil && m.startAbs > 0 && m.admitGen > 0 {
-			referenced[darwinParentWatchKey{pid: m.pid, startAbs: m.startAbs, admitGen: m.admitGen}] = true
-		}
-	}
-	for _, pm := range w.pendingExitMeta {
-		if pm != nil && pm.startAbs > 0 && pm.admitGen > 0 {
-			referenced[darwinParentWatchKey{pid: pm.pid, startAbs: pm.startAbs, admitGen: pm.admitGen}] = true
-		}
-	}
-	for _, s := range w.exitSamples {
-		if s.hasProvenParentElapsed && s.provenParentStartAbs > 0 && s.provenParentAdmitGen > 0 {
-			referenced[darwinParentWatchKey{pid: s.provenParentPID, startAbs: s.provenParentStartAbs, admitGen: s.provenParentAdmitGen}] = true
-		}
-	}
-	for k := range w.revokedParentProofs {
-		if !referenced[k] {
-			delete(w.revokedParentProofs, k)
-		}
-	}
-}
-
 // revokeParentProofsForKeyLocked revokes any already-stored parent-total proof
 // matching key (preserving exact zombie rusage evidence) and records key as
 // revoked so takeExitSample and commitStagedReconciles reject it. Called ONLY
 // on actual per-parent secondary watch invalidation (EV_ERROR / NOTE_TRACKERR),
-// never on ordinary watch retirement. Caller must hold exitSamplesMu.
+// never on ordinary watch retirement. At the bounded map cap, conservatively
+// advance the global revocation watermark to cover all previously revoked
+// generations rather than pruning entries that the primary loop may still hold
+// in staged reconciles. Caller must hold exitSamplesMu.
 func (w *darwinKqueueWatcher) revokeParentProofsForKeyLocked(key darwinParentWatchKey) {
 	if key.pid <= 1 || key.startAbs == 0 || key.admitGen == 0 {
 		return
@@ -602,13 +575,16 @@ func (w *darwinKqueueWatcher) revokeParentProofsForKeyLocked(key darwinParentWat
 		w.revokedParentProofs = make(map[darwinParentWatchKey]bool)
 	}
 	if len(w.revokedParentProofs) >= 512 {
-		w.pruneUnreferencedRevokedProofsLocked()
-		if len(w.revokedParentProofs) >= 512 {
-			if w.exitAdmitGen > w.exitRevokedAllUpToGen {
-				w.exitRevokedAllUpToGen = w.exitAdmitGen
+		maxGen := w.exitAdmitGen
+		for rk := range w.revokedParentProofs {
+			if rk.admitGen > maxGen {
+				maxGen = rk.admitGen
 			}
-			clear(w.revokedParentProofs)
 		}
+		if maxGen > w.exitRevokedAllUpToGen {
+			w.exitRevokedAllUpToGen = maxGen
+		}
+		clear(w.revokedParentProofs)
 	}
 	w.stripParentProofsForKeyLocked(key)
 	w.revokedParentProofs[key] = true
@@ -3179,103 +3155,101 @@ func (w *darwinKqueueWatcher) commitDiscovered(
 		pgidsToCheck[wl.pgid] = true
 	}
 
-	// Walk strictly through matching verified (pid, token) -> (parentPID, parentToken)
-	// edges all the way to (wl.rootPID, wl.rootToken); stop immediately on any
-	// missing, unverified, or mismatched link.
-	usedVerifiedRootAnchor := false
-	reachesVerifiedRoot := func(startPID int, startToken string) bool {
-		if startPID <= 1 || startToken == "" {
-			return false
-		}
-		curPID := startPID
-		curTok := startToken
-		visited := make(map[int]bool, 8)
-		for steps := 0; steps < 64 && curPID > 1; steps++ {
-			if visited[curPID] {
-				return false
-			}
-			visited[curPID] = true
-			if curPID == wl.rootPID && curTok == wl.rootToken {
-				return true
-			}
-			edge, ok := verifiedEdges[curPID]
-			if !ok || edge.token == "" || edge.token != curTok {
-				return false
-			}
-			if edge.parentPID <= 1 || edge.parentToken == "" {
-				return false
-			}
-			curPID = edge.parentPID
-			curTok = edge.parentToken
-		}
-		return false
+	// Combine recorded verified edges from watched entries AND directly
+	// captured children in this batch (including any whose EV_ADD failed so
+	// they are absent from anchors/verifiedEdges). Track every launch-parent
+	// PID so all positive PPID links targeting launch parents are validated
+	// against the final selected parent and child tokens before expansion.
+	recordedVerifiedEdges := make(map[int]verifiedWatchEdge, len(verifiedEdges)+len(discovered))
+	launchParentPIDs := make(map[int]bool, len(anchors)+len(verifiedEdges)+len(discovered)+1)
+	if wl.rootPID > 1 {
+		launchParentPIDs[wl.rootPID] = true
 	}
-	hasVerifiedParentForInfo := func(info lineageProcessInfo) bool {
-		if info.PID == wl.rootPID && info.StartToken == wl.rootToken {
-			return true
+	for pid := range anchors {
+		if pid > 1 {
+			launchParentPIDs[pid] = true
 		}
-		edge, ok := verifiedEdges[info.PID]
-		if !ok || edge.token != info.StartToken || edge.parentPID <= 1 || edge.parentToken == "" {
-			return false
-		}
-		if info.PPID != edge.parentPID {
-			return false
-		}
-		if edge.parentPID == wl.rootPID {
-			return edge.parentToken == wl.rootToken
-		}
-		if pEdge, pOK := verifiedEdges[edge.parentPID]; pOK && pEdge.token == edge.parentToken {
-			return true
-		}
-		if pAnc, pOK := anchors[edge.parentPID]; pOK && pAnc.StartToken == edge.parentToken {
-			return true
-		}
-		return false
 	}
-	isLaunchAnchorPID := func(pid int) bool {
-		if pid <= 1 {
-			return false
+	for pid, edge := range verifiedEdges {
+		if pid > 1 {
+			launchParentPIDs[pid] = true
 		}
-		if pid == wl.rootPID {
-			return true
+		if edge.token != "" && edge.parentPID > 1 && edge.parentToken != "" {
+			recordedVerifiedEdges[pid] = edge
 		}
-		if _, ok := anchors[pid]; ok {
-			return true
-		}
-		_, ok := verifiedEdges[pid]
-		return ok
 	}
 	for _, item := range discovered {
-		child := item.info
-		if !item.verifiedParentEdge && isLaunchAnchorPID(child.PPID) {
-			// Omit unverified historical/watched PPID links so ordinary tree
-			// expansion cannot reconnect an unverified PGID member via a raw
-			// numeric PPID match.
-			child.PPID = 0
+		if item.info.PID > 1 {
+			launchParentPIDs[item.info.PID] = true
 		}
-		byPID[child.PID] = child
+		if item.verifiedParentEdge && item.info.PID > 1 && item.info.StartToken != "" && item.parentPID > 1 && item.parentToken != "" {
+			launchParentPIDs[item.parentPID] = true
+			recordedVerifiedEdges[item.info.PID] = verifiedWatchEdge{
+				token:       item.info.StartToken,
+				parentPID:   item.parentPID,
+				parentToken: item.parentToken,
+			}
+		}
+	}
+	if w.store != nil {
+		for _, entry := range w.store.snapshotEntries() {
+			if entry.PID <= 1 {
+				continue
+			}
+			if wl.tags.LaunchID != "" && entry.LaunchID != wl.tags.LaunchID {
+				continue
+			}
+			if wl.tags.OperationID != "" && entry.OperationID != wl.tags.OperationID {
+				continue
+			}
+			launchParentPIDs[entry.PID] = true
+		}
+	}
+
+	hasRecordedVerifiedEdge := func(pid int, token string) bool {
+		if pid == wl.rootPID && token == wl.rootToken {
+			return true
+		}
+		edge, ok := recordedVerifiedEdges[pid]
+		return ok && edge.token == token && edge.parentPID > 1 && edge.parentToken != ""
+	}
+	explicitlyUnverifiedBirths := make(map[string]bool, len(verifiedEdges)+len(discovered))
+	for pid, edge := range verifiedEdges {
+		if pid > 1 && edge.token != "" && !hasRecordedVerifiedEdge(pid, edge.token) {
+			explicitlyUnverifiedBirths[lineageEntryKey(pid, edge.token)] = true
+		}
+	}
+	for pid, anchor := range anchors {
+		if pid > 1 && anchor.StartToken != "" && !hasRecordedVerifiedEdge(pid, anchor.StartToken) {
+			explicitlyUnverifiedBirths[lineageEntryKey(pid, anchor.StartToken)] = true
+		}
+	}
+	for _, item := range discovered {
+		if !item.verifiedParentEdge && item.info.PID > 1 && item.info.StartToken != "" && !hasRecordedVerifiedEdge(item.info.PID, item.info.StartToken) {
+			explicitlyUnverifiedBirths[lineageEntryKey(item.info.PID, item.info.StartToken)] = true
+		}
+	}
+
+	for _, item := range discovered {
+		child := item.info
+		if existing, exists := byPID[child.PID]; !exists || existing.StartToken != child.StartToken {
+			byPID[child.PID] = child
+		}
 		if child.PGID > 1 {
 			pgidsToCheck[child.PGID] = true
-		}
-		if item.verifiedParentEdge && reachesVerifiedRoot(item.parentPID, item.parentToken) {
-			usedVerifiedRootAnchor = true
 		}
 	}
 
 	// Include live (or verified historical anchor) parents from this launch's
 	// watched chain, checking live kern.proc.pid first so PID reuse is NEVER
-	// masked by a cached anchor, and stripping unverified launch PPID links so
-	// unrelated births cannot be bridged onto a verified sibling or root.
+	// masked by a cached anchor.
 	for pid, anchor := range anchors {
 		if live, ok := w.inspectBasicProc(pid, false); ok {
 			if _, exists := byPID[pid]; !exists || live.StartToken != anchor.StartToken {
-				if live.StartToken == anchor.StartToken && !hasVerifiedParentForInfo(live) && isLaunchAnchorPID(live.PPID) {
-					live.PPID = 0
-				}
 				byPID[pid] = live
 			}
 		} else if _, exists := byPID[pid]; !exists {
-			if !hasVerifiedParentForInfo(anchor) {
+			if !hasRecordedVerifiedEdge(anchor.PID, anchor.StartToken) {
 				anchor.PPID = 0
 			}
 			byPID[pid] = anchor
@@ -3292,9 +3266,6 @@ func (w *darwinKqueueWatcher) commitDiscovered(
 		for _, memberPID := range members {
 			if _, exists := byPID[memberPID]; !exists {
 				if info, ok := inspectDarwinBasicProc(memberPID, false); ok {
-					if edge, hasEdge := verifiedEdges[memberPID]; hasEdge && edge.token == info.StartToken && !hasVerifiedParentForInfo(info) && isLaunchAnchorPID(info.PPID) {
-						info.PPID = 0
-					}
 					byPID[memberPID] = info
 				}
 			}
@@ -3308,6 +3279,83 @@ func (w *darwinKqueueWatcher) commitDiscovered(
 	}
 	for _, pid := range initialPIDs {
 		addBasicWithAncestors(pid)
+	}
+
+	// Validate every positive PPID link targeting a launch parent against the
+	// final selected parent and child tokens before snapshot tree expansion.
+	// Require either a matching recorded verified edge or (for pure PGID/walk
+	// candidates not explicitly unverified) live bracketed verification via
+	// verifyParentChildEdge. Unproved links are stripped (PPID = 0) while
+	// keeping the entry in byPID for PGID contamination checks.
+	for pid, info := range byPID {
+		if info.PID == wl.rootPID && info.StartToken == wl.rootToken {
+			continue
+		}
+		if info.PPID <= 1 || !launchParentPIDs[info.PPID] {
+			continue
+		}
+		parent, parentOK := byPID[info.PPID]
+		if !parentOK || parent.StartToken == "" {
+			info.PPID = 0
+			byPID[pid] = info
+			continue
+		}
+		if edge, ok := recordedVerifiedEdges[info.PID]; ok &&
+			edge.token == info.StartToken &&
+			edge.parentPID == info.PPID &&
+			edge.parentToken == parent.StartToken {
+			continue
+		}
+		if explicitlyUnverifiedBirths[lineageEntryKey(info.PID, info.StartToken)] {
+			info.PPID = 0
+			byPID[pid] = info
+			continue
+		}
+		if !w.verifyParentChildEdge(info.PPID, parent.StartToken, info.PID, info.StartToken) {
+			info.PPID = 0
+			byPID[pid] = info
+		}
+	}
+
+	// Walk strictly through matching verified (pid, token) -> (parentPID, parentToken)
+	// edges all the way to (wl.rootPID, wl.rootToken), rejecting any hop whose
+	// final selected process in byPID holds a different birth token.
+	reachesVerifiedRoot := func(startPID int, startToken string) bool {
+		if startPID <= 1 || startToken == "" {
+			return false
+		}
+		curPID := startPID
+		curTok := startToken
+		visited := make(map[int]bool, 8)
+		for steps := 0; steps < 64 && curPID > 1; steps++ {
+			if visited[curPID] {
+				return false
+			}
+			visited[curPID] = true
+			if finalInfo, ok := byPID[curPID]; ok && finalInfo.StartToken != curTok {
+				return false
+			}
+			if curPID == wl.rootPID && curTok == wl.rootToken {
+				return true
+			}
+			edge, ok := recordedVerifiedEdges[curPID]
+			if !ok || edge.token == "" || edge.token != curTok {
+				return false
+			}
+			if edge.parentPID <= 1 || edge.parentToken == "" {
+				return false
+			}
+			curPID = edge.parentPID
+			curTok = edge.parentToken
+		}
+		return false
+	}
+	usedVerifiedRootAnchor := false
+	for _, item := range discovered {
+		if item.verifiedParentEdge && reachesVerifiedRoot(item.parentPID, item.parentToken) {
+			usedVerifiedRootAnchor = true
+			break
+		}
 	}
 
 	commitSnapshot := func() {

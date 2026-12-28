@@ -3,6 +3,7 @@ package clitools
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -76,10 +77,14 @@ func (c command) run(ctx context.Context, out, stderr io.Writer) (int, error) {
 	cmd.Stderr = stderr
 	process.Prepare(cmd)
 	err := runCommand(ctx, cmd)
-	if cmd.ProcessState == nil {
-		return -1, err
+	if err == nil {
+		return 0, nil
 	}
-	return cmd.ProcessState.ExitCode(), err
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), err
+	}
+	return -1, err
 }
 
 // Bound a partial line as well as the retained tail. Drop an oversized line

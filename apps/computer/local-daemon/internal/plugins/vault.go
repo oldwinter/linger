@@ -126,6 +126,9 @@ func boundedVault(ctx context.Context, call func() ([]byte, error)) ([]byte, err
 	}
 }
 
+// Overridden only in unit tests so tests never touch the host login Keychain.
+var keychainSecurityBin = "/usr/bin/security"
+
 // Keep the existing go-keyring encoding. Run security directly so a blocked
 // Keychain prompt is reaped at the deadline, including on a locked desktop.
 func keychainVault(ctx context.Context, action, account string) ([]byte, error) {
@@ -133,12 +136,13 @@ func keychainVault(ctx context.Context, action, account string) ([]byte, error) 
 		return nil, errors.New("invalid vault account")
 	}
 	run := func(input string, args ...string) (string, error) {
-		cmd := exec.Command("/usr/bin/security", args...)
+		cmd := exec.Command(keychainSecurityBin, args...)
 		cmd.Stdin = strings.NewReader(input)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		err := process.Run(ctx, cmd, 250*time.Millisecond)
-		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 44 {
+		var exitErr *exec.ExitError
+		if !errors.Is(err, process.ErrCleanupUnconfirmed) && errors.As(err, &exitErr) && exitErr.ExitCode() == 44 {
 			return "", keyring.ErrNotFound
 		}
 		return strings.TrimSpace(out.String()), err

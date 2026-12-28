@@ -7,11 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -988,4 +991,118 @@ for _ in range(500):
 			t.Fatalf("mode=%s: retained ownership lease never released after unblock", mode)
 		})
 	}
+}
+
+type r13UncomparableWriter struct {
+	Buf []byte
+	M   map[int]string
+	Fn  func()
+}
+
+func (r13UncomparableWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+// TestR13P2A_SameWriterHandlesNestedInterfaceWithUncomparableValue verifies
+// Codex R13 P2-A: a struct embedding io.Writer is type-comparable even when its
+// dynamic interface value is uncomparable (slice/map/func). sameWriter and Run
+// must never panic on such values while still sharing one wrapper for equal
+// comparable writers.
+func TestR13P2A_SameWriterHandlesNestedInterfaceWithUncomparableValue(t *testing.T) {
+	sharedBuf := &bytes.Buffer{}
+	nestedComparable := struct{ io.Writer }{sharedBuf}
+	nestedUncomparable := struct{ io.Writer }{r13UncomparableWriter{}}
+
+	for _, tc := range []struct {
+		name string
+		w    io.Writer
+		same bool
+	}{
+		{"nil", nil, false},
+		{"file", os.Stdout, true},
+		{"buffer", sharedBuf, true},
+		{"nested_comparable", nestedComparable, true},
+		{"direct_uncomparable", r13UncomparableWriter{}, false},
+		{"nested_uncomparable", nestedUncomparable, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("Run/sameWriter panicked on %s: %v", tc.name, r)
+				}
+			}()
+			if got := sameWriter(tc.w, tc.w); got != tc.same {
+				t.Fatalf("sameWriter(%s) = %v, want %v", tc.name, got, tc.same)
+			}
+			cmd := exec.Command("/bin/sh", "-c", "true")
+			cmd.Stdout, cmd.Stderr = tc.w, tc.w
+			if err := Run(t.Context(), cmd, 100*time.Millisecond); err != nil {
+				t.Fatalf("Run(%s): %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(cmd.Stdout, tc.w) || !reflect.DeepEqual(cmd.Stderr, tc.w) {
+				t.Fatalf("Run(%s) did not restore original writers", tc.name)
+			}
+		})
+	}
+}
+
+// TestR13P1B_ExitCodeClassificationViaErrorsAsIsRaceFreeOnTimedOutRun verifies
+// Codex R13 P1-B: callers classifying exit codes via errors.As(err, &exitErr)
+// (instead of touching cmd.ProcessState directly) correctly map real exit 44
+// AND stay completely race-free when Run returns ErrCleanupUnconfirmed with a
+// deferred background Wait still running.
+func TestR13P1B_ExitCodeClassificationViaErrorsAsIsRaceFreeOnTimedOutRun(t *testing.T) {
+	t.Run("real_exit_44", func(t *testing.T) {
+		cmd := exec.Command("/bin/sh", "-c", "exit 44")
+		err := Run(t.Context(), cmd, 250*time.Millisecond)
+		var exitErr *exec.ExitError
+		if errors.Is(err, ErrCleanupUnconfirmed) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 44 {
+			t.Fatalf("expected clean *exec.ExitError(44), got err=%v", err)
+		}
+	})
+
+	t.Run("deferred_wait_cleanup_unconfirmed", func(t *testing.T) {
+		groupSignalOpsMu.Lock()
+		prev := groupSignalOpsOverride
+		groupSignalOpsOverride = func() groupSignalOps {
+			ops := defaultGroupSignalOps()
+			original := ops.snapshotStatus
+			ops.snapshotStatus = func() (lineageSnapshotResult, error) {
+				s, e := original()
+				s.incomplete = true
+				return s, e
+			}
+			ops.signalAtomic = func(int, string, syscall.Signal, func(func() bool) bool) bool {
+				return false
+			}
+			return ops
+		}
+		groupSignalOpsMu.Unlock()
+		defer func() {
+			groupSignalOpsMu.Lock()
+			groupSignalOpsOverride = prev
+			groupSignalOpsMu.Unlock()
+		}()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		cmd := exec.Command("/bin/sleep", "1.4")
+		cmd.Stdin = strings.NewReader("")
+		var out bytes.Buffer
+		cmd.Stdout = &out
+
+		err := Run(ctx, cmd, 250*time.Millisecond)
+		var exitErr *exec.ExitError
+		if !errors.Is(err, ErrCleanupUnconfirmed) && errors.As(err, &exitErr) && exitErr.ExitCode() == 44 {
+			t.Fatal("unexpected exit 44 classification")
+		}
+		if !errors.Is(err, ErrCleanupUnconfirmed) {
+			t.Fatalf("expected ErrCleanupUnconfirmed, got %v", err)
+		}
+		for range 400 {
+			if _, ok := launches.Load(cmd); !ok {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("retained ownership lease never released after child expired")
+	})
 }

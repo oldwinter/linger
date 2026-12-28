@@ -167,8 +167,8 @@ func sameWriter(a, b io.Writer) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
-	if ta != tb || !ta.Comparable() {
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
 		return false
 	}
 	return a == b
@@ -636,6 +636,9 @@ func Release(cmd *exec.Cmd) {
 
 // Run handles a bounded helper operation, including descendants holding pipes.
 // Longer-lived protocol clients use Start/Signal/WaitEmpty/Release directly.
+// If Run returns ErrCleanupUnconfirmed, cmd.Wait may still be running in the
+// background while ownership is retained; callers must classify exit status via
+// errors.As(err, &exitErr) and must not read cmd.ProcessState directly.
 func Run(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration) error {
 	return runOwned(ctx, cmd, pipeBudget, runOptions{})
 }
