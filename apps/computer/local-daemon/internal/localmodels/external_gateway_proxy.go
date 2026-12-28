@@ -381,33 +381,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 			pr.Out.URL.RawPath = ""
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 
-			// Strip client-controlled forwarding, privacy, and auth headers so
-			// only server-side validated identity and attribution reach Magpie.
-			for _, hdr := range []string{
-				"Authorization",
-				"Proxy-Authorization",
-				"Cookie",
-				"X-Api-Key",
-				"Api-Key",
-				"X-Goog-Api-Key",
-				ExternalGatewayHeaderSession,
-				privacy.HeaderSessionID,
-				privacy.HeaderDecisionChoice,
-				"X-Linger-Room-ID",
-				"X-Linger-Run-ID",
-				"X-Linger-Task-ID",
-				"X-Linger-Privacy-Origin",
-				"X-Forwarded-For",
-				"X-Forwarded-Host",
-				"X-Forwarded-Proto",
-				"Forwarded",
-				"Sec-Fetch-Mode",
-				"Sec-Fetch-Site",
-				"Sec-Fetch-Dest",
-				"Sec-Fetch-User",
-			} {
-				pr.Out.Header.Del(hdr)
-			}
+			stripExternalGatewayClientHeaders(pr.Out.Header)
 
 			if lease, ok := pr.In.Context().Value(extgwCtxKeyLease).(*externalGatewayLeaseRecord); ok && lease != nil {
 				pr.Out.Header.Set(ExternalGatewayHeaderSession, lease.magpieSessionID)
@@ -677,7 +651,7 @@ func (p *ExternalGatewayProxy) Close() {
 }
 
 func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request, revProxy *httputil.ReverseProxy) {
-	if !isLoopbackProxyHost(r.Host, p.boundPort) {
+	if !isExternalGatewayLoopbackHost(r.Host, p.boundPort) {
 		writeExternalGatewayJSONError(w, http.StatusForbidden, ExternalGatewayErrEndpointForbidden, "Forbidden host.")
 		return
 	}
@@ -1003,36 +977,6 @@ func (t *dynamicExternalGatewayTransport) RoundTrip(req *http.Request) (*http.Re
 	// ignoring any client-supplied X-Linger-Privacy-Session header.
 	copied.SessionIDFunc = extgwLeaseVaultSessionID
 	return privacy.NewAirlockRoundTripper(t.base, copied).RoundTrip(req)
-}
-
-func isBrowserFetchRequest(r *http.Request) bool {
-	for _, hdr := range []string{
-		"Referer",
-		"Sec-Fetch-Site",
-		"Sec-Fetch-Dest",
-		"Sec-Fetch-User",
-		"Access-Control-Request-Method",
-		"Access-Control-Request-Headers",
-		"Access-Control-Request-Private-Network",
-	} {
-		if len(r.Header.Values(hdr)) > 0 {
-			return true
-		}
-	}
-	// Node.js's built-in WHATWG fetch (undici) unconditionally appends a lone
-	// "Sec-Fetch-Mode: cors" header on potentially trustworthy loopback URLs
-	// (http://127.0.0.1) without setting Origin, Referer, Sec-Fetch-Site,
-	// Sec-Fetch-Dest, or Sec-Fetch-User. Every Fetch-Metadata-capable browser
-	// always pairs Sec-Fetch-Mode with Sec-Fetch-Site (and Origin on CORS
-	// requests), so a lone "Sec-Fetch-Mode: cors" cannot come from a browser,
-	// while any other mode or duplicate header remains rejected.
-	modes := r.Header.Values("Sec-Fetch-Mode")
-	if len(modes) > 0 {
-		if len(modes) != 1 || !strings.EqualFold(strings.TrimSpace(modes[0]), "cors") {
-			return true
-		}
-	}
-	return false
 }
 
 func splitCapabilityPath(rawPath string) (token, rest string, ok bool) {
