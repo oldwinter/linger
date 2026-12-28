@@ -747,19 +747,32 @@ func (s *Service) CreateHumanCliActionConfirmation(
 			return HumanCliActionConfirmationResult{}, err
 		}
 
-		if err := queries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+candidateRoomID); err != nil {
+		// Isolate candidate room lock acquisition inside a savepoint so if
+		// post-lock re-verification discovers a concurrent archive, leave,
+		// removal, or deletion, rolling back the savepoint releases both
+		// pg_advisory_xact_lock and FOR NO KEY UPDATE locks on the stale
+		// candidate before advancing to the next room (preventing 40P01
+		// lock-order inversion deadlocks with multi-room transactions).
+		attemptTx, err := tx.Begin(ctx)
+		if err != nil {
 			return HumanCliActionConfirmationResult{}, err
 		}
-		if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+		attemptQueries := store.New(attemptTx)
+		if err := attemptQueries.AcquireAdvisoryTransactionLock(ctx, "room-membership|"+candidateRoomID); err != nil {
+			_ = attemptTx.Rollback(ctx)
+			return HumanCliActionConfirmationResult{}, err
+		}
+		if err := attemptQueries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
 			TenantID: tenantID, RoomIds: []string{candidateRoomID},
 		}); err != nil {
+			_ = attemptTx.Rollback(ctx)
 			return HumanCliActionConfirmationResult{}, err
 		}
 		// Re-verify all participation and lifecycle invariants under the room
 		// lock so a concurrent archive, leave, removal, or deletion cannot
 		// strand the confirmation card in an unusable Room.
 		var stillEligible bool
-		err = tx.QueryRow(ctx, `SELECT EXISTS (
+		err = attemptTx.QueryRow(ctx, `SELECT EXISTS (
  SELECT 1
  FROM rooms room
  JOIN active_room_members member
@@ -776,21 +789,32 @@ func (s *Service) CreateHumanCliActionConfirmation(
    AND room_actor_participating(room.id, $3) IS TRUE
 )`, candidateRoomID, tenantID, humanActorID).Scan(&stillEligible)
 		if err != nil {
+			_ = attemptTx.Rollback(ctx)
 			return HumanCliActionConfirmationResult{}, err
 		}
 		if !stillEligible {
+			if rbErr := attemptTx.Rollback(ctx); rbErr != nil {
+				return HumanCliActionConfirmationResult{}, rbErr
+			}
 			excludedRoomIDs = append(excludedRoomIDs, candidateRoomID)
 			continue
 		}
-		actorRow, actorErr := queries.GetHumanRoomMemberActor(ctx, store.GetHumanRoomMemberActorParams{
+		actorRow, actorErr := attemptQueries.GetHumanRoomMemberActor(ctx, store.GetHumanRoomMemberActorParams{
 			RoomID: candidateRoomID, ActorID: humanActorID, TenantID: tenantID, Kind: "human",
 		})
 		if errors.Is(actorErr, pgx.ErrNoRows) {
+			if rbErr := attemptTx.Rollback(ctx); rbErr != nil {
+				return HumanCliActionConfirmationResult{}, rbErr
+			}
 			excludedRoomIDs = append(excludedRoomIDs, candidateRoomID)
 			continue
 		}
 		if actorErr != nil {
+			_ = attemptTx.Rollback(ctx)
 			return HumanCliActionConfirmationResult{}, actorErr
+		}
+		if err := attemptTx.Commit(ctx); err != nil {
+			return HumanCliActionConfirmationResult{}, err
 		}
 		roomID = candidateRoomID
 		humanActor = actorRow

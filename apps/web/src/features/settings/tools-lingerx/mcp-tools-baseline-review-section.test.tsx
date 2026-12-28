@@ -44,26 +44,32 @@ const PAYLOAD_DIGEST = `sha256:${"d".repeat(64)}`;
 function renderSection(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
   props?: {
-    readonly queryComputerId?: string;
     readonly onSelectQueryComputer?: (computerId: string) => void;
+    readonly queryClient?: QueryClient;
+    readonly queryComputerId?: string;
   },
 ) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  return render(
-    <QueryClientProvider client={queryClient}>
-      <TeamHubRuntimeProvider runtime={runtime}>
-        <MemoryRouter initialEntries={["/t/tenant-northstar/settings/mcp"]}>
-          <McpToolsBaselineReviewSection
-            onSelectQueryComputer={props?.onSelectQueryComputer}
-            queryComputerId={props?.queryComputerId}
-            tenantId="tenant-northstar"
-          />
-        </MemoryRouter>
-      </TeamHubRuntimeProvider>
-    </QueryClientProvider>,
-  );
+  const queryClient =
+    props?.queryClient ??
+    new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+  return {
+    ...render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/settings/mcp"]}>
+            <McpToolsBaselineReviewSection
+              onSelectQueryComputer={props?.onSelectQueryComputer}
+              queryComputerId={props?.queryComputerId}
+              tenantId="tenant-northstar"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    ),
+    queryClient,
+  };
 }
 
 function makeComputer(
@@ -1585,5 +1591,110 @@ describe("McpToolsBaselineReviewSection", () => {
     await runModalCheck("en", "drifted");
     await runModalCheck("zh-CN", "initial");
     await runModalCheck("zh-CN", "drifted");
+  });
+
+  it("binds row notices to pending_digest and prunes stale notices on background useQueries refetches", async () => {
+    const runtime = createTestTeamHubRuntime();
+    registerComputers(runtime);
+
+    let livePhase: "digest_a" | "empty" | "digest_b" | "digest_a_returned" =
+      "digest_a";
+    const makePending = (digest: string) => ({
+      computer_id: "comp_local_1",
+      online: true,
+      fail_closed: false,
+      approved: [],
+      pending: [
+        {
+          server_key: SERVER_KEY,
+          server_id: "github",
+          display_name: "GitHub",
+          transport: "streamable_http",
+          endpoint_fingerprint: DIGEST_A,
+          baseline_digest: DIGEST_A,
+          pending_digest: digest,
+          reason: "baseline_drift",
+          rejected: false,
+          observed_at: "2026-12-28T06:00:00Z",
+          diff: {
+            added: [
+              {
+                name: "run_shell",
+                risk_level: "high",
+                risk_reasons: ["exec_shell"],
+              },
+            ],
+            high_risk_count: 1,
+            exempt_claim_count: 0,
+          },
+        },
+      ],
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+      () => {
+        if (livePhase === "empty") {
+          return {
+            computer_id: "comp_local_1",
+            online: true,
+            fail_closed: false,
+            approved: [],
+            pending: [],
+          };
+        }
+        return makePending(livePhase === "digest_b" ? DIGEST_B : DIGEST_A);
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+      () => makeConfirmationResponse(DIGEST_A),
+    );
+    runtime.server.on("POST", "/v0/decisions/{decisionId}", () =>
+      makeDecisionMessage("unknown"),
+    );
+
+    const { queryClient } = renderSection(runtime);
+    expect(
+      await screen.findByTestId("mcp-tools-baseline-review-section"),
+    ).toBeVisible();
+
+    // 1. Digest A enters "unknown" while A is still pending -> notice is displayed for A.
+    fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+    expect(
+      await screen.findByTestId("mcp-baseline-confirm-panel"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and trust" }));
+    expect(
+      await screen.findByTestId("mcp-baseline-notice-github"),
+    ).toHaveTextContent(/final result could not be confirmed yet/i);
+
+    // 2. Background React Query refetch returns pending=[] -> prunes notice & unmounts section to null!
+    livePhase = "empty";
+    await queryClient.refetchQueries();
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("mcp-tools-baseline-review-section"),
+      ).toBeNull(),
+    );
+
+    // 3. Later background refetch returns the SAME serverKey with NEW digest B -> ZERO stale notice from A!
+    livePhase = "digest_b";
+    await queryClient.refetchQueries();
+    expect(
+      await screen.findByTestId("mcp-baseline-pending-github"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("mcp-baseline-notice-github")).toBeNull();
+
+    // 4. Even if background refetch returned digest A again after pending=[],
+    //    the pruned old notice from step 1 MUST NOT reappear!
+    livePhase = "digest_a_returned";
+    await queryClient.refetchQueries();
+    expect(
+      await screen.findByTestId("mcp-baseline-pending-github"),
+    ).toBeVisible();
+    expect(screen.queryByTestId("mcp-baseline-notice-github")).toBeNull();
   });
 });

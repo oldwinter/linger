@@ -549,3 +549,234 @@ VALUES($1,'tenant_acme','actor_acme_alice','owner','actor_acme_alice'),($1,'tena
 			calls, aliceControlPath, serverKey, digestB)
 	}
 }
+
+// TestMcpToolsBaselineRoomSelectionRetryReleasesLocksPostgres proves on real
+// PostgreSQL 17 that when CreateHumanCliActionConfirmation selects candidate
+// room_z (created earlier) and discovers under lock that room_z was concurrently
+// archived, rolling back the candidate savepoint releases BOTH room_z's
+// pg_advisory_xact_lock AND FOR NO KEY UPDATE row lock BEFORE acquiring room_a
+// (where room_a < room_z), preventing a 40P01 deadlock against a concurrent
+// multi-room transaction locking [room_a, room_z] in ascending ID order.
+func TestMcpToolsBaselineRoomSelectionRetryReleasesLocksPostgres(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	const (
+		compBob = "comp_mcp_lock_bob"
+		roomA   = "room_mcp_lock_a"
+		roomZ   = "room_mcp_lock_z"
+	)
+	serverKey := "mcp:" + strings.Repeat("8", 64)
+	digestA := "sha256:" + strings.Repeat("c", 64)
+
+	fakeNodeServices := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"action": "mcp_tools_baseline_list",
+			"result": map[string]any{
+				"version":     1,
+				"fail_closed": false,
+				"approved":    []any{},
+				"pending": []map[string]any{
+					{
+						"server_key":           serverKey,
+						"server_id":            "github",
+						"display_name":         "GitHub",
+						"transport":            "streamable_http",
+						"endpoint_fingerprint": digestA,
+						"pending_digest":       digestA,
+						"reason":               "baseline_drift",
+						"rejected":             false,
+						"observed_at":          "2026-12-28T06:00:00Z",
+						"diff": map[string]any{
+							"added": []map[string]any{
+								{"name": "run_shell", "risk_level": "high", "risk_reasons": []string{"exec_shell"}},
+							},
+							"high_risk_count":    1,
+							"exempt_claim_count": 0,
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer fakeNodeServices.Close()
+
+	artifactRoot := integrationArtifactRoot(t)
+	databaseURL := newIntegrationDatabase(t)
+	pool, err := pgxpool.New(context.Background(), databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+
+	application, err := newIntegrationApp(
+		context.Background(),
+		config.ForTest(func(c *config.Config) {
+			c.ArtifactStorageRoot = artifactRoot
+			c.DatabaseURL = databaseURL
+			c.SessionTTL = time.Hour
+			c.CookieName = "teamhub_session"
+			c.NodeServicesURL = fakeNodeServices.URL
+			c.NodeServicesInternalToken = "test-node-secret"
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(application.Close)
+
+	server := httptest.NewServer(application.Handler())
+	registerIntegrationServerCleanup(t, server)
+	env := &testEnv{t: t, databaseURL: databaseURL, pool: pool, server: server}
+
+	bob := seedPeerHuman(t, env)
+	if _, err := pool.Exec(t.Context(), `
+INSERT INTO local_computers(computer_id,display_name,status,owner_tenant_id,owner_actor_id,last_seen_at)
+VALUES($1,'Bob Lock Test','online','tenant_acme','actor_acme_bob',clock_timestamp())`,
+		compBob,
+	); err != nil {
+		t.Fatalf("seed bob computer: %v", err)
+	}
+
+	// Seed room_z with an EARLIER created_at than room_a so candidate priority
+	// order is [room_z, room_a] while ascending lock order is [room_a, room_z].
+	if _, err := pool.Exec(t.Context(), `
+INSERT INTO rooms(id,tenant_id,name,created_by_actor_id,created_at) VALUES
+  ($1,'tenant_acme','Room Z Older','actor_acme_alice',clock_timestamp() - interval '2 minutes'),
+  ($2,'tenant_acme','Room A Newer','actor_acme_alice',clock_timestamp() - interval '1 minute')`,
+		roomZ, roomA,
+	); err != nil {
+		t.Fatalf("seed rooms: %v", err)
+	}
+	if _, err := pool.Exec(t.Context(), `
+INSERT INTO room_members(room_id,tenant_id,actor_id,role,added_by_actor_id) VALUES
+  ($1,'tenant_acme','actor_acme_bob','member','actor_acme_alice'),
+  ($2,'tenant_acme','actor_acme_bob','member','actor_acme_alice')`,
+		roomZ, roomA,
+	); err != nil {
+		t.Fatalf("seed room_members: %v", err)
+	}
+
+	waitForAdvisoryWaiter := func(lockKey string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			var waiters int
+			if err := pool.QueryRow(t.Context(), `
+SELECT count(*)
+FROM pg_locks l
+JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.locktype = 'advisory'
+  AND NOT l.granted
+  AND a.datname = current_database()
+  AND ((l.classid::bigint << 32) | (l.objid::bigint & x'ffffffff'::bigint)) = hashtextextended($1, 0)`,
+				lockKey,
+			).Scan(&waiters); err != nil {
+				t.Fatalf("query pg_locks waiter for %s: %v", lockKey, err)
+			}
+			if waiters > 0 {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for pg_locks advisory waiter on %s", lockKey)
+	}
+
+	// Conn 2: locks room_z and archives it inside an uncommitted transaction so
+	// Conn 1's initial SELECT still picks room_z and blocks on room_z's lock.
+	txArchive, err := pool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin txArchive: %v", err)
+	}
+	defer txArchive.Rollback(t.Context())
+	if _, err := txArchive.Exec(t.Context(), `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "room-membership|"+roomZ); err != nil {
+		t.Fatalf("txArchive lock room_z: %v", err)
+	}
+	if _, err := txArchive.Exec(t.Context(), `
+UPDATE rooms SET archived_at = clock_timestamp(), archived_by_actor_id = 'actor_acme_alice' WHERE id = $1`,
+		roomZ,
+	); err != nil {
+		t.Fatalf("txArchive archive room_z: %v", err)
+	}
+
+	// Conn 3: simulates a concurrent multi-room transaction (e.g. agent_deletion)
+	// holding ascending lock on room_a FIRST before later acquiring room_z.
+	txMultiRoom, err := pool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin txMultiRoom: %v", err)
+	}
+	defer txMultiRoom.Rollback(t.Context())
+	if _, err := txMultiRoom.Exec(t.Context(), `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "room-membership|"+roomA); err != nil {
+		t.Fatalf("txMultiRoom lock room_a: %v", err)
+	}
+	var lockedA string
+	if err := txMultiRoom.QueryRow(t.Context(), `SELECT id FROM rooms WHERE id = $1 FOR NO KEY UPDATE`, roomA).Scan(&lockedA); err != nil {
+		t.Fatalf("txMultiRoom row lock room_a: %v", err)
+	}
+
+	// Conn 1: run CreateHumanCliActionConfirmation via real HTTP handler in background.
+	type approveResp struct {
+		code int
+		body []byte
+	}
+	doneCh := make(chan approveResp, 1)
+	go func() {
+		code, _, body := env.request(
+			bob,
+			http.MethodPost,
+			"/v0/tenants/"+acmeTenant+"/local-computers/"+compBob+"/mcp-tools-baselines/approve",
+			map[string]any{
+				"server_key":      serverKey,
+				"expected_digest": digestA,
+			},
+			"",
+		)
+		doneCh <- approveResp{code: code, body: body}
+	}()
+
+	// 1. Wait until Conn 1 has selected room_z and is blocked on room-membership|room_z.
+	waitForAdvisoryWaiter("room-membership|" + roomZ)
+
+	// 2. Commit txArchive -> room_z is now archived; Conn 1 wakes up, re-checks
+	//    eligibility under lock, rolls back its savepoint (releasing room_z's
+	//    advisory + row locks!), and moves on to block on room-membership|room_a.
+	if err := txArchive.Commit(t.Context()); err != nil {
+		t.Fatalf("commit txArchive: %v", err)
+	}
+	waitForAdvisoryWaiter("room-membership|" + roomA)
+
+	// 3. DEADLOCK & LOCK-RELEASE PROOF: While Conn 1 is actively waiting on
+	//    room_a (held by txMultiRoom), txMultiRoom MUST immediately acquire BOTH
+	//    room_z's advisory lock (pg_try_advisory_xact_lock == true) AND room_z's
+	//    row lock (FOR UPDATE NOWAIT) with zero wait and zero 40P01 deadlock!
+	var gotRoomZAdvisory bool
+	if err := txMultiRoom.QueryRow(t.Context(), `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, "room-membership|"+roomZ).Scan(&gotRoomZAdvisory); err != nil {
+		t.Fatalf("txMultiRoom try advisory lock room_z: %v", err)
+	}
+	if !gotRoomZAdvisory {
+		t.Fatal("Conn 1 retained pg_advisory_xact_lock on stale room_z across retry (deadlock hazard!)")
+	}
+	var lockedZ string
+	if err := txMultiRoom.QueryRow(t.Context(), `SELECT id FROM rooms WHERE id = $1 FOR UPDATE NOWAIT`, roomZ).Scan(&lockedZ); err != nil {
+		t.Fatalf("Conn 1 retained row lock on stale room_z across retry (FOR UPDATE NOWAIT failed): %v", err)
+	}
+
+	// 4. Release txMultiRoom -> Conn 1 acquires room_a and creates confirmation card cleanly!
+	if err := txMultiRoom.Commit(t.Context()); err != nil {
+		t.Fatalf("commit txMultiRoom: %v", err)
+	}
+
+	select {
+	case res := <-doneCh:
+		if res.code != http.StatusOK {
+			t.Fatalf("concurrent retry approve = %d %s, want 200", res.code, res.body)
+		}
+		var confirm httpapi.McpToolsBaselineApprovalConfirmationView
+		decode(t, res.body, &confirm)
+		if confirm.RoomId != roomA || confirm.DecisionId == "" {
+			t.Fatalf("expected confirmation card in room_a=%q, got room=%q decision=%q", roomA, confirm.RoomId, confirm.DecisionId)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for Conn 1 approve request to complete")
+	}
+}

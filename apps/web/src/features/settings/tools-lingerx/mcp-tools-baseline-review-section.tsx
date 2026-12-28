@@ -356,6 +356,7 @@ interface PendingConfirmationDialogState {
 }
 
 interface ServerNotice {
+  readonly pendingDigest: string;
   readonly retryable?: boolean;
   readonly text: string;
   readonly tone: "warning" | "danger";
@@ -419,15 +420,20 @@ export function McpToolsBaselineReviewSection({
   const baselineQueries = useQueries({
     queries: onlineComputers.map((item) => ({
       enabled: Boolean(tenantId && item.computer_id),
-      queryFn: () =>
-        teamHubData(
+      queryFn: async () => {
+        const data = await teamHubData(
           client.api.GET(
             "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
             {
               params: { path: { computerId: item.computer_id, tenantId } },
             },
           ),
-        ),
+        );
+        if (mountedRef.current) {
+          syncNoticesForComputer(item.computer_id, data);
+        }
+        return data;
+      },
       queryKey: localMcpToolsBaselinesQueryKey(tenantId, item.computer_id),
       retry: false,
     })),
@@ -498,13 +504,17 @@ export function McpToolsBaselineReviewSection({
     });
   }
 
-  function clearStaleNoticesForComputer(
+  function syncNoticesForComputer(
     computerId: string,
     latest: LocalMcpToolsBaselinesView | undefined,
+    options?: { readonly clearRetryable?: boolean },
   ) {
     const prefix = `${computerId}:`;
-    const activePendingKeys = new Set(
-      (latest?.pending ?? []).map((item) => item.server_key),
+    const activePendingDigestByKey = new Map(
+      (latest?.pending ?? []).map((item) => [
+        item.server_key,
+        item.pending_digest,
+      ]),
     );
     setNoticeByKey((prev) => {
       let changed = false;
@@ -515,9 +525,14 @@ export function McpToolsBaselineReviewSection({
           continue;
         }
         const serverKey = key.slice(prefix.length);
-        // Clear retryable refresh/conflict notices and notices for servers no
-        // longer pending so a resolved computer cleanly returns to 0px.
-        if (value.retryable || !activePendingKeys.has(serverKey)) {
+        const liveDigest = activePendingDigestByKey.get(serverKey);
+        // Prune notices whose server disappeared or moved to a different
+        // pending_digest, plus retryable notices on explicit refresh.
+        if (
+          (options?.clearRetryable && value.retryable) ||
+          !liveDigest ||
+          liveDigest !== value.pendingDigest
+        ) {
           changed = true;
           continue;
         }
@@ -549,14 +564,16 @@ export function McpToolsBaselineReviewSection({
         queryKey: localMcpToolsBaselinesQueryKey(tenantId, computerId),
       });
       if (mountedRef.current) {
-        clearStaleNoticesForComputer(computerId, undefined);
+        syncNoticesForComputer(computerId, undefined, { clearRetryable: true });
       }
       return { data: undefined, ok: true };
     }
     const result = await targetQuery.refetch();
     if (result.status === "success") {
       if (mountedRef.current) {
-        clearStaleNoticesForComputer(computerId, result.data);
+        syncNoticesForComputer(computerId, result.data, {
+          clearRetryable: true,
+        });
       }
       return { data: result.data, ok: true };
     }
@@ -567,21 +584,27 @@ export function McpToolsBaselineReviewSection({
     void refetchComputerBaselines(computerId);
   }
 
-  async function handleDigestMismatch(computerId: string, serverKey: string) {
+  async function handleDigestMismatch(
+    computerId: string,
+    serverKey: string,
+    fallbackDigest: string,
+  ) {
     const refreshed = await refetchComputerBaselines(computerId);
     if (!mountedRef.current) return;
     if (refreshed.ok) {
-      const stillPending = (refreshed.data?.pending ?? []).some(
+      const matched = (refreshed.data?.pending ?? []).find(
         (item) => item.server_key === serverKey,
       );
-      if (stillPending) {
+      if (matched) {
         setNotice(computerId, serverKey, {
+          pendingDigest: matched.pending_digest,
           text: t(bm.conflictNotice),
           tone: "warning",
         });
       }
     } else {
       setNotice(computerId, serverKey, {
+        pendingDigest: fallbackDigest,
         retryable: true,
         text: t(bm.conflictRefreshFailedNotice),
         tone: "danger",
@@ -594,13 +617,15 @@ export function McpToolsBaselineReviewSection({
     computerId: string,
     computerName: string,
     serverKey: string,
+    expectedDigest: string,
   ) {
     if (isDigestMismatchError(error)) {
-      void handleDigestMismatch(computerId, serverKey);
+      void handleDigestMismatch(computerId, serverKey, expectedDigest);
       return;
     }
     if (isStorageError(error)) {
       setNotice(computerId, serverKey, {
+        pendingDigest: expectedDigest,
         retryable: true,
         text: t(bm.storageErrorNotice, { computer: computerName }),
         tone: "danger",
@@ -609,6 +634,7 @@ export function McpToolsBaselineReviewSection({
     }
     if (isOfflineError(error)) {
       setNotice(computerId, serverKey, {
+        pendingDigest: expectedDigest,
         retryable: true,
         text: t(bm.computerOfflineNotice, { computer: computerName }),
         tone: "warning",
@@ -617,6 +643,7 @@ export function McpToolsBaselineReviewSection({
     }
     if (isUnsupportedError(error)) {
       setNotice(computerId, serverKey, {
+        pendingDigest: expectedDigest,
         text: t(bm.unsupportedErrorNotice),
         tone: "warning",
       });
@@ -624,12 +651,14 @@ export function McpToolsBaselineReviewSection({
     }
     if (isConfirmationRoomUnavailableError(error)) {
       setNotice(computerId, serverKey, {
+        pendingDigest: expectedDigest,
         text: t(bm.confirmRoomUnavailableNotice),
         tone: "warning",
       });
       return;
     }
     setNotice(computerId, serverKey, {
+      pendingDigest: expectedDigest,
       retryable: true,
       text: t(bm.actionErrorNotice),
       tone: "danger",
@@ -687,11 +716,13 @@ export function McpToolsBaselineReviewSection({
     state: PendingConfirmationDialogState,
   ) {
     if (!mountedRef.current) return;
-    const { computerId, computerName, serverKey } = state;
+    const { computerId, computerName, confirmation, serverKey } = state;
+    const expectedDigest = confirmation.expected_digest;
     if (result.status === "denied") {
       setPendingConfirmation(null);
       setConfirmError(null);
       setNotice(computerId, serverKey, {
+        pendingDigest: expectedDigest,
         text: t(bm.confirmDeniedNotice),
         tone: "warning",
       });
@@ -708,6 +739,7 @@ export function McpToolsBaselineReviewSection({
       setPendingConfirmation(null);
       setConfirmError(null);
       setNotice(computerId, serverKey, {
+        pendingDigest: expectedDigest,
         text: t(bm.confirmExpiredNotice),
         tone: "warning",
       });
@@ -718,13 +750,16 @@ export function McpToolsBaselineReviewSection({
       setConfirmError(null);
       const refreshed = await refetchComputerBaselines(computerId);
       if (!mountedRef.current) return;
-      const stillPending =
+      const matchedSameDigest =
         !refreshed.ok ||
         (refreshed.data?.pending ?? []).some(
-          (item) => item.server_key === serverKey,
+          (item) =>
+            item.server_key === serverKey &&
+            item.pending_digest === expectedDigest,
         );
-      if (stillPending) {
+      if (matchedSameDigest) {
         setNotice(computerId, serverKey, {
+          pendingDigest: expectedDigest,
           retryable: true,
           text: t(bm.confirmUnknownNotice, { computer: computerName }),
           tone: "warning",
@@ -736,6 +771,7 @@ export function McpToolsBaselineReviewSection({
       setPendingConfirmation(null);
       setConfirmError(null);
       setNotice(computerId, serverKey, {
+        pendingDigest: expectedDigest,
         retryable: true,
         text: t(bm.confirmPendingTimeoutNotice, { computer: computerName }),
         tone: "warning",
@@ -747,11 +783,12 @@ export function McpToolsBaselineReviewSection({
       setConfirmError(null);
       const outcome = result.outcome ?? "";
       if (outcome.startsWith("state_conflict")) {
-        await handleDigestMismatch(computerId, serverKey);
+        await handleDigestMismatch(computerId, serverKey, expectedDigest);
         return;
       }
       if (outcome.startsWith("storage_unavailable")) {
         setNotice(computerId, serverKey, {
+          pendingDigest: expectedDigest,
           retryable: true,
           text: t(bm.storageErrorNotice, { computer: computerName }),
           tone: "danger",
@@ -760,6 +797,7 @@ export function McpToolsBaselineReviewSection({
       }
       if (outcome.startsWith("computer_offline")) {
         setNotice(computerId, serverKey, {
+          pendingDigest: expectedDigest,
           retryable: true,
           text: t(bm.computerOfflineNotice, { computer: computerName }),
           tone: "warning",
@@ -767,6 +805,7 @@ export function McpToolsBaselineReviewSection({
         return;
       }
       setNotice(computerId, serverKey, {
+        pendingDigest: expectedDigest,
         retryable: true,
         text: t(bm.actionErrorNotice),
         tone: "danger",
@@ -803,6 +842,7 @@ export function McpToolsBaselineReviewSection({
         variables.computerId,
         variables.computerName,
         variables.serverKey,
+        variables.expectedDigest,
       );
     },
     onSuccess: ({ confirmation, input }) => {
@@ -880,6 +920,7 @@ export function McpToolsBaselineReviewSection({
         void handleDigestMismatch(
           variables.state.computerId,
           variables.state.serverKey,
+          variables.state.confirmation.expected_digest,
         );
         return;
       }
@@ -917,6 +958,7 @@ export function McpToolsBaselineReviewSection({
         variables.computerId,
         variables.computerName,
         variables.serverKey,
+        variables.expectedDigest,
       );
     },
     onSuccess: (updated, variables) => {
@@ -1162,8 +1204,13 @@ export function McpToolsBaselineReviewSection({
         {pending.length > 0 ? (
           <SettingsCard>
             {pending.map((item) => {
-              const notice =
+              const storedNotice =
                 noticeByKey[noticeKey(displayedComputerId, item.server_key)];
+              const notice =
+                storedNotice &&
+                storedNotice.pendingDigest === item.pending_digest
+                  ? storedNotice
+                  : undefined;
               const preparingApproval =
                 startApprovalMutation.isPending &&
                 startApprovalMutation.variables?.computerId ===
