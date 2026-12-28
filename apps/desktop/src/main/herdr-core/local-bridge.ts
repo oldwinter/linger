@@ -3060,10 +3060,18 @@ export class HerdrCoreLocalBridge {
       const maxBytes = maxBytesRaw
         ? parsePositiveInt(maxBytesRaw, 262_144, 1_024, 262_144)
         : undefined;
-      const result = worktreeService.inspectFile(
+      const start = query.get("start_line");
+      const count = query.get("line_count");
+      const result = await worktreeService.inspectFile(
         targetPath.path,
         relPath,
         maxBytes,
+        start === null && count === null
+          ? undefined
+          : {
+              startLine: Number(start ?? 1),
+              lineCount: Number(count ?? 200),
+            },
       );
       if (!result.ok) {
         writeError(
