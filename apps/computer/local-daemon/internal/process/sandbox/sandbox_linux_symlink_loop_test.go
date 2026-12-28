@@ -202,7 +202,7 @@ func runSymlinkLoopProbe(t *testing.T, req symlinkLoopProbeRequest) symlinkLoopP
 func TestWalkAllowedTreeSkipsSymlinksAndBreaksCycles(t *testing.T) {
 	t.Parallel()
 
-	base := t.TempDir()
+	base := resolvePathPreserveMissing(t.TempDir())
 	root := filepath.Join(base, "root")
 	outside := filepath.Join(base, "outside")
 	dirA := filepath.Join(root, "a")
@@ -505,7 +505,7 @@ func TestWalkAllowedTreeCycleGuardVisitedDirsAndPaths(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses POSIX 0o000 directory permissions")
 		}
-		lockedDir := filepath.Join(t.TempDir(), "locked")
+		lockedDir := filepath.Join(resolvePathPreserveMissing(t.TempDir()), "locked")
 		if err := os.MkdirAll(lockedDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -552,7 +552,7 @@ func TestAddLandlockPathRuleSkipsSymlinksAtomically(t *testing.T) {
 	fd := int(rulesetFD)
 	defer func() { _ = unix.Close(fd) }()
 
-	dir := t.TempDir()
+	dir := resolvePathPreserveMissing(t.TempDir())
 	realFile := filepath.Join(dir, "real.txt")
 	if err := os.WriteFile(realFile, []byte("ok"), 0o600); err != nil {
 		t.Fatal(err)
@@ -570,9 +570,21 @@ func TestAddLandlockPathRuleSkipsSymlinksAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Control assertion with an invalid ruleset FD (-1): a regular file must
+	// reach landlock_add_rule and fail with EBADF, whereas symlinks must be
+	// skipped atomically via O_NOFOLLOW + S_IFLNK before the syscall runs.
+	if err := addLandlockPathRule(-1, realFile, writeDir, writeFile); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("addLandlockPathRule(-1, %q) = %v, want unix.EBADF", realFile, err)
+	}
+	if err := addLandlockPathRule(fd, realFile, writeDir, writeFile); err != nil {
+		t.Fatalf("addLandlockPathRule(fd, %q) returned unexpected error: %v", realFile, err)
+	}
 	for _, p := range []string{linkToReal, selfLoop, dangling} {
+		if err := addLandlockPathRule(-1, p, writeDir, writeFile); err != nil {
+			t.Fatalf("addLandlockPathRule(-1, %q) = %v, want nil (symlink must be skipped before landlock_add_rule)", p, err)
+		}
 		if err := addLandlockPathRule(fd, p, writeDir, writeFile); err != nil {
-			t.Fatalf("addLandlockPathRule(%q) returned unexpected error: %v", p, err)
+			t.Fatalf("addLandlockPathRule(fd, %q) returned unexpected error: %v", p, err)
 		}
 	}
 }
@@ -584,7 +596,7 @@ func TestLinuxLandlockSurvivesSymlinkLoopsAndPreservesExclusions(t *testing.T) {
 	}
 
 	t.Run("self_loop_parent_loop_and_mutual_cycle_in_ancestors", func(t *testing.T) {
-		root := t.TempDir()
+		root := resolvePathPreserveMissing(t.TempDir())
 		ancestor := filepath.Join(root, "ancestor")
 		dirA := filepath.Join(ancestor, "a")
 		dirB := filepath.Join(ancestor, "b")
@@ -672,7 +684,7 @@ func TestLinuxLandlockSurvivesSymlinkLoopsAndPreservesExclusions(t *testing.T) {
 	})
 
 	t.Run("bounded_writable_root_symlink_escape_stays_blocked", func(t *testing.T) {
-		root := t.TempDir()
+		root := resolvePathPreserveMissing(t.TempDir())
 		writableRoot := filepath.Join(root, "writable")
 		writableSubDir := filepath.Join(writableRoot, "sub")
 		protectedDir := filepath.Join(writableRoot, "protected")
