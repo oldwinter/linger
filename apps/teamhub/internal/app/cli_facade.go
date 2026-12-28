@@ -266,7 +266,7 @@ func (a *App) authorizeUserArtifactOwnerAction(
 var (
 	agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
 	agentURLSignedParamPattern   = regexp.MustCompile(`(?i)[?#&;](?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=`)
-	agentSignedParamPattern      = regexp.MustCompile(`(?i)(^|[?#&;\s])(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)\s*=\s*[^\s&;,"'<>)\]]+`)
+	agentSignedParamPattern      = regexp.MustCompile("(?i)(^|[^A-Za-z0-9_-])(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)[\\s\\p{Z}]*=[\\s\\p{Z}]*(?:[^\\s\\p{Z}&;'\"`()\\[\\]{}<>,]+|\"[^\"\\s\\p{Z}]+\"|'[^'\\s\\p{Z}]+')")
 )
 
 func isASCIIAlphaNum(b byte) bool {

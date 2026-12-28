@@ -294,6 +294,18 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 			in:   "[a](https://blob.example.test/a.png?sig=1)[b](https://example.com/ok)",
 			want: "[a]([REDACTED_URL])[b](https://example.com/ok)",
 		},
+		{
+			in:   "sig=sample,token=secret",
+			want: "[REDACTED],[REDACTED]",
+		},
+		{
+			in:   "(sig=sample)",
+			want: "([REDACTED])",
+		},
+		{
+			in:   "`X-Goog-Signature=googfixture`",
+			want: "`[REDACTED]`",
+		},
 	} {
 		if got := SanitizeAgentRationale(tc.in); got != tc.want {
 			t.Fatalf("SanitizeAgentRationale(%q) = %q, want %q", tc.in, got, tc.want)
@@ -302,11 +314,20 @@ func TestSanitizeHelpersAndResolveEffectiveRedact(t *testing.T) {
 			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	// Non-signed URLs and hyphenated parameter names like show-token=false stay completely intact.
+	// Non-breaking space (\u00a0) acts as a valid key boundary in both helpers.
+	if got, want := SanitizeAgentSensitiveText("note\u00a0X-Amz-Signature=fixture"), "note\u00a0[REDACTED]"; got != want {
+		t.Fatalf("SanitizeAgentSensitiveText(NBSP) = %q, want %q", got, want)
+	}
+	if got, want := SanitizeAgentRationale("note\u00a0X-Amz-Signature=fixture"), "note [REDACTED]"; got != want {
+		t.Fatalf("SanitizeAgentRationale(NBSP) = %q, want %q", got, want)
+	}
+	// Non-signed URLs and hyphenated/underscored compound parameter names stay completely intact.
 	for _, safe := range []string{
 		"Docs https://example.com/docs/v(1)/readme.md",
 		"https://example.com/photo(1).png?show-token=false",
 		"photo(1).png?show-token=false",
+		"my_sig=1",
+		"mytoken=1",
 	} {
 		if got := SanitizeAgentSensitiveText(safe); got != safe {
 			t.Fatalf("SanitizeAgentSensitiveText(%q) = %q, want unchanged", safe, got)

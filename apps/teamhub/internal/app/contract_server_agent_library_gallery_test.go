@@ -1240,18 +1240,19 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 		}
 	}
 
-	// Confirmation card rationale preserves Markdown boundary text after signed URL (e.g., )—NOT approved)
-	// and preserves unsigned hyphenated query parameters like show-token=false.
+	// Confirmation card rationale preserves Markdown boundary text after signed URL (e.g., )—NOT approved),
+	// redacts punctuation/NBSP-delimited signed params, and preserves unsigned compound parameter names.
 	clearBoundaryBody, _ := json.Marshal(map[string]any{
 		"origin":    "all",
-		"rationale": "[doc](https://blob.example.test/photo.png?sig=sample)\u2014NOT approved [b](https://example.com/photo(1).png?show-token=false)",
+		"rationale": "[doc](https://blob.example.test/photo.png?sig=sample)\u2014NOT approved [b](https://example.com/photo(1).png?show-token=false) sig=sample,token=secret (sig=sample) `X-Goog-Signature=googfixture` note\u00a0X-Amz-Signature=fixture my_sig=1",
 	})
 	clearBoundaryRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearBoundaryBody, nil)
 	if clearBoundaryRec.Code != http.StatusOK || cards.count() != 3 {
 		t.Fatalf("clear boundary rationale card creation failed: status=%d cards=%d body=%s", clearBoundaryRec.Code, cards.count(), clearBoundaryRec.Body.String())
 	}
-	if got, want := cards.cardAt(2).command.CliActionConfirmation.View.AgentRationale, "[doc]([REDACTED_URL])\u2014NOT approved [b](https://example.com/photo(1).png?show-token=false)"; got != want {
-		t.Fatalf("confirmation card boundary rationale mismatch: got %q want %q", got, want)
+	wantBoundaryRationale := "[doc]([REDACTED_URL])\u2014NOT approved [b](https://example.com/photo(1).png?show-token=false) [REDACTED],[REDACTED] ([REDACTED]) `[REDACTED]` note [REDACTED] my_sig=1"
+	if got := cards.cardAt(2).command.CliActionConfirmation.View.AgentRationale; got != wantBoundaryRationale {
+		t.Fatalf("confirmation card boundary rationale mismatch: got %q want %q", got, wantBoundaryRationale)
 	}
 
 	// Empty gallery serializes [] for items and rooms (never JSON null).
