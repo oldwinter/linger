@@ -24,6 +24,7 @@ import {
   UNSAFE_NavigationContext,
   useLocation,
   useNavigate,
+  useNavigationType,
   useSearchParams,
 } from "react-router";
 
@@ -113,7 +114,15 @@ interface GallerySearchOwner {
 interface PendingSelfOwnerStamp {
   readonly nonce: string;
   readonly pathSearchHash: string;
+  readonly sourceFallbackMap: Map<string, string>;
   readonly sourceNavigationIdentity: string;
+  readonly sourceOwnershipEntryKey: string;
+}
+
+interface PendingForeignSearchClear {
+  readonly entryKey: string;
+  readonly fallbackMap: Map<string, string>;
+  readonly pathname: string;
 }
 
 interface DispatchedOwnerStamp {
@@ -134,10 +143,16 @@ function createOwnerStampNonce(): string {
 }
 
 // Per-component-instance WeakMaps tracking (1) the single in-flight self-triggered
-// owner-stamp `replace: true` nonce so genuine Back navigations between identical
-// consecutive URLs are never misclassified as self-stamps, and (2) the dispatched
-// stamp key so React StrictMode's synchronous double-effect emits strictly 1 replace.
+// owner-stamp `replace: true` nonce + source fallback key so genuine Back between
+// identical consecutive URLs is never misclassified and completed stamps release
+// their fallback slot immediately, (2) in-flight foreign `?q=` clears so completed
+// clears release their fallback slot while interrupted clears stay protected, and
+// (3) the dispatched stamp key so StrictMode emits strictly 1 replace.
 const pendingSelfOwnerStamps = new WeakMap<object, PendingSelfOwnerStamp>();
+const pendingForeignSearchClears = new WeakMap<
+  object,
+  PendingForeignSearchClear
+>();
 const dispatchedOwnerStamps = new WeakMap<object, DispatchedOwnerStamp>();
 
 // Fixed-point idempotent normalization: handles trailing whitespace after
@@ -167,46 +182,123 @@ function canonicalizeGallerySearchOwnerQuery(rawQuery: string): string {
 
 // Two-tier zero-leak fallback ownership maps for stateless entries whose
 // owner-stamp `replace: true` has not yet committed (or was interrupted):
+// - Both tiers store strictly primitive `string` keys and JSON-serialized
+//   primitive `string` values (zero object/QueryClient/router/DOM references).
 // - Tier 1 (non-"default" unique history keys): runtime bounded 200-entry LRU
-//   holding primitive strings ONLY (zero QueryClient/router/DOM references),
-//   surviving QueryClient swaps and recreated routers with zero cross-test collision.
-// - Tier 2 (initial "default" history key): WeakMap keyed by the active Router /
-//   Navigator instance so QueryClient swaps on the same Router resolve ownership
-//   while separate routers/tests stay isolated and GC cleanly.
-const claimedKeyedUrlSearchOwners = new Map<string, GallerySearchOwner>();
+//   for genuinely unstamped/interrupted entries (completed stamps and in-place
+//   replaces immediately delete their source key so normal navigation uses 0 slots).
+// - Tier 2 (initial "default" history key): WeakMap keyed by `window.history`
+//   for browser-history-backed routers (surviving router recreation over the same
+//   `window.history`) or by the active Router/Navigator instance for memory routers
+//   (keeping separate memory routers/tests strictly isolated and GC-clean).
+const claimedKeyedUrlSearchOwners = new Map<string, string>();
 const claimedDefaultUrlSearchOwners = new WeakMap<
   object,
-  Map<string, GallerySearchOwner>
+  Map<string, string>
 >();
+const browserHistoryBackedRouters = new WeakMap<object, boolean>();
+
+function serializeGallerySearchOwner(owner: GallerySearchOwner): string {
+  return JSON.stringify([
+    owner.authScopeKey,
+    owner.clientInstanceId,
+    owner.query,
+    owner.tenantId,
+  ]);
+}
+
+function deserializeGallerySearchOwner(
+  serialized: string,
+): GallerySearchOwner | null {
+  try {
+    const parsed: unknown = JSON.parse(serialized);
+    if (
+      !Array.isArray(parsed) ||
+      parsed.length !== 4 ||
+      typeof parsed[0] !== "string" ||
+      typeof parsed[1] !== "string" ||
+      typeof parsed[2] !== "string" ||
+      typeof parsed[3] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      authScopeKey: parsed[0],
+      clientInstanceId: parsed[1],
+      query: parsed[2],
+      tenantId: parsed[3],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolveDefaultOwnerFallbackScopeKey(
+  routerScopeKey: object,
+  targetWindow: Window | undefined,
+  location: {
+    readonly hash: string;
+    readonly key: string;
+    readonly pathname: string;
+    readonly search: string;
+  },
+): object {
+  if (!targetWindow) return routerScopeKey;
+  let isBrowserBacked = browserHistoryBackedRouters.get(routerScopeKey);
+  if (isBrowserBacked === undefined) {
+    const historyState = targetWindow.history.state as {
+      readonly key?: unknown;
+    } | null;
+    const browserKey =
+      historyState &&
+      typeof historyState.key === "string" &&
+      historyState.key.length > 0
+        ? historyState.key
+        : "default";
+    const effectiveKey = location.key || "default";
+    isBrowserBacked =
+      browserKey === effectiveKey &&
+      targetWindow.location.pathname === location.pathname &&
+      targetWindow.location.search === location.search &&
+      targetWindow.location.hash === location.hash;
+    browserHistoryBackedRouters.set(routerScopeKey, isBrowserBacked);
+  }
+  return isBrowserBacked ? targetWindow.history : routerScopeKey;
+}
 
 function getClaimedUrlSearchOwnerMap(
-  routerScopeKey: object,
+  defaultScopeKey: object,
   locationKey: string,
-): Map<string, GallerySearchOwner> {
+): Map<string, string> {
   if (locationKey && locationKey !== "default") {
     return claimedKeyedUrlSearchOwners;
   }
-  let map = claimedDefaultUrlSearchOwners.get(routerScopeKey);
+  let map = claimedDefaultUrlSearchOwners.get(defaultScopeKey);
   if (!map) {
-    map = new Map<string, GallerySearchOwner>();
-    claimedDefaultUrlSearchOwners.set(routerScopeKey, map);
+    map = new Map<string, string>();
+    claimedDefaultUrlSearchOwners.set(defaultScopeKey, map);
   }
   return map;
 }
 
 function readClaimedUrlSearchOwner(
-  map: Map<string, GallerySearchOwner>,
+  map: Map<string, string>,
   entryKey: string,
 ): GallerySearchOwner | null {
-  const existing = map.get(entryKey);
-  if (existing === undefined) return null;
+  const serialized = map.get(entryKey);
+  if (serialized === undefined) return null;
+  const parsed = deserializeGallerySearchOwner(serialized);
+  if (parsed === null) {
+    map.delete(entryKey);
+    return null;
+  }
   map.delete(entryKey);
-  map.set(entryKey, existing);
-  return existing;
+  map.set(entryKey, serialized);
+  return parsed;
 }
 
 function writeClaimedUrlSearchOwner(
-  map: Map<string, GallerySearchOwner>,
+  map: Map<string, string>,
   entryKey: string,
   owner: GallerySearchOwner,
 ): void {
@@ -216,7 +308,7 @@ function writeClaimedUrlSearchOwner(
     const oldestKey = map.keys().next().value;
     if (oldestKey !== undefined) map.delete(oldestKey);
   }
-  map.set(entryKey, owner);
+  map.set(entryKey, serializeGallerySearchOwner(owner));
 }
 
 function readLocationSearchOwner(state: unknown): GallerySearchOwner | null {
@@ -297,12 +389,16 @@ export function LibraryGalleryView({
   const dataRouterContext = useContext(UNSAFE_DataRouterContext);
   const navigationContext = useContext(UNSAFE_NavigationContext);
   const location = useLocation();
+  const navigationType = useNavigationType();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const routerScopeKey: object =
     dataRouterContext?.router ?? navigationContext.navigator;
+  const activeWindow =
+    dataRouterContext?.router.window ??
+    (typeof window !== "undefined" ? window : undefined);
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const accountId = identityQuery.data?.account.id;
   const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
@@ -349,37 +445,76 @@ export function LibraryGalleryView({
     rawStateOwner.query === canonicalUrlQuery
       ? rawStateOwner
       : null;
+  const liveRouterLocation = dataRouterContext?.router.state.location;
+  const liveRouterStateOwner =
+    canonicalUrlQuery &&
+    liveRouterLocation !== undefined &&
+    liveRouterLocation.pathname === location.pathname &&
+    liveRouterLocation.search === location.search
+      ? readLocationSearchOwner(liveRouterLocation.state)
+      : null;
+  const effectiveStateOwner =
+    stateOwner ??
+    (liveRouterStateOwner !== null &&
+    liveRouterStateOwner.query === canonicalUrlQuery
+      ? liveRouterStateOwner
+      : null);
+  const liveRouterClearedQuery =
+    Boolean(canonicalUrlQuery) &&
+    liveRouterLocation !== undefined &&
+    liveRouterLocation.pathname === location.pathname &&
+    parseGalleryUrlState(new URLSearchParams(liveRouterLocation.search))
+      .query === "";
+  const defaultOwnerFallbackScopeKey = resolveDefaultOwnerFallbackScopeKey(
+    routerScopeKey,
+    activeWindow,
+    location,
+  );
+  const fallbackOwnerMap = canonicalUrlQuery
+    ? getClaimedUrlSearchOwnerMap(defaultOwnerFallbackScopeKey, location.key)
+    : null;
   let isForeignUrlQuery = false;
   let ownerToStamp: GallerySearchOwner | null = null;
-  if (canonicalUrlQuery) {
-    const claimedMap = getClaimedUrlSearchOwnerMap(
-      routerScopeKey,
-      location.key,
-    );
-    let owner =
-      stateOwner ??
-      readClaimedUrlSearchOwner(claimedMap, searchOwnershipEntryKey);
-    if (owner === null) {
-      owner = {
-        authScopeKey,
-        clientInstanceId: queryClientId,
-        query: canonicalUrlQuery,
-        tenantId,
-      };
-      writeClaimedUrlSearchOwner(claimedMap, searchOwnershipEntryKey, owner);
-    }
-    const isAllowedOwner =
-      owner.clientInstanceId === queryClientId &&
-      owner.tenantId === tenantId &&
-      (owner.authScopeKey === authScopeKey ||
-        isDirectUnresolvedToFirstResolvedScope(
-          queryClient,
-          tenantId,
-          owner.authScopeKey,
-        ));
-    isForeignUrlQuery = !isAllowedOwner;
-    if (isAllowedOwner && stateOwner === null) {
-      ownerToStamp = owner;
+  if (canonicalUrlQuery && fallbackOwnerMap !== null) {
+    if (liveRouterClearedQuery) {
+      isForeignUrlQuery = true;
+      fallbackOwnerMap.delete(searchOwnershipEntryKey);
+    } else {
+      let owner: GallerySearchOwner | null = effectiveStateOwner;
+      if (owner !== null) {
+        fallbackOwnerMap.delete(searchOwnershipEntryKey);
+      } else {
+        owner = readClaimedUrlSearchOwner(
+          fallbackOwnerMap,
+          searchOwnershipEntryKey,
+        );
+        if (owner === null) {
+          owner = {
+            authScopeKey,
+            clientInstanceId: queryClientId,
+            query: canonicalUrlQuery,
+            tenantId,
+          };
+          writeClaimedUrlSearchOwner(
+            fallbackOwnerMap,
+            searchOwnershipEntryKey,
+            owner,
+          );
+        }
+      }
+      const isAllowedOwner =
+        owner.clientInstanceId === queryClientId &&
+        owner.tenantId === tenantId &&
+        (owner.authScopeKey === authScopeKey ||
+          isDirectUnresolvedToFirstResolvedScope(
+            queryClient,
+            tenantId,
+            owner.authScopeKey,
+          ));
+      isForeignUrlQuery = !isAllowedOwner;
+      if (isAllowedOwner && effectiveStateOwner === null) {
+        ownerToStamp = owner;
+      }
     }
   }
   const effectiveUrlQuery = isForeignUrlQuery ? "" : canonicalUrlQuery;
@@ -653,8 +788,11 @@ export function LibraryGalleryView({
     latestUpdateUrlStateRef.current = updateUrlState;
   }, [hiddenOnly, updateUrlState]);
 
-  // Consume any pending self-stamp nonce and dispatched-stamp dedup record once
-  // the target location commits (or if a different navigation supersedes them).
+  // Consume any pending self-stamp nonce, foreign-clear record, and dispatched-stamp
+  // dedup record once the target location commits (or if a different navigation
+  // supersedes them). Releasing fallback entries on committed self-stamps, in-place
+  // replaces, and committed foreign clears guarantees normal stamped navigation
+  // occupies 0 fallback slots while genuinely interrupted entries remain protected.
   const hasStateOwner = stateOwner !== null;
   useLayoutEffect(() => {
     const pending = pendingSelfOwnerStamps.get(instanceToken);
@@ -664,7 +802,25 @@ export function LibraryGalleryView({
         pending.pathSearchHash !== pathSearchHash ||
         pending.sourceNavigationIdentity !== navigationIdentity)
     ) {
+      if (
+        isSelfOwnerStampTransition ||
+        (navigationType === "REPLACE" &&
+          pending.sourceNavigationIdentity !== navigationIdentity)
+      ) {
+        pending.sourceFallbackMap.delete(pending.sourceOwnershipEntryKey);
+      }
       pendingSelfOwnerStamps.delete(instanceToken);
+    }
+    const pendingClear = pendingForeignSearchClears.get(instanceToken);
+    if (pendingClear && !isForeignUrlQuery) {
+      if (
+        canonicalUrlQuery === "" &&
+        navigationType === "REPLACE" &&
+        location.pathname === pendingClear.pathname
+      ) {
+        pendingClear.fallbackMap.delete(pendingClear.entryKey);
+      }
+      pendingForeignSearchClears.delete(instanceToken);
     }
     const dispatched = dispatchedOwnerStamps.get(instanceToken);
     if (
@@ -674,10 +830,14 @@ export function LibraryGalleryView({
       dispatchedOwnerStamps.delete(instanceToken);
     }
   }, [
+    canonicalUrlQuery,
     hasStateOwner,
     instanceToken,
+    isForeignUrlQuery,
     isSelfOwnerStampTransition,
+    location.pathname,
     navigationIdentity,
+    navigationType,
     pathSearchHash,
     sourceOwnerStampEntryKey,
   ]);
@@ -692,6 +852,7 @@ export function LibraryGalleryView({
   const stampOwnerTenantId = ownerToStamp?.tenantId ?? null;
   useLayoutEffect(() => {
     if (
+      fallbackOwnerMap === null ||
       stampOwnerAuthScopeKey === null ||
       stampOwnerClientInstanceId === null ||
       stampOwnerQuery === null ||
@@ -716,9 +877,11 @@ export function LibraryGalleryView({
     pendingSelfOwnerStamps.set(instanceToken, {
       nonce: stampNonce,
       pathSearchHash,
+      sourceFallbackMap: fallbackOwnerMap,
       sourceNavigationIdentity: navigationIdentity,
+      sourceOwnershipEntryKey: searchOwnershipEntryKey,
     });
-    void navigate(
+    const navResult = navigate(
       {
         hash: location.hash,
         pathname: location.pathname,
@@ -738,7 +901,26 @@ export function LibraryGalleryView({
         ),
       },
     );
+    const releaseIfStampCommitted = () => {
+      const committedState =
+        dataRouterContext?.router.state.location.state ??
+        (activeWindow
+          ? (
+              activeWindow.history.state as {
+                readonly usr?: unknown;
+              } | null
+            )?.usr
+          : undefined);
+      if (readLocationSearchOwnerStampNonce(committedState) === stampNonce) {
+        fallbackOwnerMap.delete(searchOwnershipEntryKey);
+      }
+    };
+    releaseIfStampCommitted();
+    void Promise.resolve(navResult).then(releaseIfStampCommitted);
   }, [
+    activeWindow,
+    dataRouterContext,
+    fallbackOwnerMap,
     instanceToken,
     location.hash,
     location.key,
@@ -748,6 +930,7 @@ export function LibraryGalleryView({
     navigate,
     navigationIdentity,
     pathSearchHash,
+    searchOwnershipEntryKey,
     sourceOwnerStampEntryKey,
     stampOwnerAuthScopeKey,
     stampOwnerClientInstanceId,
@@ -758,10 +941,38 @@ export function LibraryGalleryView({
   // Clear any foreign cross-scope `q` param from the URL once the replacement
   // scope commits (filters already suppressed it synchronously during render).
   useLayoutEffect(() => {
-    if (isForeignUrlQuery) {
+    if (isForeignUrlQuery && !liveRouterClearedQuery) {
+      if (fallbackOwnerMap !== null) {
+        pendingForeignSearchClears.set(instanceToken, {
+          entryKey: searchOwnershipEntryKey,
+          fallbackMap: fallbackOwnerMap,
+          pathname: location.pathname,
+        });
+      }
       latestUpdateUrlStateRef.current({ query: "" });
+      if (fallbackOwnerMap !== null) {
+        const liveLocation = dataRouterContext?.router.state.location;
+        if (
+          liveLocation &&
+          liveLocation.pathname === location.pathname &&
+          parseGalleryUrlState(new URLSearchParams(liveLocation.search))
+            .query === ""
+        ) {
+          fallbackOwnerMap.delete(searchOwnershipEntryKey);
+        }
+      }
     }
-  }, [isForeignUrlQuery, navigationIdentity, sessionKey]);
+  }, [
+    dataRouterContext,
+    fallbackOwnerMap,
+    instanceToken,
+    isForeignUrlQuery,
+    liveRouterClearedQuery,
+    location.pathname,
+    navigationIdentity,
+    searchOwnershipEntryKey,
+    sessionKey,
+  ]);
 
   // Schedule debounced search updates declaratively so a pending draft typed
   // before cold /v0/me hydration cleanly reschedules after first hydration.

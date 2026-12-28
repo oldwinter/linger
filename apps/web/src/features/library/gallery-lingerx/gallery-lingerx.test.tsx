@@ -6673,6 +6673,30 @@ describe("LibraryGalleryView", () => {
     view.unmount();
   });
 
+  async function restoreBrowserHistory(
+    originalHref: string,
+    originalState: unknown,
+    originalIdx: number,
+  ): Promise<void> {
+    const readIdx = () =>
+      typeof (window.history.state as { idx?: unknown } | null)?.idx ===
+      "number"
+        ? (window.history.state as { idx: number }).idx
+        : 0;
+    const delta = readIdx() - originalIdx;
+    if (delta !== 0) {
+      await new Promise<void>((resolve) => {
+        const onPopState = () => {
+          window.removeEventListener("popstate", onPopState);
+          resolve();
+        };
+        window.addEventListener("popstate", onPopState);
+        window.history.go(-delta);
+      });
+    }
+    window.history.replaceState(originalState, "", originalHref);
+  }
+
   it("[R23 P2-1] preserves ownership across interrupted owner-stamp replace and QueryClient swap on both memory and browser routers (and default entry on same router) with 0 foreign GET ?q= in StrictMode", async () => {
     const items = [
       makeGalleryItem(1, { filename: "artwork-1.png" }),
@@ -6770,6 +6794,12 @@ describe("LibraryGalleryView", () => {
       ];
 
       const originalHref = window.location.href;
+      const originalState: unknown = window.history.state;
+      const originalIdx =
+        typeof (window.history.state as { idx?: unknown } | null)?.idx ===
+        "number"
+          ? (window.history.state as { idx: number }).idx
+          : 0;
       if (routerKind === "browser") {
         window.history.replaceState(
           null,
@@ -6787,8 +6817,10 @@ describe("LibraryGalleryView", () => {
               ],
             });
 
+      let view: ReturnType<typeof render> | null = null;
+      let unsubscribe: (() => void) | null = null;
       try {
-        const view = render(
+        view = render(
           <StrictMode>
             <QueryClientProvider client={queryClientA}>
               <TeamHubRuntimeProvider runtime={runtime}>
@@ -6822,7 +6854,7 @@ describe("LibraryGalleryView", () => {
         });
 
         // Intercept the stamp replace triggered right after pushing the stateless URL.
-        const unsubscribe = router.subscribe((state) => {
+        unsubscribe = router.subscribe((state) => {
           if (
             state.navigation.state === "idle" &&
             state.historyAction === "PUSH" &&
@@ -6839,6 +6871,7 @@ describe("LibraryGalleryView", () => {
           );
         });
         unsubscribe();
+        unsubscribe = null;
 
         // Wait until the owner-stamp replace is suspended inside the route loader.
         await heldLoaderStarted;
@@ -6876,16 +6909,19 @@ describe("LibraryGalleryView", () => {
         });
         expect(accountBQueries).not.toContain("artwork-1");
         expect(accountBQueries.every((q) => q === "")).toBe(true);
-
-        view.unmount();
-        router.dispose();
-        expect(getGalleryScopeStateCountForTest(queryClientA)).toBe(0);
-        expect(getGalleryScopeStateCountForTest(queryClientB)).toBe(0);
       } finally {
+        for (const resolve of releaseHeldLoaderResolvers.splice(0)) {
+          resolve();
+        }
+        unsubscribe?.();
+        view?.unmount();
+        router.dispose();
         if (routerKind === "browser") {
-          window.history.replaceState(null, "", originalHref);
+          await restoreBrowserHistory(originalHref, originalState, originalIdx);
         }
       }
+      expect(getGalleryScopeStateCountForTest(queryClientA)).toBe(0);
+      expect(getGalleryScopeStateCountForTest(queryClientB)).toBe(0);
     };
 
     await runInterruptedPushScenario("memory");
@@ -7072,6 +7108,12 @@ describe("LibraryGalleryView", () => {
       );
 
       const originalHref = window.location.href;
+      const originalState: unknown = window.history.state;
+      const originalIdx =
+        typeof (window.history.state as { idx?: unknown } | null)?.idx ===
+        "number"
+          ? (window.history.state as { idx: number }).idx
+          : 0;
       window.history.replaceState(
         null,
         "",
@@ -7091,6 +7133,7 @@ describe("LibraryGalleryView", () => {
         if (state.historyAction === "REPLACE") replaceEvents += 1;
       });
 
+      let view: ReturnType<typeof render> | null = null;
       try {
         const tree = (
           <QueryClientProvider client={queryClient}>
@@ -7100,7 +7143,7 @@ describe("LibraryGalleryView", () => {
             </TeamHubRuntimeProvider>
           </QueryClientProvider>
         );
-        const view = render(strict ? <StrictMode>{tree}</StrictMode> : tree);
+        view = render(strict ? <StrictMode>{tree}</StrictMode> : tree);
 
         expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
         await waitFor(() => {
@@ -7113,15 +7156,14 @@ describe("LibraryGalleryView", () => {
 
         expect(replaceEvents).toBe(1);
         expect(replaceStateSpy).toHaveBeenCalledTimes(1);
-
-        unsubscribe();
-        view.unmount();
-        router.dispose();
-        expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
       } finally {
+        unsubscribe();
+        view?.unmount();
+        router.dispose();
         replaceStateSpy.mockRestore();
-        window.history.replaceState(null, "", originalHref);
+        await restoreBrowserHistory(originalHref, originalState, originalIdx);
       }
+      expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
     }
 
     // Verify interrupted-by-chat return as the SAME owner stamps cleanly once!
@@ -7230,5 +7272,474 @@ describe("LibraryGalleryView", () => {
     view.unmount();
     router.dispose();
     expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+  });
+
+  it("[R24 P2-1 / P3-1] normal stamped navigations and 205 pure replace-churn claims occupy 0 Tier-1 fallback slots and never evict an earlier interrupted entry (0 foreign GET ?q= on fresh-client Back) in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let activeAccount: "A" | "B" = "A";
+    const accountBQueries: string[] = [];
+    const items = [
+      makeGalleryItem(1, { filename: "artwork-1.png" }),
+      makeGalleryItem(2, { filename: "landscape-2.png" }),
+    ];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const q = query.get("q") ?? "";
+        if (activeAccount === "B") accountBQueries.push(q);
+        const filtered = q
+          ? items.filter((item) => item.filename.includes(q))
+          : items;
+        return {
+          hidden_count: 0,
+          items: filtered,
+          page: { has_more: false },
+          rooms: [],
+          total_count: filtered.length,
+        };
+      },
+    );
+
+    const queryClientA = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClientA.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [],
+      },
+    );
+    const queryClientB = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClientB.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "bob@example.test",
+          id: "account-bob",
+        },
+        actors: [],
+      },
+    );
+
+    let holdNextGalleryLoader = false;
+    const heldStartedResolvers: Array<() => void> = [];
+    const heldStarted = new Promise<void>((resolve) => {
+      heldStartedResolvers.push(resolve);
+    });
+    const releaseHeldResolvers: Array<() => void> = [];
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          loader: async () => {
+            if (!holdNextGalleryLoader) return null;
+            holdNextGalleryLoader = false;
+            for (const resolve of heldStartedResolvers.splice(0)) {
+              resolve();
+            }
+            await new Promise<void>((resolve) => {
+              releaseHeldResolvers.push(resolve);
+            });
+            return null;
+          },
+          path: "/t/:tenantId/library",
+        },
+        {
+          element: <div data-testid="room-chat-target">Room chat target</div>,
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ],
+      {
+        initialEntries: ["/t/tenant-northstar/library?tab=gallery&q=artwork-1"],
+      },
+    );
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClientA}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
+    await waitFor(() => {
+      expect(
+        (router.state.location.state as Record<string, unknown> | null)
+          ?.gallerySearchOwner,
+      ).toBeDefined();
+    });
+
+    // Push a second stateless entry whose stamp replace is held and interrupted by navigating to chat.
+    const unsubscribe = router.subscribe((state) => {
+      if (
+        state.navigation.state === "idle" &&
+        state.historyAction === "PUSH" &&
+        state.location.pathname === "/t/tenant-northstar/library" &&
+        state.location.state === null
+      ) {
+        holdNextGalleryLoader = true;
+      }
+    });
+    await act(async () => {
+      await router.navigate(
+        "/t/tenant-northstar/library?tab=gallery&q=artwork-1",
+      );
+    });
+    unsubscribe();
+    await heldStarted;
+    expect(router.state.location.state).toBeNull();
+    expect(router.state.location.key).not.toBe("default");
+
+    // Push chat to interrupt the held stamp; idx 1 remains state-free in history.
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-studio/chat");
+    });
+    for (const resolve of releaseHeldResolvers.splice(0)) {
+      resolve();
+    }
+    expect(await screen.findByTestId("room-chat-target")).toBeVisible();
+
+    // Perform 205 pure replace:true stamped claims at idx 2 (zero history growth).
+    for (let i = 1; i <= 205; i += 1) {
+      await act(async () => {
+        await router.navigate(
+          `/t/tenant-northstar/library?tab=gallery&q=churn-${i}`,
+          { replace: true },
+        );
+      });
+    }
+
+    // Replace idx 2 back to chat (zero history growth), swap to fresh QueryClient B, and click Back once!
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-studio/chat", {
+        replace: true,
+      });
+    });
+    expect(await screen.findByTestId("room-chat-target")).toBeVisible();
+
+    activeAccount = "B";
+    view.rerender(
+      <StrictMode>
+        <QueryClientProvider client={queryClientB}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    await act(async () => {
+      await router.navigate(-1);
+    });
+    await waitFor(() => {
+      expect(router.state.location.search).toBe("?tab=gallery");
+      expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+    });
+    expect(accountBQueries).not.toContain("artwork-1");
+    expect(accountBQueries.every((q) => q === "")).toBe(true);
+
+    view.unmount();
+    router.dispose();
+    expect(getGalleryScopeStateCountForTest(queryClientA)).toBe(0);
+    expect(getGalleryScopeStateCountForTest(queryClientB)).toBe(0);
+  });
+
+  it("[R24 P2-2 / P3-2] preserves interrupted default-entry ownership across rebuilt createBrowserRouter (both fresh QueryClient and same QueryClient account switch) and leaves 0 stale residue for fresh browser deep links", async () => {
+    const items = [
+      makeGalleryItem(1, { filename: "artwork-1.png" }),
+      makeGalleryItem(2, { filename: "landscape-2.png" }),
+    ];
+
+    for (const mode of ["fresh-client", "same-client-switch"] as const) {
+      const runtime = createTestTeamHubRuntime();
+      let activeAccount: "A" | "B" = "A";
+      const accountBQueries: string[] = [];
+
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/library/gallery",
+        ({ query }) => {
+          const q = query.get("q") ?? "";
+          if (activeAccount === "B") accountBQueries.push(q);
+          const filtered = q
+            ? items.filter((item) => item.filename.includes(q))
+            : items;
+          return {
+            hidden_count: 0,
+            items: filtered,
+            page: { has_more: false },
+            rooms: [],
+            total_count: filtered.length,
+          };
+        },
+      );
+
+      const queryClientA = new QueryClient({
+        defaultOptions: {
+          mutations: { retry: false },
+          queries: { retry: false },
+        },
+      });
+      queryClientA.setQueryData(
+        teamHubIdentityQueryOptions(runtime.client).queryKey,
+        {
+          account: {
+            created_at: "2026-12-25T00:00:00Z",
+            email: "alice@example.test",
+            id: "account-alice",
+          },
+          actors: [],
+        },
+      );
+      queryClientA.setQueryData(teamHubSessionQueryKey, {
+        account_id: "account-alice",
+        id: "session-alice",
+      });
+
+      const queryClientB =
+        mode === "fresh-client"
+          ? new QueryClient({
+              defaultOptions: {
+                mutations: { retry: false },
+                queries: { retry: false },
+              },
+            })
+          : queryClientA;
+
+      let loaderCalls = 0;
+      const stampHeldResolvers: Array<() => void> = [];
+      const stampHeld = new Promise<void>((resolve) => {
+        stampHeldResolvers.push(resolve);
+      });
+      const releaseHeldResolvers: Array<() => void> = [];
+
+      const makeRoutes = () => [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          loader: async () => {
+            loaderCalls += 1;
+            if (loaderCalls === 2) {
+              for (const resolve of stampHeldResolvers.splice(0)) {
+                resolve();
+              }
+              await new Promise<void>((resolve) => {
+                releaseHeldResolvers.push(resolve);
+              });
+            }
+            return null;
+          },
+          path: "/t/:tenantId/library",
+        },
+        {
+          element: <div data-testid="room-chat-target">Room chat target</div>,
+          path: "/t/:tenantId/rooms/:roomId/chat",
+        },
+      ];
+
+      const originalHref = window.location.href;
+      const originalState: unknown = window.history.state;
+      const originalIdx =
+        typeof (window.history.state as { idx?: unknown } | null)?.idx ===
+        "number"
+          ? (window.history.state as { idx: number }).idx
+          : 0;
+
+      window.history.replaceState(
+        null,
+        "",
+        "/t/tenant-northstar/library?tab=gallery&q=artwork-1",
+      );
+
+      const router1 = createBrowserRouter(makeRoutes());
+      let router2: ReturnType<typeof createBrowserRouter> | null = null;
+      let view1: ReturnType<typeof render> | null = null;
+      let view2: ReturnType<typeof render> | null = null;
+
+      try {
+        view1 = render(
+          <StrictMode>
+            <QueryClientProvider client={queryClientA}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <RouterProvider router={router1} />
+                <ToastViewport />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+        await stampHeld;
+        expect(router1.state.location.key).toBe("default");
+        expect(router1.state.location.state).toBeNull();
+
+        await act(async () => {
+          await router1.navigate("/t/tenant-northstar/rooms/room-studio/chat");
+        });
+        for (const resolve of releaseHeldResolvers.splice(0)) {
+          resolve();
+        }
+        expect(await screen.findByTestId("room-chat-target")).toBeVisible();
+
+        // Tear down browser router #1 and rebuild browser router #2 over the SAME window.history.
+        view1.unmount();
+        view1 = null;
+        router1.dispose();
+
+        activeAccount = "B";
+        queryClientB.setQueryData(
+          teamHubIdentityQueryOptions(runtime.client).queryKey,
+          {
+            account: {
+              created_at: "2026-12-25T00:00:00Z",
+              email: "bob@example.test",
+              id: "account-bob",
+            },
+            actors: [],
+          },
+        );
+        queryClientB.setQueryData(teamHubSessionQueryKey, {
+          account_id: "account-bob",
+          id: "session-bob",
+        });
+
+        const rebuiltRouter = createBrowserRouter(makeRoutes());
+        router2 = rebuiltRouter;
+        view2 = render(
+          <StrictMode>
+            <QueryClientProvider client={queryClientB}>
+              <TeamHubRuntimeProvider runtime={runtime}>
+                <RouterProvider router={rebuiltRouter} />
+                <ToastViewport />
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+        expect(await screen.findByTestId("room-chat-target")).toBeVisible();
+
+        await act(async () => {
+          await rebuiltRouter.navigate(-1);
+        });
+        await waitFor(() => {
+          expect(rebuiltRouter.state.location.search).toBe("?tab=gallery");
+          expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
+        });
+        expect(accountBQueries).not.toContain("artwork-1");
+        expect(accountBQueries.every((q) => q === "")).toBe(true);
+      } finally {
+        for (const resolve of releaseHeldResolvers.splice(0)) {
+          resolve();
+        }
+        view1?.unmount();
+        view2?.unmount();
+        router1.dispose();
+        router2?.dispose();
+        await restoreBrowserHistory(originalHref, originalState, originalIdx);
+      }
+
+      expect(getGalleryScopeStateCountForTest(queryClientA)).toBe(0);
+      expect(getGalleryScopeStateCountForTest(queryClientB)).toBe(0);
+    }
+
+    // Immediately verify a fresh browser deep link to the same URL loads ?q=artwork-1 normally!
+    const freshRuntime = createTestTeamHubRuntime();
+    const freshQueries: string[] = [];
+    freshRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const q = query.get("q") ?? "";
+        freshQueries.push(q);
+        const filtered = q
+          ? items.filter((item) => item.filename.includes(q))
+          : items;
+        return {
+          hidden_count: 0,
+          items: filtered,
+          page: { has_more: false },
+          rooms: [],
+          total_count: filtered.length,
+        };
+      },
+    );
+    const freshClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    freshClient.setQueryData(
+      teamHubIdentityQueryOptions(freshRuntime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "carol@example.test",
+          id: "account-carol",
+        },
+        actors: [],
+      },
+    );
+
+    const originalHref = window.location.href;
+    const originalState: unknown = window.history.state;
+    const originalIdx =
+      typeof (window.history.state as { idx?: unknown } | null)?.idx ===
+      "number"
+        ? (window.history.state as { idx: number }).idx
+        : 0;
+    window.history.replaceState(
+      null,
+      "",
+      "/t/tenant-northstar/library?tab=gallery&q=artwork-1",
+    );
+    const freshRouter = createBrowserRouter([
+      {
+        element: <LibraryGalleryView tenantId="tenant-northstar" />,
+        path: "/t/:tenantId/library",
+      },
+    ]);
+    let freshView: ReturnType<typeof render> | null = null;
+    try {
+      freshView = render(
+        <StrictMode>
+          <QueryClientProvider client={freshClient}>
+            <TeamHubRuntimeProvider runtime={freshRuntime}>
+              <RouterProvider router={freshRouter} />
+              <ToastViewport />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
+      expect(freshQueries).toContain("artwork-1");
+      expect(freshRouter.state.location.search).toBe(
+        "?tab=gallery&q=artwork-1",
+      );
+    } finally {
+      freshView?.unmount();
+      freshRouter.dispose();
+      await restoreBrowserHistory(originalHref, originalState, originalIdx);
+    }
+    expect(getGalleryScopeStateCountForTest(freshClient)).toBe(0);
   });
 });
