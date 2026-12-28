@@ -722,10 +722,19 @@ func (d *Daemon) cancelRoomPrefixWarmupForAgent(agentID string) {
 	}
 }
 
+// fenceRoomComposeSeqLocked advances the compose sequence fence past every
+// already-reserved compose so queued pre-fence composes cannot schedule a
+// warm-up after suspension or rollback while subsequent fresh composes reserve
+// strictly higher sequences. Caller must hold d.roomWarmupMu.
+func (d *Daemon) fenceRoomComposeSeqLocked() {
+	d.roomComposeSeq++
+	d.roomWarmupLatestSeq = max(d.roomWarmupLatestSeq, d.roomComposeSeq)
+}
+
 // suspendRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room
-// warm-up, invalidates outstanding Room prepare epochs, and suspends new
-// warm-ups during a reversible update drain without permanently closing
-// warm-up for the Daemon lifetime.
+// warm-up, invalidates outstanding Room prepare epochs and pre-reserved
+// compose sequences, and suspends new warm-ups during a reversible update
+// drain without permanently closing warm-up for the Daemon lifetime.
 func (d *Daemon) suspendRoomPrefixWarmup() {
 	if d == nil {
 		return
@@ -735,6 +744,7 @@ func (d *Daemon) suspendRoomPrefixWarmup() {
 	d.roomWarmupGen++
 	d.roomWarmupCapGen++
 	d.roomContextRuntimeEpoch++
+	d.fenceRoomComposeSeqLocked()
 	cancel := d.clearRoomWarmupSlotLocked()
 	clear(d.roomContextRuntimes)
 	d.roomWarmupMu.Unlock()
@@ -743,7 +753,8 @@ func (d *Daemon) suspendRoomPrefixWarmup() {
 	}
 }
 
-// resumeRoomPrefixWarmup lifts reversible update-drain warm-up suspension.
+// resumeRoomPrefixWarmup lifts reversible update-drain warm-up suspension and
+// advances the compose sequence fence past any compose queued while suspended.
 // Terminal closeRoomPrefixWarmup state is permanent and is never cleared.
 func (d *Daemon) resumeRoomPrefixWarmup() {
 	if d == nil {
@@ -751,14 +762,18 @@ func (d *Daemon) resumeRoomPrefixWarmup() {
 	}
 	d.roomWarmupMu.Lock()
 	if !d.roomWarmupClosed {
+		if d.roomWarmupSuspended {
+			d.fenceRoomComposeSeqLocked()
+		}
 		d.roomWarmupSuspended = false
 	}
 	d.roomWarmupMu.Unlock()
 }
 
 // closeRoomPrefixWarmup cancels any pending or in-flight Layer-2 Room warm-up,
-// invalidates outstanding Room prepare epochs, and permanently prevents new
-// ones from starting while the Daemon shuts down.
+// invalidates outstanding Room prepare epochs and pre-reserved compose
+// sequences, and permanently prevents new ones from starting while the Daemon
+// shuts down.
 func (d *Daemon) closeRoomPrefixWarmup() {
 	if d == nil {
 		return
@@ -768,6 +783,7 @@ func (d *Daemon) closeRoomPrefixWarmup() {
 	d.roomWarmupGen++
 	d.roomWarmupCapGen++
 	d.roomContextRuntimeEpoch++
+	d.fenceRoomComposeSeqLocked()
 	cancel := d.clearRoomWarmupSlotLocked()
 	clear(d.roomContextRuntimes)
 	d.roomWarmupMu.Unlock()

@@ -546,4 +546,175 @@ func TestUpdateDrainInterruptRecoveryRestoresRoomWarmupAndNegativeProbeCache(t *
 			t.Fatalf("post-rollback same-room warmups = %d/1, want 1/1", got)
 		}
 	})
+
+	t.Run("queued same-room compose behind blocked browse receipt before interrupt triggers zero stale warmups after rollback", func(t *testing.T) {
+		var warmupCalls atomic.Int32
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 512, nil
+			}
+		})
+		f.daemon.setConnectionWelcome(1, time.Now())
+		f.daemon.touchParkedResident = func(string, string) bool { return true }
+
+		delayed := &delayedReceiptStream{
+			fakeStream:     f.stream,
+			pausePrepareID: "prep-dispatch-browse-pre",
+			paused:         make(chan struct{}),
+			release:        make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(delayed.release) }) }
+
+		connCtx, cancelConn := context.WithCancel(t.Context())
+		dispatch := newCommandDispatcher(connCtx, delayed, defaultContextDispatchLimit)
+		t.Cleanup(func() {
+			cancelConn()
+			_ = dispatch.shutdown()
+		})
+		t.Cleanup(closeRelease)
+
+		cmdBrowse := piProviderPrepareCmd("prep-dispatch-browse-pre", "agent-1", "room-dispatch-interrupt", false)
+		cmdBrowse.ConnectionEpoch = 1
+		if err := f.daemon.handleConnectionCommand(t.Context(), connCtx, delayed, dispatch, cmdBrowse, 0); err != nil {
+			t.Fatalf("handleConnectionCommand(browse): %v", err)
+		}
+		select {
+		case <-delayed.paused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("parked browse receipt did not block on room dispatcher worker")
+		}
+
+		// Queue a same-room compose while the room worker is held inside the parked
+		// browse receipt: connection.go reserves composeSeq immediately on receive,
+		// while recordRoomPresencePrepare runs only after dequeue.
+		cmdComposePre := piProviderPrepareCmd("prep-dispatch-compose-pre", "agent-1", "room-dispatch-interrupt", true)
+		cmdComposePre.ConnectionEpoch = 1
+		if err := f.daemon.handleConnectionCommand(t.Context(), connCtx, delayed, dispatch, cmdComposePre, 0); err != nil {
+			t.Fatalf("handleConnectionCommand(pre-compose): %v", err)
+		}
+
+		// Interrupt (suspend) and then roll back while the pre-interrupt compose
+		// remains queued behind the blocked browse receipt.
+		intCtx, cancelInt := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancelInt()
+		f.daemon.InterruptForUpdate(intCtx, UpdateInstallShutdownReason)
+		if !f.daemon.EndUpdateDrain() {
+			t.Fatal("EndUpdateDrain returned false")
+		}
+
+		// Unblock the browse receipt so the pre-interrupt compose dequeues after rollback.
+		closeRelease()
+		browseReceipt := waitForProviderPrepared(t, f.stream, "prep-dispatch-browse-pre")
+		if browseReceipt["outcome"] != "already_ready" {
+			t.Fatalf("browse receipt outcome = %v, want already_ready", browseReceipt["outcome"])
+		}
+		preComposeReceipt := waitForProviderPrepared(t, f.stream, "prep-dispatch-compose-pre")
+		if preComposeReceipt["outcome"] != "already_ready" {
+			t.Fatalf("pre-interrupt compose receipt outcome = %v, want already_ready", preComposeReceipt["outcome"])
+		}
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := warmupCalls.Load(); got != 0 {
+			t.Fatalf("queued pre-interrupt compose triggered %d stale warmups after rollback, want 0", got)
+		}
+
+		// A fresh post-rollback compose on the same room must warm cleanly (1/1).
+		cmdComposePost := piProviderPrepareCmd("prep-dispatch-compose-post", "agent-1", "room-dispatch-interrupt", true)
+		cmdComposePost.ConnectionEpoch = 1
+		if err := f.daemon.handleConnectionCommand(t.Context(), connCtx, delayed, dispatch, cmdComposePost, 0); err != nil {
+			t.Fatalf("handleConnectionCommand(post-compose): %v", err)
+		}
+		postComposeReceipt := waitForProviderPrepared(t, f.stream, "prep-dispatch-compose-post")
+		if postComposeReceipt["outcome"] != "already_ready" {
+			t.Fatalf("post-rollback compose receipt outcome = %v, want already_ready", postComposeReceipt["outcome"])
+		}
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := warmupCalls.Load(); got != 1 {
+			t.Fatalf("post-rollback fresh compose warmups = %d, want 1", got)
+		}
+	})
+
+	t.Run("queued same-room compose arriving during update interrupt triggers zero stale warmups after rollback", func(t *testing.T) {
+		var warmupCalls atomic.Int32
+		f := newPiRoomWarmupFixture(t, func(opts *Options) {
+			opts.WarmupRoomPrefix = func(context.Context, RoomPrefixWarmupRequest) (int, error) {
+				warmupCalls.Add(1)
+				return 512, nil
+			}
+		})
+		f.daemon.setConnectionWelcome(1, time.Now())
+		f.daemon.touchParkedResident = func(string, string) bool { return true }
+
+		delayed := &delayedReceiptStream{
+			fakeStream:     f.stream,
+			pausePrepareID: "prep-dispatch-browse-during",
+			paused:         make(chan struct{}),
+			release:        make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		closeRelease := func() { releaseOnce.Do(func() { close(delayed.release) }) }
+
+		connCtx, cancelConn := context.WithCancel(t.Context())
+		dispatch := newCommandDispatcher(connCtx, delayed, defaultContextDispatchLimit)
+		t.Cleanup(func() {
+			cancelConn()
+			_ = dispatch.shutdown()
+		})
+		t.Cleanup(closeRelease)
+
+		cmdBrowse := piProviderPrepareCmd("prep-dispatch-browse-during", "agent-1", "room-dispatch-during", false)
+		cmdBrowse.ConnectionEpoch = 1
+		if err := f.daemon.handleConnectionCommand(t.Context(), connCtx, delayed, dispatch, cmdBrowse, 0); err != nil {
+			t.Fatalf("handleConnectionCommand(browse): %v", err)
+		}
+		select {
+		case <-delayed.paused:
+		case <-time.After(2 * time.Second):
+			t.Fatal("parked browse receipt did not block on room dispatcher worker")
+		}
+
+		// Engage update interrupt first, then receive a compose while suspended
+		// behind the blocked browse receipt, then roll back.
+		intCtx, cancelInt := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancelInt()
+		f.daemon.InterruptForUpdate(intCtx, UpdateInstallShutdownReason)
+
+		cmdComposeDuring := piProviderPrepareCmd("prep-dispatch-compose-during", "agent-1", "room-dispatch-during", true)
+		cmdComposeDuring.ConnectionEpoch = 1
+		if err := f.daemon.handleConnectionCommand(t.Context(), connCtx, delayed, dispatch, cmdComposeDuring, 0); err != nil {
+			t.Fatalf("handleConnectionCommand(during-compose): %v", err)
+		}
+
+		if !f.daemon.EndUpdateDrain() {
+			t.Fatal("EndUpdateDrain returned false")
+		}
+
+		closeRelease()
+		waitForProviderPrepared(t, f.stream, "prep-dispatch-browse-during")
+		waitForProviderPrepared(t, f.stream, "prep-dispatch-compose-during")
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := warmupCalls.Load(); got != 0 {
+			t.Fatalf("queued during-interrupt compose triggered %d stale warmups after rollback, want 0", got)
+		}
+
+		cmdComposePost := piProviderPrepareCmd("prep-dispatch-compose-during-post", "agent-1", "room-dispatch-during", true)
+		cmdComposePost.ConnectionEpoch = 1
+		if err := f.daemon.handleConnectionCommand(t.Context(), connCtx, delayed, dispatch, cmdComposePost, 0); err != nil {
+			t.Fatalf("handleConnectionCommand(post-compose): %v", err)
+		}
+		waitForProviderPrepared(t, f.stream, "prep-dispatch-compose-during-post")
+		f.daemon.preparationWG.Wait()
+		f.daemon.roomWarmupWG.Wait()
+
+		if got := warmupCalls.Load(); got != 1 {
+			t.Fatalf("post-rollback fresh compose warmups = %d, want 1", got)
+		}
+	})
 }
