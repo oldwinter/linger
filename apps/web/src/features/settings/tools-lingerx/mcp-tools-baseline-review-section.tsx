@@ -59,6 +59,11 @@ const STORAGE_ERROR_CODES = new Set([
   "MCP_BASELINE_UNAVAILABLE",
 ]);
 
+const OFFLINE_ERROR_CODES = new Set([
+  "LOCAL_COMPUTER_OFFLINE",
+  "COMPUTER_OFFLINE",
+]);
+
 export function localMcpToolsBaselinesQueryKey(
   tenantId: string,
   computerId: string,
@@ -97,16 +102,36 @@ function isDigestMismatchError(error: unknown): boolean {
   );
 }
 
+/**
+ * Strictly classifies ONLY explicit local baseline storage corruption /
+ * persistence failures — never catch-all 503 responses such as offline
+ * computers or transient lookup failures.
+ */
 function isStorageError(error: unknown): boolean {
-  if (!(error instanceof TeamHubError)) return false;
-  if (error.code && STORAGE_ERROR_CODES.has(error.code)) return true;
-  return error.status === 503 && error.code !== "COMPUTER_OFFLINE";
+  return (
+    error instanceof TeamHubError &&
+    Boolean(error.code && STORAGE_ERROR_CODES.has(error.code))
+  );
+}
+
+function isOfflineError(error: unknown): boolean {
+  return (
+    error instanceof TeamHubError &&
+    Boolean(error.code && OFFLINE_ERROR_CODES.has(error.code))
+  );
 }
 
 function isUnsupportedError(error: unknown): boolean {
   return (
     error instanceof TeamHubError &&
     error.code === "LOCAL_AI_CONTROL_UNSUPPORTED"
+  );
+}
+
+function isConfirmationRoomUnavailableError(error: unknown): boolean {
+  return (
+    error instanceof TeamHubError &&
+    error.code === "CONFIRMATION_ROOM_UNAVAILABLE"
   );
 }
 
@@ -212,7 +237,21 @@ function formatLocalizedDiffSummary(
 
 function toCliActionView(
   raw: McpToolsBaselineApprovalConfirmationView["cli_action_confirmation"],
+  isInitial: boolean,
 ): CliActionConfirmationView {
+  const rawDiff = raw.frozen_diff ?? [];
+  const hasReviewType = rawDiff.some(
+    (item) => item.field.trim().toLowerCase() === "review_type",
+  );
+  const frozenDiff = hasReviewType
+    ? rawDiff
+    : [
+        {
+          after: isInitial ? "initial_unverified" : "baseline_drift",
+          field: "review_type",
+        },
+        ...rawDiff,
+      ];
   return {
     action_code: raw.action_code,
     action_digest: raw.action_digest,
@@ -220,7 +259,7 @@ function toCliActionView(
     can_remember: false,
     ...(raw.command_preview ? { command_preview: raw.command_preview } : {}),
     domain: raw.domain,
-    ...(raw.frozen_diff ? { frozen_diff: raw.frozen_diff } : {}),
+    ...(frozenDiff.length > 0 ? { frozen_diff: frozenDiff } : {}),
     ...(raw.risk_flags ? { risk_flags: raw.risk_flags } : {}),
     risk_level: raw.risk_level,
     ...(raw.target_summary ? { target_summary: raw.target_summary } : {}),
@@ -459,6 +498,35 @@ export function McpToolsBaselineReviewSection({
     });
   }
 
+  function clearStaleNoticesForComputer(
+    computerId: string,
+    latest: LocalMcpToolsBaselinesView | undefined,
+  ) {
+    const prefix = `${computerId}:`;
+    const activePendingKeys = new Set(
+      (latest?.pending ?? []).map((item) => item.server_key),
+    );
+    setNoticeByKey((prev) => {
+      let changed = false;
+      const next: Record<string, ServerNotice> = {};
+      for (const [key, value] of Object.entries(prev)) {
+        if (!key.startsWith(prefix)) {
+          next[key] = value;
+          continue;
+        }
+        const serverKey = key.slice(prefix.length);
+        // Clear retryable refresh/conflict notices and notices for servers no
+        // longer pending so a resolved computer cleanly returns to 0px.
+        if (value.retryable || !activePendingKeys.has(serverKey)) {
+          changed = true;
+          continue;
+        }
+        next[key] = value;
+      }
+      return changed ? next : prev;
+    });
+  }
+
   function setNotice(
     computerId: string,
     serverKey: string,
@@ -473,6 +541,7 @@ export function McpToolsBaselineReviewSection({
 
   async function refetchComputerBaselines(
     computerId: string,
+    clearStaleOnSuccess = false,
   ): Promise<boolean> {
     const targetQuery = queryByComputerId.get(computerId);
     if (!targetQuery) {
@@ -482,7 +551,17 @@ export function McpToolsBaselineReviewSection({
       return true;
     }
     const result = await targetQuery.refetch();
-    return result.status === "success";
+    if (result.status === "success") {
+      if (clearStaleOnSuccess && mountedRef.current) {
+        clearStaleNoticesForComputer(computerId, result.data);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function handleRetryRefresh(computerId: string) {
+    void refetchComputerBaselines(computerId, true);
   }
 
   async function handleDigestMismatch(computerId: string, serverKey: string) {
@@ -500,6 +579,69 @@ export function McpToolsBaselineReviewSection({
         tone: "danger",
       });
     }
+  }
+
+  function reportActionError(
+    error: unknown,
+    computerId: string,
+    computerName: string,
+    serverKey: string,
+  ) {
+    if (isDigestMismatchError(error)) {
+      void handleDigestMismatch(computerId, serverKey);
+      return;
+    }
+    if (isStorageError(error)) {
+      setNotice(computerId, serverKey, {
+        retryable: true,
+        text: t(bm.storageErrorNotice, { computer: computerName }),
+        tone: "danger",
+      });
+      return;
+    }
+    if (isOfflineError(error)) {
+      setNotice(computerId, serverKey, {
+        retryable: true,
+        text: t(bm.computerOfflineNotice, { computer: computerName }),
+        tone: "warning",
+      });
+      return;
+    }
+    if (isUnsupportedError(error)) {
+      setNotice(computerId, serverKey, {
+        text: t(bm.unsupportedErrorNotice),
+        tone: "warning",
+      });
+      return;
+    }
+    if (isConfirmationRoomUnavailableError(error)) {
+      setNotice(computerId, serverKey, {
+        text: t(bm.confirmRoomUnavailableNotice),
+        tone: "warning",
+      });
+      return;
+    }
+    setNotice(computerId, serverKey, {
+      retryable: true,
+      text: t(bm.actionErrorNotice),
+      tone: "danger",
+    });
+  }
+
+  async function readDecisionCardState(
+    roomId: string,
+    messageId: string,
+  ): Promise<{ readonly status?: string; readonly outcome?: string }> {
+    const latest = await teamHubData(
+      client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
+        params: { path: { messageId, roomId } },
+      }),
+    );
+    const card = latest.card;
+    return {
+      outcome: card && "outcome" in card ? card.outcome : undefined,
+      status: card?.status,
+    };
   }
 
   async function pollDecisionToTerminal(
@@ -524,20 +666,96 @@ export function McpToolsBaselineReviewSection({
       if (!mountedRef.current) {
         return { status: "cancelled" };
       }
-      const latest = await teamHubData(
-        client.api.GET("/v0/rooms/{roomId}/messages/{messageId}", {
-          params: { path: { messageId, roomId } },
-        }),
-      );
-      const card = latest.card;
-      if (isTerminalDecisionStatus(card?.status)) {
-        return {
-          outcome: card && "outcome" in card ? card.outcome : undefined,
-          status: card?.status,
-        };
+      const latest = await readDecisionCardState(roomId, messageId);
+      if (isTerminalDecisionStatus(latest.status)) {
+        return latest;
       }
     }
     return { status: "pending_timeout" };
+  }
+
+  async function applyTerminalDecisionOutcome(
+    result: { readonly status?: string; readonly outcome?: string },
+    state: PendingConfirmationDialogState,
+  ) {
+    if (!mountedRef.current) return;
+    const { computerId, computerName, serverKey } = state;
+    if (result.status === "denied") {
+      setPendingConfirmation(null);
+      setConfirmError(null);
+      setNotice(computerId, serverKey, {
+        text: t(bm.confirmDeniedNotice),
+        tone: "warning",
+      });
+      return;
+    }
+    if (result.status === "succeeded") {
+      setPendingConfirmation(null);
+      setConfirmError(null);
+      clearNotice(computerId, serverKey);
+      await refetchComputerBaselines(computerId, true);
+      return;
+    }
+    if (result.status === "expired") {
+      setPendingConfirmation(null);
+      setConfirmError(null);
+      setNotice(computerId, serverKey, {
+        text: t(bm.confirmExpiredNotice),
+        tone: "warning",
+      });
+      return;
+    }
+    if (result.status === "unknown") {
+      setPendingConfirmation(null);
+      setConfirmError(null);
+      setNotice(computerId, serverKey, {
+        retryable: true,
+        text: t(bm.confirmUnknownNotice, { computer: computerName }),
+        tone: "warning",
+      });
+      void refetchComputerBaselines(computerId);
+      return;
+    }
+    if (result.status === "pending_timeout") {
+      setPendingConfirmation(null);
+      setConfirmError(null);
+      setNotice(computerId, serverKey, {
+        retryable: true,
+        text: t(bm.confirmPendingTimeoutNotice, { computer: computerName }),
+        tone: "warning",
+      });
+      return;
+    }
+    if (result.status === "failed") {
+      setPendingConfirmation(null);
+      setConfirmError(null);
+      const outcome = result.outcome ?? "";
+      if (outcome.startsWith("state_conflict")) {
+        await handleDigestMismatch(computerId, serverKey);
+        return;
+      }
+      if (outcome.startsWith("storage_unavailable")) {
+        setNotice(computerId, serverKey, {
+          retryable: true,
+          text: t(bm.storageErrorNotice, { computer: computerName }),
+          tone: "danger",
+        });
+        return;
+      }
+      if (outcome.startsWith("computer_offline")) {
+        setNotice(computerId, serverKey, {
+          retryable: true,
+          text: t(bm.computerOfflineNotice, { computer: computerName }),
+          tone: "warning",
+        });
+        return;
+      }
+      setNotice(computerId, serverKey, {
+        retryable: true,
+        text: t(bm.actionErrorNotice),
+        tone: "danger",
+      });
+    }
   }
 
   const startApprovalMutation = useMutation({
@@ -564,29 +782,12 @@ export function McpToolsBaselineReviewSection({
       return { confirmation, input };
     },
     onError: (error, variables) => {
-      if (isDigestMismatchError(error)) {
-        void handleDigestMismatch(variables.computerId, variables.serverKey);
-        return;
-      }
-      if (isStorageError(error)) {
-        setNotice(variables.computerId, variables.serverKey, {
-          retryable: true,
-          text: t(bm.storageErrorNotice, { computer: variables.computerName }),
-          tone: "danger",
-        });
-        return;
-      }
-      if (isUnsupportedError(error)) {
-        setNotice(variables.computerId, variables.serverKey, {
-          text: t(bm.unsupportedErrorNotice),
-          tone: "warning",
-        });
-        return;
-      }
-      setNotice(variables.computerId, variables.serverKey, {
-        text: t(bm.actionErrorNotice),
-        tone: "danger",
-      });
+      reportActionError(
+        error,
+        variables.computerId,
+        variables.computerName,
+        variables.serverKey,
+      );
     },
     onSuccess: ({ confirmation, input }) => {
       clearNotice(input.computerId, input.serverKey);
@@ -621,7 +822,11 @@ export function McpToolsBaselineReviewSection({
         }),
       );
       if (input.decision === "deny") {
-        return { outcome: undefined, status: "denied" as const };
+        const card = decided.card;
+        return {
+          outcome: card && "outcome" in card ? card.outcome : undefined,
+          status: card?.status ?? "denied",
+        };
       }
       return pollDecisionToTerminal(
         confirmation.room_id,
@@ -629,14 +834,26 @@ export function McpToolsBaselineReviewSection({
         decided,
       );
     },
-    onError: (error, variables) => {
+    onError: async (error, variables) => {
       if (variables.decision === "deny") {
-        setPendingConfirmation(null);
-        setConfirmError(null);
-        setNotice(variables.state.computerId, variables.state.serverKey, {
-          text: t(bm.confirmDeniedNotice),
-          tone: "warning",
-        });
+        // Re-read the card from the server before assuming whether deny failed
+        // or succeeded on the server with a lost response.
+        try {
+          const latest = await readDecisionCardState(
+            variables.state.confirmation.room_id,
+            variables.state.confirmation.message_id,
+          );
+          if (!mountedRef.current) return;
+          if (isTerminalDecisionStatus(latest.status)) {
+            await applyTerminalDecisionOutcome(latest, variables.state);
+            return;
+          }
+        } catch {
+          // Keep the confirmation dialog open with a retryable error below.
+        }
+        if (mountedRef.current) {
+          setConfirmError(t(bm.confirmDenyErrorNotice));
+        }
         return;
       }
       if (
@@ -650,67 +867,12 @@ export function McpToolsBaselineReviewSection({
         );
         return;
       }
-      setConfirmError(t(bm.actionErrorNotice));
+      if (mountedRef.current) {
+        setConfirmError(t(bm.actionErrorNotice));
+      }
     },
     onSuccess: async (result, variables) => {
-      if (!mountedRef.current) return;
-      const { computerId, computerName, serverKey } = variables.state;
-      if (result.status === "denied") {
-        setPendingConfirmation(null);
-        setConfirmError(null);
-        setNotice(computerId, serverKey, {
-          text: t(bm.confirmDeniedNotice),
-          tone: "warning",
-        });
-        return;
-      }
-      if (result.status === "succeeded") {
-        setPendingConfirmation(null);
-        setConfirmError(null);
-        clearNotice(computerId, serverKey);
-        await refetchComputerBaselines(computerId);
-        return;
-      }
-      if (result.status === "expired") {
-        setPendingConfirmation(null);
-        setConfirmError(null);
-        setNotice(computerId, serverKey, {
-          text: t(bm.confirmExpiredNotice),
-          tone: "warning",
-        });
-        return;
-      }
-      if (result.status === "pending_timeout") {
-        setPendingConfirmation(null);
-        setConfirmError(null);
-        setNotice(computerId, serverKey, {
-          retryable: true,
-          text: t(bm.confirmPendingTimeoutNotice, { computer: computerName }),
-          tone: "warning",
-        });
-        return;
-      }
-      if (result.status === "failed") {
-        setPendingConfirmation(null);
-        setConfirmError(null);
-        const outcome = result.outcome ?? "";
-        if (outcome.startsWith("state_conflict")) {
-          await handleDigestMismatch(computerId, serverKey);
-          return;
-        }
-        if (outcome.startsWith("storage_unavailable")) {
-          setNotice(computerId, serverKey, {
-            retryable: true,
-            text: t(bm.storageErrorNotice, { computer: computerName }),
-            tone: "danger",
-          });
-          return;
-        }
-        setNotice(computerId, serverKey, {
-          text: t(bm.actionErrorNotice),
-          tone: "danger",
-        });
-      }
+      await applyTerminalDecisionOutcome(result, variables.state);
     },
   });
 
@@ -734,29 +896,12 @@ export function McpToolsBaselineReviewSection({
         ),
       ),
     onError: (error, variables) => {
-      if (isDigestMismatchError(error)) {
-        void handleDigestMismatch(variables.computerId, variables.serverKey);
-        return;
-      }
-      if (isStorageError(error)) {
-        setNotice(variables.computerId, variables.serverKey, {
-          retryable: true,
-          text: t(bm.storageErrorNotice, { computer: variables.computerName }),
-          tone: "danger",
-        });
-        return;
-      }
-      if (isUnsupportedError(error)) {
-        setNotice(variables.computerId, variables.serverKey, {
-          text: t(bm.unsupportedErrorNotice),
-          tone: "warning",
-        });
-        return;
-      }
-      setNotice(variables.computerId, variables.serverKey, {
-        text: t(bm.actionErrorNotice),
-        tone: "danger",
-      });
+      reportActionError(
+        error,
+        variables.computerId,
+        variables.computerName,
+        variables.serverKey,
+      );
     },
     onSuccess: (updated, variables) => {
       queryClient.setQueryData(
@@ -777,6 +922,41 @@ export function McpToolsBaselineReviewSection({
   const displayedHasError = Boolean(displayedQuery?.isError);
   const displayedHasAttention = hasAttention(displayedData);
 
+  const selectedLoading = Boolean(
+    displayedOnline &&
+    displayedQuery &&
+    !displayedQuery.isError &&
+    !displayedQuery.isSuccess,
+  );
+  const selectedOffline = Boolean(
+    !displayedOnline ||
+    (displayedQuery?.isSuccess && displayedData?.online === false),
+  );
+  const selectedUnsupported = Boolean(
+    displayedOnline &&
+    displayedQuery?.isSuccess &&
+    displayedData?.online !== false &&
+    displayedData?.unsupported,
+  );
+  const pending: readonly McpToolBaselinePendingView[] =
+    !selectedLoading &&
+    !selectedOffline &&
+    !selectedUnsupported &&
+    displayedData &&
+    Array.isArray(displayedData.pending)
+      ? displayedData.pending
+      : [];
+  const selectedHealthy = Boolean(
+    displayedOnline &&
+    displayedQuery?.isSuccess &&
+    displayedData &&
+    displayedData.online !== false &&
+    !displayedData.unsupported &&
+    !displayedData.fail_closed &&
+    !displayedHasError &&
+    pending.length === 0,
+  );
+
   // Calm UI (#2638): render 0px when every online Computer matches its trusted
   // baseline, has no errors, and no confirmation flow is open.
   const shouldRender = Boolean(
@@ -786,20 +966,12 @@ export function McpToolsBaselineReviewSection({
       displayedHasError ||
       displayedHasNotices ||
       computersWithAttention.length > 0 ||
-      (queryComputerId && !displayedOnline)),
+      (queryComputerId && (selectedOffline || selectedUnsupported))),
   );
   if (!shouldRender || !displayedComputer) {
     return null;
   }
 
-  const pending: readonly McpToolBaselinePendingView[] =
-    displayedOnline &&
-    displayedData &&
-    displayedData.online !== false &&
-    !displayedData.unsupported &&
-    Array.isArray(displayedData.pending)
-      ? displayedData.pending
-      : [];
   const allInitial =
     pending.length > 0 && pending.every((item) => item.diff.initial_unverified);
   const someInitial = pending.some((item) => item.diff.initial_unverified);
@@ -807,25 +979,28 @@ export function McpToolsBaselineReviewSection({
   const sectionTitle = allInitial
     ? t(bm.sectionTitleInitial)
     : t(bm.sectionTitle);
-  const sectionDescription = !displayedOnline
-    ? t(bm.sectionDescriptionOffline, {
-        computer: displayedComputer.display_name,
-      })
-    : allInitial
-      ? t(bm.sectionDescriptionInitial, {
-          computer: displayedComputer.display_name,
-        })
-      : someInitial
-        ? t(bm.sectionDescriptionMixed, {
+  const sectionDescription =
+    selectedOffline || selectedUnsupported || selectedLoading
+      ? undefined
+      : allInitial
+        ? t(bm.sectionDescriptionInitial, {
             computer: displayedComputer.display_name,
           })
-        : t(bm.sectionDescription, {
-            computer: displayedComputer.display_name,
-          });
+        : someInitial
+          ? t(bm.sectionDescriptionMixed, {
+              computer: displayedComputer.display_name,
+            })
+          : t(bm.sectionDescription, {
+              computer: displayedComputer.display_name,
+            });
 
   const loadErrorIsStorage = isStorageError(displayedQuery?.error);
+  const loadErrorIsOffline = isOfflineError(displayedQuery?.error);
   const confirmCliView = pendingConfirmation
-    ? toCliActionView(pendingConfirmation.confirmation.cli_action_confirmation)
+    ? toCliActionView(
+        pendingConfirmation.confirmation.cli_action_confirmation,
+        pendingConfirmation.isInitial,
+      )
     : null;
   const confirmPresentation = confirmCliView
     ? resolveCliActionPresentation(confirmCliView)
@@ -867,7 +1042,12 @@ export function McpToolsBaselineReviewSection({
 
         {displayedHasError ? (
           <div
-            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-4 py-3 text-xs leading-5 text-(--app-status-danger-text)"
+            className={cn(
+              "flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs leading-5",
+              loadErrorIsOffline
+                ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+                : "border-(--app-status-danger-border) bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
+            )}
             data-testid="mcp-tools-baseline-load-error"
             role="alert"
           >
@@ -882,15 +1062,19 @@ export function McpToolsBaselineReviewSection({
                   ? t(bm.storageErrorNotice, {
                       computer: displayedComputer.display_name,
                     })
-                  : t(bm.loadErrorNotice, {
-                      computer: displayedComputer.display_name,
-                    })}
+                  : loadErrorIsOffline
+                    ? t(bm.computerOfflineNotice, {
+                        computer: displayedComputer.display_name,
+                      })
+                    : t(bm.loadErrorNotice, {
+                        computer: displayedComputer.display_name,
+                      })}
               </span>
             </div>
             <Button
               data-testid="mcp-baseline-retry-load"
               disabled={displayedQuery?.isFetching}
-              onClick={() => void displayedQuery?.refetch()}
+              onClick={() => handleRetryRefresh(displayedComputerId)}
               size="compact"
               tone="secondary"
               type="button"
@@ -919,11 +1103,43 @@ export function McpToolsBaselineReviewSection({
           </div>
         ) : null}
 
-        {displayedOnline &&
-        !displayedHasError &&
-        !displayedData?.fail_closed &&
-        pending.length === 0 &&
-        otherAttentionCount > 0 ? (
+        {!displayedHasError && selectedLoading ? (
+          <p
+            className="rounded-xl border border-border bg-muted/35 px-4 py-3 text-xs text-muted-foreground"
+            data-testid="mcp-baseline-selected-loading"
+            role="status"
+          >
+            {t(bm.selectedComputerLoading, {
+              computer: displayedComputer.display_name,
+            })}
+          </p>
+        ) : null}
+
+        {!displayedHasError && selectedOffline ? (
+          <p
+            className="rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-4 py-3 text-xs text-(--app-status-warning-text)"
+            data-testid="mcp-baseline-selected-offline"
+            role="status"
+          >
+            {t(bm.sectionDescriptionOffline, {
+              computer: displayedComputer.display_name,
+            })}
+          </p>
+        ) : null}
+
+        {!displayedHasError && selectedUnsupported ? (
+          <p
+            className="rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-4 py-3 text-xs text-(--app-status-warning-text)"
+            data-testid="mcp-baseline-selected-unsupported"
+            role="status"
+          >
+            {t(bm.selectedComputerUnsupported, {
+              computer: displayedComputer.display_name,
+            })}
+          </p>
+        ) : null}
+
+        {selectedHealthy && otherAttentionCount > 0 ? (
           <p
             className="rounded-xl border border-border bg-muted/35 px-4 py-3 text-xs text-muted-foreground"
             data-testid="mcp-baseline-selected-healthy"
@@ -1062,7 +1278,7 @@ export function McpToolsBaselineReviewSection({
                           data-testid={`mcp-baseline-retry-${item.server_id}`}
                           disabled={displayedQuery?.isFetching}
                           onClick={() =>
-                            void refetchComputerBaselines(displayedComputerId)
+                            handleRetryRefresh(displayedComputerId)
                           }
                           size="compact"
                           tone="secondary"
@@ -1114,6 +1330,7 @@ export function McpToolsBaselineReviewSection({
           error={confirmError}
           onCancel={() => {
             if (confirmDecisionMutation.isPending) return;
+            setConfirmError(null);
             confirmDecisionMutation.mutate({
               decision: "deny",
               state: pendingConfirmation,
@@ -1136,6 +1353,7 @@ export function McpToolsBaselineReviewSection({
         >
           <div className="px-5 pt-3" data-testid="mcp-baseline-confirm-panel">
             <CliActionDecisionView
+              hideTechnicalActionCode
               presentation={confirmPresentation}
               requesterName={t(bm.confirmOwnerRequester)}
               view={confirmCliView}

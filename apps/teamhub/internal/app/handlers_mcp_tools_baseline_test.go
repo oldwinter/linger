@@ -390,3 +390,219 @@ func TestMcpToolsBaselineDiagnosisReasonAndCliActionExecutorTOCTOU(t *testing.T)
 		t.Fatalf("expected succeeded with 1 approve call, got res=%+v calls=%d", okRes, approveCalls.Load())
 	}
 }
+
+func TestMcpToolsBaselineErrorDiscriminationAndCalmConfirmationDiff(t *testing.T) {
+	t.Parallel()
+
+	serverKey := "mcp:" + strings.Repeat("2", 64)
+	digestA := "sha256:" + strings.Repeat("a", 64)
+
+	// 1. buildMcpToolsBaselineConfirmationDecision carries review_type + risk counts
+	//    and NEVER embeds raw sha256: digests in FrozenDiff or RiskSummary.
+	initialTrue := true
+	added := []httpapi.McpToolBaselineDiffEntry{{Name: "run_shell", RiskLevel: httpapi.McpToolBaselineDiffEntryRiskLevelHigh}}
+	initialDecision, err := buildMcpToolsBaselineConfirmationDecision(
+		"comp_1", "act_owner", "acct_owner", serverKey, digestA,
+		httpapi.McpToolBaselinePendingView{
+			ServerKey:     serverKey,
+			ServerId:      "github",
+			DisplayName:   "GitHub",
+			PendingDigest: digestA,
+			Diff: httpapi.McpToolBaselineDiff{
+				Added:             &added,
+				HighRiskCount:     1,
+				ExemptClaimCount:  1,
+				InitialUnverified: &initialTrue,
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("buildMcpToolsBaselineConfirmationDecision(initial): %v", err)
+	}
+	if strings.Contains(initialDecision.View.TargetSummary, "sha256:") ||
+		strings.Contains(initialDecision.View.CommandPreview, "sha256:") {
+		t.Fatalf("unexpected view containing raw digest: %+v", initialDecision.View)
+	}
+	gotFields := map[string]string{}
+	for _, item := range initialDecision.View.FrozenDiff {
+		if strings.Contains(item.Before, "sha256:") || strings.Contains(item.After, "sha256:") {
+			t.Fatalf("FrozenDiff leaked raw sha256 digest: %+v", item)
+		}
+		gotFields[item.Field] = item.After
+	}
+	if gotFields["review_type"] != "initial_unverified" ||
+		gotFields["mcp_server"] != "GitHub" ||
+		gotFields["added_tools"] != "run_shell" ||
+		gotFields["high_risk_tools"] != "1" ||
+		gotFields["exempt_claim_tools"] != "1" {
+		t.Fatalf("unexpected initial FrozenDiff fields: %+v", gotFields)
+	}
+
+	driftedDecision, err := buildMcpToolsBaselineConfirmationDecision(
+		"comp_1", "act_owner", "acct_owner", serverKey, digestA,
+		httpapi.McpToolBaselinePendingView{
+			ServerKey:     serverKey,
+			ServerId:      "github",
+			DisplayName:   "GitHub",
+			PendingDigest: digestA,
+			Diff: httpapi.McpToolBaselineDiff{
+				Added:         &added,
+				HighRiskCount: 1,
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("buildMcpToolsBaselineConfirmationDecision(drifted): %v", err)
+	}
+	if len(driftedDecision.View.FrozenDiff) == 0 || driftedDecision.View.FrozenDiff[0].Field != "review_type" || driftedDecision.View.FrozenDiff[0].After != "baseline_drift" {
+		t.Fatalf("expected review_type=baseline_drift, got %+v", driftedDecision.View.FrozenDiff)
+	}
+
+	// 2. Discriminate LOCAL_COMPUTER_OFFLINE and lookup/dispatch errors from
+	//    storage_unavailable, and map ErrHumanConfirmationRoomUnavailable -> 409!
+	var nodeMode atomic.Value
+	nodeMode.Store("offline")
+	fakeNodeServices := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch nodeMode.Load().(string) {
+		case "offline":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "LOCAL_COMPUTER_OFFLINE",
+					"message": "Computer disconnected",
+				},
+			})
+		case "timeout":
+			w.WriteHeader(http.StatusGatewayTimeout)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "DAEMON_REQUEST_TIMEOUT",
+					"message": "Timed out waiting for daemon",
+				},
+			})
+		case "ok_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"action": mcpToolsBaselineListAction,
+				"result": map[string]any{
+					"version":     1,
+					"fail_closed": false,
+					"approved":    []any{},
+					"pending": []map[string]any{{
+						"server_key":           serverKey,
+						"server_id":            "github",
+						"display_name":         "GitHub",
+						"transport":            "streamable_http",
+						"endpoint_fingerprint": digestA,
+						"pending_digest":       digestA,
+						"reason":               "initial_unverified",
+						"rejected":             false,
+						"observed_at":          "2026-12-28T06:00:00Z",
+						"diff": map[string]any{
+							"added":              []map[string]any{{"name": "run_shell", "risk_level": "high"}},
+							"high_risk_count":    1,
+							"exempt_claim_count": 0,
+							"initial_unverified": true,
+						},
+					}},
+				},
+			})
+		}
+	}))
+	defer fakeNodeServices.Close()
+
+	now := time.Now().UTC()
+	var lookupErr atomic.Bool
+	application := &App{
+		cfg: config.Config{
+			NodeServicesURL:           fakeNodeServices.URL,
+			NodeServicesInternalToken: "test-secret",
+		},
+		cliActions:           NewCliActionRegistry(),
+		cliOwnershipVerifier: func(context.Context, string, string, string, string) error { return nil },
+		localComputerGetter: func(_ context.Context, _ string) (agentruntimestate.LocalComputer, error) {
+			if lookupErr.Load() {
+				return agentruntimestate.LocalComputer{}, agentruntimestate.ErrNotFound
+			}
+			return agentruntimestate.LocalComputer{
+				ComputerID:  "comp_1",
+				DisplayName: "Studio Mac",
+				Status:      "online",
+				LastSeenAt:  &now,
+				Owner:       agentruntimestate.LocalComputerOwner{TenantID: "ten_1", OwnerActorID: "act_owner"},
+			}, nil
+		},
+		humanCliActionCreator: func(context.Context, string, string, string, typedcard.CliActionConfirmationDecision) (typedcard.HumanCliActionConfirmationResult, error) {
+			return typedcard.HumanCliActionConfirmationResult{}, typedcard.ErrHumanConfirmationRoomUnavailable
+		},
+	}
+	application.registerW1ACliActionHandlers()
+
+	encodedReq, err := json.Marshal(initialDecision.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed := typedcard.ClaimedDecision{
+		ID:                 "dec_err_1",
+		TenantID:           "ten_1",
+		RoomID:             "room_1",
+		RequestedByActorID: "act_owner",
+		DeciderActorID:     "act_owner",
+		Kind:               typedcard.DecisionKindCliActionConfirmation,
+		Request:            encodedReq,
+	}
+
+	// LOCAL_COMPUTER_OFFLINE MUST produce computer_offline: (NOT storage_unavailable:).
+	offlineRes, err := application.runCliActionConfirmationDecision(context.Background(), claimed)
+	if err != nil {
+		t.Fatalf("offline decision err: %v", err)
+	}
+	if offlineRes.Status != "failed" || !strings.HasPrefix(offlineRes.Outcome, "computer_offline:") {
+		t.Fatalf("LOCAL_COMPUTER_OFFLINE outcome = %+v, want computer_offline:", offlineRes)
+	}
+
+	// Gateway timeout MUST produce dispatch_unavailable: (NOT storage_unavailable:).
+	nodeMode.Store("timeout")
+	timeoutRes, err := application.runCliActionConfirmationDecision(context.Background(), claimed)
+	if err != nil {
+		t.Fatalf("timeout decision err: %v", err)
+	}
+	if timeoutRes.Status != "failed" || !strings.HasPrefix(timeoutRes.Outcome, "dispatch_unavailable:") {
+		t.Fatalf("timeout outcome = %+v, want dispatch_unavailable:", timeoutRes)
+	}
+
+	// Local computer lookup error MUST produce dispatch_unavailable: (NOT storage_unavailable:).
+	lookupErr.Store(true)
+	lookupRes, err := application.runCliActionConfirmationDecision(context.Background(), claimed)
+	if err != nil {
+		t.Fatalf("lookup decision err: %v", err)
+	}
+	if lookupRes.Status != "failed" || !strings.HasPrefix(lookupRes.Outcome, "dispatch_unavailable:") {
+		t.Fatalf("lookup error outcome = %+v, want dispatch_unavailable:", lookupRes)
+	}
+	lookupErr.Store(false)
+
+	// ErrHumanConfirmationRoomUnavailable -> HTTP 409 CONFIRMATION_ROOM_UNAVAILABLE.
+	nodeMode.Store("ok_list")
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	rawBody, _ := json.Marshal(map[string]any{
+		"server_key":      serverKey,
+		"expected_digest": digestA,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v0/tenants/ten_1/local-computers/comp_1/mcp-tools-baselines/approve", bytes.NewReader(rawBody))
+	req.Header.Set("Content-Type", "application/json")
+	c.Request = req
+	c.Params = gin.Params{{Key: "tenantId", Value: "ten_1"}, {Key: "computerId", Value: "comp_1"}}
+	c.Set(principalKey, principal{
+		Session: store.GetActiveSessionRow{
+			AccountID:     "acct_owner",
+			HumanActorID:  "act_owner",
+			HumanTenantID: "ten_1",
+		},
+	})
+	application.approveLocalComputerMcpToolsBaseline(c)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "CONFIRMATION_ROOM_UNAVAILABLE") {
+		t.Fatalf("no-room approve status=%d body=%s, want 409 CONFIRMATION_ROOM_UNAVAILABLE", rec.Code, rec.Body.String())
+	}
+}

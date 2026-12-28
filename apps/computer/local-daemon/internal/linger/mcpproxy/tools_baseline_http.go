@@ -111,7 +111,7 @@ func writeBaselineStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrBaselineInvalidRequest):
 		writeBaselineHTTPError(w, http.StatusBadRequest, "INVALID_REQUEST", "Valid server_key and expected_digest are required.")
 	default:
-		writeBaselineHTTPError(w, http.StatusInternalServerError, "BASELINE_PERSIST_FAILED", "Could not persist local MCP tool baseline.")
+		writeBaselineHTTPError(w, http.StatusServiceUnavailable, "BASELINE_PERSIST_FAILED", "Could not persist local MCP tool baseline.")
 	}
 }
 

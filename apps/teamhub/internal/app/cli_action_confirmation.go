@@ -19,8 +19,15 @@ import (
 var ErrCliActionStateConflict = errors.New("cli action target state changed before execution")
 
 // ErrCliActionStorageUnavailable reports that the local target trust store is
-// corrupted or unavailable (distinct from live state drift).
+// corrupted or unavailable (distinct from live state drift or offline target).
 var ErrCliActionStorageUnavailable = errors.New("cli action target storage is unavailable")
+
+// ErrCliActionTargetOffline reports that the target Local Computer is offline.
+var ErrCliActionTargetOffline = errors.New("cli action target computer is offline")
+
+// ErrCliActionTargetUnavailable reports a transient lookup, timeout, or
+// dispatch failure reaching the target Local Computer (distinct from storage corruption).
+var ErrCliActionTargetUnavailable = errors.New("cli action target computer is temporarily unavailable")
 
 // CliActionHandler validates live state (TOCTOU) and executes one registered
 // Tier C CLI action after Sponsor approval.
@@ -171,11 +178,22 @@ func (a *App) runCliActionConfirmationDecision(
 	// Step 5: TOCTOU check against current live state version before execution.
 	if err := handler.CheckTOCTOU(ctx, req); err != nil {
 		outcome := typedcard.SanitizeCliActionOutcome(err.Error())
-		if errors.Is(err, ErrCliActionStorageUnavailable) {
+		switch {
+		case errors.Is(err, ErrCliActionStorageUnavailable):
 			if outcome == "" {
 				outcome = "target trust store is unavailable"
 			}
 			return a.failCliActionDecision(ctx, decision, req, "storage_unavailable", "storage_unavailable: "+outcome)
+		case errors.Is(err, ErrCliActionTargetOffline):
+			if outcome == "" {
+				outcome = "target local computer is offline"
+			}
+			return a.failCliActionDecision(ctx, decision, req, "computer_offline", "computer_offline: "+outcome)
+		case errors.Is(err, ErrCliActionTargetUnavailable):
+			if outcome == "" {
+				outcome = "target local computer is temporarily unavailable"
+			}
+			return a.failCliActionDecision(ctx, decision, req, "dispatch_unavailable", "dispatch_unavailable: "+outcome)
 		}
 		if outcome == "" {
 			outcome = "target state drifted before approval"

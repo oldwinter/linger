@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -173,6 +174,15 @@ func (a *App) approveLocalComputerMcpToolsBaseline(c *gin.Context) {
 		computer.ComputerID,
 		confirmation,
 	)
+	if errors.Is(err, typedcard.ErrHumanConfirmationRoomUnavailable) {
+		a.writeError(
+			c,
+			http.StatusConflict,
+			"CONFIRMATION_ROOM_UNAVAILABLE",
+			"Open or join a Room in this workspace before confirming MCP tool changes",
+		)
+		return
+	}
 	if a.writeTypedCardError(c, err) {
 		return
 	}
@@ -255,15 +265,25 @@ func buildMcpToolsBaselineConfirmationDecision(
 	}
 	cliReq.ActionDigest = actionDigest
 
-	frozenDiff := make([]typedcard.CliActionDiffItem, 0, 5)
+	frozenDiff := make([]typedcard.CliActionDiffItem, 0, 7)
 	serverLabel := strings.TrimSpace(pending.DisplayName)
 	if serverLabel == "" {
 		serverLabel = pending.ServerId
 	}
-	frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
-		Field: "mcp_server",
-		After: serverLabel,
-	})
+	reviewType := "baseline_drift"
+	if pending.Diff.InitialUnverified != nil && *pending.Diff.InitialUnverified {
+		reviewType = "initial_unverified"
+	}
+	frozenDiff = append(frozenDiff,
+		typedcard.CliActionDiffItem{
+			Field: "review_type",
+			After: reviewType,
+		},
+		typedcard.CliActionDiffItem{
+			Field: "mcp_server",
+			After: serverLabel,
+		},
+	)
 	if pending.Diff.Added != nil && len(*pending.Diff.Added) > 0 {
 		frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
 			Field: "added_tools",
@@ -282,11 +302,18 @@ func buildMcpToolsBaselineConfirmationDecision(
 			Before: summarizeFrozenToolEntries(*pending.Diff.Removed),
 		})
 	}
-	frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
-		Field:  "risk_summary",
-		Before: shortDigestPrefix(pending.BaselineDigest),
-		After:  shortDigestPrefix(&pending.PendingDigest),
-	})
+	if pending.Diff.HighRiskCount > 0 {
+		frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
+			Field: "high_risk_tools",
+			After: strconv.Itoa(pending.Diff.HighRiskCount),
+		})
+	}
+	if pending.Diff.ExemptClaimCount > 0 {
+		frozenDiff = append(frozenDiff, typedcard.CliActionDiffItem{
+			Field: "exempt_claim_tools",
+			After: strconv.Itoa(pending.Diff.ExemptClaimCount),
+		})
+	}
 
 	riskLevel := "high"
 	var riskFlags []string
@@ -326,17 +353,6 @@ func summarizeFrozenToolEntries(entries []httpapi.McpToolBaselineDiffEntry) stri
 		return fmt.Sprintf("%s (+%d)", strings.Join(names, ", "), len(entries)-maxShown)
 	}
 	return strings.Join(names, ", ")
-}
-
-func shortDigestPrefix(digest *string) string {
-	if digest == nil {
-		return ""
-	}
-	trimmed := strings.TrimSpace(*digest)
-	if len(trimmed) > 19 {
-		return trimmed[:19]
-	}
-	return trimmed
 }
 
 func toMcpToolsBaselineApprovalConfirmationView(
@@ -407,6 +423,10 @@ func isMcpBaselineStorageErrorCode(code string) bool {
 	return code == "MCP_BASELINE_STORE_CORRUPTED" ||
 		code == "BASELINE_PERSIST_FAILED" ||
 		code == "MCP_BASELINE_UNAVAILABLE"
+}
+
+func isMcpBaselineOfflineErrorCode(code string) bool {
+	return code == "LOCAL_COMPUTER_OFFLINE" || code == "COMPUTER_OFFLINE"
 }
 
 func (a *App) writeMcpToolsBaselineUpstreamError(c *gin.Context, err error, fallbackMsg string) {
@@ -539,18 +559,29 @@ func (a *App) mcpToolsBaselineApproveExecutor() CliActionHandler {
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return fmt.Errorf("%w: local computer is unavailable for baseline verification", ErrCliActionStorageUnavailable)
+				return fmt.Errorf("%w: local computer lookup failed before baseline verification", ErrCliActionTargetUnavailable)
+			}
+			if computer.Status == "offline" {
+				return fmt.Errorf("%w: local computer is offline", ErrCliActionTargetOffline)
 			}
 			raw, err := a.dispatchDaemonLocalAiControl(ctx, computer, mcpToolsBaselineListAction, nil)
 			if err != nil {
 				var upstream *nodeServicesStatusError
-				if errors.As(err, &upstream) && isMcpBaselineStorageErrorCode(upstream.Code) {
-					return fmt.Errorf("%w: local MCP tool baseline store is unreadable or failed closed", ErrCliActionStorageUnavailable)
+				if errors.As(err, &upstream) {
+					if isMcpBaselineStorageErrorCode(upstream.Code) {
+						return fmt.Errorf("%w: local MCP tool baseline store is unreadable or failed closed", ErrCliActionStorageUnavailable)
+					}
+					if isMcpBaselineOfflineErrorCode(upstream.Code) {
+						return fmt.Errorf("%w: local computer is offline", ErrCliActionTargetOffline)
+					}
 				}
-				return fmt.Errorf("%w: could not inspect live MCP tool baseline on local computer", ErrCliActionStorageUnavailable)
+				return fmt.Errorf("%w: could not reach local computer to inspect live MCP tool baseline", ErrCliActionTargetUnavailable)
 			}
 			view, valid := projectLocalMcpToolsBaselinesView(computer.ComputerID, true, raw)
-			if !valid || view.FailClosed {
+			if !valid {
+				return fmt.Errorf("%w: local computer returned an invalid MCP tool baseline payload", ErrCliActionTargetUnavailable)
+			}
+			if view.FailClosed {
 				return fmt.Errorf("%w: local MCP tool baseline store is unavailable or failed closed", ErrCliActionStorageUnavailable)
 			}
 			for _, item := range view.Pending {
@@ -580,7 +611,10 @@ func (a *App) mcpToolsBaselineApproveExecutor() CliActionHandler {
 			}
 			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
 			if err != nil {
-				return cliActionFailed("storage_unavailable: local computer is unavailable")
+				return cliActionFailed("dispatch_unavailable: local computer lookup failed")
+			}
+			if computer.Status == "offline" {
+				return cliActionFailed("computer_offline: local computer is offline")
 			}
 			raw, err := a.dispatchDaemonLocalAiControl(ctx, computer, mcpToolsBaselineApproveAction, map[string]any{
 				"server_key":      serverKey,
@@ -595,8 +629,11 @@ func (a *App) mcpToolsBaselineApproveExecutor() CliActionHandler {
 					if isMcpBaselineStorageErrorCode(upstream.Code) {
 						return cliActionFailed("storage_unavailable: local MCP tool baseline store could not be verified or saved")
 					}
+					if isMcpBaselineOfflineErrorCode(upstream.Code) {
+						return cliActionFailed("computer_offline: local computer went offline before approval could be applied")
+					}
 				}
-				return cliActionFailed("storage_unavailable: could not approve updated MCP tools on the local computer")
+				return cliActionFailed("dispatch_unavailable: could not reach the local computer to approve updated MCP tools")
 			}
 			return typedcard.DecisionResult{
 				Status: "succeeded",

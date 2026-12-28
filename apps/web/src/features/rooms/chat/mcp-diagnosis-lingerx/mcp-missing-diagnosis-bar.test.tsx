@@ -8,7 +8,10 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { setLanguage } from "@/i18n/language";
 
-import { McpMissingDiagnosisBar } from "./mcp-missing-diagnosis-bar";
+import {
+  McpMissingDiagnosisBar,
+  McpMissingDiagnosisHost,
+} from "./mcp-missing-diagnosis-bar";
 import {
   resolveSafeMcpSettingsRoute,
   selectActiveRoomMcpDiagnosis,
@@ -355,5 +358,115 @@ describe("McpMissingDiagnosisBar", () => {
     expect(
       screen.getByTestId("mcp-diagnosis-settings-link").getAttribute("href"),
     ).toBe("/t/tenant_acme/settings/mcp?computerId=comp_b");
+  });
+
+  it("binds settings route and computerId atomically to Agent B while keeping Retry on Agent A in mixed two-agent diagnostics", async () => {
+    await setLanguage("en");
+    const redeliverRoomRun = vi.fn();
+
+    const runStatuses: TeamHubRunStatus[] = [
+      makeRunStatus({
+        agent: { display_name: "Alpha", id: "actor_a", kind: "agent" },
+        id: "run_status_a",
+        run_id: "run_a",
+        status: "aborted",
+        updated_at: "2026-12-26T10:00:00Z",
+      }),
+      makeRunStatus({
+        agent: { display_name: "Beta", id: "actor_b", kind: "agent" },
+        id: "run_status_b",
+        run_id: "run_b",
+        status: "active",
+        updated_at: "2026-12-26T10:01:00Z",
+      }),
+    ];
+
+    const runtimePresentationEventsByRunStatusId: Record<
+      string,
+      TeamHubRuntimePresentationEventRecord[]
+    > = {
+      run_status_a: [
+        {
+          event_ordinal: "1",
+          segment_id: "seg_a",
+          event: {
+            type: "status.changed",
+            status: "working",
+            mcp_diagnosis: {
+              status: "degraded",
+              retryable: true,
+              settings_route: "/settings/services#mcp",
+              servers: [
+                {
+                  server_id: "linear",
+                  display_name: "Linear",
+                  reason: "timeout",
+                  retryable: true,
+                },
+              ],
+            },
+          },
+        },
+      ],
+      run_status_b: [
+        {
+          event_ordinal: "1",
+          segment_id: "seg_b",
+          event: {
+            type: "status.changed",
+            status: "working",
+            mcp_diagnosis: {
+              status: "degraded",
+              retryable: false,
+              settings_route: "/settings/mcp",
+              servers: [
+                {
+                  server_id: "github",
+                  display_name: "GitHub",
+                  reason: "tools_changed",
+                  retryable: false,
+                },
+              ],
+            },
+          },
+        },
+      ],
+    };
+
+    const selected = selectActiveRoomMcpDiagnosis({
+      runStatuses,
+      runtimePresentationEventsByRunStatusId,
+    });
+    expect(selected?.settingsRoute).toBe("/settings/mcp");
+    expect(selected?.settingsAgentActorId).toBe("actor_b");
+    expect(selected?.retryable).toBe(true);
+    expect(selected?.retryRunId).toBe("run_a");
+
+    render(
+      <MemoryRouter>
+        <McpMissingDiagnosisHost
+          agentComputerByActorId={
+            new Map([
+              ["actor_a", { computer: { computerId: "comp_a" } }],
+              ["actor_b", { computer: { computerId: "comp_b" } }],
+            ])
+          }
+          redeliverRoomRun={redeliverRoomRun}
+          runStatuses={runStatuses}
+          runtimePresentationEventsByRunStatusId={
+            runtimePresentationEventsByRunStatusId
+          }
+          tenantId="tenant_acme"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByTestId("mcp-diagnosis-settings-link").getAttribute("href"),
+    ).toBe("/t/tenant_acme/settings/mcp?computerId=comp_b");
+
+    fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+    expect(redeliverRoomRun).toHaveBeenCalledTimes(1);
+    expect(redeliverRoomRun).toHaveBeenCalledWith("run_a");
   });
 });

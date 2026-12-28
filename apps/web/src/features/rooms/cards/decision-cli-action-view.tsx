@@ -19,7 +19,9 @@ import { useOptionalApprovalUxCard } from "./approval-ux-lingerx/approval-ux-car
 import {
   type CliActionConfirmationView,
   type CliActionPresentation,
+  isPlainValueCliDiffField,
   localizeCliDiffField,
+  localizeCliDiffValue,
   sanitizeAgentRationaleText,
   stripUnsafeDisplayChars,
 } from "./cli-action-confirmation";
@@ -36,12 +38,15 @@ import { cliActionCardsMessages as m } from "./cli-action-confirmation.messages"
  */
 export function CliActionDecisionView({
   expiringMinutes,
+  hideTechnicalActionCode = false,
   presentation,
   requesterName,
   view,
 }: {
   /** Remaining whole minutes when pending and under 2 minutes (0 means <1m). */
   expiringMinutes?: number;
+  /** Hides raw technical `action_code` from the default summary view. */
+  hideTechnicalActionCode?: boolean;
   presentation: CliActionPresentation;
   requesterName: string;
   view: CliActionConfirmationView;
@@ -129,7 +134,7 @@ export function CliActionDecisionView({
           <span className="[overflow-wrap:anywhere]">
             {t(m.requestedBy, { name: requesterName })}
           </span>
-          {!simplifyApprovalCards ? (
+          {!simplifyApprovalCards && !hideTechnicalActionCode ? (
             <span className="font-mono text-[11px] text-app-muted">
               {t(m.actionCodeLabel, { code: view.action_code })}
             </span>
@@ -170,16 +175,34 @@ export function CliActionDecisionView({
                   <dd className="min-w-0 font-mono text-app-ink [overflow-wrap:anywhere]">
                     {item.before && item.after
                       ? t(m.diffArrow, {
-                          after: stripUnsafeDisplayChars(item.after),
-                          before: stripUnsafeDisplayChars(item.before),
+                          after: localizeCliDiffValue(
+                            item.field,
+                            item.after,
+                            t,
+                          ),
+                          before: localizeCliDiffValue(
+                            item.field,
+                            item.before,
+                            t,
+                          ),
                         })
                       : item.after
-                        ? t(m.diffAdded, {
-                            after: stripUnsafeDisplayChars(item.after),
-                          })
+                        ? isPlainValueCliDiffField(item.field)
+                          ? localizeCliDiffValue(item.field, item.after, t)
+                          : t(m.diffAdded, {
+                              after: localizeCliDiffValue(
+                                item.field,
+                                item.after,
+                                t,
+                              ),
+                            })
                         : item.before
                           ? t(m.diffRemoved, {
-                              before: stripUnsafeDisplayChars(item.before),
+                              before: localizeCliDiffValue(
+                                item.field,
+                                item.before,
+                                t,
+                              ),
                             })
                           : "—"}
                   </dd>
@@ -223,7 +246,7 @@ export function CliActionDecisionView({
             </button>
             {commandOpen ? (
               <div className="mt-1.5 space-y-2" id={detailsPanelId}>
-                {simplifyApprovalCards ? (
+                {simplifyApprovalCards && !hideTechnicalActionCode ? (
                   <p className="font-mono text-[11px] text-app-muted">
                     {t(m.actionCodeLabel, { code: view.action_code })}
                   </p>
@@ -241,17 +264,37 @@ export function CliActionDecisionView({
                         <dd className="min-w-0 font-mono text-app-ink [overflow-wrap:anywhere]">
                           {item.before && item.after
                             ? t(m.diffArrow, {
-                                after: stripUnsafeDisplayChars(item.after),
-                                before: stripUnsafeDisplayChars(item.before),
+                                after: localizeCliDiffValue(
+                                  item.field,
+                                  item.after,
+                                  t,
+                                ),
+                                before: localizeCliDiffValue(
+                                  item.field,
+                                  item.before,
+                                  t,
+                                ),
                               })
                             : item.after
-                              ? t(m.diffAdded, {
-                                  after: stripUnsafeDisplayChars(item.after),
-                                })
+                              ? isPlainValueCliDiffField(item.field)
+                                ? localizeCliDiffValue(
+                                    item.field,
+                                    item.after,
+                                    t,
+                                  )
+                                : t(m.diffAdded, {
+                                    after: localizeCliDiffValue(
+                                      item.field,
+                                      item.after,
+                                      t,
+                                    ),
+                                  })
                               : item.before
                                 ? t(m.diffRemoved, {
-                                    before: stripUnsafeDisplayChars(
+                                    before: localizeCliDiffValue(
+                                      item.field,
                                       item.before,
+                                      t,
                                     ),
                                   })
                                 : "—"}

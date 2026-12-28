@@ -25,6 +25,9 @@ export const mcpToolsBaselineMessages = defineMessages("mcpToolsBaseline", {
   },
   selectedComputerHealthy:
     "All extension tools on {computer} match your trusted baseline.",
+  selectedComputerLoading: "Checking extension tools on {computer}…",
+  selectedComputerUnsupported:
+    "{computer} needs an update before it can verify extension tool changes.",
   statusBlocked: "Paused for review",
   statusKeptBlocked: "Kept blocked",
   addedHeading: "Added tools",
@@ -73,10 +76,17 @@ export const mcpToolsBaselineMessages = defineMessages("mcpToolsBaseline", {
   confirmSubmittingAction: "Applying…",
   confirmCancelAction: "Cancel",
   confirmDeniedNotice: "Confirmation cancelled — these tools stay blocked.",
+  confirmDenyErrorNotice:
+    "Could not cancel this confirmation right now. Check your connection and try again.",
   confirmExpiredNotice:
     "This confirmation expired before it was approved. Start a fresh review when ready.",
   confirmPendingTimeoutNotice:
     "Approval is still being applied on {computer}. Retry refreshing in a moment.",
+  confirmRoomUnavailableNotice:
+    "Open or join a Room in this workspace before confirming extension tool changes.",
+  confirmUnknownNotice:
+    "Approval was sent to {computer}, but its final result could not be confirmed yet. Click Retry to refresh current status.",
+  computerOfflineNotice: "{computer} went offline. Reconnect it and try again.",
   conflictNotice:
     "These tools changed again while you were reviewing. The latest changes are loaded below — review them before trusting.",
   conflictRefreshFailedNotice:

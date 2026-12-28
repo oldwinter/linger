@@ -628,6 +628,10 @@ func (s *Service) VerifyCliActionExecutionOwnership(
 	return verifyCliActionExecutionOwnership(ctx, s.pool, tenantID, agentActorID, sponsorActorID, computerID)
 }
 
+// ErrHumanConfirmationRoomUnavailable reports that the Human Computer owner has
+// no active non-deleted Room in the workspace to host a confirmation card.
+var ErrHumanConfirmationRoomUnavailable = errors.New("no active room available for human confirmation")
+
 // HumanCliActionConfirmationResult describes a Tier C cli_action_confirmation
 // card created or reused for a Human Computer owner.
 type HumanCliActionConfirmationResult struct {
@@ -721,10 +725,12 @@ func (s *Service) CreateHumanCliActionConfirmation(
    AND room.deletion_started_at IS NULL
    AND room.deleted_at IS NULL
    AND room.parent_room_id IS NULL
- ORDER BY (room.kind = 'direct') DESC, room.created_at ASC
+ ORDER BY (room.direct_human_actor_id IS NOT DISTINCT FROM $2 AND room.direct_agent_actor_id IS NOT NULL) DESC,
+          room.created_at ASC,
+          room.id ASC
  LIMIT 1`, tenantID, humanActorID).Scan(&roomID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return HumanCliActionConfirmationResult{}, ErrNotFound
+		return HumanCliActionConfirmationResult{}, ErrHumanConfirmationRoomUnavailable
 	}
 	if err != nil {
 		return HumanCliActionConfirmationResult{}, err

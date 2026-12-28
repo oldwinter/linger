@@ -491,7 +491,9 @@ describe("McpToolsBaselineReviewSection", () => {
     fireEvent.click(picker);
     fireEvent.click(await screen.findByRole("option", { name: /Office Mac/ }));
     expect(onSelectQueryComputer).toHaveBeenCalledWith("comp_a");
-    expect(await screen.findByText(/is offline right now/i)).toBeVisible();
+    expect(
+      await screen.findByTestId("mcp-baseline-selected-offline"),
+    ).toHaveTextContent(/is offline right now/i);
   });
 
   it("discriminates 503 storage errors from 409 digest mismatch and preserves retryable section when refresh fails", async () => {
@@ -752,5 +754,601 @@ describe("McpToolsBaselineReviewSection", () => {
     expect(
       await screen.findByTestId("mcp-tools-baseline-fail-closed"),
     ).toBeVisible();
+  });
+
+  it("never declares selectedComputerHealthy while Computer A is loading, unsupported, or offline when Computer B has drift", async () => {
+    const makeDriftedB = () => ({
+      computer_id: "comp_b",
+      online: true,
+      fail_closed: false,
+      approved: [],
+      pending: [
+        {
+          server_key: SERVER_KEY,
+          server_id: "github",
+          display_name: "GitHub",
+          transport: "streamable_http",
+          endpoint_fingerprint: DIGEST_A,
+          pending_digest: DIGEST_A,
+          reason: "baseline_drift",
+          rejected: false,
+          observed_at: "2026-12-28T06:00:00Z",
+          diff: {
+            added: [
+              {
+                name: "run_shell",
+                risk_level: "high",
+                risk_reasons: ["exec_shell"],
+              },
+            ],
+            high_risk_count: 1,
+            exempt_claim_count: 0,
+            plain_summary: "1 added",
+          },
+        },
+      ],
+    });
+
+    // Branch 1: Computer A is still loading.
+    {
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime, [
+        makeComputer("comp_a", "Office Mac", "online"),
+        makeComputer("comp_b", "Lab Linux", "online"),
+      ]);
+      let resolveCompA!: () => void;
+      const compAPromise = new Promise<void>((resolve) => {
+        resolveCompA = resolve;
+      });
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        async ({ params }) => {
+          if (params.computerId === "comp_a") {
+            await compAPromise;
+            return {
+              computer_id: "comp_a",
+              online: true,
+              fail_closed: false,
+              approved: [],
+              pending: [],
+            };
+          }
+          return makeDriftedB();
+        },
+      );
+
+      renderSection(runtime, { queryComputerId: "comp_a" });
+      expect(
+        await screen.findByTestId("mcp-baseline-selected-loading"),
+      ).toBeVisible();
+      expect(screen.queryByTestId("mcp-baseline-selected-healthy")).toBeNull();
+      resolveCompA();
+      expect(
+        await screen.findByTestId("mcp-baseline-selected-healthy"),
+      ).toBeVisible();
+      cleanup();
+    }
+
+    // Branch 2: Computer A returns unsupported: true.
+    {
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime, [
+        makeComputer("comp_a", "Old Daemon Mac", "online"),
+        makeComputer("comp_b", "Lab Linux", "online"),
+      ]);
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        ({ params }) =>
+          params.computerId === "comp_a"
+            ? {
+                computer_id: "comp_a",
+                online: true,
+                unsupported: true,
+                fail_closed: false,
+                approved: [],
+                pending: [],
+              }
+            : makeDriftedB(),
+      );
+
+      renderSection(runtime, { queryComputerId: "comp_a" });
+      expect(
+        await screen.findByTestId("mcp-baseline-selected-unsupported"),
+      ).toBeVisible();
+      expect(screen.queryByTestId("mcp-baseline-selected-healthy")).toBeNull();
+      cleanup();
+    }
+
+    // Branch 3: Computer A is listed online in inventory but GET returns online: false.
+    {
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime, [
+        makeComputer("comp_a", "Sleepy Mac", "online"),
+        makeComputer("comp_b", "Lab Linux", "online"),
+      ]);
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        ({ params }) =>
+          params.computerId === "comp_a"
+            ? {
+                computer_id: "comp_a",
+                online: false,
+                fail_closed: false,
+                approved: [],
+                pending: [],
+              }
+            : makeDriftedB(),
+      );
+
+      renderSection(runtime, { queryComputerId: "comp_a" });
+      expect(
+        await screen.findByTestId("mcp-baseline-selected-offline"),
+      ).toBeVisible();
+      expect(screen.queryByTestId("mcp-baseline-selected-healthy")).toBeNull();
+    }
+  });
+
+  it("keeps confirmation modal open on deny failure (never falsely claiming cancelled) and handles unknown terminal status cleanly", async () => {
+    const runtime = createTestTeamHubRuntime();
+    registerComputers(runtime);
+
+    let denyAttempts = 0;
+    let messagePollMode: "still_pending" | "unknown" = "still_pending";
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+      () => ({
+        computer_id: "comp_local_1",
+        online: true,
+        fail_closed: false,
+        approved: [],
+        pending: [
+          {
+            server_key: SERVER_KEY,
+            server_id: "github",
+            display_name: "GitHub",
+            transport: "streamable_http",
+            endpoint_fingerprint: DIGEST_A,
+            baseline_digest: DIGEST_A,
+            pending_digest: DIGEST_B,
+            reason: "baseline_drift",
+            rejected: false,
+            observed_at: "2026-12-28T06:00:00Z",
+            diff: {
+              added: [
+                {
+                  name: "run_shell",
+                  risk_level: "high",
+                  risk_reasons: ["exec_shell"],
+                },
+              ],
+              high_risk_count: 1,
+              exempt_claim_count: 0,
+              plain_summary: "1 added",
+            },
+          },
+        ],
+      }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+      () => makeConfirmationResponse(DIGEST_B),
+    );
+
+    runtime.server.on("POST", "/v0/decisions/{decisionId}", ({ body }) => {
+      const payload = (body ?? {}) as { decision?: string };
+      if (payload.decision === "deny") {
+        denyAttempts += 1;
+        if (denyAttempts === 1) {
+          return teamHubErrorResponse(
+            503,
+            "TEMPORARY_UNAVAILABLE",
+            "Network drop",
+          );
+        }
+        return makeDecisionMessage("denied");
+      }
+      messagePollMode = "unknown";
+      return makeDecisionMessage("executing");
+    });
+
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages/{messageId}", () =>
+      makeDecisionMessage(
+        messagePollMode === "unknown" ? "unknown" : "pending",
+      ),
+    );
+
+    renderSection(runtime);
+    expect(
+      await screen.findByTestId("mcp-tools-baseline-review-section"),
+    ).toBeVisible();
+
+    // 1. Open confirmation and click Cancel -> server fails with 503 and re-read sees "pending".
+    //    Dialog MUST stay open with error and MUST NOT claim "Confirmation cancelled"!
+    fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+    expect(
+      await screen.findByTestId("mcp-baseline-confirm-panel"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(
+      await screen.findByText(/Could not cancel this confirmation/i),
+    ).toBeVisible();
+    expect(screen.getByTestId("mcp-baseline-confirm-panel")).toBeVisible();
+    expect(screen.queryByTestId("mcp-baseline-notice-github")).toBeNull();
+
+    // 2. Retrying Cancel succeeds and closes dialog cleanly with cancelled notice.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("mcp-baseline-confirm-panel")).toBeNull(),
+    );
+    expect(
+      await screen.findByTestId("mcp-baseline-notice-github"),
+    ).toHaveTextContent("Confirmation cancelled");
+
+    // 3. Re-open and Confirm -> terminal "unknown" status MUST close dialog (preventing
+    //    duplicate resubmission on the stale card) and show localized verification notice.
+    fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+    expect(
+      await screen.findByTestId("mcp-baseline-confirm-panel"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and trust" }));
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("mcp-baseline-confirm-panel")).toBeNull(),
+    );
+    expect(
+      await screen.findByTestId("mcp-baseline-notice-github"),
+    ).toHaveTextContent(/final result could not be confirmed yet/i);
+  });
+
+  it("clears stale conflictRefreshFailedNotice on successful Retry and returns null when pending becomes empty", async () => {
+    const runtime = createTestTeamHubRuntime();
+    registerComputers(runtime);
+
+    let getPhase: "initial_pending" | "fail_once" | "empty_healthy" =
+      "initial_pending";
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+      () => {
+        if (getPhase === "fail_once") {
+          return teamHubErrorResponse(
+            502,
+            "DAEMON_REQUEST_FAILED",
+            "Transient network error",
+          );
+        }
+        if (getPhase === "empty_healthy") {
+          return {
+            computer_id: "comp_local_1",
+            online: true,
+            fail_closed: false,
+            approved: [],
+            pending: [],
+          };
+        }
+        return {
+          computer_id: "comp_local_1",
+          online: true,
+          fail_closed: false,
+          approved: [],
+          pending: [
+            {
+              server_key: SERVER_KEY,
+              server_id: "github",
+              display_name: "GitHub",
+              transport: "streamable_http",
+              endpoint_fingerprint: DIGEST_A,
+              baseline_digest: DIGEST_A,
+              pending_digest: DIGEST_A,
+              reason: "baseline_drift",
+              rejected: false,
+              observed_at: "2026-12-28T06:00:00Z",
+              diff: {
+                added: [
+                  {
+                    name: "run_shell",
+                    risk_level: "high",
+                    risk_reasons: ["exec_shell"],
+                  },
+                ],
+                high_risk_count: 1,
+                exempt_claim_count: 0,
+                plain_summary: "1 added",
+              },
+            },
+          ],
+        };
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+      () => makeConfirmationResponse(DIGEST_A),
+    );
+
+    runtime.server.on("POST", "/v0/decisions/{decisionId}", () => {
+      getPhase = "fail_once";
+      return makeDecisionMessage(
+        "failed",
+        "state_conflict: tools changed again before approval",
+      );
+    });
+
+    renderSection(runtime);
+    expect(
+      await screen.findByTestId("mcp-tools-baseline-review-section"),
+    ).toBeVisible();
+
+    // Trigger confirmation -> state_conflict -> subsequent GET fails -> notice + Retry shown.
+    fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+    expect(
+      await screen.findByTestId("mcp-baseline-confirm-panel"),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and trust" }));
+
+    expect(
+      await screen.findByTestId("mcp-baseline-notice-github"),
+    ).toHaveTextContent(/could not be loaded/i);
+    expect(screen.getByTestId("mcp-baseline-retry-load")).toBeVisible();
+
+    // Retry succeeds with pending=[] -> stale notice MUST clear and entire section MUST return null!
+    getPhase = "empty_healthy";
+    fireEvent.click(screen.getByTestId("mcp-baseline-retry-load"));
+
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("mcp-tools-baseline-review-section"),
+      ).toBeNull(),
+    );
+  });
+
+  it("never misclassifies LOCAL_COMPUTER_OFFLINE as storage file corruption across GET, approve, and decision failure", async () => {
+    // 1. GET returns 503 LOCAL_COMPUTER_OFFLINE.
+    {
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime);
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        () =>
+          teamHubErrorResponse(
+            503,
+            "LOCAL_COMPUTER_OFFLINE",
+            "Computer disconnected",
+          ),
+      );
+
+      renderSection(runtime);
+      const alert = await screen.findByTestId("mcp-tools-baseline-load-error");
+      expect(alert.textContent).toContain("went offline");
+      expect(alert.textContent).not.toContain("local tool trust file");
+      cleanup();
+    }
+
+    // 2. POST approve returns 503 LOCAL_COMPUTER_OFFLINE, and decision failure returns computer_offline:.
+    {
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime);
+      let approveStep: "offline" | "create_card" = "offline";
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        () => ({
+          computer_id: "comp_local_1",
+          online: true,
+          fail_closed: false,
+          approved: [],
+          pending: [
+            {
+              server_key: SERVER_KEY,
+              server_id: "github",
+              display_name: "GitHub",
+              transport: "streamable_http",
+              endpoint_fingerprint: DIGEST_A,
+              baseline_digest: DIGEST_A,
+              pending_digest: DIGEST_A,
+              reason: "baseline_drift",
+              rejected: false,
+              observed_at: "2026-12-28T06:00:00Z",
+              diff: {
+                added: [
+                  {
+                    name: "run_shell",
+                    risk_level: "high",
+                    risk_reasons: ["exec_shell"],
+                  },
+                ],
+                high_risk_count: 1,
+                exempt_claim_count: 0,
+              },
+            },
+          ],
+        }),
+      );
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+        () => {
+          if (approveStep === "offline") {
+            return teamHubErrorResponse(
+              503,
+              "LOCAL_COMPUTER_OFFLINE",
+              "Computer disconnected",
+            );
+          }
+          return makeConfirmationResponse(DIGEST_A);
+        },
+      );
+      runtime.server.on("POST", "/v0/decisions/{decisionId}", () =>
+        makeDecisionMessage(
+          "failed",
+          "computer_offline: local computer went offline",
+        ),
+      );
+
+      renderSection(runtime);
+      expect(
+        await screen.findByTestId("mcp-tools-baseline-review-section"),
+      ).toBeVisible();
+
+      fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+      const offlineNotice = await screen.findByTestId(
+        "mcp-baseline-notice-github",
+      );
+      expect(offlineNotice.textContent).toContain("went offline");
+      expect(offlineNotice.textContent).not.toContain("local tool trust file");
+
+      approveStep = "create_card";
+      fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+      expect(
+        await screen.findByTestId("mcp-baseline-confirm-panel"),
+      ).toBeVisible();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Confirm and trust" }),
+      );
+
+      await waitFor(() =>
+        expect(screen.queryByTestId("mcp-baseline-confirm-panel")).toBeNull(),
+      );
+      const decisionNotice = await screen.findByTestId(
+        "mcp-baseline-notice-github",
+      );
+      expect(decisionNotice.textContent).toContain("went offline");
+      expect(decisionNotice.textContent).not.toContain("local tool trust file");
+    }
+  });
+
+  it("renders calm localized confirmation modal interior in en and zh-CN for both initial_unverified and drifted without raw sha256 or action code", async () => {
+    const runModalCheck = async (
+      locale: "en" | "zh-CN",
+      mode: "initial" | "drifted",
+    ) => {
+      await setLanguage(locale);
+      const runtime = createTestTeamHubRuntime();
+      registerComputers(runtime);
+      const isInitial = mode === "initial";
+
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+        () => ({
+          computer_id: "comp_local_1",
+          online: true,
+          fail_closed: false,
+          approved: [],
+          pending: [
+            {
+              server_key: SERVER_KEY,
+              server_id: "github",
+              display_name: "GitHub",
+              transport: "streamable_http",
+              endpoint_fingerprint: DIGEST_A,
+              ...(isInitial ? {} : { baseline_digest: DIGEST_A }),
+              pending_digest: DIGEST_B,
+              reason: isInitial ? "initial_unverified" : "baseline_drift",
+              rejected: false,
+              observed_at: "2026-12-28T06:00:00Z",
+              diff: {
+                added: [
+                  {
+                    name: "run_shell",
+                    risk_level: "high",
+                    risk_reasons: ["exec_shell"],
+                  },
+                ],
+                high_risk_count: 1,
+                exempt_claim_count: 0,
+                initial_unverified: isInitial,
+              },
+            },
+          ],
+        }),
+      );
+
+      runtime.server.on(
+        "POST",
+        "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve",
+        () => ({
+          ...makeConfirmationResponse(DIGEST_B),
+          cli_action_confirmation: {
+            action_code: "mcp.tools_baseline.approve",
+            action_digest: ACTION_DIGEST,
+            can_remember: false,
+            domain: "mcp",
+            risk_level: "critical",
+            risk_flags: ["security_downgrade"],
+            target_summary: "GitHub",
+            frozen_diff: [
+              {
+                field: "review_type",
+                after: isInitial ? "initial_unverified" : "baseline_drift",
+              },
+              { field: "mcp_server", after: "GitHub" },
+              { field: "added_tools", after: "run_shell" },
+              { field: "high_risk_tools", after: "1" },
+            ],
+          },
+        }),
+      );
+
+      renderSection(runtime);
+      expect(
+        await screen.findByTestId("mcp-tools-baseline-review-section"),
+      ).toBeVisible();
+      fireEvent.click(screen.getByTestId("mcp-baseline-approve-github"));
+
+      await screen.findByTestId("mcp-baseline-confirm-panel");
+      const dialog = screen.getByRole("dialog");
+      const text = dialog.textContent ?? "";
+
+      // NEVER leak raw sha256: prefix or internal action code in default everyday view!
+      expect(text).not.toContain("sha256:");
+      expect(text).not.toContain("mcp.tools_baseline.approve");
+      expect(text).not.toContain("initial_unverified");
+      expect(text).not.toContain("baseline_drift");
+
+      if (locale === "en" && isInitial) {
+        expect(text).toContain("Confirm trusting new extension tools");
+        expect(text).toContain("for the first time");
+        expect(text).toContain("First-time review");
+        expect(text).not.toContain("since you last trusted");
+        expect(text).not.toContain("previously trusted");
+      } else if (locale === "en" && !isInitial) {
+        expect(text).toContain("Confirm trusting extension tools");
+        expect(text).toContain("since you last trusted");
+        expect(text).toContain("Changed since last trusted");
+      } else if (locale === "zh-CN" && isInitial) {
+        expect(text).toContain(zhCN.mcpToolsBaseline.confirmModalInitialTitle);
+        expect(text).toContain(
+          zhCN.cliActionCards.mcpToolsBaselineInitialImpact,
+        );
+        expect(text).toContain(zhCN.cliActionCards.diffValueInitialUnverified);
+        expect(text).not.toContain(
+          zhCN.cliActionCards.mcpToolsBaselineApproveImpact,
+        );
+      } else {
+        expect(text).toContain(zhCN.mcpToolsBaseline.confirmModalTitle);
+        expect(text).toContain(
+          zhCN.cliActionCards.mcpToolsBaselineApproveImpact,
+        );
+        expect(text).toContain(zhCN.cliActionCards.diffValueBaselineDrift);
+      }
+      cleanup();
+    };
+
+    await runModalCheck("en", "initial");
+    await runModalCheck("en", "drifted");
+    await runModalCheck("zh-CN", "initial");
+    await runModalCheck("zh-CN", "drifted");
   });
 });

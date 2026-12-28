@@ -17,6 +17,7 @@ export interface ActiveRoomMcpDiagnosis {
   readonly retryRunStatusId?: string;
   readonly retryable: boolean;
   readonly servers: readonly McpServerDiagnosis[];
+  readonly settingsAgentActorId?: string;
   readonly settingsRoute: string;
   readonly signature: string;
 }
@@ -178,14 +179,15 @@ export function selectActiveRoomMcpDiagnosis(input: {
   const serverById = new Map<string, McpServerDiagnosis>();
   let retryable = false;
   let retryEntry: AgentDiagnosisEntry | undefined;
-  let settingsRoute = DEFAULT_SETTINGS_ROUTE;
+  let settingsEntry: AgentDiagnosisEntry | undefined;
 
   for (const entry of entries) {
     if (
-      settingsRoute === DEFAULT_SETTINGS_ROUTE &&
-      entry.diagnosis.settings_route
+      !settingsEntry &&
+      entry.diagnosis.settings_route &&
+      entry.diagnosis.settings_route !== DEFAULT_SETTINGS_ROUTE
     ) {
-      settingsRoute = entry.diagnosis.settings_route;
+      settingsEntry = entry;
     }
     if (entry.diagnosis.retryable && !retryEntry) {
       retryable = true;
@@ -202,6 +204,9 @@ export function selectActiveRoomMcpDiagnosis(input: {
   if (servers.length === 0) return null;
 
   const primary = retryEntry ?? entries[0]!;
+  const settingsTarget = settingsEntry ?? primary;
+  const settingsRoute =
+    settingsTarget.diagnosis.settings_route || DEFAULT_SETTINGS_ROUTE;
   const signature = [
     primary.runStatusId,
     String(primary.eventOrdinal),
@@ -214,6 +219,7 @@ export function selectActiveRoomMcpDiagnosis(input: {
     retryRunStatusId: retryEntry?.runStatusId,
     retryable,
     servers,
+    settingsAgentActorId: settingsTarget.agentActorId,
     settingsRoute,
     signature,
   };

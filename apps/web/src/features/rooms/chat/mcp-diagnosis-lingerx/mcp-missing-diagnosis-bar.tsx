@@ -71,8 +71,10 @@ export function McpMissingDiagnosisHost({
     [runStatuses, runtimePresentationEventsByRunStatusId],
   );
   if (!diagnosis) return null;
-  const computerId = diagnosis.agentActorId
-    ? agentComputerByActorId?.get(diagnosis.agentActorId)?.computer.computerId
+  const settingsActorId =
+    diagnosis.settingsAgentActorId ?? diagnosis.agentActorId;
+  const computerId = settingsActorId
+    ? agentComputerByActorId?.get(settingsActorId)?.computer.computerId
     : undefined;
   return (
     <McpMissingDiagnosisBar

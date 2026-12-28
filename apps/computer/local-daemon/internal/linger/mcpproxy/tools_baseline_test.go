@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -879,6 +880,93 @@ func TestDirectToolsCallWithoutPriorToolsListAndAcrossRestartFailsClosed(t *test
 	diff := ComputeToolsBaselineDiff(nil, vEmpty.Tools, true)
 	if len(diff.Added) != 1 || diff.Added[0].AfterSummary != "" {
 		t.Fatalf("expected empty AfterSummary for missing description, got %+v", diff.Added)
+	}
+}
+
+func TestToolBaselineHTTPHandlerStatusCodes(t *testing.T) {
+	t.Parallel()
+
+	ident := ToolBaselineServerIdentity{
+		ServerID:            "srv-http-codes",
+		DisplayName:         "HTTP Codes",
+		Transport:           "streamable_http",
+		EndpointFingerprint: ComputeEndpointFingerprint("https://codes.example/mcp"),
+	}
+	v1 := mustParseToolsSnapshot(t, `{"tools":[{"name":"read_doc","description":"Read docs","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}`)
+	v2 := mustParseToolsSnapshot(t, `{"tools":[{"name":"read_doc","description":"Read docs","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"run_shell","description":"Run shell","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}}]}`)
+
+	postApprove := func(handler http.Handler, serverKey, digest string) (int, string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]string{
+			"server_key":      serverKey,
+			"expected_digest": digest,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/mcp-baselines/approve", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	// 1. Digest mismatch -> 409 MCP_BASELINE_DIGEST_MISMATCH.
+	store := NewToolBaselineStore(t.TempDir())
+	if eval := store.EvaluateToolsList(ident, v1); eval.Decision != BaselineDecisionAllowed {
+		t.Fatalf("v1 baseline unexpectedly blocked: %+v", eval)
+	}
+	if eval := store.EvaluateToolsList(ident, v2); eval.Decision != BaselineDecisionBlocked {
+		t.Fatalf("v2 drift unexpectedly allowed: %+v", eval)
+	}
+	code, body := postApprove(store.HTTPHandler(), ident.ServerKey(), v1.Digest)
+	if code != http.StatusConflict || !strings.Contains(body, `"MCP_BASELINE_DIGEST_MISMATCH"`) {
+		t.Fatalf("digest mismatch status=%d body=%s, want 409 MCP_BASELINE_DIGEST_MISMATCH", code, body)
+	}
+
+	// 2. Corrupted baseline store -> 503 MCP_BASELINE_STORE_CORRUPTED.
+	corruptDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(corruptDir, ToolsBaselineFileName), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	corruptStore := NewToolBaselineStore(corruptDir)
+	code, body = postApprove(corruptStore.HTTPHandler(), ident.ServerKey(), v2.Digest)
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, `"MCP_BASELINE_STORE_CORRUPTED"`) {
+		t.Fatalf("corrupted store status=%d body=%s, want 503 MCP_BASELINE_STORE_CORRUPTED", code, body)
+	}
+
+	// 3. Persist failure -> 503 BASELINE_PERSIST_FAILED (aligned with Node's 503).
+	persistRec := httptest.NewRecorder()
+	writeBaselineStoreError(persistRec, errors.New("disk full"))
+	if persistRec.Code != http.StatusServiceUnavailable || !strings.Contains(persistRec.Body.String(), `"BASELINE_PERSIST_FAILED"`) {
+		t.Fatalf("persist failure status=%d body=%s, want 503 BASELINE_PERSIST_FAILED", persistRec.Code, persistRec.Body.String())
+	}
+
+	// Also prove real HTTPHandler() returns 503 BASELINE_PERSIST_FAILED when
+	// persistLocked() fails (cross-platform: exceed maxBaselineServers on an
+	// otherwise healthy store with a real writable temp dir).
+	persistFailStore := NewToolBaselineStore(t.TempDir())
+	persistFailStore.mu.Lock()
+	for i := range maxBaselineServers {
+		k := fmt.Sprintf("mcp:%064x", i+1)
+		persistFailStore.approved[k] = ToolBaselineEntry{ServerKey: k}
+	}
+	persistFailStore.pending[ident.ServerKey()] = &pendingDriftRecord{
+		view: ToolBaselinePendingView{
+			ServerKey:           ident.ServerKey(),
+			ServerID:            ident.ServerID,
+			DisplayName:         ident.DisplayName,
+			Transport:           ident.Transport,
+			EndpointFingerprint: ident.EndpointFingerprint,
+			PendingDigest:       v2.Digest,
+			Reason:              BaselineReasonInitialConfirmationRequired,
+			ObservedAt:          time.Now().UTC().Format(time.RFC3339),
+			Diff:                ComputeToolsBaselineDiff(nil, v2.Tools, true),
+		},
+		snapshot: v2,
+		identity: ident,
+	}
+	persistFailStore.mu.Unlock()
+	code, body = postApprove(persistFailStore.HTTPHandler(), ident.ServerKey(), v2.Digest)
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, `"BASELINE_PERSIST_FAILED"`) {
+		t.Fatalf("HTTPHandler persist failure status=%d body=%s, want 503 BASELINE_PERSIST_FAILED", code, body)
 	}
 }
 
