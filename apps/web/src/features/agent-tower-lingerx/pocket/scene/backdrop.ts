@@ -1,13 +1,9 @@
 import * as T from "three";
 
-// Use the far half of the actual room as a softly focused background. Only
-// update this small buffer on camera changes. The foreground stays at native
-// resolution, including its original antialiasing and material tone mapping.
-export class Backdrop {
-  private buffer?: T.WebGLRenderTarget;
-  private softened?: T.WebGLRenderTarget;
-  private walls = new T.Color();
-  private blur = new T.Mesh(
+type BlurMesh = T.Mesh<T.PlaneGeometry, T.ShaderMaterial>;
+
+function createBlurMesh(): BlurMesh {
+  const mesh = new T.Mesh(
     new T.PlaneGeometry(2, 2),
     new T.ShaderMaterial({
       depthTest: false,
@@ -33,8 +29,26 @@ export class Backdrop {
       }`,
     }),
   );
+  mesh.frustumCulled = false;
+  return mesh;
+}
+
+// Use the far half of the actual room as a softly focused background. Only
+// update this small buffer on camera changes. The foreground stays at native
+// resolution, including its original antialiasing and material tone mapping.
+export class Backdrop {
+  private buffer?: T.WebGLRenderTarget;
+  private softened?: T.WebGLRenderTarget;
+  private walls = new T.Color();
+  private blur?: BlurMesh;
   private view = new T.Matrix4();
   private projection = new T.Matrix4();
+
+  private ensureBlur(): BlurMesh {
+    this.blur ??= createBlurMesh();
+    return this.blur;
+  }
+
   render(
     renderer: T.WebGLRenderer,
     scene: T.Scene,
@@ -67,6 +81,7 @@ export class Backdrop {
         changed(camera.matrixWorld, this.view) ||
         changed(camera.projectionMatrix, this.projection)
       ) {
+        const blur = this.ensureBlur();
         this.view.copy(camera.matrixWorld);
         this.projection.copy(camera.projectionMatrix);
         this.buffer ??= new T.WebGLRenderTarget(width, height, { samples: 2 });
@@ -85,14 +100,10 @@ export class Backdrop {
           depthBuffer: false,
         });
         this.softened.setSize(width, height);
-        this.blur.material.uniforms.room!.value = this.buffer.texture;
-        this.blur.material.uniforms.stepUV!.value.set(
-          1.23 / width,
-          1.23 / height,
-        );
-        this.blur.frustumCulled = false;
+        blur.material.uniforms.room!.value = this.buffer.texture;
+        blur.material.uniforms.stepUV!.value.set(1.23 / width, 1.23 / height);
         renderer.setRenderTarget(this.softened);
-        renderer.render(this.blur, camera);
+        renderer.render(blur, camera);
         renderer.setRenderTarget(null);
       }
       camera.near = near;
@@ -110,14 +121,29 @@ export class Backdrop {
       scene.backgroundIntensity = backgroundIntensity;
     }
   }
-  dispose() {
-    if (!this.buffer) return;
+
+  /**
+   * Release render targets when leaving closeup while keeping the blur shader
+   * and quad geometry alive for instant, leak-free re-entry.
+   */
+  release() {
+    if (!this.buffer && !this.softened) return;
     this.buffer?.dispose();
     this.softened?.dispose();
+    this.buffer = undefined;
     this.softened = undefined;
-    this.blur.material.uniforms.room!.value = null;
+    if (this.blur) this.blur.material.uniforms.room!.value = null;
+  }
+
+  /**
+   * Full teardown on controller disposal or WebGL context restore.
+   * Subsequent renders lazily recreate the blur quad if needed.
+   */
+  dispose() {
+    this.release();
+    if (!this.blur) return;
     this.blur.material.dispose();
     this.blur.geometry.dispose();
-    this.buffer = undefined;
+    this.blur = undefined;
   }
 }

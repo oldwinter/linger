@@ -21,6 +21,7 @@ import {
 } from "react";
 import { Link } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Icon } from "@/components/ui/icon";
 import {
   inlineNameButtonClassName,
@@ -304,7 +305,7 @@ export function AgentInfoContent({
               onClick={() =>
                 tablistRef.current?.scrollBy?.({
                   left: -120,
-                  behavior: "smooth",
+                  behavior: navigationScrollBehavior(),
                 })
               }
               style={AGENT_INFO_SUBTAB_FADE_LEFT_STYLE}
@@ -367,7 +368,7 @@ export function AgentInfoContent({
               onClick={() =>
                 tablistRef.current?.scrollBy?.({
                   left: 120,
-                  behavior: "smooth",
+                  behavior: navigationScrollBehavior(),
                 })
               }
               style={AGENT_INFO_SUBTAB_FADE_RIGHT_STYLE}

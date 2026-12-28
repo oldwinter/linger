@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   computeCompanionReachableUrls,
+  normalizeDesktopMobileCompanionState,
   type DesktopMobileCompanionState,
 } from "./desktop-mobile-companion";
 
@@ -234,6 +235,100 @@ describe("computeCompanionReachableUrls property invariants [57ad26e46]", () => 
     expect(computeCompanionReachableUrls(partialNested)).toEqual([
       "https://mac.tailnet.ts.net:48210",
       "https://win.tailnet.ts.net:48210",
+    ]);
+  });
+
+  it("normalizeDesktopMobileCompanionState safely normalizes arbitrary malformed root, pairing, and device payloads", () => {
+    for (const invalidRoot of [null, undefined, "", 42, true, []]) {
+      const normalized = normalizeDesktopMobileCompanionState(invalidRoot);
+      expect(normalized.running).toBe(false);
+      expect(normalized.config.port).toBe(48210);
+      expect(normalized.devices).toEqual([]);
+      expect(normalized.addresses).toEqual({ lan: [], tailscale: [] });
+    }
+
+    const malformed = normalizeDesktopMobileCompanionState({
+      running: "yes",
+      hostId: 123,
+      hostName: null,
+      listenPort: 0,
+      config: { port: -5, tls: "no", advertiseMdns: null, customHost: "  " },
+      pairing: {
+        pairId: "p1",
+        pin: null,
+        pairingUri: 99,
+        qrSvg: {},
+        expiresAt: "never",
+      },
+      lastPairingOutcome: { kind: "unknown_kind", at: "bad" },
+      devices: [
+        null,
+        undefined,
+        123,
+        { deviceId: "   " },
+        {
+          deviceId: "d-1",
+          deviceName: null,
+          platform: null,
+          appVersion: 12,
+          lastSeenAt: 12345,
+          activeSse: "true",
+          activeConnections: -4,
+        },
+        {
+          deviceId: "d-1",
+          deviceName: "Duplicate ignored",
+          platform: "ios",
+        },
+        {
+          id: "d-2",
+          name: "Trimmed Device",
+          platform: "  Android  ",
+          sessionMode: "dedicated",
+          activeSse: true,
+          activeConnections: 2.9,
+        },
+      ],
+    });
+
+    expect(malformed.running).toBe(false);
+    expect(malformed.hostName).toBe("");
+    expect(malformed.listenPort).toBeUndefined();
+    expect(malformed.config).toEqual({
+      enabled: false,
+      port: 48210,
+      advertiseMdns: true,
+      tls: true,
+    });
+    expect(malformed.pairing).toEqual({
+      pairId: "p1",
+      pin: "",
+      pairingUri: "",
+      qrSvg: "",
+      expiresAt: 0,
+    });
+    expect(malformed.lastPairingOutcome).toBeUndefined();
+    expect(malformed.devices).toEqual([
+      {
+        deviceId: "d-1",
+        deviceName: "d-1",
+        platform: "",
+        createdAt: "",
+        lastSeenAt: "",
+        sessionMode: "delegated",
+        activeSse: false,
+        activeConnections: 0,
+      },
+      {
+        deviceId: "d-2",
+        deviceName: "Trimmed Device",
+        platform: "Android",
+        createdAt: "",
+        lastSeenAt: "",
+        sessionMode: "dedicated",
+        activeSse: true,
+        activeConnections: 2,
+      },
     ]);
   });
 });

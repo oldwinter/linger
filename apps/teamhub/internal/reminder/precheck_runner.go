@@ -55,10 +55,10 @@ type PrecheckRunnerConfig struct {
 	// default to DefaultPrecheckTimeout; values above MaxPrecheckTimeout are
 	// clamped to MaxPrecheckTimeout.
 	Timeout time.Duration
-	// WorkDir optionally confines server-side precheck filesystem operands
-	// (jq file arguments, ls, stat, and file-probing test/[ expressions) to
-	// this directory. When empty, filesystem-reading precheck operations fail
-	// closed with RejectedByPolicy.
+	// WorkDir optionally confines server-side precheck filesystem and git
+	// operands (git, jq file arguments, ls, stat, and file-probing test/[
+	// expressions) to this directory. When empty, filesystem-reading and git
+	// precheck operations fail closed with RejectedByPolicy.
 	WorkDir string
 	// BaseEnv supplies the host environment pairs to filter through the strict
 	// allowlist. Defaults to os.Environ when nil.
@@ -109,10 +109,6 @@ func NewPrecheckRunner(cfg PrecheckRunnerConfig) PrecheckRunner {
 		}
 		return runPrecheckCommandWithWorkDir(ctx, *normalized, timeout, baseEnv(), confinedWorkDir)
 	}
-}
-
-func runPrecheckCommand(ctx context.Context, command string, timeout time.Duration, hostVars []string) (PrecheckResult, error) {
-	return runPrecheckCommandWithWorkDir(ctx, command, timeout, hostVars, "")
 }
 
 func runPrecheckCommandWithWorkDir(ctx context.Context, command string, timeout time.Duration, hostVars []string, confinedWorkDir string) (PrecheckResult, error) {

@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
+
 /**
  * Which ends of a horizontal row are in view, and paging by most of a view.
  * `contents` changes whenever the row is rebuilt, so it is measured again.
@@ -34,7 +36,7 @@ export function useCarouselEdges(contents: number) {
     page(direction: -1 | 1) {
       const element = ref.current;
       element?.scrollBy({
-        behavior: "smooth",
+        behavior: navigationScrollBehavior(),
         left: direction * element.clientWidth * 0.8,
       });
     },

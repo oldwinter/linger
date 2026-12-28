@@ -528,9 +528,8 @@ export function HelperArchiveDialog({
 
   return (
     <ModalDialog
-      onClose={() => {
-        if (!isPending) onClose();
-      }}
+      closeDisabled={isPending}
+      onClose={onClose}
       size="sm"
       title={t(m.archiveDialogTitle, { name: helperName })}
       footer={
@@ -676,9 +675,8 @@ export function HelperRestoreDialog({
   const t = useT();
   return (
     <ModalDialog
-      onClose={() => {
-        if (!isPending) onClose();
-      }}
+      closeDisabled={isPending}
+      onClose={onClose}
       size="sm"
       title={t(m.restoreDialogTitle, { name: helperName })}
       footer={

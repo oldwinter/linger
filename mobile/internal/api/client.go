@@ -248,6 +248,7 @@ type ClientConfig struct {
 	OnRouteEvent          func(relaytransport.RouteEvent)
 	OnRTTUpdated          func(time.Duration)
 	OnRelayWelcome        func(relaytransport.WelcomePayload)
+	OnRelayWelcomeSeq     func(relaytransport.WelcomePayload, uint64, relaytransport.WelcomeSecuritySnapshot)
 	OnRelayApproved       func()
 	OnRelayRevoked        func(error)
 }
@@ -271,6 +272,7 @@ type Client struct {
 	directRouteGen           uint64
 	lastCommittedRelaySeq    uint64
 	lastEmittedRelayEventSeq uint64
+	lastWelcomeInstallSeq    uint64
 	relayTransitionPending   bool
 	pendingRelayEvent        *relaytransport.RouteEvent
 	pendingRelayRevGen       uint64
@@ -286,6 +288,7 @@ type Client struct {
 	onRouteEvent             func(relaytransport.RouteEvent)
 	onRTTUpdated             func(time.Duration)
 	onRelayWelcome           func(relaytransport.WelcomePayload)
+	onRelayWelcomeSeq        func(relaytransport.WelcomePayload, uint64, relaytransport.WelcomeSecuritySnapshot)
 	lastRTT                  time.Duration
 	lastRouteEvent           *relaytransport.RouteEvent
 	upgradeCount             int
@@ -381,20 +384,21 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 
 	c := &Client{
-		primaryURL:     primary,
-		fallbackURL:    fallback,
-		vpnURLs:        vpnURLs,
-		preferredRoute: relaytransport.NormalizePreferredRoute(cfg.PreferredRoute),
-		token:          cfg.Token,
-		tlsFingerprint: cfg.TLSFingerprint,
-		allowPlainHTTP: cfg.AllowPlainHTTP,
-		onTokenChanged: cfg.OnTokenChanged,
-		onRouteChanged: cfg.OnRouteChanged,
-		onRouteEvent:   cfg.OnRouteEvent,
-		onRTTUpdated:   cfg.OnRTTUpdated,
-		onRelayWelcome: cfg.OnRelayWelcome,
-		routeSeqClock:  &atomic.Uint64{},
-		transport:      transport,
+		primaryURL:        primary,
+		fallbackURL:       fallback,
+		vpnURLs:           vpnURLs,
+		preferredRoute:    relaytransport.NormalizePreferredRoute(cfg.PreferredRoute),
+		token:             cfg.Token,
+		tlsFingerprint:    cfg.TLSFingerprint,
+		allowPlainHTTP:    cfg.AllowPlainHTTP,
+		onTokenChanged:    cfg.OnTokenChanged,
+		onRouteChanged:    cfg.OnRouteChanged,
+		onRouteEvent:      cfg.OnRouteEvent,
+		onRTTUpdated:      cfg.OnRTTUpdated,
+		onRelayWelcome:    cfg.OnRelayWelcome,
+		onRelayWelcomeSeq: cfg.OnRelayWelcomeSeq,
+		routeSeqClock:     &atomic.Uint64{},
+		transport:         transport,
 	}
 	relayTr, relayPrimaryURL, err := buildRelayTransport(cfg, c)
 	if err != nil {

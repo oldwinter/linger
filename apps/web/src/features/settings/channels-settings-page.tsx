@@ -11,6 +11,7 @@ import {
 } from "react";
 import { Link, useLocation, useParams, useSearchParams } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -1018,7 +1019,10 @@ export function ChannelsSettingsPage() {
     if (!target) return;
     scrolledTargetKeyRef.current = targetKey;
     if (typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "center",
+      });
     }
   }, [
     openParam,

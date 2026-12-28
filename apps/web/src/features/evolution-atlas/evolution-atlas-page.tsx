@@ -9,6 +9,7 @@ import { domAnimation, LazyMotion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { readModuleActivity } from "@/features/desktop-update/release-unbox-model";
@@ -433,7 +434,10 @@ export function EvolutionAtlasPage() {
       mobileEpochRefs.current.get(epochId),
     );
     if (target && typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "start",
+      });
       return true;
     }
     return false;
@@ -458,7 +462,7 @@ export function EvolutionAtlasPage() {
     );
     if (target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({
-        behavior: "smooth",
+        behavior: navigationScrollBehavior(),
         block: "center",
         inline: "nearest",
       });

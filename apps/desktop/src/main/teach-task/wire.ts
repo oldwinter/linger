@@ -1,9 +1,12 @@
+import path from "node:path";
+
 import { app, screen } from "electron";
 
 import type { PointChatBounds } from "../../shared/point-chat.js";
 import type { NativePointRect } from "../point-chat/native-ax.js";
 import type { PointNativeBridgeLoadOptions } from "../point-chat/native-bridge-types.js";
 import { captureScreenRegion } from "../point-chat/screen-crop.js";
+import { resolveWindowsUiaCacheDir } from "../point-chat/windows-uia-helper.js";
 import { getActivePreviewWebContents } from "../preview-views.js";
 import { TeachTaskController } from "./controller.js";
 
@@ -11,15 +14,34 @@ export interface WireTeachTaskOptions {
   readonly here: string;
 }
 
+function resolveWindowsCacheDir(): string | undefined {
+  if (process.platform !== "win32") return undefined;
+  const localAppDataCache = resolveWindowsUiaCacheDir({ env: process.env });
+  if (localAppDataCache) return localAppDataCache;
+  try {
+    const userData = app?.getPath?.("userData")?.trim();
+    if (userData) {
+      return resolveWindowsUiaCacheDir({
+        cacheDir: path.join(userData, "point-chat-cache"),
+      });
+    }
+  } catch {
+    // Fall back to default platform resolution.
+  }
+  return undefined;
+}
+
 function buildPlatformNativeBridgeOptions(
   here: string,
 ): PointNativeBridgeLoadOptions {
+  const cacheDir = resolveWindowsCacheDir();
   return {
     platform: process.platform,
     arch: process.arch,
     resourcesPath: process.resourcesPath,
     isPackaged: Boolean(app?.isPackaged),
     here,
+    ...(cacheDir ? { cacheDir } : {}),
     excludePid: process.pid,
     dipToPhysicalPoint: (pt: { x: number; y: number }) => {
       if (typeof screen?.dipToScreenPoint !== "function") return pt;

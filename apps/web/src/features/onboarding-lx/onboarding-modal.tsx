@@ -937,8 +937,10 @@ export function OnboardingLxModal({
                     </div>
                     <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted">
                       <div
-                        className="olx-accent-fill h-full rounded-full transition-all duration-300"
-                        style={{ width: `${Math.max(4, bgPercent)}%` }}
+                        className="olx-accent-fill ui-progress-fill"
+                        style={{
+                          transform: `scaleX(${Math.max(4, bgPercent) / 100})`,
+                        }}
                       />
                     </div>
                     <div className="mt-1 text-[11px] text-muted-foreground">

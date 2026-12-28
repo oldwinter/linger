@@ -156,11 +156,10 @@ export const trayMessages = defineMessages("tray", {
   standaloneGatewayModeStatusRunning: "Standalone Gateway · Running :{port}",
   standaloneGatewayModeStatusStopped: "Standalone Gateway · Stopped",
   standaloneGatewayModeSublabelLoaded: {
-    one: "{count} local model loaded · Zero-DB",
-    other: "{count} local models loaded · Zero-DB",
+    one: "{count} local model loaded",
+    other: "{count} local models loaded",
   },
-  standaloneGatewayModeSublabelZeroDb:
-    "Zero local database · Local models only",
+  standaloneGatewayModeSublabelZeroDb: "Local models only",
   standaloneGatewayModeMenuItem: "Standalone Gateway Mode",
   openGatewayConsole: "Open Gateway Console",
   startUnifiedGateway: "Start Unified Gateway",
@@ -172,7 +171,7 @@ export const trayMessages = defineMessages("tray", {
   upgradeToFullLinger: "Set up full LingerX…",
   upgradeToFullConfirmTitle: "Set up full LingerX?",
   upgradeToFullConfirmDetail:
-    "LingerX will guide you through initializing the local workspace and database. All downloaded local models, your Unified Gateway port, and your API key will be preserved.",
+    "Set up a local workspace for Rooms and Agents. Your downloaded models, gateway port and API key will stay the same.",
   upgradeToFullConfirmOk: "Continue to Setup",
   upgradeToFullConfirmCancel: "Stay in Standalone Gateway",
   gatewayModeBusyTitle: "Switch to Gateway Mode while tasks are active?",

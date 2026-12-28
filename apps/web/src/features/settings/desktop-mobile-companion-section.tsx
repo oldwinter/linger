@@ -21,12 +21,13 @@ import { cn } from "@/lib/cn";
 import {
   computeCompanionReachableUrls,
   normalizeCompanionDevices,
-  normalizeCompanionState,
+  normalizeDesktopMobileCompanionState,
   type DesktopMobileCompanionBridge,
   type DesktopMobileCompanionCommand,
   type DesktopMobileCompanionDeviceState,
   type DesktopMobileCompanionState,
 } from "./desktop-mobile-companion";
+import { pairedPhoneMessages as pairedLabels } from "./paired-phone-label.messages";
 import { phonesMessages as m } from "./phones-settings.messages";
 import { phonesCompanionUxMessages as ux } from "./phones-companion-ux.messages";
 import { SettingsPageHeading } from "./settings-page-heading";
@@ -47,8 +48,13 @@ interface ParsedQrShape {
   }[];
 }
 
-function parseSafeQrSvg(svgText: string): ParsedQrShape | null {
-  if (!svgText || typeof DOMParser === "undefined") return null;
+function parseSafeQrSvg(svgText: unknown): ParsedQrShape | null {
+  if (
+    typeof svgText !== "string" ||
+    !svgText ||
+    typeof DOMParser === "undefined"
+  )
+    return null;
   try {
     const doc = new DOMParser().parseFromString(svgText, "image/svg+xml");
     const root = doc.documentElement;
@@ -94,18 +100,22 @@ function parseSafeQrSvg(svgText: string): ParsedQrShape | null {
   }
 }
 
-function formatPin(pin: string): string {
+function formatPin(pin: unknown): string {
+  if (typeof pin !== "string") return "";
   return pin.length === 6 ? `${pin.slice(0, 3)} ${pin.slice(3)}` : pin;
 }
 
-function formatPlatform(platform: string): string {
-  const normalized = platform.toLowerCase();
+function formatPlatform(platform: unknown, unknownLabel: string): string {
+  if (typeof platform !== "string") return unknownLabel;
+  const trimmed = platform.trim();
+  if (!trimmed) return unknownLabel;
+  const normalized = trimmed.toLowerCase();
   if (normalized === "ios") return "iOS";
   if (normalized === "android") return "Android";
   if (normalized === "macos" || normalized === "darwin") return "macOS";
   if (normalized === "windows" || normalized === "win32") return "Windows";
   if (normalized === "linux") return "Linux";
-  return platform;
+  return trimmed;
 }
 
 async function copyText(text: string): Promise<void> {
@@ -195,9 +205,9 @@ export function DesktopMobileCompanionSection({
     setLoading(true);
     setLocalError(null);
 
-    const applyNext = (rawNext: DesktopMobileCompanionState) => {
+    const applyNext = (rawNext: unknown) => {
       if (!active) return;
-      const next = normalizeCompanionState(rawNext);
+      const next = normalizeDesktopMobileCompanionState(rawNext);
       setState(next);
       setNowMs(Date.now());
       const nextCfg = {
@@ -293,7 +303,9 @@ export function DesktopMobileCompanionSection({
     setBusy(true);
     setLocalError(null);
     try {
-      const next = normalizeCompanionState(await bridge.run(command));
+      const next = normalizeDesktopMobileCompanionState(
+        await bridge.run(command),
+      );
       if (!mountedRef.current) return;
       setState(next);
       setNowMs(Date.now());
@@ -326,7 +338,9 @@ export function DesktopMobileCompanionSection({
     setBusy(true);
     setLocalError(null);
     try {
-      const next = normalizeCompanionState(await bridge.getState());
+      const next = normalizeDesktopMobileCompanionState(
+        await bridge.getState(),
+      );
       if (!mountedRef.current) return;
       setState(next);
       setNowMs(Date.now());
@@ -372,7 +386,7 @@ export function DesktopMobileCompanionSection({
     setBusy(true);
     setLocalError(null);
     try {
-      const next = normalizeCompanionState(
+      const next = normalizeDesktopMobileCompanionState(
         await bridge.run({ op: "pairing.copyUri" }),
       );
       if (!mountedRef.current) return;
@@ -585,7 +599,9 @@ export function DesktopMobileCompanionSection({
               <dt className="text-muted-foreground">
                 {t(m.companionHostLabel)}
               </dt>
-              <dd className="font-medium text-foreground">{state.hostName}</dd>
+              <dd className="font-medium text-foreground">
+                {state.hostName || "—"}
+              </dd>
 
               <dt className="text-muted-foreground">
                 {t(m.companionAddressesLabel)}
@@ -812,28 +828,32 @@ export function DesktopMobileCompanionSection({
                   </div>
                 )}
 
-                <div className="flex flex-wrap items-center justify-center gap-3">
-                  <span className="font-mono text-2xl font-bold tracking-[0.16em] tabular-nums text-foreground">
-                    {formatPin(state.pairing.pin)}
-                  </span>
-                  <Button
-                    onClick={() =>
-                      void handleCopyValue("pin", state.pairing!.pin)
-                    }
-                    size="compact"
-                    tone="secondary"
-                  >
-                    <Icon
-                      icon={
-                        copiedKey === "pin" ? CheckmarkCircle02Icon : Copy01Icon
+                {formatPin(state.pairing.pin) ? (
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    <span className="font-mono text-2xl font-bold tracking-[0.16em] tabular-nums text-foreground">
+                      {formatPin(state.pairing.pin)}
+                    </span>
+                    <Button
+                      onClick={() =>
+                        void handleCopyValue("pin", state.pairing!.pin)
                       }
-                      size={13}
-                    />
-                    {copiedKey === "pin"
-                      ? t(m.companionCopied)
-                      : t(m.companionCopyPin)}
-                  </Button>
-                </div>
+                      size="compact"
+                      tone="secondary"
+                    >
+                      <Icon
+                        icon={
+                          copiedKey === "pin"
+                            ? CheckmarkCircle02Icon
+                            : Copy01Icon
+                        }
+                        size={13}
+                      />
+                      {copiedKey === "pin"
+                        ? t(m.companionCopied)
+                        : t(m.companionCopyPin)}
+                    </Button>
+                  </div>
+                ) : null}
 
                 <p className="text-xs tabular-nums text-muted-foreground">
                   {t(m.companionExpiresIn, {
@@ -1087,14 +1107,19 @@ function CompanionDeviceRow({
   readonly translation: ReturnType<typeof useTranslation>;
 }) {
   const { t } = translation;
-  const platformLabel = formatPlatform(device.platform);
-  const versionPart = device.appVersion
-    ? `${platformLabel} · v${device.appVersion}`
+  const platformLabel = formatPlatform(device.platform, t(ux.unknownPlatform));
+  const appVersion =
+    typeof device.appVersion === "string" ? device.appVersion.trim() : "";
+  const versionPart = appVersion
+    ? `${platformLabel} · v${appVersion}`
     : platformLabel;
   const sessionLabel =
     device.sessionMode === "dedicated"
       ? t(m.companionSessionDedicated)
       : t(m.companionSessionDelegated);
+  const hasValidLastSeen =
+    typeof device.lastSeenAt === "string" &&
+    Number.isFinite(Date.parse(device.lastSeenAt));
 
   return (
     <li className="flex flex-col gap-2 py-3">
@@ -1110,9 +1135,11 @@ function CompanionDeviceRow({
             <StatusPill tone={device.activeSse ? "success" : "neutral"}>
               {device.activeSse
                 ? t(m.companionDeviceLive)
-                : t(m.companionDeviceSeen, {
-                    time: relativeTime(device.lastSeenAt, translation),
-                  })}
+                : hasValidLastSeen
+                  ? t(m.companionDeviceSeen, {
+                      time: relativeTime(device.lastSeenAt, translation),
+                    })
+                  : t(pairedLabels.unknownLastSeen)}
             </StatusPill>
           </div>
         </div>

@@ -46,8 +46,8 @@
   background: var(--app-focus);
   pointer-events: none;
   transition:
-    left 0.3s cubic-bezier(0.16, 1, 0.3, 1),
-    width 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+    left var(--app-emphasized-duration) var(--app-out-quint),
+    width var(--app-emphasized-duration) var(--app-out-quint);
 }
 @media (prefers-reduced-motion: reduce) {
   .workspace-tab-indicator {

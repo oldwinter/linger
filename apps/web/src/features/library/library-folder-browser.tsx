@@ -414,7 +414,8 @@ export function NewFolderDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       footer={
         <>
           <Button disabled={pending} onClick={onCancel} tone="secondary">
@@ -430,9 +431,7 @@ export function NewFolderDialog({
           </Button>
         </>
       }
-      onClose={() => {
-        if (!pending) onCancel();
-      }}
+      onClose={onCancel}
       size="sm"
       title={t(m.newFolder)}
     >
@@ -554,7 +553,8 @@ export function DeleteFolderDialog({
   const t = useT();
   return (
     <ModalDialog
-      closeOnBackdrop={!pending}
+      closeDisabled={pending}
+      closeOnBackdrop
       description={
         <RichMessage
           message={m.deleteFolderBody}
@@ -577,9 +577,7 @@ export function DeleteFolderDialog({
           </Button>
         </>
       }
-      onClose={() => {
-        if (!pending) onCancel();
-      }}
+      onClose={onCancel}
       size="sm"
       title={t(m.deleteFolderTitle)}
     >

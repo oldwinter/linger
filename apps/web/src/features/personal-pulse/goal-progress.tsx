@@ -35,7 +35,7 @@ export function GoalProgressBar({
       </div>
       <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
         <div
-          className="h-full rounded-full bg-foreground transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          className="h-full rounded-full bg-foreground transition-[width] duration-(--app-emphasized-duration) ease-(--app-out-quint) motion-reduce:transition-none"
           style={{ width: `${progress}%` }}
         />
       </div>

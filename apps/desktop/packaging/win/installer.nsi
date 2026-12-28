@@ -362,100 +362,31 @@ Function StopEarlierLinger
   done:
 FunctionEnd
 
-; Writes a cmd.exe CLI wrapper to an open file handle, streaming the install
-; directory with every "%" doubled to "%%" in <=128 UTF-16 code-unit chunks
-; (up to 129 when keeping a trailing UTF-16 surrogate pair together) so neither
-; NSIS_MAX_STRLEN (1024 chars) nor NSIS 3.09's 1024-byte ANSI/DBCS FileWrite
-; buffer can truncate paths. Sets the NSIS error flag if any FileWrite fails.
+; Writes a pure 7-bit ASCII, encoding-independent cmd.exe CLI wrapper to an
+; open file handle. `setlocal DisableDelayedExpansion` prevents !VAR!
+; expansion in both the resolved install path (%~dp0) and caller arguments
+; (%*) under cmd.exe /v:on or parent batch scripts with EnableDelayedExpansion.
+; Resolving the daemon relative to %~dp0 avoids embedding ANSI-encoded $INSTDIR
+; bytes (which break under UTF-8 chcp 65001 on CJK/non-ASCII install paths),
+; avoids %VAR% expansion on literal "%" characters, and avoids NSIS_MAX_STRLEN
+; path truncation. Sets the NSIS error flag if any FileWrite fails.
 ; Usage:
-;   Push $0          ; open file handle
-;   Push "$INSTDIR"  ; install directory to escape
+;   Push $0  ; open file handle
 ;   Call WriteCliCmdWrapper
 Function WriteCliCmdWrapper
-  Exch $1
-  Exch
   Exch $0
-  Push $2
-  Push $3
-  Push $4
-  Push $5
-  Push $6
-  Push $7
-  Push $8
   ClearErrors
-  FileWrite $0 '@echo off$\r$\n"'
+  FileWrite $0 "@echo off$\r$\n"
   IfErrors write_error
-  StrLen $2 $1
-  StrCpy $3 0
-  StrCpy $5 0
-  loop:
-  IntCmp $3 $2 flush_tail 0 flush_tail
-  StrCpy $4 $1 1 $3
-  StrCmpS $4 "%" 0 check_chunk
-  IntOp $6 $3 - $5
-  IntCmp $6 0 write_percent write_percent 0
-  StrCpy $4 $1 $6 $5
-  ClearErrors
-  FileWrite $0 "$4"
+  FileWrite $0 "setlocal DisableDelayedExpansion$\r$\n"
   IfErrors write_error
-  write_percent:
-  ClearErrors
-  FileWrite $0 "%%"
+  FileWrite $0 '"%~dp0..\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
   IfErrors write_error
-  IntOp $5 $3 + 1
-  Goto next_char
-  check_chunk:
-  IntOp $6 $3 - $5
-  IntCmp $6 127 check_surrogate next_char flush_chunk
-  check_surrogate:
-  System::Call '*(&w2 r4) p.r7'
-  IntCmp $7 0 flush_chunk
-  System::Call '*$7(&i2 .r8)'
-  System::Free $7
-  IntOp $8 $8 & 64512
-  IntCmp $8 55296 next_char flush_chunk flush_chunk
-  flush_chunk:
-  IntOp $6 $6 + 1
-  StrCpy $4 $1 $6 $5
-  ClearErrors
-  FileWrite $0 "$4"
-  IfErrors write_error
-  IntOp $5 $3 + 1
-  next_char:
-  IntOp $3 $3 + 1
-  Goto loop
-  flush_tail:
-  IntOp $6 $2 - $5
-  IntCmp $6 0 write_footer write_footer 0
-  StrCpy $4 $1 $6 $5
-  ClearErrors
-  FileWrite $0 "$4"
-  IfErrors write_error
-  write_footer:
-  ClearErrors
-  FileWrite $0 '\resources\computer\linger-computer-daemon.exe" cli %*$\r$\n'
-  IfErrors write_error
-  Pop $8
-  Pop $7
-  Pop $6
-  Pop $5
-  Pop $4
-  Pop $3
-  Pop $2
   Pop $0
-  Pop $1
   ClearErrors
   Return
   write_error:
-  Pop $8
-  Pop $7
-  Pop $6
-  Pop $5
-  Pop $4
-  Pop $3
-  Pop $2
   Pop $0
-  Pop $1
   SetErrors
 FunctionEnd
 
@@ -514,17 +445,16 @@ Section "LingerX"
   WriteRegStr HKCU "Software\Classes\linger" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\linger\DefaultIcon" "" "$INSTDIR\LingerX.exe,0"
   WriteRegStr HKCU "Software\Classes\linger\shell\open\command" "" '"$INSTDIR\LingerX.exe" -- "%1"'
-  ; Install lightweight CLI wrappers forwarding to linger-computer-daemon.exe multi-call CLI.
-  ; Stream $INSTDIR in <=128-unit chunks with "%" doubled to "%%" so cmd.exe does not
-  ; expand %VAR% or strip lone "%" and NSIS_MAX_STRLEN / 1024-byte ANSI FileWrite buffers
-  ; cannot truncate paths; remove any partial wrapper if an I/O error occurs.
+  ; Install lightweight pure-ASCII CLI wrappers forwarding to linger-computer-daemon.exe
+  ; relative to %~dp0 with DisableDelayedExpansion so neither !VAR!/%VAR% expansion nor
+  ; ANSI-vs-UTF-8 console codepage mismatches can break or hijack invocation; remove any
+  ; partial wrapper if an I/O error occurs.
   CreateDirectory "$INSTDIR\bin"
   StrCpy $1 0
   ClearErrors
   FileOpen $0 "$INSTDIR\bin\linger.cmd" w
   IfErrors linger_cmd_failed
   Push $0
-  Push "$INSTDIR"
   Call WriteCliCmdWrapper
   IfErrors 0 linger_cmd_ok
   FileClose $0
@@ -542,7 +472,6 @@ Section "LingerX"
   FileOpen $0 "$INSTDIR\bin\lingerx.cmd" w
   IfErrors lingerx_cmd_failed
   Push $0
-  Push "$INSTDIR"
   Call WriteCliCmdWrapper
   IfErrors 0 lingerx_cmd_ok
   FileClose $0

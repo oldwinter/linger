@@ -176,12 +176,13 @@ export function EditionAudioStrip({
         >
           {WAVEFORM_BAR_HEIGHTS.map((height, idx) => (
             <span
-              className={`w-[2px] rounded-sm transition-all duration-200 ${
+              className={`w-[2px] rounded-sm transition-[transform,background-color,opacity] duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none ${
                 active ? "bg-foreground opacity-90" : "bg-muted-foreground/45"
               }`}
               key={idx}
               style={{
-                height: `${Math.max(24, Math.round(height * (active ? 0.95 : 0.55)))}%`,
+                height: "100%",
+                transform: `scaleY(${Math.max(24, Math.round(height * (active ? 0.95 : 0.55))) / 100})`,
               }}
             />
           ))}
