@@ -749,6 +749,7 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	if err := json.Unmarshal(command.Payload, &request); err != nil {
 		return errors.New("invalid local models command")
 	}
+	selectedFilesKeyValid := hasValidLocalModelsSelectedFilesField(command.Payload, request.Action)
 	expiresAt, err := time.Parse(time.RFC3339Nano, request.ExpiresAt)
 	if err != nil {
 		return errors.New("invalid local models command expiry")
@@ -774,7 +775,7 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 		// The Agent Service routes only the Computer's own owners here.
 		slog.Warn("local_models.command_rejected", "reason", "owner", "action", request.Action)
 		refusal = &wire.LocalModelActionRefusal{Code: localmodels.CodeToolFailed, Detail: "the command does not name this Computer's owner"}
-	case !validLocalModelAction(action):
+	case !selectedFilesKeyValid || !validLocalModelAction(action):
 		slog.Warn("local_models.command_rejected", "reason", "shape", "action", request.Action)
 		refusal = &wire.LocalModelActionRefusal{Code: "MODEL_UNKNOWN", Detail: "the command names no valid model action"}
 	case !d.acceptsLocalModels(stream):
@@ -832,6 +833,42 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 		TenantID: request.TenantID, OwnerActorID: request.OwnerActorID,
 		ConnectionEpoch: command.ConnectionEpoch, SentAt: time.Now().UTC(), Payload: payload,
 	})
+}
+
+func hasValidLocalModelsSelectedFilesField(payload []byte, actionName string) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(payload, &fields) != nil {
+		return false
+	}
+	rawSF, hasSF := fields["selected_files"]
+	if !hasSF {
+		return true
+	}
+	if actionName != localmodels.ActionDownload {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(rawSF))
+	if trimmed == "" || trimmed[0] != '[' {
+		return false
+	}
+	var rawItems []json.RawMessage
+	if json.Unmarshal([]byte(trimmed), &rawItems) != nil || len(rawItems) == 0 {
+		return false
+	}
+	items := make([]string, 0, len(rawItems))
+	for _, elem := range rawItems {
+		elemTrim := strings.TrimSpace(string(elem))
+		if len(elemTrim) < 2 || elemTrim[0] != '"' {
+			return false
+		}
+		var s string
+		if json.Unmarshal([]byte(elemTrim), &s) != nil {
+			return false
+		}
+		items = append(items, s)
+	}
+	_, err := localmodels.ValidateSelectedDownloadFiles(items)
+	return err == nil
 }
 
 // validLocalModelAction checks what the wire schema requires, so no value

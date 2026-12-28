@@ -320,13 +320,14 @@ type Library struct {
 	// restoreCancels tracks cancel functions for in-flight startup restores so
 	// StopAll or Close preempts every restore (whether async or direct) before
 	// cancelling pre-launch loads. Guarded by mu.
-	activeLoadedPresets map[string]*ModelPreset
-	activePresetGen     map[string]uint64
-	nextPresetGen       uint64
-	modelBackends       map[string]LocalModelBackend
-	ambiguousModelIDs   map[string]bool
-	restoreCancels      map[uint64]context.CancelFunc
-	nextRestoreID       uint64
+	activeLoadedPresets   map[string]*ModelPreset
+	activePresetGen       map[string]uint64
+	nextPresetGen         uint64
+	modelBackends         map[string]LocalModelBackend
+	ambiguousModelIDs     map[string]bool
+	selectiveCommitErrors map[string]*wire.LocalModelError
+	restoreCancels        map[uint64]context.CancelFunc
+	nextRestoreID         uint64
 	// stopGen, stoppingCount, launchCtx/launchCancel, and activePreLaunch/preLaunchZero
 	// (all guarded by mu) fence pre-launch startLoad / startJob goroutines
 	// against StopAll so a preempted load or download cannot spawn a detached
@@ -3031,6 +3032,20 @@ func (l *Library) restoreCauses(snapshot *wire.LocalModelsSnapshot) {
 			target.CanForce = &v
 		}
 	}
+	for id, commitErr := range l.selectiveCommitErrors {
+		index := slices.IndexFunc(snapshot.Models, func(model wire.LocalModel) bool { return model.ID == id })
+		if index < 0 {
+			delete(l.selectiveCommitErrors, id)
+			continue
+		}
+		if snapshot.Models[index].State == "downloading" || snapshot.Models[index].State == "loading" || snapshot.Models[index].State == "loaded" {
+			delete(l.selectiveCommitErrors, id)
+			continue
+		}
+		copied := *commitErr
+		snapshot.Models[index].State = "failed"
+		snapshot.Models[index].Error = &copied
+	}
 }
 
 // loadedKey names the loaded models and their effective context windows; a
@@ -3342,19 +3357,22 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		return nil, true
 	case ActionDownload:
 		action.StagingDir = ""
+		l.mu.Lock()
+		delete(l.selectiveCommitErrors, action.Model)
+		l.mu.Unlock()
 		if len(action.SelectedFiles) > 0 {
 			cleanedFiles, filesErr := NormalizeOMLXActionSelectedFiles(action.SelectedFiles)
 			if filesErr != nil {
 				return &wire.LocalModelActionRefusal{
 					Code:   "INVALID_SELECTED_FILES",
-					Detail: "selected_files contains an invalid or disallowed relative filename",
+					Detail: "selected_files contains an invalid, duplicate, or disallowed relative filename",
 				}, true
 			}
 			if modelsDir := l.ModelsDir(); modelsDir != "" {
-				if targetErr := ValidateSelectedDownloadTargetsInDir(modelsDir, cleanedFiles); targetErr != nil {
+				if _, targetErr := ValidateSelectedDownloadTargetsForModel(modelsDir, action.Model, l.catalogRowForModel(action.Model), cleanedFiles); targetErr != nil {
 					return &wire.LocalModelActionRefusal{
 						Code:   "INVALID_SELECTED_FILES",
-						Detail: "selected_files resolves outside the weights directory or through a symlink",
+						Detail: "selected_files resolves outside the owning model weights directory or through a symlink",
 					}, true
 				}
 			}
@@ -3408,6 +3426,33 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		return l.runAction(ctx, action, deadline, settleChans)
 	}
 	return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "unknown local model action"}, true
+}
+
+// catalogRowForModel returns a copy of the unique catalog snapshot row for
+// modelID, or nil when modelID is absent or ambiguous.
+func (l *Library) catalogRowForModel(modelID string) *wire.LocalModel {
+	if l == nil {
+		return nil
+	}
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return nil
+	}
+	snap := l.Snapshot()
+	if snap == nil {
+		return nil
+	}
+	var matched *wire.LocalModel
+	for i := range snap.Models {
+		if snap.Models[i].ID == id {
+			if matched != nil {
+				return nil
+			}
+			copied := snap.Models[i]
+			matched = &copied
+		}
+	}
+	return matched
 }
 
 // RemoveModelIfIdle deletes an installed local model only when it has no active
@@ -5045,16 +5090,21 @@ func (l *Library) startLibraryStreamWithFence(
 	}
 	var stageBaseDir string
 	stagedAction := action
-	if action.Name == ActionDownload && len(action.SelectedFiles) > 0 && strings.TrimSpace(tool.BaseDirectory) != "" {
+	if action.Name == ActionDownload && len(action.SelectedFiles) > 0 {
+		if strings.TrimSpace(tool.BaseDirectory) == "" {
+			return nil, &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "selective download requires a configured weights base directory"}
+		}
 		if err := os.MkdirAll(tool.BaseDirectory, 0o700); err != nil {
 			return nil, &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "could not prepare weights base directory"}
 		}
-		if modelsDir := l.ModelsDir(); modelsDir != "" {
-			if targetErr := ValidateSelectedDownloadTargetsInDir(modelsDir, action.SelectedFiles); targetErr != nil {
-				return nil, &wire.LocalModelActionRefusal{
-					Code:   "INVALID_SELECTED_FILES",
-					Detail: "selected_files resolves outside the weights directory or through a symlink",
-				}
+		modelsDir := l.ModelsDir()
+		if modelsDir == "" {
+			return nil, &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "selective download requires a configured weights directory"}
+		}
+		if _, targetErr := ValidateSelectedDownloadTargetsForModel(modelsDir, action.Model, l.catalogRowForModel(action.Model), action.SelectedFiles); targetErr != nil {
+			return nil, &wire.LocalModelActionRefusal{
+				Code:   "INVALID_SELECTED_FILES",
+				Detail: "selected_files resolves outside the owning model weights directory or through a symlink",
 			}
 		}
 		stageDir, mkErr := os.MkdirTemp(tool.BaseDirectory, ".omlx-selective-stage-*")
@@ -5504,29 +5554,41 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	}
 	if action.Name == ActionDownload && len(action.SelectedFiles) > 0 && final != nil && final.Event == "result" {
 		weightsDir := l.ModelsDir()
-		if weightsDir != "" {
-			var commitErr error
-			if tailRes.selectiveStageDir != "" {
-				var placed int
-				placed, commitErr = CommitStagedSelectedDownloadFiles(
-					filepath.Join(tailRes.selectiveStageDir, "models"),
-					weightsDir,
-					action.SelectedFiles,
-				)
-				if commitErr == nil && placed == 0 {
-					commitErr = VerifySelectedDownloadFilesInDir(weightsDir, action.SelectedFiles)
-				}
-			} else {
-				commitErr = VerifySelectedDownloadFilesInDir(weightsDir, action.SelectedFiles)
+		var commitErr error
+		switch {
+		case weightsDir == "":
+			commitErr = fmt.Errorf("%w: weights directory unavailable for selective download commit", ErrInvalidSelectedDownloadFiles)
+		case tailRes.selectiveStageDir == "":
+			commitErr = fmt.Errorf("%w: private staging directory missing for selective download commit", ErrInvalidSelectedDownloadFiles)
+		default:
+			_, _, commitErr = CommitStagedSelectedDownloadFilesForModel(
+				filepath.Join(tailRes.selectiveStageDir, "models"),
+				weightsDir,
+				action.Model,
+				l.catalogRowForModel(action.Model),
+				action.SelectedFiles,
+			)
+		}
+		if commitErr != nil {
+			slog.Warn("local_models.selective_download_commit_failed", "model", action.Model, "error", redact.Text(commitErr.Error()))
+			final = &libraryEvent{
+				Event:  "error",
+				Code:   "DOWNLOAD_FAILED",
+				Detail: "selective download placement failed manifest or safety verification",
 			}
-			if commitErr != nil {
-				slog.Warn("local_models.selective_download_commit_failed", "model", action.Model, "error", redact.Text(commitErr.Error()))
-				final = &libraryEvent{
-					Event:  "error",
-					Code:   "DOWNLOAD_FAILED",
-					Detail: "selective download placement failed safety verification",
-				}
+			l.mu.Lock()
+			if l.selectiveCommitErrors == nil {
+				l.selectiveCommitErrors = make(map[string]*wire.LocalModelError)
 			}
+			l.selectiveCommitErrors[action.Model] = &wire.LocalModelError{
+				Code:   "DOWNLOAD_FAILED",
+				Detail: "selective download placement failed manifest or safety verification",
+			}
+			l.mu.Unlock()
+		} else {
+			l.mu.Lock()
+			delete(l.selectiveCommitErrors, action.Model)
+			l.mu.Unlock()
 		}
 	}
 	if !answered {

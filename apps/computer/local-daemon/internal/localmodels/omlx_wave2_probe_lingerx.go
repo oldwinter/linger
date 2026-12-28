@@ -472,6 +472,15 @@ func DetectOMLXSettingsLiveConflicts(settings map[string]any) OMLXLiveConflictSn
 	if len(settings) == 0 {
 		return snap
 	}
+	if rawLoRAEnabled, ok := settings["lora_enabled"]; ok {
+		enabled, isBool := rawLoRAEnabled.(bool)
+		if !isBool {
+			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:lora_enabled")
+		}
+		if enabled {
+			snap.ActiveLoRA = OMLXConflictStatusTrue
+		}
+	}
 	for _, key := range []string{"lora_adapter", "lora_path", "adapter_path", "active_lora", "lora"} {
 		raw, ok := settings[key]
 		if !ok || raw == nil {
@@ -500,11 +509,18 @@ func DetectOMLXSettingsLiveConflicts(settings map[string]any) OMLXLiveConflictSn
 			switch item := elem.(type) {
 			case string:
 				trimmed := strings.TrimSpace(item)
-				if trimmed != "" && !strings.EqualFold(trimmed, "none") && !strings.EqualFold(trimmed, "off") {
+				if trimmed == "" {
+					return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_value:lora_adapters")
+				}
+				if !strings.EqualFold(trimmed, "none") && !strings.EqualFold(trimmed, "off") {
 					snap.ActiveLoRA = OMLXConflictStatusTrue
 				}
 			case map[string]any:
-				if len(item) > 0 {
+				active, valid := parseOMLXLoRAAdapterObject(item)
+				if !valid {
+					return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_value:lora_adapters")
+				}
+				if active {
 					snap.ActiveLoRA = OMLXConflictStatusTrue
 				}
 			default:
@@ -514,7 +530,7 @@ func DetectOMLXSettingsLiveConflicts(settings map[string]any) OMLXLiveConflictSn
 	}
 	for _, key := range []string{"moe_offload_enabled", "ssd_offload_enabled"} {
 		raw, ok := settings[key]
-		if !ok || raw == nil {
+		if !ok {
 			continue
 		}
 		v, isBool := raw.(bool)
@@ -548,7 +564,7 @@ func DetectOMLXSettingsLiveConflicts(settings map[string]any) OMLXLiveConflictSn
 		}
 	}
 	specDisabledExplicit := false
-	if rawEnabled, ok := settings["speculative_enabled"]; ok && rawEnabled != nil {
+	if rawEnabled, ok := settings["speculative_enabled"]; ok {
 		enabled, isBool := rawEnabled.(bool)
 		if !isBool {
 			return unknownOMLXLiveConflictSnapshot("live_settings_invalid_field_type:speculative_enabled")
@@ -588,6 +604,48 @@ func DetectOMLXSettingsLiveConflicts(settings map[string]any) OMLXLiveConflictSn
 		}
 	}
 	return snap
+}
+
+func parseOMLXLoRAAdapterObject(item map[string]any) (active bool, valid bool) {
+	if len(item) == 0 {
+		return false, false
+	}
+	hasRecognizedName := false
+	adapterActiveByName := false
+	for _, key := range []string{"id", "name", "path", "adapter", "lora_adapter", "lora_path", "adapter_path"} {
+		raw, ok := item[key]
+		if !ok {
+			continue
+		}
+		s, isStr := raw.(string)
+		if !isStr {
+			return false, false
+		}
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return false, false
+		}
+		hasRecognizedName = true
+		if !strings.EqualFold(trimmed, "none") && !strings.EqualFold(trimmed, "off") {
+			adapterActiveByName = true
+		}
+	}
+	if !hasRecognizedName {
+		return false, false
+	}
+	explicitEnabled := true
+	for _, flagKey := range []string{"enabled", "active"} {
+		if rawFlag, ok := item[flagKey]; ok {
+			b, isBool := rawFlag.(bool)
+			if !isBool {
+				return false, false
+			}
+			if !b {
+				explicitEnabled = false
+			}
+		}
+	}
+	return adapterActiveByName && explicitEnabled, true
 }
 
 // DetectOMLXSettingsSpeculativeConflicts inspects an upstream oMLX model

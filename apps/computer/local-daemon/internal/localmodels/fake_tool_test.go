@@ -219,8 +219,12 @@ type fakeScript struct {
 	IgnoreFileFilter bool `json:"ignore_file_filter,omitempty"`
 	// StageSymlinkTarget, when non-empty, places a symlink at AvailableFiles[0]
 	// inside the staged models dir pointing to StageSymlinkTarget to verify
-	// production CommitStagedSelectedDownloadFiles rejects symlink escapes.
+	// production CommitStagedSelectedDownloadFilesForModel rejects symlink escapes.
 	StageSymlinkTarget string `json:"stage_symlink_target,omitempty"`
+	// StageSubdir optionally writes staged files under <base-dir>/models/<StageSubdir>/.
+	StageSubdir string `json:"stage_subdir,omitempty"`
+	// FileContentPrefix overrides the "shard:" content prefix for distinguishing per-model downloads.
+	FileContentPrefix string `json:"file_content_prefix,omitempty"`
 }
 
 type fakeLine struct {
@@ -371,6 +375,13 @@ func runFakeToolCore(ioCtx fakeToolIO, args []string) int {
 		}
 		if baseDir != "" {
 			weightsDir := filepath.Join(baseDir, "models")
+			if script.StageSubdir != "" {
+				weightsDir = filepath.Join(weightsDir, filepath.FromSlash(script.StageSubdir))
+			}
+			contentPrefix := script.FileContentPrefix
+			if contentPrefix == "" {
+				contentPrefix = "shard:"
+			}
 			filesToWrite := script.AvailableFiles
 			if len(selected) > 0 && !script.IgnoreFileFilter {
 				selectedSet := make(map[string]struct{}, len(selected))
@@ -398,7 +409,7 @@ func runFakeToolCore(ioCtx fakeToolIO, args []string) int {
 					}
 					continue
 				}
-				if err := os.WriteFile(dst, []byte("shard:"+rel), 0o600); err != nil {
+				if err := os.WriteFile(dst, []byte(contentPrefix+rel), 0o600); err != nil {
 					_, _ = fmt.Fprintln(ioCtx.stderr, err.Error())
 					return 2
 				}

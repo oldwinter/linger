@@ -610,8 +610,14 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 					}
 				}
 			} else {
-				if diagErr.StatusCode == nil && errorDiagnostics.StatusCode != nil {
-					diagErr.StatusCode = intPointer(*errorDiagnostics.StatusCode)
+				if errorDiagnostics.StatusCode != nil {
+					if diagErr.StatusCode == nil {
+						diagErr.StatusCode = intPointer(*errorDiagnostics.StatusCode)
+					} else if *errorDiagnostics.StatusCode != 503 && *diagErr.StatusCode == 503 && allowlistedOMLXMetalOOMCode(diagErr.Code, diagErr.Type) != "" {
+						// Outer transport HTTP status (e.g. 500) must not be
+						// overridden by a conflicting nested 503 diagnostic.
+						diagErr.StatusCode = intPointer(*errorDiagnostics.StatusCode)
+					}
 				}
 				errorFailureCode, errorDiagnostics = ClassifyStructuredAPIError(diagErr)
 			}

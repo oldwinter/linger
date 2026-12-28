@@ -538,17 +538,21 @@ func TestOMLXWave2CacheProbePrivacyOversizeAndThreeStateSummary(t *testing.T) {
 func TestOMLXWave2SelectiveFileListDownloadCompatibility(t *testing.T) {
 	weightsDir := filepath.Join(t.TempDir(), "models")
 
-	// Valid selective files reuse exact weights directory.
+	// Valid unique selective files reuse exact weights directory.
 	filtered, err := FilterSelectedDownloadFiles(
 		weightsDir,
 		[]string{"config.json", "tokenizer.json", "model-00001-of-00002.safetensors", "subdir/weights.safetensors"},
-		[]string{"config.json", "subdir/weights.safetensors", "config.json"},
+		[]string{"config.json", "subdir/weights.safetensors"},
 	)
 	if err != nil {
 		t.Fatalf("FilterSelectedDownloadFiles valid: %v", err)
 	}
 	if !slices.Equal(filtered, []string{"config.json", "subdir/weights.safetensors"}) {
 		t.Fatalf("filtered=%v", filtered)
+	}
+	// Duplicate entries must be rejected strictly (uniqueItems: true).
+	if _, dupErr := ValidateSelectedDownloadFiles([]string{"config.json", "config.json"}); !errors.Is(dupErr, ErrInvalidSelectedDownloadFiles) {
+		t.Fatalf("duplicate selected_files err=%v, want ErrInvalidSelectedDownloadFiles", dupErr)
 	}
 
 	// Empty selected list preserves full available list.

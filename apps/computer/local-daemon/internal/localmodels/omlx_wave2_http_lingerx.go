@@ -2,6 +2,7 @@ package localmodels
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -573,11 +574,23 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 		writeLocalModelsControlError(w, http.StatusServiceUnavailable, "library_unavailable", "Local model library is unavailable on this computer.")
 		return
 	}
+	catalogRow, errCode, errMsg := resolveOMLXDownloadCatalogRow(r.Context(), opts.Library, modelID)
+	if errCode != "" {
+		writeLocalModelsControlError(w, http.StatusBadRequest, errCode, errMsg)
+		return
+	}
 	modelsDir := opts.Library.ModelsDir()
+	destDir := modelsDir
 	if modelsDir != "" && len(validFiles) > 0 {
-		if targetErr := ValidateSelectedDownloadTargetsInDir(modelsDir, validFiles); targetErr != nil {
-			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_selected_files", "selected_files resolves outside the weights directory or through a symlink.")
+		resolvedDir, targetErr := ValidateSelectedDownloadTargetsForModel(modelsDir, modelID, catalogRow, validFiles)
+		if targetErr != nil {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_selected_files", "selected_files resolves outside the owning model weights directory or through a symlink.")
 			return
+		}
+		destDir = resolvedDir
+	} else if modelsDir != "" {
+		if resolvedDir, _, resolveErr := ResolveSelectiveDownloadModelDir(modelsDir, modelID, catalogRow); resolveErr == nil {
+			destDir = resolvedDir
 		}
 	}
 	deadline := time.Now().Add(45 * time.Second)
@@ -621,6 +634,54 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 		ModelID:       modelID,
 		Accepted:      true,
 		SelectedFiles: validFiles,
-		WeightsDir:    modelsDir,
+		WeightsDir:    destDir,
 	})
+}
+
+// resolveOMLXDownloadCatalogRow verifies pre-dispatch that modelID uniquely
+// matches an oMLX-eligible entry in the live local model catalog before Act.
+func resolveOMLXDownloadCatalogRow(ctx context.Context, lib *Library, modelID string) (*wire.LocalModel, string, string) {
+	if lib == nil {
+		return nil, "invalid_model_id", "Local model catalog is unavailable."
+	}
+	if lib.IsAmbiguousModelID(modelID) {
+		return nil, "ambiguous_model_id", "Model identifier is served by multiple local model entries."
+	}
+	snap := lib.Snapshot()
+	if snap == nil {
+		lib.Refresh(ctx)
+		snap = lib.Snapshot()
+	}
+	if snap == nil {
+		return nil, "invalid_model_id", "Model identifier is not present in the local model catalog."
+	}
+	var (
+		matched *wire.LocalModel
+		count   int
+	)
+	for i := range snap.Models {
+		if snap.Models[i].ID == modelID {
+			count++
+			if matched == nil {
+				copied := snap.Models[i]
+				matched = &copied
+			}
+		}
+	}
+	if count > 1 {
+		return nil, "ambiguous_model_id", "Model identifier is ambiguous across multiple local catalog entries."
+	}
+	if count == 0 || matched == nil {
+		return nil, "invalid_model_id", "Model identifier is not present in the local model catalog."
+	}
+	if producer := lib.backendProducerForModel(modelID); producer != nil {
+		if _, isOMLX := producer.(*OMLXBackend); !isOMLX {
+			return nil, "model_not_omlx", "Model identifier is owned by a non-oMLX engine."
+		}
+		return matched, "", ""
+	}
+	if !isStrictOMLXEngine(matched.Engine) {
+		return nil, "model_not_omlx", "Model identifier is not an oMLX-owned catalog entry."
+	}
+	return matched, "", ""
 }

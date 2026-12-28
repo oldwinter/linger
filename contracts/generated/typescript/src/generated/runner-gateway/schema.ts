@@ -6941,6 +6941,7 @@ export const runnerGatewayEnvelopeSchema = {
               description:
                 "Only for download. Optional allowlist of clean POSIX relative filenames to fetch into the existing weights directory.",
               type: "array",
+              minItems: 1,
               maxItems: 64,
               uniqueItems: true,
               items: {

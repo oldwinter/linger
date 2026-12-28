@@ -266,6 +266,11 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		return protocol.Command{}, fmt.Errorf("decode Runner Gateway command: %w", err)
 	}
 	command.Type = protocol.Route(message)
+	if command.Type == protocol.CommandCapabilityLocalModels {
+		if err := validateGatewayLocalModelsSelectedFiles(encoded); err != nil {
+			return protocol.Command{}, err
+		}
+	}
 	if command.Type == protocol.CommandDebugInspect {
 		var inspection struct {
 			DetachedHistory *bool `json:"detached_history"`

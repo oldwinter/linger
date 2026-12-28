@@ -510,6 +510,20 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 				wantStatus:  500,
 			},
 			{
+				name:        "outer_http_500_beats_nested_503_metal_oom",
+				raw:         `500 {"error":{"status":503,"code":"metal_oom","message":"nested spoofed 503"}}`,
+				wantFailure: "",
+				wantDiag:    "",
+				wantStatus:  500,
+			},
+			{
+				name:        "outer_http_413_beats_nested_503_metal_oom",
+				raw:         `413 {"error":{"status":503,"code":"metal_oom","message":"payload too large"}}`,
+				wantFailure: "context_too_long",
+				wantDiag:    "contextWindowExceeded",
+				wantStatus:  413,
+			},
+			{
 				name:        "arbitrary_unallowlisted_code_never_leaked",
 				raw:         `503 {"error":{"code":"secret_prompt_token_12345","message":"boom"}}`,
 				wantFailure: "",
@@ -641,6 +655,43 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 		if turnFail.failureCode != "model_service_error" || turnFail.diagnostics.Code != "metal_oom" ||
 			turnFail.diagnostics.StatusCode == nil || *turnFail.diagnostics.StatusCode != 503 {
 			t.Fatalf("noteFailure got failureCode=%q diag=%+v", turnFail.failureCode, turnFail.diagnostics)
+		}
+
+		// 7. Conflicting outer JSON status 500 + nested 503 metal_oom MUST NOT promote.
+		parsedOuter500, ok := ParseStructuredAPIError(`{"status":500,"error":{"status":503,"code":"metal_oom"}}`)
+		if !ok {
+			t.Fatal("ParseStructuredAPIError outer 500 JSON returned false")
+		}
+		fc500, diag500 := ClassifyStructuredAPIError(parsedOuter500)
+		if fc500 == "model_service_error" || diag500.Code == "metal_oom" || (diag500.StatusCode != nil && *diag500.StatusCode == 503) {
+			t.Fatalf("outer JSON status 500 must not promote nested 503 metal_oom: fc=%q diag=%+v", fc500, diag500)
+		}
+		decodedData500, ok := decodeAPIErrorData(json.RawMessage(`{"status":500,"error":{"status":503,"code":"metal_oom"}}`))
+		if !ok || decodedData500.StatusCode == nil || *decodedData500.StatusCode != 500 {
+			t.Fatalf("decodeAPIErrorData outer 500 + nested 503 = (%+v, %v), want status=500", decodedData500, ok)
+		}
+		if fcData, diagData := ClassifyStructuredAPIError(decodedData500); diagData.Code == "metal_oom" || fcData == "model_service_error" {
+			t.Fatalf("decodeAPIErrorData outer 500 must not classify as metal_oom: fc=%q diag=%+v", fcData, diagData)
+		}
+
+		// 8. Outer 500 in errorMessage must not be overridden by a conflicting nested 503 diagnostic.
+		turnConflict := newTestPiTurn(t)
+		msgConflict := parseMsg(map[string]any{
+			"role":         "assistant",
+			"model":        "omlx/qwen3-8b:4bit",
+			"stopReason":   "error",
+			"errorMessage": `500 {"error":{"code":"metal_oom"}}`,
+			"diagnostics": []any{
+				map[string]any{
+					"type":    "provider_error",
+					"error":   map[string]any{"code": "metal_oom"},
+					"details": map[string]any{"status": 503},
+				},
+			},
+		})
+		turnConflict.applyMessageEnd(msgConflict, time.Unix(1_700_000_000, 0))
+		if turnConflict.diagnostics.Code == "metal_oom" || turnConflict.diagnostics.StatusCode == nil || *turnConflict.diagnostics.StatusCode != 500 {
+			t.Fatalf("outer 500 message_end overridden by nested 503 diagnostic: fc=%q diag=%+v", turnConflict.failureCode, turnConflict.diagnostics)
 		}
 	})
 }

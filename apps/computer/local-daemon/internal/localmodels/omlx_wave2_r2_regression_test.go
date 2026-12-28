@@ -31,11 +31,14 @@ import (
 func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
 	t.Run("cli_single_shard_download_and_symlink_safety", func(t *testing.T) {
 		fake := newFakeTool(t)
-		fake.write("status.json", status(model("qwen3-8b:4bit", "absent")))
+		omlxRow := model("qwen3-8b:4bit", "absent")
+		omlxRow["engine"] = EngineOMLX
+		fake.write("status.json", status(omlxRow))
 		// IgnoreFileFilter=true makes the fake CLI write ALL 3 shards into its
 		// staged --base-dir so this test proves production Library selective
-		// staging/commit (CommitStagedSelectedDownloadFiles -> PlaceSelectedDownloadFileAtomic)
-		// filters and places ONLY the selected shard while keeping pre-existing weights intact!
+		// staging/commit (CommitStagedSelectedDownloadFilesForModel -> PlaceSelectedDownloadFileAtomic)
+		// filters and places ONLY the selected shard into the model-owned directory
+		// while keeping pre-existing weights intact!
 		fake.script("download", fakeScript{
 			AvailableFiles: []string{
 				"config.json",
@@ -62,6 +65,10 @@ func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
 		if err := os.MkdirAll(modelsDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		modelDestDir, _, err := ResolveSelectiveDownloadModelDir(modelsDir, "qwen3-8b:4bit", nil)
+		if err != nil {
+			t.Fatalf("ResolveSelectiveDownloadModelDir: %v", err)
+		}
 		preexistingPath := filepath.Join(modelsDir, "preexisting.safetensors")
 		if err := os.WriteFile(preexistingPath, []byte("keep-me-intact"), 0o600); err != nil {
 			t.Fatal(err)
@@ -78,11 +85,14 @@ func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
 			t.Fatalf("traversal download status=%d body=%s", recBad.Code, recBad.Body.String())
 		}
 
-		// 2. Symlink inside weights directory fails closed before invoking tool.
+		// 2. Symlink inside owning model weights directory fails closed before invoking tool.
 		if runtime.GOOS != "windows" {
 			outside := filepath.Join(t.TempDir(), "outside.bin")
 			_ = os.WriteFile(outside, []byte("secret"), 0o600)
-			if err := os.Symlink(outside, filepath.Join(modelsDir, "link.safetensors")); err != nil {
+			if err := os.MkdirAll(modelDestDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outside, filepath.Join(modelDestDir, "link.safetensors")); err != nil {
 				t.Fatalf("symlink: %v", err)
 			}
 			recSym := httptest.NewRecorder()
@@ -96,7 +106,7 @@ func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
 			}
 		}
 
-		// 3. Selecting 1 shard downloads ONLY that shard via production staging commit into exact weightsDir.
+		// 3. Selecting 1 shard downloads ONLY that shard via production staging commit into modelDestDir.
 		recOK := httptest.NewRecorder()
 		mux.ServeHTTP(recOK, httptest.NewRequest(
 			http.MethodPost,
@@ -113,29 +123,30 @@ func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
 		if err := json.Unmarshal(recOK.Body.Bytes(), &env); err != nil {
 			t.Fatalf("decode download response: %v", err)
 		}
-		if !env.OK || !env.Data.Supported || !env.Data.Accepted || !slices.Equal(env.Data.SelectedFiles, []string{"model-00001-of-00002.safetensors"}) {
-			t.Fatalf("unexpected download envelope: %+v", env)
+		if !env.OK || !env.Data.Supported || !env.Data.Accepted || env.Data.WeightsDir != modelDestDir ||
+			!slices.Equal(env.Data.SelectedFiles, []string{"model-00001-of-00002.safetensors"}) {
+			t.Fatalf("unexpected download envelope: %+v (want weightsDir=%s)", env, modelDestDir)
 		}
 		waitFor(t, "selected shard placed on disk by production Library commit", func() bool {
-			_, err := os.Stat(filepath.Join(modelsDir, "model-00001-of-00002.safetensors"))
+			_, err := os.Stat(filepath.Join(modelDestDir, "model-00001-of-00002.safetensors"))
 			return err == nil
 		})
-		if got, err := os.ReadFile(filepath.Join(modelsDir, "model-00001-of-00002.safetensors")); err != nil || string(got) != "shard:model-00001-of-00002.safetensors" {
+		if got, err := os.ReadFile(filepath.Join(modelDestDir, "model-00001-of-00002.safetensors")); err != nil || string(got) != "shard:model-00001-of-00002.safetensors" {
 			t.Fatalf("selected shard content=%q err=%v", string(got), err)
 		}
 		if got, err := os.ReadFile(preexistingPath); err != nil || string(got) != "keep-me-intact" {
 			t.Fatalf("preexisting weight corrupted or deleted: content=%q err=%v", string(got), err)
 		}
-		if _, err := os.Stat(filepath.Join(modelsDir, "model-00002-of-00002.safetensors")); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(modelDestDir, "model-00002-of-00002.safetensors")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unselected shard 2 must not be committed, stat err=%v", err)
 		}
-		if _, err := os.Stat(filepath.Join(modelsDir, "config.json")); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(modelDestDir, "config.json")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unselected config.json must not be committed, stat err=%v", err)
 		}
 		// Wait for job cleanup to remove the private staging directory.
 		waitFor(t, "staging directory cleaned up", func() bool {
 			matches, _ := filepath.Glob(filepath.Join(fake.tool.BaseDirectory, ".omlx-selective-stage-*"))
-			return len(matches) == 0
+			return len(matches) == 0 && lib.ActiveJobCount() == 0
 		})
 
 		// 4. Symlink placed inside staged download output is rejected fail-closed by production commit.
@@ -163,13 +174,13 @@ func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
 				matches, _ := filepath.Glob(filepath.Join(fake.tool.BaseDirectory, ".omlx-selective-stage-*"))
 				return len(matches) == 0 && lib.ActiveJobCount() == 0
 			})
-			if _, err := os.Stat(filepath.Join(modelsDir, "staged-escape.safetensors")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("symlink escape must never be placed in modelsDir, stat err=%v", err)
+			if _, err := os.Stat(filepath.Join(modelDestDir, "staged-escape.safetensors")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("symlink escape must never be placed in modelDestDir, stat err=%v", err)
 			}
 		}
 
 		// 5. Atomic file placement enforces permissions, size cap, and leaves no stray temp files.
-		placed, err := PlaceSelectedDownloadFileAtomic(modelsDir, "sub/piece.bin", strings.NewReader("payload-123"), 64)
+		placed, err := PlaceSelectedDownloadFileAtomic(modelDestDir, "sub/piece.bin", strings.NewReader("payload-123"), 64)
 		if err != nil {
 			t.Fatalf("PlaceSelectedDownloadFileAtomic: %v", err)
 		}
@@ -177,14 +188,16 @@ func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
 		if err != nil || string(raw) != "payload-123" {
 			t.Fatalf("placed content=%q err=%v", string(raw), err)
 		}
-		if _, err := PlaceSelectedDownloadFileAtomic(modelsDir, "sub/too-big.bin", strings.NewReader(strings.Repeat("z", 128)), 64); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+		if _, err := PlaceSelectedDownloadFileAtomic(modelDestDir, "sub/too-big.bin", strings.NewReader(strings.Repeat("z", 128)), 64); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
 			t.Fatalf("oversize atomic write err=%v, want ErrInvalidSelectedDownloadFiles", err)
 		}
 	})
 
 	t.Run("kit_http_single_shard_download", func(t *testing.T) {
 		fake := newFakeTool(t)
-		fake.write("status.json", status(model("qwen3-8b:4bit", "absent")))
+		omlxRow := model("qwen3-8b:4bit", "absent")
+		omlxRow["engine"] = EngineOMLX
+		fake.write("status.json", status(omlxRow))
 		// Enable Kit HTTP management path by creating model_server.py and model_management.py markers.
 		pkgDir := filepath.Join(fake.tool.ModuleDirectory, "localmodels")
 		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
@@ -300,25 +313,29 @@ func TestOMLXWave2SelectiveDownloadEndToEndCLIAndKit(t *testing.T) {
 			!slices.Equal(actionsCopy[0].SelectedFiles, []string{"shard-01.safetensors"}) {
 			t.Fatalf("unexpected Kit actions payload: %+v", actionsCopy)
 		}
+		kitModelDestDir, _, err := ResolveSelectiveDownloadModelDir(modelsDir, "qwen3-8b:4bit", nil)
+		if err != nil {
+			t.Fatalf("ResolveSelectiveDownloadModelDir: %v", err)
+		}
 		waitFor(t, "Kit selected shard placed by production Library commit", func() bool {
-			_, err := os.Stat(filepath.Join(modelsDir, "shard-01.safetensors"))
+			_, err := os.Stat(filepath.Join(kitModelDestDir, "shard-01.safetensors"))
 			return err == nil
 		})
-		if got, err := os.ReadFile(filepath.Join(modelsDir, "shard-01.safetensors")); err != nil || string(got) != "kit:shard-01.safetensors" {
+		if got, err := os.ReadFile(filepath.Join(kitModelDestDir, "shard-01.safetensors")); err != nil || string(got) != "kit:shard-01.safetensors" {
 			t.Fatalf("selected Kit shard content=%q err=%v", string(got), err)
 		}
 		if got, err := os.ReadFile(preexistingPath); err != nil || string(got) != "kit-keep" {
 			t.Fatalf("preexisting Kit weight modified: %q err=%v", string(got), err)
 		}
-		if _, err := os.Stat(filepath.Join(modelsDir, "shard-02.safetensors")); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(kitModelDestDir, "shard-02.safetensors")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unselected Kit shard-02 must not be committed, stat err=%v", err)
 		}
-		if _, err := os.Stat(filepath.Join(modelsDir, "config.json")); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(kitModelDestDir, "config.json")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unselected Kit config.json must not be committed, stat err=%v", err)
 		}
 		waitFor(t, "Kit staging dir cleaned up", func() bool {
 			matches, _ := filepath.Glob(filepath.Join(fake.tool.BaseDirectory, ".omlx-selective-stage-*"))
-			return len(matches) == 0
+			return len(matches) == 0 && lib.ActiveJobCount() == 0
 		})
 	})
 }
@@ -1579,12 +1596,21 @@ func TestOMLXWave2ConflictProbeStrictJSONTypeValidation(t *testing.T) {
 	}{
 		{"numeric_moe_offload_enabled", `{"moe_offload_enabled":1}`},
 		{"string_moe_offload_enabled", `{"moe_offload_enabled":"true"}`},
+		{"null_moe_offload_enabled", `{"moe_offload_enabled":null}`},
+		{"null_ssd_offload_enabled", `{"ssd_offload_enabled":null}`},
 		{"string_speculative_enabled", `{"speculative_enabled":"true"}`},
 		{"numeric_speculative_enabled", `{"speculative_enabled":1}`},
 		{"object_speculative_enabled", `{"speculative_enabled":{}}`},
+		{"null_speculative_enabled", `{"speculative_enabled":null}`},
+		{"null_lora_enabled", `{"lora_enabled":null}`},
+		{"numeric_lora_enabled", `{"lora_enabled":1}`},
 		{"numeric_lora_adapter", `{"lora_adapter":123}`},
 		{"string_lora_adapters", `{"lora_adapters":"adapter-1"}`},
 		{"non_string_element_in_lora_adapters", `{"lora_adapters":[123]}`},
+		{"empty_object_in_lora_adapters", `{"lora_adapters":[{}]}`},
+		{"unrecognized_object_in_lora_adapters", `{"lora_adapters":[{"foo":"bar"}]}`},
+		{"empty_string_in_lora_adapters", `{"lora_adapters":[""]}`},
+		{"non_bool_enabled_in_lora_adapters", `{"lora_adapters":[{"name":"a","enabled":null}]}`},
 		{"numeric_speculative_decoding", `{"speculative_decoding":2}`},
 		{"unrecognized_speculative_decoding_string", `{"speculative_decoding":"unknown_mode"}`},
 		{"numeric_speculative_drafter", `{"speculative_drafter":42}`},
@@ -1658,6 +1684,30 @@ func TestOMLXWave2ConflictProbeStrictJSONTypeValidation(t *testing.T) {
 			}
 		})
 	}
+
+	// Documented nullable clear fields (active_lora: null, speculative_drafter: null, etc.)
+	// and recognized valid lora_adapters objects remain readable.
+	t.Run("documented_nullable_clears_and_valid_adapter_objects", func(t *testing.T) {
+		var clearDoc map[string]any
+		_ = json.Unmarshal([]byte(`{"active_lora":null,"lora_adapter":null,"speculative_drafter":null,"speculative_decoding":null,"moe_offload_enabled":false,"speculative_enabled":false}`), &clearDoc)
+		snapClear := DetectOMLXSettingsLiveConflicts(clearDoc)
+		if !snapClear.Readable || snapClear.ActiveLoRA != OMLXConflictStatusFalse ||
+			snapClear.MoEOffload != OMLXConflictStatusFalse || snapClear.ActiveSpeculative != OMLXConflictStatusFalse {
+			t.Fatalf("documented nullable clears failed: %+v", snapClear)
+		}
+
+		var activeObj map[string]any
+		_ = json.Unmarshal([]byte(`{"lora_adapters":[{"name":"adapter-v1","enabled":true}]}`), &activeObj)
+		if snap := DetectOMLXSettingsLiveConflicts(activeObj); !snap.Readable || snap.ActiveLoRA != OMLXConflictStatusTrue {
+			t.Fatalf("active lora_adapters object failed: %+v", snap)
+		}
+
+		var disabledObj map[string]any
+		_ = json.Unmarshal([]byte(`{"lora_adapters":[{"name":"adapter-v1","enabled":false}]}`), &disabledObj)
+		if snap := DetectOMLXSettingsLiveConflicts(disabledObj); !snap.Readable || snap.ActiveLoRA != OMLXConflictStatusFalse {
+			t.Fatalf("disabled lora_adapters object failed: %+v", snap)
+		}
+	})
 }
 
 // TestOMLXWave2RecommendationToDownloadCatalogResolutionRoundTrip verifies
@@ -1783,9 +1833,13 @@ func TestOMLXWave2RecommendationToDownloadCatalogResolutionRoundTrip(t *testing.
 	if !dlEnv.OK || !dlEnv.Data.Supported || !dlEnv.Data.Accepted || dlEnv.Data.ModelID != "qwen3-14b:oQe" {
 		t.Fatalf("unexpected download result: %+v", dlEnv)
 	}
-	waitFor(t, "recommended selected files placed", func() bool {
-		_, err1 := os.Stat(filepath.Join(lib.ModelsDir(), "config.json"))
-		_, err2 := os.Stat(filepath.Join(lib.ModelsDir(), "model-00001-of-00002.safetensors"))
+	expectedModelDest, _, err := ResolveSelectiveDownloadModelDir(lib.ModelsDir(), "qwen3-14b:oQe", lib.catalogRowForModel("qwen3-14b:oQe"))
+	if err != nil {
+		t.Fatalf("ResolveSelectiveDownloadModelDir: %v", err)
+	}
+	waitFor(t, "recommended selected files placed in model-owned dir", func() bool {
+		_, err1 := os.Stat(filepath.Join(expectedModelDest, "config.json"))
+		_, err2 := os.Stat(filepath.Join(expectedModelDest, "model-00001-of-00002.safetensors"))
 		return err1 == nil && err2 == nil
 	})
 
@@ -1902,5 +1956,421 @@ func TestOMLXWave2CacheProbeTrailingWhitespacePastEnvelopeCap(t *testing.T) {
 	))
 	if recHugeWS.Code != http.StatusRequestEntityTooLarge || !strings.Contains(recHugeWS.Body.String(), "prompt_too_large") {
 		t.Fatalf("huge trailing whitespace must return 413 prompt_too_large, got %d %s", recHugeWS.Code, recHugeWS.Body.String())
+	}
+}
+
+// TestOMLXWave2SelectiveDownloadModelIsolationAndForeignRootRejection verifies
+// R4 P1-1: two distinct models selecting identically named files (config.json,
+// shard-01.safetensors) place into isolated model-owned directories with zero
+// cross-model overwrite, while foreign or ambiguous staged roots are strictly
+// rejected without touching existing weights.
+func TestOMLXWave2SelectiveDownloadModelIsolationAndForeignRootRejection(t *testing.T) {
+	fake := newFakeTool(t)
+	modelA := model("qwen3-8b:4bit", "absent")
+	modelA["engine"] = EngineOMLX
+	modelB := model("qwen3-14b:oQe", "absent")
+	modelB["engine"] = EngineOMLX
+	fake.write("status.json", status(modelA, modelB))
+
+	lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+	modelsDir := lib.ModelsDir()
+
+	// 1. Download Model A config.json + shard-01.safetensors.
+	fake.script("download", fakeScript{
+		AvailableFiles:    []string{"config.json", "shard-01.safetensors"},
+		FileContentPrefix: "modelA:",
+		Lines: []fakeLine{
+			{Line: progressLine("qwen3-8b:4bit", "download", 1, 2)},
+			{Line: resultLine("qwen3-8b:4bit")},
+		},
+	})
+	recA := httptest.NewRecorder()
+	handler.ServeHTTP(recA, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"qwen3-8b:4bit","selected_files":["config.json","shard-01.safetensors"]}`)))
+	if recA.Code != http.StatusOK {
+		t.Fatalf("Model A download status=%d body=%s", recA.Code, recA.Body.String())
+	}
+	destA, _, err := ResolveSelectiveDownloadModelDir(modelsDir, "qwen3-8b:4bit", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "Model A files committed", func() bool {
+		_, e := os.Stat(filepath.Join(destA, "shard-01.safetensors"))
+		return e == nil && lib.ActiveJobCount() == 0
+	})
+
+	// 2. Download Model B config.json + shard-01.safetensors (identical filenames!).
+	fake.script("download", fakeScript{
+		AvailableFiles:    []string{"config.json", "shard-01.safetensors"},
+		FileContentPrefix: "modelB:",
+		Lines: []fakeLine{
+			{Line: progressLine("qwen3-14b:oQe", "download", 1, 2)},
+			{Line: resultLine("qwen3-14b:oQe")},
+		},
+	})
+	recB := httptest.NewRecorder()
+	handler.ServeHTTP(recB, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"qwen3-14b:oQe","selected_files":["config.json","shard-01.safetensors"]}`)))
+	if recB.Code != http.StatusOK {
+		t.Fatalf("Model B download status=%d body=%s", recB.Code, recB.Body.String())
+	}
+	destB, _, err := ResolveSelectiveDownloadModelDir(modelsDir, "qwen3-14b:oQe", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if destA == destB {
+		t.Fatalf("distinct models must never share destination directory: %s", destA)
+	}
+	waitFor(t, "Model B files committed", func() bool {
+		_, e := os.Stat(filepath.Join(destB, "shard-01.safetensors"))
+		return e == nil && lib.ActiveJobCount() == 0
+	})
+
+	// Both models MUST retain their own distinct config.json and shard-01.safetensors!
+	if rawA, err := os.ReadFile(filepath.Join(destA, "config.json")); err != nil || string(rawA) != "modelA:config.json" {
+		t.Fatalf("Model A config.json overwritten or missing: %q err=%v", string(rawA), err)
+	}
+	if rawB, err := os.ReadFile(filepath.Join(destB, "config.json")); err != nil || string(rawB) != "modelB:config.json" {
+		t.Fatalf("Model B config.json wrong: %q err=%v", string(rawB), err)
+	}
+
+	// 3. Foreign staged subdirectory MUST be rejected without modifying Model A's existing files!
+	stageForeign := t.TempDir()
+	foreignDir := filepath.Join(stageForeign, "unrelated-other-model")
+	if err := os.MkdirAll(foreignDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(foreignDir, "config.json"), []byte("foreign-overwrite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := CommitStagedSelectedDownloadFilesForModel(stageForeign, modelsDir, "qwen3-8b:4bit", nil, []string{"config.json"}); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+		t.Fatalf("foreign staged subdir err=%v, want ErrInvalidSelectedDownloadFiles", err)
+	}
+	if rawA, err := os.ReadFile(filepath.Join(destA, "config.json")); err != nil || string(rawA) != "modelA:config.json" {
+		t.Fatalf("foreign subdir attempt modified existing Model A weight: %q err=%v", string(rawA), err)
+	}
+
+	// 4. Ambiguous dual roots (flat + owning subdir both containing config.json) MUST be rejected!
+	stageAmbig := t.TempDir()
+	ownSubdir, err := CanonicalSelectiveDownloadModelSubdir("qwen3-8b:4bit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stageAmbig, ownSubdir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageAmbig, "config.json"), []byte("flat"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageAmbig, ownSubdir, "config.json"), []byte("nested"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := CommitStagedSelectedDownloadFilesForModel(stageAmbig, modelsDir, "qwen3-8b:4bit", nil, []string{"config.json"}); !errors.Is(err, ErrInvalidSelectedDownloadFiles) {
+		t.Fatalf("ambiguous staged roots err=%v, want ErrInvalidSelectedDownloadFiles", err)
+	}
+	if rawA, err := os.ReadFile(filepath.Join(destA, "config.json")); err != nil || string(rawA) != "modelA:config.json" {
+		t.Fatalf("ambiguous attempt modified existing Model A weight: %q err=%v", string(rawA), err)
+	}
+}
+
+// TestOMLXWave2SelectiveDownloadCompleteManifestFailClosed verifies R4 P1-2:
+// partial staging (1 of 2 requested shards) and ignored staging_dir (0 matches)
+// MUST both fail closed with DOWNLOAD_FAILED and ZERO partial publishes.
+func TestOMLXWave2SelectiveDownloadCompleteManifestFailClosed(t *testing.T) {
+	t.Run("partial_1_of_2_shards_fails_closed_with_zero_placement", func(t *testing.T) {
+		fake := newFakeTool(t)
+		omlxRow := model("qwen3-8b:4bit", "absent")
+		omlxRow["engine"] = EngineOMLX
+		fake.write("status.json", status(omlxRow))
+		// Only stage 1 of 2 requested files!
+		fake.script("download", fakeScript{
+			AvailableFiles: []string{"config.json"},
+			Lines: []fakeLine{
+				{Line: progressLine("qwen3-8b:4bit", "download", 1, 2)},
+				{Line: resultLine("qwen3-8b:4bit")},
+			},
+		})
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"qwen3-8b:4bit","selected_files":["config.json","shard-01.safetensors"]}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("download start status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		waitFor(t, "partial download failed closed", func() bool {
+			return lib.ActiveJobCount() == 0
+		})
+		// Published snapshot MUST explicitly surface State=failed and Error.Code=DOWNLOAD_FAILED
+		// and place ZERO files (no partial publish, no silent success!).
+		waitFor(t, "partial download snapshot surfaced DOWNLOAD_FAILED", func() bool {
+			row := lib.catalogRowForModel("qwen3-8b:4bit")
+			return row != nil && row.State == "failed" && row.Error != nil && row.Error.Code == "DOWNLOAD_FAILED"
+		})
+		destDir, _, _ := ResolveSelectiveDownloadModelDir(lib.ModelsDir(), "qwen3-8b:4bit", nil)
+		if _, err := os.Stat(filepath.Join(destDir, "config.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("partial download must not publish partial file config.json, stat err=%v", err)
+		}
+	})
+
+	t.Run("kit_ignoring_staging_dir_fails_closed", func(t *testing.T) {
+		fake := newFakeTool(t)
+		omlxRow := model("qwen3-8b:4bit", "absent")
+		omlxRow["engine"] = EngineOMLX
+		fake.write("status.json", status(omlxRow))
+		pkgDir := filepath.Join(fake.tool.ModuleDirectory, "localmodels")
+		if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(pkgDir, "model_server.py"), []byte("# fake kit\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(pkgDir, "model_management.py"), []byte("# fake mgmt\n"), 0o600)
+
+		mgmtSecret := strings.Repeat("y", 40)
+		serveSecret := strings.Repeat("x", 40)
+		kitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/library/status":
+				data, _ := os.ReadFile(filepath.Join(fake.state, "status.json"))
+				_, _ = w.Write(data)
+			case r.Method == http.MethodPost && r.URL.Path == libraryActions:
+				// Deliberately ignore staging_dir and write 0 files!
+				jobID := r.Header.Get("X-LocalModels-Request")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = fmt.Fprintf(w, `{"job_id":%q}`, jobID)
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/events"):
+				_, _ = fmt.Fprintf(w, "{\"data\":%s}\n", string(resultLine("qwen3-8b:4bit")))
+				_, _ = fmt.Fprintln(w, `{"exit_code":0}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(kitSrv.Close)
+
+		fake.write("handshake.json", map[string]any{
+			"schema":           "localmodels.model-server/v1",
+			"token":            serveSecret,
+			"management_token": mgmtSecret,
+			"capacity":         true,
+			"port":             kitSrv.Listener.Addr().(*net.TCPAddr).Port,
+		})
+
+		lib := newLibrary(t, fake, &recorder{}, 10*time.Second)
+		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+			Library:      lib,
+			HostPlatform: "darwin",
+			HostArch:     "arm64",
+		})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download",
+			strings.NewReader(`{"model_id":"qwen3-8b:4bit","selected_files":["shard-01.safetensors"]}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("kit download start status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		waitFor(t, "ignored staging_dir kit job surfaced DOWNLOAD_FAILED", func() bool {
+			row := lib.catalogRowForModel("qwen3-8b:4bit")
+			return lib.ActiveJobCount() == 0 && row != nil && row.State == "failed" && row.Error != nil && row.Error.Code == "DOWNLOAD_FAILED"
+		})
+	})
+}
+
+// TestOMLXWave2PreloadRevisionConvergenceNoSplitBrain verifies R4 P2-2: when a
+// tuning restart for revision A is in flight and a concurrent deferred revision
+// B (with different memory_guard_gb, context_length, and speculative decoding)
+// is saved, applyModelPresetBeforeOMLXLoadWithOptions converges atomically on
+// revision B so process tuning, settings PUT, and returned preset all match B.
+func TestOMLXWave2PreloadRevisionConvergenceNoSplitBrain(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		putCalls []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"qwen3-8b:4bit","loaded":false,"context_length":32768}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			_, _ = w.Write([]byte(`{"turboquant_kv_enabled":false}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/admin/api/models/qwen3-8b:4bit/settings":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			putCalls = append(putCalls, body)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	stateDir := t.TempDir()
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BinaryPath:       "/usr/local/bin/omlx",
+		BaseURL:          srv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := New(Options{
+		StateDirectory:    stateDir,
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	modelID := "qwen3-8b:4bit"
+	caps := ResolveModelPresetCapabilities(EngineOMLX, true, 24<<30, 32768, modelID)
+	guardA := 14
+	ctxA := uint64(16384)
+	if _, _, err := lib.PresetStore().Set(modelID, ModelPreset{
+		MemoryGuardGB:       &guardA,
+		ContextLength:       &ctxA,
+		SpeculativeDecoding: "dflash",
+	}, caps); err != nil {
+		t.Fatalf("seed revision A: %v", err)
+	}
+
+	var wroteRevB atomic.Bool
+	var observedRestartGuards []int
+	restartOpts := OMLXRestartTuningOptions{
+		StopFn: func(context.Context) error { return nil },
+		StartFn: func(_ context.Context, cfg OMLXConfig, _ map[string]string) error {
+			mu.Lock()
+			observedRestartGuards = append(observedRestartGuards, cfg.MemoryGuardGB)
+			mu.Unlock()
+			// While revision A's restart is running, save concurrent deferred revision B!
+			if wroteRevB.CompareAndSwap(false, true) {
+				guardB := 18
+				ctxB := uint64(32768)
+				if _, _, sErr := lib.PresetStore().Set(modelID, ModelPreset{
+					MemoryGuardGB:       &guardB,
+					ContextLength:       &ctxB,
+					SpeculativeDecoding: "mtp",
+					SpeculativeDrafter:  "mtp-head:4bit",
+				}, caps); sErr != nil {
+					return sErr
+				}
+			}
+			return nil
+		},
+		HealthFn: func(context.Context) bool { return true },
+	}
+
+	applied, err := lib.applyModelPresetBeforeOMLXLoadWithOptions(context.Background(), modelID, backend, true, restartOpts)
+	if err != nil {
+		t.Fatalf("applyModelPresetBeforeOMLXLoadWithOptions: %v", err)
+	}
+	// Process tuning, applied settings PUT, and returned preset MUST ALL match revision B!
+	if gotGuard := backend.Config().MemoryGuardGB; gotGuard != 18 {
+		t.Fatalf("process MemoryGuardGB=%d, want 18 (revision B); split-brain detected! restarts=%v", gotGuard, observedRestartGuards)
+	}
+	if applied == nil || applied.MemoryGuardGB == nil || *applied.MemoryGuardGB != 18 ||
+		applied.ContextLength == nil || *applied.ContextLength != 32768 ||
+		applied.SpeculativeDecoding != "mtp" || applied.SpeculativeDrafter != "mtp-head:4bit" {
+		t.Fatalf("returned preset does not match revision B: %+v", applied)
+	}
+	mu.Lock()
+	puts := slices.Clone(putCalls)
+	mu.Unlock()
+	if len(puts) != 1 || puts[0]["speculative_decoding"] != "mtp" || puts[0]["speculative_drafter"] != "mtp-head:4bit" {
+		t.Fatalf("expected single PUT for converged revision B, got %+v", puts)
+	}
+}
+
+// TestOMLXWave2DownloadPreDispatchCatalogValidation verifies R4 P2-5:
+// POST /v1/local-models/omlx/download returns pre-dispatch HTTP 400 with ZERO
+// Act calls for raw slash slugs, unknown/stale IDs, non-oMLX-owned IDs, and
+// ambiguous catalog IDs.
+func TestOMLXWave2DownloadPreDispatchCatalogValidation(t *testing.T) {
+	newMockOMLX := func(modelID string) *OMLXBackend {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/health":
+				_, _ = w.Write([]byte(`{"status":"ok"}`))
+			case "/admin/api/models":
+				_, _ = fmt.Fprintf(w, `{"models":[{"id":%q,"loaded":false,"context_length":32768}]}`, modelID)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		b, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, TotalMemoryBytes: 24 << 30})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	b1 := newMockOMLX("dup-model:4bit")
+	b2 := newMockOMLX("dup-model:4bit")
+
+	fake := newFakeTool(t)
+	llamaRow := model("llama-model:Q4_K_M", "absent")
+	llamaRow["engine"] = "llama.cpp"
+	mlxRow := model("mlx-generic:4bit", "absent")
+	mlxRow["engine"] = EngineMLX
+	validRow := model("valid-omlx:4bit", "absent")
+	validRow["engine"] = EngineOMLX
+	fake.write("status.json", status(llamaRow, mlxRow, validRow))
+
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{b1, b2},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+
+	for _, tc := range []struct {
+		name     string
+		modelID  string
+		wantCode string
+	}{
+		{"raw_hf_slash_slug", "mlx-community/Qwen3-14B-oQe", "invalid_model_id"},
+		{"syntactically_valid_unknown_id", "nonexistent-model:4bit", "invalid_model_id"},
+		{"non_omlx_llamacpp_id", "llama-model:Q4_K_M", "model_not_omlx"},
+		{"non_omlx_generic_mlx_id", "mlx-generic:4bit", "model_not_omlx"},
+		{"ambiguous_multi_backend_catalog_id", "dup-model:4bit", "ambiguous_model_id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(OMLXSelectiveDownloadRequest{
+				ModelID:       tc.modelID,
+				SelectedFiles: []string{"config.json"},
+			})
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/download", bytes.NewReader(body)))
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.wantCode) {
+				t.Fatalf("%s expected 400 %s, got %d %s", tc.name, tc.wantCode, rec.Code, rec.Body.String())
+			}
+		})
+	}
+	if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+		t.Fatalf("pre-dispatch rejected downloads must perform 0 Act/tool calls, saw: %s", calls)
 	}
 }
