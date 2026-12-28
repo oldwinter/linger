@@ -3,8 +3,11 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,6 +60,7 @@ const OFFICIAL_ON_DEMAND_CATALOG = [];
 		StateDir:       stateDir,
 		DSHBinaryPath:  fakeBin,
 		DSHPackageRoot: fakePkgRoot,
+		HostEnv:        map[string]string{},
 		HostPlatform:   "darwin",
 		PnpmLookup:     func(map[string]string) string { return "/usr/local/bin/pnpm" },
 		ProbeRunner: func(_ context.Context, _ dshplugins.ProbeOptions) dshplugins.ProbeResult {
@@ -157,6 +161,72 @@ const OFFICIAL_ON_DEMAND_CATALOG = [];
 	code, _, _ = classifyLocalAiControlErrorWithEnterprise(err)
 	if code != "LOCAL_AI_CONTROL_EXPIRED" {
 		t.Fatalf("expected LOCAL_AI_CONTROL_EXPIRED for expired context, got code=%s err=%v", code, err)
+	}
+}
+
+func TestLocalAiControlDshExtensionsDownloadSource(t *testing.T) {
+	root := t.TempDir()
+	current := filepath.Join(root, "current.json")
+	legacy := filepath.Join(root, "legacy.json")
+	if err := os.WriteFile(current, []byte(`{"schema":"linger.installer-region/v1","method":"user","region":"cn","resolved_at":"2026-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte(`{"schema":"simplex.region/v1","method":"user","region":"global","resolved_at":"2026-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const mirror = "https://registry.npmmirror.com"
+	npm := dshplugins.InstallRequest{SourceType: "npm", PackageName: "fixture-helper", Version: "1.2.3", ConfirmRisks: true}
+	explicit := npm
+	explicit.Registry = "https://packages.example.test/npm"
+	git := dshplugins.InstallRequest{SourceType: "git", Spec: "git+https://github.com/acme/helper.git#0123456789abcdef0123456789abcdef01234567", ConfirmRisks: true}
+	for _, tc := range []struct {
+		name, file, oldFile, region string
+		request                     dshplugins.InstallRequest
+		want                        string
+	}{
+		{"current before legacy", current, legacy, "", npm, mirror},
+		{"legacy only", "", current, "", npm, mirror},
+		{"force global", current, "", "global", npm, ""},
+		{"force cn", "", legacy, "cn", npm, mirror},
+		{"explicit registry", current, "", "", explicit, explicit.Registry},
+		{"git", current, "", "", git, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := NewLocalAiController("comp-dsh-region")
+			ctrl.SetStateDir(t.TempDir())
+			ctrl.SetHubSearchConfig(tc.file, tc.oldFile, map[string]string{"SIMPLEX_REGION": tc.region, "NPM_TOKEN": "fixture-only"})
+			ctrl.SetDSHRuntimeLookup(func(context.Context) (string, string, map[string]string, bool, error) {
+				return filepath.Join(root, "dsh"), "0.3.0-rc.4", nil, true, nil
+			})
+			ctrl.mu.Lock()
+			opts := ctrl.dshManagerOptionsLocked()
+			ctrl.mu.Unlock()
+			opts.HostEnv = map[string]string{}
+			opts.DSHPackageRoot = root
+			opts.PnpmLookup = func(map[string]string) string { return filepath.Join(root, "pnpm") }
+			opts.CommandRunner = func(_ context.Context, _ string, args []string, env map[string]string, _ string) (string, string, error) {
+				if env["SIMPLEX_REGION"] != "" || env["NPM_TOKEN"] != "" || env["npm_config_ignore_scripts"] != "true" {
+					t.Fatal("download settings must remain isolated from the installer")
+				}
+				var got, want []string
+				for _, arg := range args {
+					if strings.HasPrefix(arg, "--registry=") {
+						got = append(got, arg)
+					}
+				}
+				if tc.want != "" {
+					want = []string{"--registry=" + tc.want}
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("registry flags %v, want %v", got, want)
+				}
+				return "", "", context.Canceled
+			}
+			ctrl.SetDSHPluginsManager(dshplugins.NewManager(opts))
+			if _, err := ctrl.getDSHPluginsManager().Install(t.Context(), tc.request); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected command stub to cancel the install, got %v", err)
+			}
+		})
 	}
 }
 
