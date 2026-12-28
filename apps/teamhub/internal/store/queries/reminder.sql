@@ -1163,6 +1163,20 @@ WHERE id = sqlc.arg(id)::text
   AND status = 'running'
 RETURNING *;
 
+-- name: SkipUndispatchedRoutineRuns :exec
+-- An archive may already have removed the wake envelopes. Only settle
+-- undispatched runs, never a run that already handed off a message.
+UPDATE routine_runs
+SET status = 'skipped_inactive',
+    finished_at = sqlc.arg(finished_at)::timestamptz,
+    summary = sqlc.arg(summary)::text,
+    updated_at = clock_timestamp()
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND routine_id = sqlc.arg(routine_id)::text
+  AND status = 'running'
+  AND message_id IS NULL;
+
 -- name: UpdateRoutineRunTerminal :one
 UPDATE routine_runs
 SET status = sqlc.arg(status)::text,

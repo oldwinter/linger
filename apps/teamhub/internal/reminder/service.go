@@ -869,10 +869,9 @@ func (s *Service) applyUpdateTx(
 	if err != nil {
 		return Result{}, err
 	}
-	if !current.Enabled && value.Enabled && suspendedForAccess(current) {
-		// Only explicit resume retires the blocked queue envelopes. The
-		// Routine and its skipped Run remain inspectable in history.
-		if err := cancelRoutineWakesTx(ctx, queries, []string{current.ID}); err != nil {
+	if !current.Enabled && value.Enabled {
+		// Older manual fires could overwrite the suspension markers.
+		if err := retireUndispatchedTx(ctx, queries, current, now); err != nil {
 			return Result{}, err
 		}
 	}
@@ -1057,6 +1056,11 @@ func (s *Service) applyRunNowTx(ctx context.Context, tx pgx.Tx, queries *store.Q
 	}
 
 	now := s.currentTime()
+	if suspendedForAccess(record) {
+		if err := retireUndispatchedTx(ctx, queries, record, now); err != nil {
+			return Result{}, err
+		}
+	}
 	issue, err := checkBoundSourceHealthTx(ctx, queries, record)
 	if err != nil {
 		return Result{}, err

@@ -7095,6 +7095,40 @@ func (q *Queries) RoutineRunMessageCancellationExists(ctx context.Context, arg R
 	return column_1, err
 }
 
+const skipUndispatchedRoutineRuns = `-- name: SkipUndispatchedRoutineRuns :exec
+UPDATE routine_runs
+SET status = 'skipped_inactive',
+    finished_at = $1::timestamptz,
+    summary = $2::text,
+    updated_at = clock_timestamp()
+WHERE tenant_id = $3::text
+  AND room_id = $4::text
+  AND routine_id = $5::text
+  AND status = 'running'
+  AND message_id IS NULL
+`
+
+type SkipUndispatchedRoutineRunsParams struct {
+	FinishedAt pgtype.Timestamptz `json:"finished_at"`
+	Summary    string             `json:"summary"`
+	TenantID   string             `json:"tenant_id"`
+	RoomID     string             `json:"room_id"`
+	RoutineID  string             `json:"routine_id"`
+}
+
+// An archive may already have removed the wake envelopes. Only settle
+// undispatched runs, never a run that already handed off a message.
+func (q *Queries) SkipUndispatchedRoutineRuns(ctx context.Context, arg SkipUndispatchedRoutineRunsParams) error {
+	_, err := q.db.Exec(ctx, skipUndispatchedRoutineRuns,
+		arg.FinishedAt,
+		arg.Summary,
+		arg.TenantID,
+		arg.RoomID,
+		arg.RoutineID,
+	)
+	return err
+}
+
 const stopWatchPRReminder = `-- name: StopWatchPRReminder :one
 UPDATE room_reminders
 SET instruction = $1::text,

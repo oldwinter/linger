@@ -332,15 +332,9 @@ func deliverBatch(ctx context.Context, pool *pgxpool.Pool, roomID, wakeID string
 		return 0, err
 	}
 	if len(blocked) > 0 {
-		runs := make(map[string][]string)
-		for _, w := range pending {
-			if id := w.FiredRoutineID.String; blocked[id] != "" && w.RoutineRunID.Valid {
-				runs[id] = append(runs[id], w.RoutineRunID.String)
-			}
-		}
 		for _, id := range locks.routines {
 			if reason := blocked[id]; reason != "" {
-				if err := suspendWakesTx(ctx, queries, routines[id], reason, now, runs[id]...); err != nil {
+				if err := suspendWakesTx(ctx, queries, routines[id], reason, now); err != nil {
 					return 0, err
 				}
 			}

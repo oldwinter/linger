@@ -60,7 +60,10 @@ func suspendedForAccess(r store.RoomReminder) bool {
 }
 
 func admitRoutineWake(ctx context.Context, q *store.Queries, r store.RoomReminder, w store.ProactivePendingWake, blocked map[string]string) (bool, error) {
-	if suspendedForAccess(r) || blocked[r.ID] != "" {
+	if suspendedForAccess(r) {
+		blocked[r.ID] = r.LastFireDetail
+	}
+	if blocked[r.ID] != "" {
 		return false, nil
 	}
 	auth := r
@@ -95,17 +98,32 @@ func admitRoutineWake(ctx context.Context, q *store.Queries, r store.RoomReminde
 	return false, nil
 }
 
-// A batch can hold several Runs of one Routine. Suspend the Routine once
-// and settle its queued Runs together, including any admitted before a denial.
-func suspendWakesTx(ctx context.Context, q *store.Queries, r store.RoomReminder, reason string, now time.Time, runIDs ...string) error {
-	for _, runID := range runIDs {
-		_, err := q.UpdateRoutineRunTerminal(ctx, store.UpdateRoutineRunTerminalParams{
-			ID: runID, TenantID: r.TenantID, RoutineID: r.ID, Status: RunStatusSkippedInactive,
-			Summary: reason, FinishedAt: requiredTimestamptz(now),
-		})
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
+// Retire the old delivery envelopes before a manual action can overwrite
+// the suspension reason. The caller holds the Routine lock throughout.
+func retireUndispatchedTx(ctx context.Context, q *store.Queries, r store.RoomReminder, now time.Time) error {
+	if err := cancelRoutineWakesTx(ctx, q, []string{r.ID}); err != nil {
+		return err
+	}
+	reason := "superseded by manual resume"
+	if suspendedForAccess(r) {
+		reason = r.LastFireDetail
+	}
+	return skipUndispatchedTx(ctx, q, r, reason, now)
+}
+
+func skipUndispatchedTx(ctx context.Context, q *store.Queries, r store.RoomReminder, reason string, now time.Time) error {
+	return q.SkipUndispatchedRoutineRuns(ctx, store.SkipUndispatchedRoutineRunsParams{
+		TenantID: r.TenantID, RoomID: r.RoomID, RoutineID: r.ID, Summary: reason, FinishedAt: requiredTimestamptz(now),
+	})
+}
+
+// The live queue may already exclude some or all sibling Runs.
+func suspendWakesTx(ctx context.Context, q *store.Queries, r store.RoomReminder, reason string, now time.Time) error {
+	if err := skipUndispatchedTx(ctx, q, r, reason, now); err != nil {
+		return err
+	}
+	if suspendedForAccess(r) {
+		return nil
 	}
 	if r.Enabled && r.NextRunAt.Valid {
 		return pauseScheduledTx(ctx, q, r, now, RunStatusSkippedInactive, reason)
@@ -127,7 +145,7 @@ func suspendWakesTx(ctx context.Context, q *store.Queries, r store.RoomReminder,
 }
 
 // A Room archive can remove the transport envelope before its job runs.
-// Only settle the exact still-running, undispatched run named by that job.
+// Require a matching, still-undispatched Run before settling its siblings.
 func suspendUnavailableWake(ctx context.Context, pool *pgxpool.Pool, args deliverArgs, now time.Time) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
@@ -181,11 +199,14 @@ func suspendUnavailableWake(ctx context.Context, pool *pgxpool.Pool, args delive
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	reason, err := executionBlock(ctx, q, r, actors...)
-	if err != nil || reason == "" {
-		return err
+	reason := r.LastFireDetail
+	if !suspendedForAccess(r) {
+		reason, err = executionBlock(ctx, q, r, actors...)
+		if err != nil || reason == "" {
+			return err
+		}
 	}
-	if err := suspendWakesTx(ctx, q, r, reason, now, run.ID); err != nil {
+	if err := suspendWakesTx(ctx, q, r, reason, now); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

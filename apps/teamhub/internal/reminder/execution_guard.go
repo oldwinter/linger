@@ -110,6 +110,17 @@ func executionBlock(ctx context.Context, q *store.Queries, r store.RoomReminder,
 	if archived.Valid || room.DeletionStartedAt.Valid {
 		return roomReadOnly, nil
 	}
+	// A readable direct, channel or side Room stops accepting messages
+	// when its peer is inactive, even if the creator still participates.
+	if room.DirectAgentActorID.Valid || room.ChannelAgentActorID.Valid || room.SideChatOfRoomID.Valid {
+		active, err := q.DirectRoomPeerIsActive(ctx, r.RoomID)
+		if err != nil {
+			return "", err
+		}
+		if !active {
+			return roomReadOnly, nil
+		}
+	}
 	membershipRoom := r.RoomID
 	if room.ParentRoomID.Valid {
 		membershipRoom = room.ParentRoomID.String
