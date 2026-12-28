@@ -5195,3 +5195,644 @@ it("preserves direct transport ownership across joined timers, readiness signals
     }
   }
 }, 60_000);
+
+it("preserves transport ownership across nested requests, payload copies, nextTick dispatch, lazy caps, serializer keys, frozen options, and POST redirects in real Pi 1.5.2", async () => {
+  const { THINKING_GEAR_REACTION_TOKENS, registerThinkingBudgetGears } =
+    await loadPiMcp();
+  const piAgentDir = realpathSync(
+    path.resolve(
+      import.meta.dirname,
+      "../node_modules/@earendil-works/pi-coding-agent",
+    ),
+  );
+  const { stream } = (await import(
+    pathToFileURL(
+      path.resolve(piAgentDir, "../pi-ai/dist/api/openai-completions.js"),
+    ).href
+  )) as {
+    stream: (
+      model: Record<string, unknown>,
+      context: Record<string, unknown>,
+      options: Record<string, unknown>,
+    ) => { result: () => Promise<Record<string, unknown>> };
+  };
+  interface ExtensionRunnerLike {
+    getModel: () => Record<string, unknown>;
+    onError: (fn: (err: { error: unknown }) => void) => void;
+    emitBeforeProviderRequest: (
+      payload: Record<string, unknown>,
+    ) => Promise<Record<string, unknown>>;
+  }
+  const { ExtensionRunner } = (await import(
+    pathToFileURL(path.resolve(piAgentDir, "dist/core/extensions/runner.js"))
+      .href
+  )) as {
+    ExtensionRunner: new (
+      extensions: Array<{
+        path: string;
+        handlers: Map<string, Handler[]>;
+      }>,
+      context: Record<string, unknown>,
+      cwd: string,
+    ) => ExtensionRunnerLike;
+  };
+
+  interface GearHandle {
+    h: Record<string, Handler>;
+    model: Record<string, unknown>;
+    next: () => unknown;
+  }
+  const makeGear = (model: Record<string, unknown>): GearHandle => {
+    const h: Record<string, Handler> = {};
+    expect(
+      registerThinkingBudgetGears(
+        {
+          on(name: string, fn: Handler) {
+            h[name] = fn;
+          },
+        },
+        {
+          enabled: true,
+          budget: {
+            field: "reasoning_budget",
+            model: `${String(model.provider)}/${String(model.id)}`,
+          },
+        },
+      ),
+    ).toBe(true);
+    const clean = () =>
+      h.tool_result?.({
+        toolName: "mcp__computer__ui_exec",
+        content: [{ type: "text", text: "ok" }],
+      });
+    clean();
+    return {
+      h,
+      model,
+      next() {
+        h.agent_end?.({});
+        h.agent_start?.({});
+        clean();
+        const out = h.before_provider_request?.(
+          { payload: { max_tokens: 4096 } },
+          { model },
+        ) as Record<string, unknown> | undefined;
+        h.session_shutdown?.({});
+        return out?.reasoning_budget ?? null;
+      },
+    };
+  };
+
+  const makeModel = (port: number): Record<string, unknown> => ({
+    id: "qwen",
+    provider: "localmodels-lib-a",
+    api: "openai-completions",
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 65536,
+    maxTokens: 8192,
+  });
+
+  const makeRunner = (
+    model: Record<string, unknown>,
+    fns: Handler[],
+    errors: unknown[],
+  ): ExtensionRunnerLike => {
+    const extensions = fns.map((fn) => ({
+      path: "fixture",
+      handlers: new Map<string, Handler[]>([["before_provider_request", [fn]]]),
+    }));
+    const runner = new ExtensionRunner(extensions, {}, process.cwd());
+    runner.getModel = () => model;
+    runner.onError((err) => errors.push(err.error));
+    return runner;
+  };
+
+  // 1. Full 11-mode ExtensionRunner matrix across both HTTP 422 and HTTP 400
+  // and both rejection polarities (A rejected vs B/control rejected).
+  const coreModes = [
+    "plain",
+    "hints",
+    "nested",
+    "copy",
+    "tick",
+    "warmup",
+    "key-control",
+    "key",
+    "frozen",
+    "remove",
+    "redirect",
+  ] as const;
+  for (const rejectCode of [422, 400] as const) {
+    for (const mode of coreModes) {
+      for (const reject of ["A", "B"] as const) {
+        const wire: Array<{
+          id: string;
+          model: unknown;
+          budget: unknown;
+          status: number;
+        }> = [];
+        const errors: unknown[] = [];
+        const server = createServer((req, res) => {
+          void (async () => {
+            let raw = "";
+            for await (const chunk of req) {
+              raw += String(chunk);
+            }
+            const id = String(req.headers["x-who"] ?? "");
+            const parsed = JSON.parse(raw) as {
+              model?: unknown;
+              reasoning_budget?: unknown;
+            };
+            const status =
+              mode === "redirect" && wire.length === 0
+                ? 307
+                : id === reject
+                  ? rejectCode
+                  : 200;
+            wire.push({
+              id,
+              model: parsed.model,
+              budget: parsed.reasoning_budget ?? null,
+              status,
+            });
+            if (mode === "hints") {
+              res.writeEarlyHints({
+                link: "</style.css>; rel=preload; as=style",
+              });
+            }
+            if (status === 307) {
+              res.writeHead(307, {
+                location: "/v1/deployment/chat/completions",
+              });
+              res.end();
+            } else if (status === 200) {
+              res.writeHead(200, { "content-type": "text/event-stream" });
+              res.end(
+                'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+              );
+            } else {
+              res.writeHead(status, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({ error: { message: "fixture", status } }),
+              );
+            }
+          })();
+        });
+        await new Promise<void>((resolve) =>
+          server.listen(0, "127.0.0.1", resolve),
+        );
+        const addr = server.address() as AddressInfo;
+        const a = makeGear(makeModel(addr.port));
+        const { h, model } = a;
+        let calls = 0;
+        let atHook = 0;
+        const postNestedWarmup = async () => {
+          const m = { ...model, id: "other" };
+          return stream(
+            m,
+            { messages: [{ role: "user", content: "B", timestamp: 12346 }] },
+            {
+              apiKey: "fixture",
+              headers: { "x-who": "B" },
+              maxTokens: 1,
+              maxRetries: 0,
+              onPayload: (payload: Record<string, unknown>) =>
+                h.before_provider_request?.({ payload }, { model: m }) ??
+                payload,
+              onResponse: (r: unknown) =>
+                h.after_provider_response?.(r, { model: m }),
+            },
+          ).result();
+        };
+        const prepare: Handler = (ev) => {
+          const payload = (ev as { payload: Record<string, unknown> }).payload;
+          if (mode === "warmup") {
+            delete payload.max_completion_tokens;
+            Object.defineProperty(payload, "max_tokens", {
+              enumerable: true,
+              get() {
+                calls += 1;
+                return 1;
+              },
+            });
+          } else if (mode === "key" || mode === "key-control") {
+            if (mode === "key-control") {
+              payload.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+            }
+            payload.toJSON = function toJSON(
+              this: Record<string, unknown>,
+              key?: string,
+            ) {
+              calls += 1;
+              return { ...this, model: key === "" ? "qwen" : "fallback" };
+            };
+          } else if (mode === "frozen") {
+            Object.freeze(
+              Object.assign(payload, { reasoning_budget: undefined }),
+            );
+          }
+        };
+        const later: Handler = (ev) => {
+          const payload = (ev as { payload: Record<string, unknown> }).payload;
+          atHook = calls;
+          if (mode === "copy") return { ...payload, temperature: 0.7 };
+          if (mode === "remove") delete payload.reasoning_budget;
+          return undefined;
+        };
+        const gearHook = h.before_provider_request;
+        if (!gearHook) throw new Error("missing before_provider_request hook");
+        const runner = makeRunner(model, [prepare, gearHook, later], errors);
+        try {
+          const msg = await stream(
+            model,
+            { messages: [{ role: "user", content: "A", timestamp: 12345 }] },
+            {
+              apiKey: "fixture",
+              headers: { "x-who": "A" },
+              maxTokens: 4096,
+              reasoningEffort: "high",
+              maxRetries: 0,
+              fetch: async (...args: Parameters<typeof fetch>) => {
+                if (mode === "nested") await postNestedWarmup();
+                if (mode === "tick") {
+                  return new Promise<Response>((resolve, rejectPromise) => {
+                    process.nextTick(() => {
+                      fetch(...args).then(resolve, rejectPromise);
+                    });
+                  });
+                }
+                return fetch(...args);
+              },
+              onPayload: (p: Record<string, unknown>) =>
+                runner.emitBeforeProviderRequest(p),
+              onResponse: (r: unknown) =>
+                h.after_provider_response?.(r, { model }),
+            },
+          ).result();
+          h.message_start?.({ message: msg }, { model });
+          h.message_end?.({ message: msg }, { model });
+          const next = a.next();
+          const noBudget = mode === "warmup" || mode === "remove";
+          const sent = wire.at(-1);
+          const expected =
+            reject === "A" &&
+            sent?.budget === THINKING_GEAR_REACTION_TOKENS &&
+            !noBudget &&
+            mode !== "key-control"
+              ? null
+              : THINKING_GEAR_REACTION_TOKENS;
+          const label = `${rejectCode}/${mode}/${reject}`;
+          expect(errors, `${label} extension errors`).toEqual([]);
+          expect(sent?.model, `${label} wire model`).toBe("qwen");
+          expect(sent?.budget, `${label} wire budget`).toBe(
+            noBudget ? null : THINKING_GEAR_REACTION_TOKENS,
+          );
+          expect(next, `${label} next budget`).toBe(expected);
+          if (mode === "warmup" || mode === "key" || mode === "key-control") {
+            expect(atHook, `${label} before serialization`).toBe(0);
+            expect(calls, `${label} total evaluations`).toBe(1);
+          }
+        } finally {
+          h.session_shutdown?.({});
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      }
+    }
+  }
+
+  // 2. Targeted edge variants: nested bare fetch & explicit-96 stream,
+  // copy-first + copy-retry + copy-remove + sync fetch, lazy
+  // max_completion_tokens, frozen explicit budget, and 308 / chained /
+  // outside-basePath POST redirects.
+  interface EdgeSpec {
+    name: string;
+    reject?: "A" | "B";
+    maxRetries?: number;
+    directSyncFetch?: boolean;
+    expectedNext: number | null;
+    expectedCalls?: number;
+    expectedWireBudget?: number | null;
+    serverStep?: (ctx: { id: string; wireLen: number; aAttempts: number }) => {
+      status: number;
+      location?: string;
+      headers?: Record<string, string>;
+    };
+    makeExtensions?: (gearHook: Handler) => Handler[];
+    prepare?: (payload: Record<string, unknown>, inc: () => void) => void;
+    later?: (payload: Record<string, unknown>) => unknown;
+    onFetch?: (
+      args: Parameters<typeof fetch>,
+      ctx: { h: Record<string, Handler>; model: Record<string, unknown> },
+    ) => Promise<Response>;
+  }
+
+  const edgeSpecs: EdgeSpec[] = [
+    {
+      name: "nested-bare-other/A",
+      reject: "A",
+      expectedNext: null,
+      onFetch: async (args, { model }) => {
+        const res = await fetch(`${String(model.baseUrl)}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-who": "B" },
+          body: JSON.stringify({
+            model: "other",
+            messages: [{ role: "user", content: "B" }],
+            max_tokens: 1,
+          }),
+        });
+        await res.text();
+        return fetch(...args);
+      },
+    },
+    {
+      name: "nested-bare-other/B",
+      reject: "B",
+      expectedNext: THINKING_GEAR_REACTION_TOKENS,
+      onFetch: async (args, { model }) => {
+        const res = await fetch(`${String(model.baseUrl)}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-who": "B" },
+          body: JSON.stringify({
+            model: "other",
+            messages: [{ role: "user", content: "B" }],
+            max_tokens: 1,
+          }),
+        });
+        await res.text();
+        return fetch(...args);
+      },
+    },
+    {
+      name: "nested-bare-same-model-diff-prompt/B",
+      reject: "B",
+      expectedNext: THINKING_GEAR_REACTION_TOKENS,
+      onFetch: async (args, { model }) => {
+        const res = await fetch(`${String(model.baseUrl)}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-who": "B" },
+          body: JSON.stringify({
+            model: "qwen",
+            messages: [{ role: "user", content: "B" }],
+            reasoning_budget: THINKING_GEAR_REACTION_TOKENS,
+            max_tokens: 4096,
+          }),
+        });
+        await res.text();
+        return fetch(...args);
+      },
+    },
+    {
+      name: "nested-pi-explicit96-same-prompt/B",
+      reject: "B",
+      expectedNext: THINKING_GEAR_REACTION_TOKENS,
+      onFetch: async (args, { h, model }) => {
+        await stream(
+          model,
+          { messages: [{ role: "user", content: "A", timestamp: 12345 }] },
+          {
+            apiKey: "fixture",
+            headers: { "x-who": "B" },
+            maxTokens: 4096,
+            reasoningEffort: "high",
+            maxRetries: 0,
+            onPayload: (p: Record<string, unknown>) => {
+              p.reasoning_budget = THINKING_GEAR_REACTION_TOKENS;
+              return (
+                h.before_provider_request?.({ payload: p }, { model }) ?? p
+              );
+            },
+            onResponse: (r: unknown) =>
+              h.after_provider_response?.(r, { model }),
+          },
+        ).result();
+        return fetch(...args);
+      },
+    },
+    {
+      name: "copy-gear-first",
+      reject: "A",
+      expectedNext: null,
+      makeExtensions: (gearHook) => [
+        gearHook,
+        (ev) => ({
+          ...(ev as { payload: Record<string, unknown> }).payload,
+          temperature: 0.7,
+        }),
+      ],
+    },
+    {
+      name: "copy-retry-409-422",
+      reject: "A",
+      maxRetries: 1,
+      expectedNext: null,
+      later: (p) => ({ ...p, temperature: 0.7 }),
+      serverStep: ({ aAttempts }) =>
+        aAttempts === 1
+          ? { status: 409, headers: { "retry-after-ms": "10" } }
+          : { status: 422 },
+    },
+    {
+      name: "copy-remove",
+      reject: "A",
+      expectedNext: THINKING_GEAR_REACTION_TOKENS,
+      expectedWireBudget: null,
+      later: (p) => {
+        const clone = { ...p };
+        delete clone.reasoning_budget;
+        return clone;
+      },
+    },
+    {
+      name: "copy-direct-sync-fetch",
+      reject: "A",
+      directSyncFetch: true,
+      expectedNext: null,
+      later: (p) => ({ ...p, temperature: 0.7 }),
+    },
+    {
+      name: "warmup-max_completion_tokens-accessor",
+      reject: "A",
+      expectedNext: THINKING_GEAR_REACTION_TOKENS,
+      expectedCalls: 1,
+      expectedWireBudget: null,
+      prepare: (p, inc) => {
+        delete p.max_tokens;
+        Object.defineProperty(p, "max_completion_tokens", {
+          enumerable: true,
+          get() {
+            inc();
+            return 1;
+          },
+        });
+      },
+    },
+    {
+      name: "frozen-explicit-128",
+      reject: "A",
+      expectedNext: THINKING_GEAR_REACTION_TOKENS,
+      expectedWireBudget: 128,
+      prepare: (p) => {
+        Object.freeze(Object.assign(p, { reasoning_budget: 128 }));
+      },
+    },
+    {
+      name: "redirect-308-422",
+      reject: "A",
+      expectedNext: null,
+      serverStep: ({ wireLen }) =>
+        wireLen === 0
+          ? { status: 308, location: "/v1/deployment/chat/completions" }
+          : { status: 422 },
+    },
+    {
+      name: "redirect-307-308-422-chain",
+      reject: "A",
+      expectedNext: null,
+      serverStep: ({ wireLen }) =>
+        wireLen === 0
+          ? { status: 307, location: "/v1/hop1/chat/completions" }
+          : wireLen === 1
+            ? { status: 308, location: "/v1/hop2/chat/completions" }
+            : { status: 422 },
+    },
+    {
+      name: "redirect-outside-basePath-422",
+      reject: "A",
+      expectedNext: THINKING_GEAR_REACTION_TOKENS,
+      serverStep: ({ wireLen }) =>
+        wireLen === 0
+          ? { status: 307, location: "/v2/chat/completions" }
+          : { status: 422 },
+    },
+  ];
+
+  for (const spec of edgeSpecs) {
+    const wire: Array<{ id: string; budget: unknown; status: number }> = [];
+    const errors: unknown[] = [];
+    let aAttempts = 0;
+    const server = createServer((req, res) => {
+      void (async () => {
+        let raw = "";
+        for await (const chunk of req) {
+          raw += String(chunk);
+        }
+        const id = String(req.headers["x-who"] ?? "A");
+        const parsed = JSON.parse(raw) as { reasoning_budget?: unknown };
+        if (id === "A") aAttempts += 1;
+        const step = spec.serverStep
+          ? spec.serverStep({ id, wireLen: wire.length, aAttempts })
+          : { status: id === spec.reject ? 422 : 200 };
+        wire.push({
+          id,
+          budget: parsed.reasoning_budget ?? null,
+          status: step.status,
+        });
+        if (step.status === 307 || step.status === 308) {
+          res.writeHead(step.status, { location: step.location ?? "/v1/next" });
+          res.end();
+        } else if (step.status === 200) {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.end(
+            'data: {"id":"ok","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          );
+        } else {
+          res.writeHead(step.status, {
+            "content-type": "application/json",
+            ...(step.headers ?? {}),
+          });
+          res.end(
+            JSON.stringify({
+              error: { message: "fixture", status: step.status },
+            }),
+          );
+        }
+      })();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const addr = server.address() as AddressInfo;
+    const a = makeGear(makeModel(addr.port));
+    const { h, model } = a;
+    let calls = 0;
+    let atHook = 0;
+    const gearHook = h.before_provider_request;
+    if (!gearHook) throw new Error("missing before_provider_request hook");
+    const fns = spec.makeExtensions
+      ? spec.makeExtensions(gearHook)
+      : [
+          (ev: unknown) => {
+            spec.prepare?.(
+              (ev as { payload: Record<string, unknown> }).payload,
+              () => {
+                calls += 1;
+              },
+            );
+          },
+          gearHook,
+          (ev: unknown) => {
+            atHook = calls;
+            return spec.later?.(
+              (ev as { payload: Record<string, unknown> }).payload,
+            );
+          },
+        ];
+    const runner = makeRunner(model, fns, errors);
+    try {
+      if (spec.directSyncFetch) {
+        const out = await runner.emitBeforeProviderRequest({
+          model: "qwen",
+          messages: [{ role: "user", content: "A" }],
+          max_tokens: 4096,
+        });
+        const res = await fetch(`${String(model.baseUrl)}/chat/completions`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-who": "A" },
+          body: JSON.stringify(out),
+        });
+        await res.text();
+      } else {
+        const msg = await stream(
+          model,
+          { messages: [{ role: "user", content: "A", timestamp: 12345 }] },
+          {
+            apiKey: "fixture",
+            headers: { "x-who": "A" },
+            maxTokens: 4096,
+            reasoningEffort: "high",
+            maxRetries: spec.maxRetries ?? 0,
+            maxRetryDelayMs: 50,
+            fetch: async (...args: Parameters<typeof fetch>) =>
+              spec.onFetch ? spec.onFetch(args, { h, model }) : fetch(...args),
+            onPayload: (p: Record<string, unknown>) =>
+              runner.emitBeforeProviderRequest(p),
+            onResponse: (r: unknown) =>
+              h.after_provider_response?.(r, { model }),
+          },
+        ).result();
+        h.message_start?.({ message: msg }, { model });
+        h.message_end?.({ message: msg }, { model });
+      }
+      expect(errors, `${spec.name} extension errors`).toEqual([]);
+      expect(a.next(), `${spec.name} next budget`).toBe(spec.expectedNext);
+      if (spec.expectedCalls !== undefined) {
+        expect(atHook, `${spec.name} before serialization`).toBe(0);
+        expect(calls, `${spec.name} total evaluations`).toBe(
+          spec.expectedCalls,
+        );
+      }
+      if (spec.expectedWireBudget !== undefined) {
+        expect(wire.at(-1)?.budget, `${spec.name} wire budget`).toBe(
+          spec.expectedWireBudget,
+        );
+      }
+    } finally {
+      h.session_shutdown?.({});
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+}, 60_000);
