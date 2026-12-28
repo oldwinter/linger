@@ -6,6 +6,7 @@ import {
   isSafeOfflineImageUrl,
   sanitizeSvgForOfflineExport,
   stripLingerPreviewScriptsFromHtml,
+  stripLingerPreviewScriptsFromMarkdown,
   stripUnsafeCssUrls,
 } from "./artifact-export-sanitize";
 
@@ -200,5 +201,42 @@ describe("offline artifact export sanitizer security hardening (node fallback)",
     const cleanSvg = sanitizeSvgForOfflineExport(svg);
     expect(cleanSvg).toContain('id="track"');
     expect(cleanSvg).not.toMatch(/<(?:svg:)?mpath\b/iu);
+  });
+
+  it("preserves autolinks and paths after bare < while stripping slash-separated dangerous attributes in node fallback", () => {
+    expect(
+      stripLingerPreviewScriptsFromMarkdown(
+        "Read <https://example.com/guide> and a<b ... docs/guide/2026.md",
+      ),
+    ).toBe("Read <https://example.com/guide> and a<b ... docs/guide/2026.md");
+
+    expect(
+      stripLingerPreviewScriptsFromHtml(
+        "<https://example.com/guide> a<b ... docs/guide/2026.md",
+      ),
+    ).toBe("<https://example.com/guide> a<b ... docs/guide/2026.md");
+
+    const bareLtWithEvil = "a<b docs/guide/2026.md onerror=alert(1)";
+    const cleanBareLt = stripLingerPreviewScriptsFromHtml(bareLtWithEvil);
+    expect(cleanBareLt).toContain("docs/guide/2026.md");
+    expect(cleanBareLt).not.toContain("onerror");
+
+    const slashAttrs =
+      '<img/onerror="alert(1)"/alt="ok"><img/onerror=alert(2) alt="ok2"><img/src="https://evil.example/x.png"/onerror=alert(3)>';
+    const cleanSlash = stripLingerPreviewScriptsFromHtml(slashAttrs);
+    expect(cleanSlash).toContain('alt="ok"');
+    expect(cleanSlash).toContain('alt="ok2"');
+    expect(cleanSlash).not.toContain("onerror");
+    expect(cleanSlash).not.toContain("evil.example");
+  });
+
+  it("strips self-closing forbidden tags before paired tags without eating sibling SVG text in node fallback", () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><mpath/><text>A &amp; B</text><mpath href="https://evil.example/a"></mpath><animate/><text>Keep</text><animate></animate></svg>';
+    const cleanSvg = sanitizeSvgForOfflineExport(svg);
+    expect(cleanSvg).toContain("<text>A &amp; B</text>");
+    expect(cleanSvg).toContain("<text>Keep</text>");
+    expect(cleanSvg).not.toMatch(/<(?:mpath|animate)\b/iu);
+    expect(cleanSvg).not.toContain("evil.example");
   });
 });
