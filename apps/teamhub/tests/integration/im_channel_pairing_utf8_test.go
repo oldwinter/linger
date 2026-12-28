@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
@@ -346,6 +347,19 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				wantBotUsername: "   ",
 				wantBotID:       "990026",
 			},
+			{
+				name:        "node_display_label_nul_with_whitespace_bot_username_succeeds_without_lone_at",
+				customLabel: "",
+				nodeResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "990027",
+					BotUsername:  "   \t ",
+					DisplayLabel: "\x00",
+				},
+				wantDisplay:     "Telegram",
+				wantBotUsername: "   \t ",
+				wantBotID:       "990027",
+			},
 		}
 
 		for _, tc := range fallbackCases {
@@ -409,41 +423,108 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				}
 			})
 		}
+
+		// Untouched identity field bot_username containing NUL is not silently rewritten;
+		// real PostgreSQL jsonb rejects it with SQLSTATE 22P05 instead of forging success.
+		t.Run("nul_bot_username_not_rewritten_and_rejected_by_pg17_22p05", func(t *testing.T) {
+			nulNode := &configurableIMNodeClient{
+				stubIMNodeClient: &stubIMNodeClient{},
+				testResult: imchannel.NodeTestResult{
+					OK:           true,
+					BotID:        "990028",
+					BotUsername:  "\x00",
+					DisplayLabel: "Safe Label",
+				},
+			}
+			nulSvc := imchannel.New(queries, stubIMCollab{}, nil, box, nulNode, nil)
+			_, cfgErr := nulSvc.ConfigureProvider(
+				ctx, tenantID, accountID, humanActorID, "telegram",
+				map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
+				nil,
+			)
+			var pgErr *pgconn.PgError
+			if !errors.As(cfgErr, &pgErr) || pgErr.Code != "22P05" {
+				t.Fatalf("ConfigureProvider with NUL bot_username err = %v, want PG SQLSTATE 22P05", cfgErr)
+			}
+		})
 	})
 
-	// 4. Exercise DingTalk card_template_id exact-256B persistence and fail-closed rejection with zero PG side effects.
+	// 4. Exercise DingTalk card_template_id 256-codepoint contract, blank-on-edit inheritance,
+	// and fail-closed rejection with zero PG side effects.
 	t.Run("dingtalk_card_template_id_contract_and_no_side_effects", func(t *testing.T) {
-		exact256 := strings.Repeat("a", 254) + "\u00e9" // 256 bytes valid UTF-8
 		creds := map[string]any{"client_id": "dt_pg_card", "client_secret": "dt_sec_card"}
+		mixed256 := strings.Repeat("a", 200) + strings.Repeat("\u4e2d", 40) + strings.Repeat("\U0001f680", 16) // 256 runes, 384 bytes
+		mixed257 := mixed256 + "\U0001f680"                                                                    // 257 runes, 388 bytes
 
-		validRes, cfgErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
-			"card_template_id": exact256,
-			"display_label":    "DingTalk Card Valid",
-		})
-		if cfgErr != nil {
-			t.Fatalf("ConfigureProvider(exact 256B card_template_id): %v", cfgErr)
+		validCases := []struct {
+			name string
+			id   string
+		}{
+			{name: "255_ascii_plus_e_acute_256_runes_257_bytes", id: strings.Repeat("a", 255) + "\u00e9"},
+			{name: "100_hanzi_100_runes_300_bytes", id: strings.Repeat("\u4e2d", 100)},
+			{name: "mixed_with_4byte_emoji_256_runes_384_bytes", id: mixed256},
 		}
-		var persistedCard string
-		if scanErr := pool.QueryRow(
-			ctx,
-			`SELECT COALESCE(config_json->>'card_template_id', '') FROM im_channel_bindings WHERE id = $1`,
-			validRes.Binding.ID,
-		).Scan(&persistedCard); scanErr != nil {
-			t.Fatalf("query persisted card_template_id: %v", scanErr)
-		}
-		if persistedCard != exact256 {
-			t.Fatalf("PG persisted card_template_id len=%d, want exact 256B", len(persistedCard))
+
+		var latestBindingID, latestCardID string
+		for _, tc := range validCases {
+			t.Run("accept_and_inherit/"+tc.name, func(t *testing.T) {
+				validRes, cfgErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
+					"card_template_id": tc.id,
+					"display_label":    "DingTalk Card Valid",
+				})
+				if cfgErr != nil {
+					t.Fatalf("ConfigureProvider(%s): %v", tc.name, cfgErr)
+				}
+				var persistedCard string
+				if scanErr := pool.QueryRow(
+					ctx,
+					`SELECT COALESCE(config_json->>'card_template_id', '') FROM im_channel_bindings WHERE id = $1`,
+					validRes.Binding.ID,
+				).Scan(&persistedCard); scanErr != nil {
+					t.Fatalf("query persisted card_template_id (%s): %v", tc.name, scanErr)
+				}
+				if persistedCard != tc.id {
+					t.Fatalf("PG persisted card_template_id (%s) bytes=%d runes=%d, want exact bytes=%d runes=%d",
+						tc.name, len(persistedCard), utf8.RuneCountInString(persistedCard), len(tc.id), utf8.RuneCountInString(tc.id))
+				}
+
+				// Blank-on-edit inherits the >256-byte, <=256-codepoint card_template_id losslessly in PG17.
+				editRes, editErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", map[string]any{
+					"client_id":     "dt_pg_card",
+					"client_secret": "",
+				}, map[string]any{
+					"display_label": "DingTalk Card Inherited",
+				})
+				if editErr != nil {
+					t.Fatalf("ConfigureProvider blank-edit inherit (%s): %v", tc.name, editErr)
+				}
+				var inheritedCard string
+				if scanErr := pool.QueryRow(
+					ctx,
+					`SELECT COALESCE(config_json->>'card_template_id', '') FROM im_channel_bindings WHERE id = $1`,
+					editRes.Binding.ID,
+				).Scan(&inheritedCard); scanErr != nil {
+					t.Fatalf("query inherited card_template_id (%s): %v", tc.name, scanErr)
+				}
+				if inheritedCard != tc.id {
+					t.Fatalf("PG inherited card_template_id (%s) bytes=%d, want exact bytes=%d", tc.name, len(inheritedCard), len(tc.id))
+				}
+				latestBindingID = editRes.Binding.ID
+				latestCardID = tc.id
+			})
 		}
 
 		for _, tc := range []struct {
 			name string
 			id   string
 		}{
-			{name: "255_ascii_plus_e_acute_257b", id: strings.Repeat("a", 255) + "\u00e9"},
+			{name: "257_ascii_runes", id: strings.Repeat("c", 257)},
+			{name: "257_mixed_runes_with_4byte_emoji", id: mixed257},
 			{name: "nul_byte", id: "tpl\x00pg"},
 			{name: "invalid_utf8", id: "tpl\xffpg"},
+			{name: "control_char", id: "tpl\npg"},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
+			t.Run("reject_no_side_effects/"+tc.name, func(t *testing.T) {
 				if _, err := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
 					"card_template_id": tc.id,
 				}); !errors.Is(err, imchannel.ErrInvalid) {
@@ -459,9 +540,9 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				).Scan(&currentID, &currentCard); scanErr != nil {
 					t.Fatalf("query dingtalk binding after rejected %s: %v", tc.name, scanErr)
 				}
-				if currentID != validRes.Binding.ID || currentCard != exact256 {
-					t.Fatalf("rejected %s mutated PG binding: id=%q (want %q), cardLen=%d (want 256)",
-						tc.name, currentID, validRes.Binding.ID, len(currentCard))
+				if currentID != latestBindingID || currentCard != latestCardID {
+					t.Fatalf("rejected %s mutated PG binding: id=%q (want %q), cardBytes=%d (want %d)",
+						tc.name, currentID, latestBindingID, len(currentCard), len(latestCardID))
 				}
 			})
 		}

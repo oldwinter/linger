@@ -43,7 +43,7 @@ const (
 	slackBotTokenMaxLen                = 512
 	dingTalkClientIDMaxLen             = 256
 	dingTalkClientSecretMaxLen         = 512
-	dingTalkCardTemplateMaxLen         = 256
+	dingTalkCardTemplateMaxLen         = 256 // Unicode code points (OpenAPI maxLength: 256)
 	selfHostedURLMaxLen                = 2048
 	matrixTokenMaxLen                  = 4096
 	mattermostTokenMaxLen              = 4096
@@ -375,7 +375,7 @@ func normalizeDingTalkConfig(raw map[string]any) (map[string]any, error) {
 		}
 		value = strings.TrimSpace(value)
 		if value != "" {
-			if hasInvalidIMString(value) || !isValidDingTalkCredential(value, dingTalkCardTemplateMaxLen) {
+			if !isValidDingTalkCardTemplateID(value) {
 				return nil, fmt.Errorf("%w: card_template_id is invalid", ErrInvalid)
 			}
 			out["card_template_id"] = value
@@ -403,6 +403,18 @@ func normalizeDingTalkConfig(raw map[string]any) (map[string]any, error) {
 
 func isValidDingTalkCredential(value string, maxLen int) bool {
 	if value == "" || len(value) > maxLen {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidDingTalkCardTemplateID(value string) bool {
+	if value == "" || hasInvalidIMString(value) || utf8.RuneCountInString(value) > dingTalkCardTemplateMaxLen {
 		return false
 	}
 	for _, r := range value {

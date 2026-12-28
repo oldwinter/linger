@@ -329,6 +329,8 @@ func TestProviderDisplayLabelUTF8BoundaryTruncationAndIdempotence(t *testing.T) 
 	t.Run("dingtalk_preserves_control_char_and_type_checks_and_card_template", func(t *testing.T) {
 		t.Parallel()
 		desc, _ := LookupProvider("dingtalk")
+		mixed256 := strings.Repeat("a", 200) + strings.Repeat("\u4e2d", 40) + strings.Repeat("\U0001f680", 16) // 256 runes, 384 bytes
+		mixed257 := mixed256 + "\U0001f680"                                                                    // 257 runes, 388 bytes
 		for _, bad := range []map[string]any{
 			{"display_label": "bot\nname"},
 			{"display_label": "bot\x00name"},
@@ -338,7 +340,7 @@ func TestProviderDisplayLabelUTF8BoundaryTruncationAndIdempotence(t *testing.T) 
 			{"card_template_id": "tpl\x00bad"},
 			{"card_template_id": "tpl\xffbad"},
 			{"card_template_id": strings.Repeat("c", dingTalkCardTemplateMaxLen+1)},
-			{"card_template_id": strings.Repeat("a", dingTalkCardTemplateMaxLen-1) + "\u00e9"},
+			{"card_template_id": mixed257},
 			{"card_template_id": 123},
 		} {
 			if _, err := desc.NormalizeConfig(bad); !errors.Is(err, ErrInvalid) {
@@ -346,16 +348,20 @@ func TestProviderDisplayLabelUTF8BoundaryTruncationAndIdempotence(t *testing.T) 
 			}
 		}
 
-		// Valid card_template_id values up to 256 bytes are accepted verbatim without losing bytes.
-		exactASCII := strings.Repeat("c", dingTalkCardTemplateMaxLen)
-		exactUTF8 := strings.Repeat("a", dingTalkCardTemplateMaxLen-2) + "\u00e9" // 256 bytes
+		// OpenAPI DingTalkChannelConfig.card_template_id maxLength=256 counts Unicode code points.
+		// Valid values up to 256 code points are accepted verbatim without losing any bytes.
+		exactASCII256 := strings.Repeat("c", dingTalkCardTemplateMaxLen)
+		ascii255EAcute := strings.Repeat("a", dingTalkCardTemplateMaxLen-1) + "\u00e9" // 256 runes, 257 bytes
+		hanzi100 := strings.Repeat("\u4e2d", 100)                                      // 100 runes, 300 bytes
 		for _, tc := range []struct {
 			name  string
 			input string
 			want  string
 		}{
-			{name: "exact_256_ascii", input: exactASCII, want: exactASCII},
-			{name: "exact_256_utf8", input: exactUTF8, want: exactUTF8},
+			{name: "exact_256_ascii", input: exactASCII256, want: exactASCII256},
+			{name: "255_ascii_plus_e_acute_256_runes_257_bytes", input: ascii255EAcute, want: ascii255EAcute},
+			{name: "100_hanzi_100_runes_300_bytes", input: hanzi100, want: hanzi100},
+			{name: "mixed_with_4byte_emoji_256_runes_384_bytes", input: mixed256, want: mixed256},
 			{name: "trimmed_valid", input: "  tpl_exact  ", want: "tpl_exact"},
 		} {
 			cfg, err := desc.NormalizeConfig(map[string]any{"card_template_id": tc.input})
@@ -491,13 +497,13 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 				wantBotID:       "bot_107b",
 			},
 			{
-				name:            "nul_invalid_bot_username_never_produces_lone_at_or_nul",
+				name:            "node_label_nul_and_whitespace_bot_username_falls_back_to_provider_default",
 				customLabel:     "",
 				nodeLabel:       "\x00",
 				botID:           "bot_108",
-				botUsername:     "\x00\xff",
+				botUsername:     "   ",
 				wantDisplay:     "Telegram",
-				wantBotUsername: "\x00\ufffd", // json.Marshal encodes untouched raw 0xff as U+FFFD while preserving 0x00
+				wantBotUsername: "   ",
 				wantBotID:       "bot_108",
 			},
 			{
@@ -563,6 +569,35 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 		}
 	})
 
+	// Test pure display-label fallback sanitization for NUL/invalid botUsername separately
+	// from ConfigureProvider persistence, because PostgreSQL jsonb rejects untouched NUL
+	// bot_username with SQLSTATE 22P05.
+	t.Run("resolve_configured_display_label_pure_sanitization", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			custom      string
+			nodeLabel   string
+			botUsername string
+			provider    string
+			want        string
+		}{
+			{name: "nul_only_bot_username_skips_at", nodeLabel: "\x00", botUsername: "\x00", provider: "Telegram", want: "Telegram"},
+			{name: "nul_and_invalid_utf8_bot_username_skips_at", nodeLabel: "\x00\xff", botUsername: "\x00\xff", provider: "Telegram", want: "Telegram"},
+			{name: "invalid_utf8_only_bot_username_skips_at", botUsername: "\xff\xfe", provider: "Telegram", want: "Telegram"},
+			{name: "bot_username_with_embedded_nul_sanitized_for_display_only", botUsername: "\x00alice\xff", provider: "Telegram", want: "@alice"},
+			{name: "whitespace_only_bot_username_skips_at", botUsername: "  \t\n ", provider: "Telegram", want: "Telegram"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got := resolveConfiguredDisplayLabel(tc.custom, tc.nodeLabel, tc.botUsername, tc.provider)
+				if got != tc.want || !utf8.ValidString(got) || strings.ContainsRune(got, 0) || len(got) > imChannelDisplayLabelMaxBytes {
+					t.Fatalf("resolveConfiguredDisplayLabel = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
 	t.Run("dingtalk_invalid_card_template_id_has_no_persistence_or_side_effects", func(t *testing.T) {
 		t.Parallel()
 		box := testSecretBox(t)
@@ -585,9 +620,11 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 		fn := &fakeNode{testResult: NodeTestResult{OK: true, BotID: "cli_orig", BotUsername: "cli_orig"}}
 		svc := New(fs, &fakeCollab{}, &fakeDecisions{}, box, fn, nil)
 
+		mixed256 := strings.Repeat("a", 200) + strings.Repeat("\u4e2d", 40) + strings.Repeat("\U0001f680", 16) // 256 runes, 384 bytes
+		mixed257 := mixed256 + "\U0001f680"                                                                    // 257 runes, 388 bytes
 		invalidIDs := []string{
-			strings.Repeat("a", dingTalkCardTemplateMaxLen-1) + "\u00e9", // 255 ASCII + 2-byte e-acute = 257B
-			strings.Repeat("c", dingTalkCardTemplateMaxLen+1),            // 257B ASCII
+			strings.Repeat("c", dingTalkCardTemplateMaxLen+1), // 257 ASCII runes
+			mixed257, // 257 mixed runes including 4-byte emoji
 			"tpl\x00nul",
 			"tpl\xffinvalid",
 			"tpl\nctrl",
@@ -595,10 +632,10 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 		creds := map[string]any{"client_id": "cli_orig", "client_secret": "sec_orig"}
 		for _, badID := range invalidIDs {
 			if _, err := svc.TestProvider(context.Background(), "dingtalk", creds, map[string]any{"card_template_id": badID}); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("TestProvider(card_template_id len=%d) err = %v, want ErrInvalid", len(badID), err)
+				t.Fatalf("TestProvider(card_template_id runes=%d bytes=%d) err = %v, want ErrInvalid", utf8.RuneCountInString(badID), len(badID), err)
 			}
 			if _, err := svc.ConfigureProvider(context.Background(), "ten_1", "acc_1", "act_1", "dingtalk", creds, map[string]any{"card_template_id": badID}); !errors.Is(err, ErrInvalid) {
-				t.Fatalf("ConfigureProvider(card_template_id len=%d) err = %v, want ErrInvalid", len(badID), err)
+				t.Fatalf("ConfigureProvider(card_template_id runes=%d bytes=%d) err = %v, want ErrInvalid", utf8.RuneCountInString(badID), len(badID), err)
 			}
 		}
 
@@ -615,18 +652,40 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 			t.Fatalf("existing DingTalk binding mutated on rejected card_template_id: %+v", fs.bindings)
 		}
 
-		// Valid 256-byte card_template_id succeeds without losing any bytes.
-		exact256 := strings.Repeat("a", dingTalkCardTemplateMaxLen-2) + "\u00e9"
-		res, err := svc.ConfigureProvider(context.Background(), "ten_1", "acc_1", "act_1", "dingtalk", creds, map[string]any{"card_template_id": exact256})
-		if err != nil {
-			t.Fatalf("ConfigureProvider(exact 256B card_template_id): %v", err)
+		// Valid >256-byte, <=256-codepoint IDs persist verbatim and survive blank-on-edit inheritance losslessly.
+		validIDs := []struct {
+			name string
+			id   string
+		}{
+			{name: "255_ascii_plus_e_acute_256_runes_257_bytes", id: strings.Repeat("a", dingTalkCardTemplateMaxLen-1) + "\u00e9"},
+			{name: "100_hanzi_100_runes_300_bytes", id: strings.Repeat("\u4e2d", 100)},
+			{name: "mixed_with_4byte_emoji_256_runes_384_bytes", id: mixed256},
 		}
-		var persistedCfg map[string]any
-		if err := json.Unmarshal(fs.bindings[res.Binding.ID].ConfigJson, &persistedCfg); err != nil {
-			t.Fatalf("unmarshal persisted DingTalk config: %v", err)
-		}
-		if persistedCard, _ := persistedCfg["card_template_id"].(string); persistedCard != exact256 {
-			t.Fatalf("persisted card_template_id = %q (len=%d), want exact 256B %q", persistedCard, len(persistedCard), exact256)
+		for _, tc := range validIDs {
+			res, err := svc.ConfigureProvider(context.Background(), "ten_1", "acc_1", "act_1", "dingtalk", creds, map[string]any{"card_template_id": tc.id})
+			if err != nil {
+				t.Fatalf("ConfigureProvider(%s): %v", tc.name, err)
+			}
+			var persistedCfg map[string]any
+			if err := json.Unmarshal(fs.bindings[res.Binding.ID].ConfigJson, &persistedCfg); err != nil {
+				t.Fatalf("unmarshal persisted DingTalk config (%s): %v", tc.name, err)
+			}
+			if persistedCard, _ := persistedCfg["card_template_id"].(string); persistedCard != tc.id {
+				t.Fatalf("persisted card_template_id (%s) = %q (bytes=%d), want exact %q (bytes=%d)", tc.name, persistedCard, len(persistedCard), tc.id, len(tc.id))
+			}
+
+			// Blank-on-edit inheritance preserves the >256-byte, <=256-codepoint card_template_id losslessly.
+			editRes, err := svc.ConfigureProvider(context.Background(), "ten_1", "acc_1", "act_1", "dingtalk", map[string]any{"client_id": "cli_orig", "client_secret": ""}, map[string]any{"display_label": "Edited DingTalk"})
+			if err != nil {
+				t.Fatalf("ConfigureProvider blank-edit inherit (%s): %v", tc.name, err)
+			}
+			var inheritedCfg map[string]any
+			if err := json.Unmarshal(fs.bindings[editRes.Binding.ID].ConfigJson, &inheritedCfg); err != nil {
+				t.Fatalf("unmarshal inherited DingTalk config (%s): %v", tc.name, err)
+			}
+			if inheritedCard, _ := inheritedCfg["card_template_id"].(string); inheritedCard != tc.id {
+				t.Fatalf("inherited card_template_id (%s) = %q (bytes=%d), want exact %q (bytes=%d)", tc.name, inheritedCard, len(inheritedCard), tc.id, len(tc.id))
+			}
 		}
 	})
 }
