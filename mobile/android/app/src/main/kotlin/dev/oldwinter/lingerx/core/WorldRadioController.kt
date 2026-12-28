@@ -106,6 +106,8 @@ internal class WorldRadioPlaybackCoordinator(
     private var bridgePausedGeneration: Long = 0L
     private var bridgePausedAtPlayWhenReadySeq: Long = 0L
     private var pausedByAudioSuppression: Boolean = false
+    private var dispatchedStartupGeneration: Long = 0L
+    private var dispatchedStartupRetryAttempt: Int = 0
     private var supersededErrorSeqForActiveGen: Long = 0L
     private var armedWatchdogKey: WorldRadioWatchdogKey? = null
     private var nextWatchdogAlarmId: Long = 1L
@@ -127,6 +129,8 @@ internal class WorldRadioPlaybackCoordinator(
         bridgePausedGeneration = 0L
         bridgePausedAtPlayWhenReadySeq = 0L
         pausedByAudioSuppression = false
+        dispatchedStartupGeneration = 0L
+        dispatchedStartupRetryAttempt = 0
         supersededErrorSeqForActiveGen = 0L
     }
 
@@ -279,6 +283,8 @@ internal class WorldRadioPlaybackCoordinator(
         cancelWatchdogInternal()
         pendingPlayStation = null
         pendingPlayGeneration = null
+        dispatchedStartupGeneration = 0L
+        dispatchedStartupRetryAttempt = 0
         val mc = cachedController
         if (mc != null && mc.isConnected && activeStreamGeneration > 0L) {
             val currentBus = WorldRadioPlaybackBus.state.value
@@ -350,6 +356,8 @@ internal class WorldRadioPlaybackCoordinator(
         originalGeneration: Long,
         bus: WorldRadioPlaybackBus.ServiceState,
     ) {
+        dispatchedStartupGeneration = 0L
+        dispatchedStartupRetryAttempt = 0
         invalidateControllerForReset(bus.resetGeneration)
         val pendingGen = pendingPlayGeneration
         if (pendingGen != null && pendingGen <= bus.resetGeneration) {
@@ -469,6 +477,23 @@ internal class WorldRadioPlaybackCoordinator(
                 !pausedByAudioSuppression &&
                 !resumeSupersededUiPause)
 
+        // Clear dispatched startup tracking on any pause, Air-Gap, generation mismatch, or once
+        // the active stream reaches READY/PLAYING/ENDED; keep it intact across OFFLINE_BLOCKED
+        // so brief offline blips during unacknowledged startup restore BUFFERING + a fresh watchdog.
+        if (dispatchedStartupGeneration != expectedGen ||
+            curState.airGappedMode ||
+            effectivelyPaused ||
+            bridgePauseActive ||
+            (matchingActiveBus && (bus.explicitPaused || bus.lastExplicitPauseSeq > 0L)) ||
+            (matchingActiveBus &&
+                (bus.isPlaying ||
+                    bus.playbackState == androidx.media3.common.Player.STATE_READY ||
+                    bus.playbackState == androidx.media3.common.Player.STATE_ENDED))
+        ) {
+            dispatchedStartupGeneration = 0L
+            dispatchedStartupRetryAttempt = 0
+        }
+
         // 3. Evaluate unseen error sequence for the active, non-paused stream BEFORE provisional
         //    reconnect IDLE or stale UI PAUSED can hide a conflated resume + error.
         //    - Paused errors (lastErrorExplicitPaused == true) are ALWAYS consumed without skipping.
@@ -521,6 +546,8 @@ internal class WorldRadioPlaybackCoordinator(
                 activeStreamGeneration = expectedGen,
                 pausedGeneration = pausedGeneration,
                 effectivelyPaused = effectivelyPaused,
+                dispatchedStartupGeneration = dispatchedStartupGeneration,
+                dispatchedStartupRetryAttempt = dispatchedStartupRetryAttempt,
             )
         }
         pausedByAudioSuppression = committed.playbackStatus == WorldRadioPlaybackStatus.PAUSED &&
@@ -598,6 +625,8 @@ internal class WorldRadioPlaybackCoordinator(
         if (released || expectedGeneration <= 0L || expectedGeneration != activeStreamGeneration) return
         if (isEffectivelyPausedFor(expectedGeneration, WorldRadioPlaybackBus.state.value)) return
         cancelWatchdogInternal()
+        dispatchedStartupGeneration = 0L
+        dispatchedStartupRetryAttempt = 0
         val st = stateFlow.value
         if (st.ambientPlaying) return
         val failed = st.currentStation ?: return
@@ -811,6 +840,8 @@ internal class WorldRadioPlaybackCoordinator(
                 cachedControllerGeneration = cachedControllerGeneration.coerceAtLeast(streamGeneration)
                 pendingPlayStation = null
                 pendingPlayGeneration = null
+                dispatchedStartupGeneration = streamGeneration
+                dispatchedStartupRetryAttempt = stateFlow.value.retryAttempt
                 existing.playStation(station, streamGeneration)
                 return
             }
@@ -902,6 +933,12 @@ internal class WorldRadioPlaybackCoordinator(
             if (!currentState.isOnline) {
                 retireUnplayedRequestAsOffline(preserveAmbient = false)
             } else {
+                dispatchedStartupGeneration = targetGen
+                dispatchedStartupRetryAttempt = currentState.retryAttempt
+                armWatchdogIfChanged(
+                    station = targetStation,
+                    key = WorldRadioWatchdogKey(generation = targetGen, pauseAckSeq = 0L, supersededErrorSeq = 0L),
+                )
                 handle.playStation(targetStation, targetGen)
             }
         }

@@ -616,6 +616,8 @@ object WorldRadioPlaybackMachine {
         activeStreamGeneration: Long,
         pausedGeneration: Long = 0L,
         effectivelyPaused: Boolean = false,
+        dispatchedStartupGeneration: Long = 0L,
+        dispatchedStartupRetryAttempt: Int = 0,
     ): WorldRadioUiState {
         if (state.ambientPlaying) return state
 
@@ -665,6 +667,14 @@ object WorldRadioPlaybackMachine {
         val isGenerationPaused = effectivelyPaused ||
             (pausedGeneration > 0L && pausedGeneration == activeStreamGeneration) ||
             (bus.explicitPaused && !bus.playWhenReady)
+        val awaitingDispatchedStartup = !isGenerationPaused &&
+            state.playbackStatus != WorldRadioPlaybackStatus.ERROR &&
+            dispatchedStartupGeneration > 0L &&
+            dispatchedStartupGeneration == activeStreamGeneration &&
+            !bus.isPlaying &&
+            !bus.explicitPaused &&
+            (bus.playbackState == androidx.media3.common.Player.STATE_IDLE ||
+                (bus.playbackState == androidx.media3.common.Player.STATE_BUFFERING && !bus.playWhenReady))
         val mappedStatus = when {
             isGenerationPaused -> WorldRadioPlaybackStatus.PAUSED
             bus.isPlaying -> WorldRadioPlaybackStatus.PLAYING
@@ -672,6 +682,7 @@ object WorldRadioPlaybackMachine {
                 WorldRadioPlaybackStatus.BUFFERING
             bus.playbackState == androidx.media3.common.Player.STATE_READY && !bus.isPlaying ->
                 WorldRadioPlaybackStatus.PAUSED
+            awaitingDispatchedStartup -> WorldRadioPlaybackStatus.BUFFERING
             else -> state.playbackStatus
         }
         val netMode = when (mappedStatus) {
@@ -690,22 +701,29 @@ object WorldRadioPlaybackMachine {
             bus.icyTitle.isNotBlank() -> bus.icyTitle
             else -> state.icyTitle
         }
+        val activeStartupBuffering = mappedStatus == WorldRadioPlaybackStatus.BUFFERING &&
+            dispatchedStartupGeneration > 0L &&
+            dispatchedStartupGeneration == activeStreamGeneration
+        val nextRetryAttempt = when {
+            mappedStatus == WorldRadioPlaybackStatus.PLAYING ||
+                mappedStatus == WorldRadioPlaybackStatus.PAUSED -> 0
+            activeStartupBuffering -> maxOf(state.retryAttempt, dispatchedStartupRetryAttempt)
+            else -> state.retryAttempt
+        }
+        val nextReason = when {
+            mappedStatus == WorldRadioPlaybackStatus.PLAYING ||
+                mappedStatus == WorldRadioPlaybackStatus.PAUSED -> WorldRadioPlaybackReason.NONE
+            activeStartupBuffering -> if (nextRetryAttempt > 0) {
+                WorldRadioPlaybackReason.STREAM_RETRYING
+            } else {
+                WorldRadioPlaybackReason.NONE
+            }
+            else -> state.playbackReason
+        }
         return state.copy(
             playbackStatus = mappedStatus,
-            playbackReason = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING ||
-                mappedStatus == WorldRadioPlaybackStatus.PAUSED
-            ) {
-                WorldRadioPlaybackReason.NONE
-            } else {
-                state.playbackReason
-            },
-            retryAttempt = if (mappedStatus == WorldRadioPlaybackStatus.PLAYING ||
-                mappedStatus == WorldRadioPlaybackStatus.PAUSED
-            ) {
-                0
-            } else {
-                state.retryAttempt
-            },
+            playbackReason = nextReason,
+            retryAttempt = nextRetryAttempt,
             icyTitle = nextIcy,
             networkMode = netMode,
         )
