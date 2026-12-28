@@ -71,7 +71,7 @@ func TestWindowsProcessLivenessThreeStateConservativeAccessDenied(t *testing.T) 
 }
 
 func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) {
-	t.Run("crash_recovery_restores_exact_baseline_and_skips_unknown_or_live_owners", func(t *testing.T) {
+	t.Run("crash_recovery_restores_exact_baseline_and_never_latches_on_unknown_or_error", func(t *testing.T) {
 		journalDir := useIsolatedWindowsJournalDir(t)
 		root := t.TempDir()
 		runtimeHome := filepath.Join(root, "rh-crash")
@@ -133,7 +133,12 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		}
 		windowsSealMu.Unlock()
 
-		// First test ERROR_ACCESS_DENIED -> windowsProcessUnknown -> MUST SKIP!
+		// 1. ERROR_ACCESS_DENIED -> windowsProcessUnknown -> MUST SKIP AND MUST NOT LATCH DONE!
+		normDir := normalizeWindowsSealPath(journalDir)
+		windowsJournalRecoveryMu.Lock()
+		delete(windowsJournalRecoveredDir, normDir)
+		windowsJournalRecoveryMu.Unlock()
+
 		origOpen := openWindowsProcessForLivenessFn
 		openWindowsProcessForLivenessFn = func(uint32) (windows.Handle, error) {
 			return 0, windows.ERROR_ACCESS_DENIED
@@ -141,33 +146,48 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		for _, rec := range records {
 			_ = os.Remove(store.entryPath(rec.filename))
 			entry := rec.entry
-			entry.Owners = []windowsACLLeaseJournalOwner{{PID: 77777, CreationTime: 55555, InstanceID: "elevated"}}
-			if _, _, _, _, werr := store.registerOwner(entry, entry.Owners[0], nil); werr != nil {
+			mode := windowsSealModeReadOnly.String()
+			if entry.IsDir {
+				mode = windowsSealModeParentPin.String()
+			}
+			unknownOwner := windowsACLLeaseJournalOwner{PID: 77777, CreationTime: 55555, InstanceID: "elevated", Mode: mode}
+			if _, werr := store.registerOwner(entry, unknownOwner, nil); werr != nil {
 				openWindowsProcessForLivenessFn = origOpen
 				t.Fatalf("seed unknown-owner journal: %v", werr)
 			}
 		}
-		unknownSummary, unknownErr := recoverWindowsACLLeasesFromDir(journalDir)
+		if err := ensureWindowsACLJournalRecovered(); err != nil {
+			openWindowsProcessForLivenessFn = origOpen
+			t.Fatalf("ensureWindowsACLJournalRecovered(unknown) unexpected err: %v", err)
+		}
 		openWindowsProcessForLivenessFn = origOpen
-		if unknownErr != nil || unknownSummary.SkippedUnknownOwner != 3 || unknownSummary.Recovered != 0 {
-			t.Fatalf("ERROR_ACCESS_DENIED must skip all 3 entries: summary=%+v err=%v", unknownSummary, unknownErr)
+
+		windowsJournalRecoveryMu.Lock()
+		_, latchedOnUnknown := windowsJournalRecoveredDir[normDir]
+		windowsJournalRecoveryMu.Unlock()
+		if latchedOnUnknown {
+			t.Fatal("ensureWindowsACLJournalRecovered latched done=true despite windowsProcessUnknown owners")
 		}
 		if writeErr := os.WriteFile(settings, []byte(`{"bypass":true}`), 0o600); writeErr == nil {
 			t.Fatal("settings.json became writable after ERROR_ACCESS_DENIED unknown-owner recovery pass")
 		}
 
-		// Now rewrite owners to dead / PID-reused generations and prove retryable
+		// 2. Now rewrite owners to dead / PID-reused generations and prove retryable
 		// ensureWindowsACLJournalRecovered does NOT latch done on transient error!
 		for i, rec := range records {
 			_ = os.Remove(store.entryPath(rec.filename))
 			entry := rec.entry
+			mode := windowsSealModeReadOnly.String()
+			if entry.IsDir {
+				mode = windowsSealModeParentPin.String()
+			}
 			var deadOwner windowsACLLeaseJournalOwner
 			if i == 0 {
-				deadOwner = windowsACLLeaseJournalOwner{PID: selfOwner.PID, CreationTime: selfOwner.CreationTime - 1, InstanceID: "reused-self"}
+				deadOwner = windowsACLLeaseJournalOwner{PID: selfOwner.PID, CreationTime: selfOwner.CreationTime - 1, InstanceID: "reused-self", Mode: mode}
 			} else {
-				deadOwner = windowsACLLeaseJournalOwner{PID: 999999, CreationTime: 1, InstanceID: "dead-peer"}
+				deadOwner = windowsACLLeaseJournalOwner{PID: 999999, CreationTime: 1, InstanceID: "dead-peer", Mode: mode}
 			}
-			if _, _, _, _, werr := store.registerOwner(entry, deadOwner, nil); werr != nil {
+			if _, werr := store.registerOwner(entry, deadOwner, nil); werr != nil {
 				t.Fatalf("seed dead-owner journal %s: %v", entry.CanonicalPath, werr)
 			}
 		}
@@ -186,12 +206,6 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 			return origRestoreFn(handle, cleanPath, origSDDL, wasProtected)
 		}
 		t.Cleanup(func() { restoreWindowsDACLHandleFn = origRestoreFn })
-
-		// Reset recovered latch so ensureWindowsACLJournalRecovered runs fresh.
-		normDir := normalizeWindowsSealPath(journalDir)
-		windowsJournalRecoveryMu.Lock()
-		delete(windowsJournalRecoveredDir, normDir)
-		windowsJournalRecoveryMu.Unlock()
 
 		firstErr := ensureWindowsACLJournalRecovered()
 		if !errors.Is(firstErr, transientErr) {
@@ -230,7 +244,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		journalDir := useIsolatedWindowsJournalDir(t)
 		store := openWindowsACLJournalStore(journalDir)
 		root := t.TempDir()
-		deadOwner := windowsACLLeaseJournalOwner{PID: 999998, CreationTime: 1, InstanceID: "dead"}
+		deadOwner := windowsACLLeaseJournalOwner{PID: 999998, CreationTime: 1, InstanceID: "dead", Mode: "read-only"}
 
 		// 1. Replacement file with a different NTFS File-ID must never be mutated.
 		replaced := filepath.Join(root, "replaced.json")
@@ -238,7 +252,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 			t.Fatal(err)
 		}
 		origReplacedDACL := captureExactDACL(t, replaced)
-		if _, _, _, _, err := store.registerOwner(windowsACLJournalEntry{
+		if _, err := store.registerOwner(windowsACLJournalEntry{
 			CanonicalPath:      replaced,
 			NormalizedPath:     normalizeWindowsSealPath(replaced),
 			IsDir:              false,
@@ -261,7 +275,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		if out, err := exec.Command("cmd.exe", "/c", "mklink", "/J", junctionDir, outsideDir).CombinedOutput(); err != nil {
 			t.Fatalf("mklink /J failed: %v (%s)", err, out)
 		}
-		if _, _, _, _, err := store.registerOwner(windowsACLJournalEntry{
+		if _, err := store.registerOwner(windowsACLJournalEntry{
 			CanonicalPath:      junctionDir,
 			NormalizedPath:     normalizeWindowsSealPath(junctionDir),
 			IsDir:              true,
@@ -285,8 +299,8 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		assertExactDACLEqual(t, "outside junction target untouched", origOutsideDACL, captureExactDACL(t, outsideDir))
 
 		// 3. Direct invalid/zero File-ID refused on both persist and restore.
-		if _, _, _, _, _, _, err := persistWindowsACLJournalBaseline(replaced, normalizeWindowsSealPath(replaced), false, windowsFileIdentity{}, true, "D:", false); !errors.Is(err, errInvalidWindowsFileIdentity) {
-			t.Fatalf("persistWindowsACLJournalBaseline(zero File-ID) = %v, want errInvalidWindowsFileIdentity", err)
+		if _, err := persistWindowsACLJournalBaselineWithCapture(0, replaced, normalizeWindowsSealPath(replaced), false, windowsFileIdentity{}, true, windowsSealModeReadOnly); !errors.Is(err, errInvalidWindowsFileIdentity) {
+			t.Fatalf("persistWindowsACLJournalBaselineWithCapture(zero File-ID) = %v, want errInvalidWindowsFileIdentity", err)
 		}
 		if outcome, err := restoreJournalEntryOnWindowsLocked(windowsACLJournalEntry{
 			CanonicalPath:      replaced,
@@ -347,7 +361,6 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		if rem, _ := store.listEntries(); len(rem) != 1 {
 			t.Fatalf("expected journal entry RETAINED when baseline unverifiable, got %d entries", len(rem))
 		}
-		// Clean up retained entry for hygiene.
 		verifyWindowsBaselineHandleFn = origVerify
 		applyWindowsSDDLToHandleFn = origApply
 		for _, r := range func() []windowsACLJournalRecord { recs, _ := store.listEntries(); return recs }() {
@@ -371,6 +384,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		for _, r := range func() []windowsACLJournalRecord { recs, _ := store.listEntries(); return recs }() {
 			_ = os.Remove(store.entryPath(r.filename))
 		}
+
 		// Case D: failed initial SetSecurityInfo when a live peer ALREADY owns
 		// the journal entry removes only our owner and NEVER touches on-disk DACL.
 		peerFile := filepath.Join(root, "peer-active.json")
@@ -383,8 +397,8 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		}
 		peerFID := peerTarget.fileID
 		peerTarget.Close()
-		livePeer := windowsACLLeaseJournalOwner{PID: 65432, CreationTime: 777777, InstanceID: "live-peer"}
-		_, peerFn, _, _, err := store.registerOwner(windowsACLJournalEntry{
+		livePeer := windowsACLLeaseJournalOwner{PID: 65432, CreationTime: 777777, InstanceID: "live-peer", Mode: "read-only"}
+		peerReg, err := store.registerOwner(windowsACLJournalEntry{
 			CanonicalPath:      peerFile,
 			NormalizedPath:     normalizeWindowsSealPath(peerFile),
 			IsDir:              false,
@@ -419,7 +433,7 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		if verifyCalled {
 			t.Fatal("failed initial rollback must not touch on-disk DACL while live peer owns lease")
 		}
-		gotPeerEntry, err := store.readEntryFile(peerFn)
+		gotPeerEntry, err := store.readEntryFile(peerReg.filename)
 		if err != nil {
 			t.Fatalf("live peer journal missing after failed local seal: %v", err)
 		}
@@ -429,6 +443,6 @@ func TestWindowsACLJournalPersistenceRetryableRecoveryAndLiveNTFS(t *testing.T) 
 		windowsProcessLivenessFn = origLiveness
 		verifyWindowsBaselineHandleFn = origVerify
 		applyWindowsSDDLToHandleFn = origApply
-		_ = os.Remove(store.entryPath(peerFn))
+		_ = os.Remove(store.entryPath(peerReg.filename))
 	})
 }

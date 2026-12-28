@@ -75,6 +75,7 @@ func assertUnreadableDirOutcome(t *testing.T, label string, applyPaths []string,
 }
 
 func TestWindowsSandboxUnreadableDirectoryWithWritableChildFailsClosed(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	sid, err := privatefs.CurrentSID()
 	if err != nil {
 		t.Fatalf("CurrentSID: %v", err)
@@ -134,6 +135,7 @@ func TestWindowsSandboxUnreadableDirectoryWithWritableChildFailsClosed(t *testin
 }
 
 func TestWindowsSandboxAccessDeniedInspectionAndTraversalAlwaysFailClosed(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	goodFile := filepath.Join(root, "good.txt")
 	if err := os.WriteFile(goodFile, []byte("good"), 0o600); err != nil {

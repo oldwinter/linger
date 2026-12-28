@@ -18,20 +18,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestMain(m *testing.M) {
-	// Isolate the persistent Windows ACL lease journal inside a disposable temp
-	// directory so no sandbox test reads or writes the user profile journal.
-	tmpDir, err := os.MkdirTemp("", "linger-sandbox-win-journal-*")
-	if err != nil {
-		os.Exit(2)
-	}
-	prev := ConfigureWindowsACLJournalDir(filepath.Join(tmpDir, "acl-journal"))
-	code := m.Run()
-	ConfigureWindowsACLJournalDir(prev)
-	_ = os.RemoveAll(tmpDir)
-	os.Exit(code)
-}
-
 type testACEEntry struct {
 	AceType  uint8
 	AceFlags uint8
@@ -273,6 +259,7 @@ func restoreTestFullControl(path, sidStr string, isDir bool) error {
 }
 
 func TestWindowsSandboxProbeAndReadOnlyDACLSeal(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	capability := Probe()
 	if !capability.Available || capability.Backend != BackendWindowsACLJob {
 		t.Fatalf("Probe() = %+v, want available %q", capability, BackendWindowsACLJob)
@@ -320,6 +307,7 @@ func TestWindowsSandboxProbeAndReadOnlyDACLSeal(t *testing.T) {
 }
 
 func TestWindowsSandboxSealsExecutableWithExecuteRightsAndRestoresOriginalACL(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := filepath.Join(t.TempDir(), "Program Space")
 	binPath := filepath.Join(root, "runtime.exe")
 	copyCurrentBinary(t, binPath)
@@ -374,6 +362,7 @@ func TestWindowsSandboxSealsExecutableWithExecuteRightsAndRestoresOriginalACL(t 
 }
 
 func TestWindowsSandboxOwnerOnlyBinaryAndDirectoryChildExecutable(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	ownerExe := filepath.Join(root, "owner-only", "agy.exe")
 	copyCurrentBinary(t, ownerExe)
@@ -424,6 +413,7 @@ func TestWindowsSandboxOwnerOnlyBinaryAndDirectoryChildExecutable(t *testing.T) 
 }
 
 func TestWindowsSandboxConcurrentSealsAreRefCountedAndCleanupIsIdempotent(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	sharedExe := filepath.Join(root, "shared.exe")
 	copyCurrentBinary(t, sharedExe)
@@ -519,6 +509,7 @@ func TestIsAlreadyNonWritableProbesEachRightFailClosed(t *testing.T) {
 }
 
 func TestWindowsSandboxPartialSealFailureRollsBackAndReportsNotEnforced(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	firstFile := filepath.Join(root, "a", "b", "first.txt")
 	secondFile := filepath.Join(root, "second.txt")
@@ -567,6 +558,7 @@ func TestWindowsSandboxPartialSealFailureRollsBackAndReportsNotEnforced(t *testi
 }
 
 func TestWindowsSandboxPathNormalizationUNCAndDepthOrdering(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	if got := normalizeWindowsSealPath(`\\?\UNC\Server01\ShareA\Dir\File.txt`); got != `\\server01\sharea\dir\file.txt` {
 		t.Fatalf("normalizeWindowsSealPath(UNC) = %q, want %q", got, `\\server01\sharea\dir\file.txt`)
 	}
@@ -674,6 +666,7 @@ func TestWindowsBuildReadOnlySealedSDDLPreservesExplicitAllowBeforeInheritedDeny
 }
 
 func TestWindowsSandboxSecondCleanupDoesNotUnlockConcurrentSeal(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	origBackoffs := restoreRetryBackoffs
 	origSchedule := windowsPendingRetrySchedule
 	restoreRetryBackoffs = nil
@@ -735,6 +728,7 @@ func TestWindowsSandboxSecondCleanupDoesNotUnlockConcurrentSeal(t *testing.T) {
 }
 
 func TestWindowsSandboxConcurrentIdentityMismatchUnlockDoesNotDrainLiveAlias(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	f1 := filepath.Join(root, "alias-f1.txt")
 	if err := os.WriteFile(f1, []byte("live-original"), 0o600); err != nil {

@@ -39,7 +39,6 @@ type windowsSealedState struct {
 	pinHandle          windows.Handle
 	journalDir         string
 	journalEntryID     string
-	journalFile        string
 	journalOwner       windowsACLLeaseJournalOwner
 }
 

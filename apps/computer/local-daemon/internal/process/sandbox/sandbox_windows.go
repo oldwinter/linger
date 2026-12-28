@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"sort"
@@ -117,8 +118,8 @@ type windowsSealCandidate struct {
 func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, error) {
 	// Recover any stale ACL leases from an earlier crashed process (retryable
 	// until clean), and drain any pending restores left by transient errors.
-	if recErr := ensureWindowsACLJournalRecovered(); recErr != nil && opts.Logger != nil {
-		opts.Logger.Warn("process.sandbox.windows_journal_recovery_failed", "error", recErr)
+	if recErr := ensureWindowsACLJournalRecovered(); recErr != nil {
+		windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_journal_recovery_failed", "error", recErr)
 	}
 	_ = RetryPendingUnlocks()
 
@@ -283,8 +284,8 @@ func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, erro
 				cleanupErrs = append(cleanupErrs, fmt.Errorf("unlock %s: %w", lease.path, err))
 			}
 		}
-		if len(cleanupErrs) > 0 && opts.Logger != nil {
-			opts.Logger.Warn("process.sandbox.windows_unlock_failed", "error", errors.Join(cleanupErrs...))
+		if len(cleanupErrs) > 0 {
+			windowsSandboxLogger(opts.Logger).Warn("process.sandbox.windows_unlock_failed", "error", errors.Join(cleanupErrs...))
 		}
 	}
 	return Applied{
@@ -292,6 +293,13 @@ func applyPlatform(_ *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, erro
 		Backend:  BackendWindowsACLJob,
 		Cleanup:  cleanup,
 	}, nil
+}
+
+func windowsSandboxLogger(logger *slog.Logger) *slog.Logger {
+	if logger != nil {
+		return logger
+	}
+	return slog.Default()
 }
 
 func degradedWindowsApplied(reason error) (Applied, error) {

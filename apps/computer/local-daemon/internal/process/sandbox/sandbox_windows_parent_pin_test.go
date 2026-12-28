@@ -17,7 +17,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const envWinParentPinChildReq = "LINGER_TEST_WIN_PARENT_PIN_CHILD_REQ"
+const (
+	envWinParentPinChildReq       = "LINGER_TEST_WIN_PARENT_PIN_CHILD_REQ"
+	envWinParentPinProbeDeleteReq = "LINGER_TEST_WIN_PARENT_PIN_PROBE_DELETE_REQ"
+)
 
 type winParentPinChildRequest struct {
 	RuntimeHome     string `json:"runtime_home"`
@@ -313,6 +316,72 @@ func runRestrictedParentPinChild(t *testing.T, req winParentPinChildRequest) {
 	assertExactWinParentPinResults(t, results, expectedWinParentPinCheckKeys)
 }
 
+// TestWindowsParentPinProbeDeleteHelper runs under CreateRestrictedChildToken
+// (stripping elevated SeRestorePrivilege so DeleteFileW cannot bypass NTFS
+// DACLs) to verify that os.Remove and os.Rename on a sealed target fail with
+// ERROR_ACCESS_DENIED in concurrency and alias tests on elevated CI runners.
+func TestWindowsParentPinProbeDeleteHelper(t *testing.T) {
+	target := os.Getenv(envWinParentPinProbeDeleteReq)
+	if target == "" {
+		return
+	}
+	res := map[string]winParentPinCheckOutcome{}
+	if err := os.Remove(target); err == nil {
+		res["remove"] = winParentPinCheckOutcome{OK: false, Detail: "unexpectedly succeeded"}
+	} else {
+		res["remove"] = winParentPinCheckOutcome{OK: isWindowsAccessDenied(err), Detail: err.Error()}
+	}
+	if err := os.Rename(target, target+".bak"); err == nil {
+		_ = os.Rename(target+".bak", target)
+		res["rename"] = winParentPinCheckOutcome{OK: false, Detail: "unexpectedly succeeded"}
+	} else {
+		res["rename"] = winParentPinCheckOutcome{OK: isWindowsAccessDenied(err), Detail: err.Error()}
+	}
+	encoded, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal delete probe results: %v", err)
+	}
+	_, _ = os.Stdout.WriteString("WIN_PARENT_PIN_DELETE_PROBE=" + string(encoded) + "\n")
+}
+
+func assertRestrictedChildBlockedDeleteAndRename(t *testing.T, targetPath string) {
+	t.Helper()
+	token, err := CreateRestrictedChildToken()
+	if err != nil {
+		t.Fatalf("CreateRestrictedChildToken: %v", err)
+	}
+	defer func() { _ = token.Close() }()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, "-test.v", "-test.run=^TestWindowsParentPinProbeDeleteHelper$")
+	cmd.Env = append(os.Environ(), envWinParentPinProbeDeleteReq+"="+targetPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Token:      syscall.Token(token),
+		HideWindow: true,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("restricted delete probe child failed for %s: %v\noutput:\n%s", targetPath, err, out)
+	}
+	const marker = "WIN_PARENT_PIN_DELETE_PROBE="
+	idx := strings.Index(string(out), marker)
+	if idx < 0 {
+		t.Fatalf("missing %s marker in child output:\n%s", marker, out)
+	}
+	line := string(out)[idx+len(marker):]
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	var results map[string]winParentPinCheckOutcome
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &results); err != nil {
+		t.Fatalf("unmarshal delete probe results %q: %v", line, err)
+	}
+	assertExactWinParentPinResults(t, results, []string{"remove", "rename"})
+}
+
 func TestWindowsParentPinBuildSDDLUnitInvariants(t *testing.T) {
 	sid, err := privatefs.CurrentSID()
 	if err != nil {
@@ -478,13 +547,13 @@ func TestIsAlreadyParentPinnedFailClosed(t *testing.T) {
 }
 
 func TestWindowsParentPinBlocksDeleteRenameSwapAndAllowsSiblings(t *testing.T) {
-	useIsolatedWindowsJournalDir(t)
 	for _, usePrivateFS := range []bool{false, true} {
 		name := "unprotected_standard_dirs"
 		if usePrivateFS {
 			name = "protected_privatefs_dirs"
 		}
 		t.Run(name, func(t *testing.T) {
+			useIsolatedWindowsJournalDir(t)
 			root := t.TempDir()
 			runtimeHome := filepath.Join(root, "runtime-home")
 			claudeDir := filepath.Join(runtimeHome, ".claude")

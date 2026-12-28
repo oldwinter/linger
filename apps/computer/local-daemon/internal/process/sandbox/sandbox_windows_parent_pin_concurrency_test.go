@@ -30,9 +30,8 @@ func useIsolatedWindowsJournalDir(t *testing.T) string {
 }
 
 func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
-	useIsolatedWindowsJournalDir(t)
-
 	t.Run("overlapping parent-pin leases are ref-counted", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
 		root := t.TempDir()
 		runtimeHome := filepath.Join(root, "rh")
 		claudeDir := filepath.Join(runtimeHome, ".claude")
@@ -74,10 +73,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			appliedB.Cleanup()
 			t.Fatal("claudeDir lost parent-pin protection while Session B was still active")
 		}
-		if err := os.Remove(f2); err == nil {
-			appliedB.Cleanup()
-			t.Fatal("f2 was removable while Session B still held parent-pin")
-		}
+		assertRestrictedChildBlockedDeleteAndRename(t, f2)
 
 		appliedB.Cleanup()
 		assertExactDACLEqual(t, "runtimeHome restored after final parent-pin", origHome, captureExactDACL(t, runtimeHome))
@@ -86,6 +82,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 	})
 
 	t.Run("same-path parent-pin then read-only upgrades and downgrades cleanly", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
 		root := t.TempDir()
 		dir := filepath.Join(root, "shared-dir")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -143,6 +140,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 				name = "release_readonly_first"
 			}
 			t.Run(name, func(t *testing.T) {
+				useIsolatedWindowsJournalDir(t)
 				root := t.TempDir()
 				dir := filepath.Join(root, "ro-first-dir")
 				if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -203,6 +201,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 	})
 
 	t.Run("ancestor ReadOnlySweep first then descendant ParentPin does not poison sibling writes", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
 		root := t.TempDir()
 		runtimeHome := filepath.Join(root, "rh-sweep-first")
 		claudeDir := filepath.Join(runtimeHome, ".claude")
@@ -264,14 +263,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			stdApplied.Cleanup()
 			t.Fatalf("atomic replace sibling cred after ancestor sweep released: %v", err)
 		}
-		if err := os.Remove(settings); err == nil {
-			stdApplied.Cleanup()
-			t.Fatal("settings.json became removable after ancestor sweep released")
-		}
-		if err := os.Rename(settings, settings+".bak"); err == nil {
-			stdApplied.Cleanup()
-			t.Fatal("settings.json became renameable after ancestor sweep released")
-		}
+		assertRestrictedChildBlockedDeleteAndRename(t, settings)
 
 		stdApplied.Cleanup()
 		assertExactDACLEqual(t, "runtimeHome restored after sweep-first overlap", origHome, captureExactDACL(t, runtimeHome))
@@ -287,6 +279,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 				name = "release_pin_first"
 			}
 			t.Run(name, func(t *testing.T) {
+				useIsolatedWindowsJournalDir(t)
 				root := t.TempDir()
 				runtimeHome := filepath.Join(root, "rh-pin-first")
 				claudeDir := filepath.Join(runtimeHome, ".claude")
@@ -341,10 +334,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 						stdApplied.Cleanup()
 						t.Fatalf("sibling remained read-only after sweep downgrade to ParentPin: %v", err)
 					}
-					if err := os.Remove(settings); err == nil {
-						stdApplied.Cleanup()
-						t.Fatal("settings.json became removable after sweep downgrade to ParentPin")
-					}
+					assertRestrictedChildBlockedDeleteAndRename(t, settings)
 					stdApplied.Cleanup()
 				}
 
@@ -357,6 +347,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 	})
 
 	t.Run("interleaved ancestor release during child ParentPin publication reconciles with bounded retry", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
 		root := t.TempDir()
 		runtimeHome := filepath.Join(root, "rh-interleaved")
 		claudeDir := filepath.Join(runtimeHome, ".claude")
@@ -454,6 +445,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 	})
 
 	t.Run("persistent descendant reconciliation error is propagated and recovers on retry", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
 		root := t.TempDir()
 		runtimeHome := filepath.Join(root, "rh-persist-reconcile")
 		claudeDir := filepath.Join(runtimeHome, ".claude")
@@ -519,7 +511,74 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		assertExactDACLEqual(t, "claudeDir restored", origClaude, captureExactDACL(t, claudeDir))
 	})
 
+	t.Run("failed ancestor initial seal rollback does not strand deferred child ParentPin", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
+		root := t.TempDir()
+		runtimeHome := filepath.Join(root, "rh-anc-fail")
+		claudeDir := filepath.Join(runtimeHome, ".claude")
+		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sibling := filepath.Join(claudeDir, "sib.txt")
+		if err := os.WriteFile(sibling, []byte("init"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		origHome := captureExactDACL(t, runtimeHome)
+		origClaude := captureExactDACL(t, claudeDir)
+
+		ancEnteredApply := make(chan struct{})
+		releaseAncApply := make(chan struct{})
+		ancApplyErr := errors.New("simulated ancestor SetSecurityInfo failure")
+		var hooked atomic.Bool
+		origApply := applyWindowsSDDLToHandleFn
+		applyWindowsSDDLToHandleFn = func(handle windows.Handle, sddl string, flag windows.SECURITY_INFORMATION) error {
+			if hooked.CompareAndSwap(false, true) {
+				close(ancEnteredApply)
+				<-releaseAncApply
+				return ancApplyErr
+			}
+			return origApply(handle, sddl, flag)
+		}
+		t.Cleanup(func() { applyWindowsSDDLToHandleFn = origApply })
+
+		ancErrCh := make(chan error, 1)
+		go func() {
+			_, _, err := sealReadOnlyPathLease(runtimeHome)
+			ancErrCh <- err
+		}()
+
+		<-ancEnteredApply
+		// Child acquires ParentPin while ancestor is published as ReadOnly ->
+		// child defers under ancestor!
+		pinLease, _, err := sealParentPinPathLease(claudeDir)
+		if err != nil {
+			close(releaseAncApply)
+			<-ancErrCh
+			t.Fatalf("sealParentPinPathLease under in-flight ancestor: %v", err)
+		}
+		defer func() { _ = releaseWindowsSealLease(pinLease) }()
+		if err := os.WriteFile(sibling, []byte("blocked-while-deferred"), 0o600); err == nil {
+			close(releaseAncApply)
+			<-ancErrCh
+			t.Fatal("expected sibling blocked while child ParentPin is deferred under in-flight ancestor")
+		}
+
+		close(releaseAncApply)
+		if err := <-ancErrCh; !errors.Is(err, ancApplyErr) {
+			t.Fatalf("ancestor seal err = %v, want wrapped %v", err, ancApplyErr)
+		}
+		if err := os.WriteFile(sibling, []byte("unstranded"), 0o600); err != nil {
+			t.Fatalf("child ParentPin remained stranded after failed ancestor rollback: %v", err)
+		}
+		if err := releaseWindowsSealLease(pinLease); err != nil {
+			t.Fatalf("release child ParentPin: %v", err)
+		}
+		assertExactDACLEqual(t, "runtimeHome intact after failed seal", origHome, captureExactDACL(t, runtimeHome))
+		assertExactDACLEqual(t, "claudeDir restored after unstranded child release", origClaude, captureExactDACL(t, claudeDir))
+	})
+
 	t.Run("partial parent-pin failure rolls back sealed files and inner pinned dirs", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
 		root := t.TempDir()
 		runtimeHome := filepath.Join(root, "rh-rollback")
 		claudeDir := filepath.Join(runtimeHome, ".claude")
@@ -534,10 +593,16 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		origClaude := captureExactDACL(t, claudeDir)
 		origSettings := captureExactDACL(t, settings)
 
+		homeShortNorm := normalizeWindowsSealPath(runtimeHome)
+		homeLongNorm := homeShortNorm
+		if longAlias := expandWindowsLongPathAlias(runtimeHome); longAlias != "" {
+			homeLongNorm = normalizeWindowsSealPath(longAlias)
+		}
 		injectedErr := errors.New("simulated outer parent-pin failure")
 		origPinFn := sealParentPinPathLeaseFn
 		sealParentPinPathLeaseFn = func(path string) (windowsSealLease, bool, error) {
-			if strings.EqualFold(filepath.Clean(path), filepath.Clean(runtimeHome)) {
+			norm := normalizeWindowsSealPath(path)
+			if norm == homeShortNorm || norm == homeLongNorm {
 				return windowsSealLease{}, false, injectedErr
 			}
 			return origPinFn(path)
@@ -548,6 +613,9 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 			WritablePaths: []string{runtimeHome},
 			ReadOnlyPaths: []string{settings},
 		}, ApplyOptions{RequireEnforcement: false})
+		if applied.Cleanup != nil {
+			defer applied.Cleanup()
+		}
 		if err != nil {
 			t.Fatalf("Apply unexpected error: %v", err)
 		}
@@ -563,6 +631,7 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 	})
 
 	t.Run("mixed 8.3 short and long path aliases pin parent cleanly", func(t *testing.T) {
+		useIsolatedWindowsJournalDir(t)
 		root := t.TempDir()
 		runtimeHome := filepath.Join(root, "Long Runtime Home Directory")
 		claudeDir := filepath.Join(runtimeHome, ".claude")
@@ -597,10 +666,8 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Apply(short writable + long readOnly): %v", err)
 		}
-		if err := os.Remove(settings); err == nil {
-			applied.Cleanup()
-			t.Fatal("settings.json was removable under mixed 8.3 short/long path aliases")
-		}
+		defer applied.Cleanup()
+		assertRestrictedChildBlockedDeleteAndRename(t, settings)
 		applied.Cleanup()
 		assertExactDACLEqual(t, "claudeDir restored after short/long alias", origClaude, captureExactDACL(t, claudeDir))
 		assertExactDACLEqual(t, "settings restored after short/long alias", origSettings, captureExactDACL(t, settings))
@@ -608,8 +675,6 @@ func TestWindowsParentPinLeasePrecedenceConcurrencyAndRollback(t *testing.T) {
 }
 
 func TestWindowsParentPinDowngradeFailsClosedOnMissingOrMismatchedTarget(t *testing.T) {
-	useIsolatedWindowsJournalDir(t)
-
 	for _, tc := range []struct {
 		name    string
 		fault   string
@@ -619,6 +684,7 @@ func TestWindowsParentPinDowngradeFailsClosedOnMissingOrMismatchedTarget(t *test
 		{name: "identity_mismatch", fault: "mismatch", wantErr: errSealIdentityMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			useIsolatedWindowsJournalDir(t)
 			root := t.TempDir()
 			dir := filepath.Join(root, "downgrade-dir")
 			if err := os.MkdirAll(dir, 0o700); err != nil {

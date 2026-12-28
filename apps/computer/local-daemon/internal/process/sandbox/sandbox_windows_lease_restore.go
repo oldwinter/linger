@@ -79,6 +79,18 @@ func releaseWindowsSealLease(lease windowsSealLease) error {
 	return releaseWindowsSealKey(lease.key, lease.path, mode)
 }
 
+func snapshotAliasesLocked(state *windowsSealedState) []string {
+	if state == nil || len(state.aliases) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(state.aliases))
+	for alias := range state.aliases {
+		out = append(out, alias)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSealMode) error {
 	releaseSlot := acquireWindowsSealKeySlot(key)
 	defer releaseSlot()
@@ -105,6 +117,11 @@ func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSe
 	if hasActiveSealedAncestorLocked(key, state) {
 		state.deferredByAncestor = true
 		state.pendingRestore = false
+		if targetPath != "" {
+			state.path = targetPath
+			state.normPath = normalizeWindowsSealPath(targetPath)
+			recordWindowsSealAliasLocked(key, state, state.normPath)
+		}
 		windowsSealMu.Unlock()
 		return nil
 	}
@@ -124,10 +141,11 @@ func releaseWindowsSealKey(key windowsSealKey, targetPath string, mode windowsSe
 	journalDir := state.journalDir
 	journalEntryID := state.journalEntryID
 	journalOwner := state.journalOwner
+	aliases := snapshotAliasesLocked(state)
 	windowsSealMu.Unlock()
 
 	return finishTransitionWithSlot(
-		key, releaseSlot, restorePath, desired, wasReadOnlyDir, isDir,
+		key, releaseSlot, restorePath, aliases, desired, wasReadOnlyDir, isDir,
 		targetSDDL, targetProtected, fileID, hasFileID,
 		journalDir, journalEntryID, journalOwner,
 	)
@@ -166,10 +184,11 @@ func releaseReadyKey(key windowsSealKey, targetPath string) error {
 	journalDir := state.journalDir
 	journalEntryID := state.journalEntryID
 	journalOwner := state.journalOwner
+	aliases := snapshotAliasesLocked(state)
 	windowsSealMu.Unlock()
 
 	return finishTransitionWithSlot(
-		key, releaseSlot, restorePath, desired, wasReadOnlyDir, isDir,
+		key, releaseSlot, restorePath, aliases, desired, wasReadOnlyDir, isDir,
 		targetSDDL, targetProtected, fileID, hasFileID,
 		journalDir, journalEntryID, journalOwner,
 	)
@@ -179,6 +198,7 @@ func finishTransitionWithSlot(
 	key windowsSealKey,
 	releaseSlot func(),
 	restorePath string,
+	aliases []string,
 	desired windowsSealMode,
 	wasReadOnlyDir bool,
 	expectedIsDir bool,
@@ -193,15 +213,26 @@ func finishTransitionWithSlot(
 	defer releaseSlot()
 
 	var outcome windowsTransitionOutcome
-	if desired == windowsSealModeNone && strings.TrimSpace(journalDir) != "" && strings.TrimSpace(journalEntryID) != "" {
-		otherRemain, jErr := openWindowsACLJournalStore(journalDir).releaseOwnerAndRestore(
+	appliedModeOverride := desired
+	hasJournal := strings.TrimSpace(journalDir) != "" && strings.TrimSpace(journalEntryID) != ""
+
+	switch {
+	case desired == windowsSealModeNone && hasJournal:
+		otherRemain, remainingMode, jErr := openWindowsACLJournalStore(journalDir).releaseOwnerAndRestore(
 			journalEntryID,
 			journalOwner,
 			targetSDDL,
 			targetProtected,
 			windowsProcessLivenessFn,
+			func(parentPinSDDL string) error {
+				gone, err := verifyAndRestoreWindowsDACLWithAliases(restorePath, aliases, parentPinSDDL, true, fileID, hasFileID, expectedIsDir, hasFileID)
+				if gone {
+					return nil
+				}
+				return err
+			},
 			func(origSDDL string, origProtected bool) (bool, error) {
-				gone, err := verifyAndRestoreWindowsDACL(restorePath, origSDDL, origProtected, fileID, hasFileID, expectedIsDir, hasFileID)
+				gone, err := verifyAndRestoreWindowsDACLWithAliases(restorePath, aliases, origSDDL, origProtected, fileID, hasFileID, expectedIsDir, hasFileID)
 				outcome = resolveWindowsTransitionOutcome(restorePath, desired, wasReadOnlyDir, gone, err, errors.Is(err, errSealIdentityMismatch))
 				return outcome.removeJournal, outcome.err
 			},
@@ -209,11 +240,11 @@ func finishTransitionWithSlot(
 		if otherRemain {
 			outcome = windowsTransitionOutcome{
 				action:          windowsTransitionDeleteEntry,
-				triggerDeferred: wasReadOnlyDir,
+				triggerDeferred: wasReadOnlyDir && remainingMode != windowsSealModeReadOnly,
 				err:             jErr,
 			}
 		} else if jErr != nil && outcome.action == windowsTransitionKeepApplied {
-			// Journal lock/read failure before restoreIfLastFn ran: retry later.
+			// Journal lock/read/downgrade failure before restoreIfLastFn ran: retry later.
 			outcome = windowsTransitionOutcome{
 				action: windowsTransitionScheduleRetry,
 				err:    jErr,
@@ -221,8 +252,39 @@ func finishTransitionWithSlot(
 		} else {
 			outcome.err = jErr
 		}
-	} else {
-		gone, err := verifyAndRestoreWindowsDACL(restorePath, targetSDDL, targetProtected, fileID, hasFileID, expectedIsDir, hasFileID)
+
+	case desired == windowsSealModeParentPin && hasJournal:
+		effMode, uErr := openWindowsACLJournalStore(journalDir).updateOwnerMode(
+			journalEntryID,
+			journalOwner,
+			windowsSealModeParentPin,
+			windowsProcessLivenessFn,
+			func(_ windowsSealMode, _ string) (bool, error) {
+				gone, err := verifyAndRestoreWindowsDACLWithAliases(restorePath, aliases, targetSDDL, targetProtected, fileID, hasFileID, expectedIsDir, hasFileID)
+				outcome = resolveWindowsTransitionOutcome(restorePath, desired, wasReadOnlyDir, gone, err, errors.Is(err, errSealIdentityMismatch))
+				return outcome.action == windowsTransitionMarkApplied, outcome.err
+			},
+		)
+		if uErr == nil && effMode == windowsSealModeReadOnly {
+			// Another live/unknown peer process still holds ReadOnly: keep
+			// ReadOnly on disk without weakening peer enforcement.
+			appliedModeOverride = windowsSealModeReadOnly
+			outcome = windowsTransitionOutcome{
+				action:          windowsTransitionMarkApplied,
+				triggerDeferred: false,
+				err:             nil,
+			}
+		} else if uErr != nil && outcome.err == nil {
+			outcome = windowsTransitionOutcome{
+				action: windowsTransitionScheduleRetry,
+				err:    uErr,
+			}
+		} else {
+			outcome.err = uErr
+		}
+
+	default:
+		gone, err := verifyAndRestoreWindowsDACLWithAliases(restorePath, aliases, targetSDDL, targetProtected, fileID, hasFileID, expectedIsDir, hasFileID)
 		outcome = resolveWindowsTransitionOutcome(restorePath, desired, wasReadOnlyDir, gone, err, errors.Is(err, errSealIdentityMismatch))
 	}
 
@@ -234,7 +296,10 @@ func finishTransitionWithSlot(
 			state.closePinHandle()
 			deleteWindowsSealEntryLocked(key, state)
 		case windowsTransitionMarkApplied:
-			state.appliedMode = desired
+			state.appliedMode = appliedModeOverride
+			if desired != windowsSealModeNone {
+				state.journalOwner = state.journalOwner.withMode(desired)
+			}
 			state.pendingRestore = false
 			state.deferredByAncestor = false
 		case windowsTransitionKeepApplied:
@@ -392,6 +457,33 @@ func handleIdentityMismatch(key windowsSealKey, normPath string) error {
 		return errors.Join(errSealIdentityMismatch, rmErr, releaseDeferredChildren())
 	}
 	return errors.Join(errSealIdentityMismatch, rmErr)
+}
+
+func verifyAndRestoreWindowsDACLWithAliases(
+	primaryPath string,
+	aliases []string,
+	origSDDL string,
+	wasProtected bool,
+	expectedID windowsFileIdentity,
+	checkID bool,
+	expectedIsDir bool,
+	checkIsDir bool,
+) (gone bool, err error) {
+	gone, err = verifyAndRestoreWindowsDACL(primaryPath, origSDDL, wasProtected, expectedID, checkID, expectedIsDir, checkIsDir)
+	if !gone || !checkID || len(aliases) == 0 {
+		return gone, err
+	}
+	primaryNorm := normalizeWindowsSealPath(primaryPath)
+	for _, alias := range aliases {
+		if alias == "" || alias == primaryNorm {
+			continue
+		}
+		aliasGone, aliasErr := verifyAndRestoreWindowsDACL(alias, origSDDL, wasProtected, expectedID, checkID, expectedIsDir, checkIsDir)
+		if !aliasGone {
+			return false, aliasErr
+		}
+	}
+	return true, nil
 }
 
 func verifyAndRestoreWindowsDACL(
