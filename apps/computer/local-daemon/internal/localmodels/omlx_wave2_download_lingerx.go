@@ -513,6 +513,56 @@ func selectiveRelPathsOverlap(a, b string, caseInsensitive bool) bool {
 	return na == nb || strings.HasPrefix(na, nb+"/") || strings.HasPrefix(nb, na+"/")
 }
 
+func validatePeerClaimOverlap(
+	cleanWeights string,
+	targetID string,
+	targetPhysRel string,
+	caseInsensitive bool,
+	claim rawModelOwnershipClaim,
+) error {
+	otherID := strings.TrimSpace(claim.ModelID)
+	if otherID == "" || otherID == targetID {
+		return nil
+	}
+	if otherCanon, canonErr := CanonicalSelectiveDownloadModelSubdir(otherID); canonErr == nil {
+		if selectiveRelPathsOverlap(targetPhysRel, otherCanon, caseInsensitive) {
+			return fmt.Errorf("%w: destination directory collides with canonical directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+		}
+		otherCanonAbs := filepath.Join(cleanWeights, filepath.FromSlash(otherCanon))
+		if otherCanonPhys, inside, _ := physicalRelPathUnderRoot(cleanWeights, otherCanonAbs, caseInsensitive); inside && otherCanonPhys != "" {
+			if selectiveRelPathsOverlap(targetPhysRel, otherCanonPhys, caseInsensitive) {
+				return fmt.Errorf("%w: destination directory collides with resolved canonical directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+			}
+		}
+	}
+	if rawDir := strings.TrimSpace(claim.Dir); rawDir != "" {
+		otherRel, inside, sameAsRoot := physicalRelPathUnderRoot(cleanWeights, rawDir, caseInsensitive)
+		if sameAsRoot && claim.DedicatedDir {
+			return fmt.Errorf("%w: another catalog model %q claims entire weights directory", ErrInvalidSelectedDownloadFiles, otherID)
+		}
+		if inside && otherRel != "" && selectiveRelPathsOverlap(targetPhysRel, otherRel, caseInsensitive) {
+			return fmt.Errorf("%w: destination directory collides with storage directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+		}
+	}
+	if rawPrimary := strings.TrimSpace(claim.PrimaryPath); rawPrimary != "" {
+		if otherFileRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, rawPrimary, caseInsensitive); inside && otherFileRel != "" {
+			if selectiveRelPathsOverlap(targetPhysRel, otherFileRel, caseInsensitive) {
+				return fmt.Errorf("%w: destination directory collides with primary storage path of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+			}
+		}
+	}
+	for _, rawFile := range claim.FilePaths {
+		if trimmedFile := strings.TrimSpace(rawFile); trimmedFile != "" {
+			if otherFileRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, trimmedFile, caseInsensitive); inside && otherFileRel != "" {
+				if selectiveRelPathsOverlap(targetPhysRel, otherFileRel, caseInsensitive) {
+					return fmt.Errorf("%w: destination directory collides with storage file of model %q", ErrInvalidSelectedDownloadFiles, otherID)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // ValidateUniqueModelDestinationInSnapshot resolves modelID's owning
 // destination directory inside weightsDir and proves that no other distinct
 // catalog row in snap owns, shares, contains, or nests inside that directory
@@ -526,6 +576,20 @@ func ValidateUniqueModelDestinationInSnapshot(
 	modelID string,
 	row *wire.LocalModel,
 	snap *wire.LocalModelsSnapshot,
+) (destDir string, relSubdir string, err error) {
+	return ValidateUniqueModelDestinationInSnapshotWithPeerClaims(weightsDir, modelID, row, snap, nil)
+}
+
+// ValidateUniqueModelDestinationInSnapshotWithPeerClaims extends
+// ValidateUniqueModelDestinationInSnapshot to ALSO check all raw peer claims
+// captured BEFORE the 1,024-row display cap, backend merge eviction, or
+// job-window row restoration (plus any down producer's last-known claims).
+func ValidateUniqueModelDestinationInSnapshotWithPeerClaims(
+	weightsDir string,
+	modelID string,
+	row *wire.LocalModel,
+	snap *wire.LocalModelsSnapshot,
+	peerClaims []rawModelOwnershipClaim,
 ) (destDir string, relSubdir string, err error) {
 	id := strings.TrimSpace(modelID)
 	if snap != nil {
@@ -557,7 +621,7 @@ func ValidateUniqueModelDestinationInSnapshot(
 	if err != nil {
 		return "", "", err
 	}
-	if snap == nil {
+	if snap == nil && len(peerClaims) == 0 {
 		return destDir, relSubdir, nil
 	}
 	cleanWeights := filepath.Clean(strings.TrimSpace(weightsDir))
@@ -566,49 +630,16 @@ func ValidateUniqueModelDestinationInSnapshot(
 	if !targetInside || targetPhysRel == "" {
 		targetPhysRel = relSubdir
 	}
-	for _, other := range snap.Models {
-		otherID := strings.TrimSpace(other.ID)
-		if otherID == "" || otherID == id {
-			continue
-		}
-		if otherCanon, canonErr := CanonicalSelectiveDownloadModelSubdir(otherID); canonErr == nil {
-			if selectiveRelPathsOverlap(targetPhysRel, otherCanon, caseInsensitive) {
-				return "", "", fmt.Errorf("%w: destination directory collides with canonical directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
-			}
-			otherCanonAbs := filepath.Join(cleanWeights, filepath.FromSlash(otherCanon))
-			if otherCanonPhys, inside, _ := physicalRelPathUnderRoot(cleanWeights, otherCanonAbs, caseInsensitive); inside && otherCanonPhys != "" {
-				if selectiveRelPathsOverlap(targetPhysRel, otherCanonPhys, caseInsensitive) {
-					return "", "", fmt.Errorf("%w: destination directory collides with resolved canonical directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
-				}
+	if snap != nil {
+		for _, other := range snap.Models {
+			if err := validatePeerClaimOverlap(cleanWeights, id, targetPhysRel, caseInsensitive, rawModelClaimFromModel(other)); err != nil {
+				return "", "", err
 			}
 		}
-		if other.Storage == nil {
-			continue
-		}
-		if rawDir := strings.TrimSpace(other.Storage.Dir); rawDir != "" {
-			otherRel, inside, sameAsRoot := physicalRelPathUnderRoot(cleanWeights, rawDir, caseInsensitive)
-			if sameAsRoot && other.Storage.DedicatedDir {
-				return "", "", fmt.Errorf("%w: another catalog model %q claims entire weights directory", ErrInvalidSelectedDownloadFiles, otherID)
-			}
-			if inside && otherRel != "" && selectiveRelPathsOverlap(targetPhysRel, otherRel, caseInsensitive) {
-				return "", "", fmt.Errorf("%w: destination directory collides with storage directory of model %q", ErrInvalidSelectedDownloadFiles, otherID)
-			}
-		}
-		if rawPrimary := strings.TrimSpace(other.Storage.PrimaryPath); rawPrimary != "" {
-			if otherFileRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, rawPrimary, caseInsensitive); inside && otherFileRel != "" {
-				if selectiveRelPathsOverlap(targetPhysRel, otherFileRel, caseInsensitive) {
-					return "", "", fmt.Errorf("%w: destination directory collides with primary storage path of model %q", ErrInvalidSelectedDownloadFiles, otherID)
-				}
-			}
-		}
-		for _, f := range other.Storage.Files {
-			if rawFile := strings.TrimSpace(f.Path); rawFile != "" {
-				if otherFileRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, rawFile, caseInsensitive); inside && otherFileRel != "" {
-					if selectiveRelPathsOverlap(targetPhysRel, otherFileRel, caseInsensitive) {
-						return "", "", fmt.Errorf("%w: destination directory collides with storage file of model %q", ErrInvalidSelectedDownloadFiles, otherID)
-					}
-				}
-			}
+	}
+	for _, claim := range peerClaims {
+		if err := validatePeerClaimOverlap(cleanWeights, id, targetPhysRel, caseInsensitive, claim); err != nil {
+			return "", "", err
 		}
 	}
 	return destDir, relSubdir, nil
@@ -650,11 +681,25 @@ func ValidateSelectedDownloadTargetsForModelWithSnapshot(
 	snap *wire.LocalModelsSnapshot,
 	selected []string,
 ) (string, error) {
+	return ValidateSelectedDownloadTargetsForModelWithSnapshotAndPeers(weightsDir, modelID, row, snap, nil, selected)
+}
+
+// ValidateSelectedDownloadTargetsForModelWithSnapshotAndPeers validates every
+// selected relative path inside modelID's owning destination directory while
+// checking destination uniqueness across both snap and raw peerClaims.
+func ValidateSelectedDownloadTargetsForModelWithSnapshotAndPeers(
+	weightsDir string,
+	modelID string,
+	row *wire.LocalModel,
+	snap *wire.LocalModelsSnapshot,
+	peerClaims []rawModelOwnershipClaim,
+	selected []string,
+) (string, error) {
 	validSelected, err := ValidateSelectedDownloadFiles(selected)
 	if err != nil {
 		return "", err
 	}
-	destDir, _, err := ValidateUniqueModelDestinationInSnapshot(weightsDir, modelID, row, snap)
+	destDir, _, err := ValidateUniqueModelDestinationInSnapshotWithPeerClaims(weightsDir, modelID, row, snap, peerClaims)
 	if err != nil {
 		return "", err
 	}
@@ -852,6 +897,7 @@ func allowedSelectiveStagePrefixes(
 	relSubdir string,
 	row *wire.LocalModel,
 	snap *wire.LocalModelsSnapshot,
+	peerClaims []rawModelOwnershipClaim,
 ) map[string]struct{} {
 	prefixes := make(map[string]struct{}, 6)
 	add := func(dst map[string]struct{}, p string) {
@@ -873,7 +919,7 @@ func allowedSelectiveStagePrefixes(
 			}
 		}
 	}
-	if snap == nil {
+	if snap == nil && len(peerClaims) == 0 {
 		return prefixes
 	}
 	// Exclude any prefix claimed by any other distinct catalog row using the
@@ -885,7 +931,11 @@ func allowedSelectiveStagePrefixes(
 		}
 		return p
 	}
-	foreignClaims := make(map[string]struct{}, len(snap.Models)*4)
+	foreignCap := len(peerClaims) * 4
+	if snap != nil {
+		foreignCap += len(snap.Models) * 4
+	}
+	foreignClaims := make(map[string]struct{}, foreignCap)
 	addForeign := func(p string) {
 		p = strings.Trim(path.Clean(strings.TrimSpace(p)), "/")
 		if p != "" && p != "." && p != ".." && !strings.HasPrefix(p, "../") {
@@ -893,27 +943,35 @@ func allowedSelectiveStagePrefixes(
 		}
 	}
 	id := strings.TrimSpace(modelID)
-	for _, other := range snap.Models {
-		otherID := strings.TrimSpace(other.ID)
+	recordForeignClaim := func(claim rawModelOwnershipClaim) {
+		otherID := strings.TrimSpace(claim.ModelID)
 		if otherID == "" || otherID == id {
-			continue
+			return
 		}
 		addForeign(otherID)
 		if otherCanon, err := CanonicalSelectiveDownloadModelSubdir(otherID); err == nil {
 			addForeign(otherCanon)
 		}
-		if other.Storage != nil && strings.TrimSpace(other.Storage.Dir) != "" {
-			if otherRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, other.Storage.Dir, caseInsensitive); inside && otherRel != "" {
+		if strings.TrimSpace(claim.Dir) != "" {
+			if otherRel, inside, _ := physicalRelPathUnderRoot(cleanWeights, claim.Dir, caseInsensitive); inside && otherRel != "" {
 				addForeign(otherRel)
 			}
 		}
-		if otherSlug := normalizeHFRepoSlug(other.SourceURL); otherSlug != "" {
+		if otherSlug := normalizeHFRepoSlug(claim.SourceURL); otherSlug != "" {
 			addForeign(otherSlug)
 			if owner, repo, ok := strings.Cut(otherSlug, "/"); ok {
 				addForeign(repo)
 				addForeign("models--" + owner + "--" + repo)
 			}
 		}
+	}
+	if snap != nil {
+		for _, other := range snap.Models {
+			recordForeignClaim(rawModelClaimFromModel(other))
+		}
+	}
+	for _, claim := range peerClaims {
+		recordForeignClaim(claim)
 	}
 	for p := range prefixes {
 		if _, claimedByOther := foreignClaims[normKey(p)]; claimedByOther {
@@ -950,6 +1008,32 @@ func PrepareStagedSelectedDownloadFilesForModelWithSnapshot(
 	pinnedDestDir string,
 	selected []string,
 ) (*preparedSelectedDownloadBatch, error) {
+	return PrepareStagedSelectedDownloadFilesForModelWithSnapshotAndPeers(
+		stageModelsDir,
+		weightsDir,
+		modelID,
+		row,
+		snap,
+		nil,
+		pinnedDestDir,
+		selected,
+	)
+}
+
+// PrepareStagedSelectedDownloadFilesForModelWithSnapshotAndPeers extends
+// PrepareStagedSelectedDownloadFilesForModelWithSnapshot to also check raw
+// peer ownership claims captured before the 1,024-row display cap, backend
+// merge eviction, or job-window row restoration.
+func PrepareStagedSelectedDownloadFilesForModelWithSnapshotAndPeers(
+	stageModelsDir string,
+	weightsDir string,
+	modelID string,
+	row *wire.LocalModel,
+	snap *wire.LocalModelsSnapshot,
+	peerClaims []rawModelOwnershipClaim,
+	pinnedDestDir string,
+	selected []string,
+) (*preparedSelectedDownloadBatch, error) {
 	validSelected, err := ValidateSelectedDownloadFiles(selected)
 	if err != nil {
 		return nil, err
@@ -957,7 +1041,7 @@ func PrepareStagedSelectedDownloadFilesForModelWithSnapshot(
 	if len(validSelected) == 0 {
 		return nil, fmt.Errorf("%w: selected_files must not be empty for staged commit", ErrInvalidSelectedDownloadFiles)
 	}
-	destDir, relSubdir, err := ValidateUniqueModelDestinationInSnapshot(weightsDir, modelID, row, snap)
+	destDir, relSubdir, err := ValidateUniqueModelDestinationInSnapshotWithPeerClaims(weightsDir, modelID, row, snap, peerClaims)
 	if err != nil {
 		return nil, err
 	}
@@ -993,7 +1077,7 @@ func PrepareStagedSelectedDownloadFilesForModelWithSnapshot(
 			allowedFlatDirs[strings.Join(parts[:i], "/")] = struct{}{}
 		}
 	}
-	owningPrefixes := allowedSelectiveStagePrefixes(cleanWeights, modelID, relSubdir, row, snap)
+	owningPrefixes := allowedSelectiveStagePrefixes(cleanWeights, modelID, relSubdir, row, snap, peerClaims)
 
 	type stagedMatch struct {
 		srcAbs  string

@@ -328,14 +328,18 @@ type Library struct {
 	modelBackends         map[string]LocalModelBackend
 	ambiguousModelIDs     map[string]bool
 	mixedOwnerModelIDs    map[string]bool
+	rawPeerClaims         []rawModelOwnershipClaim
 	selectiveCommitErrors map[string]*wire.LocalModelError
-	// lastKnownProducerModels retains each producer's ("base" or "backend:<i>")
-	// last successfully observed model ownership across failed and all-down
-	// unavailable refreshes so a partially recovering producer can never
-	// silently claim a model that a still-down producer previously claimed.
+	// lastKnownProducerClaims retains each producer's ("base" or "backend:<i>")
+	// last successfully observed raw model ownership & storage path claims
+	// across failed and all-down unavailable refreshes (including rows past the
+	// 1,024-row display cap) so a partially recovering producer can never
+	// silently claim a model or storage directory owned by a still-down peer,
+	// and a re-failing producer only carries forward rows from its authoritative
+	// last successful snapshot rather than cumulative HandlesModel state.
 	// Guarded by mu; each producer's entry is replaced ONLY on a successful read
 	// by that producer.
-	lastKnownProducerModels map[string]map[string]wire.LocalModel
+	lastKnownProducerClaims map[string][]rawModelOwnershipClaim
 	restoreCancels          map[uint64]context.CancelFunc
 	nextRestoreID           uint64
 	// stopGen, stoppingCount, launchCtx/launchCancel, and activePreLaunch/preLaunchZero
@@ -459,7 +463,7 @@ func New(options Options) *Library {
 		deferredUpgradeWaiters:  make(map[string]uint64),
 		crashFailureKinds:       make(map[string]crashFailureKind),
 		carriedRows:             make(map[string]bool),
-		lastKnownProducerModels: make(map[string]map[string]wire.LocalModel),
+		lastKnownProducerClaims: make(map[string][]rawModelOwnershipClaim),
 	}
 	// Managed oMLX runtime restarts (tuning, rollback, reset-to-defaults)
 	// fence and drain crash auto-restart through this Library for the
@@ -900,13 +904,15 @@ func (l *Library) IsMixedOwnerModelID(modelID string) bool {
 
 // omlxCatalogEligibilityView captures a single coherent post-refresh snapshot
 // together with raw pre-collapse ambiguity, mixed-owner conflicts, carried
-// freshness markers, and backend producer ownership under one mutex hold.
+// freshness markers, backend producer ownership, and pre-truncation/pre-restore
+// raw peer ownership & path claims under one mutex hold.
 type omlxCatalogEligibilityView struct {
-	snap       *wire.LocalModelsSnapshot
-	ambiguous  map[string]bool
-	mixedOwner map[string]bool
-	carried    map[string]bool
-	backends   map[string]LocalModelBackend
+	snap          *wire.LocalModelsSnapshot
+	ambiguous     map[string]bool
+	mixedOwner    map[string]bool
+	carried       map[string]bool
+	backends      map[string]LocalModelBackend
+	rawPeerClaims []rawModelOwnershipClaim
 }
 
 func (l *Library) eligibilityViewLocked() omlxCatalogEligibilityView {
@@ -916,11 +922,12 @@ func (l *Library) eligibilityViewLocked() omlxCatalogEligibilityView {
 		snapCopy = &cloned
 	}
 	return omlxCatalogEligibilityView{
-		snap:       snapCopy,
-		ambiguous:  maps.Clone(l.ambiguousModelIDs),
-		mixedOwner: maps.Clone(l.mixedOwnerModelIDs),
-		carried:    maps.Clone(l.carriedRows),
-		backends:   maps.Clone(l.modelBackends),
+		snap:          snapCopy,
+		ambiguous:     maps.Clone(l.ambiguousModelIDs),
+		mixedOwner:    maps.Clone(l.mixedOwnerModelIDs),
+		carried:       maps.Clone(l.carriedRows),
+		backends:      maps.Clone(l.modelBackends),
+		rawPeerClaims: cloneRawModelOwnershipClaims(l.rawPeerClaims),
 	}
 }
 
@@ -991,18 +998,6 @@ func evaluateOMLXCatalogEligibility(view omlxCatalogEligibilityView, modelID str
 		return nil, "model_not_omlx", "Model identifier is not an oMLX-owned catalog entry."
 	}
 	return matched, "", ""
-}
-
-// resolveFreshUniqueOMLXModel evaluates freshness, raw pre-collapse ambiguity,
-// mixed-owner conflicts, and exclusive oMLX ownership from a single coherent
-// post-refresh view of the library.
-func (l *Library) resolveFreshUniqueOMLXModel(ctx context.Context, modelID string) (*wire.LocalModel, *wire.LocalModelsSnapshot, string, string) {
-	if l == nil {
-		return nil, nil, "invalid_model_id", "Local model catalog is unavailable."
-	}
-	view := l.freshUniqueOMLXCatalogView(ctx)
-	row, errCode, errMsg := evaluateOMLXCatalogEligibility(view, modelID)
-	return row, view.snap, errCode, errMsg
 }
 
 func (l *Library) backendProducerForModel(modelID string) LocalModelBackend {
@@ -1975,7 +1970,7 @@ func (l *Library) refreshForKitSwap(
 	unloadFence := l.unloadFenceAtReadStartLocked()
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
-	snapshot, parsedSpecs, baseDupIDs, runErr := verifyKitCandidateWithDuplicates(verifyCtx, newTool, l.environment, policy, l.now())
+	snapshot, parsedSpecs, baseDupIDs, baseRawClaims, runErr := verifyKitCandidateWithRawClaims(verifyCtx, newTool, l.environment, policy, l.now())
 	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
 		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 	}
@@ -1993,7 +1988,7 @@ func (l *Library) refreshForKitSwap(
 	l.restoreCauses(&snapshot)
 	baseTransientIDs := extractProducerTransientSignals(&snapshot)
 	var pendingMeta pendingSnapshotMeta
-	snapshot, parsedSpecs, pendingMeta = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs, baseTransientIDs, baseDupIDs)
+	snapshot, parsedSpecs, pendingMeta = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs, baseTransientIDs, baseDupIDs, baseRawClaims)
 	if prevAvailable && prevModelCount > 0 && len(snapshot.Models) == 0 {
 		return fmt.Errorf("post-swap library refresh returned 0 models (previously %d)", prevModelCount)
 	}
@@ -2991,41 +2986,42 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 
 // pendingSnapshotMeta accumulates per-read producer ownership, pre-collapse
 // ambiguity, mixed-owner conflict flags, typed failure signals, carried
-// row freshness, and successful per-producer ownership snapshots off-lock
-// during read(). It is ONLY installed onto Library atomically under l.mu
-// alongside l.current = &snapshot so canceled, aborted, or unavailable reads
-// never corrupt or wipe the previous committed metadata or last-known producer
-// ownership.
+// row freshness, pre-truncation/pre-restore raw peer path claims, and
+// successful per-producer ownership snapshots off-lock during read(). It is
+// ONLY installed onto Library atomically under l.mu alongside l.current = &snapshot
+// so canceled, aborted, or unavailable reads never corrupt or wipe the previous
+// committed metadata or last-known producer ownership.
 type pendingSnapshotMeta struct {
-	hasData         bool
-	producerByID    map[string]LocalModelBackend
-	ambiguousIDs    map[string]bool
-	mixedOwnerIDs   map[string]bool
-	transientIDs    map[string]bool
-	preservedIDs    []string
-	producerUpdates map[string]map[string]wire.LocalModel
+	hasData              bool
+	producerByID         map[string]LocalModelBackend
+	ambiguousIDs         map[string]bool
+	mixedOwnerIDs        map[string]bool
+	transientIDs         map[string]bool
+	preservedIDs         []string
+	rawClaims            []rawModelOwnershipClaim
+	producerClaimUpdates map[string][]rawModelOwnershipClaim
 }
 
 func backendProducerKey(index int) string {
 	return fmt.Sprintf("backend:%d", index)
 }
 
-func (l *Library) snapshotLastKnownProducerModels() map[string]map[string]wire.LocalModel {
+func (l *Library) snapshotLastKnownProducerClaims() map[string][]rawModelOwnershipClaim {
 	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.lastKnownProducerModels) == 0 {
+	if len(l.lastKnownProducerClaims) == 0 {
 		return nil
 	}
-	out := make(map[string]map[string]wire.LocalModel, len(l.lastKnownProducerModels))
-	for k, rows := range l.lastKnownProducerModels {
-		cloned := make(map[string]wire.LocalModel, len(rows))
-		for id, row := range rows {
-			cloned[id] = row
+	out := make(map[string][]rawModelOwnershipClaim, len(l.lastKnownProducerClaims))
+	for k, claims := range l.lastKnownProducerClaims {
+		if claims == nil {
+			out[k] = []rawModelOwnershipClaim{}
+		} else {
+			out[k] = cloneRawModelOwnershipClaims(claims)
 		}
-		out[k] = cloned
 	}
 	return out
 }
@@ -3035,6 +3031,7 @@ func (l *Library) read(ctx context.Context, tool *Tool, gen uint64) (wire.LocalM
 	var baseSnapshot wire.LocalModelsSnapshot
 	var baseSpecs []DirectPiModelSpec
 	var baseDupIDs map[string]bool
+	var baseRawClaims []rawModelOwnershipClaim
 	if tool == nil || !tool.installed() {
 		if l.toolHandle != nil && l.toolHandle.StartupFailed() {
 			baseSnapshot = unavailable(CodeToolFailed, "Could not prepare the LocalModels Kit.", now)
@@ -3054,7 +3051,7 @@ func (l *Library) read(ctx context.Context, tool *Tool, gen uint64) (wire.LocalM
 			slog.Warn("local_models.status_failed", "exit_code", exitCode, "error", err)
 			baseSnapshot = unavailable(CodeToolFailed, "localmodels did not report its library status", now)
 		} else {
-			snapshot, specs, dupIDs, mapErr := mapStatusWithSpecsAndDuplicates(stdout, now)
+			snapshot, specs, dupIDs, rawClaims, mapErr := mapStatusWithSpecsAndRawClaims(stdout, now)
 			if mapErr != nil {
 				slog.Warn("local_models.status_invalid", "error", mapErr)
 				baseSnapshot = unavailable(CodeToolFailed, "localmodels reported a library status outside its contract", now)
@@ -3065,11 +3062,12 @@ func (l *Library) read(ctx context.Context, tool *Tool, gen uint64) (wire.LocalM
 				baseSnapshot = snapshot
 				baseSpecs = specs
 				baseDupIDs = dupIDs
+				baseRawClaims = rawClaims
 			}
 		}
 	}
 	baseTransientIDs := extractProducerTransientSignals(&baseSnapshot)
-	return l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs, baseTransientIDs, baseDupIDs)
+	return l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs, baseTransientIDs, baseDupIDs, baseRawClaims)
 }
 
 func (l *Library) mergeConfiguredBackends(
@@ -3079,6 +3077,7 @@ func (l *Library) mergeConfiguredBackends(
 	baseSpecs []DirectPiModelSpec,
 	baseTransientIDs map[string]bool,
 	baseDupIDs map[string]bool,
+	baseRawClaims []rawModelOwnershipClaim,
 ) (wire.LocalModelsSnapshot, []DirectPiModelSpec, pendingSnapshotMeta) {
 	transientIDs := make(map[string]bool, len(baseTransientIDs))
 	for id := range baseTransientIDs {
@@ -3088,27 +3087,52 @@ func (l *Library) mergeConfiguredBackends(
 	for id := range baseDupIDs {
 		ambiguousIDs[id] = true
 	}
-	producerUpdates := make(map[string]map[string]wire.LocalModel, len(l.backends)+1)
-	baseRowsByID := make(map[string]wire.LocalModel, len(baseSnapshot.Models))
+	prevKnownProducers := l.snapshotLastKnownProducerClaims()
+	producerClaimUpdates := make(map[string][]rawModelOwnershipClaim, len(l.backends)+1)
+	baseSnapshotIDs := make(map[string]struct{}, len(baseSnapshot.Models))
+	baseClaimsByID := make(map[string][]rawModelOwnershipClaim, max(len(baseRawClaims), len(baseSnapshot.Models)))
+	var allRawClaims []rawModelOwnershipClaim
 	if baseSnapshot.Available {
 		for _, row := range baseSnapshot.Models {
-			if _, dup := baseRowsByID[row.ID]; dup {
+			if _, dup := baseSnapshotIDs[row.ID]; dup {
 				ambiguousIDs[row.ID] = true
 				continue
 			}
-			baseRowsByID[row.ID] = row
+			baseSnapshotIDs[row.ID] = struct{}{}
 		}
-		producerUpdates["base"] = baseRowsByID
+		if len(baseRawClaims) == 0 && len(baseSnapshot.Models) > 0 {
+			baseRawClaims = make([]rawModelOwnershipClaim, 0, len(baseSnapshot.Models))
+			for _, row := range baseSnapshot.Models {
+				baseRawClaims = append(baseRawClaims, rawModelClaimFromModel(row))
+			}
+		}
+		for _, claim := range baseRawClaims {
+			if claim.ModelID == "" {
+				continue
+			}
+			if len(baseClaimsByID[claim.ModelID]) > 0 {
+				ambiguousIDs[claim.ModelID] = true
+			}
+			baseClaimsByID[claim.ModelID] = append(baseClaimsByID[claim.ModelID], claim)
+		}
+		allRawClaims = append(allRawClaims, baseRawClaims...)
+		if len(baseRawClaims) == 0 {
+			producerClaimUpdates["base"] = []rawModelOwnershipClaim{}
+		} else {
+			producerClaimUpdates["base"] = cloneRawModelOwnershipClaims(baseRawClaims)
+		}
+	} else if prevBase, ok := prevKnownProducers["base"]; ok && len(prevBase) > 0 {
+		allRawClaims = append(allRawClaims, prevBase...)
 	}
 	if len(l.backends) == 0 {
 		return baseSnapshot, baseSpecs, pendingSnapshotMeta{
-			hasData:         true,
-			ambiguousIDs:    ambiguousIDs,
-			transientIDs:    transientIDs,
-			producerUpdates: producerUpdates,
+			hasData:              true,
+			ambiguousIDs:         ambiguousIDs,
+			transientIDs:         transientIDs,
+			rawClaims:            allRawClaims,
+			producerClaimUpdates: producerClaimUpdates,
 		}
 	}
-	prevKnownProducers := l.snapshotLastKnownProducerModels()
 	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
 	backendSpecs := make([][]DirectPiModelSpec, 0, len(l.backends))
 	producerByID := make(map[string]LocalModelBackend)
@@ -3132,10 +3156,17 @@ func (l *Library) mergeConfiguredBackends(
 		if backendIsOMLX != rowIsOMLX {
 			mixedOwnerIDs[row.ID] = true
 		}
-		if baseRow, hasBase := baseRowsByID[row.ID]; hasBase {
-			baseIsOMLX := isStrictOMLXEngine(baseRow.Engine)
-			if baseIsOMLX != backendIsOMLX || baseIsOMLX != rowIsOMLX {
-				mixedOwnerIDs[row.ID] = true
+		if baseClaims := baseClaimsByID[row.ID]; len(baseClaims) > 0 {
+			if _, visibleInBase := baseSnapshotIDs[row.ID]; !visibleInBase {
+				// Base catalog contained row.ID past the 1,024-row display cap,
+				// so a backend inserting row.ID would shadow a truncated base entry.
+				ambiguousIDs[row.ID] = true
+			}
+			for _, baseClaim := range baseClaims {
+				baseIsOMLX := isStrictOMLXEngine(baseClaim.Engine)
+				if baseIsOMLX != backendIsOMLX || baseIsOMLX != rowIsOMLX {
+					mixedOwnerIDs[row.ID] = true
+				}
 			}
 		}
 	}
@@ -3164,19 +3195,20 @@ func (l *Library) mergeConfiguredBackends(
 				ambiguousIDs[id] = true
 			}
 		}
-		seenInBackend := make(map[string]wire.LocalModel, len(snap.Models))
+		seenInBackend := make(map[string]struct{}, len(snap.Models))
+		backendClaims := make([]rawModelOwnershipClaim, 0, len(snap.Models))
 		for _, row := range snap.Models {
 			if _, dup := seenInBackend[row.ID]; dup {
 				ambiguousIDs[row.ID] = true
 			} else {
-				seenInBackend[row.ID] = row
+				seenInBackend[row.ID] = struct{}{}
 			}
+			backendClaims = append(backendClaims, rawModelClaimFromModel(row))
 			recordProducer(row.ID, backend)
 			checkMixedOwner(row, backend)
 		}
-		if snap.Available {
-			producerUpdates[key] = seenInBackend
-		}
+		allRawClaims = append(allRawClaims, backendClaims...)
+		producerClaimUpdates[key] = backendClaims
 		backendSnapshots = append(backendSnapshots, snap)
 		backendSpecs = append(backendSpecs, specs)
 	}
@@ -3189,11 +3221,15 @@ func (l *Library) mergeConfiguredBackends(
 	// the down producer recovers with a fresh read proving it no longer owns it.
 	if !baseSnapshot.Available {
 		if prevBase := prevKnownProducers["base"]; len(prevBase) > 0 {
-			for id, prevBaseRow := range prevBase {
+			for _, prevBaseClaim := range prevBase {
+				id := prevBaseClaim.ModelID
+				if id == "" {
+					continue
+				}
 				if producer := producerByID[id]; producer != nil {
 					ambiguousIDs[id] = true
 					_, backendIsOMLX := producer.(*OMLXBackend)
-					if isStrictOMLXEngine(prevBaseRow.Engine) != backendIsOMLX {
+					if isStrictOMLXEngine(prevBaseClaim.Engine) != backendIsOMLX {
 						mixedOwnerIDs[id] = true
 					}
 				}
@@ -3201,16 +3237,23 @@ func (l *Library) mergeConfiguredBackends(
 		}
 	}
 	for _, failed := range failedBackends {
-		if prevRows := prevKnownProducers[failed.key]; len(prevRows) > 0 {
-			for id, prevRow := range prevRows {
+		if prevClaims, hasAuthoritative := prevKnownProducers[failed.key]; hasAuthoritative && len(prevClaims) > 0 {
+			allRawClaims = append(allRawClaims, prevClaims...)
+			for _, prevClaim := range prevClaims {
+				id := prevClaim.ModelID
+				if id == "" {
+					continue
+				}
 				if existing, exists := producerByID[id]; exists && existing != failed.backend {
 					ambiguousIDs[id] = true
 				}
-				if baseRow, hasBase := baseRowsByID[id]; hasBase {
+				if baseClaims := baseClaimsByID[id]; len(baseClaims) > 0 {
 					ambiguousIDs[id] = true
 					_, backendIsOMLX := failed.backend.(*OMLXBackend)
-					if isStrictOMLXEngine(baseRow.Engine) != backendIsOMLX || isStrictOMLXEngine(prevRow.Engine) != backendIsOMLX {
-						mixedOwnerIDs[id] = true
+					for _, baseClaim := range baseClaims {
+						if isStrictOMLXEngine(baseClaim.Engine) != backendIsOMLX || isStrictOMLXEngine(prevClaim.Engine) != backendIsOMLX {
+							mixedOwnerIDs[id] = true
+						}
 					}
 				}
 			}
@@ -3222,6 +3265,10 @@ func (l *Library) mergeConfiguredBackends(
 	// them would make the observer disarm their crash recovery merely
 	// because one backend read blipped. Preserved rows are CARRIED (stale):
 	// freshness metadata excludes them from promotion/stability/reset.
+	// Whenever an authoritative lastKnownProducerClaims entry exists for a
+	// failed backend (including an authoritative empty slice after a clean
+	// refresh without a model), restrict carry-forward strictly to that
+	// authoritative set instead of consulting cumulative HandlesModel state.
 	var preservedIDs []string
 	if merged.Available && len(failedBackends) > 0 {
 		prevView := l.currentEligibilityView()
@@ -3231,13 +3278,31 @@ func (l *Library) mergeConfiguredBackends(
 				present[row.ID] = struct{}{}
 			}
 			for _, failed := range failedBackends {
-				handler, ok := failed.backend.(interface{ HandlesModel(wire.LocalModel) bool })
-				if !ok {
-					continue
+				prevClaims, hasAuthoritative := prevKnownProducers[failed.key]
+				var authoritativeIDs map[string]struct{}
+				if hasAuthoritative {
+					authoritativeIDs = make(map[string]struct{}, len(prevClaims))
+					for _, c := range prevClaims {
+						if c.ModelID != "" {
+							authoritativeIDs[c.ModelID] = struct{}{}
+						}
+					}
 				}
+				handler, hasHandler := failed.backend.(interface{ HandlesModel(wire.LocalModel) bool })
 				for _, row := range prevView.snap.Models {
-					if !handler.HandlesModel(row) {
-						continue
+					if hasAuthoritative {
+						if _, owned := authoritativeIDs[row.ID]; !owned {
+							continue
+						}
+					} else {
+						if !hasHandler || !handler.HandlesModel(row) {
+							continue
+						}
+						if prevView.backends != nil {
+							if prevOwner := prevView.backends[row.ID]; prevOwner != nil && prevOwner != failed.backend {
+								continue
+							}
+						}
 					}
 					recordProducer(row.ID, failed.backend)
 					checkMixedOwner(row, failed.backend)
@@ -3247,6 +3312,7 @@ func (l *Library) mergeConfiguredBackends(
 					if prevView.mixedOwner != nil && prevView.mixedOwner[row.ID] {
 						mixedOwnerIDs[row.ID] = true
 					}
+					allRawClaims = append(allRawClaims, rawModelClaimFromModel(row))
 					if _, exists := present[row.ID]; exists {
 						continue
 					}
@@ -3258,21 +3324,23 @@ func (l *Library) mergeConfiguredBackends(
 		}
 	}
 	return merged, specs, pendingSnapshotMeta{
-		hasData:         true,
-		producerByID:    producerByID,
-		ambiguousIDs:    ambiguousIDs,
-		mixedOwnerIDs:   mixedOwnerIDs,
-		transientIDs:    transientIDs,
-		preservedIDs:    preservedIDs,
-		producerUpdates: producerUpdates,
+		hasData:              true,
+		producerByID:         producerByID,
+		ambiguousIDs:         ambiguousIDs,
+		mixedOwnerIDs:        mixedOwnerIDs,
+		transientIDs:         transientIDs,
+		preservedIDs:         preservedIDs,
+		rawClaims:            allRawClaims,
+		producerClaimUpdates: producerClaimUpdates,
 	}
 }
 
 // applyPendingSnapshotMetaLocked atomically installs per-model backend
 // ownership, pre-collapse ambiguity, mixed-owner conflict flags, typed failure
-// kinds, carried (stale-preserved + job-window-restored) row freshness, and
-// successful per-producer last-known ownership snapshots while holding l.mu
-// right alongside l.current = &snapshot.
+// kinds, carried (stale-preserved + job-window-restored) row freshness,
+// pre-truncation/pre-restore raw peer path claims, and successful per-producer
+// last-known ownership snapshots while holding l.mu right alongside
+// l.current = &snapshot.
 func (l *Library) applyPendingSnapshotMetaLocked(merged wire.LocalModelsSnapshot, meta *pendingSnapshotMeta, restoredStaleIDs []string) {
 	prevAmbiguous := l.ambiguousModelIDs
 	prevMixedOwner := l.mixedOwnerModelIDs
@@ -3284,6 +3352,7 @@ func (l *Library) applyPendingSnapshotMetaLocked(merged wire.LocalModelsSnapshot
 			l.modelBackends = nil
 			l.ambiguousModelIDs = nil
 			l.mixedOwnerModelIDs = nil
+			l.rawPeerClaims = nil
 			l.carriedRows = make(map[string]bool)
 		}
 		for _, id := range restoredStaleIDs {
@@ -3291,12 +3360,16 @@ func (l *Library) applyPendingSnapshotMetaLocked(merged wire.LocalModelsSnapshot
 		}
 		return
 	}
-	if len(meta.producerUpdates) > 0 {
-		if l.lastKnownProducerModels == nil {
-			l.lastKnownProducerModels = make(map[string]map[string]wire.LocalModel, len(meta.producerUpdates))
+	if len(meta.producerClaimUpdates) > 0 {
+		if l.lastKnownProducerClaims == nil {
+			l.lastKnownProducerClaims = make(map[string][]rawModelOwnershipClaim, len(meta.producerClaimUpdates))
 		}
-		for key, rows := range meta.producerUpdates {
-			l.lastKnownProducerModels[key] = rows
+		for key, claims := range meta.producerClaimUpdates {
+			if claims == nil {
+				l.lastKnownProducerClaims[key] = []rawModelOwnershipClaim{}
+			} else {
+				l.lastKnownProducerClaims[key] = cloneRawModelOwnershipClaims(claims)
+			}
 		}
 	}
 	preserved := make(map[string]bool, len(meta.preservedIDs)+len(restoredStaleIDs))
@@ -3321,6 +3394,7 @@ func (l *Library) applyPendingSnapshotMetaLocked(merged wire.LocalModelsSnapshot
 	l.modelBackends = meta.producerByID
 	l.ambiguousModelIDs = meta.ambiguousIDs
 	l.mixedOwnerModelIDs = meta.mixedOwnerIDs
+	l.rawPeerClaims = cloneRawModelOwnershipClaims(meta.rawClaims)
 	if l.crashFailureKinds == nil {
 		l.crashFailureKinds = make(map[string]crashFailureKind)
 	}
@@ -3765,7 +3839,7 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 						Detail: "selected_files download requires a fresh, uniquely oMLX-owned catalog model",
 					}, true
 				}
-				if _, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshot(modelsDir, action.Model, matchedRow, view.snap, cleanedFiles); targetErr != nil {
+				if _, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshotAndPeers(modelsDir, action.Model, matchedRow, view.snap, view.rawPeerClaims, cleanedFiles); targetErr != nil {
 					return &wire.LocalModelActionRefusal{
 						Code:   "INVALID_SELECTED_FILES",
 						Detail: "selected_files resolves outside the owning model weights directory, collides with another model, or traverses a symlink",
@@ -5498,7 +5572,7 @@ func (l *Library) startLibraryStreamWithFence(
 				Detail: "selected_files download requires a fresh, uniquely oMLX-owned catalog model",
 			}
 		}
-		resolvedDest, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshot(modelsDir, action.Model, matchedRow, view.snap, action.SelectedFiles)
+		resolvedDest, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshotAndPeers(modelsDir, action.Model, matchedRow, view.snap, view.rawPeerClaims, action.SelectedFiles)
 		if targetErr != nil {
 			return nil, &wire.LocalModelActionRefusal{
 				Code:   "INVALID_SELECTED_FILES",
@@ -6163,12 +6237,13 @@ func (l *Library) commitSelectiveDownloadFenced(
 	if !samePhysicalPath(initWeightsRoot, pinnedWeightsRoot, selectiveVolumeCaseInsensitiveFn(initWeightsRoot)) {
 		return fmt.Errorf("%w: weights root changed from pinned preflight directory before preparation", ErrInvalidSelectedDownloadFiles)
 	}
-	batch, err := PrepareStagedSelectedDownloadFilesForModelWithSnapshot(
+	batch, err := PrepareStagedSelectedDownloadFilesForModelWithSnapshotAndPeers(
 		stageModelsDir,
 		initWeightsRoot,
 		modelID,
 		initRow,
 		initView.snap,
+		initView.rawPeerClaims,
 		pinnedDestDir,
 		selected,
 	)
@@ -6202,7 +6277,7 @@ func (l *Library) commitSelectiveDownloadFenced(
 	if !samePhysicalPath(liveWeightsRoot, pinnedWeightsRoot, caseInsensitive) {
 		return fmt.Errorf("%w: weights root changed from pinned directory before rename", ErrInvalidSelectedDownloadFiles)
 	}
-	liveDestDir, _, destErr := ValidateUniqueModelDestinationInSnapshot(liveWeightsRoot, modelID, liveRow, liveView.snap)
+	liveDestDir, _, destErr := ValidateUniqueModelDestinationInSnapshotWithPeerClaims(liveWeightsRoot, modelID, liveRow, liveView.snap, liveView.rawPeerClaims)
 	if destErr != nil {
 		return destErr
 	}

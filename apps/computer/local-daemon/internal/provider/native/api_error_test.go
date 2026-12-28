@@ -1109,5 +1109,142 @@ func TestOMLXHTTP503MetalOOMRawPiEventsAndClassification(t *testing.T) {
 			t.Fatalf("message_end prefixed 503 + nested 413 = failureCode=%q diag=%+v, want context_too_long 413",
 				turnEnd413.failureCode, turnEnd413.diagnostics)
 		}
+
+		// 15. R8 P2-4: Consume decoded JSON envelopes as one unit so arbitrary
+		// nested metadata objects (e.g. previousAttempt) NEVER promote or
+		// override current HTTP status across ParseStructuredAPIError,
+		// auto_retry_start, and applyMessageEnd.
+		t.Run("r8_previous_attempt_503_does_not_promote_without_current_status", func(t *testing.T) {
+			rawMsg := `{"error":{"code":"metal_oom"},"previousAttempt":{"status":503}}`
+			if parsed, ok := ParseStructuredAPIError(rawMsg); !ok || parsed.StatusCode != nil {
+				t.Fatalf("ParseStructuredAPIError(%q) = (%+v, %v), want StatusCode=nil", rawMsg, parsed, ok)
+			}
+			if got := extractAllStructuredHTTPStatuses(rawMsg); len(got) != 0 {
+				t.Fatalf("extractAllStructuredHTTPStatuses(%q) = %v, want empty", rawMsg, got)
+			}
+
+			// Retry path:
+			turnR := newTestPiTurn(t)
+			raw, _ := json.Marshal(map[string]any{
+				"type":         "auto_retry_start",
+				"errorMessage": rawMsg,
+			})
+			var frame piEventFrame
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatal(err)
+			}
+			turnR.apply(frame, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turnR.events:
+				if ev.Kind != EventRetry {
+					t.Fatalf("expected EventRetry, got %+v", ev)
+				}
+				if ev.Diagnostics != nil && (ev.Diagnostics.Code == "metal_oom" || (ev.Diagnostics.StatusCode != nil && *ev.Diagnostics.StatusCode == 503)) {
+					t.Fatalf("previousAttempt.status=503 must NOT promote retry to 503 metal_oom, got diag=%+v", ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry")
+			}
+
+			// message_end path:
+			turnEnd := newTestPiTurn(t)
+			turnEnd.applyMessageEnd(parseMsg(map[string]any{
+				"role":         "assistant",
+				"model":        "omlx/qwen3-8b:4bit",
+				"stopReason":   "error",
+				"errorMessage": rawMsg,
+			}), time.Unix(1_700_000_000, 0))
+			if turnEnd.diagnostics.Code == "metal_oom" || (turnEnd.diagnostics.StatusCode != nil && *turnEnd.diagnostics.StatusCode == 503) {
+				t.Fatalf("previousAttempt.status=503 must NOT promote message_end to 503 metal_oom, got failureCode=%q diag=%+v",
+					turnEnd.failureCode, turnEnd.diagnostics)
+			}
+		})
+
+		t.Run("r8_previous_attempt_413_does_not_override_current_503_metal_oom", func(t *testing.T) {
+			rawMsg := `{"status":503,"error":{"code":"metal_oom"},"previousAttempt":{"status":413}}`
+			if structuredErrorMessageIndicatesHTTP413(rawMsg) {
+				t.Fatalf("structuredErrorMessageIndicatesHTTP413(%q) = true, want false", rawMsg)
+			}
+			if got := extractAllStructuredHTTPStatuses(rawMsg); len(got) != 1 || got[0] != 503 {
+				t.Fatalf("extractAllStructuredHTTPStatuses(%q) = %v, want [503]", rawMsg, got)
+			}
+			if parsed, ok := ParseStructuredAPIError(rawMsg); !ok || parsed.StatusCode == nil || *parsed.StatusCode != 503 {
+				t.Fatalf("ParseStructuredAPIError(%q) = (%+v, %v), want StatusCode=503", rawMsg, parsed, ok)
+			} else if fc, diag := ClassifyStructuredAPIError(parsed); fc != "model_service_error" || diag.Code != "metal_oom" || diag.StatusCode == nil || *diag.StatusCode != 503 {
+				t.Fatalf("ClassifyStructuredAPIError = (%q, %+v), want model_service_error metal_oom 503", fc, diag)
+			}
+
+			// Retry path:
+			turnR := newTestPiTurn(t)
+			raw, _ := json.Marshal(map[string]any{
+				"type":         "auto_retry_start",
+				"errorMessage": rawMsg,
+			})
+			var frame piEventFrame
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatal(err)
+			}
+			turnR.apply(frame, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turnR.events:
+				if ev.Kind != EventRetry || ev.Diagnostics == nil ||
+					ev.Diagnostics.Code != "metal_oom" ||
+					ev.Diagnostics.StatusCode == nil || *ev.Diagnostics.StatusCode != 503 {
+					t.Fatalf("previousAttempt.status=413 must NOT override current 503 metal_oom on retry, got %+v diag=%+v", ev, ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry")
+			}
+
+			// message_end path:
+			turnEnd := newTestPiTurn(t)
+			turnEnd.applyMessageEnd(parseMsg(map[string]any{
+				"role":         "assistant",
+				"model":        "omlx/qwen3-8b:4bit",
+				"stopReason":   "error",
+				"errorMessage": rawMsg,
+			}), time.Unix(1_700_000_000, 0))
+			if turnEnd.failureCode != "model_service_error" || turnEnd.diagnostics.Code != "metal_oom" ||
+				turnEnd.diagnostics.StatusCode == nil || *turnEnd.diagnostics.StatusCode != 503 {
+				t.Fatalf("previousAttempt.status=413 must NOT override current 503 metal_oom on message_end, got failureCode=%q diag=%+v",
+					turnEnd.failureCode, turnEnd.diagnostics)
+			}
+		})
+
+		t.Run("r8_status_code_snake_and_diagnostic_previous_attempt_ignored", func(t *testing.T) {
+			if parsed, ok := ParseStructuredAPIError(`{"status_code":500,"error":{"status":503,"code":"metal_oom"}}`); !ok ||
+				parsed.StatusCode == nil || *parsed.StatusCode != 500 {
+				t.Fatalf("status_code=500 vs error.status=503 expected veto to 500, got (%+v, %v)", parsed, ok)
+			}
+			turnR := newTestPiTurn(t)
+			raw, _ := json.Marshal(map[string]any{
+				"type": "auto_retry_start",
+				"diagnostics": []any{
+					map[string]any{
+						"type":  "provider_error",
+						"error": map[string]any{"code": "metal_oom"},
+						"details": map[string]any{
+							"previousAttempt": map[string]any{"status": 503},
+						},
+					},
+				},
+			})
+			var frame piEventFrame
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatal(err)
+			}
+			turnR.apply(frame, time.Unix(1_700_000_000, 0))
+			select {
+			case ev := <-turnR.events:
+				if ev.Kind != EventRetry {
+					t.Fatalf("expected EventRetry, got %+v", ev)
+				}
+				if ev.Diagnostics != nil && (ev.Diagnostics.Code == "metal_oom" || (ev.Diagnostics.StatusCode != nil && *ev.Diagnostics.StatusCode == 503)) {
+					t.Fatalf("diagnostic details.previousAttempt must NOT promote to 503 metal_oom, got diag=%+v", ev.Diagnostics)
+				}
+			default:
+				t.Fatal("expected EventRetry")
+			}
+		})
 	})
 }

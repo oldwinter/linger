@@ -4600,4 +4600,465 @@ func TestOMLXWave2R7PersistentLastKnownProducerOwnershipAcrossAllDownRefresh(t *
 		_, err := os.Stat(filepath.Join(dest4, "config.json"))
 		return err == nil && lib.ActiveJobCount() == 0
 	})
+
+	// Refresh 5 (R8 P2-3): take b2 down a SECOND time after b2 already
+	// recovered cleanly without survive-all-down:4bit in Refresh 4. Because b2's
+	// authoritative lastKnownProducerClaims entry is empty, carry-forward MUST
+	// NOT consult cumulative HandlesModel state and MUST NOT resurrect false
+	// ambiguity while b1 still serves survive-all-down:4bit.
+	failB2.Store(true)
+	lib.Refresh(context.Background())
+	if lib.IsAmbiguousModelID("survive-all-down:4bit") {
+		t.Fatal("refresh5: b2 re-outage after authoritative empty refresh must NOT resurrect false ambiguity")
+	}
+	recGet5 := httptest.NewRecorder()
+	handler.ServeHTTP(recGet5, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/hf-recommendations", nil))
+	if recGet5.Code != http.StatusOK {
+		t.Fatalf("refresh5: hf-recommendations status=%d body=%s", recGet5.Code, recGet5.Body.String())
+	}
+	var recEnv5 struct {
+		OK   bool                        `json:"ok"`
+		Data OMLXHFRecommendationsResult `json:"data"`
+	}
+	if err := json.Unmarshal(recGet5.Body.Bytes(), &recEnv5); err != nil {
+		t.Fatal(err)
+	}
+	if len(recEnv5.Data.Recommendations) != 1 || recEnv5.Data.Recommendations[0].CatalogModelID != "survive-all-down:4bit" {
+		t.Fatalf("refresh5: expected catalog_model_id=survive-all-down:4bit to remain eligible, got %+v", recEnv5.Data.Recommendations)
+	}
+	recDL5 := httptest.NewRecorder()
+	handler.ServeHTTP(recDL5, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"survive-all-down:4bit","selected_files":["config.json"]}`),
+	))
+	if recDL5.Code != http.StatusOK {
+		t.Fatalf("refresh5: expected download 200 OK while b2 is down after clean release, got %d %s", recDL5.Code, recDL5.Body.String())
+	}
+	waitFor(t, "refresh5 download completes cleanly", func() bool {
+		return lib.ActiveJobCount() == 0
+	})
+}
+
+// TestOMLXWave2R8RawPeerClaimsCatchRestoredPeerSymlinkOverlap verifies Codex R7
+// finding #1a: when peer Y gets a new symlink storage claim (alias -> shared)
+// in a fresh status read while Y's supervised job changes during that read (so
+// keepRowsForJobsChangedDuringReadLocked restores Y's old row and old storage
+// path in the public snapshot), rawPeerClaims retains Y's fresh alias claim so
+// X targeting shared fails closed at BOTH preflight and final fenced commit,
+// leaving Y's existing config.json untouched.
+func TestOMLXWave2R8RawPeerClaimsCatchRestoredPeerSymlinkOverlap(t *testing.T) {
+	fake := newFakeTool(t)
+	modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+	sharedDir := filepath.Join(modelsDir, "shared")
+	oldPeerDir := filepath.Join(modelsDir, "old-peer-y")
+	aliasDir := filepath.Join(modelsDir, "alias-y")
+	if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(oldPeerDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sharedDir, aliasDir); err != nil {
+		t.Fatalf("symlink alias-y -> shared: %v", err)
+	}
+	origConfig := []byte(`{"owner":"peer-y-original"}`)
+	if err := os.WriteFile(filepath.Join(sharedDir, "config.json"), origConfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	makeRow := func(id, state, engine, dir string) map[string]any {
+		row := model(id, state)
+		row["engine"] = engine
+		primaryPath := filepath.Join(dir, "config.json")
+		row["storage"] = map[string]any{
+			"dir":           dir,
+			"dedicated_dir": true,
+			"primary_path":  primaryPath,
+			"disk_bytes":    128,
+			"files_present": true,
+			"files": []map[string]any{
+				{"path": primaryPath, "role": "other", "size_bytes": 128, "present": true},
+			},
+		}
+		return row
+	}
+
+	writeStatus := func(peerDir string) {
+		t.Helper()
+		rowX := makeRow("r8-target-x:4bit", "idle", "omlx", sharedDir)
+		rowY := makeRow("r8-peer-y:4bit", "idle", "llama.cpp", peerDir)
+		st := status(rowX, rowY)
+		st["host"].(map[string]any)["models_dir"] = modelsDir
+		fake.write("status.json", st)
+	}
+
+	// Initial healthy snapshot: X owns shared, peer Y owns unrelated old-peer-y.
+	writeStatus(oldPeerDir)
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	// Helper simulating a fresh status read where peer Y now claims alias-y -> shared,
+	// while Y's supervised job changed during the read so keepRowsForJobsChangedDuringReadLocked
+	// restores Y's old row (old-peer-y) in l.current while rawPeerClaims retains alias-y.
+	publishRestoredPeerRefresh := func() {
+		t.Helper()
+		writeStatus(aliasDir)
+		tool, gen := lib.toolHandle.Snapshot()
+		lib.mu.Lock()
+		startedBeforeJob := lib.jobsAtReadStartLocked()
+		lib.jobs["r8-peer-y:4bit"] = &job{action: Action{Name: ActionDownload, Model: "r8-peer-y:4bit"}}
+		lib.mu.Unlock()
+		freshSnap, _, freshMeta := lib.read(context.Background(), tool, gen)
+		lib.commitWithUnloadFenceMetaAndPriorHook(freshSnap, &freshMeta, true, startedBeforeJob, unloadFenceSnapshot{}, nil, nil)
+		lib.mu.Lock()
+		delete(lib.jobs, "r8-peer-y:4bit")
+		lib.mu.Unlock()
+	}
+
+	// Case A: Mid-copy commit test. Start X's download while Y still owns old-peer-y;
+	// mid-copy right before rename, publish the restored-row refresh where Y claims alias-y -> shared.
+	fake.script("download", fakeScript{
+		AvailableFiles: []string{"config.json"},
+		Lines: []fakeLine{
+			{Line: progressLine("r8-target-x:4bit", "download", 1, 1)},
+			{Line: resultLine("r8-target-x:4bit")},
+		},
+	})
+	var (
+		hookFired          atomic.Bool
+		sawOldPeerAtCommit atomic.Bool
+		sawTargetFresh     atomic.Bool
+	)
+	lib.mu.Lock()
+	lib.testBeforeSelectiveCommitRename = func() {
+		hookFired.Store(true)
+		publishRestoredPeerRefresh()
+		if peerRow := lib.catalogRowForModel("r8-peer-y:4bit"); peerRow != nil && peerRow.Storage != nil && peerRow.Storage.Dir == oldPeerDir {
+			sawOldPeerAtCommit.Store(true)
+		}
+		if xView := lib.currentEligibilityView(); !xView.carried["r8-target-x:4bit"] {
+			sawTargetFresh.Store(true)
+		}
+	}
+	lib.mu.Unlock()
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+	recStart := httptest.NewRecorder()
+	handler.ServeHTTP(recStart, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"r8-target-x:4bit","selected_files":["config.json"]}`),
+	))
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("initial download before peer collision expected 200 OK, got %d %s", recStart.Code, recStart.Body.String())
+	}
+	waitFor(t, "mid-copy restored peer collision rejected", func() bool {
+		return hookFired.Load() && lib.ActiveJobCount() == 0
+	})
+	lib.mu.Lock()
+	lib.testBeforeSelectiveCommitRename = nil
+	commitErr := lib.selectiveCommitErrors["r8-target-x:4bit"]
+	lib.mu.Unlock()
+	if commitErr == nil || commitErr.Code != "DOWNLOAD_FAILED" {
+		t.Fatalf("expected DOWNLOAD_FAILED on mid-copy restored-peer symlink collision, got %+v", commitErr)
+	}
+	if !sawOldPeerAtCommit.Load() {
+		t.Fatalf("expected public snapshot right before fenced rename to hold restored old peer dir %q", oldPeerDir)
+	}
+	if !sawTargetFresh.Load() {
+		t.Fatal("expected target r8-target-x:4bit to stay fresh right before fenced rename so rejection came strictly from rawPeerClaims")
+	}
+	if got, err := os.ReadFile(filepath.Join(sharedDir, "config.json")); err != nil || string(got) != string(origConfig) {
+		t.Fatalf("shared/config.json was modified on mid-copy restored-peer collision: got=%q err=%v", string(got), err)
+	}
+
+	// Case B: Preflight test against a freshly published restored-row state
+	// (no active job / no background refresh racing): reset to oldPeerDir,
+	// then publish the restored-row refresh where public snapshot keeps
+	// oldPeerDir while rawPeerClaims records aliasDir -> sharedDir.
+	writeStatus(oldPeerDir)
+	lib.Refresh(context.Background())
+	publishRestoredPeerRefresh()
+	if peerRow := lib.catalogRowForModel("r8-peer-y:4bit"); peerRow == nil || peerRow.Storage == nil || peerRow.Storage.Dir != oldPeerDir {
+		t.Fatalf("preflight setup expected public snapshot to hold restored old peer dir %q, got %+v", oldPeerDir, peerRow)
+	}
+	if xView := lib.currentEligibilityView(); xView.carried["r8-target-x:4bit"] || !xView.carried["r8-peer-y:4bit"] {
+		t.Fatalf("preflight setup expected target fresh and peer carried, got target=%v peer=%v",
+			xView.carried["r8-target-x:4bit"], xView.carried["r8-peer-y:4bit"])
+	}
+	beforeCalls := len(fake.calls())
+	recPre := httptest.NewRecorder()
+	handler.ServeHTTP(recPre, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"r8-target-x:4bit","selected_files":["config.json"]}`),
+	))
+	if recPre.Code != http.StatusBadRequest || !strings.Contains(recPre.Body.String(), "invalid_selected_files") {
+		t.Fatalf("preflight against restored-peer symlink claim expected 400 invalid_selected_files, got %d %s", recPre.Code, recPre.Body.String())
+	}
+	if len(fake.calls()) != beforeCalls {
+		t.Fatalf("blocked preflight must not spawn any tool call, calls grew %d -> %d", beforeCalls, len(fake.calls()))
+	}
+	if got, err := os.ReadFile(filepath.Join(sharedDir, "config.json")); err != nil || string(got) != string(origConfig) {
+		t.Fatalf("shared/config.json was modified after preflight rejection: got=%q err=%v", string(got), err)
+	}
+}
+
+// TestOMLXWave2R8RawPeerClaimsPast1024CapBlocksOverlap verifies Codex R7
+// finding #1b: a peer Y located past the 1,024-row display cap in status.json
+// claiming alias -> shared is captured in rawPeerClaims and blocks X targeting
+// shared at BOTH preflight and final fenced commit with original bytes intact.
+func TestOMLXWave2R8RawPeerClaimsPast1024CapBlocksOverlap(t *testing.T) {
+	fake := newFakeTool(t)
+	modelsDir := filepath.Join(fake.tool.BaseDirectory, "models")
+	sharedDir := filepath.Join(modelsDir, "shared-1025")
+	aliasDir := filepath.Join(modelsDir, "alias-1025")
+	if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sharedDir, aliasDir); err != nil {
+		t.Fatalf("symlink alias-1025 -> shared-1025: %v", err)
+	}
+	origConfig := []byte(`{"owner":"peer-1025-original"}`)
+	if err := os.WriteFile(filepath.Join(sharedDir, "config.json"), origConfig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	buildStatus := func(includeOverflowPeer bool) map[string]any {
+		rows := make([]map[string]any, 0, maxLocalModelsSnapshotModels+1)
+		rowX := model("r8-cap-target-x:4bit", "idle")
+		rowX["engine"] = "omlx"
+		xPrimary := filepath.Join(sharedDir, "config.json")
+		rowX["storage"] = map[string]any{
+			"dir":           sharedDir,
+			"dedicated_dir": true,
+			"primary_path":  xPrimary,
+			"disk_bytes":    128,
+			"files_present": true,
+			"files": []map[string]any{
+				{"path": xPrimary, "role": "other", "size_bytes": 128, "present": true},
+			},
+		}
+		rows = append(rows, rowX)
+		for i := 1; i < maxLocalModelsSnapshotModels; i++ {
+			filler := model(fmt.Sprintf("r8-cap-filler-%04d:4bit", i), "absent")
+			filler["engine"] = "llama.cpp"
+			rows = append(rows, filler)
+		}
+		if includeOverflowPeer {
+			peerY := model("r8-cap-peer-y:4bit", "idle")
+			peerY["engine"] = "llama.cpp"
+			yPrimary := filepath.Join(aliasDir, "config.json")
+			peerY["storage"] = map[string]any{
+				"dir":           aliasDir,
+				"dedicated_dir": true,
+				"primary_path":  yPrimary,
+				"disk_bytes":    128,
+				"files_present": true,
+				"files": []map[string]any{
+					{"path": yPrimary, "role": "other", "size_bytes": 128, "present": true},
+				},
+			}
+			rows = append(rows, peerY)
+		}
+		st := status(rows...)
+		st["host"].(map[string]any)["models_dir"] = modelsDir
+		return st
+	}
+
+	// Start without the row-#1025 peer so we can exercise mid-copy commit rejection too.
+	fake.write("status.json", buildStatus(false))
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	fake.script("download", fakeScript{
+		AvailableFiles: []string{"config.json"},
+		Lines: []fakeLine{
+			{Line: progressLine("r8-cap-target-x:4bit", "download", 1, 1)},
+			{Line: resultLine("r8-cap-target-x:4bit")},
+		},
+	})
+	var hookFired atomic.Bool
+	lib.mu.Lock()
+	lib.testBeforeSelectiveCommitRename = func() {
+		hookFired.Store(true)
+		fake.write("status.json", buildStatus(true))
+		lib.Refresh(context.Background())
+	}
+	lib.mu.Unlock()
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+	recStart := httptest.NewRecorder()
+	handler.ServeHTTP(recStart, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"r8-cap-target-x:4bit","selected_files":["config.json"]}`),
+	))
+	if recStart.Code != http.StatusOK {
+		t.Fatalf("mid-copy setup download expected 200 OK, got %d %s", recStart.Code, recStart.Body.String())
+	}
+	waitFor(t, "mid-copy row-1025 peer collision rejected", func() bool {
+		return hookFired.Load() && lib.ActiveJobCount() == 0
+	})
+	lib.mu.Lock()
+	lib.testBeforeSelectiveCommitRename = nil
+	commitErr := lib.selectiveCommitErrors["r8-cap-target-x:4bit"]
+	lib.mu.Unlock()
+	if commitErr == nil || commitErr.Code != "DOWNLOAD_FAILED" {
+		t.Fatalf("expected DOWNLOAD_FAILED when row-#1025 peer claims alias->shared mid-copy, got %+v", commitErr)
+	}
+	snap := lib.Snapshot()
+	if snap == nil || len(snap.Models) != maxLocalModelsSnapshotModels {
+		t.Fatalf("expected snapshot.Models capped at %d, got %d", maxLocalModelsSnapshotModels, len(snap.Models))
+	}
+	if lib.catalogRowForModel("r8-cap-peer-y:4bit") != nil {
+		t.Fatal("expected row-#1025 peer to remain excluded from 1024-row public snapshot")
+	}
+	if got, err := os.ReadFile(filepath.Join(sharedDir, "config.json")); err != nil || string(got) != string(origConfig) {
+		t.Fatalf("shared-1025/config.json was modified on mid-copy row-#1025 collision: got=%q err=%v", string(got), err)
+	}
+
+	// Preflight against the exact same 1025-row status.json must ALSO reject with HTTP 400 and 0 new download calls.
+	beforeCalls := len(fake.calls())
+	recPre := httptest.NewRecorder()
+	handler.ServeHTTP(recPre, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"r8-cap-target-x:4bit","selected_files":["config.json"]}`),
+	))
+	if recPre.Code != http.StatusBadRequest || !strings.Contains(recPre.Body.String(), "invalid_selected_files") {
+		t.Fatalf("preflight against row-#1025 peer expected 400 invalid_selected_files, got %d %s", recPre.Code, recPre.Body.String())
+	}
+	if len(fake.calls()) != beforeCalls {
+		t.Fatalf("blocked preflight must not spawn any tool call, calls grew %d -> %d", beforeCalls, len(fake.calls()))
+	}
+}
+
+// TestOMLXWave2R8TruncatedBaseRowPast1024BlocksOMLXBackendMixedOwner verifies
+// Codex R7 finding #2: when status.json contains 1,024 absent fillers followed
+// by a llama.cpp row X at position #1025, and an oMLX backend inserts X by
+// evicting a filler during mergeBackendSnapshots, X MUST still be marked
+// mixed-owner/ambiguous, omitted from recommendations, and rejected
+// pre-dispatch on download with 0 tool calls.
+func TestOMLXWave2R8TruncatedBaseRowPast1024BlocksOMLXBackendMixedOwner(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/admin/api/models":
+			_, _ = w.Write([]byte(`{"models":[{"id":"evict-mixed:4bit","loaded":false,"context_length":32768}]}`))
+		case "/admin/api/hf/recommendations":
+			_, _ = w.Write([]byte(`{
+				"chip": "Apple M4 Max",
+				"memory_gb": 64,
+				"recommendations": [
+					{"id": "evict-mixed:4bit", "name": "Evict Mixed", "quantization": "4bit"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	backend, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, TotalMemoryBytes: 64 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeTool(t)
+	rows := make([]map[string]any, 0, maxLocalModelsSnapshotModels+1)
+	for i := 0; i < maxLocalModelsSnapshotModels; i++ {
+		filler := model(fmt.Sprintf("evict-filler-%04d:4bit", i), "absent")
+		filler["engine"] = "llama.cpp"
+		rows = append(rows, filler)
+	}
+	baseX := model("evict-mixed:4bit", "absent")
+	baseX["engine"] = "llama.cpp"
+	rows = append(rows, baseX)
+	fake.write("status.json", status(rows...))
+
+	lib := New(Options{
+		Tool:              &fake.tool,
+		Environment:       map[string]string{"LOCALMODELS_FAKE_TOOL": "1"},
+		StateDirectory:    t.TempDir(),
+		Backends:          []LocalModelBackend{backend},
+		JobDirectory:      filepath.Join(t.TempDir(), "jobs"),
+		ProgressInterval:  20 * time.Millisecond,
+		IdleSweepInterval: time.Hour,
+	})
+	t.Cleanup(lib.Close)
+	lib.Refresh(context.Background())
+
+	snap := lib.Snapshot()
+	if snap == nil || len(snap.Models) != maxLocalModelsSnapshotModels {
+		t.Fatalf("expected merged snapshot capped at %d rows, got %d", maxLocalModelsSnapshotModels, len(snap.Models))
+	}
+	if lib.catalogRowForModel("evict-mixed:4bit") == nil {
+		t.Fatal("expected oMLX backend to evict a filler and insert evict-mixed:4bit into merged snapshot")
+	}
+	if !lib.IsMixedOwnerModelID("evict-mixed:4bit") || !lib.IsAmbiguousModelID("evict-mixed:4bit") {
+		t.Fatalf("expected evict-mixed:4bit marked mixed-owner & ambiguous, got mixed=%v amb=%v",
+			lib.IsMixedOwnerModelID("evict-mixed:4bit"), lib.IsAmbiguousModelID("evict-mixed:4bit"))
+	}
+
+	handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
+		Library:      lib,
+		HostPlatform: "darwin",
+		HostArch:     "arm64",
+	})
+	recGet := httptest.NewRecorder()
+	handler.ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/v1/local-models/omlx/hf-recommendations", nil))
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("hf-recommendations status=%d body=%s", recGet.Code, recGet.Body.String())
+	}
+	var recEnv struct {
+		OK   bool                        `json:"ok"`
+		Data OMLXHFRecommendationsResult `json:"data"`
+	}
+	if err := json.Unmarshal(recGet.Body.Bytes(), &recEnv); err != nil {
+		t.Fatal(err)
+	}
+	if len(recEnv.Data.Recommendations) != 1 || recEnv.Data.Recommendations[0].CatalogModelID != "" {
+		t.Fatalf("truncated base llama.cpp row #1025 must suppress recommendation catalog_model_id, got %+v", recEnv.Data.Recommendations)
+	}
+
+	recDL := httptest.NewRecorder()
+	handler.ServeHTTP(recDL, httptest.NewRequest(
+		http.MethodPost,
+		"/v1/local-models/omlx/download",
+		strings.NewReader(`{"model_id":"evict-mixed:4bit","selected_files":["config.json"]}`),
+	))
+	if recDL.Code != http.StatusBadRequest || !strings.Contains(recDL.Body.String(), "ambiguous_model_id") {
+		t.Fatalf("download expected 400 ambiguous_model_id, got %d %s", recDL.Code, recDL.Body.String())
+	}
+	if calls := strings.Join(fake.calls(), "\n"); strings.Contains(calls, "download") {
+		t.Fatalf("blocked download must perform 0 download tool calls, saw: %s", calls)
+	}
 }

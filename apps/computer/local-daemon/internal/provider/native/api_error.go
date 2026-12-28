@@ -25,6 +25,7 @@ type apiErrorPayload struct {
 	Type                 string          `json:"type"`
 	Status               json.RawMessage `json:"status"`
 	StatusCode           json.RawMessage `json:"statusCode"`
+	StatusCodeSnake      json.RawMessage `json:"status_code"`
 	HTTPStatusShort      json.RawMessage `json:"httpStatus"`
 	HTTPStatusShortSnake json.RawMessage `json:"http_status"`
 	HTTPStatusCode       json.RawMessage `json:"httpStatusCode"`
@@ -34,7 +35,7 @@ type apiErrorPayload struct {
 
 func isHTTPErrorStatus(value int64) bool { return value >= 400 && value <= 599 }
 
-var structuredHTTPStatusKeys = []string{"status", "statusCode", "httpStatus", "http_status", "httpStatusCode", "http_status_code"}
+var structuredHTTPStatusKeys = []string{"status", "statusCode", "status_code", "httpStatus", "http_status", "httpStatusCode", "http_status_code"}
 
 func structuredHTTPErrorStatus(fields map[string]json.RawMessage) *int {
 	for _, key := range structuredHTTPStatusKeys {
@@ -61,6 +62,7 @@ func apiErrorPayloadHTTPStatus(payload apiErrorPayload) *int {
 	for _, raw := range []json.RawMessage{
 		payload.Status,
 		payload.StatusCode,
+		payload.StatusCodeSnake,
 		payload.HTTPStatusShort,
 		payload.HTTPStatusShortSnake,
 		payload.HTTPStatusCode,
@@ -79,6 +81,7 @@ func apiErrorPayloadAllHTTPStatuses(payload apiErrorPayload) []int {
 	for _, raw := range []json.RawMessage{
 		payload.Status,
 		payload.StatusCode,
+		payload.StatusCodeSnake,
 		payload.HTTPStatusShort,
 		payload.HTTPStatusShortSnake,
 		payload.HTTPStatusCode,
@@ -188,6 +191,7 @@ func apiErrorPayloadHasHTTPStatus(payload apiErrorPayload, target int64) bool {
 	for _, raw := range []json.RawMessage{
 		payload.Status,
 		payload.StatusCode,
+		payload.StatusCodeSnake,
 		payload.HTTPStatusShort,
 		payload.HTTPStatusShortSnake,
 		payload.HTTPStatusCode,
@@ -219,6 +223,13 @@ func scanAPIErrorEnvelopes(text string, visit func(apiErrorEnvelope) bool) {
 		if dec.Decode(&body) == nil {
 			if visit(body) {
 				return
+			}
+			// Consume the entire decoded top-level JSON object as one unit so
+			// arbitrary nested metadata objects (such as previousAttempt,
+			// history, or details) are never re-scanned as standalone envelopes.
+			if advance := int(dec.InputOffset()); advance > 0 && advance <= len(rest) {
+				rest = rest[advance:]
+				continue
 			}
 		}
 		rest = rest[1:]

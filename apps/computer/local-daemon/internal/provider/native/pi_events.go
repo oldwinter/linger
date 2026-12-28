@@ -59,6 +59,7 @@ type piWireDiagnostic struct {
 		Type                 string          `json:"type"`
 		Status               json.RawMessage `json:"status"`
 		StatusCode           json.RawMessage `json:"statusCode"`
+		StatusCodeSnake      json.RawMessage `json:"status_code"`
 		HTTPStatusShort      json.RawMessage `json:"httpStatus"`
 		HTTPStatusShortSnake json.RawMessage `json:"http_status"`
 		HTTPStatusCode       json.RawMessage `json:"httpStatusCode"`
@@ -144,6 +145,7 @@ func collectAllDiagnosticHTTPStatuses(entries []piWireDiagnostic) []int {
 			for _, raw := range []json.RawMessage{
 				entry.Error.Status,
 				entry.Error.StatusCode,
+				entry.Error.StatusCodeSnake,
 				entry.Error.HTTPStatusShort,
 				entry.Error.HTTPStatusShortSnake,
 				entry.Error.HTTPStatusCode,
@@ -176,6 +178,7 @@ func piStructuredErrorFromDiagnostics(entries []piWireDiagnostic) (StructuredAPI
 			for _, raw := range []json.RawMessage{
 				entry.Error.Status,
 				entry.Error.StatusCode,
+				entry.Error.StatusCodeSnake,
 				entry.Error.HTTPStatusShort,
 				entry.Error.HTTPStatusShortSnake,
 				entry.Error.HTTPStatusCode,

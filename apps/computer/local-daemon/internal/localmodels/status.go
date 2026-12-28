@@ -142,34 +142,86 @@ func mapStatus(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, error) 
 	return snapshot, err
 }
 
+// rawModelOwnershipClaim captures a valid catalog row's identity, engine,
+// source URL, and raw storage path claims BEFORE the 1,024-row display cap,
+// backend merge eviction, or job-window row restoration. Because status.json
+// and backend snapshots are bounded in size, collecting compact claims across
+// all valid rows remains strictly bounded.
+type rawModelOwnershipClaim struct {
+	ModelID      string
+	Engine       string
+	SourceURL    string
+	Dir          string
+	DedicatedDir bool
+	PrimaryPath  string
+	FilePaths    []string
+}
+
+func rawModelClaimFromModel(model wire.LocalModel) rawModelOwnershipClaim {
+	claim := rawModelOwnershipClaim{
+		ModelID:   strings.TrimSpace(model.ID),
+		Engine:    model.Engine,
+		SourceURL: model.SourceURL,
+	}
+	if model.Storage != nil {
+		claim.Dir = strings.TrimSpace(model.Storage.Dir)
+		claim.DedicatedDir = model.Storage.DedicatedDir
+		claim.PrimaryPath = strings.TrimSpace(model.Storage.PrimaryPath)
+		if len(model.Storage.Files) > 0 {
+			claim.FilePaths = make([]string, 0, len(model.Storage.Files))
+			for _, f := range model.Storage.Files {
+				if p := strings.TrimSpace(f.Path); p != "" {
+					claim.FilePaths = append(claim.FilePaths, p)
+				}
+			}
+		}
+	}
+	return claim
+}
+
+func cloneRawModelOwnershipClaims(claims []rawModelOwnershipClaim) []rawModelOwnershipClaim {
+	if len(claims) == 0 {
+		return nil
+	}
+	out := make([]rawModelOwnershipClaim, len(claims))
+	for i, c := range claims {
+		copied := c
+		if len(c.FilePaths) > 0 {
+			copied.FilePaths = slices.Clone(c.FilePaths)
+		}
+		out[i] = copied
+	}
+	return out
+}
+
 // mapStatusWithSpecs turns one library-status/v1 document into the wire
 // snapshot plus internal direct-mode Pi specs emitted on loaded models.
 // Structural and security invariants still reject an invalid document, while
 // extensible display/diagnostic enums degrade forward-compatibly so a newer
 // localmodels catalog or diagnostic release never bricks the entire library.
 func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
-	snapshot, specs, _, err := mapStatusWithPolicyAndDuplicates(encoded, now, kitpolicy.Current())
+	snapshot, specs, _, _, err := mapStatusWithPolicyAndRawClaims(encoded, now, kitpolicy.Current())
 	return snapshot, specs, err
 }
 
-// mapStatusWithSpecsAndDuplicates preserves any pre-deduplication duplicate
-// model IDs observed while mapping status.json (for example a valid oMLX row
-// followed by a same-ID llama.cpp row) before duplicate rows are skipped.
-func mapStatusWithSpecsAndDuplicates(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, error) {
-	return mapStatusWithPolicyAndDuplicates(encoded, now, kitpolicy.Current())
+// mapStatusWithSpecsAndRawClaims preserves both pre-deduplication duplicate
+// model IDs and compact ownership/path claims across ALL valid rows in the
+// bounded status.json document BEFORE the 1,024-row display cap.
+func mapStatusWithSpecsAndRawClaims(encoded []byte, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, []rawModelOwnershipClaim, error) {
+	return mapStatusWithPolicyAndRawClaims(encoded, now, kitpolicy.Current())
 }
 
-func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kitpolicy.Policy) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, error) {
+func mapStatusWithPolicyAndRawClaims(encoded []byte, now time.Time, policy *kitpolicy.Policy) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, []rawModelOwnershipClaim, error) {
 	catalog := policy.Catalog
 	var status libraryStatus
 	if err := json.Unmarshal(encoded, &status); err != nil {
-		return wire.LocalModelsSnapshot{}, nil, nil, fmt.Errorf("decode library status: %w", err)
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("decode library status: %w", err)
 	}
 	if status.Schema != statusSchema {
-		return wire.LocalModelsSnapshot{}, nil, nil, fmt.Errorf("library status schema is %q", status.Schema)
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("library status schema is %q", status.Schema)
 	}
 	if status.Host == nil {
-		return wire.LocalModelsSnapshot{}, nil, nil, errors.New("library status has no host")
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, errors.New("library status has no host")
 	}
 	host := *status.Host
 	// The tool reports the machine's own architecture name; the wire knows two.
@@ -180,7 +232,7 @@ func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kit
 		host.Arch = "arm64"
 	}
 	if !slices.Contains([]string{"linux", "darwin", "windows"}, host.Platform) || (host.Arch != "x86_64" && host.Arch != "arm64") {
-		return wire.LocalModelsSnapshot{}, nil, nil, fmt.Errorf("library status host %s/%s is outside the contract", status.Host.Platform, status.Host.Arch)
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("library status host %s/%s is outside the contract", status.Host.Platform, status.Host.Arch)
 	}
 	host.OsLabel, host.EngineLabel = clip(host.OsLabel, 200), clip(host.EngineLabel, 200)
 	host.ModelsDir = clip(strings.TrimSpace(host.ModelsDir), 4096)
@@ -248,7 +300,8 @@ func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kit
 		})
 	}
 	var specs []DirectPiModelSpec
-	seenModels := make(map[string]struct{}, min(len(status.Models), maxLocalModelsSnapshotModels))
+	seenModels := make(map[string]struct{}, len(status.Models))
+	rawClaims := make([]rawModelOwnershipClaim, 0, len(status.Models))
 	var duplicateIDs map[string]bool
 	limitLogged := false
 	for _, rawModel := range status.Models {
@@ -276,6 +329,11 @@ func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kit
 			}
 			continue
 		}
+		// Record every valid row's compact ownership and storage path claims
+		// BEFORE duplicate deduplication and BEFORE the 1,024-row display cap
+		// so downstream mixed-owner and physical path overlap checks never lose
+		// visibility of truncated or shadowed peer entries.
+		rawClaims = append(rawClaims, rawModelClaimFromModel(model))
 		if _, dup := seenModels[model.ID]; dup {
 			if duplicateIDs == nil {
 				duplicateIDs = make(map[string]bool)
@@ -284,17 +342,18 @@ func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kit
 			slog.Warn("local_models.row_skipped_incompatible", "model_id", model.ID, "reason", "duplicate model id")
 			continue
 		}
+		seenModels[model.ID] = struct{}{}
 		if len(snapshot.Models) >= maxLocalModelsSnapshotModels {
 			if !limitLogged {
 				limitLogged = true
 				slog.Warn("local_models.row_skipped_incompatible", "model_id", model.ID, "reason", "model count exceeds contract limit")
 			}
 			// Continue scanning remaining rows in the 4 MiB-bounded status input
-			// strictly so duplicate IDs colliding with emitted rows are still
-			// captured in duplicateIDs without growing snapshot.Models past 1024.
+			// strictly so duplicate IDs and raw ownership/path claims past the
+			// 1,024-row display cap are still captured without growing
+			// snapshot.Models past the contract limit.
 			continue
 		}
-		seenModels[model.ID] = struct{}{}
 		model.Description = clip(model.Description, 2000)
 		// Only a loaded model answers at an endpoint; Agents reach it through
 		// Pi by pi_model.
@@ -326,9 +385,9 @@ func mapStatusWithPolicyAndDuplicates(encoded []byte, now time.Time, policy *kit
 		snapshot.Models = append(snapshot.Models, model)
 	}
 	if len(status.Models) > 0 && len(snapshot.Models) == 0 {
-		return wire.LocalModelsSnapshot{}, nil, nil, fmt.Errorf("library status dropped all %d model rows during mapping", len(status.Models))
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("library status dropped all %d model rows during mapping", len(status.Models))
 	}
-	return snapshot, specs, duplicateIDs, nil
+	return snapshot, specs, duplicateIDs, rawClaims, nil
 }
 
 func sanitizeStorage(raw json.RawMessage, state string) *wire.LocalModelStorage {

@@ -577,15 +577,16 @@ func handleOMLXSelectiveDownload(w http.ResponseWriter, r *http.Request, opts OM
 		writeLocalModelsControlError(w, http.StatusServiceUnavailable, "library_unavailable", "Local model library is unavailable on this computer.")
 		return
 	}
-	catalogRow, catalogSnap, errCode, errMsg := opts.Library.resolveFreshUniqueOMLXModel(r.Context(), modelID)
+	view := opts.Library.freshUniqueOMLXCatalogView(r.Context())
+	catalogRow, errCode, errMsg := evaluateOMLXCatalogEligibility(view, modelID)
 	if errCode != "" {
 		writeLocalModelsControlError(w, http.StatusBadRequest, errCode, errMsg)
 		return
 	}
-	modelsDir := opts.Library.modelsDirForSnapshot(catalogSnap)
+	modelsDir := opts.Library.modelsDirForSnapshot(view.snap)
 	destDir := modelsDir
 	if modelsDir != "" && len(validFiles) > 0 {
-		resolvedDir, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshot(modelsDir, modelID, catalogRow, catalogSnap, validFiles)
+		resolvedDir, targetErr := ValidateSelectedDownloadTargetsForModelWithSnapshotAndPeers(modelsDir, modelID, catalogRow, view.snap, view.rawPeerClaims, validFiles)
 		if targetErr != nil {
 			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_selected_files", "selected_files resolves outside the owning model weights directory, collides with another model, or traverses a symlink.")
 			return
