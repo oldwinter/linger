@@ -360,6 +360,17 @@ type writeDeadliner interface {
 	SetWriteDeadline(time.Time) error
 }
 
+type zeroByteDeadlineAmbiguity interface {
+	zeroByteDeadlineWriteAmbiguous() bool
+}
+
+func isZeroByteDeadlineWriteAmbiguous(w io.Writer) bool {
+	if a, ok := w.(zeroByteDeadlineAmbiguity); ok {
+		return a.zeroByteDeadlineWriteAmbiguous()
+	}
+	return platformZeroByteDeadlineWriteAmbiguous(w)
+}
+
 type writeResult struct {
 	n       int
 	err     error
@@ -556,11 +567,13 @@ func (c *mcpClient) writeSyncWithDeadline(ctx context.Context, wd writeDeadliner
 
 	cleanupWatchers()
 
+	ambiguousDelivery := writeErr != nil && (n > 0 || (isZeroByteDeadlineWriteAmbiguous(c.stdin) && (errors.Is(writeErr, os.ErrDeadlineExceeded) || errors.Is(writeErr, os.ErrClosed))))
+
 	c.mu.Lock()
 	if c.inFlightWriteID == writeID {
 		c.inFlightWriteID = 0
 	}
-	if writeErr != nil && n > 0 {
+	if ambiguousDelivery {
 		c.writeCorrupted = true
 	} else if writeErr != nil && errors.Is(writeErr, os.ErrDeadlineExceeded) {
 		c.writeAbandoned = true
@@ -571,7 +584,7 @@ func (c *mcpClient) writeSyncWithDeadline(ctx context.Context, wd writeDeadliner
 		return true, nil
 	}
 	cancelErr := ctxCancelErr(ctx)
-	if n > 0 {
+	if ambiguousDelivery {
 		if errors.Is(writeErr, os.ErrDeadlineExceeded) {
 			if cancelErr != nil && (c.closed() || c.closing.Load()) {
 				return true, errors.Join(errOutcomeUnknown, cancelErr, io.ErrClosedPipe, writeErr)
@@ -800,53 +813,44 @@ func (c *mcpClient) requestWithObserve(ctx context.Context, method string, param
 		c.mu.Unlock()
 		return nil, err
 	}
-	select {
-	case response, ok := <-reply:
-		if !ok {
-			baseErr := errors.Join(errOutcomeUnknown, io.ErrClosedPipe)
-			if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
-				return nil, errors.Join(baseErr, cancelErr)
-			}
-			return nil, baseErr
-		}
-		if len(response.Error) > 0 && string(response.Error) != "null" {
-			var baseErr error
+	handleReply := func(response rpcReply, ok bool, transportEOF bool) (json.RawMessage, error) {
+		var baseErr error
+		switch {
+		case !ok:
+			baseErr = errors.Join(errOutcomeUnknown, io.ErrClosedPipe)
+		case len(response.Error) > 0 && string(response.Error) != "null":
 			if method == "tools/call" {
 				baseErr = errors.Join(errOutcomeUnknown, errors.New("local MCP server failed without a tool completion receipt"))
 			} else {
 				baseErr = errors.New("local MCP server rejected the request")
 			}
-			if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
-				return nil, errors.Join(baseErr, cancelErr)
+		case len(response.Result) == 0:
+			baseErr = errors.Join(errOutcomeUnknown, errors.New("missing local MCP response"))
+		default:
+			if runObserve && method == "tools/call" {
+				if observe := c.getObserve(); observe != nil {
+					observe(params, response.Result)
+				}
 			}
-			return nil, baseErr
+			return response.Result, nil
 		}
-		if len(response.Result) == 0 {
-			baseErr := errors.Join(errOutcomeUnknown, errors.New("missing local MCP response"))
-			if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
-				return nil, errors.Join(baseErr, cancelErr)
-			}
-			return nil, baseErr
+		if transportEOF {
+			baseErr = errors.Join(baseErr, io.ErrUnexpectedEOF)
 		}
-		if runObserve && method == "tools/call" {
-			if observe := c.getObserve(); observe != nil {
-				observe(params, response.Result)
-			}
+		if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+			return nil, errors.Join(baseErr, cancelErr)
 		}
-		return response.Result, nil
+		return nil, baseErr
+	}
+	select {
+	case response, ok := <-reply:
+		return handleReply(response, ok, false)
 	case <-ctx.Done():
 		return nil, errors.Join(errOutcomeUnknown, ctxCancelErr(ctx))
 	case <-c.done:
 		select {
 		case response, ok := <-reply:
-			if ok && (len(response.Error) == 0 || string(response.Error) == "null") && len(response.Result) > 0 {
-				if runObserve && method == "tools/call" {
-					if observe := c.getObserve(); observe != nil {
-						observe(params, response.Result)
-					}
-				}
-				return response.Result, nil
-			}
+			return handleReply(response, ok, true)
 		default:
 		}
 		if cancelErr := ctxCancelErr(ctx); cancelErr != nil {

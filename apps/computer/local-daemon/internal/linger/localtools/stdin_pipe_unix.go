@@ -18,3 +18,10 @@ func attachMCPStdinPipe(cmd *exec.Cmd) (io.WriteCloser, func(), error) {
 	}
 	return stdin, func() {}, nil
 }
+
+// platformZeroByteDeadlineWriteAmbiguous reports false on Unix because POSIX
+// write(2) reports the exact byte count transferred when interrupted by a
+// deadline or close.
+func platformZeroByteDeadlineWriteAmbiguous(io.Writer) bool {
+	return false
+}

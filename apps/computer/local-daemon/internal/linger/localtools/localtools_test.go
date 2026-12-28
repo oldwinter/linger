@@ -5572,3 +5572,531 @@ func TestMCPClientRequestReplyRacingCustomCancelPreservesCause(t *testing.T) {
 		}
 	})
 }
+
+type ambiguousZeroByteDeadlineWriter struct {
+	mu              sync.Mutex
+	deadlineCh      chan struct{}
+	closed          bool
+	deadlineExpired bool
+	writeCalls      atomic.Int32
+	prefixDelivered chan struct{}
+	prefixOnce      sync.Once
+}
+
+func newAmbiguousZeroByteDeadlineWriter() *ambiguousZeroByteDeadlineWriter {
+	return &ambiguousZeroByteDeadlineWriter{
+		deadlineCh:      make(chan struct{}),
+		prefixDelivered: make(chan struct{}),
+	}
+}
+
+func (w *ambiguousZeroByteDeadlineWriter) zeroByteDeadlineWriteAmbiguous() bool { return true }
+
+func (w *ambiguousZeroByteDeadlineWriter) SetWriteDeadline(dl time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return os.ErrClosed
+	}
+	if !dl.IsZero() && !dl.After(time.Now()) {
+		if !w.deadlineExpired {
+			w.deadlineExpired = true
+			close(w.deadlineCh)
+		}
+	} else if dl.IsZero() && w.deadlineExpired {
+		w.deadlineExpired = false
+		w.deadlineCh = make(chan struct{})
+	}
+	return nil
+}
+
+func (w *ambiguousZeroByteDeadlineWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.closed {
+		w.closed = true
+		if !w.deadlineExpired {
+			w.deadlineExpired = true
+			close(w.deadlineCh)
+		}
+	}
+	return nil
+}
+
+func (w *ambiguousZeroByteDeadlineWriter) Write(_ []byte) (int, error) {
+	w.writeCalls.Add(1)
+	w.mu.Lock()
+	ch := w.deadlineCh
+	closed := w.closed
+	w.mu.Unlock()
+	if closed {
+		return 0, os.ErrClosed
+	}
+	// Simulate Windows overlapped WriteFile delivering a prefix into the named
+	// pipe, then returning (0, os.ErrDeadlineExceeded) when CancelIoEx aborts
+	// the in-flight IRP.
+	w.prefixOnce.Do(func() { close(w.prefixDelivered) })
+	<-ch
+	w.mu.Lock()
+	wasClosed := w.closed
+	w.mu.Unlock()
+	if wasClosed {
+		return 0, os.ErrClosed
+	}
+	return 0, os.ErrDeadlineExceeded
+}
+
+func TestMCPClientAmbiguousZeroByteDeadlineWriteFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	t.Run("in_flight_cancel_marks_corrupted_blocks_journal_and_reclaims_on_drain", func(t *testing.T) {
+		t.Parallel()
+		writer := newAmbiguousZeroByteDeadlineWriter()
+		stdoutR, stdoutW := io.Pipe()
+		exited := make(chan struct{})
+		var exitOnce sync.Once
+		var stopCalled atomic.Bool
+		client := &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     writer,
+			stdout:    stdoutR,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    exited,
+			stop: func() {
+				stopCalled.Store(true)
+				_ = stdoutW.Close()
+				exitOnce.Do(func() { close(exited) })
+			},
+		}
+		go client.read()
+		t.Cleanup(func() {
+			_ = client.close()
+			_ = stdoutR.Close()
+			_ = stdoutW.Close()
+			exitOnce.Do(func() { close(exited) })
+			select {
+			case <-client.done:
+			case <-time.After(5 * time.Second):
+				t.Error("client.read did not exit during cleanup")
+			}
+		})
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{
+			op:           op,
+			client:       client,
+			label:        "ambiguous-zero-byte",
+			permitted:    true,
+			started:      true,
+			desktopCheck: func() error { return nil },
+		}
+		op.cua = c
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		callDone := make(chan error, 1)
+		go func() {
+			_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
+			callDone <- callErr
+		}()
+
+		select {
+		case <-writer.prefixDelivered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer did not enter Write")
+		}
+		cancel()
+
+		select {
+		case callErr := <-callDone:
+			if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, context.Canceled) || !errors.Is(callErr, os.ErrDeadlineExceeded) {
+				t.Fatalf("ambiguous zero-byte cancel err = %v, want errOutcomeUnknown + Canceled + os.ErrDeadlineExceeded", callErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ambiguous zero-byte cancel did not return")
+		}
+
+		if !client.isWriteCorrupted() || client.reusable() {
+			t.Fatalf("ambiguous zero-byte cancel left client clean: corrupted=%v reusable=%v", client.isWriteCorrupted(), client.reusable())
+		}
+		if !journal.blocked() {
+			t.Fatal("ambiguous zero-byte cancel falsely cleared action journal")
+		}
+
+		// A follow-up frame (such as end_session) must be rejected immediately
+		// without touching stdin.Write again.
+		followCtx, followCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		_, followErr := client.request(followCtx, "tools/call", map[string]any{"name": "end_session", "arguments": map[string]string{"session": c.label}})
+		followCancel()
+		if !errors.Is(followErr, io.ErrClosedPipe) {
+			t.Fatalf("follow-up request err = %v, want io.ErrClosedPipe", followErr)
+		}
+		if gotCalls := writer.writeCalls.Load(); gotCalls != 1 {
+			t.Fatalf("corrupted client invoked stdin.Write %d times, want 1", gotCalls)
+		}
+
+		// drain() must immediately reclaim the corrupted client while keeping
+		// journal.blocked() == true and !c.ended.
+		drainErr := c.drain()
+		if !errors.Is(drainErr, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("drain err = %v, want ErrCleanupUnconfirmed", drainErr)
+		}
+		if !stopCalled.Load() || !client.isClosing() {
+			t.Fatalf("drain did not reclaim corrupted client: stop=%v closing=%v", stopCalled.Load(), client.isClosing())
+		}
+		if !journal.blocked() || c.ended {
+			t.Fatalf("drain cleared unconfirmed state: blocked=%v ended=%v", journal.blocked(), c.ended)
+		}
+	})
+
+	t.Run("pre_admission_cancel_still_writes_zero_bytes_and_stays_clean", func(t *testing.T) {
+		t.Parallel()
+		writer := newAmbiguousZeroByteDeadlineWriter()
+		client := &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     writer,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    make(chan struct{}),
+			stop:      func() {},
+		}
+		t.Cleanup(func() { close(client.done); close(client.exited) })
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{
+			op:           op,
+			client:       client,
+			label:        "ambiguous-pre-admit",
+			permitted:    true,
+			started:      true,
+			desktopCheck: func() error { return nil },
+		}
+		op.cua = c
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		client.setAfterWriteAdmit(func() { cancel() })
+
+		_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
+		if !errors.Is(callErr, context.Canceled) {
+			t.Fatalf("pre-admission cancel err = %v, want context.Canceled", callErr)
+		}
+		if errors.Is(callErr, errOutcomeUnknown) {
+			t.Fatalf("pre-admission cancel must not report errOutcomeUnknown: %v", callErr)
+		}
+		if writer.writeCalls.Load() != 0 || client.isWriteCorrupted() || journal.blocked() {
+			t.Fatalf("pre-admission cancel dirtied state: writes=%d corrupted=%v blocked=%v", writer.writeCalls.Load(), client.isWriteCorrupted(), journal.blocked())
+		}
+	})
+
+	t.Run("read_only_cua_cancel_unblocks_journal_but_corrupts_client", func(t *testing.T) {
+		t.Parallel()
+		customPauseErr := errors.New("human takeover pause budget exceeded")
+		writer := newAmbiguousZeroByteDeadlineWriter()
+		client := &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     writer,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    make(chan struct{}),
+			stop:      func() {},
+		}
+		t.Cleanup(func() { close(client.done); close(client.exited) })
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{
+			op:           op,
+			client:       client,
+			label:        "ambiguous-read-cancel",
+			permitted:    true,
+			started:      true,
+			desktopCheck: func() error { return nil },
+		}
+		op.cua = c
+
+		ctx, cancelCause := context.WithCancelCause(t.Context())
+		defer cancelCause(nil)
+		callDone := make(chan error, 1)
+		go func() {
+			_, callErr := c.call(ctx, "get_window_state", json.RawMessage(`{}`))
+			callDone <- callErr
+		}()
+
+		select {
+		case <-writer.prefixDelivered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer did not enter Write")
+		}
+		cancelCause(customPauseErr)
+
+		select {
+		case callErr := <-callDone:
+			if !errors.Is(callErr, customPauseErr) || !errors.Is(callErr, context.Canceled) || !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, os.ErrDeadlineExceeded) {
+				t.Fatalf("read-only ambiguous cancel err = %v, want customPauseErr + Canceled + errOutcomeUnknown + os.ErrDeadlineExceeded", callErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("read-only ambiguous cancel did not return")
+		}
+		if journal.blocked() {
+			t.Fatal("cancelled read-only CUA call falsely blocked action journal")
+		}
+		if !client.isWriteCorrupted() || client.reusable() {
+			t.Fatalf("read-only ambiguous cancel must still mark client corrupted/unreusable: corrupted=%v reusable=%v", client.isWriteCorrupted(), client.reusable())
+		}
+	})
+}
+
+func TestMCPClientRequestDoneRacingBufferedReplyPreservesValidAndErrorSemantics(t *testing.T) {
+	t.Parallel()
+	customPauseErr := errors.New("human takeover pause budget exceeded")
+
+	newDoneRaceClient := func(t *testing.T, deliver func(ch chan rpcReply, id uint64), onAfterDeliver func()) *mcpClient {
+		t.Helper()
+		var client *mcpClient
+		var doneOnce sync.Once
+		writer := &testReplyRaceWriter{
+			onWrite: func(p []byte) {
+				var req struct {
+					ID uint64 `json:"id"`
+				}
+				if err := json.Unmarshal(bytes.TrimSpace(p), &req); err != nil {
+					t.Errorf("unmarshal request: %v", err)
+					return
+				}
+				client.mu.Lock()
+				ch := client.pending[req.ID]
+				delete(client.pending, req.ID)
+				client.mu.Unlock()
+				if ch != nil {
+					deliver(ch, req.ID)
+				}
+				doneOnce.Do(func() { close(client.done) })
+				if onAfterDeliver != nil {
+					onAfterDeliver()
+				}
+			},
+		}
+		client = &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     writer,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    make(chan struct{}),
+			stop:      func() {},
+		}
+		t.Cleanup(func() {
+			doneOnce.Do(func() { close(client.done) })
+			close(client.exited)
+		})
+		return client
+	}
+
+	t.Run("done_closed_with_buffered_valid_reply_invokes_observe", func(t *testing.T) {
+		t.Parallel()
+		// Exercise both select winners across 64 iterations so case <-c.done:
+		// draining the buffered valid reply is deterministically covered.
+		for i := 0; i < 64; i++ {
+			var observed atomic.Int32
+			client := newDoneRaceClient(
+				t,
+				func(ch chan rpcReply, id uint64) {
+					ch <- rpcReply{ID: id, Result: json.RawMessage(`{"content":[]}`)}
+				},
+				nil,
+			)
+			client.setObserve(func(_ any, result json.RawMessage) {
+				if string(result) == `{"content":[]}` {
+					observed.Add(1)
+				}
+			})
+
+			res, err := client.request(t.Context(), "tools/call", map[string]any{"name": "click"})
+			if err != nil {
+				t.Fatalf("iter=%d: buffered valid reply with closed done returned err=%v, want nil", i, err)
+			}
+			if string(res) != `{"content":[]}` {
+				t.Fatalf("iter=%d: res=%s, want {\"content\":[]}", i, res)
+			}
+			if observed.Load() != 1 {
+				t.Fatalf("iter=%d: observe called %d times, want 1", i, observed.Load())
+			}
+		}
+	})
+
+	t.Run("done_closed_with_buffered_error_reply_without_cancel", func(t *testing.T) {
+		t.Parallel()
+		sawDoneBranch := false
+		for i := 0; i < 256 && !sawDoneBranch; i++ {
+			client := newDoneRaceClient(
+				t,
+				func(ch chan rpcReply, id uint64) {
+					ch <- rpcReply{ID: id, Error: json.RawMessage(`{"code":-32000,"message":"driver error"}`)}
+				},
+				nil,
+			)
+			_, err := client.request(t.Context(), "tools/call", map[string]any{"name": "click"})
+			if !errors.Is(err, errOutcomeUnknown) {
+				t.Fatalf("iter=%d: err=%v, want errOutcomeUnknown", i, err)
+			}
+			if !strings.Contains(err.Error(), "local MCP server failed without a tool completion receipt") {
+				t.Fatalf("iter=%d: err=%v lost reply error message", i, err)
+			}
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				sawDoneBranch = true
+			}
+		}
+		if !sawDoneBranch {
+			t.Fatal("did not observe case <-c.done: draining buffered error reply")
+		}
+	})
+
+	t.Run("done_closed_with_buffered_error_reply_and_custom_cancel_keeps_read_journal_open", func(t *testing.T) {
+		t.Parallel()
+		sawDoneBranch := false
+		for i := 0; i < 256 && !sawDoneBranch; i++ {
+			journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancelCause := context.WithCancelCause(t.Context())
+			client := newDoneRaceClient(
+				t,
+				func(ch chan rpcReply, id uint64) {
+					ch <- rpcReply{ID: id, Error: json.RawMessage(`{"code":-32000,"message":"driver aborted"}`)}
+				},
+				func() { cancelCause(customPauseErr) },
+			)
+			m := &Manager{journal: journal, operations: map[*operation]bool{}}
+			op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+			c := &cuaSession{
+				op:           op,
+				client:       client,
+				label:        "done-error-cancel",
+				permitted:    true,
+				started:      true,
+				desktopCheck: func() error { return nil },
+			}
+			op.cua = c
+
+			_, callErr := c.call(ctx, "get_window_state", json.RawMessage(`{}`))
+			cancelCause(nil)
+
+			if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, customPauseErr) || !errors.Is(callErr, context.Canceled) {
+				t.Fatalf("iter=%d: call err = %v, want errOutcomeUnknown + customPauseErr + context.Canceled", i, callErr)
+			}
+			if journal.blocked() {
+				t.Fatalf("iter=%d: cancelled read with closed done + buffered error blocked journal: %v", i, callErr)
+			}
+			if errors.Is(callErr, io.ErrUnexpectedEOF) && strings.Contains(callErr.Error(), "local MCP server failed without a tool completion receipt") {
+				sawDoneBranch = true
+			}
+		}
+		if !sawDoneBranch {
+			t.Fatal("did not observe case <-c.done: preserving buffered error reply alongside custom cancel")
+		}
+	})
+
+	t.Run("done_closed_with_closed_reply_channel_and_custom_cancel", func(t *testing.T) {
+		t.Parallel()
+		sawDoneBranch := false
+		for i := 0; i < 256 && !sawDoneBranch; i++ {
+			journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancelCause := context.WithCancelCause(t.Context())
+			client := newDoneRaceClient(
+				t,
+				func(ch chan rpcReply, _ uint64) { close(ch) },
+				func() { cancelCause(customPauseErr) },
+			)
+			m := &Manager{journal: journal, operations: map[*operation]bool{}}
+			op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+			c := &cuaSession{
+				op:           op,
+				client:       client,
+				label:        "done-closed-reply-cancel",
+				permitted:    true,
+				started:      true,
+				desktopCheck: func() error { return nil },
+			}
+			op.cua = c
+
+			_, callErr := c.call(ctx, "get_window_state", json.RawMessage(`{}`))
+			cancelCause(nil)
+
+			if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, customPauseErr) || !errors.Is(callErr, context.Canceled) {
+				t.Fatalf("iter=%d: call err = %v, want errOutcomeUnknown + customPauseErr + context.Canceled", i, callErr)
+			}
+			if journal.blocked() {
+				t.Fatalf("iter=%d: cancelled read with closed done + closed reply blocked journal: %v", i, callErr)
+			}
+			if errors.Is(callErr, io.ErrUnexpectedEOF) && errors.Is(callErr, io.ErrClosedPipe) {
+				sawDoneBranch = true
+			}
+		}
+		if !sawDoneBranch {
+			t.Fatal("did not observe case <-c.done: preserving io.ErrClosedPipe on closed reply channel alongside custom cancel")
+		}
+	})
+
+	t.Run("done_closed_with_empty_reply_and_custom_cancel", func(t *testing.T) {
+		t.Parallel()
+		sawDoneBranch := false
+		for i := 0; i < 256 && !sawDoneBranch; i++ {
+			journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancelCause := context.WithCancelCause(t.Context())
+			client := newDoneRaceClient(
+				t,
+				func(ch chan rpcReply, id uint64) { ch <- rpcReply{ID: id} },
+				func() { cancelCause(customPauseErr) },
+			)
+			m := &Manager{journal: journal, operations: map[*operation]bool{}}
+			op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+			c := &cuaSession{
+				op:           op,
+				client:       client,
+				label:        "done-empty-reply-cancel",
+				permitted:    true,
+				started:      true,
+				desktopCheck: func() error { return nil },
+			}
+			op.cua = c
+
+			_, callErr := c.call(ctx, "get_window_state", json.RawMessage(`{}`))
+			cancelCause(nil)
+
+			if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, customPauseErr) || !errors.Is(callErr, context.Canceled) {
+				t.Fatalf("iter=%d: call err = %v, want errOutcomeUnknown + customPauseErr + context.Canceled", i, callErr)
+			}
+			if journal.blocked() {
+				t.Fatalf("iter=%d: cancelled read with closed done + empty reply blocked journal: %v", i, callErr)
+			}
+			if errors.Is(callErr, io.ErrUnexpectedEOF) && strings.Contains(callErr.Error(), "missing local MCP response") {
+				sawDoneBranch = true
+			}
+		}
+		if !sawDoneBranch {
+			t.Fatal("did not observe case <-c.done: preserving empty reply error alongside custom cancel")
+		}
+	})
+}

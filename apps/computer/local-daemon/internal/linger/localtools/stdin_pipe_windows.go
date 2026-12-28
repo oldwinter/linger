@@ -131,3 +131,12 @@ func newInterruptibleWindowsStdinPipe() (stdinW *os.File, stdinR *os.File, err e
 	}
 	return w, r, nil
 }
+
+// platformZeroByteDeadlineWriteAmbiguous reports true for *os.File on Windows
+// because cancelling an overlapped WriteFile via CancelIoEx (SetWriteDeadline
+// or Close) can return (0, os.ErrDeadlineExceeded/os.ErrClosed) even after a
+// prefix of the frame was already delivered into the named pipe.
+func platformZeroByteDeadlineWriteAmbiguous(w io.Writer) bool {
+	_, ok := w.(*os.File)
+	return ok
+}
