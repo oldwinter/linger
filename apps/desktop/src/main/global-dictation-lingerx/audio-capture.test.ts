@@ -445,7 +445,9 @@ describe("P1-3: Audio capture SIGTERM -> SIGKILL escalation & exit waiting", () 
     const killProcessGroup = vi.fn((_pid: number, signal: NodeJS.Signals) => {
       fake.emitExit(null, signal);
     });
-    const processKillSpy = vi.spyOn(process, "kill");
+    const processKillSpy = vi
+      .spyOn(process, "kill")
+      .mockImplementation(() => true);
 
     const allocatedChunks: Buffer[] = [];
     const origFrom = Buffer.from.bind(Buffer);
@@ -511,7 +513,9 @@ describe("P1-3: Audio capture SIGTERM -> SIGKILL escalation & exit waiting", () 
     const onPartialAudio = vi.fn();
     const concatSpy = vi.spyOn(Buffer, "concat");
     const allocUnsafeSpy = vi.spyOn(Buffer, "allocUnsafe");
-    const processKillSpy = vi.spyOn(process, "kill");
+    const processKillSpy = vi
+      .spyOn(process, "kill")
+      .mockImplementation(() => true);
     const groupSignals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
     let allowSample = false;
 
@@ -582,7 +586,9 @@ describe("P1-3: Audio capture SIGTERM -> SIGKILL escalation & exit waiting", () 
     vi.useFakeTimers();
     const fake = createFakeChild({ pid: 9204 });
     const onPartialAudio = vi.fn();
-    const processKillSpy = vi.spyOn(process, "kill");
+    const processKillSpy = vi
+      .spyOn(process, "kill")
+      .mockImplementation(() => true);
 
     const assertValidWavHeader = (wav: Buffer, expectedPcm: Buffer): void => {
       expect(wav.byteLength).toBe(44 + expectedPcm.byteLength);
@@ -2713,7 +2719,9 @@ describe("Win11 DirectShow audio capture resolution and bounded stderr (#2908)",
 
     // 7) POSIX mocked spawnImpl without killProcessGroup never calls real process.kill.
     const posixMockChild = createFakeChild({ pid: 9992, emitSpawn: false });
-    const posixKillSpy = vi.spyOn(process, "kill");
+    const posixKillSpy = vi
+      .spyOn(process, "kill")
+      .mockImplementation(() => true);
     try {
       const posixCapture = createDefaultAudioCapture({
         platform: "darwin",
@@ -2728,6 +2736,116 @@ describe("Win11 DirectShow audio capture resolution and bounded stderr (#2908)",
       });
       await posixSession.cancel();
       expect(posixMockChild.signals).toEqual(["SIGTERM"]);
+      expect(posixKillSpy).not.toHaveBeenCalled();
+    } finally {
+      posixKillSpy.mockRestore();
+    }
+  });
+
+  it("resolves spawns and OS killers from one immutable snapshot per start() when options are mutated before or during start()", async () => {
+    const posixKillSpy = vi
+      .spyOn(process, "kill")
+      .mockImplementation(() => true);
+    try {
+      // 1) Windows: mutating opts.spawnImpl after createDefaultAudioCapture(opts)
+      // and before start() suppresses real taskkill and sends SIGTERM directly.
+      const winOpts: {
+        platform: NodeJS.Platform;
+        sigkillGraceMs: number;
+        exitWaitTimeoutMs: number;
+        windowsProbeTimeoutMs: number;
+        spawnImpl?: AudioCaptureSpawnImpl;
+      } = {
+        platform: "win32",
+        sigkillGraceMs: 100,
+        exitWaitTimeoutMs: 400,
+        windowsProbeTimeoutMs: 5_000,
+      };
+      const winCapture = createDefaultAudioCapture(winOpts);
+
+      const hungDshow = createFakeChild({ pid: 9330, emitSpawn: true });
+      const hungPs = createFakeChild({ pid: 9331, emitSpawn: true });
+      winOpts.spawnImpl = (file) =>
+        file === "ffmpeg" ? hungDshow.child : hungPs.child;
+
+      const winAbort = new AbortController();
+      const winStart = winCapture
+        .start({ signal: winAbort.signal })
+        .catch((error: unknown) => error);
+      await Promise.resolve();
+      winAbort.abort();
+
+      expect(await winStart).toBeInstanceOf(AudioCaptureAbortedError);
+      expect(hungDshow.signals).toEqual(["SIGTERM"]);
+      expect(hungPs.signals).toEqual(["SIGTERM"]);
+      expect(realSpawnMock).not.toHaveBeenCalled();
+      expect(posixKillSpy).not.toHaveBeenCalled();
+
+      // 2) Linux: mutating opts.spawnImpl after createDefaultAudioCapture(opts)
+      // and before start() suppresses real process.kill(-pid) and sends SIGTERM directly.
+      const linuxOpts: {
+        platform: NodeJS.Platform;
+        startupProbeTimeoutMs: number;
+        spawnImpl?: AudioCaptureSpawnImpl;
+      } = {
+        platform: "linux",
+        startupProbeTimeoutMs: 5_000,
+      };
+      const linuxCapture = createDefaultAudioCapture(linuxOpts);
+
+      const linuxChild = createFakeChild({ pid: 9330, emitSpawn: true });
+      linuxOpts.spawnImpl = () => linuxChild.child;
+
+      const linuxAbort = new AbortController();
+      const linuxStart = linuxCapture
+        .start({ signal: linuxAbort.signal })
+        .catch((error: unknown) => error);
+      await Promise.resolve();
+      linuxAbort.abort();
+
+      expect(await linuxStart).toBeInstanceOf(AudioCaptureAbortedError);
+      expect(linuxChild.signals).toEqual(["SIGTERM"]);
+      expect(posixKillSpy).not.toHaveBeenCalled();
+      expect(realSpawnMock).not.toHaveBeenCalled();
+
+      // 3) Mid-start() mutation clearing spawnImpl and changing platform cannot
+      // divert the in-flight capture spawn or abort cleanup to real OS spawn/kill.
+      const midActiveChild = createFakeChild({ pid: 9332, emitSpawn: false });
+      const midOpts: {
+        platform: NodeJS.Platform;
+        startupProbeTimeoutMs: number;
+        spawnImpl?: AudioCaptureSpawnImpl;
+      } = {
+        platform: "win32",
+        startupProbeTimeoutMs: 0,
+      };
+      const midCapture = createDefaultAudioCapture(midOpts);
+      midOpts.spawnImpl = (file, args) => {
+        if (file === "ffmpeg" && args.includes("-list_devices")) {
+          // Mutate caller options while start() is already running.
+          midOpts.spawnImpl = undefined;
+          midOpts.platform = "linux";
+          return createFakeProbeChild({
+            pid: 9333,
+            exitCode: 1,
+            stderrText:
+              '[in#0 @ 000001] "USB Mic" (audio)\r\n[in#0 @ 000001] Error opening input',
+          }).child;
+        }
+        if (file === "powershell.exe") {
+          return createFakeProbeChild({ pid: 9334, stdoutText: "{}" }).child;
+        }
+        queueMicrotask(() => midActiveChild.child.emit("spawn"));
+        return midActiveChild.child;
+      };
+
+      const midAbort = new AbortController();
+      const midSession = await midCapture.start({ signal: midAbort.signal });
+      midAbort.abort();
+      await midSession.waitForExit!();
+
+      expect(midActiveChild.signals).toEqual(["SIGTERM"]);
+      expect(realSpawnMock).not.toHaveBeenCalled();
       expect(posixKillSpy).not.toHaveBeenCalled();
     } finally {
       posixKillSpy.mockRestore();

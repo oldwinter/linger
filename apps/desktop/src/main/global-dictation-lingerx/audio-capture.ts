@@ -1730,16 +1730,21 @@ function trySpawnCapture(
   });
 }
 
-export function createDefaultAudioCapture(
-  platformOrOptions:
-    | NodeJS.Platform
-    | DefaultAudioCaptureOptions = process.platform,
-): GlobalDictationAudioCapture {
-  const cfg: DefaultAudioCaptureOptions =
-    typeof platformOrOptions === "string"
-      ? { platform: platformOrOptions }
-      : platformOrOptions;
+interface ResolvedAudioCaptureStartConfig {
+  readonly platform: NodeJS.Platform;
+  readonly startupProbeTimeoutMs: number;
+  readonly stderrCloseGraceMs: number;
+  readonly windowsProbeTimeoutMs: number;
+  readonly maxStderrBytes: number;
+  readonly spawnImpl?: AudioCaptureSpawnImpl;
+  readonly lifecycleOpts: ChildLifecycleOptions;
+}
+
+function resolveAudioCaptureStartConfig(
+  cfg: DefaultAudioCaptureOptions,
+): ResolvedAudioCaptureStartConfig {
   const platform = cfg.platform ?? process.platform;
+  const spawnImpl = cfg.spawnImpl;
   const sigkillGraceMs = Math.max(
     1,
     Math.round(cfg.sigkillGraceMs ?? DEFAULT_CAPTURE_SIGKILL_GRACE_MS),
@@ -1764,14 +1769,24 @@ export function createDefaultAudioCapture(
     64,
     Math.round(cfg.maxStderrBytes ?? DEFAULT_CAPTURE_STDERR_MAX_BYTES),
   );
+  const explicitKillProcessGroup = cfg.killProcessGroup;
+  const explicitKillWindowsProcessTree = cfg.killWindowsProcessTree;
   const killProcessGroup =
-    cfg.killProcessGroup ??
-    (!cfg.spawnImpl && platform !== "win32"
+    explicitKillProcessGroup ??
+    (!spawnImpl && platform !== "win32"
       ? (pid: number, signal: NodeJS.Signals) => {
           process.kill(-pid, signal);
         }
       : undefined);
-  const killWindowsProcessTree = resolveWindowsProcessTreeKiller(cfg, platform);
+  const killWindowsProcessTree = resolveWindowsProcessTreeKiller(
+    {
+      ...(spawnImpl ? { spawnImpl } : {}),
+      ...(explicitKillWindowsProcessTree
+        ? { killWindowsProcessTree: explicitKillWindowsProcessTree }
+        : {}),
+    },
+    platform,
+  );
   const lifecycleOpts: ChildLifecycleOptions = {
     sigkillGraceMs,
     exitWaitTimeoutMs,
@@ -1780,11 +1795,45 @@ export function createDefaultAudioCapture(
   };
 
   return {
+    platform,
+    startupProbeTimeoutMs,
+    stderrCloseGraceMs,
+    windowsProbeTimeoutMs,
+    maxStderrBytes,
+    ...(spawnImpl ? { spawnImpl } : {}),
+    lifecycleOpts,
+  };
+}
+
+export function createDefaultAudioCapture(
+  platformOrOptions:
+    | NodeJS.Platform
+    | DefaultAudioCaptureOptions = process.platform,
+): GlobalDictationAudioCapture {
+  const cfg: DefaultAudioCaptureOptions =
+    typeof platformOrOptions === "string"
+      ? { platform: platformOrOptions }
+      : platformOrOptions;
+
+  return {
     async start(options): Promise<GlobalDictationAudioCaptureSession> {
       // Fail closed before inspecting/spawning any recorder if already aborted.
       if (options.signal.aborted) {
         throw new AudioCaptureAbortedError();
       }
+
+      // Resolve all spawns and both OS process killers from one immutable
+      // per-start() snapshot so mutating the options object before or during
+      // start() can never pair a mocked spawnImpl with a real OS killer.
+      const {
+        platform,
+        startupProbeTimeoutMs,
+        stderrCloseGraceMs,
+        windowsProbeTimeoutMs,
+        maxStderrBytes,
+        spawnImpl,
+        lifecycleOpts,
+      } = resolveAudioCaptureStartConfig(cfg);
 
       const commands =
         platform === "win32"
@@ -1792,7 +1841,7 @@ export function createDefaultAudioCapture(
               signal: options.signal,
               timeoutMs: windowsProbeTimeoutMs,
               lifecycleOpts,
-              ...(cfg.spawnImpl ? { spawnImpl: cfg.spawnImpl } : {}),
+              ...(spawnImpl ? { spawnImpl } : {}),
             })
           : defaultCaptureCommands(platform);
 
@@ -1812,7 +1861,7 @@ export function createDefaultAudioCapture(
           maxStderrBytes,
           startupProbeTimeoutMs,
           stderrCloseGraceMs,
-          cfg.spawnImpl,
+          spawnImpl,
         );
         if (attempt.kind === "aborted") {
           throw new AudioCaptureAbortedError();
