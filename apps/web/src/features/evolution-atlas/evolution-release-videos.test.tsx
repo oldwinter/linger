@@ -2495,6 +2495,9 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       "bytes 0-21934433/21934433",
       "items 0-0/21934433",
       "bytes 0-0/0",
+      "bytes\t0-0/21934433",
+      "bytes  0-0/21934433",
+      "bytes   0-0/21934433",
     ]) {
       expect(
         parseAtlasVideoPreflightTotalBytes(
@@ -2507,7 +2510,7 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       ).toBeNull();
     }
 
-    // HTTP 200 checks: requires complete positive integer Content-Length and no Content-Range
+    // HTTP 200 checks: requires complete positive integer Content-Length and rejects ANY Content-Range (including empty/whitespace)
     expect(
       parseAtlasVideoPreflightTotalBytes(
         new Response("full", {
@@ -2524,6 +2527,14 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       {
         "content-length": String(v15.sizeBytes),
         "content-range": `bytes 0-0/${v15.sizeBytes}`,
+      },
+      {
+        "content-length": String(v15.sizeBytes),
+        "content-range": "",
+      },
+      {
+        "content-length": String(v15.sizeBytes),
+        "content-range": "   ",
       },
     ];
     for (const badHeaders of bad200Headers) {
@@ -2859,6 +2870,9 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
         requestedUrls.push(url);
 
         if (url.startsWith(oldBridge.baseUrl)) {
+          if (daemonUpgraded) {
+            throw new TypeError("Failed to fetch (old daemon port closed)");
+          }
           if (url.endsWith("/v0/atlas-videos/status")) {
             return Response.json({
               ok: true,
@@ -2922,6 +2936,17 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
               },
             });
           }
+          if (url.includes("/v0/atlas-videos/media/v0.16.0/video")) {
+            return new Response("n", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-range": `bytes 0-0/${v16.sizeBytes}`,
+                "content-length": "1",
+                "x-atlas-video-cache": "miss",
+              },
+            });
+          }
         }
 
         return new Response("{}", { status: 404 });
@@ -2979,8 +3004,9 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       zhShard.evolutionAtlasVideos.theaterStatusDaemonUpdateRequired,
     );
 
-    // User updates & restarts local-daemon -> Retry picks up fresh bridge & plays updated v0.15.0!
+    // User updates & restarts local-daemon on a new port/token (old port is now closed) -> Retry promotes bridge & plays updated v0.15.0!
     daemonUpgraded = true;
+    const reqCountBeforeRetry = requestedUrls.length;
     fireEvent.click(screen.getByTestId("theater-retry-button"));
     const upgradedVideo = await screen.findByTestId<HTMLVideoElement>(
       "theater-video-element",
@@ -2989,6 +3015,44 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       `${newBridge.baseUrl}/v0/atlas-videos/media/v0.15.0/video?token=new-daemon-tok`,
     );
     expect(upgradedVideo.getAttribute("poster")).toBeNull();
+
+    // Closing the theater immediately reflects refreshed status on Spine & Inspector (no update-required badge, v0.15.0 restored!)
+    fireEvent.click(screen.getByTestId("theater-close-button"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.15.0"),
+      ).toHaveAttribute("data-cached", "true");
+    });
+    expect(
+      screen.queryByTestId("evolution-spine-video-update-required-v0.15.0"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("atlas-node-agent-ops-canvas-v015"));
+    const v15InspectorCard = within(
+      screen.getByTestId("evolution-specimen-inspector"),
+    ).getByTestId("evolution-inspector-release-film");
+    expect(v15InspectorCard).toHaveAttribute("data-availability", "ready");
+    expect(
+      within(v15InspectorCard).getByTestId("evolution-inspector-watch-film"),
+    ).toBeInTheDocument();
+    expect(
+      within(v15InspectorCard).queryByTestId(
+        "evolution-inspector-update-required-badge",
+      ),
+    ).not.toBeInTheDocument();
+
+    // Opening v0.16.0 after closing the modal uses the promoted new bridge (0 requests to dead old port!)
+    fireEvent.click(screen.getByTestId("evolution-spine-video-badge-v0.16.0"));
+    const v16AfterUpgrade = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(v16AfterUpgrade.getAttribute("src")).toBe(
+      `${newBridge.baseUrl}/v0/atlas-videos/media/v0.16.0/video?token=new-daemon-tok`,
+    );
+    const postRetryRequests = requestedUrls.slice(reqCountBeforeRetry);
+    expect(postRetryRequests.some((u) => u.startsWith(oldBridge.baseUrl))).toBe(
+      false,
+    );
     expect(requestedUrls.some((u) => u.includes("r2.dev"))).toBe(false);
     coldView.unmount();
 
@@ -3102,5 +3166,494 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
       `${oldBridge.baseUrl}/v0/atlas-videos/media/v0.15.0/video?token=old-daemon-tok`,
     );
     warmModal.unmount();
+  });
+
+  it("never bypasses persistent /status identity mismatches on Retry (same port or new port) even when HTTP 206 reports matching total bytes", async () => {
+    const v15 = resolveAtlasReleaseVideo("v0.15.0")!;
+
+    const conflictCases: ReadonlyArray<{
+      readonly label: string;
+      readonly statusField: Record<string, unknown>;
+      readonly initialEntry: Record<string, unknown>;
+    }> = [
+      {
+        label: "mismatched video_sha256",
+        statusField: { video_sha256: "0".repeat(64) },
+        initialEntry: { videoSha256: "0".repeat(64) },
+      },
+      {
+        label: "mismatched poster_key",
+        statusField: { poster_key: "v0.15.0/poster.webp" },
+        initialEntry: { posterKey: "v0.15.0/poster.webp" },
+      },
+      {
+        label: "mismatched expected_video_size_bytes",
+        statusField: { expected_video_size_bytes: 7_242_351 },
+        initialEntry: { expectedVideoSizeBytes: 7_242_351 },
+      },
+    ];
+
+    for (const [idx, tc] of conflictCases.entries()) {
+      const bridge: AtlasVideosBridgeConfig = {
+        baseUrl: `http://127.0.0.1:${49210 + idx}`,
+        token: `conflict-tok-${idx}`,
+      };
+      const mediaCalls: string[] = [];
+      let statusCalls = 0;
+
+      setAtlasVideosFetchForTest(
+        vi.fn<typeof fetch>(async (input) => {
+          const url =
+            typeof input === "string"
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input.url;
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            statusCalls += 1;
+            return Response.json({
+              ok: true,
+              air_gapped: false,
+              base_url_configured: true,
+              base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+              cache_dir_bytes: 0,
+              versions: {
+                "v0.15.0": {
+                  status: "ready",
+                  video_cached: false,
+                  video_size_bytes: 0,
+                  poster_cached: false,
+                  poster_size_bytes: 0,
+                  ...tc.statusField,
+                },
+              },
+            });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.15.0/video")) {
+            mediaCalls.push(url);
+            // Even when 206 reports matching total size, Retry MUST NOT bypass /status conflict!
+            return new Response("x", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-range": `bytes 0-0/${v15.sizeBytes}`,
+                "content-length": "1",
+                "x-atlas-video-cache": "miss",
+              },
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+
+      win.lingerDesktop = {
+        atlasVideos: { getBridge: async () => bridge },
+      };
+
+      const view = render(
+        <AtlasReleaseTheaterModal
+          bridge={bridge}
+          onClose={vi.fn()}
+          onLocateVersion={vi.fn()}
+          onRefreshStatus={vi.fn()}
+          onSelectVersion={vi.fn()}
+          status={{
+            ok: true,
+            airGapped: false,
+            baseUrlConfigured: true,
+            baseUrlHost: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+            cacheDirBytes: 0,
+            versions: {
+              "v0.15.0": {
+                status: "ready",
+                videoCached: false,
+                videoSizeBytes: 0,
+                posterCached: false,
+                posterSizeBytes: 0,
+                ...tc.initialEntry,
+              },
+            },
+          }}
+          version="v0.15.0"
+        />,
+      );
+
+      expect(
+        await screen.findByTestId("theater-fallback-card"),
+        tc.label,
+      ).toHaveAttribute("data-fallback-mode", "daemon_media_mismatch");
+      expect(
+        screen.queryByTestId("theater-video-element"),
+        tc.label,
+      ).not.toBeInTheDocument();
+
+      // Click Retry -> re-fetches /status, sees persistent conflict, stays blocked with 0 /media calls
+      fireEvent.click(screen.getByTestId("theater-retry-button"));
+      await waitFor(() => {
+        expect(statusCalls).toBe(1);
+      });
+      expect(
+        await screen.findByTestId("theater-fallback-card"),
+        `${tc.label} after retry`,
+      ).toHaveAttribute("data-fallback-mode", "daemon_media_mismatch");
+      expect(
+        screen.queryByTestId("theater-video-element"),
+        `${tc.label} video after retry`,
+      ).not.toBeInTheDocument();
+      expect(mediaCalls, `${tc.label} media calls`).toEqual([]);
+      view.unmount();
+    }
+
+    // Port switch where new daemon /status STILL reports wrong video_sha256 across 2 consecutive retries, then clears on 3rd retry
+    const portA: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49220",
+      token: "port-a-tok",
+    };
+    const portB: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49221",
+      token: "port-b-tok",
+    };
+    let activePort: AtlasVideosBridgeConfig = portA;
+    let portBStatusCalls = 0;
+    let portBShaFixed = false;
+    const portBMediaCalls: string[] = [];
+
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url === `${portB.baseUrl}/v0/atlas-videos/status`) {
+          portBStatusCalls += 1;
+          return Response.json({
+            ok: true,
+            air_gapped: false,
+            base_url_configured: true,
+            base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+            cache_dir_bytes: 0,
+            versions: {
+              "v0.15.0": {
+                status: "ready",
+                video_cached: false,
+                video_size_bytes: 0,
+                poster_cached: false,
+                poster_size_bytes: 0,
+                video_sha256: portBShaFixed ? v15.sha256 : "f".repeat(64),
+              },
+            },
+          });
+        }
+        if (url.startsWith(`${portB.baseUrl}/v0/atlas-videos/media/v0.15.0/`)) {
+          portBMediaCalls.push(url);
+          return new Response("ok", {
+            status: 206,
+            headers: {
+              "content-type": "video/mp4",
+              "content-range": `bytes 0-0/${v15.sizeBytes}`,
+              "content-length": "1",
+              "x-atlas-video-cache": "miss",
+            },
+          });
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    win.lingerDesktop = {
+      atlasVideos: { getBridge: async () => activePort },
+    };
+
+    const switchView = render(
+      <AtlasReleaseTheaterModal
+        bridge={portA}
+        onClose={vi.fn()}
+        onLocateVersion={vi.fn()}
+        onRefreshStatus={vi.fn()}
+        onSelectVersion={vi.fn()}
+        status={{
+          ok: true,
+          airGapped: false,
+          baseUrlConfigured: true,
+          baseUrlHost: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+          cacheDirBytes: 0,
+          versions: {
+            "v0.15.0": {
+              status: "ready",
+              videoCached: false,
+              videoSizeBytes: 0,
+              posterCached: false,
+              posterSizeBytes: 0,
+              videoSha256: "e".repeat(64),
+            },
+          },
+        }}
+        version="v0.15.0"
+      />,
+    );
+
+    expect(await screen.findByTestId("theater-fallback-card")).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_media_mismatch",
+    );
+
+    // Switch port to portB (still returning wrong SHA!) -> Retry #1 & Retry #2 MUST both stay blocked
+    activePort = portB;
+    fireEvent.click(screen.getByTestId("theater-retry-button"));
+    await waitFor(() => expect(portBStatusCalls).toBe(1));
+    expect(await screen.findByTestId("theater-fallback-card")).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_media_mismatch",
+    );
+    expect(
+      screen.queryByTestId("theater-video-element"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("theater-retry-button"));
+    await waitFor(() => expect(portBStatusCalls).toBe(2));
+    expect(await screen.findByTestId("theater-fallback-card")).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_media_mismatch",
+    );
+    expect(
+      screen.queryByTestId("theater-video-element"),
+    ).not.toBeInTheDocument();
+    expect(portBMediaCalls).toEqual([]);
+
+    // Once portB /status reports the matching SHA-256, Retry #3 succeeds
+    portBShaFixed = true;
+    fireEvent.click(screen.getByTestId("theater-retry-button"));
+    const recovered = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(recovered.getAttribute("src")).toBe(
+      `${portB.baseUrl}/v0/atlas-videos/media/v0.15.0/video?token=port-b-tok`,
+    );
+    switchView.unmount();
+  });
+
+  it("discards stale out-of-order getBridge/retry callbacks and prevents mid-retry episode switches from remounting the active video", async () => {
+    const v15 = resolveAtlasReleaseVideo("v0.15.0")!;
+    const v16 = resolveAtlasReleaseVideo("v0.16.0")!;
+
+    const oldBridge: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49230",
+      token: "race-old-tok",
+    };
+    const newBridge: AtlasVideosBridgeConfig = {
+      baseUrl: "http://127.0.0.1:49231",
+      token: "race-new-tok",
+    };
+
+    const bridgeResolvers: Array<
+      (cfg: AtlasVideosBridgeConfig | null) => void
+    > = [];
+
+    setAtlasVideosFetchForTest(
+      vi.fn<typeof fetch>(async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.startsWith(oldBridge.baseUrl)) {
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            return Response.json({
+              ok: true,
+              air_gapped: false,
+              base_url_configured: true,
+              base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+              cache_dir_bytes: 0,
+              versions: {
+                "v0.14.0": {
+                  status: "ready",
+                  video_cached: false,
+                  video_size_bytes: 0,
+                },
+                "v0.15.0": {
+                  status: "ready",
+                  video_cached: false,
+                  video_size_bytes: 0,
+                },
+                "v0.16.0": {
+                  status: "ready",
+                  video_cached: false,
+                  video_size_bytes: 0,
+                },
+              },
+            });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.15.0/video")) {
+            return new Response("o", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-range": "bytes 0-0/7242351",
+                "content-length": "1",
+              },
+            });
+          }
+          if (
+            url.includes("/v0/atlas-videos/media/v0.14.0/video") ||
+            url.includes("/v0/atlas-videos/media/v0.16.0/video")
+          ) {
+            return new Response("f", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-range": `bytes 0-0/${v16.sizeBytes}`,
+                "content-length": "1",
+              },
+            });
+          }
+        }
+        if (url.startsWith(newBridge.baseUrl)) {
+          if (url.endsWith("/v0/atlas-videos/status")) {
+            return Response.json({
+              ok: true,
+              air_gapped: false,
+              base_url_configured: true,
+              base_url_host: "pub-3a45a933375047509bf4fa4db1ff1112.r2.dev",
+              cache_dir_bytes: v15.sizeBytes,
+              versions: {
+                "v0.14.0": {
+                  status: "ready",
+                  video_cached: false,
+                  video_size_bytes: 0,
+                },
+                "v0.15.0": {
+                  status: "ready",
+                  video_cached: true,
+                  video_size_bytes: v15.sizeBytes,
+                },
+                "v0.16.0": {
+                  status: "ready",
+                  video_cached: false,
+                  video_size_bytes: 0,
+                },
+              },
+            });
+          }
+          if (url.includes("/v0/atlas-videos/media/v0.15.0/video")) {
+            return new Response("n", {
+              status: 206,
+              headers: {
+                "content-type": "video/mp4",
+                "content-range": `bytes 0-0/${v15.sizeBytes}`,
+                "content-length": "1",
+              },
+            });
+          }
+        }
+        return new Response("{}", { status: 404 });
+      }),
+    );
+
+    let initialResolved = false;
+    win.lingerDesktop = {
+      atlasVideos: {
+        getBridge: () => {
+          if (!initialResolved) {
+            initialResolved = true;
+            return Promise.resolve(oldBridge);
+          }
+          return new Promise<AtlasVideosBridgeConfig | null>((resolve) => {
+            bridgeResolvers.push(resolve);
+          });
+        },
+      },
+    };
+
+    const view = renderAtlas(false);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("evolution-spine-video-badge-v0.15.0"),
+      ).toBeInTheDocument();
+    });
+
+    // --- Part A: Mid-retry switch from v0.15.0 to v0.16.0 ---
+    fireEvent.click(screen.getByTestId("evolution-spine-video-badge-v0.15.0"));
+    expect(await screen.findByTestId("theater-fallback-card")).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_media_mismatch",
+    );
+
+    // Click Retry on v0.15.0 (getBridge #1 is pending), then switch to v0.16.0
+    fireEvent.click(screen.getByTestId("theater-retry-button"));
+    await waitFor(() => expect(bridgeResolvers).toHaveLength(1));
+
+    fireEvent.click(screen.getByTestId("theater-episode-v0.16.0"));
+    const v16Video = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(screen.getByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.16.0",
+    );
+    v16Video.currentTime = 15;
+
+    // Late v0.15.0 getBridge #1 resolves with newBridge -> MUST be discarded; v0.16.0 must NOT remount or lose currentTime!
+    await act(async () => {
+      bridgeResolvers[0]!(newBridge);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const v16VideoAfterLate = screen.getByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(v16VideoAfterLate).toBe(v16Video);
+    expect(v16VideoAfterLate.currentTime).toBe(15);
+    expect(screen.getByTestId("atlas-release-theater")).toHaveAttribute(
+      "data-version",
+      "v0.16.0",
+    );
+
+    // --- Part B: Out-of-order retries on v0.15.0 (older slow getBridge resolves AFTER newer fast retry succeeded) ---
+    fireEvent.click(screen.getByTestId("theater-episode-v0.15.0"));
+    expect(await screen.findByTestId("theater-fallback-card")).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_media_mismatch",
+    );
+
+    // Retry #1 starts (getBridge #2 held), switch away & back to trigger Retry #2 (getBridge #3)
+    fireEvent.click(screen.getByTestId("theater-retry-button"));
+    await waitFor(() => expect(bridgeResolvers).toHaveLength(2));
+
+    fireEvent.click(screen.getByTestId("theater-episode-v0.14.0"));
+    await screen.findByTestId("theater-video-element");
+
+    fireEvent.click(screen.getByTestId("theater-episode-v0.15.0"));
+    expect(await screen.findByTestId("theater-fallback-card")).toHaveAttribute(
+      "data-fallback-mode",
+      "daemon_media_mismatch",
+    );
+    fireEvent.click(screen.getByTestId("theater-retry-button"));
+    await waitFor(() => expect(bridgeResolvers).toHaveLength(3));
+
+    // Resolve newer Retry #2 (index 2) FIRST with upgraded newBridge -> v0.15.0 starts playing!
+    await act(async () => {
+      bridgeResolvers[2]!(newBridge);
+    });
+    const playingV15 = await screen.findByTestId<HTMLVideoElement>(
+      "theater-video-element",
+    );
+    expect(playingV15.getAttribute("src")).toBe(
+      `${newBridge.baseUrl}/v0/atlas-videos/media/v0.15.0/video?token=race-new-tok`,
+    );
+
+    // Now late older Retry #1 (index 1) resolves with stale oldBridge -> MUST NOT knock v0.15.0 back to mismatch!
+    await act(async () => {
+      bridgeResolvers[1]!(oldBridge);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("theater-video-element")).toBe(playingV15);
+    expect(
+      screen.queryByTestId("theater-fallback-card"),
+    ).not.toBeInTheDocument();
+    view.unmount();
   });
 });

@@ -78,6 +78,15 @@ interface DesktopAtlasVideosBridge {
 
 let fetchOverride: typeof fetch | null = null;
 
+const supersededBridgeMap = new WeakMap<
+  AtlasVideosBridgeConfig,
+  AtlasVideosBridgeConfig
+>();
+const inFlightBridgeControllers = new WeakMap<
+  AtlasVideosBridgeConfig,
+  Set<AbortController>
+>();
+
 function activeFetch(): typeof fetch {
   return fetchOverride ?? fetch;
 }
@@ -85,6 +94,76 @@ function activeFetch(): typeof fetch {
 /** Test hook to stub Atlas Videos loopback requests cleanly without patching globals. */
 export function setAtlasVideosFetchForTest(impl: typeof fetch | null): void {
   fetchOverride = impl;
+}
+
+/**
+ * Resolves the latest active daemon bridge for a previously discovered handle,
+ * following any in-place promotions recorded after a local-daemon restart.
+ */
+export function resolveCurrentAtlasVideosBridge(
+  bridge: AtlasVideosBridgeConfig,
+): AtlasVideosBridgeConfig {
+  let current = bridge;
+  const visited = new Set<AtlasVideosBridgeConfig>();
+  while (!visited.has(current)) {
+    visited.add(current);
+    const next = supersededBridgeMap.get(current);
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Promotes a superseded daemon bridge handle to a freshly discovered bridge
+ * (new loopback port, token, or air-gap state) and aborts in-flight requests
+ * still targeting the old daemon so parent status refreshes and subsequent
+ * episode opens seamlessly use the restarted daemon.
+ */
+export function promoteAtlasVideosBridge(
+  previous: AtlasVideosBridgeConfig,
+  next: AtlasVideosBridgeConfig,
+): AtlasVideosBridgeConfig {
+  const canonicalPrev = resolveCurrentAtlasVideosBridge(previous);
+  const canonicalNext = resolveCurrentAtlasVideosBridge(next);
+  if (
+    canonicalPrev === canonicalNext ||
+    (canonicalNext.baseUrl === canonicalPrev.baseUrl &&
+      canonicalNext.token === canonicalPrev.token &&
+      canonicalNext.airGapped === canonicalPrev.airGapped)
+  ) {
+    return canonicalPrev;
+  }
+
+  supersededBridgeMap.set(previous, canonicalNext);
+  supersededBridgeMap.set(canonicalPrev, canonicalNext);
+  for (const stale of new Set([previous, canonicalPrev])) {
+    const controllers = inFlightBridgeControllers.get(stale);
+    if (controllers) {
+      for (const controller of controllers) {
+        controller.abort(
+          new DOMException("Atlas Videos bridge superseded", "AbortError"),
+        );
+      }
+      controllers.clear();
+    }
+  }
+  return canonicalNext;
+}
+
+function trackInFlightBridgeController(
+  bridge: AtlasVideosBridgeConfig,
+  controller: AbortController,
+): () => void {
+  let set = inFlightBridgeControllers.get(bridge);
+  if (!set) {
+    set = new Set<AbortController>();
+    inFlightBridgeControllers.set(bridge, set);
+  }
+  set.add(controller);
+  return () => {
+    set.delete(controller);
+  };
 }
 
 function normalizeBase(baseUrl: string): string {
@@ -224,6 +303,7 @@ export const ATLAS_CLEAR_CACHE_TIMEOUT_MS = 5_000;
 export const ATLAS_PREFLIGHT_TIMEOUT_MS = 65_000;
 
 interface BoundedAbortSignal {
+  readonly controller: AbortController;
   readonly signal: AbortSignal;
   readonly didTimeout: () => boolean;
   readonly cleanup: () => void;
@@ -249,6 +329,7 @@ function createBoundedAbortSignal(
     if (callerSignal.aborted) {
       controller.abort(callerSignal.reason);
       return {
+        controller,
         signal: controller.signal,
         didTimeout: () => false,
         cleanup: () => {},
@@ -270,6 +351,7 @@ function createBoundedAbortSignal(
   };
 
   return {
+    controller,
     signal: controller.signal,
     didTimeout: () => timedOut,
     cleanup,
@@ -285,23 +367,32 @@ export async function fetchAtlasVideosStatus(
   signal?: AbortSignal,
   timeoutMs: number = ATLAS_STATUS_TIMEOUT_MS,
 ): Promise<AtlasVideosStatusResponse | null> {
-  const url = `${normalizeBase(bridge.baseUrl)}/v0/atlas-videos/status`;
+  const activeBridge = resolveCurrentAtlasVideosBridge(bridge);
+  const url = `${normalizeBase(activeBridge.baseUrl)}/v0/atlas-videos/status`;
   const bounded = createBoundedAbortSignal(signal, timeoutMs);
+  const untrack = trackInFlightBridgeController(
+    activeBridge,
+    bounded.controller,
+  );
   try {
     const response = await activeFetch()(url, {
       method: "GET",
       cache: "no-store",
       headers: {
         Accept: "application/json",
-        Authorization: `Bearer ${bridge.token}`,
+        Authorization: `Bearer ${activeBridge.token}`,
       },
       signal: bounded.signal,
     });
+    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) return null;
     if (!response.ok) return null;
     const raw = (await response.json()) as Record<string, unknown>;
+    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) return null;
     return {
       ok: raw.ok !== false,
-      airGapped: Boolean(raw.air_gapped ?? raw.airGapped ?? bridge.airGapped),
+      airGapped: Boolean(
+        raw.air_gapped ?? raw.airGapped ?? activeBridge.airGapped,
+      ),
       baseUrlConfigured: Boolean(
         raw.base_url_configured ?? raw.baseUrlConfigured,
       ),
@@ -321,6 +412,7 @@ export async function fetchAtlasVideosStatus(
   } catch {
     return null;
   } finally {
+    untrack();
     bounded.cleanup();
   }
 }
@@ -331,20 +423,27 @@ export async function clearAtlasVideosCache(
   signal?: AbortSignal,
   timeoutMs: number = ATLAS_CLEAR_CACHE_TIMEOUT_MS,
 ): Promise<AtlasVideosClearCacheResult | null> {
+  const activeBridge = resolveCurrentAtlasVideosBridge(bridge);
   const query = version ? `?version=${encodeURIComponent(version)}` : "";
-  const url = `${normalizeBase(bridge.baseUrl)}/v0/atlas-videos/cache${query}`;
+  const url = `${normalizeBase(activeBridge.baseUrl)}/v0/atlas-videos/cache${query}`;
   const bounded = createBoundedAbortSignal(signal, timeoutMs);
+  const untrack = trackInFlightBridgeController(
+    activeBridge,
+    bounded.controller,
+  );
   try {
     const response = await activeFetch()(url, {
       method: "DELETE",
       headers: {
         Accept: "application/json",
-        Authorization: `Bearer ${bridge.token}`,
+        Authorization: `Bearer ${activeBridge.token}`,
       },
       signal: bounded.signal,
     });
+    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) return null;
     if (!response.ok) return null;
     const raw = (await response.json()) as Record<string, unknown>;
+    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) return null;
     return {
       ok: raw.ok !== false,
       removedFiles:
@@ -357,6 +456,7 @@ export async function clearAtlasVideosCache(
   } catch {
     return null;
   } finally {
+    untrack();
     bounded.cleanup();
   }
 }
@@ -366,8 +466,9 @@ export function buildAtlasVideoDaemonMediaUrl(
   version: string,
   kind: "video" | "poster",
 ): string {
-  const query = new URLSearchParams({ token: bridge.token });
-  return `${normalizeBase(bridge.baseUrl)}/v0/atlas-videos/media/${encodeURIComponent(version)}/${kind}?${query.toString()}`;
+  const activeBridge = resolveCurrentAtlasVideosBridge(bridge);
+  const query = new URLSearchParams({ token: activeBridge.token });
+  return `${normalizeBase(activeBridge.baseUrl)}/v0/atlas-videos/media/${encodeURIComponent(version)}/${kind}?${query.toString()}`;
 }
 
 export function buildAtlasVideoDirectUrl(
@@ -380,7 +481,7 @@ export function buildAtlasVideoDirectUrl(
   return `${cleanBase}/${cleanKey}`;
 }
 
-const STRICT_CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/iu;
+const STRICT_CONTENT_RANGE_RE = /^bytes (\d+)-(\d+)\/(\d+)$/iu;
 const STRICT_NON_NEGATIVE_INT_RE = /^\d+$/u;
 
 function parseStrictPositiveSafeInt(raw: string | null): number | null {
@@ -394,10 +495,11 @@ function parseStrictPositiveSafeInt(raw: string | null): number | null {
 /**
  * Extracts the complete resource length from an HTTP preflight response:
  * - For HTTP 206 Partial Content, parses ONLY the complete-length portion of a
- *   strict RFC 9110 `Content-Range: bytes <start>-<end>/<total>` header (never
- *   falling back to slice `Content-Length`, and rejecting `*` or malformed values).
- * - For HTTP 200 OK without `Content-Range`, requires a complete positive
- *   integer `Content-Length`.
+ *   strict RFC 9110 `Content-Range: bytes <start>-<end>/<total>` header with a
+ *   single ASCII space (never falling back to slice `Content-Length`, and
+ *   rejecting `*`, tabs, repeated spaces, or malformed values).
+ * - For HTTP 200 OK, rejects ANY `Content-Range` header (even empty) and
+ *   requires a complete positive integer `Content-Length`.
  */
 export function parseAtlasVideoPreflightTotalBytes(
   response: Pick<Response, "status" | "headers">,
@@ -425,7 +527,7 @@ export function parseAtlasVideoPreflightTotalBytes(
   }
 
   if (response.status === 200) {
-    if (rawContentRange !== null && rawContentRange.trim() !== "") {
+    if (rawContentRange !== null) {
       return null;
     }
     return parseStrictPositiveSafeInt(response.headers.get("content-length"));
@@ -449,18 +551,31 @@ export async function preflightAtlasVideoDaemonMedia(
   timeoutMs: number = ATLAS_PREFLIGHT_TIMEOUT_MS,
   expected?: AtlasVideoPreflightExpectedMedia,
 ): Promise<AtlasVideoPreflightResult> {
-  const url = `${normalizeBase(bridge.baseUrl)}/v0/atlas-videos/media/${encodeURIComponent(version)}/${kind}`;
+  const activeBridge = resolveCurrentAtlasVideosBridge(bridge);
+  const url = `${normalizeBase(activeBridge.baseUrl)}/v0/atlas-videos/media/${encodeURIComponent(version)}/${kind}`;
   const bounded = createBoundedAbortSignal(signal, timeoutMs);
+  const untrack = trackInFlightBridgeController(
+    activeBridge,
+    bounded.controller,
+  );
   try {
     const response = await activeFetch()(url, {
       method: "GET",
       cache: "no-store",
       headers: {
-        Authorization: `Bearer ${bridge.token}`,
+        Authorization: `Bearer ${activeBridge.token}`,
         Range: "bytes=0-0",
       },
       signal: bounded.signal,
     });
+    if (resolveCurrentAtlasVideosBridge(bridge) !== activeBridge) {
+      void response.body?.cancel().catch(() => undefined);
+      return {
+        ok: false,
+        code: "atlas_video_upstream_failed",
+        message: "Local media gateway connection changed during preflight.",
+      };
+    }
     if (response.ok || response.status === 206) {
       void response.body?.cancel().catch(() => undefined);
 
@@ -561,6 +676,7 @@ export async function preflightAtlasVideoDaemonMedia(
           : "Network error",
     };
   } finally {
+    untrack();
     bounded.cleanup();
   }
 }
