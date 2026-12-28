@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   cleanup,
   fireEvent,
@@ -677,17 +678,20 @@ describe("McpMissingDiagnosisBar", () => {
       ],
     };
 
+    const queryClient = new QueryClient();
     const { rerender } = render(
       <StrictMode>
-        <MemoryRouter>
-          <McpMissingDiagnosisHost
-            redeliverRoomRun={redeliverRoomRun}
-            roomId="room_1"
-            runStatuses={runStatuses}
-            runtimePresentationEventsByRunStatusId={degradedEvents}
-            tenantId="tenant_acme"
-          />
-        </MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              roomId="room_1"
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
       </StrictMode>,
     );
 
@@ -699,15 +703,17 @@ describe("McpMissingDiagnosisBar", () => {
     // Diagnosis temporarily vanishes (unmounting McpMissingDiagnosisBar).
     rerender(
       <StrictMode>
-        <MemoryRouter>
-          <McpMissingDiagnosisHost
-            redeliverRoomRun={redeliverRoomRun}
-            roomId="room_1"
-            runStatuses={runStatuses}
-            runtimePresentationEventsByRunStatusId={{ rs_vanish: [] }}
-            tenantId="tenant_acme"
-          />
-        </MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              roomId="room_1"
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={{ rs_vanish: [] }}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
       </StrictMode>,
     );
     expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
@@ -715,15 +721,17 @@ describe("McpMissingDiagnosisBar", () => {
     // Identical diagnosis returns before Retry A settles -> recreated Bar inherits active lock.
     rerender(
       <StrictMode>
-        <MemoryRouter>
-          <McpMissingDiagnosisHost
-            redeliverRoomRun={redeliverRoomRun}
-            roomId="room_1"
-            runStatuses={runStatuses}
-            runtimePresentationEventsByRunStatusId={degradedEvents}
-            tenantId="tenant_acme"
-          />
-        </MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              roomId="room_1"
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
       </StrictMode>,
     );
     const recreatedRetry = screen.getByTestId("mcp-diagnosis-retry");
@@ -875,17 +883,20 @@ describe("McpMissingDiagnosisBar", () => {
       ],
     };
 
+    const queryClient = new QueryClient();
     const { rerender } = render(
       <StrictMode>
-        <MemoryRouter>
-          <McpMissingDiagnosisHost
-            redeliverRoomRun={redeliverRoomRun}
-            roomId="room_1"
-            runStatuses={runStatuses}
-            runtimePresentationEventsByRunStatusId={degradedEvents}
-            tenantId="tenant_acme"
-          />
-        </MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              roomId="room_1"
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
       </StrictMode>,
     );
 
@@ -895,15 +906,17 @@ describe("McpMissingDiagnosisBar", () => {
 
     rerender(
       <StrictMode>
-        <MemoryRouter>
-          <McpMissingDiagnosisHost
-            redeliverRoomRun={redeliverRoomRun}
-            roomId="room_1"
-            runStatuses={runStatuses}
-            runtimePresentationEventsByRunStatusId={{ rs_err_vanish: [] }}
-            tenantId="tenant_acme"
-          />
-        </MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              roomId="room_1"
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={{ rs_err_vanish: [] }}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
       </StrictMode>,
     );
     expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
@@ -919,15 +932,17 @@ describe("McpMissingDiagnosisBar", () => {
 
     rerender(
       <StrictMode>
-        <MemoryRouter>
-          <McpMissingDiagnosisHost
-            redeliverRoomRun={redeliverRoomRun}
-            roomId="room_1"
-            runStatuses={runStatuses}
-            runtimePresentationEventsByRunStatusId={degradedEvents}
-            tenantId="tenant_acme"
-          />
-        </MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              roomId="room_1"
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
       </StrictMode>,
     );
     expect(
@@ -937,34 +952,261 @@ describe("McpMissingDiagnosisBar", () => {
     // Case 2: Already-visible failure persists across another transient [] -> restore identical A!
     rerender(
       <StrictMode>
-        <MemoryRouter>
-          <McpMissingDiagnosisHost
-            redeliverRoomRun={redeliverRoomRun}
-            roomId="room_1"
-            runStatuses={runStatuses}
-            runtimePresentationEventsByRunStatusId={{ rs_err_vanish: [] }}
-            tenantId="tenant_acme"
-          />
-        </MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              roomId="room_1"
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={{ rs_err_vanish: [] }}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
       </StrictMode>,
     );
     expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
 
     rerender(
       <StrictMode>
-        <MemoryRouter>
-          <McpMissingDiagnosisHost
-            redeliverRoomRun={redeliverRoomRun}
-            roomId="room_1"
-            runStatuses={runStatuses}
-            runtimePresentationEventsByRunStatusId={degradedEvents}
-            tenantId="tenant_acme"
-          />
-        </MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <McpMissingDiagnosisHost
+              redeliverRoomRun={redeliverRoomRun}
+              roomId="room_1"
+              runStatuses={runStatuses}
+              runtimePresentationEventsByRunStatusId={degradedEvents}
+              tenantId="tenant_acme"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>
       </StrictMode>,
     );
     expect(
       await screen.findByTestId("mcp-diagnosis-retry-error"),
     ).toHaveTextContent("Something went wrong on the server. Try again.");
+  });
+
+  it("retains retry lock and failure feedback across full RoomChatImpl conditional Host unmounts for { rs: [] }, runStatuses = [], and eventsByRun = {} in StrictMode", async () => {
+    const runStatuses = [
+      makeRunStatus({
+        id: "rs_parent_unmount",
+        room_id: "room_parent_unmount",
+        run_id: "run_parent_unmount",
+      }),
+    ];
+    const degradedEvents: Readonly<
+      Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+    > = {
+      rs_parent_unmount: [
+        {
+          event: {
+            mcp_diagnosis: {
+              retryable: true,
+              servers: [
+                {
+                  display_name: "GitHub",
+                  reason: "start_failed",
+                  retryable: true,
+                  server_id: "github",
+                },
+              ],
+              settings_route: "/settings/services#mcp",
+              status: "degraded",
+            },
+            status: "working",
+            type: "status.changed",
+          },
+          event_ordinal: "1",
+          segment_id: "seg_parent_unmount",
+        },
+      ],
+    };
+
+    // Mirrors room-chat-impl.tsx:131-134,353-364 verbatim (no explicit roomId prop).
+    function RoomChatConditionalHost({
+      eventsByRun,
+      redeliverRoomRun,
+      statuses,
+    }: {
+      readonly eventsByRun: Readonly<
+        Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+      >;
+      readonly redeliverRoomRun: (runId: string) => Promise<void>;
+      readonly statuses: readonly TeamHubRunStatus[];
+    }) {
+      const hasRuntimeEventsForMcpDiagnosis =
+        statuses.length > 0 && Object.keys(eventsByRun).length > 0;
+      return hasRuntimeEventsForMcpDiagnosis ? (
+        <McpMissingDiagnosisHost
+          redeliverRoomRun={redeliverRoomRun}
+          runStatuses={statuses}
+          runtimePresentationEventsByRunStatusId={eventsByRun}
+          tenantId="tenant_acme"
+        />
+      ) : null;
+    }
+
+    const transientCases: ReadonlyArray<{
+      readonly eventsByRun: Readonly<
+        Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+      >;
+      readonly name: string;
+      readonly statuses: readonly TeamHubRunStatus[];
+    }> = [
+      {
+        eventsByRun: { rs_parent_unmount: [] },
+        name: "{ rs: [] }",
+        statuses: runStatuses,
+      },
+      {
+        eventsByRun: degradedEvents,
+        name: "runStatuses = []",
+        statuses: [],
+      },
+      {
+        eventsByRun: {},
+        name: "eventsByRun = {}",
+        statuses: runStatuses,
+      },
+    ];
+
+    for (const transientCase of transientCases) {
+      // (a) Pending retry lock survives full Host unmount/remount -> strictly 1 POST.
+      const pendingQueryClient = new QueryClient();
+      let resolvePending!: () => void;
+      const pendingRedeliver = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolvePending = resolve;
+          }),
+      );
+
+      const pendingView = render(
+        <StrictMode>
+          <QueryClientProvider client={pendingQueryClient}>
+            <MemoryRouter>
+              <RoomChatConditionalHost
+                eventsByRun={degradedEvents}
+                redeliverRoomRun={pendingRedeliver}
+                statuses={runStatuses}
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      expect(pendingRedeliver).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("mcp-diagnosis-retry")).toBeDisabled();
+
+      pendingView.rerender(
+        <StrictMode>
+          <QueryClientProvider client={pendingQueryClient}>
+            <MemoryRouter>
+              <RoomChatConditionalHost
+                eventsByRun={transientCase.eventsByRun}
+                redeliverRoomRun={pendingRedeliver}
+                statuses={transientCase.statuses}
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
+
+      pendingView.rerender(
+        <StrictMode>
+          <QueryClientProvider client={pendingQueryClient}>
+            <MemoryRouter>
+              <RoomChatConditionalHost
+                eventsByRun={degradedEvents}
+                redeliverRoomRun={pendingRedeliver}
+                statuses={runStatuses}
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      const remountedRetry = screen.getByTestId("mcp-diagnosis-retry");
+      expect(remountedRetry).toBeDisabled();
+      fireEvent.click(remountedRetry);
+      expect(pendingRedeliver).toHaveBeenCalledTimes(1);
+
+      resolvePending();
+      await waitFor(() => {
+        expect(screen.getByTestId("mcp-diagnosis-retry")).not.toBeDisabled();
+      });
+      pendingView.unmount();
+
+      // (b) Failure feedback survives full Host unmount/remount when rejection lands while unmounted.
+      const failureQueryClient = new QueryClient();
+      let rejectPending!: (reason?: unknown) => void;
+      const failingRedeliver = vi.fn(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectPending = reject;
+          }),
+      );
+
+      const failureView = render(
+        <StrictMode>
+          <QueryClientProvider client={failureQueryClient}>
+            <MemoryRouter>
+              <RoomChatConditionalHost
+                eventsByRun={degradedEvents}
+                redeliverRoomRun={failingRedeliver}
+                statuses={runStatuses}
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      fireEvent.click(screen.getByTestId("mcp-diagnosis-retry"));
+      expect(failingRedeliver).toHaveBeenCalledTimes(1);
+
+      failureView.rerender(
+        <StrictMode>
+          <QueryClientProvider client={failureQueryClient}>
+            <MemoryRouter>
+              <RoomChatConditionalHost
+                eventsByRun={transientCase.eventsByRun}
+                redeliverRoomRun={failingRedeliver}
+                statuses={transientCase.statuses}
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(screen.queryByTestId("mcp-missing-diagnosis-bar")).toBeNull();
+
+      rejectPending(
+        new TeamHubError({
+          code: "INTERNAL_ERROR",
+          message: "Internal failure",
+          status: 500,
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      failureView.rerender(
+        <StrictMode>
+          <QueryClientProvider client={failureQueryClient}>
+            <MemoryRouter>
+              <RoomChatConditionalHost
+                eventsByRun={degradedEvents}
+                redeliverRoomRun={failingRedeliver}
+                statuses={runStatuses}
+              />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(
+        await screen.findByTestId("mcp-diagnosis-retry-error"),
+      ).toHaveTextContent("Something went wrong on the server. Try again.");
+      failureView.unmount();
+    }
   });
 });
