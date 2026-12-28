@@ -2,6 +2,7 @@ package autoreview
 
 import (
 	"fmt"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -35,6 +36,7 @@ type CircuitBreakerSnapshot struct {
 
 // CircuitCheckResult reports whether an outbound request to target is allowed.
 type CircuitCheckResult struct {
+	Halted        bool
 	Allowed       bool
 	Target        string
 	Reason        BreakerTripReason
@@ -126,16 +128,28 @@ func (b *OutboundCircuitBreaker) CheckAndConsume(rawTarget string, consume bool)
 
 	now := b.now()
 	bucket := b.ensureBucketLocked(target)
+	if bucket == nil {
+		return CircuitCheckResult{Target: target, Reason: "target_capacity", Message: "Outbound target capacity requires manual reset."}
+	}
+	if bucket.halted() {
+		return CircuitCheckResult{Target: target, Reason: bucket.TripReason,
+			Halted:  true,
+			Message: fmt.Sprintf("OUTBOUND_CIRCUIT_OPEN: %s requires manual resume (%s)", target, bucket.TripReason)}
+	}
 	pruneBucketTimestamps(bucket, now)
 
 	if bucket.CooldownUntil.After(now) {
-		alert := b.alertFromBucketLocked(bucket, now)
+		var alert *BreakerAlert
+		if bucket.TripReason != TripReasonUpstreamRateLimit && bucket.TripReason != "upstream_error" {
+			active := b.alertFromBucketLocked(bucket, now)
+			alert = &active
+		}
 		return CircuitCheckResult{
 			Allowed:       false,
 			Target:        target,
 			Reason:        bucket.TripReason,
 			CooldownUntil: bucket.CooldownUntil,
-			Alert:         &alert,
+			Alert:         alert,
 			Message:       formatBreakerBlockMessage(target, bucket.TripReason, bucket.CooldownUntil),
 		}
 	}
@@ -173,11 +187,27 @@ func (b *OutboundCircuitBreaker) CheckAndConsume(rawTarget string, consume bool)
 	return CircuitCheckResult{Allowed: true, Target: target}
 }
 
-// RecordOutcome updates consecutive 429/403 error tracking for target. A 2xx/3xx
-// response clears the consecutive error counter; 429 or 403 increments it and
-// trips the breaker with exponential backoff once ConsecutiveErrorThreshold is met
-// (or immediately when retryAfter > 0 on HTTP 429).
+// SiteOutcome carries a structured target response, including denials
+// received without an HTTP status (for example a robots policy).
+type SiteOutcome struct {
+	StatusCode     int
+	ExplicitDenial bool
+	NetworkError   bool
+	RateLimited    bool
+	RetryAfter     time.Duration
+}
+
+// RecordOutcome accepts legacy HTTP status reports from browser hooks.
 func (b *OutboundCircuitBreaker) RecordOutcome(rawTarget string, statusCode int, retryAfter time.Duration) *BreakerAlert {
+	return b.record(rawTarget, SiteOutcome{StatusCode: statusCode, RetryAfter: retryAfter}, true)
+}
+
+// Record reports a site outcome and returns a notification only on entering halt.
+func (b *OutboundCircuitBreaker) Record(rawTarget string, outcome SiteOutcome) *BreakerAlert {
+	return b.record(rawTarget, outcome, false)
+}
+
+func (b *OutboundCircuitBreaker) record(rawTarget string, outcome SiteOutcome, statusOnly bool) *BreakerAlert {
 	target := NormalizeDomain(rawTarget)
 	if target == "" || isLoopbackTarget(target) {
 		return nil
@@ -192,28 +222,62 @@ func (b *OutboundCircuitBreaker) RecordOutcome(rawTarget string, statusCode int,
 
 	now := b.now()
 	bucket := b.ensureBucketLocked(target)
+	if bucket == nil || bucket.halted() {
+		return nil
+	}
 	pruneBucketTimestamps(bucket, now)
-	bucket.LastStatusCode = statusCode
-	bucket.LastRequestAt = now
-
-	if statusCode == 429 || statusCode == 403 {
-		bucket.ConsecutiveErrors++
-		if bucket.ConsecutiveErrors >= b.cfg.ConsecutiveErrorThreshold || (statusCode == 429 && retryAfter > 0) {
-			reason := TripReasonConsecutiveHTTP
-			if statusCode == 429 && retryAfter > 0 && bucket.ConsecutiveErrors < b.cfg.ConsecutiveErrorThreshold {
-				reason = TripReasonUpstreamRateLimit
+	status := outcome.StatusCode
+	// Legacy collectors may submit a batch of mixed 429/403 statuses with
+	// no admission or timing data. Keep their aggregate rate-limit semantics.
+	batch := statusOnly && len(bucket.Timestamps) == 0 && outcome.RetryAfter <= 0 &&
+		(status == http.StatusTooManyRequests || (status == http.StatusForbidden && bucket.LastStatusCode == http.StatusTooManyRequests && bucket.CooldownUntil.After(now)))
+	denied := outcome.ExplicitDenial || (!batch && !outcome.RateLimited &&
+		(status == http.StatusUnauthorized || status == http.StatusForbidden))
+	limited := batch || outcome.RateLimited || status == http.StatusTooManyRequests
+	transient := limited || outcome.NetworkError || status == http.StatusRequestTimeout || (status >= 500 && status < 600)
+	if !denied && !batch && bucket.CooldownUntil.After(now) {
+		if transient && outcome.RetryAfter > 0 {
+			until := now.Add(min(outcome.RetryAfter, time.Duration(b.cfg.MaxCooldownSeconds)*time.Second))
+			if until.After(bucket.CooldownUntil) {
+				bucket.CooldownUntil = until
 			}
-			b.tripLocked(bucket, reason, now, retryAfter)
-			alert := b.alertFromBucketLocked(bucket, now)
-			return &alert
 		}
 		return nil
 	}
-
-	if statusCode >= 200 && statusCode < 400 {
+	bucket.LastStatusCode = status
+	bucket.LastRequestAt = now
+	if !denied && !transient {
 		bucket.ConsecutiveErrors = 0
+		bucket.TripCount = 0
+		bucket.TripReason = ""
+		bucket.CooldownUntil = time.Time{}
+		return nil
 	}
-	return nil
+	bucket.ConsecutiveErrors++
+	reason := TripReasonUpstreamRateLimit
+	if !limited {
+		reason = "upstream_error"
+	}
+	if denied {
+		reason = TripReasonExplicitDenial
+	} else if bucket.ConsecutiveErrors >= b.cfg.ConsecutiveErrorThreshold {
+		reason = TripReasonTransientLimit
+	}
+	b.tripLocked(bucket, reason, now, outcome.RetryAfter)
+	if !bucket.halted() {
+		return nil
+	}
+	alert := b.alertFromBucketLocked(bucket, now)
+	alert.ShouldNotify = true
+	if batch {
+		alert.Reason = TripReasonConsecutiveHTTP
+	}
+	return &alert
+}
+
+// The persisted trip reason latches a halt across restarts until ResetTarget.
+func (bucket *targetBucket) halted() bool {
+	return bucket.TripReason == TripReasonExplicitDenial || bucket.TripReason == TripReasonTransientLimit
 }
 
 // ResetTarget manually clears a tripped breaker for a single domain/service
@@ -232,6 +296,7 @@ func (b *OutboundCircuitBreaker) ResetTarget(rawTarget string) int {
 			bucket.CooldownUntil = time.Time{}
 			bucket.TrippedAt = time.Time{}
 			bucket.TripReason = ""
+			bucket.LastStatusCode = 0
 			bucket.ConsecutiveErrors = 0
 			bucket.TripCount = 0
 			bucket.Timestamps = nil
@@ -247,6 +312,7 @@ func (b *OutboundCircuitBreaker) ResetTarget(rawTarget string) int {
 	bucket.CooldownUntil = time.Time{}
 	bucket.TrippedAt = time.Time{}
 	bucket.TripReason = ""
+	bucket.LastStatusCode = 0
 	bucket.ConsecutiveErrors = 0
 	bucket.TripCount = 0
 	bucket.Timestamps = nil
@@ -262,7 +328,8 @@ func (b *OutboundCircuitBreaker) ActiveAlerts() []BreakerAlert {
 	alerts := make([]BreakerAlert, 0)
 	for _, bucket := range b.targets {
 		pruneBucketTimestamps(bucket, now)
-		if bucket.CooldownUntil.After(now) {
+		waiting := bucket.TripReason == TripReasonUpstreamRateLimit || bucket.TripReason == "upstream_error"
+		if bucket.halted() || (!waiting && bucket.CooldownUntil.After(now)) {
 			alerts = append(alerts, b.alertFromBucketLocked(bucket, now))
 		}
 	}
@@ -286,7 +353,13 @@ func (b *OutboundCircuitBreaker) TargetStates() []BreakerTargetState {
 		cooldownUntil := ""
 		trippedAt := ""
 		reason := BreakerTripReason("")
-		if bucket.CooldownUntil.After(now) {
+		haltedAt := ""
+		if bucket.halted() {
+			state = "open"
+			haltedAt = bucket.TrippedAt.UTC().Format(time.RFC3339Nano)
+			trippedAt = haltedAt
+			reason = bucket.TripReason
+		} else if bucket.CooldownUntil.After(now) {
 			state = "open"
 			cooldownUntil = bucket.CooldownUntil.UTC().Format(time.RFC3339)
 			if !bucket.TrippedAt.IsZero() {
@@ -301,6 +374,10 @@ func (b *OutboundCircuitBreaker) TargetStates() []BreakerTargetState {
 		states = append(states, BreakerTargetState{
 			Target:            bucket.Target,
 			State:             state,
+			Halted:            bucket.halted(),
+			HaltedAt:          haltedAt,
+			AlertEmitted:      bucket.halted(),
+			RetryAfterUntil:   cooldownUntil,
 			RequestsLastMin:   reqMin,
 			RequestsLastHour:  reqHour,
 			ConsecutiveErrors: bucket.ConsecutiveErrors,
@@ -365,7 +442,9 @@ func (b *OutboundCircuitBreaker) ImportSnapshot(snap CircuitBreakerSnapshot) {
 		cp.Timestamps = slices.Clone(bucket.Timestamps)
 		pruneBucketTimestamps(&cp, now)
 		if _, exists := b.targets[target]; !exists && len(b.targets) >= maxTrackedBreakerTargets {
-			b.evictOneLocked()
+			if !b.evictOneLocked() {
+				continue
+			}
 		}
 		b.targets[target] = &cp
 	}
@@ -377,7 +456,7 @@ func (b *OutboundCircuitBreaker) ensureBucketLocked(target string) *targetBucket
 	}
 	for len(b.targets) >= maxTrackedBreakerTargets {
 		if !b.evictOneLocked() {
-			break
+			return nil
 		}
 	}
 	bucket := &targetBucket{Target: target}
@@ -393,6 +472,9 @@ func (b *OutboundCircuitBreaker) evictOneLocked() bool {
 	var evictOpenUntil time.Time
 	var evictOpenReqAt time.Time
 	for k, v := range b.targets {
+		if v.halted() {
+			continue
+		}
 		if !v.CooldownUntil.After(now) {
 			if evictIdleKey == "" || v.LastRequestAt.Before(evictIdleAt) || (v.LastRequestAt.Equal(evictIdleAt) && k < evictIdleKey) {
 				evictIdleKey = k
@@ -435,8 +517,8 @@ func (b *OutboundCircuitBreaker) tripLocked(bucket *targetBucket, reason Breaker
 	}
 	cooldown := time.Duration(cooldownSecs) * time.Second
 	maxCooldown := time.Duration(maxSecs) * time.Second
-	if retryAfter > cooldown {
-		cooldown = min(retryAfter, maxCooldown)
+	if retryAfter > cooldown || (retryAfter > 0 && bucket.TripCount == 1) {
+		cooldown = min(max(retryAfter, time.Second), maxCooldown)
 	}
 	bucket.CooldownUntil = now.Add(cooldown)
 }
