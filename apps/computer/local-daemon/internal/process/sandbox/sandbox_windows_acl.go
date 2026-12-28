@@ -363,8 +363,13 @@ func openPinnedWindowsTarget(rawPath string, access uint32) (*pinnedWindowsTarge
 	return target, nil
 }
 
+var (
+	openPinnedWindowsTargetFn          = openPinnedWindowsTarget
+	openChildHandleUnderPinnedParentFn = openChildHandleUnderPinnedParent
+)
+
 func inspectPinnedCandidate(cleanPath string) (windowsSealKey, bool, error) {
-	target, err := openPinnedWindowsTarget(cleanPath, windows.FILE_READ_ATTRIBUTES)
+	target, err := openPinnedWindowsTargetFn(cleanPath, windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
 		return windowsSealKey{}, false, err
 	}
@@ -403,7 +408,7 @@ func collectProtectedDescendants(dirPath string) ([]protectedDescendant, error) 
 	}
 	defer releaseRootParents()
 
-	rootHandle, rootInfo, rootSkip, err := openChildHandleUnderPinnedParent(cleanRoot, true, rootParent, filepath.Dir(cleanRoot), windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+	rootHandle, rootInfo, rootSkip, err := openChildHandleUnderPinnedParentFn(cleanRoot, true, rootParent, filepath.Dir(cleanRoot), windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
 		if isWindowsNotFoundError(err) {
 			return nil, nil
@@ -431,7 +436,7 @@ func collectProtectedDescendants(dirPath string) ([]protectedDescendant, error) 
 		}
 		for _, entry := range entries {
 			childPath := filepath.Join(currentDir, entry.Name())
-			childHandle, childInfo, skip, openErr := openChildHandleUnderPinnedParent(childPath, entry.IsDir(), parentHandle, currentDir, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
+			childHandle, childInfo, skip, openErr := openChildHandleUnderPinnedParentFn(childPath, entry.IsDir(), parentHandle, currentDir, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 			if openErr != nil {
 				if isWindowsNotFoundError(openErr) {
 					continue
