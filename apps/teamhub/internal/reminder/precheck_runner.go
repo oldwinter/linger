@@ -55,6 +55,11 @@ type PrecheckRunnerConfig struct {
 	// default to DefaultPrecheckTimeout; values above MaxPrecheckTimeout are
 	// clamped to MaxPrecheckTimeout.
 	Timeout time.Duration
+	// WorkDir optionally confines server-side precheck filesystem operands
+	// (jq file arguments, ls, stat, and file-probing test/[ expressions) to
+	// this directory. When empty, filesystem-reading precheck operations fail
+	// closed with RejectedByPolicy.
+	WorkDir string
 	// BaseEnv supplies the host environment pairs to filter through the strict
 	// allowlist. Defaults to os.Environ when nil.
 	BaseEnv func() []string
@@ -76,6 +81,7 @@ func NewPrecheckRunner(cfg PrecheckRunnerConfig) PrecheckRunner {
 		baseEnv = os.Environ
 	}
 	enabled := cfg.Enabled
+	confinedWorkDir := strings.TrimSpace(cfg.WorkDir)
 
 	return func(ctx context.Context, routine Reminder) (PrecheckResult, error) {
 		if !enabled {
@@ -101,21 +107,25 @@ func NewPrecheckRunner(cfg PrecheckRunnerConfig) PrecheckRunner {
 				Detail:   "precheck command is invalid",
 			}, nil
 		}
-		return runPrecheckCommand(ctx, *normalized, timeout, baseEnv())
+		return runPrecheckCommandWithWorkDir(ctx, *normalized, timeout, baseEnv(), confinedWorkDir)
 	}
 }
 
 func runPrecheckCommand(ctx context.Context, command string, timeout time.Duration, hostVars []string) (PrecheckResult, error) {
+	return runPrecheckCommandWithWorkDir(ctx, command, timeout, hostVars, "")
+}
+
+func runPrecheckCommandWithWorkDir(ctx context.Context, command string, timeout time.Duration, hostVars []string, confinedWorkDir string) (PrecheckResult, error) {
 	procVars, workDir := buildPrecheckProcessVars(hostVars)
 	if clauses, err := parsePrecheckClauses(command); err == nil {
-		return runValidatedPrecheckClauses(ctx, clauses, timeout, procVars, workDir)
+		return runValidatedPrecheckClauses(ctx, clauses, timeout, procVars, workDir, confinedWorkDir)
 	}
-	if hasUnsafeRawGitInvocation(command) {
+	if hasUnsafeRawPrecheckProgramInvocation(command) {
 		return PrecheckResult{
 			Passed:           false,
 			ExitCode:         -1,
 			RejectedByPolicy: true,
-			Detail:           "precheck git command rejected by read-only policy",
+			Detail:           "precheck command rejected by read-only policy",
 		}, nil
 	}
 

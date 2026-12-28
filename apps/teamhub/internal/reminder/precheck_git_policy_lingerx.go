@@ -127,10 +127,16 @@ func validateReadOnlyPrecheckProgram(program string, args []string) bool {
 	switch program {
 	case "true", "false":
 		return len(args) == 0
-	case "ls", "stat", "test", "jq":
-		return true
+	case "ls":
+		return validateReadOnlyLSArgs(args)
+	case "stat":
+		return validateReadOnlyStatArgs(args)
+	case "test":
+		return validateReadOnlyTestArgs(args)
 	case "[":
-		return len(args) > 0 && args[len(args)-1] == "]"
+		return len(args) > 0 && args[len(args)-1] == "]" && validateReadOnlyTestArgs(args[:len(args)-1])
+	case "jq":
+		return validateReadOnlyJQArgs(args)
 	case "git":
 		return validateReadOnlyGitArgs(args)
 	case "gh":
@@ -424,7 +430,21 @@ func runValidatedPrecheckClauses(
 	timeout time.Duration,
 	procVars []string,
 	workDir string,
+	confinedWorkDir string,
 ) (PrecheckResult, error) {
+	resolvedConfinedDir, policyErr := validateServerFallbackClauses(clauses, confinedWorkDir)
+	if policyErr != nil {
+		return PrecheckResult{
+			Passed:           false,
+			ExitCode:         -1,
+			RejectedByPolicy: true,
+			Detail:           sanitizePrecheckDetail([]byte("precheck rejected by read-only policy: "+policyErr.Error()), false),
+		}, nil
+	}
+	if resolvedConfinedDir != "" {
+		workDir = resolvedConfinedDir
+	}
+
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

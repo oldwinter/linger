@@ -680,93 +680,18 @@ func validatePrecheckTest(args []string, resolvedRoot string) error {
 	}
 }
 
-var jqBlockedFilterTokens = []string{"$ENV", "env", "input_filename", "debug"}
-
-func validatePrecheckJQ(args []string, resolvedRoot string) error {
-	nullInput := false
-	afterDoubleDash := false
-	var positionals []string
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if !afterDoubleDash && arg == "--" {
-			afterDoubleDash = true
-			continue
-		}
-		if !afterDoubleDash && strings.HasPrefix(arg, "--") {
-			switch arg {
-			case "--exit-status", "--raw-output", "--compact-output", "--sort-keys", "--monochrome-output", "--slurp":
-				continue
-			case "--null-input":
-				nullInput = true
-				continue
-			case "--arg", "--argjson":
-				if i+2 >= len(args) {
-					return fmt.Errorf("jq %s requires a name and value", arg)
-				}
-				i += 2
-				continue
-			default:
-				return fmt.Errorf("jq flag %q is not allowed", arg)
-			}
-		}
-		if !afterDoubleDash && strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			for _, ch := range arg[1:] {
-				switch ch {
-				case 'e', 'r', 'c', 'S', 'M', 's':
-				case 'n':
-					nullInput = true
-				default:
-					return fmt.Errorf("jq flag %q is not allowed", arg)
-				}
-			}
-			continue
-		}
-		positionals = append(positionals, arg)
-	}
-	if len(positionals) == 0 {
-		return errors.New("jq requires a filter expression")
-	}
-	filter := positionals[0]
-	for _, blocked := range jqBlockedFilterTokens {
-		if containsWord(filter, blocked) {
-			return fmt.Errorf("jq filter token %q is forbidden in read-only precheck", blocked)
-		}
-	}
-	files := positionals[1:]
-	if len(files) == 0 && !nullInput {
-		return errors.New("jq requires at least one workspace file operand (or -n)")
-	}
-	for _, file := range files {
-		if _, err := ConfinePath(resolvedRoot, file); err != nil {
-			return fmt.Errorf("jq file %q rejected: %w", file, err)
-		}
-	}
-	return nil
-}
-
-func containsWord(text, word string) bool {
-	if word == "" || !strings.Contains(text, word) {
-		return false
-	}
-	isIdent := func(b byte) bool {
-		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
-	}
-	start := 0
-	for {
-		idx := strings.Index(text[start:], word)
-		if idx < 0 {
-			return false
-		}
-		pos := start + idx
-		leftOK := pos == 0 || !isIdent(text[pos-1])
-		rightPos := pos + len(word)
-		rightOK := rightPos >= len(text) || !isIdent(text[rightPos])
-		if leftOK && rightOK {
-			return true
-		}
-		start = pos + 1
-	}
+var jqBlockedFilterTokens = map[string]struct{}{
+	"$ENV":            {},
+	"env":             {},
+	"input_filename":  {},
+	"debug":           {},
+	"import":          {},
+	"include":         {},
+	"module":          {},
+	"modulemeta":      {},
+	"get_jq_origin":   {},
+	"get_prog_origin": {},
+	"get_search_list": {},
 }
 
 func resolveGrantRoot(grantRoot string) (string, error) {
