@@ -21,8 +21,10 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import kotlin.concurrent.withLock
 
 /**
  * Result of synchronizing signature-bound Hexagon QDSP6 skel binaries from the installed
@@ -94,7 +96,7 @@ object HexagonHtpRuntimeExtractor {
     private val REQUIRED_SKEL_SET: Set<String> = REQUIRED_SKEL_FILENAMES.toSet()
     private val ALLOWED_SKEL_REGEX = Regex("^libggml-htp-v[0-9]{2,3}\\.so$")
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
-    private val targetLocks = Array(16) { Any() }
+    private val targetLocks = Array(16) { ReentrantLock() }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -148,22 +150,51 @@ object HexagonHtpRuntimeExtractor {
     }
 
     /**
-     * Removes extracted Hexagon QDSP6 skels, `manifest.json`, version stamp, and orphan `.*.tmp.*`
-     * files inside [htpDir], while intentionally preserving `.linger_htp_probe.sentinel`.
+     * Removes extracted Hexagon QDSP6 skels, `manifest.json`, version stamp, orphan `.*.tmp.*`
+     * files inside [htpDir], and abandoned sibling staging/backup directories under the same
+     * canonical per-target lock as extraction, while intentionally preserving
+     * `.linger_htp_probe.sentinel`.
      */
     fun clearExtractedCache(htpDir: File) {
-        if (Files.isSymbolicLink(htpDir.toPath()) || !htpDir.isDirectory) return
-        htpDir.listFiles()?.forEach { child ->
-            if (Files.isSymbolicLink(child.toPath()) || !child.isFile) return@forEach
-            val name = child.name
-            val shouldDelete = ALLOWED_SKEL_REGEX.matches(name) ||
-                name == MANIFEST_FILENAME ||
-                name == STAMP_FILENAME ||
-                isOrphanTempFile(name)
-            if (shouldDelete) {
-                runCatching { child.delete() }
+        withTargetLock(htpDir) {
+            if (Files.isSymbolicLink(htpDir.toPath())) return@withTargetLock
+            recoverInterruptedSwapLocked(htpDir, splitApkFile = null)
+            if (Files.isSymbolicLink(htpDir.toPath()) || !htpDir.isDirectory) return@withTargetLock
+            htpDir.listFiles()?.forEach { child ->
+                if (Files.isSymbolicLink(child.toPath()) || !child.isFile) return@forEach
+                val name = child.name
+                val shouldDelete = ALLOWED_SKEL_REGEX.matches(name) ||
+                    name == MANIFEST_FILENAME ||
+                    name == STAMP_FILENAME ||
+                    isOrphanTempFile(name)
+                if (shouldDelete) {
+                    runCatching { child.delete() }
+                }
             }
         }
+    }
+
+    /**
+     * Serialized, crash-recovering cache validation entrypoint used by callers and unit tests.
+     * Recovers any interrupted swap backup before verifying real streaming SHA-256 digests.
+     */
+    internal fun isExtractedCacheValid(
+        targetDir: File,
+        splitApkFile: File,
+        expectedVersionStamp: String? = null,
+    ): Boolean = withTargetLock(targetDir) {
+        val absTarget = targetDir.absoluteFile
+        if (Files.isSymbolicLink(absTarget.toPath())) return@withTargetLock false
+        recoverInterruptedSwapLocked(absTarget, splitApkFile)
+        if (!absTarget.exists() || !absTarget.isDirectory || Files.isSymbolicLink(absTarget.toPath())) {
+            return@withTargetLock false
+        }
+        val canonicalExisting = absTarget.canonicalFile
+        val existingStamp = readStamp(canonicalExisting) ?: return@withTargetLock false
+        if (expectedVersionStamp != null && existingStamp.versionStamp != expectedVersionStamp) {
+            return@withTargetLock false
+        }
+        isExtractedCacheValidLocked(canonicalExisting, existingStamp, splitApkFile)
     }
 
     /**
@@ -202,19 +233,21 @@ object HexagonHtpRuntimeExtractor {
             "HTP target directory has no parent: ${absTarget.path}"
         }
 
-        return synchronized(targetLockFor(absTarget)) {
+        return withTargetLock(absTarget) {
             if (Files.isSymbolicLink(absTarget.toPath())) {
                 throw SecurityException("Refusing symlinked HTP runtime directory: ${absTarget.name}")
             }
+
+            recoverInterruptedSwapLocked(absTarget, splitApkFile)
 
             if (absTarget.exists() && absTarget.isDirectory) {
                 val canonicalExisting = absTarget.canonicalFile
                 val existingStamp = readStamp(canonicalExisting)
                 if (existingStamp != null &&
                     existingStamp.versionStamp == versionStamp &&
-                    isExtractedCacheValid(canonicalExisting, existingStamp, splitApkFile)
+                    isExtractedCacheValidLocked(canonicalExisting, existingStamp, splitApkFile)
                 ) {
-                    return@synchronized HtpExtractionResult(
+                    return@withTargetLock HtpExtractionResult(
                         htpRuntimeDir = canonicalExisting,
                         extractedFiles = existingStamp.files.keys.sorted(),
                         skippedUpToDate = true,
@@ -236,11 +269,11 @@ object HexagonHtpRuntimeExtractor {
             }
             val stagingDir = File(
                 canonicalParent,
-                ".${absTarget.name}.stage-${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                "${stagingSiblingPrefix(absTarget.name)}${UUID.randomUUID().toString().replace("-", "").take(12)}",
             )
             val backupDir = File(
                 canonicalParent,
-                ".${absTarget.name}.bak-${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                "${backupSiblingPrefix(absTarget.name)}${UUID.randomUUID().toString().replace("-", "").take(12)}",
             )
 
             ensurePrivateDirectory(stagingDir)
@@ -383,9 +416,137 @@ object HexagonHtpRuntimeExtractor {
     internal fun computeSplitStamp(splitApkFile: File): String =
         "${splitApkFile.name}:${splitApkFile.length()}:${splitApkFile.lastModified()}"
 
-    private fun targetLockFor(absTarget: File): Any {
-        val key = absTarget.toPath().normalize().toString()
+    private fun <T> withTargetLock(targetDir: File, block: () -> T): T =
+        targetLockFor(targetDir).withLock(block)
+
+    private fun targetLockFor(targetDir: File): ReentrantLock {
+        val key = canonicalTargetKey(targetDir)
         return targetLocks[(key.hashCode() and 0x7FFFFFFF) % targetLocks.size]
+    }
+
+    private fun canonicalTargetKey(targetDir: File): String {
+        val abs = targetDir.absoluteFile
+        val parent = abs.parentFile
+        val canonicalParent = if (parent != null && parent.exists()) {
+            runCatching { parent.canonicalFile }.getOrDefault(parent)
+        } else {
+            parent
+        }
+        return if (canonicalParent != null) {
+            File(canonicalParent, abs.name).toPath().normalize().toString()
+        } else {
+            abs.toPath().normalize().toString()
+        }
+    }
+
+    private fun backupSiblingPrefix(targetName: String): String = ".$targetName.bak-"
+
+    private fun stagingSiblingPrefix(targetName: String): String = ".$targetName.stage-"
+
+    /**
+     * Recovers an interrupted two-move directory swap (`targetDir -> .bak-*`, `.stage-* -> targetDir`)
+     * and removes abandoned sibling `.bak-*` and `.stage-*` directories scoped strictly to [targetDir].
+     * Must be invoked while holding [withTargetLock] for [targetDir].
+     */
+    private fun recoverInterruptedSwapLocked(targetDir: File, splitApkFile: File?) {
+        val absTarget = targetDir.absoluteFile
+        val parentDir = absTarget.parentFile ?: return
+        if (!parentDir.exists() || !parentDir.isDirectory) return
+        val canonicalParent = runCatching { parentDir.canonicalFile }.getOrNull() ?: return
+        val targetInParent = File(canonicalParent, absTarget.name)
+        if (Files.isSymbolicLink(targetInParent.toPath())) return
+
+        val bakPrefix = backupSiblingPrefix(absTarget.name)
+        val stagePrefix = stagingSiblingPrefix(absTarget.name)
+        val siblings = canonicalParent.listFiles().orEmpty()
+        val backupDirs = siblings
+            .filter { !Files.isSymbolicLink(it.toPath()) && it.isDirectory && it.name.startsWith(bakPrefix) }
+            .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+        val stageDirs = siblings
+            .filter { !Files.isSymbolicLink(it.toPath()) && it.isDirectory && it.name.startsWith(stagePrefix) }
+
+        val targetMissingOrEmpty = !targetInParent.exists() ||
+            (targetInParent.isDirectory && targetInParent.listFiles().orEmpty().isEmpty())
+
+        var restoredBackup: File? = null
+        if (targetMissingOrEmpty && backupDirs.isNotEmpty()) {
+            val bestBackup = selectRecoveryBackup(backupDirs, splitApkFile)
+            if (bestBackup != null) {
+                if (targetInParent.exists() && targetInParent.isDirectory && targetInParent.listFiles().orEmpty().isEmpty()) {
+                    runCatching { targetInParent.delete() }
+                }
+                if (!targetInParent.exists()) {
+                    val moved = runCatching {
+                        moveDirectory(bestBackup, targetInParent)
+                        ensurePrivateDirectory(targetInParent)
+                        true
+                    }.getOrDefault(false)
+                    if (moved) {
+                        restoredBackup = bestBackup
+                    }
+                }
+            }
+        }
+
+        // Before removing any remaining backup directories, never drop a tripped crash sentinel
+        // if targetDir exists without one.
+        if (targetInParent.isDirectory && !hasRegularSentinel(targetInParent)) {
+            for (bak in backupDirs) {
+                if (bak == restoredBackup || !bak.exists()) continue
+                if (hasRegularSentinel(bak)) {
+                    runCatching { preserveSentinelIfPresent(bak, targetInParent.canonicalFile) }
+                    break
+                }
+            }
+        }
+
+        // Clean up all abandoned staging and backup sibling directories scoped strictly to targetDir.
+        for (stage in stageDirs) {
+            if (stage.exists()) {
+                runCatching { stage.deleteRecursively() }
+            }
+        }
+        if (targetInParent.exists() || restoredBackup != null) {
+            for (bak in backupDirs) {
+                if (bak != restoredBackup && bak.exists()) {
+                    runCatching { bak.deleteRecursively() }
+                }
+            }
+        }
+    }
+
+    private fun selectRecoveryBackup(backupDirs: List<File>, splitApkFile: File?): File? {
+        // Priority 1: A backup passing real streaming SHA-256 verification for the current split APK.
+        if (splitApkFile != null) {
+            for (bak in backupDirs) {
+                val canonicalBak = runCatching { bak.canonicalFile }.getOrNull() ?: continue
+                val stamp = readStamp(canonicalBak) ?: continue
+                if (isExtractedCacheValidLocked(canonicalBak, stamp, splitApkFile)) {
+                    return bak
+                }
+            }
+        }
+        // Priority 2: A self-consistent committed cache backup (real streaming SHA-256 against its stamp).
+        for (bak in backupDirs) {
+            val canonicalBak = runCatching { bak.canonicalFile }.getOrNull() ?: continue
+            val stamp = readStamp(canonicalBak) ?: continue
+            if (isExtractedCacheValidLocked(canonicalBak, stamp, splitApkFile = null)) {
+                return bak
+            }
+        }
+        // Priority 3: Any backup preserving a tripped FastRPC circuit-breaker sentinel.
+        for (bak in backupDirs) {
+            if (hasRegularSentinel(bak)) return bak
+        }
+        // Priority 4: Newest remaining backup directory.
+        return backupDirs.firstOrNull()
+    }
+
+    private fun hasRegularSentinel(dir: File): Boolean {
+        if (!dir.isDirectory || Files.isSymbolicLink(dir.toPath())) return false
+        val canonicalDir = runCatching { dir.canonicalFile }.getOrNull() ?: return false
+        val sentinel = File(canonicalDir, SENTINEL_FILENAME)
+        return isRegularChildFile(canonicalDir, sentinel)
     }
 
     private fun normalizeZipEntryName(rawName: String, isDirectory: Boolean): String {
@@ -423,16 +584,17 @@ object HexagonHtpRuntimeExtractor {
         }.getOrNull()
     }
 
-    private fun isExtractedCacheValid(
+    private fun isExtractedCacheValidLocked(
         canonicalRoot: File,
         stamp: HtpExtractStampRecord,
-        splitApkFile: File,
+        splitApkFile: File?,
     ): Boolean {
         if (!canonicalRoot.exists() || !canonicalRoot.isDirectory || Files.isSymbolicLink(canonicalRoot.toPath())) {
             return false
         }
-        if (stamp.sourceApkSize != splitApkFile.length() ||
-            stamp.sourceApkLastModified != splitApkFile.lastModified()
+        if (splitApkFile != null &&
+            (stamp.sourceApkSize != splitApkFile.length() ||
+                stamp.sourceApkLastModified != splitApkFile.lastModified())
         ) {
             return false
         }

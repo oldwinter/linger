@@ -1241,18 +1241,15 @@ object SystemShareIntentPolicy {
         } && !authority.startsWith('.') && !authority.endsWith('.') && !authority.contains("..")
     }
 
-    private const val MAX_PERCENT_DECODE_ROUNDS: Int = 5
+    private const val MAX_PERCENT_DECODE_ROUNDS: Int = 8
 
     internal fun hasPathTraversal(rawPath: String): Boolean {
         if (rawPath.isEmpty()) return false
         val lower = rawPath.lowercase(Locale.ROOT)
-        // Fail closed on encoded dot/slash/backslash/NUL and nested percent-encoding (%25).
-        if (lower.contains("%2e") ||
-            lower.contains("%2f") ||
-            lower.contains("%5c") ||
-            lower.contains("%00") ||
-            lower.contains("%25")
-        ) {
+        // Fail closed on encoded dot/backslash/NUL while allowing benign encoded slashes
+        // (such as Android SAF DocumentsProvider IDs) and literal %25 filenames via bounded
+        // iterative percent-decoding and per-layer segment inspection.
+        if (lower.contains("%2e") || lower.contains("%5c") || lower.contains("%00")) {
             return true
         }
         if (hasUnsafePathCharsOrDotSegment(rawPath)) return true
@@ -1261,14 +1258,14 @@ object SystemShareIntentPolicy {
         var round = 0
         while (round < MAX_PERCENT_DECODE_ROUNDS) {
             if (!current.contains('%')) return false
-            val decoded = decodePercentUtf8Strict(current) ?: return true
+            val decoded = decodePercentUtf8(current, strictAllPercent = round == 0) ?: return true
             if (hasUnsafePathCharsOrDotSegment(decoded)) return true
             if (decoded == current) return false
             current = decoded
             round += 1
         }
         if (current.contains('%')) {
-            val next = decodePercentUtf8Strict(current) ?: return true
+            val next = decodePercentUtf8(current, strictAllPercent = false) ?: return true
             if (next != current || hasUnsafePathCharsOrDotSegment(next)) return true
         }
         return false
@@ -1287,6 +1284,27 @@ object SystemShareIntentPolicy {
                 return true
             }
         }
+        // Also inspect decoded & / = boundaries for encoded query-parameter traversal smuggling.
+        var current = raw
+        var round = 0
+        while (round < MAX_PERCENT_DECODE_ROUNDS && current.contains('%')) {
+            val decoded = decodePercentUtf8(current, strictAllPercent = round == 0) ?: return true
+            if (decoded == current) break
+            for (pair in decoded.split('&')) {
+                val eqIdx = pair.indexOf('=')
+                if (eqIdx >= 0) {
+                    if (hasUnsafePathCharsOrDotSegment(pair.substring(0, eqIdx)) ||
+                        hasUnsafePathCharsOrDotSegment(pair.substring(eqIdx + 1))
+                    ) {
+                        return true
+                    }
+                } else if (hasUnsafePathCharsOrDotSegment(pair)) {
+                    return true
+                }
+            }
+            current = decoded
+            round += 1
+        }
         return false
     }
 
@@ -1297,10 +1315,26 @@ object SystemShareIntentPolicy {
                 return true
             }
         }
-        return value.split('/', '\\').any { it == "." || it == ".." }
+        for (segment in value.split('/', '\\')) {
+            if (isDotTraversalSegment(segment)) return true
+            val firstColon = segment.indexOf(':')
+            if (firstColon >= 0) {
+                if (isDotTraversalSegment(segment.substring(firstColon + 1))) return true
+                val lastColon = segment.lastIndexOf(':')
+                if (lastColon != firstColon && isDotTraversalSegment(segment.substring(lastColon + 1))) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
-    private fun decodePercentUtf8Strict(input: String): String? {
+    private fun isDotTraversalSegment(segment: String): Boolean {
+        val trimmed = segment.trim()
+        return trimmed == "." || trimmed == ".."
+    }
+
+    private fun decodePercentUtf8(input: String, strictAllPercent: Boolean): String? {
         val decoder = Charsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
@@ -1322,12 +1356,21 @@ object SystemShareIntentPolicy {
         while (i < input.length) {
             val ch = input[i]
             if (ch == '%') {
-                if (i + 2 >= input.length) return null
-                val hi = hexNibble(input[i + 1])
-                val lo = hexNibble(input[i + 2])
-                if (hi < 0 || lo < 0) return null
-                pendingBytes.write((hi shl 4) or lo)
-                i += 3
+                val hasHexPair = i + 2 < input.length &&
+                    hexNibble(input[i + 1]) >= 0 &&
+                    hexNibble(input[i + 2]) >= 0
+                if (hasHexPair) {
+                    val hi = hexNibble(input[i + 1])
+                    val lo = hexNibble(input[i + 2])
+                    pendingBytes.write((hi shl 4) or lo)
+                    i += 3
+                } else if (strictAllPercent) {
+                    return null
+                } else {
+                    if (!flushPendingBytes()) return null
+                    out.append(ch)
+                    i += 1
+                }
             } else {
                 if (!flushPendingBytes()) return null
                 out.append(ch)

@@ -2655,7 +2655,9 @@ class SystemShareIntentPolicyTest {
             "content://com.example.files/a%252fb/..%252fsecret",
             "content://com.example.files/%c0%ae%c0%ae%c0%afprivate.db",
             "content://com.example.files/%e0%80%afprivate.db",
+            "content://com.example.files/%25c0%25afprivate.db",
             "content://com.example.files/bad%2escape.pdf",
+            "content://com.example.files/bad%2gscape.pdf",
             "content://com.example.files/bad%ZZ.pdf",
             "content://com.example.files/bad%2",
             "content://com.example.files/a%00.pdf",
@@ -2664,7 +2666,15 @@ class SystemShareIntentPolicyTest {
             "content://com.example.files/public/%252e/file.txt",
             "content://com.example.files/documents/doc.pdf?path=..%2fprivate.db",
             "content://com.example.files/documents/doc.pdf?path=../private.db",
-            "content://com.example.files/documents/doc.pdf?path=%252e%252e/private.db",
+            "content://com.example.files/documents/doc.pdf?path=%252e%252e%252fprivate.db",
+            "content://com.example.files/documents/doc.pdf?p=foo%26path%3D..%2Fprivate.db",
+            "content://com.example.files/documents/doc.pdf#../private.db",
+            "content://com.example.files/documents/doc.pdf#..%2fprivate.db",
+            "content://com.android.externalstorage.documents/document/primary%3A..%2Fsecret.db",
+            "content://com.android.externalstorage.documents/document/primary%3ADownload%2F..%2Fsecret.db",
+            "content://com.android.externalstorage.documents/document/primary%3A%252e%252e%252Fsecret.db",
+            "content://com.android.providers.downloads.documents/document/raw%3A%2Fstorage%2Femulated%2F0%2F..%2Fsecret.db",
+            "content://com.example.files/%2525252525252525252e%2525252525252525252e/private.db",
         )
 
         for (badUri in traversalVectors) {
@@ -2681,16 +2691,46 @@ class SystemShareIntentPolicyTest {
         assertTrue(SystemShareIntentPolicy.hasPathTraversal("/public/%0afile.txt"))
 
         val validUris = listOf(
-            "content://com.example.files/documents/My%20Report%202026.pdf",
-            "content://com.example.files/documents/v1.2..final.pdf",
-            "content://com.example.files/documents/%E6%B5%8B%E8%AF%95%E6%96%87%E6%A1%A3.pdf",
-            "content://com.example.files/documents/report.pdf?mime=application/pdf&page=1",
+            "content://com.android.externalstorage.documents/document/primary%3ADownload%2Freport.pdf" to
+                "com.android.externalstorage.documents",
+            "content://com.android.providers.downloads.documents/document/raw%3A%2Fstorage%2Femulated%2F0%2FDownload%2Freport.pdf" to
+                "com.android.providers.downloads.documents",
+            "content://com.example.files/documents/report.pdf?mime=application%2Fpdf" to
+                "com.example.files",
+            "content://com.example.files/documents/report.pdf#folder%2Fpage" to
+                "com.example.files",
+            "content://com.example.files/documents/100%25%20Complete.pdf" to
+                "com.example.files",
+            "content://com.example.files/documents/My%20Report%202026.pdf" to
+                "com.example.files",
+            "content://com.example.files/documents/v1.2..final.pdf" to
+                "com.example.files",
+            "content://com.example.files/documents/%E6%B5%8B%E8%AF%95%E6%96%87%E6%A1%A3.pdf" to
+                "com.example.files",
+            "content://com.example.files/documents/report.pdf?mime=application/pdf&page=1" to
+                "com.example.files",
+            "content://media/external/file/12345" to
+                "media",
         )
 
-        for (goodUri in validUris) {
+        for ((goodUri, expectedAuthority) in validUris) {
             val attachment = SystemShareIntentPolicy.validateAttachmentUri(rawUri = goodUri)
             assertNotNull("Expected valid content URI to pass: $goodUri", attachment)
-            assertEquals("com.example.files", attachment!!.authority)
+            assertEquals("Original URI must be preserved verbatim", goodUri, attachment!!.uriString)
+            assertEquals(expectedAuthority, attachment.authority)
+
+            val parsed = SystemShareIntentPolicy.parse(
+                RawSystemShareInput(
+                    action = Intent.ACTION_SEND,
+                    mimeType = "application/pdf",
+                    streamUris = listOf(RawSharedAttachment(uriString = goodUri, mimeType = "application/pdf")),
+                ),
+            )
+            assertTrue("Expected ACTION_SEND parse to accept $goodUri, got $parsed", parsed is SystemShareParseResult.Accepted)
+            val payload = (parsed as SystemShareParseResult.Accepted).payload
+            assertEquals(1, payload.attachments.size)
+            assertEquals(goodUri, payload.attachments.single().uriString)
+            assertEquals(0, payload.rejectedUriCount)
         }
     }
 }
