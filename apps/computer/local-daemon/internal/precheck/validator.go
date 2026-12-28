@@ -578,10 +578,11 @@ func validatePrecheckStat(args []string, resolvedRoot string) error {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "--") {
+			if arg == "--terse" || arg == "--dereference" {
+				continue
+			}
 			name, _, hasEq := strings.Cut(arg, "=")
 			switch name {
-			case "--terse", "--dereference":
-				continue
 			case "--format", "--printf":
 				if !hasEq {
 					if i+1 >= len(args) {
@@ -595,10 +596,13 @@ func validatePrecheckStat(args []string, resolvedRoot string) error {
 			}
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			// Reject -f and -t outright because GNU coreutils treats them as
+			// 0-argument flags (--file-system / --terse) while BSD stat treats
+			// them as 1-argument format flags, creating a path-confinement gap.
 			switch arg {
-			case "-L", "-x", "-s", "-t":
+			case "-L", "-x", "-s":
 				continue
-			case "-f", "-c":
+			case "-c":
 				if i+1 >= len(args) {
 					return fmt.Errorf("stat %s requires a format argument", arg)
 				}
@@ -745,10 +749,10 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 	if err != nil || !isWithinRel(rel) {
 		return "", errors.New("path escapes workspace grant")
 	}
-	if !filepath.IsAbs(trimmed) && permission.IsProtectedWorkspacePath(trimmed) {
+	if !filepath.IsAbs(trimmed) && (permission.IsProtectedWorkspacePath(trimmed) || hasProtectedDotEnvSegment(trimmed)) {
 		return "", errors.New("access to protected workspace path is forbidden")
 	}
-	if rel != "." && permission.IsProtectedWorkspacePath(rel) {
+	if rel != "." && (permission.IsProtectedWorkspacePath(rel) || hasProtectedDotEnvSegment(rel)) {
 		return "", errors.New("access to protected workspace path is forbidden")
 	}
 
@@ -762,10 +766,25 @@ func ConfinePath(grantRoot, rawPath string) (string, error) {
 	if err != nil || !isWithinRel(realRel) {
 		return "", errors.New("symlink target escapes workspace grant")
 	}
-	if realRel != "." && permission.IsProtectedWorkspacePath(realRel) {
+	if realRel != "." && (permission.IsProtectedWorkspacePath(realRel) || hasProtectedDotEnvSegment(realRel)) {
 		return "", errors.New("symlink target points to a protected workspace path")
 	}
 	return realPath, nil
+}
+
+func hasProtectedDotEnvSegment(relPath string) bool {
+	slashed := strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/")
+	for _, seg := range strings.Split(slashed, "/") {
+		lower := strings.ToLower(strings.TrimSpace(seg))
+		if idx := strings.IndexByte(lower, ':'); idx >= 0 {
+			lower = lower[:idx]
+		}
+		lower = strings.TrimRight(lower, " .")
+		if strings.HasPrefix(lower, ".env") {
+			return true
+		}
+	}
+	return false
 }
 
 func isWithinRel(rel string) bool {

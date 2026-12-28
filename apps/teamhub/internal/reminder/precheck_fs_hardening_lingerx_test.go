@@ -98,6 +98,10 @@ func TestDaemonPrecheckServerFallbackBlocksJQAndFSReadsZeroLeak(t *testing.T) {
 		{"ls_unconfined_home", `ls && false`},
 		{"ls_unconfined_la", `ls -la && false`},
 		{"stat_secret_file", `stat ` + secretFileSlash + ` && false`},
+		{"stat_short_f_secret_file", `stat -f ` + secretFileSlash + ` && false`},
+		{"stat_short_f_etc_passwd", `stat -f /etc/passwd && false`},
+		{"stat_short_f_data_json", `stat -f data.json && false`},
+		{"stat_short_t_etc_passwd", `stat -t /etc/passwd && false`},
 		{"stat_unconfined_relative", `stat home_secret.txt && false`},
 		{"test_f_secret_file", `test -f ` + secretFileSlash},
 		{"test_e_traversal", `test -e ../secret`},
@@ -107,6 +111,8 @@ func TestDaemonPrecheckServerFallbackBlocksJQAndFSReadsZeroLeak(t *testing.T) {
 		{"raw_subshell_ls_bypass", `(ls ` + secretDirSlash + `) && false`},
 		{"raw_command_p_jq_bypass", `command -p jq -Rs . ` + secretFileSlash + ` && false`},
 		{"raw_sh_ec_jq_bypass", `sh -ec 'jq -Rs . ` + secretFileSlash + `' && false`},
+		{"raw_dquoted_dollar_paren_jq_bypass", `printf "%s" "$(jq -Rs . ` + secretFileSlash + `)" && false`},
+		{"raw_dquoted_backtick_ls_bypass", "printf \"%s\" \"`ls " + secretDirSlash + "`\" && false"},
 	}
 
 	for _, tc := range attackCases {
@@ -164,6 +170,16 @@ func TestNormalizePrecheckCommandJQAndFSReadOnlyPolicy(t *testing.T) {
 		`jq -n '"foo \\" | env'`,
 		`jq -n --arg ENV fake '$ENV'`,
 		`jq -n --arg -L fake '.'`,
+		`jq -n '{a: env}'`,
+		`jq -n '{env: env}'`,
+		`jq -n '{(env): 1}'`,
+		`jq -n '{$ENV}'`,
+		`jq -n '{$ ENV}'`,
+		`jq -n '{a: 1, $ENV}'`,
+		`jq -n '[1,2][debug:1]'`,
+		`jq -n '[1,2][env:1]'`,
+		`jq -n 'import "x" as $d {"search":"."}; $d::d'`,
+		`jq -n 'include "x" {"search":"."}; .'`,
 		`jq -L /tmp -n '.'`,
 		`jq --library-path /tmp -n '.'`,
 		`jq --library-path=/tmp -n '.'`,
@@ -178,20 +194,41 @@ func TestNormalizePrecheckCommandJQAndFSReadOnlyPolicy(t *testing.T) {
 		`jq '.version' /etc/passwd`,
 		`jq '.version' .teamhub/secret.json`,
 		`jq '.version' .env`,
+		`jq '.version' .env.local`,
+		`jq '.version' .env-test`,
+		`jq '.version' .env_prod`,
+		`jq '.version' .ENV-staging`,
 		`ls /etc`,
 		`ls ../outside`,
 		`ls .teamhub`,
 		`ls .env`,
+		`ls .env-test`,
 		`ls --color=always`,
 		`stat`,
 		`stat /etc/passwd`,
 		`stat ../secret.txt`,
 		`stat .env`,
+		`stat .env.local`,
+		`stat .env-test`,
+		`stat .env_prod`,
+		`stat .ENV-staging`,
+		`stat -f data.json`,
+		`stat -f /etc/passwd`,
+		`stat -f /etc/passwd README.md`,
+		`stat -f ../secret`,
+		`stat -f .env`,
+		`stat -t /etc/passwd`,
+		`stat -t README.md`,
+		`stat --terse=/etc/passwd README.md`,
+		`stat --dereference=/etc/passwd README.md`,
 		`stat --file-system README.md`,
 		`test -f /etc/passwd`,
 		`test -e ../secret`,
 		`test -f .teamhub/secret.json`,
 		`test -f .env.local`,
+		`test -f .env-test`,
+		`test -f .env_prod`,
+		`test -f .ENV-staging`,
 		`[ -f /etc/passwd ]`,
 		`test -a README.md`,
 		`test a -nt ../b`,
@@ -204,15 +241,37 @@ func TestNormalizePrecheckCommandJQAndFSReadOnlyPolicy(t *testing.T) {
 		}
 	}
 
+	// Direct filter-lexer UTF-8 and comment/container edge checks.
+	for _, badFilter := range []string{
+		"\xff\xfe",
+		"\".a == \xff\xfe\"",
+		"{a: 1",
+		"1}",
+		"{a: env}",
+		"{(env): 1}",
+		"{$ENV}",
+		"[1,2][debug:1]",
+	} {
+		if err := validatePrecheckJQFilter(badFilter); err == nil {
+			t.Errorf("validatePrecheckJQFilter(%q) unexpectedly succeeded", badFilter)
+		}
+	}
+
 	allowed := []string{
 		`jq -e '.status == "import"' data.json`,
 		`jq -e '.include == true' data.json`,
 		`jq -n '{"import":"ok","include":1}'`,
+		`jq -n '{import:"ok", include:1}'`,
+		`jq -n '{import, include}'`,
+		`jq -n '{import: .x, include: .y}'`,
+		`jq -n '{env}'`,
+		`jq -n '"a | stat /etc/passwd"'`,
 		`jq -r '.version' package.json`,
 		`jq -n --arg env_name prod '$env_name'`,
 		`ls -la src`,
 		`ls 2>/dev/null`,
 		`stat README.md`,
+		`stat -c '%s' README.md`,
 		`test -f README.md`,
 		`[ ! -f marker ]`,
 		`test foo = foo`,
@@ -251,6 +310,9 @@ func TestServerFallbackAllowsPureNonFilesystemJQAndTest(t *testing.T) {
 		{"test_string_eq", "test foo = foo", false},
 		{"bracket_int_gt", "[ 2 -gt 1 ]", false},
 		{"jq_null_input_pure", `jq -ne '{"import":"ok","include":1} | .include == 1'`, true},
+		{"jq_unquoted_object_keys", `jq -ne '{import:"ok", include:1} | .import == "ok" and .include == 1'`, true},
+		{"jq_shorthand_env_null", `jq -ne '{env} | .env == null'`, true},
+		{"jq_quoted_pipe_literal", `jq -ne '"a | stat /etc/passwd" | length > 0'`, true},
 	}
 
 	_, jqErr := exec.LookPath("jq")
@@ -367,6 +429,11 @@ func TestServerFallbackConfinedWorkDirAllowsSafeAndBlocksSymlinkOrProtectedEscap
 		{"jq_import_protected", `jq -n 'import "secret" as $d {"search": ".teamhub"}; $d::d' && false`},
 		{"ls_symlink_outside", `ls escape.json && false`},
 		{"stat_symlink_outside", `stat escape.json && false`},
+		{"stat_L_symlink_outside", `stat -L escape.json && false`},
+		{"stat_dereference_symlink_outside", `stat --dereference escape.json && false`},
+		{"stat_short_f_outside_and_readme", `stat -f /etc/passwd src/README.md && false`},
+		{"stat_short_f_data", `stat -f data.json && false`},
+		{"stat_short_t_data", `stat -t data.json && false`},
 		{"stat_dangling_symlink", `stat dangling.txt && false`},
 		{"test_symlink_outside", `test -f escape.json`},
 		{"test_symlink_protected", `test -f protected_link.json`},
@@ -386,6 +453,40 @@ func TestServerFallbackConfinedWorkDirAllowsSafeAndBlocksSymlinkOrProtectedEscap
 			combined := res.Output + "\n" + res.Detail
 			if strings.Contains(combined, outsideCanary) || strings.Contains(combined, protectedCanary) {
 				t.Fatalf("runner(%q) leaked canary: %q", cmd, combined)
+			}
+		})
+	}
+}
+
+func TestPrecheckRunnerAllowsQuotedPipeInLegacyCommandAndBlocksSubstitutions(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh syntax")
+	}
+
+	runner := NewPrecheckRunner(PrecheckRunnerConfig{
+		Enabled: true,
+		Timeout: 5 * time.Second,
+	})
+
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{"single_quoted_pipe_test", `printf '%s' 'left | test value'`},
+		{"double_quoted_pipe_stat", `printf "%s" "left | stat /etc/passwd"`},
+		{"escaped_pipe_outside_quotes", `printf '%s' left\|test`},
+		{"escaped_dollar_paren_in_dquotes", `printf "%s" "\$(jq -Rs . /etc/passwd)"`},
+	} {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := tc.cmd
+			res, err := runner(context.Background(), Reminder{PrecheckCommand: &cmd})
+			if err != nil {
+				t.Fatalf("runner(%q) unexpected err: %v", cmd, err)
+			}
+			if !res.Passed || res.RejectedByPolicy || res.ExitCode != 0 {
+				t.Fatalf("runner(%q) = %+v, want Passed=true RejectedByPolicy=false ExitCode=0", cmd, res)
 			}
 		})
 	}
