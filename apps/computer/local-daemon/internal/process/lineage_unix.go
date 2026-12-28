@@ -31,7 +31,7 @@ type lineageSelector func(snapshot []lineageProcessInfo, byPID map[int]lineagePr
 
 type verifiedProcessSignaler func(pid int, startToken string, sig syscall.Signal, revalidate func() bool) bool
 
-type atomicProcessSignaler func(pid int, expectedStartToken string, sig syscall.Signal, runCritical func(send func() bool) bool) bool
+type atomicProcessSignaler func(pid int, expectedStartToken string, sig syscall.Signal, runCritical func(send func() error) (bool, error)) (bool, error)
 
 type lineageReapOps struct {
 	selfPID              int
@@ -1340,33 +1340,30 @@ func runLineageReapDetailed(selector lineageSelector, ops lineageReapOps) (ReapR
 			}
 			return ops.signalProc(p.PID, p.StartToken, sig, revalidate)
 		}
-		runCritical := func(send func() bool) bool {
+		runCritical := func(send func() error) (bool, error) {
 			allow, ok := prepareTargetCheck(target)
 			if !ok {
-				return false
+				return false, nil
 			}
-			delivered := false
-			_, _ = ExecuteAtomicVerifiedSignalWith(
+			return ExecuteAtomicVerifiedSignalWith(
 				ops.registryLockProvider(),
 				ops.activeOpsProvider(),
 				allow,
-				func() error {
-					delivered = send()
-					return nil
-				},
+				send,
 			)
-			return delivered
 		}
 		if ops.killPID != nil {
-			return runCritical(func() bool {
-				return ops.killPID(p.PID, sig) == nil
+			sent, err := runCritical(func() error {
+				return ops.killPID(p.PID, sig)
 			})
+			return sent && err == nil
 		}
 		signalAtomic := ops.signalAtomic
 		if signalAtomic == nil {
 			signalAtomic = signalVerifiedLineageProcessAtomic
 		}
-		return signalAtomic(p.PID, p.StartToken, sig, runCritical)
+		sent, err := signalAtomic(p.PID, p.StartToken, sig, runCritical)
+		return sent && err == nil
 	}
 
 	keys := reapRoundKeys{

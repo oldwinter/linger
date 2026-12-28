@@ -556,19 +556,19 @@ func signalOwnedPID(
 	targetPID int,
 	tracked bool,
 	ops groupSignalOps,
-) bool {
+) (bool, error) {
 	if ops.signalProc != nil {
 		revalidate := makeOwnedPIDRevalidator(pid, startToken, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
-		return ops.signalProc(pid, startToken, sig, revalidate)
+		return ops.signalProc(pid, startToken, sig, revalidate), nil
 	}
-	runCritical := func(send func() bool) bool {
+	runCritical := func(send func() error) (bool, error) {
 		// Perform all slow OS inspection outside lineageRegistry.mu (while
 		// pidfd pins the process on Linux), then execute final registry +
 		// activeOps + resident checks AND the non-blocking signal syscall
 		// inside the exact same lineageRegistry.mu critical section.
 		live, selfAncestors, liveAncInfos, liveAncPIDs, liveRootReused, liveRootNotVerified, ok := inspectOwnedPIDContext(pid, startToken, rootPID, rootStartToken, ops)
 		if !ok {
-			return false
+			return false, nil
 		}
 		var snapshotWith func(func([]TrackedLineageEntry))
 		switch {
@@ -580,8 +580,7 @@ func signalOwnedPID(
 		default:
 			snapshotWith = snapshotTrackedLineageWithPlatform
 		}
-		delivered := false
-		_, _ = ExecuteAtomicVerifiedSignalWith(
+		return ExecuteAtomicVerifiedSignalWith(
 			snapshotWith,
 			ops.activeOps,
 			func(freshReg []TrackedLineageEntry, freshActive map[string]bool) bool {
@@ -606,16 +605,12 @@ func signalOwnedPID(
 					ops.isProtectedResident,
 				)
 			},
-			func() error {
-				delivered = send()
-				return nil
-			},
+			send,
 		)
-		return delivered
 	}
 	if ops.killPID != nil {
-		return runCritical(func() bool {
-			return ops.killPID(pid, sig) == nil
+		return runCritical(func() error {
+			return ops.killPID(pid, sig)
 		})
 	}
 	signalAtomic := ops.signalAtomic
@@ -679,18 +674,21 @@ func resumeStoppedOwnedPID(pid int, startToken string, ops groupSignalOps) error
 	if signalAtomic == nil {
 		signalAtomic = signalVerifiedLineageProcessAtomic
 	}
-	resumed := signalAtomic(pid, startToken, syscall.SIGCONT, func(send func() bool) bool {
+	sent, sendErr := signalAtomic(pid, startToken, syscall.SIGCONT, func(send func() error) (bool, error) {
 		cur, ok := ops.inspectPID(pid)
 		if !ok || cur.StartToken != startToken {
-			return false
+			return false, nil
 		}
-		return send()
+		return true, send()
 	})
-	if resumed || ops.probe(pid, startToken) == ProbeExited {
+	if (sent && sendErr == nil) || errors.Is(sendErr, syscall.ESRCH) || errors.Is(sendErr, os.ErrProcessDone) || ops.probe(pid, startToken) == ProbeExited {
 		return nil
 	}
 	if cur, ok := ops.inspectPID(pid); ok && cur.StartToken != startToken {
 		return nil
+	}
+	if sent && sendErr != nil {
+		return fmt.Errorf("%w: pid %d: %w", errStoppedProcessResumeFailed, pid, sendErr)
 	}
 	return fmt.Errorf("%w: pid %d", errStoppedProcessResumeFailed, pid)
 }
@@ -1055,7 +1053,8 @@ func deliverPerPIDOrderedSignals(
 			if p.StartToken == "" || !isParent[p.PID] {
 				continue
 			}
-			if signalOwnedPID(p.PID, p.StartToken, syscall.SIGSTOP, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops) {
+			sent, sendErr := signalOwnedPID(p.PID, p.StartToken, syscall.SIGSTOP, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
+			if sent && sendErr == nil {
 				stoppedParents = append(stoppedParents, p)
 				continue
 			}
@@ -1072,6 +1071,9 @@ func deliverPerPIDOrderedSignals(
 				parentExited = true
 			}
 			if !parentExited {
+				if sent && sendErr != nil && !errors.Is(sendErr, syscall.ESRCH) && !errors.Is(sendErr, os.ErrProcessDone) {
+					return fmt.Errorf("%w: %w (pid %d): %w", ErrCleanupUnconfirmed, errParentFreezeFailed, p.PID, sendErr)
+				}
 				return fmt.Errorf("%w: %w (pid %d)", ErrCleanupUnconfirmed, errParentFreezeFailed, p.PID)
 			}
 		}
@@ -1080,8 +1082,16 @@ func deliverPerPIDOrderedSignals(
 		if p.StartToken == "" {
 			continue
 		}
-		if signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops) {
+		sent, sendErr := signalOwnedPID(p.PID, p.StartToken, sig, rootPID, rootStartToken, ownerOpID, ownerLaunchID, targetInstance, targetPID, tracked, ops)
+		if sent && sendErr == nil {
 			killed[p.PID] = true
+			continue
+		}
+		realSendErr := sent && sendErr != nil && !errors.Is(sendErr, syscall.ESRCH) && !errors.Is(sendErr, os.ErrProcessDone)
+		if sig == syscall.SIGTERM {
+			if realSendErr {
+				retErr = errors.Join(retErr, sendErr)
+			}
 			continue
 		}
 		if sig == syscall.SIGKILL && isVerifiedRootProcess(p, rootPID, rootStartToken) {
@@ -1094,8 +1104,14 @@ func deliverPerPIDOrderedSignals(
 				rootExited = true
 			}
 			if !rootExited {
-				retErr = errors.Join(retErr, fmt.Errorf("%w: %w (pid %d)", ErrCleanupUnconfirmed, errSignalDeliveryFailed, p.PID))
+				if realSendErr {
+					retErr = errors.Join(retErr, fmt.Errorf("%w: %w (pid %d): %w", ErrCleanupUnconfirmed, errSignalDeliveryFailed, p.PID, sendErr))
+				} else {
+					retErr = errors.Join(retErr, fmt.Errorf("%w: %w (pid %d)", ErrCleanupUnconfirmed, errSignalDeliveryFailed, p.PID))
+				}
 			}
+		} else if realSendErr {
+			retErr = errors.Join(retErr, sendErr)
 		}
 	}
 	return retErr

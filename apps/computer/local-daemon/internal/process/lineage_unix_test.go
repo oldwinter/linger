@@ -92,7 +92,7 @@ func cleanupLineageChild(t *testing.T, cmd *exec.Cmd) {
 	key := fixtureChild(t, cmd)
 	t.Cleanup(func() {
 		if cmd.ProcessState == nil {
-			signalVerifiedLineageProcessAtomic(key.pid, key.startToken, syscall.SIGKILL, nil)
+			_, _ = signalVerifiedLineageProcessAtomic(key.pid, key.startToken, syscall.SIGKILL, nil)
 			_ = cmd.Wait()
 		}
 	})
@@ -113,7 +113,7 @@ func launchDetachedPair(t *testing.T, launcher *exec.Cmd) (lineageTargetKey, lin
 			t.Fatal("detached process identity changed")
 		}
 		t.Cleanup(func() {
-			signalVerifiedLineageProcessAtomic(key.pid, key.startToken, syscall.SIGKILL, nil)
+			_, _ = signalVerifiedLineageProcessAtomic(key.pid, key.startToken, syscall.SIGKILL, nil)
 		})
 	}
 	return parent, child

@@ -377,10 +377,10 @@ func signalVerifiedLineageProcessAtomic(
 	pid int,
 	expectedStartToken string,
 	sig syscall.Signal,
-	runCritical func(send func() bool) bool,
-) bool {
+	runCritical func(send func() error) (bool, error),
+) (bool, error) {
 	if pid <= 1 || expectedStartToken == "" {
-		return false
+		return false, nil
 	}
 	// Open pidfd FIRST so the kernel pins the target process while we verify
 	// UID, non-zombie state, exact birth token, and live ownership invariants.
@@ -388,35 +388,35 @@ func signalVerifiedLineageProcessAtomic(
 	if openErr == nil {
 		defer func() { _ = unix.Close(pidfd) }()
 		if !verifyProcessIdentity(pid, expectedStartToken) {
-			return false
+			return false, nil
 		}
-		send := func() bool {
+		send := func() error {
 			// Confirm pidfd still references a live task after reading /proc/<pid>
 			// so a reaped-and-reused PID cannot slip past the handle check.
-			if unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
-				return false
+			if probeErr := unix.PidfdSendSignal(pidfd, 0, nil, 0); probeErr != nil {
+				return probeErr
 			}
-			return unix.PidfdSendSignal(pidfd, sig, nil, 0) == nil
+			return unix.PidfdSendSignal(pidfd, sig, nil, 0)
 		}
 		if runCritical != nil {
 			return runCritical(send)
 		}
-		return send()
+		return true, send()
 	}
 	if errors.Is(openErr, unix.ESRCH) {
-		return false
+		return false, nil
 	}
 	if errors.Is(openErr, unix.ENOSYS) || errors.Is(openErr, unix.EOPNOTSUPP) {
 		if !verifyProcessIdentity(pid, expectedStartToken) {
-			return false
+			return false, nil
 		}
-		send := func() bool {
-			return syscall.Kill(pid, sig) == nil
+		send := func() error {
+			return syscall.Kill(pid, sig)
 		}
 		if runCritical != nil {
 			return runCritical(send)
 		}
-		return send()
+		return true, send()
 	}
-	return false
+	return false, nil
 }

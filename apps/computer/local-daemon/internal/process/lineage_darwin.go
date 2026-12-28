@@ -375,19 +375,19 @@ func signalVerifiedLineageProcessAtomic(
 	pid int,
 	expectedStartToken string,
 	sig syscall.Signal,
-	runCritical func(send func() bool) bool,
-) bool {
+	runCritical func(send func() error) (bool, error),
+) (bool, error) {
 	if pid <= 1 || expectedStartToken == "" {
-		return false
+		return false, nil
 	}
 	if !verifyProcessIdentity(pid, expectedStartToken) {
-		return false
+		return false, nil
 	}
-	send := func() bool {
-		return syscall.Kill(pid, sig) == nil
+	send := func() error {
+		return syscall.Kill(pid, sig)
 	}
 	if runCritical != nil {
 		return runCritical(send)
 	}
-	return send()
+	return true, send()
 }

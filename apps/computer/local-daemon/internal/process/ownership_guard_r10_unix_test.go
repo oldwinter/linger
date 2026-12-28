@@ -520,12 +520,12 @@ func TestR11F7_RunCancellationPreservesFailedResumeErrorAndReturnsBounded(t *tes
 					return res, err
 				}
 				origAtomic := ops.signalAtomic
-				ops.signalAtomic = func(pid int, expectedStartToken string, sig syscall.Signal, runCritical func(send func() bool) bool) bool {
+				ops.signalAtomic = func(pid int, expectedStartToken string, sig syscall.Signal, runCritical func(send func() error) (bool, error)) (bool, error) {
 					blockMu.Lock()
 					blocking := blockRootKill && int64(pid) == targetRootPID.Load()
 					blockMu.Unlock()
 					if blocking && (sig == syscall.SIGKILL || sig == syscall.SIGCONT) {
-						return false
+						return false, nil
 					}
 					return origAtomic(pid, expectedStartToken, sig, runCritical)
 				}
@@ -676,9 +676,9 @@ time.sleep(30)
 		groupSignalOpsOverride = func() groupSignalOps {
 			ops := defaultGroupSignalOps()
 			origAtomic := ops.signalAtomic
-			ops.signalAtomic = func(pid int, expectedStartToken string, sig syscall.Signal, runCritical func(send func() bool) bool) bool {
+			ops.signalAtomic = func(pid int, expectedStartToken string, sig syscall.Signal, runCritical func(send func() error) (bool, error)) (bool, error) {
 				if sig == syscall.SIGSTOP && sigstopFailed.Add(1) == 1 {
-					return false
+					return false, nil
 				}
 				return origAtomic(pid, expectedStartToken, sig, runCritical)
 			}
@@ -823,7 +823,7 @@ func TestR12F6_IncompleteSnapshotNilErrorVerifiesMissingSameGroupParentBeforeSIG
 			liveResidentPIDs:        func() []int { return nil },
 			freezeParentsForSIGKILL: true,
 			killGroup:               func(int, syscall.Signal) error { t.Fatal("unexpected group signal"); return nil },
-			signalAtomic:            func(int, string, syscall.Signal, func(func() bool) bool) bool { return false },
+			signalAtomic:            func(int, string, syscall.Signal, func(func() error) (bool, error)) (bool, error) { return false, nil },
 		}
 		err := signalOwnedGroupWith(601, syscall.SIGKILL, 601, "r", false, LineageTags{}, liveOps)
 		if !errors.Is(err, ErrCleanupUnconfirmed) || !errors.Is(err, errSignalDeliveryFailed) {
@@ -873,9 +873,9 @@ func TestR12F7_TimedOutRunAndCombinedOutputAreBoundedAndRaceFreeWithLiveOutput(t
 					return r, e
 				}
 				orig := ops.signalAtomic
-				ops.signalAtomic = func(pid int, token string, sig syscall.Signal, critical func(func() bool) bool) bool {
+				ops.signalAtomic = func(pid int, token string, sig syscall.Signal, critical func(func() error) (bool, error)) (bool, error) {
 					if block.Load() && (sig == syscall.SIGKILL || sig == syscall.SIGSTOP) {
-						return false
+						return false, nil
 					}
 					return orig(pid, token, sig, critical)
 				}
@@ -1070,8 +1070,8 @@ func TestR13P1B_ExitCodeClassificationViaErrorsAsIsRaceFreeOnTimedOutRun(t *test
 				s.incomplete = true
 				return s, e
 			}
-			ops.signalAtomic = func(int, string, syscall.Signal, func(func() bool) bool) bool {
-				return false
+			ops.signalAtomic = func(int, string, syscall.Signal, func(func() error) (bool, error)) (bool, error) {
+				return false, nil
 			}
 			return ops
 		}
@@ -1218,4 +1218,254 @@ time.sleep(2)
 			}
 		})
 	}
+}
+
+// TestR16P2_PerPIDSIGTERMPreservesEPERMAndNormalizesESRCH verifies Codex R16
+// P2: when incomplete or shared process groups route graceful SIGTERM through
+// per-PID delivery, attempted-send OS errors (such as syscall.EPERM) propagate
+// through signalOwnedPID and deliverPerPIDOrderedSignals into Run's returned
+// error while continuing delivery to remaining eligible PIDs, whereas benign
+// syscall.ESRCH / os.ErrProcessDone and veto/identity-mismatch skips do not
+// fabricate OS send errors and preserve bare context.Canceled returns.
+func TestR16P2_PerPIDSIGTERMPreservesEPERMAndNormalizesESRCH(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+
+	// 1. Live incomplete-snapshot Run: plain Command (deterministic SIGTERM
+	// before grace->SIGKILL) and CommandContext (where cmd.Cancel races
+	// SIGKILL against SIGTERM) with per-PID killPID injecting EPERM vs
+	// ESRCH/ErrProcessDone once, followed by real group SIGKILL.
+	for _, tc := range []struct {
+		name           string
+		commandContext bool
+		injectErr      error
+		wantEPERM      bool
+	}{
+		{"plain_incomplete_sigterm_eperm", false, syscall.EPERM, true},
+		{"context_incomplete_cancel_eperm", true, syscall.EPERM, true},
+		{"plain_incomplete_sigterm_esrch_control", false, syscall.ESRCH, false},
+		{"plain_incomplete_sigterm_done_control", false, os.ErrProcessDone, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var injected atomic.Bool
+			groupSignalOpsMu.Lock()
+			prev := groupSignalOpsOverride
+			groupSignalOpsOverride = func() groupSignalOps {
+				ops := defaultGroupSignalOps()
+				origSnap := ops.snapshotStatus
+				ops.snapshotStatus = func() (lineageSnapshotResult, error) {
+					res, err := origSnap()
+					if !injected.Load() {
+						res.incomplete = true
+					}
+					return res, err
+				}
+				ops.killPID = func(pid int, sig syscall.Signal) error {
+					matchSig := sig == syscall.SIGTERM || (tc.commandContext && sig == syscall.SIGKILL)
+					if matchSig && injected.CompareAndSwap(false, true) {
+						return tc.injectErr
+					}
+					return syscall.Kill(pid, sig)
+				}
+				return ops
+			}
+			groupSignalOpsMu.Unlock()
+			defer func() {
+				groupSignalOpsMu.Lock()
+				groupSignalOpsOverride = prev
+				groupSignalOpsMu.Unlock()
+			}()
+
+			ready := filepath.Join(t.TempDir(), "ready")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			script := `
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open(sys.argv[1], "w").close()
+time.sleep(2)
+`
+			var cmd *exec.Cmd
+			if tc.commandContext {
+				cmd = exec.CommandContext(ctx, py, "-c", script, ready)
+			} else {
+				cmd = exec.Command(py, "-c", script, ready)
+			}
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
+			go func() {
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, statErr := os.Stat(ready); statErr == nil {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				cancel()
+			}()
+
+			runErr := Run(ctx, cmd, 250*time.Millisecond)
+			if !injected.Load() {
+				t.Fatalf("injected per-PID SIGTERM error %v never fired", tc.injectErr)
+			}
+			if !errors.Is(runErr, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", runErr)
+			}
+			if tc.wantEPERM {
+				if !errors.Is(runErr, syscall.EPERM) {
+					t.Fatalf("expected joined syscall.EPERM, got %v", runErr)
+				}
+			} else if runErr != context.Canceled { //nolint:errorlint // Contract check: benign ESRCH/ErrProcessDone must preserve bare context.Canceled.
+				t.Fatalf("expected bare context.Canceled on %v control, got %T(%v)", tc.injectErr, runErr, runErr)
+			}
+		})
+	}
+
+	// 2. Enumeration-error fallback (signalUnverifiedGroupPerPID) preserves
+	// per-PID SIGTERM EPERM and normalizes ESRCH.
+	t.Run("enum_error_fallback_sigterm_eperm_and_esrch", func(t *testing.T) {
+		root := lineageProcessInfo{PID: 801, PPID: 1, PGID: 801, StartToken: "r801", Env: map[string]string{}}
+		for _, tc := range []struct {
+			name      string
+			killErr   error
+			wantEPERM bool
+		}{
+			{"eperm", syscall.EPERM, true},
+			{"esrch", syscall.ESRCH, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ops := groupSignalOps{
+					selfPID: 500,
+					snapshotStatus: func() (lineageSnapshotResult, error) {
+						return lineageSnapshotResult{incomplete: true}, errors.New("enum failed")
+					},
+					inspectPID:              func(pid int) (lineageProcessInfo, bool) { return root, pid == root.PID },
+					probe:                   func(int, string) ProcessProbeStatus { return ProbeAlive },
+					snapshotRegistryWith:    func(f func([]TrackedLineageEntry)) { f(nil) },
+					activeOps:               func() map[string]bool { return nil },
+					isProtectedResident:     func(int, string, []int) bool { return false },
+					liveResidentPIDs:        func() []int { return nil },
+					freezeParentsForSIGKILL: true,
+					killGroup:               func(int, syscall.Signal) error { t.Fatal("unexpected group kill"); return nil },
+					killPID:                 func(int, syscall.Signal) error { return tc.killErr },
+				}
+				sigErr := signalOwnedGroupWith(801, syscall.SIGTERM, 801, "r801", false, LineageTags{}, ops)
+				if tc.wantEPERM {
+					if !errors.Is(sigErr, syscall.EPERM) {
+						t.Fatalf("expected syscall.EPERM from fallback per-PID SIGTERM, got %v", sigErr)
+					}
+				} else if sigErr != nil {
+					t.Fatalf("expected nil on fallback per-PID SIGTERM ESRCH, got %v", sigErr)
+				}
+			})
+		}
+	})
+
+	// 3. Veto / identity mismatch skips inside signalOwnedPID must NOT
+	// fabricate OS send errors or invoke killPID on the skipped process.
+	t.Run("veto_and_identity_mismatch_skip_without_os_error", func(t *testing.T) {
+		root := lineageProcessInfo{PID: 811, PPID: 1, PGID: 811, StartToken: "r811", Env: map[string]string{}}
+		child := lineageProcessInfo{PID: 812, PPID: 811, PGID: 811, StartToken: "c812", Env: map[string]string{}}
+		for _, mode := range []string{"vetoed_resident_child", "identity_mismatch"} {
+			t.Run(mode, func(t *testing.T) {
+				var childKillCalls int
+				var snapshotDone atomic.Bool
+				ops := groupSignalOps{
+					selfPID: 500,
+					snapshotStatus: func() (lineageSnapshotResult, error) {
+						snapshotDone.Store(true)
+						return lineageSnapshotResult{incomplete: true, processes: []lineageProcessInfo{root, child}}, nil
+					},
+					inspectPID: func(pid int) (lineageProcessInfo, bool) {
+						if pid == root.PID {
+							if mode == "identity_mismatch" {
+								replaced := root
+								replaced.StartToken = "r811-new"
+								return replaced, true
+							}
+							return root, true
+						}
+						if pid == child.PID {
+							return child, true
+						}
+						return lineageProcessInfo{}, false
+					},
+					probe:                func(int, string) ProcessProbeStatus { return ProbeAlive },
+					snapshotRegistryWith: func(f func([]TrackedLineageEntry)) { f(nil) },
+					activeOps:            func() map[string]bool { return nil },
+					isProtectedResident: func(pid int, _ string, _ []int) bool {
+						// Flip child into a protected resident only during atomic
+						// revalidation inside signalOwnedPID.
+						return mode == "vetoed_resident_child" && snapshotDone.Load() && pid == child.PID
+					},
+					liveResidentPIDs:        func() []int { return nil },
+					freezeParentsForSIGKILL: true,
+					killGroup:               func(int, syscall.Signal) error { t.Fatal("unexpected group kill"); return nil },
+					killPID: func(pid int, _ syscall.Signal) error {
+						if pid == child.PID {
+							childKillCalls++
+							return syscall.EPERM
+						}
+						return nil
+					},
+				}
+				sigErr := signalOwnedGroupWith(811, syscall.SIGTERM, 811, "r811", false, LineageTags{}, ops)
+				if sigErr != nil {
+					t.Fatalf("mode=%s: expected nil error on skip/veto, got %v", mode, sigErr)
+				}
+				if childKillCalls != 0 {
+					t.Fatalf("mode=%s: expected 0 killPID calls on vetoed/mismatched child, got %d", mode, childKillCalls)
+				}
+			})
+		}
+	})
+
+	// 4. Multi-PID per-PID SIGTERM: EPERM on the first PID must join EPERM and
+	// still deliver SIGTERM to the remaining eligible PIDs.
+	t.Run("multi_pid_eperm_continues_delivery_to_remaining_pids", func(t *testing.T) {
+		root := lineageProcessInfo{PID: 821, PPID: 1, PGID: 821, StartToken: "r821", Env: map[string]string{}}
+		child := lineageProcessInfo{PID: 822, PPID: 821, PGID: 821, StartToken: "c822", Env: map[string]string{}}
+		var attempted []int
+		ops := groupSignalOps{
+			selfPID: 500,
+			snapshotStatus: func() (lineageSnapshotResult, error) {
+				return lineageSnapshotResult{incomplete: true, processes: []lineageProcessInfo{root, child}}, nil
+			},
+			inspectPID: func(pid int) (lineageProcessInfo, bool) {
+				switch pid {
+				case root.PID:
+					return root, true
+				case child.PID:
+					return child, true
+				default:
+					return lineageProcessInfo{}, false
+				}
+			},
+			probe:                   func(int, string) ProcessProbeStatus { return ProbeAlive },
+			snapshotRegistryWith:    func(f func([]TrackedLineageEntry)) { f(nil) },
+			activeOps:               func() map[string]bool { return nil },
+			isProtectedResident:     func(int, string, []int) bool { return false },
+			liveResidentPIDs:        func() []int { return nil },
+			freezeParentsForSIGKILL: true,
+			killGroup:               func(int, syscall.Signal) error { t.Fatal("unexpected group kill"); return nil },
+			killPID: func(pid int, sig syscall.Signal) error {
+				if sig != syscall.SIGTERM {
+					t.Fatalf("unexpected signal %v", sig)
+				}
+				attempted = append(attempted, pid)
+				if pid == child.PID {
+					return syscall.EPERM
+				}
+				return nil
+			},
+		}
+		sigErr := signalOwnedGroupWith(821, syscall.SIGTERM, 821, "r821", false, LineageTags{}, ops)
+		if !errors.Is(sigErr, syscall.EPERM) {
+			t.Fatalf("expected joined syscall.EPERM, got %v", sigErr)
+		}
+		if !slices.Equal(attempted, []int{child.PID, root.PID}) {
+			t.Fatalf("expected delivery to continue from child to root, attempted=%v", attempted)
+		}
+	})
 }
