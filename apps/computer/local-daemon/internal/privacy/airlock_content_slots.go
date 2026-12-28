@@ -4,6 +4,21 @@ import (
 	"slices"
 )
 
+// contentObjectNestedKeys lists every recursive content-object child key
+// walked by collectPromptSlots so Strict opaque/provenance traversal stays
+// identically aligned with slot extraction.
+var contentObjectNestedKeys = []string{
+	"content",
+	"output",
+	"thinking",
+	"reasoning",
+	"reasoning_content",
+	"summary",
+	"refusal",
+	"citations",
+	"annotations",
+}
+
 // collectPromptSlots extracts mutable references to every user/system/assistant/tool
 // text string inside OpenAI Chat, OpenAI Responses, or Anthropic Messages request JSON,
 // staying strictly symmetric with response re-hydration fields (including thinking,
@@ -40,10 +55,7 @@ func collectPromptSlots(doc map[string]any, proto WireProtocol, trusted opaqueTo
 		collectJSONStringOrNested(m, "partial_json", &slots)
 		collectJSONStringOrNested(m, "arguments", &slots)
 
-		for _, nestedKey := range []string{
-			"content", "output", "thinking", "reasoning", "reasoning_content",
-			"summary", "refusal", "citations", "annotations",
-		} {
+		for _, nestedKey := range contentObjectNestedKeys {
 			if _, exists := m[nestedKey]; exists {
 				walkContent(m, nestedKey)
 			}

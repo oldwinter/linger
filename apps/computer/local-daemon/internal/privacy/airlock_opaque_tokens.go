@@ -26,6 +26,8 @@ const (
 	maxOpaqueSSEEventBytes           = maxOpaqueTokenCaptureBytes
 	maxOpaqueSignatureBlocks         = 32
 	maxOpaqueSignatureAccumBytes     = 64 * 1024
+	maxOpaquePendingTotalBytes       = 2 << 20
+	maxOpaqueCitationsPerBlock       = 64
 )
 
 type opaqueTokenChecker func(kind opaqueTokenKind, value string) bool
@@ -370,6 +372,13 @@ func captureOpenAIResponsesItemOpaqueTokens(vault *Vault, sessionID string, item
 	}
 }
 
+type pendingAnthropicBlock struct {
+	signature        strings.Builder
+	redactedThinking string
+	encryptedIndices []string
+	bytes            int
+}
+
 // opaqueTokenSSEObserver taps raw upstream SSE bytes without modifying them
 // and records upstream-issued opaque reasoning tokens into the session Vault.
 type opaqueTokenSSEObserver struct {
@@ -383,8 +392,9 @@ type opaqueTokenSSEObserver struct {
 	hasEventData    bool
 	discardEvent    bool
 	captureDisabled bool
-	sigAccum        map[int]*strings.Builder
-	sigOverflowed   map[int]struct{}
+	pendingBytes    int
+	pendingBlocks   map[int]*pendingAnthropicBlock
+	taintedBlocks   map[int]struct{}
 }
 
 func newOpaqueTokenSSEObserver(vault *Vault, sessionID string, proto WireProtocol) *opaqueTokenSSEObserver {
@@ -460,7 +470,7 @@ func (o *opaqueTokenSSEObserver) Finish(cleanEOF bool) {
 	o.eventData.Reset()
 	o.hasEventData = false
 	o.discardEvent = false
-	o.discardPendingSignatures()
+	o.discardPendingBlocks()
 }
 
 func (o *opaqueTokenSSEObserver) processLine(line string) {
@@ -514,7 +524,7 @@ func (o *opaqueTokenSSEObserver) markCurrentEventOversized() {
 	o.eventData.Reset()
 	o.hasEventData = false
 	o.discardEvent = true
-	o.taintActiveSignatures()
+	o.taintActiveBlocks()
 }
 
 func (o *opaqueTokenSSEObserver) dispatchEvent() {
@@ -549,42 +559,69 @@ func (o *opaqueTokenSSEObserver) processAnthropicFrame(frame map[string]any) {
 	frameType := normalizeSourceType(stringField(frame, "type"))
 	switch frameType {
 	case "content_block_start":
-		if idx, ok := nonNegativeIntField(frame, "index"); ok {
-			delete(o.sigAccum, idx)
+		idx, ok := nonNegativeIntField(frame, "index")
+		if !ok {
+			return
 		}
-		if block, ok := frame["content_block"].(map[string]any); ok {
-			captureAnthropicBlockOpaqueTokens(o.vault, o.sessionID, block)
+		o.deletePendingBlock(idx)
+		block, ok := frame["content_block"].(map[string]any)
+		if !ok {
+			return
 		}
+		o.bufferAnthropicStartBlock(idx, block)
 	case "content_block_delta":
 		delta, ok := frame["delta"].(map[string]any)
+		if !ok {
+			return
+		}
+		idx, ok := nonNegativeIntField(frame, "index")
 		if !ok {
 			return
 		}
 		deltaType := normalizeSourceType(stringField(delta, "type"))
 		switch deltaType {
 		case "signature_delta":
-			sigPart := stringField(delta, "signature")
-			if sigPart == "" {
-				return
+			if sigPart := stringField(delta, "signature"); sigPart != "" {
+				o.bufferBlockSignature(idx, sigPart)
 			}
-			idx, ok := nonNegativeIntField(frame, "index")
-			if !ok {
-				return
-			}
-			o.appendSignatureDelta(idx, sigPart)
 		case "citations_delta":
 			if cit, ok := delta["citation"].(map[string]any); ok {
 				if encIdx := stringField(cit, "encrypted_index"); encIdx != "" {
-					o.vault.recordOpaqueToken(o.sessionID, opaqueTokenEncryptedIndex, encIdx)
+					o.bufferBlockEncryptedIndex(idx, encIdx)
 				}
 			}
 		}
 	case "content_block_stop":
 		if idx, ok := nonNegativeIntField(frame, "index"); ok {
-			o.commitSignatureIndex(idx)
+			o.commitBlockIndex(idx)
 		}
 	case "message_stop":
-		o.discardPendingSignatures()
+		o.discardPendingBlocks()
+	}
+}
+
+func (o *opaqueTokenSSEObserver) bufferAnthropicStartBlock(idx int, block map[string]any) {
+	blockType := normalizeSourceType(stringField(block, "type"))
+	switch blockType {
+	case "redacted_thinking":
+		if data := stringField(block, "data"); data != "" {
+			o.bufferBlockRedactedThinking(idx, data)
+		}
+	case "thinking":
+		if sig := stringField(block, "signature"); sig != "" {
+			o.bufferBlockSignature(idx, sig)
+		}
+	}
+	if items, ok := block["citations"].([]any); ok {
+		for _, item := range items {
+			cit, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if encIdx := stringField(cit, "encrypted_index"); encIdx != "" {
+				o.bufferBlockEncryptedIndex(idx, encIdx)
+			}
+		}
 	}
 }
 
@@ -602,92 +639,192 @@ func (o *opaqueTokenSSEObserver) processOpenAIResponsesFrame(frame map[string]an
 	}
 }
 
-func (o *opaqueTokenSSEObserver) appendSignatureDelta(idx int, part string) {
+func (o *opaqueTokenSSEObserver) getOrCreatePendingBlock(idx int) *pendingAnthropicBlock {
 	if o.captureDisabled {
+		return nil
+	}
+	if _, tainted := o.taintedBlocks[idx]; tainted {
+		return nil
+	}
+	if pb, exists := o.pendingBlocks[idx]; exists {
+		return pb
+	}
+	if len(o.pendingBlocks)+len(o.taintedBlocks) >= maxOpaqueSignatureBlocks {
+		o.taintCapture()
+		return nil
+	}
+	if o.pendingBlocks == nil {
+		o.pendingBlocks = make(map[int]*pendingAnthropicBlock)
+	}
+	pb := &pendingAnthropicBlock{}
+	o.pendingBlocks[idx] = pb
+	return pb
+}
+
+func (o *opaqueTokenSSEObserver) deletePendingBlock(idx int) {
+	if pb, exists := o.pendingBlocks[idx]; exists {
+		o.pendingBytes -= pb.bytes
+		if o.pendingBytes < 0 {
+			o.pendingBytes = 0
+		}
+		delete(o.pendingBlocks, idx)
+	}
+}
+
+func (o *opaqueTokenSSEObserver) markBlockTainted(idx int) {
+	o.deletePendingBlock(idx)
+	if _, exists := o.taintedBlocks[idx]; exists {
 		return
 	}
-	if _, overflowed := o.sigOverflowed[idx]; overflowed {
+	if len(o.pendingBlocks)+len(o.taintedBlocks) >= maxOpaqueSignatureBlocks {
+		o.taintCapture()
 		return
 	}
-	buf, exists := o.sigAccum[idx]
-	if !exists {
-		if len(o.sigAccum)+len(o.sigOverflowed) >= maxOpaqueSignatureBlocks {
+	if o.taintedBlocks == nil {
+		o.taintedBlocks = make(map[int]struct{})
+	}
+	o.taintedBlocks[idx] = struct{}{}
+}
+
+func (o *opaqueTokenSSEObserver) bufferBlockSignature(idx int, part string) {
+	if o.captureDisabled || part == "" {
+		return
+	}
+	if _, tainted := o.taintedBlocks[idx]; tainted {
+		return
+	}
+	if _, exists := o.pendingBlocks[idx]; !exists {
+		if len(o.pendingBlocks)+len(o.taintedBlocks) >= maxOpaqueSignatureBlocks {
 			o.taintCapture()
 			return
 		}
 		if len(part) > maxOpaqueSignatureAccumBytes {
-			o.markSignatureOverflowed(idx)
+			o.markBlockTainted(idx)
 			return
 		}
-		if o.sigAccum == nil {
-			o.sigAccum = make(map[int]*strings.Builder)
-		}
-		buf = &strings.Builder{}
-		o.sigAccum[idx] = buf
-	} else if buf.Len()+len(part) > maxOpaqueSignatureAccumBytes {
-		delete(o.sigAccum, idx)
-		o.markSignatureOverflowed(idx)
-		return
 	}
-	buf.WriteString(part)
-}
-
-func (o *opaqueTokenSSEObserver) markSignatureOverflowed(idx int) {
-	if _, exists := o.sigOverflowed[idx]; exists {
-		return
-	}
-	if len(o.sigAccum)+len(o.sigOverflowed) >= maxOpaqueSignatureBlocks {
+	if o.pendingBytes+len(part) > maxOpaquePendingTotalBytes {
 		o.taintCapture()
 		return
 	}
-	if o.sigOverflowed == nil {
-		o.sigOverflowed = make(map[int]struct{})
-	}
-	o.sigOverflowed[idx] = struct{}{}
-}
-
-func (o *opaqueTokenSSEObserver) taintActiveSignatures() {
-	if len(o.sigAccum) == 0 {
+	pb := o.getOrCreatePendingBlock(idx)
+	if pb == nil {
 		return
 	}
-	if o.sigOverflowed == nil {
-		o.sigOverflowed = make(map[int]struct{}, len(o.sigAccum))
+	if pb.signature.Len()+len(part) > maxOpaqueSignatureAccumBytes {
+		o.markBlockTainted(idx)
+		return
 	}
-	for idx := range o.sigAccum {
-		delete(o.sigAccum, idx)
-		o.sigOverflowed[idx] = struct{}{}
+	pb.signature.WriteString(part)
+	pb.bytes += len(part)
+	o.pendingBytes += len(part)
+}
+
+func (o *opaqueTokenSSEObserver) bufferBlockRedactedThinking(idx int, data string) {
+	if o.captureDisabled || data == "" {
+		return
 	}
-	if len(o.sigOverflowed) > maxOpaqueSignatureBlocks {
+	if _, tainted := o.taintedBlocks[idx]; tainted {
+		return
+	}
+	if len(data) > maxOpaqueTokenCaptureBytes {
+		o.markBlockTainted(idx)
+		return
+	}
+	pb := o.getOrCreatePendingBlock(idx)
+	if pb == nil {
+		return
+	}
+	delta := len(data) - len(pb.redactedThinking)
+	if delta > 0 && o.pendingBytes+delta > maxOpaquePendingTotalBytes {
+		o.taintCapture()
+		return
+	}
+	pb.redactedThinking = data
+	pb.bytes += delta
+	o.pendingBytes += delta
+}
+
+func (o *opaqueTokenSSEObserver) bufferBlockEncryptedIndex(idx int, encIdx string) {
+	if o.captureDisabled || encIdx == "" {
+		return
+	}
+	if _, tainted := o.taintedBlocks[idx]; tainted {
+		return
+	}
+	if len(encIdx) > maxOpaqueTokenCaptureBytes {
+		o.markBlockTainted(idx)
+		return
+	}
+	pb := o.getOrCreatePendingBlock(idx)
+	if pb == nil {
+		return
+	}
+	if len(pb.encryptedIndices) >= maxOpaqueCitationsPerBlock {
+		o.markBlockTainted(idx)
+		return
+	}
+	if o.pendingBytes+len(encIdx) > maxOpaquePendingTotalBytes {
+		o.taintCapture()
+		return
+	}
+	pb.encryptedIndices = append(pb.encryptedIndices, encIdx)
+	pb.bytes += len(encIdx)
+	o.pendingBytes += len(encIdx)
+}
+
+func (o *opaqueTokenSSEObserver) taintActiveBlocks() {
+	if len(o.pendingBlocks) == 0 {
+		return
+	}
+	if o.taintedBlocks == nil {
+		o.taintedBlocks = make(map[int]struct{}, len(o.pendingBlocks))
+	}
+	for idx := range o.pendingBlocks {
+		delete(o.pendingBlocks, idx)
+		o.taintedBlocks[idx] = struct{}{}
+	}
+	o.pendingBytes = 0
+	if len(o.taintedBlocks) > maxOpaqueSignatureBlocks {
 		o.taintCapture()
 	}
 }
 
-func (o *opaqueTokenSSEObserver) commitSignatureIndex(idx int) {
+func (o *opaqueTokenSSEObserver) commitBlockIndex(idx int) {
 	if o.captureDisabled {
 		return
 	}
-	if _, overflowed := o.sigOverflowed[idx]; overflowed {
-		delete(o.sigOverflowed, idx)
-		delete(o.sigAccum, idx)
+	if _, tainted := o.taintedBlocks[idx]; tainted {
+		delete(o.taintedBlocks, idx)
+		o.deletePendingBlock(idx)
 		return
 	}
-	if buf, exists := o.sigAccum[idx]; exists {
-		if sig := buf.String(); sig != "" {
-			o.vault.recordOpaqueToken(o.sessionID, opaqueTokenSignature, sig)
-		}
-		delete(o.sigAccum, idx)
+	pb, exists := o.pendingBlocks[idx]
+	if !exists {
+		return
 	}
+	if sig := pb.signature.String(); sig != "" {
+		o.vault.recordOpaqueToken(o.sessionID, opaqueTokenSignature, sig)
+	}
+	if pb.redactedThinking != "" {
+		o.vault.recordOpaqueToken(o.sessionID, opaqueTokenRedactedThinking, pb.redactedThinking)
+	}
+	for _, encIdx := range pb.encryptedIndices {
+		o.vault.recordOpaqueToken(o.sessionID, opaqueTokenEncryptedIndex, encIdx)
+	}
+	o.deletePendingBlock(idx)
 }
 
-func (o *opaqueTokenSSEObserver) discardPendingSignatures() {
-	if o.sigAccum != nil {
-		clear(o.sigAccum)
-		o.sigAccum = nil
+func (o *opaqueTokenSSEObserver) discardPendingBlocks() {
+	if o.pendingBlocks != nil {
+		clear(o.pendingBlocks)
+		o.pendingBlocks = nil
 	}
-	if o.sigOverflowed != nil {
-		clear(o.sigOverflowed)
-		o.sigOverflowed = nil
+	if o.taintedBlocks != nil {
+		clear(o.taintedBlocks)
+		o.taintedBlocks = nil
 	}
+	o.pendingBytes = 0
 }
 
 func (o *opaqueTokenSSEObserver) taintCapture() {
@@ -697,7 +834,7 @@ func (o *opaqueTokenSSEObserver) taintCapture() {
 	o.eventData.Reset()
 	o.hasEventData = false
 	o.discardEvent = false
-	o.discardPendingSignatures()
+	o.discardPendingBlocks()
 }
 
 func nonNegativeIntField(m map[string]any, key string) (int, bool) {

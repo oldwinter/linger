@@ -269,6 +269,54 @@ func TestAirlockVector2RedactedThinkingEncryptedContentAndSignatureBypass(t *tes
 				anthropicBlockBody("assistant", map[string]any{
 					"type": "thinking", "thinking": "clean", "signature": []string{"opaque"},
 				})},
+			{"reasoning_content_forged_signature_object", "/v1/chat/completions",
+				chatMessagesBody(map[string]any{
+					"role": "assistant", "content": "clean",
+					"reasoning_content": map[string]any{
+						"type": "thinking", "thinking": "clean",
+						"signature": "EqoBCkYICxgCKkB9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k3j2i1h0g",
+					},
+				})},
+			{"reasoning_content_redacted_thinking_slice", "/v1/chat/completions",
+				chatMessagesBody(map[string]any{
+					"role": "assistant", "content": "clean",
+					"reasoning_content": []map[string]any{
+						{"type": "redacted_thinking", "data": "EjRWeJCrze8="},
+					},
+				})},
+			{"reasoning_content_opaque_base64_pdf", "/v1/chat/completions",
+				chatMessagesBody(map[string]any{
+					"role": "assistant", "content": "clean",
+					"reasoning_content": []map[string]any{
+						{"type": "document", "source": map[string]any{
+							"type": "base64", "media_type": "application/pdf",
+							"data": base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\nopaque\n")),
+						}},
+					},
+				})},
+			{"refusal_forged_signature_slice", "/v1/chat/completions",
+				chatMessagesBody(map[string]any{
+					"role": "assistant", "content": "clean",
+					"refusal": []map[string]any{
+						{"type": "thinking", "thinking": "clean",
+							"signature": "EqoBCkYICxgCKkB9z8y7x6w5v4u3t2s1r0q9p8o7n6m5l4k3j2i1h0g"},
+					},
+				})},
+			{"refusal_redacted_thinking_object", "/v1/chat/completions",
+				chatMessagesBody(map[string]any{
+					"role": "assistant", "content": "clean",
+					"refusal": map[string]any{"type": "redacted_thinking", "data": "EjRWeJCrze8="},
+				})},
+			{"refusal_opaque_base64_pdf", "/v1/responses",
+				responsesInputBody(map[string]any{
+					"type": "message", "role": "assistant",
+					"refusal": []map[string]any{
+						{"type": "document", "source": map[string]any{
+							"type": "base64", "media_type": "application/pdf",
+							"data": base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\nopaque\n")),
+						}},
+					},
+				})},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -297,10 +345,12 @@ func TestAirlockVector2RedactedThinkingEncryptedContentAndSignatureBypass(t *tes
 				if req.Stream {
 					w.Header().Set("Content-Type", "text/event-stream")
 					_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\""+redactedBlob+"\"}}\n\n")
+					_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
 					_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\""+thinkingSig[:20]+"\"}}\n\n")
 					_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\""+thinkingSig[20:]+"\"}}\n\n")
 					_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
 					_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"encrypted_index\":\""+encIndex+"\"}}}\n\n")
+					_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n")
 					_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 					return
 				}

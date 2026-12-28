@@ -688,7 +688,14 @@ func scanOpaqueMultimodalValue(v any, trusted opaqueTokenChecker) (string, bool)
 		if field, opaque := checkContentObjectOpaqueMultimodal(typed, trusted); opaque {
 			return field, true
 		}
-		for _, key := range []string{"content", "output", "input", "citations", "annotations", "summary", "thinking", "reasoning", "text"} {
+		for _, key := range contentObjectNestedKeys {
+			if sub, exists := typed[key]; exists {
+				if field, opaque := scanOpaqueMultimodalValue(sub, trusted); opaque {
+					return field, true
+				}
+			}
+		}
+		for _, key := range []string{"input", "text"} {
 			if sub, exists := typed[key]; exists {
 				if field, opaque := scanOpaqueMultimodalValue(sub, trusted); opaque {
 					return field, true

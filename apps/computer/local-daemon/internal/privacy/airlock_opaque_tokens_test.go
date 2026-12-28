@@ -54,6 +54,10 @@ func TestAirlockMultilineSSECaptureAndBytePreservation(t *testing.T) {
 		`data: "content_block":{"type":"redacted_thinking",`,
 		`data: "data":"` + redactedBlob + `"}}`,
 		"",
+		"event: content_block_stop",
+		`data: {"type":"content_block_stop",`,
+		`data: "index":0}`,
+		"",
 		"event: content_block_delta",
 		`data:{"type":"content_block_delta",`,
 		`data: "index":1,`,
@@ -71,6 +75,9 @@ func TestAirlockMultilineSSECaptureAndBytePreservation(t *testing.T) {
 		"event: content_block_delta",
 		`data: {"type":"content_block_delta","index":2,`,
 		`data: "delta":{"type":"citations_delta","citation":{"encrypted_index":"` + encIndex + `"}}}`,
+		"",
+		"event: content_block_stop",
+		`data: {"type":"content_block_stop","index":2}`,
 		"",
 		"event: message_stop",
 		`data: {"type":"message_stop"}`,
@@ -248,6 +255,26 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 			untrustedSig:     partialSig,
 			untrustedRedBlob: trailingBlob,
 		},
+		{
+			name: "content_block_start_inline_signature_and_redacted_thinking_without_stop_discarded",
+			chunks: []string{
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"Step.\",\"signature\":\"" + partialSig + "\"}}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"" + trailingBlob + "\"}}\n\n",
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":9}\n\n",
+			},
+			untrustedSig:     partialSig,
+			untrustedRedBlob: trailingBlob,
+		},
+		{
+			name: "content_block_start_inline_signature_and_redacted_thinking_message_stop_without_block_stop_discarded",
+			chunks: []string{
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"Step.\",\"signature\":\"" + partialSig + "\"}}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"" + trailingBlob + "\"}}\n\n",
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			},
+			untrustedSig:     partialSig,
+			untrustedRedBlob: trailingBlob,
+		},
 	}
 
 	for _, tc := range cases {
@@ -400,6 +427,63 @@ func TestAirlockInterruptedSSEDiscardsUnfinishedSignatureBuffers(t *testing.T) {
 				rec2.Code, turn2Calls, rec2.Body.String())
 		}
 	})
+
+	t.Run("content_block_start_inline_tokens_trusted_only_after_matching_content_block_stop", func(t *testing.T) {
+		t.Parallel()
+		const (
+			inlineSig      = "EqoBCkYICxgCKkBinlineStartSignatureToken0123456789ABCDEF"
+			inlineRedacted = "EuABCkYICxgCKkBinlineStartRedactedThinkingBlob0123456789"
+		)
+		vault := NewVault(VaultConfig{})
+		turn := 0
+		turn2Calls := 0
+		handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			turn++
+			if turn == 1 {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"Plan.\",\"signature\":\""+inlineSig+"\"}}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\""+inlineRedacted+"\"}}\n\n")
+				_, _ = io.WriteString(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n")
+				_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+				return
+			}
+			turn2Calls++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}), AirlockConfig{
+			Detector:      NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:        NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:         vault,
+			Logger:        slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			SessionIDFunc: func(*http.Request) string { return "inline-start-with-stop" },
+		})
+
+		raw1, _ := json.Marshal(map[string]any{
+			"model": "claude-sonnet-4-5", "stream": true,
+			"messages": []map[string]any{{"role": "user", "content": "Think."}},
+		})
+		req1 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw1))
+		req1.Header.Set("Content-Type", "application/json")
+		rec1 := httptest.NewRecorder()
+		handler.ServeHTTP(rec1, req1)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("turn1 status = %d, want 200", rec1.Code)
+		}
+
+		raw2, _ := json.Marshal(anthropicBlockBody("assistant",
+			map[string]any{"type": "thinking", "thinking": "Plan.", "signature": inlineSig},
+			map[string]any{"type": "redacted_thinking", "data": inlineRedacted},
+		))
+		req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw2))
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		handler.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusOK || turn2Calls != 1 {
+			t.Fatalf("inline start tokens with matching stop status=%d upstreamCalls=%d body=%s, want 200/1",
+				rec2.Code, turn2Calls, rec2.Body.String())
+		}
+	})
 }
 
 func TestOpaqueTokenSSEObserverBoundsAndTainting(t *testing.T) {
@@ -414,8 +498,8 @@ func TestOpaqueTokenSSEObserverBoundsAndTainting(t *testing.T) {
 		obs.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":1.5,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"frac\"}}\n\n"))
 		obs.Write([]byte("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"signature_delta\",\"signature\":\"missing\"}}\n\n"))
 		obs.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":999999,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"high-idx-sig\"}}\n\n"))
-		if len(obs.sigAccum) != 1 || len(obs.sigOverflowed) != 0 {
-			t.Fatalf("tracked counts = (%d, %d), want (1, 0)", len(obs.sigAccum), len(obs.sigOverflowed))
+		if len(obs.pendingBlocks) != 1 || len(obs.taintedBlocks) != 0 {
+			t.Fatalf("tracked counts = (%d, %d), want (1, 0)", len(obs.pendingBlocks), len(obs.taintedBlocks))
 		}
 		obs.Write([]byte("data: {\"type\":\"content_block_stop\",\"index\":999999}\n\n"))
 		obs.Finish(true)
@@ -438,8 +522,8 @@ func TestOpaqueTokenSSEObserverBoundsAndTainting(t *testing.T) {
 		bigChunk := strings.Repeat("A", maxOpaqueSignatureAccumBytes+16)
 		obs.Write([]byte(fmt.Sprintf("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"%s\"}}\n\n", bigChunk)))
 		obs.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"tail\"}}\n\n"))
-		if len(obs.sigAccum) != 0 || len(obs.sigOverflowed) != 1 {
-			t.Fatalf("tracked counts = (%d, %d), want (0, 1)", len(obs.sigAccum), len(obs.sigOverflowed))
+		if len(obs.pendingBlocks) != 0 || len(obs.taintedBlocks) != 1 {
+			t.Fatalf("tracked counts = (%d, %d), want (0, 1)", len(obs.pendingBlocks), len(obs.taintedBlocks))
 		}
 		obs.Write([]byte("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"))
 		obs.Write([]byte("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"good-sig\"}}\n\n"))
@@ -462,18 +546,20 @@ func TestOpaqueTokenSSEObserverBoundsAndTainting(t *testing.T) {
 
 		for i := 0; i <= maxOpaqueSignatureBlocks+10; i++ {
 			obs.Write([]byte(fmt.Sprintf("data: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-%d\"}}\n\n", i, i)))
-			if total := len(obs.sigAccum) + len(obs.sigOverflowed); total > maxOpaqueSignatureBlocks {
+			if total := len(obs.pendingBlocks) + len(obs.taintedBlocks); total > maxOpaqueSignatureBlocks {
 				t.Fatalf("iteration %d: tracked states %d exceeded hard cap %d", i, total, maxOpaqueSignatureBlocks)
 			}
 		}
 		if !obs.captureDisabled {
 			t.Fatalf("expected stream capture to be tainted/disabled after exceeding maxOpaqueSignatureBlocks")
 		}
-		if len(obs.sigAccum) != 0 || len(obs.sigOverflowed) != 0 {
-			t.Fatalf("expected tainted stream maps to be cleared, got (%d, %d)", len(obs.sigAccum), len(obs.sigOverflowed))
+		if len(obs.pendingBlocks) != 0 || len(obs.taintedBlocks) != 0 || obs.pendingBytes != 0 {
+			t.Fatalf("expected tainted stream maps to be cleared, got (%d, %d, %d)",
+				len(obs.pendingBlocks), len(obs.taintedBlocks), obs.pendingBytes)
 		}
 		obs.Write([]byte("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"))
 		obs.Write([]byte("data: {\"type\":\"content_block_start\",\"index\":99,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"post-taint-blob\"}}\n\n"))
+		obs.Write([]byte("data: {\"type\":\"content_block_stop\",\"index\":99}\n\n"))
 		obs.Finish(true)
 
 		if vault.hasOpaqueToken("s-many-active", opaqueTokenSignature, "sig-0") ||
@@ -490,13 +576,35 @@ func TestOpaqueTokenSSEObserverBoundsAndTainting(t *testing.T) {
 		bigChunk := strings.Repeat("B", maxOpaqueSignatureAccumBytes+8)
 		for i := 0; i <= maxOpaqueSignatureBlocks+25; i++ {
 			obs.Write([]byte(fmt.Sprintf("data: {\"type\":\"content_block_delta\",\"index\":%d,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"%s\"}}\n\n", 1000+i, bigChunk)))
-			if total := len(obs.sigAccum) + len(obs.sigOverflowed); total > maxOpaqueSignatureBlocks {
+			if total := len(obs.pendingBlocks) + len(obs.taintedBlocks); total > maxOpaqueSignatureBlocks {
 				t.Fatalf("iteration %d: tracked states %d exceeded hard cap %d", i, total, maxOpaqueSignatureBlocks)
 			}
 		}
-		if !obs.captureDisabled || len(obs.sigAccum) != 0 || len(obs.sigOverflowed) != 0 {
-			t.Fatalf("expected overflow flood to taint and clear state: disabled=%v accum=%d ovf=%d",
-				obs.captureDisabled, len(obs.sigAccum), len(obs.sigOverflowed))
+		if !obs.captureDisabled || len(obs.pendingBlocks) != 0 || len(obs.taintedBlocks) != 0 || obs.pendingBytes != 0 {
+			t.Fatalf("expected overflow flood to taint and clear state: disabled=%v pending=%d tainted=%d bytes=%d",
+				obs.captureDisabled, len(obs.pendingBlocks), len(obs.taintedBlocks), obs.pendingBytes)
+		}
+	})
+
+	t.Run("many_unclosed_inline_start_blocks_stay_bounded_and_taint_stream", func(t *testing.T) {
+		t.Parallel()
+		vault := NewVault(VaultConfig{})
+		obs := newOpaqueTokenSSEObserver(vault, "s-inline-flood", ProtocolAnthropicMessages)
+
+		for i := 0; i <= maxOpaqueSignatureBlocks+5; i++ {
+			obs.Write([]byte(fmt.Sprintf("data: {\"type\":\"content_block_start\",\"index\":%d,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"blob-%d\"}}\n\n", i, i)))
+			if total := len(obs.pendingBlocks) + len(obs.taintedBlocks); total > maxOpaqueSignatureBlocks {
+				t.Fatalf("iteration %d: tracked states %d exceeded hard cap %d", i, total, maxOpaqueSignatureBlocks)
+			}
+		}
+		if !obs.captureDisabled || len(obs.pendingBlocks) != 0 || len(obs.taintedBlocks) != 0 || obs.pendingBytes != 0 {
+			t.Fatalf("expected inline start flood to taint stream: disabled=%v pending=%d tainted=%d bytes=%d",
+				obs.captureDisabled, len(obs.pendingBlocks), len(obs.taintedBlocks), obs.pendingBytes)
+		}
+		obs.Write([]byte("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"))
+		obs.Finish(true)
+		if vault.hasOpaqueToken("s-inline-flood", opaqueTokenRedactedThinking, "blob-0") {
+			t.Fatalf("tainted inline start block must not be trusted")
 		}
 	})
 
