@@ -401,21 +401,21 @@ func wouldRejectExplicitHeartbeat(rec *peerRecord, ts, now time.Time, ttl time.D
 		return true
 	}
 
-	if !rec.node.IsLocal && !rec.heartbeatExpired && !rec.node.LastSeenAt.IsZero() {
+	if !rec.node.IsLocal && !rec.heartbeatExpired && !rec.ttlAnchorAt.IsZero() {
 		if rec.heartbeatRollbacks.matchesCaughtUp(ts, now) {
 			return true
 		}
 		if !rec.maxRollbackLastSeen.IsZero() && !rec.maxRollbackLastSeen.After(now) && !ts.After(rec.maxRollbackLastSeen) {
 			return true
 		}
-		if now.Before(rec.node.LastSeenAt) {
+		if now.Before(rec.ttlAnchorAt) {
 			// Synthetic rollback re-anchor clears acceptedLastSeenAt so the first
 			// genuine heartbeat stamped at the rewound clock is admitted.
 			return false
 		}
-		if ttl > 0 && now.Sub(rec.node.LastSeenAt) > ttl {
-			// Expiry at now promotes rec.node.LastSeenAt into the floor.
-			return !ts.After(rec.node.LastSeenAt)
+		if ttl > 0 && now.Sub(rec.ttlAnchorAt) > ttl {
+			// Expiry at now promotes only genuine acceptedLastSeenAt (never synthetic ttlAnchorAt).
+			return !rec.acceptedLastSeenAt.IsZero() && !ts.After(rec.acceptedLastSeenAt)
 		}
 		if !rec.acceptedLastSeenAt.IsZero() && !ts.After(rec.acceptedLastSeenAt) {
 			return true
@@ -430,13 +430,15 @@ type trackedEndpoint struct {
 	rttMs          float64
 	rttInvalid     bool
 	expired        bool
-	lastValidRTTAt time.Time
+	observedRTTAt  time.Time // genuine observation timestamp for export bounding (never synthetically re-anchored)
+	rttTTLAnchorAt time.Time // internal TTL countdown anchor (moves backward on clock rewind)
 }
 
 type peerRecord struct {
 	node                  PeerNode
 	endpoints             []trackedEndpoint
 	acceptedLastSeenAt    time.Time // actual accepted heartbeat timestamp; cleared on synthetic rollback re-anchor
+	ttlAnchorAt           time.Time // internal TTL countdown anchor; moves backward on clock rewind, never exported or added to heartbeatFloor
 	heartbeatExpired      bool
 	heartbeatRollbacks    discreteCutoffs
 	maxRollbackLastSeen   time.Time
@@ -523,6 +525,7 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 		}
 		if existing, hasExisting := r.peers[peer.PeerID]; hasExisting {
 			if wouldRejectExplicitHeartbeat(existing, peer.LastSeenAt, now, r.cfg.PeerStaleTTL) {
+				r.retireElapsedTargetDeadlinesLocked(existing, now)
 				return nil
 			}
 		}
@@ -614,8 +617,10 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 	target.heartbeatExpired = hbExpired
 	if hbExpired {
 		target.acceptedLastSeenAt = time.Time{}
+		target.ttlAnchorAt = time.Time{}
 	} else {
 		target.acceptedLastSeenAt = hbEff
+		target.ttlAnchorAt = hbEff
 	}
 	applyEndpointProjection(&nextNode, chosen, validRTT, endpoints, now, r.cfg.PeerStaleTTL)
 
@@ -684,7 +689,7 @@ func (r *MeshRouter) evictOneRemotePeerLocked(now time.Time) bool {
 		switch {
 		case !rec.node.Online:
 			rank = 0
-		case rec.heartbeatExpired || (!rec.node.LastSeenAt.IsZero() && now.Sub(rec.node.LastSeenAt) > r.cfg.PeerStaleTTL):
+		case rec.heartbeatExpired || (!rec.ttlAnchorAt.IsZero() && now.Sub(rec.ttlAnchorAt) > r.cfg.PeerStaleTTL):
 			rank = 1
 		}
 		if victimID == "" ||
@@ -706,8 +711,12 @@ func (r *MeshRouter) evictOneRemotePeerLocked(now time.Time) bool {
 func (r *MeshRouter) RemovePeer(peerID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	id := strings.TrimSpace(peerID)
+	if _, ok := r.peers[id]; !ok {
+		return
+	}
 	r.reconcileAnchorsAndExpiryLocked(r.now())
-	delete(r.peers, strings.TrimSpace(peerID))
+	delete(r.peers, id)
 }
 
 // UpdateTelemetry refreshes a peer's live telemetry snapshot, active-endpoint RTT,
@@ -732,6 +741,7 @@ func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySna
 	rec.node.Telemetry = cloneTelemetrySnapshot(snap)
 	rec.node.LastSeenAt = now
 	rec.acceptedLastSeenAt = now
+	rec.ttlAnchorAt = now
 	rec.heartbeatExpired = false
 	rec.node.Online = true
 	if isValidRTT(rttMs) {
@@ -756,11 +766,18 @@ func (r *MeshRouter) RecordProbeSuccess(peerID string, probeGen uint64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
-	r.reconcileAnchorsAndExpiryLocked(now)
 	rec, ok := r.peers[strings.TrimSpace(peerID)]
 	if !ok {
 		return false
 	}
+	if probeGen > 0 {
+		effective := r.effectiveCircuitStateLocked(rec, now)
+		if effective != CircuitHalfOpen || !rec.halfOpenProbeInFlight || rec.halfOpenProbeGen != probeGen || !r.halfOpenProbeActiveLocked(rec, now) {
+			r.retireElapsedTargetDeadlinesLocked(rec, now)
+			return false
+		}
+	}
+	r.reconcileAnchorsAndExpiryLocked(now)
 	if probeGen > 0 {
 		effective := r.effectiveCircuitStateLocked(rec, now)
 		if effective != CircuitHalfOpen || !r.halfOpenProbeActiveLocked(rec, now) || rec.halfOpenProbeGen != probeGen {
@@ -790,12 +807,19 @@ func (r *MeshRouter) RecordProbeFailure(peerID string, probeGen uint64) (Circuit
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
-	r.reconcileAnchorsAndExpiryLocked(now)
 	rec, ok := r.peers[strings.TrimSpace(peerID)]
 	if !ok {
 		return CircuitClosed, false
 	}
 	effective := r.effectiveCircuitStateLocked(rec, now)
+	if probeGen > 0 {
+		if effective != CircuitHalfOpen || !rec.halfOpenProbeInFlight || rec.halfOpenProbeGen != probeGen || !r.halfOpenProbeActiveLocked(rec, now) {
+			r.retireElapsedTargetDeadlinesLocked(rec, now)
+			return effective, false
+		}
+	}
+	r.reconcileAnchorsAndExpiryLocked(now)
+	effective = r.effectiveCircuitStateLocked(rec, now)
 	if probeGen > 0 {
 		if effective != CircuitHalfOpen || !r.halfOpenProbeActiveLocked(rec, now) || rec.halfOpenProbeGen != probeGen {
 			return effective, false
@@ -884,7 +908,7 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 			nodeSnap.DiscoverySource = overrideEP.source
 			nodeSnap.RTTMs = overrideEP.rttMs
 			nodeSnap.RTTInvalid = false
-			trackValidAt(overrideEP.lastValidRTTAt)
+			trackValidAt(overrideEP.observedRTTAt)
 		} else if ep, found := findTrackedEndpoint(rec.endpoints, nodeSnap.EndpointURL, nodeSnap.DiscoverySource); found {
 			if ep.rttInvalid || !isValidRTT(ep.rttMs) || isEndpointExpired(ep, now, r.cfg.PeerStaleTTL) {
 				nodeSnap.RTTInvalid = true
@@ -892,7 +916,7 @@ func (r *MeshRouter) buildPeerRuntimeStatusLocked(rec *peerRecord, now time.Time
 			} else {
 				nodeSnap.RTTInvalid = false
 				nodeSnap.RTTMs = ep.rttMs
-				trackValidAt(ep.lastValidRTTAt)
+				trackValidAt(ep.observedRTTAt)
 			}
 		}
 		var oldestAltAt time.Time
@@ -1220,23 +1244,67 @@ func (r *MeshRouter) needsReconcileLocked(now time.Time) bool {
 			if rec.heartbeatFloor.needsReconcile(now) {
 				return true
 			}
-			if !rec.heartbeatExpired && !rec.node.LastSeenAt.IsZero() {
-				if now.Before(rec.node.LastSeenAt) || now.Sub(rec.node.LastSeenAt) > r.cfg.PeerStaleTTL {
+			if !rec.heartbeatExpired && !rec.ttlAnchorAt.IsZero() {
+				if now.Before(rec.ttlAnchorAt) || now.Sub(rec.ttlAnchorAt) > r.cfg.PeerStaleTTL {
 					return true
 				}
 			}
 			for i := range rec.endpoints {
 				ep := &rec.endpoints[i]
-				if ep.rttInvalid || ep.expired || ep.lastValidRTTAt.IsZero() {
+				if ep.rttInvalid || ep.expired || ep.rttTTLAnchorAt.IsZero() {
 					continue
 				}
-				if now.Before(ep.lastValidRTTAt) || now.Sub(ep.lastValidRTTAt) > r.cfg.PeerStaleTTL {
+				if now.Before(ep.rttTTLAnchorAt) || now.Sub(ep.rttTTLAnchorAt) > r.cfg.PeerStaleTTL {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// retireElapsedTargetDeadlinesLocked persists only forward-elapsed deadlines
+// (heartbeat TTL, endpoint RTT TTL, and half-open probe timeout) on a single
+// target peer without moving anchors backward or touching unrelated peers.
+func (r *MeshRouter) retireElapsedTargetDeadlinesLocked(rec *peerRecord, now time.Time) {
+	if rec == nil || now.IsZero() {
+		return
+	}
+	if rec.halfOpenProbeInFlight && !rec.halfOpenProbeSince.IsZero() && now.Sub(rec.halfOpenProbeSince) >= r.cfg.HalfOpenProbeTimeout {
+		rec.halfOpenProbeInFlight = false
+		rec.halfOpenProbeSince = time.Time{}
+		rec.halfOpenProbeGen = 0
+	}
+	if rec.node.IsLocal {
+		return
+	}
+	if !rec.heartbeatExpired && !rec.ttlAnchorAt.IsZero() && now.Sub(rec.ttlAnchorAt) > r.cfg.PeerStaleTTL {
+		rec.heartbeatExpired = true
+		rec.heartbeatFloor.recordSupersession(rec.acceptedLastSeenAt, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
+		rec.acceptedLastSeenAt = time.Time{}
+		rec.ttlAnchorAt = time.Time{}
+		rec.heartbeatRollbacks.clear()
+		rec.maxRollbackLastSeen = time.Time{}
+	}
+	anyExpired := false
+	for i := range rec.endpoints {
+		ep := &rec.endpoints[i]
+		if ep.rttInvalid || ep.expired || ep.rttTTLAnchorAt.IsZero() {
+			continue
+		}
+		if now.Sub(ep.rttTTLAnchorAt) > r.cfg.PeerStaleTTL {
+			ep.expired = true
+			ep.rttTTLAnchorAt = time.Time{}
+			ep.observedRTTAt = time.Time{}
+			anyExpired = true
+			if ep.url == rec.node.EndpointURL && ep.source == rec.node.DiscoverySource {
+				rec.node.RTTInvalid = true
+			}
+		}
+	}
+	if anyExpired {
+		rec.endpoints = pruneAndBoundEndpoints(rec.endpoints, rec.node.EndpointURL, rec.node.DiscoverySource, now, r.cfg.PeerStaleTTL)
+	}
 }
 
 func (r *MeshRouter) reconcileAnchorsAndExpiryLocked(now time.Time) {
@@ -1258,18 +1326,19 @@ func (r *MeshRouter) reconcileAnchorsAndExpiryLocked(now time.Time) {
 		}
 		if !rec.node.IsLocal {
 			rec.heartbeatFloor.reconcile(now)
-			if !rec.heartbeatExpired && !rec.node.LastSeenAt.IsZero() {
-				if now.Before(rec.node.LastSeenAt) {
+			if !rec.heartbeatExpired && !rec.ttlAnchorAt.IsZero() {
+				if now.Before(rec.ttlAnchorAt) {
 					if !rec.acceptedLastSeenAt.IsZero() {
 						rec.heartbeatRollbacks.add(rec.acceptedLastSeenAt, rec.heartbeatFloor.allocSeq())
 						rec.maxRollbackLastSeen = maxTime(rec.maxRollbackLastSeen, rec.acceptedLastSeenAt)
 						rec.acceptedLastSeenAt = time.Time{}
 					}
-					rec.node.LastSeenAt = now
-				} else if now.Sub(rec.node.LastSeenAt) > r.cfg.PeerStaleTTL {
+					rec.ttlAnchorAt = now
+				} else if now.Sub(rec.ttlAnchorAt) > r.cfg.PeerStaleTTL {
 					rec.heartbeatExpired = true
-					rec.heartbeatFloor.recordSupersession(rec.node.LastSeenAt, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
+					rec.heartbeatFloor.recordSupersession(rec.acceptedLastSeenAt, &rec.heartbeatRollbacks, rec.maxRollbackLastSeen, now)
 					rec.acceptedLastSeenAt = time.Time{}
+					rec.ttlAnchorAt = time.Time{}
 					rec.heartbeatRollbacks.clear()
 					rec.maxRollbackLastSeen = time.Time{}
 				}
@@ -1277,16 +1346,17 @@ func (r *MeshRouter) reconcileAnchorsAndExpiryLocked(now time.Time) {
 			anyExpired := false
 			for i := range rec.endpoints {
 				ep := &rec.endpoints[i]
-				if ep.rttInvalid || ep.expired || ep.lastValidRTTAt.IsZero() {
+				if ep.rttInvalid || ep.expired || ep.rttTTLAnchorAt.IsZero() {
 					continue
 				}
-				if now.Before(ep.lastValidRTTAt) {
-					ep.lastValidRTTAt = now
+				if now.Before(ep.rttTTLAnchorAt) {
+					ep.rttTTLAnchorAt = now
 					continue
 				}
-				if now.Sub(ep.lastValidRTTAt) > r.cfg.PeerStaleTTL {
+				if now.Sub(ep.rttTTLAnchorAt) > r.cfg.PeerStaleTTL {
 					ep.expired = true
-					ep.lastValidRTTAt = time.Time{}
+					ep.rttTTLAnchorAt = time.Time{}
+					ep.observedRTTAt = time.Time{}
 					anyExpired = true
 					if ep.url == rec.node.EndpointURL && ep.source == rec.node.DiscoverySource {
 						rec.node.RTTInvalid = true
@@ -1384,7 +1454,7 @@ func (r *MeshRouter) evaluateRecordLocked(
 		peer.RTTInvalid = false
 	}
 
-	eval, warm := r.evaluateCandidateWithOptions(peer, circuit, req, maxRTT, now, requirePositiveMeasuredHeadroom, rec.heartbeatExpired)
+	eval, warm := r.evaluateCandidateWithOptions(peer, circuit, req, maxRTT, now, requirePositiveMeasuredHeadroom, rec.heartbeatExpired, rec.ttlAnchorAt)
 	return peer, chosenEP, eval, warm
 }
 
@@ -1395,7 +1465,7 @@ func (r *MeshRouter) evaluateCandidate(
 	maxRTT float64,
 	now time.Time,
 ) (CandidateEvaluation, bool) {
-	return r.evaluateCandidateWithOptions(peer, circuit, req, maxRTT, now, false, false)
+	return r.evaluateCandidateWithOptions(peer, circuit, req, maxRTT, now, false, false, time.Time{})
 }
 
 func (r *MeshRouter) evaluateCandidateWithOptions(
@@ -1406,6 +1476,7 @@ func (r *MeshRouter) evaluateCandidateWithOptions(
 	now time.Time,
 	requirePositiveMeasuredHeadroom bool,
 	heartbeatExpired bool,
+	ttlAnchorAt time.Time,
 ) (CandidateEvaluation, bool) {
 	eval := CandidateEvaluation{
 		PeerID:          peer.PeerID,
@@ -1424,7 +1495,11 @@ func (r *MeshRouter) evaluateCandidateWithOptions(
 		eval.RejectReason = "peer_offline"
 		return eval, false
 	}
-	if !peer.IsLocal && (heartbeatExpired || (!peer.LastSeenAt.IsZero() && now.Sub(peer.LastSeenAt) > r.cfg.PeerStaleTTL)) {
+	staleAnchor := ttlAnchorAt
+	if staleAnchor.IsZero() {
+		staleAnchor = peer.LastSeenAt
+	}
+	if !peer.IsLocal && (heartbeatExpired || (!staleAnchor.IsZero() && now.Sub(staleAnchor) > r.cfg.PeerStaleTTL)) {
 		eval.RejectReason = "heartbeat_stale"
 		return eval, false
 	}
@@ -1791,7 +1866,8 @@ func collectEndpoints(peer PeerNode, sampleAt time.Time, expired bool, validateU
 			ep.rttInvalid = false
 			ep.expired = expired
 			if !expired {
-				ep.lastValidRTTAt = sampleAt
+				ep.observedRTTAt = sampleAt
+				ep.rttTTLAnchorAt = sampleAt
 			}
 		}
 		for i := range out {
@@ -1889,10 +1965,10 @@ func isEndpointExpired(ep trackedEndpoint, now time.Time, ttl time.Duration) boo
 	if ep.expired {
 		return true
 	}
-	if now.IsZero() || ttl <= 0 || ep.lastValidRTTAt.IsZero() {
+	if now.IsZero() || ttl <= 0 || ep.rttTTLAnchorAt.IsZero() {
 		return false
 	}
-	return now.Sub(ep.lastValidRTTAt) > ttl
+	return now.Sub(ep.rttTTLAnchorAt) > ttl
 }
 
 func updateActiveEndpointRTT(rec *peerRecord, rttMs float64, now time.Time) {
@@ -1900,7 +1976,8 @@ func updateActiveEndpointRTT(rec *peerRecord, rttMs float64, now time.Time) {
 		ep.rttMs = rttMs
 		ep.rttInvalid = false
 		ep.expired = false
-		ep.lastValidRTTAt = now
+		ep.observedRTTAt = now
+		ep.rttTTLAnchorAt = now
 	}
 	updated := false
 	for i := range rec.endpoints {
@@ -1924,7 +2001,8 @@ func updateActiveEndpointRTT(rec *peerRecord, rttMs float64, now time.Time) {
 			rttMs:          rttMs,
 			rttInvalid:     false,
 			expired:        false,
-			lastValidRTTAt: now,
+			observedRTTAt:  now,
+			rttTTLAnchorAt: now,
 		})
 	}
 }
@@ -1953,8 +2031,8 @@ func buildCanonicalAltEndpoints(
 			URL:    ep.url,
 			RTTMs:  ep.rttMs,
 		})
-		if !ep.lastValidRTTAt.IsZero() && (oldestValidAt.IsZero() || ep.lastValidRTTAt.Before(oldestValidAt)) {
-			oldestValidAt = ep.lastValidRTTAt
+		if !ep.observedRTTAt.IsZero() && (oldestValidAt.IsZero() || ep.observedRTTAt.Before(oldestValidAt)) {
+			oldestValidAt = ep.observedRTTAt
 		}
 	}
 	if len(alts) == 0 {
@@ -2023,7 +2101,8 @@ func selectCanonicalEndpoint(
 	}
 	fallback.rttMs = 0
 	fallback.rttInvalid = true
-	fallback.lastValidRTTAt = time.Time{}
+	fallback.observedRTTAt = time.Time{}
+	fallback.rttTTLAnchorAt = time.Time{}
 	return fallback, false
 }
 

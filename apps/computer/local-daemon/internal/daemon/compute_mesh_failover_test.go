@@ -1343,3 +1343,185 @@ func TestComputeMeshR13NestedRewindRecencyAndDirectRewoundOfflineYield(t *testin
 		t.Fatalf("equal-stamp healthy -7200 hijacked paused Game-Mode: %+v", actStayPaused)
 	}
 }
+
+func TestComputeMeshR14InternalRollbackAnchorsAndNoSyntheticEviction(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Date(2026, 12, 28, 23, 50, 0, 0, time.UTC)
+	var mu sync.Mutex
+	cur := t0
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	}
+	setNow := func(next time.Time) {
+		mu.Lock()
+		cur = next
+		mu.Unlock()
+	}
+
+	ctrl := NewLocalAiController("comp-mac-24gb")
+	ctrl.now = clock
+	ctrl.gameMode = computemesh.NewGameModeYieldController(computemesh.GameModeConfig{
+		Enabled:                       true,
+		EnterHoldDuration:             5 * time.Second,
+		CooldownDuration:              30 * time.Second,
+		ExternalGPUUtilThresholdPct:   65.0,
+		FullscreenGPUUtilThresholdPct: 45.0,
+		Now:                           clock,
+	})
+
+	extGPU := 85.0
+	ctrl.SetForegroundProbe(func(context.Context) computemesh.ForegroundContext {
+		return computemesh.ForegroundContext{
+			ProcessName:        "Cyberpunk2077",
+			IsFullscreen:       true,
+			ExternalGPUUtilPct: &extGPU,
+		}
+	})
+	telemetryProv := &fakeMeshTelemetryProvider{}
+	telemetryProv.Set(wire.SystemTelemetrySnapshot{
+		ObservedAt: t0.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "uma",
+			Thermal:      wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	})
+	ctrl.SetSystemTelemetry(telemetryProv)
+
+	vramTotal := uint64(24) << 30
+	vramFree := uint64(18) << 30
+	vramUsed := uint64(6) << 30
+	peerSnap := wire.SystemTelemetrySnapshot{
+		ObservedAt: t0.Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:        vramTotal,
+				UsedBytes:         vramUsed,
+				FreeHeadroomBytes: vramFree,
+				VramTotalBytes:    &vramTotal,
+				VramUsedBytes:     &vramUsed,
+				VramFreeBytes:     &vramFree,
+				MemoryPressure:    "normal",
+			},
+			Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	}
+
+	// P2-1 end-to-end: healthy peer at t0, save snapshot at -7200 (must keep genuine LastSeenAt=t0),
+	// supersede offline -7199, rewind -14400, expire -14339, replay saved snapshot at -7200 -> NO migration!
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r14-p21",
+		DisplayName:     "Healthy-T0",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.40:18100/v1",
+		RTTMs:           6.0,
+		LastSeenAt:      t0,
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer t0: %v", err)
+	}
+	setNow(t0.Add(-7200 * time.Second))
+	var savedRewind computemesh.PeerNode
+	for _, p := range ctrl.MeshRouter().SnapshotPeers() {
+		if p.PeerID == "peer-r14-p21" {
+			savedRewind = p.PeerNode
+		}
+	}
+	if !savedRewind.LastSeenAt.Equal(t0) {
+		t.Fatalf("rewind snapshot exported synthetic LastSeenAt=%v, want genuine %v", savedRewind.LastSeenAt, t0)
+	}
+
+	setNow(t0.Add(-7199 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r14-p21",
+		DisplayName:     "Offline-7199",
+		Online:          false,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.40:18100/v1",
+		RTTMs:           6.0,
+		LastSeenAt:      clock(),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer offline -7199: %v", err)
+	}
+	setNow(t0.Add(-14400 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+	setNow(t0.Add(-14339 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+
+	setNow(t0.Add(-7200 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(savedRewind); err != nil {
+		t.Fatalf("replay savedRewind: %v", err)
+	}
+	_, _ = ctrl.RefreshComputeMeshOnce(context.Background())
+	setNow(t0.Add(-7194 * time.Second))
+	_, actP21 := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actP21.Kind == computemesh.YieldActionMigrateToPeer || actP21.TargetPeerID != "" {
+		t.Fatalf("P2-1 replay hijacked Game-Mode migration: %+v", actP21)
+	}
+
+	// P2-2 end-to-end: 64 real beats (-315 healthy + -310..0 offline), observe -7200/-7139/-14400,
+	// replay healthy -315 at -315 -> Game Mode must NOT migrate!
+	ctrl.MeshRouter().RemovePeer("peer-r14-p21")
+	setNow(t0.Add(-315 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-r14-p22",
+		DisplayName:     "Healthy-315",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.41:18100/v1",
+		RTTMs:           5.0,
+		LastSeenAt:      clock(),
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer -315: %v", err)
+	}
+	var saved315 computemesh.PeerNode
+	for _, p := range ctrl.MeshRouter().SnapshotPeers() {
+		if p.PeerID == "peer-r14-p22" {
+			saved315 = p.PeerNode
+		}
+	}
+	for sec := -310; sec <= 0; sec += 5 {
+		ts := t0.Add(time.Duration(sec) * time.Second)
+		setNow(ts)
+		if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+			PeerID:          "peer-r14-p22",
+			DisplayName:     "Offline",
+			Online:          false,
+			DiscoverySource: computemesh.DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.50.41:18100/v1",
+			RTTMs:           5.0,
+			LastSeenAt:      ts,
+			Telemetry:       peerSnap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer offline %d: %v", sec, err)
+		}
+	}
+	setNow(t0.Add(-7200 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+	setNow(t0.Add(-7139 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+	setNow(t0.Add(-14400 * time.Second))
+	_ = ctrl.MeshRouter().SnapshotPeers()
+
+	setNow(t0.Add(-315 * time.Second))
+	if err := ctrl.MeshRouter().UpsertPeer(saved315); err != nil {
+		t.Fatalf("replay saved315: %v", err)
+	}
+	_, actP22 := ctrl.RefreshComputeMeshOnce(context.Background())
+	if actP22.Kind == computemesh.YieldActionMigrateToPeer || actP22.TargetPeerID != "" {
+		t.Fatalf("P2-2 replay of -315 hijacked Game-Mode migration: %+v", actP22)
+	}
+	status, err := ctrl.Execute("mesh_status", nil)
+	if err != nil {
+		t.Fatalf("mesh_status: %v", err)
+	}
+	if got := status["failover_target_id"]; got != "" {
+		t.Fatalf("mesh_status failover_target_id = %q after -315 replay, want empty", got)
+	}
+}
