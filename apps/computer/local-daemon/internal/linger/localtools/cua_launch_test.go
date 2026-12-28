@@ -3,12 +3,14 @@ package localtools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -130,19 +132,54 @@ func TestFilterCuaCatalogWindowsLegacyTools(t *testing.T) {
 	}
 }
 
+type cachedFakeCuaBinary struct {
+	once sync.Once
+	path string
+	err  error
+}
+
+var (
+	fakeCuaBinariesMu   sync.Mutex
+	fakeCuaBinaryDirs   []string
+	fakeCuaBinaryByMode = map[bool]*cachedFakeCuaBinary{
+		false: {},
+		true:  {},
+	}
+)
+
+func cleanupFakeCuaMCPBinaries() {
+	fakeCuaBinariesMu.Lock()
+	dirs := fakeCuaBinaryDirs
+	fakeCuaBinaryDirs = nil
+	fakeCuaBinariesMu.Unlock()
+	for _, dir := range dirs {
+		_ = os.RemoveAll(dir)
+	}
+}
+
 func buildFakeCuaMCPBinary(t *testing.T, forcePacked bool) string {
 	t.Helper()
-	dir := t.TempDir()
-	src := filepath.Join(dir, "main.go")
-	bin := filepath.Join(dir, "fake-cua-driver")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	packedLiteral := "false"
-	if forcePacked {
-		packedLiteral = "true"
-	}
-	code := `package main
+	entry := fakeCuaBinaryByMode[forcePacked]
+	entry.once.Do(func() {
+		dir, err := os.MkdirTemp("", "linger-fake-cua-*")
+		if err != nil {
+			entry.err = fmt.Errorf("create temp dir for fake cua binary: %w", err)
+			return
+		}
+		fakeCuaBinariesMu.Lock()
+		fakeCuaBinaryDirs = append(fakeCuaBinaryDirs, dir)
+		fakeCuaBinariesMu.Unlock()
+
+		src := filepath.Join(dir, "main.go")
+		bin := filepath.Join(dir, "fake-cua-driver")
+		if runtime.GOOS == "windows" {
+			bin += ".exe"
+		}
+		packedLiteral := "false"
+		if forcePacked {
+			packedLiteral = "true"
+		}
+		code := `package main
 
 import (
 	"bufio"
@@ -213,18 +250,27 @@ func main() {
 	}
 }
 `
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fakecua\n\ngo 1.21\n"), 0o600); err != nil {
-		t.Fatal(err)
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fakecua\n\ngo 1.21\n"), 0o600); err != nil {
+			entry.err = fmt.Errorf("write fake cua go.mod: %w", err)
+			return
+		}
+		if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
+			entry.err = fmt.Errorf("write fake cua main.go: %w", err)
+			return
+		}
+		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", bin, ".")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			entry.err = fmt.Errorf("build fake cua binary: %w\n%s", err, out)
+			return
+		}
+		entry.path = bin
+	})
+	if entry.err != nil {
+		t.Fatal(entry.err)
 	}
-	if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command("go", "build", "-o", bin, ".")
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build fake cua binary: %v\n%s", err, out)
-	}
-	return bin
+	return entry.path
 }
 
 func TestOpenCuaWithCatalogWindowsSubprocess(t *testing.T) {
