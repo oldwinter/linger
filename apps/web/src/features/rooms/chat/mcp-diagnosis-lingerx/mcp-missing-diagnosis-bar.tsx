@@ -4,12 +4,16 @@ import {
   RefreshIcon,
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages } from "@/features/rooms/runtime-status/runtime-status.messages";
+import {
+  TeamHubError,
+  TeamHubTransportError,
+} from "@/features/teamhub/teamhub-error";
 import type {
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
@@ -36,6 +40,19 @@ const reasonMessages: Record<McpFailureReason, Message<string>> = {
 
 function formatReasonLabel(t: Translate, reason: McpFailureReason): string {
   return t(reasonMessages[reason] ?? m.reasonStartFailed);
+}
+
+function resolveUserSafeRetryError(error: unknown, t: Translate): string {
+  if (
+    (error instanceof TeamHubError || error instanceof TeamHubTransportError) &&
+    typeof error.message === "string"
+  ) {
+    const trimmed = error.message.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  return t(runtimeStatusMessages.resendFailed);
 }
 
 export interface McpMissingDiagnosisHostProps {
@@ -110,19 +127,45 @@ export function McpMissingDiagnosisBar({
     string | undefined
   >();
   const [expanded, setExpanded] = useState(false);
-  const [retrying, setRetrying] = useState(false);
+
+  const currentSignature = diagnosis?.signature ?? null;
+  const [diagnosisSession, setDiagnosisSession] = useState<{
+    readonly epoch: number;
+    readonly signature: string | null;
+  }>(() => ({ epoch: 0, signature: currentSignature }));
+  const activeEpoch =
+    diagnosisSession.signature === currentSignature
+      ? diagnosisSession.epoch
+      : diagnosisSession.epoch + 1;
+  if (diagnosisSession.signature !== currentSignature) {
+    setDiagnosisSession({ epoch: activeEpoch, signature: currentSignature });
+  }
+
+  const [retryingKeys, setRetryingKeys] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
   const [retryErrorState, setRetryErrorState] = useState<{
+    readonly epoch: number;
     readonly message: string;
     readonly signature: string;
   } | null>(null);
-  const retryingRef = useRef(false);
+
+  const retryingKeysRef = useRef<Set<string>>(new Set());
+  const activeEpochRef = useRef(activeEpoch);
+  const activeSignatureRef = useRef<string | null>(currentSignature);
   const mountedRef = useRef(true);
+
+  useLayoutEffect(() => {
+    activeEpochRef.current = activeEpoch;
+    activeSignatureRef.current = currentSignature;
+  }, [activeEpoch, currentSignature]);
 
   useEffect(() => {
     mountedRef.current = true;
+    const retryingSet = retryingKeysRef.current;
     return () => {
       mountedRef.current = false;
-      retryingRef.current = false;
+      retryingSet.clear();
     };
   }, []);
 
@@ -133,8 +176,13 @@ export function McpMissingDiagnosisBar({
     return null;
   }
 
+  const retryLockKey =
+    diagnosis.retryRunId ?? diagnosis.retryRunStatusId ?? diagnosis.signature;
+  const retrying = retryingKeys.has(retryLockKey);
   const retryError =
-    retryErrorState?.signature === diagnosis.signature
+    retryErrorState !== null &&
+    retryErrorState.signature === diagnosis.signature &&
+    retryErrorState.epoch === activeEpoch
       ? retryErrorState.message
       : null;
 
@@ -167,25 +215,48 @@ export function McpMissingDiagnosisBar({
   const showRetry = Boolean(diagnosis.retryable && onRetry);
 
   async function handleRetry() {
-    if (!diagnosis || !onRetry || retryingRef.current) return;
-    const activeSignature = diagnosis.signature;
-    retryingRef.current = true;
-    setRetrying(true);
-    setRetryErrorState(null);
+    if (!diagnosis || !onRetry || retryingKeysRef.current.has(retryLockKey)) {
+      return;
+    }
+    const targetLockKey = retryLockKey;
+    const targetSignature = diagnosis.signature;
+    const targetEpoch = activeEpochRef.current;
+
+    retryingKeysRef.current.add(targetLockKey);
+    setRetryingKeys((current) => {
+      const next = new Set(current);
+      next.add(targetLockKey);
+      return next;
+    });
+    setRetryErrorState((current) =>
+      current?.signature === targetSignature && current.epoch === targetEpoch
+        ? null
+        : current,
+    );
+
     try {
       await onRetry();
     } catch (error) {
-      if (mountedRef.current) {
-        const message =
-          error instanceof Error && error.message.trim().length > 0
-            ? error.message.trim()
-            : t(runtimeStatusMessages.resendFailed);
-        setRetryErrorState({ message, signature: activeSignature });
+      if (
+        mountedRef.current &&
+        activeSignatureRef.current === targetSignature &&
+        activeEpochRef.current === targetEpoch
+      ) {
+        setRetryErrorState({
+          epoch: targetEpoch,
+          message: resolveUserSafeRetryError(error, t),
+          signature: targetSignature,
+        });
       }
     } finally {
-      retryingRef.current = false;
+      retryingKeysRef.current.delete(targetLockKey);
       if (mountedRef.current) {
-        setRetrying(false);
+        setRetryingKeys((current) => {
+          if (!current.has(targetLockKey)) return current;
+          const next = new Set(current);
+          next.delete(targetLockKey);
+          return next;
+        });
       }
     }
   }
@@ -239,6 +310,7 @@ export function McpMissingDiagnosisBar({
               <Button
                 className="h-7 gap-1 px-2.5 text-xs"
                 data-testid="mcp-diagnosis-retry"
+                data-voice-risk="never"
                 disabled={retrying}
                 onClick={() => void handleRetry()}
                 size="compact"

@@ -583,3 +583,91 @@ it("handles malformed legacy plan and ordinal fields defensively", () => {
     type: "status",
   });
 });
+
+it("preserves both messages in order when an explicit segment is followed by a missing-segment_id output record", () => {
+  const presentation = projectRuntimeChatPresentation([
+    statusRecord("1", "working", undefined, "segment-A"),
+    outputRecord("2", "segment-A", "m1"),
+    {
+      event: {
+        output_id: "m2",
+        output_kind: "message",
+        surface: "room_timeline",
+        type: "presentation.output_created",
+      },
+      event_ordinal: "3",
+      message_id: "m2",
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+  ]);
+
+  const messageItems = presentation.items.filter(
+    (item) => item.type === "message",
+  );
+  expect(messageItems.map((item) => item.messageId)).toEqual(["m1", "m2"]);
+});
+
+it("preserves input order for activity ordinals ['50', null] and disjoint keys for thinking ordinals ['1', null]", () => {
+  const presentation = projectRuntimeChatPresentation([
+    {
+      event: {
+        activity_id: "act-first",
+        kind: "tool",
+        title: "First tool",
+        type: "activity.started",
+      },
+      event_ordinal: "50",
+      segment_id: "segment-order",
+    },
+    {
+      event: {
+        activity_id: "act-second",
+        kind: "tool",
+        title: "Second tool",
+        type: "activity.started",
+      },
+      event_ordinal: null,
+      segment_id: "segment-order",
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+  ]);
+
+  const statusItem = presentation.items[0];
+  expect(statusItem?.type).toBe("status");
+  if (statusItem?.type === "status") {
+    expect(statusItem.activities?.map((a) => a.activityId)).toEqual([
+      "act-first",
+      "act-second",
+    ]);
+  }
+
+  const thinkingPresentation = projectRuntimeChatPresentation([
+    {
+      event: {
+        status: "thinking",
+        title: "Step 1",
+        type: "status.changed",
+      },
+      event_ordinal: "1",
+      segment_id: "segment-think",
+    },
+    {
+      event: {
+        status: "thinking",
+        title: "Step 2",
+        type: "status.changed",
+      },
+      event_ordinal: null,
+      segment_id: "segment-think",
+    } as unknown as TeamHubRuntimePresentationEventRecord,
+  ]);
+
+  const thinkStatus = thinkingPresentation.items[0];
+  expect(thinkStatus?.type).toBe("status");
+  if (thinkStatus?.type === "status") {
+    const keys = (thinkStatus.marks ?? [])
+      .filter((mark) => mark.type === "thinking")
+      .map((mark) => mark.key);
+    expect(keys).toHaveLength(2);
+    expect(new Set(keys).size).toBe(2);
+    expect(keys).toEqual(["thinking:1", "thinking:fallback:1"]);
+  }
+});

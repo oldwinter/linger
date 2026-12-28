@@ -138,10 +138,12 @@ export function LibraryGalleryView({
   const authEpochRef = useRef(0);
   const activeUndoToastIdsRef = useRef<Set<string>>(new Set());
   const hideInFlightVersionIdsRef = useRef<Set<string>>(new Set());
-  const clearInFlightRef = useRef(false);
+  const clearInFlightTokenRef = useRef<symbol | null>(null);
+  const clearEpochRef = useRef(0);
   const restoreInFlightVersionIdsRef = useRef<Set<string>>(new Set());
   const restoreAllInFlightRef = useRef(false);
   const searchDebounceTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   const dismissAllGalleryUndoToasts = useCallback(() => {
     const ids = [...activeUndoToastIdsRef.current];
@@ -161,17 +163,19 @@ export function LibraryGalleryView({
   // Synchronize live scope refs and invalidate prior Undo actions whenever
   // tenantId, accountId, or client changes (or on unmount).
   useLayoutEffect(() => {
+    mountedRef.current = true;
     activeTenantIdRef.current = tenantId;
     activeAccountIdRef.current = accountId;
     activeClientRef.current = client;
     const hideInFlightVersionIds = hideInFlightVersionIdsRef.current;
     const restoreInFlightVersionIds = restoreInFlightVersionIdsRef.current;
     return () => {
+      mountedRef.current = false;
       scopeEpochRef.current += 1;
       dismissAllGalleryUndoToasts();
       clearPendingSearchTimer();
       hideInFlightVersionIds.clear();
-      clearInFlightRef.current = false;
+      clearInFlightTokenRef.current = null;
       restoreInFlightVersionIds.clear();
       restoreAllInFlightRef.current = false;
     };
@@ -343,25 +347,36 @@ export function LibraryGalleryView({
       });
 
       const isStillActiveScope = () =>
+        mountedRef.current &&
         activeTenantIdRef.current === originTenantId &&
         authEpochRef.current === originAuthEpoch &&
         scopeEpochRef.current === originScopeEpoch;
 
-      restoreMutation.mutate(
-        {
+      void restoreMutation
+        .mutateAsync({
           documentVersionId: versionId,
           item,
           targetTenantId: originTenantId,
-        },
-        {
-          onError: () => {
+        })
+        .then(
+          () => {
+            if (!isStillActiveScope()) return;
+            showToast({ message: t(m.restoredToast), tone: "success" });
+            if (wasLastHiddenItem) {
+              setLightboxVersionId(null);
+              updateUrlState({ hiddenOnly: false });
+            }
+          },
+          () => {
             if (!isStillActiveScope()) return;
             const errorText = t(m.restoreFailedToast);
             setRestoreError(errorText);
             showToast({ message: errorText, tone: "danger" });
           },
-          onSettled: () => {
-            restoreInFlightVersionIdsRef.current.delete(versionId);
+        )
+        .finally(() => {
+          restoreInFlightVersionIdsRef.current.delete(versionId);
+          if (mountedRef.current) {
             setRestoringVersionsState((current) => {
               if (
                 current.tenantId !== originTenantId ||
@@ -373,17 +388,8 @@ export function LibraryGalleryView({
               next.delete(versionId);
               return { ids: next, tenantId: originTenantId };
             });
-          },
-          onSuccess: () => {
-            if (!isStillActiveScope()) return;
-            showToast({ message: t(m.restoredToast), tone: "success" });
-            if (wasLastHiddenItem) {
-              setLightboxVersionId(null);
-              updateUrlState({ hiddenOnly: false });
-            }
-          },
-        },
-      );
+          }
+        });
     },
     [
       hiddenCount,
@@ -410,23 +416,15 @@ export function LibraryGalleryView({
     setRestoreError(null);
 
     const isStillActiveScope = () =>
+      mountedRef.current &&
       activeTenantIdRef.current === originTenantId &&
       authEpochRef.current === originAuthEpoch &&
       scopeEpochRef.current === originScopeEpoch;
 
-    restoreAllMutation.mutate(
-      { targetTenantId: originTenantId },
-      {
-        onError: () => {
-          if (!isStillActiveScope()) return;
-          const errorText = t(m.restoreAllFailedToast);
-          setRestoreError(errorText);
-          showToast({ message: errorText, tone: "danger" });
-        },
-        onSettled: () => {
-          restoreAllInFlightRef.current = false;
-        },
-        onSuccess: (result) => {
+    void restoreAllMutation
+      .mutateAsync({ targetTenantId: originTenantId })
+      .then(
+        (result) => {
           if (!isStillActiveScope()) return;
           setLightboxVersionId(null);
           showToast({
@@ -438,8 +436,16 @@ export function LibraryGalleryView({
           });
           updateUrlState({ hiddenOnly: false });
         },
-      },
-    );
+        () => {
+          if (!isStillActiveScope()) return;
+          const errorText = t(m.restoreAllFailedToast);
+          setRestoreError(errorText);
+          showToast({ message: errorText, tone: "danger" });
+        },
+      )
+      .finally(() => {
+        restoreAllInFlightRef.current = false;
+      });
   }, [
     restoreAllMutation,
     setLightboxVersionId,
@@ -450,9 +456,14 @@ export function LibraryGalleryView({
   ]);
 
   const handleHideItem = useCallback(
-    (item: TeamHubLibraryGalleryItem) => {
+    async (item: TeamHubLibraryGalleryItem): Promise<void> => {
       const versionId = item.document_version_id;
-      if (hideInFlightVersionIdsRef.current.has(versionId)) return;
+      if (
+        clearInFlightTokenRef.current !== null ||
+        hideInFlightVersionIdsRef.current.has(versionId)
+      ) {
+        return;
+      }
       hideInFlightVersionIdsRef.current.add(versionId);
 
       const originTenantId = tenantId;
@@ -460,13 +471,16 @@ export function LibraryGalleryView({
       const originClient = activeClientRef.current;
       const originAuthEpoch = authEpochRef.current;
       const originScopeEpoch = scopeEpochRef.current;
+      const originClearEpoch = clearEpochRef.current;
 
       const isStillOriginScope = () =>
+        mountedRef.current &&
         activeTenantIdRef.current === originTenantId &&
         activeAccountIdRef.current === originAccountId &&
         activeClientRef.current === originClient &&
         authEpochRef.current === originAuthEpoch &&
-        scopeEpochRef.current === originScopeEpoch;
+        scopeEpochRef.current === originScopeEpoch &&
+        clearEpochRef.current === originClearEpoch;
 
       const currentIdx = items.findIndex(
         (candidate) => candidate.document_version_id === versionId,
@@ -478,66 +492,59 @@ export function LibraryGalleryView({
       setRestoreError(null);
 
       try {
-        hideMutation.mutate(versionId, {
-          onError: () => {
-            if (!isStillOriginScope()) return;
-            showToast({ message: t(m.removeFailedToast), tone: "danger" });
-          },
-          onSettled: () => {
-            hideInFlightVersionIdsRef.current.delete(versionId);
-          },
-          onSuccess: () => {
-            if (!isStillOriginScope()) return;
-            let toastId = "";
-            toastId = showToast({
-              action: {
-                label: t(m.undoAction),
-                onClick: () => {
-                  // Cross-tenant & logout isolation: never issue Tenant A's restore
-                  // after switching tenants, accounts, or signing out.
-                  if (!isStillOriginScope()) return;
-                  if (restoreInFlightVersionIdsRef.current.has(versionId))
-                    return;
-                  restoreInFlightVersionIdsRef.current.add(versionId);
-                  restoreMutation.mutate(
-                    {
-                      documentVersionId: versionId,
-                      targetTenantId: originTenantId,
-                    },
-                    {
-                      onError: () => {
-                        if (!isStillOriginScope()) return;
-                        const errorText = t(m.restoreFailedToast);
-                        setRestoreError(errorText);
-                        showToast({ message: errorText, tone: "danger" });
-                      },
-                      onSettled: () => {
-                        restoreInFlightVersionIdsRef.current.delete(versionId);
-                      },
-                      onSuccess: () => {
-                        if (!isStillOriginScope()) return;
-                        showToast({
-                          message: t(m.restoredToast),
-                          tone: "success",
-                        });
-                      },
-                    },
-                  );
-                },
-              },
-              durationMs: UNDO_TOAST_DURATION_MS,
-              message: t(m.removedToast),
-              onDismiss: () => {
-                activeUndoToastIdsRef.current.delete(toastId);
-              },
-              tone: "success",
-            });
-            activeUndoToastIdsRef.current.add(toastId);
-          },
+        await hideMutation.mutateAsync({
+          documentVersionId: versionId,
+          targetTenantId: originTenantId,
         });
-      } catch (error) {
+        if (!isStillOriginScope()) return;
+        let toastId = "";
+        toastId = showToast({
+          action: {
+            label: t(m.undoAction),
+            onClick: () => {
+              // Cross-tenant & logout isolation: never issue Tenant A's restore
+              // after switching tenants, accounts, signing out, or clearing.
+              if (!isStillOriginScope()) return;
+              if (restoreInFlightVersionIdsRef.current.has(versionId)) return;
+              restoreInFlightVersionIdsRef.current.add(versionId);
+              void restoreMutation
+                .mutateAsync({
+                  documentVersionId: versionId,
+                  targetTenantId: originTenantId,
+                })
+                .then(
+                  () => {
+                    if (!isStillOriginScope()) return;
+                    showToast({
+                      message: t(m.restoredToast),
+                      tone: "success",
+                    });
+                  },
+                  () => {
+                    if (!isStillOriginScope()) return;
+                    const errorText = t(m.restoreFailedToast);
+                    setRestoreError(errorText);
+                    showToast({ message: errorText, tone: "danger" });
+                  },
+                )
+                .finally(() => {
+                  restoreInFlightVersionIdsRef.current.delete(versionId);
+                });
+            },
+          },
+          durationMs: UNDO_TOAST_DURATION_MS,
+          message: t(m.removedToast),
+          onDismiss: () => {
+            activeUndoToastIdsRef.current.delete(toastId);
+          },
+          tone: "success",
+        });
+        activeUndoToastIdsRef.current.add(toastId);
+      } catch {
+        if (!isStillOriginScope()) return;
+        showToast({ message: t(m.removeFailedToast), tone: "danger" });
+      } finally {
         hideInFlightVersionIdsRef.current.delete(versionId);
-        throw error;
       }
     },
     [
@@ -662,49 +669,65 @@ export function LibraryGalleryView({
       void fetchNextPage({ cancelRefetch: false });
   }, [fetchNextPage, hasNextPage, isFetching]);
 
-  const handleConfirmClear = useCallback(() => {
-    if (clearInFlightRef.current || clearMutation.isPending) return;
-    clearInFlightRef.current = true;
+  const handleConfirmClear = useCallback(async () => {
+    if (clearInFlightTokenRef.current !== null || clearMutation.isPending) {
+      return;
+    }
+    const token = Symbol("gallery-clear");
+    clearInFlightTokenRef.current = token;
+    clearEpochRef.current += 1;
+    dismissAllGalleryUndoToasts();
+
+    const originTenantId = tenantId;
+    const originAccountId = activeAccountIdRef.current;
+    const originClient = activeClientRef.current;
+    const originAuthEpoch = authEpochRef.current;
+    const originScopeEpoch = scopeEpochRef.current;
+
+    const isStillOriginScope = () =>
+      mountedRef.current &&
+      activeTenantIdRef.current === originTenantId &&
+      activeAccountIdRef.current === originAccountId &&
+      activeClientRef.current === originClient &&
+      authEpochRef.current === originAuthEpoch &&
+      scopeEpochRef.current === originScopeEpoch;
+
     try {
-      clearMutation.mutate(
-        {
-          origin,
-          ...(roomId ? { roomId } : {}),
-        },
-        {
-          onError: () => {
-            showToast({
-              message: t(m.clearGalleryFailedToast),
-              tone: "danger",
-            });
-          },
-          onSettled: () => {
-            clearInFlightRef.current = false;
-          },
-          onSuccess: (result) => {
-            setClearDialogOpen(false);
-            setLightboxVersionId(null);
-            showToast({
-              message:
-                result.hidden_count > 0
-                  ? t(m.clearGalleryDoneToast, { count: result.hidden_count })
-                  : t(m.clearGalleryEmptyToast),
-              tone: "success",
-            });
-          },
-        },
-      );
-    } catch (error) {
-      clearInFlightRef.current = false;
-      throw error;
+      const result = await clearMutation.mutateAsync({
+        origin,
+        ...(roomId ? { roomId } : {}),
+        targetTenantId: originTenantId,
+      });
+      if (!isStillOriginScope()) return;
+      setClearDialogOpen(false);
+      setLightboxVersionId(null);
+      showToast({
+        message:
+          result.hidden_count > 0
+            ? t(m.clearGalleryDoneToast, { count: result.hidden_count })
+            : t(m.clearGalleryEmptyToast),
+        tone: "success",
+      });
+    } catch {
+      if (!isStillOriginScope()) return;
+      showToast({
+        message: t(m.clearGalleryFailedToast),
+        tone: "danger",
+      });
+    } finally {
+      if (clearInFlightTokenRef.current === token) {
+        clearInFlightTokenRef.current = null;
+      }
     }
   }, [
     clearMutation,
+    dismissAllGalleryUndoToasts,
     origin,
     roomId,
     setClearDialogOpen,
     setLightboxVersionId,
     t,
+    tenantId,
   ]);
 
   const handleToggleHiddenView = useCallback(() => {
@@ -999,7 +1022,9 @@ export function LibraryGalleryView({
           isFetchingNextPage={query.isFetchingNextPage}
           items={items}
           mode={hiddenOnly ? "hidden" : "visible"}
-          onHideItem={handleHideItem}
+          onHideItem={(item) => {
+            void handleHideItem(item);
+          }}
           onJumpToConversation={handleJumpToConversation}
           onLoadMore={handleLoadMore}
           onOpenLightbox={(idx) => {
@@ -1041,7 +1066,9 @@ export function LibraryGalleryView({
           confirmTone="danger"
           description={t(m.clearGalleryConfirmBody)}
           onCancel={() => setClearDialogOpen(false)}
-          onConfirm={handleConfirmClear}
+          onConfirm={() => {
+            void handleConfirmClear();
+          }}
           pending={clearMutation.isPending}
           title={t(m.clearGalleryConfirmTitle)}
         />

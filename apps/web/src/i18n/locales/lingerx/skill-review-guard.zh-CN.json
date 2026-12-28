@@ -1,0 +1,8 @@
+{
+  "skillReviewGuard": {
+    "actionUnavailable": "技能审批",
+    "approvalBlocked": "由于必要的技能审批信息缺失或不一致，当前无法批准；你仍可以拒绝该请求。",
+    "approvalBlockedHint": "必要的技能审批信息缺失或不一致。",
+    "toolsUnverified": "工具权限信息不完整或存在冲突，暂无法校验。"
+  }
+}

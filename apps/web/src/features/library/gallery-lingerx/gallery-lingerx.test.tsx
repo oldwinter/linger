@@ -10,7 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { StrictMode } from "react";
+import { StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { clearToasts, getToastsSnapshot } from "@/components/ui/toast-store";
@@ -41,44 +41,57 @@ import {
   parseGalleryUrlState,
 } from "./gallery-url-state";
 
-const loadArtifactPreviewMock = vi.fn(
-  async ({
-    knownVersion,
-    versionId,
-  }: {
-    knownVersion?: { filename?: string; media_type?: string };
-    versionId: string;
-  }) => {
-    const mediaType = knownVersion?.media_type ?? "image/png";
-    return {
-      blob: new Blob(["image-bytes"], { type: mediaType }),
-      decision: { kind: "image" as const },
-      dispose: vi.fn(),
-      objectUrl: `blob:gallery-${versionId}`,
-      version: {
-        created_at: "2026-12-25T10:00:00Z",
-        created_by: {
-          display_name: "Linger",
-          id: "agent-1",
-          kind: "agent" as const,
-          tenant_id: "tenant-northstar",
-        },
-        document_id: `doc-${versionId}`,
-        filename: knownVersion?.filename ?? `${versionId}.png`,
-        id: versionId,
-        media_type: mediaType,
-        representation_format: "binary" as const,
-        sha256: "a".repeat(64),
-        size_bytes: 11,
-        source: "agent_publication" as const,
-        version_number: 1,
+const defaultLoadArtifactPreview = async ({
+  knownVersion,
+  versionId,
+}: {
+  knownVersion?: { filename?: string; media_type?: string };
+  versionId: string;
+}) => {
+  const mediaType = knownVersion?.media_type ?? "image/png";
+  return {
+    blob: new Blob(["image-bytes"], { type: mediaType }),
+    decision: { kind: "image" as const },
+    dispose: vi.fn(),
+    objectUrl: `blob:gallery-${versionId}`,
+    version: {
+      created_at: "2026-12-25T10:00:00Z",
+      created_by: {
+        display_name: "Linger",
+        id: "agent-1",
+        kind: "agent" as const,
+        tenant_id: "tenant-northstar",
       },
-    };
-  },
+      document_id: `doc-${versionId}`,
+      filename: knownVersion?.filename ?? `${versionId}.png`,
+      id: versionId,
+      media_type: mediaType,
+      representation_format: "binary" as const,
+      sha256: "a".repeat(64),
+      size_bytes: 11,
+      source: "agent_publication" as const,
+      version_number: 1,
+    },
+  };
+};
+
+const loadArtifactPreviewMock = vi.fn(defaultLoadArtifactPreview);
+const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+  navigator,
+  "clipboard",
 );
 
+function restoreNavigatorClipboard() {
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+  }
+}
+
 beforeEach(() => {
-  loadArtifactPreviewMock.mockClear();
+  loadArtifactPreviewMock.mockReset();
+  loadArtifactPreviewMock.mockImplementation(defaultLoadArtifactPreview);
   setLoadArtifactPreviewForTest(loadArtifactPreviewMock);
   setArtifactDownloadHandlerForTest(vi.fn());
 });
@@ -180,6 +193,7 @@ describe("LibraryGalleryView", () => {
   afterEach(() => {
     clearToasts();
     resetLanguageForTest();
+    restoreNavigatorClipboard();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1621,5 +1635,439 @@ describe("LibraryGalleryView", () => {
     fireEvent.click(copyButton);
     await waitFor(() => expect(writeSpy).toHaveBeenCalledTimes(2));
     resolveClipboardWrite();
+  });
+
+  it("releases locks cleanly on concurrent hide(A) + hide(B) when B resolves first and A rejects (real TanStack Query + StrictMode)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "concurrent-a.png" });
+    const itemB = makeGalleryItem(2, { filename: "concurrent-b.png" });
+    const resolvers = new Map<string, () => void>();
+    const deleteCounts: Record<string, number> = { "ver-1": 0, "ver-2": 0 };
+    let failFirstA = true;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+        hidden_count: 0,
+        items: [itemA, itemB],
+        page: { has_more: false },
+        rooms: [{ id: "room-studio", image_count: 2, name: "Shared Studio" }],
+        total_count: 2,
+      }))
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async ({ params }) => {
+          const id = params.documentVersionId!;
+          deleteCounts[id] = (deleteCounts[id] ?? 0) + 1;
+          await new Promise<void>((resolve) => {
+            resolvers.set(id, resolve);
+          });
+          if (id === "ver-1" && failFirstA) {
+            failFirstA = false;
+            return teamHubErrorResponse(500, "INTERNAL", "A failed");
+          }
+          return { hidden_count: 1 };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-northstar",
+          },
+        ],
+      },
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const cardA = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+    )!;
+    fireEvent.click(within(cardA).getByTestId("gallery-card-hide"));
+    await waitFor(() => expect(deleteCounts["ver-1"]).toBe(1));
+
+    // While ver-1 DELETE is still in flight, click Hide on ver-2.
+    const cardB = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-2",
+    )!;
+    fireEvent.click(within(cardB).getByTestId("gallery-card-hide"));
+
+    await waitFor(() => {
+      expect(deleteCounts["ver-1"]).toBe(1);
+      expect(deleteCounts["ver-2"]).toBe(1);
+    });
+
+    // Resolve B first, then reject A -> A MUST NOT deadlock in hideInFlightVersionIdsRef!
+    resolvers.get("ver-2")?.();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    resolvers.get("ver-1")?.();
+
+    await waitFor(() => {
+      expect(getToastsSnapshot().some((toast) => toast.tone === "danger")).toBe(
+        true,
+      );
+    });
+
+    // Retry Hide A -> succeeds cleanly!
+    const refreshedCardA = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+    )!;
+    fireEvent.click(within(refreshedCardA).getByTestId("gallery-card-hide"));
+    await waitFor(() => expect(deleteCounts["ver-1"]).toBe(2));
+    resolvers.get("ver-1")?.();
+  });
+
+  it("prevents Lightbox double-click hide from hiding two images across auto-advancement in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const item1 = makeGalleryItem(1, { filename: "first-lb.png" });
+    const item2 = makeGalleryItem(2, { filename: "second-lb.png" });
+    const deletedVersionIds: string[] = [];
+    let resolveDelete!: () => void;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+        hidden_count: deletedVersionIds.length,
+        items: [item1, item2].filter(
+          (i) => !deletedVersionIds.includes(i.document_version_id),
+        ),
+        page: { has_more: false },
+        rooms: [{ id: "room-studio", image_count: 2, name: "Shared Studio" }],
+        total_count: 2 - deletedVersionIds.length,
+      }))
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async ({ params }) => {
+          deletedVersionIds.push(params.documentVersionId!);
+          await new Promise<void>((resolve) => {
+            resolveDelete = resolve;
+          });
+          return { hidden_count: deletedVersionIds.length };
+        },
+      );
+
+    renderGallery(runtime);
+    const card1 = (await screen.findAllByTestId("gallery-card"))[0]!;
+    fireEvent.click(
+      within(card1).getByRole("button", { name: "Inspect first-lb.png" }),
+    );
+    const lbHide = await screen.findByTestId("gallery-lightbox-hide");
+
+    // Rapid double-click on Lightbox Hide strictly hides only image 1, never image 2!
+    fireEvent.click(lbHide);
+    fireEvent.click(lbHide);
+    await waitFor(() => expect(deletedVersionIds).toEqual(["ver-1"]));
+    resolveDelete();
+    await waitFor(() => {
+      expect(screen.getByTestId("gallery-lightbox-hide")).not.toBeDisabled();
+    });
+    expect(deletedVersionIds).toEqual(["ver-1"]);
+    expect(
+      screen.getByRole("heading", { name: "second-lb.png" }),
+    ).toBeVisible();
+  });
+
+  it("prevents late Hide Undo toast after Clear and isolates old-tenant Clear from new-tenant Lightbox & toasts in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "tenant-a-img.png" });
+    const itemA2 = makeGalleryItem(3, { filename: "tenant-a-second.png" });
+    const itemB = makeGalleryItem(2, { filename: "tenant-b-img.png" });
+
+    let resolveHideA!: () => void;
+    let resolveClearA!: () => void;
+    let resolveSecondClearA!: () => void;
+    let clearCallCount = 0;
+
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/library/gallery", ({ params }) => ({
+        hidden_count: 0,
+        items: params.tenantId === "tenant-a" ? [itemA, itemA2] : [itemB],
+        page: { has_more: false },
+        rooms: [
+          {
+            id: "room-studio",
+            image_count: params.tenantId === "tenant-a" ? 2 : 1,
+            name: "Shared Studio",
+          },
+        ],
+        total_count: params.tenantId === "tenant-a" ? 2 : 1,
+      }))
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+        async () => {
+          await new Promise<void>((resolve) => {
+            resolveHideA = resolve;
+          });
+          return { hidden_count: 1 };
+        },
+      )
+      .on("POST", "/v0/tenants/{tenantId}/library/gallery/clear", async () => {
+        clearCallCount += 1;
+        await new Promise<void>((resolve) => {
+          if (clearCallCount === 1) resolveClearA = resolve;
+          else resolveSecondClearA = resolve;
+        });
+        return { hidden_count: 7 };
+      });
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [
+          {
+            created_at: "2026-12-25T00:00:00Z",
+            display_name: "Alice",
+            id: "actor-alice",
+            kind: "human",
+            tenant_id: "tenant-a",
+          },
+        ],
+      },
+    );
+
+    let setActiveTenant!: (next: string) => void;
+    function TenantHarness() {
+      const [activeTenant, setTenant] = useState("tenant-a");
+      setActiveTenant = setTenant;
+      return <LibraryGalleryView tenantId={activeTenant} />;
+    }
+
+    const router = createMemoryRouter(
+      [{ element: <TenantHarness />, path: "/t/:tenantId/library" }],
+      { initialEntries: ["/t/tenant-a/library?tab=gallery"] },
+    );
+
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <RouterProvider router={router} />
+            <ToastViewport />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    // (a) Hide starts, then Clear starts & finishes -> late Hide resolution must NOT emit Undo toast!
+    const cardA = (await screen.findAllByTestId("gallery-card")).find(
+      (el) => el.getAttribute("data-gallery-version-id") === "ver-1",
+    )!;
+    fireEvent.click(within(cardA).getByTestId("gallery-card-hide"));
+    fireEvent.click(await screen.findByTestId("gallery-clear-button"));
+    const dialog1 = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog1).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(clearCallCount).toBe(1));
+    resolveClearA();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    clearToasts();
+    resolveHideA();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      getToastsSnapshot().some((toast) => toast.action?.label === "Undo"),
+    ).toBe(false);
+
+    // (b) Start Clear on Tenant A -> switch to Tenant B & open Tenant B Lightbox -> resolve A's Clear.
+    fireEvent.click(await screen.findByTestId("gallery-clear-button"));
+    const dialog2 = await screen.findByRole("dialog");
+    fireEvent.click(
+      within(dialog2).getByRole("button", { name: /Clear gallery/i }),
+    );
+    await waitFor(() => expect(clearCallCount).toBe(2));
+
+    act(() => {
+      setActiveTenant("tenant-b");
+    });
+    const cardB = await screen.findByRole("button", {
+      name: "Inspect tenant-b-img.png",
+    });
+    fireEvent.click(cardB);
+    expect(await screen.findByTestId("gallery-lightbox-close")).toBeVisible();
+    clearToasts();
+
+    resolveSecondClearA();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Tenant B's Lightbox remains open and Tenant A's cleared count toast never leaks to Tenant B!
+    expect(screen.getByTestId("gallery-lightbox-close")).toBeVisible();
+    expect(getToastsSnapshot()).toHaveLength(0);
+  });
+
+  it("isolates Lightbox Copy across item navigation, suppresses closed-Lightbox download errors, and deduplicates cached-blob rapid double-click downloads in StrictMode", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const itemA = makeGalleryItem(1, { filename: "copy-a.png" });
+    const itemB = makeGalleryItem(2, { filename: "copy-b.png" });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/library/gallery", () => ({
+      hidden_count: 0,
+      items: [itemA, itemB],
+      page: { has_more: false },
+      rooms: [{ id: "room-studio", image_count: 2, name: "Shared Studio" }],
+      total_count: 2,
+    }));
+
+    const downloadHandler = vi.fn();
+    setArtifactDownloadHandlerForTest(downloadHandler);
+
+    const writeResolvers: Array<() => void> = [];
+    const writeSpy = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          writeResolvers.push(resolve);
+        }),
+    );
+    vi.stubGlobal(
+      "ClipboardItem",
+      class MockClipboardItem {
+        constructor(
+          public readonly items: Record<string, Blob | Promise<Blob>>,
+        ) {}
+      },
+    );
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write: writeSpy },
+    });
+
+    renderGallery(runtime);
+    const cardA = (await screen.findAllByTestId("gallery-card"))[0]!;
+    fireEvent.click(
+      within(cardA).getByRole("button", { name: "Inspect copy-a.png" }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("gallery-lightbox-image")).toBeVisible();
+    });
+
+    // 1. Cached-blob rapid double-click download dispatches strictly 1 download!
+    const downloadBtn = screen.getByTestId("gallery-lightbox-download");
+    fireEvent.click(downloadBtn);
+    fireEvent.click(downloadBtn);
+    expect(downloadHandler).toHaveBeenCalledTimes(1);
+
+    // 2. Copy on A (pending) -> navigate to B -> Copy on B immediately runs -> resolve A -> no A toast over B!
+    fireEvent.click(screen.getByTestId("gallery-lightbox-copy"));
+    await waitFor(() => expect(writeSpy).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByTestId("gallery-lightbox-next"));
+    expect(
+      await screen.findByRole("heading", { name: "copy-b.png" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByTestId("gallery-lightbox-copy"));
+    await waitFor(() => expect(writeSpy).toHaveBeenCalledTimes(2));
+
+    clearToasts();
+    // Resolve A while B is active -> A's toast & status must be suppressed.
+    writeResolvers[0]?.();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(getToastsSnapshot()).toHaveLength(0);
+    expect(screen.queryByTestId("gallery-lightbox-copy-status")).toBeNull();
+
+    // Resolve B -> B's status & toast appear cleanly.
+    writeResolvers[1]?.();
+    expect(
+      await screen.findByTestId("gallery-lightbox-copy-status"),
+    ).toHaveTextContent("Image copied to clipboard.");
+
+    // 3. Download starts (uncached) -> close Lightbox -> download rejects -> zero stale error toast!
+    fireEvent.click(screen.getByTestId("gallery-lightbox-close"));
+    artifactPreviewCache.clear();
+    loadArtifactPreviewMock.mockImplementation(async ({ versionId }) => ({
+      blob: undefined as unknown as Blob,
+      decision: { kind: "image" as const },
+      dispose: vi.fn(),
+      objectUrl: `blob:gallery-uncached-${versionId}`,
+      version: {
+        created_at: "2026-12-25T10:00:00Z",
+        created_by: {
+          display_name: "Linger",
+          id: "agent-1",
+          kind: "agent" as const,
+          tenant_id: "tenant-northstar",
+        },
+        document_id: `doc-${versionId}`,
+        filename: "copy-a.png",
+        id: versionId,
+        media_type: "image/png",
+        representation_format: "binary" as const,
+        sha256: "a".repeat(64),
+        size_bytes: 11,
+        source: "agent_publication" as const,
+        version_number: 1,
+      },
+    }));
+
+    let rejectDownload!: (reason?: unknown) => void;
+    vi.spyOn(runtime.client, "downloadDocumentVersion").mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDownload = reject;
+        }),
+    );
+
+    fireEvent.click(
+      within((await screen.findAllByTestId("gallery-card"))[0]!).getByRole(
+        "button",
+        { name: "Inspect copy-a.png" },
+      ),
+    );
+    fireEvent.click(await screen.findByTestId("gallery-lightbox-download"));
+    fireEvent.click(screen.getByTestId("gallery-lightbox-close"));
+    clearToasts();
+
+    rejectDownload(new Error("network failed"));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(getToastsSnapshot()).toHaveLength(0);
   });
 });

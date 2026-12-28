@@ -12,12 +12,14 @@ import { ApprovalDetails, ApprovalFooter } from "./approval-card";
 import { decisionCardHeading } from "./card-prompts";
 import { CardBox, CardHeader } from "./card-shell";
 import { cardsMessages } from "./cards.messages";
+import { skillReviewGuardMessages } from "./decision-skill-review-guard.messages";
+import {
+  analyzeSkillReview,
+  type SkillReviewView,
+} from "./decision-skill-review-validation";
 import { skillReviewMessages } from "./decision-skill-review.messages";
 import type { DecisionMessageCard } from "./room-message-card-contract";
 import type { useCardDecision } from "./use-card-decision";
-
-type AgentChangeView = NonNullable<DecisionMessageCard["agent_change"]>;
-type SkillReviewView = NonNullable<AgentChangeView["skill_review"]>;
 
 export interface SkillReviewDecisionProps {
   readonly agentName: string;
@@ -37,51 +39,48 @@ export function SkillReviewDecision({
   review,
 }: SkillReviewDecisionProps) {
   const t = useT();
-  const isInstall = review.action === "install";
-  const allowedTools = Array.isArray(review.allowed_tools)
-    ? review.allowed_tools.filter(
-        (tool): tool is string => typeof tool === "string" && tool.length > 0,
-      )
-    : [];
-  const elevatedTools = Array.isArray(review.elevated_tools)
-    ? review.elevated_tools.filter(
-        (tool): tool is string => typeof tool === "string" && tool.length > 0,
-      )
-    : [];
-  const elevatedSet = new Set(elevatedTools);
-  const isElevated = review.allowed_tools_status === "elevated";
-  const isEmptyTools = review.allowed_tools_status === "empty";
-  const skillName =
-    typeof review.skill_name === "string" && review.skill_name.trim().length > 0
-      ? review.skill_name
-      : "—";
-  const manifestVersion =
-    typeof review.manifest_version === "string" &&
-    review.manifest_version.trim().length > 0
-      ? review.manifest_version.trim()
-      : null;
-  const source =
-    typeof review.source === "string" && review.source.trim().length > 0
-      ? review.source
-      : "—";
+  const analysis = analyzeSkillReview(review, card.agent_change?.action);
+  const elevatedSet = new Set(analysis.elevatedTools);
+  const showWarningStyle =
+    analysis.toolsDisplayMode === "elevated" ||
+    analysis.toolsDisplayMode === "unverified";
   const description =
     typeof review.description === "string" &&
     review.description.trim().length > 0
       ? review.description
       : undefined;
-  const fileCount =
-    typeof review.file_count === "number" && Number.isFinite(review.file_count)
-      ? review.file_count
-      : 0;
-  const packageSha256 =
-    typeof review.package_sha256 === "string"
-      ? review.package_sha256.trim()
-      : "";
-  const digestDisplay = packageSha256
-    ? packageSha256.length > 16
-      ? `${packageSha256.slice(0, 16)}…`
-      : packageSha256
-    : "—";
+
+  const badgeLabel =
+    analysis.displayAction === "install"
+      ? t(skillReviewMessages.skillActionInstall)
+      : analysis.displayAction === "publish"
+        ? t(skillReviewMessages.skillActionPublish)
+        : t(skillReviewGuardMessages.actionUnavailable);
+
+  const footerWords =
+    analysis.displayAction === "install"
+      ? {
+          approve: skillReviewMessages.installSkill,
+          approved: skillReviewMessages.installedSkill,
+          deny: skillReviewMessages.dontInstallSkill,
+          denied: skillReviewMessages.notInstalledSkill,
+          running: skillReviewMessages.installingSkill,
+        }
+      : analysis.displayAction === "publish"
+        ? {
+            approve: skillReviewMessages.publishSkill,
+            approved: skillReviewMessages.publishedSkill,
+            deny: skillReviewMessages.dontPublishSkill,
+            denied: skillReviewMessages.notPublishedSkill,
+            running: skillReviewMessages.publishingSkill,
+          }
+        : {
+            approve: cardsMessages.approve,
+            approved: cardsMessages.done,
+            deny: cardsMessages.deny,
+            denied: cardsMessages.denied,
+            running: cardsMessages.running,
+          };
 
   return (
     <CardBox
@@ -94,11 +93,7 @@ export function SkillReviewDecision({
               className="card-hero-badge"
               data-testid="skill-confirm-action-badge"
             >
-              {t(
-                isInstall
-                  ? skillReviewMessages.skillActionInstall
-                  : skillReviewMessages.skillActionPublish,
-              )}
+              {badgeLabel}
             </span>
           }
           icon={<Icon icon={PackageIcon} size={19} />}
@@ -120,10 +115,10 @@ export function SkillReviewDecision({
             className="min-w-0 font-medium text-app-ink [overflow-wrap:anywhere]"
             data-testid="skill-confirm-name"
           >
-            {skillName}
-            {manifestVersion ? (
+            {analysis.skillName}
+            {analysis.manifestVersion ? (
               <span className="ml-1.5 font-normal text-app-muted">
-                v{manifestVersion}
+                v{analysis.manifestVersion}
               </span>
             ) : null}
           </dd>
@@ -135,7 +130,7 @@ export function SkillReviewDecision({
             className="min-w-0 font-mono text-[11.5px] text-app-ink [overflow-wrap:anywhere]"
             data-testid="skill-confirm-source"
           >
-            {source}
+            {analysis.source}
           </dd>
         </dl>
 
@@ -143,7 +138,7 @@ export function SkillReviewDecision({
           aria-label={t(skillReviewMessages.skillFieldAllowedTools)}
           className={cn(
             "rounded-[11px] border px-3 py-2 text-xs leading-5",
-            isElevated
+            showWarningStyle
               ? "border-app-warning/50 bg-app-surface-soft"
               : "border-app-border bg-app-surface",
           )}
@@ -153,15 +148,15 @@ export function SkillReviewDecision({
             <Icon
               className={cn(
                 "shrink-0",
-                isElevated ? "text-app-warning" : "text-app-muted",
+                showWarningStyle ? "text-app-warning" : "text-app-muted",
               )}
-              icon={isElevated ? Alert02Icon : ShieldKeyIcon}
+              icon={showWarningStyle ? Alert02Icon : ShieldKeyIcon}
               size={14}
             />
             <span>{t(skillReviewMessages.skillFieldAllowedTools)}</span>
           </div>
 
-          {isEmptyTools ? (
+          {analysis.toolsDisplayMode === "empty" ? (
             <p
               className="mt-1 text-app-muted"
               data-testid="skill-confirm-allowed-tools-empty"
@@ -173,19 +168,19 @@ export function SkillReviewDecision({
               <p
                 className={cn(
                   "mt-1 text-[11.5px]",
-                  isElevated ? "text-app-warning" : "text-app-muted",
+                  showWarningStyle ? "text-app-warning" : "text-app-muted",
                 )}
                 data-testid="skill-confirm-allowed-tools-status"
               >
-                {t(
-                  isElevated
-                    ? skillReviewMessages.skillAllowedToolsElevatedWarning
-                    : skillReviewMessages.skillAllowedToolsScoped,
-                )}
+                {analysis.toolsDisplayMode === "elevated"
+                  ? t(skillReviewMessages.skillAllowedToolsElevatedWarning)
+                  : analysis.toolsDisplayMode === "declared"
+                    ? t(skillReviewMessages.skillAllowedToolsScoped)
+                    : t(skillReviewGuardMessages.toolsUnverified)}
               </p>
-              {allowedTools.length > 0 ? (
+              {analysis.displayTools.length > 0 ? (
                 <ul className="mt-2 flex flex-wrap gap-1.5">
-                  {allowedTools.map((tool, index) => {
+                  {analysis.displayTools.map((tool, index) => {
                     const elevated = elevatedSet.has(tool);
                     return (
                       <li
@@ -208,6 +203,16 @@ export function SkillReviewDecision({
           )}
         </section>
 
+        {!analysis.consistentForApproval ? (
+          <p
+            className="rounded-[11px] border border-app-warning/50 bg-app-surface-soft px-3 py-2 text-[11.5px] leading-4 text-app-warning [overflow-wrap:anywhere]"
+            data-testid="skill-confirm-incomplete-warning"
+            role="alert"
+          >
+            {t(skillReviewGuardMessages.approvalBlocked)}
+          </p>
+        ) : null}
+
         <ApprovalDetails
           open={open}
           onOpenChange={onOpenChange}
@@ -228,8 +233,13 @@ export function SkillReviewDecision({
             <dt className="text-app-muted">
               {t(skillReviewMessages.skillFieldFiles)}
             </dt>
-            <dd className="min-w-0 text-app-ink">
-              {t(cardsMessages.fileCount, { count: fileCount })}
+            <dd
+              className="min-w-0 text-app-ink"
+              data-testid="skill-confirm-files"
+            >
+              {analysis.fileCount !== null
+                ? t(cardsMessages.fileCount, { count: analysis.fileCount })
+                : "—"}
             </dd>
             <dt className="text-app-muted">
               {t(skillReviewMessages.skillFieldDigest)}
@@ -238,31 +248,21 @@ export function SkillReviewDecision({
               className="min-w-0 font-mono text-[11px] text-app-muted [overflow-wrap:anywhere]"
               data-testid="skill-confirm-digest"
             >
-              {digestDisplay}
+              {analysis.digestDisplay}
             </dd>
           </dl>
         </ApprovalDetails>
       </div>
 
       <ApprovalFooter
-        decision={decision}
-        words={
-          isInstall
-            ? {
-                approve: skillReviewMessages.installSkill,
-                approved: skillReviewMessages.installedSkill,
-                deny: skillReviewMessages.dontInstallSkill,
-                denied: skillReviewMessages.notInstalledSkill,
-                running: skillReviewMessages.installingSkill,
-              }
-            : {
-                approve: skillReviewMessages.publishSkill,
-                approved: skillReviewMessages.publishedSkill,
-                deny: skillReviewMessages.dontPublishSkill,
-                denied: skillReviewMessages.notPublishedSkill,
-                running: skillReviewMessages.publishingSkill,
-              }
+        approveDisabled={!analysis.consistentForApproval}
+        approveDisabledReason={
+          analysis.consistentForApproval
+            ? undefined
+            : t(skillReviewGuardMessages.approvalBlockedHint)
         }
+        decision={decision}
+        words={footerWords}
       />
     </CardBox>
   );

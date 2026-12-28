@@ -106,7 +106,7 @@ function AgentExternalChannelsSectionBody({
   const allowAskerSubmittingRef = useRef(false);
   const createBindingSubmittingRef = useRef(false);
   const confirmSubmittingRef = useRef(false);
-  const toggleBindingInFlightIdsRef = useRef<Set<string>>(new Set());
+  const inFlightBindingIdsRef = useRef<Set<string>>(new Set());
   // Keep plaintext signing secret strictly in a short-lived ref instead of
   // TanStack Query MutationCache variables so secrets never persist in cache.
   const pendingSigningSecretRef = useRef<string | null>(null);
@@ -114,11 +114,11 @@ function AgentExternalChannelsSectionBody({
 
   useEffect(() => {
     mountedRef.current = true;
-    const toggleBindingInFlightIds = toggleBindingInFlightIdsRef.current;
+    const inFlightBindingIds = inFlightBindingIdsRef.current;
     return () => {
       mountedRef.current = false;
       pendingSigningSecretRef.current = null;
-      toggleBindingInFlightIds.clear();
+      inFlightBindingIds.clear();
     };
   }, []);
 
@@ -148,6 +148,9 @@ function AgentExternalChannelsSectionBody({
     useState<PendingDestructiveAction | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [busyBindingIds, setBusyBindingIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
 
   const errorText = (error: unknown) =>
     error instanceof Error && error.message.trim()
@@ -266,28 +269,42 @@ function AgentExternalChannelsSectionBody({
     onError: (error) => {
       setBindingError(errorText(error));
     },
-    onSettled: (_data, _error, variables) => {
-      toggleBindingInFlightIdsRef.current.delete(variables.bindingId);
-    },
   });
 
-  function handleToggleBinding(binding: ExternalChannelBinding) {
-    if (
-      toggleBinding.isPending ||
-      deleteBinding.isPending ||
-      toggleBindingInFlightIdsRef.current.has(binding.id)
-    ) {
+  function markBindingBusy(bindingId: string) {
+    inFlightBindingIdsRef.current.add(bindingId);
+    setBusyBindingIds((current) => {
+      const next = new Set(current);
+      next.add(bindingId);
+      return next;
+    });
+  }
+
+  function unmarkBindingBusy(bindingId: string) {
+    inFlightBindingIdsRef.current.delete(bindingId);
+    if (!mountedRef.current) return;
+    setBusyBindingIds((current) => {
+      if (!current.has(bindingId)) return current;
+      const next = new Set(current);
+      next.delete(bindingId);
+      return next;
+    });
+  }
+
+  async function handleToggleBinding(binding: ExternalChannelBinding) {
+    if (inFlightBindingIdsRef.current.has(binding.id)) {
       return;
     }
-    toggleBindingInFlightIdsRef.current.add(binding.id);
+    markBindingBusy(binding.id);
     try {
-      toggleBinding.mutate({
+      await toggleBinding.mutateAsync({
         bindingId: binding.id,
         enabled: !binding.enabled,
       });
-    } catch (error) {
-      toggleBindingInFlightIdsRef.current.delete(binding.id);
-      throw error;
+    } catch {
+      // Mutation onError populates bindingError.
+    } finally {
+      unmarkBindingBusy(binding.id);
     }
   }
 
@@ -337,6 +354,12 @@ function AgentExternalChannelsSectionBody({
   });
 
   function openConfirm(action: PendingDestructiveAction) {
+    if (
+      action.kind === "delete-binding" &&
+      inFlightBindingIdsRef.current.has(action.binding.id)
+    ) {
+      return;
+    }
     setConfirmError(null);
     setStatusNotice(null);
     setPendingConfirm(action);
@@ -351,7 +374,20 @@ function AgentExternalChannelsSectionBody({
     if (!pendingConfirm || confirmPending || confirmSubmittingRef.current) {
       return;
     }
+    if (
+      pendingConfirm.kind === "delete-binding" &&
+      inFlightBindingIdsRef.current.has(pendingConfirm.binding.id)
+    ) {
+      return;
+    }
     confirmSubmittingRef.current = true;
+    const lockedBindingId =
+      pendingConfirm.kind === "delete-binding"
+        ? pendingConfirm.binding.id
+        : null;
+    if (lockedBindingId) {
+      markBindingBusy(lockedBindingId);
+    }
     setConfirmError(null);
     try {
       switch (pendingConfirm.kind) {
@@ -369,6 +405,9 @@ function AgentExternalChannelsSectionBody({
       // Mutation onError populates the inline and dialog alert state.
     } finally {
       confirmSubmittingRef.current = false;
+      if (lockedBindingId) {
+        unmarkBindingBusy(lockedBindingId);
+      }
     }
   }
 
@@ -857,10 +896,10 @@ function AgentExternalChannelsSectionBody({
           bindings.map((binding) => (
             <BindingRow
               binding={binding}
-              busy={toggleBinding.isPending || deleteBinding.isPending}
+              busy={busyBindingIds.has(binding.id)}
               key={binding.id}
               onDelete={() => openConfirm({ kind: "delete-binding", binding })}
-              onToggle={() => handleToggleBinding(binding)}
+              onToggle={() => void handleToggleBinding(binding)}
             />
           ))
         )}

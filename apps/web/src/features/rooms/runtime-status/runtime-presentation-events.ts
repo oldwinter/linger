@@ -3,6 +3,13 @@ import type {
   TeamHubUsageUpdatedEvent,
 } from "@/features/teamhub/teamhub-types";
 
+import {
+  buildEventOrdinalSortKey,
+  compareEventOrdinalSortKeys,
+  normalizeEventOrdinalLabel,
+  type EventOrdinalSortKey,
+} from "./runtime-event-ordinal";
+
 type RuntimeEvent = TeamHubRuntimePresentationEventRecord["event"];
 
 export function latestRuntimeUsageEvent(
@@ -146,13 +153,14 @@ export interface RuntimeChatPresentation {
 
 type MutableActivity = RuntimeActivityPresentation & {
   readonly activityEntries: RuntimeActivityEntry[];
-  readonly startOrdinal: bigint;
+  readonly sortKey: EventOrdinalSortKey;
 };
 
 interface MutableSegment {
   activityIds: Set<string>;
+  implicit: boolean;
   marks: RuntimeStatusMark[];
-  messageId?: string;
+  messageIds: Set<string>;
   outputs: RuntimeOutputPresentation[];
   plan?: RuntimePlanPresentation;
   queueAhead?: number;
@@ -171,35 +179,37 @@ function asReadonlyArray<T>(
   return Array.isArray(value) ? value : [];
 }
 
-function normalizeSegmentId(
-  segmentId: unknown,
-  fallbackOrdinal: unknown,
-  currentSegmentId?: string,
-): string {
-  if (typeof segmentId === "string") {
-    const trimmed = segmentId.trim();
-    if (trimmed.length > 0) return trimmed;
-  }
-  if (currentSegmentId) return currentSegmentId;
-  const ordinal =
-    typeof fallbackOrdinal === "string" || typeof fallbackOrdinal === "number"
-      ? String(fallbackOrdinal).trim()
-      : "";
-  return ordinal ? `segment-fallback-${ordinal}` : "segment-fallback";
-}
-
-function parseEventOrdinal(ordinal: unknown, fallbackIndex: number): bigint {
-  if (typeof ordinal === "bigint") return ordinal;
-  if (typeof ordinal === "number" && Number.isSafeInteger(ordinal)) {
-    return BigInt(ordinal);
-  }
-  if (typeof ordinal === "string") {
-    const trimmed = ordinal.trim();
-    if (/^-?\d+$/.test(trimmed)) {
-      return BigInt(trimmed);
+function resolveSegmentIdentity(
+  record: TeamHubRuntimePresentationEventRecord,
+  recordIndex: number,
+  currentSegment: MutableSegment | undefined,
+): { readonly implicit: boolean; readonly segmentId: string } {
+  if (typeof record.segment_id === "string") {
+    const trimmed = record.segment_id.trim();
+    if (trimmed.length > 0) {
+      return { implicit: false, segmentId: trimmed };
     }
   }
-  return BigInt(fallbackIndex);
+  const canReuseImplicit =
+    currentSegment !== undefined &&
+    currentSegment.implicit &&
+    (!record.message_id ||
+      currentSegment.messageIds.size === 0 ||
+      currentSegment.messageIds.has(record.message_id));
+  if (canReuseImplicit) {
+    return { implicit: true, segmentId: currentSegment.segmentId };
+  }
+  const ordinalLabel = normalizeEventOrdinalLabel(
+    record.event_ordinal,
+    recordIndex,
+  );
+  return {
+    implicit: true,
+    segmentId:
+      ordinalLabel === `fallback-${recordIndex}`
+        ? `segment-fallback-${recordIndex}`
+        : `segment-fallback-${ordinalLabel}`,
+  };
 }
 
 export function projectRuntimeChatPresentation(
@@ -221,6 +231,7 @@ export function projectRuntimeChatPresentation(
     | "waiting_background"
     | undefined;
   let currentTitle: string | undefined;
+  let lastValidOrdinal: bigint | undefined;
   let latestUsage: TeamHubUsageUpdatedEvent | undefined;
   let segment: MutableSegment | undefined;
 
@@ -230,11 +241,7 @@ export function projectRuntimeChatPresentation(
       .map((activityId) => activities.get(activityId))
       .filter((activity): activity is MutableActivity => Boolean(activity))
       .sort((left, right) =>
-        left.startOrdinal < right.startOrdinal
-          ? -1
-          : left.startOrdinal > right.startOrdinal
-            ? 1
-            : 0,
+        compareEventOrdinalSortKeys(left.sortKey, right.sortKey),
       )
       .map((activity) => ({
         activityId: activity.activityId,
@@ -285,14 +292,16 @@ export function projectRuntimeChatPresentation(
       ...(segment.plan === undefined ? {} : { plan: segment.plan }),
       type: "status",
     });
-    if (segment.messageId && !placedMessageIds.has(segment.messageId)) {
-      placedMessageIds.add(segment.messageId);
-      items.push({
-        key: `output:${segment.segmentId}:${segment.messageId}`,
-        messageId: segment.messageId,
-        segmentId: segment.segmentId,
-        type: "message",
-      });
+    for (const messageId of segment.messageIds) {
+      if (!placedMessageIds.has(messageId)) {
+        placedMessageIds.add(messageId);
+        items.push({
+          key: `output:${segment.segmentId}:${messageId}`,
+          messageId,
+          segmentId: segment.segmentId,
+          type: "message",
+        });
+      }
     }
     segment = undefined;
   };
@@ -301,12 +310,8 @@ export function projectRuntimeChatPresentation(
     record: TeamHubRuntimePresentationEventRecord,
     fallbackIndex: number,
   ): MutableSegment => {
-    const normalizedSegmentId = normalizeSegmentId(
-      record.segment_id,
-      record.event_ordinal ?? fallbackIndex,
-      segment?.segmentId,
-    );
-    if (segment !== undefined && segment.segmentId === normalizedSegmentId) {
+    const resolved = resolveSegmentIdentity(record, fallbackIndex, segment);
+    if (segment !== undefined && segment.segmentId === resolved.segmentId) {
       return segment;
     }
     flushSegment();
@@ -316,10 +321,12 @@ export function projectRuntimeChatPresentation(
           .filter((activity) => activity.outcome === undefined)
           .map((activity) => activity.activityId),
       ),
+      implicit: resolved.implicit,
       ...(currentPlan === undefined ? {} : { plan: currentPlan }),
       marks: [],
+      messageIds: new Set<string>(),
       outputs: [],
-      segmentId: normalizedSegmentId,
+      segmentId: resolved.segmentId,
       ...(currentQueueAhead === undefined
         ? {}
         : { queueAhead: currentQueueAhead }),
@@ -336,6 +343,12 @@ export function projectRuntimeChatPresentation(
     if (!record || !event || typeof event.type !== "string") {
       continue;
     }
+    const ordinalInfo = buildEventOrdinalSortKey(
+      record.event_ordinal,
+      recordIndex,
+      lastValidOrdinal,
+    );
+    lastValidOrdinal = ordinalInfo.nextLastValidOrdinal;
     if (event.type === "usage.updated") {
       latestUsage = event;
       continue;
@@ -383,13 +396,12 @@ export function projectRuntimeChatPresentation(
         selected.terminalOutcome = undefined;
         selected.failure = undefined;
         if (event.status === "thinking") {
-          const thinkingKeyOrdinal =
-            typeof record.event_ordinal === "string" &&
-            record.event_ordinal.trim().length > 0
-              ? record.event_ordinal
-              : String(recordIndex);
+          const thinkingKey =
+            ordinalInfo.validOrdinal !== undefined
+              ? `thinking:${ordinalInfo.validOrdinal.toString()}`
+              : `thinking:fallback:${recordIndex}`;
           selected.marks.push({
-            key: `thinking:${thinkingKeyOrdinal}`,
+            key: thinkingKey,
             ...(currentTitle === undefined ? {} : { title: currentTitle }),
             type: "thinking",
           });
@@ -442,7 +454,7 @@ export function projectRuntimeChatPresentation(
         ...(event.progress === undefined
           ? {}
           : { progress: { ...event.progress } }),
-        startOrdinal: parseEventOrdinal(record.event_ordinal, recordIndex),
+        sortKey: ordinalInfo.sortKey,
         title: event.title,
       });
       selected.activityIds.add(event.activity_id);
@@ -503,7 +515,9 @@ export function projectRuntimeChatPresentation(
         kind: event.output_kind,
         outputId: event.output_id,
       });
-      if (record.message_id) selected.messageId ??= record.message_id;
+      if (record.message_id) {
+        selected.messageIds.add(record.message_id);
+      }
     }
   }
 

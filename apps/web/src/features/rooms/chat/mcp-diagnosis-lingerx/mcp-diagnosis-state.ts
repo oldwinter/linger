@@ -4,6 +4,10 @@ import type {
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
 } from "@/features/teamhub/teamhub-types";
+import {
+  normalizeEventOrdinalLabel,
+  sortRecordsByEventOrdinal,
+} from "@/features/rooms/runtime-status/runtime-event-ordinal";
 
 export type McpFailureReason =
   components["schemas"]["AgentRuntimeMcpFailureReason"];
@@ -105,11 +109,7 @@ function summarizeRunMcpDiagnosisEvents(
     return EMPTY_PER_RUN_SUMMARY;
   }
 
-  const orderedRecords = [...records].sort((left, right) => {
-    const a = BigInt(left.event_ordinal);
-    const b = BigInt(right.event_ordinal);
-    return a < b ? -1 : a > b ? 1 : 0;
-  });
+  const orderedRecords = sortRecordsByEventOrdinal(records);
 
   let runHasDegraded = false;
   let runCleared = false;
@@ -117,9 +117,10 @@ function summarizeRunMcpDiagnosisEvents(
     | { readonly diagnosis: McpDiagnosis; readonly ordinal: string }
     | undefined;
 
-  for (const record of orderedRecords) {
-    const { event } = record;
-    if (event.type !== "status.changed") continue;
+  for (let index = 0; index < orderedRecords.length; index += 1) {
+    const record = orderedRecords[index];
+    const event = record?.event;
+    if (!record || !event || event.type !== "status.changed") continue;
     if (event.status === "stopped") {
       const failureDiag =
         event.outcome === "failed" ? event.failure?.mcp_diagnosis : undefined;
@@ -131,7 +132,7 @@ function summarizeRunMcpDiagnosisEvents(
         runCleared = false;
         latestDegraded = {
           diagnosis: failureDiag,
-          ordinal: record.event_ordinal,
+          ordinal: normalizeEventOrdinalLabel(record.event_ordinal, index),
         };
       } else if (event.outcome === "completed" && !runHasDegraded) {
         runCleared = true;
@@ -148,7 +149,10 @@ function summarizeRunMcpDiagnosisEvents(
     } else if (diag.status === "degraded" && (diag.servers?.length ?? 0) > 0) {
       runHasDegraded = true;
       runCleared = false;
-      latestDegraded = { diagnosis: diag, ordinal: record.event_ordinal };
+      latestDegraded = {
+        diagnosis: diag,
+        ordinal: normalizeEventOrdinalLabel(record.event_ordinal, index),
+      };
     }
   }
 

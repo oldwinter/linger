@@ -747,4 +747,141 @@ describe("AgentExternalChannelsSection", () => {
       await screen.findByRole("button", { name: "Enable Enterprise Slack" }),
     ).toBeVisible();
   });
+
+  it("keeps Binding A Toggle and Remove disabled while A PATCH is pending even after concurrent Binding B settles first (real TanStack Query + StrictMode)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const stateById: Record<string, boolean> = {
+      "binding-a": false,
+      "binding-b": false,
+    };
+    const resolvers = new Map<string, () => void>();
+    const patchCounts: Record<string, number> = {
+      "binding-a": 0,
+      "binding-b": 0,
+    };
+    let deleteCalls = 0;
+
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+        () => ({
+          items: [
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled: stateById["binding-a"]!,
+              id: "binding-a",
+              provider: "slack" as const,
+              relay_route_id: "route-a",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "T_ALPHA",
+              workspace_name: "Alpha Team",
+            },
+            {
+              agent_id: "agent-codex",
+              created_at: "2026-12-01T00:00:00Z",
+              credentials: { has_signing_secret: true },
+              enabled: stateById["binding-b"]!,
+              id: "binding-b",
+              provider: "github" as const,
+              relay_route_id: "route-b",
+              tenant_id: runtime.seed.tenant.id,
+              updated_at: "2026-12-01T00:00:00Z",
+              workspace_id: "org/beta",
+              workspace_name: "Beta Org",
+            },
+          ],
+        }),
+      )
+      .on(
+        "PATCH",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+        async ({ params }) => {
+          const id = params.bindingId!;
+          patchCounts[id] = (patchCounts[id] ?? 0) + 1;
+          await new Promise<void>((resolve) => {
+            resolvers.set(id, resolve);
+          });
+          stateById[id] = !stateById[id];
+          return {
+            agent_id: "agent-codex",
+            created_at: "2026-12-01T00:00:00Z",
+            credentials: { has_signing_secret: true },
+            enabled: stateById[id],
+            id,
+            provider: id === "binding-a" ? "slack" : "github",
+            relay_route_id: id === "binding-a" ? "route-a" : "route-b",
+            tenant_id: runtime.seed.tenant.id,
+            updated_at: "2026-12-01T00:00:00Z",
+            workspace_id: id === "binding-a" ? "T_ALPHA" : "org/beta",
+            workspace_name: id === "binding-a" ? "Alpha Team" : "Beta Org",
+          };
+        },
+      )
+      .on(
+        "DELETE",
+        "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+        () => {
+          deleteCalls += 1;
+          return { ok: true };
+        },
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentExternalChannelsSection
+              agentId="agent-codex"
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const toggleA = await screen.findByRole("button", {
+      name: "Enable Alpha Team",
+    });
+    const toggleB = screen.getByRole("button", { name: "Enable Beta Org" });
+    const removeA = screen.getByRole("button", {
+      name: "Disconnect Alpha Team",
+    });
+
+    // Fire toggles for both A and B in the same turn.
+    fireEvent.click(toggleA);
+    fireEvent.click(toggleB);
+    await waitFor(() => {
+      expect(patchCounts["binding-a"]).toBe(1);
+      expect(patchCounts["binding-b"]).toBe(1);
+    });
+
+    // Resolve B first -> B unlocks, while A's Toggle AND Remove MUST remain disabled!
+    resolvers.get("binding-b")?.();
+    expect(
+      await screen.findByRole("button", { name: "Disable Beta Org" }),
+    ).not.toBeDisabled();
+    expect(toggleA).toBeDisabled();
+    expect(removeA).toBeDisabled();
+
+    // Attempting to click Remove A while A's PATCH is pending does not open confirm or DELETE.
+    fireEvent.click(removeA);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(deleteCalls).toBe(0);
+
+    // Resolve A -> A unlocks cleanly.
+    resolvers.get("binding-a")?.();
+    expect(
+      await screen.findByRole("button", { name: "Disable Alpha Team" }),
+    ).not.toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Disconnect Alpha Team" }),
+    ).not.toBeDisabled();
+  });
 });
