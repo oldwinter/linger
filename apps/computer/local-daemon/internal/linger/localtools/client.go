@@ -801,15 +801,32 @@ func (c *mcpClient) requestWithObserve(ctx context.Context, method string, param
 		return nil, err
 	}
 	select {
-	case response := <-reply:
-		if len(response.Error) > 0 && string(response.Error) != "null" {
-			if method == "tools/call" {
-				return nil, errors.Join(errOutcomeUnknown, errors.New("local MCP server failed without a tool completion receipt"))
+	case response, ok := <-reply:
+		if !ok {
+			baseErr := errors.Join(errOutcomeUnknown, io.ErrClosedPipe)
+			if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+				return nil, errors.Join(baseErr, cancelErr)
 			}
-			return nil, errors.New("local MCP server rejected the request")
+			return nil, baseErr
+		}
+		if len(response.Error) > 0 && string(response.Error) != "null" {
+			var baseErr error
+			if method == "tools/call" {
+				baseErr = errors.Join(errOutcomeUnknown, errors.New("local MCP server failed without a tool completion receipt"))
+			} else {
+				baseErr = errors.New("local MCP server rejected the request")
+			}
+			if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+				return nil, errors.Join(baseErr, cancelErr)
+			}
+			return nil, baseErr
 		}
 		if len(response.Result) == 0 {
-			return nil, errors.Join(errOutcomeUnknown, errors.New("missing local MCP response"))
+			baseErr := errors.Join(errOutcomeUnknown, errors.New("missing local MCP response"))
+			if cancelErr := ctxCancelErr(ctx); cancelErr != nil {
+				return nil, errors.Join(baseErr, cancelErr)
+			}
+			return nil, baseErr
 		}
 		if runObserve && method == "tools/call" {
 			if observe := c.getObserve(); observe != nil {
@@ -821,8 +838,13 @@ func (c *mcpClient) requestWithObserve(ctx context.Context, method string, param
 		return nil, errors.Join(errOutcomeUnknown, ctxCancelErr(ctx))
 	case <-c.done:
 		select {
-		case response := <-reply:
-			if len(response.Result) > 0 {
+		case response, ok := <-reply:
+			if ok && (len(response.Error) == 0 || string(response.Error) == "null") && len(response.Result) > 0 {
+				if runObserve && method == "tools/call" {
+					if observe := c.getObserve(); observe != nil {
+						observe(params, response.Result)
+					}
+				}
 				return response.Result, nil
 			}
 		default:

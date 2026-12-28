@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -77,6 +78,7 @@ func newInterruptibleWindowsStdinPipe() (stdinW *os.File, stdinR *os.File, err e
 		0,
 		sa,
 	)
+	runtime.KeepAlive(sd)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create MCP stdin named pipe: %w", err)
 	}
@@ -86,24 +88,11 @@ func newInterruptibleWindowsStdinPipe() (stdinW *os.File, stdinR *os.File, err e
 		}
 	}()
 
-	ev, err := windows.CreateEvent(nil, 1, 0, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create MCP stdin pipe connect event: %w", err)
-	}
-	defer func() {
-		_ = windows.CloseHandle(ev)
-	}()
-
-	var ov windows.Overlapped
-	ov.HEvent = ev
-	connErr := windows.ConnectNamedPipe(server, &ov)
-	if connErr != nil && !errors.Is(connErr, windows.ERROR_IO_PENDING) {
-		return nil, nil, fmt.Errorf("listen on MCP stdin named pipe: %w", connErr)
-	}
-
-	// Open the synchronous client read end immediately while the single-instance
-	// pipe is listening. Keep bInheritHandle=0; Go's syscall.StartProcess
-	// duplicates cmd.Stdin into PROC_THREAD_ATTRIBUTE_HANDLE_LIST for the child.
+	// A newly created single-instance named pipe is already in the listening
+	// state, so opening the synchronous client read end transitions the server
+	// handle directly to connected with no pending OVERLAPPED call. Keep
+	// bInheritHandle=0; Go's syscall.StartProcess duplicates cmd.Stdin into
+	// PROC_THREAD_ATTRIBUTE_HANDLE_LIST for the child.
 	client, err := windows.CreateFile(
 		nameUTF16,
 		windows.GENERIC_READ,
@@ -114,11 +103,6 @@ func newInterruptibleWindowsStdinPipe() (stdinW *os.File, stdinR *os.File, err e
 		0,
 	)
 	if err != nil {
-		if errors.Is(connErr, windows.ERROR_IO_PENDING) {
-			_ = windows.CancelIoEx(server, &ov)
-			var ignored uint32
-			_ = windows.GetOverlappedResult(server, &ov, &ignored, true)
-		}
 		return nil, nil, fmt.Errorf("connect MCP stdin named pipe client: %w", err)
 	}
 	defer func() {
@@ -127,19 +111,19 @@ func newInterruptibleWindowsStdinPipe() (stdinW *os.File, stdinR *os.File, err e
 		}
 	}()
 
-	if errors.Is(connErr, windows.ERROR_IO_PENDING) {
-		var ignored uint32
-		if err := windows.GetOverlappedResult(server, &ov, &ignored, true); err != nil {
-			return nil, nil, fmt.Errorf("complete MCP stdin named pipe connect: %w", err)
-		}
-	}
-
-	// Only wrap server in os.NewFile after ConnectNamedPipe completes so no
-	// overlapped IRP is pending when os.NewFile associates server with IOCP.
 	w := os.NewFile(uintptr(server), pipeName)
+	if w == nil {
+		return nil, nil, errors.New("wrap MCP stdin named pipe server handle")
+	}
 	server = windows.InvalidHandle
+
 	r := os.NewFile(uintptr(client), pipeName)
+	if r == nil {
+		_ = w.Close()
+		return nil, nil, errors.New("wrap MCP stdin named pipe client handle")
+	}
 	client = windows.InvalidHandle
+
 	if err := w.SetWriteDeadline(time.Time{}); err != nil {
 		_ = w.Close()
 		_ = r.Close()

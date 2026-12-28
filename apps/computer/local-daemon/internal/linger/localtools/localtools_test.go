@@ -5338,3 +5338,237 @@ func TestMCPClientOverlappingCloseSharesSingleDeadline(t *testing.T) {
 		}
 	})
 }
+
+type testReplyRaceWriter struct {
+	onWrite func(p []byte)
+}
+
+func (w *testReplyRaceWriter) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(p)
+	}
+	return len(p), nil
+}
+
+func (w *testReplyRaceWriter) Close() error                     { return nil }
+func (w *testReplyRaceWriter) SetWriteDeadline(time.Time) error { return nil }
+
+func TestMCPClientRequestReplyRacingCustomCancelPreservesCause(t *testing.T) {
+	t.Parallel()
+	customPauseErr := errors.New("human takeover pause budget exceeded")
+
+	runCuaReadRace := func(t *testing.T, deliver func(ch chan rpcReply, id uint64), isReplyBranch func(error) bool) {
+		t.Helper()
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cancelCurrent context.CancelCauseFunc
+		var client *mcpClient
+		writer := &testReplyRaceWriter{
+			onWrite: func(p []byte) {
+				var req struct {
+					ID uint64 `json:"id"`
+				}
+				if err := json.Unmarshal(bytes.TrimSpace(p), &req); err != nil {
+					t.Errorf("unmarshal request: %v", err)
+					return
+				}
+				client.mu.Lock()
+				ch := client.pending[req.ID]
+				delete(client.pending, req.ID)
+				client.mu.Unlock()
+				if ch != nil {
+					deliver(ch, req.ID)
+				}
+				cancelCurrent(customPauseErr)
+			},
+		}
+		client = &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     writer,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    make(chan struct{}),
+			stop:      func() {},
+		}
+		t.Cleanup(func() { close(client.done); close(client.exited) })
+
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{
+			op:           op,
+			client:       client,
+			label:        "reply-race-read",
+			permitted:    true,
+			started:      true,
+			desktopCheck: func() error { return nil },
+		}
+		op.cua = c
+
+		sawReplyBranch := false
+		for i := 0; i < 256 && !sawReplyBranch; i++ {
+			ctx, cancelCause := context.WithCancelCause(t.Context())
+			cancelCurrent = cancelCause
+			_, callErr := c.call(ctx, "get_window_state", json.RawMessage(`{}`))
+			cancelCause(nil)
+
+			if !errors.Is(callErr, customPauseErr) || !errors.Is(callErr, context.Canceled) || !errors.Is(callErr, errOutcomeUnknown) {
+				t.Fatalf("iter=%d: call err = %v, want customPauseErr + context.Canceled + errOutcomeUnknown", i, callErr)
+			}
+			if journal.blocked() {
+				t.Fatalf("iter=%d: cancelled read-only CUA call falsely blocked action journal (err=%v)", i, callErr)
+			}
+			if isReplyBranch(callErr) {
+				sawReplyBranch = true
+			}
+		}
+		if !sawReplyBranch {
+			t.Fatal("did not observe reply branch winning select alongside ctx.Done")
+		}
+	}
+
+	t.Run("error_reply_racing_custom_cancel_cause", func(t *testing.T) {
+		t.Parallel()
+		runCuaReadRace(
+			t,
+			func(ch chan rpcReply, id uint64) {
+				ch <- rpcReply{ID: id, Error: json.RawMessage(`{"code":-32000,"message":"driver aborted"}`)}
+			},
+			func(err error) bool {
+				return strings.Contains(err.Error(), "local MCP server failed without a tool completion receipt")
+			},
+		)
+	})
+
+	t.Run("empty_reply_racing_custom_cancel_cause", func(t *testing.T) {
+		t.Parallel()
+		runCuaReadRace(
+			t,
+			func(ch chan rpcReply, id uint64) {
+				ch <- rpcReply{ID: id}
+			},
+			func(err error) bool {
+				return strings.Contains(err.Error(), "missing local MCP response")
+			},
+		)
+	})
+
+	t.Run("closed_reply_channel_racing_custom_cancel_cause", func(t *testing.T) {
+		t.Parallel()
+		runCuaReadRace(
+			t,
+			func(ch chan rpcReply, _ uint64) {
+				close(ch)
+			},
+			func(err error) bool {
+				return errors.Is(err, io.ErrClosedPipe)
+			},
+		)
+	})
+
+	t.Run("non_tool_error_reply_racing_custom_cancel_cause", func(t *testing.T) {
+		t.Parallel()
+		var cancelCurrent context.CancelCauseFunc
+		var client *mcpClient
+		writer := &testReplyRaceWriter{
+			onWrite: func(p []byte) {
+				var req struct {
+					ID uint64 `json:"id"`
+				}
+				if err := json.Unmarshal(bytes.TrimSpace(p), &req); err != nil {
+					t.Errorf("unmarshal request: %v", err)
+					return
+				}
+				client.mu.Lock()
+				ch := client.pending[req.ID]
+				delete(client.pending, req.ID)
+				client.mu.Unlock()
+				if ch != nil {
+					ch <- rpcReply{ID: req.ID, Error: json.RawMessage(`{"code":-32601,"message":"rejected"}`)}
+				}
+				cancelCurrent(customPauseErr)
+			},
+		}
+		client = &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     writer,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    make(chan struct{}),
+			stop:      func() {},
+		}
+		t.Cleanup(func() { close(client.done); close(client.exited) })
+
+		sawReplyBranch := false
+		for i := 0; i < 256 && !sawReplyBranch; i++ {
+			ctx, cancelCause := context.WithCancelCause(t.Context())
+			cancelCurrent = cancelCause
+			_, reqErr := client.request(ctx, "tools/list", map[string]any{})
+			cancelCause(nil)
+
+			if !errors.Is(reqErr, customPauseErr) || !errors.Is(reqErr, context.Canceled) {
+				t.Fatalf("iter=%d: tools/list err = %v, want customPauseErr + context.Canceled", i, reqErr)
+			}
+			if strings.Contains(reqErr.Error(), "local MCP server rejected the request") {
+				sawReplyBranch = true
+			}
+		}
+		if !sawReplyBranch {
+			t.Fatal("did not observe non-tool error reply branch winning select alongside ctx.Done")
+		}
+	})
+
+	t.Run("valid_reply_racing_custom_cancel_preserves_receipt", func(t *testing.T) {
+		t.Parallel()
+		var cancelCurrent context.CancelCauseFunc
+		var client *mcpClient
+		writer := &testReplyRaceWriter{
+			onWrite: func(p []byte) {
+				var req struct {
+					ID uint64 `json:"id"`
+				}
+				if err := json.Unmarshal(bytes.TrimSpace(p), &req); err != nil {
+					t.Errorf("unmarshal request: %v", err)
+					return
+				}
+				client.mu.Lock()
+				ch := client.pending[req.ID]
+				delete(client.pending, req.ID)
+				client.mu.Unlock()
+				if ch != nil {
+					ch <- rpcReply{ID: req.ID, Result: json.RawMessage(`{"content":[]}`)}
+				}
+				cancelCurrent(customPauseErr)
+			},
+		}
+		client = &mcpClient{
+			pending:   map[uint64]chan rpcReply{},
+			stdin:     writer,
+			writeSlot: make(chan struct{}, 1),
+			done:      make(chan struct{}),
+			exited:    make(chan struct{}),
+			stop:      func() {},
+		}
+		t.Cleanup(func() { close(client.done); close(client.exited) })
+
+		sawSuccess := false
+		for i := 0; i < 256 && !sawSuccess; i++ {
+			ctx, cancelCause := context.WithCancelCause(t.Context())
+			cancelCurrent = cancelCause
+			res, reqErr := client.request(ctx, "tools/call", map[string]any{"name": "click"})
+			cancelCause(nil)
+			if reqErr == nil {
+				if string(res) != `{"content":[]}` {
+					t.Fatalf("unexpected success payload: %s", res)
+				}
+				sawSuccess = true
+			} else if !errors.Is(reqErr, customPauseErr) || !errors.Is(reqErr, context.Canceled) || !errors.Is(reqErr, errOutcomeUnknown) {
+				t.Fatalf("iter=%d: cancel branch err = %v, want customPauseErr + Canceled + errOutcomeUnknown", i, reqErr)
+			}
+		}
+		if !sawSuccess {
+			t.Fatal("did not observe valid reply branch preserving receipt alongside ctx.Done")
+		}
+	})
+}
