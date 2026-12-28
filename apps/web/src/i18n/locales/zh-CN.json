@@ -5616,7 +5616,7 @@
     "rollbackReasonSchema": "本地数据库结构与上一版本不兼容，已禁用自动回滚以保护本地数据。",
     "rollbackReasonShell": "上一版本需要匹配不同版本的 LingerX 桌面端外壳，请从官方发布页下载对应安装包。",
     "rollbackReasonUnavailable": "当前安装方式暂不支持版本回滚。",
-    "rollbackReasonUnsafe": "当前版本包含数据库结构变更，为避免损坏数据，暂不支持自动回滚，请保持当前版本或从外部备份恢复。",
+    "rollbackReasonUnsafe": "无法确认回滚至本机保留的版本是否安全，已禁用自动回滚。请保留当前版本，或从外部备份恢复。",
     "rollbackReasonUpdateBusy": "请等待当前更新完成或取消后再执行回滚。",
     "rollbackRollingBack": "正在回滚…",
     "rollbackSafeBadge": "可安全回滚",

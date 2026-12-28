@@ -248,13 +248,21 @@ describe("DesktopUpdatesSettings", () => {
     );
   });
 
-  it("disables Version Rollback when rollbackSafe is false, shows manual recovery hint, and handles zh-CN copy cleanly", async () => {
-    await setLanguage("zh-CN");
-    const unsafeReport: DesktopUpdateGuardReport = {
-      currentVersion: "0.4.0",
-      shellVersion: "0.4.0",
+  async function showDisabledRollback(
+    rollback: DesktopUpdateGuardReport["rollback"],
+  ) {
+    const report: DesktopUpdateGuardReport = {
+      currentVersion: "0.15.0",
+      shellVersion: "0.15.0",
       channel: "stable",
-      upgradedFrom: "0.3.9",
+      upgradedFrom: "0.12.0",
+      lastInstall: {
+        version: "0.15.0",
+        previousVersion: "0.12.0",
+        installedAt: "2026-12-27T12:00:00Z",
+        forced: false,
+        interruptedRuns: 0,
+      },
       daemonTelemetry: {
         attached: false,
         detachedDaemonsKept: 0,
@@ -262,14 +270,7 @@ describe("DesktopUpdatesSettings", () => {
         pendingBinaryRotation: false,
         autoResumedTasks: 0,
       },
-      rollback: {
-        available: false,
-        rollbackSafe: false,
-        targetVersion: "0.3.9",
-        bundleVerified: true,
-        reason: "rollback_unsafe",
-        manualRecoveryHint: "Restore manually from an external backup.",
-      },
+      rollback,
       history: null as unknown as [],
     };
     const rollbackToPreviousVersion = vi.fn();
@@ -281,7 +282,7 @@ describe("DesktopUpdatesSettings", () => {
       },
       update: {
         getState: vi.fn(async () => ({ kind: "idle" })),
-        getGuardReport: vi.fn(async () => unsafeReport),
+        getGuardReport: async () => report,
         rollbackToPreviousVersion,
       },
     };
@@ -291,23 +292,118 @@ describe("DesktopUpdatesSettings", () => {
     const rollbackBtn = await screen.findByTestId(
       "desktop-updates-rollback-btn",
     );
-    expect(rollbackBtn).toBeDisabled();
-    expect(
-      screen.getByTestId("desktop-updates-rollback-badge"),
-    ).toHaveTextContent(zhCN.desktopUpdatesSettings.rollbackUnavailableBadge);
-    expect(
-      screen.getByTestId("desktop-updates-rollback-disabled-reason"),
-    ).toHaveTextContent(zhCN.desktopUpdatesSettings.rollbackReasonUnsafe);
-    // Must NEVER leak hardcoded English main-process manualRecoveryHint underneath zh-CN copy.
-    expect(
-      screen.getByTestId("desktop-updates-rollback-disabled-reason"),
-    ).not.toHaveTextContent("Restore manually from an external backup.");
-    expect(screen.getByTestId("desktop-updates-history")).toHaveTextContent(
-      zhCN.desktopUpdatesSettings.historyEmpty,
-    );
-    expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+    return { rollbackBtn, rollbackToPreviousVersion };
+  }
 
-    // Verify canonical glossary terms and zero exclamation marks in all settings copy.
+  describe.each(["en", "zh-CN"] as const)(
+    "disabled rollback in %s",
+    (language) => {
+      // Either release (or both) can fail the safety check before the epoch check.
+      // The bridge reports one reason, not the individual safety flags.
+      it.each([
+        ["rollback_unsafe", 1047, "0.8.0", false],
+        ["rollback_unsafe", 1047, "0.8.0", true],
+        ["rollback_unsafe", 1046, "0.8.0", false],
+        ["rollback_unsafe", 1047, undefined, false],
+        ["schema_incompatible", 1046, "0.8.0", false],
+        ["schema_incompatible", 1046, undefined, false],
+      ] as const)(
+        "explains %s with epoch %i, target %s and bundleVerified=%s",
+        async (reason, targetDbSchemaEpoch, targetVersion, bundleVerified) => {
+          await setLanguage(language);
+          const zh = language === "zh-CN";
+          const { rollbackBtn, rollbackToPreviousVersion } =
+            await showDisabledRollback({
+              available: false,
+              rollbackSafe: false,
+              ...(targetVersion ? { targetVersion } : {}),
+              currentDbSchemaEpoch: 1047,
+              targetDbSchemaEpoch,
+              bundleVerified,
+              reason,
+              manualRecoveryHint: "Restore manually from an external backup.",
+            });
+          expect(rollbackBtn).toBeDisabled();
+          expect(
+            screen.getByTestId("desktop-updates-rollback-badge"),
+          ).toHaveTextContent(
+            zh
+              ? zhCN.desktopUpdatesSettings.rollbackUnavailableBadge
+              : "Rollback unavailable",
+          );
+          const explanation = screen.getByTestId(
+            "desktop-updates-rollback-disabled-reason",
+          );
+          expect(explanation).toBeVisible();
+          expect(rollbackBtn).toHaveAccessibleDescription(
+            explanation.textContent,
+          );
+          expect(explanation).not.toHaveTextContent(
+            "Restore manually from an external backup.",
+          );
+          expect(
+            screen.getByTestId("desktop-update-time-machine"),
+          ).toHaveTextContent("0.12.0");
+          expect(
+            screen.getByTestId("desktop-updates-rollback-card"),
+          ).not.toHaveTextContent("0.12.0");
+          if (targetVersion) {
+            expect(rollbackBtn).toHaveAccessibleName(
+              zh ? "\u56de\u6eda\u81f3 0.8.0" : "Roll back to 0.8.0",
+            );
+            expect(explanation).toHaveTextContent(targetVersion);
+          } else {
+            expect(rollbackBtn).toHaveAccessibleName(
+              zh
+                ? zhCN.desktopUpdatesSettings.rollbackButton
+                : "Version Rollback",
+            );
+            if (zh && reason === "rollback_unsafe")
+              expect(explanation).toHaveTextContent(
+                zhCN.desktopUpdatesSettings.rollbackReasonUnsafe,
+              );
+            expect(explanation).not.toHaveTextContent(/\d+\.\d+\.\d+/);
+          }
+          if (reason === "rollback_unsafe") {
+            expect(explanation).toHaveTextContent(
+              zh
+                ? /\u5df2\u7981\u7528\u81ea\u52a8\u56de\u6eda/
+                : /Automatic rollback.*disabled/,
+            );
+            expect(explanation).not.toHaveTextContent(
+              /database|schema|\u6570\u636e\u5e93/i,
+            );
+            expect(explanation).toHaveTextContent(
+              zh
+                ? /\u65e0\u6cd5\u786e\u8ba4.*\u5b89\u5168/
+                : /can’t confirm it’s safe/,
+            );
+            expect(explanation).toHaveTextContent(
+              zh
+                ? /\u5f53\u524d\u7248\u672c.*\u5916\u90e8\u5907\u4efd\u6062\u590d/
+                : /Keep the current version or restore from an external backup/,
+            );
+          } else {
+            expect(explanation).toHaveTextContent(
+              zh
+                ? /\u6570\u636e\u5e93.*\u4e0d\u517c\u5bb9/
+                : /database is incompatible/,
+            );
+          }
+          expect(
+            screen.getByTestId("desktop-updates-history"),
+          ).toHaveTextContent(
+            zh
+              ? zhCN.desktopUpdatesSettings.historyEmpty
+              : "No automatic rollbacks recorded.",
+          );
+          expect(rollbackToPreviousVersion).not.toHaveBeenCalled();
+        },
+      );
+    },
+  );
+
+  it("uses canonical glossary terms and no exclamation marks in settings copy", () => {
     expect(desktopUpdatesSettingsMessages.rollbackTitle.source).toBe(
       "Version Rollback",
     );
