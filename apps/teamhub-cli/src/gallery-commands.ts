@@ -313,13 +313,16 @@ export const galleryCommandDefinitions: readonly CommandDefinition[] = [
       "--origin": {
         description:
           "Filter by image origin: all (default), generated, or uploaded.",
+        rejectLeadingHyphen: true,
       },
       "--room-id": {
         description: "Optional Room ID filter.",
+        rejectLeadingHyphen: true,
       },
       "--query": {
         description:
           "Optional filename or room search substring (up to 200 characters).",
+        rejectLeadingHyphen: true,
       },
       "--hidden-only": {
         description:
@@ -328,9 +331,11 @@ export const galleryCommandDefinitions: readonly CommandDefinition[] = [
       },
       "--limit": {
         description: "Maximum images per page (1-100, default 30).",
+        rejectLeadingHyphen: true,
       },
       "--cursor": {
         description: "Opaque pagination cursor returned by a previous page.",
+        rejectLeadingHyphen: true,
       },
     },
     examples: [
@@ -757,13 +762,16 @@ export const galleryCommandDefinitions: readonly CommandDefinition[] = [
       "--origin": {
         description:
           "Optional origin scope to soft-hide: all (default), generated, or uploaded.",
+        rejectLeadingHyphen: true,
       },
       "--room-id": {
         description: "Optional Room ID scope to soft-hide.",
+        rejectLeadingHyphen: true,
       },
       "--rationale": {
         description:
           "Optional reason displayed on the Sponsor's confirmation card (1-240 characters).",
+        rejectLeadingHyphen: true,
       },
       ...dryRunCommandOptions,
     },

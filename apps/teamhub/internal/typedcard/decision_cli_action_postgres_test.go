@@ -14,6 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/platform/migrations"
 	testdb "github.com/simplexai-labs/linger/apps/teamhub/tests/testsupport/database"
 )
@@ -190,5 +192,56 @@ func TestCliActionConfirmationReplayStatusExpiryAndSecondKeyPostgres(t *testing.
 	var totalDecisions int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM decisions WHERE tenant_id = $1`, tenantID).Scan(&totalDecisions); err != nil || totalDecisions != 2 {
 		t.Fatalf("total decisions=%d err=%v want 2", totalDecisions, err)
+	}
+
+	// 7. Cross-tier operation_id conflict between Tier B *document.Service writes and Tier C gallery.clear (P2-1):
+	docSvc := document.New(pool)
+
+	// (a) Tier B restore-all commits op_cross_pg_1 -> Tier C gallery.clear with op_cross_pg_1 MUST fail ErrIdempotencyConflict.
+	if _, err := docSvc.RestoreAllAgentGallery(ctx, document.RestoreAllAgentGalleryInput{
+		AccountID:   accountID,
+		TenantID:    tenantID,
+		OperationID: "op_cross_pg_1",
+	}); err != nil {
+		t.Fatalf("Tier B RestoreAllAgentGallery(op_cross_pg_1): %v", err)
+	}
+	cmdCross1, hashCross1 := makeCmd("generated", "galv1:33333333333333333333333333333333")
+	sharedKey1 := idempotency.AccountKey(accountID, document.GalleryAgentIdempotencyOperation(tenantID), "op_cross_pg_1")
+	cmdCross1.SharedIdempotencyKey = &sharedKey1
+	if _, err := svc.CreateDecision(ctx, roomID, agentMgmtID, "op_cross_pg_1", hashCross1, cmdCross1); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("Tier C after Tier B same operation_id err=%v want ErrIdempotencyConflict", err)
+	}
+
+	// (b) Tier C gallery.clear commits op_cross_pg_2 -> Tier B restore-all with op_cross_pg_2 MUST fail document.ErrIdempotencyConflict.
+	cmdCross2, hashCross2 := makeCmd("generated", "galv1:44444444444444444444444444444444")
+	sharedKey2 := idempotency.AccountKey(accountID, document.GalleryAgentIdempotencyOperation(tenantID), "op_cross_pg_2")
+	cmdCross2.SharedIdempotencyKey = &sharedKey2
+	cCross2, err := svc.CreateDecision(ctx, roomID, agentMgmtID, "op_cross_pg_2", hashCross2, cmdCross2)
+	if err != nil || cCross2.DecisionID == "" {
+		t.Fatalf("Tier C CreateDecision(op_cross_pg_2): res=%+v err=%v", cCross2, err)
+	}
+	if _, err := docSvc.RestoreAllAgentGallery(ctx, document.RestoreAllAgentGalleryInput{
+		AccountID:   accountID,
+		TenantID:    tenantID,
+		OperationID: "op_cross_pg_2",
+	}); !errors.Is(err, document.ErrIdempotencyConflict) {
+		t.Fatalf("Tier B restore-all after Tier C same operation_id err=%v want document.ErrIdempotencyConflict", err)
+	}
+
+	// (c) Second operation_id op_cross_pg_3 reusing pending card cCross2 ALSO binds the shared key,
+	// so Tier B restore-all with op_cross_pg_3 fails with document.ErrIdempotencyConflict.
+	cmdCross3 := cmdCross2
+	sharedKey3 := idempotency.AccountKey(accountID, document.GalleryAgentIdempotencyOperation(tenantID), "op_cross_pg_3")
+	cmdCross3.SharedIdempotencyKey = &sharedKey3
+	cCross3, err := svc.CreateDecision(ctx, roomID, agentMgmtID, "op_cross_pg_3", hashCross2, cmdCross3)
+	if err != nil || !cCross3.Replay || cCross3.DecisionID != cCross2.DecisionID {
+		t.Fatalf("Tier C second-key reuse(op_cross_pg_3): res=%+v err=%v", cCross3, err)
+	}
+	if _, err := docSvc.RestoreAllAgentGallery(ctx, document.RestoreAllAgentGalleryInput{
+		AccountID:   accountID,
+		TenantID:    tenantID,
+		OperationID: "op_cross_pg_3",
+	}); !errors.Is(err, document.ErrIdempotencyConflict) {
+		t.Fatalf("Tier B restore-all after Tier C second-key reuse err=%v want document.ErrIdempotencyConflict", err)
 	}
 }

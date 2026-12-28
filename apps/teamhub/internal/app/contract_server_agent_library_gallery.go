@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
@@ -25,6 +26,34 @@ const (
 	cliActionCodeGalleryClear     = "gallery.clear"
 	agentGalleryMaxCursorBytes    = 1024
 	agentGalleryMaxRationaleRunes = 240
+)
+
+var (
+	agentGalleryHideAllowedFields = map[string]struct{}{
+		"document_version_id":    {},
+		"dry_run":                {},
+		"expected_state_version": {},
+		"operation_id":           {},
+	}
+	agentGalleryRestoreAllowedFields = map[string]struct{}{
+		"document_version_id":    {},
+		"dry_run":                {},
+		"expected_state_version": {},
+		"operation_id":           {},
+	}
+	agentGalleryRestoreAllAllowedFields = map[string]struct{}{
+		"dry_run":                {},
+		"expected_state_version": {},
+		"operation_id":           {},
+	}
+	agentGalleryClearAllowedFields = map[string]struct{}{
+		"origin":                 {},
+		"room_id":                {},
+		"rationale":              {},
+		"dry_run":                {},
+		"expected_state_version": {},
+		"operation_id":           {},
+	}
 )
 
 type agentLibraryGalleryService interface {
@@ -77,11 +106,14 @@ func (a *App) registerLibraryGalleryCliActionHandlers() {
 	_ = a.cliActions.Register(cliActionCodeGalleryClear, a.galleryClearExecutor())
 }
 
-// decodeAgentGalleryJSONObject enforces that a gallery POST body is a single
-// JSON object (rejecting top-level null, arrays, primitives, or empty bodies),
-// rejects explicit null values for any present field, rejects forbidden
-// execution-authority claims, rejects unknown fields, and rejects NUL bytes.
-func (a *App) decodeAgentGalleryJSONObject(c *gin.Context, target any) bool {
+// decodeAgentGalleryJSONObject enforces strict token-level JSON object parsing:
+// requires a single top-level `{...}` object (rejecting top-level null, arrays,
+// primitives, empty bodies, or trailing tokens), rejects any duplicate key,
+// rejects any unknown or wrong-case key outside allowedKeys, rejects explicit
+// JSON null on EVERY occurrence (never allowing a later duplicate key to mask
+// an earlier null), rejects forbidden execution-authority claims, and rejects
+// NUL bytes and invalid UTF-8.
+func (a *App) decodeAgentGalleryJSONObject(c *gin.Context, allowedKeys map[string]struct{}, target any) bool {
 	if c.Request == nil || c.Request.Body == nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must be a JSON object")
 		return false
@@ -101,35 +133,78 @@ func (a *App) decodeAgentGalleryJSONObject(c *gin.Context, target any) bool {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body contains invalid characters")
 		return false
 	}
-	rawDec := json.NewDecoder(bytes.NewReader(data))
-	var raw map[string]json.RawMessage
-	if err := rawDec.Decode(&raw); err != nil || raw == nil {
+	tokDec := json.NewDecoder(bytes.NewReader(data))
+	openTok, err := tokDec.Token()
+	if err != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must be a JSON object")
 		return false
 	}
-	if err := rawDec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must contain one JSON object")
+	if delim, ok := openTok.(json.Delim); !ok || delim != '{' {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must be a JSON object")
 		return false
 	}
-	if claim := agentExecutionClaim(raw); claim != "" {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Agent commands cannot supply execution authority: "+claim)
-		return false
-	}
-	for key, value := range raw {
-		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+	seenKeys := make(map[string]struct{}, len(allowedKeys))
+	seenFolded := make(map[string]struct{}, len(allowedKeys))
+	for tokDec.More() {
+		keyTok, err := tokDec.Token()
+		if err != nil {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body is invalid")
+			return false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body is invalid")
+			return false
+		}
+		folded := strings.ToLower(key)
+		for _, forbidden := range agentExecutionClaimKeys {
+			if folded == forbidden {
+				a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Agent commands cannot supply execution authority: "+forbidden)
+				return false
+			}
+		}
+		if _, allowed := allowedKeys[key]; !allowed {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request contains an unknown or improperly cased field")
+			return false
+		}
+		if _, dup := seenKeys[key]; dup {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request contains duplicate fields")
+			return false
+		}
+		if _, dupFold := seenFolded[folded]; dupFold {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request contains duplicate fields")
+			return false
+		}
+		seenKeys[key] = struct{}{}
+		seenFolded[folded] = struct{}{}
+
+		var rawVal json.RawMessage
+		if err := tokDec.Decode(&rawVal); err != nil {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body is invalid")
+			return false
+		}
+		if bytes.Equal(bytes.TrimSpace(rawVal), []byte("null")) {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request fields must not be null")
 			return false
 		}
-		_ = key
+	}
+	closeTok, err := tokDec.Token()
+	if err != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body is invalid")
+		return false
+	}
+	if delim, ok := closeTok.(json.Delim); !ok || delim != '}' {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body is invalid")
+		return false
+	}
+	if _, err := tokDec.Token(); !errors.Is(err, io.EOF) {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Request body must contain one JSON object")
+		return false
 	}
 
 	typedDec := json.NewDecoder(bytes.NewReader(data))
 	typedDec.DisallowUnknownFields()
 	if err := typedDec.Decode(target); err != nil {
-		if claim := agentExecutionClaimFromDecodeError(err); claim != "" {
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Agent commands cannot supply execution authority: "+claim)
-			return false
-		}
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Library Gallery request body is invalid")
 		return false
 	}
@@ -168,7 +243,7 @@ func (a *App) hideAgentLibraryGalleryItem(c *gin.Context) {
 		return
 	}
 	var req teamhubagentapi.AgentLibraryGalleryHideRequest
-	if !a.decodeAgentGalleryJSONObject(c, &req) {
+	if !a.decodeAgentGalleryJSONObject(c, agentGalleryHideAllowedFields, &req) {
 		return
 	}
 	if !validAgentGalleryOpaqueID(req.DocumentVersionId) {
@@ -252,7 +327,7 @@ func (a *App) restoreAgentLibraryGalleryItem(c *gin.Context) {
 		return
 	}
 	var req teamhubagentapi.AgentLibraryGalleryRestoreRequest
-	if !a.decodeAgentGalleryJSONObject(c, &req) {
+	if !a.decodeAgentGalleryJSONObject(c, agentGalleryRestoreAllowedFields, &req) {
 		return
 	}
 	if !validAgentGalleryOpaqueID(req.DocumentVersionId) {
@@ -334,7 +409,7 @@ func (a *App) restoreAllAgentLibraryGalleryItems(c *gin.Context) {
 		return
 	}
 	var req teamhubagentapi.AgentLibraryGalleryRestoreAllRequest
-	if !a.decodeAgentGalleryJSONObject(c, &req) {
+	if !a.decodeAgentGalleryJSONObject(c, agentGalleryRestoreAllAllowedFields, &req) {
 		return
 	}
 	operationID, ok := resolveGalleryOperationID(c, req.OperationId)
@@ -410,7 +485,7 @@ func (a *App) clearAgentLibraryGallery(c *gin.Context) {
 		return
 	}
 	var req teamhubagentapi.AgentLibraryGalleryClearRequest
-	if !a.decodeAgentGalleryJSONObject(c, &req) {
+	if !a.decodeAgentGalleryJSONObject(c, agentGalleryClearAllowedFields, &req) {
 		return
 	}
 	operationID, ok := resolveGalleryOperationID(c, req.OperationId)
@@ -521,6 +596,12 @@ func (a *App) clearAgentLibraryGallery(c *gin.Context) {
 		cmdPreview += " --room-id " + roomID
 	}
 
+	var sharedKey *idempotency.Key
+	if operationID != "" {
+		k := idempotency.AccountKey(ownerAccountID, document.GalleryAgentIdempotencyOperation(auth.TenantID), operationID)
+		sharedKey = &k
+	}
+
 	a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
 		ActionCode:           cliActionCodeGalleryClear,
 		Domain:               "gallery",
@@ -532,12 +613,13 @@ func (a *App) clearAgentLibraryGallery(c *gin.Context) {
 			{Field: "room_id", Before: roomLabel, After: roomLabel},
 			{Field: "visible_count", Before: strconv.Itoa(plan.VisibleCount), After: "0"},
 		},
-		AgentRationale: derefString(req.Rationale),
-		TargetSummary:  summary,
-		ActionSummary:  summary,
-		CommandPreview: cmdPreview,
-		RiskFlags:      nil,
-		OperationID:    operationID,
+		AgentRationale:       derefString(req.Rationale),
+		TargetSummary:        summary,
+		ActionSummary:        summary,
+		CommandPreview:       cmdPreview,
+		RiskFlags:            nil,
+		OperationID:          operationID,
+		SharedIdempotencyKey: sharedKey,
 	})
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
@@ -56,6 +57,7 @@ type CliConfirmationSpec struct {
 	CommandPreview       string
 	RiskFlags            []string
 	OperationID          string
+	SharedIdempotencyKey *idempotency.Key
 }
 
 // CliPendingConfirmationResponse is the unified HTTP 200 receipt returned when
@@ -260,16 +262,27 @@ func (a *App) authorizeUserArtifactOwnerAction(
 	return auth, ownerActorID, ownerAccountID, true
 }
 
-var agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
+var (
+	agentSensitiveSecretPatterns = agentruntimestate.SensitiveSecretPatterns()
+	agentSignedURLPattern        = regexp.MustCompile(`(?i)https?://[^\s"'<>)\]]+[?#&](?:[^\s"'<>)\]]*&)?(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-amz-algorithm|x-goog-signature|x-goog-credential|googleaccessid|sig|signature|access_token|id_token|refresh_token|auth_token|download_token|token|api_key|apikey|secret)=[^\s"'<>)\]]+`)
+	agentSignedParamPattern      = regexp.MustCompile(`(?i)\b(?:x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|download_token|access_token|auth_token|refresh_token|signature)\s*=\s*[^\s&"'<>)\]]+`)
+)
+
+func redactSignedDownloadURLs(value string) string {
+	cleaned := agentSignedURLPattern.ReplaceAllString(value, "[REDACTED_URL]")
+	return agentSignedParamPattern.ReplaceAllString(cleaned, "[REDACTED]")
+}
 
 // SanitizeAgentSensitiveText strips NUL/invalid UTF-8 bytes, local host
-// filesystem paths, and embedded credentials/secrets from Agent-visible text.
+// filesystem paths, signed download URLs/tokens, and embedded credentials/secrets
+// from Agent-visible text.
 func SanitizeAgentSensitiveText(value string) string {
 	if value == "" {
 		return ""
 	}
 	cleaned := strings.ReplaceAll(strings.ToValidUTF8(value, ""), "\x00", "")
 	cleaned = StripHostPaths(cleaned)
+	cleaned = redactSignedDownloadURLs(cleaned)
 	cleaned = agentruntimestate.RedactRoutineRunText(cleaned)
 	for _, pat := range agentSensitiveSecretPatterns {
 		cleaned = pat.ReplaceAllString(cleaned, "[REDACTED]")
@@ -463,10 +476,11 @@ func (a *App) createAndWriteCliConfirmation(
 	hash := sha256.Sum256([]byte(roomID + "\x00" + digest))
 	cardCtx := messagecreation.WithRunClaim(ctx, "")
 	card, err := a.createCliConfirmationDecision(cardCtx, roomID, auth.AgentID, key, hash[:], typedcard.DecisionCommand{
-		Principal:      auth.Principal,
-		DeciderActorID: auth.SponsorActorID,
-		RunID:          runID,
-		AlterEgoTaskID: auth.ParticipantTaskID,
+		Principal:            auth.Principal,
+		DeciderActorID:       auth.SponsorActorID,
+		RunID:                runID,
+		AlterEgoTaskID:       auth.ParticipantTaskID,
+		SharedIdempotencyKey: spec.SharedIdempotencyKey,
 		CliActionConfirmation: &typedcard.CliActionConfirmationDecision{
 			Request: req,
 			View:    view,

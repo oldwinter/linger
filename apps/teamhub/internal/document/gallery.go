@@ -294,7 +294,11 @@ func galleryMutationLockKey(tenantID, accountID string) string {
 	return "gallery-mutation|" + tenantID + "|" + accountID
 }
 
-func galleryAgentIdempotencyOperation(tenantID string) string {
+// GalleryAgentIdempotencyOperation returns the shared idempotency operation
+// namespace used by both Tier B gallery writes and Tier C gallery.clear
+// confirmation cards for one Tenant so cross-tier operation_id reuse conflicts
+// fail closed with HTTP 409 idempotency_conflict.
+func GalleryAgentIdempotencyOperation(tenantID string) string {
 	return "agentGallery:" + tenantID
 }
 
@@ -626,6 +630,9 @@ func (s *Service) HideGalleryItem(ctx context.Context, input HideGalleryItemInpu
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	q := store.New(tx)
+	if err := q.AcquireAdvisoryTransactionLock(ctx, galleryMutationLockKey(input.TenantID, input.AccountID)); err != nil {
+		return err
+	}
 	actorID, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
 		AccountID: input.AccountID,
 		TenantID:  input.TenantID,
@@ -677,6 +684,9 @@ func (s *Service) ClearGallery(ctx context.Context, input ClearGalleryInput) (Cl
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	q := store.New(tx)
+	if err := q.AcquireAdvisoryTransactionLock(ctx, galleryMutationLockKey(input.TenantID, input.AccountID)); err != nil {
+		return ClearGalleryResult{}, err
+	}
 	actorID, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
 		AccountID: input.AccountID,
 		TenantID:  input.TenantID,
@@ -721,6 +731,9 @@ func (s *Service) RestoreGalleryItem(ctx context.Context, input RestoreGalleryIt
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	q := store.New(tx)
+	if err := q.AcquireAdvisoryTransactionLock(ctx, galleryMutationLockKey(input.TenantID, input.AccountID)); err != nil {
+		return RestoreGalleryItemResult{}, err
+	}
 	actorID, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
 		AccountID: input.AccountID,
 		TenantID:  input.TenantID,
@@ -779,6 +792,9 @@ func (s *Service) RestoreAllGallery(ctx context.Context, input RestoreAllGallery
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	q := store.New(tx)
+	if err := q.AcquireAdvisoryTransactionLock(ctx, galleryMutationLockKey(input.TenantID, input.AccountID)); err != nil {
+		return RestoreAllGalleryResult{}, err
+	}
 	actorID, err := q.ResolveGalleryHumanActor(ctx, store.ResolveGalleryHumanActorParams{
 		AccountID: input.AccountID,
 		TenantID:  input.TenantID,
@@ -875,7 +891,7 @@ func (s *Service) HideAgentGalleryItem(ctx context.Context, input HideAgentGalle
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	idemKey := idempotency.AccountKey(input.AccountID, galleryAgentIdempotencyOperation(input.TenantID), input.OperationID)
+	idemKey := idempotency.AccountKey(input.AccountID, GalleryAgentIdempotencyOperation(input.TenantID), input.OperationID)
 	reqHash := idempotency.HashRequest(struct {
 		Action               string `json:"action"`
 		TenantID             string `json:"tenant_id"`
@@ -939,12 +955,19 @@ func (s *Service) HideAgentGalleryItem(ctx context.Context, input HideAgentGalle
 	}
 
 	if !row.IsHidden {
-		if err := q.HideLibraryGalleryItem(ctx, store.HideLibraryGalleryItemParams{
-			AccountID:         input.AccountID,
-			TenantID:          input.TenantID,
-			DocumentVersionID: row.DocumentVersionID,
-		}); err != nil {
+		if s.testHooks.beforeGalleryAgentDML != nil {
+			s.testHooks.beforeGalleryAgentDML(ctx, "hide")
+		}
+		hidden, err := q.HideLibraryGalleryItemsByID(ctx, store.HideLibraryGalleryItemsByIDParams{
+			AccountID:          input.AccountID,
+			TenantID:           input.TenantID,
+			DocumentVersionIds: []string{row.DocumentVersionID},
+		})
+		if err != nil {
 			return HideAgentGalleryItemResult{}, err
+		}
+		if hidden != 1 {
+			return HideAgentGalleryItemResult{}, ErrVersionConflict
 		}
 	}
 
@@ -986,7 +1009,7 @@ func (s *Service) RestoreAgentGalleryItem(ctx context.Context, input RestoreAgen
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	idemKey := idempotency.AccountKey(input.AccountID, galleryAgentIdempotencyOperation(input.TenantID), input.OperationID)
+	idemKey := idempotency.AccountKey(input.AccountID, GalleryAgentIdempotencyOperation(input.TenantID), input.OperationID)
 	reqHash := idempotency.HashRequest(struct {
 		Action               string `json:"action"`
 		TenantID             string `json:"tenant_id"`
@@ -1057,6 +1080,9 @@ func (s *Service) RestoreAgentGalleryItem(ctx context.Context, input RestoreAgen
 
 	restored := false
 	if row.IsHidden {
+		if s.testHooks.beforeGalleryAgentDML != nil {
+			s.testHooks.beforeGalleryAgentDML(ctx, "restore")
+		}
 		restoredRows, err := q.RestoreLibraryGalleryItem(ctx, store.RestoreLibraryGalleryItemParams{
 			AccountID:         input.AccountID,
 			TenantID:          input.TenantID,
@@ -1065,7 +1091,10 @@ func (s *Service) RestoreAgentGalleryItem(ctx context.Context, input RestoreAgen
 		if err != nil {
 			return RestoreGalleryItemResult{}, err
 		}
-		restored = restoredRows > 0
+		if restoredRows != 1 {
+			return RestoreGalleryItemResult{}, ErrVersionConflict
+		}
+		restored = true
 	}
 
 	res := RestoreGalleryItemResult{
@@ -1158,7 +1187,7 @@ func (s *Service) RestoreAllAgentGallery(ctx context.Context, input RestoreAllAg
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	idemKey := idempotency.AccountKey(input.AccountID, galleryAgentIdempotencyOperation(input.TenantID), input.OperationID)
+	idemKey := idempotency.AccountKey(input.AccountID, GalleryAgentIdempotencyOperation(input.TenantID), input.OperationID)
 	reqHash := idempotency.HashRequest(struct {
 		Action               string `json:"action"`
 		TenantID             string `json:"tenant_id"`
@@ -1218,6 +1247,9 @@ func (s *Service) RestoreAllAgentGallery(ctx context.Context, input RestoreAllAg
 
 	var restored int64
 	if len(ids) > 0 {
+		if s.testHooks.beforeGalleryAgentDML != nil {
+			s.testHooks.beforeGalleryAgentDML(ctx, "restore_all")
+		}
 		restored, err = q.RestoreLibraryGalleryItemsByID(ctx, store.RestoreLibraryGalleryItemsByIDParams{
 			AccountID:          input.AccountID,
 			TenantID:           input.TenantID,
@@ -1225,6 +1257,9 @@ func (s *Service) RestoreAllAgentGallery(ctx context.Context, input RestoreAllAg
 		})
 		if err != nil {
 			return RestoreAllGalleryResult{}, err
+		}
+		if restored != int64(len(ids)) {
+			return RestoreAllGalleryResult{}, ErrVersionConflict
 		}
 	}
 
@@ -1369,6 +1404,9 @@ func (s *Service) ClearAgentGallery(ctx context.Context, input ClearAgentGallery
 		return ClearGalleryResult{}, ErrVersionConflict
 	}
 
+	if s.testHooks.beforeGalleryAgentDML != nil {
+		s.testHooks.beforeGalleryAgentDML(ctx, "clear")
+	}
 	hidden, err := q.HideLibraryGalleryItemsByID(ctx, store.HideLibraryGalleryItemsByIDParams{
 		AccountID:          input.AccountID,
 		TenantID:           input.TenantID,
@@ -1376,6 +1414,9 @@ func (s *Service) ClearAgentGallery(ctx context.Context, input ClearAgentGallery
 	})
 	if err != nil {
 		return ClearGalleryResult{}, err
+	}
+	if hidden != int64(len(ids)) {
+		return ClearGalleryResult{}, ErrVersionConflict
 	}
 
 	if err := tx.Commit(ctx); err != nil {

@@ -3,11 +3,14 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -19,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
@@ -441,6 +445,7 @@ type recordedGalleryCard struct {
 type fakeGalleryCardStore struct {
 	mu      sync.Mutex
 	now     time.Time
+	svc     *fakeAgentLibraryGalleryService
 	cards   []*recordedGalleryCard
 	keyBind map[string]struct {
 		hash []byte
@@ -448,9 +453,10 @@ type fakeGalleryCardStore struct {
 	}
 }
 
-func newFakeGalleryCardStore() *fakeGalleryCardStore {
+func newFakeGalleryCardStore(svc *fakeAgentLibraryGalleryService) *fakeGalleryCardStore {
 	return &fakeGalleryCardStore{
 		now: time.Date(2026, 12, 28, 12, 20, 0, 0, time.UTC),
+		svc: svc,
 		keyBind: map[string]struct {
 			hash []byte
 			card *recordedGalleryCard
@@ -502,12 +508,27 @@ func (s *fakeGalleryCardStore) create(_ context.Context, roomID, _, key string, 
 		return replay, nil
 	}
 
+	// Mirror production SharedIdempotencyKey lookup against Tier B gallery replays.
+	var sharedReplayKey string
+	sharedDigestStr := "tierc|" + hex.EncodeToString(digest)
+	if command.SharedIdempotencyKey != nil && command.SharedIdempotencyKey.Key != "" && s.svc != nil {
+		accountID := strings.TrimPrefix(command.SharedIdempotencyKey.Scope, "account:")
+		tenantID := strings.TrimPrefix(command.SharedIdempotencyKey.Operation, "agentGallery:")
+		sharedReplayKey = accountID + "|" + tenantID + "|" + command.SharedIdempotencyKey.Key
+		s.svc.mu.Lock()
+		existing, exists := s.svc.replays[sharedReplayKey]
+		s.svc.mu.Unlock()
+		if exists && existing.requestHash != sharedDigestStr {
+			return typedcard.CreateResult{}, typedcard.ErrIdempotencyConflict
+		}
+	}
+
 	var actionDigest string
 	if command.CliActionConfirmation != nil {
 		actionDigest = command.CliActionConfirmation.Request.ActionDigest
 	}
 	// Production semantics: reuse an active pending card with identical action_digest
-	// AND persist the new operation_id key binding.
+	// AND persist the new operation_id key binding (plus shared key binding).
 	for i := len(s.cards) - 1; i >= 0; i-- {
 		card := s.cards[i]
 		if card.roomID == roomID &&
@@ -518,6 +539,11 @@ func (s *fakeGalleryCardStore) create(_ context.Context, roomID, _, key string, 
 				hash []byte
 				card *recordedGalleryCard
 			}{hash: append([]byte(nil), digest...), card: card}
+			if sharedReplayKey != "" && s.svc != nil {
+				s.svc.mu.Lock()
+				s.svc.replays[sharedReplayKey] = fakeGalleryReplay{requestHash: sharedDigestStr, body: []byte("{}")}
+				s.svc.mu.Unlock()
+			}
 			replay := card.result
 			replay.Replay = true
 			return replay, nil
@@ -546,6 +572,11 @@ func (s *fakeGalleryCardStore) create(_ context.Context, roomID, _, key string, 
 		hash []byte
 		card *recordedGalleryCard
 	}{hash: append([]byte(nil), digest...), card: entry}
+	if sharedReplayKey != "" && s.svc != nil {
+		s.svc.mu.Lock()
+		s.svc.replays[sharedReplayKey] = fakeGalleryReplay{requestHash: sharedDigestStr, body: []byte("{}")}
+		s.svc.mu.Unlock()
+	}
 	return res, nil
 }
 
@@ -553,7 +584,7 @@ func newAgentLibraryGalleryTestHarness(t *testing.T, svc *fakeAgentLibraryGaller
 	t.Helper()
 
 	signingKey := []byte("0123456789abcdef0123456789abcdef")
-	cardStore := newFakeGalleryCardStore()
+	cardStore := newFakeGalleryCardStore(svc)
 
 	application := &App{
 		logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -628,8 +659,8 @@ func sampleGalleryRecords() []*fakeGalleryRecord {
 				DocumentID:        "doc_1",
 				MessageID:         "msg_1",
 				RoomID:            "room_design",
-				RoomName:          "Design\u202e\n\x07 /Use\u202ers/alice/.ssh/id_rsa Studio",
-				Filename:          "draft\u2066\t /Users/alice/secret/banner.png sk-\u202e1234567890abcdef1234567890abcdef",
+				RoomName:          "Design\u202e\n\x07 /Use\u202ers/alice/.ssh/id_rsa https://storage.example.com/obj?X-Amz-Signature=fixture&X-Amz-Credential=AKIA123456 Studio",
+				Filename:          "draft\u2066\t /Users/alice/secret/banner.png sk-\u202e1234567890abcdef1234567890abcdef https://cdn.example.com/a.png?X-Goog-Signature=googfixture",
 				MediaType:         "image/png",
 				SizeBytes:         204800,
 				SHA256:            strings.Repeat("a", 64),
@@ -640,7 +671,7 @@ func sampleGalleryRecords() []*fakeGalleryRecord {
 					ID:          "actor_agent_1",
 					TenantID:    "tenant_1",
 					Kind:        "agent",
-					DisplayName: "Linger\u202e\r\n /home/alice/token ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+					DisplayName: "Linger\u202e\r\n /home/alice/token ghp_1234567890abcdefghijklmnopqrstuvwxyz https://storage.example.com/u?X-Amz-Signature=authorfixture",
 				},
 				CreatedAt: t2,
 			},
@@ -1051,6 +1082,16 @@ func TestAgentLibraryGalleryNegativeSecurityMatrix(t *testing.T) {
 			{"explicit_null_dry_run_clear", "/api/agent/v1/library/gallery/clear", `{"dry_run":null}`, nil},
 			{"explicit_null_expected_version_clear", "/api/agent/v1/library/gallery/clear", `{"expected_state_version":null}`, nil},
 			{"explicit_null_rationale_clear", "/api/agent/v1/library/gallery/clear", `{"rationale":null}`, nil},
+			{"case_mismatch_dry_run_hide", "/api/agent/v1/library/gallery/hide", `{"document_version_id":"doc_ver_gen_1","dry_run":true,"DRY_RUN":false}`, nil},
+			{"case_mismatch_dry_run_restore", "/api/agent/v1/library/gallery/restore", `{"document_version_id":"doc_ver_gen_1","DRY_RUN":false}`, nil},
+			{"case_mismatch_origin_clear", "/api/agent/v1/library/gallery/clear", `{"Origin":"generated"}`, nil},
+			{"dup_null_then_false_hide", "/api/agent/v1/library/gallery/hide", `{"document_version_id":"doc_ver_gen_1","dry_run":null,"dry_run":false}`, nil},
+			{"dup_null_then_false_restore", "/api/agent/v1/library/gallery/restore", `{"document_version_id":"doc_ver_gen_1","dry_run":null,"dry_run":false}`, nil},
+			{"dup_null_then_false_restore_all", "/api/agent/v1/library/gallery/restore-all", `{"dry_run":null,"dry_run":false}`, nil},
+			{"dup_null_then_false_clear", "/api/agent/v1/library/gallery/clear", `{"dry_run":null,"dry_run":false}`, nil},
+			{"dup_origin_clear", "/api/agent/v1/library/gallery/clear", `{"origin":"generated","origin":"uploaded"}`, nil},
+			{"dup_null_room_id_clear", "/api/agent/v1/library/gallery/clear", `{"room_id":null,"room_id":"room_design"}`, nil},
+			{"trailing_json_object", "/api/agent/v1/library/gallery/restore-all", `{}{}`, nil},
 			{"unknown_field_tenant_id", "/api/agent/v1/library/gallery/hide", `{"document_version_id":"doc_ver_gen_1","tenant_id":"tenant_2"}`, nil},
 			{"unknown_field_account_id", "/api/agent/v1/library/gallery/clear", `{"account_id":"acct_2"}`, nil},
 			{"execution_claim", "/api/agent/v1/library/gallery/restore-all", `{"execution_run_id":"run_spoof"}`, nil},
@@ -1099,6 +1140,13 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 		"/home/alice",
 		"sk-1234567890abcdef",
 		"ghp_1234567890",
+		"X-Amz-Signature",
+		"X-Amz-Credential",
+		"X-Goog-Signature",
+		"AKIA123456",
+		"fixture",
+		"googfixture",
+		"authorfixture",
 		"acct_owner_1",
 		"account_id",
 		"doc_ver_foreign_1",
@@ -1127,17 +1175,17 @@ func TestAgentLibraryGallerySanitizationControlBidiSecretsAndNonNullArrays(t *te
 		}
 	}
 
-	// Confirmation card rationale MUST also strip control/bidi chars AND redact secrets/paths.
+	// Confirmation card rationale MUST also strip control/bidi chars AND redact secrets/paths/signed URLs.
 	clearBody, _ := json.Marshal(map[string]any{
 		"origin":    "generated",
-		"rationale": "Clean\u202e\n\x07 /Users/alice/.ssh/id_rsa key sk-\u202e1234567890abcdef1234567890abcdef ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+		"rationale": "Clean\u202e\n\x07 /Users/alice/.ssh/id_rsa key sk-\u202e1234567890abcdef1234567890abcdef ghp_1234567890abcdefghijklmnopqrstuvwxyz https://storage.example.com/obj?X-Amz-\u202eSignature=fixture&X-Amz-Credential=AKIA999",
 	})
 	clearRec := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, clearBody, nil)
 	if clearRec.Code != http.StatusOK || cards.count() != 1 {
 		t.Fatalf("clear card creation failed: status=%d cards=%d body=%s", clearRec.Code, cards.count(), clearRec.Body.String())
 	}
 	rationale := cards.cardAt(0).command.CliActionConfirmation.View.AgentRationale
-	for _, forbidden := range []string{"/Users/alice", ".ssh", "sk-1234567890abcdef", "ghp_1234567890", "\u202e", "\n", "\x07"} {
+	for _, forbidden := range []string{"/Users/alice", ".ssh", "sk-1234567890abcdef", "ghp_1234567890", "X-Amz-Signature", "X-Amz-Credential", "AKIA999", "fixture", "\u202e", "\n", "\x07"} {
 		if strings.Contains(rationale, forbidden) {
 			t.Fatalf("confirmation card rationale leaked %q: %q", forbidden, rationale)
 		}
@@ -1591,5 +1639,93 @@ func TestAgentLibraryGalleryTierCLifecycleTOCTOUReplayAndRestoreFlow(t *testing.
 	}
 	if !svc.records["doc_ver_trashed_1"].hidden {
 		t.Fatal("restore-all must not clear hidden marker of trashed document")
+	}
+
+	// 10. Cross-tier operation_id conflict (P2-1):
+	// (a) Tier B restore-all then Tier C clear with the same operation_id -> 409 idempotency_conflict & 0 new cards.
+	crossCardsBefore := cards.count()
+	raCross := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore-all", legacyToken, []byte(`{"operation_id":"op_cross_tier_1"}`), nil)
+	if raCross.Code != http.StatusOK {
+		t.Fatalf("cross-tier restore-all got %d, want 200; body=%s", raCross.Code, raCross.Body.String())
+	}
+	clearCross := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"origin":"generated","operation_id":"op_cross_tier_1"}`), nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, clearCross, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "cross-tier restore-all then clear")
+	if cards.count() != crossCardsBefore {
+		t.Fatalf("cross-tier conflict must not open a confirmation card: before=%d after=%d", crossCardsBefore, cards.count())
+	}
+
+	// (b) Tier C clear then Tier B restore-all / hide with the same operation_id -> 409 idempotency_conflict & 0 mutations.
+	clearCross2 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/clear", legacyToken, []byte(`{"origin":"generated","operation_id":"op_cross_tier_2"}`), nil)
+	if clearCross2.Code != http.StatusOK {
+		t.Fatalf("cross-tier clear got %d, want 200; body=%s", clearCross2.Code, clearCross2.Body.String())
+	}
+	raCross2 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/restore-all", legacyToken, []byte(`{"operation_id":"op_cross_tier_2"}`), nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, raCross2, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "cross-tier clear then restore-all")
+	hideCross2 := doGalleryHTTP(router, http.MethodPost, "/api/agent/v1/library/gallery/hide", legacyToken, []byte(`{"document_version_id":"doc_ver_gen_1","operation_id":"op_cross_tier_2"}`), nil)
+	assertGalleryErrorEnvelopeAndNoStore(t, hideCross2, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeIdempotencyConflict, "cross-tier clear then hide")
+	if svc.records["doc_ver_gen_1"].hidden {
+		t.Fatal("cross-tier conflicting hide must not mutate gallery item")
+	}
+}
+
+func TestAgentLibraryGalleryFullRouterCORSAndWriteFenceEnvelopes(t *testing.T) {
+	t.Parallel()
+
+	fenceFile := filepath.Join(t.TempDir(), "upgrade-write-fence")
+	svc := newFakeAgentLibraryGalleryService(sampleGalleryRecords()...)
+	authz := &policyEnforcingGalleryAuthorizer{auth: sampleAnotherMeGalleryAuth()}
+	application := &App{
+		cfg: config.ForTest(func(c *config.Config) {
+			c.PublicWebURL = "https://app.example.test:443"
+			c.CORSAllowedOrigins = []string{"https://app.example.test:443"}
+			c.WriteFenceFile = fenceFile
+		}),
+		logger:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		signingKey:          []byte("0123456789abcdef0123456789abcdef"),
+		agentAuth:           authz,
+		agentLibraryGallery: svc,
+		cliActions:          NewCliActionRegistry(),
+	}
+	application.registerLibraryGalleryCliActionHandlers()
+	router := application.routes()
+
+	// 1. CORS rejection on POST /api/agent/v1/library/gallery/clear with session cookie + Origin: null
+	// MUST return HTTP 403 + Cache-Control: no-store + lowercase AgentApiErrorEnvelope (code: forbidden).
+	corsReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/library/gallery/clear", bytes.NewReader([]byte(`{"origin":"all"}`)))
+	corsReq.Host = "app.example.test"
+	corsReq.Header.Set("Content-Type", "application/json")
+	corsReq.Header.Set("Origin", "null")
+	corsReq.AddCookie(&http.Cookie{Name: application.cfg.CookieName, Value: "session-cookie-value"})
+	corsRec := httptest.NewRecorder()
+	router.ServeHTTP(corsRec, corsReq)
+	assertGalleryErrorEnvelopeAndNoStore(t, corsRec, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "full-router CORS Origin:null")
+
+	// 2. Active write-fence on gallery routes MUST return HTTP 503 + Cache-Control: no-store + Retry-After: 5
+	// + valid AgentApiErrorEnvelope (code: dependency_unavailable, details.retry_after_seconds: 5).
+	if err := os.WriteFile(fenceFile, []byte(`{"appVersion":"0.1.99"}`), 0o600); err != nil {
+		t.Fatalf("write fence file: %v", err)
+	}
+	legacyToken := "th_agent_" + strings.Repeat("f", 43)
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{http.MethodGet, "/api/agent/v1/library/gallery", nil},
+		{http.MethodPost, "/api/agent/v1/library/gallery/hide", []byte(`{"document_version_id":"doc_ver_gen_1"}`)},
+		{http.MethodPost, "/api/agent/v1/library/gallery/clear", []byte(`{"origin":"generated"}`)},
+	} {
+		rec := doGalleryHTTP(router, tc.method, tc.path, legacyToken, tc.body, nil)
+		assertGalleryErrorEnvelopeAndNoStore(t, rec, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "full-router write-fence "+tc.method+" "+tc.path)
+		if got := rec.Header().Get("Retry-After"); got != "5" {
+			t.Fatalf("write-fence %s %s Retry-After=%q want 5", tc.method, tc.path, got)
+		}
+		var env teamhubagentapi.AgentApiErrorEnvelope
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode write-fence envelope: %v", err)
+		}
+		if env.Error.Details == nil || env.Error.Details.RetryAfterSeconds == nil || *env.Error.Details.RetryAfterSeconds != 5 {
+			t.Fatalf("write-fence details missing retry_after_seconds=5: %+v", env.Error.Details)
+		}
 	}
 }

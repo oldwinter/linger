@@ -688,6 +688,7 @@ function convertObjectArgsToArgv(
   const positionalNames = extractPositionalNames(def);
   const positionalsByIndex = new Map<number, string>();
   const explicitPositionals: string[] = [];
+  let explicitPositionalsSeen = false;
   const flagTokens: string[] = [];
   const emittedFlagNames = new Set<string>();
 
@@ -704,6 +705,13 @@ function convertObjectArgsToArgv(
       key === "_positionals" ||
       (key === "positionals" && !Object.hasOwn(allowedOptions, "--positionals"))
     ) {
+      if (explicitPositionalsSeen) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          "Conflicting positional arguments: do not pass both _positionals and positionals.",
+        );
+      }
+      explicitPositionalsSeen = true;
       if (!Array.isArray(value) || value.length > 16) {
         throw new McpProtocolError(
           JSONRPC_ERROR.INVALID_PARAMS,
@@ -891,6 +899,12 @@ function convertObjectArgsToArgv(
 
     const posIndex = positionalNames.indexOf(normalizedKey);
     if (posIndex >= 0) {
+      if (positionalsByIndex.has(posIndex)) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          `Duplicate or conflicting argument for positional parameter "${positionalNames[posIndex]}".`,
+        );
+      }
       const str = scalarToCliString(value, key);
       if (str.startsWith("-")) {
         throw new McpProtocolError(
@@ -917,6 +931,12 @@ function convertObjectArgsToArgv(
       schemaProps.length === 1 &&
       schemaProps[0] === normalizedKey
     ) {
+      if (positionalsByIndex.has(0)) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          `Duplicate or conflicting argument for positional parameter "${positionalNames[0]}".`,
+        );
+      }
       const str = scalarToCliString(value, key);
       if (str.startsWith("-")) {
         throw new McpProtocolError(
@@ -931,6 +951,13 @@ function convertObjectArgsToArgv(
     throw new McpProtocolError(
       JSONRPC_ERROR.INVALID_PARAMS,
       `Unknown argument "${sanitizeSingleLineText(key, 64)}" for command "${def.command.join(" ")}".`,
+    );
+  }
+
+  if (explicitPositionals.length > 0 && positionalsByIndex.size > 0) {
+    throw new McpProtocolError(
+      JSONRPC_ERROR.INVALID_PARAMS,
+      "Conflicting positional arguments: do not combine _positionals/positionals with named positional keys.",
     );
   }
 

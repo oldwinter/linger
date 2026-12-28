@@ -13,6 +13,7 @@ import {
 import { commandSchema, findCommand } from "./domain-commands.js";
 import { dryRunPlanOutputSchema } from "./dry-run-contract.js";
 import { CliError } from "./errors.js";
+import { JSONRPC_ERROR, McpProtocolError } from "./mcp/protocol.js";
 import { dispatchMcpToolCall } from "./mcp/tools.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
 import { openAPIContract } from "./test-support/openapi-requests.js";
@@ -424,15 +425,23 @@ describe("Library Image Gallery CLI commands", () => {
 
     const badInvocations: readonly (readonly string[])[] = [
       ["gallery", "list", "--origin", "invalid"],
+      ["gallery", "list", "--origin", "--hidden-only"],
       ["gallery", "list", "--limit", "0"],
       ["gallery", "list", "--limit", "101"],
       ["gallery", "list", "--room-id", "bad id"],
+      ["gallery", "list", "--room-id", "--hidden-only"],
+      ["gallery", "list", "--cursor", "--hidden-only"],
       ["gallery", "hide"],
       ["gallery", "hide", "../evil"],
       ["gallery", "restore", "bad version"],
       ["gallery", "restore-all", "extra_pos"],
       ["gallery", "clear", "--origin", "bogus"],
+      ["gallery", "clear", "--origin", "--dry-run"],
       ["gallery", "clear", "--rationale", "r".repeat(241)],
+      ["gallery", "clear", "--rationale", "--dry-run"],
+      ["gallery", "clear", "--rationale", "--expected-version=stale"],
+      ["gallery", "clear", "--rationale=--dry-run"],
+      ["gallery", "clear", "--operation-id", "--dry-run"],
     ];
     for (const args of badInvocations) {
       const res = await runGallery(args, () => {
@@ -822,5 +831,84 @@ describe("Library Image Gallery CLI commands", () => {
       formatCommandError(rawErr, { command: "gallery restore-all" })
         .suggested_command,
     ).toBe("teamhub gallery restore-all --dry-run --json");
+  });
+
+  it("rejects duplicate positional-slot aliases in MCP invoke_capability without dispatching HTTP", async () => {
+    const cwd = await mkdtemp(path.join(tmpdir(), "teamhub-gallery-mcp-dup-"));
+    roots.push(cwd);
+    const env = writeCliConfig(path.join(cwd, "config"), {
+      scope: { kind: "room", id: "room_ctx" },
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(async () => {
+      throw new Error("HTTP must not be called on invalid positional aliases");
+    });
+    const runtime = { cwd, env, fetch: fetchMock, readOnly: false };
+
+    const duplicateCases: ReadonlyArray<{
+      readonly label: string;
+      readonly command: string;
+      readonly args: Record<string, unknown>;
+    }> = [
+      {
+        label: "hide snake_case + camelCase",
+        command: "gallery hide",
+        args: {
+          document_version_id: "doc_ver_A",
+          documentVersionId: "doc_ver_B",
+        },
+      },
+      {
+        label: "restore snake_case + camelCase",
+        command: "gallery restore",
+        args: {
+          document_version_id: "doc_ver_A",
+          documentVersionId: "doc_ver_B",
+        },
+      },
+      {
+        label: "hide snake_case + kebab-case",
+        command: "gallery hide",
+        args: {
+          document_version_id: "doc_ver_A",
+          "document-version-id": "doc_ver_B",
+        },
+      },
+      {
+        label: "hide _positionals + named positional",
+        command: "gallery hide",
+        args: {
+          _positionals: ["doc_ver_A"],
+          document_version_id: "doc_ver_B",
+        },
+      },
+      {
+        label: "restore _positionals + positionals",
+        command: "gallery restore",
+        args: {
+          _positionals: ["doc_ver_A"],
+          positionals: ["doc_ver_B"],
+        },
+      },
+    ];
+
+    for (const tc of duplicateCases) {
+      let caught: unknown;
+      try {
+        await dispatchMcpToolCall(
+          "invoke_capability",
+          { command: tc.command, args: tc.args },
+          runtime,
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, tc.label).toBeInstanceOf(McpProtocolError);
+      if (caught instanceof McpProtocolError) {
+        expect(caught.code, tc.label).toBe(JSONRPC_ERROR.INVALID_PARAMS);
+      }
+    }
+
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
