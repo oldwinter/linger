@@ -3753,6 +3753,26 @@ it("persists global Office Bots <-> Music Minis (81) mode, supports live 81 pick
     const grid = screen.getByTestId("tower-figure-grid");
     expect(within(grid).getAllByRole("button")).toHaveLength(81);
 
+    // 2b. Preview badge number matches the highlighted grid tile label 1:1 (#39 === #39).
+    const previewNum = screen.getByTestId(
+      "tower-figure-preview-number",
+    ).textContent;
+    const selectedTile = within(grid).getByRole("button", { pressed: true });
+    expect(previewNum).toBe("#39");
+    expect(selectedTile).toHaveAttribute("data-figure-id", "beat_12");
+    expect(selectedTile).toHaveTextContent("#39");
+
+    // 2c. Search matches #39, 39, beat_12, 12, and Sunshine cleanly.
+    const search = screen.getByTestId("tower-figure-search");
+    for (const term of ["#39", "39", "beat_12", "12", "Sunshine"]) {
+      fireEvent.change(search, { target: { value: term } });
+      const matchingIds = within(screen.getByTestId("tower-figure-grid"))
+        .getAllByRole("button")
+        .map((el) => el.getAttribute("data-figure-id"));
+      expect(matchingIds).toContain("beat_12");
+    }
+    fireEvent.change(search, { target: { value: "" } });
+
     // 3. Family filter pills narrow to 27 each.
     fireEvent.click(screen.getByTestId("tower-figure-family-band"));
     expect(
@@ -3772,7 +3792,6 @@ it("persists global Office Bots <-> Music Minis (81) mode, supports live 81 pick
     ).toHaveLength(81);
 
     // 4. Instant search by ID & name and click a new figure -> live scene slot updates immediately.
-    const search = screen.getByTestId("tower-figure-search");
     fireEvent.change(search, { target: { value: "Acoustic Guitar" } });
     const matchBtn = within(screen.getByTestId("tower-figure-grid")).getByRole(
       "button",

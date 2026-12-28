@@ -1,5 +1,5 @@
 import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "@/components/ui/icon";
 import {
   agentAvatarAppearance,
@@ -28,7 +28,7 @@ const ORDERED_FAMILIES: readonly ("band" | "beat" | "note")[] = [
   "note",
 ];
 
-export const ALL_MUSIC_MINIS: readonly FigureEntry[] = ORDERED_FAMILIES.flatMap(
+const ALL_MUSIC_MINIS: readonly FigureEntry[] = ORDERED_FAMILIES.flatMap(
   (fam, famIndex) =>
     Array.from({ length: 27 }, (_, offset) => {
       const id = `${fam}_${String(offset + 1).padStart(2, "0")}` as Player;
@@ -77,14 +77,14 @@ export function FigurePicker({
   const t = useT();
   const [familyFilter, setFamilyFilter] = useState<FigureFamilyFilter>("all");
   const [query, setQuery] = useState("");
+  const selectedTileRef = useRef<HTMLButtonElement | null>(null);
 
   const activeEntry = currentFigure
     ? ENTRY_BY_ID.get(currentFigure)
     : undefined;
   const normalizedQuery = query.normalize("NFKC").trim().toLowerCase();
-  const numericQuery = /^\d+$/.test(normalizedQuery)
-    ? Number(normalizedQuery)
-    : null;
+  const numericText = normalizedQuery.replace(/^#/, "");
+  const numericQuery = /^\d+$/.test(numericText) ? Number(numericText) : null;
 
   const matches = useMemo(() => {
     return ALL_MUSIC_MINIS.filter((entry) => {
@@ -97,7 +97,7 @@ export function FigurePicker({
         return (
           entry.index === numericQuery ||
           familyNum === numericQuery ||
-          entry.number.startsWith(normalizedQuery)
+          entry.number.startsWith(numericText)
         );
       }
       const label = t(players[entry.id]).toLowerCase();
@@ -110,7 +110,13 @@ export function FigurePicker({
         famLabel.includes(normalizedQuery)
       );
     });
-  }, [familyFilter, normalizedQuery, numericQuery, t]);
+  }, [familyFilter, normalizedQuery, numericQuery, numericText, t]);
+
+  useLayoutEffect(() => {
+    if (!query && currentFigure) {
+      selectedTileRef.current?.scrollIntoView?.({ block: "center" });
+    }
+  }, [currentFigure, familyFilter, query]);
 
   function familyLabel(id: FigureFamilyFilter) {
     switch (id) {
@@ -139,7 +145,10 @@ export function FigurePicker({
               <span className="truncate text-xs font-semibold text-app-ink">
                 {t(players[activeEntry.id])}
               </span>
-              <span className="shrink-0 rounded-md border border-border bg-app-surface px-1 py-0.5 text-[10px] font-medium tabular-nums text-app-muted">
+              <span
+                data-testid="tower-figure-preview-number"
+                className="shrink-0 rounded-md border border-border bg-app-surface px-1 py-0.5 text-[10px] font-medium tabular-nums text-app-muted"
+              >
                 #{activeEntry.number}
               </span>
             </div>
@@ -248,11 +257,13 @@ export function FigurePicker({
             return (
               <button
                 key={entry.id}
+                ref={selected ? selectedTileRef : undefined}
                 type="button"
                 title={`${label} (#${entry.number})`}
                 aria-label={`${label} #${entry.number}`}
                 aria-pressed={selected}
                 data-figure-id={entry.id}
+                data-figure-number={`#${entry.number}`}
                 data-voice-risk="confirm"
                 className={
                   "group relative flex flex-col items-center justify-center gap-0.5 rounded-xl border p-1 transition-colors focus-visible:ring-2 focus-visible:ring-ring " +
@@ -263,8 +274,15 @@ export function FigurePicker({
                 onClick={() => onSelect(entry.id)}
               >
                 <PocketMini figure={entry.id} color={entry.color} size={34} />
-                <span className="text-[10px] font-medium tabular-nums text-app-muted group-hover:text-app-ink">
-                  {entry.number}
+                <span
+                  className={
+                    "text-[10px] font-medium tabular-nums " +
+                    (selected
+                      ? "font-semibold text-app-ink"
+                      : "text-app-muted group-hover:text-app-ink")
+                  }
+                >
+                  #{entry.number}
                 </span>
               </button>
             );
