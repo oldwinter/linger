@@ -15,6 +15,10 @@ export const DRY_RUN_SUPPORTED_COMMANDS: ReadonlySet<string> = new Set([
   "wiki annotations update",
   "wiki annotations delete",
   "widgets delete",
+  "gallery hide",
+  "gallery restore",
+  "gallery restore-all",
+  "gallery clear",
 ]);
 
 export const dryRunCommandOptions: Readonly<Record<string, CommandOption>> = {

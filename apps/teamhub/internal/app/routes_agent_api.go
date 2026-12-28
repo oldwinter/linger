@@ -255,6 +255,11 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodGet, "/api/agent/v1/events/stream", teamhubagentapi.StreamAgentEventsParams{}, a.streamAgentEvents),
 		route(http.MethodGet, "/api/agent/v1/brief/today", teamhubagentapi.GetAgentTodayBriefParams{}, a.getAgentTodayBrief),
 		route(http.MethodGet, "/api/agent/v1/rooms/:roomId/catchup", teamhubagentapi.GetAgentRoomCatchupParams{}, a.getAgentRoomCatchup),
+		route(http.MethodGet, "/api/agent/v1/library/gallery", teamhubagentapi.ListAgentLibraryGalleryParams{}, a.listAgentLibraryGallery),
+		route(http.MethodPost, "/api/agent/v1/library/gallery/hide", nil, a.hideAgentLibraryGalleryItem),
+		route(http.MethodPost, "/api/agent/v1/library/gallery/restore", nil, a.restoreAgentLibraryGalleryItem),
+		route(http.MethodPost, "/api/agent/v1/library/gallery/restore-all", nil, a.restoreAllAgentLibraryGalleryItems),
+		route(http.MethodPost, "/api/agent/v1/library/gallery/clear", nil, a.clearAgentLibraryGallery),
 	}
 }
 

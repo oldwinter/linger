@@ -1,0 +1,288 @@
+components:
+  schemas:
+    AgentLibraryGalleryOriginFilter:
+      type: string
+      enum: [all, generated, uploaded]
+      x-enum-varnames:
+        - AgentLibraryGalleryOriginFilterAll
+        - AgentLibraryGalleryOriginFilterGenerated
+        - AgentLibraryGalleryOriginFilterUploaded
+      description: Origin filter for Library Image Gallery queries and clear operations.
+
+    AgentLibraryGalleryItemOrigin:
+      type: string
+      enum: [generated, uploaded]
+      x-enum-varnames:
+        - AgentLibraryGalleryItemOriginGenerated
+        - AgentLibraryGalleryItemOriginUploaded
+      description: Whether a gallery image originated from an Agent or a Human upload.
+
+    AgentLibraryGalleryAuthorKind:
+      type: string
+      enum: [human, agent]
+      x-enum-varnames:
+        - AgentLibraryGalleryAuthorKindHuman
+        - AgentLibraryGalleryAuthorKindAgent
+      description: Kind of actor that authored the source message for a gallery image.
+
+    AgentLibraryGalleryAuthor:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - kind
+        - display_name
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        kind:
+          $ref: "#/components/schemas/AgentLibraryGalleryAuthorKind"
+        display_name:
+          type: string
+          maxLength: 120
+
+    AgentLibraryGalleryRoomSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - image_count
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          maxLength: 200
+        image_count:
+          type: integer
+          minimum: 0
+
+    AgentLibraryGalleryItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        Sanitized Library Image Gallery raster item metadata scoped to the
+        calling AnotherMe's bound Human owner. Never exposes account_id, host
+        filesystem paths, credentials, or signed download URLs.
+      required:
+        - document_version_id
+        - document_id
+        - message_id
+        - room_id
+        - room_name
+        - filename
+        - media_type
+        - size_bytes
+        - sha256
+        - origin
+        - author
+        - created_at
+      properties:
+        document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_name:
+          type: string
+          maxLength: 200
+        parent_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        filename:
+          type: string
+          maxLength: 255
+        media_type:
+          type: string
+          maxLength: 128
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        sha256:
+          type: string
+          maxLength: 64
+        image_width:
+          type: integer
+          minimum: 1
+        image_height:
+          type: integer
+          minimum: 1
+        origin:
+          $ref: "#/components/schemas/AgentLibraryGalleryItemOrigin"
+        author:
+          $ref: "#/components/schemas/AgentLibraryGalleryAuthor"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentLibraryGalleryListResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - items
+        - total_count
+        - hidden_count
+        - rooms
+        - has_more
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/AgentLibraryGalleryItem"
+        total_count:
+          type: integer
+          minimum: 0
+        hidden_count:
+          type: integer
+          minimum: 0
+        rooms:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentLibraryGalleryRoomSummary"
+        has_more:
+          type: boolean
+        next_cursor:
+          type: string
+          minLength: 1
+          maxLength: 1024
+
+    AgentLibraryGalleryHideRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - document_version_id
+      properties:
+        document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without hiding the image.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryGalleryHideResult:
+      type: object
+      additionalProperties: false
+      required:
+        - document_version_id
+        - hidden
+      properties:
+        document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        hidden:
+          type: boolean
+
+    AgentLibraryGalleryHideResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentLibraryGalleryHideResult"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentLibraryGalleryRestoreRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - document_version_id
+      properties:
+        document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without restoring the image.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryGalleryRestoreResult:
+      type: object
+      additionalProperties: false
+      required:
+        - document_version_id
+        - restored
+      properties:
+        document_version_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        restored:
+          type: boolean
+
+    AgentLibraryGalleryRestoreResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentLibraryGalleryRestoreResult"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentLibraryGalleryRestoreAllRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without restoring hidden images.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryGalleryRestoreAllResult:
+      type: object
+      additionalProperties: false
+      required:
+        - restored_count
+      properties:
+        restored_count:
+          type: integer
+          minimum: 0
+
+    AgentLibraryGalleryRestoreAllResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentLibraryGalleryRestoreAllResult"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentLibraryGalleryClearRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        origin:
+          $ref: "#/components/schemas/AgentLibraryGalleryOriginFilter"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        rationale:
+          type: string
+          maxLength: 240
+        dry_run:
+          type: boolean
+          description: When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or hiding images.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentLibraryGalleryClearResponse:
+      oneOf:
+        - $ref: "./agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
