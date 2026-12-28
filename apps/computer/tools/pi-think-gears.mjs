@@ -29,6 +29,9 @@ const PLANNING_MARKERS = [
 
 const DISABLED_THINKING_RE = /^(?:none|off|disabled)$/iu;
 const STRUCTURED_OUTPUT_RE = /^(?:json_schema|json_object)$/iu;
+const LEADING_UNSUPPORTED_STATUS_RE =
+  /^\s*(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?\s*[:=]?\s*)?(400|422)(?=$|[\s:"'({[])/iu;
+const isEnumerable = Object.prototype.propertyIsEnumerable;
 
 const isUnsupportedBudgetStatus = (status) => status === 400 || status === 422;
 const isDisabledString = (value) =>
@@ -39,102 +42,124 @@ const isStructuredFormatType = (value) =>
   typeof value === "string" && STRUCTURED_OUTPUT_RE.test(value.trim());
 
 function isDisabledOrBudgetedControl(value) {
-  if (isDisabledSentinel(value)) return true;
   return (
-    isPlainRecord(value) &&
-    (value.enabled === false ||
-      isDisabledString(value.type) ||
-      isDisabledString(value.effort) ||
-      value.budget_tokens !== undefined ||
-      value.max_tokens !== undefined ||
-      value.budget !== undefined)
+    isDisabledSentinel(value) ||
+    (isPlainRecord(value) &&
+      (value.enabled === false ||
+        isDisabledString(value.type) ||
+        isDisabledString(value.effort) ||
+        value.budget_tokens !== undefined ||
+        value.max_tokens !== undefined ||
+        value.budget !== undefined))
   );
 }
 
-function isWarmupRequest(payload, extractRequestMaxTokens) {
+function createPayloadReader(payload) {
+  const cached = Object.create(null);
+  const read = (key) => {
+    if (typeof key !== "string") return Reflect.get(payload, key, payload);
+    if (Object.hasOwn(cached, key)) return cached[key];
+    if (!(key in payload)) return undefined;
+    const value = Reflect.get(payload, key, payload);
+    cached[key] = value;
+    return value;
+  };
+  const copyWith = (field, value) => {
+    const next = {};
+    for (const key of Object.keys(payload)) {
+      Object.defineProperty(next, key, {
+        value: Object.hasOwn(cached, key) ? cached[key] : payload[key],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    for (const sym of Object.getOwnPropertySymbols(payload)) {
+      if (isEnumerable.call(payload, sym)) next[sym] = payload[sym];
+    }
+    next[field] = value;
+    return next;
+  };
+  return { read, copyWith };
+}
+
+function isWarmupRequest(payload, read, extractRequestMaxTokens) {
   if (typeof extractRequestMaxTokens === "function") {
-    return extractRequestMaxTokens(payload) === 1;
+    const view = new Proxy(payload, { get: (_, prop) => read(prop) });
+    return extractRequestMaxTokens(view) === 1;
   }
   return (
-    positiveInt(payload.max_completion_tokens) === 1 ||
-    positiveInt(payload.max_tokens) === 1
+    positiveInt(read("max_completion_tokens")) === 1 ||
+    positiveInt(read("max_tokens")) === 1
   );
 }
 
 // Single-read, getter-safe eligibility inspection: reads each inspected
-// property at most once, never touches message/array getters, and never clones
-// or mutates `payload`.
-function shouldSkipBudgetInjection(payload, negotiatedField) {
-  if (payload[negotiatedField] !== undefined) return true;
+// property at most once via `read`, never touches message/array getters, and
+// never clones or mutates `payload`.
+function shouldSkipBudgetInjection(read, negotiatedField) {
+  if (read(negotiatedField) !== undefined) return true;
   for (const field of EXPLICIT_BUDGET_FIELDS) {
-    if (field !== negotiatedField && payload[field] !== undefined) return true;
+    if (field !== negotiatedField && read(field) !== undefined) return true;
   }
   if (
-    isDisabledOrBudgetedControl(payload.thinking) ||
-    isDisabledOrBudgetedControl(payload.reasoning) ||
-    isDisabledSentinel(payload.reasoning_effort) ||
-    isDisabledSentinel(payload.enable_thinking)
+    isDisabledOrBudgetedControl(read("thinking")) ||
+    isDisabledOrBudgetedControl(read("reasoning")) ||
+    isDisabledSentinel(read("reasoning_effort")) ||
+    isDisabledSentinel(read("enable_thinking"))
   ) {
     return true;
   }
-  const kwargs = payload.chat_template_kwargs;
+  const kw = read("chat_template_kwargs");
   if (
-    isPlainRecord(kwargs) &&
-    (isDisabledSentinel(kwargs.enable_thinking) ||
-      isDisabledSentinel(kwargs.thinking))
+    isPlainRecord(kw) &&
+    (isDisabledSentinel(kw.enable_thinking) || isDisabledSentinel(kw.thinking))
   ) {
     return true;
   }
-  const responseFormat = payload.response_format;
-  if (
-    isPlainRecord(responseFormat) &&
-    isStructuredFormatType(responseFormat.type)
-  ) {
-    return true;
+  const rf = read("response_format");
+  if (isPlainRecord(rf) && isStructuredFormatType(rf.type)) return true;
+  const text = read("text");
+  const fmt = isPlainRecord(text) ? text.format : undefined;
+  return isPlainRecord(fmt) && isStructuredFormatType(fmt.type);
+}
+
+function extractErrorStatusCode(errorMessage, extractStructured) {
+  if (typeof errorMessage !== "string" || !errorMessage) return undefined;
+  if (typeof extractStructured === "function") {
+    const state = { statusCode: undefined, tokens: new Set() };
+    extractStructured(errorMessage, state);
+    if (state.statusCode !== undefined) return state.statusCode;
   }
-  const text = payload.text;
-  const textFormat = isPlainRecord(text) ? text.format : undefined;
-  return isPlainRecord(textFormat) && isStructuredFormatType(textFormat.type);
+  const match = LEADING_UNSUPPORTED_STATUS_RE.exec(errorMessage);
+  return match ? Number(match[1]) : undefined;
 }
 
 function uiResultNeedsPlanningGear(event) {
   if (!event || !isUiExecToolName(event.toolName) || event.isError) return true;
-  const meta = extractUiExecObservationMeta(event);
-  if (
-    meta.errorCode ||
-    meta.escalation ||
-    meta.hasUnknownActions ||
-    meta.stateReset
-  ) {
+  const m = extractUiExecObservationMeta(event);
+  if (m.errorCode || m.escalation || m.hasUnknownActions || m.stateReset) {
     return true;
   }
   const { textBlocks } = estimateContentCharsAndImages(event.content);
-  return textBlocks.some((text) =>
-    PLANNING_MARKERS.some((marker) => text.includes(marker)),
-  );
+  return textBlocks.some((t) => PLANNING_MARKERS.some((p) => t.includes(p)));
 }
 
 /**
- * Single-session Pi turn extension for adaptive local thinking-budget gears.
- *
- * One Pi session executes single-flight assistant turns through `pi.on(...)`
- * lifecycle hooks; concurrent multi-session isolation is achieved by
- * registering one independent extension instance per Pi session.
- *
+ * Single-session Pi extension for adaptive local thinking-budget gears.
  * Leaves Turn 0, non-UI Runs, warmups, explicit-budget, thinking-disabled,
  * structured-output, and error/modal/bot-wall/state-reset planning turns
- * untouched (preserving configured reasoning_effort and never sending a budget
- * to cloud/BYOK providers), and shifts consecutive clean `ui_exec` reaction
- * turns to 96 thinking tokens. Auto-disables per `(provider, model)` on HTTP
- * 400 or HTTP 422 without mutating caller-supplied `opts` or `deps`.
+ * untouched, shifts consecutive clean `ui_exec` reaction turns to 96 tokens,
+ * and auto-disables per `(provider, model)` on HTTP 400 or 422 without
+ * mutating caller-supplied payloads, `opts`, or `deps`.
  */
 export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   const safeOpts = isPlainRecord(opts) ? opts : {};
   const safeDeps = isPlainRecord(deps) ? deps : {};
   const activeUiFeatures = safeOpts.activeUiFeatures ??
     safeDeps.activeUiFeatures ?? { think_gears: true };
-  const enabled = safeOpts.enabled ?? activeUiFeatures?.think_gears;
-  if (!enabled || typeof pi?.on !== "function") return false;
+  if (!(safeOpts.enabled ?? activeUiFeatures?.think_gears)) return false;
+  if (typeof pi?.on !== "function") return false;
 
   const reactionTokens =
     positiveInt(safeOpts.reactionTokens) ?? THINKING_GEAR_REACTION_TOKENS;
@@ -149,24 +174,21 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   }
 
   const budgetFor = safeDeps.bindManagedOption(budget, budget.model);
-  let consecutiveCleanUiTurns = 0;
+  const { extractRequestMaxTokens, extractStructuredFieldsFromText } = safeDeps;
   let needsPlanning = true;
   let assistantStreaming = false;
   let pendingInjectedModelKey = "";
   const unsupportedModels = new Set();
 
   pi.on("agent_start", () => {
-    consecutiveCleanUiTurns = 0;
     needsPlanning = true;
     assistantStreaming = false;
     pendingInjectedModelKey = "";
-    return undefined;
   });
 
   pi.on("agent_end", () => {
     assistantStreaming = false;
     pendingInjectedModelKey = "";
-    return undefined;
   });
 
   pi.on("message_start", (event) => {
@@ -177,7 +199,6 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       assistantStreaming = true;
       pendingInjectedModelKey = "";
     }
-    return undefined;
   });
 
   pi.on("after_provider_response", (event) => {
@@ -189,62 +210,52 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       unsupportedModels.add(pendingInjectedModelKey);
       pendingInjectedModelKey = "";
     }
-    return undefined;
   });
 
   pi.on("message_end", (event) => {
-    if (event?.message?.role === "assistant") {
-      assistantStreaming = false;
-      if (
-        pendingInjectedModelKey &&
-        event.message.stopReason === "error" &&
-        typeof event.message.errorMessage === "string" &&
-        typeof safeDeps.extractStructuredFieldsFromText === "function"
-      ) {
-        const parsedState = { statusCode: undefined, tokens: new Set() };
-        safeDeps.extractStructuredFieldsFromText(
-          event.message.errorMessage,
-          parsedState,
-        );
-        if (isUnsupportedBudgetStatus(parsedState.statusCode)) {
-          unsupportedModels.add(pendingInjectedModelKey);
-        }
-      }
-      pendingInjectedModelKey = "";
+    if (event?.message?.role !== "assistant") return;
+    assistantStreaming = false;
+    const status =
+      pendingInjectedModelKey && event.message.stopReason === "error"
+        ? extractErrorStatusCode(
+            event.message.errorMessage,
+            extractStructuredFieldsFromText,
+          )
+        : undefined;
+    if (isUnsupportedBudgetStatus(status)) {
+      unsupportedModels.add(pendingInjectedModelKey);
     }
-    return undefined;
+    pendingInjectedModelKey = "";
   });
 
   pi.on("tool_result", (event) => {
-    if (uiResultNeedsPlanningGear(event)) {
-      needsPlanning = true;
-      consecutiveCleanUiTurns = 0;
-    } else {
-      consecutiveCleanUiTurns += 1;
-      needsPlanning = false;
-    }
-    return undefined;
+    needsPlanning = uiResultNeedsPlanningGear(event);
   });
 
   pi.on("before_provider_request", (event, ctx) => {
-    if (assistantStreaming || !isPlainRecord(event?.payload)) return undefined;
-    if (isWarmupRequest(event.payload, safeDeps.extractRequestMaxTokens)) {
+    if (assistantStreaming) return undefined;
+    const payload = event?.payload;
+    if (!isPlainRecord(payload)) {
+      pendingInjectedModelKey = "";
       return undefined;
     }
+    const reader = createPayloadReader(payload);
+    const prevPending = pendingInjectedModelKey;
     pendingInjectedModelKey = "";
+    if (isWarmupRequest(payload, reader.read, extractRequestMaxTokens)) {
+      pendingInjectedModelKey = prevPending;
+      return undefined;
+    }
     const model = ctx?.model;
     if (!model?.reasoning) return undefined;
     const hint = budgetFor(model);
-    if (!hint || unsupportedModels.has(hint.model)) return undefined;
-    // Only inject the Kit option on UI reaction turns after a clean ui_exec
-    // result; never inject on Turn 0, non-UI Runs, or error/modal recovery turns.
-    if (needsPlanning || consecutiveCleanUiTurns < 1) return undefined;
-    if (shouldSkipBudgetInjection(event.payload, hint.field)) return undefined;
+    if (!hint || unsupportedModels.has(hint.model) || needsPlanning) {
+      return undefined;
+    }
+    if (shouldSkipBudgetInjection(reader.read, hint.field)) return undefined;
+    const nextPayload = reader.copyWith(hint.field, reactionTokens);
     pendingInjectedModelKey = hint.model;
-    return {
-      ...event.payload,
-      [hint.field]: reactionTokens,
-    };
+    return nextPayload;
   });
 
   return true;
