@@ -286,13 +286,32 @@ func TestP1_2ConcurrentSameKeyRetriesSingleProviderInvocationPostgres(t *testing
 	if summaryCalls.Load() != 1 {
 		t.Fatalf("P1-2 VIOLATION: expected strictly 1 summary refresh trigger, got %d", summaryCalls.Load())
 	}
+	sawSummaryTriggered := false
 	for i := range workers {
 		if retErrs[i] != nil {
 			t.Fatalf("concurrent retranscribe worker %d failed: %v", i, retErrs[i])
 		}
-		if retResults[i].RetranscribeCount != 1 || !retResults[i].SummaryTriggered || retResults[i].SummaryStatus != "pending" || retResults[i].RevisionVersion != retResults[0].RevisionVersion {
+		if retResults[i].RetranscribeCount != 1 || !retResults[i].MemoPreserved || retResults[i].RevisionVersion != retResults[0].RevisionVersion {
 			t.Fatalf("worker %d mismatch: got=%+v want=%+v", i, retResults[i], retResults[0])
 		}
+		if retResults[i].SummaryTriggered && retResults[i].SummaryStatus == "pending" {
+			sawSummaryTriggered = true
+		}
+	}
+	if !sawSummaryTriggered {
+		t.Fatalf("expected leader worker to report SummaryTriggered=true with SummaryStatus=pending")
+	}
+	// Post-completion replay must observe the updated summary flags with zero extra provider calls.
+	postReplay, err := svc.RetranscribeMeeting(ctx, meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                accountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             actorID,
+		MeetingID:                meetingID,
+		ConfirmReplaceTranscript: true,
+		IdempotencyKey:           "concurrent-retranscribe-key-1",
+	})
+	if err != nil || !postReplay.SummaryTriggered || postReplay.SummaryStatus != "pending" || sttCalls.Load() != 1 || summaryCalls.Load() != 1 {
+		t.Fatalf("post-completion replay mismatch: res=%+v stt=%d summary=%d err=%v", postReplay, sttCalls.Load(), summaryCalls.Load(), err)
 	}
 
 	// 2. 6 concurrent GeneratePreMeetingBrief calls with identical IdempotencyKey -> strictly 1 LLM call!
@@ -1117,5 +1136,373 @@ func TestP2_7_8_9PreBriefHashSkipCacheSeriesInheritanceAndGuardedRestorePostgres
 	})
 	if err != nil || skip2.ID != skip1.ID || !skip2.Skipped {
 		t.Fatalf("P2-7 expected scheduled skip to hit persisted cache (id1=%s id2=%s err=%v)", skip1.ID, skip2.ID, err)
+	}
+}
+
+func TestR3_P1_1AtomicIdempotencyCompletionNeverStucksOnPostCommitFailurePostgres(t *testing.T) {
+	pool, _ := openMeetingLifecycleTestPool(t)
+	ctx := t.Context()
+
+	const (
+		tenantID  = "tenant_r3_p1_1"
+		accountID = "acc_r3_p1_1"
+		actorID   = "act_r3_p1_1"
+		roomID    = "room_r3_p1_1"
+		meetingA  = "cap_r3_p1_1_sumfail"
+		meetingB  = "cap_r3_p1_1_updfail"
+		meetingC  = "cap_r3_p1_1_resume"
+		seg0KeyA  = "object_31000000000000000000000000000001"
+		seg0KeyB  = "object_31000000000000000000000000000002"
+		seg0KeyC  = "object_31000000000000000000000000000003"
+		seg1KeyC  = "object_31000000000000000000000000000004"
+		seg2KeyC  = "object_31000000000000000000000000000005"
+	)
+	seedTenantHumanRoom(t, pool, tenantID, accountID, actorID, "Alice", roomID)
+	seedFinalizedCapture(t, pool, tenantID, roomID, actorID, meetingA, "vs_r3_p1_1a", seg0KeyA, "", "", time.Now().UTC().Add(-2*time.Hour), true)
+	seedFinalizedCapture(t, pool, tenantID, roomID, actorID, meetingB, "vs_r3_p1_1b", seg0KeyB, "", "", time.Now().UTC().Add(-2*time.Hour), true)
+	seedFinalizedCapture(t, pool, tenantID, roomID, actorID, meetingC, "vs_r3_p1_1c", seg0KeyC, "", "", time.Now().UTC().Add(-2*time.Hour), true)
+	seedAudioDocVersion(t, pool, tenantID, actorID, "doc_r3_c1", "dver_r3_c1", seg1KeyC, "audio/wav", "c1.wav")
+	seedAudioDocVersion(t, pool, tenantID, actorID, "doc_r3_c2", "dver_r3_c2", seg2KeyC, "audio/wav", "c2.wav")
+
+	assertReplayCompleted := func(op, key string) {
+		t.Helper()
+		var state string
+		var bodyLen int
+		if err := pool.QueryRow(ctx, `
+			SELECT state, octet_length(response_body)
+			FROM public.command_replays
+			WHERE scope=$1 AND operation=$2 AND key=$3
+		`, "account:"+accountID, op, key).Scan(&state, &bodyLen); err != nil {
+			t.Fatalf("read command_replays (%s/%s): %v", op, key, err)
+		}
+		if state != "completed" || bodyLen == 0 {
+			t.Fatalf("P1-1 VIOLATION: command_replays (%s/%s) state=%q bodyLen=%d, want completed + non-empty body", op, key, state, bodyLen)
+		}
+	}
+
+	// Subcase A: Post-commit TriggerSummaryRefresh FAILS -> command_replays is ALREADY
+	// completed atomically with the transcript commit, and retry replays cleanly without hanging!
+	var sttCallsA atomic.Int32
+	svcA := meetingworkspace.New(meetingworkspace.Config{
+		Pool: pool,
+		RetranscribeAudio: func(_ context.Context, _ meetingworkspace.RetranscribeAudioRequest) (meetingworkspace.RetranscribeAudioResult, error) {
+			sttCallsA.Add(1)
+			return meetingworkspace.RetranscribeAudioResult{
+				STTProvider: "local",
+				Utterances:  []meetingworkspace.RetranscribedUtterance{{StartOffsetMS: 1000, EndOffsetMS: 5000, Text: "Committed despite summary failure."}},
+			}, nil
+		},
+		TriggerSummaryRefresh: func(_ context.Context, _, _, _ string) (string, error) {
+			return "", errors.New("memory service 503 unavailable")
+		},
+	})
+	const keyA = "r3-p1-1-summary-fail-01"
+	resA1, err := svcA.RetranscribeMeeting(ctx, meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                accountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             actorID,
+		MeetingID:                meetingA,
+		ConfirmReplaceTranscript: true,
+		IdempotencyKey:           keyA,
+	})
+	if err != nil || resA1.RetranscribeCount != 1 || resA1.SummaryTriggered {
+		t.Fatalf("Subcase A initial retranscribe unexpected: res=%+v err=%v", resA1, err)
+	}
+	assertReplayCompleted("retranscribeMeeting:"+meetingA, keyA)
+
+	retryCtxA, cancelA := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelA()
+	resA2, err := svcA.RetranscribeMeeting(retryCtxA, meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                accountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             actorID,
+		MeetingID:                meetingA,
+		ConfirmReplaceTranscript: true,
+		IdempotencyKey:           keyA,
+	})
+	if err != nil || resA2.RevisionVersion != resA1.RevisionVersion || resA2.RetranscribeCount != 1 || sttCallsA.Load() != 1 {
+		t.Fatalf("Subcase A same-key retry failed or double-invoked STT: res=%+v sttCalls=%d err=%v", resA2, sttCallsA.Load(), err)
+	}
+
+	// Subcase B: Post-commit TriggerSummaryRefresh SUCCEEDS, but the best-effort
+	// post-commit replay metadata UPDATE fails (simulated DB blip/timeout) ->
+	// command_replays is ALREADY completed atomically with the transcript commit,
+	// NEVER stuck in state='reserved', and same-key retries succeed immediately!
+	var sttCallsB atomic.Int32
+	var updateHookCallsB atomic.Int32
+	svcB := meetingworkspace.New(meetingworkspace.Config{
+		Pool: pool,
+		RetranscribeAudio: func(_ context.Context, _ meetingworkspace.RetranscribeAudioRequest) (meetingworkspace.RetranscribeAudioResult, error) {
+			sttCallsB.Add(1)
+			return meetingworkspace.RetranscribeAudioResult{
+				STTProvider: "local",
+				Utterances:  []meetingworkspace.RetranscribedUtterance{{StartOffsetMS: 1000, EndOffsetMS: 5000, Text: "Committed despite replay update failure."}},
+			}, nil
+		},
+		TriggerSummaryRefresh: func(_ context.Context, _, _, _ string) (string, error) {
+			return "pending", nil
+		},
+	})
+	meetingworkspace.SetUpdateCompletedReplayBodyHookForTest(svcB, func(_ context.Context, _, _, _ string, _ []byte) error {
+		updateHookCallsB.Add(1)
+		return errors.New("simulated post-commit DB timeout")
+	})
+
+	const keyB = "r3-p1-1-post-update-fail-01"
+	resB1, err := svcB.RetranscribeMeeting(ctx, meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                accountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             actorID,
+		MeetingID:                meetingB,
+		ConfirmReplaceTranscript: true,
+		IdempotencyKey:           keyB,
+	})
+	if err != nil || resB1.RetranscribeCount != 1 || !resB1.SummaryTriggered || resB1.SummaryStatus != "pending" || updateHookCallsB.Load() != 1 {
+		t.Fatalf("Subcase B initial retranscribe unexpected: res=%+v hookCalls=%d err=%v", resB1, updateHookCallsB.Load(), err)
+	}
+	assertReplayCompleted("retranscribeMeeting:"+meetingB, keyB)
+
+	retryCtxB, cancelB := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelB()
+	resB2, err := svcB.RetranscribeMeeting(retryCtxB, meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                accountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             actorID,
+		MeetingID:                meetingB,
+		ConfirmReplaceTranscript: true,
+		IdempotencyKey:           keyB,
+	})
+	if err != nil || resB2.RevisionVersion != resB1.RevisionVersion || resB2.RetranscribeCount != 1 || sttCallsB.Load() != 1 {
+		t.Fatalf("Subcase B same-key retry blocked or failed after post-commit update error: res=%+v sttCalls=%d err=%v", resB2, sttCallsB.Load(), err)
+	}
+
+	// Subcase C: ResumeMeetingCapture(Complete:true) AND CompleteResumedCaptureSegment
+	// MUST likewise never leave command_replays stuck when post-commit metadata update fails!
+	const keyC1 = "r3-p1-1-resume-complete-fail-01"
+	const keyC2Start = "r3-p1-1-resume-start-02"
+	const keyC2Complete = "r3-p1-1-complete-seg-fail-02"
+	resC1, err := svcB.ResumeMeetingCapture(ctx, meetingworkspace.ResumeCaptureInput{
+		AccountID:      accountID,
+		TenantID:       tenantID,
+		OwnerActorID:   actorID,
+		MeetingID:      meetingC,
+		IdempotencyKey: keyC1,
+		Complete:       true,
+		Audio:          meetingworkspace.ContinuationAudioMetadata{DocumentVersionID: "dver_r3_c1", DurationMS: 15_000},
+		TranscriptSegments: []meetingworkspace.ContinuationTranscriptUtterance{
+			{StartOffsetMS: 1000, EndOffsetMS: 5000, SpeakerID: "spk_1", Text: "Resume segment 1 atomic."},
+		},
+	})
+	if err != nil || !resC1.SummaryRefreshTriggered {
+		t.Fatalf("Subcase C1 resume complete failed: res=%+v err=%v", resC1, err)
+	}
+	assertReplayCompleted("resumeMeetingCapture:"+meetingC, keyC1)
+	retryCtxC1, cancelC1 := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelC1()
+	resC1Replay, err := svcB.ResumeMeetingCapture(retryCtxC1, meetingworkspace.ResumeCaptureInput{
+		AccountID:      accountID,
+		TenantID:       tenantID,
+		OwnerActorID:   actorID,
+		MeetingID:      meetingC,
+		IdempotencyKey: keyC1,
+		Complete:       true,
+		Audio:          meetingworkspace.ContinuationAudioMetadata{DocumentVersionID: "dver_r3_c1", DurationMS: 15_000},
+		TranscriptSegments: []meetingworkspace.ContinuationTranscriptUtterance{
+			{StartOffsetMS: 1000, EndOffsetMS: 5000, SpeakerID: "spk_1", Text: "Resume segment 1 atomic."},
+		},
+	})
+	if err != nil || resC1Replay.Segment.SegmentID != resC1.Segment.SegmentID {
+		t.Fatalf("Subcase C1 replay failed: got=%+v err=%v", resC1Replay, err)
+	}
+
+	resC2Start, err := svcB.ResumeMeetingCapture(ctx, meetingworkspace.ResumeCaptureInput{
+		AccountID:      accountID,
+		TenantID:       tenantID,
+		OwnerActorID:   actorID,
+		MeetingID:      meetingC,
+		IdempotencyKey: keyC2Start,
+	})
+	if err != nil {
+		t.Fatalf("Subcase C2 start failed: %v", err)
+	}
+	resC2Comp, err := svcB.CompleteResumedCaptureSegment(ctx, meetingworkspace.CompleteResumedSegmentInput{
+		AccountID:      accountID,
+		TenantID:       tenantID,
+		OwnerActorID:   actorID,
+		MeetingID:      meetingC,
+		SegmentID:      resC2Start.Segment.SegmentID,
+		IdempotencyKey: keyC2Complete,
+		Audio:          meetingworkspace.ContinuationAudioMetadata{DocumentVersionID: "dver_r3_c2", DurationMS: 20_000},
+		TranscriptSegments: []meetingworkspace.ContinuationTranscriptUtterance{
+			{StartOffsetMS: 1000, EndOffsetMS: 6000, SpeakerID: "spk_2", Text: "Resume segment 2 atomic."},
+		},
+	})
+	if err != nil || !resC2Comp.SummaryRefreshTriggered {
+		t.Fatalf("Subcase C2 complete failed: res=%+v err=%v", resC2Comp, err)
+	}
+	assertReplayCompleted("completeResumedCaptureSegment:"+meetingC+":"+resC2Start.Segment.SegmentID, keyC2Complete)
+	retryCtxC2, cancelC2 := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelC2()
+	resC2Replay, err := svcB.CompleteResumedCaptureSegment(retryCtxC2, meetingworkspace.CompleteResumedSegmentInput{
+		AccountID:      accountID,
+		TenantID:       tenantID,
+		OwnerActorID:   actorID,
+		MeetingID:      meetingC,
+		SegmentID:      resC2Start.Segment.SegmentID,
+		IdempotencyKey: keyC2Complete,
+		Audio:          meetingworkspace.ContinuationAudioMetadata{DocumentVersionID: "dver_r3_c2", DurationMS: 20_000},
+		TranscriptSegments: []meetingworkspace.ContinuationTranscriptUtterance{
+			{StartOffsetMS: 1000, EndOffsetMS: 6000, SpeakerID: "spk_2", Text: "Resume segment 2 atomic."},
+		},
+	})
+	if err != nil || resC2Replay.Segment.SegmentID != resC2Comp.Segment.SegmentID {
+		t.Fatalf("Subcase C2 replay failed: got=%+v err=%v", resC2Replay, err)
+	}
+}
+
+func TestR3_P1_2RetranscribeStrictContiguousSegmentCoveragePostgres(t *testing.T) {
+	pool, _ := openMeetingLifecycleTestPool(t)
+	ctx := t.Context()
+
+	const (
+		tenantID  = "tenant_r3_p1_2"
+		accountID = "acc_r3_p1_2"
+		actorID   = "act_r3_p1_2"
+		roomID    = "room_r3_p1_2"
+		meetingID = "cap_r3_p1_2"
+		seg0Key   = "object_32000000000000000000000000000001"
+		seg1Key   = "object_32000000000000000000000000000002"
+		seg2Key   = "object_32000000000000000000000000000003"
+		seg3Key   = "object_32000000000000000000000000000004"
+	)
+	seedTenantHumanRoom(t, pool, tenantID, accountID, actorID, "Alice", roomID)
+	seedFinalizedCapture(t, pool, tenantID, roomID, actorID, meetingID, "vs_r3_p1_2", seg0Key, "", "", time.Now().UTC().Add(-2*time.Hour), true)
+	seedAudioDocVersion(t, pool, tenantID, actorID, "doc_r3_s1", "dver_r3_s1", seg1Key, "audio/wav", "s1.wav")
+	seedAudioDocVersion(t, pool, tenantID, actorID, "doc_r3_s2", "dver_r3_s2", seg2Key, "audio/wav", "s2.wav")
+	seedAudioDocVersion(t, pool, tenantID, actorID, "doc_r3_s3", "dver_r3_s3", seg3Key, "audio/wav", "s3.wav")
+
+	var sttCalls atomic.Int32
+	var gotSegmentIndexes []int
+	svc := meetingworkspace.New(meetingworkspace.Config{
+		Pool: pool,
+		RetranscribeAudio: func(_ context.Context, req meetingworkspace.RetranscribeAudioRequest) (meetingworkspace.RetranscribeAudioResult, error) {
+			sttCalls.Add(1)
+			gotSegmentIndexes = make([]int, 0, len(req.AudioSegments))
+			for _, ref := range req.AudioSegments {
+				gotSegmentIndexes = append(gotSegmentIndexes, ref.SegmentIndex)
+			}
+			return meetingworkspace.RetranscribeAudioResult{
+				STTProvider: "local",
+				Utterances: []meetingworkspace.RetranscribedUtterance{
+					{StartOffsetMS: 1000, EndOffsetMS: 4000, Text: "VALID_CONTIGUOUS_0", CaptureSegmentIndex: 0},
+					{StartOffsetMS: 61000, EndOffsetMS: 64000, Text: "VALID_CONTIGUOUS_1", CaptureSegmentIndex: 1},
+					{StartOffsetMS: 91000, EndOffsetMS: 94000, Text: "VALID_CONTIGUOUS_2", CaptureSegmentIndex: 2},
+				},
+			}, nil
+		},
+	})
+
+	// 1. Append valid contiguous segments 1 and 2 -> Retranscribe across 0, 1, 2 SUCCEEDS!
+	if _, err := svc.ResumeMeetingCapture(ctx, meetingworkspace.ResumeCaptureInput{
+		AccountID:      accountID,
+		TenantID:       tenantID,
+		OwnerActorID:   actorID,
+		MeetingID:      meetingID,
+		IdempotencyKey: "r3-p1-2-seg1",
+		Complete:       true,
+		Audio:          meetingworkspace.ContinuationAudioMetadata{DocumentVersionID: "dver_r3_s1", DurationMS: 30_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seg2Res, err := svc.ResumeMeetingCapture(ctx, meetingworkspace.ResumeCaptureInput{
+		AccountID:      accountID,
+		TenantID:       tenantID,
+		OwnerActorID:   actorID,
+		MeetingID:      meetingID,
+		IdempotencyKey: "r3-p1-2-seg2",
+		Complete:       true,
+		Audio:          meetingworkspace.ContinuationAudioMetadata{DocumentVersionID: "dver_r3_s2", DurationMS: 30_000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	okRes, err := svc.RetranscribeMeeting(ctx, meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                accountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             actorID,
+		MeetingID:                meetingID,
+		ConfirmReplaceTranscript: true,
+		IdempotencyKey:           "r3-p1-2-valid-012",
+	})
+	if err != nil || okRes.RetranscribeCount != 1 || sttCalls.Load() != 1 ||
+		len(gotSegmentIndexes) != 3 || gotSegmentIndexes[0] != 0 || gotSegmentIndexes[1] != 1 || gotSegmentIndexes[2] != 2 {
+		t.Fatalf("contiguous 0,1,2 retranscribe failed: res=%+v indexes=%v stt=%d err=%v", okRes, gotSegmentIndexes, sttCalls.Load(), err)
+	}
+	revBeforeFail := okRes.RevisionVersion
+
+	// 2. Mark continuation segment 2 as status='failed' -> Retranscribe MUST fail closed
+	// with ErrAudioNotRetained (409 AUDIO_NOT_RETAINED), 0 extra STT calls, transcript untouched!
+	if _, err := pool.Exec(ctx, `
+		UPDATE public.meeting_capture_segments SET status='failed' WHERE id=$1
+	`, seg2Res.Segment.SegmentID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RetranscribeMeeting(ctx, meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                accountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             actorID,
+		MeetingID:                meetingID,
+		ConfirmReplaceTranscript: true,
+		IdempotencyKey:           "r3-p1-2-failed-seg2",
+	}); !errors.Is(err, meetingworkspace.ErrAudioNotRetained) {
+		t.Fatalf("P1-2 VIOLATION: expected ErrAudioNotRetained when continuation segment is failed, got %v", err)
+	}
+	if sttCalls.Load() != 1 {
+		t.Fatalf("STT must NOT run when a continuation segment is failed (calls=%d)", sttCalls.Load())
+	}
+
+	// 3. Create non-contiguous gap [1, 3] (missing segment 2): restore seg2 as finalized,
+	// append seg3, then delete seg2 so only segment_index 1 and 3 exist -> MUST fail closed
+	// with ErrAudioNotRetained (409 AUDIO_NOT_RETAINED), 0 extra STT calls!
+	if _, err := pool.Exec(ctx, `
+		UPDATE public.meeting_capture_segments SET status='finalized' WHERE id=$1
+	`, seg2Res.Segment.SegmentID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ResumeMeetingCapture(ctx, meetingworkspace.ResumeCaptureInput{
+		AccountID:      accountID,
+		TenantID:       tenantID,
+		OwnerActorID:   actorID,
+		MeetingID:      meetingID,
+		IdempotencyKey: "r3-p1-2-seg3",
+		Complete:       true,
+		Audio:          meetingworkspace.ContinuationAudioMetadata{DocumentVersionID: "dver_r3_s3", DurationMS: 20_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		DELETE FROM public.meeting_capture_segments WHERE id=$1
+	`, seg2Res.Segment.SegmentID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RetranscribeMeeting(ctx, meetingworkspace.RetranscribeMeetingInput{
+		AccountID:                accountID,
+		TenantID:                 tenantID,
+		OwnerActorID:             actorID,
+		MeetingID:                meetingID,
+		ConfirmReplaceTranscript: true,
+		IdempotencyKey:           "r3-p1-2-gap-1-3",
+	}); !errors.Is(err, meetingworkspace.ErrAudioNotRetained) {
+		t.Fatalf("P1-2 VIOLATION: expected ErrAudioNotRetained for non-contiguous segment indexes [1,3], got %v", err)
+	}
+	if sttCalls.Load() != 1 {
+		t.Fatalf("STT must NOT run when segment indexes have gaps [1,3] (calls=%d)", sttCalls.Load())
+	}
+
+	// Confirm the existing transcript revision was NOT overwritten by either rejected attempt!
+	wsAfter, err := svc.GetTranscript(ctx, tenantID, actorID, meetingID)
+	if err != nil || wsAfter.RevisionVersion != revBeforeFail || !strings.Contains(wsAfter.RenderedMarkdown, "VALID_CONTIGUOUS_0") {
+		t.Fatalf("rejected retranscribe unexpectedly mutated transcript: rev=%d want=%d err=%v", wsAfter.RevisionVersion, revBeforeFail, err)
 	}
 }

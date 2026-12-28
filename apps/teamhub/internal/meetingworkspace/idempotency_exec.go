@@ -88,9 +88,12 @@ func (s *Service) acquireOrWaitIdempotency(
 	}
 }
 
-// completeIdempotencyDetached finalizes a reserved idempotency record using a
-// bounded detached context so request cancellation after durable commit cannot
-// leave the key stuck in reserved state.
+// completeIdempotencyDetached finalizes a reserved idempotency record for
+// read-only cache-hit paths (where no prior DB mutation was committed and a
+// failure returns an error so defer releases the reservation). Callers that
+// commit a durable DB write MUST call idempotency.Complete inside the SAME
+// commit transaction and use updateCompletedIdempotencyBodyDetached for any
+// best-effort post-commit metadata enrichment.
 func (s *Service) completeIdempotencyDetached(
 	parent context.Context,
 	key idempotency.Key,
@@ -109,6 +112,44 @@ func (s *Service) completeIdempotencyDetached(
 			return err
 		}
 		return idempotency.Complete(ctx, tx, key, rec)
+	})
+}
+
+// updateCompletedIdempotencyBodyDetached performs a best-effort response_body
+// refresh on an ALREADY-completed command_replays row (e.g., attaching
+// post-commit summary_triggered / summary_status flags). Because the row was
+// already transitioned to state='completed' atomically inside the business
+// commit transaction, any failure here can NEVER leave a reservation stuck in
+// state='reserved'.
+func (s *Service) updateCompletedIdempotencyBodyDetached(
+	parent context.Context,
+	key idempotency.Key,
+	body []byte,
+) error {
+	if key.Key == "" || s.pool == nil {
+		return nil
+	}
+	if s.updateCompletedReplayBodyHook != nil {
+		return s.updateCompletedReplayBodyHook(parent, key.Scope, key.Operation, key.Key, body)
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), idempotencyDetachedTimeout)
+	defer cancel()
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := idempotency.Lock(ctx, tx, key); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `
+			UPDATE public.command_replays
+			SET response_body = $4
+			WHERE scope = $1
+			  AND operation = $2
+			  AND key = $3
+			  AND state = 'completed'
+		`, key.Scope, key.Operation, key.Key, body)
+		return err
 	})
 }
 

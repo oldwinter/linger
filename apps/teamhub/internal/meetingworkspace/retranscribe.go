@@ -427,18 +427,19 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 			return prefErr
 		}
 		willTriggerSummary = prefs.AutoSummarizeMeetings && s.triggerSummaryRefresh != nil
-		if !willTriggerSummary {
-			encodedResp, encErr := json.Marshal(result)
-			if encErr != nil {
-				return encErr
-			}
-			return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
-				ResourceID: capture.ID,
-				Status:     http.StatusOK,
-				Body:       encodedResp,
-			})
+
+		// ALWAYS complete the idempotency row atomically inside the SAME commit
+		// transaction so a post-commit summary or DB failure can NEVER leave
+		// command_replays permanently stuck in state='reserved'.
+		encodedResp, encErr := json.Marshal(result)
+		if encErr != nil {
+			return encErr
 		}
-		return nil
+		return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
+			ResourceID: capture.ID,
+			Status:     http.StatusOK,
+			Body:       encodedResp,
+		})
 	})
 	if err != nil {
 		return RetranscribeMeetingResult{}, err
@@ -454,15 +455,10 @@ func (s *Service) RetranscribeMeeting(ctx context.Context, input RetranscribeMee
 		} else {
 			result.SummaryTriggered = true
 			result.SummaryStatus = strings.TrimSpace(summaryStatus)
-		}
-		encodedResp, encErr := json.Marshal(result)
-		if encErr == nil {
-			if compErr := s.completeIdempotencyDetached(ctx, idemKey, idempotency.Record{
-				ResourceID: capture.ID,
-				Status:     http.StatusOK,
-				Body:       encodedResp,
-			}); compErr != nil && s.logger != nil {
-				s.logger.Warn("meeting_retranscribe.complete_idempotency_failed", "capture_session_id", capture.ID, "error", compErr)
+			if encodedResp, encErr := json.Marshal(result); encErr == nil {
+				if updErr := s.updateCompletedIdempotencyBodyDetached(ctx, idemKey, encodedResp); updErr != nil && s.logger != nil {
+					s.logger.Warn("meeting_retranscribe.update_replay_summary_flags_failed", "capture_session_id", capture.ID, "error", updErr)
+				}
 			}
 		}
 	}
@@ -487,11 +483,49 @@ func validateRetranscribeCaptureState(capture store.AuthorizeMeetingWorkspaceCap
 	return nil
 }
 
+// validateContiguousContinuationSegments enforces strict 100% contiguous 1..N
+// chronological continuation segment coverage with zero gaps, zero duplicate
+// indexes, no in-progress continuations, and no failed or audio-deleted
+// segments. Active continuations fail closed with ErrMeetingCaptureInProgress;
+// failed, missing, non-contiguous, or audio-deleted segments fail closed with
+// ErrAudioNotRetained (never silently skipped).
+func validateContiguousContinuationSegments(resumedRows []store.MeetingCaptureSegment) ([]store.MeetingCaptureSegment, error) {
+	orderedSegs := slices.Clone(resumedRows)
+	slices.SortFunc(orderedSegs, func(a, b store.MeetingCaptureSegment) int {
+		if a.SegmentIndex < b.SegmentIndex {
+			return -1
+		}
+		if a.SegmentIndex > b.SegmentIndex {
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	for _, seg := range orderedSegs {
+		if seg.Status == "recording" || seg.Status == "finalizing" {
+			return nil, ErrMeetingCaptureInProgress
+		}
+	}
+	for idx, seg := range orderedSegs {
+		expectedIndex := idx + 1
+		if int(seg.SegmentIndex) != expectedIndex {
+			return nil, ErrAudioNotRetained
+		}
+		if seg.Status != "finalized" {
+			return nil, ErrAudioNotRetained
+		}
+		if seg.AudioDeletedAt.Valid {
+			return nil, ErrAudioNotRetained
+		}
+	}
+	return orderedSegs, nil
+}
+
 // collectStrictRetainedAudioSegmentsTx resolves strictly ONE authoritative,
 // server-verified immutable audio object per expected segment in deterministic
-// chronological order (segment 0 followed by every finalized continuation
-// segment 1..N). Requires 100% coverage: if ANY required segment's raw audio is
-// missing, deleted, non-audio, or unverified, fails closed with ErrAudioNotRetained.
+// contiguous chronological order (segment 0 followed by continuation segments
+// 1..N with zero gaps and zero skipped/failed segments). If ANY required
+// segment is failed, non-contiguous, missing, deleted, non-audio, or
+// unverified, fails closed with ErrAudioNotRetained.
 func (s *Service) collectStrictRetainedAudioSegmentsTx(
 	ctx context.Context,
 	q *store.Queries,
@@ -500,6 +534,10 @@ func (s *Service) collectStrictRetainedAudioSegmentsTx(
 ) ([]RetainedAudioSegmentRef, error) {
 	if capture.AudioDeletedAt.Valid {
 		return nil, ErrAudioNotRetained
+	}
+	orderedSegs, validErr := validateContiguousContinuationSegments(resumedRows)
+	if validErr != nil {
+		return nil, validErr
 	}
 	deletedKeys := deletedObjectKeySet(capture.AudioDeletedObjectKeys)
 
@@ -530,30 +568,14 @@ func (s *Service) collectStrictRetainedAudioSegmentsTx(
 	seg0.SegmentIndex = 0
 	seg0.TimelineOffsetMS = 0
 	if seg0.DurationMS <= 0 {
-		seg0.DurationMS = computeBaseSegmentDurationFromRows(capture, nil, resumedRows)
+		seg0.DurationMS = computeBaseSegmentDurationFromRows(capture, nil, orderedSegs)
 	}
 
-	refs := make([]RetainedAudioSegmentRef, 0, 1+len(resumedRows))
+	refs := make([]RetainedAudioSegmentRef, 0, 1+len(orderedSegs))
 	refs = append(refs, seg0)
 	seenKeys := map[string]struct{}{seg0.ObjectKey: {}}
 
-	// Resolve every finalized continuation segment in strict segment_index ASC order.
-	orderedSegs := slices.Clone(resumedRows)
-	slices.SortFunc(orderedSegs, func(a, b store.MeetingCaptureSegment) int {
-		return int(a.SegmentIndex - b.SegmentIndex)
-	})
-
 	for _, seg := range orderedSegs {
-		if seg.Status == "failed" {
-			continue
-		}
-		if seg.Status != "finalized" {
-			return nil, ErrMeetingCaptureInProgress
-		}
-		if seg.AudioDeletedAt.Valid {
-			return nil, ErrAudioNotRetained
-		}
-
 		ref, segOK, segErr := s.resolveContinuationSegmentAudioRefTx(ctx, q, capture, seg, deletedKeys)
 		if segErr != nil {
 			return nil, segErr

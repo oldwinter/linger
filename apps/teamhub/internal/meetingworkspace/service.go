@@ -117,21 +117,22 @@ type VoiceSettingsLoader func(ctx context.Context, accountID, tenantID string) (
 
 // Service implements Anarlog Wave 1 & Wave 2 meeting workspace and lifecycle operations.
 type Service struct {
-	pool                       *pgxpool.Pool
-	queries                    *store.Queries
-	logger                     *slog.Logger
-	publishToRoom              RoomMessagePublisher
-	loadMemorySummary          SummaryLoader
-	isAirgapped                func() bool
-	isCloudBlocked             func(ctx context.Context, tenantID string) bool
-	preBriefLocalSynthesizer   PreBriefSynthesizer
-	preBriefRuntimeSynthesizer PreBriefSynthesizer
-	deleteAudioObject          AudioObjectDeleter
-	audioObjectExists          AudioObjectChecker
-	retranscribeAudio          AudioRetranscriber
-	decodeAudioSegmentSlice    AudioSegmentSliceDecoder
-	triggerSummaryRefresh      SummaryRefreshTrigger
-	loadVoiceSettings          VoiceSettingsLoader
+	pool                          *pgxpool.Pool
+	queries                       *store.Queries
+	logger                        *slog.Logger
+	publishToRoom                 RoomMessagePublisher
+	loadMemorySummary             SummaryLoader
+	isAirgapped                   func() bool
+	isCloudBlocked                func(ctx context.Context, tenantID string) bool
+	preBriefLocalSynthesizer      PreBriefSynthesizer
+	preBriefRuntimeSynthesizer    PreBriefSynthesizer
+	deleteAudioObject             AudioObjectDeleter
+	audioObjectExists             AudioObjectChecker
+	retranscribeAudio             AudioRetranscriber
+	decodeAudioSegmentSlice       AudioSegmentSliceDecoder
+	triggerSummaryRefresh         SummaryRefreshTrigger
+	loadVoiceSettings             VoiceSettingsLoader
+	updateCompletedReplayBodyHook func(ctx context.Context, scope, operation, key string, body []byte) error
 }
 
 // Config configures a meetingworkspace Service.

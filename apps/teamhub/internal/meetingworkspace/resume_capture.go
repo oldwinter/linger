@@ -426,18 +426,18 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 			}
 			willTriggerSummary = prefs.AutoSummarizeMeetings
 		}
-		if !willTriggerSummary {
-			encoded, encErr := json.Marshal(result)
-			if encErr != nil {
-				return encErr
-			}
-			return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
-				ResourceID: row.ID,
-				Status:     http.StatusOK,
-				Body:       encoded,
-			})
+		// ALWAYS complete the idempotency row atomically inside the SAME commit
+		// transaction so a post-commit failure can NEVER leave command_replays
+		// permanently stuck in state='reserved'.
+		encoded, encErr := json.Marshal(result)
+		if encErr != nil {
+			return encErr
 		}
-		return nil
+		return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
+			ResourceID: row.ID,
+			Status:     http.StatusOK,
+			Body:       encoded,
+		})
 	})
 	if err != nil {
 		return ResumeCaptureResult{}, err
@@ -446,13 +446,11 @@ func (s *Service) ResumeMeetingCapture(ctx context.Context, input ResumeCaptureI
 
 	if willTriggerSummary {
 		result.SummaryRefreshTriggered = s.maybeTriggerAutoSummaryRefresh(ctx, input.TenantID, input.OwnerActorID, capture.ID)
-		if encoded, encErr := json.Marshal(result); encErr == nil {
-			if compErr := s.completeIdempotencyDetached(ctx, idemKey, idempotency.Record{
-				ResourceID: result.Segment.SegmentID,
-				Status:     http.StatusOK,
-				Body:       encoded,
-			}); compErr != nil && s.logger != nil {
-				s.logger.Warn("meeting_resume_capture.complete_idempotency_failed", "capture_session_id", capture.ID, "error", compErr)
+		if result.SummaryRefreshTriggered {
+			if encoded, encErr := json.Marshal(result); encErr == nil {
+				if updErr := s.updateCompletedIdempotencyBodyDetached(ctx, idemKey, encoded); updErr != nil && s.logger != nil {
+					s.logger.Warn("meeting_resume_capture.update_replay_summary_flag_failed", "capture_session_id", capture.ID, "error", updErr)
+				}
 			}
 		}
 	}
@@ -693,18 +691,18 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 			}
 			willTriggerSummary = prefs.AutoSummarizeMeetings
 		}
-		if !willTriggerSummary {
-			encoded, encErr := json.Marshal(result)
-			if encErr != nil {
-				return encErr
-			}
-			return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
-				ResourceID: completed.ID,
-				Status:     http.StatusOK,
-				Body:       encoded,
-			})
+		// ALWAYS complete the idempotency row atomically inside the SAME commit
+		// transaction so a post-commit failure can NEVER leave command_replays
+		// permanently stuck in state='reserved'.
+		encoded, encErr := json.Marshal(result)
+		if encErr != nil {
+			return encErr
 		}
-		return nil
+		return idempotency.Complete(ctx, tx, idemKey, idempotency.Record{
+			ResourceID: completed.ID,
+			Status:     http.StatusOK,
+			Body:       encoded,
+		})
 	})
 	if err != nil {
 		return ResumeCaptureResult{}, err
@@ -713,13 +711,11 @@ func (s *Service) CompleteResumedCaptureSegment(ctx context.Context, input Compl
 
 	if willTriggerSummary {
 		result.SummaryRefreshTriggered = s.maybeTriggerAutoSummaryRefresh(ctx, input.TenantID, input.OwnerActorID, capture.ID)
-		if encoded, encErr := json.Marshal(result); encErr == nil {
-			if compErr := s.completeIdempotencyDetached(ctx, idemKey, idempotency.Record{
-				ResourceID: result.Segment.SegmentID,
-				Status:     http.StatusOK,
-				Body:       encoded,
-			}); compErr != nil && s.logger != nil {
-				s.logger.Warn("meeting_complete_resumed_capture.complete_idempotency_failed", "capture_session_id", capture.ID, "error", compErr)
+		if result.SummaryRefreshTriggered {
+			if encoded, encErr := json.Marshal(result); encErr == nil {
+				if updErr := s.updateCompletedIdempotencyBodyDetached(ctx, idemKey, encoded); updErr != nil && s.logger != nil {
+					s.logger.Warn("meeting_complete_resumed_capture.update_replay_summary_flag_failed", "capture_session_id", capture.ID, "error", updErr)
+				}
 			}
 		}
 	}

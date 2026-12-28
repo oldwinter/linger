@@ -478,3 +478,70 @@ func TestExtractQuickNotesActionItemsStructuredLocalized(t *testing.T) {
 		t.Fatalf("extracted non-action or completed item unexpectedly: %+v", items)
 	}
 }
+
+func TestValidateContiguousContinuationSegments(t *testing.T) {
+	t.Parallel()
+
+	now := pgtype.Timestamptz{Time: time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC), Valid: true}
+
+	// Empty continuation slice is valid (segment 0 only).
+	if got, err := validateContiguousContinuationSegments(nil); err != nil || len(got) != 0 {
+		t.Fatalf("empty continuations: got=%+v err=%v", got, err)
+	}
+
+	// Out-of-order contiguous finalized segments [2, 1] sort cleanly to [1, 2].
+	ordered, err := validateContiguousContinuationSegments([]store.MeetingCaptureSegment{
+		{ID: "mcseg_2", SegmentIndex: 2, Status: "finalized"},
+		{ID: "mcseg_1", SegmentIndex: 1, Status: "finalized"},
+	})
+	if err != nil || len(ordered) != 2 || ordered[0].SegmentIndex != 1 || ordered[1].SegmentIndex != 2 {
+		t.Fatalf("contiguous finalized continuations failed: got=%+v err=%v", ordered, err)
+	}
+
+	// Failed continuation segment MUST fail closed with ErrAudioNotRetained (never silently skipped).
+	if _, err := validateContiguousContinuationSegments([]store.MeetingCaptureSegment{
+		{ID: "mcseg_1", SegmentIndex: 1, Status: "finalized"},
+		{ID: "mcseg_2", SegmentIndex: 2, Status: "failed"},
+	}); !errors.Is(err, ErrAudioNotRetained) {
+		t.Fatalf("failed continuation expected ErrAudioNotRetained, got %v", err)
+	}
+
+	// Non-contiguous gap [1, 3] (missing segment 2) MUST fail closed with ErrAudioNotRetained.
+	if _, err := validateContiguousContinuationSegments([]store.MeetingCaptureSegment{
+		{ID: "mcseg_1", SegmentIndex: 1, Status: "finalized"},
+		{ID: "mcseg_3", SegmentIndex: 3, Status: "finalized"},
+	}); !errors.Is(err, ErrAudioNotRetained) {
+		t.Fatalf("gapped continuations [1,3] expected ErrAudioNotRetained, got %v", err)
+	}
+
+	// Missing segment 1 ([2, 3]) MUST fail closed with ErrAudioNotRetained.
+	if _, err := validateContiguousContinuationSegments([]store.MeetingCaptureSegment{
+		{ID: "mcseg_2", SegmentIndex: 2, Status: "finalized"},
+		{ID: "mcseg_3", SegmentIndex: 3, Status: "finalized"},
+	}); !errors.Is(err, ErrAudioNotRetained) {
+		t.Fatalf("missing segment 1 expected ErrAudioNotRetained, got %v", err)
+	}
+
+	// Duplicate segment_index [1, 1] MUST fail closed with ErrAudioNotRetained.
+	if _, err := validateContiguousContinuationSegments([]store.MeetingCaptureSegment{
+		{ID: "mcseg_1a", SegmentIndex: 1, Status: "finalized"},
+		{ID: "mcseg_1b", SegmentIndex: 1, Status: "finalized"},
+	}); !errors.Is(err, ErrAudioNotRetained) {
+		t.Fatalf("duplicate segment index expected ErrAudioNotRetained, got %v", err)
+	}
+
+	// Deleted continuation audio MUST fail closed with ErrAudioNotRetained.
+	if _, err := validateContiguousContinuationSegments([]store.MeetingCaptureSegment{
+		{ID: "mcseg_1", SegmentIndex: 1, Status: "finalized", AudioDeletedAt: now},
+	}); !errors.Is(err, ErrAudioNotRetained) {
+		t.Fatalf("deleted continuation audio expected ErrAudioNotRetained, got %v", err)
+	}
+
+	// Active in-progress continuation MUST fail closed with ErrMeetingCaptureInProgress.
+	if _, err := validateContiguousContinuationSegments([]store.MeetingCaptureSegment{
+		{ID: "mcseg_1", SegmentIndex: 1, Status: "finalized"},
+		{ID: "mcseg_3", SegmentIndex: 3, Status: "recording"},
+	}); !errors.Is(err, ErrMeetingCaptureInProgress) {
+		t.Fatalf("in-progress continuation expected ErrMeetingCaptureInProgress, got %v", err)
+	}
+}
