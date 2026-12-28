@@ -2,6 +2,9 @@ package daemon
 
 import (
 	"context"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
@@ -29,9 +32,58 @@ func (d *Daemon) omlxRequestController() native.OMLXRequestController {
 
 func normalizeOMLXOrigin(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimRight(trimmed, "/")
-	trimmed = strings.TrimSuffix(trimmed, "/v1")
-	return strings.ToLower(trimmed)
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#") {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Opaque != "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return ""
+	}
+
+	portStr := u.Port()
+	if portStr != "" {
+		for i := 0; i < len(portStr); i++ {
+			if portStr[i] < '0' || portStr[i] > '9' {
+				return ""
+			}
+		}
+		portNum, parseErr := strconv.Atoi(portStr)
+		if parseErr != nil || portNum < 1 || portNum > 65535 {
+			return ""
+		}
+		if (scheme == "http" && portNum == 80) || (scheme == "https" && portNum == 443) {
+			portStr = ""
+		} else {
+			portStr = strconv.Itoa(portNum)
+		}
+	}
+
+	var hostPort string
+	switch {
+	case portStr != "":
+		hostPort = net.JoinHostPort(host, portStr)
+	case strings.Contains(host, ":"):
+		hostPort = "[" + host + "]"
+	default:
+		hostPort = host
+	}
+
+	path := strings.TrimRight(u.Path, "/")
+	if len(path) >= 3 && strings.EqualFold(path[len(path)-3:], "/v1") {
+		path = strings.TrimRight(path[:len(path)-3], "/")
+	}
+	return scheme + "://" + hostPort + path
 }
 
 func (c *daemonOMLXRequestController) matchBackend(baseURL string) *localmodels.OMLXBackend {

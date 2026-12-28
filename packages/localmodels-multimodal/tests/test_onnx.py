@@ -529,6 +529,108 @@ class TestONNXServerSecurityBoundary(unittest.TestCase):
         assert isinstance(err_obj, dict)
         self.assertEqual(err_obj.get("code"), "UNKNOWN_OCR_MODEL")
 
+    def test_is_loopback_host_strict_validation(self) -> None:
+        rejected = [
+            "[127.0.0.1]evil.com",
+            "[::1].attacker.com",
+            "[localhost]evil.com:8080",
+            "[127.0.0.1]",
+            "[127.0.0.1]:8080",
+            "[localhost]",
+            "[localhost]:8080",
+            "[::1]:0",
+            "[::1]:65536",
+            "[::1]:abc",
+            "[::1]:8080:9090",
+            "[::1]:",
+            "[::1]extra",
+            "[::1%lo0]",
+            "[::ffff:127.0.0.1]",
+            "::ffff:127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:abc",
+            "127.0.0.1:",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+            "127.0.0.1@evil.com",
+            "evil.com@127.0.0.1",
+            "127.0.0.1/path",
+            "127.0.0.1?q=1",
+            "127.0.0.1#frag",
+            "127.0.0.1\r\nX-Injected: 1",
+            "127.0.0.1\x00",
+            "0.0.0.0",
+            "::",
+            "[]",
+            "[::1",
+            "::1]",
+            "",
+            "   ",
+        ]
+        for host in rejected:
+            with self.subTest(rejected=host):
+                self.assertFalse(onnx_server._is_loopback_host(host))
+        self.assertFalse(onnx_server._is_loopback_host(None))  # type: ignore[arg-type]
+
+        accepted = [
+            "localhost",
+            "LOCALHOST",
+            "localhost:8080",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "127.0.1.1:1234",
+            "[::1]",
+            "[::1]:8080",
+            "::1",
+        ]
+        for host in accepted:
+            with self.subTest(accepted=host):
+                self.assertTrue(onnx_server._is_loopback_host(host))
+
+    def test_host_header_rejects_bracket_spoofing_and_accepts_loopback(self) -> None:
+        spoofed_hosts = [
+            "[127.0.0.1]evil.com",
+            "[::1].attacker.com",
+            "[localhost]evil.com:8080",
+            "[127.0.0.1]:8080",
+            "[::1]:0",
+            "127.0.0.1:65536",
+        ]
+        for host in spoofed_hosts:
+            with self.subTest(spoofed_host=host):
+                status, payload = self._request(
+                    "GET",
+                    "/health",
+                    headers={
+                        "Host": host,
+                        "Authorization": f"Bearer {self.token}",
+                    },
+                )
+                self.assertEqual(status, 403)
+                err_obj = payload.get("error")
+                self.assertIsInstance(err_obj, dict)
+                assert isinstance(err_obj, dict)
+                self.assertEqual(err_obj.get("code"), "FORBIDDEN_HOST")
+
+        valid_hosts = [
+            f"127.0.0.1:{self.port}",
+            f"[::1]:{self.port}",
+            f"localhost:{self.port}",
+        ]
+        for host in valid_hosts:
+            with self.subTest(valid_host=host):
+                status, payload = self._request(
+                    "GET",
+                    "/health",
+                    headers={
+                        "Host": host,
+                        "Authorization": f"Bearer {self.token}",
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(payload.get("status"), "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

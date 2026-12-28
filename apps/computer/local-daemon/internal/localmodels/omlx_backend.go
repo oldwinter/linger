@@ -274,6 +274,30 @@ type OMLXConfig struct {
 	ExtraArgs          []string
 }
 
+var blockedOMLXLongFlags = []string{
+	"--mcp-config",
+	"--host",
+	"--bind",
+	"--listen",
+	"--port",
+	"--base-path",
+	"--api-key",
+	"--auth",
+	"--headless",
+	"--no-headless",
+	"--no-hf-cache",
+	"--model",
+	"--model-dir",
+	"--model-path",
+	"--memory-guard",
+	"--memory-guard-gb",
+	"--max-concurrent-requests",
+	"--hot-cache-max-size",
+	"--paged-ssd-cache-max-size",
+}
+
+var blockedOMLXShortFlags = []string{"-H", "-p", "-b", "-m"}
+
 // Validate checks loopback safety, port bounds, and guard constraints.
 func (c OMLXConfig) Validate() error {
 	if strings.TrimSpace(c.BaseURL) != "" {
@@ -310,34 +334,11 @@ func (c OMLXConfig) Validate() error {
 			}
 		}
 	}
-	for _, extra := range c.ExtraArgs {
-		trimmed := strings.TrimSpace(extra)
-		if trimmed == "" {
-			continue
-		}
-		if strings.ContainsAny(trimmed, "\x00\r\n;|&$`<>") {
-			return errors.New("omlx extra_args contains forbidden control or shell characters")
-		}
-		lower := strings.ToLower(trimmed)
-		if lower == "--mcp-config" || strings.HasPrefix(lower, "--mcp-config=") {
+	if err := ValidateExtraCLIArgs(c.ExtraArgs, blockedOMLXLongFlags, blockedOMLXShortFlags); err != nil {
+		if strings.Contains(err.Error(), "--mcp-config") {
 			return errors.New("omlx server-side --mcp-config is forbidden; MCP tools are managed solely by Pi Harness")
 		}
-		for _, blocked := range []string{
-			"--host", "--bind", "--listen", "--port",
-			"--base-path", "--api-key", "--no-hf-cache",
-			"--model-dir", "--memory-guard", "--memory-guard-gb",
-			"--max-concurrent-requests", "--hot-cache-max-size",
-			"--paged-ssd-cache-max-size",
-		} {
-			if lower == blocked || strings.HasPrefix(lower, blocked+"=") {
-				return fmt.Errorf("omlx extra arg %q is forbidden", blocked)
-			}
-		}
-		for _, blocked := range []string{"-H", "-p"} {
-			if trimmed == blocked || strings.HasPrefix(trimmed, blocked+"=") {
-				return fmt.Errorf("omlx extra arg %q is forbidden", blocked)
-			}
-		}
+		return fmt.Errorf("omlx %w", err)
 	}
 	return nil
 }

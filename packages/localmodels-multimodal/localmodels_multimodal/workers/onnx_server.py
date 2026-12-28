@@ -17,6 +17,7 @@ import binascii
 import errno
 import hmac
 import io
+import ipaddress
 import json
 import math
 import os
@@ -219,13 +220,68 @@ def _check_cancelled(cancel_check: Optional[Callable[[], bool]]) -> None:
         raise ClientDisconnectedError("client disconnected during ONNX inference")
 
 
+def _is_valid_port(port_text: str) -> bool:
+    if not port_text or not port_text.isascii() or not port_text.isdigit():
+        return False
+    port = int(port_text)
+    return 1 <= port <= 65535
+
+
 def _is_loopback_host(host: str) -> bool:
-    cleaned = host.strip().lower()
-    if cleaned.startswith("[") and "]" in cleaned:
-        cleaned = cleaned[1 : cleaned.index("]")]
-    elif ":" in cleaned and cleaned.count(":") == 1:
-        cleaned = cleaned.split(":", 1)[0]
-    return cleaned in ("127.0.0.1", "localhost", "::1")
+    if not isinstance(host, str):
+        return False
+    cleaned = host.strip(" \t")
+    if not cleaned:
+        return False
+    for ch in cleaned:
+        if ord(ch) <= 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in "@/\\?#":
+            return False
+
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end <= 1:
+            return False
+        rest = cleaned[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not _is_valid_port(rest[1:]):
+                return False
+        inner = cleaned[1:end]
+        if "[" in inner or "]" in inner or "%" in inner:
+            return False
+        try:
+            ip = ipaddress.ip_address(inner)
+        except ValueError:
+            return False
+        return isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is None and ip.is_loopback
+
+    if "[" in cleaned or "]" in cleaned:
+        return False
+
+    try:
+        bare_ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        bare_ip = None
+    if bare_ip is not None:
+        if isinstance(bare_ip, ipaddress.IPv6Address):
+            return bare_ip.ipv4_mapped is None and bare_ip.is_loopback
+        return bare_ip.is_loopback
+
+    if ":" in cleaned:
+        hostname, port_text = cleaned.split(":", 1)
+        if ":" in port_text or not _is_valid_port(port_text):
+            return False
+    else:
+        hostname = cleaned
+
+    if not hostname:
+        return False
+    if hostname.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return isinstance(ip, ipaddress.IPv4Address) and ip.is_loopback
 
 
 def _detect_image_mime(raw: bytes) -> Optional[str]:
@@ -1528,8 +1584,8 @@ class _ONNXRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status, {"error": {"code": code, "message": message}})
 
     def _check_security_and_auth(self) -> bool:
-        host_header = self.headers.get("Host", "").strip()
-        if host_header and not _is_loopback_host(host_header):
+        host_header = self.headers.get("Host")
+        if host_header is not None and host_header != "" and not _is_loopback_host(host_header):
             self._send_error_json(
                 HTTPStatus.FORBIDDEN,
                 "FORBIDDEN_HOST",
