@@ -1,6 +1,7 @@
 // Adaptive thinking-budget gears for local inference backends during active UI
 // loops (staged alongside extensions/pi-mcp.mjs).
 
+import { createHook, executionAsyncId, triggerAsyncId } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import {
@@ -26,6 +27,18 @@ const MAX_IDENTIFIED_PENDING = 256;
 const MAX_ANON_PENDING = 512;
 const MAX_TRANSPORT_DECISIONS = 256;
 const MAX_SETTLED_TRANSPORT_DECISIONS = 64;
+const MAX_ASYNC_TRACKED_IDS = 65536;
+const ASYNC_PRUNE_BATCH = 8192;
+
+// Only propagate async decision lineage across JS continuation/timer resources.
+// Excluding socket/pool handles (TCPWRAP, TLSWRAP, TickObject, etc.) prevents
+// pooled HTTP/1.1 keep-alive sockets from cross-contaminating concurrent calls.
+const PROPAGATED_ASYNC_TYPES = new Set([
+  "PROMISE",
+  "Timeout",
+  "Immediate",
+  "Microtask",
+]);
 
 const WIRE_SCALAR_KEYS = new Set([
   "model",
@@ -109,21 +122,6 @@ function isRetryableTransportResponse(statusCode, shouldRetryHeader) {
     statusCode === 429 ||
     statusCode >= 500
   );
-}
-
-function hashJsonPayload(obj) {
-  let serialized;
-  try {
-    serialized = JSON.stringify(obj);
-  } catch {
-    return null;
-  }
-  if (typeof serialized !== "string") return null;
-  const bytes = Buffer.from(serialized, "utf8");
-  return {
-    hash: createHash("sha256").update(bytes).digest("hex"),
-    byteLen: bytes.byteLength,
-  };
 }
 
 function pickEarliest(items, compare) {
@@ -456,16 +454,327 @@ function isInjectedWirePayload(fields, target) {
   );
 }
 
-// Process-wide undici diagnostics hub keyed by normalized HTTP origin. Uses
-// WeakRef + FinalizationRegistry so abandoned harnesses leak zero listeners or
-// memory while active sessions share one O(1)-dispatched subscription set and
-// bind each HTTP attempt (and its retry chain) exclusively to its owner decision.
+function matchesDecisionWireShape(fields, decision) {
+  if (!fields) return false;
+  if (
+    decision.payloadModel &&
+    typeof fields.model === "string" &&
+    fields.model !== decision.payloadModel
+  ) {
+    return false;
+  }
+  if (decision.wireLooksInjected) {
+    return isInjectedWirePayload(fields, decision);
+  }
+  return !isInjectedWirePayload(fields, decision);
+}
+
+// Process-wide async causal lineage tracker + undici diagnostics hub.
+// Uses integer-only Maps plus WeakRef + FinalizationRegistry so abandoned
+// harnesses leak zero listeners, async hooks, or memory while active requests
+// bind each HTTP dispatch, retry attempt, and message_end exclusively to its
+// owning before_provider_request decision without re-serializing payloads.
 const sharedUndiciTrackersByOrigin = new Map();
 const sharedUndiciTrackedRequests = new WeakMap();
 let sharedUndiciInFlightCount = 0;
 let sharedUndiciUnsubscribers = [];
 let sharedDecisionSeq = 0;
-let sharedSerializeSeq = 0;
+
+const sharedAsyncHookTrackers = new Set();
+const sharedActiveAsyncSeqs = new Set();
+const sharedUnsettledAsyncSeqs = new Set();
+const asyncParentById = new Map();
+const asyncTagById = new Map();
+const asyncPinnedById = new Set();
+const asyncHookMarkBySeq = new Map();
+const asyncPendingHookByExec = new Map();
+let sharedAsyncHookEnabled = false;
+let sharedLastAsyncId = 0;
+
+function pruneOldestMapEntries(map, count) {
+  let remaining = count;
+  for (const key of map.keys()) {
+    map.delete(key);
+    remaining -= 1;
+    if (remaining <= 0) break;
+  }
+}
+
+function setBoundedMap(map, key, value) {
+  if (!map.has(key) && map.size >= MAX_ASYNC_TRACKED_IDS) {
+    pruneOldestMapEntries(map, ASYNC_PRUNE_BATCH);
+  }
+  map.set(key, value);
+}
+
+function resolveInnermostActiveTag(id) {
+  let cur = id;
+  for (let depth = 0; cur !== undefined && depth < 32; depth += 1) {
+    const tag = asyncTagById.get(cur);
+    if (tag !== undefined && sharedActiveAsyncSeqs.has(tag)) return tag;
+    cur = asyncParentById.get(cur);
+  }
+  return 0;
+}
+
+const sharedAsyncHook = createHook({
+  init(asyncId, type, triggerId) {
+    if (asyncId > sharedLastAsyncId) sharedLastAsyncId = asyncId;
+    if (!PROPAGATED_ASYNC_TYPES.has(type)) return;
+    setBoundedMap(asyncParentById, asyncId, triggerId);
+    const exec = executionAsyncId();
+    const pending = asyncPendingHookByExec.get(exec);
+    if (pending) {
+      if (pending.firstPostHookId === 0) pending.firstPostHookId = asyncId;
+      if (
+        !pending.ambiguous &&
+        type === "PROMISE" &&
+        triggerId !== exec &&
+        triggerId < pending.firstPostHookId
+      ) {
+        if (sharedActiveAsyncSeqs.has(pending.seq)) {
+          setBoundedMap(asyncTagById, asyncId, pending.seq);
+        }
+        asyncPendingHookByExec.delete(exec);
+        return;
+      }
+      if (!pending.ambiguous && pending.postHookIds.length < 16) {
+        pending.postHookIds.push(asyncId);
+      }
+    }
+    const triggerTag = asyncTagById.get(triggerId);
+    const activeTriggerTag =
+      triggerTag !== undefined && sharedActiveAsyncSeqs.has(triggerTag)
+        ? triggerTag
+        : 0;
+    const execTag = resolveInnermostActiveTag(exec);
+    if (execTag > 0 && execTag !== activeTriggerTag) {
+      setBoundedMap(asyncTagById, asyncId, execTag);
+      const hookMark = asyncHookMarkBySeq.get(execTag) ?? 0;
+      // Pin only when an active decision awaits a pre-existing external
+      // promise (e.g. a shared barrier resolved by another call), never when
+      // awaiting a child promise created after an older/outer decision.
+      if (hookMark > 0 && triggerId <= hookMark) {
+        if (asyncPinnedById.size >= MAX_ASYNC_TRACKED_IDS) {
+          asyncPinnedById.clear();
+        }
+        asyncPinnedById.add(asyncId);
+      }
+    } else if (activeTriggerTag > 0) {
+      setBoundedMap(asyncTagById, asyncId, activeTriggerTag);
+    }
+  },
+  before(asyncId) {
+    const curTag = asyncTagById.get(asyncId);
+    const curActive =
+      curTag !== undefined && sharedActiveAsyncSeqs.has(curTag) ? curTag : 0;
+    if (curActive > 0 && asyncPinnedById.has(asyncId)) {
+      return;
+    }
+    const parent = asyncParentById.get(asyncId) ?? triggerAsyncId();
+    if (!parent) return;
+    const parentTag = asyncTagById.get(parent);
+    if (
+      parentTag !== undefined &&
+      sharedActiveAsyncSeqs.has(parentTag) &&
+      (curActive === 0 || parentTag > curActive)
+    ) {
+      setBoundedMap(asyncTagById, asyncId, parentTag);
+    }
+  },
+  promiseResolve(asyncId) {
+    const exec = executionAsyncId();
+    const pending = asyncPendingHookByExec.get(exec);
+    if (
+      pending &&
+      !pending.ambiguous &&
+      asyncId !== exec &&
+      (pending.firstPostHookId === 0 || asyncId < pending.firstPostHookId)
+    ) {
+      if (sharedActiveAsyncSeqs.has(pending.seq)) {
+        setBoundedMap(asyncTagById, asyncId, pending.seq);
+      }
+      asyncPendingHookByExec.delete(exec);
+      return;
+    }
+    const tag = resolveInnermostActiveTag(exec);
+    if (tag > 0) {
+      const prev = asyncTagById.get(asyncId);
+      if (
+        prev === undefined ||
+        !sharedActiveAsyncSeqs.has(prev) ||
+        tag > prev
+      ) {
+        setBoundedMap(asyncTagById, asyncId, tag);
+      }
+    }
+  },
+  after(asyncId) {
+    const pending = asyncPendingHookByExec.get(asyncId);
+    asyncPendingHookByExec.delete(asyncId);
+    if (
+      pending &&
+      !pending.ambiguous &&
+      sharedActiveAsyncSeqs.has(pending.seq)
+    ) {
+      for (const id of pending.postHookIds) {
+        setBoundedMap(asyncTagById, id, pending.seq);
+      }
+    }
+  },
+  destroy(asyncId) {
+    asyncParentById.delete(asyncId);
+    asyncTagById.delete(asyncId);
+    asyncPinnedById.delete(asyncId);
+    asyncPendingHookByExec.delete(asyncId);
+  },
+});
+
+function ensureSharedAsyncHookEnabled() {
+  if (sharedAsyncHookEnabled) return;
+  sharedAsyncHook.enable();
+  sharedAsyncHookEnabled = true;
+}
+
+function maybeDisableSharedAsyncHook() {
+  if (
+    sharedAsyncHookEnabled &&
+    sharedAsyncHookTrackers.size === 0 &&
+    sharedUndiciInFlightCount === 0
+  ) {
+    sharedAsyncHook.disable();
+    sharedAsyncHookEnabled = false;
+    asyncParentById.clear();
+    asyncTagById.clear();
+    asyncPinnedById.clear();
+    asyncHookMarkBySeq.clear();
+    asyncPendingHookByExec.clear();
+    sharedActiveAsyncSeqs.clear();
+    sharedUnsettledAsyncSeqs.clear();
+  }
+}
+
+const sharedAsyncHookRegistry =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry(({ ref, ownedSeqs }) => {
+        sharedAsyncHookTrackers.delete(ref);
+        for (const seq of ownedSeqs) {
+          sharedActiveAsyncSeqs.delete(seq);
+          sharedUnsettledAsyncSeqs.delete(seq);
+          asyncHookMarkBySeq.delete(seq);
+        }
+        ownedSeqs.clear();
+        maybeDisableSharedAsyncHook();
+      })
+    : null;
+
+function registerAsyncHookTracker(ref, tracker, ownedSeqs, unregisterToken) {
+  if (!sharedAsyncHookTrackers.has(ref)) {
+    sharedAsyncHookTrackers.add(ref);
+    sharedAsyncHookRegistry?.register(
+      tracker,
+      { ref, ownedSeqs },
+      unregisterToken,
+    );
+  }
+  ensureSharedAsyncHookEnabled();
+}
+
+function unregisterAsyncHookTracker(ref, ownedSeqs, unregisterToken) {
+  sharedAsyncHookTrackers.delete(ref);
+  for (const seq of ownedSeqs) {
+    sharedActiveAsyncSeqs.delete(seq);
+    sharedUnsettledAsyncSeqs.delete(seq);
+    asyncHookMarkBySeq.delete(seq);
+  }
+  ownedSeqs.clear();
+  if (unregisterToken) sharedAsyncHookRegistry?.unregister(unregisterToken);
+  maybeDisableSharedAsyncHook();
+}
+
+function markAsyncHookDecision(seq, ownedSeqs) {
+  sharedActiveAsyncSeqs.add(seq);
+  sharedUnsettledAsyncSeqs.add(seq);
+  ownedSeqs.add(seq);
+  ensureSharedAsyncHookEnabled();
+  const exec = executionAsyncId();
+  asyncHookMarkBySeq.set(seq, Math.max(sharedLastAsyncId, exec));
+  const prev = asyncPendingHookByExec.get(exec);
+  if (prev) {
+    prev.ambiguous = true;
+  } else {
+    asyncPendingHookByExec.set(exec, {
+      seq,
+      firstPostHookId: 0,
+      postHookIds: [],
+      ambiguous: false,
+    });
+  }
+}
+
+function markAsyncSerialize(seq) {
+  if (!sharedAsyncHookEnabled || !sharedUnsettledAsyncSeqs.has(seq)) return;
+  const exec = executionAsyncId();
+  const innermost = resolveInnermostActiveTag(exec);
+  const cur = sharedUnsettledAsyncSeqs.has(innermost) ? innermost : 0;
+  if (cur === seq) return;
+  if (cur === 0) {
+    const prev = asyncPendingHookByExec.get(exec);
+    if (prev) {
+      if (prev.seq !== seq) prev.ambiguous = true;
+    } else {
+      asyncPendingHookByExec.set(exec, {
+        seq,
+        firstPostHookId: 0,
+        postHookIds: [],
+        ambiguous: false,
+      });
+    }
+  }
+}
+
+function readCurrentAsyncDecisionSeq({
+  consumeSyncCapture = false,
+  unsettledOnly = false,
+} = {}) {
+  if (!sharedAsyncHookEnabled) return 0;
+  const seqSet = unsettledOnly
+    ? sharedUnsettledAsyncSeqs
+    : sharedActiveAsyncSeqs;
+  const exec = executionAsyncId();
+  const pending = asyncPendingHookByExec.get(exec);
+  if (pending) {
+    if (pending.ambiguous) return 0;
+    const seq = pending.seq;
+    if (consumeSyncCapture) asyncPendingHookByExec.delete(exec);
+    return seqSet.has(seq) ? seq : 0;
+  }
+  const innermost = resolveInnermostActiveTag(exec);
+  return seqSet.has(innermost) ? innermost : 0;
+}
+
+function settleAsyncDecisionSeq(seq) {
+  sharedUnsettledAsyncSeqs.delete(seq);
+}
+
+function retireAsyncDecisionSeq(seq, ownedSeqs) {
+  sharedActiveAsyncSeqs.delete(seq);
+  sharedUnsettledAsyncSeqs.delete(seq);
+  asyncHookMarkBySeq.delete(seq);
+  ownedSeqs?.delete(seq);
+}
+
+function attachSerializeToJson(outPayload, decisionSeq) {
+  Object.defineProperty(outPayload, "toJSON", {
+    value() {
+      markAsyncSerialize(decisionSeq);
+      return { ...this };
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
 
 function maybeUnsubscribeSharedUndici() {
   if (
@@ -474,6 +783,7 @@ function maybeUnsubscribeSharedUndici() {
   ) {
     for (const remove of sharedUndiciUnsubscribers.splice(0)) remove();
   }
+  maybeDisableSharedAsyncHook();
 }
 
 const sharedUndiciRegistry =
@@ -504,59 +814,46 @@ function bindUndiciState(state) {
   if (refs.size === 0) sharedUndiciTrackersByOrigin.delete(state.origin);
   if (eligible.length === 0) return null;
 
-  const exactHashMatches = (d) =>
-    (Boolean(d.expectedWireHash) &&
-      d.expectedWireHash === state.wireHash &&
-      (d.expectedWireLen < 0 || d.expectedWireLen === state.byteLen)) ||
-    (Boolean(d.observedWireHash) &&
-      d.observedWireHash === state.wireHash &&
-      (d.observedWireLen < 0 || d.observedWireLen === state.byteLen));
-
-  // Tier 1: Exact wire body digest + freshly serialized via toJSON (initial or retry).
-  let chosen = pickEarliest(
-    eligible.filter(
-      (d) =>
-        d.serializedForNextAttempt &&
-        exactHashMatches(d) &&
-        (d.inFlightAttempts === 0 || d.awaitingRetry),
-    ),
-    (a, b) => a.serializeSeq - b.serializeSeq || a.seq - b.seq,
-  );
-
-  // Tier 2: Exact wire body digest + undispatched initial attempt (covers explicit
-  // caller-supplied 96 and cloned payloads where toJSON did not fire).
-  if (!chosen) {
-    chosen = pickEarliest(
-      eligible.filter(
-        (d) => !d.dispatched && d.inFlightAttempts === 0 && exactHashMatches(d),
-      ),
-      (a, b) => a.seq - b.seq,
-    );
+  // Tier 0: Exact async causal dispatch ownership from before_provider_request
+  // (or toJSON when crossing a queue), verified against the wire payload shape.
+  let chosen = null;
+  if (state.asyncDecisionSeq > 0) {
+    chosen =
+      eligible.find(
+        (d) =>
+          d.seq === state.asyncDecisionSeq &&
+          ((!d.dispatched && d.inFlightAttempts === 0) || d.awaitingRetry) &&
+          matchesDecisionWireShape(state.fields, d),
+      ) ?? null;
   }
 
-  // Tier 3: Exact wire body digest + awaiting retry (covers retries whose
-  // serialized string was reused or cloned without invoking toJSON).
+  // Tier 1: Exact observed wire body digest on an awaiting-retry decision
+  // (covers retries that ran across a boundary without async lineage).
   if (!chosen) {
     chosen = pickEarliest(
       eligible.filter(
         (d) =>
-          d.awaitingRetry && d.inFlightAttempts === 0 && exactHashMatches(d),
+          d.awaitingRetry &&
+          d.inFlightAttempts === 0 &&
+          Boolean(d.observedWireHash) &&
+          d.observedWireHash === state.wireHash &&
+          (d.observedWireLen < 0 || d.observedWireLen === state.byteLen) &&
+          matchesDecisionWireShape(state.fields, d),
       ),
       (a, b) => a.seq - b.seq,
     );
   }
 
-  // Tier 4: Undispatched wire-field fallback for raw fetch() callers with
-  // reformatted JSON whitespace/key order or downstream payload-cloning hooks.
-  // Never matches already-dispatched or awaitingRetry decisions.
+  // Tier 2: Strict creation-order FIFO among undispatched decisions matching
+  // the wire payload shape. Explicit and injected decisions compete on equal
+  // footing by seq so injected never jumps ahead of an earlier explicit call.
   if (!chosen) {
     chosen = pickEarliest(
       eligible.filter(
         (d) =>
           !d.dispatched &&
           d.inFlightAttempts === 0 &&
-          d.wireLooksInjected &&
-          isInjectedWirePayload(state.fields, d),
+          matchesDecisionWireShape(state.fields, d),
       ),
       (a, b) => a.seq - b.seq,
     );
@@ -566,7 +863,6 @@ function bindUndiciState(state) {
   state.decision = chosen;
   state.claimed = true;
   chosen.dispatched = true;
-  chosen.serializedForNextAttempt = false;
   chosen.awaitingRetry = false;
   chosen.inFlightAttempts += 1;
   chosen.observedWireHash = state.wireHash;
@@ -591,6 +887,7 @@ function evaluateUndiciState(state) {
   decision.awaitingRetry = false;
   decision.settled = true;
   decision.terminalError = state.statusCode >= 400;
+  settleAsyncDecisionSeq(decision.seq);
 }
 
 function finalizeUndiciState(state, isError) {
@@ -600,13 +897,19 @@ function finalizeUndiciState(state, isError) {
     decision.inFlightAttempts = Math.max(0, decision.inFlightAttempts - 1);
     if (
       !decision.settled &&
+      decision.inFlightAttempts === 0 &&
       (state.retryable || (isError && state.statusCode === undefined))
     ) {
       decision.awaitingRetry = true;
     }
     return;
   }
-  if (isError && state.statusCode === undefined && state.byteLen === 0) {
+  if (
+    isError &&
+    state.statusCode === undefined &&
+    state.byteLen === 0 &&
+    state.asyncDecisionSeq === 0
+  ) {
     const refs = sharedUndiciTrackersByOrigin.get(state.origin);
     if (!refs) return;
     for (const ref of [...refs]) {
@@ -659,9 +962,14 @@ function ensureSharedUndiciListeners() {
       return;
     }
     sharedUndiciInFlightCount += 1;
+    const asyncDecisionSeq = readCurrentAsyncDecisionSeq({
+      consumeSyncCapture: true,
+      unsettledOnly: true,
+    });
     sharedUndiciTrackedRequests.set(request, {
       origin,
       normPath,
+      asyncDecisionSeq,
       scanner: createTopLevelJsonScanner(budgetFields),
       hash: createHash("sha256"),
       byteLen: 0,
@@ -800,8 +1108,11 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   let activeAssistantEntry = null;
   const unsupportedModels = new Set();
 
-  // Tier 1: Per-decision HTTP transport ownership via the shared undici hub.
+  // Tier 1: Per-decision HTTP transport ownership via the shared undici hub
+  // and async causal lineage tracker.
   const transportOriginTokens = new Map();
+  const ownedAsyncSeqs = new Set();
+  let asyncHookToken = null;
   const transportDecisions = [];
   const transportObservedOrigins = new Set();
   let preBodyTransportErrors = 0;
@@ -832,6 +1143,15 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     }
   };
 
+  const retireTransportDecisionAt = (idx) => {
+    const retired = transportDecisions[idx];
+    retired.settled = true;
+    retired.awaitingRetry = false;
+    retired.messageConsumed = true;
+    transportDecisions.splice(idx, 1);
+    retireAsyncDecisionSeq(retired.seq, ownedAsyncSeqs);
+  };
+
   const pruneTransportDecisions = () => {
     let settledCount = 0;
     for (const d of transportDecisions) {
@@ -840,14 +1160,14 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     while (settledCount > MAX_SETTLED_TRANSPORT_DECISIONS) {
       const idx = transportDecisions.findIndex((d) => d.settled);
       if (idx < 0) break;
-      transportDecisions.splice(idx, 1);
+      retireTransportDecisionAt(idx);
       settledCount -= 1;
     }
     while (transportDecisions.length > MAX_TRANSPORT_DECISIONS) {
       const idx = transportDecisions.findIndex(
         (d) => d.settled || d.inFlightAttempts === 0,
       );
-      transportDecisions.splice(idx >= 0 ? idx : 0, 1);
+      retireTransportDecisionAt(idx >= 0 ? idx : 0);
     }
   };
 
@@ -910,22 +1230,22 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   };
   const trackerRef = new WeakRef(tracker);
 
+  const ensureAsyncHookRegistered = () => {
+    if (asyncHookToken) return;
+    asyncHookToken = {};
+    registerAsyncHookTracker(
+      trackerRef,
+      tracker,
+      ownedAsyncSeqs,
+      asyncHookToken,
+    );
+  };
+
   const ensureOriginRegistered = (origin) => {
     if (!origin || transportOriginTokens.has(origin)) return;
     const token = { origin };
     transportOriginTokens.set(origin, token);
     registerOriginTracker(origin, trackerRef, tracker, token);
-  };
-
-  const onDecisionSerialize = (decision, plainPayload) => {
-    if (decision.settled) return;
-    const fingerprint = hashJsonPayload(plainPayload);
-    if (fingerprint) {
-      decision.expectedWireHash = fingerprint.hash;
-      decision.expectedWireLen = fingerprint.byteLen;
-    }
-    decision.serializedForNextAttempt = true;
-    decision.serializeSeq = ++sharedSerializeSeq;
   };
 
   const registerTransportDecision = (
@@ -937,6 +1257,9 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
   ) => {
     const parsedUrl = parseTargetBaseUrl(model?.baseUrl ?? model?.baseURL);
     if (!parsedUrl || !hint) return { origin: "", decision: null };
+    if (unsupportedModels.has(hint.model)) {
+      return { origin: parsedUrl.origin, decision: null };
+    }
     const targetShape = {
       field: hint.field,
       value: reactionTokens,
@@ -944,14 +1267,10 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     };
     const wireLooksInjected =
       injected || isInjectedWirePayload(payloadOut, targetShape);
-    if (!wireLooksInjected) {
-      return { origin: parsedUrl.origin, decision: null };
-    }
+    ensureAsyncHookRegistered();
     ensureOriginRegistered(parsedUrl.origin);
-    const fingerprint = hashJsonPayload(payloadOut);
     const decision = {
       seq: ++sharedDecisionSeq,
-      serializeSeq: 0,
       owner: tracker,
       origin: parsedUrl.origin,
       basePath: parsedUrl.basePath,
@@ -961,11 +1280,8 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       value: reactionTokens,
       injected,
       wireLooksInjected,
-      expectedWireHash: fingerprint?.hash ?? "",
-      expectedWireLen: fingerprint?.byteLen ?? -1,
       observedWireHash: "",
       observedWireLen: -1,
-      serializedForNextAttempt: false,
       dispatched: false,
       inFlightAttempts: 0,
       awaitingRetry: false,
@@ -975,11 +1291,25 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       anonEntry: null,
     };
     transportDecisions.push(decision);
+    markAsyncHookDecision(decision.seq, ownedAsyncSeqs);
     pruneTransportDecisions();
     return { origin: parsedUrl.origin, decision };
   };
 
-  const consumeTransportDecisionOnMessageEnd = (modelKey, isError) => {
+  const consumeTransportDecisionOnMessageEnd = (modelKey, isError, msgSeq) => {
+    // 0. Exact async causal ownership: retire/consume only the decision that
+    //    produced this assistant message, never an unrelated live retry.
+    if (msgSeq > 0) {
+      const exactIdx = transportDecisions.findIndex((d) => d.seq === msgSeq);
+      if (exactIdx >= 0) {
+        const target = transportDecisions[exactIdx];
+        if (target.settled || target.inFlightAttempts === 0 || isError) {
+          retireTransportDecisionAt(exactIdx);
+        }
+      }
+      return;
+    }
+
     const matchesModel = (d) => !modelKey || d.modelKey === modelKey;
     // 1. Prefer an already-settled decision whose polarity matches this message
     //    so another request's completion never cancels an active retry chain.
@@ -991,14 +1321,12 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         matchesModel(d),
     );
     if (settledIdx >= 0) {
-      transportDecisions[settledIdx].messageConsumed = true;
-      transportDecisions.splice(settledIdx, 1);
+      retireTransportDecisionAt(settledIdx);
       return;
     }
     if (!isError) return;
-    // 2. On assistant error with no settled terminal error, retire the oldest
-    //    awaiting-retry decision (exhausted retries, e.g. maxRetries: 0 on 500
-    //    or socket error) so subsequent explicit requests cannot reuse it.
+    // 2. Fallback when async lineage is unavailable: retire the oldest
+    //    awaiting-retry decision on exhausted retries.
     const retryIdx = transportDecisions.findIndex(
       (d) =>
         !d.settled &&
@@ -1007,11 +1335,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
         matchesModel(d),
     );
     if (retryIdx >= 0) {
-      const retired = transportDecisions[retryIdx];
-      retired.settled = true;
-      retired.awaitingRetry = false;
-      retired.messageConsumed = true;
-      transportDecisions.splice(retryIdx, 1);
+      retireTransportDecisionAt(retryIdx);
       return;
     }
     // 3. If a pre-body transport error occurred (e.g. ECONNREFUSED before any
@@ -1025,10 +1349,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
           matchesModel(d),
       );
       if (undispatchedIdx >= 0) {
-        const retired = transportDecisions[undispatchedIdx];
-        retired.settled = true;
-        retired.messageConsumed = true;
-        transportDecisions.splice(undispatchedIdx, 1);
+        retireTransportDecisionAt(undispatchedIdx);
         preBodyTransportErrors = Math.max(0, preBodyTransportErrors - 1);
       }
     }
@@ -1126,6 +1447,15 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       }
       transportOriginTokens.clear();
       transportObservedOrigins.clear();
+      if (asyncHookToken) {
+        unregisterAsyncHookTracker(trackerRef, ownedAsyncSeqs, asyncHookToken);
+        asyncHookToken = null;
+      } else {
+        for (const seq of ownedAsyncSeqs) {
+          retireAsyncDecisionSeq(seq);
+        }
+        ownedAsyncSeqs.clear();
+      }
     }
   };
 
@@ -1254,7 +1584,8 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     assistantStreaming = false;
     const isError = event.message.stopReason === "error";
     const eventModelKey = resolveModelKey(ctx?.model, event);
-    consumeTransportDecisionOnMessageEnd(eventModelKey, isError);
+    const msgAsyncSeq = readCurrentAsyncDecisionSeq();
+    consumeTransportDecisionOnMessageEnd(eventModelKey, isError, msgAsyncSeq);
     let entry = activeAssistantEntry;
     activeAssistantEntry = null;
     if (!entry) {
@@ -1358,6 +1689,9 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
     } else {
       consecutiveCleanUiTurns += 1;
       needsPlanning = false;
+      if (!unsupportedModels.has(budget.model)) {
+        ensureAsyncHookRegistered();
+      }
     }
     if (!assistantStreaming) clearPending({ preserveWarmups: true });
     return undefined;
@@ -1478,16 +1812,7 @@ export function registerThinkingBudgetGears(pi, opts = {}, deps = {}) {
       !Object.hasOwn(event.payload, "toJSON") &&
       typeof event.payload.toJSON !== "function"
     ) {
-      Object.defineProperty(outPayload, "toJSON", {
-        value() {
-          const plain = { ...this };
-          onDecisionSerialize(decision, plain);
-          return plain;
-        },
-        enumerable: false,
-        configurable: true,
-        writable: true,
-      });
+      attachSerializeToJson(outPayload, decision.seq);
     }
     return outPayload;
   });
