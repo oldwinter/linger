@@ -546,7 +546,10 @@ export type LocalAiControlAction =
   | "autoreview_evaluate"
   | "update_org_policy"
   | "org_policy_status"
-  | "flush_enterprise_audit";
+  | "flush_enterprise_audit"
+  | "mcp_tools_baseline_list"
+  | "mcp_tools_baseline_approve"
+  | "mcp_tools_baseline_reject";
 /**
  * Runs a Computer-Owner-authorized read-only Antigravity status inspection on the host Computer without transmitting raw OAuth credentials.
  */
@@ -2278,7 +2281,8 @@ export type McpFailureReason =
   | "start_failed"
   | "timeout"
   | "credentials_missing"
-  | "policy_blocked";
+  | "policy_blocked"
+  | "tools_changed";
 export type OperationInputAck = OperationIdentity & {
   type: "operation.input_result";
   seq: PositiveInteger;
@@ -2589,6 +2593,9 @@ export interface SessionOptions {
 }
 export interface LocalMcpRelayDescriptor {
   name: Id;
+  server_id?: string;
+  transport?: "streamable_http" | "sse" | "stdio" | "relay";
+  endpoint_fingerprint?: string;
   relay_url: string;
   relay_token: string;
   /**

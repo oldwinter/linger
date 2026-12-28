@@ -235,6 +235,9 @@ type Options struct {
 	// by prefix warm-up so matching Runs align their <skills> block before the
 	// static-prefix boundary.
 	PinnedMinimalSkills *native.PinnedMinimalSkillsCache
+	// MCPToolsBaselineStore optionally overrides the persistent per-MCP-server
+	// tools/list baseline digest store (defaults to StateDirectory when set).
+	MCPToolsBaselineStore *mcpproxy.ToolBaselineStore
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -332,6 +335,7 @@ type Daemon struct {
 	onRuntimeAuthFailure           func(runtimeType string)
 	modelInvokeUnready             func(runtimeType string) bool
 	openMCPProxies                 func(context.Context, json.RawMessage, mcpproxy.OperationIdentity) (*mcpproxy.Set, error)
+	mcpToolsBaseline               *mcpproxy.ToolBaselineStore
 	connectionEpoch                uint64
 	// contentURL is the current connection's context_content_url, read by
 	// dispatch workers that bring a Context to its View.
@@ -910,6 +914,7 @@ func New(options Options) (*Daemon, error) {
 		windowsGitBash:                 windowsGitBash,
 		teamhubCLIBin:                  options.TeamHubCLIBin,
 		openMCPProxies:                 mcpproxy.Open,
+		mcpToolsBaseline:               resolveMCPToolsBaselineStore(options.MCPToolsBaselineStore, options.StateDirectory),
 		onModelUnavailable:             options.OnModelUnavailable,
 		captureModelRejectionSnapshot:  options.CaptureModelRejectionSnapshot,
 		onModelUnavailableWithSnapshot: options.OnModelUnavailableWithSnapshot,
@@ -951,6 +956,9 @@ func New(options Options) (*Daemon, error) {
 		})
 		if d.stateDirectory != "" {
 			d.localAiControl.SetStateDir(d.stateDirectory)
+		}
+		if d.mcpToolsBaseline != nil {
+			d.localAiControl.SetMCPToolsBaselineStore(d.mcpToolsBaseline)
 		}
 		if options.LookupDSHRuntime != nil {
 			d.localAiControl.SetDSHRuntimeLookup(options.LookupDSHRuntime)

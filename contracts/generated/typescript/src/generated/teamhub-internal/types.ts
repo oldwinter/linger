@@ -2702,7 +2702,8 @@ export interface components {
       | "start_failed"
       | "timeout"
       | "credentials_missing"
-      | "policy_blocked";
+      | "policy_blocked"
+      | "tools_changed";
     /** @description Sanitized per-server MCP failure diagnosis without tokens, secrets, or local file paths. */
     AgentRuntimeMcpServerDiagnosis: {
       server_id: string;

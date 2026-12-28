@@ -459,6 +459,7 @@ export const runnerGatewayEnvelopeSchema = {
         "timeout",
         "credentials_missing",
         "policy_blocked",
+        "tools_changed",
       ],
     },
     McpServerDiagnosis: {
@@ -1378,6 +1379,19 @@ export const runnerGatewayEnvelopeSchema = {
       properties: {
         name: {
           $ref: "#/$defs/Id",
+        },
+        server_id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+        },
+        transport: {
+          type: "string",
+          enum: ["streamable_http", "sse", "stdio", "relay"],
+        },
+        endpoint_fingerprint: {
+          type: "string",
+          pattern: "^sha256:[0-9a-f]{64}$",
         },
         relay_url: {
           type: "string",
@@ -4217,6 +4231,9 @@ export const runnerGatewayEnvelopeSchema = {
         "update_org_policy",
         "org_policy_status",
         "flush_enterprise_audit",
+        "mcp_tools_baseline_list",
+        "mcp_tools_baseline_approve",
+        "mcp_tools_baseline_reject",
       ],
     },
     CapabilityLocalAiControl: {

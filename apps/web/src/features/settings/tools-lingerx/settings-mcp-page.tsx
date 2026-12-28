@@ -51,6 +51,7 @@ import {
   validateMcpServerUrl,
 } from "./mcp-safety";
 import { DshExtensionsMcpSection } from "./dsh-extensions-mcp-section";
+import { McpToolsBaselineReviewSection } from "./mcp-tools-baseline-review-section";
 import { settingsToolsMessages as tm } from "./settings-tools.messages";
 
 type AgentMcpServer = components["schemas"]["AgentMcpServer"];
@@ -583,6 +584,8 @@ function SettingsMcpPageBody({ tenantId }: { tenantId: string }) {
           <span>{t(tm.mcpReadOnlyAdminNotice)}</span>
         </div>
       ) : null}
+
+      <McpToolsBaselineReviewSection tenantId={tenantId} />
 
       {activeTab === "shared" ? (
         <>

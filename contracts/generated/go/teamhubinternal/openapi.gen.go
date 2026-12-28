@@ -701,6 +701,7 @@ const (
 	AgentRuntimeMcpFailureReasonPolicyBlocked      AgentRuntimeMcpFailureReason = "policy_blocked"
 	AgentRuntimeMcpFailureReasonStartFailed        AgentRuntimeMcpFailureReason = "start_failed"
 	AgentRuntimeMcpFailureReasonTimeout            AgentRuntimeMcpFailureReason = "timeout"
+	AgentRuntimeMcpFailureReasonToolsChanged       AgentRuntimeMcpFailureReason = "tools_changed"
 )
 
 // Valid indicates whether the value is a known member of the AgentRuntimeMcpFailureReason enum.
@@ -713,6 +714,8 @@ func (e AgentRuntimeMcpFailureReason) Valid() bool {
 	case AgentRuntimeMcpFailureReasonStartFailed:
 		return true
 	case AgentRuntimeMcpFailureReasonTimeout:
+		return true
+	case AgentRuntimeMcpFailureReasonToolsChanged:
 		return true
 	default:
 		return false

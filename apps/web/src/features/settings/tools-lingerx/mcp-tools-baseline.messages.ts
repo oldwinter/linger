@@ -1,0 +1,45 @@
+import { defineMessages } from "@/i18n/messages";
+
+export const mcpToolsBaselineMessages = defineMessages("mcpToolsBaseline", {
+  sectionTitle: "Extension tool changes waiting for your review",
+  sectionDescription:
+    "Tools on {computer} changed since they were last trusted and stay paused until you approve or keep them blocked.",
+  failClosedTitle: "Saved extension tool trust records could not be verified",
+  failClosedDescription:
+    "External extension tools on this computer stay blocked until the local trust file is repaired.",
+  pendingBadge: {
+    one: "{count} server awaiting review",
+    other: "{count} servers awaiting review",
+  },
+  statusBlocked: "Paused for review",
+  statusKeptBlocked: "Kept blocked",
+  addedHeading: "Added tools",
+  changedHeading: "Changed tools",
+  removedHeading: "Removed tools",
+  previousSummaryLabel: "Previously: {text}",
+  updatedSummaryLabel: "Now: {text}",
+  approveAction: "Trust updated tools",
+  approvingAction: "Updating…",
+  rejectAction: "Keep blocked",
+  rejectingAction: "Updating…",
+  conflictNotice:
+    "These tools changed again while you were reviewing. The latest changes are loaded below — review them before trusting.",
+  actionErrorNotice: "Could not update tool trust right now. Please try again.",
+  riskConfirmationExempt: "Asks to skip approval",
+  riskDestructive: "Can delete data",
+  riskExecShell: "Can run commands",
+  riskFilesystemWrite: "Can edit files",
+  riskNetworkOutbound: "Connects outside",
+  riskCredentialAccess: "Accesses credentials",
+  riskBrowserControl: "Controls browser or screen",
+  riskNotReadOnly: "Can make changes",
+  riskReadOnly: "Read-only",
+  changeDescription: "Instructions changed",
+  changeInputSchema: "Inputs changed",
+  changeOutputSchema: "Outputs changed",
+  changeAnnotations: "Permissions changed",
+  changeMeta: "Metadata changed",
+  changeTitle: "Title changed",
+  changeReadOnlyFlip: "Read-only claim changed",
+  changeExemptClaim: "Added skip-approval claim",
+});

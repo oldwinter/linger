@@ -1,0 +1,210 @@
+components:
+  schemas:
+    McpToolBaselineDiffEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - name
+        - risk_level
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 256
+        risk_level:
+          type: string
+          enum: [low, high]
+          # Explicit names keep oapi-codegen from renaming other enums' constants
+          # that share common values such as low or high.
+          x-enum-varnames:
+            [
+              McpToolBaselineDiffEntryRiskLevelLow,
+              McpToolBaselineDiffEntryRiskLevelHigh,
+            ]
+        risk_reasons:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 64
+        claims_confirmation_exempt:
+          type: boolean
+        change_kinds:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            maxLength: 64
+        before_summary:
+          type: string
+          maxLength: 240
+        after_summary:
+          type: string
+          maxLength: 240
+    McpToolBaselineDiff:
+      type: object
+      additionalProperties: false
+      required:
+        - high_risk_count
+        - exempt_claim_count
+        - plain_summary
+      properties:
+        added:
+          type: array
+          maxItems: 512
+          items:
+            $ref: "#/components/schemas/McpToolBaselineDiffEntry"
+        modified:
+          type: array
+          maxItems: 512
+          items:
+            $ref: "#/components/schemas/McpToolBaselineDiffEntry"
+        removed:
+          type: array
+          maxItems: 512
+          items:
+            $ref: "#/components/schemas/McpToolBaselineDiffEntry"
+        high_risk_count:
+          type: integer
+          minimum: 0
+        exempt_claim_count:
+          type: integer
+          minimum: 0
+        plain_summary:
+          type: string
+          maxLength: 240
+        initial_unverified:
+          type: boolean
+    McpToolBaselineApprovedSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - server_key
+        - server_id
+        - display_name
+        - transport
+        - endpoint_fingerprint
+        - tools_list_digest
+        - approved_at
+        - tool_count
+      properties:
+        server_key:
+          type: string
+          pattern: "^mcp:[0-9a-f]{64}$"
+        server_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        transport:
+          type: string
+          minLength: 1
+          maxLength: 32
+        endpoint_fingerprint:
+          type: string
+          maxLength: 128
+        tools_list_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"
+        approved_at:
+          type: string
+          maxLength: 64
+        tool_count:
+          type: integer
+          minimum: 0
+    McpToolBaselinePendingView:
+      type: object
+      additionalProperties: false
+      required:
+        - server_key
+        - server_id
+        - display_name
+        - transport
+        - endpoint_fingerprint
+        - pending_digest
+        - reason
+        - rejected
+        - observed_at
+        - diff
+      properties:
+        server_key:
+          type: string
+          pattern: "^mcp:[0-9a-f]{64}$"
+        server_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        transport:
+          type: string
+          minLength: 1
+          maxLength: 32
+        endpoint_fingerprint:
+          type: string
+          maxLength: 128
+        baseline_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"
+        pending_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 64
+        rejected:
+          type: boolean
+        observed_at:
+          type: string
+          maxLength: 64
+        diff:
+          $ref: "#/components/schemas/McpToolBaselineDiff"
+    LocalMcpToolsBaselinesView:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - online
+        - fail_closed
+        - approved
+        - pending
+      properties:
+        computer_id:
+          type: string
+        online:
+          type: boolean
+        unsupported:
+          type: boolean
+        updated_at:
+          type: string
+        fail_closed:
+          type: boolean
+        fail_closed_reason:
+          type: string
+        approved:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpToolBaselineApprovedSummary"
+        pending:
+          type: array
+          items:
+            $ref: "#/components/schemas/McpToolBaselinePendingView"
+    LocalMcpToolsBaselineDecisionRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - server_key
+        - expected_digest
+      properties:
+        server_key:
+          type: string
+          pattern: "^mcp:[0-9a-f]{64}$"
+        expected_digest:
+          type: string
+          pattern: "^sha256:[0-9a-f]{64}$"

@@ -260,4 +260,60 @@ describe("McpMissingDiagnosisBar", () => {
       screen.getByTestId("mcp-diagnosis-settings-link").textContent,
     ).toContain("Check settings");
   });
+
+  it("renders plain-language tools_changed warning and links to /settings/mcp without Retry when non-retryable", async () => {
+    const toolsChangedDiagnosis: ActiveRoomMcpDiagnosis = {
+      agentActorId: "actor_nova",
+      retryRunId: "run_2",
+      retryRunStatusId: "run_status_2",
+      retryable: false,
+      settingsRoute: "/settings/mcp",
+      signature: "run_status_2|1|github:tools_changed",
+      servers: [
+        {
+          server_id: "github",
+          display_name: "GitHub",
+          reason: "tools_changed",
+          detail: "MCP server tools changed and require approval",
+          retryable: false,
+        },
+      ],
+    };
+
+    await setLanguage("en");
+    const { rerender } = render(
+      <MemoryRouter>
+        <McpMissingDiagnosisBar
+          diagnosis={toolsChangedDiagnosis}
+          onRetry={vi.fn()}
+          tenantId="tenant_acme"
+        />
+      </MemoryRouter>,
+    );
+
+    const bar = screen.getByTestId("mcp-missing-diagnosis-bar");
+    expect(bar.textContent).toContain(
+      "GitHub: tools changed — approval required",
+    );
+    expect(screen.queryByTestId("mcp-diagnosis-retry")).toBeNull();
+    expect(
+      screen.getByTestId("mcp-diagnosis-settings-link").getAttribute("href"),
+    ).toBe("/t/tenant_acme/settings/mcp");
+
+    await setLanguage("zh-CN");
+    rerender(
+      <MemoryRouter>
+        <McpMissingDiagnosisBar
+          diagnosis={toolsChangedDiagnosis}
+          onRetry={vi.fn()}
+          tenantId="tenant_acme"
+        />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.getByTestId("mcp-missing-diagnosis-bar").textContent,
+    ).toContain(
+      "GitHub\uff1a\u5de5\u5177\u5df2\u53d8\u66f4\uff0c\u9700\u786e\u8ba4",
+    );
+  });
 });

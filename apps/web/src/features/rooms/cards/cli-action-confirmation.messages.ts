@@ -63,6 +63,11 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   diffFieldRoomState: "Room state",
   diffFieldSetting: "Setting",
   diffFieldStatus: "Status",
+  diffFieldMcpServer: "Extension tool",
+  diffFieldAddedTools: "Added tools",
+  diffFieldChangedTools: "Changed tools",
+  diffFieldRemovedTools: "Removed tools",
+  diffFieldRiskSummary: "Risk check",
 
   // 1. privacy.mode.downgrade
   privacyModeDowngradeTitle: "Lower Privacy Airlock protection",
@@ -190,4 +195,14 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   modelsSourceSwitchApproved: "Source switched",
   modelsSourceSwitchDenied: "Kept current",
   modelsSourceSwitchRunning: "Switching…",
+
+  // 17. mcp.tools_baseline.approve
+  mcpToolsBaselineApproveTitle: "Trust updated extension tools",
+  mcpToolsBaselineApproveImpact:
+    "This extension changed its tool definitions since you last trusted it. Review the changes below before letting agents call it again.",
+  mcpToolsBaselineApproveApprove: "Trust tools",
+  mcpToolsBaselineApproveDeny: "Keep blocked",
+  mcpToolsBaselineApproveApproved: "Updated tools trusted",
+  mcpToolsBaselineApproveDenied: "Kept blocked",
+  mcpToolsBaselineApproveRunning: "Updating…",
 });

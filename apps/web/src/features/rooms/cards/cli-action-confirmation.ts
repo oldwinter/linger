@@ -51,7 +51,7 @@ export interface CliActionCatalogEntry {
 }
 
 /**
- * Canonical 13-action Tier C client dictionary (1:1 aligned across W1-A,
+ * Canonical 14-action Tier C client dictionary (1:1 aligned across W1-A,
  * W0-3-Web, and W0-3-Mobile).
  * Note: `privacy.intercept.allow` is permanently Hard DENY (never in Agent CLI)
  * and is intentionally absent here.
@@ -215,6 +215,18 @@ export const CLI_ACTION_CATALOG: Readonly<
     title: m.modelsSourceSwitchTitle,
     tone: "danger",
   },
+  "mcp.tools_baseline.approve": {
+    approve: m.mcpToolsBaselineApproveApprove,
+    approved: m.mcpToolsBaselineApproveApproved,
+    defaultFlags: ["security_downgrade"],
+    denied: m.mcpToolsBaselineApproveDenied,
+    deny: m.mcpToolsBaselineApproveDeny,
+    impact: m.mcpToolsBaselineApproveImpact,
+    requireSecondConfirm: true,
+    running: m.mcpToolsBaselineApproveRunning,
+    title: m.mcpToolsBaselineApproveTitle,
+    tone: "danger",
+  },
 };
 
 const ACTION_CODE_ALIASES: Readonly<Record<string, string>> = {
@@ -223,8 +235,10 @@ const ACTION_CODE_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const DIFF_FIELD_MESSAGES: Readonly<Record<string, Message<string>>> = {
+  added_tools: m.diffFieldAddedTools,
   airlock_mode: m.diffFieldMode,
   capture_enabled: m.diffFieldScreenRecall,
+  changed_tools: m.diffFieldChangedTools,
   computer: m.diffFieldComputer,
   computer_name: m.diffFieldComputer,
   desktop_pinned: m.diffFieldDesktopPin,
@@ -237,6 +251,7 @@ const DIFF_FIELD_MESSAGES: Readonly<Record<string, Message<string>>> = {
   host: m.diffFieldComputer,
   inference_source: m.diffFieldInferenceSource,
   kit_version: m.diffFieldVersion,
+  mcp_server: m.diffFieldMcpServer,
   memory_guard: m.diffFieldMemoryGuard,
   mode: m.diffFieldMode,
   model: m.diffFieldModel,
@@ -247,7 +262,9 @@ const DIFF_FIELD_MESSAGES: Readonly<Record<string, Message<string>>> = {
   preference: m.diffFieldSetting,
   privacy_mode: m.diffFieldMode,
   provider: m.diffFieldRuntime,
+  removed_tools: m.diffFieldRemovedTools,
   require_airlock: m.diffFieldRequireAirlock,
+  risk_summary: m.diffFieldRiskSummary,
   room: m.diffFieldRoom,
   room_name: m.diffFieldRoom,
   room_state: m.diffFieldRoomState,

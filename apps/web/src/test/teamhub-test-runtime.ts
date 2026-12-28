@@ -1576,6 +1576,24 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
       },
     )
     .on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines",
+      ({ params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        return {
+          approved: [],
+          computer_id: computer.computer_id,
+          fail_closed: false,
+          online: computer.status === "online",
+          pending: [],
+          updated_at: "2026-12-28T03:00:00.000Z",
+        };
+      },
+    )
+    .on(
       "POST",
       "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions/toggle",
       ({ body, params }) => {

@@ -4371,7 +4371,10 @@ export interface components {
         | "autoreview_evaluate"
         | "update_org_policy"
         | "org_policy_status"
-        | "flush_enterprise_audit";
+        | "flush_enterprise_audit"
+        | "mcp_tools_baseline_list"
+        | "mcp_tools_baseline_approve"
+        | "mcp_tools_baseline_reject";
       payload?: {
         [key: string]: unknown;
       };

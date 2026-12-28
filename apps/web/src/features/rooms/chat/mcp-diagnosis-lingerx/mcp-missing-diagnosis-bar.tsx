@@ -31,6 +31,7 @@ const reasonMessages: Record<McpFailureReason, Message<string>> = {
   policy_blocked: m.reasonPolicyBlocked,
   start_failed: m.reasonStartFailed,
   timeout: m.reasonTimeout,
+  tools_changed: m.reasonToolsChanged,
 };
 
 function formatReasonLabel(t: Translate, reason: McpFailureReason): string {
@@ -130,7 +131,9 @@ export function McpMissingDiagnosisBar({
   );
   const hasDangerReason = diagnosis.servers.some(
     (server) =>
-      server.reason === "start_failed" || server.reason === "policy_blocked",
+      server.reason === "start_failed" ||
+      server.reason === "policy_blocked" ||
+      server.reason === "tools_changed",
   );
   const settingsTo = resolveSafeMcpSettingsRoute(
     tenantId,

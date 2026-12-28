@@ -1050,7 +1050,11 @@ const serializePublicActivityProgress = (
 
 const CANONICAL_MCP_FAILURE_DETAILS: Readonly<
   Record<
-    "start_failed" | "timeout" | "credentials_missing" | "policy_blocked",
+    | "start_failed"
+    | "timeout"
+    | "credentials_missing"
+    | "policy_blocked"
+    | "tools_changed",
     string
   >
 > = {
@@ -1058,6 +1062,7 @@ const CANONICAL_MCP_FAILURE_DETAILS: Readonly<
   timeout: "MCP server timed out while starting",
   credentials_missing: "MCP server requires credentials",
   policy_blocked: "MCP server is blocked by policy",
+  tools_changed: "MCP server tools changed and require approval",
 };
 
 const SAFE_MCP_SERVER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
@@ -1170,7 +1175,8 @@ const serializeMcpDiagnosis = (
           | "start_failed"
           | "timeout"
           | "credentials_missing"
-          | "policy_blocked";
+          | "policy_blocked"
+          | "tools_changed";
         detail?: string;
         retryable: boolean;
       }[];
@@ -1226,7 +1232,10 @@ const serializeMcpDiagnosis = (
       display_name: displayName,
       reason,
       detail: CANONICAL_MCP_FAILURE_DETAILS[reason],
-      retryable: Boolean(server.retryable) && reason !== "policy_blocked",
+      retryable:
+        Boolean(server.retryable) &&
+        reason !== "policy_blocked" &&
+        reason !== "tools_changed",
     };
   });
   const settingsRoute = sanitizeMcpSettingsRoute(diagnosis.settingsRoute);

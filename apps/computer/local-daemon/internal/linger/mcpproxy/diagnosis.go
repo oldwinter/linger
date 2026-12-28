@@ -18,6 +18,7 @@ const (
 	ReasonTimeout            = "timeout"
 	ReasonCredentialsMissing = "credentials_missing"
 	ReasonPolicyBlocked      = "policy_blocked"
+	ReasonToolsChanged       = "tools_changed"
 
 	DiagnosisStatusDegraded = "degraded"
 	DiagnosisStatusHealthy  = "healthy"
@@ -86,6 +87,8 @@ func CanonicalFailureDetail(reason string) string {
 		return "MCP server timed out while starting"
 	case ReasonPolicyBlocked:
 		return "MCP server is blocked by policy"
+	case ReasonToolsChanged:
+		return "MCP server tools changed and require approval"
 	default:
 		return "MCP server failed to start"
 	}
@@ -166,7 +169,7 @@ func ClassifyServerError(serverID, displayName string, err error) ServerDiagnosi
 	id := SanitizeServerID(serverID)
 	name := SanitizeDisplayName(displayName, id)
 	reason := classifyReason(err)
-	retryable := reason != ReasonPolicyBlocked
+	retryable := reason != ReasonPolicyBlocked && reason != ReasonToolsChanged
 	return ServerDiagnosis{
 		ServerID:    id,
 		DisplayName: name,
@@ -179,6 +182,9 @@ func ClassifyServerError(serverID, displayName string, err error) ServerDiagnosi
 func classifyReason(err error) string {
 	if err == nil {
 		return ReasonStartFailed
+	}
+	if errors.Is(err, ErrToolsBaselineBlocked) || errors.Is(err, ErrBaselineStoreCorrupted) {
+		return ReasonToolsChanged
 	}
 	if errors.Is(err, ErrPolicyBlocked) {
 		return ReasonPolicyBlocked
@@ -309,10 +315,17 @@ func (s *Set) DiagnoseReadiness(ctx context.Context) DiagnosisSummary {
 			failed[i].ServerID = fmt.Sprintf("%s_%d", base, count+1)
 		}
 	}
+	settingsRoute := DefaultSettingsRoute
+	for _, srv := range failed {
+		if srv.Reason == ReasonToolsChanged {
+			settingsRoute = ToolsBaselineSettingsRoute
+			break
+		}
+	}
 	return DiagnosisSummary{
 		Status:        DiagnosisStatusDegraded,
 		Servers:       failed,
 		Retryable:     anyRetryable,
-		SettingsRoute: DefaultSettingsRoute,
+		SettingsRoute: settingsRoute,
 	}
 }

@@ -2812,6 +2812,30 @@ operations:
     hard_deny: true
     notes: "Hard DENY: Human Settings picker for local running apps used to configure assistant privacy exclusions must never be exposed to Agent API or CLI."
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines
+    operation_id: getLocalComputerMcpToolsBaselines
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Human owner MCP tools/list baseline review surface must never be self-inspected or bypassed via Agent API or CLI."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve
+    operation_id: approveLocalComputerMcpToolsBaseline
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Only the human owner may approve a drifted MCP server tools/list digest; Agents must never self-approve MCP tool changes."
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/reject
+    operation_id: rejectLocalComputerMcpToolsBaseline
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    hard_deny: true
+    notes: "Hard DENY: Only the human owner may reject or keep blocked a drifted MCP server tools/list baseline."
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-gateway
     operation_id: getLocalComputerLocalGateway
     domain: models

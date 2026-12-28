@@ -110,6 +110,7 @@ func (a *App) registerW1ACliActionHandlers() {
 		cliActionCodeModelsMultimodalRemove:  a.modelsMultimodalConfirmExecutor("remove"),
 		cliActionCodeModelsCustomInstall:     a.modelsCustomInstallExecutor(),
 		cliActionCodeModelsCustomRemove:      a.modelsCustomRemoveExecutor(),
+		cliActionCodeMcpToolsBaselineApprove: a.mcpToolsBaselineApproveExecutor(),
 	}
 	for code, handler := range registrations {
 		if _, exists := a.cliActions.Lookup(code); exists {

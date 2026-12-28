@@ -586,11 +586,14 @@ func (ContextViewManifest) RequiredFields() []string {
 
 // LocalMcpRelayDescriptor mirrors the LocalMcpRelayDescriptor schema shape.
 type LocalMcpRelayDescriptor struct {
-	Name       string   `json:"name"`
-	RelayURL   string   `json:"relay_url"`
-	RelayToken string   `json:"relay_token"`
-	ToolNames  []string `json:"tool_names"`
-	ExpiresAt  string   `json:"expires_at"`
+	Name                string   `json:"name"`
+	ServerID            string   `json:"server_id,omitempty"`
+	Transport           string   `json:"transport,omitempty"`
+	EndpointFingerprint string   `json:"endpoint_fingerprint,omitempty"`
+	RelayURL            string   `json:"relay_url"`
+	RelayToken          string   `json:"relay_token"`
+	ToolNames           []string `json:"tool_names"`
+	ExpiresAt           string   `json:"expires_at"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a LocalMcpRelayDescriptor.

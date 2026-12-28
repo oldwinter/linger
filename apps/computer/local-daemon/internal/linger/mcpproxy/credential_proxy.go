@@ -74,6 +74,7 @@ type credentialProxyConfig struct {
 	allowUnsafeTargetsForTest bool
 	requestTimeout            time.Duration
 	now                       func() time.Time
+	baselineStore             *ToolBaselineStore
 }
 
 // WithAllowUnsafeTargetsForTest permits plain HTTP and loopback upstreams in
@@ -113,6 +114,7 @@ type credentialRoute struct {
 	ctx         context.Context
 	cancel      context.CancelFunc
 	slots       chan struct{}
+	baseline    *proxyBaselineGuard
 }
 
 // CredentialProxy exposes a loopback-only HTTP/SSE MCP proxy on 127.0.0.1 that
@@ -229,7 +231,7 @@ func (p *CredentialProxy) Register(spec CredentialServerSpec) (ProxyEndpoint, er
 		}
 	}
 	routeCtx, cancel := context.WithCancel(p.rootCtx)
-	p.routes[id] = &credentialRoute{
+	route := &credentialRoute{
 		id:          id,
 		name:        spec.Name,
 		transport:   transportKind,
@@ -241,6 +243,8 @@ func (p *CredentialProxy) Register(spec CredentialServerSpec) (ProxyEndpoint, er
 		cancel:      cancel,
 		slots:       make(chan struct{}, maxActiveRequests),
 	}
+	route.baseline = newCredentialRouteBaselineGuard(p.cfg.baselineStore, route)
+	p.routes[id] = route
 	p.mu.Unlock()
 	for _, old := range evicted {
 		old.cancel()
@@ -388,6 +392,11 @@ func (p *CredentialProxy) serveHTTP(writer http.ResponseWriter, request *http.Re
 		}
 		return
 	}
+	blockBaseline, interceptBaselineList, baselineRPC := route.baseline.shouldInterceptRequest(request.Method, body)
+	if blockBaseline {
+		route.baseline.writeBlockedRPC(writer, baselineRPC.singleRPCID)
+		return
+	}
 
 	upstreamCtx, cancel := context.WithCancel(route.ctx)
 	defer cancel()
@@ -449,6 +458,10 @@ func (p *CredentialProxy) serveHTTP(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	defer resp.Body.Close()
+	if interceptBaselineList {
+		route.baseline.handleToolsListResponse(writer, baselineRPC, resp, mediaType(resp.Header.Get("Content-Type")), nil, nil)
+		return
+	}
 
 	copyHeaders(writer.Header(), resp.Header)
 	writer.WriteHeader(resp.StatusCode)

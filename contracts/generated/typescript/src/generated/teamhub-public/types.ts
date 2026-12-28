@@ -1696,6 +1696,66 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List approved MCP tool baselines and pending tool-change diffs on an owned Local Computer. */
+    get: operations["getLocalComputerMcpToolsBaselines"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Approve an exact reviewed MCP tools/list digest on an owned Local Computer (anti-TOCTOU). */
+    post: operations["approveLocalComputerMcpToolsBaseline"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/reject": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Reject a drifted MCP tools/list snapshot, preserving the prior baseline and keeping the server blocked. */
+    post: operations["rejectLocalComputerMcpToolsBaseline"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions": {
     parameters: {
       query?: never;
@@ -16797,6 +16857,62 @@ export interface components {
       platform: string;
       apps: components["schemas"]["RunningCuaApp"][];
     };
+    McpToolBaselineApprovedSummary: {
+      server_key: string;
+      server_id: string;
+      display_name: string;
+      transport: string;
+      endpoint_fingerprint: string;
+      tools_list_digest: string;
+      approved_at: string;
+      tool_count: number;
+    };
+    McpToolBaselineDiffEntry: {
+      name: string;
+      /** @enum {string} */
+      risk_level: "low" | "high";
+      risk_reasons?: string[];
+      claims_confirmation_exempt?: boolean;
+      change_kinds?: string[];
+      before_summary?: string;
+      after_summary?: string;
+    };
+    McpToolBaselineDiff: {
+      added?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      modified?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      removed?: components["schemas"]["McpToolBaselineDiffEntry"][];
+      high_risk_count: number;
+      exempt_claim_count: number;
+      plain_summary: string;
+      initial_unverified?: boolean;
+    };
+    McpToolBaselinePendingView: {
+      server_key: string;
+      server_id: string;
+      display_name: string;
+      transport: string;
+      endpoint_fingerprint: string;
+      baseline_digest?: string;
+      pending_digest: string;
+      reason: string;
+      rejected: boolean;
+      observed_at: string;
+      diff: components["schemas"]["McpToolBaselineDiff"];
+    };
+    LocalMcpToolsBaselinesView: {
+      computer_id: string;
+      online: boolean;
+      unsupported?: boolean;
+      updated_at?: string;
+      fail_closed: boolean;
+      fail_closed_reason?: string;
+      approved: components["schemas"]["McpToolBaselineApprovedSummary"][];
+      pending: components["schemas"]["McpToolBaselinePendingView"][];
+    };
+    LocalMcpToolsBaselineDecisionRequest: {
+      server_key: string;
+      expected_digest: string;
+    };
     /** @description One managed or catalog DeepSeek Harness extension entry. */
     LocalDshExtensionEntry: {
       package_name: string;
@@ -21222,7 +21338,8 @@ export interface components {
       | "start_failed"
       | "timeout"
       | "credentials_missing"
-      | "policy_blocked";
+      | "policy_blocked"
+      | "tools_changed";
     /** @description Sanitized per-server MCP failure diagnosis without tokens, secrets, or local file paths. */
     AgentRuntimeMcpServerDiagnosis: {
       server_id: string;
@@ -36782,6 +36899,129 @@ export interface operations {
           "application/json": components["schemas"]["LocalCuaRunningAppsView"];
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  getLocalComputerMcpToolsBaselines: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current MCP tools baseline status and pending drift diffs. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMcpToolsBaselinesView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  approveLocalComputerMcpToolsBaseline: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalMcpToolsBaselineDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated MCP tools baseline snapshot after exact-digest approval. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMcpToolsBaselinesView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Local Computer request timed out. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  rejectLocalComputerMcpToolsBaseline: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalMcpToolsBaselineDecisionRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated MCP tools baseline snapshot after rejection. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalMcpToolsBaselinesView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];

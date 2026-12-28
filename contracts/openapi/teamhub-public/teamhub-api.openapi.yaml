@@ -1840,6 +1840,12 @@ paths:
     $ref: '../paths/teamhub-public-cua-blocked-apps.yaml#/localComputerCuaBlockedApps'
   /v0/tenants/{tenantId}/local-computers/{computerId}/cua-blocked-apps/running:
     $ref: '../paths/teamhub-public-cua-blocked-apps.yaml#/listLocalComputerCuaRunningApps'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines:
+    $ref: '../paths/teamhub-public-mcp-tools-baseline.yaml#/localComputerMcpToolsBaselines'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/approve:
+    $ref: '../paths/teamhub-public-mcp-tools-baseline.yaml#/approveLocalComputerMcpToolsBaseline'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/mcp-tools-baselines/reject:
+    $ref: '../paths/teamhub-public-mcp-tools-baseline.yaml#/rejectLocalComputerMcpToolsBaseline'
   /v0/tenants/{tenantId}/local-computers/{computerId}/dsh-extensions:
     parameters:
       - $ref: '#/components/parameters/TenantId'

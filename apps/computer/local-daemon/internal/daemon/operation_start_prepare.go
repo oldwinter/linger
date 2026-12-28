@@ -49,6 +49,9 @@ func (d *Daemon) openOperationMCP(ctx context.Context, spec provider.OperationSp
 			identity.OperationID+":"+identity.ExecutionLeaseID,
 		)
 	}
+	if identity.BaselineStore == nil && d.mcpToolsBaseline != nil {
+		identity.BaselineStore = d.mcpToolsBaseline
+	}
 	proxies, err := d.openMCPProxies(ctx, d.rewriteLoopbackMCPRelays(spec.MCPRelays), identity)
 	if err != nil {
 		return nil, err
