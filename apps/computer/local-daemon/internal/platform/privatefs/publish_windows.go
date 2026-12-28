@@ -40,7 +40,7 @@ type fileRenameInfo struct {
 var (
 	renameFile          = replaceFilePOSIX
 	setFileRenameInfoEx = windows.SetFileInformationByHandle
-	fallbackRenameFile  = os.Rename
+	fallbackRenameFile  = moveFileExReplace
 	replaceRetryDelay   = []time.Duration{
 		20 * time.Millisecond,
 		40 * time.Millisecond,
@@ -50,21 +50,53 @@ var (
 	}
 )
 
-func win32RenamePath(path string) (string, error) {
-	if path == "" {
-		return "", windows.ERROR_INVALID_PARAMETER
+func hasParentTraversalSegment(path string) bool {
+	for _, seg := range strings.FieldsFunc(path, func(r rune) bool {
+		return r == '\\' || r == '/'
+	}) {
+		if seg == ".." {
+			return true
+		}
 	}
-	if strings.HasPrefix(path, `\\?\`) {
-		return path, nil
+	return false
+}
+
+// win32LocalRenamePath validates that path names a clean local filesystem path
+// without extended-prefix or UNC bypasses, parent traversal segments, or NTFS
+// alternate data stream colons. It returns both the cleaned local absolute path
+// (for ancestor pinning and parent comparison) and the extended-length Win32
+// form when the path is at or above 248 bytes.
+func win32LocalRenamePath(path string) (string, string, error) {
+	if strings.TrimSpace(path) == "" || hasParentTraversalSegment(path) {
+		return "", "", windows.ERROR_INVALID_PARAMETER
+	}
+	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, `//`) {
+		return "", "", errors.New("private state requires a local filesystem path")
+	}
+	ext, err := win32LocalExtendedPath(path)
+	if err != nil {
+		return "", "", err
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if strings.HasPrefix(abs, `\\`) {
-		return abs, nil
+	return abs, ext, nil
+}
+
+func moveFileExReplace(srcPath, dstPath string) error {
+	from, err := windows.UTF16PtrFromString(srcPath)
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: srcPath, New: dstPath, Err: err}
 	}
-	return win32ExtendedPath(abs), nil
+	to, err := windows.UTF16PtrFromString(dstPath)
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: srcPath, New: dstPath, Err: err}
+	}
+	if err := windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING); err != nil {
+		return &os.LinkError{Op: "rename", Old: srcPath, New: dstPath, Err: err}
+	}
+	return nil
 }
 
 // buildFileRenameInfoEx encodes a pointer-aligned FILE_RENAME_INFO buffer for
@@ -108,14 +140,16 @@ func shouldFallbackToMoveFileEx(err error) bool {
 // replaceFilePOSIX atomically replaces destination with source via NTFS
 // FileRenameInfoEx (FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS),
 // which unlinks destination immediately while existing FILE_SHARE_DELETE readers
-// continue reading their open handles. Filesystems or OS builds that do not
-// support FileRenameInfoEx fall back to MoveFileExW (os.Rename).
+// continue reading their open handles. Both paths are restricted to local
+// non-ADS filesystem paths, ancestor directories are pinned without
+// FILE_SHARE_DELETE across both POSIX rename and any MoveFileExW fallback, and
+// reparse-point sources are rejected fail-closed.
 func replaceFilePOSIX(source, destination string) error {
-	srcWin, err := win32RenamePath(source)
+	srcAbs, srcWin, err := win32LocalRenamePath(source)
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 	}
-	dstWin, err := win32RenamePath(destination)
+	dstAbs, dstWin, err := win32LocalRenamePath(destination)
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 	}
@@ -130,13 +164,28 @@ func replaceFilePOSIX(source, destination string) error {
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 	}
+
+	releaseDstParents, err := pinParents(dstAbs)
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
+	}
+	defer releaseDstParents()
+
+	if !strings.EqualFold(filepath.Dir(srcAbs), filepath.Dir(dstAbs)) {
+		releaseSrcParents, err := pinParents(srcAbs)
+		if err != nil {
+			return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
+		}
+		defer releaseSrcParents()
+	}
+
 	// Open the staging source without FILE_SHARE_DELETE so no concurrent actor
 	// can unlink or swap it before rename; dwShareMode only restricts other
 	// handles and still allows SetFileInformationByHandle on this DELETE handle
 	// while permitting immediate FILE_SHARE_READ opens once renamed.
 	handle, err := windows.CreateFile(
 		srcPtr,
-		windows.DELETE|windows.SYNCHRONIZE,
+		windows.DELETE|windows.SYNCHRONIZE|windows.FILE_READ_ATTRIBUTES,
 		shareReadWrite,
 		nil,
 		windows.OPEN_EXISTING,
@@ -145,6 +194,15 @@ func replaceFilePOSIX(source, destination string) error {
 	)
 	if err != nil {
 		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
+	}
+	var srcInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &srcInfo); err != nil {
+		_ = windows.CloseHandle(handle)
+		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
+	}
+	if srcInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(handle)
+		return &os.LinkError{Op: "rename", Old: source, New: destination, Err: errors.New("private path is a reparse point")}
 	}
 	err = setFileRenameInfoEx(
 		handle,
@@ -158,7 +216,7 @@ func replaceFilePOSIX(source, destination string) error {
 		return nil
 	}
 	if shouldFallbackToMoveFileEx(err) {
-		return fallbackRenameFile(source, destination)
+		return fallbackRenameFile(srcWin, dstWin)
 	}
 	return &os.LinkError{Op: "rename", Old: source, New: destination, Err: err}
 }
