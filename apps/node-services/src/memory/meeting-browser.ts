@@ -1,5 +1,5 @@
-import fs from "node:fs/promises";
 import type { MeetingSource } from "../meeting-summary.js";
+import { readSafeTextFile, removeSafeRegularFile } from "./fs-utils.js";
 import { agentWorkspaceRoot } from "./paths.js";
 import crypto from "node:crypto";
 import path from "node:path";
@@ -220,6 +220,7 @@ export async function browseMeetings(
             agentWorkspaceRoot(input.dataRoot, subject.agentManagementId),
             "memory-state/wiki-file-paths.json",
           ),
+          agentWorkspaceRoot(input.dataRoot, subject.agentManagementId),
         )
       : {};
   const resolved = meetings.map(({ row, source }) => ({
@@ -328,10 +329,11 @@ export async function browseMeetings(
 
 async function readWikiFilePaths(
   filePath: string,
+  workspaceRoot: string,
 ): Promise<Record<string, string>> {
   let raw: string;
   try {
-    raw = await fs.readFile(filePath, "utf8");
+    raw = await readSafeTextFile(filePath, { rootDir: workspaceRoot });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw error;
@@ -549,14 +551,14 @@ export async function regenerateMeetingSummary(input: {
       ) {
         return "ready";
       }
-      await fs.rm(
+      await removeSafeRegularFile(
         sessionlyCheckpointPath(input.dataRoot, {
           date: candidate.date,
           memorySubjectKey: subject.agentManagementId,
           roomId: candidate.roomId,
           recordingId: candidate.captureId,
         }),
-        { force: true },
+        { rootDir: input.dataRoot, ignoreMissing: true },
       );
       return "enqueue";
     },
