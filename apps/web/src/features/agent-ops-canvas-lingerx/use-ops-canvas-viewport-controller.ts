@@ -109,12 +109,14 @@ export function useOpsCanvasViewportController({
   const flightRafRef = useRef<number | null>(null);
   const wheelDebounceRef = useRef<number | null>(null);
   const lastTrackpadPanMsRef = useRef<number>(-Infinity);
-  const lastStageZoomAttrRef = useRef<string>(viewport.zoom.toFixed(2));
+  const lastStageZoomAttrRef = useRef<string | null>(null);
   const onCommitRef = useRef(onCommitViewport);
   const reducedMotionRef = useRef(reducedMotion);
 
-  onCommitRef.current = onCommitViewport;
-  reducedMotionRef.current = reducedMotion;
+  useLayoutEffect(() => {
+    onCommitRef.current = onCommitViewport;
+    reducedMotionRef.current = reducedMotion;
+  }, [onCommitViewport, reducedMotion]);
 
   const applyVisualViewport = useCallback(
     (vp: OpsCanvasViewport) => {
@@ -298,8 +300,11 @@ export function useOpsCanvasViewportController({
       return;
     }
 
+    let cancelled = false;
+    let frameId = 0;
     const startTime = performance.now();
     const step = (now: number) => {
+      if (cancelled) return;
       const progress = Math.min(
         1,
         (now - startTime) / CAMERA_FLIGHT_DURATION_MS,
@@ -316,12 +321,21 @@ export function useOpsCanvasViewportController({
       liveViewportRef.current = interp;
       applyVisualViewport(interp);
       if (progress < 1) {
-        flightRafRef.current = requestAnimationFrame(step);
+        frameId = requestAnimationFrame(step);
+        flightRafRef.current = frameId;
       } else {
         flightRafRef.current = null;
       }
     };
-    flightRafRef.current = requestAnimationFrame(step);
+    frameId = requestAnimationFrame(step);
+    flightRafRef.current = frameId;
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frameId);
+      if (flightRafRef.current === frameId) {
+        flightRafRef.current = null;
+      }
+    };
   }, [applyVisualViewport, cancelCameraFlight, flightToken, viewport]);
 
   // Attach non-passive wheel listener so trackpad pinch & two-finger pan never

@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -299,7 +300,6 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
     readonly fromNodeId: string;
   } | null>(null);
   const nodeElementsRef = useRef(new Map<string, HTMLElement>());
-  const nodeResizeObserverRef = useRef<ResizeObserver | null>(null);
   const hoverFeedbackRef = useRef<OpsCanvasZoneDragFeedback | null>(null);
 
   const [stageSize, setStageSize] = useState<OpsCanvasStageSize>(
@@ -359,9 +359,12 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
   const groupsRef = useRef(groups);
   const activeZonesRef = useRef(activeZones);
   const projectedByIdRef = useRef(new Map<string, OpsCanvasProjectedNode>());
-  geometriesRef.current = geometries;
-  groupsRef.current = groups;
-  activeZonesRef.current = activeZones;
+
+  useLayoutEffect(() => {
+    geometriesRef.current = geometries;
+    groupsRef.current = groups;
+    activeZonesRef.current = activeZones;
+  }, [activeZones, geometries, groups]);
 
   useEffect(() => {
     const map = new Map<string, OpsCanvasProjectedNode>();
@@ -371,48 +374,14 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
     projectedByIdRef.current = map;
   }, [projectedNodes]);
 
-  // Measure rendered card heights cleanly via one shared ResizeObserver so SVG
-  // edges and handoff wires anchor to exact vertical midpoints on tall cards.
-  useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver((entries) => {
-      setMeasuredHeights((current) => {
-        let next: Map<string, number> | null = null;
-        for (const entry of entries) {
-          const el = entry.target as HTMLElement;
-          const nodeId = el.dataset.opsNodeId;
-          if (!nodeId || el.dataset.opsNodeTier === "compact") continue;
-          const h = Math.round(entry.contentRect.height || el.offsetHeight);
-          if (h < OPS_CANVAS_COMPACT_HEIGHT) continue;
-          const prev = current.get(nodeId);
-          if (prev === undefined || Math.abs(prev - h) > 2) {
-            if (!next) next = new Map(current);
-            next.set(nodeId, h);
-          }
-        }
-        return next ?? current;
-      });
-    });
-    nodeResizeObserverRef.current = observer;
-    for (const el of nodeElementsRef.current.values()) {
-      observer.observe(el);
-    }
-    return () => {
-      observer.disconnect();
-      nodeResizeObserverRef.current = null;
-    };
-  }, []);
-
   const handleRegisterNodeElement = useCallback(
     (nodeId: string, el: HTMLElement | null) => {
       const prev = nodeElementsRef.current.get(nodeId);
       if (prev && prev !== el) {
-        nodeResizeObserverRef.current?.unobserve(prev);
         nodeElementsRef.current.delete(nodeId);
       }
       if (el) {
         nodeElementsRef.current.set(nodeId, el);
-        nodeResizeObserverRef.current?.observe(el);
         if (
           el.dataset.opsNodeTier !== "compact" &&
           el.offsetHeight >= OPS_CANVAS_COMPACT_HEIGHT
@@ -564,6 +533,41 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
     [visibleNodes],
   );
 
+  const visibleNodeIdKey = useMemo(
+    () => visibleNodes.map((entry) => entry.node.id).join("\0"),
+    [visibleNodes],
+  );
+
+  // Measure rendered card heights cleanly via one shared ResizeObserver so SVG
+  // edges and handoff wires anchor to exact vertical midpoints on tall cards.
+  useEffect(() => {
+    if (compact || typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver((entries) => {
+      setMeasuredHeights((current) => {
+        let next: Map<string, number> | null = null;
+        for (const entry of entries) {
+          const el = entry.target as HTMLElement;
+          const nodeId = el.dataset.opsNodeId;
+          if (!nodeId || el.dataset.opsNodeTier === "compact") continue;
+          const h = Math.round(entry.contentRect.height || el.offsetHeight);
+          if (h < OPS_CANVAS_COMPACT_HEIGHT) continue;
+          const prev = current.get(nodeId);
+          if (prev === undefined || Math.abs(prev - h) > 2) {
+            if (!next) next = new Map(current);
+            next.set(nodeId, h);
+          }
+        }
+        return next ?? current;
+      });
+    });
+    for (const el of nodeElementsRef.current.values()) {
+      observer.observe(el);
+    }
+    return () => {
+      observer.disconnect();
+    };
+  }, [compact, visibleNodeIdKey]);
+
   const visibleEdges = useMemo(
     () =>
       edges.filter(
@@ -651,16 +655,17 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
         liveViewportRef.current,
       );
       for (const entry of visibleNodes) {
-        const geom = geometriesRef.current.get(entry.node.id);
+        const nodeId = entry.node.id;
+        const geom = geometriesRef.current.get(nodeId);
         if (!geom) continue;
-        const h = getNodeHeight(entry.node.id);
+        const h = getNodeHeight(nodeId);
         if (
           world.x >= geom.x &&
           world.x <= geom.x + activeCardWidth &&
           world.y >= geom.y &&
           world.y <= geom.y + h
         ) {
-          return entry.node.id;
+          return nodeId;
         }
       }
       return null;
@@ -1312,7 +1317,7 @@ export const OpsCanvasStage = memo(function OpsCanvasStage({
       <OpsCanvasDotGrid ref={gridRef} viewport={viewport} />
 
       <div
-        className="absolute left-0 top-0 origin-top-left will-change-transform"
+        className="absolute left-0 top-0 origin-top-left"
         data-testid="ops-canvas-world"
         ref={worldRef}
         style={{
