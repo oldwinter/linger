@@ -617,38 +617,38 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
       // mutated AND that still carry our optimistic value (never clobbering
       // unowned fields like `color` or newer SSE `title`!).
       if (!context || (!context.mutatedTitle && !context.mutatedColor)) return;
-      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-        opsCanvasSnapshotQueryKey(context.targetTenantId),
-        (current) => {
-          if (!current) return current;
-          const existing = safeActiveZones(current.zones);
-          const match = existing.find((z) => z.zoneId === variables.zoneId);
-          if (!match) return current;
-          let changed = false;
-          let nextTitle = match.title;
-          let nextColor = match.color;
-          if (
-            context.mutatedTitle &&
-            match.title === context.mutatedTitle.optimistic
-          ) {
-            nextTitle = context.mutatedTitle.previous;
-            changed = true;
-          }
-          if (
-            context.mutatedColor &&
-            match.color === context.mutatedColor.optimistic
-          ) {
-            nextColor = context.mutatedColor.previous;
-            changed = true;
-          }
-          if (!changed) return current;
-          return upsertZoneInSnapshot(current, {
-            ...match,
-            color: nextColor,
-            title: nextTitle,
-          });
-        },
-      );
+      getOpsCanvasTenantSyncStore(
+        queryClient,
+        context.targetTenantId,
+      ).applyLocalCachePatch(queryClient, (current) => {
+        if (!current) return current;
+        const existing = safeActiveZones(current.zones);
+        const match = existing.find((z) => z.zoneId === variables.zoneId);
+        if (!match) return current;
+        let changed = false;
+        let nextTitle = match.title;
+        let nextColor = match.color;
+        if (
+          context.mutatedTitle &&
+          match.title === context.mutatedTitle.optimistic
+        ) {
+          nextTitle = context.mutatedTitle.previous;
+          changed = true;
+        }
+        if (
+          context.mutatedColor &&
+          match.color === context.mutatedColor.optimistic
+        ) {
+          nextColor = context.mutatedColor.previous;
+          changed = true;
+        }
+        if (!changed) return current;
+        return upsertZoneInSnapshot(current, {
+          ...match,
+          color: nextColor,
+          title: nextTitle,
+        });
+      });
     },
     onMutate: (variables) => {
       const targetTenantId = variables.tenantId || defaultTenantId;
@@ -681,13 +681,17 @@ export function useUpdateOpsCanvasZone(defaultTenantId: string) {
               previous: match.color,
             };
           }
-          queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-            key,
-            upsertZoneInSnapshot(previousSnapshot, {
-              ...match,
-              color: mutatedColor ? mutatedColor.optimistic : match.color,
-              title: mutatedTitle ? mutatedTitle.optimistic : match.title,
-            }),
+          getOpsCanvasTenantSyncStore(
+            queryClient,
+            targetTenantId,
+          ).applyLocalCachePatch(queryClient, (current) =>
+            current
+              ? upsertZoneInSnapshot(current, {
+                  ...match,
+                  color: mutatedColor ? mutatedColor.optimistic : match.color,
+                  title: mutatedTitle ? mutatedTitle.optimistic : match.title,
+                })
+              : current,
           );
         }
       }
@@ -749,28 +753,37 @@ export function useDeleteOpsCanvasZone(defaultTenantId: string) {
     onError: (_error, variables, context) => {
       const targetTenantId =
         context?.targetTenantId ?? variables.tenantId ?? defaultTenantId;
-      const held = getOpsCanvasTenantSyncStore(
+      const syncStore = getOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
-      ).endOptimisticZoneLifecycleHide(variables.zoneId, "reverted");
-      // R4-11, F11 & R6-06/R6-07: Re-insert ONLY the deleted zone and its
-      // latest confirmed frame onto the current live snapshot without reverting
-      // intervening layout PUTs or member confirmations.
+      );
+      const held = syncStore.endOptimisticZoneLifecycleHide(
+        variables.zoneId,
+        "reverted",
+      );
+      // R7-07: If an authoritative snapshot already confirmed server deletion,
+      // do not resurrect the deleted zone on rollback.
+      if (held?.authoritativelyDeleted) return;
+      // R4-11, F11, R6-06 & R7-06: Re-insert ONLY the deleted zone and its
+      // latest confirmed frame state (`absent` -> undefined, never stale
+      // `context.removedFrame`) via local cache patch.
       const zoneToRestore = held?.zone ?? context?.removedZone;
       if (!zoneToRestore) return;
-      const frameToRestore = held?.frame ?? context?.removedFrame;
+      const frameToRestore = held
+        ? held.frame.kind === "present"
+          ? held.frame.value
+          : undefined
+        : context?.removedFrame;
       const removedIndex = context?.removedIndex ?? -1;
-      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-        opsCanvasSnapshotQueryKey(targetTenantId),
-        (current) =>
-          current
-            ? restoreRemovedZoneInSnapshot(
-                current,
-                zoneToRestore,
-                removedIndex,
-                frameToRestore,
-              )
-            : current,
+      syncStore.applyLocalCachePatch(queryClient, (current) =>
+        current
+          ? restoreRemovedZoneInSnapshot(
+              current,
+              zoneToRestore,
+              removedIndex,
+              frameToRestore,
+            )
+          : current,
       );
     },
     onMutate: (variables) => {
@@ -1158,28 +1171,37 @@ export function useArchiveOpsCanvasZone(defaultTenantId: string) {
     onError: (_error, variables, context) => {
       const targetTenantId =
         context?.targetTenantId ?? variables.tenantId ?? defaultTenantId;
-      const held = getOpsCanvasTenantSyncStore(
+      const syncStore = getOpsCanvasTenantSyncStore(
         queryClient,
         targetTenantId,
-      ).endOptimisticZoneLifecycleHide(variables.zoneId, "reverted");
-      // R4-11, F11 & R6-06/R6-07: Re-insert ONLY the archived zone and its
-      // latest confirmed frame onto the current live snapshot without reverting
-      // intervening layout PUTs or member confirmations.
+      );
+      const held = syncStore.endOptimisticZoneLifecycleHide(
+        variables.zoneId,
+        "reverted",
+      );
+      // R7-07: If an authoritative snapshot already confirmed server deletion,
+      // do not resurrect the deleted zone on rollback.
+      if (held?.authoritativelyDeleted) return;
+      // R4-11, F11, R6-06 & R7-06: Re-insert ONLY the archived zone and its
+      // latest confirmed frame state (`absent` -> undefined, never stale
+      // `context.removedFrame`) via local cache patch.
       const zoneToRestore = held?.zone ?? context?.removedZone;
       if (!zoneToRestore) return;
-      const frameToRestore = held?.frame ?? context?.removedFrame;
+      const frameToRestore = held
+        ? held.frame.kind === "present"
+          ? held.frame.value
+          : undefined
+        : context?.removedFrame;
       const removedIndex = context?.removedIndex ?? -1;
-      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-        opsCanvasSnapshotQueryKey(targetTenantId),
-        (current) =>
-          current
-            ? restoreRemovedZoneInSnapshot(
-                current,
-                zoneToRestore,
-                removedIndex,
-                frameToRestore,
-              )
-            : current,
+      syncStore.applyLocalCachePatch(queryClient, (current) =>
+        current
+          ? restoreRemovedZoneInSnapshot(
+              current,
+              zoneToRestore,
+              removedIndex,
+              frameToRestore,
+            )
+          : current,
       );
     },
     onMutate: (variables) => {

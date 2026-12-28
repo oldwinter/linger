@@ -987,7 +987,10 @@ function OpsCanvasWorkspace({
     (forceInit: boolean, overrideSnapshot?: OpsCanvasSnapshotResponse) => {
       const targetSnapshot = overrideSnapshot ?? getLatestSnapshot();
       if (!targetSnapshot) return;
-      syncStore.reconcileWithRemoteSnapshot(targetSnapshot);
+      // R7-04: Never feed local drag projection calls into remote-snapshot
+      // reconciliation (QueryCache & queryFn already observe authoritative
+      // snapshots); only seed baselines once if mounted against pre-cached data.
+      syncStore.hydrateIfUnseeded(targetSnapshot);
       const projected = syncStore.projectLayout(targetSnapshot, {
         fallbackLens: lensRef.current,
         fallbackViewport: viewportRef.current,

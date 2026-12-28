@@ -3113,6 +3113,19 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       expect(cached?.layout.nodes["task:t1"]?.x).toBe(900);
     });
 
+    // Drain any held GETs from prior sub-scenarios before starting [R4-14]
+    while (getResolvers.length > 0) {
+      const r = getResolvers.shift()!;
+      act(() => {
+        r(
+          queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+            opsCanvasSnapshotQueryKey(tenantId),
+          ) ?? base,
+        );
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+
     // [R4-14] SSE stream.resync refresh cancelled by layout PUT MUST replay once PUT settles!
     const getsBeforeResync = getCount;
     act(() => {
@@ -3595,6 +3608,19 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     expect(afterF12Alpha?.title).toBe("newer");
     expect(afterF12Alpha?.color).toBe("#FF0000");
 
+    // Drain any held GETs from prior sub-scenarios before starting [F11]
+    while (getResolvers.length > 0) {
+      const r = getResolvers.shift()!;
+      act(() => {
+        r(
+          queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+            opsCanvasSnapshotQueryKey(tenantId),
+          ) ?? base,
+        );
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+
     // [F11] Saved Alpha frame (X=140 from earlier drag) + held optimistic archive + acked task move +
     // reject archive -> restores Alpha WITH saved X=140 frame (NOT synthesized X=16) while task stays moved!
     const alphaSavedXBeforeArchive = queryClient
@@ -4022,5 +4048,664 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         updatedAt: "2026-12-28T13:01:04Z",
       });
     });
+  });
+
+  it("[R7-02, R7-04, R7-05, R7-06, R7-07] mounted view chains SSE stream.resync before PUT, blocks local drag after failed resync, parks evicted DELETE-rejection fallback, drops cleared archive frame on rollback, and invalidates optimistically hidden zone on authoritative GET deletion", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const base = makePerfSnapshot();
+    const initialSnap: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        groups: [
+          {
+            color: "#3b82f6",
+            height: 260,
+            id: "pzone_alpha",
+            label: "Alpha Zone",
+            nodeIds: ["room:r1"],
+            width: 460,
+            x: 40,
+            y: 40,
+          },
+          {
+            color: "#10b981",
+            height: 260,
+            id: "pzone_beta",
+            label: "Beta Zone",
+            nodeIds: ["room:r2"],
+            width: 460,
+            x: 40,
+            y: 480,
+          },
+          {
+            color: "#6366f1",
+            height: 260,
+            id: "grp_plain",
+            label: "Plain Group",
+            nodeIds: ["room:r1"],
+            width: 440,
+            x: 560,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "room:r1": { height: 144, width: 300, x: 80, y: 110 },
+          "room:r2": { height: 144, width: 300, x: 80, y: 550 },
+          "task:t1": { height: 144, width: 300, x: 800, y: 80 },
+        },
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        base.nodes[0]!,
+        {
+          blockedBy: [],
+          id: "room:r2",
+          kind: "room",
+          roomId: "r2",
+          status: "working",
+          summary: "Room 2",
+          title: "Room 2",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "waiting",
+          summary: "Task 1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+      zones: [
+        {
+          archivedAt: undefined,
+          color: "#3b82f6",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r1"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Alpha Zone",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_alpha",
+        },
+        {
+          archivedAt: undefined,
+          color: "#10b981",
+          createdAt: "2026-12-28T10:00:00Z",
+          memberAgentIds: [],
+          memberRoomIds: ["r2"],
+          mountedSlotCount: 1,
+          paused: false,
+          sharedWikiRefs: [],
+          title: "Beta Zone",
+          updatedAt: "2026-12-28T10:00:00Z",
+          zoneId: "pzone_beta",
+        },
+      ],
+    };
+
+    let getCount = 0;
+    const heldGets: Array<{
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+    const postHandlers: Array<(res: unknown) => void> = [];
+    const deleteHandlers: Array<{
+      zoneId: string;
+      resolve: (res: unknown) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    const archiveRejects: Array<(err: Error) => void> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        getCount += 1;
+        if (getCount === 1) return initialSnap;
+        return new Promise((resolve, reject) => {
+          heldGets.push({ reject, resolve });
+        });
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      () =>
+        new Promise((resolve) => {
+          postHandlers.push(resolve);
+        }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members/{memberKind}/{memberId}",
+      ({ params }) =>
+        new Promise((resolve, reject) => {
+          deleteHandlers.push({
+            reject,
+            resolve,
+            zoneId: String(params.zoneId),
+          });
+        }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/archive",
+      () =>
+        new Promise((_resolve, reject) => {
+          archiveRejects.push(reject);
+        }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 0, retry: false } },
+    });
+    const tenantId = runtime.seed.tenant.id;
+    const mountCanvas = () =>
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider
+              value={
+                { simple: true } as unknown as NonNullable<
+                  React.ContextType<typeof InterfaceContext>
+                >
+              }
+            >
+              <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+                <Routes>
+                  <Route
+                    element={
+                      <OpsCanvasView
+                        StudioApprovalDrawer={StubApprovalDrawer}
+                      />
+                    }
+                    path="/t/:tenantId/studio"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+    let view = mountCanvas();
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 800,
+      height: 800,
+      left: 0,
+      right: 1200,
+      toJSON: () => ({}),
+      top: 0,
+      width: 1200,
+      x: 0,
+      y: 0,
+    });
+
+    // [R7-02] Mounted view: second real SSE stream.resync signal during held GET #1
+    // MUST trigger GET #2 BEFORE PUT #2 so width 580 is preserved!
+    const task1 = await screen.findByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 820,
+      clientY: 100,
+      pointerId: 501,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 920,
+      clientY: 100,
+      pointerId: 501,
+    });
+    fireEvent.pointerUp(stage, { clientX: 920, clientY: 100, pointerId: 501 });
+    await waitFor(() => expect(putBodies.length).toBe(1));
+
+    // Signal #1 while PUT #1 is held, then queue move to 950
+    act(() => {
+      runtime.events.emitSignal({ type: "stream.resync" });
+    });
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 920,
+      clientY: 100,
+      pointerId: 502,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 970,
+      clientY: 100,
+      pointerId: 502,
+    });
+    fireEvent.pointerUp(stage, { clientX: 970, clientY: 100, pointerId: 502 });
+
+    act(() => {
+      putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T14:01:00Z" });
+    });
+    await waitFor(() => expect(heldGets.length).toBe(1));
+
+    // Signal #2 arrives while GET #1 is held -> immediately arms GET #2!
+    act(() => {
+      runtime.events.emitSignal({ type: "stream.resync" });
+    });
+    act(() => {
+      heldGets[0]!.resolve({
+        ...initialSnap,
+        layout: {
+          ...initialSnap.layout,
+          nodes: {
+            ...initialSnap.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+          },
+        },
+        revision: "rev-r702-mounted-get1",
+      });
+    });
+    await waitFor(() => expect(heldGets.length).toBe(2));
+    expect(putBodies.length).toBe(1);
+    act(() => {
+      heldGets[1]!.resolve({
+        ...initialSnap,
+        layout: {
+          ...initialSnap.layout,
+          groups: initialSnap.layout.groups.map((g) =>
+            g.id === "grp_plain" ? { ...g, width: 580 } : g,
+          ),
+          nodes: {
+            ...initialSnap.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 900, y: 80 },
+          },
+        },
+        revision: "rev-r702-mounted-get2",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(2));
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(950);
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    act(() => {
+      putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T14:01:01Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R7-04] Mounted view: reject resync with 970 pending, then drag to 995 ->
+    // local drag reconciliation MUST NOT clear failed-resync guard (0 PUTs until fresh GET)!
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 970,
+      clientY: 100,
+      pointerId: 503,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 980,
+      clientY: 100,
+      pointerId: 503,
+    });
+    fireEvent.pointerUp(stage, { clientX: 980, clientY: 100, pointerId: 503 });
+    await waitFor(() => expect(putBodies.length).toBe(3));
+
+    act(() => {
+      runtime.events.emitSignal({ type: "stream.resync" });
+    });
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 980,
+      clientY: 100,
+      pointerId: 504,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 990,
+      clientY: 100,
+      pointerId: 504,
+    });
+    fireEvent.pointerUp(stage, { clientX: 990, clientY: 100, pointerId: 504 });
+
+    act(() => {
+      putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T14:01:02Z" });
+    });
+    await waitFor(() => expect(heldGets.length).toBe(3));
+    act(() => {
+      heldGets[2]!.reject(new Error("resync get failed"));
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(putBodies.length).toBe(3);
+
+    // Local drag to 995 while failed-resync guard is armed -> 0 PUTs sent!
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 990,
+      clientY: 100,
+      pointerId: 505,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 1015,
+      clientY: 100,
+      pointerId: 505,
+    });
+    fireEvent.pointerUp(stage, { clientX: 1015, clientY: 100, pointerId: 505 });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(putBodies.length).toBe(3);
+
+    // Authoritative replacement GET succeeds with width 620 -> drains 995/620!
+    void queryClient.invalidateQueries({
+      exact: true,
+      queryKey: opsCanvasSnapshotQueryKey(tenantId),
+    });
+    await waitFor(() => expect(heldGets.length).toBe(4));
+    const cacheBeforeR704Fresh =
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      )!;
+    act(() => {
+      heldGets[3]!.resolve({
+        ...cacheBeforeR704Fresh,
+        layout: {
+          ...cacheBeforeR704Fresh.layout,
+          groups: cacheBeforeR704Fresh.layout.groups.map((g) =>
+            g.id === "grp_plain" ? { ...g, width: 620 } : g,
+          ),
+        },
+        revision: "rev-r704-mounted-fresh",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(4));
+    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(995);
+    expect(putBodies[3]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      620,
+    );
+    act(() => {
+      putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-28T14:01:03Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R7-06] Hold archive -> authoritative frame X=670 -> newer authoritative
+    // snapshot removes Alpha frame while Alpha stays active -> reject archive ->
+    // frame MUST stay absent (NOT resurrect 670) and next task PUT does NOT persist 670!
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-settings-pzone_alpha"));
+    await screen.findByTestId("ops-canvas-zone-inspector");
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-inspector-archive"));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Archive zone",
+      }),
+    );
+    await waitFor(() => expect(archiveRejects.length).toBe(1));
+
+    const cacheForR706 = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+      opsCanvasSnapshotQueryKey(tenantId),
+    )!;
+    // Authoritative snapshot 1 sets Alpha frame X=670 while Alpha is active
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        {
+          ...cacheForR706,
+          layout: {
+            ...cacheForR706.layout,
+            groups: cacheForR706.layout.groups.map((g) =>
+              g.id === "pzone_alpha" ? { ...g, x: 670 } : g,
+            ),
+          },
+          revision: "rev-r706-670",
+          zones: initialSnap.zones,
+        },
+      );
+    });
+    // Authoritative snapshot 2 removes Alpha's saved frame while Alpha stays active
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        {
+          ...cacheForR706,
+          layout: {
+            ...cacheForR706.layout,
+            groups: cacheForR706.layout.groups.filter(
+              (g) => g.id !== "pzone_alpha",
+            ),
+          },
+          revision: "rev-r706-absent",
+          zones: initialSnap.zones,
+        },
+      );
+    });
+    // Reject archive -> MUST NOT resurrect X=670!
+    act(() => {
+      archiveRejects[0]!(new Error("archive failed r706"));
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    const cacheAfterR706 = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+      opsCanvasSnapshotQueryKey(tenantId),
+    )!;
+    expect(
+      cacheAfterR706.layout.groups.some((g) => g.id === "pzone_alpha"),
+    ).toBe(false);
+    // Next task move PUT must NOT persist stale X=670!
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 1015,
+      clientY: 100,
+      pointerId: 506,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 1025,
+      clientY: 100,
+      pointerId: 506,
+    });
+    fireEvent.pointerUp(stage, { clientX: 1025, clientY: 100, pointerId: 506 });
+    await waitFor(() => expect(putBodies.length).toBe(5));
+    expect(
+      putBodies[4]!.groups.find((g) => g.id === "pzone_alpha")?.x,
+    ).not.toBe(670);
+    act(() => {
+      putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-28T14:01:04Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    // Settle any resync GET triggered by archive onSettled before starting [R7-07]
+    while (heldGets.length > 0) {
+      const g = heldGets.shift()!;
+      act(() => {
+        g.resolve(
+          queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+            opsCanvasSnapshotQueryKey(tenantId),
+          ) ?? initialSnap,
+        );
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R7-07] Beta -> Alpha held POST + optimistic archive Alpha + authoritative
+    // snapshot GET omitting Alpha + late POST accept -> 0 DELETE Beta, 0 PUT, Beta keeps [r2]!
+    const room2 = screen.getByTestId("ops-canvas-node-room:r2");
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 570,
+      pointerId: 507,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 170,
+      pointerId: 507,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 170, pointerId: 507 });
+    await waitFor(() => expect(postHandlers.length).toBe(1));
+
+    // Optimistically archive Alpha while POST Alpha is held
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-settings-pzone_alpha"));
+    await screen.findByTestId("ops-canvas-zone-inspector");
+    fireEvent.click(screen.getByTestId("ops-canvas-zone-inspector-archive"));
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Archive zone",
+      }),
+    );
+    await waitFor(() => expect(archiveRejects.length).toBe(2));
+
+    // Real authoritative snapshot GET completes omitting Alpha!
+    const getsBeforeR707 = heldGets.length;
+    void queryClient.invalidateQueries({
+      exact: true,
+      queryKey: opsCanvasSnapshotQueryKey(tenantId),
+    });
+    await waitFor(() => expect(heldGets.length).toBe(getsBeforeR707 + 1));
+    const currentBeforeR707Get =
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      )!;
+    act(() => {
+      heldGets[heldGets.length - 1]!.resolve({
+        ...currentBeforeR707Get,
+        layout: {
+          ...currentBeforeR707Get.layout,
+          groups: currentBeforeR707Get.layout.groups.filter(
+            (g) => g.id !== "pzone_alpha",
+          ),
+        },
+        revision: "rev-r707-alpha-deleted",
+        zones: (initialSnap.zones ?? []).filter(
+          (z) => z.zoneId !== "pzone_alpha",
+        ),
+      });
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Late POST Alpha accepts -> MUST emit 0 DELETE Beta and 0 PUTs; Beta retains [r2]!
+    const putsBeforeR707Accept = putBodies.length;
+    const deletesBeforeR707Accept = deleteHandlers.length;
+    act(() => {
+      postHandlers[0]!({
+        mountedRefCount: 1,
+        revokedRefCount: 0,
+        zone: { ...initialSnap.zones![0]!, memberRoomIds: ["r1", "r2"] },
+      });
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(deleteHandlers.length).toBe(deletesBeforeR707Accept);
+    expect(putBodies.length).toBe(putsBeforeR707Accept);
+    expect(
+      queryClient
+        .getQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(tenantId),
+        )
+        ?.zones?.find((z) => z.zoneId === "pzone_beta")?.memberRoomIds,
+    ).toEqual(["r2"]);
+    // Rejecting the stale archive must NOT resurrect authoritatively deleted Alpha!
+    act(() => {
+      archiveRejects[1]!(new Error("already deleted"));
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      queryClient
+        .getQueryData<OpsCanvasSnapshotResponse>(
+          opsCanvasSnapshotQueryKey(tenantId),
+        )
+        ?.zones?.some((z) => z.zoneId === "pzone_alpha"),
+    ).toBe(false);
+
+    // [R7-05 mounted React view with real gcTime: 0 unmount]
+    // Restore Alpha & Beta, drag r2 Beta -> Alpha, accept POST Alpha, hold DELETE Beta,
+    // unmount view (gcTime: 0 evicts cache!), reject DELETE Beta -> 0 PUTs while evicted!
+    // Remount -> authoritative GET hydrates cache -> fallback placement PUT fires!
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        {
+          ...initialSnap,
+          revision: "rev-r705-mounted-start",
+        },
+      );
+    });
+    await screen.findByTestId("ops-canvas-zone-pzone_alpha");
+    const room2Mounted = screen.getByTestId("ops-canvas-node-room:r2");
+    fireEvent.pointerDown(room2Mounted, {
+      button: 0,
+      clientX: 120,
+      clientY: 570,
+      pointerId: 508,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 170,
+      pointerId: 508,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 170, pointerId: 508 });
+    await waitFor(() => expect(postHandlers.length).toBe(2));
+    act(() => {
+      postHandlers[1]!({
+        mountedRefCount: 1,
+        revokedRefCount: 0,
+        zone: { ...initialSnap.zones![0]!, memberRoomIds: ["r1", "r2"] },
+      });
+    });
+    await waitFor(() =>
+      expect(deleteHandlers.length).toBe(deletesBeforeR707Accept + 1),
+    );
+    expect(deleteHandlers[deleteHandlers.length - 1]!.zoneId).toBe(
+      "pzone_beta",
+    );
+
+    // Unmount with gcTime: 0 -> evicts query cache!
+    const putsBeforeEvictedReject = putBodies.length;
+    view.unmount();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      queryClient.getQueryData(opsCanvasSnapshotQueryKey(tenantId)),
+    ).toBeUndefined();
+
+    // Reject DELETE Beta while cache is evicted -> MUST emit 0 PUTs!
+    act(() => {
+      deleteHandlers[deleteHandlers.length - 1]!.reject(
+        new Error("delete beta failed while unmounted"),
+      );
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(putBodies.length).toBe(putsBeforeEvictedReject);
+
+    // Remount -> authoritative GET rehydrates cache -> fallback placement PUT fires!
+    const getsBeforeRemount = heldGets.length;
+    view = mountCanvas();
+    await waitFor(() => expect(heldGets.length).toBe(getsBeforeRemount + 1));
+    act(() => {
+      heldGets[heldGets.length - 1]!.resolve({
+        ...initialSnap,
+        revision: "rev-r705-mounted-rehydrate",
+        zones: (initialSnap.zones ?? []).map((z) =>
+          z.zoneId === "pzone_alpha"
+            ? { ...z, memberRoomIds: ["r1", "r2"] }
+            : z,
+        ),
+      });
+    });
+    await waitFor(() =>
+      expect(putBodies.length).toBe(putsBeforeEvictedReject + 1),
+    );
+    expect(putBodies[putBodies.length - 1]!.nodes["room:r2"]?.y).toBe(150);
+    act(() => {
+      putResolvers[putResolvers.length - 1]!({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T14:01:05Z",
+      });
+    });
+    view.unmount();
   });
 });

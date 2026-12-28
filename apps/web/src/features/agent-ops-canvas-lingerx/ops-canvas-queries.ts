@@ -173,6 +173,15 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
 
     const scheduleRefresh = () => {
       if (!visibleRef.current) return;
+      const immediateStore = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      // R7-02: When a layout PUT or resync GET is ALREADY in flight, arm
+      // pendingResync immediately (without waiting for the 250ms debounce) so
+      // the active drainPendingResyncs loop services GET #2 before projecting
+      // the next PUT.
+      if (immediateStore.isQueueBusy()) {
+        immediateStore.markPendingResync();
+        return;
+      }
       if (debounceTimerRef.current !== undefined) {
         window.clearTimeout(debounceTimerRef.current);
       }
