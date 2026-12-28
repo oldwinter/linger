@@ -117,10 +117,16 @@ describe("evolution release videos manifest & cross-language parity", () => {
     for (const entry of ATLAS_RELEASE_VIDEOS) {
       expect(entry.accentHex).toMatch(/^#[0-9A-Fa-f]{6}$/u);
       expect(entry.surfaceHex).toMatch(/^#[0-9A-Fa-f]{6}$/u);
-      expect(entry.videoKey).toBe(
-        `${entry.version}/lingerx-${entry.version}-atlas.mp4`,
-      );
-      expect(entry.posterKey).toBe(`${entry.version}/poster.webp`);
+      const expectedVideoKey =
+        entry.version === "v0.15.0"
+          ? "v0.15.0/showtime-c/lingerx-v0.15.0-atlas.mp4"
+          : `${entry.version}/lingerx-${entry.version}-atlas.mp4`;
+      const expectedPosterKey =
+        entry.version === "v0.15.0"
+          ? "v0.15.0/showtime-c/poster.webp"
+          : `${entry.version}/poster.webp`;
+      expect(entry.videoKey).toBe(expectedVideoKey);
+      expect(entry.posterKey).toBe(expectedPosterKey);
       if (entry.status === "ready") {
         expect(entry.sha256).toMatch(/^[0-9a-f]{64}$/u);
         expect(entry.sizeBytes).toBeGreaterThan(0);
@@ -274,11 +280,11 @@ describe("EvolutionAtlasPage release video entries & theater", () => {
     const v15VideoEl = await screen.findByTestId("theater-video-element");
     expect(v15VideoEl).toHaveAttribute(
       "src",
-      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.15.0/lingerx-v0.15.0-atlas.mp4",
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.15.0/showtime-c/lingerx-v0.15.0-atlas.mp4",
     );
     expect(v15VideoEl).toHaveAttribute(
       "poster",
-      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.15.0/poster.webp",
+      "https://pub-3a45a933375047509bf4fa4db1ff1112.r2.dev/v0.15.0/showtime-c/poster.webp",
     );
 
     // Switching to v0.16.0 inside Theater streams the newly published R2 film & poster cleanly
