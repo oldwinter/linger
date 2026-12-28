@@ -61,6 +61,7 @@ import {
   matchesSpineTickVersion,
   matchesVersionMinorSeries,
   resolveCurrentVersionTag,
+  resolveReleaseAnchorNode,
   type EvolutionEpochId,
   type EvolutionLineageId,
   type EvolutionNodeDefinition,
@@ -672,10 +673,21 @@ export function EvolutionAtlasPage() {
   const handleSelectSpineTick = useCallback(
     (tick: MilestoneTick) => {
       const findExactTickMatch = (pool: readonly EvolutionNodeDefinition[]) => {
-        if (tick.focusNodeId) {
-          const direct = pool.find((node) => node.id === tick.focusNodeId);
-          if (direct) return direct;
+        const direct = tick.focusNodeId
+          ? pool.find((node) => node.id === tick.focusNodeId)
+          : undefined;
+        if (
+          direct &&
+          direct.version.trim().toLowerCase() ===
+            tick.label.trim().toLowerCase()
+        ) {
+          return direct;
         }
+        const byExactLabel = resolveReleaseAnchorNode(tick.label, pool, {
+          exactOnly: true,
+        });
+        if (byExactLabel) return byExactLabel;
+        if (direct) return direct;
         if (tick.versionMatch) {
           const byVersion = pool.find((node) =>
             matchesVersionMinorSeries(node.version, tick.versionMatch),
@@ -761,6 +773,12 @@ export function EvolutionAtlasPage() {
   const handleLocateVersionFromTheater = useCallback(
     (version: string) => {
       setActiveTheaterVersion(null);
+      const releaseAnchor = resolveReleaseAnchorNode(version);
+      if (releaseAnchor) {
+        handleSelectFromInspector(releaseAnchor.id);
+        setDesktopInspectorOpen(true);
+        return;
+      }
       const ticks = buildSpineTicksWithPublishedFilms(currentVersionTag);
       const matchedTick =
         ticks.find((tick) => matchesSpineTickVersion(version, tick)) ?? null;
@@ -769,7 +787,7 @@ export function EvolutionAtlasPage() {
         setDesktopInspectorOpen(true);
       }
     },
-    [currentVersionTag, handleSelectSpineTick],
+    [currentVersionTag, handleSelectFromInspector, handleSelectSpineTick],
   );
 
   const handleToggleDesktopInspector = useCallback(() => {

@@ -26,6 +26,7 @@ import {
   matchesVersionMinorSeries,
   parseVersionMinorSeries,
   resolveCurrentVersionTag,
+  resolveReleaseAnchorNode,
   type FormalSpineRelease,
 } from "./evolution-manifest";
 import {
@@ -950,6 +951,22 @@ describe("evolution-atlas manifest invariants", () => {
     const nowTick = patchNowTicks.find((tick) => tick.isNow);
     expect(nowTick?.label).toBe("v0.13.1");
     expect(nowTick?.focusNodeId).toBe("multimodal-hub-hardware-fit-v013");
+
+    // Exact-version anchor resolution distinguishes patch releases within a shared minor series
+    expect(resolveReleaseAnchorNode("v0.16.1")?.id).toBe(
+      "html-artifact-preview-workbench-v0161",
+    );
+    expect(resolveReleaseAnchorNode("v0.16.0")?.id).toBe(
+      "artifact-diff-offline-export-v016",
+    );
+    expect(resolveReleaseAnchorNode("v0.15.0")?.id).toBe(
+      "agent-ops-canvas-v015",
+    );
+    expect(resolveReleaseAnchorNode("v0.14.0")?.id).toBe("model-storage-v014");
+    expect(resolveReleaseAnchorNode("v0.3.0")?.id).toBe("omlx-silicon-24gb");
+    expect(
+      resolveReleaseAnchorNode("v0.3.0", EVOLUTION_NODES, { exactOnly: true }),
+    ).toBeUndefined();
   });
 
   it("strictly isolates open Horizon PRs inside the Horizon epoch", () => {

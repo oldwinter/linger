@@ -1381,13 +1381,13 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_local_models_abort_omlx_hardening_v0161_after:
     "Propagates aborts end-to-end across Pi, gateway proxies, oMLX, and speech/ONNX workers; separates oMLX wall-clock age from stall idle age with turn rollover, bounded async loads, cancel-unload fencing, and ReadyTimeout; serializes deferred upgrades, close transitions, and warmup unloads; isolates Air-Gap caches; and fixes probe retries, handle/goroutine leaks, and unavailable-runtime reporting.",
   node_cli_mcp_perf_upstream_sync151_v0161_title:
-    "CLI/MCP fail-closed hardening, backend speed, and upstream sync #151",
+    "CLI/MCP fail-closed hardening, backend speed, and 151st upstream sync",
   node_cli_mcp_perf_upstream_sync151_v0161_summary:
-    "Merge upstream sync #151 at 51527e474, enforce fail-closed MCP --read-only, capability receipts, skills preflight, and run-comm bridge checks, and accelerate TeamHub, VaultMirror, and IM channels.",
+    "Land the 151st upstream sync (PR #2651) at 51527e474, enforce fail-closed MCP --read-only, capability receipts, skills preflight, and run-comm bridge checks, and accelerate TeamHub, VaultMirror, and IM channels.",
   node_cli_mcp_perf_upstream_sync151_v0161_before:
     "Read-only MCP sessions, local run-comm bridges, and connected-app tool lookups had edge gaps, while high-volume room status, VaultMirror, webhook redaction, and IM channel loops carried avoidable overhead.",
   node_cli_mcp_perf_upstream_sync151_v0161_after:
-    "Integrates upstream 51527e474 (#151), enforces MCP --read-only, hardened invoke_capability parsing/receipts, fail-closed skills preflight, and run-comm auto-allow checks, parallelizes connected-app tool search with schema caching, eliminates room run-status seq scans and N+1 loops, prefilters webhook redaction, and bounds VaultMirror, auto-sync, Matrix, DingTalk, and Mattermost lifecycles.",
+    "Integrates upstream 51527e474 in the 151st upstream sync (PR #2651), enforces MCP --read-only, hardened invoke_capability parsing/receipts, fail-closed skills preflight, and run-comm auto-allow checks, parallelizes connected-app tool search with schema caching, eliminates room run-status seq scans and N+1 loops, prefilters webhook redaction, and bounds VaultMirror, auto-sync, Matrix, DingTalk, and Mattermost lifecycles.",
   node_airgap_browser_sandbox_durability_v0161_title:
     "Air-Gap voice isolation, cookie & Claude sandbox sealing, and recovery",
   node_airgap_browser_sandbox_durability_v0161_summary:

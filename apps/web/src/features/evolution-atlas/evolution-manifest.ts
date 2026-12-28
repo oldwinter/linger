@@ -268,6 +268,73 @@ export function resolveCurrentVersionTag(
   return /^\d/u.test(bare) ? `v${bare}` : cleaned;
 }
 
+function normalizeVersionKey(version: string | undefined): string | null {
+  if (typeof version !== "string") return null;
+  const trimmed = version.trim();
+  if (!trimmed) return null;
+  const normalized = /^\d/u.test(trimmed) ? `v${trimmed}` : trimmed;
+  return normalized.toLowerCase();
+}
+
+/**
+ * Resolves the canonical milestone anchor for a specific release tag (e.g.
+ * `"v0.16.0"` vs `"v0.16.1"`). Matches by exact release version first—preferring
+ * a declared spine `focusNodeId` of that exact version, then an anchor node of
+ * that exact version, then the first node of that exact version—and falls back
+ * to minor-series matching only when no exact-version node exists (unless
+ * `exactOnly` is set).
+ */
+export function resolveReleaseAnchorNode(
+  version: string | undefined,
+  nodes: readonly EvolutionNodeDefinition[] = EVOLUTION_NODES,
+  options: { readonly exactOnly?: boolean } = {},
+): EvolutionNodeDefinition | undefined {
+  const targetKey = normalizeVersionKey(version);
+  if (!targetKey) return undefined;
+
+  const exactSpine = FORMAL_SPINE_RELEASES.find(
+    (entry) => normalizeVersionKey(entry.label) === targetKey,
+  );
+  if (exactSpine?.focusNodeId) {
+    const spineNode = nodes.find((node) => node.id === exactSpine.focusNodeId);
+    if (spineNode && normalizeVersionKey(spineNode.version) === targetKey) {
+      return spineNode;
+    }
+  }
+
+  const exactMatches = nodes.filter(
+    (node) => normalizeVersionKey(node.version) === targetKey,
+  );
+  if (exactMatches.length > 0) {
+    return (
+      exactMatches.find((node) => node.prominence === "anchor") ??
+      exactMatches[0]
+    );
+  }
+
+  if (options.exactOnly) return undefined;
+
+  const minorSpine = FORMAL_SPINE_RELEASES.find((entry) =>
+    matchesSpineTickVersion(version, entry),
+  );
+  if (minorSpine?.focusNodeId) {
+    const spineNode = nodes.find((node) => node.id === minorSpine.focusNodeId);
+    if (spineNode) return spineNode;
+  }
+
+  const minorMatches = nodes.filter((node) =>
+    matchesVersionMinorSeries(node.version, version),
+  );
+  if (minorMatches.length > 0) {
+    return (
+      minorMatches.find((node) => node.prominence === "anchor") ??
+      minorMatches[0]
+    );
+  }
+
+  return undefined;
+}
+
 export const EVOLUTION_EPOCHS: readonly EvolutionEpochDefinition[] = [
   {
     id: "genesis",
