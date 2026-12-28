@@ -601,39 +601,13 @@ export const OpsCanvasGroupResizeOverlay = memo(
     );
     if (validGroups.length === 0) return null;
 
-    const handleResizeKeyDown = (
+    const stepGroupSize = (
       group: OpsCanvasGroupGeometry,
       isZone: boolean,
-      event: ReactKeyboardEvent<HTMLButtonElement>,
+      deltaW: number,
+      deltaH: number,
     ) => {
-      if (!onKeyboardResizeGroup || isImeComposition(event)) return;
-      const step = event.shiftKey
-        ? KEYBOARD_RESIZE_LARGE_STEP
-        : KEYBOARD_RESIZE_STEP;
-      let deltaW = 0;
-      let deltaH = 0;
-      switch (event.key) {
-        case "ArrowRight":
-          deltaW = step;
-          break;
-        case "ArrowLeft":
-          deltaW = -step;
-          break;
-        case "ArrowDown":
-          deltaH = step;
-          break;
-        case "ArrowUp":
-          deltaH = -step;
-          break;
-        case "Enter":
-          deltaW = step;
-          deltaH = step;
-          break;
-        default:
-          return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
+      if (!onKeyboardResizeGroup) return;
       const minW = isZone
         ? OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH
         : OPS_CANVAS_ORDINARY_GROUP_MIN_WIDTH;
@@ -661,6 +635,50 @@ export const OpsCanvasGroupResizeOverlay = memo(
       }
     };
 
+    const handleResizeKeyDown = (
+      group: OpsCanvasGroupGeometry,
+      isZone: boolean,
+      event: ReactKeyboardEvent<HTMLButtonElement>,
+    ) => {
+      if (
+        !onKeyboardResizeGroup ||
+        isImeComposition(event) ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.metaKey
+      ) {
+        return;
+      }
+      const step = event.shiftKey
+        ? KEYBOARD_RESIZE_LARGE_STEP
+        : KEYBOARD_RESIZE_STEP;
+      let deltaW = 0;
+      let deltaH = 0;
+      switch (event.key) {
+        case "ArrowRight":
+          deltaW = step;
+          break;
+        case "ArrowLeft":
+          deltaW = -step;
+          break;
+        case "ArrowDown":
+          deltaH = step;
+          break;
+        case "ArrowUp":
+          deltaH = -step;
+          break;
+        case "Enter":
+          deltaW = step;
+          deltaH = step;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      stepGroupSize(group, isZone, deltaW, deltaH);
+    };
+
     return (
       <div
         className="pointer-events-none absolute left-0 top-0 z-[25]"
@@ -683,6 +701,16 @@ export const OpsCanvasGroupResizeOverlay = memo(
               key={group.id}
               onClick={(event) => {
                 event.stopPropagation();
+                // Assistive / keyboard click activation (detail === 0) nudges size
+                // without interfering with pointer drag sessions.
+                if (event.detail === 0) {
+                  stepGroupSize(
+                    group,
+                    isZone,
+                    KEYBOARD_RESIZE_STEP,
+                    KEYBOARD_RESIZE_STEP,
+                  );
+                }
               }}
               onKeyDown={(event) => handleResizeKeyDown(group, isZone, event)}
               onPointerDown={(event) => {

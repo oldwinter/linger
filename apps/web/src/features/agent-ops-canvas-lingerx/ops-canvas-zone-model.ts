@@ -2,7 +2,7 @@ import {
   countCodePoints,
   safeValidHandoffWires,
 } from "./ops-canvas-handoff-model";
-import { truncateCodePoints } from "./ops-canvas-model";
+import { safeIdString, truncateCodePoints } from "./ops-canvas-model";
 import type {
   OpsCanvasGroupGeometry,
   OpsCanvasMobileOutlineApprovalItem,
@@ -240,12 +240,6 @@ export function safeAllZones(raw: unknown): OpsCanvasProjectZone[] {
     out.push(zone);
   }
   return out;
-}
-
-function safeIdString(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  return "";
 }
 
 /**

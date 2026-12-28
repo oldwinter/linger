@@ -12,6 +12,7 @@ import { cn } from "@/lib/cn";
 import {
   computeHandoffWireGeometry,
   deriveHandoffWireVisualState,
+  findClearWirePillPosition,
   resolveWireEndpointNodeId,
   safeWirePendingRuns,
   type HandoffWireVisualState,
@@ -135,6 +136,7 @@ interface ResolvedWireItem {
   readonly toNodeId: string;
   readonly pairKey: string;
   readonly curve: ReturnType<typeof computeHandoffWireGeometry>;
+  readonly pillPosition: { readonly x: number; readonly y: number };
   readonly pendingApprovalRun: OpsCanvasHandoffRunReceipt | null;
   readonly visualState: HandoffWireVisualState;
 }
@@ -187,9 +189,9 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
     >
       {resolvedItems.map(
         ({
-          curve,
           fromNodeId,
           pendingApprovalRun,
+          pillPosition,
           toNodeId,
           visualState,
           wire,
@@ -215,7 +217,7 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
           const pillTransformStyle = {
             left: 0,
             top: 0,
-            transform: `translate3d(${curve.midX}px, ${curve.midY}px, 0) translate(-50%, -50%)`,
+            transform: `translate3d(${pillPosition.x}px, ${pillPosition.y}px, 0) translate(-50%, -50%)`,
           };
 
           if (compact) {
@@ -227,14 +229,16 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                 })}
                 className={cn(
                   "absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-opacity duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-                  isDimmed
-                    ? isActionableApproval
-                      ? "pointer-events-auto z-[14] opacity-80"
-                      : "pointer-events-none z-[5] opacity-25"
-                    : isSelected ||
-                        (Boolean(spotlightNodeId) && isSpotlightConnected)
-                      ? "pointer-events-auto z-[19] opacity-100"
-                      : "pointer-events-auto z-[8] opacity-100",
+                  isActionableApproval
+                    ? isDimmed
+                      ? "pointer-events-auto z-[22] opacity-90"
+                      : "pointer-events-auto z-[22] opacity-100"
+                    : isDimmed
+                      ? "pointer-events-none z-[5] opacity-25"
+                      : isSelected ||
+                          (Boolean(spotlightNodeId) && isSpotlightConnected)
+                        ? "pointer-events-auto z-[19] opacity-100"
+                        : "pointer-events-auto z-[8] opacity-100",
                   visualStateCompactSurface(visualState),
                   isSelected ? "ring-2 ring-app-ink/25" : undefined,
                 )}
@@ -282,14 +286,16 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
             <div
               className={cn(
                 "group absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm transition-[opacity,box-shadow] duration-150 hover:shadow-md motion-reduce:transition-none",
-                isDimmed
-                  ? isActionableApproval
-                    ? "pointer-events-auto z-[14] opacity-80"
-                    : "pointer-events-none z-[5] opacity-20"
-                  : isSelected ||
-                      (Boolean(spotlightNodeId) && isSpotlightConnected)
-                    ? "pointer-events-auto z-[19] opacity-100"
-                    : "pointer-events-auto z-[8] opacity-100",
+                isActionableApproval
+                  ? isDimmed
+                    ? "pointer-events-auto z-[22] opacity-90"
+                    : "pointer-events-auto z-[22] opacity-100"
+                  : isDimmed
+                    ? "pointer-events-none z-[5] opacity-20"
+                    : isSelected ||
+                        (Boolean(spotlightNodeId) && isSpotlightConnected)
+                      ? "pointer-events-auto z-[19] opacity-100"
+                      : "pointer-events-auto z-[8] opacity-100",
                 pillBorderClass,
               )}
               data-ops-wire-id={wire.wireId}
@@ -432,6 +438,24 @@ export const OpsCanvasHandoffWireLayer = memo(
         pairTotals.set(item.pairKey, (pairTotals.get(item.pairKey) ?? 0) + 1);
       }
 
+      const cardRects: {
+        readonly left: number;
+        readonly right: number;
+        readonly top: number;
+        readonly bottom: number;
+      }[] = [];
+      for (const [nodeId, geom] of geometries.entries()) {
+        const h = compact
+          ? cardHeight
+          : (measuredHeights?.get(nodeId) ?? cardHeight);
+        cardRects.push({
+          bottom: geom.y + h,
+          left: geom.x,
+          right: geom.x + cardWidth,
+          top: geom.y,
+        });
+      }
+
       const pairCursor = new Map<string, number>();
       const out: ResolvedWireItem[] = [];
       for (const item of resolved) {
@@ -470,10 +494,17 @@ export const OpsCanvasHandoffWireLayer = memo(
               run.status === "awaiting_approval" &&
               Boolean(run.approvalRequestId),
           ) ?? null;
+        const pillPosition = findClearWirePillPosition(
+          curve,
+          cardRects,
+          compact ? 12 : visualState === "awaiting_approval" ? 78 : 54,
+          compact ? 12 : 16,
+        );
         out.push({
           ...item,
           curve,
           pendingApprovalRun,
+          pillPosition,
           visualState,
         });
       }

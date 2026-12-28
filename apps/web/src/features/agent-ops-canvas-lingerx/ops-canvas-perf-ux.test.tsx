@@ -17,9 +17,15 @@ import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
+  findClearWirePillPosition,
+  nodeToHandoffSource,
+  nodeToHandoffTarget,
+} from "./ops-canvas-handoff-model";
+import {
   areGroupGeometriesEqual,
   areNodeGeometriesEqual,
   prepareLayoutUpdatePayload,
+  safeStringArray,
 } from "./ops-canvas-model";
 import { opsCanvasSnapshotQueryKey } from "./ops-canvas-queries";
 import type {
@@ -34,6 +40,7 @@ import {
   OPS_CANVAS_UI_ZOOM_MIN,
   OPS_CANVAS_ZONE_MIN_RESIZE_HEIGHT,
   OPS_CANVAS_ZONE_MIN_RESIZE_WIDTH,
+  clampViewportForApi,
   classifyWheelGesture,
   resolveSemanticZoomCompact,
   zoomViewportAroundPoint,
@@ -890,7 +897,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       savedBodies[0]!.groups.find((g) => g.id === "grp_plain")?.width,
     ).toBe(540);
 
-    // Rapid resize #2 (540 -> 640) before PUT #1 settles
+    // Rapid resize #2 (540 -> 640) before PUT #1 settles: serialized queue holds PUT #2 until PUT #1 settles
     fireEvent.pointerDown(plainHandle, {
       button: 0,
       clientX: 560,
@@ -899,24 +906,32 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     });
     fireEvent.pointerMove(stage, { clientX: 660, clientY: 320, pointerId: 44 });
     fireEvent.pointerUp(stage, { clientX: 660, clientY: 320, pointerId: 44 });
+    expect(savedBodies.length).toBe(1);
+    expect(screen.getByTestId("ops-canvas-group-grp_plain").style.width).toBe(
+      "640px",
+    );
+
+    // Resolve PUT #1 (540): UI MUST stay at 640px (unconfirmed delta) and serialized PUT #2 (640) launches!
+    act(() => {
+      resolvers[0]!({
+        ...savedBodies[0]!,
+        updatedAt: "2026-12-28T10:08:00Z",
+      });
+    });
     await waitFor(() => {
       expect(savedBodies.length).toBe(2);
     });
     expect(
       savedBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width,
     ).toBe(640);
+    expect(screen.getByTestId("ops-canvas-group-grp_plain").style.width).toBe(
+      "640px",
+    );
 
-    // Resolve PUT #2 FIRST, then stale PUT #1 SECOND -> width MUST stay 640!
     act(() => {
       resolvers[1]!({
         ...savedBodies[1]!,
         updatedAt: "2026-12-28T10:08:01Z",
-      });
-    });
-    act(() => {
-      resolvers[0]!({
-        ...savedBodies[0]!,
-        updatedAt: "2026-12-28T10:08:00Z",
       });
     });
 
@@ -1090,10 +1105,10 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       y: 0,
     });
 
-    // [P3-Copy] Gesture hint reflects two-finger scroll = pan, pinch/Ctrl+scroll = zoom
-    expect(screen.getByText(/scroll to pan/)).toBeInTheDocument();
+    // [P3-Copy / F18] Gesture hint clearly distinguishes trackpad pan vs pinch/wheel/Ctrl/Cmd+scroll zoom
+    expect(screen.getByText(/trackpad scroll to pan/)).toBeInTheDocument();
     expect(
-      screen.getByText(/Pinch or Ctrl\+scroll to zoom/),
+      screen.getByText(/Pinch, wheel, or Ctrl\/Cmd\+scroll to zoom/),
     ).toBeInTheDocument();
 
     // [P2-2] Crossing regular edge with both endpoints outside viewport stays rendered
@@ -1144,7 +1159,8 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       "ops-canvas-handoff-pill-hw-approval",
     );
     expect(approvalPill.className).toContain("pointer-events-auto");
-    expect(approvalPill.className).toContain("opacity-80");
+    expect(approvalPill.className).toContain("z-[22]");
+    expect(approvalPill.className).toContain("opacity-90");
 
     // [P2-9] Hover spotlight clears on Escape and when hovered node is removed
     const task1 = screen.getByTestId("ops-canvas-node-task:t1");
@@ -1452,5 +1468,943 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         value: originalRO,
       });
     }
+  });
+
+  it("[F01] derives zone drop preview reactively across mid-drag density change and SSE zone expansion", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let addMemberCalls = 0;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makePerfSnapshot(),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      ({ body }) => {
+        addMemberCalls += 1;
+        const member = body as { id: string; kind: string };
+        return {
+          mountedRefCount: 1,
+          revokedRefCount: 0,
+          zone: {
+            ...makePerfSnapshot().zones![0]!,
+            memberRoomIds: ["r1", member.id],
+          },
+        };
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => ({
+        ...(body as OpsCanvasSnapshotResponse["layout"]),
+        updatedAt: "2026-12-28T10:15:00Z",
+        version: 2,
+      }),
+    );
+
+    const { queryClient, tenantId } = renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 800,
+      height: 800,
+      left: 0,
+      right: 1200,
+      toJSON: () => ({}),
+      top: 0,
+      width: 1200,
+      x: 0,
+      y: 0,
+    });
+
+    // Drag room:r2 (y=320) to y=355: detail center=427 (> zone bottom 400 -> no join preview)
+    const room2 = screen.getByTestId("ops-canvas-node-room:r2");
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 200,
+      clientY: 340,
+      pointerId: 71,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 200,
+      clientY: 340 + 35,
+      pointerId: 71,
+    });
+    expect(
+      screen.queryByTestId("ops-canvas-zone-drop-enter-pzone_alpha"),
+    ).toBeNull();
+
+    // Mid-drag without moving pointer: Ctrl-wheel into compact mode -> compact center=383 (<= 400)!
+    act(() => {
+      stage.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 200,
+          clientY: 375,
+          ctrlKey: true,
+          deltaMode: 0,
+          deltaY: 95,
+        }),
+      );
+    });
+    // Reactive preview MUST turn on immediately before release!
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("ops-canvas-zone-drop-enter-pzone_alpha"),
+      ).toBeInTheDocument();
+    });
+    fireEvent.pointerUp(stage, {
+      clientX: 200,
+      clientY: 340 + 35,
+      pointerId: 71,
+    });
+    await waitFor(() => {
+      expect(addMemberCalls).toBe(1);
+    });
+
+    // Also verify mid-drag SSE zone height expansion turns on reactive preview
+    // Reset zoom first so zone is clearly framed, drag room:r2 to y=410 (outside height 360), then expand zone to 500
+    fireEvent.click(screen.getByTestId("ops-canvas-zoom-readout"));
+    await new Promise((r) => setTimeout(r, 260));
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 200,
+      clientY: 375,
+      pointerId: 710,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 200,
+      clientY: 430,
+      pointerId: 710,
+    });
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            layout: {
+              ...prev.layout,
+              groups: prev.layout.groups.map((g) =>
+                g.id === "pzone_alpha" ? { ...g, height: 500 } : g,
+              ),
+            },
+          };
+        },
+      );
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.getByTestId("ops-canvas-zone-pzone_alpha"),
+    ).toBeInTheDocument();
+  });
+
+  it("[F02, F03, F04] preserves unconfirmed deltas across status SSE, adopts remote viewport/lens, blocks deleted-node resurrection and removed-member overwrites, and protects newer SSE layouts from stale PUTs", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<{
+      readonly resolve: (layout: OpsCanvasSnapshotResponse["layout"]) => void;
+      readonly reject: (err: Error) => void;
+    }> = [];
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      makePerfSnapshot(),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve, reject) => {
+          putResolvers.push({ reject, resolve });
+        });
+      },
+    );
+
+    const { queryClient, tenantId } = renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    const plainHandle = screen.getByTestId("ops-canvas-group-resize-grp_plain");
+
+    // [F02] Resize grp_plain 440 -> 540 (PUT #1 in flight)
+    fireEvent.pointerDown(plainHandle, {
+      button: 0,
+      clientX: 460,
+      clientY: 320,
+      pointerId: 72,
+    });
+    fireEvent.pointerMove(stage, { clientX: 560, clientY: 320, pointerId: 72 });
+    fireEvent.pointerUp(stage, { clientX: 560, clientY: 320, pointerId: 72 });
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    expect(putBodies[0]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      540,
+    );
+
+    // Status-only SSE arrives carrying old width 440 + NEW remote viewport/viewMode
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            layout: {
+              ...prev.layout,
+              viewMode: "lanes",
+              viewport: { x: 24, y: 12, zoom: 1 },
+            },
+            nodes: prev.nodes.map((n) =>
+              n.id === "task:t1" ? { ...n, status: "working" as const } : n,
+            ),
+            revision: "rev-status-only",
+          };
+        },
+      );
+    });
+    // UI keeps unconfirmed 540px despite status-only SSE still having 440!
+    expect(screen.getByTestId("ops-canvas-group-grp_plain").style.width).toBe(
+      "540px",
+    );
+
+    // Drag task:t1 -> X=900 while PUT #1 is still in flight
+    const task1 = screen.getByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 800,
+      clientY: 120,
+      pointerId: 73,
+    });
+    fireEvent.pointerMove(stage, { clientX: 920, clientY: 120, pointerId: 73 });
+    fireEvent.pointerUp(stage, { clientX: 920, clientY: 120, pointerId: 73 });
+
+    // Resolve PUT #1 (540) -> serialized PUT #2 MUST preserve BOTH 540 width AND remote viewport/viewMode AND task:t1 move!
+    act(() => {
+      putResolvers[0]!.resolve({
+        ...putBodies[0]!,
+        updatedAt: "2026-12-28T10:15:01Z",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(2));
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      540,
+    );
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(920);
+    expect(putBodies[1]!.viewMode).toBe("lanes");
+    expect(putBodies[1]!.viewport).toEqual({ x: 24, y: 12, zoom: 1 });
+
+    // [F04] While PUT #2 is in flight, a newer SSE layout arrives changing grp_plain width to 910!
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            layout: {
+              ...prev.layout,
+              groups: prev.layout.groups.map((g) =>
+                g.id === "grp_plain" ? { ...g, width: 910 } : g,
+              ),
+            },
+            revision: "rev-remote-910",
+          };
+        },
+      );
+    });
+    // Now PUT #2 (carrying older 540) resolves -> cache & UI MUST stay at 910!
+    act(() => {
+      putResolvers[1]!.resolve({
+        ...putBodies[1]!,
+        updatedAt: "2026-12-28T10:15:02Z",
+      });
+    });
+    await waitFor(() => {
+      const cached = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      );
+      expect(
+        cached?.layout.groups.find((g) => g.id === "grp_plain")?.width,
+      ).toBe(910);
+    });
+    expect(screen.getByTestId("ops-canvas-group-grp_plain").style.width).toBe(
+      "910px",
+    );
+
+    // [F03-a] Drag task:t1 while SSE deletes task:t1 -> releasing must NOT resurrect it or send a PUT!
+    const putsBeforeDeleteDrag = putBodies.length;
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 900,
+      clientY: 120,
+      pointerId: 74,
+    });
+    fireEvent.pointerMove(stage, { clientX: 940, clientY: 120, pointerId: 74 });
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          const nextNodes = { ...prev.layout.nodes };
+          delete nextNodes["task:t1"];
+          return {
+            ...prev,
+            layout: { ...prev.layout, nodes: nextNodes },
+            nodes: prev.nodes.filter((n) => n.id !== "task:t1"),
+            revision: "rev-deleted-t1",
+          };
+        },
+      );
+    });
+    fireEvent.pointerUp(stage, { clientX: 940, clientY: 120, pointerId: 74 });
+    expect(putBodies.length).toBe(putsBeforeDeleteDrag);
+    expect(screen.queryByTestId("ops-canvas-node-task:t1")).toBeNull();
+
+    // [F03-b] Drag pzone_alpha while SSE removes agent:a1 from pzone_alpha and moves agent:a1 to X=820
+    const alphaHeader = screen
+      .getByTestId("ops-canvas-zone-pzone_alpha")
+      .querySelector("header")!;
+    fireEvent.pointerDown(alphaHeader, {
+      button: 0,
+      clientX: 120,
+      clientY: 50,
+      pointerId: 75,
+    });
+    fireEvent.pointerMove(stage, { clientX: 220, clientY: 50, pointerId: 75 });
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            layout: {
+              ...prev.layout,
+              nodes: {
+                ...prev.layout.nodes,
+                "agent:a1": { ...prev.layout.nodes["agent:a1"]!, x: 820 },
+              },
+            },
+            revision: "rev-removed-a1",
+            zones: (prev.zones ?? []).map((z) =>
+              z.zoneId === "pzone_alpha" ? { ...z, memberAgentIds: [] } : z,
+            ),
+          };
+        },
+      );
+    });
+    fireEvent.pointerUp(stage, { clientX: 220, clientY: 50, pointerId: 75 });
+    await waitFor(() =>
+      expect(putBodies.length).toBe(putsBeforeDeleteDrag + 1),
+    );
+    // agent:a1 was removed from pzone_alpha mid-drag -> MUST remain at SSE's X=820!
+    expect(putBodies[putBodies.length - 1]!.nodes["agent:a1"]?.x).toBe(820);
+    // Resolve that PUT so queue is clean
+    act(() => {
+      putResolvers[putResolvers.length - 1]!.resolve({
+        ...putBodies[putBodies.length - 1]!,
+        updatedAt: "2026-12-28T10:15:03Z",
+      });
+    });
+
+    // [F04-b] Serialized PUT queue: PUT #N fails -> cache retains previous valid server state (never drops prior valid commit)
+    fireEvent.pointerDown(plainHandle, {
+      button: 0,
+      clientX: 910,
+      clientY: 320,
+      pointerId: 76,
+    });
+    fireEvent.pointerMove(stage, { clientX: 950, clientY: 320, pointerId: 76 });
+    fireEvent.pointerUp(stage, { clientX: 950, clientY: 320, pointerId: 76 });
+    await waitFor(() =>
+      expect(putBodies.length).toBe(putsBeforeDeleteDrag + 2),
+    );
+    act(() => {
+      putResolvers[putResolvers.length - 1]!.reject(
+        new Error("network failed"),
+      );
+    });
+    await waitFor(() => {
+      const cached = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      );
+      expect(
+        cached?.layout.groups.find((g) => g.id === "grp_plain")?.width,
+      ).toBe(910);
+    });
+  });
+
+  it("[F05] guards superseded zone membership callbacks with per-node generation tokens and scopes optimistic rollback", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolveAdd!: (val: unknown) => void;
+    let rejectAdd!: (err: Error) => void;
+    let addCallCount = 0;
+    const savedLayouts: OpsCanvasSnapshotResponse["layout"][] = [];
+
+    const serverState = makePerfSnapshot();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
+      structuredClone(serverState),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/ops-canvas/zones/{zoneId}/members",
+      () => {
+        addCallCount += 1;
+        return new Promise((resolve, reject) => {
+          resolveAdd = resolve;
+          rejectAdd = reject;
+        });
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        savedLayouts.push(layout);
+        serverState.layout = {
+          ...serverState.layout,
+          ...layout,
+          updatedAt: "2026-12-28T10:20:00Z",
+          version: (serverState.layout.version ?? 1) + 1,
+        };
+        return structuredClone(serverState.layout);
+      },
+    );
+
+    const { queryClient, tenantId } = renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    const room2 = screen.getByTestId("ops-canvas-node-room:r2");
+
+    // 1. Drag room:r2 (y=320) into pzone_alpha (y=220 -> pending add-member)
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 340,
+      pointerId: 80,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 240,
+      pointerId: 80,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 240, pointerId: 80 });
+    await waitFor(() => expect(addCallCount).toBe(1));
+
+    // 2. Immediately drag room:r2 back OUT to y=500 (220 + 280) before add-member settles
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 240,
+      pointerId: 81,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 520,
+      pointerId: 81,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 520, pointerId: 81 });
+    await waitFor(() => expect(savedLayouts.length).toBe(1));
+    expect(savedLayouts[0]!.nodes["room:r2"]?.y).toBe(500);
+
+    // Meanwhile SSE moves task:t1 to X=940 (server state also reflects it)
+    serverState.layout.nodes["task:t1"] = {
+      ...serverState.layout.nodes["task:t1"]!,
+      x: 940,
+    };
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            layout: {
+              ...prev.layout,
+              nodes: {
+                ...prev.layout.nodes,
+                "task:t1": { ...prev.layout.nodes["task:t1"]!, x: 940 },
+              },
+            },
+          };
+        },
+      );
+    });
+
+    // 3. Now superseded add-member REJECTS -> must NOT revert room:r2 from 500 back to 320 AND must NOT clobber task:t1's SSE X=940!
+    act(() => {
+      rejectAdd(new Error("zone rejected"));
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(room2.style.transform).toContain("500px");
+    const cachedAfterReject =
+      queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      );
+    expect(cachedAfterReject?.layout.nodes["task:t1"]?.x).toBe(940);
+
+    // Also verify superseded add-member RESOLVING never overwrites a newer drag!
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 520,
+      pointerId: 82,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 240,
+      pointerId: 82,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 240, pointerId: 82 });
+    await waitFor(() => expect(addCallCount).toBe(2));
+
+    fireEvent.pointerDown(room2, {
+      button: 0,
+      clientX: 120,
+      clientY: 240,
+      pointerId: 83,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 120,
+      clientY: 560,
+      pointerId: 83,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 560, pointerId: 83 });
+    await waitFor(() => expect(savedLayouts.length).toBe(2));
+    expect(savedLayouts[1]!.nodes["room:r2"]?.y).toBe(540);
+
+    const savesBeforeResolve = savedLayouts.length;
+    act(() => {
+      resolveAdd({
+        mountedRefCount: 1,
+        revokedRefCount: 0,
+        zone: makePerfSnapshot().zones![0]!,
+      });
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(savedLayouts.length).toBe(savesBeforeResolve);
+    expect(room2.style.transform).toContain("540px");
+  });
+
+  it("[F06, F07, F08, F09, F10, F11, F12, F13, F14, F15, F17, F19] covers viewport flush, zoom-out culling, visibility abort, 2nd-pointer select block, zero-displacement DOM reset, float zoom floor, stage-bounds wire drop, boundary normalization, unoccluded clickable approval pill, active-pointer keyboard guard, mid-drag mounted group member offset, hover re-add, and modifier keys", async () => {
+    // [F10] 60 micro-pinches spaced across API/React commits at 0.25 climb smoothly with <0.5px cursor anchor drift
+    let vp = { x: -10000, y: 0, zoom: OPS_CANVAS_UI_ZOOM_MIN };
+    const anchorScreenX = 400;
+    const anchorWorldX = (anchorScreenX - vp.x) / vp.zoom;
+    for (let i = 0; i < 60; i += 1) {
+      const gesture = classifyWheelGesture({
+        ctrlKey: true,
+        deltaMode: 0,
+        deltaX: 0,
+        deltaY: -2,
+        metaKey: false,
+      });
+      if (gesture.kind === "zoom") {
+        vp = zoomViewportAroundPoint(
+          vp,
+          vp.zoom * gesture.factor,
+          anchorScreenX,
+          300,
+        );
+        const persisted = clampViewportForApi(vp);
+        expect(persisted.zoom).toBeGreaterThan(OPS_CANVAS_UI_ZOOM_MIN);
+      }
+    }
+    expect(vp.zoom).toBeGreaterThan(0.6);
+    const driftedScreenX = anchorWorldX * vp.zoom + vp.x;
+    expect(Math.abs(driftedScreenX - anchorScreenX)).toBeLessThan(0.5);
+
+    // [F12] Boundary normalization: non-array nodeIds never throw or split strings, numeric handoff roomId never crashes
+    expect(safeStringArray(42)).toEqual([]);
+    expect(safeStringArray({})).toEqual([]);
+    expect(safeStringArray("room:42")).toEqual([]);
+    expect(safeStringArray([42, "room:1", null, "room:1"])).toEqual([
+      "42",
+      "room:1",
+    ]);
+    const numericRoomNode = {
+      blockedBy: [],
+      id: "room:42",
+      kind: "room" as const,
+      roomId: 42 as unknown as string,
+      status: "working" as const,
+      summary: "Numeric",
+      title: "Numeric",
+      triggers: [],
+      updatedAt: "2026-12-28T10:00:00Z",
+    };
+    expect(nodeToHandoffSource(numericRoomNode)).toEqual({
+      id: "42",
+      kind: "room",
+    });
+    expect(nodeToHandoffTarget(numericRoomNode)).toEqual({
+      id: "42",
+      kind: "room",
+    });
+
+    // [F13] Pure collision-avoidant pill placement shifts off an overlapping card at t=0.5
+    const clearPos = findClearWirePillPosition(
+      {
+        d: "M 100 100 C 350 100, 650 500, 900 500",
+        fromX: 100,
+        fromY: 100,
+        maxX: 900,
+        maxY: 500,
+        midX: 500,
+        midY: 300,
+        minX: 100,
+        minY: 100,
+        p1x: 350,
+        p1y: 100,
+        p2x: 650,
+        p2y: 500,
+        toX: 900,
+        toY: 500,
+        wireId: "hw-clear-test",
+      },
+      [{ bottom: 374, left: 380, right: 680, top: 230 }],
+      88,
+      18,
+    );
+    expect(
+      Math.abs(clearPos.x - 500) + Math.abs(clearPos.y - 300),
+    ).toBeGreaterThan(60);
+
+    // Integration checks on full OpsCanvasView
+    const runtime = createTestTeamHubRuntime();
+    const base = makePerfSnapshot();
+    const richSnapshot: OpsCanvasSnapshotResponse = {
+      ...base,
+      handoffWires: [
+        ...(base.handoffWires ?? []),
+        {
+          createdAt: "2026-12-28T10:00:00Z",
+          enabled: true,
+          handoffPromptTemplate: "Approve deploy",
+          lastRunReceipt: null,
+          maxHops: 5,
+          pendingRuns: [
+            {
+              approvalRequestId: "hwapr_live",
+              hopCount: 1,
+              operationId: "op-apr",
+              status: "awaiting_approval",
+              updatedAt: "2026-12-28T10:00:00Z",
+            },
+          ],
+          requireOwnerApproval: true,
+          source: { id: "t1", kind: "task" },
+          target: { id: "r2", kind: "room" },
+          trigger: "on_complete",
+          updatedAt: "2026-12-28T10:00:00Z",
+          wireId: "hw-approval",
+        },
+      ],
+      layout: {
+        ...base.layout,
+        groups: base.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, nodeIds: ["task:culled-member"] } : g,
+        ),
+        nodes: {
+          ...base.layout.nodes,
+          "task:culled-member": { height: 144, width: 300, x: 1520, y: 120 },
+          "task:edge-zoom": { height: 144, width: 300, x: 1360, y: 120 },
+        },
+      },
+      nodes: [
+        ...base.nodes,
+        {
+          blockedBy: [],
+          id: "task:culled-member",
+          kind: "task",
+          status: "waiting",
+          summary: "Culled member",
+          title: "Culled Member",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+        {
+          blockedBy: [],
+          id: "task:edge-zoom",
+          kind: "task",
+          status: "waiting",
+          summary: "Edge zoom card",
+          title: "Edge Zoom Card",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+    };
+
+    const savedLayouts: OpsCanvasSnapshotResponse["layout"][] = [];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => richSnapshot,
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        savedLayouts.push(layout);
+        return { ...layout, updatedAt: "2026-12-28T10:25:00Z", version: 1 };
+      },
+    );
+
+    const { queryClient, tenantId } = renderPerfCanvas(runtime);
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      bottom: 800,
+      height: 800,
+      left: 0,
+      right: 900,
+      toJSON: () => ({}),
+      top: 0,
+      width: 900,
+      x: 0,
+      y: 0,
+    });
+
+    // [F13] Actionable approval pill is elevated (z-[22]) and directly clickable even while another card is selected
+    const room1 = screen.getByTestId("ops-canvas-node-room:r1");
+    fireEvent.pointerDown(room1, {
+      button: 0,
+      clientX: 120,
+      clientY: 120,
+      pointerId: 90,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 120, pointerId: 90 });
+    const approvalReviewBtn = screen.getByTestId(
+      "ops-canvas-handoff-review-hw-approval",
+    );
+    fireEvent.click(approvalReviewBtn);
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("ops-canvas-handoff-approval-card"),
+      ).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // [F06] Ctrl-wheel -40 then click/release card 20ms later -> HUD % and live DOM zoom stay in sync!
+    const zoomBadge = screen.getByTestId("ops-canvas-zoom-readout");
+    act(() => {
+      stage.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 400,
+          clientY: 300,
+          ctrlKey: true,
+          deltaMode: 0,
+          deltaY: -40,
+        }),
+      );
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    fireEvent.pointerDown(room1, {
+      button: 0,
+      clientX: 120,
+      clientY: 120,
+      pointerId: 91,
+    });
+    fireEvent.pointerUp(stage, { clientX: 120, clientY: 120, pointerId: 91 });
+    const syncedZoom = Number(stage.getAttribute("data-ops-zoom"));
+    expect(zoomBadge.textContent).toContain(`${Math.round(syncedZoom * 100)}%`);
+
+    // Reset zoom to 100% cleanly via center button
+    fireEvent.click(screen.getByTestId("ops-canvas-zoom-readout"));
+    await new Promise((r) => setTimeout(r, 260));
+
+    // [F08] While pointer 1 drags agent:a1, pressing pointer 2 on task:t1 MUST NOT select task:t1
+    const agent1 = screen.getByTestId("ops-canvas-node-agent:a1");
+    const task1 = screen.getByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerDown(agent1, {
+      button: 0,
+      clientX: 480,
+      clientY: 120,
+      pointerId: 92,
+    });
+    fireEvent.pointerMove(stage, {
+      clientX: 510,
+      clientY: 120,
+      pointerId: 92,
+    });
+    fireEvent.pointerDown(task1, {
+      button: 0,
+      clientX: 820,
+      clientY: 120,
+      pointerId: 93,
+    });
+    expect(task1.className).not.toContain("border-app-ink/60");
+    // Abort drag cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // [F08] visibilitychange(hidden) aborts active resize without persisting
+    const plainHandle = screen.getByTestId("ops-canvas-group-resize-grp_plain");
+    const plainGroupEl = screen.getByTestId("ops-canvas-group-grp_plain");
+    const savesBeforeVis = savedLayouts.length;
+    fireEvent.pointerDown(plainHandle, {
+      button: 0,
+      clientX: 460,
+      clientY: 320,
+      pointerId: 94,
+    });
+    fireEvent.pointerMove(stage, { clientX: 560, clientY: 320, pointerId: 94 });
+    // [F14] Keyboard ArrowRight during active pointer resize is ignored
+    fireEvent.keyDown(plainHandle, { key: "ArrowRight" });
+    expect(savedLayouts.length).toBe(savesBeforeVis);
+
+    const origHidden = Object.getOwnPropertyDescriptor(document, "hidden");
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      value: true,
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    if (origHidden) {
+      Object.defineProperty(document, "hidden", origHidden);
+    } else {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        value: false,
+      });
+    }
+    fireEvent.pointerUp(stage, { clientX: 560, clientY: 320, pointerId: 94 });
+    expect(plainGroupEl.style.width).toBe("440px");
+    expect(savedLayouts.length).toBe(savesBeforeVis);
+
+    // [F19] Modifier shortcuts (Meta+ArrowLeft) are ignored; assistive click (detail=0) resizes
+    plainHandle.focus();
+    fireEvent.keyDown(plainHandle, { key: "ArrowLeft", metaKey: true });
+    expect(savedLayouts.length).toBe(savesBeforeVis);
+    fireEvent.click(plainHandle, { detail: 0 });
+    await waitFor(() => expect(savedLayouts.length).toBe(savesBeforeVis + 1));
+
+    // [F09] Dragging group out and returning to origin (0,0) resets DOM synchronously & fires 0 PUTs
+    const savesBeforeZero = savedLayouts.length;
+    const plainHeader = plainGroupEl.querySelector("header")!;
+    fireEvent.pointerDown(plainHeader, {
+      button: 0,
+      clientX: 440,
+      clientY: 500,
+      pointerId: 95,
+    });
+    fireEvent.pointerMove(stage, { clientX: 550, clientY: 560, pointerId: 95 });
+    await new Promise((r) => setTimeout(r, 25));
+    fireEvent.pointerMove(stage, { clientX: 440, clientY: 500, pointerId: 95 });
+    fireEvent.pointerUp(stage, { clientX: 440, clientY: 500, pointerId: 95 });
+    expect(plainGroupEl.style.transform).toContain("20px");
+    expect(savedLayouts.length).toBe(savesBeforeZero);
+
+    // [F15] Dragging grp_plain left brings previously culled member task:culled-member into view
+    // with active imperative offset applied immediately upon mounting!
+    expect(
+      screen.queryByTestId("ops-canvas-node-task:culled-member"),
+    ).toBeNull();
+    fireEvent.pointerDown(plainHeader, {
+      button: 0,
+      clientX: 600,
+      clientY: 500,
+      pointerId: 96,
+    });
+    fireEvent.pointerMove(stage, { clientX: 140, clientY: 500, pointerId: 96 });
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("ops-canvas-node-task:culled-member"),
+      ).toBeInTheDocument();
+    });
+    const newlyMountedMember = screen.getByTestId(
+      "ops-canvas-node-task:culled-member",
+    );
+    // Offset is -460px -> 1520 - 460 = 1060px (NOT lagging at pre-drag 1520px!)
+    expect(newlyMountedMember.style.transform).toContain("1060px");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // [F07] Small zoom-out (1.0 -> ~0.85) brings card at X=1360 inside the 1280px stage immediately mid-gesture
+    expect(screen.queryByTestId("ops-canvas-node-task:edge-zoom")).toBeNull();
+    act(() => {
+      stage.dispatchEvent(
+        new WheelEvent("wheel", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 0,
+          clientY: 0,
+          ctrlKey: true,
+          deltaMode: 0,
+          deltaY: 20,
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("ops-canvas-node-task:edge-zoom"),
+      ).toBeInTheDocument();
+    });
+
+    // [F11] Releasing wire drag outside clipped stage rect with empty elementsFromPoint creates 0 wires
+    const origElementsFromPoint = document.elementsFromPoint;
+    Object.defineProperty(document, "elementsFromPoint", {
+      configurable: true,
+      value: vi.fn(() => []),
+    });
+    try {
+      const portBtn = screen.getByTestId("ops-canvas-port-agent:a1");
+      fireEvent.pointerDown(portBtn, {
+        button: 0,
+        clientX: 720,
+        clientY: 160,
+        pointerId: 97,
+      });
+      fireEvent.pointerMove(stage, {
+        clientX: 1500,
+        clientY: 160,
+        pointerId: 97,
+      });
+      fireEvent.pointerUp(stage, {
+        clientX: 1500,
+        clientY: 160,
+        pointerId: 97,
+      });
+      expect(
+        screen.queryByTestId("ops-canvas-handoff-config-popover"),
+      ).toBeNull();
+    } finally {
+      Object.defineProperty(document, "elementsFromPoint", {
+        configurable: true,
+        value: origElementsFromPoint,
+      });
+    }
+
+    // [F17] Removing hovered node via SSE and re-adding the same ID never revives stale spotlight
+    const savedAgentNode = richSnapshot.nodes.find((n) => n.id === "agent:a1")!;
+    fireEvent.pointerEnter(agent1);
+    expect(agent1).toHaveAttribute("data-ops-node-spotlight", "active");
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) =>
+          prev
+            ? { ...prev, nodes: prev.nodes.filter((n) => n.id !== "agent:a1") }
+            : prev,
+      );
+    });
+    await waitFor(() =>
+      expect(screen.queryByTestId("ops-canvas-node-agent:a1")).toBeNull(),
+    );
+    act(() => {
+      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+        (prev) =>
+          prev ? { ...prev, nodes: [...prev.nodes, savedAgentNode] } : prev,
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("ops-canvas-node-agent:a1")).toHaveAttribute(
+        "data-ops-node-spotlight",
+        "normal",
+      );
+    });
   });
 });

@@ -1,6 +1,7 @@
 import type { Message } from "@/i18n/messages";
 
 import { isCompletableNodeKind } from "./ops-canvas-model";
+import { safeIdString } from "./ops-canvas-model";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
   OpsCanvasActionError,
@@ -54,6 +55,10 @@ export interface HandoffWireCurveGeometry {
   readonly fromY: number;
   readonly toX: number;
   readonly toY: number;
+  readonly p1x: number;
+  readonly p1y: number;
+  readonly p2x: number;
+  readonly p2y: number;
   readonly minX: number;
   readonly maxX: number;
   readonly minY: number;
@@ -74,8 +79,8 @@ export interface HandoffPromptValidationResult {
 
 let handoffOpSeq = 0;
 
-function stripNodePrefix(nodeId: string, prefix: string): string {
-  const trimmed = nodeId.trim();
+function stripNodePrefix(nodeId: unknown, prefix: string): string {
+  const trimmed = safeIdString(nodeId);
   if (trimmed.startsWith(prefix)) {
     return trimmed.slice(prefix.length).trim();
   }
@@ -88,19 +93,21 @@ export function nodeToHandoffSource(
 ): OpsCanvasHandoffSource | null {
   switch (node.kind) {
     case "room": {
-      const id = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+      const id = safeIdString(node.roomId) || stripNodePrefix(node.id, "room:");
       return id ? { id, kind: "room" } : null;
     }
     case "side_chat": {
-      const id = (node.roomId || stripNodePrefix(node.id, "side_chat:")).trim();
+      const id =
+        safeIdString(node.roomId) || stripNodePrefix(node.id, "side_chat:");
       return id ? { id, kind: "room" } : null;
     }
     case "agent": {
-      const id = (node.agentId || stripNodePrefix(node.id, "agent:")).trim();
+      const id =
+        safeIdString(node.agentId) || stripNodePrefix(node.id, "agent:");
       return id ? { id, kind: "agent" } : null;
     }
     case "task": {
-      const id = (node.taskId || stripNodePrefix(node.id, "task:")).trim();
+      const id = safeIdString(node.taskId) || stripNodePrefix(node.id, "task:");
       return id ? { id, kind: "task" } : null;
     }
     default:
@@ -114,15 +121,17 @@ export function nodeToHandoffTarget(
 ): OpsCanvasHandoffTarget | null {
   switch (node.kind) {
     case "room": {
-      const id = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+      const id = safeIdString(node.roomId) || stripNodePrefix(node.id, "room:");
       return id ? { id, kind: "room" } : null;
     }
     case "side_chat": {
-      const id = (node.roomId || stripNodePrefix(node.id, "side_chat:")).trim();
+      const id =
+        safeIdString(node.roomId) || stripNodePrefix(node.id, "side_chat:");
       return id ? { id, kind: "room" } : null;
     }
     case "agent": {
-      const id = (node.agentId || stripNodePrefix(node.id, "agent:")).trim();
+      const id =
+        safeIdString(node.agentId) || stripNodePrefix(node.id, "agent:");
       return id ? { id, kind: "agent" } : null;
     }
     default:
@@ -378,23 +387,24 @@ function buildTargetCompletionAliases(
 
   const parentDirectAgent = new Map<string, string>();
   for (const node of nodes) {
-    if (node.kind === "room" && node.agentId?.trim()) {
-      const roomId = (node.roomId || stripNodePrefix(node.id, "room:")).trim();
+    const directAgent = safeIdString(node.agentId);
+    if (node.kind === "room" && directAgent) {
+      const roomId =
+        safeIdString(node.roomId) || stripNodePrefix(node.id, "room:");
       if (roomId) {
-        parentDirectAgent.set(roomId, node.agentId.trim());
+        parentDirectAgent.set(roomId, directAgent);
       }
     }
   }
 
   for (const node of nodes) {
     if (node.kind !== "room" && node.kind !== "side_chat") continue;
-    const roomId = (
-      node.roomId || stripNodePrefix(node.id, `${node.kind}:`)
-    ).trim();
+    const roomId =
+      safeIdString(node.roomId) || stripNodePrefix(node.id, `${node.kind}:`);
     if (!roomId) continue;
 
-    let directAgent = node.agentId?.trim() ?? "";
-    const parentRoomId = node.parentRoomId?.trim() ?? "";
+    let directAgent = safeIdString(node.agentId);
+    const parentRoomId = safeIdString(node.parentRoomId);
     if (!directAgent && parentRoomId) {
       directAgent = parentDirectAgent.get(parentRoomId) ?? "";
     }
@@ -582,10 +592,87 @@ export function computeHandoffWireGeometry(
     midY,
     minX: Math.min(p0x, p1x, p2x, p3x),
     minY: Math.min(p0y, p1y, p2y, p3y),
+    p1x,
+    p1y,
+    p2x,
+    p2y,
     toX: p3x,
     toY: p3y,
     wireId: wire.wireId,
   };
+}
+
+const WIRE_PILL_CANDIDATE_T = [0.5, 0.34, 0.66, 0.24, 0.76, 0.18, 0.82];
+
+function evaluateCubicBezierPoint(
+  curve: HandoffWireCurveGeometry,
+  t: number,
+): { readonly x: number; readonly y: number } {
+  const u = 1 - t;
+  const u2 = u * u;
+  const u3 = u2 * u;
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return {
+    x:
+      u3 * curve.fromX +
+      3 * u2 * t * curve.p1x +
+      3 * u * t2 * curve.p2x +
+      t3 * curve.toX,
+    y:
+      u3 * curve.fromY +
+      3 * u2 * t * curve.p1y +
+      3 * u * t2 * curve.p2y +
+      t3 * curve.toY,
+  };
+}
+
+/**
+ * Picks a collision-free point along a cubic handoff curve so wire pills
+ * (especially actionable approval pills) do not land on top of intermediate
+ * cards when a cross-board wire passes behind another card.
+ */
+export function findClearWirePillPosition(
+  curve: HandoffWireCurveGeometry,
+  cardRects: readonly {
+    readonly left: number;
+    readonly right: number;
+    readonly top: number;
+    readonly bottom: number;
+  }[],
+  pillHalfW: number,
+  pillHalfH: number,
+): { readonly x: number; readonly y: number } {
+  if (cardRects.length === 0) {
+    return { x: curve.midX, y: curve.midY };
+  }
+  const margin = 8;
+  for (const t of WIRE_PILL_CANDIDATE_T) {
+    const pt =
+      t === 0.5
+        ? { x: curve.midX, y: curve.midY }
+        : evaluateCubicBezierPoint(curve, t);
+    const pillLeft = pt.x - pillHalfW - margin;
+    const pillRight = pt.x + pillHalfW + margin;
+    const pillTop = pt.y - pillHalfH - margin;
+    const pillBottom = pt.y + pillHalfH + margin;
+    let collides = false;
+    for (const rect of cardRects) {
+      if (
+        pillLeft < rect.right &&
+        pillRight > rect.left &&
+        pillTop < rect.bottom &&
+        pillBottom > rect.top
+      ) {
+        collides = true;
+        break;
+      }
+    }
+    if (!collides) {
+      return pt;
+    }
+  }
+  return { x: curve.midX, y: curve.midY };
 }
 
 /** Returns valid pending run entries even when a wire payload omits `pendingRuns`. */

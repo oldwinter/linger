@@ -20,6 +20,7 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import {
+  areCanvasLayoutsEqual,
   buildLegacyFallbackSnapshot,
   generateQueueOperationId,
   sanitizeDetailReason,
@@ -282,12 +283,19 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
     OpsCanvasLayout,
     unknown,
     OpsCanvasLayoutUpdateRequest,
-    { readonly seq: number; readonly tenantId: string }
+    {
+      readonly baseSnapshot: OpsCanvasSnapshotResponse | undefined;
+      readonly seq: number;
+      readonly tenantId: string;
+    }
   >({
     onMutate: () => {
       const seq = (latestLayoutWriteSeqByTenant.get(tenantId) ?? 0) + 1;
       latestLayoutWriteSeqByTenant.set(tenantId, seq);
-      return { seq, tenantId };
+      const baseSnapshot = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      );
+      return { baseSnapshot, seq, tenantId };
     },
     mutationFn: async (body) => {
       if (!runtime) {
@@ -311,7 +319,19 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       }
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
-        (current) => (current ? { ...current, layout } : current),
+        (current) => {
+          if (!current) return current;
+          // If a newer SSE snapshot with a different layout arrived while this PUT was in flight,
+          // do not regress the newer remote snapshot layout with this older response.
+          if (
+            context?.baseSnapshot &&
+            current !== context.baseSnapshot &&
+            !areCanvasLayoutsEqual(context.baseSnapshot.layout, current.layout)
+          ) {
+            return current;
+          }
+          return { ...current, layout };
+        },
       );
     },
   });

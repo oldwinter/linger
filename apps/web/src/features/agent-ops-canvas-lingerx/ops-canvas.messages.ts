@@ -130,7 +130,7 @@ export const opsCanvasMessages = defineMessages("agentOpsCanvas", {
   errGeneric: "Canvas action failed. Please try again.",
   stageAriaLabel: "Interactive operations canvas stage",
   keyboardHint:
-    "Drag, Space+drag, or scroll to pan · Pinch or Ctrl+scroll to zoom · N jumps to next approval",
+    "Drag, Space+drag, or trackpad scroll to pan · Pinch, wheel, or Ctrl/Cmd+scroll to zoom · N jumps to next approval",
   runBadge: "Run {id}",
   approvalFallbackRole: "Pending decision",
   // Wave A2a Live Handoff Wire UI

@@ -689,11 +689,33 @@ export function useAddOpsCanvasZoneMember(defaultTenantId: string) {
         ),
       );
     },
-    onError: (_error, _variables, context) => {
+    onError: (_error, variables, context) => {
       if (!context?.previousSnapshot) return;
+      // Scope optimistic rollback strictly to the failed membership addition on
+      // the current cache so newer SSE layout/node updates are never clobbered.
+      const prevZones = Array.isArray(context.previousSnapshot.zones)
+        ? context.previousSnapshot.zones
+        : [];
+      const prevZone = prevZones.find((z) => z?.zoneId === variables.zoneId);
+      const wasAlreadyMember = prevZone
+        ? variables.member.kind === "room"
+          ? Array.isArray(prevZone.memberRoomIds) &&
+            prevZone.memberRoomIds.includes(variables.member.id)
+          : Array.isArray(prevZone.memberAgentIds) &&
+            prevZone.memberAgentIds.includes(variables.member.id)
+        : false;
+      if (wasAlreadyMember) return;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(context.targetTenantId),
-        context.previousSnapshot,
+        (current) =>
+          current
+            ? mutateZoneMemberInSnapshot(
+                current,
+                variables.zoneId,
+                variables.member,
+                "remove",
+              )
+            : current,
       );
     },
     onMutate: (variables) => {
@@ -764,11 +786,33 @@ export function useRemoveOpsCanvasZoneMember(defaultTenantId: string) {
         ),
       );
     },
-    onError: (_error, _variables, context) => {
+    onError: (_error, variables, context) => {
       if (!context?.previousSnapshot) return;
+      // Scope optimistic rollback strictly to the failed membership removal on
+      // the current cache so newer SSE layout/node updates are never clobbered.
+      const prevZones = Array.isArray(context.previousSnapshot.zones)
+        ? context.previousSnapshot.zones
+        : [];
+      const prevZone = prevZones.find((z) => z?.zoneId === variables.zoneId);
+      const wasPreviouslyMember = prevZone
+        ? variables.member.kind === "room"
+          ? Array.isArray(prevZone.memberRoomIds) &&
+            prevZone.memberRoomIds.includes(variables.member.id)
+          : Array.isArray(prevZone.memberAgentIds) &&
+            prevZone.memberAgentIds.includes(variables.member.id)
+        : false;
+      if (!wasPreviouslyMember) return;
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(context.targetTenantId),
-        context.previousSnapshot,
+        (current) =>
+          current
+            ? mutateZoneMemberInSnapshot(
+                current,
+                variables.zoneId,
+                variables.member,
+                "add",
+              )
+            : current,
       );
     },
     onMutate: (variables) => {

@@ -173,14 +173,15 @@ export function clampViewportForApi(
   return {
     x: clampCoordinate(viewport.x, 0),
     y: clampCoordinate(viewport.y, 0),
-    zoom: roundCoord(
-      clampFinite(
-        viewport.zoom,
-        OPS_CANVAS_API_ZOOM_MIN,
-        OPS_CANVAS_API_ZOOM_MAX,
-        1,
-      ),
-    ),
+    zoom:
+      Math.round(
+        clampFinite(
+          viewport.zoom,
+          OPS_CANVAS_API_ZOOM_MIN,
+          OPS_CANVAS_API_ZOOM_MAX,
+          1,
+        ) * 10_000,
+      ) / 10_000,
   };
 }
 

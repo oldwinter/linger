@@ -12,7 +12,6 @@ import { isImeComposition } from "@/lib/ime";
 import type { OpsCanvasDotGridHandle } from "./ops-canvas-dot-grid";
 import type { OpsCanvasViewport } from "./ops-canvas-types";
 import {
-  clampViewportForUi,
   clampViewportLive,
   classifyWheelGesture,
   isCompactZoom,
@@ -44,6 +43,7 @@ export interface OpsCanvasViewportController {
     commitMode?: "none" | "debounced" | "immediate",
   ) => void;
   readonly commitLiveViewport: () => void;
+  readonly flushPendingViewportCommit: () => void;
   readonly cancelCameraFlight: (commitInterrupted?: boolean) => void;
 }
 
@@ -163,7 +163,9 @@ export function useOpsCanvasViewportController({
   const commitNow = useCallback(
     (vpRaw: OpsCanvasViewport) => {
       clearWheelDebounce();
-      const vp = clampViewportForUi(vpRaw);
+      // Preserve full floating-point zoom precision across wheel debounces so
+      // slow micro-pinches at the 25% zoom floor climb cleanly with zero anchor drift.
+      const vp = clampViewportLive(vpRaw);
       liveViewportRef.current = vp;
       lastCommittedRef.current = vp;
       const nextCompact = resolveSemanticZoomCompact(
@@ -179,9 +181,10 @@ export function useOpsCanvasViewportController({
     [clearWheelDebounce],
   );
 
+  // Decoupled from wheel debounce teardown: cancelling a camera flight never
+  // silently discards an unrelated pending wheel commit.
   const cancelCameraFlight = useCallback(
     (commitInterrupted = true) => {
-      clearWheelDebounce();
       if (flightRafRef.current === null) {
         return;
       }
@@ -190,14 +193,40 @@ export function useOpsCanvasViewportController({
       }
       flightRafRef.current = null;
       if (commitInterrupted) {
-        const settled = clampViewportForUi(liveViewportRef.current);
+        const settled = clampViewportLive(liveViewportRef.current);
         liveViewportRef.current = settled;
         applyVisualViewport(settled);
         commitNow(settled);
       }
     },
-    [applyVisualViewport, clearWheelDebounce, commitNow],
+    [applyVisualViewport, commitNow],
   );
+
+  // Synchronously flushes any active camera flight, pending paint, or pending
+  // wheel debounce so DOM transform, HUD %, and persisted layout stay aligned.
+  const flushPendingViewportCommit = useCallback(() => {
+    const hadFlight = flightRafRef.current !== null;
+    const hadWheel = wheelDebounceRef.current !== null;
+    const hadPaint = paintRafRef.current !== null;
+    if (hadFlight) {
+      cancelCameraFlight(true);
+      return;
+    }
+    if (hadWheel || hadPaint) {
+      cancelPaintRaf();
+      clearWheelDebounce();
+      const settled = clampViewportLive(liveViewportRef.current);
+      liveViewportRef.current = settled;
+      applyVisualViewport(settled);
+      commitNow(settled);
+    }
+  }, [
+    applyVisualViewport,
+    cancelCameraFlight,
+    cancelPaintRaf,
+    clearWheelDebounce,
+    commitNow,
+  ]);
 
   const schedulePaint = useCallback(() => {
     if (typeof requestAnimationFrame !== "function") {
@@ -217,16 +246,21 @@ export function useOpsCanvasViewportController({
       commitMode: "none" | "debounced" | "immediate" = "none",
     ) => {
       cancelCameraFlight(false);
-      // Keep full floating-point precision during live gestures so micro-pinch
-      // increments at 25% minimum zoom accumulate smoothly; round on commit.
-      const next =
-        commitMode === "immediate"
-          ? clampViewportForUi(nextRaw)
-          : clampViewportLive(nextRaw);
-      if (
-        sameViewport(liveViewportRef.current, next) &&
-        commitMode !== "immediate"
-      ) {
+      const next = clampViewportLive(nextRaw);
+      const unchanged = sameViewport(liveViewportRef.current, next);
+      if (unchanged && commitMode !== "immediate") {
+        // Even at a zoom cap (e.g. 200%), preserve or schedule the debounced
+        // commit if an earlier frame in the gesture has not yet settled to React.
+        if (commitMode === "debounced" && wheelDebounceRef.current !== null) {
+          clearWheelDebounce();
+          wheelDebounceRef.current = window.setTimeout(() => {
+            wheelDebounceRef.current = null;
+            const settled = clampViewportLive(liveViewportRef.current);
+            liveViewportRef.current = settled;
+            applyVisualViewport(settled);
+            commitNow(settled);
+          }, WHEEL_COMMIT_DEBOUNCE_MS);
+        }
         return;
       }
       liveViewportRef.current = next;
@@ -257,7 +291,7 @@ export function useOpsCanvasViewportController({
         clearWheelDebounce();
         wheelDebounceRef.current = window.setTimeout(() => {
           wheelDebounceRef.current = null;
-          const settled = clampViewportForUi(liveViewportRef.current);
+          const settled = clampViewportLive(liveViewportRef.current);
           liveViewportRef.current = settled;
           applyVisualViewport(settled);
           commitNow(settled);
@@ -276,7 +310,7 @@ export function useOpsCanvasViewportController({
 
   const commitLiveViewport = useCallback(() => {
     cancelPaintRaf();
-    const settled = clampViewportForUi(liveViewportRef.current);
+    const settled = clampViewportLive(liveViewportRef.current);
     liveViewportRef.current = settled;
     applyVisualViewport(settled);
     commitNow(settled);
@@ -486,6 +520,7 @@ export function useOpsCanvasViewportController({
     cancelCameraFlight,
     commitLiveViewport,
     compact,
+    flushPendingViewportCommit,
     isSpacePanning,
     liveViewportRef,
     setLiveViewport,

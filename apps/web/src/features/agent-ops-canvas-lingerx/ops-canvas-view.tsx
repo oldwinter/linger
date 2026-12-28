@@ -60,6 +60,7 @@ import { OpsCanvasHandoffWireLayer } from "./ops-canvas-handoff-wire-layer";
 import { OpsCanvasHud } from "./ops-canvas-hud";
 import { OpsCanvasMobileOutline } from "./ops-canvas-mobile-outline";
 import {
+  areCanvasLayoutsEqual,
   areGroupGeometriesEqual,
   areNodeGeometriesEqual,
   computeAutoLayout,
@@ -70,6 +71,7 @@ import {
   normalizeLens,
   prepareLayoutUpdatePayload,
   projectNodes,
+  safeStringArray,
   truncateCodePoints,
 } from "./ops-canvas-model";
 import {
@@ -98,6 +100,7 @@ import {
   isProjectZoneGroupId,
   nodeToZoneMember,
   reconcileZoneCanvasFrames,
+  resolveZoneMemberNodeIds,
   safeActiveZones,
 } from "./ops-canvas-zone-model";
 import {
@@ -173,6 +176,32 @@ interface HandoffApprovalSession {
 interface ZoneConfirmAction {
   readonly kind: "pause" | "archive" | "delete";
   readonly zone: OpsCanvasProjectZone;
+}
+
+interface UnconfirmedNodeDelta {
+  readonly baseX: number | undefined;
+  readonly baseY: number | undefined;
+  readonly version: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface UnconfirmedGroupDelta {
+  readonly baseHeight?: number;
+  readonly baseLabel?: string;
+  readonly baseNodeIds?: readonly string[];
+  readonly baseWidth?: number;
+  readonly baseX?: number;
+  readonly baseY?: number;
+  readonly created?: OpsCanvasGroupGeometry;
+  readonly deleted?: boolean;
+  readonly height?: number;
+  readonly label?: string;
+  readonly nodeIds?: readonly string[];
+  readonly version: number;
+  readonly width?: number;
+  readonly x?: number;
+  readonly y?: number;
 }
 
 interface OpsCanvasOverlayState {
@@ -618,17 +647,6 @@ function OpsCanvasWorkspace({
     OPS_CANVAS_DEFAULT_VIEWPORT,
   );
   const [viewportFlightToken, setViewportFlightToken] = useState(0);
-  const flyViewportTo = useCallback(
-    (
-      next:
-        | OpsCanvasViewport
-        | ((current: OpsCanvasViewport) => OpsCanvasViewport),
-    ) => {
-      setViewport(next);
-      setViewportFlightToken((token) => token + 1);
-    },
-    [],
-  );
   const [stageSize, setStageSize] = useState<OpsCanvasStageSize>(
     OPS_CANVAS_DEFAULT_STAGE_SIZE,
   );
@@ -685,11 +703,135 @@ function OpsCanvasWorkspace({
     new Map<string, { readonly x: number; readonly y: number }>(),
   );
   const observedPendingDecisionIdsRef = useRef(new Set<string>());
+  const localDeltaVersionRef = useRef(0);
+  const inFlightPutVersionRef = useRef(0);
+  const layoutPutInFlightRef = useRef(false);
+  const pendingLayoutPutRef = useRef(false);
+  const unconfirmedNodeDeltasRef = useRef(
+    new Map<string, UnconfirmedNodeDelta>(),
+  );
+  const unconfirmedGroupDeltasRef = useRef(
+    new Map<string, UnconfirmedGroupDelta>(),
+  );
+  const lastRemoteGeometriesRef = useRef(
+    new Map<string, OpsCanvasNodeGeometry>(),
+  );
+  const lastRemoteGroupsRef = useRef<OpsCanvasGroupGeometry[]>([]);
+  const lastRemoteViewportRef = useRef<OpsCanvasViewport | null>(null);
+  const lastRemoteLensRef = useRef<OpsCanvasLens | null>(null);
+  const viewportDirtyVersionRef = useRef(0);
+  const lensDirtyVersionRef = useRef(0);
+  const nodeOpGenRef = useRef(new Map<string, number>());
+  const flushLayoutPutQueueRef = useRef<() => void>(() => {});
   const stageSizeRef = useRef(stageSize);
   const geometriesRef = useRef(geometries);
   const groupsRef = useRef(groups);
   const viewportRef = useRef(viewport);
   const lensRef = useRef(lens);
+
+  const bumpDeltaVersion = useCallback(() => {
+    localDeltaVersionRef.current += 1;
+    return localDeltaVersionRef.current;
+  }, []);
+
+  const bumpNodeOpGen = useCallback((nodeId: string) => {
+    const next = (nodeOpGenRef.current.get(nodeId) ?? 0) + 1;
+    nodeOpGenRef.current.set(nodeId, next);
+    pendingDragCoordsRef.current.delete(nodeId);
+    return next;
+  }, []);
+
+  const handleStageViewportChange = useCallback(
+    (nextViewport: OpsCanvasViewport) => {
+      viewportRef.current = nextViewport;
+      viewportDirtyVersionRef.current = bumpDeltaVersion();
+      setViewport(nextViewport);
+    },
+    [bumpDeltaVersion],
+  );
+
+  const flyViewportTo = useCallback(
+    (
+      next:
+        | OpsCanvasViewport
+        | ((current: OpsCanvasViewport) => OpsCanvasViewport),
+    ) => {
+      const resolved =
+        typeof next === "function" ? next(viewportRef.current) : next;
+      viewportRef.current = resolved;
+      viewportDirtyVersionRef.current = bumpDeltaVersion();
+      setViewport(resolved);
+      setViewportFlightToken((token) => token + 1);
+    },
+    [bumpDeltaVersion],
+  );
+
+  const recordNodeDelta = useCallback(
+    (
+      nodeId: string,
+      x: number,
+      y: number,
+      remoteBaseGeoms: ReadonlyMap<
+        string,
+        OpsCanvasNodeGeometry
+      > = lastRemoteGeometriesRef.current,
+    ) => {
+      const prev = unconfirmedNodeDeltasRef.current.get(nodeId);
+      const remote = remoteBaseGeoms.get(nodeId);
+      unconfirmedNodeDeltasRef.current.set(nodeId, {
+        baseX: prev ? prev.baseX : remote?.x,
+        baseY: prev ? prev.baseY : remote?.y,
+        version: bumpDeltaVersion(),
+        x,
+        y,
+      });
+    },
+    [bumpDeltaVersion],
+  );
+
+  const recordGroupDelta = useCallback(
+    (
+      groupId: string,
+      patch: {
+        readonly created?: OpsCanvasGroupGeometry;
+        readonly deleted?: boolean;
+        readonly height?: number;
+        readonly label?: string;
+        readonly nodeIds?: readonly string[];
+        readonly width?: number;
+        readonly x?: number;
+        readonly y?: number;
+      },
+      remoteBaseGroups: readonly OpsCanvasGroupGeometry[] = lastRemoteGroupsRef.current,
+    ) => {
+      const prev = unconfirmedGroupDeltasRef.current.get(groupId);
+      if (patch.deleted && prev?.created) {
+        unconfirmedGroupDeltasRef.current.delete(groupId);
+        return;
+      }
+      const remote = remoteBaseGroups.find((g) => g.id === groupId);
+      unconfirmedGroupDeltasRef.current.set(groupId, {
+        ...prev,
+        ...patch,
+        baseHeight:
+          prev?.baseHeight !== undefined ? prev.baseHeight : remote?.height,
+        baseLabel:
+          prev?.baseLabel !== undefined ? prev.baseLabel : remote?.label,
+        baseNodeIds:
+          prev?.baseNodeIds !== undefined
+            ? prev.baseNodeIds
+            : remote
+              ? safeStringArray(remote.nodeIds)
+              : undefined,
+        baseWidth:
+          prev?.baseWidth !== undefined ? prev.baseWidth : remote?.width,
+        baseX: prev?.baseX !== undefined ? prev.baseX : remote?.x,
+        baseY: prev?.baseY !== undefined ? prev.baseY : remote?.y,
+        version: bumpDeltaVersion(),
+      });
+    },
+    [bumpDeltaVersion],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -896,10 +1038,28 @@ function OpsCanvasWorkspace({
     [projectedNodes],
   );
 
+  const getLatestSnapshot = useCallback(():
+    | OpsCanvasSnapshotResponse
+    | undefined => {
+    if (!readOnly) {
+      const cached = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+        opsCanvasSnapshotQueryKey(tenantId),
+      );
+      if (cached) return cached;
+    }
+    return snapshot;
+  }, [queryClient, readOnly, snapshot, tenantId]);
+
   const computeRemoteSnapshotLayout = useCallback(
-    (forceInit: boolean, sourceSnapshot?: OpsCanvasSnapshotResponse) => {
+    (
+      forceInit: boolean,
+      sourceSnapshot?: OpsCanvasSnapshotResponse,
+      options?: { readonly includeUnconfirmedDeltas?: boolean },
+    ) => {
       const targetSnapshot = sourceSnapshot ?? snapshot;
       if (!targetSnapshot) return null;
+      const includeUnconfirmedDeltas =
+        options?.includeUnconfirmedDeltas !== false;
       const targetNodes = Array.isArray(targetSnapshot.nodes)
         ? targetSnapshot.nodes.filter((item): item is OpsCanvasNode =>
             Boolean(
@@ -907,6 +1067,7 @@ function OpsCanvasWorkspace({
             ),
           )
         : [];
+      const liveNodeIds = new Set(targetNodes.map((item) => item.id));
       const targetEdges = Array.isArray(targetSnapshot.edges)
         ? targetSnapshot.edges.filter((item) =>
             Boolean(
@@ -923,21 +1084,15 @@ function OpsCanvasWorkspace({
       const nextLens = forceInit
         ? normalizeLens(targetSnapshot.layout?.viewMode)
         : lensRef.current;
-      const merged = mergeNodeGeometries(
+      const rawMerged = mergeNodeGeometries(
         targetNodes,
         targetEdges,
         targetConflicts,
         targetSnapshot.layout?.nodes,
         nextLens,
       );
-      if (pendingDragCoordsRef.current.size > 0) {
-        for (const [dragId, pos] of pendingDragCoordsRef.current.entries()) {
-          const existing = merged.get(dragId);
-          if (existing) {
-            merged.set(dragId, { ...existing, x: pos.x, y: pos.y });
-          }
-        }
-      }
+      const merged = new Map(rawMerged);
+
       const safeGroups = Array.isArray(targetSnapshot.layout?.groups)
         ? targetSnapshot.layout.groups
             .filter((group): group is OpsCanvasGroupGeometry =>
@@ -950,6 +1105,7 @@ function OpsCanvasWorkspace({
             .map((group) => ({
               ...group,
               label: typeof group.label === "string" ? group.label : "",
+              nodeIds: safeStringArray(group.nodeIds),
             }))
         : [];
       const nextViewportForReconcile = forceInit
@@ -964,26 +1120,279 @@ function OpsCanvasWorkspace({
             : viewportRef.current
         : viewportRef.current;
 
-      const reconciledGroups = reconcileZoneCanvasFrames(
+      const rawReconciledGroups = reconcileZoneCanvasFrames(
         targetZones,
         targetNodes,
         safeGroups,
-        merged,
+        rawMerged,
         nextViewportForReconcile,
         stageSizeRef.current,
       );
-      return { merged, nextLens, reconciledGroups, snapshot: targetSnapshot };
+
+      let reconciledGroups = [...rawReconciledGroups];
+
+      if (includeUnconfirmedDeltas) {
+        const inFlightVersion = inFlightPutVersionRef.current;
+
+        // Replay unconfirmed node deltas on top of the latest remote layout while
+        // pruning deleted nodes (F03) and yielding to newer SSE edits that changed
+        // a field away from the pre-edit base while our PUT was in flight (F04).
+        for (const [
+          dragId,
+          delta,
+        ] of unconfirmedNodeDeltasRef.current.entries()) {
+          if (!liveNodeIds.has(dragId)) {
+            unconfirmedNodeDeltasRef.current.delete(dragId);
+            continue;
+          }
+          const remote = rawMerged.get(dragId);
+          if (!remote) continue;
+          const remoteChangedFromBase =
+            delta.baseX !== undefined &&
+            delta.baseY !== undefined &&
+            (remote.x !== delta.baseX || remote.y !== delta.baseY);
+          const remoteMatchesDelta =
+            remote.x === delta.x && remote.y === delta.y;
+          if (
+            remoteChangedFromBase &&
+            !remoteMatchesDelta &&
+            inFlightVersion > 0 &&
+            delta.version <= inFlightVersion
+          ) {
+            unconfirmedNodeDeltasRef.current.delete(dragId);
+            continue;
+          }
+          merged.set(dragId, { ...remote, x: delta.x, y: delta.y });
+        }
+
+        if (pendingDragCoordsRef.current.size > 0) {
+          for (const [dragId, pos] of pendingDragCoordsRef.current.entries()) {
+            if (!liveNodeIds.has(dragId)) {
+              pendingDragCoordsRef.current.delete(dragId);
+              continue;
+            }
+            const existing = merged.get(dragId);
+            if (existing) {
+              merged.set(dragId, { ...existing, x: pos.x, y: pos.y });
+            }
+          }
+        }
+
+        // Replay unconfirmed group deltas (resize, move, rename, create, delete, member lists)
+        // on top of incoming snapshots until server acknowledgement (F02/F03/F04).
+        for (const [
+          groupId,
+          delta,
+        ] of unconfirmedGroupDeltasRef.current.entries()) {
+          if (delta.deleted) {
+            const existsRemotely = reconciledGroups.some(
+              (group) => group.id === groupId,
+            );
+            if (!existsRemotely) {
+              unconfirmedGroupDeltasRef.current.delete(groupId);
+            } else {
+              reconciledGroups = reconciledGroups.filter(
+                (group) => group.id !== groupId,
+              );
+            }
+            continue;
+          }
+          const idx = reconciledGroups.findIndex(
+            (group) => group.id === groupId,
+          );
+          if (idx < 0) {
+            if (delta.created) {
+              reconciledGroups.push({
+                ...delta.created,
+                ...(delta.x !== undefined ? { x: delta.x } : {}),
+                ...(delta.y !== undefined ? { y: delta.y } : {}),
+                ...(delta.width !== undefined ? { width: delta.width } : {}),
+                ...(delta.height !== undefined ? { height: delta.height } : {}),
+                ...(delta.label !== undefined ? { label: delta.label } : {}),
+                ...(delta.nodeIds !== undefined
+                  ? { nodeIds: [...delta.nodeIds] }
+                  : {}),
+              });
+            } else {
+              // Group was deleted remotely by SSE; do not resurrect it (F03).
+              unconfirmedGroupDeltasRef.current.delete(groupId);
+            }
+            continue;
+          }
+
+          const remoteGroup = reconciledGroups[idx]!;
+          let nextGroup = remoteGroup;
+
+          if (delta.x !== undefined || delta.y !== undefined) {
+            const remotePosChanged =
+              delta.baseX !== undefined &&
+              delta.baseY !== undefined &&
+              (remoteGroup.x !== delta.baseX || remoteGroup.y !== delta.baseY);
+            const matchesPos =
+              (delta.x === undefined || remoteGroup.x === delta.x) &&
+              (delta.y === undefined || remoteGroup.y === delta.y);
+            if (
+              !(
+                remotePosChanged &&
+                !matchesPos &&
+                inFlightVersion > 0 &&
+                delta.version <= inFlightVersion
+              )
+            ) {
+              nextGroup = {
+                ...nextGroup,
+                x: delta.x ?? nextGroup.x,
+                y: delta.y ?? nextGroup.y,
+              };
+            }
+          }
+
+          if (delta.width !== undefined || delta.height !== undefined) {
+            const remoteSizeChanged =
+              delta.baseWidth !== undefined &&
+              delta.baseHeight !== undefined &&
+              (remoteGroup.width !== delta.baseWidth ||
+                remoteGroup.height !== delta.baseHeight);
+            const matchesSize =
+              (delta.width === undefined ||
+                remoteGroup.width === delta.width) &&
+              (delta.height === undefined ||
+                remoteGroup.height === delta.height);
+            if (
+              !(
+                remoteSizeChanged &&
+                !matchesSize &&
+                inFlightVersion > 0 &&
+                delta.version <= inFlightVersion
+              )
+            ) {
+              nextGroup = {
+                ...nextGroup,
+                height: delta.height ?? nextGroup.height,
+                width: delta.width ?? nextGroup.width,
+              };
+            }
+          }
+
+          if (delta.label !== undefined) {
+            const remoteLabelChanged =
+              delta.baseLabel !== undefined &&
+              remoteGroup.label !== delta.baseLabel;
+            if (
+              !(
+                remoteLabelChanged &&
+                remoteGroup.label !== delta.label &&
+                inFlightVersion > 0 &&
+                delta.version <= inFlightVersion
+              )
+            ) {
+              nextGroup = { ...nextGroup, label: delta.label };
+            }
+          }
+
+          if (delta.nodeIds !== undefined) {
+            const filteredMembers = delta.nodeIds.filter((id) =>
+              liveNodeIds.has(id),
+            );
+            nextGroup = { ...nextGroup, nodeIds: filteredMembers };
+          }
+
+          reconciledGroups[idx] = nextGroup;
+        }
+      }
+
+      return {
+        liveNodeIds,
+        merged,
+        nextLens,
+        rawMerged,
+        rawReconciledGroups,
+        reconciledGroups,
+        snapshot: targetSnapshot,
+        targetNodes,
+        targetZones,
+      };
     },
     [snapshot],
   );
 
+  const syncRemoteViewportAndLens = useCallback(
+    (
+      targetSnapshot: OpsCanvasSnapshotResponse,
+      forceInit: boolean,
+      fallbackNodes: readonly OpsCanvasNodeGeometry[],
+    ) => {
+      const remoteVp = targetSnapshot.layout?.viewport
+        ? clampViewportForUi(targetSnapshot.layout.viewport)
+        : null;
+      const remoteLens = targetSnapshot.layout?.viewMode
+        ? normalizeLens(targetSnapshot.layout.viewMode)
+        : null;
+
+      if (forceInit) {
+        lastRemoteViewportRef.current = remoteVp;
+        lastRemoteLensRef.current = remoteLens;
+        viewportDirtyVersionRef.current = 0;
+        lensDirtyVersionRef.current = 0;
+        const initLens = remoteLens ?? "topology";
+        lensRef.current = initLens;
+        setLens(initLens);
+        if (remoteVp) {
+          viewportRef.current = remoteVp;
+          setViewport(remoteVp);
+        } else if (fallbackNodes.length > 0) {
+          const fit = computeFitViewport(
+            fallbackNodes,
+            stageSizeRef.current,
+            128,
+          );
+          viewportRef.current = fit;
+          setViewport(fit);
+        }
+        return;
+      }
+
+      const inFlightVersion = inFlightPutVersionRef.current;
+
+      if (remoteVp) {
+        const prevRemoteVp = lastRemoteViewportRef.current;
+        const remoteVpChanged =
+          !prevRemoteVp ||
+          prevRemoteVp.x !== remoteVp.x ||
+          prevRemoteVp.y !== remoteVp.y ||
+          prevRemoteVp.zoom !== remoteVp.zoom;
+        lastRemoteViewportRef.current = remoteVp;
+        const canAdoptRemoteVp =
+          viewportDirtyVersionRef.current === 0 ||
+          (inFlightVersion > 0 &&
+            viewportDirtyVersionRef.current <= inFlightVersion);
+        if (remoteVpChanged && canAdoptRemoteVp) {
+          viewportDirtyVersionRef.current = 0;
+          viewportRef.current = remoteVp;
+          setViewport(remoteVp);
+        }
+      }
+
+      if (remoteLens) {
+        const prevRemoteLens = lastRemoteLensRef.current;
+        const remoteLensChanged = prevRemoteLens !== remoteLens;
+        lastRemoteLensRef.current = remoteLens;
+        const canAdoptRemoteLens =
+          lensDirtyVersionRef.current === 0 ||
+          (inFlightVersion > 0 &&
+            lensDirtyVersionRef.current <= inFlightVersion);
+        if (remoteLensChanged && canAdoptRemoteLens) {
+          lensDirtyVersionRef.current = 0;
+          lensRef.current = remoteLens;
+          setLens(remoteLens);
+        }
+      }
+    },
+    [],
+  );
+
   const consumePendingRemoteLayout = useCallback(() => {
-    const cachedSnapshot = !readOnly
-      ? queryClient.getQueryData<OpsCanvasSnapshotResponse>(
-          opsCanvasSnapshotQueryKey(tenantId),
-        )
-      : undefined;
-    const latestSnapshot = cachedSnapshot ?? snapshot;
+    const latestSnapshot = getLatestSnapshot();
     const hasNewerSnapshot =
       Boolean(latestSnapshot) &&
       latestSnapshot !== lastSyncedSnapshotRef.current;
@@ -995,18 +1404,31 @@ function OpsCanvasWorkspace({
     const computed = computeRemoteSnapshotLayout(false, latestSnapshot);
     if (computed) {
       lastSyncedSnapshotRef.current = latestSnapshot;
+      lastRemoteGeometriesRef.current = computed.rawMerged;
+      lastRemoteGroupsRef.current = computed.rawReconciledGroups;
+      syncRemoteViewportAndLens(latestSnapshot, false, [
+        ...computed.merged.values(),
+      ]);
     }
     return computed;
-  }, [computeRemoteSnapshotLayout, queryClient, readOnly, snapshot, tenantId]);
+  }, [
+    computeRemoteSnapshotLayout,
+    getLatestSnapshot,
+    syncRemoteViewportAndLens,
+  ]);
 
   // Sync layout from remote snapshot when not actively dragging.
   // Reads stageSize via ref so window resize or sidebar collapse never overwrites local layout.
   const applyRemoteSnapshotLayout = useCallback(
-    (forceInit: boolean) => {
-      const computed = computeRemoteSnapshotLayout(forceInit);
-      if (!computed || !snapshot) return;
-      lastSyncedSnapshotRef.current = snapshot;
-      const { merged, nextLens, reconciledGroups } = computed;
+    (forceInit: boolean, overrideSnapshot?: OpsCanvasSnapshotResponse) => {
+      const targetSnapshot = overrideSnapshot ?? getLatestSnapshot();
+      if (!targetSnapshot) return;
+      const computed = computeRemoteSnapshotLayout(forceInit, targetSnapshot);
+      if (!computed) return;
+      lastSyncedSnapshotRef.current = targetSnapshot;
+      lastRemoteGeometriesRef.current = computed.rawMerged;
+      lastRemoteGroupsRef.current = computed.rawReconciledGroups;
+      const { merged, reconciledGroups } = computed;
       if (forceInit || !areNodeGeometriesEqual(geometriesRef.current, merged)) {
         geometriesRef.current = merged;
         setGeometries(merged);
@@ -1018,18 +1440,11 @@ function OpsCanvasWorkspace({
         groupsRef.current = reconciledGroups;
         setGroups(reconciledGroups);
       }
-      if (forceInit) {
-        setLens(nextLens);
-        if (snapshot.layout?.viewport) {
-          setViewport(clampViewportForUi(snapshot.layout.viewport));
-        } else if (merged.size > 0) {
-          setViewport(
-            computeFitViewport([...merged.values()], stageSizeRef.current, 128),
-          );
-        }
-      }
+      syncRemoteViewportAndLens(targetSnapshot, forceInit, [
+        ...merged.values(),
+      ]);
     },
-    [computeRemoteSnapshotLayout, snapshot],
+    [computeRemoteSnapshotLayout, getLatestSnapshot, syncRemoteViewportAndLens],
   );
 
   useEffect(() => {
@@ -1084,35 +1499,191 @@ function OpsCanvasWorkspace({
     snapshot,
   ]);
 
-  const persistLayout = useCallback(
-    (
-      nextGeometries: ReadonlyMap<string, OpsCanvasNodeGeometry>,
-      nextGroups: readonly OpsCanvasGroupGeometry[],
-      nextViewport: OpsCanvasViewport,
-      nextLens: OpsCanvasLens,
-    ) => {
-      if (readOnly) return;
-      const prepared = prepareLayoutUpdatePayload(
-        nextGeometries,
-        nextGroups,
-        nextViewport,
-        nextLens,
-      );
-      if (!prepared.ok) {
-        reportActionError({
-          code:
-            prepared.reason === "payload_too_large"
-              ? "OPS_CANVAS_PAYLOAD_TOO_LARGE"
-              : "OPS_CANVAS_LAYOUT_LIMIT_EXCEEDED",
-        });
-        return;
+  const flushLayoutPutQueue = useCallback(() => {
+    if (readOnly || !mountedRef.current) return;
+    if (layoutPutInFlightRef.current) {
+      pendingLayoutPutRef.current = true;
+      return;
+    }
+    const requestedTenantId = tenantId;
+    const capturedVersion = localDeltaVersionRef.current;
+    const baseSnapshot = getLatestSnapshot();
+    let nextGeoms = geometriesRef.current;
+    let nextGroups = groupsRef.current;
+    if (baseSnapshot) {
+      const fresh = computeRemoteSnapshotLayout(false, baseSnapshot);
+      if (fresh) {
+        nextGeoms = fresh.merged;
+        nextGroups = fresh.reconciledGroups;
+        lastRemoteGeometriesRef.current = fresh.rawMerged;
+        lastRemoteGroupsRef.current = fresh.rawReconciledGroups;
+        syncRemoteViewportAndLens(baseSnapshot, false, [...nextGeoms.values()]);
       }
-      saveLayoutMutation.mutate(prepared.payload, {
-        onError: (err) => reportActionError(extractOpsCanvasError(err)),
+    }
+    const nextViewport = viewportRef.current;
+    const nextLens = lensRef.current;
+    const prepared = prepareLayoutUpdatePayload(
+      nextGeoms,
+      nextGroups,
+      nextViewport,
+      nextLens,
+    );
+    if (!prepared.ok) {
+      pendingLayoutPutRef.current = false;
+      reportActionError({
+        code:
+          prepared.reason === "payload_too_large"
+            ? "OPS_CANVAS_PAYLOAD_TOO_LARGE"
+            : "OPS_CANVAS_LAYOUT_LIMIT_EXCEEDED",
       });
-    },
-    [readOnly, reportActionError, saveLayoutMutation],
-  );
+      return;
+    }
+
+    layoutPutInFlightRef.current = true;
+    pendingLayoutPutRef.current = false;
+    inFlightPutVersionRef.current = capturedVersion;
+
+    saveLayoutMutation.mutate(prepared.payload, {
+      onError: (err) => {
+        if (
+          mountedRef.current &&
+          activeTenantRef.current === requestedTenantId
+        ) {
+          reportActionError(extractOpsCanvasError(err));
+        }
+      },
+      onSettled: () => {
+        layoutPutInFlightRef.current = false;
+        inFlightPutVersionRef.current = 0;
+        if (
+          !mountedRef.current ||
+          activeTenantRef.current !== requestedTenantId
+        ) {
+          return;
+        }
+        if (pendingLayoutPutRef.current) {
+          pendingLayoutPutRef.current = false;
+          flushLayoutPutQueueRef.current();
+        }
+      },
+      onSuccess: () => {
+        if (
+          !mountedRef.current ||
+          activeTenantRef.current !== requestedTenantId
+        ) {
+          return;
+        }
+        const latestCached =
+          queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+            opsCanvasSnapshotQueryKey(requestedTenantId),
+          );
+        const remoteLayoutChangedDuringFlight =
+          Boolean(
+            baseSnapshot && latestCached && latestCached !== baseSnapshot,
+          ) &&
+          !areCanvasLayoutsEqual(baseSnapshot?.layout, latestCached?.layout);
+
+        const latestRemoteNodes = latestCached?.layout?.nodes ?? {};
+        const latestRemoteGroups = Array.isArray(latestCached?.layout?.groups)
+          ? latestCached.layout.groups
+          : [];
+
+        for (const [id, delta] of unconfirmedNodeDeltasRef.current.entries()) {
+          if (delta.version > capturedVersion) continue;
+          if (!remoteLayoutChangedDuringFlight) {
+            unconfirmedNodeDeltasRef.current.delete(id);
+            continue;
+          }
+          // When queries.ts skipped writing our PUT response due to a concurrent
+          // remote layout change (e.g. remote viewport/viewMode update), only clear
+          // this delta if the newer SSE already updated or superseded this node.
+          const remoteNode = latestRemoteNodes[id];
+          const remoteStillAtBase =
+            remoteNode &&
+            delta.baseX !== undefined &&
+            delta.baseY !== undefined &&
+            remoteNode.x === delta.baseX &&
+            remoteNode.y === delta.baseY &&
+            (remoteNode.x !== delta.x || remoteNode.y !== delta.y);
+          if (!remoteStillAtBase) {
+            unconfirmedNodeDeltasRef.current.delete(id);
+          }
+        }
+        const latestRemoteGroupById = new Map<string, OpsCanvasGroupGeometry>();
+        for (const group of latestRemoteGroups) {
+          if (group && typeof group.id === "string") {
+            latestRemoteGroupById.set(group.id, group);
+          }
+        }
+        for (const [id, delta] of unconfirmedGroupDeltasRef.current.entries()) {
+          if (delta.version > capturedVersion) continue;
+          if (!remoteLayoutChangedDuringFlight) {
+            unconfirmedGroupDeltasRef.current.delete(id);
+            continue;
+          }
+          const remoteGroup = latestRemoteGroupById.get(id);
+          const remoteStillAtBase =
+            Boolean(delta.created && !remoteGroup) ||
+            Boolean(delta.deleted && remoteGroup) ||
+            Boolean(
+              remoteGroup &&
+              ((delta.width !== undefined &&
+                delta.baseWidth !== undefined &&
+                remoteGroup.width === delta.baseWidth &&
+                remoteGroup.width !== delta.width) ||
+                (delta.height !== undefined &&
+                  delta.baseHeight !== undefined &&
+                  remoteGroup.height === delta.baseHeight &&
+                  remoteGroup.height !== delta.height) ||
+                (delta.x !== undefined &&
+                  delta.baseX !== undefined &&
+                  remoteGroup.x === delta.baseX &&
+                  remoteGroup.x !== delta.x) ||
+                (delta.y !== undefined &&
+                  delta.baseY !== undefined &&
+                  remoteGroup.y === delta.baseY &&
+                  remoteGroup.y !== delta.y)),
+            );
+          if (!remoteStillAtBase) {
+            unconfirmedGroupDeltasRef.current.delete(id);
+          }
+        }
+        if (viewportDirtyVersionRef.current <= capturedVersion) {
+          viewportDirtyVersionRef.current = 0;
+        }
+        if (lensDirtyVersionRef.current <= capturedVersion) {
+          lensDirtyVersionRef.current = 0;
+        }
+
+        if (remoteLayoutChangedDuringFlight && latestCached) {
+          if (!isDraggingRef.current) {
+            applyRemoteSnapshotLayout(false, latestCached);
+          } else {
+            pendingRemoteSyncRef.current = true;
+          }
+        }
+      },
+    });
+  }, [
+    applyRemoteSnapshotLayout,
+    computeRemoteSnapshotLayout,
+    getLatestSnapshot,
+    queryClient,
+    readOnly,
+    reportActionError,
+    saveLayoutMutation,
+    syncRemoteViewportAndLens,
+    tenantId,
+  ]);
+
+  useEffect(() => {
+    flushLayoutPutQueueRef.current = flushLayoutPutQueue;
+  }, [flushLayoutPutQueue]);
+
+  const persistLayout = useCallback(() => {
+    if (readOnly) return;
+    flushLayoutPutQueue();
+  }, [flushLayoutPutQueue, readOnly]);
 
   const handleDragStateChange = useCallback(
     (dragging: boolean, committed = false) => {
@@ -1125,14 +1696,18 @@ function OpsCanvasWorkspace({
     [applyRemoteSnapshotLayout],
   );
 
-  const handleMoveNode = useCallback((nodeId: string, x: number, y: number) => {
-    const prev = geometriesRef.current.get(nodeId);
-    if (!prev || (prev.x === x && prev.y === y)) return;
-    const next = new Map(geometriesRef.current);
-    next.set(nodeId, { ...prev, x, y });
-    geometriesRef.current = next;
-    setGeometries(next);
-  }, []);
+  const handleMoveNode = useCallback(
+    (nodeId: string, x: number, y: number) => {
+      bumpNodeOpGen(nodeId);
+      const prev = geometriesRef.current.get(nodeId);
+      if (!prev || (prev.x === x && prev.y === y)) return;
+      const next = new Map(geometriesRef.current);
+      next.set(nodeId, { ...prev, x, y });
+      geometriesRef.current = next;
+      setGeometries(next);
+    },
+    [bumpNodeOpGen],
+  );
 
   const handleMoveNodeEnd = useCallback(
     (
@@ -1143,22 +1718,38 @@ function OpsCanvasWorkspace({
         readonly height: number;
       },
     ) => {
+      const opGen = bumpNodeOpGen(nodeId);
+      const latestSnapshot = getLatestSnapshot();
+      const latestComputed = latestSnapshot
+        ? computeRemoteSnapshotLayout(false, latestSnapshot, {
+            includeUnconfirmedDeltas: false,
+          })
+        : null;
+
+      // F03: If SSE deleted this node while dragging, abort without resurrecting it.
+      if (latestComputed && !latestComputed.liveNodeIds.has(nodeId)) {
+        unconfirmedNodeDeltasRef.current.delete(nodeId);
+        pendingDragCoordsRef.current.delete(nodeId);
+        applyRemoteSnapshotLayout(false, latestSnapshot);
+        return;
+      }
+
+      const dropped = geometriesRef.current.get(nodeId);
+      if (dropped) {
+        recordNodeDelta(
+          nodeId,
+          dropped.x,
+          dropped.y,
+          latestComputed?.rawMerged ?? lastRemoteGeometriesRef.current,
+        );
+      }
+
       // If a newer SSE snapshot arrived while dragging, rebase onto it while
-      // preserving the dragged node's exact dropped position.
+      // replaying all still-unconfirmed local deltas (including this drop).
       const remote = consumePendingRemoteLayout();
       if (remote) {
-        const dropped = geometriesRef.current.get(nodeId);
-        const rebasedGeoms = new Map(remote.merged);
-        if (dropped) {
-          const remoteNode = rebasedGeoms.get(nodeId);
-          rebasedGeoms.set(nodeId, {
-            ...(remoteNode ?? dropped),
-            x: dropped.x,
-            y: dropped.y,
-          });
-        }
-        geometriesRef.current = rebasedGeoms;
-        setGeometries(rebasedGeoms);
+        geometriesRef.current = remote.merged;
+        setGeometries(remote.merged);
         groupsRef.current = remote.reconciledGroups;
         setGroups(remote.reconciledGroups);
       }
@@ -1174,26 +1765,46 @@ function OpsCanvasWorkspace({
           ? OPS_CANVAS_COMPACT_HEIGHT
           : OPS_CANVAS_DETAIL_HEIGHT);
 
+      const liveZones = latestComputed?.targetZones ?? activeZones;
+      const liveZonesById = new Map<string, OpsCanvasProjectZone>();
+      for (const zone of liveZones) {
+        liveZonesById.set(zone.zoneId, zone);
+      }
+
       let nextGroups = groupsRef.current;
       if (latestGeom && groupsRef.current.length > 0) {
         const centerX = latestGeom.x + cardW / 2;
         const centerY = latestGeom.y + cardH / 2;
         let changed = false;
         nextGroups = groupsRef.current.map((group) => {
-          if (activeZonesById.has(group.id) || isProjectZoneGroupId(group.id)) {
+          if (liveZonesById.has(group.id) || isProjectZoneGroupId(group.id)) {
             return group;
           }
-          const members = new Set(group.nodeIds ?? []);
+          const members = new Set(safeStringArray(group.nodeIds));
           const inside = isPointInsideGroup(centerX, centerY, group);
           if (inside && !members.has(nodeId)) {
             members.add(nodeId);
             changed = true;
-            return { ...group, nodeIds: [...members] };
+            const updatedIds = [...members];
+            recordGroupDelta(
+              group.id,
+              { nodeIds: updatedIds },
+              latestComputed?.rawReconciledGroups ??
+                lastRemoteGroupsRef.current,
+            );
+            return { ...group, nodeIds: updatedIds };
           }
           if (!inside && members.has(nodeId)) {
             members.delete(nodeId);
             changed = true;
-            return { ...group, nodeIds: [...members] };
+            const updatedIds = [...members];
+            recordGroupDelta(
+              group.id,
+              { nodeIds: updatedIds },
+              latestComputed?.rawReconciledGroups ??
+                lastRemoteGroupsRef.current,
+            );
+            return { ...group, nodeIds: updatedIds };
           }
           return group;
         });
@@ -1203,13 +1814,15 @@ function OpsCanvasWorkspace({
         }
       }
 
-      const draggedNode = projectedById.get(nodeId)?.node;
+      const draggedNode =
+        latestComputed?.targetNodes.find((item) => item.id === nodeId) ??
+        projectedById.get(nodeId)?.node;
       const memberRef = nodeToZoneMember(draggedNode);
-      if (latestGeom && draggedNode && memberRef && activeZones.length > 0) {
+      if (latestGeom && draggedNode && memberRef && liveZones.length > 0) {
         const diff = computeNodeZoneMembershipDiff(
           draggedNode,
           { x: latestGeom.x + cardW / 2, y: latestGeom.y + cardH / 2 },
-          activeZones,
+          liveZones,
           nextGroups,
         );
         if (
@@ -1220,8 +1833,11 @@ function OpsCanvasWorkspace({
           const droppedPos = { x: latestGeom.x, y: latestGeom.y };
           const isStillCurrent = () =>
             mountedRef.current && activeTenantRef.current === requestedTenantId;
+          const isLatestNodeOp = () =>
+            nodeOpGenRef.current.get(nodeId) === opGen;
           const rollbackNodePosition = () => {
-            if (!previousGeometry) return;
+            if (!previousGeometry || !isLatestNodeOp()) return;
+            unconfirmedNodeDeltasRef.current.delete(nodeId);
             const prev = geometriesRef.current.get(nodeId);
             if (!prev) return;
             const next = new Map(geometriesRef.current);
@@ -1274,8 +1890,10 @@ function OpsCanvasWorkspace({
                     ),
                   );
                 }
-                pendingDragCoordsRef.current.delete(nodeId);
-                if (!isStillCurrent()) return;
+                if (isLatestNodeOp()) {
+                  pendingDragCoordsRef.current.delete(nodeId);
+                }
+                if (!isStillCurrent() || !isLatestNodeOp()) return;
                 rollbackNodePosition();
                 reportActionError(extractOpsCanvasError(err));
               };
@@ -1322,8 +1940,13 @@ function OpsCanvasWorkspace({
                   totalRevoked += res?.revokedRefCount ?? 0;
                 }
 
-                pendingDragCoordsRef.current.delete(nodeId);
-                if (!isStillCurrent()) return;
+                if (isLatestNodeOp()) {
+                  pendingDragCoordsRef.current.delete(nodeId);
+                }
+                // F05: If a newer drag/move superseded this node while zone APIs
+                // were in flight, never overwrite the newer coordinates or trigger
+                // a stale PUT with obsolete coordinates.
+                if (!isStillCurrent() || !isLatestNodeOp()) return;
                 if (totalMounted > 0) {
                   setStatusNotice(
                     t(m.zoneNoticeMemberMounted, { count: totalMounted }),
@@ -1332,6 +1955,17 @@ function OpsCanvasWorkspace({
                   setStatusNotice(
                     t(m.zoneNoticeMemberRevoked, { count: totalRevoked }),
                   );
+                }
+                const postSnap = getLatestSnapshot();
+                const postNodes = Array.isArray(postSnap?.nodes)
+                  ? postSnap.nodes
+                  : null;
+                if (
+                  postNodes &&
+                  !postNodes.some((item) => item && item.id === nodeId)
+                ) {
+                  unconfirmedNodeDeltasRef.current.delete(nodeId);
+                  return;
                 }
                 const nextGeoms = new Map(geometriesRef.current);
                 const existing = nextGeoms.get(nodeId);
@@ -1344,12 +1978,8 @@ function OpsCanvasWorkspace({
                   geometriesRef.current = nextGeoms;
                   setGeometries(nextGeoms);
                 }
-                persistLayout(
-                  geometriesRef.current,
-                  groupsRef.current,
-                  viewportRef.current,
-                  lensRef.current,
-                );
+                recordNodeDelta(nodeId, droppedPos.x, droppedPos.y);
+                persistLayout();
               } catch (err: unknown) {
                 await rollbackOnFailure(err);
               } finally {
@@ -1363,21 +1993,21 @@ function OpsCanvasWorkspace({
         }
       }
 
-      persistLayout(
-        geometriesRef.current,
-        nextGroups,
-        viewportRef.current,
-        lensRef.current,
-      );
+      persistLayout();
     },
     [
       activeZones,
-      activeZonesById,
       addZoneMemberMutation,
+      applyRemoteSnapshotLayout,
+      bumpNodeOpGen,
+      computeRemoteSnapshotLayout,
       consumePendingRemoteLayout,
+      getLatestSnapshot,
       persistLayout,
       projectedById,
       readOnly,
+      recordGroupDelta,
+      recordNodeDelta,
       removeZoneMemberMutation,
       reportActionError,
       t,
@@ -1403,6 +2033,7 @@ function OpsCanvasWorkspace({
       if (memberPositions.size > 0) {
         const nextGeoms = new Map(geometriesRef.current);
         for (const [memberId, pos] of memberPositions.entries()) {
+          bumpNodeOpGen(memberId);
           const existing = nextGeoms.get(memberId);
           if (existing) {
             nextGeoms.set(memberId, { ...existing, x: pos.x, y: pos.y });
@@ -1412,7 +2043,7 @@ function OpsCanvasWorkspace({
         setGeometries(nextGeoms);
       }
     },
-    [],
+    [bumpNodeOpGen],
   );
 
   const handleMoveGroupEnd = useCallback(
@@ -1427,44 +2058,100 @@ function OpsCanvasWorkspace({
         >;
       },
     ) => {
+      const latestSnapshot = getLatestSnapshot();
+      const latestRaw = latestSnapshot
+        ? computeRemoteSnapshotLayout(false, latestSnapshot, {
+            includeUnconfirmedDeltas: false,
+          })
+        : null;
+
+      const isLocallyCreated = Boolean(
+        unconfirmedGroupDeltasRef.current.get(groupId)?.created,
+      );
+      const liveGroup = latestRaw?.rawReconciledGroups.find(
+        (g) => g.id === groupId,
+      );
+      // F03: Abort cleanly if SSE deleted the group/zone while dragging.
+      if (latestRaw && !liveGroup && !isLocallyCreated) {
+        unconfirmedGroupDeltasRef.current.delete(groupId);
+        applyRemoteSnapshotLayout(false, latestSnapshot);
+        return;
+      }
+
+      const localGroup = groupsRef.current.find((g) => g.id === groupId);
+      const targetX = committedMove?.x ?? localGroup?.x;
+      const targetY = committedMove?.y ?? localGroup?.y;
+
+      if (targetX !== undefined && targetY !== undefined) {
+        recordGroupDelta(
+          groupId,
+          { x: targetX, y: targetY },
+          latestRaw?.rawReconciledGroups ?? lastRemoteGroupsRef.current,
+        );
+      }
+
+      // F03: Apply member offsets ONLY to nodes that still exist AND still belong
+      // to this live group/zone in the latest snapshot.
+      const liveZone = latestRaw?.targetZones.find((z) => z.zoneId === groupId);
+      const liveMemberIds = latestRaw
+        ? liveZone
+          ? new Set(resolveZoneMemberNodeIds(liveZone, latestRaw.targetNodes))
+          : new Set(
+              safeStringArray(
+                liveGroup?.nodeIds ??
+                  unconfirmedGroupDeltasRef.current.get(groupId)?.nodeIds ??
+                  localGroup?.nodeIds,
+              ),
+            )
+        : null;
+
+      if (committedMove) {
+        for (const [memberId, pos] of committedMove.memberPositions.entries()) {
+          if (
+            latestRaw &&
+            (!latestRaw.liveNodeIds.has(memberId) ||
+              (liveMemberIds && !liveMemberIds.has(memberId)))
+          ) {
+            continue;
+          }
+          bumpNodeOpGen(memberId);
+          recordNodeDelta(
+            memberId,
+            pos.x,
+            pos.y,
+            latestRaw?.rawMerged ?? lastRemoteGeometriesRef.current,
+          );
+        }
+      }
+
       const remote = consumePendingRemoteLayout();
       if (remote) {
-        const localGroup = groupsRef.current.find((g) => g.id === groupId);
-        const targetX = committedMove?.x ?? localGroup?.x;
-        const targetY = committedMove?.y ?? localGroup?.y;
-        const rebasedGroups =
-          targetX !== undefined && targetY !== undefined
-            ? remote.reconciledGroups.map((group) =>
-                group.id === groupId
-                  ? { ...group, x: targetX, y: targetY }
-                  : group,
-              )
-            : remote.reconciledGroups;
-        const rebasedGeoms = new Map(remote.merged);
-        if (committedMove) {
-          for (const [
-            memberId,
-            pos,
-          ] of committedMove.memberPositions.entries()) {
-            const existing = rebasedGeoms.get(memberId);
-            if (existing) {
-              rebasedGeoms.set(memberId, { ...existing, x: pos.x, y: pos.y });
-            }
-          }
+        geometriesRef.current = remote.merged;
+        setGeometries(remote.merged);
+        groupsRef.current = remote.reconciledGroups;
+        setGroups(remote.reconciledGroups);
+      } else if (latestSnapshot) {
+        const rebased = computeRemoteSnapshotLayout(false, latestSnapshot);
+        if (rebased) {
+          geometriesRef.current = rebased.merged;
+          setGeometries(rebased.merged);
+          groupsRef.current = rebased.reconciledGroups;
+          setGroups(rebased.reconciledGroups);
         }
-        geometriesRef.current = rebasedGeoms;
-        setGeometries(rebasedGeoms);
-        groupsRef.current = rebasedGroups;
-        setGroups(rebasedGroups);
       }
-      persistLayout(
-        geometriesRef.current,
-        groupsRef.current,
-        viewportRef.current,
-        lensRef.current,
-      );
+
+      persistLayout();
     },
-    [consumePendingRemoteLayout, persistLayout],
+    [
+      applyRemoteSnapshotLayout,
+      bumpNodeOpGen,
+      computeRemoteSnapshotLayout,
+      consumePendingRemoteLayout,
+      getLatestSnapshot,
+      persistLayout,
+      recordGroupDelta,
+      recordNodeDelta,
+    ],
   );
 
   const handleResizeGroup = useCallback(
@@ -1485,32 +2172,53 @@ function OpsCanvasWorkspace({
       groupId: string,
       committedSize?: { readonly width: number; readonly height: number },
     ) => {
+      const latestSnapshot = getLatestSnapshot();
+      const latestRaw = latestSnapshot
+        ? computeRemoteSnapshotLayout(false, latestSnapshot, {
+            includeUnconfirmedDeltas: false,
+          })
+        : null;
+      const isLocallyCreated = Boolean(
+        unconfirmedGroupDeltasRef.current.get(groupId)?.created,
+      );
+      const liveGroup = latestRaw?.rawReconciledGroups.find(
+        (g) => g.id === groupId,
+      );
+      // F03: Abort cleanly if SSE deleted the group/zone while resizing.
+      if (latestRaw && !liveGroup && !isLocallyCreated) {
+        unconfirmedGroupDeltasRef.current.delete(groupId);
+        applyRemoteSnapshotLayout(false, latestSnapshot);
+        return;
+      }
+
+      const localGroup = groupsRef.current.find((g) => g.id === groupId);
+      const targetW = committedSize?.width ?? localGroup?.width;
+      const targetH = committedSize?.height ?? localGroup?.height;
+      if (targetW !== undefined && targetH !== undefined) {
+        recordGroupDelta(
+          groupId,
+          { height: targetH, width: targetW },
+          latestRaw?.rawReconciledGroups ?? lastRemoteGroupsRef.current,
+        );
+      }
+
       const remote = consumePendingRemoteLayout();
       if (remote) {
-        const localGroup = groupsRef.current.find((g) => g.id === groupId);
-        const targetW = committedSize?.width ?? localGroup?.width;
-        const targetH = committedSize?.height ?? localGroup?.height;
-        const rebasedGroups =
-          targetW !== undefined && targetH !== undefined
-            ? remote.reconciledGroups.map((group) =>
-                group.id === groupId
-                  ? { ...group, height: targetH, width: targetW }
-                  : group,
-              )
-            : remote.reconciledGroups;
         geometriesRef.current = remote.merged;
         setGeometries(remote.merged);
-        groupsRef.current = rebasedGroups;
-        setGroups(rebasedGroups);
+        groupsRef.current = remote.reconciledGroups;
+        setGroups(remote.reconciledGroups);
       }
-      persistLayout(
-        geometriesRef.current,
-        groupsRef.current,
-        viewportRef.current,
-        lensRef.current,
-      );
+      persistLayout();
     },
-    [consumePendingRemoteLayout, persistLayout],
+    [
+      applyRemoteSnapshotLayout,
+      computeRemoteSnapshotLayout,
+      consumePendingRemoteLayout,
+      getLatestSnapshot,
+      persistLayout,
+      recordGroupDelta,
+    ],
   );
 
   const handleKeyboardResizeGroup = useCallback(
@@ -1552,16 +2260,19 @@ function OpsCanvasWorkspace({
       height: 300,
       nodeIds: [],
     };
+    recordGroupDelta(newGroup.id, { created: newGroup });
     const nextGroups = [...groupsRef.current, newGroup];
     groupsRef.current = nextGroups;
     setGroups(nextGroups);
-    persistLayout(
-      geometriesRef.current,
-      nextGroups,
-      viewportRef.current,
-      lensRef.current,
-    );
-  }, [persistLayout, readOnly, stageSize.height, stageSize.width, t]);
+    persistLayout();
+  }, [
+    persistLayout,
+    readOnly,
+    recordGroupDelta,
+    stageSize.height,
+    stageSize.width,
+    t,
+  ]);
 
   const handleSaveZone = useCallback(
     (zoneId: string, patch: UpdateOpsCanvasProjectZoneRequest) => {
@@ -1925,39 +2636,37 @@ function OpsCanvasWorkspace({
         handleSaveZone(groupId, { title: nextLabel });
         return;
       }
+      recordGroupDelta(groupId, { label: nextLabel });
       const nextGroups = groupsRef.current.map((group) =>
         group.id === groupId ? { ...group, label: nextLabel } : group,
       );
       groupsRef.current = nextGroups;
       setGroups(nextGroups);
-      persistLayout(
-        geometriesRef.current,
-        nextGroups,
-        viewportRef.current,
-        lensRef.current,
-      );
+      persistLayout();
     },
-    [activeZonesById, handleSaveZone, persistLayout, readOnly],
+    [
+      activeZonesById,
+      handleSaveZone,
+      persistLayout,
+      readOnly,
+      recordGroupDelta,
+    ],
   );
 
   const handleDeleteEmptyGroup = useCallback(
     (groupId: string) => {
       if (readOnly) return;
       const target = groupsRef.current.find((group) => group.id === groupId);
-      if (!target || (target.nodeIds && target.nodeIds.length > 0)) return;
+      if (!target || safeStringArray(target.nodeIds).length > 0) return;
+      recordGroupDelta(groupId, { deleted: true });
       const nextGroups = groupsRef.current.filter(
         (group) => group.id !== groupId,
       );
       groupsRef.current = nextGroups;
       setGroups(nextGroups);
-      persistLayout(
-        geometriesRef.current,
-        nextGroups,
-        viewportRef.current,
-        lensRef.current,
-      );
+      persistLayout();
     },
-    [persistLayout, readOnly],
+    [persistLayout, readOnly, recordGroupDelta],
   );
 
   const handleAutoArrange = useCallback(
@@ -1968,19 +2677,35 @@ function OpsCanvasWorkspace({
         stageSize,
         104,
       );
+      for (const [id, geom] of arranged.entries()) {
+        bumpNodeOpGen(id);
+        recordNodeDelta(id, geom.x, geom.y);
+      }
+      geometriesRef.current = arranged;
       setGeometries(arranged);
       flyViewportTo(nextViewport);
-      persistLayout(arranged, groupsRef.current, nextViewport, nextLens);
+      persistLayout();
     },
-    [conflicts, edges, flyViewportTo, nodes, persistLayout, stageSize],
+    [
+      bumpNodeOpGen,
+      conflicts,
+      edges,
+      flyViewportTo,
+      nodes,
+      persistLayout,
+      recordNodeDelta,
+      stageSize,
+    ],
   );
 
   const handleLensChange = useCallback(
     (nextLens: OpsCanvasLens) => {
+      lensRef.current = nextLens;
+      lensDirtyVersionRef.current = bumpDeltaVersion();
       setLens(nextLens);
       handleAutoArrange(nextLens);
     },
-    [handleAutoArrange],
+    [bumpDeltaVersion, handleAutoArrange],
   );
 
   const openStandardDecisionDrawer = useCallback(
@@ -2687,16 +3412,36 @@ function OpsCanvasWorkspace({
       handleRedLightFlight();
     } else if (event.key === "ArrowLeft") {
       event.preventDefault();
-      setViewport((vp) => clampViewportForUi({ ...vp, x: vp.x + 64 }));
+      handleStageViewportChange(
+        clampViewportForUi({
+          ...viewportRef.current,
+          x: viewportRef.current.x + 64,
+        }),
+      );
     } else if (event.key === "ArrowRight") {
       event.preventDefault();
-      setViewport((vp) => clampViewportForUi({ ...vp, x: vp.x - 64 }));
+      handleStageViewportChange(
+        clampViewportForUi({
+          ...viewportRef.current,
+          x: viewportRef.current.x - 64,
+        }),
+      );
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      setViewport((vp) => clampViewportForUi({ ...vp, y: vp.y + 64 }));
+      handleStageViewportChange(
+        clampViewportForUi({
+          ...viewportRef.current,
+          y: viewportRef.current.y + 64,
+        }),
+      );
     } else if (event.key === "ArrowDown") {
       event.preventDefault();
-      setViewport((vp) => clampViewportForUi({ ...vp, y: vp.y - 64 }));
+      handleStageViewportChange(
+        clampViewportForUi({
+          ...viewportRef.current,
+          y: viewportRef.current.y - 64,
+        }),
+      );
     }
   });
 
@@ -2984,7 +3729,7 @@ function OpsCanvasWorkspace({
             onSelectNode={handleSelectNodeStable}
             onStageSizeChange={setStageSize}
             onToggleRoomPreview={handleToggleRoomPreviewStable}
-            onViewportChange={setViewport}
+            onViewportChange={handleStageViewportChange}
             projectedNodes={projectedNodes}
             readOnly={readOnly}
             reducedMotion={reducedMotion}
