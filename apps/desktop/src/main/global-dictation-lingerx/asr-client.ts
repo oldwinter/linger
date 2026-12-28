@@ -34,6 +34,7 @@ export interface GlobalDictationVoiceProfile {
 export interface GlobalDictationAsrRoute {
   readonly transcriptionDestination: GlobalDictationTranscriptionDestination;
   readonly providerLabel: string;
+  readonly providerEngine?: string;
   readonly modelId?: string;
   readonly localEndpointUrl?: string;
   readonly localApiKey?: string;
@@ -50,6 +51,7 @@ export interface GlobalDictationTranscribeResult {
   readonly language?: string;
   readonly transcriptionDestination: GlobalDictationTranscriptionDestination;
   readonly providerLabel: string;
+  readonly providerEngine?: string;
 }
 
 export interface GlobalDictationAsrClient {
@@ -166,26 +168,40 @@ export function sanitizeSpokenLanguages(
   return out;
 }
 
-export function resolveLocalAsrProviderLabel(modelId?: string): string {
+export function resolveLocalAsrProviderEngine(
+  modelId?: string,
+): string | undefined {
   const normalized = (modelId ?? "").trim().toLowerCase();
-  if (!normalized || normalized === "default") return "Local ASR";
-  if (normalized.includes("sensevoice")) return "Local ASR (SenseVoice)";
+  if (!normalized || normalized === "default") return undefined;
+  if (normalized.includes("sensevoice")) return "SenseVoice";
   if (normalized.includes("qwen3-asr") || normalized.includes("qwen3_asr")) {
-    return "Local ASR (Qwen3-ASR)";
+    return "Qwen3-ASR";
   }
-  if (normalized.includes("funasr")) return "Local ASR (FunASR)";
-  if (normalized.includes("whisper")) return "Local ASR (Whisper)";
-  if (normalized.includes("parakeet")) return "Local ASR (Parakeet)";
-  return "Local ASR";
+  if (normalized.includes("funasr")) return "FunASR";
+  if (normalized.includes("whisper")) return "Whisper";
+  if (normalized.includes("parakeet")) return "Parakeet";
+  return undefined;
+}
+
+export function resolveLocalAsrProviderLabel(modelId?: string): string {
+  const engine = resolveLocalAsrProviderEngine(modelId);
+  return engine ? `Local ASR (${engine})` : "Local ASR";
+}
+
+export function resolveCloudAsrProviderEngine(
+  speechProvider?: string,
+): string | undefined {
+  const normalized = (speechProvider ?? "").trim().toLowerCase();
+  if (normalized === "soniox") return "Soniox";
+  if (normalized && normalized !== "auto" && normalized !== "local") {
+    return normalized;
+  }
+  return undefined;
 }
 
 export function resolveCloudAsrProviderLabel(speechProvider?: string): string {
-  const normalized = (speechProvider ?? "").trim().toLowerCase();
-  if (normalized === "soniox") return "Cloud Transcription (Soniox)";
-  if (normalized && normalized !== "auto" && normalized !== "local") {
-    return `Cloud Transcription (${normalized})`;
-  }
-  return "Cloud Transcription";
+  const engine = resolveCloudAsrProviderEngine(speechProvider);
+  return engine ? `Cloud Transcription (${engine})` : "Cloud Transcription";
 }
 
 function isLoopbackUrl(raw: string): URL | null {
@@ -369,9 +385,11 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
 
     if (provider === "local") {
       const effectiveModel = profile.localModelId ?? localSidecar?.modelId;
+      const providerEngine = resolveLocalAsrProviderEngine(effectiveModel);
       return {
         transcriptionDestination: "local",
         providerLabel: resolveLocalAsrProviderLabel(effectiveModel),
+        ...(providerEngine ? { providerEngine } : {}),
         ...(effectiveModel ? { modelId: effectiveModel } : {}),
         ...(localSidecar
           ? {
@@ -387,18 +405,24 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
     if (provider === "auto" || provider === "") {
       if (localSidecar) {
         const effectiveModel = profile.localModelId ?? localSidecar.modelId;
+        const providerEngine = resolveLocalAsrProviderEngine(effectiveModel);
         return {
           transcriptionDestination: "local",
           providerLabel: resolveLocalAsrProviderLabel(effectiveModel),
+          ...(providerEngine ? { providerEngine } : {}),
           ...(effectiveModel ? { modelId: effectiveModel } : {}),
           localEndpointUrl: localSidecar.endpointUrl,
           ...(localSidecar.apiKey ? { localApiKey: localSidecar.apiKey } : {}),
         };
       }
       if (this.#options.isAirgapEnabled()) {
+        const providerEngine = resolveLocalAsrProviderEngine(
+          profile.localModelId,
+        );
         return {
           transcriptionDestination: "local",
           providerLabel: resolveLocalAsrProviderLabel(profile.localModelId),
+          ...(providerEngine ? { providerEngine } : {}),
           ...(profile.localModelId ? { modelId: profile.localModelId } : {}),
         };
       }
@@ -409,9 +433,11 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
     }
 
     // Explicit cloud provider configured (e.g. Soniox).
+    const providerEngine = resolveCloudAsrProviderEngine(provider);
     return {
       transcriptionDestination: "cloud",
       providerLabel: resolveCloudAsrProviderLabel(provider),
+      ...(providerEngine ? { providerEngine } : {}),
     };
   }
 
@@ -463,6 +489,7 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
           profile,
           "cloud",
           resolveCloudAsrProviderLabel(profile.speechProvider),
+          resolveCloudAsrProviderEngine(profile.speechProvider),
         );
       }
       return await this.#transcribeDirectLocal(request, profile, route);
@@ -481,6 +508,7 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
       profile,
       "cloud",
       route.providerLabel,
+      route.providerEngine,
     );
   }
 
@@ -671,6 +699,7 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
       ...(detectedLanguage ? { language: detectedLanguage } : {}),
       transcriptionDestination: "local",
       providerLabel: route.providerLabel,
+      ...(route.providerEngine ? { providerEngine: route.providerEngine } : {}),
     };
   }
 
@@ -679,6 +708,7 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
     profile: GlobalDictationVoiceProfile,
     destination: GlobalDictationTranscriptionDestination,
     providerLabel: string,
+    providerEngine?: string,
   ): Promise<GlobalDictationTranscribeResult> {
     const serverUrl = this.#options.getServerUrl()?.trim();
     if (!serverUrl) {
@@ -768,6 +798,7 @@ export class DefaultGlobalDictationAsrClient implements GlobalDictationAsrClient
       ...(detectedLanguage ? { language: detectedLanguage } : {}),
       transcriptionDestination: destination,
       providerLabel,
+      ...(providerEngine ? { providerEngine } : {}),
     };
   }
 }

@@ -13,6 +13,7 @@ import {
   type GlobalDictationBlockedReason,
   type GlobalDictationCopyResult,
   type GlobalDictationMode,
+  type GlobalDictationNoticeCode,
   type GlobalDictationPermissionActionResult,
   type GlobalDictationPermissionsState,
   type GlobalDictationSettings,
@@ -22,12 +23,18 @@ import {
   type GlobalDictationStopReason,
   type GlobalDictationTranscriptionDestination,
 } from "../../shared/global-dictation-api.js";
+import type { LanguageModule } from "../language.js";
 import type { Module, ModuleContext } from "../modules.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import {
   GlobalDictationAsrError,
   type GlobalDictationAsrClient,
 } from "./asr-client.js";
+import {
+  AudioCaptureError,
+  type GlobalDictationAudioCapture,
+  type GlobalDictationAudioCaptureSession,
+} from "./audio-capture.js";
 import type {
   GlobalDictationCapsulePayload,
   GlobalDictationCapsuleView,
@@ -49,21 +56,7 @@ import {
 
 const ELAPSED_TICK_MS = 1_000;
 
-export interface GlobalDictationAudioCaptureSession {
-  stop(): Promise<Buffer | null>;
-  cancel(): void | Promise<void>;
-  /** Optional bounded promise resolving once the recorder process has exited. */
-  waitForExit?(): Promise<void>;
-}
-
-export interface GlobalDictationAudioCapture {
-  start(options: {
-    readonly onPartialAudio?: (wavChunk: Buffer, elapsedMs: number) => void;
-    readonly shouldSamplePartial?: () => boolean;
-    readonly onError?: (error: Error) => void;
-    readonly signal: AbortSignal;
-  }): Promise<GlobalDictationAudioCaptureSession>;
-}
+export type { GlobalDictationAudioCapture, GlobalDictationAudioCaptureSession };
 
 export interface GlobalDictationMeetingRecordingMonitor {
   isMeetingRecordingActive(): boolean;
@@ -145,6 +138,56 @@ function defaultPermissionState(
   };
 }
 
+function isNoAudioInputDeviceError(error: unknown): boolean {
+  if (error instanceof AudioCaptureError) {
+    return error.code === "no_audio_input_device";
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { readonly code?: unknown }).code === "no_audio_input_device"
+  );
+}
+
+function noticeCodeForBlockedReason(
+  reason: GlobalDictationBlockedReason,
+): GlobalDictationNoticeCode {
+  switch (reason) {
+    case "meeting_recording_active":
+      return "meeting_recording_active";
+    case "secure_text_field":
+      return "secure_text_field";
+    case "accessibility_permission_missing":
+      return "accessibility_permission_missing";
+    case "microphone_permission_missing":
+      return "microphone_permission_missing";
+    case "no_audio_input_device":
+      return "no_audio_input_device";
+    case "focus_lost":
+      return "focus_lost";
+    case "no_editable_target":
+      return "no_editable_target";
+    case "clipboard_preserve_failed":
+      return "clipboard_preserve_failed";
+    case "injection_failed":
+      return "injection_failed";
+    case "max_duration_reached":
+      return "max_duration_reached";
+    case "shortcut_reserved":
+    case "shortcut_conflict":
+      return "shortcut_conflict";
+    case "asr_unavailable":
+      return "asr_unavailable";
+    case "airgap_cloud_blocked":
+      return "airgap_cloud_blocked";
+    default: {
+      const _exhaustive: never = reason;
+      return _exhaustive;
+    }
+  }
+}
+
 export class GlobalDictationController implements Module {
   readonly name = "GlobalDictation";
   readonly dependsOn: readonly string[] = [];
@@ -184,10 +227,14 @@ export class GlobalDictationController implements Module {
   #previewExpanded = false;
   #transcriptionDestination: GlobalDictationTranscriptionDestination = "local";
   #providerLabel = "Local ASR";
+  #providerEngine: string | null = null;
   #elapsedMs = 0;
   #blockedReason: GlobalDictationBlockedReason | null = null;
   #stopReason: GlobalDictationStopReason | null = null;
+  #noticeCode: GlobalDictationNoticeCode | null = null;
   #noticeMessage: string | null = null;
+  #capsuleVisible = false;
+  #escapeHookRegistered = false;
   #disposed = false;
 
   constructor(options: GlobalDictationControllerOptions) {
@@ -233,18 +280,31 @@ export class GlobalDictationController implements Module {
       }),
     );
 
+    const languageModule = this.#optionalLanguageModule(ctx);
+    if (languageModule) {
+      this.#capsuleView?.setLanguage?.(languageModule.current());
+    }
+    this.#unsubscribe.push(
+      ctx.bus.on("language.changed", (language) => {
+        this.#capsuleView?.setLanguage?.(language);
+      }),
+    );
+
     if (this.#settings.enabled) {
       this.#state = this.#meetingRecordingActive ? "blocked" : "idle";
       this.#blockedReason = this.#meetingRecordingActive
         ? "meeting_recording_active"
         : null;
-      this.#noticeMessage = this.#meetingRecordingActive
-        ? "Global dictation is paused while a meeting recording is active."
-        : null;
+      this.#setNotice(
+        this.#meetingRecordingActive ? "meeting_recording_active" : null,
+        this.#meetingRecordingActive
+          ? "Global dictation is paused while a meeting recording is active."
+          : null,
+      );
     } else {
       this.#state = "disabled";
       this.#blockedReason = null;
-      this.#noticeMessage = null;
+      this.#setNotice(null, null);
     }
 
     await this.#refreshRouteMetadata().catch(() => undefined);
@@ -279,10 +339,12 @@ export class GlobalDictationController implements Module {
     this.#previewExpanded = false;
     this.#elapsedMs = 0;
     this.#blockedReason = null;
-    this.#noticeMessage = null;
+    this.#setNotice(null, null);
     this.#state = this.#settings.enabled ? "idle" : "disabled";
+    this.#capsuleVisible = false;
     this.#capsuleView?.hide();
     this.#capsuleView?.destroy();
+    this.#syncEscapeHook();
     this.#emitState();
   }
 
@@ -333,19 +395,21 @@ export class GlobalDictationController implements Module {
       this.#previewExpanded = false;
       this.#elapsedMs = 0;
       this.#blockedReason = null;
-      this.#noticeMessage = null;
+      this.#setNotice(null, null);
       this.#state = "disabled";
-      this.#capsuleView?.hide();
+      this.#hideCapsule();
     } else if (!wasEnabled && nextEnabled) {
       if (this.#isMeetingRecordingActiveNow()) {
         this.#state = "blocked";
         this.#blockedReason = "meeting_recording_active";
-        this.#noticeMessage =
-          "Global dictation is paused while a meeting recording is active.";
+        this.#setNotice(
+          "meeting_recording_active",
+          "Global dictation is paused while a meeting recording is active.",
+        );
       } else {
         this.#state = "idle";
         this.#blockedReason = null;
-        this.#noticeMessage = null;
+        this.#setNotice(null, null);
       }
       void this.#refreshRouteMetadata().catch(() => undefined);
     }
@@ -383,15 +447,17 @@ export class GlobalDictationController implements Module {
       previewExpanded: this.#previewExpanded,
       transcriptionDestination: this.#transcriptionDestination,
       providerLabel: this.#providerLabel,
+      providerEngine: this.#providerEngine,
       elapsedMs: this.#elapsedMs,
       maxDurationMs: this.#maxDurationMs,
       hasLastDictation: this.#memoryBuffer.hasValue(),
       lastDictationCharCount: this.#memoryBuffer.charCount(),
       blockedReason: this.#blockedReason,
       stopReason: this.#stopReason,
+      noticeCode: this.#noticeCode,
       noticeMessage: this.#noticeMessage,
       permissions,
-      capsuleVisible: this.#capsuleView?.isVisible() ?? false,
+      capsuleVisible: this.#isCapsuleVisible(),
       updatedAtMs: this.#now(),
     };
   }
@@ -401,11 +467,13 @@ export class GlobalDictationController implements Module {
     this.#shortcutConflict = conflict;
     if (this.#settings.enabled && conflict && this.#state === "idle") {
       this.#blockedReason = "shortcut_conflict";
-      this.#noticeMessage =
-        "The configured global dictation shortcut conflicts with another binding.";
+      this.#setNotice(
+        "shortcut_conflict",
+        "The configured global dictation shortcut conflicts with another binding.",
+      );
     } else if (!conflict && this.#blockedReason === "shortcut_conflict") {
       this.#blockedReason = null;
-      this.#noticeMessage = null;
+      this.#setNotice(null, null);
     }
     this.#emitState();
   }
@@ -422,8 +490,10 @@ export class GlobalDictationController implements Module {
         this.#previewText = "";
         this.#state = "blocked";
         this.#blockedReason = "meeting_recording_active";
-        this.#noticeMessage =
-          "Global dictation paused because a meeting recording started.";
+        this.#setNotice(
+          "meeting_recording_started",
+          "Global dictation paused because a meeting recording started.",
+        );
         this.#syncCapsule("update");
         this.#emitState();
         this.#ctx?.log.info("global_dictation.preempted_by_meeting", {
@@ -434,8 +504,11 @@ export class GlobalDictationController implements Module {
       if (this.#settings.enabled && changed) {
         this.#state = "blocked";
         this.#blockedReason = "meeting_recording_active";
-        this.#noticeMessage =
-          "Global dictation is paused while a meeting recording is active.";
+        this.#setNotice(
+          "meeting_recording_active",
+          "Global dictation is paused while a meeting recording is active.",
+        );
+        this.#syncCapsule("update");
         this.#emitState();
       }
       return;
@@ -449,8 +522,8 @@ export class GlobalDictationController implements Module {
     ) {
       this.#state = "idle";
       this.#blockedReason = null;
-      this.#noticeMessage = null;
-      this.#capsuleView?.hide();
+      this.#setNotice(null, null);
+      this.#hideCapsule();
       this.#emitState();
     }
   }
@@ -540,17 +613,109 @@ export class GlobalDictationController implements Module {
       "user_escape" | "disabled" | "disposed"
     > = "user_escape",
   ): Promise<GlobalDictationActionResult> {
+    const hadActiveSession = this.#activeSession !== null;
     this.#abortActiveSession(reason);
     this.#previewText = "";
     this.#elapsedMs = 0;
-    this.#blockedReason = null;
-    this.#noticeMessage =
-      reason === "user_escape" ? "Dictation cancelled." : null;
-    this.#state = this.#settings.enabled ? "idle" : "disabled";
-    this.#capsuleView?.hide();
+    if (
+      reason === "user_escape" &&
+      !hadActiveSession &&
+      this.#settings.enabled &&
+      this.#isMeetingRecordingActiveNow()
+    ) {
+      this.#state = "blocked";
+      this.#blockedReason = "meeting_recording_active";
+      this.#setNotice(
+        "meeting_recording_active",
+        "Global dictation is paused while a meeting recording is active.",
+      );
+    } else {
+      this.#blockedReason = null;
+      this.#setNotice(
+        reason === "user_escape" ? "dictation_cancelled" : null,
+        reason === "user_escape" ? "Dictation cancelled." : null,
+      );
+      this.#state = this.#settings.enabled ? "idle" : "disabled";
+    }
+    this.#hideCapsule();
     this.#emitState();
     await this.#awaitPendingTeardowns();
     return { ok: true, state: this.getState() };
+  }
+
+  /**
+   * Called by the Electron capsule host when the overlay window closes or its
+   * renderer exits unexpectedly so active dictation work is aborted cleanly
+   * without double-closing the window and the temporary Escape shortcut is
+   * released.
+   */
+  handleCapsuleClosed(): void {
+    this.#capsuleVisible = false;
+    if (this.#disposed) {
+      this.#syncEscapeHook();
+      return;
+    }
+
+    const hasActiveWork =
+      this.#activeSession !== null ||
+      this.#state === "listening" ||
+      this.#state === "transcribing" ||
+      this.#state === "injecting";
+    if (hasActiveWork) {
+      this.#abortActiveSession("user_escape");
+      this.#previewText = "";
+      this.#elapsedMs = 0;
+      if (this.#settings.enabled && this.#isMeetingRecordingActiveNow()) {
+        this.#state = "blocked";
+        this.#blockedReason = "meeting_recording_active";
+        this.#setNotice(
+          "meeting_recording_active",
+          "Global dictation is paused while a meeting recording is active.",
+        );
+      } else {
+        this.#blockedReason = null;
+        this.#setNotice("dictation_cancelled", "Dictation cancelled.");
+        this.#state = this.#settings.enabled ? "idle" : "disabled";
+      }
+    }
+
+    this.#syncEscapeHook();
+    this.#emitState();
+  }
+
+  /**
+   * Called by the Electron capsule host when the native overlay window hides
+   * or reappears without closing (for example across desktop space switches).
+   * Transient hides release the Escape hook for non-active fallback/blocked
+   * capsules without aborting active dictation work, and native re-shows
+   * resynchronize visibility, latest state payload, and Escape.
+   */
+  handleCapsuleVisibilityChanged(visible: boolean): void {
+    if (this.#disposed) {
+      this.#capsuleVisible = false;
+      this.#syncEscapeHook();
+      return;
+    }
+
+    if (!visible) {
+      this.#capsuleVisible = false;
+      this.#syncEscapeHook();
+      this.#emitState();
+      return;
+    }
+
+    if (!this.#capsuleAllowedForCurrentState()) {
+      this.#hideCapsule();
+      this.#emitState();
+      return;
+    }
+
+    this.#capsuleVisible = Boolean(this.#capsuleView?.isVisible());
+    this.#syncCapsule("update");
+    if (!this.#capsuleView) {
+      this.#syncEscapeHook();
+    }
+    this.#emitState();
   }
 
   async copyLastDictation(): Promise<GlobalDictationCopyResult> {
@@ -568,8 +733,10 @@ export class GlobalDictationController implements Module {
     if (this.#state === "fallback_memory_only") {
       this.#state = this.#settings.enabled ? "idle" : "disabled";
       this.#blockedReason = null;
-      this.#noticeMessage = null;
-      this.#capsuleView?.hide();
+      this.#setNotice(null, null);
+      this.#hideCapsule();
+    } else if (this.#isCapsuleVisible()) {
+      this.#syncCapsule("update");
     }
     this.#emitState();
     return this.getState();
@@ -578,7 +745,7 @@ export class GlobalDictationController implements Module {
   setPreviewExpanded(expanded: boolean): GlobalDictationStateSnapshot {
     this.#previewExpanded = Boolean(expanded);
     this.#capsuleView?.setExpanded(this.#previewExpanded);
-    if (this.#capsuleView?.isVisible()) {
+    if (this.#isCapsuleVisible()) {
       this.#syncCapsule("update");
     }
     this.#emitState();
@@ -652,6 +819,15 @@ export class GlobalDictationController implements Module {
     };
   }
 
+  #optionalLanguageModule(ctx: ModuleContext): LanguageModule | undefined {
+    try {
+      return ctx.get<LanguageModule>("Language");
+    } catch {
+      // Language module may be absent in isolated controller tests.
+      return undefined;
+    }
+  }
+
   #syncGlobalShortcutModule(): void {
     if (!this.#ctx) return;
     try {
@@ -668,6 +844,7 @@ export class GlobalDictationController implements Module {
       const route = await this.#asrClient.resolveRoute(signal);
       this.#transcriptionDestination = route.transcriptionDestination;
       this.#providerLabel = route.providerLabel;
+      this.#providerEngine = route.providerEngine ?? null;
     } catch {
       // Keep last known honest destination metadata.
     }
@@ -689,8 +866,10 @@ export class GlobalDictationController implements Module {
       this.#state = "blocked";
       this.#blockedReason = "meeting_recording_active";
       this.#stopReason = null;
-      this.#noticeMessage =
-        "Global dictation is paused while a meeting recording is active.";
+      this.#setNotice(
+        "meeting_recording_active",
+        "Global dictation is paused while a meeting recording is active.",
+      );
       this.#syncCapsule("show");
       this.#emitState();
       this.#ctx?.log.info("global_dictation.blocked", {
@@ -701,7 +880,7 @@ export class GlobalDictationController implements Module {
         ok: false,
         state: this.getState(),
         blockedReason: "meeting_recording_active",
-        error: this.#noticeMessage,
+        error: this.#noticeMessage!,
       };
     }
 
@@ -715,15 +894,17 @@ export class GlobalDictationController implements Module {
       this.#state = "blocked";
       this.#blockedReason = "microphone_permission_missing";
       this.#stopReason = null;
-      this.#noticeMessage =
-        "Grant Microphone permission in System Settings to use Global Dictation.";
+      this.#setNotice(
+        "microphone_permission_missing",
+        "Grant Microphone permission in System Settings to use Global Dictation.",
+      );
       this.#syncCapsule("show");
       this.#emitState();
       return {
         ok: false,
         state: this.getState(),
         blockedReason: "microphone_permission_missing",
-        error: this.#noticeMessage,
+        error: this.#noticeMessage!,
       };
     }
 
@@ -742,7 +923,7 @@ export class GlobalDictationController implements Module {
     this.#elapsedMs = 0;
     this.#blockedReason = null;
     this.#stopReason = null;
-    this.#noticeMessage = null;
+    this.#setNotice(null, null);
     this.#state = "listening";
 
     await this.#refreshRouteMetadata(abortController.signal);
@@ -756,24 +937,22 @@ export class GlobalDictationController implements Module {
       this.#abortActiveSession("meeting_recording_active");
       this.#state = "blocked";
       this.#blockedReason = "meeting_recording_active";
-      this.#noticeMessage =
-        "Global dictation paused because a meeting recording started.";
+      this.#setNotice(
+        "meeting_recording_started",
+        "Global dictation paused because a meeting recording started.",
+      );
       this.#syncCapsule("show");
       this.#emitState();
       return {
         ok: false,
         state: this.getState(),
         blockedReason: "meeting_recording_active",
-        error: this.#noticeMessage,
+        error: this.#noticeMessage!,
       };
     }
 
-    // Register Esc cancel hook while session is active.
-    this.#escapeHook?.register(() => {
-      if (this.#activeSession === session) {
-        void this.cancelSession("user_escape");
-      }
-    });
+    // Register Esc cancel/dismissal hook while session or capsule is active.
+    this.#syncEscapeHook();
 
     // Guard 1: Hard 5-minute auto-circuit-breaker timer.
     session.circuitTimer = setTimeout(() => {
@@ -796,6 +975,7 @@ export class GlobalDictationController implements Module {
     }, ELAPSED_TICK_MS);
 
     let startFailed = false;
+    let startError: unknown;
     const startPromise = (async (): Promise<void> => {
       try {
         const startedCapture = await this.#audioCapture.start({
@@ -821,14 +1001,19 @@ export class GlobalDictationController implements Module {
             }
             void this.#handlePartialAudio(session, wavChunk);
           },
-          onError: () => {
+          onError: (error) => {
             if (this.#activeSession !== session) return;
+            this.#ctx?.log.warn("global_dictation.audio_capture_error", {
+              error: error.message,
+            });
             this.#abortActiveSession("error");
             this.#previewText = "";
             this.#state = "blocked";
             this.#blockedReason = "asr_unavailable";
-            this.#noticeMessage =
-              "Microphone audio capture stopped unexpectedly.";
+            this.#setNotice(
+              "audio_capture_stopped",
+              "Microphone audio capture stopped unexpectedly.",
+            );
             this.#syncCapsule("update");
             this.#emitState();
           },
@@ -840,7 +1025,13 @@ export class GlobalDictationController implements Module {
           return;
         }
         session.capture = startedCapture;
-      } catch {
+      } catch (error) {
+        if (!abortController.signal.aborted) {
+          this.#ctx?.log.warn("global_dictation.audio_capture_start_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        startError = error;
         startFailed = true;
       }
     })();
@@ -862,15 +1053,32 @@ export class GlobalDictationController implements Module {
     if (startFailed || !session.capture) {
       this.#abortActiveSession("error");
       this.#state = "blocked";
-      this.#blockedReason = "microphone_permission_missing";
-      this.#noticeMessage = "Could not start microphone capture.";
+      if (isNoAudioInputDeviceError(startError)) {
+        this.#blockedReason = "no_audio_input_device";
+        this.#setNotice(
+          "no_audio_input_device",
+          "No microphone detected. Connect or enable an audio input device in system sound settings and try again.",
+        );
+      } else if (perms.microphone !== "granted") {
+        this.#blockedReason = "microphone_permission_missing";
+        this.#setNotice(
+          "microphone_permission_missing",
+          "Grant Microphone permission in System Settings to use Global Dictation.",
+        );
+      } else {
+        this.#blockedReason = "asr_unavailable";
+        this.#setNotice(
+          "audio_capture_start_failed",
+          "Could not start microphone capture.",
+        );
+      }
       this.#syncCapsule("show");
       this.#emitState();
       return {
         ok: false,
         state: this.getState(),
-        blockedReason: "microphone_permission_missing",
-        error: this.#noticeMessage,
+        blockedReason: this.#blockedReason,
+        error: this.#noticeMessage ?? "Could not start microphone capture.",
       };
     }
 
@@ -915,6 +1123,7 @@ export class GlobalDictationController implements Module {
       }
       this.#transcriptionDestination = result.transcriptionDestination;
       this.#providerLabel = result.providerLabel;
+      this.#providerEngine = result.providerEngine ?? null;
       if (result.text) {
         this.#previewText = result.text;
       }
@@ -940,7 +1149,6 @@ export class GlobalDictationController implements Module {
     }
     session.finalizing = true;
     this.#clearSessionTimers(session);
-    this.#escapeHook?.unregister();
     this.#stopReason = reason;
     this.#elapsedMs = Math.min(
       this.#maxDurationMs,
@@ -961,18 +1169,21 @@ export class GlobalDictationController implements Module {
           this.#teardownCaptureSession(session.capture),
         );
       }
-      if (this.#activeSession === session) {
-        this.#activeSession = null;
+      if (this.#activeSession !== session) {
+        return { ok: false, state: this.getState() };
       }
+      this.#activeSession = null;
       this.#previewText = "";
       this.#state = this.#settings.enabled ? "idle" : "disabled";
       this.#blockedReason =
         reason === "max_duration_reached" ? "max_duration_reached" : null;
-      this.#noticeMessage =
+      this.#setNotice(
+        reason === "max_duration_reached" ? "max_duration_reached" : null,
         reason === "max_duration_reached"
           ? "Dictation stopped automatically after the 5-minute limit."
-          : null;
-      this.#capsuleView?.hide();
+          : null,
+      );
+      this.#hideCapsule();
       this.#emitState();
       return { ok: true, state: this.getState() };
     }
@@ -1008,15 +1219,17 @@ export class GlobalDictationController implements Module {
         this.#previewText = "";
         this.#state = "blocked";
         this.#blockedReason = "meeting_recording_active";
-        this.#noticeMessage =
-          "Global dictation paused because a meeting recording started.";
+        this.#setNotice(
+          "meeting_recording_started",
+          "Global dictation paused because a meeting recording started.",
+        );
         this.#syncCapsule("update");
         this.#emitState();
         return {
           ok: false,
           state: this.getState(),
           blockedReason: "meeting_recording_active",
-          error: this.#noticeMessage,
+          error: this.#noticeMessage!,
         };
       }
 
@@ -1035,6 +1248,7 @@ export class GlobalDictationController implements Module {
           }
           this.#transcriptionDestination = result.transcriptionDestination;
           this.#providerLabel = result.providerLabel;
+          this.#providerEngine = result.providerEngine ?? null;
           finalText = result.text.trim();
         } catch (error) {
           if (
@@ -1052,17 +1266,21 @@ export class GlobalDictationController implements Module {
           this.#previewText = "";
           this.#state = "blocked";
           this.#blockedReason = blockedReason;
-          this.#noticeMessage =
+          this.#setNotice(
+            blockedReason === "airgap_cloud_blocked"
+              ? "airgap_cloud_blocked"
+              : "asr_unavailable",
             error instanceof GlobalDictationAsrError
               ? error.message
-              : "Speech transcription failed.";
+              : "Speech transcription failed.",
+          );
           this.#syncCapsule("update");
           this.#emitState();
           return {
             ok: false,
             state: this.getState(),
             blockedReason,
-            error: this.#noticeMessage,
+            error: this.#noticeMessage!,
           };
         }
       }
@@ -1077,11 +1295,13 @@ export class GlobalDictationController implements Module {
       this.#state = this.#settings.enabled ? "idle" : "disabled";
       this.#blockedReason =
         reason === "max_duration_reached" ? "max_duration_reached" : null;
-      this.#noticeMessage =
+      this.#setNotice(
+        reason === "max_duration_reached" ? "max_duration_reached" : null,
         reason === "max_duration_reached"
           ? "Dictation stopped automatically after the 5-minute limit."
-          : null;
-      this.#capsuleView?.hide();
+          : null,
+      );
+      this.#hideCapsule();
       this.#emitState();
       return { ok: true, state: this.getState() };
     }
@@ -1097,11 +1317,15 @@ export class GlobalDictationController implements Module {
       this.#state = this.#settings.enabled ? "idle" : "disabled";
       this.#blockedReason =
         reason === "max_duration_reached" ? "max_duration_reached" : null;
-      this.#noticeMessage =
+      this.#setNotice(
+        reason === "max_duration_reached"
+          ? "test_dictation_max_duration"
+          : "test_dictation_finished",
         reason === "max_duration_reached"
           ? "Test dictation stopped automatically after the 5-minute limit."
-          : "Test dictation finished. Copy your last dictation if needed.";
-      this.#capsuleView?.hide();
+          : "Test dictation finished. Copy your last dictation if needed.",
+      );
+      this.#hideCapsule();
       this.#emitState();
       return {
         ok: true,
@@ -1117,12 +1341,14 @@ export class GlobalDictationController implements Module {
         finalText,
         "no_editable_target",
         "Auto-insert is off. Copy your last dictation when ready.",
+        "auto_inject_disabled",
       );
     }
 
     // Guard 3 & Guard 4: Verify permissions and probe focused field fail-closed
     // BEFORE invoking text injection.
     this.#state = "injecting";
+    this.#syncCapsule("update");
     this.#emitState();
 
     const perms = defaultPermissionState(
@@ -1135,6 +1361,7 @@ export class GlobalDictationController implements Module {
         finalText,
         "accessibility_permission_missing",
         "Grant Accessibility permission in System Settings to insert text directly, or copy your last dictation.",
+        "accessibility_permission_missing",
       );
     }
 
@@ -1172,6 +1399,7 @@ export class GlobalDictationController implements Module {
         finalText,
         "secure_text_field",
         "Password or secure input field detected. Text was not typed; copy your last dictation manually if needed.",
+        "secure_text_field",
       );
     }
 
@@ -1180,6 +1408,7 @@ export class GlobalDictationController implements Module {
         finalText,
         "accessibility_permission_missing",
         "Grant Accessibility permission in System Settings to insert text directly, or copy your last dictation.",
+        "accessibility_permission_missing",
       );
     }
 
@@ -1188,6 +1417,7 @@ export class GlobalDictationController implements Module {
         finalText,
         "focus_lost",
         "Target window lost focus. Copy your last dictation from memory.",
+        "focus_lost",
       );
     }
 
@@ -1196,6 +1426,7 @@ export class GlobalDictationController implements Module {
         finalText,
         "no_editable_target",
         "No editable text field was detected. Copy your last dictation from memory.",
+        "no_editable_target",
       );
     }
 
@@ -1242,6 +1473,7 @@ export class GlobalDictationController implements Module {
         finalText,
         injectResult.reason,
         `${injectResult.message} Copy your last dictation from memory.`,
+        noticeCodeForBlockedReason(injectResult.reason),
       );
     }
 
@@ -1257,12 +1489,19 @@ export class GlobalDictationController implements Module {
         reason: "post_paste_restore_failed",
       });
     }
-    this.#noticeMessage = injectResult.clipboardRestoreFailed
-      ? "Inserted text, but could not restore your previous clipboard contents."
-      : reason === "max_duration_reached"
-        ? "Dictation stopped automatically after the 5-minute limit and inserted your text."
-        : null;
-    this.#capsuleView?.hide();
+    this.#setNotice(
+      injectResult.clipboardRestoreFailed
+        ? "clipboard_restore_failed"
+        : reason === "max_duration_reached"
+          ? "max_duration_reached"
+          : null,
+      injectResult.clipboardRestoreFailed
+        ? "Inserted text, but could not restore your previous clipboard contents."
+        : reason === "max_duration_reached"
+          ? "Dictation stopped automatically after the 5-minute limit and inserted your text."
+          : null,
+    );
+    this.#hideCapsule();
     this.#emitState();
     this.#ctx?.log.info("global_dictation.injected", {
       char_count: finalText.length,
@@ -1277,6 +1516,7 @@ export class GlobalDictationController implements Module {
     finalText: string,
     blockedReason: GlobalDictationBlockedReason,
     noticeMessage: string,
+    noticeCode: GlobalDictationNoticeCode,
   ): GlobalDictationActionResult {
     this.#activeSession = null;
     // Clear live preview text so broadcast status events NEVER expose the raw
@@ -1288,7 +1528,7 @@ export class GlobalDictationController implements Module {
     });
     this.#state = "fallback_memory_only";
     this.#blockedReason = blockedReason;
-    this.#noticeMessage = noticeMessage;
+    this.#setNotice(noticeCode, noticeMessage);
     this.#syncCapsule("show");
     this.#emitState();
     this.#ctx?.log.info("global_dictation.memory_fallback", {
@@ -1344,7 +1584,7 @@ export class GlobalDictationController implements Module {
   #abortActiveSession(reason: GlobalDictationStopReason): void {
     const session = this.#activeSession;
     this.#activeSession = null;
-    this.#escapeHook?.unregister();
+    this.#syncEscapeHook();
     if (!session) return;
     this.#clearSessionTimers(session);
     this.#stopReason = reason;
@@ -1381,6 +1621,53 @@ export class GlobalDictationController implements Module {
     }
   }
 
+  #setNotice(
+    code: GlobalDictationNoticeCode | null,
+    message: string | null,
+  ): void {
+    this.#noticeCode = code;
+    this.#noticeMessage = message;
+  }
+
+  #capsuleAllowedForCurrentState(): boolean {
+    if (this.#activeSession !== null) return true;
+    return (
+      this.#state === "listening" ||
+      this.#state === "transcribing" ||
+      this.#state === "injecting" ||
+      this.#state === "fallback_memory_only" ||
+      this.#state === "blocked"
+    );
+  }
+
+  #isCapsuleVisible(): boolean {
+    return this.#capsuleVisible && Boolean(this.#capsuleView?.isVisible());
+  }
+
+  #hideCapsule(): void {
+    this.#capsuleVisible = false;
+    this.#capsuleView?.hide();
+    this.#syncEscapeHook();
+  }
+
+  #syncEscapeHook(): void {
+    if (!this.#escapeHook) return;
+    const shouldBeRegistered =
+      !this.#disposed &&
+      (this.#activeSession !== null || this.#isCapsuleVisible());
+    if (shouldBeRegistered && !this.#escapeHookRegistered) {
+      this.#escapeHookRegistered = true;
+      this.#escapeHook.register(() => {
+        if (this.#activeSession !== null || this.#isCapsuleVisible()) {
+          void this.cancelSession("user_escape");
+        }
+      });
+    } else if (!shouldBeRegistered && this.#escapeHookRegistered) {
+      this.#escapeHookRegistered = false;
+      this.#escapeHook.unregister();
+    }
+  }
+
   #syncCapsule(action: "show" | "update"): void {
     if (!this.#capsuleView) return;
     const active = this.#activeSession;
@@ -1394,18 +1681,22 @@ export class GlobalDictationController implements Module {
       expanded: this.#previewExpanded,
       transcriptionDestination: this.#transcriptionDestination,
       providerLabel: this.#providerLabel,
+      providerEngine: this.#providerEngine,
       elapsedMs: this.#elapsedMs,
       maxDurationMs: this.#maxDurationMs,
       blockedReason: this.#blockedReason,
+      noticeCode: this.#noticeCode,
       noticeMessage: this.#noticeMessage,
       hasLastDictation: this.#memoryBuffer.hasValue(),
       testSession: active?.testSession ?? false,
     };
     if (action === "show") {
       this.#capsuleView.showInactive(payload);
-    } else if (this.#capsuleView.isVisible()) {
+      this.#capsuleVisible = this.#capsuleView.isVisible();
+    } else if (this.#isCapsuleVisible()) {
       this.#capsuleView.update(payload);
     }
+    this.#syncEscapeHook();
   }
 
   #emitState(): void {
