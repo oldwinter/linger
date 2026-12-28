@@ -3059,9 +3059,19 @@ func TestMCPClientCancelDuringWriteKeepsTransportAliveForCuaDrain(t *testing.T) 
 		}
 
 		// Start drain while writeSlot is still held by the finishing writer;
-		// end_session must wait on writeSlot rather than interleaving frames.
+		// synchronize on onWriteSlotWait to prove end_session actually queued
+		// behind writeSlot before releasing the writer.
+		drainWaiting := make(chan struct{})
+		var waitOnce sync.Once
+		client.setOnWriteSlotWait(func() { waitOnce.Do(func() { close(drainWaiting) }) })
 		drainDone := make(chan error, 1)
 		go func() { drainDone <- c.drain() }()
+
+		select {
+		case <-drainWaiting:
+		case <-time.After(5 * time.Second):
+			t.Fatal("drain did not queue on held writeSlot")
+		}
 
 		select {
 		case err := <-drainDone:
@@ -3153,7 +3163,10 @@ func TestMCPClientCancelDuringWriteKeepsTransportAliveForCuaDrain(t *testing.T) 
 			if stopCalled.Load() || client.closed() {
 				t.Fatalf("iteration %d: cancel racing completed write stopped transport", i)
 			}
-			if _, err := client.request(t.Context(), "tools/call", map[string]any{"name": "ping", "arguments": map[string]any{}}); err != nil {
+			pingCtx, pingCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			_, err = client.request(pingCtx, "tools/call", map[string]any{"name": "ping", "arguments": map[string]any{}})
+			pingCancel()
+			if err != nil {
 				t.Fatalf("iteration %d: follow-up request failed on supposedly live transport: %v", i, err)
 			}
 			if len(client.writeSlot) != 0 {
@@ -3178,6 +3191,337 @@ func (w *simultaneousCancelWriter) Write(p []byte) (int, error) {
 
 func (w *simultaneousCancelWriter) Close() error {
 	return w.dst.Close()
+}
+
+type interceptWriteCloser struct {
+	dst     io.WriteCloser
+	onWrite func(dst io.WriteCloser, p []byte) (int, error)
+}
+
+func (w *interceptWriteCloser) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		return w.onWrite(w.dst, p)
+	}
+	return w.dst.Write(p)
+}
+
+func (w *interceptWriteCloser) Close() error {
+	return w.dst.Close()
+}
+
+func TestMCPClientCancelBeforeWriteStartsPreventsPostCancelWrite(t *testing.T) {
+	t.Parallel()
+
+	var clickWrites atomic.Int32
+	enteredBeforeWrite := make(chan struct{})
+	var enteredOnce sync.Once
+	releaseBeforeWrite := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseBeforeWrite) }) })
+
+	client, stopCalled, _ := newInProcessCuaFixtureClient(
+		t,
+		func(dst io.WriteCloser) io.WriteCloser {
+			return &interceptWriteCloser{
+				dst: dst,
+				onWrite: func(inner io.WriteCloser, p []byte) (int, error) {
+					if strings.Contains(string(p), `"name":"click"`) {
+						clickWrites.Add(1)
+					}
+					return inner.Write(p)
+				},
+			}
+		},
+		nil,
+		nil,
+		nil,
+	)
+
+	client.setBeforeWrite(func() {
+		enteredOnce.Do(func() { close(enteredBeforeWrite) })
+		<-releaseBeforeWrite
+	})
+
+	journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{journal: journal, operations: map[*operation]bool{}}
+	op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+	c := &cuaSession{
+		op:           op,
+		client:       client,
+		label:        "pre-write-cancel",
+		permitted:    true,
+		started:      true,
+		desktopCheck: func() error { return nil },
+	}
+	op.cua = c
+
+	ctx, cancel := context.WithCancel(t.Context())
+	callDone := make(chan error, 1)
+	go func() {
+		_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
+		callDone <- callErr
+	}()
+
+	select {
+	case <-enteredBeforeWrite:
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer goroutine did not reach pre-write checkpoint")
+	}
+
+	// Cancel after writer spawn but before stdin.Write starts.
+	cancel()
+
+	select {
+	case err := <-callDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("call err = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, errOutcomeUnknown) {
+			t.Fatalf("pre-write cancel must not report errOutcomeUnknown: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pre-write cancel blocked on paused writer goroutine")
+	}
+
+	if journal.blocked() {
+		t.Fatal("pre-write cancel blocked action journal despite zero bytes written")
+	}
+	if clickWrites.Load() != 0 {
+		t.Fatalf("clickWrites = %d before releasing writer, want 0", clickWrites.Load())
+	}
+
+	// Clear the hook and resume the aborted writer goroutine; it must observe
+	// abort under c.mu, write zero bytes, and release writeSlot cleanly.
+	client.setBeforeWrite(nil)
+	releaseOnce.Do(func() { close(releaseBeforeWrite) })
+
+	pingCtx, pingCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	_, err = client.request(pingCtx, "tools/call", map[string]any{"name": "ping", "arguments": map[string]any{}})
+	pingCancel()
+	if err != nil {
+		t.Fatalf("follow-up request failed after aborted pre-write: %v", err)
+	}
+	if clickWrites.Load() != 0 {
+		t.Fatalf("aborted writer wrote %d click frames after cancel returned", clickWrites.Load())
+	}
+	if stopCalled.Load() || !client.reusable() {
+		t.Fatalf("pre-write cancel unexpectedly stopped or tainted transport: stop=%v reusable=%v", stopCalled.Load(), client.reusable())
+	}
+	if err := c.drain(); err != nil {
+		t.Fatalf("drain after pre-write cancel failed: %v", err)
+	}
+	if journal.blocked() {
+		t.Fatal("journal remained blocked after clean drain")
+	}
+}
+
+func TestMCPClientPartialWritePreservesOutcomeUnknownAndBlocksJournal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("standalone_partial_write", func(t *testing.T) {
+		t.Parallel()
+		finishClick := make(chan struct{})
+		t.Cleanup(func() { close(finishClick) })
+
+		client, stopCalled, _ := newInProcessCuaFixtureClient(
+			t,
+			func(dst io.WriteCloser) io.WriteCloser {
+				return &interceptWriteCloser{
+					dst: dst,
+					onWrite: func(inner io.WriteCloser, p []byte) (int, error) {
+						if strings.Contains(string(p), `"name":"click"`) {
+							n, _ := inner.Write(p[:len(p)-1])
+							return n, io.ErrClosedPipe
+						}
+						return inner.Write(p)
+					},
+				}
+			},
+			nil,
+			finishClick,
+			nil,
+		)
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{op: op, client: client, label: "partial-write", desktopCheck: func() error { return nil }}
+		op.cua = c
+
+		_, callErr := c.call(t.Context(), "click", json.RawMessage(`{}`))
+		if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, io.ErrClosedPipe) {
+			t.Fatalf("partial write err = %v, want errOutcomeUnknown + ErrClosedPipe", callErr)
+		}
+		if !journal.blocked() {
+			t.Fatal("partial write falsely cleared action journal")
+		}
+		if !client.hasUnrecoverableWrite() || client.reusable() {
+			t.Fatalf("partial write did not mark transport corrupted: unrecoverable=%v reusable=%v", client.hasUnrecoverableWrite(), client.reusable())
+		}
+
+		drainErr := c.drain()
+		if !errors.Is(drainErr, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("drain after partial write err = %v, want ErrCleanupUnconfirmed", drainErr)
+		}
+		if !journal.blocked() || c.ended {
+			t.Fatalf("drain after partial write cleared state: blocked=%v ended=%v", journal.blocked(), c.ended)
+		}
+		if !stopCalled.Load() {
+			t.Fatal("drain did not close corrupted transport after partial write")
+		}
+	})
+
+	t.Run("partial_write_racing_cancel", func(t *testing.T) {
+		t.Parallel()
+		finishClick := make(chan struct{})
+		t.Cleanup(func() { close(finishClick) })
+		writeReturned := make(chan struct{})
+		var returnedOnce sync.Once
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		client, stopCalled, _ := newInProcessCuaFixtureClient(
+			t,
+			func(dst io.WriteCloser) io.WriteCloser {
+				return &interceptWriteCloser{
+					dst: dst,
+					onWrite: func(inner io.WriteCloser, p []byte) (int, error) {
+						if strings.Contains(string(p), `"name":"click"`) {
+							n, _ := inner.Write(p[:len(p)-1])
+							cancel()
+							defer returnedOnce.Do(func() { close(writeReturned) })
+							return n, io.ErrClosedPipe
+						}
+						return inner.Write(p)
+					},
+				}
+			},
+			nil,
+			finishClick,
+			nil,
+		)
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{op: op, client: client, label: "partial-cancel", desktopCheck: func() error { return nil }}
+		op.cua = c
+
+		_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
+		if !errors.Is(callErr, errOutcomeUnknown) || !errors.Is(callErr, context.Canceled) {
+			t.Fatalf("partial write racing cancel err = %v, want errOutcomeUnknown + Canceled", callErr)
+		}
+		if !journal.blocked() {
+			t.Fatal("partial write racing cancel falsely cleared action journal")
+		}
+		if client.reusable() {
+			t.Fatal("corrupted client remained reusable")
+		}
+
+		// Once the writer finishes returning (n > 0, ErrClosedPipe), the
+		// transport is marked corrupted and drain() reclaims it fail-closed.
+		select {
+		case <-writeReturned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("partial writer did not return")
+		}
+		if err := c.drain(); !errors.Is(err, mcpproxy.ErrCleanupUnconfirmed) {
+			t.Fatalf("drain after cancelled partial write err = %v, want ErrCleanupUnconfirmed", err)
+		}
+		if !journal.blocked() || c.ended || !stopCalled.Load() {
+			t.Fatalf("unexpected post-drain state: blocked=%v ended=%v stopped=%v", journal.blocked(), c.ended, stopCalled.Load())
+		}
+	})
+
+	t.Run("write_result_classification_matrix", func(t *testing.T) {
+		t.Parallel()
+		cancelledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		pipeErr := errors.New("broken pipe")
+
+		// Partial write (n > 0) with cancelled ctx preserves all three errors in both select branches.
+		partial := writeResult{n: 65536, err: pipeErr}
+		for name, got := range map[string]error{
+			"finished_with_cancelled_ctx": classifyWriteResult(cancelledCtx, partial),
+			"cancelled_branch_ready":      classifyCancelledWriteResult(cancelledCtx, partial),
+		} {
+			if !errors.Is(got, errOutcomeUnknown) || !errors.Is(got, context.Canceled) || !errors.Is(got, pipeErr) {
+				t.Fatalf("%s: got %v, want errOutcomeUnknown + Canceled + pipeErr", name, got)
+			}
+		}
+
+		// Partial write on closed transport preserves errOutcomeUnknown + ErrClosedPipe + underlying err.
+		closedPartial := classifyClosedWriteResult(partial)
+		if !errors.Is(closedPartial, errOutcomeUnknown) || !errors.Is(closedPartial, io.ErrClosedPipe) || !errors.Is(closedPartial, pipeErr) {
+			t.Fatalf("closed_partial: got %v, want errOutcomeUnknown + ErrClosedPipe + pipeErr", closedPartial)
+		}
+
+		// Zero-byte write error never fabricates errOutcomeUnknown.
+		zeroErr := writeResult{n: 0, err: pipeErr}
+		if got := classifyCancelledWriteResult(cancelledCtx, zeroErr); errors.Is(got, errOutcomeUnknown) || !errors.Is(got, context.Canceled) || !errors.Is(got, pipeErr) {
+			t.Fatalf("cancelled_zero_err: got %v, want Canceled + pipeErr without errOutcomeUnknown", got)
+		}
+		if got := classifyClosedWriteResult(zeroErr); errors.Is(got, errOutcomeUnknown) || !errors.Is(got, io.ErrClosedPipe) || !errors.Is(got, pipeErr) {
+			t.Fatalf("closed_zero_err: got %v, want ErrClosedPipe + pipeErr without errOutcomeUnknown", got)
+		}
+		if got := classifyCancelledWriteResult(cancelledCtx, writeResult{n: 10, err: nil}); got != nil {
+			t.Fatalf("cancelled_clean_write: got %v, want nil", got)
+		}
+	})
+
+	t.Run("zero_byte_write_error_does_not_block_journal", func(t *testing.T) {
+		t.Parallel()
+		client, _, _ := newInProcessCuaFixtureClient(
+			t,
+			func(dst io.WriteCloser) io.WriteCloser {
+				return &interceptWriteCloser{
+					dst: dst,
+					onWrite: func(inner io.WriteCloser, p []byte) (int, error) {
+						if strings.Contains(string(p), `"name":"click"`) {
+							return 0, io.ErrClosedPipe
+						}
+						return inner.Write(p)
+					},
+				}
+			},
+			nil,
+			nil,
+			nil,
+		)
+
+		journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &Manager{journal: journal, operations: map[*operation]bool{}}
+		op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+		c := &cuaSession{op: op, client: client, label: "zero-byte-err", desktopCheck: func() error { return nil }}
+		op.cua = c
+
+		_, callErr := c.call(t.Context(), "click", json.RawMessage(`{}`))
+		if !errors.Is(callErr, io.ErrClosedPipe) {
+			t.Fatalf("zero-byte write err = %v, want ErrClosedPipe", callErr)
+		}
+		if errors.Is(callErr, errOutcomeUnknown) {
+			t.Fatalf("zero-byte write failure must not report errOutcomeUnknown: %v", callErr)
+		}
+		if journal.blocked() {
+			t.Fatal("zero-byte write failure falsely blocked action journal")
+		}
+		if client.hasUnrecoverableWrite() {
+			t.Fatal("zero-byte write failure falsely marked transport corrupted")
+		}
+	})
 }
 
 func TestMCPClientWedgedWriteCancelRemainsUnconfirmedUntilClose(t *testing.T) {
@@ -3248,10 +3592,16 @@ func TestMCPClientWedgedWriteCancelRemainsUnconfirmedUntilClose(t *testing.T) {
 	if len(client.writeSlot) != 1 {
 		t.Fatalf("writeSlot len = %d while writer is wedged, want 1", len(client.writeSlot))
 	}
+	if !client.hasUnrecoverableWrite() || client.reusable() {
+		t.Fatalf("wedged writer state unexpected: unrecoverable=%v reusable=%v", client.hasUnrecoverableWrite(), client.reusable())
+	}
 
-	drainErr := c.drain()
+	// Production Operation close path (closeAndPool -> drain) must fail closed
+	// with ErrCleanupUnconfirmed AND reclaim the wedged child automatically
+	// without any manual client.close().
+	drainErr := c.closeAndPool()
 	if !errors.Is(drainErr, mcpproxy.ErrCleanupUnconfirmed) || !errors.Is(drainErr, context.DeadlineExceeded) {
-		t.Fatalf("drain err = %v, want ErrCleanupUnconfirmed + DeadlineExceeded", drainErr)
+		t.Fatalf("closeAndPool err = %v, want ErrCleanupUnconfirmed + DeadlineExceeded", drainErr)
 	}
 	if !journal.blocked() {
 		t.Fatal("unconfirmed drain on wedged writer unblocked journal")
@@ -3259,24 +3609,196 @@ func TestMCPClientWedgedWriteCancelRemainsUnconfirmedUntilClose(t *testing.T) {
 	if c.ended {
 		t.Fatal("unconfirmed drain marked session ended")
 	}
-
-	if err := client.close(); err != nil {
-		t.Fatalf("client.close() after wedged write failed: %v", err)
+	if c.isPooled() || m.idleCua != nil {
+		t.Fatal("wedged client must never be pooled")
 	}
 	if !stopCalled.Load() {
-		t.Fatal("client.close() did not invoke stop")
+		t.Fatal("drain did not reclaim wedged transport after cleanup timeout")
 	}
 
 	select {
 	case <-gate.writerDone:
 	case <-time.After(5 * time.Second):
-		t.Fatal("wedged writer goroutine leaked after client.close()")
+		t.Fatal("wedged writer goroutine leaked after production drain reclaim")
 	}
 	select {
 	case client.writeSlot <- struct{}{}:
 		<-client.writeSlot
 	case <-time.After(5 * time.Second):
-		t.Fatal("writeSlot remained leaked after client.close()")
+		t.Fatal("writeSlot remained leaked after production drain reclaim")
+	}
+
+	// Subsequent retryCleanup -> op.retryClose -> c.close() must fail fast
+	// without stalling for another cleanupTimeout, while keeping the journal blocked.
+	retryStart := time.Now()
+	retryErr := c.close()
+	retryElapsed := time.Since(retryStart)
+	if !errors.Is(retryErr, mcpproxy.ErrCleanupUnconfirmed) {
+		t.Fatalf("retry close err = %v, want ErrCleanupUnconfirmed", retryErr)
+	}
+	if retryElapsed >= cleanupTimeout/2 {
+		t.Fatalf("retry close stalled for %v (cleanupTimeout=%v), want fast failure", retryElapsed, cleanupTimeout)
+	}
+	if !journal.blocked() || c.ended {
+		t.Fatalf("retry close unexpectedly cleared state: blocked=%v ended=%v", journal.blocked(), c.ended)
+	}
+}
+
+func TestCuaDrainKeepsResponsiveDriverAliveAcrossTimeoutRetry(t *testing.T) {
+	// Mutates package-level cleanupTimeout; must remain non-parallel.
+	shortenForTest(t, &cleanupTimeout, 150*time.Millisecond)
+
+	clickReceived := make(chan struct{})
+	var clickOnce sync.Once
+	finishClick := make(chan struct{})
+	var finishOnce sync.Once
+	t.Cleanup(func() { finishOnce.Do(func() { close(finishClick) }) })
+
+	client, stopCalled, _ := newInProcessCuaFixtureClient(
+		t,
+		nil,
+		func() { clickOnce.Do(func() { close(clickReceived) }) },
+		finishClick,
+		nil,
+	)
+
+	journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{journal: journal, operations: map[*operation]bool{}}
+	op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+	c := &cuaSession{op: op, client: client, label: "slow-responsive-owner", desktopCheck: func() error { return nil }}
+	op.cua = c
+
+	ctx, cancel := context.WithCancel(t.Context())
+	callDone := make(chan error, 1)
+	go func() {
+		_, callErr := c.call(ctx, "click", json.RawMessage(`{}`))
+		callDone <- callErr
+	}()
+
+	select {
+	case <-clickReceived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("driver did not receive click")
+	}
+
+	cancel()
+	if err := <-callDone; !errors.Is(err, errOutcomeUnknown) {
+		t.Fatalf("call err = %v, want errOutcomeUnknown", err)
+	}
+
+	// First drain times out while the healthy driver is still returning
+	// session_cleanup_pending; drain MUST keep the transport alive for retry.
+	if err := c.drain(); !errors.Is(err, mcpproxy.ErrCleanupUnconfirmed) {
+		t.Fatalf("first drain err = %v, want ErrCleanupUnconfirmed", err)
+	}
+	if stopCalled.Load() || client.closed() {
+		t.Fatal("drain killed a responsive driver returning session_cleanup_pending")
+	}
+	if !journal.blocked() || c.ended {
+		t.Fatalf("unconfirmed drain cleared state: blocked=%v ended=%v", journal.blocked(), c.ended)
+	}
+
+	// Once the action finishes, a retry drain over the intact transport confirms cleanup.
+	finishOnce.Do(func() { close(finishClick) })
+	if err := c.drain(); err != nil {
+		t.Fatalf("retry drain after responsive action finished failed: %v", err)
+	}
+	if journal.blocked() || !c.ended {
+		t.Fatalf("confirmed retry drain did not release host: blocked=%v ended=%v", journal.blocked(), c.ended)
+	}
+}
+
+func TestCuaCloseAndPoolExcludesCancelledWedgedPreSessionClient(t *testing.T) {
+	t.Parallel()
+
+	writeBlocked := make(chan struct{})
+	var blockedOnce sync.Once
+	neverRelease := make(chan struct{})
+	var gate *gatedWriteCloser
+
+	client, stopCalled, _ := newInProcessCuaFixtureClient(
+		t,
+		func(dst io.WriteCloser) io.WriteCloser {
+			gate = newGatedWriteCloser(
+				dst,
+				func(p []byte) bool { return strings.Contains(string(p), `"name":"check_permissions"`) },
+				true,
+				func() { blockedOnce.Do(func() { close(writeBlocked) }) },
+				neverRelease,
+			)
+			return gate
+		},
+		nil,
+		nil,
+		nil,
+	)
+
+	journal, err := openJournal(filepath.Join(t.TempDir(), "action.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{journal: journal, operations: map[*operation]bool{}}
+	op := &operation{manager: m, spec: provider.OperationSpec{AgentID: "a"}, identity: mcpproxy.OperationIdentity{OperationID: "op"}}
+	c := &cuaSession{op: op, client: client, label: "pre-session-wedged", desktopCheck: func() error { return nil }}
+	op.cua = c
+
+	ctx, cancel := context.WithCancel(t.Context())
+	callDone := make(chan error, 1)
+	go func() {
+		_, callErr := c.call(ctx, checkPermissionsTool, json.RawMessage(`{}`))
+		callDone <- callErr
+	}()
+
+	select {
+	case <-writeBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("check_permissions writer did not reach wedged stdin.Write")
+	}
+
+	cancel()
+
+	select {
+	case err := <-callDone:
+		if !errors.Is(err, errOutcomeUnknown) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("check_permissions err = %v, want errOutcomeUnknown + Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel hung on wedged pre-session check_permissions write")
+	}
+
+	if c.started || c.mutated || c.unknown != nil || journal.blocked() {
+		t.Fatalf("unexpected pre-session state: started=%v mutated=%v unknown=%v blocked=%v", c.started, c.mutated, c.unknown != nil, journal.blocked())
+	}
+	if client.reusable() {
+		t.Fatal("client with wedged pre-session write must not be reusable")
+	}
+	if stopCalled.Load() {
+		t.Fatal("cancel during write stopped transport before closeAndPool")
+	}
+
+	if err := c.closeAndPool(); err != nil {
+		t.Fatalf("closeAndPool on wedged pre-session client failed: %v", err)
+	}
+	if c.isPooled() {
+		t.Fatal("wedged pre-session client was returned to idle pool")
+	}
+	m.mu.Lock()
+	pooled := m.idleCua
+	m.mu.Unlock()
+	if pooled != nil {
+		t.Fatal("Manager idleCua pool retained dirty pre-session client")
+	}
+	if !stopCalled.Load() {
+		t.Fatal("closeAndPool did not close dirty pre-session client")
+	}
+
+	select {
+	case <-gate.writerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wedged pre-session writer goroutine leaked after closeAndPool")
 	}
 }
 

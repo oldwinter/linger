@@ -5652,6 +5652,16 @@ func (c *cuaSession) drain() error {
 					c.desktop = false
 					break
 				}
+				if c.client != nil && c.client.hasUnrecoverableWrite() {
+					// A wedged or stream-corrupted write cannot deliver end_session
+					// over this stdio transport. Close the child proxy now so the
+					// blocked writer exits and future retries fail fast instead of
+					// stalling for cleanupTimeout repeatedly, while keeping cleanup
+					// unconfirmed and the action journal blocked.
+					if closeErr := c.client.close(); closeErr != nil {
+						return errors.Join(err, closeErr)
+					}
+				}
 				return err
 			}
 			*session.started = false

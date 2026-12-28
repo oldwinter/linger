@@ -33,7 +33,7 @@ func (m *Manager) checkoutIdleCua(servicePID int) (*mcpClient, bool, time.Time) 
 		entry.idle.Stop()
 	}
 	m.mu.Unlock()
-	if entry.client == nil || entry.client.closed() || (runtime.GOOS == "darwin" && servicePID > 0 && entry.servicePID != servicePID) {
+	if !entry.client.reusable() || (runtime.GOOS == "darwin" && servicePID > 0 && entry.servicePID != servicePID) {
 		if entry.client != nil {
 			_ = entry.client.close()
 		}
@@ -55,7 +55,7 @@ func (m *Manager) releaseIdleCua(client *mcpClient, servicePID int, permitted bo
 	if client == nil {
 		return nil
 	}
-	if client.closed() {
+	if !client.reusable() {
 		return client.close()
 	}
 	client.setObserve(nil)
@@ -134,7 +134,7 @@ func (c *cuaSession) closeAndPool() error {
 		c.mu.Unlock()
 		return nil
 	}
-	poolable := !hadUnknown && !c.lost && c.unknown == nil && c.op != nil && c.op.manager != nil && c.op.manager.openCuaSession == nil && !c.op.cuaUnconfirmed
+	poolable := !hadUnknown && !c.lost && c.unknown == nil && c.op != nil && c.op.manager != nil && c.op.manager.openCuaSession == nil && !c.op.cuaUnconfirmed && c.client.reusable()
 	permitted := c.permitted
 	permittedAt := c.permittedAt
 	servicePID := c.servicePID
