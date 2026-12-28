@@ -1,12 +1,25 @@
-import { describe, expect, it, vi } from "vitest";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  WINDOWS_ATOMIC_PASTE_PS,
+  WINDOWS_INJECT_TIMEOUT_MS,
+  WINDOWS_PROBE_COLD_TIMEOUT_MS,
+  WINDOWS_PROBE_WARM_TIMEOUT_MS,
+  WINDOWS_UIA_PROBE_PS,
+  WINDOWS_UIA_WORKER_IDLE_TTL_MS,
+  WINDOWS_UIA_WORKER_PS,
   createDefaultPlatformProbe,
   createDefaultTextInjector,
   isLosslessPlainTextClipboard,
   parseAtomicPasteOutput,
   parseLinuxFocusProbeOutput,
+  parseWindowsFocusProbeOutput,
   type HiddenExecFileFn,
+  type PlatformProbeSpawnImpl,
 } from "./platform-probes.js";
 
 describe("P1-1: Clipboard preservation & safe restore", () => {
@@ -524,5 +537,1015 @@ describe("P2-1: Honest Linux AT-SPI focus & password-field probe", () => {
       status: "probe_error",
       isSecureInput: true,
     });
+  });
+});
+
+// Escaped Unicode fixtures for CJK window titles tested on zh-CN CP936 hosts.
+const CJK_APP_SUB2API = "\u4f7f\u7528\u8bb0\u5f55 - Sub2API";
+const CJK_APP_API_KEY = "API \u5bc6\u94a5";
+
+interface FakeWorkerChildHandle {
+  readonly child: ChildProcess;
+  readonly stdin: PassThrough;
+  readonly stdout: PassThrough;
+  readonly stderr: PassThrough;
+  readonly writtenLines: string[];
+  readonly killSpy: ReturnType<typeof vi.fn>;
+  readonly emitExit: (code?: number | null) => void;
+  readonly emitStdoutRaw: (chunk: Buffer | string) => void;
+}
+
+interface FakeWorkerChildOptions {
+  readonly onLine?: (line: string, handle: FakeWorkerChildHandle) => void;
+  readonly autoExitOnExitCommand?: boolean;
+  readonly emitExitOnKill?: boolean;
+}
+
+function createFakeWorkerChild(
+  options: FakeWorkerChildOptions = {},
+): FakeWorkerChildHandle {
+  const emitter = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const writtenLines: string[] = [];
+  let stdinBuffer = "";
+  let killed = false;
+  let exitCode: number | null = null;
+  let exited = false;
+
+  const emitExit = (code: number | null = 0): void => {
+    if (exited) return;
+    exited = true;
+    exitCode = code;
+    stdout.end();
+    emitter.emit("exit", code, null);
+    emitter.emit("close", code, null);
+  };
+
+  const killSpy = vi.fn(() => {
+    killed = true;
+    if (options.emitExitOnKill !== false) {
+      emitExit(null);
+    }
+    return true;
+  });
+
+  const child = Object.assign(emitter, {
+    stdin,
+    stdout,
+    stderr,
+    pid: 42424,
+    get killed() {
+      return killed;
+    },
+    get exitCode() {
+      return exitCode;
+    },
+    kill: killSpy,
+  }) as unknown as ChildProcess;
+
+  const handle: FakeWorkerChildHandle = {
+    child,
+    stdin,
+    stdout,
+    stderr,
+    writtenLines,
+    killSpy,
+    emitExit,
+    emitStdoutRaw: (chunk) => {
+      stdout.write(chunk);
+    },
+  };
+
+  stdin.on("data", (chunk: Buffer | string) => {
+    stdinBuffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    for (;;) {
+      const idx = stdinBuffer.indexOf("\n");
+      if (idx === -1) break;
+      const line = stdinBuffer.slice(0, idx).replace(/\r$/, "");
+      stdinBuffer = stdinBuffer.slice(idx + 1);
+      writtenLines.push(line);
+      if (line === "exit" && options.autoExitOnExitCommand !== false) {
+        emitExit(0);
+        continue;
+      }
+      options.onLine?.(line, handle);
+    }
+  });
+
+  return handle;
+}
+
+describe("Windows PowerShell UTF-8 encoding, BOM handling, and timeout budgets", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("prefixes every Windows PowerShell probe and paste script with explicit UTF-8 encoding setup", () => {
+    for (const script of [
+      WINDOWS_UIA_PROBE_PS,
+      WINDOWS_UIA_WORKER_PS,
+      WINDOWS_ATOMIC_PASTE_PS,
+    ]) {
+      const inputEncIdx = script.indexOf(
+        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8",
+      );
+      const outputEncIdx = script.indexOf(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      );
+      const psOutEncIdx = script.indexOf(
+        "$OutputEncoding = [System.Text.Encoding]::UTF8",
+      );
+      const addTypeIdx = script.indexOf("Add-Type -AssemblyName");
+      expect(inputEncIdx).toBeGreaterThan(-1);
+      expect(outputEncIdx).toBeGreaterThan(inputEncIdx);
+      expect(psOutEncIdx).toBeGreaterThan(outputEncIdx);
+      expect(addTypeIdx).toBeGreaterThan(psOutEncIdx);
+    }
+  });
+
+  it("parses literal UTF-8 CJK titles, JSON unicode-escaped CJK titles, and UTF-8 BOM-prefixed output", () => {
+    // Literal UTF-8 CJK appName (matching PowerShell 5.1 ConvertTo-Json with UTF-8 output).
+    expect(
+      parseWindowsFocusProbeOutput(
+        JSON.stringify({
+          hasFocus: true,
+          isPassword: false,
+          editable: true,
+          controlType: "ControlType.Edit",
+          appName: CJK_APP_SUB2API,
+        }),
+      ),
+    ).toEqual({
+      status: "editable",
+      isSecureInput: false,
+      role: "ControlType.Edit",
+      appName: CJK_APP_SUB2API,
+    });
+
+    // UTF-8 BOM prefix plus trailing CRLF (emitted by .NET UTF8Encoding(true)).
+    expect(
+      parseWindowsFocusProbeOutput(
+        `\uFEFF${JSON.stringify({
+          hasFocus: true,
+          isPassword: false,
+          editable: true,
+          controlType: "ControlType.Edit",
+          appName: CJK_APP_API_KEY,
+        })}\r\n`,
+      ),
+    ).toEqual({
+      status: "editable",
+      isSecureInput: false,
+      role: "ControlType.Edit",
+      appName: CJK_APP_API_KEY,
+    });
+
+    // Leading whitespace before BOM and JSON \uXXXX-escaped CJK code points.
+    const escapedJson =
+      '  \uFEFF{"hasFocus":true,"isPassword":false,"editable":true,' +
+      '"controlType":"ControlType.Document",' +
+      '"appName":"\\u4f7f\\u7528\\u8bb0\\u5f55 - Sub2API"}\r\n';
+    expect(parseWindowsFocusProbeOutput(escapedJson)).toEqual({
+      status: "editable",
+      isSecureInput: false,
+      role: "ControlType.Document",
+      appName: CJK_APP_SUB2API,
+    });
+
+    // BOM-prefixed atomic paste JSON parses cleanly.
+    expect(
+      parseAtomicPasteOutput(`\uFEFF${JSON.stringify({ status: "injected" })}`),
+    ).toEqual({ ok: true });
+  });
+
+  it("preserves snappy 1.5s macOS/Linux probe timeouts and raises Windows one-shot probe/paste budgets to 8s", async () => {
+    const darwinTimeouts: number[] = [];
+    const darwinProbe = createDefaultPlatformProbe({
+      platform: "darwin",
+      execCommand: vi.fn(async (_file, _args, timeoutMs) => {
+        darwinTimeouts.push(timeoutMs);
+        return {
+          stdout: JSON.stringify({
+            secureEventInput: false,
+            permissionDenied: false,
+            hasFocus: true,
+            appName: "Notes",
+            role: "AXTextArea",
+            editable: true,
+          }),
+          stderr: "",
+        };
+      }),
+    });
+    expect(await darwinProbe.probeFocusTarget()).toMatchObject({
+      status: "editable",
+      isSecureInput: false,
+    });
+    expect(darwinTimeouts).toEqual([1_500]);
+
+    const linuxTimeouts: number[] = [];
+    const linuxProbe = createDefaultPlatformProbe({
+      platform: "linux",
+      execCommand: vi.fn(async (_file, _args, timeoutMs) => {
+        linuxTimeouts.push(timeoutMs);
+        return {
+          stdout: JSON.stringify({
+            hasFocus: true,
+            isPassword: false,
+            editable: true,
+            role: "entry",
+            appName: "gedit",
+          }),
+          stderr: "",
+        };
+      }),
+    });
+    expect(await linuxProbe.probeFocusTarget()).toMatchObject({
+      status: "editable",
+      isSecureInput: false,
+    });
+    expect(linuxTimeouts).toEqual([1_500]);
+
+    // Windows one-shot execCommand fallback uses WINDOWS_PROBE_COLD_TIMEOUT_MS
+    // (8s) so 2.03s and 6.06s Win11 CLR cold starts succeed without timing out.
+    vi.useFakeTimers();
+    const winProbeTimeouts: number[] = [];
+    const delays = [2_033, 6_058];
+    const titles = [CJK_APP_SUB2API, CJK_APP_API_KEY];
+    let callIdx = 0;
+    const winExecProbe: HiddenExecFileFn = vi.fn<HiddenExecFileFn>(
+      (_file, args, timeoutMs) =>
+        new Promise((resolve, reject) => {
+          winProbeTimeouts.push(timeoutMs);
+          expect(args).toContain(WINDOWS_UIA_PROBE_PS);
+          const delay = delays[callIdx] ?? 9_000;
+          const appName = titles[callIdx] ?? "SlowApp";
+          callIdx += 1;
+          if (delay > timeoutMs) {
+            setTimeout(() => reject(new Error("ETIMEDOUT")), timeoutMs);
+            return;
+          }
+          setTimeout(() => {
+            resolve({
+              stdout: `\uFEFF${JSON.stringify({
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                controlType: "ControlType.Edit",
+                appName,
+              })}`,
+              stderr: "",
+            });
+          }, delay);
+        }),
+    );
+
+    const winOneShotProbe = createDefaultPlatformProbe({
+      platform: "win32",
+      execCommand: winExecProbe,
+    });
+
+    const p1 = winOneShotProbe.probeFocusTarget();
+    await vi.advanceTimersByTimeAsync(2_033);
+    expect(await p1).toEqual({
+      status: "editable",
+      isSecureInput: false,
+      role: "ControlType.Edit",
+      appName: CJK_APP_SUB2API,
+    });
+
+    const p2 = winOneShotProbe.probeFocusTarget();
+    await vi.advanceTimersByTimeAsync(6_058);
+    expect(await p2).toEqual({
+      status: "editable",
+      isSecureInput: false,
+      role: "ControlType.Edit",
+      appName: CJK_APP_API_KEY,
+    });
+
+    // Exceeding the 8s Windows budget still fails closed.
+    const p3 = winOneShotProbe.probeFocusTarget();
+    await vi.advanceTimersByTimeAsync(WINDOWS_PROBE_COLD_TIMEOUT_MS);
+    expect(await p3).toMatchObject({
+      status: "probe_error",
+      isSecureInput: true,
+    });
+    expect(winProbeTimeouts).toEqual([
+      WINDOWS_PROBE_COLD_TIMEOUT_MS,
+      WINDOWS_PROBE_COLD_TIMEOUT_MS,
+      WINDOWS_PROBE_COLD_TIMEOUT_MS,
+    ]);
+
+    // Windows atomic paste uses 8s timeout while macOS stays 2.5s.
+    const pasteTimeouts: Record<string, number> = {};
+    for (const platform of ["darwin", "win32"] as const) {
+      const injector = createDefaultTextInjector({
+        platform,
+        clipboard: {
+          availableFormats: () => ["text/plain"],
+          readText: () => "saved",
+          writeText: () => undefined,
+        },
+        execCommand: vi.fn(async (_file, _args, timeoutMs) => {
+          pasteTimeouts[platform] = timeoutMs;
+          return {
+            stdout: `\uFEFF${JSON.stringify({ status: "injected" })}`,
+            stderr: "",
+          };
+        }),
+      });
+      expect(await injector.injectText("hello")).toEqual({
+        ok: true,
+        method: "paste_restore",
+      });
+    }
+    expect(pasteTimeouts.darwin).toBe(2_500);
+    expect(pasteTimeouts.win32).toBe(WINDOWS_INJECT_TIMEOUT_MS);
+  });
+});
+
+describe("Warm persistent single-flight Windows UIA worker", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("handles 2.03s and 6.06s Win11 cold-start delays, reuses the warm worker in <10ms, and decodes split multi-byte UTF-8 CJK chunks with BOM", async () => {
+    vi.useFakeTimers();
+    const spawned: FakeWorkerChildHandle[] = [];
+    const spawnCalls: Array<{
+      readonly file: string;
+      readonly args: readonly string[];
+      readonly windowsHide: boolean | undefined;
+    }> = [];
+
+    let probeCount = 0;
+    const spawnImpl: PlatformProbeSpawnImpl = vi.fn((file, args, options) => {
+      spawnCalls.push({
+        file,
+        args: [...args],
+        windowsHide: options.windowsHide,
+      });
+      const handle = createFakeWorkerChild({
+        onLine: (line, h) => {
+          const match = /^probe:(.+)$/.exec(line);
+          if (!match) return;
+          const reqId = match[1]!;
+          probeCount += 1;
+          if (probeCount === 1) {
+            // Simulate measured 6,058ms Windows 11 cold CLR + UIAutomationClient load,
+            // plus UTF-8 BOM and a 3-byte CJK character split across Buffer chunks.
+            setTimeout(() => {
+              const payload = `\uFEFF${JSON.stringify({
+                reqId,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                controlType: "ControlType.Edit",
+                appName: CJK_APP_SUB2API,
+              })}\r\n`;
+              const raw = Buffer.from(payload, "utf8");
+              // Split right inside the first 3-byte CJK character after the BOM + prefix.
+              const cjkByteOffset = raw.indexOf(
+                Buffer.from(CJK_APP_SUB2API, "utf8"),
+              );
+              h.emitStdoutRaw(raw.subarray(0, cjkByteOffset + 2));
+              h.emitStdoutRaw(raw.subarray(cjkByteOffset + 2));
+            }, 6_058);
+          } else {
+            // Warm reuse responds in 5ms without spawning another powershell.exe.
+            setTimeout(() => {
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  hasFocus: true,
+                  isPassword: false,
+                  editable: true,
+                  controlType: "ControlType.Edit",
+                  appName: CJK_APP_API_KEY,
+                })}\r\n`,
+              );
+            }, 5);
+          }
+        },
+      });
+      spawned.push(handle);
+      return handle.child;
+    });
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl,
+    });
+
+    try {
+      // Lazy spawn: constructing the probe spawns nothing yet.
+      expect(spawnCalls).toHaveLength(0);
+
+      const coldPromise = probe.probeFocusTarget();
+      await vi.advanceTimersByTimeAsync(6_058);
+      expect(await coldPromise).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        role: "ControlType.Edit",
+        appName: CJK_APP_SUB2API,
+      });
+
+      expect(spawnCalls).toHaveLength(1);
+      expect(spawnCalls[0]!.file).toBe("powershell.exe");
+      expect(spawnCalls[0]!.args).toEqual([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        WINDOWS_UIA_WORKER_PS,
+      ]);
+      expect(spawnCalls[0]!.windowsHide).toBe(true);
+
+      const warmPromise = probe.probeFocusTarget();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(await warmPromise).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        role: "ControlType.Edit",
+        appName: CJK_APP_API_KEY,
+      });
+
+      // Exactly one powershell.exe worker served both probes.
+      expect(spawnCalls).toHaveLength(1);
+      expect(spawned[0]!.writtenLines).toEqual(["probe:1", "probe:2"]);
+    } finally {
+      await probe.dispose?.();
+    }
+
+    // Separate cold instance verifying 2,033ms measured warm-OS one-shot delay succeeds too.
+    const cold2033Probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () =>
+        createFakeWorkerChild({
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            setTimeout(() => {
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId: match[1]!,
+                  hasFocus: true,
+                  isPassword: false,
+                  editable: true,
+                  controlType: "ControlType.Edit",
+                  appName: CJK_APP_SUB2API,
+                })}\n`,
+              );
+            }, 2_033);
+          },
+        }).child,
+    });
+    try {
+      const p2033 = cold2033Probe.probeFocusTarget();
+      await vi.advanceTimersByTimeAsync(2_033);
+      expect(await p2033).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        role: "ControlType.Edit",
+        appName: CJK_APP_SUB2API,
+      });
+    } finally {
+      await cold2033Probe.dispose?.();
+    }
+  });
+
+  it("fails closed and terminates the worker on cold timeout (>8s), warm timeout (>2.5s), invalid JSON, mismatched reqId, and preserves password detection", async () => {
+    vi.useFakeTimers();
+    const workers: FakeWorkerChildHandle[] = [];
+    let scenario = 0;
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        scenario += 1;
+        const currentScenario = scenario;
+        const handle = createFakeWorkerChild({
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            const reqId = match[1]!;
+            if (currentScenario === 1) {
+              // Worker 1 hangs forever on cold start -> must time out at 8s.
+              return;
+            }
+            if (currentScenario === 2) {
+              if (h.writtenLines.length === 1) {
+                // First request warms Worker 2 and reports password field (fail-closed, worker stays healthy).
+                h.emitStdoutRaw(
+                  `${JSON.stringify({
+                    reqId,
+                    hasFocus: true,
+                    isPassword: true,
+                    editable: false,
+                    controlType: "ControlType.Edit",
+                    appName: "Sign In",
+                  })}\n`,
+                );
+              }
+              // Second request on warm Worker 2 hangs -> must time out at 2.5s.
+              return;
+            }
+            if (currentScenario === 3) {
+              // Worker 3 emits corrupt non-JSON stdout -> fail closed & recycle.
+              h.emitStdoutRaw("not-valid-json\n");
+              return;
+            }
+            if (currentScenario === 4) {
+              // Worker 4 replies with wrong reqId -> protocol desync, fail closed & recycle.
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId: "stale-id",
+                  hasFocus: true,
+                  isPassword: false,
+                  editable: true,
+                  appName: "Notepad",
+                })}\n`,
+              );
+              return;
+            }
+            // Worker 5 responds cleanly.
+            h.emitStdoutRaw(
+              `${JSON.stringify({
+                reqId,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                appName: "Notepad",
+              })}\n`,
+            );
+          },
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      // 1. Cold timeout at 8,000ms fails closed and kills Worker 1.
+      const coldHang = probe.probeFocusTarget();
+      await vi.advanceTimersByTimeAsync(WINDOWS_PROBE_COLD_TIMEOUT_MS - 1);
+      expect(workers[0]!.killSpy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await coldHang).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[0]!.killSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Worker 2 returns IsPassword=true (secure_field) and remains warm;
+      //    next request on warm Worker 2 times out at 2,500ms (not 8,000ms).
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "secure_field",
+        isSecureInput: true,
+        appName: "Sign In",
+      });
+      expect(workers).toHaveLength(2);
+
+      const warmHang = probe.probeFocusTarget();
+      await vi.advanceTimersByTimeAsync(WINDOWS_PROBE_WARM_TIMEOUT_MS - 1);
+      expect(workers[1]!.killSpy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await warmHang).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[1]!.killSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Worker 3 corrupt JSON fails closed and kills Worker 3.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[2]!.killSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Worker 4 reqId mismatch fails closed and kills Worker 4.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[3]!.killSpy).toHaveBeenCalledTimes(1);
+
+      // 5. Worker 5 spawns fresh and succeeds cleanly.
+      expect(await probe.probeFocusTarget()).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        appName: "Notepad",
+      });
+      expect(workers).toHaveLength(5);
+    } finally {
+      await probe.dispose?.();
+    }
+  });
+
+  it("recycles the worker when unsolicited trailing stdout follows a valid response", async () => {
+    const workers: FakeWorkerChildHandle[] = [];
+    let spawnCount = 0;
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        spawnCount += 1;
+        const idx = spawnCount;
+        const handle = createFakeWorkerChild({
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            const reqId = match[1]!;
+            if (idx === 1) {
+              // Emit a valid JSON line followed immediately by unsolicited trailing output.
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  hasFocus: true,
+                  isPassword: false,
+                  editable: true,
+                  appName: "FirstApp",
+                })}\n{"reqId":"stale","hasFocus":true,"isPassword":false,"editable":true}\n`,
+              );
+              return;
+            }
+            h.emitStdoutRaw(
+              `${JSON.stringify({
+                reqId,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                appName: "CleanWorkerApp",
+              })}\n`,
+            );
+          },
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      expect(await probe.probeFocusTarget()).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        appName: "FirstApp",
+      });
+      expect(workers[0]!.killSpy).toHaveBeenCalledTimes(1);
+
+      // Next probe spawns a clean Worker 2 instead of reading the stale line.
+      expect(await probe.probeFocusTarget()).toEqual({
+        status: "editable",
+        isSecureInput: false,
+        appName: "CleanWorkerApp",
+      });
+      expect(workers).toHaveLength(2);
+    } finally {
+      await probe.dispose?.();
+    }
+  });
+
+  it("recovers cleanly from idle crash, mid-flight EOF crash, and synchronous spawn errors", async () => {
+    const workers: FakeWorkerChildHandle[] = [];
+    let spawnAttempt = 0;
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        spawnAttempt += 1;
+        if (spawnAttempt === 1) {
+          throw new Error("spawn powershell.exe ENOENT");
+        }
+        const attempt = spawnAttempt;
+        const handle = createFakeWorkerChild({
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            const reqId = match[1]!;
+            if (attempt === 3) {
+              // Crash mid-flight without writing a response.
+              h.emitExit(1);
+              return;
+            }
+            h.emitStdoutRaw(
+              `${JSON.stringify({
+                reqId,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                appName: `Worker-${attempt}`,
+              })}\n`,
+            );
+          },
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      // Attempt 1: sync spawn throw fails closed without rejecting.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+
+      // Attempt 2: recovers and succeeds.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "editable",
+        isSecureInput: false,
+        appName: "Worker-2",
+      });
+
+      // Crash Worker 2 while idle -> next probe spawns Attempt 3.
+      workers[0]!.emitExit(1);
+
+      // Attempt 3: crashes mid-flight -> fails closed cleanly.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+
+      // Attempt 4: respawns fresh worker and succeeds.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "editable",
+        isSecureInput: false,
+        appName: "Worker-4",
+      });
+    } finally {
+      await probe.dispose?.();
+    }
+  });
+
+  it("auto-shuts down idle workers after TTL (graceful exit and force-kill fallback) and respawns on next probe", async () => {
+    vi.useFakeTimers();
+    const workers: FakeWorkerChildHandle[] = [];
+    let spawnCount = 0;
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      idleTtlMs: WINDOWS_UIA_WORKER_IDLE_TTL_MS,
+      spawnImpl: () => {
+        spawnCount += 1;
+        // Worker 1 exits cleanly on "exit"; Worker 2 ignores "exit" so force-kill grace runs.
+        const handle = createFakeWorkerChild({
+          autoExitOnExitCommand: spawnCount === 1,
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            h.emitStdoutRaw(
+              `${JSON.stringify({
+                reqId: match[1]!,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                appName: `Idle-${spawnCount}`,
+              })}\n`,
+            );
+          },
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "editable",
+        appName: "Idle-1",
+      });
+      expect(workers).toHaveLength(1);
+
+      // Just before TTL, Worker 1 is still alive.
+      await vi.advanceTimersByTimeAsync(WINDOWS_UIA_WORKER_IDLE_TTL_MS - 1);
+      expect(workers[0]!.writtenLines).toEqual(["probe:1"]);
+
+      // At TTL, Worker 1 receives "exit" and shuts down gracefully without kill().
+      await vi.advanceTimersByTimeAsync(1);
+      expect(workers[0]!.writtenLines).toEqual(["probe:1", "exit"]);
+      expect(workers[0]!.killSpy).not.toHaveBeenCalled();
+
+      // Next probe spawns Worker 2.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "editable",
+        appName: "Idle-2",
+      });
+      expect(workers).toHaveLength(2);
+
+      // Worker 2 ignores "exit" -> force-killed after 500ms shutdown grace.
+      await vi.advanceTimersByTimeAsync(WINDOWS_UIA_WORKER_IDLE_TTL_MS);
+      expect(workers[1]!.writtenLines).toEqual(["probe:2", "exit"]);
+      expect(workers[1]!.killSpy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(workers[1]!.killSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await probe.dispose?.();
+    }
+  });
+
+  it("serializes concurrent probes single-flight on one worker without interleaving stdin", async () => {
+    const workers: FakeWorkerChildHandle[] = [];
+    const pendingReplies: Array<() => void> = [];
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        const handle = createFakeWorkerChild({
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            const reqId = match[1]!;
+            pendingReplies.push(() => {
+              h.emitStdoutRaw(
+                `${JSON.stringify({
+                  reqId,
+                  hasFocus: true,
+                  isPassword: false,
+                  editable: true,
+                  appName: `App-${reqId}`,
+                })}\n`,
+              );
+            });
+          },
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      const p1 = probe.probeFocusTarget();
+      const p2 = probe.probeFocusTarget();
+      const p3 = probe.probeFocusTarget();
+
+      // Single-flight invariant: only probe:1 has been sent while it is in-flight.
+      expect(workers).toHaveLength(1);
+      expect(workers[0]!.writtenLines).toEqual(["probe:1"]);
+      expect(pendingReplies).toHaveLength(1);
+
+      pendingReplies.shift()!();
+      expect(await p1).toMatchObject({ status: "editable", appName: "App-1" });
+      expect(workers[0]!.writtenLines).toEqual(["probe:1", "probe:2"]);
+      expect(pendingReplies).toHaveLength(1);
+
+      pendingReplies.shift()!();
+      expect(await p2).toMatchObject({ status: "editable", appName: "App-2" });
+      expect(workers[0]!.writtenLines).toEqual([
+        "probe:1",
+        "probe:2",
+        "probe:3",
+      ]);
+      expect(pendingReplies).toHaveLength(1);
+
+      pendingReplies.shift()!();
+      expect(await p3).toMatchObject({ status: "editable", appName: "App-3" });
+      expect(workers).toHaveLength(1);
+    } finally {
+      await probe.dispose?.();
+    }
+  });
+
+  it("respects AbortSignal for pre-aborted, queued, and in-flight probes without disrupting healthy callers", async () => {
+    const workers: FakeWorkerChildHandle[] = [];
+    let releaseFirst!: () => void;
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        const workerIdx = workers.length + 1;
+        const handle = createFakeWorkerChild({
+          onLine: (line, h) => {
+            const match = /^probe:(.+)$/.exec(line);
+            if (!match) return;
+            const reqId = match[1]!;
+            if (workerIdx === 1 && reqId === "1") {
+              releaseFirst = () => {
+                h.emitStdoutRaw(
+                  `${JSON.stringify({
+                    reqId,
+                    hasFocus: true,
+                    isPassword: false,
+                    editable: true,
+                    appName: "Healthy-1",
+                  })}\n`,
+                );
+              };
+              return;
+            }
+            if (workerIdx === 1 && reqId === "2") {
+              // Hangs until aborted in-flight.
+              return;
+            }
+            h.emitStdoutRaw(
+              `${JSON.stringify({
+                reqId,
+                hasFocus: true,
+                isPassword: false,
+                editable: true,
+                appName: "Recovered-2",
+              })}\n`,
+            );
+          },
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    try {
+      // 1. Pre-aborted signal fails closed without spawning any worker.
+      const preAborted = new AbortController();
+      preAborted.abort();
+      expect(await probe.probeFocusTarget(preAborted.signal)).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers).toHaveLength(0);
+
+      // 2. Abort a queued probe while probe 1 is in-flight: queued probe fails
+      //    closed immediately and Worker 1 stays alive to finish probe 1.
+      const p1 = probe.probeFocusTarget();
+      const queuedAbort = new AbortController();
+      const pQueued = probe.probeFocusTarget(queuedAbort.signal);
+      queuedAbort.abort();
+
+      expect(await pQueued).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[0]!.killSpy).not.toHaveBeenCalled();
+
+      releaseFirst();
+      expect(await p1).toMatchObject({
+        status: "editable",
+        appName: "Healthy-1",
+      });
+
+      // 3. Abort an in-flight probe: kills Worker 1 immediately and resolves fail-closed.
+      const inFlightAbort = new AbortController();
+      const pInFlight = probe.probeFocusTarget(inFlightAbort.signal);
+      inFlightAbort.abort();
+      expect(await pInFlight).toMatchObject({
+        status: "probe_error",
+        isSecureInput: true,
+      });
+      expect(workers[0]!.killSpy).toHaveBeenCalledTimes(1);
+
+      // 4. Subsequent probe spawns Worker 2 cleanly and succeeds.
+      expect(await probe.probeFocusTarget()).toMatchObject({
+        status: "editable",
+        appName: "Recovered-2",
+      });
+      expect(workers).toHaveLength(2);
+    } finally {
+      await probe.dispose?.();
+    }
+  });
+
+  it("cleans up active/queued probes, worker process, and process exit listeners on dispose() and refuses post-dispose spawns", async () => {
+    const baselineExitListeners = process.listenerCount("exit");
+    const workers: FakeWorkerChildHandle[] = [];
+
+    const probe = createDefaultPlatformProbe({
+      platform: "win32",
+      spawnImpl: () => {
+        const handle = createFakeWorkerChild({
+          // Simulate non-emitting kill to prove listener removal still happens synchronously.
+          emitExitOnKill: false,
+          autoExitOnExitCommand: false,
+        });
+        workers.push(handle);
+        return handle.child;
+      },
+    });
+
+    const pActive = probe.probeFocusTarget();
+    const pQueued = probe.probeFocusTarget();
+    expect(workers).toHaveLength(1);
+    expect(process.listenerCount("exit")).toBe(baselineExitListeners + 1);
+
+    await probe.dispose?.();
+
+    expect(await pActive).toMatchObject({
+      status: "probe_error",
+      isSecureInput: true,
+    });
+    expect(await pQueued).toMatchObject({
+      status: "probe_error",
+      isSecureInput: true,
+    });
+    expect(workers[0]!.writtenLines).toContain("exit");
+    expect(workers[0]!.killSpy).toHaveBeenCalledTimes(1);
+    expect(process.listenerCount("exit")).toBe(baselineExitListeners);
+
+    // Post-dispose probes fail closed without spawning another process.
+    expect(await probe.probeFocusTarget()).toMatchObject({
+      status: "probe_error",
+      isSecureInput: true,
+    });
+    expect(workers).toHaveLength(1);
   });
 });
