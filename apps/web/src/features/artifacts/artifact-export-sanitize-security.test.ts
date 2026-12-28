@@ -670,6 +670,49 @@ describe("offline artifact export sanitizer security hardening (jsdom)", () => {
       ),
     ).toBe(closedLineStress);
 
+    const manyLinesThenComparison = `${"paragraph of text\n".repeat(8000)}n<BASE`;
+    expect(stripLingerPreviewScriptsFromMarkdown(manyLinesThenComparison)).toBe(
+      manyLinesThenComparison,
+    );
+
+    const manyUnclosedComments = `${"<!-- draft `note`\n\n".repeat(8000)}end`;
+    expect(stripLingerPreviewScriptsFromMarkdown(manyUnclosedComments)).toBe(
+      manyUnclosedComments,
+    );
+
+    const manyUnclosedTags = `${'<a title="x\n\n'.repeat(8000)}end`;
+    expect(stripLingerPreviewScriptsFromMarkdown(manyUnclosedTags)).toBe(
+      manyUnclosedTags,
+    );
+
+    const manyUnclosedTagTicks = `${"<a `x` ".repeat(4000)}end`;
+    expect(stripLingerPreviewScriptsFromMarkdown(manyUnclosedTagTicks)).toBe(
+      manyUnclosedTagTicks,
+    );
+
     expect(performance.now() - t0).toBeLessThan(2000);
+  });
+
+  it("persists multi-paragraph closed HTML comment protection across blank lines without hiding trailing attacks", () => {
+    const multiParaComment =
+      '<!-- x\n\n` --> Use `<base href="docs"` in inline code';
+    expect(stripLingerPreviewScriptsFromMarkdown(multiParaComment)).toBe(
+      multiParaComment,
+    );
+    expect(
+      buildOfflineMarkdownString({
+        content: multiParaComment,
+        kind: "markdown",
+      }),
+    ).toBe(multiParaComment);
+
+    const multiParaCommentWithAttack =
+      '<!-- x\n\n` -->\n\nUse `<base href="docs"` then <Script src="https://evil.example/a.js"';
+    const cleaned = stripLingerPreviewScriptsFromMarkdown(
+      multiParaCommentWithAttack,
+    );
+    expect(cleaned).toContain('`<base href="docs"`');
+    expect(cleaned).not.toMatch(/<Script/iu);
+    expect(cleaned).not.toContain("evil.example");
   });
 });

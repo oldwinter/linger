@@ -89,50 +89,12 @@ interface TickRun {
   readonly canOpen: boolean;
 }
 
-function scanParagraphCodeSpans(
-  input: string,
+function flushParagraphCodeSpans(
+  runs: readonly TickRun[],
+  runsByLen: ReadonlyMap<number, readonly number[]>,
   paraStart: number,
-  paraEnd: number,
   out: CodeSpan[],
 ): void {
-  const runs: TickRun[] = [];
-  const runsByLen = new Map<number, number[]>();
-  let protectedUntil = paraStart;
-  let nextCommentClose = -2;
-
-  for (let i = paraStart; i < paraEnd; ) {
-    const ch = input[i]!;
-    if (ch === "`") {
-      let j = i + 1;
-      while (j < paraEnd && input[j] === "`") j += 1;
-      const len = j - i;
-      const idx = runs.length;
-      runs.push({ start: i, end: j, len, canOpen: i >= protectedUntil });
-      const list = runsByLen.get(len);
-      if (list) list.push(idx);
-      else runsByLen.set(len, [idx]);
-      i = j;
-      continue;
-    }
-    if (i >= protectedUntil && ch === "<") {
-      if (input.startsWith("<!--", i)) {
-        if (nextCommentClose !== -1 && nextCommentClose < i + 4) {
-          const found = input.indexOf("-->", i + 4);
-          nextCommentClose = found !== -1 && found + 3 <= paraEnd ? found : -1;
-        }
-        if (nextCommentClose !== -1) protectedUntil = nextCommentClose + 3;
-      } else {
-        TAG_NAME_AT_RE.lastIndex = i + 1;
-        const m = TAG_NAME_AT_RE.exec(input);
-        const scan = m
-          ? scanTagEnd(input, i + 1 + m[1]!.length, "tag", true, paraEnd)
-          : null;
-        if (scan?.closed) protectedUntil = scan.end + 1;
-      }
-    }
-    i += 1;
-  }
-
   const cursorByLen = new Map<number, number>();
   let minStart = paraStart;
   for (let r = 0; r < runs.length; r += 1) {
@@ -153,24 +115,68 @@ function scanParagraphCodeSpans(
 export function findInlineCodeSpans(input: string): readonly CodeSpan[] {
   if (!input.includes("`")) return [];
   const spans: CodeSpan[] = [];
+  const runs: TickRun[] = [];
+  const runsByLen = new Map<number, number[]>();
   let paraStart = 0;
-  let hasTick = false;
+  let protectedUntil = 0;
+  let nextCommentClose = -2;
+  let nextGt = -2;
+
   for (let i = 0; i < input.length; ) {
+    const ch = input[i]!;
     if (isBlankAt(input, i)) {
-      if (hasTick && i > paraStart)
-        scanParagraphCodeSpans(input, paraStart, i, spans);
+      if (runs.length > 0) {
+        flushParagraphCodeSpans(runs, runsByLen, paraStart, spans);
+        runs.length = 0;
+        runsByLen.clear();
+      }
       BLANK_LINE_AT_RE.lastIndex = i;
       const m = BLANK_LINE_AT_RE.exec(input);
       i += m ? m[0].length : 1;
       paraStart = i;
-      hasTick = false;
       continue;
     }
-    if (input[i] === "`") hasTick = true;
+    if (ch === "`") {
+      let j = i + 1;
+      while (j < input.length && input[j] === "`") j += 1;
+      const len = j - i;
+      const idx = runs.length;
+      runs.push({ start: i, end: j, len, canOpen: i >= protectedUntil });
+      const list = runsByLen.get(len);
+      if (list) list.push(idx);
+      else runsByLen.set(len, [idx]);
+      i = j;
+      continue;
+    }
+    if (i >= protectedUntil && ch === "<") {
+      if (input.startsWith("<!--", i)) {
+        if (
+          nextCommentClose === -2 ||
+          (nextCommentClose !== -1 && nextCommentClose < i + 4)
+        ) {
+          nextCommentClose = input.indexOf("-->", i + 4);
+        }
+        if (nextCommentClose !== -1) protectedUntil = nextCommentClose + 3;
+      } else {
+        if (nextGt === -2 || (nextGt !== -1 && nextGt < i)) {
+          nextGt = input.indexOf(">", i);
+        }
+        if (nextGt !== -1) {
+          TAG_NAME_AT_RE.lastIndex = i + 1;
+          const m = TAG_NAME_AT_RE.exec(input);
+          const scan = m
+            ? scanTagEnd(input, i + 1 + m[1]!.length, "tag", true)
+            : null;
+          if (scan?.closed) protectedUntil = scan.end + 1;
+        }
+      }
+    }
     i += 1;
   }
-  if (hasTick && paraStart < input.length)
-    scanParagraphCodeSpans(input, paraStart, input.length, spans);
+
+  if (runs.length > 0) {
+    flushParagraphCodeSpans(runs, runsByLen, paraStart, spans);
+  }
   return spans;
 }
 
@@ -199,7 +205,8 @@ export function stripUnclosedForbiddenTags(
   spans: readonly CodeSpan[],
   forbiddenTags: ReadonlySet<string>,
 ): string {
-  if (!input.includes("<")) return input;
+  let nextLt = input.indexOf("<");
+  if (nextLt === -1) return input;
   const lastGt = input.lastIndexOf(">");
   let lastNonWs = input.length - 1;
   while (lastNonWs >= 0 && isAsciiWhitespace(input[lastNonWs]!)) lastNonWs -= 1;
@@ -210,7 +217,7 @@ export function stripUnclosedForbiddenTags(
   let lineStart = 0;
   let nextGt = -2;
 
-  while (lineStart < input.length) {
+  while (lineStart < input.length && nextLt !== -1) {
     const nlIdx = input.indexOf("\n", lineStart);
     const nextLineStart = nlIdx === -1 ? input.length : nlIdx + 1;
     const lineEnd =
@@ -219,14 +226,20 @@ export function stripUnclosedForbiddenTags(
         : nlIdx > lineStart && input[nlIdx - 1] === "\r"
           ? nlIdx - 1
           : nlIdx;
-    if (nextGt !== -1 && nextGt < lineStart)
+    if (nextLt < lineStart) nextLt = input.indexOf("<", lineStart);
+    if (nextLt === -1 || nextLt >= lineEnd) {
+      lineStart = nextLineStart;
+      continue;
+    }
+    if (nextGt === -2 || (nextGt !== -1 && nextGt < lineStart))
       nextGt = input.indexOf(">", lineStart);
     const lineHasGt = nextGt !== -1 && nextGt < lineEnd;
     let knownUnquotedGt = -1;
 
-    for (let pos = lineStart; pos < lineEnd; ) {
-      const lt = input.indexOf("<", pos);
-      if (lt === -1 || lt >= lineEnd) break;
+    for (let pos = nextLt; pos < lineEnd; ) {
+      if (nextLt !== -1 && nextLt < pos) nextLt = input.indexOf("<", pos);
+      if (nextLt === -1 || nextLt >= lineEnd) break;
+      const lt = nextLt;
       const spanEnd = codeSpanEndAt(spans, spanCursor, lt);
       if (spanEnd !== -1) {
         pos = spanEnd < lineEnd ? spanEnd : lineEnd;
