@@ -3,6 +3,7 @@ import {
   closeSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -12,6 +13,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -1888,6 +1890,141 @@ describe("LocalVaultsBridge security and native interop", () => {
         rawPath: "",
       }),
     ).toBe(false);
+
+    // 7. Round 8 P2: Zero statSync/lstatSync probes on Win32 device namespace paths
+    //    across getCliStatus, installCli, and isWindowsCliInstalled (including when
+    //    an existing direct wrapper points to a Volume GUID or a launcher targets \\.\NUL).
+    const devProbeEnv = makeWinFixture("linger-r8-p2-devprobe-");
+    const volumeGuidDaemon =
+      "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\LingerX\\linger-computer-daemon.exe";
+    const nulDeviceDaemon = "\\\\.\\NUL";
+    const probedStatPaths: string[] = [];
+    const probedLstatPaths: string[] = [];
+    const spyFsOps = {
+      statSync: (filePath: string) => {
+        probedStatPaths.push(filePath);
+        return statSync(filePath);
+      },
+      lstatSync: (filePath: string) => {
+        probedLstatPaths.push(filePath);
+        return lstatSync(filePath);
+      },
+    };
+
+    // 7a. Existing direct wrapper pointing to Volume GUID -> installed: false with 0 statSync probes!
+    const volumeGuidWrapper = [
+      "@echo off",
+      "setlocal DisableDelayedExpansion",
+      `"${volumeGuidDaemon}" cli %*`,
+      "",
+    ].join("\r\n");
+    writeFileSync(
+      path.join(devProbeEnv.binDir, "linger.cmd"),
+      volumeGuidWrapper,
+      "ascii",
+    );
+    writeFileSync(
+      path.join(devProbeEnv.binDir, "lingerx.cmd"),
+      volumeGuidWrapper,
+      "ascii",
+    );
+    for (const targetDirCandidate of [winTargetDir, devProbeEnv.binDir]) {
+      probedStatPaths.length = 0;
+      expect(
+        isWindowsCliInstalled({
+          targetDir: targetDirCandidate,
+          fsTargetDir: devProbeEnv.binDir,
+          lingerPath: path.join(devProbeEnv.binDir, "linger.cmd"),
+          lingerxPath: path.join(devProbeEnv.binDir, "lingerx.cmd"),
+          rawPath: "",
+          fsOps: spyFsOps,
+        }),
+      ).toBe(false);
+      expect(probedStatPaths).toEqual([]);
+    }
+
+    // 7b. Existing Tier 3 wrapper + launcher targeting \\.\NUL -> installed: false with 0 statSync probes!
+    const tier3Cmd = [
+      "@echo off",
+      "setlocal DisableDelayedExpansion",
+      'set "LINGER_NODE=node.exe"',
+      'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" if not exist "%~dp0..\\resources\\runtime\\bin\\node.exe\\" set "LINGER_NODE=%~dp0..\\resources\\runtime\\bin\\node.exe"',
+      '"%LINGER_NODE%" "%~dp0.linger-cli-launch.cjs" %*',
+      "",
+    ].join("\r\n");
+    const nulLauncher = [
+      "// lingerx-cli-launcher:v1",
+      '"use strict";',
+      'const { spawnSync } = require("node:child_process");',
+      `const target = ${JSON.stringify(nulDeviceDaemon)};`,
+      'const result = spawnSync(target, ["cli", ...process.argv.slice(2)], {',
+      '  stdio: "inherit",',
+      "  windowsHide: false,",
+      "});",
+      "if (result.error) {",
+      "  process.stderr.write(`${result.error.message}\\n`);",
+      "  process.exit(1);",
+      "}",
+      'process.exit(typeof result.status === "number" ? result.status : 1);',
+      "",
+    ].join("\r\n");
+    writeFileSync(
+      path.join(devProbeEnv.binDir, "linger.cmd"),
+      tier3Cmd,
+      "ascii",
+    );
+    writeFileSync(
+      path.join(devProbeEnv.binDir, "lingerx.cmd"),
+      tier3Cmd,
+      "ascii",
+    );
+    writeFileSync(
+      path.join(devProbeEnv.binDir, ".linger-cli-launch.cjs"),
+      nulLauncher,
+      "ascii",
+    );
+    for (const targetDirCandidate of [winTargetDir, devProbeEnv.binDir]) {
+      probedStatPaths.length = 0;
+      expect(
+        isWindowsCliInstalled({
+          targetDir: targetDirCandidate,
+          fsTargetDir: devProbeEnv.binDir,
+          lingerPath: path.join(devProbeEnv.binDir, "linger.cmd"),
+          lingerxPath: path.join(devProbeEnv.binDir, "lingerx.cmd"),
+          rawPath: "",
+          fsOps: spyFsOps,
+        }),
+      ).toBe(false);
+      expect(probedStatPaths).toEqual([]);
+    }
+
+    // 7c. LocalVaultsBridge.getCliStatus() & installCli() short-circuit Win32 device
+    //     daemon paths with 0 statSync and 0 lstatSync probes even when wrappers exist!
+    for (const deviceDaemon of [nulDeviceDaemon, volumeGuidDaemon]) {
+      probedStatPaths.length = 0;
+      probedLstatPaths.length = 0;
+      const devBridge = new LocalVaultsBridge({
+        requestDaemon: async () => ({ status: 200, body: {} }),
+        pickDirectory: async () => undefined,
+        openObsidianUri: async () => {},
+        showItemInFolder: () => {},
+        resolveDaemonExecutable: () => deviceDaemon,
+        platform: "win32",
+        env: { LOCALAPPDATA: devProbeEnv.root, PATH: "" },
+        homeDir: devProbeEnv.root,
+        windowsCliFsOps: spyFsOps,
+      });
+      const statusRes = await devBridge.getCliStatus();
+      expect(statusRes.supported, deviceDaemon).toBe(false);
+      expect(statusRes.installed, deviceDaemon).toBe(false);
+      const installRes = await devBridge.installCli();
+      expect(installRes.ok, deviceDaemon).toBe(false);
+      expect(installRes.supported, deviceDaemon).toBe(false);
+      expect(installRes.installed, deviceDaemon).toBe(false);
+      expect(installRes.code, deviceDaemon).toBe("CLI_INSTALL_FAILED");
+      expect(probedStatPaths, deviceDaemon).toEqual([]);
+      expect(probedLstatPaths, deviceDaemon).toEqual([]);
+    }
   });
 
   it.runIf(process.platform === "win32")(

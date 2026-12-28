@@ -11,6 +11,7 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
+  type Stats,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -829,13 +830,20 @@ export class LocalVaultsBridge {
         : path.resolve(entry) === path.resolve(targetDir),
     );
 
-    const installed =
-      platform === "win32"
+    const isWinDeviceDaemon =
+      platform === "win32" && isWindowsDeviceNamespacePath(daemonPath);
+
+    const installed = isWinDeviceDaemon
+      ? false
+      : platform === "win32"
         ? isWindowsCliInstalled({
             targetDir,
             lingerPath,
             lingerxPath,
             rawPath,
+            ...(this.#options.windowsCliFsOps !== undefined
+              ? { fsOps: this.#options.windowsCliFsOps }
+              : {}),
           })
         : isPosixCliInstalled(lingerPath, lingerxPath, daemonPath);
 
@@ -844,10 +852,7 @@ export class LocalVaultsBridge {
         ? `setx PATH "%PATH%;${targetDir}"`
         : `export PATH="${targetDir}:$PATH"`;
 
-    const supported =
-      platform === "win32" && isWindowsDeviceNamespacePath(daemonPath)
-        ? false
-        : existsSync(daemonPath);
+    const supported = isWinDeviceDaemon ? false : existsSync(daemonPath);
 
     return {
       supported,
@@ -991,6 +996,7 @@ function isRegularFile(
   filePath: string,
   fsOps: Pick<WindowsCliFsOps, "statSync"> = DEFAULT_WINDOWS_CLI_FS_OPS,
 ): boolean {
+  if (isWindowsDeviceNamespacePath(filePath)) return false;
   try {
     return fsOps.statSync(filePath).isFile();
   } catch {
@@ -1525,8 +1531,8 @@ export interface WindowsCliFsOps {
   readonly closeSync: typeof closeSync;
   readonly renameSync: typeof renameSync;
   readonly unlinkSync: typeof unlinkSync;
-  readonly lstatSync: typeof lstatSync;
-  readonly statSync: typeof statSync;
+  readonly lstatSync: (filePath: string) => Stats;
+  readonly statSync: (filePath: string) => Stats;
   readonly readFileSync: (filePath: string, encoding: "utf8") => string;
   readonly mkdirSync: typeof mkdirSync;
 }
@@ -1547,7 +1553,7 @@ function inspectWrapperOwnership(
   wrapperPath: string,
   fsOps: WindowsCliFsOps,
 ): "absent" | "owned-file" {
-  let stat: ReturnType<typeof lstatSync>;
+  let stat: Stats;
   try {
     stat = fsOps.lstatSync(wrapperPath);
   } catch (error) {
@@ -1580,7 +1586,7 @@ function inspectLauncherOwnership(
   requiredForPlan: boolean,
   fsOps: WindowsCliFsOps,
 ): "absent" | "owned-file" | "unowned" {
-  let stat: ReturnType<typeof lstatSync>;
+  let stat: Stats;
   try {
     stat = fsOps.lstatSync(launcherPath);
   } catch (error) {
@@ -2148,6 +2154,9 @@ export interface CheckWindowsCliInstalledOptions {
   readonly lingerPath: string;
   readonly lingerxPath: string;
   readonly rawPath?: string;
+  readonly fsOps?: Partial<
+    Pick<WindowsCliFsOps, "lstatSync" | "statSync" | "readFileSync">
+  >;
 }
 
 /**
@@ -2155,26 +2164,42 @@ export interface CheckWindowsCliInstalledOptions {
  * wrapper templates (including trailing `cli %*` / `%*`), agree with each
  * other (no split-brain after partial rollback), AND that every referenced
  * daemon binary, `.linger-cli-launch.cjs` launcher, and Node binary exists as
- * a regular file.
+ * a regular file (never probing Win32 device namespace paths).
  */
 export function isWindowsCliInstalled(
   options: CheckWindowsCliInstalledOptions,
 ): boolean {
   const fsDir = options.fsTargetDir ?? options.targetDir;
+  if (
+    isWindowsDeviceNamespacePath(options.targetDir) ||
+    isWindowsDeviceNamespacePath(fsDir)
+  ) {
+    return false;
+  }
+  const fsOps: Pick<
+    WindowsCliFsOps,
+    "lstatSync" | "statSync" | "readFileSync"
+  > = {
+    lstatSync: options.fsOps?.lstatSync ?? DEFAULT_WINDOWS_CLI_FS_OPS.lstatSync,
+    statSync: options.fsOps?.statSync ?? DEFAULT_WINDOWS_CLI_FS_OPS.statSync,
+    readFileSync:
+      options.fsOps?.readFileSync ?? DEFAULT_WINDOWS_CLI_FS_OPS.readFileSync,
+  };
   const sameHostFs = fsDir === options.targetDir;
   let firstRaw: string | undefined;
 
   for (const wrapperPath of [options.lingerPath, options.lingerxPath]) {
-    let stat: ReturnType<typeof lstatSync>;
+    if (isWindowsDeviceNamespacePath(wrapperPath)) return false;
+    let stat: Stats;
     try {
-      stat = lstatSync(wrapperPath);
+      stat = fsOps.lstatSync(wrapperPath);
     } catch {
       return false;
     }
     if (!stat.isFile()) return false;
     let raw: string;
     try {
-      raw = readFileSync(wrapperPath, "utf8");
+      raw = fsOps.readFileSync(wrapperPath, "utf8");
     } catch {
       return false;
     }
@@ -2187,12 +2212,22 @@ export function isWindowsCliInstalled(
     if (parsed === null || !isPurePrintableAsciiCrlf(raw)) return false;
 
     if (parsed.kind === "direct") {
+      if (
+        isWindowsDeviceNamespacePath(
+          splitBatchDp0Expr(parsed.daemonExpr).pathPart,
+        )
+      ) {
+        return false;
+      }
       const resolvedDaemon = resolveBatchExprToHostPath(
         parsed.daemonExpr,
         options.targetDir,
         fsDir,
       );
-      if (resolvedDaemon !== undefined && !isRegularFile(resolvedDaemon)) {
+      if (
+        resolvedDaemon !== undefined &&
+        !isRegularFile(resolvedDaemon, fsOps)
+      ) {
         return false;
       }
       continue;
@@ -2202,22 +2237,26 @@ export function isWindowsCliInstalled(
 
     // Tier 3: verify owned non-symlink .linger-cli-launch.cjs + target + Node.
     const launcherPath = path.join(fsDir, WINDOWS_CLI_LAUNCHER_NAME);
-    let launcherStat: ReturnType<typeof lstatSync>;
+    if (isWindowsDeviceNamespacePath(launcherPath)) return false;
+    let launcherStat: Stats;
     try {
-      launcherStat = lstatSync(launcherPath);
+      launcherStat = fsOps.lstatSync(launcherPath);
     } catch {
       return false;
     }
     if (!launcherStat.isFile() || launcherStat.isSymbolicLink()) return false;
     let launcherRaw: string;
     try {
-      launcherRaw = readFileSync(launcherPath, "utf8");
+      launcherRaw = fsOps.readFileSync(launcherPath, "utf8");
     } catch {
       return false;
     }
     const parsedLauncher = parseOwnedWindowsLauncher(launcherRaw);
     if (parsedLauncher === null) return false;
-    if (sameHostFs && !isRegularFile(parsedLauncher.target)) {
+    if (isWindowsDeviceNamespacePath(parsedLauncher.target)) {
+      return false;
+    }
+    if (sameHostFs && !isRegularFile(parsedLauncher.target, fsOps)) {
       return false;
     }
 
@@ -2228,20 +2267,30 @@ export function isWindowsCliInstalled(
         fsDir,
       );
       if (
-        !(bundledNode !== undefined && isRegularFile(bundledNode)) &&
+        !(bundledNode !== undefined && isRegularFile(bundledNode, fsOps)) &&
         !findExecutableOnWindowsPath(
           parsed.defaultNodeExpr,
           options.rawPath ?? "",
+          fsOps,
         )
       ) {
         return false;
       }
     } else if (parsed.defaultNodeExpr.toLowerCase() === "node.exe") {
-      if (!findExecutableOnWindowsPath("node.exe", options.rawPath ?? "")) {
+      if (
+        !findExecutableOnWindowsPath("node.exe", options.rawPath ?? "", fsOps)
+      ) {
         return false;
       }
     } else {
       if (!isStrictWindowsNodeBasename(parsed.defaultNodeExpr)) {
+        return false;
+      }
+      if (
+        isWindowsDeviceNamespacePath(
+          splitBatchDp0Expr(parsed.defaultNodeExpr).pathPart,
+        )
+      ) {
         return false;
       }
       const resolvedNode = resolveBatchExprToHostPath(
@@ -2249,7 +2298,7 @@ export function isWindowsCliInstalled(
         options.targetDir,
         fsDir,
       );
-      if (resolvedNode !== undefined && !isRegularFile(resolvedNode)) {
+      if (resolvedNode !== undefined && !isRegularFile(resolvedNode, fsOps)) {
         return false;
       }
     }
