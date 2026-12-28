@@ -47,6 +47,7 @@ import {
   getVoiceSettingsCoordinatorCountForTests,
   localSpeechActionMutationKey,
   localSpeechQueryKey,
+  localTtsQueryKey,
   resetVoiceSettingsQueueForTests,
   voiceSettingsQueryOptions,
 } from "../voice-settings-queries";
@@ -5579,6 +5580,416 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
       expect(getCount).toBe(getCountBeforeCancel);
       expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle");
       expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+    }
+  });
+
+  it("blocks TTS and speech configure when newer speech or TTS inventory reports offline while invalidated computer list is still pending, while allowing online and newer-computer-list controls (R14 P2-1)", async () => {
+    const makeLocalTtsFixture = (
+      computerId: string,
+      status: "offline" | "online" = "online",
+    ): TeamHubLocalTtsView => ({
+      available: true,
+      computer: {
+        computer_id: computerId,
+        display_name: "Studio Mac",
+        status,
+      },
+      config: {
+        keep_loaded_seconds: 600,
+        language: "auto",
+        model_id: "kokoro-v1.0-int8",
+        response_format: "wav",
+        speed: 1,
+        use_gpu: false,
+        voice: "af_heart",
+      },
+      models: [
+        {
+          active: false,
+          default_voice: "af_heart",
+          disk_size_bytes: 135_251_465,
+          engine: "onnxruntime",
+          gpu_supported: false,
+          id: "kokoro-v1.0-int8",
+          language_count: 2,
+          languages: ["zh", "en"],
+          license: "Apache-2.0",
+          license_url: "https://www.apache.org/licenses/LICENSE-2.0",
+          name: "Kokoro v1.0 INT8",
+          opt_in_only: false,
+          ram_estimate_bytes: 1_342_177_280,
+          sample_rate: 24_000,
+          state: "idle",
+          streaming: false,
+          supports_clone: false,
+          voice_count: 20,
+          voices: [
+            {
+              gender: "female",
+              id: "af_heart",
+              language: "en",
+              name: "Heart",
+            },
+          ],
+          vram_estimate_bytes: 0,
+        },
+      ],
+      observed_at: "2026-12-01T12:00:00Z",
+      runtime: {
+        active_model: "kokoro-v1.0-int8",
+        active_sessions: 0,
+        default_voice: "af_heart",
+        effective_device: "cpu",
+        engine: "onnxruntime",
+        keep_loaded_seconds: 600,
+        ram_used_bytes: 390_000_000,
+        requested_device: "cpu",
+        running: true,
+        state: "loaded",
+        vram_used_bytes: 0,
+      },
+      viewer_is_owner: true,
+    });
+
+    // Variant 1: Held settings PUT + invalidated pending computer list (cached online) +
+    // newer speech & TTS inventories resolving offline -> 0 speech configure & 0 TTS configure POSTs.
+    {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = "tenant-r14-p21-held-put-offline-inv";
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "cloud",
+        tts_engine: "local",
+      });
+      let speechStatus: "offline" | "online" = "online";
+      let ttsStatus: "offline" | "online" = "online";
+      let resolveHeldPut: (() => void) | undefined;
+      const speechConfigurePosts: unknown[] = [];
+      const ttsConfigurePosts: unknown[] = [];
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () =>
+          makeVoicePolicy({
+            active_speech_provider: "cloud",
+            speech_provider: "cloud",
+          }),
+        )
+        .on("GET", LOCAL_SPEECH_PATH, () => ({
+          ...makeLocalSpeechView(computerId),
+          computer: {
+            computer_id: computerId,
+            display_name: "Studio Mac",
+            status: speechStatus,
+          },
+        }))
+        .on("GET", LOCAL_TTS_PATH, () =>
+          makeLocalTtsFixture(computerId, ttsStatus),
+        )
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          const next = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          serverSettings = next;
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveHeldPut = () => resolve(next);
+          });
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          const action = (body as { action: string }).action;
+          if (action === "configure") speechConfigurePosts.push(body);
+          return Response.json(
+            { action, computer_id: computerId },
+            { status: 202 },
+          );
+        })
+        .on("POST", LOCAL_TTS_ACTION_PATH, ({ body }) => {
+          const action = (body as { action: string }).action;
+          if (action === "configure") ttsConfigurePosts.push(body);
+          return Response.json(
+            { action, computer_id: computerId },
+            { status: 202 },
+          );
+        });
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      fireEvent.click(await screen.findByRole("tab", { name: /Local/u }));
+      const speakingRegion = await screen.findByRole("region", {
+        name: "Text to speech",
+      });
+      fireEvent.click(await within(speakingRegion).findByRole("radio"));
+      await waitFor(() => expect(resolveHeldPut).toBeDefined());
+
+      // Match event-sync.tsx: invalidate computer list (keep refetch pending with cached "online")
+      // while speech and TTS inventories resolve with newer "offline" timestamps.
+      const listComputersSpy = vi
+        .spyOn(runtime.client, "listTenantLocalComputers")
+        .mockReturnValue(new Promise(() => undefined));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      void queryClient.invalidateQueries({
+        queryKey: localComputersQueryKey(tenant),
+      });
+      speechStatus = "offline";
+      ttsStatus = "offline";
+      await Promise.all([
+        queryClient.refetchQueries({
+          queryKey: localSpeechQueryKey(tenant, computerId),
+        }),
+        queryClient.refetchQueries({
+          queryKey: localTtsQueryKey(tenant, computerId),
+        }),
+      ]);
+
+      resolveHeldPut!();
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Drain FIFO queue.
+      });
+      expect(speechConfigurePosts).toEqual([]);
+      expect(ttsConfigurePosts).toEqual([]);
+      listComputersSpy.mockRestore();
+    }
+
+    // Variant 2: Held speech configure POST + invalidated pending computer list (cached online) +
+    // newer offline inventory (tested for both TTS-only offline and speech-only offline) -> 0 TTS configure POSTs.
+    for (const offlineSource of ["tts", "speech"] as const) {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = `tenant-r14-p21-held-speech-cfg-${offlineSource}`;
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "cloud",
+        tts_engine: "local",
+      });
+      let speechStatus: "offline" | "online" = "online";
+      let ttsStatus: "offline" | "online" = "online";
+      let resolveSpeechConfigure: (() => void) | undefined;
+      const speechConfigurePosts: unknown[] = [];
+      const ttsConfigurePosts: unknown[] = [];
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () =>
+          makeVoicePolicy({
+            active_speech_provider: "cloud",
+            speech_provider: "cloud",
+          }),
+        )
+        .on("GET", LOCAL_SPEECH_PATH, () => ({
+          ...makeLocalSpeechView(computerId),
+          computer: {
+            computer_id: computerId,
+            display_name: "Studio Mac",
+            status: speechStatus,
+          },
+        }))
+        .on("GET", LOCAL_TTS_PATH, () =>
+          makeLocalTtsFixture(computerId, ttsStatus),
+        )
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          const action = (body as { action: string }).action;
+          if (action === "configure") {
+            speechConfigurePosts.push(body);
+            return new Promise<Response>((resolve) => {
+              resolveSpeechConfigure = () =>
+                resolve(
+                  Response.json(
+                    { action, computer_id: computerId },
+                    { status: 202 },
+                  ),
+                );
+            });
+          }
+          return Response.json(
+            { action, computer_id: computerId },
+            { status: 202 },
+          );
+        })
+        .on("POST", LOCAL_TTS_ACTION_PATH, ({ body }) => {
+          const action = (body as { action: string }).action;
+          if (action === "configure") ttsConfigurePosts.push(body);
+          return Response.json(
+            { action, computer_id: computerId },
+            { status: 202 },
+          );
+        });
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      fireEvent.click(await screen.findByRole("tab", { name: /Local/u }));
+      const speakingRegion = await screen.findByRole("region", {
+        name: "Text to speech",
+      });
+      fireEvent.click(await within(speakingRegion).findByRole("radio"));
+      await waitFor(() => expect(resolveSpeechConfigure).toBeDefined());
+      expect(speechConfigurePosts).toHaveLength(1);
+
+      const listComputersSpy = vi
+        .spyOn(runtime.client, "listTenantLocalComputers")
+        .mockReturnValue(new Promise(() => undefined));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      void queryClient.invalidateQueries({
+        queryKey: localComputersQueryKey(tenant),
+      });
+      if (offlineSource === "tts") {
+        ttsStatus = "offline";
+        await queryClient.refetchQueries({
+          queryKey: localTtsQueryKey(tenant, computerId),
+        });
+      } else {
+        speechStatus = "offline";
+        await queryClient.refetchQueries({
+          queryKey: localSpeechQueryKey(tenant, computerId),
+        });
+      }
+
+      resolveSpeechConfigure!();
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Drain FIFO queue.
+      });
+      expect(ttsConfigurePosts).toEqual([]);
+      listComputersSpy.mockRestore();
+    }
+
+    // Variant 3: Online controls (a) online inventories AND (b) older offline TTS inventory
+    // superseded by a strictly newer online computer-list refresh -> 1 TTS configure POST each!
+    for (const controlMode of [
+      "online-inventories",
+      "older-offline-superseded",
+    ] as const) {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = `tenant-r14-p21-control-${controlMode}`;
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "cloud",
+        tts_engine: "local",
+      });
+      let resolveSpeechConfigure: (() => void) | undefined;
+      const speechConfigurePosts: unknown[] = [];
+      const ttsConfigurePosts: unknown[] = [];
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () =>
+          makeVoicePolicy({
+            active_speech_provider: "cloud",
+            speech_provider: "cloud",
+          }),
+        )
+        .on("GET", LOCAL_SPEECH_PATH, () => makeLocalSpeechView(computerId))
+        .on("GET", LOCAL_TTS_PATH, () =>
+          makeLocalTtsFixture(computerId, "online"),
+        )
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          const action = (body as { action: string }).action;
+          if (action === "configure") {
+            speechConfigurePosts.push(body);
+            return new Promise<Response>((resolve) => {
+              resolveSpeechConfigure = () =>
+                resolve(
+                  Response.json(
+                    { action, computer_id: computerId },
+                    { status: 202 },
+                  ),
+                );
+            });
+          }
+          return Response.json(
+            { action, computer_id: computerId },
+            { status: 202 },
+          );
+        })
+        .on("POST", LOCAL_TTS_ACTION_PATH, ({ body }) => {
+          const action = (body as { action: string }).action;
+          if (action === "configure") ttsConfigurePosts.push(body);
+          return Response.json(
+            { action, computer_id: computerId },
+            { status: 202 },
+          );
+        });
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      fireEvent.click(await screen.findByRole("tab", { name: /Local/u }));
+      const speakingRegion = await screen.findByRole("region", {
+        name: "Text to speech",
+      });
+      fireEvent.click(await within(speakingRegion).findByRole("radio"));
+      await waitFor(() => expect(resolveSpeechConfigure).toBeDefined());
+
+      if (controlMode === "older-offline-superseded") {
+        // Seed an older offline TTS cache snapshot, then advance time and
+        // refresh localComputers online so computersUpdatedAt > ttsUpdatedAt.
+        queryClient.setQueryData(
+          localTtsQueryKey(tenant, computerId),
+          makeLocalTtsFixture(computerId, "offline"),
+          { updatedAt: Date.now() - 5_000 },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await queryClient.refetchQueries({
+          queryKey: localComputersQueryKey(tenant),
+        });
+      }
+
+      resolveSpeechConfigure!();
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Drain FIFO queue.
+      });
+      expect(speechConfigurePosts).toHaveLength(1);
+      expect(ttsConfigurePosts).toHaveLength(1);
     }
   });
 

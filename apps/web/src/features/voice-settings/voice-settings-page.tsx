@@ -60,6 +60,7 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLocalComputerPage,
   TeamHubLocalSpeechView,
+  TeamHubLocalTtsView,
   TeamHubUpdateVoiceSettingsRequest,
   TeamHubVoiceMediaPolicy,
   TeamHubVoiceProvider,
@@ -274,11 +275,12 @@ export function VoiceSettingsPage() {
           await publishSettings(updated);
           const isCapturedComputerOnline = () => {
             if (!requestComputerId || !requestComputerOnline) return false;
-            const latestComputers =
-              queryClient.getQueryData<TeamHubLocalComputerPage>(
+            const computersState =
+              queryClient.getQueryState<TeamHubLocalComputerPage>(
                 localComputersQueryKey(requestTenantId),
               );
-            return Boolean(
+            const latestComputers = computersState?.data;
+            const listedOnline = Boolean(
               latestComputers &&
               Array.isArray(latestComputers.items) &&
               latestComputers.items.some(
@@ -287,6 +289,33 @@ export function VoiceSettingsPage() {
                   item.status === "online",
               ),
             );
+            if (!listedOnline) return false;
+            const computersUpdatedAt = computersState?.dataUpdatedAt ?? 0;
+            const inventoryStates = [
+              queryClient.getQueryState<TeamHubLocalSpeechView>(
+                localSpeechQueryKey(requestTenantId, requestComputerId),
+              ),
+              queryClient.getQueryState<TeamHubLocalTtsView>(
+                localTtsQueryKey(requestTenantId, requestComputerId),
+              ),
+            ];
+            for (const inv of inventoryStates) {
+              const computer = inv?.data?.computer;
+              const isNotOlderThanComputers =
+                inv !== undefined &&
+                (inv.dataUpdatedAt > computersUpdatedAt ||
+                  (inv.dataUpdatedAt === computersUpdatedAt &&
+                    !inv.isInvalidated));
+              if (
+                isNotOlderThanComputers &&
+                computer &&
+                computer.computer_id === requestComputerId &&
+                computer.status !== "online"
+              ) {
+                return false;
+              }
+            }
+            return true;
           };
           const speechKey = requestComputerId
             ? localSpeechQueryKey(requestTenantId, requestComputerId)
