@@ -379,6 +379,8 @@ func TestParseAndValidateR2CompatibilityAndSecurityRegressions(t *testing.T) {
 		{"git_log_pickaxe_G_colon", "git log -1 --oneline -G TODO:"},
 		{"git_log_pickaxe_I_colon", "git log -1 --oneline -I TODO:"},
 		{"git_log_format_drive_like_prefix", "git log --format=X:%s"},
+		{"git_log_pretty_bare", "git log --pretty"},
+		{"git_show_pretty_bare", "git show --pretty HEAD"},
 		{"git_log_pretty_format_colons", "git log --pretty=format:%h:%s"},
 		{"git_log_pretty_t_colon", "git log --pretty=t:%s"},
 		{"git_log_since_eq_iso", "git log --since=2026-12-28T00:00:00Z"},
@@ -454,6 +456,13 @@ func TestParseAndValidateR2CompatibilityAndSecurityRegressions(t *testing.T) {
 		{"git_log_grep_flag_smuggle_L_escape", "git log --grep -L1,10:../secret.txt foo"},
 		{"git_log_S_flag_smuggle_L_dotenv", "git log -S -L1,10:C:.env foo"},
 		{"git_log_pretty_no_eq_drive_dotenv", "git log --pretty C:.env"},
+		{"git_log_format_bare_missing_eq", "git log --format"},
+		{"git_show_format_bare_missing_eq", "git show --format"},
+		{"git_show_format_bare_with_head", "git show --format HEAD"},
+		{"git_log_tformat_bare_missing_eq", "git log --tformat"},
+		{"git_show_tformat_bare_missing_eq", "git show --tformat"},
+		{"git_rev_list_format_bare_missing_eq", "git rev-list --format HEAD"},
+		{"git_shortlog_format_bare_missing_eq", "git shortlog --format HEAD"},
 		{"git_log_format_no_eq_etc_passwd", "git log --format /etc/passwd"},
 		{"git_show_pretty_no_eq_head_dotenv", "git show --pretty HEAD:.env"},
 		{"git_shortlog_n_boolean_drive_dotenv", "git shortlog -n C:.env"},
@@ -602,6 +611,23 @@ func TestRunR2BaselineReadOnlyGitAndFileCommandsEndToEnd(t *testing.T) {
 		}
 		if res.RejectedByPolicy || !res.Passed || res.ExitCode != 0 {
 			t.Fatalf("Run(%q) failed: %+v", cmd, res)
+		}
+	}
+
+	for _, rejectedCmd := range []string{
+		"git log --format",
+		"git show --format",
+	} {
+		res, err := Run(context.Background(), Request{
+			Command:   rejectedCmd,
+			GrantRoot: grant,
+			Timeout:   5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("Run(%q) unexpected err: %v", rejectedCmd, err)
+		}
+		if res.Passed || !res.RejectedByPolicy || res.ExitCode != -1 {
+			t.Fatalf("Run(%q) = %+v, want Passed=false RejectedByPolicy=true ExitCode=-1", rejectedCmd, res)
 		}
 	}
 

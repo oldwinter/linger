@@ -473,6 +473,10 @@ func validatePrecheckGit(args []string, resolvedRoot string) error {
 				expectNonPathValueNext = true
 				continue
 			}
+			if (inv.Subcommand == "log" || inv.Subcommand == "show" || inv.Subcommand == "rev-list" || inv.Subcommand == "shortlog") &&
+				(arg == "--format" || arg == "--tformat") {
+				return fmt.Errorf("git %s flag %q requires an =<value> argument", inv.Subcommand, arg)
+			}
 			if !strings.HasPrefix(arg, "--") && len(arg) > 2 && !isGitNonPathShortFlag(inv.Subcommand, arg[1]) {
 				if attached := arg[2:]; looksLikeExternalPath(attached) {
 					if err := confineRelative(attached); err != nil {
