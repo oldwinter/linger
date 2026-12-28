@@ -961,11 +961,12 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
         checkedRunnerJobs += 1;
         expect(runsOn, `${relPath}:${jobId}`).toContain(SAME_REPO_GUARD);
 
-        const expectedFallback = runsOn.includes("'macos-26'")
-          ? "macos-26"
-          : runsOn.includes("'ubuntu-24.04'")
-            ? "ubuntu-24.04"
-            : "ubuntu-latest";
+        const expectedFallback =
+          matchedVar === "CI_MACOS_RUNNER"
+            ? "macos-26"
+            : runsOn.includes("'ubuntu-24.04'")
+              ? "ubuntu-24.04"
+              : "ubuntu-latest";
         const expectedSelfHostedByVar: Record<
           (typeof RUNNER_VARS)[number],
           string
@@ -1322,7 +1323,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     }
 
     // All macOS actions/cache/{restore,save}@v6 steps in p0-agent-runtime-macos
-    // must skip on self-hosted runners (matching p0-agent-runtime-linux).
+    // must enforce exact self-hosted skip conditions (matching p0-agent-runtime-linux).
     const macSteps = p0.jobs?.["p0-agent-runtime-macos"]?.steps ?? [];
     const macCacheRestoreSteps = macSteps.filter((step) =>
       String(step.uses ?? "").startsWith("actions/cache/restore@"),
@@ -1335,15 +1336,37 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     );
     expect(macCacheRestoreSteps).toHaveLength(2);
     expect(macCacheSaveSteps).toHaveLength(2);
-    expect(allMacCacheSteps).toHaveLength(
-      macCacheRestoreSteps.length + macCacheSaveSteps.length,
-    );
-    for (const [index, step] of allMacCacheSteps.entries()) {
-      expect(
-        String(step.if ?? ""),
-        `p0-agent-runtime-macos cache step[${index}] (${step.uses ?? "unknown"}) missing self-hosted cache skip guard`,
-      ).toContain("runner.environment != 'self-hosted'");
-    }
+    expect(allMacCacheSteps).toHaveLength(4);
+    expect(
+      macCacheRestoreSteps.map((step) => ({
+        path: String(step.with?.path ?? ""),
+        if: String(step.if ?? ""),
+      })),
+    ).toEqual([
+      {
+        path: "~/go/pkg/mod",
+        if: "runner.environment != 'self-hosted'",
+      },
+      {
+        path: "~/Library/Caches/go-build",
+        if: "runner.environment != 'self-hosted'",
+      },
+    ]);
+    expect(
+      macCacheSaveSteps.map((step) => ({
+        path: String(step.with?.path ?? ""),
+        if: String(step.if ?? ""),
+      })),
+    ).toEqual([
+      {
+        path: "~/go/pkg/mod",
+        if: "success() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'",
+      },
+      {
+        path: "~/Library/Caches/go-build",
+        if: "${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+      },
+    ]);
   });
 
   it("preserves the top-level `verify` check name with fail-closed fast/heavy lanes and accurate Playwright ldd checks", () => {
