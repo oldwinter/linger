@@ -12,13 +12,20 @@ import {
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { useLocation, useNavigate, useSearchParams } from "react-router";
+import {
+  UNSAFE_DataRouterContext,
+  UNSAFE_NavigationContext,
+  useLocation,
+  useNavigate,
+  useSearchParams,
+} from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -109,6 +116,11 @@ interface PendingSelfOwnerStamp {
   readonly sourceNavigationIdentity: string;
 }
 
+interface DispatchedOwnerStamp {
+  readonly entryKey: string;
+  readonly ownerSignature: string;
+}
+
 const OWNER_STAMP_RUNTIME_PREFIX =
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
@@ -121,10 +133,12 @@ function createOwnerStampNonce(): string {
   return `${OWNER_STAMP_RUNTIME_PREFIX}:${seq}`;
 }
 
-// Per-component-instance WeakMap tracking the single in-flight self-triggered
-// owner-stamp `replace: true` nonce so genuine Back navigations between
-// identical consecutive URLs are never misclassified as self-stamps.
+// Per-component-instance WeakMaps tracking (1) the single in-flight self-triggered
+// owner-stamp `replace: true` nonce so genuine Back navigations between identical
+// consecutive URLs are never misclassified as self-stamps, and (2) the dispatched
+// stamp key so React StrictMode's synchronous double-effect emits strictly 1 replace.
 const pendingSelfOwnerStamps = new WeakMap<object, PendingSelfOwnerStamp>();
+const dispatchedOwnerStamps = new WeakMap<object, DispatchedOwnerStamp>();
 
 // Fixed-point idempotent normalization: handles trailing whitespace after
 // 200-char truncation and lone trailing UTF-16 high surrogates across
@@ -151,24 +165,58 @@ function canonicalizeGallerySearchOwnerQuery(rawQuery: string): string {
   return curr;
 }
 
-// WeakMap keyed by QueryClient -> Map<entryKey, GallerySearchOwner> so direct
-// external URLs lacking location.state still retain cross-mount ownership across
-// immediate re-renders, while useLayoutEffect persists ownership into location.state
-// so history entries survive >200-entry map eviction. GC'd cleanly with QueryClient.
-const claimedUrlSearchOwners = new WeakMap<
-  ReturnType<typeof useQueryClient>,
+// Two-tier zero-leak fallback ownership maps for stateless entries whose
+// owner-stamp `replace: true` has not yet committed (or was interrupted):
+// - Tier 1 (non-"default" unique history keys): runtime bounded 200-entry LRU
+//   holding primitive strings ONLY (zero QueryClient/router/DOM references),
+//   surviving QueryClient swaps and recreated routers with zero cross-test collision.
+// - Tier 2 (initial "default" history key): WeakMap keyed by the active Router /
+//   Navigator instance so QueryClient swaps on the same Router resolve ownership
+//   while separate routers/tests stay isolated and GC cleanly.
+const claimedKeyedUrlSearchOwners = new Map<string, GallerySearchOwner>();
+const claimedDefaultUrlSearchOwners = new WeakMap<
+  object,
   Map<string, GallerySearchOwner>
 >();
 
 function getClaimedUrlSearchOwnerMap(
-  queryClient: ReturnType<typeof useQueryClient>,
+  routerScopeKey: object,
+  locationKey: string,
 ): Map<string, GallerySearchOwner> {
-  let map = claimedUrlSearchOwners.get(queryClient);
+  if (locationKey && locationKey !== "default") {
+    return claimedKeyedUrlSearchOwners;
+  }
+  let map = claimedDefaultUrlSearchOwners.get(routerScopeKey);
   if (!map) {
     map = new Map<string, GallerySearchOwner>();
-    claimedUrlSearchOwners.set(queryClient, map);
+    claimedDefaultUrlSearchOwners.set(routerScopeKey, map);
   }
   return map;
+}
+
+function readClaimedUrlSearchOwner(
+  map: Map<string, GallerySearchOwner>,
+  entryKey: string,
+): GallerySearchOwner | null {
+  const existing = map.get(entryKey);
+  if (existing === undefined) return null;
+  map.delete(entryKey);
+  map.set(entryKey, existing);
+  return existing;
+}
+
+function writeClaimedUrlSearchOwner(
+  map: Map<string, GallerySearchOwner>,
+  entryKey: string,
+  owner: GallerySearchOwner,
+): void {
+  if (map.has(entryKey)) {
+    map.delete(entryKey);
+  } else if (map.size >= MAX_CLAIMED_URL_SEARCH_OWNERS) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(entryKey, owner);
 }
 
 function readLocationSearchOwner(state: unknown): GallerySearchOwner | null {
@@ -246,11 +294,15 @@ export function LibraryGalleryView({
 }) {
   const t = useT();
   const [instanceToken] = useState(() => ({}));
+  const dataRouterContext = useContext(UNSAFE_DataRouterContext);
+  const navigationContext = useContext(UNSAFE_NavigationContext);
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const routerScopeKey: object =
+    dataRouterContext?.router ?? navigationContext.navigator;
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const accountId = identityQuery.data?.account.id;
   const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
@@ -282,13 +334,14 @@ export function LibraryGalleryView({
     : "";
   const pathSearchHash = `${location.pathname}${location.search}${location.hash}`;
   const navigationIdentity = `${location.key}|${location.pathname}|${location.search}`;
+  const sourceOwnerStampEntryKey = `${location.key}|${location.pathname}|${location.search}|${location.hash}`;
   const searchOwnershipEntryKey = `${location.key}|${location.pathname}|${canonicalUrlQuery}`;
 
   // Persistent cross-mount URL search ownership (location.state primary +
-  // QueryClient-scoped WeakMap fallback) synchronously masks any `q` owned by
+  // two-tier leak-free fallback map) synchronously masks any `q` owned by
   // another account, tenant, or QueryClient/runtime lifetime BEFORE building
-  // gallery filters — zero cross-scope `GET ?q=` even across overlapping nav
-  // commits, Back-after-switch, reloads, fresh QueryClients, >200 deep links, or remounts.
+  // gallery filters — zero cross-scope `GET ?q=` even across interrupted stamps,
+  // Back-after-switch, reloads, fresh QueryClients, >200 deep links, or remounts.
   const rawStateOwner = readLocationSearchOwner(location.state);
   const stateOwner =
     canonicalUrlQuery &&
@@ -299,8 +352,13 @@ export function LibraryGalleryView({
   let isForeignUrlQuery = false;
   let ownerToStamp: GallerySearchOwner | null = null;
   if (canonicalUrlQuery) {
-    const claimedMap = getClaimedUrlSearchOwnerMap(queryClient);
-    let owner = stateOwner ?? claimedMap.get(searchOwnershipEntryKey) ?? null;
+    const claimedMap = getClaimedUrlSearchOwnerMap(
+      routerScopeKey,
+      location.key,
+    );
+    let owner =
+      stateOwner ??
+      readClaimedUrlSearchOwner(claimedMap, searchOwnershipEntryKey);
     if (owner === null) {
       owner = {
         authScopeKey,
@@ -308,11 +366,7 @@ export function LibraryGalleryView({
         query: canonicalUrlQuery,
         tenantId,
       };
-      if (claimedMap.size >= MAX_CLAIMED_URL_SEARCH_OWNERS) {
-        const oldestKey = claimedMap.keys().next().value;
-        if (oldestKey !== undefined) claimedMap.delete(oldestKey);
-      }
-      claimedMap.set(searchOwnershipEntryKey, owner);
+      writeClaimedUrlSearchOwner(claimedMap, searchOwnershipEntryKey, owner);
     }
     const isAllowedOwner =
       owner.clientInstanceId === queryClientId &&
@@ -599,28 +653,39 @@ export function LibraryGalleryView({
     latestUpdateUrlStateRef.current = updateUrlState;
   }, [hiddenOnly, updateUrlState]);
 
-  // Consume any pending self-stamp nonce once its target location commits
-  // (or clear it if a different navigation superseded the in-flight replace).
+  // Consume any pending self-stamp nonce and dispatched-stamp dedup record once
+  // the target location commits (or if a different navigation supersedes them).
+  const hasStateOwner = stateOwner !== null;
   useLayoutEffect(() => {
     const pending = pendingSelfOwnerStamps.get(instanceToken);
-    if (!pending) return;
     if (
-      isSelfOwnerStampTransition ||
-      pending.pathSearchHash !== pathSearchHash ||
-      pending.sourceNavigationIdentity !== navigationIdentity
+      pending &&
+      (isSelfOwnerStampTransition ||
+        pending.pathSearchHash !== pathSearchHash ||
+        pending.sourceNavigationIdentity !== navigationIdentity)
     ) {
       pendingSelfOwnerStamps.delete(instanceToken);
     }
+    const dispatched = dispatchedOwnerStamps.get(instanceToken);
+    if (
+      dispatched &&
+      (hasStateOwner || dispatched.entryKey !== sourceOwnerStampEntryKey)
+    ) {
+      dispatchedOwnerStamps.delete(instanceToken);
+    }
   }, [
+    hasStateOwner,
     instanceToken,
     isSelfOwnerStampTransition,
     navigationIdentity,
     pathSearchHash,
+    sourceOwnerStampEntryKey,
   ]);
 
   // Persist legitimately claimed stateless deep-link ownership into
   // location.state (keyed by location.key so consecutive identical PUSHes each
-  // get stamped) with an explicit stampNonce correlating ONLY self-triggered replaces.
+  // get stamped) with an explicit stampNonce correlating ONLY self-triggered
+  // replaces and per-instance dedup so StrictMode emits strictly 1 replace.
   const stampOwnerAuthScopeKey = ownerToStamp?.authScopeKey ?? null;
   const stampOwnerClientInstanceId = ownerToStamp?.clientInstanceId ?? null;
   const stampOwnerQuery = ownerToStamp?.query ?? null;
@@ -634,6 +699,19 @@ export function LibraryGalleryView({
     ) {
       return;
     }
+    const ownerSignature = `${stampOwnerClientInstanceId}|${stampOwnerTenantId}|${stampOwnerAuthScopeKey}|${stampOwnerQuery}`;
+    const alreadyDispatched = dispatchedOwnerStamps.get(instanceToken);
+    if (
+      alreadyDispatched &&
+      alreadyDispatched.entryKey === sourceOwnerStampEntryKey &&
+      alreadyDispatched.ownerSignature === ownerSignature
+    ) {
+      return;
+    }
+    dispatchedOwnerStamps.set(instanceToken, {
+      entryKey: sourceOwnerStampEntryKey,
+      ownerSignature,
+    });
     const stampNonce = createOwnerStampNonce();
     pendingSelfOwnerStamps.set(instanceToken, {
       nonce: stampNonce,
@@ -670,6 +748,7 @@ export function LibraryGalleryView({
     navigate,
     navigationIdentity,
     pathSearchHash,
+    sourceOwnerStampEntryKey,
     stampOwnerAuthScopeKey,
     stampOwnerClientInstanceId,
     stampOwnerQuery,
