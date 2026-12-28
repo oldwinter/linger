@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1913,5 +1914,76 @@ func TestComputeMeshR16ShortRewindAndLiveMeshStatusParity(t *testing.T) {
 				t.Fatalf("Repro B failover_target_id = %q after reimport, want empty", got)
 			}
 		})
+	}
+}
+
+func TestComputeMeshR17ProductionTimeNowStripsMonotonicReadings(t *testing.T) {
+	t.Parallel()
+
+	// Production NewLocalAiController uses real time.Now without a custom clock override.
+	ctrl := NewLocalAiController("comp-prod-mono")
+	vramTotal := uint64(24) << 30
+	vramFree := uint64(18) << 30
+	vramUsed := uint64(6) << 30
+	peerSnap := wire.SystemTelemetrySnapshot{
+		ObservedAt: time.Now().UTC().Format(time.RFC3339),
+		Hardware: wire.SystemTelemetryHardware{
+			Architecture: "discrete",
+			Memory: wire.SystemTelemetryMemory{
+				TotalBytes:        vramTotal,
+				UsedBytes:         vramUsed,
+				FreeHeadroomBytes: vramFree,
+				VramTotalBytes:    &vramTotal,
+				VramUsedBytes:     &vramUsed,
+				VramFreeBytes:     &vramFree,
+				MemoryPressure:    "normal",
+			},
+			Thermal: wire.SystemTelemetryThermal{State: "nominal"},
+		},
+	}
+
+	incoming := time.Now()
+	if !strings.Contains(incoming.String(), " m=") {
+		t.Fatalf("expected time.Now() to carry monotonic reading, got %q", incoming.String())
+	}
+	if err := ctrl.MeshRouter().UpsertPeer(computemesh.PeerNode{
+		PeerID:          "peer-prod-mono",
+		DisplayName:     "Peer Prod Mono",
+		Online:          true,
+		DiscoverySource: computemesh.DiscoverySourceMDNS,
+		EndpointURL:     "http://192.168.50.70:18100/v1",
+		RTTMs:           9.0,
+		LastSeenAt:      incoming,
+		Telemetry:       peerSnap,
+	}); err != nil {
+		t.Fatalf("UpsertPeer: %v", err)
+	}
+
+	for _, st := range ctrl.MeshRouter().SnapshotPeers() {
+		if strings.Contains(st.LastSeenAt.String(), " m=") {
+			t.Fatalf("SnapshotPeers leaked monotonic reading on %s: %q", st.PeerID, st.LastSeenAt.String())
+		}
+	}
+	meshPeers, fo := ctrl.MeshRouter().SnapshotMeshStatus()
+	if fo == nil || fo.TargetPeerID != "peer-prod-mono" {
+		t.Fatalf("expected healthy failover to peer-prod-mono, got %+v", fo)
+	}
+	for _, st := range meshPeers {
+		if strings.Contains(st.LastSeenAt.String(), " m=") {
+			t.Fatalf("SnapshotMeshStatus leaked monotonic reading on %s: %q", st.PeerID, st.LastSeenAt.String())
+		}
+		if st.PeerID == "peer-prod-mono" {
+			raw, err := json.Marshal(st.PeerNode)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			var decoded computemesh.PeerNode
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if !decoded.LastSeenAt.Equal(st.LastSeenAt) {
+				t.Fatalf("JSON round-trip LastSeenAt mismatch: got %v, want %v", decoded.LastSeenAt, st.LastSeenAt)
+			}
+		}
 	}
 }

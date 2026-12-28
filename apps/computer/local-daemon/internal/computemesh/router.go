@@ -486,9 +486,16 @@ func NewMeshRouter(cfg RouterConfig) *MeshRouter {
 	}
 	return &MeshRouter{
 		cfg:   cfg,
-		now:   now,
+		now:   func() time.Time { return now().Round(0) },
 		peers: make(map[string]*peerRecord),
 	}
+}
+
+// nowWall returns the current wall-clock timestamp with any Go monotonic clock
+// reading stripped so Before/After/Sub comparisons track wall-clock steps
+// consistently with JSON-decoded timestamps.
+func (r *MeshRouter) nowWall() time.Time {
+	return r.now().Round(0)
 }
 
 // UpsertPeer registers or refreshes a peer's endpoints, models, RTT, and live telemetry.
@@ -512,11 +519,14 @@ func (r *MeshRouter) UpsertPeer(peer PeerNode) error {
 	if peer.IsLocal && peer.DiscoverySource == "" {
 		peer.DiscoverySource = DiscoverySourceLocal
 	}
+	if !peer.LastSeenAt.IsZero() {
+		peer.LastSeenAt = peer.LastSeenAt.Round(0)
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	now := r.now()
+	now := r.nowWall()
 	// Reject future, stale, or non-advancing explicit remote heartbeats BEFORE
 	// global reconciliation so a rejected write cannot re-anchor unrelated peers.
 	if !peer.IsLocal && !peer.LastSeenAt.IsZero() {
@@ -716,7 +726,7 @@ func (r *MeshRouter) RemovePeer(peerID string) {
 	if _, ok := r.peers[id]; !ok {
 		return
 	}
-	r.reconcileAnchorsAndExpiryLocked(r.now())
+	r.reconcileAnchorsAndExpiryLocked(r.nowWall())
 	delete(r.peers, id)
 }
 
@@ -725,7 +735,7 @@ func (r *MeshRouter) RemovePeer(peerID string) {
 func (r *MeshRouter) UpdateTelemetry(peerID string, snap wire.SystemTelemetrySnapshot, rttMs float64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := r.now()
+	now := r.nowWall()
 	rec, ok := r.peers[strings.TrimSpace(peerID)]
 	if !ok {
 		return false
@@ -769,7 +779,7 @@ func (r *MeshRouter) RecordSuccess(peerID string) {
 func (r *MeshRouter) RecordProbeSuccess(peerID string, probeGen uint64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := r.now()
+	now := r.nowWall()
 	rec, ok := r.peers[strings.TrimSpace(peerID)]
 	if !ok {
 		return false
@@ -810,7 +820,7 @@ func (r *MeshRouter) RecordFailure(peerID string) CircuitState {
 func (r *MeshRouter) RecordProbeFailure(peerID string, probeGen uint64) (CircuitState, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := r.now()
+	now := r.nowWall()
 	rec, ok := r.peers[strings.TrimSpace(peerID)]
 	if !ok {
 		return CircuitClosed, false
@@ -1072,7 +1082,7 @@ func (r *MeshRouter) SelectPeer(req RouteRequest) (RouteDecision, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	now := r.now()
+	now := r.nowWall()
 	r.reconcileAnchorsAndExpiryLocked(now)
 
 	maxRTT := req.MaxAcceptableRTTMs
@@ -1245,7 +1255,7 @@ func isBetterCandidate(a, b *candidatePick) bool {
 // mismatch or revive expired observations.
 func (r *MeshRouter) withReanchoredRead(fn func(now time.Time)) {
 	r.mu.RLock()
-	now := r.now()
+	now := r.nowWall()
 	if !r.needsReconcileLocked(now) {
 		defer r.mu.RUnlock()
 		fn(now)
@@ -1255,7 +1265,7 @@ func (r *MeshRouter) withReanchoredRead(fn func(now time.Time)) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now = r.now()
+	now = r.nowWall()
 	r.reconcileAnchorsAndExpiryLocked(now)
 	fn(now)
 }
@@ -1525,10 +1535,12 @@ func (r *MeshRouter) evaluateCandidateWithOptions(
 		eval.RejectReason = "peer_offline"
 		return eval, false
 	}
+	now = now.Round(0)
 	staleAnchor := ttlAnchorAt
 	if staleAnchor.IsZero() {
 		staleAnchor = peer.LastSeenAt
 	}
+	staleAnchor = staleAnchor.Round(0)
 	if !peer.IsLocal && (heartbeatExpired || (!staleAnchor.IsZero() && now.Sub(staleAnchor) > r.cfg.PeerStaleTTL)) {
 		eval.RejectReason = "heartbeat_stale"
 		return eval, false

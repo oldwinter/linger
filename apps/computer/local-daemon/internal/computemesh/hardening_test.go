@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -5410,4 +5411,211 @@ func TestR16ShortRewindSnapshotsAndLiveRuntimeFields(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestR17StripsMonotonicClockReadingsAcrossRouterAndSnapshots(t *testing.T) {
+	t.Parallel()
+
+	snap := makeDiscreteTelemetry(24, 18, 10, 50, 0, 4, 0, false)
+	assertWallOnly := func(t *testing.T, label string, ts time.Time) {
+		t.Helper()
+		if ts.IsZero() {
+			return
+		}
+		if strings.Contains(ts.String(), " m=") {
+			t.Fatalf("%s retained monotonic clock reading: %q", label, ts.String())
+		}
+	}
+
+	t.Run("RealTimeNowAndDirectNowSwapStripEveryInternalAndExportedTimestamp", func(t *testing.T) {
+		liveNow := time.Now()
+		if !strings.Contains(liveNow.String(), " m=") {
+			t.Fatalf("expected time.Now() to carry a monotonic reading in Go runtime, got %q", liveNow.String())
+		}
+
+		// Use default time.Now clock AND also test swapping r.now directly to time.Now.
+		router := NewMeshRouter(RouterConfig{
+			PeerStaleTTL:         60 * time.Second,
+			FailureThreshold:     1,
+			OpenCooldown:         time.Nanosecond,
+			HalfOpenProbeTimeout: 5 * time.Second,
+		})
+		router.now = time.Now
+
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "local-mono",
+			IsLocal:         true,
+			Online:          true,
+			DiscoverySource: DiscoverySourceLocal,
+			EndpointURL:     "http://127.0.0.1:8080/v1",
+			LastSeenAt:      time.Now(),
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer local: %v", err)
+		}
+
+		if err := router.UpsertPeer(PeerNode{
+			PeerID:          "peer-mono",
+			DisplayName:     "Peer-Mono",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.248:8080/v1",
+			RTTMs:           10.0,
+			LastSeenAt:      time.Now(),
+			LoadedModels:    []string{"qwen3-8b"},
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer remote: %v", err)
+		}
+
+		if !router.UpdateTelemetry("peer-mono", snap, 9.0) {
+			t.Fatalf("UpdateTelemetry returned false")
+		}
+		if st := router.RecordFailure("peer-mono"); st != CircuitOpen {
+			t.Fatalf("expected CircuitOpen, got %v", st)
+		}
+		// Inspect CircuitOpensUntil before cooldown elapses on a longer-cooldown router.
+		openRouter := NewMeshRouter(RouterConfig{
+			PeerStaleTTL:     60 * time.Second,
+			FailureThreshold: 1,
+			OpenCooldown:     30 * time.Second,
+			Now:              time.Now,
+		})
+		if err := openRouter.UpsertPeer(PeerNode{
+			PeerID:          "peer-open-mono",
+			Online:          true,
+			DiscoverySource: DiscoverySourceMDNS,
+			EndpointURL:     "http://192.168.1.247:8080/v1",
+			RTTMs:           8.0,
+			LastSeenAt:      time.Now(),
+			Telemetry:       snap,
+		}); err != nil {
+			t.Fatalf("UpsertPeer openRouter: %v", err)
+		}
+		openRouter.RecordFailure("peer-open-mono")
+		openSnaps := openRouter.SnapshotPeers()
+		if len(openSnaps) != 1 || openSnaps[0].CircuitOpensUntil == nil {
+			t.Fatalf("expected CircuitOpensUntil populated, got %+v", openSnaps)
+		}
+		assertWallOnly(t, "openRouter.CircuitOpensUntil", *openSnaps[0].CircuitOpensUntil)
+		assertWallOnly(t, "openRouter.LastSeenAt", openSnaps[0].LastSeenAt)
+
+		// Reserve half-open probe on router (OpenCooldown = 1ns).
+		time.Sleep(time.Millisecond)
+		dec, err := router.SelectPeer(RouteRequest{ModelID: "qwen3-8b"})
+		if err != nil || dec.ProbeGeneration == 0 {
+			t.Fatalf("expected half-open probe reservation, got dec=%+v err=%v", dec, err)
+		}
+
+		router.mu.RLock()
+		rec := router.peers["peer-mono"]
+		localRec := router.peers["local-mono"]
+		assertWallOnly(t, "local.node.LastSeenAt", localRec.node.LastSeenAt)
+		assertWallOnly(t, "remote.node.LastSeenAt", rec.node.LastSeenAt)
+		assertWallOnly(t, "remote.acceptedLastSeen.at", rec.acceptedLastSeen.at)
+		assertWallOnly(t, "remote.ttlAnchorAt", rec.ttlAnchorAt)
+		assertWallOnly(t, "remote.openedAt", rec.openedAt)
+		assertWallOnly(t, "remote.halfOpenProbeSince", rec.halfOpenProbeSince)
+		assertWallOnly(t, "remote.heartbeatFloor.floorAt", rec.heartbeatFloor.floorAt.at)
+		assertWallOnly(t, "remote.heartbeatFloor.lastLiveAt", rec.heartbeatFloor.lastLiveAt.at)
+		assertWallOnly(t, "remote.heartbeatFloor.maxFutureCutoff", rec.heartbeatFloor.maxFutureCutoff.at)
+		for i, ep := range rec.endpoints {
+			assertWallOnly(t, fmt.Sprintf("ep[%d].observedRTTAt", i), ep.observedRTTAt)
+			assertWallOnly(t, fmt.Sprintf("ep[%d].rttTTLAnchorAt", i), ep.rttTTLAnchorAt)
+		}
+		router.mu.RUnlock()
+
+		for _, st := range router.SnapshotPeers() {
+			assertWallOnly(t, "SnapshotPeers."+st.PeerID+".LastSeenAt", st.LastSeenAt)
+			if st.CircuitOpensUntil != nil {
+				assertWallOnly(t, "SnapshotPeers."+st.PeerID+".CircuitOpensUntil", *st.CircuitOpensUntil)
+			}
+		}
+		meshPeers, _ := router.SnapshotMeshStatus()
+		for _, st := range meshPeers {
+			assertWallOnly(t, "SnapshotMeshStatus."+st.PeerID+".LastSeenAt", st.LastSeenAt)
+			if st.CircuitOpensUntil != nil {
+				assertWallOnly(t, "SnapshotMeshStatus."+st.PeerID+".CircuitOpensUntil", *st.CircuitOpensUntil)
+			}
+		}
+	})
+
+	t.Run("MonotonicBearingBaseWithWallRewindMatchesJSONRoundTrip", func(t *testing.T) {
+		for _, prof := range []struct {
+			name      string
+			rewindSec int
+			saveSec   int
+			expireSec int
+		}{
+			{name: "rewind_30s", rewindSec: -30, saveSec: 29, expireSec: 31},
+			{name: "rewind_59s", rewindSec: -59, saveSec: 0, expireSec: 2},
+		} {
+			t.Run(prof.name, func(t *testing.T) {
+				t0Mono := time.Now()
+				if !strings.Contains(t0Mono.String(), " m=") {
+					t.Fatalf("expected monotonic reading on time.Now(), got %q", t0Mono.String())
+				}
+				now := t0Mono
+				router := NewMeshRouter(RouterConfig{
+					PeerStaleTTL: 60 * time.Second,
+					Now:          func() time.Time { return now },
+				})
+
+				if err := router.UpsertPeer(PeerNode{
+					PeerID:          "peer-ntp",
+					DisplayName:     "Peer-NTP",
+					Online:          true,
+					DiscoverySource: DiscoverySourceMDNS,
+					EndpointURL:     "http://192.168.1.246:8080/v1",
+					RTTMs:           10.0,
+					AltEndpoints: []PeerEndpoint{
+						{Source: DiscoverySourceTailscale, URL: "http://100.64.1.246:8080/v1", RTTMs: 9.0},
+					},
+					LastSeenAt:   t0Mono,
+					LoadedModels: []string{"qwen3-8b"},
+					Telemetry:    snap,
+				}); err != nil {
+					t.Fatalf("UpsertPeer t0Mono: %v", err)
+				}
+
+				// Simulate NTP wall step backward (wall-only timestamp, or monotonic-bearing shifted time).
+				now = t0Mono.Round(0).Add(time.Duration(prof.rewindSec) * time.Second)
+				_ = router.SnapshotPeers()
+
+				now = t0Mono.Add(time.Duration(prof.saveSec) * time.Second)
+				if !router.UpdateTelemetry("peer-ntp", snap, 500.0) {
+					t.Fatalf("UpdateTelemetry 500ms returned false")
+				}
+				meshPeers, fo := router.SnapshotMeshStatus()
+				if fo == nil || fo.TargetEndpoint != "http://100.64.1.246:8080/v1" {
+					t.Fatalf("expected live failover to TS 9ms at saveSec=%d, got %+v", prof.saveSec, fo)
+				}
+				if len(meshPeers[0].AltEndpoints) != 0 {
+					t.Fatalf("monotonic reading hid wall rewind and leaked TS 9ms into snapshot: %+v", meshPeers[0].PeerNode)
+				}
+				assertWallOnly(t, "meshPeers[0].LastSeenAt", meshPeers[0].LastSeenAt)
+
+				raw, err := json.Marshal(meshPeers[0].PeerNode)
+				if err != nil {
+					t.Fatalf("json.Marshal: %v", err)
+				}
+				var decoded PeerNode
+				if err := json.Unmarshal(raw, &decoded); err != nil {
+					t.Fatalf("json.Unmarshal: %v", err)
+				}
+
+				now = t0Mono.Add(time.Duration(prof.expireSec) * time.Second)
+				if dec, ok := router.SelectFailoverPeer(); ok {
+					t.Fatalf("expected expiry at expireSec=%d, got %+v", prof.expireSec, dec)
+				}
+				router.RemovePeer("peer-ntp")
+				if err := router.UpsertPeer(decoded); err != nil {
+					t.Fatalf("reimport decoded: %v", err)
+				}
+				if dec, ok := router.SelectFailoverPeer(); ok {
+					t.Fatalf("reimport revived expired RTT after monotonic-stripped wall rewind: %+v", dec)
+				}
+			})
+		}
+	})
 }
