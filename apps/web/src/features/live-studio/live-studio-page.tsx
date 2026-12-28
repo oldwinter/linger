@@ -29,10 +29,12 @@ import { useT } from "@/i18n/use-translation";
 import "@/app/live-studio.css";
 import { liveStudioMessages as m } from "./live-studio.messages";
 import {
+  buildStudioUrl,
   buildTowerHash,
   createStudioSelectionStore,
   isUnmodifiedPrimaryClick,
   parseStudioHash,
+  readStudioHistoryState,
   type StudioSelectionHandoff,
   type StudioSelectionStore,
 } from "./studio-hash";
@@ -145,43 +147,26 @@ export function LiveStudioPage() {
     selection: hashSelection,
     hasSelectionParams: hasHashSelection,
   } = parsedHash;
-  const [selectionStore] = useState(() =>
-    createStudioSelectionStore(
-      hashView === "#tower" && hasHashSelection ? hashSelection : {},
-    ),
+  const historyState = useMemo(
+    () => readStudioHistoryState(location.state),
+    [location.state],
   );
+  // Committed selection store starts empty and NEVER ingests unvalidated raw
+  // `#tower?...` URL params before Tower verifies and commits them.
+  const [selectionStore] = useState(() => createStudioSelectionStore());
   const sharedSelection = useSyncExternalStore(
     selectionStore.subscribe,
     selectionStore.get,
   );
+  const [roomsRevision, setRoomsRevision] = useState(0);
 
-  // Synchronize route-driven hash transitions:
-  // - Entering plain #canvas (click or browser history) always clears shared
-  //   selection so returning to #tower or 2D never resurrects an old selection.
-  // - While Tower is NOT yet mounted (e.g. still lazy-loading), seed pending
-  //   URL intent so immediate shortcut toggles stay responsive; once Tower IS
-  //   mounted, Tower owns canonical resolution/rejection and publishes directly
-  //   to `selectionStore`.
+  // Entering plain #canvas (click or browser history) always clears committed
+  // selection so returning to #tower or 2D never resurrects an old selection.
   useEffect(() => {
     if (hashView === "#canvas") {
       selectionStore.set({ actorId: null, roomId: null });
-    } else if (
-      hashView === "#tower" &&
-      hasHashSelection &&
-      !selectionStore.isTowerMounted()
-    ) {
-      selectionStore.set({
-        actorId: hashSelection.actorId ?? null,
-        roomId: hashSelection.roomId ?? null,
-      });
     }
-  }, [
-    hashSelection.actorId,
-    hashSelection.roomId,
-    hashView,
-    hasHashSelection,
-    selectionStore,
-  ]);
+  }, [hashView, selectionStore]);
 
   // Clear shared selection whenever an authoritative live snapshot confirms
   // the selected actor has been removed, or cached tenant rooms confirm the
@@ -238,31 +223,48 @@ export function LiveStudioPage() {
     };
     pruneInvalidSelection();
     return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type === "updated" || event.type === "added") {
+      if (event.type === "updated") {
+        if (
+          Array.isArray(event.query.queryKey) &&
+          event.query.queryKey[2] === roomsKey[2]
+        ) {
+          setRoomsRevision((r) => r + 1);
+        }
         pruneInvalidSelection();
       }
     });
   }, [queryClient, selectionStore, tenantId]);
 
-  const effectiveSelection = useMemo<StudioSelectionHandoff>(
-    () =>
-      hashView === "#tower" && hasHashSelection
-        ? {
-            actorId: hashSelection.actorId ?? null,
-            roomId: hashSelection.roomId ?? null,
-          }
-        : {
-            actorId: sharedSelection.actorId ?? null,
-            roomId: sharedSelection.roomId ?? null,
-            ...(sharedSelection.roomCleared ? { roomCleared: true } : {}),
-          },
-    [
-      hasHashSelection,
-      hashSelection.actorId,
-      hashSelection.roomId,
-      hashView,
-      sharedSelection,
-    ],
+  const towerInitialSelection = useMemo<StudioSelectionHandoff>(() => {
+    if (hashView === "#tower" && hasHashSelection) {
+      return {
+        actorId: hashSelection.actorId ?? null,
+        roomId: hashSelection.roomId ?? null,
+      };
+    }
+    if (hashView === "#tower" && historyState.studioCleared) {
+      return { actorId: null, roomId: null };
+    }
+    return {
+      actorId: sharedSelection.actorId ?? null,
+      roomId: sharedSelection.roomId ?? null,
+      ...(sharedSelection.roomCleared ? { roomCleared: true } : {}),
+    };
+  }, [
+    hasHashSelection,
+    hashSelection.actorId,
+    hashSelection.roomId,
+    hashView,
+    historyState.studioCleared,
+    sharedSelection,
+  ]);
+  const cardsSelection = useMemo<StudioSelectionHandoff>(
+    () => ({
+      actorId: sharedSelection.actorId ?? null,
+      roomId: sharedSelection.roomId ?? null,
+      ...(sharedSelection.roomCleared ? { roomCleared: true } : {}),
+    }),
+    [sharedSelection],
   );
   const handleSelectionChange = useCallback(
     (next: StudioSelectionHandoff) => {
@@ -274,7 +276,7 @@ export function LiveStudioPage() {
   if (hashView === "#canvas") {
     return (
       <main className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-app-canvas text-app-ink">
-        <Suspense fallback={<Link to={location.pathname}>2D</Link>}>
+        <Suspense fallback={<Link to={buildStudioUrl(location, "")}>2D</Link>}>
           <OpsCanvas StudioApprovalDrawer={StudioApprovalDrawer} />
         </Suspense>
       </main>
@@ -292,14 +294,14 @@ export function LiveStudioPage() {
           fallback={
             <TowerLoadingFallback
               canvasLabel={t(cm.canvasViewTab)}
-              pathname={location.pathname}
+              pathname={buildStudioUrl(location, "")}
               title={t(m.pageTitle)}
             />
           }
         >
           <Tower
             StudioApprovalDrawer={StudioApprovalDrawer}
-            initialSelection={effectiveSelection}
+            initialSelection={towerInitialSelection}
             onSelectionChange={handleSelectionChange}
             selectionStore={selectionStore}
           />
@@ -309,8 +311,9 @@ export function LiveStudioPage() {
   }
   return (
     <StudioCards
-      initialSelection={effectiveSelection}
+      initialSelection={cardsSelection}
       onSelectionChange={handleSelectionChange}
+      roomsRevision={roomsRevision}
       selectionStore={selectionStore}
     />
   );
@@ -319,14 +322,17 @@ export function LiveStudioPage() {
 function StudioCards({
   initialSelection,
   onSelectionChange,
+  roomsRevision,
   selectionStore,
 }: {
   initialSelection: StudioSelectionHandoff;
   onSelectionChange: (selection: StudioSelectionHandoff) => void;
+  roomsRevision: number;
   selectionStore: StudioSelectionStore;
 }) {
   const t = useT();
   const { tenantId = "" } = useParams();
+  const queryClient = useQueryClient();
   const visible = useDocumentVisibility();
   const reducedMotion = usePrefersReducedMotion();
 
@@ -346,6 +352,24 @@ function StudioCards({
 
   const snapshotQuery = useLiveStudioSnapshot(tenantId, visible);
   const timelapseQuery = useLiveStudioTimelapse(tenantId, redactTimelapse);
+
+  const resolveValidRoomId = useCallback(
+    (candidateRoomId: string | null | undefined): string | null => {
+      if (!candidateRoomId) return null;
+      if (!tenantId) return candidateRoomId;
+      const roomState = queryClient.getQueryState<{
+        items?: TeamHubRoomListItem[];
+      }>(tenantRoomsQueryKey(tenantId));
+      const items = roomState?.data?.items;
+      if (!Array.isArray(items)) return candidateRoomId;
+      return items.some(
+        (room) => room && !room.archived_at && room.id === candidateRoomId,
+      )
+        ? candidateRoomId
+        : null;
+    },
+    [queryClient, tenantId],
+  );
 
   const snapshot = snapshotQuery.data;
   const timelapse = timelapseQuery.data;
@@ -399,16 +423,18 @@ function StudioCards({
 
   const selectActor = useCallback(
     (nextActorId: string | null, roomId?: string | null) => {
-      const nextRoomId = nextActorId ? (roomId ?? null) : null;
+      const validRoomId = nextActorId ? resolveValidRoomId(roomId) : null;
+      const nextRoomCleared = Boolean(nextActorId && roomId && !validRoomId);
       setSelectedActorId(nextActorId);
-      setSelectedRoomId(nextRoomId);
-      setRoomCleared(false);
+      setSelectedRoomId(validRoomId);
+      setRoomCleared(nextRoomCleared);
       onSelectionChange({
         actorId: nextActorId,
-        roomId: nextRoomId,
+        roomId: validRoomId,
+        ...(nextRoomCleared ? { roomCleared: true } : {}),
       });
     },
-    [onSelectionChange],
+    [onSelectionChange, resolveValidRoomId],
   );
 
   const whip = useStudioWhip({
@@ -420,24 +446,29 @@ function StudioCards({
   // Preserve the incoming roomId alongside a valid actorId (e.g., sibling
   // station in a different room than snapshot's representative room_id) as
   // well as room-only selections until explicitly changed in 2D or confirmed
-  // removed. Never reconstruct an explicitly cleared/removed room from
-  // `selectedAgent.room_id`.
+  // removed. Always validate against authoritative cached rooms so deleted
+  // rooms never reappear on reselection.
   const viewHandoff = useMemo<StudioSelectionHandoff>(() => {
+    void roomsRevision;
     if (hasAuthoritativeSnapshot && selectedActorId && !selectedAgent) {
       return { actorId: null, roomId: null };
     }
     const actorId = selectedAgent?.actor_id ?? selectedActorId ?? null;
-    const roomId = roomCleared
+    const rawRoomId = roomCleared
       ? null
       : (selectedRoomId ?? selectedAgent?.room_id ?? null);
+    const roomId = resolveValidRoomId(rawRoomId);
+    const cleared = roomCleared || Boolean(actorId && rawRoomId && !roomId);
     return {
       actorId,
       roomId,
-      ...(roomCleared ? { roomCleared: true } : {}),
+      ...(cleared ? { roomCleared: true } : {}),
     };
   }, [
     hasAuthoritativeSnapshot,
+    resolveValidRoomId,
     roomCleared,
+    roomsRevision,
     selectedActorId,
     selectedAgent,
     selectedRoomId,
@@ -497,6 +528,7 @@ function StudioCards({
             className="rounded-full border border-border bg-app-surface px-4 py-2 text-sm font-medium hover:bg-app-hover"
             aria-label={"3D · " + t(m.pageTitle)}
             onClick={() => onSelectionChange(viewHandoff)}
+            state={{ studioGen: selectionStore.currentGen() }}
             to={buildTowerHash(viewHandoff)}
           >
             3D

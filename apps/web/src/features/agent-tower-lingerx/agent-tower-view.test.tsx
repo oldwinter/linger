@@ -848,13 +848,399 @@ it("defers provisional member_preview handoff until authoritative ready, consume
     expect(store.get()).toEqual({ actorId: null, roomId: null });
     expect(currentHash).toBe("#tower");
 
-    // 8. P2-R3-04: History Back to older #tower?actor=a&room=Design after `wa`
-    //    was invalidated does NOT reopen idle Nova and strips the stale URL.
+    // 8. P2-R3-04: History entry for older invalidated #tower?actor=a&room=Design
+    //    does NOT reopen idle Nova and strips the stale URL.
     act(() => nav("/t/north/studio#tower?actor=a&room=Design"));
     expect(screen.queryByTestId("tower-card")).toBeNull();
     expect(store.get()).toEqual({ actorId: null, roomId: null });
     expect(currentHash).toBe("#tower");
   } finally {
     app.unmount();
+  }
+});
+
+it("handles real POP history traversal (unrelated sibling preserved, invalidated entry blocked after reselection, cleared Forward entry), pre-ready manual preview rebind, warm-cache refetch deferral, pending B protection, Theme/failed-return canonicalization, and preserves location.search", async () => {
+  const store = createStudioSelectionStore();
+  const state = {
+    ready: false,
+    fresh: false,
+    workActive: false,
+    roomBWork: false,
+    designRoomPresent: true,
+    snapshotActorIds: new Set(["a", "b"]),
+  };
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout) =>
+      ({
+        building: plan(
+          {
+            people: [
+              { name: "Nova", id: "a", outfit: "codex" },
+              { name: "Lyra", id: "b", outfit: "claude" },
+            ],
+            rooms: [
+              ...(state.designRoomPresent
+                ? [
+                    {
+                      id: "Design",
+                      title: "Design",
+                      state: "idle" as const,
+                      members: ["a"],
+                    },
+                  ]
+                : []),
+              {
+                id: "Research",
+                title: "Research",
+                state: "idle" as const,
+                members: ["a", "b"],
+              },
+            ],
+            signals: [
+              ...(state.workActive
+                ? [
+                    {
+                      actor: "a",
+                      room: "Design",
+                      state: "working" as const,
+                      work: "wa",
+                    },
+                  ]
+                : []),
+              ...(state.roomBWork
+                ? [
+                    {
+                      actor: "a",
+                      room: "Research",
+                      state: "working" as const,
+                      work: "wb",
+                    },
+                  ]
+                : []),
+            ],
+            home: "Home",
+          },
+          layout,
+        ),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+        ready: state.ready,
+        fresh: state.fresh,
+        snapshotActorIds: state.snapshotActorIds,
+      }) as unknown as ReturnType<typeof tower.useTower>,
+  );
+
+  let nav!: ReturnType<typeof useNavigate>;
+  let loc!: ReturnType<typeof useLocation>;
+  function Harness() {
+    nav = useNavigate();
+    loc = useLocation();
+    return (
+      <AgentTowerView StudioApprovalDrawer={Drawer} selectionStore={store} />
+    );
+  }
+  const tree = () => (
+    <MemoryRouter initialEntries={["/t/north/studio?filter=today#tower"]}>
+      <Routes>
+        <Route path="/t/:tenantId/studio" element={<Harness />} />
+      </Routes>
+    </MemoryRouter>
+  );
+  const app = render(tree());
+  try {
+    // P2-R4-01 + P3-R4-01: Pre-ready manual click on member_preview stays provisional
+    // and preserves `?filter=today` in replaced URL.
+    fireEvent.click(button("Nova'1"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova'1");
+    expect(loc.search).toBe("?filter=today");
+    expect(loc.hash).toBe("#tower?actor=a&room=Design");
+
+    // Authoritative ready + fresh arrives with active work `wa` -> rebinds desk identity!
+    state.ready = true;
+    state.fresh = true;
+    state.workActive = true;
+    app.rerender(tree());
+
+    // P2-R4-08: Opening and closing Theme keeps desk identity intact so `wa` resolution still invalidates!
+    click("Theme");
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    click("Theme");
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova'1");
+
+    // `wa` finishes -> card closes, store clears, URL strips to #tower while preserving `?filter=today`!
+    state.workActive = false;
+    app.rerender(tree());
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+    expect(loc.search).toBe("?filter=today");
+    expect(loc.hash).toBe("#tower");
+
+    // P2-R4-02: Warm-cache refetch (`ready=true, fresh=false`) on `#tower?actor=a&room=Research`
+    // when Research station `wb` has not arrived yet does NOT prematurely fall back to Design!
+    state.fresh = false;
+    state.designRoomPresent = true;
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=a&room=Research");
+    });
+    expect(loc.hash).toBe("#tower?actor=a&room=Research");
+    // Background refetch resolves with `wb` in Research -> selects Research!
+    state.roomBWork = true;
+    state.fresh = true;
+    app.rerender(tree());
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Research" });
+    expect(loc.hash).toBe("#tower?actor=a&room=Research");
+
+    // P2-R4-04 Repro 1 (real POP navigate(-1)): valid idle A/Research -> push A/Design (wa) -> resolve wa -> Back to A/Research MUST stay valid!
+    state.roomBWork = false;
+    state.workActive = true;
+    app.rerender(tree());
+    // Establish a clean, valid idle A/Research history entry first:
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=a&room=Research", {
+        state: { studioGen: store.currentGen() },
+      });
+    });
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Research" });
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=a&room=Design");
+    });
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Design" });
+    state.workActive = false;
+    app.rerender(tree());
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    act(() => {
+      void nav(-1);
+    });
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Research" });
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova'2");
+
+    // P2-R4-04 Repro 2 (real POP): A/Design(wa) -> B/Research -> A/Design(wa) -> resolve wa -> manually select idle A/Design -> Back twice -> older invalidated A/Design MUST NOT reopen!
+    state.workActive = true;
+    app.rerender(tree());
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=a&room=Design");
+    });
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=b&room=Research");
+    });
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=a&room=Design");
+    });
+    state.workActive = false;
+    app.rerender(tree());
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    // Fresh manual reselection of idle Nova in Design succeeds cleanly:
+    fireEvent.click(button("Nova'1"));
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova'1");
+    // POP back to Lyra:
+    act(() => {
+      void nav(-1);
+    });
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    // POP back again to the older invalidated A/Design entry -> MUST NOT reopen!
+    act(() => {
+      void nav(-1);
+    });
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+
+    // P2-R4-05 Repro 2 (real POP Forward to cleared #tower entry):
+    // Valid Lyra -> push absent actor (rejected & replaced with cleared #tower) -> Back to Lyra -> Forward to cleared #tower MUST clear Lyra!
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=b&room=Research");
+    });
+    expect(store.get()).toEqual({ actorId: "b", roomId: "Research" });
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=gone&room=Research");
+    });
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(loc.hash).toBe("#tower");
+    act(() => {
+      void nav(-1);
+    });
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    act(() => {
+      void nav(1);
+    });
+    expect(screen.queryByTestId("tower-card")).toBeNull();
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+
+    // P2-R4-03: Invalidating A while inbox is not ready + pending B/Research navigation MUST NOT strip B's URL!
+    state.workActive = true;
+    app.rerender(tree());
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=a&room=Design");
+    });
+    expect(store.get()).toEqual({ actorId: "a", roomId: "Design" });
+    state.ready = false;
+    app.rerender(tree());
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?actor=b&room=Research");
+    });
+    // Drop A from snapshot while B/Research is pending -> A closes, B's URL remains intact!
+    state.snapshotActorIds = new Set(["b"]);
+    app.rerender(tree());
+    expect(loc.hash).toBe("#tower?actor=b&room=Research");
+    state.ready = true;
+    app.rerender(tree());
+    expect(
+      within(screen.getByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Lyra");
+    expect(store.get()).toEqual({ actorId: "b", roomId: "Research" });
+
+    // P2-R4-06: Room-only `#tower?room=Design` normalizes to `#tower` when Design is removed.
+    act(() => {
+      void nav("/t/north/studio?filter=today#tower?room=Design");
+    });
+    expect(store.get()).toEqual({ actorId: null, roomId: "Design" });
+    state.designRoomPresent = false;
+    app.rerender(tree());
+    expect(store.get()).toEqual({ actorId: null, roomId: null });
+    expect(loc.hash).toBe("#tower");
+    expect(loc.search).toBe("?filter=today");
+  } finally {
+    app.unmount();
+  }
+});
+
+it("integrates real LiveStudioPage POP navigation across 3D <-> 2D without leaking unverified pending params", async () => {
+  const runtime = createTestTeamHubRuntime();
+  runtime.server
+    .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+      agents: [
+        {
+          actor_id: "a",
+          avatar_key: "figure:polar_bear:BA4734",
+          compacting: false,
+          display_name: "Nova",
+          error_streak: 0,
+          role: "Researcher",
+          room_id: "Design",
+          state: "idle",
+          updated_at: "2026-12-05T10:00:00Z",
+        },
+        {
+          actor_id: "b",
+          avatar_key: "figure:band_04:698470",
+          compacting: false,
+          display_name: "Lyra",
+          error_streak: 0,
+          role: "Implementer",
+          room_id: "Research",
+          state: "working",
+          updated_at: "2026-12-05T10:01:00Z",
+        },
+      ],
+      handoff_edges: [],
+      studio_lighting: "day",
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () => ({
+      events: [],
+      generated_at: "2026-12-05T10:10:00Z",
+      redacted: true,
+      summary: {
+        active_duration_sec: 0,
+        approvals_pending: 0,
+        completed_count: 0,
+        errors_count: 0,
+        waiting_quota_count: 0,
+      },
+      window_hours: 12,
+    }));
+
+  const state = { ready: true, fresh: true };
+  vi.spyOn(tower, "useTower").mockImplementation(
+    (_tenant, layout) =>
+      ({
+        building: plan(
+          {
+            people: [
+              { name: "Nova", id: "a", outfit: "codex" },
+              { name: "Lyra", id: "b", outfit: "claude" },
+            ],
+            rooms: [
+              { id: "Design", title: "Design", state: "idle", members: ["a"] },
+              {
+                id: "Research",
+                title: "Research",
+                state: "idle",
+                members: ["a", "b"],
+              },
+            ],
+            signals: [],
+            home: "Home",
+          },
+          layout,
+        ),
+        inbox: { decisions: [] },
+        online: true,
+        quota: false,
+        routines: 0,
+        ready: state.ready,
+        fresh: state.fresh,
+        snapshotActorIds: new Set(["a", "b"]),
+      }) as unknown as ReturnType<typeof tower.useTower>,
+  );
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  let nav!: ReturnType<typeof useNavigate>;
+  function PageHarness() {
+    nav = useNavigate();
+    return <LiveStudioPage />;
+  }
+  const tenantId = runtime.seed.tenant.id;
+  const app = render(
+    <QueryClientProvider client={client}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter
+          initialEntries={[`/t/${tenantId}/studio#tower?actor=a&room=Research`]}
+        >
+          <Routes>
+            <Route path="/t/:tenantId/studio" element={<PageHarness />} />
+          </Routes>
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+  try {
+    // Tower resolves and commits Nova in sibling room Research.
+    const card = await screen.findByTestId("tower-card");
+    expect(within(card).getByRole("heading")).toHaveTextContent("Nova'2");
+
+    // Switch 3D -> 2D via link preserves sibling room Research in 3D return link!
+    fireEvent.click(screen.getByRole("link", { name: "2D" }));
+    expect(
+      await screen.findByTestId("live-studio-approval-drawer"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
+    ).toContain("#tower?actor=a&room=Research");
+
+    // Real POP back to 3D restores Nova'2 cleanly; POP forward to 2D stays consistent.
+    act(() => {
+      void nav(-1);
+    });
+    expect(
+      within(await screen.findByTestId("tower-card")).getByRole("heading"),
+    ).toHaveTextContent("Nova'2");
+  } finally {
+    app.unmount();
+    client.clear();
   }
 });

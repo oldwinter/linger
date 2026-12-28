@@ -35,19 +35,37 @@ function cross2D(o: Point2D, a: Point2D, b: Point2D) {
 const comparePoints2D = (a: Point2D, b: Point2D) => a.x - b.x || a.y - b.y;
 
 /**
- * Build the 2D convex hull of `points` (up to 8 projected 3D box corners) into
- * `hull` and return the hull vertex count, with zero heap allocations.
+ * Build the 2D convex hull of `points[0..pointCount-1]` into `hull` and return
+ * the hull vertex count, with zero heap allocations.
  */
-function buildConvexHull2D(points: Point2D[], hull: Point2D[]): number {
-  points.sort(comparePoints2D);
+function buildConvexHull2D(
+  points: Point2D[],
+  pointCount: number,
+  hull: Point2D[],
+): number {
+  if (pointCount <= 1) {
+    if (pointCount === 1) hull[0] = points[0]!;
+    return pointCount;
+  }
+  // In-place insertion sort on `points[0..pointCount-1]` (at most 12 vertices)
+  // so we never slice or allocate comparator arrays.
+  for (let i = 1; i < pointCount; i++) {
+    const key = points[i]!;
+    let j = i - 1;
+    while (j >= 0 && comparePoints2D(points[j]!, key) > 0) {
+      points[j + 1] = points[j]!;
+      j--;
+    }
+    points[j + 1] = key;
+  }
   let k = 0;
-  for (let i = 0; i < points.length; i++) {
+  for (let i = 0; i < pointCount; i++) {
     const p = points[i]!;
     while (k >= 2 && cross2D(hull[k - 2]!, hull[k - 1]!, p) <= 1e-9) k--;
     hull[k++] = p;
   }
   const lower = k + 1;
-  for (let i = points.length - 2; i >= 0; i--) {
+  for (let i = pointCount - 2; i >= 0; i--) {
     const p = points[i]!;
     while (k >= lower && cross2D(hull[k - 2]!, hull[k - 1]!, p) <= 1e-9) k--;
     hull[k++] = p;
@@ -55,81 +73,88 @@ function buildConvexHull2D(points: Point2D[], hull: Point2D[]): number {
   return k > 1 ? k - 1 : k;
 }
 
+const BOX_EDGES: readonly (readonly [number, number])[] = [
+  [0, 1],
+  [2, 3],
+  [4, 5],
+  [6, 7],
+  [0, 2],
+  [1, 3],
+  [4, 6],
+  [5, 7],
+  [0, 4],
+  [1, 5],
+  [2, 6],
+  [3, 7],
+];
+
 /**
- * Clamp `(u, v)` into the precomputed CCW convex polygon `hull[0..count-1]`
- * with zero heap allocations.
+ * Sutherland-Hodgman clip of a 2D convex polygon `input[0..inCount-1]` against
+ * a single axis-aligned half-plane, writing into `output` with zero allocations.
  */
-function clampPointToHull(
-  u: number,
-  v: number,
-  hull: Point2D[],
+function clipPolygonHalfPlane(
+  input: Point2D[],
+  inCount: number,
+  output: Point2D[],
+  axis: 0 | 1,
+  limit: number,
+  keepGreater: boolean,
+): number {
+  if (inCount === 0) return 0;
+  let outCount = 0;
+  let prev = input[inCount - 1]!;
+  let prevVal = axis === 0 ? prev.x : prev.y;
+  let prevIn = keepGreater ? prevVal >= limit : prevVal <= limit;
+  for (let i = 0; i < inCount; i++) {
+    const curr = input[i]!;
+    const currVal = axis === 0 ? curr.x : curr.y;
+    const currIn = keepGreater ? currVal >= limit : currVal <= limit;
+    if (currIn !== prevIn) {
+      const denom = currVal - prevVal;
+      const t = Math.abs(denom) > 1e-12 ? (limit - prevVal) / denom : 0;
+      const dst = output[outCount++]!;
+      dst.x = prev.x + (curr.x - prev.x) * t;
+      dst.y = prev.y + (curr.y - prev.y) * t;
+    }
+    if (currIn) {
+      const dst = output[outCount++]!;
+      dst.x = curr.x;
+      dst.y = curr.y;
+    }
+    prev = curr;
+    prevVal = currVal;
+    prevIn = currIn;
+  }
+  return outCount;
+}
+
+/**
+ * Return true iff the 2D convex polygon `poly[0..count-1]` intersects the
+ * axis-aligned square `[-limit, +limit] x [-limit, +limit]` (including full
+ * containment when zoomed into a focused room). Zero heap allocations.
+ */
+function convexPolygonIntersectsBox(
+  poly: Point2D[],
   count: number,
-  out: Point2D,
-) {
-  if (count === 0) {
-    out.x = 0;
-    out.y = 0;
-    return;
-  }
-  if (count === 1) {
-    out.x = hull[0]!.x;
-    out.y = hull[0]!.y;
-    return;
-  }
-  if (count === 2) {
-    const a = hull[0]!;
-    const b = hull[1]!;
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const lenSq = dx * dx + dy * dy;
-    const t =
-      lenSq > 1e-12
-        ? T.MathUtils.clamp(((u - a.x) * dx + (v - a.y) * dy) / lenSq, 0, 1)
-        : 0;
-    out.x = a.x + dx * t;
-    out.y = a.y + dy * t;
-    return;
-  }
-
-  let inside = true;
+  limit: number,
+  bufA: Point2D[],
+  bufB: Point2D[],
+): boolean {
+  if (count === 0) return false;
   for (let i = 0; i < count; i++) {
-    const a = hull[i]!;
-    const b = hull[(i + 1) % count]!;
-    if ((b.x - a.x) * (v - a.y) - (b.y - a.y) * (u - a.x) < -1e-9) {
-      inside = false;
-      break;
-    }
+    const src = poly[i]!;
+    const dst = bufA[i]!;
+    dst.x = src.x;
+    dst.y = src.y;
   }
-  if (inside) {
-    out.x = u;
-    out.y = v;
-    return;
-  }
-
-  let bestDistSq = Infinity;
-  let bestX = hull[0]!.x;
-  let bestY = hull[0]!.y;
-  for (let i = 0; i < count; i++) {
-    const a = hull[i]!;
-    const b = hull[(i + 1) % count]!;
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const lenSq = dx * dx + dy * dy;
-    const t =
-      lenSq > 1e-12
-        ? T.MathUtils.clamp(((u - a.x) * dx + (v - a.y) * dy) / lenSq, 0, 1)
-        : 0;
-    const cx = a.x + dx * t;
-    const cy = a.y + dy * t;
-    const dSq = (u - cx) * (u - cx) + (v - cy) * (v - cy);
-    if (dSq < bestDistSq) {
-      bestDistSq = dSq;
-      bestX = cx;
-      bestY = cy;
-    }
-  }
-  out.x = bestX;
-  out.y = bestY;
+  let n = clipPolygonHalfPlane(bufA, count, bufB, 0, -limit, true);
+  if (n === 0) return false;
+  n = clipPolygonHalfPlane(bufB, n, bufA, 0, limit, false);
+  if (n === 0) return false;
+  n = clipPolygonHalfPlane(bufA, n, bufB, 1, -limit, true);
+  if (n === 0) return false;
+  n = clipPolygonHalfPlane(bufB, n, bufA, 1, limit, false);
+  return n > 0;
 }
 
 export function detailFraming(
@@ -227,8 +252,6 @@ export class Camera {
   private desiredPan = new T.Vector3();
   private towerBoxMin = new T.Vector3(-8, -4.4, -5);
   private towerBoxMax = new T.Vector3(8, 8.8, 5);
-  private slabMinFloor = 0;
-  private slabMaxFloor = 2;
   private lastFrameCenter = new T.Vector3(0, 4, 0);
   private scratchRight = new T.Vector3();
   private scratchUp = new T.Vector3();
@@ -238,25 +261,22 @@ export class Camera {
     size: 0,
     fov: 33,
   };
-  private scratchCorner = new T.Vector3();
-  private scratchProjPoints: Point2D[] = Array.from({ length: 8 }, () => ({
+  private scratchCamX = new Float64Array(8);
+  private scratchCamY = new Float64Array(8);
+  private scratchCamZ = new Float64Array(8);
+  private scratchNdcPoints: Point2D[] = Array.from({ length: 16 }, () => ({
     x: 0,
     y: 0,
   }));
-  private scratchHull: Point2D[] = new Array<Point2D>(16);
-  private hullCount = 0;
-  private hullYaw = NaN;
-  private hullPitch = NaN;
-  private hullMinX = NaN;
-  private hullMinY = NaN;
-  private hullMinZ = NaN;
-  private hullMaxX = NaN;
-  private hullMaxY = NaN;
-  private hullMaxZ = NaN;
-  private hullFcX = NaN;
-  private hullFcY = NaN;
-  private hullFcZ = NaN;
-  private scratchClamped: Point2D = { x: 0, y: 0 };
+  private scratchHull: Point2D[] = new Array<Point2D>(32);
+  private scratchClipA: Point2D[] = Array.from({ length: 32 }, () => ({
+    x: 0,
+    y: 0,
+  }));
+  private scratchClipB: Point2D[] = Array.from({ length: 32 }, () => ({
+    x: 0,
+    y: 0,
+  }));
   private baseSize = 0;
   private size = 0;
   private lastAspect = 1;
@@ -321,11 +341,17 @@ export class Camera {
   }
 
   /**
-   * Test whether at least one conservative inset point on an actual visible
-   * floor slab built by `buildTower()` projects strictly inside the central
-   * safe viewport `[-0.78, +0.78]` NDC and in front of the camera lens.
+   * Test whether the continuous 2D convex silhouette of the conservative solid
+   * building box `[towerBoxMin, towerBoxMax]` (clipped to the near plane in
+   * perspective so behind-camera vertices never invert) intersects the central
+   * safe NDC viewport `[-0.80, +0.80]^2`.
+   *
+   * Because this tests full convex polygon intersection (including complete
+   * containment when zoomed tightly into a focused room), origin `(0, 0)` is
+   * guaranteed feasible and small pans / cursor-anchored zooms remain smooth
+   * and unclamped while extreme diagonal pans can never lose the building.
    */
-  private hasVisibleFloorSlab(
+  private isTowerVisibleAtPan(
     cu: number,
     cv: number,
     right: T.Vector3,
@@ -347,53 +373,80 @@ export class Camera {
 
     const minX = this.towerBoxMin.x;
     const maxX = this.towerBoxMax.x;
+    const minY = this.towerBoxMin.y;
+    const maxY = this.towerBoxMax.y;
     const minZ = this.towerBoxMin.z;
     const maxZ = this.towerBoxMax.z;
-    const midX = (minX + maxX) * 0.5;
-    const midZ = (minZ + maxZ) * 0.5;
-    const insetX = (maxX - minX) * 0.4;
-    const insetZ = (maxZ - minZ) * 0.4;
+    const camX = this.scratchCamX;
+    const camY = this.scratchCamY;
+    const camZ = this.scratchCamZ;
+
+    // Bit encoding: bit 0 = x, bit 1 = y, bit 2 = z (matches BOX_EDGES).
+    for (let i = 0; i < 8; i++) {
+      const px = (i & 1 ? maxX : minX) - ex;
+      const py = (i & 2 ? maxY : minY) - ey;
+      const pz = (i & 4 ? maxZ : minZ) - ez;
+      camX[i] = px * right.x + py * right.y + pz * right.z;
+      camY[i] = px * up.x + py * up.y + pz * up.z;
+      camZ[i] = -(px * forward.x + py * forward.y + pz * forward.z);
+    }
 
     const persp = this.perspective;
-    const limit = 0.78;
-    for (let f = this.slabMinFloor; f <= this.slabMaxFloor; f++) {
-      const py = elevation(f);
-      // Check center + 4 conservative inset corners on the actual oak slab.
-      for (let sample = 0; sample < 5; sample++) {
-        const px =
-          sample === 0 ? midX : sample & 1 ? midX - insetX : midX + insetX;
-        const pz =
-          sample === 0 ? midZ : sample <= 2 ? midZ - insetZ : midZ + insetZ;
-        const rx = px - ex;
-        const ry = py - ey;
-        const rz = pz - ez;
-        const depth = -(rx * forward.x + ry * forward.y + rz * forward.z);
-        if (depth <= 0.5) continue;
-        const lx = rx * right.x + ry * right.y + rz * right.z;
-        const ly = rx * up.x + ry * up.y + rz * up.z;
-        let ndcX: number;
-        let ndcY: number;
-        if (persp) {
-          const visHalfH = depth * tanHalfFov;
-          const visHalfW = visHalfH * aspect;
-          ndcX = lx / visHalfW;
-          ndcY = ly / visHalfH;
-        } else {
-          ndcX = lx / halfW;
-          ndcY = ly / halfH;
+    const zNear = 0.25;
+    const ndcPts = this.scratchNdcPoints;
+    let count = 0;
+    const invHalfW = 1 / Math.max(1e-6, halfW);
+    const invHalfH = 1 / Math.max(1e-6, halfH);
+
+    if (!persp) {
+      for (let i = 0; i < 8; i++) {
+        const pt = ndcPts[count++]!;
+        pt.x = camX[i]! * invHalfW;
+        pt.y = camY[i]! * invHalfH;
+      }
+    } else {
+      const invTanH = 1 / tanHalfFov;
+      const invTanW = invTanH / aspect;
+      for (let i = 0; i < 8; i++) {
+        const z = camZ[i]!;
+        if (z >= zNear) {
+          const pt = ndcPts[count++]!;
+          pt.x = (camX[i]! * invTanW) / z;
+          pt.y = (camY[i]! * invTanH) / z;
         }
-        if (Math.abs(ndcX) <= limit && Math.abs(ndcY) <= limit) {
-          return true;
+      }
+      if (count < 8) {
+        for (let e = 0; e < BOX_EDGES.length; e++) {
+          const [a, b] = BOX_EDGES[e]!;
+          const za = camZ[a]!;
+          const zb = camZ[b]!;
+          if (za >= zNear !== zb >= zNear) {
+            const t = (zNear - za) / (zb - za);
+            const ix = camX[a]! + (camX[b]! - camX[a]!) * t;
+            const iy = camY[a]! + (camY[b]! - camY[a]!) * t;
+            const pt = ndcPts[count++]!;
+            pt.x = (ix * invTanW) / zNear;
+            pt.y = (iy * invTanH) / zNear;
+          }
         }
       }
     }
-    return false;
+
+    if (count === 0) return false;
+    const hullCount = buildConvexHull2D(ndcPts, count, this.scratchHull);
+    return convexPolygonIntersectsBox(
+      this.scratchHull,
+      hullCount,
+      0.5,
+      this.scratchClipA,
+      this.scratchClipB,
+    );
   }
 
   /**
-   * Constrain pan offset against the actual visible floor slabs built by
-   * `buildTower()` (with zero empty air above the roof) in both orthographic
-   * and perspective projections across every orbit angle and zoom up to 4.5.
+   * Constrain pan offset against the continuous projected 2D convex polygon of
+   * the actual solid building/room volume in both orthographic and perspective
+   * projections across every orbit angle and zoom up to 4.5.
    */
   private clampPan() {
     this.computeTargetAxes(
@@ -419,67 +472,13 @@ export class Camera {
       return;
     }
 
-    const min = this.towerBoxMin;
-    const max = this.towerBoxMax;
-    const fc = this.lastFrameCenter;
-    const yaw = this.desiredYaw;
-    const pitch = this.desiredPitch;
-    // Skip rebuilding the 8-corner convex hull when bounds and orbit are unchanged.
-    if (
-      this.hullCount === 0 ||
-      this.hullYaw !== yaw ||
-      this.hullPitch !== pitch ||
-      this.hullMinX !== min.x ||
-      this.hullMinY !== min.y ||
-      this.hullMinZ !== min.z ||
-      this.hullMaxX !== max.x ||
-      this.hullMaxY !== max.y ||
-      this.hullMaxZ !== max.z ||
-      this.hullFcX !== fc.x ||
-      this.hullFcY !== fc.y ||
-      this.hullFcZ !== fc.z
-    ) {
-      let idx = 0;
-      for (let sx = 0; sx <= 1; sx++) {
-        for (let sy = 0; sy <= 1; sy++) {
-          for (let sz = 0; sz <= 1; sz++) {
-            this.scratchCorner.set(
-              (sx ? max.x : min.x) - fc.x,
-              (sy ? max.y : min.y) - fc.y,
-              (sz ? max.z : min.z) - fc.z,
-            );
-            const pt = this.scratchProjPoints[idx++]!;
-            pt.x = this.scratchCorner.dot(right);
-            pt.y = this.scratchCorner.dot(up);
-          }
-        }
-      }
-      this.hullCount = buildConvexHull2D(
-        this.scratchProjPoints,
-        this.scratchHull,
-      );
-      this.hullYaw = yaw;
-      this.hullPitch = pitch;
-      this.hullMinX = min.x;
-      this.hullMinY = min.y;
-      this.hullMinZ = min.z;
-      this.hullMaxX = max.x;
-      this.hullMaxY = max.y;
-      this.hullMaxZ = max.z;
-      this.hullFcX = fc.x;
-      this.hullFcY = fc.y;
-      this.hullFcZ = fc.z;
+    let cu = this.desiredPan.dot(right);
+    let cv = this.desiredPan.dot(up);
+    if (Math.abs(cu) <= 1e-9 && Math.abs(cv) <= 1e-9) {
+      this.desiredPan.set(0, 0, 0);
+      return;
     }
 
-    const u = this.desiredPan.dot(right);
-    const v = this.desiredPan.dot(up);
-    clampPointToHull(
-      u,
-      v,
-      this.scratchHull,
-      this.hullCount,
-      this.scratchClamped,
-    );
     const aspect = Math.max(0.2, this.lastAspect);
     const targetH =
       this.baseSize > 0
@@ -487,25 +486,13 @@ export class Camera {
         : this.size || 16;
     const halfH = targetH * 0.5;
     const halfW = halfH * aspect;
-    const marginY = halfH * 0.55;
-    const marginX = halfW * 0.55;
-    let cu =
-      this.scratchClamped.x +
-      T.MathUtils.clamp(u - this.scratchClamped.x, -marginX, marginX);
-    let cv =
-      this.scratchClamped.y +
-      T.MathUtils.clamp(v - this.scratchClamped.y, -marginY, marginY);
-
-    // Guarantee actual solid floor-slab geometry stays inside the central safe
-    // viewport in both orthographic and perspective projections across every
-    // orbit angle (e.g. (160, 0) & (160, 200)) and zoom level (up to 4.5).
     const tanHalfFov = Math.tan(T.MathUtils.degToRad(33 / 2));
     const targetDist = this.perspective
       ? halfH / tanHalfFov
       : Math.max(75, targetH);
+
     if (
-      (cu !== 0 || cv !== 0) &&
-      !this.hasVisibleFloorSlab(
+      !this.isTowerVisibleAtPan(
         cu,
         cv,
         right,
@@ -520,10 +507,10 @@ export class Camera {
     ) {
       let lo = 0;
       let hi = 1;
-      for (let iter = 0; iter < 10; iter++) {
+      for (let iter = 0; iter < 12; iter++) {
         const mid = (lo + hi) * 0.5;
         if (
-          this.hasVisibleFloorSlab(
+          this.isTowerVisibleAtPan(
             cu * mid,
             cv * mid,
             right,
@@ -673,26 +660,28 @@ export class Camera {
     const focusSuite = this.focus.room
       ? plan.suites.find((s) => s.id === this.focus.room)
       : undefined;
+    // Tight conservative core of actual solid geometry built by buildTower():
+    // - Overview: inset 92% of floor slab footprint, y from ground slab
+    //   elevation(0) to roof terrace slab elevation(plan.roof) (zero +4.4 bloat).
+    // - Focused floor/room: suite/floor footprint, y from floor slab up through
+    //   solid wall/terrace height so framing center (elevation + 1.86) is inside.
     const boxMinX = focusSuite
-      ? focusSuite.x - focusSuite.width * 0.5
-      : -plan.width * 0.5;
+      ? focusSuite.x - focusSuite.width * 0.44
+      : -plan.width * 0.44;
     const boxMaxX = focusSuite
-      ? focusSuite.x + focusSuite.width * 0.5
-      : plan.width * 0.5;
+      ? focusSuite.x + focusSuite.width * 0.44
+      : plan.width * 0.44;
     const boxMinY =
       this.focus.floor === null ? elevation(0) : elevation(this.focus.floor);
     const boxMaxY =
       this.focus.floor === null
         ? elevation(plan.roof)
         : this.focus.floor < plan.roof
-          ? elevation(this.focus.floor) + 3.6
-          : elevation(this.focus.floor) + 0.1;
-    const halfD = plan.depth * 0.5;
+          ? elevation(this.focus.floor) + 4.2
+          : elevation(this.focus.floor) + 2.0;
+    const halfD = plan.depth * 0.44;
     this.towerBoxMin.set(boxMinX, boxMinY, -halfD);
     this.towerBoxMax.set(boxMaxX, boxMaxY, halfD);
-    this.slabMinFloor = this.focus.floor === null ? 0 : this.focus.floor;
-    this.slabMaxFloor =
-      this.focus.floor === null ? plan.roof : this.focus.floor;
 
     const k = !this.size || reduce ? 1 : 1 - Math.exp(-dt * 7);
     if (this.detail?.kind !== detail?.kind) {

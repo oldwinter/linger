@@ -387,3 +387,122 @@ it("reuses the framing output object when provided to avoid per-frame allocation
   expect(b).toBe(out);
   expect(b.center.x).toBe(1);
 });
+
+it.each([false, true])(
+  "allows smooth 200px panning in all 6 directions on a focused room at zoom 4.5 (perspective %s)",
+  (perspective) => {
+    const tower = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const suite = tower.suites.find((s) => s.id === "r0")!;
+    const width = 1000;
+    const height = 700;
+    const aspect = width / height;
+    const directions: [number, number][] = [
+      [10, 0],
+      [-10, 0],
+      [0, 10],
+      [0, -10],
+      [10, 10],
+      [-10, -10],
+    ];
+    for (const [dx, dy] of directions) {
+      const camera = new Camera();
+      camera.perspective = perspective;
+      camera.reset({ floor: suite.floor, room: suite.id });
+      camera.update(tower, aspect, 0.016, true);
+      camera.dolly(-100_000);
+      expect(camera.zoomLevel).toBeCloseTo(OVERVIEW_ZOOM_MAX, 5);
+      camera.update(tower, aspect, 0.016, true);
+
+      const refWorld = new T.Vector3(suite.x, elevation(suite.floor) + 1.86, 0);
+      const before = refWorld.clone().project(camera.current);
+      const x0 = ((before.x + 1) * width) / 2;
+      const y0 = ((1 - before.y) * height) / 2;
+
+      for (let i = 0; i < 20; i++) {
+        camera.pan(dx, dy, height);
+      }
+      camera.update(tower, aspect, 0.016, true);
+
+      const after = refWorld.clone().project(camera.current);
+      const x1 = ((after.x + 1) * width) / 2;
+      const y1 = ((1 - after.y) * height) / 2;
+      const movedPx = Math.hypot(x1 - x0, y1 - y0);
+      const expectedPx = Math.hypot(dx * 20, dy * 20);
+      expect(movedPx).toBeGreaterThan(expectedPx * 0.85);
+    }
+  },
+);
+
+it.each([false, true])(
+  "keeps focused-room animated (non-reduced) Ctrl-wheel cursor anchor pinned within 1e-4 px on every animated frame (perspective %s)",
+  (perspective) => {
+    const tower = plan(
+      {
+        people: [{ id: "a", name: "Ada", outfit: "codex" }],
+        home: "Studio",
+        rooms: [{ id: "r0", title: "Lab", state: "working", members: ["a"] }],
+        signals: [{ actor: "a", room: "r0", state: "working", task: "t1" }],
+      },
+      "auto",
+    );
+    const suite = tower.suites.find((s) => s.id === "r0")!;
+    const width = 1000;
+    const height = 700;
+    const cursorX = 750;
+    const cursorY = 300;
+    const ndcX = (cursorX / width) * 2 - 1;
+    const ndcY = 1 - (cursorY / height) * 2;
+    const camera = new Camera();
+    camera.perspective = perspective;
+    camera.reset({ floor: suite.floor, room: suite.id });
+    camera.update(tower, width / height, 0.016, true);
+
+    const raycaster = new T.Raycaster();
+    raycaster.setFromCamera(new T.Vector2(ndcX, ndcY), camera.current);
+    const viewDir = new T.Vector3();
+    camera.current.getWorldDirection(viewDir);
+    const frameTarget = framing(
+      tower,
+      { floor: suite.floor, room: suite.id },
+      width / height,
+      0.13,
+      0.285,
+      perspective,
+    ).center;
+    const plane = new T.Plane().setFromNormalAndCoplanarPoint(
+      viewDir,
+      frameTarget,
+    );
+    const anchor = new T.Vector3();
+    expect(raycaster.ray.intersectPlane(plane, anchor)).not.toBeNull();
+
+    for (let i = 0; i < 6; i++) {
+      camera.dollyAt(-20, ndcX, ndcY, 0.01);
+    }
+
+    const checkAnchor = () => {
+      const projected = anchor.clone().project(camera.current);
+      const px = ((projected.x + 1) * width) / 2;
+      const py = ((1 - projected.y) * height) / 2;
+      expect(Math.abs(px - cursorX)).toBeLessThan(1e-4);
+      expect(Math.abs(py - cursorY)).toBeLessThan(1e-4);
+    };
+
+    for (let frame = 1; frame <= 20; frame++) {
+      camera.update(tower, width / height, 1 / 60, false);
+      if (frame === 5 || frame === 10 || frame === 15 || frame === 20) {
+        checkAnchor();
+      }
+    }
+    camera.update(tower, width / height, 0.016, true);
+    checkAnchor();
+  },
+);

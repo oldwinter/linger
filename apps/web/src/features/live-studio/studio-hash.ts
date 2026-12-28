@@ -9,6 +9,11 @@ export interface StudioSelectionHandoff {
   roomCleared?: boolean;
 }
 
+export interface StudioHistoryState {
+  studioGen?: number;
+  studioCleared?: boolean;
+}
+
 export type StudioViewHash = "" | "#tower" | "#canvas";
 
 export interface ParsedStudioHash {
@@ -46,6 +51,24 @@ export function buildTowerHash(selection: StudioSelectionHandoff): string {
   if (selection.roomId) params.set("room", selection.roomId);
   const query = params.toString();
   return query ? `#tower?${query}` : "#tower";
+}
+
+export function buildStudioUrl(
+  location: { pathname: string; search: string },
+  hash: string,
+): string {
+  return `${location.pathname}${location.search}${hash}`;
+}
+
+export function readStudioHistoryState(state: unknown): StudioHistoryState {
+  if (!state || typeof state !== "object") return {};
+  const record = state as Record<string, unknown>;
+  return {
+    ...(typeof record.studioGen === "number"
+      ? { studioGen: record.studioGen }
+      : {}),
+    ...(record.studioCleared === true ? { studioCleared: true } : {}),
+  };
 }
 
 export function isUnmodifiedPrimaryClick(event: {
@@ -87,36 +110,36 @@ export function sameStudioSelection(
   );
 }
 
-function tombstoneKey(actorId: string, roomId?: string | null) {
-  return `${actorId}\0${roomId ?? ""}`;
+function stationKey(actorId: string, roomId: string) {
+  return `${actorId}\0${roomId}`;
 }
 
 export interface StudioSelectionStore {
   get: () => StudioSelectionHandoff;
   set: (next: StudioSelectionHandoff) => void;
   subscribe: (listener: () => void) => () => void;
-  setTowerMounted: (mounted: boolean) => void;
-  isTowerMounted: () => boolean;
-  markInvalidated: (actorId: string, roomId?: string | null) => void;
-  clearInvalidated: (actorId: string, roomId?: string | null) => void;
-  isInvalidated: (actorId: string, roomId?: string | null) => boolean;
+  currentGen: () => number;
+  markInvalidated: (actorId: string, roomId: string) => number;
+  isEntryInvalidated: (
+    actorId: string,
+    roomId: string | null | undefined,
+    entryGen: number,
+  ) => boolean;
 }
 
 export function createStudioSelectionStore(
   initial: StudioSelectionHandoff = {},
 ): StudioSelectionStore {
   let current = normalizeStudioSelection(initial);
-  let towerMounted = false;
-  const invalidated = new Set<string>();
+  let generation = 0;
+  // Monotonic per-(actor, room) invalidation generations — NEVER wiped by later
+  // fresh reselections and NEVER wildcarded across unrelated rooms.
+  const invalidatedGenByStation = new Map<string, number>();
   const listeners = new Set<() => void>();
   return {
     get: () => current,
     set(next) {
       const normalized = normalizeStudioSelection(next);
-      if (normalized.actorId) {
-        invalidated.delete(tombstoneKey(normalized.actorId, normalized.roomId));
-        invalidated.delete(tombstoneKey(normalized.actorId, null));
-      }
       if (sameStudioSelection(current, normalized)) return;
       current = normalized;
       for (const listener of listeners) listener();
@@ -127,23 +150,16 @@ export function createStudioSelectionStore(
         listeners.delete(listener);
       };
     },
-    setTowerMounted(mounted) {
-      towerMounted = mounted;
-    },
-    isTowerMounted: () => towerMounted,
+    currentGen: () => generation,
     markInvalidated(actorId, roomId) {
-      invalidated.add(tombstoneKey(actorId, roomId));
-      invalidated.add(tombstoneKey(actorId, null));
+      generation++;
+      invalidatedGenByStation.set(stationKey(actorId, roomId), generation);
+      return generation;
     },
-    clearInvalidated(actorId, roomId) {
-      invalidated.delete(tombstoneKey(actorId, roomId));
-      invalidated.delete(tombstoneKey(actorId, null));
-    },
-    isInvalidated(actorId, roomId) {
-      return (
-        invalidated.has(tombstoneKey(actorId, roomId)) ||
-        invalidated.has(tombstoneKey(actorId, null))
-      );
+    isEntryInvalidated(actorId, roomId, entryGen) {
+      if (!roomId) return false;
+      const invGen = invalidatedGenByStation.get(stationKey(actorId, roomId));
+      return invGen !== undefined && entryGen < invGen;
     },
   };
 }

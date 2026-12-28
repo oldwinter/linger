@@ -1,4 +1,9 @@
-import { onlineManager, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  onlineManager,
+  useIsFetching,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { useT } from "@/i18n/use-translation";
 import { useTeamHubRuntime } from "../teamhub/teamhub-runtime";
@@ -89,22 +94,28 @@ export function useTower(
     data: agents,
     isError: agentError,
     isSuccess: agentsSuccess,
+    isFetching: agentsFetching,
   } = useQuery(agentOptions);
   const { data: another } = useQuery(anotherMeQueryOptions(client, tenantId));
   const {
     data: rooms,
     isError: roomError,
     isSuccess: roomsSuccess,
+    isFetching: roomsFetching,
   } = useQuery(roomOptions);
   const {
     data: snapshot,
     isSuccess: snapshotSuccess,
     isPlaceholderData: snapshotPlaceholder,
+    isFetching: snapshotFetching,
   } = useLiveStudioSnapshot(tenantId, visible);
-  const { data: inbox, error: inboxError } = useNeedsYouInbox(
-    tenantId,
-    visible,
-  );
+  const {
+    data: inbox,
+    error: inboxError,
+    isRefreshing: inboxRefreshing,
+  } = useNeedsYouInbox(tenantId, visible);
+  const activityFetching =
+    useIsFetching({ queryKey: tenantRoomActivityQueryKey(tenantId) }) > 0;
   const {
     isHealthy: activityReady,
     runningRoomIds,
@@ -223,17 +234,25 @@ export function useTower(
         : undefined,
     [snapshot?.agents, snapshotPlaceholder, snapshotSuccess],
   );
+  const baseReady =
+    agentsSuccess &&
+    roomsSuccess &&
+    snapshotSuccess &&
+    !snapshotPlaceholder &&
+    activityReady &&
+    inboxReady;
+  const anyStationFetching =
+    agentsFetching ||
+    roomsFetching ||
+    snapshotFetching ||
+    inboxRefreshing ||
+    activityFetching;
   return {
     building,
     inbox,
     visible,
-    ready:
-      agentsSuccess &&
-      roomsSuccess &&
-      snapshotSuccess &&
-      !snapshotPlaceholder &&
-      activityReady &&
-      inboxReady,
+    ready: baseReady,
+    fresh: baseReady && !anyStationFetching,
     snapshotActorIds,
     inboxReady,
     canReview:

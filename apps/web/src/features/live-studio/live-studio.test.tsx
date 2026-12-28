@@ -1564,32 +1564,8 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       </QueryClientProvider>,
     );
     try {
-      // Navigate 3D -> 2D (simulating Ctrl/Cmd+Shift+O shortcut): preserves actor-working AND room-sibling!
-      act(() => nav(`/t/${tenantId}/studio`));
-      expect(
-        await screen.findByTestId("live-studio-approval-drawer"),
-      ).toBeVisible();
-      const towerLink = screen.getByRole("link", { name: /^3D/ });
-      expect(towerLink.getAttribute("href")).toContain(
-        "#tower?actor=actor-working&room=room-sibling",
-      );
-
-      // Mounted hash update to another actor (actor-needs-you in room-launch) syncs to 2D shortcut!
-      act(() =>
-        nav(
-          `/t/${tenantId}/studio#tower?actor=actor-needs-you&room=room-launch`,
-        ),
-      );
-      act(() => nav(`/t/${tenantId}/studio`));
-      expect(
-        await screen.findByTestId("live-studio-approval-drawer"),
-      ).toBeVisible();
-      expect(
-        screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
-      ).toContain("#tower?actor=actor-needs-you&room=room-launch");
-
-      // Plain #canvas round-trip clears shared selection so returning to 2D does NOT resurrect actor-needs-you.
-      act(() => nav(`/t/${tenantId}/studio#canvas`));
+      // P2-R4-05 Repro 1: Unverified pending `#tower?actor=...&room=...` before Tower
+      // hydrates/commits MUST NOT leak into 2D's committed selection or outbound links!
       act(() => nav(`/t/${tenantId}/studio`));
       await screen.findByTestId("live-studio-page");
       expect(
@@ -1599,17 +1575,9 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
         screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
       ).toMatch(/#tower$/);
 
-      // Room-only handoff (#tower?room=room-solo) survives 3D -> 2D round-trip!
-      act(() => nav(`/t/${tenantId}/studio#tower?room=room-solo`));
-      act(() => nav(`/t/${tenantId}/studio`));
-      await screen.findByTestId("live-studio-page");
-      expect(
-        screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
-      ).toContain("#tower?room=room-solo");
-
-      // P2-R3-06 & P3-R3-02: Select actor-working, Cmd+click Canvas (must preserve selection),
+      // Select actor-working in 2D, Cmd+click Canvas (must preserve selection),
       // then confirm authoritative room removal (room-main absent in tenant rooms) -> 3D link
-      // MUST drop room-main instead of reconstructing it from stale snapshot.agent.room_id!
+      // MUST drop room-main AND stay clean even after deselect + reselect before snapshot updates!
       fireEvent.click(await screen.findByTestId("studio-desk-actor-working"));
       expect(
         await screen.findByTestId("live-studio-approval-drawer"),
@@ -1631,6 +1599,34 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
           screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
         ).toMatch(/#tower\?actor=actor-working$/),
       );
+
+      // P2-R4-06: Deselect and reselect actor-working while snapshot still lists deleted room-main ->
+      // outbound 3D link MUST NOT reconstruct deleted room-main!
+      const drawer = screen.getByTestId("live-studio-approval-drawer");
+      fireEvent.click(within(drawer).getByRole("button", { name: /Close/i }));
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("live-studio-approval-drawer"),
+        ).not.toBeInTheDocument(),
+      );
+      fireEvent.click(screen.getByTestId("studio-desk-actor-working"));
+      expect(
+        await screen.findByTestId("live-studio-approval-drawer"),
+      ).toBeVisible();
+      expect(
+        screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
+      ).toMatch(/#tower\?actor=actor-working$/);
+
+      // Plain #canvas round-trip clears committed selection so returning to 2D does NOT resurrect actor-working.
+      act(() => nav(`/t/${tenantId}/studio#canvas`));
+      act(() => nav(`/t/${tenantId}/studio`));
+      await screen.findByTestId("live-studio-page");
+      expect(
+        screen.queryByTestId("live-studio-approval-drawer"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("link", { name: /^3D/ }).getAttribute("href"),
+      ).toMatch(/#tower$/);
     } finally {
       unmount();
       queryClient.clear();
