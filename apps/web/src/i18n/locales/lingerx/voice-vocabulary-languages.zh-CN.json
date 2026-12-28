@@ -70,8 +70,6 @@
     "summaryLanguageSaved": "已更新纪要输出语言。",
     "summaryLanguageSaveFailed": "保存纪要输出语言失败，请稍后重试。",
     "crossSourceFooterNote": "以上偏好在「本机」与「云端」语音模式下通用，且仅保存在你的个人空间内。",
-    "localModelCleanupFailed": "已删除语音模型，但未能更新已保存的语音设置。请重试以清理旧模型选择。",
-    "localModelCleanupRetry": "重试清理",
     "langZh": "中文",
     "langZhCn": "简体中文",
     "langZhTw": "繁体中文",
