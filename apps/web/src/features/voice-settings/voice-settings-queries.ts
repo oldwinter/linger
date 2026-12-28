@@ -161,30 +161,42 @@ const voiceSettingsCoordinatorByTenant = new Map<
   TenantVoiceSettingsCoordinator
 >();
 
-/**
- * Tracks each QueryClient's last published authoritative revision per tenant
- * (WeakMap so garbage-collected QueryClients never leak).
- */
-const clientRevisionsByQueryClient = new WeakMap<
-  QueryClient,
-  Map<string, number>
->();
-
-function getClientRevision(queryClient: QueryClient, tenantId: string): number {
-  return clientRevisionsByQueryClient.get(queryClient)?.get(tenantId) ?? 0;
+interface InstalledVoiceSettingsRevision {
+  readonly data: TeamHubVoiceSettings;
+  readonly dataUpdatedAt: number;
+  readonly revision: number;
 }
 
-function setClientRevision(
+/**
+ * Binds each authoritative revision directly to the TanStack Query object
+ * instance and its installed data identity/timestamp. Removing or replacing a
+ * query produces a new Query instance (letting the old WeakMap entry be GC'd
+ * even on a long-lived QueryClient), and external setQueryData / resetQueries
+ * alters data or dataUpdatedAt so stale restored caches always reconcile.
+ */
+const revisionByVoiceSettingsQuery = new WeakMap<
+  object,
+  InstalledVoiceSettingsRevision
+>();
+
+function findVoiceSettingsQuery(
   queryClient: QueryClient,
   tenantId: string,
-  revision: number,
-): void {
-  let tenantMap = clientRevisionsByQueryClient.get(queryClient);
-  if (!tenantMap) {
-    tenantMap = new Map<string, number>();
-    clientRevisionsByQueryClient.set(queryClient, tenantMap);
+):
+  | {
+      readonly state: {
+        readonly data?: unknown;
+        readonly dataUpdatedAt: number;
+      };
+    }
+  | undefined {
+  if (typeof queryClient.getQueryCache !== "function") {
+    return undefined;
   }
-  tenantMap.set(tenantId, revision);
+  return queryClient.getQueryCache().find({
+    exact: true,
+    queryKey: voiceSettingsQueryKey(tenantId),
+  });
 }
 
 function getOrCreateVoiceSettingsCoordinator(
@@ -258,10 +270,11 @@ export interface VoiceSettingsMutationContext {
 
 /**
  * Serializes all voice-settings writes per tenant in strict FIFO order,
- * cancels overlapping GET refetches, maintains per-QueryClient authoritative
- * revision tracking so stale GETs or lagging QueryClients cannot overwrite
- * acknowledged writes, and reconciles ambiguous failures before subsequent
- * replacement writes.
+ * cancels overlapping GET refetches, binds authoritative revisions to the
+ * installed Query instance and data identity so stale GETs, lagging
+ * QueryClients, or restored/reset snapshots cannot overwrite acknowledged
+ * writes, and reconciles ambiguous failures before subsequent replacement
+ * writes.
  */
 export function enqueueVoiceSettingsMutation<T>(
   queryClient: QueryClient | undefined,
@@ -285,26 +298,49 @@ export function enqueueVoiceSettingsMutation<T>(
       if (queryClient) {
         await queryClient.cancelQueries({ queryKey });
         queryClient.setQueryData(queryKey, updated);
-        setClientRevision(queryClient, tenantId, revision);
+        const installedQuery = findVoiceSettingsQuery(queryClient, tenantId);
+        const installedData =
+          queryClient.getQueryData<TeamHubVoiceSettings>(queryKey);
+        if (installedQuery && installedData !== undefined) {
+          revisionByVoiceSettingsQuery.set(installedQuery, {
+            data: installedData,
+            dataUpdatedAt: installedQuery.state.dataUpdatedAt,
+            revision,
+          });
+        }
       }
     };
     const context: VoiceSettingsMutationContext = {
       ensureFreshSettings: async (client, _fallback) => {
         const cached =
           queryClient?.getQueryData<TeamHubVoiceSettings>(queryKey);
-        const clientRev = queryClient
-          ? getClientRevision(queryClient, tenantId)
-          : 0;
+        const requiredRevision = Math.max(
+          state.authoritativeRevision,
+          evictedHighWaterRevision,
+        );
+        const currentQuery = queryClient
+          ? findVoiceSettingsQuery(queryClient, tenantId)
+          : undefined;
+        const installedEntry = currentQuery
+          ? revisionByVoiceSettingsQuery.get(currentQuery)
+          : undefined;
+        const cacheMatchesAuthoritative =
+          requiredRevision === 0 ||
+          (currentQuery !== undefined &&
+            installedEntry !== undefined &&
+            installedEntry.data === cached &&
+            installedEntry.dataUpdatedAt === currentQuery.state.dataUpdatedAt &&
+            installedEntry.revision >= requiredRevision);
         const requiresReconcile =
           state.needsReconcile ||
           !queryClient ||
           cached === undefined ||
-          clientRev < state.authoritativeRevision;
+          !cacheMatchesAuthoritative;
         if (!requiresReconcile) {
           return cached;
         }
         const fresh = await fetchVoiceSettingsRaw(client, tenantId);
-        await installAuthoritativeIntoCache(fresh, state.authoritativeRevision);
+        await installAuthoritativeIntoCache(fresh, requiredRevision);
         if (queryClient) {
           state.needsReconcile = false;
         }

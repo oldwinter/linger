@@ -91,6 +91,9 @@ export const voiceVocabularyLanguagesMessages = defineMessages(
     summaryLanguageSaveFailed: "Could not save summary language. Try again.",
     crossSourceFooterNote:
       "Applies across both Local and Cloud voice, and stays private to your account.",
+    localModelCleanupFailed:
+      "Removed the speech model, but could not refresh saved voice settings. Retry to clear the old selection.",
+    localModelCleanupRetry: "Retry cleanup",
     langZh: "Chinese",
     langZhCn: "Simplified Chinese",
     langZhTw: "Traditional Chinese",

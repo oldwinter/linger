@@ -32,6 +32,64 @@ import {
 
 import { WikiVocabularyImportDialog } from "./wiki-vocabulary-import-dialog";
 
+function VoiceVocabularyChipList({
+  controlsDisabled,
+  count,
+  expanded,
+  onRemoveTerm,
+  onToggleExpanded,
+  visibleTerms,
+}: {
+  readonly controlsDisabled: boolean;
+  readonly count: number;
+  readonly expanded: boolean;
+  readonly onRemoveTerm: (term: string) => void;
+  readonly onToggleExpanded: () => void;
+  readonly visibleTerms: readonly string[];
+}) {
+  const t = useT();
+  if (count === 0) {
+    return (
+      <p className="text-xs text-muted-foreground">{t(m.vocabEmptyHint)}</p>
+    );
+  }
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {visibleTerms.map((term) => (
+          <span
+            className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/45 py-1 pl-2.5 pr-1.5 text-xs text-foreground"
+            data-voice-vocab-chip=""
+            key={term}
+          >
+            <span className="max-w-[220px] truncate">{term}</span>
+            <button
+              aria-label={t(m.vocabRemoveAria, { term })}
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
+              data-voice-risk="never"
+              disabled={controlsDisabled}
+              onClick={() => onRemoveTerm(term)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={11} />
+            </button>
+          </span>
+        ))}
+      </div>
+
+      {count > VOCABULARY_COLLAPSE_THRESHOLD ? (
+        <button
+          className="text-xs font-medium text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+          onClick={onToggleExpanded}
+          type="button"
+        >
+          {expanded ? t(m.vocabShowLess) : t(m.vocabShowMore, { count })}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export interface VoiceVocabularySectionProps {
   readonly busy: boolean;
   readonly onAddVocabulary: (
@@ -60,8 +118,20 @@ export function VoiceVocabularySection({
   const [validationError, setValidationError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [wikiOpen, setWikiOpen] = useState(false);
-  const [clearOpen, setClearOpen] = useState(false);
+  const [clearConfirmedSnapshot, setClearConfirmedSnapshot] = useState<
+    readonly string[] | null
+  >(null);
   const [clearError, setClearError] = useState<string | null>(null);
+  const [clearSnapshotTenantId, setClearSnapshotTenantId] = useState(tenantId);
+  if (clearSnapshotTenantId !== tenantId) {
+    setClearSnapshotTenantId(tenantId);
+    if (clearConfirmedSnapshot !== null) {
+      setClearConfirmedSnapshot(null);
+    }
+    if (clearError !== null) {
+      setClearError(null);
+    }
+  }
   const isComposingRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -145,16 +215,16 @@ export function VoiceVocabularySection({
   }
 
   async function handleConfirmClearAll() {
-    if (controlsDisabled) return;
+    if (controlsDisabled || clearConfirmedSnapshot === null) return;
     setClearError(null);
-    const confirmedSnapshot = [...terms];
+    const confirmedSnapshot = clearConfirmedSnapshot;
     const result = await onClearVocabulary(confirmedSnapshot);
     if (!mountedRef.current) return;
     if (result.ok) {
-      setClearOpen(false);
+      setClearConfirmedSnapshot(null);
       setExpanded(false);
     } else if (result.closeDialog) {
-      setClearOpen(false);
+      setClearConfirmedSnapshot(null);
     } else {
       setClearError(result.errorMessage ?? t(m.vocabSaveFailed));
     }
@@ -206,7 +276,7 @@ export function VoiceVocabularySection({
               disabled={controlsDisabled}
               onClick={() => {
                 setClearError(null);
-                setClearOpen(true);
+                setClearConfirmedSnapshot([...terms]);
               }}
               size="compact"
               tone="ghost"
@@ -259,45 +329,16 @@ export function VoiceVocabularySection({
         <FormFeedback tone="danger">{validationError}</FormFeedback>
       ) : null}
 
-      {count === 0 ? (
-        <p className="text-xs text-muted-foreground">{t(m.vocabEmptyHint)}</p>
-      ) : (
-        <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {visibleTerms.map((term) => (
-              <span
-                className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/45 py-1 pl-2.5 pr-1.5 text-xs text-foreground"
-                data-voice-vocab-chip=""
-                key={term}
-              >
-                <span className="max-w-[220px] truncate">{term}</span>
-                <button
-                  aria-label={t(m.vocabRemoveAria, { term })}
-                  className="inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none"
-                  data-voice-risk="never"
-                  disabled={controlsDisabled}
-                  onClick={() => {
-                    void handleRemoveTerm(term);
-                  }}
-                  type="button"
-                >
-                  <Icon icon={Cancel01Icon} size={11} />
-                </button>
-              </span>
-            ))}
-          </div>
-
-          {count > VOCABULARY_COLLAPSE_THRESHOLD ? (
-            <button
-              className="text-xs font-medium text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-              onClick={() => setExpanded((current) => !current)}
-              type="button"
-            >
-              {expanded ? t(m.vocabShowLess) : t(m.vocabShowMore, { count })}
-            </button>
-          ) : null}
-        </div>
-      )}
+      <VoiceVocabularyChipList
+        controlsDisabled={controlsDisabled}
+        count={count}
+        expanded={expanded}
+        onRemoveTerm={(term) => {
+          void handleRemoveTerm(term);
+        }}
+        onToggleExpanded={() => setExpanded((current) => !current)}
+        visibleTerms={visibleTerms}
+      />
 
       {wikiOpen ? (
         <WikiVocabularyImportDialog
@@ -308,15 +349,17 @@ export function VoiceVocabularySection({
         />
       ) : null}
 
-      {clearOpen ? (
+      {clearConfirmedSnapshot !== null ? (
         <ConfirmDialog
           confirmLabel={t(m.vocabClearConfirmAction)}
           confirmTone="danger"
-          description={t(m.vocabClearConfirmDescription, { count })}
+          description={t(m.vocabClearConfirmDescription, {
+            count: clearConfirmedSnapshot.length,
+          })}
           error={clearError}
           onCancel={() => {
             setClearError(null);
-            setClearOpen(false);
+            setClearConfirmedSnapshot(null);
           }}
           onConfirm={() => {
             void handleConfirmClearAll();
