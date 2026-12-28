@@ -79,6 +79,16 @@ interface PendingRuleRemoval {
 
 const EMPTY_WEBHOOK_ENDPOINTS: readonly WebhookEndpoint[] = [];
 
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function webhookDialogTargetName(endpoint: WebhookEndpoint): string {
+  return typeof endpoint.name === "string" && endpoint.name.trim().length > 0
+    ? endpoint.name
+    : endpoint.id;
+}
+
 export function WebhooksManagementSection({
   tenantId: explicitTenantId,
   searchQuery = "",
@@ -789,6 +799,10 @@ export function WebhooksManagementSection({
               : [];
             const subjectFrom = endpoint.filters?.subject_from;
             const containsFilter = endpoint.filters?.contains;
+            const hasSecretEpoch = isPositiveInteger(endpoint.secret_epoch);
+            const hasRateLimit = isPositiveInteger(
+              endpoint.rate_limit_per_hour,
+            );
             const deliveriesOpen = expandedDeliveriesId === endpoint.id;
             const togglingThis =
               updateMutation.isPending &&
@@ -818,16 +832,20 @@ export function WebhooksManagementSection({
                           ? t(WEBHOOK_ADAPTER_LABELS[endpoint.adapter])
                           : endpoint.adapter}
                       </span>
-                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                        {t(m.secretEpochBadge, {
-                          epoch: endpoint.secret_epoch,
-                        })}
-                      </span>
-                      <span className="text-[11px] text-muted-foreground tabular-nums">
-                        {t(m.rateLimitSummary, {
-                          count: endpoint.rate_limit_per_hour,
-                        })}
-                      </span>
+                      {hasSecretEpoch ? (
+                        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                          {t(m.secretEpochBadge, {
+                            epoch: endpoint.secret_epoch,
+                          })}
+                        </span>
+                      ) : null}
+                      {hasRateLimit ? (
+                        <span className="text-[11px] text-muted-foreground tabular-nums">
+                          {t(m.rateLimitSummary, {
+                            count: endpoint.rate_limit_per_hour,
+                          })}
+                        </span>
+                      ) : null}
                     </div>
 
                     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
@@ -1163,7 +1181,7 @@ export function WebhooksManagementSection({
           confirmLabel={t(m.rotateConfirmAction)}
           confirmTone="danger"
           description={t(m.rotateConfirmDescription, {
-            name: rotatingEndpoint.name,
+            name: webhookDialogTargetName(rotatingEndpoint),
           })}
           error={rotateError}
           onCancel={() => {
@@ -1182,7 +1200,7 @@ export function WebhooksManagementSection({
           confirmLabel={t(m.deleteConfirmAction)}
           confirmTone="danger"
           description={t(m.deleteConfirmDescription, {
-            name: deletingEndpoint.name,
+            name: webhookDialogTargetName(deletingEndpoint),
           })}
           error={deleteError}
           onCancel={() => {
@@ -1203,11 +1221,11 @@ export function WebhooksManagementSection({
           description={
             removingRule.isLastRule
               ? t(m.removeLastRuleConfirmDescription, {
-                  name: removingRule.endpoint.name,
+                  name: webhookDialogTargetName(removingRule.endpoint),
                   rule: removingRule.ruleSummary,
                 })
               : t(m.removeRuleConfirmDescription, {
-                  name: removingRule.endpoint.name,
+                  name: webhookDialogTargetName(removingRule.endpoint),
                   rule: removingRule.ruleSummary,
                 })
           }
