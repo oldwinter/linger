@@ -651,6 +651,7 @@ export function RoomNavigation({
     failedRoomIds,
     failedRoomsByRoomId,
     isHealthy: activityHealthy,
+    runningRoomActivities, // LingerX: bounded shell/python tool activity per running Room
     runningRoomIds,
     runningTasks,
     runningTasksByRoom,
@@ -1797,6 +1798,7 @@ export function RoomNavigation({
                   failedRoomIds={failedRoomIds}
                   failedRoomsByRoomId={failedRoomsByRoomId}
                   runningCount={actionCenterSummary.runningCount}
+                  runningRoomActivities={runningRoomActivities} // LingerX: activity loading ring
                   runningRoomIds={runningRoomIds}
                   runningTasks={runningTasks}
                   runningTasksByRoom={runningTasksByRoom}

@@ -20,18 +20,19 @@ import (
 )
 
 type barrierActivityDB struct {
-	mu              sync.Mutex
-	entered         chan string
-	release         chan struct{}
-	waitBeforeFail  chan struct{}
-	errByQuery      map[string]error
-	blockQuery      string
-	siblingCanceled atomic.Bool
-	inFlight        atomic.Int32
-	maxInFlight     atomic.Int32
-	runningRows     [][]any
-	failedRows      [][]any
-	taskRows        [][]any
+	mu               sync.Mutex
+	entered          chan string
+	release          chan struct{}
+	waitBeforeFail   chan struct{}
+	errByQuery       map[string]error
+	blockQuery       string
+	siblingCanceled  atomic.Bool
+	inFlight         atomic.Int32
+	maxInFlight      atomic.Int32
+	runningRows      [][]any
+	failedRows       [][]any
+	taskRows         [][]any
+	openActivityRows [][]any
 }
 
 func (db *barrierActivityDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
@@ -64,6 +65,8 @@ func (db *barrierActivityDB) Query(ctx context.Context, sql string, _ ...any) (p
 	case strings.Contains(sql, "-- name: ListTenantRunningTasks "):
 		name = "tasks"
 		rows = db.taskRows
+	case strings.Contains(sql, "-- name: ListRunningRoomOpenActivitiesForTenantAccount "):
+		return &fakeRows{values: db.openActivityRows}, nil
 	default:
 		return nil, fmt.Errorf("unexpected Query SQL: %s", sql)
 	}

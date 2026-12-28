@@ -112,3 +112,69 @@ func TestActivityProgressValidationAndTaskRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskPresentationPreservesBoundedActivityKindForDelegatedPythonAndShell(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name            string
+		raw             string
+		wantKind        string
+		forbiddenTokens []string
+	}{
+		{
+			name:            "delegated python via bash code block preserves python enum without command leak",
+			raw:             `{"type":"activity.started","activity_id":"cmd-py-1","kind":"command","title":"Bash","content":[{"format":"code","label":"Command","content":"API_KEY=secret123 uv run --with pandas scripts/analyze.py"}]}`,
+			wantKind:        "python",
+			forbiddenTokens: []string{"API_KEY", "secret123", "analyze.py", `"content"`},
+		},
+		{
+			name:            "delegated bash-only preserves shell enum without command leak",
+			raw:             `{"type":"activity.started","activity_id":"cmd-sh-1","kind":"command","title":"Bash","content":[{"format":"json","label":"Input","content":"{\"command\":\"TOKEN=topsecret pnpm test\"}"}]}`,
+			wantKind:        "shell",
+			forbiddenTokens: []string{"TOKEN", "topsecret", "pnpm", `"content"`},
+		},
+		{
+			name:            "delegated non-shell read omits tool_activity_kind",
+			raw:             `{"type":"activity.started","activity_id":"read-1","kind":"read","title":"Read","content":[{"format":"text","content":"/private/secret.txt"}]}`,
+			wantKind:        "",
+			forbiddenTokens: []string{"/private/secret.txt", `"content"`, `"tool_activity_kind"`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			event, err := normalizeOfferedPresentationEvent(json.RawMessage(tc.raw))
+			if err != nil {
+				t.Fatalf("normalizeOfferedPresentationEvent: %v", err)
+			}
+			public, err := taskPublicPresentationEvent(event)
+			if err != nil {
+				t.Fatalf("taskPublicPresentationEvent: %v", err)
+			}
+			for _, forbidden := range tc.forbiddenTokens {
+				if strings.Contains(string(public.Payload), forbidden) {
+					t.Fatalf("public payload leaked %q: %s", forbidden, public.Payload)
+				}
+			}
+			if _, err := normalizeOfferedPresentationEvent(public.Payload); err != nil {
+				t.Fatalf("redacted public payload failed strict validation: %v (%s)", err, public.Payload)
+			}
+			if got := string(ClassifyPresentationEventActivityKind(public.Payload)); got != tc.wantKind {
+				t.Fatalf("ClassifyPresentationEventActivityKind(redacted) = %q, want %q (payload=%s)", got, tc.wantKind, public.Payload)
+			}
+		})
+	}
+
+	// Untrusted caller cannot inject out-of-bounds tool_activity_kind values.
+	for _, invalid := range []string{
+		`{"type":"activity.started","activity_id":"cmd-bad-1","kind":"command","title":"Bash","tool_activity_kind":"bash"}`,
+		`{"type":"activity.started","activity_id":"cmd-bad-2","kind":"command","title":"Bash","tool_activity_kind":""}`,
+		`{"type":"activity.started","activity_id":"cmd-bad-3","kind":"command","title":"Bash","tool_activity_kind":"rm -rf /"}`,
+	} {
+		if _, err := normalizeOfferedPresentationEvent(json.RawMessage(invalid)); err == nil {
+			t.Fatalf("expected invalid tool_activity_kind payload %s to be rejected", invalid)
+		}
+	}
+}
