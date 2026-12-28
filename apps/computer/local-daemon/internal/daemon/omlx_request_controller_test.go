@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -590,6 +591,192 @@ func TestOMLXRequestControllerSiblingMountPrecedence(t *testing.T) {
 	}
 }
 
+type jsTrackerStartedEvent struct {
+	State     string `json:"state"`
+	RequestID string `json:"requestId"`
+	Model     string `json:"model"`
+	BaseURL   string `json:"baseUrl"`
+}
+
+type jsTrackerReplayResult struct {
+	Tracker string                  `json:"tracker"`
+	Mount   string                  `json:"mount"`
+	Started []jsTrackerStartedEvent `json:"started"`
+}
+
+// runOMLXJSTrackerReplay executes the real pi-mcp.mjs, pi_omlx_cache_off.mjs,
+// and pi_structured_output.mjs trackers against serverURL in Node and returns
+// the started status events they emit. When apps/computer/node_modules has not
+// been installed (such as Go-only CI runners), an ESM resolve hook stubs only
+// the missing @earendil-works/pi-coding-agent bundle while keeping pi-mcp.mjs
+// unmodified; when node_modules is present, the real bundle loads normally.
+func runOMLXJSTrackerReplay(t *testing.T, nodeBin, scratch, driverName, piMCPPath, cacheOffExt, structuredExt, serverURL string) []jsTrackerReplayResult {
+	t.Helper()
+
+	driver := filepath.Join(scratch, driverName)
+	script := `
+import { existsSync } from "node:fs";
+import * as nodeModule from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const piCodingAgentSuffix =
+  "/node_modules/@earendil-works/pi-coding-agent/dist/bundle/index.js";
+const piCodingAgentStubDataUrl =
+  "data:text/javascript," +
+  encodeURIComponent([
+    "export const DEFAULT_COMPACTION_SETTINGS = {};",
+    "export const SettingsManager = { inMemory: () => ({}) };",
+    "export const buildSessionProjection = () => ({});",
+    "export const calculateContextTokens = () => 0;",
+    "export const compact = async () => ({});",
+    "export const convertToLlm = (messages) => messages;",
+    "export const createBashToolDefinition = () => ({});",
+    "export const createMcpExtension = () => () => {};",
+    "export const createPowerShellToolDefinition = () => ({});",
+    "export const createToolSearchExtension = () => () => {};",
+    "export const estimateTokens = () => 0;",
+    "export const getPowerShellConfig = () => ({});",
+    "export const serializeConversation = () => '';",
+  ].join("\n"));
+
+function isMissingPiCodingAgentBundle(specifier) {
+  if (typeof specifier !== "string" || !specifier.startsWith("file://")) {
+    return false;
+  }
+  try {
+    const parsed = new URL(specifier);
+    return (
+      parsed.protocol === "file:" &&
+      parsed.pathname.endsWith(piCodingAgentSuffix) &&
+      !existsSync(fileURLToPath(parsed))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (typeof nodeModule.registerHooks === "function") {
+  nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (isMissingPiCodingAgentBundle(specifier)) {
+        return {
+          url: piCodingAgentStubDataUrl,
+          format: "module",
+          shortCircuit: true,
+        };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+} else if (typeof nodeModule.register === "function") {
+  const asyncHookSource = [
+    'import { existsSync } from "node:fs";',
+    'import { fileURLToPath } from "node:url";',
+    "const suffix = " + JSON.stringify(piCodingAgentSuffix) + ";",
+    "const stubUrl = " + JSON.stringify(piCodingAgentStubDataUrl) + ";",
+    "export async function resolve(specifier, context, nextResolve) {",
+    '  if (typeof specifier === "string" && specifier.startsWith("file://")) {',
+    "    try {",
+    "      const parsed = new URL(specifier);",
+    '      if (parsed.protocol === "file:" && parsed.pathname.endsWith(suffix) && !existsSync(fileURLToPath(parsed))) {',
+    '        return { url: stubUrl, format: "module", shortCircuit: true };',
+    "      }",
+    "    } catch {}",
+    "  }",
+    "  return nextResolve(specifier, context);",
+    "}",
+  ].join("\n");
+  nodeModule.register("data:text/javascript," + encodeURIComponent(asyncHookSource));
+}
+
+const [piMcpPath, cacheOffPath, structuredPath, serverUrl] = process.argv.slice(2);
+const { OMLX_REQUEST_STATUS_KEY, registerOMLXRequestTracking } = await import(pathToFileURL(piMcpPath).href);
+const { default: registerCacheOff } = await import(pathToFileURL(cacheOffPath).href);
+const { default: registerStructured } = await import(pathToFileURL(structuredPath).href);
+
+const trackers = [
+  { name: "pi-mcp", register: registerOMLXRequestTracking },
+  { name: "pi_omlx_cache_off", register: registerCacheOff },
+  { name: "pi_structured_output", register: registerStructured },
+];
+const mounts = [
+  { name: "root", baseUrl: serverUrl + "/v1" },
+  { name: "custom_v1", baseUrl: serverUrl + "/custom/v1/v1" },
+  { name: "custom_V1", baseUrl: serverUrl + "/custom/V1/v1" },
+];
+
+const results = [];
+for (const tracker of trackers) {
+  const hooks = new Map();
+  const pi = {
+    on(name, fn) {
+      const list = hooks.get(name) ?? [];
+      list.push(fn);
+      hooks.set(name, list);
+    },
+  };
+  const emit = (name, event, ctx) => {
+    for (const fn of hooks.get(name) ?? []) {
+      fn(event, ctx);
+    }
+  };
+  tracker.register(pi);
+  for (const mount of mounts) {
+    const started = [];
+    const ctx = {
+      model: {
+        provider: "localmodels-lib-omlx-qwen35",
+        id: "Qwen3.5-9B",
+        api: "openai-completions",
+        baseUrl: mount.baseUrl,
+      },
+      ui: {
+        setStatus(key, text) {
+          if (key === OMLX_REQUEST_STATUS_KEY) {
+            const parsed = JSON.parse(text);
+            if (parsed.state === "started") {
+              started.push(parsed);
+            }
+          }
+        },
+      },
+    };
+    emit("before_provider_request", { payload: { stream: true } }, ctx);
+    const resp = await fetch(mount.baseUrl + "/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    await resp.text();
+    results.push({ tracker: tracker.name, mount: mount.name, started });
+  }
+  emit("session_shutdown", {}, {});
+}
+process.stdout.write(JSON.stringify(results));
+`
+	if err := os.WriteFile(driver, []byte(script), 0o600); err != nil {
+		t.Fatalf("write replay driver (%s): %v", driverName, err)
+	}
+
+	cmd := exec.CommandContext(t.Context(), nodeBin, driver, piMCPPath, cacheOffExt, structuredExt, serverURL)
+	cmd.Env = append(os.Environ(),
+		native.PiOMLXCacheStoreOffEnvKey+"=1",
+		native.PiOMLXCacheOffEnvKey+"=1",
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if runErr := cmd.Run(); runErr != nil {
+		t.Fatalf("node replay driver (%s) failed: %v\nstdout:\n%s\nstderr:\n%s", driverName, runErr, stdout.String(), stderr.String())
+	}
+
+	var results []jsTrackerReplayResult
+	if err := json.Unmarshal(stdout.Bytes(), &results); err != nil {
+		t.Fatalf("decode node replay output (%s): %v\nstdout: %s\nstderr: %s", driverName, err, stdout.String(), stderr.String())
+	}
+	return results
+}
+
 func TestOMLXRequestControllerReplaysJSTrackerStartedEvents(t *testing.T) {
 	t.Parallel()
 
@@ -717,104 +904,7 @@ func TestOMLXRequestControllerReplaysJSTrackerStartedEvents(t *testing.T) {
 		provider: fakeOMLXBackendsLibrary{backends: backends},
 	}
 
-	driver := filepath.Join(scratch, "replay_trackers.mjs")
-	script := `
-import { pathToFileURL } from "node:url";
-
-const [piMcpPath, cacheOffPath, structuredPath, serverUrl] = process.argv.slice(2);
-const { OMLX_REQUEST_STATUS_KEY, registerOMLXRequestTracking } = await import(pathToFileURL(piMcpPath).href);
-const { default: registerCacheOff } = await import(pathToFileURL(cacheOffPath).href);
-const { default: registerStructured } = await import(pathToFileURL(structuredPath).href);
-
-const trackers = [
-  { name: "pi-mcp", register: registerOMLXRequestTracking },
-  { name: "pi_omlx_cache_off", register: registerCacheOff },
-  { name: "pi_structured_output", register: registerStructured },
-];
-const mounts = [
-  { name: "root", baseUrl: serverUrl + "/v1" },
-  { name: "custom_v1", baseUrl: serverUrl + "/custom/v1/v1" },
-  { name: "custom_V1", baseUrl: serverUrl + "/custom/V1/v1" },
-];
-
-const results = [];
-for (const tracker of trackers) {
-  const hooks = new Map();
-  const pi = {
-    on(name, fn) {
-      const list = hooks.get(name) ?? [];
-      list.push(fn);
-      hooks.set(name, list);
-    },
-  };
-  const emit = (name, event, ctx) => {
-    for (const fn of hooks.get(name) ?? []) {
-      fn(event, ctx);
-    }
-  };
-  tracker.register(pi);
-  for (const mount of mounts) {
-    const started = [];
-    const ctx = {
-      model: {
-        provider: "localmodels-lib-omlx-qwen35",
-        id: "Qwen3.5-9B",
-        api: "openai-completions",
-        baseUrl: mount.baseUrl,
-      },
-      ui: {
-        setStatus(key, text) {
-          if (key === OMLX_REQUEST_STATUS_KEY) {
-            const parsed = JSON.parse(text);
-            if (parsed.state === "started") {
-              started.push(parsed);
-            }
-          }
-        },
-      },
-    };
-    emit("before_provider_request", { payload: { stream: true } }, ctx);
-    const resp = await fetch(mount.baseUrl + "/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
-    await resp.text();
-    results.push({ tracker: tracker.name, mount: mount.name, started });
-  }
-  emit("session_shutdown", {}, {});
-}
-process.stdout.write(JSON.stringify(results));
-`
-	if err := os.WriteFile(driver, []byte(script), 0o600); err != nil {
-		t.Fatalf("write replay driver: %v", err)
-	}
-
-	cmd := exec.CommandContext(t.Context(), nodeBin, driver, piMCPPath, cacheOffExt, structuredExt, srv.URL)
-	cmd.Env = append(os.Environ(),
-		native.PiOMLXCacheStoreOffEnvKey+"=1",
-		native.PiOMLXCacheOffEnvKey+"=1",
-	)
-	out, runErr := cmd.CombinedOutput()
-	if runErr != nil {
-		t.Fatalf("node replay driver failed: %v\n%s", runErr, out)
-	}
-
-	type startedEvent struct {
-		State     string `json:"state"`
-		RequestID string `json:"requestId"`
-		Model     string `json:"model"`
-		BaseURL   string `json:"baseUrl"`
-	}
-	type trackerResult struct {
-		Tracker string         `json:"tracker"`
-		Mount   string         `json:"mount"`
-		Started []startedEvent `json:"started"`
-	}
-	var results []trackerResult
-	if err := json.Unmarshal(out, &results); err != nil {
-		t.Fatalf("decode node replay output: %v\nraw: %s", err, out)
-	}
+	results := runOMLXJSTrackerReplay(t, nodeBin, scratch, "replay_trackers.mjs", piMCPPath, cacheOffExt, structuredExt, srv.URL)
 	if len(results) != 9 {
 		t.Fatalf("got %d tracker*mount results, want 9", len(results))
 	}
@@ -1016,104 +1106,7 @@ func TestOMLXRequestControllerExpandedIPv6BackendMatchesJSCompactReplay(t *testi
 		provider: fakeOMLXBackendsLibrary{backends: backends},
 	}
 
-	driver := filepath.Join(scratch, "replay_trackers_ipv6.mjs")
-	script := `
-import { pathToFileURL } from "node:url";
-
-const [piMcpPath, cacheOffPath, structuredPath, serverUrl] = process.argv.slice(2);
-const { OMLX_REQUEST_STATUS_KEY, registerOMLXRequestTracking } = await import(pathToFileURL(piMcpPath).href);
-const { default: registerCacheOff } = await import(pathToFileURL(cacheOffPath).href);
-const { default: registerStructured } = await import(pathToFileURL(structuredPath).href);
-
-const trackers = [
-  { name: "pi-mcp", register: registerOMLXRequestTracking },
-  { name: "pi_omlx_cache_off", register: registerCacheOff },
-  { name: "pi_structured_output", register: registerStructured },
-];
-const mounts = [
-  { name: "root", baseUrl: serverUrl + "/v1" },
-  { name: "custom_v1", baseUrl: serverUrl + "/custom/v1/v1" },
-  { name: "custom_V1", baseUrl: serverUrl + "/custom/V1/v1" },
-];
-
-const results = [];
-for (const tracker of trackers) {
-  const hooks = new Map();
-  const pi = {
-    on(name, fn) {
-      const list = hooks.get(name) ?? [];
-      list.push(fn);
-      hooks.set(name, list);
-    },
-  };
-  const emit = (name, event, ctx) => {
-    for (const fn of hooks.get(name) ?? []) {
-      fn(event, ctx);
-    }
-  };
-  tracker.register(pi);
-  for (const mount of mounts) {
-    const started = [];
-    const ctx = {
-      model: {
-        provider: "localmodels-lib-omlx-qwen35",
-        id: "Qwen3.5-9B",
-        api: "openai-completions",
-        baseUrl: mount.baseUrl,
-      },
-      ui: {
-        setStatus(key, text) {
-          if (key === OMLX_REQUEST_STATUS_KEY) {
-            const parsed = JSON.parse(text);
-            if (parsed.state === "started") {
-              started.push(parsed);
-            }
-          }
-        },
-      },
-    };
-    emit("before_provider_request", { payload: { stream: true } }, ctx);
-    const resp = await fetch(mount.baseUrl + "/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
-    await resp.text();
-    results.push({ tracker: tracker.name, mount: mount.name, started });
-  }
-  emit("session_shutdown", {}, {});
-}
-process.stdout.write(JSON.stringify(results));
-`
-	if err := os.WriteFile(driver, []byte(script), 0o600); err != nil {
-		t.Fatalf("write expanded IPv6 replay driver: %v", err)
-	}
-
-	cmd := exec.CommandContext(t.Context(), nodeBin, driver, piMCPPath, cacheOffExt, structuredExt, expandedOrigin)
-	cmd.Env = append(os.Environ(),
-		native.PiOMLXCacheStoreOffEnvKey+"=1",
-		native.PiOMLXCacheOffEnvKey+"=1",
-	)
-	out, runErr := cmd.CombinedOutput()
-	if runErr != nil {
-		t.Fatalf("node expanded IPv6 replay driver failed: %v\n%s", runErr, out)
-	}
-
-	type startedEvent struct {
-		State     string `json:"state"`
-		RequestID string `json:"requestId"`
-		Model     string `json:"model"`
-		BaseURL   string `json:"baseUrl"`
-	}
-	type trackerResult struct {
-		Tracker string         `json:"tracker"`
-		Mount   string         `json:"mount"`
-		Started []startedEvent `json:"started"`
-	}
-	var results []trackerResult
-	if err := json.Unmarshal(out, &results); err != nil {
-		t.Fatalf("decode expanded IPv6 node replay output: %v\nraw: %s", err, out)
-	}
+	results := runOMLXJSTrackerReplay(t, nodeBin, scratch, "replay_trackers_ipv6.mjs", piMCPPath, cacheOffExt, structuredExt, expandedOrigin)
 	if len(results) != 9 {
 		t.Fatalf("got %d tracker*mount results, want 9", len(results))
 	}
