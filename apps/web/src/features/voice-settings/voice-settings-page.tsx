@@ -293,9 +293,11 @@ export function VoiceSettingsPage() {
           };
           const isCapturedComputerListedOnline = () =>
             Boolean(getOnlineComputersState());
-          const isCapturedComputerConfirmedOnline = (
-            fetchedSpeechView?: TeamHubLocalSpeechView,
-          ) => {
+          const isCapturedComputerConfirmedOnline = (fallbackSpeech?: {
+            readonly data: TeamHubLocalSpeechView;
+            readonly dataUpdatedAt: number;
+            readonly isInvalidated: boolean;
+          }) => {
             const computersState = getOnlineComputersState();
             if (!computersState || !requestComputerId) return false;
             const liveSpeechState =
@@ -305,7 +307,10 @@ export function VoiceSettingsPage() {
             const liveTtsState = queryClient.getQueryState<TeamHubLocalTtsView>(
               localTtsQueryKey(requestTenantId, requestComputerId),
             );
-            const inventoryStates = [liveSpeechState, liveTtsState];
+            const inventoryStates = [
+              liveSpeechState ?? fallbackSpeech,
+              liveTtsState,
+            ];
             let latestOnlineAt = computersState.dataUpdatedAt;
             for (const inv of inventoryStates) {
               const computer = inv?.data?.computer;
@@ -335,13 +340,6 @@ export function VoiceSettingsPage() {
                 return false;
               }
             }
-            if (
-              !liveSpeechState &&
-              fetchedSpeechView?.computer?.computer_id === requestComputerId &&
-              fetchedSpeechView.computer.status !== "online"
-            ) {
-              return false;
-            }
             return true;
           };
           const speechKey = requestComputerId
@@ -350,7 +348,7 @@ export function VoiceSettingsPage() {
           const speechState = speechKey
             ? queryClient.getQueryState<TeamHubLocalSpeechView>(speechKey)
             : undefined;
-          const speechView =
+          const capturedSpeech =
             forwardConfigure &&
             requestLocalSpeech &&
             requestComputerId &&
@@ -360,7 +358,11 @@ export function VoiceSettingsPage() {
                 !speechState.isInvalidated &&
                 speechState.fetchStatus !== "fetching" &&
                 speechState.data !== undefined
-                ? speechState.data
+                ? {
+                    data: speechState.data,
+                    dataUpdatedAt: speechState.dataUpdatedAt,
+                    isInvalidated: speechState.isInvalidated,
+                  }
                 : await queryClient
                     .fetchQuery(
                       localSpeechQueryOptions(
@@ -369,8 +371,22 @@ export function VoiceSettingsPage() {
                         requestComputerId,
                       ),
                     )
+                    .then((data) => {
+                      const refreshedState = speechKey
+                        ? queryClient.getQueryState<TeamHubLocalSpeechView>(
+                            speechKey,
+                          )
+                        : undefined;
+                      return {
+                        data,
+                        dataUpdatedAt:
+                          refreshedState?.dataUpdatedAt ?? Date.now(),
+                        isInvalidated: refreshedState?.isInvalidated ?? false,
+                      };
+                    })
                     .catch(() => undefined)
               : undefined;
+          const speechView = capturedSpeech?.data;
           const latestSpeechView = speechView
             ? ((speechKey
                 ? queryClient.getQueryData<TeamHubLocalSpeechView>(speechKey)
@@ -380,7 +396,7 @@ export function VoiceSettingsPage() {
             forwardConfigure &&
             requestLocalSpeech &&
             requestComputerId &&
-            isCapturedComputerConfirmedOnline(speechView) &&
+            isCapturedComputerConfirmedOnline(capturedSpeech) &&
             latestSpeechView?.available &&
             latestSpeechView.viewer_is_owner &&
             !latestSpeechView.remote,
@@ -397,7 +413,7 @@ export function VoiceSettingsPage() {
             forwardTtsConfigure &&
             requestLocalSpeech &&
             requestComputerId &&
-            isCapturedComputerConfirmedOnline(speechView) &&
+            isCapturedComputerConfirmedOnline(capturedSpeech) &&
             !isRemoteAudio(
               queryClient,
               localTtsQueryKey(requestTenantId, requestComputerId),
