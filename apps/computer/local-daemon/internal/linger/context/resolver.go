@@ -317,6 +317,41 @@ var codexLocalDefaultArgs = []string{
 	"--config", "hide_agent_reasoning=false",
 }
 
+type allowLegacyACLRepairContextKey struct{}
+
+// WithLegacyACLRepair opts a writable ExecutionResolver.Resolve call into
+// on-demand Windows ACL self-healing for unreadable .teamhub/cli/config.json.
+// Read-only callers (such as parked provider compose) omit this opt-in so
+// Resolve never mutates the Context View on disk.
+func WithLegacyACLRepair(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, allowLegacyACLRepairContextKey{}, true)
+}
+
+func legacyACLRepairAllowed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	allowed, _ := ctx.Value(allowLegacyACLRepairContextKey{}).(bool)
+	return allowed
+}
+
+// staticCauseError keeps a stable, path-free error message for wire envelopes
+// and logs while preserving sentinel matching via errors.Is.
+type staticCauseError struct {
+	message string
+	cause   error
+}
+
+func newStaticCauseError(message string, cause error) error {
+	return staticCauseError{message: message, cause: cause}
+}
+
+func (e staticCauseError) Error() string { return e.message }
+func (e staticCauseError) Unwrap() error { return e.cause }
+
 func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command, encoded json.RawMessage) (provider.OperationSpec, error) {
 	if command.RegistrationID == "" || command.AssignmentRevision == 0 {
 		return provider.OperationSpec{}, errors.New("Operation lacks an Agent Runtime Assignment")
@@ -353,7 +388,7 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	}
 	view, err := r.Views.ValidatedView(ctx, command.ExecutionContextKey, command.ContextViewRef)
 	if err != nil {
-		return provider.OperationSpec{}, err
+		return provider.OperationSpec{}, newStaticCauseError("Context View is unavailable", err)
 	}
 	workingDirectory := view.WorkspacePath
 	var worktreeBinding *provider.WorktreeBinding
@@ -608,17 +643,28 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		spec.Environment["LINGER_CONTEXT_WORKSPACE"] = view.WorkspacePath
 	}
 	configuration := filepath.Join(view.WorkspacePath, ".teamhub", "cli", "config.json")
-	if info, err := os.Lstat(configuration); err == nil {
+	info, statErr := os.Lstat(configuration)
+	if errors.Is(statErr, os.ErrPermission) && legacyACLRepairAllowed(ctx) {
+		if repaired, repairErr := repairLegacyCLIDirectory(view.WorkspacePath, true); repairErr == nil && repaired {
+			info, statErr = os.Lstat(configuration)
+		}
+	}
+	if statErr == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return provider.OperationSpec{}, errors.New("TeamHub CLI configuration or installation is unavailable; upgrade Local Computer")
 		}
 		checked, err := openContextFile(view.WorkspacePath, ".teamhub/cli/config.json")
+		if err != nil && errors.Is(err, os.ErrPermission) && legacyACLRepairAllowed(ctx) {
+			if repaired, repairErr := repairLegacyCLIDirectory(view.WorkspacePath, true); repairErr == nil && repaired {
+				checked, err = openContextFile(view.WorkspacePath, ".teamhub/cli/config.json")
+			}
+		}
 		if err != nil {
-			return provider.OperationSpec{}, errors.New("TeamHub CLI configuration path is invalid")
+			return provider.OperationSpec{}, newStaticCauseError("TeamHub CLI configuration path is invalid", err)
 		}
 		_ = checked.Close()
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return provider.OperationSpec{}, errors.New("TeamHub CLI configuration is unavailable")
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return provider.OperationSpec{}, newStaticCauseError("TeamHub CLI configuration is unavailable", statErr)
 	}
 	if cliInstalled {
 		if r.TeamHubCLIBin == "" {
@@ -710,7 +756,7 @@ func (r ExecutionResolver) cliCredentialInstalled(tenantID, agentID string) (boo
 	case errors.Is(err, clicredential.ErrNotInstalled):
 		return false, nil
 	default:
-		return false, errors.New("TeamHub CLI credential is unavailable")
+		return false, newStaticCauseError("TeamHub CLI credential is unavailable", err)
 	}
 }
 

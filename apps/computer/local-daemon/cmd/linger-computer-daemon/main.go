@@ -285,6 +285,7 @@ func run(args []string) (resultErr error) {
 		resultErr = errors.Join(resultErr, instanceLease.Release(releaseCtx))
 	}()
 	defer setupDaemonOrphanHygiene(computer.StateDirectory)()
+	lingercontext.RepairLegacyManagedWindowsACLs(computer.StateDirectory)
 	managedToolsBin, err := prepareManagedToolsEnvironment(context.Background(), environment, executable)
 	if err != nil {
 		return err

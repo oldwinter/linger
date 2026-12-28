@@ -115,22 +115,31 @@ func contextViewFailure(err error) map[string]any {
 	} else if errors.Is(err, lingercontext.ErrSkillPackageUnavailable) {
 		code = "SKILL_PACKAGE_UNAVAILABLE"
 	}
-	rawMessage := ""
-	if err != nil {
-		rawMessage = err.Error()
-	}
+	reason := preAdmissionFailureReason(err, "ensure_failed")
 	return map[string]any{
 		"code":      code,
-		"message":   boundOperationFailureMessage(rawMessage, code),
+		"message":   boundOperationFailureMessage(preAdmissionPublicMessage(code, "context_view", reason), code),
 		"retryable": errors.Is(err, lingercontext.ErrInputDownloadUnavailable) || errors.Is(err, lingercontext.ErrContextStorageBusy),
 	}
 }
 
 func (d *Daemon) finishContextViewFailure(ctx context.Context, stream transport.Stream, command protocol.Command, cause error) error {
 	payload := contextViewFailure(cause)
+	code, _ := payload["code"].(string)
+	message, _ := payload["message"].(string)
+	reason := preAdmissionFailureReason(cause, "ensure_failed")
+	slog.Warn("runner.operation.pre_admission_failed",
+		"operation_id", command.OperationID,
+		"command_id", command.CommandID,
+		"agent_id", command.AgentID,
+		"runtime_type", command.RuntimeType,
+		"stage", "context_view",
+		"code", code,
+		"reason", reason,
+		"error", message,
+	)
 	if retryable, _ := payload["retryable"].(bool); !retryable {
-		code, _ := payload["code"].(string)
-		d.attachPreAdmissionFailure(payload, command.RuntimeType, "context_view", code, preAdmissionFailureReason(cause, "ensure_failed"))
+		d.attachPreAdmissionFailure(payload, command.RuntimeType, "context_view", code, reason)
 	}
 	event := withOperationIdentity(protocol.Event{
 		Type: protocol.EventOperationFailed, Stage: "operation_admission", SentAt: time.Now().UTC(),
@@ -153,6 +162,7 @@ var supportedWireRuntimeTypes = map[string]struct{}{
 	"opencode":    {},
 	"hermes":      {},
 	"dsh":         {},
+	"acp":         {},
 }
 
 func isSupportedWireRuntimeType(runtimeType string) bool {
