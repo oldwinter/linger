@@ -45,20 +45,21 @@ const (
 // DACL that stripped owner read access).
 func createPinnedHandle(name *uint16, access, shareMode, disposition uint32, sa *windows.SecurityAttributes, flags uint32) (windows.Handle, error) {
 	if access&shareAccessRights != 0 {
-		return windows.CreateFile(name, access, shareMode, sa, disposition, flags, 0)
+		return createPinnedFileFn(name, access, shareMode, sa, disposition, flags, 0)
 	}
-	handle, err := windows.CreateFile(name, access|windows.FILE_LIST_DIRECTORY, shareMode, sa, disposition, flags, 0)
+	handle, err := createPinnedFileFn(name, access|windows.FILE_LIST_DIRECTORY, shareMode, sa, disposition, flags, 0)
 	if err == nil || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		return handle, err
 	}
-	handle, err = windows.CreateFile(name, access|windows.FILE_TRAVERSE, shareMode, sa, disposition, flags, 0)
+	handle, err = createPinnedFileFn(name, access|windows.FILE_TRAVERSE, shareMode, sa, disposition, flags, 0)
 	if err == nil || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		return handle, err
 	}
-	return windows.CreateFile(name, access, shareMode, sa, disposition, flags, 0)
+	return createPinnedFileFn(name, access, shareMode, sa, disposition, flags, 0)
 }
 
 var (
+	createPinnedFileFn = windows.CreateFile
 	openReadHandle     = openReadFileHandle
 	openProtectHandle  = openHandle
 	validateFileHandle = validateHandle
