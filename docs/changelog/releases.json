@@ -2,6 +2,84 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.16.1",
+      "publishedAt": "2026-12-28",
+      "zh": {
+        "headline": "Windows 11 运行权限关键修复、HTML 预览工作台、日常模式与模型路由整合、会议来电检测与 Android 升级",
+        "summary": "本次更新优先修复 Windows 11 沙箱封装剥离执行权限导致本地智能体运行时、命令行工具与桌面任务启动报「拒绝访问」的关键问题，并补齐 Windows .cmd/.bat 编辑器打开与多项系统安全加固。同时带来交互式 HTML 产物预览工作台、日常模式设置与「模型与路由」中心整合、命令与 Python 运行状态环、个人脉搏 v2、协作画布声明式工作流模板与分级对比、零录音跨平台会议来电自动检测与防抢焦点悬浮语音窗，以及 Android 锁屏隐私、通知直接回复审批、安全分享预填、OLED 纯黑主题与折叠屏适配，全端同步增强本地模型全链路中止、oMLX 稳定性与飞行模式隔离。",
+        "highlights": [
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/computers",
+            "title": "Windows 11 运行权限关键修复、安全加固与跨平台会议来电检测",
+            "summary": "修复 Windows 11 沙箱封装阶段缺失执行权限与访问控制继承的问题，让本地智能体运行时、命令行工具与桌面任务在 Windows 11 上稳定启动而不再报「拒绝访问」，并补齐失败回滚与失闭校验；同步支持通过「在应用中打开」安全启动 Windows .cmd/.bat 编辑器包装脚本，加固助手导入硬链接与补丁路径校验、电脑操控应用黑名单串行落盘及全目标核验。桌面端新增仅读取麦克风占用与进程元数据的跨平台会议来电检测（绝不录音，遵循勿扰与排除列表），支持 5 秒自动记录倒计时与不抢占焦点的悬浮语音窗口保护。"
+          },
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "HTML 产物预览工作台、日常模式与模型路由整合及活动状态环",
+            "summary": "HTML 产物预览升级为交互式工作台，提供自适应、桌面、平板、手机视口预设、实时运行错误捕获与一键「让助手修复」，以及查看 / 批注双模式（单页支持最多 30 条定位批注并可合并追加至回复草稿），同时加固内容安全策略注入、下载完整性、探针隔离与批注边界裁剪。日常模式同步完成空间减负：整合「设置 › 工具」并推出统一「模型与路由」中心（模型、路由、统一网关），严格隔离日常模式实验功能，在日常模式开放「数据与迁移」入口，隐藏日常导航中的脉搏入口并精简年度回顾顶部横幅与复习卡；侧栏与聊天状态栏新增动态活动状态环，实时呈现命令与 Python 脚本运行状态。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android 隐私与原生交互升级、协作画布工作流、个人脉搏 v2 与本地模型全链路中止",
+            "summary": "Android 客户端新增锁屏通知隐私保护（解锁前隐藏发送人、房间与审批详情）、通知栏直接回复与带认证审批、快捷设置语音磁贴、动态应用快捷方式、预测性返回手势、输入法联动滚动、仅预填不自动发送的安全系统分享面板、OLED 纯黑深色主题、折叠屏分屏布局及通勤简报后台播放与锁屏控制。协作画布新增声明式工作流模板（.linger-workflow.yaml）、节点级人工审核与退回次数熔断保护及分级风险对比接口；个人脉搏升级 v2 异步合成引擎与定制策展排期。本地模型实现跨内置 Pi、网关代理、oMLX 与语音/识字工作进程的全链路中止传播，并优化 oMLX 假卡死误判、回合切换、异步加载超时与延迟引擎升级交接。"
+          }
+        ],
+        "fixes": [
+          "Windows 运行与安全：在 Windows 11 沙箱封装中完整保留执行权限与访问控制继承并加入失闭回滚保护，支持安全调用 .cmd/.bat 编辑器包装脚本；拦截助手导入中的 NTFS 多重硬链接、重解析点与备用数据流，禁止补丁路径越界及 Windows 保留设备名，串行化电脑操控应用黑名单写入以消除并发覆盖，并统一黑名单目标校验与 CLI 文件重试逻辑",
+          "本地模型与运行时：中止操作全链路穿透至 Pi 运行时、网关代理、oMLX 请求与语音/识字工作进程；区分 oMLX 总运行时间与执行空闲时长以避免长生成误判卡死，加固回合切换、异步加载超时、就绪探测与取消卸载屏障，消除延迟引擎升级交接、关闭串行化与前缀预热卸载竞态；按运行时隔离启动诊断屏障并对齐 Antigravity 探测重试与本地模型工具链更新",
+          "预览工作台与日常界面：加固 HTML 预览工作台的内容安全策略注入、下载完整性校验、探针隔离与批注防裁切；完善「数据与迁移」导入清单元数据缺失容错，保护运行时模型、标签、推理强度、表情回应、审批卡片、个人脉搏防重复提交、快捷键绑定与窄屏（390px）电脑操控接管提示，并加固应用授权、产物对比导出与个人 Wiki 版本回滚的空值及防连点保护",
+          "协作画布与会议工作区：修补协作画布交接竞态、审批防调包、跨账号越权与已撤销来源泄露，加固区域上下文浮层、移动端数量展示与侧栏对比操作停靠；隔离会议工作区模板提示词并强制校验允许变量、限制拆分范围、校验合并时间戳与恢复原文上限，跨服务统一锚定定时自动化 24 小时审批暂停上限，并保留个人脉搏的疲劳静默抑制状态",
+          "离线隔离、浏览器与更新：在 OpenAI 实时语音会话强制执行飞行模式离线拦截并清理定时器与连接泄漏，加固统一网关飞行模式缓存隔离与独立网关向完整桌面服务的升级交接；按公共后缀列表、RFC 6265bis 安全前缀与 Set-Cookie 解析加固隔离浏览器 Cookie 写入、失败回滚与生命周期锁；强化桌面更新通道顺序、回滚提示与 IPC 防并发锁",
+          "桌面生命周期与内存恢复：停止集成终端会话时立即关闭活跃事件流并限制并发对话流数量，为记忆存储新增崩溃安全的原子 JSON 恢复并修复听写与预览窗口生命周期，加固电脑操控人类接管隐私熔断与胶囊持久化，并提升本地标准实时语音提示词前缀稳定性与空闲预填充体验",
+          "命令行、MCP、渠道与性能：加固命令行 MCP 能力调用参数解析、预演与审批回执、--read-only 只读限制与离线技能预检失闭校验，收紧本机任务桥接自动放行权限；并行化连接应用工具搜索并缓存最新工具模式，提速 Webhook 密钥脱敏与房间运行状态查询，优化 VaultMirror 关闭与批量快照、自动同步关闭竞态及 Matrix、Mattermost 与钉钉渠道连接与重试限界",
+          "移动端与进化星图：对齐 Android 与移动端核心的房间深链解析和锁屏冷启动鉴权延迟，加固 Android 系统分享的预览附件上限与草稿溢出处理；进化星图新增 v0.16.0 版本演进里程碑与数据统计"
+        ]
+      },
+      "en": {
+        "headline": "Windows 11 Execution Fix, HTML Preview Workbench, Everyday Mode & Models Hub, OS Meeting Call Detection & Android Native UX Upgrades",
+        "summary": "This release leads with a critical Windows 11 fix that preserves execute permissions and access-control inheritance during sandbox sealing so local agent runtimes, CLI tools, and desktop tasks launch cleanly without Access is denied, alongside safe Windows .cmd/.bat editor launching and security hardening. It also delivers an interactive HTML Artifact Preview Workbench, refined Everyday Mode settings with a unified Models & Routing hub, an Agent Activity Loading Ring for shell and Python runs, Personal Pulse v2, declarative OpsCanvas workflow templates with risk-tiered diffs, privacy-first OS meeting call detection with a 5-second countdown and focus-safe voice window, flagship Android UX upgrades, end-to-end local model aborts, oMLX stability, and Air-Gap hardening.",
+        "highlights": [
+          {
+            "icon": "shield",
+            "module": "computers",
+            "actionPath": "settings/computers",
+            "title": "Critical Windows 11 execution fix, security hardening & OS meeting call auto-detection",
+            "summary": "Preserves Windows execute permissions and access-control inheritance during sandbox sealing so local agent runtimes, CLI tools, and desktop tasks launch cleanly on Windows 11 without Access is denied errors, backed by fail-closed checks and rollback protection. Adds safe Windows .cmd/.bat editor wrapper launching from Open in App, hardens Windows assistant imports and patch path validation, serializes Computer Use blocked-app saves, and enforces unified blocked-app target checks. Desktop also adds metadata-only OS meeting call detection across macOS, Windows, and Linux (never capturing audio, honoring Do Not Disturb and excluded apps) with a 5-second auto-capture countdown and non-focus-stealing floating voice window protection."
+          },
+          {
+            "icon": "sparkles",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "HTML Artifact Preview Workbench, Everyday Mode & Models Hub refinement & Activity Loading Ring",
+            "summary": "Upgrades HTML artifact previews into an interactive workbench featuring responsive viewport presets (Auto, Desktop, Tablet, Mobile), View and Annotate modes (up to 30 location-aware pins merged to your reply draft or clipboard), live runtime error capture with one-click Ask assistant to fix, and CSP, download-integrity, probe-isolation, and pin-clipping hardening. Refines Everyday Mode with consolidated Settings & Tools, a unified Models & Routing hub (Models, Routing, Unified Gateway), strict Everyday Labs isolation, Data & Migration access, and calmer navigation (hiding Pulse in Everyday nav while retiring global Wrapped banners and Review Cards), plus a dynamic Agent Activity Loading Ring for active shell and Python runs."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Android native UX & privacy, OpsCanvas workflow templates, Personal Pulse v2 & end-to-end local aborts",
+            "summary": "Android adds lock-screen notification privacy redaction, direct reply and authenticated notification approvals, a Quick Settings voice tile, adaptive app shortcuts, predictive back navigation, smooth IME nested scrolling, a preview-first Share Target sheet (never auto-sending), OLED true-black theme, foldable split layouts, and background Briefing playback with lock-screen controls. OpsCanvas gains declarative .linger-workflow.yaml workflow templates, node-level review and send-back loops with a circuit breaker, and risk-tiered workflow diffs, alongside the Personal Pulse v2 async synthesis engine and curation schedules. Local models propagate cancellation end-to-end across Pi, gateway proxies, oMLX, and multimodal workers while separating oMLX wall-clock duration from stall idle time and hardening turn rollovers, async load timeouts, and deferred engine upgrades."
+          }
+        ],
+        "fixes": [
+          "Windows Execution & Security: Preserved Windows execute rights and ACL inheritance with fail-closed rollback during sandbox sealing, enabled safe .cmd/.bat editor launching, blocked unsafe NTFS hardlinks, reparse points, alternate data streams, and reserved Windows device names, serialized Computer Use blocked-app saves against NTFS rename races, unified blocked-app target checks, and hardened Windows file-replace retries and wildcard checks",
+          "Local Models & Runtimes: Propagated inference aborts end-to-end across Pi, gateway proxies, oMLX, and speech/ONNX workers; separated oMLX wall-clock age from stall idle time to stop false stalls and hardened turn rollovers, async load timeouts, readiness checks, and cancel-unload fencing; serialized deferred engine upgrades, close transitions, and warmup unload races; and scoped startup diagnostics per runtime with aligned Antigravity probe retries",
+          "Workbench & Everyday UI: Hardened HTML workbench CSP injection, download integrity, probe isolation, and pin clipping; guarded Data & Migration null-manifest import previews, null runtime models, labels, reasoning efforts, and reactions, approval payloads, Personal Pulse double-submits, shortcut bindings, narrow 390px Computer Use takeover hints, and concurrent writes across grants, diff/export, and Personal Wiki version rollback",
+          "OpsCanvas & Meetings: Closed OpsCanvas handoff races, approval swaps, cross-account hops, and revoked-source leaks while hardening zone context popovers, mobile zone counts, and docked sidebar diff actions; isolated Meeting Workspace template prompts, enforced allowed variables, bounded transcript splits, validated merge timestamps, and capped resets; anchored the 24-hour approval pause ceiling; and preserved Personal Pulse fatigue mutes",
+          "Air-Gap & Desktop Updates: Enforced Air-Gap offline isolation in OpenAI Live voice sessions and closed timer and WebSocket leaks across voice workers; hardened Unified Gateway Air-Gap cache isolation and standalone-to-full Desktop daemon upgrades; hardened Browser Environment public-suffix checks, __Host-/__Secure- prefixes, Set-Cookie parsing, rollback, and lifecycle locking; and tightened Desktop update IPC locks, channel ordering, and rollback alerts",
+          "Desktop Lifecycle & Recovery: Closed active integrated-terminal SSE streams on stop and capped concurrent conversation streams; added crash-safe atomic JSON recovery for Memory storage alongside dictation and preview lifecycle fixes; hardened Computer Use takeover privacy fuses and capsule persistence; and stabilized cascaded local Standard Live voice prompt prefixes with idle voice prefill",
+          "CLI & Backend Reliability: Hardened MCP capability argument parsing, dry-run and approval receipts, --read-only enforcement, and fail-closed skills preflight; enforced fail-closed auto-allow checks on local run bridges; parallelized connected-app tool search with schema caching; sped up webhook redaction and visible room run-status queries; improved VaultMirror shutdown and batched snapshots; and hardened auto-sync disable races plus Matrix, Mattermost, and DingTalk retries",
+          "Mobile & Evolution Atlas: Aligned lingerx://rooms deep-link parsing and locked cold-start auth deferral across Android and mobile core, enforced attachment caps and draft overflow safeguards in Android Share Target, and added v0.16.0 Evolution Atlas milestones and telemetry"
+        ]
+      }
+    },
+    {
       "version": "0.16.0",
       "publishedAt": "2026-12-27",
       "zh": {
