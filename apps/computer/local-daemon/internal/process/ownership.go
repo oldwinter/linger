@@ -728,7 +728,9 @@ func runOwned(ctx context.Context, cmd *exec.Cmd, pipeBudget time.Duration, opti
 	case result = <-finished:
 		mergeCancelErr()
 	case <-ctx.Done():
-		_ = Signal(cmd, syscall.SIGTERM)
+		if err := Signal(cmd, syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			stopErr = errors.Join(stopErr, err)
+		}
 		graceWait := time.Second
 		if _, hasDeadline := ctx.Deadline(); hasDeadline && pipeBudget > 0 && pipeBudget < graceWait {
 			graceWait = max(pipeBudget, 200*time.Millisecond)

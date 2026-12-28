@@ -1136,3 +1136,86 @@ func TestR14_RunReturnsBareErrorWhenCleanupConfirmed(t *testing.T) {
 		}
 	})
 }
+
+// TestR15P2_RunPreservesFailedGracefulSIGTERMError verifies Codex R15 Finding 2
+// (P2): when graceful SIGTERM delivery fails (e.g. syscall.EPERM) before
+// subsequent SIGKILL succeeds, Run preserves the EPERM error alongside the
+// cancellation error just as it does for failed SIGKILL, while clean normal
+// cancellation without signal errors still returns bare context.Canceled.
+func TestR15P2_RunPreservesFailedGracefulSIGTERMError(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+
+	for _, tc := range []struct {
+		name      string
+		failSig   syscall.Signal
+		wantEPERM bool
+	}{
+		{"sigterm_eperm_preserved", syscall.SIGTERM, true},
+		{"sigkill_eperm_preserved", syscall.SIGKILL, true},
+		{"clean_cancel_returns_bare_canceled", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var failedOnce atomic.Bool
+			if tc.failSig != 0 {
+				groupSignalOpsMu.Lock()
+				prev := groupSignalOpsOverride
+				groupSignalOpsOverride = func() groupSignalOps {
+					ops := defaultGroupSignalOps()
+					origKill := ops.killGroup
+					ops.killGroup = func(pgid int, sig syscall.Signal) error {
+						if sig == tc.failSig && failedOnce.CompareAndSwap(false, true) {
+							return syscall.EPERM
+						}
+						return origKill(pgid, sig)
+					}
+					return ops
+				}
+				groupSignalOpsMu.Unlock()
+				defer func() {
+					groupSignalOpsMu.Lock()
+					groupSignalOpsOverride = prev
+					groupSignalOpsMu.Unlock()
+				}()
+			}
+
+			ready := filepath.Join(t.TempDir(), "ready")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cmd := exec.Command(py, "-c", `
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open(sys.argv[1], "w").close()
+time.sleep(2)
+`, ready)
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
+			go func() {
+				deadline := time.Now().Add(3 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, statErr := os.Stat(ready); statErr == nil {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				cancel()
+			}()
+
+			err := Run(ctx, cmd, 250*time.Millisecond)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled, got %v", err)
+			}
+			if tc.wantEPERM {
+				if !failedOnce.Load() {
+					t.Fatalf("injected killGroup EPERM for %v never fired", tc.failSig)
+				}
+				if !errors.Is(err, syscall.EPERM) {
+					t.Fatalf("expected joined syscall.EPERM for %v failure, got %v", tc.failSig, err)
+				}
+			} else if err != context.Canceled { //nolint:errorlint // Contract check: clean cancel must remain bare context.Canceled.
+				t.Fatalf("expected bare context.Canceled on clean cancel, got %T(%v)", err, err)
+			}
+		})
+	}
+}

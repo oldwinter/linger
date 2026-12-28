@@ -3281,65 +3281,13 @@ func (w *darwinKqueueWatcher) commitDiscovered(
 		addBasicWithAncestors(pid)
 	}
 
-	// Extend launchParentPIDs deterministically across the completed byPID
-	// parent->children graph before validating links so late parents added via
-	// PGID enumeration or ancestor traversal (at arbitrary depth) cannot bypass
-	// edge validation for their children regardless of Go map iteration order.
-	childrenByPPID := make(map[int][]int, len(byPID))
-	for pid, info := range byPID {
-		if info.PPID > 1 && info.PPID != pid {
-			childrenByPPID[info.PPID] = append(childrenByPPID[info.PPID], pid)
-		}
+	targetInstance := wl.tags.DaemonInstance
+	if targetInstance == "" {
+		targetInstance = CurrentDaemonInstanceID()
 	}
-	parentQueue := make([]int, 0, len(launchParentPIDs))
-	for pid := range launchParentPIDs {
-		parentQueue = append(parentQueue, pid)
-	}
-	for len(parentQueue) > 0 {
-		parentPID := parentQueue[0]
-		parentQueue = parentQueue[1:]
-		for _, childPID := range childrenByPPID[parentPID] {
-			if !launchParentPIDs[childPID] {
-				launchParentPIDs[childPID] = true
-				parentQueue = append(parentQueue, childPID)
-			}
-		}
-	}
-
-	// Validate every positive PPID link targeting a launch parent against the
-	// final selected parent and child tokens before snapshot tree expansion.
-	// Require either a matching recorded verified edge or (for pure PGID/walk
-	// candidates not explicitly unverified) live bracketed verification via
-	// verifyParentChildEdge. Unproved links are stripped (PPID = 0) while
-	// keeping the entry in byPID for PGID contamination checks.
-	for pid, info := range byPID {
-		if info.PID == wl.rootPID && info.StartToken == wl.rootToken {
-			continue
-		}
-		if info.PPID <= 1 || !launchParentPIDs[info.PPID] {
-			continue
-		}
-		parent, parentOK := byPID[info.PPID]
-		if !parentOK || parent.StartToken == "" {
-			info.PPID = 0
-			byPID[pid] = info
-			continue
-		}
-		if edge, ok := recordedVerifiedEdges[info.PID]; ok &&
-			edge.token == info.StartToken &&
-			edge.parentPID == info.PPID &&
-			edge.parentToken == parent.StartToken {
-			continue
-		}
-		if explicitlyUnverifiedBirths[lineageEntryKey(info.PID, info.StartToken)] {
-			info.PPID = 0
-			byPID[pid] = info
-			continue
-		}
-		if !w.verifyParentChildEdge(info.PPID, parent.StartToken, info.PID, info.StartToken) {
-			info.PPID = 0
-			byPID[pid] = info
-		}
+	targetPID := wl.tags.DaemonPID
+	if targetPID <= 1 {
+		targetPID = selfPID
 	}
 
 	// Walk strictly through matching verified (pid, token) -> (parentPID, parentToken)
@@ -3384,17 +3332,124 @@ func (w *darwinKqueueWatcher) commitDiscovered(
 	}
 
 	commitSnapshot := func() {
-		snapshot := make([]lineageProcessInfo, 0, len(byPID))
-		for _, info := range byPID {
+		enrichedByPID := make(map[int]lineageProcessInfo, len(byPID))
+		for pid, info := range byPID {
 			p := info
 			enrichCandidateProcessPlatform(&p)
-			snapshot = append(snapshot, p)
+			enrichedByPID[pid] = p
+		}
+
+		// Seed effectiveLaunchParentPIDs with a superset of every process that
+		// lineage_registry_unix.go can independently admit into verifiedTree
+		// (root, watched anchors/entries/discoveries, existing launch registry
+		// entries, launch-env-tagged processes, legacy OperationID-tagged
+		// processes, and eligible exclusive-PGID orphans), then extend
+		// deterministically across the completed enrichedByPID parent->children
+		// graph before validating positive PPID links.
+		effectiveLaunchParentPIDs := make(map[int]bool, len(launchParentPIDs)+len(enrichedByPID))
+		for pid := range launchParentPIDs {
+			effectiveLaunchParentPIDs[pid] = true
+		}
+		if w.store != nil {
+			for _, entry := range w.store.snapshotEntries() {
+				if entry.PID <= 1 {
+					continue
+				}
+				if wl.tags.LaunchID != "" && entry.LaunchID != wl.tags.LaunchID {
+					continue
+				}
+				if wl.tags.OperationID != "" && entry.OperationID != wl.tags.OperationID {
+					continue
+				}
+				effectiveLaunchParentPIDs[entry.PID] = true
+			}
+		}
+		_, rootExists := enrichedByPID[wl.rootPID]
+		for pid, p := range enrichedByPID {
+			if pid <= 1 {
+				continue
+			}
+			if hasIndependentLaunchEnvProof(p, wl.tags, targetInstance, targetPID) {
+				effectiveLaunchParentPIDs[pid] = true
+				continue
+			}
+			if wl.tags.LaunchID == "" && wl.tags.OperationID != "" &&
+				p.envKnown() && p.isManaged() && p.envValue(EnvOperationID) == wl.tags.OperationID {
+				effectiveLaunchParentPIDs[pid] = true
+				continue
+			}
+			if !rootExists && wl.pgid > 1 && p.PPID == 1 && p.PGID == wl.pgid &&
+				p.EnvReadFailed && len(p.Env) == 0 && !p.EnvTagConflict {
+				effectiveLaunchParentPIDs[pid] = true
+			}
+		}
+
+		childrenByPPID := make(map[int][]int, len(enrichedByPID))
+		for pid, info := range enrichedByPID {
+			if info.PPID > 1 && info.PPID != pid {
+				childrenByPPID[info.PPID] = append(childrenByPPID[info.PPID], pid)
+			}
+		}
+		parentQueue := make([]int, 0, len(effectiveLaunchParentPIDs))
+		for pid := range effectiveLaunchParentPIDs {
+			parentQueue = append(parentQueue, pid)
+		}
+		for len(parentQueue) > 0 {
+			parentPID := parentQueue[0]
+			parentQueue = parentQueue[1:]
+			for _, childPID := range childrenByPPID[parentPID] {
+				if !effectiveLaunchParentPIDs[childPID] {
+					effectiveLaunchParentPIDs[childPID] = true
+					parentQueue = append(parentQueue, childPID)
+				}
+			}
+		}
+
+		// Validate every positive PPID link targeting a launch parent against the
+		// final selected parent and child tokens before snapshot tree expansion.
+		// Require either a matching recorded verified edge or (for pure PGID/walk
+		// candidates not explicitly unverified) live bracketed verification via
+		// verifyParentChildEdge. Unproved links are stripped (PPID = 0) while
+		// keeping the entry in snapshot for PGID contamination checks.
+		for pid, info := range enrichedByPID {
+			if info.PID == wl.rootPID && info.StartToken == wl.rootToken {
+				continue
+			}
+			if info.PPID <= 1 || !effectiveLaunchParentPIDs[info.PPID] {
+				continue
+			}
+			parent, parentOK := enrichedByPID[info.PPID]
+			if !parentOK || parent.StartToken == "" {
+				info.PPID = 0
+				enrichedByPID[pid] = info
+				continue
+			}
+			if edge, ok := recordedVerifiedEdges[info.PID]; ok &&
+				edge.token == info.StartToken &&
+				edge.parentPID == info.PPID &&
+				edge.parentToken == parent.StartToken {
+				continue
+			}
+			if explicitlyUnverifiedBirths[lineageEntryKey(info.PID, info.StartToken)] {
+				info.PPID = 0
+				enrichedByPID[pid] = info
+				continue
+			}
+			if !w.verifyParentChildEdge(info.PPID, parent.StartToken, info.PID, info.StartToken) {
+				info.PPID = 0
+				enrichedByPID[pid] = info
+			}
+		}
+
+		snapshot := make([]lineageProcessInfo, 0, len(enrichedByPID))
+		for _, info := range enrichedByPID {
+			snapshot = append(snapshot, info)
 		}
 		wl.lease.mu.Lock()
 		rootExited := wl.lease.rootExited
 		wl.lease.mu.Unlock()
 		if usedVerifiedRootAnchor {
-			if rootInfo, ok := byPID[wl.rootPID]; ok && rootInfo.StartToken == wl.rootToken {
+			if rootInfo, ok := enrichedByPID[wl.rootPID]; ok && rootInfo.StartToken == wl.rootToken {
 				rootExited = false
 			}
 		}
