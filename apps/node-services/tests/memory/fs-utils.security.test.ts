@@ -617,7 +617,8 @@ describe("Memory fs-utils symlink, FIFO, boundary, and size security hardening",
   });
 
   it("handles concurrent atomic JSON publishes alongside readJsonFile and readRecoverableJsonFile without false UnsafeDirectoryError", async () => {
-    const target = path.join(memoryRoot, "concurrent-collection.json");
+    const targetName = "concurrent-collection.json";
+    const target = path.join(memoryRoot, targetName);
     await writeAtomicJsonFile(target, { seq: 0, ok: true }, memoryRoot);
 
     const parseSeq = (value: unknown): { seq: number; ok: true } | undefined =>
@@ -630,62 +631,168 @@ describe("Memory fs-utils symlink, FIFO, boundary, and size security hardening",
         ? { seq: (value as { seq: number }).seq, ok: true }
         : undefined;
 
+    // 1. Deterministic lstat -> atomic replace -> open window for readJsonFile.
+    const realOpen = fs.open.bind(fs);
+    let replacedBeforeJsonOpen = false;
+    const jsonOpenSpy = vi
+      .spyOn(fs, "open")
+      .mockImplementation(async (candidate, flags, mode) => {
+        if (
+          !replacedBeforeJsonOpen &&
+          typeof candidate === "string" &&
+          path.basename(candidate) === targetName
+        ) {
+          replacedBeforeJsonOpen = true;
+          await writeAtomicJsonFile(target, { seq: 1, ok: true }, memoryRoot);
+        }
+        return realOpen(candidate, flags, mode);
+      });
+    try {
+      expect(
+        await readJsonFile<{ seq: number; ok: true }>(target, {
+          rootDir: memoryRoot,
+        }),
+      ).toEqual({ seq: 1, ok: true });
+    } finally {
+      jsonOpenSpy.mockRestore();
+    }
+    expect(replacedBeforeJsonOpen).toBe(true);
+
+    // 2. Deterministic lstat -> atomic replace -> open window for readRecoverableJsonFile.
+    let replacedBeforeRecoverableOpen = false;
+    const recoverableOpenSpy = vi
+      .spyOn(fs, "open")
+      .mockImplementation(async (candidate, flags, mode) => {
+        if (
+          !replacedBeforeRecoverableOpen &&
+          typeof candidate === "string" &&
+          path.basename(candidate) === targetName
+        ) {
+          replacedBeforeRecoverableOpen = true;
+          await writeAtomicJsonFile(target, { seq: 2, ok: true }, memoryRoot);
+        }
+        return realOpen(candidate, flags, mode);
+      });
+    try {
+      expect(
+        await readRecoverableJsonFile(target, parseSeq, {
+          rootDir: memoryRoot,
+        }),
+      ).toEqual({ status: "valid", value: { seq: 2, ok: true } });
+    } finally {
+      recoverableOpenSpy.mockRestore();
+    }
+    expect(replacedBeforeRecoverableOpen).toBe(true);
+
+    // 3. Deterministic lstat -> atomic replace -> realpath window inside canonicalRealFile.
+    const realRealpath = fs.realpath.bind(fs);
+    let replacedDuringCanonical = false;
+    const realpathSpy = vi
+      .spyOn(fs, "realpath")
+      .mockImplementation(async (candidate, options) => {
+        if (
+          !replacedDuringCanonical &&
+          typeof candidate === "string" &&
+          path.basename(candidate) === targetName
+        ) {
+          replacedDuringCanonical = true;
+          await writeAtomicJsonFile(target, { seq: 3, ok: true }, memoryRoot);
+        }
+        return realRealpath(candidate, options as never);
+      });
+    try {
+      expect(
+        await readJsonFile<{ seq: number; ok: true }>(target, {
+          rootDir: memoryRoot,
+        }),
+      ).toEqual({ seq: 3, ok: true });
+    } finally {
+      realpathSpy.mockRestore();
+    }
+    expect(replacedDuringCanonical).toBe(true);
+
+    // 4. Interleaved concurrent publish + read loop observing multiple live seq values.
     let publishing = true;
-    let publishCount = 0;
+    let publishCount = 3;
+    let notifyPublished: (() => void) | undefined;
+    const waitForPublishTick = () =>
+      new Promise<void>((resolve) => {
+        notifyPublished = resolve;
+      });
     const publisher = (async () => {
-      while (publishing || publishCount < 80) {
+      while (publishing || publishCount < 83) {
         publishCount += 1;
         await writeAtomicJsonFile(
           target,
           { seq: publishCount, ok: true },
           memoryRoot,
         );
+        const notify = notifyPublished;
+        notifyPublished = undefined;
+        notify?.();
       }
     })();
 
-    const jsonReads: Promise<{ seq: number; ok: true }>[] = [];
-    const recoverableReads: Promise<{
+    const readValues: Array<{ seq: number; ok: true }> = [];
+    const recoverableValues: Array<{
       readonly status: "valid";
       readonly value: { seq: number; ok: true };
-    }>[] = [];
-
-    for (let i = 0; i < 300; i += 1) {
-      if (i % 3 === 0) {
-        recoverableReads.push(
-          readRecoverableJsonFile(target, parseSeq, {
-            rootDir: memoryRoot,
-          }) as Promise<{
-            readonly status: "valid";
-            readonly value: { seq: number; ok: true };
-          }>,
-        );
-      } else {
-        jsonReads.push(
-          readJsonFile<{ seq: number; ok: true }>(target, {
-            rootDir: memoryRoot,
-          }),
-        );
+    }> = [];
+    try {
+      for (let wave = 0; wave < 10; wave += 1) {
+        await waitForPublishTick();
+        const waveJson: Promise<{ seq: number; ok: true }>[] = [];
+        const waveRecoverable: Promise<{
+          readonly status: "valid";
+          readonly value: { seq: number; ok: true };
+        }>[] = [];
+        for (let i = 0; i < 30; i += 1) {
+          if (i % 3 === 0) {
+            waveRecoverable.push(
+              readRecoverableJsonFile(target, parseSeq, {
+                rootDir: memoryRoot,
+              }) as Promise<{
+                readonly status: "valid";
+                readonly value: { seq: number; ok: true };
+              }>,
+            );
+          } else {
+            waveJson.push(
+              readJsonFile<{ seq: number; ok: true }>(target, {
+                rootDir: memoryRoot,
+              }),
+            );
+          }
+        }
+        const [waveJsonResults, waveRecoverableResults] = await Promise.all([
+          Promise.all(waveJson),
+          Promise.all(waveRecoverable),
+        ]);
+        readValues.push(...waveJsonResults);
+        recoverableValues.push(...waveRecoverableResults);
       }
+    } finally {
+      publishing = false;
+      await publisher;
     }
 
-    const [readValues, recoverableValues] = await Promise.all([
-      Promise.all(jsonReads),
-      Promise.all(recoverableReads),
-    ]);
-    publishing = false;
-    await publisher;
-    expect(publishCount).toBeGreaterThanOrEqual(80);
+    expect(publishCount).toBeGreaterThanOrEqual(83);
     expect(readValues).toHaveLength(200);
     expect(recoverableValues).toHaveLength(100);
+    const seenSeqs = new Set<number>();
     for (const value of readValues) {
       expect(value.ok).toBe(true);
-      expect(value.seq).toBeGreaterThanOrEqual(0);
+      expect(value.seq).toBeGreaterThanOrEqual(3);
       expect(value.seq).toBeLessThanOrEqual(publishCount);
+      seenSeqs.add(value.seq);
     }
     for (const result of recoverableValues) {
       expect(result.status).toBe("valid");
       expect(result.value.ok).toBe(true);
+      seenSeqs.add(result.value.seq);
     }
+    expect(seenSeqs.size).toBeGreaterThan(1);
+    expect(Math.max(...seenSeqs)).toBeGreaterThan(3);
     expect(await listCorruptAndTempFiles(memoryRoot)).toEqual([]);
   });
 
