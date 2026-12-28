@@ -149,10 +149,12 @@
     <string name="pair_confirm_mode_label">连接模式：%1$s</string>
     <string name="pair_confirm_mode_lan">局域网直连</string>
     <string name="pair_confirm_mode_tailscale">Tailscale</string>
+    <string name="pair_confirm_mode_vpn">VPN / 虚拟局域网</string>
     <string name="pair_confirm_mode_relay">E2EE 中继</string>
     <string name="pair_confirm_mode_direct">直连</string>
     <string name="pair_confirm_address_label">目标主机地址</string>
     <string name="pair_confirm_fallback_label">备用路由地址</string>
+    <string name="pair_confirm_vpn_routes_label">VPN 路由地址</string>
     <string name="pair_confirm_fp_label">证书指纹（fp）</string>
     <string name="pair_confirm_relay_key_label">中继公钥短码（hk）</string>
     <string name="pair_confirm_security_label">传输安全</string>
