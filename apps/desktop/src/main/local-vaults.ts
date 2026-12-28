@@ -1,12 +1,16 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmdirSync,
   symlinkSync,
   unlinkSync,
@@ -825,18 +829,14 @@ export class LocalVaultsBridge {
     );
 
     const installed =
-      existsSync(lingerPath) &&
-      (platform === "win32" ||
-        (() => {
-          try {
-            const stat = lstatSync(lingerPath);
-            return stat.isSymbolicLink()
-              ? readlinkSync(lingerPath) === daemonPath
-              : stat.isFile();
-          } catch {
-            return false;
-          }
-        })());
+      platform === "win32"
+        ? isWindowsCliInstalled({
+            targetDir,
+            lingerPath,
+            lingerxPath,
+            rawPath,
+          })
+        : isPosixCliInstalled(lingerPath, lingerxPath, daemonPath);
 
     const shellSnippet =
       platform === "win32"
@@ -869,43 +869,27 @@ export class LocalVaultsBridge {
     }
     const platform = this.#options.platform ?? process.platform;
     try {
-      // Validate paths and compute the pure-ASCII Windows wrapper plan BEFORE
-      // creating directories or unlinking existing wrappers so invalid paths
-      // (such as Win32 device namespace or volume GUID paths) fail closed
-      // without disturbing working wrappers.
-      let winPlan: WindowsCliWrapperPlan | undefined;
       if (platform === "win32") {
-        winPlan = planWindowsCliWrapper({
+        installWindowsCliWrappers({
           targetDir: status.targetDir,
           daemonPath: status.daemonPath,
           ...(this.#options.nodeExecutable
             ? { nodePath: this.#options.nodeExecutable }
             : {}),
         });
-      }
-      mkdirSync(status.targetDir, { recursive: true });
-      if (winPlan) {
-        winPlan = materializeWindowsCliSupport(
-          status.targetDir,
-          status.daemonPath,
-          winPlan,
-          this.#options.nodeExecutable,
-        );
-      }
-      for (const linkPath of [status.lingerPath, status.lingerxPath]) {
-        // Use lstatSync rather than existsSync so dangling symlinks left behind
-        // by upgrades or moved bundles are removed cleanly instead of throwing EEXIST.
-        try {
-          lstatSync(linkPath);
-          unlinkSync(linkPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
-            throw error;
+      } else {
+        mkdirSync(status.targetDir, { recursive: true });
+        for (const linkPath of [status.lingerPath, status.lingerxPath]) {
+          // Use lstatSync rather than existsSync so dangling symlinks left behind
+          // by upgrades or moved bundles are removed cleanly instead of throwing EEXIST.
+          try {
+            lstatSync(linkPath);
+            unlinkSync(linkPath);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+              throw error;
+            }
           }
-        }
-        if (winPlan) {
-          writeFileSync(linkPath, winPlan.cmdContent, "ascii");
-        } else {
           try {
             symlinkSync(status.daemonPath, linkPath);
           } catch {
@@ -933,8 +917,36 @@ export class LocalVaultsBridge {
 
 const WINDOWS_CLI_JUNCTION_NAME = ".linger-daemon-target";
 const WINDOWS_CLI_LAUNCHER_NAME = ".linger-cli-launch.cjs";
+const WINDOWS_CLI_LAUNCHER_HEADER = "// lingerx-cli-launcher:v1";
+const WINDOWS_BUNDLED_NODE_REL = "..\\resources\\runtime\\bin\\node.exe";
 const WINDOWS_DRIVE_ROOTED_RE = /^[A-Za-z]:\\/;
 const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
+
+function isPosixCliEntryInstalled(
+  entryPath: string,
+  daemonPath: string,
+): boolean {
+  if (!existsSync(entryPath)) return false;
+  try {
+    const stat = lstatSync(entryPath);
+    return stat.isSymbolicLink()
+      ? readlinkSync(entryPath) === daemonPath
+      : stat.isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isPosixCliInstalled(
+  lingerPath: string,
+  lingerxPath: string,
+  daemonPath: string,
+): boolean {
+  return (
+    isPosixCliEntryInstalled(lingerPath, daemonPath) &&
+    isPosixCliEntryInstalled(lingerxPath, daemonPath)
+  );
+}
 
 function hasUnsafeBatchPathChar(text: string): boolean {
   for (let index = 0; index < text.length; index += 1) {
@@ -971,6 +983,10 @@ function isPurePrintableAsciiCrlf(text: string): boolean {
 
 function escapeBatchPercent(value: string): string {
   return value.replaceAll("%", "%%");
+}
+
+function unescapeBatchPercent(value: string): string {
+  return value.replaceAll("%%", "%");
 }
 
 function encodePureAsciiJsString(value: string): string {
@@ -1112,6 +1128,7 @@ export function planWindowsCliWrapper(
   }
 
   const launcherContent = [
+    WINDOWS_CLI_LAUNCHER_HEADER,
     '"use strict";',
     'const { spawnSync } = require("node:child_process");',
     `const target = ${encodePureAsciiJsString(normalizedDaemonPath)};`,
@@ -1128,33 +1145,30 @@ export function planWindowsCliWrapper(
   ].join("\r\n");
 
   let nodeExpr: string | undefined;
-  if (options.nodePath) {
-    try {
-      const normalizedNode = normalizeValidatedWindowsPath(
-        options.nodePath,
-        "node executable",
+  if (options.nodePath !== undefined) {
+    const normalizedNode = normalizeValidatedWindowsPath(
+      options.nodePath,
+      "node executable",
+    );
+    nodeExpr = resolvePureAsciiWindowsExpr(normalizedTargetDir, normalizedNode);
+    if (nodeExpr === undefined) {
+      throw new Error(
+        "Refusing to generate Windows CLI wrapper for non-ASCII node executable path.",
       );
-      nodeExpr = resolvePureAsciiWindowsExpr(
-        normalizedTargetDir,
-        normalizedNode,
-      );
-    } catch {
-      nodeExpr = undefined;
     }
   }
 
-  // Never wrap %* inside a parenthesized `if (...)` block because an unquoted
-  // ")" in caller arguments would prematurely close the batch block.
+  // Select the Node executable into LINGER_NODE and invoke it as the single
+  // final command at EOF (no parentheses around %*, no `call`, no `goto :eof`)
+  // so cmd.exe propagates exact exit codes (0, 2, 6, 1) and never double-expands.
   const cmdContent = nodeExpr
     ? `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${nodeExpr}" "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*\r\n`
     : [
         "@echo off",
         "setlocal DisableDelayedExpansion",
-        'if exist "%~dp0..\\resources\\runtime\\bin\\node.exe" goto :use_bundled',
-        `node.exe "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*`,
-        "goto :eof",
-        ":use_bundled",
-        `"%~dp0..\\resources\\runtime\\bin\\node.exe" "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*`,
+        'set "LINGER_NODE=node.exe"',
+        `if exist "%~dp0${WINDOWS_BUNDLED_NODE_REL}" set "LINGER_NODE=%~dp0${WINDOWS_BUNDLED_NODE_REL}"`,
+        `"%LINGER_NODE%" "%~dp0${WINDOWS_CLI_LAUNCHER_NAME}" %*`,
         "",
       ].join("\r\n");
 
@@ -1166,76 +1180,355 @@ export function planWindowsCliWrapper(
   };
 }
 
-function removeStaleFileOrJunction(targetPath: string): void {
+type ExistingFileSnapshot =
+  | { readonly kind: "absent" }
+  | { readonly kind: "symlink"; readonly target: string }
+  | { readonly kind: "file"; readonly content: Buffer };
+
+function isOwnedWindowsCliWrapperContent(raw: string): boolean {
+  if (raw.length === 0) return true;
+  return (
+    raw.includes("linger-computer-daemon") ||
+    raw.includes(WINDOWS_CLI_LAUNCHER_NAME) ||
+    raw.includes(WINDOWS_CLI_JUNCTION_NAME) ||
+    /"\s+cli\s+%\*\s*(?:\r?\n)?$/m.test(raw)
+  );
+}
+
+function isOwnedWindowsLauncherContent(raw: string): boolean {
+  const firstLine = raw.split(/\r?\n/, 1)[0];
+  return firstLine === WINDOWS_CLI_LAUNCHER_HEADER;
+}
+
+function inspectWrapperTarget(wrapperPath: string): ExistingFileSnapshot {
   let stat: ReturnType<typeof lstatSync>;
   try {
-    stat = lstatSync(targetPath);
+    stat = lstatSync(wrapperPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { kind: "absent" };
+    }
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    return { kind: "symlink", target: readlinkSync(wrapperPath) };
+  }
+  if (!stat.isFile()) {
+    throw new Error(
+      `Refusing to overwrite non-file entry at ${path.basename(wrapperPath)}.`,
+    );
+  }
+  const content = readFileSync(wrapperPath);
+  if (!isOwnedWindowsCliWrapperContent(content.toString("utf8"))) {
+    throw new Error(
+      `Refusing to overwrite unowned file at ${path.basename(wrapperPath)}.`,
+    );
+  }
+  return { kind: "file", content };
+}
+
+function inspectJunctionSlot(
+  junctionPath: string,
+  requiredForPlan: boolean,
+): {
+  readonly state: "absent" | "owned-junction" | "unowned";
+  readonly target?: string;
+} {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(junctionPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { state: "absent" };
+    }
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    return { state: "owned-junction", target: readlinkSync(junctionPath) };
+  }
+  if (requiredForPlan) {
+    throw new Error(
+      `Refusing to overwrite unowned file or directory at ${WINDOWS_CLI_JUNCTION_NAME}.`,
+    );
+  }
+  return { state: "unowned" };
+}
+
+function inspectLauncherSlot(
+  launcherPath: string,
+  requiredForPlan: boolean,
+): {
+  readonly state: "absent" | "owned-file" | "unowned";
+  readonly content?: Buffer;
+} {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(launcherPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { state: "absent" };
+    }
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    if (requiredForPlan) {
+      throw new Error(
+        `Refusing to write through symbolic link at ${WINDOWS_CLI_LAUNCHER_NAME}.`,
+      );
+    }
+    return { state: "unowned" };
+  }
+  if (!stat.isFile()) {
+    if (requiredForPlan) {
+      throw new Error(
+        `Refusing to overwrite non-file entry at ${WINDOWS_CLI_LAUNCHER_NAME}.`,
+      );
+    }
+    return { state: "unowned" };
+  }
+  const content = readFileSync(launcherPath);
+  if (isOwnedWindowsLauncherContent(content.toString("utf8"))) {
+    return { state: "owned-file", content };
+  }
+  if (requiredForPlan) {
+    throw new Error(
+      `Refusing to overwrite unowned file at ${WINDOWS_CLI_LAUNCHER_NAME}.`,
+    );
+  }
+  return { state: "unowned" };
+}
+
+function removeOwnedJunctionOnly(junctionPath: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(junctionPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
       return;
     }
     throw error;
   }
-  if (stat.isDirectory()) {
-    rmdirSync(targetPath);
-    return;
+  if (!stat.isSymbolicLink()) {
+    throw new Error(
+      `Refusing to delete non-junction entry at ${WINDOWS_CLI_JUNCTION_NAME}.`,
+    );
   }
-  if (stat.isSymbolicLink()) {
-    try {
-      unlinkSync(targetPath);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === "EPERM" || code === "EISDIR") {
-        rmdirSync(targetPath);
-        return;
-      }
-      throw error;
+  try {
+    unlinkSync(junctionPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "EPERM" || code === "EISDIR") {
+      rmdirSync(junctionPath);
+      return;
     }
-    return;
+    throw error;
   }
-  unlinkSync(targetPath);
 }
 
-function materializeWindowsCliSupport(
-  targetDir: string,
-  daemonPath: string,
-  initialPlan: WindowsCliWrapperPlan,
-  nodePath?: string,
-): WindowsCliWrapperPlan {
-  const junctionPath = path.join(targetDir, WINDOWS_CLI_JUNCTION_NAME);
-  const launcherPath = path.join(targetDir, WINDOWS_CLI_LAUNCHER_NAME);
-
-  let plan = initialPlan;
-  if (plan.kind === "junction") {
+function writeFileExclusiveAtomic(
+  targetPath: string,
+  data: Buffer | string,
+  replaceFile: (tmpPath: string, destPath: string) => void,
+): void {
+  const dir = path.dirname(targetPath);
+  const tmpPath = path.join(
+    dir,
+    `.linger-tmp-${process.pid}-${randomBytes(8).toString("hex")}`,
+  );
+  const bytes = typeof data === "string" ? Buffer.from(data, "ascii") : data;
+  const fd = openSync(
+    tmpPath,
+    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+    0o600,
+  );
+  try {
+    writeFileSync(fd, bytes);
+  } catch (error) {
     try {
-      removeStaleFileOrJunction(junctionPath);
-      symlinkSync(plan.junctionTargetDir, junctionPath, "junction");
-      removeStaleFileOrJunction(launcherPath);
+      closeSync(fd);
     } catch {
-      try {
-        removeStaleFileOrJunction(junctionPath);
-      } catch {
-        // Best-effort cleanup when falling back to the pure-ASCII launcher.
+      // Ignore close error during write failure cleanup.
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup error.
+    }
+    throw error;
+  }
+  closeSync(fd);
+  let unlinkedSymlinkTarget: string | undefined;
+  try {
+    // If replacing a symlink wrapper, unlink it before rename so replacement
+    // never writes through a symlink target.
+    try {
+      const existing = lstatSync(targetPath);
+      if (existing.isSymbolicLink()) {
+        unlinkedSymlinkTarget = readlinkSync(targetPath);
+        unlinkSync(targetPath);
       }
-      plan = planWindowsCliWrapper({
-        targetDir,
-        daemonPath,
-        ...(nodePath ? { nodePath } : {}),
-        allowJunction: false,
-      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+    replaceFile(tmpPath, targetPath);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup error.
+    }
+    if (unlinkedSymlinkTarget !== undefined && !existsSync(targetPath)) {
+      try {
+        symlinkSync(unlinkedSymlinkTarget, targetPath);
+      } catch {
+        // Best-effort restore of pre-existing symlink.
+      }
+    }
+    throw error;
+  }
+}
+
+function restoreWrapperSnapshot(
+  wrapperPath: string,
+  snapshot: ExistingFileSnapshot,
+  replaceFile: (tmpPath: string, destPath: string) => void,
+): void {
+  try {
+    if (snapshot.kind === "absent") {
+      try {
+        unlinkSync(wrapperPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+    } else if (snapshot.kind === "file") {
+      writeFileExclusiveAtomic(wrapperPath, snapshot.content, replaceFile);
+    } else {
+      try {
+        unlinkSync(wrapperPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+      symlinkSync(snapshot.target, wrapperPath);
+    }
+  } catch {
+    // Best-effort rollback.
+  }
+}
+
+export interface InstallWindowsCliWrappersOptions {
+  readonly targetDir: string;
+  readonly daemonPath: string;
+  readonly nodePath?: string;
+  readonly fsTargetDir?: string;
+  readonly allowJunction?: boolean;
+  readonly createJunction?: (target: string, linkPath: string) => void;
+  readonly replaceFile?: (tmpPath: string, destPath: string) => void;
+}
+
+/**
+ * Installs `linger.cmd` and `lingerx.cmd` (plus any pure-ASCII junction or
+ * `.linger-cli-launch.cjs` helper) transactionally:
+ * - Validates paths and inspects existing entries for ownership BEFORE writing
+ *   or deleting anything (refuses unowned collisions and symlink targets).
+ * - Writes via exclusive temp file (`O_CREAT | O_EXCL`) + atomic rename.
+ * - Keeps existing helpers intact until BOTH wrappers succeed, rolling back
+ *   any mutated wrapper/helper on mid-way failure.
+ * - Cleans up obsolete owned helpers only after both wrappers are committed.
+ */
+export function installWindowsCliWrappers(
+  options: InstallWindowsCliWrappersOptions,
+): WindowsCliWrapperPlan {
+  let plan = planWindowsCliWrapper({
+    targetDir: options.targetDir,
+    daemonPath: options.daemonPath,
+    ...(options.nodePath !== undefined ? { nodePath: options.nodePath } : {}),
+    ...(options.allowJunction !== undefined
+      ? { allowJunction: options.allowJunction }
+      : {}),
+  });
+
+  const fsDir = options.fsTargetDir ?? options.targetDir;
+  const replaceFile =
+    options.replaceFile ?? ((tmp, dest) => renameSync(tmp, dest));
+  const createJunction =
+    options.createJunction ??
+    ((target, linkPath) => symlinkSync(target, linkPath, "junction"));
+
+  const lingerPath = path.join(fsDir, "linger.cmd");
+  const lingerxPath = path.join(fsDir, "lingerx.cmd");
+  const junctionPath = path.join(fsDir, WINDOWS_CLI_JUNCTION_NAME);
+  const launcherPath = path.join(fsDir, WINDOWS_CLI_LAUNCHER_NAME);
+
+  // Pre-flight inspection before any mutation: refuse unowned collisions or
+  // symlink targets at helper/wrapper paths.
+  const prevLinger = inspectWrapperTarget(lingerPath);
+  const prevLingerx = inspectWrapperTarget(lingerxPath);
+  const prevJunction = inspectJunctionSlot(
+    junctionPath,
+    plan.kind === "junction",
+  );
+  let prevLauncher = inspectLauncherSlot(
+    launcherPath,
+    plan.kind === "node-launcher",
+  );
+
+  mkdirSync(fsDir, { recursive: true });
+
+  // Stage any newly required helper BEFORE modifying wrappers, while keeping
+  // previously installed helpers intact until both wrappers are replaced.
+  let junctionMutated = false;
+  let launcherMutated = false;
+
+  if (plan.kind === "junction") {
+    const alreadyPointsToTarget =
+      prevJunction.state === "owned-junction" &&
+      prevJunction.target === plan.junctionTargetDir;
+    if (!alreadyPointsToTarget) {
+      try {
+        if (prevJunction.state === "owned-junction") {
+          removeOwnedJunctionOnly(junctionPath);
+        }
+        createJunction(plan.junctionTargetDir, junctionPath);
+        junctionMutated = true;
+      } catch {
+        // Restore prior owned junction if we removed it before creation failed.
+        if (
+          prevJunction.state === "owned-junction" &&
+          prevJunction.target !== undefined
+        ) {
+          try {
+            createJunction(prevJunction.target, junctionPath);
+          } catch {
+            // Best-effort restore before falling back to node-launcher.
+          }
+        }
+        plan = planWindowsCliWrapper({
+          targetDir: options.targetDir,
+          daemonPath: options.daemonPath,
+          ...(options.nodePath !== undefined
+            ? { nodePath: options.nodePath }
+            : {}),
+          allowJunction: false,
+        });
+        prevLauncher = inspectLauncherSlot(launcherPath, true);
+      }
     }
   }
 
   if (plan.kind === "node-launcher") {
-    writeFileSync(launcherPath, plan.launcherContent, "ascii");
-    try {
-      removeStaleFileOrJunction(junctionPath);
-    } catch {
-      // Do not fail launcher setup if a stale junction path is blocked.
+    if (!isPurePrintableAsciiCrlf(plan.launcherContent)) {
+      throw new Error(
+        "Generated Windows CLI launcher unexpectedly contained non-ASCII characters.",
+      );
     }
-  } else if (plan.kind === "direct") {
-    removeStaleFileOrJunction(junctionPath);
-    removeStaleFileOrJunction(launcherPath);
+    writeFileExclusiveAtomic(launcherPath, plan.launcherContent, replaceFile);
+    launcherMutated = true;
   }
 
   if (!isPurePrintableAsciiCrlf(plan.cmdContent)) {
@@ -1243,7 +1536,249 @@ function materializeWindowsCliSupport(
       "Generated Windows CLI wrapper unexpectedly contained non-ASCII characters.",
     );
   }
+
+  const wrapperEntries: ReadonlyArray<{
+    readonly filePath: string;
+    readonly prev: ExistingFileSnapshot;
+  }> = [
+    { filePath: lingerPath, prev: prevLinger },
+    { filePath: lingerxPath, prev: prevLingerx },
+  ];
+  const committedWrappers: Array<{
+    readonly filePath: string;
+    readonly prev: ExistingFileSnapshot;
+  }> = [];
+
+  try {
+    for (const entry of wrapperEntries) {
+      writeFileExclusiveAtomic(entry.filePath, plan.cmdContent, replaceFile);
+      committedWrappers.push(entry);
+    }
+  } catch (error) {
+    // Roll back committed wrappers and any newly staged helper so the previous
+    // working CLI installation remains intact.
+    for (const committed of committedWrappers.reverse()) {
+      restoreWrapperSnapshot(committed.filePath, committed.prev, replaceFile);
+    }
+    if (launcherMutated) {
+      try {
+        if (
+          prevLauncher.state === "owned-file" &&
+          prevLauncher.content !== undefined
+        ) {
+          writeFileExclusiveAtomic(
+            launcherPath,
+            prevLauncher.content,
+            replaceFile,
+          );
+        } else if (prevLauncher.state === "absent") {
+          unlinkSync(launcherPath);
+        }
+      } catch {
+        // Best-effort rollback.
+      }
+    }
+    if (junctionMutated) {
+      try {
+        removeOwnedJunctionOnly(junctionPath);
+        if (
+          prevJunction.state === "owned-junction" &&
+          prevJunction.target !== undefined
+        ) {
+          createJunction(prevJunction.target, junctionPath);
+        }
+      } catch {
+        // Best-effort rollback.
+      }
+    }
+    throw error;
+  }
+
+  // Post-commit cleanup: remove obsolete owned helpers ONLY AFTER both
+  // wrappers succeeded. Unowned entries are never touched.
+  if (plan.kind !== "junction" && prevJunction.state === "owned-junction") {
+    try {
+      removeOwnedJunctionOnly(junctionPath);
+    } catch {
+      // Non-fatal post-commit cleanup.
+    }
+  }
+  if (plan.kind !== "node-launcher" && prevLauncher.state === "owned-file") {
+    try {
+      unlinkSync(launcherPath);
+    } catch {
+      // Non-fatal post-commit cleanup.
+    }
+  }
+
   return plan;
+}
+
+function findExecutableOnWindowsPath(
+  executableName: string,
+  rawPath: string,
+): boolean {
+  for (const entry of rawPath.split(";")) {
+    const trimmed = entry.trim().replace(/^"(.*)"$/, "$1");
+    if (!trimmed) continue;
+    if (existsSync(path.join(trimmed, executableName))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveWindowsRelativeToHost(
+  fsDir: string,
+  winRelative: string,
+): string {
+  const parts = winRelative.split("\\").filter((part) => part.length > 0);
+  return path.resolve(fsDir, ...parts);
+}
+
+export interface CheckWindowsCliInstalledOptions {
+  readonly targetDir: string;
+  readonly fsTargetDir?: string;
+  readonly lingerPath: string;
+  readonly lingerxPath: string;
+  readonly rawPath?: string;
+}
+
+/**
+ * Verifies that BOTH `linger.cmd` and `lingerx.cmd` exist as regular owned
+ * wrappers AND that any referenced junction, `.linger-cli-launch.cjs` launcher,
+ * Node executable, or target binary exists.
+ */
+export function isWindowsCliInstalled(
+  options: CheckWindowsCliInstalledOptions,
+): boolean {
+  const fsDir = options.fsTargetDir ?? options.targetDir;
+  const sameHostFs = fsDir === options.targetDir;
+  const wrapperContents: string[] = [];
+
+  for (const wrapperPath of [options.lingerPath, options.lingerxPath]) {
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(wrapperPath);
+    } catch {
+      return false;
+    }
+    if (!stat.isFile()) return false;
+    let raw: string;
+    try {
+      raw = readFileSync(wrapperPath, "utf8");
+    } catch {
+      return false;
+    }
+    if (raw.trim().length === 0 || !isOwnedWindowsCliWrapperContent(raw)) {
+      return false;
+    }
+    wrapperContents.push(raw);
+  }
+
+  for (const raw of wrapperContents) {
+    const normalizedRaw = raw.replaceAll("\r\n", "\n");
+    // Tier 4: pure-ASCII .linger-cli-launch.cjs Node launcher.
+    if (normalizedRaw.includes(WINDOWS_CLI_LAUNCHER_NAME)) {
+      const launcherPath = path.join(fsDir, WINDOWS_CLI_LAUNCHER_NAME);
+      let stat: ReturnType<typeof lstatSync>;
+      try {
+        stat = lstatSync(launcherPath);
+      } catch {
+        return false;
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) return false;
+      let launcherRaw: string;
+      try {
+        launcherRaw = readFileSync(launcherPath, "utf8");
+      } catch {
+        return false;
+      }
+      if (!isOwnedWindowsLauncherContent(launcherRaw)) return false;
+
+      if (sameHostFs) {
+        const normalizedLauncher = launcherRaw.replaceAll("\r\n", "\n");
+        const targetMatch = /^const target = ("(?:\\.|[^"\\])*");$/m.exec(
+          normalizedLauncher,
+        );
+        if (!targetMatch?.[1]) return false;
+        try {
+          const decodedTarget: unknown = JSON.parse(targetMatch[1]);
+          if (typeof decodedTarget !== "string" || !existsSync(decodedTarget)) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+
+      // Verify the Node executable referenced by the wrapper is available.
+      const explicitNodeMatch =
+        /^"([^"]+)"\s+"%~dp0\.linger-cli-launch\.cjs"\s+%\*$/m.exec(
+          normalizedRaw,
+        );
+      if (explicitNodeMatch?.[1]) {
+        const nodeRef = explicitNodeMatch[1];
+        if (nodeRef === "%LINGER_NODE%") {
+          const bundledNode = resolveWindowsRelativeToHost(
+            fsDir,
+            WINDOWS_BUNDLED_NODE_REL,
+          );
+          if (
+            !existsSync(bundledNode) &&
+            !findExecutableOnWindowsPath("node.exe", options.rawPath ?? "")
+          ) {
+            return false;
+          }
+        } else if (nodeRef.toLowerCase().startsWith("%~dp0")) {
+          const resolvedNode = resolveWindowsRelativeToHost(
+            fsDir,
+            unescapeBatchPercent(nodeRef.slice(5)),
+          );
+          if (!existsSync(resolvedNode)) return false;
+        } else if (sameHostFs) {
+          if (!existsSync(unescapeBatchPercent(nodeRef))) return false;
+        }
+      }
+      continue;
+    }
+
+    // Tier 3: NTFS directory junction (.linger-daemon-target).
+    const junctionMatch =
+      /^"%~dp0\.linger-daemon-target\\([^"]+)"\s+cli\s+%\*$/m.exec(
+        normalizedRaw,
+      );
+    if (junctionMatch?.[1]) {
+      const junctionPath = path.join(fsDir, WINDOWS_CLI_JUNCTION_NAME);
+      let stat: ReturnType<typeof lstatSync>;
+      try {
+        stat = lstatSync(junctionPath);
+      } catch {
+        return false;
+      }
+      if (!stat.isSymbolicLink()) return false;
+      const baseName = unescapeBatchPercent(junctionMatch[1]);
+      if (!existsSync(path.join(junctionPath, baseName))) return false;
+      continue;
+    }
+
+    // Tier 1 / Tier 2: direct relative (%~dp0...) or absolute executable path.
+    const directMatch = /^"([^"]+)"\s+cli\s+%\*$/m.exec(normalizedRaw);
+    if (directMatch?.[1]) {
+      const exeRef = directMatch[1];
+      if (exeRef.toLowerCase().startsWith("%~dp0")) {
+        const resolved = resolveWindowsRelativeToHost(
+          fsDir,
+          unescapeBatchPercent(exeRef.slice(5)),
+        );
+        if (!existsSync(resolved)) return false;
+      } else if (sameHostFs) {
+        if (!existsSync(unescapeBatchPercent(exeRef))) return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 /**

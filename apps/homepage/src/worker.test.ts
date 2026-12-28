@@ -805,11 +805,15 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     expect(ps1).toContain("lingerx.cmd");
     expect(ps1).toContain("windows-x64-portable.zip");
 
-    // Scope CLI wrapper assertions specifically to $cmdWrapper and both
-    // WriteAllText calls so whole-file matches on $uninstallLines cannot mask
-    // a regression in linger.cmd / lingerx.cmd.
+    // Scope CLI wrapper assertions specifically to active non-comment
+    // $cmdWrapper and WriteAllText statements so commented-out writes or
+    // whole-file matches on $uninstallLines cannot mask a regression.
+    const activePs1 = ps1
+      .split(/\r?\n/)
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
     const cmdWrapperMatches = [
-      ...ps1.matchAll(/^\s*\$cmdWrapper\s*=\s*"([^\n]+)"\s*$/gm),
+      ...activePs1.matchAll(/^\s*\$cmdWrapper\s*=\s*"([^\n]+)"\s*$/gm),
     ];
     expect(cmdWrapperMatches).toHaveLength(1);
     const cmdWrapperLiteral = cmdWrapperMatches[0]?.[1] ?? "";
@@ -818,14 +822,23 @@ describe("Cloudflare Worker routes, Ed25519 fail-closed, caching & security", ()
     );
     expect(/^[\x20-\x7e]+$/.test(cmdWrapperLiteral)).toBe(true);
     for (const cmdName of ["lingerx.cmd", "linger.cmd"] as const) {
-      expect(ps1).toContain(
-        `[System.IO.File]::WriteAllText((Join-Path $binDir '${cmdName}'), $cmdWrapper, [System.Text.Encoding]::ASCII)`,
+      const escapedName = cmdName.replace(".", "\\.");
+      const writeMatches = [
+        ...activePs1.matchAll(
+          new RegExp(
+            `^\\s*\\[System\\.IO\\.File\\]::WriteAllText\\(\\(Join-Path \\$binDir '${escapedName}'\\), \\$cmdWrapper, \\[System\\.Text\\.Encoding\\]::ASCII\\)\\s*$`,
+            "gm",
+          ),
+        ),
+      ];
+      expect(writeMatches, `active WriteAllText for ${cmdName}`).toHaveLength(
+        1,
       );
     }
     const uninstallBlockMatch =
-      /\$uninstallLines\s*=\s*@\(([\s\S]*?)\n\s*\)/.exec(ps1);
-    expect(uninstallBlockMatch?.[1]).toContain(
-      "'setlocal DisableDelayedExpansion'",
+      /^\s*\$uninstallLines\s*=\s*@\(([\s\S]*?)\n\s*\)/m.exec(activePs1);
+    expect(uninstallBlockMatch?.[1]).toMatch(
+      /^\s*'setlocal DisableDelayedExpansion',\s*$/m,
     );
 
     // Ensure no PowerShell-level `exit` statement exists (which would close the user's shell).

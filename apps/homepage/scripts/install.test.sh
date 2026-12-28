@@ -77,20 +77,26 @@ assert not re.search(r"-o\s+\$metadataFile|-o\s+.*latest\.json", ps1_text, re.IG
 assert any("New-Item -ItemType Directory" in l for l in ps1_lines[dry_ret + 1:]), "install.ps1 missing New-Item -ItemType Directory after dry-run return"
 assert "if ($workDir -and (Test-Path -LiteralPath $workDir))" in ps1_text, "install.ps1 finally block must guard $workDir"
 
-# Scope CLI wrapper checks directly to $cmdWrapper and its WriteAllText calls
-# (never relying on whole-file grep that could falsely match $uninstallLines).
-cmd_wrapper_matches = re.findall(r'^\s*\$cmdWrapper\s*=\s*"([^\n]+)"\s*$', ps1_text, re.MULTILINE)
-assert len(cmd_wrapper_matches) == 1, f"expected exactly one $cmdWrapper assignment, found {len(cmd_wrapper_matches)}"
+# Scope CLI wrapper checks directly to active non-comment $cmdWrapper and
+# WriteAllText statements (commenting out either line or matching $uninstallLines must fail).
+active_ps1_lines = [l for l in ps1_lines if not re.match(r'^\s*#', l)]
+active_ps1_text = "\n".join(active_ps1_lines)
+cmd_wrapper_matches = re.findall(r'^\s*\$cmdWrapper\s*=\s*"([^\n]+)"\s*$', active_ps1_text, re.MULTILINE)
+assert len(cmd_wrapper_matches) == 1, f"expected exactly one active $cmdWrapper assignment, found {len(cmd_wrapper_matches)}"
 expected_cmd_wrapper_ps = '@echo off`r`nsetlocal DisableDelayedExpansion`r`n`"%~dp0..\\resources\\computer\\linger-computer-daemon.exe`" cli %*`r`n'
 assert cmd_wrapper_matches[0] == expected_cmd_wrapper_ps, f"unexpected $cmdWrapper literal: {cmd_wrapper_matches[0]!r}"
 assert all(0x20 <= ord(ch) <= 0x7E for ch in cmd_wrapper_matches[0]), "$cmdWrapper must be strictly 7-bit ASCII"
 for cmd_name in ("lingerx.cmd", "linger.cmd"):
-    expected_write = f"[System.IO.File]::WriteAllText((Join-Path $binDir '{cmd_name}'), $cmdWrapper, [System.Text.Encoding]::ASCII)"
-    assert expected_write in ps1_text, f"install.ps1 missing pure-ASCII WriteAllText for {cmd_name}"
+    write_re = re.compile(
+        rf"^\s*\[System\.IO\.File\]::WriteAllText\(\(Join-Path \$binDir '{re.escape(cmd_name)}'\), \$cmdWrapper, \[System\.Text\.Encoding\]::ASCII\)\s*$",
+        re.MULTILINE,
+    )
+    matches = write_re.findall(active_ps1_text)
+    assert len(matches) == 1, f"install.ps1 must have exactly one active pure-ASCII WriteAllText statement for {cmd_name}, found {len(matches)}"
 
-uninstall_match = re.search(r'\$uninstallLines\s*=\s*@\((.*?)\n\s*\)', ps1_text, re.DOTALL)
-assert uninstall_match is not None, "install.ps1 missing $uninstallLines block"
-assert "'setlocal DisableDelayedExpansion'" in uninstall_match.group(1), "$uninstallLines must disable delayed expansion"
+uninstall_match = re.search(r'^\s*\$uninstallLines\s*=\s*@\((.*?)\n\s*\)', active_ps1_text, re.DOTALL | re.MULTILINE)
+assert uninstall_match is not None, "install.ps1 missing active $uninstallLines block"
+assert re.search(r"^\s*'setlocal DisableDelayedExpansion',\s*$", uninstall_match.group(1), re.MULTILINE), "$uninstallLines must contain active DisableDelayedExpansion line"
 
 sh_lines = open(sys.argv[2], encoding="utf-8").read().splitlines()
 sh_dry_start = next((i for i, l in enumerate(sh_lines) if 'if [ "$IS_DRY_RUN" -eq 1 ]; then' in l), -1)

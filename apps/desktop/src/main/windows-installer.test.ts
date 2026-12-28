@@ -1860,6 +1860,28 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
       installAt,
       readProbe,
       clearProbe,
+      runCmdLine: (
+        command: string,
+        opts: {
+          readonly env: NodeJS.ProcessEnv;
+          readonly delayedExpansion?: boolean;
+        },
+      ) => {
+        const comspec =
+          Object.entries(process.env).find(
+            ([key]) => key.toUpperCase() === "COMSPEC",
+          )?.[1] ?? "cmd.exe";
+        const flags = opts.delayedExpansion
+          ? ["/d", "/v:on", "/s", "/c"]
+          : ["/d", "/s", "/c"];
+        return spawnSync(comspec, [...flags, `"${command}"`], {
+          cwd: probeCwd,
+          env: opts.env,
+          encoding: "utf8",
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+        });
+      },
       cleanup: () => rmSync(work, { recursive: true, force: true }),
     };
   };
@@ -1880,16 +1902,10 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
 
         for (const cmdName of ["linger", "lingerx"] as const) {
           ws.clearProbe();
-          const res = spawnSync(
-            "cmd.exe",
-            ["/d", "/v:on", "/c", `${cmdName} --version`],
-            {
-              cwd: ws.probeCwd,
-              env,
-              encoding: "utf8",
-              windowsHide: true,
-            },
-          );
+          const res = ws.runCmdLine(`${cmdName} --version`, {
+            env,
+            delayedExpansion: true,
+          });
           expect(res.error).toBeUndefined();
           expect(res.status, `${cmdName} stderr: ${res.stderr}`).toBe(0);
           const probe = ws.readProbe();
@@ -1938,12 +1954,7 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           "ascii",
         );
 
-        const res = spawnSync("cmd.exe", ["/d", "/c", parentBat], {
-          cwd: ws.probeCwd,
-          env,
-          encoding: "utf8",
-          windowsHide: true,
-        });
+        const res = ws.runCmdLine(`"${parentBat}"`, { env });
         expect(res.error).toBeUndefined();
         expect(res.status, `stderr: ${res.stderr}`).toBe(0);
         expect(res.stdout).toMatch(
@@ -1957,19 +1968,15 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
         // when an explicit ERRORLEVEL env var tries to shadow %ERRORLEVEL%.
         for (const expectedCode of [0, 2, 6] as const) {
           ws.clearProbe();
-          const directRes = spawnSync(
-            "cmd.exe",
-            ["/d", "/c", `linger --exit-code ${expectedCode}`],
+          const directRes = ws.runCmdLine(
+            `linger --exit-code ${expectedCode}`,
             {
-              cwd: ws.probeCwd,
               env: mergeWinEnv({
                 ERRORLEVEL: expectedCode === 0 ? "99" : "0",
                 LINGER_TEST_PROBE_OUT: ws.probeOut,
                 PATH: `${inst.binDir};${getCurrentPath()}`,
                 PATHEXT: ".COM;.EXE;.BAT;.CMD",
               }),
-              encoding: "utf8",
-              windowsHide: true,
             },
           );
           expect(directRes.error).toBeUndefined();
@@ -2012,12 +2019,7 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           "ascii",
         );
         ws.clearProbe();
-        const resNoDelay = spawnSync("cmd.exe", ["/d", "/c", callerNoDelay], {
-          cwd: ws.probeCwd,
-          env,
-          encoding: "utf8",
-          windowsHide: true,
-        });
+        const resNoDelay = ws.runCmdLine(`"${callerNoDelay}"`, { env });
         expect(resNoDelay.error).toBeUndefined();
         expect(resNoDelay.status, `stderr: ${resNoDelay.stderr}`).toBe(0);
         const probeNoDelay = ws.readProbe();
@@ -2056,16 +2058,10 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           "ascii",
         );
         ws.clearProbe();
-        const resDelayed = spawnSync(
-          "cmd.exe",
-          ["/d", "/v:on", "/c", callerDelayed],
-          {
-            cwd: ws.probeCwd,
-            env,
-            encoding: "utf8",
-            windowsHide: true,
-          },
-        );
+        const resDelayed = ws.runCmdLine(`"${callerDelayed}"`, {
+          env,
+          delayedExpansion: true,
+        });
         expect(resDelayed.error).toBeUndefined();
         expect(resDelayed.status, `stderr: ${resDelayed.stderr}`).toBe(0);
         const probeDelayed = ws.readProbe();
@@ -2098,16 +2094,10 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           "ascii",
         );
         ws.clearProbe();
-        const resCallDelayed = spawnSync(
-          "cmd.exe",
-          ["/d", "/v:on", "/c", callerCallDelayed],
-          {
-            cwd: ws.probeCwd,
-            env,
-            encoding: "utf8",
-            windowsHide: true,
-          },
-        );
+        const resCallDelayed = ws.runCmdLine(`"${callerCallDelayed}"`, {
+          env,
+          delayedExpansion: true,
+        });
         expect(resCallDelayed.error).toBeUndefined();
         expect(resCallDelayed.status, `stderr: ${resCallDelayed.stderr}`).toBe(
           0,
@@ -2143,12 +2133,7 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
 
         const runCmd = (command: string, expectedArgv: readonly string[]) => {
           ws.clearProbe();
-          const res = spawnSync("cmd.exe", ["/d", "/c", command], {
-            cwd: ws.probeCwd,
-            env,
-            encoding: "utf8",
-            windowsHide: true,
-          });
+          const res = ws.runCmdLine(command, { env });
           expect(res.error).toBeUndefined();
           expect(res.status, `${command} stderr: ${res.stderr}`).toBe(0);
           const probe = ws.readProbe();
@@ -2174,12 +2159,7 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           ["--version", "--cp", "utf8x", "--title", cjkArg],
         );
 
-        const cp936Probe = spawnSync("cmd.exe", ["/d", "/c", "chcp 936 >nul"], {
-          cwd: ws.probeCwd,
-          env,
-          encoding: "utf8",
-          windowsHide: true,
-        });
+        const cp936Probe = ws.runCmdLine("chcp 936 >nul", { env });
         if (cp936Probe.status === 0) {
           runCmd(
             `chcp 936 >nul && linger --version --cp cp936 --title "${cjkArg}"`,
@@ -2204,21 +2184,15 @@ describe("real Windows cmd.exe CLI wrapper execution (#3031)", () => {
           PATHEXT: ".COM;.EXE;.BAT;.CMD",
         });
 
-        for (const [flags, cmdName, label] of [
-          [["/d", "/c"], "linger", "plain"],
-          [["/d", "/v:on", "/c"], "lingerx", "delayed"],
+        for (const [delayedExpansion, cmdName, label] of [
+          [false, "linger", "plain"],
+          [true, "lingerx", "delayed"],
         ] as const) {
           ws.clearProbe();
-          const res = spawnSync(
-            "cmd.exe",
-            [...flags, `${cmdName} --version --mode ${label}`],
-            {
-              cwd: ws.probeCwd,
-              env,
-              encoding: "utf8",
-              windowsHide: true,
-            },
-          );
+          const res = ws.runCmdLine(`${cmdName} --version --mode ${label}`, {
+            env,
+            delayedExpansion,
+          });
           expect(res.error).toBeUndefined();
           expect(res.status, `${cmdName} stderr: ${res.stderr}`).toBe(0);
           const probe = ws.readProbe();
