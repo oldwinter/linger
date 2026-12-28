@@ -281,9 +281,10 @@ function schedulePostReadReconcile(
     ) {
       if (event.action.type === "pause") return;
       clearPendingPostReadReconcile(queryClient, tenantId);
-      // Only reconcile after normal fetch settlement; explicit cancelQueries
-      // dispatches setState and must not restart a cancelled request.
-      if (event.action.type === "success") {
+      // Reconcile after normal fetch settlement (success or genuine error);
+      // explicit cancelQueries dispatches setState (or aborts signal with
+      // revert: false) and must not restart a cancelled request.
+      if (event.action.type === "success" || event.action.type === "error") {
         invalidateIfLive();
       }
     }

@@ -143,6 +143,9 @@ export function VoiceLocalModelsSection({
   const [actionErrorByComputer, setActionErrorByComputer] = useState<
     Record<string, string>
   >({});
+  const [refreshErrorByComputer, setRefreshErrorByComputer] = useState<
+    Record<string, string>
+  >({});
   const [deleteTarget, setDeleteTarget] =
     useState<ScopedSpeechModelTarget | null>(null);
   const [dialogComputerId, setDialogComputerId] = useState(computerId);
@@ -166,6 +169,19 @@ export function VoiceLocalModelsSection({
   const actionError = computerId
     ? (actionErrorByComputer[computerId] ?? null)
     : null;
+  const refreshError = computerId
+    ? (refreshErrorByComputer[computerId] ?? null)
+    : null;
+  const feedbackBanners = (
+    <>
+      {actionError ? (
+        <FormFeedback tone="danger">{actionError}</FormFeedback>
+      ) : null}
+      {refreshError && refreshError !== actionError ? (
+        <FormFeedback tone="danger">{refreshError}</FormFeedback>
+      ) : null}
+    </>
+  );
   const activeDeleteTarget =
     deleteTarget && deleteTarget.computerId === computerId
       ? deleteTarget
@@ -183,6 +199,24 @@ export function VoiceLocalModelsSection({
   function clearComputerActionError(targetComputerId: string) {
     if (!targetComputerId) return;
     setActionErrorByComputer((current) => {
+      if (!(targetComputerId in current)) return current;
+      const { [targetComputerId]: _cleared, ...rest } = current;
+      return rest;
+    });
+  }
+
+  function setComputerRefreshError(targetComputerId: string, message: string) {
+    if (!targetComputerId) return;
+    setRefreshErrorByComputer((current) =>
+      current[targetComputerId] === message
+        ? current
+        : { ...current, [targetComputerId]: message },
+    );
+  }
+
+  function clearComputerRefreshError(targetComputerId: string) {
+    if (!targetComputerId) return;
+    setRefreshErrorByComputer((current) => {
       if (!(targetComputerId in current)) return current;
       const { [targetComputerId]: _cleared, ...rest } = current;
       return rest;
@@ -291,6 +325,7 @@ export function VoiceLocalModelsSection({
     },
     onMutate: ({ computerId: targetComputerId, request }) => {
       clearComputerActionError(targetComputerId);
+      clearComputerRefreshError(targetComputerId);
       const seq = request.model_id
         ? actionState.beginAction(
             targetComputerId,
@@ -409,6 +444,7 @@ export function VoiceLocalModelsSection({
     },
     onMutate: ({ computerId: targetComputerId, model }) => {
       clearComputerActionError(targetComputerId);
+      clearComputerRefreshError(targetComputerId);
       const seq = actionState.beginAction(targetComputerId, model.id, "use");
       return { seq };
     },
@@ -437,15 +473,19 @@ export function VoiceLocalModelsSection({
     },
     onError: (error, targetComputerId) => {
       const code = error instanceof TeamHubError ? error.code : undefined;
-      setComputerActionError(targetComputerId, speechActionErrorCopy(code, t));
+      setComputerRefreshError(targetComputerId, speechActionErrorCopy(code, t));
     },
     onMutate: (targetComputerId) => {
+      clearComputerRefreshError(targetComputerId);
       if (targetComputerId) {
         setRefreshingByComputer((current) => ({
           ...current,
           [targetComputerId]: (current[targetComputerId] ?? 0) + 1,
         }));
       }
+    },
+    onSuccess: (_data, targetComputerId) => {
+      clearComputerRefreshError(targetComputerId);
     },
     onSettled: (_data, _error, targetComputerId) => {
       if (targetComputerId) {
@@ -615,9 +655,7 @@ export function VoiceLocalModelsSection({
         : undefined;
     return (
       <div className="space-y-3">
-        {actionError ? (
-          <FormFeedback tone="danger">{actionError}</FormFeedback>
-        ) : null}
+        {feedbackBanners}
         <UnavailableCard
           actions={
             <Button onClick={() => void speechQuery.refetch()} size="compact">
@@ -637,9 +675,7 @@ export function VoiceLocalModelsSection({
   if (isOffline && (!view || !view.available || viewModels.length === 0)) {
     return (
       <div className="space-y-3">
-        {actionError ? (
-          <FormFeedback tone="danger">{actionError}</FormFeedback>
-        ) : null}
+        {feedbackBanners}
         <UnavailableCard
           onSwitchToCloud={onSwitchToCloud}
           tenantId={tenantId}
@@ -669,9 +705,7 @@ export function VoiceLocalModelsSection({
         {view.remote ? (
           <FormFeedback tone="info">{t(m.remoteTranscription)}</FormFeedback>
         ) : null}
-        {actionError ? (
-          <FormFeedback tone="danger">{actionError}</FormFeedback>
-        ) : null}
+        {feedbackBanners}
         <UnavailableCard
           actions={
             canAct ? (
@@ -760,9 +794,7 @@ export function VoiceLocalModelsSection({
         <VoiceRuntimeTelemetryBar runtime={runtime} />
       ) : null}
 
-      {actionError ? (
-        <FormFeedback tone="danger">{actionError}</FormFeedback>
-      ) : null}
+      {feedbackBanners}
 
       {runtimeFailed ? (
         <RuntimeFailureCard

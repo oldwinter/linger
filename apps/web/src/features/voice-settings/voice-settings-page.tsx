@@ -272,21 +272,22 @@ export function VoiceSettingsPage() {
             patch,
           );
           await publishSettings(updated);
-          const latestComputers =
-            queryClient.getQueryData<TeamHubLocalComputerPage>(
-              localComputersQueryKey(requestTenantId),
+          const isCapturedComputerOnline = () => {
+            if (!requestComputerId || !requestComputerOnline) return false;
+            const latestComputers =
+              queryClient.getQueryData<TeamHubLocalComputerPage>(
+                localComputersQueryKey(requestTenantId),
+              );
+            return Boolean(
+              latestComputers &&
+              Array.isArray(latestComputers.items) &&
+              latestComputers.items.some(
+                (item) =>
+                  item.computer_id === requestComputerId &&
+                  item.status === "online",
+              ),
             );
-          const computerStillOnline = Boolean(
-            requestComputerId &&
-            requestComputerOnline &&
-            (latestComputers && Array.isArray(latestComputers.items)
-              ? latestComputers.items.some(
-                  (item) =>
-                    item.computer_id === requestComputerId &&
-                    item.status === "online",
-                )
-              : true),
-          );
+          };
           const speechKey = requestComputerId
             ? localSpeechQueryKey(requestTenantId, requestComputerId)
             : undefined;
@@ -296,8 +297,8 @@ export function VoiceSettingsPage() {
           const speechView =
             forwardConfigure &&
             requestLocalSpeech &&
-            computerStillOnline &&
-            requestComputerId
+            requestComputerId &&
+            isCapturedComputerOnline()
               ? speechState &&
                 !speechState.isInvalidated &&
                 speechState.fetchStatus !== "fetching" &&
@@ -313,14 +314,20 @@ export function VoiceSettingsPage() {
                     )
                     .catch(() => undefined)
               : undefined;
+          const latestSpeechView = speechView
+            ? ((speechKey
+                ? queryClient.getQueryData<TeamHubLocalSpeechView>(speechKey)
+                : undefined) ?? speechView)
+            : undefined;
           const shouldForward = Boolean(
             forwardConfigure &&
             requestLocalSpeech &&
-            computerStillOnline &&
-            speechView?.available &&
-            speechView.computer?.status !== "offline" &&
-            speechView.viewer_is_owner &&
-            !speechView.remote,
+            requestComputerId &&
+            isCapturedComputerOnline() &&
+            latestSpeechView?.available &&
+            latestSpeechView.computer?.status !== "offline" &&
+            latestSpeechView.viewer_is_owner &&
+            !latestSpeechView.remote,
           );
           if (shouldForward && requestComputerId) {
             await configureLocalComputerSpeech(
@@ -333,8 +340,8 @@ export function VoiceSettingsPage() {
           const shouldForwardTts = Boolean(
             forwardTtsConfigure &&
             requestLocalSpeech &&
-            computerStillOnline &&
             requestComputerId &&
+            isCapturedComputerOnline() &&
             !isRemoteAudio(
               queryClient,
               localTtsQueryKey(requestTenantId, requestComputerId),

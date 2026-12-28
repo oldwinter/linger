@@ -29,6 +29,7 @@ import {
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLocalSpeechView,
+  TeamHubLocalTtsView,
   TeamHubVoiceMediaPolicy,
 } from "@/features/teamhub/teamhub-types";
 import { setLanguage } from "@/i18n/language";
@@ -78,6 +79,10 @@ const LOCAL_SPEECH_PATH =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech";
 const LOCAL_SPEECH_ACTION_PATH =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-speech/actions";
+const LOCAL_TTS_PATH =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts";
+const LOCAL_TTS_ACTION_PATH =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-tts/actions";
 const WIKI_SUGGESTIONS_PATH =
   "/v0/tenants/{tenantId}/voice-settings/vocabulary/wiki-suggestions";
 
@@ -4795,6 +4800,786 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
     expect(getCount).toBe(getCountBeforeCancel2);
     expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle");
     expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+  });
+
+  it("rechecks captured computer online state across speech inventory fetch, speech configure, and missing computer cache (R13 P2-1)", async () => {
+    // Case A: Computer goes offline while speech inventory GET (fetchQuery) is pending -> 0 speech configure POSTs.
+    {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = "tenant-r13-p21-pending-speech-get";
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        custom_vocabulary: ["ExistingTerm"],
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "local",
+      });
+      const cachedOnlineSpeechView = makeLocalSpeechView(computerId);
+      let resolveHeldVocabPatch!: () => void;
+      let holdNextSpeechGet = false;
+      let resolvePendingSpeechGet: (() => void) | undefined;
+      const speechConfigurePosts: unknown[] = [];
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+        .on("GET", LOCAL_SPEECH_PATH, () => {
+          if (holdNextSpeechGet) {
+            holdNextSpeechGet = false;
+            return new Promise<TeamHubLocalSpeechView>((resolve) => {
+              resolvePendingSpeechGet = () => resolve(cachedOnlineSpeechView);
+            });
+          }
+          return cachedOnlineSpeechView;
+        })
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+          const next = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          serverSettings = next;
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveHeldVocabPatch = () => resolve(next);
+          });
+        })
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          if ((body as { action: string }).action === "configure") {
+            speechConfigurePosts.push(body);
+          }
+          return { action: (body as { action: string }).action };
+        });
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      const vocabInput = await screen.findByLabelText(
+        "Add personal vocabulary",
+      );
+      await waitFor(() =>
+        expect(
+          document.querySelector(
+            '[data-speech-model="whisper-large-v3-turbo"]',
+          ),
+        ).not.toBeNull(),
+      );
+
+      // Hold vocabulary PATCH, queue language save, and invalidate speech inventory
+      // so settingsMutation awaits a fresh GET /local-speech.
+      fireEvent.change(vocabInput, { target: { value: "PendingGetWord" } });
+      fireEvent.keyDown(vocabInput, { key: "Enter" });
+      await waitFor(() => expect(resolveHeldVocabPatch).toBeDefined());
+
+      fireEvent.click(screen.getByRole("combobox", { name: "Language" }));
+      fireEvent.click(await screen.findByRole("option", { name: "English" }));
+
+      holdNextSpeechGet = true;
+      queryClient.removeQueries({
+        queryKey: localSpeechQueryKey(tenant, computerId),
+      });
+      resolveHeldVocabPatch();
+      await waitFor(() => expect(resolvePendingSpeechGet).toBeDefined());
+
+      // While speech inventory GET is pending, Computer transitions to offline.
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "offline",
+        },
+      ];
+      await queryClient.refetchQueries({
+        queryKey: localComputersQueryKey(tenant),
+      });
+
+      // Stale online speech GET resolves -> speech configure MUST NOT fire!
+      resolvePendingSpeechGet!();
+      await waitFor(() => expect(serverSettings.language).toBe("en"));
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Drain FIFO queue.
+      });
+      expect(speechConfigurePosts).toEqual([]);
+    }
+
+    // Case B: Computer goes offline or is removed while speech configure POST is pending -> 0 TTS configure POSTs.
+    for (const mode of ["offline", "removed"] as const) {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = `tenant-r13-p21-pending-speech-cfg-${mode}`;
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "cloud",
+        tts_engine: "local",
+      });
+      const cachedOnlineSpeechView = makeLocalSpeechView(computerId);
+      const localTtsView: TeamHubLocalTtsView = {
+        available: true,
+        computer: {
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+        config: {
+          keep_loaded_seconds: 600,
+          language: "auto",
+          model_id: "kokoro-v1.0-int8",
+          response_format: "wav",
+          speed: 1,
+          use_gpu: false,
+          voice: "af_heart",
+        },
+        models: [
+          {
+            active: false,
+            default_voice: "af_heart",
+            disk_size_bytes: 135_251_465,
+            engine: "onnxruntime",
+            gpu_supported: false,
+            id: "kokoro-v1.0-int8",
+            language_count: 2,
+            languages: ["zh", "en"],
+            license: "Apache-2.0",
+            license_url: "https://www.apache.org/licenses/LICENSE-2.0",
+            name: "Kokoro v1.0 INT8",
+            opt_in_only: false,
+            ram_estimate_bytes: 1_342_177_280,
+            sample_rate: 24_000,
+            state: "idle",
+            streaming: false,
+            supports_clone: false,
+            voice_count: 20,
+            voices: [
+              {
+                gender: "female",
+                id: "af_heart",
+                language: "en",
+                name: "Heart",
+              },
+            ],
+            vram_estimate_bytes: 0,
+          },
+        ],
+        observed_at: "2026-12-01T12:00:00Z",
+        runtime: {
+          active_model: "kokoro-v1.0-int8",
+          active_sessions: 0,
+          default_voice: "af_heart",
+          effective_device: "cpu",
+          engine: "onnxruntime",
+          keep_loaded_seconds: 600,
+          ram_used_bytes: 390_000_000,
+          requested_device: "cpu",
+          running: true,
+          state: "loaded",
+          vram_used_bytes: 0,
+        },
+        viewer_is_owner: true,
+      };
+      let resolveSpeechConfigure: (() => void) | undefined;
+      const speechConfigurePosts: unknown[] = [];
+      const ttsConfigurePosts: unknown[] = [];
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () =>
+          makeVoicePolicy({
+            active_speech_provider: "cloud",
+            speech_provider: "cloud",
+          }),
+        )
+        .on("GET", LOCAL_SPEECH_PATH, () => cachedOnlineSpeechView)
+        .on("GET", LOCAL_TTS_PATH, () => localTtsView)
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          const action = (body as { action: string }).action;
+          if (action === "configure") {
+            speechConfigurePosts.push(body);
+            return new Promise<Response>((resolve) => {
+              resolveSpeechConfigure = () =>
+                resolve(
+                  Response.json(
+                    { action, computer_id: computerId },
+                    { status: 202 },
+                  ),
+                );
+            });
+          }
+          return Response.json(
+            { action, computer_id: computerId },
+            { status: 202 },
+          );
+        })
+        .on("POST", LOCAL_TTS_ACTION_PATH, ({ body }) => {
+          const action = (body as { action: string }).action;
+          if (action === "configure") {
+            ttsConfigurePosts.push(body);
+          }
+          return Response.json(
+            { action, computer_id: computerId },
+            { status: 202 },
+          );
+        });
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      const localTab = await screen.findByRole("tab", { name: /Local/u });
+      fireEvent.click(localTab);
+
+      const speakingRegion = await screen.findByRole("region", {
+        name: "Text to speech",
+      });
+      const kokoroRadio = await within(speakingRegion).findByRole("radio");
+      fireEvent.click(kokoroRadio);
+
+      await waitFor(() => expect(resolveSpeechConfigure).toBeDefined());
+      expect(speechConfigurePosts).toHaveLength(1);
+
+      // While speech configure POST is pending, Computer goes offline or is removed.
+      runtime.seed.localComputers =
+        mode === "offline"
+          ? [
+              {
+                ...template,
+                computer_id: computerId,
+                display_name: "Studio Mac",
+                status: "offline",
+              },
+            ]
+          : [];
+      await queryClient.refetchQueries({
+        queryKey: localComputersQueryKey(tenant),
+      });
+
+      resolveSpeechConfigure!();
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Drain FIFO queue.
+      });
+      expect(ttsConfigurePosts).toEqual([]);
+    }
+
+    // Case C: Missing/evicted computer-list cache entry MUST NOT fall back to true -> 0 configure POSTs.
+    {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = "tenant-r13-p21-evicted-computers-cache";
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      let serverSettings = makeVoiceSettings({
+        custom_vocabulary: ["ExistingTerm"],
+        language: "auto",
+        local_computer_id: computerId,
+        local_model_id: "whisper-large-v3-turbo",
+        speech_provider: "local",
+      });
+      const cachedOnlineSpeechView = makeLocalSpeechView(computerId);
+      let resolveHeldVocabPatch!: () => void;
+      const speechConfigurePosts: unknown[] = [];
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+        .on("GET", LOCAL_SPEECH_PATH, () => cachedOnlineSpeechView)
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+          const next = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          serverSettings = next;
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveHeldVocabPatch = () => resolve(next);
+          });
+        })
+        .on("PUT", VOICE_SETTINGS_PATH, ({ body }) => {
+          serverSettings = {
+            ...serverSettings,
+            ...(body as Partial<VoiceSettingsWire>),
+          };
+          return serverSettings;
+        })
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          if ((body as { action: string }).action === "configure") {
+            speechConfigurePosts.push(body);
+          }
+          return { action: (body as { action: string }).action };
+        });
+
+      const { queryClient } = renderVoiceSettingsPage(runtime, tenant);
+      const vocabInput = await screen.findByLabelText(
+        "Add personal vocabulary",
+      );
+      await waitFor(() =>
+        expect(
+          document.querySelector(
+            '[data-speech-model="whisper-large-v3-turbo"]',
+          ),
+        ).not.toBeNull(),
+      );
+
+      fireEvent.change(vocabInput, { target: { value: "EvictedCacheWord" } });
+      fireEvent.keyDown(vocabInput, { key: "Enter" });
+      await waitFor(() => expect(resolveHeldVocabPatch).toBeDefined());
+
+      fireEvent.click(screen.getByRole("combobox", { name: "Language" }));
+      fireEvent.click(await screen.findByRole("option", { name: "English" }));
+
+      // Evict the localComputers query cache entry and ensure it stays absent.
+      const listComputersSpy = vi
+        .spyOn(runtime.client, "listTenantLocalComputers")
+        .mockReturnValue(new Promise(() => undefined));
+      queryClient.removeQueries({
+        exact: true,
+        queryKey: localComputersQueryKey(tenant),
+      });
+      expect(
+        queryClient.getQueryData(localComputersQueryKey(tenant)),
+      ).toBeUndefined();
+
+      resolveHeldVocabPatch();
+      await waitFor(() => expect(serverSettings.language).toBe("en"));
+      await enqueueVoiceSettingsMutation(queryClient, tenant, async () => {
+        // Drain FIFO queue.
+      });
+      expect(
+        queryClient.getQueryData(localComputersQueryKey(tenant)),
+      ).toBeUndefined();
+      expect(speechConfigurePosts).toEqual([]);
+      listComputersSpy.mockRestore();
+    }
+  });
+
+  it("keeps refresh errors separate from cleanup errors and clears refresh errors on subsequent Refresh 200 (R13 P3-1)", async () => {
+    // Case A: Cleanup PUT 503 -> Refresh 503 (does NOT overwrite cleanup error) -> Refresh 200 (clears refresh error, preserves cleanup error).
+    {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = "tenant-r13-p31-cleanup-and-refresh";
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      const serverSettings = makeVoiceSettings({
+        local_computer_id: computerId,
+        local_model_id: "sensevoice-small",
+        speech_provider: "local",
+      });
+      const baseView = makeLocalSpeechView(computerId);
+      let removed = false;
+      let refreshAttempt = 0;
+
+      const unavailableView = (): TeamHubLocalSpeechView => ({
+        ...baseView,
+        available: false,
+        models: [],
+        reason: { code: "TOOL_NOT_INSTALLED", detail: "Missing" },
+      });
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+        .on("GET", LOCAL_SPEECH_PATH, () =>
+          removed
+            ? unavailableView()
+            : {
+                ...baseView,
+                models: [
+                  {
+                    active: true,
+                    commercial_notice: null,
+                    disk_size_bytes: 248_512_512,
+                    engine: "sherpa-onnx",
+                    gpu_supported: false,
+                    id: "sensevoice-small",
+                    language_count: 5,
+                    languages: ["zh", "en"],
+                    license: "MIT",
+                    license_url: "https://example.com/license",
+                    name: "SenseVoice Small (INT8)",
+                    quality_rating: "fast-cjk",
+                    ram_estimate_bytes: 629_145_600,
+                    state: "idle",
+                    vram_estimate_bytes: 0,
+                  },
+                ],
+              },
+        )
+        .on("POST", LOCAL_SPEECH_PATH, () => {
+          refreshAttempt += 1;
+          if (refreshAttempt === 1) {
+            return teamHubErrorResponse(
+              503,
+              "LOCAL_SPEECH_SERVICE_UNAVAILABLE",
+              "Refresh outage",
+            );
+          }
+          return unavailableView();
+        })
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings)
+        .on("PUT", VOICE_SETTINGS_PATH, () =>
+          teamHubErrorResponse(503, "SERVICE_UNAVAILABLE", "Cleanup outage"),
+        )
+        .on("POST", LOCAL_SPEECH_ACTION_PATH, ({ body }) => {
+          const payload = body as { action: string };
+          if (payload.action === "remove") {
+            removed = true;
+          }
+          return Response.json(
+            { action: payload.action, computer_id: computerId },
+            { status: 202 },
+          );
+        });
+
+      renderVoiceSettingsPage(runtime, tenant);
+      const senseRow = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          '[data-speech-model="sensevoice-small"]',
+        );
+        expect(el).not.toBeNull();
+        return el!;
+      });
+
+      fireEvent.click(
+        within(senseRow).getByRole("button", { name: /^Delete /u }),
+      );
+      fireEvent.click(
+        within(await screen.findByRole("dialog")).getByRole("button", {
+          name: "Delete",
+        }),
+      );
+
+      await waitFor(() =>
+        expect(
+          document.querySelector('[data-speech-model="sensevoice-small"]'),
+        ).toBeNull(),
+      );
+      const speechSection = screen
+        .getByRole("heading", { name: "Speech to text" })
+        .closest("section")!;
+      expect(await within(speechSection).findByRole("alert")).toHaveTextContent(
+        "Could not save voice settings. Try again.",
+      );
+
+      // Refresh #1 fails with 503 -> cleanup error MUST stay visible alongside refresh error.
+      const refreshButton = within(speechSection).getByRole("button", {
+        name: "Refresh",
+      });
+      fireEvent.click(refreshButton);
+      await waitFor(() => expect(refreshAttempt).toBe(1));
+      await waitFor(() =>
+        expect(within(speechSection).getAllByRole("alert")).toHaveLength(2),
+      );
+      const twoAlertTexts = within(speechSection)
+        .getAllByRole("alert")
+        .map((node) => node.textContent);
+      expect(twoAlertTexts).toContain(
+        "Could not save voice settings. Try again.",
+      );
+      expect(twoAlertTexts).toContain(
+        "Local speech management is temporarily unavailable. Try again.",
+      );
+
+      // Refresh #2 succeeds with 200 -> refresh error cleared, cleanup error preserved!
+      fireEvent.click(refreshButton);
+      await waitFor(() => expect(refreshAttempt).toBe(2));
+      await waitFor(() => expect(refreshButton).toBeEnabled());
+      await waitFor(() =>
+        expect(within(speechSection).getAllByRole("alert")).toHaveLength(1),
+      );
+      expect(within(speechSection).getByRole("alert")).toHaveTextContent(
+        "Could not save voice settings. Try again.",
+      );
+    }
+
+    // Case B: Initially unavailable -> Refresh 503 -> Refresh 200 (available with model) -> 0 residual alerts!
+    {
+      cleanup();
+      resetVoiceSettingsQueueForTests();
+      const runtime = createTestTeamHubRuntime();
+      const tenant = "tenant-r13-p31-unavailable-then-recovered";
+      const computerId = "comp-studio";
+      const template = runtime.seed.localComputers[0]!;
+      runtime.seed.localComputers = [
+        {
+          ...template,
+          computer_id: computerId,
+          display_name: "Studio Mac",
+          status: "online",
+        },
+      ];
+      const serverSettings = makeVoiceSettings({
+        local_computer_id: computerId,
+        speech_provider: "local",
+      });
+      const baseView = makeLocalSpeechView(computerId);
+      let available = false;
+      let refreshAttempt = 0;
+
+      const unavailableView = (): TeamHubLocalSpeechView => ({
+        ...baseView,
+        available: false,
+        models: [],
+        reason: { code: "TOOL_NOT_INSTALLED", detail: "Missing" },
+      });
+
+      runtime.server
+        .on("GET", VOICE_POLICY_PATH, () => makeVoicePolicy())
+        .on("GET", LOCAL_SPEECH_PATH, () =>
+          available ? baseView : unavailableView(),
+        )
+        .on("POST", LOCAL_SPEECH_PATH, () => {
+          refreshAttempt += 1;
+          if (refreshAttempt === 1) {
+            return teamHubErrorResponse(
+              503,
+              "LOCAL_SPEECH_SERVICE_UNAVAILABLE",
+              "Refresh outage",
+            );
+          }
+          available = true;
+          return baseView;
+        })
+        .on("GET", VOICE_SETTINGS_PATH, () => serverSettings);
+
+      renderVoiceSettingsPage(runtime, tenant);
+      const speechSection = (
+        await screen.findByRole("heading", { name: "Speech to text" })
+      ).closest("section")!;
+      const refreshButton = await within(speechSection).findByRole("button", {
+        name: "Refresh",
+      });
+
+      // Refresh #1 fails with 503 -> refresh alert visible.
+      fireEvent.click(refreshButton);
+      await waitFor(() => expect(refreshAttempt).toBe(1));
+      expect(await within(speechSection).findByRole("alert")).toHaveTextContent(
+        "Local speech management is temporarily unavailable. Try again.",
+      );
+
+      // Refresh #2 succeeds with 200 and inventory becomes available -> 0 residual alerts!
+      fireEvent.click(refreshButton);
+      await waitFor(() => expect(refreshAttempt).toBe(2));
+      await waitFor(() =>
+        expect(
+          document.querySelector(
+            '[data-speech-model="whisper-large-v3-turbo"]',
+          ),
+        ).not.toBeNull(),
+      );
+      expect(within(speechSection).queryAllByRole("alert")).toEqual([]);
+    }
+  });
+
+  it("reconciles owed Client B update when delayed overlapping read rejects with HTTP 503 while still suppressing cancelQueries restarts (R13 P3-2)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenant = "tenant-r13-p32-error-reconcile-and-cancel";
+    let serverSettings = makeVoiceSettings({
+      custom_vocabulary: ["Base"],
+      speech_provider: "cloud",
+    });
+    let getCount = 0;
+    let failNextGetWith503Deferred = false;
+    let rejectDelayedGet503: (() => void) | undefined;
+    let resolveDelayedGetOk: (() => void) | undefined;
+    let delayNextGetOk = false;
+    let resolveClientAPatch: (() => void) | undefined;
+
+    runtime.server
+      .on("GET", VOICE_POLICY_PATH, () =>
+        makeVoicePolicy({
+          active_speech_provider: "cloud",
+          local_speech_available: false,
+          local_speech_enabled: false,
+          local_speech_ready: false,
+        }),
+      )
+      .on("GET", VOICE_SETTINGS_PATH, () => {
+        getCount += 1;
+        if (failNextGetWith503Deferred) {
+          failNextGetWith503Deferred = false;
+          return new Promise<Response>((resolve) => {
+            rejectDelayedGet503 = () =>
+              resolve(
+                teamHubErrorResponse(
+                  503,
+                  "SERVICE_UNAVAILABLE",
+                  "Temporary read outage",
+                ),
+              );
+          });
+        }
+        if (delayNextGetOk) {
+          delayNextGetOk = false;
+          const staleSnapshot = {
+            ...serverSettings,
+            custom_vocabulary: [...(serverSettings.custom_vocabulary ?? [])],
+          };
+          return new Promise<VoiceSettingsWire>((resolve) => {
+            resolveDelayedGetOk = () => resolve(staleSnapshot);
+          });
+        }
+        return serverSettings;
+      })
+      .on("PATCH", VOICE_SETTINGS_PATH, ({ body }) => {
+        const next = {
+          ...serverSettings,
+          ...(body as Partial<VoiceSettingsWire>),
+        };
+        serverSettings = next;
+        return new Promise<VoiceSettingsWire>((resolve) => {
+          resolveClientAPatch = () => resolve(next);
+        });
+      });
+
+    const { queryClient: clientB } = renderVoiceSettingsPage(runtime, tenant);
+    expect(await screen.findByText("Base")).toBeVisible();
+    const queryKey = voiceSettingsQueryKey(tenant);
+    await waitFor(() =>
+      expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle"),
+    );
+
+    const clientA = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // Case A: Client A holds PATCH -> Client B completes overlapping read 1 ->
+    // Client B starts delayed read 2 -> Client A commits ["Base", "Alpha"] ->
+    // Read 2 settles with genuine HTTP 503 -> strictly 1 owed reconciliation GET runs and renders "Alpha"!
+    resolveClientAPatch = undefined;
+    const clientAWrite1 = enqueueVoiceSettingsMutation(
+      clientA,
+      tenant,
+      async ({ publishSettings }) => {
+        const resp = await runtime.client.api.PATCH(VOICE_SETTINGS_PATH, {
+          body: { custom_vocabulary: ["Base", "Alpha"] },
+          params: { path: { tenantId: tenant } },
+        });
+        await publishSettings(resp.data!);
+        return resp.data!;
+      },
+    );
+    await waitFor(() => expect(resolveClientAPatch).toBeDefined());
+
+    await clientB.refetchQueries({ queryKey });
+
+    failNextGetWith503Deferred = true;
+    rejectDelayedGet503 = undefined;
+    const failingRead2 = clientB
+      .refetchQueries({ queryKey })
+      .catch(() => undefined);
+    await waitFor(() => expect(rejectDelayedGet503).toBeDefined());
+    const getCountBefore503 = getCount;
+
+    resolveClientAPatch!();
+    await clientAWrite1;
+    expect(getCount).toBe(getCountBefore503);
+
+    rejectDelayedGet503!();
+    await failingRead2;
+
+    expect(await screen.findByText("Alpha")).toBeVisible();
+    await waitFor(() =>
+      expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle"),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(getCount - getCountBefore503).toBe(1);
+    expect(
+      clientB.getQueryData<VoiceSettingsWire>(queryKey)?.custom_vocabulary,
+    ).toEqual(["Base", "Alpha"]);
+    expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+
+    // Case B: Explicit cancelQueries (both default revert: true and revert: false)
+    // on delayed read 2 AFTER Client A commits MUST STILL trigger strictly 0 restarted GETs!
+    for (const revert of [true, false]) {
+      resolveClientAPatch = undefined;
+      const nextWord = revert ? "Beta" : "Gamma";
+      const nextVocab = [...(serverSettings.custom_vocabulary ?? []), nextWord];
+      const clientAWrite = enqueueVoiceSettingsMutation(
+        clientA,
+        tenant,
+        async ({ publishSettings }) => {
+          const resp = await runtime.client.api.PATCH(VOICE_SETTINGS_PATH, {
+            body: { custom_vocabulary: nextVocab },
+            params: { path: { tenantId: tenant } },
+          });
+          await publishSettings(resp.data!);
+          return resp.data!;
+        },
+      );
+      await waitFor(() => expect(resolveClientAPatch).toBeDefined());
+
+      await clientB.refetchQueries({ queryKey });
+      delayNextGetOk = true;
+      resolveDelayedGetOk = undefined;
+      const cancelledRead = clientB
+        .refetchQueries({ queryKey })
+        .catch(() => undefined);
+      await waitFor(() => expect(resolveDelayedGetOk).toBeDefined());
+
+      resolveClientAPatch!();
+      await clientAWrite;
+      const getCountBeforeCancel = getCount;
+
+      await clientB.cancelQueries({ queryKey }, { revert });
+      resolveDelayedGetOk!();
+      await cancelledRead;
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(getCount).toBe(getCountBeforeCancel);
+      expect(clientB.getQueryState(queryKey)?.fetchStatus).toBe("idle");
+      expect(getVoiceSettingsCoordinatorCountForTests()).toBe(0);
+    }
   });
 
   it("contains zero banned jargon or register violations in both English and zh-CN catalogs", () => {
