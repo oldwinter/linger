@@ -123,7 +123,8 @@ type agentLocalMediaModelsRequest struct {
 }
 
 func (a *App) listAgentLocalMediaModels(c *gin.Context) {
-	if _, _, ok := a.authorizeLocalMediaAgent(c); !ok {
+	_, scope, ok := a.authorizeLocalMediaAgent(c)
+	if !ok {
 		return
 	}
 	var req agentLocalMediaModelsRequest
@@ -137,9 +138,9 @@ func (a *App) listAgentLocalMediaModels(c *gin.Context) {
 		err    error
 	)
 	if strings.TrimSpace(req.OutputType) != "" {
-		result, err = a.localMediaService().ListModelsByType(c.Request.Context(), req.OutputType, req.Model)
+		result, err = a.localMediaService().ListModelsByType(c.Request.Context(), scope, req.OutputType, req.Model)
 	} else {
-		result, err = a.localMediaService().ListModels(c.Request.Context(), req.Model)
+		result, err = a.localMediaService().ListModels(c.Request.Context(), scope, req.Model)
 	}
 	if err != nil {
 		a.writeLocalMediaError(c, err)
@@ -425,7 +426,7 @@ func (a *App) writeLocalMediaError(c *gin.Context, err error) {
 		a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeOperationForbidden, msg)
 	case errors.Is(err, localmedia.ErrTooManyRequests):
 		a.writeAgentAPIError(c, http.StatusTooManyRequests, agentapi.AgentApiErrorCodeProviderRateLimited, msg)
-	case errors.Is(err, localmedia.ErrNotInstalled), errors.Is(err, localmedia.ErrUnavailable):
+	case errors.Is(err, localmedia.ErrNotInstalled), errors.Is(err, localmedia.ErrUnavailable), errors.Is(err, localmedia.ErrComputerMismatch):
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, agentapi.AgentApiErrorCodeDependencyUnavailable, msg)
 	default:
 		a.logger.Warn("local media relay failed", "error", err)

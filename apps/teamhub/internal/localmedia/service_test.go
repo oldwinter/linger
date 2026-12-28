@@ -80,9 +80,13 @@ func TestServiceRoundTripAndTenantIsolation(t *testing.T) {
 	}))
 	defer daemonSrv.Close()
 
-	// Exercise descriptor-file discovery.
+	// Exercise descriptor-file discovery bound to comp_1.
 	descPath := filepath.Join(t.TempDir(), "gateway.json")
-	descBytes, _ := json.Marshal(map[string]string{"url": daemonSrv.URL, "token": token})
+	descBytes, _ := json.Marshal(map[string]string{
+		"url":         daemonSrv.URL,
+		"token":       token,
+		"computer_id": "comp_1",
+	})
 	if err := os.WriteFile(descPath, descBytes, 0o600); err != nil {
 		t.Fatalf("write descriptor: %v", err)
 	}
@@ -92,17 +96,17 @@ func TestServiceRoundTripAndTenantIsolation(t *testing.T) {
 		HTTPClient:            daemonSrv.Client(),
 	})
 
-	models, err := svc.ListModels(t.Context(), "")
+	scopeA := OwnerScope{TenantID: "tenant_a", AgentID: "agent_a", ComputerID: "comp_1"}
+	scopeB := OwnerScope{TenantID: "tenant_b", AgentID: "agent_b", ComputerID: "comp_1"}
+	scopeSameTenantOtherAgent := OwnerScope{TenantID: "tenant_a", AgentID: "agent_other", ComputerID: "comp_1"}
+
+	models, err := svc.ListModels(t.Context(), scopeA, "")
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}
 	if !models.Available || !models.Installed || len(models.Models) != 2 || models.Models[0].UnitPrice != 0 {
 		t.Fatalf("unexpected ListModels response: %+v", models)
 	}
-
-	scopeA := OwnerScope{TenantID: "tenant_a", AgentID: "agent_a", ComputerID: "comp_1"}
-	scopeB := OwnerScope{TenantID: "tenant_b", AgentID: "agent_b", ComputerID: "comp_1"}
-	scopeSameTenantOtherAgent := OwnerScope{TenantID: "tenant_a", AgentID: "agent_other", ComputerID: "comp_1"}
 
 	job, err := svc.GenerateImage(t.Context(), scopeA, GenerateImageRequest{
 		Model:               PresetFlux2Klein4B,
@@ -143,7 +147,7 @@ func TestServiceRejectsNonLoopbackSSRFAndPropagatesNotInstalled(t *testing.T) {
 		GatewayURL:   "http://169.254.169.254:8080",
 		GatewayToken: "tok",
 	})
-	_, err := ssrfSvc.GenerateImage(t.Context(), OwnerScope{TenantID: "t1", AgentID: "a1"}, GenerateImageRequest{
+	_, err := ssrfSvc.GenerateImage(t.Context(), OwnerScope{TenantID: "t1", AgentID: "a1", ComputerID: "comp_1"}, GenerateImageRequest{
 		Model:  PresetFlux2Klein4B,
 		Prompt: "fox",
 	})
@@ -165,7 +169,7 @@ func TestServiceRejectsNonLoopbackSSRFAndPropagatesNotInstalled(t *testing.T) {
 		GatewayToken: "tok",
 		HTTPClient:   notInstalledSrv.Client(),
 	})
-	_, err = svc.GenerateImage(t.Context(), OwnerScope{TenantID: "t1", AgentID: "a1"}, GenerateImageRequest{
+	_, err = svc.GenerateImage(t.Context(), OwnerScope{TenantID: "t1", AgentID: "a1", ComputerID: "comp_1"}, GenerateImageRequest{
 		Model:  PresetZImageTurbo,
 		Prompt: "fox",
 	})
@@ -258,17 +262,17 @@ func TestServiceAsyncVideoJobLazyArtifactBindingAnd14BGuard(t *testing.T) {
 		HTTPClient:   daemonSrv.Client(),
 	})
 
+	scopeA := OwnerScope{TenantID: "tenant_a", AgentID: "agent_a", ComputerID: "comp_1"}
+	scopeB := OwnerScope{TenantID: "tenant_b", AgentID: "agent_b", ComputerID: "comp_1"}
+
 	// ListModelsByType("video") returns zero-cost Wan2.1-T2V-1.3B preset.
-	videoModels, err := svc.ListModelsByType(t.Context(), "video", "")
+	videoModels, err := svc.ListModelsByType(t.Context(), scopeA, "video", "")
 	if err != nil {
 		t.Fatalf("ListModelsByType(video): %v", err)
 	}
 	if !videoModels.Available || !videoModels.Installed || len(videoModels.Models) != 1 || videoModels.Models[0].ModelID != PresetWan21T2V13B || videoModels.Models[0].UnitPrice != 0 {
 		t.Fatalf("unexpected video models response: %+v", videoModels)
 	}
-
-	scopeA := OwnerScope{TenantID: "tenant_a", AgentID: "agent_a", ComputerID: "comp_1"}
-	scopeB := OwnerScope{TenantID: "tenant_b", AgentID: "agent_b", ComputerID: "comp_1"}
 
 	// 14B OOM model rejected with ErrBudgetExceeded.
 	if _, err := svc.GenerateVideo(t.Context(), scopeA, GenerateVideoRequest{
@@ -486,8 +490,8 @@ func TestServiceHardensPolyglotVideoOriginURLMultipartAndArtifactPathLeak(t *tes
 		GatewayURL:   "http://127.0.0.1:18080",
 		GatewayToken: "tok\r\nX-Injected: 1",
 	})
-	if _, _, err := badTokSvc.resolveGateway(); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("resolveGateway with CRLF token err = %v, want ErrUnavailable", err)
+	if _, _, err := badTokSvc.resolveGatewayForComputer("comp_1"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("resolveGatewayForComputer with CRLF token err = %v, want ErrUnavailable", err)
 	}
 
 	// 3. Multipart upload forwards disallow_soft_yield, uses matching filename extension,

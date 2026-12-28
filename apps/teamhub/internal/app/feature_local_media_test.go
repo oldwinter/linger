@@ -9,6 +9,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -497,4 +500,180 @@ func TestLocalMediaRoutesSecurityGuards(t *testing.T) {
 		t.Fatalf("busy status = %d, want 429 body=%s", busyRec.Code, busyRec.Body.String())
 	}
 	assertAgentAPIError(t, busyRec, agentapi.AgentApiErrorCodeProviderRateLimited)
+}
+
+func TestLocalMediaRoutesComputerBindingFailClosed(t *testing.T) {
+	t.Parallel()
+	const daemonToken = "daemon-binding-secret"
+	var upstreamCalls atomic.Int64
+	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+daemonToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"available": true,
+				"installed": true,
+				"video":     map[string]any{"installed": true, "running": false},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/local-media/images/generations":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(localmedia.JobResponse{
+				RequestID:   "limg_owner_a",
+				Model:       localmedia.PresetFlux2Klein4B,
+				Status:      "completed",
+				ArtifactID:  "lart_owner_a",
+				ContentType: "image/png",
+				SizeBytes:   len(testLocalMediaPNG),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/local-media/videos/generations":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(localmedia.JobResponse{
+				RequestID: "lvid_owner_a",
+				Modality:  "video",
+				Model:     localmedia.PresetWan21T2V13B,
+				Status:    "queued",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/jobs/limg_owner_a":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(localmedia.JobResponse{
+				RequestID:  "limg_owner_a",
+				Model:      localmedia.PresetFlux2Klein4B,
+				Status:     "completed",
+				ArtifactID: "lart_owner_a",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/artifacts/lart_owner_a":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testLocalMediaPNG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer daemonSrv.Close()
+
+	descPath := filepath.Join(t.TempDir(), "gateway.json")
+	writeDesc := func(doc map[string]string) {
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("marshal descriptor: %v", err)
+		}
+		if err := os.WriteFile(descPath, raw, 0o600); err != nil {
+			t.Fatalf("write descriptor: %v", err)
+		}
+	}
+	writeDesc(map[string]string{
+		"url":         daemonSrv.URL,
+		"token":       daemonToken,
+		"computer_id": "comp_owner_A",
+	})
+
+	authz := stubLocalMediaAuthorizer{
+		byToken: map[string]agentauth.Authorization{
+			"th_agent_owner_a": {
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_A",
+					AgentID:                  "agent_A",
+					AgentActorID:             "actor_A",
+					AgentType:                "anotherme",
+					UserArtifactOwnerActorID: "owner_A",
+				},
+			},
+			"th_agent_remote_b": {
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_B",
+					AgentID:                  "agent_B",
+					AgentActorID:             "actor_B",
+					AgentType:                "general",
+					UserArtifactOwnerActorID: "owner_B",
+				},
+			},
+		},
+	}
+
+	app := &App{
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		agentAuth: authz,
+		localMedia: localmedia.NewService(localmedia.Config{
+			GatewayDescriptorFile: descPath,
+			HTTPClient:            daemonSrv.Client(),
+		}),
+		localMediaPlacement: func(_ context.Context, _, agentActorID string) (string, string, error) {
+			if agentActorID == "actor_A" {
+				return "comp_owner_A", "owner_A", nil
+			}
+			return "comp_remote_B", "owner_B", nil
+		},
+	}
+
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("request_id", "req-local-media-binding-test") })
+	app.registerLocalMediaRoutes(engine)
+
+	// 1. Owner A on comp_owner_A succeeds on image generation and produces real job & artifact IDs.
+	genRec := httptest.NewRecorder()
+	genReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", bytes.NewReader([]byte(`{"prompt":"owner a lamp"}`)))
+	genReq.Header.Set("Authorization", "Bearer th_agent_owner_a")
+	genReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(genRec, genReq)
+	if genRec.Code != http.StatusOK {
+		t.Fatalf("owner A generate status = %d body=%s", genRec.Code, genRec.Body.String())
+	}
+	var ownerJob localmedia.JobResponse
+	if err := json.Unmarshal(genRec.Body.Bytes(), &ownerJob); err != nil {
+		t.Fatalf("decode owner A job: %v", err)
+	}
+
+	// 2. Remote B on comp_remote_B fails closed with 503 dependency_unavailable and 0 upstream calls
+	//    across ALL 5 local-media routes.
+	assertAllRoutesFailClosed := func(token string) {
+		t.Helper()
+		upstreamCalls.Store(0)
+		requests := []struct {
+			name   string
+			method string
+			path   string
+			body   string
+		}{
+			{"models_image", http.MethodPost, "/api/agent/v1/computer/local-media/models", `{"output_type":"image"}`},
+			{"models_video", http.MethodPost, "/api/agent/v1/computer/local-media/models", `{"output_type":"video"}`},
+			{"images", http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", `{"prompt":"probe"}`},
+			{"videos", http.MethodPost, "/api/agent/v1/computer/local-media/videos/generations", `{"model":"wan2.1-t2v-1.3b","prompt":"probe"}`},
+			{"jobs", http.MethodPost, "/api/agent/v1/computer/local-media/jobs/" + ownerJob.RequestID, ``},
+			{"artifacts", http.MethodGet, ownerJob.ArtifactPath, ``},
+		}
+		for _, tc := range requests {
+			var bodyReader io.Reader
+			if tc.body != "" {
+				bodyReader = bytes.NewReader([]byte(tc.body))
+			}
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(tc.method, tc.path, bodyReader)
+			req.Header.Set("Authorization", "Bearer "+token)
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s (%s) status = %d, want 503 body=%s", tc.name, token, rec.Code, rec.Body.String())
+			}
+			assertAgentAPIError(t, rec, agentapi.AgentApiErrorCodeDependencyUnavailable)
+		}
+		if got := upstreamCalls.Load(); got != 0 {
+			t.Fatalf("token %s triggered %d upstream calls on computer mismatch, want 0", token, got)
+		}
+	}
+
+	assertAllRoutesFailClosed("th_agent_remote_b")
+
+	// 3. Unbound descriptor (missing computer_id) fails closed even for owner A with 0 upstream calls.
+	writeDesc(map[string]string{
+		"url":   daemonSrv.URL,
+		"token": daemonToken,
+	})
+	assertAllRoutesFailClosed("th_agent_owner_a")
 }
