@@ -529,8 +529,16 @@ export function validateCrosscheckManifest(manifest, manifestDir) {
       if (typeof probe.description !== "string" || !probe.description.trim()) {
         errors.push(`${label} requires a non-empty description`);
       }
-      if (!Array.isArray(probe.steps) || probe.steps.length === 0) {
-        errors.push(`${label} requires a non-empty steps array`);
+      if (probe.skipPrefixCheck !== undefined) {
+        errors.push(
+          `${label}.skipPrefixCheck is forbidden; every negative probe must verify its untampered prefix`,
+        );
+      }
+      const renderedProbeSteps = [];
+      if (!Array.isArray(probe.steps) || probe.steps.length < 2) {
+        errors.push(
+          `${label} requires a steps array with at least 2 steps (an untampered prefix plus tampered step)`,
+        );
       } else {
         for (const [stepIdx, step] of probe.steps.entries()) {
           if (
@@ -543,7 +551,7 @@ export function validateCrosscheckManifest(manifest, manifestDir) {
             );
           } else {
             try {
-              renderTlaValue(step);
+              renderedProbeSteps.push(renderTlaValue(step));
             } catch (error) {
               errors.push(
                 `${label}.steps[${stepIdx}] is not TLA+-renderable: ${error instanceof Error ? error.message : String(error)}`,
@@ -560,6 +568,13 @@ export function validateCrosscheckManifest(manifest, manifestDir) {
           errors.push(
             `${label}.untamperedPrefixSteps must be a non-empty array when provided`,
           );
+        } else if (
+          Array.isArray(probe.steps) &&
+          probe.untamperedPrefixSteps.length >= probe.steps.length
+        ) {
+          errors.push(
+            `${label}.untamperedPrefixSteps must be a strict prefix shorter than steps (${probe.untamperedPrefixSteps.length} >= ${probe.steps.length})`,
+          );
         } else {
           for (const [stepIdx, step] of probe.untamperedPrefixSteps.entries()) {
             if (
@@ -572,7 +587,15 @@ export function validateCrosscheckManifest(manifest, manifestDir) {
               );
             } else {
               try {
-                renderTlaValue(step);
+                const renderedPrefixStep = renderTlaValue(step);
+                if (
+                  renderedProbeSteps.length === probe.steps.length &&
+                  renderedPrefixStep !== renderedProbeSteps[stepIdx]
+                ) {
+                  errors.push(
+                    `${label}.untamperedPrefixSteps[${stepIdx}] does not match steps[${stepIdx}] (substituted prefix is forbidden)`,
+                  );
+                }
               } catch (error) {
                 errors.push(
                   `${label}.untamperedPrefixSteps[${stepIdx}] is not TLA+-renderable: ${error instanceof Error ? error.message : String(error)}`,
@@ -744,28 +767,52 @@ export function evaluateTraceActionCoverage(
 /**
  * Builds the combined real-trace, negative-probe, and untampered-prefix job
  * list and fails closed if any two jobs would share the same normalized
- * workspace path. Every negative probe with an explicit untamperedPrefixSteps
- * array or >= 2 steps (unless skipPrefixCheck is true) receives a paired
- * negative_prefix job that must return AGREES.
+ * workspace path or if any negative probe lacks a valid strict untampered
+ * prefix (skipping or substituting a non-matching prefix is forbidden).
  */
 export function buildCrosscheckJobPlan(realTraces, negativeProbes) {
   const prefixJobs = [];
   for (const [idx, probe] of negativeProbes.entries()) {
-    if (probe.skipPrefixCheck === true) continue;
-    const prefixSteps = Array.isArray(probe.untamperedPrefixSteps)
-      ? probe.untamperedPrefixSteps
-      : Array.isArray(probe.steps) && probe.steps.length >= 2
-        ? probe.steps.slice(0, -1)
-        : null;
-    if (prefixSteps && prefixSteps.length > 0) {
-      prefixJobs.push({
-        kind: "negative_prefix",
-        name: probe.id,
-        description: `untampered prefix of ${probe.id}`,
-        runId: buildCrosscheckRunId("negative_prefix", idx + 1, probe.id),
-        steps: prefixSteps,
-      });
+    const probeLabel = probe?.id ?? `negativeProbes[${idx}]`;
+    if (probe.skipPrefixCheck !== undefined) {
+      throw new Error(
+        `Negative probe "${probeLabel}" sets forbidden skipPrefixCheck`,
+      );
     }
+    if (!Array.isArray(probe.steps) || probe.steps.length < 2) {
+      throw new Error(
+        `Negative probe "${probeLabel}" must have at least 2 steps to verify an untampered prefix`,
+      );
+    }
+    let prefixSteps;
+    if (probe.untamperedPrefixSteps !== undefined) {
+      if (
+        !Array.isArray(probe.untamperedPrefixSteps) ||
+        probe.untamperedPrefixSteps.length === 0 ||
+        probe.untamperedPrefixSteps.length >= probe.steps.length
+      ) {
+        throw new Error(
+          `Negative probe "${probeLabel}" has invalid untamperedPrefixSteps length`,
+        );
+      }
+      for (const [stepIdx, step] of probe.untamperedPrefixSteps.entries()) {
+        if (renderTlaValue(step) !== renderTlaValue(probe.steps[stepIdx])) {
+          throw new Error(
+            `Negative probe "${probeLabel}" untamperedPrefixSteps[${stepIdx}] does not match steps[${stepIdx}]`,
+          );
+        }
+      }
+      prefixSteps = probe.untamperedPrefixSteps;
+    } else {
+      prefixSteps = probe.steps.slice(0, -1);
+    }
+    prefixJobs.push({
+      kind: "negative_prefix",
+      name: probe.id,
+      description: `untampered prefix of ${probe.id}`,
+      runId: buildCrosscheckRunId("negative_prefix", idx + 1, probe.id),
+      steps: prefixSteps,
+    });
   }
 
   const jobs = [
@@ -1069,6 +1116,11 @@ export async function runCrosscheckSuite({
         );
       }
     }
+    if (prefixResults.length !== negativeResults.length) {
+      failureReasons.push(
+        `negative-probe-prefix count mismatch: verified ${prefixResults.length}, expected ${negativeResults.length}`,
+      );
+    }
     if (actionCoverage.missingRequired.length > 0) {
       failureReasons.push(
         `missing required crosscheck actions: ${actionCoverage.missingRequired.join(", ")}`,
@@ -1083,7 +1135,11 @@ export async function runCrosscheckSuite({
       );
     }
 
-    const hasHardError = errors > 0 || negativeErrors > 0 || prefixErrors > 0;
+    const hasHardError =
+      errors > 0 ||
+      negativeErrors > 0 ||
+      prefixErrors > 0 ||
+      prefixResults.length !== negativeResults.length;
     const hasDisagreement =
       disagrees > 0 ||
       negativeVacuous > 0 ||

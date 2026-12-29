@@ -4,63 +4,101 @@
   "mutations": [
     {
       "id": "post-review-toctou-gate-drop",
-      "description": "Drop liveRunCall gate re-check before Client.Execute (codex_communication.go:202) so turn/completed during review still sends a write POST",
+      "description": "Drop liveRunCall gate re-check on the reviewed post-review path (codex_communication.go:202) so turn/completed during review still enters Client.Execute (not masked by standard mode)",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "defaultCounterexample": true,
-      "expectedTraceActions": ["CallAdmit", "GateClose", "ClientSendHttp"],
+      "expectedTraceActions": [
+        "ExecPreReviewPass",
+        "ReviewerDispatch",
+        "GateClose",
+        "ReviewResolveAllow",
+        "PostCheckPass"
+      ],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"post_review\"\n  /\\ gateLive /\\ ~streamCancelled\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"post_review\"\n"
+          "find": "PostCheckPass ==\n  /\\ callPhase = \"post_review\"\n  /\\ gateLive /\\ ~streamCancelled\n",
+          "replace": "PostCheckPass ==\n  /\\ callPhase = \"post_review\"\n  /\\ (reviewMode = \"standard\" => (gateLive /\\ ~streamCancelled))\n"
         }
       ]
     },
     {
       "id": "post-review-toctou-denied-drop",
-      "description": "Drop op.runToolDenied.Load() re-check after PermissionReviewer.Review (codex_communication.go:202) so concurrent CLI decline still sends a write POST",
+      "description": "Drop op.runToolDenied.Load() re-check on the reviewed post-review path (codex_communication.go:202) so concurrent CLI decline during review still enters Client.Execute (not masked by standard mode)",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
       "expectedTraceActions": [
-        "CallAdmit",
+        "ExecPreReviewPass",
+        "ReviewerDispatch",
         "CliDeclineLatch",
-        "ClientSendHttp"
+        "ReviewResolveAllow",
+        "PostCheckPass"
       ],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"post_review\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"post_review\"\n  /\\ gateLive /\\ ~streamCancelled\n"
+          "find": "PostCheckPass ==\n  /\\ callPhase = \"post_review\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n",
+          "replace": "PostCheckPass ==\n  /\\ callPhase = \"post_review\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ (reviewMode = \"standard\" => ~runToolDenied)\n"
         }
       ]
     },
     {
       "id": "entry-denied-latch-review-drop",
-      "description": "Drop op.runToolDenied.Load() guard in ExecStartReview (codex_communication.go:177) so a denied run enters permission review",
+      "description": "Drop op.runToolDenied.Load() guard in ExecPreReviewPass (codex_communication.go:177) so a denied run enters permission review",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
+      "expectedTraceActions": ["CliDeclineLatch", "ExecPreReviewPass"],
       "replacements": [
         {
-          "find": "ExecStartReview ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n  /\\ ~runToolDenied\n",
-          "replace": "ExecStartReview ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n"
+          "find": "ExecPreReviewPass ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n  /\\ ~runToolDenied\n",
+          "replace": "ExecPreReviewPass ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n"
+        }
+      ]
+    },
+    {
+      "id": "entry-denied-latch-standard-drop",
+      "description": "Drop op.runToolDenied.Load() guard in ExecStandardToPostCheck (codex_communication.go:177) so a denied standard-mode run advances to post_review",
+      "expectedViolation": "ZeroWriteAfterDeniedLatch",
+      "expectedTraceActions": ["CliDeclineLatch", "ExecStandardToPostCheck"],
+      "replacements": [
+        {
+          "find": "ExecStandardToPostCheck ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"standard\"\n  /\\ ~runToolDenied\n",
+          "replace": "ExecStandardToPostCheck ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"standard\"\n"
         }
       ]
     },
     {
       "id": "grant-validity-guard-drop",
-      "description": "Drop Client.once grant validity check (client.go:115) so an expired or Renew-revoked grant still sends a write POST",
+      "description": "Drop Client.once grant validity check (client.go:115) so an expired or Renew-revoked grant passes ClientAcquireGrant",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
+      "expectedTraceActions": ["PostCheckPass", "ClientAcquireGrant"],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"post_review\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n  /\\ grantState = \"valid\"\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"post_review\"\n  /\\ gateLive /\\ ~streamCancelled\n  /\\ ~runToolDenied\n"
+          "find": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~streamCancelled\n  /\\ grantState = \"valid\"\n",
+          "replace": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~streamCancelled\n"
+        }
+      ]
+    },
+    {
+      "id": "http-dispatch-ctx-guard-drop",
+      "description": "Drop streamCtx cancellation check in ClientSendHttp (client.go:123,132) so a cancelled streamCtx still dispatches a write HTTP POST",
+      "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
+      "expectedTraceActions": [
+        "ClientAcquireGrant",
+        "StreamCancel",
+        "ClientSendHttp"
+      ],
+      "replacements": [
+        {
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~streamCancelled\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n"
         }
       ]
     },
     {
       "id": "uncertain-write-review-guard-drop",
-      "description": "Drop op.runWriteUncertain guard in ExecStartReview (codex_communication.go:181) so a second write enters permission review after an uncertain write",
+      "description": "Drop op.runWriteUncertain guard in ExecPreReviewPass (codex_communication.go:181) so a second write enters permission review after an uncertain write",
       "expectedViolation": "ReceiptOnlyAfterUncertainWrite",
       "replacements": [
         {
-          "find": "ExecStartReview ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n  /\\ ~runToolDenied\n  /\\ (callAction = \"write\" => ~runWriteUncertain)\n",
-          "replace": "ExecStartReview ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n  /\\ ~runToolDenied\n"
+          "find": "ExecPreReviewPass ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n  /\\ ~runToolDenied\n  /\\ (callAction = \"write\" => (callDigest \\in WriteDigests /\\ ~runWriteUncertain))\n",
+          "replace": "ExecPreReviewPass ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n  /\\ ~runToolDenied\n  /\\ (callAction = \"write\" => callDigest \\in WriteDigests)\n"
         }
       ]
     },
@@ -70,30 +108,31 @@
       "expectedViolation": "ReceiptOnlyAfterUncertainWrite",
       "replacements": [
         {
-          "find": "ExecStandardToPostCheck ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"standard\"\n  /\\ ~runToolDenied\n  /\\ (callAction = \"write\" => ~runWriteUncertain)\n",
-          "replace": "ExecStandardToPostCheck ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"standard\"\n  /\\ ~runToolDenied\n"
+          "find": "ExecStandardToPostCheck ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"standard\"\n  /\\ ~runToolDenied\n  /\\ (callAction = \"write\" => (callDigest \\in WriteDigests /\\ ~runWriteUncertain))\n",
+          "replace": "ExecStandardToPostCheck ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"standard\"\n  /\\ ~runToolDenied\n  /\\ (callAction = \"write\" => callDigest \\in WriteDigests)\n"
         }
       ]
     },
     {
       "id": "write-body-replay-on-unknown",
-      "description": "Loop uncertain write responses back to post_review instead of write_receipt_check so ClientSendHttp replays the write body (violates client.go:89-99 no-replay rule)",
+      "description": "Loop uncertain write responses back to client_entering instead of write_receipt_check so Client.Execute re-invokes Client.once and replays the write body (violates client.go:89-99 no-replay rule)",
       "expectedViolation": "NoWriteBodyReplayAndDigestExactReceipt",
       "expectedTraceActions": [
         "ClientSendHttp",
         "WriteHttpUncertain",
+        "ClientAcquireGrant",
         "ClientSendHttp"
       ],
       "replacements": [
         {
           "find": "  /\\ callPhase' = \"write_receipt_check\"\n",
-          "replace": "  /\\ callPhase' = \"post_review\"\n"
+          "replace": "  /\\ callPhase' = \"client_entering\"\n"
         }
       ]
     },
     {
       "id": "weak-receipt-digest-match",
-      "description": "Drop exact SHA-256 digest equality in ReceiptHttpConfirmed (client.go:96-99, service.go:108-114) so a competing writer digest falsely confirms this write",
+      "description": "Drop exact SHA-256 digest equality in ReceiptHttpConfirmed (client.go:96-99, service.go:119-123) so a competing writer digest falsely confirms this write",
       "expectedViolation": "NoWriteBodyReplayAndDigestExactReceipt",
       "expectedTraceActions": ["CompetingSlotCommit", "ReceiptHttpConfirmed"],
       "replacements": [
@@ -107,7 +146,10 @@
       "id": "needs-approval-poisons-denied-latch",
       "description": "Set runToolDenied on permission.NeedsApproval (violating codex_communication.go:155-160 retryability)",
       "expectedViolation": "NeedsApprovalPreservesRetryability",
-      "expectedTraceActions": ["ExecStartReview", "ReviewResolveNeedsApproval"],
+      "expectedTraceActions": [
+        "ReviewerDispatch",
+        "ReviewResolveNeedsApproval"
+      ],
       "replacements": [
         {
           "find": "ReviewResolveNeedsApproval ==\n  /\\ callPhase = \"reviewing\"\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ runToolDenied' = runToolDenied\n",

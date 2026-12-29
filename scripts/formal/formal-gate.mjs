@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -276,7 +276,12 @@ export function parseCrosscheckOutput(output) {
   };
 }
 
-export function validateCrosscheckResult(model, result, expectedToolVersion) {
+export function validateCrosscheckResult(
+  model,
+  result,
+  expectedToolVersion,
+  crosscheckManifest = null,
+) {
   const errors = [];
   if (result.exitCode !== 0) {
     errors.push(
@@ -350,7 +355,22 @@ export function validateCrosscheckResult(model, result, expectedToolVersion) {
     }
   }
   const prefixes = report.negativeProbePrefixes;
-  if (prefixes && Number.isSafeInteger(prefixes.total) && prefixes.total > 0) {
+  if (
+    !prefixes ||
+    typeof prefixes !== "object" ||
+    !Number.isSafeInteger(prefixes.total)
+  ) {
+    errors.push("missing negativeProbePrefixes untampered-prefix results");
+  } else {
+    if (
+      neg &&
+      Number.isSafeInteger(neg.total) &&
+      prefixes.total !== neg.total
+    ) {
+      errors.push(
+        `negative probe untampered-prefix count mismatch: got ${prefixes.total}, expected ${neg.total}`,
+      );
+    }
     if (prefixes.agreed !== prefixes.total) {
       errors.push(
         `only ${prefixes.agreed ?? 0}/${prefixes.total} negative probe untampered prefixes agreed`,
@@ -367,8 +387,68 @@ export function validateCrosscheckResult(model, result, expectedToolVersion) {
       );
     }
   }
+  let effectiveManifest = crosscheckManifest;
+  if (
+    !effectiveManifest &&
+    typeof model?.crosscheck?.manifest === "string" &&
+    model.crosscheck.manifest.trim()
+  ) {
+    const manifestPath = path.resolve(ROOT, model.crosscheck.manifest);
+    if (existsSync(manifestPath)) {
+      try {
+        effectiveManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      } catch (error) {
+        errors.push(
+          `invalid crosscheck manifest JSON (${model.crosscheck.manifest}): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+  const requiredActions = Array.isArray(effectiveManifest?.requiredActions)
+    ? effectiveManifest.requiredActions
+    : Array.isArray(model?.crosscheck?.requiredActions)
+      ? model.crosscheck.requiredActions
+      : [];
+  const minDistinctRequired = Number.isSafeInteger(
+    effectiveManifest?.minDistinctActionsCovered,
+  )
+    ? effectiveManifest.minDistinctActionsCovered
+    : Number.isSafeInteger(model?.crosscheck?.minDistinctActionsCovered)
+      ? model.crosscheck.minDistinctActionsCovered
+      : null;
+  const requiresActionCoverage =
+    requiredActions.length > 0 || minDistinctRequired !== null;
   const cov = report.actionCoverage;
-  if (cov && typeof cov === "object" && cov.ok === false) {
+  if (requiresActionCoverage) {
+    if (!cov || typeof cov !== "object") {
+      errors.push(
+        "missing required crosscheck actionCoverage metadata (manifest enforces action coverage)",
+      );
+    } else {
+      if (cov.ok !== true) {
+        errors.push(
+          `crosscheck action coverage failed (distinct=${cov.distinctCovered ?? 0}, missing=${Array.isArray(cov.missingRequired) ? cov.missingRequired.join(",") : "unknown"})`,
+        );
+      }
+      if (
+        requiredActions.length > 0 &&
+        cov.requiredTotal !== requiredActions.length
+      ) {
+        errors.push(
+          `crosscheck action coverage requiredTotal mismatch: got ${cov.requiredTotal ?? "missing"}, expected ${requiredActions.length}`,
+        );
+      }
+      if (
+        minDistinctRequired !== null &&
+        (!Number.isSafeInteger(cov.distinctCovered) ||
+          cov.distinctCovered < minDistinctRequired)
+      ) {
+        errors.push(
+          `crosscheck distinct action coverage too low: got ${cov.distinctCovered ?? "missing"}, expected >= ${minDistinctRequired}`,
+        );
+      }
+    }
+  } else if (cov && typeof cov === "object" && cov.ok === false) {
     errors.push(
       `crosscheck action coverage failed (distinct=${cov.distinctCovered ?? 0}, missing=${Array.isArray(cov.missingRequired) ? cov.missingRequired.join(",") : "unknown"})`,
     );
@@ -509,13 +589,33 @@ async function runModelMutations(model) {
 
 async function runModelCrosscheck(model, expectedToolVersion) {
   const command = createCrosscheckCommand(model);
+  let crosscheckManifest = null;
+  const manifestErrors = [];
+  if (model.crosscheck?.manifest) {
+    const manifestPath = path.resolve(ROOT, model.crosscheck.manifest);
+    try {
+      crosscheckManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch (error) {
+      manifestErrors.push(
+        `cannot read crosscheck manifest (${model.crosscheck.manifest}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   const child = await spawnAsync(command);
   const result = {
     ...parseCrosscheckOutput(child.output),
     exitCode: child.exitCode,
     error: child.error,
   };
-  const errors = validateCrosscheckResult(model, result, expectedToolVersion);
+  const errors = [
+    ...manifestErrors,
+    ...validateCrosscheckResult(
+      model,
+      result,
+      expectedToolVersion,
+      crosscheckManifest,
+    ),
+  ];
   return { command, output: child.output, result, errors };
 }
 
@@ -603,6 +703,8 @@ export async function runFormalGate({
         disagrees: summary?.disagrees ?? 0,
         errorsCount: summary?.errors ?? 0,
         negativeProbes: summary?.negativeProbes ?? null,
+        negativeProbePrefixes: summary?.negativeProbePrefixes ?? null,
+        actionCoverage: summary?.actionCoverage ?? null,
         durationMs: summary?.durationMs ?? null,
         recorderDurationMs: summary?.recorderDurationMs ?? null,
         replayDurationMs: summary?.replayDurationMs ?? null,

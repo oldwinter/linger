@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
@@ -43,20 +46,62 @@ func (h *formalTraceHarness) drainToolOutputIfAny() {
 	}
 }
 
-func (h *formalTraceHarness) observedCallDigest(call codexRunCall, act string) string {
-	if act != "write" {
-		return "none"
+// observedCallDigest returns the canonical digest label ("d1"/"d2") only when
+// call.request() parses a valid write payload; invalid payloads and status
+// calls report "none" (never a fabricated default digest).
+func (h *formalTraceHarness) observedCallDigest(call codexRunCall, act string) (runcommunication.Request, bool, string) {
+	req, ok := call.request()
+	if !ok || act != "write" {
+		return req, ok, "none"
 	}
-	if req, ok := call.request(); ok {
-		if raw, err := json.Marshal(req); err == nil {
-			sum := sha256.Sum256(raw)
-			if label, found := h.digestByCanonicalHex[hex.EncodeToString(sum[:])]; found {
-				return label
-			}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return req, false, "none"
+	}
+	sum := sha256.Sum256(raw)
+	label, found := h.digestByCanonicalHex[hex.EncodeToString(sum[:])]
+	if !found {
+		h.t.Fatalf("unexpected valid write digest for %+v", req)
+	}
+	return req, true, label
+}
+
+// verifyReviewEntry binds the real permission.Requester input payload observed
+// at Reviewer.Review (reviewer.go:328) directly against the admitted call.
+func (h *formalTraceHarness) verifyReviewEntry(entry formalReviewEntry, call codexRunCall, expectedReq runcommunication.Request, callDigest string) {
+	h.t.Helper()
+	if entry.id == "" {
+		h.t.Fatal("permission review entry missing review id")
+	}
+	if entry.payload["kind"] != "permission_review" {
+		h.t.Fatalf("unexpected review payload kind: %v", entry.payload["kind"])
+	}
+	actionObj, ok := entry.payload["action"].(map[string]any)
+	if !ok {
+		h.t.Fatalf("review payload missing action object: %+v", entry.payload)
+	}
+	if actionObj["runtime"] != "codex" || actionObj["surface"] != "connected_app" || actionObj["tool"] != call.Tool {
+		h.t.Fatalf("review action metadata mismatch: got %+v, want tool=%q", actionObj, call.Tool)
+	}
+	rawInput, ok := actionObj["input"].(string)
+	if !ok {
+		h.t.Fatalf("review action input is not a JSON string: %T", actionObj["input"])
+	}
+	var gotReq runcommunication.Request
+	if err := json.Unmarshal([]byte(rawInput), &gotReq); err != nil {
+		h.t.Fatalf("unmarshal review action input: %v", err)
+	}
+	if gotReq.Action != expectedReq.Action || gotReq.Text != expectedReq.Text ||
+		gotReq.Receipt != expectedReq.Receipt || gotReq.Digest != expectedReq.Digest ||
+		!slices.Equal(gotReq.Options, expectedReq.Options) {
+		h.t.Fatalf("review request input mismatch: got %+v, want %+v", gotReq, expectedReq)
+	}
+	if callDigest != "none" {
+		sum := sha256.Sum256([]byte(rawInput))
+		if hex.EncodeToString(sum[:]) != h.canonicalHexByDigest[callDigest] {
+			h.t.Fatalf("review input digest mismatch for %s", callDigest)
 		}
 	}
-	// Invalid write payload still carries a canonical digest slot ("d1") for CallAdmit.
-	return "d1"
 }
 
 func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
@@ -70,8 +115,7 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 	if rawAction == "status" {
 		stepAction = "status"
 	}
-	_, reqValid := call.request()
-	callDigest := h.observedCallDigest(call, stepAction)
+	expectedReq, reqValid, callDigest := h.observedCallDigest(call, stepAction)
 
 	h.srvMu.Lock()
 	h.activePlan = p
@@ -100,7 +144,6 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 		reviewCh = h.requester.entered
 	}
 
-	// Wait strictly on real runtime signals: Requester.Request, httptest arrival, or runToolResult return.
 	timer := time.NewTimer(formalChanTimeout)
 	defer timer.Stop()
 	select {
@@ -108,10 +151,13 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 		if ev, ok := h.tryPopToolCallEvent(); !ok || ev.Kind != EventToolCall {
 			h.t.Fatal("expected EventToolCall before Requester.Request")
 		}
+		h.verifyReviewEntry(entry, call, expectedReq, callDigest)
 		h.recordAdmit(stepAction, callDigest, preCall)
+		h.callPhase = "review_entering"
+		h.recordAtSnapshot("ExecPreReviewPass", "", "", nil, "", preCall)
 		h.callPhase = "reviewing"
-		h.record("ExecStartReview", "", "", nil, "")
-		return h.observeReviewing(p, call, entry, done)
+		h.record("ReviewerDispatch", "", "", nil, "")
+		return h.observeReviewing(p, call, expectedReq, entry, done)
 
 	case arr := <-h.httpArrived:
 		if ev, ok := h.tryPopToolCallEvent(); !ok || ev.Kind != EventToolCall {
@@ -120,7 +166,11 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 		h.recordAdmit(stepAction, callDigest, preCall)
 		h.callPhase = "post_review"
 		h.recordAtSnapshot("ExecStandardToPostCheck", "", "", nil, "", preCall)
-		return h.observeHTTPDispatched(p, arr, done)
+		h.callPhase = "client_entering"
+		h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preCall)
+		h.callPhase = "client_dispatching"
+		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", preCall)
+		return h.observeHTTPDispatched(p, expectedReq, arr, done)
 
 	case res := <-done:
 		_, emittedCall := h.tryPopToolCallEvent()
@@ -128,23 +178,13 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 		if !emittedCall && res.state == runcommunication.Unknown && h.op.streamCtx.Err() != nil {
 			// Real op.emit(EventToolCall) overflowed op.queue and cancelled streamCtx
 			// between L138 (liveRunCall) and L189 (reviewer.Review -> reviewer.go:315).
-			h.callCount++
-			h.writesAtCallStart, h.receiptsAtCallStart = preCall.writes, preCall.receipts
-			h.callPhase, h.callAction, h.callDigest = "admitted", stepAction, callDigest
-			h.lastResult, h.lastResultAction, h.lastWriteDigest = "none", "none", "none"
-			h.steps = append(h.steps, formalTraceStep{
-				Action: "CallAdmit", StepAction: stepAction, Digest: callDigest,
-				ReviewMode: h.reviewMode, GateLive: true, StreamCancelled: false,
-				GrantState: h.grantState, RenewCount: h.renewCount,
-				SlotDigest: h.slot(), InflightWriteDigest: h.inflightWriteDigest,
-				RunToolDenied: preCall.denied, RunWriteUncertain: preCall.uncertain,
-				UnrelatedDeclineSeen: h.unrelatedDeclineSeen,
-				CallCount:            h.callCount, CallPhase: "admitted", CallAction: stepAction, CallDigest: callDigest,
-				HTTPWritePosts: preCall.writes, HTTPReceiptPosts: preCall.receipts,
-				ReviewCount: preCall.reviews, WritesAtCallStart: preCall.writes, ReceiptsAtCallStart: preCall.receipts,
-				LastResult: "none", LastResultAction: "none", LastWriteDigest: "none",
-			})
-			h.record("StreamCancel", "", "", nil, "")
+			h.recordAdmit(stepAction, callDigest, preCall)
+			postCancel := h.captureSnapshot()
+			postCancel.denied = preCall.denied
+			postCancel.uncertain = preCall.uncertain
+			h.recordAtSnapshot("StreamCancel", "", "", nil, "", postCancel)
+			h.callPhase = "review_entering"
+			h.recordAtSnapshot("ExecPreReviewPass", "", "", nil, "", postCancel)
 			h.settleIdleFromResult(res, stepAction, callDigest, "ExecReviewCtxCancelled")
 			return res
 		}
@@ -172,6 +212,8 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 			if !h.op.liveRunCall(call) || preCall.denied {
 				h.settleIdleFromResult(res, stepAction, callDigest, "PostCheckRejectGateOrDenied")
 			} else {
+				h.callPhase = "client_entering"
+				h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preCall)
 				h.settleIdleFromResult(res, stepAction, callDigest, "ClientRejectGrantInvalid")
 			}
 		default:
@@ -217,13 +259,16 @@ func (h *formalTraceHarness) settleIdleFromResult(res runToolResult, stepAction,
 	h.record(actionName, "", "", nil, "")
 }
 
-func (h *formalTraceHarness) observeReviewing(p callPlan, call codexRunCall, entry formalReviewEntry, done <-chan runToolResult) runToolResult {
+func (h *formalTraceHarness) observeReviewing(p callPlan, call codexRunCall, expectedReq runcommunication.Request, entry formalReviewEntry, done <-chan runToolResult) runToolResult {
 	stepAction, callDigest := h.callAction, h.callDigest
 	if p.reviewHold != nil {
 		p.reviewHold(h)
 	}
 	if p.reviewVerdict == "" || h.op.streamCtx.Err() != nil {
-		_ = recvWithin(h.t, h.requester.forgotten, "Reviewer.Forget on timeout or stream cancel")
+		forgotID := recvWithin(h.t, h.requester.forgotten, "Reviewer.Forget on timeout or stream cancel")
+		if forgotID != entry.id {
+			h.t.Fatalf("Reviewer.Forget id mismatch: got %q, want %q", forgotID, entry.id)
+		}
 		res := recvWithin(h.t, done, "runToolResult after review timeout/cancel")
 		h.drainToolOutputIfAny()
 		if res.state != runcommunication.Unknown {
@@ -234,7 +279,8 @@ func (h *formalTraceHarness) observeReviewing(p callPlan, call codexRunCall, ent
 	}
 
 	preResolve := h.captureSnapshot()
-	verdict := permission.Verdict{Decision: p.reviewVerdict, Message: string(p.reviewVerdict)}
+	sentMsg := fmt.Sprintf("verdict:%s:%s", p.reviewVerdict, entry.id)
+	verdict := permission.Verdict{Decision: p.reviewVerdict, Message: sentMsg}
 	raw, err := json.Marshal(verdict)
 	if err != nil {
 		h.t.Fatalf("marshal verdict: %v", err)
@@ -243,51 +289,76 @@ func (h *formalTraceHarness) observeReviewing(p callPlan, call codexRunCall, ent
 		h.t.Fatalf("respond verdict: %v", err)
 	}
 
-	if verdict.Decision != permission.Allow {
-		res := recvWithin(h.t, done, "runToolResult after non-Allow verdict")
-		h.drainToolOutputIfAny()
-		switch {
-		case res.state == runcommunication.Denied && res.needsApproval:
-			h.settleIdleFromResult(res, stepAction, callDigest, "ReviewResolveNeedsApproval")
-		case res.state == runcommunication.Denied:
-			h.settleIdleFromResult(res, stepAction, callDigest, "ReviewResolveDeny")
-		default:
-			h.settleIdleFromResult(res, stepAction, callDigest, "ReviewResolveUnavailable")
-		}
-		return res
-	}
-
-	// Observed Allow -> transition to post_review, then observe real HTTP dispatch vs post-check rejection.
-	h.callPhase = "post_review"
-	h.recordAtSnapshot("ReviewResolveAllow", "", "", nil, "", preResolve)
-
+	// Wait strictly on real runtime outcomes (either HTTP arrival after Allow, or runToolResult settlement).
 	timer := time.NewTimer(formalChanTimeout)
 	defer timer.Stop()
 	select {
 	case arr := <-h.httpArrived:
-		return h.observeHTTPDispatched(p, arr, done)
+		if verdict.Decision != permission.Allow {
+			h.t.Fatalf("unexpected HTTP dispatch after non-Allow verdict %q", verdict.Decision)
+		}
+		h.callPhase = "post_review"
+		h.recordAtSnapshot("ReviewResolveAllow", "", "", nil, "", preResolve)
+		h.callPhase = "client_entering"
+		h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preResolve)
+		h.callPhase = "client_dispatching"
+		h.recordAtSnapshot("ClientAcquireGrant", "", "", nil, "", preResolve)
+		return h.observeHTTPDispatched(p, expectedReq, arr, done)
+
 	case res := <-done:
 		h.drainToolOutputIfAny()
+		if verdict.Decision != permission.Allow {
+			if res.message != sentMsg {
+				h.t.Fatalf("review verdict message not preserved in runToolResult: got %q, want %q", res.message, sentMsg)
+			}
+			switch {
+			case verdict.Decision == permission.NeedsApproval && res.state == runcommunication.Denied && res.needsApproval:
+				h.settleIdleFromResult(res, stepAction, callDigest, "ReviewResolveNeedsApproval")
+			case verdict.Decision == permission.Deny && res.state == runcommunication.Denied && !res.needsApproval:
+				h.settleIdleFromResult(res, stepAction, callDigest, "ReviewResolveDeny")
+			case verdict.Decision == permission.Unavailable && res.state == runcommunication.Unknown:
+				h.settleIdleFromResult(res, stepAction, callDigest, "ReviewResolveUnavailable")
+			default:
+				h.t.Fatalf("runToolResult %+v disagreed with delivered verdict %q", res, verdict.Decision)
+			}
+			return res
+		}
+		// Verdict was Allow, yet no HTTP request left -> rejected at L202 or Client.once L115.
 		if res.state != runcommunication.Denied {
 			h.t.Fatalf("post-review rejection expected Denied, got %+v", res)
 		}
-		if !h.op.liveRunCall(call) || preResolve.denied {
+		h.callPhase = "post_review"
+		h.recordAtSnapshot("ReviewResolveAllow", "", "", nil, "", preResolve)
+		if !preResolve.gateLive || preResolve.streamCancelled || preResolve.denied {
 			h.settleIdleFromResult(res, stepAction, callDigest, "PostCheckRejectGateOrDenied")
 		} else {
+			h.callPhase = "client_entering"
+			h.recordAtSnapshot("PostCheckPass", "", "", nil, "", preResolve)
 			h.settleIdleFromResult(res, stepAction, callDigest, "ClientRejectGrantInvalid")
 		}
 		return res
+
 	case <-timer.C:
-		h.t.Fatal("timed out waiting for HTTP arrival or post-review rejection")
+		h.t.Fatal("timed out waiting for HTTP arrival or runToolResult after verdict")
 		return runToolResult{}
 	}
 }
 
-func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, arr formalHTTPArrival, done <-chan runToolResult) runToolResult {
+func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runcommunication.Request, arr formalHTTPArrival, done <-chan runToolResult) runToolResult {
 	stepAction, callDigest := h.callAction, h.callDigest
+	if arr.reqAction != expectedReq.Action {
+		h.t.Fatalf("HTTP request action mismatch: got %q, want %q", arr.reqAction, expectedReq.Action)
+	}
 	if arr.kind == "write" {
+		if arr.reqDigestLabel != callDigest || arr.reqDigestHex != h.canonicalHexByDigest[callDigest] {
+			h.t.Fatalf("write HTTP digest mismatch: got label=%q hex=%q, want label=%q", arr.reqDigestLabel, arr.reqDigestHex, callDigest)
+		}
 		h.callPhase = "write_inflight"
 	} else {
+		if arr.kind != "status" || arr.reqReceipt != expectedReq.Receipt || arr.reqDigestHex != "" {
+			h.t.Fatalf("explicit status HTTP mismatch: got kind=%q receipt=%q digest=%q, want receipt=%q",
+				arr.kind, arr.reqReceipt, arr.reqDigestHex, expectedReq.Receipt)
+		}
 		h.callPhase = "status_inflight"
 	}
 	h.record("ClientSendHttp", "", "", nil, "")
@@ -301,19 +372,21 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, arr formalHTTPArr
 	if obs.kind == "status" {
 		res := recvWithin(h.t, done, "runToolResult after status HTTP")
 		h.drainToolOutputIfAny()
-		switch res.state {
-		case runcommunication.Confirmed:
+		switch {
+		case obs.statusCode == http.StatusOK && obs.respState == "confirmed" && res.state == runcommunication.Confirmed:
 			h.settleIdleFromResult(res, "status", "none", "StatusHttpConfirmed")
-		case runcommunication.Denied:
+		case isHTTPDeniedStatus(obs.statusCode) && res.state == runcommunication.Denied:
 			h.settleIdleFromResult(res, "status", "none", "StatusHttpDenied")
-		case runcommunication.Conflict:
+		case obs.statusCode == http.StatusConflict && res.state == runcommunication.Conflict:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "conflict", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "conflict")
-		default:
+		case (obs.statusCode != http.StatusOK || obs.respState != "confirmed") && res.state == runcommunication.Unknown:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "unknown", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "unknown")
+		default:
+			h.t.Fatalf("status HTTP observation %+v disagreed with result %+v", obs, res)
 		}
 		return res
 	}
@@ -324,8 +397,14 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, arr formalHTTPArr
 	defer timer.Stop()
 	select {
 	case recArr := <-h.httpArrived:
-		if recArr.kind != "receipt" {
-			h.t.Fatalf("expected receipt HTTP POST, got %q", recArr.kind)
+		if recArr.kind != "receipt" || recArr.reqAction != "status" ||
+			recArr.reqReceipt != arr.reqAction || recArr.reqDigestHex != arr.reqDigestHex ||
+			recArr.reqDigestLabel != arr.reqDigestLabel {
+			h.t.Fatalf("automatic receipt lookup mismatch: got %+v, want receipt=%q digest=%q (%q)",
+				recArr, arr.reqAction, arr.reqDigestHex, arr.reqDigestLabel)
+		}
+		if obs.statusCode == http.StatusOK && obs.respState == "confirmed" {
+			h.t.Fatalf("unexpected automatic receipt after confirmed write HTTP %+v", obs)
 		}
 		committed := obs.committed
 		if !committed && obs.slotAfter == "none" {
@@ -333,8 +412,6 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, arr formalHTTPArr
 		} else if committed {
 			h.inflightWriteDigest = "none"
 		}
-		// Record WriteHttpUncertain using the receipt count immediately prior to recArr,
-		// then ReceiptSendHttp with the live counter after recArr arrived.
 		preReceipt := h.captureSnapshot()
 		preReceipt.receipts = int(h.httpReceipts.Load()) - 1
 		h.callPhase = "write_receipt_check"
@@ -350,28 +427,40 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, arr formalHTTPArr
 		res := recvWithin(h.t, done, "runToolResult after receipt HTTP")
 		h.drainToolOutputIfAny()
 
-		if res.state == runcommunication.Confirmed {
+		switch {
+		case recObs.statusCode == http.StatusOK && recObs.respState == "confirmed" &&
+			recObs.slotBefore == recObs.reqDigestLabel && res.state == runcommunication.Confirmed:
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptHttpConfirmed")
-		} else if recObs.slotBefore != recObs.reqDigestLabel {
+		case recObs.slotBefore != recObs.reqDigestLabel && res.state == runcommunication.Unknown:
+			if recObs.statusCode == http.StatusOK && recObs.respState != "unknown" {
+				h.t.Fatalf("unexpected receipt OK response on digest mismatch: %+v", recObs)
+			}
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptHttpMismatchOrEmpty")
-		} else {
+		case recObs.slotBefore == recObs.reqDigestLabel && recObs.statusCode != http.StatusOK &&
+			res.state == runcommunication.Unknown:
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptHttpTransportError")
+		default:
+			h.t.Fatalf("receipt HTTP observation %+v disagreed with result %+v", recObs, res)
 		}
 		return res
 
 	case res := <-done:
 		h.drainToolOutputIfAny()
-		switch res.state {
-		case runcommunication.Confirmed:
+		switch {
+		case obs.statusCode == http.StatusOK && obs.respState == "confirmed" &&
+			obs.committed && res.state == runcommunication.Confirmed:
 			if h.inflightWriteDigest == callDigest {
 				h.inflightWriteDigest = "none"
 			}
 			h.settleIdleFromResult(res, stepAction, callDigest, "WriteHttpConfirmed")
-		case runcommunication.Denied:
+		case isHTTPDeniedStatus(obs.statusCode) && res.state == runcommunication.Denied:
 			h.settleIdleFromResult(res, stepAction, callDigest, "WriteHttpDenied")
-		case runcommunication.Conflict:
+		case obs.statusCode == http.StatusConflict && res.state == runcommunication.Conflict:
 			h.settleIdleFromResult(res, stepAction, callDigest, "WriteHttpConflict")
-		default:
+		case (obs.statusCode == 0 || obs.statusCode == http.StatusServiceUnavailable ||
+			obs.statusCode == http.StatusTemporaryRedirect ||
+			(obs.statusCode == http.StatusOK && obs.respState != "confirmed")) &&
+			res.state == runcommunication.Unknown:
 			committed := obs.committed
 			if !committed && obs.slotAfter == "none" {
 				h.inflightWriteDigest = callDigest
@@ -381,6 +470,8 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, arr formalHTTPArr
 			h.callPhase = "write_receipt_check"
 			h.record("WriteHttpUncertain", "", "", &committed, "")
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptSkipInvalidCtxOrGrant")
+		default:
+			h.t.Fatalf("write HTTP observation %+v disagreed with result %+v", obs, res)
 		}
 		return res
 
@@ -424,207 +515,240 @@ func TestRunCommunicationFormalTrace(t *testing.T) {
 	outDir := os.Getenv("RUN_COMM_FORMAL_TRACE_DIR")
 	if outDir == "" {
 		outDir = t.TempDir()
-	} else if err := os.MkdirAll(outDir, 0o755); err != nil {
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", outDir, err)
 	}
+
 	curated := []struct {
 		name string
-		fn   func(*testing.T) *formalTraceHarness
+		fn   func(*testing.T) []formalTraceStep
 	}{
-		{"01_reviewed_write_d1_confirmed", func(t *testing.T) *formalTraceHarness {
+		{"01_reviewed_write_d1_confirmed", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
 			h.record("Quiescent", "", "", nil, "")
-			return h
+			return h.steps
 		}},
-		{"02_standard_write_d2_confirmed", func(t *testing.T) *formalTraceHarness {
+		{"02_standard_write_d2_confirmed", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "standard", 0, 0)
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
 			h.record("Quiescent", "", "", nil, "")
-			return h
+			return h.steps
 		}},
-		{"03_reviewed_deny_latches", func(t *testing.T) *formalTraceHarness {
+		{"03_reviewed_deny_latches", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(wCall("d1", permission.Deny, "confirmed", false, "match"))
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
 			h.runCall(sCall(permission.Allow, "match"))
-			return h
+			return h.steps
 		}},
-		{"04_cli_decline_vs_unrelated_decline", func(t *testing.T) *formalTraceHarness {
+		{"04_cli_decline_vs_unrelated_decline", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.unrelatedCliDecline()
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
 			h.cliDecline()
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"05_toctou_cli_decline_in_review", func(t *testing.T) *formalTraceHarness {
+		{"05_toctou_cli_decline_in_review", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			c := wCall("d1", permission.Allow, "confirmed", false, "match")
 			c.reviewHold = (*formalTraceHarness).cliDecline
 			h.runCall(c)
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"06_toctou_gate_close_in_review", func(t *testing.T) *formalTraceHarness {
+		{"06_toctou_gate_close_in_review", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			c := wCall("d1", permission.Allow, "confirmed", false, "match")
 			c.reviewHold = (*formalTraceHarness).gateClose
 			h.runCall(c)
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"07_toctou_stream_cancel_in_review", func(t *testing.T) *formalTraceHarness {
+		{"07_toctou_stream_cancel_in_review", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			c := wCall("d1", permission.Allow, "confirmed", false, "match")
 			c.reviewHold = (*formalTraceHarness).streamCancel
 			h.runCall(c)
 			h.runCall(sCall(permission.Allow, "match"))
-			return h
+			return h.steps
 		}},
-		{"08_toctou_grant_expire_in_review", func(t *testing.T) *formalTraceHarness {
-			h := newFormalTraceHarness(t, "reviewed", 0, 2*time.Millisecond)
-			c := wCall("d1", permission.Allow, "confirmed", false, "match")
-			c.reviewHold = (*formalTraceHarness).grantExpire
-			h.runCall(c)
-			return h
+		{"08_toctou_grant_expire_in_review", func(t *testing.T) []formalTraceStep {
+			var steps []formalTraceStep
+			synctest.Test(t, func(t *testing.T) {
+				h := newFormalTraceHarnessSynctest(t, "reviewed", 10*time.Minute, time.Minute)
+				c := wCall("d1", permission.Allow, "confirmed", false, "match")
+				c.reviewHold = (*formalTraceHarness).grantExpire
+				h.runCall(c)
+				steps = h.steps
+			})
+			return steps
 		}},
-		{"09_toctou_renew_fail_in_review", func(t *testing.T) *formalTraceHarness {
+		{"09_toctou_renew_fail_in_review", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			c := wCall("d1", permission.Allow, "confirmed", false, "match")
 			c.reviewHold = func(h *formalTraceHarness) { h.renewFail(0) }
 			h.runCall(c)
-			return h
+			return h.steps
 		}},
-		{"10_renew_fail_then_success", func(t *testing.T) *formalTraceHarness {
+		{"10_renew_fail_then_success", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.renewFail(1)
 			h.renewSuccess()
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"11_needs_approval_retry_confirmed", func(t *testing.T) *formalTraceHarness {
+		{"11_needs_approval_retry_confirmed", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(wCall("d1", permission.NeedsApproval, "confirmed", false, "match"))
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"12_needs_approval_then_deny", func(t *testing.T) *formalTraceHarness {
+		{"12_needs_approval_then_deny", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(wCall("d1", permission.NeedsApproval, "confirmed", false, "match"))
 			h.runCall(wCall("d2", permission.Deny, "confirmed", false, "match"))
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"13_reviewer_timeout_uncertain", func(t *testing.T) *formalTraceHarness {
-			h := newFormalTraceHarness(t, "reviewed", 5*time.Millisecond, 0)
-			c := wCall("d1", "", "confirmed", false, "match")
-			h.runCall(c)
-			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
-			h.runCall(sCall(permission.Allow, "match"))
-			return h
+		{"13_reviewer_timeout_uncertain", func(t *testing.T) []formalTraceStep {
+			var steps []formalTraceStep
+			synctest.Test(t, func(t *testing.T) {
+				h := newFormalTraceHarnessSynctest(t, "reviewed", 10*time.Second, time.Hour)
+				h.runCall(wCall("d1", "", "confirmed", false, "match"))
+				h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+				steps = h.steps
+			})
+			return steps
 		}},
-		{"14_write_503_committed_d2_digest_ok", func(t *testing.T) *formalTraceHarness {
+		{"14_write_503_committed_d2_digest_ok", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(wCall("d2", permission.Allow, "503", true, "match"))
-			return h
+			return h.steps
 		}},
-		{"15_write_307_no_replay_empty_mismatch", func(t *testing.T) *formalTraceHarness {
+		{"15_write_307_no_replay_empty_mismatch", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(wCall("d1", permission.Allow, "307", false, "match"))
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"16_competing_d2_blocks_d1_digest_receipt", func(t *testing.T) *formalTraceHarness {
+		{"16_competing_d2_blocks_d1_digest_receipt", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "standard", 0, 0)
 			h.competingCommit("d2")
 			h.runCall(wCall("d1", permission.Allow, "truncated", false, "match"))
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"17_write_d1_then_d2_conflict_and_status", func(t *testing.T) *formalTraceHarness {
+		{"17_write_d1_then_d2_conflict_and_status", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
 			h.runCall(sCall(permission.Allow, "match"))
-			return h
+			return h.steps
 		}},
-		{"18_write_503_committed_receipt_503_error", func(t *testing.T) *formalTraceHarness {
+		{"18_write_503_committed_receipt_503_error", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(wCall("d1", permission.Allow, "503", true, "503"))
 			h.runCall(sCall(permission.Allow, "match"))
-			return h
+			return h.steps
 		}},
-		{"19_write_503_late_commit_status", func(t *testing.T) *formalTraceHarness {
+		{"19_write_503_late_commit_status", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "standard", 0, 0)
 			h.runCall(wCall("d1", permission.Allow, "503", false, "match"))
 			h.lateCommit()
 			h.runCall(sCall(permission.Allow, "match"))
-			return h
+			return h.steps
 		}},
-		{"20_uncertain_skip_receipt_renew_fail", func(t *testing.T) *formalTraceHarness {
+		{"20_uncertain_skip_receipt_renew_fail", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "standard", 0, 0)
 			c := wCall("d1", permission.Allow, "503", true, "match")
 			c.inFlight = func(h *formalTraceHarness) { h.renewFail(2) }
 			h.runCall(c)
 			h.renewSuccess()
 			h.runCall(sCall(permission.Allow, "match"))
-			return h
+			return h.steps
 		}},
-		{"21_uncertain_skip_receipt_cancel", func(t *testing.T) *formalTraceHarness {
+		{"21_uncertain_skip_receipt_cancel", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			c := wCall("d1", permission.Allow, "503", false, "match")
 			c.inFlight = (*formalTraceHarness).streamCancel
 			h.runCall(c)
-			return h
+			return h.steps
 		}},
-		{"22_write_403_denied_latches", func(t *testing.T) *formalTraceHarness {
+		{"22_write_403_denied_latches", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "standard", 0, 0)
 			h.runCall(wCall("d1", permission.Allow, "denied", false, "match"))
 			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
 			h.runCall(sCall(permission.Allow, "match"))
-			return h
+			return h.steps
 		}},
-		{"23_invalid_payload_latches", func(t *testing.T) *formalTraceHarness {
+		{"23_invalid_payload_latches", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(callPlan{tool: "teamhub_run_reply", arguments: `{"text":"NO_REPLY"}`})
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"24_gate_closed_early_reject", func(t *testing.T) *formalTraceHarness {
+		{"24_gate_closed_early_reject", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.gateClose()
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
 			h.runCall(sCall(permission.Allow, "match"))
-			return h
+			return h.steps
 		}},
-		{"25_standard_status_nonconfirm_grant_denied", func(t *testing.T) *formalTraceHarness {
-			h := newFormalTraceHarness(t, "standard", 0, 2*time.Millisecond)
-			h.runCall(sCall(permission.Allow, "unknown"))
-			h.runCall(sCall(permission.Allow, "conflict"))
-			h.grantExpire()
-			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
-			h.renewSuccess()
-			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
-			return h
+		{"25_standard_grant_expire_and_renew", func(t *testing.T) []formalTraceStep {
+			var steps []formalTraceStep
+			synctest.Test(t, func(t *testing.T) {
+				h := newFormalTraceHarnessSynctest(t, "standard", 0, time.Minute)
+				h.grantExpire()
+				h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
+				h.renewSuccess()
+				h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+				steps = h.steps
+			})
+			return steps
 		}},
-		{"26_status_403_denied_latches", func(t *testing.T) *formalTraceHarness {
+		{"26_status_403_denied_latches", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			h.runCall(sCall(permission.Allow, "denied"))
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
-			return h
+			return h.steps
 		}},
-		{"27_emit_overflow_cancels_before_review", func(t *testing.T) *formalTraceHarness {
+		{"27_emit_overflow_cancels_before_review", func(t *testing.T) []formalTraceStep {
 			h := newFormalTraceHarness(t, "reviewed", 0, 0)
 			c := wCall("d1", permission.Allow, "confirmed", false, "match")
 			c.overflowQueueOnAdmit = true
 			h.runCall(c)
-			return h
+			return h.steps
+		}},
+		{"28_standard_status_nonconfirm", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "standard", 0, 0)
+			h.runCall(sCall(permission.Allow, "unknown"))
+			h.runCall(sCall(permission.Allow, "conflict"))
+			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
+			return h.steps
+		}},
+		{"29_review_unavailable_then_status", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "reviewed", 0, 0)
+			h.runCall(wCall("d1", permission.Unavailable, "confirmed", false, "match"))
+			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+			h.runCall(sCall(permission.Allow, "match"))
+			return h.steps
+		}},
+		{"30_invalid_status_payload_latches", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "standard", 0, 0)
+			h.runCall(callPlan{tool: "teamhub_run_status", arguments: `{"receipt":"invalid"}`})
+			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
+			return h.steps
 		}},
 	}
 	for _, tc := range curated {
-		t.Run(tc.name, func(t *testing.T) { tc.fn(t).writeJSONL(outDir, tc.name) })
+		t.Run(tc.name, func(t *testing.T) {
+			steps := tc.fn(t)
+			writeStepsJSONL(t, outDir, tc.name, steps)
+		})
 	}
 	for idx := 1; idx <= 16; idx++ {
 		name := fmt.Sprintf("%02d_rand_%02d", len(curated)+idx, idx)
@@ -644,6 +768,21 @@ func TestRunCommunicationFormalTrace(t *testing.T) {
 			}
 			h.writeJSONL(outDir, name)
 		})
+	}
+}
+
+func writeStepsJSONL(t *testing.T, dir, name string, steps []formalTraceStep) {
+	t.Helper()
+	f, err := os.Create(filepath.Join(dir, name+".jsonl"))
+	if err != nil {
+		t.Fatalf("create trace %s: %v", name, err)
+	}
+	defer f.Close()
+	enc := json.NewEncoder(f)
+	for _, s := range steps {
+		if err := enc.Encode(s); err != nil {
+			t.Fatalf("encode %s: %v", name, err)
+		}
 	}
 }
 

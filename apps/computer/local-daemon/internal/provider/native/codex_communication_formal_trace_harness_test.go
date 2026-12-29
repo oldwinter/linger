@@ -26,7 +26,7 @@ const (
 	formalTraceTextD2   = "Explicit verified public answer beta"
 	formalTraceThreadID = "thread-formal"
 	formalTraceTurnID   = "turn-formal"
-	formalChanTimeout   = 5 * time.Second
+	formalChanTimeout   = 60 * time.Second
 )
 
 type formalTraceStep struct {
@@ -70,6 +70,8 @@ type callPlan struct {
 }
 
 type formalReviewEntry struct {
+	id      string
+	payload map[string]any
 	respond func(json.RawMessage) error
 }
 
@@ -79,9 +81,9 @@ type formalMockRequester struct {
 	forgotten chan string
 }
 
-func (r *formalMockRequester) Request(_ string, _ map[string]any, respond func(json.RawMessage) error) error {
+func (r *formalMockRequester) Request(id string, payload map[string]any, respond func(json.RawMessage) error) error {
 	r.count.Add(1)
-	sendWithin(r.entered, formalReviewEntry{respond: respond}, formalChanTimeout)
+	sendWithin(r.entered, formalReviewEntry{id: id, payload: payload, respond: respond}, formalChanTimeout)
 	return nil
 }
 
@@ -91,9 +93,12 @@ func (r *formalMockRequester) Forget(id string) {
 
 type observedHTTP struct {
 	kind           string // "write", "receipt", "status"
+	reqAction      string // "reply", "progress", "decision", "status"
+	reqReceipt     string // target action for "status"/"receipt"
 	reqDigestLabel string // "d1", "d2", or "none"
 	reqDigestHex   string
 	statusCode     int
+	respState      string // "confirmed", "unknown", "ok", "truncated", or ""
 	committed      bool
 	slotBefore     string
 	slotAfter      string
@@ -101,20 +106,39 @@ type observedHTTP struct {
 
 type formalHTTPArrival struct {
 	kind           string
+	reqAction      string
+	reqReceipt     string
 	reqDigestLabel string
 	reqDigestHex   string
 	unblock        chan struct{}
 	done           chan observedHTTP
 }
 
+type runtimeSnapshot struct {
+	gateLive             bool
+	streamCancelled      bool
+	grantState           string
+	renewCount           int
+	slotDigest           string
+	inflightWriteDigest  string
+	denied               bool
+	uncertain            bool
+	unrelatedDeclineSeen bool
+	writes               int
+	receipts             int
+	reviews              int
+}
+
 type formalTraceHarness struct {
 	t                      *testing.T
 	reviewMode, grantState string
 	standard               bool
+	useSynctest            bool
 	tokenTTL               time.Duration
 	expiresAt              time.Time
 
 	hub       *httptest.Server
+	hubURL    string
 	client    *runcommunication.Client
 	tokenReq  clicredential.RunTokenRequest
 	proc      *codexProcess
@@ -160,6 +184,16 @@ func canonicalWriteDigestHex(text string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+func isHTTPDeniedStatus(code int) bool {
+	switch code {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusBadRequest,
+		http.StatusNotFound, http.StatusMethodNotAllowed:
+		return true
+	default:
+		return false
+	}
+}
+
 func sendWithin[T any](ch chan<- T, v T, timeout time.Duration) bool {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -187,6 +221,16 @@ func recvWithin[T any](t *testing.T, ch <-chan T, label string) T {
 
 func newFormalTraceHarness(t *testing.T, reviewMode string, reviewTimeout, tokenTTL time.Duration) *formalTraceHarness {
 	t.Helper()
+	return newFormalTraceHarnessOpts(t, reviewMode, reviewTimeout, tokenTTL, true, false)
+}
+
+func newFormalTraceHarnessSynctest(t *testing.T, reviewMode string, reviewTimeout, tokenTTL time.Duration) *formalTraceHarness {
+	t.Helper()
+	return newFormalTraceHarnessOpts(t, reviewMode, reviewTimeout, tokenTTL, false, true)
+}
+
+func newFormalTraceHarnessOpts(t *testing.T, reviewMode string, reviewTimeout, tokenTTL time.Duration, withHTTP, useSynctest bool) *formalTraceHarness {
+	t.Helper()
 	hexD1, err := canonicalWriteDigestHex(formalTraceTextD1)
 	if err != nil {
 		t.Fatalf("hash d1: %v", err)
@@ -200,10 +244,11 @@ func newFormalTraceHarness(t *testing.T, reviewMode string, reviewTimeout, token
 	}
 
 	h := &formalTraceHarness{
-		t:          t,
-		reviewMode: reviewMode,
-		standard:   reviewMode == "standard",
-		tokenTTL:   tokenTTL,
+		t:           t,
+		reviewMode:  reviewMode,
+		standard:    reviewMode == "standard",
+		useSynctest: useSynctest,
+		tokenTTL:    tokenTTL,
 		tokenReq: clicredential.RunTokenRequest{
 			TenantID: "tenant-formal", AgentID: "agent-formal", RunID: "run-formal",
 			ContextKind: "room", ContextID: "room-formal", PolicyMode: "default",
@@ -222,19 +267,25 @@ func newFormalTraceHarness(t *testing.T, reviewMode string, reviewTimeout, token
 		lastWriteDigest:      "none",
 	}
 
-	// Build unstarted server first so tokenReq and digest tables are published
-	// strictly before any HTTP handler goroutine can run.
-	h.hub = httptest.NewUnstartedServer(http.HandlerFunc(h.handleTeamHub))
-	h.hub.Start()
-	t.Cleanup(func() {
-		h.hub.Close()
-		h.protocolViolationErrMu.Lock()
-		msg := h.protocolViolationErr
-		h.protocolViolationErrMu.Unlock()
-		if msg != "" {
-			t.Errorf("server protocol violation: %s", msg)
-		}
-	})
+	if withHTTP {
+		// Build unstarted server first so tokenReq and digest tables are published
+		// strictly before any HTTP handler goroutine can run.
+		h.hub = httptest.NewUnstartedServer(http.HandlerFunc(h.handleTeamHub))
+		h.hub.Start()
+		h.hubURL = h.hub.URL
+		t.Cleanup(func() {
+			h.hub.Close()
+			h.protocolViolationErrMu.Lock()
+			msg := h.protocolViolationErr
+			h.protocolViolationErrMu.Unlock()
+			if msg != "" {
+				t.Errorf("server protocol violation: %s", msg)
+			}
+		})
+	} else {
+		// Synctest scenarios prove zero-HTTP rejection/timeout paths with virtual time.
+		h.hubURL = "http://127.0.0.1:1"
+	}
 
 	issued := h.validToken()
 	h.expiresAt = issued.ExpiresAt
@@ -250,7 +301,7 @@ func newFormalTraceHarness(t *testing.T, reviewMode string, reviewTimeout, token
 			forgotten: make(chan string, 4),
 		}
 		if reviewTimeout <= 0 {
-			reviewTimeout = formalChanTimeout
+			reviewTimeout = 10 * time.Minute
 		}
 		spec.PermissionReviewer = &permission.Reviewer{
 			Requester:   h.requester,
@@ -274,7 +325,6 @@ func newFormalTraceHarness(t *testing.T, reviewMode string, reviewTimeout, token
 	n := &codexNotification{}
 	n.Turn.ID = formalTraceTurnID
 	h.op.turnStarted(n)
-	// Drain the initial turn/started status event from op.queue so only tool events remain.
 	h.drainNonToolEvents()
 	t.Cleanup(func() { h.op.cancelStream(nil); h.op.closeStream() })
 	return h
@@ -285,7 +335,6 @@ func (h *formalTraceHarness) drainNonToolEvents() {
 		select {
 		case ev := <-h.op.queue:
 			if ev.event.Kind == EventToolCall || ev.event.Kind == EventToolOutput {
-				// Re-enqueue is not needed because turn/started only emits EventStatus.
 				return
 			}
 		default:
@@ -311,7 +360,7 @@ func (h *formalTraceHarness) validToken() clicredential.IssuedRunToken {
 		AccessToken: "th_run_synthetic.formaltrace", CommunicationGrant: "grant-formal-synthetic",
 		CommunicationStandard: h.standard, RunID: h.tokenReq.RunID, ContextKind: h.tokenReq.ContextKind,
 		ContextID: h.tokenReq.ContextID, PolicyMode: h.tokenReq.PolicyMode, ExpiresAt: time.Now().Add(ttl),
-		Profile: clicredential.Profile{TenantID: h.tokenReq.TenantID, AgentID: h.tokenReq.AgentID, URL: h.hub.URL},
+		Profile: clicredential.Profile{TenantID: h.tokenReq.TenantID, AgentID: h.tokenReq.AgentID, URL: h.hubURL},
 	}
 }
 
@@ -341,6 +390,10 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 	reqDigestLabel := "none"
 	reqDigestHex := ""
 	if req.Action == "status" {
+		if req.Text != "" || len(req.Options) != 0 ||
+			(req.Receipt != "reply" && req.Receipt != "progress" && req.Receipt != "decision") {
+			h.noteServerViolation(fmt.Sprintf("invalid status request payload: %+v", req))
+		}
 		h.httpReceipts.Add(1)
 		if req.Digest != "" {
 			kind = "receipt"
@@ -354,6 +407,9 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 			kind = "status"
 		}
 	} else {
+		if req.Receipt != "" || req.Digest != "" {
+			h.noteServerViolation(fmt.Sprintf("write request carried receipt/digest fields: %+v", req))
+		}
 		h.httpWrites.Add(1)
 		canonicalRaw, mErr := json.Marshal(req)
 		if mErr == nil {
@@ -370,7 +426,9 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 	unblock := make(chan struct{})
 	done := make(chan observedHTTP, 1)
 	if !sendWithin(h.httpArrived, formalHTTPArrival{
-		kind: kind, reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex, unblock: unblock, done: done,
+		kind: kind, reqAction: req.Action, reqReceipt: req.Receipt,
+		reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex,
+		unblock: unblock, done: done,
 	}, formalChanTimeout) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -383,8 +441,9 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 		slotNow := h.slotDigest
 		h.srvMu.Unlock()
 		sendWithin(done, observedHTTP{
-			kind: kind, reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex,
-			statusCode: 0, committed: false, slotBefore: slotNow, slotAfter: slotNow,
+			kind: kind, reqAction: req.Action, reqReceipt: req.Receipt,
+			reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex,
+			statusCode: 0, respState: "", committed: false, slotBefore: slotNow, slotAfter: slotNow,
 		}, formalChanTimeout)
 		return
 	}
@@ -393,7 +452,8 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 	p := h.activePlan
 	slotBefore := h.slotDigest
 	obs := observedHTTP{
-		kind: kind, reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex,
+		kind: kind, reqAction: req.Action, reqReceipt: req.Receipt,
+		reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex,
 		slotBefore: slotBefore, slotAfter: slotBefore,
 	}
 
@@ -406,7 +466,7 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 				w.WriteHeader(http.StatusConflict)
 			} else {
 				h.slotDigest, h.slotHex = reqDigestLabel, reqDigestHex
-				obs.committed, obs.statusCode, obs.slotAfter = true, http.StatusOK, h.slotDigest
+				obs.committed, obs.statusCode, obs.respState, obs.slotAfter = true, http.StatusOK, "confirmed", h.slotDigest
 				_, _ = io.WriteString(w, `{"state":"confirmed"}`)
 			}
 		case "denied":
@@ -429,10 +489,10 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 				w.Header().Set("Location", "/redirect-ignored")
 				w.WriteHeader(http.StatusTemporaryRedirect)
 			case "truncated":
-				obs.statusCode = http.StatusOK
+				obs.statusCode, obs.respState = http.StatusOK, "truncated"
 				_, _ = io.WriteString(w, "{")
 			case "badstate":
-				obs.statusCode = http.StatusOK
+				obs.statusCode, obs.respState = http.StatusOK, "ok"
 				_, _ = io.WriteString(w, `{"state":"ok"}`)
 			}
 		default:
@@ -450,8 +510,10 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 		default:
 			obs.statusCode = http.StatusOK
 			if h.slotHex != "" && req.Digest == h.slotHex {
+				obs.respState = "confirmed"
 				_, _ = io.WriteString(w, `{"state":"confirmed"}`)
 			} else {
+				obs.respState = "unknown"
 				_, _ = io.WriteString(w, `{"state":"unknown"}`)
 			}
 		}
@@ -469,8 +531,10 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 		default:
 			obs.statusCode = http.StatusOK
 			if h.slotHex != "" {
+				obs.respState = "confirmed"
 				_, _ = io.WriteString(w, `{"state":"confirmed"}`)
 			} else {
+				obs.respState = "unknown"
 				_, _ = io.WriteString(w, `{"state":"unknown"}`)
 			}
 		}
@@ -502,35 +566,34 @@ func (h *formalTraceHarness) reviews() int {
 	return int(h.requester.count.Load())
 }
 
-type runtimeSnapshot struct {
-	denied    bool
-	uncertain bool
-	writes    int
-	receipts  int
-	reviews   int
-}
-
 func (h *formalTraceHarness) captureSnapshot() runtimeSnapshot {
 	if h.callPhase == "idle" {
 		h.syncUncertainIdle()
 	}
 	return runtimeSnapshot{
-		denied:    h.op.runToolDenied.Load(),
-		uncertain: h.runWriteUncertain,
-		writes:    int(h.httpWrites.Load()),
-		receipts:  int(h.httpReceipts.Load()),
-		reviews:   h.reviews(),
+		gateLive:             h.op.liveRunCall(h.probeCall()),
+		streamCancelled:      h.op.streamCtx.Err() != nil,
+		grantState:           h.grantState,
+		renewCount:           h.renewCount,
+		slotDigest:           h.slot(),
+		inflightWriteDigest:  h.inflightWriteDigest,
+		denied:               h.op.runToolDenied.Load(),
+		uncertain:            h.runWriteUncertain,
+		unrelatedDeclineSeen: h.unrelatedDeclineSeen,
+		writes:               int(h.httpWrites.Load()),
+		receipts:             int(h.httpReceipts.Load()),
+		reviews:              h.reviews(),
 	}
 }
 
 func (h *formalTraceHarness) recordAtSnapshot(action, stepAction, digest string, committed *bool, httpState string, snap runtimeSnapshot) {
 	h.steps = append(h.steps, formalTraceStep{
 		Action: action, StepAction: stepAction, Digest: digest, Committed: committed, HTTPState: httpState,
-		ReviewMode: h.reviewMode, GateLive: h.op.liveRunCall(h.probeCall()),
-		StreamCancelled: h.op.streamCtx.Err() != nil, GrantState: h.grantState, RenewCount: h.renewCount,
-		SlotDigest: h.slot(), InflightWriteDigest: h.inflightWriteDigest,
+		ReviewMode: h.reviewMode, GateLive: snap.gateLive,
+		StreamCancelled: snap.streamCancelled, GrantState: snap.grantState, RenewCount: snap.renewCount,
+		SlotDigest: snap.slotDigest, InflightWriteDigest: snap.inflightWriteDigest,
 		RunToolDenied: snap.denied, RunWriteUncertain: snap.uncertain,
-		UnrelatedDeclineSeen: h.unrelatedDeclineSeen,
+		UnrelatedDeclineSeen: snap.unrelatedDeclineSeen,
 		CallCount:            h.callCount, CallPhase: h.callPhase, CallAction: h.callAction, CallDigest: h.callDigest,
 		HTTPWritePosts: snap.writes, HTTPReceiptPosts: snap.receipts,
 		ReviewCount: snap.reviews, WritesAtCallStart: h.writesAtCallStart, ReceiptsAtCallStart: h.receiptsAtCallStart,
@@ -591,23 +654,17 @@ func (h *formalTraceHarness) grantExpire() {
 	if h.grantState != "valid" {
 		return
 	}
-	// Deterministically wait until real wall clock strictly passes h.expiresAt
-	// using a bounded timer (zero fixed time.Sleep assumptions).
-	deadline := time.NewTimer(formalChanTimeout)
-	defer deadline.Stop()
-	for !time.Now().After(h.expiresAt) {
-		rem := time.Until(h.expiresAt) + time.Millisecond
-		if rem < time.Millisecond {
-			rem = time.Millisecond
-		}
-		step := time.NewTimer(rem)
-		select {
-		case <-step.C:
-		case <-deadline.C:
-			step.Stop()
-			h.t.Fatal("timed out waiting for token expiry")
-		}
-		step.Stop()
+	if !h.useSynctest {
+		h.t.Fatal("grantExpire requires a testing/synctest virtual-clock bubble (zero wall-clock polling)")
+	}
+	// Inside testing/synctest.Test, time.Sleep advances the virtual clock
+	// deterministically past h.expiresAt in 0ms real time.
+	advance := time.Until(h.expiresAt) + time.Second
+	if advance > 0 {
+		time.Sleep(advance)
+	}
+	if time.Now().Before(h.expiresAt) {
+		h.t.Fatal("virtual clock failed to advance past token expiry")
 	}
 	h.grantState = "expired"
 	h.record("GrantExpire", "", "", nil, "")
