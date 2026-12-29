@@ -103,21 +103,30 @@ type closer interface {
 	CloseIdleConnections()
 }
 
+type defaultTransportGuardConfig struct {
+	ledger *networkactivity.Ledger
+	source string
+	kind   string
+}
+
 var (
-	enabledFlag     atomic.Bool
-	stateGeneration atomic.Uint64
-	blockedCount    atomic.Int64
-	stateMu         sync.RWMutex
-	instanceIDStr   string
-	updatedAtStr    string
-	sourceStr       string
-	stateFilePath   string
-	listeners       = map[uint64]func(bool){}
-	nextListener    uint64
-	transports      = map[closer]struct{}{}
-	weakTransports  = map[weak.Pointer[http.Transport]]struct{}{}
-	loopbackPool    = newLoopbackTransport()
-	defaultOnce     sync.Once
+	enabledFlag         atomic.Bool
+	stateGeneration     atomic.Uint64
+	blockedCount        atomic.Int64
+	stateMu             sync.RWMutex
+	instanceIDStr       string
+	updatedAtStr        string
+	sourceStr           string
+	stateFilePath       string
+	listeners           = map[uint64]func(bool){}
+	nextListener        uint64
+	transports          = map[closer]struct{}{}
+	weakTransports      = map[weak.Pointer[http.Transport]]struct{}{}
+	loopbackPool        = newLoopbackTransport()
+	defaultOnce         sync.Once
+	defaultGuardConfig  atomic.Pointer[defaultTransportGuardConfig]
+	defaultGuardApplied atomic.Bool
+	defaultTransportRef *http.Transport
 )
 
 func newInstanceID() string {
@@ -138,6 +147,21 @@ func init() {
 		}
 		return CheckURL(req.URL.String()) != nil
 	})
+	defaultGuardConfig.Store(&defaultTransportGuardConfig{
+		source: "sync",
+		kind:   "unknown",
+	})
+	installDefaultTransportGuardOnInit()
+}
+
+func installDefaultTransportGuardOnInit() {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		dt.Proxy = WrapProxy(dt.Proxy)
+		dt.DialContext = wrapDefaultTransportDialContext(dt.DialContext)
+		RegisterTransport(dt)
+		defaultTransportRef = dt
+		defaultGuardApplied.Store(true)
+	}
 }
 
 func newLoopbackTransport() *http.Transport {
@@ -642,18 +666,94 @@ func GuardTransportInPlace(tr *http.Transport, ledger *networkactivity.Ledger, s
 	return tr
 }
 
-// InstallDefaultTransportGuard hardens http.DefaultTransport in place exactly
-// once per process while preserving its concrete *http.Transport type so every
-// http.DefaultTransport.(*http.Transport).Clone() inherits the Air-Gapped Mode
-// Proxy and DialContext guards automatically.
+// CloneDefaultTransport returns an independent *http.Transport cloned from
+// http.DefaultTransport (or a fresh transport with standard defaults if
+// http.DefaultTransport is not a concrete *http.Transport). The returned
+// transport enforces Air-Gapped Mode Proxy and DialContext guards and is
+// registered for idle-connection eviction whenever Air-Gapped Mode is enabled.
+func CloneDefaultTransport() *http.Transport {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr := dt.Clone()
+		if dt != defaultTransportRef {
+			tr.Proxy = WrapProxy(tr.Proxy)
+			tr.DialContext = wrapDefaultTransportDialContext(tr.DialContext)
+		}
+		RegisterTransport(tr)
+		return tr
+	}
+	tr := &http.Transport{
+		Proxy:                 WrapProxy(http.ProxyFromEnvironment),
+		DialContext:           wrapDefaultTransportDialContext(nil),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	RegisterTransport(tr)
+	return tr
+}
+
+// InstallDefaultTransportGuard configures the telemetry target used by the
+// process-wide http.DefaultTransport Air-Gapped Mode guard. Because the guard
+// itself is installed on http.DefaultTransport during package initialization,
+// runtime calls atomically swap only the telemetry target and never mutate
+// http.DefaultTransport fields concurrently with Clone or RoundTrip callers.
 func InstallDefaultTransportGuard(ledger *networkactivity.Ledger, source, kind string) {
+	if source == "" {
+		source = "sync"
+	}
+	if kind == "" {
+		kind = "unknown"
+	}
+	defaultGuardConfig.Store(&defaultTransportGuardConfig{
+		ledger: ledger,
+		source: source,
+		kind:   kind,
+	})
+	if defaultGuardApplied.Load() {
+		return
+	}
 	defaultOnce.Do(func() {
 		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-			GuardTransportInPlace(dt, ledger, source, kind)
+			dt.Proxy = WrapProxy(dt.Proxy)
+			dt.DialContext = wrapDefaultTransportDialContext(dt.DialContext)
+			RegisterTransport(dt)
+			defaultTransportRef = dt
+			defaultGuardApplied.Store(true)
 		} else if http.DefaultTransport != nil {
 			http.DefaultTransport = WrapTransport(http.DefaultTransport, ledger, source, kind)
+			defaultGuardApplied.Store(true)
 		}
 	})
+}
+
+func wrapDefaultTransportDialContext(
+	base func(ctx context.Context, network, addr string) (net.Conn, error),
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	loopbackDial := netaddr.DialContext(netaddr.PolicyLoopbackOnly, 15*time.Second)
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if Enabled() {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil || netaddr.ValidateLoopbackHostSyntax(host) != nil {
+				cfg := defaultGuardConfig.Load()
+				var ledger *networkactivity.Ledger
+				source, kind := "sync", "unknown"
+				if cfg != nil {
+					ledger = cfg.ledger
+					source = cfg.source
+					kind = cfg.kind
+				}
+				RecordBlocked(ledger, networkactivity.Scope{}, source, kind, host)
+				return nil, ErrBlocked
+			}
+			return loopbackDial(ctx, network, addr)
+		}
+		if base == nil {
+			return (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, network, addr)
+		}
+		return base(ctx, network, addr)
+	}
 }
 
 // WrapDialContext wraps any DialContext (such as WebSocket dialers) with

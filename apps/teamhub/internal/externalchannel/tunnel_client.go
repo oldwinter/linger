@@ -313,7 +313,7 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 	}
 	var httpClient *http.Client
 	if cfg.HTTPClient == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr := airgap.CloneDefaultTransport()
 		tr.TLSClientConfig = tlsCfg.Clone()
 		airgap.GuardTransportInPlace(tr, cfg.ActivityLedger, "channel", "sync")
 		httpClient = &http.Client{
@@ -330,7 +330,7 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 			cloned.CheckRedirect = noRedirect
 		}
 		if cloned.Transport == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr := airgap.CloneDefaultTransport()
 			tr.TLSClientConfig = tlsCfg.Clone()
 			airgap.GuardTransportInPlace(tr, cfg.ActivityLedger, "channel", "sync")
 			cloned.Transport = tr

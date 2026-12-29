@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const (
@@ -69,10 +70,7 @@ type liveKitTwirpClient struct {
 }
 
 func cloneDefaultHTTPTransport() http.RoundTripper {
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		return base.Clone()
-	}
-	return http.DefaultTransport
+	return airgap.CloneDefaultTransport()
 }
 
 func disallowLiveKitRedirects(*http.Request, []*http.Request) error {
