@@ -255,6 +255,9 @@ func (s *Service) PutMemo(
 	var saved Memo
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, meetingWorkspaceMutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		if expectedVersion == 0 {
 			row, err := q.InsertMeetingMemoInitial(ctx, store.InsertMeetingMemoInitialParams{
 				TenantID:         tenantID,
@@ -571,6 +574,9 @@ func (s *Service) ApplyTranscriptEdit(
 	var workspace TranscriptWorkspace
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, meetingWorkspaceMutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		origRows, err := q.ListMeetingOriginalTranscriptSegments(ctx, captureID)
 		if err != nil {
 			return fmt.Errorf("list original transcript segments: %w", err)
@@ -696,6 +702,9 @@ func (s *Service) UpsertSpeaker(
 	var updatedSelf *SelfSpeakerProfile
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, meetingWorkspaceMutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
 		if input.IsSelf {
 			if err := q.ClearMeetingSelfSpeaker(ctx, store.ClearMeetingSelfSpeakerParams{
 				TenantID:         tenantID,
@@ -766,16 +775,34 @@ func (s *Service) DeleteSpeaker(ctx context.Context, tenantID, ownerActorID, cap
 	if _, err := s.authorizeCapture(ctx, tenantID, ownerActorID, captureID); err != nil {
 		return err
 	}
-	_, err := s.queries.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
-		TenantID:         tenantID,
-		OwnerActorID:     ownerActorID,
-		CaptureSessionID: captureID,
-		SpeakerID:        speakerID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrNotFound
+	if s.pool == nil {
+		_, err := s.queries.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+			SpeakerID:        speakerID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
 	}
-	return err
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		q := s.queries.WithTx(tx)
+		if err := q.AcquireAdvisoryTransactionLock(ctx, meetingWorkspaceMutationLockKey(tenantID, ownerActorID, captureID)); err != nil {
+			return err
+		}
+		_, err := q.DeleteMeetingSpeakerBinding(ctx, store.DeleteMeetingSpeakerBindingParams{
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+			CaptureSessionID: captureID,
+			SpeakerID:        speakerID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
 }
 
 // GetPreferences reads the owner's meeting workspace preferences.

@@ -255,6 +255,7 @@ const READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS: ReadonlySet<string> = new Set([
   "wiki export-garden",
   "briefing audio",
   "ocr",
+  "meetings memo set",
 ]);
 
 /**

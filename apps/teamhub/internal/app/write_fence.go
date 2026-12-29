@@ -50,7 +50,7 @@ func (a *App) writeFenceMiddleware() gin.HandlerFunc {
 		if writeFenceActive(fenceFile) && !isWriteFenceExempt(c.Request.Method, c.Request.URL.Path) {
 			c.Header("Retry-After", writeFenceRetryAfterSeconds)
 			c.Header(writeFenceHeaderName, writeFenceHeaderValue)
-			if isAgentLibraryGalleryPath(c.Request.URL.Path) {
+			if isStrictAgentAPINoStorePath(c.Request.URL.Path) {
 				retryAfter := writeFenceRetryAfterSecondsInt
 				a.writeAgentAPIErrorWithDetails(
 					c,

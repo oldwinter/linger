@@ -351,6 +351,40 @@ function buildVersionConflictDryRunSuggestion(
     parts.push("--dry-run", "--json");
     return sanitizeSuggestedCommand(parts.join(" "));
   }
+  if (command === "meetings memo set") {
+    const captureId =
+      typeof input?.capture_id === "string" ? input.capture_id : undefined;
+    if (!captureId || !GALLERY_OPAQUE_ID_RE.test(captureId)) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings memo get ${captureId} --json`,
+    );
+  }
+  if (
+    command === "meetings transcript edit" ||
+    command === "meetings speakers set" ||
+    command === "meetings speakers delete"
+  ) {
+    const captureId =
+      typeof input?.capture_id === "string" ? input.capture_id : undefined;
+    if (!captureId || !GALLERY_OPAQUE_ID_RE.test(captureId)) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings transcript get ${captureId} --json`,
+    );
+  }
+  if (command === "meetings hide") {
+    const captureId =
+      typeof input?.capture_id === "string" ? input.capture_id : undefined;
+    if (!captureId || !GALLERY_OPAQUE_ID_RE.test(captureId)) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings hide ${captureId} --dry-run --json`,
+    );
+  }
   return sanitizeSuggestedCommand(`teamhub ${command} --dry-run --json`);
 }
 

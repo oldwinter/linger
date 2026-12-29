@@ -67,3 +67,432 @@ components:
           minLength: 1
           maxLength: 64
           pattern: ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$
+
+    AgentMeetingTranscriptEditOperation:
+      type: string
+      enum:
+        - edit_text
+        - split_segment
+        - merge_segments
+        - assign_segment_speaker
+        - reset_to_original
+      x-enum-varnames:
+        - AgentMeetingTranscriptEditOperationEditText
+        - AgentMeetingTranscriptEditOperationSplitSegment
+        - AgentMeetingTranscriptEditOperationMergeSegments
+        - AgentMeetingTranscriptEditOperationAssignSegmentSpeaker
+        - AgentMeetingTranscriptEditOperationResetToOriginal
+      description: Atomic non-destructive transcript edit operation.
+
+    AgentMeetingMemo:
+      type: object
+      additionalProperties: false
+      required: [capture_id, memo_markdown, version, state_version]
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        memo_markdown:
+          type: string
+          maxLength: 100000
+          description: Owner-private Markdown memo for this meeting capture.
+        version:
+          type: integer
+          minimum: 0
+          description: Monotonic optimistic-locking version (0 when no memo has been saved yet).
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Deterministic state version token (mmemo1:...) to pass via expected_state_version on updates.
+
+    AgentMeetingMemoSetRequest:
+      type: object
+      additionalProperties: false
+      required: [capture_id, memo_markdown]
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        memo_markdown:
+          type: string
+          maxLength: 100000
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without modifying the memo.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior memo read or dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingMemoSetResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingMemo"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingOriginalTranscriptSegment:
+      type: object
+      additionalProperties: false
+      required: [id, start_offset_ms, end_offset_ms, text]
+      properties:
+        id:
+          type: string
+          minLength: 1
+        start_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        end_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        speaker_id:
+          type: string
+          maxLength: 64
+        text:
+          type: string
+
+    AgentMeetingTranscriptSegment:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - source_segment_ids
+        - start_offset_ms
+        - end_offset_ms
+        - text
+        - edited
+        - speaker_is_self
+      properties:
+        id:
+          type: string
+          minLength: 1
+        source_segment_ids:
+          type: array
+          items:
+            type: string
+        start_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        end_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        speaker_id:
+          type: string
+          maxLength: 64
+        speaker_name:
+          type: string
+          maxLength: 120
+        speaker_is_self:
+          type: boolean
+        wiki_contact_id:
+          type: string
+          maxLength: 256
+        contact_document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        text:
+          type: string
+        edited:
+          type: boolean
+        split_from_id:
+          type: string
+        merged_from_ids:
+          type: array
+          items:
+            type: string
+
+    AgentMeetingSpeakerBinding:
+      type: object
+      additionalProperties: false
+      required:
+        - speaker_id
+        - fallback_label
+        - display_name
+        - is_self
+        - segment_count
+      properties:
+        speaker_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        fallback_label:
+          type: string
+        display_name:
+          type: string
+          maxLength: 120
+        wiki_contact_id:
+          type: string
+          maxLength: 256
+        contact_document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        is_self:
+          type: boolean
+        segment_count:
+          type: integer
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    AgentMeetingSelfSpeakerProfile:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          maxLength: 120
+        default_speaker_id:
+          type: string
+          maxLength: 64
+        wiki_contact_id:
+          type: string
+          maxLength: 256
+
+    AgentMeetingTranscriptWorkspace:
+      type: object
+      additionalProperties: false
+      required:
+        - capture_id
+        - revision_version
+        - base_offset_ms
+        - has_edits
+        - state_version
+        - segments
+        - speakers
+        - rendered_markdown
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        revision_version:
+          type: integer
+          minimum: 0
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        base_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        has_edits:
+          type: boolean
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Deterministic state version token (mtrans1:...) to pass via expected_state_version on transcript edits.
+        segments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMeetingTranscriptSegment"
+        original_segments:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMeetingOriginalTranscriptSegment"
+        speakers:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMeetingSpeakerBinding"
+        self_speaker_profile:
+          $ref: "#/components/schemas/AgentMeetingSelfSpeakerProfile"
+        rendered_markdown:
+          type: string
+        original_markdown:
+          type: string
+
+    AgentMeetingTranscriptEditRequest:
+      type: object
+      additionalProperties: false
+      required: [capture_id, operation]
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        operation:
+          $ref: "#/components/schemas/AgentMeetingTranscriptEditOperation"
+        segment_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        segment_ids:
+          type: array
+          minItems: 2
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        text:
+          type: string
+          maxLength: 20000
+        split_offset_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        first_text:
+          type: string
+          maxLength: 20000
+        second_text:
+          type: string
+          maxLength: 20000
+        speaker_id:
+          type: string
+          maxLength: 64
+        first_speaker_id:
+          type: string
+          maxLength: 64
+        second_speaker_id:
+          type: string
+          maxLength: 64
+        dry_run:
+          type: boolean
+          description: When true, authorizes and previews the edit plan without mutating the transcript revision.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior transcript read or dry-run plan.
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingTranscriptEditResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingTranscriptWorkspace"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingSpeakerSetRequest:
+      type: object
+      additionalProperties: false
+      required: [capture_id, speaker_id, display_name]
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        speaker_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[a-z0-9][a-z0-9_-]{0,63}$
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        wiki_contact_id:
+          type: string
+          maxLength: 256
+        contact_document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        is_self:
+          type: boolean
+        save_as_self_profile:
+          type: boolean
+          description: When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile.
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without modifying the speaker binding.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token for this speaker binding (mspk1:...).
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingSpeakerSetResult:
+      type: object
+      additionalProperties: false
+      required: [capture_id, speaker, state_version]
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        speaker:
+          $ref: "#/components/schemas/AgentMeetingSpeakerBinding"
+        self_speaker_profile:
+          $ref: "#/components/schemas/AgentMeetingSelfSpeakerProfile"
+        state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+
+    AgentMeetingSpeakerSetResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingSpeakerSetResult"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingSpeakerDeleteRequest:
+      type: object
+      additionalProperties: false
+      required: [capture_id, speaker_id]
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        speaker_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: ^[a-z0-9][a-z0-9_-]{0,63}$
+        dry_run:
+          type: boolean
+          description: When true, authorizes and returns a canonical dry-run plan without removing the speaker binding.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token for this speaker binding (mspk1:...).
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingSpeakerDeleteResult:
+      type: object
+      additionalProperties: false
+      required: [capture_id, speaker_id, deleted]
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        speaker_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        deleted:
+          type: boolean
+
+    AgentMeetingSpeakerDeleteResponse:
+      oneOf:
+        - $ref: "#/components/schemas/AgentMeetingSpeakerDeleteResult"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"
+
+    AgentMeetingHideRequest:
+      type: object
+      additionalProperties: false
+      required: [capture_id]
+      properties:
+        capture_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        rationale:
+          type: string
+          maxLength: 240
+        dry_run:
+          type: boolean
+          description: When true, runs full preflight authorization and returns a canonical dry-run plan without opening a confirmation card.
+        expected_state_version:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optimistic-concurrency state version token from a prior dry-run plan (mhide1:...).
+        operation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+
+    AgentMeetingHideResponse:
+      oneOf:
+        - $ref: "./agent-cli-confirmation.yaml#/components/schemas/AgentCliPendingConfirmationResponse"
+        - $ref: "./agent-dry-run.yaml#/components/schemas/AgentDryRunPlan"

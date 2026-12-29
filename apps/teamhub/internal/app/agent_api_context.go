@@ -66,6 +66,24 @@ func isAgentLibraryGalleryPath(path string) bool {
 	return path == "/api/agent/v1/library/gallery" || strings.HasPrefix(path, "/api/agent/v1/library/gallery/")
 }
 
+func isAgentMeetingWorkspacePath(path string) bool {
+	switch path {
+	case "/api/agent/v1/meetings/memo",
+		"/api/agent/v1/meetings/transcript",
+		"/api/agent/v1/meetings/transcript/edits",
+		"/api/agent/v1/meetings/speakers/set",
+		"/api/agent/v1/meetings/speakers/delete",
+		"/api/agent/v1/meetings/hide":
+		return true
+	default:
+		return false
+	}
+}
+
+func isStrictAgentAPINoStorePath(path string) bool {
+	return isAgentLibraryGalleryPath(path) || isAgentMeetingWorkspacePath(path)
+}
+
 func (a *App) writeAgentTargetError(
 	c *gin.Context,
 	status int,
@@ -73,7 +91,7 @@ func (a *App) writeAgentTargetError(
 	legacyCode string,
 	message string,
 ) {
-	if c.Request != nil && c.Request.URL != nil && isAgentLibraryGalleryPath(c.Request.URL.Path) {
+	if c.Request != nil && c.Request.URL != nil && isStrictAgentAPINoStorePath(c.Request.URL.Path) {
 		a.writeAgentAPIError(c, status, agentCode, message)
 		return
 	}
@@ -101,7 +119,7 @@ func (a *App) writeAgentExecutionClaimError(c *gin.Context, err error) bool {
 // their own route-specific body size bounds.
 func (a *App) agentAPITarget(c *gin.Context) {
 	isAgentAPI := strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/")
-	if isAgentLibraryGalleryPath(c.Request.URL.Path) {
+	if isStrictAgentAPINoStorePath(c.Request.URL.Path) {
 		c.Header("Cache-Control", "no-store")
 	}
 	var token string

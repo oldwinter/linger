@@ -43,7 +43,7 @@ func (a *App) cors() gin.HandlerFunc {
 		}
 	}
 	rejectCrossOriginMutation := func(c *gin.Context) {
-		if c.Request != nil && c.Request.URL != nil && isAgentLibraryGalleryPath(c.Request.URL.Path) {
+		if c.Request != nil && c.Request.URL != nil && isStrictAgentAPINoStorePath(c.Request.URL.Path) {
 			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "Cross-origin state-changing request is not allowed")
 			c.Abort()
 			return
