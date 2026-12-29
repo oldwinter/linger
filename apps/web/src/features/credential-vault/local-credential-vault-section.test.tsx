@@ -134,6 +134,96 @@ function makeBridge(
 }
 
 describe("LocalCredentialVaultSection", () => {
+  it.each(["en", "zh-CN"] as const)(
+    "hides offline IPC details across retries and recovers in %s",
+    async (language) => {
+      await setLanguage(language);
+      const offline =
+        language === "zh-CN"
+          ? zhCN.credentialVault.serviceUnavailable
+          : "Cannot reach the local service. Make sure it is running and try again.";
+      const retry =
+        language === "zh-CN" ? zhCN.credentialVault.retryAction : "Retry";
+      const bridge = makeBridge();
+      for (const code of ["ENOENT", "ECONNREFUSED"]) {
+        vi.mocked(bridge.list).mockRejectedValueOnce(
+          new Error(
+            `Error invoking remote method 'credential-vault.list': DaemonControlRequestError: connect ${code} /fictional/demo/local-service.sock`,
+          ),
+        );
+      }
+      render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+
+      for (const attempt of [1, 2]) {
+        const alert = await screen.findByRole("alert");
+        expect(bridge.list).toHaveBeenCalledTimes(attempt);
+        expect(alert.textContent).not.toMatch(
+          /credential-vault|DaemonControlRequestError|ENOENT|ECONNREFUSED|\/fictional|\.sock/,
+        );
+        expect(alert.textContent).toBe(offline);
+        fireEvent.click(screen.getByRole("button", { name: retry }));
+      }
+      expect(await screen.findByText("ERP Production")).toBeVisible();
+      expect(bridge.status).toHaveBeenCalledTimes(3);
+      expect(bridge.list).toHaveBeenCalledTimes(3);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByRole("button", { name: retry })).toBeNull();
+    },
+  );
+
+  it("uses structured daemon errors and never renders unknown bridge details", async () => {
+    const bridge = makeBridge();
+    vi.mocked(bridge.status)
+      .mockRejectedValueOnce({ kind: "daemon_offline" })
+      .mockRejectedValueOnce(
+        new Error("credential-vault.status: /fictional/demo/key"),
+      );
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Cannot reach the local service. Make sure it is running and try again.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Unable to load Local Secure Vault.",
+    );
+  });
+
+  it("keeps bridge details out of degraded status, reveal and save errors", async () => {
+    const bridge = makeBridge();
+    const detail =
+      "DaemonControlRequestError: connect ENOENT /fictional/demo/local-service.sock";
+    vi.mocked(bridge.status).mockResolvedValue({
+      ...(await bridge.status()),
+      degradedReason: detail,
+    });
+    vi.mocked(bridge.reveal).mockRejectedValue(new Error(detail));
+    vi.mocked(bridge.save).mockRejectedValue(new Error(detail));
+    render(<LocalCredentialVaultSection bridgeOverride={bridge} />);
+    const offline =
+      "Cannot reach the local service. Make sure it is running and try again.";
+    expect(await screen.findByText("ERP Production")).toBeVisible();
+    expect(screen.queryByText(detail)).toBeNull();
+    expect(screen.getByText(offline)).toBeVisible();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reveal ERP Production" }),
+    );
+    expect((await screen.findByRole("alert")).textContent).toBe(offline);
+    fireEvent.click(screen.getByRole("button", { name: "Add entry" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByLabelText("Entry name"), {
+      target: { value: "Demo" },
+    });
+    fireEvent.change(dialog.getByLabelText(/^Bound site domains/), {
+      target: { value: "demo.invalid" },
+    });
+    fireEvent.change(dialog.getByLabelText("Password"), {
+      target: { value: "fictional" },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Save encrypted" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe(offline);
+    expect(dialog.getByLabelText("Password")).toHaveValue("fictional");
+  });
+
   it("shows Desktop-only notice when Desktop vault bridge is unavailable", () => {
     render(<LocalCredentialVaultSection bridgeOverride={null} />);
     expect(screen.getByText("Available in LingerX Desktop")).toBeTruthy();

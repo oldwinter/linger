@@ -12,7 +12,6 @@ import {
   ViewIcon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
-import { errorMessage } from "@linger/service-kit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { navigationScrollBehavior } from "@/app/scroll-behavior";
@@ -20,9 +19,11 @@ import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { uxA11yW1Messages as a11y } from "@/i18n/ux-a11y-w1.messages";
 import { uxA11yW2Messages as uxa } from "@/i18n/ux-a11y-w2.messages";
+import { uxResilienceSecurityMessages as uxr } from "@/i18n/ux-resilience-security.messages";
 import { compactAriaTarget } from "@/lib/aria-target";
 import { cn } from "@/lib/cn";
 
@@ -40,6 +41,30 @@ import {
 } from "./desktop-bridge";
 
 const AUTO_HIDE_REVEALED_MS = 30_000;
+
+function vaultErrorMessage(
+  cause: unknown,
+  fallback: Message<string> = m.actionError,
+) {
+  const detail = cause && typeof cause === "object" ? cause : null;
+  if (detail && "kind" in detail && detail.kind === "daemon_offline") {
+    return m.serviceUnavailable;
+  }
+  // Electron may preserve only the errno in the wrapped message. Never
+  // display bridge text itself: even an unknown failure can contain paths.
+  const values = [
+    detail && "code" in detail && detail.code,
+    detail && "errnoCode" in detail && detail.errnoCode,
+    detail && "message" in detail ? detail.message : cause,
+  ];
+  return values.some(
+    (value) =>
+      typeof value === "string" &&
+      /\b(?:ENOENT|ECONNREFUSED|ENOTSOCK)\b/u.test(value),
+  )
+    ? m.serviceUnavailable
+    : fallback;
+}
 
 export interface LocalCredentialVaultSectionProps {
   /** Optional injected bridge for unit tests. */
@@ -144,7 +169,7 @@ export function LocalCredentialVaultSection({
     readonly CredentialVaultEntrySummary[]
   >([]);
   const [loading, setLoading] = useState(Boolean(bridge));
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Message<string> | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<CredentialVaultKind | "all">(
@@ -189,11 +214,11 @@ export function LocalCredentialVaultSection({
       setStatus(st ?? null);
       setEntries(normalizeVaultEntries(list));
     } catch (cause) {
-      setError(errorMessage(cause) || t(m.loadError));
+      setError(vaultErrorMessage(cause, m.loadError));
     } finally {
       setLoading(false);
     }
-  }, [bridge, t]);
+  }, [bridge]);
 
   useEffect(() => {
     void loadVault();
@@ -280,7 +305,7 @@ export function LocalCredentialVaultSection({
         }));
       }
     } catch (cause) {
-      setError(errorMessage(cause));
+      setError(vaultErrorMessage(cause));
     } finally {
       revealingIdsRef.current.delete(vaultRef);
       setRevealingRef((current) => (current === vaultRef ? null : current));
@@ -297,15 +322,25 @@ export function LocalCredentialVaultSection({
       setEditingEntry(entry);
       setDialogOpen(true);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setError(vaultErrorMessage(cause));
     } finally {
       openingEditRef.current = false;
     }
   }
 
   async function handleSaveEntry(input: CredentialVaultSaveInput) {
-    if (!bridge) throw new Error("Local Secure Vault bridge unavailable");
-    const saved = await bridge.save(input);
+    if (!bridge) throw new Error(t(m.serviceUnavailable));
+    let saved: CredentialVaultEntrySummary;
+    try {
+      saved = await bridge.save(input);
+    } catch (cause) {
+      throw new Error(
+        t(vaultErrorMessage(cause, uxr.vaultSaveFailedFallback)),
+        {
+          cause,
+        },
+      );
+    }
     setRevealed((prev) => {
       if (!prev[saved.vault_ref]) return prev;
       const next = { ...prev };
@@ -331,7 +366,7 @@ export function LocalCredentialVaultSection({
       });
       await loadVault();
     } catch (cause) {
-      setError(errorMessage(cause));
+      setError(vaultErrorMessage(cause));
     } finally {
       mutatingRef.current = false;
       setMutating(false);
@@ -349,7 +384,7 @@ export function LocalCredentialVaultSection({
       setRevealed({});
       await loadVault();
     } catch (cause) {
-      setError(errorMessage(cause));
+      setError(vaultErrorMessage(cause));
     } finally {
       mutatingRef.current = false;
       setMutating(false);
@@ -454,7 +489,7 @@ export function LocalCredentialVaultSection({
               </span>
               {status.degradedReason ? (
                 <span className="text-destructive">
-                  {status.degradedReason}
+                  {t(vaultErrorMessage(status.degradedReason, m.degraded))}
                 </span>
               ) : null}
             </div>
@@ -462,7 +497,7 @@ export function LocalCredentialVaultSection({
 
           {error ? (
             <div className="flex items-center justify-between gap-2">
-              <FormFeedback tone="danger">{error}</FormFeedback>
+              <FormFeedback tone="danger">{t(error)}</FormFeedback>
               <Button
                 onClick={() => void loadVault()}
                 size="compact"
