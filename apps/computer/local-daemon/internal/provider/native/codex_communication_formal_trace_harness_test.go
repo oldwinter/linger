@@ -22,132 +22,239 @@ import (
 )
 
 const (
-	formalTraceWriteText = "Explicit verified public answer"
-	formalTraceThreadID  = "thread-formal"
-	formalTraceTurnID    = "turn-formal"
+	formalTraceTextD1   = "Explicit verified public answer alpha"
+	formalTraceTextD2   = "Explicit verified public answer beta"
+	formalTraceThreadID = "thread-formal"
+	formalTraceTurnID   = "turn-formal"
+	formalChanTimeout   = 5 * time.Second
 )
 
 type formalTraceStep struct {
-	Action                      string `json:"action"`
-	StepAction                  string `json:"stepAction,omitempty"`
-	Committed                   *bool  `json:"committed,omitempty"`
-	HTTPState                   string `json:"httpState,omitempty"`
-	ReviewMode                  string `json:"reviewMode"`
-	GateLive                    bool   `json:"gateLive"`
-	StreamCancelled             bool   `json:"streamCancelled"`
-	GrantState                  string `json:"grantState"`
-	RenewCount                  int    `json:"renewCount"`
-	SlotDigest                  string `json:"slotDigest"`
-	RunToolDenied               bool   `json:"runToolDenied"`
-	RunWriteUncertain           bool   `json:"runWriteUncertain"`
-	CallCount                   int    `json:"callCount"`
-	CallPhase                   string `json:"callPhase"`
-	CallAction                  string `json:"callAction"`
-	HTTPWritePosts              int    `json:"httpWritePosts"`
-	HTTPReceiptPosts            int    `json:"httpReceiptPosts"`
-	ReviewCount                 int    `json:"reviewCount"`
-	CallWritePosts              int    `json:"callWritePosts"`
-	CallReceiptPosts            int    `json:"callReceiptPosts"`
-	LastResult                  string `json:"lastResult"`
-	LastResultAction            string `json:"lastResultAction"`
-	WriteAfterDenied            bool   `json:"writeAfterDenied"`
-	ReviewAfterDenied           bool   `json:"reviewAfterDenied"`
-	WriteOrReviewAfterUncertain bool   `json:"writeOrReviewAfterUncertain"`
-	WriteWithBadGateOrGrant     bool   `json:"writeWithBadGateOrGrant"`
-	NeedsApprovalPoisoned       bool   `json:"needsApprovalPoisoned"`
+	Action               string `json:"action"`
+	StepAction           string `json:"stepAction,omitempty"`
+	Digest               string `json:"digest,omitempty"`
+	Committed            *bool  `json:"committed,omitempty"`
+	HTTPState            string `json:"httpState,omitempty"`
+	ReviewMode           string `json:"reviewMode"`
+	GateLive             bool   `json:"gateLive"`
+	StreamCancelled      bool   `json:"streamCancelled"`
+	GrantState           string `json:"grantState"`
+	RenewCount           int    `json:"renewCount"`
+	SlotDigest           string `json:"slotDigest"`
+	InflightWriteDigest  string `json:"inflightWriteDigest"`
+	RunToolDenied        bool   `json:"runToolDenied"`
+	RunWriteUncertain    bool   `json:"runWriteUncertain"`
+	UnrelatedDeclineSeen bool   `json:"unrelatedDeclineSeen"`
+	CallCount            int    `json:"callCount"`
+	CallPhase            string `json:"callPhase"`
+	CallAction           string `json:"callAction"`
+	CallDigest           string `json:"callDigest"`
+	HTTPWritePosts       int    `json:"httpWritePosts"`
+	HTTPReceiptPosts     int    `json:"httpReceiptPosts"`
+	ReviewCount          int    `json:"reviewCount"`
+	WritesAtCallStart    int    `json:"writesAtCallStart"`
+	ReceiptsAtCallStart  int    `json:"receiptsAtCallStart"`
+	LastResult           string `json:"lastResult"`
+	LastResultAction     string `json:"lastResultAction"`
+	LastWriteDigest      string `json:"lastWriteDigest"`
 }
 
 type callPlan struct {
-	tool, arguments, stepAction string
-	invalid, reviewTimeout      bool
-	reviewVerdict               permission.Decision
-	reviewHold                  func(*formalTraceHarness)
-	wMode, rMode, sMode         string
-	wCommit                     bool
-	inFlight, receiptFn         func(*formalTraceHarness)
+	tool, arguments      string
+	reviewVerdict        permission.Decision
+	reviewHold           func(*formalTraceHarness)
+	wMode, rMode, sMode  string
+	wCommit              bool
+	inFlight, receiptFn  func(*formalTraceHarness)
+	overflowQueueOnAdmit bool
+}
+
+type formalReviewEntry struct {
+	respond func(json.RawMessage) error
 }
 
 type formalMockRequester struct {
-	count, forgets atomic.Int32
-	entered        chan func(json.RawMessage) error
+	count     atomic.Int32
+	entered   chan formalReviewEntry
+	forgotten chan string
 }
 
 func (r *formalMockRequester) Request(_ string, _ map[string]any, respond func(json.RawMessage) error) error {
 	r.count.Add(1)
-	r.entered <- respond
+	sendWithin(r.entered, formalReviewEntry{respond: respond}, formalChanTimeout)
 	return nil
 }
 
-func (r *formalMockRequester) Forget(_ string) { r.forgets.Add(1) }
+func (r *formalMockRequester) Forget(id string) {
+	sendWithin(r.forgotten, id, formalChanTimeout)
+}
+
+type observedHTTP struct {
+	kind           string // "write", "receipt", "status"
+	reqDigestLabel string // "d1", "d2", or "none"
+	reqDigestHex   string
+	statusCode     int
+	committed      bool
+	slotBefore     string
+	slotAfter      string
+}
 
 type formalHTTPArrival struct {
-	kind          string
-	unblock, done chan struct{}
+	kind           string
+	reqDigestLabel string
+	reqDigestHex   string
+	unblock        chan struct{}
+	done           chan observedHTTP
 }
 
 type formalTraceHarness struct {
-	t                        *testing.T
-	reviewMode, grantState   string
-	standard                 bool
-	tokenTTL                 time.Duration
-	expiresAt                time.Time
-	hub                      *httptest.Server
-	client                   *runcommunication.Client
-	tokenReq                 clicredential.RunTokenRequest
-	proc                     *codexProcess
-	op                       *codexOperation
-	requester                *formalMockRequester
-	srvMu                    sync.Mutex
-	slotDigest, expectedHex  string
-	httpWrites, httpReceipts atomic.Int32
-	httpArrived              chan formalHTTPArrival
-	activePlan               callPlan
-	renewCount, callCount    int
-	callPhase, callAction    string
-	callWrites, callReceipts int
-	lastResult, lastAction   string
-	runWriteUncertain        bool
-	writeAfterDenied         bool
-	reviewAfterDenied        bool
-	writeOrReviewAfterUncert bool
-	writeWithBadGateOrGrant  bool
-	needsApprovalPoisoned    bool
-	steps                    []formalTraceStep
-	nextCallSeq              int
+	t                      *testing.T
+	reviewMode, grantState string
+	standard               bool
+	tokenTTL               time.Duration
+	expiresAt              time.Time
+
+	hub       *httptest.Server
+	client    *runcommunication.Client
+	tokenReq  clicredential.RunTokenRequest
+	proc      *codexProcess
+	op        *codexOperation
+	requester *formalMockRequester
+
+	canonicalHexByDigest map[string]string
+	digestByCanonicalHex map[string]string
+
+	srvMu                  sync.Mutex
+	slotDigest             string
+	slotHex                string
+	inflightWriteDigest    string
+	activePlan             callPlan
+	httpWrites             atomic.Int32
+	httpReceipts           atomic.Int32
+	httpArrived            chan formalHTTPArrival
+	protocolViolationErrMu sync.Mutex
+	protocolViolationErr   string
+
+	renewCount           int
+	unrelatedDeclineSeen bool
+	callCount            int
+	callPhase            string
+	callAction           string
+	callDigest           string
+	writesAtCallStart    int
+	receiptsAtCallStart  int
+	lastResult           string
+	lastResultAction     string
+	lastWriteDigest      string
+	runWriteUncertain    bool
+	steps                []formalTraceStep
+	nextCallSeq          int
+}
+
+func canonicalWriteDigestHex(text string) (string, error) {
+	raw, err := json.Marshal(runcommunication.Request{Action: "reply", Text: text})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func sendWithin[T any](ch chan<- T, v T, timeout time.Duration) bool {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case ch <- v:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func recvWithin[T any](t *testing.T, ch <-chan T, label string) T {
+	t.Helper()
+	timer := time.NewTimer(formalChanTimeout)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s after %s", label, formalChanTimeout)
+		var zero T
+		return zero
+	}
 }
 
 func newFormalTraceHarness(t *testing.T, reviewMode string, reviewTimeout, tokenTTL time.Duration) *formalTraceHarness {
 	t.Helper()
-	rawWrite, err := json.Marshal(runcommunication.Request{Action: "reply", Text: formalTraceWriteText})
+	hexD1, err := canonicalWriteDigestHex(formalTraceTextD1)
 	if err != nil {
-		t.Fatalf("marshal write fixture: %v", err)
+		t.Fatalf("hash d1: %v", err)
 	}
-	sum := sha256.Sum256(rawWrite)
+	hexD2, err := canonicalWriteDigestHex(formalTraceTextD2)
+	if err != nil {
+		t.Fatalf("hash d2: %v", err)
+	}
+	if hexD1 == hexD2 {
+		t.Fatal("d1 and d2 digests must be distinct")
+	}
+
 	h := &formalTraceHarness{
-		t: t, reviewMode: reviewMode, standard: reviewMode == "standard", tokenTTL: tokenTTL,
-		slotDigest: "none", expectedHex: hex.EncodeToString(sum[:]), httpArrived: make(chan formalHTTPArrival, 4),
-		grantState: "valid", callPhase: "idle", callAction: "none", lastResult: "none", lastAction: "none",
+		t:          t,
+		reviewMode: reviewMode,
+		standard:   reviewMode == "standard",
+		tokenTTL:   tokenTTL,
+		tokenReq: clicredential.RunTokenRequest{
+			TenantID: "tenant-formal", AgentID: "agent-formal", RunID: "run-formal",
+			ContextKind: "room", ContextID: "room-formal", PolicyMode: "default",
+		},
+		canonicalHexByDigest: map[string]string{"d1": hexD1, "d2": hexD2},
+		digestByCanonicalHex: map[string]string{hexD1: "d1", hexD2: "d2"},
+		slotDigest:           "none",
+		inflightWriteDigest:  "none",
+		httpArrived:          make(chan formalHTTPArrival, 4),
+		grantState:           "valid",
+		callPhase:            "idle",
+		callAction:           "none",
+		callDigest:           "none",
+		lastResult:           "none",
+		lastResultAction:     "none",
+		lastWriteDigest:      "none",
 	}
-	h.hub = httptest.NewServer(http.HandlerFunc(h.handleTeamHub))
-	t.Cleanup(h.hub.Close)
-	h.tokenReq = clicredential.RunTokenRequest{
-		TenantID: "tenant-formal", AgentID: "agent-formal", RunID: "run-formal",
-		ContextKind: "room", ContextID: "room-formal", PolicyMode: "default",
-	}
+
+	// Build unstarted server first so tokenReq and digest tables are published
+	// strictly before any HTTP handler goroutine can run.
+	h.hub = httptest.NewUnstartedServer(http.HandlerFunc(h.handleTeamHub))
+	h.hub.Start()
+	t.Cleanup(func() {
+		h.hub.Close()
+		h.protocolViolationErrMu.Lock()
+		msg := h.protocolViolationErr
+		h.protocolViolationErrMu.Unlock()
+		if msg != "" {
+			t.Errorf("server protocol violation: %s", msg)
+		}
+	})
+
 	issued := h.validToken()
 	h.expiresAt = issued.ExpiresAt
 	h.client = runcommunication.New(h.tokenReq, issued)
 	if h.client == nil {
 		t.Fatal("failed to build runcommunication.Client")
 	}
+
 	spec := RunSpec{Communication: h.client}
 	if reviewMode == "reviewed" {
-		h.requester = &formalMockRequester{entered: make(chan func(json.RawMessage) error, 4)}
+		h.requester = &formalMockRequester{
+			entered:   make(chan formalReviewEntry, 4),
+			forgotten: make(chan string, 4),
+		}
 		if reviewTimeout <= 0 {
-			reviewTimeout = 5 * time.Second
+			reviewTimeout = formalChanTimeout
 		}
 		spec.PermissionReviewer = &permission.Reviewer{
-			Requester: h.requester, Timeout: reviewTimeout,
+			Requester:   h.requester,
+			Timeout:     reviewTimeout,
 			Environment: permission.Environment{RuntimeVersion: "0.179.0"},
 		}
 		spec.CodexPermissionHook = &permission.CodexHook{ReviewPermissions: true}
@@ -155,6 +262,7 @@ func newFormalTraceHarness(t *testing.T, reviewMode string, reviewTimeout, token
 		spec.CodexVersion = "0.179.0"
 		spec.CodexPermissionHook = &permission.CodexHook{StopHook: true}
 	}
+
 	h.proc = &codexProcess{threadID: formalTraceThreadID}
 	h.op = newCodexOperation(h.proc, Profile{}, spec, "", 1, false, true, slog.New(slog.DiscardHandler))
 	h.op.startStream(t.Context())
@@ -166,8 +274,32 @@ func newFormalTraceHarness(t *testing.T, reviewMode string, reviewTimeout, token
 	n := &codexNotification{}
 	n.Turn.ID = formalTraceTurnID
 	h.op.turnStarted(n)
+	// Drain the initial turn/started status event from op.queue so only tool events remain.
+	h.drainNonToolEvents()
 	t.Cleanup(func() { h.op.cancelStream(nil); h.op.closeStream() })
 	return h
+}
+
+func (h *formalTraceHarness) drainNonToolEvents() {
+	for {
+		select {
+		case ev := <-h.op.queue:
+			if ev.event.Kind == EventToolCall || ev.event.Kind == EventToolOutput {
+				// Re-enqueue is not needed because turn/started only emits EventStatus.
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (h *formalTraceHarness) noteServerViolation(msg string) {
+	h.protocolViolationErrMu.Lock()
+	if h.protocolViolationErr == "" {
+		h.protocolViolationErr = msg
+	}
+	h.protocolViolationErrMu.Unlock()
 }
 
 func (h *formalTraceHarness) validToken() clicredential.IssuedRunToken {
@@ -188,76 +320,136 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 		r.Header.Get("X-TeamHub-Run-Grant") != "grant-formal-synthetic" ||
 		r.Header.Get("X-TeamHub-Expected-Tenant-Id") != h.tokenReq.TenantID ||
 		r.Header.Get("X-TeamHub-Expected-Agent-Id") != h.tokenReq.AgentID {
+		h.noteServerViolation("unexpected HTTP headers or path")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	var req runcommunication.Request
-	if json.NewDecoder(r.Body).Decode(&req) != nil {
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		h.noteServerViolation("failed to read HTTP request body")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	var req runcommunication.Request
+	if json.Unmarshal(rawBody, &req) != nil {
+		h.noteServerViolation("malformed JSON request body")
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
 	kind := "write"
+	reqDigestLabel := "none"
+	reqDigestHex := ""
 	if req.Action == "status" {
 		h.httpReceipts.Add(1)
 		if req.Digest != "" {
 			kind = "receipt"
+			reqDigestHex = req.Digest
+			if label, ok := h.digestByCanonicalHex[req.Digest]; ok {
+				reqDigestLabel = label
+			} else {
+				h.noteServerViolation(fmt.Sprintf("unrecognized receipt digest %q", req.Digest))
+			}
 		} else {
 			kind = "status"
 		}
 	} else {
 		h.httpWrites.Add(1)
+		canonicalRaw, mErr := json.Marshal(req)
+		if mErr == nil {
+			sum := sha256.Sum256(canonicalRaw)
+			reqDigestHex = hex.EncodeToString(sum[:])
+			if label, ok := h.digestByCanonicalHex[reqDigestHex]; ok {
+				reqDigestLabel = label
+			} else {
+				h.noteServerViolation(fmt.Sprintf("unrecognized write digest %q", reqDigestHex))
+			}
+		}
 	}
-	unblock, done := make(chan struct{}), make(chan struct{})
-	defer close(done)
-	h.httpArrived <- formalHTTPArrival{kind: kind, unblock: unblock, done: done}
+
+	unblock := make(chan struct{})
+	done := make(chan observedHTTP, 1)
+	if !sendWithin(h.httpArrived, formalHTTPArrival{
+		kind: kind, reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex, unblock: unblock, done: done,
+	}, formalChanTimeout) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
 	select {
 	case <-unblock:
 	case <-r.Context().Done():
+		h.srvMu.Lock()
+		slotNow := h.slotDigest
+		h.srvMu.Unlock()
+		sendWithin(done, observedHTTP{
+			kind: kind, reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex,
+			statusCode: 0, committed: false, slotBefore: slotNow, slotAfter: slotNow,
+		}, formalChanTimeout)
 		return
 	}
+
 	h.srvMu.Lock()
-	defer h.srvMu.Unlock()
 	p := h.activePlan
+	slotBefore := h.slotDigest
+	obs := observedHTTP{
+		kind: kind, reqDigestLabel: reqDigestLabel, reqDigestHex: reqDigestHex,
+		slotBefore: slotBefore, slotAfter: slotBefore,
+	}
+
 	switch kind {
 	case "write":
 		switch p.wMode {
 		case "confirmed":
-			if h.slotDigest == "other" {
+			if h.slotDigest != "none" && h.slotDigest != reqDigestLabel {
+				obs.statusCode = http.StatusConflict
 				w.WriteHeader(http.StatusConflict)
-				return
+			} else {
+				h.slotDigest, h.slotHex = reqDigestLabel, reqDigestHex
+				obs.committed, obs.statusCode, obs.slotAfter = true, http.StatusOK, h.slotDigest
+				_, _ = io.WriteString(w, `{"state":"confirmed"}`)
 			}
-			h.slotDigest = "d1"
-			_, _ = io.WriteString(w, `{"state":"confirmed"}`)
 		case "denied":
+			obs.statusCode = http.StatusForbidden
 			w.WriteHeader(http.StatusForbidden)
 		case "conflict":
+			obs.statusCode = http.StatusConflict
 			w.WriteHeader(http.StatusConflict)
 		case "503", "307", "truncated", "badstate":
-			if p.wCommit && h.slotDigest != "other" {
-				h.slotDigest = "d1"
+			if p.wCommit && (h.slotDigest == "none" || h.slotDigest == reqDigestLabel) {
+				h.slotDigest, h.slotHex = reqDigestLabel, reqDigestHex
+				obs.committed, obs.slotAfter = true, h.slotDigest
 			}
 			switch p.wMode {
 			case "503":
+				obs.statusCode = http.StatusServiceUnavailable
 				w.WriteHeader(http.StatusServiceUnavailable)
 			case "307":
+				obs.statusCode = http.StatusTemporaryRedirect
 				w.Header().Set("Location", "/redirect-ignored")
 				w.WriteHeader(http.StatusTemporaryRedirect)
 			case "truncated":
+				obs.statusCode = http.StatusOK
 				_, _ = io.WriteString(w, "{")
 			case "badstate":
+				obs.statusCode = http.StatusOK
 				_, _ = io.WriteString(w, `{"state":"ok"}`)
 			}
 		default:
+			obs.statusCode = http.StatusInternalServerError
 			w.WriteHeader(http.StatusInternalServerError)
 		}
 	case "receipt":
 		switch p.rMode {
 		case "503":
+			obs.statusCode = http.StatusServiceUnavailable
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case "403":
+			obs.statusCode = http.StatusForbidden
 			w.WriteHeader(http.StatusForbidden)
 		default:
-			if h.slotDigest == "d1" && req.Digest == h.expectedHex {
+			obs.statusCode = http.StatusOK
+			if h.slotHex != "" && req.Digest == h.slotHex {
 				_, _ = io.WriteString(w, `{"state":"confirmed"}`)
 			} else {
 				_, _ = io.WriteString(w, `{"state":"unknown"}`)
@@ -266,19 +458,25 @@ func (h *formalTraceHarness) handleTeamHub(w http.ResponseWriter, r *http.Reques
 	case "status":
 		switch p.sMode {
 		case "denied":
+			obs.statusCode = http.StatusForbidden
 			w.WriteHeader(http.StatusForbidden)
 		case "conflict":
+			obs.statusCode = http.StatusConflict
 			w.WriteHeader(http.StatusConflict)
 		case "unknown":
+			obs.statusCode = http.StatusServiceUnavailable
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
-			if h.slotDigest != "none" {
+			obs.statusCode = http.StatusOK
+			if h.slotHex != "" {
 				_, _ = io.WriteString(w, `{"state":"confirmed"}`)
 			} else {
 				_, _ = io.WriteString(w, `{"state":"unknown"}`)
 			}
 		}
 	}
+	h.srvMu.Unlock()
+	sendWithin(done, obs, formalChanTimeout)
 }
 
 func (h *formalTraceHarness) probeCall() codexRunCall {
@@ -304,24 +502,44 @@ func (h *formalTraceHarness) reviews() int {
 	return int(h.requester.count.Load())
 }
 
-func (h *formalTraceHarness) record(action, stepAction string, committed *bool, httpState string) {
+type runtimeSnapshot struct {
+	denied    bool
+	uncertain bool
+	writes    int
+	receipts  int
+	reviews   int
+}
+
+func (h *formalTraceHarness) captureSnapshot() runtimeSnapshot {
 	if h.callPhase == "idle" {
 		h.syncUncertainIdle()
 	}
+	return runtimeSnapshot{
+		denied:    h.op.runToolDenied.Load(),
+		uncertain: h.runWriteUncertain,
+		writes:    int(h.httpWrites.Load()),
+		receipts:  int(h.httpReceipts.Load()),
+		reviews:   h.reviews(),
+	}
+}
+
+func (h *formalTraceHarness) recordAtSnapshot(action, stepAction, digest string, committed *bool, httpState string, snap runtimeSnapshot) {
 	h.steps = append(h.steps, formalTraceStep{
-		Action: action, StepAction: stepAction, Committed: committed, HTTPState: httpState,
+		Action: action, StepAction: stepAction, Digest: digest, Committed: committed, HTTPState: httpState,
 		ReviewMode: h.reviewMode, GateLive: h.op.liveRunCall(h.probeCall()),
 		StreamCancelled: h.op.streamCtx.Err() != nil, GrantState: h.grantState, RenewCount: h.renewCount,
-		SlotDigest: h.slot(), RunToolDenied: h.op.runToolDenied.Load(), RunWriteUncertain: h.runWriteUncertain,
-		CallCount: h.callCount, CallPhase: h.callPhase, CallAction: h.callAction,
-		HTTPWritePosts: int(h.httpWrites.Load()), HTTPReceiptPosts: int(h.httpReceipts.Load()),
-		ReviewCount: h.reviews(), CallWritePosts: h.callWrites, CallReceiptPosts: h.callReceipts,
-		LastResult: h.lastResult, LastResultAction: h.lastAction,
-		WriteAfterDenied: h.writeAfterDenied, ReviewAfterDenied: h.reviewAfterDenied,
-		WriteOrReviewAfterUncertain: h.writeOrReviewAfterUncert,
-		WriteWithBadGateOrGrant:     h.writeWithBadGateOrGrant,
-		NeedsApprovalPoisoned:       h.needsApprovalPoisoned,
+		SlotDigest: h.slot(), InflightWriteDigest: h.inflightWriteDigest,
+		RunToolDenied: snap.denied, RunWriteUncertain: snap.uncertain,
+		UnrelatedDeclineSeen: h.unrelatedDeclineSeen,
+		CallCount:            h.callCount, CallPhase: h.callPhase, CallAction: h.callAction, CallDigest: h.callDigest,
+		HTTPWritePosts: snap.writes, HTTPReceiptPosts: snap.receipts,
+		ReviewCount: snap.reviews, WritesAtCallStart: h.writesAtCallStart, ReceiptsAtCallStart: h.receiptsAtCallStart,
+		LastResult: h.lastResult, LastResultAction: h.lastResultAction, LastWriteDigest: h.lastWriteDigest,
 	})
+}
+
+func (h *formalTraceHarness) record(action, stepAction, digest string, committed *bool, httpState string) {
+	h.recordAtSnapshot(action, stepAction, digest, committed, httpState, h.captureSnapshot())
 }
 
 func (h *formalTraceHarness) gateClose() {
@@ -332,7 +550,7 @@ func (h *formalTraceHarness) gateClose() {
 	n := &codexNotification{}
 	n.Turn.ID, n.Turn.Status = formalTraceTurnID, "completed"
 	h.op.turnFinished(n)
-	h.record("GateClose", "", nil, "")
+	h.record("GateClose", "", "", nil, "")
 }
 
 func (h *formalTraceHarness) streamCancel() {
@@ -340,7 +558,7 @@ func (h *formalTraceHarness) streamCancel() {
 		return
 	}
 	h.op.cancelStream(nil)
-	h.record("StreamCancel", "", nil, "")
+	h.record("StreamCancel", "", "", nil, "")
 }
 
 func (h *formalTraceHarness) cliDecline() {
@@ -351,18 +569,48 @@ func (h *formalTraceHarness) cliDecline() {
 		ID: fmt.Sprintf("cli-%d", len(h.steps)), Type: "commandExecution", Status: "declined",
 		Command: json.RawMessage(`"teamhub message send --content declined"`),
 	})
-	h.record("CliDeclineLatch", "", nil, "")
+	h.record("CliDeclineLatch", "", "", nil, "")
+}
+
+func (h *formalTraceHarness) unrelatedCliDecline() {
+	if h.unrelatedDeclineSeen || h.op.runToolDenied.Load() {
+		return
+	}
+	h.op.item("item/completed", &codexItem{
+		ID: fmt.Sprintf("unrelated-%d", len(h.steps)), Type: "commandExecution", Status: "declined",
+		Command: json.RawMessage(`["/bin/zsh", "-lc", "echo 'hint; teamhub message send --content done'"]`),
+	})
+	if h.op.runToolDenied.Load() {
+		h.t.Fatal("unrelated declined CLI command must not latch runToolDenied")
+	}
+	h.unrelatedDeclineSeen = true
+	h.record("UnrelatedCliDecline", "", "", nil, "")
 }
 
 func (h *formalTraceHarness) grantExpire() {
 	if h.grantState != "valid" {
 		return
 	}
-	if wait := time.Until(h.expiresAt.Add(5 * time.Millisecond)); wait > 0 {
-		time.Sleep(wait)
+	// Deterministically wait until real wall clock strictly passes h.expiresAt
+	// using a bounded timer (zero fixed time.Sleep assumptions).
+	deadline := time.NewTimer(formalChanTimeout)
+	defer deadline.Stop()
+	for !time.Now().After(h.expiresAt) {
+		rem := time.Until(h.expiresAt) + time.Millisecond
+		if rem < time.Millisecond {
+			rem = time.Millisecond
+		}
+		step := time.NewTimer(rem)
+		select {
+		case <-step.C:
+		case <-deadline.C:
+			step.Stop()
+			h.t.Fatal("timed out waiting for token expiry")
+		}
+		step.Stop()
 	}
 	h.grantState = "expired"
-	h.record("GrantExpire", "", nil, "")
+	h.record("GrantExpire", "", "", nil, "")
 }
 
 func (h *formalTraceHarness) renewFail(kind int) {
@@ -384,7 +632,7 @@ func (h *formalTraceHarness) renewFail(kind int) {
 		h.t.Fatal("expected invalid Renew to fail")
 	}
 	h.grantState = "revoked"
-	h.record("RenewFail", "", nil, "")
+	h.record("RenewFail", "", "", nil, "")
 }
 
 func (h *formalTraceHarness) renewSuccess() {
@@ -397,39 +645,34 @@ func (h *formalTraceHarness) renewSuccess() {
 	}
 	h.expiresAt, h.grantState = fresh.ExpiresAt, "valid"
 	h.renewCount++
-	h.record("RenewSuccess", "", nil, "")
+	h.record("RenewSuccess", "", "", nil, "")
 }
 
-func (h *formalTraceHarness) competingCommit() {
+func (h *formalTraceHarness) competingCommit(digest string) {
 	h.srvMu.Lock()
 	if h.slotDigest != "none" {
 		h.srvMu.Unlock()
 		return
 	}
-	h.slotDigest = "other"
+	hexVal, ok := h.canonicalHexByDigest[digest]
+	if !ok {
+		h.srvMu.Unlock()
+		h.t.Fatalf("unknown competing digest %q", digest)
+	}
+	h.slotDigest, h.slotHex = digest, hexVal
 	h.srvMu.Unlock()
-	h.record("CompetingSlotCommit", "", nil, "")
+	h.record("CompetingSlotCommit", "", digest, nil, "")
 }
 
 func (h *formalTraceHarness) lateCommit() {
 	h.srvMu.Lock()
-	if h.httpWrites.Load() == 0 || h.slotDigest != "none" {
+	if h.inflightWriteDigest == "none" || h.slotDigest != "none" {
 		h.srvMu.Unlock()
 		return
 	}
-	h.slotDigest = "d1"
+	digest := h.inflightWriteDigest
+	h.slotDigest, h.slotHex = digest, h.canonicalHexByDigest[digest]
+	h.inflightWriteDigest = "none"
 	h.srvMu.Unlock()
-	h.record("LateWriteCommit", "", nil, "")
-}
-
-func (h *formalTraceHarness) observeWriteDispatch(live, streamCanceled, denied, uncertain bool, grant string) {
-	if denied {
-		h.writeAfterDenied = true
-	}
-	if uncertain {
-		h.writeOrReviewAfterUncert = true
-	}
-	if !live || streamCanceled || grant != "valid" {
-		h.writeWithBadGateOrGrant = true
-	}
+	h.record("LateWriteCommit", "", "", nil, "")
 }

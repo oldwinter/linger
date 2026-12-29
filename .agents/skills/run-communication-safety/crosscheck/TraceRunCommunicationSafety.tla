@@ -13,8 +13,8 @@ TraceInit ==
 (*
  * Real-code observable state projection asserted on every logged step.
  * Every field comes directly from codexOperation, permission.Reviewer,
- * runcommunication.Client, and the httptest.NewServer TeamHub fixture.
- * Zero unconstrained \E variables on observable actions or outcomes.
+ * runcommunication.Client, and the httptest.Server TeamHub fixture.
+ * Zero shadow witness booleans and zero unconstrained \E variables.
  *)
 StateMatches(e) ==
   /\ reviewMode' = e.reviewMode
@@ -23,76 +23,71 @@ StateMatches(e) ==
   /\ grantState' = e.grantState
   /\ renewCount' = e.renewCount
   /\ slotDigest' = e.slotDigest
+  /\ inflightWriteDigest' = e.inflightWriteDigest
   /\ runToolDenied' = e.runToolDenied
   /\ runWriteUncertain' = e.runWriteUncertain
+  /\ unrelatedDeclineSeen' = e.unrelatedDeclineSeen
   /\ callCount' = e.callCount
   /\ callPhase' = e.callPhase
   /\ callAction' = e.callAction
+  /\ callDigest' = e.callDigest
   /\ httpWritePosts' = e.httpWritePosts
   /\ httpReceiptPosts' = e.httpReceiptPosts
   /\ reviewCount' = e.reviewCount
-  /\ callWritePosts' = e.callWritePosts
-  /\ callReceiptPosts' = e.callReceiptPosts
+  /\ writesAtCallStart' = e.writesAtCallStart
+  /\ receiptsAtCallStart' = e.receiptsAtCallStart
   /\ lastResult' = e.lastResult
   /\ lastResultAction' = e.lastResultAction
-  /\ writeAfterDenied' = e.writeAfterDenied
-  /\ reviewAfterDenied' = e.reviewAfterDenied
-  /\ writeOrReviewAfterUncertain' = e.writeOrReviewAfterUncertain
-  /\ writeWithBadGateOrGrant' = e.writeWithBadGateOrGrant
-  /\ needsApprovalPoisoned' = e.needsApprovalPoisoned
+  /\ lastWriteDigest' = e.lastWriteDigest
 
 ActionStep(e) ==
   \/ (e.action = "GateClose" /\ GateClose)
   \/ (e.action = "StreamCancel" /\ StreamCancel)
   \/ (e.action = "CliDeclineLatch" /\ CliDeclineLatch)
+  \/ (e.action = "UnrelatedCliDecline" /\ UnrelatedCliDecline)
   \/ (e.action = "GrantExpire" /\ GrantExpire)
   \/ (e.action = "RenewFail" /\ RenewFail)
   \/ (e.action = "RenewSuccess" /\ RenewSuccess)
-  \/ (e.action = "CompetingSlotCommit" /\ CompetingSlotCommit)
+  \/ (e.action = "CompetingSlotCommit"
+        /\ "digest" \in DOMAIN e
+        /\ e.digest \in WriteDigests
+        /\ CompetingSlotCommitWithDigest(e.digest))
   \/ (e.action = "LateWriteCommit" /\ LateWriteCommit)
   \/ (e.action = "CallRejectedGateClosed"
         /\ "stepAction" \in DOMAIN e
         /\ e.stepAction \in Actions
         /\ CallRejectedGateClosedWithAction(e.stepAction))
-  \/ (e.action = "CallRejectedDeniedLatch"
+  \/ (e.action = "CallAdmit"
         /\ "stepAction" \in DOMAIN e
         /\ e.stepAction \in Actions
-        /\ CallRejectedDeniedLatchWithAction(e.stepAction))
-  \/ (e.action = "CallRejectedInvalidPayload"
-        /\ "stepAction" \in DOMAIN e
-        /\ e.stepAction \in Actions
-        /\ CallRejectedInvalidPayloadWithAction(e.stepAction))
-  \/ (e.action = "CallBlockedWriteUncertain" /\ CallBlockedWriteUncertain)
-  \/ (e.action = "CallStartReview"
-        /\ "stepAction" \in DOMAIN e
-        /\ e.stepAction \in Actions
-        /\ CallStartReviewWithAction(e.stepAction))
-  \/ (e.action = "CallStandardGrantDenied"
-        /\ "stepAction" \in DOMAIN e
-        /\ e.stepAction \in Actions
-        /\ CallStandardGrantDeniedWithAction(e.stepAction))
-  \/ (e.action = "CallStandardSendHttp"
-        /\ "stepAction" \in DOMAIN e
-        /\ e.stepAction \in Actions
-        /\ CallStandardSendHttpWithAction(e.stepAction))
+        /\ "digest" \in DOMAIN e
+        /\ e.digest \in SlotDigests
+        /\ CallAdmitWithParams(e.stepAction, e.digest))
+  \/ (e.action = "ExecRejectDeniedLatch" /\ ExecRejectDeniedLatch)
+  \/ (e.action = "ExecRejectInvalidPayload" /\ ExecRejectInvalidPayload)
+  \/ (e.action = "ExecBlockUncertainWrite" /\ ExecBlockUncertainWrite)
+  \/ (e.action = "ExecReviewCtxCancelled" /\ ExecReviewCtxCancelled)
+  \/ (e.action = "ExecStartReview" /\ ExecStartReview)
+  \/ (e.action = "ExecStandardToPostCheck" /\ ExecStandardToPostCheck)
   \/ (e.action = "ReviewResolveDeny" /\ ReviewResolveDeny)
   \/ (e.action = "ReviewResolveNeedsApproval" /\ ReviewResolveNeedsApproval)
   \/ (e.action = "ReviewResolveUnavailable" /\ ReviewResolveUnavailable)
-  \/ (e.action = "ReviewResolveAllowPostCheckReject" /\ ReviewResolveAllowPostCheckReject)
-  \/ (e.action = "ReviewResolveAllowSendHttp" /\ ReviewResolveAllowSendHttp)
+  \/ (e.action = "ReviewResolveAllow" /\ ReviewResolveAllow)
+  \/ (e.action = "PostCheckRejectGateOrDenied" /\ PostCheckRejectGateOrDenied)
+  \/ (e.action = "ClientRejectGrantInvalid" /\ ClientRejectGrantInvalid)
+  \/ (e.action = "ClientSendHttp" /\ ClientSendHttp)
   \/ (e.action = "WriteHttpConfirmed" /\ WriteHttpConfirmed)
   \/ (e.action = "WriteHttpDenied" /\ WriteHttpDenied)
   \/ (e.action = "WriteHttpConflict" /\ WriteHttpConflict)
-  \/ (e.action = "WriteHttpUncertainStartReceipt"
+  \/ (e.action = "WriteHttpUncertain"
         /\ "committed" \in DOMAIN e
         /\ e.committed \in BOOLEAN
-        /\ WriteHttpUncertainStartReceiptWithCommit(e.committed))
-  \/ (e.action = "WriteHttpUncertainSkipReceipt"
-        /\ "committed" \in DOMAIN e
-        /\ e.committed \in BOOLEAN
-        /\ WriteHttpUncertainSkipReceiptWithCommit(e.committed))
+        /\ WriteHttpUncertainWithCommit(e.committed))
+  \/ (e.action = "ReceiptSendHttp" /\ ReceiptSendHttp)
+  \/ (e.action = "ReceiptSkipInvalidCtxOrGrant" /\ ReceiptSkipInvalidCtxOrGrant)
   \/ (e.action = "ReceiptHttpConfirmed" /\ ReceiptHttpConfirmed)
-  \/ (e.action = "ReceiptHttpNotConfirmed" /\ ReceiptHttpNotConfirmed)
+  \/ (e.action = "ReceiptHttpMismatchOrEmpty" /\ ReceiptHttpMismatchOrEmpty)
+  \/ (e.action = "ReceiptHttpTransportError" /\ ReceiptHttpTransportError)
   \/ (e.action = "StatusHttpConfirmed" /\ StatusHttpConfirmed)
   \/ (e.action = "StatusHttpDenied" /\ StatusHttpDenied)
   \/ (e.action = "StatusHttpNonConfirm"

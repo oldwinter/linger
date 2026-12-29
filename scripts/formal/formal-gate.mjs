@@ -349,6 +349,30 @@ export function validateCrosscheckResult(model, result, expectedToolVersion) {
       errors.push(`${neg.errors} negative probe(s) returned ERROR`);
     }
   }
+  const prefixes = report.negativeProbePrefixes;
+  if (prefixes && Number.isSafeInteger(prefixes.total) && prefixes.total > 0) {
+    if (prefixes.agreed !== prefixes.total) {
+      errors.push(
+        `only ${prefixes.agreed ?? 0}/${prefixes.total} negative probe untampered prefixes agreed`,
+      );
+    }
+    if ((prefixes.disagreed ?? 0) > 0) {
+      errors.push(
+        `${prefixes.disagreed} negative probe untampered prefix(es) returned DISAGREES`,
+      );
+    }
+    if ((prefixes.errors ?? 0) > 0) {
+      errors.push(
+        `${prefixes.errors} negative probe untampered prefix(es) returned ERROR`,
+      );
+    }
+  }
+  const cov = report.actionCoverage;
+  if (cov && typeof cov === "object" && cov.ok === false) {
+    errors.push(
+      `crosscheck action coverage failed (distinct=${cov.distinctCovered ?? 0}, missing=${Array.isArray(cov.missingRequired) ? cov.missingRequired.join(",") : "unknown"})`,
+    );
+  }
   if (Array.isArray(report.failureReasons)) {
     for (const reason of report.failureReasons) {
       errors.push(reason);

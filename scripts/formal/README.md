@@ -55,9 +55,12 @@ The gate runs two layers with bounded parallelism (`Math.min(3, os.availablePara
      fail-closed verdict inversion (`COUNTEREXAMPLE` strictly on
      `TraceUnfinished` -> `AGREES`; exhaustive `PASS` with `leftOnQueue === 0`
      -> `DISAGREES`, exit `1`; `UNCHECKED`/`ERROR`/wrong-check violation ->
-     `ERROR`, exit `2`). Each model manifest enforces `minTraces >= 30` and
+     `ERROR`, exit `2`). Each model manifest enforces `minTraces >= 30`,
      includes built-in anti-vacuity negative probes that must return
-     `DISAGREES`.
+     `DISAGREES` while their untampered prefixes (`untamperedPrefixSteps` or
+     `steps[0..-2]`) must return `AGREES`, and optionally enforces fail-closed
+     `requiredActions` and `minDistinctActionsCovered` coverage across
+     agreeing real traces.
 2. **TLA-ts models**: Five repo-owned TLA-ts models cover host pressure
    cooldown and progress, T029 cooldown recovery, tenant library drops, and
    retry dismissal using `-noTE`, `-frame`, seed `20261219`, and fingerprint

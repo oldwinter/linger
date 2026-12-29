@@ -7,6 +7,7 @@ import {
   buildCrosscheckRunId,
   buildTraceConfig,
   classifyCrosscheckOutcome,
+  evaluateTraceActionCoverage,
   parseJsonlTrace,
   renderTlaValue,
   renderTraceDataModule,
@@ -1604,5 +1605,96 @@ describe("crosscheck-runner: classifyCrosscheckOutcome, renderTlaValue, and fail
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("plans untampered negative-probe prefix checks and enforces action coverage fail-closed", () => {
+    const jobs = buildCrosscheckJobPlan(
+      [{ name: "01.jsonl", steps: [{ action: "StepA" }, { action: "StepB" }] }],
+      [
+        {
+          id: "bad-final-step",
+          description:
+            "2-step negative probe auto-derives 1-step untampered prefix",
+          steps: [{ action: "StepA" }, { action: "BadStep" }],
+        },
+        {
+          id: "explicit-prefix",
+          description:
+            "explicit untamperedPrefixSteps overrides auto truncation",
+          untamperedPrefixSteps: [{ action: "StepA" }],
+          steps: [{ action: "StepA" }, { action: "Bad1" }, { action: "Bad2" }],
+        },
+      ],
+    );
+    const prefixJobs = jobs.filter((job) => job.kind === "negative_prefix");
+    expect(prefixJobs).toHaveLength(2);
+    expect(prefixJobs.map((job) => job.steps.length)).toEqual([1, 1]);
+    expect(
+      prefixJobs.every((job) => job.runId.startsWith("probe_prefixes")),
+    ).toBe(true);
+    expect(new Set(jobs.map((job) => job.runId)).size).toBe(jobs.length);
+
+    const covOk = evaluateTraceActionCoverage(
+      [
+        { name: "t1", steps: [{ action: "StepA" }, { action: "StepB" }] },
+        { name: "t2", steps: [{ action: "StepC" }] },
+      ],
+      { requiredActions: ["StepA", "StepC"], minDistinctActionsCovered: 3 },
+    );
+    expect(covOk).toMatchObject({
+      distinctCovered: 3,
+      requiredTotal: 2,
+      missingRequired: [],
+      minDistinctRequired: 3,
+      ok: true,
+    });
+
+    const covMissing = evaluateTraceActionCoverage(
+      [{ name: "t1", steps: [{ action: "StepA" }] }],
+      { requiredActions: ["StepA", "StepB"], minDistinctActionsCovered: 2 },
+    );
+    expect(covMissing).toMatchObject({
+      distinctCovered: 1,
+      missingRequired: ["StepB"],
+      ok: false,
+    });
+
+    const gateErrors = validateCrosscheckResult(
+      { crosscheck: { minTraces: 1 } },
+      {
+        exitCode: 0,
+        verdict: "PASS",
+        report: {
+          verdict: "PASS",
+          tool: { name: "TLC", version: "1.7.4" },
+          totalTraces: 2,
+          agrees: 2,
+          disagrees: 0,
+          errors: 0,
+          negativeProbes: { total: 2, rejected: 2, vacuous: 0, errors: 0 },
+          negativeProbePrefixes: {
+            total: 2,
+            agreed: 1,
+            disagreed: 1,
+            errors: 0,
+          },
+          actionCoverage: {
+            distinctCovered: 1,
+            requiredTotal: 2,
+            missingRequired: ["StepB"],
+            minDistinctRequired: 2,
+            ok: false,
+          },
+        },
+      },
+      "1.7.4",
+    );
+    expect(gateErrors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("untampered prefixes agreed"),
+        expect.stringContaining("untampered prefix(es) returned DISAGREES"),
+        expect.stringContaining("crosscheck action coverage failed"),
+      ]),
+    );
   });
 });

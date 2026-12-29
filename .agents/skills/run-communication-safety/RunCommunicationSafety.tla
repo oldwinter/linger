@@ -4,452 +4,469 @@ EXTENDS Integers
 CONSTANTS MaxCalls, MaxRenews
 
 Actions == {"write", "status"}
+WriteDigests == {"d1", "d2"}
+SlotDigests == {"none", "d1", "d2"}
 ReviewModes == {"reviewed", "standard"}
 GrantStates == {"valid", "expired", "revoked"}
-SlotDigests == {"none", "d1", "other"}
-CallPhases == {"idle", "reviewing", "write_inflight", "receipt_inflight", "status_inflight"}
-Results == {"none", "confirmed", "denied", "gate_rejected", "needs_approval", "unknown", "conflict"}
+CallPhases == {
+  "idle", "admitted", "reviewing", "post_review",
+  "write_inflight", "write_receipt_check", "receipt_inflight", "status_inflight"
+}
+Results == {
+  "none", "confirmed", "denied", "gate_rejected",
+  "needs_approval", "unknown", "conflict"
+}
 
 VARIABLES
-  reviewMode, gateLive, streamCancelled, grantState, renewCount, slotDigest,
-  runToolDenied, runWriteUncertain,
-  callCount, callPhase, callAction,
+  reviewMode, gateLive, streamCancelled, grantState, renewCount,
+  slotDigest, inflightWriteDigest,
+  runToolDenied, runWriteUncertain, unrelatedDeclineSeen,
+  callCount, callPhase, callAction, callDigest,
   httpWritePosts, httpReceiptPosts, reviewCount,
-  callWritePosts, callReceiptPosts,
-  lastResult, lastResultAction,
-  writeAfterDenied, reviewAfterDenied,
-  writeOrReviewAfterUncertain, writeWithBadGateOrGrant,
-  needsApprovalPoisoned
+  writesAtCallStart, receiptsAtCallStart,
+  lastResult, lastResultAction, lastWriteDigest
 
 vars == <<
-  reviewMode, gateLive, streamCancelled, grantState, renewCount, slotDigest,
-  runToolDenied, runWriteUncertain,
-  callCount, callPhase, callAction,
+  reviewMode, gateLive, streamCancelled, grantState, renewCount,
+  slotDigest, inflightWriteDigest,
+  runToolDenied, runWriteUncertain, unrelatedDeclineSeen,
+  callCount, callPhase, callAction, callDigest,
   httpWritePosts, httpReceiptPosts, reviewCount,
-  callWritePosts, callReceiptPosts,
-  lastResult, lastResultAction,
-  writeAfterDenied, reviewAfterDenied,
-  writeOrReviewAfterUncertain, writeWithBadGateOrGrant,
-  needsApprovalPoisoned
+  writesAtCallStart, receiptsAtCallStart,
+  lastResult, lastResultAction, lastWriteDigest
 >>
 
-envVars == <<reviewMode, gateLive, streamCancelled, grantState, renewCount, slotDigest>>
-latchVars == <<runToolDenied, runWriteUncertain>>
-counterVars == <<callCount, httpWritePosts, httpReceiptPosts, reviewCount, callWritePosts, callReceiptPosts>>
-callVars == <<callCount, callPhase, callAction, httpWritePosts, httpReceiptPosts,
-              reviewCount, callWritePosts, callReceiptPosts, lastResult, lastResultAction>>
-witnessVars == <<writeAfterDenied, reviewAfterDenied, writeOrReviewAfterUncertain,
-                 writeWithBadGateOrGrant, needsApprovalPoisoned>>
+envVars == <<reviewMode, gateLive, streamCancelled, grantState, renewCount, slotDigest, inflightWriteDigest>>
+latchVars == <<runToolDenied, runWriteUncertain, unrelatedDeclineSeen>>
+counterVars == <<callCount, httpWritePosts, httpReceiptPosts, reviewCount, writesAtCallStart, receiptsAtCallStart>>
+callVars == <<callCount, callPhase, callAction, callDigest, httpWritePosts, httpReceiptPosts,
+              reviewCount, writesAtCallStart, receiptsAtCallStart,
+              lastResult, lastResultAction, lastWriteDigest>>
 
 Active == callCount < MaxCalls \/ callPhase /= "idle"
 
 (*
- * Grounded in:
- * - apps/computer/local-daemon/internal/runcommunication/client.go
- * - apps/computer/local-daemon/internal/provider/native/codex_communication.go
- * - apps/computer/local-daemon/internal/provider/native/codex_events.go
- * - apps/computer/local-daemon/internal/permission/reviewer.go
- * - apps/teamhub/internal/runcommunication/service.go
+ * Grounded line-for-line in:
+ * - apps/computer/local-daemon/internal/runcommunication/client.go (L56-152)
+ * - apps/computer/local-daemon/internal/provider/native/codex_communication.go (L13-206)
+ * - apps/computer/local-daemon/internal/provider/native/codex_events.go (L146-173, L299-341, L374-383)
+ * - apps/computer/local-daemon/internal/permission/reviewer.go (L136-375)
+ * - apps/teamhub/internal/runcommunication/service.go (L80-165)
  *)
 
 Init ==
   /\ reviewMode \in ReviewModes
   /\ gateLive = TRUE /\ streamCancelled = FALSE
-  /\ grantState = "valid" /\ renewCount = 0 /\ slotDigest = "none"
-  /\ runToolDenied = FALSE /\ runWriteUncertain = FALSE
-  /\ callCount = 0 /\ callPhase = "idle" /\ callAction = "none"
+  /\ grantState = "valid" /\ renewCount = 0
+  /\ slotDigest = "none" /\ inflightWriteDigest = "none"
+  /\ runToolDenied = FALSE /\ runWriteUncertain = FALSE /\ unrelatedDeclineSeen = FALSE
+  /\ callCount = 0 /\ callPhase = "idle" /\ callAction = "none" /\ callDigest = "none"
   /\ httpWritePosts = 0 /\ httpReceiptPosts = 0 /\ reviewCount = 0
-  /\ callWritePosts = 0 /\ callReceiptPosts = 0
-  /\ lastResult = "none" /\ lastResultAction = "none"
-  /\ writeAfterDenied = FALSE /\ reviewAfterDenied = FALSE
-  /\ writeOrReviewAfterUncertain = FALSE /\ writeWithBadGateOrGrant = FALSE
-  /\ needsApprovalPoisoned = FALSE
+  /\ writesAtCallStart = 0 /\ receiptsAtCallStart = 0
+  /\ lastResult = "none" /\ lastResultAction = "none" /\ lastWriteDigest = "none"
 
-(* codex_events.go:169,305-306: turn/completed closes turn gate and clears steerable *)
+(* codex_events.go:165-171,301-306: turn/completed closes turn gate and clears steerable *)
 GateClose ==
   /\ Active /\ gateLive
   /\ gateLive' = FALSE
-  /\ UNCHANGED <<reviewMode, streamCancelled, grantState, renewCount, slotDigest,
-                 latchVars, callVars, witnessVars>>
+  /\ UNCHANGED <<reviewMode, streamCancelled, grantState, renewCount,
+                 slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* codex_operation.go:187,246 & codex_runtime.go:103: op.cancelStream cancels streamCtx *)
+(* codex_operation.go:187,246 & codex_runtime.go:103: cancelStream cancels op.streamCtx *)
 StreamCancel ==
   /\ Active /\ ~streamCancelled
   /\ streamCancelled' = TRUE /\ gateLive' = FALSE
-  /\ UNCHANGED <<reviewMode, grantState, renewCount, slotDigest,
-                 latchVars, callVars, witnessVars>>
+  /\ UNCHANGED <<reviewMode, grantState, renewCount,
+                 slotDigest, inflightWriteDigest, latchVars, callVars>>
 
 (* codex_events.go:380-383: declined TeamHub CLI message write sets op.runToolDenied *)
 CliDeclineLatch ==
   /\ Active /\ ~runToolDenied
   /\ runToolDenied' = TRUE
-  /\ UNCHANGED <<envVars, runWriteUncertain, callVars, witnessVars>>
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, callVars>>
 
-(* client.go:114: wall clock passes c.expires *)
+(* codex_events.go:380-383 & codex_communication_test.go:180-190: unrelated CLI decline never latches *)
+UnrelatedCliDecline ==
+  /\ Active /\ ~unrelatedDeclineSeen /\ ~runToolDenied
+  /\ unrelatedDeclineSeen' = TRUE
+  /\ UNCHANGED <<envVars, runToolDenied, runWriteUncertain, callVars>>
+
+(* client.go:115: wall clock passes c.expires *)
 GrantExpire ==
   /\ Active /\ grantState = "valid"
   /\ grantState' = "expired"
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, renewCount, slotDigest,
-                 latchVars, callVars, witnessVars>>
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, renewCount,
+                 slotDigest, inflightWriteDigest, latchVars, callVars>>
 
 (* client.go:74-82: Client.Renew(invalid) clears bearer and grant under c.mu *)
 RenewFail ==
   /\ Active /\ grantState \in {"valid", "expired"}
   /\ grantState' = "revoked"
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, renewCount, slotDigest,
-                 latchVars, callVars, witnessVars>>
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, renewCount,
+                 slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* client.go:74-85 & cli_run_context.go:264: Client.Renew(valid) installs fresh bearer/grant *)
+(* client.go:74-85 & cli_run_context.go:244-272: Client.Renew(valid) installs fresh bearer/grant *)
 RenewSuccess ==
   /\ Active /\ grantState \in {"expired", "revoked"} /\ renewCount < MaxRenews
   /\ grantState' = "valid" /\ renewCount' = renewCount + 1
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, slotDigest,
-                 latchVars, callVars, witnessVars>>
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled,
+                 slotDigest, inflightWriteDigest, latchVars, callVars>>
 
-(* client.go:95-96 & teamhub/service.go:130-164: competing differently worded writer wins slot *)
+(* client.go:95-96 & teamhub/service.go:140-165: competing writer wins slot with digest d *)
+CompetingSlotCommitWithDigest(d) ==
+  /\ Active /\ slotDigest = "none" /\ d \in WriteDigests
+  /\ slotDigest' = d
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
+                 inflightWriteDigest, latchVars, callVars>>
+
 CompetingSlotCommit ==
   /\ Active /\ slotDigest = "none"
-  /\ slotDigest' = "other"
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
-                 latchVars, callVars, witnessVars>>
+  /\ \E d \in WriteDigests : CompetingSlotCommitWithDigest(d)
 
-(* client_test.go:131-172: previously dispatched timed-out write commits late on TeamHub *)
+(* client_test.go:131-172: previously dispatched uncertain write commits late on TeamHub *)
 LateWriteCommit ==
-  /\ Active /\ httpWritePosts > 0 /\ slotDigest = "none"
-  /\ slotDigest' = "d1"
+  /\ Active /\ inflightWriteDigest /= "none" /\ slotDigest = "none"
+  /\ slotDigest' = inflightWriteDigest
+  /\ inflightWriteDigest' = "none"
   /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
-                 latchVars, callVars, witnessVars>>
+                 latchVars, callVars>>
 
 (* codex_communication.go:138-140: !op.liveRunCall(call) returns Denied early without latching *)
 CallRejectedGateClosedWithAction(act) ==
-  /\ callPhase = "idle" /\ callCount < MaxCalls
+  /\ callPhase = "idle" /\ callCount < MaxCalls /\ act \in Actions
   /\ (~gateLive \/ streamCancelled)
   /\ callCount' = callCount + 1
-  /\ callWritePosts' = 0 /\ callReceiptPosts' = 0
-  /\ lastResult' = "gate_rejected" /\ lastResultAction' = act
-  /\ UNCHANGED <<envVars, latchVars, callPhase, callAction,
-                 httpWritePosts, httpReceiptPosts, reviewCount, witnessVars>>
+  /\ writesAtCallStart' = httpWritePosts /\ receiptsAtCallStart' = httpReceiptPosts
+  /\ lastResult' = "gate_rejected" /\ lastResultAction' = act /\ lastWriteDigest' = "none"
+  /\ UNCHANGED <<envVars, latchVars, callPhase, callAction, callDigest,
+                 httpWritePosts, httpReceiptPosts, reviewCount>>
 
 CallRejectedGateClosed ==
   /\ callPhase = "idle"
   /\ \E act \in Actions : CallRejectedGateClosedWithAction(act)
 
-(* codex_communication.go:177,159: op.runToolDenied.Load() rejects immediately with 0 review and 0 HTTP *)
-CallRejectedDeniedLatchWithAction(act) ==
-  /\ callPhase = "idle" /\ callCount < MaxCalls
-  /\ gateLive /\ ~streamCancelled /\ runToolDenied
-  /\ callCount' = callCount + 1 /\ runToolDenied' = TRUE
-  /\ callWritePosts' = 0 /\ callReceiptPosts' = 0
-  /\ lastResult' = "denied" /\ lastResultAction' = act
-  /\ UNCHANGED <<envVars, runWriteUncertain, callPhase, callAction,
-                 httpWritePosts, httpReceiptPosts, reviewCount, witnessVars>>
+(* codex_communication.go:136-148: op.runToolMu.Lock() + liveRunCall(call) passes + emit(EventToolCall) *)
+CallAdmitWithParams(act, d) ==
+  /\ callPhase = "idle" /\ callCount < MaxCalls /\ act \in Actions
+  /\ gateLive /\ ~streamCancelled
+  /\ (act = "write" => d \in WriteDigests)
+  /\ (act = "status" => d = "none")
+  /\ callCount' = callCount + 1
+  /\ callPhase' = "admitted" /\ callAction' = act /\ callDigest' = d
+  /\ writesAtCallStart' = httpWritePosts /\ receiptsAtCallStart' = httpReceiptPosts
+  /\ lastResult' = "none" /\ lastResultAction' = "none" /\ lastWriteDigest' = "none"
+  /\ UNCHANGED <<envVars, latchVars, httpWritePosts, httpReceiptPosts, reviewCount>>
 
-CallRejectedDeniedLatch ==
+CallAdmit ==
   /\ callPhase = "idle"
-  /\ \E act \in Actions : CallRejectedDeniedLatchWithAction(act)
+  /\ \/ \E d \in WriteDigests : CallAdmitWithParams("write", d)
+     \/ CallAdmitWithParams("status", "none")
+
+(* codex_communication.go:177,159: op.runToolDenied.Load() rejects immediately with 0 review and 0 HTTP *)
+ExecRejectDeniedLatch ==
+  /\ callPhase = "admitted"
+  /\ runToolDenied
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runToolDenied' = TRUE
+  /\ lastResult' = "denied" /\ lastResultAction' = callAction
+  /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
 (* codex_communication.go:176-179,159: invalid payload (!ok) or !supportsRunTools latches runToolDenied *)
-CallRejectedInvalidPayloadWithAction(act) ==
-  /\ callPhase = "idle" /\ callCount < MaxCalls
-  /\ gateLive /\ ~streamCancelled /\ ~runToolDenied
-  /\ callCount' = callCount + 1 /\ runToolDenied' = TRUE
-  /\ callWritePosts' = 0 /\ callReceiptPosts' = 0
-  /\ lastResult' = "denied" /\ lastResultAction' = act
-  /\ UNCHANGED <<envVars, runWriteUncertain, callPhase, callAction,
-                 httpWritePosts, httpReceiptPosts, reviewCount, witnessVars>>
-
-CallRejectedInvalidPayload ==
-  /\ callPhase = "idle"
-  /\ \E act \in Actions : CallRejectedInvalidPayloadWithAction(act)
+ExecRejectInvalidPayload ==
+  /\ callPhase = "admitted"
+  /\ ~runToolDenied
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runToolDenied' = TRUE
+  /\ lastResult' = "denied" /\ lastResultAction' = callAction
+  /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
 (* codex_communication.go:181-183,162-165: runWriteUncertain blocks writes before review and HTTP *)
-CallBlockedWriteUncertain ==
-  /\ callPhase = "idle" /\ callCount < MaxCalls
-  /\ gateLive /\ ~streamCancelled /\ ~runToolDenied /\ runWriteUncertain
-  /\ callCount' = callCount + 1 /\ runWriteUncertain' = TRUE
-  /\ callWritePosts' = 0 /\ callReceiptPosts' = 0
-  /\ lastResult' = "unknown" /\ lastResultAction' = "write"
-  /\ UNCHANGED <<envVars, runToolDenied, callPhase, callAction,
-                 httpWritePosts, httpReceiptPosts, reviewCount, witnessVars>>
+ExecBlockUncertainWrite ==
+  /\ callPhase = "admitted"
+  /\ ~runToolDenied
+  /\ callAction = "write" /\ runWriteUncertain
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runWriteUncertain' = TRUE
+  /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
+  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:184-190 & reviewer.go:322-345: enter PermissionReviewer.Review *)
-CallStartReviewWithAction(act) ==
-  /\ callPhase = "idle"
-  /\ callCount < MaxCalls
+(* codex_communication.go:184-199 & reviewer.go:315: streamCtx already cancelled before Requester.Request -> Unavailable *)
+ExecReviewCtxCancelled ==
+  /\ callPhase = "admitted"
   /\ reviewMode = "reviewed"
-  /\ gateLive /\ ~streamCancelled
   /\ ~runToolDenied
-  /\ (act = "write" => ~runWriteUncertain)
-  /\ callCount' = callCount + 1
-  /\ callPhase' = "reviewing" /\ callAction' = act
+  /\ (callAction = "write" => ~runWriteUncertain)
+  /\ streamCancelled
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runWriteUncertain' = IF callAction = "write" THEN TRUE ELSE runWriteUncertain
+  /\ lastResult' = "unknown" /\ lastResultAction' = callAction
+  /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
+  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+
+(* codex_communication.go:184-191 & reviewer.go:328-346: enter PermissionReviewer.Review (Requester.Request) *)
+ExecStartReview ==
+  /\ callPhase = "admitted"
+  /\ reviewMode = "reviewed"
+  /\ ~runToolDenied
+  /\ (callAction = "write" => ~runWriteUncertain)
+  /\ ~streamCancelled
+  /\ callPhase' = "reviewing"
   /\ reviewCount' = reviewCount + 1
-  /\ callWritePosts' = 0 /\ callReceiptPosts' = 0
-  /\ reviewAfterDenied' = (reviewAfterDenied \/ runToolDenied)
-  /\ writeOrReviewAfterUncertain' = (writeOrReviewAfterUncertain \/ (act = "write" /\ runWriteUncertain))
-  /\ UNCHANGED <<envVars, latchVars, httpWritePosts, httpReceiptPosts,
-                 lastResult, lastResultAction, writeAfterDenied,
-                 writeWithBadGateOrGrant, needsApprovalPoisoned>>
+  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
+                 httpWritePosts, httpReceiptPosts, writesAtCallStart, receiptsAtCallStart,
+                 lastResult, lastResultAction, lastWriteDigest>>
 
-CallStartReview ==
-  /\ callPhase = "idle"
-  /\ \E act \in Actions : CallStartReviewWithAction(act)
-
-(* codex_communication.go:184,202-205 & client.go:114: standard mode (no reviewer), grant invalid -> Denied *)
-CallStandardGrantDeniedWithAction(act) ==
-  /\ callPhase = "idle" /\ callCount < MaxCalls
+(* codex_communication.go:184,202: standard mode (PermissionReviewer == nil) skips review to post-check *)
+ExecStandardToPostCheck ==
+  /\ callPhase = "admitted"
   /\ reviewMode = "standard"
-  /\ gateLive /\ ~streamCancelled /\ ~runToolDenied
-  /\ (act = "write" => ~runWriteUncertain)
-  /\ grantState /= "valid"
-  /\ callCount' = callCount + 1 /\ runToolDenied' = TRUE
-  /\ callWritePosts' = 0 /\ callReceiptPosts' = 0
-  /\ lastResult' = "denied" /\ lastResultAction' = act
-  /\ UNCHANGED <<envVars, runWriteUncertain, callPhase, callAction,
-                 httpWritePosts, httpReceiptPosts, reviewCount, witnessVars>>
-
-CallStandardGrantDenied ==
-  /\ callPhase = "idle"
-  /\ \E act \in Actions : CallStandardGrantDeniedWithAction(act)
-
-(* codex_communication.go:184,202-205 & client.go:111-130: standard mode dispatches HTTP POST *)
-CallStandardSendHttpWithAction(act) ==
-  /\ callPhase = "idle"
-  /\ callCount < MaxCalls
-  /\ reviewMode = "standard"
-  /\ gateLive /\ ~streamCancelled
   /\ ~runToolDenied
-  /\ (act = "write" => ~runWriteUncertain)
-  /\ grantState = "valid"
-  /\ callCount' = callCount + 1 /\ callAction' = act
-  /\ IF act = "write"
-       THEN
-         /\ callPhase' = "write_inflight"
-         /\ httpWritePosts' = httpWritePosts + 1 /\ httpReceiptPosts' = httpReceiptPosts
-         /\ callWritePosts' = 1 /\ callReceiptPosts' = 0
-         /\ writeAfterDenied' = (writeAfterDenied \/ runToolDenied)
-         /\ writeOrReviewAfterUncertain' = (writeOrReviewAfterUncertain \/ runWriteUncertain)
-         /\ writeWithBadGateOrGrant' = (writeWithBadGateOrGrant \/ ~gateLive \/ streamCancelled \/ grantState /= "valid")
-       ELSE
-         /\ callPhase' = "status_inflight"
-         /\ httpWritePosts' = httpWritePosts /\ httpReceiptPosts' = httpReceiptPosts + 1
-         /\ callWritePosts' = 0 /\ callReceiptPosts' = 0
-         /\ UNCHANGED <<writeAfterDenied, writeOrReviewAfterUncertain, writeWithBadGateOrGrant>>
-  /\ UNCHANGED <<envVars, latchVars, reviewCount, lastResult, lastResultAction,
-                 reviewAfterDenied, needsApprovalPoisoned>>
-
-CallStandardSendHttp ==
-  /\ callPhase = "idle"
-  /\ \E act \in Actions : CallStandardSendHttpWithAction(act)
+  /\ (callAction = "write" => ~runWriteUncertain)
+  /\ callPhase' = "post_review"
+  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
+                 lastResult, lastResultAction, lastWriteDigest>>
 
 (* codex_communication.go:194-195,159: permission.Deny latches runToolDenied *)
 ReviewResolveDeny ==
   /\ callPhase = "reviewing"
-  /\ callPhase' = "idle"
-  /\ callAction' = "none"
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = callAction
-  /\ UNCHANGED <<envVars, runWriteUncertain, counterVars, witnessVars>>
+  /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
 (* codex_communication.go:196-197,155-157: permission.NeedsApproval preserves retryability without latching *)
 ReviewResolveNeedsApproval ==
   /\ callPhase = "reviewing"
-  /\ LET nextDenied == runToolDenied
-         nextUncertain == runWriteUncertain
-     IN
-     /\ callPhase' = "idle" /\ callAction' = "none"
-     /\ runToolDenied' = nextDenied /\ runWriteUncertain' = nextUncertain
-     /\ needsApprovalPoisoned' =
-          (needsApprovalPoisoned \/ (~runToolDenied /\ nextDenied) \/ (~runWriteUncertain /\ nextUncertain))
-     /\ lastResult' = "needs_approval" /\ lastResultAction' = callAction
-  /\ UNCHANGED <<envVars, counterVars, writeAfterDenied, reviewAfterDenied,
-                 writeOrReviewAfterUncertain, writeWithBadGateOrGrant>>
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runToolDenied' = runToolDenied
+  /\ runWriteUncertain' = runWriteUncertain
+  /\ lastResult' = "needs_approval" /\ lastResultAction' = callAction
+  /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
+  /\ UNCHANGED <<envVars, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:198-199,162-165 & reviewer.go:349-352: Unavailable / timeout / ctx.Done *)
+(* codex_communication.go:198-199,162-165 & reviewer.go:370-374: Unavailable / timeout / ctx.Done *)
 ReviewResolveUnavailable ==
   /\ callPhase = "reviewing"
-  /\ callPhase' = "idle" /\ callAction' = "none"
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runWriteUncertain' = IF callAction = "write" THEN TRUE ELSE runWriteUncertain
   /\ lastResult' = "unknown" /\ lastResultAction' = callAction
-  /\ UNCHANGED <<envVars, runToolDenied, counterVars, witnessVars>>
+  /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
+  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:202-204,159 & client.go:114: post-review TOCTOU or grant check rejects before HTTP *)
-ReviewResolveAllowPostCheckReject ==
+(* codex_communication.go:193: permission.Allow proceeds to L202 post-review TOCTOU check *)
+ReviewResolveAllow ==
   /\ callPhase = "reviewing"
-  /\ (~gateLive \/ streamCancelled \/ runToolDenied \/ grantState /= "valid")
-  /\ callPhase' = "idle" /\ callAction' = "none"
+  /\ callPhase' = "post_review"
+  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
+                 lastResult, lastResultAction, lastWriteDigest>>
+
+(* codex_communication.go:202-204,159: post-review TOCTOU check rejects closed gate, cancelled ctx, or denied latch *)
+PostCheckRejectGateOrDenied ==
+  /\ callPhase = "post_review"
+  /\ (~gateLive \/ streamCancelled \/ runToolDenied)
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runToolDenied' = TRUE
   /\ lastResult' = "denied" /\ lastResultAction' = callAction
-  /\ UNCHANGED <<envVars, runWriteUncertain, counterVars, witnessVars>>
+  /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* codex_communication.go:193,202-205 & client.go:111-130: Allow passes TOCTOU and grant check -> send HTTP *)
-ReviewResolveAllowSendHttp ==
-  /\ callPhase = "reviewing"
+(* codex_communication.go:202,205 & client.go:112-116: Client.once rejects invalid/expired grant before HTTP *)
+ClientRejectGrantInvalid ==
+  /\ callPhase = "post_review"
+  /\ gateLive /\ ~streamCancelled /\ ~runToolDenied
+  /\ grantState /= "valid"
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runToolDenied' = TRUE
+  /\ lastResult' = "denied" /\ lastResultAction' = callAction
+  /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
+
+(* codex_communication.go:202,205 & client.go:112-132: passes L202 and c.once grant check -> send 1 HTTP POST *)
+ClientSendHttp ==
+  /\ callPhase = "post_review"
   /\ gateLive /\ ~streamCancelled
   /\ ~runToolDenied
   /\ grantState = "valid"
   /\ IF callAction = "write"
        THEN
          /\ callPhase' = "write_inflight"
-         /\ httpWritePosts' = httpWritePosts + 1 /\ httpReceiptPosts' = httpReceiptPosts
-         /\ callWritePosts' = callWritePosts + 1 /\ callReceiptPosts' = callReceiptPosts
-         /\ writeAfterDenied' = (writeAfterDenied \/ runToolDenied)
-         /\ writeOrReviewAfterUncertain' = (writeOrReviewAfterUncertain \/ runWriteUncertain)
-         /\ writeWithBadGateOrGrant' = (writeWithBadGateOrGrant \/ ~gateLive \/ streamCancelled \/ grantState /= "valid")
+         /\ httpWritePosts' = httpWritePosts + 1
+         /\ httpReceiptPosts' = httpReceiptPosts
        ELSE
          /\ callPhase' = "status_inflight"
-         /\ httpWritePosts' = httpWritePosts /\ httpReceiptPosts' = httpReceiptPosts + 1
-         /\ callWritePosts' = callWritePosts /\ callReceiptPosts' = callReceiptPosts
-         /\ UNCHANGED <<writeAfterDenied, writeOrReviewAfterUncertain, writeWithBadGateOrGrant>>
-  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, reviewCount,
-                 lastResult, lastResultAction, reviewAfterDenied, needsApprovalPoisoned>>
+         /\ httpWritePosts' = httpWritePosts
+         /\ httpReceiptPosts' = httpReceiptPosts + 1
+  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
+                 reviewCount, writesAtCallStart, receiptsAtCallStart,
+                 lastResult, lastResultAction, lastWriteDigest>>
 
-(* client.go:92,141-148: write POST returns 200 {"state":"confirmed"} *)
+(* client.go:92,142-148: write POST commits callDigest (or matches idempotently) -> 200 confirmed *)
 WriteHttpConfirmed ==
-  /\ callPhase = "write_inflight" /\ slotDigest \in {"none", "d1"}
-  /\ slotDigest' = "d1" /\ callPhase' = "idle" /\ callAction' = "none"
-  /\ lastResult' = "confirmed" /\ lastResultAction' = "write"
+  /\ callPhase = "write_inflight"
+  /\ slotDigest \in {"none", callDigest}
+  /\ slotDigest' = callDigest
+  /\ inflightWriteDigest' = IF inflightWriteDigest = callDigest THEN "none" ELSE inflightWriteDigest
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ lastResult' = "confirmed" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
-                 latchVars, counterVars, witnessVars>>
+                 latchVars, counterVars>>
 
-(* client.go:136-137 & codex_communication.go:159: write POST gets 400/401/403/404/405 -> Denied *)
+(* client.go:138-139 & codex_communication.go:159: write POST gets 400/401/403/404/405 -> Denied *)
 WriteHttpDenied ==
   /\ callPhase = "write_inflight"
-  /\ callPhase' = "idle" /\ callAction' = "none"
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runToolDenied' = TRUE
-  /\ lastResult' = "denied" /\ lastResultAction' = "write"
-  /\ UNCHANGED <<envVars, runWriteUncertain, counterVars, witnessVars>>
+  /\ lastResult' = "denied" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:138-139 & codex_communication.go:162-165: write POST gets 409 Conflict -> latches uncertain *)
+(* client.go:140-141 & codex_communication.go:162-165: competing digest in slot -> 409 Conflict *)
 WriteHttpConflict ==
-  /\ callPhase = "write_inflight" /\ slotDigest = "other"
-  /\ callPhase' = "idle" /\ callAction' = "none"
-  /\ runWriteUncertain' = TRUE
-  /\ lastResult' = "conflict" /\ lastResultAction' = "write"
-  /\ UNCHANGED <<envVars, runToolDenied, counterVars, witnessVars>>
-
-(* client.go:92-98,131-150: write POST returns Unknown (5xx/307/timeout/truncated) -> 1 digest receipt POST *)
-WriteHttpUncertainStartReceiptWithCommit(committed) ==
   /\ callPhase = "write_inflight"
+  /\ slotDigest /= "none" /\ slotDigest /= callDigest
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runWriteUncertain' = TRUE
+  /\ lastResult' = "conflict" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
+  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+
+(* client.go:92,133-151: write POST returns Unknown (5xx/307/timeout/truncated); transitions to receipt check *)
+WriteHttpUncertainWithCommit(committed) ==
+  /\ callPhase = "write_inflight" /\ committed \in BOOLEAN
+  /\ (committed => slotDigest \in {"none", callDigest})
+  /\ slotDigest' = IF committed THEN callDigest ELSE slotDigest
+  /\ inflightWriteDigest' =
+       IF ~committed /\ slotDigest = "none" THEN callDigest
+       ELSE IF committed THEN "none"
+       ELSE inflightWriteDigest
+  /\ callPhase' = "write_receipt_check"
+  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
+                 latchVars, callAction, callDigest, counterVars,
+                 lastResult, lastResultAction, lastWriteDigest>>
+
+WriteHttpUncertain ==
+  /\ callPhase = "write_inflight"
+  /\ \E committed \in BOOLEAN : WriteHttpUncertainWithCommit(committed)
+
+(* client.go:99,112-132: uncertain write sends at most 1 SHA-256 digest-bound status receipt POST *)
+ReceiptSendHttp ==
+  /\ callPhase = "write_receipt_check"
   /\ ~streamCancelled /\ grantState = "valid"
-  /\ (committed => slotDigest \in {"none", "d1"})
-  /\ slotDigest' = IF committed THEN "d1" ELSE slotDigest
   /\ callPhase' = "receipt_inflight"
-  /\ httpWritePosts' = httpWritePosts
   /\ httpReceiptPosts' = httpReceiptPosts + 1
-  /\ callWritePosts' = callWritePosts
-  /\ callReceiptPosts' = callReceiptPosts + 1
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
-                 latchVars, callCount, callAction, reviewCount,
-                 lastResult, lastResultAction, witnessVars>>
+  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
+                 httpWritePosts, reviewCount, writesAtCallStart, receiptsAtCallStart,
+                 lastResult, lastResultAction, lastWriteDigest>>
 
-WriteHttpUncertainStartReceipt ==
-  /\ callPhase = "write_inflight"
-  /\ \E committed \in BOOLEAN : WriteHttpUncertainStartReceiptWithCommit(committed)
-
-(* client.go:98,114 & codex_communication.go:164: write POST Unknown and ctx/grant invalid -> skip receipt, Unknown *)
-WriteHttpUncertainSkipReceiptWithCommit(committed) ==
-  /\ callPhase = "write_inflight"
+(* client.go:99,115 & codex_communication.go:164: ctx cancelled or grant invalid skips receipt query -> Unknown *)
+ReceiptSkipInvalidCtxOrGrant ==
+  /\ callPhase = "write_receipt_check"
   /\ (streamCancelled \/ grantState /= "valid")
-  /\ (committed => slotDigest \in {"none", "d1"})
-  /\ slotDigest' = IF committed THEN "d1" ELSE slotDigest
-  /\ callPhase' = "idle" /\ callAction' = "none"
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runWriteUncertain' = TRUE
-  /\ lastResult' = "unknown" /\ lastResultAction' = "write"
-  /\ UNCHANGED <<reviewMode, gateLive, streamCancelled, grantState, renewCount,
-                 runToolDenied, counterVars, witnessVars>>
+  /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
+  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-WriteHttpUncertainSkipReceipt ==
-  /\ callPhase = "write_inflight"
-  /\ \E committed \in BOOLEAN : WriteHttpUncertainSkipReceiptWithCommit(committed)
-
-(* client.go:98-99 & teamhub/service.go:108-114: digest receipt matches winning slot "d1" -> Confirmed *)
+(* client.go:99-100 & teamhub/service.go:108-123: digest receipt matches winning slot == callDigest -> Confirmed *)
 ReceiptHttpConfirmed ==
   /\ callPhase = "receipt_inflight"
-  /\ slotDigest = "d1"
-  /\ callPhase' = "idle" /\ callAction' = "none"
-  /\ lastResult' = "confirmed" /\ lastResultAction' = "write"
-  /\ UNCHANGED <<envVars, latchVars, counterVars, witnessVars>>
+  /\ slotDigest = callDigest /\ callDigest /= "none"
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ lastResult' = "confirmed" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
+  /\ UNCHANGED <<envVars, latchVars, counterVars>>
 
-(* client.go:98-100 & codex_communication.go:164: digest receipt not confirmed (empty/mismatch/error) -> Unknown *)
-ReceiptHttpNotConfirmed ==
+(* client.go:99-102 & teamhub/service.go:108-123: slot empty or competing digest /= callDigest -> Unknown *)
+ReceiptHttpMismatchOrEmpty ==
   /\ callPhase = "receipt_inflight"
-  /\ callPhase' = "idle" /\ callAction' = "none"
+  /\ slotDigest /= callDigest
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runWriteUncertain' = TRUE
-  /\ lastResult' = "unknown" /\ lastResultAction' = "write"
-  /\ UNCHANGED <<envVars, runToolDenied, counterVars, witnessVars>>
+  /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
+  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:101-104 & teamhub/service.go:97-127: explicit status call confirms committed receipt *)
+(* client.go:99-102,133-151: digest matches on server, but receipt HTTP itself failed (5xx/4xx/err) -> Unknown *)
+ReceiptHttpTransportError ==
+  /\ callPhase = "receipt_inflight"
+  /\ slotDigest = callDigest
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runWriteUncertain' = TRUE
+  /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
+  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+
+(* client.go:104-106,142-148 & teamhub/service.go:107-135: explicit status call confirms committed receipt *)
 StatusHttpConfirmed ==
   /\ callPhase = "status_inflight" /\ slotDigest /= "none"
-  /\ callPhase' = "idle" /\ callAction' = "none"
-  /\ lastResult' = "confirmed" /\ lastResultAction' = "status"
-  /\ UNCHANGED <<envVars, latchVars, counterVars, witnessVars>>
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ lastResult' = "confirmed" /\ lastResultAction' = "status" /\ lastWriteDigest' = "none"
+  /\ UNCHANGED <<envVars, latchVars, counterVars>>
 
-(* client.go:136-137 & codex_communication.go:159: explicit status call gets 4xx Denied -> latches runToolDenied *)
+(* client.go:138-139 & codex_communication.go:159: explicit status call gets 4xx Denied -> latches runToolDenied *)
 StatusHttpDenied ==
   /\ callPhase = "status_inflight"
-  /\ callPhase' = "idle" /\ callAction' = "none"
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runToolDenied' = TRUE
-  /\ lastResult' = "denied" /\ lastResultAction' = "status"
-  /\ UNCHANGED <<envVars, runWriteUncertain, counterVars, witnessVars>>
+  /\ lastResult' = "denied" /\ lastResultAction' = "status" /\ lastWriteDigest' = "none"
+  /\ UNCHANGED <<envVars, runWriteUncertain, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:131-150 & codex_communication.go:162-165: explicit status Unknown/Conflict does NOT set runWriteUncertain *)
+(* client.go:133-151 & codex_communication.go:162-165: explicit status Unknown/Conflict never sets runWriteUncertain *)
 StatusHttpNonConfirmWithState(st) ==
   /\ callPhase = "status_inflight" /\ st \in {"unknown", "conflict"}
-  /\ callPhase' = "idle" /\ callAction' = "none"
-  /\ lastResult' = st /\ lastResultAction' = "status"
-  /\ UNCHANGED <<envVars, latchVars, counterVars, witnessVars>>
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ lastResult' = st /\ lastResultAction' = "status" /\ lastWriteDigest' = "none"
+  /\ UNCHANGED <<envVars, latchVars, counterVars>>
 
 StatusHttpNonConfirm ==
   /\ callPhase = "status_inflight"
   /\ \E st \in {"unknown", "conflict"} : StatusHttpNonConfirmWithState(st)
 
-(* Settled idle end state: no call is stuck in reviewing or HTTP inflight *)
+(* Settled idle state: no call is stuck in admitted, reviewing, post_review, or HTTP inflight *)
 Quiescent ==
   /\ callPhase = "idle"
   /\ UNCHANGED vars
 
 Next ==
-  \/ GateClose \/ StreamCancel \/ CliDeclineLatch
+  \/ GateClose \/ StreamCancel \/ CliDeclineLatch \/ UnrelatedCliDecline
   \/ GrantExpire \/ RenewFail \/ RenewSuccess
   \/ CompetingSlotCommit \/ LateWriteCommit
-  \/ CallRejectedGateClosed \/ CallRejectedDeniedLatch
-  \/ CallRejectedInvalidPayload \/ CallBlockedWriteUncertain
-  \/ CallStartReview \/ CallStandardGrantDenied \/ CallStandardSendHttp
-  \/ ReviewResolveDeny \/ ReviewResolveNeedsApproval \/ ReviewResolveUnavailable
-  \/ ReviewResolveAllowPostCheckReject \/ ReviewResolveAllowSendHttp
-  \/ WriteHttpConfirmed \/ WriteHttpDenied \/ WriteHttpConflict
-  \/ WriteHttpUncertainStartReceipt \/ WriteHttpUncertainSkipReceipt
-  \/ ReceiptHttpConfirmed \/ ReceiptHttpNotConfirmed
+  \/ CallRejectedGateClosed \/ CallAdmit
+  \/ ExecRejectDeniedLatch \/ ExecRejectInvalidPayload \/ ExecBlockUncertainWrite
+  \/ ExecReviewCtxCancelled \/ ExecStartReview \/ ExecStandardToPostCheck
+  \/ ReviewResolveDeny \/ ReviewResolveNeedsApproval \/ ReviewResolveUnavailable \/ ReviewResolveAllow
+  \/ PostCheckRejectGateOrDenied \/ ClientRejectGrantInvalid \/ ClientSendHttp
+  \/ WriteHttpConfirmed \/ WriteHttpDenied \/ WriteHttpConflict \/ WriteHttpUncertain
+  \/ ReceiptSendHttp \/ ReceiptSkipInvalidCtxOrGrant
+  \/ ReceiptHttpConfirmed \/ ReceiptHttpMismatchOrEmpty \/ ReceiptHttpTransportError
   \/ StatusHttpConfirmed \/ StatusHttpDenied \/ StatusHttpNonConfirm
   \/ Quiescent
 
 Spec == Init /\ [][Next]_vars
 
-(* 1. Once hard denied / latch set, zero further write POSTs or reviews leave the daemon *)
+(* 1. Once hard denied / latch set, zero further write POSTs or permission reviews leave the daemon *)
 ZeroWriteAfterDeniedLatch ==
-  /\ ~writeAfterDenied
-  /\ ~reviewAfterDenied
+  [][((httpWritePosts' > httpWritePosts) \/ (reviewCount' > reviewCount)) => ~runToolDenied]_vars
 
-(* 2. Once uncertain write latch set, only status/receipt reads execute; no write POST or write permission review *)
+(* 2. Once uncertain write latch set, zero write POSTs or write reviews run, and uncertain/conflict writes latch *)
 ReceiptOnlyAfterUncertainWrite ==
-  /\ ~writeOrReviewAfterUncertain
-  /\ ((lastResultAction = "write" /\ lastResult \in {"unknown", "conflict"}) => runWriteUncertain)
+  [][(((httpWritePosts' > httpWritePosts) \/ (callPhase' = "reviewing" /\ callAction' = "write")) => ~runWriteUncertain)
+     /\ ((lastResultAction' = "write" /\ lastResult' \in {"unknown", "conflict"} /\ callPhase /= "idle" /\ callPhase' = "idle") => runWriteUncertain')]_vars
 
-(* 3. At most 1 write POST and at most 1 receipt lookup per write execution; confirmed write requires exact digest match *)
+(* 3. At most 1 write POST and at most 1 receipt POST per write execution; confirmed write requires exact digest match *)
 NoWriteBodyReplayAndDigestExactReceipt ==
-  /\ callWritePosts <= 1
-  /\ callReceiptPosts <= 1
-  /\ ((lastResultAction = "write" /\ lastResult = "confirmed") => slotDigest = "d1")
+  /\ (callAction = "write" => (httpWritePosts - writesAtCallStart <= 1 /\ httpReceiptPosts - receiptsAtCallStart <= 1))
+  /\ ((lastResultAction = "write" /\ callPhase = "idle") => (httpWritePosts - writesAtCallStart <= 1 /\ httpReceiptPosts - receiptsAtCallStart <= 1))
+  /\ ((lastResultAction = "write" /\ lastResult = "confirmed") => (lastWriteDigest /= "none" /\ slotDigest = lastWriteDigest))
   /\ ((lastResultAction = "status" /\ lastResult = "confirmed") => slotDigest /= "none")
 
-(* 4. Every write POST requires live turn gate and valid grant, including across review wait or renewal failure *)
+(* 4. Every write HTTP POST requires live turn gate, active streamCtx, and valid non-expired/non-revoked grant *)
 NoWriteWhenGateClosedOrGrantInvalid ==
-  ~writeWithBadGateOrGrant
+  [][(httpWritePosts' > httpWritePosts) => (gateLive /\ ~streamCancelled /\ grantState = "valid")]_vars
 
-(* 5. NeedsApproval does not poison denied/uncertain latches, while hard Deny latches runToolDenied immediately *)
+(* 5. NeedsApproval never mutates denied/uncertain latches, while hard denied settlement latches runToolDenied *)
 NeedsApprovalPreservesRetryability ==
-  /\ ~needsApprovalPoisoned
-  /\ (lastResult = "denied" => runToolDenied)
+  [][((callPhase = "reviewing" /\ callPhase' = "idle" /\ lastResult' = "needs_approval")
+        => (runToolDenied' = runToolDenied /\ runWriteUncertain' = runWriteUncertain))
+     /\ ((callPhase /= "idle" /\ callPhase' = "idle" /\ lastResult' = "denied")
+        => runToolDenied')]_vars
 
 =============================================================================
