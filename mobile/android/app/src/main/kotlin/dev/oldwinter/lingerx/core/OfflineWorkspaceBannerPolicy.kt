@@ -425,13 +425,14 @@ fun classifyOfflineBannerDetail(raw: String?): OfflineBannerDetailKind {
 fun resolveBannerToastContent(
     rawBannerError: String?,
     origin: BannerErrorOrigin,
-    preClassifiedDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
+    preClassifiedDetailKind: OfflineBannerDetailKind? = null,
 ): BannerToastContent? {
     val trimmed = rawBannerError?.trim().orEmpty()
     if (trimmed.isEmpty()) return null
 
-    val effectiveDetail = preClassifiedDetailKind.takeIf { it != OfflineBannerDetailKind.NONE }
-        ?: classifyOfflineBannerDetail(trimmed)
+    // Non-null preClassifiedDetailKind (including authoritative NONE computed on the raw
+    // unstripped error) MUST be honored without re-scanning stripped trailing prose.
+    val effectiveDetail = preClassifiedDetailKind ?: classifyOfflineBannerDetail(trimmed)
     if (origin == BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK) {
         return if (effectiveDetail != OfflineBannerDetailKind.NONE) {
             BannerToastContent.LocalizedDetail(effectiveDetail)
@@ -555,7 +556,7 @@ fun resolveOfflineWorkspaceBannerState(
     route: AppRoute,
     sessionExpiredBannerVisible: Boolean,
     rawErrorHint: String? = null,
-    preClassifiedDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
+    preClassifiedDetailKind: OfflineBannerDetailKind? = null,
 ): OfflineWorkspaceBannerState? {
     if (demoMode) return null
     if (activeHostId.isNullOrBlank()) return null
@@ -582,8 +583,7 @@ fun resolveOfflineWorkspaceBannerState(
     val detailKind = if (isReconnectInFlight || isRefreshing) {
         OfflineBannerDetailKind.NONE
     } else {
-        preClassifiedDetailKind.takeIf { it != OfflineBannerDetailKind.NONE }
-            ?: classifyOfflineBannerDetail(rawErrorHint)
+        preClassifiedDetailKind ?: classifyOfflineBannerDetail(rawErrorHint)
     }
 
     return OfflineWorkspaceBannerState(
@@ -619,7 +619,7 @@ fun resolveWorkspaceRecoverySlot(
     canReconnect: Boolean,
     route: AppRoute,
     rawErrorHint: String? = null,
-    preClassifiedDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
+    preClassifiedDetailKind: OfflineBannerDetailKind? = null,
 ): WorkspaceRecoveryPresentation {
     val normalizedPhase = phase.trim().lowercase(Locale.ROOT)
     val showSessionExpired = !demoMode &&
@@ -684,10 +684,10 @@ internal fun resolveWorkspaceRecoverySlot(
     reconnectInFlight: Boolean = false,
 ): WorkspaceRecoveryPresentation {
     val activeHost = state.core.activeHost
-    val preClassifiedDetail = when {
+    val preClassifiedDetail: OfflineBannerDetailKind? = when {
         !state.bannerError.isNullOrBlank() -> state.bannerErrorDetailKind
         !state.core.transientError.isNullOrBlank() -> state.lastCoreTransientDetailKind
-        else -> OfflineBannerDetailKind.NONE
+        else -> null
     }
     return resolveWorkspaceRecoverySlot(
         demoMode = state.core.demoMode,

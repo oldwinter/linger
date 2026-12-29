@@ -28,7 +28,7 @@ class OfflineWorkspaceBannerPolicyTest {
         route: AppRoute = AppRoute.Main(RootTab.ROOMS),
         sessionExpiredBannerVisible: Boolean = false,
         rawErrorHint: String? = null,
-        preClassifiedDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
+        preClassifiedDetailKind: OfflineBannerDetailKind? = null,
     ): OfflineWorkspaceBannerState? = resolveOfflineWorkspaceBannerState(
         demoMode = demoMode,
         activeHostId = activeHostId,
@@ -644,6 +644,64 @@ class OfflineWorkspaceBannerPolicyTest {
             BannerToastContent.LocalizedDetail(OfflineBannerDetailKind.AUTH_REQUIRED),
             resolveBannerToastContent(merged401.bannerError, merged401.bannerErrorOrigin, merged401.bannerErrorDetailKind),
         )
+
+        // Codex R5 P3-1: authoritative pre-classified NONE MUST NOT re-scan stripped prose ("timeout" / "forbidden")
+        for (rawNonConnectivity in listOf(
+            "api 409 CONFLICT: timeout",
+            "api 422 UNPROCESSABLE_ENTITY: forbidden",
+            "api 404 NOT_FOUND: Room 4031 not found",
+        )) {
+            val snapCore = baseCore.copy(phase = "disconnected", online = false, transientError = rawNonConnectivity)
+            val merged = requireNotNull(
+                WorkspaceSnapshot(
+                    SnapshotResponseDto(
+                        ok = true,
+                        rev = 4,
+                        data = mapOf("core" to CoreBridgeJson.encodeToJsonElement(snapCore)),
+                    ),
+                    baseState.identityKey(),
+                ).merge(baseState),
+            )
+            assertEquals(BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK, merged.bannerErrorOrigin)
+            assertEquals(OfflineBannerDetailKind.NONE, merged.bannerErrorDetailKind)
+            assertEquals(OfflineBannerDetailKind.NONE, merged.lastCoreTransientDetailKind)
+            val offlineSlot = resolveWorkspaceRecoverySlot(merged).slot as? WorkspaceRecoverySlot.Offline
+            assertNotNull(offlineSlot)
+            assertEquals(OfflineBannerDetailKind.NONE, offlineSlot!!.banner.detailKind)
+            assertEquals(
+                BannerToastContent.GenericFallback,
+                resolveBannerToastContent(merged.bannerError, merged.bannerErrorOrigin, merged.bannerErrorDetailKind),
+            )
+
+            // Same guarantee via LingerUiState.withUntrustedBannerError (without fallback -> GenericFallback; with fallback -> SafeText)
+            val stateNoFallback = baseState.copy(core = snapCore.copy(transientError = null))
+                .withUntrustedBannerError(rawNonConnectivity)
+            assertEquals(OfflineBannerDetailKind.NONE, stateNoFallback.bannerErrorDetailKind)
+            assertEquals(
+                BannerToastContent.GenericFallback,
+                resolveBannerToastContent(
+                    stateNoFallback.bannerError,
+                    stateNoFallback.bannerErrorOrigin,
+                    stateNoFallback.bannerErrorDetailKind,
+                ),
+            )
+            val noFallbackSlot = resolveWorkspaceRecoverySlot(stateNoFallback).slot as? WorkspaceRecoverySlot.Offline
+            assertNotNull(noFallbackSlot)
+            assertEquals(OfflineBannerDetailKind.NONE, noFallbackSlot!!.banner.detailKind)
+
+            val stateWithFallback = baseState.copy(core = snapCore.copy(transientError = null))
+                .withUntrustedBannerError(rawNonConnectivity, fallbackTrustedMessage = "Couldn't sync that change. Try again.")
+            assertEquals(BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE, stateWithFallback.bannerErrorOrigin)
+            assertEquals(OfflineBannerDetailKind.NONE, stateWithFallback.bannerErrorDetailKind)
+            assertEquals(
+                BannerToastContent.SafeText("Couldn't sync that change. Try again."),
+                resolveBannerToastContent(
+                    stateWithFallback.bannerError,
+                    stateWithFallback.bannerErrorOrigin,
+                    stateWithFallback.bannerErrorDetailKind,
+                ),
+            )
+        }
     }
 
     @Test

@@ -281,6 +281,7 @@ public actor MockCoreBridge: CoreBridgeClient {
             guard let decoded = Self.decodeMockPayload(
                 payload,
                 as: MockSetThemePayload.self,
+                schema: Self.setThemePayloadSchema,
                 emptyDefault: MockSetThemePayload(theme: nil)
             ) else {
                 return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid theme payload")
@@ -290,6 +291,7 @@ public actor MockCoreBridge: CoreBridgeClient {
             guard let decoded = Self.decodeMockPayload(
                 payload,
                 as: MockSetLanguagePayload.self,
+                schema: Self.setLanguagePayloadSchema,
                 emptyDefault: MockSetLanguagePayload(language: nil)
             ) else {
                 return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid language payload")
@@ -303,13 +305,15 @@ public actor MockCoreBridge: CoreBridgeClient {
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
         case "prefs.update":
             // Mirror Go corebridge (`bridge.go:1869` + `state/store.go:1018` + `config/store.go:179,1380`):
-            // decode against a strict Decodable mirror of Go `config.AppPreferences` (including
-            // nested `edge_ai`, `updates`, and `world_radio` structs) so wrong JSON types reject
-            // with INVALID_PAYLOAD without mutating prefs, absent/null theme and language normalize
-            // to "system", and existing `prefs.activeHostId` is preserved.
+            // canonicalize JSON keys case-insensitively with exact-key precedence matching Go
+            // `encoding/json`, decode against a strict Decodable mirror of Go `config.AppPreferences`
+            // (including nested `edge_ai`, `updates`, `world_radio`, and nullable array elements) so
+            // wrong JSON types reject with INVALID_PAYLOAD without mutating prefs, absent/null theme
+            // and language normalize to "system", and existing `prefs.activeHostId` is preserved.
             guard let decoded = Self.decodeMockPayload(
                 payload,
                 as: MockAppPreferencesUpdatePayload.self,
+                schema: Self.appPreferencesUpdateSchema,
                 emptyDefault: MockAppPreferencesUpdatePayload()
             ) else {
                 return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid prefs.update payload")
@@ -979,8 +983,8 @@ public actor MockCoreBridge: CoreBridgeClient {
         let lon: Double?
         let streamURL: String?
         let httpsReady: Bool?
-        let languages: [String]?
-        let tags: [String]?
+        let languages: [String?]?
+        let tags: [String?]?
         let bitrate: Int?
         let codec: String?
         let savedAtMs: Int64?
@@ -1003,15 +1007,15 @@ public actor MockCoreBridge: CoreBridgeClient {
     }
 
     private struct MockWorldRadioPreferencesPayload: Decodable {
-        let favorites: [MockWorldRadioFavoritePayload]?
-        let exploredCountries: [String]?
-        let skipKnownLanguages: [String]?
+        let favorites: [MockWorldRadioFavoritePayload?]?
+        let exploredCountries: [String?]?
+        let skipKnownLanguages: [String?]?
         let languageFilterMode: String?
-        let whitelistLanguages: [String]?
+        let whitelistLanguages: [String?]?
         let globeTheme: String?
         let autoRoamMinutes: Int?
         let totalListenMinutes: Int?
-        let customStations: [MockWorldRadioFavoritePayload]?
+        let customStations: [MockWorldRadioFavoritePayload?]?
 
         enum CodingKeys: String, CodingKey {
             case favorites
@@ -1065,16 +1069,151 @@ public actor MockCoreBridge: CoreBridgeClient {
         }
     }
 
+    private final class MockJSONObjectSchema: Sendable {
+        let canonicalKeys: Set<String>
+        let nestedObjects: [String: MockJSONObjectSchema]
+        let nestedObjectArrays: [String: MockJSONObjectSchema]
+
+        init(
+            canonicalKeys: Set<String>,
+            nestedObjects: [String: MockJSONObjectSchema] = [:],
+            nestedObjectArrays: [String: MockJSONObjectSchema] = [:]
+        ) {
+            self.canonicalKeys = canonicalKeys
+            self.nestedObjects = nestedObjects
+            self.nestedObjectArrays = nestedObjectArrays
+        }
+    }
+
+    private static let setThemePayloadSchema = MockJSONObjectSchema(canonicalKeys: ["theme"])
+    private static let setLanguagePayloadSchema = MockJSONObjectSchema(canonicalKeys: ["language"])
+
+    private static let edgeAIPreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "enabled", "backend", "bridge_url", "max_memory_mb", "min_battery_percent",
+            "thermal_guard", "secret_guard_mode", "voice_structure_disabled",
+            "hybrid_search_disabled", "decision_triage_disabled",
+            "draft_guard_disabled", "emergency_assist_disabled",
+        ]
+    )
+
+    private static let updatePreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: ["auto_check_disabled", "skipped_version", "last_checked_at_unix", "etag"]
+    )
+
+    private static let worldRadioFavoriteSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "station_uuid", "name", "country_code", "city", "lat", "lon",
+            "stream_url", "https_ready", "languages", "tags", "bitrate", "codec", "saved_at_ms",
+        ]
+    )
+
+    private static let worldRadioPreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "favorites", "explored_countries", "skip_known_languages", "language_filter_mode",
+            "whitelist_languages", "globe_theme", "auto_roam_minutes", "total_listen_minutes",
+            "custom_stations",
+        ],
+        nestedObjectArrays: [
+            "favorites": worldRadioFavoriteSchema,
+            "custom_stations": worldRadioFavoriteSchema,
+        ]
+    )
+
+    private static let appPreferencesUpdateSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "theme", "language", "biometric_lock", "compact_mode",
+            "haptics_disabled", "composer_return_sends", "active_host_id",
+            "edge_ai", "updates", "world_radio",
+        ],
+        nestedObjects: [
+            "edge_ai": edgeAIPreferencesSchema,
+            "updates": updatePreferencesSchema,
+            "world_radio": worldRadioPreferencesSchema,
+        ]
+    )
+
+    /// Mirrors Go `encoding/json` case-insensitive struct-tag matching with exact-key precedence.
+    /// Returns the primary canonicalized object plus any secondary folded variants so conflicting
+    /// duplicate-case keys (e.g. `{"theme": "dark", "THEME": true}`) still fail type validation.
+    private static func canonicalizeObjectForGoParity(
+        _ obj: [String: JSONValue],
+        schema: MockJSONObjectSchema
+    ) -> (primary: [String: JSONValue], secondaryChecks: [[String: JSONValue]]) {
+        var grouped: [String: [(key: String, value: JSONValue)]] = [:]
+        for (k, v) in obj {
+            let folded = k.lowercased()
+            if schema.canonicalKeys.contains(folded) {
+                grouped[folded, default: []].append((k, v))
+            }
+        }
+
+        var primary: [String: JSONValue] = [:]
+        var secondaryChecks: [[String: JSONValue]] = []
+
+        func transformValue(_ value: JSONValue, for canonical: String) -> (JSONValue, [JSONValue]) {
+            if let nestedSchema = schema.nestedObjects[canonical], case .object(let childObj) = value {
+                let res = canonicalizeObjectForGoParity(childObj, schema: nestedSchema)
+                return (.object(res.primary), res.secondaryChecks.map { .object($0) })
+            }
+            if let elemSchema = schema.nestedObjectArrays[canonical], case .array(let elems) = value {
+                var outElems: [JSONValue] = []
+                var extraArrays: [JSONValue] = []
+                for elem in elems {
+                    if case .object(let elemObj) = elem {
+                        let res = canonicalizeObjectForGoParity(elemObj, schema: elemSchema)
+                        outElems.append(.object(res.primary))
+                        for sec in res.secondaryChecks {
+                            extraArrays.append(.array([.object(sec)]))
+                        }
+                    } else {
+                        outElems.append(elem)
+                    }
+                }
+                return (.array(outElems), extraArrays)
+            }
+            return (value, [])
+        }
+
+        for (canonical, rawEntries) in grouped {
+            let sorted = rawEntries.sorted { lhs, rhs in
+                if lhs.key == canonical && rhs.key != canonical { return true }
+                if rhs.key == canonical && lhs.key != canonical { return false }
+                return lhs.key < rhs.key
+            }
+            let (winVal, winExtras) = transformValue(sorted[0].value, for: canonical)
+            primary[canonical] = winVal
+            for extra in winExtras {
+                secondaryChecks.append([canonical: extra])
+            }
+            for alt in sorted.dropFirst() {
+                let (altVal, altExtras) = transformValue(alt.value, for: canonical)
+                secondaryChecks.append([canonical: altVal])
+                for extra in altExtras {
+                    secondaryChecks.append([canonical: extra])
+                }
+            }
+        }
+        return (primary, secondaryChecks)
+    }
+
     private static func decodeMockPayload<T: Decodable>(
         _ payload: JSONValue?,
         as type: T.Type,
+        schema: MockJSONObjectSchema,
         emptyDefault: T
     ) -> T? {
         switch payload {
         case nil, .null:
             return emptyDefault
-        case .object:
-            return try? payload?.decode(type)
+        case .object(let obj):
+            let (primary, secondaryChecks) = canonicalizeObjectForGoParity(obj, schema: schema)
+            for secondary in secondaryChecks {
+                guard (try? JSONValue.object(secondary).decode(type)) != nil else {
+                    return nil
+                }
+            }
+            return try? JSONValue.object(primary).decode(type)
         default:
             return nil
         }

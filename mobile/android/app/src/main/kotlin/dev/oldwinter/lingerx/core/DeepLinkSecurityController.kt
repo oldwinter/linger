@@ -900,7 +900,7 @@ class DeepLinkSecurityController(
                 core = core,
                 bannerError = null,
                 bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-                bannerErrorDetailKind = OfflineBannerDetailKind.NONE,
+                bannerErrorDetailKind = null,
             )
         }
     }

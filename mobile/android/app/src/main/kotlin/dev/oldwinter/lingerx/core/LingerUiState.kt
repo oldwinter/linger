@@ -113,9 +113,9 @@ data class LingerUiState(
     val isRefreshing: Boolean = false,
     val bannerError: String? = null,
     val bannerErrorOrigin: BannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-    val bannerErrorDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
+    val bannerErrorDetailKind: OfflineBannerDetailKind? = null,
     val lastCoreTransientError: String? = null,
-    val lastCoreTransientDetailKind: OfflineBannerDetailKind = OfflineBannerDetailKind.NONE,
+    val lastCoreTransientDetailKind: OfflineBannerDetailKind? = null,
     val connectReturnRoute: AppRoute? = null,
     val busy: Boolean = false,
     val awaitingRelayApproval: Boolean = false,
@@ -250,5 +250,5 @@ internal fun LingerUiState.withUntrustedBannerError(
 internal fun LingerUiState.clearBannerErrorState(): LingerUiState = copy(
     bannerError = null,
     bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
-    bannerErrorDetailKind = OfflineBannerDetailKind.NONE,
+    bannerErrorDetailKind = null,
 )

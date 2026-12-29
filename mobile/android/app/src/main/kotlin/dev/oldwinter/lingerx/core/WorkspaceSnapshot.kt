@@ -169,7 +169,9 @@ internal class WorkspaceSnapshot(
             // Only the explicit unlock handler releases a locally held lock.
             val mergedCore = core.copy(biometricLocked = locked, suspended = prev.core.suspended)
                 .let { if (locked) it.scrubbedForBiometricLock() else it }
-            val rawCoreDetailKind = classifyOfflineBannerDetail(mergedCore.transientError)
+            val rawCoreErr = mergedCore.transientError?.trim().orEmpty()
+            val rawCoreDetailKind: OfflineBannerDetailKind? = rawCoreErr.takeIf { it.isNotEmpty() }
+                ?.let { classifyOfflineBannerDetail(it) }
             val sanitizedCoreErr = sanitizeCoreErrorMessage(mergedCore.transientError)
             val identityChanged = WorkIdentityScopeKey.from(prev.nativeCoreActive, mergedCore) != prev.identityKey()
             val coreErrorReplaced = identityChanged ||
@@ -189,8 +191,8 @@ internal class WorkspaceSnapshot(
             } else {
                 prev.bannerErrorOrigin
             }
-            val resolvedBannerDetailKind = if (coreErrorReplaced) {
-                if (sanitizedCoreErr != null) rawCoreDetailKind else OfflineBannerDetailKind.NONE
+            val resolvedBannerDetailKind: OfflineBannerDetailKind? = if (coreErrorReplaced) {
+                if (sanitizedCoreErr != null) rawCoreDetailKind else null
             } else {
                 prev.bannerErrorDetailKind
             }
@@ -218,7 +220,7 @@ internal class WorkspaceSnapshot(
                 awaitingRelayApproval = relayTransition.awaitingRelayApproval,
                 bannerError = if (relayJustApproved) null else resolvedBanner,
                 bannerErrorOrigin = if (relayJustApproved) BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK else resolvedBannerOrigin,
-                bannerErrorDetailKind = if (relayJustApproved) OfflineBannerDetailKind.NONE else resolvedBannerDetailKind,
+                bannerErrorDetailKind = if (relayJustApproved) null else resolvedBannerDetailKind,
                 roomsHydratedForAlerts = if (identityReset) false else next.roomsHydratedForAlerts,
                 liveHydratedForAlerts = if (identityReset) false else next.liveHydratedForAlerts,
                 route = when {
