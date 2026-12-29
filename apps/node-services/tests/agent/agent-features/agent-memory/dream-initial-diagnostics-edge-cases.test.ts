@@ -36,6 +36,7 @@ import { sequenceIds } from "../../runner-gateway/runner-gateway-fixtures.js";
 const OWNER = { tenantId: "tenant-acme", ownerActorId: "actor-alice" };
 const COMPUTER_ID = "runner-local";
 const TEN_AM = new Date("2026-12-29T10:00:00+08:00").getTime();
+const TWENTY_ONE_OH_ONE = new Date("2026-12-28T21:01:00+08:00").getTime();
 const TWO_FIFTY_EIGHT_AM = new Date("2026-12-29T02:58:00+08:00").getTime();
 
 const diag = (
@@ -476,6 +477,59 @@ describe("Dream initial-diagnostics edge cases (Codex R1 P2-1..4)", () => {
       h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
       await flushMicrotasks();
       expect(h.getGhost).toHaveBeenCalledTimes(0);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("R2-P2-1: 03:00 duplicate daily_schedule skip preserves 21:01 bloat cooldown so a 03:00:15 bloated revision dispatches at 03:01 (21600s)", async () => {
+    const h = await createEdgeHarness({
+      startMs: TWENTY_ONE_OH_ONE,
+      memoryText: makeBloatedMemory(220),
+      initialDiagnostics: [diag("antigravity")],
+      reply: () => ({
+        outcome: "completed",
+        text: JSON.stringify({ summary: "ok", edits: [], ops: [] }),
+      }),
+    });
+    try {
+      // 21:01 (t = 0s): over-budget Dream succeeds; memory stays bloated.
+      await h.coordinator.reconcile();
+      expect(h.peer.dispatches).toHaveLength(1);
+      expect(h.coordinator.lastDreamSummary("A")?.reason).toBe("over_budget");
+
+      // 03:00 (t = 21,540s): daily_schedule skips on same revision with 0 extra frames.
+      vi.setSystemTime(TWENTY_ONE_OH_ONE + 21_540_000);
+      await h.coordinator.reconcile();
+      expect(h.peer.dispatches).toHaveLength(1);
+
+      // 03:00:15 (t = 21,555s): new bloated revision arrives.
+      const nextMemory = makeBloatedMemory(225);
+      const current = h.documents.get("A")!;
+      h.documents.set("A", {
+        ...current,
+        revision: current.revision + 1,
+        memory: nextMemory,
+      });
+      h.coordinator.observeMemory("A", nextMemory);
+
+      // 03:00:30 (t = 21,570s): daily_schedule does NOT re-trigger; 30s remain in cooldown.
+      const readsBefore030030 = vi.mocked(h.memory.read).mock.calls.length;
+      vi.setSystemTime(TWENTY_ONE_OH_ONE + 21_570_000);
+      await h.coordinator.reconcile();
+      expect(h.peer.dispatches).toHaveLength(1);
+      expect(vi.mocked(h.memory.read).mock.calls.length).toBe(
+        readsBefore030030,
+      );
+
+      // 03:01:00 (t = 21,600s): 6h cooldown from 21:01 expires -> over_budget dispatches.
+      vi.setSystemTime(TWENTY_ONE_OH_ONE + 21_600_000);
+      await h.coordinator.reconcile();
+      expect(
+        h.peer.dispatches.map((d) => (d.atMs - TWENTY_ONE_OH_ONE) / 1_000),
+      ).toEqual([0, 21_600]);
+      expect(h.coordinator.lastDreamSummary("A")?.reason).toBe("over_budget");
+      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
     } finally {
       await h.cleanup();
     }

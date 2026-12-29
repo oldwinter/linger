@@ -2553,6 +2553,12 @@ export class AgentMemoryCoordinator {
           outboundRetiredCount: summary.outboundRetiredCount,
         });
       } else {
+        if (
+          reason === "daily_schedule" &&
+          afterStage0Metrics.durableLines > 0
+        ) {
+          this.#dream.restoreBloatAttemptAt(agentId, previousBloatAttemptAt);
+        }
         this.#dream.recordChecked(agentId, slot, document.revision);
       }
       return true;
