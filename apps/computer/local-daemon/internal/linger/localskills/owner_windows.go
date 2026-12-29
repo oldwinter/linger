@@ -9,10 +9,24 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"golang.org/x/sys/windows"
+)
+
+const (
+	pinnedAncestorShareMode      = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+	pinnedAncestorOpenFlags      = windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT
+	pinnedAncestorListAccess     = windows.FILE_LIST_DIRECTORY | windows.FILE_READ_ATTRIBUTES
+	pinnedAncestorTraverseAccess = windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES
+)
+
+var (
+	createPinnedAncestorFile  = windows.CreateFile
+	getPinnedAncestorInfo     = windows.GetFileInformationByHandle
+	closePinnedAncestorHandle = windows.CloseHandle
 )
 
 type skillDir struct {
@@ -40,12 +54,43 @@ func ntErrorToErrno(err error) error {
 	return err
 }
 
+// openPinnedWindowsAncestor opens an ancestor directory without
+// FILE_SHARE_DELETE using a directory right that engages
+// ntoskrnl!IoCheckShareAccess. It requests FILE_LIST_DIRECTORY first and falls
+// back to FILE_TRAVERSE only on ERROR_ACCESS_DENIED. It never falls back to
+// FILE_READ_ATTRIBUTES alone because metadata-only handles bypass share-mode
+// enforcement.
+func openPinnedWindowsAncestor(name *uint16) (windows.Handle, error) {
+	handle, err := createPinnedAncestorFile(
+		name,
+		pinnedAncestorListAccess,
+		pinnedAncestorShareMode,
+		nil,
+		windows.OPEN_EXISTING,
+		pinnedAncestorOpenFlags,
+		0,
+	)
+	if err == nil || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return handle, err
+	}
+	return createPinnedAncestorFile(
+		name,
+		pinnedAncestorTraverseAccess,
+		pinnedAncestorShareMode,
+		nil,
+		windows.OPEN_EXISTING,
+		pinnedAncestorOpenFlags,
+		0,
+	)
+}
+
 // pinWindowsAncestors opens each ancestor directory of absolute without
 // FILE_SHARE_DELETE and verifies it is a non-reparse directory so an ancestor
 // cannot be replaced with a junction or symlink while opening the target.
 func pinWindowsAncestors(absolute string) (func(), error) {
+	clean := filepath.Clean(absolute)
 	var ancestors []string
-	for parent := filepath.Dir(absolute); parent != absolute; {
+	for parent := filepath.Dir(clean); parent != clean; {
 		ancestors = append(ancestors, parent)
 		next := filepath.Dir(parent)
 		if next == parent {
@@ -54,10 +99,14 @@ func pinWindowsAncestors(absolute string) (func(), error) {
 		parent = next
 	}
 	handles := make([]windows.Handle, 0, len(ancestors))
+	var closeOnce sync.Once
 	closeAll := func() {
-		for i := len(handles) - 1; i >= 0; i-- {
-			_ = windows.CloseHandle(handles[i])
-		}
+		closeOnce.Do(func() {
+			for i := len(handles) - 1; i >= 0; i-- {
+				_ = closePinnedAncestorHandle(handles[i])
+			}
+			handles = nil
+		})
 	}
 	for i := len(ancestors) - 1; i >= 0; i-- {
 		name, err := windows.UTF16PtrFromString(win32ExtendedPath(ancestors[i]))
@@ -65,22 +114,14 @@ func pinWindowsAncestors(absolute string) (func(), error) {
 			closeAll()
 			return nil, err
 		}
-		handle, err := windows.CreateFile(
-			name,
-			windows.FILE_READ_ATTRIBUTES,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
-			nil,
-			windows.OPEN_EXISTING,
-			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
-			0,
-		)
+		handle, err := openPinnedWindowsAncestor(name)
 		if err != nil {
 			closeAll()
 			return nil, &os.PathError{Op: "open", Path: ancestors[i], Err: err}
 		}
 		handles = append(handles, handle)
 		var info windows.ByHandleFileInformation
-		if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		if err := getPinnedAncestorInfo(handle, &info); err != nil {
 			closeAll()
 			return nil, err
 		}

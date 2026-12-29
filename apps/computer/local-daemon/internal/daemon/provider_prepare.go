@@ -16,7 +16,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -345,7 +344,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 	canProject := !parkedOnly && !d.contextHasActiveOperation(command)
 	if canProject {
 		if err := d.ensureContextView(ctx, command, command.ContextViewRef); err != nil {
-			return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
+			return provider.OperationSpec{}, "not_eligible", "Context View unavailable: " + preAdmissionFailureReason(err, "ensure_failed")
 		}
 	}
 	spec, err := d.operationResolver.Resolve(ctx, command, payload)
@@ -353,7 +352,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 		if parkedOnly {
 			return provider.OperationSpec{}, "already_ready", "Provider process is already parked for this Context"
 		}
-		return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
+		return provider.OperationSpec{}, "not_eligible", "Operation resolve failed: " + preAdmissionFailureReason(err, "resolve_failed")
 	}
 	spec = bindOperationSpec(command, spec)
 	// Provider prepares for Meta Rooms are the only prepares whose later
@@ -387,7 +386,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 			}
 		} else if localmodels.IsByokRuntimeModel(spec.Model) {
 			if _, err := d.ensureModelGateway(ctx, spec.Provider, spec.Model, false); err != nil {
-				return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
+				return provider.OperationSpec{}, "not_eligible", "Model gateway unavailable: " + preAdmissionFailureReason(err, "gateway_unavailable")
 			}
 		}
 	}
@@ -395,7 +394,7 @@ func (d *Daemon) resolveProviderPrepareSpec(ctx context.Context, command protoco
 	// run.start will populate, only for a Context with a locally bound CLI.
 	if canProject && spec.Environment["TEAMHUB_CONFIG"] != "" {
 		if err := lingercontext.PrepareCLIDirectory(spec.ContextWorkspaceDir()); err != nil {
-			return provider.OperationSpec{}, "not_eligible", redact.Text(err.Error())
+			return provider.OperationSpec{}, "not_eligible", "TeamHub CLI directory unavailable: " + preAdmissionFailureReason(err, "prepare_failed")
 		}
 	}
 	d.applyLocalModelPiProfile(&spec)
@@ -436,9 +435,9 @@ func (d *Daemon) executeProviderPrepare(ctx context.Context, command protocol.Co
 			return "failed", "Provider prepare deadline exceeded", provider.OperationSpec{}, false
 		}
 		if errors.Is(err, native.ErrProviderPrepareNotEligible) {
-			return "not_eligible", redact.Text(err.Error()), provider.OperationSpec{}, false
+			return "not_eligible", "Provider session is not eligible for provider preparation", provider.OperationSpec{}, false
 		}
-		return "failed", redact.Text(err.Error()), provider.OperationSpec{}, false
+		return "failed", "Provider preparation failed: " + preAdmissionFailureReason(err, "prepare_failed"), provider.OperationSpec{}, false
 	}
 	if result.PreparedParked {
 		return "ready", "", spec, true
@@ -558,7 +557,7 @@ func (d *Daemon) sendProviderPrepared(ctx context.Context, stream transport.Stre
 	}
 	slog.Info("runner.provider.prepare", "phase", outcome, "prepare_id", prepareID,
 		"execution_context_key", command.ExecutionContextKey, "duration_ms", duration.Milliseconds(),
-		"reason", redact.Text(payload.Reason))
+		"reason", payload.Reason)
 	return stream.Send(ctx, protocol.Event{
 		Type: protocol.EventProviderPrepared, ProtocolVersion: command.ProtocolVersion, CommandID: command.CommandID,
 		SentAt: time.Now().UTC(), Payload: mustJSON(payload),

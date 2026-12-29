@@ -186,7 +186,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	d.cancelRoomPrefixWarmup()
 	d.cancelProviderPrepares(providerPrepareParkedOnly, "operation_start")
 	resolveStartedAt := time.Now()
-	spec, err := d.operationResolver.Resolve(ctx, command, command.Payload)
+	spec, err := d.operationResolver.Resolve(lingercontext.WithLegacyACLRepair(ctx), command, command.Payload)
 	resolveMs := time.Since(resolveStartedAt).Milliseconds()
 	if err != nil {
 		return finishDeferred(d.finishFailureWithDetail(ctx, deferred, command, operationCodeExecutionFailed, err.Error(), "operation_resolve", preAdmissionFailureReason(err, "resolve_failed")))

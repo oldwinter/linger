@@ -326,6 +326,31 @@ func (d *Daemon) closeHerdrCoreStreams(reason string) {
 		}
 	}
 	d.herdrCoreStreamsMu.Unlock()
+	closeHerdrCoreBridgeList(bridges, reason)
+}
+
+// closeHerdrCoreStreamsForEpoch snapshots and closes active PTY attach bridges
+// only if the Daemon is still in the matching reversible update-drain epoch.
+func (d *Daemon) closeHerdrCoreStreamsForEpoch(epoch uint64, reason string) {
+	d.admissionMu.Lock()
+	if d.closing || !d.draining || d.updateDrainEpoch != epoch {
+		d.admissionMu.Unlock()
+		return
+	}
+	d.herdrCoreStreamsMu.Lock()
+	d.herdrCoreStreamsCloseGen++
+	bridges := make([]*herdrCoreAttachBridge, 0, len(d.herdrCoreStreams))
+	for _, bridge := range d.herdrCoreStreams {
+		if bridge != nil {
+			bridges = append(bridges, bridge)
+		}
+	}
+	d.herdrCoreStreamsMu.Unlock()
+	d.admissionMu.Unlock()
+	closeHerdrCoreBridgeList(bridges, reason)
+}
+
+func closeHerdrCoreBridgeList(bridges []*herdrCoreAttachBridge, reason string) {
 	if len(bridges) == 0 {
 		return
 	}
