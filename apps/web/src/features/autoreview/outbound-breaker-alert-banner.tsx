@@ -23,7 +23,7 @@ function isHalted(alert: AutoReviewBreakerAlert): boolean {
   return (
     alert.state === "halted" ||
     alert.kind === "transient_halt" ||
-    alert.manual_resume_required
+    Boolean(alert.manual_resume_required)
   );
 }
 

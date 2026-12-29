@@ -3,7 +3,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
-export type AutoReviewOverviewResponse =
+type GeneratedAutoReviewOverviewResponse =
   components["schemas"]["AutoReviewOverviewResponse"];
 export type AutoReviewConfigPatchRequest =
   components["schemas"]["AutoReviewConfigPatchRequest"];
@@ -39,6 +39,13 @@ export type AutoReviewBreakerAlert = Omit<
     | "consecutive_upstream_error";
   readonly retry_after_until?: string;
   readonly state?: "cooldown" | "halted";
+};
+
+export type AutoReviewOverviewResponse = Omit<
+  GeneratedAutoReviewOverviewResponse,
+  "circuit_breaker_alerts"
+> & {
+  readonly circuit_breaker_alerts: readonly AutoReviewBreakerAlert[];
 };
 
 export interface AutoReviewClient {
