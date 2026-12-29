@@ -316,6 +316,12 @@ func bindDesktopBridge(
 	if err != nil {
 		return desktopBridgeTransport{}, err
 	}
+	// Defer socket removal exclusively to cleanupDesktopBridgeTransport inside
+	// desktopBridge.Close so desktop-bridge.sock never disappears before bridge
+	// goroutines exit and instanceLease.Release completes.
+	if unixListener, ok := listener.(*net.UnixListener); ok {
+		unixListener.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		_ = listener.Close()
 		_ = os.Remove(socketPath)

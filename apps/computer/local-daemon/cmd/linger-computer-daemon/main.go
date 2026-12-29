@@ -275,6 +275,16 @@ func run(args []string) (resultErr error) {
 			slog.Warn("desktop.protect_private_directories_failed", "error", err)
 		}
 	}
+	// Keep desktopBridgeServer.Close() deferred BEFORE instanceLease acquisition
+	// so LIFO teardown closes the bridge listener/connections and removes
+	// desktop-bridge.sock/token only AFTER subsystems tear down and
+	// instanceLease.Release() completes.
+	var desktopBridgeServer *desktopBridge
+	defer func() {
+		if desktopBridgeServer != nil {
+			resultErr = errors.Join(resultErr, desktopBridgeServer.Close())
+		}
+	}()
 	instanceLease, err := lingercontrol.AcquireLease(context.Background(), computer.StateDirectory)
 	if err != nil {
 		return err
@@ -778,7 +788,6 @@ func run(args []string) (resultErr error) {
 	// (--desktop-socket: Unix socket on macOS/Linux or Owner-ACL Named Pipe on
 	// Windows, allowing detach/reconnect across updates) or stdio.
 	var desktop *desktopChannel
-	var desktopBridgeServer *desktopBridge
 	permissionOptions := localtools.ComputerPermissionOptions{Platform: runtime.GOOS, Desktop: computer.Desktop != nil}
 	if computer.Desktop != nil {
 		if parsed.desktopSocket != "" {
@@ -1564,7 +1573,7 @@ func run(args []string) (resultErr error) {
 		if err := desktopBridgeServer.Start(ctx, desktopStatusSrc, controller.ShutdownWithReason); err != nil {
 			return err
 		}
-		defer func() { resultErr = errors.Join(resultErr, desktopBridgeServer.Close()) }()
+		defer desktopBridgeServer.Quiesce()
 	} else if desktop != nil {
 		desktop.onRuntimeProxyUpdate = handleRuntimeProxyUpdate
 		desktop.onPrepareShutdown = func(stopManagedServices bool) {

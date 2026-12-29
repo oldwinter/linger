@@ -95,6 +95,7 @@ type desktopBridgeClient struct {
 	backpressureLogInterval  time.Duration
 	now                      func() time.Time
 	detached                 atomic.Bool
+	abortWrites              atomic.Bool
 
 	writeMu                sync.Mutex
 	pending                []byte
@@ -142,7 +143,14 @@ func (c *desktopBridgeClient) effectiveWriteTimeoutLocked() time.Duration {
 
 func (c *desktopBridgeClient) flushPendingLocked(deadline time.Time) error {
 	for len(c.pending) > 0 {
+		if c.abortWrites.Load() {
+			return os.ErrDeadlineExceeded
+		}
 		_ = c.conn.SetWriteDeadline(deadline)
+		if c.abortWrites.Load() {
+			_ = c.conn.SetWriteDeadline(time.Unix(1, 0))
+			return os.ErrDeadlineExceeded
+		}
 		n, err := c.conn.Write(c.pending)
 		if n > 0 {
 			c.pending = c.pending[n:]
@@ -164,13 +172,23 @@ func (c *desktopBridgeClient) flushPendingLocked(deadline time.Time) error {
 }
 
 func (c *desktopBridgeClient) writeFrameLocked(frame []byte) (time.Duration, int, error) {
+	if c.abortWrites.Load() {
+		return 0, 0, os.ErrDeadlineExceeded
+	}
 	deadline := time.Now().Add(c.effectiveWriteTimeoutLocked())
 	if err := c.flushPendingLocked(deadline); err != nil {
 		return 0, 0, err
 	}
 	remaining := frame
 	for len(remaining) > 0 {
+		if c.abortWrites.Load() {
+			return 0, 0, os.ErrDeadlineExceeded
+		}
 		_ = c.conn.SetWriteDeadline(deadline)
+		if c.abortWrites.Load() {
+			_ = c.conn.SetWriteDeadline(time.Unix(1, 0))
+			return 0, 0, os.ErrDeadlineExceeded
+		}
 		n, err := c.conn.Write(remaining)
 		if n > 0 {
 			remaining = remaining[n:]
@@ -312,10 +330,13 @@ type desktopBridge struct {
 	ownedSocket               bool
 	authToken                 string
 	started                   bool
+	quiescing                 bool
 	closed                    bool
 	shutdownRequested         bool
-	loopCtx                   context.Context
-	loopCancel                context.CancelFunc
+	statusCtx                 context.Context
+	statusCancel              context.CancelFunc
+	transportCtx              context.Context
+	transportCancel           context.CancelFunc
 	active                    *desktopBridgeClient
 	lastClientPeer            desktopPeerIdentity
 	lastClientExplicitDetach  bool
@@ -342,7 +363,9 @@ type desktopBridge struct {
 	shutdown                  func(reason string)
 	shutdownOnce              sync.Once
 
-	wg sync.WaitGroup
+	statusWG sync.WaitGroup
+	rpcWG    sync.WaitGroup
+	wg       sync.WaitGroup
 }
 
 func newDesktopBridge(opts desktopBridgeOptions) *desktopBridge {
@@ -492,11 +515,13 @@ func (b *desktopBridge) Start(ctx context.Context, source desktopStatusSource, s
 		return err
 	}
 
-	loopCtx, loopCancel := context.WithCancel(ctx)
+	statusCtx, statusCancel := context.WithCancel(ctx)
+	transportCtx, transportCancel := context.WithCancel(context.Background())
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		loopCancel()
+		statusCancel()
+		transportCancel()
 		_ = tr.listener.Close()
 		_ = cleanupDesktopBridgeTransport(tr.socketPath, tr.tokenPath)
 		return errors.New("desktop bridge is already closed")
@@ -507,16 +532,56 @@ func (b *desktopBridge) Start(ctx context.Context, source desktopStatusSource, s
 	b.listener = tr.listener
 	b.ownedSocket = true
 	b.started = true
-	b.loopCtx = loopCtx
-	b.loopCancel = loopCancel
+	b.statusCtx = statusCtx
+	b.statusCancel = statusCancel
+	b.transportCtx = transportCtx
+	b.transportCancel = transportCancel
 	b.statusSource = source
 	b.shutdown = shutdown
 	b.wg.Add(2)
+	b.statusWG.Add(1)
 	b.mu.Unlock()
 
-	go b.acceptLoop(loopCtx, tr.listener, source)
-	go b.runStatusAndOrphanLoop(loopCtx, source)
+	go b.acceptLoop(transportCtx, statusCtx, tr.listener, source)
+	go b.runStatusAndOrphanLoop(statusCtx, source)
 	return nil
+}
+
+// Quiesce stops status/orphan reporting, aborts unauthenticated handshakes,
+// fails pending permission requests, and waits for in-flight status and RPC
+// callbacks to finish without closing the active bridge connection or removing
+// transport files. Call Close after subsystem teardown and instanceLease release
+// so socket/token removal acts as a strict happens-after barrier for lease release.
+func (b *desktopBridge) Quiesce() {
+	b.mu.Lock()
+	if b.closed || b.quiescing || !b.started {
+		b.mu.Unlock()
+		return
+	}
+	b.quiescing = true
+	statusCancel := b.statusCancel
+	active := b.active
+	handshaking := make([]net.Conn, 0, len(b.handshaking))
+	for conn := range b.handshaking {
+		handshaking = append(handshaking, conn)
+	}
+	clear(b.handshaking)
+	b.permissions = false
+	b.failPendingLocked()
+	b.mu.Unlock()
+
+	if statusCancel != nil {
+		statusCancel()
+	}
+	for _, conn := range handshaking {
+		_ = conn.Close()
+	}
+	if active != nil {
+		active.abortWrites.Store(true)
+		_ = active.conn.SetWriteDeadline(time.Unix(1, 0))
+	}
+	b.statusWG.Wait()
+	b.rpcWG.Wait()
 }
 
 // Close shuts down the listener, disconnects any active or handshaking clients,
@@ -528,10 +593,12 @@ func (b *desktopBridge) Close() error {
 		b.mu.Unlock()
 		return nil
 	}
+	b.quiescing = true
 	b.closed = true
 	listener := b.listener
 	active := b.active
-	loopCancel := b.loopCancel
+	statusCancel := b.statusCancel
+	transportCancel := b.transportCancel
 	ownedSocket := b.ownedSocket
 	socketPath := b.socketPath
 	tokenPath := b.tokenPath
@@ -547,24 +614,33 @@ func (b *desktopBridge) Close() error {
 	b.failPendingLocked()
 	b.mu.Unlock()
 
-	if loopCancel != nil {
-		loopCancel()
+	if statusCancel != nil {
+		statusCancel()
 	}
 	if listener != nil {
 		_ = listener.Close()
 	}
+	// Remove owned socket/token artifacts BEFORE closing active client connections
+	// so a Desktop client waiting on bridge EOF never spawns a replacement daemon
+	// whose fresh socket/token files could race with this cleanup.
+	var cleanupErr error
+	if ownedSocket {
+		cleanupErr = cleanupDesktopBridgeTransport(socketPath, tokenPath)
+	}
+	if transportCancel != nil {
+		transportCancel()
+	}
 	if active != nil {
+		active.abortWrites.Store(true)
 		_ = active.conn.Close()
 	}
 	for _, conn := range handshaking {
 		_ = conn.Close()
 	}
 	b.wg.Wait()
+	b.rpcWG.Wait()
 
-	if ownedSocket {
-		return cleanupDesktopBridgeTransport(socketPath, tokenPath)
-	}
-	return nil
+	return cleanupErr
 }
 
 func (b *desktopBridge) currentAuthToken() string {
@@ -601,12 +677,12 @@ func (b *desktopBridge) requestShutdown(reason string) {
 	})
 }
 
-func (b *desktopBridge) acceptLoop(ctx context.Context, listener net.Listener, source desktopStatusSource) {
+func (b *desktopBridge) acceptLoop(transportCtx, statusCtx context.Context, listener net.Listener, source desktopStatusSource) {
 	defer b.wg.Done()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			if isDesktopBridgeClosedErr(err) || ctx.Err() != nil {
+			if isDesktopBridgeClosedErr(err) || transportCtx.Err() != nil {
 				return
 			}
 			b.mu.Lock()
@@ -617,10 +693,17 @@ func (b *desktopBridge) acceptLoop(ctx context.Context, listener net.Listener, s
 			}
 			slog.Warn("desktop_bridge.accept_failed", "error", err)
 			select {
-			case <-ctx.Done():
+			case <-transportCtx.Done():
 				return
 			case <-time.After(50 * time.Millisecond):
 			}
+			continue
+		}
+		b.mu.Lock()
+		rejectNew := b.closed || b.quiescing
+		b.mu.Unlock()
+		if rejectNew || statusCtx.Err() != nil {
+			_ = conn.Close()
 			continue
 		}
 		if err := b.verifyPeer(conn); err != nil {
@@ -637,23 +720,23 @@ func (b *desktopBridge) acceptLoop(ctx context.Context, listener net.Listener, s
 		}
 
 		b.mu.Lock()
-		if b.closed {
+		if b.closed || b.quiescing || statusCtx.Err() != nil {
 			b.mu.Unlock()
 			<-b.authSem
 			_ = conn.Close()
-			return
+			continue
 		}
 		b.handshaking[conn] = struct{}{}
 		b.wg.Add(1)
 		b.mu.Unlock()
 
-		go b.handleConnection(ctx, conn, source)
+		go b.handleConnection(transportCtx, statusCtx, conn, source)
 	}
 }
 
-func (b *desktopBridge) handleConnection(ctx context.Context, conn net.Conn, source desktopStatusSource) {
+func (b *desktopBridge) handleConnection(transportCtx, statusCtx context.Context, conn net.Conn, source desktopStatusSource) {
 	defer b.wg.Done()
-	stopWatch := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stopWatch := context.AfterFunc(transportCtx, func() { _ = conn.Close() })
 	defer stopWatch()
 
 	lines := bufio.NewScanner(conn)
@@ -675,7 +758,7 @@ func (b *desktopBridge) handleConnection(ctx context.Context, conn net.Conn, sou
 	b.drainTransitionMu.Lock()
 	b.mu.Lock()
 	delete(b.handshaking, conn)
-	if b.closed {
+	if b.closed || b.quiescing || statusCtx.Err() != nil {
 		b.mu.Unlock()
 		b.drainTransitionMu.Unlock()
 		_ = conn.Close()
@@ -702,6 +785,10 @@ func (b *desktopBridge) handleConnection(ctx context.Context, conn net.Conn, sou
 	if prev != nil && !b.shutdownRequested {
 		onDrainExit = b.onDrainExit
 	}
+	runPromoteCallbacks := onDrainExit != nil || (hasProxy && proxyCb != nil)
+	if runPromoteCallbacks {
+		b.rpcWG.Add(1)
+	}
 	b.failPendingLocked()
 	b.mu.Unlock()
 	if onDrainExit != nil {
@@ -715,7 +802,10 @@ func (b *desktopBridge) handleConnection(ctx context.Context, conn net.Conn, sou
 	if hasProxy && proxyCb != nil {
 		proxyCb(proxyOverride)
 	}
-	b.serveClient(ctx, client, lines, source)
+	if runPromoteCallbacks {
+		b.rpcWG.Done()
+	}
+	b.serveClient(transportCtx, client, lines, source)
 }
 
 func (b *desktopBridge) authenticateHandshake(conn net.Conn, lines *bufio.Scanner, expectedToken string) (desktopLine, bool) {
@@ -756,10 +846,10 @@ func (b *desktopBridge) isClientLiveForLogging(client *desktopBridgeClient) bool
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || b.active != client {
+	if b.closed || b.quiescing || b.active != client {
 		return false
 	}
-	return b.loopCtx == nil || b.loopCtx.Err() == nil
+	return b.statusCtx == nil || b.statusCtx.Err() == nil
 }
 
 func (b *desktopBridge) logWriteRecovered(client *desktopBridgeClient, op string, recoveredFor time.Duration, timeoutCount int) {
@@ -838,11 +928,17 @@ func (b *desktopBridge) writeClientJSON(client *desktopBridgeClient, op string, 
 	return nil
 }
 
+func (b *desktopBridge) isStatusStopped() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed || b.quiescing || (b.statusCtx != nil && b.statusCtx.Err() != nil)
+}
+
 func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeClient, lines *bufio.Scanner, source desktopStatusSource) {
 	disconnectReason := "eof"
 	defer func() {
 		_ = client.conn.Close()
-		if b.dropClient(client) && ctx.Err() == nil && disconnectReason != "detached" && disconnectReason != "write_error" {
+		if b.dropClient(client) && ctx.Err() == nil && !b.isStatusStopped() && disconnectReason != "detached" && disconnectReason != "write_error" {
 			slog.Info("desktop_bridge.client_disconnected",
 				"client_id", client.id,
 				"peer_pid", client.peer.PID,
@@ -851,7 +947,7 @@ func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeCl
 		}
 	}()
 
-	if source != nil {
+	if source != nil && !b.isStatusStopped() {
 		if err := b.sendClientStatus(client, buildDesktopStatus(source, b.identity), "initial_status"); err != nil && !isDesktopBridgeWriteTimeout(err) {
 			disconnectReason = "write_error"
 			return
@@ -876,7 +972,7 @@ func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeCl
 			return
 		}
 	}
-	if err := lines.Err(); err != nil && !isDesktopBridgeClosedErr(err) && ctx.Err() == nil {
+	if err := lines.Err(); err != nil && !isDesktopBridgeClosedErr(err) && ctx.Err() == nil && !b.isStatusStopped() {
 		disconnectReason = "read_error"
 		slog.Warn("desktop_bridge.read_failed",
 			"client_id", client.id,
@@ -896,8 +992,11 @@ func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 		b.active = nil
 		b.permissions = false
 		b.failPendingLocked()
-		if !b.shutdownRequested {
+		if !b.shutdownRequested && !b.quiescing && !b.closed && (b.statusCtx == nil || b.statusCtx.Err() == nil) {
 			onDrainExit = b.onDrainExit
+			if onDrainExit != nil {
+				b.rpcWG.Add(1)
+			}
 		}
 		dropped = true
 	}
@@ -906,6 +1005,7 @@ func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 	// update drain fence, release it immediately so the Daemon never remains
 	// wedged without a controller.
 	if onDrainExit != nil {
+		defer b.rpcWG.Done()
 		onDrainExit()
 	}
 	return dropped
@@ -914,7 +1014,7 @@ func (b *desktopBridge) dropClient(client *desktopBridgeClient) bool {
 func (b *desktopBridge) handleDrainEnter(client *desktopBridgeClient, line desktopLine) {
 	b.drainTransitionMu.Lock()
 	b.mu.Lock()
-	if b.closed || b.shutdownRequested || b.active != client {
+	if b.closed || b.quiescing || b.shutdownRequested || b.active != client {
 		b.mu.Unlock()
 		b.drainTransitionMu.Unlock()
 		return
@@ -953,7 +1053,7 @@ func (b *desktopBridge) handleDrainExit(client *desktopBridgeClient) {
 	b.drainTransitionMu.Lock()
 	defer b.drainTransitionMu.Unlock()
 	b.mu.Lock()
-	if b.closed || b.shutdownRequested || b.active != client {
+	if b.closed || b.quiescing || b.shutdownRequested || b.active != client {
 		b.mu.Unlock()
 		return
 	}
@@ -977,7 +1077,7 @@ func (b *desktopBridge) handleDrainExit(client *desktopBridgeClient) {
 func (b *desktopBridge) handleInterruptForUpdate(client *desktopBridgeClient, reason string) {
 	b.drainTransitionMu.Lock()
 	b.mu.Lock()
-	if b.closed || b.shutdownRequested || b.active != client {
+	if b.closed || b.quiescing || b.shutdownRequested || b.active != client {
 		b.mu.Unlock()
 		b.drainTransitionMu.Unlock()
 		return
@@ -999,10 +1099,22 @@ func (b *desktopBridge) handleInterruptForUpdate(client *desktopBridgeClient, re
 
 func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (detached bool) {
 	b.mu.Lock()
-	if b.active != client {
+	if b.active != client || b.closed {
 		b.mu.Unlock()
 		return false
 	}
+	if line.Type == "detach" {
+		client.detached.Store(true)
+		b.lastClientExplicitDetach = true
+		b.mu.Unlock()
+		return true
+	}
+	if b.quiescing || (b.statusCtx != nil && b.statusCtx.Err() != nil) {
+		b.mu.Unlock()
+		return false
+	}
+	b.rpcWG.Add(1)
+	defer b.rpcWG.Done()
 	switch line.Type {
 	case "network.snapshot", "network.clear":
 		b.mu.Unlock()
@@ -1025,11 +1137,6 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 			proxyCb(proxyOverride)
 		}
 		return false
-	case "detach":
-		client.detached.Store(true)
-		b.lastClientExplicitDetach = true
-		b.mu.Unlock()
-		return true
 	case "prepare_shutdown":
 		if line.Reason != "" {
 			b.preparedShutdownReason = line.Reason
@@ -1125,6 +1232,7 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 
 func (b *desktopBridge) runStatusAndOrphanLoop(ctx context.Context, source desktopStatusSource) {
 	defer b.wg.Done()
+	defer b.statusWG.Done()
 	ticker := time.NewTicker(b.statusInterval)
 	defer ticker.Stop()
 
@@ -1151,11 +1259,11 @@ func (b *desktopBridge) runStatusAndOrphanLoop(ctx context.Context, source deskt
 		b.mu.Lock()
 		client := b.active
 		epoch := b.clientEpoch
-		closed := b.closed
+		stopped := b.closed || b.quiescing
 		lastPeer := b.lastClientPeer
 		explicitDetach := b.lastClientExplicitDetach
 		b.mu.Unlock()
-		if closed {
+		if stopped {
 			return
 		}
 
