@@ -315,7 +315,7 @@ func isGitNonPathEqualsValueFlag(subcommand, name string) bool {
 		switch name {
 		case "--since", "--until", "--after", "--before", "--since-as-filter",
 			"--date", "--encoding", "--abbrev", "--ignore-rev",
-			"--diff-algorithm", "--reverse":
+			"--diff-algorithm":
 			return true
 		}
 		return false
@@ -364,8 +364,8 @@ func isGitNonPathEqualsValueFlag(subcommand, name string) bool {
 // flag-like token including "--"). Optional-argument flags (such as --pretty on
 // log/show, --abbrev-ref/--short/--branches/--tags/--remotes on rev-parse,
 // --merged/--contains on branch/tag, -M/-C/--abbrev on blame, or boolean
-// shortlog -n / --committer) MUST NEVER be listed here because git would parse
-// the following token as a revision or pathspec.
+// shortlog -n / --committer / blame --reverse) MUST NEVER be listed here
+// because git would parse the following token as a revision or pathspec.
 func isGitSeparateNonPathValueFlag(subcommand, flag string) bool {
 	switch subcommand {
 	case "log", "show":
@@ -410,7 +410,7 @@ func isGitSeparateNonPathValueFlag(subcommand, flag string) bool {
 	case "blame":
 		switch flag {
 		case "-L", "--since", "--until", "--after", "--before", "--since-as-filter",
-			"--date", "--encoding", "--ignore-rev", "--diff-algorithm", "--reverse":
+			"--date", "--encoding", "--ignore-rev", "--diff-algorithm":
 			return true
 		}
 		return false

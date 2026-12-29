@@ -616,6 +616,9 @@ func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
 		{"git_log_max_age_range_dd", "git log --max-age 0 HEAD~1.. --"},
 		{"git_diff_ignore_matching_lines_range_dd", "git diff --ignore-matching-lines foo main.. --"},
 		{"git_blame_ignore_rev_range_dd", "git blame --ignore-rev HEAD HEAD~1.. -- README.md"},
+		{"git_blame_reverse_w_range_dd", "git blame --reverse -w HEAD~1.. -- README.md"},
+		{"git_blame_range_reverse_dd", "git blame HEAD~1.. --reverse -- README.md"},
+		{"git_blame_reverse_explicit_range_dd", "git blame --reverse HEAD~1..HEAD -- README.md"},
 		{"git_log_range_dd_safe_path", "git log HEAD~1.. -- README.md"},
 		{"git_log_opts_and_range_dd", "git log -n 5 --oneline HEAD~1.. --"},
 		{"git_C_src_log_range_dd", "git -C src log HEAD~1.. --"},
@@ -654,6 +657,9 @@ func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
 		{"git_log_benign_dotdot_diff_merges_dd_smuggle", "git log benign_hl.. --diff-merges --"},
 		{"git_diff_benign_dotdot_ignore_lines_dd_smuggle", "git diff benign_hl.. --ignore-matching-lines --"},
 		{"git_blame_benign_dotdot_ignore_rev_dd_smuggle", "git blame benign_hl.. --ignore-rev --"},
+		{"git_blame_reverse_after_dd_head_dotdot", "git blame --reverse -- HEAD~1.."},
+		{"git_blame_reverse_after_dd_benign_hl_dot", "git blame --reverse -- benign_hl."},
+		{"git_blame_reverse_no_dd_benign_dotdot", "git blame --reverse benign_hl.."},
 		{"git_status_dd_benign_hl_dot", "git status -- benign_hl."},
 		{"git_status_dd_sub_dotdot", "git status -- sub.."},
 		{"git_status_bare_sub_dotdot", "git status sub.."},
@@ -705,6 +711,10 @@ func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
 		{"log_max_age_dd_rejected", "log", []string{"benign_hl..", "--max-age", "--"}, -1},
 		{"diff_ignore_lines_dd_rejected", "diff", []string{"benign_hl..", "--ignore-matching-lines", "--"}, -1},
 		{"blame_ignore_rev_dd_rejected", "blame", []string{"benign_hl..", "--ignore-rev", "--"}, -1},
+		{"blame_reverse_w_range_dd", "blame", []string{"--reverse", "-w", "HEAD~1..", "--", "README.md"}, 3},
+		{"blame_range_reverse_dd", "blame", []string{"HEAD~1..", "--reverse", "--", "README.md"}, 2},
+		{"blame_reverse_explicit_range_dd", "blame", []string{"--reverse", "HEAD~1..HEAD", "--", "README.md"}, 2},
+		{"blame_reverse_dd_path", "blame", []string{"--reverse", "--", "HEAD~1.."}, 1},
 	} {
 		t.Run("double_dash_index/"+tc.name, func(t *testing.T) {
 			if got := findGitDoubleDashIndex(tc.subcmd, tc.subArgs); got != tc.wantIdx {
@@ -774,6 +784,9 @@ func TestIssue3130WindowsModeGitRevisionRanges(t *testing.T) {
 			"git rev-parse --default -- HEAD~1.. --",
 			"git rev-parse --default HEAD HEAD~1.. --",
 			"git rev-parse --prefix -- HEAD~1.. --",
+			"git blame --reverse -w HEAD~1.. -- README.md",
+			"git blame HEAD~1.. --reverse -- README.md",
+			"git blame --reverse HEAD~1..HEAD -- README.md",
 		} {
 			res, err := Run(context.Background(), Request{
 				Command:   cmd,
