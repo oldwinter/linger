@@ -415,75 +415,23 @@ candidate_rooms AS MATERIALIZED (
   JOIN agent_rooms member
     ON member.room_id = task.room_id
   GROUP BY context.context_key, context.tenant_id, context.agent_actor_id, task.room_id
-),
-room_probe AS MATERIALIZED (
-  SELECT (count(*) <= 64) AS use_per_room
-  FROM (SELECT 1 FROM candidate_rooms LIMIT 65) s
-),
-candidates AS (
-  (
-    SELECT hit.id,
-           hit.room_id,
-           hit.created_by_actor_id,
-           hit.live_agent_actor_id,
-           hit.created_at
-    FROM candidate_rooms room_scope
-    CROSS JOIN LATERAL (
-      SELECT voice.id,
-             voice.room_id,
-             voice.created_by_actor_id,
-             voice.live_agent_actor_id,
-             voice.created_at
-      FROM voice_sessions voice
-      WHERE voice.room_id = room_scope.candidate_room_id
-        AND voice.tenant_id = room_scope.tenant_id
-        AND voice.live_agent_actor_id = room_scope.agent_actor_id
-        AND voice.purpose = 'chat_live'
-        AND (voice.status IN ('closing', 'closed') OR voice.live_lease_until <= now())
-        AND (room_scope.allowed_owner_ids IS NULL OR voice.created_by_actor_id = ANY(room_scope.allowed_owner_ids))
-        AND NOT EXISTS (
-          SELECT 1 FROM blocked_receipts br WHERE br.voice_session_id = voice.id
-        )
-      ORDER BY voice.created_at DESC, voice.id DESC
-      LIMIT 1
-    ) hit
-    WHERE (SELECT use_per_room FROM room_probe)
-    ORDER BY hit.created_at DESC, hit.id DESC
-    LIMIT 1
-  )
-  UNION ALL
-  (
-    SELECT voice.id,
-           voice.room_id,
-           voice.created_by_actor_id,
-           voice.live_agent_actor_id,
-           voice.created_at
-    FROM target_context tc
-    JOIN voice_sessions voice
-      ON voice.tenant_id = tc.tenant_id
-     AND voice.live_agent_actor_id = tc.agent_actor_id
-    WHERE NOT (SELECT use_per_room FROM room_probe)
-      AND voice.purpose = 'chat_live'
-      AND (voice.status IN ('closing', 'closed') OR voice.live_lease_until <= now())
-      AND EXISTS (
-        SELECT 1
-        FROM candidate_rooms room_scope
-        WHERE room_scope.candidate_room_id = (voice.room_id || '')
-          AND (room_scope.allowed_owner_ids IS NULL OR voice.created_by_actor_id = ANY(room_scope.allowed_owner_ids))
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM blocked_receipts br WHERE br.voice_session_id = voice.id
-      )
-    ORDER BY voice.created_at DESC, voice.id DESC
-    LIMIT 1
-  )
 )
-SELECT id,
-       room_id,
-       created_by_actor_id,
-       live_agent_actor_id
-FROM candidates
-ORDER BY created_at DESC, id DESC
+SELECT voice.id,
+       voice.room_id,
+       voice.created_by_actor_id,
+       voice.live_agent_actor_id
+FROM candidate_rooms room_scope
+JOIN voice_sessions voice
+  ON voice.room_id = room_scope.candidate_room_id
+ AND voice.tenant_id = room_scope.tenant_id
+ AND voice.live_agent_actor_id = room_scope.agent_actor_id
+WHERE voice.purpose = 'chat_live'
+  AND (voice.status IN ('closing', 'closed') OR voice.live_lease_until <= now())
+  AND (room_scope.allowed_owner_ids IS NULL OR voice.created_by_actor_id = ANY(room_scope.allowed_owner_ids))
+  AND NOT EXISTS (
+    SELECT 1 FROM blocked_receipts br WHERE br.voice_session_id = voice.id
+  )
+ORDER BY voice.created_at DESC, voice.id DESC
 LIMIT 1
 `
 
@@ -494,9 +442,10 @@ type GetVoiceLiveHandoverForContextRow struct {
 	LiveAgentActorID pgtype.Text `json:"live_agent_actor_id"`
 }
 
-// Materialize agent Room membership and blocked handover receipts once, then
-// pick per-room voice_sessions_room_created_idx probes for <=64 Rooms or a
-// single-pass Semi Join when a home Room fans out across many task Rooms.
+// Materialize agent Room membership, blocked handover receipts, and candidate
+// Rooms once, then join directly to voice_sessions so PostgreSQL chooses
+// voice_sessions_room_created_idx on large tables and a single-pass Hash Join
+// on small tables or wide task-Room fanout without repeated per-Room scans.
 func (q *Queries) GetVoiceLiveHandoverForContext(ctx context.Context, contextKey string) (GetVoiceLiveHandoverForContextRow, error) {
 	row := q.db.QueryRow(ctx, getVoiceLiveHandoverForContext, contextKey)
 	var i GetVoiceLiveHandoverForContextRow
@@ -1555,7 +1504,9 @@ WITH query_mode AS MATERIALIZED (
   SELECT ($1::text <> '') AS has_room,
          ($2::text <> '') AS has_cursor,
          lower($3::text) AS needle,
-         ('%' || replace(replace(replace(lower($3::text), '\', '\\'), '%', '\%'), '_', '\_') || '%') AS like_pattern
+         ('%' || replace(replace(replace(lower($3::text), '\', '\\'), '%', '\%'), '_', '\_') || '%') AS like_pattern,
+         (pg_relation_size('messages'::regclass) > 524288) AS large_messages,
+         (pg_relation_size('messages'::regclass) > 524288 AND lower($3::text) ~ '[[:alnum:]]{3}') AS use_trgm_idx
 ),
 caller AS MATERIALIZED (
   SELECT id
@@ -1607,17 +1558,155 @@ target_room AS MATERIALIZED (
         AND work_room.link_type = 'work'
     )
 ),
-matched AS MATERIALIZED (
+caller_memberships_probe AS MATERIALIZED (
+  SELECT membership.room_id,
+         membership.actor_id,
+         membership.membership_epoch_id
+  FROM caller
+  JOIN active_room_members membership
+    ON membership.actor_id = caller.id
+  WHERE (SELECT NOT has_room AND large_messages FROM query_mode)
+  LIMIT 5
+),
+parent_probe_flag AS MATERIALIZED (
+  SELECT ((SELECT large_messages FROM query_mode) AND count(*) <= 4) AS few_parents
+  FROM caller_memberships_probe
+),
+few_rooms_probe AS MATERIALIZED (
+  SELECT r.id AS room_id,
+         r.tenant_id,
+         r.parent_room_id,
+         membership.room_id AS access_room_id,
+         membership.actor_id,
+         membership.membership_epoch_id
+  FROM caller_memberships_probe membership
+  JOIN rooms r
+    ON COALESCE(r.parent_room_id, r.id) = membership.room_id
+   AND r.tenant_id = $5::text
+   AND r.deleted_at IS NULL
+   AND r.deletion_started_at IS NULL
+  WHERE (SELECT NOT has_room AND large_messages FROM query_mode)
+    AND (SELECT few_parents FROM parent_probe_flag)
+  LIMIT 5
+),
+all_rooms_mode AS MATERIALIZED (
+  SELECT ((SELECT few_parents FROM parent_probe_flag) AND count(*) <= 4) AS is_few_rooms
+  FROM few_rooms_probe
+),
+few_rooms_hits AS MATERIALIZED (
+  (
+    SELECT m.id,
+           m.room_id,
+           m.created_at,
+           tr.tenant_id,
+           tr.parent_room_id,
+           tr.access_room_id,
+           tr.actor_id,
+           tr.membership_epoch_id
+    FROM few_rooms_probe tr
+    CROSS JOIN query_mode qm
+    JOIN messages m
+      ON m.room_id = tr.room_id
+    WHERE (SELECT NOT has_room AND NOT has_cursor FROM query_mode)
+      AND (SELECT is_few_rooms FROM all_rooms_mode)
+      AND m.message_kind = 'conversation'
+      AND m.card_context_message_id IS NULL
+      AND strpos(lower(m.body), qm.needle) > 0
+  )
+  UNION ALL
+  (
+    SELECT m.id,
+           m.room_id,
+           m.created_at,
+           tr.tenant_id,
+           tr.parent_room_id,
+           tr.access_room_id,
+           tr.actor_id,
+           tr.membership_epoch_id
+    FROM few_rooms_probe tr
+    CROSS JOIN query_mode qm
+    JOIN cursor_bound cb ON true
+    JOIN messages m
+      ON m.room_id = tr.room_id
+     AND (m.created_at, m.id) < (cb.created_at, cb.id)
+    WHERE (SELECT NOT has_room AND has_cursor FROM query_mode)
+      AND (SELECT is_few_rooms FROM all_rooms_mode)
+      AND m.message_kind = 'conversation'
+      AND m.card_context_message_id IS NULL
+      AND strpos(lower(m.body), qm.needle) > 0
+  )
+),
+few_rooms_valid AS MATERIALIZED (
+  SELECT hr.room_id,
+         hr.tenant_id,
+         (departure.room_id IS NOT NULL) AS has_departed,
+         frozen.left_room_seq
+  FROM (
+    SELECT DISTINCT h.room_id,
+                    h.tenant_id,
+                    h.parent_room_id,
+                    h.access_room_id,
+                    h.actor_id,
+                    h.membership_epoch_id
+    FROM few_rooms_hits h
+  ) hr
+  LEFT JOIN room_member_states departure
+    ON departure.room_id = hr.access_room_id
+   AND departure.actor_id = hr.actor_id
+   AND departure.participation_epoch_id = hr.membership_epoch_id
+   AND departure.left_at IS NOT NULL
+  LEFT JOIN room_member_states frozen
+    ON frozen.room_id = hr.room_id
+   AND frozen.actor_id = hr.actor_id
+   AND frozen.participation_epoch_id = hr.membership_epoch_id
+   AND frozen.left_at IS NOT NULL
+  WHERE (departure.room_id IS NULL OR frozen.room_id IS NOT NULL)
+    AND (
+      hr.parent_room_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM rooms parent
+        WHERE parent.id = hr.parent_room_id
+          AND parent.deleted_at IS NULL
+          AND parent.deletion_started_at IS NULL
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM work_item_room_links work_room
+      WHERE work_room.tenant_id = hr.tenant_id
+        AND work_room.room_id = hr.room_id
+        AND work_room.link_type = 'work'
+    )
+),
+matched_trgm AS MATERIALIZED (
   SELECT m.id, m.room_id, m.created_at
   FROM query_mode qm
   JOIN messages m
     ON lower(m.body) LIKE qm.like_pattern ESCAPE '\'
-  WHERE NOT (SELECT has_room FROM query_mode)
+  WHERE (SELECT NOT has_room AND use_trgm_idx FROM query_mode)
+    AND (SELECT NOT is_few_rooms FROM all_rooms_mode)
     AND (NOT (SELECT has_cursor FROM query_mode) OR EXISTS (SELECT 1 FROM cursor_bound))
     AND m.tenant_id = $5::text
     AND m.message_kind = 'conversation'
     AND m.card_context_message_id IS NULL
     AND (NOT qm.has_cursor OR (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb))
+),
+matched_scan AS MATERIALIZED (
+  SELECT m.id, m.room_id, m.created_at
+  FROM query_mode qm
+  JOIN messages m
+    ON strpos(lower(m.body), qm.needle) > 0
+  WHERE (SELECT NOT has_room AND NOT use_trgm_idx FROM query_mode)
+    AND (SELECT NOT is_few_rooms FROM all_rooms_mode)
+    AND (NOT (SELECT has_cursor FROM query_mode) OR EXISTS (SELECT 1 FROM cursor_bound))
+    AND m.tenant_id = $5::text
+    AND m.message_kind = 'conversation'
+    AND m.card_context_message_id IS NULL
+    AND (NOT qm.has_cursor OR (m.created_at, m.id) < (SELECT cb.created_at, cb.id FROM cursor_bound cb))
+),
+matched_any AS MATERIALIZED (
+  SELECT id, room_id, created_at FROM matched_trgm
+  UNION ALL
+  SELECT id, room_id, created_at FROM matched_scan
 ),
 readable_rooms AS MATERIALIZED (
   SELECT r.id AS room_id,
@@ -1647,7 +1736,8 @@ readable_rooms AS MATERIALIZED (
    AND frozen.participation_epoch_id = membership.membership_epoch_id
    AND frozen.left_at IS NOT NULL
   WHERE NOT (SELECT has_room FROM query_mode)
-    AND EXISTS (SELECT 1 FROM matched)
+    AND (SELECT NOT is_few_rooms FROM all_rooms_mode)
+    AND EXISTS (SELECT 1 FROM matched_any)
     AND (departure.room_id IS NULL OR frozen.room_id IS NOT NULL)
     AND NOT EXISTS (
       SELECT 1 FROM work_item_room_links work_room
@@ -1716,11 +1806,34 @@ page AS (
   )
   UNION ALL
   (
+    SELECT h.id, h.created_at
+    FROM few_rooms_hits h
+    JOIN few_rooms_valid v
+      ON v.room_id = h.room_id
+    WHERE NOT (SELECT has_room FROM query_mode)
+      AND (SELECT is_few_rooms FROM all_rooms_mode)
+      AND (
+        NOT v.has_departed
+        OR EXISTS (
+          SELECT 1 FROM room_events saved
+          WHERE saved.tenant_id = v.tenant_id
+            AND saved.room_id = v.room_id
+            AND saved.resource_id = h.id
+            AND saved.event_type = 'message.created'
+            AND saved.room_seq <= v.left_room_seq
+        )
+      )
+    ORDER BY h.created_at DESC, h.id DESC
+    LIMIT $6::int
+  )
+  UNION ALL
+  (
     SELECT m.id, m.created_at
-    FROM matched m
+    FROM matched_any m
     JOIN readable_rooms rr
       ON rr.room_id = m.room_id
     WHERE NOT (SELECT has_room FROM query_mode)
+      AND (SELECT NOT is_few_rooms FROM all_rooms_mode)
       AND (
         NOT rr.has_departed
         OR EXISTS (
@@ -1803,10 +1916,12 @@ type SearchVoiceLiveMessagesForAccountRow struct {
 
 // Keyword search over conversation Messages the caller can read across one
 // Tenant. Single-room searches walk messages_room_created_idx directly with
-// cursor bounds pushed into the B-tree key. All-rooms searches match escaped
-// substrings once through messages_conversation_body_trgm_idx and materialize
-// readable_rooms only when matches exist, avoiding per-room probe cliffs on
-// callers with many Rooms.
+// cursor bounds pushed into the B-tree key. All-rooms searches take a per-room
+// index path when messages is large and the caller has at most four readable
+// Rooms, use messages_conversation_body_trgm_idx only for large tables with
+// three or more consecutive alphanumeric characters, and fall back to a single
+// message scan on small tables or zero-trigram patterns before resolving
+// readable_rooms only when matches exist.
 func (q *Queries) SearchVoiceLiveMessagesForAccount(ctx context.Context, arg SearchVoiceLiveMessagesForAccountParams) ([]SearchVoiceLiveMessagesForAccountRow, error) {
 	rows, err := q.db.Query(ctx, searchVoiceLiveMessagesForAccount,
 		arg.RoomID,
