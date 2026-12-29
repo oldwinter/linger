@@ -1239,6 +1239,9 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"loaded": true, "room_id": p.RoomID}, "", nil
 
 	case "rooms.sendMessage":
+		if err := rejectDuplicateTargetComputerField(payload); err != nil {
+			return nil, "INVALID_PAYLOAD", err
+		}
 		var p roomSendPayload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
@@ -1247,9 +1250,12 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		if idErr != nil {
 			return nil, "INVALID_PAYLOAD", idErr
 		}
-		if msg, ok, err := r.demoSendMessageWithUploads(p.RoomID, p.Text, p.UploadIDs); ok {
+		if msg, code, ok, err := r.demoSendMessageWithTarget(p); ok {
 			if err != nil {
-				return nil, "INVALID_PAYLOAD", err
+				if code == "" {
+					code = "INVALID_PAYLOAD"
+				}
+				return nil, code, err
 			}
 			r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
 			return map[string]any{"message": msg}, "", nil
@@ -1261,15 +1267,21 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			p.ReplyToID,
 			p.UploadIDs,
 			state.SendMessageOptions{
-				PreserveDraft:   p.effectivePreserveDraft(),
-				ClientMessageID: clientMsgID,
-				InlineQuotes:    p.InlineQuotes,
+				PreserveDraft:       p.effectivePreserveDraft(),
+				ClientMessageID:     clientMsgID,
+				InlineQuotes:        p.InlineQuotes,
+				TargetComputerID:    p.TargetComputerID.value,
+				ClearTargetComputer: p.TargetComputerID.present && p.TargetComputerID.value == "",
 			},
 		)
 		if err != nil {
 			if errors.Is(err, state.ErrQuotedMessageWithdrawn) {
 				r.coalescer.MarkDirty("core", "room:"+p.RoomID)
 				return nil, "QUOTED_MESSAGE_WITHDRAWN", err
+			}
+			if code, ok := api.ClassifyTargetComputerError(err); ok {
+				r.coalescer.MarkDirty("core", "room:"+p.RoomID)
+				return nil, code, err
 			}
 			return nil, observedSendCode(p.ObserveDelivery, err), err
 		}
@@ -1278,10 +1290,11 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 
 	case "rooms.setDraft":
 		var p struct {
-			RoomID       string              `json:"room_id"`
-			Text         string              `json:"text"`
-			ReplyToID    *string             `json:"reply_to_id,omitempty"`
-			InlineQuotes []state.InlineQuote `json:"inline_quotes,omitempty"`
+			RoomID           string              `json:"room_id"`
+			Text             string              `json:"text"`
+			ReplyToID        *string             `json:"reply_to_id,omitempty"`
+			InlineQuotes     []state.InlineQuote `json:"inline_quotes,omitempty"`
+			TargetComputerID *string             `json:"target_computer_id,omitempty"`
 		}
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
@@ -1291,14 +1304,20 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 			if p.ReplyToID != nil {
 				replyID = *p.ReplyToID
 			}
-			r.store.SetDraftWithMetaFor(ctx, p.RoomID, p.Text, replyID, p.InlineQuotes)
+			r.store.SetDraftWithFullMetaFor(ctx, p.RoomID, p.Text, replyID, p.InlineQuotes, p.TargetComputerID)
 			if d := r.demoRef(); d != nil {
-				d.setDraftWithMeta(p.RoomID, p.Text, replyID, p.InlineQuotes)
+				d.setDraftWithFullMeta(p.RoomID, p.Text, replyID, p.InlineQuotes, p.TargetComputerID)
 			}
 		} else {
 			r.store.SetDraftFor(ctx, p.RoomID, p.Text)
+			if p.TargetComputerID != nil {
+				r.store.SetDraftTargetComputerFor(ctx, p.RoomID, *p.TargetComputerID)
+			}
 			if d := r.demoRef(); d != nil {
 				d.setDraft(p.RoomID, p.Text)
+				if p.TargetComputerID != nil {
+					d.setDraftTargetComputer(p.RoomID, *p.TargetComputerID)
+				}
 			}
 		}
 		return map[string]any{"room_id": p.RoomID, "seq": r.store.DraftSeq(p.RoomID)}, "", nil
@@ -2314,16 +2333,17 @@ func (r *Runtime) buildRoomDetailScope(snap state.Snapshot, demo *demoState, roo
 		roomsForAvatars = []api.RoomListItem{*roomCopy}
 	}
 	return RoomDetailScopeDTO{
-		RoomID:              roomID,
-		Room:                roomCopy,
-		Messages:            nonNilSlice(msgs),
-		HasMore:             hasMore,
-		Draft:               r.store.GetDraft(roomID),
-		DraftReplyToID:      draftMeta.ReplyToID,
-		RetractedMessageIDs: r.store.RetractedMessageIDs(roomID),
-		RunStatuses:         r.store.RoomRunStatuses(roomID),
-		RunningTasks:        r.store.RunningTasksForRoom(roomID),
-		ActorAvatars:        BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
+		RoomID:                roomID,
+		Room:                  roomCopy,
+		Messages:              nonNilSlice(msgs),
+		HasMore:               hasMore,
+		Draft:                 r.store.GetDraft(roomID),
+		DraftReplyToID:        draftMeta.ReplyToID,
+		DraftTargetComputerID: draftMeta.TargetComputerID,
+		RetractedMessageIDs:   r.store.RetractedMessageIDs(roomID),
+		RunStatuses:           r.store.RoomRunStatuses(roomID),
+		RunningTasks:          r.store.RunningTasksForRoom(roomID),
+		ActorAvatars:          BuildActorAvatarMap(snap.Agents, snap.Actors, roomsForAvatars, msgs),
 	}
 }
 

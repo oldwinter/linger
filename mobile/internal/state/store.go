@@ -295,6 +295,7 @@ type AppStore struct {
 	pocketNotes          []api.PocketNote
 	documents            []api.Document
 	computers            []api.LocalComputer
+	computersLoaded      bool
 	localModels          *api.LocalModelsView
 	cacheStats           cache.CacheStats
 	offlineViewingCache  bool

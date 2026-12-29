@@ -100,6 +100,9 @@ import dev.oldwinter.lingerx.core.MessageReactionDto
 import dev.oldwinter.lingerx.core.PendingDirectReplyConfirmation
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RetractedQuoteNoticeState
+import dev.oldwinter.lingerx.core.TargetComputerGuard
+import dev.oldwinter.lingerx.core.TargetComputerOptionDto
+import dev.oldwinter.lingerx.core.TargetComputerSwitchDecision
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoomParticipation
@@ -115,7 +118,12 @@ import dev.oldwinter.lingerx.ui.components.ComposerReplyQuoteBanner
 import dev.oldwinter.lingerx.ui.components.ComposerUploadChipRow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.DesktopMinimalComposer
+import dev.oldwinter.lingerx.ui.components.MessageTargetComputerPill
 import dev.oldwinter.lingerx.ui.components.RetractedQuoteNoticeBanner
+import dev.oldwinter.lingerx.ui.components.TargetComputerChip
+import dev.oldwinter.lingerx.ui.components.TargetComputerNoticeBanner
+import dev.oldwinter.lingerx.ui.components.TargetComputerPickerSheet
+import dev.oldwinter.lingerx.ui.components.TargetComputerSwitchConfirmDialog
 import dev.oldwinter.lingerx.ui.components.HtmlFragmentPreviewSheet
 import dev.oldwinter.lingerx.ui.components.HtmlPreviewTarget
 import dev.oldwinter.lingerx.ui.components.InlineSkillSuggestionStrip
@@ -272,6 +280,14 @@ fun RoomChatScreen(
     onQuoteReplyMessage: ((MessageDto) -> Unit)? = null,
     onClearReplyTarget: () -> Unit = {},
     onDismissRetractedNotice: () -> Unit = {},
+    targetComputers: List<TargetComputerOptionDto> = emptyList(),
+    targetComputersLoaded: Boolean = false,
+    selectedTargetComputerId: String? = null,
+    targetComputerErrorCode: String? = null,
+    targetComputerNoticeDismissed: Boolean = false,
+    onSelectTargetComputer: (String?) -> Unit = {},
+    onDismissTargetComputerNotice: () -> Unit = {},
+    onRefreshTargetComputers: () -> Unit = {},
 ) {
     val modes = LocalModes.current
     val layoutPolicy = modes?.session?.policy ?: dev.oldwinter.lingerx.core.InterfaceLayoutPolicy.ENGINEERING
@@ -317,6 +333,8 @@ fun RoomChatScreen(
     var htmlPreviewTarget by remember { mutableStateOf<HtmlPreviewTarget?>(null) }
     var showJurySheet by remember { mutableStateOf(false) }
     var showContextSheet by remember(detail.roomId) { mutableStateOf(false) }
+    var showTargetComputerSheet by remember(detail.roomId) { mutableStateOf(false) }
+    var pendingTargetComputerSwitch by remember(detail.roomId) { mutableStateOf<Pair<Boolean, String?>?>(null) }
     val contextTelemetryItems = rememberRoomContextTelemetry(detail = detail, nativeCoreActive = nativeCoreActive)
     val composerContextGauge = remember(contextTelemetryItems) {
         ContextGaugeMapper.selectPrimaryAgent(contextTelemetryItems)?.let { ContextGaugeMapper.fromAgent(it) }
@@ -520,8 +538,60 @@ fun RoomChatScreen(
         )
     }
 
+    val targetComputerProblem = remember(
+        selectedTargetComputerId,
+        targetComputers,
+        targetComputersLoaded,
+        targetComputerErrorCode,
+    ) {
+        TargetComputerGuard.evaluateTargetProblem(
+            targetComputerId = selectedTargetComputerId,
+            computers = targetComputers,
+            computersLoaded = targetComputersLoaded,
+            serverErrorCode = targetComputerErrorCode,
+        )
+    }
+    val showTargetComputerSelector = remember(
+        room,
+        mentionableMembers,
+        selectedTargetComputerId,
+        targetComputers,
+    ) {
+        !readOnly && TargetComputerGuard.shouldShowSelector(
+            room = room,
+            mentionableMembers = mentionableMembers,
+            targetComputerId = selectedTargetComputerId,
+            computers = targetComputers,
+        )
+    }
+
+    fun requestTargetComputerSelection(nextId: String?) {
+        val decision = TargetComputerGuard.decideTargetSwitch(
+            currentTargetId = selectedTargetComputerId,
+            nextTargetId = nextId,
+            draftBody = draft,
+            hasFiles = roomUploads.isNotEmpty(),
+            hasReplyOrQuotes = replyTarget != null,
+        )
+        when (decision) {
+            TargetComputerSwitchDecision.NO_OP -> showTargetComputerSheet = false
+            TargetComputerSwitchDecision.APPLY_IMMEDIATELY -> {
+                showTargetComputerSheet = false
+                onSelectTargetComputer(nextId)
+            }
+            TargetComputerSwitchDecision.CONFIRM_BINDINGS -> {
+                showTargetComputerSheet = false
+                pendingTargetComputerSwitch = true to nextId
+            }
+        }
+    }
+
     fun sendCurrentDraft() {
         if (readOnly) return
+        if (targetComputerProblem != null) {
+            onRefreshTargetComputers()
+            return
+        }
         val toSend = draft.trim()
         if (!isComposerSendEnabled(toSend, roomUploads)) return
         val uploadIds = chatActions?.takeReadyUploadIds(detail.roomId).orEmpty()
@@ -536,7 +606,7 @@ fun RoomChatScreen(
         }
         if (onSendMessageWithUploads != null) {
             val observe = replay?.takeIf { it.active }?.send(
-                maxOf(room?.latestRoomSeq ?: 0L, detail.messages.maxOfOrNull { it.roomSeq ?: 0L } ?: 0L),
+                maxOf(room.latestRoomSeq, detail.messages.maxOfOrNull { it.roomSeq ?: 0L } ?: 0L),
             )
             onSendMessageWithUploads(toSend, uploadIds, observe)
         } else {
@@ -755,6 +825,7 @@ fun RoomChatScreen(
                                         ) {
                                             OwnMessageBubble(
                                                 message = msg,
+                                                targetComputers = targetComputers,
                                                 bubbleMaxWidth = bubbleMaxWidth,
                                                 reactions = chatActionsState.effectiveReactions(msg),
                                                 isThreadView = isThreadView,
@@ -984,6 +1055,27 @@ fun RoomChatScreen(
                         StatusAction(stringResource(R.string.mode_context_warn)) { showContextSheet = true }
                     }
                 }
+                if (targetComputerProblem != null && !targetComputerNoticeDismissed) {
+                    TargetComputerNoticeBanner(
+                        problem = targetComputerProblem,
+                        onSwitchComputer = {
+                            onRefreshTargetComputers()
+                            showTargetComputerSheet = true
+                        },
+                        onKeepDraft = onDismissTargetComputerNotice,
+                    )
+                }
+                if (showTargetComputerSelector) {
+                    TargetComputerChip(
+                        selectedComputerId = selectedTargetComputerId,
+                        computers = targetComputers,
+                        problem = targetComputerProblem,
+                        onClick = {
+                            onRefreshTargetComputers()
+                            showTargetComputerSheet = true
+                        },
+                    )
+                }
                 retractedNotice?.let { activeNotice ->
                     RetractedQuoteNoticeBanner(
                         notice = activeNotice,
@@ -1000,7 +1092,7 @@ fun RoomChatScreen(
                     onStop = onStopRun,
                     stopControl = stopControl,
                     draft = draft,
-                    canSend = canSendNow,
+                    canSend = canSendNow && targetComputerProblem == null,
                     returnKeySends = returnKeySends,
                     onDraftChange = {
                         draft = it
@@ -1089,7 +1181,7 @@ fun RoomChatScreen(
                 onStartVoice()
             },
             onTogglePin = {
-                val nextPinned = !(room?.isPinned == true)
+                val nextPinned = !room.isPinned
                 showOptionsSheet = false
                 onTogglePin(nextPinned)
                 onShowToast(if (nextPinned) pinnedToast else unpinnedToast, null, null)
@@ -1101,7 +1193,7 @@ fun RoomChatScreen(
             },
             onParticipation = {
                 showOptionsSheet = false
-                if (room?.isLeft == true) {
+                if (room.isLeft) {
                     onSetParticipation(RoomParticipation.JOINED)
                 } else {
                     showLeaveConfirm = true
@@ -1121,6 +1213,25 @@ fun RoomChatScreen(
                     onSetParticipation(RoomParticipation.JOINED)
                 }
             },
+        )
+    }
+
+    if (showTargetComputerSheet && !readOnly) {
+        TargetComputerPickerSheet(
+            computers = targetComputers,
+            selectedComputerId = selectedTargetComputerId,
+            onSelect = { nextId -> requestTargetComputerSelection(nextId) },
+            onDismiss = { showTargetComputerSheet = false },
+        )
+    }
+
+    pendingTargetComputerSwitch?.let { (_, nextId) ->
+        TargetComputerSwitchConfirmDialog(
+            onConfirmSwitch = {
+                pendingTargetComputerSwitch = null
+                onSelectTargetComputer(nextId)
+            },
+            onDismiss = { pendingTargetComputerSwitch = null },
         )
     }
 
@@ -1684,6 +1795,7 @@ private fun QuickInsertChip(
 @Composable
 private fun OwnMessageBubble(
     message: MessageDto,
+    targetComputers: List<TargetComputerOptionDto> = emptyList(),
     bubbleMaxWidth: Dp,
     reactions: List<MessageReactionDto>,
     isThreadView: Boolean,
@@ -1712,6 +1824,12 @@ private fun OwnMessageBubble(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            if (message.targetComputerId.isNotBlank()) {
+                MessageTargetComputerPill(
+                    computerId = message.targetComputerId,
+                    computers = targetComputers,
+                )
+            }
             Box(
                 modifier = Modifier
                     .widthIn(max = bubbleMaxWidth)

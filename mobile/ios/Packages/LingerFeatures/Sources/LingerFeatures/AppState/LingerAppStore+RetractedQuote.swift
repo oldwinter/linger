@@ -32,25 +32,33 @@ extension LingerAppStore {
     internal func persistRoomQuoteMeta(
         roomId: String,
         replyTarget: MessageDTO?,
-        inlineQuotes: [InlineQuoteProvenance]
+        inlineQuotes: [InlineQuoteProvenance],
+        targetComputerId: String? = nil
     ) {
         guard currentWorkspace != nil else { return }
         let key = draftStorageKey(for: roomId)
+        let resolvedTarget = (targetComputerId ?? targetComputerByRoom[roomId] ?? isolation.scopedDrafts.openQuoteMeta(key: key)?.targetComputerId ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let meta = PersistedDraftQuoteMeta(
             replyTarget: replyTarget,
             replyToId: replyTarget?.id ?? "",
-            inlineQuotes: inlineQuotes
+            inlineQuotes: inlineQuotes,
+            targetComputerId: resolvedTarget
         )
         isolation.scopedDrafts.setQuoteMeta(key: key, meta: meta.isEmpty ? nil : meta)
     }
 
     internal func hydratePersistedRoomQuoteMetaIfNeeded(roomId: String) {
         guard currentWorkspace != nil else { return }
+        let key = draftStorageKey(for: roomId)
+        guard let persisted = isolation.scopedDrafts.openQuoteMeta(key: key) else { return }
+        let restoredTarget = persisted.targetComputerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !restoredTarget.isEmpty, (targetComputerByRoom[roomId]?.isEmpty ?? true) {
+            targetComputerByRoom[roomId] = restoredTarget
+        }
         if draftReplies[roomId] != nil || !(inlineQuotesByRoom[roomId] ?? []).isEmpty {
             return
         }
-        let key = draftStorageKey(for: roomId)
-        guard let persisted = isolation.scopedDrafts.openQuoteMeta(key: key) else { return }
         let draft = isolation.scopedDrafts.open(key: key)
         let knownWithdrawn = retractedMessageIdsByRoom[roomId] ?? []
         let reconciled = RetractedQuoteGuard.reconcileComposerState(
@@ -71,7 +79,8 @@ extension LingerAppStore {
             persistRoomQuoteMeta(
                 roomId: roomId,
                 replyTarget: reconciled.nextReplyTarget,
-                inlineQuotes: reconciled.nextInlineQuotes
+                inlineQuotes: reconciled.nextInlineQuotes,
+                targetComputerId: restoredTarget
             )
             draftRevision &+= 1
         }

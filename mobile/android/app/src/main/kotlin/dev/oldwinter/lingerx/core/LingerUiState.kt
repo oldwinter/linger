@@ -130,6 +130,11 @@ data class LingerUiState(
     val replyTargetsByRoom: Map<String, ComposerReplyQuoteTarget> = emptyMap(),
     val retractedNoticesByRoom: Map<String, RetractedQuoteNoticeState> = emptyMap(),
     val retractedMessageIdsByRoom: Map<String, Set<String>> = emptyMap(),
+    val targetComputers: List<TargetComputerOptionDto> = emptyList(),
+    val targetComputersLoaded: Boolean = false,
+    val targetComputerByRoom: Map<String, String> = emptyMap(),
+    val targetComputerErrorByRoom: Map<String, String> = emptyMap(),
+    val targetComputerNoticeDismissedByRoom: Set<String> = emptySet(),
     val profile: Pair<RootTab, String>? = null,
 ) {
     fun resolveDarkTheme(osIsDark: Boolean): Boolean = when (core.prefs.theme) {

@@ -347,6 +347,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	var notes []api.PocketNote
 	var docs []api.Document
 	var computers []api.LocalComputer
+	var computersLoaded bool
 	var localModels *api.LocalModelsView
 	var modelSource *api.ModelSourceView
 	var actors []api.Actor
@@ -549,6 +550,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		runBounded(func() {
 			if cs, cErr := client.ListLocalComputers(ctx, tenantID); cErr == nil {
 				computers = cs
+				computersLoaded = true
 				if len(cs) > 0 {
 					if lm, lmErr := client.GetLocalComputerModels(ctx, tenantID, cs[0].ComputerID); lmErr == nil {
 						localModels = &lm
@@ -733,7 +735,13 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.workItems = append([]api.WorkItem(nil), workItems...)
 	s.pocketNotes = append([]api.PocketNote(nil), notes...)
 	s.documents = append([]api.Document(nil), docs...)
-	s.computers = computers
+	if computersLoaded {
+		s.computers = computers
+		s.computersLoaded = true
+	} else if !sameTenant {
+		s.computers = nil
+		s.computersLoaded = false
+	}
 	if localModels != nil {
 		lmCopy := *localModels
 		s.localModels = &lmCopy

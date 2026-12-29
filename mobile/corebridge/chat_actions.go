@@ -29,16 +29,17 @@ const (
 )
 
 type roomSendPayload struct {
-	RoomID               string              `json:"room_id"`
-	Text                 string              `json:"text"`
-	ReplyToID            *string             `json:"reply_to_id,omitempty"`
-	UploadIDs            []string            `json:"upload_ids,omitempty"`
-	InlineQuotes         []state.InlineQuote `json:"inline_quotes,omitempty"`
-	ObserveDelivery      bool                `json:"observe_delivery,omitempty"`
-	PreserveDraft        bool                `json:"preserveDraft,omitempty"`
-	PreserveDraftSnake   bool                `json:"preserve_draft,omitempty"`
-	ClientMessageID      string              `json:"clientMessageId,omitempty"`
-	ClientMessageIDSnake string              `json:"client_message_id,omitempty"`
+	RoomID               string                `json:"room_id"`
+	Text                 string                `json:"text"`
+	ReplyToID            *string               `json:"reply_to_id,omitempty"`
+	UploadIDs            []string              `json:"upload_ids,omitempty"`
+	InlineQuotes         []state.InlineQuote   `json:"inline_quotes,omitempty"`
+	TargetComputerID     optionalNonNullString `json:"target_computer_id,omitempty"`
+	ObserveDelivery      bool                  `json:"observe_delivery,omitempty"`
+	PreserveDraft        bool                  `json:"preserveDraft,omitempty"`
+	PreserveDraftSnake   bool                  `json:"preserve_draft,omitempty"`
+	ClientMessageID      string                `json:"clientMessageId,omitempty"`
+	ClientMessageIDSnake string                `json:"client_message_id,omitempty"`
 }
 
 func (p roomSendPayload) effectivePreserveDraft() bool {
@@ -64,6 +65,9 @@ func (p roomSendPayload) effectiveClientMessageID() (string, error) {
 // Only a failed connection attempt proves this request never reached the host.
 // A timeout while reading the reply can still follow a successful delivery.
 func observedSendCode(observe bool, err error) string {
+	if code, ok := api.ClassifyTargetComputerError(err); ok {
+		return code
+	}
 	if !observe {
 		return ""
 	}
@@ -121,6 +125,15 @@ func (r *Runtime) dispatchChatAction(ctx context.Context, actionType string, pay
 		return data, code, true, err
 	case "rooms.retractMessage":
 		data, code, err := r.handleRetractMessage(ctx, payload)
+		return data, code, true, err
+	case "computers.list":
+		data, code, err := r.handleListTargetComputers(ctx, payload)
+		return data, code, true, err
+	case "rooms.setDraftMeta":
+		data, code, err := r.handleSetRoomDraftMeta(ctx, payload)
+		return data, code, true, err
+	case "rooms.getDraftMeta":
+		data, code, err := r.handleGetRoomDraftMeta(ctx, payload)
 		return data, code, true, err
 	default:
 		return nil, "", false, nil
@@ -655,72 +668,6 @@ func (r *Runtime) handleOpenThread(ctx context.Context, payload json.RawMessage)
 		"thread_room_id": th.ID,
 		"room":           th,
 	}, "", nil
-}
-
-func (r *Runtime) demoSendMessageWithUploads(roomID, text string, uploadIDs []string) (api.Message, bool, error) {
-	d := r.demoRef()
-	if d == nil {
-		return api.Message{}, false, nil
-	}
-	trimmed := strings.TrimSpace(text)
-	if strings.TrimSpace(roomID) == "" || (trimmed == "" && len(uploadIDs) == 0) {
-		return api.Message{}, true, errors.New("corebridge: room_id and text or upload_ids are required")
-	}
-	if trimmed != "" && len(uploadIDs) == 0 {
-		msg, err := d.sendMessage(roomID, trimmed)
-		return msg, true, err
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.nextSeq++
-	seq := d.nextSeq
-	now := time.Now().UTC()
-	human := api.ActorRef{ID: "act_alex", TenantID: demoTenantID, Kind: "human", DisplayName: "Alex"}
-	attachments := make([]api.MessageAttachment, 0, len(uploadIDs))
-	for i, id := range uploadIDs {
-		attachments = append(attachments, api.MessageAttachment{
-			DocumentID:        "doc_" + id,
-			DocumentVersionID: "dv_" + id,
-			Filename:          fmt.Sprintf("attachment_%d", i+1),
-			MediaType:         "application/octet-stream",
-			SizeBytes:         1024,
-		})
-	}
-	msg := api.Message{
-		ID:          fmt.Sprintf("msg_demo_%d", seq),
-		TenantID:    demoTenantID,
-		RoomID:      roomID,
-		RoomSeq:     &seq,
-		Author:      human,
-		MessageKind: "conversation",
-		RawMessage:  trimmed,
-		Attachments: attachments,
-		CreatedAt:   now,
-	}
-	d.messages[roomID] = append(d.messages[roomID], msg)
-	delete(d.drafts, roomID)
-	summaryText := trimmed
-	if summaryText == "" {
-		summaryText = fmt.Sprintf("[%d attachment(s)]", len(attachments))
-	}
-	for i := range d.rooms {
-		if d.rooms[i].ID == roomID {
-			d.rooms[i].LatestRoomSeq = seq
-			d.rooms[i].ReadThroughRoomSeq = seq
-			d.rooms[i].UnreadMessageCount = 0
-			d.rooms[i].UpdatedAt = now
-			d.rooms[i].LatestMessage = &api.LatestMessageSummary{
-				ID:          msg.ID,
-				RoomSeq:     seq,
-				RawMessage:  summaryText,
-				MessageKind: "conversation",
-				Author:      human,
-				CreatedAt:   now,
-			}
-			break
-		}
-	}
-	return msg, true, nil
 }
 
 func (d *demoState) applyDemoReaction(roomID, msgID, reactionID, actorID string, add bool) {

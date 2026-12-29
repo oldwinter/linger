@@ -1,0 +1,302 @@
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/testutil"
+)
+
+func newTargetComputerTestStore(t *testing.T, srv *testutil.FakeServer) (*AppStore, *config.Store, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	st := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     dir,
+	})
+	t.Cleanup(st.Close)
+	ctx := context.Background()
+	prof, err := st.LoginDirect(ctx, srv.URL, "alex@linger.dev", "linger-pass", true)
+	if err != nil {
+		t.Fatalf("LoginDirect: %v", err)
+	}
+	hydrateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := st.WaitBackgroundDrains(hydrateCtx); err != nil {
+		t.Fatalf("WaitBackgroundDrains: %v", err)
+	}
+	return st, cfgStore, dir, prof.ID
+}
+
+func countEndpointHits(srv *testutil.FakeServer, endpoint string) int {
+	n := 0
+	for _, ep := range srv.SnapshotRequestedEndpoints() {
+		if ep == endpoint {
+			n++
+		}
+	}
+	return n
+}
+
+func TestTargetComputerDraftPersistenceAndRetractionPreservation(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, offlineID := srv.UseDuplicateNamedComputers()
+	st, cfgStore, dir, hostID := newTargetComputerTestStore(t, srv)
+	ctx := context.Background()
+
+	quote := InlineQuote{MessageID: "msg_retract", Text: "> Alice:\n> Ephemeral note"}
+	target := offlineID
+	st.SetDraftWithFullMetaFor(ctx, "room_general", quote.Text+"\n\nKeep my local prompt", "msg_retract", []InlineQuote{quote}, &target)
+
+	// Retracting the quoted message must scrub the quote while preserving target_computer_id.
+	ev := st.RetractRoomMessage(ctx, "room_general", "msg_retract")
+	if !ev.DraftCleared || !ev.DraftReplyCleared {
+		t.Fatalf("expected quote stripped on retraction, got %+v", ev)
+	}
+	if got := st.GetDraft("room_general"); got != "Keep my local prompt" {
+		t.Fatalf("draft=%q, want Keep my local prompt", got)
+	}
+	meta := st.GetDraftMeta("room_general")
+	if meta.TargetComputerID != offlineID || meta.ReplyToID != "" {
+		t.Fatalf("expected target_computer_id=%q preserved after retraction, got %+v", offlineID, meta)
+	}
+
+	// Updating text via SetDraftFor must keep pinned target_computer_id intact until explicitly changed.
+	st.SetDraftFor(ctx, "room_general", "Updated prompt for relaunch")
+	if st.GetDraftMeta("room_general").TargetComputerID != offlineID {
+		t.Fatalf("SetDraftFor dropped target_computer_id: %+v", st.GetDraftMeta("room_general"))
+	}
+
+	// Simulate app relaunch from SQLite cache: persisted target_computer_id + draft text must restore.
+	st.Close()
+	st2 := NewAppStore(Options{
+		ConfigStore: cfgStore,
+		DataDir:     dir,
+	})
+	t.Cleanup(st2.Close)
+	if err := st2.ConnectHost(ctx, hostID); err != nil {
+		t.Fatalf("relaunch ConnectHost: %v", err)
+	}
+	hydrateCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = st2.WaitBackgroundDrains(hydrateCtx)
+
+	if got := st2.GetDraft("room_general"); got != "Updated prompt for relaunch" {
+		t.Fatalf("relaunch draft=%q, want Updated prompt for relaunch", got)
+	}
+	if got := st2.GetDraftMeta("room_general").TargetComputerID; got != offlineID {
+		t.Fatalf("relaunch target_computer_id=%q, want %q", got, offlineID)
+	}
+
+	// Switching target computer updates persisted meta without losing text.
+	st2.SetDraftTargetComputerFor(ctx, "room_general", onlineID)
+	if st2.GetDraft("room_general") != "Updated prompt for relaunch" || st2.GetDraftMeta("room_general").TargetComputerID != onlineID {
+		t.Fatalf("SetDraftTargetComputerFor lost text or target: text=%q meta=%+v", st2.GetDraft("room_general"), st2.GetDraftMeta("room_general"))
+	}
+}
+
+func TestTargetComputerFailClosedOnlineAndNoSilentFallback(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, offlineID := srv.UseDuplicateNamedComputers()
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx := context.Background()
+
+	// 1. Cached offline computer fails closed BEFORE hitting network and retains draft + target_computer_id.
+	st.SetDraftFor(ctx, "room_general", "Run tests on offline Mac")
+	st.SetDraftTargetComputerFor(ctx, "room_general", offlineID)
+	beforeCount := len(srv.MessagesByRoom["room_general"])
+
+	_, err = st.SendMessageWithOptions(ctx, "room_general", "Run tests on offline Mac", nil, nil, SendMessageOptions{
+		TargetComputerID: offlineID,
+	})
+	code, ok := api.ClassifyTargetComputerError(err)
+	if !ok || code != api.ErrCodeTargetComputerOffline {
+		t.Fatalf("expected TARGET_COMPUTER_OFFLINE, got err=%v (code=%q ok=%v)", err, code, ok)
+	}
+	if len(srv.MessagesByRoom["room_general"]) != beforeCount {
+		t.Fatalf("expected 0 messages created on offline preflight failure")
+	}
+	if st.GetDraft("room_general") != "Run tests on offline Mac" || st.GetDraftMeta("room_general").TargetComputerID != offlineID {
+		t.Fatalf("draft or target lost after offline rejection: draft=%q meta=%+v", st.GetDraft("room_general"), st.GetDraftMeta("room_general"))
+	}
+
+	// 2. Server-side mismatch (409 TARGET_COMPUTER_MISMATCH) retains draft + target_computer_id.
+	srv.SetTargetComputerMismatchRoom("room_general", true)
+	st.SetDraftTargetComputerFor(ctx, "room_general", onlineID)
+	_, err = st.SendMessageWithOptions(ctx, "room_general", "Run tests on wrong Mac", nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+	})
+	code, ok = api.ClassifyTargetComputerError(err)
+	if !ok || code != api.ErrCodeTargetComputerMismatch {
+		t.Fatalf("expected TARGET_COMPUTER_MISMATCH, got err=%v (code=%q ok=%v)", err, code, ok)
+	}
+	if st.GetDraft("room_general") != "Run tests on offline Mac" || st.GetDraftMeta("room_general").TargetComputerID != onlineID {
+		t.Fatalf("draft must stay intact on mismatch: draft=%q meta=%+v", st.GetDraft("room_general"), st.GetDraftMeta("room_general"))
+	}
+
+	// 3. Server-side revoked/removed computer when cache is stale returns TARGET_COMPUTER_UNAVAILABLE and retains draft.
+	srv.SetTargetComputerMismatchRoom("room_general", false)
+	srv.RemoveComputer(onlineID)
+	_, err = st.SendMessageWithOptions(ctx, "room_general", "Run tests on revoked Mac", nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+	})
+	code, ok = api.ClassifyTargetComputerError(err)
+	if !ok || code != api.ErrCodeTargetComputerUnavailable {
+		t.Fatalf("expected TARGET_COMPUTER_UNAVAILABLE, got err=%v (code=%q ok=%v)", err, code, ok)
+	}
+	if st.GetDraftMeta("room_general").TargetComputerID != onlineID {
+		t.Fatalf("target_computer_id must stay retained after server unavailable rejection")
+	}
+
+	// 4. Online computer succeeds with exact target_computer_id stamped and clears draft.
+	onlineID2, _ := srv.UseDuplicateNamedComputers()
+	if _, err := st.RefreshLocalComputers(ctx); err != nil {
+		t.Fatalf("RefreshLocalComputers: %v", err)
+	}
+	st.SetDraftFor(ctx, "room_general", "Deploy from online Mac")
+	st.SetDraftTargetComputerFor(ctx, "room_general", onlineID2)
+	msg, err := st.SendMessageWithOptions(ctx, "room_general", "Deploy from online Mac", nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID2,
+	})
+	if err != nil {
+		t.Fatalf("online targeted send failed: %v", err)
+	}
+	if msg.TargetComputerID != onlineID2 || srv.LastCreateMessageTargetID != onlineID2 {
+		t.Fatalf("expected target_computer_id=%q on server message, got msg=%q last=%q", onlineID2, msg.TargetComputerID, srv.LastCreateMessageTargetID)
+	}
+	if st.GetDraft("room_general") != "" || st.GetDraftMeta("room_general").TargetComputerID != "" {
+		t.Fatalf("expected draft & target cleared after successful send: draft=%q meta=%+v", st.GetDraft("room_general"), st.GetDraftMeta("room_general"))
+	}
+}
+
+func TestTargetComputerOutboxPreservesTargetPausesWhenOfflineAndNeverSilentlySubstitutes(t *testing.T) {
+	t.Parallel()
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	onlineID, _ := srv.UseDuplicateNamedComputers()
+
+	st, _, _, _ := newTargetComputerTestStore(t, srv)
+	ctx := context.Background()
+	const postEndpoint = "POST /v0/rooms/room_general/messages"
+	initialPosts := countEndpointHits(srv, postEndpoint)
+
+	// Phone goes offline while comp_macbook_alpha001 was last known online -> enqueues into outbox WITH target_computer_id.
+	st.mu.Lock()
+	st.online = false
+	st.mu.Unlock()
+
+	st.SetDraftFor(ctx, "room_general", "Queued targeted work")
+	st.SetDraftTargetComputerFor(ctx, "room_general", onlineID)
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", "Queued targeted work", nil, nil, SendMessageOptions{
+		TargetComputerID: onlineID,
+	}); err != nil {
+		t.Fatalf("offline targeted enqueue failed: %v", err)
+	}
+	// Also enqueue an unrelated untargeted message to prove paused targeted item never head-of-line blocks it.
+	if _, err := st.SendMessageWithOptions(ctx, "room_general", "Unpinned follow-up", nil, nil, SendMessageOptions{
+		ClearTargetComputer: true,
+	}); err != nil {
+		t.Fatalf("offline untargeted enqueue failed: %v", err)
+	}
+
+	// Verify target_computer_id is preserved inside SQLite outbox payload_json.
+	items, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(items) != 2 {
+		t.Fatalf("expected 2 outbox items, got len=%d err=%v", len(items), err)
+	}
+	var firstPl messageOutboxPayload
+	if err := json.Unmarshal([]byte(items[0].PayloadJSON), &firstPl); err != nil {
+		t.Fatalf("unmarshal outbox payload: %v", err)
+	}
+	if firstPl.TargetComputerID != onlineID {
+		t.Fatalf("outbox lost target_computer_id: got %q, want %q", firstPl.TargetComputerID, onlineID)
+	}
+
+	// Target computer goes offline BEFORE phone reconnects and drains outbox.
+	srv.SetComputerStatus(onlineID, "offline", false)
+	st.mu.Lock()
+	st.online = true
+	st.mu.Unlock()
+
+	sent, drainErr := st.DrainMessageOutbox(ctx)
+	if sent != 1 {
+		t.Fatalf("expected unrelated unpinned item to send (sent=1), got sent=%d err=%v", sent, drainErr)
+	}
+	code, ok := api.ClassifyTargetComputerError(drainErr)
+	if !ok || code != api.ErrCodeTargetComputerOffline {
+		t.Fatalf("expected TARGET_COMPUTER_OFFLINE from drain, got err=%v", drainErr)
+	}
+	if got := countEndpointHits(srv, postEndpoint) - initialPosts; got != 1 {
+		t.Fatalf("expected only the unpinned message POSTed (1), got %d POSTs", got)
+	}
+
+	// Draft + target_computer_id must be restored in composer and outbox item must be paused (not deleted, not stripped).
+	if st.GetDraft("room_general") != "Queued targeted work" || st.GetDraftMeta("room_general").TargetComputerID != onlineID {
+		t.Fatalf("expected paused outbox draft restored with target_computer_id=%q, got draft=%q meta=%+v", onlineID, st.GetDraft("room_general"), st.GetDraftMeta("room_general"))
+	}
+	remaining, err := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if err != nil || len(remaining) != 1 {
+		t.Fatalf("expected 1 paused outbox item retained, got len=%d err=%v", len(remaining), err)
+	}
+	var pausedPl messageOutboxPayload
+	_ = json.Unmarshal([]byte(remaining[0].PayloadJSON), &pausedPl)
+	if pausedPl.TargetComputerID != onlineID || pausedPl.TargetRevalidationCode != api.ErrCodeTargetComputerOffline {
+		t.Fatalf("expected paused payload preserving target_computer_id, got %+v", pausedPl)
+	}
+	if remaining[0].Attempts != 0 {
+		t.Fatalf("paused item must not burn retry attempts, got attempts=%d", remaining[0].Attempts)
+	}
+
+	// A second DrainMessageOutbox while paused must NOT issue any POST or blind retry.
+	sent2, drainErr2 := st.DrainMessageOutbox(ctx)
+	if sent2 != 0 || !api.IsTargetComputerError(drainErr2) {
+		t.Fatalf("second drain on paused item: sent=%d err=%v", sent2, drainErr2)
+	}
+	if got := countEndpointHits(srv, postEndpoint) - initialPosts; got != 1 {
+		t.Fatalf("paused item must make 0 additional POSTs, got total=%d", got)
+	}
+
+	// User explicitly revalidates after computer comes back online -> drains cleanly with target_computer_id intact!
+	srv.SetComputerStatus(onlineID, "online", false)
+	if _, err := st.RefreshLocalComputers(ctx); err != nil {
+		t.Fatalf("RefreshLocalComputers: %v", err)
+	}
+	revalidated, err := st.RevalidatePausedTargetOutbox(ctx, "room_general", onlineID)
+	if err != nil || revalidated != 1 {
+		t.Fatalf("RevalidatePausedTargetOutbox: count=%d err=%v", revalidated, err)
+	}
+	sent3, drainErr3 := st.DrainMessageOutbox(ctx)
+	if drainErr3 != nil || sent3 != 1 {
+		t.Fatalf("revalidated drain failed: sent=%d err=%v", sent3, drainErr3)
+	}
+	if srv.LastCreateMessageTargetID != onlineID {
+		t.Fatalf("expected revalidated send to preserve target_computer_id=%q, got %q", onlineID, srv.LastCreateMessageTargetID)
+	}
+	finalItems, _ := st.cacheStore.ListOutboxByKind(ctx, "message.create")
+	if len(finalItems) != 0 {
+		t.Fatalf("expected outbox empty after revalidated drain, got %d", len(finalItems))
+	}
+	if errors.Is(drainErr3, cache.ErrPermanentOutboxFailure) {
+		t.Fatalf("unexpected permanent error on revalidated drain")
+	}
+}

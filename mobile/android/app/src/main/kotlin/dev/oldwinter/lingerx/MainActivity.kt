@@ -2758,6 +2758,14 @@ private fun RenderRoomChatDestination(
             },
             onClearReplyTarget = { viewModel.clearReplyQuote(roomId) },
             onDismissRetractedNotice = { viewModel.dismissRetractedQuoteNotice(roomId) },
+            targetComputers = state.targetComputers,
+            targetComputersLoaded = state.targetComputersLoaded,
+            selectedTargetComputerId = if (writable) state.targetComputerByRoom[roomId] ?: detail.draftTargetComputerId.takeIf(String::isNotBlank) else null,
+            targetComputerErrorCode = state.targetComputerErrorByRoom[roomId],
+            targetComputerNoticeDismissed = roomId in state.targetComputerNoticeDismissedByRoom,
+            onSelectTargetComputer = { computerId -> viewModel.selectTargetComputer(roomId, computerId) },
+            onDismissTargetComputerNotice = { viewModel.dismissTargetComputerNotice(roomId) },
+            onRefreshTargetComputers = { viewModel.refreshTargetComputers() },
             onStopRun = stopControl?.takeIf { it.enabled }?.let { ctrl ->
                 when (ctrl.phase) {
                     dev.oldwinter.lingerx.core.RunStopPhase.STOPPING,

@@ -201,6 +201,7 @@ type Message struct {
 	Notice               json.RawMessage               `json:"notice,omitempty"`
 	Reactions            []MessageReaction             `json:"reactions,omitempty"`
 	ReplyToMessageID     *string                       `json:"reply_to_message_id,omitempty"`
+	TargetComputerID     string                        `json:"target_computer_id,omitempty"`
 	RoutineName          *string                       `json:"routine_name,omitempty"`
 	Thread               *MessageThreadSummary         `json:"thread,omitempty"`
 	Hidden               bool                          `json:"hidden,omitempty"`
@@ -238,6 +239,7 @@ type CreateMessageRequest struct {
 	Segments            []MessageSegment `json:"segments"`
 	ContextMessageIDs   []string         `json:"context_message_ids,omitempty"`
 	AttachmentUploadIDs []string         `json:"attachment_upload_ids,omitempty"`
+	TargetComputerID    string           `json:"target_computer_id,omitempty"`
 }
 
 // RoomEventEnvelope is the canonical SSE room.event and /v0/rooms/:roomId/events envelope.
