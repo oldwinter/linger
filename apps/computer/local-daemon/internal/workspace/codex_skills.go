@@ -1157,6 +1157,8 @@ func normalizeWindowsFinalPath(raw string) (string, error) {
 
 func foldSkillPathKey(p string) string { return strings.ToLower(norm.NFC.String(filepath.Clean(p))) }
 
+func foldSkillNameKey(name string) string { return strings.ToLower(norm.NFC.String(name)) }
+
 // streamSkillDir streams dir in 256-entry batches via a non-blocking open,
 // enforcing perDirLimit and MaxCodexSkillTotalScanEntries.
 func streamSkillDir(dir string, perDirLimit int, totalEntries *int, scopeLabel string) (hasExactManifest bool, candidateNames []string, skippedRegular, dirEntries int, err error) {
@@ -2851,7 +2853,13 @@ func forEachRootDirEntryBatched(dirRoot *os.Root, batchSize int, visit func(os.D
 }
 
 func safeSkillComponent(value string) bool {
-	return value != "" && value != "." && value != ".." && !strings.ContainsAny(value, "/\\")
+	if value == "" || value == "." || value == ".." {
+		return false
+	}
+	if strings.ContainsAny(value, `/\:`) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return false
+	}
+	return !hasWin32TrailingSpaceOrDotSegment(value) && !isWindowsReservedDeviceName(value)
 }
 
 func isWindowsDrivePath(value string) bool {

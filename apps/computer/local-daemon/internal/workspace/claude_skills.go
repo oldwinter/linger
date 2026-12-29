@@ -54,7 +54,7 @@ func matchesClaudeRoot(roots []claudeDirRoot, targetPath string, targetInfo os.F
 		var curInfo os.FileInfo
 		if cur == cleanTarget && targetInfo != nil {
 			curInfo = targetInfo
-		} else if info, err := os.Stat(cur); err == nil {
+		} else if info, err := statSkillPath(cur); err == nil {
 			curInfo = info
 		}
 		if curInfo != nil {
@@ -111,7 +111,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 		excludedRoots = append(excludedRoots, claudeDirRoot{path: logical, fold: foldSkillPathKey(logical)})
 		raw := filepath.Join(append([]string{cleanConfigHome}, rel...)...)
 		if resolved, err := resolveDirectoryLinkPath(raw); err == nil {
-			if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+			if info, statErr := statSkillPath(resolved); statErr == nil && info.IsDir() {
 				excludedRoots = append(excludedRoots, claudeDirRoot{path: resolved, fold: foldSkillPathKey(resolved), info: info})
 			} else if isPermissionError(statErr) {
 				return nil, ErrSkillDirectoryUnreadable
@@ -132,7 +132,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 			filepath.Join(userHome, ".agents", "skills"),
 			filepath.Join(userHome, ".config", "magpie", "library", "skills"),
 		} {
-			info, lstatErr := os.Lstat(libDir)
+			info, lstatErr := lstatSkillPath(libDir)
 			if isPermissionError(lstatErr) {
 				return nil, ErrSkillDirectoryUnreadable
 			}
@@ -146,7 +146,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 			if resErr != nil {
 				continue
 			}
-			if statInfo, statErr := os.Stat(resolved); statErr == nil && statInfo.IsDir() && !isExcluded(resolved, statInfo) {
+			if statInfo, statErr := statSkillPath(resolved); statErr == nil && statInfo.IsDir() && !isExcluded(resolved, statInfo) {
 				userLibraryRoots = append(userLibraryRoots, claudeDirRoot{path: resolved, fold: foldSkillPathKey(resolved), info: statInfo})
 			} else if isPermissionError(statErr) {
 				return nil, ErrSkillDirectoryUnreadable
@@ -157,12 +157,12 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 	// or a link targeting one of the real user-owned shared skill libraries
 	// (such as ../.agents/skills created by ConfigureClaudeContextHome when
 	// workspace == HOME). Reject arbitrary external links/junctions and non-dirs.
-	if info, err := os.Lstat(userSkillsRoot); err == nil {
+	if info, err := lstatSkillPath(userSkillsRoot); err == nil {
 		if isDirectoryLinkMode(info.Mode()) {
 			resolved, resErr := resolveDirectoryLinkPath(userSkillsRoot)
 			var targetInfo os.FileInfo
 			if resErr == nil {
-				targetInfo, resErr = os.Stat(resolved)
+				targetInfo, resErr = statSkillPath(resolved)
 			}
 			if isPermissionError(resErr) {
 				return nil, ErrSkillDirectoryUnreadable
@@ -194,7 +194,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 	allowedCanonicalRoots = append(allowedCanonicalRoots, userLibraryRoots...)
 	if filepath.IsAbs(pluginRoot) {
 		if resolved, err := resolveDirectoryLinkPath(pluginRoot); err == nil {
-			info, statErr := os.Stat(resolved)
+			info, statErr := statSkillPath(resolved)
 			if isPermissionError(statErr) {
 				return nil, ErrSkillDirectoryUnreadable
 			}
@@ -206,7 +206,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 		}
 	}
 	if resolved, err := resolveDirectoryLinkPath(userSkillsRoot); err == nil {
-		info, statErr := os.Stat(resolved)
+		info, statErr := statSkillPath(resolved)
 		if isPermissionError(statErr) {
 			return nil, ErrSkillDirectoryUnreadable
 		}
@@ -219,13 +219,13 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 	validPlugins := make([]installedClaudePlugin, 0, len(plugins))
 	for _, plugin := range plugins {
 		pluginSkills := filepath.Join(plugin.installPath, "skills")
-		if info, err := os.Lstat(plugin.installPath); err != nil || isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
+		if info, err := lstatSkillPath(plugin.installPath); err != nil || isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
 			if isPermissionError(err) {
 				return nil, ErrSkillDirectoryUnreadable
 			}
 			continue
 		}
-		if info, err := os.Lstat(pluginSkills); err != nil || isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
+		if info, err := lstatSkillPath(pluginSkills); err != nil || isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
 			if isPermissionError(err) {
 				return nil, ErrSkillDirectoryUnreadable
 			}
@@ -238,7 +238,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 		if resErr != nil {
 			continue
 		}
-		info, statErr := os.Stat(resolved)
+		info, statErr := statSkillPath(resolved)
 		if isPermissionError(statErr) {
 			return nil, ErrSkillDirectoryUnreadable
 		}
@@ -261,7 +261,7 @@ func DiscoverClaudeSkills(configHome string, pluginRoots ...string) ([]ClaudeSki
 	// closed and are propagated by SyncClaudeSkills before mutating configRoot.
 	scan := func(root, source, scopeLabel string) error {
 		if resolvedRoot, err := resolveDirectoryLinkPath(root); err == nil {
-			rootInfo, _ := os.Stat(resolvedRoot)
+			rootInfo, _ := statSkillPath(resolvedRoot)
 			if isExcluded(resolvedRoot, rootInfo) {
 				return nil
 			}
@@ -489,7 +489,7 @@ func parseSkillFrontmatterName(raw []byte) string {
 // Returned names are exactly the Skills that were linked.
 func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot string) ([]string, error) {
 	root := filepath.Join(configRoot, "skills")
-	if info, err := os.Lstat(root); err == nil {
+	if info, err := lstatSkillPath(root); err == nil {
 		if isDirectoryLinkMode(info.Mode()) || !info.IsDir() {
 			return nil, errors.New("Claude skills directory must be a real directory")
 		}
@@ -510,16 +510,24 @@ func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot stri
 			return nil, stripPathError(err)
 		}
 		for _, entry := range entries {
-			platform[entry.Name()] = true
+			platform[foldSkillNameKey(entry.Name())] = true
 		}
 	}
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, stripPathError(err)
 	}
 	expected := map[string]string{}
+	seenFold := map[string]bool{}
 	for _, skill := range skills {
-		if !skill.Enabled || !safeSkillComponent(skill.Name) || platform[skill.Name] {
+		folded := foldSkillNameKey(skill.Name)
+		if !skill.Enabled || !safeSkillComponent(skill.Name) || platform[folded] {
 			continue
+		}
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+			if seenFold[folded] {
+				continue
+			}
+			seenFold[folded] = true
 		}
 		expected[skill.Name] = filepath.Dir(skill.Path)
 	}
@@ -530,6 +538,13 @@ func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot stri
 	defer skillsRoot.Close()
 	if err := forEachRootDirEntryBatched(skillsRoot, skillDirReadBatchSize, func(entry os.DirEntry) error {
 		name := entry.Name()
+		if !safeSkillComponent(name) {
+			// Unsafe entry names (such as trailing spaces/dots or Windows DOS
+			// device names) are never valid projected Skill links and may alias
+			// siblings or fail os.Root lexical checks on Windows. Remove them
+			// via literal extended paths without descending into reparse targets.
+			return stripPathError(removeAllSkillPath(filepath.Join(root, name)))
+		}
 		linked, linkErr := skillsRoot.Readlink(name)
 		if linkErr != nil {
 			if info, lstatErr := skillsRoot.Lstat(name); lstatErr == nil && isDirectoryLinkMode(info.Mode()) {
@@ -540,7 +555,7 @@ func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot stri
 			}
 			// This directory is daemon-owned. Anything in it that is no longer a
 			// link is stale state to replace, not an Operation failure.
-			return stripPathError(os.RemoveAll(filepath.Join(root, name)))
+			return stripPathError(removeAllSkillPath(filepath.Join(root, name)))
 		}
 		if expected[name] != linked {
 			if removeErr := skillsRoot.Remove(name); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
@@ -552,12 +567,14 @@ func SyncClaudeSkills(configRoot, configHome, pluginRoot, platformSkillRoot stri
 		return nil, stripPathError(err)
 	}
 	names := make([]string, 0, len(expected))
-	for name, source := range expected {
-		if err := ensureSymlink(source, filepath.Join(root, name)); err != nil {
-			return nil, stripPathError(err)
-		}
+	for name := range expected {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	for _, name := range names {
+		if err := ensureSymlink(expected[name], filepath.Join(root, name)); err != nil {
+			return nil, stripPathError(err)
+		}
+	}
 	return names, nil
 }
