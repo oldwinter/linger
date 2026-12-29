@@ -20,22 +20,26 @@ export const GENESIS_TELEMETRY: GenesisTelemetry = {
   firstForkPr: 4,
   firstForkCommit: "28df5e91",
   firstForkDate: "2026-11-13",
-  // Snapshot of v0.16.4 at c07a2d676 (2026-12-29), scoped strictly to v0.16.4's
-  // git ancestry (v0.16.3 -> #3086 -> #3083 -> 6cbe0743 -> c07a2d67); excludes
-  // non-ancestor main commits (#2866/#3088/#3089/#3093+, PR #3092's merge commit
-  // 189e4f9f, and this Evolution Atlas PR).
-  // forkExclusiveCommits: `git rev-list --count 51527e474..v0.16.4` = 3403 (3333 + 60 + 6 + 4).
-  // mergedPrs: `gh api "search/issues?q=repo:oldwinter/linger+is:pr+is:merged+merged:<=2026-12-29T04:54:54Z"`
-  // anchored to #3083 mergedAt (1826 + 68 squashed PRs in v0.16.1..v0.16.4; the
-  // v0.16.4 tag points directly to PR #3092's tip commit c07a2d67 rather than its
-  // main merge commit 189e4f9f, so #2866 and #3088 on main are not ancestors of v0.16.4).
-  latestReleaseTag: "v0.16.4",
+  // Snapshot of v0.16.6 at 7f5659efd (2026-12-29), scoped strictly to v0.16.6's
+  // git ancestry (v0.16.4 [c07a2d676] -> 549ebf8b0 -> v0.16.5 [1884c3513, PR #3129
+  // branch tip] -> v0.16.6 [7f5659efd, PR #3177 branch tip]); excludes non-ancestor
+  // main commits, DB migrations in v0.16.4..main, the main merge commits d083e8a73
+  // (#3129) and ef385688d (#3177), and this Evolution Atlas PR.
+  // forkExclusiveCommits: `git rev-list --count 51527e474..v0.16.6` = 3406 (3403 + 2 + 1).
+  // formalReleases: `git tag -l 'v*' | wc -l` = 42 (non-draft, non-prerelease releases = 42).
+  // upstreamSyncs: `git log --merges --oneline v0.16.4..v0.16.6` = 0 (stays 151).
+  // evolutionDays: inclusive calendar days from 2026-11-13 through 2026-12-29 = 47.
+  // mergedPrs: 1894 (v0.16.4 ancestry baseline) + 2 merged PRs represented in
+  // v0.16.4..v0.16.6 ancestry (PR #3129 for v0.16.5 and PR #3177 for v0.16.6; both
+  // tags point directly to their PR branch tip commits rather than main merge
+  // commits, so non-ancestor PRs merged on main are excluded) = 1896.
+  latestReleaseTag: "v0.16.6",
   latestReleaseDate: "2026-12-29",
-  forkExclusiveCommits: 3403,
-  formalReleases: 40,
+  forkExclusiveCommits: 3406,
+  formalReleases: 42,
   upstreamSyncs: 151,
   evolutionDays: 47,
-  mergedPrs: 1894,
+  mergedPrs: 1896,
 };
 
 export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
@@ -131,10 +135,10 @@ export const FORMAL_SPINE_RELEASES: readonly FormalSpineRelease[] = [
     focusNodeId: "agent-ops-canvas-v015",
   },
   {
-    label: "v0.16.4",
+    label: "v0.16.6",
     epochId: "craft",
     versionMatch: "v0.16",
-    focusNodeId: "standalone-gateway-mode-readiness-v0164",
+    focusNodeId: "standalone-gateway-theme-airgap-sync-v0166",
   },
 ];
 
@@ -365,7 +369,7 @@ export const EVOLUTION_EPOCHS: readonly EvolutionEpochDefinition[] = [
   {
     id: "craft",
     numeral: "IV",
-    versionSpan: "v0.4.2 – v0.16.4",
+    versionSpan: "v0.4.2 – v0.16.6",
     dateSpan: "2026-12-12 – 12-29",
   },
   {
@@ -3840,6 +3844,58 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
       kind: "info",
       repoPath: "apps/computer/local-daemon/internal/linger/mcpproxy/stdio.go",
       prNumber: 3086,
+    },
+  },
+
+  // --- v0.16.5 Milestone ---
+  // The v0.16.5 tag points directly to PR #3129's tip commit 1884c351
+  // (ancestry: v0.16.4 -> 549ebf8b -> 1884c351), while PR #3129's merge
+  // commit d083e8a7 on main is outside v0.16.5's ancestry.
+  {
+    id: "standalone-gateway-live-language-v0165",
+    epochId: "craft",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.5",
+    date: "2026-12-29",
+    prs: [3129],
+    commits: ["549ebf8b", "1884c351"],
+    parentIds: ["standalone-gateway-mode-readiness-v0164"],
+    platforms: ["desktop"],
+    tier: "desktop",
+    recentDelta: true,
+    activityModule: "models",
+    action: {
+      kind: "info",
+      repoPath: "apps/desktop/src/shell/gateway.html",
+      prNumber: 3129,
+    },
+  },
+
+  // --- v0.16.6 Milestone ---
+  // The v0.16.6 tag points directly to PR #3177's tip commit 7f5659ef
+  // (ancestry: v0.16.5 -> 7f5659ef), while PR #3177's merge commit
+  // ef385688 on main is outside v0.16.6's ancestry.
+  {
+    id: "standalone-gateway-theme-airgap-sync-v0166",
+    epochId: "craft",
+    lineageId: "sovereignty",
+    prominence: "anchor",
+    status: "released",
+    version: "v0.16.6",
+    date: "2026-12-29",
+    prs: [3177],
+    commits: ["7f5659ef"],
+    parentIds: ["standalone-gateway-live-language-v0165"],
+    platforms: ["desktop"],
+    tier: "desktop",
+    recentDelta: true,
+    activityModule: "models",
+    action: {
+      kind: "info",
+      repoPath: "apps/desktop/src/shell/gateway.html",
+      prNumber: 3177,
     },
   },
 ];
