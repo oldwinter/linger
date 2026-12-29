@@ -732,11 +732,7 @@ func TestProbeByokUpstreamPreservesExplicitContextWindow(t *testing.T) {
 func TestSaveByokCredentialsTightensGroupWritableStateDir(t *testing.T) {
 	t.Parallel()
 	stateDir := t.TempDir()
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(stateDir, 0o775); err != nil {
-			t.Fatal(err)
-		}
-	}
+	makeGroupWritablePrimaryGIDDirs(t, stateDir)
 	if err := SaveByokCredentials(stateDir, ByokCredentials{
 		Protocol:      "openai-chat",
 		BaseURL:       "https://api.example.com",
