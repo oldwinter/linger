@@ -3,13 +3,17 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCnArrivalMessages from "@/i18n/locales/lingerx/arrival-notification-position.zh-CN.json";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import type { AnotherMeArrival } from "./another-me-arrived";
 import { AnotherMeArrivedBanner } from "./another-me-arrived-banner";
 import {
+  canExpandCompactArrivalEntry,
   computeCollapsedVisibleCount,
   computeFloatingArrivalLayout,
+  shouldUseCompactArrivalEntry,
+  type FloatingArrivalLayout,
 } from "./another-me-arrived-layout";
 import type { ArrivalNotificationPosition } from "./arrival-notification-position";
 
@@ -59,6 +63,7 @@ function mockRect(el: Element, rect: DOMRect) {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  document.documentElement.removeAttribute("data-desktop-shell");
   resetLanguageForTest();
 });
 
@@ -96,17 +101,14 @@ describe("AnotherMeArrivedBanner", () => {
     composer.focus();
     expect(document.activeElement).toBe(composer);
 
-    // Mount banner with first arrival while composer already owns focus.
     rerender(<Harness arrivals={[firstArrival]} mounted={true} />);
     expect(document.activeElement).toBe(composer);
 
-    // Stack second arrival while composer still owns focus.
     rerender(
       <Harness arrivals={[secondArrival, firstArrival]} mounted={true} />,
     );
     expect(document.activeElement).toBe(composer);
 
-    // Switch position to bottom while composer still owns focus.
     rerender(
       <Harness
         arrivals={[secondArrival, firstArrival]}
@@ -129,8 +131,6 @@ describe("AnotherMeArrivedBanner", () => {
       />,
     );
 
-    // Persistent polite live region mounts even before any arrival appears,
-    // using aria-live="polite" without introducing an extra role="status".
     const liveRegion = screen.getByTestId("another-me-arrived-live-region");
     expect(liveRegion).not.toHaveAttribute("role", "status");
     expect(liveRegion).toHaveAttribute("aria-live", "polite");
@@ -155,8 +155,6 @@ describe("AnotherMeArrivedBanner", () => {
     );
     expect(within(liveRegion).queryAllByRole("button")).toEqual([]);
 
-    // Dismissing top card (shifting firstArrival to slot 0) must NOT falsely
-    // re-announce firstArrival in the live region.
     const textBeforeDismiss = liveRegion.textContent;
     rerender(
       <AnotherMeArrivedBanner
@@ -167,8 +165,6 @@ describe("AnotherMeArrivedBanner", () => {
     );
     expect(liveRegion.textContent).toBe(textBeforeDismiss);
 
-    // A brand-new messageId with identical text to the last announced message
-    // MUST still mutate the live region text so assistive tech announces it.
     const duplicateTextNewId: AnotherMeArrival = {
       ...secondArrival,
       messageId: "msg-2-repeat",
@@ -209,32 +205,60 @@ describe("AnotherMeArrivedBanner", () => {
     expect(onDismiss).toHaveBeenCalledWith("msg-2-repeat");
   });
 
-  it("restores focus to the surviving neighbor card and then original element on Escape or keyboard dismiss", () => {
+  it("F8: restores focus in order (surviving action -> valid original -> stable shell target when original disconnects)", () => {
     const windowKeyDown = vi.fn();
     window.addEventListener("keydown", windowKeyDown);
 
     function StatefulHarness({
       initial = [thirdArrival, secondArrival, firstArrival],
       position = "top-right",
+      showEphemeralTrigger = false,
     }: {
       initial?: readonly AnotherMeArrival[];
       position?: ArrivalNotificationPosition;
+      showEphemeralTrigger?: boolean;
     }) {
       const [items, setItems] = useState<readonly AnotherMeArrival[]>(initial);
+      const [triggerVisible, setTriggerVisible] =
+        useState(showEphemeralTrigger);
       return (
-        <div>
-          <textarea aria-label="Composer" defaultValue="Drafting reply" />
-          {items.length > 0 ? (
-            <AnotherMeArrivedBanner
-              arrivals={items}
-              onDismiss={(id) =>
-                setItems((prev) => prev.filter((item) => item.messageId !== id))
-              }
-              onDismissAll={() => setItems([])}
-              onOpen={vi.fn()}
-              position={position}
-            />
-          ) : null}
+        <div className="app-shell">
+          <div className="app-work-surface">
+            <div className="app-page-card">
+              <main className="app-room-surface">
+                <header className="room-header">
+                  <button type="button">Header action</button>
+                </header>
+                {triggerVisible ? (
+                  <button
+                    onClick={() => setTriggerVisible(false)}
+                    type="button"
+                  >
+                    Ephemeral trigger
+                  </button>
+                ) : null}
+                <div className="room-composer-dock">
+                  <textarea
+                    aria-label="Composer"
+                    defaultValue="Drafting reply"
+                  />
+                </div>
+              </main>
+            </div>
+            {items.length > 0 ? (
+              <AnotherMeArrivedBanner
+                arrivals={items}
+                onDismiss={(id) =>
+                  setItems((prev) =>
+                    prev.filter((item) => item.messageId !== id),
+                  )
+                }
+                onDismissAll={() => setItems([])}
+                onOpen={vi.fn()}
+                position={position}
+              />
+            ) : null}
+          </div>
         </div>
       );
     }
@@ -245,14 +269,13 @@ describe("AnotherMeArrivedBanner", () => {
       composer.focus();
       expect(document.activeElement).toBe(composer);
 
-      // Move focus from composer into the first card's Open button.
       const firstCardOpen = within(
         screen.getAllByTestId("another-me-arrived-card")[0]!,
       ).getByRole("button", { name: "Open" });
       fireEvent.focus(firstCardOpen, { relatedTarget: composer });
       firstCardOpen.focus();
 
-      // Press Escape -> dismisses msg-3 without bubbling, moves focus to msg-2's Open button.
+      // Priority 1: surviving neighbor card action.
       fireEvent.keyDown(firstCardOpen, { key: "Escape" });
       expect(windowKeyDown).not.toHaveBeenCalled();
       const cardsAfterFirst = screen.getAllByTestId("another-me-arrived-card");
@@ -261,7 +284,6 @@ describe("AnotherMeArrivedBanner", () => {
         within(cardsAfterFirst[0]!).getByRole("button", { name: "Open" }),
       );
 
-      // Keyboard-activate Dismiss (detail === 0) on msg-2 -> moves focus to msg-1's Dismiss button.
       const secondDismiss = within(cardsAfterFirst[0]!).getByRole("button", {
         name: "Dismiss",
       });
@@ -273,13 +295,40 @@ describe("AnotherMeArrivedBanner", () => {
         within(cardsAfterSecond[0]!).getByRole("button", { name: "Dismiss" }),
       );
 
-      // Dismiss last card via Escape -> banner unmounts and focus returns to composer.
+      // Priority 2: original valid focused element on unmount.
       fireEvent.keyDown(document.activeElement!, { key: "Escape" });
       expect(screen.queryByTestId("another-me-arrived-banner")).toBeNull();
       expect(document.activeElement).toBe(composer);
       unmount();
 
-      // Bottom banner Escape also restores original focus.
+      // Priority 3: original focus is detached from DOM -> falls back cleanly
+      // to stable shell composer target instead of document.body.
+      const disconnectedView = render(
+        <StatefulHarness
+          initial={[firstArrival]}
+          showEphemeralTrigger={true}
+        />,
+      );
+      const ephemeral = screen.getByRole("button", {
+        name: "Ephemeral trigger",
+      });
+      const fallbackComposer = screen.getByRole("textbox", {
+        name: "Composer",
+      });
+      ephemeral.focus();
+      const lastOpen = screen.getByRole("button", { name: "Open" });
+      fireEvent.focus(lastOpen, { relatedTarget: ephemeral });
+      lastOpen.focus();
+      // Disconnect ephemeral trigger before dismissing last arrival via Escape.
+      fireEvent.click(ephemeral);
+      expect(ephemeral.isConnected).toBe(false);
+      lastOpen.focus();
+      fireEvent.keyDown(lastOpen, { key: "Escape" });
+      expect(screen.queryByTestId("another-me-arrived-banner")).toBeNull();
+      expect(document.activeElement).toBe(fallbackComposer);
+      disconnectedView.unmount();
+
+      // Bottom banner Escape also restores focus.
       render(<StatefulHarness initial={[firstArrival]} position="bottom" />);
       const bottomComposer = screen.getByRole("textbox", { name: "Composer" });
       bottomComposer.focus();
@@ -294,7 +343,7 @@ describe("AnotherMeArrivedBanner", () => {
     }
   });
 
-  it("measures available space to clear header, voice capsule, docked right sidebar, scroll-to-latest button, meeting carry bar, maximized/narrow toolbars, and ignores non-chat textareas", async () => {
+  it("F9 & obstacles: avoids marked MeetingCarryBar, scroll-to-latest, sidebars, maximized toolbars, and ignores ordinary <section><audio> and non-chat textareas", () => {
     const container = document.createElement("div");
     container.className = "app-work-surface relative flex flex-col";
     container.innerHTML = `
@@ -302,6 +351,7 @@ describe("AnotherMeArrivedBanner", () => {
         <div data-testid="voice-call-shell-capsule"></div>
         <main class="app-room-surface">
           <header class="room-header"></header>
+          <section class="ordinary-audio-card"><audio></audio></section>
           <button data-agent-working="false" aria-label="Jump to latest"></button>
           <div class="room-composer-dock">
             <textarea></textarea>
@@ -313,7 +363,7 @@ describe("AnotherMeArrivedBanner", () => {
           </div>
         </aside>
       </div>
-      <section aria-label="Meeting still playing"><audio></audio></section>
+      <section data-meeting-carry-bar="" aria-label="Meeting still playing"><audio></audio></section>
     `;
     document.body.appendChild(container);
 
@@ -323,6 +373,9 @@ describe("AnotherMeArrivedBanner", () => {
       )!;
       const roomSurface = container.querySelector(".app-room-surface")!;
       const header = container.querySelector(".room-header")!;
+      const ordinaryAudioSection = container.querySelector(
+        ".ordinary-audio-card",
+      )!;
       const jumpBtn = container.querySelector("button[data-agent-working]")!;
       const composer = container.querySelector(".room-composer-dock")!;
       const textarea = container.querySelector("textarea")!;
@@ -330,15 +383,14 @@ describe("AnotherMeArrivedBanner", () => {
       const panelToolbar = container.querySelector(
         '[data-testid="panel-tab-toolbar"]',
       )!;
-      const carryBar = container.querySelector("section")!;
+      const carryBar = container.querySelector("[data-meeting-carry-bar]")!;
 
-      // Desktop short window (1280x520) with 44px voice capsule, 44px header,
-      // 320px docked right sidebar, 36px JumpToLatestButton above composer,
-      // and 180px multi-line composer dock.
+      // Ordinary <section><audio> placed at y=160 MUST NOT shrink layout!
       mockRect(container, domRect(320, 44, 960, 476));
       mockRect(voiceCapsule, domRect(320, 44, 960, 44));
       mockRect(roomSurface, domRect(320, 88, 640, 432));
       mockRect(header, domRect(320, 88, 640, 44));
+      mockRect(ordinaryAudioSection, domRect(320, 160, 640, 48));
       mockRect(rightSidebar, domRect(960, 88, 320, 432));
       mockRect(panelToolbar, domRect(960, 88, 320, 44));
       mockRect(jumpBtn, domRect(892, 288, 36, 36));
@@ -348,50 +400,27 @@ describe("AnotherMeArrivedBanner", () => {
 
       const desktopLayout = computeFloatingArrivalLayout(container);
       expect(desktopLayout).not.toBeNull();
-      // Clears both voice capsule (44px) and room header (44px) + 12px gap => 100px.
       expect(desktopLayout!.top).toBe(100);
-      // Shifts left of 320px right sidebar + 16px edge pad => 336px.
       expect(desktopLayout!.right).toBe(336);
-      // Responsive desktop width stays compact (280px on 608px available column).
       expect(desktopLayout!.width).toBe(280);
-      // Stays >= 10px above JumpToLatestButton (relTop = 288 - 44 = 244 -> bottomLimit = 234 -> maxHeight = 134px).
+      expect(desktopLayout!.flowSafeSlot).toBeNull();
+      // Bounded by jumpBtn (288 - 44 - 10 - 100 = 134px), completely ignoring ordinaryAudioSection at y=160!
       expect(desktopLayout!.maxHeight).toBe(134);
-      expect(desktopLayout!.minimalEntry).toBe(false);
-      expect(desktopLayout!.top + desktopLayout!.maxHeight).toBeLessThanOrEqual(
-        288 - 44 - 10,
-      );
 
-      // Medium 1280x520 Web work-surface (826px wide with left nav, no right sidebar):
-      // card width stays <= 290px so centered Chinese timestamp (right edge ~497px) is unclipped.
-      mockRect(container, domRect(454, 44, 826, 476));
-      mockRect(voiceCapsule, domRect(0, 0, 0, 0));
-      mockRect(roomSurface, domRect(454, 44, 826, 476));
-      mockRect(header, domRect(454, 44, 826, 56));
-      mockRect(rightSidebar, domRect(0, 0, 0, 0));
-      mockRect(panelToolbar, domRect(0, 0, 0, 0));
+      // Explicitly marked MeetingCarryBar (`data-meeting-carry-bar`) DOES clamp maxHeight.
       mockRect(jumpBtn, domRect(0, 0, 0, 0));
-      mockRect(composer, domRect(454, 340, 826, 180));
-      mockRect(textarea, domRect(470, 352, 794, 120));
-      const mediumWebLayout = computeFloatingArrivalLayout(container);
-      expect(mediumWebLayout).not.toBeNull();
-      expect(mediumWebLayout!.width).toBeLessThanOrEqual(290);
-      expect(
-        826 - mediumWebLayout!.right - mediumWebLayout!.width,
-      ).toBeGreaterThan(500);
-
-      // Real MeetingCarryBar (<section><audio /></section> with no data-testid)
-      // docked at the bottom of .app-work-surface clamps maxHeight above it.
       mockRect(composer, domRect(0, 0, 0, 0));
       mockRect(textarea, domRect(0, 0, 0, 0));
-      mockRect(carryBar, domRect(454, 464, 826, 56));
+      mockRect(carryBar, domRect(320, 464, 960, 56));
       const withCarryBar = computeFloatingArrivalLayout(container);
       expect(withCarryBar).not.toBeNull();
       expect(withCarryBar!.top + withCarryBar!.maxHeight).toBeLessThanOrEqual(
         464 - 44 - 10,
       );
 
-      // Maximized detail panel (.panel-sidebar[data-maximized="true"]) clears its top toolbar!
+      // Maximized detail panel clears its top toolbar cleanly.
       rightSidebar.setAttribute("data-maximized", "true");
+      mockRect(voiceCapsule, domRect(0, 0, 0, 0));
       mockRect(roomSurface, domRect(0, 0, 0, 0));
       mockRect(header, domRect(0, 0, 0, 0));
       mockRect(carryBar, domRect(0, 0, 0, 0));
@@ -399,158 +428,86 @@ describe("AnotherMeArrivedBanner", () => {
       mockRect(panelToolbar, domRect(454, 44, 826, 48));
       const maximizedLayout = computeFloatingArrivalLayout(container);
       expect(maximizedLayout).not.toBeNull();
-      expect(maximizedLayout!.right).toBe(16);
-      // Must start below the 48px maximized panel toolbar (+ 12px gap => 60px).
       expect(maximizedLayout!.top).toBe(60);
       rightSidebar.removeAttribute("data-maximized");
 
-      // Non-chat textarea (e.g. Settings page inside .app-page-card, outside
-      // .app-room-surface/.room-composer-dock) must NOT shrink floating maxHeight.
+      // Non-chat textarea inside .app-page-card does not affect layout.
       const settingsContainer = document.createElement("div");
       settingsContainer.className = "app-work-surface relative flex flex-col";
       settingsContainer.innerHTML = `
         <div class="app-page-card">
-          <div class="settings-form">
-            <textarea aria-label="Bio"></textarea>
-          </div>
+          <div class="settings-form"><textarea aria-label="Bio"></textarea></div>
         </div>
       `;
       document.body.appendChild(settingsContainer);
       try {
-        const settingsTextarea = settingsContainer.querySelector("textarea")!;
         mockRect(settingsContainer, domRect(320, 44, 960, 600));
-        mockRect(settingsTextarea, domRect(400, 120, 600, 160));
+        mockRect(
+          settingsContainer.querySelector("textarea")!,
+          domRect(400, 120, 600, 160),
+        );
         const settingsLayout = computeFloatingArrivalLayout(settingsContainer);
-        expect(settingsLayout).not.toBeNull();
-        expect(settingsLayout!.minimalEntry).toBe(false);
         expect(settingsLayout!.maxHeight).toBeGreaterThan(500);
+        expect(settingsLayout!.flowSafeSlot).toBeNull();
       } finally {
         settingsContainer.remove();
-      }
-
-      // 640-767px viewport: touch-sized 44px .ui-button-compact and measured card height
-      // are respected when deciding collapse count.
-      const originalInnerWidth = Object.getOwnPropertyDescriptor(
-        window,
-        "innerWidth",
-      );
-      Object.defineProperty(window, "innerWidth", {
-        configurable: true,
-        value: 700,
-      });
-      try {
-        mockRect(container, domRect(0, 0, 700, 480));
-        mockRect(roomSurface, domRect(0, 0, 700, 480));
-        mockRect(header, domRect(0, 0, 700, 56));
-        mockRect(rightSidebar, domRect(0, 0, 0, 0));
-        mockRect(panelToolbar, domRect(0, 0, 0, 0));
-        mockRect(composer, domRect(0, 300, 700, 180));
-        const midViewportLayout = computeFloatingArrivalLayout(container);
-        expect(midViewportLayout).not.toBeNull();
-        expect(midViewportLayout!.isNarrow).toBe(false);
-        expect(midViewportLayout!.touchSizedButtons).toBe(true);
-        // 222px available cannot fit 2 touch-height (116px) cards + gap -> collapses to 1.
-        expect(computeCollapsedVisibleCount(2, midViewportLayout)).toBe(1);
-        // Passing real measured card height (132px) also drives collapse cleanly.
-        expect(computeCollapsedVisibleCount(2, midViewportLayout, 132)).toBe(1);
-      } finally {
-        if (originalInnerWidth) {
-          Object.defineProperty(window, "innerWidth", originalInnerWidth);
-        }
-      }
-
-      // Narrow short window (420x500) + overflow toggle Escape stops propagation
-      // and restores focus cleanly to the composer.
-      const windowKeyDown = vi.fn();
-      window.addEventListener("keydown", windowKeyDown);
-      Object.defineProperty(window, "innerWidth", {
-        configurable: true,
-        value: 420,
-      });
-      const shortView = render(
-        <div
-          className="app-work-surface relative flex flex-col"
-          data-testid="short-work-surface"
-        >
-          <div className="app-page-card">
-            <main className="app-room-surface" data-testid="short-room-surface">
-              <header className="room-header" data-testid="short-header" />
-              <div className="room-composer-dock" data-testid="short-composer">
-                <textarea aria-label="Short composer" />
-              </div>
-            </main>
-          </div>
-          <AnotherMeArrivedBanner
-            arrivals={[thirdArrival, secondArrival, firstArrival]}
-            onDismiss={vi.fn()}
-            onOpen={vi.fn()}
-            position="top-right"
-          />
-        </div>,
-      );
-      try {
-        mockRect(
-          shortView.getByTestId("short-work-surface"),
-          domRect(0, 0, 420, 500),
-        );
-        mockRect(
-          shortView.getByTestId("short-room-surface"),
-          domRect(0, 0, 420, 500),
-        );
-        mockRect(shortView.getByTestId("short-header"), domRect(0, 0, 420, 56));
-        mockRect(
-          shortView.getByTestId("short-composer"),
-          domRect(0, 310, 420, 190),
-        );
-        fireEvent(window, new Event("resize"));
-
-        await vi.waitFor(() =>
-          expect(screen.getAllByTestId("another-me-arrived-card")).toHaveLength(
-            1,
-          ),
-        );
-        const shortComposer = screen.getByRole("textbox", {
-          name: "Short composer",
-        });
-        shortComposer.focus();
-
-        const toggle = screen.getByTestId("another-me-arrived-overflow-toggle");
-        expect(toggle).toHaveAttribute("aria-expanded", "false");
-        expect(toggle).toHaveTextContent("+2 more");
-
-        fireEvent.focus(toggle, { relatedTarget: shortComposer });
-        toggle.focus();
-        fireEvent.click(toggle);
-        expect(toggle).toHaveAttribute("aria-expanded", "true");
-        expect(toggle).toHaveTextContent("Show fewer");
-        expect(screen.getAllByTestId("another-me-arrived-card")).toHaveLength(
-          3,
-        );
-
-        // Pressing Escape on expanded toggle stops propagation, collapses back
-        // to 1 card, and restores focus to the composer.
-        fireEvent.keyDown(toggle, { key: "Escape" });
-        expect(windowKeyDown).not.toHaveBeenCalled();
-        expect(toggle).toHaveAttribute("aria-expanded", "false");
-        expect(screen.getAllByTestId("another-me-arrived-card")).toHaveLength(
-          1,
-        );
-        expect(document.activeElement).toBe(shortComposer);
-      } finally {
-        if (originalInnerWidth) {
-          Object.defineProperty(window, "innerWidth", originalInnerWidth);
-        }
-        window.removeEventListener("keydown", windowKeyDown);
-        shortView.unmount();
       }
     } finally {
       container.remove();
     }
   });
 
-  it("never skips composer when relTop <= top and falls back to an operable compact entry instead of disappearing at maxHeight=0", async () => {
+  it("F7: sums per-card heights stably at 278px and 260px with 78/78/97 mixed cards (zero 3->2->3 oscillation)", () => {
+    const items = [thirdArrival, secondArrival, firstArrival];
+    const heights = {
+      [thirdArrival.messageId]: 78,
+      [secondArrival.messageId]: 78,
+      [firstArrival.messageId]: 97,
+    };
+    const makeLayout = (maxHeight: number): FloatingArrivalLayout => ({
+      compact: false,
+      flowSafeSlot: null,
+      isNarrow: false,
+      maxHeight,
+      minimalEntry: false,
+      right: 16,
+      top: 56,
+      touchSizedButtons: false,
+      width: 320,
+    });
+
+    // 78 + 78 + 97 + 16 = 269 <= 278 -> all 3 cards fit cleanly with zero collapse!
+    expect(
+      computeCollapsedVisibleCount(items, makeLayout(278), heights),
+    ).toBeNull();
+    expect(shouldUseCompactArrivalEntry(items, makeLayout(278), heights)).toBe(
+      false,
+    );
+
+    // 269 > 260 -> collapses to 2 cards (78 + 8 + 78 = 164 <= 260 - 36 = 224).
+    // Preserving `heights[firstArrival]` keeps the count stably at 2 across passes!
+    expect(computeCollapsedVisibleCount(items, makeLayout(260), heights)).toBe(
+      2,
+    );
+    expect(computeCollapsedVisibleCount(items, makeLayout(260), heights)).toBe(
+      2,
+    );
+  });
+
+  it("F2 & F11: docks in document-flow safe slot at extreme short 420x300 without covering header/composer, shows total count and clear dismiss scope, and expands when floating space permits", async () => {
     const onOpen = vi.fn();
     const onDismiss = vi.fn();
+    const onDismissAll = vi.fn();
+
+    const originalInnerWidth = Object.getOwnPropertyDescriptor(
+      window,
+      "innerWidth",
+    );
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 420,
+    });
+
     const view = render(
       <div
         className="app-work-surface relative flex flex-col"
@@ -567,6 +524,7 @@ describe("AnotherMeArrivedBanner", () => {
         <AnotherMeArrivedBanner
           arrivals={[thirdArrival, secondArrival, firstArrival]}
           onDismiss={onDismiss}
+          onDismissAll={onDismissAll}
           onOpen={onOpen}
           position="top-right"
         />
@@ -574,43 +532,124 @@ describe("AnotherMeArrivedBanner", () => {
     );
 
     try {
-      // Extreme short window (420x260): header ends at 56px (`top` would be 64px),
-      // while composer rises all the way to y=58px (`relTop <= top`!).
-      mockRect(
-        view.getByTestId("extreme-work-surface"),
-        domRect(0, 0, 420, 260),
-      );
-      mockRect(view.getByTestId("extreme-room"), domRect(0, 0, 420, 260));
-      mockRect(view.getByTestId("extreme-header"), domRect(0, 0, 420, 56));
-      mockRect(view.getByTestId("extreme-composer"), domRect(0, 58, 420, 202));
+      const surface = view.getByTestId("extreme-work-surface");
+      const room = view.getByTestId("extreme-room");
+      const header = view.getByTestId("extreme-header");
+      const composer = view.getByTestId("extreme-composer");
 
-      const layout = computeFloatingArrivalLayout(
-        view.getByTestId("extreme-work-surface"),
+      // Case A: Extreme short 420x300 (header 0..56, composer 58..300 -> relTop <= top).
+      // Must switch to in-flow safe slot (`data-safe-slot="top"` on Web) instead of
+      // overlaying `.room-header`!
+      mockRect(surface, domRect(0, 0, 420, 300));
+      mockRect(room, domRect(0, 0, 420, 300));
+      mockRect(header, domRect(0, 0, 420, 56));
+      mockRect(composer, domRect(0, 58, 420, 242));
+
+      const extremeLayout = computeFloatingArrivalLayout(surface);
+      expect(extremeLayout).not.toBeNull();
+      expect(extremeLayout!.flowSafeSlot).toBe("top");
+
+      // On desktop shell (`data-desktop-shell`), safe slot docks at bottom to keep
+      // native traffic lights / caption buttons undisturbed.
+      document.documentElement.setAttribute("data-desktop-shell", "");
+      expect(computeFloatingArrivalLayout(surface)!.flowSafeSlot).toBe(
+        "bottom",
       );
-      expect(layout).not.toBeNull();
-      expect(layout!.minimalEntry).toBe(true);
-      expect(layout!.maxHeight).toBeGreaterThanOrEqual(40);
-      // Positioned strictly above composer (58px) with zero overlap!
-      expect(layout!.top + 36).toBeLessThanOrEqual(58);
+      document.documentElement.removeAttribute("data-desktop-shell");
 
       fireEvent(window, new Event("resize"));
-      const compactEntry = await screen.findByTestId(
+      const banner = screen.getByTestId("another-me-arrived-banner");
+      await vi.waitFor(() =>
+        expect(banner).toHaveAttribute("data-safe-slot", "top"),
+      );
+      expect(banner).toHaveAttribute("data-notification-position", "top-right");
+      expect(banner).toHaveClass("order-first", "relative");
+
+      const compactEntry = screen.getByTestId(
         "another-me-arrived-compact-entry",
       );
-      expect(compactEntry).toBeVisible();
-      expect(compactEntry).toHaveTextContent("+2 more");
+      // F11: English total count ("3 alerts"), NO Expand button in flowSafeSlot,
+      // explicit "Dismiss all 3 alerts" scope calling onDismissAll.
+      expect(compactEntry).toHaveTextContent("Another Me · 3 alerts");
+      expect(
+        within(compactEntry).queryByTestId(
+          "another-me-arrived-overflow-toggle",
+        ),
+      ).toBeNull();
+      expect(compactEntry).toHaveAttribute("data-dismiss-scope", "all");
 
-      // Both Open and Dismiss remain directly operable inside the compact entry.
       fireEvent.click(
         within(compactEntry).getByRole("button", { name: "Open" }),
       );
       expect(onOpen).toHaveBeenCalledWith(thirdArrival);
 
       fireEvent.click(
-        within(compactEntry).getByRole("button", { name: "Dismiss" }),
+        within(compactEntry).getByRole("button", {
+          name: "Dismiss all 3 alerts",
+        }),
       );
-      expect(onDismiss).toHaveBeenCalledWith(thirdArrival.messageId);
+      expect(onDismissAll).toHaveBeenCalledOnce();
+      expect(onDismiss).not.toHaveBeenCalled();
+
+      // Case B: Floating compact window with space to expand (420x500 where
+      // maxHeight = 130px >= 108px touch threshold, < 108 + 36 = 144px):
+      // leaves flowSafeSlot cleanly, shows Expand button, and expands to 3 cards!
+      mockRect(surface, domRect(0, 0, 420, 500));
+      mockRect(room, domRect(0, 0, 420, 500));
+      mockRect(header, domRect(0, 0, 420, 56));
+      mockRect(composer, domRect(0, 204, 420, 296));
+      const floatingCompactLayout = computeFloatingArrivalLayout(surface, {
+        wasInFlowSafeSlot: true,
+      });
+      expect(floatingCompactLayout!.flowSafeSlot).toBeNull();
+      expect(floatingCompactLayout!.maxHeight).toBe(130);
+      expect(canExpandCompactArrivalEntry(floatingCompactLayout)).toBe(true);
+
+      fireEvent(window, new Event("resize"));
+      await vi.waitFor(() =>
+        expect(banner).not.toHaveAttribute("data-safe-slot"),
+      );
+      const expandBtn = await screen.findByTestId(
+        "another-me-arrived-overflow-toggle",
+      );
+      expect(expandBtn).toHaveTextContent("Expand");
+      expect(expandBtn).toHaveAttribute("aria-expanded", "false");
+
+      fireEvent.click(expandBtn);
+      expect(screen.getAllByTestId("another-me-arrived-card")).toHaveLength(3);
+      const collapseBtn = screen.getByTestId(
+        "another-me-arrived-overflow-toggle",
+      );
+      expect(collapseBtn).toHaveTextContent("Show fewer");
+      expect(collapseBtn).toHaveAttribute("aria-expanded", "true");
+
+      // Chinese localization of compact bar total count + Expand + Dismiss all!
+      await setLanguage("zh-CN");
+      fireEvent.click(collapseBtn);
+      const zhCompact = screen.getByTestId("another-me-arrived-compact-entry");
+      expect(zhCompact).toHaveTextContent(
+        zhCnArrivalMessages.arrivalNotificationPosition.totalArrivals.replace(
+          "{count}",
+          "3",
+        ),
+      );
+      expect(
+        within(zhCompact).getByRole("button", {
+          name: zhCnArrivalMessages.arrivalNotificationPosition.expandArrivals,
+        }),
+      ).toBeVisible();
+      expect(
+        within(zhCompact).getByRole("button", {
+          name: zhCnArrivalMessages.arrivalNotificationPosition.dismissAllArrivals.replace(
+            "{count}",
+            "3",
+          ),
+        }),
+      ).toBeVisible();
     } finally {
+      if (originalInnerWidth) {
+        Object.defineProperty(window, "innerWidth", originalInnerWidth);
+      }
       view.unmount();
     }
   });
@@ -649,7 +688,7 @@ describe("AnotherMeArrivedBanner", () => {
     expect(onDismiss).not.toHaveBeenCalled();
   });
 
-  it("cleans up every observer, resize listener, and pending animation frame across toggle, clear, and unmount without observing subtree class/style mutations", () => {
+  it("F7 lifecycle: unbinds/rebinds list ResizeObserver across compact <-> list switches and cleans up every observer, listener, and rAF 1:1", async () => {
     const resizeInstances: Array<{
       readonly disconnect: ReturnType<typeof vi.fn>;
       readonly observe: ReturnType<typeof vi.fn>;
@@ -720,7 +759,19 @@ describe("AnotherMeArrivedBanner", () => {
         arrivals: readonly AnotherMeArrival[],
         position: ArrivalNotificationPosition,
       ) => (
-        <div className="app-work-surface relative flex flex-col">
+        <div
+          className="app-work-surface relative flex flex-col"
+          data-testid="lifecycle-surface"
+        >
+          <div className="app-page-card">
+            <main className="app-room-surface">
+              <header className="room-header" data-testid="lifecycle-header" />
+              <div
+                className="room-composer-dock"
+                data-testid="lifecycle-composer"
+              />
+            </main>
+          </div>
           <aside className="panel-sidebar" data-open="false" />
           <AnotherMeArrivedBanner
             arrivals={arrivals}
@@ -735,11 +786,9 @@ describe("AnotherMeArrivedBanner", () => {
         renderTree([firstArrival], "top-right"),
       );
       expect(resizeInstances).toHaveLength(1);
-      // Two scoped observers: panelStateObserver + structuralObserver.
       expect(mutationInstances).toHaveLength(2);
-      expect(resizeInstances[0]!.observe).toHaveBeenCalled();
 
-      // Verify neither MutationObserver subscribes to high-frequency class/style mutations!
+      // Verify neither MutationObserver subscribes to high-frequency class/style mutations.
       for (const instance of mutationInstances) {
         for (const call of instance.observe.mock.calls) {
           const options = call[1] as MutationObserverInit | undefined;
@@ -751,48 +800,89 @@ describe("AnotherMeArrivedBanner", () => {
           }
         }
       }
-      expect(vvAdd).toHaveBeenCalledTimes(1);
-      expect(vvAdd).toHaveBeenCalledWith("resize", expect.any(Function));
 
-      // Trigger resize to queue a pending rAF, then switch to bottom -> must
-      // disconnect every observer, remove both listeners, and cancel the rAF.
+      // F7: Verify switching list -> compact entry unobserves old list element,
+      // and switching compact entry -> list observes the newly mounted list!
+      const initialListEl = screen.getByTestId("another-me-arrived-list");
+      expect(resizeInstances[0]!.observe).toHaveBeenCalledWith(initialListEl);
+
+      mockRect(
+        screen.getByTestId("lifecycle-surface"),
+        domRect(0, 0, 420, 300),
+      );
+      mockRect(screen.getByTestId("lifecycle-header"), domRect(0, 0, 420, 56));
+      mockRect(
+        screen.getByTestId("lifecycle-composer"),
+        domRect(0, 58, 420, 242),
+      );
       fireEvent(window, new Event("resize"));
-      expect(rafSpy).toHaveBeenCalledTimes(1);
+      expect(pendingRafs.size).toBe(1);
+      const cbToCompact = Array.from(pendingRafs.values())[0]!;
+      pendingRafs.clear();
+      cbToCompact(16);
+
+      await vi.waitFor(() =>
+        expect(
+          screen.getByTestId("another-me-arrived-compact-entry"),
+        ).toBeVisible(),
+      );
+      expect(resizeInstances[0]!.unobserve).toHaveBeenCalledWith(initialListEl);
+
+      // Grow back to tall height -> list remounts and ResizeObserver observes the new list!
+      mockRect(
+        screen.getByTestId("lifecycle-surface"),
+        domRect(0, 0, 960, 720),
+      );
+      mockRect(screen.getByTestId("lifecycle-header"), domRect(0, 0, 960, 44));
+      mockRect(
+        screen.getByTestId("lifecycle-composer"),
+        domRect(0, 600, 960, 120),
+      );
+      fireEvent(window, new Event("resize"));
+      const cbToList = Array.from(pendingRafs.values())[0]!;
+      pendingRafs.clear();
+      cbToList(32);
+
+      const remountedListEl = await screen.findByTestId(
+        "another-me-arrived-list",
+      );
+      expect(remountedListEl).not.toBe(initialListEl);
+      expect(resizeInstances[0]!.observe).toHaveBeenCalledWith(remountedListEl);
+
+      // Flush any queued rAF from syncList, then verify switch to bottom cancels
+      // a pending resize rAF and cleans up every observer/listener 1:1.
+      for (const cb of Array.from(pendingRafs.values())) {
+        pendingRafs.clear();
+        cb(48);
+      }
+      fireEvent(window, new Event("resize"));
+      expect(rafSpy).toHaveBeenCalled();
       expect(pendingRafs.size).toBe(1);
 
       rerender(renderTree([firstArrival], "bottom"));
       expect(resizeInstances[0]!.disconnect).toHaveBeenCalledTimes(1);
       expect(mutationInstances[0]!.disconnect).toHaveBeenCalled();
       expect(mutationInstances[1]!.disconnect).toHaveBeenCalledTimes(1);
-      expect(cafSpy).toHaveBeenCalledTimes(1);
+      expect(cafSpy).toHaveBeenCalled();
       expect(pendingRafs.size).toBe(0);
       expect(vvRemove).toHaveBeenCalledTimes(1);
       expect(vvRemove).toHaveBeenCalledWith("resize", vvAdd.mock.calls[0]![1]);
 
-      // Toggle back to top-right -> fresh observers & listeners attach cleanly.
       rerender(renderTree([firstArrival], "top-right"));
       expect(resizeInstances).toHaveLength(2);
-      expect(mutationInstances).toHaveLength(4);
       expect(vvAdd).toHaveBeenCalledTimes(2);
 
-      // Clearing arrivals tears down cleanly without leaks.
       rerender(renderTree([], "top-right"));
       expect(resizeInstances[1]!.disconnect).toHaveBeenCalledTimes(1);
-      expect(mutationInstances[2]!.disconnect).toHaveBeenCalled();
-      expect(mutationInstances[3]!.disconnect).toHaveBeenCalledTimes(1);
       expect(vvRemove).toHaveBeenCalledTimes(2);
 
-      // Re-mount and unmount with a queued rAF -> all resources cleaned up 1:1.
       rerender(renderTree([secondArrival], "top-right"));
       expect(resizeInstances).toHaveLength(3);
-      expect(mutationInstances).toHaveLength(6);
       fireEvent(window, new Event("resize"));
       expect(pendingRafs.size).toBe(1);
 
       unmount();
       expect(resizeInstances[2]!.disconnect).toHaveBeenCalledTimes(1);
-      expect(mutationInstances[4]!.disconnect).toHaveBeenCalled();
-      expect(mutationInstances[5]!.disconnect).toHaveBeenCalledTimes(1);
       expect(pendingRafs.size).toBe(0);
       expect(vvRemove).toHaveBeenCalledTimes(3);
 

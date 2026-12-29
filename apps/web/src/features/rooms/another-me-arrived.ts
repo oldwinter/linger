@@ -15,8 +15,10 @@ import { roomMessagesQueryKey } from "./bootstrap-queries";
 
 const BODY_LIMIT = 160;
 const MAX_DISMISSED_IDS = 32;
+const MAX_UNSEQUENCED_CACHE_IDS = 8;
 const MAX_ANNOUNCED_IDS = 64;
 const BACKFILL_FETCH_LIMIT = 12;
+const QUIET_HOLD_CLOCK_SKEW_MS = 60_000;
 
 export const MAX_VISIBLE_ANOTHER_ME_ARRIVALS = 3;
 
@@ -46,14 +48,19 @@ export interface AnotherMeArrivalInput {
   seenId: string | null | undefined;
 }
 
+interface QuietHoldWindow {
+  readonly endedAtMs: number;
+  readonly startedAtMs: number;
+}
+
 function formatArrivalBody(raw: string | undefined): string {
   const text = markdownPlainText(raw ?? "").trim();
   if (!text) return "";
   return text.length > BODY_LIMIT ? `${text.slice(0, BODY_LIMIT)}…` : text;
 }
 
-function isFiniteSeq(value: number | undefined): value is number {
-  return typeof value === "number" && Number.isFinite(value);
+function isFiniteSeq(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function maxSeq(
@@ -65,6 +72,19 @@ function maxSeq(
     best = best === undefined ? value : Math.max(best, value);
   }
   return best;
+}
+
+function isCreatedDuringQuietHold(
+  createdAt: string | undefined,
+  window: QuietHoldWindow | null,
+): boolean {
+  if (!window || typeof createdAt !== "string" || !createdAt) return false;
+  const createdMs = Date.parse(createdAt);
+  if (!Number.isFinite(createdMs)) return false;
+  return (
+    createdMs >= window.startedAtMs - QUIET_HOLD_CLOCK_SKEW_MS &&
+    createdMs <= window.endedAtMs
+  );
 }
 
 /**
@@ -113,7 +133,10 @@ export function isEligibleAnotherMeBackfillMessage(
   },
 ): boolean {
   return (
-    Boolean(message?.id) &&
+    Boolean(message) &&
+    typeof message === "object" &&
+    typeof message.id === "string" &&
+    message.id.length > 0 &&
     message.room_id === scope.roomId &&
     message.tenant_id === scope.tenantId &&
     message.author?.tenant_id === scope.tenantId &&
@@ -182,8 +205,6 @@ export function mergeAnotherMeArrivalList(
     string,
     { readonly item: AnotherMeArrival; readonly rank: number }
   >();
-  // Existing items keep their relative order; additions receive higher rank
-  // when sequence numbers are absent so newer arrivals prepend cleanly.
   let nextRank = 0;
   for (let index = current.length - 1; index >= 0; index -= 1) {
     const entry = current[index]!;
@@ -324,9 +345,13 @@ export function useArrivalLiveAnnouncement(
 }
 
 interface CachedRoomMessagesSnapshot {
-  readonly ids: readonly string[];
-  readonly maxRoomSeq: number | undefined;
+  /** Only `pages[0].snapshot_room_seq` when `pageParams[0]` is the unpaginated head page. */
+  readonly headPageSnapshotSeq: number | undefined;
+  readonly maxMessageRoomSeq: number | undefined;
+  readonly messageIds: ReadonlySet<string>;
   readonly messages: readonly TeamHubMessage[];
+  /** Bounded fallback IDs ONLY for head-page messages lacking a finite `room_seq`. */
+  readonly unsequencedHeadIds: readonly string[];
 }
 
 function readCachedRoomMessages(
@@ -341,14 +366,28 @@ function readCachedRoomMessages(
   if (!cached || !Array.isArray(cached.pages) || cached.pages.length === 0) {
     return undefined;
   }
+
+  // Older cursor pages carry the Room's global `snapshot_room_seq` at the time
+  // of pagination, NOT proof that page 0 contains messages up to that seq.
+  const firstPage = cached.pages[0];
+  const isUnpaginatedHead =
+    !Array.isArray(cached.pageParams) || cached.pageParams[0] === undefined;
+  const headPageSnapshotSeq =
+    isUnpaginatedHead &&
+    firstPage &&
+    typeof firstPage === "object" &&
+    isFiniteSeq(firstPage.snapshot_room_seq)
+      ? firstPage.snapshot_room_seq
+      : undefined;
+
   const messages: TeamHubMessage[] = [];
-  const ids: string[] = [];
-  let maxRoomSeq: number | undefined;
-  for (const page of cached.pages) {
+  const messageIds = new Set<string>();
+  const unsequencedHeadIds: string[] = [];
+  let maxMessageRoomSeq: number | undefined;
+
+  for (let pageIndex = 0; pageIndex < cached.pages.length; pageIndex += 1) {
+    const page = cached.pages[pageIndex];
     if (!page || typeof page !== "object") continue;
-    if (isFiniteSeq(page.snapshot_room_seq)) {
-      maxRoomSeq = maxSeq(maxRoomSeq, page.snapshot_room_seq);
-    }
     const items = Array.isArray(page.items) ? page.items : [];
     for (const message of items) {
       if (!message || typeof message !== "object") continue;
@@ -356,13 +395,64 @@ function readCachedRoomMessages(
         continue;
       }
       messages.push(message);
-      if (message.id) ids.push(message.id);
+      if (typeof message.id === "string" && message.id.length > 0) {
+        messageIds.add(message.id);
+      }
       if (isFiniteSeq(message.room_seq)) {
-        maxRoomSeq = maxSeq(maxRoomSeq, message.room_seq);
+        maxMessageRoomSeq = maxSeq(maxMessageRoomSeq, message.room_seq);
+      } else if (
+        pageIndex === 0 &&
+        typeof message.id === "string" &&
+        message.id.length > 0
+      ) {
+        unsequencedHeadIds.push(message.id);
       }
     }
   }
-  return { ids, maxRoomSeq, messages };
+
+  return {
+    headPageSnapshotSeq,
+    maxMessageRoomSeq,
+    messageIds,
+    messages,
+    unsequencedHeadIds:
+      unsequencedHeadIds.length > MAX_UNSEQUENCED_CACHE_IDS
+        ? unsequencedHeadIds.slice(-MAX_UNSEQUENCED_CACHE_IDS)
+        : unsequencedHeadIds,
+  };
+}
+
+function doesCacheCoverTargetSeq(
+  snapshot: CachedRoomMessagesSnapshot | undefined,
+  targetSeq: number,
+  latestId: string | null,
+  latestMessageSeq: number | undefined,
+): boolean {
+  if (!snapshot) return false;
+  if (
+    snapshot.maxMessageRoomSeq !== undefined &&
+    snapshot.maxMessageRoomSeq >= targetSeq
+  ) {
+    return true;
+  }
+  if (
+    snapshot.headPageSnapshotSeq !== undefined &&
+    snapshot.headPageSnapshotSeq >= targetSeq
+  ) {
+    // Only trust page 0's snapshot_room_seq when it is not contradicted by a
+    // newer conversation latest_message missing from page 0.
+    if (
+      latestId &&
+      latestMessageSeq !== undefined &&
+      !snapshot.messageIds.has(latestId) &&
+      (snapshot.maxMessageRoomSeq === undefined ||
+        snapshot.maxMessageRoomSeq < latestMessageSeq)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return false;
 }
 
 function filterBackfillMessages(
@@ -371,20 +461,28 @@ function filterBackfillMessages(
     readonly agentActorId: string;
     readonly dismissedSet: ReadonlySet<string>;
     readonly maxRoomSeq: number;
+    readonly minExclusiveSeq: number | undefined;
+    readonly quietHoldWindow: QuietHoldWindow | null;
     readonly roomId: string;
     readonly tenantId: string;
-    readonly watermarkSeq: number | undefined;
   },
 ): readonly AnotherMeArrival[] {
   const results: AnotherMeArrival[] = [];
   for (const message of messages) {
+    if (!message || typeof message !== "object") continue;
     if (options.dismissedSet.has(message.id)) continue;
     const seq = message.room_seq;
     if (!isFiniteSeq(seq)) continue;
-    if (options.watermarkSeq !== undefined && seq <= options.watermarkSeq) {
+    if (
+      options.minExclusiveSeq !== undefined &&
+      seq <= options.minExclusiveSeq
+    ) {
       continue;
     }
     if (seq > options.maxRoomSeq) continue;
+    if (isCreatedDuringQuietHold(message.created_at, options.quietHoldWindow)) {
+      continue;
+    }
     const arrival = toBackfillArrival(message, {
       agentActorId: options.agentActorId,
       roomId: options.roomId,
@@ -395,30 +493,46 @@ function filterBackfillMessages(
   return results;
 }
 
+interface ActiveQuietHold {
+  readonly startedAtMs: number;
+  readonly untilMs: number;
+}
+
 interface ArrivalScopeState {
-  /** Initial observed read_through_room_seq at scope mount. */
+  readonly activeHold: ActiveQuietHold | null;
   readonly baselineReadThroughSeq: number | undefined;
-  /** Initial observed room_seq when the scope mounted; history <= baselineSeq never backfills. */
+  /** Initial observed room_seq when the target Room first appeared; older history never backfills. */
   readonly baselineSeq: number | undefined;
+  /** Bounded ID set for explicit single-card dismisses and unsequenced fallbacks ONLY (never bulk history). */
   readonly dismissedIds: readonly string[];
+  readonly initialized: boolean;
+  readonly lastLatestId: string | null;
+  readonly lastLatestMessageSeq: number | undefined;
   readonly queued: readonly AnotherMeArrival[];
-  /** Explicit read/suppression watermark advanced on room entry, exit cache snapshot, Quiet Hold, or read_through_room_seq progress. */
-  readonly readSuppressedSeq: number | undefined;
+  /** Preserves the most recent Quiet Hold [startedAt, endedAt] boundary across 60ms unflushed hints. */
+  readonly quietHoldWindow: QuietHoldWindow | null;
   readonly scopeKey: string;
   readonly seenId: string | null | undefined;
+  /** Monotonic suppression watermark (in-room read, exit cache, Quiet Hold, dismissAll, read_through advance). */
+  readonly suppressedSeq: number | undefined;
   /** Highest room_seq already processed/backfilled in this scope. */
   readonly trackedSeq: number | undefined;
 }
 
 function emptyScopeState(scopeKey: string): ArrivalScopeState {
   return {
+    activeHold: null,
     baselineReadThroughSeq: undefined,
     baselineSeq: undefined,
     dismissedIds: [],
+    initialized: false,
+    lastLatestId: null,
+    lastLatestMessageSeq: undefined,
     queued: [],
-    readSuppressedSeq: undefined,
+    quietHoldWindow: null,
     scopeKey,
     seenId: undefined,
+    suppressedSeq: undefined,
     trackedSeq: undefined,
   };
 }
@@ -447,6 +561,21 @@ function appendDismissedIds(
     : merged;
 }
 
+function findScopedAnotherMeRoom(
+  rooms: readonly TeamHubRoomListItem[] | undefined,
+  anotherMeRoomId: string | undefined,
+  tenantId: string | undefined,
+): TeamHubRoomListItem | undefined {
+  if (!anotherMeRoomId || !Array.isArray(rooms)) return undefined;
+  for (const item of rooms) {
+    if (!item || typeof item !== "object") continue;
+    if (item.id !== anotherMeRoomId) continue;
+    if (tenantId && item.tenant_id !== tenantId) continue;
+    return item;
+  }
+  return undefined;
+}
+
 /** Watches Another Me's chat and surfaces new messages away from that room. */
 export function useAnotherMeArrival({
   accountId,
@@ -468,9 +597,7 @@ export function useAnotherMeArrival({
   tenantId?: string;
 }) {
   const quiet = useAnotherMeQuiet(accountId);
-  const room = anotherMeRoomId
-    ? rooms?.find((item) => item.id === anotherMeRoomId)
-    : undefined;
+  const room = findScopedAnotherMeRoom(rooms, anotherMeRoomId, tenantId);
   const resolvedTenantId = tenantId ?? room?.tenant_id;
   // Strictly scope state to (tenantId, accountId, anotherMeRoomId) with zero
   // cross-tenant or suffix matching.
@@ -482,8 +609,24 @@ export function useAnotherMeArrival({
   const scoped =
     state.scopeKey === scopeKey ? state : emptyScopeState(scopeKey);
 
-  const latest = room?.latest_message;
+  const rawLatest =
+    room?.latest_message && typeof room.latest_message === "object"
+      ? room.latest_message
+      : undefined;
+  const latestTenantMatches =
+    !resolvedTenantId ||
+    !rawLatest?.author?.tenant_id ||
+    rawLatest.author.tenant_id === resolvedTenantId;
+  const latest =
+    rawLatest &&
+    typeof rawLatest.id === "string" &&
+    rawLatest.id.length > 0 &&
+    latestTenantMatches
+      ? rawLatest
+      : undefined;
+
   const latestId = latest?.id ?? null;
+  const latestCreatedAt = latest?.created_at;
   const latestMessageRoomSeq = isFiniteSeq(latest?.room_seq)
     ? latest.room_seq
     : undefined;
@@ -494,11 +637,16 @@ export function useAnotherMeArrival({
   const readThroughSeq = isFiniteSeq(room?.read_through_room_seq)
     ? room.read_through_room_seq
     : undefined;
-  const unreadCount = room?.unread_message_count;
+  const unreadCount =
+    typeof room?.unread_message_count === "number" &&
+    Number.isFinite(room.unread_message_count)
+      ? room.unread_message_count
+      : undefined;
 
+  const hasRoom = Boolean(room);
   const here = Boolean(anotherMeRoomId && activeRoomId === anotherMeRoomId);
   const held = quiet.until !== undefined;
-  const hasRooms = Boolean(rooms);
+  const quietUntil = quiet.until;
 
   const scopeRef = useRef({
     held,
@@ -506,7 +654,6 @@ export function useAnotherMeArrival({
     readThroughSeq,
     scopeKey,
   });
-
   useEffect(() => {
     scopeRef.current = {
       held,
@@ -531,6 +678,26 @@ export function useAnotherMeArrival({
     }
   }, []);
 
+  // Derive the active Quiet Hold suppression window purely from state so a
+  // message flushed on the same render as hold-end never flashes, while the
+  // effect below commits the exact `Math.min(Date.now(), activeHold.untilMs)`
+  // boundary immediately upon commit.
+  const effectiveQuietHoldWindow: QuietHoldWindow | null =
+    !held && scoped.activeHold
+      ? {
+          endedAtMs: Math.max(
+            scoped.quietHoldWindow?.endedAtMs ?? 0,
+            scoped.activeHold.untilMs,
+          ),
+          startedAtMs: scoped.quietHoldWindow
+            ? Math.min(
+                scoped.quietHoldWindow.startedAtMs,
+                scoped.activeHold.startedAtMs,
+              )
+            : scoped.activeHold.startedAtMs,
+        }
+      : scoped.quietHoldWindow;
+
   const dismissedSet = useMemo(
     () => new Set(scoped.dismissedIds),
     [scoped.dismissedIds],
@@ -538,47 +705,57 @@ export function useAnotherMeArrival({
 
   const advancedReadThroughSeq =
     readThroughSeq !== undefined &&
+    scoped.initialized &&
     (scoped.baselineReadThroughSeq === undefined ||
-      readThroughSeq > scoped.baselineReadThroughSeq) &&
-    scoped.seenId !== undefined
+      readThroughSeq > scoped.baselineReadThroughSeq)
       ? readThroughSeq
       : undefined;
 
-  const effectiveReadSuppressedSeq = maxSeq(
-    scoped.readSuppressedSeq,
+  const effectiveSuppressedSeq = maxSeq(
+    scoped.suppressedSeq,
     advancedReadThroughSeq,
   );
   const effectiveBackfillWatermarkSeq = maxSeq(
     scoped.baselineSeq,
-    effectiveReadSuppressedSeq,
+    effectiveSuppressedSeq,
   );
 
-  const latestSuppressedByWatermark =
+  const latestSuppressedBySeq =
     latestMessageRoomSeq !== undefined &&
-    ((effectiveReadSuppressedSeq !== undefined &&
-      latestMessageRoomSeq <= effectiveReadSuppressedSeq) ||
+    ((effectiveSuppressedSeq !== undefined &&
+      latestMessageRoomSeq <= effectiveSuppressedSeq) ||
       (scoped.baselineSeq !== undefined &&
         latestMessageRoomSeq < scoped.baselineSeq));
 
-  const candidate = anotherMeArrival({
-    agentActorId,
-    dismissedId:
-      latest && (dismissedSet.has(latest.id) || latestSuppressedByWatermark)
-        ? latest.id
-        : undefined,
-    held,
-    here,
-    latest: latest
-      ? {
-          authorId: latest.author?.id ?? "",
-          authorName: latest.author?.display_name ?? "",
-          id: latest.id,
-          raw: latest.raw_message ?? "",
-          roomSeq: latestMessageRoomSeq,
-        }
-      : undefined,
-    seenId: scoped.seenId,
-  });
+  const latestSuppressedByQuietBoundary = isCreatedDuringQuietHold(
+    latestCreatedAt,
+    effectiveQuietHoldWindow,
+  );
+
+  const candidate = hasRoom
+    ? anotherMeArrival({
+        agentActorId,
+        dismissedId:
+          latest &&
+          (dismissedSet.has(latest.id) ||
+            latestSuppressedBySeq ||
+            latestSuppressedByQuietBoundary)
+            ? latest.id
+            : undefined,
+        held,
+        here,
+        latest: latest
+          ? {
+              authorId: latest.author?.id ?? "",
+              authorName: latest.author?.display_name ?? "",
+              id: latest.id,
+              raw: latest.raw_message ?? "",
+              roomSeq: latestMessageRoomSeq,
+            }
+          : undefined,
+        seenId: scoped.initialized ? scoped.seenId : undefined,
+      })
+    : undefined;
 
   const candidateActorId = candidate?.actorId;
   const candidateMessageId = candidate?.messageId;
@@ -586,9 +763,9 @@ export function useAnotherMeArrival({
   const candidateRoomSeq = candidate?.roomSeq;
   const candidateText = candidate?.text;
 
-  // When leaving Another Me's room before the 60ms room-list refresh flushes,
-  // capture the latest room timeline cache watermark synchronously on exit so
-  // messages already viewed in the room never replay after navigation.
+  // On leaving Another Me's room before the 60ms room-list refresh flushes,
+  // capture ONLY actual cached message room_seq (never paginated older-page
+  // snapshot_room_seq) so already-viewed messages never replay after exit.
   useEffect(() => {
     if (!here || !anotherMeRoomId || !resolvedTenantId) return undefined;
     return () => {
@@ -598,20 +775,24 @@ export function useAnotherMeArrival({
         anotherMeRoomId,
       );
       if (!snapshot) return;
-      const tailIds = snapshot.ids.slice(-MAX_DISMISSED_IDS);
       setState((previous) => {
-        if (previous.scopeKey !== scopeKey) return previous;
-        const nextReadSuppressed = maxSeq(
-          previous.readSuppressedSeq,
-          snapshot.maxRoomSeq,
+        if (previous.scopeKey !== scopeKey || !previous.initialized) {
+          return previous;
+        }
+        const nextSuppressed = maxSeq(
+          previous.suppressedSeq,
+          snapshot.maxMessageRoomSeq,
         );
-        const nextTracked = maxSeq(previous.trackedSeq, nextReadSuppressed);
-        const nextDismissed = appendDismissedIds(
-          previous.dismissedIds,
-          tailIds,
-        );
+        const nextTracked = maxSeq(previous.trackedSeq, nextSuppressed);
+        const nextDismissed =
+          snapshot.unsequencedHeadIds.length > 0
+            ? appendDismissedIds(
+                previous.dismissedIds,
+                snapshot.unsequencedHeadIds,
+              )
+            : previous.dismissedIds;
         if (
-          nextReadSuppressed === previous.readSuppressedSeq &&
+          nextSuppressed === previous.suppressedSeq &&
           nextTracked === previous.trackedSeq &&
           nextDismissed === previous.dismissedIds &&
           previous.queued.length === 0
@@ -622,7 +803,7 @@ export function useAnotherMeArrival({
           ...previous,
           dismissedIds: nextDismissed,
           queued: [],
-          readSuppressedSeq: nextReadSuppressed,
+          suppressedSeq: nextSuppressed,
           trackedSeq: nextTracked,
         };
       });
@@ -636,42 +817,79 @@ export function useAnotherMeArrival({
     };
   }, [cancelBackfill, scopeKey]);
 
-  // Core watermark, direct arrival, and bounded off-room seq-jump backfill.
+  // Core watermark, disappearance reset, direct arrival, and bounded off-room
+  // seq-jump backfill. Intentionally omits `dismissedIds` from dependencies so
+  // updating dismissed state can never trigger a re-render feedback loop.
   useEffect(() => {
-    if (!hasRooms || !anotherMeRoomId) return;
+    if (!anotherMeRoomId) return;
+
+    // F6: Never establish an empty baseline while `rooms` is empty or the
+    // target Room is absent; if the Room disappears after initialization,
+    // immediately abort in-flight requests and reset state.
+    if (!hasRoom) {
+      cancelBackfill();
+      if (lastBackfillRef.current?.scopeKey === scopeKey) {
+        lastBackfillRef.current = null;
+      }
+      setState((previous) => {
+        if (previous.scopeKey !== scopeKey || !previous.initialized) {
+          return previous;
+        }
+        return emptyScopeState(scopeKey);
+      });
+      return;
+    }
 
     if (here || held) {
       cancelBackfill();
       const cacheSnapshot = here
         ? readCachedRoomMessages(queryClient, resolvedTenantId, anotherMeRoomId)
         : undefined;
-      const cacheTailIds = cacheSnapshot
-        ? cacheSnapshot.ids.slice(-MAX_DISMISSED_IDS)
-        : [];
       setState((previous) => {
         const current =
           previous.scopeKey === scopeKey ? previous : emptyScopeState(scopeKey);
         const queuedMaxSeq = maxSeq(
           ...current.queued.map((item) => item.roomSeq),
         );
-        const nextReadSuppressed = maxSeq(
-          current.readSuppressedSeq,
+        const nextSuppressed = maxSeq(
+          current.suppressedSeq,
           effectiveRoomSeq,
           readThroughSeq,
-          cacheSnapshot?.maxRoomSeq,
+          cacheSnapshot?.maxMessageRoomSeq,
           queuedMaxSeq,
         );
-        const nextBaseline = maxSeq(current.baselineSeq, nextReadSuppressed);
-        const nextTracked = maxSeq(current.trackedSeq, nextReadSuppressed);
-        const nextDismissed = appendDismissedIds(current.dismissedIds, [
-          latestId,
-          ...current.queued.map((item) => item.messageId),
-          ...cacheTailIds,
-        ]);
+        const nextBaseline = maxSeq(current.baselineSeq, nextSuppressed);
+        const nextTracked = maxSeq(current.trackedSeq, nextSuppressed);
+        const unsequencedIds: string[] = [];
+        if (latestId && latestMessageRoomSeq === undefined) {
+          unsequencedIds.push(latestId);
+        }
+        for (const item of current.queued) {
+          if (item.roomSeq === undefined) unsequencedIds.push(item.messageId);
+        }
+        if (cacheSnapshot && cacheSnapshot.unsequencedHeadIds.length > 0) {
+          unsequencedIds.push(...cacheSnapshot.unsequencedHeadIds);
+        }
+        const nextDismissed = appendDismissedIds(
+          current.dismissedIds,
+          unsequencedIds,
+        );
+        const nextActiveHold: ActiveQuietHold | null =
+          held && quietUntil !== undefined
+            ? current.activeHold
+              ? current.activeHold.untilMs === quietUntil
+                ? current.activeHold
+                : { ...current.activeHold, untilMs: quietUntil }
+              : { startedAtMs: Date.now(), untilMs: quietUntil }
+            : current.activeHold;
         if (
+          current.initialized &&
+          current.activeHold === nextActiveHold &&
           current.seenId === latestId &&
+          current.lastLatestId === latestId &&
+          current.lastLatestMessageSeq === latestMessageRoomSeq &&
           current.baselineSeq === nextBaseline &&
-          current.readSuppressedSeq === nextReadSuppressed &&
+          current.suppressedSeq === nextSuppressed &&
           current.trackedSeq === nextTracked &&
           current.queued.length === 0 &&
           nextDismissed === current.dismissedIds
@@ -680,28 +898,37 @@ export function useAnotherMeArrival({
         }
         return {
           ...current,
+          activeHold: nextActiveHold,
+          baselineReadThroughSeq:
+            current.baselineReadThroughSeq ?? readThroughSeq,
           baselineSeq: nextBaseline,
           dismissedIds: nextDismissed,
+          initialized: true,
+          lastLatestId: latestId,
+          lastLatestMessageSeq: latestMessageRoomSeq,
           queued: [],
-          readSuppressedSeq: nextReadSuppressed,
           seenId: latestId,
+          suppressedSeq: nextSuppressed,
           trackedSeq: nextTracked,
         };
       });
       return;
     }
 
-    // First reading establishes baseline watermark without replaying history.
-    if (scoped.seenId === undefined) {
+    // First reading with the target Room present establishes the silent baseline.
+    if (!scoped.initialized) {
       setState((previous) => {
         const current =
           previous.scopeKey === scopeKey ? previous : emptyScopeState(scopeKey);
-        if (current.seenId !== undefined) return previous;
+        if (current.initialized) return previous;
         const baselineSeq = maxSeq(effectiveRoomSeq, readThroughSeq);
         return {
           ...current,
           baselineReadThroughSeq: readThroughSeq,
           baselineSeq,
+          initialized: true,
+          lastLatestId: latestId,
+          lastLatestMessageSeq: latestMessageRoomSeq,
           seenId: latestId,
           trackedSeq: baselineSeq,
         };
@@ -713,64 +940,137 @@ export function useAnotherMeArrival({
       scoped.trackedSeq,
       effectiveBackfillWatermarkSeq,
     );
-    const hasSeqJump =
-      effectiveRoomSeq !== undefined &&
-      prevTrackedSeq !== undefined &&
-      effectiveRoomSeq > prevTrackedSeq + 1;
 
-    // Check whether existing query cache already covers a multi-message jump.
+    // F10: A metadata-only `latest_room_seq` jump (e.g. reaction/pin/member
+    // update with unreadCount === 0 and unchanged latest_message) has zero new
+    // conversation messages and must not issue a redundant backfill request.
+    // A human-tail burst (`[agent m11, agent m12, human m13]`) DOES change
+    // `latest_message` to m13 with `latestMessageRoomSeq > prevTrackedSeq + 1`
+    // and therefore still triggers bounded backfill cleanly.
+    const latestMessageChanged =
+      latestId !== scoped.lastLatestId ||
+      latestMessageRoomSeq !== scoped.lastLatestMessageSeq;
+    const backfillTargetSeq = latestMessageRoomSeq ?? roomLatestSeq;
+    const hasBackfillJump =
+      latestMessageChanged &&
+      backfillTargetSeq !== undefined &&
+      prevTrackedSeq !== undefined &&
+      backfillTargetSeq > prevTrackedSeq + 1 &&
+      (effectiveSuppressedSeq === undefined ||
+        backfillTargetSeq > effectiveSuppressedSeq);
+
     const cacheSnapshot =
-      hasSeqJump && agentActorId && resolvedTenantId
+      hasBackfillJump && agentActorId && resolvedTenantId
         ? readCachedRoomMessages(queryClient, resolvedTenantId, anotherMeRoomId)
         : undefined;
     const cacheCoversJump =
-      Boolean(cacheSnapshot) &&
-      effectiveRoomSeq !== undefined &&
-      cacheSnapshot!.maxRoomSeq !== undefined &&
-      cacheSnapshot!.maxRoomSeq >= effectiveRoomSeq;
+      hasBackfillJump &&
+      backfillTargetSeq !== undefined &&
+      doesCacheCoverTargetSeq(
+        cacheSnapshot,
+        backfillTargetSeq,
+        latestId,
+        latestMessageRoomSeq,
+      );
 
-    const cachedBackfill =
-      cacheCoversJump &&
-      agentActorId &&
-      resolvedTenantId &&
-      effectiveRoomSeq !== undefined
-        ? filterBackfillMessages(cacheSnapshot!.messages, {
-            agentActorId,
-            dismissedSet,
-            maxRoomSeq: effectiveRoomSeq,
-            roomId: anotherMeRoomId,
-            tenantId: resolvedTenantId,
-            watermarkSeq: effectiveBackfillWatermarkSeq,
-          })
-        : [];
+    const quietHoldSuppressedSeq =
+      latestSuppressedByQuietBoundary && latestMessageRoomSeq !== undefined
+        ? latestMessageRoomSeq
+        : undefined;
+    const quietHoldUnsequencedId =
+      latestSuppressedByQuietBoundary &&
+      latestId &&
+      latestMessageRoomSeq === undefined
+        ? latestId
+        : undefined;
 
     setState((previous) => {
       const current =
         previous.scopeKey === scopeKey ? previous : emptyScopeState(scopeKey);
-      const nextReadSuppressed = maxSeq(
-        current.readSuppressedSeq,
+      let nextQuietHoldWindow = current.quietHoldWindow;
+      let nextActiveHold = current.activeHold;
+      if (current.activeHold) {
+        const endedAtMs = Math.min(Date.now(), current.activeHold.untilMs);
+        const startedAtMs = Math.min(current.activeHold.startedAtMs, endedAtMs);
+        nextQuietHoldWindow = {
+          endedAtMs: Math.max(
+            current.quietHoldWindow?.endedAtMs ?? 0,
+            endedAtMs,
+          ),
+          startedAtMs: current.quietHoldWindow
+            ? Math.min(current.quietHoldWindow.startedAtMs, startedAtMs)
+            : startedAtMs,
+        };
+        nextActiveHold = null;
+      }
+      const nextReadThroughSuppressed =
         readThroughSeq !== undefined &&
-          (current.baselineReadThroughSeq === undefined ||
-            readThroughSeq > current.baselineReadThroughSeq)
+        (current.baselineReadThroughSeq === undefined ||
+          readThroughSeq > current.baselineReadThroughSeq)
           ? readThroughSeq
-          : undefined,
+          : undefined;
+      const latestBlockedByClosedHold = isCreatedDuringQuietHold(
+        latestCreatedAt,
+        nextQuietHoldWindow,
       );
-      // Drop queued items that have since been read through on another surface.
+      const nextSuppressed = maxSeq(
+        current.suppressedSeq,
+        nextReadThroughSuppressed,
+        quietHoldSuppressedSeq,
+        latestBlockedByClosedHold ? latestMessageRoomSeq : undefined,
+      );
+      const unsequencedBlockedId =
+        latestBlockedByClosedHold &&
+        latestId &&
+        latestMessageRoomSeq === undefined
+          ? latestId
+          : undefined;
+      const nextDismissed = appendDismissedIds(current.dismissedIds, [
+        quietHoldUnsequencedId,
+        unsequencedBlockedId,
+      ]);
+      const currentDismissedSet = new Set(nextDismissed);
+
       let nextQueued =
-        nextReadSuppressed !== undefined
+        nextSuppressed !== undefined
           ? current.queued.filter(
               (item) =>
-                item.roomSeq === undefined || item.roomSeq > nextReadSuppressed,
+                item.roomSeq === undefined || item.roomSeq > nextSuppressed,
             )
           : current.queued;
-      if (cachedBackfill.length > 0) {
-        nextQueued = mergeAnotherMeArrivalList(nextQueued, cachedBackfill);
-      }
+
       if (
+        cacheCoversJump &&
+        cacheSnapshot &&
+        agentActorId &&
+        resolvedTenantId &&
+        backfillTargetSeq !== undefined
+      ) {
+        const cachedBackfill = filterBackfillMessages(cacheSnapshot.messages, {
+          agentActorId,
+          dismissedSet: currentDismissedSet,
+          maxRoomSeq: backfillTargetSeq,
+          minExclusiveSeq: maxSeq(
+            prevTrackedSeq,
+            current.baselineSeq,
+            nextSuppressed,
+          ),
+          quietHoldWindow: nextQuietHoldWindow,
+          roomId: anotherMeRoomId,
+          tenantId: resolvedTenantId,
+        });
+        if (cachedBackfill.length > 0) {
+          nextQueued = mergeAnotherMeArrivalList(nextQueued, cachedBackfill);
+        }
+      }
+
+      if (
+        !latestBlockedByClosedHold &&
         candidateMessageId &&
         candidateActorId &&
         candidateName &&
-        candidateText
+        candidateText &&
+        !currentDismissedSet.has(candidateMessageId)
       ) {
         nextQueued = mergeAnotherMeArrivals(nextQueued, {
           actorId: candidateActorId,
@@ -782,62 +1082,73 @@ export function useAnotherMeArrival({
           text: candidateText,
         });
       }
+
       const nextTracked = maxSeq(
         current.trackedSeq,
-        nextReadSuppressed,
+        nextSuppressed,
         effectiveRoomSeq,
       );
       if (
         nextQueued === current.queued &&
-        nextReadSuppressed === current.readSuppressedSeq &&
-        nextTracked === current.trackedSeq
+        nextSuppressed === current.suppressedSeq &&
+        nextTracked === current.trackedSeq &&
+        nextDismissed === current.dismissedIds &&
+        nextActiveHold === current.activeHold &&
+        nextQuietHoldWindow === current.quietHoldWindow &&
+        current.lastLatestId === latestId &&
+        current.lastLatestMessageSeq === latestMessageRoomSeq
       ) {
         return previous === current ? previous : current;
       }
       return {
         ...current,
+        activeHold: nextActiveHold,
+        dismissedIds: nextDismissed,
+        lastLatestId: latestId,
+        lastLatestMessageSeq: latestMessageRoomSeq,
         queued: nextQueued,
-        readSuppressedSeq: nextReadSuppressed,
+        quietHoldWindow: nextQuietHoldWindow,
+        suppressedSeq: nextSuppressed,
         trackedSeq: nextTracked,
       };
     });
 
-    // Bounded off-room backfill for multi-message bursts coalesced into a
-    // single `resource.invalidated` room hint. Uses the existing authorized
-    // TeamHub read endpoint (with transparent network/airgap controls), zero
-    // polling, and hard-capped limit.
-    const skipForZeroUnread =
-      unreadCount === 0 && latest?.author?.id !== agentActorId;
     const alreadyRequested =
       lastBackfillRef.current?.scopeKey === scopeKey &&
-      effectiveRoomSeq !== undefined &&
-      lastBackfillRef.current.seq >= effectiveRoomSeq;
+      backfillTargetSeq !== undefined &&
+      lastBackfillRef.current.seq >= backfillTargetSeq;
+
+    // Skip if metadata-only / single step / cache hit / fully suppressed /
+    // already requested / zero unread with unchanged latest message.
+    const skipForNoUnreadUnchanged = unreadCount === 0 && !latestMessageChanged;
 
     if (
-      !hasSeqJump ||
+      !hasBackfillJump ||
       cacheCoversJump ||
-      skipForZeroUnread ||
+      skipForNoUnreadUnchanged ||
       alreadyRequested ||
+      latestSuppressedByQuietBoundary ||
       !agentActorId ||
       !resolvedTenantId ||
       !client?.api?.GET ||
-      effectiveRoomSeq === undefined ||
+      backfillTargetSeq === undefined ||
       prevTrackedSeq === undefined
     ) {
       return;
     }
 
-    lastBackfillRef.current = { scopeKey, seq: effectiveRoomSeq };
+    lastBackfillRef.current = { scopeKey, seq: backfillTargetSeq };
     cancelBackfill();
     const controller = new AbortController();
     backfillAbortRef.current = controller;
     const requestGen = backfillGenRef.current;
-    const seqGap = effectiveRoomSeq - prevTrackedSeq;
+    const fromSeq = prevTrackedSeq;
+    const seqGap = backfillTargetSeq - fromSeq;
     const limit = Math.min(
       BACKFILL_FETCH_LIMIT,
       Math.max(MAX_VISIBLE_ANOTHER_ME_ARRIVALS * 2, seqGap + 2),
     );
-    const targetSeq = effectiveRoomSeq;
+    const targetSeq = backfillTargetSeq;
     const targetTenantId = resolvedTenantId;
     const targetRoomId = anotherMeRoomId;
     const targetAgentActorId = agentActorId;
@@ -866,24 +1177,34 @@ export function useAnotherMeArrival({
         setState((previous) => {
           if (
             previous.scopeKey !== scopeKey ||
+            !previous.initialized ||
             scopeRef.current.here ||
             scopeRef.current.held
           ) {
             return previous;
           }
-          const currentWatermark = maxSeq(
+          const rtSeq = scopeRef.current.readThroughSeq;
+          const advancedRt =
+            rtSeq !== undefined &&
+            (previous.baselineReadThroughSeq === undefined ||
+              rtSeq > previous.baselineReadThroughSeq)
+              ? rtSeq
+              : undefined;
+          const minExclusiveSeq = maxSeq(
+            fromSeq,
             previous.baselineSeq,
-            previous.readSuppressedSeq,
-            scopeRef.current.readThroughSeq,
+            previous.suppressedSeq,
+            advancedRt,
           );
           const currentDismissed = new Set(previous.dismissedIds);
           const eligible = filterBackfillMessages(rawItems, {
             agentActorId: targetAgentActorId,
             dismissedSet: currentDismissed,
             maxRoomSeq: targetSeq,
+            minExclusiveSeq,
+            quietHoldWindow: previous.quietHoldWindow,
             roomId: targetRoomId,
             tenantId: targetTenantId,
-            watermarkSeq: currentWatermark,
           });
           if (eligible.length === 0) return previous;
           const nextQueued = mergeAnotherMeArrivalList(
@@ -916,37 +1237,44 @@ export function useAnotherMeArrival({
     candidateRoomSeq,
     candidateText,
     client,
-    dismissedSet,
     effectiveBackfillWatermarkSeq,
     effectiveRoomSeq,
-    hasRooms,
+    effectiveSuppressedSeq,
+    hasRoom,
     held,
     here,
-    latest?.author?.id,
+    latestCreatedAt,
     latestId,
+    latestMessageRoomSeq,
+    latestSuppressedByQuietBoundary,
     queryClient,
+    quietUntil,
     readThroughSeq,
     resolvedTenantId,
+    roomLatestSeq,
     scopeKey,
-    scoped.seenId,
+    scoped.initialized,
+    scoped.lastLatestId,
+    scoped.lastLatestMessageSeq,
     scoped.trackedSeq,
     unreadCount,
   ]);
 
   const arrivals = useMemo<readonly AnotherMeArrival[]>(() => {
-    if (held || here) return [];
+    if (!hasRoom || held || here) return [];
     const visibleQueued = scoped.queued.filter(
       (item) =>
         !dismissedSet.has(item.messageId) &&
-        (effectiveReadSuppressedSeq === undefined ||
+        (effectiveSuppressedSeq === undefined ||
           item.roomSeq === undefined ||
-          item.roomSeq > effectiveReadSuppressedSeq),
+          item.roomSeq > effectiveSuppressedSeq),
     );
     return mergeAnotherMeArrivals(visibleQueued, candidate);
   }, [
     candidate,
     dismissedSet,
-    effectiveReadSuppressedSeq,
+    effectiveSuppressedSeq,
+    hasRoom,
     held,
     here,
     scoped.queued,
@@ -972,19 +1300,75 @@ export function useAnotherMeArrival({
     [arrival?.messageId, scopeKey],
   );
 
+  // F4: Clearing all arrivals (bottom banner or multi-alert compact bar) aborts
+  // any in-flight backfill and advances the suppression watermark through the
+  // current room seq so delayed responses or evicted 4th+ cards never resurrect.
   const dismissAll = useCallback(() => {
-    const ids = arrivals.map((item) => item.messageId);
-    if (ids.length === 0) return;
+    cancelBackfill();
+    const arrivalMaxSeq = maxSeq(...arrivals.map((item) => item.roomSeq));
+    const watermarkTarget = maxSeq(
+      effectiveRoomSeq,
+      scoped.trackedSeq,
+      arrivalMaxSeq,
+    );
+    if (watermarkTarget !== undefined) {
+      lastBackfillRef.current = {
+        scopeKey,
+        seq: Math.max(
+          lastBackfillRef.current?.scopeKey === scopeKey
+            ? lastBackfillRef.current.seq
+            : 0,
+          watermarkTarget,
+        ),
+      };
+    }
+    const unsequencedIds = arrivals
+      .filter((item) => item.roomSeq === undefined)
+      .map((item) => item.messageId);
+    if (latestId && latestMessageRoomSeq === undefined) {
+      unsequencedIds.push(latestId);
+    }
     setState((previous) => {
       const current =
         previous.scopeKey === scopeKey ? previous : emptyScopeState(scopeKey);
+      const nextSuppressed = maxSeq(
+        current.suppressedSeq,
+        watermarkTarget,
+        ...current.queued.map((item) => item.roomSeq),
+      );
+      const nextTracked = maxSeq(current.trackedSeq, nextSuppressed);
+      const queuedUnsequenced = current.queued
+        .filter((item) => item.roomSeq === undefined)
+        .map((item) => item.messageId);
+      const nextDismissed = appendDismissedIds(current.dismissedIds, [
+        ...unsequencedIds,
+        ...queuedUnsequenced,
+      ]);
+      if (
+        current.queued.length === 0 &&
+        current.suppressedSeq === nextSuppressed &&
+        current.trackedSeq === nextTracked &&
+        nextDismissed === current.dismissedIds
+      ) {
+        return previous === current ? previous : current;
+      }
       return {
         ...current,
-        dismissedIds: appendDismissedIds(current.dismissedIds, ids),
+        dismissedIds: nextDismissed,
         queued: [],
+        suppressedSeq: nextSuppressed,
+        trackedSeq: nextTracked,
       };
     });
-  }, [arrivals, scopeKey]);
+  }, [
+    arrivals,
+    cancelBackfill,
+    effectiveRoomSeq,
+    latestId,
+    latestMessageRoomSeq,
+    scopeKey,
+    scoped.trackedSeq,
+  ]);
 
   return {
     announcement,

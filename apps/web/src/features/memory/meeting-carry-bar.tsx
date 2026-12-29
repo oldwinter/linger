@@ -52,6 +52,7 @@ export function MeetingCarryBar() {
     <section
       aria-label={t(m.meetingStillPlaying)}
       className="flex shrink-0 items-center gap-3 border-t border-app-border bg-app-surface px-3 py-2"
+      data-meeting-carry-bar=""
       key={meeting.meetingId}
     >
       {/* eslint-disable-next-line jsx-a11y/media-has-caption -- user-provided media has no caption track to reference */}

@@ -10,5 +10,9 @@ export const arrivalNotificationPositionMessages = defineMessages(
     bottomBanner: "Bottom banner",
     moreArrivals: "+{count} more",
     collapseArrivals: "Show fewer",
+    totalArrivalsOne: "1 alert",
+    totalArrivals: "{count} alerts",
+    expandArrivals: "Expand",
+    dismissAllArrivals: "Dismiss all {count} alerts",
   },
 );

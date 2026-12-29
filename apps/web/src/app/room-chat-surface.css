@@ -5140,8 +5140,13 @@ button.question-choice:focus-visible {
 }
 
 .another-me-arrived-floating[data-compact-entry="true"]
-  .another-me-arrived-card {
+  .another-me-arrived-card,
+.another-me-arrived-safe-slot .another-me-arrived-card {
   padding: 0 0.625rem;
+}
+
+.app-work-surface:has(> .another-me-arrived-safe-slot) > .app-page-card {
+  overflow-y: auto;
 }
 
 .another-me-arrived-card {
