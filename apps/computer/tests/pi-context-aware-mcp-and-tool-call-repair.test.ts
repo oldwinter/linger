@@ -1558,6 +1558,13 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       "<tool_call>See section [1]</tool_call>",
       "<tool_call>See {name}</tool_call>",
       '<tool_call>Don"t worry about [1]</tool_call>',
+      "<tool_call>Checked (call: read_file) and everything looks good.</tool_call>",
+      "<tool_call>Config (see read_file(path))</tool_call>",
+      "<tool_call>Verified (read_file(path))</tool_call>",
+      "<tool_call>Note: (call: read_file)</tool_call>",
+      "<tool_call>Config (`read_file`)</tool_call>",
+      "<tool_call>read_file(path) reads a file.</tool_call>",
+      "<tool_call>Status = ready and everything looks good.</tool_call>",
       "<tool_call>read(path=fixture.txt)",
       "<tool_call>read (path=fixture.txt)</tool_call>",
       "<tool_call>read (path=fixture.txt)",
@@ -1575,6 +1582,35 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
           { model: localQwen },
         ),
       ).toBeUndefined();
+    }
+
+    // R8: Missing channel pipes, XML-closes-before-analysis private blocks, and malformed multi-block argument tails.
+    for (const privWrappedTool of [
+      '<|channel>analysis<|message|><tool_call>{"name":"read","arguments":{"path":"a.ts"}}</tool_call><|end|>Visible',
+      '<channel|>analysis<message|><tool_call>{"name":"read","arguments":{"path":"a.ts"}}</tool_call><end|>Visible',
+      '<analysis|><tool_call>{"name":"read","arguments":{"path":"a.ts"}}</tool_call><|end|>Visible',
+      '<think><|analysis|>draft</think><tool_call>{"name":"read","arguments":{"path":"a.ts"}}</tool_call><|end|>Visible',
+    ]) {
+      const scanned = piMcp.extractRawToolCallBlocks(privWrappedTool);
+      expect(scanned.blocks).toEqual([]);
+      expect(scanned.malformed).toBe(false);
+    }
+    for (const malformedTail of [
+      '<tool_call>{"path":foo}</tool_call>TAIL"}</tool_call>',
+      '<tool_call>{"a":1}}</tool_call>TAIL"}</tool_call>',
+      '<tool_call>{"content":"say "hi}</tool_call>TAIL"}</tool_call>',
+    ]) {
+      const scanned = piMcp.extractRawToolCallBlocks(malformedTail);
+      expect(scanned.blocks).toHaveLength(1);
+      expect(scanned.blocks[0]?.raw).toContain("TAIL");
+    }
+    for (const multiBlockTail of [
+      '<tool_call>{"path":</tool_call>TAIL"} <tool_call>{"name":"read"}</tool_call>',
+      '<tool_call>{"name":"read","arguments":{"path":"a.ts"</tool_call>}}\n<tool_call>{"name":"read","arguments":{"path":"b.ts"}}</tool_call>',
+    ]) {
+      const scanned = piMcp.extractRawToolCallBlocks(multiBlockTail);
+      expect(scanned.blocks).toEqual([]);
+      expect(scanned.malformed).toBe(true);
     }
 
     for (const text of rejectedPayloads) {

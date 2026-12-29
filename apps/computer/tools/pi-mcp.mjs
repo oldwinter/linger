@@ -6220,6 +6220,29 @@ function readLineIndent(text, pos, limit) {
   return { nextPos: i, spaces, hasTab, steps: i - pos };
 }
 
+function parsePipeTokenBody(body) {
+  if (body.length < 2) return null;
+  const leadingPipe = body.startsWith("|");
+  const trailingPipe = body.endsWith("|");
+  if (!leadingPipe && !trailingPipe) return null;
+  const core = trimAsciiPipes(body);
+  if (core === "" || core.includes("|")) return null;
+  return { lowerCore: core.toLowerCase(), leadingPipe };
+}
+
+function matchOptionalHarmonyMessageAt(text, pos, limit) {
+  if (pos >= limit || text[pos] !== "<") return 0;
+  const end = Math.min(limit, pos + RAW_TOOL_CALL_ANGLE_LIMIT);
+  for (let k = pos + 1; k < end; k += 1) {
+    if (text[k] === ">") {
+      const parsed = parsePipeTokenBody(text.slice(pos + 1, k));
+      return parsed && parsed.lowerCore === "message" ? k + 1 - pos : 0;
+    }
+    if (!isNameCharCode(text.charCodeAt(k)) && text[k] !== "|") return 0;
+  }
+  return 0;
+}
+
 function readHarmonyChannelAfterHeader(text, pos, limit) {
   let i = pos;
   let steps = 0;
@@ -6239,26 +6262,36 @@ function readHarmonyChannelAfterHeader(text, pos, limit) {
     .slice(nameStart, Math.min(i, nameStart + 128))
     .toLowerCase();
   const isPrivate = name !== "" && name !== "final";
-  if (matchesAsciiCaseInsensitiveAt(text, i, "<|message|>")) {
-    steps += 11;
-    i += 11;
+  const msgLen = matchOptionalHarmonyMessageAt(text, i, limit);
+  if (msgLen > 0) {
+    steps += msgLen;
+    i += msgLen;
   }
   return { nextPos: i, isPrivate, steps };
 }
 
-function skipHarmonySuppressedChannel(text, pos, limit) {
+function skipUnifiedPrivateScopes(
+  text,
+  pos,
+  limit,
+  initialXmlTag,
+  initialChannelOpen,
+) {
   let i = pos;
   let steps = 0;
-  let channelOpen = true;
-  const xmlStack = [];
+  let channelOpen = initialChannelOpen;
+  const xmlStack = initialXmlTag ? [initialXmlTag] : [];
   let xmlMismatch = false;
-  while (i < limit) {
+
+  const isActive = () => channelOpen || xmlStack.length > 0 || xmlMismatch;
+
+  while (i < limit && isActive()) {
     steps += 1;
     if (text[i] !== "<") {
       i += 1;
       continue;
     }
-    if (i + 2 < limit && text[i + 1] === "/") {
+    if (i + 2 < limit && text[i + 1] === "/" && text[i + 2] !== "|") {
       let k = i + 2;
       while (
         k < limit &&
@@ -6268,24 +6301,31 @@ function skipHarmonySuppressedChannel(text, pos, limit) {
         steps += 1;
         k += 1;
       }
-      if (k < limit && text[k] === ">") {
+      let wsEnd = k;
+      while (
+        wsEnd < limit &&
+        wsEnd - i < RAW_TOOL_CALL_ANGLE_LIMIT &&
+        (text[wsEnd] === " " ||
+          text[wsEnd] === "\t" ||
+          text[wsEnd] === "\r" ||
+          text[wsEnd] === "\n")
+      ) {
+        steps += 1;
+        wsEnd += 1;
+      }
+      if (k > i + 2 && wsEnd < limit && text[wsEnd] === ">") {
         const closeName = text.slice(i + 2, k).toLowerCase();
         if (
           RAW_PRIVATE_BLOCK_TAGS.has(closeName) ||
           RAW_TOOL_BLOCK_TAGS.has(closeName)
         ) {
-          i = k + 1;
-          if (
-            !xmlMismatch &&
-            xmlStack.length > 0 &&
-            xmlStack[xmlStack.length - 1] === closeName
-          ) {
-            xmlStack.pop();
-            if (!channelOpen && xmlStack.length === 0) {
-              return { nextPos: i, steps };
+          i = wsEnd + 1;
+          if (!xmlMismatch && xmlStack.length > 0) {
+            if (xmlStack[xmlStack.length - 1] === closeName) {
+              xmlStack.pop();
+            } else {
+              xmlMismatch = true;
             }
-          } else if (xmlStack.length > 0) {
-            xmlMismatch = true;
           }
           continue;
         }
@@ -6301,53 +6341,47 @@ function skipHarmonySuppressedChannel(text, pos, limit) {
       k += 1;
     }
     if (k > i + 1 && k < limit && text[i + 1] !== "|") {
-      const nestedName = text.slice(i + 1, k).toLowerCase();
+      const rawBody = text.slice(i + 1, k);
       const nc = text[k];
-      if (
-        !nestedName.includes("|") &&
-        (RAW_PRIVATE_BLOCK_TAGS.has(nestedName) ||
-          RAW_TOOL_BLOCK_TAGS.has(nestedName)) &&
-        (nc === ">" ||
-          nc === " " ||
-          nc === "\t" ||
-          nc === "\n" ||
-          nc === "\r" ||
-          nc === "/")
-      ) {
-        const nestedHdr = scanTagHeaderClose(text, k, limit);
-        steps += nestedHdr.steps;
-        if (!nestedHdr.closed) return { nextPos: limit, steps };
-        if (!nestedHdr.selfClose) {
-          if (
-            xmlStack.length >= RAW_TOOL_CALL_PRIVATE_MAX_DEPTH ||
-            xmlMismatch
-          ) {
-            xmlMismatch = true;
-          } else {
-            xmlStack.push(nestedName);
+      if (!rawBody.includes("|")) {
+        const nestedName = rawBody.toLowerCase();
+        if (
+          (RAW_PRIVATE_BLOCK_TAGS.has(nestedName) ||
+            RAW_TOOL_BLOCK_TAGS.has(nestedName)) &&
+          (nc === ">" ||
+            nc === " " ||
+            nc === "\t" ||
+            nc === "\n" ||
+            nc === "\r" ||
+            nc === "/")
+        ) {
+          const nestedHdr = scanTagHeaderClose(text, k, limit);
+          steps += nestedHdr.steps;
+          if (!nestedHdr.closed) return { nextPos: limit, steps };
+          if (!nestedHdr.selfClose) {
+            if (
+              xmlStack.length >= RAW_TOOL_CALL_PRIVATE_MAX_DEPTH ||
+              xmlMismatch
+            ) {
+              xmlMismatch = true;
+            } else {
+              xmlStack.push(nestedName);
+            }
           }
+          i = nestedHdr.endPos;
+          continue;
         }
-        i = nestedHdr.endPos;
-        continue;
       }
     }
-    if (channelOpen && k < limit && text[k] === ">") {
-      const body = text.slice(i + 1, k);
-      const core = trimAsciiPipes(body);
-      if (
-        core !== "" &&
-        !core.includes("|") &&
-        (body.startsWith("|") || body.endsWith("|"))
-      ) {
-        const lowerCore = core.toLowerCase();
+    if (k < limit && text[k] === ">") {
+      const parsed = parsePipeTokenBody(text.slice(i + 1, k));
+      if (parsed) {
+        const { lowerCore } = parsed;
         if (
           lowerCore === "end" ||
           lowerCore === "return" ||
           lowerCore === "final"
         ) {
-          if (xmlStack.length === 0 && !xmlMismatch) {
-            return { nextPos: k + 1, steps };
-          }
           channelOpen = false;
           i = k + 1;
           continue;
@@ -6355,15 +6389,16 @@ function skipHarmonySuppressedChannel(text, pos, limit) {
         if (lowerCore === "channel") {
           const chan = readHarmonyChannelAfterHeader(text, k + 1, limit);
           steps += chan.steps;
-          if (!chan.isPrivate) {
-            if (xmlStack.length === 0 && !xmlMismatch) {
-              return { nextPos: chan.nextPos, steps };
-            }
-            channelOpen = false;
-            i = chan.nextPos;
-            continue;
-          }
+          channelOpen = chan.isPrivate;
           i = chan.nextPos;
+          continue;
+        }
+        if (
+          lowerCore !== "tool_call" &&
+          RAW_PRIVATE_DIRECT_TOKENS.has(lowerCore)
+        ) {
+          channelOpen = true;
+          i = k + 1;
           continue;
         }
       }
@@ -6372,7 +6407,7 @@ function skipHarmonySuppressedChannel(text, pos, limit) {
     }
     i += 1;
   }
-  return { nextPos: limit, steps };
+  return { nextPos: i, steps };
 }
 
 function scanTagHeaderClose(text, afterName, limit) {
@@ -6432,6 +6467,7 @@ function skipLeadingPrivateSpanAt(text, pos, limit) {
 
   if (
     body !== "" &&
+    !body.includes("|") &&
     RAW_PRIVATE_BLOCK_TAGS.has(lowerBody) &&
     (c === ">" ||
       c === " " ||
@@ -6445,97 +6481,26 @@ function skipLeadingPrivateSpanAt(text, pos, limit) {
     if (!hdr.closed || hdr.selfClose) {
       return { endPos: hdr.endPos, steps };
     }
-    let cursor = hdr.endPos;
-    const stack = [lowerBody];
-    let mismatch = false;
-    while (cursor < limit) {
-      steps += 1;
-      if (text[cursor] !== "<") {
-        cursor += 1;
-        continue;
-      }
-      if (cursor + 2 < limit && text[cursor + 1] === "/") {
-        let k = cursor + 2;
-        while (
-          k < limit &&
-          k - cursor < RAW_TOOL_CALL_ANGLE_LIMIT &&
-          isNameCharCode(text.charCodeAt(k))
-        ) {
-          steps += 1;
-          k += 1;
-        }
-        if (k < limit && text[k] === ">") {
-          const closeName = text.slice(cursor + 2, k).toLowerCase();
-          if (
-            RAW_PRIVATE_BLOCK_TAGS.has(closeName) ||
-            RAW_TOOL_BLOCK_TAGS.has(closeName)
-          ) {
-            cursor = k + 1;
-            if (
-              !mismatch &&
-              stack.length > 0 &&
-              stack[stack.length - 1] === closeName
-            ) {
-              stack.pop();
-              if (stack.length === 0) return { endPos: cursor, steps };
-            } else {
-              mismatch = true;
-            }
-            continue;
-          }
-        }
-      }
-      let k = cursor + 1;
-      while (
-        k < limit &&
-        k - cursor < RAW_TOOL_CALL_ANGLE_LIMIT - 1 &&
-        isNameCharCode(text.charCodeAt(k))
-      ) {
-        steps += 1;
-        k += 1;
-      }
-      if (k > cursor + 1 && k < limit) {
-        const nestedName = text.slice(cursor + 1, k).toLowerCase();
-        const nc = text[k];
-        if (
-          (RAW_PRIVATE_BLOCK_TAGS.has(nestedName) ||
-            RAW_TOOL_BLOCK_TAGS.has(nestedName)) &&
-          (nc === ">" ||
-            nc === " " ||
-            nc === "\t" ||
-            nc === "\n" ||
-            nc === "\r" ||
-            nc === "/")
-        ) {
-          const nestedHdr = scanTagHeaderClose(text, k, limit);
-          steps += nestedHdr.steps;
-          if (!nestedHdr.closed) return { endPos: limit, steps };
-          if (!nestedHdr.selfClose) {
-            if (stack.length >= RAW_TOOL_CALL_PRIVATE_MAX_DEPTH || mismatch) {
-              mismatch = true;
-            } else {
-              stack.push(nestedName);
-            }
-          }
-          cursor = nestedHdr.endPos;
-          continue;
-        }
-      }
-      cursor += 1;
-    }
-    return { endPos: limit, steps };
+    const sup = skipUnifiedPrivateScopes(
+      text,
+      hdr.endPos,
+      limit,
+      lowerBody,
+      false,
+    );
+    return { endPos: sup.nextPos, steps: steps + sup.steps };
   }
 
-  if (c === ">" && body.length >= 2 && body.startsWith("|")) {
-    const core = trimAsciiPipes(body);
-    if (core !== "" && !core.includes("|")) {
-      const lowerCore = core.toLowerCase();
+  if (c === ">") {
+    const parsed = parsePipeTokenBody(body);
+    if (parsed) {
+      const { lowerCore } = parsed;
       const cursor = j + 1;
       if (
-        (lowerCore === "end" ||
-          lowerCore === "return" ||
-          lowerCore === "final") &&
-        body.endsWith("|")
+        lowerCore === "end" ||
+        lowerCore === "return" ||
+        lowerCore === "final" ||
+        lowerCore === "message"
       ) {
         return { endPos: cursor, steps };
       }
@@ -6543,14 +6508,20 @@ function skipLeadingPrivateSpanAt(text, pos, limit) {
         const chan = readHarmonyChannelAfterHeader(text, cursor, limit);
         steps += chan.steps;
         if (!chan.isPrivate) return { endPos: chan.nextPos, steps };
-        const sup = skipHarmonySuppressedChannel(text, chan.nextPos, limit);
+        const sup = skipUnifiedPrivateScopes(
+          text,
+          chan.nextPos,
+          limit,
+          "",
+          true,
+        );
         return { endPos: sup.nextPos, steps: steps + sup.steps };
       }
       if (
         lowerCore !== "tool_call" &&
         RAW_PRIVATE_DIRECT_TOKENS.has(lowerCore)
       ) {
-        const sup = skipHarmonySuppressedChannel(text, cursor, limit);
+        const sup = skipUnifiedPrivateScopes(text, cursor, limit, "", true);
         return { endPos: sup.nextPos, steps: steps + sup.steps };
       }
     }
@@ -6810,6 +6781,125 @@ function unwrapOptionalInnerFenceBounds(text, start, end) {
   };
 }
 
+function spacedParenArgsLookStructuredBounds(text, start, end) {
+  let steps = 0;
+  let i = start;
+  while (
+    i < end &&
+    (text[i] === " " ||
+      text[i] === "\t" ||
+      text[i] === "\r" ||
+      text[i] === "\n")
+  ) {
+    steps += 1;
+    i += 1;
+  }
+  if (i >= end) return { matched: true, steps };
+  const fc = text[i];
+  if (fc === "{" || fc === "[") {
+    return { matched: true, steps: steps + 1 };
+  }
+  if (fc === '"' || fc === "'") {
+    let escaped = false;
+    for (let q = i + 1; q < end; q += 1) {
+      steps += 1;
+      if (escaped) escaped = false;
+      else if (text[q] === "\\") escaped = true;
+      else if (text[q] === fc) {
+        let r = q + 1;
+        while (
+          r < end &&
+          (text[r] === " " ||
+            text[r] === "\t" ||
+            text[r] === "\r" ||
+            text[r] === "\n")
+        ) {
+          steps += 1;
+          r += 1;
+        }
+        return { matched: r >= end || text[r] === ",", steps };
+      }
+    }
+    return { matched: true, steps };
+  }
+  if (!isPayloadIdentStartCode(text.charCodeAt(i))) {
+    return { matched: false, steps: steps + 1 };
+  }
+  let k = i + 1;
+  while (k < end && isPayloadIdentPartCode(text.charCodeAt(k))) {
+    steps += 1;
+    k += 1;
+  }
+  while (k < end && (text[k] === " " || text[k] === "\t")) {
+    steps += 1;
+    k += 1;
+  }
+  if (k >= end) return { matched: false, steps };
+  if (text[k] === "=") return { matched: true, steps: steps + 1 };
+  if (text[k] === ":") {
+    let v = k + 1;
+    while (v < end && (text[v] === " " || text[v] === "\t")) {
+      steps += 1;
+      v += 1;
+    }
+    if (v < end) {
+      const vc = text[v];
+      if (vc === '"' || vc === "'" || vc === "{" || vc === "[" || vc === "`") {
+        return { matched: true, steps: steps + 1 };
+      }
+    }
+  }
+  return { matched: false, steps };
+}
+
+function looksKvValueTailBounds(text, afterDelim, end) {
+  let steps = 1;
+  let v = afterDelim;
+  while (v < end && (text[v] === " " || text[v] === "\t")) {
+    steps += 1;
+    v += 1;
+  }
+  if (v >= end) return { matched: true, steps };
+  const vc = text[v];
+  if (vc === "(") return { matched: false, steps: steps + 1 };
+  if (vc === '"' || vc === "'" || vc === "{" || vc === "[" || vc === "`") {
+    return { matched: true, steps: steps + 1 };
+  }
+  let q = v;
+  while (q < end) {
+    steps += 1;
+    const qc = text[q];
+    if (
+      qc === " " ||
+      qc === "\t" ||
+      qc === "\r" ||
+      qc === "\n" ||
+      qc === "," ||
+      qc === ";"
+    ) {
+      break;
+    }
+    q += 1;
+  }
+  if (q > v) {
+    let r = q;
+    while (r < end && (text[r] === " " || text[r] === "\t")) {
+      steps += 1;
+      r += 1;
+    }
+    if (
+      r >= end ||
+      text[r] === "," ||
+      text[r] === ";" ||
+      text[r] === "\r" ||
+      text[r] === "\n"
+    ) {
+      return { matched: true, steps };
+    }
+  }
+  return { matched: false, steps };
+}
+
 function looksStructuredCallOrKvBounds(text, s, e) {
   let steps = 1;
   if (s >= e || !isPayloadIdentStartCode(text.charCodeAt(s))) {
@@ -6826,53 +6916,63 @@ function looksStructuredCallOrKvBounds(text, s, e) {
     p += 1;
   }
   if (p >= e) return { matched: false, steps };
-  if (text[p] === "(" || text[p] === "=") {
-    return { matched: true, steps: steps + 1 };
-  }
-  if (text[p] === ":") {
-    steps += 1;
-    let v = p + 1;
-    while (v < e && (text[v] === " " || text[v] === "\t")) {
+  if (text[p] === "(") {
+    const hasSpaceBeforeParen = p > k;
+    let depth = 1;
+    let quote = "";
+    let escaped = false;
+    let closeParen = -1;
+    for (let idx = p + 1; idx < e; idx += 1) {
       steps += 1;
-      v += 1;
-    }
-    if (v >= e) return { matched: true, steps };
-    const vc = text[v];
-    if (vc === '"' || vc === "'" || vc === "{" || vc === "[" || vc === "`") {
-      return { matched: true, steps: steps + 1 };
-    }
-    let q = v;
-    while (q < e) {
-      steps += 1;
-      const qc = text[q];
-      if (
-        qc === " " ||
-        qc === "\t" ||
-        qc === "\r" ||
-        qc === "\n" ||
-        qc === "," ||
-        qc === ";"
-      ) {
-        break;
+      const ch = text[idx];
+      if (quote !== "") {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === quote) quote = "";
+        continue;
       }
-      q += 1;
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "(") depth += 1;
+      else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          closeParen = idx;
+          break;
+        }
+      }
     }
-    if (q > v) {
-      let r = q;
+    if (closeParen === -1) {
+      if (!hasSpaceBeforeParen) return { matched: true, steps };
+      const argCheck = spacedParenArgsLookStructuredBounds(text, p + 1, e);
+      return { matched: argCheck.matched, steps: steps + argCheck.steps };
+    }
+    let r = closeParen + 1;
+    while (r < e && (text[r] === " " || text[r] === "\t")) {
+      steps += 1;
+      r += 1;
+    }
+    if (r < e && text[r] === ";") {
+      steps += 1;
+      r += 1;
       while (r < e && (text[r] === " " || text[r] === "\t")) {
         steps += 1;
         r += 1;
       }
-      if (
-        r >= e ||
-        text[r] === "," ||
-        text[r] === ";" ||
-        text[r] === "\r" ||
-        text[r] === "\n"
-      ) {
-        return { matched: true, steps };
-      }
     }
+    if (r < e) return { matched: false, steps };
+    if (hasSpaceBeforeParen) {
+      const argCheck = spacedParenArgsLookStructuredBounds(
+        text,
+        p + 1,
+        closeParen,
+      );
+      return { matched: argCheck.matched, steps: steps + argCheck.steps };
+    }
+    return { matched: true, steps };
+  }
+  if (text[p] === "=" || text[p] === ":") {
+    const kv = looksKvValueTailBounds(text, p + 1, e);
+    return { matched: kv.matched, steps: steps + kv.steps };
   }
   return { matched: false, steps };
 }
@@ -6960,6 +7060,359 @@ function payloadLooksToolAttemptBounds(text, start, end) {
   return { looksLikeAttempt: false, steps };
 }
 
+function isAllTurnSpaceSlice(text, start, end) {
+  let i = start;
+  while (i < end) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    const cp = text.codePointAt(i);
+    const w = cp !== undefined && cp > 0xffff ? 2 : 1;
+    if (!RAW_HARMONY_WS_OR_CF_RE.test(text.slice(i, i + w))) return false;
+    i += w;
+  }
+  return true;
+}
+
+class ToolJsonTracker {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.inString = false;
+    this.escaped = false;
+    this.inKeyString = false;
+    this.lastStringChar = "";
+    this.unquotedVal = false;
+    this.unquotedIsKey = false;
+    this.unquotedArrElem = false;
+    this.sawToken = false;
+    this.prevIdent = false;
+    this.rootBareKeyQuote = false;
+    this.depth = 0;
+    this.objMask = 0;
+    this.phase = 0; // 0:root, 1:expectKey, 2:expectColon, 3:expectVal, 4:inScalar, 5:afterVal, 6:topDone
+    this.scalarWord = "";
+    this.scalarIdx = 0;
+    this.numSawDigit = false;
+  }
+
+  topIsObj() {
+    return (
+      this.depth > 0 &&
+      this.depth <= 31 &&
+      (this.objMask & (1 << (this.depth - 1))) !== 0
+    );
+  }
+
+  setDoneOrAfter() {
+    this.phase = this.depth > 0 ? 5 : 6;
+  }
+
+  pushContainer(isObj) {
+    if (this.depth >= 0 && this.depth < 31) {
+      if (isObj) this.objMask |= 1 << this.depth;
+      else this.objMask &= ~(1 << this.depth);
+    }
+    this.depth += 1;
+    this.sawToken = true;
+    this.prevIdent = false;
+    this.phase = isObj ? 1 : 3;
+  }
+
+  popContainer() {
+    if (this.depth > 0) this.depth -= 1;
+    this.prevIdent = false;
+    this.setDoneOrAfter();
+  }
+
+  enterUnquoted(isKey, isArr) {
+    this.unquotedVal = true;
+    this.unquotedIsKey = isKey;
+    this.unquotedArrElem = isArr;
+    this.prevIdent = false;
+    this.scalarWord = "";
+    this.scalarIdx = 0;
+    this.numSawDigit = false;
+  }
+
+  scalarComplete() {
+    return this.scalarWord !== ""
+      ? this.scalarIdx === this.scalarWord.length
+      : this.numSawDigit;
+  }
+
+  needsAmbiguousClose() {
+    if (!this.sawToken) return false;
+    if (this.depth > 0 || this.unquotedVal) return true;
+    if (this.phase === 3 || this.phase === 2) return true;
+    if (this.phase === 4) return !this.scalarComplete();
+    return false;
+  }
+
+  onEnteredAmbiguousClose() {
+    if (
+      this.phase === 3 ||
+      this.phase === 2 ||
+      (this.phase === 4 && !this.scalarComplete())
+    ) {
+      this.enterUnquoted(false, false);
+    }
+  }
+
+  clearAfterAmbiguousCloseMatch() {
+    this.inString = false;
+    this.escaped = false;
+    this.inKeyString = false;
+    this.lastStringChar = "";
+    this.unquotedVal = false;
+    this.unquotedIsKey = false;
+    this.unquotedArrElem = false;
+    this.prevIdent = false;
+    if (
+      this.phase === 3 ||
+      this.phase === 2 ||
+      (this.phase === 4 && !this.scalarComplete())
+    ) {
+      this.setDoneOrAfter();
+    }
+    this.scalarWord = "";
+    this.scalarIdx = 0;
+    this.numSawDigit = false;
+  }
+
+  openStr(isKey) {
+    this.inString = true;
+    this.escaped = false;
+    this.inKeyString = isKey;
+    this.lastStringChar = "";
+    this.sawToken = true;
+    this.prevIdent = false;
+  }
+
+  advance(ch, code) {
+    if (this.inString) {
+      if (this.escaped) this.escaped = false;
+      else if (ch === "\\") this.escaped = true;
+      else if (ch === '"') {
+        this.inString = false;
+        this.prevIdent = false;
+        if (this.inKeyString) {
+          if (this.lastStringChar === "{") this.pushContainer(true);
+          else if (this.lastStringChar === "[") this.pushContainer(false);
+          else if (this.lastStringChar === ":") this.phase = 3;
+          else this.phase = 2;
+        } else {
+          this.setDoneOrAfter();
+        }
+        this.inKeyString = false;
+        this.lastStringChar = "";
+      } else {
+        this.lastStringChar = ch;
+      }
+      return;
+    }
+    if (this.unquotedVal) {
+      if (ch === '"') {
+        const isKey = this.unquotedIsKey;
+        this.unquotedVal = false;
+        this.unquotedIsKey = false;
+        this.unquotedArrElem = false;
+        this.prevIdent = false;
+        if (isKey) this.phase = 2;
+        else this.setDoneOrAfter();
+      } else if (ch === "}") {
+        if (this.unquotedIsKey && this.topIsObj()) {
+          this.unquotedVal = false;
+          this.unquotedIsKey = false;
+          this.popContainer();
+        } else {
+          this.unquotedArrElem = false;
+        }
+      } else if (ch === "]") {
+        if (this.unquotedArrElem && this.depth > 0 && !this.topIsObj()) {
+          this.unquotedVal = false;
+          this.unquotedArrElem = false;
+          this.popContainer();
+        }
+      } else if (ch === ":") {
+        if (this.unquotedIsKey && this.topIsObj()) {
+          this.unquotedVal = false;
+          this.unquotedIsKey = false;
+          this.phase = 3;
+        } else {
+          this.unquotedArrElem = false;
+        }
+      } else if (ch === "{" || ch === "[" || ch === "<" || ch === ">") {
+        this.unquotedArrElem = false;
+      }
+      return;
+    }
+    if (this.phase === 4) {
+      if (this.scalarWord !== "") {
+        if (
+          this.scalarIdx < this.scalarWord.length &&
+          ch === this.scalarWord[this.scalarIdx]
+        ) {
+          this.scalarIdx += 1;
+          return;
+        }
+      } else if (
+        (code >= 48 && code <= 57) ||
+        ch === "." ||
+        ch === "e" ||
+        ch === "E" ||
+        ch === "+" ||
+        ch === "-"
+      ) {
+        if (code >= 48 && code <= 57) this.numSawDigit = true;
+        return;
+      }
+      const ok = this.scalarComplete();
+      this.scalarWord = "";
+      this.scalarIdx = 0;
+      this.numSawDigit = false;
+      if (ch === '"') {
+        this.setDoneOrAfter();
+        return;
+      }
+      if (!ok) {
+        this.enterUnquoted(
+          false,
+          this.depth > 0 &&
+            !this.topIsObj() &&
+            ch !== "{" &&
+            ch !== "}" &&
+            ch !== ":" &&
+            ch !== "<",
+        );
+        return;
+      }
+      this.setDoneOrAfter();
+    }
+    if (code === 32 || code === 9 || code === 10 || code === 13) {
+      this.prevIdent = false;
+      return;
+    }
+    switch (this.phase) {
+      case 0:
+        if (ch === "{") {
+          this.rootBareKeyQuote = false;
+          this.pushContainer(true);
+        } else if (ch === "[") {
+          this.rootBareKeyQuote = false;
+          this.pushContainer(false);
+        } else if (ch === '"') {
+          if (!this.prevIdent) {
+            this.rootBareKeyQuote = false;
+            this.openStr(false);
+          } else {
+            this.rootBareKeyQuote = true;
+            this.prevIdent = false;
+          }
+        } else if (ch === ":") {
+          if (this.rootBareKeyQuote) {
+            this.rootBareKeyQuote = false;
+            this.pushContainer(true);
+            this.phase = 3;
+          }
+          this.prevIdent = false;
+        } else if (ch === "}" || ch === "]") {
+          this.rootBareKeyQuote = false;
+          if (this.sawToken) this.enterUnquoted(false, false);
+          this.prevIdent = false;
+        } else {
+          this.rootBareKeyQuote = false;
+          this.prevIdent = isNameCharCode(code);
+        }
+        break;
+      case 1:
+        if (ch === '"') this.openStr(true);
+        else if (ch === "}") {
+          if (this.topIsObj()) this.popContainer();
+          else this.enterUnquoted(false, false);
+        } else this.enterUnquoted(true, false);
+        break;
+      case 2:
+        if (ch === ":") {
+          this.phase = 3;
+          this.prevIdent = false;
+        } else this.enterUnquoted(false, false);
+        break;
+      case 3: {
+        const inArr = this.depth > 0 && !this.topIsObj();
+        if (ch === '"') this.openStr(false);
+        else if (ch === "{") this.pushContainer(true);
+        else if (ch === "[") this.pushContainer(false);
+        else if (ch === "]") {
+          if (inArr) this.popContainer();
+          else this.enterUnquoted(false, false);
+        } else if (ch === "t") {
+          this.phase = 4;
+          this.scalarWord = "true";
+          this.scalarIdx = 1;
+          this.numSawDigit = false;
+        } else if (ch === "f") {
+          this.phase = 4;
+          this.scalarWord = "false";
+          this.scalarIdx = 1;
+          this.numSawDigit = false;
+        } else if (ch === "n") {
+          this.phase = 4;
+          this.scalarWord = "null";
+          this.scalarIdx = 1;
+          this.numSawDigit = false;
+        } else if (ch === "-") {
+          this.phase = 4;
+          this.scalarWord = "";
+          this.scalarIdx = 0;
+          this.numSawDigit = false;
+        } else if (code >= 48 && code <= 57) {
+          this.phase = 4;
+          this.scalarWord = "";
+          this.scalarIdx = 0;
+          this.numSawDigit = true;
+        } else {
+          this.enterUnquoted(
+            false,
+            inArr && ch !== "}" && ch !== ":" && ch !== "<",
+          );
+        }
+        break;
+      }
+      case 5:
+        if (ch === ",") this.phase = this.topIsObj() ? 1 : 3;
+        else if (ch === "}") {
+          if (this.topIsObj()) this.popContainer();
+          else this.enterUnquoted(false, false);
+        } else if (ch === "]") {
+          if (!this.topIsObj()) this.popContainer();
+          else this.enterUnquoted(false, false);
+        } else if (ch === ":") {
+          if (this.topIsObj()) this.phase = 3;
+          else this.enterUnquoted(false, false);
+        } else this.enterUnquoted(false, false);
+        break;
+      case 6:
+        if (ch === "{") this.pushContainer(true);
+        else if (ch === "[") this.pushContainer(false);
+        else if (ch === ":") this.phase = 3;
+        else if (ch === ",") this.phase = 1;
+        else if (ch === "}" || ch === "]") this.enterUnquoted(false, false);
+        else if (ch === '"') {
+          if (!this.prevIdent) this.openStr(false);
+          else this.prevIdent = false;
+        } else this.prevIdent = isNameCharCode(code);
+        break;
+    }
+  }
+}
+
+const SHARED_TOOL_JSON_TRACKER = new ToolJsonTracker();
+
 function findTagBlockClose(
   text,
   contentStart,
@@ -6972,17 +7425,8 @@ function findTagBlockClose(
     limit,
     contentStart + maxBlockBytes + closeLower.length,
   );
-  let inString = false;
-  let escaped = false;
-  let inKeyString = false;
-  let lastStringChar = "";
-  let expectObjKey = false;
-  let objMask = 0;
-  let prevIdent = false;
-  let jsonDepth = 0;
-  let sawJsonToken = false;
-  let afterColon = false;
-  let unquotedVal = false;
+  const jm = SHARED_TOOL_JSON_TRACKER;
+  jm.reset();
   let ambiguousClose = -1;
   let fallbackClose = -1;
   let steps = 0;
@@ -6992,19 +7436,23 @@ function findTagBlockClose(
     steps += 1;
     const ch = text[i];
     if (ch === "<") {
-      if (!inString) {
+      if (!jm.inString) {
         if (
           i + closeLower.length <= limit &&
           matchesAsciiCaseInsensitiveAt(text, i, closeLower)
         ) {
-          if (jsonDepth === 0 && !afterColon && !unquotedVal) {
+          if (ambiguousClose === -1 && !jm.needsAmbiguousClose()) {
             return { closePos: i, nested: false, exceeded: false, steps };
           }
-          if (afterColon) unquotedVal = true;
+          if (ambiguousClose === -1) {
+            jm.onEnteredAmbiguousClose();
+          } else {
+            jm.clearAfterAmbiguousCloseMatch();
+            if (jm.depth === 0) {
+              return { closePos: i, nested: false, exceeded: false, steps };
+            }
+          }
           ambiguousClose = i;
-          afterColon = false;
-          expectObjKey = false;
-          prevIdent = false;
           utf8Bytes += closeLower.length;
           steps += closeLower.length - 1;
           i += closeLower.length - 1;
@@ -7014,7 +7462,10 @@ function findTagBlockClose(
           i + openLower.length <= limit &&
           matchesAsciiCaseInsensitiveAt(text, i, openLower)
         ) {
-          if (ambiguousClose !== -1) {
+          if (
+            ambiguousClose !== -1 &&
+            isAllTurnSpaceSlice(text, ambiguousClose + closeLower.length, i)
+          ) {
             return {
               closePos: ambiguousClose,
               nested: false,
@@ -7024,20 +7475,28 @@ function findTagBlockClose(
           }
           return { closePos: -1, nested: true, exceeded: false, steps };
         }
+        const innerPriv = skipLeadingPrivateSpanAt(text, i, charCap);
+        if (innerPriv) {
+          steps += innerPriv.steps;
+          const spanBytes = Buffer.byteLength(
+            text.slice(i, innerPriv.endPos),
+            "utf8",
+          );
+          utf8Bytes += spanBytes;
+          if (utf8Bytes > maxBlockBytes) {
+            return { closePos: -1, nested: false, exceeded: true, steps };
+          }
+          i = innerPriv.endPos - 1;
+          continue;
+        }
       } else if (ambiguousClose !== -1) {
         if (
           i + closeLower.length <= limit &&
           matchesAsciiCaseInsensitiveAt(text, i, closeLower)
         ) {
           ambiguousClose = i;
-          inString = false;
-          escaped = false;
-          inKeyString = false;
-          lastStringChar = "";
-          prevIdent = false;
-          afterColon = false;
-          unquotedVal = false;
-          if (jsonDepth === 0) {
+          jm.clearAfterAmbiguousCloseMatch();
+          if (jm.depth === 0) {
             return { closePos: i, nested: false, exceeded: false, steps };
           }
           utf8Bytes += closeLower.length;
@@ -7049,12 +7508,17 @@ function findTagBlockClose(
           i + openLower.length <= limit &&
           matchesAsciiCaseInsensitiveAt(text, i, openLower)
         ) {
-          return {
-            closePos: ambiguousClose,
-            nested: false,
-            exceeded: false,
-            steps,
-          };
+          if (
+            isAllTurnSpaceSlice(text, ambiguousClose + closeLower.length, i)
+          ) {
+            return {
+              closePos: ambiguousClose,
+              nested: false,
+              exceeded: false,
+              steps,
+            };
+          }
+          return { closePos: -1, nested: true, exceeded: false, steps };
         }
       } else if (
         fallbackClose === -1 &&
@@ -7084,86 +7548,7 @@ function findTagBlockClose(
     if (utf8Bytes > maxBlockBytes) {
       return { closePos: -1, nested: false, exceeded: true, steps };
     }
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') {
-        inString = false;
-        prevIdent = false;
-        if (inKeyString && lastStringChar === ":") {
-          afterColon = true;
-        }
-        inKeyString = false;
-        lastStringChar = "";
-      } else {
-        lastStringChar = ch;
-      }
-    } else if (unquotedVal) {
-      if (ch === '"') unquotedVal = false;
-      prevIdent = false;
-      afterColon = false;
-    } else if (ch === '"') {
-      if (!prevIdent) {
-        inString = true;
-        inKeyString = expectObjKey;
-        lastStringChar = "";
-        sawJsonToken = true;
-      }
-      expectObjKey = false;
-      prevIdent = false;
-      afterColon = false;
-    } else if (ch === "{") {
-      if (jsonDepth >= 0 && jsonDepth < 31) objMask |= 1 << jsonDepth;
-      jsonDepth += 1;
-      expectObjKey = true;
-      sawJsonToken = true;
-      prevIdent = false;
-      afterColon = false;
-    } else if (ch === "[") {
-      if (jsonDepth >= 0 && jsonDepth < 31) objMask &= ~(1 << jsonDepth);
-      jsonDepth += 1;
-      expectObjKey = false;
-      sawJsonToken = true;
-      prevIdent = false;
-      afterColon = false;
-    } else if (ch === "}" || ch === "]") {
-      const topIsObj =
-        jsonDepth > 0 &&
-        jsonDepth <= 31 &&
-        (objMask & (1 << (jsonDepth - 1))) !== 0;
-      const mismatch =
-        jsonDepth > 0 &&
-        jsonDepth <= 31 &&
-        ((ch === "}" && !topIsObj) || (ch === "]" && topIsObj));
-      if (afterColon || mismatch) {
-        unquotedVal = true;
-        afterColon = false;
-        expectObjKey = false;
-        prevIdent = false;
-        continue;
-      }
-      if (jsonDepth > 0) jsonDepth -= 1;
-      expectObjKey = false;
-      prevIdent = false;
-      afterColon = false;
-    } else if (ch === ",") {
-      expectObjKey =
-        jsonDepth > 0 &&
-        jsonDepth <= 31 &&
-        (objMask & (1 << (jsonDepth - 1))) !== 0;
-      prevIdent = false;
-      afterColon = false;
-    } else if (ch === ":") {
-      afterColon = sawJsonToken;
-      expectObjKey = false;
-      prevIdent = false;
-    } else if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-      prevIdent = false;
-    } else {
-      expectObjKey = false;
-      prevIdent = isNameCharCode(code);
-      afterColon = false;
-    }
+    jm.advance(ch, code);
   }
   if (fallbackClose !== -1 && ambiguousClose === -1) {
     const attempt = payloadLooksToolAttemptBounds(
@@ -7515,19 +7900,41 @@ export function extractRawToolCallBlocks(
       break;
     }
     if (i >= limit) break;
-    for (const delim of ["<|end|>", "<|return|>"]) {
-      if (matchesAsciiCaseInsensitiveAt(text, i, delim)) {
-        steps += delim.length;
-        i += delim.length;
-        while (
-          i < limit &&
-          (text[i] === " " ||
+    if (text[i] === "<") {
+      const endCap = Math.min(limit, i + RAW_TOOL_CALL_ANGLE_LIMIT);
+      let boundaryLen = 0;
+      for (let k = i + 1; k < endCap; k += 1) {
+        if (text[k] === ">") {
+          const parsed = parsePipeTokenBody(text.slice(i + 1, k));
+          if (
+            parsed &&
+            (parsed.lowerCore === "end" || parsed.lowerCore === "return")
+          ) {
+            boundaryLen = k + 1 - i;
+          }
+          break;
+        }
+        if (!isNameCharCode(text.charCodeAt(k)) && text[k] !== "|") break;
+      }
+      if (boundaryLen > 0) {
+        steps += boundaryLen;
+        i += boundaryLen;
+        while (i < limit) {
+          if (
+            text[i] === " " ||
             text[i] === "\t" ||
             text[i] === "\r" ||
-            text[i] === "\n")
-        ) {
-          steps += 1;
-          i += 1;
+            text[i] === "\n"
+          ) {
+            steps += 1;
+            i += 1;
+            continue;
+          }
+          const cp = text.codePointAt(i);
+          const w = cp !== undefined && cp > 0xffff ? 2 : 1;
+          if (!RAW_HARMONY_WS_OR_CF_RE.test(text.slice(i, i + w))) break;
+          steps += w;
+          i += w;
         }
         if (i < limit) return finish();
         break;
