@@ -192,9 +192,78 @@ function canonicalizeGallerySearchOwnerQuery(rawQuery: string): string {
 //   `window.history`) or by the active Router/Navigator instance for memory routers
 //   (keeping separate memory routers/tests strictly isolated and GC-clean).
 interface RouterCommittedLocationSnapshot {
+  readonly hash: string;
   readonly key: string;
   readonly pathname: string;
   readonly search: string;
+}
+
+interface DataRouterLocationLike {
+  readonly state: {
+    readonly historyAction: string;
+    readonly location: {
+      readonly hash: string;
+      readonly key: string;
+      readonly pathname: string;
+      readonly search: string;
+      readonly state: unknown;
+    };
+  };
+}
+
+function isLiveSelfStampOfCurrentLocation(
+  liveRouter: DataRouterLocationLike | null | undefined,
+  renderedLocation: {
+    readonly hash: string;
+    readonly key: string;
+    readonly pathname: string;
+    readonly search: string;
+  },
+  instanceToken: object,
+): boolean {
+  if (!liveRouter || liveRouter.state.historyAction !== "REPLACE") {
+    return false;
+  }
+  const pendingStamp = pendingSelfOwnerStamps.get(instanceToken);
+  if (!pendingStamp) return false;
+  const live = liveRouter.state.location;
+  return (
+    live.pathname === renderedLocation.pathname &&
+    live.search === renderedLocation.search &&
+    live.hash === renderedLocation.hash &&
+    readLocationSearchOwnerStampNonce(live.state) === pendingStamp.nonce
+  );
+}
+
+function isLiveRouterLocationSuperseded(
+  liveRouter: DataRouterLocationLike | null | undefined,
+  renderedLocation: {
+    readonly hash: string;
+    readonly key: string;
+    readonly pathname: string;
+    readonly search: string;
+  },
+  instanceToken?: object,
+): boolean {
+  if (!liveRouter) return false;
+  const live = liveRouter.state.location;
+  const differs =
+    live.key !== renderedLocation.key ||
+    live.pathname !== renderedLocation.pathname ||
+    live.search !== renderedLocation.search ||
+    live.hash !== renderedLocation.hash;
+  if (!differs) return false;
+  if (
+    instanceToken !== undefined &&
+    isLiveSelfStampOfCurrentLocation(
+      liveRouter,
+      renderedLocation,
+      instanceToken,
+    )
+  ) {
+    return false;
+  }
+  return true;
 }
 
 const claimedKeyedUrlSearchOwners = new Map<string, string>();
@@ -291,6 +360,7 @@ function ensureRouterFallbackCleanupSubscription(
     readonly state: {
       readonly historyAction: string;
       readonly location: {
+        readonly hash: string;
         readonly key: string;
         readonly pathname: string;
         readonly search: string;
@@ -300,6 +370,7 @@ function ensureRouterFallbackCleanupSubscription(
       fn: (state: {
         readonly historyAction: string;
         readonly location: {
+          readonly hash: string;
           readonly key: string;
           readonly pathname: string;
           readonly search: string;
@@ -314,6 +385,7 @@ function ensureRouterFallbackCleanupSubscription(
   }
   routerFallbackCleanupSubscriptions.add(router);
   let lastCommitted: RouterCommittedLocationSnapshot = {
+    hash: router.state.location.hash,
     key: router.state.location.key,
     pathname: router.state.location.pathname,
     search: router.state.location.search,
@@ -324,7 +396,8 @@ function ensureRouterFallbackCleanupSubscription(
     const locationChanged =
       nextLoc.key !== prev.key ||
       nextLoc.pathname !== prev.pathname ||
-      nextLoc.search !== prev.search;
+      nextLoc.search !== prev.search ||
+      nextLoc.hash !== prev.hash;
     if (!locationChanged) {
       return;
     }
@@ -343,6 +416,7 @@ function ensureRouterFallbackCleanupSubscription(
       }
     }
     lastCommitted = {
+      hash: nextLoc.hash,
       key: nextLoc.key,
       pathname: nextLoc.pathname,
       search: nextLoc.search,
@@ -529,92 +603,76 @@ export function LibraryGalleryView({
     rawStateOwner.query === canonicalUrlQuery
       ? rawStateOwner
       : null;
-  const liveRouterHistoryAction = dataRouterContext?.router.state.historyAction;
-  const liveRouterLocation = dataRouterContext?.router.state.location;
-  const pendingSelfStampSnapshot =
-    pendingSelfOwnerStamps.get(instanceToken) ?? null;
-  const liveRouterReplacedThisEntry =
-    liveRouterHistoryAction === "REPLACE" && liveRouterLocation !== undefined;
-  const liveRouterStateOwner =
-    canonicalUrlQuery &&
-    liveRouterLocation !== undefined &&
-    liveRouterLocation.pathname === location.pathname &&
-    liveRouterLocation.search === location.search &&
-    (liveRouterLocation.key === location.key ||
-      (liveRouterReplacedThisEntry &&
-        pendingSelfStampSnapshot !== null &&
-        readLocationSearchOwnerStampNonce(liveRouterLocation.state) ===
-          pendingSelfStampSnapshot.nonce))
-      ? readLocationSearchOwner(liveRouterLocation.state)
+  const liveRouter = dataRouterContext?.router ?? null;
+  const isLiveSelfStampMatch = isLiveSelfStampOfCurrentLocation(
+    liveRouter,
+    location,
+    instanceToken,
+  );
+  const isSupersededLocation = isLiveRouterLocationSuperseded(
+    liveRouter,
+    location,
+    instanceToken,
+  );
+  const liveSelfStampOwner =
+    canonicalUrlQuery && isLiveSelfStampMatch && liveRouter !== null
+      ? readLocationSearchOwner(liveRouter.state.location.state)
       : null;
   const effectiveStateOwner =
     stateOwner ??
-    (liveRouterStateOwner !== null &&
-    liveRouterStateOwner.query === canonicalUrlQuery
-      ? liveRouterStateOwner
+    (liveSelfStampOwner !== null &&
+    liveSelfStampOwner.query === canonicalUrlQuery
+      ? liveSelfStampOwner
       : null);
-  const pendingForeignClearSnapshot =
-    pendingForeignSearchClears.get(instanceToken) ?? null;
-  const liveRouterClearedQuery =
-    Boolean(canonicalUrlQuery) &&
-    liveRouterReplacedThisEntry &&
-    pendingForeignClearSnapshot !== null &&
-    pendingForeignClearSnapshot.entryKey === searchOwnershipEntryKey &&
-    liveRouterLocation.pathname === location.pathname &&
-    parseGalleryUrlState(new URLSearchParams(liveRouterLocation.search))
-      .query === "";
   const defaultOwnerFallbackScopeKey = resolveDefaultOwnerFallbackScopeKey(
     routerScopeKey,
     activeWindow,
   );
-  const fallbackOwnerMap = canonicalUrlQuery
-    ? getClaimedUrlSearchOwnerMap(defaultOwnerFallbackScopeKey, location.key)
-    : null;
+  const fallbackOwnerMap =
+    canonicalUrlQuery && !isSupersededLocation
+      ? getClaimedUrlSearchOwnerMap(defaultOwnerFallbackScopeKey, location.key)
+      : null;
   let isForeignUrlQuery = false;
   let ownerToStamp: GallerySearchOwner | null = null;
-  if (canonicalUrlQuery && fallbackOwnerMap !== null) {
-    if (liveRouterClearedQuery) {
-      isForeignUrlQuery = true;
+  if (canonicalUrlQuery && !isSupersededLocation && fallbackOwnerMap !== null) {
+    let owner: GallerySearchOwner | null = effectiveStateOwner;
+    if (owner !== null) {
       fallbackOwnerMap.delete(searchOwnershipEntryKey);
     } else {
-      let owner: GallerySearchOwner | null = effectiveStateOwner;
-      if (owner !== null) {
-        fallbackOwnerMap.delete(searchOwnershipEntryKey);
-      } else {
-        owner = readClaimedUrlSearchOwner(
+      owner = readClaimedUrlSearchOwner(
+        fallbackOwnerMap,
+        searchOwnershipEntryKey,
+      );
+      if (owner === null) {
+        owner = {
+          authScopeKey,
+          clientInstanceId: queryClientId,
+          query: canonicalUrlQuery,
+          tenantId,
+        };
+        writeClaimedUrlSearchOwner(
           fallbackOwnerMap,
           searchOwnershipEntryKey,
+          owner,
         );
-        if (owner === null) {
-          owner = {
-            authScopeKey,
-            clientInstanceId: queryClientId,
-            query: canonicalUrlQuery,
-            tenantId,
-          };
-          writeClaimedUrlSearchOwner(
-            fallbackOwnerMap,
-            searchOwnershipEntryKey,
-            owner,
-          );
-        }
-      }
-      const isAllowedOwner =
-        owner.clientInstanceId === queryClientId &&
-        owner.tenantId === tenantId &&
-        (owner.authScopeKey === authScopeKey ||
-          isDirectUnresolvedToFirstResolvedScope(
-            queryClient,
-            tenantId,
-            owner.authScopeKey,
-          ));
-      isForeignUrlQuery = !isAllowedOwner;
-      if (isAllowedOwner && effectiveStateOwner === null) {
-        ownerToStamp = owner;
       }
     }
+    const isAllowedOwner =
+      owner.clientInstanceId === queryClientId &&
+      owner.tenantId === tenantId &&
+      (owner.authScopeKey === authScopeKey ||
+        isDirectUnresolvedToFirstResolvedScope(
+          queryClient,
+          tenantId,
+          owner.authScopeKey,
+        ));
+    isForeignUrlQuery = !isAllowedOwner;
+    if (isAllowedOwner && effectiveStateOwner === null) {
+      ownerToStamp = owner;
+    }
   }
-  const effectiveUrlQuery = isForeignUrlQuery ? "" : canonicalUrlQuery;
+  const effectiveUrlQuery =
+    isForeignUrlQuery || isSupersededLocation ? "" : canonicalUrlQuery;
 
   // Draft search input preserves typed text across cold unresolved -> first
   // resolved hydration and nonce-matched self-triggered owner stamps, and
@@ -842,6 +900,9 @@ export function LibraryGalleryView({
 
   const updateUrlState = useCallback(
     (patch: Partial<GalleryUrlState>) => {
+      if (isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)) {
+        return;
+      }
       const currentUrl = parseGalleryUrlState(searchParams);
       const nextUrl: GalleryUrlState = { ...currentUrl, ...patch };
       const canonicalParams = buildGallerySearchParams(searchParams, nextUrl);
@@ -871,7 +932,9 @@ export function LibraryGalleryView({
     },
     [
       authScopeKey,
-      location.state,
+      instanceToken,
+      liveRouter,
+      location,
       queryClientId,
       searchParams,
       setSearchParams,
@@ -901,9 +964,10 @@ export function LibraryGalleryView({
 
   // Consume any pending self-stamp nonce, foreign-clear record, and dispatched-stamp
   // dedup record once the target location commits (or if a different navigation
-  // supersedes them). Releasing fallback entries on committed self-stamps, in-place
-  // replaces, and committed foreign clears guarantees normal stamped navigation
-  // occupies 0 fallback slots while genuinely interrupted entries remain protected.
+  // supersedes them). For DataRouters, the router-lifecycle subscriber handles
+  // exact per-transition REPLACE reclamation so batched PUSH + REPLACE never
+  // deletes a still-reachable PUSH source; here we only delete on nonce-confirmed
+  // self-stamps (or non-DataRouter REPLACE).
   const hasStateOwner = stateOwner !== null;
   useLayoutEffect(() => {
     const pending = pendingSelfOwnerStamps.get(instanceToken);
@@ -915,7 +979,8 @@ export function LibraryGalleryView({
     ) {
       if (
         isSelfOwnerStampTransition ||
-        (navigationType === "REPLACE" &&
+        (liveRouter === null &&
+          navigationType === "REPLACE" &&
           pending.sourceNavigationIdentity !== navigationIdentity)
       ) {
         pending.sourceFallbackMap.delete(pending.sourceOwnershipEntryKey);
@@ -925,6 +990,7 @@ export function LibraryGalleryView({
     const pendingClear = pendingForeignSearchClears.get(instanceToken);
     if (pendingClear && !isForeignUrlQuery) {
       if (
+        liveRouter === null &&
         canonicalUrlQuery === "" &&
         navigationType === "REPLACE" &&
         location.pathname === pendingClear.pathname
@@ -946,6 +1012,7 @@ export function LibraryGalleryView({
     instanceToken,
     isForeignUrlQuery,
     isSelfOwnerStampTransition,
+    liveRouter,
     location.pathname,
     navigationIdentity,
     navigationType,
@@ -963,6 +1030,7 @@ export function LibraryGalleryView({
   const stampOwnerTenantId = ownerToStamp?.tenantId ?? null;
   useLayoutEffect(() => {
     if (
+      isLiveRouterLocationSuperseded(liveRouter, location) ||
       fallbackOwnerMap === null ||
       stampOwnerAuthScopeKey === null ||
       stampOwnerClientInstanceId === null ||
@@ -1014,7 +1082,7 @@ export function LibraryGalleryView({
     );
     const releaseIfStampCommitted = () => {
       const committedState =
-        dataRouterContext?.router.state.location.state ??
+        liveRouter?.state.location.state ??
         (activeWindow
           ? (
               activeWindow.history.state as {
@@ -1030,14 +1098,10 @@ export function LibraryGalleryView({
     void Promise.resolve(navResult).then(releaseIfStampCommitted);
   }, [
     activeWindow,
-    dataRouterContext,
     fallbackOwnerMap,
     instanceToken,
-    location.hash,
-    location.key,
-    location.pathname,
-    location.search,
-    location.state,
+    liveRouter,
+    location,
     navigate,
     navigationIdentity,
     pathSearchHash,
@@ -1052,7 +1116,10 @@ export function LibraryGalleryView({
   // Clear any foreign cross-scope `q` param from the URL once the replacement
   // scope commits (filters already suppressed it synchronously during render).
   useLayoutEffect(() => {
-    if (isForeignUrlQuery && !liveRouterClearedQuery) {
+    if (
+      isForeignUrlQuery &&
+      !isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)
+    ) {
       if (fallbackOwnerMap !== null) {
         pendingForeignSearchClears.set(instanceToken, {
           entryKey: searchOwnershipEntryKey,
@@ -1062,7 +1129,7 @@ export function LibraryGalleryView({
       }
       latestUpdateUrlStateRef.current({ query: "" });
       if (fallbackOwnerMap !== null) {
-        const liveState = dataRouterContext?.router.state;
+        const liveState = liveRouter?.state;
         const liveLocation = liveState?.location;
         if (
           liveState?.historyAction === "REPLACE" &&
@@ -1076,12 +1143,11 @@ export function LibraryGalleryView({
       }
     }
   }, [
-    dataRouterContext,
     fallbackOwnerMap,
     instanceToken,
     isForeignUrlQuery,
-    liveRouterClearedQuery,
-    location.pathname,
+    liveRouter,
+    location,
     navigationIdentity,
     searchOwnershipEntryKey,
     sessionKey,
@@ -1090,6 +1156,9 @@ export function LibraryGalleryView({
   // Schedule debounced search updates declaratively so a pending draft typed
   // before cold /v0/me hydration cleanly reschedules after first hydration.
   useEffect(() => {
+    if (isSupersededLocation) {
+      return;
+    }
     const canonicalDraftQuery =
       canonicalizeGallerySearchOwnerQuery(searchDraft);
     if (canonicalDraftQuery === effectiveUrlQuery) {
@@ -1109,6 +1178,7 @@ export function LibraryGalleryView({
     authScopeKey,
     clearPendingSearchTimer,
     effectiveUrlQuery,
+    isSupersededLocation,
     navigationIdentity,
     searchDraft,
     sessionKey,
