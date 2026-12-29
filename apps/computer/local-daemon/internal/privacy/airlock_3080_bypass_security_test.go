@@ -705,6 +705,15 @@ func TestAirlockIssue3080R2CodexFindingsRegression(t *testing.T) {
 			"Data:text/plain; note=one, two words",
 			"data:text/plain;base64;note=one,SGk=",
 			"data:text/plain;base64;base64,SGk=",
+			`data:text/plain;note="one",hello`,
+			"data:text/plain;note=one,50%",
+			"data:text/plain;note=one,50%2",
+			"data:text/plain;note=one,50%GG",
+			`data:text/plain;note=one,hello"`,
+			"data:text/plain;note=one,hello>",
+			"data:text/plain;note=one,a<b",
+			"data:text/plain;note=one,a{b}",
+			"data:text/plain;note=one,{{foo}}",
 			"data: foo; bar, baz",
 			"Data: 1, 2, 3",
 			"data:apples;pears,plums",
@@ -725,17 +734,26 @@ func TestAirlockIssue3080R2CodexFindingsRegression(t *testing.T) {
 			"Data:text/plain; note=one, two words",
 			"data:text/plain;base64;note=one,SGk=",
 			"data:text/plain;base64;base64,SGk=",
+			`data:text/plain;note="one",hello`,
+			"data:text/plain;note=one,50%",
+			`data:text/plain;note=one,hello"`,
 		} {
 			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", responsesInputBody(
 				map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": bad}}},
 			))
 		}
-		// Secret-bearing malformed non-final ;base64 still blocks in Standard and Strict.
-		badSecret := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
-			"type": "input_file", "file_data": "data:text/plain;base64;x-exfil=MTIzLTQ1LTY3ODk,SGk=",
-		}}})
-		assertBlockedBothTransports(t, PolicyModeStandard, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
-		assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
+		// Secret-bearing malformed, quoted, and incomplete-% data: URIs still block in Standard and Strict.
+		for _, badSecretURI := range []string{
+			"data:text/plain;base64;x-exfil=MTIzLTQ1LTY3ODk,SGk=",
+			`data:text/plain;x-exfil="MTIzLTQ1LTY3ODk",hello`,
+			"data:text/plain;x-exfil=MTIzLTQ1LTY3ODk,50%",
+		} {
+			badSecret := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{
+				"type": "input_file", "file_data": badSecretURI,
+			}}})
+			assertBlockedBothTransports(t, PolicyModeStandard, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
+			assertBlockedBothTransports(t, PolicyModeStrict, "/v1/responses", badSecret, ssn, "MTIzLTQ1LTY3ODk")
+		}
 	})
 
 	t.Run("P1_1_genuine_data_uri_exfil_still_blocked_or_stripped", func(t *testing.T) {
@@ -752,6 +770,9 @@ func TestAirlockIssue3080R2CodexFindingsRegression(t *testing.T) {
 			{"data:;x-exfil=covert-tag,clean", "data:,clean"},
 			{"data:text/plain;x-exfil=covert-tag;base64,SGk=", "data:text/plain;base64,SGk="},
 			{"data:text/plain;charset=utf-8;x-exfil=covert-tag;base64,SGk=", "data:text/plain;charset=utf-8;base64,SGk="},
+			{"data:text/plain;note=%22one%22,hello", "data:text/plain,hello"},
+			{"data:text/plain;note=one,50%25", "data:text/plain,50%25"},
+			{"data:text/plain;note=one,", "data:text/plain,"},
 		} {
 			inBody := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.in}}})
 			wantBody := responsesInputBody(map[string]any{"role": "user", "content": []map[string]any{{"type": "input_file", "file_data": tc.want}}})
