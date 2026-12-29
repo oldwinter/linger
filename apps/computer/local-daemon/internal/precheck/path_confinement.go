@@ -134,7 +134,20 @@ func confineRelativeToEffectiveDir(resolvedRoot, effectiveDir, rawPath string) (
 	if baseRel != "." {
 		joinedRel = filepath.Join(baseRel, trimmed)
 	}
-	return ConfinePath(resolvedRoot, joinedRel)
+	confined, err := ConfinePath(resolvedRoot, joinedRel)
+	if err != nil {
+		return "", err
+	}
+	if rawPath != trimmed {
+		joinedRaw := rawPath
+		if baseRel != "." {
+			joinedRaw = filepath.Join(baseRel, rawPath)
+		}
+		if _, rawErr := ConfinePath(resolvedRoot, joinedRaw); rawErr != nil {
+			return "", rawErr
+		}
+	}
+	return confined, nil
 }
 
 // extractGitLSFilesExcludeShortArg parses git ls-files short-option tokens
