@@ -104,49 +104,55 @@ func makeSortedSlice(items []string) []string {
 }
 
 type airlockTraceStep struct {
-	Action              string              `json:"action"`
-	Session             string              `json:"session,omitempty"`
-	Target              string              `json:"target,omitempty"`
-	Kind                string              `json:"kind,omitempty"`
-	Defect              string              `json:"defect,omitempty"`
-	Secret              string              `json:"secret,omitempty"`
-	Opaque              string              `json:"opaque,omitempty"`
-	Choice              string              `json:"choice,omitempty"`
-	EchoKey             string              `json:"echoKey,omitempty"`
-	CaptureKind         string              `json:"captureKind,omitempty"`
-	CleanEOF            *bool               `json:"cleanEOF,omitempty"`
-	FlushDirectTok      *bool               `json:"flushDirectTok,omitempty"`
-	PolicyMode          string              `json:"policyMode"`
-	OrgLocked           bool                `json:"orgLocked"`
-	OrgDisallowOverride bool                `json:"orgDisallowOverride"`
-	DowngradeAttempted  bool                `json:"downgradeAttempted"`
-	VaultState          map[string]string   `json:"vaultState"`
-	VaultKeys           map[string][]string `json:"vaultKeys"`
-	OpaqueTokState      map[string]string   `json:"opaqueTokState"`
-	OpaqueTokSet        map[string][]string `json:"opaqueTokSet"`
-	ReqCount            int                 `json:"reqCount"`
-	ReqPhase            string              `json:"reqPhase"`
-	ReqSession          string              `json:"reqSession"`
-	ReqKind             string              `json:"reqKind"`
-	ReqDefect           string              `json:"reqDefect"`
-	ReqSecret           string              `json:"reqSecret"`
-	ReqOpaque           string              `json:"reqOpaque"`
-	ScanDone            bool                `json:"scanDone"`
-	RewrittenClean      bool                `json:"rewrittenClean"`
-	WireHasRawSecret    bool                `json:"wireHasRawSecret"`
-	OpaqueValidated     bool                `json:"opaqueValidated"`
-	ResolverInvoked     bool                `json:"resolverInvoked"`
-	ResolverChoice      string              `json:"resolverChoice"`
-	UpstreamCount       int                 `json:"upstreamCount"`
-	UpstreamHasRaw      bool                `json:"upstreamHasRawSecret"`
-	SsePending          string              `json:"ssePending"`
-	SseOpaquePending    string              `json:"sseOpaquePending"`
-	SseLastOutput       string              `json:"sseLastOutput"`
-	LastRehydratedFrom  string              `json:"lastRehydratedFrom"`
-	LastRehydratedKey   string              `json:"lastRehydratedKey"`
-	LastCapturedToken   string              `json:"lastCapturedToken"`
-	LastEchoKind        string              `json:"lastEchoKind"`
-	LastOutcome         string              `json:"lastOutcome"`
+	Action              string   `json:"action"`
+	Session             string   `json:"session,omitempty"`
+	Target              string   `json:"target,omitempty"`
+	Kind                string   `json:"kind,omitempty"`
+	Protocol            string   `json:"protocol,omitempty"`
+	Defect              string   `json:"defect,omitempty"`
+	Secret              string   `json:"secret,omitempty"`
+	Opaque              string   `json:"opaque,omitempty"`
+	Choice              string   `json:"choice,omitempty"`
+	EchoKey             string   `json:"echoKey,omitempty"`
+	CaptureKind         string   `json:"captureKind,omitempty"`
+	CleanEOF            *bool    `json:"cleanEOF,omitempty"`
+	FlushDirectTok      *bool    `json:"flushDirectTok,omitempty"`
+	PolicyMode          string   `json:"policyMode"`
+	OrgLocked           bool     `json:"orgLocked"`
+	OrgDisallowOverride bool     `json:"orgDisallowOverride"`
+	DowngradeAttempted  bool     `json:"downgradeAttempted"`
+	VaultStateS1        string   `json:"vaultStateS1"`
+	VaultStateS2        string   `json:"vaultStateS2"`
+	VaultKeysS1         []string `json:"vaultKeysS1"`
+	VaultKeysS2         []string `json:"vaultKeysS2"`
+	OpaqueTokStateS1    string   `json:"opaqueTokStateS1"`
+	OpaqueTokStateS2    string   `json:"opaqueTokStateS2"`
+	OpaqueTokSetS1      []string `json:"opaqueTokSetS1"`
+	OpaqueTokSetS2      []string `json:"opaqueTokSetS2"`
+	ReqCount            int      `json:"reqCount"`
+	ReqPhase            string   `json:"reqPhase"`
+	ReqSession          string   `json:"reqSession"`
+	ReqKind             string   `json:"reqKind"`
+	ReqProtocol         string   `json:"reqProtocol"`
+	ReqDefect           string   `json:"reqDefect"`
+	ReqSecret           string   `json:"reqSecret"`
+	ReqOpaque           string   `json:"reqOpaque"`
+	ScanDone            bool     `json:"scanDone"`
+	RewrittenClean      bool     `json:"rewrittenClean"`
+	WireHasRawSecret    bool     `json:"wireHasRawSecret"`
+	OpaqueValidated     bool     `json:"opaqueValidated"`
+	ResolverInvoked     bool     `json:"resolverInvoked"`
+	ResolverChoice      string   `json:"resolverChoice"`
+	UpstreamCount       int      `json:"upstreamCount"`
+	UpstreamHasRaw      bool     `json:"upstreamHasRawSecret"`
+	SsePending          string   `json:"ssePending"`
+	SseOpaquePending    string   `json:"sseOpaquePending"`
+	SseLastOutput       string   `json:"sseLastOutput"`
+	LastRehydratedFrom  string   `json:"lastRehydratedFrom"`
+	LastRehydratedKey   string   `json:"lastRehydratedKey"`
+	LastCapturedToken   string   `json:"lastCapturedToken"`
+	LastEchoKind        string   `json:"lastEchoKind"`
+	LastOutcome         string   `json:"lastOutcome"`
 }
 
 type airlockSnapshot struct {
@@ -155,11 +161,19 @@ type airlockSnapshot struct {
 	orgDisallowOverride bool
 	vaultState          map[string]string
 	vaultKeys           map[string][]string
+	vaultAccessSeq      uint64
 	opaqueTokState      map[string]string
 	opaqueTokSet        map[string][]string
+	opaqueLastKind      map[string]string
 	opaqueAccessSeq     uint64
 	upstreamCount       int
 	upstreamHasRaw      bool
+}
+
+type upstreamSentResp struct {
+	status      int
+	contentType string
+	body        string
 }
 
 type upstreamArrival struct {
@@ -256,6 +270,7 @@ func (a *formalAuditObserver) take() []AuditRecord {
 type resolverEvent struct {
 	sessionID string
 	decision  PolicyDecision
+	rawChoice DecisionChoice
 	choice    string
 	snap      airlockSnapshot
 }
@@ -263,14 +278,19 @@ type resolverEvent struct {
 type activeReqRuntime struct {
 	mu               sync.Mutex
 	plan             airlockReqPlan
+	usingHandler     bool
+	resolveChoiceFn  func(context.Context, string, PolicyDecision) DecisionChoice
 	bodyDrained      atomic.Bool
 	scanObserved     bool
+	scanSnap         airlockSnapshot
 	resolverObserved bool
 	resolverChoice   string
 	readyObserved    bool
 	readySnap        airlockSnapshot
 	trailerChecks    atomic.Int32
 	upstreamObserved atomic.Bool
+	upstreamWireBody string
+	upstreamSent     upstreamSentResp
 	readyToSendCh    chan struct{}
 	readyResumeCh    chan struct{}
 	readyDoneOnce    sync.Once
@@ -281,6 +301,18 @@ type activeReqRuntime struct {
 	resolveResume    chan struct{}
 	resolveOnce      sync.Once
 	cancelCtx        context.CancelFunc
+}
+
+func (rt *activeReqRuntime) recordUpstreamSent(status int, ct, body string) {
+	rt.mu.Lock()
+	rt.upstreamSent = upstreamSentResp{status: status, contentType: ct, body: body}
+	rt.mu.Unlock()
+}
+
+func (rt *activeReqRuntime) getUpstreamSent() upstreamSentResp {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.upstreamSent
 }
 
 func (rt *activeReqRuntime) releaseAll() {
@@ -333,6 +365,7 @@ type airlockTraceHarness struct {
 	reqPhase           string
 	reqSession         string
 	reqKind            string
+	reqProtocol        string
 	reqDefect          string
 	reqSecret          string
 	reqOpaque          string
@@ -363,6 +396,7 @@ func newAirlockTraceHarness(t *testing.T, orgDisallowOverride bool) *airlockTrac
 		reqPhase:           "idle",
 		reqSession:         "none",
 		reqKind:            "none",
+		reqProtocol:        "none",
 		reqDefect:          "none",
 		reqSecret:          "none",
 		reqOpaque:          "none",
@@ -440,7 +474,7 @@ func (h *airlockTraceHarness) vaultClock() time.Time {
 	h.mu.Lock()
 	act := h.active
 	h.mu.Unlock()
-	if act == nil || !act.plan.useHandler || act.upstreamObserved.Load() {
+	if act == nil || !act.usingHandler || act.upstreamObserved.Load() {
 		return now
 	}
 	act.mu.Lock()
@@ -500,6 +534,9 @@ func (h *airlockTraceHarness) onClassifierObserve(ctx context.Context, _ string)
 	act.mu.Unlock()
 
 	snap := h.captureSnapshot()
+	act.mu.Lock()
+	act.scanSnap = snap
+	act.mu.Unlock()
 	select {
 	case act.scanCh <- snap:
 	case <-ctx.Done():
@@ -511,6 +548,8 @@ func (h *airlockTraceHarness) onClassifierObserve(ctx context.Context, _ string)
 	}
 }
 
+// onDecisionResolve invokes the configured resolver callback, observes the actual
+// DecisionChoice returned to Airlock, and forwards that exact choice unchanged.
 func (h *airlockTraceHarness) onDecisionResolve(ctx context.Context, sessionID string, decision PolicyDecision) DecisionChoice {
 	h.mu.Lock()
 	act := h.active
@@ -518,10 +557,14 @@ func (h *airlockTraceHarness) onDecisionResolve(ctx context.Context, sessionID s
 	if act == nil {
 		return DecisionAbort
 	}
-	ch := act.plan.decisionChoice
+	var ch DecisionChoice
+	if act.resolveChoiceFn != nil {
+		ch = act.resolveChoiceFn(ctx, sessionID, decision)
+	}
 	ev := resolverEvent{
 		sessionID: sessionID,
 		decision:  decision,
+		rawChoice: ch,
 		choice:    resolverChoiceName(ch),
 		snap:      h.captureSnapshot(),
 	}
@@ -550,6 +593,7 @@ func (h *airlockTraceHarness) captureSnapshotAt(now time.Time, opaqueLockHeld bo
 	vs := map[string]string{"s1": "empty", "s2": "empty"}
 	vk := map[string][]string{"s1": {}, "s2": {}}
 	h.vault.mu.RLock()
+	vaultSeq := h.vault.accessSeq
 	for _, s := range []string{"s1", "s2"} {
 		sess := h.vault.sessions[s]
 		if sess == nil || len(sess.placeholderToElem) == 0 {
@@ -588,6 +632,7 @@ func (h *airlockTraceHarness) captureSnapshotAt(now time.Time, opaqueLockHeld bo
 
 	ot := map[string]string{"s1": "none", "s2": "none"}
 	okMap := map[string][]string{"s1": {}, "s2": {}}
+	lastKind := map[string]string{"s1": "none", "s2": "none"}
 	if !opaqueLockHeld {
 		h.vault.opaqueTokens.mu.Lock()
 	}
@@ -626,6 +671,16 @@ func (h *airlockTraceHarness) captureSnapshotAt(now time.Time, opaqueLockHeld bo
 			h.t.Errorf("CRITICAL: opaqueTokenStore[%s] has %d digests, only %d matched expected session digests", s, len(sess.tokens), matched)
 		}
 		okMap[s] = makeSortedSlice(kinds)
+		if back := sess.lru.Back(); back != nil {
+			if d, ok := back.Value.(opaqueTokenDigest); ok {
+				switch d {
+				case dRedacted, dEncrypted, dThought:
+					lastKind[s] = "k1"
+				case dSig:
+					lastKind[s] = "k2"
+				}
+			}
+		}
 	}
 	if !opaqueLockHeld {
 		h.vault.opaqueTokens.mu.Unlock()
@@ -637,28 +692,25 @@ func (h *airlockTraceHarness) captureSnapshotAt(now time.Time, opaqueLockHeld bo
 		orgDisallowOverride: h.policy.DisallowCloudOverride(),
 		vaultState:          vs,
 		vaultKeys:           vk,
+		vaultAccessSeq:      vaultSeq,
 		opaqueTokState:      ot,
 		opaqueTokSet:        okMap,
+		opaqueLastKind:      lastKind,
 		opaqueAccessSeq:     accessSeq,
 		upstreamCount:       int(h.upstreamCount.Load()),
 		upstreamHasRaw:      h.upstreamHasRaw.Load(),
 	}
 }
 
-func cloneStringMap(m map[string]string) map[string]string {
-	out := make(map[string]string, len(m))
-	for k, v := range m {
-		out[k] = v
+func observeCapturedTokenKind(preSeq uint64, postSnap airlockSnapshot, session string) string {
+	if postSnap.opaqueAccessSeq <= preSeq || postSnap.opaqueTokState[session] != "live" {
+		return "none"
 	}
-	return out
-}
-
-func cloneSetMap(m map[string][]string) map[string][]string {
-	out := make(map[string][]string, len(m))
-	for k, v := range m {
-		out[k] = makeSortedSlice(v)
+	k := postSnap.opaqueLastKind[session]
+	if k == "" {
+		return "none"
 	}
-	return out
+	return k
 }
 
 func (h *airlockTraceHarness) clearStepWitnesses() {
@@ -675,14 +727,19 @@ func (h *airlockTraceHarness) recordStep(step airlockTraceStep, snap airlockSnap
 	step.OrgLocked = snap.orgLocked
 	step.OrgDisallowOverride = snap.orgDisallowOverride
 	step.DowngradeAttempted = h.downgradeAttempted
-	step.VaultState = cloneStringMap(snap.vaultState)
-	step.VaultKeys = cloneSetMap(snap.vaultKeys)
-	step.OpaqueTokState = cloneStringMap(snap.opaqueTokState)
-	step.OpaqueTokSet = cloneSetMap(snap.opaqueTokSet)
+	step.VaultStateS1 = snap.vaultState["s1"]
+	step.VaultStateS2 = snap.vaultState["s2"]
+	step.VaultKeysS1 = makeSortedSlice(snap.vaultKeys["s1"])
+	step.VaultKeysS2 = makeSortedSlice(snap.vaultKeys["s2"])
+	step.OpaqueTokStateS1 = snap.opaqueTokState["s1"]
+	step.OpaqueTokStateS2 = snap.opaqueTokState["s2"]
+	step.OpaqueTokSetS1 = makeSortedSlice(snap.opaqueTokSet["s1"])
+	step.OpaqueTokSetS2 = makeSortedSlice(snap.opaqueTokSet["s2"])
 	step.ReqCount = h.reqCount
 	step.ReqPhase = h.reqPhase
 	step.ReqSession = h.reqSession
 	step.ReqKind = h.reqKind
+	step.ReqProtocol = h.reqProtocol
 	step.ReqDefect = h.reqDefect
 	step.ReqSecret = h.reqSecret
 	step.ReqOpaque = h.reqOpaque
@@ -713,8 +770,7 @@ func (h *airlockTraceHarness) recordAt(action string, snap airlockSnapshot) {
 	h.recordStep(airlockTraceStep{Action: action}, snap)
 }
 
-// vaultPurge observes the real two-lock Vault.Purge(s) sequence (vault.go:265-271):
-// v.mu clears secrets before opaqueTokens.mu clears opaque tokens.
+// vaultPurge observes the real two-lock Vault.Purge(s) sequence (vault.go:265-271).
 func (h *airlockTraceHarness) vaultPurge(s string, betweenLocksHook func(*airlockTraceHarness)) {
 	before := h.captureSnapshot()
 	hasSec := before.vaultState[s] != "empty"

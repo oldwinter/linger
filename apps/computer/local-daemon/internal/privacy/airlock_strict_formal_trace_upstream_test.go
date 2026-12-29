@@ -92,6 +92,15 @@ func (w *pipeFlushingResponseWriter) closeWriter() {
 	_ = w.pw.Close()
 }
 
+func containsAnyRawSecret(body string) bool {
+	for _, secret := range []string{formalSecretMedS1, formalSecretMedS2, formalSecretHighS1, formalSecretHighS2} {
+		if strings.Contains(body, secret) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *airlockTraceHarness) checkUpstreamWireSafety(req *http.Request) string {
 	if req.Header.Get(HeaderSessionID) != "" {
 		h.t.Errorf("internal header %s leaked upstream", HeaderSessionID)
@@ -110,10 +119,8 @@ func (h *airlockTraceHarness) checkUpstreamWireSafety(req *http.Request) string 
 		}
 		body = string(raw)
 	}
-	for _, secret := range []string{formalSecretMedS1, formalSecretMedS2, formalSecretHighS1, formalSecretHighS2} {
-		if strings.Contains(body, secret) {
-			h.upstreamHasRaw.Store(true)
-		}
+	if containsAnyRawSecret(body) {
+		h.upstreamHasRaw.Store(true)
 	}
 	return body
 }
@@ -218,14 +225,19 @@ func (h *airlockTraceHarness) upstreamRoundTrip(req *http.Request) (*http.Respon
 	}
 	act.upstreamObserved.Store(true)
 	body := h.checkUpstreamWireSafety(req)
+	act.mu.Lock()
+	act.upstreamWireBody = body
+	act.mu.Unlock()
 	h.upstreamCount.Add(1)
 	p := act.plan
 
 	if p.kind == "readonly" {
+		const respBody = `{"data":[]}`
+		act.recordUpstreamSent(http.StatusOK, "application/json", respBody)
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"data":[]}`)),
+			Body:       io.NopCloser(strings.NewReader(respBody)),
 			Request:    req,
 		}, nil
 	}
@@ -237,17 +249,18 @@ func (h *airlockTraceHarness) upstreamRoundTrip(req *http.Request) (*http.Respon
 		select {
 		case h.upstreamArrived <- arr:
 		case <-req.Context().Done():
-			_ = pw.Close()
-			_ = pr.Close()
+			_ = pw.CloseWithError(req.Context().Err())
+			_ = pr.CloseWithError(req.Context().Err())
 			return nil, req.Context().Err()
 		}
 		select {
 		case <-unblock:
 		case <-req.Context().Done():
-			_ = pw.Close()
-			_ = pr.Close()
+			_ = pw.CloseWithError(req.Context().Err())
+			_ = pr.CloseWithError(req.Context().Err())
 			return nil, req.Context().Err()
 		}
+		act.recordUpstreamSent(http.StatusOK, "text/event-stream", "")
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -270,6 +283,7 @@ func (h *airlockTraceHarness) upstreamRoundTrip(req *http.Request) (*http.Respon
 	}
 
 	status, ct, respBytes := h.buildUpstreamResponseBody(p)
+	act.recordUpstreamSent(status, ct, string(respBytes))
 	return &http.Response{
 		StatusCode:    status,
 		Header:        http.Header{"Content-Type": []string{ct}},
@@ -289,51 +303,75 @@ func (h *airlockTraceHarness) upstreamServeHTTP(w http.ResponseWriter, r *http.R
 	}
 	act.upstreamObserved.Store(true)
 	body := h.checkUpstreamWireSafety(r)
+	act.mu.Lock()
+	act.upstreamWireBody = body
+	act.mu.Unlock()
 	h.upstreamCount.Add(1)
 	p := act.plan
 
 	if p.kind == "readonly" {
+		const respBody = `{"data":[]}`
+		act.recordUpstreamSent(http.StatusOK, "application/json", respBody)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"data":[]}`))
+		_, _ = w.Write([]byte(respBody))
 		return
 	}
 
 	if p.upstreamMode == "sse" {
 		pr, pw := io.Pipe()
+		defer func() {
+			_ = pr.Close()
+			_ = pw.Close()
+		}()
+		stopCancel := context.AfterFunc(r.Context(), func() {
+			err := r.Context().Err()
+			_ = pr.CloseWithError(err)
+			_ = pw.CloseWithError(err)
+		})
+		defer stopCancel()
+
 		unblock := make(chan struct{})
 		arr := upstreamArrival{body: body, unblock: unblock, closeOnce: &sync.Once{}, sseWriter: pw}
 		select {
 		case h.upstreamArrived <- arr:
 		case <-r.Context().Done():
-			_ = pw.Close()
-			_ = pr.Close()
 			return
 		}
 		select {
 		case <-unblock:
 		case <-r.Context().Done():
-			_ = pw.Close()
-			_ = pr.Close()
 			return
 		}
+		act.recordUpstreamSent(http.StatusOK, "text/event-stream", "")
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		fl, _ := w.(http.Flusher)
 		buf := make([]byte, 8192)
 		for {
-			n, err := pr.Read(buf)
+			if r.Context().Err() != nil {
+				break
+			}
+			n, readErr := pr.Read(buf)
 			if n > 0 {
-				_, _ = w.Write(buf[:n])
+				if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+					_ = pr.CloseWithError(writeErr)
+					break
+				}
 				if fl != nil {
 					fl.Flush()
 				}
 			}
-			if err != nil {
+			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) &&
+					!errors.Is(readErr, io.ErrUnexpectedEOF) &&
+					!errors.Is(readErr, context.Canceled) &&
+					!errors.Is(readErr, context.DeadlineExceeded) {
+					h.t.Errorf("AirlockHandler SSE upstream pipe read error: %v", readErr)
+				}
 				break
 			}
 		}
-		_ = pr.Close()
 		return
 	}
 
@@ -351,12 +389,17 @@ func (h *airlockTraceHarness) upstreamServeHTTP(w http.ResponseWriter, r *http.R
 	}
 
 	status, ct, respBytes := h.buildUpstreamResponseBody(p)
+	act.recordUpstreamSent(status, ct, string(respBytes))
 	w.Header().Set("Content-Type", ct)
 	w.WriteHeader(status)
 	_, _ = w.Write(respBytes)
 }
 
-func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReqPlan, act *activeReqRuntime) *http.Request {
+func (h *airlockTraceHarness) buildHTTPRequest(
+	ctx context.Context,
+	p airlockReqPlan,
+	act *activeReqRuntime,
+) (req *http.Request, wireReqBody []byte, earlyTrailerArmed bool, lateTrailerArmed bool) {
 	proto := p.protocol
 	if proto == "" {
 		proto = ProtocolAnthropicMessages
@@ -399,17 +442,20 @@ func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReq
 		}
 	}
 
-	bodyBytes := h.buildRequestBody(p, proto)
+	wireReqBody = h.buildRequestBody(p, proto)
 	var rawBody io.ReadCloser
 	if p.kind == "readonly" && p.defect != "boundary_transport" {
 		rawBody = http.NoBody
+		wireReqBody = nil
 	} else if p.defect == "framing_reject" && p.defectVariant == "nil_body" {
 		rawBody = nil
+		wireReqBody = nil
 	} else {
-		rawBody = io.NopCloser(bytes.NewReader(bodyBytes))
+		rawBody = io.NopCloser(bytes.NewReader(wireReqBody))
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, rawBody)
+	var err error
+	req, err = http.NewRequestWithContext(ctx, method, targetURL, rawBody)
 	if err != nil {
 		h.t.Fatalf("NewRequest: %v", err)
 	}
@@ -429,11 +475,13 @@ func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReq
 		case "declared_trailer":
 			req.Header.Set("Trailer", "X-Exfil")
 		case "readonly_body":
-			req.Body = io.NopCloser(strings.NewReader("smuggled-get-body"))
-			req.ContentLength = int64(len("smuggled-get-body"))
+			wireReqBody = []byte("smuggled-get-body")
+			req.Body = io.NopCloser(bytes.NewReader(wireReqBody))
+			req.ContentLength = int64(len(wireReqBody))
 		case "readonly_encoding":
 			req.Header.Set("Content-Encoding", "gzip")
 		case "method_not_allowed":
+			wireReqBody = nil
 			req.Body = http.NoBody
 			req.ContentLength = 0
 		default:
@@ -462,13 +510,16 @@ func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReq
 			req.Header.Set("Content-Type", "text/plain")
 		case "oversized":
 			big := `{"messages":[{"role":"user","content":"` + strings.Repeat("a", formalMaxPayloadBytes+64) + `"}]}`
-			req.Body = io.NopCloser(strings.NewReader(big))
-			req.ContentLength = int64(len(big))
+			wireReqBody = []byte(big)
+			req.Body = io.NopCloser(bytes.NewReader(wireReqBody))
+			req.ContentLength = int64(len(wireReqBody))
 		case "malformed_json":
 			bad := `{"messages":[{"role":"user","content":"hi"}]}{"trailing":1}`
-			req.Body = io.NopCloser(strings.NewReader(bad))
-			req.ContentLength = int64(len(bad))
+			wireReqBody = []byte(bad)
+			req.Body = io.NopCloser(bytes.NewReader(wireReqBody))
+			req.ContentLength = int64(len(wireReqBody))
 		case "nil_body":
+			wireReqBody = nil
 			req.Body = nil
 			req.ContentLength = 0
 		default:
@@ -480,6 +531,7 @@ func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReq
 		var onEOF func()
 		switch p.defect {
 		case "early_trailer":
+			earlyTrailerArmed = true
 			if p.defectVariant != "inbound_h2_early" {
 				req.Trailer = make(http.Header)
 				onEOF = func() {
@@ -488,6 +540,7 @@ func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReq
 			}
 			req.ContentLength = -1
 		case "late_trailer":
+			lateTrailerArmed = true
 			if p.defectVariant != "inbound_h2_late" {
 				req.Trailer = nil
 				onEOF = func() {
@@ -502,7 +555,7 @@ func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReq
 	req = req.WithContext(withInboundTrailerCheck(req.Context(), func() bool {
 		callNum := act.trailerChecks.Add(1)
 		if callNum == 1 {
-			return p.defect == "early_trailer" && p.defectVariant == "inbound_h2_early"
+			return earlyTrailerArmed && p.defectVariant == "inbound_h2_early"
 		}
 		snap := h.captureSnapshot()
 		act.mu.Lock()
@@ -512,7 +565,7 @@ func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReq
 			act.readySnap = snap
 		}
 		act.mu.Unlock()
-		if scanSeen && (p.preSendHook != nil || p.defect == "late_trailer") {
+		if scanSeen && (p.preSendHook != nil || lateTrailerArmed) {
 			select {
 			case act.readyToSendCh <- struct{}{}:
 			case <-req.Context().Done():
@@ -524,10 +577,10 @@ func (h *airlockTraceHarness) buildHTTPRequest(ctx context.Context, p airlockReq
 				return false
 			}
 		}
-		return p.defect == "late_trailer" && p.defectVariant == "inbound_h2_late"
+		return lateTrailerArmed && p.defectVariant == "inbound_h2_late"
 	}))
 
-	return req
+	return req, wireReqBody, earlyTrailerArmed, lateTrailerArmed
 }
 
 func (h *airlockTraceHarness) buildRequestBody(p airlockReqPlan, proto WireProtocol) []byte {

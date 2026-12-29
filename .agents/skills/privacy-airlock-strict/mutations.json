@@ -133,14 +133,10 @@
     },
     {
       "id": "expired-opaque-token-bypass",
-      "description": "Drop TTL expiration check in opaqueTokenStore.has (airlock_opaque_tokens.go:158) so an expired opaque token still passes Strict validation",
+      "description": "Drop TTL expiration check in StrictOpaqueAllowed (airlock_opaque_tokens.go:158) so an expired opaque token still passes Strict validation after mid-inspection expiry",
       "expectedViolation": "StrictScanCompleteBeforeUpstream",
       "expectedTraceActionSequence": ["VaultExpire", "InspectAllowClean"],
       "replacements": [
-        {
-          "find": "CheckOpaqueState(ts, s) ==\n  [ts EXCEPT ![s] = IF ts[s] = \"expired\" THEN \"none\" ELSE ts[s]]\n\nCheckOpaqueSet(ts, tk, s) ==\n  [tk EXCEPT ![s] = IF ts[s] = \"expired\" THEN {} ELSE tk[s]]\n",
-          "replace": "CheckOpaqueState(ts, s) == ts\n\nCheckOpaqueSet(ts, tk, s) == tk\n"
-        },
         {
           "find": "  \\/ (opq = \"tok_self_k1\" /\\ ts[s] = \"live\" /\\ \"k1\" \\in tk[s])\n",
           "replace": "  \\/ (opq = \"tok_self_k1\" /\\ ts[s] \\in {\"live\", \"expired\"} /\\ \"k1\" \\in tk[s])\n"
@@ -328,13 +324,40 @@
     },
     {
       "id": "aborted-sse-flushes-trailing-token",
-      "description": "Drop cleanEOF guard in opaqueTokenSSEObserver.Finish (airlock_opaque_tokens.go:530) so aborted SSE streams flush and capture a trailing OpenAI token",
+      "description": "Drop cleanEOF guard in opaqueTokenSSEObserver.Finish (airlock_opaque_tokens.go:530) so aborted OpenAI SSE streams flush and capture a trailing token",
       "expectedViolation": "SseStreamBoundarySafety",
       "expectedTraceActionSequence": ["UpstreamSseStart", "SseFinish"],
       "replacements": [
         {
-          "find": "  /\\ (flushDirectTok => cleanEOF)\n",
-          "replace": "  /\\ TRUE\n"
+          "find": "  /\\ (flushDirectTok => (cleanEOF /\\ reqProtocol = \"openai\"))\n",
+          "replace": "  /\\ (flushDirectTok => reqProtocol = \"openai\")\n"
+        }
+      ]
+    },
+    {
+      "id": "anthropic-sse-direct-capture-bypass",
+      "description": "Drop reqProtocol = openai guard in SseOpaqueDirectCapture (airlock_opaque_tokens.go:657-664) so an Anthropic SSE stream records direct k1 tokens",
+      "expectedViolation": "SessionVaultAndTokenIsolation",
+      "expectedTraceActionSequence": [
+        "UpstreamSseStart",
+        "SseOpaqueDirectCapture"
+      ],
+      "replacements": [
+        {
+          "find": "SseOpaqueDirectCapture ==\n  /\\ reqPhase = \"sse_streaming\"\n  /\\ reqProtocol = \"openai\"\n",
+          "replace": "SseOpaqueDirectCapture ==\n  /\\ reqPhase = \"sse_streaming\"\n"
+        }
+      ]
+    },
+    {
+      "id": "anthropic-sse-clean-eof-flush-bypass",
+      "description": "Drop reqProtocol = openai guard in SseFinishWith (airlock_opaque_tokens.go:530-541) so an Anthropic SSE clean EOF flushes a direct k1 token",
+      "expectedViolation": "SseStreamBoundarySafety",
+      "expectedTraceActionSequence": ["UpstreamSseStart", "SseFinish"],
+      "replacements": [
+        {
+          "find": "  /\\ (flushDirectTok => (cleanEOF /\\ reqProtocol = \"openai\"))\n",
+          "replace": "  /\\ (flushDirectTok => cleanEOF)\n"
         }
       ]
     },
@@ -381,26 +404,18 @@
       ]
     },
     {
-      "id": "wedge-upstream-inflight-deadlock",
-      "description": "Disable all upstream_inflight resolution transitions so an in-flight dispatched request deadlocks without settling",
+      "id": "wedge-ready-to-send-deadlock",
+      "description": "Single-site mutation disabling DispatchUpstream so a validated request in ready_to_send deadlocks without settling",
       "expectedViolation": "NoDeadlock",
-      "expectedTraceActionSequence": ["DispatchUpstream"],
+      "expectedTraceActionSequence": [
+        "RequestArrive",
+        "DecodeAndScanPass",
+        "InspectAllowClean"
+      ],
       "replacements": [
         {
-          "find": "UpstreamNon2xx ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
-          "replace": "UpstreamNon2xx ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
-        },
-        {
-          "find": "UpstreamJsonOversized ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
-          "replace": "UpstreamJsonOversized ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
-        },
-        {
-          "find": "UpstreamJsonResponse ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
-          "replace": "UpstreamJsonResponse ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
-        },
-        {
-          "find": "UpstreamSseStart ==\n  /\\ reqPhase = \"upstream_inflight\"\n",
-          "replace": "UpstreamSseStart ==\n  /\\ FALSE\n  /\\ reqPhase = \"upstream_inflight\"\n"
+          "find": "DispatchUpstream ==\n  /\\ reqPhase = \"ready_to_send\"\n",
+          "replace": "DispatchUpstream ==\n  /\\ FALSE\n  /\\ reqPhase = \"ready_to_send\"\n"
         }
       ]
     }

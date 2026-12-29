@@ -8,8 +8,9 @@ traceVars == <<vars, i>>
 BaseKeys == {
   "action",
   "policyMode", "orgLocked", "orgDisallowOverride", "downgradeAttempted",
-  "vaultState", "vaultKeys", "opaqueTokState", "opaqueTokSet",
-  "reqCount", "reqPhase", "reqSession", "reqKind", "reqDefect", "reqSecret", "reqOpaque",
+  "vaultStateS1", "vaultStateS2", "vaultKeysS1", "vaultKeysS2",
+  "opaqueTokStateS1", "opaqueTokStateS2", "opaqueTokSetS1", "opaqueTokSetS2",
+  "reqCount", "reqPhase", "reqSession", "reqKind", "reqProtocol", "reqDefect", "reqSecret", "reqOpaque",
   "scanDone", "rewrittenClean", "wireHasRawSecret", "opaqueValidated",
   "resolverInvoked", "resolverChoice",
   "upstreamCount", "upstreamHasRawSecret",
@@ -38,16 +39,15 @@ StateMatches(e) ==
   /\ orgLocked' = e.orgLocked
   /\ orgDisallowOverride' = e.orgDisallowOverride
   /\ downgradeAttempted' = e.downgradeAttempted
-  /\ vaultState' = e.vaultState
-  /\ DOMAIN e.vaultKeys = Sessions
-  /\ vaultKeys' = [s \in Sessions |-> SeqToSet(e.vaultKeys[s])]
-  /\ opaqueTokState' = e.opaqueTokState
-  /\ DOMAIN e.opaqueTokSet = Sessions
-  /\ opaqueTokSet' = [s \in Sessions |-> SeqToSet(e.opaqueTokSet[s])]
+  /\ vaultState' = [s \in Sessions |-> IF s = "s1" THEN e.vaultStateS1 ELSE e.vaultStateS2]
+  /\ vaultKeys' = [s \in Sessions |-> SeqToSet(IF s = "s1" THEN e.vaultKeysS1 ELSE e.vaultKeysS2)]
+  /\ opaqueTokState' = [s \in Sessions |-> IF s = "s1" THEN e.opaqueTokStateS1 ELSE e.opaqueTokStateS2]
+  /\ opaqueTokSet' = [s \in Sessions |-> SeqToSet(IF s = "s1" THEN e.opaqueTokSetS1 ELSE e.opaqueTokSetS2)]
   /\ reqCount' = e.reqCount
   /\ reqPhase' = e.reqPhase
   /\ reqSession' = e.reqSession
   /\ reqKind' = e.reqKind
+  /\ reqProtocol' = e.reqProtocol
   /\ reqDefect' = e.reqDefect
   /\ reqSecret' = e.reqSecret
   /\ reqOpaque' = e.reqOpaque
@@ -89,9 +89,9 @@ ActionStep(e) ==
         /\ DOMAIN e = BaseKeys
         /\ PolicyDowngradeAttempt)
   \/ (e.action = "RequestArrive"
-        /\ DOMAIN e = BaseKeys \cup {"session", "kind", "defect", "secret", "opaque"}
+        /\ DOMAIN e = BaseKeys \cup {"session", "kind", "protocol", "defect", "secret", "opaque"}
         /\ e.session \in Sessions
-        /\ RequestArriveWithParams(e.session, e.kind, e.defect, e.secret, e.opaque))
+        /\ RequestArriveWithParams(e.session, e.kind, e.protocol, e.defect, e.secret, e.opaque))
   \/ (e.action = "BoundaryRejectTransport"
         /\ DOMAIN e = BaseKeys
         /\ BoundaryRejectTransport)

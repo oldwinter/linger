@@ -35,6 +35,7 @@ ReqPhases == {
 }
 
 ReqKinds == {"none", "readonly", "unsupported_proto", "inference"}
+Protocols == {"none", "anthropic", "openai"}
 
 (*
  * Boundary and framing defect classes:
@@ -107,7 +108,7 @@ Outcomes == {
 VARIABLES
   policyMode, orgLocked, orgDisallowOverride, downgradeAttempted,
   vaultState, vaultKeys, opaqueTokState, opaqueTokSet,
-  reqCount, reqPhase, reqSession, reqKind, reqDefect, reqSecret, reqOpaque,
+  reqCount, reqPhase, reqSession, reqKind, reqProtocol, reqDefect, reqSecret, reqOpaque,
   scanDone, rewrittenClean, wireHasRawSecret, opaqueValidated,
   resolverInvoked, resolverChoice,
   upstreamCount, upstreamHasRawSecret,
@@ -117,7 +118,7 @@ VARIABLES
 vars == <<
   policyMode, orgLocked, orgDisallowOverride, downgradeAttempted,
   vaultState, vaultKeys, opaqueTokState, opaqueTokSet,
-  reqCount, reqPhase, reqSession, reqKind, reqDefect, reqSecret, reqOpaque,
+  reqCount, reqPhase, reqSession, reqKind, reqProtocol, reqDefect, reqSecret, reqOpaque,
   scanDone, rewrittenClean, wireHasRawSecret, opaqueValidated,
   resolverInvoked, resolverChoice,
   upstreamCount, upstreamHasRawSecret,
@@ -127,7 +128,7 @@ vars == <<
 
 policyVars == <<policyMode, orgLocked, orgDisallowOverride, downgradeAttempted>>
 vaultVars == <<vaultState, vaultKeys, opaqueTokState, opaqueTokSet>>
-reqAttrVars == <<reqSession, reqKind, reqDefect, reqSecret, reqOpaque>>
+reqAttrVars == <<reqSession, reqKind, reqProtocol, reqDefect, reqSecret, reqOpaque>>
 inspectVars == <<scanDone, rewrittenClean, wireHasRawSecret, opaqueValidated, resolverInvoked, resolverChoice>>
 upstreamVars == <<upstreamCount, upstreamHasRawSecret>>
 sseVars == <<ssePending, sseOpaquePending, sseLastOutput>>
@@ -170,25 +171,25 @@ StrictOpaqueAllowed(s, opq, ts, tk) ==
   \/ (opq = "tok_self_k2" /\ ts[s] = "live" /\ "k2" \in tk[s])
 
 (* Valid factored request shapes covering all Airlock transport, framing, trailer, policy, and Strict gates. *)
-ValidRequestParams(s, kind, defect, secret, opaque) ==
+ValidRequestParams(s, kind, proto, defect, secret, opaque) ==
   /\ s \in Sessions
   /\ kind \in {"readonly", "unsupported_proto", "inference"}
-  /\ \/ /\ kind = "readonly"
+  /\ \/ /\ kind = "readonly" /\ proto = "none"
         /\ defect \in {"none", "boundary_transport", "boundary_meta"}
         /\ secret = "none" /\ opaque = "none"
-     \/ /\ kind = "unsupported_proto"
+     \/ /\ kind = "unsupported_proto" /\ proto = "none"
         /\ defect = "none" /\ secret = "none" /\ opaque = "none"
-     \/ /\ kind = "inference"
+     \/ /\ kind = "inference" /\ proto \in {"anthropic", "openai"}
         /\ defect \in {"boundary_transport", "boundary_meta", "framing_reject"}
         /\ secret = "none" /\ opaque = "none"
-     \/ /\ kind = "inference"
+     \/ /\ kind = "inference" /\ proto \in {"anthropic", "openai"}
         /\ defect \in {"early_trailer", "late_trailer"}
         /\ secret \in {"none", "mutable_med"} /\ opaque = "none"
-     \/ /\ kind = "inference"
+     \/ /\ kind = "inference" /\ proto \in {"anthropic", "openai"}
         /\ defect = "none"
         /\ secret \in {"none", "mutable_med", "mutable_high"}
         /\ opaque \in ReqOpaques
-     \/ /\ kind = "inference"
+     \/ /\ kind = "inference" /\ proto \in {"anthropic", "openai"}
         /\ defect = "none"
         /\ secret = "unrewritable"
         /\ opaque = "none"
@@ -208,6 +209,7 @@ TypeOK ==
   /\ reqPhase \in ReqPhases
   /\ reqSession \in OptSessions
   /\ reqKind \in ReqKinds
+  /\ reqProtocol \in Protocols
   /\ reqDefect \in ReqDefects
   /\ reqSecret \in ReqSecrets
   /\ reqOpaque \in ReqOpaques
@@ -239,7 +241,7 @@ Init ==
   /\ opaqueTokSet = [s \in Sessions |-> {}]
   /\ reqCount = 0
   /\ reqPhase = "idle"
-  /\ reqSession = "none" /\ reqKind = "none" /\ reqDefect = "none"
+  /\ reqSession = "none" /\ reqKind = "none" /\ reqProtocol = "none" /\ reqDefect = "none"
   /\ reqSecret = "none" /\ reqOpaque = "none"
   /\ scanDone = FALSE /\ rewrittenClean = FALSE /\ wireHasRawSecret = FALSE
   /\ opaqueValidated = FALSE /\ resolverInvoked = FALSE /\ resolverChoice = "none"
@@ -332,13 +334,13 @@ PolicyDowngradeAttempt ==
 
 (* Request enters AirlockRoundTripper.RoundTrip / AirlockHandler.ServeHTTP (airlock_proxy.go:731,910)
    with server-resolved trusted session s (client X-Linger-Privacy-Session/Decision headers ignored). *)
-RequestArriveWithParams(s, kind, defect, secret, opaque) ==
+RequestArriveWithParams(s, kind, proto, defect, secret, opaque) ==
   /\ reqPhase = "idle" /\ reqCount < MaxRequests
-  /\ ValidRequestParams(s, kind, defect, secret, opaque)
+  /\ ValidRequestParams(s, kind, proto, defect, secret, opaque)
   /\ downgradeAttempted' = FALSE
   /\ reqCount' = reqCount + 1
   /\ reqPhase' = "inspecting"
-  /\ reqSession' = s /\ reqKind' = kind /\ reqDefect' = defect
+  /\ reqSession' = s /\ reqKind' = kind /\ reqProtocol' = proto /\ reqDefect' = defect
   /\ reqSecret' = secret /\ reqOpaque' = opaque
   /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
   /\ wireHasRawSecret' = (secret /= "none")
@@ -351,13 +353,13 @@ RequestArriveWithParams(s, kind, defect, secret, opaque) ==
 RequestArrive ==
   /\ reqPhase = "idle" /\ reqCount < MaxRequests
   /\ \E s \in Sessions, kind \in {"readonly", "unsupported_proto", "inference"},
-        defect \in ReqDefects, secret \in ReqSecrets, opaque \in ReqOpaques :
-        RequestArriveWithParams(s, kind, defect, secret, opaque)
+        proto \in Protocols, defect \in ReqDefects, secret \in ReqSecrets, opaque \in ReqOpaques :
+        RequestArriveWithParams(s, kind, proto, defect, secret, opaque)
 
 (* Helper clearing active request state on rejection/block/settlement. *)
 ClearRequestToIdle(outcome) ==
   /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
+  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqProtocol' = "none" /\ reqDefect' = "none"
   /\ reqSecret' = "none" /\ reqOpaque' = "none"
   /\ scanDone' = FALSE /\ rewrittenClean' = FALSE /\ wireHasRawSecret' = FALSE
   /\ opaqueValidated' = FALSE /\ resolverInvoked' = FALSE /\ resolverChoice' = "none"
@@ -671,8 +673,8 @@ UpstreamJsonResponse ==
         UpstreamJsonResponseWith(echoKey, capKind)
 
 (* Upstream returns 2xx text/event-stream (airlock_proxy.go:808-839,1059-1075).
-   Outbound inspection attributes are settled and cleared upon entering inbound streaming
-   (only reqSession remains active for Vault rehydration and opaqueTokenStore capture). *)
+   Outbound inspection attributes are settled and cleared upon entering inbound streaming;
+   reqSession and reqProtocol remain active for Vault rehydration and protocol-specific SSE capture. *)
 UpstreamSseStart ==
   /\ reqPhase = "upstream_inflight"
   /\ reqPhase' = "sse_streaming"
@@ -681,7 +683,7 @@ UpstreamSseStart ==
   /\ opaqueValidated' = FALSE /\ resolverInvoked' = FALSE /\ resolverChoice' = "none"
   /\ ssePending' = "none" /\ sseOpaquePending' = "none" /\ sseLastOutput' = "none"
   /\ lastCapturedToken' = "none"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqSession, upstreamVars,
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqSession, reqProtocol, upstreamVars,
                  lastRehydratedFrom, lastRehydratedKey, lastEchoKind, lastOutcome>>
 
 (* StreamRehydrator.Process (stream_rehydrator.go:71-130): while reqSession has a live Vault,
@@ -724,9 +726,10 @@ SseChunkCompletePlaceholder ==
   /\ \E echoKey \in {"email_1", "secret_1", "unknown"} : SseChunkCompletePlaceholderWith(echoKey)
 
 (* OpenAI Chat/Responses SSE direct opaque token capture (airlock_opaque_tokens.go:657-664,737-749):
-   records k1 directly on event dispatch without Anthropic block-stop staging. *)
+   records k1 directly on event dispatch ONLY for OpenAI wire protocols. *)
 SseOpaqueDirectCapture ==
   /\ reqPhase = "sse_streaming"
+  /\ reqProtocol = "openai"
   /\ opaqueTokState' = [SweepExpiredTokState(opaqueTokState) EXCEPT ![reqSession] = "live"]
   /\ opaqueTokSet' = [SweepExpiredTokSet(opaqueTokState, opaqueTokSet)
                         EXCEPT ![reqSession] = @ \cup {"k1"}]
@@ -740,6 +743,7 @@ SseOpaqueDirectCapture ==
    content_block_start / signature_delta stages k2 without recording it yet. *)
 SseOpaqueDeltaBuffer ==
   /\ reqPhase = "sse_streaming"
+  /\ reqProtocol = "anthropic"
   /\ sseOpaquePending = "none"
   /\ sseOpaquePending' = "buffered"
   /\ sseLastOutput' = "none"
@@ -751,6 +755,7 @@ SseOpaqueDeltaBuffer ==
 (* opaqueTokenSSEObserver.markBlockTainted / taintActiveBlocks (airlock_opaque_tokens.go:783,885). *)
 SseOpaqueBlockTaint ==
   /\ reqPhase = "sse_streaming"
+  /\ reqProtocol = "anthropic"
   /\ sseOpaquePending = "buffered"
   /\ sseOpaquePending' = "tainted"
   /\ sseLastOutput' = "none"
@@ -763,6 +768,7 @@ SseOpaqueBlockTaint ==
    content_block_stop records k2 ONLY if untainted; tainted blocks are discarded. *)
 SseOpaqueBlockStopCommit ==
   /\ reqPhase = "sse_streaming"
+  /\ reqProtocol = "anthropic"
   /\ sseOpaquePending \in {"buffered", "tainted"}
   /\ IF sseOpaquePending = "buffered"
        THEN /\ opaqueTokState' = [SweepExpiredTokState(opaqueTokState) EXCEPT ![reqSession] = "live"]
@@ -781,13 +787,14 @@ SseOpaqueBlockStopCommit ==
 (* SSERehydrator.Flush + opaqueTokenSSEObserver.Finish (stream_rehydrator.go:142,423;
    airlock_opaque_tokens.go:526-541):
    - On cleanEOF: flushes any partial placeholder prefix verbatim ("flushed_literal", never
-     rehydrated), optionally dispatches a trailing complete OpenAI SSE event (flushDirectTok
-     -> captures k1), and ALWAYS discards uncommitted Anthropic incremental blocks (never k2).
+     rehydrated), optionally dispatches a trailing complete OpenAI SSE event ONLY when
+     reqProtocol = "openai" (flushDirectTok -> captures k1), and ALWAYS discards uncommitted
+     Anthropic incremental blocks (never k2).
    - On abort (~cleanEOF): captures zero tokens and discards pending blocks. *)
 SseFinishWith(cleanEOF, flushDirectTok) ==
   /\ reqPhase = "sse_streaming"
   /\ cleanEOF \in BOOLEAN /\ flushDirectTok \in BOOLEAN
-  /\ (flushDirectTok => cleanEOF)
+  /\ (flushDirectTok => (cleanEOF /\ reqProtocol = "openai"))
   /\ IF flushDirectTok
        THEN /\ opaqueTokState' = [SweepExpiredTokState(opaqueTokState) EXCEPT ![reqSession] = "live"]
             /\ opaqueTokSet' = [SweepExpiredTokSet(opaqueTokState, opaqueTokSet)
@@ -890,11 +897,11 @@ SessionVaultAndTokenIsolation ==
               /\ (\/ (reqPhase = "upstream_inflight" /\ reqPhase' = "idle"
                       /\ lastOutcome' \in {"resp_json_clean", "resp_json_rehydrated", "resp_json_opaque"})
                   \/ (reqPhase = "sse_streaming" /\ reqPhase' = "sse_streaming"
-                      /\ k = "k1" /\ sseOpaquePending' = sseOpaquePending)
+                      /\ reqProtocol = "openai" /\ k = "k1" /\ sseOpaquePending' = sseOpaquePending)
                   \/ (reqPhase = "sse_streaming" /\ reqPhase' = "sse_streaming"
-                      /\ k = "k2" /\ sseOpaquePending = "buffered" /\ sseOpaquePending' = "none")
+                      /\ reqProtocol = "anthropic" /\ k = "k2" /\ sseOpaquePending = "buffered" /\ sseOpaquePending' = "none")
                   \/ (reqPhase = "sse_streaming" /\ reqPhase' = "idle"
-                      /\ k = "k1" /\ lastOutcome' = "resp_sse_done"))))]_vars
+                      /\ reqProtocol = "openai" /\ k = "k1" /\ lastOutcome' = "resp_sse_done"))))]_vars
 
 (* 4. Streaming SSE chunk-boundary, literal-output witness, and incremental-block safety:
       - Outside sse_streaming, no partial placeholder or uncommitted opaque token buffer leaks.
@@ -915,8 +922,11 @@ SseStreamBoundarySafety ==
                   (opaqueTokState' = opaqueTokState /\ opaqueTokSet' = opaqueTokSet
                    /\ lastCapturedToken' = "none"))
             /\ (lastOutcome' = "resp_sse_done" =>
-                  (\A s \in Sessions : ("k2" \in opaqueTokSet'[s] => "k2" \in opaqueTokSet[s]))
-                  /\ lastCapturedToken' /= "k2")))]_vars
+                  (/\ (\A s \in Sessions : ("k2" \in opaqueTokSet'[s] => "k2" \in opaqueTokSet[s]))
+                   /\ lastCapturedToken' /= "k2"
+                   /\ (reqProtocol = "anthropic" =>
+                         (opaqueTokState' = opaqueTokState /\ opaqueTokSet' = opaqueTokSet
+                          /\ lastCapturedToken' = "none"))))))]_vars
 
 (* 5. Organization-locked Strict mode monotonicity: personal downgrade attempts never weaken
       policyMode below strict. *)

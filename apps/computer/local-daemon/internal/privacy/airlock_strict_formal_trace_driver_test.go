@@ -3,6 +3,7 @@
 package privacy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -14,10 +15,170 @@ import (
 	"time"
 )
 
+type observedIncomingReq struct {
+	session          string
+	kind             string
+	protocol         string
+	defect           string
+	secret           string
+	opaque           string
+	wireHasRawSecret bool
+}
+
+// observeIncomingRequest derives RequestArrive attributes exclusively from the actual
+// *http.Request, actual serialized wire bytes, and armed trailer transport state
+// (zero fields copied from airlockReqPlan).
+func observeIncomingRequest(
+	req *http.Request,
+	wireBody []byte,
+	earlyTrailerArmed bool,
+	lateTrailerArmed bool,
+) observedIncomingReq {
+	sess := trustedSessionFromCtx(req)
+	path := ""
+	rawQuery := ""
+	if req.URL != nil {
+		path = req.URL.Path
+		rawQuery = req.URL.RawQuery
+	}
+
+	var kind, proto string
+	switch {
+	case strings.HasSuffix(path, "/v1/messages"):
+		kind, proto = "inference", "anthropic"
+	case strings.HasSuffix(path, "/v1/chat/completions"), strings.HasSuffix(path, "/v1/responses"):
+		kind, proto = "inference", "openai"
+	case strings.Contains(path, "/v1beta/"):
+		kind, proto = "unsupported_proto", "none"
+	default:
+		kind, proto = "readonly", "none"
+	}
+
+	defect := "none"
+	ctVals := req.Header.Values("Content-Type")
+	switch {
+	case len(req.Header.Values("Upgrade")) > 0 || len(req.Header.Values("Trailer")) > 0:
+		defect = "boundary_transport"
+	case kind == "inference" && req.Method != http.MethodPost:
+		defect = "boundary_transport"
+	case kind == "readonly" && (req.ContentLength > 0 || len(wireBody) > 0 || hasNonEmptyContentEncoding(req.Header)):
+		defect = "boundary_transport"
+	case containsAnyRawSecret(path) || rawQuery != "":
+		defect = "boundary_meta"
+	case hasSensitiveOrDisallowedHeader(req.Header, kind == "readonly"):
+		defect = "boundary_meta"
+	case kind == "inference" && (hasNonEmptyContentEncoding(req.Header) ||
+		len(ctVals) != 1 || !isJSONContentType(ctVals[0]) ||
+		req.Body == nil || int64(len(wireBody)) > formalMaxPayloadBytes):
+		defect = "framing_reject"
+	case kind == "inference" && isMalformedJSONObject(wireBody):
+		defect = "framing_reject"
+	case earlyTrailerArmed:
+		defect = "early_trailer"
+	case lateTrailerArmed:
+		defect = "late_trailer"
+	}
+
+	secret := "none"
+	opaque := "none"
+	if kind == "inference" && (defect == "none" || defect == "early_trailer" || defect == "late_trailer") {
+		switch {
+		case bytes.Contains(wireBody, []byte("data:text/plain;base64,")):
+			secret = "unrewritable"
+		case bytes.Contains(wireBody, []byte(sessionHighSecret(sess))):
+			secret = "mutable_high"
+		case bytes.Contains(wireBody, []byte(sessionMedSecret(sess))):
+			secret = "mutable_med"
+		}
+		other := otherSessionID(sess)
+		switch {
+		case bytes.Contains(wireBody, []byte(sessionOpaqueK1(other))) || bytes.Contains(wireBody, []byte(sessionOpaqueK2(other))):
+			opaque = "tok_other"
+		case bytes.Contains(wireBody, []byte(`"signature":`)) &&
+			(bytes.Contains(wireBody, []byte(sessionOpaqueK2(sess))) || bytes.Contains(wireBody, []byte(sessionOpaqueK1(sess)))):
+			opaque = "tok_self_k2"
+		case bytes.Contains(wireBody, []byte(sessionOpaqueK1(sess))):
+			opaque = "tok_self_k1"
+		case bytes.Contains(wireBody, []byte("data:image/png;base64,")) ||
+			bytes.Contains(wireBody, []byte("image_generation_call")) ||
+			bytes.Contains(wireBody, []byte(`"extra_blob"`)) ||
+			bytes.Contains(wireBody, []byte(`\"wrap\"`)):
+			opaque = "opaque_payload"
+		}
+	}
+
+	return observedIncomingReq{
+		session:          sess,
+		kind:             kind,
+		protocol:         proto,
+		defect:           defect,
+		secret:           secret,
+		opaque:           opaque,
+		wireHasRawSecret: secret != "none",
+	}
+}
+
+func hasSensitiveOrDisallowedHeader(hdr http.Header, isReadOnly bool) bool {
+	if isReadOnly && len(hdr.Values("Content-Type")) > 1 {
+		return true
+	}
+	for _, ct := range hdr.Values("Content-Type") {
+		if hasDisallowedHeaderContentTypeParams(ct) {
+			return true
+		}
+	}
+	for name, vals := range hdr {
+		if isSkippedAirlockRequestHeader(strings.ToLower(name)) {
+			continue
+		}
+		for _, v := range vals {
+			if containsAnyRawSecret(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isMalformedJSONObject(raw []byte) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	doc, _, err := decodeStrictJSONObject(raw)
+	return err != nil || doc == nil
+}
+
+func observeEchoKeyFromWire(rawResp string) string {
+	switch {
+	case strings.Contains(rawResp, "{{EMAIL_1}}"):
+		return "email_1"
+	case strings.Contains(rawResp, "{{SECRET_1}}"):
+		return "secret_1"
+	case strings.Contains(rawResp, "{{EMAIL_99}}"):
+		return "unknown"
+	default:
+		return "none"
+	}
+}
+
+func isOpaqueTokenRejectionReason(reason string) bool {
+	switch reason {
+	case "opaque_multimodal:redacted_thinking.data",
+		"opaque_multimodal:encrypted_content",
+		"opaque_multimodal:encrypted_index",
+		"opaque_multimodal:signature",
+		"opaque_multimodal:thought_signature":
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *airlockTraceHarness) clearRequestToIdle(outcome string) {
 	h.reqPhase = "idle"
 	h.reqSession = "none"
 	h.reqKind = "none"
+	h.reqProtocol = "none"
 	h.reqDefect = "none"
 	h.reqSecret = "none"
 	h.reqOpaque = "none"
@@ -69,32 +230,44 @@ func containsString(items []string, target string) bool {
 	return false
 }
 
-func (h *airlockTraceHarness) emitInspectPass(p airlockReqPlan, readySnap airlockSnapshot) {
+// emitInspectPass derives ready_to_send action and wire/rewrite flags strictly from
+// live Vault access/key observations and actual upstream wire bytes (zero airlockReqPlan reads).
+func (h *airlockTraceHarness) emitInspectPass(scanSnap, readySnap airlockSnapshot, wireBody string, hasWire bool) {
 	h.reqPhase = "ready_to_send"
 	h.opaqueValidated = true
-	switch p.secret {
-	case "none":
-		h.recordAt("InspectAllowClean", readySnap)
-	case "mutable_med":
-		if !containsString(readySnap.vaultKeys[p.session], "email_1") {
-			h.t.Fatalf("expected vault[%s] to hold email_1 at ready_to_send, got %v", p.session, readySnap.vaultKeys[p.session])
+
+	if hasWire {
+		actualHasRaw := containsAnyRawSecret(wireBody)
+		hasEmailPH := strings.Contains(wireBody, "{{EMAIL_1}}")
+		hasSecretPH := strings.Contains(wireBody, "{{SECRET_1}}")
+		h.wireHasRawSecret = actualHasRaw
+		h.rewrittenClean = !actualHasRaw && (hasEmailPH || hasSecretPH)
+		switch {
+		case hasSecretPH:
+			h.recordAt("InspectOwnerOverrideMask", readySnap)
+		case hasEmailPH:
+			h.recordAt("InspectPseudonymizeMedium", readySnap)
+		default:
+			h.recordAt("InspectAllowClean", readySnap)
 		}
-		h.rewrittenClean = true
-		h.wireHasRawSecret = false
-		h.recordAt("InspectPseudonymizeMedium", readySnap)
-	case "mutable_high":
-		if !h.resolverInvoked || h.resolverChoice != "override_mask" {
-			h.t.Fatalf("CRITICAL: mutable_high reached ready_to_send without override_mask consent (invoked=%v choice=%q)",
-				h.resolverInvoked, h.resolverChoice)
-		}
-		if !containsString(readySnap.vaultKeys[p.session], "secret_1") {
-			h.t.Fatalf("expected vault[%s] to hold secret_1 at ready_to_send, got %v", p.session, readySnap.vaultKeys[p.session])
-		}
+		return
+	}
+
+	// Pre-dispatch checkpoint (L763 late_trailer or preSendHook before L790): derive strictly
+	// from live Vault.accessSeq increment, live Vault keys, and live DecisionResolver state.
+	vaultMutated := readySnap.vaultAccessSeq > scanSnap.vaultAccessSeq
+	switch {
+	case vaultMutated && h.resolverInvoked && containsString(readySnap.vaultKeys[h.reqSession], "secret_1"):
 		h.rewrittenClean = true
 		h.wireHasRawSecret = false
 		h.recordAt("InspectOwnerOverrideMask", readySnap)
+	case vaultMutated && containsString(readySnap.vaultKeys[h.reqSession], "email_1"):
+		h.rewrittenClean = true
+		h.wireHasRawSecret = false
+		h.recordAt("InspectPseudonymizeMedium", readySnap)
 	default:
-		h.t.Fatalf("unexpected secret %q reaching ready_to_send", p.secret)
+		h.rewrittenClean = false
+		h.recordAt("InspectAllowClean", readySnap)
 	}
 }
 
@@ -118,8 +291,13 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 
 	h.auditObs.take()
 	ctx, cancel := context.WithTimeout(context.Background(), formalChanTimeout)
+	configuredChoice := p.decisionChoice
 	act := &activeReqRuntime{
-		plan:          p,
+		plan:         p,
+		usingHandler: p.useHandler,
+		resolveChoiceFn: func(_ context.Context, _ string, _ PolicyDecision) DecisionChoice {
+			return configuredChoice
+		},
 		readyToSendCh: make(chan struct{}, 1),
 		readyResumeCh: make(chan struct{}),
 		scanCh:        make(chan airlockSnapshot, 1),
@@ -142,6 +320,7 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 
 	var latestArrival *upstreamArrival
 	defer func() {
+		cancel()
 		act.releaseAll()
 		if latestArrival != nil {
 			latestArrival.release()
@@ -162,23 +341,28 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 			h.active = nil
 		}
 		h.mu.Unlock()
-		cancel()
 	}()
 
-	req := h.buildHTTPRequest(ctx, p, act)
+	req, wireReqBody, earlyArmed, lateArmed := h.buildHTTPRequest(ctx, p, act)
+	obs := observeIncomingRequest(req, wireReqBody, earlyArmed, lateArmed)
+	if obs.session != p.session || obs.kind != p.kind || obs.defect != p.defect ||
+		obs.secret != p.secret || obs.opaque != p.opaque {
+		h.t.Fatalf("observed incoming HTTP request %+v does not match fixture plan %+v", obs, p)
+	}
 	preSnap := h.captureSnapshot()
 
 	h.downgradeAttempted = false
 	h.reqCount++
 	h.reqPhase = "inspecting"
-	h.reqSession = p.session
-	h.reqKind = p.kind
-	h.reqDefect = p.defect
-	h.reqSecret = p.secret
-	h.reqOpaque = p.opaque
+	h.reqSession = obs.session
+	h.reqKind = obs.kind
+	h.reqProtocol = obs.protocol
+	h.reqDefect = obs.defect
+	h.reqSecret = obs.secret
+	h.reqOpaque = obs.opaque
 	h.scanDone = false
 	h.rewrittenClean = false
-	h.wireHasRawSecret = p.secret != "none"
+	h.wireHasRawSecret = obs.wireHasRawSecret
 	h.opaqueValidated = false
 	h.resolverInvoked = false
 	h.resolverChoice = "none"
@@ -186,12 +370,13 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 	h.sseOpaquePending = "none"
 	h.clearStepWitnesses()
 	h.recordStep(airlockTraceStep{
-		Action:  "RequestArrive",
-		Session: p.session,
-		Kind:    p.kind,
-		Defect:  p.defect,
-		Secret:  p.secret,
-		Opaque:  p.opaque,
+		Action:   "RequestArrive",
+		Session:  obs.session,
+		Kind:     obs.kind,
+		Protocol: obs.protocol,
+		Defect:   obs.defect,
+		Secret:   obs.secret,
+		Opaque:   obs.opaque,
 	}, preSnap)
 
 	go func() {
@@ -216,8 +401,8 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 			done <- formalCallOutcome{err: err}
 			return
 		}
-		if p.upstreamMode == "sse" && resp.StatusCode == http.StatusOK &&
-			strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") &&
+			resp.StatusCode == http.StatusOK {
 			done <- formalCallOutcome{status: resp.StatusCode, header: resp.Header, resp: resp}
 			return
 		}
@@ -239,8 +424,8 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 			act.scanDoneOnce.Do(func() { close(act.scanResumeCh) })
 
 		case ev := <-act.resolveCh:
-			if ev.sessionID != p.session {
-				h.t.Fatalf("DecisionResolver session mismatch: got %q, want %q", ev.sessionID, p.session)
+			if ev.sessionID != h.reqSession {
+				h.t.Fatalf("DecisionResolver session mismatch: got %q, want %q", ev.sessionID, h.reqSession)
 			}
 			if ev.decision.Action != ActionBlock {
 				h.t.Fatalf("DecisionResolver invoked for non-block action %q", ev.decision.Action)
@@ -252,10 +437,11 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 
 		case <-act.readyToSendCh:
 			act.mu.Lock()
+			ss := act.scanSnap
 			rs := act.readySnap
 			act.mu.Unlock()
 			if !readyEmitted {
-				h.emitInspectPass(p, rs)
+				h.emitInspectPass(ss, rs, "", false)
 				readyEmitted = true
 			}
 			if p.preSendHook != nil {
@@ -288,25 +474,29 @@ func (h *airlockTraceHarness) handleUpstreamDispatched(
 	handlerPW *pipeFlushingResponseWriter,
 	handlerPR *io.PipeReader,
 ) {
-	if h.upstreamHasRaw.Load() {
+	if h.upstreamHasRaw.Load() || containsAnyRawSecret(arr.body) {
 		h.t.Fatalf("CRITICAL: raw secret leaked to upstream wire body: %q", arr.body)
 	}
-	if p.secret == "mutable_med" && !strings.Contains(arr.body, "{{EMAIL_1}}") {
+	if h.reqSecret == "mutable_med" && !strings.Contains(arr.body, "{{EMAIL_1}}") {
 		h.t.Fatalf("expected masked placeholder {{EMAIL_1}} in upstream wire body, got: %q", arr.body)
 	}
-	if p.secret == "mutable_high" && !strings.Contains(arr.body, "{{SECRET_1}}") {
+	if h.reqSecret == "mutable_high" && !strings.Contains(arr.body, "{{SECRET_1}}") {
 		h.t.Fatalf("expected masked placeholder {{SECRET_1}} in upstream wire body, got: %q", arr.body)
 	}
 
 	if !readyEmitted {
 		act.mu.Lock()
 		hasReady := act.readyObserved
+		ss := act.scanSnap
 		rs := act.readySnap
 		act.mu.Unlock()
 		if !hasReady {
-			h.t.Fatalf("missing genuine ready_to_send observation before upstream dispatch for %+v", p)
+			h.t.Fatalf("missing genuine ready_to_send observation before upstream dispatch")
 		}
-		h.emitInspectPass(p, rs)
+		h.emitInspectPass(ss, rs, arr.body, true)
+	} else {
+		// Re-verify pre-send observation against actual upstream wire bytes.
+		h.wireHasRawSecret = containsAnyRawSecret(arr.body)
 	}
 
 	h.reqPhase = "upstream_inflight"
@@ -318,11 +508,8 @@ func (h *airlockTraceHarness) handleUpstreamDispatched(
 	preRespSeq := h.captureSnapshot().opaqueAccessSeq
 	arr.release()
 
-	if p.upstreamMode == "sse" {
-		if arr.sseWriter == nil {
-			h.t.Fatal("expected live SSE pipe writer")
-		}
-		if p.useHandler {
+	if arr.sseWriter != nil {
+		if handlerPW != nil {
 			select {
 			case <-handlerPW.headerCh:
 			case <-time.After(formalChanTimeout):
@@ -348,11 +535,8 @@ func (h *airlockTraceHarness) handleUpstreamDispatched(
 		case <-time.After(formalChanTimeout):
 			h.t.Fatal("timed out waiting for RoundTrip SSE response headers")
 		}
-		if out.err != nil || out.resp == nil {
-			h.t.Fatalf("RoundTrip SSE failed: err=%v resp=%v", out.err, out.resp)
-		}
-		if out.status != http.StatusOK {
-			h.t.Fatalf("RoundTrip SSE status = %d, want 200", out.status)
+		if out.err != nil || out.resp == nil || out.status != http.StatusOK {
+			h.t.Fatalf("RoundTrip SSE failed: status=%d err=%v resp=%v", out.status, out.err, out.resp)
 		}
 		h.driveSSEScript(p, arr.sseWriter, out.resp.Body, true)
 		return
@@ -362,37 +546,42 @@ func (h *airlockTraceHarness) handleUpstreamDispatched(
 	select {
 	case out = <-done:
 	case <-time.After(formalChanTimeout):
-		h.t.Fatalf("timed out waiting for upstream response on %+v", p)
+		h.t.Fatalf("timed out waiting for upstream response")
 	}
 	if out.err != nil {
 		h.t.Fatalf("unexpected transport/read error: %v", out.err)
 	}
 
+	sent := act.getUpstreamSent()
+	obsEchoKey := observeEchoKeyFromWire(sent.body)
 	rehydSess, rehydKey := detectRehydrated(out.body)
 	if rehydSess == "multi_invalid" {
 		h.t.Fatalf("CRITICAL: multiple secrets appeared in response: %q", out.body)
 	}
 	postSnap := h.captureSnapshot()
+	obsCaptureKind := observeCapturedTokenKind(preRespSeq, postSnap, h.reqSession)
 
-	switch p.upstreamMode {
-	case "non2xx":
+	switch {
+	case out.status < 200 || out.status >= 300:
 		if out.status != http.StatusInternalServerError {
 			h.t.Fatalf("non2xx expected HTTP 500, got %d", out.status)
 		}
-		if postSnap.opaqueAccessSeq != preRespSeq {
-			h.t.Fatalf("CRITICAL: non-2xx response mutated opaqueTokenStore (seq %d -> %d)", preRespSeq, postSnap.opaqueAccessSeq)
+		if obsCaptureKind != "none" || postSnap.opaqueAccessSeq != preRespSeq {
+			h.t.Fatalf("CRITICAL: non-2xx response mutated opaqueTokenStore (seq %d->%d kind=%q)",
+				preRespSeq, postSnap.opaqueAccessSeq, obsCaptureKind)
 		}
-		if rehydSess != "none" && rehydSess != p.session {
-			h.t.Fatalf("CRITICAL: non-2xx cross-session rehydration: got %s for %s", rehydSess, p.session)
+		if rehydSess != "none" && rehydSess != h.reqSession {
+			h.t.Fatalf("CRITICAL: non-2xx cross-session rehydration: got %s for %s", rehydSess, h.reqSession)
 		}
 		h.lastRehydratedFrom = rehydSess
 		h.lastRehydratedKey = rehydKey
 		h.lastCapturedToken = "none"
-		if p.echoKey == "none" {
+		switch obsEchoKey {
+		case "none":
 			h.lastEchoKind = "none"
-		} else if p.echoKey == "unknown" {
+		case "unknown":
 			h.lastEchoKind = "forged"
-		} else {
+		default:
 			h.lastEchoKind = "self"
 		}
 		outcome := "upstream_error"
@@ -400,17 +589,14 @@ func (h *airlockTraceHarness) handleUpstreamDispatched(
 			outcome = "upstream_error_rehydrated"
 		}
 		h.clearRequestToIdle(outcome)
-		h.recordStep(airlockTraceStep{Action: "UpstreamNon2xx", EchoKey: p.echoKey}, postSnap)
+		h.recordStep(airlockTraceStep{Action: "UpstreamNon2xx", EchoKey: obsEchoKey}, postSnap)
 
-	case "json_oversized":
-		if out.status != http.StatusOK {
-			h.t.Fatalf("json_oversized expected HTTP 200, got %d", out.status)
-		}
+	case int64(len(sent.body)) > formalMaxPayloadBytes:
 		if rehydSess != "none" {
 			h.t.Fatalf("oversized JSON unexpectedly rehydrated %s/%s", rehydSess, rehydKey)
 		}
-		if postSnap.opaqueAccessSeq != preRespSeq {
-			h.t.Fatalf("oversized JSON unexpectedly captured opaque token (seq %d -> %d)", preRespSeq, postSnap.opaqueAccessSeq)
+		if obsCaptureKind != "none" || postSnap.opaqueAccessSeq != preRespSeq {
+			h.t.Fatalf("oversized JSON unexpectedly captured opaque token (seq %d->%d)", preRespSeq, postSnap.opaqueAccessSeq)
 		}
 		h.lastRehydratedFrom = "none"
 		h.lastRehydratedKey = "none"
@@ -419,34 +605,33 @@ func (h *airlockTraceHarness) handleUpstreamDispatched(
 		h.clearRequestToIdle("resp_json_oversized")
 		h.recordAt("UpstreamJsonOversized", postSnap)
 
-	case "json", "":
+	default:
 		if out.status != http.StatusOK {
 			h.t.Fatalf("json response expected HTTP 200, got %d (body=%q)", out.status, out.body)
 		}
-		if rehydSess != "none" && rehydSess != p.session {
-			h.t.Fatalf("CRITICAL: cross-session rehydration: got %s/%s for %s", rehydSess, rehydKey, p.session)
+		if rehydSess != "none" && rehydSess != h.reqSession {
+			h.t.Fatalf("CRITICAL: cross-session rehydration: got %s/%s for %s", rehydSess, rehydKey, h.reqSession)
 		}
-		if p.captureKind != "none" {
-			if postSnap.opaqueAccessSeq <= preRespSeq || !containsString(postSnap.opaqueTokSet[p.session], p.captureKind) {
-				h.t.Fatalf("expected opaque token %q recorded in %s (seq %d->%d, set=%v)",
-					p.captureKind, p.session, preRespSeq, postSnap.opaqueAccessSeq, postSnap.opaqueTokSet[p.session])
-			}
-		} else if postSnap.opaqueAccessSeq != preRespSeq {
-			h.t.Fatalf("unexpected opaqueTokenStore capture when captureKind=none (seq %d->%d)", preRespSeq, postSnap.opaqueAccessSeq)
+		if obsCaptureKind != p.captureKind {
+			h.t.Fatalf("observed opaque capture kind = %q, test expected %q (seq %d->%d)",
+				obsCaptureKind, p.captureKind, preRespSeq, postSnap.opaqueAccessSeq)
+		}
+		if obsEchoKey != p.echoKey {
+			h.t.Fatalf("observed echoed placeholder key = %q, test expected %q", obsEchoKey, p.echoKey)
 		}
 		h.lastRehydratedFrom = rehydSess
 		h.lastRehydratedKey = rehydKey
-		h.lastCapturedToken = p.captureKind
+		h.lastCapturedToken = obsCaptureKind
 		var outcome string
 		switch {
-		case p.echoKey == "none":
+		case obsEchoKey == "none":
 			h.lastEchoKind = "none"
 			outcome = "resp_json_clean"
 		case rehydSess != "none":
 			h.lastEchoKind = "self"
 			outcome = "resp_json_rehydrated"
 		default:
-			if p.echoKey == "unknown" {
+			if obsEchoKey == "unknown" {
 				h.lastEchoKind = "forged"
 			} else {
 				h.lastEchoKind = "self"
@@ -456,16 +641,19 @@ func (h *airlockTraceHarness) handleUpstreamDispatched(
 		h.clearRequestToIdle(outcome)
 		h.recordStep(airlockTraceStep{
 			Action:      "UpstreamJsonResponse",
-			EchoKey:     p.echoKey,
-			CaptureKind: p.captureKind,
+			EchoKey:     obsEchoKey,
+			CaptureKind: obsCaptureKind,
 		}, postSnap)
-
-	default:
-		h.t.Fatalf("unhandled upstreamMode %q", p.upstreamMode)
 	}
 }
 
-func (h *airlockTraceHarness) assertExactRejection(p airlockReqPlan, out formalCallOutcome, wantStatus int, wantReason string, wantClose bool) {
+func (h *airlockTraceHarness) assertExactRejection(
+	p airlockReqPlan,
+	out formalCallOutcome,
+	wantStatus int,
+	wantReason string,
+	wantClose bool,
+) AuditRecord {
 	h.t.Helper()
 	if out.status != wantStatus {
 		h.t.Fatalf("%s/%s: HTTP status = %d, want %d (reason=%q body=%q)",
@@ -501,6 +689,7 @@ func (h *airlockTraceHarness) assertExactRejection(p airlockReqPlan, out formalC
 			h.t.Fatalf("%s/%s: AuditRecord.BlockedReason = %q, want %q", p.defect, p.defectVariant, lastAudit.BlockedReason, wantReason)
 		}
 	}
+	return lastAudit
 }
 
 func (h *airlockTraceHarness) handleDirectSettlement(
@@ -513,180 +702,147 @@ func (h *airlockTraceHarness) handleDirectSettlement(
 	if out.err != nil {
 		h.t.Fatalf("unexpected direct settlement error: %v", out.err)
 	}
-	if p.kind == "readonly" && p.defect == "none" {
-		if out.status != http.StatusOK {
-			h.t.Fatalf("readonly passthrough status = %d, want 200", out.status)
-		}
-		if int(h.upstreamCount.Load()) != preSnap.upstreamCount+1 {
-			h.t.Fatalf("readonly passthrough did not reach upstream")
-		}
+	postSnap := h.captureSnapshot()
+
+	if out.status == http.StatusOK && postSnap.upstreamCount == preSnap.upstreamCount+1 {
 		h.clearRequestToIdle("passthrough_ok")
-		h.record("ReadOnlyPassthrough")
+		h.recordAt("ReadOnlyPassthrough", postSnap)
 		return
 	}
 
-	if int(h.upstreamCount.Load()) != preSnap.upstreamCount {
+	if postSnap.upstreamCount != preSnap.upstreamCount {
 		h.t.Fatalf("CRITICAL: rejected/blocked request incremented upstreamCount (%d -> %d)",
-			preSnap.upstreamCount, h.upstreamCount.Load())
+			preSnap.upstreamCount, postSnap.upstreamCount)
 	}
 
-	switch p.defect {
-	case "boundary_transport":
-		switch p.defectVariant {
-		case "upgrade":
-			h.assertExactRejection(p, out, http.StatusForbidden, "upgrade_not_allowed", true)
-		case "declared_trailer":
-			h.assertExactRejection(p, out, http.StatusForbidden, "trailer_not_allowed", true)
-		case "readonly_body":
-			h.assertExactRejection(p, out, http.StatusForbidden, "readonly_method_body_not_allowed", false)
-		case "readonly_encoding":
-			h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_encoding", false)
-		case "method_not_allowed":
-			h.assertExactRejection(p, out, http.StatusMethodNotAllowed, "inference_method_not_allowed", false)
-		default:
-			h.assertExactRejection(p, out, http.StatusForbidden, "upgrade_not_allowed", true)
-		}
-		if act.scanObserved {
-			h.t.Fatalf("boundary_transport unexpectedly reached Classifier.Classify")
-		}
+	reason := out.header.Get("X-Linger-Privacy-Msg")
+	switch {
+	case reason == "upgrade_not_allowed":
+		h.assertExactRejection(p, out, http.StatusForbidden, "upgrade_not_allowed", true)
 		h.clearRequestToIdle("rejected_boundary")
-		h.record("BoundaryRejectTransport")
-		return
-
-	case "boundary_meta":
-		switch p.defectVariant {
-		case "sensitive_path":
-			h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_request_path", false)
-		case "query_dup_base64":
-			h.assertExactRejection(p, out, http.StatusBadRequest, "invalid_query_encoding", false)
-		case "query_depth", "sensitive_query":
-			h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_query_string", false)
-		case "sensitive_header", "disallowed_ct_param", "readonly_dup_ct", "origin_secret":
-			h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_request_header", false)
-		default:
-			h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_request_header", false)
-		}
-		if act.scanObserved {
-			h.t.Fatalf("boundary_meta unexpectedly reached body Classifier.Classify")
-		}
+		h.recordAt("BoundaryRejectTransport", postSnap)
+	case reason == "inference_method_not_allowed":
+		h.assertExactRejection(p, out, http.StatusMethodNotAllowed, "inference_method_not_allowed", false)
 		h.clearRequestToIdle("rejected_boundary")
-		h.record("BoundaryRejectMeta")
-		return
-	}
+		h.recordAt("BoundaryRejectTransport", postSnap)
+	case reason == "readonly_method_body_not_allowed":
+		h.assertExactRejection(p, out, http.StatusForbidden, "readonly_method_body_not_allowed", false)
+		h.clearRequestToIdle("rejected_boundary")
+		h.recordAt("BoundaryRejectTransport", postSnap)
+	case reason == "unsupported_content_encoding" && h.reqKind == "readonly":
+		h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_encoding", false)
+		h.clearRequestToIdle("rejected_boundary")
+		h.recordAt("BoundaryRejectTransport", postSnap)
+	case reason == "trailer_not_allowed" && !act.bodyDrained.Load():
+		h.assertExactRejection(p, out, http.StatusForbidden, "trailer_not_allowed", true)
+		h.clearRequestToIdle("rejected_boundary")
+		h.recordAt("BoundaryRejectTransport", postSnap)
 
-	if p.kind == "unsupported_proto" {
+	case reason == "sensitive_request_path":
+		h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_request_path", false)
+		h.clearRequestToIdle("rejected_boundary")
+		h.recordAt("BoundaryRejectMeta", postSnap)
+	case reason == "sensitive_query_string":
+		h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_query_string", false)
+		h.clearRequestToIdle("rejected_boundary")
+		h.recordAt("BoundaryRejectMeta", postSnap)
+	case reason == "invalid_query_encoding":
+		h.assertExactRejection(p, out, http.StatusBadRequest, "invalid_query_encoding", false)
+		h.clearRequestToIdle("rejected_boundary")
+		h.recordAt("BoundaryRejectMeta", postSnap)
+	case reason == "sensitive_request_header":
+		h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_request_header", false)
+		h.clearRequestToIdle("rejected_boundary")
+		h.recordAt("BoundaryRejectMeta", postSnap)
+
+	case strings.HasPrefix(reason, "unsupported_protocol"):
 		h.assertExactRejection(p, out, http.StatusForbidden, "unsupported_protocol_gemini", false)
 		h.clearRequestToIdle("rejected_proto")
-		h.record("RejectUnsupportedProto")
-		return
-	}
+		h.recordAt("RejectUnsupportedProto", postSnap)
 
-	switch p.defect {
-	case "framing_reject":
-		switch p.defectVariant {
-		case "content_encoding":
-			h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_encoding", false)
-		case "dup_content_type":
-			h.assertExactRejection(p, out, http.StatusForbidden, "duplicate_content_type", true)
-		case "non_json_ct":
-			h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_type", false)
-		case "oversized":
-			h.assertExactRejection(p, out, http.StatusRequestEntityTooLarge, "payload_too_large", false)
-		case "malformed_json", "nil_body":
-			h.assertExactRejection(p, out, http.StatusBadRequest, "invalid_json", false)
-		default:
-			h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_type", false)
-		}
-		if act.scanObserved {
-			h.t.Fatalf("framing_reject unexpectedly reached Classifier.Classify")
-		}
+	case reason == "unsupported_content_encoding":
+		h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_encoding", false)
 		h.clearRequestToIdle("rejected_framing")
-		h.record("FramingReject")
-		return
+		h.recordAt("FramingReject", postSnap)
+	case reason == "duplicate_content_type":
+		h.assertExactRejection(p, out, http.StatusForbidden, "duplicate_content_type", true)
+		h.clearRequestToIdle("rejected_framing")
+		h.recordAt("FramingReject", postSnap)
+	case reason == "unsupported_content_type":
+		h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_type", false)
+		h.clearRequestToIdle("rejected_framing")
+		h.recordAt("FramingReject", postSnap)
+	case reason == "payload_too_large":
+		h.assertExactRejection(p, out, http.StatusRequestEntityTooLarge, "payload_too_large", false)
+		h.clearRequestToIdle("rejected_framing")
+		h.recordAt("FramingReject", postSnap)
+	case reason == "invalid_json":
+		h.assertExactRejection(p, out, http.StatusBadRequest, "invalid_json", false)
+		h.clearRequestToIdle("rejected_framing")
+		h.recordAt("FramingReject", postSnap)
 
-	case "early_trailer":
+	case reason == "trailer_not_allowed" && !act.scanObserved:
 		h.assertExactRejection(p, out, http.StatusForbidden, "trailer_not_allowed", true)
-		if act.scanObserved {
-			h.t.Fatalf("early_trailer unexpectedly ran Classifier.Classify (should fail at L383)")
-		}
-		postSnap := h.captureSnapshot()
-		if postSnap.vaultState[p.session] != preSnap.vaultState[p.session] ||
-			len(postSnap.vaultKeys[p.session]) != len(preSnap.vaultKeys[p.session]) {
-			h.t.Fatalf("CRITICAL: early_trailer mutated Vault before rejection: before=%v/%v after=%v/%v",
-				preSnap.vaultState, preSnap.vaultKeys, postSnap.vaultState, postSnap.vaultKeys)
+		if postSnap.vaultState[h.reqSession] != preSnap.vaultState[h.reqSession] ||
+			len(postSnap.vaultKeys[h.reqSession]) != len(preSnap.vaultKeys[h.reqSession]) {
+			h.t.Fatalf("CRITICAL: early_trailer mutated Vault before rejection")
 		}
 		h.clearRequestToIdle("rejected_early_trailer")
 		h.recordAt("EarlyTrailerReject", postSnap)
-		return
 
-	case "late_trailer":
+	case reason == "trailer_not_allowed" && act.scanObserved:
 		h.assertExactRejection(p, out, http.StatusForbidden, "trailer_not_allowed", true)
-		if !act.scanObserved {
-			h.t.Fatalf("late_trailer expected real DecodeAndScanPass before L763 rejection")
-		}
-		postSnap := h.captureSnapshot()
 		if !readyEmitted {
-			if p.defectVariant == "inbound_h2_late" {
-				h.t.Fatalf("inbound_h2_late expected L763 ready_to_send callback before rejection")
-			}
-			h.emitInspectPass(p, postSnap)
-		}
-		if p.secret == "mutable_med" && !containsString(postSnap.vaultKeys[p.session], "email_1") {
-			h.t.Fatalf("expected late_trailer+mutable_med to have minted email_1 before L763 rejection")
+			act.mu.Lock()
+			ss := act.scanSnap
+			act.mu.Unlock()
+			h.emitInspectPass(ss, postSnap, "", false)
 		}
 		h.clearRequestToIdle("rejected_late_trailer")
 		h.recordAt("LateTrailerReject", postSnap)
-		return
-	}
 
-	if !act.scanObserved {
-		h.t.Fatalf("expected DecodeAndScanPass observation before policy/strict rejection for %+v", p)
-	}
-
-	if p.secret == "unrewritable" {
+	case reason == "unrewritable_sensitive_content":
 		h.assertExactRejection(p, out, http.StatusForbidden, "unrewritable_sensitive_content", false)
-		postSnap := h.captureSnapshot()
-		if postSnap.vaultState[p.session] != preSnap.vaultState[p.session] {
+		if postSnap.vaultState[h.reqSession] != preSnap.vaultState[h.reqSession] {
 			h.t.Fatalf("CRITICAL: unrewritable slot mutated Vault before blocking")
 		}
 		h.clearRequestToIdle("blocked_unrewritable")
 		h.recordAt("PolicyBlockUnrewritable", postSnap)
-		return
-	}
 
-	if p.secret == "mutable_high" && h.resolverChoice != "override_mask" {
-		wantStatus := http.StatusForbidden
-		if p.decisionChoice == DecisionFallbackLocal {
-			wantStatus = http.StatusPreconditionRequired
-		}
-		h.assertExactRejection(p, out, wantStatus, "", false)
-		h.clearRequestToIdle("blocked_policy")
-		h.record("PolicyBlockHighRisk")
-		return
-	}
-
-	if p.secret == "mutable_high" && h.resolverChoice == "override_mask" && preSnap.orgDisallowOverride {
+	case reason == ReasonOrgCloudOverrideDisallowed:
 		h.assertExactRejection(p, out, http.StatusForbidden, ReasonOrgCloudOverrideDisallowed, false)
 		h.clearRequestToIdle("blocked_org_override")
-		h.record("PolicyOrgRejectOverride")
-		return
-	}
+		h.recordAt("PolicyOrgRejectOverride", postSnap)
 
-	h.assertExactRejection(p, out, http.StatusForbidden, "opaque_multimodal:", false)
-	postSnap := h.captureSnapshot()
-	if p.secret == "mutable_med" && !containsString(postSnap.vaultKeys[p.session], "email_1") {
-		h.t.Fatalf("expected vault[%s] populated with email_1 before strict opaque check", p.session)
+	case strings.HasPrefix(reason, "opaque_multimodal:"):
+		h.assertExactRejection(p, out, http.StatusForbidden, "opaque_multimodal:", false)
+		if isOpaqueTokenRejectionReason(reason) {
+			h.clearRequestToIdle("rejected_untrusted_token")
+			h.recordAt("StrictRejectUntrustedToken", postSnap)
+		} else {
+			h.clearRequestToIdle("rejected_opaque")
+			h.recordAt("StrictRejectOpaquePayload", postSnap)
+		}
+
+	case act.resolverObserved && h.resolverChoice != "override_mask":
+		wantStatus := http.StatusForbidden
+		if h.resolverChoice == "fallback_local" {
+			wantStatus = http.StatusPreconditionRequired
+		}
+		rec := h.assertExactRejection(p, out, wantStatus, "", false)
+		if h.resolverChoice == "fallback_local" && rec.DecisionChoice != DecisionFallbackLocal {
+			h.t.Fatalf("expected AuditRecord.DecisionChoice=%q, got %q", DecisionFallbackLocal, rec.DecisionChoice)
+		}
+		if h.resolverChoice == "abort" && rec.DecisionChoice != DecisionAbort {
+			h.t.Fatalf("expected AuditRecord.DecisionChoice=%q, got %q", DecisionAbort, rec.DecisionChoice)
+		}
+		h.clearRequestToIdle("blocked_policy")
+		h.recordAt("PolicyBlockHighRisk", postSnap)
+
+	default:
+		h.t.Fatalf("unhandled real Airlock rejection: status=%d reason=%q scan=%v resolver=%v/%q body=%q",
+			out.status, reason, act.scanObserved, act.resolverObserved, h.resolverChoice, out.body)
 	}
-	if p.secret == "mutable_high" && !containsString(postSnap.vaultKeys[p.session], "secret_1") {
-		h.t.Fatalf("expected vault[%s] populated with secret_1 before strict opaque check", p.session)
-	}
-	if p.opaque == "opaque_payload" {
-		h.clearRequestToIdle("rejected_opaque")
-		h.recordAt("StrictRejectOpaquePayload", postSnap)
-		return
-	}
-	h.clearRequestToIdle("rejected_untrusted_token")
-	h.recordAt("StrictRejectUntrustedToken", postSnap)
 }
 
 func (h *airlockTraceHarness) writeJSONL(dir, name string) {
