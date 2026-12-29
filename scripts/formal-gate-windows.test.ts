@@ -94,10 +94,45 @@ describe("formal gate Windows CRLF resilience", () => {
   });
 
   it("matches all real repository mutations on CRLF .tla checkouts and normalizes output to LF", () => {
-    const gateManifest = loadManifest();
-    const tempDir = mkdtempSync(path.join(tmpdir(), "linger-formal-crlf-"));
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, "scripts/formal/formal-gate.manifest.json"),
+        "utf8",
+      ),
+    );
     const expectedPerModelCounts: Record<string, number> = {};
     let expectedTotalMutations = 0;
+
+    for (const entry of manifest.models) {
+      if (entry.mutations === undefined || entry.mutations === null) {
+        continue;
+      }
+      expect(
+        Object.hasOwn(expectedPerModelCounts, entry.id),
+        `${entry.id}: duplicate model id in formal-gate.manifest.json`,
+      ).toBe(false);
+      const mutationsManifest = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, entry.mutations), "utf8"),
+      );
+      expect(
+        Array.isArray(mutationsManifest.mutations),
+        `${entry.id}: mutations manifest must define a mutations array`,
+      ).toBe(true);
+      expect(
+        mutationsManifest.mutations.length,
+        `${entry.id}: mutations manifest must define at least 1 mutation`,
+      ).toBeGreaterThanOrEqual(1);
+      expectedPerModelCounts[entry.id] = mutationsManifest.mutations.length;
+      expectedTotalMutations += mutationsManifest.mutations.length;
+    }
+
+    expect(Object.keys(expectedPerModelCounts).length).toBeGreaterThanOrEqual(
+      3,
+    );
+    expect(expectedTotalMutations).toBeGreaterThanOrEqual(27);
+
+    const gateManifest = loadManifest();
+    const tempDir = mkdtempSync(path.join(tmpdir(), "linger-formal-crlf-"));
     let totalMutations = 0;
     const perModelCounts: Record<string, number> = {};
 
@@ -109,21 +144,6 @@ describe("formal gate Windows CRLF resilience", () => {
         const mutationsManifest = JSON.parse(
           readFileSync(path.join(REPO_ROOT, entry.mutations), "utf8"),
         );
-        expect(
-          Array.isArray(mutationsManifest.mutations),
-          `${entry.id}: mutations manifest must define a mutations array`,
-        ).toBe(true);
-        expect(
-          mutationsManifest.mutations.length,
-          `${entry.id}: mutations manifest must define at least 1 mutation`,
-        ).toBeGreaterThanOrEqual(1);
-        expect(
-          Object.hasOwn(expectedPerModelCounts, entry.id),
-          `${entry.id}: duplicate model id in formal-gate.manifest.json`,
-        ).toBe(false);
-        expectedPerModelCounts[entry.id] = mutationsManifest.mutations.length;
-        expectedTotalMutations += mutationsManifest.mutations.length;
-
         const specPath = path.join(
           REPO_ROOT,
           entry.skill,
@@ -173,10 +193,9 @@ describe("formal gate Windows CRLF resilience", () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
 
-    expect(Object.keys(expectedPerModelCounts).length).toBeGreaterThanOrEqual(
-      3,
+    expect(Object.keys(perModelCounts).sort()).toEqual(
+      Object.keys(expectedPerModelCounts).sort(),
     );
-    expect(expectedTotalMutations).toBeGreaterThanOrEqual(27);
     expect(perModelCounts).toEqual(expectedPerModelCounts);
     expect(totalMutations).toBe(expectedTotalMutations);
     expect(totalMutations).toBeGreaterThanOrEqual(27);
