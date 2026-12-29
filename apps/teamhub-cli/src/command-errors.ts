@@ -288,14 +288,39 @@ export const templatedErrorCodes = Object.keys(templates) as RemoteCode[];
 const MAX_SUGGESTED_COMMAND_LENGTH = 500;
 const SUGGESTED_COMMAND_PREFIX_RE = /^teamhub [A-Za-z0-9]/u;
 const UNSAFE_SUGGESTED_COMMAND_CHAR_RE =
-  /[\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>(){}*?[\]!%^#~]/u;
+  /[\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069`$;|&<>(){}*?[\]!%^#]/u;
+const WINDOWS_DRIVE_FORWARD_SLASH_RE = /^[A-Za-z]:\//u;
+const WINDOWS_SHORT_NAME_SEGMENT_RE =
+  /^[A-Za-z0-9_-]{1,6}~[1-9][0-9]{0,5}(?:\.[A-Za-z0-9_-]{1,3})?$/u;
+
+function isValidWindowsShortPathSegment(segment: string): boolean {
+  if (!WINDOWS_SHORT_NAME_SEGMENT_RE.test(segment)) return false;
+  const dotIndex = segment.indexOf(".");
+  const baseName = dotIndex === -1 ? segment : segment.slice(0, dotIndex);
+  return baseName.length <= 8;
+}
+
+function hasOnlySafeWindowsShortPathTildes(token: string): boolean {
+  if (!token.includes("~")) return true;
+  if (!token.includes("\\") && !WINDOWS_DRIVE_FORWARD_SLASH_RE.test(token)) {
+    return false;
+  }
+  return token
+    .split(/[\\/]/u)
+    .every(
+      (segment) =>
+        !segment.includes("~") || isValidWindowsShortPathSegment(segment),
+    );
+}
 
 /**
  * Validates that a suggested CLI command starts with `teamhub <alnum>`, fits
  * within 500 characters, contains no control/Bidi/shell metacharacters, uses
- * balanced token-delimited quotes, and permits `\` strictly inside single-quoted
+ * balanced token-delimited quotes, permits `\` strictly inside single-quoted
  * tokens (never unquoted, never inside double quotes, never immediately before
- * a closing single quote, and never alongside `"` inside single quotes).
+ * a closing single quote, and never alongside `"` inside single quotes), and
+ * permits `~` strictly inside valid Windows 8.3 short-name path segments within
+ * single-quoted tokens (e.g. `RUNNER~1`, `ADMINI~1`, `PROGRA~1`).
  */
 export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -309,20 +334,22 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
   }
 
   let activeQuote: "'" | '"' | null = null;
+  let singleQuoteStart = -1;
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i]!;
     if (activeQuote === null) {
-      if (ch === "\\") return undefined;
+      if (ch === "\\" || ch === "~") return undefined;
       if (ch === "'" || ch === '"') {
         const prev = trimmed[i - 1];
         if (prev !== " " && prev !== "=") return undefined;
         activeQuote = ch;
+        if (ch === "'") singleQuoteStart = i;
       }
       continue;
     }
 
     if (activeQuote === '"') {
-      if (ch === "\\") return undefined;
+      if (ch === "\\" || ch === "~") return undefined;
       if (ch === '"') {
         const next = trimmed[i + 1];
         if (next !== undefined && next !== " ") return undefined;
@@ -332,15 +359,19 @@ export function sanitizeSuggestedCommand(raw: unknown): string | undefined {
     }
 
     // Inside single quotes: `\` is literal in POSIX sh/bash/zsh and PowerShell,
-    // but we reject `"` (which cmd.exe would treat as an unquoted delimiter)
-    // and reject a trailing `\` immediately before closing `'` (which fish and
+    // and `~` is allowed strictly inside Windows 8.3 short-name path segments.
+    // We reject `"` (which cmd.exe would treat as an unquoted delimiter) and
+    // reject a trailing `\` immediately before closing `'` (which fish and
     // backslash-aware lexers treat as escaping the closing quote).
     if (ch === '"') return undefined;
     if (ch === "'") {
       if (trimmed[i - 1] === "\\") return undefined;
       const next = trimmed[i + 1];
       if (next !== undefined && next !== " ") return undefined;
+      const token = trimmed.slice(singleQuoteStart + 1, i);
+      if (!hasOnlySafeWindowsShortPathTildes(token)) return undefined;
       activeQuote = null;
+      singleQuoteStart = -1;
     }
   }
 
@@ -365,7 +396,7 @@ function safeWaitApprovalSuggestedCommand(
 const GALLERY_OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
 const MEETING_SPEAKER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
 const SAFE_DISPLAY_NAME_RE =
-  /^[^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069"`$;|&<>()\\]{1,120}$/u;
+  /^[^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069"`$;|&<>(){}*?[\]!%^#~\\]{1,120}$/u;
 const SAFE_WIKI_CONTACT_RE = /^[A-Za-z0-9._:/-]{1,120}$/u;
 const GALLERY_VALID_ORIGINS = new Set(["all", "generated", "uploaded"]);
 
@@ -451,55 +482,79 @@ function buildVersionConflictDryRunSuggestion(
       }
       return [flag, quote ? `"${value}"` : value];
     };
+    const isSafeOption = (optionParts: readonly string[]): boolean =>
+      sanitizeSuggestedCommand(
+        ["teamhub", "check", ...optionParts].join(" "),
+      ) !== undefined;
     const rawName =
       typeof input?.display_name === "string" ? input.display_name.trim() : "";
-    const safeName =
-      rawName && SAFE_DISPLAY_NAME_RE.test(rawName) ? rawName : "NAME";
-    const parts = [
-      "teamhub",
-      "meetings",
-      "speakers",
-      "set",
-      captureId,
-      speakerId,
-      ...formatOption("--display-name", safeName, true),
-    ];
+    const candidateNameOption =
+      rawName && SAFE_DISPLAY_NAME_RE.test(rawName)
+        ? formatOption("--display-name", rawName, true)
+        : undefined;
+    const safeNameOption =
+      candidateNameOption && isSafeOption(candidateNameOption)
+        ? candidateNameOption
+        : formatOption("--display-name", "NAME", true);
+    const optionalParts: string[] = [];
     if (
       typeof input?.wiki_contact_id === "string" &&
       SAFE_WIKI_CONTACT_RE.test(input.wiki_contact_id)
     ) {
-      parts.push(
-        ...formatOption("--wiki-contact-id", input.wiki_contact_id, false),
+      const wikiOption = formatOption(
+        "--wiki-contact-id",
+        input.wiki_contact_id,
+        false,
       );
+      if (isSafeOption(wikiOption)) {
+        optionalParts.push(...wikiOption);
+      }
     }
     if (
       typeof input?.contact_document_id === "string" &&
       GALLERY_OPAQUE_ID_RE.test(input.contact_document_id)
     ) {
-      parts.push("--contact-document-id", input.contact_document_id);
-    }
-    if (input?.self === true) {
-      parts.push("--self");
-      if (input?.no_save_self_profile === true) {
-        parts.push("--no-save-self-profile");
+      const docOption = ["--contact-document-id", input.contact_document_id];
+      if (isSafeOption(docOption)) {
+        optionalParts.push(...docOption);
       }
     }
-    parts.push("--dry-run", "--json");
-    const fullCandidate = parts.join(" ");
+    if (input?.self === true) {
+      optionalParts.push("--self");
+      if (input?.no_save_self_profile === true) {
+        optionalParts.push("--no-save-self-profile");
+      }
+    }
+    const buildCandidate = (
+      nameOption: readonly string[],
+      extraOptions: readonly string[],
+    ): string =>
+      [
+        "teamhub",
+        "meetings",
+        "speakers",
+        "set",
+        captureId,
+        speakerId,
+        ...nameOption,
+        ...extraOptions,
+        "--dry-run",
+        "--json",
+      ].join(" ");
+    const fullCandidate = buildCandidate(safeNameOption, optionalParts);
     const safeFull =
-      fullCandidate.length <= 500
+      fullCandidate.length <= MAX_SUGGESTED_COMMAND_LENGTH
         ? sanitizeSuggestedCommand(fullCandidate)
         : undefined;
-    if (safeFull && safeFull.length <= 500) {
+    if (safeFull) {
       return safeFull;
     }
-    const fallbackCandidate = `teamhub meetings speakers set ${captureId} ${speakerId} --display-name "NAME" --dry-run --json`;
-    const safeFallback =
-      fallbackCandidate.length <= 500
-        ? sanitizeSuggestedCommand(fallbackCandidate)
-        : undefined;
-    return safeFallback && safeFallback.length <= 500
-      ? safeFallback
+    const fallbackCandidate = buildCandidate(
+      formatOption("--display-name", "NAME", true),
+      [],
+    );
+    return fallbackCandidate.length <= MAX_SUGGESTED_COMMAND_LENGTH
+      ? sanitizeSuggestedCommand(fallbackCandidate)
       : undefined;
   }
   if (command === "meetings speakers delete") {

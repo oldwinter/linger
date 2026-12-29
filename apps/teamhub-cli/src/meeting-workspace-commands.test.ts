@@ -966,6 +966,45 @@ describe("Anarlog Meeting Workspace CLI commands (P0-5a)", () => {
     const rerunRes = await dryFixture.run(shellTokens.slice(1));
     expect(rerunRes.code, rerunRes.stderr).toBe(0);
 
+    // 409 on unsanitizable display name (e.g. brackets) replaces only --display-name
+    // with "NAME" while preserving valid optional flags and re-parsing cleanly.
+    const bracketConflict = await fixture.run([
+      "meetings",
+      "speakers",
+      "set",
+      "cap_01",
+      "speaker_0",
+      "--display-name",
+      "Alex [Host]",
+      "--wiki-contact-id",
+      "contact_1",
+      "--contact-document-id",
+      "doc_1",
+      "--self",
+      "--no-save-self-profile",
+      "--expected-version",
+      "mspk1:speaker_0:0123456789abcdef",
+      "--json",
+    ]);
+    expect(bracketConflict.code).toBe(3);
+    const parsedBracketErr = JSON.parse(bracketConflict.stderr) as {
+      error: { code: string; suggested_command?: string };
+    };
+    const suggestedBracket = parsedBracketErr.error.suggested_command ?? "";
+    expect(suggestedBracket).toBe(
+      'teamhub meetings speakers set cap_01 speaker_0 --display-name "NAME" --wiki-contact-id contact_1 --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json',
+    );
+    const bracketTokens: string[] = [];
+    for (const match of suggestedBracket.matchAll(
+      /"([^"]*)"|([^\s"]+"[^"]*"[^\s"]*)|(\S+)/gu,
+    )) {
+      const raw = match[1] ?? match[2] ?? match[3] ?? "";
+      bracketTokens.push(raw.replace(/"/gu, ""));
+    }
+    expect(bracketTokens[0]).toBe("teamhub");
+    const bracketRerunRes = await dryFixture.run(bracketTokens.slice(1));
+    expect(bracketRerunRes.code, bracketRerunRes.stderr).toBe(0);
+
     // R2-P2-6(b) & R3-P2-2: Exact 500 / 501 / 509 total-character boundary checks
     // (including the 8-char "teamhub " prefix) using 64-char capture/speaker/doc IDs
     // + 120-char display name + 50/51/59-char wiki contact IDs.

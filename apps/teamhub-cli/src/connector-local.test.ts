@@ -749,6 +749,9 @@ describe("video-gen --provider local", () => {
 
   it.each([
     "C:\\Users\\Administrator\\AppData\\Local\\Temp\\linger-win\\snow.mp4",
+    "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\linger-123\\snow.mp4",
+    "C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\out.mp4",
+    "C:\\PROGRA~1\\App\\out.mp4",
     "C:\\Users\\Alice Smith\\My Videos\\snow fall.mp4",
     "\\\\fileserver\\share\\snow.mp4",
   ])(
@@ -834,6 +837,9 @@ describe("video-gen --provider local", () => {
     'C:\\Users\\a"b\\snow.mp4',
     "C:\\Users\\a!var!\\snow.mp4",
     "C:\\Users\\a;id\\snow.mp4",
+    "C:\\Users\\a~b\\snow.mp4",
+    "~/secret.mp4",
+    "~root/secret.mp4",
     "C:\\Users\\out\\",
     `C:\\Users\\Administrator\\AppData\\Local\\Temp\\${"a".repeat(450)}\\snow.mp4`,
   ])(

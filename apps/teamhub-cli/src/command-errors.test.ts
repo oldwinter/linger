@@ -380,8 +380,13 @@ it("suggests wait approval using shared request_id validation for confirmation a
 it("accepts safe single-quoted Windows paths and existing valid suggested commands", () => {
   const validCommands = [
     "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Administrator\\AppData\\Local\\Temp\\linger-123\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\vitest-1\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\ADMINI~1\\AppData\\Local\\Temp\\out.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\PROGRA~1\\App\\out.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\LINGER~1\\SNOWFA~1.MP4'",
     "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Alice Smith\\My Videos\\snow.mp4'",
     "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output '\\\\fileserver\\share\\snow.mp4'",
+    "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output '\\\\fileserver\\share\\RUNNER~1\\snow.mp4'",
     "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output 'C:\\Users\\Caf\u00e9\\vid\u00e9o.mp4'",
     "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output='C:\\Users\\Alice\\snow.mp4'",
     "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_1' --output '-output.mp4'",
@@ -431,6 +436,25 @@ it("rejects unsafe backslashes, trailing backslash escapes, unbalanced quotes, m
     "teamhub video-gen --output 'C:\\Users\\a\"b\\snow.mp4'",
     "teamhub docs list foo'bar",
     'teamhub docs list foo"bar',
+    // Unquoted and double-quoted tildes, tilde expansion, and non-8.3 tildes
+    "teamhub foo ~/bar",
+    "teamhub foo ~root",
+    "teamhub video-gen --output C:\\Users\\RUNNER~1\\snow.mp4",
+    'teamhub video-gen --output "C:\\Users\\RUNNER~1\\snow.mp4"',
+    "teamhub video-gen --output '~/secret.mp4'",
+    "teamhub video-gen --output '~root/secret.mp4'",
+    "teamhub video-gen --output 'foo ~bar'",
+    "teamhub video-gen --output 'foo~'",
+    "teamhub video-gen --output 'foo~bar'",
+    "teamhub video-gen --output 'foo~1'",
+    "teamhub video-gen --output '%~dp0'",
+    "teamhub video-gen --output 'C:\\Users\\~1\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\~root\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~0\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~1~2\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~123\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~1\\foo~bar\\snow.mp4'",
+    "teamhub video-gen --output 'C:\\Users\\RUNNER~1\\'",
     // Over-500-char Windows command
     over500,
     // Trailing control character
@@ -477,4 +501,44 @@ it("rejects unsafe backslashes, trailing backslash escapes, unbalanced quotes, m
       `char ${JSON.stringify(ch)}`,
     ).toBeUndefined();
   }
+});
+
+it("preserves valid optional flags in meetings speakers set 409 suggestions when display_name is unsanitizable", () => {
+  const conflict = new CliError(
+    "version_conflict",
+    "stale speaker version",
+    { http_status: 409 },
+    "remote",
+  );
+  const formatted = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: "contact_1",
+      contact_document_id: "doc_1",
+      self: true,
+      no_save_self_profile: true,
+    },
+  });
+  expect(formatted.suggested_command).toBe(
+    'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --wiki-contact-id contact_1 --contact-document-id doc_1 --self --no-save-self-profile --dry-run --json',
+  );
+
+  // An unsafe optional ID drops only that flag rather than wiping all valid flags.
+  const partialBad = formatCommandError(conflict, {
+    command: "meetings speakers set",
+    input: {
+      capture_id: "cap_1",
+      speaker_id: "speaker_0",
+      display_name: "Alex [Host]",
+      wiki_contact_id: "bad;id",
+      contact_document_id: "doc_1",
+      self: true,
+    },
+  });
+  expect(partialBad.suggested_command).toBe(
+    'teamhub meetings speakers set cap_1 speaker_0 --display-name "NAME" --contact-document-id doc_1 --self --dry-run --json',
+  );
 });
