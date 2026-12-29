@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { spawnFormalProcess } from "./process-spawn.mjs";
 import { normalizeLineEndings } from "./tlc-mutations.mjs";
+
+const { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } = fs;
 
 const ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -528,9 +530,26 @@ export function validateCrosscheckResult(
   return errors;
 }
 
-export function createTlaTsCommand(model, manifest) {
+function findUpFile(startDir, relPath) {
+  for (let dir = path.resolve(startDir); ; ) {
+    const candidate = path.join(dir, relPath);
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      // Keep walking upward toward the filesystem root.
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+export function createTlaTsCommand(model, manifest, options = {}) {
+  const repoRoot = options.repoRoot ?? ROOT;
+  const platform = options.platform ?? process.platform;
+  const execPath = options.execPath ?? process.execPath;
   const tlaArgs = [
-    path.resolve(ROOT, model.script),
+    path.resolve(repoRoot, model.script),
     "-noTE",
     "-frame",
     "-seed",
@@ -538,17 +557,13 @@ export function createTlaTsCommand(model, manifest) {
     "-fp",
     String(manifest.tlaTs.fingerprintPolynomial),
   ];
-  const cliScript = path.join(ROOT, "node_modules", "tla", "dist", "cli.js");
-  if (existsSync(cliScript)) {
-    return [process.execPath, cliScript, ...tlaArgs];
-  }
-  const binary = path.join(
-    ROOT,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "tla.cmd" : "tla",
-  );
-  return [binary, ...tlaArgs];
+  const cliScript = findUpFile(repoRoot, "node_modules/tla/dist/cli.js");
+  if (cliScript) return [execPath, cliScript, ...tlaArgs];
+  const binRel = `node_modules/.bin/${platform === "win32" ? "tla.cmd" : "tla"}`;
+  return [
+    findUpFile(repoRoot, binRel) ?? path.join(repoRoot, binRel),
+    ...tlaArgs,
+  ];
 }
 
 function parseCliArgs(argv) {

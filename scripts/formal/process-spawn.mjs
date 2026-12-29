@@ -6,11 +6,13 @@ export const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 // Metacharacters that cmd.exe or .cmd/.bat scripts can reinterpret even when
 // wrapped in quotes (env/delayed expansion, quote breakout, chaining, pipes,
-// redirection, grouping, caret escapes, or backticks).
-const WINDOWS_BATCH_METACHAR_PATTERN = /["%!&|<>^()`]/;
+// redirection, caret escapes, or backticks). Parentheses are allowed inside
+// double-quoted tokens (for paths like C:\Program Files (x86)\...).
+const WINDOWS_BATCH_METACHAR_PATTERN = /["%!&|<>^`]/;
 const WINDOWS_BATCH_SAFE_BARE_PATTERN = /^[A-Za-z0-9_./\\:@+-]+$/;
 const WINDOWS_BATCH_EXTENSION_PATTERN = /\.(?:cmd|bat)$/i;
-const PNPM_JS_BASENAME_PATTERN = /^pnpm\.(?:c?m?js)$/i;
+const PNPM_JS_BASENAME_PATTERN = /^pnpm\.(?:c|m)?js$/i;
+const WINDOWS_DRIVE_ABSOLUTE_PATTERN = /^[A-Za-z]:[\\/]/;
 
 function hasAsciiControlChar(value) {
   for (let i = 0; i < value.length; i += 1) {
@@ -34,6 +36,39 @@ function readEnvCaseInsensitive(env, name) {
   return undefined;
 }
 
+function isPositivePid(pid) {
+  return Number.isSafeInteger(pid) && pid > 0;
+}
+
+function isEnoentError(error) {
+  return Boolean(error && typeof error === "object" && error.code === "ENOENT");
+}
+
+function isStrictWindowsAbsolutePath(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || hasAsciiControlChar(trimmed)) return false;
+  if (!path.win32.isAbsolute(trimmed)) return false;
+  if (!WINDOWS_DRIVE_ABSOLUTE_PATTERN.test(trimmed)) return false;
+  const segments = trimmed.split(/[\\/]+/);
+  return !segments.includes("..") && !segments.includes(".");
+}
+
+function checkRegularFile(filePath, { statSync, existsSync } = {}) {
+  try {
+    if (typeof statSync === "function") {
+      return Boolean(statSync(filePath)?.isFile?.());
+    }
+    if (typeof existsSync === "function" && existsSync !== fs.existsSync) {
+      const result = existsSync(filePath);
+      return typeof result === "boolean" ? result : Boolean(result?.isFile?.());
+    }
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function isWindowsBatchFile(executable) {
   const trimmed = String(executable ?? "")
     .trim()
@@ -41,10 +76,7 @@ export function isWindowsBatchFile(executable) {
   return WINDOWS_BATCH_EXTENSION_PATTERN.test(trimmed);
 }
 
-export function resolvePnpmJsEntrypoint(
-  env = process.env,
-  existsSync = fs.existsSync,
-) {
+export function resolvePnpmJsEntrypoint(env = process.env, fileCheck) {
   const npmExecPath = readEnvCaseInsensitive(env, "npm_execpath")?.trim();
   if (!npmExecPath || hasAsciiControlChar(npmExecPath)) {
     return undefined;
@@ -53,11 +85,15 @@ export function resolvePnpmJsEntrypoint(
   if (!PNPM_JS_BASENAME_PATTERN.test(baseName)) {
     return undefined;
   }
-  try {
-    return existsSync(npmExecPath) ? npmExecPath : undefined;
-  } catch {
-    return undefined;
-  }
+  const checkOptions =
+    typeof fileCheck === "function"
+      ? fileCheck === fs.statSync
+        ? { statSync: fileCheck }
+        : { existsSync: fileCheck }
+      : fileCheck && typeof fileCheck === "object"
+        ? fileCheck
+        : undefined;
+  return checkRegularFile(npmExecPath, checkOptions) ? npmExecPath : undefined;
 }
 
 export function quoteWindowsBatchToken(token, label = "argument") {
@@ -84,10 +120,17 @@ export function quoteWindowsBatchToken(token, label = "argument") {
 
 export function resolveWindowsComSpec(env = process.env) {
   const comspec = readEnvCaseInsensitive(env, "ComSpec")?.trim();
-  if (comspec && !hasAsciiControlChar(comspec)) {
+  if (isStrictWindowsAbsolutePath(comspec) && !/[\\/]$/.test(comspec)) {
     return comspec;
   }
-  return "cmd.exe";
+  const rawSystemRoot = readEnvCaseInsensitive(env, "SystemRoot")?.trim();
+  const rawWindir = readEnvCaseInsensitive(env, "windir")?.trim();
+  const systemRoot = isStrictWindowsAbsolutePath(rawSystemRoot)
+    ? rawSystemRoot
+    : isStrictWindowsAbsolutePath(rawWindir)
+      ? rawWindir
+      : "C:\\Windows";
+  return path.win32.join(systemRoot, "System32", "cmd.exe");
 }
 
 /**
@@ -104,7 +147,8 @@ export function resolveFormalCommandLaunch(
     platform = process.platform,
     env = process.env,
     execPath = process.execPath,
-    existsSync = fs.existsSync,
+    statSync,
+    existsSync,
   } = {},
 ) {
   if (
@@ -132,7 +176,7 @@ export function resolveFormalCommandLaunch(
     const normalizedLower = rawExecutable.trim().toLowerCase();
     let batchTarget;
     if (normalizedLower === "pnpm" || normalizedLower === "pnpm.cmd") {
-      const pnpmJs = resolvePnpmJsEntrypoint(env, existsSync);
+      const pnpmJs = resolvePnpmJsEntrypoint(env, { statSync, existsSync });
       if (pnpmJs) {
         return {
           command: execPath,
@@ -152,11 +196,15 @@ export function resolveFormalCommandLaunch(
         quoteWindowsBatchToken(arg, `argument[${index}]`),
       );
       const commandLine = [quotedExe, ...quotedArgs].join(" ");
+      const comspec = resolveWindowsComSpec(env);
       return {
-        command: resolveWindowsComSpec(env),
+        command: comspec,
         args: ["/d", "/s", "/c", `"${commandLine}"`],
         shell: false,
         windowsVerbatimArguments: true,
+        ...(comspec.toLowerCase() !== "cmd.exe"
+          ? { fallbackCommand: "cmd.exe" }
+          : {}),
       };
     }
   }
@@ -181,6 +229,81 @@ function appendBounded(chunks, chunk, state) {
   }
 }
 
+function destroyChildStreams(child) {
+  for (const stream of [child?.stdout, child?.stderr]) {
+    if (!stream) continue;
+    try {
+      stream.removeAllListeners?.("data");
+      stream.on?.("error", () => {});
+      stream.destroy?.();
+    } catch {
+      // Ignore stream cleanup failures on timeout.
+    }
+  }
+}
+
+export function terminateProcessTree(
+  child,
+  {
+    platform = process.platform,
+    spawnImpl = spawn,
+    useProcessGroup = false,
+    signal = "SIGKILL",
+    killProcessImpl,
+  } = {},
+) {
+  const pid = child?.pid;
+  if (platform === "win32") {
+    if (isPositivePid(pid)) {
+      try {
+        const killer = spawnImpl(
+          "taskkill",
+          ["/T", "/F", "/PID", String(pid)],
+          {
+            stdio: "ignore",
+            shell: false,
+            windowsHide: true,
+          },
+        );
+        killer?.on?.("error", () => {});
+        killer?.unref?.();
+      } catch {
+        // Ignore taskkill errors when the process already exited or taskkill is unavailable.
+      }
+    }
+    try {
+      child?.kill?.("SIGKILL");
+    } catch {
+      // Ignore kill failures when the child has already exited.
+    }
+    return;
+  }
+
+  let killedGroup = false;
+  const effectiveKill =
+    killProcessImpl ??
+    (spawnImpl === spawn ? process.kill.bind(process) : undefined);
+  if (
+    useProcessGroup &&
+    isPositivePid(pid) &&
+    typeof effectiveKill === "function"
+  ) {
+    try {
+      effectiveKill(-pid, signal);
+      killedGroup = true;
+    } catch {
+      // Fall back to direct child.kill() on ESRCH/EPERM or non-group processes.
+    }
+  }
+  if (!killedGroup) {
+    try {
+      child?.kill?.(signal);
+    } catch {
+      // Ignore kill failures when the child has already exited.
+    }
+  }
+}
+
 export function spawnFormalProcess(
   command,
   {
@@ -189,8 +312,10 @@ export function spawnFormalProcess(
     timeoutMs = 0,
     platform = process.platform,
     execPath = process.execPath,
-    existsSync = fs.existsSync,
+    statSync,
+    existsSync,
     spawnImpl = spawn,
+    killProcessImpl,
   } = {},
 ) {
   let launch;
@@ -199,6 +324,7 @@ export function spawnFormalProcess(
       platform,
       env: env ?? process.env,
       execPath,
+      statSync,
       existsSync,
     });
   } catch (error) {
@@ -213,83 +339,166 @@ export function spawnFormalProcess(
     });
   }
 
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = spawnImpl(launch.command, launch.args, {
-        cwd,
-        env,
-        stdio: ["ignore", "pipe", "pipe"],
-        shell: false,
-        ...(launch.windowsVerbatimArguments
-          ? { windowsVerbatimArguments: true }
-          : {}),
-        windowsHide: true,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      resolve({
-        stdout: "",
-        stderr: "",
-        output: "",
-        exitCode: null,
-        timedOut: false,
-        error: message,
-      });
-      return;
-    }
+  const useDetachedProcessGroup = platform !== "win32" && timeoutMs > 0;
+  const settleGraceMs =
+    timeoutMs > 0 ? Math.min(250, Math.max(50, Math.floor(timeoutMs / 2))) : 0;
+  const escalationMs =
+    settleGraceMs > 0 ? Math.max(10, Math.floor(settleGraceMs / 2)) : 0;
 
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    const stdoutState = { bytes: 0 };
-    const stderrState = { bytes: 0 };
-    let timedOut = false;
-    let spawnError;
+  return new Promise((resolve) => {
     let settled = false;
 
-    const finish = (code) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      resolve({
-        stdout,
-        stderr,
-        output: `${stdout}${stderr}`,
-        exitCode: code,
-        timedOut,
-        error: spawnError ? spawnError.message : undefined,
+    const runAttempt = (cmd, allowFallback) => {
+      const canFallback =
+        allowFallback &&
+        Boolean(launch.fallbackCommand) &&
+        cmd.toLowerCase() !== launch.fallbackCommand.toLowerCase();
+
+      let child;
+      try {
+        child = spawnImpl(cmd, launch.args, {
+          cwd,
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+          shell: false,
+          ...(useDetachedProcessGroup ? { detached: true } : {}),
+          ...(launch.windowsVerbatimArguments
+            ? { windowsVerbatimArguments: true }
+            : {}),
+          windowsHide: true,
+        });
+      } catch (error) {
+        if (canFallback && isEnoentError(error)) {
+          runAttempt(launch.fallbackCommand, false);
+          return;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        settled = true;
+        resolve({
+          stdout: "",
+          stderr: "",
+          output: "",
+          exitCode: null,
+          timedOut: false,
+          error: message,
+        });
+        return;
+      }
+
+      const stdoutChunks = [];
+      const stderrChunks = [];
+      const stdoutState = { bytes: 0 };
+      const stderrState = { bytes: 0 };
+      let timedOut = false;
+      let sentSigkill = false;
+      let spawnError;
+      let abandoned = false;
+      let killTimer;
+      let settleTimer;
+
+      const clearTimers = () => {
+        if (timer) clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        if (settleTimer) clearTimeout(settleTimer);
+      };
+
+      const finish = (code) => {
+        if (abandoned || settled) return;
+        settled = true;
+        clearTimers();
+        if (timedOut && platform !== "win32" && !sentSigkill) {
+          sentSigkill = true;
+          terminateProcessTree(child, {
+            platform,
+            spawnImpl,
+            useProcessGroup: useDetachedProcessGroup,
+            signal: "SIGKILL",
+            killProcessImpl,
+          });
+        }
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        const stderr = Buffer.concat(stderrChunks).toString("utf8");
+        resolve({
+          stdout,
+          stderr,
+          output: `${stdout}${stderr}`,
+          exitCode: code,
+          timedOut,
+          error: spawnError ? spawnError.message : undefined,
+        });
+      };
+
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              if (abandoned || settled) return;
+              timedOut = true;
+              destroyChildStreams(child);
+              if (platform === "win32") {
+                sentSigkill = true;
+                terminateProcessTree(child, {
+                  platform,
+                  spawnImpl,
+                  useProcessGroup: false,
+                  signal: "SIGKILL",
+                  killProcessImpl,
+                });
+              } else {
+                terminateProcessTree(child, {
+                  platform,
+                  spawnImpl,
+                  useProcessGroup: useDetachedProcessGroup,
+                  signal: "SIGTERM",
+                  killProcessImpl,
+                });
+                if (abandoned || settled) return;
+                killTimer = setTimeout(() => {
+                  if (abandoned || settled) return;
+                  sentSigkill = true;
+                  terminateProcessTree(child, {
+                    platform,
+                    spawnImpl,
+                    useProcessGroup: useDetachedProcessGroup,
+                    signal: "SIGKILL",
+                    killProcessImpl,
+                  });
+                }, escalationMs);
+                killTimer.unref?.();
+              }
+              if (abandoned || settled) return;
+              settleTimer = setTimeout(() => {
+                finish(null);
+              }, settleGraceMs);
+              settleTimer.unref?.();
+            }, timeoutMs)
+          : undefined;
+
+      child.stdout?.on("data", (chunk) => {
+        if (!abandoned) appendBounded(stdoutChunks, chunk, stdoutState);
+      });
+      child.stderr?.on("data", (chunk) => {
+        if (!abandoned) appendBounded(stderrChunks, chunk, stderrState);
+      });
+      child.on("error", (err) => {
+        if (abandoned || settled) return;
+        if (canFallback && child.pid === undefined && isEnoentError(err)) {
+          abandoned = true;
+          clearTimers();
+          destroyChildStreams(child);
+          runAttempt(launch.fallbackCommand, false);
+          return;
+        }
+        spawnError = err;
+        if (child.pid === undefined) {
+          finish(null);
+        }
+      });
+      child.on("close", (code) => {
+        finish(code);
       });
     };
 
-    const timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Ignore kill failures when the child has already exited.
-            }
-          }, timeoutMs)
-        : undefined;
-
-    child.stdout?.on("data", (chunk) =>
-      appendBounded(stdoutChunks, chunk, stdoutState),
-    );
-    child.stderr?.on("data", (chunk) =>
-      appendBounded(stderrChunks, chunk, stderrState),
-    );
-    child.on("error", (err) => {
-      spawnError = err;
-      if (child.pid === undefined) {
-        finish(null);
-      }
-    });
-    child.on("close", (code) => {
-      finish(code);
-    });
+    runAttempt(launch.command, true);
   });
 }
 
@@ -301,7 +510,8 @@ export function spawnSyncFormalProcess(
     encoding = "utf8",
     platform = process.platform,
     execPath = process.execPath,
-    existsSync = fs.existsSync,
+    statSync,
+    existsSync,
     spawnSyncImpl = spawnSync,
   } = {},
 ) {
@@ -311,6 +521,7 @@ export function spawnSyncFormalProcess(
       platform,
       env: env ?? process.env,
       execPath,
+      statSync,
       existsSync,
     });
   } catch (error) {
@@ -322,23 +533,35 @@ export function spawnSyncFormalProcess(
     };
   }
 
-  try {
-    return spawnSyncImpl(launch.command, launch.args, {
-      cwd,
-      env,
-      encoding,
-      shell: false,
-      ...(launch.windowsVerbatimArguments
-        ? { windowsVerbatimArguments: true }
-        : {}),
-      windowsHide: true,
-    });
-  } catch (error) {
-    return {
-      status: null,
-      stdout: "",
-      stderr: "",
-      error: error instanceof Error ? error : new Error(String(error)),
-    };
+  const runSyncAttempt = (cmd) => {
+    try {
+      return spawnSyncImpl(cmd, launch.args, {
+        cwd,
+        env,
+        encoding,
+        shell: false,
+        ...(launch.windowsVerbatimArguments
+          ? { windowsVerbatimArguments: true }
+          : {}),
+        windowsHide: true,
+      });
+    } catch (error) {
+      return {
+        status: null,
+        stdout: "",
+        stderr: "",
+        error: error instanceof Error ? error : new Error(String(error)),
+      };
+    }
+  };
+
+  const first = runSyncAttempt(launch.command);
+  if (
+    isEnoentError(first?.error) &&
+    launch.fallbackCommand &&
+    launch.command.toLowerCase() !== launch.fallbackCommand.toLowerCase()
+  ) {
+    return runSyncAttempt(launch.fallbackCommand);
   }
+  return first;
 }

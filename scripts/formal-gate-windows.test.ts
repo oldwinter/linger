@@ -1,5 +1,11 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -17,6 +23,8 @@ import {
   isWindowsBatchFile,
   quoteWindowsBatchToken,
   resolveFormalCommandLaunch,
+  resolvePnpmJsEntrypoint,
+  resolveWindowsComSpec,
   spawnFormalProcess,
   spawnSyncFormalProcess,
 } from "./formal/process-spawn.mjs";
@@ -38,19 +46,40 @@ class FakeChildProcess extends EventEmitter {
   pid: number | undefined;
   stdout = new EventEmitter();
   stderr = new EventEmitter();
+  killSignals: Array<string | undefined> = [];
+  private readonly killResult: boolean;
 
-  constructor(pid: number | undefined) {
+  constructor(pid: number | undefined, killResult = true) {
     super();
     this.pid = pid;
+    this.killResult = killResult;
   }
 
-  kill(): boolean {
-    return true;
+  kill(signal?: string): boolean {
+    this.killSignals.push(signal);
+    return this.killResult;
+  }
+
+  unref(): void {
+    // No-op stub for unref().
   }
 }
 
-function createFakeChild(pid?: number): FakeChildProcess {
-  return new FakeChildProcess(pid);
+function createFakeChild(pid?: number, killResult = true): FakeChildProcess {
+  return new FakeChildProcess(pid, killResult);
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? String(error.code)
+        : "";
+    return code === "EPERM";
+  }
 }
 
 describe("formal gate Windows CRLF resilience", () => {
@@ -248,7 +277,7 @@ describe("formal gate Windows CRLF resilience", () => {
 });
 
 describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
-  it("invokes pnpm.cjs directly via node when npm_execpath points to an existing pnpm JS entrypoint", async () => {
+  it("invokes pnpm.cjs directly via node when npm_execpath points to a regular pnpm JS file", async () => {
     const calls: RecordedSpawnCall[] = [];
     const pnpmJs = "C:\\Users\\ci\\AppData\\Local\\pnpm\\dist\\pnpm.cjs";
     const result = await spawnRecorder(["pnpm", "exec", "vitest", "run"], {
@@ -287,6 +316,51 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
       },
     });
     expect(calls[0]!.options.windowsVerbatimArguments).toBeUndefined();
+  });
+
+  it("rejects directories named pnpm.cjs and bogus pnpm.cmjs names in resolvePnpmJsEntrypoint", () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "linger-pnpm-entry-"));
+    try {
+      const dirAsPnpmCjs = path.join(tempDir, "pnpm.cjs");
+      mkdirSync(dirAsPnpmCjs);
+
+      const cmjsFile = path.join(tempDir, "pnpm.cmjs");
+      writeFileSync(cmjsFile, "// invalid extension\n", "utf8");
+
+      const validFiles = ["pnpm.js", "pnpm.mjs"].map((name) => {
+        const target = path.join(tempDir, name);
+        writeFileSync(target, "// valid\n", "utf8");
+        return target;
+      });
+      const nestedDir = path.join(tempDir, "nested");
+      mkdirSync(nestedDir);
+      const realPnpmCjs = path.join(nestedDir, "pnpm.cjs");
+      writeFileSync(realPnpmCjs, "// valid cjs\n", "utf8");
+
+      expect(
+        resolvePnpmJsEntrypoint({ npm_execpath: dirAsPnpmCjs }),
+      ).toBeUndefined();
+      expect(
+        resolvePnpmJsEntrypoint({ npm_execpath: cmjsFile }),
+      ).toBeUndefined();
+      for (const target of [...validFiles, realPnpmCjs]) {
+        expect(resolvePnpmJsEntrypoint({ npm_execpath: target })).toBe(target);
+      }
+
+      const fallbackLaunch = resolveFormalCommandLaunch(["pnpm", "--version"], {
+        platform: "win32",
+        env: { npm_execpath: dirAsPnpmCjs, SystemRoot: "C:\\Windows" },
+      });
+      expect(fallbackLaunch.command).toBe("C:\\Windows\\System32\\cmd.exe");
+      expect(fallbackLaunch.args).toEqual([
+        "/d",
+        "/s",
+        "/c",
+        '"pnpm.cmd --version"',
+      ]);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("never spawns raw pnpm.cmd with shell: false on win32 and routes .cmd/.bat shims via ComSpec /d /s /c", async () => {
@@ -350,7 +424,8 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
       { platform: "win32", env: {} },
     );
     expect(explicitCmd).toEqual({
-      command: "cmd.exe",
+      command: "C:\\Windows\\System32\\cmd.exe",
+      fallbackCommand: "cmd.exe",
       args: [
         "/d",
         "/s",
@@ -368,6 +443,173 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
     expect(quoteWindowsBatchToken("C:\\dir with space\\")).toBe(
       '"C:\\dir with space\\\\"',
     );
+  });
+
+  it("allows parenthesized C:\\Program Files (x86) batch commands and arguments with double-quoted cmd.exe /d /s /c", async () => {
+    const calls: RecordedSpawnCall[] = [];
+    const result = await spawnRecorder(
+      [
+        "C:\\Program Files (x86)\\nodejs\\pnpm.cmd",
+        "exec",
+        "C:\\Program Files (x86)\\app\\trace.jsonl",
+      ],
+      {
+        platform: "win32",
+        env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+        spawnImpl: (
+          command: string,
+          args: string[],
+          options: Record<string, unknown>,
+        ) => {
+          calls.push({ command, args, options });
+          const child = createFakeChild(2026);
+          queueMicrotask(() => child.emit("close", 0));
+          return child;
+        },
+      },
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: [
+        "/d",
+        "/s",
+        "/c",
+        '""C:\\Program Files (x86)\\nodejs\\pnpm.cmd" exec "C:\\Program Files (x86)\\app\\trace.jsonl""',
+      ],
+      options: {
+        cwd: undefined,
+        env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+        stdio: ["ignore", "pipe", "pipe"],
+        shell: false,
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+      },
+    });
+
+    expect(quoteWindowsBatchToken("")).toBe('""');
+    expect(quoteWindowsBatchToken("a;b")).toBe('"a;b"');
+    expect(quoteWindowsBatchToken("a,b")).toBe('"a,b"');
+    expect(quoteWindowsBatchToken("a=b")).toBe('"a=b"');
+    expect(quoteWindowsBatchToken("(x86)")).toBe('"(x86)"');
+  });
+
+  it("ignores relative or traversal ComSpec and falls back once to cmd.exe on ENOENT", async () => {
+    expect(
+      resolveWindowsComSpec({
+        ComSpec: ".\\cmd.exe",
+        SystemRoot: "D:\\WinNT",
+      }),
+    ).toBe("D:\\WinNT\\System32\\cmd.exe");
+    expect(
+      resolveWindowsComSpec({
+        ComSpec: "cmd.exe",
+        windir: "E:\\Windows",
+      }),
+    ).toBe("E:\\Windows\\System32\\cmd.exe");
+    expect(
+      resolveWindowsComSpec({
+        ComSpec: "C:\\Windows\\..\\evil\\cmd.exe",
+      }),
+    ).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(
+      resolveWindowsComSpec({
+        ComSpec: "\\\\attacker\\share\\cmd.exe",
+      }),
+    ).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(
+      resolveWindowsComSpec({
+        ComSpec: "\\Windows\\System32\\cmd.exe",
+      }),
+    ).toBe("C:\\Windows\\System32\\cmd.exe");
+
+    const enoent = Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
+    const syncThrowCalls: RecordedSpawnCall[] = [];
+    const fallbackAfterSyncThrow = await spawnRecorder(["pnpm", "--version"], {
+      platform: "win32",
+      env: { ComSpec: "D:\\Missing\\cmd.exe" },
+      spawnImpl: (
+        command: string,
+        args: string[],
+        options: Record<string, unknown>,
+      ) => {
+        syncThrowCalls.push({ command, args, options });
+        if (command === "D:\\Missing\\cmd.exe") {
+          throw enoent;
+        }
+        const child = createFakeChild(5150);
+        queueMicrotask(() => {
+          child.stdout.emit("data", Buffer.from("10.0.0\n"));
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+    expect(fallbackAfterSyncThrow).toMatchObject({
+      exitCode: 0,
+      stdout: "10.0.0\n",
+      error: undefined,
+    });
+    expect(syncThrowCalls.map((call) => call.command)).toEqual([
+      "D:\\Missing\\cmd.exe",
+      "cmd.exe",
+    ]);
+    expect(syncThrowCalls[1]!.args).toEqual(syncThrowCalls[0]!.args);
+    expect(syncThrowCalls[1]!.options).toEqual(syncThrowCalls[0]!.options);
+
+    const asyncErrorCalls: RecordedSpawnCall[] = [];
+    const fallbackAfterAsyncError = await spawnRecorder(["pnpm", "--version"], {
+      platform: "win32",
+      env: { ComSpec: "D:\\Missing\\cmd.exe" },
+      spawnImpl: (
+        command: string,
+        args: string[],
+        options: Record<string, unknown>,
+      ) => {
+        asyncErrorCalls.push({ command, args, options });
+        if (command === "D:\\Missing\\cmd.exe") {
+          const failedChild = createFakeChild(undefined);
+          queueMicrotask(() => {
+            failedChild.emit("error", enoent);
+            failedChild.emit("close", null);
+          });
+          return failedChild;
+        }
+        const okChild = createFakeChild(5151);
+        queueMicrotask(() => {
+          okChild.stdout.emit("data", Buffer.from("ok\n"));
+          okChild.emit("close", 0);
+        });
+        return okChild;
+      },
+    });
+    expect(fallbackAfterAsyncError).toMatchObject({
+      exitCode: 0,
+      stdout: "ok\n",
+      error: undefined,
+    });
+    expect(asyncErrorCalls.map((call) => call.command)).toEqual([
+      "D:\\Missing\\cmd.exe",
+      "cmd.exe",
+    ]);
+
+    const syncApiCalls: string[] = [];
+    const syncFallback = spawnSyncFormalProcess(["pnpm", "--version"], {
+      platform: "win32",
+      env: { ComSpec: "D:\\Missing\\cmd.exe" },
+      spawnSyncImpl: (command: string) => {
+        syncApiCalls.push(command);
+        if (command === "D:\\Missing\\cmd.exe") {
+          return { status: null, stdout: "", stderr: "", error: enoent };
+        }
+        return { status: 0, stdout: "10.0.0\n", stderr: "", error: undefined };
+      },
+    });
+    expect(syncFallback).toMatchObject({ status: 0, stdout: "10.0.0\n" });
+    expect(syncApiCalls).toEqual(["D:\\Missing\\cmd.exe", "cmd.exe"]);
   });
 
   it("keeps non-batch Windows executables (go, node, java) direct without cmd.exe", () => {
@@ -422,7 +664,6 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
       'say"hi',
       "a<b",
       "a>b",
-      "(a)",
       "`whoami`",
       "line1\nline2",
       "line1\rline2",
@@ -500,7 +741,111 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
     });
   });
 
-  it("prefers direct Node execution of tla-ts cli.js over tla.cmd in createTlaTsCommand", () => {
+  it("terminates real grandchild processes holding inherited pipes on timeout well under 500ms", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "linger-formal-timeout-"));
+    const grandPidPath = path.join(tempDir, "grand.pid");
+    let grandPid: number | undefined;
+    try {
+      const parentScript = [
+        'const { spawn } = require("node:child_process");',
+        'const fs = require("node:fs");',
+        'const grand = spawn(process.execPath, ["-e", "setTimeout(() => {}, 900)"], { stdio: "inherit" });',
+        `fs.writeFileSync(${JSON.stringify(grandPidPath)}, String(grand.pid));`,
+        "setTimeout(() => {}, 900);",
+      ].join("\n");
+
+      const started = Date.now();
+      const result = await spawnRecorder(
+        [process.execPath, "-e", parentScript],
+        {
+          timeoutMs: 150,
+        },
+      );
+      const elapsedMs = Date.now() - started;
+
+      expect(result.timedOut).toBe(true);
+      expect(elapsedMs).toBeLessThan(500);
+
+      const rawPid = readFileSync(grandPidPath, "utf8").trim();
+      grandPid = Number(rawPid);
+      expect(Number.isSafeInteger(grandPid) && grandPid > 0).toBe(true);
+
+      const deadline = Date.now() + 200;
+      while (Date.now() < deadline && isPidAlive(grandPid)) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(isPidAlive(grandPid)).toBe(false);
+    } finally {
+      if (grandPid && isPidAlive(grandPid)) {
+        try {
+          process.kill(grandPid, "SIGKILL");
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("settles boundedly on timeout when kill() returns false and close never fires", async () => {
+    const fakeChild = createFakeChild(98765, false);
+    const started = Date.now();
+    const result = await spawnRecorder(["node", "-e", "0"], {
+      platform: "linux",
+      timeoutMs: 80,
+      spawnImpl: () => fakeChild,
+    });
+    const elapsedMs = Date.now() - started;
+
+    expect(result).toEqual({
+      stdout: "",
+      stderr: "",
+      output: "",
+      exitCode: null,
+      timedOut: true,
+      error: undefined,
+    });
+    expect(fakeChild.killSignals).toContain("SIGTERM");
+    expect(fakeChild.killSignals).toContain("SIGKILL");
+    expect(elapsedMs).toBeLessThan(400);
+  });
+
+  it("invokes taskkill /T /F /PID <pid> with windowsHide: true on simulated win32 timeout", async () => {
+    const calls: RecordedSpawnCall[] = [];
+    const targetChild = createFakeChild(4321);
+    const result = await spawnRecorder(["pnpm", "exec", "vitest"], {
+      platform: "win32",
+      env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+      timeoutMs: 50,
+      spawnImpl: (
+        command: string,
+        args: string[],
+        options: Record<string, unknown>,
+      ) => {
+        calls.push({ command, args, options });
+        if (command === "taskkill") {
+          return createFakeChild(4322);
+        }
+        return targetChild;
+      },
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.exitCode).toBeNull();
+    expect(targetChild.killSignals).toContain("SIGKILL");
+    const taskkillCall = calls.find((call) => call.command === "taskkill");
+    expect(taskkillCall).toEqual({
+      command: "taskkill",
+      args: ["/T", "/F", "/PID", "4321"],
+      options: {
+        stdio: "ignore",
+        shell: false,
+        windowsHide: true,
+      },
+    });
+  });
+
+  it("prefers direct Node execution of tla-ts cli.js and resolves hoisted parent node_modules", () => {
     const manifest = loadManifest();
     const cmd = createTlaTsCommand(manifest.tlaTs.models[0], manifest);
     expect(cmd[0]).toBe(process.execPath);
@@ -508,5 +853,51 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
       path.join(REPO_ROOT, "node_modules", "tla", "dist", "cli.js"),
     );
     expect(cmd[1].endsWith(".cmd")).toBe(false);
+
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "linger-tla-hoisted-"));
+    try {
+      const hoistedCli = path.join(
+        tempRoot,
+        "node_modules",
+        "tla",
+        "dist",
+        "cli.js",
+      );
+      mkdirSync(path.dirname(hoistedCli), { recursive: true });
+      writeFileSync(hoistedCli, "#!/usr/bin/env node\n", "utf8");
+
+      const childWorkspace = path.join(tempRoot, "packages", "sub-workspace");
+      mkdirSync(childWorkspace, { recursive: true });
+      // Ensure a directory literally named cli.js in the child is ignored in favor of the hoisted file.
+      mkdirSync(
+        path.join(childWorkspace, "node_modules", "tla", "dist", "cli.js"),
+        {
+          recursive: true,
+        },
+      );
+
+      const hoistedCmd = createTlaTsCommand(
+        { id: "sample", script: "models/sample.tla.ts" },
+        manifest,
+        {
+          repoRoot: childWorkspace,
+          platform: "win32",
+          execPath: "C:\\Program Files\\nodejs\\node.exe",
+        },
+      );
+      expect(hoistedCmd).toEqual([
+        "C:\\Program Files\\nodejs\\node.exe",
+        hoistedCli,
+        path.resolve(childWorkspace, "models/sample.tla.ts"),
+        "-noTE",
+        "-frame",
+        "-seed",
+        String(manifest.tlaTs.seed),
+        "-fp",
+        String(manifest.tlaTs.fingerprintPolynomial),
+      ]);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });
