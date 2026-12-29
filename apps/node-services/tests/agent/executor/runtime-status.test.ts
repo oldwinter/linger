@@ -1412,6 +1412,109 @@ describe("TeamHub Runtime status publisher", () => {
       expect.objectContaining({ eventType: "usage.updated" }),
     );
   });
+
+  it("isolates HTTP 400 fallback across mixed batches so rejecting mcp_diagnosis preserves prompt_cache_* fields and command IDs", async () => {
+    const { log, logger } = createTestLogger();
+    const accepted: OfferedEvent[] = [];
+    const seenBatches: OfferedBatch[] = [];
+    const client = {
+      openStatus: vi.fn(async () => ({ opened: true, room_id: "room_1" })),
+      offerPresentationEvents: vi.fn(async (body: OfferedBatch) => {
+        seenBatches.push(body);
+        if (body.events.some((entry) => "mcp_diagnosis" in entry.event)) {
+          throw new TeamHubRuntimeStateError(
+            400,
+            "unknown field mcp_diagnosis",
+          );
+        }
+        for (const item of body.events) {
+          accepted.push({ ...item, local_run_id: body.local_run_id });
+        }
+        return { accepted: true, event_ordinal: String(accepted.length) };
+      }),
+    } as unknown as TeamHubRuntimeStateClient;
+
+    const session = await createRuntimeStatusPublisher({
+      client,
+      logger,
+    }).open(validOpenInput());
+
+    await session.publish([
+      {
+        type: "status.changed",
+        status: "working",
+        mcpDiagnosis: {
+          status: "degraded",
+          retryable: true,
+          settingsRoute: "/settings/services#mcp",
+          servers: [
+            {
+              serverId: "github",
+              displayName: "GitHub",
+              reason: "credentials_missing",
+              detail: "Missing credentials",
+              retryable: true,
+            },
+          ],
+        },
+      },
+      {
+        type: "usage.updated",
+        model: "claude-sonnet-4-5",
+        lastUsage: {
+          input: 1_000,
+          cacheRead: 18_000,
+          cacheWrite: 2_000,
+          output: 400,
+        },
+        cumulativeUsage: {
+          input: 1_000,
+          cacheRead: 18_000,
+          cacheWrite: 2_000,
+          output: 400,
+        },
+        requestCount: 1,
+        toolCount: 0,
+        toolErrorCount: 0,
+        toolTotalMs: 0,
+        promptCacheExpiresAt: "2026-12-29T12:05:00.000Z",
+        promptCacheEstimated: false,
+        promptCacheTokens: 20_000,
+        promptCacheTtlSeconds: 300,
+      },
+    ]);
+
+    const initialMixedBatch = seenBatches[1]!;
+    expect(initialMixedBatch.events).toHaveLength(2);
+    const [statusCmdId, usageCmdId] = initialMixedBatch.events.map(
+      (item) => item.command_id,
+    );
+
+    const acceptedStatus = accepted.find(
+      (item) => item.command_id === statusCmdId,
+    );
+    const acceptedUsage = accepted.find(
+      (item) => item.command_id === usageCmdId,
+    );
+
+    expect(acceptedStatus?.event).toEqual({
+      type: "status.changed",
+      status: "working",
+    });
+    expect(acceptedUsage?.event).toMatchObject({
+      type: "usage.updated",
+      model: "claude-sonnet-4-5",
+      prompt_cache_expires_at: "2026-12-29T12:05:00.000Z",
+      prompt_cache_estimated: false,
+      prompt_cache_tokens: 20_000,
+      prompt_cache_ttl_seconds: 300,
+    });
+    expect(log).toHaveBeenCalledWith(
+      "warn",
+      "runtime_status.legacy_teamhub_fallback",
+      { executionId: "run_1", operation: "offerPresentationEvents" },
+    );
+  });
 });
 
 type OpenStatusRequest = RuntimeStateSchemas["OpenAgentRuntimeStatusRequest"];

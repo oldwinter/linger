@@ -1038,7 +1038,17 @@ func TestPublishLocalModelsOMLXForwardCompatAndMultimodalArbiterPreservation(t *
 	// on 24 GiB Mac using the preserved snapshot (coexist for Z-Image Turbo 6 GiB, soft-yield /
 	// exclusive lease for Wan2.1 video 11 GiB without losing oMLX tracking).
 	llmCtrl := multimodal.NewOMLXLLMController(backend, func(_ context.Context) (wire.LocalModelsSnapshot, error) {
-		return fullSnap, nil
+		if loaded.Load() {
+			return fullSnap, nil
+		}
+		updated := fullSnap
+		updated.Models = append([]wire.LocalModel(nil), fullSnap.Models...)
+		for i := range updated.Models {
+			if updated.Models[i].ID == omlxLoaded.ID {
+				updated.Models[i].State = "idle"
+			}
+		}
+		return updated, nil
 	})
 	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
 		HostTotalMemoryBytes: 24 << 30,

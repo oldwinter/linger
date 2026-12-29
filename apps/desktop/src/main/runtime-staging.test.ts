@@ -508,6 +508,7 @@ describe("runtime-staging", () => {
     const makeWinDaemon = (overrides: {
       protocol?: number;
       detachable?: boolean;
+      hasDesktopOwnedRuntimeProxy?: boolean;
       executablePath?: string;
       computerToolsDir?: string;
       teamhubCliDirectory?: string;
@@ -519,6 +520,8 @@ describe("runtime-staging", () => {
     }) =>
       ({
         canDetachForUpdate: () => overrides.detachable ?? true,
+        hasDesktopOwnedRuntimeProxy: () =>
+          overrides.hasDesktopOwnedRuntimeProxy ?? false,
         observedBridgeProtocolVersion: () => overrides.protocol ?? 1,
         attachedAppVersion: () => "0.17.0",
         activeRuntimePaths: () => ({
@@ -609,6 +612,12 @@ describe("runtime-staging", () => {
       eligible: false,
       reason: "daemon_not_detachable",
     });
+    expect(
+      await assessWin(makeWinDaemon({ hasDesktopOwnedRuntimeProxy: true })),
+    ).toEqual({
+      eligible: false,
+      reason: "desktop_owned_runtime_proxy",
+    });
   });
 
   it("fails closed in createCanSurviveShellRestart when CLI/Node paths sit inside install roots or protocol is unobserved/0 (P1-6)", async () => {
@@ -624,6 +633,7 @@ describe("runtime-staging", () => {
 
     const makeDaemon = (overrides: {
       protocol?: number;
+      hasDesktopOwnedRuntimeProxy?: boolean;
       executablePath?: string;
       computerToolsDir?: string;
       teamhubCliDirectory?: string;
@@ -632,6 +642,8 @@ describe("runtime-staging", () => {
     }) =>
       ({
         canDetachForUpdate: () => true,
+        hasDesktopOwnedRuntimeProxy: () =>
+          overrides.hasDesktopOwnedRuntimeProxy ?? false,
         observedBridgeProtocolVersion: () => overrides.protocol,
         attachedAppVersion: () => "0.16.20",
         activeRuntimePaths: () => ({

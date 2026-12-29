@@ -57,8 +57,11 @@ type PrecheckRunnerConfig struct {
 	Timeout time.Duration
 	// WorkDir optionally confines server-side precheck filesystem and git
 	// operands (git, jq file arguments, ls, stat, and file-probing test/[
-	// expressions) to this directory. When empty, filesystem-reading and git
-	// precheck operations fail closed with RejectedByPolicy.
+	// expressions) to this directory. When set, only commands accepted by the
+	// structured read-only parser may execute and any other command fails closed
+	// with RejectedByPolicy without falling back to a shell. When empty,
+	// filesystem-reading and git precheck operations fail closed with
+	// RejectedByPolicy.
 	WorkDir string
 	// BaseEnv supplies the host environment pairs to filter through the strict
 	// allowlist. Defaults to os.Environ when nil.
@@ -81,7 +84,7 @@ func NewPrecheckRunner(cfg PrecheckRunnerConfig) PrecheckRunner {
 		baseEnv = os.Environ
 	}
 	enabled := cfg.Enabled
-	confinedWorkDir := strings.TrimSpace(cfg.WorkDir)
+	confinedWorkDir := cfg.WorkDir
 
 	return func(ctx context.Context, routine Reminder) (PrecheckResult, error) {
 		if !enabled {
@@ -112,9 +115,26 @@ func NewPrecheckRunner(cfg PrecheckRunnerConfig) PrecheckRunner {
 }
 
 func runPrecheckCommandWithWorkDir(ctx context.Context, command string, timeout time.Duration, hostVars []string, confinedWorkDir string) (PrecheckResult, error) {
+	trimmedWorkDir := strings.TrimSpace(confinedWorkDir)
+	if confinedWorkDir != "" && trimmedWorkDir == "" {
+		return PrecheckResult{
+			Passed:           false,
+			ExitCode:         -1,
+			RejectedByPolicy: true,
+			Detail:           "precheck command rejected by read-only policy",
+		}, nil
+	}
 	procVars, workDir := buildPrecheckProcessVars(hostVars)
 	if clauses, err := parsePrecheckClauses(command); err == nil {
-		return runValidatedPrecheckClauses(ctx, clauses, timeout, procVars, workDir, confinedWorkDir)
+		return runValidatedPrecheckClauses(ctx, clauses, timeout, procVars, workDir, trimmedWorkDir)
+	}
+	if trimmedWorkDir != "" {
+		return PrecheckResult{
+			Passed:           false,
+			ExitCode:         -1,
+			RejectedByPolicy: true,
+			Detail:           "precheck command rejected by read-only policy",
+		}, nil
 	}
 	if hasUnsafeRawPrecheckProgramInvocation(command) {
 		return PrecheckResult{
@@ -124,7 +144,15 @@ func runPrecheckCommandWithWorkDir(ctx context.Context, command string, timeout 
 			Detail:           "precheck command rejected by read-only policy",
 		}, nil
 	}
+	return runRawShellPrecheckCommand(ctx, command, timeout, procVars, workDir)
+}
 
+func runRawShellPrecheckWithHostEnv(ctx context.Context, command string, timeout time.Duration, hostVars []string) (PrecheckResult, error) {
+	procVars, workDir := buildPrecheckProcessVars(hostVars)
+	return runRawShellPrecheckCommand(ctx, command, timeout, procVars, workDir)
+}
+
+func runRawShellPrecheckCommand(ctx context.Context, command string, timeout time.Duration, procVars []string, workDir string) (PrecheckResult, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

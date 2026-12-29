@@ -89,6 +89,7 @@ import {
   markTransientOverlayWindow,
 } from "./dock-visibility-lingerx.js";
 import { HapticsLingerxModule } from "./haptics-lingerx.js";
+import { detectSystemProxyConfig } from "./system-proxy.js";
 import { DriverUpdater } from "./driver-updater.js";
 import {
   detectWindowsNvidiaGpuName,
@@ -830,6 +831,13 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       localServer.initialRuntimeReady,
     ]).then(([env]) => env),
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+    detectOsProxyConfig: () => detectSystemProxyConfig(),
+    observePowerResume: (listener) => {
+      powerMonitor.on("resume", listener);
+      return () => {
+        powerMonitor.off("resume", listener);
+      };
+    },
     localmodelsKit: localServer,
     reconcileLocalmodelsRuntime: async (ctx, env) => {
       await localServer.reconcileLocalmodelsRuntimeEnvironment({ ctx, env });

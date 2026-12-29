@@ -9,6 +9,7 @@ import dev.oldwinter.lingerx.core.RouteDiagnosticsDto
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.openLocalChat
 import dev.oldwinter.lingerx.core.tryLanUpgrade
+import dev.oldwinter.lingerx.resolveSafeBannerErrorMessage
 import dev.oldwinter.lingerx.ui.screens.ConnectScreen
 
 internal data class CompanionConnectRouteStatus(
@@ -60,7 +61,7 @@ internal fun RenderCompanionConnectDestination(
         languagePref = state.core.prefs.language,
         isDark = isDark,
         busy = state.busy,
-        errorMessage = state.bannerError,
+        errorMessage = resolveSafeBannerErrorMessage(state),
         relayPendingCode = state.core.relayPendingCode,
         canNavigateBack = state.connectBackDestination() != null,
         pinProbe = state.pinProbe,

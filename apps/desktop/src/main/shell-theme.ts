@@ -31,7 +31,8 @@ export function currentShellColors(): ShellColors {
 const appliedListeners = new Set<(preference: ThemePreference) => void>();
 
 /** Syncs Electron's nativeTheme source so titlebars and shell pages match the SPA. */
-export function applyShellTheme(preference: ThemePreference): void {
+export function applyShellTheme(theme: ThemePreference | "black"): void {
+  const preference = theme === "black" ? "dark" : theme;
   if (nativeTheme) {
     nativeTheme.themeSource = preference;
   }

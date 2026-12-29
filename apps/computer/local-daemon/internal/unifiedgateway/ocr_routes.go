@@ -14,6 +14,8 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 const (
@@ -549,8 +551,15 @@ func normalizeOCRProbeError(ctx context.Context, err error) error {
 }
 
 func publicOCRError(err error) (status int, code, message string) {
+	if arbCode, _, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		return http.StatusServiceUnavailable, strings.ToLower(arbCode), localmodels.MemoryArbiterSafeMessage(arbCode)
+	}
 	var gErr *GatewayError
 	if errors.As(err, &gErr) {
+		if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+			norm := strings.ToLower(strings.TrimSpace(gErr.Code))
+			return http.StatusServiceUnavailable, norm, localmodels.MemoryArbiterSafeMessage(gErr.Code)
+		}
 		switch strings.ToLower(strings.TrimSpace(gErr.Code)) {
 		case "airgap_blocked":
 			return http.StatusConflict, "airgap_blocked", "Air-Gapped Mode blocked the local OCR request because required local assets are missing."

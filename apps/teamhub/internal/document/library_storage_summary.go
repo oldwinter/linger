@@ -2,6 +2,7 @@ package document
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -173,13 +174,11 @@ func queryTrashSummaryTx(ctx context.Context, tx pgx.Tx, actorID, tenantID strin
 	return out, nil
 }
 
-// accessibleActiveDocumentsCTE restricts storage aggregation strictly to active,
-// unpurged Documents inside the verified Tenant that resolve_human_document_access_v2
-// grants the authenticated Human permission to read.
-const accessibleActiveDocumentsCTE = `
-	WITH principal AS (
-		SELECT $1::text AS id, $2::text AS tenant_id
-	), accessible_docs AS (
+// activeStorageSummarySQL resolves accessible active Documents once via
+// resolve_human_documents_access_v2 and computes totals, Top 20 large Documents,
+// and per-owner breakdowns in a single set-based pass with no correlated SubPlans.
+const activeStorageSummarySQL = `
+	WITH accessible_base AS MATERIALIZED (
 		SELECT document.id,
 		       document.tenant_id,
 		       document.title,
@@ -189,59 +188,239 @@ const accessibleActiveDocumentsCTE = `
 		            ELSE document.format END AS representation_format,
 		       document.current_version_id,
 		       document.owner_actor_id,
-		       GREATEST(
-		           document.updated_at,
-		           COALESCE((SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id), document.updated_at)
-		       ) AS effective_updated_at,
-		       (document.owner_actor_id = principal.id) AS is_owned,
-		       ` + documentSizeBytesExprSQL + ` AS size_bytes,
+		       document.owner_actor_kind,
+		       GREATEST(document.updated_at, body.updated_at) AS effective_updated_at,
+		       (document.owner_actor_id = $1::text) AS is_owned,
 		       access.content_role,
-		       ` + effectiveDocumentOwnerSQL + ` AS is_effective_owner,
-		       EXISTS(
-		           SELECT 1 FROM document_context_bindings b
-		           WHERE b.document_id=document.id AND b.tenant_id=document.tenant_id
-		             AND b.binding_kind='wiki_page'
-		       ) AS has_any_wiki_page_binding,
-		       EXISTS(
-		           SELECT 1 FROM document_context_bindings b
-		           WHERE b.document_id=document.id AND b.tenant_id=document.tenant_id
-		             AND b.binding_kind='wiki_page' AND b.status='active'
-		       ) AS is_active_wiki_page
-		FROM documents document
-		CROSS JOIN principal
-		JOIN LATERAL resolve_human_document_access_v2($3, document.id) access ON access.can_read
-		WHERE document.tenant_id=principal.tenant_id
-		  AND document.status='active'
-		  AND document.purged_at IS NULL
-	)`
-
-const activePayloadUnitsCTE = `, payload_units AS (
-		SELECT d.id AS document_id,
-		       d.owner_actor_id,
-		       d.is_owned,
-		       COALESCE(NULLIF(v.content_object_id, ''), 'docver:' || v.id) AS dedup_key,
-		       v.size_bytes::bigint AS size_bytes
-		FROM accessible_docs d
-		JOIN document_versions v ON v.id=d.current_version_id AND v.tenant_id=d.tenant_id
-		UNION ALL
-		SELECT d.id AS document_id,
-		       d.owner_actor_id,
-		       d.is_owned,
-		       'body:' || b.document_id AS dedup_key,
-		       octet_length(b.state)::bigint AS size_bytes
-		FROM accessible_docs d
-		JOIN document_bodies b ON b.document_id=d.id
-		WHERE d.current_version_id IS NULL
-		UNION ALL
+		       ver.id AS version_id,
+		       ver.content_object_id AS version_content_object_id,
+		       ver.size_bytes::bigint AS version_size_bytes,
+		       octet_length(body.state)::bigint AS body_size_bytes
+		FROM resolve_human_documents_access_v2($3) access
+		JOIN documents document
+		  ON document.id = access.document_id
+		 AND document.tenant_id = $2::text
+		 AND document.status = 'active'
+		 AND document.purged_at IS NULL
+		LEFT JOIN document_versions ver
+		  ON ver.id = document.current_version_id
+		 AND ver.tenant_id = $2::text
+		LEFT JOIN document_bodies body
+		  ON body.document_id = document.id
+	), accessible_assets AS MATERIALIZED (
 		SELECT d.id AS document_id,
 		       d.owner_actor_id,
 		       d.is_owned,
 		       COALESCE(NULLIF(a.content_object_id, ''), 'docasset:' || a.id) AS dedup_key,
 		       a.size_bytes::bigint AS size_bytes
-		FROM accessible_docs d
-		JOIN document_assets a ON a.document_id=d.id AND a.tenant_id=d.tenant_id
+		FROM accessible_base d
+		JOIN document_assets a
+		  ON a.document_id = d.id
+		 AND a.tenant_id = $2::text
 		WHERE a.status IN ('stored', 'available')
-	)`
+	), asset_sizes AS MATERIALIZED (
+		SELECT a.document_id, SUM(a.size_bytes)::bigint AS size_bytes
+		FROM accessible_assets a
+		GROUP BY a.document_id
+	), accessible_docs AS MATERIALIZED (
+		SELECT d.id,
+		       d.tenant_id,
+		       d.title,
+		       d.format,
+		       d.representation_format,
+		       d.owner_actor_id,
+		       d.owner_actor_kind,
+		       d.effective_updated_at,
+		       d.is_owned,
+		       d.content_role,
+		       (COALESCE(d.version_size_bytes, d.body_size_bytes, 0) + COALESCE(az.size_bytes, 0))::bigint AS size_bytes
+		FROM accessible_base d
+		LEFT JOIN asset_sizes az ON az.document_id = d.id
+	), payload_units AS MATERIALIZED (
+		SELECT d.owner_actor_id,
+		       d.is_owned,
+		       COALESCE(NULLIF(d.version_content_object_id, ''), 'docver:' || d.version_id) AS dedup_key,
+		       d.version_size_bytes AS size_bytes
+		FROM accessible_base d
+		WHERE d.version_id IS NOT NULL
+		UNION ALL
+		SELECT d.owner_actor_id,
+		       d.is_owned,
+		       'body:' || d.id AS dedup_key,
+		       d.body_size_bytes AS size_bytes
+		FROM accessible_base d
+		WHERE d.current_version_id IS NULL
+		  AND d.body_size_bytes IS NOT NULL
+		UNION ALL
+		SELECT a.owner_actor_id,
+		       a.is_owned,
+		       a.dedup_key,
+		       a.size_bytes
+		FROM accessible_assets a
+	), doc_totals AS (
+		SELECT COUNT(*)::int AS active_count,
+		       COALESCE(SUM(size_bytes), 0)::bigint AS active_logical,
+		       COUNT(*) FILTER (WHERE is_owned)::int AS owned_count,
+		       COALESCE(SUM(size_bytes) FILTER (WHERE is_owned), 0)::bigint AS owned_logical,
+		       COUNT(*) FILTER (WHERE NOT is_owned)::int AS shared_count,
+		       COALESCE(SUM(size_bytes) FILTER (WHERE NOT is_owned), 0)::bigint AS shared_logical
+		FROM accessible_docs
+	), active_unique AS (
+		SELECT COALESCE(SUM(u.size_bytes), 0)::bigint AS bytes
+		FROM (
+			SELECT dedup_key, MAX(size_bytes)::bigint AS size_bytes
+			FROM payload_units
+			GROUP BY dedup_key
+		) u
+	), owned_unique AS (
+		SELECT COALESCE(SUM(u.size_bytes), 0)::bigint AS bytes
+		FROM (
+			SELECT dedup_key, MAX(size_bytes)::bigint AS size_bytes
+			FROM payload_units
+			WHERE is_owned
+			GROUP BY dedup_key
+		) u
+	), shared_unique AS (
+		SELECT COALESCE(SUM(u.size_bytes), 0)::bigint AS bytes
+		FROM (
+			SELECT dedup_key, MAX(size_bytes)::bigint AS size_bytes
+			FROM payload_units
+			WHERE NOT is_owned
+			GROUP BY dedup_key
+		) u
+	), top_docs AS MATERIALIZED (
+		SELECT d.id,
+		       d.tenant_id,
+		       d.title,
+		       d.format,
+		       d.representation_format,
+		       d.size_bytes,
+		       d.effective_updated_at,
+		       d.owner_actor_id,
+		       d.owner_actor_kind,
+		       d.is_owned,
+		       d.content_role
+		FROM accessible_docs d
+		ORDER BY d.size_bytes DESC, d.effective_updated_at DESC, d.id ASC
+		LIMIT $4
+	), top_wiki_flags AS (
+		SELECT b.document_id,
+		       BOOL_OR(b.status = 'active') AS is_active_wiki_page
+		FROM document_context_bindings b
+		JOIN top_docs td ON td.id = b.document_id AND td.tenant_id = b.tenant_id
+		WHERE b.binding_kind = 'wiki_page'
+		GROUP BY b.document_id
+	), top_owned_agents AS (
+		SELECT reg.actor_id
+		FROM agent_registrations reg
+		WHERE reg.tenant_id = $2
+		  AND COALESCE(
+		      reg.user_artifact_owner_actor_id,
+		      reg.represented_human_actor_id,
+		      reg.created_by_actor_id
+		  ) = $1
+	), top_json AS (
+		SELECT COALESCE(jsonb_agg(
+			jsonb_build_object(
+				'id', d.id,
+				'title', d.title,
+				'format', d.format,
+				'representation_format', d.representation_format,
+				'size_bytes', d.size_bytes,
+				'updated_at', d.effective_updated_at,
+				'owner_id', owner.id,
+				'owner_kind', owner.kind,
+				'owner_display_name', owner.display_name,
+				'is_owned', d.is_owned,
+				'content_role', d.content_role,
+				'is_effective_owner', (d.is_owned OR (d.owner_actor_kind = 'agent' AND oa.actor_id IS NOT NULL)),
+				'has_any_wiki_page_binding', (wf.document_id IS NOT NULL),
+				'is_active_wiki_page', COALESCE(wf.is_active_wiki_page, false)
+			)
+			ORDER BY d.size_bytes DESC, d.effective_updated_at DESC, d.id ASC
+		), '[]'::jsonb) AS payload
+		FROM top_docs d
+		JOIN actors owner ON owner.id = d.owner_actor_id AND owner.tenant_id = d.tenant_id
+		LEFT JOIN top_wiki_flags wf ON wf.document_id = d.id
+		LEFT JOIN top_owned_agents oa ON oa.actor_id = d.owner_actor_id
+	), owner_logical AS (
+		SELECT d.owner_actor_id,
+		       BOOL_OR(d.is_owned) AS is_owned,
+		       COUNT(*)::int AS documents_count,
+		       COALESCE(SUM(d.size_bytes), 0)::bigint AS logical_bytes
+		FROM accessible_docs d
+		GROUP BY d.owner_actor_id
+	), owner_unique AS (
+		SELECT u.owner_actor_id,
+		       COALESCE(SUM(u.size_bytes), 0)::bigint AS unique_bytes
+		FROM (
+			SELECT owner_actor_id, dedup_key, MAX(size_bytes)::bigint AS size_bytes
+			FROM payload_units
+			GROUP BY owner_actor_id, dedup_key
+		) u
+		GROUP BY u.owner_actor_id
+	), owners_json AS (
+		SELECT COALESCE(jsonb_agg(
+			jsonb_build_object(
+				'owner_id', owner.id,
+				'owner_kind', owner.kind,
+				'owner_display_name', owner.display_name,
+				'is_owned', ol.is_owned,
+				'documents_count', ol.documents_count,
+				'logical_bytes', ol.logical_bytes,
+				'unique_bytes', COALESCE(ou.unique_bytes, 0)::bigint
+			)
+			ORDER BY COALESCE(ou.unique_bytes, 0)::bigint DESC, ol.logical_bytes DESC, ol.documents_count DESC, owner.id ASC
+		), '[]'::jsonb) AS payload
+		FROM owner_logical ol
+		JOIN actors owner ON owner.id = ol.owner_actor_id AND owner.tenant_id = $2
+		LEFT JOIN owner_unique ou ON ou.owner_actor_id = ol.owner_actor_id
+	)
+	SELECT dt.active_count,
+	       dt.active_logical,
+	       au.bytes,
+	       dt.owned_count,
+	       dt.owned_logical,
+	       ou.bytes,
+	       dt.shared_count,
+	       dt.shared_logical,
+	       su.bytes,
+	       tj.payload,
+	       oj.payload
+	FROM doc_totals dt
+	CROSS JOIN active_unique au
+	CROSS JOIN owned_unique ou
+	CROSS JOIN shared_unique su
+	CROSS JOIN top_json tj
+	CROSS JOIN owners_json oj
+`
+
+type storageTopLargeDocumentRow struct {
+	ID                   string    `json:"id"`
+	Title                string    `json:"title"`
+	Format               string    `json:"format"`
+	RepresentationFormat string    `json:"representation_format"`
+	SizeBytes            int64     `json:"size_bytes"`
+	UpdatedAt            time.Time `json:"updated_at"`
+	OwnerID              string    `json:"owner_id"`
+	OwnerKind            string    `json:"owner_kind"`
+	OwnerDisplayName     string    `json:"owner_display_name"`
+	IsOwned              bool      `json:"is_owned"`
+	ContentRole          string    `json:"content_role"`
+	IsEffectiveOwner     bool      `json:"is_effective_owner"`
+	HasAnyWikiBinding    bool      `json:"has_any_wiki_page_binding"`
+	IsActiveWikiPage     bool      `json:"is_active_wiki_page"`
+}
+
+type storageOwnerBreakdownRow struct {
+	OwnerID          string `json:"owner_id"`
+	OwnerKind        string `json:"owner_kind"`
+	OwnerDisplayName string `json:"owner_display_name"`
+	IsOwned          bool   `json:"is_owned"`
+	DocumentsCount   int    `json:"documents_count"`
+	LogicalBytes     int64  `json:"logical_bytes"`
+	UniqueBytes      int64  `json:"unique_bytes"`
+}
 
 // GetStorageSummary returns a consistent, permission-scoped storage summary for
 // the signed-in Human inside the requested Tenant.
@@ -269,33 +448,10 @@ func (s *Service) GetStorageSummary(ctx context.Context, input StorageSummaryInp
 		ByOwner:           make([]StorageOwnerBreakdown, 0),
 	}
 
-	// 1. Active totals + owned/shared splits with object-key deduplication.
-	if err := tx.QueryRow(ctx, accessibleActiveDocumentsCTE+activePayloadUnitsCTE+`
-		SELECT
-			(SELECT COUNT(*)::int FROM accessible_docs),
-			COALESCE((SELECT SUM(size_bytes)::bigint FROM accessible_docs), 0),
-			COALESCE((SELECT SUM(u.size_bytes)::bigint FROM (
-				SELECT dedup_key, MAX(size_bytes)::bigint AS size_bytes
-				FROM payload_units
-				GROUP BY dedup_key
-			) u), 0),
-			(SELECT COUNT(*)::int FROM accessible_docs WHERE is_owned),
-			COALESCE((SELECT SUM(size_bytes)::bigint FROM accessible_docs WHERE is_owned), 0),
-			COALESCE((SELECT SUM(u.size_bytes)::bigint FROM (
-				SELECT dedup_key, MAX(size_bytes)::bigint AS size_bytes
-				FROM payload_units
-				WHERE is_owned
-				GROUP BY dedup_key
-			) u), 0),
-			(SELECT COUNT(*)::int FROM accessible_docs WHERE NOT is_owned),
-			COALESCE((SELECT SUM(size_bytes)::bigint FROM accessible_docs WHERE NOT is_owned), 0),
-			COALESCE((SELECT SUM(u.size_bytes)::bigint FROM (
-				SELECT dedup_key, MAX(size_bytes)::bigint AS size_bytes
-				FROM payload_units
-				WHERE NOT is_owned
-				GROUP BY dedup_key
-			) u), 0)
-	`, actorID, tenantID, input.AccountID).Scan(
+	// 1. Active totals, Top 20 large Documents, and per-owner breakdown in one
+	// shared accessible-document pass.
+	var topJSON, ownersJSON []byte
+	if err := tx.QueryRow(ctx, activeStorageSummarySQL, actorID, tenantID, input.AccountID, maxTopLargeDocuments).Scan(
 		&summary.ActiveDocumentsCount,
 		&summary.ActiveLogicalBytes,
 		&summary.ActiveUniqueBytes,
@@ -305,123 +461,67 @@ func (s *Service) GetStorageSummary(ctx context.Context, input StorageSummaryInp
 		&summary.Shared.DocumentsCount,
 		&summary.Shared.LogicalBytes,
 		&summary.Shared.UniqueBytes,
+		&topJSON,
+		&ownersJSON,
 	); err != nil {
 		return StorageSummary{}, err
 	}
 
-	// 2. Top 20 largest active accessible Documents.
-	topRows, err := tx.Query(ctx, accessibleActiveDocumentsCTE+`
-		SELECT d.id, d.title, d.format, d.representation_format,
-		       d.size_bytes, d.effective_updated_at,
-		       owner.id, owner.kind, owner.display_name,
-		       d.is_owned, d.content_role, d.is_effective_owner,
-		       d.has_any_wiki_page_binding, d.is_active_wiki_page
-		FROM accessible_docs d
-		JOIN actors owner ON owner.id=d.owner_actor_id AND owner.tenant_id=d.tenant_id
-		ORDER BY d.size_bytes DESC, d.effective_updated_at DESC, d.id ASC
-		LIMIT $4
-	`, actorID, tenantID, input.AccountID, maxTopLargeDocuments)
-	if err != nil {
+	var topRows []storageTopLargeDocumentRow
+	if err := json.Unmarshal(topJSON, &topRows); err != nil {
 		return StorageSummary{}, err
 	}
-	for topRows.Next() {
-		var (
-			item              StorageLargeDocument
-			isOwned           bool
-			contentRole       string
-			isEffectiveOwner  bool
-			hasAnyWikiBinding bool
-			isActiveWikiPage  bool
-		)
-		item.Owner.TenantID = tenantID
-		if scanErr := topRows.Scan(
-			&item.ID, &item.Title, &item.Format, &item.RepresentationFormat,
-			&item.SizeBytes, &item.UpdatedAt,
-			&item.Owner.ID, &item.Owner.Kind, &item.Owner.DisplayName,
-			&isOwned, &contentRole, &isEffectiveOwner,
-			&hasAnyWikiBinding, &isActiveWikiPage,
-		); scanErr != nil {
-			topRows.Close()
-			return StorageSummary{}, scanErr
+	summary.TopLargeDocuments = make([]StorageLargeDocument, 0, len(topRows))
+	for _, row := range topRows {
+		scope := StorageDocumentScopeShared
+		if row.IsOwned {
+			scope = StorageDocumentScopeOwned
 		}
-		if isOwned {
-			item.Scope = StorageDocumentScopeOwned
-		} else {
-			item.Scope = StorageDocumentScopeShared
-		}
-		canManageOrOwn := contentRole == "owner" || contentRole == "manager"
-		item.Capabilities = StorageLargeDocumentCapabilities{
-			Delete:     !isActiveWikiPage && !hasAnyWikiBinding && canManageOrOwn,
-			CanRestore: !isActiveWikiPage && !hasAnyWikiBinding && isEffectiveOwner,
-		}
-		summary.TopLargeDocuments = append(summary.TopLargeDocuments, item)
+		canManageOrOwn := row.ContentRole == "owner" || row.ContentRole == "manager"
+		summary.TopLargeDocuments = append(summary.TopLargeDocuments, StorageLargeDocument{
+			ID:                   row.ID,
+			Title:                row.Title,
+			Format:               row.Format,
+			RepresentationFormat: row.RepresentationFormat,
+			SizeBytes:            row.SizeBytes,
+			UpdatedAt:            row.UpdatedAt.Local(),
+			Owner: Actor{
+				ID:          row.OwnerID,
+				TenantID:    tenantID,
+				Kind:        row.OwnerKind,
+				DisplayName: row.OwnerDisplayName,
+			},
+			Scope: scope,
+			Capabilities: StorageLargeDocumentCapabilities{
+				Delete:     !row.IsActiveWikiPage && !row.HasAnyWikiBinding && canManageOrOwn,
+				CanRestore: !row.IsActiveWikiPage && !row.HasAnyWikiBinding && row.IsEffectiveOwner,
+			},
+		})
 	}
-	if err := topRows.Err(); err != nil {
-		topRows.Close()
-		return StorageSummary{}, err
-	}
-	topRows.Close()
 
-	// 3. Per-owner active breakdown (both Human and Agents), ordered by unique bytes DESC.
-	ownerRows, err := tx.Query(ctx, accessibleActiveDocumentsCTE+activePayloadUnitsCTE+`
-		, owner_logical AS (
-			SELECT d.owner_actor_id,
-			       BOOL_OR(d.is_owned) AS is_owned,
-			       COUNT(*)::int AS documents_count,
-			       COALESCE(SUM(d.size_bytes), 0)::bigint AS logical_bytes
-			FROM accessible_docs d
-			GROUP BY d.owner_actor_id
-		), owner_unique AS (
-			SELECT u.owner_actor_id,
-			       COALESCE(SUM(u.size_bytes), 0)::bigint AS unique_bytes
-			FROM (
-				SELECT owner_actor_id, dedup_key, MAX(size_bytes)::bigint AS size_bytes
-				FROM payload_units
-				GROUP BY owner_actor_id, dedup_key
-			) u
-			GROUP BY u.owner_actor_id
-		)
-		SELECT owner.id, owner.kind, owner.display_name,
-		       ol.is_owned,
-		       ol.documents_count,
-		       ol.logical_bytes,
-		       COALESCE(ou.unique_bytes, 0)::bigint AS unique_bytes
-		FROM owner_logical ol
-		JOIN actors owner ON owner.id=ol.owner_actor_id AND owner.tenant_id=$2
-		LEFT JOIN owner_unique ou ON ou.owner_actor_id=ol.owner_actor_id
-		ORDER BY unique_bytes DESC, ol.logical_bytes DESC, ol.documents_count DESC, owner.id ASC
-	`, actorID, tenantID, input.AccountID)
-	if err != nil {
+	var ownerRows []storageOwnerBreakdownRow
+	if err := json.Unmarshal(ownersJSON, &ownerRows); err != nil {
 		return StorageSummary{}, err
 	}
-	for ownerRows.Next() {
-		var (
-			row     StorageOwnerBreakdown
-			isOwned bool
-		)
-		row.Owner.TenantID = tenantID
-		if scanErr := ownerRows.Scan(
-			&row.Owner.ID, &row.Owner.Kind, &row.Owner.DisplayName,
-			&isOwned,
-			&row.DocumentsCount,
-			&row.LogicalBytes,
-			&row.UniqueBytes,
-		); scanErr != nil {
-			ownerRows.Close()
-			return StorageSummary{}, scanErr
+	summary.ByOwner = make([]StorageOwnerBreakdown, 0, len(ownerRows))
+	for _, row := range ownerRows {
+		scope := StorageDocumentScopeShared
+		if row.IsOwned {
+			scope = StorageDocumentScopeOwned
 		}
-		if isOwned {
-			row.Scope = StorageDocumentScopeOwned
-		} else {
-			row.Scope = StorageDocumentScopeShared
-		}
-		summary.ByOwner = append(summary.ByOwner, row)
+		summary.ByOwner = append(summary.ByOwner, StorageOwnerBreakdown{
+			Owner: Actor{
+				ID:          row.OwnerID,
+				TenantID:    tenantID,
+				Kind:        row.OwnerKind,
+				DisplayName: row.OwnerDisplayName,
+			},
+			Scope:          scope,
+			DocumentsCount: row.DocumentsCount,
+			LogicalBytes:   row.LogicalBytes,
+			UniqueBytes:    row.UniqueBytes,
+		})
 	}
-	if err := ownerRows.Err(); err != nil {
-		ownerRows.Close()
-		return StorageSummary{}, err
-	}
-	ownerRows.Close()
 
 	// 4. Trash metrics aligned 1:1 with ListTrash (including snapshot token).
 	trashSummary, err := queryTrashSummaryTx(ctx, tx, actorID, tenantID)

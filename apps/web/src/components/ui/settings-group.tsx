@@ -90,7 +90,7 @@ export function SettingsRowText({
   titleClassName?: string;
 }) {
   return (
-    <span className="min-w-0 flex-1">
+    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
       <span
         className={cn(
           "block truncate text-sm font-medium leading-5",
@@ -101,7 +101,7 @@ export function SettingsRowText({
         {title}
       </span>
       {description ? (
-        <span className="mt-px block text-xs leading-4 text-app-muted">
+        <span className="mt-px block min-w-0 text-xs leading-4 text-app-muted [overflow-wrap:anywhere]">
           {description}
         </span>
       ) : null}

@@ -237,30 +237,35 @@ func (l *Library) prepareKitProcess(ctx context.Context, tool *Tool, gen uint64)
 // verifyKitCandidate runs the installed transport in isolation. It cannot
 // retire the working child or publish transient credentials into Pi.
 func verifyKitCandidate(ctx context.Context, tool *Tool, env map[string]string, policy *kitpolicy.Policy, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
+	snapshot, parsed, _, _, err := verifyKitCandidateWithRawClaims(ctx, tool, env, policy, now)
+	return snapshot, parsed, err
+}
+
+func verifyKitCandidateWithRawClaims(ctx context.Context, tool *Tool, env map[string]string, policy *kitpolicy.Policy, now time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, map[string]bool, []rawModelOwnershipClaim, error) {
 	candidate := New(Options{Tool: tool, Environment: env, IdleUnloadTTL: -1})
 	defer candidate.Close()
 	raw, code, err := candidate.libraryStatus(ctx, tool, candidate.toolHandle.Generation())
 	if err != nil {
-		return wire.LocalModelsSnapshot{}, nil, err
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, err
 	}
 	if code != 0 {
-		return wire.LocalModelsSnapshot{}, nil, fmt.Errorf("post-swap live status exited %d", code)
+		return wire.LocalModelsSnapshot{}, nil, nil, nil, fmt.Errorf("post-swap live status exited %d", code)
 	}
-	snapshot, parsed, err := mapStatusWithPolicy(raw, now, policy)
+	snapshot, parsed, dupIDs, rawClaims, err := mapStatusWithPolicyAndRawClaims(raw, now, policy)
 	if err != nil {
-		return snapshot, nil, err
+		return snapshot, nil, nil, nil, err
 	}
 	// Only this goroutine uses the private candidate, with no idle sweeper.
 	if child := candidate.kitProcess; child != nil && child.client != nil && child.client.chat {
 		specs := specsFromSnapshot(tool.StateDirectory, snapshot, parsed)
 		bound, err := child.client.bindChat(slices.Clone(specs), nil)
 		if err != nil {
-			return snapshot, nil, err
+			return snapshot, nil, nil, nil, err
 		}
 		ok, err := child.client.offersChat(ctx, bound...)
 		if err != nil || !ok {
-			return snapshot, nil, errors.New("candidate Kit does not serve a loaded model")
+			return snapshot, nil, nil, nil, errors.New("candidate Kit does not serve a loaded model")
 		}
 	}
-	return snapshot, parsed, nil
+	return snapshot, parsed, dupIDs, rawClaims, nil
 }

@@ -73,6 +73,18 @@ paths:
     $ref: "../paths/agent-meetings.yaml#/list"
   /api/agent/v1/meetings/regenerate:
     $ref: "../paths/agent-meetings.yaml#/regenerate"
+  /api/agent/v1/meetings/memo:
+    $ref: "../paths/agent-meetings.yaml#/memo"
+  /api/agent/v1/meetings/transcript:
+    $ref: "../paths/agent-meetings.yaml#/transcript"
+  /api/agent/v1/meetings/transcript/edits:
+    $ref: "../paths/agent-meetings.yaml#/transcriptEdits"
+  /api/agent/v1/meetings/speakers/set:
+    $ref: "../paths/agent-meetings.yaml#/speakersSet"
+  /api/agent/v1/meetings/speakers/delete:
+    $ref: "../paths/agent-meetings.yaml#/speakersDelete"
+  /api/agent/v1/meetings/hide:
+    $ref: "../paths/agent-meetings.yaml#/hide"
   /api/agent/v1/personal-profile/query:
     $ref: "../paths/agent-personal-profile.yaml#/personalProfileQuery"
   /api/agent/v1/personal-profile/builds:

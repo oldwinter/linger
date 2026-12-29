@@ -62,12 +62,21 @@ func ComputeUnifiedMemoryBudget(totalBytes, metalWorkingSetBytes uint64) Unified
 	if metalWorkingSetBytes > 0 {
 		// Leave a 15% safety margin under Metal's recommendedMaxWorkingSetSize
 		// so concurrent KV allocations and activations never trigger Metal OOM.
-		metalSafe := (metalWorkingSetBytes * 85) / 100
+		metalSafe := mulPercentFloor(metalWorkingSetBytes, 85)
 		if metalSafe > 0 && (budget.SafeCeiling == 0 || metalSafe < budget.SafeCeiling) {
 			budget.SafeCeiling = metalSafe
 		}
 	}
 	return budget
+}
+
+// mulPercentFloor computes floor(v * pct / 100) without uint64 overflow for any
+// v in [0, math.MaxUint64] and pct in [0, 100].
+func mulPercentFloor(v, pct uint64) uint64 {
+	if pct > 100 {
+		pct = 100
+	}
+	return (v/100)*pct + ((v%100)*pct)/100
 }
 
 // MaxSafeConcurrency returns the maximum safe request concurrency for a model
@@ -83,8 +92,13 @@ func (b UnifiedMemoryBudget) MaxSafeConcurrency(modelBytes, configured uint64) u
 		return 1
 	}
 	if b.Constrained24GB {
-		if modelBytes > 0 && b.SafeCeiling > 0 && modelBytes+UnifiedMemoryConcurrencyReserveBytes > b.SafeCeiling {
-			return 1
+		if b.SafeCeiling > 0 {
+			if b.SafeCeiling <= UnifiedMemoryConcurrencyReserveBytes {
+				return 1
+			}
+			if modelBytes > 0 && modelBytes > b.SafeCeiling-UnifiedMemoryConcurrencyReserveBytes {
+				return 1
+			}
 		}
 		return min(configured, uint64(OMLXDefaultMaxConcurrentRequests))
 	}

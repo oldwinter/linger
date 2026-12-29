@@ -117,7 +117,7 @@ describe("Quiet Automation contract & Schedule -> Event Upgrade Advisor", () => 
       />,
     );
 
-    const quietSwitch = screen.getByTestId(
+    const quietSwitch = await screen.findByTestId(
       "routine-quiet-when-unchanged-switch",
     );
     const failLoudSwitch = screen.getByTestId(

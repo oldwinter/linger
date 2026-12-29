@@ -1,9 +1,13 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { spawnFormalProcess } from "./process-spawn.mjs";
+import { normalizeLineEndings } from "./tlc-mutations.mjs";
+
+const { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } = fs;
 
 const ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -13,7 +17,6 @@ const MANIFEST_PATH = path.join(
   ROOT,
   "scripts/formal/formal-gate.manifest.json",
 );
-const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const PASS_PATTERN = /^PASS\s+(\S+)$/gm;
 const FAIL_PATTERN = /^(?:FAIL|ERROR|UNCHECKED)\s+(\S+)/gm;
 const TOOL_PATTERN = /\b(TLC)\s+v([0-9]+\.[0-9]+\.[0-9]+)/;
@@ -43,15 +46,20 @@ function parseCount(value) {
 }
 
 export function parseCheckOutput(output) {
-  const passed = [...output.matchAll(PASS_PATTERN)].map((match) => match[1]);
-  const failed = [...output.matchAll(FAIL_PATTERN)].map((match) => match[1]);
-  const tool = output.match(TOOL_PATTERN);
-  const states = output.match(STATE_PATTERN);
-  const verdictMatch = output.match(VERDICT_PATTERN);
-  const coverageMatch = output.match(COVERAGE_PATTERN);
+  const normalized = normalizeLineEndings(output);
+  const passed = [...normalized.matchAll(PASS_PATTERN)].map(
+    (match) => match[1],
+  );
+  const failed = [...normalized.matchAll(FAIL_PATTERN)].map(
+    (match) => match[1],
+  );
+  const tool = normalized.match(TOOL_PATTERN);
+  const states = normalized.match(STATE_PATTERN);
+  const verdictMatch = normalized.match(VERDICT_PATTERN);
+  const coverageMatch = normalized.match(COVERAGE_PATTERN);
   const explicitVerdict = verdictMatch ? verdictMatch[1] : undefined;
-  const uncheckedLine = UNCHECKED_LINE_PATTERN.test(output);
-  const errorLine = ERROR_LINE_PATTERN.test(output);
+  const uncheckedLine = UNCHECKED_LINE_PATTERN.test(normalized);
+  const errorLine = ERROR_LINE_PATTERN.test(normalized);
   const verdict =
     explicitVerdict ??
     (uncheckedLine
@@ -65,7 +73,7 @@ export function parseCheckOutput(output) {
   return {
     passed,
     failed,
-    incomplete: INCOMPLETE_PATTERN.test(output),
+    incomplete: INCOMPLETE_PATTERN.test(normalized),
     unchecked: uncheckedLine || verdict === "UNCHECKED",
     verdict,
     tool: tool ? { name: tool[1], version: tool[2] } : undefined,
@@ -87,15 +95,20 @@ export function parseCheckOutput(output) {
 }
 
 export function parseMutationOutput(output) {
-  const killed = [...output.matchAll(MUTATION_KILLED_PATTERN)].map((match) => ({
-    id: match[1],
-    violation: match[2],
-  }));
-  const failed = [...output.matchAll(MUTATION_FAILED_PATTERN)].map((match) => ({
-    id: match[1],
-    reason: match[2],
-  }));
-  const summaryMatch = output.match(MUTATION_SUMMARY_PATTERN);
+  const normalized = normalizeLineEndings(output);
+  const killed = [...normalized.matchAll(MUTATION_KILLED_PATTERN)].map(
+    (match) => ({
+      id: match[1],
+      violation: match[2],
+    }),
+  );
+  const failed = [...normalized.matchAll(MUTATION_FAILED_PATTERN)].map(
+    (match) => ({
+      id: match[1],
+      reason: match[2],
+    }),
+  );
+  const summaryMatch = normalized.match(MUTATION_SUMMARY_PATTERN);
   return {
     killed,
     failed,
@@ -109,11 +122,12 @@ export function parseMutationOutput(output) {
 }
 
 export function parseTlaTsOutput(output) {
-  const tool = output.match(TLA_TS_TOOL_PATTERN);
-  const states = output.match(TLA_TS_STATE_PATTERN);
+  const normalized = normalizeLineEndings(output);
+  const tool = normalized.match(TLA_TS_TOOL_PATTERN);
+  const states = normalized.match(TLA_TS_STATE_PATTERN);
   return {
-    complete: TLA_TS_COMPLETE_PATTERN.test(output),
-    incomplete: INCOMPLETE_PATTERN.test(output),
+    complete: TLA_TS_COMPLETE_PATTERN.test(normalized),
+    incomplete: INCOMPLETE_PATTERN.test(normalized),
     tool: tool ? { name: "tla-ts", version: tool[1] } : undefined,
     states: states
       ? {
@@ -256,7 +270,8 @@ export function createCrosscheckCommand(model) {
 }
 
 export function parseCrosscheckOutput(output) {
-  const reportMatch = String(output ?? "").match(CROSSCHECK_REPORT_PATTERN);
+  const normalized = normalizeLineEndings(output);
+  const reportMatch = normalized.match(CROSSCHECK_REPORT_PATTERN);
   let report;
   let parseError;
   if (reportMatch) {
@@ -266,7 +281,7 @@ export function parseCrosscheckOutput(output) {
       parseError = error instanceof Error ? error.message : String(error);
     }
   }
-  const verdictMatch = String(output ?? "").match(
+  const verdictMatch = normalized.match(
     /^Verdict:\s+(PASS|DISAGREES|ERROR)\s*$/m,
   );
   return {
@@ -276,7 +291,12 @@ export function parseCrosscheckOutput(output) {
   };
 }
 
-export function validateCrosscheckResult(model, result, expectedToolVersion) {
+export function validateCrosscheckResult(
+  model,
+  result,
+  expectedToolVersion,
+  crosscheckManifest = null,
+) {
   const errors = [];
   if (result.exitCode !== 0) {
     errors.push(
@@ -331,10 +351,35 @@ export function validateCrosscheckResult(model, result, expectedToolVersion) {
   if ((report.errors ?? 0) > 0) {
     errors.push(`crosscheck reported ${report.errors} ERROR trace(s)`);
   }
+  let effectiveManifest = crosscheckManifest;
+  if (
+    !effectiveManifest &&
+    typeof model?.crosscheck?.manifest === "string" &&
+    model.crosscheck.manifest.trim()
+  ) {
+    const manifestPath = path.resolve(ROOT, model.crosscheck.manifest);
+    if (existsSync(manifestPath)) {
+      try {
+        effectiveManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      } catch (error) {
+        errors.push(
+          `invalid crosscheck manifest JSON (${model.crosscheck.manifest}): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+  const expectedProbeCount = Array.isArray(effectiveManifest?.negativeProbes)
+    ? effectiveManifest.negativeProbes.length
+    : null;
   const neg = report.negativeProbes;
   if (!neg || !Number.isSafeInteger(neg.total) || neg.total < 1) {
     errors.push("missing anti-vacuity negative probe results");
   } else {
+    if (expectedProbeCount !== null && neg.total !== expectedProbeCount) {
+      errors.push(
+        `negative probe count mismatch: got ${neg.total}, expected ${expectedProbeCount} from crosscheck manifest`,
+      );
+    }
     if (neg.rejected !== neg.total) {
       errors.push(
         `only ${neg.rejected ?? 0}/${neg.total} negative probes rejected as DISAGREES`,
@@ -349,6 +394,134 @@ export function validateCrosscheckResult(model, result, expectedToolVersion) {
       errors.push(`${neg.errors} negative probe(s) returned ERROR`);
     }
   }
+  const prefixes = report.negativeProbePrefixes;
+  if (
+    !prefixes ||
+    typeof prefixes !== "object" ||
+    !Number.isSafeInteger(prefixes.total)
+  ) {
+    errors.push("missing negativeProbePrefixes untampered-prefix results");
+  } else {
+    if (
+      neg &&
+      Number.isSafeInteger(neg.total) &&
+      prefixes.total !== neg.total
+    ) {
+      errors.push(
+        `negative probe untampered-prefix count mismatch: got ${prefixes.total}, expected ${neg.total}`,
+      );
+    }
+    if (prefixes.agreed !== prefixes.total) {
+      errors.push(
+        `only ${prefixes.agreed ?? 0}/${prefixes.total} negative probe untampered prefixes agreed`,
+      );
+    }
+    if ((prefixes.disagreed ?? 0) > 0) {
+      errors.push(
+        `${prefixes.disagreed} negative probe untampered prefix(es) returned DISAGREES`,
+      );
+    }
+    if ((prefixes.errors ?? 0) > 0) {
+      errors.push(
+        `${prefixes.errors} negative probe untampered prefix(es) returned ERROR`,
+      );
+    }
+  }
+  const requiredActions = Array.isArray(effectiveManifest?.requiredActions)
+    ? effectiveManifest.requiredActions
+    : Array.isArray(model?.crosscheck?.requiredActions)
+      ? model.crosscheck.requiredActions
+      : [];
+  const minDistinctRequired = Number.isSafeInteger(
+    effectiveManifest?.minDistinctActionsCovered,
+  )
+    ? effectiveManifest.minDistinctActionsCovered
+    : Number.isSafeInteger(model?.crosscheck?.minDistinctActionsCovered)
+      ? model.crosscheck.minDistinctActionsCovered
+      : null;
+  const requiresActionCoverage =
+    requiredActions.length > 0 || minDistinctRequired !== null;
+  const cov = report.actionCoverage;
+  if (requiresActionCoverage) {
+    if (!cov || typeof cov !== "object") {
+      errors.push(
+        "missing required crosscheck actionCoverage metadata (manifest enforces action coverage)",
+      );
+    } else {
+      if (cov.ok !== true) {
+        errors.push(
+          `crosscheck action coverage failed (distinct=${cov.distinctCovered ?? 0}, missing=${Array.isArray(cov.missingRequired) ? cov.missingRequired.join(",") : "unknown"})`,
+        );
+      }
+      if (!Array.isArray(cov.missingRequired)) {
+        errors.push(
+          "crosscheck actionCoverage missing required missingRequired array",
+        );
+      } else if (cov.missingRequired.length > 0) {
+        errors.push(
+          `contradictory crosscheck actionCoverage: missingRequired is non-empty (${cov.missingRequired.join(",")})`,
+        );
+      }
+      if (requiredActions.length > 0) {
+        if (cov.requiredTotal !== requiredActions.length) {
+          errors.push(
+            `crosscheck action coverage requiredTotal mismatch: got ${cov.requiredTotal ?? "missing"}, expected ${requiredActions.length}`,
+          );
+        }
+        if (
+          !Number.isSafeInteger(cov.distinctCovered) ||
+          cov.distinctCovered < requiredActions.length
+        ) {
+          errors.push(
+            `contradictory crosscheck actionCoverage: distinctCovered=${cov.distinctCovered ?? "missing"} < requiredActions=${requiredActions.length}`,
+          );
+        }
+        if (
+          cov.coveredRequired !== undefined &&
+          (!Number.isSafeInteger(cov.coveredRequired) ||
+            cov.coveredRequired !== requiredActions.length ||
+            (Array.isArray(cov.missingRequired) &&
+              cov.coveredRequired !==
+                cov.requiredTotal - cov.missingRequired.length))
+        ) {
+          errors.push(
+            `contradictory crosscheck actionCoverage: coveredRequired=${cov.coveredRequired} disagrees with requiredTotal/missingRequired`,
+          );
+        }
+      }
+      if (
+        minDistinctRequired !== null &&
+        (!Number.isSafeInteger(cov.distinctCovered) ||
+          cov.distinctCovered < minDistinctRequired)
+      ) {
+        errors.push(
+          `crosscheck distinct action coverage too low: got ${cov.distinctCovered ?? "missing"}, expected >= ${minDistinctRequired}`,
+        );
+      }
+    }
+  } else if (cov && typeof cov === "object") {
+    if (cov.ok === false) {
+      errors.push(
+        `crosscheck action coverage failed (distinct=${cov.distinctCovered ?? 0}, missing=${Array.isArray(cov.missingRequired) ? cov.missingRequired.join(",") : "unknown"})`,
+      );
+    }
+    if (Array.isArray(cov.missingRequired) && cov.missingRequired.length > 0) {
+      errors.push(
+        `contradictory crosscheck actionCoverage: missingRequired is non-empty (${cov.missingRequired.join(",")})`,
+      );
+    }
+    if (
+      Number.isSafeInteger(cov.requiredTotal) &&
+      cov.requiredTotal > 0 &&
+      Number.isSafeInteger(cov.distinctCovered) &&
+      cov.distinctCovered < cov.requiredTotal &&
+      (!Array.isArray(cov.missingRequired) || cov.missingRequired.length === 0)
+    ) {
+      errors.push(
+        `contradictory crosscheck actionCoverage: distinctCovered=${cov.distinctCovered} < requiredTotal=${cov.requiredTotal}`,
+      );
+    }
+  }
   if (Array.isArray(report.failureReasons)) {
     for (const reason of report.failureReasons) {
       errors.push(reason);
@@ -357,22 +530,39 @@ export function validateCrosscheckResult(model, result, expectedToolVersion) {
   return errors;
 }
 
-export function createTlaTsCommand(model, manifest) {
-  const binary = path.join(
-    ROOT,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "tla.cmd" : "tla",
-  );
-  return [
-    binary,
-    path.resolve(ROOT, model.script),
+function findUpFile(startDir, relPath) {
+  for (let dir = path.resolve(startDir); ; ) {
+    const candidate = path.join(dir, relPath);
+    try {
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      // Keep walking upward toward the filesystem root.
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+export function createTlaTsCommand(model, manifest, options = {}) {
+  const repoRoot = options.repoRoot ?? ROOT;
+  const platform = options.platform ?? process.platform;
+  const execPath = options.execPath ?? process.execPath;
+  const tlaArgs = [
+    path.resolve(repoRoot, model.script),
     "-noTE",
     "-frame",
     "-seed",
     String(manifest.tlaTs.seed),
     "-fp",
     String(manifest.tlaTs.fingerprintPolynomial),
+  ];
+  const cliScript = findUpFile(repoRoot, "node_modules/tla/dist/cli.js");
+  if (cliScript) return [execPath, cliScript, ...tlaArgs];
+  const binRel = `node_modules/.bin/${platform === "win32" ? "tla.cmd" : "tla"}`;
+  return [
+    findUpFile(repoRoot, binRel) ?? path.join(repoRoot, binRel),
+    ...tlaArgs,
   ];
 }
 
@@ -390,52 +580,8 @@ function parseCliArgs(argv) {
   return { reportPath, mutateAll, crosscheck };
 }
 
-function appendBounded(chunks, chunk, state) {
-  if (state.bytes >= MAX_OUTPUT_BYTES) return;
-  const remaining = MAX_OUTPUT_BYTES - state.bytes;
-  if (chunk.length <= remaining) {
-    chunks.push(chunk);
-    state.bytes += chunk.length;
-  } else {
-    chunks.push(chunk.subarray(0, remaining));
-    state.bytes = MAX_OUTPUT_BYTES;
-  }
-}
-
 function spawnAsync(command) {
-  return new Promise((resolve) => {
-    const child = spawn(command[0], command.slice(1), {
-      cwd: ROOT,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    const stdoutState = { bytes: 0 };
-    const stderrState = { bytes: 0 };
-    let error;
-
-    child.stdout.on("data", (chunk) =>
-      appendBounded(stdoutChunks, chunk, stdoutState),
-    );
-    child.stderr.on("data", (chunk) =>
-      appendBounded(stderrChunks, chunk, stderrState),
-    );
-    child.on("error", (err) => {
-      error = err.message;
-    });
-    child.on("close", (code) => {
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      resolve({
-        stdout,
-        stderr,
-        output: `${stdout}${stderr}`,
-        exitCode: code,
-        error,
-      });
-    });
-  });
+  return spawnFormalProcess(command, { cwd: ROOT });
 }
 
 async function mapWithConcurrency(items, concurrency, fn) {
@@ -485,13 +631,33 @@ async function runModelMutations(model) {
 
 async function runModelCrosscheck(model, expectedToolVersion) {
   const command = createCrosscheckCommand(model);
+  let crosscheckManifest = null;
+  const manifestErrors = [];
+  if (model.crosscheck?.manifest) {
+    const manifestPath = path.resolve(ROOT, model.crosscheck.manifest);
+    try {
+      crosscheckManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch (error) {
+      manifestErrors.push(
+        `cannot read crosscheck manifest (${model.crosscheck.manifest}): ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   const child = await spawnAsync(command);
   const result = {
     ...parseCrosscheckOutput(child.output),
     exitCode: child.exitCode,
     error: child.error,
   };
-  const errors = validateCrosscheckResult(model, result, expectedToolVersion);
+  const errors = [
+    ...manifestErrors,
+    ...validateCrosscheckResult(
+      model,
+      result,
+      expectedToolVersion,
+      crosscheckManifest,
+    ),
+  ];
   return { command, output: child.output, result, errors };
 }
 
@@ -579,6 +745,8 @@ export async function runFormalGate({
         disagrees: summary?.disagrees ?? 0,
         errorsCount: summary?.errors ?? 0,
         negativeProbes: summary?.negativeProbes ?? null,
+        negativeProbePrefixes: summary?.negativeProbePrefixes ?? null,
+        actionCoverage: summary?.actionCoverage ?? null,
         durationMs: summary?.durationMs ?? null,
         recorderDurationMs: summary?.recorderDurationMs ?? null,
         replayDurationMs: summary?.replayDurationMs ?? null,

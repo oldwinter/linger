@@ -178,10 +178,40 @@ func (d OMLXRuntimeDescriptor) sameContent(other OMLXRuntimeDescriptor) bool {
 type omlxHTTPStatusError struct {
 	op         string
 	statusCode int
+	body       []byte
 }
 
 func (e *omlxHTTPStatusError) Error() string {
+	if e != nil && e.IsMetalOOM() {
+		return fmt.Sprintf("omlx %s rejected with HTTP 503 (%s: Apple Silicon Metal memory pressure)", e.op, OMLXFailureCodeMetalOOM)
+	}
 	return fmt.Sprintf("omlx %s returned HTTP %d", e.op, e.statusCode)
+}
+
+// StatusCode returns the upstream HTTP status code recorded on the error.
+func (e *omlxHTTPStatusError) StatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.statusCode
+}
+
+// Op returns the logical oMLX operation that failed.
+func (e *omlxHTTPStatusError) Op() string {
+	if e == nil {
+		return ""
+	}
+	return e.op
+}
+
+// IsMetalOOM reports whether this HTTP status error represents a verified oMLX
+// inference HTTP 503 Metal memory-pressure / OOM rejection rather than a
+// generic service-unavailable response or server crash.
+func (e *omlxHTTPStatusError) IsMetalOOM() bool {
+	if e == nil || e.statusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	return ClassifyOMLXHTTPStatus(e.statusCode, e.body, e.op).IsMetalOOM
 }
 
 func isOMLXIgnorableSettingsStatus(err error) bool {
@@ -242,14 +272,19 @@ func AdaptiveOMLXMemoryGuard(totalMemoryBytes uint64) OMLXMemoryGuard {
 
 // OMLXConfig configures a managed or attached loopback oMLX engine adapter.
 type OMLXConfig struct {
-	BinaryPath              string
-	BasePath                string
-	ModelDir                string
-	Host                    string
-	Port                    int
-	BaseURL                 string
-	APIKey                  string
-	APIKeyFile              string
+	BinaryPath string
+	BasePath   string
+	ModelDir   string
+	Host       string
+	Port       int
+	BaseURL    string
+	APIKey     string
+	APIKeyFile string
+	// AllowAdminWrite explicitly authorizes controlled local loopback admin
+	// mutations (such as hot/SSD cache clear) for a non-managed loopback
+	// instance. External attached engines leave this false so they stay
+	// strictly read-only.
+	AllowAdminWrite         bool
 	NoHFCache               bool
 	TotalMemoryBytes        uint64
 	MaxContextTokens        uint64
@@ -870,13 +905,14 @@ type OMLXBackend struct {
 	// lastAsyncOps retains the most recently settled async operation per
 	// wire model so corrective drain can bind to the ORIGINAL load's
 	// (generation, exited) even after the tracker settles and unregisters.
-	lastAsyncOps map[string]*omlxAsyncLoadOp
-	startEnv     map[string]string
-	lastLoaded   []wire.LocalModel
-	lastCrashIDs []string
-	lastHost     *wire.LocalModelHost
-	lastPools    []wire.LocalModelPool
-	restartFence func(reason string) (func(), error)
+	lastAsyncOps     map[string]*omlxAsyncLoadOp
+	startEnv         map[string]string
+	lastLoaded       []wire.LocalModel
+	lastCrashIDs     []string
+	lastAmbiguousIDs []string
+	lastHost         *wire.LocalModelHost
+	lastPools        []wire.LocalModelPool
+	restartFence     func(reason string) (func(), error)
 	// shutdownCh is the backend-lifetime cancellation signal: Close
 	// closes it in ALL modes (managed and BaseURL-only attached), so
 	// trackers and waiters stop polling/POSTing even when there is no
@@ -3495,6 +3531,32 @@ func (b *OMLXBackend) WaitModelLoadSettled(ctx context.Context, modelID string) 
 // stops are excluded and proceed to the HTTP load as before. A deliberate
 // Stop landing any time before a replacement spawn aborts the restart
 // via the process generation check.
+// NeedsManagedRecovery reports whether this managed oMLX backend requires
+// process restart and readiness recovery (after an unexpected exit or
+// persistent unhealthy state) before live probes, settings writes, or model
+// loads execute.
+func (b *OMLXBackend) NeedsManagedRecovery() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.isManagedLocked() || b.deliberateStop || b.backendClosedLocked() {
+		return false
+	}
+	return (!b.running && (b.unexpectedExit || exitedClosed(b.exited))) || b.consecutiveUnhealthy >= 3
+}
+
+// EnsureManagedProcessReady recovers a managed oMLX backend after an unexpected
+// exit or persistent unhealthy state and waits until the replacement process
+// generation is healthy and ready to accept requests.
+func (b *OMLXBackend) EnsureManagedProcessReady(ctx context.Context) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
+	return b.ensureManagedProcessForLoad(ctx)
+}
+
 func (b *OMLXBackend) ensureManagedProcessForLoad(ctx context.Context) error {
 	if b == nil {
 		return nil
@@ -6591,6 +6653,17 @@ func (b *OMLXBackend) CanAdminAbort() bool {
 	return b.IsManaged() || strings.TrimSpace(b.apiKey) != ""
 }
 
+// CanAdminWrite reports whether this backend is a managed local oMLX instance
+// or was explicitly marked write-authorized for controlled loopback admin
+// cache clears. External read-only attached instances return false even when
+// configured with a read-only admin API key.
+func (b *OMLXBackend) CanAdminWrite() bool {
+	if b == nil {
+		return false
+	}
+	return b.IsManaged() || b.cfg.AllowAdminWrite
+}
+
 // MicroProbe runs a minimal 1-token chat completion with X-oMLX-Cache: off
 // (and X-oMLX-Cache-Store: off for older oMLX builds) to verify the decode
 // loop is genuinely making progress with cold-cache determinism and without
@@ -6719,7 +6792,12 @@ func (b *OMLXBackend) postChatCompletionWithCacheMode(ctx context.Context, paylo
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("omlx chat completion returned HTTP %d", resp.StatusCode)
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxOMLXErrorBodyCaptureBytes))
+		return &omlxHTTPStatusError{
+			op:         "chat completion",
+			statusCode: resp.StatusCode,
+			body:       errBody,
+		}
 	}
 	return nil
 }
@@ -7251,6 +7329,19 @@ func (b *OMLXBackend) TransientCrashModelIDs() []string {
 	return append([]string(nil), b.lastCrashIDs...)
 }
 
+// AmbiguousSnapshotModelIDs returns any normalized wire model IDs that
+// collided across multiple upstream oMLX catalog entries during the most
+// recent healthy Snapshot (for example "org/model" and "org--model" both
+// normalizing to "org--model").
+func (b *OMLXBackend) AmbiguousSnapshotModelIDs() []string {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.lastAmbiguousIDs...)
+}
+
 // Snapshot queries oMLX's loopback /v1/models/status (falling back to
 // /admin/api/models, then /v1/models) and telemetry endpoints, filters out
 // non-LLM auxiliary models from Pi chat exposure, applies 24 GiB context
@@ -7338,6 +7429,8 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	models := make([]wire.LocalModel, 0, len(entries))
 	specs := make([]DirectPiModelSpec, 0, len(entries))
 	seenIDs := make(map[string]struct{}, len(entries))
+	seenServedByWireID := make(map[string]string, len(entries))
+	ambiguousWireIDs := make(map[string]struct{})
 	servedByWireID := make(map[string]string, len(entries))
 	configTypes := make(map[string]string, len(entries))
 	pinnedByID := make(map[string]bool, len(entries))
@@ -7362,6 +7455,13 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			continue
 		}
 		wireID := normalizeOMLXWireModelID(servedID)
+		if wireID != "" {
+			if prevServed, exists := seenServedByWireID[wireID]; exists && prevServed != servedID {
+				ambiguousWireIDs[wireID] = struct{}{}
+			} else if !exists {
+				seenServedByWireID[wireID] = servedID
+			}
+		}
 		if entry.Pinned {
 			pinnedByID[servedID] = true
 		}
@@ -7443,6 +7543,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			continue
 		}
 		if _, dup := seenIDs[wireID]; dup {
+			ambiguousWireIDs[wireID] = struct{}{}
 			continue
 		}
 		seenIDs[wireID] = struct{}{}
@@ -7675,9 +7776,19 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		UpdatedAt:      now.UTC().Format(time.RFC3339),
 	}
 
+	var nextAmbiguousIDs []string
+	if len(ambiguousWireIDs) > 0 {
+		nextAmbiguousIDs = make([]string, 0, len(ambiguousWireIDs))
+		for id := range ambiguousWireIDs {
+			nextAmbiguousIDs = append(nextAmbiguousIDs, id)
+		}
+		slices.Sort(nextAmbiguousIDs)
+	}
+
 	var contentChanged bool
 	descriptorPath := strings.TrimSpace(cfg.RuntimeDescriptorPath)
 	b.mu.Lock()
+	b.lastAmbiguousIDs = nextAmbiguousIDs
 	snapStillCurrent := b.processGeneration == snapGen && (!managed || !b.deliberateStop) && !b.backendClosedLocked()
 	if snapStillCurrent {
 		// Merge (do not replace): a model temporarily omitted from the

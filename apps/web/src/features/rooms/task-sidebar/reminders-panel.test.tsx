@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { installRoutineComputer } from "./routine-preflight-test-runtime";
 import {
   teamHubErrorResponse,
   type TestRouteHandler,
@@ -94,6 +95,7 @@ function renderPanel(
   } = {},
 ) {
   const runtime = createTestTeamHubRuntime();
+  installRoutineComputer(runtime, AGENT);
   runtime.server.on(
     "GET",
     "/v0/rooms/{roomId}/routines",

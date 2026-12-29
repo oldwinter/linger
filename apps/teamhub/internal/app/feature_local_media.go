@@ -220,6 +220,12 @@ func (a *App) generateAgentLocalMediaVideo(c *gin.Context) {
 		Seed:              body.Seed,
 		DisallowSoftYield: body.DisallowSoftYield,
 	})
+	// A missing video engine cannot start a job. Keep this distinct from
+	// a lost daemon response, where the submission may already have run.
+	if errors.Is(err, localmedia.ErrNotInstalled) {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, agentapi.AgentApiErrorCodeProviderUnavailable, "Local video generation is not installed")
+		return
+	}
 	if err != nil {
 		a.writeLocalMediaError(c, err)
 		return

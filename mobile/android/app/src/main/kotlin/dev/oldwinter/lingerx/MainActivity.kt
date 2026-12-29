@@ -46,6 +46,7 @@ import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -79,8 +80,10 @@ import dev.oldwinter.lingerx.ui.screens.LocalBotOperations
 import dev.oldwinter.lingerx.ui.screens.rememberBotOperations
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -109,8 +112,15 @@ import dev.oldwinter.lingerx.core.BriefingPlaybackService
 import dev.oldwinter.lingerx.core.LaunchIntentGuard
 import dev.oldwinter.lingerx.core.NotificationActionBridge
 import dev.oldwinter.lingerx.core.NotificationActionPolicy
+import dev.oldwinter.lingerx.core.OfflineWorkspaceBannerMode
 import dev.oldwinter.lingerx.core.PredictiveBackPolicy
 import dev.oldwinter.lingerx.core.SystemShareIntentPolicy
+import dev.oldwinter.lingerx.core.WorkspaceRecoverySlot
+import dev.oldwinter.lingerx.core.WorldRadioGlobeTheme
+import dev.oldwinter.lingerx.core.isHardRecoveryGateActive
+import dev.oldwinter.lingerx.core.resolveTopStatusBarInsetOwnership
+import dev.oldwinter.lingerx.core.resolveWorkspaceRecoverySlot
+import dev.oldwinter.lingerx.core.shouldShowOfflineHostSwitcher
 import dev.oldwinter.lingerx.core.connectBackDestination
 import dev.oldwinter.lingerx.core.BiometricDeferredLaunchController
 import dev.oldwinter.lingerx.core.BiometricLock
@@ -134,6 +144,7 @@ import dev.oldwinter.lingerx.core.roomForAccess
 import dev.oldwinter.lingerx.core.identityKey
 import dev.oldwinter.lingerx.ui.screens.BotHome
 import dev.oldwinter.lingerx.ui.screens.BotChatHeader
+import dev.oldwinter.lingerx.ui.screens.DeviceChooser
 import dev.oldwinter.lingerx.ui.screens.LocalClosedTabs
 import dev.oldwinter.lingerx.ui.screens.LocalBotWorkspace
 import dev.oldwinter.lingerx.core.SettingsDetailSection
@@ -167,6 +178,7 @@ import dev.oldwinter.lingerx.ui.screens.RenderRoomsWithHelpers
 import dev.oldwinter.lingerx.ui.screens.helpersRouteContentKey
 import dev.oldwinter.lingerx.ui.screens.LibraryScreen
 import dev.oldwinter.lingerx.ui.screens.LiveApprovalsScreen
+import dev.oldwinter.lingerx.ui.screens.worldRadioPaletteFor
 import dev.oldwinter.lingerx.ui.screens.LocalChatScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
 import dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen
@@ -761,66 +773,211 @@ class MainActivity : FragmentActivity() {
                         label = "toast_bottom_padding",
                     )
 
-                    val showSessionExpiredBanner = !state.core.demoMode &&
-                        state.core.activeHost != null &&
-                        state.core.phase == "expired" &&
-                        state.route !is AppRoute.Connect &&
-                        state.route !is AppRoute.Voice
+                    val reconnectInFlight by viewModel.reconnectInFlight.collectAsState()
+                    val recovery = resolveWorkspaceRecoverySlot(
+                        state = state,
+                        reconnectInFlight = reconnectInFlight,
+                    )
+                    val showSessionExpiredBanner = recovery.slot is WorkspaceRecoverySlot.SessionExpired
+                    val hardRecoveryGateActive = isHardRecoveryGateActive(
+                        sessionExpiredBannerVisible = showSessionExpiredBanner,
+                        hasPendingPairConfirmation = state.pendingPairConfirmation != null,
+                        biometricLocked = state.core.biometricLocked,
+                        restricted = state.restricted,
+                        phase = state.core.phase,
+                    )
+                    val insetOwnership = resolveTopStatusBarInsetOwnership(
+                        route = state.route,
+                        hasMinimizedVoice = showMinimizedVoice,
+                        showSessionExpiredBanner = showSessionExpiredBanner,
+                    )
+                    if (!showMinimizedVoice && !insetOwnership.allowMinimizedVoiceExitAnimation) {
+                        lastMinimizedVoice = null
+                    }
+                    var lastOfflineBanner by remember(state.identityKey()) {
+                        mutableStateOf((recovery.slot as? WorkspaceRecoverySlot.Offline)?.banner)
+                    }
+                    when (val slot = recovery.slot) {
+                        is WorkspaceRecoverySlot.Offline -> lastOfflineBanner = slot.banner
+                        is WorkspaceRecoverySlot.SessionExpired -> lastOfflineBanner = null
+                        is WorkspaceRecoverySlot.None -> if (!recovery.allowOfflineExitAnimation) {
+                            lastOfflineBanner = null
+                        }
+                    }
+                    var showOfflineHostSwitcher by remember(
+                        state.identityKey(),
+                        state.core.biometricLocked,
+                        state.restricted,
+                        state.core.suspended,
+                        state.route is AppRoute.Connect,
+                    ) { mutableStateOf(false) }
+                    LaunchedEffect(hardRecoveryGateActive) {
+                        if (hardRecoveryGateActive) {
+                            showOfflineHostSwitcher = false
+                        }
+                    }
+                    val reduceMotion = TownTheme.powerState.reduceMotion
+                    val worldRadioTopBackdrop = if (state.route is AppRoute.WorldRadio) {
+                        val radioState by viewModel.worldRadio.state.collectAsState()
+                        val activeGlobeTheme = if (radioState.themeUserSelected || radioState.catalogLoaded) {
+                            radioState.prefs.resolveGlobeTheme(isDark)
+                        } else {
+                            WorldRadioGlobeTheme.defaultForSystemTheme(isDark)
+                        }
+                        worldRadioPaletteFor(activeGlobeTheme).screenBg
+                    } else {
+                        null
+                    }
+                    val routeBackdrop = when (val route = state.route) {
+                        is AppRoute.Connect -> colors.viewfinderTop
+                        is AppRoute.RoomChat, is AppRoute.LocalChat -> colors.canvasChat
+                        is AppRoute.Main -> if (route.tab == RootTab.PREFERENCES) {
+                            colors.canvas
+                        } else {
+                            colors.canvasFlush
+                        }
+                        is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.SettingsDetail,
+                        is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.HelperDetail,
+                        is AppRoute.ArchivedHelpers -> colors.canvas
+                        is AppRoute.WorldRadio -> worldRadioTopBackdrop ?: colors.canvasFlush
+                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector,
+                        is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals,
+                        is AppRoute.TerminalDetail -> colors.canvasFlush
+                    }
+                    val hasFullWidthTopChrome = showMinimizedVoice || recovery.hasActiveBanner
+                    val targetStatusBarBackdrop = when {
+                        showMinimizedVoice -> routeBackdrop
+                        recovery.slot is WorkspaceRecoverySlot.SessionExpired -> colors.dangerSoft
+                        recovery.slot is WorkspaceRecoverySlot.Offline -> {
+                            if (recovery.slot.banner.mode == OfflineWorkspaceBannerMode.RECONNECTING) {
+                                colors.warnSoft
+                            } else {
+                                colors.dangerSoft
+                            }
+                        }
+                        else -> routeBackdrop
+                    }
+                    val animatedStatusBarBackdrop by animateColorAsState(
+                        targetValue = targetStatusBarBackdrop,
+                        animationSpec = tween(durationMillis = if (reduceMotion) 0 else 160),
+                        label = "outer_status_bar_backdrop",
+                    )
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         Column(modifier = Modifier.fillMaxSize()) {
-                            AnimatedVisibility(
-                                visible = showMinimizedVoice,
-                                enter = expandVertically(
-                                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                                    expandFrom = Alignment.Top,
-                                ) + fadeIn(tween(160)),
-                                exit = shrinkVertically(
-                                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-                                    shrinkTowards = Alignment.Top,
-                                ) + fadeOut(tween(140)),
-                            ) {
-                                val minVoice = lastMinimizedVoice
-                                if (minVoice != null) {
-                                    val barBackdrop = when (val route = state.route) {
-                                        is AppRoute.Connect -> colors.viewfinderTop
-                                        is AppRoute.RoomChat, is AppRoute.LocalChat -> colors.canvasChat
-                                        is AppRoute.Main -> if (route.tab == RootTab.MORE) {
-                                            colors.canvas
-                                        } else {
-                                            colors.canvasFlush
-                                        }
-                                        is AppRoute.SettingsDetail, is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.HelperDetail, is AppRoute.ArchivedHelpers -> colors.canvas
-                                        is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.TerminalDetail, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards -> colors.canvasFlush
-                                    }
-                                    Box(
+                            if (insetOwnership.outerOwnsStatusBarInset) {
+                                if (showNavRail && !hasFullWidthTopChrome) {
+                                    Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .background(barBackdrop)
-                                            .statusBarsPadding()
-                                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                                        contentAlignment = Alignment.Center,
+                                            .windowInsetsTopHeight(WindowInsets.statusBars),
                                     ) {
-                                        MinimizedVoiceBar(
-                                            title = minVoice.agentName,
-                                            elapsedSeconds = voiceState.elapsedSeconds,
-                                            onResume = { viewModel.resumeVoice() },
-                                            onEndCall = { viewModel.endVoice(state) },
-                                            agentAvatar = state.roomsScope.actorAvatars[minVoice.agentId]
-                                                ?: state.libraryScope.actorAvatars[minVoice.agentId],
-                                            agentFallbackSeed = minVoice.agentId.ifBlank { minVoice.agentName },
-                                            muted = voiceState.muted,
+                                        Spacer(
+                                            modifier = Modifier
+                                                .width(adaptive.navRailWidth)
+                                                .fillMaxHeight()
+                                                .background(colors.sidebar),
                                         )
+                                        Spacer(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxHeight()
+                                                .background(animatedStatusBarBackdrop),
+                                        )
+                                    }
+                                } else {
+                                    Spacer(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .windowInsetsTopHeight(WindowInsets.statusBars)
+                                            .background(animatedStatusBarBackdrop),
+                                    )
+                                }
+                            }
+
+                            val composeMinimizedVoiceSlot = showMinimizedVoice ||
+                                (insetOwnership.allowMinimizedVoiceExitAnimation && lastMinimizedVoice != null)
+                            if (composeMinimizedVoiceSlot) {
+                                AnimatedVisibility(
+                                    visible = showMinimizedVoice,
+                                    enter = expandVertically(
+                                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                        expandFrom = Alignment.Top,
+                                    ) + fadeIn(tween(160)),
+                                    exit = shrinkVertically(
+                                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                        shrinkTowards = Alignment.Top,
+                                    ) + fadeOut(tween(140)),
+                                ) {
+                                    val minVoice = lastMinimizedVoice
+                                    if (minVoice != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(routeBackdrop)
+                                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            MinimizedVoiceBar(
+                                                title = minVoice.agentName,
+                                                elapsedSeconds = voiceState.elapsedSeconds,
+                                                onResume = { viewModel.resumeVoice() },
+                                                onEndCall = { viewModel.endVoice(state) },
+                                                agentAvatar = state.roomsScope.actorAvatars[minVoice.agentId]
+                                                    ?: state.libraryScope.actorAvatars[minVoice.agentId],
+                                                agentFallbackSeed = minVoice.agentId.ifBlank { minVoice.agentName },
+                                                muted = voiceState.muted,
+                                            )
+                                        }
                                     }
                                 }
                             }
 
-                            if (showSessionExpiredBanner) {
-                                SessionExpiredRecoveryBanner(
-                                    applyStatusBarPadding = !showMinimizedVoice,
-                                    onRePair = { viewModel.openConnect(returnTo = state.route) },
-                                    onReconnect = { viewModel.reconnectActiveHost() },
-                                )
+                            when (recovery.slot) {
+                                is WorkspaceRecoverySlot.SessionExpired -> {
+                                    SessionExpiredRecoveryBanner(
+                                        applyStatusBarPadding = insetOwnership.bannerAppliesStatusBarPadding,
+                                        onRePair = { viewModel.openConnect(returnTo = state.route) },
+                                        onReconnect = { viewModel.reconnectActiveHost() },
+                                    )
+                                }
+                                is WorkspaceRecoverySlot.Offline,
+                                is WorkspaceRecoverySlot.None,
+                                -> {
+                                    val composeOfflineSlot = recovery.slot is WorkspaceRecoverySlot.Offline ||
+                                        (recovery.allowOfflineExitAnimation && lastOfflineBanner != null)
+                                    if (composeOfflineSlot) {
+                                        AnimatedVisibility(
+                                            visible = recovery.slot is WorkspaceRecoverySlot.Offline,
+                                            enter = if (reduceMotion) {
+                                                EnterTransition.None
+                                            } else {
+                                                expandVertically(
+                                                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                                                    expandFrom = Alignment.Top,
+                                                ) + fadeIn(tween(160))
+                                            },
+                                            exit = if (reduceMotion) {
+                                                ExitTransition.None
+                                            } else {
+                                                shrinkVertically(
+                                                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                                    shrinkTowards = Alignment.Top,
+                                                ) + fadeOut(tween(140))
+                                            },
+                                        ) {
+                                            val shownBanner = lastOfflineBanner
+                                            if (shownBanner != null) {
+                                                OfflineWorkspaceBanner(
+                                                    state = shownBanner,
+                                                    applyStatusBarPadding = insetOwnership.bannerAppliesStatusBarPadding,
+                                                    onReconnect = { viewModel.reconnectActiveHost() },
+                                                    onSwitchHost = { showOfflineHostSwitcher = true },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             Box(
@@ -828,7 +985,7 @@ class MainActivity : FragmentActivity() {
                                     .weight(1f)
                                     .fillMaxWidth()
                                     .then(
-                                        if (showMinimizedVoice || showSessionExpiredBanner) {
+                                        if (insetOwnership.contentConsumesStatusBarInsets) {
                                             Modifier.consumeWindowInsets(WindowInsets.statusBars)
                                         } else {
                                             Modifier
@@ -842,6 +999,9 @@ class MainActivity : FragmentActivity() {
                                         isDark = isDark,
                                         cameraGranted = cameraGranted,
                                         biometricAvailable = biometricAvailable,
+                                        suppressLocalReconnectHint = recovery.hasActiveBanner,
+                                        hardRecoveryGateActive = hardRecoveryGateActive,
+                                        applyBotHomeStatusBarPadding = !insetOwnership.outerOwnsStatusBarInset,
                                         onRequestCameraPermission = {
                                             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                         },
@@ -889,6 +1049,20 @@ class MainActivity : FragmentActivity() {
                             onDismiss = {},
                             onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
                         )
+
+                        if (shouldShowOfflineHostSwitcher(
+                                requested = showOfflineHostSwitcher,
+                                biometricLocked = state.core.biometricLocked,
+                                restricted = state.restricted,
+                                hasPendingPairConfirmation = state.pendingPairConfirmation != null,
+                                sessionExpiredBannerVisible = showSessionExpiredBanner,
+                                phase = state.core.phase,
+                            )
+                        ) {
+                            DeviceChooser(state = state, vm = viewModel) {
+                                showOfflineHostSwitcher = false
+                            }
+                        }
 
                         val pendingPair = state.pendingPairConfirmation
                         if (pendingPair != null) {
@@ -1532,15 +1706,17 @@ internal fun rememberActiveToast(
             onDismiss = { viewModel.dismissToast() },
         )
     }
-    val banner = state.bannerError
-    if (!banner.isNullOrBlank() && state.route !is AppRoute.Connect) {
-        return ActiveToastPayload(
-            message = banner,
-            isError = true,
-            actionLabel = null,
-            onAction = null,
-            onDismiss = { viewModel.clearBannerError() },
-        )
+    if (state.route !is AppRoute.Connect) {
+        val safeMessage = resolveSafeBannerErrorMessage(state)
+        if (!safeMessage.isNullOrBlank()) {
+            return ActiveToastPayload(
+                message = safeMessage,
+                isError = true,
+                actionLabel = null,
+                onAction = null,
+                onDismiss = { viewModel.clearBannerError() },
+            )
+        }
     }
     return null
 }
@@ -1603,6 +1779,9 @@ private fun LingerRootRouter(
     isDark: Boolean,
     cameraGranted: Boolean,
     biometricAvailable: Boolean,
+    suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyBotHomeStatusBarPadding: Boolean = true,
     onRequestCameraPermission: () -> Unit,
 ) {
     val holder = androidx.compose.runtime.key(state.identityKey()) { rememberSaveableStateHolder() }
@@ -1620,7 +1799,17 @@ private fun LingerRootRouter(
         LocalReviewEdits provides viewModel.reviewEdits.session(state),
     ) {
         androidx.compose.runtime.key(state.identityKey()) {
-            WorkspaceRouter(state, viewModel, isDark, cameraGranted, biometricAvailable, onRequestCameraPermission)
+            WorkspaceRouter(
+                state = state,
+                viewModel = viewModel,
+                isDark = isDark,
+                cameraGranted = cameraGranted,
+                biometricAvailable = biometricAvailable,
+                suppressLocalReconnectHint = suppressLocalReconnectHint,
+                hardRecoveryGateActive = hardRecoveryGateActive,
+                applyBotHomeStatusBarPadding = applyBotHomeStatusBarPadding,
+                onRequestCameraPermission = onRequestCameraPermission,
+            )
         }
     }
 }
@@ -1636,6 +1825,9 @@ private fun WorkspaceRouter(
     isDark: Boolean,
     cameraGranted: Boolean,
     biometricAvailable: Boolean,
+    suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyBotHomeStatusBarPadding: Boolean = true,
     onRequestCameraPermission: () -> Unit,
 ) {
     val adaptive = TownTheme.adaptive
@@ -1657,6 +1849,9 @@ private fun WorkspaceRouter(
             cameraGranted = cameraGranted,
             biometricAvailable = biometricAvailable,
             activeMainTab = activeMainTab,
+            suppressLocalReconnectHint = suppressLocalReconnectHint,
+            hardRecoveryGateActive = hardRecoveryGateActive,
+            applyBotHomeStatusBarPadding = applyBotHomeStatusBarPadding,
             onRequestCameraPermission = onRequestCameraPermission,
         )
         return
@@ -2033,6 +2228,9 @@ private fun WorkspaceRouter(
                             state = state,
                             viewModel = viewModel,
                             biometricAvailable = biometricAvailable,
+                            suppressLocalReconnectHint = suppressLocalReconnectHint,
+                            hardRecoveryGateActive = hardRecoveryGateActive,
+                            applyBotHomeStatusBarPadding = applyBotHomeStatusBarPadding,
                         )
                     }
 
@@ -2062,6 +2260,9 @@ private fun FoldableWorkspaceRouter(
     cameraGranted: Boolean,
     biometricAvailable: Boolean,
     activeMainTab: RootTab,
+    suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyBotHomeStatusBarPadding: Boolean = true,
     onRequestCameraPermission: () -> Unit,
 ) {
     val route = state.route
@@ -2321,6 +2522,9 @@ private fun FoldableWorkspaceRouter(
                                     state = state,
                                     viewModel = viewModel,
                                     biometricAvailable = biometricAvailable,
+                                    suppressLocalReconnectHint = suppressLocalReconnectHint,
+                                    hardRecoveryGateActive = hardRecoveryGateActive,
+                                    applyBotHomeStatusBarPadding = applyBotHomeStatusBarPadding,
                                 )
                             }
                             is AppRoute.RoomChat -> RenderRoomChatDestination(
@@ -2402,10 +2606,22 @@ private fun RenderMainTabContent(
     state: LingerUiState,
     viewModel: LingerAppViewModel,
     biometricAvailable: Boolean,
+    suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyBotHomeStatusBarPadding: Boolean = true,
 ) {
     when (tab) {
         RootTab.FEED, RootTab.BOTS, RootTab.SESSIONS, RootTab.ACTIVITY ->
-            LocalTabStates.current.SaveableStateProvider("bot:${tab.name}") { BotHome(tab, state, viewModel) }
+            LocalTabStates.current.SaveableStateProvider("bot:${tab.name}") {
+                BotHome(
+                    tab = tab,
+                    state = state,
+                    vm = viewModel,
+                    suppressLocalReconnectHint = suppressLocalReconnectHint,
+                    hardRecoveryGateActive = hardRecoveryGateActive,
+                    applyStatusBarPadding = applyBotHomeStatusBarPadding,
+                )
+            }
         RootTab.PREFERENCES -> RenderMoreDestination(state, viewModel, biometricAvailable, null, true)
         RootTab.ROOMS -> RenderRoomsDestination(state = state, viewModel = viewModel, selectedRoomId = null)
         RootTab.LIVE -> RenderLiveDestination(state = state, viewModel = viewModel)

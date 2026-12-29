@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
 const maxControlBodyBytes = 64 << 10
@@ -330,30 +332,50 @@ func writeControlGatewayErr(w http.ResponseWriter, err error, snap StatusSnapsho
 	status := http.StatusInternalServerError
 	code := "internal_error"
 	msg := err.Error()
+	retryable := false
 	var gErr *GatewayError
 	if errors.As(err, &gErr) {
-		if gErr.Status > 0 {
-			status = gErr.Status
+		if localmodels.IsMemoryArbiterRefusalCode(gErr.Code) {
+			status = http.StatusServiceUnavailable
+			code = strings.ToUpper(strings.TrimSpace(gErr.Code))
+			msg = localmodels.MemoryArbiterSafeMessage(code)
+			retryable = true
+		} else {
+			if gErr.Status > 0 {
+				status = gErr.Status
+			}
+			if gErr.Code != "" {
+				code = gErr.Code
+			}
+			if gErr.Message != "" {
+				msg = gErr.Message
+			}
 		}
-		if gErr.Code != "" {
-			code = gErr.Code
-		}
-		if gErr.Message != "" {
-			msg = gErr.Message
-		}
+	} else if arbCode, arbRetryable, isArb := localmodels.IsMemoryArbiterError(err); isArb {
+		status = http.StatusServiceUnavailable
+		code = arbCode
+		msg = localmodels.MemoryArbiterSafeMessage(arbCode)
+		retryable = arbRetryable
+	}
+	errObj := map[string]any{
+		"code":    code,
+		"message": msg,
+	}
+	if retryable {
+		errObj["retryable"] = true
 	}
 	encoded, encErr := marshalJSONResponse(map[string]any{
 		"version": 1,
 		"ok":      false,
 		"data":    snap,
-		"error": map[string]any{
-			"code":    code,
-			"message": msg,
-		},
+		"error":   errObj,
 	})
 	if encErr != nil {
 		writeControlError(w, status, code, msg)
 		return
+	}
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "2")
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

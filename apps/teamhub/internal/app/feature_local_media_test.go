@@ -356,6 +356,44 @@ func TestLocalMediaVideoRouteAsyncPollAndDownload(t *testing.T) {
 		t.Fatalf("14b video status = %d, want 409", oomRec.Code)
 	}
 
+	for _, tc := range []struct {
+		daemonCode string
+		want       agentapi.AgentApiErrorCode
+	}{
+		{"LOCAL_MEDIA_NOT_INSTALLED", agentapi.AgentApiErrorCodeProviderUnavailable},
+		{"LOCAL_MEDIA_UNAVAILABLE", agentapi.AgentApiErrorCodeDependencyUnavailable},
+	} {
+		t.Run(tc.daemonCode, func(t *testing.T) {
+			var upstreamCalls atomic.Int64
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalls.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(gin.H{"error": gin.H{"code": tc.daemonCode}})
+			}))
+			defer gateway.Close()
+			original := app.localMedia
+			defer func() { app.localMedia = original }()
+			app.localMedia = localmedia.NewService(localmedia.Config{
+				GatewayURL:        gateway.URL,
+				GatewayToken:      daemonToken,
+				GatewayComputerID: "comp_1",
+				HTTPClient:        gateway.Client(),
+			})
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/videos/generations", bytes.NewReader([]byte(`{"model":"wan2.1-t2v-1.3b","prompt":"snow"}`)))
+			req.Header.Set("Authorization", "Bearer th_agent_alice")
+			req.Header.Set("Content-Type", "application/json")
+			engine.ServeHTTP(rec, req)
+			if got := upstreamCalls.Load(); got != 1 {
+				t.Fatalf("video submit triggered %d upstream calls, want 1", got)
+			}
+			var got agentapi.AgentApiErrorEnvelope
+			if rec.Code != http.StatusServiceUnavailable || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Error.Code != tc.want {
+				t.Fatalf("video submit = %d %s, want 503 %s", rec.Code, rec.Body, tc.want)
+			}
+		})
+	}
+
 	// 3. Submit Wan2.1-T2V-1.3B async video job -> 202 Accepted.
 	genRec := httptest.NewRecorder()
 	genReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/videos/generations", bytes.NewReader([]byte(`{"model":"wan2.1-t2v-1.3b","prompt":"misty pine forest"}`)))

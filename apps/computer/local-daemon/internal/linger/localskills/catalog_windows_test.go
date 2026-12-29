@@ -656,14 +656,24 @@ func TestWindowsSkillScanNormalizeFinalPath(t *testing.T) {
 		}
 	}
 
-	for _, unsafeOpen := range []string{"", `\\.\pipe\test`, `C:\temp\skill:ads`} {
+	for _, unsafeOpen := range []string{"", `\\.\pipe\test`, `C:\temp\skill:ads`, `\\?\GLOBALROOT\Device\HarddiskVolume1\skills`} {
 		if got, err := windowsOpenPath(unsafeOpen); err == nil {
 			t.Fatalf("windowsOpenPath(%q) unexpectedly accepted %q", unsafeOpen, got)
 		}
 	}
-	longPath := `C:\` + strings.Repeat("a", 260)
-	opened, err := windowsOpenPath(longPath)
-	if err != nil || opened != `\\?\`+longPath {
-		t.Fatalf("windowsOpenPath(longPath) = (%q, %v), want (%q, nil)", opened, err, `\\?\`+longPath)
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{`C:\`, `\\?\C:\`},
+		{`C:\ws\sub `, `\\?\C:\ws\sub `},
+		{`C:\ws\sub.`, `\\?\C:\ws\sub.`},
+		{`\\fileserver\share\skills`, `\\?\UNC\fileserver\share\skills`},
+		{`C:\` + strings.Repeat("a", 260), `\\?\C:\` + strings.Repeat("a", 260)},
+	} {
+		opened, err := windowsOpenPath(tc.in)
+		if err != nil || opened != tc.want {
+			t.Fatalf("windowsOpenPath(%q) = (%q, %v), want (%q, nil)", tc.in, opened, err, tc.want)
+		}
 	}
 }

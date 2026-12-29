@@ -468,10 +468,12 @@ func TestWindowsOpenPinnedAncestorAccessMaskFallback(t *testing.T) {
 func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 	origCreate := createPinnedAncestorFile
 	origInfo := getPinnedAncestorInfo
+	origVerify := verifyPinnedAncestorHandle
 	origClose := closePinnedAncestorHandle
 	t.Cleanup(func() {
 		createPinnedAncestorFile = origCreate
 		getPinnedAncestorInfo = origInfo
+		verifyPinnedAncestorHandle = origVerify
 		closePinnedAncestorHandle = origClose
 	})
 
@@ -486,7 +488,7 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 			if access == windows.FILE_READ_ATTRIBUTES {
 				t.Fatalf("unexpected metadata-only FILE_READ_ATTRIBUTES call for %s", p)
 			}
-			if p == `C:\base\anc` {
+			if p == `\\?\C:\base\anc` {
 				return windows.InvalidHandle, windows.ERROR_ACCESS_DENIED
 			}
 			nextHandle++
@@ -495,6 +497,9 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 		getPinnedAncestorInfo = func(_ windows.Handle, info *windows.ByHandleFileInformation) error {
 			info.FileAttributes = windows.FILE_ATTRIBUTE_DIRECTORY
 			return nil
+		}
+		verifyPinnedAncestorHandle = func(_ windows.Handle, expected string) (string, error) {
+			return expected, nil
 		}
 		closePinnedAncestorHandle = func(h windows.Handle) error {
 			closed = append(closed, h)
@@ -509,7 +514,7 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 		if !errors.As(err, &pathErr) || pathErr.Path != `C:\base\anc` || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			t.Fatalf("err = %v, want *os.PathError on C:\\base\\anc with ERROR_ACCESS_DENIED", err)
 		}
-		wantOpened := []string{`C:\`, `C:\base`, `C:\base\anc`, `C:\base\anc`}
+		wantOpened := []string{`\\?\C:\`, `\\?\C:\base`, `\\?\C:\base\anc`, `\\?\C:\base\anc`}
 		if !slices.Equal(openedPaths, wantOpened) {
 			t.Fatalf("openedPaths = %v, want %v", openedPaths, wantOpened)
 		}
@@ -521,10 +526,11 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 
 	t.Run("closes_all_handles_on_info_error_reparse_or_non_directory", func(t *testing.T) {
 		subcases := []struct {
-			name     string
-			infoErr  error
-			attrs    uint32
-			wantCode string
+			name      string
+			infoErr   error
+			verifyErr error
+			attrs     uint32
+			wantCode  string
 		}{
 			{
 				name:    "get_info_error",
@@ -539,6 +545,12 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 				name:     "non_directory_ancestor",
 				attrs:    windows.FILE_ATTRIBUTE_NORMAL,
 				wantCode: "LOCAL_SKILL_UNSAFE_PATH",
+			},
+			{
+				name:      "handle_path_mismatch",
+				attrs:     windows.FILE_ATTRIBUTE_DIRECTORY,
+				verifyErr: &catalogError{Code: "LOCAL_SKILL_UNSAFE_PATH", Message: "Skill source resolves outside an allowed Skill root"},
+				wantCode:  "LOCAL_SKILL_UNSAFE_PATH",
 			},
 		}
 
@@ -561,6 +573,12 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 					}
 					info.FileAttributes = windows.FILE_ATTRIBUTE_DIRECTORY
 					return nil
+				}
+				verifyPinnedAncestorHandle = func(h windows.Handle, expected string) (string, error) {
+					if h == 0x203 && tc.verifyErr != nil {
+						return "", tc.verifyErr
+					}
+					return expected, nil
 				}
 				closePinnedAncestorHandle = func(h windows.Handle) error {
 					closed = append(closed, h)
@@ -594,7 +612,7 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 		createPinnedAncestorFile = func(name *uint16, access, _ uint32, _ *windows.SecurityAttributes, _, _ uint32, _ windows.Handle) (windows.Handle, error) {
 			p := windows.UTF16PtrToString(name)
 			opened = append(opened, p)
-			if p == `C:\base` && access == pinnedAncestorListAccess {
+			if p == `\\?\C:\base` && access == pinnedAncestorListAccess {
 				return windows.InvalidHandle, windows.ERROR_ACCESS_DENIED
 			}
 			nextHandle++
@@ -603,6 +621,9 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 		getPinnedAncestorInfo = func(_ windows.Handle, info *windows.ByHandleFileInformation) error {
 			info.FileAttributes = windows.FILE_ATTRIBUTE_DIRECTORY
 			return nil
+		}
+		verifyPinnedAncestorHandle = func(_ windows.Handle, expected string) (string, error) {
+			return expected, nil
 		}
 		closePinnedAncestorHandle = func(h windows.Handle) error {
 			closed = append(closed, h)
@@ -619,22 +640,22 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 			t.Fatalf("volume root opened=%v closed=%v, want empty", opened, closed)
 		}
 
-		// Direct child of volume root pins only C:\ and stops at the root.
+		// Direct child of volume root pins only \\?\C:\ and stops at the root.
 		releaseChild, err := pinWindowsAncestors(`C:\leaf`)
 		if err != nil {
 			t.Fatalf("pinWindowsAncestors(C:\\leaf): %v", err)
 		}
 		releaseChild()
 		releaseChild()
-		if !slices.Equal(opened, []string{`C:\`}) {
-			t.Fatalf("C:\\leaf opened = %v, want [C:\\]", opened)
+		if !slices.Equal(opened, []string{`\\?\C:\`}) {
+			t.Fatalf("C:\\leaf opened = %v, want [\\\\?\\C:\\]", opened)
 		}
 		if !slices.Equal(closed, []windows.Handle{0x301}) {
 			t.Fatalf("C:\\leaf closed = %v, want [0x301]", closed)
 		}
 
-		// Deeper path falls back to FILE_TRAVERSE on C:\base, closes in reverse
-		// order, and ignores duplicate release calls.
+		// Deeper path falls back to FILE_TRAVERSE on \\?\C:\base, closes in
+		// reverse order, and ignores duplicate release calls.
 		opened = nil
 		closed = nil
 		releaseDeep, err := pinWindowsAncestors(`C:\base\anc\leaf`)
@@ -643,7 +664,7 @@ func TestWindowsPinWindowsAncestorsCleanupAndRootBoundary(t *testing.T) {
 		}
 		releaseDeep()
 		releaseDeep()
-		wantOpened := []string{`C:\`, `C:\base`, `C:\base`, `C:\base\anc`}
+		wantOpened := []string{`\\?\C:\`, `\\?\C:\base`, `\\?\C:\base`, `\\?\C:\base\anc`}
 		if !slices.Equal(opened, wantOpened) {
 			t.Fatalf("deep opened = %v, want %v", opened, wantOpened)
 		}

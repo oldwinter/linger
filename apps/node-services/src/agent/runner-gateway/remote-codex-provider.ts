@@ -1842,6 +1842,17 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         ...(event.truncated_reason === "max_tokens"
           ? { truncatedReason: "max_tokens" as const }
           : {}),
+        ...(typeof event.prompt_cache_ttl_seconds === "number" &&
+        event.prompt_cache_ttl_seconds > 0
+          ? { promptCacheTtlSeconds: event.prompt_cache_ttl_seconds }
+          : {}),
+        ...(typeof event.prompt_cache_expires_at === "string" &&
+        event.prompt_cache_expires_at.trim().length > 0
+          ? { promptCacheExpiresAt: event.prompt_cache_expires_at.trim() }
+          : {}),
+        ...(typeof event.prompt_cache_estimated === "boolean"
+          ? { promptCacheEstimated: event.prompt_cache_estimated }
+          : {}),
       };
     }
     case "file.created":

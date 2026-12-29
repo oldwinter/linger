@@ -200,6 +200,11 @@ const serviceFeatureModelResponseTelemetry = "model_response_telemetry"
 // events.
 const serviceFeatureModelResponseTruncation = "model_response_truncation"
 
+// serviceFeatureModelResponsePromptCache in runner.welcome's service_features
+// says the Agent Service accepts optional prompt_cache_ttl_seconds and
+// prompt_cache_expires_at on model.responded events.
+const serviceFeatureModelResponsePromptCache = "model_response_prompt_cache"
+
 // serviceFeatureWindowsGitBash in runner.welcome's service_features says the
 // Agent Service accepts windows_git_bash on post-welcome
 // runner.runtime_diagnostics frames and serves POSIX-dialect prompts for
@@ -754,6 +759,7 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	if err := json.Unmarshal(command.Payload, &request); err != nil {
 		return errors.New("invalid local models command")
 	}
+	selectedFilesKeyValid := hasValidLocalModelsSelectedFilesField(command.Payload, request.Action)
 	expiresAt, err := time.Parse(time.RFC3339Nano, request.ExpiresAt)
 	if err != nil {
 		return errors.New("invalid local models command expiry")
@@ -767,6 +773,7 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	action := localmodels.Action{
 		Name:           request.Action,
 		Model:          request.ModelID,
+		SelectedFiles:  request.SelectedFiles,
 		UnloadFirst:    request.UnloadFirst,
 		Force:          request.Force != nil && *request.Force,
 		DeferUntilIdle: request.DeferUntilIdle != nil && *request.DeferUntilIdle,
@@ -778,7 +785,7 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 		// The Agent Service routes only the Computer's own owners here.
 		slog.Warn("local_models.command_rejected", "reason", "owner", "action", request.Action)
 		refusal = &wire.LocalModelActionRefusal{Code: localmodels.CodeToolFailed, Detail: "the command does not name this Computer's owner"}
-	case !validLocalModelAction(action):
+	case !selectedFilesKeyValid || !validLocalModelAction(action):
 		slog.Warn("local_models.command_rejected", "reason", "shape", "action", request.Action)
 		refusal = &wire.LocalModelActionRefusal{Code: "MODEL_UNKNOWN", Detail: "the command names no valid model action"}
 	case !d.acceptsLocalModels(stream):
@@ -808,6 +815,10 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	}
 	if refusal != nil {
 		wireRefusal := *refusal
+		if localmodels.IsMemoryArbiterRefusalCode(wireRefusal.Code) {
+			wireRefusal.Code = strings.ToUpper(strings.TrimSpace(wireRefusal.Code))
+			wireRefusal.Detail = localmodels.MemoryArbiterSafeMessage(wireRefusal.Code)
+		}
 		if !d.localModelsDiagnostics.Load() {
 			wireRefusal = downgradeLocalModelActionRefusal(wireRefusal)
 		}
@@ -838,16 +849,62 @@ func (d *Daemon) handleLocalModelsCommand(ctx context.Context, stream transport.
 	})
 }
 
+func hasValidLocalModelsSelectedFilesField(payload []byte, actionName string) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(payload, &fields) != nil {
+		return false
+	}
+	rawSF, hasSF := fields["selected_files"]
+	if !hasSF {
+		return true
+	}
+	if actionName != localmodels.ActionDownload {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(rawSF))
+	if trimmed == "" || trimmed[0] != '[' {
+		return false
+	}
+	var rawItems []json.RawMessage
+	if json.Unmarshal([]byte(trimmed), &rawItems) != nil || len(rawItems) == 0 {
+		return false
+	}
+	items := make([]string, 0, len(rawItems))
+	for _, elem := range rawItems {
+		elemTrim := strings.TrimSpace(string(elem))
+		if len(elemTrim) < 2 || elemTrim[0] != '"' {
+			return false
+		}
+		var s string
+		if json.Unmarshal([]byte(elemTrim), &s) != nil {
+			return false
+		}
+		items = append(items, s)
+	}
+	_, err := localmodels.ValidateSelectedDownloadFiles(items)
+	return err == nil
+}
+
 // validLocalModelAction checks what the wire schema requires, so no value
 // the tool would read as an option reaches its command line.
 func validLocalModelAction(action localmodels.Action) bool {
 	switch action.Name {
 	case localmodels.ActionRefresh:
-		return action.Model == "" && len(action.UnloadFirst) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
-	case localmodels.ActionDownload, localmodels.ActionCancel, localmodels.ActionUnload, localmodels.ActionRemove:
-		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
+		return action.Model == "" && len(action.UnloadFirst) == 0 && len(action.SelectedFiles) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
+	case localmodels.ActionDownload:
+		if !localmodels.ValidModelID(action.Model) || len(action.UnloadFirst) != 0 || action.Force || action.DeferUntilIdle || action.ForceTerminate {
+			return false
+		}
+		if len(action.SelectedFiles) > 0 {
+			if _, err := localmodels.ValidateSelectedDownloadFiles(action.SelectedFiles); err != nil {
+				return false
+			}
+		}
+		return true
+	case localmodels.ActionCancel, localmodels.ActionUnload, localmodels.ActionRemove:
+		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && len(action.SelectedFiles) == 0 && !action.Force && !action.DeferUntilIdle && !action.ForceTerminate
 	case localmodels.ActionLoad:
-		if !localmodels.ValidModelID(action.Model) || action.DeferUntilIdle || action.ForceTerminate {
+		if !localmodels.ValidModelID(action.Model) || len(action.SelectedFiles) != 0 || action.DeferUntilIdle || action.ForceTerminate {
 			return false
 		}
 		for _, other := range action.UnloadFirst {
@@ -857,7 +914,7 @@ func validLocalModelAction(action localmodels.Action) bool {
 		}
 		return true
 	case localmodels.ActionUpgradeEngine:
-		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && !action.Force && !(action.DeferUntilIdle && action.ForceTerminate)
+		return localmodels.ValidModelID(action.Model) && len(action.UnloadFirst) == 0 && len(action.SelectedFiles) == 0 && !action.Force && !(action.DeferUntilIdle && action.ForceTerminate)
 	}
 	return false
 }

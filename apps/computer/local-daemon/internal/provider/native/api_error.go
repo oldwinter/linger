@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -18,25 +19,97 @@ type StructuredAPIError struct {
 }
 
 type apiErrorPayload struct {
-	Code           json.RawMessage `json:"code"`
-	ErrorCode      json.RawMessage `json:"errorCode"`
-	ErrorCodeSnake json.RawMessage `json:"error_code"`
-	Reason         string          `json:"reason"`
-	Type           string          `json:"type"`
-	Status         json.RawMessage `json:"status"`
-	StatusCode     json.RawMessage `json:"statusCode"`
-	HTTPStatusCode json.RawMessage `json:"httpStatusCode"`
-	HTTPStatus     json.RawMessage `json:"http_status_code"`
-	Message        string          `json:"message"`
+	Code                 json.RawMessage `json:"code"`
+	ErrorCode            json.RawMessage `json:"errorCode"`
+	ErrorCodeSnake       json.RawMessage `json:"error_code"`
+	Reason               string          `json:"reason"`
+	Type                 string          `json:"type"`
+	Status               json.RawMessage `json:"status"`
+	StatusCode           json.RawMessage `json:"statusCode"`
+	StatusCodeSnake      json.RawMessage `json:"status_code"`
+	HTTPStatusShort      json.RawMessage `json:"httpStatus"`
+	HTTPStatusShortSnake json.RawMessage `json:"http_status"`
+	HTTPStatusCode       json.RawMessage `json:"httpStatusCode"`
+	HTTPStatus           json.RawMessage `json:"http_status_code"`
+	Message              string          `json:"message"`
+	allStatuses          []int
 }
 
 func isHTTPErrorStatus(value int64) bool { return value >= 400 && value <= 599 }
 
-var structuredHTTPStatusKeys = []string{"status", "statusCode", "httpStatusCode", "http_status_code"}
+var structuredHTTPStatusKeys = []string{"status", "statusCode", "status_code", "httpStatus", "http_status", "httpStatusCode", "http_status_code"}
+
+func isStructuredHTTPStatusKeyCI(key string) bool {
+	for _, candidate := range structuredHTTPStatusKeys {
+		if strings.EqualFold(key, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupJSONFieldCI(fields map[string]json.RawMessage, exactKey string) (json.RawMessage, bool) {
+	if raw, ok := fields[exactKey]; ok {
+		return raw, true
+	}
+	var matches []string
+	for k := range fields {
+		if strings.EqualFold(k, exactKey) {
+			matches = append(matches, k)
+		}
+	}
+	if len(matches) == 0 {
+		return nil, false
+	}
+	slices.Sort(matches)
+	return fields[matches[0]], true
+}
+
+func collectAllStructuredHTTPStatusesFromFields(fields map[string]json.RawMessage, includeNumericCode bool) []int {
+	if len(fields) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var statuses []int
+	for _, k := range keys {
+		if !isStructuredHTTPStatusKeyCI(k) && (!includeNumericCode || !strings.EqualFold(k, "code")) {
+			continue
+		}
+		if status, ok := integralNumber(fields[k]); ok && isHTTPErrorStatus(status) {
+			statuses = append(statuses, int(status))
+		}
+	}
+	return statuses
+}
+
+func collectNestedErrorFieldStatuses(fields map[string]json.RawMessage) []int {
+	if len(fields) == 0 {
+		return nil
+	}
+	var errKeys []string
+	for k := range fields {
+		if strings.EqualFold(k, "error") {
+			errKeys = append(errKeys, k)
+		}
+	}
+	if len(errKeys) == 0 {
+		return nil
+	}
+	slices.Sort(errKeys)
+	var statuses []int
+	for _, k := range errKeys {
+		statuses = append(statuses, extractAllAPIErrorDataStatuses(fields[k])...)
+	}
+	return statuses
+}
 
 func structuredHTTPErrorStatus(fields map[string]json.RawMessage) *int {
 	for _, key := range structuredHTTPStatusKeys {
-		raw, ok := fields[key]
+		raw, ok := lookupJSONFieldCI(fields, key)
 		if !ok {
 			continue
 		}
@@ -45,19 +118,6 @@ func structuredHTTPErrorStatus(fields map[string]json.RawMessage) *int {
 		}
 	}
 	return nil
-}
-
-func structuredFieldsHasHTTPStatus(fields map[string]json.RawMessage, target int64) bool {
-	for _, key := range structuredHTTPStatusKeys {
-		raw, ok := fields[key]
-		if !ok {
-			continue
-		}
-		if status, ok := integralNumber(raw); ok && status == target {
-			return true
-		}
-	}
-	return false
 }
 
 func structuredDiagnosticCode(raw json.RawMessage) string {
@@ -72,6 +132,9 @@ func apiErrorPayloadHTTPStatus(payload apiErrorPayload) *int {
 	for _, raw := range []json.RawMessage{
 		payload.Status,
 		payload.StatusCode,
+		payload.StatusCodeSnake,
+		payload.HTTPStatusShort,
+		payload.HTTPStatusShortSnake,
 		payload.HTTPStatusCode,
 		payload.HTTPStatus,
 		payload.Code,
@@ -80,7 +143,186 @@ func apiErrorPayloadHTTPStatus(payload apiErrorPayload) *int {
 			return intPointer(int(status))
 		}
 	}
+	if len(payload.allStatuses) > 0 {
+		return intPointer(payload.allStatuses[0])
+	}
 	return nil
+}
+
+func apiErrorPayloadAllHTTPStatuses(payload apiErrorPayload) []int {
+	if len(payload.allStatuses) > 0 {
+		return slices.Clone(payload.allStatuses)
+	}
+	var statuses []int
+	for _, raw := range []json.RawMessage{
+		payload.Status,
+		payload.StatusCode,
+		payload.StatusCodeSnake,
+		payload.HTTPStatusShort,
+		payload.HTTPStatusShortSnake,
+		payload.HTTPStatusCode,
+		payload.HTTPStatus,
+		payload.Code,
+	} {
+		if status, ok := integralNumber(raw); ok && isHTTPErrorStatus(status) {
+			statuses = append(statuses, int(status))
+		}
+	}
+	return statuses
+}
+
+// resolveContradictoryOr413HTTPStatus applies one unified precedence rule across
+// all collected explicit HTTP error statuses (400..599):
+//  1. Any 413 wins unconditionally (HTTP 413 context-overflow precedence).
+//  2. Any 503 paired with ANY explicit non-503 status returns the first
+//     non-503 status so inconsistent status evidence never promotes 503 metal_oom.
+//  3. Consistent 503-only evidence returns 503.
+//  4. Otherwise returns (nil, false) so the caller keeps its baseline status.
+func resolveContradictoryOr413HTTPStatus(statuses []int) (*int, bool) {
+	has503 := false
+	var firstNon503 *int
+	for _, st := range statuses {
+		if !isHTTPErrorStatus(int64(st)) {
+			continue
+		}
+		if st == 413 {
+			return intPointer(413), true
+		}
+		if st == 503 {
+			has503 = true
+		} else if firstNon503 == nil {
+			firstNon503 = intPointer(st)
+		}
+	}
+	if has503 {
+		if firstNon503 != nil {
+			return firstNon503, true
+		}
+		return intPointer(503), true
+	}
+	return nil, false
+}
+
+func decodeJSONStringField(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(trimmed, &text) != nil {
+		return ""
+	}
+	return text
+}
+
+func apiErrorPayloadFromFields(fields map[string]json.RawMessage) apiErrorPayload {
+	field := func(key string) json.RawMessage {
+		raw, _ := lookupJSONFieldCI(fields, key)
+		return raw
+	}
+	return apiErrorPayload{
+		Code:                 field("code"),
+		ErrorCode:            field("errorCode"),
+		ErrorCodeSnake:       field("error_code"),
+		Reason:               decodeJSONStringField(field("reason")),
+		Type:                 decodeJSONStringField(field("type")),
+		Status:               field("status"),
+		StatusCode:           field("statusCode"),
+		StatusCodeSnake:      field("status_code"),
+		HTTPStatusShort:      field("httpStatus"),
+		HTTPStatusShortSnake: field("http_status"),
+		HTTPStatusCode:       field("httpStatusCode"),
+		HTTPStatus:           field("http_status_code"),
+		Message:              decodeJSONStringField(field("message")),
+		allStatuses:          collectAllStructuredHTTPStatusesFromFields(fields, true),
+	}
+}
+
+// parseAPIErrorPayload decodes a JSON object into apiErrorPayload via
+// map[string]json.RawMessage with case-insensitive key matching so both
+// non-string optional text fields (such as "message": []) and uppercase/mixed
+// key casing (such as "StatusCode" or "STATUS") preserve every HTTP status
+// and error-code field deterministically.
+func parseAPIErrorPayload(raw json.RawMessage) (apiErrorPayload, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return apiErrorPayload{}, false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &fields) != nil {
+		return apiErrorPayload{}, false
+	}
+	return apiErrorPayloadFromFields(fields), true
+}
+
+func parseAPIErrorEnvelope(raw json.RawMessage) (apiErrorEnvelope, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return apiErrorEnvelope{}, false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &fields) != nil {
+		return apiErrorEnvelope{}, false
+	}
+	errField, _ := lookupJSONFieldCI(fields, "error")
+	var extraErrors []json.RawMessage
+	var errKeys []string
+	for k := range fields {
+		if strings.EqualFold(k, "error") {
+			errKeys = append(errKeys, k)
+		}
+	}
+	if len(errKeys) > 1 {
+		slices.Sort(errKeys)
+		for _, k := range errKeys {
+			extraErrors = append(extraErrors, fields[k])
+		}
+	}
+	return apiErrorEnvelope{
+		apiErrorPayload: apiErrorPayloadFromFields(fields),
+		Error:           errField,
+		allErrorFields:  extraErrors,
+	}, true
+}
+
+func apiErrorEnvelopeAllStatuses(body apiErrorEnvelope) []int {
+	statuses := apiErrorPayloadAllHTTPStatuses(body.apiErrorPayload)
+	if len(body.allErrorFields) > 0 {
+		for _, rawErr := range body.allErrorFields {
+			if nestedPayload, ok := parseAPIErrorPayload(rawErr); ok {
+				statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
+			}
+		}
+		return statuses
+	}
+	if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
+		statuses = append(statuses, apiErrorPayloadAllHTTPStatuses(nestedPayload)...)
+	}
+	return statuses
+}
+
+func extractAllAPIErrorDataStatuses(raw json.RawMessage) []int {
+	body, ok := parseAPIErrorEnvelope(raw)
+	if !ok {
+		return nil
+	}
+	return apiErrorEnvelopeAllStatuses(body)
+}
+
+func extractAllStructuredHTTPStatuses(text string) []int {
+	rest := strings.TrimSpace(text)
+	if rest == "" {
+		return nil
+	}
+	var statuses []int
+	if prefixStatus := parseStructuredHTTPStatus(rest); prefixStatus != nil {
+		statuses = append(statuses, *prefixStatus)
+	}
+	scanAPIErrorEnvelopes(rest, func(body apiErrorEnvelope) bool {
+		statuses = append(statuses, apiErrorEnvelopeAllStatuses(body)...)
+		return false
+	})
+	return statuses
 }
 
 var structuredHTTPStatusPatterns = []*regexp.Regexp{
@@ -103,23 +345,13 @@ func parseStructuredHTTPStatus(text string) *int {
 }
 
 func apiErrorPayloadHasHTTPStatus(payload apiErrorPayload, target int64) bool {
-	for _, raw := range []json.RawMessage{
-		payload.Status,
-		payload.StatusCode,
-		payload.HTTPStatusCode,
-		payload.HTTPStatus,
-		payload.Code,
-	} {
-		if status, ok := integralNumber(raw); ok && status == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(apiErrorPayloadAllHTTPStatuses(payload), int(target))
 }
 
 type apiErrorEnvelope struct {
 	apiErrorPayload
-	Error json.RawMessage `json:"error"`
+	Error          json.RawMessage `json:"error"`
+	allErrorFields []json.RawMessage
 }
 
 func scanAPIErrorEnvelopes(text string, visit func(apiErrorEnvelope) bool) {
@@ -130,11 +362,22 @@ func scanAPIErrorEnvelopes(text string, visit func(apiErrorEnvelope) bool) {
 			break
 		}
 		rest = rest[idx:]
-		var body apiErrorEnvelope
+		var rawObj json.RawMessage
 		dec := json.NewDecoder(strings.NewReader(rest))
-		if dec.Decode(&body) == nil {
-			if visit(body) {
-				return
+		if dec.Decode(&rawObj) == nil {
+			if body, ok := parseAPIErrorEnvelope(rawObj); ok {
+				if visit(body) {
+					return
+				}
+			}
+			// Unconditionally consume the entire syntactically valid top-level
+			// JSON object as one unit so arbitrary nested metadata objects
+			// (such as previousAttempt, history, or details) are never
+			// re-scanned as standalone envelopes even when optional fields like
+			// message have non-string JSON types.
+			if advance := int(dec.InputOffset()); advance > 0 && advance <= len(rest) {
+				rest = rest[advance:]
+				continue
 			}
 		}
 		rest = rest[1:]
@@ -151,16 +394,9 @@ func structuredErrorMessageIndicatesHTTP413(text string) bool {
 	}
 	found := false
 	scanAPIErrorEnvelopes(text, func(body apiErrorEnvelope) bool {
-		if apiErrorPayloadHasHTTPStatus(body.apiErrorPayload, 413) {
+		if slices.Contains(apiErrorEnvelopeAllStatuses(body), 413) {
 			found = true
 			return true
-		}
-		if nestedRaw := bytes.TrimSpace(body.Error); len(nestedRaw) > 0 && nestedRaw[0] == '{' {
-			var nestedPayload apiErrorPayload
-			if json.Unmarshal(nestedRaw, &nestedPayload) == nil && apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
-				found = true
-				return true
-			}
 		}
 		return false
 	})
@@ -176,29 +412,51 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 	var parsed StructuredAPIError
 	matched := false
 	scanAPIErrorEnvelopes(rest, func(body apiErrorEnvelope) bool {
-		has413 := (statusCode != nil && *statusCode == 413) || apiErrorPayloadHasHTTPStatus(body.apiErrorPayload, 413)
+		outerBodyStatus := apiErrorPayloadHTTPStatus(body.apiErrorPayload)
+		var allStatuses []int
+		if statusCode != nil {
+			allStatuses = append(allStatuses, *statusCode)
+		}
+		allStatuses = append(allStatuses, apiErrorEnvelopeAllStatuses(body)...)
+		unifiedStatus, unifiedDecided := resolveContradictoryOr413HTTPStatus(allStatuses)
+
 		if nested, ok := decodeAPIErrorObject(body.Error); ok {
-			if has413 && (nested.StatusCode == nil || *nested.StatusCode != 413) {
-				nested.StatusCode = intPointer(413)
-			} else if nested.StatusCode == nil {
-				nested.StatusCode = statusCode
+			if unifiedDecided {
+				nested.StatusCode = unifiedStatus
+			} else if statusCode != nil {
+				nested.StatusCode = intPointer(*statusCode)
+			} else if outerBodyStatus != nil && (*outerBodyStatus >= 500 || allowlistedOMLXMetalOOMCode(nested.Code, nested.Type) != "") {
+				nested.StatusCode = intPointer(*outerBodyStatus)
 			}
 			parsed = nested
 			matched = true
 			return true
 		}
+		if errCode := decodeAllowlistedMetalOOMString(body.Error); errCode != "" {
+			effStatus := statusCode
+			if unifiedDecided {
+				effStatus = unifiedStatus
+			} else if effStatus == nil && outerBodyStatus != nil {
+				effStatus = intPointer(*outerBodyStatus)
+			}
+			parsed = StructuredAPIError{Code: errCode, StatusCode: effStatus}
+			matched = true
+			return true
+		}
 		if top, ok := structuredAPIErrorFromPayload(body.apiErrorPayload); ok {
-			if has413 {
-				top.StatusCode = intPointer(413)
-			} else {
-				top.StatusCode = statusCode
+			if unifiedDecided {
+				top.StatusCode = unifiedStatus
+			} else if statusCode != nil {
+				top.StatusCode = intPointer(*statusCode)
+			} else if outerBodyStatus != nil && (*outerBodyStatus >= 500 || allowlistedOMLXMetalOOMCode(top.Code, top.Type) != "") {
+				top.StatusCode = intPointer(*outerBodyStatus)
 			}
 			parsed = top
 			matched = true
 			return true
 		}
-		if has413 {
-			parsed = StructuredAPIError{StatusCode: intPointer(413)}
+		if unifiedDecided {
+			parsed = StructuredAPIError{StatusCode: unifiedStatus}
 			matched = true
 			return true
 		}
@@ -223,12 +481,8 @@ func ParseStructuredAPIError(text string) (StructuredAPIError, bool) {
 }
 
 func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return StructuredAPIError{}, false
-	}
-	var body apiErrorEnvelope
-	if json.Unmarshal(trimmed, &body) != nil {
+	body, ok := parseAPIErrorEnvelope(raw)
+	if !ok {
 		return StructuredAPIError{}, false
 	}
 	top, _ := structuredAPIErrorFromPayload(body.apiErrorPayload)
@@ -238,17 +492,17 @@ func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
 		top.StatusCode = apiErrorPayloadHTTPStatus(body.apiErrorPayload)
 	}
 
+	allStatuses := apiErrorEnvelopeAllStatuses(body)
 	var out StructuredAPIError
-	if nestedRaw := bytes.TrimSpace(body.Error); len(nestedRaw) > 0 && nestedRaw[0] == '{' {
-		var nestedPayload apiErrorPayload
-		if json.Unmarshal(nestedRaw, &nestedPayload) == nil {
-			out, _ = structuredAPIErrorFromPayload(nestedPayload)
-			if apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
-				out.StatusCode = intPointer(413)
-			} else {
-				out.StatusCode = apiErrorPayloadHTTPStatus(nestedPayload)
-			}
+	if nestedPayload, ok := parseAPIErrorPayload(body.Error); ok {
+		out, _ = structuredAPIErrorFromPayload(nestedPayload)
+		if apiErrorPayloadHasHTTPStatus(nestedPayload, 413) {
+			out.StatusCode = intPointer(413)
+		} else {
+			out.StatusCode = apiErrorPayloadHTTPStatus(nestedPayload)
 		}
+	} else if errCode := decodeAllowlistedMetalOOMString(body.Error); errCode != "" {
+		out.Code = errCode
 	}
 	if out.Code == "" {
 		out.Code = top.Code
@@ -259,7 +513,9 @@ func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
 	if out.Message == "" {
 		out.Message = top.Message
 	}
-	if out.StatusCode == nil || (top.StatusCode != nil && *top.StatusCode == 413) {
+	if unifiedStatus, unifiedDecided := resolveContradictoryOr413HTTPStatus(allStatuses); unifiedDecided {
+		out.StatusCode = unifiedStatus
+	} else if out.StatusCode == nil {
 		out.StatusCode = top.StatusCode
 	}
 	if out.Code == "" && out.Type == "" && out.StatusCode == nil {
@@ -269,18 +525,18 @@ func decodeAPIErrorData(raw json.RawMessage) (StructuredAPIError, bool) {
 }
 
 func decodeAPIErrorObject(raw json.RawMessage) (StructuredAPIError, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return StructuredAPIError{}, false
-	}
-	var payload apiErrorPayload
-	if json.Unmarshal(trimmed, &payload) != nil {
+	payload, ok := parseAPIErrorPayload(raw)
+	if !ok {
 		return StructuredAPIError{}, false
 	}
 	out, ok := structuredAPIErrorFromPayload(payload)
 	if apiErrorPayloadHasHTTPStatus(payload, 413) {
 		out.StatusCode = intPointer(413)
 		ok = true
+	} else if ok && allowlistedOMLXMetalOOMCode(out.Code, out.Type) != "" {
+		if status := apiErrorPayloadHTTPStatus(payload); status != nil {
+			out.StatusCode = status
+		}
 	} else if !ok {
 		if status := apiErrorPayloadHTTPStatus(payload); status != nil {
 			out.StatusCode = status
@@ -344,6 +600,17 @@ func ClassifyStructuredAPIError(apiErr StructuredAPIError) (string, RuntimeFailu
 	if apiErr.StatusCode != nil && isHTTPErrorStatus(int64(*apiErr.StatusCode)) {
 		statusCode = intPointer(*apiErr.StatusCode)
 	}
+	if statusCode != nil && *statusCode == 413 {
+		return "context_too_long", RuntimeFailureDiagnostics{Code: "contextWindowExceeded", StatusCode: statusCode}
+	}
+	// Preserve strictly allowlisted structured Metal OOM codes on HTTP 503 so
+	// downstream local-daemon oMLX provenance classification receives both the
+	// 503 status and structured OOM evidence without ever leaking raw prose.
+	if statusCode != nil && *statusCode == 503 {
+		if oomCode := allowlistedOMLXMetalOOMCode(apiErr.Code, apiErr.Type); oomCode != "" {
+			return "model_service_error", RuntimeFailureDiagnostics{Code: oomCode, StatusCode: statusCode}
+		}
+	}
 	if code, diag := classifyStructuredErrorToken(apiErr.Code); code != "" {
 		diag.StatusCode = statusCode
 		return code, diag
@@ -360,9 +627,6 @@ func ClassifyStructuredAPIError(apiErr StructuredAPIError) (string, RuntimeFailu
 			return code, diag
 		}
 	}
-	if statusCode != nil && *statusCode == 413 {
-		return "context_too_long", RuntimeFailureDiagnostics{Code: "contextWindowExceeded", StatusCode: statusCode}
-	}
 	return "", RuntimeFailureDiagnostics{StatusCode: statusCode}
 }
 
@@ -376,11 +640,54 @@ func retryDiagnostics(apiErr StructuredAPIError) *RuntimeFailureDiagnostics {
 	case "rate_limited":
 		diag.Code = "rateLimitExceeded"
 	case "model_service_error":
-		diag.Code = "internalServerError"
+		if canonicalAllowlistedOMLXMetalOOMCode(diag.Code) == "" {
+			diag.Code = "internalServerError"
+		}
 	case "network_error":
 		diag.Code = "httpConnectionFailed"
 	}
 	return diag.Sanitized()
+}
+
+func canonicalAllowlistedOMLXMetalOOMCode(raw string) string {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	switch normalized {
+	case "omlx_metal_oom",
+		"metal_oom",
+		"metal_out_of_memory",
+		"metal_memory_pressure",
+		"metal_memory_limit",
+		"out_of_memory",
+		"oom",
+		"memory_limit_exceeded",
+		"insufficient_memory",
+		"gpu_memory_exhausted",
+		"kv_cache_oom",
+		"memory_guard_rejected",
+		"memory_pressure":
+		return normalized
+	default:
+		return ""
+	}
+}
+
+func allowlistedOMLXMetalOOMCode(code, errType string) string {
+	if matched := canonicalAllowlistedOMLXMetalOOMCode(code); matched != "" {
+		return matched
+	}
+	return canonicalAllowlistedOMLXMetalOOMCode(errType)
+}
+
+func decodeAllowlistedMetalOOMString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(trimmed, &text) != nil {
+		return ""
+	}
+	return canonicalAllowlistedOMLXMetalOOMCode(text)
 }
 
 func classifyStructuredErrorToken(token string) (string, RuntimeFailureDiagnostics) {

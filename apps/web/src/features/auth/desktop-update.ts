@@ -278,7 +278,8 @@ export type DesktopUpdateWaitingReason =
   | "platform_unsupported"
   | "incompatible_protocol"
   | "incompatible_backend"
-  | "daemon_not_detachable";
+  | "daemon_not_detachable"
+  | "desktop_owned_runtime_proxy";
 
 export type DeferredBackgroundUpgradeMode = "natural_idle" | "draining";
 

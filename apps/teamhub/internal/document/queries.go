@@ -68,17 +68,32 @@ LEFT JOIN document_versions version ON version.id=document.current_version_id
 WHERE document.id=$2 AND document.status='active' AND access.can_read`
 
 // effectiveDocumentsSQL hydrates a batch of active readable Documents in input
-// array order via unnest WITH ORDINALITY.
-const effectiveDocumentsSQL = effectiveDocumentSelectSQL + `
-FROM unnest($2::text[]) WITH ORDINALITY AS requested(id,ord)
-JOIN documents document ON document.id=requested.id
-CROSS JOIN LATERAL resolve_human_document_access_v2($1,document.id) access
+// array order via unnest WITH ORDINALITY using the set-based access resolver.
+// Materializing requested_access without tenant_id prevents PostgreSQL 17 from
+// propagating access.tenant_id into a Cartesian join with actors(owner/creator)
+// before probing documents by primary key.
+const effectiveDocumentsSQL = `
+WITH requested_access AS MATERIALIZED (
+    SELECT requested.ord,
+           access.actor_id,
+           access.document_id,
+           access.can_manage,
+           access.can_write,
+           access.can_comment,
+           access.content_role,
+           access.access_sources
+    FROM unnest($2::text[]) WITH ORDINALITY AS requested(id,ord)
+    JOIN resolve_human_documents_access_v2($1,$2) access ON access.document_id=requested.id
+)
+` + effectiveDocumentSelectSQL + `
+FROM requested_access access
+JOIN documents document ON document.id=access.document_id
 JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
 JOIN actors creator ON creator.id=document.creator_actor_id AND creator.tenant_id=document.tenant_id
 LEFT JOIN document_versions version ON version.id=document.current_version_id
                                   AND version.tenant_id=document.tenant_id
-WHERE document.status='active' AND access.can_read
-ORDER BY requested.ord`
+WHERE document.status='active'
+ORDER BY access.ord`
 
 func scanEffectiveDocument(scanner interface{ Scan(...any) error }) (Document, error) {
 	var value Document
@@ -381,45 +396,174 @@ func listSourcesMany(ctx context.Context, tx pgx.Tx, accountID string, documentI
 	return byDoc, rows.Err()
 }
 
+const listRecentIDsSQL = `
+	WITH principal AS MATERIALIZED (
+		SELECT actor.id,actor.tenant_id
+		FROM actors actor
+		WHERE actor.account_id=$1 AND actor.kind='human'
+	), recent_candidates AS (
+		SELECT ARRAY(
+			SELECT recent.document_id
+			FROM document_recent_opens recent
+			JOIN principal ON principal.tenant_id=recent.tenant_id
+			WHERE ($3::timestamptz IS NULL OR (recent.last_opened_at,recent.document_id)<($3,$4))
+		) AS ids
+	), wiki_page_docs AS MATERIALIZED (
+		SELECT DISTINCT b.document_id
+		FROM document_context_bindings b
+		JOIN principal ON principal.tenant_id=b.tenant_id
+		WHERE b.binding_kind='wiki_page'
+	)
+	SELECT document.id,recent.last_opened_at AS sort_time
+	FROM recent_candidates
+	CROSS JOIN LATERAL resolve_human_documents_access_v2($1,recent_candidates.ids) access
+	JOIN documents document ON document.id=access.document_id AND document.status='active'
+	JOIN document_recent_opens recent
+	  ON recent.document_id=document.id AND recent.tenant_id=document.tenant_id
+	LEFT JOIN document_placements placement
+	  ON placement.owner_human_actor_id=access.actor_id
+	 AND placement.document_id=document.id
+	 AND placement.tenant_id=document.tenant_id
+	 AND placement.scope_kind='personal'
+	 AND placement.node_kind='document'
+	 AND placement.deleted_at IS NULL
+	LEFT JOIN wiki_page_docs wp ON wp.document_id=document.id
+	WHERE (document.owner_actor_id<>access.actor_id OR placement.document_id IS NOT NULL)
+	  AND wp.document_id IS NULL
+	  AND NOT EXISTS (
+	      SELECT 1 FROM capture_sessions capture
+	      WHERE capture.tenant_id=document.tenant_id
+	        AND document.id IN (capture.source_audio_document_id,capture.document_id,capture.transcript_document_id)
+	  )` + excludeWikiSourceItemsSQL + `
+	  AND ($3::timestamptz IS NULL OR (recent.last_opened_at,document.id)<($3,$4))
+	ORDER BY recent.last_opened_at DESC,document.id DESC
+	LIMIT $2
+`
+
+const listViewCursorOrderSQL = `
+	  AND ($3::timestamptz IS NULL OR (greatest(document.updated_at,body.updated_at),document.id)<($3,$4))
+	ORDER BY sort_time DESC,document.id DESC
+	LIMIT $2
+`
+
+// listOwnedIDsSQL reads directly via documents_owner_idx because every active
+// Document owned by the Human unconditionally satisfies can_read = true.
+const listOwnedIDsSQL = `
+	WITH principal AS MATERIALIZED (
+		SELECT actor.id,actor.tenant_id
+		FROM actors actor
+		WHERE actor.account_id=$1 AND actor.kind='human'
+	)
+	SELECT document.id,
+	       greatest(document.updated_at,body.updated_at) AS sort_time
+	FROM principal
+	JOIN documents document
+	  ON document.tenant_id=principal.tenant_id
+	 AND document.owner_actor_id=principal.id
+	 AND document.status='active'
+	LEFT JOIN document_bodies body ON body.document_id=document.id
+	WHERE true
+` + excludeWikiSourceItemsSQL + listViewCursorOrderSQL
+
+// listUnfiledIDsSQL reads owned active Documents directly via documents_owner_idx
+// and anti-joins against materialized personal placements.
+const listUnfiledIDsSQL = `
+	WITH principal AS MATERIALIZED (
+		SELECT actor.id,actor.tenant_id
+		FROM actors actor
+		WHERE actor.account_id=$1 AND actor.kind='human'
+	), placed_docs AS MATERIALIZED (
+		SELECT DISTINCT placement.document_id
+		FROM document_placements placement
+		JOIN principal ON principal.id=placement.owner_human_actor_id
+		WHERE placement.scope_kind='personal'
+		  AND placement.node_kind='document'
+		  AND placement.deleted_at IS NULL
+	)
+	SELECT document.id,
+	       greatest(document.updated_at,body.updated_at) AS sort_time
+	FROM principal
+	JOIN documents document
+	  ON document.tenant_id=principal.tenant_id
+	 AND document.owner_actor_id=principal.id
+	 AND document.status='active'
+	LEFT JOIN document_bodies body ON body.document_id=document.id
+	LEFT JOIN placed_docs pd ON pd.document_id=document.id
+	WHERE pd.document_id IS NULL
+` + excludeWikiSourceItemsSQL + listViewCursorOrderSQL
+
+const listSharedIDsSQL = `
+	WITH principal AS MATERIALIZED (
+		SELECT actor.id,actor.tenant_id
+		FROM actors actor
+		WHERE actor.account_id=$1 AND actor.kind='human'
+	), active_wiki_pages AS MATERIALIZED (
+		SELECT DISTINCT b.document_id
+		FROM document_context_bindings b
+		JOIN principal ON principal.tenant_id=b.tenant_id
+		WHERE b.binding_kind='wiki_page' AND b.status='active'
+	)
+	SELECT document.id,
+	       greatest(document.updated_at,body.updated_at) AS sort_time
+	FROM resolve_human_documents_access_v2($1) access
+	JOIN documents document
+	  ON document.id=access.document_id AND document.status='active'
+	LEFT JOIN document_bodies body ON body.document_id=document.id
+	LEFT JOIN active_wiki_pages wp ON wp.document_id=document.id
+	WHERE document.owner_actor_id<>access.actor_id
+	  AND wp.document_id IS NULL
+` + excludeMeetingDocumentsSQL + listViewCursorOrderSQL
+
+const listShareableIDsSQL = `
+	WITH principal AS MATERIALIZED (
+		SELECT actor.id,actor.tenant_id
+		FROM actors actor
+		WHERE actor.account_id=$1 AND actor.kind='human'
+	), wiki_page_docs AS MATERIALIZED (
+		SELECT DISTINCT b.document_id
+		FROM document_context_bindings b
+		JOIN principal ON principal.tenant_id=b.tenant_id
+		WHERE b.binding_kind='wiki_page'
+	)
+	SELECT document.id,
+	       greatest(document.updated_at,body.updated_at) AS sort_time
+	FROM resolve_human_documents_access_v2($1) access
+	JOIN documents document
+	  ON document.id=access.document_id AND document.status='active'
+	LEFT JOIN document_bodies body ON body.document_id=document.id
+	LEFT JOIN wiki_page_docs wp ON wp.document_id=document.id
+	WHERE wp.document_id IS NULL
+` + listViewCursorOrderSQL
+
+func listIDsSQLForView(view View) (string, error) {
+	switch view {
+	case ViewRecent:
+		return listRecentIDsSQL, nil
+	case ViewOwned:
+		return listOwnedIDsSQL, nil
+	case ViewUnfiled:
+		return listUnfiledIDsSQL, nil
+	case ViewShared:
+		return listSharedIDsSQL, nil
+	case ViewShareable:
+		return listShareableIDsSQL, nil
+	default:
+		return "", ErrInvalidInput
+	}
+}
+
 func listIDs(ctx context.Context, tx pgx.Tx, input ListInput, cursor *cursorState) ([]listedDocument, error) {
+	query, err := listIDsSQLForView(input.View)
+	if err != nil {
+		return nil, err
+	}
 	var cursorUpdated any
 	var cursorID any
 	if cursor != nil {
 		cursorUpdated = cursor.Updated
 		cursorID = cursor.ID
 	}
-	rows, err := tx.Query(ctx, `
-		SELECT document.id,
-		       CASE WHEN $2='recent' THEN recent.last_opened_at ELSE greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) END AS sort_time
-		FROM documents document
-		JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
-		                    AND principal.tenant_id=document.tenant_id
-		JOIN LATERAL resolve_human_document_access_v2($1,document.id) access ON access.can_read
-		LEFT JOIN document_recent_opens recent ON recent.document_id=document.id
-		WHERE document.status='active'
-		  AND ($2<>'recent' OR (recent.document_id IS NOT NULL `+recentDocumentSQL+`))
-		  AND ($2<>'owned' OR document.owner_actor_id=principal.id)
-		  AND ($2 NOT IN ('owned','unfiled') OR (true `+excludeWikiSourceItemsSQL+`))
-		  AND ($2<>'shared' OR document.owner_actor_id<>principal.id)
-		  AND ($2<>'shared' OR (true `+excludeMeetingDocumentsSQL+`))
-		  AND ($2<>'shared' OR NOT EXISTS (SELECT 1 FROM document_context_bindings wiki_binding
-		      WHERE wiki_binding.document_id=document.id AND wiki_binding.tenant_id=document.tenant_id
-		        AND wiki_binding.binding_kind='wiki_page' AND wiki_binding.status='active'))
-		  AND ($2<>'shareable' OR NOT EXISTS (SELECT 1 FROM document_context_bindings wiki_binding
-		      WHERE wiki_binding.document_id=document.id AND wiki_binding.tenant_id=document.tenant_id
-		        AND wiki_binding.binding_kind='wiki_page'))
-		  AND ($2<>'unfiled' OR (document.owner_actor_id=principal.id AND NOT EXISTS (
-		      SELECT 1 FROM document_placements placement
-		      WHERE placement.document_id=document.id AND placement.scope_kind='personal'
-		        AND placement.owner_human_actor_id=principal.id AND placement.deleted_at IS NULL
-		  )))
-		  AND ($4::timestamptz IS NULL OR (
-		      CASE WHEN $2='recent' THEN recent.last_opened_at ELSE greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) END,
-		      document.id
-		  )<($4,$5))
-		ORDER BY sort_time DESC,document.id DESC
-		LIMIT $3
-	`, input.AccountID, string(input.View), input.Limit+1, cursorUpdated, cursorID)
+	rows, err := tx.Query(ctx, query, input.AccountID, input.Limit+1, cursorUpdated, cursorID)
 	if err != nil {
 		return nil, err
 	}
@@ -531,6 +675,111 @@ type searchHit struct {
 // of the first body match.
 const searchSnippetContextChars = 60
 
+const searchHitsSQL = `
+	WITH principal AS MATERIALIZED (
+		SELECT actor.id,actor.tenant_id
+		FROM actors actor
+		WHERE actor.account_id=$1 AND actor.kind='human'
+		  AND ($6::text IS NULL OR actor.tenant_id=$6)
+	), visible_tasks AS (
+		SELECT assignment.work_item_id,assignment.tenant_id
+		FROM principal
+		JOIN work_item_assignments assignment
+		  ON assignment.actor_id=principal.id
+		 AND assignment.tenant_id=principal.tenant_id
+		UNION
+		SELECT reference.work_item_id,reference.tenant_id
+		FROM principal
+		JOIN work_item_description_references reference
+		  ON reference.actor_id=principal.id
+		 AND reference.tenant_id=principal.tenant_id
+		UNION
+		SELECT reference.work_item_id,reference.tenant_id
+		FROM principal
+		JOIN work_item_comment_references reference
+		  ON reference.actor_id=principal.id
+		 AND reference.tenant_id=principal.tenant_id
+		UNION
+		SELECT grant_row.work_item_id,grant_row.tenant_id
+		FROM principal
+		JOIN work_item_access_grants grant_row
+		  ON grant_row.actor_id=principal.id
+		 AND grant_row.tenant_id=principal.tenant_id
+	), matching_bound_docs AS (
+		SELECT binding.document_id
+		FROM principal
+		JOIN active_room_members member
+		  ON member.actor_id=principal.id
+		 AND member.tenant_id=principal.tenant_id
+		JOIN rooms room
+		  ON room.id=member.room_id
+		 AND room.tenant_id=member.tenant_id
+		 AND room.deletion_started_at IS NULL
+		JOIN document_context_bindings binding
+		  ON binding.room_id=room.id
+		 AND binding.tenant_id=room.tenant_id
+		 AND binding.status='active'
+		 AND binding.binding_kind='room'
+		WHERE strpos(lower(room.name),lower($2))>0
+		UNION
+		SELECT binding.document_id
+		FROM principal
+		JOIN work_items item
+		  ON item.tenant_id=principal.tenant_id
+		 AND item.created_by_actor_id=principal.id
+		JOIN document_context_bindings binding
+		  ON binding.work_item_id=item.id
+		 AND binding.tenant_id=item.tenant_id
+		 AND binding.status='active'
+		 AND binding.binding_kind='task'
+		WHERE strpos(lower(item.title),lower($2))>0
+		UNION
+		SELECT binding.document_id
+		FROM visible_tasks vt
+		JOIN work_items item
+		  ON item.id=vt.work_item_id
+		 AND item.tenant_id=vt.tenant_id
+		JOIN document_context_bindings binding
+		  ON binding.work_item_id=item.id
+		 AND binding.tenant_id=item.tenant_id
+		 AND binding.status='active'
+		 AND binding.binding_kind='task'
+		WHERE strpos(lower(item.title),lower($2))>0
+	), page AS (
+		SELECT document.id,
+		       greatest(document.updated_at,body.updated_at) AS updated_at
+		FROM resolve_human_documents_access_v2($1) access
+		JOIN documents document
+		  ON document.id=access.document_id AND document.status='active'
+		JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
+		JOIN actors creator ON creator.id=document.creator_actor_id AND creator.tenant_id=document.tenant_id
+		LEFT JOIN document_bodies body ON body.document_id=document.id
+		LEFT JOIN matching_bound_docs mbd ON mbd.document_id=document.id
+		LEFT JOIN document_texts search_text ON search_text.document_id=document.id
+		WHERE ($6::text IS NULL OR document.tenant_id=$6)
+		  AND ($3::timestamptz IS NULL OR (greatest(document.updated_at,body.updated_at),document.id)<($3,$4))
+		  AND (strpos(lower(document.title),lower($2))>0
+		    OR strpos(lower(owner.display_name),lower($2))>0
+		    OR strpos(lower(creator.display_name),lower($2))>0
+		    OR mbd.document_id IS NOT NULL
+		    OR (search_text.document_id IS NOT NULL
+		        AND strpos(lower(search_text.search_text),lower($2))>0))
+		ORDER BY greatest(document.updated_at,body.updated_at) DESC,document.id DESC
+		LIMIT $5
+	)
+	SELECT page.id,page.updated_at,coalesce(search_text.status,'pending'),
+	       coalesce(substr(search_text.search_text,snippet.start,snippet.span),''),
+	       coalesce(snippet.start>1,false),
+	       coalesce(snippet.start+snippet.span<=length(search_text.search_text),false)
+	FROM page
+	LEFT JOIN document_texts search_text ON search_text.document_id=page.id
+	LEFT JOIN LATERAL (
+	    SELECT greatest(body_hit.position-$7::int,1) AS start,2*$7::int+length($2) AS span
+	    FROM (SELECT strpos(lower(search_text.search_text),lower($2)) AS position) body_hit
+	    WHERE body_hit.position>0) snippet ON true
+	ORDER BY page.updated_at DESC,page.id DESC
+`
+
 // searchHits selects one page of the active Documents the Human reads whose
 // title, owner or creator name, bound Room name or Task title the Human sees,
 // or indexed body contains the query. Only text the Human sees takes part:
@@ -544,40 +793,8 @@ func searchHits(ctx context.Context, tx pgx.Tx, input SearchInput, cursor *curso
 		cursorUpdated = cursor.Updated
 		cursorID = cursor.ID
 	}
-	rows, err := tx.Query(ctx, `
-		WITH page AS (
-		    SELECT document.id,greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) AS updated_at
-		    FROM documents document
-		    JOIN actors principal ON principal.account_id=$1 AND principal.kind='human'
-		                        AND principal.tenant_id=document.tenant_id
-		    JOIN LATERAL resolve_human_document_access_v2($1,document.id) access ON access.can_read
-		    JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
-		    JOIN actors creator ON creator.id=document.creator_actor_id AND creator.tenant_id=document.tenant_id
-		    WHERE document.status='active'
-		      AND ($6::text IS NULL OR document.tenant_id=$6)
-		      AND ($3::timestamptz IS NULL OR (greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)),document.id)<($3,$4))
-		      AND (strpos(lower(document.title),lower($2))>0
-		        OR strpos(lower(owner.display_name),lower($2))>0
-		        OR strpos(lower(creator.display_name),lower($2))>0
-		        OR EXISTS (SELECT 1 FROM `+humanVisibleBindingsSQL+`
-		            AND strpos(lower(coalesce(room.name,item.title)),lower($2))>0)
-		        OR EXISTS (SELECT 1 FROM document_texts search_text
-		            WHERE search_text.document_id=document.id
-		              AND strpos(lower(search_text.search_text),lower($2))>0))
-		    ORDER BY greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) DESC,document.id DESC
-		    LIMIT $5)
-		SELECT page.id,page.updated_at,coalesce(search_text.status,'pending'),
-		       coalesce(substr(search_text.search_text,snippet.start,snippet.span),''),
-		       coalesce(snippet.start>1,false),
-		       coalesce(snippet.start+snippet.span<=length(search_text.search_text),false)
-		FROM page
-		LEFT JOIN document_texts search_text ON search_text.document_id=page.id
-		LEFT JOIN LATERAL (
-		    SELECT greatest(body_hit.position-$7::int,1) AS start,2*$7::int+length($2) AS span
-		    FROM (SELECT strpos(lower(search_text.search_text),lower($2)) AS position) body_hit
-		    WHERE body_hit.position>0) snippet ON true
-		ORDER BY page.updated_at DESC,page.id DESC
-	`, input.AccountID, input.Query, cursorUpdated, cursorID, input.Limit+1, optionalSearchValue(input.TenantID),
+	rows, err := tx.Query(ctx, searchHitsSQL,
+		input.AccountID, input.Query, cursorUpdated, cursorID, input.Limit+1, optionalSearchValue(input.TenantID),
 		searchSnippetContextChars)
 	if err != nil {
 		return nil, err

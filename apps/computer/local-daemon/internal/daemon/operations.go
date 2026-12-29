@@ -205,12 +205,21 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	if terminalType == protocol.EventOperationCancelled && !yieldRequested && spec.WorktreeIsolation != nil {
 		d.releaseTaskWorktreeOnCancel(context.WithoutCancel(ctx), spec)
 	}
+	// Resolve the operation's actual local serving engine binding ONCE and use
+	// it consistently for both retry/failure payload classification and
+	// local-health Metal OOM incident recording.
+	opModel := nonEmptyString(spec.Model, spec.Provider)
+	opEngine := d.resolveOperationLocalEngine(spec)
+	effectiveSpec := spec
+	if strings.TrimSpace(effectiveSpec.LocalEngine) == "" {
+		effectiveSpec.LocalEngine = opEngine
+	}
 	// Always record canonical failure fields in the ledger so a later compatible
 	// connection receives full detail/quota metadata on replay; live delivery and
 	// replay downgrade a wire copy per current connection capabilities.
-	payload := terminalPayloadForWithQuotaAndWorktree(spec, result, true, true, canonicalUsageProviderFeatures, worktreeSummary)
+	payload := terminalPayloadForWithQuotaAndWorktree(effectiveSpec, result, true, true, canonicalUsageProviderFeatures, worktreeSummary)
 	if terminalType == protocol.EventOperationCancelled {
-		payload = terminalWithUsage(map[string]any{"reason": reason}, spec, result, canonicalUsageProviderFeatures)
+		payload = terminalWithUsage(map[string]any{"reason": reason}, effectiveSpec, result, canonicalUsageProviderFeatures)
 	}
 	terminal := withOperationIdentity(protocol.Event{
 		Type:    terminalType,
@@ -223,7 +232,7 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	}
 	terminal, err := d.ledger.Complete(context.WithoutCancel(ctx), operationIdentity(command), terminal)
 	if errors.Is(err, ErrLedgerCapacity) {
-		terminal = withOperationIdentity(protocol.Event{Type: protocol.EventOperationFailed, SentAt: time.Now().UTC(), Payload: terminalPayloadFor(spec, provider.Result{Status: "failed", Error: "Operation terminal result exceeds its reserved capacity"}, true, canonicalUsageProviderFeatures)}, command)
+		terminal = withOperationIdentity(protocol.Event{Type: protocol.EventOperationFailed, SentAt: time.Now().UTC(), Payload: terminalPayloadFor(effectiveSpec, provider.Result{Status: "failed", Error: "Operation terminal result exceeds its reserved capacity"}, true, canonicalUsageProviderFeatures)}, command)
 		terminal, err = d.ledger.Complete(context.WithoutCancel(ctx), operationIdentity(command), terminal)
 	}
 	if err != nil {
@@ -249,15 +258,25 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	}
 	delete(d.activeOperations, command.OperationID)
 	d.activeMu.Unlock()
-	d.recordOperationTerminalTelemetry(command, spec, result, telemetryResponses, telemetryTokens, telemetryStartedAt)
-	opModel := nonEmptyString(spec.Model, spec.Provider)
-	opEngine := d.resolveLocalPiEngine(spec.Provider, spec.Model)
+	d.recordOperationTerminalTelemetry(command, effectiveSpec, result, telemetryResponses, telemetryTokens, telemetryStartedAt)
 	switch terminalType {
 	case protocol.EventOperationFailed:
 		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, true, false, yieldRequested)
+		if result.Diagnostics.StatusCode != nil {
+			if cls, ok := localmodels.ClassifyOMLXStructuredFailure(opEngine, *result.Diagnostics.StatusCode, result.Diagnostics.Code, nil); ok && cls.IsMetalOOM {
+				d.recordHealthOMLXMetalOOM(opModel, opEngine, cls)
+			}
+		}
 	case protocol.EventOperationCancelled:
 		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, false, !yieldRequested, yieldRequested)
 	}
+}
+
+func (d *Daemon) resolveOperationLocalEngine(spec provider.OperationSpec) string {
+	if bound := strings.TrimSpace(spec.LocalEngine); bound != "" {
+		return bound
+	}
+	return d.resolveLocalPiEngine(spec.Provider, spec.Model)
 }
 
 func (d *Daemon) handleOperationCancel(command protocol.Command) error {
@@ -722,14 +741,32 @@ func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result 
 				failure.ExecutableOverrideSource = overrideSource
 			}
 		}
+		omlxMetalOOM := false
+		var omlxClass localmodels.OMLXInferenceErrorClassification
+		if result.Diagnostics.StatusCode != nil {
+			if cls, ok := localmodels.ClassifyOMLXStructuredFailure(spec.LocalEngine, *result.Diagnostics.StatusCode, result.Diagnostics.Code, nil); ok && cls.IsMetalOOM {
+				omlxMetalOOM = true
+				omlxClass = cls
+				if failure.Code == "" || failure.Code == "execution_failed" {
+					failure.Code = "model_service_error"
+				}
+			}
+		}
 		if includeDetail {
 			detailSource := result.PublicDetail
-			if detailSource == "" && result.QuotaLimit != nil {
+			if omlxMetalOOM {
+				detailSource = fmt.Sprintf(
+					"%s: %s suggested_actions=%s",
+					omlxClass.Code,
+					omlxClass.Summary,
+					strings.Join(omlxClass.SuggestedActions, ","),
+				)
+			} else if detailSource == "" && result.QuotaLimit != nil {
 				detailSource = provider.FormatQuotaWaitReason(spec.Provider, result.QuotaLimit.ResetsAt)
 			}
 			failure.Detail = provider.FormatFailureDetail(detailSource, result.Diagnostics)
 		}
-		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": false, "failure": failure}
+		payload := map[string]any{"code": "RUNTIME_EXECUTION_FAILED", "message": "Runtime execution failed", "retryable": result.Retryable || omlxMetalOOM, "failure": failure}
 		if diagnostics := result.Diagnostics.Sanitized(); diagnostics != nil {
 			payload["diagnostics"] = diagnostics
 			if spec.Provider == "codex" && (diagnostics.Signal != "" || diagnostics.ExitCode != nil) {

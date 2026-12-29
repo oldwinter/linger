@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
@@ -122,7 +123,7 @@ func (e *testEnv) uploadAgentSkillPackage(client *http.Client, path string, arch
 func TestUploadAgentSkillPackageRequiresOwnerConfirmation(t *testing.T) {
 	allowParallelIntegrationTest(t)
 	management := &recordingAgentManagement{}
-	env, alice := newAgentRegistrationEnv(t, management)
+	env, alice := newAgentRegistrationEnvWithLifecycleWorkers(t, management, true)
 	bob := seedPeerHuman(t, env)
 	status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/agents", map[string]any{
 		"name": "runtime-publisher", "instructions": "Publish Skills at Runtime.", "runtime": fixtureRuntime("gpt-5"),
@@ -290,6 +291,111 @@ func TestUploadAgentSkillPackageRequiresOwnerConfirmation(t *testing.T) {
 	status, _, body = env.publishDirectSkillPackage(rotated.AccessToken, installArchive, "runtime-revoked")
 	if status != http.StatusUnauthorized {
 		t.Fatalf("revoked publication: %d %s", status, body)
+	}
+}
+
+func TestAgentSkillPublishWithExistingBindings(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	management := &recordingAgentManagement{}
+	env, alice := newAgentRegistrationEnvWithLifecycleWorkers(t, management, true)
+
+	status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/agents", map[string]any{
+		"name": "bound-skill-publisher", "instructions": "Publish Skills with existing bindings.", "runtime": fixtureRuntime("gpt-5"),
+	}, "create-bound-skill-publisher")
+	if status != http.StatusCreated {
+		t.Fatalf("create agent: %d %s", status, body)
+	}
+	var agent httpapi.TenantAgent
+	decode(t, body, &agent)
+
+	status, _, body = env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/direct-rooms", map[string]any{
+		"peer_actor_id": agent.Actor.Id,
+	}, "open-bound-skill-direct-room")
+	if status != http.StatusOK && status != http.StatusCreated {
+		t.Fatalf("open direct room: %d %s", status, body)
+	}
+
+	// Bind an active Skill so agent_skill_bindings has >= 1 live row for this Agent.
+	uploadPath := "/v0/tenants/" + acmeTenant + "/agents/" + agent.Actor.Id + "/skill-packages"
+	initialSkill := []byte("---\nname: bound-alpha\ndescription: Initial bound Skill.\nversion: 1.0.0\n---\n\n# Bound Alpha\n")
+	status, _, body = env.uploadAgentSkillPackage(alice, uploadPath, initialSkill, "SKILL.md", "seed-bound-alpha")
+	if status != http.StatusCreated {
+		t.Fatalf("seed bound skill: %d %s", status, body)
+	}
+	var seeded httpapi.AgentSkillBinding
+	decode(t, body, &seeded)
+
+	var managementID string
+	if err := env.pool.QueryRow(t.Context(), "SELECT agent_management_id FROM agent_registrations WHERE actor_id=$1", agent.Actor.Id).Scan(&managementID); err != nil {
+		t.Fatalf("management id: %v", err)
+	}
+	issued, err := agentcredential.New(env.pool).IssueManaged(t.Context(), managementID, "bound skill publisher")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Publishing a distinct new Skill while >= 1 active binding exists returns 202 confirmation_pending at 1.0.0.
+	newArchive := makeIntegrationSkillZIPWithFrontmatter(t, "---\nname: bound-beta\ndescription: Distinct new Skill.\n---\n\n# Bound Beta\n")
+	status, _, body = env.publishDirectSkillPackage(issued.AccessToken, newArchive, "publish-new-with-binding")
+	if status != http.StatusAccepted {
+		t.Fatalf("new skill publish with active binding: %d %s", status, body)
+	}
+	var newPending struct {
+		Status          string `json:"status"`
+		SkillName       string `json:"skill_name"`
+		ManifestVersion string `json:"manifest_version"`
+	}
+	decode(t, body, &newPending)
+	if newPending.Status != "confirmation_pending" || newPending.SkillName != "bound-beta" || newPending.ManifestVersion != "1.0.0" {
+		t.Fatalf("unexpected new-skill confirmation: %+v", newPending)
+	}
+
+	// Publishing an upgrade matching the bound Skill's name resolves skills.name via skills.skill_id and plans 1.0.1.
+	upgradeArchive := makeIntegrationSkillZIPWithFrontmatter(t, "---\nname: bound-alpha\ndescription: Upgraded bound Skill.\n---\n\n# Bound Alpha v2\n")
+	status, _, body = env.publishDirectSkillPackage(issued.AccessToken, upgradeArchive, "publish-upgrade-with-binding")
+	if status != http.StatusAccepted {
+		t.Fatalf("same-name upgrade with active binding: %d %s", status, body)
+	}
+	var upgradePending struct {
+		Status          string `json:"status"`
+		SkillName       string `json:"skill_name"`
+		ManifestVersion string `json:"manifest_version"`
+		InteractionID   string `json:"interaction_id"`
+		MessageID       string `json:"message_id"`
+	}
+	decode(t, body, &upgradePending)
+	if upgradePending.Status != "confirmation_pending" || upgradePending.SkillName != "bound-alpha" || upgradePending.ManifestVersion != "1.0.1" {
+		t.Fatalf("unexpected upgrade confirmation: %+v", upgradePending)
+	}
+
+	decideAgentChange(t, env, alice, agentChangeResult{
+		InteractionID: upgradePending.InteractionID,
+		MessageID:     upgradePending.MessageID,
+	}, map[string]any{"decision": "approve"}, "succeeded")
+	upgradedBindings := readEditorBindings(t, env, alice, agent.Actor.Id)
+	if len(upgradedBindings.Items) != 1 || upgradedBindings.Items[0].Skill.ManifestVersion != "1.0.1" {
+		t.Fatalf("expected bound skill upgraded to 1.0.1, got: %+v", upgradedBindings.Items)
+	}
+
+	// After soft-deleting the binding, publishing the same Skill name returns 202 confirmation_pending at 1.0.0.
+	deletePath := "/v0/tenants/" + acmeTenant + "/agents/" + agent.Actor.Id + "/skill-bindings/" + seeded.Skill.SkillId + "?expected_binding_version=" + strconv.FormatInt(upgradedBindings.BindingVersion, 10)
+	status, _, body = env.request(alice, http.MethodDelete, deletePath, nil, "")
+	if status != http.StatusNoContent {
+		t.Fatalf("delete binding: %d %s", status, body)
+	}
+	reinstallArchive := makeIntegrationSkillZIPWithFrontmatter(t, "---\nname: bound-alpha\ndescription: Reinstalled after delete.\n---\n\n# Bound Alpha Fresh\n")
+	status, _, body = env.publishDirectSkillPackage(issued.AccessToken, reinstallArchive, "publish-after-soft-delete")
+	if status != http.StatusAccepted {
+		t.Fatalf("publish after soft-deleted binding: %d %s", status, body)
+	}
+	var reinstallPending struct {
+		Status          string `json:"status"`
+		SkillName       string `json:"skill_name"`
+		ManifestVersion string `json:"manifest_version"`
+	}
+	decode(t, body, &reinstallPending)
+	if reinstallPending.Status != "confirmation_pending" || reinstallPending.SkillName != "bound-alpha" || reinstallPending.ManifestVersion != "1.0.0" {
+		t.Fatalf("unexpected post-delete confirmation: %+v", reinstallPending)
 	}
 }
 

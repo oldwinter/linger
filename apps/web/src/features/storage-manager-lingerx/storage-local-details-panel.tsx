@@ -13,6 +13,7 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { toSafeStorageCount } from "./storage-count-format";
 import {
   formatStorageBytes,
   type AllowedStorageFolderTarget,
@@ -230,6 +231,8 @@ export function StorageLocalDetailsPanel({
               entry.key === "daemon_local_models" ||
               entry.key === "local_speech" ||
               entry.key === "local_tts";
+            const activeCount = toSafeStorageCount(entry.activeCount);
+            const entryFilesCount = toSafeStorageCount(entry.entryCount);
             const protectedNote =
               entry.protectedReason === "editable_local_copies" ||
               entry.key === "preview_caches"
@@ -260,10 +263,10 @@ export function StorageLocalDetailsPanel({
                           {t(m.localEntryProtectedBadge)}
                         </span>
                       ) : null}
-                      {entry.activeCount > 0 ? (
+                      {activeCount > 0 ? (
                         <span className="rounded-full border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--app-status-warning-text)] tabular-nums">
                           {t(m.localEntryActiveBadge, {
-                            count: entry.activeCount,
+                            count: activeCount,
                           })}
                         </span>
                       ) : null}
@@ -297,7 +300,7 @@ export function StorageLocalDetailsPanel({
                         <span>
                           {entry.exists
                             ? t(m.localEntryFilesCount, {
-                                count: entry.entryCount,
+                                count: entryFilesCount,
                               })
                             : t(m.localEntryNotCreated)}
                         </span>

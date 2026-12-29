@@ -78,11 +78,31 @@ internal fun rememberBotOperations(state: LingerUiState, vm: LingerAppViewModel)
 }
 
 @Composable
-internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel) {
+internal fun BotHome(
+    tab: RootTab,
+    state: LingerUiState,
+    vm: LingerAppViewModel,
+    suppressLocalReconnectHint: Boolean = false,
+    hardRecoveryGateActive: Boolean = false,
+    applyStatusBarPadding: Boolean = true,
+) {
     val index = LocalBotWorkspace.current
     val selected = state.profile?.takeIf { it.first == tab }?.second
     var create by rememberSaveable { mutableStateOf(false) }
     var devices by remember { mutableStateOf(false) }
+    val localChooserBlocked = hardRecoveryGateActive ||
+        dev.oldwinter.lingerx.core.isHardRecoveryGateActive(
+            sessionExpiredBannerVisible = false,
+            hasPendingPairConfirmation = state.pendingPairConfirmation != null,
+            biometricLocked = state.core.biometricLocked,
+            restricted = state.restricted,
+            phase = state.core.phase,
+        )
+    LaunchedEffect(localChooserBlocked) {
+        if (localChooserBlocked) {
+            devices = false
+        }
+    }
     val pages = rememberSaveableStateHolder()
     val bot = index.byId[selected]
     val ops = LocalBotOperations.current
@@ -102,9 +122,21 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
     } else {
         TownReadableContainer(Modifier.fillMaxSize().background(TownTheme.colors.canvasFlush)) {
             pages.SaveableStateProvider("list") {
-                BotListContent(tab, state, vm, online, offline, ops, { devices = true }, {
-                    if (vm.canStartSession(state)) create = true
-                }, !create && !devices)
+                BotListContent(
+                    tab = tab,
+                    state = state,
+                    vm = vm,
+                    online = online,
+                    offline = offline,
+                    suppressLocalReconnectHint = suppressLocalReconnectHint,
+                    applyStatusBarPadding = applyStatusBarPadding,
+                    ops = ops,
+                    devices = { if (!localChooserBlocked) devices = true },
+                    create = {
+                        if (vm.canStartSession(state)) create = true
+                    },
+                    canPrompt = !create && !devices,
+                )
             }
         }
     }
@@ -112,16 +144,28 @@ internal fun BotHome(tab: RootTab, state: LingerUiState, vm: LingerAppViewModel)
         create = false
         vm.createRoom(name, description, origin = state)
     }
-    if (devices) DeviceChooser(state, vm) { devices = false }
+    if (dev.oldwinter.lingerx.core.shouldShowLocalDeviceChooser(
+            requested = devices,
+            sessionExpiredBannerVisible = hardRecoveryGateActive,
+            hasPendingPairConfirmation = state.pendingPairConfirmation != null,
+            biometricLocked = state.core.biometricLocked,
+            restricted = state.restricted,
+            phase = state.core.phase,
+        )
+    ) {
+        DeviceChooser(state, vm) { devices = false }
+    }
     if (online && bot == null && tab == RootTab.BOTS) AgentSheets(opsUi, ops, vm::openDirectRoomWithAgent)
 }
 
 @Composable
 private fun BotListContent(
-    tab: RootTab, state: LingerUiState, vm: LingerAppViewModel, online: Boolean, offline: String, ops: OpsController,
+    tab: RootTab, state: LingerUiState, vm: LingerAppViewModel, online: Boolean, offline: String,
+    suppressLocalReconnectHint: Boolean, applyStatusBarPadding: Boolean, ops: OpsController,
     devices: () -> Unit, create: () -> Unit, canPrompt: Boolean,
 ) {
-    Column(Modifier.fillMaxSize().statusBarsPadding()
+    Column(Modifier.fillMaxSize()
+        .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
         .then(if (TownTheme.adaptive.useNavRail) Modifier.navigationBarsPadding() else Modifier)
         .imePadding()) {
         Row(Modifier.fillMaxWidth().heightIn(min = 57.dp).padding(start = 16.dp, end = 5.dp),
@@ -158,7 +202,7 @@ private fun BotListContent(
                 else -> Unit
             }
         }
-        if (!online) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        if (!online && !suppressLocalReconnectHint) BotText(offline, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             14, requestOrange, lines = 3)
         when (tab) {
             RootTab.FEED -> BotFeed(state, vm, canPrompt, { vm.showBotProfile(tab, it.id) }, create, devices)
@@ -269,7 +313,7 @@ private fun ColumnScope.BotFeed(
 }
 
 @Composable
-private fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: () -> Unit) {
+internal fun DeviceChooser(state: LingerUiState, vm: LingerAppViewModel, close: () -> Unit) {
     val selected = state.settingsScope.activeHost
     var target by remember(state.identityKey(), selected?.id, selected?.tenantId, selected?.accountId, state.core.suspended) {
         mutableStateOf<HostProfileDto?>(null)

@@ -74,7 +74,7 @@ import {
   type CanvasVariant,
 } from "./evolution-strata-canvas";
 
-const DEFAULT_SELECTED_NODE_ID = "html-artifact-preview-workbench-v0161";
+const DEFAULT_SELECTED_NODE_ID = "standalone-gateway-mode-readiness-v0164";
 
 interface DesktopVersionHost {
   readonly version?: string;

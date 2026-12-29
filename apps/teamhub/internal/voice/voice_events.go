@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/meetingworkspace"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -111,7 +112,39 @@ func (s *Service) ReadVoiceEventPage(ctx context.Context, login store.GetActiveS
 // Capture, its Documents and what Memory already took in are kept. It reports
 // whether the meeting existed and was accessible to ownerActorID.
 func (s *Service) HideMeeting(ctx context.Context, tenantID, ownerActorID, captureSessionID string) (bool, error) {
-	return s.queries.HideMeeting(ctx, store.HideMeetingParams{
+	if s.hideMeetingTx != nil {
+		var found bool
+		err := s.hideMeetingTx(ctx, func(tx pgx.Tx) error {
+			var hideErr error
+			found, hideErr = hideMeetingInTx(ctx, store.New(tx), tenantID, ownerActorID, captureSessionID)
+			return hideErr
+		})
+		return found, err
+	}
+	if s.pool == nil {
+		return s.queries.HideMeeting(ctx, store.HideMeetingParams{
+			CaptureSessionID: captureSessionID,
+			TenantID:         tenantID,
+			OwnerActorID:     ownerActorID,
+		})
+	}
+	var found bool
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var hideErr error
+		found, hideErr = hideMeetingInTx(ctx, s.queries.WithTx(tx), tenantID, ownerActorID, captureSessionID)
+		return hideErr
+	})
+	if err != nil {
+		return false, err
+	}
+	return found, nil
+}
+
+func hideMeetingInTx(ctx context.Context, q *store.Queries, tenantID, ownerActorID, captureSessionID string) (bool, error) {
+	if err := q.AcquireAdvisoryTransactionLock(ctx, meetingworkspace.MutationLockKey(tenantID, ownerActorID, captureSessionID)); err != nil {
+		return false, err
+	}
+	return q.HideMeeting(ctx, store.HideMeetingParams{
 		CaptureSessionID: captureSessionID,
 		TenantID:         tenantID,
 		OwnerActorID:     ownerActorID,

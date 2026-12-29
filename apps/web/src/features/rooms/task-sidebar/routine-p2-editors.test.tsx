@@ -20,6 +20,10 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
+  installRoutineComputer,
+  submitWhenReady,
+} from "./routine-preflight-test-runtime";
+import {
   teamHubErrorResponse,
   type TestRouteHandler,
 } from "@/test/teamhub-test-server";
@@ -76,7 +80,9 @@ function renderDialog(
   } = {},
 ) {
   const runtime = createTestTeamHubRuntime();
+  installRoutineComputer(runtime, AGENT.id);
   runtime.seed.externalSources.connections = [
+    { id: "conn_linear_1", provider: "linear", status: "active" },
     {
       id: "conn_slack_1",
       provider: "slack",
@@ -488,7 +494,7 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
       target: { value: "Renamed watcher" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(within(dialog).getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(patchedBody).toEqual({
@@ -530,7 +536,11 @@ describe("RoutineDialog P2 visual editors", () => {
     });
 
     const { queryClient, renderResult, runtime, onClose, onSaved } =
-      renderDialog({ routine: routineA, onUpdate });
+      renderDialog({
+        routine: routineA,
+        onUpdate,
+        channels: [{ id: "C_OLD", provider: "telegram", enabled: true }],
+      });
 
     const rerenderWith = (nextRoutine: TeamHubScheduledRoutine | undefined) => {
       renderResult.rerender(
@@ -565,7 +575,7 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.change(screen.getByLabelText("Name (optional)"), {
       target: { value: "Alpha renamed" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await submitWhenReady(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(lastPatch).toEqual({
@@ -847,7 +857,7 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.change(within(rruleEditor).getByLabelText("Run count"), {
       target: { value: "5" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(within(dialog).getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(patchedBody).toEqual({
@@ -950,7 +960,7 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.change(within(dialog).getByLabelText("Name (optional)"), {
       target: { value: "Build log watcher v2" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(within(dialog).getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(patchedBody).toEqual({
@@ -1089,7 +1099,9 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.change(within(dialog).getByLabelText("Instruction"), {
       target: { value: "Watch 4 targets" },
     });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+    await submitWhenReady(
+      within(dialog).getByRole("button", { name: "Create" }),
+    );
 
     await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(1));
 
@@ -1213,7 +1225,9 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.change(within(renameDialog).getByLabelText("Name (optional)"), {
       target: { value: "Scoped watcher renamed" },
     });
-    fireEvent.click(within(renameDialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(
+      within(renameDialog).getByRole("button", { name: "Save" }),
+    );
     await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(1));
     expect(patchBodies[0]).not.toHaveProperty("cadence");
     renameRender.renderResult.unmount();
@@ -1230,7 +1244,9 @@ describe("RoutineDialog P2 visual editors", () => {
     fireEvent.change(within(editRule0).getByLabelText("Repositories"), {
       target: { value: "oldwinter/linger, oldwinter/docs" },
     });
-    fireEvent.click(within(ruleDialog).getByRole("button", { name: "Save" }));
+    await submitWhenReady(
+      within(ruleDialog).getByRole("button", { name: "Save" }),
+    );
     await waitFor(() => expect(onPatch).toHaveBeenCalledTimes(2));
     expect(patchBodies[1]).toHaveProperty("cadence.kind", "event_listener");
     ruleChangeRender.renderResult.unmount();

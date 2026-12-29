@@ -72,6 +72,45 @@ func (l *Library) markUnloadingLocked(id string) {
 	l.unloadEpoch[id]++
 }
 
+type memoryArbiterUnloadBarrier interface {
+	BeginModelUnloadForContext(ctx context.Context, keys []string, force bool) (func(), error)
+	BeginCorrectiveModelUnload(keys []string) func()
+	HasActiveModelUnload(keys ...string) bool
+}
+
+func (l *Library) pushArbiterUnloadReleaseLocked(ids []string, releaseArb func()) {
+	if releaseArb == nil || len(ids) == 0 {
+		return
+	}
+	if l.unloadingArb == nil {
+		l.unloadingArb = make(map[string][]func(), len(ids))
+	}
+	remaining := len(ids)
+	releaseOne := func() {
+		remaining--
+		if remaining == 0 {
+			releaseArb()
+		}
+	}
+	for _, id := range ids {
+		l.unloadingArb[id] = append(l.unloadingArb[id], releaseOne)
+	}
+}
+
+func (l *Library) isArbiterUnloadingLocked(modelID string) bool {
+	if modelID == "" {
+		return false
+	}
+	if arb := l.memoryArbiter(); arb != nil {
+		if checker, ok := arb.(interface{ HasActiveModelUnload(keys ...string) bool }); ok {
+			if checker.HasActiveModelUnload(modelID, NormalizeOMLXModelID(modelID)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // reserveCorrectiveUnloadLocked increments the reference-counted unload barrier
 // and unload epoch for id without rejecting concurrent unload reservations,
 // cancels background prefetch and probes, detaches prefix warm-ups, and
@@ -82,6 +121,12 @@ func (l *Library) reserveCorrectiveUnloadLocked(id string) (func(), []string, []
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return func() {}, nil, nil
+	}
+	if arb := l.memoryArbiter(); arb != nil {
+		if barrier, ok := arb.(memoryArbiterUnloadBarrier); ok {
+			releaseArb := barrier.BeginCorrectiveModelUnload([]string{id})
+			l.pushArbiterUnloadReleaseLocked([]string{id}, releaseArb)
+		}
 	}
 	l.markUnloadingLocked(id)
 	l.cancelBackgroundPrefetchLocked()
@@ -122,6 +167,16 @@ func (l *Library) hasPendingLifecycleTransitionLocked() bool {
 }
 
 func (l *Library) clearUnloadingLocked(id string) {
+	if stack := l.unloadingArb[id]; len(stack) > 0 {
+		fn := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if len(stack) == 0 {
+			delete(l.unloadingArb, id)
+		} else {
+			l.unloadingArb[id] = stack
+		}
+		fn()
+	}
 	if l.unloading == nil {
 		return
 	}
@@ -140,7 +195,11 @@ func (l *Library) clearUnloadingLocked(id string) {
 // reservation for the same model is also rejected so concurrent lifecycles
 // never collide or prematurely clear each other's barrier.
 func (l *Library) tryReserveUnloadLocked(modelIDs []string, force bool) (func(), error) {
-	return l.tryReserveUnloadWithOwnedReservationLocked(modelIDs, force, nil)
+	return l.tryReserveUnloadContextWithOwnedReservationLocked(context.Background(), modelIDs, force, nil)
+}
+
+func (l *Library) tryReserveUnloadContextLocked(ctx context.Context, modelIDs []string, force bool) (func(), error) {
+	return l.tryReserveUnloadContextWithOwnedReservationLocked(ctx, modelIDs, force, nil)
 }
 
 // tryReserveUnloadWithOwnedReservationLocked enforces the same exclusivity as
@@ -148,6 +207,10 @@ func (l *Library) tryReserveUnloadLocked(modelIDs []string, force bool) (func(),
 // (such as a load or reload resetting its own model) and still rejecting any
 // peer model's active load reservation.
 func (l *Library) tryReserveUnloadWithOwnedReservationLocked(modelIDs []string, force bool, ownedReservation *loadReservation) (func(), error) {
+	return l.tryReserveUnloadContextWithOwnedReservationLocked(context.Background(), modelIDs, force, ownedReservation)
+}
+
+func (l *Library) tryReserveUnloadContextWithOwnedReservationLocked(ctx context.Context, modelIDs []string, force bool, ownedReservation *loadReservation) (func(), error) {
 	unique := make([]string, 0, len(modelIDs))
 	seen := make(map[string]struct{}, len(modelIDs))
 	for _, raw := range modelIDs {
@@ -173,6 +236,15 @@ func (l *Library) tryReserveUnloadWithOwnedReservationLocked(modelIDs []string, 
 		}
 		if res := l.loadReservations[id]; res != nil && res != ownedReservation {
 			return nil, ErrModelInUse
+		}
+	}
+	if arb := l.memoryArbiter(); arb != nil {
+		if barrier, ok := arb.(memoryArbiterUnloadBarrier); ok {
+			releaseArb, busyErr := barrier.BeginModelUnloadForContext(ctx, unique, force)
+			if busyErr != nil {
+				return nil, ErrModelInUse
+			}
+			l.pushArbiterUnloadReleaseLocked(unique, releaseArb)
 		}
 	}
 	if l.unloading == nil {
@@ -385,7 +457,17 @@ func (l *Library) hasActiveLeasesLocked(modelID string) bool {
 		return false
 	}
 	act := l.activity[modelID]
-	return act != nil && act.activeLeases > 0
+	if act != nil && act.activeLeases > 0 {
+		return true
+	}
+	if arb := l.memoryArbiter(); arb != nil {
+		if checker, ok := arb.(interface{ HasActiveModelUseLease(keys ...string) bool }); ok {
+			if checker.HasActiveModelUseLease(modelID, NormalizeOMLXModelID(modelID)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (l *Library) remoteOriginAllowedLocked(norm string) (loaded bool, configured bool, allowed bool) {
@@ -775,14 +857,29 @@ func (l *Library) AcquireUse(piModel string) func() {
 // local Pi model ID together with its idempotent release function. It never
 // grants an active lease to an idle or otherwise non-loaded model row.
 func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
+	leased, rel, err := l.AcquireUseCheckedWithError(piModel)
+	return leased, rel, err == nil
+}
+
+// AcquireUseCheckedWithError behaves identically to AcquireUseChecked while
+// returning any typed MemoryArbiter execution refusal error so callers can
+// distinguish arbiter denials from unload/restart contention.
+func (l *Library) AcquireUseCheckedWithError(piModel string) (string, func(), error) {
 	if l == nil {
-		return "", func() {}, false
+		return "", func() {}, errors.New("local model library is unavailable")
 	}
 	trimmed := strings.TrimSpace(piModel)
+	if strings.HasPrefix(trimmed, "omlx-embed:") {
+		rel, err := l.AcquireAuxiliaryUseCheckedWithError(trimmed)
+		if err != nil {
+			return "", func() {}, err
+		}
+		return trimmed, rel, nil
+	}
 	l.mu.Lock()
 	if l.closed || l.stoppingCount > 0 {
 		l.mu.Unlock()
-		return "", func() {}, false
+		return "", func() {}, errors.New("local model library is closing")
 	}
 	startStopGen := l.stopGen
 	l.acquirePrefetchPreemptionLocked()
@@ -829,11 +926,11 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		// reserved for unloading or engine restart; callers wait for the
 		// transition to settle and reselect under l.mu.
 		if l.hasPendingLifecycleTransitionLocked() {
-			return "", func() {}, false
+			return "", func() {}, errors.New("local model transition is in progress")
 		}
 		if l.current != nil && l.current.Available {
 			for _, model := range l.current.Models {
-				if model.State == "loaded" && !l.isUnloadingLocked(model.ID) && !l.isEngineRestartingLocked(model.ID) {
+				if model.State == "loaded" && !l.isUnloadingLocked(model.ID) && !l.isArbiterUnloadingLocked(model.ID) && !l.isEngineRestartingLocked(model.ID) {
 					ids = append(ids, model.ID)
 					if leasedPiModel == "" && strings.TrimSpace(model.PiModel) != "" {
 						leasedPiModel = NormalizeLocalPiModel(model.PiModel)
@@ -846,7 +943,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		// a loaded, non-unloading, non-restarting row.
 		if l.current.Available {
 			if row := l.rowByPiModelLocked(trimmed); row != nil {
-				if row.State == "loaded" && !l.isUnloadingLocked(row.ID) && !l.isEngineRestartingLocked(row.ID) {
+				if row.State == "loaded" && !l.isUnloadingLocked(row.ID) && !l.isArbiterUnloadingLocked(row.ID) && !l.isEngineRestartingLocked(row.ID) {
 					ids = []string{row.ID}
 					if strings.TrimSpace(row.PiModel) != "" {
 						leasedPiModel = NormalizeLocalPiModel(row.PiModel)
@@ -869,7 +966,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 			}
 			lock()
 			if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
-				return "", func() {}, false
+				return "", func() {}, errors.New("local model library is closing")
 			}
 			if found && rec.State == "loaded" {
 				// Re-check against l.current in case a Refresh completed while unlocked.
@@ -881,7 +978,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 						stillLoaded = false
 					}
 				}
-				if stillLoaded && !l.isUnloadingLocked(rec.ID) && !l.isEngineRestartingLocked(rec.ID) {
+				if stillLoaded && !l.isUnloadingLocked(rec.ID) && !l.isArbiterUnloadingLocked(rec.ID) && !l.isEngineRestartingLocked(rec.ID) {
 					ids = []string{rec.ID}
 					if strings.TrimSpace(rec.PiModel) != "" {
 						leasedPiModel = NormalizeLocalPiModel(rec.PiModel)
@@ -893,26 +990,38 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		}
 	}
 	if l.closed || l.stoppingCount > 0 || l.stopGen != startStopGen {
-		return "", func() {}, false
+		return "", func() {}, errors.New("local model library is closing")
 	}
 	var preemptCancels []context.CancelFunc
+	var arbiterErr error
+	arb := l.memoryArbiter()
 	leased = make([]string, 0, len(ids))
 	for _, id := range ids {
 		// Never grant a use lease to a model that is not loaded or is reserved
 		// for unloading/restarting under the same l.mu mutex.
-		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+		if l.isUnloadingLocked(id) || l.isArbiterUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			continue
 		}
 		if IsRemoteKitModel(id) {
 			if loaded, _, allowed := l.remoteOriginAllowedLocked(id); !loaded || !allowed {
 				continue
 			}
-		} else if l.current != nil {
-			if !l.current.Available {
-				continue
+		} else {
+			if arb != nil {
+				if err := arb.AllowModelExecution(id, l.isModelPinnedByBackend(id)); err != nil {
+					if arbiterErr == nil {
+						arbiterErr = wrapArbiterLoadError(id, err)
+					}
+					continue
+				}
 			}
-			if row := l.rowByIDLocked(id); row == nil || row.State != "loaded" {
-				continue
+			if l.current != nil {
+				if !l.current.Available {
+					continue
+				}
+				if row := l.rowByIDLocked(id); row == nil || row.State != "loaded" {
+					continue
+				}
 			}
 		}
 		if l.activity == nil {
@@ -937,7 +1046,10 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		preemptCancels = append(preemptCancels, l.takeIdlePreemptLocked(id)...)
 	}
 	if len(leased) == 0 {
-		return "", func() {}, false
+		if arbiterErr != nil {
+			return "", func() {}, arbiterErr
+		}
+		return "", func() {}, errors.New("local model is not loaded or is unloading")
 	}
 	if len(preemptCancels) > 0 {
 		hadSnapshot := l.current != nil
@@ -966,7 +1078,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		}
 		lock()
 		if !l.verifyLeasedModelsLocked(trimmed, startStopGen, hadSnapshot, leased, expectedInstances, expectedEndpoints, expectedRemotes) {
-			return "", func() {}, false
+			return "", func() {}, errors.New("local model state changed during lease acquisition")
 		}
 	}
 
@@ -982,7 +1094,7 @@ func (l *Library) AcquireUseChecked(piModel string) (string, func(), bool) {
 		})
 	}
 	committed = true
-	return leasedPiModel, release, true
+	return leasedPiModel, release, nil
 }
 
 func (l *Library) verifyLeasedModelsLocked(
@@ -1010,8 +1122,9 @@ func (l *Library) verifyLeasedModelsLocked(
 	if hasLocalLeased && hadSnapshot && (l.current == nil || !l.current.Available) {
 		return false
 	}
+	arb := l.memoryArbiter()
 	for _, id := range leased {
-		if l.isUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
+		if l.isUnloadingLocked(id) || l.isArbiterUnloadingLocked(id) || l.isEngineRestartingLocked(id) {
 			return false
 		}
 		if IsRemoteKitModel(id) {
@@ -1027,6 +1140,9 @@ func (l *Library) verifyLeasedModelsLocked(
 				return false
 			}
 			continue
+		}
+		if arb != nil && arb.AllowModelExecution(id, l.isModelPinnedByBackend(id)) != nil {
+			return false
 		}
 		if expectedInst := expectedInstances[id]; expectedInst != nil && l.piInstances[id] != expectedInst {
 			return false
@@ -1165,13 +1281,13 @@ func (l *Library) idleUnloadBlockReasonLocked(id string) string {
 	if _, warming := l.prefixWarmups[id]; warming {
 		return "model_busy"
 	}
-	if l.isUnloadingLocked(id) {
+	if l.isUnloadingLocked(id) || l.isArbiterUnloadingLocked(id) {
 		return "model_busy"
 	}
 	if l.hasPendingOrActiveEngineUpgradeLocked(id) {
 		return "model_busy"
 	}
-	if act := l.activity[id]; act != nil && act.activeLeases > 0 {
+	if l.hasActiveLeasesLocked(id) {
 		return "model_busy"
 	}
 	return ""
@@ -1333,7 +1449,7 @@ func (l *Library) UnloadIdleModels(ctx context.Context, targetModelID string) Id
 				return false
 			}
 			targetRow := *row
-			releaseUnload, reserveErr := l.tryReserveUnloadLocked([]string{modelID}, false)
+			releaseUnload, reserveErr := l.tryReserveUnloadContextLocked(ctx, []string{modelID}, false)
 			if reserveErr != nil {
 				l.mu.Unlock()
 				report.SkippedBusy++
