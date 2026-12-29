@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
@@ -94,6 +95,7 @@ type Service struct {
 	voiceMedia         voicemedia.Plane
 	maxRunningTasks    int64
 	logger             *slog.Logger
+	hideMeetingTx      func(ctx context.Context, fn func(pgx.Tx) error) error
 	// lifecycleMu guards closed, baseCtx, and baseCancel, and serializes
 	// bgWG.Add(1) against Close's bgWG.Wait().
 	// Lock order when nested: canvasDraftJobsMu -> lifecycleMu -> canvasDraftSyncsMu.

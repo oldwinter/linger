@@ -146,6 +146,8 @@ func TestReadOnlySweepRoutePolicyMatchesActionPolicyTable(t *testing.T) {
 		{http.MethodGet, "/api/agent/v1/brief/today"},
 		{http.MethodGet, "/api/agent/v1/rooms/:roomId/catchup"},
 		{http.MethodGet, "/api/agent/v1/library/gallery"},
+		{http.MethodGet, "/api/agent/v1/meetings/memo"},
+		{http.MethodGet, "/api/agent/v1/meetings/transcript"},
 	} {
 		if !readOnlySweepAllowedRoute(tc.method, tc.path, tc.path) {
 			t.Errorf("expected fixed read_only_sweep route %s %s to be allowed", tc.method, tc.path)
@@ -180,6 +182,11 @@ func TestReadOnlySweepRoutePolicyMatchesActionPolicyTable(t *testing.T) {
 		{http.MethodPost, "/api/agent/v1/library/gallery/restore"},
 		{http.MethodPost, "/api/agent/v1/library/gallery/restore-all"},
 		{http.MethodPost, "/api/agent/v1/library/gallery/clear"},
+		{http.MethodPost, "/api/agent/v1/meetings/memo"},
+		{http.MethodPost, "/api/agent/v1/meetings/transcript/edits"},
+		{http.MethodPost, "/api/agent/v1/meetings/speakers/set"},
+		{http.MethodPost, "/api/agent/v1/meetings/speakers/delete"},
+		{http.MethodPost, "/api/agent/v1/meetings/hide"},
 	} {
 		if readOnlySweepAllowedRoute(tc.method, tc.path, tc.path) {
 			t.Errorf("expected non-sweep route %s %s to be denied", tc.method, tc.path)

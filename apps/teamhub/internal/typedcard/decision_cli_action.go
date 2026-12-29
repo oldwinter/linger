@@ -24,6 +24,12 @@ import (
 )
 
 const (
+	// CliActionRiskLevelHigh marks Tier C confirmations requiring explicit
+	// Sponsor approval for high-impact state changes.
+	CliActionRiskLevelHigh = "high"
+	// CliActionRiskLevelCritical marks Tier C confirmations for security
+	// downgrades or irreversible destructive actions.
+	CliActionRiskLevelCritical = "critical"
 	// CliActionRiskFlagSecurityDowngrade marks Tier C confirmations that weaken
 	// privacy, security, or memory-safety protections.
 	CliActionRiskFlagSecurityDowngrade = "security_downgrade"
@@ -466,7 +472,7 @@ func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
 	if view.CanRemember {
 		return decisionDraft{}, ErrInvalid
 	}
-	if view.RiskLevel != "high" && view.RiskLevel != "critical" {
+	if view.RiskLevel != CliActionRiskLevelHigh && view.RiskLevel != CliActionRiskLevelCritical {
 		return decisionDraft{}, ErrInvalid
 	}
 	if view.ActionCode == "" {
@@ -534,6 +540,18 @@ func (c CliActionConfirmationDecision) draft() (decisionDraft, error) {
 		view:     view,
 		lifetime: cliActionConfirmationTTL,
 	}, nil
+}
+
+// ValidateCliActionDraft runs the production cli_action_confirmation draft
+// validation and sanitization rules without persisting a decision.
+func ValidateCliActionDraft(c CliActionConfirmationDecision) (CliActionConfirmationRequest, CliActionConfirmationView, error) {
+	d, err := c.draft()
+	if err != nil {
+		return CliActionConfirmationRequest{}, CliActionConfirmationView{}, err
+	}
+	req, _ := d.request.(CliActionConfirmationRequest)
+	view, _ := d.view.(CliActionConfirmationView)
+	return req, view, nil
 }
 
 func cliActionConfirmationTitle(view CliActionConfirmationView) string {
