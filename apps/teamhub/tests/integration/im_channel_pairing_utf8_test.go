@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -89,12 +90,22 @@ func (r *recordingRealCollab) snapshotLabels() []string {
 	return append([]string(nil), r.labels...)
 }
 
-func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) {
-	allowParallelIntegrationTest(t)
-	databaseURL := newIntegrationDatabase(t)
-	ctx := t.Context()
+type pgIMChannelFixture struct {
+	pool         *pgxpool.Pool
+	queries      *store.Queries
+	box          *secretbox.Box
+	svc          *imchannel.Service
+	collab       *recordingRealCollab
+	humanActorID string
+	tenantID     string
+	accountID    string
+}
 
-	pool, err := pgxpool.New(ctx, databaseURL)
+func newPGIMChannelFixture(t *testing.T, customNode *imchannel.NodeTestResult, withRealAnotherMe bool) *pgIMChannelFixture {
+	t.Helper()
+	ctx := t.Context()
+	dbURL := newIntegrationDatabase(t)
+	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
 		t.Fatalf("connect postgres: %v", err)
 	}
@@ -108,17 +119,60 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 		t.Fatalf("lookup seeded human actor: %v", err)
 	}
 
+	var collab imchannel.Collaboration = stubIMCollab{}
+	var realCollab *recordingRealCollab
+	if withRealAnotherMe {
+		tag, execErr := pool.Exec(
+			ctx,
+			`UPDATE agent_registrations
+			 SET agent_type = 'anotherme',
+			     receives_all_messages = true,
+			     represented_human_actor_id = $1
+			 WHERE actor_id = (
+			     SELECT actor_id FROM agent_registrations
+			     WHERE tenant_id = $2 AND status = 'active'
+			     ORDER BY actor_id LIMIT 1
+			 )`,
+			humanActorID, tenantID,
+		)
+		if execErr != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("seed active Another Me registration: rows=%d err=%v", tag.RowsAffected(), execErr)
+		}
+		realCollab = &recordingRealCollab{
+			service: collaboration.New(pool, nil, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))),
+		}
+		collab = realCollab
+	}
+
 	queries := store.New(pool)
 	box, err := secretbox.New(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x44}, 32)))
 	if err != nil {
 		t.Fatalf("secretbox.New: %v", err)
 	}
-	node := &stubIMNodeClient{}
-	svc := imchannel.New(queries, stubIMCollab{}, nil, box, node, nil)
+	var node imchannel.NodeClient = &stubIMNodeClient{}
+	if customNode != nil {
+		node = &configurableIMNodeClient{stubIMNodeClient: &stubIMNodeClient{}, testResult: *customNode}
+	}
+	svc := imchannel.New(queries, collab, nil, box, node, nil)
 	t.Cleanup(svc.Close)
 
+	return &pgIMChannelFixture{
+		pool:         pool,
+		queries:      queries,
+		box:          box,
+		svc:          svc,
+		collab:       realCollab,
+		humanActorID: humanActorID,
+		tenantID:     tenantID,
+		accountID:    accountID,
+	}
+}
+
+func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
 	// 1. Exercise real ConfigureProvider across all 4 provider config normalizers
-	// against freshly migrated PG17 and verify persisted JSONB display_label values.
+	// against isolated freshly migrated PG17 databases.
 	t.Run("configure_four_provider_normalizers_display_label", func(t *testing.T) {
 		overlongLabel := "a" + strings.Repeat("\u3042", 43) // 130 bytes
 		wantLabel := "a" + strings.Repeat("\u3042", 42)     // 127 bytes
@@ -152,13 +206,15 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 
 		for _, pc := range providerConfigs {
 			t.Run(pc.provider, func(t *testing.T) {
-				res, cfgErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, pc.provider, pc.credentials, pc.config)
+				fx := newPGIMChannelFixture(t, nil, false)
+				ctx := t.Context()
+				res, cfgErr := fx.svc.ConfigureProvider(ctx, fx.tenantID, fx.accountID, fx.humanActorID, pc.provider, pc.credentials, pc.config)
 				if cfgErr != nil {
 					t.Fatalf("ConfigureProvider(%s): %v", pc.provider, cfgErr)
 				}
 
 				var persistedLabel string
-				if scanErr := pool.QueryRow(
+				if scanErr := fx.pool.QueryRow(
 					ctx,
 					`SELECT config_json->>'display_label' FROM im_channel_bindings WHERE id = $1`,
 					res.Binding.ID,
@@ -176,8 +232,9 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 		}
 
 		t.Run("whitespace_fallback_default_label", func(t *testing.T) {
-			defaultRes, cfgErr := svc.ConfigureProvider(
-				ctx, tenantID, accountID, humanActorID, "telegram",
+			fx := newPGIMChannelFixture(t, nil, false)
+			defaultRes, cfgErr := fx.svc.ConfigureProvider(
+				t.Context(), fx.tenantID, fx.accountID, fx.humanActorID, "telegram",
 				map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
 				map[string]any{"display_label": "   "},
 			)
@@ -190,73 +247,38 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 		})
 	})
 
-	// 2. Exercise real ClaimPairingCode service entry point against PG17 with
-	// multi-byte UTF-8 nicknames, boundary inputs, and invalid/NUL inputs.
+	// 2. Exercise real ClaimPairingCode service entry point against isolated PG17 DBs.
 	t.Run("claim_pairing_code_remote_display_name", func(t *testing.T) {
-		if _, cfgErr := svc.ConfigureProvider(
-			ctx, tenantID, accountID, humanActorID, "telegram",
-			map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
-			nil,
-		); cfgErr != nil {
-			t.Fatalf("seed telegram binding: %v", cfgErr)
-		}
-
 		claimCases := []struct {
 			name     string
 			input    string
 			want     string
 			wantNull bool
 		}{
-			{
-				name:  "japanese_258_bytes_issue_2988",
-				input: strings.Repeat("\u3042", 86),
-				want:  strings.Repeat("\u3042", 85),
-			},
-			{
-				name:  "chinese_260_bytes_offset_2",
-				input: "ab" + strings.Repeat("\u4e2d", 86),
-				want:  "ab" + strings.Repeat("\u4e2d", 84),
-			},
-			{
-				name:  "emoji_4byte_257_bytes",
-				input: "a" + strings.Repeat("\U0001f680", 64),
-				want:  "a" + strings.Repeat("\U0001f680", 63),
-			},
-			{
-				name:  "exact_256_bytes_multibyte",
-				input: "a" + strings.Repeat("\u3042", 85),
-				want:  "a" + strings.Repeat("\u3042", 85),
-			},
-			{
-				name:  "single_ascii_over_256",
-				input: strings.Repeat("a", 257),
-				want:  strings.Repeat("a", 256),
-			},
-			{
-				name:     "whitespace_only_omits_remote_display_name",
-				input:    "   \t  ",
-				wantNull: true,
-			},
-			{
-				name:  "already_invalid_utf8_sanitized",
-				input: "Owner\xffName",
-				want:  "OwnerName",
-			},
-			{
-				name:  "nul_byte_sanitized",
-				input: "Owner\x00Name",
-				want:  "OwnerName",
-			},
+			{name: "japanese_258_bytes_issue_2988", input: strings.Repeat("\u3042", 86), want: strings.Repeat("\u3042", 85)},
+			{name: "chinese_260_bytes_offset_2", input: "ab" + strings.Repeat("\u4e2d", 86), want: "ab" + strings.Repeat("\u4e2d", 84)},
+			{name: "emoji_4byte_257_bytes", input: "a" + strings.Repeat("\U0001f680", 64), want: "a" + strings.Repeat("\U0001f680", 63)},
+			{name: "exact_256_bytes_multibyte", input: "a" + strings.Repeat("\u3042", 85), want: "a" + strings.Repeat("\u3042", 85)},
+			{name: "single_ascii_over_256", input: strings.Repeat("a", 257), want: strings.Repeat("a", 256)},
+			{name: "whitespace_only_omits_remote_display_name", input: "   \t  ", wantNull: true},
+			{name: "already_invalid_utf8_sanitized", input: "Owner\xffName", want: "OwnerName"},
+			{name: "nul_byte_sanitized", input: "Owner\x00Name", want: "OwnerName"},
 		}
 
 		for i, tc := range claimCases {
 			t.Run(tc.name, func(t *testing.T) {
-				challenge, refreshErr := svc.RefreshPairingCode(ctx, tenantID, accountID, humanActorID, "telegram")
-				if refreshErr != nil {
-					t.Fatalf("RefreshPairingCode: %v", refreshErr)
+				fx := newPGIMChannelFixture(t, nil, false)
+				ctx := t.Context()
+				challenge, cfgErr := fx.svc.ConfigureProvider(
+					ctx, fx.tenantID, fx.accountID, fx.humanActorID, "telegram",
+					map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
+					nil,
+				)
+				if cfgErr != nil {
+					t.Fatalf("seed telegram binding: %v", cfgErr)
 				}
 				senderID := "pg_owner_utf8_" + string(rune('a'+i))
-				claimRes, claimErr := svc.ClaimPairingCode(ctx, challenge.Binding.ID, imchannel.ClaimInput{
+				claimRes, claimErr := fx.svc.ClaimPairingCode(ctx, challenge.Binding.ID, imchannel.ClaimInput{
 					SenderExternalID:  senderID,
 					Code:              challenge.PairingCode,
 					RemoteDisplayName: tc.input,
@@ -270,7 +292,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 
 				var hasKey bool
 				var persistedName string
-				if scanErr := pool.QueryRow(
+				if scanErr := fx.pool.QueryRow(
 					ctx,
 					`SELECT config_json ? 'remote_display_name', COALESCE(config_json->>'remote_display_name', '')
 					 FROM im_channel_bindings WHERE id = $1`,
@@ -282,14 +304,12 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 					if hasKey || persistedName != "" {
 						t.Fatalf("expected absent remote_display_name, got hasKey=%v value=%q", hasKey, persistedName)
 					}
-				} else {
-					if !hasKey || !utf8.ValidString(persistedName) || len(persistedName) > 256 || persistedName != tc.want {
-						t.Fatalf("PG persisted remote_display_name = %q (hasKey=%v len=%d valid=%v), want %q (len=%d)",
-							persistedName, hasKey, len(persistedName), utf8.ValidString(persistedName), tc.want, len(tc.want))
-					}
+				} else if !hasKey || !utf8.ValidString(persistedName) || len(persistedName) > 256 || persistedName != tc.want {
+					t.Fatalf("PG persisted remote_display_name = %q (hasKey=%v len=%d valid=%v), want %q (len=%d)",
+						persistedName, hasKey, len(persistedName), utf8.ValidString(persistedName), tc.want, len(tc.want))
 				}
 
-				listRes, listErr := svc.ListForActor(ctx, tenantID, humanActorID)
+				listRes, listErr := fx.svc.ListForActor(ctx, fx.tenantID, fx.humanActorID)
 				if listErr != nil {
 					t.Fatalf("ListForActor: %v", listErr)
 				}
@@ -308,8 +328,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 					t.Fatalf("telegram binding missing from ListForActor")
 				}
 
-				// Write-once claim authorization remains intact.
-				secondRes, secondErr := svc.ClaimPairingCode(ctx, challenge.Binding.ID, imchannel.ClaimInput{
+				secondRes, secondErr := fx.svc.ClaimPairingCode(ctx, challenge.Binding.ID, imchannel.ClaimInput{
 					SenderExternalID: "intruder_owner",
 					Code:             challenge.PairingCode,
 				})
@@ -318,10 +337,139 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				}
 			})
 		}
+
+		// Direct service-layer ClaimPairingCode contract validation against PG17:
+		// 256-codepoint multi-byte sender + nested valid patch persist cleanly;
+		// invalid UTF-8 / NUL / >256-codepoint sender & nested invalid patch fail
+		// with ErrInvalid (never PG error) without incrementing attempts or consuming the code.
+		mixedSender256 := strings.Repeat("u", 200) + strings.Repeat("\u4e2d", 40) + strings.Repeat("\U0001f680", 16)
+		t.Run("accept_256_codepoint_multibyte_sender_and_nested_patch", func(t *testing.T) {
+			fx := newPGIMChannelFixture(t, nil, false)
+			ctx := t.Context()
+			challenge, cfgErr := fx.svc.ConfigureProvider(
+				ctx, fx.tenantID, fx.accountID, fx.humanActorID, "telegram",
+				map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
+				nil,
+			)
+			if cfgErr != nil {
+				t.Fatalf("seed telegram binding: %v", cfgErr)
+			}
+			claimRes, claimErr := fx.svc.ClaimPairingCode(ctx, challenge.Binding.ID, imchannel.ClaimInput{
+				SenderExternalID:  mixedSender256,
+				Code:              challenge.PairingCode,
+				RemoteDisplayName: "PG Owner",
+				AdapterStatePatch: map[string]any{"nested": map[string]any{"chat": "dm_\u4e2d\U0001f680"}},
+			})
+			if claimErr != nil || !claimRes.Claimed || claimRes.RemoteUserID != mixedSender256 {
+				t.Fatalf("ClaimPairingCode = (%+v, %v), want claimed", claimRes, claimErr)
+			}
+			var persistedSender string
+			var persistedState []byte
+			if scanErr := fx.pool.QueryRow(
+				ctx,
+				`SELECT COALESCE(config_json->>'remote_user_id', ''), adapter_state_json FROM im_channel_bindings WHERE id = $1`,
+				challenge.Binding.ID,
+			).Scan(&persistedSender, &persistedState); scanErr != nil {
+				t.Fatalf("read claimed binding: %v", scanErr)
+			}
+			if persistedSender != mixedSender256 {
+				t.Fatalf("persisted sender len=%d, want %d", len(persistedSender), len(mixedSender256))
+			}
+			var stateObj map[string]any
+			if err := json.Unmarshal(persistedState, &stateObj); err != nil {
+				t.Fatalf("unmarshal adapter_state_json: %v", err)
+			}
+			nested, _ := stateObj["nested"].(map[string]any)
+			if nested["chat"] != "dm_\u4e2d\U0001f680" {
+				t.Fatalf("persisted nested patch = %#v, want dm_hanzi_rocket", stateObj)
+			}
+		})
+
+		for _, tc := range []struct {
+			name  string
+			input func(code string) imchannel.ClaimInput
+		}{
+			{
+				name: "reject_sender_invalid_utf8_no_pg_error",
+				input: func(code string) imchannel.ClaimInput {
+					return imchannel.ClaimInput{SenderExternalID: "owner_\xffbad", Code: code}
+				},
+			},
+			{
+				name: "reject_sender_nul_no_pg_error",
+				input: func(code string) imchannel.ClaimInput {
+					return imchannel.ClaimInput{SenderExternalID: "owner_\x00bad", Code: code}
+				},
+			},
+			{
+				name: "reject_sender_257_multibyte_codepoints_no_side_effects",
+				input: func(code string) imchannel.ClaimInput {
+					return imchannel.ClaimInput{SenderExternalID: mixedSender256 + "\U0001f680", Code: code}
+				},
+			},
+			{
+				name: "reject_nested_patch_nul_no_pg_22p05",
+				input: func(code string) imchannel.ClaimInput {
+					return imchannel.ClaimInput{
+						SenderExternalID:  "owner_ok",
+						Code:              code,
+						AdapterStatePatch: map[string]any{"nested": map[string]any{"k": "v\x00bad"}},
+					}
+				},
+			},
+			{
+				name: "reject_nested_patch_invalid_utf8_no_corruption",
+				input: func(code string) imchannel.ClaimInput {
+					return imchannel.ClaimInput{
+						SenderExternalID:  "owner_ok",
+						Code:              code,
+						AdapterStatePatch: map[string]any{"nested": map[string]any{"bad\xffkey": "v"}},
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newPGIMChannelFixture(t, nil, false)
+				ctx := t.Context()
+				challenge, cfgErr := fx.svc.ConfigureProvider(
+					ctx, fx.tenantID, fx.accountID, fx.humanActorID, "telegram",
+					map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
+					nil,
+				)
+				if cfgErr != nil {
+					t.Fatalf("seed telegram binding: %v", cfgErr)
+				}
+				res, err := fx.svc.ClaimPairingCode(ctx, challenge.Binding.ID, tc.input(challenge.PairingCode))
+				var pgErr *pgconn.PgError
+				if !errors.Is(err, imchannel.ErrInvalid) || errors.As(err, &pgErr) || res.Claimed {
+					t.Fatalf("ClaimPairingCode(%s) = (%+v, %v), want ErrInvalid without PgError", tc.name, res, err)
+				}
+				var attempts int32
+				var remoteUser string
+				if scanErr := fx.pool.QueryRow(
+					ctx,
+					`SELECT pairing_failed_attempts, COALESCE(config_json->>'remote_user_id', '') FROM im_channel_bindings WHERE id = $1`,
+					challenge.Binding.ID,
+				).Scan(&attempts, &remoteUser); scanErr != nil {
+					t.Fatalf("query binding after rejected claim: %v", scanErr)
+				}
+				if attempts != 0 || remoteUser != "" {
+					t.Fatalf("rejected claim mutated PG state: attempts=%d remoteUser=%q", attempts, remoteUser)
+				}
+				// Pairing code remains unconsumed and claimable.
+				okRes, okErr := fx.svc.ClaimPairingCode(ctx, challenge.Binding.ID, imchannel.ClaimInput{
+					SenderExternalID: "owner_after_pg_reject",
+					Code:             challenge.PairingCode,
+				})
+				if okErr != nil || !okRes.Claimed || okRes.RemoteUserID != "owner_after_pg_reject" {
+					t.Fatalf("subsequent valid claim failed: %+v, %v", okRes, okErr)
+				}
+			})
+		}
 	})
 
-	// 3. Exercise real ConfigureProvider fallback display_label paths against PG17
-	// and verify persisted JSONB + Service.ListForActor read-back without altering bot_id/bot_username.
+	// 3. Exercise real ConfigureProvider fallback display_label paths and invalid
+	// provider bot_id/bot_username rejection against isolated PG17 DBs.
 	t.Run("configure_fallback_display_label_persistence_and_readback", func(t *testing.T) {
 		hanzi43 := strings.Repeat("\u4e2d", 43) // 129 bytes
 		hanzi42 := strings.Repeat("\u4e2d", 42) // 126 bytes
@@ -335,92 +483,57 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 			wantBotID       string
 		}{
 			{
-				name:        "node_display_label_43_hanzi_129b",
-				customLabel: "   ",
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "990021",
-					BotUsername:  "pg_fallback_bot",
-					DisplayLabel: hanzi43,
-				},
+				name:            "node_display_label_43_hanzi_129b",
+				customLabel:     "   ",
+				nodeResult:      imchannel.NodeTestResult{OK: true, BotID: "990021", BotUsername: "pg_fallback_bot", DisplayLabel: hanzi43},
 				wantDisplay:     hanzi42,
 				wantBotUsername: "pg_fallback_bot",
 				wantBotID:       "990021",
 			},
 			{
-				name:        "custom_cleaned_empty_node_display_label_nul_no_22p05",
-				customLabel: " \x00\xff ",
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "990022",
-					BotUsername:  "pg_fallback_bot",
-					DisplayLabel: "Node\x00Label\xff",
-				},
+				name:            "custom_cleaned_empty_node_display_label_nul_no_22p05",
+				customLabel:     " \x00\xff ",
+				nodeResult:      imchannel.NodeTestResult{OK: true, BotID: "990022", BotUsername: "pg_fallback_bot", DisplayLabel: "Node\x00Label\xff"},
 				wantDisplay:     "NodeLabel",
 				wantBotUsername: "pg_fallback_bot",
 				wantBotID:       "990022",
 			},
 			{
-				name:        "node_display_label_whitespace_falls_back_to_at_bot_username_43_hanzi",
-				customLabel: "",
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "990023",
-					BotUsername:  hanzi43,
-					DisplayLabel: "   \t  ",
-				},
+				name:            "node_display_label_whitespace_falls_back_to_at_bot_username_43_hanzi",
+				customLabel:     "",
+				nodeResult:      imchannel.NodeTestResult{OK: true, BotID: "990023", BotUsername: hanzi43, DisplayLabel: "   \t  "},
 				wantDisplay:     "@" + hanzi42,
 				wantBotUsername: hanzi43,
 				wantBotID:       "990023",
 			},
 			{
-				name:        "bot_username_126_ascii_plus_e_acute_capped_in_final_at_form",
-				customLabel: "",
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "990024",
-					BotUsername:  strings.Repeat("a", 126) + "\u00e9",
-					DisplayLabel: "\x00\xff",
-				},
+				name:            "bot_username_126_ascii_plus_e_acute_capped_in_final_at_form",
+				customLabel:     "",
+				nodeResult:      imchannel.NodeTestResult{OK: true, BotID: "990024", BotUsername: strings.Repeat("a", 126) + "\u00e9", DisplayLabel: "\x00\xff"},
 				wantDisplay:     "@" + strings.Repeat("a", 126),
 				wantBotUsername: strings.Repeat("a", 126) + "\u00e9",
 				wantBotID:       "990024",
 			},
 			{
-				name:        "whitespace_bot_username_with_empty_node_label_falls_back_to_provider_default_no_lone_at",
-				customLabel: "",
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "990025",
-					BotUsername:  "   ",
-					DisplayLabel: "",
-				},
+				name:            "whitespace_bot_username_with_empty_node_label_falls_back_to_provider_default_no_lone_at",
+				customLabel:     "",
+				nodeResult:      imchannel.NodeTestResult{OK: true, BotID: "990025", BotUsername: "   ", DisplayLabel: ""},
 				wantDisplay:     "Telegram",
 				wantBotUsername: "   ",
 				wantBotID:       "990025",
 			},
 			{
-				name:        "whitespace_node_label_and_bot_username_falls_back_to_provider_default",
-				customLabel: "",
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "990026",
-					BotUsername:  "   ",
-					DisplayLabel: "   ",
-				},
+				name:            "whitespace_node_label_and_bot_username_falls_back_to_provider_default",
+				customLabel:     "",
+				nodeResult:      imchannel.NodeTestResult{OK: true, BotID: "990026", BotUsername: "   ", DisplayLabel: "   "},
 				wantDisplay:     "Telegram",
 				wantBotUsername: "   ",
 				wantBotID:       "990026",
 			},
 			{
-				name:        "node_display_label_nul_with_whitespace_bot_username_succeeds_without_lone_at",
-				customLabel: "",
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "990027",
-					BotUsername:  "   \t ",
-					DisplayLabel: "\x00",
-				},
+				name:            "node_display_label_nul_with_whitespace_bot_username_succeeds_without_lone_at",
+				customLabel:     "",
+				nodeResult:      imchannel.NodeTestResult{OK: true, BotID: "990027", BotUsername: "   \t ", DisplayLabel: "\x00"},
 				wantDisplay:     "Telegram",
 				wantBotUsername: "   \t ",
 				wantBotID:       "990027",
@@ -429,18 +542,15 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 
 		for _, tc := range fallbackCases {
 			t.Run(tc.name, func(t *testing.T) {
-				customNode := &configurableIMNodeClient{
-					stubIMNodeClient: &stubIMNodeClient{},
-					testResult:       tc.nodeResult,
-				}
-				customSvc := imchannel.New(queries, stubIMCollab{}, nil, box, customNode, nil)
-				t.Cleanup(customSvc.Close)
+				nr := tc.nodeResult
+				fx := newPGIMChannelFixture(t, &nr, false)
+				ctx := t.Context()
 				cfgInput := map[string]any{}
 				if tc.customLabel != "" {
 					cfgInput["display_label"] = tc.customLabel
 				}
-				res, cfgErr := customSvc.ConfigureProvider(
-					ctx, tenantID, accountID, humanActorID, "telegram",
+				res, cfgErr := fx.svc.ConfigureProvider(
+					ctx, fx.tenantID, fx.accountID, fx.humanActorID, "telegram",
 					map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
 					cfgInput,
 				)
@@ -449,7 +559,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				}
 
 				var persistedLabel, persistedBotID, persistedBotUsername string
-				if scanErr := pool.QueryRow(
+				if scanErr := fx.pool.QueryRow(
 					ctx,
 					`SELECT COALESCE(config_json->>'display_label', ''),
 					        COALESCE(config_json->>'bot_id', ''),
@@ -471,7 +581,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 					t.Fatalf("ConfigureProvider returned DisplayLabel = %q, want %q", res.Binding.DisplayLabel, tc.wantDisplay)
 				}
 
-				listRes, listErr := customSvc.ListForActor(ctx, tenantID, humanActorID)
+				listRes, listErr := fx.svc.ListForActor(ctx, fx.tenantID, fx.humanActorID)
 				if listErr != nil {
 					t.Fatalf("ListForActor: %v", listErr)
 				}
@@ -490,63 +600,75 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 			})
 		}
 
-		// Untouched identity field bot_username containing NUL is not silently rewritten;
-		// real PostgreSQL jsonb rejects it with SQLSTATE 22P05 instead of forging success.
-		t.Run("nul_bot_username_not_rewritten_and_rejected_by_pg17_22p05", func(t *testing.T) {
-			nulNode := &configurableIMNodeClient{
-				stubIMNodeClient: &stubIMNodeClient{},
-				testResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "990028",
-					BotUsername:  "\x00",
-					DisplayLabel: "Safe Label",
-				},
-			}
-			nulSvc := imchannel.New(queries, stubIMCollab{}, nil, box, nulNode, nil)
-			t.Cleanup(nulSvc.Close)
-			_, cfgErr := nulSvc.ConfigureProvider(
-				ctx, tenantID, accountID, humanActorID, "telegram",
-				map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
-				nil,
-			)
-			var pgErr *pgconn.PgError
-			if !errors.As(cfgErr, &pgErr) || pgErr.Code != "22P05" {
-				t.Fatalf("ConfigureProvider with NUL bot_username err = %v, want PG SQLSTATE 22P05", cfgErr)
-			}
-		})
+		// Provider-returned NUL or invalid UTF-8 bot_id/bot_username must be rejected
+		// before PG lookup or write with ErrInvalid (never PG 22P05/22021 or HTTP 500).
+		for _, tc := range []struct {
+			name string
+			res  imchannel.NodeTestResult
+		}{
+			{name: "nul_bot_username_rejected_before_pg", res: imchannel.NodeTestResult{OK: true, BotID: "990028", BotUsername: "\x00", DisplayLabel: "Safe Label"}},
+			{name: "invalid_utf8_bot_username_rejected_before_pg", res: imchannel.NodeTestResult{OK: true, BotID: "990029", BotUsername: "bot\xffbad", DisplayLabel: "Safe Label"}},
+			{name: "nul_bot_id_rejected_before_pg", res: imchannel.NodeTestResult{OK: true, BotID: "99\x00030", BotUsername: "ok_bot", DisplayLabel: "Safe Label"}},
+			{name: "invalid_utf8_bot_id_rejected_before_pg", res: imchannel.NodeTestResult{OK: true, BotID: "99\xff031", BotUsername: "ok_bot", DisplayLabel: "Safe Label"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newPGIMChannelFixture(t, nil, false)
+				ctx := t.Context()
+				baseline, seedErr := fx.svc.ConfigureProvider(
+					ctx, fx.tenantID, fx.accountID, fx.humanActorID, "telegram",
+					map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
+					map[string]any{"display_label": "Baseline Telegram"},
+				)
+				if seedErr != nil {
+					t.Fatalf("seed baseline telegram binding: %v", seedErr)
+				}
+				badNode := &configurableIMNodeClient{stubIMNodeClient: &stubIMNodeClient{}, testResult: tc.res}
+				badSvc := imchannel.New(fx.queries, stubIMCollab{}, nil, fx.box, badNode, nil)
+				t.Cleanup(badSvc.Close)
+				_, cfgErr := badSvc.ConfigureProvider(
+					ctx, fx.tenantID, fx.accountID, fx.humanActorID, "telegram",
+					map[string]any{"bot_token": "990011:AAH_pg_utf8_telegram_token_1234"},
+					nil,
+				)
+				var pgErr *pgconn.PgError
+				if !errors.Is(cfgErr, imchannel.ErrInvalid) || errors.As(cfgErr, &pgErr) {
+					t.Fatalf("ConfigureProvider(%s) err = %v, want imchannel.ErrInvalid without PgError", tc.name, cfgErr)
+				}
+				var currentID, currentLabel string
+				if scanErr := fx.pool.QueryRow(
+					ctx,
+					`SELECT id, COALESCE(config_json->>'display_label', '') FROM im_channel_bindings
+					 WHERE tenant_id = $1 AND human_actor_id = $2 AND provider = 'telegram'`,
+					fx.tenantID, fx.humanActorID,
+				).Scan(&currentID, &currentLabel); scanErr != nil {
+					t.Fatalf("query baseline after rejection: %v", scanErr)
+				}
+				if currentID != baseline.Binding.ID || currentLabel != "Baseline Telegram" {
+					t.Fatalf("rejected %s mutated PG binding: id=%q label=%q", tc.name, currentID, currentLabel)
+				}
+			})
+		}
 	})
 
 	// 4. Exercise DingTalk card_template_id 256-codepoint contract, blank-on-edit inheritance,
-	// and fail-closed rejection with zero PG side effects.
+	// and fail-closed rejection with zero PG side effects against isolated PG17 DBs.
 	t.Run("dingtalk_card_template_id_contract_and_no_side_effects", func(t *testing.T) {
 		creds := map[string]any{"client_id": "dt_pg_card", "client_secret": "dt_sec_card"}
-		mixed256 := strings.Repeat("a", 200) + strings.Repeat("\u4e2d", 40) + strings.Repeat("\U0001f680", 16) // 256 runes, 384 bytes
-		mixed257 := mixed256 + "\U0001f680"                                                                    // 257 runes, 388 bytes
+		mixed256 := strings.Repeat("a", 200) + strings.Repeat("\u4e2d", 40) + strings.Repeat("\U0001f680", 16)
+		mixed257 := mixed256 + "\U0001f680"
 
-		validCases := []struct {
+		for _, tc := range []struct {
 			name string
 			id   string
 		}{
 			{name: "255_ascii_plus_e_acute_256_runes_257_bytes", id: strings.Repeat("a", 255) + "\u00e9"},
 			{name: "100_hanzi_100_runes_300_bytes", id: strings.Repeat("\u4e2d", 100)},
 			{name: "mixed_with_4byte_emoji_256_runes_384_bytes", id: mixed256},
-		}
-
-		seedBaseline := func(t *testing.T, baselineCardID string) string {
-			t.Helper()
-			res, cfgErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
-				"card_template_id": baselineCardID,
-				"display_label":    "DingTalk Card Baseline",
-			})
-			if cfgErr != nil {
-				t.Fatalf("seed DingTalk baseline: %v", cfgErr)
-			}
-			return res.Binding.ID
-		}
-
-		for _, tc := range validCases {
+		} {
 			t.Run("accept_and_inherit/"+tc.name, func(t *testing.T) {
-				validRes, cfgErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
+				fx := newPGIMChannelFixture(t, nil, false)
+				ctx := t.Context()
+				validRes, cfgErr := fx.svc.ConfigureProvider(ctx, fx.tenantID, fx.accountID, fx.humanActorID, "dingtalk", creds, map[string]any{
 					"card_template_id": tc.id,
 					"display_label":    "DingTalk Card Valid",
 				})
@@ -554,7 +676,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 					t.Fatalf("ConfigureProvider(%s): %v", tc.name, cfgErr)
 				}
 				var persistedCard string
-				if scanErr := pool.QueryRow(
+				if scanErr := fx.pool.QueryRow(
 					ctx,
 					`SELECT COALESCE(config_json->>'card_template_id', '') FROM im_channel_bindings WHERE id = $1`,
 					validRes.Binding.ID,
@@ -566,8 +688,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 						tc.name, len(persistedCard), utf8.RuneCountInString(persistedCard), len(tc.id), utf8.RuneCountInString(tc.id))
 				}
 
-				// Blank-on-edit inherits the >256-byte, <=256-codepoint card_template_id losslessly in PG17.
-				editRes, editErr := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", map[string]any{
+				editRes, editErr := fx.svc.ConfigureProvider(ctx, fx.tenantID, fx.accountID, fx.humanActorID, "dingtalk", map[string]any{
 					"client_id":     "dt_pg_card",
 					"client_secret": "",
 				}, map[string]any{
@@ -577,7 +698,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 					t.Fatalf("ConfigureProvider blank-edit inherit (%s): %v", tc.name, editErr)
 				}
 				var inheritedCard string
-				if scanErr := pool.QueryRow(
+				if scanErr := fx.pool.QueryRow(
 					ctx,
 					`SELECT COALESCE(config_json->>'card_template_id', '') FROM im_channel_bindings WHERE id = $1`,
 					editRes.Binding.ID,
@@ -601,40 +722,46 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 			{name: "control_char", id: "tpl\npg"},
 		} {
 			t.Run("reject_no_side_effects/"+tc.name, func(t *testing.T) {
-				baselineBindingID := seedBaseline(t, mixed256)
-				if _, err := svc.ConfigureProvider(ctx, tenantID, accountID, humanActorID, "dingtalk", creds, map[string]any{
+				fx := newPGIMChannelFixture(t, nil, false)
+				ctx := t.Context()
+				baseline, seedErr := fx.svc.ConfigureProvider(ctx, fx.tenantID, fx.accountID, fx.humanActorID, "dingtalk", creds, map[string]any{
+					"card_template_id": mixed256,
+					"display_label":    "DingTalk Card Baseline",
+				})
+				if seedErr != nil {
+					t.Fatalf("seed DingTalk baseline: %v", seedErr)
+				}
+				if _, err := fx.svc.ConfigureProvider(ctx, fx.tenantID, fx.accountID, fx.humanActorID, "dingtalk", creds, map[string]any{
 					"card_template_id": tc.id,
 				}); !errors.Is(err, imchannel.ErrInvalid) {
 					t.Fatalf("ConfigureProvider(%s) err = %v, want ErrInvalid", tc.name, err)
 				}
 				var currentID, currentCard string
-				if scanErr := pool.QueryRow(
+				if scanErr := fx.pool.QueryRow(
 					ctx,
 					`SELECT id, COALESCE(config_json->>'card_template_id', '')
 					 FROM im_channel_bindings
 					 WHERE tenant_id = $1 AND human_actor_id = $2 AND provider = 'dingtalk'`,
-					tenantID, humanActorID,
+					fx.tenantID, fx.humanActorID,
 				).Scan(&currentID, &currentCard); scanErr != nil {
 					t.Fatalf("query dingtalk binding after rejected %s: %v", tc.name, scanErr)
 				}
-				if currentID != baselineBindingID || currentCard != mixed256 {
+				if currentID != baseline.Binding.ID || currentCard != mixed256 {
 					t.Fatalf("rejected %s mutated PG binding: id=%q (want %q), cardBytes=%d (want %d)",
-						tc.name, currentID, baselineBindingID, len(currentCard), len(mixed256))
+						tc.name, currentID, baseline.Binding.ID, len(currentCard), len(mixed256))
 				}
 			})
 		}
 	})
 
-	// 5. Exercise real collaboration.Service.OpenAnotherMeChannel against PG17 to prove
-	// the 128-byte binding display_label cap and 120-byte Channel Room name fallback
-	// introduced by #2866 work seamlessly with #2988 UTF-8 truncation and fallback logic.
+	// 5. Exercise real collaboration.Service.OpenAnotherMeChannel against isolated PG17 DBs.
 	t.Run("binding_label_128b_and_channel_room_name_120b_fallback", func(t *testing.T) {
 		hanzi40 := strings.Repeat("\u4e2d", 40) // 120 bytes exact (Channel Room limit)
 		hanzi42 := strings.Repeat("\u4e2d", 42) // 126 bytes
 		hanzi43 := strings.Repeat("\u4e2d", 43) // 129 bytes -> truncated to 126 bytes
 		label128 := "ab" + hanzi42              // 128 bytes exact (binding label limit)
 
-		roomCases := []struct {
+		for _, tc := range []struct {
 			name             string
 			provider         string
 			credentials      map[string]any
@@ -645,108 +772,50 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 			checkRefresh     bool
 		}{
 			{
-				name:        "custom_120b_utf8_names_binding_and_channel_room",
-				provider:    "feishu",
-				credentials: map[string]any{"app_id": "cli_room_120", "app_secret": "sec_room_120"},
-				config:      map[string]any{"region": "feishu", "display_label": hanzi40},
-				nodeResult: imchannel.NodeTestResult{
-					OK:          true,
-					BotID:       "bot_room_120",
-					BotUsername: "feishu_room_120",
-				},
+				name:             "custom_120b_utf8_names_binding_and_channel_room",
+				provider:         "feishu",
+				credentials:      map[string]any{"app_id": "cli_room_120", "app_secret": "sec_room_120"},
+				config:           map[string]any{"region": "feishu", "display_label": hanzi40},
+				nodeResult:       imchannel.NodeTestResult{OK: true, BotID: "bot_room_120", BotUsername: "feishu_room_120"},
 				wantBindingLabel: hanzi40,
 				wantRoomName:     hanzi40,
 			},
 			{
-				name:        "custom_128b_utf8_persists_binding_and_falls_back_room_name",
-				provider:    "dingtalk",
-				credentials: map[string]any{"client_id": "dt_room_128", "client_secret": "dt_sec_128"},
-				config:      map[string]any{"display_label": "ab" + hanzi43}, // 131B -> 128B valid UTF-8
-				nodeResult: imchannel.NodeTestResult{
-					OK:          true,
-					BotID:       "bot_room_128",
-					BotUsername: "dt_room_128",
-				},
+				name:             "custom_128b_utf8_persists_binding_and_falls_back_room_name",
+				provider:         "dingtalk",
+				credentials:      map[string]any{"client_id": "dt_room_128", "client_secret": "dt_sec_128"},
+				config:           map[string]any{"display_label": "ab" + hanzi43},
+				nodeResult:       imchannel.NodeTestResult{OK: true, BotID: "bot_room_128", BotUsername: "dt_room_128"},
 				wantBindingLabel: label128,
 				wantRoomName:     "DingTalk",
 			},
 			{
-				name:        "fallback_node_label_129b_truncates_to_126b_binding_and_falls_back_room_name",
-				provider:    "telegram",
-				credentials: map[string]any{"bot_token": "990077:AAH_room_fallback_token_123456"},
-				config:      map[string]any{"display_label": "   "},
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "bot_room_126",
-					BotUsername:  "tg_room_126",
-					DisplayLabel: hanzi43,
-				},
+				name:             "fallback_node_label_129b_truncates_to_126b_binding_and_falls_back_room_name",
+				provider:         "telegram",
+				credentials:      map[string]any{"bot_token": "990077:AAH_room_fallback_token_123456"},
+				config:           map[string]any{"display_label": "   "},
+				nodeResult:       imchannel.NodeTestResult{OK: true, BotID: "bot_room_126", BotUsername: "tg_room_126", DisplayLabel: hanzi43},
 				wantBindingLabel: hanzi42,
 				wantRoomName:     "Telegram",
 			},
 			{
-				name:        "fallback_node_label_120b_names_room_and_refresh_forwards_label",
-				provider:    "slack",
-				credentials: map[string]any{"app_token": "xapp-1-room-120-token", "bot_token": "xoxb-room-120-token"},
-				config:      map[string]any{},
-				nodeResult: imchannel.NodeTestResult{
-					OK:           true,
-					BotID:        "bot_room_slack_120",
-					BotUsername:  "slack_room_120",
-					DisplayLabel: hanzi40,
-				},
+				name:             "fallback_node_label_120b_names_room_and_refresh_forwards_label",
+				provider:         "slack",
+				credentials:      map[string]any{"app_token": "xapp-1-room-120-token", "bot_token": "xoxb-room-120-token"},
+				config:           map[string]any{},
+				nodeResult:       imchannel.NodeTestResult{OK: true, BotID: "bot_room_slack_120", BotUsername: "slack_room_120", DisplayLabel: hanzi40},
 				wantBindingLabel: hanzi40,
 				wantRoomName:     hanzi40,
 				checkRefresh:     true,
 			},
-		}
-
-		for _, tc := range roomCases {
+		} {
 			t.Run(tc.name, func(t *testing.T) {
-				leafURL := newIntegrationDatabase(t)
-				leafPool, leafErr := pgxpool.New(ctx, leafURL)
-				if leafErr != nil {
-					t.Fatalf("connect leaf postgres: %v", leafErr)
-				}
-				t.Cleanup(leafPool.Close)
+				nr := tc.nodeResult
+				fx := newPGIMChannelFixture(t, &nr, true)
+				ctx := t.Context()
 
-				var leafHumanActorID, leafTenantID, leafAccountID string
-				if scanErr := leafPool.QueryRow(
-					ctx,
-					`SELECT id, tenant_id, account_id FROM actors WHERE kind = 'human' AND account_id IS NOT NULL ORDER BY id LIMIT 1`,
-				).Scan(&leafHumanActorID, &leafTenantID, &leafAccountID); scanErr != nil {
-					t.Fatalf("lookup seeded human actor: %v", scanErr)
-				}
-				tag, execErr := leafPool.Exec(
-					ctx,
-					`UPDATE agent_registrations
-					 SET agent_type = 'anotherme',
-					     receives_all_messages = true,
-					     represented_human_actor_id = $1
-					 WHERE actor_id = (
-					     SELECT actor_id FROM agent_registrations
-					     WHERE tenant_id = $2 AND status = 'active'
-					     ORDER BY actor_id LIMIT 1
-					 )`,
-					leafHumanActorID, leafTenantID,
-				)
-				if execErr != nil || tag.RowsAffected() != 1 {
-					t.Fatalf("seed active Another Me registration: rows=%d err=%v", tag.RowsAffected(), execErr)
-				}
-
-				leafQueries := store.New(leafPool)
-				realCollab := &recordingRealCollab{
-					service: collaboration.New(leafPool, nil, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))),
-				}
-				leafNode := &configurableIMNodeClient{
-					stubIMNodeClient: &stubIMNodeClient{},
-					testResult:       tc.nodeResult,
-				}
-				leafSvc := imchannel.New(leafQueries, realCollab, nil, box, leafNode, nil)
-				t.Cleanup(leafSvc.Close)
-
-				res, cfgErr := leafSvc.ConfigureProvider(
-					ctx, leafTenantID, leafAccountID, leafHumanActorID,
+				res, cfgErr := fx.svc.ConfigureProvider(
+					ctx, fx.tenantID, fx.accountID, fx.humanActorID,
 					tc.provider, tc.credentials, tc.config,
 				)
 				if cfgErr != nil {
@@ -754,7 +823,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				}
 
 				var persistedLabel, outboundRoomID string
-				if scanErr := leafPool.QueryRow(
+				if scanErr := fx.pool.QueryRow(
 					ctx,
 					`SELECT COALESCE(config_json->>'display_label', ''), COALESCE(outbound_room_id, '')
 					 FROM im_channel_bindings WHERE id = $1`,
@@ -771,11 +840,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 				}
 
 				var roomName string
-				if scanErr := leafPool.QueryRow(
-					ctx,
-					`SELECT name FROM rooms WHERE id = $1`,
-					outboundRoomID,
-				).Scan(&roomName); scanErr != nil {
+				if scanErr := fx.pool.QueryRow(ctx, `SELECT name FROM rooms WHERE id = $1`, outboundRoomID).Scan(&roomName); scanErr != nil {
 					t.Fatalf("query channel room name (%s): %v", outboundRoomID, scanErr)
 				}
 				if !utf8.ValidString(roomName) || roomName != tc.wantRoomName {
@@ -783,18 +848,18 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 						roomName, len(roomName), tc.wantRoomName, len(tc.wantRoomName))
 				}
 
-				labels := realCollab.snapshotLabels()
+				labels := fx.collab.snapshotLabels()
 				if len(labels) != 1 || labels[0] != tc.wantBindingLabel {
 					t.Fatalf("OpenAnotherMeChannel labels = %q, want [%q]", labels, tc.wantBindingLabel)
 				}
 
 				if tc.checkRefresh {
-					refreshed, refErr := leafSvc.RefreshPairingCode(ctx, leafTenantID, leafAccountID, leafHumanActorID, tc.provider)
+					refreshed, refErr := fx.svc.RefreshPairingCode(ctx, fx.tenantID, fx.accountID, fx.humanActorID, tc.provider)
 					if refErr != nil {
 						t.Fatalf("RefreshPairingCode(%s): %v", tc.provider, refErr)
 					}
 					var refreshedRoomID string
-					if scanErr := leafPool.QueryRow(
+					if scanErr := fx.pool.QueryRow(
 						ctx,
 						`SELECT COALESCE(outbound_room_id, '') FROM im_channel_bindings WHERE id = $1`,
 						refreshed.Binding.ID,
@@ -804,7 +869,7 @@ func TestIMChannelPostgresPairingClaimAndProviderDisplayLabelUTF8(t *testing.T) 
 					if refreshedRoomID != outboundRoomID {
 						t.Fatalf("refreshed outbound_room_id = %q, want %q", refreshedRoomID, outboundRoomID)
 					}
-					labelsAfterRefresh := realCollab.snapshotLabels()
+					labelsAfterRefresh := fx.collab.snapshotLabels()
 					if len(labelsAfterRefresh) != 2 || labelsAfterRefresh[1] != tc.wantBindingLabel {
 						t.Fatalf("OpenAnotherMeChannel labels after refresh = %q, want 2 calls with %q", labelsAfterRefresh, tc.wantBindingLabel)
 					}

@@ -93,9 +93,13 @@ func (c *imChannelHTTPTestCollab) snapshot() (int, httpapi.RoomChannel, string) 
 }
 
 type imChannelHTTPTestStore struct {
-	mu          sync.Mutex
-	bindings    map[string]store.ImChannelBinding
-	upsertCalls int
+	mu                 sync.Mutex
+	bindings           map[string]store.ImChannelBinding
+	upsertCalls        int
+	botLookupCalls     int
+	claimCalls         int
+	failedAttemptCalls int
+	lastClaimParams    store.ClaimIMChannelPairingChallengeParams
 }
 
 func (*imChannelHTTPTestStore) GetIMChannelDecisionState(context.Context, string) (store.GetIMChannelDecisionStateRow, error) {
@@ -237,15 +241,57 @@ func (*imChannelHTTPTestStore) IssueIMChannelPairingChallenge(context.Context, s
 	return store.ImChannelBinding{}, pgx.ErrNoRows
 }
 
-func (*imChannelHTTPTestStore) ClaimIMChannelPairingChallenge(context.Context, store.ClaimIMChannelPairingChallengeParams) (store.ImChannelBinding, error) {
-	return store.ImChannelBinding{}, pgx.ErrNoRows
+func (s *imChannelHTTPTestStore) ClaimIMChannelPairingChallenge(_ context.Context, arg store.ClaimIMChannelPairingChallengeParams) (store.ImChannelBinding, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, ok := s.bindings[arg.ID]
+	if !ok || !b.Enabled || !b.PairingCodeHash.Valid || b.PairingCodeHash.String != arg.ExpectedCodeHash {
+		return store.ImChannelBinding{}, pgx.ErrNoRows
+	}
+	if !b.PairingExpiresAt.Valid || !arg.NowTs.Time.Before(b.PairingExpiresAt.Time) {
+		return store.ImChannelBinding{}, pgx.ErrNoRows
+	}
+	cfg := map[string]any{}
+	_ = json.Unmarshal(b.ConfigJson, &cfg)
+	if existing, _ := cfg["remote_user_id"].(string); strings.TrimSpace(existing) != "" {
+		return store.ImChannelBinding{}, pgx.ErrNoRows
+	}
+	cfg["remote_user_id"] = arg.RemoteUserID
+	if arg.RemoteDisplayName.Valid {
+		cfg["remote_display_name"] = arg.RemoteDisplayName.String
+	}
+	b.ConfigJson, _ = json.Marshal(cfg)
+	b.PairingCodeHash = pgtype.Text{}
+	b.PairingExpiresAt = pgtype.Timestamptz{}
+	s.bindings[b.ID] = b
+	s.claimCalls++
+	s.lastClaimParams = arg
+	return b, nil
 }
 
-func (*imChannelHTTPTestStore) RecordIMChannelPairingFailedAttempt(context.Context, store.RecordIMChannelPairingFailedAttemptParams) (store.RecordIMChannelPairingFailedAttemptRow, error) {
-	return store.RecordIMChannelPairingFailedAttemptRow{}, pgx.ErrNoRows
+func (s *imChannelHTTPTestStore) RecordIMChannelPairingFailedAttempt(_ context.Context, arg store.RecordIMChannelPairingFailedAttemptParams) (store.RecordIMChannelPairingFailedAttemptRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failedAttemptCalls++
+	b, ok := s.bindings[arg.ID]
+	if !ok || !b.Enabled || !b.PairingCodeHash.Valid {
+		return store.RecordIMChannelPairingFailedAttemptRow{}, pgx.ErrNoRows
+	}
+	b.PairingFailedAttempts++
+	if b.PairingFailedAttempts >= arg.MaxAttempts {
+		b.PairingLockedAt = arg.NowTs
+	}
+	s.bindings[b.ID] = b
+	return store.RecordIMChannelPairingFailedAttemptRow{
+		PairingFailedAttempts: b.PairingFailedAttempts,
+		PairingLockedAt:       b.PairingLockedAt,
+	}, nil
 }
 
-func (*imChannelHTTPTestStore) HasActiveIMChannelBindingForBot(context.Context, store.HasActiveIMChannelBindingForBotParams) (bool, error) {
+func (s *imChannelHTTPTestStore) HasActiveIMChannelBindingForBot(_ context.Context, _ store.HasActiveIMChannelBindingForBotParams) (bool, error) {
+	s.mu.Lock()
+	s.botLookupCalls++
+	s.mu.Unlock()
 	return false, nil
 }
 
@@ -257,32 +303,19 @@ type imChannelHTTPTestNode struct {
 	mu        sync.Mutex
 	testCalls int
 	lastCfg   map[string]any
+	result    imchannel.NodeTestResult
 }
 
-func (*imChannelHTTPTestNode) Plugins(context.Context) ([]imchannel.Plugin, error) {
-	return nil, nil
-}
-
-func (*imChannelHTTPTestNode) Reconcile(context.Context) (int, error) {
-	return 0, nil
-}
-
-func (*imChannelHTTPTestNode) RevokeBinding(context.Context, string, string) error {
-	return nil
-}
-
-func (*imChannelHTTPTestNode) WakeRoom(context.Context, string) error {
-	return nil
-}
-
+func (*imChannelHTTPTestNode) Plugins(context.Context) ([]imchannel.Plugin, error) { return nil, nil }
+func (*imChannelHTTPTestNode) Reconcile(context.Context) (int, error)              { return 0, nil }
+func (*imChannelHTTPTestNode) RevokeBinding(context.Context, string, string) error { return nil }
+func (*imChannelHTTPTestNode) WakeRoom(context.Context, string) error              { return nil }
 func (*imChannelHTTPTestNode) StartPairing(context.Context, string, *imchannel.ChannelTarget) (imchannel.NodePairingResult, error) {
 	return imchannel.NodePairingResult{}, nil
 }
-
 func (*imChannelHTTPTestNode) PollPairing(context.Context, string) (imchannel.NodePairingResult, error) {
 	return imchannel.NodePairingResult{}, nil
 }
-
 func (*imChannelHTTPTestNode) SubmitPairingVerifyCode(context.Context, string, string) (imchannel.NodePairingResult, error) {
 	return imchannel.NodePairingResult{}, nil
 }
@@ -292,6 +325,9 @@ func (n *imChannelHTTPTestNode) TestChannel(_ context.Context, _ string, _, cfg 
 	defer n.mu.Unlock()
 	n.testCalls++
 	n.lastCfg = cfg
+	if n.result.BotID != "" || n.result.BotUsername != "" || n.result.DisplayLabel != "" || n.result.OK {
+		return n.result, nil
+	}
 	return imchannel.NodeTestResult{
 		OK:           true,
 		BotID:        "cli_http_test",
@@ -307,32 +343,39 @@ func (n *imChannelHTTPTestNode) snapshot() (int, map[string]any) {
 }
 
 func TestIMChannelConfigHTTPHandlersRawUTF8AndStrictJSON(t *testing.T) {
-	airgap.SetStateFilePath("")
-	_, _ = airgap.SetEnabled(false, "im-http-test", false)
-	t.Cleanup(func() {
-		airgap.SetStateFilePath("")
+	// Preserve caller's process-wide airgap state and never clobber StateFilePath.
+	prevAirgap := airgap.Snapshot()
+	if prevAirgap.Enabled {
 		_, _ = airgap.SetEnabled(false, "im-http-test", false)
-	})
+		t.Cleanup(func() {
+			_, _ = airgap.SetEnabled(prevAirgap.Enabled, prevAirgap.Source, false)
+		})
+	}
 
 	box, err := secretbox.New(base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x51}, 32)))
 	if err != nil {
 		t.Fatalf("secretbox.New: %v", err)
 	}
 
+	const internalToken = "teamhub-im-http-internal-token"
 	rawSessionToken := bytes.Repeat([]byte{0x2a}, 32)
 	sessionCookieValue := hex.EncodeToString(rawSessionToken)
 	expectedDigest := tokenDigest(rawSessionToken)
 
-	newHarness := func(t *testing.T) (*gin.Engine, *imChannelHTTPTestStore, *imChannelHTTPTestNode, *imChannelHTTPTestCollab) {
+	newHarness := func(t *testing.T, customNodeResult *imchannel.NodeTestResult) (*gin.Engine, *imChannelHTTPTestStore, *imChannelHTTPTestNode, *imChannelHTTPTestCollab, *imchannel.Service) {
 		t.Helper()
 		st := &imChannelHTTPTestStore{bindings: map[string]store.ImChannelBinding{}}
 		node := &imChannelHTTPTestNode{}
+		if customNodeResult != nil {
+			node.result = *customNodeResult
+		}
 		collab := &imChannelHTTPTestCollab{}
 		imSvc := imchannel.New(st, collab, nil, box, node, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		t.Cleanup(imSvc.Close)
 		a := &App{
 			cfg: config.ForTest(func(c *config.Config) {
 				c.CookieName = "teamhub_session"
+				c.TeamHubInternalToken = internalToken
 			}),
 			logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 			imChannels: imSvc,
@@ -354,7 +397,20 @@ func TestIMChannelConfigHTTPHandlersRawUTF8AndStrictJSON(t *testing.T) {
 			c.Next()
 		})
 		a.registerContractRoutes(engine)
-		return engine, st, node, collab
+		return engine, st, node, collab, imSvc
+	}
+
+	decodeErrorCode := func(t *testing.T, body []byte) string {
+		t.Helper()
+		var errPayload struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(body, &errPayload); err != nil {
+			t.Fatalf("decode error envelope: %v (body=%s)", err, string(body))
+		}
+		return errPayload.Error.Code
 	}
 
 	routes := []struct {
@@ -395,6 +451,18 @@ func TestIMChannelConfigHTTPHandlersRawUTF8AndStrictJSON(t *testing.T) {
 			wantLabel: "HTTP DingTalk",
 		},
 		{
+			name:      "valid_surrogate_pair_rocket_emoji",
+			body:      []byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl_\uD83D\uDE80_ok"}}`),
+			wantCard:  "tpl_\U0001f680_ok",
+			wantLabel: "HTTP DingTalk",
+		},
+		{
+			name:      "valid_escaped_literal_backslash_before_uD800",
+			body:      []byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl_\\uD800_\"\\uDC00_\\\\uD800"}}`),
+			wantCard:  `tpl_\uD800_"\uDC00_\\uD800`,
+			wantLabel: "HTTP DingTalk",
+		},
+		{
 			name:      "custom_multibyte_display_label_127b_forwarded_to_channel_room",
 			body:      []byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl_lbl","display_label":"` + overlongLabel + `"}}`),
 			wantCard:  "tpl_lbl",
@@ -404,25 +472,14 @@ func TestIMChannelConfigHTTPHandlersRawUTF8AndStrictJSON(t *testing.T) {
 
 	for _, rt := range routes {
 		t.Run(rt.name+"/unauthenticated_rejected_by_real_contract_session_middleware", func(t *testing.T) {
-			engine, st, node, collab := newHarness(t)
+			engine, st, node, collab, _ := newHarness(t, nil)
 			req := httptest.NewRequest(rt.method, rt.path, strings.NewReader(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"}}`))
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			engine.ServeHTTP(rec, req)
 
-			if rec.Code != http.StatusUnauthorized {
-				t.Fatalf("status = %d, want 401; body=%s", rec.Code, rec.Body.String())
-			}
-			var errPayload struct {
-				Error struct {
-					Code string `json:"code"`
-				} `json:"error"`
-			}
-			if err := json.Unmarshal(rec.Body.Bytes(), &errPayload); err != nil {
-				t.Fatalf("decode error envelope: %v (body=%s)", err, rec.Body.String())
-			}
-			if errPayload.Error.Code != "UNAUTHENTICATED" {
-				t.Fatalf("error.code = %q, want UNAUTHENTICATED", errPayload.Error.Code)
+			if rec.Code != http.StatusUnauthorized || decodeErrorCode(t, rec.Body.Bytes()) != "UNAUTHENTICATED" {
+				t.Fatalf("status=%d body=%s, want 401 UNAUTHENTICATED", rec.Code, rec.Body.String())
 			}
 			if calls, _ := node.snapshot(); calls != 0 {
 				t.Fatalf("unauthenticated request unexpectedly called Node TestChannel %d times", calls)
@@ -440,7 +497,7 @@ func TestIMChannelConfigHTTPHandlersRawUTF8AndStrictJSON(t *testing.T) {
 
 		for _, tc := range validCases {
 			t.Run(rt.name+"/valid/"+tc.name, func(t *testing.T) {
-				engine, st, node, collab := newHarness(t)
+				engine, st, node, collab, _ := newHarness(t, nil)
 				req := httptest.NewRequest(rt.method, rt.path, bytes.NewReader(tc.body))
 				req.Header.Set("Content-Type", "application/json")
 				req.AddCookie(&http.Cookie{Name: "teamhub_session", Value: sessionCookieValue})
@@ -478,13 +535,8 @@ func TestIMChannelConfigHTTPHandlersRawUTF8AndStrictJSON(t *testing.T) {
 					if openCalls != 1 || openChannel != "dingtalk" || openLabel != tc.wantLabel {
 						t.Fatalf("OpenAnotherMeChannel = (calls=%d channel=%q label=%q), want (1, dingtalk, %q)", openCalls, openChannel, openLabel, tc.wantLabel)
 					}
-				} else {
-					if upserts != 0 {
-						t.Fatalf("test endpoint unexpectedly persisted %d bindings", upserts)
-					}
-					if openCalls != 0 {
-						t.Fatalf("test endpoint unexpectedly called OpenAnotherMeChannel %d times", openCalls)
-					}
+				} else if upserts != 0 || openCalls != 0 {
+					t.Fatalf("test endpoint unexpected side effects: upserts=%d openCalls=%d", upserts, openCalls)
 				}
 			})
 		}
@@ -501,6 +553,26 @@ func TestIMChannelConfigHTTPHandlersRawUTF8AndStrictJSON(t *testing.T) {
 		{
 			name: "raw_truncated_multibyte_0xe3_must_not_rewrite_to_ufffd",
 			body: append(append([]byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl`), 0xe3), []byte(`bad"}}`)...),
+		},
+		{
+			name: "escaped_lone_high_surrogate_rejected",
+			body: []byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl_\uD800_bad"}}`),
+		},
+		{
+			name: "escaped_lone_low_surrogate_rejected",
+			body: []byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl_\uDC00_bad"}}`),
+		},
+		{
+			name: "escaped_reversed_surrogate_pair_rejected",
+			body: []byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl_\uDC00\uD800_bad"}}`),
+		},
+		{
+			name: "escaped_odd_backslashes_before_lone_surrogate_rejected",
+			body: []byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl_\\\uD800_bad"}}`),
+		},
+		{
+			name: "escaped_valid_pair_plus_trailing_lone_high_rejected",
+			body: []byte(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"},"config":{"card_template_id":"tpl_\uD83D\uDE80\uD83D"}}`),
 		},
 		{
 			name: "unknown_json_field_rejected",
@@ -531,42 +603,266 @@ func TestIMChannelConfigHTTPHandlersRawUTF8AndStrictJSON(t *testing.T) {
 	for _, rt := range routes {
 		for _, tc := range invalidCases {
 			t.Run(rt.name+"/invalid/"+tc.name, func(t *testing.T) {
-				engine, st, node, collab := newHarness(t)
+				engine, st, node, collab, _ := newHarness(t, nil)
 				req := httptest.NewRequest(rt.method, rt.path, bytes.NewReader(tc.body))
 				req.Header.Set("Content-Type", "application/json")
 				req.AddCookie(&http.Cookie{Name: "teamhub_session", Value: sessionCookieValue})
 				rec := httptest.NewRecorder()
 				engine.ServeHTTP(rec, req)
 
-				if rec.Code != http.StatusBadRequest {
-					t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+				if rec.Code != http.StatusBadRequest || decodeErrorCode(t, rec.Body.Bytes()) != "INVALID_REQUEST" {
+					t.Fatalf("status=%d body=%s, want 400 INVALID_REQUEST", rec.Code, rec.Body.String())
 				}
-				var errPayload struct {
-					Error struct {
-						Code string `json:"code"`
-					} `json:"error"`
-				}
-				if err := json.Unmarshal(rec.Body.Bytes(), &errPayload); err != nil {
-					t.Fatalf("decode error envelope: %v (body=%s)", err, rec.Body.String())
-				}
-				if errPayload.Error.Code != "INVALID_REQUEST" {
-					t.Fatalf("error.code = %q, want INVALID_REQUEST", errPayload.Error.Code)
-				}
-				testCalls, _ := node.snapshot()
-				if testCalls != 0 {
+				if testCalls, _ := node.snapshot(); testCalls != 0 {
 					t.Fatalf("invalid request unexpectedly called Node TestChannel %d times", testCalls)
 				}
 				if openCalls, _, _ := collab.snapshot(); openCalls != 0 {
 					t.Fatalf("invalid request unexpectedly called OpenAnotherMeChannel %d times", openCalls)
 				}
 				st.mu.Lock()
-				upserts := st.upsertCalls
-				bindingCount := len(st.bindings)
+				upserts, bindings := st.upsertCalls, len(st.bindings)
 				st.mu.Unlock()
-				if upserts != 0 || bindingCount != 0 {
-					t.Fatalf("invalid request unexpectedly persisted state: upserts=%d bindings=%d", upserts, bindingCount)
+				if upserts != 0 || bindings != 0 {
+					t.Fatalf("invalid request unexpectedly persisted state: upserts=%d bindings=%d", upserts, bindings)
 				}
 			})
 		}
+	}
+
+	// Provider-returned NUL / invalid UTF-8 bot_id or bot_username must return 400 (never 500)
+	// before DB bot lookup, Channel Room creation, or persistence.
+	for _, tc := range []struct {
+		name string
+		res  imchannel.NodeTestResult
+	}{
+		{name: "provider_bot_id_nul", res: imchannel.NodeTestResult{OK: true, BotID: "cli_\x00bad", BotUsername: "ok_bot", DisplayLabel: "Safe"}},
+		{name: "provider_bot_id_invalid_utf8", res: imchannel.NodeTestResult{OK: true, BotID: "cli_\xffbad", BotUsername: "ok_bot", DisplayLabel: "Safe"}},
+		{name: "provider_bot_username_nul", res: imchannel.NodeTestResult{OK: true, BotID: "cli_ok", BotUsername: "bot\x00bad", DisplayLabel: "Safe"}},
+		{name: "provider_bot_username_invalid_utf8", res: imchannel.NodeTestResult{OK: true, BotID: "cli_ok", BotUsername: "bot\xffbad", DisplayLabel: "Safe"}},
+	} {
+		t.Run("put_config/invalid_provider_identity/"+tc.name, func(t *testing.T) {
+			resCopy := tc.res
+			engine, st, _, collab, _ := newHarness(t, &resCopy)
+			req := httptest.NewRequest(http.MethodPut, "/v0/channels/dingtalk/config", strings.NewReader(`{"credentials":{"client_id":"cli_1","client_secret":"sec_1"}}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(&http.Cookie{Name: "teamhub_session", Value: sessionCookieValue})
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest || decodeErrorCode(t, rec.Body.Bytes()) != "INVALID_REQUEST" {
+				t.Fatalf("status=%d body=%s, want 400 INVALID_REQUEST (never 500)", rec.Code, rec.Body.String())
+			}
+			if openCalls, _, _ := collab.snapshot(); openCalls != 0 {
+				t.Fatalf("unexpected OpenAnotherMeChannel calls=%d", openCalls)
+			}
+			st.mu.Lock()
+			lookups, upserts := st.botLookupCalls, st.upsertCalls
+			st.mu.Unlock()
+			if lookups != 0 || upserts != 0 {
+				t.Fatalf("invalid provider identity hit store: botLookups=%d upserts=%d", lookups, upserts)
+			}
+		})
+	}
+
+	// Authenticated internal claim route (POST /internal/v1/channels/bindings/:bindingId/claim)
+	// via real registerContractRoutes + requireAgentService.
+	seedClaimBinding := func(t *testing.T, svc *imchannel.Service) (string, string) {
+		t.Helper()
+		res, cfgErr := svc.ConfigureProvider(
+			context.Background(),
+			"ten_http_1", "acc_http_1", "act_http_1", "dingtalk",
+			map[string]any{"client_id": "cli_claim", "client_secret": "sec_claim"},
+			nil,
+		)
+		if cfgErr != nil {
+			t.Fatalf("seed claim binding: %v", cfgErr)
+		}
+		return res.Binding.ID, res.PairingCode
+	}
+
+	t.Run("post_internal_claim/unauthenticated_rejected_by_real_contract_agent_service_middleware", func(t *testing.T) {
+		engine, st, _, _, svc := newHarness(t, nil)
+		bindingID, code := seedClaimBinding(t, svc)
+		req := httptest.NewRequest(http.MethodPost, "/internal/v1/channels/bindings/"+bindingID+"/claim",
+			strings.NewReader(`{"sender_external_id":"owner_1","code":"`+code+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized || decodeErrorCode(t, rec.Body.Bytes()) != "UNAUTHENTICATED" {
+			t.Fatalf("status=%d body=%s, want 401 UNAUTHENTICATED", rec.Code, rec.Body.String())
+		}
+		st.mu.Lock()
+		claims, failed := st.claimCalls, st.failedAttemptCalls
+		st.mu.Unlock()
+		if claims != 0 || failed != 0 {
+			t.Fatalf("unauthenticated claim mutated store: claims=%d failedAttempts=%d", claims, failed)
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		body       func(code string) []byte
+		wantSender string
+	}{
+		{
+			name: "valid_surrogate_pair_in_sender_and_patch",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_\uD83D\uDE80","code":"` + code + `","remote_display_name":"Nick \uD83D\uDE80","adapter_state_patch":{"k":"v_\uD83D\uDE80"}}`)
+			},
+			wantSender: "owner_\U0001f680",
+		},
+		{
+			name: "valid_explicit_escaped_ufffd_preserved",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_\ufffd_ok","code":"` + code + `"}`)
+			},
+			wantSender: "owner_\ufffd_ok",
+		},
+		{
+			name: "valid_literal_utf8_ufffd_preserved",
+			body: func(code string) []byte {
+				b := append([]byte(`{"sender_external_id":"owner_`), 0xef, 0xbf, 0xbd)
+				return append(b, []byte(`_ok","code":"`+code+`"}`)...)
+			},
+			wantSender: "owner_\ufffd_ok",
+		},
+		{
+			name: "valid_escaped_literal_backslash_before_uD800",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_\\uD800_\\\\uDC00","code":"` + code + `"}`)
+			},
+			wantSender: `owner_\uD800_\\uDC00`,
+		},
+	} {
+		t.Run("post_internal_claim/valid/"+tc.name, func(t *testing.T) {
+			engine, st, _, _, svc := newHarness(t, nil)
+			bindingID, code := seedClaimBinding(t, svc)
+			req := httptest.NewRequest(http.MethodPost, "/internal/v1/channels/bindings/"+bindingID+"/claim", bytes.NewReader(tc.body(code)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+internalToken)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			var resp struct {
+				Claimed      bool   `json:"claimed"`
+				RemoteUserID string `json:"remote_user_id"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode claim response: %v", err)
+			}
+			if !resp.Claimed || resp.RemoteUserID != tc.wantSender {
+				t.Fatalf("claim response = %+v, want claimed=true remote_user_id=%q", resp, tc.wantSender)
+			}
+			st.mu.Lock()
+			gotSender := st.lastClaimParams.RemoteUserID
+			st.mu.Unlock()
+			if gotSender != tc.wantSender {
+				t.Fatalf("stored RemoteUserID = %q, want %q", gotSender, tc.wantSender)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		body func(code string) []byte
+	}{
+		{
+			name: "raw_invalid_utf8_0xff_in_sender",
+			body: func(code string) []byte {
+				b := append([]byte(`{"sender_external_id":"owner_`), 0xff)
+				return append(b, []byte(`bad","code":"`+code+`"}`)...)
+			},
+		},
+		{
+			name: "raw_truncated_utf8_0xe3_in_patch",
+			body: func(code string) []byte {
+				b := append([]byte(`{"sender_external_id":"owner_1","code":"`+code+`","adapter_state_patch":{"k":"v`), 0xe3)
+				return append(b, []byte(`"}}`)...)
+			},
+		},
+		{
+			name: "escaped_lone_high_surrogate_in_sender",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_\uD800","code":"` + code + `"}`)
+			},
+		},
+		{
+			name: "escaped_lone_low_surrogate_in_patch_key",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_1","code":"` + code + `","adapter_state_patch":{"bad_\uDC00":"v"}}`)
+			},
+		},
+		{
+			name: "escaped_odd_backslashes_before_lone_surrogate",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_\\\uD800","code":"` + code + `"}`)
+			},
+		},
+		{
+			name: "escaped_nul_in_nested_patch",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_1","code":"` + code + `","adapter_state_patch":{"nested":{"k":"v\u0000"}}}`)
+			},
+		},
+		{
+			name: "unknown_json_field_rejected",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_1","code":"` + code + `","extra":1}`)
+			},
+		},
+		{
+			name: "oversized_over_1mib_rejected",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"owner_1","code":"` + code + `","remote_display_name":"` + strings.Repeat("a", (1<<20)+16) + `"}`)
+			},
+		},
+		{
+			name: "sender_over_256_codepoints_rejected",
+			body: func(code string) []byte {
+				return []byte(`{"sender_external_id":"` + mixed256 + "\U0001f680" + `","code":"` + code + `"}`)
+			},
+		},
+	} {
+		t.Run("post_internal_claim/invalid/"+tc.name, func(t *testing.T) {
+			engine, st, _, _, svc := newHarness(t, nil)
+			bindingID, code := seedClaimBinding(t, svc)
+			req := httptest.NewRequest(http.MethodPost, "/internal/v1/channels/bindings/"+bindingID+"/claim", bytes.NewReader(tc.body(code)))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+internalToken)
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest || decodeErrorCode(t, rec.Body.Bytes()) != "INVALID_REQUEST" {
+				t.Fatalf("status=%d body=%s, want 400 INVALID_REQUEST", rec.Code, rec.Body.String())
+			}
+			st.mu.Lock()
+			claims, failed := st.claimCalls, st.failedAttemptCalls
+			st.mu.Unlock()
+			if claims != 0 || failed != 0 {
+				t.Fatalf("bad claim input mutated store: claims=%d failedAttempts=%d", claims, failed)
+			}
+
+			// Pairing code must NOT be consumed and identity must remain unbound until a valid claim arrives.
+			okReq := httptest.NewRequest(http.MethodPost, "/internal/v1/channels/bindings/"+bindingID+"/claim",
+				strings.NewReader(`{"sender_external_id":"owner_clean","code":"`+code+`"}`))
+			okReq.Header.Set("Content-Type", "application/json")
+			okReq.Header.Set("Authorization", "Bearer "+internalToken)
+			okRec := httptest.NewRecorder()
+			engine.ServeHTTP(okRec, okReq)
+			if okRec.Code != http.StatusOK {
+				t.Fatalf("subsequent valid claim failed: status=%d body=%s", okRec.Code, okRec.Body.String())
+			}
+			var okResp struct {
+				Claimed      bool   `json:"claimed"`
+				RemoteUserID string `json:"remote_user_id"`
+			}
+			if err := json.Unmarshal(okRec.Body.Bytes(), &okResp); err != nil || !okResp.Claimed || okResp.RemoteUserID != "owner_clean" {
+				t.Fatalf("subsequent valid claim resp=%+v err=%v", okResp, err)
+			}
+		})
 	}
 }

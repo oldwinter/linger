@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
@@ -15,13 +14,29 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-type capturingClaimStore struct {
+type botLookupCountingStore struct {
 	*fakeStore
-	lastClaimParams store.ClaimIMChannelPairingChallengeParams
-	claimCalls      int
+	lookupMu       sync.Mutex
+	botLookupCalls int
 }
 
-var _ Store = (*capturingClaimStore)(nil)
+var _ Store = (*botLookupCountingStore)(nil)
+
+func (s *botLookupCountingStore) HasActiveIMChannelBindingForBot(
+	ctx context.Context,
+	arg store.HasActiveIMChannelBindingForBotParams,
+) (bool, error) {
+	s.lookupMu.Lock()
+	s.botLookupCalls++
+	s.lookupMu.Unlock()
+	return s.fakeStore.HasActiveIMChannelBindingForBot(ctx, arg)
+}
+
+func (s *botLookupCountingStore) botLookups() int {
+	s.lookupMu.Lock()
+	defer s.lookupMu.Unlock()
+	return s.botLookupCalls
+}
 
 type capturingLabelCollab struct {
 	*fakeCollab
@@ -49,15 +64,6 @@ func (c *capturingLabelCollab) snapshotLabels() (httpapi.RoomChannel, []string) 
 	c.labelMu.Lock()
 	defer c.labelMu.Unlock()
 	return c.openChannel, append([]string(nil), c.openLabels...)
-}
-
-func (c *capturingClaimStore) ClaimIMChannelPairingChallenge(
-	ctx context.Context,
-	arg store.ClaimIMChannelPairingChallengeParams,
-) (store.ImChannelBinding, error) {
-	c.lastClaimParams = arg
-	c.claimCalls++
-	return c.fakeStore.ClaimIMChannelPairingChallenge(ctx, arg)
 }
 
 func TestProviderDisplayLabelUTF8BoundaryTruncationAndIdempotence(t *testing.T) {
@@ -770,237 +776,53 @@ func TestConfigureProviderDisplayLabelFallbackAndDingTalkCardTemplateRejection(t
 			})
 		}
 	})
-}
 
-func TestClaimPairingCodeRemoteDisplayNameUTF8BoundaryTruncationAndIdempotence(t *testing.T) {
-	t.Parallel()
+	t.Run("invalid_provider_bot_identity_rejected_before_db_lookup_or_write", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name        string
+			botID       string
+			botUsername string
+		}{
+			{name: "bot_id_nul", botID: "bot\x00bad", botUsername: "valid_bot"},
+			{name: "bot_id_invalid_utf8", botID: "bot\xffbad", botUsername: "valid_bot"},
+			{name: "bot_id_truncated_utf8", botID: "bot\xe3bad", botUsername: "valid_bot"},
+			{name: "bot_username_nul", botID: "bot_valid_1", botUsername: "user\x00bad"},
+			{name: "bot_username_nul_only", botID: "bot_valid_2", botUsername: "\x00"},
+			{name: "bot_username_invalid_utf8", botID: "bot_valid_3", botUsername: "user\xffbad"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				fs := &botLookupCountingStore{fakeStore: newFakeStore()}
+				collab := &capturingLabelCollab{fakeCollab: &fakeCollab{}}
+				fn := &fakeNode{testResult: NodeTestResult{
+					OK:           true,
+					BotID:        tc.botID,
+					BotUsername:  tc.botUsername,
+					DisplayLabel: "Safe Label",
+				}}
+				svc := New(fs, collab, &fakeDecisions{}, testSecretBox(t), fn, nil)
+				t.Cleanup(svc.Close)
 
-	zwjFamily := "\U0001f468\u200d\U0001f469\u200d\U0001f467" // 18 bytes, 5 runes, 1 grapheme cluster
-	// 14 * 18 = 252 bytes. Prefixing "abcd" makes 256 exact; "abcde" (5 bytes) + 14*18 = 257 bytes
-	// places byte 256 at offset 3 of the final 4-byte girl rune, truncating cleanly at byte 253 (after ZWJ).
-	cases := []struct {
-		name      string
-		input     string
-		want      string
-		wantNull  bool
-		validOrig bool
-	}{
-		{
-			name:      "japanese_cut_offset_1_issue_2988",
-			input:     strings.Repeat("\u3042", 86), // 258 bytes -> byte 256 inside rune #86
-			want:      strings.Repeat("\u3042", 85), // 255 bytes
-			validOrig: true,
-		},
-		{
-			name:      "japanese_cut_offset_0_exact_boundary",
-			input:     "a" + strings.Repeat("\u3042", 86), // 259 bytes
-			want:      "a" + strings.Repeat("\u3042", 85), // 256 bytes
-			validOrig: true,
-		},
-		{
-			name:      "japanese_cut_offset_2",
-			input:     "ab" + strings.Repeat("\u3042", 86), // 260 bytes
-			want:      "ab" + strings.Repeat("\u3042", 84), // 254 bytes
-			validOrig: true,
-		},
-		{
-			name:      "chinese_cut_offset_1",
-			input:     strings.Repeat("\u4e2d", 86), // 258 bytes
-			want:      strings.Repeat("\u4e2d", 85), // 255 bytes
-			validOrig: true,
-		},
-		{
-			name:      "chinese_cut_offset_2",
-			input:     "ab" + strings.Repeat("\u4e2d", 86), // 260 bytes
-			want:      "ab" + strings.Repeat("\u4e2d", 84), // 254 bytes
-			validOrig: true,
-		},
-		{
-			name:      "two_byte_utf8_cut_offset_1",
-			input:     "a" + strings.Repeat("\u00e9", 128), // 257 bytes
-			want:      "a" + strings.Repeat("\u00e9", 127), // 255 bytes
-			validOrig: true,
-		},
-		{
-			name:      "emoji_4byte_cut_offset_0",
-			input:     strings.Repeat("\U0001f680", 65), // 260 bytes
-			want:      strings.Repeat("\U0001f680", 64), // 256 bytes
-			validOrig: true,
-		},
-		{
-			name:      "emoji_4byte_cut_offset_1",
-			input:     "abc" + strings.Repeat("\U0001f680", 64), // 259 bytes
-			want:      "abc" + strings.Repeat("\U0001f680", 63), // 255 bytes
-			validOrig: true,
-		},
-		{
-			name:      "emoji_4byte_cut_offset_2",
-			input:     "ab" + strings.Repeat("\U0001f680", 64), // 258 bytes
-			want:      "ab" + strings.Repeat("\U0001f680", 63), // 254 bytes
-			validOrig: true,
-		},
-		{
-			name:      "emoji_4byte_cut_offset_3",
-			input:     "a" + strings.Repeat("\U0001f680", 64), // 257 bytes
-			want:      "a" + strings.Repeat("\U0001f680", 63), // 253 bytes
-			validOrig: true,
-		},
-		{
-			name:      "zwj_emoji_rune_boundary_vs_grapheme",
-			input:     "abcde" + strings.Repeat(zwjFamily, 14), // 257 bytes
-			want:      "abcde" + strings.Repeat(zwjFamily, 13) + "\U0001f468\u200d\U0001f469\u200d",
-			validOrig: true,
-		},
-		{
-			name:      "exact_limit_ascii_256",
-			input:     strings.Repeat("a", 256),
-			want:      strings.Repeat("a", 256),
-			validOrig: true,
-		},
-		{
-			name:      "exact_limit_multibyte_256",
-			input:     "a" + strings.Repeat("\u3042", 85),
-			want:      "a" + strings.Repeat("\u3042", 85),
-			validOrig: true,
-		},
-		{
-			name:      "exact_limit_emoji_256",
-			input:     strings.Repeat("\U0001f680", 64),
-			want:      strings.Repeat("\U0001f680", 64),
-			validOrig: true,
-		},
-		{
-			name:      "single_ascii_over_limit_257",
-			input:     strings.Repeat("a", 257),
-			want:      strings.Repeat("a", 256),
-			validOrig: true,
-		},
-		{
-			name:      "short_multibyte_string",
-			input:     "@\u5f20\u4f1f_\U0001f680",
-			want:      "@\u5f20\u4f1f_\U0001f680",
-			validOrig: true,
-		},
-		{
-			name:      "empty_string",
-			input:     "",
-			wantNull:  true,
-			validOrig: true,
-		},
-		{
-			name:      "whitespace_only",
-			input:     "   \t\r\n  ",
-			wantNull:  true,
-			validOrig: true,
-		},
-		{
-			name:      "leading_trailing_whitespace_trimmed_before_cap",
-			input:     "   " + strings.Repeat("\u3042", 86) + "   ",
-			want:      strings.Repeat("\u3042", 85),
-			validOrig: true,
-		},
-		{
-			name:      "boundary_trailing_space_stays_idempotent",
-			input:     strings.Repeat("a", 255) + " b",
-			want:      strings.Repeat("a", 255),
-			validOrig: true,
-		},
-		{
-			name:      "already_invalid_utf8_stripped",
-			input:     "Owner\xffName",
-			want:      "OwnerName",
-			validOrig: false,
-		},
-		{
-			name:      "already_invalid_utf8_at_limit_boundary",
-			input:     strings.Repeat("a", 255) + "\xe3" + "b",
-			want:      strings.Repeat("a", 255) + "b",
-			validOrig: false,
-		},
-		{
-			name:      "already_invalid_utf8_only_null",
-			input:     " \xff\xfe ",
-			wantNull:  true,
-			validOrig: false,
-		},
-		{
-			name:      "nul_byte_stripped",
-			input:     "Owner\x00Name",
-			want:      "OwnerName",
-			validOrig: false,
-		},
-	}
-
-	now := time.Date(2026, 12, 28, 8, 0, 0, 0, time.UTC)
-
-	claimOnce := func(t *testing.T, displayName string) store.ClaimIMChannelPairingChallengeParams {
-		t.Helper()
-		cs := &capturingClaimStore{fakeStore: newFakeStore()}
-		fn := &fakeNode{testResult: NodeTestResult{OK: true, BotID: "12345", BotUsername: "utf8_bot"}}
-		svc := New(cs, &fakeCollab{}, &fakeDecisions{}, testSecretBox(t), fn, nil)
-		svc.now = func() time.Time { return now }
-
-		cfgRes, err := svc.ConfigureProvider(
-			context.Background(),
-			"ten_1", "acc_1", "act_1", "telegram",
-			map[string]any{"bot_token": "12345:AAH_utf8_regression_token_123456"},
-			nil,
-		)
-		if err != nil {
-			t.Fatalf("ConfigureProvider: %v", err)
-		}
-		res, err := svc.ClaimPairingCode(context.Background(), cfgRes.Binding.ID, ClaimInput{
-			SenderExternalID:  "tg_owner_99",
-			Code:              cfgRes.PairingCode,
-			RemoteDisplayName: displayName,
-		})
-		if err != nil || !res.Claimed || res.RemoteUserID != "tg_owner_99" || res.Reason != "claimed" {
-			t.Fatalf("ClaimPairingCode = %+v, %v", res, err)
-		}
-		if cs.claimCalls != 1 {
-			t.Fatalf("claimCalls = %d, want 1", cs.claimCalls)
-		}
-		return cs.lastClaimParams
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			params := claimOnce(t, tc.input)
-			if params.RemoteUserID != "tg_owner_99" {
-				t.Fatalf("RemoteUserID = %q, want tg_owner_99", params.RemoteUserID)
-			}
-			if tc.wantNull {
-				if params.RemoteDisplayName.Valid {
-					t.Fatalf("RemoteDisplayName unexpectedly valid: %q", params.RemoteDisplayName.String)
+				_, err := svc.ConfigureProvider(
+					context.Background(),
+					"ten_1", "acc_1", "act_1", "telegram",
+					map[string]any{"bot_token": "12345:AAH_invalid_identity_token_12345"},
+					map[string]any{"display_label": "Safe Label"},
+				)
+				if !errors.Is(err, ErrInvalid) {
+					t.Fatalf("ConfigureProvider(%s) err = %v, want ErrInvalid", tc.name, err)
 				}
-				return
-			}
-			if !params.RemoteDisplayName.Valid {
-				t.Fatal("RemoteDisplayName unexpectedly NULL")
-			}
-			got := params.RemoteDisplayName.String
-			if !utf8.ValidString(got) {
-				t.Fatalf("RemoteDisplayName passed to SQL is invalid UTF-8: len=%d tail=%x", len(got), []byte(got[max(0, len(got)-8):]))
-			}
-			if len(got) > 256 {
-				t.Fatalf("RemoteDisplayName exceeded 256 bytes: len=%d", len(got))
-			}
-			if got != tc.want {
-				t.Fatalf("RemoteDisplayName = %q (len=%d), want %q (len=%d)", got, len(got), tc.want, len(tc.want))
-			}
-			if tc.validOrig {
-				trimmed := strings.TrimSpace(tc.input)
-				if !strings.HasPrefix(trimmed, got) {
-					t.Fatalf("RemoteDisplayName is not a lossless prefix of trimmed input")
+				if fs.botLookups() != 0 {
+					t.Fatalf("ConfigureProvider(%s) unexpectedly queried HasActiveIMChannelBindingForBot %d times", tc.name, fs.botLookups())
 				}
-			}
-
-			// Idempotence: feeding the normalized display name back yields identical SQL parameter.
-			params2 := claimOnce(t, got)
-			if !params2.RemoteDisplayName.Valid || params2.RemoteDisplayName.String != got {
-				t.Fatalf("ClaimPairingCode RemoteDisplayName not idempotent: first=%q second=%+v", got, params2.RemoteDisplayName)
-			}
-		})
-	}
+				if _, labels := collab.snapshotLabels(); len(labels) != 0 {
+					t.Fatalf("ConfigureProvider(%s) unexpectedly called OpenAnotherMeChannel: %q", tc.name, labels)
+				}
+				if fs.upsertCount.Load() != 0 || len(fs.bindings) != 0 {
+					t.Fatalf("ConfigureProvider(%s) unexpectedly persisted state: upserts=%d bindings=%d", tc.name, fs.upsertCount.Load(), len(fs.bindings))
+				}
+			})
+		}
+	})
 }

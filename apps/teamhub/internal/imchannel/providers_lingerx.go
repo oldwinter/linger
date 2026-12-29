@@ -49,6 +49,7 @@ const (
 	mattermostTokenMaxLen              = 4096
 	imChannelDisplayLabelMaxBytes      = 128
 	imChannelRemoteDisplayNameMaxBytes = 256
+	imChannelSenderExternalIDMaxRunes  = 256
 )
 
 // normalizeUTF8DisplayText trims surrounding whitespace, drops invalid UTF-8
