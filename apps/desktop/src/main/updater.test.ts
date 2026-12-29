@@ -2352,7 +2352,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
       );
       expect(existsSync(stagedExe)).toBe(true);
       expect(readFileSync(stagedExe, "utf8")).toBe("MZ-real-zip-linger");
-      expect(readdirSync(downloads)).toEqual([]);
+      expect(readdirSync(downloads)).toEqual([STAGED_METADATA_FILE]);
 
       await updater.install();
       expect(quits()).toBe(1);
