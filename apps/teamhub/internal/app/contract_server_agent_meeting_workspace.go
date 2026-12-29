@@ -559,15 +559,15 @@ func (a *App) hideAgentMeeting(c *gin.Context) {
 	if a.writeAgentMeetingWorkspaceError(c, "inspect agent meeting for hide", err) {
 		return
 	}
-	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, state.HideStateVersion, "Meeting") {
-		return
-	}
 
 	targetName := sanitizeAgentMeetingPreviewText(state.RoomName, 200)
 	if targetName == "" {
 		targetName = req.CaptureId
 	}
 	if derefBool(req.DryRun) {
+		if !a.verifyAgentExpectedStateVersion(c, expectedVersion, state.HideStateVersion, "Meeting") {
+			return
+		}
 		if state.IsHidden {
 			a.writeAgentDryRunPlan(c, auth, agentDryRunPlanSpec{
 				Action:               "meetings_hide",
@@ -612,11 +612,6 @@ func (a *App) hideAgentMeeting(c *gin.Context) {
 		return
 	}
 
-	if state.IsHidden {
-		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Meeting is already hidden from your Meetings view")
-		return
-	}
-
 	paramsBytes, err := json.Marshal(meetingHideConfirmParams{
 		TenantID:  auth.TenantID,
 		CaptureID: req.CaptureId,
@@ -633,15 +628,29 @@ func (a *App) hideAgentMeeting(c *gin.Context) {
 		sharedKey = &k
 	}
 	rationaleHash := sha256.Sum256([]byte(derefString(req.Rationale)))
-	requestFingerprint := fmt.Sprintf(
-		"hidefp1:%t:%x:%t:%s",
-		req.Rationale != nil,
-		rationaleHash,
-		req.ExpectedStateVersion != nil,
-		expectedVersion,
-	)
+	fpBytes, err := json.Marshal(struct {
+		Version                 string `json:"v"`
+		AgentActorID            string `json:"agent_actor_id"`
+		OwnerActorID            string `json:"owner_actor_id"`
+		HasRationale            bool   `json:"has_rationale"`
+		RationaleSHA256         string `json:"rationale_sha256"`
+		HasExpectedStateVersion bool   `json:"has_expected_state_version"`
+		ExpectedStateVersion    string `json:"expected_state_version"`
+	}{
+		Version:                 "hidefp2",
+		AgentActorID:            auth.AgentActorID,
+		OwnerActorID:            ownerActorID,
+		HasRationale:            req.Rationale != nil,
+		RationaleSHA256:         fmt.Sprintf("%x", rationaleHash),
+		HasExpectedStateVersion: req.ExpectedStateVersion != nil,
+		ExpectedStateVersion:    expectedVersion,
+	})
+	if err != nil {
+		a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Could not prepare meeting hide confirmation")
+		return
+	}
 
-	a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
+	spec := CliConfirmationSpec{
 		ActionCode:           cliActionCodeMeetingsHide,
 		Domain:               "meetings",
 		RiskLevel:            typedcard.CliActionRiskLevelHigh,
@@ -658,8 +667,26 @@ func (a *App) hideAgentMeeting(c *gin.Context) {
 		RiskFlags:            []string{typedcard.CliActionRiskFlagIrreversible},
 		OperationID:          operationID,
 		SharedIdempotencyKey: sharedKey,
-		RequestFingerprint:   requestFingerprint,
-	})
+		RequestFingerprint:   string(fpBytes),
+		ExcludeExpectedStateVersionFromIdempotencyHash: true,
+	}
+
+	// Resolve shared and room-agent idempotency replays or payload conflicts
+	// before checking live version or visibility so identical retries remain
+	// deterministic after concurrent state drift or Sponsor decision transitions.
+	if operationID != "" && a.tryWriteCliConfirmationReplay(c, auth, spec) {
+		return
+	}
+
+	if !a.verifyAgentExpectedStateVersion(c, expectedVersion, state.HideStateVersion, "Meeting") {
+		return
+	}
+	if state.IsHidden {
+		a.writeAgentAPIError(c, http.StatusConflict, teamhubagentapi.AgentApiErrorCodeVersionConflict, "Meeting is already hidden from your Meetings view")
+		return
+	}
+
+	a.createAndWriteCliConfirmation(c, auth, spec)
 }
 
 func (a *App) meetingHideExecutor() CliActionHandler {

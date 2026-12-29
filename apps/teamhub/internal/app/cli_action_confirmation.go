@@ -11,6 +11,8 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
 
@@ -28,8 +30,15 @@ type CliActionHandler interface {
 // CliActionRegistry holds the static, typed handlers for Tier C
 // cli_action_confirmation decisions.
 type CliActionRegistry struct {
-	mu       sync.RWMutex
-	handlers map[string]CliActionHandler
+	mu           sync.RWMutex
+	handlers     map[string]CliActionHandler
+	replayLookup func(
+		ctx context.Context,
+		roomID, agentID, key string,
+		requestHash []byte,
+		principal *agentcredential.Principal,
+		sharedKey *idempotency.Key,
+	) (typedcard.CreateResult, bool, error)
 }
 
 // NewCliActionRegistry constructs an empty CliActionRegistry.
