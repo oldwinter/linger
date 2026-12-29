@@ -271,6 +271,57 @@
         "SseFinish",
         "Quiescent"
       ]
+    },
+    {
+      "id": "cross-tenant-account-cache-isolation",
+      "skill": ".agents/skills/cross-tenant-account-cache-isolation",
+      "script": ".agents/skills/cross-tenant-account-cache-isolation/scripts/check.mjs",
+      "config": ".agents/skills/cross-tenant-account-cache-isolation/CrossTenantAccountCacheIsolation.cfg",
+      "mutations": ".agents/skills/cross-tenant-account-cache-isolation/mutations.json",
+      "runMutationsInDefaultGate": true,
+      "crosscheck": {
+        "script": ".agents/skills/cross-tenant-account-cache-isolation/crosscheck/replay.mjs",
+        "manifest": ".agents/skills/cross-tenant-account-cache-isolation/crosscheck/manifest.json",
+        "minTraces": 40
+      },
+      "expectedChecks": [
+        "NoDeadlock",
+        "TypeOK",
+        "LkgMemoryDiskCoherence",
+        "NoCrossAccountCacheLeakage",
+        "StaleGenerationFenceAndLineageSafety",
+        "RefreshPointerVersionAndGenIsolation",
+        "ObservedIdentityIsolation"
+      ],
+      "expectedActions": [
+        "Init",
+        "OpStart",
+        "OpFinishRecord429",
+        "OpFinishClear",
+        "OpFinishAdoptOnly",
+        "OpFinishAdoptAndRecord",
+        "DirectRecord429",
+        "DirectClear",
+        "DirectAdopt",
+        "ClearRuntime",
+        "InvalidateOAuth",
+        "CredSwitch",
+        "ClearExceptAccount",
+        "ExpireCooldown",
+        "CheckActive",
+        "ConfirmObserved",
+        "ResolveObserved",
+        "BeginRefresh",
+        "CompleteRefreshQuota",
+        "CompleteRefreshLive",
+        "LkgSaveReady",
+        "LkgSaveRejected",
+        "LkgExpire",
+        "LkgInvalidate",
+        "LkgLookupFallback",
+        "LkgRestartReload",
+        "Quiescent"
+      ]
     }
   ]
 }
