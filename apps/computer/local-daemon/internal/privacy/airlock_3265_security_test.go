@@ -202,7 +202,7 @@ func TestAirlockIssue3265P03AndP04Depth1NormalizationAndUnicodeExpansion(t *test
 		{"p04_thin_space_card", "4532\u20090151\u20091283\u20090366", ""},
 		{"p04_nnbsp_card", "4532\u202f0151\u202f1283\u202f0366", ""},
 		{"p04_mmsp_card", "4532\u205f0151\u205f1283\u205f0366", ""},
-		{"p04_en_quad_cn_mobile_b64", base64.StdEncoding.EncodeToString([]byte("138\u20001234\u20005678")), "138"},
+		{"p04_en_quad_cn_mobile_b64", base64.StdEncoding.EncodeToString([]byte("138\u20001234\u20005678")), "138\u20001234\u20005678"},
 		// P0-4: Unicode hyphens/dashes
 		{"p04_hyphen_2010_ssn", "123\u201045\u20106789", ssn},
 		{"p04_nb_hyphen_2011_ssn", "123\u201145\u20116789", ssn},
@@ -218,6 +218,10 @@ func TestAirlockIssue3265P03AndP04Depth1NormalizationAndUnicodeExpansion(t *test
 		t.Run("blocked/"+tc.name, func(t *testing.T) {
 			t.Parallel()
 			raw, _ := encodeCanonicalJSON(chatMessagesBody(map[string]any{"role": "user", "content": tc.content}))
+			if tc.name == "p04_en_quad_cn_mobile_b64" {
+				assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, tc.leak, "13812345678")
+				return
+			}
 			assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", hdr, raw, http.StatusForbidden, 0, tc.leak)
 		})
 	}
@@ -231,7 +235,7 @@ func TestAirlockIssue3265P03AndP04Depth1NormalizationAndUnicodeExpansion(t *test
 
 		cleanChat := []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`)
 		phoneHdr := http.Header{"Content-Type": []string{"application/json"}, "X-Custom-Exfil": []string{"138\u20001234\u20005678"}}
-		assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", phoneHdr, cleanChat, http.StatusForbidden, 0, "138")
+		assert3236RawStatusH1H2RT(t, PolicyModeStrict, http.MethodPost, "/v1/chat/completions", phoneHdr, cleanChat, http.StatusForbidden, 0, "138\u20001234\u20005678", "13812345678")
 	})
 
 	benign := []struct {

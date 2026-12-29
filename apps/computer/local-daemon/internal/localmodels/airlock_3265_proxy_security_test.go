@@ -220,7 +220,7 @@ func TestByokAndExternalGatewayProxyIssue3265All11Items(t *testing.T) {
 		{"p04_hangul_3164_aws", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":%s}]}`, testProxy3236JSONString("AKIA\u31640000TESTFAKE9999")), awsKey},
 		{"p04_hangul_115f_aws", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":%s}]}`, testProxy3236JSONString("AKIA\u115f0000TESTFAKE9999")), awsKey},
 		{"p04_nbsp_visa", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":%s}]}`, testProxy3236JSONString("4532\u00a00151\u00a01283\u00a00366")), ""},
-		{"p04_en_quad_cn_mobile_header", "/v1/chat/completions", http.Header{"X-Custom-Exfil": []string{"138\u20001234\u20005678"}}, cleanChat, "138"},
+		{"p04_en_quad_cn_mobile_header", "/v1/chat/completions", http.Header{"X-Custom-Exfil": []string{"138\u20001234\u20005678"}}, cleanChat, "138\u20001234\u20005678"},
 		{"p04_em_dash_ssn", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":%s}]}`, testProxy3236JSONString("123\u201445\u20146789")), ssn},
 		{"p04_combining_0300_aws", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":%s}]}`, testProxy3236JSONString("AKIA\u03000000TESTFAKE9999")), awsKey},
 		// P0-5: RawURL binary & UTF-32LE/BE & call_id
@@ -292,6 +292,9 @@ func TestByokAndExternalGatewayProxyIssue3265All11Items(t *testing.T) {
 				if tc.leak != "" && strings.Contains(string(respBody), tc.leak) {
 					t.Fatalf("%s/%s leaked secret %q in response", tgt.name, tc.name, tc.leak)
 				}
+				if tc.name == "p04_en_quad_cn_mobile_header" && strings.Contains(string(respBody), "13812345678") {
+					t.Fatalf("%s/%s leaked normalized secret %q in response", tgt.name, tc.name, "13812345678")
+				}
 			}
 			if tgt.calls.Load() != 0 {
 				t.Fatalf("%s blocked cases reached upstream %d times, want 0", tgt.name, tgt.calls.Load())
@@ -314,8 +317,9 @@ func TestByokAndExternalGatewayProxyIssue3265All11Items(t *testing.T) {
 			tgt.mu.Lock()
 			gotPhoneBody := *tgt.lastBody
 			tgt.mu.Unlock()
-			if pResp.StatusCode != http.StatusOK || !strings.Contains(gotPhoneBody, "{{PHONE_1}}") || strings.Contains(gotPhoneBody, "138") {
-				t.Fatalf("%s p04 phone status=%d upstreamBody=%q, want 200 with {{PHONE_1}} and zero raw digits", tgt.name, pResp.StatusCode, gotPhoneBody)
+			const wantPhoneBody = `{"messages":[{"content":"{{PHONE_1}}","role":"user"}],"model":"gpt-5"}`
+			if pResp.StatusCode != http.StatusOK || gotPhoneBody != wantPhoneBody {
+				t.Fatalf("%s p04 phone status=%d upstreamBody=%q, want 200 with %q", tgt.name, pResp.StatusCode, gotPhoneBody, wantPhoneBody)
 			}
 
 			for _, tc := range benignCases {
