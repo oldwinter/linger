@@ -39,7 +39,9 @@ func (s *AppStore) scheduleRefresh(ctx context.Context, gen uint64, targets rout
 		return
 	}
 	s.refreshRunning = true
+	s.beginBackgroundDrainLocked()
 	s.bgWG.Go(func() {
+		defer s.endBackgroundDrain()
 		for {
 			if ctx.Err() == nil {
 				// Wait for any active reachability recheck to complete (even across

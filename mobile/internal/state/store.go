@@ -208,6 +208,7 @@ type AppStore struct {
 	offlineGen                  uint64
 	recheckIdentity             bool
 	rechecking                  chan struct{}
+	observedAccountID           string
 	drainActive                 int
 	drainIdleCh                 chan struct{}
 	suspended                   bool
@@ -1116,6 +1117,12 @@ func (s *AppStore) beginBackgroundDrainLocked() {
 	}
 }
 
+func (s *AppStore) beginBackgroundDrain() {
+	s.mu.Lock()
+	s.beginBackgroundDrainLocked()
+	s.mu.Unlock()
+}
+
 func (s *AppStore) endBackgroundDrain() {
 	s.mu.Lock()
 	s.drainActive--
@@ -1153,6 +1160,8 @@ func (s *AppStore) drainOutboxesForSession(ctx context.Context, session OutboxSe
 	if !session.Online || session.Client == nil {
 		return
 	}
+	s.beginBackgroundDrain()
+	defer s.endBackgroundDrain()
 	ctx, cancel := session.Bind(ctx)
 	defer cancel()
 	_, _ = s.DrainMessageOutbox(ctx)
@@ -1190,6 +1199,9 @@ func (s *AppStore) SetOnline(online bool) {
 		ready = make(chan struct{})
 		s.rechecking = ready
 	}
+	if recover {
+		s.beginBackgroundDrainLocked()
+	}
 	s.mu.Unlock()
 	if stream != nil {
 		stream.SetOnline(online)
@@ -1199,6 +1211,7 @@ func (s *AppStore) SetOnline(online bool) {
 			ctx = s.closeContext()
 		}
 		s.bgWG.Go(func() {
+			defer s.endBackgroundDrain()
 			s.TryLANUpgrade(ctx)
 			if ready != nil {
 				verifiedSession, err := s.refreshHost(ctx, nil, ready, true)
@@ -1704,11 +1717,20 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		}
 		s.syncClientRouteLocked(client)
 		s.transientError = ""
+		s.beginBackgroundDrainLocked()
 		s.mu.Unlock()
 		s.notify()
 
 		refreshDone := make(chan struct{})
 		s.bgWG.Go(func() {
+			ended := false
+			finishDrain := func() {
+				if !ended {
+					ended = true
+					s.endBackgroundDrain()
+				}
+			}
+			defer finishDrain()
 			defer close(refreshDone)
 			bgCtx, prof := sessCtx, profile
 			if err := s.RefreshActiveHost(bgCtx); err != nil {
@@ -1747,6 +1769,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				return
 			}
 			s.drainOutboxes(bgCtx)
+			finishDrain()
 			if prof.PushEnabled {
 				_, _ = s.SyncPushGrant(bgCtx)
 			}

@@ -849,3 +849,94 @@ func TestWorkspaceStampedSnapshot(t *testing.T) {
 	rt.store.SetBiometricLocked(false)
 	read(valid, false)
 }
+
+func TestWorkspaceHostRefreshRejectsUnboundSupersession(t *testing.T) {
+	t.Parallel()
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	ctx := t.Context()
+	rt.store.SetOnline(false)
+
+	var switchOwner atomic.Bool
+	var gateRooms atomic.Bool
+	gateRooms.Store(true)
+	var gateTenants atomic.Bool
+	r1AtRooms := make(chan struct{})
+	releaseR1 := make(chan struct{})
+	r2AtTenants := make(chan struct{})
+	releaseR2 := make(chan struct{})
+	freeR1 := sync.OnceFunc(func() { close(releaseR1) })
+	freeR2 := sync.OnceFunc(func() { close(releaseR2) })
+	t.Cleanup(func() {
+		freeR1()
+		freeR2()
+	})
+
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/v0/me":
+			if switchOwner.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "acc_host_refresh_b"}})
+				return true
+			}
+		case "/v0/tenants":
+			if gateTenants.Swap(false) {
+				close(r2AtTenants)
+				select {
+				case <-releaseR2:
+				case <-r.Context().Done():
+					return true
+				}
+			}
+		case "/v0/tenants/" + srv.TenantID + "/rooms":
+			if gateRooms.Swap(false) {
+				close(r1AtRooms)
+				select {
+				case <-releaseR1:
+				case <-r.Context().Done():
+					return true
+				}
+			}
+		}
+		return false
+	})
+
+	type refreshOut struct {
+		resp ActionResponse
+		err  error
+	}
+	r1Done := make(chan refreshOut, 1)
+	go func() {
+		resp, _, err := dispatchCompanionAction(t, rt, "host.refresh", nil)
+		r1Done <- refreshOut{resp: resp, err: err}
+	}()
+	select {
+	case <-r1AtRooms:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for host.refresh at /rooms")
+	}
+
+	switchOwner.Store(true)
+	gateTenants.Store(true)
+	r2Done := make(chan error, 1)
+	go func() { r2Done <- rt.store.RefreshActiveHost(ctx) }()
+	select {
+	case <-r2AtTenants:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for R2 at /v0/tenants")
+	}
+
+	freeR1()
+	out1 := <-r1Done
+	if out1.err == nil || out1.resp.OK {
+		t.Fatalf("host.refresh reported success while workspace was unbound: err=%v resp=%+v", out1.err, out1.resp)
+	}
+
+	freeR2()
+	if err2 := <-r2Done; err2 != nil {
+		t.Fatalf("R2 RefreshActiveHost failed: %v", err2)
+	}
+	if core := workspaceCore(t, rt); !core.WorkspaceVerified || core.WorkspaceScope == "" {
+		t.Fatalf("expected verified workspace after R2, got %+v", core)
+	}
+}

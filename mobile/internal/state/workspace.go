@@ -41,6 +41,7 @@ func (s *AppStore) resetWorkspaceLocked() {
 	s.workspaceScope = ""
 	s.recheckIdentity = false
 	s.rechecking = nil
+	s.observedAccountID = ""
 	s.resetStudioStateLocked()
 	s.resetPinnedWidgetsLocked()
 	s.resetHelpersStateLocked()
@@ -248,6 +249,9 @@ func (s *AppStore) bindWorkspace(ctx context.Context, client *api.Client, gen, s
 		s.advanceWorkspaceLocked()
 	}
 	s.identity = me
+	if me != nil {
+		s.observedAccountID = account
+	}
 	s.recheckIdentity = false
 	if me != nil && s.phase == PhaseExpired {
 		s.phase = PhaseReconnecting
