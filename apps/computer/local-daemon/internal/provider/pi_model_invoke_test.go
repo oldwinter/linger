@@ -856,3 +856,681 @@ func TestClassifyPiModelInvokeFailureStructuredSentinels(t *testing.T) {
 		})
 	}
 }
+
+type piCapturedHTTPRequest struct {
+	Body    map[string]any
+	Headers http.Header
+}
+
+// writePiRPCHttpCaptureStub writes a dependency-free Node.js Pi RPC stub that
+// loads the real --extension module emitted by invokePiModel / PiModelSessions,
+// invokes its before_provider_headers and before_provider_request hooks, and
+// POSTs the resulting JSON payload to serverURL/v1/chat/completions.
+func writePiRPCHttpCaptureStub(t *testing.T, serverURL string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("stub wrapper uses a POSIX shell launcher")
+	}
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "pi-rpc-stub.mjs")
+	serverURLJSON, err := json.Marshal(serverURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `
+import readline from "node:readline";
+import { pathToFileURL } from "node:url";
+
+const serverUrl = ` + string(serverURLJSON) + `;
+const args = process.argv.slice(2);
+let modelArg = "localmodels-byok/gpt-4o";
+const extPaths = [];
+for (let i = 0; i < args.length; i += 1) {
+  if (args[i] === "--model" && i + 1 < args.length) {
+    modelArg = args[i + 1];
+    i += 1;
+  } else if (args[i] === "--extension" && i + 1 < args.length) {
+    extPaths.push(args[i + 1]);
+    i += 1;
+  }
+}
+const slashIdx = modelArg.indexOf("/");
+const provider = slashIdx > 0 ? modelArg.slice(0, slashIdx) : "localmodels-byok";
+const modelId = slashIdx > 0 ? modelArg.slice(slashIdx + 1) : modelArg;
+
+const handlers = new Map();
+for (const extPath of extPaths) {
+  const mod = await import(pathToFileURL(extPath).href);
+  if (typeof mod.default === "function") {
+    mod.default({
+      on(name, fn) {
+        const list = handlers.get(name) ?? [];
+        list.push(fn);
+        handlers.set(name, list);
+      },
+    });
+  }
+}
+
+const emit = (obj) => {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+};
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+  const cmd = JSON.parse(trimmed);
+  if (cmd.type === "get_state") {
+    emit({
+      type: "response",
+      id: cmd.id,
+      command: "get_state",
+      success: true,
+      data: {
+        model: { provider, id: modelId, contextWindow: 65536, maxTokens: 8192 },
+        thinkingLevel: "medium",
+        isStreaming: false,
+        isCompacting: false,
+        pendingMessageCount: 0,
+      },
+    });
+    continue;
+  }
+  if (cmd.type === "set_thinking_level" || cmd.type === "abort") {
+    emit({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} });
+    continue;
+  }
+  if (cmd.type === "new_session") {
+    emit({ type: "response", id: cmd.id, command: "new_session", success: true, data: { cancelled: false } });
+    continue;
+  }
+  if (cmd.type === "prompt") {
+    emit({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } });
+    const baseUrl = serverUrl + "/v1";
+    const ctx = {
+      model: { provider, id: modelId, baseUrl, api: "openai-completions" },
+      ui: { setStatus() {} },
+    };
+    const headers = { "Content-Type": "application/json" };
+    for (const fn of handlers.get("before_provider_headers") ?? []) {
+      fn({ headers, baseUrl }, ctx);
+    }
+    let payload = {
+      model: modelId,
+      stream: false,
+      messages: [{ role: "user", content: cmd.message }],
+    };
+    for (const fn of handlers.get("before_provider_request") ?? []) {
+      const next = fn({ payload, baseUrl }, ctx);
+      if (next && typeof next === "object") {
+        payload = next;
+      }
+    }
+    const resp = await fetch(baseUrl + "/chat/completions", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const body = await resp.json();
+    const reply = body.reply ?? "{\"answer\":\"ok\"}";
+    emit({ type: "agent_start" });
+    emit({ type: "message_start", message: { role: "assistant" } });
+    emit({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: reply },
+    });
+    emit({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider,
+        model: modelId,
+        stopReason: "stop",
+        content: [{ type: "text", text: reply }],
+        usage: { input: 64, output: 12, cacheRead: 0, cacheWrite: 0 },
+      },
+    });
+    emit({ type: "agent_end" });
+    emit({ type: "agent_settled", aborted: false });
+  }
+}
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrapperPath := filepath.Join(dir, "pi-stub.sh")
+	wrapper := fmt.Sprintf("#!/bin/sh\nexec %q %q \"$@\"\n", nodeBin, scriptPath)
+	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return wrapperPath
+}
+
+func TestModelInvokerPiOneShotLocalOMLXSamplingAndCloudGuardLoopback(t *testing.T) {
+	t.Parallel()
+
+	capturedCh := make(chan piCapturedHTTPRequest, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if r.URL.Path != "/v1/chat/completions" || json.NewDecoder(r.Body).Decode(&body) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		capturedCh <- piCapturedHTTPRequest{Body: body, Headers: r.Header.Clone()}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"reply":"{\"answer\":\"ok\"}"}`))
+	}))
+	defer server.Close()
+
+	stubBin := writePiRPCHttpCaptureStub(t, server.URL)
+	root := t.TempDir()
+	agentDir := filepath.Join(root, "agent")
+	if err := os.MkdirAll(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B"}]},"localmodels-byok":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"gpt-4o"},{"id":"claude-3-5-sonnet-20241022"}]}}}`, server.URL+"/v1", server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	invoker := ModelInvoker{
+		TempBase:      root,
+		StableWorkDir: t.TempDir(),
+		Lookup: func(_ context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			return ModelInvokeRuntime{
+				ExecutablePath: stubBin,
+				Environment: map[string]string{
+					"HOME":                root,
+					"PI_CODING_AGENT_DIR": agentDir,
+					"PATH":                os.Getenv("PATH"),
+				},
+			}, runtimeType == "pi", nil
+		},
+	}
+
+	schema := json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}`)
+
+	// 1. Local oMLX Qwen3.6 fast path emits all extended samplers + json_schema + cache-store header.
+	resFast := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return structured JSON.",
+		Input:              "Summarize.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resFast.Outcome != ModelInvokeCompleted {
+		t.Fatalf("local oMLX fast invoke = %+v", resFast)
+	}
+	reqFast := <-capturedCh
+	if reqFast.Body["temperature"] != 0.7 ||
+		reqFast.Body["top_p"] != 0.8 ||
+		reqFast.Body["top_k"] != float64(20) ||
+		reqFast.Body["min_p"] != 0.0 ||
+		reqFast.Body["presence_penalty"] != 0.5 ||
+		reqFast.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("local oMLX fast body missing extended samplers: %+v", reqFast.Body)
+	}
+	rf, _ := reqFast.Body["response_format"].(map[string]any)
+	if rf["type"] != "json_schema" {
+		t.Fatalf("local oMLX fast body lost json_schema response_format: %+v", reqFast.Body)
+	}
+	if reqFast.Headers.Get("X-oMLX-Cache-Store") != "off" {
+		t.Fatalf("local oMLX one-shot missing X-oMLX-Cache-Store: off header: %+v", reqFast.Headers)
+	}
+
+	// 2. Local oMLX Qwen3.6 think path emits think samplers + explicit reasoning_budget field.
+	resThink := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:             "pi",
+		Model:                   "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:             "omlx",
+		Mode:                    ModelInvokeText,
+		ReasoningEffort:         "medium",
+		PiReasoningBudgetTokens: 256,
+		PiReasoningBudgetField:  "reasoning_budget",
+		Input:                   "Reason briefly.",
+		Timeout:                 15 * time.Second,
+	})
+	if resThink.Outcome != ModelInvokeCompleted {
+		t.Fatalf("local oMLX think invoke = %+v", resThink)
+	}
+	reqThink := <-capturedCh
+	if reqThink.Body["temperature"] != 0.6 ||
+		reqThink.Body["top_p"] != 0.95 ||
+		reqThink.Body["top_k"] != float64(20) ||
+		reqThink.Body["min_p"] != 0.0 ||
+		reqThink.Body["presence_penalty"] != 0.0 ||
+		reqThink.Body["repetition_penalty"] != 1.0 ||
+		reqThink.Body["reasoning_budget"] != float64(256) {
+		t.Fatalf("local oMLX think body mismatch: %+v", reqThink.Body)
+	}
+
+	// 3. Cloud/BYOK models (gpt-4o, claude-3-5-sonnet) NEVER receive local-only samplers even if LocalEngine is set.
+	temp := 0.6
+	topP := 0.9
+	topK := 20
+	minP := 0.05
+	for _, cloudModel := range []string{
+		"localmodels-byok/gpt-4o",
+		"localmodels-byok/claude-3-5-sonnet-20241022",
+	} {
+		resCloud := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:     "pi",
+			Model:           cloudModel,
+			LocalEngine:     "omlx",
+			Mode:            ModelInvokeText,
+			ReasoningEffort: "none",
+			Temperature:     &temp,
+			TopP:            &topP,
+			TopK:            &topK,
+			MinP:            &minP,
+			Input:           "Hello cloud.",
+			Timeout:         15 * time.Second,
+		})
+		if resCloud.Outcome != ModelInvokeCompleted {
+			t.Fatalf("cloud %s invoke = %+v", cloudModel, resCloud)
+		}
+		reqCloud := <-capturedCh
+		for _, forbidden := range []string{"top_k", "min_p", "presence_penalty", "repetition_penalty"} {
+			if _, leaked := reqCloud.Body[forbidden]; leaked {
+				t.Fatalf("cloud %s leaked local-only sampler %q: %+v", cloudModel, forbidden, reqCloud.Body)
+			}
+		}
+		if reqCloud.Headers.Get("X-oMLX-Cache-Store") != "" {
+			t.Fatalf("cloud %s leaked X-oMLX-Cache-Store header: %+v", cloudModel, reqCloud.Headers)
+		}
+		if strings.Contains(cloudModel, "claude") {
+			if _, hasTopP := reqCloud.Body["top_p"]; hasTopP {
+				t.Fatalf("claude payload paired temperature and top_p: %+v", reqCloud.Body)
+			}
+		}
+	}
+}
+
+func TestModelInvokerPiOneShotSavedSamplingAndByokPrefixRealCLI(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture launches the POSIX pnpm Pi shim")
+	}
+	pi, err := filepath.Abs("../../../node_modules/.bin/pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pi); err != nil {
+		t.Skip("install Computer's pinned Pi with pnpm install to run the real Pi CLI fixture")
+	}
+	root := t.TempDir()
+	capturedCh := make(chan piCapturedHTTPRequest, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body map[string]any
+		if req.URL.Path != "/v1/chat/completions" || json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Error("unexpected Pi model request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		capturedCh <- piCapturedHTTPRequest{Body: body, Headers: req.Header.Clone()}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, `data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"Qwen3.6-35B-A3B","choices":[{"index":0,"delta":{"role":"assistant","content":"{\"answer\":\"ok\"}"},"finish_reason":null}]}
+
+data: {"id":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+
+	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B","samplingParams":{"temperature":0.17,"top_p":0.83,"top_k":13},"samplingParamsByThinkingLevel":{"off":{"top_k":11}},"contextWindow":65536,"maxTokens":8192},{"id":"Qwen3.6-FullSaved","samplingParams":{"temperature":0.17,"top_p":0.83,"top_k":13,"min_p":0.1,"presence_penalty":0.25,"repetition_penalty":1.3},"samplingParamsByThinkingLevel":{"off":{"top_k":11}},"contextWindow":65536,"maxTokens":8192},{"id":"localmodels-byok-Qwen3.6","contextWindow":65536,"maxTokens":8192}]}}}`, server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(root, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"defaultProvider":"localmodels-lib-omlx-qwen36","defaultModel":"Qwen3.6-35B-A3B"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stableWorkDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoker := ModelInvoker{
+		TempBase:      root,
+		StableWorkDir: stableWorkDir,
+		Lookup: func(_ context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			return ModelInvokeRuntime{
+				ExecutablePath: pi,
+				Environment:    map[string]string{"HOME": root, "PI_CODING_AGENT_DIR": root, "PATH": os.Getenv("PATH")},
+			}, runtimeType == "pi", nil
+		},
+	}
+
+	schema := json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}`)
+
+	// 1. All six saved values survive intact over family defaults.
+	resFullSaved := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-FullSaved",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resFullSaved.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi one-shot full-saved invoke = %+v", resFullSaved)
+	}
+	reqFullSaved := <-capturedCh
+	if reqFullSaved.Body["temperature"] != 0.17 ||
+		reqFullSaved.Body["top_p"] != 0.83 ||
+		reqFullSaved.Body["top_k"] != float64(11) ||
+		reqFullSaved.Body["min_p"] != 0.1 ||
+		reqFullSaved.Body["presence_penalty"] != 0.25 ||
+		reqFullSaved.Body["repetition_penalty"] != 1.3 {
+		t.Fatalf("real Pi one-shot full saved sampling overwritten: %+v", reqFullSaved.Body)
+	}
+
+	// 2. Partial saved overrides survive while unset extended samplers receive profile defaults.
+	resSaved := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resSaved.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi one-shot partial-saved invoke = %+v", resSaved)
+	}
+	reqSaved := <-capturedCh
+	if reqSaved.Body["temperature"] != 0.17 ||
+		reqSaved.Body["top_p"] != 0.83 ||
+		reqSaved.Body["top_k"] != float64(11) ||
+		reqSaved.Body["min_p"] != 0.0 ||
+		reqSaved.Body["presence_penalty"] != 0.5 ||
+		reqSaved.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi one-shot partial saved sampling mismatch: %+v", reqSaved.Body)
+	}
+
+	// 3. Explicit call option overrides saved setting without disturbing other saved/default fields.
+	explicitTopP := 0.55
+	resExplicit := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		TopP:               &explicitTopP,
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resExplicit.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi one-shot explicit override invoke = %+v", resExplicit)
+	}
+	reqExplicit := <-capturedCh
+	if reqExplicit.Body["temperature"] != 0.17 ||
+		reqExplicit.Body["top_p"] != 0.55 ||
+		reqExplicit.Body["top_k"] != float64(11) ||
+		reqExplicit.Body["min_p"] != 0.0 ||
+		reqExplicit.Body["presence_penalty"] != 0.5 ||
+		reqExplicit.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi one-shot explicit override mismatch: %+v", reqExplicit.Body)
+	}
+
+	// 4. Local model whose model-ID starts with "localmodels-byok-" retains oMLX sampling.
+	resByokPrefix := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/localmodels-byok-Qwen3.6",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resByokPrefix.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi one-shot localmodels-byok-* model invoke = %+v", resByokPrefix)
+	}
+	reqByokPrefix := <-capturedCh
+	if reqByokPrefix.Body["temperature"] != 0.7 ||
+		reqByokPrefix.Body["top_p"] != 0.8 ||
+		reqByokPrefix.Body["top_k"] != float64(20) ||
+		reqByokPrefix.Body["min_p"] != 0.0 ||
+		reqByokPrefix.Body["presence_penalty"] != 0.5 ||
+		reqByokPrefix.Body["repetition_penalty"] != 1.0 {
+		t.Fatalf("real Pi one-shot localmodels-byok-* local model omitted samplers: %+v", reqByokPrefix.Body)
+	}
+}
+
+func TestModelInvokerPiLocalOMLXSamplingAndCloudGuardRealCLI(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture launches the POSIX pnpm Pi shim")
+	}
+	pi, err := filepath.Abs("../../../node_modules/.bin/pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(pi); err != nil {
+		t.Skip("install Computer's pinned Pi with pnpm install to run the real Pi CLI fixture")
+	}
+	root := t.TempDir()
+	capturedCh := make(chan piCapturedHTTPRequest, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body map[string]any
+		if req.URL.Path != "/v1/chat/completions" || json.NewDecoder(req.Body).Decode(&body) != nil {
+			t.Error("unexpected Pi model request")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		capturedCh <- piCapturedHTTPRequest{Body: body, Headers: req.Header.Clone()}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, `data: {"id":"test","object":"chat.completion.chunk","created":1,"model":"Qwen3.6-35B-A3B","choices":[{"index":0,"delta":{"role":"assistant","content":"{\"answer\":\"ok\"}"},"finish_reason":null}]}
+
+data: {"id":"test","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+`)
+	}))
+	defer server.Close()
+
+	modelsJSON := fmt.Sprintf(`{"providers":{"localmodels-lib-omlx-qwen36":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"Qwen3.6-35B-A3B","contextWindow":65536,"maxTokens":8192},{"id":"localmodels-byok-lab/Qwen3.6-35B-A3B","contextWindow":65536,"maxTokens":8192}]},"localmodels-byok":{"baseUrl":%q,"api":"openai-completions","apiKey":"fixture","models":[{"id":"gpt-4o","contextWindow":128000,"maxTokens":4096},{"id":"claude-3-5-sonnet-20241022","contextWindow":200000,"maxTokens":4096}]}}}`, server.URL+"/v1", server.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(root, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"defaultProvider":"localmodels-byok","defaultModel":"gpt-4o"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stableWorkDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoker := ModelInvoker{
+		TempBase:      root,
+		StableWorkDir: stableWorkDir,
+		Lookup: func(_ context.Context, runtimeType string) (ModelInvokeRuntime, bool, error) {
+			return ModelInvokeRuntime{
+				ExecutablePath: pi,
+				Environment:    map[string]string{"HOME": root, "PI_CODING_AGENT_DIR": root, "PATH": os.Getenv("PATH")},
+			}, runtimeType == "pi", nil
+		},
+	}
+
+	schema := json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}`)
+	for _, localSelector := range []string{
+		"localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		"localmodels-lib-omlx-qwen36/localmodels-byok-lab/Qwen3.6-35B-A3B",
+	} {
+		resLocal := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:        "pi",
+			Model:              localSelector,
+			LocalEngine:        "omlx",
+			Mode:               ModelInvokeStructured,
+			ReasoningEffort:    "none",
+			Instructions:       "Return JSON.",
+			Input:              "Say ok.",
+			OutputSchema:       schema,
+			PiNativeJSONSchema: true,
+			Timeout:            15 * time.Second,
+		})
+		if resLocal.Outcome != ModelInvokeCompleted {
+			t.Fatalf("real Pi local oMLX %s invoke = %+v", localSelector, resLocal)
+		}
+		reqLocal := <-capturedCh
+		if reqLocal.Body["temperature"] != 0.7 ||
+			reqLocal.Body["top_p"] != 0.8 ||
+			reqLocal.Body["top_k"] != float64(20) ||
+			reqLocal.Body["min_p"] != 0.0 ||
+			reqLocal.Body["presence_penalty"] != 0.5 ||
+			reqLocal.Body["repetition_penalty"] != 1.0 {
+			t.Fatalf("real Pi local oMLX %s body missing extended samplers: %+v", localSelector, reqLocal.Body)
+		}
+		rf, _ := reqLocal.Body["response_format"].(map[string]any)
+		if rf["type"] != "json_schema" {
+			t.Fatalf("real Pi local oMLX %s body missing json_schema: %+v", localSelector, reqLocal.Body)
+		}
+	}
+
+	// Empty model with an oMLX engine hint while Pi defaults to BYOK GPT-4o must
+	// not inject generic family defaults onto the cloud default model.
+	resEmptyDefault := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       schema,
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resEmptyDefault.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi empty-model BYOK default invoke = %+v", resEmptyDefault)
+	}
+	reqEmptyDefault := <-capturedCh
+	for _, forbidden := range []string{"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty"} {
+		if _, leaked := reqEmptyDefault.Body[forbidden]; leaked {
+			t.Fatalf("real Pi empty-model BYOK default leaked %q: %+v", forbidden, reqEmptyDefault.Body)
+		}
+	}
+
+	// Malformed native JSON schemas (empty, whitespace-only, non-JSON
+	// surrounding whitespace, invalid UTF-8) fail cleanly before serialization
+	// or spawn on both local and BYOK models.
+	for _, targetModel := range []string{
+		"localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		"localmodels-byok/gpt-4o",
+	} {
+		for _, badSchema := range []json.RawMessage{
+			nil,
+			json.RawMessage(""),
+			json.RawMessage(" \r\n\t "),
+			json.RawMessage(`{"type":`),
+			json.RawMessage("\f{}"),
+			json.RawMessage("{}\v"),
+			json.RawMessage("\u00a0{}"),
+			json.RawMessage("{\"type\":\"object\",\"title\":\"\xff\"}"),
+		} {
+			resBadSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
+				RuntimeType:        "pi",
+				Model:              targetModel,
+				LocalEngine:        "omlx",
+				Mode:               ModelInvokeStructured,
+				ReasoningEffort:    "none",
+				Instructions:       "Return JSON.",
+				Input:              "Say ok.",
+				OutputSchema:       badSchema,
+				PiNativeJSONSchema: true,
+				Timeout:            15 * time.Second,
+			})
+			if resBadSchema.Outcome != ModelInvokeFailed || resBadSchema.Reason != "Pi native output schema is invalid" {
+				t.Fatalf("malformed native schema %q on %s invoke = %+v", string(badSchema), targetModel, resBadSchema)
+			}
+		}
+	}
+
+	// RFC 8259 whitespace-padded valid JSON object succeeds and emits response_format.
+	resPaddedSchema := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeStructured,
+		ReasoningEffort:    "none",
+		Instructions:       "Return JSON.",
+		Input:              "Say ok.",
+		OutputSchema:       json.RawMessage(" \r\n\t {\"type\":\"object\"}\n "),
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resPaddedSchema.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi padded native schema invoke = %+v", resPaddedSchema)
+	}
+	reqPaddedSchema := <-capturedCh
+	rfPadded, _ := reqPaddedSchema.Body["response_format"].(map[string]any)
+	if rfPadded["type"] != "json_schema" {
+		t.Fatalf("real Pi padded native schema missing json_schema: %+v", reqPaddedSchema.Body)
+	}
+
+	// Plain-text calls remain valid even when capability flag PiNativeJSONSchema is set.
+	resTextWithCap := invoker.Invoke(t.Context(), ModelInvokeRequest{
+		RuntimeType:        "pi",
+		Model:              "localmodels-lib-omlx-qwen36/Qwen3.6-35B-A3B",
+		LocalEngine:        "omlx",
+		Mode:               ModelInvokeText,
+		ReasoningEffort:    "none",
+		Input:              "Plain text turn.",
+		PiNativeJSONSchema: true,
+		Timeout:            15 * time.Second,
+	})
+	if resTextWithCap.Outcome != ModelInvokeCompleted {
+		t.Fatalf("real Pi text call with PiNativeJSONSchema capability = %+v", resTextWithCap)
+	}
+	reqTextWithCap := <-capturedCh
+	if _, hasRF := reqTextWithCap.Body["response_format"]; hasRF {
+		t.Fatalf("real Pi text call unexpectedly sent response_format: %+v", reqTextWithCap.Body)
+	}
+
+	for _, cloudModel := range []string{
+		"localmodels-byok/gpt-4o",
+		"localmodels-byok/claude-3-5-sonnet-20241022",
+	} {
+		resCloud := invoker.Invoke(t.Context(), ModelInvokeRequest{
+			RuntimeType:     "pi",
+			Model:           cloudModel,
+			LocalEngine:     "omlx",
+			Mode:            ModelInvokeText,
+			ReasoningEffort: "none",
+			Input:           "Say ok.",
+			Timeout:         15 * time.Second,
+		})
+		if resCloud.Outcome != ModelInvokeCompleted {
+			t.Fatalf("real Pi cloud %s invoke = %+v", cloudModel, resCloud)
+		}
+		reqCloud := <-capturedCh
+		for _, forbidden := range []string{"temperature", "top_p", "top_k", "min_p", "presence_penalty", "repetition_penalty"} {
+			if _, leaked := reqCloud.Body[forbidden]; leaked {
+				t.Fatalf("real Pi cloud %s leaked sampler %q: %+v", cloudModel, forbidden, reqCloud.Body)
+			}
+		}
+	}
+}

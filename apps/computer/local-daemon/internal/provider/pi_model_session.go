@@ -32,8 +32,15 @@ func (m ModelInvoker) piSessionInvoke(
 		(request.Mode != ModelInvokeStructured && request.Mode != ModelInvokeText) {
 		return ModelInvokeResult{}, false
 	}
-	if request.Mode == ModelInvokeStructured && len(bytes.TrimSpace(request.OutputSchema)) == 0 {
-		return ModelInvokeResult{}, false
+	nativeJSONSchema := request.Mode == ModelInvokeStructured && request.PiNativeJSONSchema
+	if request.Mode == ModelInvokeStructured {
+		if nativeJSONSchema {
+			if err := native.ValidatePiNativeOutputSchema(request.OutputSchema); err != nil {
+				return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Pi native output schema is invalid"}, true
+			}
+		} else if len(bytes.TrimSpace(request.OutputSchema)) == 0 {
+			return ModelInvokeResult{}, false
+		}
 	}
 	scratch := filepath.Join(sessions.Root, "tmp")
 	for _, directory := range []string{sessions.Root, scratch} {
@@ -56,7 +63,7 @@ func (m ModelInvoker) piSessionInvoke(
 	prompt := request.Input
 	if request.Mode == ModelInvokeStructured {
 		schema = request.OutputSchema
-		if !request.PiNativeJSONSchema {
+		if !nativeJSONSchema {
 			// Place the schema contract once in the KV-cached system
 			// instructions rather than repeating raw JSON Schema at the end of
 			// every user turn, where smaller models often echo the schema back.
@@ -82,9 +89,15 @@ func (m ModelInvoker) piSessionInvoke(
 		Instructions:              instructions,
 		Input:                     prompt,
 		OutputSchema:              schema,
-		PiNativeJSONSchema:        request.PiNativeJSONSchema,
+		PiNativeJSONSchema:        nativeJSONSchema,
 		PiReasoningBudgetTokens:   request.PiReasoningBudgetTokens,
+		PiReasoningBudgetField:    request.PiReasoningBudgetField,
 		Temperature:               request.Temperature,
+		TopP:                      request.TopP,
+		TopK:                      request.TopK,
+		MinP:                      request.MinP,
+		PresencePenalty:           request.PresencePenalty,
+		RepetitionPenalty:         request.RepetitionPenalty,
 		MaxTokens:                 request.MaxTokens,
 		PiDisableThinking:         request.PiDisableThinking,
 		Effort:                    request.ReasoningEffort,
