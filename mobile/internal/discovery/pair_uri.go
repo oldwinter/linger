@@ -765,6 +765,9 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 	if p.Version == 0 {
 		p.Version = CompanionProtocolVersion
 	}
+	if p.Version != CompanionProtocolVersion {
+		return "", fmt.Errorf("discovery: unsupported relay pairing version %d", p.Version)
+	}
 	if containsUnsafeChars(p.HostKey) ||
 		containsUnsafeChars(p.Invite) ||
 		containsUnsafeChars(p.Name) ||
@@ -777,7 +780,8 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 		return "", fmt.Errorf("discovery: invalid host_key: %w", err)
 	}
 	p.HostKey = relaytransport.EncodeKey(pub)
-	if strings.TrimSpace(p.Invite) == "" || !isSafeToken(p.Invite) {
+	p.Invite = strings.TrimSpace(p.Invite)
+	if p.Invite == "" || len(p.Invite) > 256 || !isSafeToken(p.Invite) {
 		return "", errors.New("discovery: invalid relay pairing invite")
 	}
 	if len(p.Relays) > 0 {
@@ -871,6 +875,9 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 	}).String()
 	if len(formatted) > MaxPairingURILength {
 		return "", fmt.Errorf("discovery: formatted relay pairing URI length %d exceeds max %d bytes", len(formatted), MaxPairingURILength)
+	}
+	if _, err := ParseRelayPairingURI(formatted); err != nil {
+		return "", fmt.Errorf("discovery: formatted relay pairing URI failed validation: %w", err)
 	}
 	return formatted, nil
 }

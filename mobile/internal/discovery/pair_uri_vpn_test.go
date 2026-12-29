@@ -930,3 +930,83 @@ func TestFormatAndParseLargeFourRelayPairingURIRoundTrip(t *testing.T) {
 		t.Fatalf("expected FormatRelayPairingURI to reject oversized URI (got len=%d)", len(oversizedURI))
 	}
 }
+
+func TestFormatRelayPairingURIRejectsUnparseableInviteAndVersion(t *testing.T) {
+	t.Parallel()
+
+	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(0x40 + i)
+	}
+	hostKey := relaytransport.EncodeKey(keyBytes)
+
+	basePayload := func() RelayPairingPayload {
+		return RelayPairingPayload{
+			Version: 1,
+			Name:    "Studio Mac",
+			HostKey: hostKey,
+			Invite:  "inv_valid_01",
+			Relay:   "wss://relay.example.com/ws",
+		}
+	}
+
+	// Version 0 defaults to CompanionProtocolVersion (1) and round-trips cleanly.
+	pZero := basePayload()
+	pZero.Version = 0
+	uriZero, err := FormatRelayPairingURI(pZero)
+	if err != nil {
+		t.Fatalf("FormatRelayPairingURI(Version=0) unexpected error: %v", err)
+	}
+	parsedZero, err := ParseRelayPairingURI(uriZero)
+	if err != nil || parsedZero.Version != CompanionProtocolVersion {
+		t.Fatalf("ParseRelayPairingURI(Version=0) = %+v, err=%v", parsedZero, err)
+	}
+
+	// Invite at exact 256-byte cap succeeds and round-trips cleanly.
+	pMaxInvite := basePayload()
+	pMaxInvite.Invite = strings.Repeat("a", 256)
+	uriMaxInvite, err := FormatRelayPairingURI(pMaxInvite)
+	if err != nil {
+		t.Fatalf("FormatRelayPairingURI(256B invite) unexpected error: %v", err)
+	}
+	parsedMaxInvite, err := ParseRelayPairingURI(uriMaxInvite)
+	if err != nil || parsedMaxInvite.Invite != pMaxInvite.Invite {
+		t.Fatalf("ParseRelayPairingURI(256B invite) mismatch: len=%d err=%v", len(parsedMaxInvite.Invite), err)
+	}
+
+	// Unsupported versions and >256-byte invite must fail closed before emitting a URI.
+	rejectCases := []struct {
+		name   string
+		mutate func(*RelayPairingPayload)
+	}{
+		{
+			name: "version_2_rejected",
+			mutate: func(p *RelayPairingPayload) {
+				p.Version = 2
+			},
+		},
+		{
+			name: "version_negative_rejected",
+			mutate: func(p *RelayPairingPayload) {
+				p.Version = -1
+			},
+		},
+		{
+			name: "invite_257_bytes_rejected",
+			mutate: func(p *RelayPairingPayload) {
+				p.Invite = strings.Repeat("a", 257)
+			},
+		},
+	}
+	for _, tc := range rejectCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := basePayload()
+			tc.mutate(&p)
+			if uri, err := FormatRelayPairingURI(p); err == nil {
+				t.Fatalf("FormatRelayPairingURI(%s) unexpectedly succeeded with %q", tc.name, uri)
+			}
+		})
+	}
+}

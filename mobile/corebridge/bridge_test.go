@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -504,5 +505,108 @@ func TestQRDecodeGrayAndImageActions(t *testing.T) {
 	ctrl := classifyQRPayload("lingerx://pair?code=123456\ninjected")
 	if !ctrl.Found || ctrl.IsPairingURI || ctrl.Text != "" || ctrl.Error == "" {
 		t.Fatalf("expected control-char payload sanitized, got %+v", ctrl)
+	}
+}
+
+func TestLifecycleOpenUrlAcceptsFourRelayPairURIAndRejectsOversized(t *testing.T) {
+	t.Parallel()
+
+	rawCorpus, err := os.ReadFile(filepath.Join("..", "testdata", "pair_uri_parity_corpus.json"))
+	if err != nil {
+		t.Fatalf("read parity corpus: %v", err)
+	}
+	var corpus struct {
+		Cases []struct {
+			ID  string `json:"id"`
+			URI string `json:"uri"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(rawCorpus, &corpus); err != nil {
+		t.Fatalf("unmarshal parity corpus: %v", err)
+	}
+	var fourRelayURI string
+	for _, c := range corpus.Cases {
+		if c.ID == "relay_accept_four_relays_pinned_d_gt_2048_le_4096" {
+			fourRelayURI = c.URI
+			break
+		}
+	}
+	if fourRelayURI == "" {
+		t.Fatal("missing relay_accept_four_relays_pinned_d_gt_2048_le_4096 in parity corpus")
+	}
+	if len(fourRelayURI) != 2121 || len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")) != 2104 {
+		t.Fatalf("unexpected corpus 4-relay URI length=%d d=%d", len(fourRelayURI), len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")))
+	}
+
+	host := newFakeHostBridge()
+	cfg, _ := json.Marshal(StartConfig{
+		DataDir:    t.TempDir(),
+		CacheDir:   t.TempDir(),
+		AppVersion: "0.4.0",
+		Platform:   "android",
+		Locale:     "en-US",
+	})
+	rt, err := StartWithOptions(cfg, host, StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = rt.Stop() }()
+
+	openURL := func(id, rawURL string) (ActionResponse, map[string]any, error) {
+		payload, _ := json.Marshal(map[string]string{"url": rawURL})
+		req, _ := json.Marshal(ActionRequest{
+			ID:      id,
+			Type:    "lifecycle.openUrl",
+			Payload: payload,
+		})
+		respBytes, dErr := rt.Dispatch(req)
+		var env struct {
+			ActionResponse
+			Data map[string]any `json:"data"`
+		}
+		if uErr := json.Unmarshal(respBytes, &env); uErr != nil {
+			t.Fatalf("unmarshal openUrl response (%s): %v", string(respBytes), uErr)
+		}
+		return env.ActionResponse, env.Data, dErr
+	}
+
+	// 1. Valid 2,121-byte 4-relay URI (d=2,104 bytes) dispatches cleanly and queues pending pair URI.
+	env, data, dErr := openURL("pair_4relays", fourRelayURI)
+	if dErr != nil || !env.OK || env.Code != "" {
+		t.Fatalf("lifecycle.openUrl(4-relay 2121B) failed: env=%+v err=%v", env, dErr)
+	}
+	if data["kind"] != "pair" || data["raw_uri"] != fourRelayURI {
+		t.Fatalf("lifecycle.openUrl(4-relay 2121B) unexpected data: %+v", data)
+	}
+	consumeResp, cErr := rt.Dispatch([]byte(`{"id":"consume_pair","type":"lifecycle.consumePendingPairUri"}`))
+	if cErr != nil {
+		t.Fatalf("lifecycle.consumePendingPairUri failed: %v", cErr)
+	}
+	var consumeEnv struct {
+		ActionResponse
+		Data struct {
+			URI string `json:"uri"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(consumeResp, &consumeEnv); err != nil {
+		t.Fatalf("unmarshal consumePendingPairUri: %v", err)
+	}
+	if !consumeEnv.OK || consumeEnv.Data.URI != fourRelayURI {
+		t.Fatalf("consumePendingPairUri = %+v, want pending 4-relay URI", consumeEnv)
+	}
+
+	// 2. Oversized pair d (>4096B total) and non-pair >2048B query values still fail closed with INVALID_DEEP_LINK.
+	for _, tc := range []struct {
+		id  string
+		url string
+	}{
+		{id: "pair_over_4096", url: "lingerx://pair?d=" + strings.Repeat("a", 4080)},
+		{id: "pair_other_over_2048", url: "lingerx://pair?code=123456&name=" + strings.Repeat("a", 2049)},
+		{id: "talk_over_2048", url: "lingerx://talk?utterance=" + strings.Repeat("a", 2049)},
+	} {
+		badEnv, _, badErr := openURL(tc.id, tc.url)
+		if badErr == nil || badEnv.OK || badEnv.Code != "INVALID_DEEP_LINK" {
+			t.Fatalf("lifecycle.openUrl(%s) expected INVALID_DEEP_LINK, got env=%+v err=%v", tc.id, badEnv, badErr)
+		}
 	}
 }

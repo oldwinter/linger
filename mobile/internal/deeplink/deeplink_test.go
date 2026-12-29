@@ -1,8 +1,11 @@
 package deeplink_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -467,6 +470,114 @@ func TestParseFailClosedEdgeCasesAndErrorReasons(t *testing.T) {
 			}
 			if key := deeplink.ErrorI18nKey(err); key != tc.wantKey {
 				t.Fatalf("Parse(%q) i18n key = %q, want %q", tc.raw, key, tc.wantKey)
+			}
+		})
+	}
+}
+
+func TestParsePairDataQueryValueBudget(t *testing.T) {
+	t.Parallel()
+
+	// Verify exact 2,121-byte 4-relay corpus URI (d=2,104 bytes) is accepted.
+	rawCorpus, err := os.ReadFile(filepath.Join("..", "..", "testdata", "pair_uri_parity_corpus.json"))
+	if err != nil {
+		t.Fatalf("read parity corpus: %v", err)
+	}
+	var corpus struct {
+		Cases []struct {
+			ID  string `json:"id"`
+			URI string `json:"uri"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(rawCorpus, &corpus); err != nil {
+		t.Fatalf("unmarshal parity corpus: %v", err)
+	}
+	var fourRelayURI string
+	for _, c := range corpus.Cases {
+		if c.ID == "relay_accept_four_relays_pinned_d_gt_2048_le_4096" {
+			fourRelayURI = c.URI
+			break
+		}
+	}
+	if fourRelayURI == "" {
+		t.Fatal("missing relay_accept_four_relays_pinned_d_gt_2048_le_4096 in parity corpus")
+	}
+	if len(fourRelayURI) != 2121 || len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")) != 2104 {
+		t.Fatalf("unexpected corpus 4-relay URI length=%d d=%d", len(fourRelayURI), len(strings.TrimPrefix(fourRelayURI, "lingerx://pair?d=")))
+	}
+
+	accepted := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "pair_d_2104_synthetic",
+			raw:  "lingerx://pair?d=" + strings.Repeat("a", 2104),
+		},
+		{
+			name: "pair_d_2104_corpus_four_relays",
+			raw:  fourRelayURI,
+		},
+		{
+			name: "pair_d_4079_exact_max_uri_len",
+			raw:  "lingerx://pair?d=" + strings.Repeat("b", deeplink.MaxURILength-len("lingerx://pair?d=")),
+		},
+	}
+	for _, tc := range accepted {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, parseErr := deeplink.Parse(tc.raw)
+			if parseErr != nil {
+				t.Fatalf("Parse(%s, len=%d) unexpected error: %v", tc.name, len(tc.raw), parseErr)
+			}
+			if got.Kind != deeplink.KindPair || got.RawURI != tc.raw {
+				t.Fatalf("Parse(%s) = %+v, want KindPair and unchanged RawURI", tc.name, got)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name       string
+		raw        string
+		wantReason deeplink.Reason
+	}{
+		{
+			name:       "pair_d_4080_exceeds_max_uri_len",
+			raw:        "lingerx://pair?d=" + strings.Repeat("a", 4080),
+			wantReason: deeplink.ReasonOversized,
+		},
+		{
+			name:       "pair_uppercase_D_over_2048_rejected",
+			raw:        "lingerx://pair?D=" + strings.Repeat("a", deeplink.MaxQueryValueLength+1),
+			wantReason: deeplink.ReasonOversized,
+		},
+		{
+			name:       "pair_non_d_param_over_2048_rejected",
+			raw:        "lingerx://pair?code=123456&name=" + strings.Repeat("a", deeplink.MaxQueryValueLength+1),
+			wantReason: deeplink.ReasonOversized,
+		},
+		{
+			name:       "non_pair_route_utterance_over_2048_rejected",
+			raw:        "lingerx://talk?utterance=" + strings.Repeat("a", deeplink.MaxQueryValueLength+1),
+			wantReason: deeplink.ReasonOversized,
+		},
+		{
+			name:       "non_pair_route_d_param_over_2048_rejected",
+			raw:        "lingerx://talk?d=" + strings.Repeat("a", deeplink.MaxQueryValueLength+1),
+			wantReason: deeplink.ReasonOversized,
+		},
+	}
+	for _, tc := range rejected {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, parseErr := deeplink.Parse(tc.raw)
+			if parseErr == nil {
+				t.Fatalf("Parse(%s, len=%d) succeeded with %+v, want error", tc.name, len(tc.raw), got)
+			}
+			if reason := deeplink.ErrorReason(parseErr); reason != tc.wantReason {
+				t.Fatalf("Parse(%s) reason = %q, want %q (err=%v)", tc.name, reason, tc.wantReason, parseErr)
 			}
 		})
 	}
