@@ -884,3 +884,196 @@ func TestBridgeStreamText_JSONFallbackStopFilterIdleTimeoutAndPausedDegrade(t *t
 		t.Fatalf("expected BuiltinEngine fallback while paused, got resp=%+v err=%v", fbResp, err)
 	}
 }
+
+func TestBridgeStreamText_OmittedAndAmbiguousContentTypeEnforcesIdleTimeout(t *testing.T) {
+	t.Parallel()
+
+	releaseHandlers := make(chan struct{})
+
+	var mode atomic.Int32
+	var serverCanceled atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"backend": "llama_cpp",
+				"data": []map[string]any{
+					{"id": string(edgemodel.ModelEdgeChat15B), "memory_mb": 512, "status": "loaded"},
+				},
+			})
+			return
+		case "/v1/chat/completions":
+		default:
+			http.NotFound(w, r)
+			return
+		}
+
+		flusher, _ := w.(http.Flusher)
+		switch mode.Load() {
+		case 0:
+			// Omitted Content-Type: write status 200 and flush headers, then send zero body bytes.
+			w.Header().Del("Content-Type")
+			w.WriteHeader(http.StatusOK)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				serverCanceled.Add(1)
+			case <-releaseHandlers:
+			}
+		case 1:
+			// Ambiguous Content-Type with leading whitespace followed by indefinite stall.
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("   \r\n\t"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				serverCanceled.Add(1)
+			case <-releaseHandlers:
+			}
+		case 2:
+			// Omitted Content-Type with runaway non-newline leading whitespace (> 256 KiB).
+			w.Header().Del("Content-Type")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte(" "), edgemodel.MaxBridgeSSELineBytes+16))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case 3:
+			// Omitted Content-Type streaming valid SSE frames.
+			w.Header().Del("Content-Type")
+			w.WriteHeader(http.StatusOK)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"qwen-1.5b\",\"choices\":[{\"delta\":{\"content\":\"Untyped \"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"qwen-1.5b\",\"choices\":[{\"delta\":{\"content\":\"SSE OK\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		case 4:
+			// Omitted Content-Type returning valid non-streaming JSON body.
+			w.Header().Del("Content-Type")
+			w.WriteHeader(http.StatusOK)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = w.Write([]byte("  \n{\"model\":\"qwen-1.5b\",\"choices\":[{\"message\":{\"content\":\"Untyped JSON OK\"}}]}"))
+		}
+	}))
+	defer srv.Close()
+	defer close(releaseHandlers)
+
+	eng, err := edgemodel.NewLocalBridgeEngine(edgemodel.BackendLlamaCpp, srv.URL)
+	if err != nil {
+		t.Fatalf("NewLocalBridgeEngine: %v", err)
+	}
+	defer eng.Close()
+	eng.SetStreamIdleTimeout(80 * time.Millisecond)
+
+	runBounded := func(name string, req edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+		t.Helper()
+		type outcome struct {
+			resp edgemodel.TextResponse
+			err  error
+		}
+		ch := make(chan outcome, 1)
+		go func() {
+			resp, sErr := eng.StreamText(context.Background(), req, nil)
+			ch <- outcome{resp: resp, err: sErr}
+		}()
+		select {
+		case out := <-ch:
+			return out.resp, out.err
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatalf("%s: StreamText hung past configured idle timeout with live context.Background()", name)
+			return edgemodel.TextResponse{}, nil
+		}
+	}
+
+	// 1. Minimal R1 P2 repro: omitted Content-Type + 200 header flush + zero body bytes.
+	mode.Store(0)
+	_, err = runBounded("omitted Content-Type zero bytes", edgemodel.TextRequest{
+		Model:  edgemodel.ModelEdgeChat15B,
+		Prompt: "hang without content-type",
+	})
+	if !errors.Is(err, edgemodel.ErrBridgeStreamIdleTimeout) {
+		t.Fatalf("expected ErrBridgeStreamIdleTimeout on omitted Content-Type hang, got %v", err)
+	}
+
+	// 2. Ambiguous Content-Type ("text/plain") stalling after leading whitespace.
+	mode.Store(1)
+	_, err = runBounded("text/plain leading whitespace hang", edgemodel.TextRequest{
+		Model:  edgemodel.ModelEdgeChat15B,
+		Prompt: "hang after whitespace",
+	})
+	if !errors.Is(err, edgemodel.ErrBridgeStreamIdleTimeout) {
+		t.Fatalf("expected ErrBridgeStreamIdleTimeout after leading whitespace stall, got %v", err)
+	}
+
+	// 3. Omitted Content-Type with DisableStream:true also enforces idle timeout.
+	mode.Store(0)
+	_, err = runBounded("omitted Content-Type DisableStream=true hang", edgemodel.TextRequest{
+		Model:         edgemodel.ModelEdgeChat15B,
+		Prompt:        "hang non-stream without content-type",
+		DisableStream: true,
+	})
+	if !errors.Is(err, edgemodel.ErrBridgeStreamIdleTimeout) {
+		t.Fatalf("expected ErrBridgeStreamIdleTimeout when DisableStream=true, got %v", err)
+	}
+
+	// 4. Omitted Content-Type with runaway non-newline leading spaces fails closed.
+	mode.Store(2)
+	_, err = runBounded("omitted Content-Type runaway leading spaces", edgemodel.TextRequest{
+		Model:  edgemodel.ModelEdgeChat15B,
+		Prompt: "runaway spaces",
+	})
+	if !errors.Is(err, edgemodel.ErrBridgeSSELineTooLarge) {
+		t.Fatalf("expected ErrBridgeSSELineTooLarge on runaway leading spaces, got %v", err)
+	}
+
+	// 5. Omitted Content-Type with valid SSE and valid JSON still succeed cleanly.
+	mode.Store(3)
+	sseResp, err := runBounded("omitted Content-Type valid SSE", edgemodel.TextRequest{
+		Model:  edgemodel.ModelEdgeChat15B,
+		Prompt: "untyped sse",
+	})
+	if err != nil || sseResp.Text != "Untyped SSE OK" {
+		t.Fatalf("expected untyped SSE success, got resp=%+v err=%v", sseResp, err)
+	}
+
+	mode.Store(4)
+	jsonResp, err := runBounded("omitted Content-Type valid JSON", edgemodel.TextRequest{
+		Model:  edgemodel.ModelEdgeChat15B,
+		Prompt: "untyped json",
+	})
+	if err != nil || jsonResp.Text != "Untyped JSON OK" {
+		t.Fatalf("expected untyped JSON success, got resp=%+v err=%v", jsonResp, err)
+	}
+
+	// 6. EdgeModel.StreamText releases 100% of inFlightLeases when omitted-Content-Type bridge idles out.
+	em := edgemodel.New(config.EdgeAIPreferences{
+		Enabled:     true,
+		Backend:     "auto",
+		BridgeURL:   srv.URL,
+		MaxMemoryMB: 1024,
+	})
+	em.SetBridgeEngine(eng)
+	if st := em.ProbeBridge(context.Background()); !st.BridgeReachable {
+		t.Fatalf("expected reachable bridge: %+v", st)
+	}
+	mode.Store(0)
+	_, err = em.StreamText(context.Background(), edgemodel.TextRequest{
+		Model:  edgemodel.ModelEdgeChat15B,
+		Prompt: "edgemodel wrapper omitted content-type hang",
+	}, nil)
+	if !errors.Is(err, edgemodel.ErrBridgeStreamIdleTimeout) {
+		t.Fatalf("expected ErrBridgeStreamIdleTimeout from EdgeModel.StreamText, got %v", err)
+	}
+	if got := em.ReservedMemoryBytes(); got != 0 {
+		t.Fatalf("leaked reserved memory bytes after idle timeout: %d", got)
+	}
+}

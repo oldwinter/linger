@@ -125,25 +125,33 @@ func (e *LocalBridgeEngine) StreamText(ctx context.Context, req TextRequest, onD
 		return TextResponse{}, readBridgeHTTPErrorBounded(cancelReq, "stream", resp.StatusCode, resp.Body, token)
 	}
 
+	bodyReader := newStreamIdleReader(resp.Body, e.currentStreamIdleTimeout(), cancelReq)
+
 	ct := resp.Header.Get("Content-Type")
 	if isJSONContentType(ct) {
-		return e.decodeBridgeChatJSONBounded(ctx, cancelReq, resp.Body, token, stopSeqs, start, onDelta)
+		return e.decodeBridgeChatJSONBounded(ctx, bodyReader, bodyReader, token, stopSeqs, start, onDelta)
 	}
 	if isEventStreamContentType(ct) {
-		return e.consumeBridgeSSE(ctx, cancelReq, resp.Body, token, stopSeqs, start, onDelta)
+		return e.consumeBridgeSSE(ctx, cancelReq, bodyReader, token, stopSeqs, start, onDelta)
 	}
 
 	// Ambiguous or omitted Content-Type (e.g. text/plain from minimalist bridges):
 	// peek the first non-whitespace byte when streaming was requested, or parse JSON
 	// when DisableStream was requested.
 	if !wantStream {
-		return e.decodeBridgeChatJSONBounded(ctx, cancelReq, resp.Body, token, stopSeqs, start, onDelta)
+		return e.decodeBridgeChatJSONBounded(ctx, bodyReader, bodyReader, token, stopSeqs, start, onDelta)
 	}
-	br := bufio.NewReaderSize(resp.Body, sseScannerInitBufBytes)
-	looksJSON, peekErr := sniffLeadingJSONObject(br)
+	br := bufio.NewReaderSize(bodyReader, sseScannerInitBufBytes)
+	looksJSON, sniffedLineBytes, sniffedTotalBytes, peekErr := sniffLeadingJSONObject(br)
 	if peekErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return TextResponse{}, ctxErr
+		}
+		if bodyReader.timedOut() || errors.Is(peekErr, ErrBridgeStreamIdleTimeout) {
+			return TextResponse{}, ErrBridgeStreamIdleTimeout
+		}
+		if errors.Is(peekErr, ErrBridgeSSELineTooLarge) || errors.Is(peekErr, ErrBridgeSSEResponseTooLarge) {
+			return TextResponse{}, peekErr
 		}
 		if errors.Is(peekErr, io.EOF) {
 			return TextResponse{}, ErrBridgeSSEIncomplete
@@ -151,9 +159,9 @@ func (e *LocalBridgeEngine) StreamText(ctx context.Context, req TextRequest, onD
 		return TextResponse{}, redactBridgeError(peekErr, token)
 	}
 	if looksJSON {
-		return e.decodeBridgeChatJSONBounded(ctx, cancelReq, br, token, stopSeqs, start, onDelta)
+		return e.decodeBridgeChatJSONBounded(ctx, bodyReader, br, token, stopSeqs, start, onDelta)
 	}
-	return e.consumeBridgeSSEReader(ctx, cancelReq, br, token, stopSeqs, start, onDelta)
+	return e.consumeBridgeSSEReader(ctx, bodyReader, br, sniffedLineBytes, sniffedTotalBytes, token, stopSeqs, start, onDelta)
 }
 
 func parseMediaType(contentType string) string {
@@ -170,43 +178,103 @@ func isJSONContentType(contentType string) bool {
 	return mt == "application/json" || strings.HasSuffix(mt, "+json")
 }
 
-func sniffLeadingJSONObject(br *bufio.Reader) (bool, error) {
+type streamIdleReader struct {
+	r            io.Reader
+	timeout      time.Duration
+	cancel       context.CancelFunc
+	idleTimedOut atomic.Bool
+}
+
+func newStreamIdleReader(r io.Reader, timeout time.Duration, cancel context.CancelFunc) *streamIdleReader {
+	if existing, ok := r.(*streamIdleReader); ok {
+		return existing
+	}
+	return &streamIdleReader{
+		r:       r,
+		timeout: timeout,
+		cancel:  cancel,
+	}
+}
+
+func (s *streamIdleReader) Read(p []byte) (int, error) {
+	if s.timeout <= 0 || s.cancel == nil {
+		return s.r.Read(p)
+	}
+	timer := time.AfterFunc(s.timeout, func() {
+		s.idleTimedOut.Store(true)
+		s.cancel()
+	})
+	n, err := s.r.Read(p)
+	if !timer.Stop() && err == nil && n == 0 {
+		err = ErrBridgeStreamIdleTimeout
+	}
+	if err != nil && s.idleTimedOut.Load() {
+		return n, ErrBridgeStreamIdleTimeout
+	}
+	return n, err
+}
+
+func (s *streamIdleReader) timedOut() bool {
+	return s != nil && s.idleTimedOut.Load()
+}
+
+func sniffLeadingJSONObject(br *bufio.Reader) (bool, int, int64, error) {
+	var (
+		lineBytes  int
+		totalBytes int64
+	)
 	for {
 		b, err := br.ReadByte()
 		if err != nil {
-			return false, err
+			return false, lineBytes, totalBytes, err
 		}
-		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+		switch b {
+		case ' ', '\t':
+			lineBytes++
+			totalBytes++
+			if lineBytes > MaxBridgeSSELineBytes {
+				return false, lineBytes, totalBytes, ErrBridgeSSELineTooLarge
+			}
+			if totalBytes > MaxBridgeSSETotalBytes {
+				return false, lineBytes, totalBytes, ErrBridgeSSEResponseTooLarge
+			}
+			continue
+		case '\r':
+			lineBytes++
+			totalBytes++
+			if lineBytes > MaxBridgeSSELineBytes+1 {
+				return false, lineBytes, totalBytes, ErrBridgeSSELineTooLarge
+			}
+			if totalBytes > MaxBridgeSSETotalBytes {
+				return false, lineBytes, totalBytes, ErrBridgeSSEResponseTooLarge
+			}
+			continue
+		case '\n':
+			lineBytes = 0
+			totalBytes++
+			if totalBytes > MaxBridgeSSETotalBytes {
+				return false, lineBytes, totalBytes, ErrBridgeSSEResponseTooLarge
+			}
 			continue
 		}
 		if unreadErr := br.UnreadByte(); unreadErr != nil {
-			return false, unreadErr
+			return false, lineBytes, totalBytes, unreadErr
 		}
-		return b == '{', nil
+		return b == '{', lineBytes, totalBytes, nil
 	}
 }
 
 func (e *LocalBridgeEngine) decodeBridgeChatJSONBounded(
 	ctx context.Context,
-	cancelReq context.CancelFunc,
+	idleReader *streamIdleReader,
 	r io.Reader,
 	token string,
 	stopSeqs []string,
 	start time.Time,
 	onDelta TextStreamCallback,
 ) (TextResponse, error) {
-	idleTimeout := e.currentStreamIdleTimeout()
-	var idleTimedOut atomic.Bool
-	var timer *time.Timer
-	if idleTimeout > 0 && cancelReq != nil {
-		timer = time.AfterFunc(idleTimeout, func() {
-			idleTimedOut.Store(true)
-			cancelReq()
-		})
-		defer timer.Stop()
-	}
 	resp, err := e.decodeBridgeChatJSON(ctx, r, token, stopSeqs, start, onDelta)
-	if err != nil && ctx.Err() == nil && idleTimedOut.Load() {
+	if err != nil && ctx.Err() == nil && (idleReader.timedOut() || errors.Is(err, ErrBridgeStreamIdleTimeout)) {
 		return TextResponse{}, ErrBridgeStreamIdleTimeout
 	}
 	return resp, err
@@ -290,37 +358,23 @@ func (e *LocalBridgeEngine) consumeBridgeSSE(
 	start time.Time,
 	onDelta TextStreamCallback,
 ) (TextResponse, error) {
-	br := bufio.NewReaderSize(body, sseScannerInitBufBytes)
-	return e.consumeBridgeSSEReader(ctx, cancelReq, br, token, stopSeqs, start, onDelta)
+	idleReader := newStreamIdleReader(body, e.currentStreamIdleTimeout(), cancelReq)
+	br := bufio.NewReaderSize(idleReader, sseScannerInitBufBytes)
+	return e.consumeBridgeSSEReader(ctx, idleReader, br, 0, 0, token, stopSeqs, start, onDelta)
 }
 
 func (e *LocalBridgeEngine) consumeBridgeSSEReader(
 	ctx context.Context,
-	cancelReq context.CancelFunc,
+	idleReader *streamIdleReader,
 	br *bufio.Reader,
+	initialLineBytes int,
+	initialBytes int64,
 	token string,
 	stopSeqs []string,
 	start time.Time,
 	onDelta TextStreamCallback,
 ) (TextResponse, error) {
 	backend := e.Name()
-	idleTimeout := e.currentStreamIdleTimeout()
-	var (
-		idleTimedOut atomic.Bool
-		idleTimer    *time.Timer
-	)
-	if idleTimeout > 0 && cancelReq != nil {
-		idleTimer = time.AfterFunc(idleTimeout, func() {
-			idleTimedOut.Store(true)
-			cancelReq()
-		})
-		defer idleTimer.Stop()
-	}
-	resetIdle := func() {
-		if idleTimer != nil {
-			idleTimer.Reset(idleTimeout)
-		}
-	}
 
 	var (
 		acc          strings.Builder
@@ -329,7 +383,8 @@ func (e *LocalBridgeEngine) consumeBridgeSSEReader(
 		finishReason string
 		eventType    string
 		dataLines    []string
-		totalBytes   int64
+		lineCarry    = initialLineBytes
+		totalBytes   = initialBytes
 		sawDone      bool
 	)
 
@@ -431,13 +486,12 @@ func (e *LocalBridgeEngine) consumeBridgeSSEReader(
 		if err := ctx.Err(); err != nil {
 			return TextResponse{}, err
 		}
-		resetIdle()
 		lineBytes, eof, readErr := readBoundedSSELine(br, MaxBridgeSSELineBytes)
 		if readErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return TextResponse{}, ctxErr
 			}
-			if idleTimedOut.Load() {
+			if idleReader.timedOut() || errors.Is(readErr, ErrBridgeStreamIdleTimeout) {
 				return TextResponse{}, ErrBridgeStreamIdleTimeout
 			}
 			if errors.Is(readErr, ErrBridgeSSELineTooLarge) {
@@ -446,6 +500,12 @@ func (e *LocalBridgeEngine) consumeBridgeSSEReader(
 			return TextResponse{}, fmt.Errorf("%w: %w", ErrBridgeSSEIncomplete, redactBridgeError(readErr, token))
 		}
 
+		if lineCarry > 0 {
+			if lineCarry+len(lineBytes) > MaxBridgeSSELineBytes {
+				return TextResponse{}, ErrBridgeSSELineTooLarge
+			}
+			lineCarry = 0
+		}
 		totalBytes += int64(len(lineBytes)) + 1
 		if totalBytes > MaxBridgeSSETotalBytes {
 			return TextResponse{}, ErrBridgeSSEResponseTooLarge

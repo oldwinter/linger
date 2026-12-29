@@ -432,3 +432,132 @@ func TestScenariosAndStreaming_ChatTemplatesThinkingStripAndGemmaFolding(t *test
 		t.Fatalf("expected 0 reserved bytes after StreamOfflineEmergency, got %d", got)
 	}
 }
+
+func TestFormatTextRequestPrompt_EmptyOrWhitespaceSystemHistoryNeverPanics(t *testing.T) {
+	t.Parallel()
+
+	t.Run("WhitespaceOnlySystemHistoryWithUserPrompt", func(t *testing.T) {
+		t.Parallel()
+		got := edgemodel.FormatTextRequestPrompt(edgemodel.TextRequest{
+			Prompt:   "hello",
+			Messages: []edgemodel.ChatMessage{{Role: "system", Content: "   "}},
+		}, "")
+		wantMsgs := []edgemodel.ChatMessage{{Role: "user", Content: "hello"}}
+		if !reflect.DeepEqual(got.Messages, wantMsgs) {
+			t.Fatalf("Messages = %+v, want %+v", got.Messages, wantMsgs)
+		}
+		if !strings.Contains(got.Prompt, "hello") {
+			t.Fatalf("expected rendered prompt to include user turn, got %q", got.Prompt)
+		}
+	})
+
+	t.Run("MultipleEmptyAndNULSystemMessagesPreserveFallbackSystemPrompt", func(t *testing.T) {
+		t.Parallel()
+		history := []edgemodel.ChatMessage{
+			{Role: "system", Content: ""},
+			{Role: "system", Content: " \t\r\n "},
+			{Role: "system", Content: "\x00\x00"},
+		}
+		for _, fam := range []string{"qwen", "gemma", "llama3", "phi", "generic"} {
+			got := edgemodel.FormatTextRequestPrompt(edgemodel.TextRequest{
+				ModelFamily:  fam,
+				SystemPrompt: "Trusted system.",
+				Prompt:       "hello",
+				Messages:     history,
+			}, "")
+			if !strings.Contains(got.Prompt, "Trusted system.") || !strings.Contains(got.Prompt, "hello") {
+				t.Fatalf("family %s prompt missing system or user text: %q", fam, got.Prompt)
+			}
+		}
+	})
+
+	t.Run("DirectNormalizeAndEmptyPromptWithWhitespaceSystemHistory", func(t *testing.T) {
+		t.Parallel()
+		for _, sanitize := range []bool{false, true} {
+			msgs := edgemodel.NormalizeChatMessages("", "hello", []edgemodel.ChatMessage{
+				{Role: "system", Content: "   "},
+			}, sanitize)
+			want := []edgemodel.ChatMessage{{Role: "user", Content: "hello"}}
+			if !reflect.DeepEqual(msgs, want) {
+				t.Fatalf("NormalizeChatMessages(sanitize=%v) = %+v, want %+v", sanitize, msgs, want)
+			}
+		}
+
+		emptyPrompt := edgemodel.FormatTextRequestPrompt(edgemodel.TextRequest{
+			ModelFamily: "qwen",
+			Prompt:      "",
+			Messages:    []edgemodel.ChatMessage{{Role: "system", Content: "   "}},
+		}, "")
+		wantEmpty := []edgemodel.ChatMessage{{Role: "user", Content: ""}}
+		if !reflect.DeepEqual(emptyPrompt.Messages, wantEmpty) {
+			t.Fatalf("empty prompt Messages = %+v, want %+v", emptyPrompt.Messages, wantEmpty)
+		}
+	})
+
+	t.Run("EdgeModelGenerateAndStreamWithWhitespaceSystemHistory", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"backend": "mlx_swift",
+					"data": []map[string]any{
+						{"id": string(edgemodel.ModelEdgeChat15B), "memory_mb": 512, "status": "loaded"},
+					},
+				})
+			case "/v1/chat/completions":
+				var payload struct {
+					Messages []edgemodel.ChatMessage `json:"messages"`
+					Stream   bool                    `json:"stream"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if len(payload.Messages) != 1 || payload.Messages[0].Role != "user" || payload.Messages[0].Content != "hello" {
+					http.Error(w, fmt.Sprintf("unexpected messages: %+v", payload.Messages), http.StatusBadRequest)
+					return
+				}
+				if payload.Stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprint(w, "data: {\"model\":\"qwen-1.5b\",\"choices\":[{\"delta\":{\"content\":\"hi there\"}}]}\n\ndata: [DONE]\n\n")
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model": "qwen-1.5b",
+					"choices": []map[string]any{
+						{"message": map[string]string{"content": "hi there"}},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		em := edgemodel.New(config.EdgeAIPreferences{
+			Enabled:     true,
+			Backend:     "auto",
+			BridgeURL:   srv.URL,
+			MaxMemoryMB: 1024,
+		})
+		_ = em.ProbeBridge(context.Background())
+
+		req := edgemodel.TextRequest{
+			Model:    edgemodel.ModelEdgeChat15B,
+			Prompt:   "hello",
+			Messages: []edgemodel.ChatMessage{{Role: "system", Content: "   "}},
+		}
+		genResp, err := em.GenerateText(context.Background(), req)
+		if err != nil || genResp.Text != "hi there" {
+			t.Fatalf("GenerateText failed: resp=%+v err=%v", genResp, err)
+		}
+		streamResp, err := em.StreamText(context.Background(), req, nil)
+		if err != nil || streamResp.Text != "hi there" {
+			t.Fatalf("StreamText failed: resp=%+v err=%v", streamResp, err)
+		}
+		if got := em.ReservedMemoryBytes(); got != 0 {
+			t.Fatalf("expected 0 reserved bytes, got %d", got)
+		}
+	})
+}

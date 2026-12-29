@@ -199,35 +199,38 @@ func NormalizeChatMessages(systemPrompt, userPrompt string, history []ChatMessag
 		return text
 	}
 
-	out := make([]ChatMessage, 0, len(history)+2)
-	sysTrimmed := strings.TrimSpace(systemPrompt)
-	hasLeadingSystem := len(history) > 0 && normalizeChatRole(history[0].Role) == "system"
-	if sysTrimmed != "" && !hasLeadingSystem {
-		out = append(out, ChatMessage{
-			Role:    "system",
-			Content: clean(sysTrimmed),
-		})
-	}
+	retained := make([]ChatMessage, 0, len(history))
 	for _, msg := range history {
 		role := normalizeChatRole(msg.Role)
 		content := clean(msg.Content)
 		if role == "system" && strings.TrimSpace(content) == "" {
 			continue
 		}
-		out = append(out, ChatMessage{
+		retained = append(retained, ChatMessage{
 			Role:    role,
 			Content: content,
 		})
 	}
-	if len(history) == 0 {
+
+	out := make([]ChatMessage, 0, len(retained)+2)
+	sysTrimmed := strings.TrimSpace(systemPrompt)
+	hasLeadingSystem := len(retained) > 0 && retained[0].Role == "system"
+	if sysTrimmed != "" && !hasLeadingSystem {
+		out = append(out, ChatMessage{
+			Role:    "system",
+			Content: clean(sysTrimmed),
+		})
+	}
+	out = append(out, retained...)
+
+	if len(retained) == 0 {
 		out = append(out, ChatMessage{
 			Role:    "user",
 			Content: clean(userPrompt),
 		})
 	} else if userPrompt != "" {
 		cleanedPrompt := clean(userPrompt)
-		last := out[len(out)-1]
-		if last.Role != "user" || last.Content != cleanedPrompt {
+		if len(out) == 0 || out[len(out)-1].Role != "user" || out[len(out)-1].Content != cleanedPrompt {
 			out = append(out, ChatMessage{
 				Role:    "user",
 				Content: cleanedPrompt,
@@ -453,7 +456,7 @@ func genericRoleLabel(role string) string {
 // sanitizes untrusted user content, and builds the native FormattedChatPrompt.
 func FormatTextRequestPrompt(req TextRequest, catalogFamilyHint string) FormattedChatPrompt {
 	family := DetectChatTemplateFamily(req.ModelFamily, string(req.Model), catalogFamilyHint)
-	rawMsgs := NormalizeChatMessages(req.SystemPrompt, req.Prompt, req.Messages, false)
+	rawMsgs := NormalizeChatMessages(req.SystemPrompt, req.Prompt, req.Messages, true)
 	return FormatChatPrompt(family, rawMsgs, ChatTemplateOptions{
 		AddGenerationPrompt: true,
 		ThinkingMode:        req.ThinkingMode,
