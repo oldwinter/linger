@@ -281,3 +281,80 @@ func TestLivePlaygroundNestedPathsAndFailClosedTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestLivePlaygroundRejectsInteriorParentTraversalAndSymlinkHardLinkBypass(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	meta := applyScoped(t, fixture.store, scopedView("meta-interior-dotdot", testMetaKey, metaScope()))
+	roomDir := filepath.Join(meta.WorkspacePath, "playground", "room-1")
+
+	for _, dir := range []string{
+		filepath.Join(roomDir, "sub", "dir"),
+		filepath.Join(roomDir, "other", "nested"),
+	} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(roomDir, "other", "secret.txt"), []byte("internal-nlink1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(roomDir, "sub", "dir", "ok.txt"), []byte("legit"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plant an outside secret file and hard-link sub/secret.txt to it so any
+	// lexical-vs-kernel divergence via interior ".." would bypass singleLink.
+	outsideSecret := filepath.Join(t.TempDir(), "outside-secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("outside-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subSecret := filepath.Join(roomDir, "sub", "secret.txt")
+	if linkErr := os.Link(outsideSecret, subSecret); linkErr != nil {
+		if err := os.WriteFile(subSecret, []byte("fallback-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join("..", "other", "nested"), filepath.Join(roomDir, "sub", "link")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	folder := PlaygroundFolder{RoomID: "room-1"}
+
+	// Legitimate canonical paths without ".." continue to succeed.
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "other/secret.txt"); string(got) != "internal-nlink1" {
+		t.Fatalf("read other/secret.txt = %q", got)
+	}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "sub/dir/ok.txt"); string(got) != "legit" {
+		t.Fatalf("read sub/dir/ok.txt = %q", got)
+	}
+
+	// Any interior or bare ".." segment must fail closed with ErrPlaygroundPath
+	// across ReadPlayground, ListPlayground, OpenPlaygroundFile, and PlaygroundFilePath.
+	for _, bad := range []string{
+		"sub/link/../secret.txt",
+		"sub/link/..",
+		"sub/dir/../secret.txt",
+		"sub/dir/..",
+		"sub/dir/../dir/ok.txt",
+		"..",
+	} {
+		if _, err := fixture.store.ReadPlayground(t.Context(), "tenant-1", "agent-1", folder, bad, 0, 64); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ReadPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.ListPlayground(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("ListPlayground(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if f, _, err := fixture.store.OpenPlaygroundFile(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("OpenPlaygroundFile(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+		if _, err := fixture.store.PlaygroundFilePath(t.Context(), "tenant-1", "agent-1", folder, bad); !errors.Is(err, ErrPlaygroundPath) {
+			t.Fatalf("PlaygroundFilePath(%q) = %v, want ErrPlaygroundPath", bad, err)
+		}
+	}
+}

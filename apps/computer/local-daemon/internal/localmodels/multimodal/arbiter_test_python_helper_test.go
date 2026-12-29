@@ -349,6 +349,10 @@ time.sleep(7.5)
 			}
 			if time.Now().After(startupDeadline) {
 				cancel()
+				select {
+				case <-errCh:
+				case <-time.After(time.Second):
+				}
 				t.Fatalf("timed out waiting for grandchild pid file %s", pidFile)
 			}
 			time.Sleep(10 * time.Millisecond)

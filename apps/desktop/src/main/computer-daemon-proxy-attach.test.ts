@@ -547,23 +547,26 @@ describe("ComputerDaemonModule proxy relay timeout protection & attach sync", ()
       });
     });
 
-    const [code, reason] = await new Promise<[number | null, string?]>(
-      (resolve) => child.onExit((...args) => resolve(args)),
-    );
-    expect(code).toBeNull();
-    expect(reason).toBe("desktop bridge socket connect timeout");
-    // Child is still alive sleeping; onProcessExit must NOT have fired!
-    expect(processExitFired).toBe(false);
-    if (child.pid) {
-      try {
-        process.kill(child.pid, "SIGTERM");
-      } catch {
-        // Ignore if already exited.
+    try {
+      const [code, reason] = await new Promise<[number | null, string?]>(
+        (resolve) => child.onExit((...args) => resolve(args)),
+      );
+      expect(code).toBeNull();
+      expect(reason).toBe("desktop bridge socket connect timeout");
+      // Child is still alive sleeping; onProcessExit must NOT have fired!
+      expect(processExitFired).toBe(false);
+    } finally {
+      if (child.pid) {
+        try {
+          process.kill(child.pid, "SIGTERM");
+        } catch {
+          // Ignore if already exited.
+        }
+        await Promise.race([
+          processExited,
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
       }
-      await Promise.race([
-        processExited,
-        new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
-      ]);
     }
   });
 

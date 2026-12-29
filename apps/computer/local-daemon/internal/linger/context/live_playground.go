@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -175,6 +176,9 @@ func hasWindowsDrivePrefix(relative string) bool {
 
 func openPlaygroundPath(directory, relative string) (*os.File, error) {
 	if strings.ContainsAny(relative, "\\\x00") || strings.HasPrefix(relative, "/") || hasWindowsDrivePrefix(relative) {
+		return nil, ErrPlaygroundPath
+	}
+	if slices.Contains(strings.Split(relative, "/"), "..") {
 		return nil, ErrPlaygroundPath
 	}
 	relative = strings.TrimRight(relative, "/")
