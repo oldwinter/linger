@@ -309,8 +309,8 @@ OpFinishClear ==
 (* Deferred observed-identity adoption without 429 on BOTH legacy & login operations
    (antigravity_identity.go:599-600,632-644; quota_cooldown.go:720-750). *)
 OpFinishAdoptOnlyWith(baseCred, home, exec, wrapper, superseded) ==
-  /\ opActive /\ baseCred \in Creds /\ home \in Homes /\ exec \in Execs
-  /\ wrapper \in BOOLEAN /\ superseded \in DiscHashes
+  /\ opCount < MaxOps /\ opActive /\ baseCred \in Creds /\ home \in Homes /\ exec \in Execs
+  /\ wrapper \in BOOLEAN /\ superseded \in (DiscHashes \ {KeyAcct(opKey)})
   /\ (~IsLoginKey(opKey) => baseCred = KeyAuth(opKey))
   /\ LET acct == KeyAcct(opKey)
          allowed == (opGen = gen \/ MatchesSwitchLineageFor(baseCred, acct, opGen))
@@ -328,28 +328,22 @@ OpFinishAdoptOnlyWith(baseCred, home, exec, wrapper, superseded) ==
          /\ ~allowed
          /\ UNCHANGED <<trackerGenVars, cdVars, obsVars>>
          /\ SetWitness("observed", "rejected", "none", superseded, "none", exec, "none", "none")
+  /\ opCount' = opCount + 1
   /\ ClearOp
-  /\ UNCHANGED <<linVars, refreshVars, lkgVars, lkgFbVars, opCount>>
+  /\ UNCHANGED <<linVars, refreshVars, lkgVars, lkgFbVars>>
 
 OpFinishAdoptOnly ==
-  /\ opActive
-  /\ \E baseCred \in (IF IsLoginKey(opKey) THEN Creds ELSE {KeyAuth(opKey)}) :
-       LET allowed == (opGen = gen \/ MatchesSwitchLineageFor(baseCred, KeyAcct(opKey), opGen))
-       IN IF allowed THEN
-            /\ gen < MaxGen
-            /\ \/ (\E home \in Homes, exec \in Execs, wrapper \in BOOLEAN :
-                     OpFinishAdoptOnlyWith(baseCred, home, exec, wrapper, "a3"))
-               \/ (\E superseded \in (DiscHashes \ {KeyAcct(opKey), "a3"}) :
-                     OpFinishAdoptOnlyWith(baseCred, "h1", "e1", FALSE, superseded))
-          ELSE
-            OpFinishAdoptOnlyWith(baseCred, "h1", "e1", FALSE, "none")
+  /\ opCount < MaxOps /\ opActive
+  /\ \E baseCred \in (IF IsLoginKey(opKey) THEN Creds ELSE {KeyAuth(opKey)}),
+        home \in Homes, exec \in Execs, wrapper \in BOOLEAN, superseded \in (DiscHashes \ {KeyAcct(opKey)}) :
+       OpFinishAdoptOnlyWith(baseCred, home, exec, wrapper, superseded)
 
 (* Deferred observed-identity adoption + 429 record on BOTH legacy & login operations
    (antigravity_identity.go:658-678; quota_cooldown.go:764-805).
    Note: shouldAdoptObserved == true forces event.antigravitySubject = "" (antigravity_identity.go:658). *)
 OpFinishAdoptAndRecordWith(baseCred, home, exec, wrapper, superseded) ==
-  /\ opActive /\ baseCred \in Creds /\ home \in Homes /\ exec \in Execs
-  /\ wrapper \in BOOLEAN /\ superseded \in DiscHashes
+  /\ opCount < MaxOps /\ opActive /\ baseCred \in Creds /\ home \in Homes /\ exec \in Execs
+  /\ wrapper \in BOOLEAN /\ superseded \in (DiscHashes \ {KeyAcct(opKey)})
   /\ (~IsLoginKey(opKey) => baseCred = KeyAuth(opKey))
   /\ LET acct == KeyAcct(opKey)
          mergeOnly ==
@@ -380,34 +374,15 @@ OpFinishAdoptAndRecordWith(baseCred, home, exec, wrapper, superseded) ==
          /\ ~mergeOnly /\ ~adoptAndWrite
          /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, refreshPtr, refreshVerStale>>
          /\ SetWitness("cooldown", "rejected", "none", acct, "none", exec, "none", "none")
+  /\ opCount' = opCount + 1
   /\ ClearOp
-  /\ UNCHANGED <<linVars, refreshMode, refreshReads, refreshGen, lkgVars, lkgFbVars, opCount>>
+  /\ UNCHANGED <<linVars, refreshMode, refreshReads, refreshGen, lkgVars, lkgFbVars>>
 
 OpFinishAdoptAndRecord ==
-  /\ opActive
-  /\ \E baseCred \in (IF IsLoginKey(opKey) THEN Creds ELSE {KeyAuth(opKey)}) :
-       LET acct == KeyAcct(opKey)
-           adoptAndWrite == (opGen = gen \/ MatchesSwitchLineageKey(opKey, opGen))
-           loginMerge == opGen /= gen /\ AcceptsLoginLimit(opKey, opGen)
-       IN \/ (loginMerge /\ OpFinishAdoptAndRecordWith(baseCred, "h1", "e1", FALSE, "a3"))
-          \/ (\E home \in Homes :
-                /\ ~loginMerge /\ opGen /= gen
-                /\ MatchesAdoptionLineageScope(baseCred, home, acct, opKey, opGen)
-                /\ OpFinishAdoptAndRecordWith(baseCred, home, "e1", FALSE, "a3"))
-          \/ (\E home \in Homes, exec \in Execs, wrapper \in BOOLEAN :
-                /\ ~loginMerge
-                /\ ~(opGen /= gen /\ MatchesAdoptionLineageScope(baseCred, home, acct, opKey, opGen))
-                /\ adoptAndWrite /\ gen < MaxGen
-                /\ OpFinishAdoptAndRecordWith(baseCred, home, exec, wrapper, "a3"))
-          \/ (\E superseded \in (DiscHashes \ {acct, "a3"}) :
-                /\ ~loginMerge
-                /\ ~(opGen /= gen /\ MatchesAdoptionLineageScope(baseCred, "h1", acct, opKey, opGen))
-                /\ adoptAndWrite /\ gen < MaxGen
-                /\ OpFinishAdoptAndRecordWith(baseCred, "h1", "e1", FALSE, superseded))
-          \/ (  ~loginMerge
-                /\ ~(opGen /= gen /\ MatchesAdoptionLineageScope(baseCred, "h1", acct, opKey, opGen))
-                /\ ~adoptAndWrite
-                /\ OpFinishAdoptAndRecordWith(baseCred, "h1", "e1", FALSE, "a3"))
+  /\ opCount < MaxOps /\ opActive
+  /\ \E baseCred \in (IF IsLoginKey(opKey) THEN Creds ELSE {KeyAuth(opKey)}),
+        home \in Homes, exec \in Execs, wrapper \in BOOLEAN, superseded \in (DiscHashes \ {KeyAcct(opKey)}) :
+       OpFinishAdoptAndRecordWith(baseCred, home, exec, wrapper, superseded)
 
 (* ---- 2. Synchronous Concurrent Cooldown & Wrapper Observations ---- *)
 
@@ -442,7 +417,7 @@ DirectClear ==
 (* Concurrent caller at current generation adopts an observed identity (quota_cooldown.go:720-750). *)
 DirectAdoptFor(k, home, exec, wrapper, superseded) ==
   /\ opCount < MaxOps /\ gen < MaxGen
-  /\ k \in LegacyKeys /\ home \in Homes /\ exec \in Execs /\ wrapper \in BOOLEAN /\ superseded \in DiscHashes
+  /\ k \in LegacyKeys /\ home \in Homes /\ exec \in Execs /\ wrapper \in BOOLEAN /\ superseded \in (DiscHashes \ {KeyAcct(k)})
   /\ LET cred == KeyAuth(k)
          acct == KeyAcct(k)
      IN
@@ -459,7 +434,9 @@ DirectAdoptFor(k, home, exec, wrapper, superseded) ==
 
 DirectAdopt ==
   /\ opCount < MaxOps /\ gen < MaxGen
-  /\ \E k \in LegacyKeys, home \in Homes : DirectAdoptFor(k, home, "e1", TRUE, "a3")
+  /\ \E k \in LegacyKeys :
+       \E home \in Homes, exec \in Execs, wrapper \in BOOLEAN, superseded \in (DiscHashes \ {KeyAcct(k)}) :
+         DirectAdoptFor(k, home, exec, wrapper, superseded)
 
 (* Wrapper starts on discovered account without advancing generation or creating adoption lineage
    (quota_cooldown.go:546-567: confirmWrapperIdentity). *)

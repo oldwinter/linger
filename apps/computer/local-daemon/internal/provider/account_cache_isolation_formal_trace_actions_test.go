@@ -51,28 +51,37 @@ func (h *accountCacheTraceHarness) OpFinishAdoptOnly(baseCred, home, exec string
 		h.t.Fatalf("OpFinishAdoptOnly called with nil inFlight")
 	}
 	op := h.inFlight
-	baseScope := h.baseScope(baseCred, home)
-	execPath := h.execPath(exec)
-	supHash := formalAcctHash(superseded)
-	acctHash := op.pinned.accountKeyHash
-	acctEmail := op.spec.AccountEmail
+	call := adoptObservedCall{
+		runtime:                 "antigravity",
+		baseScope:               h.baseScope(baseCred, home),
+		executablePath:          h.execPath(exec),
+		supersededDiscoveryHash: formalAcctHash(superseded),
+		accountKeyHash:          op.pinned.accountKeyHash,
+		accountEmail:            op.spec.AccountEmail,
+		accountIdentityKnown:    true,
+		wrapper:                 wrapper,
+		expectedGen:             op.pinned.quotaGeneration,
+	}
+	if call.supersededDiscoveryHash == call.accountKeyHash {
+		h.t.Fatalf("OpFinishAdoptOnly requires supersededDiscoveryHash != accountKeyHash (%q)", call.accountKeyHash)
+	}
 
 	before := h.captureTrackerSnap()
 	applied := h.tracker.adoptObservedIdentityForExecutableWithWrapperIfGeneration(
-		"antigravity",
-		baseScope,
-		execPath,
-		supHash,
-		acctHash,
-		acctEmail,
-		true,
-		wrapper,
-		op.pinned.quotaGeneration,
+		call.runtime,
+		call.baseScope,
+		call.executablePath,
+		call.supersededDiscoveryHash,
+		call.accountKeyHash,
+		call.accountEmail,
+		call.accountIdentityKnown,
+		call.wrapper,
+		call.expectedGen,
 	)
 	h.inFlight = nil
 	after := h.captureTrackerSnap()
 	args := map[string]any{"baseCred": baseCred, "home": home, "exec": exec, "wrapper": wrapper, "superseded": superseded}
-	h.recordObservedAdoptOnly("OpFinishAdoptOnly", args, baseScope, execPath, supHash, acctHash, applied, before, after)
+	h.recordObservedAdoptOnly("OpFinishAdoptOnly", args, call, applied, before, after)
 }
 
 func (h *accountCacheTraceHarness) OpFinishAdoptAndRecord(baseCred, home, exec string, wrapper bool, superseded string, ttl time.Duration) {
@@ -81,33 +90,42 @@ func (h *accountCacheTraceHarness) OpFinishAdoptAndRecord(baseCred, home, exec s
 		h.t.Fatalf("OpFinishAdoptAndRecord called with nil inFlight")
 	}
 	op := h.inFlight
-	scope := h.keyToScope[op.modelKey]
-	baseScope := h.baseScope(baseCred, home)
-	execPath := h.execPath(exec)
-	supHash := formalAcctHash(superseded)
-	acctHash := op.pinned.accountKeyHash
-	acctEmail := op.spec.AccountEmail
+	call := adoptObservedCall{
+		runtime:                 "antigravity",
+		baseScope:               h.baseScope(baseCred, home),
+		executablePath:          h.execPath(exec),
+		supersededDiscoveryHash: formalAcctHash(superseded),
+		accountKeyHash:          op.pinned.accountKeyHash,
+		accountEmail:            op.spec.AccountEmail,
+		accountIdentityKnown:    true,
+		wrapper:                 wrapper,
+		scopeKey:                h.mustScopeForKey(op.modelKey),
+		expectedGen:             op.pinned.quotaGeneration,
+	}
+	if call.supersededDiscoveryHash == call.accountKeyHash {
+		h.t.Fatalf("OpFinishAdoptAndRecord requires supersededDiscoveryHash != accountKeyHash (%q)", call.accountKeyHash)
+	}
 
 	// Production antigravity_identity.go:658 sets shouldAdoptObserved=true -> quotaSubject="".
 	ev := h.make429Event(op.spec, op.pinned, true, wrapper, ttl)
 	before := h.captureTrackerSnap()
 	_, active, applied := h.tracker.adoptObservedAndRecordForExecutableWithWrapperIfGeneration(
-		"antigravity",
-		baseScope,
-		execPath,
-		supHash,
-		acctHash,
-		acctEmail,
-		true,
-		wrapper,
-		scope,
+		call.runtime,
+		call.baseScope,
+		call.executablePath,
+		call.supersededDiscoveryHash,
+		call.accountKeyHash,
+		call.accountEmail,
+		call.accountIdentityKnown,
+		call.wrapper,
+		call.scopeKey,
 		ev,
-		op.pinned.quotaGeneration,
+		call.expectedGen,
 	)
 	h.inFlight = nil
 	after := h.captureTrackerSnap()
 	args := map[string]any{"baseCred": baseCred, "home": home, "exec": exec, "wrapper": wrapper, "superseded": superseded}
-	h.recordObservedAdoptAndRecord("OpFinishAdoptAndRecord", args, scope, baseScope, execPath, active, applied, before, after)
+	h.recordObservedAdoptAndRecord("OpFinishAdoptAndRecord", args, call, active, applied, before, after)
 }
 
 func (h *accountCacheTraceHarness) DirectRecord429(key string, ttl time.Duration) {
@@ -138,28 +156,39 @@ func (h *accountCacheTraceHarness) DirectAdopt(key, home, exec string, wrapper b
 	h.t.Helper()
 	curGen := h.tracker.Generation("antigravity")
 	spec, pinned := h.buildSpecAndPinned(key, curGen)
-	baseScope := h.baseScope(formalKeyAuth(key), home)
-	execPath := h.execPath(exec)
-	supHash := formalAcctHash(superseded)
+	call := adoptObservedCall{
+		runtime:                 "antigravity",
+		baseScope:               h.baseScopeForCred(pinned.credFingerprint, home),
+		executablePath:          h.execPath(exec),
+		supersededDiscoveryHash: formalAcctHash(superseded),
+		accountKeyHash:          pinned.accountKeyHash,
+		accountEmail:            spec.AccountEmail,
+		accountIdentityKnown:    true,
+		wrapper:                 wrapper,
+		expectedGen:             curGen,
+	}
+	if call.supersededDiscoveryHash == call.accountKeyHash {
+		h.t.Fatalf("DirectAdopt(%s) requires supersededDiscoveryHash != accountKeyHash (%q)", key, call.accountKeyHash)
+	}
 
 	before := h.captureTrackerSnap()
 	applied := h.tracker.adoptObservedIdentityForExecutableWithWrapperIfGeneration(
-		"antigravity",
-		baseScope,
-		execPath,
-		supHash,
-		pinned.accountKeyHash,
-		spec.AccountEmail,
-		true,
-		wrapper,
-		curGen,
+		call.runtime,
+		call.baseScope,
+		call.executablePath,
+		call.supersededDiscoveryHash,
+		call.accountKeyHash,
+		call.accountEmail,
+		call.accountIdentityKnown,
+		call.wrapper,
+		call.expectedGen,
 	)
 	after := h.captureTrackerSnap()
 	if !applied {
 		h.t.Fatalf("DirectAdopt(%s) failed at gen %d", key, curGen)
 	}
 	args := map[string]any{"key": key, "home": home, "exec": exec, "wrapper": wrapper, "superseded": superseded}
-	h.recordObservedAdoptOnly("DirectAdopt", args, baseScope, execPath, supHash, pinned.accountKeyHash, applied, before, after)
+	h.recordObservedAdoptOnly("DirectAdopt", args, call, applied, before, after)
 }
 
 func (h *accountCacheTraceHarness) ConfirmWrapper(baseCred, home, exec, acct string) {
@@ -545,12 +574,62 @@ func (h *accountCacheTraceHarness) Quiescent() {
 	h.recordNeutralStep("Quiescent", nil)
 }
 
+func (h *accountCacheTraceHarness) recordRuntimeInvalidation(
+	action string,
+	args map[string]any,
+	expectClearGenBump bool,
+	expectLinKind, expectLinTarget string,
+	before, after trackerLiveSnap,
+) {
+	h.t.Helper()
+	if after.gen != before.gen+1 {
+		h.t.Fatalf("%s expected gen=%d got %d", action, before.gen+1, after.gen)
+	}
+	qAcct := "none"
+	if expectClearGenBump {
+		if after.lastClearGen != after.gen || len(after.entries) != 0 || after.hasObs || after.hasLin {
+			h.t.Fatalf("%s did not fully clear runtime state", action)
+		}
+	} else {
+		if after.lastClearGen != before.lastClearGen {
+			h.t.Fatalf("%s unexpectedly changed lastClearGen from %d to %d", action, before.lastClearGen, after.lastClearGen)
+		}
+	}
+	switch expectLinKind {
+	case "none":
+		if after.hasObs || after.hasLin {
+			h.t.Fatalf("%s left obs=%v or lin=%v", action, after.hasObs, after.hasLin)
+		}
+		for scope := range after.entries {
+			if !antigravityLoginQuota(scope) {
+				h.t.Fatalf("%s left legacy cooldown scope %s", action, scope)
+			}
+		}
+	case "auth":
+		wantTag := antigravityAuthTag(formalCredValue(expectLinTarget))
+		if !after.hasLin || after.lin.authTag != wantTag || after.lin.toGen != after.gen {
+			h.t.Fatalf("%s switch lineage mismatch: got %+v want authTag=%s toGen=%d", action, after.lin, wantTag, after.gen)
+		}
+	case "acct":
+		wantTag := antigravityAcctTag(formalAcctHash(expectLinTarget))
+		if !after.hasLin || after.lin.acctTag != wantTag || after.lin.toGen != after.gen {
+			h.t.Fatalf("%s switch lineage mismatch: got %+v want acctTag=%s toGen=%d", action, after.lin, wantTag, after.gen)
+		}
+		// Derive lastQueryAcct strictly from live tracker.switchLineages["antigravity"].acctTag.
+		qAcct = h.decodeAcctTag(after.lin.acctTag)
+	}
+	h.emitStep(action, args, "cooldown", "cleared", "none", qAcct, "none", "none", "none", "none", "none", "none")
+}
+
 func (h *accountCacheTraceHarness) recordConfirmWrapper(
 	args map[string]any,
 	acctHash, execPath string,
 	before, after trackerLiveSnap,
 ) {
 	h.t.Helper()
+	if acctHash == "" || execPath == "" {
+		h.t.Fatalf("ConfirmWrapper missing required production call inputs acctHash=%q execPath=%q", acctHash, execPath)
+	}
 	if after.gen != before.gen || !after.hasObs || !after.obs.confirmed || !after.obs.wrapper {
 		h.t.Fatalf("ConfirmWrapper did not persist confirmed wrapper obs=%+v", after.obs)
 	}
@@ -564,6 +643,9 @@ func (h *accountCacheTraceHarness) recordConfirmWrapper(
 	qAcct := decodeFormalDiscHash(acctHash)
 	qExec := h.decodeExec(execPath)
 	sExec := h.decodeExec(after.obs.executablePath)
+	if qAcct != sAcct || qExec != sExec {
+		h.t.Fatalf("ConfirmWrapper query (%s,%s) disagrees with live obs (%s,%s)", qAcct, qExec, sAcct, sExec)
+	}
 	h.emitStep("ConfirmWrapper", args, "observed", "confirmed", "none", qAcct, sAcct, "none", "none", qExec, sExec, "none")
 }
 
@@ -574,6 +656,9 @@ func (h *accountCacheTraceHarness) recordConfirmObserved(
 	before, after trackerLiveSnap,
 ) {
 	h.t.Helper()
+	if discHash == "" {
+		h.t.Fatalf("ConfirmObserved requires non-empty discHash")
+	}
 	if confirmed == conflict || !after.hasObs {
 		h.t.Fatalf("ConfirmObserved invariant broken: confirmed=%v conflict=%v hasObs=%v", confirmed, conflict, after.hasObs)
 	}
@@ -581,6 +666,9 @@ func (h *accountCacheTraceHarness) recordConfirmObserved(
 		h.t.Fatalf("ConfirmObserved live obs.confirmed=%v contradicts confirmed=%v before=%v", after.obs.confirmed, confirmed, before.obs.confirmed)
 	}
 	qAcct := decodeFormalDiscHash(discHash)
+	if qAcct == "none" {
+		h.t.Fatalf("ConfirmObserved unrecognized discHash %q", discHash)
+	}
 	sAcct := decodeFormalDiscHash(after.obs.accountKeyHash)
 	sExec := h.decodeExec(after.obs.executablePath)
 	result := "conflict"
@@ -604,6 +692,9 @@ func (h *accountCacheTraceHarness) recordResolveObserved(
 	after trackerLiveSnap,
 ) {
 	h.t.Helper()
+	if baseScope == "" || execPath == "" {
+		h.t.Fatalf("ResolveObserved requires non-empty baseScope and execPath")
+	}
 	if returnedGen != after.gen {
 		h.t.Fatalf("ResolveObserved returned gen=%d live gen=%d", returnedGen, after.gen)
 	}
@@ -611,6 +702,9 @@ func (h *accountCacheTraceHarness) recordResolveObserved(
 	qHome := h.decodeHomeFromScope(baseScope)
 	qExec := h.decodeExec(execPath)
 	qAcct := decodeFormalDiscHash(discHash)
+	if qCred == "none" || qHome == "none" || qExec == "none" {
+		h.t.Fatalf("ResolveObserved failed to decode live query inputs cred=%s home=%s exec=%s", qCred, qHome, qExec)
+	}
 	sAcct := decodeFormalDiscHash(resolved.accountKeyHash)
 	if adopted {
 		if !after.hasObs || resolved.accountKeyHash != after.obs.accountKeyHash || resolved.executablePath != after.obs.executablePath {

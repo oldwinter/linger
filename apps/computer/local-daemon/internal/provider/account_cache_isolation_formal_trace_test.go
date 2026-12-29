@@ -83,6 +83,16 @@ const (
 	formalShortTTL = 5 * time.Minute
 )
 
+func pickDistinctDisc(rng *rand.Rand, choices []string, exclude string) string {
+	var valid []string
+	for _, c := range choices {
+		if c != exclude {
+			valid = append(valid, c)
+		}
+	}
+	return valid[rng.Intn(len(valid))]
+}
+
 func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 	traceDir := os.Getenv(formalTraceEnvVar)
 
@@ -551,13 +561,15 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				h.OpFinishAdoptAndRecord("c2", "h2", "e2", true, "a1", formalLongTTL)
 				h.CheckActive("leg_c2_a2")
 				h.ResolveObserved("c2", "h2", "e2", "a1", true)
-				// Confirm a2 then login-key OpFinishAdoptAndRecord on c2, h2, e2, wrapper=true, superseded=a1 chains obsSuperseded -> a2
+				// Confirm a2 (superseded=a3) then login-key OpFinishAdoptAndRecord on c2, h2, e2, wrapper=true, superseded=a3 chains obsSuperseded -> a2
+				h.OpStart("leg_c2_a2")
+				h.OpFinishAdoptAndRecord("c2", "h2", "e2", true, "a3", formalLongTTL)
 				h.ConfirmObserved("a2")
 				h.OpStart("login_a1")
-				h.OpFinishAdoptAndRecord("c2", "h2", "e2", true, "a1", formalLongTTL)
+				h.OpFinishAdoptAndRecord("c2", "h2", "e2", true, "a3", formalLongTTL)
 				h.CheckActive("login_a1")
 				h.ResolveObserved("c2", "h2", "e2", "a2", true)
-				h.ResolveObserved("c2", "h2", "e2", "a1", true)
+				h.ResolveObserved("c2", "h2", "e2", "a3", true)
 				// Verify h2 adoption lineage does NOT merge an h1 legacy scope at old gen
 				h.OpStart("leg_c2_a2")
 				h.DirectAdopt("leg_c2_a2", "h2", "e2", true, "a3")
@@ -651,19 +663,25 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 					}
 				case 3:
 					if h.inFlight != nil && canBumpGen {
-						bc := formalKeyAuth(h.inFlight.modelKey)
+						bc := decodeFormalCredFromScope(h.mustScopeForKey(h.inFlight.modelKey))
 						if bc == "none" {
 							bc = creds[rng.Intn(2)]
 						}
-						h.OpFinishAdoptOnly(bc, homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, discChoices[rng.Intn(len(discChoices))])
+						acct := decodeFormalDiscHash(h.inFlight.pinned.accountKeyHash)
+						sup := pickDistinctDisc(rng, discChoices, acct)
+						h.OpFinishAdoptOnly(bc, homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, sup)
+						opBudget++
 					}
 				case 4:
 					if h.inFlight != nil && canBumpGen {
-						bc := formalKeyAuth(h.inFlight.modelKey)
+						bc := decodeFormalCredFromScope(h.mustScopeForKey(h.inFlight.modelKey))
 						if bc == "none" {
 							bc = creds[rng.Intn(2)]
 						}
-						h.OpFinishAdoptAndRecord(bc, homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, discChoices[rng.Intn(len(discChoices))], formalLongTTL+time.Duration(opBudget)*time.Hour)
+						acct := decodeFormalDiscHash(h.inFlight.pinned.accountKeyHash)
+						sup := pickDistinctDisc(rng, discChoices, acct)
+						h.OpFinishAdoptAndRecord(bc, homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, sup, formalLongTTL+time.Duration(opBudget)*time.Hour)
+						opBudget++
 					}
 				case 5:
 					k := allKeys[rng.Intn(len(allKeys))]
@@ -680,7 +698,10 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 					}
 				case 7:
 					if canBumpGen {
-						h.DirectAdopt(legacyKeys[rng.Intn(len(legacyKeys))], homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, discChoices[rng.Intn(len(discChoices))])
+						lk := legacyKeys[rng.Intn(len(legacyKeys))]
+						acct := h.decodeScopeAcct(h.mustScopeForKey(lk))
+						sup := pickDistinctDisc(rng, discChoices, acct)
+						h.DirectAdopt(lk, homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, sup)
 						opBudget++
 					}
 				case 8:

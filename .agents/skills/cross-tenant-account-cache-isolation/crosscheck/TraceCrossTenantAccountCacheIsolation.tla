@@ -104,12 +104,12 @@ ActionStep(e) ==
   \/ (e.action = "OpFinishAdoptOnly"
         /\ DOMAIN e = BaseKeys \cup {"baseCred", "home", "exec", "wrapper", "superseded"}
         /\ e.baseCred \in Creds /\ e.home \in Homes /\ e.exec \in Execs
-        /\ e.wrapper \in BOOLEAN /\ e.superseded \in DiscHashes
+        /\ e.wrapper \in BOOLEAN /\ e.superseded \in (DiscHashes \ {KeyAcct(opKey)})
         /\ OpFinishAdoptOnlyWith(e.baseCred, e.home, e.exec, e.wrapper, e.superseded))
   \/ (e.action = "OpFinishAdoptAndRecord"
         /\ DOMAIN e = BaseKeys \cup {"baseCred", "home", "exec", "wrapper", "superseded"}
         /\ e.baseCred \in Creds /\ e.home \in Homes /\ e.exec \in Execs
-        /\ e.wrapper \in BOOLEAN /\ e.superseded \in DiscHashes
+        /\ e.wrapper \in BOOLEAN /\ e.superseded \in (DiscHashes \ {KeyAcct(opKey)})
         /\ OpFinishAdoptAndRecordWith(e.baseCred, e.home, e.exec, e.wrapper, e.superseded))
   \/ (e.action = "DirectRecord429"
         /\ DOMAIN e = BaseKeys \cup {"key"}
@@ -122,7 +122,7 @@ ActionStep(e) ==
   \/ (e.action = "DirectAdopt"
         /\ DOMAIN e = BaseKeys \cup {"key", "home", "exec", "wrapper", "superseded"}
         /\ e.key \in LegacyKeys /\ e.home \in Homes /\ e.exec \in Execs
-        /\ e.wrapper \in BOOLEAN /\ e.superseded \in DiscHashes
+        /\ e.wrapper \in BOOLEAN /\ e.superseded \in (DiscHashes \ {KeyAcct(e.key)})
         /\ DirectAdoptFor(e.key, e.home, e.exec, e.wrapper, e.superseded))
   \/ (e.action = "ConfirmWrapper"
         /\ DOMAIN e = BaseKeys \cup {"baseCred", "home", "exec", "acct"}

@@ -168,30 +168,74 @@ var (
 	formalCredValues = map[string]string{"c1": formalCredC1, "c2": formalCredC2}
 	formalAcctHashes = map[string]string{"a1": formalAcctHashA1, "a2": formalAcctHashA2, "a3": formalAcctHashA3}
 	formalAcctEmails = map[string]string{"a1": formalEmailA1, "a2": formalEmailA2}
-	formalSubjects   = map[string]string{"a1": formalSubjectA1, "a2": formalSubjectA2}
-	formalKeyAuths   = map[string]string{"leg_c1_a1": "c1", "leg_c1_a2": "c1", "leg_c2_a2": "c2"}
-	formalKeyAccts   = map[string]string{"leg_c1_a1": "a1", "login_a1": "a1", "leg_c1_a2": "a2", "leg_c2_a2": "a2", "login_a2": "a2"}
 	formalLoginKeys  = []string{"login_a1", "login_a2"}
 )
 
 func formalCredValue(c string) string { return formalCredValues[c] }
 func formalAcctHash(a string) string  { return formalAcctHashes[a] }
 func formalAcctEmail(a string) string { return formalAcctEmails[a] }
-func formalSubject(a string) string   { return formalSubjects[a] }
 func formalIsLoginKey(k string) bool  { return k == "login_a1" || k == "login_a2" }
 
-func formalKeyAuth(k string) string {
-	if v, ok := formalKeyAuths[k]; ok {
-		return v
-	}
-	return "none"
+// adoptObservedCall captures the exact production parameters passed to
+// adoptObservedIdentityForExecutableWithWrapperIfGeneration or
+// adoptObservedAndRecordForExecutableWithWrapperIfGeneration so live trace
+// verification inspects the exact same inputs passed into production.
+type adoptObservedCall struct {
+	runtime                 string
+	baseScope               string
+	executablePath          string
+	supersededDiscoveryHash string
+	accountKeyHash          string
+	accountEmail            string
+	accountIdentityKnown    bool
+	wrapper                 bool
+	scopeKey                string
+	expectedGen             uint64
 }
 
-func formalKeyAcct(k string) string {
-	if v, ok := formalKeyAccts[k]; ok {
-		return v
+func (h *accountCacheTraceHarness) mustScopeForKey(key string) string {
+	h.t.Helper()
+	scope, ok := h.keyToScope[key]
+	if !ok || strings.TrimSpace(scope) == "" {
+		h.t.Fatalf("unknown formal cooldown key %q", key)
 	}
-	return "none"
+	return scope
+}
+
+func (h *accountCacheTraceHarness) identityFromScope(scope string) (acctHash, acctEmail, subject string) {
+	h.t.Helper()
+	switch {
+	case scopeKeyHasSegment(scope, antigravityAcctTag(formalAcctHashA1)):
+		return formalAcctHashA1, formalEmailA1, formalSubjectA1
+	case scopeKeyHasSegment(scope, antigravityAcctTag(formalAcctHashA2)):
+		return formalAcctHashA2, formalEmailA2, formalSubjectA2
+	default:
+		h.t.Fatalf("scope %q does not contain a known provider account tag", scope)
+		return "", "", ""
+	}
+}
+
+func (h *accountCacheTraceHarness) credFromScope(scope string) string {
+	h.t.Helper()
+	switch {
+	case scopeKeyHasSegment(scope, antigravityAuthTag(formalCredC1)):
+		return formalCredC1
+	case scopeKeyHasSegment(scope, antigravityAuthTag(formalCredC2)):
+		return formalCredC2
+	case antigravityLoginQuota(scope):
+		return ""
+	default:
+		h.t.Fatalf("legacy scope %q does not contain a known provider auth tag", scope)
+		return ""
+	}
+}
+
+func (h *accountCacheTraceHarness) baseScopeForCred(credFingerprint, home string) string {
+	spec := OperationSpec{Provider: "antigravity"}
+	if home == "h2" {
+		spec.Environment = map[string]string{"ANTIGRAVITY_HOME": h.homeH2}
+	}
+	return quotaCooldownBaseScopeKey(spec, credFingerprint)
 }
 
 func (h *accountCacheTraceHarness) execPath(e string) string {
@@ -307,36 +351,45 @@ func (h *accountCacheTraceHarness) baseScope(cred, home string) string {
 }
 
 // buildSpecAndPinned constructs the genuine production OperationSpec and
-// pinnedOperationIdentity for key so antigravitySubject is ALWAYS derived via
-// real pinned.quotaSubject(spec) (never synthesized for legacy/wrapper/adopted).
+// pinnedOperationIdentity directly from the real production cooldown scope key
+// (verifying round-trip scope equality and deriving antigravitySubject strictly
+// via real pinned.quotaSubject(spec)).
 func (h *accountCacheTraceHarness) buildSpecAndPinned(key string, gen uint64) (OperationSpec, pinnedOperationIdentity) {
-	acct := formalKeyAcct(key)
-	cred := formalKeyAuth(key)
+	h.t.Helper()
+	scope := h.mustScopeForKey(key)
+	isLogin := antigravityLoginQuota(scope)
+	acctHash, acctEmail, subject := h.identityFromScope(scope)
+	credFingerprint := h.credFromScope(scope)
+
 	spec := OperationSpec{
 		Provider:             "antigravity",
 		Model:                "gemini-3-pro",
-		AccountKeyHash:       formalAcctHash(acct),
-		AccountEmail:         formalAcctEmail(acct),
+		AccountKeyHash:       acctHash,
+		AccountEmail:         acctEmail,
 		AccountIdentityKnown: true,
 	}
 	pinned := pinnedOperationIdentity{
-		credFingerprint:         formalCredValue(cred),
-		discoveryAccountKeyHash: formalAcctHash(acct),
-		accountKeyHash:          formalAcctHash(acct),
+		credFingerprint:         credFingerprint,
+		discoveryAccountKeyHash: acctHash,
+		accountKeyHash:          acctHash,
 		quotaGeneration:         gen,
 	}
-	if formalIsLoginKey(key) {
+	if isLogin {
 		spec.AntigravityLoginSource = localworkspace.AntigravityStorageKeychain
 		pinned.hasHostActiveIdentity = true
 		pinned.hostKeychainActive = true
 		pinned.hostActiveIdentity = localworkspace.AntigravityPublicIdentity{
-			AccountKeyHash: formalAcctHash(acct),
-			Email:          formalAcctEmail(acct),
-			Subject:        formalSubject(acct),
+			AccountKeyHash: acctHash,
+			Email:          acctEmail,
+			Subject:        subject,
 		}
-		pinned.baseScope = h.baseScope("c1", "h1")
+		pinned.baseScope = h.baseScopeForCred(formalCredC1, "h1")
 	} else {
-		pinned.baseScope = h.baseScope(cred, "h1")
+		pinned.baseScope = h.baseScopeForCred(credFingerprint, "h1")
+	}
+	rebuilt := quotaCooldownScopeKeyWithIdentity(spec, pinned.credFingerprint, pinned.accountKeyHash, AntigravityQuotaBucketGemini)
+	if rebuilt != scope {
+		h.t.Fatalf("buildSpecAndPinned(%s) rebuilt scope %q != mapped scope %q", key, rebuilt, scope)
 	}
 	return spec, pinned
 }
@@ -362,11 +415,13 @@ func (h *accountCacheTraceHarness) make429Event(
 	if (shouldAdoptObserved || isWrapperObserved) && subject != "" {
 		h.t.Fatalf("adopted/wrapper event must never receive non-empty quotaSubject, got %q", subject)
 	}
-	acct := decodeFormalDiscHash(pinned.accountKeyHash)
+	if spec.AccountEmail == "" || h.decodeEmail(spec.AccountEmail) != decodeFormalDiscHash(pinned.accountKeyHash) {
+		h.t.Fatalf("spec.AccountEmail=%q disagrees with pinned.accountKeyHash=%q", spec.AccountEmail, pinned.accountKeyHash)
+	}
 	return QuotaLimitEvent{
 		Runtime:              "antigravity",
 		ModelBucket:          AntigravityQuotaBucketGemini,
-		AccountEmail:         formalAcctEmail(acct),
+		AccountEmail:         spec.AccountEmail,
 		AccountIdentityKnown: true,
 		ResetsAt:             h.clock.Now().Add(ttl),
 		ParsedResetTime:      true,
@@ -755,71 +810,54 @@ func (h *accountCacheTraceHarness) recordCooldownActiveCheck(
 	h.emitStep(action, args, "cooldown", "miss", "none", qAcct, "none", "none", "none", "none", "none", mutKey)
 }
 
-func (h *accountCacheTraceHarness) recordRuntimeInvalidation(
+func (h *accountCacheTraceHarness) verifyAdoptedObservedIdentity(
 	action string,
-	args map[string]any,
-	expectClearGenBump bool,
-	expectLinKind, expectLinTarget string,
+	call adoptObservedCall,
 	before, after trackerLiveSnap,
 ) {
 	h.t.Helper()
-	if after.gen != before.gen+1 {
-		h.t.Fatalf("%s expected gen=%d got %d", action, before.gen+1, after.gen)
+	if after.gen != before.gen+1 || !after.hasObs {
+		h.t.Fatalf("%s expected gen=%d and live obs, got gen=%d hasObs=%v", action, before.gen+1, after.gen, after.hasObs)
 	}
-	qAcct := "none"
-	if expectClearGenBump {
-		if after.lastClearGen != after.gen || len(after.entries) != 0 || after.hasObs || after.hasLin {
-			h.t.Fatalf("%s did not fully clear runtime state", action)
-		}
-	} else {
-		if after.lastClearGen != before.lastClearGen {
-			h.t.Fatalf("%s unexpectedly changed lastClearGen from %d to %d", action, before.lastClearGen, after.lastClearGen)
-		}
+	wantSup := call.supersededDiscoveryHash
+	if before.hasObs && before.obs.confirmed && before.obs.baseScope == call.baseScope &&
+		(before.obs.executablePath == "" || call.executablePath == "" || before.obs.executablePath == call.executablePath) &&
+		call.supersededDiscoveryHash == before.obs.supersededDiscoveryHash {
+		wantSup = before.obs.accountKeyHash
 	}
-	switch expectLinKind {
-	case "none":
-		if after.hasObs || after.hasLin {
-			h.t.Fatalf("%s left obs=%v or lin=%v", action, after.hasObs, after.hasLin)
-		}
-		for scope := range after.entries {
-			if !antigravityLoginQuota(scope) {
-				h.t.Fatalf("%s left legacy cooldown scope %s", action, scope)
-			}
-		}
-	case "auth":
-		wantTag := antigravityAuthTag(formalCredValue(expectLinTarget))
-		if !after.hasLin || after.lin.authTag != wantTag || after.lin.toGen != after.gen {
-			h.t.Fatalf("%s switch lineage mismatch: got %+v want authTag=%s toGen=%d", action, after.lin, wantTag, after.gen)
-		}
-	case "acct":
-		wantTag := antigravityAcctTag(formalAcctHash(expectLinTarget))
-		if !after.hasLin || after.lin.acctTag != wantTag || after.lin.toGen != after.gen {
-			h.t.Fatalf("%s switch lineage mismatch: got %+v want acctTag=%s toGen=%d", action, after.lin, wantTag, after.gen)
-		}
-		// Derive lastQueryAcct strictly from live tracker.switchLineages["antigravity"].acctTag.
-		qAcct = h.decodeAcctTag(after.lin.acctTag)
+	if after.obs.accountKeyHash != call.accountKeyHash ||
+		after.obs.accountEmail != call.accountEmail ||
+		after.obs.baseScope != call.baseScope ||
+		after.obs.executablePath != call.executablePath ||
+		after.obs.supersededDiscoveryHash != wantSup ||
+		after.obs.wrapper != call.wrapper ||
+		after.obs.confirmed ||
+		!after.obs.hasAdoptionLineage ||
+		after.obs.adoptedFromGen != call.expectedGen ||
+		after.obs.adoptedToGen != after.gen {
+		h.t.Fatalf("%s live obs %+v mismatches call %+v (wantSup=%q)", action, after.obs, call, wantSup)
 	}
-	h.emitStep(action, args, "cooldown", "cleared", "none", qAcct, "none", "none", "none", "none", "none", "none")
 }
 
 func (h *accountCacheTraceHarness) recordObservedAdoptOnly(
 	action string,
 	args map[string]any,
-	baseScope, execPath, supHash, expectedAcctHash string,
+	call adoptObservedCall,
 	applied bool,
 	before, after trackerLiveSnap,
 ) {
 	h.t.Helper()
-	qAcct := decodeFormalDiscHash(supHash)
-	qExec := h.decodeExec(execPath)
+	if call.executablePath == "" || call.accountKeyHash == "" || call.baseScope == "" {
+		h.t.Fatalf("%s missing required production call inputs: %+v", action, call)
+	}
+	if h.decodeEmail(call.accountEmail) != decodeFormalDiscHash(call.accountKeyHash) {
+		h.t.Fatalf("%s call email %q disagrees with accountKeyHash %q", action, call.accountEmail, call.accountKeyHash)
+	}
+	qAcct := decodeFormalDiscHash(call.supersededDiscoveryHash)
+	qExec := h.decodeExec(call.executablePath)
 	mutated, removed := diffTrackerEntries(before, after)
 	if applied {
-		if after.gen != before.gen+1 || !after.hasObs {
-			h.t.Fatalf("%s applied=true but gen=%d->%d hasObs=%v", action, before.gen, after.gen, after.hasObs)
-		}
-		if after.obs.accountKeyHash != expectedAcctHash || after.obs.baseScope != baseScope || after.obs.executablePath != execPath {
-			h.t.Fatalf("%s live obs mismatch: %+v", action, after.obs)
-		}
+		h.verifyAdoptedObservedIdentity(action, call, before, after)
 		sAcct := decodeFormalDiscHash(after.obs.accountKeyHash)
 		if h.decodeEmail(after.obs.accountEmail) != sAcct {
 			h.t.Fatalf("%s live obs email %q disagrees with accountKeyHash %q", action, after.obs.accountEmail, after.obs.accountKeyHash)
@@ -833,6 +871,9 @@ func (h *accountCacheTraceHarness) recordObservedAdoptOnly(
 			h.t.Fatalf("%s unexpectedly mutated cooldown entries %v", action, mutated)
 		}
 		sExec := h.decodeExec(after.obs.executablePath)
+		if sExec != qExec {
+			h.t.Fatalf("%s live obs exec %s != call exec %s", action, sExec, qExec)
+		}
 		h.emitStep(action, args, "observed", "applied", "none", qAcct, sAcct, "none", "none", qExec, sExec, "none")
 		return
 	}
@@ -845,18 +886,24 @@ func (h *accountCacheTraceHarness) recordObservedAdoptOnly(
 func (h *accountCacheTraceHarness) recordObservedAdoptAndRecord(
 	action string,
 	args map[string]any,
-	scope, baseScope, execPath string,
+	call adoptObservedCall,
 	active QuotaCooldown,
 	applied bool,
 	before, after trackerLiveSnap,
 ) {
 	h.t.Helper()
-	qAcct := h.decodeScopeAcct(scope)
-	qExec := h.decodeExec(execPath)
+	if call.scopeKey == "" || call.executablePath == "" || call.accountKeyHash == "" || call.baseScope == "" {
+		h.t.Fatalf("%s missing required production call inputs: %+v", action, call)
+	}
+	qAcct := h.decodeScopeAcct(call.scopeKey)
+	if decodeFormalDiscHash(call.accountKeyHash) != qAcct || h.decodeEmail(call.accountEmail) != qAcct {
+		h.t.Fatalf("%s call account %q / email %q disagrees with scope acct %s", action, call.accountKeyHash, call.accountEmail, qAcct)
+	}
+	qExec := h.decodeExec(call.executablePath)
 	mutated, removed := diffTrackerEntries(before, after)
 	if applied {
-		if len(mutated) != 1 || mutated[0] != scope {
-			h.t.Fatalf("%s applied=true but mutated=%v want [%s]", action, mutated, scope)
+		if len(mutated) != 1 || mutated[0] != call.scopeKey {
+			h.t.Fatalf("%s applied=true but mutated=%v want [%s]", action, mutated, call.scopeKey)
 		}
 		if active.AccountEmail == "" {
 			h.t.Fatalf("%s applied=true returned empty QuotaCooldown.AccountEmail", action)
@@ -865,28 +912,29 @@ func (h *accountCacheTraceHarness) recordObservedAdoptAndRecord(
 		if sAcct != qAcct {
 			h.t.Fatalf("%s returned AccountEmail=%q (%s) mismatches scope acct %s", action, active.AccountEmail, sAcct, qAcct)
 		}
-		liveCD, isActiveNow := h.tracker.Active(scope)
+		liveCD, isActiveNow := h.tracker.Active(call.scopeKey)
 		if !isActiveNow || liveCD.AccountEmail != active.AccountEmail {
-			h.t.Fatalf("%s applied=true but Active(%s) returned active=%v email=%q", action, scope, isActiveNow, liveCD.AccountEmail)
+			h.t.Fatalf("%s applied=true but Active(%s) returned active=%v email=%q", action, call.scopeKey, isActiveNow, liveCD.AccountEmail)
 		}
-		if after.entries[scope].subject != "" {
-			h.t.Fatalf("%s adopted entry %s must not carry antigravitySubject %q", action, scope, after.entries[scope].subject)
+		if after.entries[call.scopeKey].subject != "" {
+			h.t.Fatalf("%s adopted entry %s must not carry antigravitySubject %q", action, call.scopeKey, after.entries[call.scopeKey].subject)
 		}
 		mutKey := h.mustKeyForScope(mutated[0])
 		sExec := "none"
 		if after.gen > before.gen {
-			if after.gen != before.gen+1 || !after.hasObs || after.obs.baseScope != baseScope || after.obs.executablePath != execPath {
-				h.t.Fatalf("%s gen advanced but live obs invalid: %+v", action, after.obs)
-			}
+			h.verifyAdoptedObservedIdentity(action, call, before, after)
 			if decodeFormalDiscHash(after.obs.accountKeyHash) != sAcct {
 				h.t.Fatalf("%s live obs acct %q mismatches recorded acct %s", action, after.obs.accountKeyHash, sAcct)
 			}
 			for liveScope := range after.entries {
-				if liveScope != scope && !antigravityLoginQuota(liveScope) {
+				if liveScope != call.scopeKey && !antigravityLoginQuota(liveScope) {
 					h.t.Fatalf("%s left stale legacy scope %s after adoption", action, liveScope)
 				}
 			}
 			sExec = h.decodeExec(after.obs.executablePath)
+			if sExec != qExec {
+				h.t.Fatalf("%s live obs exec %s != call exec %s", action, sExec, qExec)
+			}
 		} else if after.obs != before.obs || len(removed) != 0 {
 			h.t.Fatalf("%s merge-only branch unexpectedly changed obs or removed %v", action, removed)
 		}

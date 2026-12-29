@@ -304,7 +304,7 @@
         "OpStart",
         "DirectAdopt",
         "CredSwitch",
-        "OpFinishAdoptOnly"
+        "OpFinishRecord429"
       ],
       "replacements": [
         {
@@ -561,11 +561,7 @@
       "id": "observed-confirmed-alias-chain-drop",
       "description": "Drop confirmed supersededDiscoveryHash alias chaining in ChainedSuperseded (quota_cooldown.go:614-621) so confirmed re-adoption retains stale pre-chain alias",
       "expectedViolation": "ObservedIdentityIsolation",
-      "expectedTraceActionSequence": [
-        "OpStart",
-        "ConfirmWrapper",
-        "OpFinishAdoptOnly"
-      ],
+      "expectedTraceActionSequence": ["ConfirmWrapper", "DirectAdopt"],
       "replacements": [
         {
           "find": "  THEN obsAcct\n  ELSE sup\n",
