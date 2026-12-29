@@ -14,18 +14,6 @@ type bindingAccessActor struct {
 	owner   bool
 }
 
-// humanVisibleBindingsSQL is the FROM and WHERE of the active Context Bindings
-// whose names a search matches for the Document aliased document. Each row
-// joins its Room as room and its Task as item.
-const humanVisibleBindingsSQL = `
- document_context_bindings binding
- LEFT JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
- LEFT JOIN work_items item ON item.id=binding.work_item_id AND item.tenant_id=binding.tenant_id
- WHERE binding.document_id=document.id AND binding.tenant_id=document.tenant_id
-   AND binding.status='active'
-   AND ((binding.binding_kind='room' AND room.deletion_started_at IS NULL)
-     OR binding.binding_kind='task')`
-
 // CanReadInTx applies the read rule of Get without loading the Document by
 // delegating to resolve_human_document_access_v2.
 func CanReadInTx(ctx context.Context, tx pgx.Tx, accountID, documentID string) (bool, error) {
