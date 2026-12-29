@@ -327,12 +327,102 @@ var (
 	}
 )
 
+// validateStrictJSONStringSurrogates scans every JSON string literal in raw and
+// rejects unpaired UTF-16 surrogate escapes (\uD800..\uDFFF) as well as
+// malformed \uXXXX escapes, matching mobile strict RFC 8259 parsers instead of
+// letting encoding/json silently substitute U+FFFD. Valid surrogate pairs,
+// genuine U+FFFD, and escaped literal backslashes (e.g. "\\uD800") remain accepted.
+func validateStrictJSONStringSurrogates(raw []byte) error {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '"' {
+			continue
+		}
+		i++ // advance past opening quote
+		closed := false
+		for i < len(raw) {
+			b := raw[i]
+			if b == '"' {
+				closed = true
+				break
+			}
+			if b < 0x20 {
+				return errors.New("unescaped control character in JSON string")
+			}
+			if b != '\\' {
+				i++
+				continue
+			}
+			i++
+			if i >= len(raw) {
+				return errors.New("unterminated escape sequence in JSON string")
+			}
+			switch raw[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				unit, nextIdx, err := parseStrictJSONHex4(raw, i+1)
+				if err != nil {
+					return err
+				}
+				i = nextIdx
+				if unit >= 0xD800 && unit <= 0xDBFF {
+					if i+1 >= len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+						return fmt.Errorf("unpaired high UTF-16 surrogate \\u%04X in JSON string", unit)
+					}
+					low, afterLow, err := parseStrictJSONHex4(raw, i+2)
+					if err != nil {
+						return err
+					}
+					if low < 0xDC00 || low > 0xDFFF {
+						return fmt.Errorf("unpaired high UTF-16 surrogate \\u%04X followed by \\u%04X in JSON string", unit, low)
+					}
+					i = afterLow
+				} else if unit >= 0xDC00 && unit <= 0xDFFF {
+					return fmt.Errorf("unpaired low UTF-16 surrogate \\u%04X in JSON string", unit)
+				}
+			default:
+				return errors.New("invalid escape sequence in JSON string")
+			}
+		}
+		if !closed {
+			return errors.New("unterminated JSON string literal")
+		}
+	}
+	return nil
+}
+
+func parseStrictJSONHex4(raw []byte, start int) (uint16, int, error) {
+	if start+4 > len(raw) {
+		return 0, 0, errors.New("truncated \\uXXXX escape in JSON string")
+	}
+	var val uint16
+	for k := 0; k < 4; k++ {
+		b := raw[start+k]
+		var nibble uint16
+		switch {
+		case b >= '0' && b <= '9':
+			nibble = uint16(b - '0')
+		case b >= 'a' && b <= 'f':
+			nibble = uint16(b - 'a' + 10)
+		case b >= 'A' && b <= 'F':
+			nibble = uint16(b - 'A' + 10)
+		default:
+			return 0, 0, errors.New("invalid hex digit in \\uXXXX escape in JSON string")
+		}
+		val = (val << 4) | nibble
+	}
+	return val, start + 4, nil
+}
+
 // validateStrictRelayPairingJSON enforces exact canonical lowercase keys,
 // zero duplicate or case-colliding keys, strict schema value types, and zero
 // trailing tokens before json.Unmarshal so Go matches mobile preview parsers.
 func validateStrictRelayPairingJSON(raw []byte) error {
 	if !utf8.Valid(raw) {
 		return errors.New("relay pairing JSON is not valid UTF-8")
+	}
+	if err := validateStrictJSONStringSurrogates(raw); err != nil {
+		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()

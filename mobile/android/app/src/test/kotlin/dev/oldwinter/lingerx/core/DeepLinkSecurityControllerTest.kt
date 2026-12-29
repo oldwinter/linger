@@ -1401,5 +1401,38 @@ class DeepLinkSecurityControllerTest {
         assertNotNull(hybrid)
         assertEquals(victimShortFp, hybrid!!.identitySummary)
         assertEquals(listOf(relay1, lan1, vpn1), hybrid.allDisplayedEndpoints())
+
+        // Cross-parser UTF-16 surrogate parity: unpaired/malformed escapes fail closed,
+        // while valid surrogate pairs, genuine U+FFFD, and escaped literal backslashes pass.
+        val rejectedSurrogatePayloads = listOf(
+            """{"v":1,"name":"Mac \uD800","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","relays":[{"id":"r1","label":"Bad \uD800","url":"$relay1"}]}""",
+            """{"v":1,"name":"Mac","host_key":"$victimHostKey","invite":"inv_1","lan":["ws://192.168.1.55:48220/\uD800"]}""",
+            """{"v":1,"name":"Mac \\\uD800","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""",
+            """{"v":1,"name":"Mac \uDC00","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""",
+            """{"v":1,"name":"Mac \uD800\u0041","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""",
+            """{"v":1,"name":"Mac \uD800\uD800","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""",
+            """{"v":1,"name":"Mac \uDC00\uD800","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""",
+            """{"v":1,"name":"Mac \uD80","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""",
+            """{"v":1,"name":"Mac \uD80G","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""",
+        )
+        for (raw in rejectedSurrogatePayloads) {
+            val uri = encodeRelayPairPayload(raw)
+            assertNull("Expected unpaired/malformed surrogate to fail closed: $raw", PairUriPreviewParser.parse(uri))
+            assertFalse("Expected isAcceptableDeepLink to reject: $raw", PairUriPreviewParser.isAcceptableDeepLink(uri))
+        }
+
+        val acceptedUnicodePayloads = listOf(
+            """{"v":1,"name":"Mac \uD83D\uDE00","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""" to "Mac \uD83D\uDE00",
+            """{"v":1,"name":"Mac \uFFFD","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""" to "Mac \uFFFD",
+            """{"v":1,"name":"Mac ${'\uFFFD'}","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""" to "Mac \uFFFD",
+            """{"v":1,"name":"\\uD800","host_key":"$victimHostKey","invite":"inv_1","relay":"$relay1"}""" to "\\uD800",
+        )
+        for ((raw, expectedName) in acceptedUnicodePayloads) {
+            val parsed = PairUriPreviewParser.parse(encodeRelayPairPayload(raw))
+            assertNotNull("Expected valid Unicode payload to succeed: $raw", parsed)
+            assertEquals(expectedName, parsed!!.hostName)
+            assertEquals(victimShortFp, parsed.identitySummary)
+        }
     }
 }

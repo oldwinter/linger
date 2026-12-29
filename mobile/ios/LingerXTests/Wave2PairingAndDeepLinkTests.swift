@@ -230,6 +230,39 @@ final class Wave2PairingAndDeepLinkTests: XCTestCase {
         XCTAssertEqual(hybrid.identitySummary, victimShortFp)
         XCTAssertEqual(hybrid.targetAddress, relay1)
         XCTAssertEqual(hybrid.secondaryEndpoint, lan1)
+
+        // Cross-parser UTF-16 surrogate parity: unpaired/malformed escapes fail closed,
+        // while valid surrogate pairs, genuine U+FFFD, and escaped literal backslashes pass.
+        let rejectedSurrogates: [String] = [
+            #"{"v":1,"name":"Mac \uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","relays":[{"id":"r1","label":"Bad \uD800","url":"\#(relay1)"}]}"#,
+            #"{"v":1,"name":"Mac","host_key":"\#(victimHostKey)","invite":"inv_1","lan":["ws://192.168.1.55:48220/\uD800"]}"#,
+            #"{"v":1,"name":"Mac \\\uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uDC00","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uD800\u0041","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uD800\uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uDC00\uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uD80","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+            #"{"v":1,"name":"Mac \uD80G","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#,
+        ]
+        for raw in rejectedSurrogates {
+            let uri = encodeRelay(raw)
+            XCTAssertNil(PairUriPreviewParser.parse(uri), "Expected unpaired/malformed surrogate rejection for: \(raw)")
+            XCTAssertFalse(PairUriPreviewParser.isAcceptableDeepLink(uri))
+            XCTAssertNil(PairUriPreviewParser.parse(raw), "Expected raw JSON surrogate rejection for: \(raw)")
+        }
+
+        let acceptedUnicode: [(String, String)] = [
+            (#"{"v":1,"name":"Mac \uD83D\uDE00","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#, "Mac \u{1F600}"),
+            (#"{"v":1,"name":"Mac \uFFFD","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#, "Mac \u{FFFD}"),
+            (#"{"v":1,"name":"Mac \#("\u{FFFD}")","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#, "Mac \u{FFFD}"),
+            (#"{"v":1,"name":"\\uD800","host_key":"\#(victimHostKey)","invite":"inv_1","relay":"\#(relay1)"}"#, "\\uD800"),
+        ]
+        for (raw, expectedName) in acceptedUnicode {
+            let parsed = try XCTUnwrap(PairUriPreviewParser.parse(encodeRelay(raw)), "Expected valid Unicode payload to succeed: \(raw)")
+            XCTAssertEqual(parsed.hostName, expectedName)
+            XCTAssertEqual(parsed.identitySummary, victimShortFp)
+        }
     }
 
     func testDeepLinkSecurityGateEnforcesBiometricLockAndExplicitConfirmation() {

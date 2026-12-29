@@ -657,4 +657,70 @@ func TestRelayPairingURIStrictCrossParserParitySecurityMatrix(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("enforces UTF-16 surrogate escape parity with Android and iOS", func(t *testing.T) {
+		rejectedSurrogates := []struct {
+			name string
+			raw  string
+		}{
+			{"isolated_high_in_name", `{"v":1,"name":"Mac \uD800","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"isolated_high_in_relay_label", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","relays":[{"id":"r1","label":"Bad \uD800","url":"wss://r.example/ws"}]}`},
+			{"isolated_high_in_lan_array", `{"v":1,"name":"Mac","host_key":"` + victimHostKey + `","invite":"inv_1","lan":["ws://192.168.1.55:48220/\uD800"]}`},
+			{"escaped_backslash_then_isolated_high", `{"v":1,"name":"Mac \\\uD800","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"isolated_low_in_name", `{"v":1,"name":"Mac \uDC00","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"high_followed_by_bmp", `{"v":1,"name":"Mac \uD800\u0041","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"high_followed_by_high", `{"v":1,"name":"Mac \uD800\uD800","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"reversed_surrogates", `{"v":1,"name":"Mac \uDC00\uD800","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"truncated_unicode_escape", `{"v":1,"name":"Mac \uD80","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+			{"invalid_hex_unicode_escape", `{"v":1,"name":"Mac \uD80G","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`},
+		}
+		for _, tc := range rejectedSurrogates {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := ParseRelayPairingURI(encodeRaw(tc.raw)); err == nil {
+					t.Fatalf("ParseRelayPairingURI unexpectedly accepted %s: %s", tc.name, tc.raw)
+				}
+			})
+		}
+
+		acceptedUnicode := []struct {
+			name     string
+			raw      string
+			wantName string
+		}{
+			{
+				name:     "valid_surrogate_pair_emoji",
+				raw:      `{"v":1,"name":"Mac \uD83D\uDE00","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`,
+				wantName: "Mac \U0001F600",
+			},
+			{
+				name:     "genuine_escaped_replacement_char",
+				raw:      `{"v":1,"name":"Mac \uFFFD","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`,
+				wantName: "Mac \uFFFD",
+			},
+			{
+				name:     "genuine_literal_utf8_replacement_char",
+				raw:      `{"v":1,"name":"Mac ` + "\uFFFD" + `","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`,
+				wantName: "Mac \uFFFD",
+			},
+			{
+				name:     "escaped_literal_backslash_uD800",
+				raw:      `{"v":1,"name":"\\uD800","host_key":"` + victimHostKey + `","invite":"inv_1","relay":"wss://r.example/ws"}`,
+				wantName: `\uD800`,
+			},
+		}
+		for _, tc := range acceptedUnicode {
+			t.Run(tc.name, func(t *testing.T) {
+				parsed, err := ParseRelayPairingURI(encodeRaw(tc.raw))
+				if err != nil {
+					t.Fatalf("ParseRelayPairingURI(%s): %v", tc.name, err)
+				}
+				if parsed.Name != tc.wantName {
+					t.Fatalf("Name = %q, want %q", parsed.Name, tc.wantName)
+				}
+				if gotFP := shortFingerprint(parsed); gotFP != victimShortFP {
+					t.Fatalf("fingerprint = %q, want %q", gotFP, victimShortFP)
+				}
+			})
+		}
+	})
 }
