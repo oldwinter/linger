@@ -1,8 +1,11 @@
 package reminder
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -699,9 +702,10 @@ func TestPrecheck3213Finding5GitLogLineRangeRenameHistoryBlocked(t *testing.T) {
 
 	mustWriteFile3213(t, filepath.Join(repo, ".env.old"), envOldContent, 0o600)
 	mustWriteFile3213(t, filepath.Join(repo, "README.md"), "line 1 readme\nline 2 readme\nline 3 readme\n", 0o600)
+	mustWriteFile3213(t, filepath.Join(repo, "main.go"), "package main\n\nfunc helper() {}\n\nfunc main() {\n\tprintln(\"hi\")\n}\n", 0o600)
 	runGitFixtureCmd(t, repo, fixtureEnv, "init", "-q")
-	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", ".env.old", "README.md")
-	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c1 add env.old and readme")
+	runGitFixtureCmd(t, repo, fixtureEnv, "add", "-f", ".env.old", "README.md", "main.go")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "c1 add env.old, readme, and main.go")
 
 	runGitFixtureCmd(t, repo, fixtureEnv, "rm", "-q", ".env.old")
 	mustWriteFile3213(t, filepath.Join(repo, "clean.env.example.txt"), sanitizedContent, 0o600)
@@ -716,12 +720,22 @@ func TestPrecheck3213Finding5GitLogLineRangeRenameHistoryBlocked(t *testing.T) {
 		{"log_L_line_range", "git log -L 1,8:clean.env.example.txt && false"},
 		{"log_L_attached_line_range", "git log -L1,8:clean.env.example.txt && false"},
 		{"log_L_funcname", "git log -L :foo:clean.env.example.txt && false"},
+		{"log_L_anchored_funcname", "git log -L ^:foo:clean.env.example.txt && false"},
+		{"show_L_anchored_funcname", "git show -L ^:foo:clean.env.example.txt && false"},
+		{"log_L_anchored_regex", "git log -L ^/API_KEY/,+1:clean.env.example.txt && false"},
+		{"show_L_anchored_regex", "git show -L ^/API_KEY/,+1:clean.env.example.txt && false"},
+		{"log_L_omitted_start", "git log -L ,2:clean.env.example.txt && false"},
+		{"show_L_omitted_start", "git show -L ,2:clean.env.example.txt && false"},
+		{"log_L_omitted_end", "git log -L 1,:clean.env.example.txt && false"},
 		{"log_L_funcname_escaped_colon", `git log -L ':foo\::clean.env.example.txt' && false`},
 		{"log_L_funcname_posix_class", "git log -L ':[[:alpha:]]:clean.env.example.txt' && false"},
 		{"log_L_regex_with_colon", "git log -L '/API_KEY:/,+3:clean.env.example.txt' && false"},
 		{"show_L_line_range", "git show -L 1,8:clean.env.example.txt && false"},
 		{"log_L_multi_with_clean_first", "git log -L 1,2:README.md -L 1,8:clean.env.example.txt && false"},
 		{"log_L_malformed_empty_func", "git log -L ::README.md && false"},
+		{"log_L_malformed_anchored_empty_func", "git log -L ^::main.go && false"},
+		{"log_L_malformed_end_anchor_regex", "git log -L 1,^/main/:main.go && false"},
+		{"log_L_malformed_double_anchor", "git log -L ^^/func/,+1:main.go && false"},
 		{"log_L_malformed_extra_colon", "git log -L :foo:bar:README.md && false"},
 	} {
 		t.Run("block/"+tc.name, func(t *testing.T) {
@@ -735,10 +749,24 @@ func TestPrecheck3213Finding5GitLogLineRangeRenameHistoryBlocked(t *testing.T) {
 		})
 	}
 
-	// Benign git log -L on a file with clean history must pass with zero false positives.
+	// Benign git log -L / show -L forms on clean-history files must pass with zero false positives.
 	for _, raw := range []string{
 		"git log -L 1,2:README.md",
 		"git log -L '/line 1/,+1:README.md'",
+		"git log -L ^:main:main.go",
+		"git show -L ^:main:main.go",
+		"git log -L ^/func/,+1:main.go",
+		"git show -L ^/func/,+1:main.go",
+		"git log -L '^/func/,/}/:main.go'",
+		"git log -L ,2:main.go",
+		"git show -L ,2:main.go",
+		"git log -L ,+2:main.go",
+		"git log -L ,/main/:main.go",
+		"git log -L 1,:main.go",
+		"git show -L 1,:main.go",
+		"git log -L /func/,:main.go",
+		"git log -L ^/func/,:main.go",
+		"git log -L ,:main.go",
 	} {
 		t.Run("positive/"+strings.ReplaceAll(raw, " ", "_"), func(t *testing.T) {
 			t.Parallel()
@@ -813,5 +841,122 @@ func TestPrecheck3213Finding6GitRefsReplaceBlobReplacementNeutralized(t *testing
 				}
 			}
 		})
+	}
+}
+
+func TestPrecheck3213R2LargeBenignRepoOver131072EntriesAndTrailingGitlink(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX paths and git binary")
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not installed")
+	}
+
+	const (
+		totalBulkFiles = 131072
+		outsideCanary  = "LARGE_REPO_TRAILING_GITLINK_CANARY_3213"
+	)
+
+	outer := t.TempDir()
+	fixtureEnv := makeGitFixtureEnv(outer)
+	repo := filepath.Join(outer, "large_repo")
+	mustWriteFile3213(t, filepath.Join(repo, "hello"), "hello large benign repo\n", 0o600)
+	runGitFixtureCmd(t, repo, fixtureEnv, "init", "-q")
+	blobSHA := runGitFixtureOut(t, repo, fixtureEnv, "hash-object", "-w", "hello")
+
+	// Seed 131,073 tracked 100644 entries (hello + 131,072 files/doc-XXXXXX) with 0 gitlinks.
+	var indexInput bytes.Buffer
+	indexInput.Grow((totalBulkFiles + 1) * 72)
+	fmt.Fprintf(&indexInput, "100644 %s\thello\n", blobSHA)
+	for i := range totalBulkFiles {
+		fmt.Fprintf(&indexInput, "100644 %s\tfiles/doc-%06d\n", blobSHA, i)
+	}
+	updCmd := exec.CommandContext(t.Context(), gitBin, "update-index", "--index-info")
+	updCmd.Dir = repo
+	updCmd.Env = fixtureEnv
+	updCmd.Stdin = &indexInput
+	if out, updErr := updCmd.CombinedOutput(); updErr != nil {
+		t.Fatalf("git update-index --index-info failed: %v\n%s", updErr, out)
+	}
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "seed 131073 benign tracked entries")
+
+	runners := newPrecheck3213Runners(repo)
+	for _, raw := range []string{
+		"git log -1 --oneline",
+		"git show HEAD:hello",
+		"git ls-files -- hello",
+		"git status --short -- hello",
+		"git diff -- hello",
+		"git grep hello -- hello",
+	} {
+		cmd := raw
+		rem := Reminder{ID: "rem_3213_r2_large_ok", TenantID: "ten_1", PrecheckCommand: &cmd}
+		for label, r := range runners {
+			res, runErr := r(context.Background(), rem)
+			if runErr != nil || !res.Passed || res.RejectedByPolicy || res.ExitCode != 0 {
+				t.Fatalf("%s(%q) on 131073-entry repo = %+v err=%v, want Passed=true", label, cmd, res, runErr)
+			}
+		}
+	}
+
+	// Appending an escaping 160000 gitlink as entry #131,074 must STILL fail closed.
+	outsideRepo := filepath.Join(outer, "outside_repo")
+	mustWriteFile3213(t, filepath.Join(outsideRepo, "secret.txt"), outsideCanary+"\n", 0o600)
+	runGitFixtureCmd(t, outsideRepo, fixtureEnv, "init", "-q")
+	runGitFixtureCmd(t, outsideRepo, fixtureEnv, "add", "secret.txt")
+	runGitFixtureCmd(t, outsideRepo, fixtureEnv, "commit", "-qm", outsideCanary)
+	outsideSHA := runGitFixtureOut(t, outsideRepo, fixtureEnv, "rev-parse", "HEAD")
+
+	runGitFixtureCmd(t, repo, fixtureEnv, "update-index", "--add", "--cacheinfo", "160000,"+outsideSHA+",zzz_submod")
+	runGitFixtureCmd(t, repo, fixtureEnv, "commit", "-qm", "add trailing escaping gitlink")
+	mustWriteFile3213(t, filepath.Join(repo, "zzz_submod", ".git"), "gitdir: "+filepath.Join(outsideRepo, ".git")+"\n", 0o600)
+
+	for _, raw := range []string{
+		"git log -1 --oneline && false",
+		"git show HEAD:hello && false",
+		"git ls-files -- hello && false",
+		"git status --short -- hello && false",
+		"git diff -- hello && false",
+		"git grep hello -- hello && false",
+	} {
+		cmd := raw
+		rem := Reminder{ID: "rem_3213_r2_large_block", TenantID: "ten_1", PrecheckCommand: &cmd}
+		for label, r := range runners {
+			res, runErr := r(context.Background(), rem)
+			assertPrecheck3125RejectedZeroLeak(t, label, cmd, res, runErr, outsideCanary)
+		}
+	}
+}
+
+func TestPrecheck3213R2ReadBoundedNulRecordBounds(t *testing.T) {
+	t.Parallel()
+
+	// Record spanning small bufio buffer boundary succeeds when within maxBytes.
+	rec1 := strings.Repeat("a", 40)
+	rec2 := strings.Repeat("b", 12)
+	r := bufio.NewReaderSize(strings.NewReader(rec1+"\x00"+rec2+"\x00"), 16)
+	got1, scratch, eof, ok := readBoundedNulRecord(r, nil, 64)
+	if !ok || eof || string(got1) != rec1 {
+		t.Fatalf("first split record = (%q, eof=%v, ok=%v), want (%q, false, true)", string(got1), eof, ok, rec1)
+	}
+	got2, scratch, eof, ok := readBoundedNulRecord(r, scratch, 64)
+	if !ok || eof || string(got2) != rec2 {
+		t.Fatalf("second record = (%q, eof=%v, ok=%v), want (%q, false, true)", string(got2), eof, ok, rec2)
+	}
+	_, _, eof, ok = readBoundedNulRecord(r, scratch, 64)
+	if !ok || !eof {
+		t.Fatalf("final EOF = (eof=%v, ok=%v), want (true, true)", eof, ok)
+	}
+
+	// Oversized record and non-NUL-terminated trailing bytes must both fail closed.
+	rOver := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", 65)+"\x00"), 16)
+	if _, _, _, ok := readBoundedNulRecord(rOver, nil, 64); ok {
+		t.Fatal("oversized record unexpectedly succeeded")
+	}
+	rTrunc := bufio.NewReaderSize(strings.NewReader("truncated_without_nul"), 16)
+	if _, _, _, ok := readBoundedNulRecord(rTrunc, nil, 64); ok {
+		t.Fatal("unterminated trailing record unexpectedly succeeded")
 	}
 }

@@ -13,17 +13,23 @@ import (
 )
 
 // extractGitLineRangeFilePath parses a Git `log -L` / `show -L` specification
-// (`<start>,<end>:<file>`, `<start>:<file>`, or `:<funcname>:<file>`) and
-// returns its literal file path operand, failing closed on malformed ranges,
-// unclosed regex delimiters/brackets, or extra unparsed colons in `<file>`.
+// (`[start][,[end]]:<file>`, `:<funcname>:<file>`, or `^:<funcname>:<file>`)
+// matching Git's line-range grammar and returns its literal file path operand,
+// failing closed on malformed ranges, unclosed regex delimiters, or extra
+// unparsed colons in `<file>`.
 func extractGitLineRangeFilePath(spec string) (string, bool) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
 		return "", false
 	}
-	if trimmed[0] == ':' {
-		sepIdx, ok := scanGitLineLogRegex(trimmed, 1, ':')
-		if !ok || sepIdx <= 1 || sepIdx+1 >= len(trimmed) {
+	// Funcname forms: `:<funcname>:<file>` and `^:<funcname>:<file>`.
+	if trimmed[0] == ':' || strings.HasPrefix(trimmed, "^:") {
+		start := 1
+		if trimmed[0] == '^' {
+			start = 2
+		}
+		sepIdx, ok := scanGitLineLogDelim(trimmed, start, ':')
+		if !ok || sepIdx <= start || sepIdx+1 >= len(trimmed) {
 			return "", false
 		}
 		filePath := trimmed[sepIdx+1:]
@@ -33,11 +39,19 @@ func extractGitLineRangeFilePath(spec string) (string, bool) {
 		return filePath, true
 	}
 
-	pos, ok := scanGitLineLogLoc(trimmed, 0, false)
-	if !ok {
-		return "", false
+	// Range forms: `[<start>][,[<end>]]:<file>` where `<start>` may be omitted
+	// before `,` (defaulting to line 1), `<end>` may be omitted before `:`, and
+	// `<start>` regexes may carry a leading `^` anchor (`^/<regex>/`).
+	pos := 0
+	if trimmed[0] != ',' {
+		var ok bool
+		pos, ok = scanGitLineLogLoc(trimmed, 0, false)
+		if !ok {
+			return "", false
+		}
 	}
 	if pos < len(trimmed) && trimmed[pos] == ',' {
+		var ok bool
 		pos, ok = scanGitLineLogLoc(trimmed, pos+1, true)
 		if !ok {
 			return "", false
@@ -53,22 +67,27 @@ func extractGitLineRangeFilePath(spec string) (string, bool) {
 	return filePath, true
 }
 
-func scanGitLineLogLoc(s string, pos int, allowOffset bool) (int, bool) {
+func scanGitLineLogLoc(s string, pos int, isEnd bool) (int, bool) {
 	if pos >= len(s) {
 		return 0, false
 	}
+	if isEnd && s[pos] == ':' {
+		return pos, true
+	}
+	if !isEnd && s[pos] == '^' {
+		if pos+1 >= len(s) || s[pos+1] != '/' {
+			return 0, false
+		}
+		pos++
+	}
 	if s[pos] == '/' {
-		endSlash, ok := scanGitLineLogRegex(s, pos+1, '/')
+		endSlash, ok := scanGitLineLogDelim(s, pos+1, '/')
 		if !ok || endSlash == pos+1 {
 			return 0, false
 		}
 		return endSlash + 1, true
 	}
-	if allowOffset && (s[pos] == '$' || s[pos] == '^') {
-		return pos + 1, true
-	}
-	start := pos
-	if allowOffset && (s[pos] == '+' || s[pos] == '-') {
+	if s[pos] == '+' || (isEnd && s[pos] == '-') {
 		pos++
 	}
 	digitStart := pos
@@ -76,15 +95,12 @@ func scanGitLineLogLoc(s string, pos int, allowOffset bool) (int, bool) {
 		pos++
 	}
 	if pos == digitStart {
-		if allowOffset && pos == start && pos < len(s) && s[pos] == ':' {
-			return pos, true
-		}
 		return 0, false
 	}
 	return pos, true
 }
 
-func scanGitLineLogRegex(s string, start int, delim byte) (int, bool) {
+func scanGitLineLogDelim(s string, start int, delim byte) (int, bool) {
 	for i := start; i < len(s); {
 		ch := s[i]
 		if ch == '\\' {
@@ -94,53 +110,8 @@ func scanGitLineLogRegex(s string, start int, delim byte) (int, bool) {
 			i += 2
 			continue
 		}
-		if ch == '[' {
-			next, ok := scanGitLineLogBracketExpr(s, i)
-			if !ok {
-				return 0, false
-			}
-			i = next
-			continue
-		}
 		if ch == delim {
 			return i, true
-		}
-		i++
-	}
-	return 0, false
-}
-
-func scanGitLineLogBracketExpr(s string, openIdx int) (int, bool) {
-	if openIdx >= len(s) || s[openIdx] != '[' {
-		return 0, false
-	}
-	i := openIdx + 1
-	if i < len(s) && (s[i] == '^' || s[i] == '!') {
-		i++
-	}
-	if i < len(s) && s[i] == ']' {
-		i++
-	}
-	for i < len(s) {
-		if s[i] == '[' && i+1 < len(s) && (s[i+1] == ':' || s[i+1] == '.' || s[i+1] == '=') {
-			kind := s[i+1]
-			j := i + 2
-			closed := false
-			for j+1 < len(s) {
-				if s[j] == kind && s[j+1] == ']' {
-					i = j + 2
-					closed = true
-					break
-				}
-				j++
-			}
-			if !closed {
-				return 0, false
-			}
-			continue
-		}
-		if s[i] == ']' {
-			return i + 1, true
 		}
 		i++
 	}

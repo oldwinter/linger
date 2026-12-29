@@ -17,9 +17,16 @@ import (
 const (
 	maxGitTrackedFilesCheck  = 131072
 	maxGitLsTreeCaptureBytes = 256 << 10
+	maxGitIndexRecordBytes   = 64 << 10
+	maxGitCheckedDirsCache   = 65536
 	maxGitGitlinkAuditDepth  = 8
 	maxGitGitlinkAuditCount  = 256
+
+	gitCheckedDirPresent uint8 = 1
+	gitCheckedDirMissing uint8 = 2
 )
+
+var gitIndexGitlinkModePrefix = []byte("160000 ")
 
 type gitRuntimePolicyOutcome struct {
 	allowed                   bool
@@ -39,8 +46,13 @@ func verifyConfinedGitRuntimePolicy(
 		return gitRuntimePolicyOutcome{}
 	}
 	switch inv.subcommand {
-	case "status", "diff", "show", "log", "grep", "blame", "ls-files":
-		treeOK, timedOut, canceled := verifyConfinedGitWorkingTree(runCtx, parentCtx, execPath, inv, env, workDir, resolvedRoot)
+	case "grep", "diff", "blame":
+		treeOK, timedOut, canceled := verifyConfinedGitWorkingTree(runCtx, parentCtx, execPath, inv, env, workDir, resolvedRoot, true)
+		if !treeOK || timedOut || canceled {
+			return gitRuntimePolicyOutcome{timedOut: timedOut, canceled: canceled}
+		}
+	case "status", "show", "log", "ls-files":
+		treeOK, timedOut, canceled := verifyConfinedGitWorkingTree(runCtx, parentCtx, execPath, inv, env, workDir, resolvedRoot, false)
 		if !treeOK || timedOut || canceled {
 			return gitRuntimePolicyOutcome{timedOut: timedOut, canceled: canceled}
 		}
@@ -90,6 +102,7 @@ func verifyConfinedGitWorkingTree(
 	inv parsedReadOnlyGitInvocation,
 	env []string,
 	workDir, resolvedRoot string,
+	checkWorkingTreeFiles bool,
 ) (allowed, timedOut, canceled bool) {
 	if resolvedRoot == "" {
 		return false, false, false
@@ -109,7 +122,7 @@ func verifyConfinedGitWorkingTree(
 
 	lsCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"ls-files", "-s", "-z"}))
 	lsCmd.Dir, lsCmd.Env = topLevel, env
-	ok, gitlinks, to, canc := inspectGitTrackedWorkingTreeEntries(runCtx, parentCtx, lsCmd, topLevel)
+	ok, gitlinks, to, canc := inspectGitTrackedWorkingTreeEntries(runCtx, parentCtx, lsCmd, topLevel, checkWorkingTreeFiles)
 	if !ok || to || canc {
 		return false, to, canc
 	}
@@ -119,10 +132,53 @@ func verifyConfinedGitWorkingTree(
 	return verifyConfinedGitGitlinks(runCtx, parentCtx, execPath, topLevel, gitlinks, env, resolvedRoot)
 }
 
+func readBoundedNulRecord(reader *bufio.Reader, scratch []byte, maxBytes int) (rec, nextScratch []byte, eof, ok bool) {
+	chunk, err := reader.ReadSlice(0)
+	if err == nil {
+		if len(chunk) == 0 || len(chunk)-1 > maxBytes {
+			return nil, scratch[:0], false, false
+		}
+		return chunk[:len(chunk)-1], scratch[:0], false, true
+	}
+	if errors.Is(err, io.EOF) {
+		if len(chunk) == 0 {
+			return nil, scratch[:0], true, true
+		}
+		return nil, scratch[:0], false, false
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return nil, scratch[:0], false, false
+	}
+
+	scratch = append(scratch[:0], chunk...)
+	for {
+		if len(scratch) > maxBytes {
+			return nil, scratch[:0], false, false
+		}
+		part, partErr := reader.ReadSlice(0)
+		if partErr == nil {
+			if len(part) == 0 || len(scratch)+len(part)-1 > maxBytes {
+				return nil, scratch[:0], false, false
+			}
+			scratch = append(scratch, part[:len(part)-1]...)
+			return scratch, scratch, false, true
+		}
+		if errors.Is(partErr, bufio.ErrBufferFull) {
+			if len(scratch)+len(part) > maxBytes {
+				return nil, scratch[:0], false, false
+			}
+			scratch = append(scratch, part...)
+			continue
+		}
+		return nil, scratch[:0], false, false
+	}
+}
+
 func inspectGitTrackedWorkingTreeEntries(
 	runCtx, parentCtx context.Context,
 	cmd *exec.Cmd,
 	topLevel string,
+	checkWorkingTreeFiles bool,
 ) (allowed bool, gitlinks []string, timedOut, canceled bool) {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -152,40 +208,63 @@ func inspectGitTrackedWorkingTreeEntries(
 	}
 	_ = w.Close()
 
-	checkedDirs := make(map[string]struct{}, 64)
+	var checkedDirs map[string]uint8
+	if checkWorkingTreeFiles {
+		checkedDirs = make(map[string]uint8, 64)
+	}
+	seenGitlinks := make(map[string]struct{}, 4)
 	scanSafe := true
 	scanDone := make(chan struct{})
 	go func() {
 		defer close(scanDone)
 		reader := bufio.NewReaderSize(r, 32<<10)
-		entries := 0
+		var scratch []byte
 		for {
-			rec, readErr := reader.ReadString(0)
-			if len(rec) > 0 {
-				rec = strings.TrimSuffix(rec, "\x00")
-				if rec != "" {
-					entries++
-					if entries > maxGitTrackedFilesCheck {
-						scanSafe = false
-						closeRead()
-						return
-					}
-					entryOK, gitlinkRel := verifyTrackedGitIndexEntryOnDisk(topLevel, rec, checkedDirs)
-					if !entryOK {
-						scanSafe = false
-						closeRead()
-						return
-					}
-					if gitlinkRel != "" {
-						gitlinks = append(gitlinks, gitlinkRel)
-					}
-				}
-			}
-			if readErr != nil {
-				if !errors.Is(readErr, io.EOF) {
-					scanSafe = false
-				}
+			var (
+				rec []byte
+				eof bool
+				ok  bool
+			)
+			rec, scratch, eof, ok = readBoundedNulRecord(reader, scratch, maxGitIndexRecordBytes)
+			if !ok {
+				scanSafe = false
+				closeRead()
 				return
+			}
+			if eof {
+				return
+			}
+			tabIdx := bytes.IndexByte(rec, '\t')
+			if tabIdx <= 0 || tabIdx+1 >= len(rec) {
+				scanSafe = false
+				closeRead()
+				return
+			}
+			// Subcommands that do not read regular working-tree files only need
+			// to discover and audit 160000 gitlinks, avoiding per-file Lstat
+			// overhead on large repositories while still scanning every entry.
+			if !checkWorkingTreeFiles && !bytes.HasPrefix(rec[:tabIdx], gitIndexGitlinkModePrefix) {
+				continue
+			}
+			if checkedDirs == nil {
+				checkedDirs = make(map[string]uint8, 64)
+			}
+			entryOK, gitlinkRel := verifyTrackedGitIndexEntryOnDisk(topLevel, string(rec), checkedDirs)
+			if !entryOK {
+				scanSafe = false
+				closeRead()
+				return
+			}
+			if gitlinkRel != "" {
+				if _, seen := seenGitlinks[gitlinkRel]; !seen {
+					if len(seenGitlinks) >= maxGitGitlinkAuditCount {
+						scanSafe = false
+						closeRead()
+						return
+					}
+					seenGitlinks[gitlinkRel] = struct{}{}
+					gitlinks = append(gitlinks, gitlinkRel)
+				}
 			}
 		}
 	}()
@@ -217,7 +296,7 @@ func inspectGitTrackedWorkingTreeEntries(
 	}
 }
 
-func verifyTrackedGitIndexEntryOnDisk(topLevel, record string, checkedDirs map[string]struct{}) (ok bool, gitlinkRel string) {
+func verifyTrackedGitIndexEntryOnDisk(topLevel, record string, checkedDirs map[string]uint8) (ok bool, gitlinkRel string) {
 	meta, relPath, hasTab := strings.Cut(record, "\t")
 	if !hasTab || relPath == "" {
 		return false, ""
@@ -238,18 +317,25 @@ func verifyTrackedGitIndexEntryOnDisk(topLevel, record string, checkedDirs map[s
 	// (never a symlink or Windows reparse point redirecting outside WorkDir).
 	for i := 1; i < len(parts); i++ {
 		ancestor := strings.Join(parts[:i], "/")
-		if _, done := checkedDirs[ancestor]; done {
+		if state, done := checkedDirs[ancestor]; done {
+			if state == gitCheckedDirMissing {
+				return true, ""
+			}
 			continue
 		}
-		checkedDirs[ancestor] = struct{}{}
+		if len(checkedDirs) >= maxGitCheckedDirsCache {
+			clear(checkedDirs)
+		}
 		dirPath := filepath.Join(topLevel, filepath.FromSlash(ancestor))
 		dinfo, derr := os.Lstat(dirPath)
 		if errors.Is(derr, os.ErrNotExist) {
-			break
+			checkedDirs[ancestor] = gitCheckedDirMissing
+			return true, ""
 		}
 		if derr != nil || dinfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(dirPath, dinfo) {
 			return false, ""
 		}
+		checkedDirs[ancestor] = gitCheckedDirPresent
 	}
 
 	fullPath := filepath.Join(topLevel, filepath.FromSlash(slashed))
@@ -356,7 +442,7 @@ func verifyConfinedGitGitlinks(
 
 		lsCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs([]string{"ls-files", "-s", "-z"}))
 		lsCmd.Dir, lsCmd.Env = resolvedSub, env
-		nestedOK, nestedGitlinks, to, canc := inspectGitTrackedWorkingTreeEntries(runCtx, parentCtx, lsCmd, resolvedSub)
+		nestedOK, nestedGitlinks, to, canc := inspectGitTrackedWorkingTreeEntries(runCtx, parentCtx, lsCmd, resolvedSub, false)
 		if to || canc {
 			return false, to, canc
 		}
