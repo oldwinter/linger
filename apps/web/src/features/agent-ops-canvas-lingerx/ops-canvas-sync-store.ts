@@ -972,13 +972,13 @@ function advanceFieldTracker<T>(
   // R7-01: Any newer authoritative present value transitions the tracker out of
   // ABSENT so restored geometry is never discarded on PUT ACK.
   tracker.remoteClearedToAbsent = false;
-  if (equals(remote, tracker.sent)) {
+  if (!tracker.remoteOverridden && equals(remote, tracker.sent)) {
     tracker.echoSeen = true;
     return "echo";
   }
   const differsFromBase =
     tracker.base.kind === "absent" || !equals(remote, tracker.base.value);
-  if (tracker.echoSeen || differsFromBase) {
+  if (tracker.remoteOverridden || tracker.echoSeen || differsFromBase) {
     tracker.remoteOverridden = true;
     return "overridden";
   }
@@ -1547,6 +1547,9 @@ export class OpsCanvasTenantSyncStore {
   ): boolean {
     const targetSeq = this.nonLayoutRefreshRequestedSeq;
     for (const ep of this.activeAuthoritativeFetchEpochs) {
+      if (ep < this.latestActiveFetchEpoch) {
+        continue;
+      }
       if (excludeFetchEpoch !== undefined && ep === excludeFetchEpoch) {
         continue;
       }
@@ -1560,6 +1563,9 @@ export class OpsCanvasTenantSyncStore {
 
   private hasActiveAuthoritativeFetchAtCurrentWriteEpoch(): boolean {
     for (const ep of this.activeAuthoritativeFetchEpochs) {
+      if (ep < this.latestActiveFetchEpoch) {
+        continue;
+      }
       const meta = this.fetchStartMeta.get(ep);
       if (
         meta &&
@@ -3430,6 +3436,7 @@ export class OpsCanvasTenantSyncStore {
       return deltaAxis;
     }
     if (remoteVal === deltaAxis.value) {
+      deltaAxis.base = { kind: "present", value: remoteVal };
       return deltaAxis;
     }
     const serverChanged =
@@ -3780,7 +3787,10 @@ export class OpsCanvasTenantSyncStore {
       if (this.putInFlight && this.inFlightGroupLabelTrackers.has(groupId)) {
         continue;
       }
-      if (remote.label === delta.value) continue;
+      if (remote.label === delta.value) {
+        delta.base = { kind: "present", value: remote.label };
+        continue;
+      }
       const prev = this.confirmedServerGroups.get(groupId);
       const serverChanged =
         !prev ||
@@ -3829,14 +3839,24 @@ export class OpsCanvasTenantSyncStore {
         for (const [nodeId, tracker] of trackerMap.entries()) {
           const remoteHas = remoteSet.has(nodeId);
           const sentHas = tracker.action === "add";
-          if (remoteHas === sentHas) {
+          if (!tracker.remoteOverridden && remoteHas === sentHas) {
             tracker.echoSeen = true;
-          } else if (tracker.echoSeen || remoteHas !== tracker.basePresent) {
+            const pending = pendingMap?.get(nodeId);
+            if (pending) {
+              pending.basePresent = remoteHas;
+            }
+          } else if (
+            tracker.remoteOverridden ||
+            tracker.echoSeen ||
+            remoteHas !== tracker.basePresent
+          ) {
             tracker.remoteOverridden = true;
             const pending = pendingMap?.get(nodeId);
             if (pending && pending.opId <= this.inFlightOpId) {
               this.conflictDetectedInEditGen = true;
               pendingMap?.delete(nodeId);
+            } else if (pending && remoteHas === (pending.action === "add")) {
+              pending.basePresent = remoteHas;
             }
           }
         }
@@ -3847,10 +3867,24 @@ export class OpsCanvasTenantSyncStore {
     }
 
     for (const [groupId, memberMap] of this.groupMembers.entries()) {
-      if (!remoteGroupById.has(groupId) && !this.groupCreated.has(groupId)) {
+      const remoteG = remoteGroupById.get(groupId);
+      if (!remoteG && !this.groupCreated.has(groupId)) {
         this.conflictDetectedInEditGen = true;
         this.groupMembers.delete(groupId);
         continue;
+      }
+      if (isAuthoritativeFullSnapshot && remoteG) {
+        const remoteSet = new Set(safeStringArray(remoteG.nodeIds));
+        const inFlightTrackers = this.putInFlight
+          ? this.inFlightGroupMemberTrackers.get(groupId)
+          : undefined;
+        for (const [nodeId, entry] of memberMap.entries()) {
+          if (inFlightTrackers?.has(nodeId)) continue;
+          const remoteHas = remoteSet.has(nodeId);
+          if (remoteHas === (entry.action === "add")) {
+            entry.basePresent = remoteHas;
+          }
+        }
       }
       if (!skipTopologyAbsencePruning) {
         for (const nodeId of memberMap.keys()) {
@@ -3955,18 +3989,21 @@ export class OpsCanvasTenantSyncStore {
         const matchesDelta =
           sameViewport(remoteVp, this.viewportDelta.value) ||
           isExactSerializedViewportEcho(this.viewportDelta.value, remoteVp);
-        const serverChanged =
-          (this.confirmedViewport !== null &&
-            !sameViewport(this.confirmedViewport, remoteVp)) ||
-          this.viewportDelta.base.kind === "absent" ||
-          !sameViewport(this.viewportDelta.base.value, remoteVp);
-        if (
-          serverChanged &&
-          !matchesDelta &&
-          (!this.putInFlight || this.viewportDelta.opId <= this.inFlightOpId)
-        ) {
-          this.conflictDetectedInEditGen = true;
-          this.viewportDelta = null;
+        if (matchesDelta) {
+          this.viewportDelta.base = { kind: "present", value: remoteVp };
+        } else {
+          const serverChanged =
+            (this.confirmedViewport !== null &&
+              !sameViewport(this.confirmedViewport, remoteVp)) ||
+            this.viewportDelta.base.kind === "absent" ||
+            !sameViewport(this.viewportDelta.base.value, remoteVp);
+          if (
+            serverChanged &&
+            (!this.putInFlight || this.viewportDelta.opId <= this.inFlightOpId)
+          ) {
+            this.conflictDetectedInEditGen = true;
+            this.viewportDelta = null;
+          }
         }
       }
     }
@@ -3991,17 +4028,21 @@ export class OpsCanvasTenantSyncStore {
           }
         }
       } else if (this.lensDelta) {
-        const serverChanged =
-          (this.confirmedLens !== null && this.confirmedLens !== remoteLens) ||
-          this.lensDelta.base.kind === "absent" ||
-          this.lensDelta.base.value !== remoteLens;
-        if (
-          serverChanged &&
-          remoteLens !== this.lensDelta.value &&
-          (!this.putInFlight || this.lensDelta.opId <= this.inFlightOpId)
-        ) {
-          this.conflictDetectedInEditGen = true;
-          this.lensDelta = null;
+        if (remoteLens === this.lensDelta.value) {
+          this.lensDelta.base = { kind: "present", value: remoteLens };
+        } else {
+          const serverChanged =
+            (this.confirmedLens !== null &&
+              this.confirmedLens !== remoteLens) ||
+            this.lensDelta.base.kind === "absent" ||
+            this.lensDelta.base.value !== remoteLens;
+          if (
+            serverChanged &&
+            (!this.putInFlight || this.lensDelta.opId <= this.inFlightOpId)
+          ) {
+            this.conflictDetectedInEditGen = true;
+            this.lensDelta = null;
+          }
         }
       }
     }
@@ -4920,10 +4961,10 @@ export class OpsCanvasTenantSyncStore {
             this.requiredResyncFetchEpoch,
           )
         ) {
-          const awaitedCoveringEpochs = new Set<number>();
+          let minAwaitedEpoch = Number.POSITIVE_INFINITY;
           for (const ep of this.activeAuthoritativeFetchEpochs) {
-            if (ep >= this.requiredResyncFetchEpoch) {
-              awaitedCoveringEpochs.add(ep);
+            if (ep >= this.requiredResyncFetchEpoch && ep < minAwaitedEpoch) {
+              minAwaitedEpoch = ep;
             }
           }
           await new Promise<void>((resolve) => {
@@ -4948,7 +4989,8 @@ export class OpsCanvasTenantSyncStore {
           }
           if (this.resyncBlockedByFailure) {
             if (
-              awaitedCoveringEpochs.has(this.lastWriteEpochSupersededFetchEpoch)
+              minAwaitedEpoch < Number.POSITIVE_INFINITY &&
+              this.lastWriteEpochSupersededFetchEpoch >= minAwaitedEpoch
             ) {
               return "superseded-by-write-epoch";
             }
@@ -6079,6 +6121,9 @@ export class OpsCanvasTenantSyncStore {
       );
       this.ackDeltasAndAdvanceBaselines(flushedOpId, reconciledLayout, {
         payloadGroupById,
+        payloadLens: normalizeLens(prepared.payload.viewMode),
+        payloadNodes: prepared.payload.nodes ?? {},
+        payloadViewport: sentUnroundedViewport,
         representedNodeIds,
         sentCreatedGroupIds,
         sentDeletedGroupIds,
@@ -6488,6 +6533,9 @@ export class OpsCanvasTenantSyncStore {
     reconciledLayout: OpsCanvasSnapshotResponse["layout"],
     ackMeta: {
       readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
+      readonly payloadLens: OpsCanvasLens;
+      readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
+      readonly payloadViewport: OpsCanvasViewport;
       readonly representedNodeIds: ReadonlySet<string>;
       readonly sentCreatedGroupIds: ReadonlySet<string>;
       readonly sentDeletedGroupIds: ReadonlySet<string>;
@@ -6515,20 +6563,29 @@ export class OpsCanvasTenantSyncStore {
       ? normalizeLens(reconciledLayout.viewMode)
       : null;
 
-    // R30 [F1]: Before advancing surviving queued scalar/viewport/lens
+    // R30/R31 [F1, P2-1..P2-4, P3-2]: Before advancing surviving queued
     // baselines on PUT 200 settlement, reconcile queued fields against
     // intervening authoritative remote changes — advance baselines ONLY on
-    // confirmed local echoes of this PUT or unchanged baselines, and retire
-    // stale queued fields overridden by an unrelated remote write with conflict!
+    // non-overridden local PUT confirmation, own first-time payload
+    // materialization, or unchanged baselines (using exact equality for base
+    // checks and directional precision echo matching for sent values).
     const reconcileSurvivingScalarOnAck = <T>(
       delta: FieldDelta<T>,
       confirmedVal: T | undefined,
       tracker: InFlightFieldTracker<T> | undefined,
-      sentCreatedVal: T | undefined,
+      sentMaterializedVal: T | undefined,
+      preserveIfAbsent = false,
       equals: (a: T, b: T) => boolean = (a, b) => a === b,
+      matchesSentEcho: (sent: T, remote: T) => boolean = equals,
     ): FieldDelta<T> | undefined => {
+      const trackerConfirmedA = Boolean(
+        tracker && !tracker.remoteOverridden && !tracker.remoteClearedToAbsent,
+      );
       if (confirmedVal === undefined) {
-        if (tracker) {
+        if (preserveIfAbsent) {
+          return delta;
+        }
+        if (trackerConfirmedA) {
           delta.base = { kind: "absent" };
           return delta;
         }
@@ -6539,17 +6596,18 @@ export class OpsCanvasTenantSyncStore {
         }
         return delta;
       }
-      if (equals(confirmedVal, delta.value)) {
+      if (matchesSentEcho(delta.value, confirmedVal)) {
         delta.base = { kind: "present", value: confirmedVal };
         return delta;
       }
-      if (tracker) {
+      if (trackerConfirmedA && matchesSentEcho(tracker!.sent, confirmedVal)) {
         delta.base = { kind: "present", value: confirmedVal };
         return delta;
       }
       if (
-        sentCreatedVal !== undefined &&
-        equals(confirmedVal, sentCreatedVal)
+        !tracker &&
+        sentMaterializedVal !== undefined &&
+        matchesSentEcho(sentMaterializedVal, confirmedVal)
       ) {
         delta.base = { kind: "present", value: confirmedVal };
         return delta;
@@ -6574,6 +6632,7 @@ export class OpsCanvasTenantSyncStore {
       const confirmed = confirmedNodes[id];
       const wasRepresented = ackMeta.representedNodeIds.has(id);
       const tracker = this.inFlightNodeTrackers.get(id);
+      const payloadNode = ackMeta.payloadNodes[id];
       if (delta.x) {
         if (delta.x.opId <= flushedOpId && wasRepresented) {
           delta.x = undefined;
@@ -6582,7 +6641,7 @@ export class OpsCanvasTenantSyncStore {
             delta.x,
             confirmed?.x,
             tracker?.x,
-            undefined,
+            delta.x.base.kind === "absent" ? payloadNode?.x : undefined,
           );
         }
       }
@@ -6594,7 +6653,7 @@ export class OpsCanvasTenantSyncStore {
             delta.y,
             confirmed?.y,
             tracker?.y,
-            undefined,
+            delta.y.base.kind === "absent" ? payloadNode?.y : undefined,
           );
         }
       }
@@ -6608,13 +6667,9 @@ export class OpsCanvasTenantSyncStore {
       const wasRepresented = ackMeta.payloadGroupById.has(id);
       const supersededBySentDelete = ackMeta.sentDeletedGroupIds.has(id);
       const tracker = this.inFlightGroupPosTrackers.get(id);
-      const createTracker = this.inFlightGroupCreateTrackers.get(id);
-      const sentCreated =
-        ackMeta.sentCreatedGroupIds.has(id) &&
-        !createTracker?.remoteDiverged &&
-        !createTracker?.remoteDeleted
-          ? ackMeta.payloadGroupById.get(id)
-          : undefined;
+      const payloadGroup = ackMeta.payloadGroupById.get(id);
+      const createdByThisPut = ackMeta.sentCreatedGroupIds.has(id);
+      const preserveIfAbsent = this.groupCreated.has(id);
       if (delta.x) {
         if (delta.x.opId <= flushedOpId && wasRepresented) {
           delta.x = undefined;
@@ -6627,7 +6682,10 @@ export class OpsCanvasTenantSyncStore {
             delta.x,
             confirmed?.x,
             tracker?.x,
-            sentCreated?.x,
+            createdByThisPut || delta.x.base.kind === "absent"
+              ? payloadGroup?.x
+              : undefined,
+            preserveIfAbsent,
           );
         }
       }
@@ -6643,7 +6701,10 @@ export class OpsCanvasTenantSyncStore {
             delta.y,
             confirmed?.y,
             tracker?.y,
-            sentCreated?.y,
+            createdByThisPut || delta.y.base.kind === "absent"
+              ? payloadGroup?.y
+              : undefined,
+            preserveIfAbsent,
           );
         }
       }
@@ -6657,13 +6718,9 @@ export class OpsCanvasTenantSyncStore {
       const wasRepresented = ackMeta.payloadGroupById.has(id);
       const supersededBySentDelete = ackMeta.sentDeletedGroupIds.has(id);
       const tracker = this.inFlightGroupSizeTrackers.get(id);
-      const createTracker = this.inFlightGroupCreateTrackers.get(id);
-      const sentCreated =
-        ackMeta.sentCreatedGroupIds.has(id) &&
-        !createTracker?.remoteDiverged &&
-        !createTracker?.remoteDeleted
-          ? ackMeta.payloadGroupById.get(id)
-          : undefined;
+      const payloadGroup = ackMeta.payloadGroupById.get(id);
+      const createdByThisPut = ackMeta.sentCreatedGroupIds.has(id);
+      const preserveIfAbsent = this.groupCreated.has(id);
       if (delta.width) {
         if (delta.width.opId <= flushedOpId && wasRepresented) {
           delta.width = undefined;
@@ -6676,7 +6733,10 @@ export class OpsCanvasTenantSyncStore {
             delta.width,
             confirmed?.width,
             tracker?.width,
-            sentCreated?.width,
+            createdByThisPut || delta.width.base.kind === "absent"
+              ? payloadGroup?.width
+              : undefined,
+            preserveIfAbsent,
           );
         }
       }
@@ -6692,7 +6752,10 @@ export class OpsCanvasTenantSyncStore {
             delta.height,
             confirmed?.height,
             tracker?.height,
-            sentCreated?.height,
+            createdByThisPut || delta.height.base.kind === "absent"
+              ? payloadGroup?.height
+              : undefined,
+            preserveIfAbsent,
           );
         }
       }
@@ -6715,18 +6778,17 @@ export class OpsCanvasTenantSyncStore {
       } else {
         const confirmed = confirmedGroupsById.get(id);
         const tracker = this.inFlightGroupLabelTrackers.get(id);
-        const createTracker = this.inFlightGroupCreateTrackers.get(id);
-        const sentCreated =
-          ackMeta.sentCreatedGroupIds.has(id) &&
-          !createTracker?.remoteDiverged &&
-          !createTracker?.remoteDeleted
-            ? ackMeta.payloadGroupById.get(id)
-            : undefined;
+        const payloadGroup = ackMeta.payloadGroupById.get(id);
+        const createdByThisPut = ackMeta.sentCreatedGroupIds.has(id);
+        const preserveIfAbsent = this.groupCreated.has(id);
         const reconciled = reconcileSurvivingScalarOnAck(
           delta,
           confirmed?.label,
           tracker,
-          sentCreated?.label,
+          createdByThisPut || delta.base.kind === "absent"
+            ? payloadGroup?.label
+            : undefined,
+          preserveIfAbsent,
         );
         if (!reconciled) {
           this.groupLabel.delete(id);
@@ -6742,11 +6804,12 @@ export class OpsCanvasTenantSyncStore {
       const sentAdds = ackMeta.sentGroupMemberAdditions.get(groupId);
       const sentRemoves = ackMeta.sentGroupMemberRemovals.get(groupId);
       const memberTrackers = this.inFlightGroupMemberTrackers.get(groupId);
-      const createTracker = this.inFlightGroupCreateTrackers.get(groupId);
-      const createdByThisPut =
-        ackMeta.sentCreatedGroupIds.has(groupId) &&
-        !createTracker?.remoteDiverged &&
-        !createTracker?.remoteDeleted;
+      const sentCreatedGroup = ackMeta.sentCreatedGroupIds.has(groupId)
+        ? ackMeta.payloadGroupById.get(groupId)
+        : undefined;
+      const sentCreatedMemberSet = sentCreatedGroup
+        ? new Set(safeStringArray(sentCreatedGroup.nodeIds))
+        : null;
       for (const [nodeId, entry] of memberMap.entries()) {
         if (entry.opId <= flushedOpId) {
           // R22 [P2-2]: Acknowledge ONLY if the exact (groupId, nodeId, action)
@@ -6767,19 +6830,29 @@ export class OpsCanvasTenantSyncStore {
             };
           }
         } else if (!confirmedMemberSet) {
-          memberMap.delete(nodeId);
-          this.conflictDetectedInEditGen = true;
-          this.unreportedConflictError = {
-            code: "OPS_CANVAS_LAYOUT_CONFLICT",
-          };
+          if (!this.groupCreated.has(groupId)) {
+            memberMap.delete(nodeId);
+            this.conflictDetectedInEditGen = true;
+            this.unreportedConflictError = {
+              code: "OPS_CANVAS_LAYOUT_CONFLICT",
+            };
+          }
         } else {
           const confirmedHas = confirmedMemberSet.has(nodeId);
           const desiredHas = entry.action === "add";
           const tracker = memberTrackers?.get(nodeId);
+          const trackerConfirmedA = Boolean(
+            tracker &&
+            !tracker.remoteOverridden &&
+            confirmedHas === (tracker.action === "add"),
+          );
+          const matchesCreatedByThisPut =
+            sentCreatedMemberSet !== null &&
+            confirmedHas === sentCreatedMemberSet.has(nodeId);
           if (
             confirmedHas === desiredHas ||
-            createdByThisPut ||
-            Boolean(tracker)
+            matchesCreatedByThisPut ||
+            trackerConfirmedA
           ) {
             entry.basePresent = confirmedHas;
           } else if (confirmedHas !== entry.basePresent) {
@@ -6880,11 +6953,14 @@ export class OpsCanvasTenantSyncStore {
             this.viewportDelta,
             confirmedVp ?? undefined,
             this.inFlightViewportTracker ?? undefined,
-            undefined,
-            (a, b) =>
-              sameViewport(a, b) ||
-              isExactSerializedViewportEcho(a, b) ||
-              isExactSerializedViewportEcho(b, a),
+            this.viewportDelta.base.kind === "absent"
+              ? ackMeta.payloadViewport
+              : undefined,
+            false,
+            sameViewport,
+            (sent, remote) =>
+              sameViewport(sent, remote) ||
+              isExactSerializedViewportEcho(sent, remote),
           ) ?? null;
       }
     }
@@ -6898,7 +6974,9 @@ export class OpsCanvasTenantSyncStore {
             this.lensDelta,
             confirmedLens ?? undefined,
             this.inFlightLensTracker ?? undefined,
-            undefined,
+            this.lensDelta.base.kind === "absent"
+              ? ackMeta.payloadLens
+              : undefined,
           ) ?? null;
       }
     }
