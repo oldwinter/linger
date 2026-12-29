@@ -348,7 +348,7 @@ func (s *Service) ConfigureProvider(
 		return PairingChallengeResult{}, err
 	}
 
-	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider, stringField(normCfg, "display_label"))
 	if err != nil {
 		return PairingChallengeResult{}, err
 	}
@@ -482,7 +482,7 @@ func (s *Service) RefreshPairingCode(
 		return PairingChallengeResult{}, err
 	}
 
-	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider, s.bindingFromRow(existing).DisplayLabel)
 	if err != nil {
 		return PairingChallengeResult{}, err
 	}

@@ -42,6 +42,7 @@ const BYOR_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
 ]);
 
 const ACP_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
+  "acp",
   "antigravity",
   "gemini",
   "cursor",
@@ -51,6 +52,7 @@ const ACP_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
 ]);
 
 const RUNTIME_DISPLAY_LABEL: Record<TeamHubLocalRuntimeType, string> = {
+  acp: "ACP",
   antigravity: "Antigravity",
   claude: "Claude",
   codex: "Codex",

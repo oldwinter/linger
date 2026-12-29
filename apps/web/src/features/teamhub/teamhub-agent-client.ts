@@ -66,7 +66,8 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
                 runtime.type === "cursor" ||
                 runtime.type === "opencode" ||
                 runtime.type === "hermes" ||
-                runtime.type === "dsh"),
+                runtime.type === "dsh" ||
+                runtime.type === "acp"),
           ),
         })),
       };

@@ -4954,6 +4954,7 @@ func (e JuryVoteStance) Valid() bool {
 
 // Defines values for LocalRuntimeType.
 const (
+	LocalRuntimeTypeAcp         LocalRuntimeType = "acp"
 	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
@@ -4968,6 +4969,8 @@ const (
 // Valid indicates whether the value is a known member of the LocalRuntimeType enum.
 func (e LocalRuntimeType) Valid() bool {
 	switch e {
+	case LocalRuntimeTypeAcp:
+		return true
 	case LocalRuntimeTypeAntigravity:
 		return true
 	case LocalRuntimeTypeClaude:

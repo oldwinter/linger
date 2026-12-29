@@ -72,7 +72,7 @@ describe("useRoomComposerOptions", () => {
     ] as unknown as TeamHubTenantAgent[];
 
     const { result } = renderHook(() =>
-      useRoomComposerOptions([], agents, members, [], "tenant-1"),
+      useRoomComposerOptions([], agents, members, [], [], "tenant-1"),
     );
 
     expect(result.current.skillOptions).toEqual([

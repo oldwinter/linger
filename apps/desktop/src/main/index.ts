@@ -123,6 +123,10 @@ import { createFailedServiceLogReader } from "./v2-service-logs.js";
 import { storageHosts } from "./vault-mirror-storage.js";
 import * as localVaultsWiring from "./local-vaults-wiring.js";
 import {
+  createDefaultNpmPackageProvisioner,
+  LocalPluginImporter,
+} from "./local-plugins.js";
+import {
   LocalServerModule,
   signInWithLocalIdentity,
   signInWithPassword,
@@ -1622,6 +1626,28 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         openPath: (directoryPath) => shell.openPath(directoryPath),
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
+      }),
+      localPluginImporter: new LocalPluginImporter({
+        daemonExecutable: activeDaemonExecutable,
+        pickZipFile: async () => {
+          const result = await dialog.showOpenDialog({
+            properties: ["openFile"],
+            filters: [{ name: "Linger Plugin", extensions: ["zip"] }],
+          });
+          return result.canceled ? undefined : result.filePaths[0];
+        },
+        pluginsDir: path.join(app.getPath("home"), ".lingerx", "plugins"),
+        installNpmPackage: createDefaultNpmPackageProvisioner({
+          resolveEnv: async () => ({
+            ...process.env,
+            ...(await loginShell),
+          }),
+          log,
+        }),
+        ...(process.platform === "win32"
+          ? { protect: protectWithDaemon(shellDaemonPath) }
+          : {}),
+        log,
       }),
       changelog: new ChangelogClient({
         cacheFile: path.join(userData, "changelog-cache.json"),

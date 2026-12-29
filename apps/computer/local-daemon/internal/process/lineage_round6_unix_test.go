@@ -548,8 +548,8 @@ wait
 		t.Fatal("unconfirmed test process group")
 	}
 	t.Cleanup(func() {
-		signalVerifiedLineageProcessAtomic(b1PID, b1Info.StartToken, syscall.SIGKILL, nil)
-		signalVerifiedLineageProcessAtomic(b2PID, b2Info.StartToken, syscall.SIGKILL, nil)
+		_, _ = signalVerifiedLineageProcessAtomic(b1PID, b1Info.StartToken, syscall.SIGKILL, nil)
+		_, _ = signalVerifiedLineageProcessAtomic(b2PID, b2Info.StartToken, syscall.SIGKILL, nil)
 	})
 	lineageRegistry.recordBatch([]lineageRegistryEntry{
 		{PID: b1PID, StartToken: b1Info.StartToken, OperationID: opB, DaemonInstance: CurrentDaemonInstanceID(), DaemonPID: os.Getpid()},

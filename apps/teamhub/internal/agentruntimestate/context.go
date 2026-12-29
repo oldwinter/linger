@@ -783,14 +783,14 @@ func contextFromRow(ctx context.Context, queries *store.Queries, row contextReco
 	return converted, nil
 }
 
-func readRoomChannels(ctx context.Context, queries *store.Queries, rows []contextRecord) (map[string]string, error) {
+func readRoomChannels(ctx context.Context, queries *store.Queries, rows []contextRecord) (map[string]store.ListRoomChannelsByIDsRow, error) {
 	roomIDs := make([]string, 0)
 	for _, row := range rows {
 		if row.ContextKind == "meta" && row.RoomID.Valid && row.RoomID.String != "" {
 			roomIDs = append(roomIDs, row.RoomID.String)
 		}
 	}
-	channels := make(map[string]string)
+	channels := make(map[string]store.ListRoomChannelsByIDsRow)
 	if len(roomIDs) == 0 {
 		return channels, nil
 	}
@@ -800,7 +800,7 @@ func readRoomChannels(ctx context.Context, queries *store.Queries, rows []contex
 	}
 	for _, item := range found {
 		if item.ChannelKind != "" {
-			channels[item.ID] = item.ChannelKind
+			channels[item.ID] = item
 		}
 	}
 	return channels, nil
@@ -930,7 +930,7 @@ func sharedTaskScope(tenantID string, ref ContextRef, metadata taskContextMetada
 	return nil
 }
 
-func contextFromRowWithTaskMetadata(row contextRecord, taskMetadata map[taskContextKey]taskContextMetadata, roomChannels map[string]string) (Context, error) {
+func contextFromRowWithTaskMetadata(row contextRecord, taskMetadata map[taskContextKey]taskContextMetadata, roomChannels map[string]store.ListRoomChannelsByIDsRow) (Context, error) {
 	ref, err := DecodeContextKey(row.ContextKey)
 	if err != nil || ref.AgentID != row.AgentManagementID || ref.Kind != row.ContextKind ||
 		ref.TaskID != row.TaskID.String || ref.RoomID != row.RoomID.String ||
@@ -957,8 +957,11 @@ func contextFromRowWithTaskMetadata(row contextRecord, taskMetadata map[taskCont
 			return Context{}, errors.New("stored Agent Execution Context Room kind is invalid")
 		}
 		result.RoomKind = row.RoomKind.String
-		if ch := roomChannels[ref.RoomID]; ch != "" {
-			result.RoomChannel = ch
+		if ch, ok := roomChannels[ref.RoomID]; ok {
+			result.RoomChannel = ch.ChannelKind
+			if err := json.Unmarshal(ch.ChannelCapabilities, &result.RoomChannelCapabilities); err != nil {
+				return Context{}, err
+			}
 		}
 	} else if row.RoomKind.Valid {
 		return Context{}, errors.New("stored Agent Execution Context Room kind is invalid")

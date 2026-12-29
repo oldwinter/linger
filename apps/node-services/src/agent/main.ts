@@ -72,6 +72,7 @@ export interface AgentRoleHost extends ProcessControl {
 /** Starts the Agent Service on the shared listener. Its model call
  * runs background prompts on Local Computers; it is absent without them. */
 export async function startAgentService(host: AgentRoleHost): Promise<{
+  exchangeChannel?: RunnerGateway["exchangeChannel"];
   modelCall?: ModelCall;
   companionLocalTts?: CompanionLocalTtsSynthesizer;
   modelQueueHealth?: (computerId?: string) => ModelQueueHealth;
@@ -308,6 +309,9 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
       : undefined;
 
     return {
+      ...(runnerGateway
+        ? { exchangeChannel: runnerGateway.exchangeChannel.bind(runnerGateway) }
+        : {}),
       ...(modelCall ? { modelCall } : {}),
       ...(companionLocalTts ? { companionLocalTts } : {}),
       ...(modelQueueHealth ? { modelQueueHealth } : {}),

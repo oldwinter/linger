@@ -3,25 +3,21 @@ package native
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode"
-	"unicode/utf8"
+	"time"
 
-	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
-// Antigravity speaks the Agent Client Protocol (ACP): JSON-RPC 2.0, one
-// object per line, over the stdio of `agy acp`.
+// ACP (Agent Client Protocol) frames travel as newline-delimited JSON-RPC 2.0
+// messages over the child process's stdio pipes.
 const (
 	acpProtocolVersion = 1
 	// acpAuthRequired is the error code ACP reserves for a request that needs
@@ -30,20 +26,19 @@ const (
 	// acpResourceNotFound is the JSON-RPC / ACP server error code used when a
 	// requested session or resource does not exist.
 	acpResourceNotFound = -32002
-	// acpInvalidParams is the JSON-RPC invalid-params error code Antigravity
-	// returns when a requested model or thinking level is unknown or rejected.
+	// acpInvalidParams is the JSON-RPC invalid-params error code returned when
+	// a requested model or thinking level is unknown or rejected.
 	acpInvalidParams = -32602
 	// acpMethodNotFound is the JSON-RPC method-not-found error code returned
-	// when an ACP server does not implement an optional method such as
-	// session/load or session/resume.
+	// when an ACP server does not implement an optional method.
 	acpMethodNotFound = -32601
 	// defaultACPLabel identifies Antigravity when an ACP connection or error
-	// does not carry a BYOR provider display name.
+	// does not carry another provider display name.
 	defaultACPLabel = "Antigravity"
 )
 
 var (
-	errACPClosed               = errors.New("Antigravity ACP stream closed")
+	errACPClosed               = errors.New("ACP stream closed")
 	errACPProtocolIncompatible = errors.New("ACP protocol version is unsupported")
 )
 
@@ -84,7 +79,7 @@ func (e *acpError) Error() string {
 	return fmt.Sprintf("%s ACP error %d: %s", e.providerLabel(), e.Code, e.Message)
 }
 
-// acpErrorFailure maps a JSON-RPC error returned by Antigravity ACP to a
+// acpErrorFailure maps a JSON-RPC error returned by an ACP server to a
 // structured failure code and diagnostics without inspecting prose messages.
 func acpErrorFailure(err error) (string, RuntimeFailureDiagnostics) {
 	if acpNeedsAuth(err) {
@@ -101,6 +96,21 @@ func acpErrorFailure(err error) (string, RuntimeFailureDiagnostics) {
 	return ClassifyStructuredAPIError(apiErr)
 }
 
+func acpNeedsAuth(err error) bool {
+	var rpc *acpError
+	return errors.As(err, &rpc) && rpc.Code == acpAuthRequired
+}
+
+// acpOptionFailure classifies a refused model or reasoning level when the ACP
+// server answers an unknown option value with JSON-RPC invalid params (-32602).
+func acpOptionFailure(err error) string {
+	var rpc *acpError
+	if errors.As(err, &rpc) && rpc.Code == -32602 {
+		return "model_not_offered"
+	}
+	return ""
+}
+
 // acpFrame is the union of the request, response and notification fields.
 type acpFrame struct {
 	ID     json.RawMessage `json:"id,omitempty"`
@@ -115,13 +125,14 @@ type acpFrame struct {
 // order, on the reader goroutine.
 type acpConn struct {
 	writer io.Writer
+	retire func()
 	handle func(acpFrame)
 	label  string
 
 	// Authentication belongs to the ACP connection, including prewarmed sessions.
 	apiKeySelected atomic.Bool
 
-	writeMu      sync.Mutex
+	frames       process.FrameWriter
 	mu           sync.Mutex
 	nextID       int64
 	pending      map[string]func(acpFrame)
@@ -131,16 +142,26 @@ type acpConn struct {
 	nonJSONLines []string
 }
 
-func newACPConn(writer io.Writer, handle func(acpFrame)) *acpConn {
-	return newACPConnWithLabel(writer, handle, defaultACPLabel)
+func newACPConn(writer io.Writer, handle func(acpFrame), retire ...func()) *acpConn {
+	var retireFn func()
+	if len(retire) > 0 {
+		retireFn = retire[0]
+	}
+	return newACPConnWithLabel(writer, handle, defaultACPLabel, retireFn)
 }
 
-func newACPConnWithLabel(writer io.Writer, handle func(acpFrame), label string) *acpConn {
+func newACPConnWithLabel(writer io.Writer, handle func(acpFrame), label string, retire ...func()) *acpConn {
 	label = strings.TrimSpace(label)
 	if label == "" {
 		label = defaultACPLabel
 	}
+	var retireFn func()
+	if len(retire) > 0 {
+		retireFn = retire[0]
+	}
 	return &acpConn{
+		retire:  retireFn,
+		frames:  make(process.FrameWriter, 1),
 		writer:  writer,
 		handle:  handle,
 		label:   label,
@@ -240,22 +261,26 @@ func (c *acpConn) nonJSONStdoutSample() string {
 }
 
 func (c *acpConn) write(value any) error {
+	// Replies and cancellation notifications can outlive the turn.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	return c.writeContext(ctx, value)
+}
+
+func (c *acpConn) writeContext(ctx context.Context, value any) error {
 	var encoded bytes.Buffer
 	encoder := json.NewEncoder(&encoded)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(value); err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_, err := c.writer.Write(encoded.Bytes())
-	return err
+	return c.frames.Write(ctx, c.writer, encoded.Bytes(), c.retire)
 }
 
 // call sends one request and waits for its response. A JSON-RPC error is
 // returned as *acpError.
 func (c *acpConn) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	reply, release, err := c.sendRequest(method, params)
+	reply, release, err := c.sendRequest(ctx, method, params)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +290,7 @@ func (c *acpConn) call(ctx context.Context, method string, params any) (json.Raw
 // sendRequestCallback writes one request synchronously and invokes deliver on
 // the reader goroutine in strict wire order before c.closed closes. deliver
 // must never block.
-func (c *acpConn) sendRequestCallback(method string, params any, deliver func(acpFrame)) (func(), error) {
+func (c *acpConn) sendRequestCallback(ctx context.Context, method string, params any, deliver func(acpFrame)) (func(), error) {
 	c.mu.Lock()
 	c.nextID++
 	id := strconv.FormatInt(c.nextID, 10)
@@ -276,7 +301,7 @@ func (c *acpConn) sendRequestCallback(method string, params any, deliver func(ac
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}
-	if err := c.write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "method": method, "params": params}); err != nil {
+	if err := c.writeContext(ctx, map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(id), "method": method, "params": params}); err != nil {
 		release()
 		return func() {}, err
 	}
@@ -285,9 +310,9 @@ func (c *acpConn) sendRequestCallback(method string, params any, deliver func(ac
 
 // sendRequest writes one request synchronously and returns its single-reply
 // channel plus a cleanup callback to unregister it.
-func (c *acpConn) sendRequest(method string, params any) (<-chan acpFrame, func(), error) {
+func (c *acpConn) sendRequest(ctx context.Context, method string, params any) (<-chan acpFrame, func(), error) {
 	reply := make(chan acpFrame, 1)
-	release, err := c.sendRequestCallback(method, params, func(frame acpFrame) {
+	release, err := c.sendRequestCallback(ctx, method, params, func(frame acpFrame) {
 		reply <- frame
 	})
 	if err != nil {
@@ -335,13 +360,20 @@ func (c *acpConn) respondError(id json.RawMessage, code int, message string) err
 // acpCapabilities records the ACP session methods the server advertises during
 // initialize.
 type acpCapabilities struct {
-	SessionList   bool
-	SessionResume bool
-	AgentVersion  string
+	MCPHTTP, MCPSSE, MCPDeclared bool
+	LoadSession                  bool
+	SessionList                  bool
+	SessionResume                bool
+	SessionClose                 bool
+	AgentVersion                 string
+}
+
+func (c acpCapabilities) supportsPrestart() bool {
+	return c.SessionList && c.SessionResume
 }
 
 func (c acpCapabilities) supportsResidency() bool {
-	return c.SessionList && c.SessionResume
+	return c.supportsPrestart()
 }
 
 func acpCapabilityPresent(raw json.RawMessage) bool {
@@ -349,9 +381,15 @@ func acpCapabilityPresent(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("false"))
 }
 
-// acpInitialize performs the ACP handshake, checks the protocol version, and
-// returns the server's advertised session capabilities.
+// acpInitialize performs the ACP handshake using the connection's provider label.
 func acpInitialize(ctx context.Context, conn *acpConn) (acpCapabilities, error) {
+	return acpInitializeNamed(ctx, conn, conn.providerLabel())
+}
+
+func acpInitializeNamed(ctx context.Context, conn *acpConn, displayName string) (acpCapabilities, error) {
+	if strings.TrimSpace(displayName) == "" {
+		displayName = "ACP"
+	}
 	raw, err := conn.call(ctx, "initialize", map[string]any{
 		"protocolVersion":    acpProtocolVersion,
 		"clientCapabilities": map[string]any{"fs": map[string]any{"readTextFile": false, "writeTextFile": false}, "terminal": false},
@@ -363,6 +401,7 @@ func acpInitialize(ctx context.Context, conn *acpConn) (acpCapabilities, error) 
 	type sessionCapabilities struct {
 		List   json.RawMessage `json:"list"`
 		Resume json.RawMessage `json:"resume"`
+		Close  json.RawMessage `json:"close"`
 	}
 	var result struct {
 		ProtocolVersion int `json:"protocolVersion"`
@@ -371,18 +410,29 @@ func acpInitialize(ctx context.Context, conn *acpConn) (acpCapabilities, error) 
 			Version string `json:"version"`
 		} `json:"agentInfo"`
 		AgentCapabilities *struct {
+			MCP *struct {
+				HTTP bool `json:"http"`
+				SSE  bool `json:"sse"`
+			} `json:"mcpCapabilities"`
+			LoadSession              json.RawMessage      `json:"loadSession"`
+			LoadSessionSnake         json.RawMessage      `json:"load_session"`
 			SessionCapabilities      *sessionCapabilities `json:"sessionCapabilities"`
 			SessionCapabilitiesSnake *sessionCapabilities `json:"session_capabilities"`
 		} `json:"agentCapabilities"`
 	}
 	if json.Unmarshal(raw, &result) != nil || result.ProtocolVersion != acpProtocolVersion {
-		return acpCapabilities{}, fmt.Errorf("%s %w", conn.providerLabel(), errACPProtocolIncompatible)
+		return acpCapabilities{}, fmt.Errorf("%s %w", displayName, errACPProtocolIncompatible)
 	}
 	var caps acpCapabilities
 	if result.AgentInfo != nil {
 		caps.AgentVersion = strings.TrimSpace(result.AgentInfo.Version)
 	}
 	if result.AgentCapabilities != nil {
+		if m := result.AgentCapabilities.MCP; m != nil {
+			caps.MCPDeclared, caps.MCPHTTP, caps.MCPSSE = true, m.HTTP, m.SSE
+		}
+		caps.LoadSession = acpCapabilityPresent(result.AgentCapabilities.LoadSession) ||
+			acpCapabilityPresent(result.AgentCapabilities.LoadSessionSnake)
 		sc := result.AgentCapabilities.SessionCapabilities
 		if sc == nil {
 			sc = result.AgentCapabilities.SessionCapabilitiesSnake
@@ -390,41 +440,10 @@ func acpInitialize(ctx context.Context, conn *acpConn) (acpCapabilities, error) 
 		if sc != nil {
 			caps.SessionList = acpCapabilityPresent(sc.List)
 			caps.SessionResume = acpCapabilityPresent(sc.Resume)
+			caps.SessionClose = acpCapabilityPresent(sc.Close)
 		}
 	}
 	return caps, nil
-}
-
-// antigravityAPIKeyEnv are the variables Antigravity reads a Gemini API key
-// from when the Google sign-in is absent.
-var antigravityAPIKeyEnv = []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}
-
-// acpOpenSession runs open; when Antigravity reports that it needs
-// authentication and the environment carries a Gemini API key, it selects
-// the API-key method once and runs open again. deferKey can retain the
-// original challenge for a file probe or a cooling key.
-func acpOpenSession(ctx context.Context, conn *acpConn, env map[string]string, deferKey func() bool, open func() (json.RawMessage, error)) (json.RawMessage, error) {
-	raw, err := open()
-	if acpNeedsAuth(err) && (deferKey == nil || !deferKey()) && conn.selectAntigravityAPIKey(ctx, env) {
-		return open()
-	}
-	return raw, err
-}
-
-func (c *acpConn) selectAntigravityAPIKey(ctx context.Context, env map[string]string) bool {
-	if !antigravityHasAPIKey(env) {
-		return false
-	}
-	if _, err := c.call(ctx, "authenticate", map[string]any{"methodId": "gemini-api-key"}); err != nil {
-		return false
-	}
-	c.apiKeySelected.Store(true)
-	return true
-}
-
-func acpNeedsAuth(err error) bool {
-	var rpc *acpError
-	return errors.As(err, &rpc) && rpc.Code == acpAuthRequired
 }
 
 // acpNonRecoverableSessionHints identify real authentication, permission, or
@@ -445,8 +464,7 @@ var acpNonRecoverableSessionHints = []string{
 }
 
 // acpSessionNotFoundHints identify JSON-RPC error messages reporting that a
-// persisted ACP session is missing, expired, or unreadable (for example after
-// a daemon or runtime restart).
+// persisted ACP session is missing, expired, or unreadable.
 var acpSessionNotFoundHints = []string{
 	"session not found",
 	"failed to read session",
@@ -468,10 +486,11 @@ func acpIsMethodNotFound(err error) bool {
 	return errors.As(err, &rpc) && rpc.Code == acpMethodNotFound
 }
 
-// acpIsSessionNotFound reports whether err is an ACP RPC refusal indicating
-// that a previously retained session is stale, missing, or unreadable on disk.
-// Real authentication, permission, startup, transport, and structured API
-// errors always return false so callers never swallow them into a new session.
+func acpIsInvalidParams(err error) bool {
+	var rpc *acpError
+	return errors.As(err, &rpc) && rpc.Code == acpInvalidParams
+}
+
 func acpIsSessionNotFound(err error) bool {
 	if err == nil || acpNeedsAuth(err) {
 		return false
@@ -517,10 +536,6 @@ func acpIsLocalSocketBindError(lower string) bool {
 		strings.Contains(lower, "cannot assign requested address")
 }
 
-// acpPublicErrorMessage returns a user-facing message that omits raw JSON-RPC
-// protocol error codes (such as "Antigravity ACP error -32603", "Cursor CLI
-// ACP error -32603", or "-32602") while keeping clear guidance when an error
-// cannot be recovered automatically.
 func acpPublicErrorMessage(fallback string, err error) string {
 	var rpc *acpError
 	if errors.As(err, &rpc) {
@@ -546,17 +561,6 @@ func acpPublicErrorMessage(fallback string, err error) string {
 	return fallback
 }
 
-// acpIsInvalidParams reports whether err is a JSON-RPC invalid-params (-32602)
-// error from the ACP server.
-func acpIsInvalidParams(err error) bool {
-	var rpc *acpError
-	return errors.As(err, &rpc) && rpc.Code == acpInvalidParams
-}
-
-// acpOptionFailureDiagnostics classifies a failed session/set_config_option
-// RPC. Real auth and structured upstream API errors take precedence over
-// invalid-params (-32602), which Antigravity uses for unknown models or
-// unsupported thinking levels.
 func acpOptionFailureDiagnostics(err error) (string, RuntimeFailureDiagnostics) {
 	if code, diag := acpErrorFailure(err); code != "" {
 		return code, diag
@@ -567,14 +571,6 @@ func acpOptionFailureDiagnostics(err error) (string, RuntimeFailureDiagnostics) 
 	return "", RuntimeFailureDiagnostics{}
 }
 
-// acpModelOptionFailure classifies a failed session/set_config_option("model")
-// RPC using the live session's advertised model lists. Real auth and
-// structured upstream API errors take precedence. Invalid-params (-32602) maps
-// to model_not_offered with modelRejected=true only when the live session
-// enumerated a non-empty model catalog that excludes requested; when the live
-// catalog is empty (for example after a cold-start loadCodeAssist EOF) or
-// already lists requested, -32602 is classified as a transient
-// model_service_error without rejecting the model.
 func acpModelOptionFailure(err error, requested string, offered, pairs []string) (code string, modelRejected bool, diag RuntimeFailureDiagnostics) {
 	if code, diag = acpErrorFailure(err); code != "" {
 		return code, false, diag
@@ -588,239 +584,8 @@ func acpModelOptionFailure(err error, requested string, offered, pairs []string)
 	return "", false, RuntimeFailureDiagnostics{}
 }
 
-const (
-	maxAntigravityModelIDRunes       = 160
-	maxAntigravityPublicOfferedNames = 6
-)
-
-// ValidAntigravityModelID performs syntactic pre-flight validation on a
-// requested Antigravity model ID. Empty and "antigravity-default" select the
-// account default. All dynamic models and custom aliases remain permitted as
-// long as they are single-token non-control strings without a leading flag
-// dash.
-func ValidAntigravityModelID(model string) bool {
-	if model == "" || model == antigravityDefaultModel {
-		return true
-	}
-	if utf8.RuneCountInString(model) > maxAntigravityModelIDRunes {
-		return false
-	}
-	if strings.HasPrefix(model, "-") {
-		return false
-	}
-	for _, r := range model {
-		if unicode.IsSpace(r) || unicode.IsControl(r) || r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
-// FormatAntigravityModelNotOffered builds a user-facing failure detail for a
-// rejected or unavailable Antigravity model without leaking raw JSON-RPC codes.
-func FormatAntigravityModelNotOffered(requested string, offered []string) string {
-	cleanRequested := sanitizeAntigravityOptionLabel(requested)
-	prefix := "The selected Antigravity model is not available for this account."
-	if cleanRequested != "" {
-		prefix = fmt.Sprintf("Antigravity model %q is not available for this account.", cleanRequested)
-	}
-	if list := formatAntigravityOfferedListExcluding(offered, requested); list != "" {
-		return prefix + " Available models: " + list + " (or use Antigravity default)."
-	}
-	return prefix + " Choose an available model in Agent settings or use Antigravity default."
-}
-
-// FormatAntigravityModelCatalogUnavailable builds a user-facing detail when
-// Antigravity could not load a live model catalog before applying a requested
-// model (for example after a transient upstream EOF).
-func FormatAntigravityModelCatalogUnavailable(requested string) string {
-	cleanRequested := sanitizeAntigravityOptionLabel(requested)
-	if cleanRequested != "" {
-		return fmt.Sprintf("Antigravity could not load its available models to select %q. Try again shortly.", cleanRequested)
-	}
-	return "Antigravity could not load its available models. Try again shortly."
-}
-
-// FormatAntigravityModelSelectionUnavailable builds a user-facing detail when
-// Antigravity advertised a model in its catalog yet temporarily failed to
-// select it in the active session.
-func FormatAntigravityModelSelectionUnavailable(requested string) string {
-	cleanRequested := sanitizeAntigravityOptionLabel(requested)
-	if cleanRequested != "" {
-		return fmt.Sprintf("Antigravity temporarily could not select model %q for this session. Try again shortly.", cleanRequested)
-	}
-	return "Antigravity temporarily could not select the requested model for this session. Try again shortly."
-}
-
-func formatAntigravityThinkingLevelNotOffered(requested string, offered []string) string {
-	cleanRequested := sanitizeAntigravityOptionLabel(requested)
-	prefix := "The selected Antigravity thinking level is not available for this model."
-	if cleanRequested != "" {
-		prefix = fmt.Sprintf("Antigravity thinking level %q is not available for this model.", cleanRequested)
-	}
-	if list := formatAntigravityOfferedListExcluding(offered, requested); list != "" {
-		return prefix + " Available levels: " + list + "."
-	}
-	return prefix + " Choose a supported reasoning effort in Agent settings."
-}
-
-func formatAntigravityThinkingLevelSelectionUnavailable(requested string) string {
-	cleanRequested := sanitizeAntigravityOptionLabel(requested)
-	if cleanRequested != "" {
-		return fmt.Sprintf("Antigravity temporarily could not select thinking level %q for this session. Try again shortly.", cleanRequested)
-	}
-	return "Antigravity temporarily could not select the requested thinking level for this session. Try again shortly."
-}
-
-func sanitizeAntigravityOptionLabel(value string) string {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return ""
-	}
-	var out strings.Builder
-	for _, r := range trimmed {
-		if unicode.IsControl(r) || r < 0x20 || r == 0x7f {
-			continue
-		}
-		if unicode.IsSpace(r) {
-			out.WriteByte(' ')
-			continue
-		}
-		out.WriteRune(r)
-	}
-	cleaned := strings.TrimSpace(out.String())
-	runes := []rune(cleaned)
-	if len(runes) > 80 {
-		return string(runes[:77]) + "..."
-	}
-	return cleaned
-}
-
-func formatAntigravityOfferedListExcluding(items []string, exclude string) string {
-	trimmedExclude := strings.TrimSpace(exclude)
-	if trimmedExclude == "" {
-		return formatAntigravityOfferedList(items)
-	}
-	filtered := make([]string, 0, len(items))
-	for _, item := range items {
-		if strings.TrimSpace(item) == trimmedExclude {
-			continue
-		}
-		filtered = append(filtered, item)
-	}
-	return formatAntigravityOfferedList(filtered)
-}
-
-func formatAntigravityOfferedList(items []string) string {
-	var unique []string
-	for _, item := range items {
-		trimmed := strings.TrimSpace(item)
-		if trimmed == "" || slices.Contains(unique, trimmed) {
-			continue
-		}
-		unique = append(unique, trimmed)
-	}
-	if len(unique) == 0 {
-		return ""
-	}
-	if len(unique) > maxAntigravityPublicOfferedNames {
-		return strings.Join(unique[:maxAntigravityPublicOfferedNames], ", ") + ", ..."
-	}
-	return strings.Join(unique, ", ")
-}
-
-func antigravityConfigOption(options []acpConfigOption, id string) *acpConfigOption {
-	for i := range options {
-		if options[i].Category == id {
-			return &options[i]
-		}
-	}
-	for i := range options {
-		if options[i].ID == id {
-			return &options[i]
-		}
-	}
-	return nil
-}
-
-func antigravityConfigOptionValues(options []acpConfigOption, id string) []string {
-	return antigravityConfigOption(options, id).offeredValues()
-}
-
-func (o *acpConfigOption) offeredValues() []string {
-	if o == nil || len(o.Options) == 0 {
-		return nil
-	}
-	choices := o.flattenedChoices()
-	values := make([]string, 0, len(choices)+1)
-	for _, entry := range choices {
-		val := strings.TrimSpace(entry.Value)
-		if val != "" && !slices.Contains(values, val) {
-			values = append(values, val)
-		}
-	}
-	if cur := strings.TrimSpace(o.CurrentValue); cur != "" && !slices.Contains(values, cur) {
-		values = append(values, cur)
-	}
-	return values
-}
-
-// antigravitySessionModels extracts the live model families and family-effort
-// pairs. Empty lists mean the server did not enumerate options.
-func antigravitySessionModels(session acpSession) (models, pairs []string) {
-	models = antigravityConfigOptionValues(session.ConfigOptions, "model")
-	if session.Models != nil && len(session.Models.AvailableModels) > 0 {
-		pairs = make([]string, 0, len(session.Models.AvailableModels)+1)
-		for _, m := range session.Models.AvailableModels {
-			id := strings.TrimSpace(m.ModelID)
-			if id != "" && !slices.Contains(pairs, id) {
-				pairs = append(pairs, id)
-			}
-		}
-		if cur := strings.TrimSpace(session.Models.CurrentModelID); cur != "" && !slices.Contains(pairs, cur) {
-			pairs = append(pairs, cur)
-		}
-	}
-	return models, pairs
-}
-
-// antigravitySessionOffersModel reports whether model is permitted against the
-// live ACP session's advertised model list. When the server did not enumerate
-// model configOptions (len(offered) == 0), any syntactically valid model or
-// alias is allowed through to session/set_config_option.
-func antigravitySessionOffersModel(offered, pairs []string, model string) bool {
-	if len(offered) == 0 {
-		return true
-	}
-	return slices.Contains(offered, model) || slices.Contains(pairs, model)
-}
-
-func antigravityHasAPIKey(env map[string]string) bool {
-	return antigravityAPIKey(env) != ""
-}
-
-func antigravityAPIKey(env map[string]string) string {
-	for _, key := range antigravityAPIKeyEnv {
-		if value := localworkspace.EnvLookup(env, key); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
-// AntigravityAPIKeyScope is an opaque in-memory cooldown key. Never publish
-// it as a Google account identifier or include it in diagnostics.
-func AntigravityAPIKeyScope(env map[string]string) string {
-	key := antigravityAPIKey(env)
-	if key == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:])
-}
-
-// acpSession is the part of a session/new or session/load result the
-// adapter reads.
+// acpSession is the part of a session/new, session/resume, or session/load
+// result the adapter reads.
 type acpSession struct {
 	SessionID string `json:"sessionId"`
 	Models    *struct {
@@ -830,15 +595,67 @@ type acpSession struct {
 		} `json:"availableModels"`
 		CurrentModelID string `json:"currentModelId"`
 	} `json:"models"`
-	ConfigOptions []acpConfigOption `json:"configOptions"`
+	ConfigOptions acpConfigOptions `json:"configOptions"`
 }
 
-type acpConfigOptionEntry struct {
-	Value       string                 `json:"value,omitempty"`
-	Name        string                 `json:"name,omitempty"`
-	Description string                 `json:"description,omitempty"`
-	Group       string                 `json:"group,omitempty"`
-	Options     []acpConfigOptionEntry `json:"options,omitempty"`
+// Keep the session ID when an optional field has an unfamiliar shape.
+func decodeACPSession(raw json.RawMessage) acpSession {
+	var session acpSession
+	var mismatch *json.UnmarshalTypeError
+	if err := json.Unmarshal(raw, &session); err != nil && !errors.As(err, &mismatch) {
+		return acpSession{}
+	}
+	return session
+}
+
+// Use the same selector for catalog, fresh sessions and resumed sessions.
+func (s acpSession) currentModel() string {
+	if opt := acpModelConfigOption(s); opt != nil {
+		return strings.TrimSpace(opt.CurrentValue)
+	}
+	if s.Models != nil {
+		return strings.TrimSpace(s.Models.CurrentModelID)
+	}
+	return ""
+}
+
+// acpSelectChoice represents either a leaf option (Value != "") or a provider
+// option group (Options non-empty) inside an ACP select config option.
+type acpSelectChoice struct {
+	Value       string            `json:"value"`
+	Name        string            `json:"name"`
+	Description string            `json:"description,omitempty"`
+	Group       string            `json:"group,omitempty"`
+	Options     []acpSelectChoice `json:"options,omitempty"`
+}
+
+type acpConfigOptionEntry = acpSelectChoice
+
+// ACP can mix select options with other kinds in replies and notifications.
+// Decode each option independently so one unknown shape cannot hide its peers.
+type acpConfigOptions []acpConfigOption
+
+func (options *acpConfigOptions) UnmarshalJSON(data []byte) error {
+	var items []json.RawMessage
+	if err := json.Unmarshal(data, &items); err != nil {
+		return err
+	}
+	*options = nil
+	for _, raw := range items {
+		var option acpConfigOption
+		if json.Unmarshal(raw, &option) == nil && (option.ID != "" || option.Category != "") {
+			*options = append(*options, option)
+		}
+	}
+	return nil
+}
+
+type acpConfigOption struct {
+	ID           string            `json:"id"`
+	Category     string            `json:"category"`
+	Name         string            `json:"name,omitempty"`
+	CurrentValue string            `json:"currentValue"`
+	Options      []acpSelectChoice `json:"options"`
 }
 
 type acpFlattenedConfigChoice struct {
@@ -849,17 +666,6 @@ type acpFlattenedConfigChoice struct {
 	GroupName   string
 }
 
-type acpConfigOption struct {
-	ID           string                 `json:"id"`
-	Name         string                 `json:"name,omitempty"`
-	Category     string                 `json:"category"`
-	CurrentValue string                 `json:"currentValue"`
-	Options      []acpConfigOptionEntry `json:"options"`
-}
-
-// flattenedChoices expands both flat ACP option lists ({ value, name }) and
-// grouped ACP option lists ({ group, name, options: [{ value, name }] }) in
-// wire order.
 func (o acpConfigOption) flattenedChoices() []acpFlattenedConfigChoice {
 	var out []acpFlattenedConfigChoice
 	for _, entry := range o.Options {
@@ -886,18 +692,101 @@ func (o acpConfigOption) flattenedChoices() []acpFlattenedConfigChoice {
 	return out
 }
 
-// acpConfigValue returns the CurrentValue of the config option matching id,
-// falling back to matching Category == id.
+func (o acpConfigOption) flatChoices() []acpSelectChoice {
+	out := make([]acpSelectChoice, 0, len(o.Options))
+	for _, entry := range o.Options {
+		if entry.Value != "" && len(entry.Options) == 0 {
+			out = append(out, entry)
+		}
+		for _, nested := range entry.Options {
+			if nested.Value != "" {
+				if nested.Group == "" {
+					nested.Group = entry.Group
+				}
+				out = append(out, nested)
+			}
+		}
+	}
+	return out
+}
+
+// Catalog and execution use the same category, even if another option
+// happens to use the category name as its opaque ID.
+func acpFindConfigOption(options []acpConfigOption, id string) *acpConfigOption {
+	for i := range options {
+		if options[i].Category == id {
+			return &options[i]
+		}
+	}
+	for i := range options {
+		if options[i].ID == id || (id == "thought_level" && options[i].ID == "reasoning_effort") {
+			return &options[i]
+		}
+	}
+	return nil
+}
+
+// acpCanonicalConfigValue normalizes effort aliases and preserves model routes.
+func acpCanonicalConfigValue(category, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	switch category {
+	case "thought_level", "reasoning_effort":
+		if strings.EqualFold(trimmed, "off") {
+			return "none"
+		}
+		return trimmed
+	default:
+		return trimmed
+	}
+}
+
+// acpConfigValue returns the canonical CurrentValue of the config option
+// selected by the catalog.
 func acpConfigValue(options []acpConfigOption, id string) string {
-	for _, option := range options {
-		if option.ID == id {
-			return option.CurrentValue
+	opt := acpFindConfigOption(options, id)
+	if opt == nil {
+		return ""
+	}
+	return acpCanonicalConfigValue(id, opt.CurrentValue)
+}
+
+// acpResolveConfigMutation maps a canonical model or effort value back to the
+// server's advertised configId and exact opaque wire value (such as a grouped
+// `["provider","model"]` tuple or `"off"`). When options omits the selector, it
+// falls back to (id, wanted) unchanged.
+func acpResolveConfigMutation(options []acpConfigOption, id, wanted string) (configID, wireValue string) {
+	trimmed := strings.TrimSpace(wanted)
+	opt := acpFindConfigOption(options, id)
+	if opt == nil {
+		return id, trimmed
+	}
+	configID = opt.ID
+	if configID == "" {
+		configID = id
+	}
+	choices := opt.flatChoices()
+	if len(choices) == 0 || trimmed == "" {
+		return configID, trimmed
+	}
+	for _, choice := range choices {
+		if choice.Value == trimmed {
+			return configID, choice.Value
 		}
 	}
-	for _, option := range options {
-		if option.Category == id {
-			return option.CurrentValue
+	switch id {
+	case "model":
+		// Model IDs are opaque. Only an advertised choice can select a route.
+		return configID, ""
+	case "thought_level", "reasoning_effort":
+		wantCanonical := canonicalEffortName(trimmed)
+		for _, choice := range choices {
+			if choice.Value != "" && canonicalEffortName(choice.Value) == wantCanonical {
+				return configID, choice.Value
+			}
 		}
 	}
-	return ""
+	return configID, trimmed
 }

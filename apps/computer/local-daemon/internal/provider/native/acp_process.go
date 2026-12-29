@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -19,28 +20,45 @@ import (
 )
 
 const (
-	antigravityTermWait  = time.Second
-	antigravityGroupWait = 3 * time.Second
-	antigravityPipeDrain = time.Second
+	acpTermWait  = time.Second
+	acpGroupWait = 3 * time.Second
+	acpPipeDrain = time.Second
+
+	antigravityTermWait  = acpTermWait
+	antigravityGroupWait = acpGroupWait
+	antigravityPipeDrain = acpPipeDrain
 )
 
-var antigravityExitWait = 3 * time.Second
+var (
+	acpExitWait         = 3 * time.Second
+	antigravityExitWait = 3 * time.Second
+)
 
-var errAntigravityProcessBusy = errors.New("Antigravity process is not idle")
+var (
+	errACPProcessBusy = errors.New("ACP process is not idle")
+)
 
-// antigravityTreeCheck replaces the process-tree emptiness check in tests.
-var antigravityTreeCheck atomic.Pointer[func(*exec.Cmd, time.Duration) bool]
+type acpFrameHandler interface {
+	handle(acpFrame)
+}
 
-func antigravityTreeGone(cmd *exec.Cmd, budget time.Duration) bool {
-	if check := antigravityTreeCheck.Load(); check != nil {
+// acpTreeCheck replaces the process-tree emptiness check in tests.
+var acpTreeCheck atomic.Pointer[func(*exec.Cmd, time.Duration) bool]
+
+func acpTreeGone(cmd *exec.Cmd, budget time.Duration) bool {
+	if check := acpTreeCheck.Load(); check != nil {
 		return (*check)(cmd, budget)
 	}
 	return process.WaitEmpty(cmd, budget)
 }
 
-// acpProcess is one `agy acp` child and its ACP connection. Stderr is captured
-// into a bounded ring buffer and always passes through sanitizeAntigravityStderr
-// so OAuth login URLs, tokens, and loopback hook URLs are never exposed.
+func antigravityTreeGone(cmd *exec.Cmd, budget time.Duration) bool {
+	return acpTreeGone(cmd, budget)
+}
+
+// acpProcess is one ACP child process and its JSON-RPC stdio connection.
+// Stderr is drained into a bounded tail buffer so diagnostics survive early
+// exits without blocking the child or leaking onto the protocol pipe.
 type acpProcess struct {
 	res        residency
 	cmd        *exec.Cmd
@@ -58,12 +76,13 @@ type acpProcess struct {
 	// cancel ends the process context, which outlives every caller.
 	cancel      context.CancelFunc
 	caps        acpCapabilities
-	shape       *antigravityShape
+	shape       *acpShape
+	agyShape    *antigravityShape
 	runtimeHome string
 	lineageOpID string
 	workDir     string
 	front       *mcpFront
-	hookEP      *AntigravityHookEndpoint
+	hookEP      acpHooks
 	hookID      string
 	storeRoot   string
 	releaseTemp func() error
@@ -71,8 +90,9 @@ type acpProcess struct {
 	fixedHandle func(acpFrame)
 
 	mu                sync.Mutex
-	turn              *antigravityTurn
+	turn              acpFrameHandler
 	sessionID         string
+	sessionConfig     acpSession
 	sessionMCPServers []any
 	transcriptPath    string
 	systemPromptHash  string
@@ -82,14 +102,35 @@ type acpProcess struct {
 	offeredModelPairs []string
 	effort            antigravityEffortSelector
 	appliedModel      string
+	appliedEffort     string
 	explicitModelSet  bool
 	explicitEffortSet bool
 }
 
-// startACP launches `agy acp` with any additional flags in dir. When handle is
-// non-nil it receives every notification and agent request; otherwise frames
-// dispatch to the currently bound turn.
+// startACP launches an Antigravity `agy acp` process with extraArgs.
 func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFrame), extraArgs ...string) (*acpProcess, error) {
+	return startACPProcess(inv, append([]string{"acp"}, extraArgs...), dir, "antigravity", "Antigravity", antigravityHookProcessEnv, logger, handle)
+}
+
+// startACPProcess launches an ACP server process with exact argv args in dir.
+// When handle is non-nil it receives every notification and agent request;
+// otherwise frames dispatch to the currently bound turn.
+func startACPProcess(
+	inv Invocation,
+	args []string,
+	dir string,
+	providerID string,
+	displayName string,
+	hookProcessEnv string,
+	logger *slog.Logger,
+	handle func(acpFrame),
+) (*acpProcess, error) {
+	if strings.TrimSpace(providerID) == "" {
+		providerID = "acp"
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = "ACP"
+	}
 	stdinRead, stdinWrite, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -109,14 +150,15 @@ func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFr
 		return nil, err
 	}
 	procCtx, cancel := context.WithCancel(context.Background())
-	args := append([]string{"acp"}, extraArgs...)
 	cmd := ownedCommand(procCtx, inv, args...)
 	cmd.Dir = dir
-	// A native subagent inherits the ACP process environment but has its own
-	// conversation ID. Keep the routing ID stable across resident turns.
-	hookID := uuid.NewString()
-	cmd.Env = append(cmd.Environ(), antigravityHookProcessEnv+"="+hookID)
-	cmd.WaitDelay = antigravityPipeDrain
+	hookID := ""
+	if hookProcessEnv != "" {
+		// Native subagents inherit the process environment but have separate conversation IDs.
+		hookID = uuid.NewString()
+		cmd.Env = append(cmd.Environ(), hookProcessEnv+"="+hookID)
+	}
+	cmd.WaitDelay = acpPipeDrain
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinRead, stdoutWrite, stderrWrite
 	startErr := process.Start(cmd)
 	_ = stdinRead.Close()
@@ -127,10 +169,10 @@ func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFr
 		_ = stdinWrite.Close()
 		_ = stdoutRead.Close()
 		_ = stderrRead.Close()
-		return nil, fmt.Errorf("Antigravity could not be started: %w", ExplainExecError(startErr))
+		return nil, fmt.Errorf("%s could not be started: %w", displayName, ExplainExecError(startErr))
 	}
 	if logger != nil {
-		logRuntimeLaunch(logger, "antigravity", "acp", cmd)
+		logRuntimeLaunch(logger, providerID, "acp", cmd)
 	}
 	p := &acpProcess{
 		cmd:         cmd,
@@ -148,7 +190,7 @@ func startACP(inv Invocation, dir string, logger *slog.Logger, handle func(acpFr
 		workDir:     dir,
 		fixedHandle: handle,
 	}
-	p.conn = newACPConn(stdinWrite, p.handleFrame)
+	p.conn = newACPConnWithLabel(stdinWrite, p.handleFrame, displayName, p.abortWrite)
 	go func() {
 		p.waitErr = process.Wait(cmd)
 		close(p.exited)
@@ -202,31 +244,20 @@ func (p *acpProcess) handleFrame(frame acpFrame) {
 	}
 }
 
-func (p *acpProcess) bind(t *antigravityTurn) error {
+func (p *acpProcess) bind(t acpFrameHandler) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.turn != nil || p.res.isStopping() {
-		return errAntigravityProcessBusy
+		return errACPProcessBusy
 	}
 	p.turn = t
 	return nil
 }
 
-func (p *acpProcess) unbind(t *antigravityTurn) {
+func (p *acpProcess) unbind(t acpFrameHandler) {
 	p.mu.Lock()
 	if p.turn == t {
 		p.turn = nil
-	}
-	p.mu.Unlock()
-}
-
-func (p *acpProcess) noteTranscriptPath(req AntigravityHookRequest) {
-	if p == nil || req.TranscriptPath == "" {
-		return
-	}
-	p.mu.Lock()
-	if p.sessionID == "" || p.sessionID == req.ConversationID {
-		p.transcriptPath = req.TranscriptPath
 	}
 	p.mu.Unlock()
 }
@@ -239,6 +270,13 @@ func (p *acpProcess) residentAttrs() []any {
 	session := p.sessionID
 	p.mu.Unlock()
 	return []any{"pid", p.pid, "session_id", session}
+}
+
+// Unblock the pipe immediately. The resident table still owns tree cleanup.
+func (p *acpProcess) abortWrite() {
+	p.res.stopping.Store(true)
+	p.cancel()
+	_ = p.stdin.Close()
 }
 
 func (p *acpProcess) alive() bool {
@@ -268,29 +306,33 @@ func (p *acpProcess) stopTree() bool {
 	// directly so shutdown completes inside the Desktop stop grace window.
 	exited := false
 	if !isFastShutdown() {
-		exited = acpWait(p.exited, antigravityExitWait)
+		exitWait := acpExitWait
+		if antigravityExitWait < exitWait {
+			exitWait = antigravityExitWait
+		}
+		exited = acpWait(p.exited, exitWait)
 	}
 	if !exited {
 		p.signaled.Store(true)
 		_ = process.Signal(p.cmd, syscall.SIGTERM)
-		if !acpWait(p.exited, antigravityTermWait) {
+		if !acpWait(p.exited, acpTermWait) {
 			_ = process.Signal(p.cmd, syscall.SIGKILL)
 			go func() { _ = p.stdout.Close() }()
 			<-p.exited
 		}
 	}
-	if !antigravityTreeGone(p.cmd, 100*time.Millisecond) {
+	if !acpTreeGone(p.cmd, 100*time.Millisecond) {
 		p.signaled.Store(true)
 		_ = process.Signal(p.cmd, syscall.SIGKILL)
 	}
-	confirmed := antigravityTreeGone(p.cmd, antigravityGroupWait)
+	confirmed := acpTreeGone(p.cmd, acpGroupWait)
 	if p.lineageOpID != "" {
 		_ = process.ReapOperationLineage(p.lineageOpID, p.workDir)
 	}
-	if !acpWait(p.conn.closed, antigravityPipeDrain) {
+	if !acpWait(p.conn.closed, acpPipeDrain) {
 		go func() { _ = p.stdout.Close() }()
 	}
-	if p.stderrDone != nil && !acpWait(p.stderrDone, antigravityPipeDrain) {
+	if p.stderrDone != nil && !acpWait(p.stderrDone, acpPipeDrain) {
 		go func() { _ = p.stderrRead.Close() }()
 	}
 	if !confirmed {

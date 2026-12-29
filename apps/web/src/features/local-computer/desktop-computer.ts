@@ -25,7 +25,7 @@ interface DesktopComputerApi {
   }>;
 }
 
-const desktopComputerApi = (): DesktopComputerApi | undefined =>
+export const desktopComputerApi = (): DesktopComputerApi | undefined =>
   typeof window === "undefined"
     ? undefined
     : (window as { lingerDesktop?: { computer?: DesktopComputerApi } })

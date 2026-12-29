@@ -3347,6 +3347,13 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Human owner trust-boundary change (read_only vs controlled append_inbox subpath) must never be escalated by agent sidecar CLI.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-plugins/{pluginId}
+    operation_id: configureLocalComputerPlugin
+    domain: computer
+    status: exempt
+    exemption_reason: human_auth_or_credentials
+    notes: Human owner configures allowlisted credentials/env keys and enables locally trusted executable plugins on an owned Local Computer; agents must never self-enable local plugins or write owner plugin secrets.
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source
     operation_id: getLocalComputerModelSource

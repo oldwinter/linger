@@ -83,8 +83,9 @@ func (c *lifecycleBlockingNodeClient) RevokeBinding(ctx context.Context, _, _ st
 	return nil
 }
 
-func (*lifecycleBlockingNodeClient) WakeRoom(context.Context, string) error { return nil }
-func (*lifecycleBlockingNodeClient) StartPairing(context.Context, string) (NodePairingResult, error) {
+func (*lifecycleBlockingNodeClient) Plugins(context.Context) ([]Plugin, error) { return nil, nil }
+func (*lifecycleBlockingNodeClient) WakeRoom(context.Context, string) error    { return nil }
+func (*lifecycleBlockingNodeClient) StartPairing(context.Context, string, *ChannelTarget) (NodePairingResult, error) {
 	return NodePairingResult{}, nil
 }
 func (*lifecycleBlockingNodeClient) PollPairing(context.Context, string) (NodePairingResult, error) {

@@ -16,6 +16,7 @@ import type {
   PairingClaimInput,
   PairingClaimOutcome,
 } from "./adapter.js";
+import { failureReason } from "./local-channel.js";
 import {
   handleInboundChannelMessage,
   MAX_INBOUND_INTENTS,
@@ -118,6 +119,7 @@ export type AdapterFactory = (
 ) => ChannelAdapter | undefined;
 
 interface ActiveRunner extends OutboundRunnerState {
+  readonly slot: string;
   readonly fingerprint: string;
   readonly generation: number;
   readonly controller: AbortController;
@@ -129,6 +131,7 @@ interface ActiveRunner extends OutboundRunnerState {
   readonly botUsername?: string;
   readonly botId?: string;
   pendingQuestionDelivery: PendingQuestionDeliveryProgress | undefined;
+  cardClaim: unknown;
   persistedOutboundRoomId: string | undefined;
   strictEpochRequired: boolean;
   initialOutboundSynced: boolean;
@@ -138,12 +141,21 @@ interface ActiveRunner extends OutboundRunnerState {
   retryTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
+function bindingSlot(binding: InternalIMChannelBinding): string {
+  return JSON.stringify([
+    binding.tenant_id,
+    binding.human_actor_id,
+    binding.provider,
+  ]);
+}
+
 export interface ChannelSupervisorOptions {
   readonly teamHub: ChannelsTeamHubClient;
   readonly logger: JsonLogger;
   readonly registry?: ChannelProviderRegistry;
   readonly fetchImpl?: typeof fetch;
   readonly createAdapter?: AdapterFactory;
+  readonly cleanup?: (binding: InternalIMChannelBinding) => Promise<boolean>;
   readonly reconcileIntervalMs?: number;
   readonly outboundIntervalMs?: number;
   readonly reconcileRetryBaseMs?: number;
@@ -152,7 +164,6 @@ export interface ChannelSupervisorOptions {
 }
 
 const defaultRegistrySingleton = createDefaultChannelProviderRegistry();
-
 /**
  * Supervises one active protocol adapter per enabled IM channel binding.
  * Reconciles bindings from TeamHub, bridges inbound messages and interactive
@@ -164,6 +175,11 @@ export class ChannelSupervisor {
   readonly #teamHub: ChannelsTeamHubClient;
   readonly #logger: JsonLogger;
   readonly #createAdapter: AdapterFactory;
+  readonly #cleanup: ChannelSupervisorOptions["cleanup"];
+  readonly #stoppingBySlot = new Map<string, Set<Promise<unknown>>>();
+  readonly #pauseStoppingRunners = new Set<Promise<unknown>>();
+  readonly #awaitedStoppingPromises = new WeakSet<Promise<unknown>>();
+  readonly #retiring = new Set<string>();
   readonly #reconcileIntervalMs: number;
   readonly #outboundIntervalMs: number;
   readonly #reconcileRetryBaseMs: number;
@@ -203,6 +219,7 @@ export class ChannelSupervisor {
         options.registry ?? defaultRegistrySingleton,
         options.fetchImpl,
       );
+    this.#cleanup = options.cleanup;
     this.#reconcileIntervalMs =
       options.reconcileIntervalMs ?? RECONCILE_POLL_MS;
     this.#outboundIntervalMs = options.outboundIntervalMs ?? OUTBOUND_POLL_MS;
@@ -282,7 +299,10 @@ export class ChannelSupervisor {
 
   #trackStoppingPromise(
     bindingId: string,
+    slot: string,
     pending: readonly Promise<unknown>[],
+    globalPause = false,
+    onSettled?: () => void,
   ): void {
     const settled = Promise.allSettled(pending)
       .then(() =>
@@ -291,6 +311,7 @@ export class ChannelSupervisor {
       .catch(() => undefined)
       .finally(() => {
         this.#stoppingRunners.delete(settled);
+        this.#pauseStoppingRunners.delete(settled);
         const byBinding = this.#stoppingByBinding.get(bindingId);
         if (byBinding) {
           byBinding.delete(settled);
@@ -298,18 +319,47 @@ export class ChannelSupervisor {
             this.#stoppingByBinding.delete(bindingId);
           }
         }
+        const bySlot = this.#stoppingBySlot.get(slot);
+        if (bySlot) {
+          bySlot.delete(settled);
+          if (bySlot.size === 0) {
+            this.#stoppingBySlot.delete(slot);
+          }
+        }
         this.#retirementSettleSeq += 1;
+        onSettled?.();
+        if (
+          !globalPause &&
+          !this.#stopped &&
+          !this.#paused &&
+          !this.#awaitedStoppingPromises.has(settled)
+        ) {
+          this.#reconcileBestEffort();
+        }
       });
     this.#stoppingRunners.add(settled);
+    if (globalPause) {
+      this.#pauseStoppingRunners.add(settled);
+    }
     let byBinding = this.#stoppingByBinding.get(bindingId);
     if (!byBinding) {
       byBinding = new Set();
       this.#stoppingByBinding.set(bindingId, byBinding);
     }
     byBinding.add(settled);
+    let bySlot = this.#stoppingBySlot.get(slot);
+    if (!bySlot) {
+      bySlot = new Set();
+      this.#stoppingBySlot.set(slot, bySlot);
+    }
+    bySlot.add(settled);
   }
 
-  #retireRunners(runners: readonly ActiveRunner[]): void {
+  #retireRunners(
+    runners: readonly ActiveRunner[],
+    globalPause = false,
+    onEachSettled?: () => void,
+  ): void {
     if (runners.length === 0) return;
     this.#retirementSeq += 1;
     for (const runner of runners) {
@@ -322,7 +372,13 @@ export class ChannelSupervisor {
       const pending: Array<Promise<unknown>> = runner.drainPromise
         ? [runner.done, runner.inboundChain, runner.drainPromise]
         : [runner.done, runner.inboundChain];
-      this.#trackStoppingPromise(runner.bindingId, pending);
+      this.#trackStoppingPromise(
+        runner.bindingId,
+        runner.slot,
+        pending,
+        globalPause,
+        onEachSettled,
+      );
     }
   }
 
@@ -377,9 +433,43 @@ export class ChannelSupervisor {
     return this.#revokedBindings.has(bindingId.trim());
   }
 
-  async #waitForStoppingRunners(): Promise<void> {
-    while (this.#stoppingRunners.size > 0) {
-      const batch = [...this.#stoppingRunners];
+  async #waitForPauseStoppingRunners(): Promise<void> {
+    while (this.#pauseStoppingRunners.size > 0) {
+      const batch = [...this.#pauseStoppingRunners];
+      await Promise.allSettled(batch);
+    }
+  }
+
+  async #waitForBindingStops(bindingIds: readonly string[]): Promise<void> {
+    const pending: Promise<unknown>[] = [];
+    for (const bindingId of bindingIds) {
+      const byBinding = this.#stoppingByBinding.get(bindingId);
+      if (byBinding) {
+        for (const p of byBinding) {
+          this.#awaitedStoppingPromises.add(p);
+          pending.push(p);
+        }
+      }
+    }
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+  }
+
+  async #waitForSlotStops(slots: readonly string[]): Promise<void> {
+    const uniqueSlots = [...new Set(slots)];
+    for (;;) {
+      const batch: Promise<unknown>[] = [];
+      for (const slot of uniqueSlots) {
+        const bySlot = this.#stoppingBySlot.get(slot);
+        if (bySlot) {
+          for (const p of bySlot) {
+            this.#awaitedStoppingPromises.add(p);
+            batch.push(p);
+          }
+        }
+      }
+      if (batch.length === 0) return;
       await Promise.allSettled(batch);
     }
   }
@@ -391,7 +481,7 @@ export class ChannelSupervisor {
       this.#retirementSeq += 1;
       const runners = [...this.#runners.values()];
       this.#runners.clear();
-      this.#retireRunners(runners);
+      this.#retireRunners(runners, true);
       return;
     }
     if (!this.#stopped) {
@@ -554,7 +644,7 @@ export class ChannelSupervisor {
     if (
       this.#retirementSeq !== startRetire + expectedExtraRetire ||
       this.#retirementSettleSeq !== startSettle + expectedExtraSettle ||
-      this.#stoppingRunners.size > 0
+      this.#pauseStoppingRunners.size > 0
     ) {
       return "retirement_settled";
     }
@@ -566,11 +656,12 @@ export class ChannelSupervisor {
     readonly retryReason?: ReconcileRetryReason;
   }> {
     if (this.#stopped || this.#paused) return { activeCount: 0 };
-    // Wait for any already-retiring runners and their bounded outbound intent
-    // flushes to finish completely BEFORE sampling retirement generation or
-    // pre-flushing / fetching a TeamHub snapshot.
-    if (this.#stoppingRunners.size > 0) {
-      await this.#waitForStoppingRunners();
+    // Wait for globally paused runners and their outbound intent flushes to
+    // finish completely BEFORE sampling retirement generation or fetching a
+    // TeamHub snapshot. Unrelated per-slot retirements do not block other
+    // owners' slots.
+    if (this.#pauseStoppingRunners.size > 0) {
+      await this.#waitForPauseStoppingRunners();
       if (this.#stopped || this.#paused) return { activeCount: 0 };
     }
     // Sample revoke and retirement generations BEFORE pre-flush so any pause,
@@ -580,12 +671,14 @@ export class ChannelSupervisor {
     const snapshotStartRetirementSeq = this.#retirementSeq;
     const snapshotStartRetirementSettleSeq = this.#retirementSettleSeq;
     if (this.#intentLedger.hasPendingWrite()) {
+      const ownedOrStopping = new Set<string>([
+        ...this.#runners.keys(),
+        ...this.#stoppingByBinding.keys(),
+      ]);
       await this.#intentLedger
-        .flushUnownedBindings(
-          new Set(this.#runners.keys()),
-          this.#intentLedgerDeps(),
-          { maxAttempts: 1 },
-        )
+        .flushUnownedBindings(ownedOrStopping, this.#intentLedgerDeps(), {
+          maxAttempts: 1,
+        })
         .catch(() => undefined);
       if (this.#stopped || this.#paused) return { activeCount: 0 };
     }
@@ -596,7 +689,7 @@ export class ChannelSupervisor {
     );
     if (preGetDrift) {
       if (preGetDrift === "retirement_settled") {
-        await this.#waitForStoppingRunners();
+        await this.#waitForPauseStoppingRunners();
       }
       return { activeCount: this.#runners.size, retryReason: preGetDrift };
     }
@@ -631,7 +724,7 @@ export class ChannelSupervisor {
     );
     if (postGetDrift) {
       if (postGetDrift === "retirement_settled") {
-        await this.#waitForStoppingRunners();
+        await this.#waitForPauseStoppingRunners();
       }
       return { activeCount: this.#runners.size, retryReason: postGetDrift };
     }
@@ -725,13 +818,39 @@ export class ChannelSupervisor {
         void this.#drainOutbound(runner);
       }
     }
+    let thisPassSettledCount = 0;
     if (toStop.length > 0) {
-      this.#retireRunners(toStop);
+      this.#retireRunners(toStop, false, () => {
+        thisPassSettledCount += 1;
+      });
     }
-    // Always wait for retiring/paused pollers to exit completely before
-    // launching any replacement poller (prevents Telegram 409 overlaps).
-    if (this.#stoppingRunners.size > 0) {
-      await this.#waitForStoppingRunners();
+
+    // An offline Computer must not delay unrelated live bindings. Missing
+    // acknowledgements leave the session on the next reconciliation snapshot.
+    for (const binding of snapshot.bindings) {
+      if (
+        !binding.enabled &&
+        binding.cleanup_pending &&
+        this.#cleanup &&
+        !this.#stoppingBySlot.has(bindingSlot(binding)) &&
+        !this.#retiring.has(binding.id)
+      ) {
+        this.#retiring.add(binding.id);
+        void this.#cleanup(binding)
+          .then(async (removed) => {
+            if (removed)
+              await this.#teamHub.reportStatus(binding.id, {
+                cleanup_complete: true,
+              });
+          })
+          .catch((err: unknown) =>
+            this.#logger.log("warn", "channels.cleanup_deferred", {
+              binding_id: binding.id,
+              error: failureReason(err),
+            }),
+          )
+          .finally(() => this.#retiring.delete(binding.id));
+      }
     }
 
     // Pure synchronous final barrier (ZERO awaits from here through `#startRunner`):
@@ -750,35 +869,7 @@ export class ChannelSupervisor {
     }
 
     const expectedExtraRetire = toStop.length > 0 ? 1 : 0;
-    const expectedExtraSettle = toStop.length;
     const retiredIdsThisPass = new Set(toStop.map((r) => r.bindingId));
-    const hasSameBindingRestart = [...wanted.values()].some(
-      (b) =>
-        !this.#revokedBindings.has(b.id) &&
-        !this.#runners.has(b.id) &&
-        retiredIdsThisPass.has(b.id),
-    );
-    const hasAnyBindingToStart = [...wanted.values()].some(
-      (b) => !this.#revokedBindings.has(b.id) && !this.#runners.has(b.id),
-    );
-    const postStopDrift = hasAnyBindingToStart
-      ? this.#detectReconcileDriftSync(
-          snapshotStartRevokeSeq,
-          snapshotStartRetirementSeq,
-          snapshotStartRetirementSettleSeq,
-          expectedExtraRetire,
-          expectedExtraSettle,
-        )
-      : undefined;
-    if (hasSameBindingRestart || postStopDrift) {
-      if (this.#stoppingRunners.size > 0) {
-        await this.#waitForStoppingRunners();
-      }
-      return {
-        activeCount: this.#runners.size,
-        retryReason: postStopDrift ?? "retirement_settled",
-      };
-    }
 
     const checkFinalStartBarrierSync = ():
       | "stopped_or_paused"
@@ -798,12 +889,18 @@ export class ChannelSupervisor {
         snapshotStartRetirementSeq,
         snapshotStartRetirementSettleSeq,
         expectedExtraRetire,
-        expectedExtraSettle,
+        thisPassSettledCount,
       );
     };
 
-    // Start new runners for newly enabled bindings inside the zero-await barrier.
-    for (const binding of wanted.values()) {
+    const tryStartBindingSync = (
+      binding: InternalIMChannelBinding,
+    ):
+      | {
+          readonly activeCount: number;
+          readonly retryReason?: ReconcileRetryReason;
+        }
+      | undefined => {
       const preAdapterBlock = checkFinalStartBarrierSync();
       if (preAdapterBlock === "stopped_or_paused") {
         return { activeCount: 0 };
@@ -814,8 +911,14 @@ export class ChannelSupervisor {
           retryReason: preAdapterBlock,
         };
       }
-      if (this.#revokedBindings.has(binding.id)) continue;
-      if (this.#runners.has(binding.id)) continue;
+      if (this.#revokedBindings.has(binding.id)) return undefined;
+      if (this.#runners.has(binding.id)) return undefined;
+      if (
+        this.#stoppingBySlot.has(bindingSlot(binding)) ||
+        this.#stoppingByBinding.has(binding.id)
+      ) {
+        return undefined;
+      }
       const confirmedEpoch = this.#confirmedBindingEpochs.get(binding.id);
       if (
         shouldIgnoreBindingSnapshotForConfirmedEpoch(confirmedEpoch, binding)
@@ -830,7 +933,7 @@ export class ChannelSupervisor {
             binding,
           ),
         );
-        continue;
+        return undefined;
       }
       let adapter: ChannelAdapter | undefined;
       try {
@@ -841,14 +944,14 @@ export class ChannelSupervisor {
           provider: binding.provider,
           error: String(err),
         });
-        continue;
+        return undefined;
       }
       if (!adapter) {
         this.#logger.log("warn", "channels.adapter_unavailable", {
           binding_id: binding.id,
           provider: binding.provider,
         });
-        continue;
+        return undefined;
       }
       const preStartBlock = checkFinalStartBarrierSync();
       if (preStartBlock === "stopped_or_paused") {
@@ -860,9 +963,66 @@ export class ChannelSupervisor {
           retryReason: preStartBlock,
         };
       }
-      if (this.#revokedBindings.has(binding.id)) continue;
-      if (this.#runners.has(binding.id)) continue;
+      if (this.#revokedBindings.has(binding.id)) return undefined;
+      if (this.#runners.has(binding.id)) return undefined;
+      if (
+        this.#stoppingBySlot.has(bindingSlot(binding)) ||
+        this.#stoppingByBinding.has(binding.id)
+      ) {
+        return undefined;
+      }
       this.#startRunner(binding, adapter);
+      return undefined;
+    };
+
+    // Pass 1: start all bindings whose owner/provider slot is free immediately
+    // (zero await) so a slow shutdown never delays unrelated owners.
+    const deferredSlotBindings: InternalIMChannelBinding[] = [];
+    for (const binding of wanted.values()) {
+      if (
+        !this.#revokedBindings.has(binding.id) &&
+        !this.#runners.has(binding.id) &&
+        !retiredIdsThisPass.has(binding.id) &&
+        this.#stoppingBySlot.has(bindingSlot(binding))
+      ) {
+        deferredSlotBindings.push(binding);
+        continue;
+      }
+      const blocked = tryStartBindingSync(binding);
+      if (blocked) return blocked;
+    }
+
+    // Pass 2: if a replacement binding (new binding ID) shares a slot with a
+    // runner currently stopping, wait only for that slot to clear and start the
+    // replacement under the synchronous final barrier without extra snapshot
+    // fetches.
+    if (deferredSlotBindings.length > 0) {
+      await this.#waitForSlotStops(
+        deferredSlotBindings.map((b) => bindingSlot(b)),
+      );
+      for (const binding of deferredSlotBindings) {
+        const blocked = tryStartBindingSync(binding);
+        if (blocked) return blocked;
+      }
+    }
+
+    // If a same-binding fingerprint change retired a runner in this pass, wait
+    // only for those specific retiring runners to finish flushing intents and
+    // immediately re-fetch a fresh post-retirement snapshot.
+    const sameBindingRestartIds = [...wanted.values()]
+      .filter(
+        (b) =>
+          !this.#revokedBindings.has(b.id) &&
+          !this.#runners.has(b.id) &&
+          retiredIdsThisPass.has(b.id),
+      )
+      .map((b) => b.id);
+    if (sameBindingRestartIds.length > 0) {
+      await this.#waitForBindingStops(sameBindingRestartIds);
+      return {
+        activeCount: this.#runners.size,
+        retryReason: "retirement_settled",
+      };
     }
     return { activeCount: this.#runners.size };
   }
@@ -893,6 +1053,7 @@ export class ChannelSupervisor {
     const initialRoomEpoch = hydrated.initialRoomEpoch;
     const runner: ActiveRunner = {
       bindingId: binding.id,
+      slot: bindingSlot(binding),
       fingerprint: bindingFingerprint(binding),
       generation,
       adapter,
@@ -922,7 +1083,14 @@ export class ChannelSupervisor {
         : {}),
       pendingCardTransition: hydrated.pendingCardTransition,
       initialOutboundSynced: false,
-      handledCardExternalIds: new Set<string>(),
+      handledCardExternalIds: new Set<string>(
+        Array.isArray(binding.adapter_state?.handled_card_ids)
+          ? binding.adapter_state.handled_card_ids
+              .filter((id): id is string => typeof id === "string")
+              .slice(-MAX_HANDLED_CARD_IDS)
+          : [],
+      ),
+      cardClaim: binding.adapter_state?.card_claim,
       inboundIntents: initialInboundIntents,
       persistedInboundIntentIds: new Set(initialInboundIntents.keys()),
       pendingQuestionDelivery: hydrated.pendingQuestionDelivery,
@@ -1471,7 +1639,6 @@ export class ChannelSupervisor {
     });
   }
 }
-
 export function isSupportedChannelProvider(
   provider: string,
 ): provider is ChannelProvider {

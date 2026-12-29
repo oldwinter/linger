@@ -275,4 +275,8 @@ export const connectorMessages = defineMessages("connectors", {
   writePolicyAlwaysAsk: "Always ask",
   writePolicyUnknown: "Custom ({policy})",
   noAgentsWithAccess: "No Agents have access to this account yet.",
+
+  // Local Computer plugin MCP connectors
+  pluginConnectorsSection: "Plugin connectors",
+  agentPluginConnectors: "Plugin connectors on {computer}",
 });

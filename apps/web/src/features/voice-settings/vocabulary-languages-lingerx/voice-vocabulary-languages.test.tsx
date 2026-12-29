@@ -4148,7 +4148,7 @@ describe("VoiceVocabularyAndLanguagesSection (<React.StrictMode>)", () => {
       });
       expect(
         await screen.findByText(
-          "Recordings are sent to the remote Kit for transcription. Manage models on its host.",
+          "Recordings are sent to the self-hosted LingerX Model Runtime for transcription. Manage models on its host.",
         ),
       ).toBeVisible();
 
