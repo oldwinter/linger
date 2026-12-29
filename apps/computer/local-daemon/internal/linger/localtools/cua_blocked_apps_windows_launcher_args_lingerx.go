@@ -13,150 +13,608 @@ var windowsEmbeddedPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:[\\/]|\\\\|%[a
 
 var windowsForfilesHexQuotePattern = regexp.MustCompile(`(?i)0x22`)
 
-type windowsIndirectLauncherMode uint8
+type windowsShellDialect uint8
 
 const (
-	winLauncherModeNone windowsIndirectLauncherMode = 0
-	winLauncherModeTar  windowsIndirectLauncherMode = 1 << iota
-	winLauncherModeSSH
-	winLauncherModeSFTP
-	winLauncherModeSCP
+	winShellDialectCmd windowsShellDialect = iota
+	winShellDialectPowerShell
 )
 
-func windowsIndirectLauncherModeForBase(base string) windowsIndirectLauncherMode {
-	switch base {
-	case "tar":
-		return winLauncherModeTar
-	case "ssh":
-		return winLauncherModeSSH
-	case "sftp":
-		return winLauncherModeSFTP
-	case "scp":
-		return winLauncherModeSCP
-	default:
-		return winLauncherModeNone
-	}
+type windowsShellSegment struct {
+	argv       []string
+	rawText    string
+	pipedOut   bool
+	unsafeMeta bool
 }
 
-func windowsIndirectLauncherModeForToken(raw string) windowsIndirectLauncherMode {
-	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+func isWindowsPowerShellLauncher(raw string) bool {
+	trimmed := unwrapMatchingQuotes(strings.TrimSpace(raw))
 	if trimmed == "" {
-		return winLauncherModeNone
+		return false
 	}
-	if mode := windowsIndirectLauncherModeForBase(normalizeWindowsLauncherBase(trimmed)); mode != winLauncherModeNone {
-		return mode
+	if spec := resolveCanonicalWindowsAppSpec(trimmed); spec != nil && spec.canonicalName == "PowerShell" {
+		return true
 	}
-	firstTok := trimmed
-	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {
-		firstTok = fields[0]
+	base := normalizeWindowsLauncherBase(trimmed)
+	switch base {
+	case "powershell", "pwsh", "windowspowershell", "powershell_ise", "powershellise":
+		return true
 	}
-	unescaped := stripWindowsShellEscapes(firstTok)
-	if strings.Contains(unescaped, "~") {
-		if longPath := strings.TrimSpace(windowsResolveLongPath(unescaped)); longPath != "" && !strings.EqualFold(longPath, unescaped) {
-			return windowsIndirectLauncherModeForBase(normalizeWindowsLauncherBase(longPath))
+	return matchesWindows83LauncherPrefix(base, "powers~")
+}
+
+func unwrapMatchingQuotes(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if len(s) < 2 || (s[0] != '"' && s[0] != '\'') || s[len(s)-1] != s[0] {
+			return s
+		}
+		q := s[0]
+		closesEarly := false
+		for i := 1; i < len(s)-1; i++ {
+			if s[i] == q {
+				if i+1 < len(s)-1 && s[i+1] == q {
+					i++
+					continue
+				}
+				closesEarly = true
+				break
+			}
+		}
+		if closesEarly {
+			return s
+		}
+		s = s[1 : len(s)-1]
+	}
+}
+
+func unwrapCmdOuterCommandQuotes(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if u := unwrapMatchingQuotes(trimmed); u != trimmed {
+		return u
+	}
+	if len(trimmed) >= 4 && trimmed[0] == '"' && trimmed[1] == '"' && trimmed[len(trimmed)-1] == '"' {
+		return strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	}
+	return trimmed
+}
+
+// splitWindowsShellCommandSegments splits a command string into segments
+// separated by shell control operators while respecting dialect quote rules
+// (cmd.exe quotes only with double quotes; PowerShell quotes with single or
+// double quotes and expands $ / backtick inside double quotes).
+func splitWindowsShellCommandSegments(raw string, dialect windowsShellDialect) []windowsShellSegment {
+	var (
+		segments  []windowsShellSegment
+		argv      []string
+		cur       strings.Builder
+		hasToken  bool
+		segUnsafe bool
+		inQuote   byte
+	)
+	segStart := 0
+	flushToken := func() {
+		if hasToken {
+			argv = append(argv, cur.String())
+			cur.Reset()
+			hasToken = false
 		}
 	}
-	return winLauncherModeNone
-}
-
-func windowsIndirectLauncherModes(refs []string) windowsIndirectLauncherMode {
-	var mode windowsIndirectLauncherMode
-	for _, ref := range refs {
-		mode |= windowsIndirectLauncherModeForToken(ref)
-	}
-	return mode
-}
-
-// extractWindowsFlagEqualsValue returns the right-hand value of a token such as
-// "--use-compress-program=1Password", "-oProxyCommand=1Password", or
-// "ProxyCommand=1Password" when "=" precedes any URI scheme separator.
-func extractWindowsFlagEqualsValue(tok string) string {
-	if tok == "" || permission.IsGenericWebURI(tok) {
-		return ""
-	}
-	eqIdx := strings.IndexByte(tok, '=')
-	if eqIdx < 0 {
-		return ""
-	}
-	if schemeIdx := strings.Index(tok, "://"); schemeIdx >= 0 && eqIdx > schemeIdx {
-		return ""
-	}
-	return strings.TrimSpace(tok[eqIdx+1:])
-}
-
-// extractWindowsShortFlagAttachedValue parses single-dash short flags
-// (including bundled boolean flags such as "-cvI1Password" or "-qS1Password")
-// and returns the attached value following any flag in valueFlags.
-func extractWindowsShortFlagAttachedValue(tok, boolFlags, valueFlags string) string {
-	if len(tok) < 3 || tok[0] != '-' || tok[1] == '-' {
-		return ""
-	}
-	for i := 1; i < len(tok); i++ {
-		ch := tok[i]
-		if strings.IndexByte(valueFlags, ch) >= 0 {
-			return strings.TrimSpace(tok[i+1:])
+	flushSegment := func(endIdx int, pipedOut bool) {
+		flushToken()
+		rawSeg := strings.TrimSpace(raw[segStart:endIdx])
+		if len(argv) > 0 || rawSeg != "" {
+			segments = append(segments, windowsShellSegment{
+				argv:       argv,
+				rawText:    rawSeg,
+				pipedOut:   pipedOut,
+				unsafeMeta: segUnsafe,
+			})
 		}
-		if strings.IndexByte(boolFlags, ch) >= 0 {
+		argv = nil
+		segUnsafe = false
+	}
+
+	n := len(raw)
+	for i := 0; i < n; i++ {
+		ch := raw[i]
+		if inQuote != 0 {
+			if ch == inQuote {
+				if i+1 < n && raw[i+1] == inQuote {
+					cur.WriteByte(ch)
+					hasToken = true
+					i++
+					continue
+				}
+				inQuote = 0
+				continue
+			}
+			if dialect == winShellDialectCmd && (ch == '%' || ch == '!' || ch == '`' || ch == '$') {
+				segUnsafe = true
+			}
+			if dialect == winShellDialectPowerShell && inQuote == '"' && (ch == '$' || ch == '`') {
+				segUnsafe = true
+			}
+			cur.WriteByte(ch)
+			hasToken = true
 			continue
 		}
-		return ""
+
+		switch ch {
+		case '"':
+			inQuote = '"'
+			hasToken = true
+		case '\'':
+			if dialect == winShellDialectPowerShell {
+				inQuote = '\''
+				hasToken = true
+			} else {
+				cur.WriteByte(ch)
+				hasToken = true
+			}
+		case ' ', '\t':
+			flushToken()
+		case '\r', '\n', ';':
+			flushSegment(i, false)
+			segStart = i + 1
+		case '&':
+			flushSegment(i, false)
+			if i+1 < n && raw[i+1] == '&' {
+				i++
+			}
+			segStart = i + 1
+		case '|':
+			if i+1 < n && raw[i+1] == '|' {
+				flushSegment(i, false)
+				i++
+			} else {
+				flushSegment(i, true)
+			}
+			segStart = i + 1
+		case '%', '!', '^', '<', '>', '(', ')', '{', '}', '`', '$':
+			segUnsafe = true
+			cur.WriteByte(ch)
+			hasToken = true
+		default:
+			cur.WriteByte(ch)
+			hasToken = true
+		}
 	}
-	return ""
+	if inQuote != 0 {
+		segUnsafe = true
+	}
+	flushSegment(n, false)
+	return segments
 }
 
-func extractWindowsAttachedLauncherFlagValues(tok string, mode windowsIndirectLauncherMode) []string {
-	if mode == winLauncherModeNone || tok == "" {
-		return nil
+func isSafeWindowsPrintSegment(seg windowsShellSegment, dialect windowsShellDialect) bool {
+	if len(seg.argv) == 0 || seg.pipedOut || seg.unsafeMeta {
+		return false
 	}
-	var out []string
-	add := func(val string) {
-		val = strings.TrimSpace(val)
-		if val == "" || slices.Contains(out, val) {
-			return
+	exe := strings.ToLower(strings.TrimSpace(seg.argv[0]))
+	switch dialect {
+	case winShellDialectCmd:
+		if exe != "echo" && exe != "@echo" {
+			return false
 		}
-		out = append(out, val)
+	case winShellDialectPowerShell:
+		if exe != "echo" && exe != "write-output" && exe != "write-host" {
+			return false
+		}
+	default:
+		return false
 	}
-	unescaped := stripWindowsShellEscapes(tok)
-	for _, variant := range []string{tok, unescaped} {
-		if variant == "" {
+	for _, arg := range seg.argv[1:] {
+		if strings.ContainsAny(arg, "&|;<>()%!^`$\r\n{}") {
+			return false
+		}
+	}
+	return true
+}
+
+func isWindowsPowerShellBenignStartupFlag(low string) (matched bool, takesVal bool) {
+	if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
+		return false, false
+	}
+	body := low[1:]
+	if strings.ContainsRune(body, ':') {
+		return false, false
+	}
+	switch body {
+	case "noprofile", "nop", "noninteractive", "noni", "nologo", "nol",
+		"sta", "mta", "noexit", "noe", "login", "l":
+		return true, false
+	case "executionpolicy", "ep", "exec", "windowstyle", "w",
+		"inputformat", "if", "outputformat", "of", "workingdirectory", "wd":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func extractWindowsCmdWrappedRest(args []string) ([]string, bool) {
+	idx := 0
+	for idx < len(args) {
+		low := strings.ToLower(strings.TrimSpace(args[idx]))
+		if isWindowsCmdWrapperSwitch(low) || low == "/e:on" || low == "/e:off" ||
+			low == "/f:on" || low == "/f:off" || low == "/v:on" || low == "/v:off" {
+			idx++
 			continue
 		}
-		if mode&winLauncherModeTar != 0 {
-			if val := extractWindowsShortFlagAttachedValue(variant, "cxtruvpkmoPhLHnOqwzjJZaSWB", "I"); val != "" {
-				add(strings.TrimPrefix(val, "="))
+		break
+	}
+	if idx >= len(args) {
+		return nil, false
+	}
+	flag := strings.ToLower(strings.TrimSpace(args[idx]))
+	if (flag != "/c" && flag != "/k") || idx+1 >= len(args) {
+		return nil, false
+	}
+	return args[idx+1:], true
+}
+
+func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
+	idx := 0
+	for idx < len(args) {
+		low := strings.ToLower(strings.TrimSpace(args[idx]))
+		if isPowerShellEncodedCommandFlag(low) {
+			return nil, false
+		}
+		if low == "-c" || low == "-command" || low == "/c" || low == "/command" {
+			if idx+1 >= len(args) {
+				return nil, false
+			}
+			return args[idx+1:], true
+		}
+		if ok, takesVal := isWindowsPowerShellBenignStartupFlag(low); ok {
+			idx++
+			if takesVal && idx < len(args) {
+				idx++
+			}
+			continue
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+func isWindowsStartWrapper(raw string) bool {
+	return normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(raw))) == "start"
+}
+
+func isWindowsConhostOrWTWrapper(raw string) bool {
+	base := normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(raw)))
+	return base == "conhost" || base == "wt" || base == "windowsterminal" ||
+		matchesWindows83LauncherPrefix(base, "conhos~")
+}
+
+func unwrapWindowsStartTarget(args []string) (exe string, rest []string, ok bool) {
+	i := 0
+	for i < len(args) {
+		low := strings.ToLower(strings.TrimSpace(args[i]))
+		if low == "" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(low, "/") {
+			switch low {
+			case "/d", "/node", "/affinity", "/machine":
+				i += 2
+				continue
+			default:
+				i++
+				continue
 			}
 		}
-		if mode&winLauncherModeSSH != 0 {
-			if val := extractWindowsShortFlagAttachedValue(variant, "1246AaCfGgKkMNnqsTtVvXxYy", "o"); val != "" {
-				add(val)
-			}
+		break
+	}
+	if i >= len(args) {
+		return "", nil, false
+	}
+	if unwrapMatchingQuotes(args[i]) == "" {
+		i++
+	} else if i+1 < len(args) &&
+		windowsStructuredLauncherKindForExe(args[i]) == winStructuredLauncherNone &&
+		!isWindowsCmdLauncher(args[i]) && !isWindowsPowerShellLauncher(args[i]) &&
+		(windowsStructuredLauncherKindForExe(args[i+1]) != winStructuredLauncherNone ||
+			isWindowsCmdLauncher(args[i+1]) || isWindowsPowerShellLauncher(args[i+1])) {
+		i++
+	}
+	if i >= len(args) {
+		return "", nil, false
+	}
+	return args[i], args[i+1:], true
+}
+
+func unwrapWindowsConhostOrWTTarget(exe string, args []string) (targetExe string, targetRest []string, ok bool) {
+	base := normalizeWindowsLauncherBase(unwrapMatchingQuotes(strings.TrimSpace(exe)))
+	i := 0
+	for i < len(args) {
+		tok := strings.TrimSpace(args[i])
+		if tok == "" {
+			i++
+			continue
 		}
-		if mode&winLauncherModeSFTP != 0 {
-			if val := extractWindowsShortFlagAttachedValue(variant, "1246aCfpqrv", "oSD"); val != "" {
-				add(val)
-			}
-		}
-		if mode&winLauncherModeSCP != 0 {
-			if val := extractWindowsShortFlagAttachedValue(variant, "12346ABCTdfOpqrv", "oSD"); val != "" {
-				add(val)
-			}
-		}
-		if unescaped == tok {
+		if tok == "--" {
+			i++
 			break
 		}
+		low := strings.ToLower(tok)
+		if base == "wt" || base == "windowsterminal" {
+			switch low {
+			case "new-tab", "nt", "split-pane", "sp":
+				i++
+				continue
+			case "-d", "--startingdirectory", "-p", "--profile", "-w", "--window", "--title", "--tabcolor", "--colorscheme":
+				i += 2
+				continue
+			}
+		} else if low == "--width" || low == "--height" {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(low, "-") {
+			i++
+			continue
+		}
+		break
+	}
+	if i >= len(args) {
+		return "", nil, false
+	}
+	return args[i], args[i+1:], true
+}
+
+func analyzeWindowsShellSegment(seg windowsShellSegment, dialect windowsShellDialect, depth int) []*permission.Desktop {
+	if depth > 4 {
+		return nil
+	}
+	if len(seg.argv) == 0 {
+		if seg.rawText != "" {
+			return extractWindowsCommandArgCandidatesPlain(seg.rawText, true, depth+1)
+		}
+		return nil
+	}
+	if !seg.unsafeMeta {
+		if isSafeWindowsPrintSegment(seg, dialect) {
+			return windowsDesktopCandidatesFromResolvedPath(seg.argv[0], true)
+		}
+		if schtasksExes, ok := parseReadOnlyWindowsSchtasksQueryCommand(seg.rawText); ok {
+			var out []*permission.Desktop
+			for _, exe := range schtasksExes {
+				out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
+			}
+			return out
+		}
+		if serviceExes, ok := parseReadOnlyWindowsServiceQueryCommand(seg.rawText); ok {
+			var out []*permission.Desktop
+			for _, exe := range serviceExes {
+				out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
+			}
+			return out
+		}
+		if subCands, handled := analyzeWindowsCommandInvocation(seg.argv[0], seg.argv[1:], depth+1); handled {
+			return subCands
+		}
+		return extractWindowsCommandArgCandidatesPlain(seg.rawText, true, depth+1)
+	}
+	out := extractWindowsCommandArgCandidatesPlain(seg.rawText, true, depth+1)
+	if kind := windowsStructuredLauncherKindForExe(seg.argv[0]); kind != winStructuredLauncherNone {
+		out = append(out, analyzeWindowsStructuredLauncherArgs(kind, seg.argv[1:], depth+1)...)
 	}
 	return out
 }
 
-func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) []*permission.Desktop {
-	mode := winLauncherModeNone
-	if isIndirect {
-		mode = windowsIndirectLauncherModeForToken(raw)
+func hasStructuredOrSafeWindowsSegment(segs []windowsShellSegment, dialect windowsShellDialect) bool {
+	for _, seg := range segs {
+		if len(seg.argv) == 0 {
+			continue
+		}
+		if !seg.unsafeMeta && isSafeWindowsPrintSegment(seg, dialect) {
+			return true
+		}
+		if windowsStructuredLauncherKindForExe(seg.argv[0]) != winStructuredLauncherNone ||
+			isWindowsCmdLauncher(seg.argv[0]) ||
+			isWindowsPowerShellLauncher(seg.argv[0]) ||
+			isWindowsStartWrapper(seg.argv[0]) ||
+			isWindowsConhostOrWTWrapper(seg.argv[0]) {
+			return true
+		}
 	}
-	return extractWindowsCommandArgCandidatesWithMode(raw, isIndirect, mode, depth)
+	return false
 }
 
-func extractWindowsCommandArgCandidatesWithMode(raw string, isIndirect bool, mode windowsIndirectLauncherMode, depth int) []*permission.Desktop {
+func resolveStructuredWindowsShellString(raw string, dialect windowsShellDialect, depth int) ([]*permission.Desktop, bool) {
+	if depth > 4 || strings.TrimSpace(raw) == "" {
+		return nil, false
+	}
+	if dialect == winShellDialectCmd {
+		raw = unwrapCmdOuterCommandQuotes(raw)
+	}
+	segs := splitWindowsShellCommandSegments(raw, dialect)
+	if len(segs) == 0 || !hasStructuredOrSafeWindowsSegment(segs, dialect) {
+		return nil, false
+	}
+	var out []*permission.Desktop
+	for _, seg := range segs {
+		out = append(out, analyzeWindowsShellSegment(seg, dialect, depth)...)
+	}
+	return out, true
+}
+
+func resolveStructuredWindowsArgvSegments(rest []string, dialect windowsShellDialect, depth int) ([]*permission.Desktop, bool) {
+	if depth > 4 || len(rest) == 0 {
+		return nil, false
+	}
+	if len(rest) == 1 {
+		return resolveStructuredWindowsShellString(rest[0], dialect, depth)
+	}
+	var (
+		segs    []windowsShellSegment
+		curArgv []string
+		unsafe  bool
+	)
+	flush := func(pipedOut bool) {
+		if len(curArgv) > 0 {
+			segs = append(segs, windowsShellSegment{
+				argv:       curArgv,
+				rawText:    strings.Join(curArgv, " "),
+				pipedOut:   pipedOut,
+				unsafeMeta: unsafe,
+			})
+		}
+		curArgv = nil
+		unsafe = false
+	}
+	for _, elem := range rest {
+		trimmed := strings.TrimSpace(elem)
+		switch trimmed {
+		case "&&", "||", "&", ";":
+			flush(false)
+			continue
+		case "|":
+			flush(true)
+			continue
+		}
+		unwrapped := unwrapMatchingQuotes(trimmed)
+		if strings.ContainsAny(unwrapped, "&|;<>()%!^`$\r\n{}") {
+			unsafe = true
+		}
+		curArgv = append(curArgv, unwrapped)
+	}
+	flush(false)
+	if len(segs) == 0 || !hasStructuredOrSafeWindowsSegment(segs, dialect) {
+		return nil, false
+	}
+	var out []*permission.Desktop
+	for _, seg := range segs {
+		out = append(out, analyzeWindowsShellSegment(seg, dialect, depth)...)
+	}
+	return out, true
+}
+
+func analyzeWindowsCommandInvocation(exe string, args []string, depth int) ([]*permission.Desktop, bool) {
+	if depth > 4 {
+		return nil, false
+	}
+	exeCands := windowsDesktopCandidatesFromResolvedPath(exe, true)
+	if kind := windowsStructuredLauncherKindForExe(exe); kind != winStructuredLauncherNone {
+		return append(exeCands, analyzeWindowsStructuredLauncherArgs(kind, args, depth)...), true
+	}
+	if isWindowsCmdLauncher(exe) {
+		if rest, ok := extractWindowsCmdWrappedRest(args); ok {
+			if segCands, handled := resolveStructuredWindowsArgvSegments(rest, winShellDialectCmd, depth+1); handled {
+				return append(exeCands, segCands...), true
+			}
+		}
+		return nil, false
+	}
+	if isWindowsPowerShellLauncher(exe) {
+		if rest, ok := extractWindowsPowerShellCommandRest(args); ok {
+			if segCands, handled := resolveStructuredWindowsArgvSegments(rest, winShellDialectPowerShell, depth+1); handled {
+				return append(exeCands, segCands...), true
+			}
+		}
+		return nil, false
+	}
+	if isWindowsStartWrapper(exe) {
+		if targetExe, targetRest, ok := unwrapWindowsStartTarget(args); ok {
+			if subCands, handled := analyzeWindowsCommandInvocation(targetExe, targetRest, depth+1); handled {
+				return append(exeCands, subCands...), true
+			}
+		}
+		return nil, false
+	}
+	if isWindowsConhostOrWTWrapper(exe) {
+		if targetExe, targetRest, ok := unwrapWindowsConhostOrWTTarget(exe, args); ok {
+			if subCands, handled := analyzeWindowsCommandInvocation(targetExe, targetRest, depth+1); handled {
+				return append(exeCands, subCands...), true
+			}
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+func resolveStructuredWindowsLaunchPayloadCandidates(items []string, launchRefs []string) ([]*permission.Desktop, bool) {
+	if len(items) == 0 || len(launchRefs) == 0 {
+		return nil, false
+	}
+	var (
+		structuredKind windowsStructuredLauncherKind
+		sawCmd         bool
+		sawPS          bool
+		wrapperExe     string
+	)
+	for _, ref := range launchRefs {
+		switch {
+		case windowsStructuredLauncherKindForExe(ref) != winStructuredLauncherNone:
+			kind := windowsStructuredLauncherKindForExe(ref)
+			if structuredKind != winStructuredLauncherNone && structuredKind != kind {
+				return nil, false
+			}
+			structuredKind = kind
+		case isWindowsCmdLauncher(ref):
+			sawCmd = true
+		case isWindowsPowerShellLauncher(ref):
+			sawPS = true
+		case isWindowsStartWrapper(ref) || isWindowsConhostOrWTWrapper(ref):
+			if wrapperExe != "" && !strings.EqualFold(wrapperExe, ref) {
+				return nil, false
+			}
+			wrapperExe = ref
+		case isWindowsIndirectLauncher(ref):
+			return nil, false
+		}
+	}
+	kindCount := 0
+	if structuredKind != winStructuredLauncherNone {
+		kindCount++
+	}
+	if sawCmd {
+		kindCount++
+	}
+	if sawPS {
+		kindCount++
+	}
+	if wrapperExe != "" {
+		kindCount++
+	}
+	if kindCount != 1 {
+		return nil, false
+	}
+	if structuredKind != winStructuredLauncherNone {
+		return analyzeWindowsStructuredLauncherArgs(structuredKind, items, 0), true
+	}
+	if sawCmd {
+		if rest, ok := extractWindowsCmdWrappedRest(items); ok {
+			return resolveStructuredWindowsArgvSegments(rest, winShellDialectCmd, 0)
+		}
+		return nil, false
+	}
+	if sawPS {
+		if rest, ok := extractWindowsPowerShellCommandRest(items); ok {
+			return resolveStructuredWindowsArgvSegments(rest, winShellDialectPowerShell, 0)
+		}
+		return nil, false
+	}
+	return analyzeWindowsCommandInvocation(wrapperExe, items, 0)
+}
+
+func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) []*permission.Desktop {
+	if depth > 4 {
+		return nil
+	}
+	rawTrimmed := strings.TrimSpace(raw)
+	if isIndirect {
+		if cands, ok := resolveStructuredWindowsShellString(rawTrimmed, winShellDialectCmd, depth); ok {
+			return cands
+		}
+	}
+	return extractWindowsCommandArgCandidatesPlain(raw, isIndirect, depth)
+}
+
+func extractWindowsCommandArgCandidatesPlain(raw string, isIndirect bool, depth int) []*permission.Desktop {
 	if depth > 4 {
 		return nil
 	}
@@ -178,9 +636,6 @@ func extractWindowsCommandArgCandidatesWithMode(raw string, isIndirect bool, mod
 	trimmed := strings.Trim(rawTrimmed, `"'`)
 	if trimmed == "" {
 		return nil
-	}
-	if isIndirect {
-		mode |= windowsIndirectLauncherModeForToken(trimmed)
 	}
 	if aumid := permission.ExtractWindowsShellAppsFolderAUMID(trimmed); aumid != "" {
 		out := []*permission.Desktop{{AUMID: aumid, SkipPerAppGate: true}}
@@ -224,7 +679,7 @@ func extractWindowsCommandArgCandidatesWithMode(raw string, isIndirect bool, mod
 	if isIndirect && windowsForfilesHexQuotePattern.MatchString(raw) {
 		decodedQuotes := windowsForfilesHexQuotePattern.ReplaceAllString(raw, `"`)
 		if decodedQuotes != raw {
-			out = append(out, extractWindowsCommandArgCandidatesWithMode(decodedQuotes, true, mode, depth+1)...)
+			out = append(out, extractWindowsCommandArgCandidates(decodedQuotes, true, depth+1)...)
 		}
 	}
 
@@ -234,30 +689,16 @@ func extractWindowsCommandArgCandidatesWithMode(raw string, isIndirect bool, mod
 		if tok == "" {
 			continue
 		}
-		if isIndirect {
-			mode |= windowsIndirectLauncherModeForToken(tok)
-		}
 		if isPowerShellEncodedCommandFlag(tok) && i+1 < len(tokens) {
 			if decoded := decodePowerShellEncodedCommand(tokens[i+1]); decoded != "" {
-				out = append(out, extractWindowsCommandArgCandidatesWithMode(decoded, true, mode, depth+1)...)
+				out = append(out, extractWindowsCommandArgCandidates(decoded, true, depth+1)...)
 			}
 			i++
 			continue
 		}
-		if isIndirect {
-			if tok[0] == '-' || tok[0] == '/' {
-				if flagName, flagVal, hasColon := strings.Cut(tok, ":"); hasColon && flagVal != "" && !strings.ContainsAny(flagName[1:], `/\.`) {
-					out = append(out, extractWindowsCommandArgCandidatesWithMode(flagVal, true, mode, depth+1)...)
-				}
-			}
-			eqVal := extractWindowsFlagEqualsValue(tok)
-			if eqVal != "" && eqVal != raw && eqVal != tok {
-				out = append(out, extractWindowsCommandArgCandidatesWithMode(eqVal, true, mode, depth+1)...)
-			}
-			for _, attachedVal := range extractWindowsAttachedLauncherFlagValues(tok, mode) {
-				if attachedVal != "" && attachedVal != eqVal && attachedVal != raw && attachedVal != tok {
-					out = append(out, extractWindowsCommandArgCandidatesWithMode(attachedVal, true, mode, depth+1)...)
-				}
+		if isIndirect && (tok[0] == '-' || tok[0] == '/') {
+			if flagName, flagVal, hasColon := strings.Cut(tok, ":"); hasColon && flagVal != "" && !strings.ContainsAny(flagName[1:], `/\.`) {
+				out = append(out, extractWindowsCommandArgCandidates(flagVal, true, depth+1)...)
 			}
 		}
 		if isWindowsShellFlagToken(tok) || permission.IsGenericWebURI(tok) {
@@ -275,7 +716,7 @@ func extractWindowsCommandArgCandidatesWithMode(raw string, isIndirect bool, mod
 				out = append(out, windowsDesktopCandidatesFromResolvedPath(variant, true)...)
 				out = append(out, windowsExtraCandidatesFromStringDepth(variant, true, depth+1)...)
 				if isIndirect && depth < 4 && variant != raw && strings.ContainsAny(variant, " \t&|;<>\"'") {
-					out = append(out, extractWindowsCommandArgCandidatesWithMode(variant, true, mode, depth+1)...)
+					out = append(out, extractWindowsCommandArgCandidates(variant, true, depth+1)...)
 				}
 			}
 			if unescaped == tok {
@@ -316,22 +757,21 @@ func windowsDesktopCandidatesFromLaunchPayload(step map[string]any, launchRefs [
 		if cands, ok := resolveReadOnlyWindowsServiceQueryPayloadCandidates(items, launchRefs); ok {
 			return cands
 		}
+		if cands, ok := resolveStructuredWindowsLaunchPayloadCandidates(items, launchRefs); ok {
+			return cands
+		}
 	}
-	mode := windowsIndirectLauncherModes(launchRefs)
 	var out []*permission.Desktop
 	for i := 0; i < len(items); i++ {
 		item := items[i]
-		if isIndirect {
-			mode |= windowsIndirectLauncherModeForToken(item)
-		}
 		if isPowerShellEncodedCommandFlag(item) && i+1 < len(items) {
 			if decoded := decodePowerShellEncodedCommand(items[i+1]); decoded != "" {
-				out = append(out, extractWindowsCommandArgCandidatesWithMode(decoded, true, mode, 0)...)
+				out = append(out, extractWindowsCommandArgCandidates(decoded, true, 0)...)
 			}
 			i++
 			continue
 		}
-		out = append(out, extractWindowsCommandArgCandidatesWithMode(item, isIndirect, mode, 0)...)
+		out = append(out, extractWindowsCommandArgCandidates(item, isIndirect, 0)...)
 	}
 	return out
 }
