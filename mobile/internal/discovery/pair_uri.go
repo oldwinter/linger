@@ -35,10 +35,11 @@ const (
 	CompanionProtocolVersion = 1
 	// MaxPairingURILength bounds incoming pairing URIs (pre-trim UTF-8 bytes)
 	// to match mobile/internal/deeplink and Android/iOS preview parsers.
-	MaxPairingURILength       = 4096
-	maxPairingQueryParams     = 32
-	maxPairingQueryKeyBytes   = 64
-	maxPairingQueryValueBytes = 2048
+	MaxPairingURILength           = 4096
+	maxPairingQueryParams         = 32
+	maxPairingQueryKeyBytes       = 64
+	maxPairingQueryValueBytes     = 2048
+	maxPairingRelayDataValueBytes = MaxPairingURILength
 )
 
 // PairingPayload represents a validated linger://pair?... deep-link or QR payload.
@@ -764,6 +765,13 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 	if p.Version == 0 {
 		p.Version = CompanionProtocolVersion
 	}
+	if containsUnsafeChars(p.HostKey) ||
+		containsUnsafeChars(p.Invite) ||
+		containsUnsafeChars(p.Name) ||
+		containsUnsafeChars(p.ExpiresAt) ||
+		containsUnsafeChars(p.Relay) {
+		return "", errors.New("discovery: relay pairing payload contains unsafe or control characters")
+	}
 	pub, err := relaytransport.ParseKey(p.HostKey)
 	if err != nil {
 		return "", fmt.Errorf("discovery: invalid host_key: %w", err)
@@ -794,10 +802,30 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 			return "", err
 		}
 	}
+	if len(p.LAN) > 0 {
+		cleanLAN := make([]string, 0, len(p.LAN))
+		for _, ep := range p.LAN {
+			if containsUnsafeChars(ep) {
+				return "", errors.New("discovery: relay pairing LAN endpoint contains unsafe or control characters")
+			}
+			trimmed := strings.TrimRight(strings.TrimSpace(ep), "/")
+			if trimmed == "" {
+				continue
+			}
+			if err := ValidateRelayURL(trimmed); err != nil {
+				return "", err
+			}
+			cleanLAN = append(cleanLAN, trimmed)
+		}
+		p.LAN = cleanLAN
+	}
 	if len(p.VPN) > 0 {
 		cleanVPN := make([]string, 0, len(p.VPN))
 		seenVPN := make(map[string]struct{}, len(p.VPN))
 		for _, ep := range p.VPN {
+			if containsUnsafeChars(ep) {
+				return "", errors.New("discovery: relay pairing VPN endpoint contains unsafe or control characters")
+			}
 			trimmed := strings.TrimRight(strings.TrimSpace(ep), "/")
 			if trimmed == "" {
 				continue
@@ -836,11 +864,15 @@ func FormatRelayPairingURI(p RelayPairingPayload) (string, error) {
 	}
 	q := url.Values{}
 	q.Set("d", base64.RawURLEncoding.EncodeToString(raw))
-	return (&url.URL{
+	formatted := (&url.URL{
 		Scheme:   PairingScheme,
 		Host:     PairingHost,
 		RawQuery: q.Encode(),
-	}).String(), nil
+	}).String()
+	if len(formatted) > MaxPairingURILength {
+		return "", fmt.Errorf("discovery: formatted relay pairing URI length %d exceeds max %d bytes", len(formatted), MaxPairingURILength)
+	}
+	return formatted, nil
 }
 
 // ValidateRelayURL checks that raw is a valid ws://, wss://, http://, or
@@ -905,8 +937,14 @@ func ValidateRelayURL(raw string) error {
 	if err := validateRelayURLPort(authority); err != nil {
 		return err
 	}
-	if pathIdx >= 0 && !hasValidPercentEscapes(afterScheme[pathIdx:]) {
-		return errors.New("discovery: relay URL contains malformed percent escape")
+	if pathIdx >= 0 {
+		pathAndQuery := afterScheme[pathIdx:]
+		if hasDisallowedEndpointPathQueryChars(pathAndQuery) {
+			return errors.New("discovery: relay URL contains disallowed unencoded path or query characters")
+		}
+		if !hasValidPercentEscapes(pathAndQuery) {
+			return errors.New("discovery: relay URL contains malformed percent escape")
+		}
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil {
@@ -916,6 +954,16 @@ func ValidateRelayURL(raw string) error {
 		return errors.New("discovery: invalid relay URL structure")
 	}
 	return nil
+}
+
+func hasDisallowedEndpointPathQueryChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '"', '#', '<', '>', '[', '\\', ']', '^', '`', '{', '|', '}':
+			return true
+		}
+	}
+	return false
 }
 
 func hasValidPercentEscapes(s string) bool {
@@ -1264,11 +1312,15 @@ func FormatPairingURI(p PairingPayload) (string, error) {
 		}
 		q.Set("host_key", relaytransport.EncodeKey(pub))
 	}
-	return (&url.URL{
+	formatted := (&url.URL{
 		Scheme:   PairingScheme,
 		Host:     PairingHost,
 		RawQuery: q.Encode(),
-	}).String(), nil
+	}).String()
+	if len(formatted) > MaxPairingURILength {
+		return "", fmt.Errorf("discovery: formatted pairing URI length %d exceeds max %d bytes", len(formatted), MaxPairingURILength)
+	}
+	return formatted, nil
 }
 
 func containsUnsafeChars(s string) bool {
@@ -1355,7 +1407,11 @@ func parseStrictPairQuery(rawQuery string) (map[string]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("discovery: invalid query parameter value: %w", err)
 		}
-		if key == "" || len(key) > maxPairingQueryKeyBytes || len(val) > maxPairingQueryValueBytes {
+		maxValBytes := maxPairingQueryValueBytes
+		if key == "d" {
+			maxValBytes = maxPairingRelayDataValueBytes
+		}
+		if key == "" || len(key) > maxPairingQueryKeyBytes || len(val) > maxValBytes {
 			return nil, errors.New("discovery: query parameter length out of bounds")
 		}
 		if containsUnsafeChars(key) || containsUnsafeChars(val) {

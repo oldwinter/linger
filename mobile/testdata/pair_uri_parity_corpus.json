@@ -520,6 +520,162 @@
       "expected_host_name": "studio.example.com.",
       "expected_identity_summary": "0102-0304-0506-0708",
       "expected_primary_target": "https://studio.example.com.:48210"
+    },
+    {
+      "id": "companion_reject_zwsp_host",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=%E2%80%8Bdesk.local&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_accept_zwsp_in_display_name",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoi4oCLU3R1ZGlvIE1hY-KAiyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl96d3NwXzAxIiwicmVsYXkiOiJ3c3M6Ly9yZWxheS5leGFtcGxlLmNvbS93cyJ9",
+      "expect_valid": true,
+      "expected_host_name": "\u200bStudio Mac\u200b",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "companion_accept_zwsp_in_display_name",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=0&code=pair_ok&name=%E2%80%8BStudio+Mac%E2%80%8B",
+      "expect_valid": true,
+      "expected_host_name": "\u200bStudio Mac\u200b",
+      "expected_identity_summary": "",
+      "expected_primary_target": "http://192.168.1.42:48210"
+    },
+    {
+      "id": "companion_accept_nbsp_trimmed_host",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=%C2%A0192.168.1.42%C2%A0&port=48210&tls=0&code=pair_ok&name=%C2%A0NBSP+Mac%C2%A0",
+      "expect_valid": true,
+      "expected_host_name": "NBSP Mac",
+      "expected_identity_summary": "",
+      "expected_primary_target": "http://192.168.1.42:48210"
+    },
+    {
+      "id": "relay_accept_name_truncation_127_ascii_plus_emoji",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYfCfmIAiLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfdHJ1bmNfZW1vamkiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL3dzIn0",
+      "expect_valid": true,
+      "expected_host_name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "companion_accept_name_truncation_127_ascii_plus_emoji",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=0&code=pair_ok&name=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%F0%9F%98%80",
+      "expect_valid": true,
+      "expected_host_name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected_identity_summary": "",
+      "expected_primary_target": "http://192.168.1.42:48210"
+    },
+    {
+      "id": "relay_accept_name_truncation_cjk_gt_128_bytes",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoi5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5Yqe5YqeIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52X3RydW5jX2NqayIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vd3MifQ",
+      "expect_valid": true,
+      "expected_host_name": "\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/ws"
+    },
+    {
+      "id": "companion_accept_name_truncation_cjk_gt_128_bytes",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=0&code=pair_ok&name=%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E%E5%8A%9E",
+      "expect_valid": true,
+      "expected_host_name": "\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e\u529e",
+      "expected_identity_summary": "",
+      "expected_primary_target": "http://192.168.1.42:48210"
+    },
+    {
+      "id": "relay_reject_raw_path_brackets",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL2Zvb1sxXSJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_raw_path_pipe",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL2Zvb3xiYXIifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_raw_path_braces",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL3h7eX0ifQ",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_raw_path_angle_bracket",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL2E8YiJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_reject_raw_path_caret",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiTWFjIiwiaG9zdF9rZXkiOiJvS0dpbzZTbHBxZW9xYXFycksydXI3Q3hzck8wdGJhM3VMbTZ1N3k5dnI4IiwiaW52aXRlIjoiaW52XzEiLCJyZWxheSI6IndzczovL3JlbGF5LmV4YW1wbGUuY29tL2FeYiJ9",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_accept_percent_encoded_path_brackets_pipe_braces",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiRW5jb2RlZCBQYXRoIE1hYyIsImhvc3Rfa2V5Ijoib0tHaW82U2xwcWVvcWFxcnJLMnVyN0N4c3JPMHRiYTN1TG02dTd5OXZyOCIsImludml0ZSI6Imludl9lbmNfcGF0aCIsInJlbGF5Ijoid3NzOi8vcmVsYXkuZXhhbXBsZS5jb20vZm9vJTVCMSU1RC8lN0MvJTdCeSU3RCJ9",
+      "expect_valid": true,
+      "expected_host_name": "Encoded Path Mac",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay.example.com/foo%5B1%5D/%7C/%7By%7D"
+    },
+    {
+      "id": "companion_accept_combining_mark_after_equals_raw",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=0&code=pair_ok&name=\u0301foo",
+      "expect_valid": true,
+      "expected_host_name": "\u0301foo",
+      "expected_identity_summary": "",
+      "expected_primary_target": "http://192.168.1.42:48210"
+    },
+    {
+      "id": "companion_accept_combining_mark_after_equals_encoded",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=0&code=pair_ok&name=%CC%81foo",
+      "expect_valid": true,
+      "expected_host_name": "\u0301foo",
+      "expected_identity_summary": "",
+      "expected_primary_target": "http://192.168.1.42:48210"
+    },
+    {
+      "id": "companion_accept_composed_and_decomposed_extra_keys",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=0&code=pair_ok&%C3%A9=1&e%CC%81=2&name=Composed+Key+Mac",
+      "expect_valid": true,
+      "expected_host_name": "Composed Key Mac",
+      "expected_identity_summary": "",
+      "expected_primary_target": "http://192.168.1.42:48210"
+    },
+    {
+      "id": "companion_reject_combining_mark_after_hash_fragment",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1&host=192.168.1.42&port=48210&tls=0&code=pair_ok#\u0301frag",
+      "expect_valid": false
+    },
+    {
+      "id": "companion_reject_combining_mark_after_semicolon",
+      "kind": "companion",
+      "uri": "lingerx://pair?v=1;\u0301host=192.168.1.42&port=48210&tls=0&code=pair_ok",
+      "expect_valid": false
+    },
+    {
+      "id": "relay_accept_four_relays_pinned_d_gt_2048_le_4096",
+      "kind": "relay",
+      "uri": "lingerx://pair?d=eyJ2IjoxLCJuYW1lIjoiRm91ciBSZWxheSBTdHVkaW8iLCJob3N0X2tleSI6Im9LR2lvNlNscHFlb3FhcXJySzJ1cjdDeHNyTzB0YmEzdUxtNnU3eTl2cjgiLCJpbnZpdGUiOiJpbnZfZm91cl9yZWxheXNfMDEiLCJleHBpcmVzX2F0IjoiMjAzMC0wMS0wMVQwMDowMDowMFoiLCJyZWxheSI6IndzczovL3JlbGF5LWVhc3QtMS5saW5nZXIuZXhhbXBsZS5jb206NDQzL3dzIiwicmVsYXlzIjpbeyJpZCI6InJlbGF5X3JlZ2lvbl8xIiwidXJsIjoid3NzOi8vcmVsYXktZWFzdC0xLmxpbmdlci5leGFtcGxlLmNvbTo0NDMvd3MiLCJsYWJlbCI6IkxpbmdlciBFZGdlIFJlbGF5IFJlZ2lvbiAxIFByaW1hcnkgQ2x1c3RlciIsInNwa2lfcGlucyI6WyJ1MENtZmM2cFh6QW9TR05wWjlpWXpGWGRrdXRtX1NYeUg0UGU1Sm1FZ0d3IiwiQVlvRHRtSDFrX3E1OENCZU5rSHJHS0hURzNmaHdRN2pOdVdKU3dweFA4MCJdLCJzdGF0aWNfcHVibGljX2tleSI6Ik1ERXlNelExTmpjNE9UbzdQRDAtUDBCQlFrTkVSVVpIU0VsS1MweE5UazgifSx7ImlkIjoicmVsYXlfcmVnaW9uXzIiLCJ1cmwiOiJ3c3M6Ly9yZWxheS1lYXN0LTIubGluZ2VyLmV4YW1wbGUuY29tOjQ0My93cyIsImxhYmVsIjoiTGluZ2VyIEVkZ2UgUmVsYXkgUmVnaW9uIDIgUHJpbWFyeSBDbHVzdGVyIiwic3BraV9waW5zIjpbInUwQ21mYzZwWHpBb1NHTnBaOWlZekZYZGt1dG1fU1h5SDRQZTVKbUVnR3ciLCJBWW9EdG1IMWtfcTU4Q0JlTmtIckdLSFRHM2Zod1E3ak51V0pTd3B4UDgwIl0sInN0YXRpY19wdWJsaWNfa2V5IjoiUVVKRFJFVkdSMGhKU2t0TVRVNVBVRkZTVTFSVlZsZFlXVnBiWEYxZVgyQSJ9LHsiaWQiOiJyZWxheV9yZWdpb25fMyIsInVybCI6IndzczovL3JlbGF5LWVhc3QtMy5saW5nZXIuZXhhbXBsZS5jb206NDQzL3dzIiwibGFiZWwiOiJMaW5nZXIgRWRnZSBSZWxheSBSZWdpb24gMyBQcmltYXJ5IENsdXN0ZXIiLCJzcGtpX3BpbnMiOlsidTBDbWZjNnBYekFvU0dOcFo5aVl6Rlhka3V0bV9TWHlINFBlNUptRWdHdyIsIkFZb0R0bUgxa19xNThDQmVOa0hyR0tIVEczZmh3UTdqTnVXSlN3cHhQODAiXSwic3RhdGljX3B1YmxpY19rZXkiOiJVbE5VVlZaWFdGbGFXMXhkWGw5Z1lXSmpaR1ZtWjJocGFtdHNiVzV2Y0hFIn0seyJpZCI6InJlbGF5X3JlZ2lvbl80IiwidXJsIjoid3NzOi8vcmVsYXktZWFzdC00Lmxpbmdlci5leGFtcGxlLmNvbTo0NDMvd3MiLCJsYWJlbCI6IkxpbmdlciBFZGdlIFJlbGF5IFJlZ2lvbiA0IFByaW1hcnkgQ2x1c3RlciIsInNwa2lfcGlucyI6WyJ1MENtZmM2cFh6QW9TR05wWjlpWXpGWGRrdXRtX1NYeUg0UGU1Sm1FZ0d3IiwiQVlvRHRtSDFrX3E1OENCZU5rSHJHS0hURzNmaHdRN2pOdVdKU3dweFA4MCJdLCJzdGF0aWNfcHVibGljX2tleSI6IlkyUmxabWRvYVdwcmJHMXViM0J4Y25OMGRYWjNlSGw2ZTN4OWZuLUFnWUkifV0sImxhbiI6WyJ3czovLzE5Mi4xNjguMS41NTo0ODIyMCIsIndzOi8vMTAwLjg4LjEyLjM6NDgyMjAiXSwidnBuIjpbIndzOi8vMTAuNjYuMC41OjQ4MjIwIiwid3NzOi8vdnBuLWdhdGV3YXktYWxwaGEuY29ycG9yYXRlLmV4YW1wbGUubmV0OjQ4MjIwL3dzIl19",
+      "expect_valid": true,
+      "expected_host_name": "Four Relay Studio",
+      "expected_identity_summary": "00E9-8867-7EEC-F94C",
+      "expected_primary_target": "wss://relay-east-1.linger.example.com:443/ws"
     }
   ]
 }

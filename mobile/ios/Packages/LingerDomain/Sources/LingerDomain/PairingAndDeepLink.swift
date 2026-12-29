@@ -73,6 +73,7 @@ public enum PairUriPreviewParser {
     private static let maxQueryParams = 32
     private static let maxQueryKeyLength = 64
     private static let maxQueryValueLength = 2048
+    private static let maxRelayDataQueryValueLength = maxUriLength
     private static let defaultCompanionPort = 48210
     private static let relayPairingRootAllowedKeys: Set<String> = [
         "v",
@@ -102,20 +103,20 @@ public enum PairUriPreviewParser {
     /// Parses a `lingerx://pair?...`, `linger://pair?...`, or raw Relay QR JSON payload.
     public static func parse(_ rawInput: String) -> PendingPairConfirmation? {
         guard !rawInput.isEmpty, rawInput.utf8.count <= maxUriLength else { return nil }
-        let trimmedWs = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWs = trimGoSpace(rawInput)
         guard !trimmedWs.isEmpty else { return nil }
 
         // Support raw QR Relay JSON (including pretty-printed JSON with newlines/tabs)
         // pasted directly into the manual connect field. Validate raw JSON before
         // Dictionary decoding so duplicate or non-canonical keys cannot be collapsed.
-        if trimmedWs.hasPrefix("{") && trimmedWs.hasSuffix("}") {
+        if trimmedWs.utf8.first == 0x7B && trimmedWs.utf8.last == 0x7D {
             guard validateStrictRelayPairingJson(trimmedWs),
                   let jsonValue = try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: Data(trimmedWs.utf8)),
                   let compactData = try? CoreBridgeCodec.encoder.encode(jsonValue)
             else { return nil }
             let encoded = base64UrlEncode(compactData)
             let wrapped = "lingerx://pair?d=\(encoded)"
-            guard wrapped.utf8.count <= maxUriLength, encoded.utf8.count <= maxQueryValueLength else { return nil }
+            guard wrapped.utf8.count <= maxUriLength else { return nil }
             return parseRelayPayload(rawUri: wrapped, encoded: encoded)
         }
 
@@ -123,34 +124,37 @@ public enum PairUriPreviewParser {
         let trimmed = trimAsciiSpaces(rawInput)
         guard hasValidBasicShape(trimmed) else { return nil }
 
-        guard let schemeRange = trimmed.range(of: "://") else { return nil }
-        let scheme = String(trimmed[..<schemeRange.lowerBound]).lowercased()
+        let trimmedBytes = Array(trimmed.utf8)
+        guard let schemeSep = findAsciiSubsequence(trimmedBytes, [0x3A, 0x2F, 0x2F]), schemeSep > 0 else {
+            return nil
+        }
+        let scheme = utf8SliceString(trimmedBytes[..<schemeSep]).lowercased()
         guard scheme == "lingerx" || scheme == "linger" else { return nil }
 
-        let afterScheme = String(trimmed[schemeRange.upperBound...])
-        guard let queryIdx = afterScheme.firstIndex(of: "?") else { return nil }
+        let afterScheme = trimmedBytes[(schemeSep + 3)...]
+        guard let queryIdx = afterScheme.firstIndex(of: 0x3F) else { return nil } // '?'
 
-        let authorityAndPath = String(afterScheme[..<queryIdx])
-        if authorityAndPath.contains("@") || authorityAndPath.contains(":") || authorityAndPath.contains("\\") {
+        let authorityAndPath = afterScheme[..<queryIdx]
+        if authorityAndPath.contains(0x40) || authorityAndPath.contains(0x3A) || authorityAndPath.contains(0x5C) {
             return nil
         }
 
         let hostPart: String
         let pathPart: String
-        if let slashIdx = authorityAndPath.firstIndex(of: "/") {
-            hostPart = String(authorityAndPath[..<slashIdx])
-            pathPart = String(authorityAndPath[slashIdx...])
+        if let slashIdx = authorityAndPath.firstIndex(of: 0x2F) { // '/'
+            hostPart = utf8SliceString(authorityAndPath[..<slashIdx])
+            pathPart = utf8SliceString(authorityAndPath[slashIdx...])
         } else {
-            hostPart = authorityAndPath
+            hostPart = utf8SliceString(authorityAndPath)
             pathPart = ""
         }
         guard hostPart.lowercased() == "pair" else { return nil }
         guard pathPart.isEmpty || pathPart == "/" else { return nil }
 
-        let rawQuery = String(afterScheme[afterScheme.index(after: queryIdx)...])
-        guard let params = parseStrictQuery(rawQuery) else { return nil }
+        let rawQueryBytes = afterScheme[(queryIdx + 1)...]
+        guard let params = parseStrictQueryBytes(rawQueryBytes) else { return nil }
 
-        if let relayData = params["d"] {
+        if let relayData = params[[0x64]] { // "d"
             guard params.count == 1 else { return nil }
             return parseRelayPayload(rawUri: trimmed, encoded: relayData)
         }
@@ -160,7 +164,7 @@ public enum PairUriPreviewParser {
     /// Classifies user-pasted manual input: pairing URI, raw Relay QR JSON, or host URL.
     public static func classifyManualInput(_ rawInput: String) -> ManualPairingInput {
         guard !rawInput.isEmpty, rawInput.utf8.count <= maxUriLength else { return .invalid }
-        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = trimGoSpace(rawInput)
         guard !trimmed.isEmpty, trimmed.utf8.count <= maxUriLength else { return .invalid }
 
         if let parsed = parse(rawInput) {
@@ -170,7 +174,7 @@ public enum PairUriPreviewParser {
         }
 
         let lower = trimmed.lowercased()
-        if lower.hasPrefix("linger://") || lower.hasPrefix("lingerx://") || trimmed.hasPrefix("{") {
+        if lower.hasPrefix("linger://") || lower.hasPrefix("lingerx://") || trimmed.utf8.first == 0x7B {
             return .invalid
         }
         guard hasValidBasicShape(trimmed) else { return .invalid }
@@ -185,27 +189,40 @@ public enum PairUriPreviewParser {
     /// Checks whether an incoming deep link is structurally acceptable to stash while
     /// booting or locked behind biometric authentication.
     public static func isAcceptableDeepLink(_ rawUri: String) -> Bool {
-        let trimmed = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = trimGoSpace(rawUri)
         guard hasValidBasicShape(trimmed) else { return false }
-        guard let schemeRange = trimmed.range(of: "://") else { return false }
-        let scheme = String(trimmed[..<schemeRange.lowerBound]).lowercased()
+        let trimmedBytes = Array(trimmed.utf8)
+        guard let schemeSep = findAsciiSubsequence(trimmedBytes, [0x3A, 0x2F, 0x2F]), schemeSep > 0 else {
+            return false
+        }
+        let scheme = utf8SliceString(trimmedBytes[..<schemeSep]).lowercased()
         guard scheme == "lingerx" || scheme == "linger" else { return false }
 
-        let afterScheme = String(trimmed[schemeRange.upperBound...])
-        let authorityAndPath = afterScheme
-            .split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? afterScheme
-        if authorityAndPath.contains("@") || authorityAndPath.contains("\\") { return false }
+        let afterScheme = trimmedBytes[(schemeSep + 3)...]
+        let authorityAndPath: ArraySlice<UInt8>
+        if let qIdx = afterScheme.firstIndex(of: 0x3F) {
+            authorityAndPath = afterScheme[..<qIdx]
+        } else {
+            authorityAndPath = afterScheme
+        }
+        if authorityAndPath.contains(0x40) || authorityAndPath.contains(0x5C) { return false }
 
-        let slashParts = authorityAndPath.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        let authority = (slashParts.first.map(String.init) ?? "").lowercased()
-        if authority.isEmpty || authority.contains(":") { return false }
+        let authority: String
+        let path: String
+        if let slashIdx = authorityAndPath.firstIndex(of: 0x2F) {
+            authority = utf8SliceString(authorityAndPath[..<slashIdx]).lowercased()
+            path = utf8SliceString(authorityAndPath[(slashIdx + 1)...])
+        } else {
+            authority = utf8SliceString(authorityAndPath).lowercased()
+            path = ""
+        }
+        if authority.isEmpty || authority.utf8.contains(0x3A) { return false }
 
         if authority == "pair" {
             return parse(rawUri) != nil
         }
         guard supportedNonPairHosts.contains(authority) else { return false }
 
-        let path = slashParts.count > 1 ? String(slashParts[1]) : ""
         let lowerPath = path.lowercased()
         let pathSegments = path.split(separator: "/").map(String.init)
         if pathSegments.contains(".") || pathSegments.contains("..")
@@ -214,7 +231,7 @@ public enum PairUriPreviewParser {
             return false
         }
         if authority == "room" || authority == "helper" {
-            let nonEmpty = pathSegments.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            let nonEmpty = pathSegments.filter { !trimGoSpace($0).isEmpty }
             if nonEmpty.count != 1 { return false }
         }
         return true
@@ -543,7 +560,7 @@ public enum PairUriPreviewParser {
     }
 
     private static func parseRelayPayload(rawUri: String, encoded: String) -> PendingPairConfirmation? {
-        guard !encoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard !encoded.isEmpty else { return nil }
         guard let decodedBytes = decodeBase64Url(encoded) else { return nil }
         guard let jsonText = String(data: decodedBytes, encoding: .utf8) else { return nil }
         guard validateStrictRelayPairingJson(jsonText) else { return nil }
@@ -557,21 +574,21 @@ public enum PairUriPreviewParser {
         guard hostKeyField.ok else { return nil }
         let hostKeyStr = hostKeyField.value ?? ""
         guard !containsUnsafeChars(hostKeyStr) else { return nil }
-        let rawHostKey = hostKeyStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawHostKey = trimGoSpace(hostKeyStr)
         guard let hostKeyBytes = decode32ByteKey(rawHostKey) else { return nil }
 
         let inviteField = readOptionalJsonString(obj, key: "invite")
         guard inviteField.ok else { return nil }
         let inviteStr = inviteField.value ?? ""
         guard !containsUnsafeChars(inviteStr) else { return nil }
-        let invite = inviteStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let invite = trimGoSpace(inviteStr)
         guard isSafeToken(invite) else { return nil }
 
         let nameField = readOptionalJsonString(obj, key: "name")
         guard nameField.ok else { return nil }
         let nameStr = nameField.value ?? ""
         guard !containsUnsafeChars(nameStr) else { return nil }
-        let rawName = nameStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawName = trimGoSpace(nameStr)
 
         let expiresField = readOptionalJsonString(obj, key: "expires_at")
         guard expiresField.ok, !containsUnsafeChars(expiresField.value ?? "") else { return nil }
@@ -580,9 +597,7 @@ public enum PairUriPreviewParser {
         guard singleRelayField.ok else { return nil }
         let singleRelayStr = singleRelayField.value ?? ""
         guard !containsUnsafeChars(singleRelayStr) else { return nil }
-        let singleRelay = singleRelayStr
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingTrailingSlashes()
+        let singleRelay = trimGoSpace(singleRelayStr).trimmingTrailingSlashes()
         if !singleRelay.isEmpty && !isValidEndpointUrl(singleRelay) { return nil }
 
         var relayUrls: [String] = []
@@ -621,11 +636,9 @@ public enum PairUriPreviewParser {
                 }
                 let hasPins = !canonicalPins.isEmpty
 
-                let id = idStr.trimmingCharacters(in: .whitespacesAndNewlines)
-                let url = urlStr
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingTrailingSlashes()
-                let staticKey = staticKeyStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                let id = trimGoSpace(idStr)
+                let url = trimGoSpace(urlStr).trimmingTrailingSlashes()
+                let staticKey = trimGoSpace(staticKeyStr)
                 if url.isEmpty {
                     if hasPins || !staticKey.isEmpty { return nil }
                     continue
@@ -667,7 +680,7 @@ public enum PairUriPreviewParser {
                 guard case .string(let rawUrl) = item,
                       !containsUnsafeChars(rawUrl)
                 else { return nil }
-                let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlashes()
+                let url = trimGoSpace(rawUrl).trimmingTrailingSlashes()
                 if !url.isEmpty {
                     guard isValidEndpointUrl(url) else { return nil }
                     if !lanUrls.contains(url) { lanUrls.append(url) }
@@ -682,7 +695,7 @@ public enum PairUriPreviewParser {
                 guard case .string(let rawUrl) = item,
                       !containsUnsafeChars(rawUrl)
                 else { return nil }
-                let url = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlashes()
+                let url = trimGoSpace(rawUrl).trimmingTrailingSlashes()
                 if !url.isEmpty {
                     guard isValidEndpointUrl(url) else { return nil }
                     if !vpnUrls.contains(url) { vpnUrls.append(url) }
@@ -692,7 +705,7 @@ public enum PairUriPreviewParser {
 
         guard !relayUrls.isEmpty || !lanUrls.isEmpty || !vpnUrls.isEmpty else { return nil }
 
-        let hostName = String((rawName.isEmpty ? "Desktop" : rawName).prefix(128))
+        let hostName = truncateUtf8Bytes(rawName.isEmpty ? "Desktop" : rawName, maxBytes: 128)
         let keyShortCode = formatGroupedHex(sha256(hostKeyBytes))
 
         let mode: PairConfirmationMode
@@ -729,13 +742,17 @@ public enum PairUriPreviewParser {
         )
     }
 
-    private static func parseCompanionPayload(rawUri: String, params: [String: String]) -> PendingPairConfirmation? {
-        guard params["v"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1" else { return nil }
+    private static func queryParam(_ params: [[UInt8]: String], _ key: String) -> String? {
+        params[Array(key.utf8)]
+    }
 
-        let host = (params["host"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func parseCompanionPayload(rawUri: String, params: [[UInt8]: String]) -> PendingPairConfirmation? {
+        guard trimGoSpace(queryParam(params, "v") ?? "") == "1" else { return nil }
+
+        let host = trimGoSpace(queryParam(params, "host") ?? "")
         guard isValidHost(host) else { return nil }
 
-        let portStr = (params["port"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let portStr = trimGoSpace(queryParam(params, "port") ?? "")
         let port: Int
         if portStr.isEmpty {
             port = defaultCompanionPort
@@ -745,16 +762,16 @@ public enum PairUriPreviewParser {
         }
 
         let tlsEnabled: Bool
-        switch params["tls"]?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        switch trimGoSpace(queryParam(params, "tls") ?? "") {
         case "1", "true": tlsEnabled = true
         case "0", "false": tlsEnabled = false
         default: return nil
         }
 
-        let code = (params["code"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = trimGoSpace(queryParam(params, "code") ?? "")
         guard isSafeToken(code) else { return nil }
 
-        let fpRaw = (params["fp"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let fpRaw = trimGoSpace(queryParam(params, "fp") ?? "")
         let fpShort: String?
         if !fpRaw.isEmpty {
             guard let digest = decodeSpkiFingerprint(fpRaw) else { return nil }
@@ -764,13 +781,13 @@ public enum PairUriPreviewParser {
             fpShort = nil
         }
 
-        let tsHost = (params["ts"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let tsHost = trimGoSpace(queryParam(params, "ts") ?? "")
         if !tsHost.isEmpty && !isValidHost(tsHost) { return nil }
 
-        let relayUrl = (params["relay"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).trimmingTrailingSlashes()
+        let relayUrl = trimGoSpace(queryParam(params, "relay") ?? "").trimmingTrailingSlashes()
         if !relayUrl.isEmpty && !isValidEndpointUrl(relayUrl) { return nil }
 
-        let hostKeyRaw = (params["host_key"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostKeyRaw = trimGoSpace(queryParam(params, "host_key") ?? "")
         let keyShort: String?
         if !hostKeyRaw.isEmpty {
             guard let keyBytes = decode32ByteKey(hostKeyRaw) else { return nil }
@@ -779,8 +796,8 @@ public enum PairUriPreviewParser {
             keyShort = nil
         }
 
-        let rawName = (params["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = String((rawName.isEmpty ? host : rawName).prefix(128))
+        let rawName = trimGoSpace(queryParam(params, "name") ?? "")
+        let name = truncateUtf8Bytes(rawName.isEmpty ? host : rawName, maxBytes: 128)
         let scheme = tlsEnabled ? "https" : "http"
         let targetAddress = "\(scheme)://\(formatHostPort(host, port))"
         let secondaryEndpoint: String?
@@ -829,23 +846,105 @@ public enum PairUriPreviewParser {
         )
     }
 
-    private static func trimAsciiSpaces(_ raw: String) -> String {
-        var start = raw.startIndex
-        var end = raw.endIndex
-        while start < end && raw[start] == " " {
-            start = raw.index(after: start)
+    private static func isGoSpaceScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return v == 0x20
+            || (v >= 0x09 && v <= 0x0D)
+            || v == 0x85
+            || v == 0xA0
+            || v == 0x1680
+            || (v >= 0x2000 && v <= 0x200A)
+            || v == 0x2028
+            || v == 0x2029
+            || v == 0x202F
+            || v == 0x205F
+            || v == 0x3000
+    }
+
+    internal static func trimGoSpace(_ raw: String) -> String {
+        let scalars = raw.unicodeScalars
+        var start = scalars.startIndex
+        var end = scalars.endIndex
+        while start < end && isGoSpaceScalar(scalars[start]) {
+            start = scalars.index(after: start)
         }
         while end > start {
-            let prev = raw.index(before: end)
-            if raw[prev] != " " { break }
+            let prev = scalars.index(before: end)
+            if !isGoSpaceScalar(scalars[prev]) { break }
             end = prev
         }
-        return String(raw[start..<end])
+        return String(raw[start ..< end])
+    }
+
+    private static func truncateUtf8Bytes(_ s: String, maxBytes: Int) -> String {
+        guard maxBytes > 0, !s.isEmpty else { return "" }
+        let scalars = s.unicodeScalars
+        var totalBytes = 0
+        var end = scalars.startIndex
+        while end < scalars.endIndex {
+            let v = scalars[end].value
+            let utf8Len: Int
+            if v <= 0x7F {
+                utf8Len = 1
+            } else if v <= 0x7FF {
+                utf8Len = 2
+            } else if v <= 0xFFFF {
+                utf8Len = 3
+            } else {
+                utf8Len = 4
+            }
+            if totalBytes + utf8Len > maxBytes { break }
+            totalBytes += utf8Len
+            end = scalars.index(after: end)
+        }
+        return String(s[scalars.startIndex ..< end])
+    }
+
+    private static func trimAsciiSpaces(_ raw: String) -> String {
+        let bytes = Array(raw.utf8)
+        var start = 0
+        var end = bytes.count
+        while start < end && bytes[start] == 0x20 {
+            start += 1
+        }
+        while end > start && bytes[end - 1] == 0x20 {
+            end -= 1
+        }
+        return utf8SliceString(bytes[start ..< end])
+    }
+
+    private static func utf8SliceString(_ slice: ArraySlice<UInt8>) -> String {
+        String(decoding: slice, as: UTF8.self)
+    }
+
+    private static func findAsciiSubsequence(_ bytes: [UInt8], _ needle: [UInt8]) -> Int? {
+        guard !needle.isEmpty, bytes.count >= needle.count else { return nil }
+        let limit = bytes.count - needle.count
+        for i in 0 ... limit {
+            var matched = true
+            for j in 0 ..< needle.count {
+                if bytes[i + j] != needle[j] {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return i }
+        }
+        return nil
+    }
+
+    private static func lowerScalarsUTF8(_ s: String) -> [UInt8] {
+        var out: [UInt8] = []
+        out.reserveCapacity(s.utf8.count)
+        for scalar in s.unicodeScalars {
+            out.append(contentsOf: String(scalar).lowercased().utf8)
+        }
+        return out
     }
 
     private static func hasValidBasicShape(_ raw: String) -> Bool {
         guard !raw.isEmpty, raw.utf8.count <= maxUriLength else { return false }
-        if raw.contains("#") { return false }
+        if raw.utf8.contains(0x23) { return false } // '#'
         return !containsUnsafeChars(raw)
     }
 
@@ -892,18 +991,17 @@ public enum PairUriPreviewParser {
         return true
     }
 
-    private static func decodeStrictQueryComponent(_ raw: String) -> (String, Int)? {
-        let rawBytes = Array(raw.utf8)
+    private static func decodeStrictQueryComponentBytes(_ rawBytes: ArraySlice<UInt8>) -> ([UInt8], String)? {
         var outBytes: [UInt8] = []
         outBytes.reserveCapacity(rawBytes.count)
-        var i = 0
-        while i < rawBytes.count {
+        var i = rawBytes.startIndex
+        while i < rawBytes.endIndex {
             let b = rawBytes[i]
             if b == 0x2B { // '+'
                 outBytes.append(0x20)
                 i += 1
             } else if b == 0x25 { // '%'
-                guard i + 2 < rawBytes.count,
+                guard i + 2 < rawBytes.endIndex,
                       let hi = hexNibble(rawBytes[i + 1]),
                       let lo = hexNibble(rawBytes[i + 2])
                 else { return nil }
@@ -917,37 +1015,39 @@ public enum PairUriPreviewParser {
         guard isValidStrictUTF8(outBytes),
               let decoded = String(bytes: outBytes, encoding: .utf8)
         else { return nil }
-        return (decoded, outBytes.count)
+        return (outBytes, decoded)
     }
 
-    private static func parseStrictQuery(_ rawQuery: String) -> [String: String]? {
-        guard !rawQuery.isEmpty else { return nil }
-        let parts = rawQuery.split(separator: "&", omittingEmptySubsequences: false).map(String.init)
+    private static func parseStrictQueryBytes(_ rawQueryBytes: ArraySlice<UInt8>) -> [[UInt8]: String]? {
+        guard !rawQueryBytes.isEmpty else { return nil }
+        let parts = rawQueryBytes.split(separator: 0x26, omittingEmptySubsequences: false) // '&'
         guard !parts.isEmpty, parts.count <= maxQueryParams else { return nil }
-        var out: [String: String] = [:]
-        var seenLower = Set<String>()
+        var out: [[UInt8]: String] = [:]
+        var seenLower = Set<[UInt8]>()
         for part in parts {
-            guard !part.isEmpty, !part.contains(";") else { return nil }
-            let rawKey: String
-            let rawVal: String
-            if let eqIdx = part.firstIndex(of: "=") {
-                rawKey = String(part[..<eqIdx])
-                rawVal = String(part[part.index(after: eqIdx)...])
+            guard !part.isEmpty, !part.contains(0x3B) else { return nil } // ';'
+            let rawKeyBytes: ArraySlice<UInt8>
+            let rawValBytes: ArraySlice<UInt8>
+            if let eqIdx = part.firstIndex(of: 0x3D) { // '='
+                rawKeyBytes = part[..<eqIdx]
+                rawValBytes = part[(eqIdx + 1)...]
             } else {
-                rawKey = part
-                rawVal = ""
+                rawKeyBytes = part
+                rawValBytes = part[part.endIndex ..< part.endIndex]
             }
-            guard let (key, keyByteLen) = decodeStrictQueryComponent(rawKey),
-                  let (value, valueByteLen) = decodeStrictQueryComponent(rawVal),
-                  !key.isEmpty,
-                  keyByteLen <= maxQueryKeyLength,
-                  valueByteLen <= maxQueryValueLength,
+            guard let (keyBytes, key) = decodeStrictQueryComponentBytes(rawKeyBytes),
+                  let (valBytes, value) = decodeStrictQueryComponentBytes(rawValBytes)
+            else { return nil }
+            let maxValBytes = keyBytes == [0x64] ? maxRelayDataQueryValueLength : maxQueryValueLength
+            guard !keyBytes.isEmpty,
+                  keyBytes.count <= maxQueryKeyLength,
+                  valBytes.count <= maxValBytes,
                   !containsUnsafeChars(key),
                   !containsUnsafeChars(value)
             else { return nil }
-            let lowerKey = key.lowercased()
-            guard seenLower.insert(lowerKey).inserted else { return nil }
-            out[key] = value
+            let lowerKeyBytes = lowerScalarsUTF8(key)
+            guard seenLower.insert(lowerKeyBytes).inserted else { return nil }
+            out[keyBytes] = value
         }
         return out
     }
@@ -1051,7 +1151,7 @@ public enum PairUriPreviewParser {
 
     private static func parseSpkiPin(_ raw: String) -> Data? {
         guard !containsUnsafeChars(raw) else { return nil }
-        let trimmed = stripSpkiPinPrefix(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmed = stripSpkiPinPrefix(trimGoSpace(raw))
         let bytes = Array(trimmed.utf8)
         guard !bytes.isEmpty else { return nil }
         let digest: Data?
@@ -1298,12 +1398,23 @@ public enum PairUriPreviewParser {
         let port: Int?
     }
 
-    private static func hasValidPercentEscapes(_ s: String) -> Bool {
-        let bytes = Array(s.utf8)
-        var i = 0
-        while i < bytes.count {
+    private static func hasDisallowedEndpointPathQueryChars(_ bytes: ArraySlice<UInt8>) -> Bool {
+        for b in bytes {
+            switch b {
+            case 0x20, 0x22, 0x23, 0x3C, 0x3E, 0x5B, 0x5C, 0x5D, 0x5E, 0x60, 0x7B, 0x7C, 0x7D:
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    private static func hasValidPercentEscapes(_ bytes: ArraySlice<UInt8>) -> Bool {
+        var i = bytes.startIndex
+        while i < bytes.endIndex {
             if bytes[i] == 0x25 { // '%'
-                guard i + 2 < bytes.count,
+                guard i + 2 < bytes.endIndex,
                       hexNibble(bytes[i + 1]) != nil,
                       hexNibble(bytes[i + 2]) != nil
                 else { return false }
@@ -1317,45 +1428,46 @@ public enum PairUriPreviewParser {
 
     private static func parseEndpointUrlParts(_ raw: String) -> EndpointUrlParts? {
         guard !raw.isEmpty, !containsUnsafeChars(raw) else { return nil }
-        if raw.contains(" ") || raw.contains("\\") || raw.contains("#") { return nil }
-        guard let schemeRange = raw.range(of: "://"), schemeRange.lowerBound > raw.startIndex else {
+        let rawBytes = Array(raw.utf8)
+        if rawBytes.contains(0x20) || rawBytes.contains(0x5C) || rawBytes.contains(0x23) { return nil }
+        guard let schemeSep = findAsciiSubsequence(rawBytes, [0x3A, 0x2F, 0x2F]), schemeSep > 0 else {
             return nil
         }
-        let scheme = String(raw[..<schemeRange.lowerBound]).lowercased()
+        let scheme = utf8SliceString(rawBytes[..<schemeSep]).lowercased()
         guard scheme == "ws" || scheme == "wss" || scheme == "http" || scheme == "https" else {
             return nil
         }
 
-        let afterScheme = String(raw[schemeRange.upperBound...])
-        let authority: String
-        let pathAndQuery: String
-        if let splitIdx = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" }) {
-            authority = String(afterScheme[..<splitIdx])
-            pathAndQuery = String(afterScheme[splitIdx...])
+        let afterScheme = rawBytes[(schemeSep + 3)...]
+        let authorityBytes: ArraySlice<UInt8>
+        let pathAndQueryBytes: ArraySlice<UInt8>
+        if let splitIdx = afterScheme.firstIndex(where: { $0 == 0x2F || $0 == 0x3F }) {
+            authorityBytes = afterScheme[..<splitIdx]
+            pathAndQueryBytes = afterScheme[splitIdx...]
         } else {
-            authority = afterScheme
-            pathAndQuery = ""
+            authorityBytes = afterScheme
+            pathAndQueryBytes = afterScheme[afterScheme.endIndex ..< afterScheme.endIndex]
         }
-        guard !authority.isEmpty, !authority.contains("@") else { return nil }
+        guard !authorityBytes.isEmpty, !authorityBytes.contains(0x40) else { return nil }
 
         let canonicalHost: String
         let isIpv6: Bool
-        let afterHost: String
-        if authority.hasPrefix("[") {
-            guard let closeIdx = authority.firstIndex(of: "]") else { return nil }
-            let inner = String(authority[authority.index(after: authority.startIndex) ..< closeIdx])
+        let afterHostBytes: ArraySlice<UInt8>
+        if authorityBytes.first == 0x5B { // '['
+            guard let closeIdx = authorityBytes.firstIndex(of: 0x5D) else { return nil } // ']'
+            let inner = utf8SliceString(authorityBytes[(authorityBytes.startIndex + 1) ..< closeIdx])
             guard let hextets = parseIpv6(inner) else { return nil }
             canonicalHost = canonicalizeIpv6(hextets)
             isIpv6 = true
-            afterHost = String(authority[authority.index(after: closeIdx)...])
+            afterHostBytes = authorityBytes[(closeIdx + 1)...]
         } else {
             let hostPart: String
-            if let colonIdx = authority.firstIndex(of: ":") {
-                hostPart = String(authority[..<colonIdx])
-                afterHost = String(authority[colonIdx...])
+            if let colonIdx = authorityBytes.firstIndex(of: 0x3A) { // ':'
+                hostPart = utf8SliceString(authorityBytes[..<colonIdx])
+                afterHostBytes = authorityBytes[colonIdx...]
             } else {
-                hostPart = authority
-                afterHost = ""
+                hostPart = utf8SliceString(authorityBytes)
+                afterHostBytes = authorityBytes[authorityBytes.endIndex ..< authorityBytes.endIndex]
             }
             guard isValidNonIpv6Host(hostPart) else { return nil }
             let lowerHost = hostPart.lowercased()
@@ -1370,15 +1482,20 @@ public enum PairUriPreviewParser {
         }
 
         let port: Int?
-        if afterHost.isEmpty {
+        if afterHostBytes.isEmpty {
             port = nil
         } else {
-            guard afterHost.hasPrefix(":") else { return nil }
-            guard let parsedPort = parseStrictPort(String(afterHost.dropFirst())) else { return nil }
+            guard afterHostBytes.first == 0x3A else { return nil } // ':'
+            let portStr = utf8SliceString(afterHostBytes[(afterHostBytes.startIndex + 1)...])
+            guard let parsedPort = parseStrictPort(portStr) else { return nil }
             port = parsedPort
         }
 
-        if !pathAndQuery.isEmpty && !hasValidPercentEscapes(pathAndQuery) { return nil }
+        if !pathAndQueryBytes.isEmpty {
+            if hasDisallowedEndpointPathQueryChars(pathAndQueryBytes) || !hasValidPercentEscapes(pathAndQueryBytes) {
+                return nil
+            }
+        }
         guard let components = URLComponents(string: raw),
               components.user == nil,
               components.password == nil,
@@ -1412,13 +1529,12 @@ public enum PairUriPreviewParser {
 
     private static func extractUrlHost(_ raw: String) -> String {
         parseEndpointUrlParts(raw)?.canonicalHost
-            ?? URLComponents(string: raw)?.host?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? ""
+            ?? trimGoSpace(URLComponents(string: raw)?.host ?? "")
     }
 
     private static func formatHostPort(_ host: String, _ port: Int) -> String {
-        let clean = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let formatted = (clean.contains(":") && !clean.hasPrefix("[")) ? "[\(clean)]" : clean
+        let clean = trimGoSpace(host)
+        let formatted = (clean.utf8.contains(0x3A) && clean.utf8.first != 0x5B) ? "[\(clean)]" : clean
         return "\(formatted):\(port)"
     }
 
@@ -1480,11 +1596,12 @@ public enum PairUriPreviewParser {
 
 private extension String {
     func trimmingTrailingSlashes() -> String {
-        var copy = self
-        while copy.hasSuffix("/") {
-            copy.removeLast()
+        let bytes = Array(utf8)
+        var end = bytes.count
+        while end > 0 && bytes[end - 1] == 0x2F {
+            end -= 1
         }
-        return copy
+        return String(decoding: bytes[0 ..< end], as: UTF8.self)
     }
 }
 
@@ -1774,21 +1891,28 @@ public struct DeepLinkSecurityGate: Equatable, Sendable {
         coreReady: Bool,
         biometricLocked: Bool
     ) -> DeepLinkGateDecision {
-        let link = rawUri.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !link.isEmpty else { return .ignored }
+        let trimmed = PairUriPreviewParser.trimGoSpace(rawUri)
+        guard !trimmed.isEmpty else { return .ignored }
 
+        let destination = DeepLinkRoutes.resolve(trimmed)
         if !coreReady || biometricLocked {
-            if PairUriPreviewParser.isAcceptableDeepLink(link) {
-                stashedDeepLink = link
+            if case .pair = destination {
+                guard let preview = PairUriPreviewParser.parse(rawUri) else {
+                    return .ignored
+                }
+                stashedDeepLink = preview.rawUri
+                return .stashed
+            }
+            if PairUriPreviewParser.isAcceptableDeepLink(rawUri) {
+                stashedDeepLink = trimmed
                 return .stashed
             }
             return .ignored
         }
 
-        let destination = DeepLinkRoutes.resolve(link)
         switch destination {
         case .pair:
-            guard let preview = PairUriPreviewParser.parse(link) else {
+            guard let preview = PairUriPreviewParser.parse(rawUri) else {
                 return .invalidPairLink
             }
             pendingPairConfirmation = preview
@@ -1796,10 +1920,10 @@ public struct DeepLinkSecurityGate: Equatable, Sendable {
         case .none:
             return .ignored
         default:
-            guard PairUriPreviewParser.isAcceptableDeepLink(link) else {
+            guard PairUriPreviewParser.isAcceptableDeepLink(rawUri) else {
                 return .ignored
             }
-            return .routeNonPair(link, destination)
+            return .routeNonPair(trimmed, destination)
         }
     }
 
@@ -1816,13 +1940,11 @@ public struct DeepLinkSecurityGate: Equatable, Sendable {
             stashedDeepLink = nil
             return offer(rawUri: queued, coreReady: true, biometricLocked: false)
         }
-        let pairUri = corePendingPairUri.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !pairUri.isEmpty {
-            return offer(rawUri: pairUri, coreReady: true, biometricLocked: false)
+        if !PairUriPreviewParser.trimGoSpace(corePendingPairUri).isEmpty {
+            return offer(rawUri: corePendingPairUri, coreReady: true, biometricLocked: false)
         }
-        let routeUri = corePendingDeepLink.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !routeUri.isEmpty {
-            return offer(rawUri: routeUri, coreReady: true, biometricLocked: false)
+        if !PairUriPreviewParser.trimGoSpace(corePendingDeepLink).isEmpty {
+            return offer(rawUri: corePendingDeepLink, coreReady: true, biometricLocked: false)
         }
         return .ignored
     }

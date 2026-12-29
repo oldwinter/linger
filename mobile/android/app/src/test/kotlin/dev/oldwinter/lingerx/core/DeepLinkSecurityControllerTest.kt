@@ -1459,7 +1459,7 @@ class DeepLinkSecurityControllerTest {
 
         val root = CoreBridgeJson.parseToJsonElement(corpusFile!!.readText(StandardCharsets.UTF_8)).jsonObject
         val cases = root["cases"]!!.jsonArray
-        assertTrue("Expected >= 70 shared corpus cases, got ${cases.size}", cases.size >= 70)
+        assertTrue("Expected >= 90 shared corpus cases, got ${cases.size}", cases.size >= 90)
 
         for (item in cases) {
             val obj = item.jsonObject
@@ -1481,5 +1481,74 @@ class DeepLinkSecurityControllerTest {
                 assertFalse("[$id] expected isAcceptableDeepLink=false", PairUriPreviewParser.isAcceptableDeepLink(uri))
             }
         }
+    }
+
+    @Test
+    fun `outer controller rejects pre-trim oversized, control, and BiDi pair URIs before trimming`() {
+        var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        var corpusFile: File? = null
+        while (dir != null && corpusFile == null) {
+            val direct = File(dir, "testdata/pair_uri_parity_corpus.json")
+            val underMobile = File(dir, "mobile/testdata/pair_uri_parity_corpus.json")
+            corpusFile = when {
+                direct.isFile -> direct
+                underMobile.isFile -> underMobile
+                else -> null
+            }
+            dir = dir.parentFile
+        }
+        assertNotNull("Could not locate mobile/testdata/pair_uri_parity_corpus.json", corpusFile)
+
+        val casesById = CoreBridgeJson.parseToJsonElement(corpusFile!!.readText(StandardCharsets.UTF_8))
+            .jsonObject["cases"]!!.jsonArray
+            .associate { item ->
+                val obj = item.jsonObject
+                obj["id"]!!.jsonPrimitive.content to obj["uri"]!!.jsonPrimitive.content
+            }
+
+        val rejectedIds = listOf(
+            "relay_reject_pretrim_space_padded_gt_4096_bytes",
+            "relay_reject_pretrim_crlf_suffix",
+            "relay_reject_pretrim_bidi_prefix",
+            "companion_reject_pretrim_crlf_suffix",
+        )
+        for (id in rejectedIds) {
+            val badUri = checkNotNull(casesById[id]) { "Missing corpus case $id" }
+
+            // Locked: handleDeepLink and requestPairConfirmation must NOT stash or overwrite a valid pending link.
+            val locked = Harness(
+                LingerUiState(
+                    nativeCoreActive = true,
+                    core = connected.copy(
+                        biometricLocked = true,
+                        prefs = AppPreferencesDto(biometricLock = true),
+                    ),
+                ),
+            )
+            locked.controller.handleDeepLink("lingerx://room/room_keep")
+            assertEquals("lingerx://room/room_keep", locked.controller.pendingDeepLink)
+            locked.controller.handleDeepLink(badUri)
+            assertEquals("[$id] locked handleDeepLink must not overwrite pending link", "lingerx://room/room_keep", locked.controller.pendingDeepLink)
+            assertFalse("[$id] locked requestPairConfirmation must return false", locked.controller.requestPairConfirmation(badUri))
+            assertEquals("[$id] locked requestPairConfirmation must not overwrite pending link", "lingerx://room/room_keep", locked.controller.pendingDeepLink)
+            assertNull("[$id] locked must not stage pair confirmation", locked.state.pendingPairConfirmation)
+            assertTrue("[$id] locked must not confirm pair", locked.confirmedPairs.isEmpty())
+
+            // Unlocked: handleDeepLink and requestPairConfirmation must NOT stage or confirm.
+            val unlocked = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+            unlocked.controller.handleDeepLink(badUri)
+            assertNull("[$id] unlocked handleDeepLink must not stage pair confirmation", unlocked.state.pendingPairConfirmation)
+            assertTrue("[$id] unlocked handleDeepLink must not confirm pair", unlocked.confirmedPairs.isEmpty())
+            assertFalse("[$id] unlocked requestPairConfirmation must return false", unlocked.controller.requestPairConfirmation(badUri))
+            assertNull("[$id] unlocked requestPairConfirmation must not stage pair confirmation", unlocked.state.pendingPairConfirmation)
+            assertTrue("[$id] unlocked requestPairConfirmation must not confirm pair", unlocked.confirmedPairs.isEmpty())
+        }
+
+        // Valid outer ASCII-space-padded URI within 4096B still stages through outer controller.
+        val validPadded = checkNotNull(casesById["relay_accept_outer_ascii_spaces_within_limit"])
+        val okHarness = Harness(LingerUiState(nativeCoreActive = true, core = connected))
+        assertTrue(okHarness.controller.requestPairConfirmation(validPadded))
+        assertNotNull(okHarness.state.pendingPairConfirmation)
+        assertEquals("Studio Mac", okHarness.state.pendingPairConfirmation!!.hostName)
     }
 }

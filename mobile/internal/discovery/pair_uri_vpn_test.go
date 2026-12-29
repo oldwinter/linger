@@ -753,8 +753,8 @@ func TestSharedCrossPlatformPairURIParityCorpus(t *testing.T) {
 	if err := json.Unmarshal(rawBytes, &corpus); err != nil {
 		t.Fatalf("unmarshal shared corpus: %v", err)
 	}
-	if len(corpus.Cases) < 70 {
-		t.Fatalf("expected comprehensive shared corpus (>= 70 cases), got %d", len(corpus.Cases))
+	if len(corpus.Cases) < 90 {
+		t.Fatalf("expected comprehensive shared corpus (>= 90 cases), got %d", len(corpus.Cases))
 	}
 
 	groupHostID := func(hostID string) string {
@@ -842,5 +842,91 @@ func TestSharedCrossPlatformPairURIParityCorpus(t *testing.T) {
 				t.Fatalf("unknown corpus case kind %q", tc.Kind)
 			}
 		})
+	}
+}
+
+func TestFormatAndParseLargeFourRelayPairingURIRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	makeKey := func(seed byte) string {
+		b := make([]byte, 32)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return relaytransport.EncodeKey(b)
+	}
+	hostKey := makeKey(0xA0)
+	pinA := relaytransport.ComputeSPKIPin([]byte("r2-four-relay-pin-primary"))
+	pinB := relaytransport.ComputeSPKIPin([]byte("r2-four-relay-pin-backup"))
+
+	relays := make([]RelayEndpoint, 4)
+	for i := range relays {
+		relays[i] = RelayEndpoint{
+			ID:              "relay_region_" + string(rune('1'+i)),
+			URL:             "wss://relay-east-" + string(rune('1'+i)) + ".linger.example.com:443/ws",
+			Label:           "Linger Edge Relay Region " + string(rune('1'+i)) + " Primary Cluster",
+			SPKIPins:        []string{pinA, pinB},
+			StaticPublicKey: makeKey(byte(0x30 + i*17)),
+		}
+	}
+
+	payload := RelayPairingPayload{
+		Version:   1,
+		Name:      "Four Relay Studio",
+		HostKey:   hostKey,
+		Invite:    "inv_four_relays_roundtrip",
+		ExpiresAt: "2030-01-01T00:00:00Z",
+		Relay:     relays[0].URL,
+		Relays:    relays,
+		LAN:       []string{"ws://192.168.1.55:48220", "ws://100.88.12.3:48220"},
+		VPN:       []string{"ws://10.66.0.5:48220", "wss://vpn-gateway-alpha.corporate.example.net:48220/ws"},
+	}
+
+	uri, err := FormatRelayPairingURI(payload)
+	if err != nil {
+		t.Fatalf("FormatRelayPairingURI(4 relays): %v", err)
+	}
+	dParam := strings.TrimPrefix(uri, "lingerx://pair?d=")
+	if len(dParam) <= 2048 {
+		t.Fatalf("expected 4-relay d parameter > 2048 bytes to exercise cap, got %d bytes", len(dParam))
+	}
+	if len(uri) > MaxPairingURILength {
+		t.Fatalf("formatted URI length = %d, exceeds MaxPairingURILength (%d)", len(uri), MaxPairingURILength)
+	}
+
+	parsed, err := ParseRelayPairingURI(uri)
+	if err != nil {
+		t.Fatalf("ParseRelayPairingURI(4 relays, len=%d, d=%d): %v", len(uri), len(dParam), err)
+	}
+	if parsed.Name != payload.Name || len(parsed.Relays) != 4 || len(parsed.RelayURLs()) != 4 {
+		t.Fatalf("round-trip mismatch: name=%q relays=%d urls=%v", parsed.Name, len(parsed.Relays), parsed.RelayURLs())
+	}
+	if pins := parsed.RelaySPKIPins(); len(pins) != 4 {
+		t.Fatalf("RelaySPKIPins count = %d, want 4", len(pins))
+	}
+	if keys := parsed.RelayStaticPublicKeys(); len(keys) != 4 {
+		t.Fatalf("RelayStaticPublicKeys count = %d, want 4", len(keys))
+	}
+
+	// Oversized payloads that would exceed MaxPairingURILength must fail closed
+	// in FormatRelayPairingURI so Format never emits a URI that Parse rejects.
+	tooManyRelays := make([]RelayEndpoint, 16)
+	for i := range tooManyRelays {
+		tooManyRelays[i] = RelayEndpoint{
+			ID:              "relay_oversized_" + string(rune('a'+i)),
+			URL:             "wss://relay-oversized-" + string(rune('a'+i)) + ".linger.example.com:443/ws",
+			Label:           "Oversized Cluster Region Entry",
+			SPKIPins:        []string{pinA, pinB},
+			StaticPublicKey: makeKey(byte(0x10 + i*7)),
+		}
+	}
+	if oversizedURI, err := FormatRelayPairingURI(RelayPairingPayload{
+		Version: 1,
+		Name:    "Oversized Host",
+		HostKey: hostKey,
+		Invite:  "inv_too_large",
+		Relays:  tooManyRelays,
+	}); err == nil {
+		t.Fatalf("expected FormatRelayPairingURI to reject oversized URI (got len=%d)", len(oversizedURI))
 	}
 }
