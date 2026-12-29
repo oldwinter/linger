@@ -4,13 +4,15 @@
   "mutations": [
     {
       "id": "post-review-toctou-gate-drop",
-      "description": "Drop liveRunCall gate re-check on the reviewed post-review path (codex_communication.go:202) so turn/completed during review still enters Client.Execute (not masked by standard mode)",
+      "description": "Drop liveRunCall gate re-check on the reviewed post-review path (codex_communication.go:202) so turn/completed after admission or during review still enters Client.Execute (not masked by standard mode)",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "defaultCounterexample": true,
-      "expectedTraceActions": [
-        "ExecPreReviewPass",
-        "ReviewerDispatch",
+      "expectedTraceActionSequence": [
+        "CallAdmit",
         "GateClose",
+        "ExecPreReviewPass",
+        "ExecReviewCtxCheckPass",
+        "ReviewerDispatch",
         "ReviewResolveAllow",
         "PostCheckPass"
       ],
@@ -23,12 +25,14 @@
     },
     {
       "id": "post-review-toctou-denied-drop",
-      "description": "Drop op.runToolDenied.Load() re-check on the reviewed post-review path (codex_communication.go:202) so concurrent CLI decline during review still enters Client.Execute (not masked by standard mode)",
+      "description": "Drop op.runToolDenied.Load() re-check on the reviewed post-review path (codex_communication.go:202) so concurrent CLI decline after L177 or during review still enters Client.Execute (not masked by standard mode)",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
-      "expectedTraceActions": [
+      "expectedTraceActionSequence": [
+        "CallAdmit",
         "ExecPreReviewPass",
-        "ReviewerDispatch",
         "CliDeclineLatch",
+        "ExecReviewCtxCheckPass",
+        "ReviewerDispatch",
         "ReviewResolveAllow",
         "PostCheckPass"
       ],
@@ -43,7 +47,7 @@
       "id": "entry-denied-latch-review-drop",
       "description": "Drop op.runToolDenied.Load() guard in ExecPreReviewPass (codex_communication.go:177) so a denied run enters permission review",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
-      "expectedTraceActions": ["CliDeclineLatch", "ExecPreReviewPass"],
+      "expectedTraceActionSequence": ["CliDeclineLatch", "ExecPreReviewPass"],
       "replacements": [
         {
           "find": "ExecPreReviewPass ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"reviewed\"\n  /\\ ~runToolDenied\n",
@@ -55,7 +59,10 @@
       "id": "entry-denied-latch-standard-drop",
       "description": "Drop op.runToolDenied.Load() guard in ExecStandardToPostCheck (codex_communication.go:177) so a denied standard-mode run advances to post_review",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
-      "expectedTraceActions": ["CliDeclineLatch", "ExecStandardToPostCheck"],
+      "expectedTraceActionSequence": [
+        "CliDeclineLatch",
+        "ExecStandardToPostCheck"
+      ],
       "replacements": [
         {
           "find": "ExecStandardToPostCheck ==\n  /\\ callPhase = \"admitted\"\n  /\\ reviewMode = \"standard\"\n  /\\ ~runToolDenied\n",
@@ -67,7 +74,7 @@
       "id": "grant-validity-guard-drop",
       "description": "Drop Client.once grant validity check (client.go:115) so an expired or Renew-revoked grant passes ClientAcquireGrant",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
-      "expectedTraceActions": ["PostCheckPass", "ClientAcquireGrant"],
+      "expectedTraceActionSequence": ["PostCheckPass", "ClientAcquireGrant"],
       "replacements": [
         {
           "find": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~streamCancelled\n  /\\ grantState = \"valid\"\n",
@@ -79,7 +86,7 @@
       "id": "http-dispatch-ctx-guard-drop",
       "description": "Drop streamCtx cancellation check in ClientSendHttp (client.go:123,132) so a cancelled streamCtx still dispatches a write HTTP POST",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
-      "expectedTraceActions": [
+      "expectedTraceActionSequence": [
         "ClientAcquireGrant",
         "StreamCancel",
         "ClientSendHttp"
@@ -88,6 +95,22 @@
         {
           "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~streamCancelled\n",
           "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n"
+        }
+      ]
+    },
+    {
+      "id": "receipt-grant-guard-drop",
+      "description": "Drop Client.once grant validity check on automatic receipt lookup (client.go:99,115) so an invalid grant passes ReceiptAcquireGrant",
+      "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
+      "expectedTraceActionSequence": [
+        "ClientSendHttp",
+        "WriteHttpUncertain",
+        "ReceiptAcquireGrant"
+      ],
+      "replacements": [
+        {
+          "find": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~streamCancelled /\\ grantState = \"valid\"\n",
+          "replace": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~streamCancelled\n"
         }
       ]
     },
@@ -117,7 +140,7 @@
       "id": "write-body-replay-on-unknown",
       "description": "Loop uncertain write responses back to client_entering instead of write_receipt_check so Client.Execute re-invokes Client.once and replays the write body (violates client.go:89-99 no-replay rule)",
       "expectedViolation": "NoWriteBodyReplayAndDigestExactReceipt",
-      "expectedTraceActions": [
+      "expectedTraceActionSequence": [
         "ClientSendHttp",
         "WriteHttpUncertain",
         "ClientAcquireGrant",
@@ -134,7 +157,11 @@
       "id": "weak-receipt-digest-match",
       "description": "Drop exact SHA-256 digest equality in ReceiptHttpConfirmed (client.go:96-99, service.go:119-123) so a competing writer digest falsely confirms this write",
       "expectedViolation": "NoWriteBodyReplayAndDigestExactReceipt",
-      "expectedTraceActions": ["CompetingSlotCommit", "ReceiptHttpConfirmed"],
+      "expectedTraceActionSequence": [
+        "CompetingSlotCommit",
+        "ReceiptSendHttp",
+        "ReceiptHttpConfirmed"
+      ],
       "replacements": [
         {
           "find": "ReceiptHttpConfirmed ==\n  /\\ callPhase = \"receipt_inflight\"\n  /\\ slotDigest = callDigest /\\ callDigest /= \"none\"\n",
@@ -146,7 +173,7 @@
       "id": "needs-approval-poisons-denied-latch",
       "description": "Set runToolDenied on permission.NeedsApproval (violating codex_communication.go:155-160 retryability)",
       "expectedViolation": "NeedsApprovalPreservesRetryability",
-      "expectedTraceActions": [
+      "expectedTraceActionSequence": [
         "ReviewerDispatch",
         "ReviewResolveNeedsApproval"
       ],
@@ -161,6 +188,7 @@
       "id": "hard-deny-misses-latch",
       "description": "Omit op.runToolDenied.Store(true) on hard permission.Deny (codex_communication.go:159)",
       "expectedViolation": "NeedsApprovalPreservesRetryability",
+      "expectedTraceActionSequence": ["ReviewerDispatch", "ReviewResolveDeny"],
       "replacements": [
         {
           "find": "ReviewResolveDeny ==\n  /\\ callPhase = \"reviewing\"\n  /\\ callPhase' = \"idle\" /\\ callAction' = \"none\" /\\ callDigest' = \"none\"\n  /\\ runToolDenied' = TRUE\n",
@@ -172,7 +200,7 @@
       "id": "wedge-inflight-receipt-deadlock",
       "description": "Disable all receipt_inflight resolution transitions so an in-flight digest receipt lookup deadlocks",
       "expectedViolation": "NoDeadlock",
-      "expectedTraceActions": ["ReceiptSendHttp"],
+      "expectedTraceActionSequence": ["ReceiptAcquireGrant", "ReceiptSendHttp"],
       "replacements": [
         {
           "find": "ReceiptHttpConfirmed ==\n  /\\ callPhase = \"receipt_inflight\"\n",

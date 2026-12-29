@@ -4,14 +4,17 @@ EXTENDS Integers
 CONSTANTS MaxCalls, MaxRenews
 
 Actions == {"write", "status"}
+(* Model scopes to one write-action slot (e.g. "reply"); TeamHub allocates independent
+   durable slots per action ("reply", "progress", "decision") in agentauth/run_communication.go:91-106. *)
 WriteDigests == {"d1", "d2"}
 SlotDigests == {"none", "d1", "d2"}
 ReviewModes == {"reviewed", "standard"}
 GrantStates == {"valid", "expired", "revoked"}
 CallPhases == {
-  "idle", "admitted", "review_entering", "reviewing", "post_review",
+  "idle", "admitted", "review_entering", "review_dispatching", "reviewing", "post_review",
   "client_entering", "client_dispatching",
-  "write_inflight", "write_receipt_check", "receipt_inflight", "status_inflight"
+  "write_inflight", "write_receipt_check", "receipt_dispatching", "receipt_inflight",
+  "status_inflight"
 }
 Results == {
   "none", "confirmed", "denied", "gate_rejected",
@@ -53,13 +56,18 @@ Active == callCount < MaxCalls \/ callPhase /= "idle"
  * - apps/computer/local-daemon/internal/provider/native/codex_events.go (L146-173, L299-341, L374-383)
  * - apps/computer/local-daemon/internal/permission/reviewer.go (L136-375)
  * - apps/teamhub/internal/runcommunication/service.go (L80-165)
+ * - apps/teamhub/internal/agentauth/run_communication.go (L91-106: per-action slot keys)
  *
  * Explicit unlock-to-call phases modeled without flattening:
- * - review_entering: between codex_communication.go:177-188 and reviewer.go:315-328 (W1 window)
+ * - review_entering: between codex_communication.go:177-188 and reviewer.go:315 (W1a window)
+ * - review_dispatching: between reviewer.go:315 (ctx.Err check) and reviewer.go:328
+ *                       (Requester.Request, across reviewID/ObserveReview L318-326) (W1b window)
  * - client_entering: between codex_communication.go:202 (op.mu unlocked in liveRunCall L119)
  *                    and client.go:112-115 (c.mu grant/ctx check) (W2/W3 window)
  * - client_dispatching: between client.go:114-115 (c.mu unlocked after grant snapshot)
  *                       and client.go:132 (c.http.Do) (W2/W3/W4 window)
+ * - receipt_dispatching: between automatic receipt's client.go:114-115 (c.mu unlocked)
+ *                        and client.go:132 (c.http.Do) (W4 receipt window)
  *)
 
 Init ==
@@ -212,7 +220,7 @@ ExecPreReviewPass ==
   /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
-(* reviewer.go:315 & codex_communication.go:198-199: streamCtx cancelled before Requester.Request -> Unavailable *)
+(* reviewer.go:315 & codex_communication.go:198-199: streamCtx cancelled before L315 -> Unavailable *)
 ExecReviewCtxCancelled ==
   /\ callPhase = "review_entering"
   /\ streamCancelled
@@ -222,10 +230,18 @@ ExecReviewCtxCancelled ==
   /\ lastWriteDigest' = IF callAction = "write" THEN callDigest ELSE "none"
   /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* reviewer.go:328: Requester.Request dispatches review (W1: CliDeclineLatch may interleave in review_entering) *)
-ReviewerDispatch ==
+(* reviewer.go:315-326: ctx.Err() == nil passes; enters reviewID/ObserveReview before Requester.Request *)
+ExecReviewCtxCheckPass ==
   /\ callPhase = "review_entering"
   /\ ~streamCancelled
+  /\ callPhase' = "review_dispatching"
+  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
+                 lastResult, lastResultAction, lastWriteDigest>>
+
+(* reviewer.go:328: Requester.Request dispatches review (W1a: CliDeclineLatch in review_entering;
+   W1b: StreamCancel in review_dispatching still invokes Request before select <-ctx.Done calls Forget) *)
+ReviewerDispatch ==
+  /\ callPhase = "review_dispatching"
   /\ callPhase' = "reviewing"
   /\ reviewCount' = reviewCount + 1
   /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
@@ -389,14 +405,12 @@ WriteHttpUncertain ==
   /\ callPhase = "write_inflight"
   /\ \E committed \in BOOLEAN : WriteHttpUncertainWithCommit(committed)
 
-(* client.go:99,112-132: uncertain write sends at most 1 SHA-256 digest-bound status receipt POST *)
-ReceiptSendHttp ==
+(* client.go:99,112-115: automatic receipt lookup snapshots valid grant under c.mu, then unlocks c.mu *)
+ReceiptAcquireGrant ==
   /\ callPhase = "write_receipt_check"
   /\ ~streamCancelled /\ grantState = "valid"
-  /\ callPhase' = "receipt_inflight"
-  /\ httpReceiptPosts' = httpReceiptPosts + 1
-  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
-                 httpWritePosts, reviewCount, writesAtCallStart, receiptsAtCallStart,
+  /\ callPhase' = "receipt_dispatching"
+  /\ UNCHANGED <<envVars, latchVars, callAction, callDigest, counterVars,
                  lastResult, lastResultAction, lastWriteDigest>>
 
 (* client.go:99,115 & codex_communication.go:164: ctx cancelled or grant invalid skips receipt query -> Unknown *)
@@ -408,7 +422,26 @@ ReceiptSkipInvalidCtxOrGrant ==
   /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:99-100 & teamhub/service.go:108-123: digest receipt matches winning slot == callDigest -> Confirmed *)
+(* client.go:99,123,132-135: streamCtx cancelled after receipt L115 aborts http.Do before wire write -> Unknown *)
+ReceiptAbortCtxBeforeHttp ==
+  /\ callPhase = "receipt_dispatching"
+  /\ streamCancelled
+  /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
+  /\ runWriteUncertain' = TRUE
+  /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
+  /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
+
+(* client.go:99,132: uncertain write dispatches at most 1 SHA-256 digest-bound receipt POST (W4 receipt window) *)
+ReceiptSendHttp ==
+  /\ callPhase = "receipt_dispatching"
+  /\ ~streamCancelled
+  /\ callPhase' = "receipt_inflight"
+  /\ httpReceiptPosts' = httpReceiptPosts + 1
+  /\ UNCHANGED <<envVars, latchVars, callCount, callAction, callDigest,
+                 httpWritePosts, reviewCount, writesAtCallStart, receiptsAtCallStart,
+                 lastResult, lastResultAction, lastWriteDigest>>
+
+(* client.go:99-100 & teamhub/service.go:108-123: 200 confirmed only when winning slot == callDigest *)
 ReceiptHttpConfirmed ==
   /\ callPhase = "receipt_inflight"
   /\ slotDigest = callDigest /\ callDigest /= "none"
@@ -416,7 +449,7 @@ ReceiptHttpConfirmed ==
   /\ lastResult' = "confirmed" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, latchVars, counterVars>>
 
-(* client.go:99-102 & teamhub/service.go:108-123: slot empty or competing digest /= callDigest -> Unknown *)
+(* client.go:99-102 & teamhub/service.go:108-123: 200 unknown when slot empty or competing digest /= callDigest *)
 ReceiptHttpMismatchOrEmpty ==
   /\ callPhase = "receipt_inflight"
   /\ slotDigest /= callDigest
@@ -425,10 +458,9 @@ ReceiptHttpMismatchOrEmpty ==
   /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
   /\ UNCHANGED <<envVars, runToolDenied, unrelatedDeclineSeen, counterVars>>
 
-(* client.go:99-102,133-151: digest matches on server, but receipt HTTP itself failed (5xx/4xx/err) -> Unknown *)
+(* client.go:99-102,133-151: non-200 receipt HTTP failure (5xx/4xx/transport err) regardless of slot -> Unknown *)
 ReceiptHttpTransportError ==
   /\ callPhase = "receipt_inflight"
-  /\ slotDigest = callDigest
   /\ callPhase' = "idle" /\ callAction' = "none" /\ callDigest' = "none"
   /\ runWriteUncertain' = TRUE
   /\ lastResult' = "unknown" /\ lastResultAction' = "write" /\ lastWriteDigest' = callDigest
@@ -471,12 +503,12 @@ Next ==
   \/ CompetingSlotCommit \/ LateWriteCommit
   \/ CallRejectedGateClosed \/ CallAdmit
   \/ ExecRejectDeniedLatch \/ ExecRejectInvalidPayload \/ ExecBlockUncertainWrite
-  \/ ExecPreReviewPass \/ ExecReviewCtxCancelled \/ ReviewerDispatch \/ ExecStandardToPostCheck
+  \/ ExecPreReviewPass \/ ExecReviewCtxCancelled \/ ExecReviewCtxCheckPass \/ ReviewerDispatch \/ ExecStandardToPostCheck
   \/ ReviewResolveDeny \/ ReviewResolveNeedsApproval \/ ReviewResolveUnavailable \/ ReviewResolveAllow
   \/ PostCheckRejectGateOrDenied \/ PostCheckPass
   \/ ClientRejectGrantInvalid \/ ClientAcquireGrant \/ ClientAbortCtxBeforeHttp \/ ClientSendHttp
   \/ WriteHttpConfirmed \/ WriteHttpDenied \/ WriteHttpConflict \/ WriteHttpUncertain
-  \/ ReceiptSendHttp \/ ReceiptSkipInvalidCtxOrGrant
+  \/ ReceiptAcquireGrant \/ ReceiptSkipInvalidCtxOrGrant \/ ReceiptAbortCtxBeforeHttp \/ ReceiptSendHttp
   \/ ReceiptHttpConfirmed \/ ReceiptHttpMismatchOrEmpty \/ ReceiptHttpTransportError
   \/ StatusHttpConfirmed \/ StatusHttpDenied \/ StatusHttpNonConfirm
   \/ Quiescent
@@ -496,30 +528,34 @@ ZeroWriteAfterDeniedLatch ==
       any write settling as unknown or conflict latches runWriteUncertain *)
 ReceiptOnlyAfterUncertainWrite ==
   [][(((httpWritePosts' > httpWritePosts)
-        \/ (callPhase' \in {"review_entering", "reviewing"} /\ callAction' = "write"))
+        \/ (callPhase' \in {"review_entering", "review_dispatching", "reviewing"} /\ callAction' = "write"))
           => ~runWriteUncertain)
      /\ ((lastResultAction' = "write" /\ lastResult' \in {"unknown", "conflict"}
           /\ callPhase /= "idle" /\ callPhase' = "idle")
           => runWriteUncertain')]_vars
 
 (* 3. At most 1 write POST and at most 1 receipt POST per write execution;
-      confirmed write requires exact canonical digest match (d1 vs d2) *)
+      confirmed write requires exact canonical digest match on this write-action slot (d1 vs d2) *)
 NoWriteBodyReplayAndDigestExactReceipt ==
   /\ (callAction = "write" => (httpWritePosts - writesAtCallStart <= 1 /\ httpReceiptPosts - receiptsAtCallStart <= 1))
   /\ ((lastResultAction = "write" /\ callPhase = "idle") => (httpWritePosts - writesAtCallStart <= 1 /\ httpReceiptPosts - receiptsAtCallStart <= 1))
   /\ ((lastResultAction = "write" /\ lastResult = "confirmed") => (lastWriteDigest \in WriteDigests /\ slotDigest = lastWriteDigest))
   /\ ((lastResultAction = "status" /\ lastResult = "confirmed") => slotDigest /= "none")
 
-(* 4. Passing L202 requires live turn gate and active streamCtx; passing client.go:115 requires
-      active streamCtx and valid grant; sending a write HTTP POST at client.go:132 requires
-      having passed both prior checks plus active streamCtx (W2/W4 documented in SKILL.md) *)
+(* 4. Passing L202 requires live turn gate and active streamCtx; passing client.go:115 (write, status,
+      or automatic receipt) requires active streamCtx and valid grant; dispatching HTTP at client.go:132
+      requires having passed prior checks plus active streamCtx (W2/W4 documented in SKILL.md) *)
 NoWriteWhenGateClosedOrGrantInvalid ==
   [][((callPhase = "post_review" /\ callPhase' = "client_entering")
         => (gateLive /\ ~streamCancelled))
      /\ ((callPhase = "client_entering" /\ callPhase' = "client_dispatching")
         => (~streamCancelled /\ grantState = "valid"))
      /\ ((httpWritePosts' > httpWritePosts)
-        => (callPhase = "client_dispatching" /\ ~streamCancelled))]_vars
+        => (callPhase = "client_dispatching" /\ ~streamCancelled))
+     /\ ((callPhase = "write_receipt_check" /\ callPhase' = "receipt_dispatching")
+        => (~streamCancelled /\ grantState = "valid"))
+     /\ ((callPhase = "receipt_dispatching" /\ callPhase' = "receipt_inflight")
+        => ~streamCancelled)]_vars
 
 (* 5. NeedsApproval never mutates denied/uncertain latches, while hard denied settlement latches runToolDenied *)
 NeedsApprovalPreservesRetryability ==

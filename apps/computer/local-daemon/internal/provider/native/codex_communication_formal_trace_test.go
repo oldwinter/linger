@@ -155,6 +155,8 @@ func (h *formalTraceHarness) runCall(p callPlan) runToolResult {
 		h.recordAdmit(stepAction, callDigest, preCall)
 		h.callPhase = "review_entering"
 		h.recordAtSnapshot("ExecPreReviewPass", "", "", nil, "", preCall)
+		h.callPhase = "review_dispatching"
+		h.recordAtSnapshot("ExecReviewCtxCheckPass", "", "", nil, "", preCall)
 		h.callPhase = "reviewing"
 		h.record("ReviewerDispatch", "", "", nil, "")
 		return h.observeReviewing(p, call, expectedReq, entry, done)
@@ -381,7 +383,7 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "conflict", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "conflict")
-		case (obs.statusCode != http.StatusOK || obs.respState != "confirmed") && res.state == runcommunication.Unknown:
+		case isHTTPUncertainStatus(obs.statusCode, obs.respState) && res.state == runcommunication.Unknown:
 			h.callPhase, h.callAction, h.callDigest = "idle", "none", "none"
 			h.lastResult, h.lastResultAction, h.lastWriteDigest = "unknown", "status", "none"
 			h.record("StatusHttpNonConfirm", "", "", nil, "unknown")
@@ -403,8 +405,9 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 			h.t.Fatalf("automatic receipt lookup mismatch: got %+v, want receipt=%q digest=%q (%q)",
 				recArr, arr.reqAction, arr.reqDigestHex, arr.reqDigestLabel)
 		}
-		if obs.statusCode == http.StatusOK && obs.respState == "confirmed" {
-			h.t.Fatalf("unexpected automatic receipt after confirmed write HTTP %+v", obs)
+		if !isHTTPUncertainStatus(obs.statusCode, obs.respState) {
+			h.t.Fatalf("unexpected automatic receipt after definitive write HTTP (status=%d respState=%q): %+v",
+				obs.statusCode, obs.respState, obs)
 		}
 		committed := obs.committed
 		if !committed && obs.slotAfter == "none" {
@@ -416,6 +419,8 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 		preReceipt.receipts = int(h.httpReceipts.Load()) - 1
 		h.callPhase = "write_receipt_check"
 		h.recordAtSnapshot("WriteHttpUncertain", "", "", &committed, "", preReceipt)
+		h.callPhase = "receipt_dispatching"
+		h.recordAtSnapshot("ReceiptAcquireGrant", "", "", nil, "", preReceipt)
 		h.callPhase = "receipt_inflight"
 		h.record("ReceiptSendHttp", "", "", nil, "")
 
@@ -431,13 +436,10 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 		case recObs.statusCode == http.StatusOK && recObs.respState == "confirmed" &&
 			recObs.slotBefore == recObs.reqDigestLabel && res.state == runcommunication.Confirmed:
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptHttpConfirmed")
-		case recObs.slotBefore != recObs.reqDigestLabel && res.state == runcommunication.Unknown:
-			if recObs.statusCode == http.StatusOK && recObs.respState != "unknown" {
-				h.t.Fatalf("unexpected receipt OK response on digest mismatch: %+v", recObs)
-			}
+		case recObs.statusCode == http.StatusOK && recObs.respState == "unknown" &&
+			recObs.slotBefore != recObs.reqDigestLabel && res.state == runcommunication.Unknown:
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptHttpMismatchOrEmpty")
-		case recObs.slotBefore == recObs.reqDigestLabel && recObs.statusCode != http.StatusOK &&
-			res.state == runcommunication.Unknown:
+		case recObs.statusCode != http.StatusOK && res.state == runcommunication.Unknown:
 			h.settleIdleFromResult(res, stepAction, callDigest, "ReceiptHttpTransportError")
 		default:
 			h.t.Fatalf("receipt HTTP observation %+v disagreed with result %+v", recObs, res)
@@ -457,10 +459,7 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 			h.settleIdleFromResult(res, stepAction, callDigest, "WriteHttpDenied")
 		case obs.statusCode == http.StatusConflict && res.state == runcommunication.Conflict:
 			h.settleIdleFromResult(res, stepAction, callDigest, "WriteHttpConflict")
-		case (obs.statusCode == 0 || obs.statusCode == http.StatusServiceUnavailable ||
-			obs.statusCode == http.StatusTemporaryRedirect ||
-			(obs.statusCode == http.StatusOK && obs.respState != "confirmed")) &&
-			res.state == runcommunication.Unknown:
+		case isHTTPUncertainStatus(obs.statusCode, obs.respState) && res.state == runcommunication.Unknown:
 			committed := obs.committed
 			if !committed && obs.slotAfter == "none" {
 				h.inflightWriteDigest = callDigest
@@ -481,6 +480,9 @@ func (h *formalTraceHarness) observeHTTPDispatched(p callPlan, expectedReq runco
 	}
 }
 
+// All modeled writes and status checks target the single "reply" write-action slot,
+// matching RunCommunicationSafety.tla and agentauth/run_communication.go:91-106
+// (where TeamHub isolates slots per action: "reply", "progress", "decision").
 func wCall(digest string, v permission.Decision, wMode string, commit bool, rMode string) callPlan {
 	text := formalTraceTextD1
 	if digest == "d2" {

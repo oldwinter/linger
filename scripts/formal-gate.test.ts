@@ -38,6 +38,7 @@ import {
 import {
   applyMutationReplacements,
   loadExpectedActionsFromManifest,
+  matchOrderedActionSubsequence,
   validateMutationsManifest,
 } from "./formal/tlc-runner.mjs";
 
@@ -1844,5 +1845,172 @@ describe("crosscheck-runner: classifyCrosscheckOutcome, renderTlaValue, and fail
         expect.stringContaining("untampered-prefix count mismatch"),
       ]),
     );
+
+    // Fail closed when negativeProbes.total < manifest.negativeProbes.length.
+    const probeCountMismatchErrors = validateCrosscheckResult(
+      { crosscheck: { minTraces: 1 } },
+      {
+        exitCode: 0,
+        verdict: "PASS",
+        report: {
+          verdict: "PASS",
+          tool: { name: "TLC", version: "1.7.4" },
+          totalTraces: 2,
+          agrees: 2,
+          disagrees: 0,
+          errors: 0,
+          negativeProbes: { total: 1, rejected: 1, vacuous: 0, errors: 0 },
+          negativeProbePrefixes: {
+            total: 1,
+            agreed: 1,
+            disagreed: 0,
+            errors: 0,
+          },
+        },
+      },
+      "1.7.4",
+      {
+        negativeProbes: [
+          { id: "p1" },
+          { id: "p2" },
+          { id: "p3" },
+          { id: "p4" },
+          { id: "p5" },
+        ],
+      },
+    );
+    expect(probeCountMismatchErrors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(
+          "negative probe count mismatch: got 1, expected 5",
+        ),
+      ]),
+    );
+
+    // Fail closed on contradictory actionCoverage (ok: true yet non-empty missingRequired or distinctCovered < requiredTotal).
+    const contradictoryMissingErrors = validateCrosscheckResult(
+      { crosscheck: { minTraces: 1 } },
+      {
+        exitCode: 0,
+        verdict: "PASS",
+        report: {
+          verdict: "PASS",
+          tool: { name: "TLC", version: "1.7.4" },
+          totalTraces: 2,
+          agrees: 2,
+          disagrees: 0,
+          errors: 0,
+          negativeProbes: { total: 1, rejected: 1, vacuous: 0, errors: 0 },
+          negativeProbePrefixes: {
+            total: 1,
+            agreed: 1,
+            disagreed: 0,
+            errors: 0,
+          },
+          actionCoverage: {
+            distinctCovered: 2,
+            requiredTotal: 2,
+            missingRequired: ["StepB"],
+            minDistinctRequired: 2,
+            ok: true,
+          },
+        },
+      },
+      "1.7.4",
+      {
+        requiredActions: ["StepA", "StepB"],
+        minDistinctActionsCovered: 2,
+      },
+    );
+    expect(contradictoryMissingErrors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(
+          "contradictory crosscheck actionCoverage: missingRequired is non-empty",
+        ),
+      ]),
+    );
+
+    const contradictoryDistinctErrors = validateCrosscheckResult(
+      { crosscheck: { minTraces: 1 } },
+      {
+        exitCode: 0,
+        verdict: "PASS",
+        report: {
+          verdict: "PASS",
+          tool: { name: "TLC", version: "1.7.4" },
+          totalTraces: 2,
+          agrees: 2,
+          disagrees: 0,
+          errors: 0,
+          negativeProbes: { total: 1, rejected: 1, vacuous: 0, errors: 0 },
+          negativeProbePrefixes: {
+            total: 1,
+            agreed: 1,
+            disagreed: 0,
+            errors: 0,
+          },
+          actionCoverage: {
+            distinctCovered: 1,
+            requiredTotal: 2,
+            coveredRequired: 1,
+            missingRequired: [],
+            minDistinctRequired: 1,
+            ok: true,
+          },
+        },
+      },
+      "1.7.4",
+      {
+        requiredActions: ["StepA", "StepB"],
+        minDistinctActionsCovered: 1,
+      },
+    );
+    expect(contradictoryDistinctErrors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("distinctCovered=1 < requiredActions=2"),
+        expect.stringContaining("coveredRequired=1 disagrees"),
+      ]),
+    );
+
+    // Ordered action subsequence check preserves chronological order and repeated-action multiplicity.
+    expect(
+      matchOrderedActionSubsequence(
+        [
+          "Init",
+          "ClientSendHttp",
+          "WriteHttpUncertain",
+          "ClientAcquireGrant",
+          "ClientSendHttp",
+        ],
+        [
+          "ClientSendHttp",
+          "WriteHttpUncertain",
+          "ClientAcquireGrant",
+          "ClientSendHttp",
+        ],
+      ),
+    ).toEqual({ ok: true, matchedCount: 4, remaining: [] });
+
+    expect(
+      matchOrderedActionSubsequence(
+        ["Init", "WriteHttpUncertain", "ClientSendHttp", "ClientAcquireGrant"],
+        ["ClientSendHttp", "WriteHttpUncertain", "ClientAcquireGrant"],
+      ),
+    ).toMatchObject({
+      ok: false,
+      remaining: ["WriteHttpUncertain", "ClientAcquireGrant"],
+    });
+
+    expect(
+      matchOrderedActionSubsequence(
+        ["Init", "ClientSendHttp", "WriteHttpUncertain", "ClientAcquireGrant"],
+        [
+          "ClientSendHttp",
+          "WriteHttpUncertain",
+          "ClientAcquireGrant",
+          "ClientSendHttp",
+        ],
+      ),
+    ).toMatchObject({ ok: false, remaining: ["ClientSendHttp"] });
   });
 });

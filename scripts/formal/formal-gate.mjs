@@ -336,10 +336,35 @@ export function validateCrosscheckResult(
   if ((report.errors ?? 0) > 0) {
     errors.push(`crosscheck reported ${report.errors} ERROR trace(s)`);
   }
+  let effectiveManifest = crosscheckManifest;
+  if (
+    !effectiveManifest &&
+    typeof model?.crosscheck?.manifest === "string" &&
+    model.crosscheck.manifest.trim()
+  ) {
+    const manifestPath = path.resolve(ROOT, model.crosscheck.manifest);
+    if (existsSync(manifestPath)) {
+      try {
+        effectiveManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      } catch (error) {
+        errors.push(
+          `invalid crosscheck manifest JSON (${model.crosscheck.manifest}): ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+  const expectedProbeCount = Array.isArray(effectiveManifest?.negativeProbes)
+    ? effectiveManifest.negativeProbes.length
+    : null;
   const neg = report.negativeProbes;
   if (!neg || !Number.isSafeInteger(neg.total) || neg.total < 1) {
     errors.push("missing anti-vacuity negative probe results");
   } else {
+    if (expectedProbeCount !== null && neg.total !== expectedProbeCount) {
+      errors.push(
+        `negative probe count mismatch: got ${neg.total}, expected ${expectedProbeCount} from crosscheck manifest`,
+      );
+    }
     if (neg.rejected !== neg.total) {
       errors.push(
         `only ${neg.rejected ?? 0}/${neg.total} negative probes rejected as DISAGREES`,
@@ -387,23 +412,6 @@ export function validateCrosscheckResult(
       );
     }
   }
-  let effectiveManifest = crosscheckManifest;
-  if (
-    !effectiveManifest &&
-    typeof model?.crosscheck?.manifest === "string" &&
-    model.crosscheck.manifest.trim()
-  ) {
-    const manifestPath = path.resolve(ROOT, model.crosscheck.manifest);
-    if (existsSync(manifestPath)) {
-      try {
-        effectiveManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-      } catch (error) {
-        errors.push(
-          `invalid crosscheck manifest JSON (${model.crosscheck.manifest}): ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-  }
   const requiredActions = Array.isArray(effectiveManifest?.requiredActions)
     ? effectiveManifest.requiredActions
     : Array.isArray(model?.crosscheck?.requiredActions)
@@ -430,13 +438,41 @@ export function validateCrosscheckResult(
           `crosscheck action coverage failed (distinct=${cov.distinctCovered ?? 0}, missing=${Array.isArray(cov.missingRequired) ? cov.missingRequired.join(",") : "unknown"})`,
         );
       }
-      if (
-        requiredActions.length > 0 &&
-        cov.requiredTotal !== requiredActions.length
-      ) {
+      if (!Array.isArray(cov.missingRequired)) {
         errors.push(
-          `crosscheck action coverage requiredTotal mismatch: got ${cov.requiredTotal ?? "missing"}, expected ${requiredActions.length}`,
+          "crosscheck actionCoverage missing required missingRequired array",
         );
+      } else if (cov.missingRequired.length > 0) {
+        errors.push(
+          `contradictory crosscheck actionCoverage: missingRequired is non-empty (${cov.missingRequired.join(",")})`,
+        );
+      }
+      if (requiredActions.length > 0) {
+        if (cov.requiredTotal !== requiredActions.length) {
+          errors.push(
+            `crosscheck action coverage requiredTotal mismatch: got ${cov.requiredTotal ?? "missing"}, expected ${requiredActions.length}`,
+          );
+        }
+        if (
+          !Number.isSafeInteger(cov.distinctCovered) ||
+          cov.distinctCovered < requiredActions.length
+        ) {
+          errors.push(
+            `contradictory crosscheck actionCoverage: distinctCovered=${cov.distinctCovered ?? "missing"} < requiredActions=${requiredActions.length}`,
+          );
+        }
+        if (
+          cov.coveredRequired !== undefined &&
+          (!Number.isSafeInteger(cov.coveredRequired) ||
+            cov.coveredRequired !== requiredActions.length ||
+            (Array.isArray(cov.missingRequired) &&
+              cov.coveredRequired !==
+                cov.requiredTotal - cov.missingRequired.length))
+        ) {
+          errors.push(
+            `contradictory crosscheck actionCoverage: coveredRequired=${cov.coveredRequired} disagrees with requiredTotal/missingRequired`,
+          );
+        }
       }
       if (
         minDistinctRequired !== null &&
@@ -448,10 +484,28 @@ export function validateCrosscheckResult(
         );
       }
     }
-  } else if (cov && typeof cov === "object" && cov.ok === false) {
-    errors.push(
-      `crosscheck action coverage failed (distinct=${cov.distinctCovered ?? 0}, missing=${Array.isArray(cov.missingRequired) ? cov.missingRequired.join(",") : "unknown"})`,
-    );
+  } else if (cov && typeof cov === "object") {
+    if (cov.ok === false) {
+      errors.push(
+        `crosscheck action coverage failed (distinct=${cov.distinctCovered ?? 0}, missing=${Array.isArray(cov.missingRequired) ? cov.missingRequired.join(",") : "unknown"})`,
+      );
+    }
+    if (Array.isArray(cov.missingRequired) && cov.missingRequired.length > 0) {
+      errors.push(
+        `contradictory crosscheck actionCoverage: missingRequired is non-empty (${cov.missingRequired.join(",")})`,
+      );
+    }
+    if (
+      Number.isSafeInteger(cov.requiredTotal) &&
+      cov.requiredTotal > 0 &&
+      Number.isSafeInteger(cov.distinctCovered) &&
+      cov.distinctCovered < cov.requiredTotal &&
+      (!Array.isArray(cov.missingRequired) || cov.missingRequired.length === 0)
+    ) {
+      errors.push(
+        `contradictory crosscheck actionCoverage: distinctCovered=${cov.distinctCovered} < requiredTotal=${cov.requiredTotal}`,
+      );
+    }
   }
   if (Array.isArray(report.failureReasons)) {
     for (const reason of report.failureReasons) {

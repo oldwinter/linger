@@ -68,6 +68,7 @@ ActionStep(e) ==
   \/ (e.action = "ExecBlockUncertainWrite" /\ ExecBlockUncertainWrite)
   \/ (e.action = "ExecPreReviewPass" /\ ExecPreReviewPass)
   \/ (e.action = "ExecReviewCtxCancelled" /\ ExecReviewCtxCancelled)
+  \/ (e.action = "ExecReviewCtxCheckPass" /\ ExecReviewCtxCheckPass)
   \/ (e.action = "ReviewerDispatch" /\ ReviewerDispatch)
   \/ (e.action = "ExecStandardToPostCheck" /\ ExecStandardToPostCheck)
   \/ (e.action = "ReviewResolveDeny" /\ ReviewResolveDeny)
@@ -87,8 +88,10 @@ ActionStep(e) ==
         /\ "committed" \in DOMAIN e
         /\ e.committed \in BOOLEAN
         /\ WriteHttpUncertainWithCommit(e.committed))
-  \/ (e.action = "ReceiptSendHttp" /\ ReceiptSendHttp)
+  \/ (e.action = "ReceiptAcquireGrant" /\ ReceiptAcquireGrant)
   \/ (e.action = "ReceiptSkipInvalidCtxOrGrant" /\ ReceiptSkipInvalidCtxOrGrant)
+  \/ (e.action = "ReceiptAbortCtxBeforeHttp" /\ ReceiptAbortCtxBeforeHttp)
+  \/ (e.action = "ReceiptSendHttp" /\ ReceiptSendHttp)
   \/ (e.action = "ReceiptHttpConfirmed" /\ ReceiptHttpConfirmed)
   \/ (e.action = "ReceiptHttpMismatchOrEmpty" /\ ReceiptHttpMismatchOrEmpty)
   \/ (e.action = "ReceiptHttpTransportError" /\ ReceiptHttpTransportError)

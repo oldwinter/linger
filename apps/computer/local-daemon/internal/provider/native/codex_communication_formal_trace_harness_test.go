@@ -194,6 +194,16 @@ func isHTTPDeniedStatus(code int) bool {
 	}
 }
 
+func isHTTPUncertainStatus(code int, respState string) bool {
+	if isHTTPDeniedStatus(code) || code == http.StatusConflict {
+		return false
+	}
+	if code == http.StatusOK {
+		return respState != "confirmed"
+	}
+	return true
+}
+
 func sendWithin[T any](ch chan<- T, v T, timeout time.Duration) bool {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -657,11 +667,13 @@ func (h *formalTraceHarness) grantExpire() {
 	if !h.useSynctest {
 		h.t.Fatal("grantExpire requires a testing/synctest virtual-clock bubble (zero wall-clock polling)")
 	}
-	// Inside testing/synctest.Test, time.Sleep advances the virtual clock
-	// deterministically past h.expiresAt in 0ms real time.
+	// Inside testing/synctest.Test, waiting on a virtual-clock timer advances
+	// time deterministically past h.expiresAt in 0ms real time (zero wall-clock sleeps).
 	advance := time.Until(h.expiresAt) + time.Second
 	if advance > 0 {
-		time.Sleep(advance)
+		timer := time.NewTimer(advance)
+		defer timer.Stop()
+		<-timer.C
 	}
 	if time.Now().Before(h.expiresAt) {
 		h.t.Fatal("virtual clock failed to advance past token expiry")
