@@ -10,6 +10,7 @@ import {
 } from "./ops-canvas-model";
 import {
   type OpsCanvasTenantSyncStore,
+  OpsCanvasLayoutConflictError,
   computeRawCanvasPersistenceSignature,
   getOpsCanvasTenantSyncStore,
   hasQueryAbandonedRefresh,
@@ -3805,9 +3806,105 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       }),
     ).toBe(baseSig);
 
-    // 2. Sustained 33-event lifecycle `ops-canvas` burst with unchanged topology:
-    //    queued PUT MUST commit promptly after 4 GETs (zero starvation across 33 events)
-    //    and preserve trailing resync after PUT ACKs!
+    // [P3-01] handoffPromptTemplate, pending-run hopCount, node blockedBy/triggers
+    // MUST affect raw persistence signature, while nested endpoint key order MUST NOT!
+    const wireSnapA: OpsCanvasSnapshotResponse = {
+      ...base,
+      handoffWires: [
+        {
+          createdAt: "2026-12-28T10:00:00Z",
+          enabled: true,
+          handoffPromptTemplate: "Prompt A",
+          lastRunReceipt: null,
+          maxHops: 3,
+          pendingRuns: [
+            {
+              hopCount: 1,
+              operationId: "op_1",
+              status: "awaiting_approval",
+              updatedAt: "2026-12-28T10:00:00Z",
+            },
+          ],
+          requireOwnerApproval: true,
+          source: { id: "t1", kind: "task" },
+          target: { id: "r1", kind: "room" },
+          trigger: "on_complete",
+          updatedAt: "2026-12-28T10:00:00Z",
+          wireId: "wire_1",
+        },
+      ],
+      nodes: base.nodes.map((n) =>
+        n.id === "task:t1"
+          ? {
+              ...n,
+              blockedBy: ["task:b1"],
+              triggers: [{ source: "schedule", targetRoomId: "r1" }],
+            }
+          : n,
+      ),
+    };
+    const wireSnapReorderedKeys: OpsCanvasSnapshotResponse = {
+      ...wireSnapA,
+      handoffWires: [
+        {
+          ...wireSnapA.handoffWires![0]!,
+          source: { kind: "task", id: "t1" },
+          target: { kind: "room", id: "r1" },
+        },
+      ],
+    };
+    expect(computeRawCanvasPersistenceSignature(wireSnapA)).toBe(
+      computeRawCanvasPersistenceSignature(wireSnapReorderedKeys),
+    );
+    expect(
+      computeRawCanvasPersistenceSignature({
+        ...wireSnapA,
+        handoffWires: [
+          {
+            ...wireSnapA.handoffWires![0]!,
+            handoffPromptTemplate: "Prompt B",
+          },
+        ],
+      }),
+    ).not.toBe(computeRawCanvasPersistenceSignature(wireSnapA));
+    expect(
+      computeRawCanvasPersistenceSignature({
+        ...wireSnapA,
+        handoffWires: [
+          {
+            ...wireSnapA.handoffWires![0]!,
+            pendingRuns: [
+              {
+                ...wireSnapA.handoffWires![0]!.pendingRuns[0]!,
+                hopCount: 2,
+              },
+            ],
+          },
+        ],
+      }),
+    ).not.toBe(computeRawCanvasPersistenceSignature(wireSnapA));
+    expect(
+      computeRawCanvasPersistenceSignature({
+        ...wireSnapA,
+        nodes: wireSnapA.nodes.map((n) =>
+          n.id === "task:t1" ? { ...n, blockedBy: ["task:b2"] } : n,
+        ),
+      }),
+    ).not.toBe(computeRawCanvasPersistenceSignature(wireSnapA));
+    expect(
+      computeRawCanvasPersistenceSignature({
+        ...wireSnapA,
+        nodes: wireSnapA.nodes.map((n) =>
+          n.id === "task:t1"
+            ? { ...n, triggers: [{ source: "manual", targetRoomId: "r2" }] }
+            : n,
+        ),
+      }),
+    ).not.toBe(computeRawCanvasPersistenceSignature(wireSnapA));
+
+    // 2. [P3-02] Genuine 33-event sustained lifecycle `ops-canvas` burst with
+    //    unchanged topology: BOTH edit #1 (x=950) AND a second queued edit (x=975)
+    //    commit cleanly under 33 continuous invalidations with post-write refresh!
     const queryClient = new QueryClient({
       defaultOptions: { queries: { gcTime: 60_000, retry: false } },
     });
@@ -3822,14 +3919,18 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       (layout: OpsCanvasSnapshotResponse["layout"]) => void
     > = [];
     const getHandlers: Array<{
+      reject: (err: Error) => void;
       resolve: (snap: OpsCanvasSnapshotResponse) => void;
     }> = [];
 
     const mockClient = {
       api: {
         GET: () =>
-          new Promise((resolve) => {
-            getHandlers.push({ resolve: (data) => resolve({ data }) });
+          new Promise((resolve, reject) => {
+            getHandlers.push({
+              reject,
+              resolve: (data) => resolve({ data }),
+            });
           }),
         PUT: (_path: string, opts: { body: unknown }) => {
           const layout = opts.body as OpsCanvasSnapshotResponse["layout"];
@@ -3852,20 +3953,28 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       stageSize: { height: 800, width: 1200 },
     };
 
-    // Start PUT #1, queue PUT #2 behind an armed `ops-canvas` invalidation.
+    // Start PUT #1, queue edit #1 (x=950) behind armed `ops-canvas` invalidation.
     store.recordNodePos("task:t1", 900, 80);
     store.scheduleLayoutPut(ctx);
     await flushMicrotasks();
     expect(putBodies.length).toBe(1);
 
-    store.markPendingResync();
+    let injectedOpsCanvasEvents = 0;
+    const emitOpsCanvasBurst = (count: number) => {
+      for (let k = 0; k < count; k += 1) {
+        store.markPendingResync();
+        injectedOpsCanvasEvents += 1;
+      }
+    };
+
+    emitOpsCanvasBurst(5);
     store.recordNodePos("task:t1", 950, 80);
     store.scheduleLayoutPut(ctx);
     putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-29T10:00:00Z" });
     await flushMicrotasks();
 
-    // Inject continuous lifecycle `ops-canvas` invalidation during EVERY GET:
-    // GET #1..#4 return unchanged topology (only volatile status/revision change).
+    // Inject continuous lifecycle `ops-canvas` invalidations during EVERY GET
+    // (4 GETs x 4 events + 5 initial = 21 events so far):
     const baseAt900: OpsCanvasSnapshotResponse = {
       ...base,
       layout: {
@@ -3879,8 +3988,7 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     for (let i = 0; i < 4; i += 1) {
       expect(getHandlers.length).toBe(i + 1);
       expect(putBodies.length).toBe(1);
-      // Incoming lifecycle `ops-canvas` invalidation arrives during every GET!
-      store.markPendingResync();
+      emitOpsCanvasBurst(4);
       getHandlers[i]!.resolve({
         ...baseAt900,
         generatedAt: `2026-12-29T10:00:0${i + 1}Z`,
@@ -3894,15 +4002,18 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       await flushMicrotasks();
     }
 
-    // After 4 identical authoritative GETs (streak === 3), PUT #2 dispatches immediately!
+    // After 4 identical authoritative GETs (streak === 3), PUT #2 (x=950) dispatches!
     expect(putBodies.length).toBe(2);
     expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(950);
-    // Trailing resync from GET #4 is still preserved and drains after PUT #2 ACKs!
-    expect(store.hasPendingResync()).toBe(true);
+    // Queue second edit (x=975) while PUT #2 is in flight under continued traffic!
+    emitOpsCanvasBurst(4);
+    store.recordNodePos("task:t1", 975, 80);
+    store.scheduleLayoutPut(ctx);
     putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-29T10:00:05Z" });
     await flushMicrotasks();
-    expect(getHandlers.length).toBe(5);
-    getHandlers[4]!.resolve({
+
+    // Post-write refresh + second bounded drain under remaining 8 events (total = 33!):
+    const baseAt950: OpsCanvasSnapshotResponse = {
       ...baseAt900,
       layout: {
         ...baseAt900.layout,
@@ -3911,51 +4022,84 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
           "task:t1": { height: 144, width: 300, x: 950, y: 80 },
         },
       },
-      revision: "rev-r15-trailing-settled",
+    };
+    for (let i = 0; i < 4; i += 1) {
+      expect(getHandlers.length).toBe(5 + i);
+      expect(putBodies.length).toBe(2);
+      emitOpsCanvasBurst(2);
+      getHandlers[4 + i]!.resolve({
+        ...baseAt950,
+        generatedAt: `2026-12-29T10:00:1${i + 1}Z`,
+        revision: `rev-r17-edit2-unchanged-${i + 1}`,
+      });
+      await flushMicrotasks();
+    }
+    expect(injectedOpsCanvasEvents).toBe(33);
+    // Second queued edit (x=975) commits cleanly!
+    expect(putBodies.length).toBe(3);
+    expect(putBodies[2]!.nodes["task:t1"]?.x).toBe(975);
+    putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-29T10:00:20Z" });
+    await flushMicrotasks();
+    // Settle post-write trailing resync cleanly
+    expect(getHandlers.length).toBe(9);
+    getHandlers[8]!.resolve({
+      ...baseAt950,
+      layout: {
+        ...baseAt950.layout,
+        nodes: {
+          ...baseAt950.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 975, y: 80 },
+        },
+      },
+      revision: "rev-r17-trailing-settled",
     });
     await flushMicrotasks();
     expect(store.hasPendingResync()).toBe(false);
 
-    // 3. Mid-stream task re-entry on GET #3 resets streak & preserves saved (140, 90) + grp_saved!
-    store.recordNodePos("task:t1", 960, 80);
-    store.scheduleLayoutPut(ctx);
-    await flushMicrotasks();
-    expect(putBodies.length).toBe(3);
-
-    store.markPendingResync();
+    // 3. [P3-02] Mid-stream task re-entry on GET #4 WITH further `ops-canvas`
+    //    demand arriving during GET #4 genuinely exercises streak reset -> MUST NOT
+    //    trigger bounded escape on GET #4, runs GET #5, and preserves (140, 90) + grp_saved!
     store.recordNodePos("task:t1", 980, 80);
     store.scheduleLayoutPut(ctx);
-    putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-29T10:01:00Z" });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(4);
+
+    store.markPendingResync();
+    store.recordNodePos("task:t1", 990, 80);
+    store.scheduleLayoutPut(ctx);
+    putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-29T10:01:00Z" });
     await flushMicrotasks();
 
-    const baseAt960: OpsCanvasSnapshotResponse = {
+    const baseAt980: OpsCanvasSnapshotResponse = {
       ...baseAt900,
       layout: {
         ...baseAt900.layout,
         nodes: {
           ...baseAt900.layout.nodes,
-          "task:t1": { height: 144, width: 300, x: 960, y: 80 },
+          "task:t1": { height: 144, width: 300, x: 980, y: 80 },
         },
       },
     };
-    // GET #6 & #7 unchanged (streak reaches 1 < 3)
-    for (let i = 0; i < 2; i += 1) {
+    const startIdx = getHandlers.length - 1;
+    // 3 unchanged GETs (streak reaches 2)
+    for (let i = 0; i < 3; i += 1) {
       store.markPendingResync();
-      getHandlers[5 + i]!.resolve({
-        ...baseAt960,
-        revision: `rev-r15-pre-reentry-${i}`,
+      getHandlers[startIdx + i]!.resolve({
+        ...baseAt980,
+        revision: `rev-r17-pre-reentry-${i}`,
       });
       await flushMicrotasks();
     }
-    expect(putBodies.length).toBe(3);
+    expect(putBodies.length).toBe(4);
 
-    // GET #8 brings back reopened `task:t_reopened` at (140, 90) inside `grp_saved`!
+    // 4th GET brings back reopened `task:t_reopened` at (140, 90) inside `grp_saved`
+    // WHILE another `ops-canvas` invalidation arrives -> streak MUST reset to 0 (no escape!).
     const reopenedSnap: OpsCanvasSnapshotResponse = {
-      ...baseAt960,
+      ...baseAt980,
       layout: {
-        ...baseAt960.layout,
+        ...baseAt980.layout,
         groups: [
-          ...baseAt960.layout.groups,
+          ...baseAt980.layout.groups,
           {
             height: 260,
             id: "grp_saved",
@@ -3967,12 +4111,12 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
           },
         ],
         nodes: {
-          ...baseAt960.layout.nodes,
+          ...baseAt980.layout.nodes,
           "task:t_reopened": { height: 144, width: 300, x: 140, y: 90 },
         },
       },
       nodes: [
-        ...baseAt960.nodes,
+        ...baseAt980.nodes,
         {
           blockedBy: [],
           id: "task:t_reopened",
@@ -3985,22 +4129,598 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
           updatedAt: "2026-12-29T10:01:05Z",
         },
       ],
-      revision: "rev-r15-reentered",
+      revision: "rev-r17-reentered",
     };
-    getHandlers[7]!.resolve(reopenedSnap);
+    store.markPendingResync();
+    getHandlers[startIdx + 3]!.resolve(reopenedSnap);
     await flushMicrotasks();
-
+    // Streak reset prevented escape -> PUT #5 has NOT fired yet; GET #5 is in flight!
     expect(putBodies.length).toBe(4);
-    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(980);
-    expect(putBodies[3]!.nodes["task:t_reopened"]).toMatchObject({
+    expect(getHandlers.length).toBe(startIdx + 5);
+
+    // GET #5 settles cleanly -> PUT #5 commits preserving (140, 90) & grp_saved!
+    getHandlers[startIdx + 4]!.resolve({
+      ...reopenedSnap,
+      revision: "rev-r17-reentered-confirmed",
+    });
+    await flushMicrotasks();
+    expect(putBodies.length).toBe(5);
+    expect(putBodies[4]!.nodes["task:t1"]?.x).toBe(990);
+    expect(putBodies[4]!.nodes["task:t_reopened"]).toMatchObject({
       x: 140,
       y: 90,
     });
     expect(
-      putBodies[3]!.groups.find((g) => g.id === "grp_saved")?.nodeIds,
+      putBodies[4]!.groups.find((g) => g.id === "grp_saved")?.nodeIds,
     ).toContain("task:t_reopened");
-    putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-29T10:01:06Z" });
+    putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-29T10:01:06Z" });
     await flushMicrotasks();
     unsub();
+  });
+
+  it("[R17: P2-01, P2-02, P2-03, P3-02, P3-03] enforces 409 rebase, non-bypassable stream.resync, writeEpoch-bound single-point streak, post-ACK refresh gate, in-streak 500 guard, and payload-validation trailing resync", async () => {
+    const makeBase = (): OpsCanvasSnapshotResponse => ({
+      conflicts: [],
+      edges: [],
+      generatedAt: "2026-12-29T12:00:00Z",
+      layout: {
+        groups: [
+          {
+            height: 260,
+            id: "grp_zone",
+            label: "Zone",
+            nodeIds: ["task:t1"],
+            width: 440,
+            x: 40,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "task:t1": { height: 144, width: 300, x: 100, y: 80 },
+        },
+        updatedAt: "2026-12-29T12:00:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "working",
+          summary: "Task 1",
+          taskId: "t1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-29T12:00:00Z",
+        },
+      ],
+      queueRules: [],
+      revision: "rev-r17-base",
+      zones: [],
+    });
+
+    // === Case A [P2-01]: Conditional PUT 409 Conflict -> automatic rebase onto remote 580 AND late task re-entry ===
+    {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r17_409_rebase";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeBase();
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: "tok_440",
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      const sentPutBodies: Array<Record<string, unknown>> = [];
+      const putQueue: Array<{
+        reject: (err: unknown) => void;
+        resolve: (res: {
+          data: OpsCanvasSnapshotResponse["layout"];
+          response?: Response;
+        }) => void;
+      }> = [];
+      const getQueue: Array<{
+        resolve: (res: {
+          data: OpsCanvasSnapshotResponse;
+          response?: Response;
+        }) => void;
+      }> = [];
+      const errors: Array<{ code: string }> = [];
+
+      const client = {
+        api: {
+          GET: () =>
+            new Promise((resolve) => {
+              getQueue.push({ resolve });
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            sentPutBodies.push(opts.body as Record<string, unknown>);
+            return new Promise((resolve, reject) => {
+              putQueue.push({ reject, resolve });
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      // Drag task:t1 -> 950; PUT #1 carries expectedConcurrencyToken: "tok_440"
+      store.recordNodePos("task:t1", 950, 80);
+      store.scheduleLayoutPut(ctx);
+      await flushMicrotasks();
+      expect(sentPutBodies.length).toBe(1);
+      expect(sentPutBodies[0]!.expectedConcurrencyToken).toBe("tok_440");
+
+      // Server rejects PUT #1 with 409 OPS_CANVAS_LAYOUT_CONFLICT (remote changed grp_zone width 440 -> 580!)
+      putQueue[0]!.reject(new OpsCanvasLayoutConflictError());
+      await flushMicrotasks();
+      expect(errors.length).toBe(0);
+      expect(getQueue.length).toBe(1);
+      // Even if SSE arrives during rebase GET, bounded escape CANNOT bypass 409 rebase!
+      store.markPendingResync();
+
+      const snap580: OpsCanvasSnapshotResponse = {
+        ...base,
+        layout: {
+          ...base.layout,
+          groups: [
+            { ...base.layout.groups[0]!, width: 580 },
+            {
+              height: 260,
+              id: "grp_saved",
+              label: "Saved Group",
+              nodeIds: ["task:t_reopened"],
+              width: 360,
+              x: 80,
+              y: 40,
+            },
+          ],
+          nodes: {
+            ...base.layout.nodes,
+            "task:t_reopened": { height: 144, width: 300, x: 140, y: 90 },
+          },
+        },
+        nodes: [
+          ...base.nodes,
+          {
+            blockedBy: [],
+            id: "task:t_reopened",
+            kind: "task",
+            status: "working",
+            summary: "Reopened task",
+            taskId: "t_reopened",
+            title: "Reopened",
+            triggers: [],
+            updatedAt: "2026-12-29T12:01:00Z",
+          },
+        ],
+        revision: "rev-r17-580-reentered",
+      };
+      getQueue[0]!.resolve({
+        data: snap580,
+        response: new Response(null, { headers: { ETag: '"tok_580"' } }),
+      });
+      await flushMicrotasks();
+      // Settle trailing resync that arrived during rebase GET
+      expect(getQueue.length).toBe(2);
+      getQueue[1]!.resolve({
+        data: snap580,
+        response: new Response(null, { headers: { ETag: '"tok_580"' } }),
+      });
+      await flushMicrotasks();
+
+      // Rebased PUT #2 fires with fresh token "tok_580", preserving 950 + 580 + (140, 90) + grp_saved!
+      expect(sentPutBodies.length).toBe(2);
+      expect(sentPutBodies[1]!.expectedConcurrencyToken).toBe("tok_580");
+      const rebasedLayout =
+        sentPutBodies[1]! as unknown as OpsCanvasSnapshotResponse["layout"];
+      expect(rebasedLayout.nodes["task:t1"]?.x).toBe(950);
+      expect(rebasedLayout.nodes["task:t_reopened"]).toMatchObject({
+        x: 140,
+        y: 90,
+      });
+      expect(rebasedLayout.groups.find((g) => g.id === "grp_zone")?.width).toBe(
+        580,
+      );
+      expect(
+        rebasedLayout.groups.find((g) => g.id === "grp_saved")?.nodeIds,
+      ).toContain("task:t_reopened");
+
+      putQueue[1]!.resolve({
+        data: { ...rebasedLayout, updatedAt: "2026-12-29T12:01:05Z" },
+        response: new Response(null, { headers: { ETag: '"tok_after_put2"' } }),
+      });
+      await flushMicrotasks();
+      expect(errors.length).toBe(0);
+      expect(store.getLastAcceptedConcurrencyToken()).toBe("tok_after_put2");
+      unsub();
+    }
+
+    // === Case B [P2-01 + P3-02]: Non-bypassable stream.resync AND in-streak HTTP 500 guard ===
+    {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r17_transport_and_500";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeBase();
+      commitAuthoritativeGet(store, qc, key, base);
+
+      const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+      const getQueue: Array<{
+        reject: (err: Error) => void;
+        resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      }> = [];
+      const client = {
+        api: {
+          GET: () =>
+            new Promise((resolve, reject) => {
+              getQueue.push({
+                reject,
+                resolve: (data) => resolve({ data }),
+              });
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            putBodies.push(opts.body as OpsCanvasSnapshotResponse["layout"]);
+            return Promise.resolve({
+              data: {
+                ...(opts.body as OpsCanvasSnapshotResponse["layout"]),
+                updatedAt: "2026-12-29T12:02:00Z",
+              },
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: () => {},
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      store.markPendingResync();
+      store.recordNodePos("task:t1", 920, 80);
+      store.scheduleLayoutPut(ctx);
+      await flushMicrotasks();
+
+      // 3 identical GETs (streak reaches 2)
+      for (let i = 0; i < 3; i += 1) {
+        store.markPendingResync();
+        getQueue[i]!.resolve({ ...base, revision: `rev-pre-tr-${i}` });
+        await flushMicrotasks();
+      }
+      expect(putBodies.length).toBe(0);
+
+      // Transport resync (`stream.resync`) arrives while GET #4 is in flight ->
+      // GET #4 MUST NOT escape via bounded forward-progress!
+      store.markTransportResync();
+      getQueue[3]!.resolve({ ...base, revision: "rev-during-tr" });
+      await flushMicrotasks();
+      expect(putBodies.length).toBe(0);
+      expect(getQueue.length).toBe(5);
+
+      // In-streak HTTP 500 failure on GET #5 -> blocks writes cleanly (0 premature PUTs)!
+      getQueue[4]!.reject(new Error("HTTP 500 in streak"));
+      await flushMicrotasks();
+      expect(putBodies.length).toBe(0);
+      expect(store.isBlockedByResyncFailure()).toBe(true);
+
+      // Fresh authoritative GET succeeds -> clears block and commits PUT!
+      commitAuthoritativeGet(store, qc, key, {
+        ...base,
+        revision: "rev-recovered-after-500",
+      });
+      await flushMicrotasks();
+      expect(store.isBlockedByResyncFailure()).toBe(false);
+      expect(putBodies.length).toBe(1);
+      expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(920);
+      unsub();
+    }
+
+    // === Case C [P2-02]: Single-point streak strictly bound to writeEpoch (S, S, S, T, S + advanceWriteEpoch + stale-writeEpoch) ===
+    {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r17_p202_epoch_streak";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeBase();
+      commitAuthoritativeGet(store, qc, key, base);
+
+      const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+      const getQueue: Array<{
+        resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      }> = [];
+      const client = {
+        api: {
+          GET: () =>
+            new Promise((resolve) => {
+              getQueue.push({ resolve: (data) => resolve({ data }) });
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            putBodies.push(opts.body as OpsCanvasSnapshotResponse["layout"]);
+            return Promise.resolve({
+              data: {
+                ...(opts.body as OpsCanvasSnapshotResponse["layout"]),
+                updatedAt: "2026-12-29T12:03:00Z",
+              },
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: () => {},
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      store.markPendingResync();
+      store.recordNodePos("task:t1", 930, 80);
+      store.scheduleLayoutPut(ctx);
+      await flushMicrotasks();
+
+      // 3 identical S GETs (streak = 2)
+      for (let i = 0; i < 3; i += 1) {
+        store.markPendingResync();
+        getQueue[i]!.resolve({ ...base, revision: `rev-p202-s-${i}` });
+        await flushMicrotasks();
+      }
+      expect(putBodies.length).toBe(0);
+
+      // Overlapping authoritative GET accepts changed signature T (width=580)
+      // while direct drain GET #4 is still in flight -> breaks S, S, S, T, S!
+      const snapT: OpsCanvasSnapshotResponse = {
+        ...base,
+        layout: {
+          ...base.layout,
+          groups: [{ ...base.layout.groups[0]!, width: 580 }],
+        },
+        revision: "rev-p202-T",
+      };
+      const overlapTokens = store.beginAuthoritativeSnapshotFetch();
+      store.markPendingResync();
+      const normT = store.ingestAuthoritativeSnapshot(snapT, overlapTokens);
+      qc.setQueryData(key, normT);
+      store.endAuthoritativeSnapshotFetch(overlapTokens.fetchEpoch);
+      // Direct drain GET #4 resolves late (superseded)
+      getQueue[3]!.resolve({ ...base, revision: "rev-p202-s-superseded" });
+      await flushMicrotasks();
+      expect(putBodies.length).toBe(0);
+
+      // GET #5 returns S again -> sequence was S, S, S, T, S -> MUST NOT escape!
+      store.markPendingResync();
+      getQueue[4]!.resolve({ ...base, revision: "rev-p202-s-after-T" });
+      await flushMicrotasks();
+      expect(putBodies.length).toBe(0);
+
+      // Independent advanceWriteEpoch() mid-streak ALSO resets streak, and a
+      // stale-write-epoch GET must NEVER increment the new writeEpoch's streak!
+      const staleTok = store.beginAuthoritativeSnapshotFetch();
+      store.advanceWriteEpoch(base.layout);
+      store.markPendingResync();
+      store.ingestAuthoritativeSnapshot(base, staleTok);
+      store.endAuthoritativeSnapshotFetch(staleTok.fetchEpoch);
+      getQueue[5]!.resolve({ ...base, revision: "rev-p202-after-epoch-1" });
+      await flushMicrotasks();
+      expect(putBodies.length).toBe(0);
+
+      // Now settle cleanly with no further invalidation -> PUT commits!
+      getQueue[6]!.resolve({ ...base, revision: "rev-p202-final" });
+      await flushMicrotasks();
+      expect(putBodies.length).toBe(1);
+      expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(930);
+      unsub();
+    }
+
+    // === Case D [P2-03]: Visibility GET completing BEFORE bounded PUT #1 ACKs MUST NOT satisfy post-write refresh gate for edit #2! ===
+    {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r17_p203_post_ack_gate";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeBase();
+      commitAuthoritativeGet(store, qc, key, base);
+
+      const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+      const putResolvers: Array<
+        (layout: OpsCanvasSnapshotResponse["layout"]) => void
+      > = [];
+      const getQueue: Array<{
+        resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      }> = [];
+      const client = {
+        api: {
+          GET: () =>
+            new Promise((resolve) => {
+              getQueue.push({ resolve: (data) => resolve({ data }) });
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            putBodies.push(opts.body as OpsCanvasSnapshotResponse["layout"]);
+            return new Promise((resolve) => {
+              putResolvers.push((data) => resolve({ data }));
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: () => {},
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      // Trigger bounded forward-progress escape for PUT #1 (x=940)
+      store.markPendingResync();
+      store.recordNodePos("task:t1", 940, 80);
+      store.scheduleLayoutPut(ctx);
+      await flushMicrotasks();
+      for (let i = 0; i < 4; i += 1) {
+        store.markPendingResync();
+        getQueue[i]!.resolve({ ...base, revision: `rev-p203-escape-${i}` });
+        await flushMicrotasks();
+      }
+      expect(putBodies.length).toBe(1);
+
+      // While bounded PUT #1 is in flight, an SSE arrives AND an unrelated
+      // visibility-triggered GET starts & completes BEFORE PUT #1 ACKs!
+      store.markPendingResync();
+      const visTok = store.beginAuthoritativeSnapshotFetch();
+      const visNorm = store.ingestAuthoritativeSnapshot(
+        { ...base, revision: "rev-p203-visibility-before-ack" },
+        visTok,
+      );
+      qc.setQueryData(key, visNorm);
+      store.endAuthoritativeSnapshotFetch(visTok.fetchEpoch);
+
+      // Queue edit #2 (x=960) and ACK PUT #1 -> PUT #2 MUST NOT fire before a
+      // fresh GET started STRICTLY AFTER PUT #1 ACK completes!
+      store.recordNodePos("task:t1", 960, 80);
+      store.scheduleLayoutPut(ctx);
+      putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-29T12:04:00Z" });
+      await flushMicrotasks();
+
+      expect(putBodies.length).toBe(1);
+      expect(getQueue.length).toBe(5);
+      expect(store.hasPendingPostWriteRefresh()).toBe(true);
+
+      // Post-ACK GET #5 completes -> satisfies gate and dispatches PUT #2!
+      getQueue[4]!.resolve({
+        ...base,
+        layout: {
+          ...base.layout,
+          nodes: {
+            "task:t1": { height: 144, width: 300, x: 940, y: 80 },
+          },
+        },
+        revision: "rev-p203-post-ack-fresh",
+      });
+      await flushMicrotasks();
+      expect(store.hasPendingPostWriteRefresh()).toBe(false);
+      expect(putBodies.length).toBe(2);
+      expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(960);
+      putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-29T12:04:05Z" });
+      await flushMicrotasks();
+      unsub();
+    }
+
+    // === Case E [P3-03]: Payload-validation early return after bounded escape MUST resume trailing resync ===
+    {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r17_p303_payload_validation_resync";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeBase();
+      // Create >200 groups so prepareLayoutUpdatePayload fails layout limit check
+      const oversizedSnap: OpsCanvasSnapshotResponse = {
+        ...base,
+        layout: {
+          ...base.layout,
+          groups: Array.from({ length: 205 }, (_, i) => ({
+            height: 200,
+            id: `grp_limit_${i}`,
+            label: `Group ${i}`,
+            nodeIds: [],
+            width: 240,
+            x: i * 10,
+            y: 40,
+          })),
+        },
+      };
+      commitAuthoritativeGet(store, qc, key, oversizedSnap);
+
+      const getQueue: Array<{
+        resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      }> = [];
+      const errors: Array<{ code: string }> = [];
+      let putCalls = 0;
+      const client = {
+        api: {
+          GET: () =>
+            new Promise((resolve) => {
+              getQueue.push({ resolve: (data) => resolve({ data }) });
+            }),
+          PUT: () => {
+            putCalls += 1;
+            return Promise.resolve({ data: base.layout });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      store.markPendingResync();
+      store.recordNodePos("task:t1", 910, 80);
+      store.scheduleLayoutPut(ctx);
+      await flushMicrotasks();
+      for (let i = 0; i < 4; i += 1) {
+        store.markPendingResync();
+        getQueue[i]!.resolve({
+          ...oversizedSnap,
+          revision: `rev-p303-escape-${i}`,
+        });
+        await flushMicrotasks();
+      }
+      // Payload validation returned early (0 PUTs, limit error reported) AND
+      // trailing resync GET #5 was automatically scheduled instead of stranded!
+      expect(putCalls).toBe(0);
+      expect(errors.map((e) => e.code)).toContain(
+        "OPS_CANVAS_LAYOUT_LIMIT_EXCEEDED",
+      );
+      expect(getQueue.length).toBe(5);
+      getQueue[4]!.resolve({
+        ...base,
+        revision: "rev-p303-trailing-drained",
+      });
+      await flushMicrotasks();
+      expect(store.hasPendingResync()).toBe(false);
+      unsub();
+    }
   });
 });

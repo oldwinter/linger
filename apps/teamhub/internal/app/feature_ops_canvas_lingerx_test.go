@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
@@ -553,5 +555,321 @@ func TestOpsCanvasSettlementClassificationWithPopulatedFixtures(t *testing.T) {
 	}
 	if !seenResources[realtime.InvalidateWorkItems] || !seenResources[realtime.InvalidateOpsCanvas] {
 		t.Fatalf("missing expected distinct resources in SSE frames: %+v", seenResources)
+	}
+}
+
+// TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace proves [P2-01]:
+//  1. GET /snapshot emits a strong CORS-exposed ETag concurrency token.
+//  2. Matching expectedConcurrencyToken in JSON body saves layout (200 OK) and rotates ETag.
+//  3. Pure work-item status ticks (in_progress -> waiting) on already-visible nodes keep ETag
+//     identical so conditional PUT with the original token still succeeds (200 OK).
+//  4. Concurrent remote layout change (width 440 -> 580) causes stale token PUTs (both JSON body
+//     expectedConcurrencyToken and If-Match header) to fail 409 OPS_CANVAS_LAYOUT_CONFLICT with
+//     fresh ETag while leaving width 580 untouched.
+//  5. Late task re-entry (aged-out >30m task with saved geometry (140, 90) & grp_saved reappearing)
+//     causes stale pre-reentry token PUT to fail 409 and preserves saved (140, 90) & grp_saved.
+//  6. Omitted token preserves backward-compatible unconditional 200 OK save.
+//  7. Concurrent conditional PUT goroutines sharing a starting token serialize cleanly under -race:
+//     exactly 1 succeeds (200 OK) and competitors receive 409 Conflict.
+func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T) {
+	t.Parallel()
+
+	baseTime := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	var curNowUnix atomic.Int64
+	curNowUnix.Store(baseTime.Unix())
+	nowFn := func() time.Time { return time.Unix(curNowUnix.Load(), 0).UTC() }
+
+	reader := &audienceScopedOpsCanvasReader{
+		byActor: map[string]opscanvas.RawState{
+			"ten_occ": {
+				Rooms: []opscanvas.RoomRecord{
+					{ID: "room_1", Name: "Ops Room", UpdatedAt: baseTime},
+				},
+				Tasks: []opscanvas.TaskRecord{
+					{
+						ID:           "t_live",
+						Title:        "Visible Task",
+						OriginRoomID: "room_1",
+						State:        "in_progress",
+						UpdatedAt:    baseTime,
+					},
+					{
+						ID:           "t_reopened",
+						Title:        "Aged Out Task",
+						OriginRoomID: "room_1",
+						State:        "resolved",
+						UpdatedAt:    baseTime.Add(-45 * time.Minute),
+					},
+				},
+			},
+		},
+		done: map[string]bool{},
+	}
+
+	dataRoot := t.TempDir()
+	a := &App{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		broker: realtime.NewBroker(32),
+	}
+	baseSvc := opscanvas.New(opscanvas.Config{
+		Reader:         reader,
+		DataRoot:       dataRoot,
+		EventPublisher: a.publishOpsCanvasInvalidation,
+		Logger:         a.logger,
+		Now:            nowFn,
+	})
+	a.opsCanvas = baseSvc
+	a.attachOpsCanvasTracker(dataRoot, nowFn)
+
+	session := localAiTestSessionFor("acc_occ", "human_occ", "ten_occ")
+	params := gin.Params{{Key: "tenantId", Value: "ten_occ"}}
+
+	doGet := func() (int, string, map[string]any) {
+		c, rec := opsCanvasTestContext(http.MethodGet, "/v0/tenants/ten_occ/ops-canvas/snapshot", nil, params, session)
+		a.getOpsCanvasSnapshot(c)
+		var decoded map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
+		return rec.Code, rec.Header().Get("ETag"), decoded
+	}
+
+	doPut := func(body map[string]any, ifMatch string) (int, string, map[string]any) {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal put body: %v", err)
+		}
+		c, rec := opsCanvasTestContext(http.MethodPut, "/v0/tenants/ten_occ/ops-canvas/layout", raw, params, session)
+		if ifMatch != "" {
+			c.Request.Header.Set("If-Match", ifMatch)
+		}
+		a.putOpsCanvasLayout(c)
+		var decoded map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
+		return rec.Code, rec.Header().Get("ETag"), decoded
+	}
+
+	// Seed initial layout including saved geometry for aged-out t_reopened + grp_saved + grp_zone(width 440).
+	code, etag0, _ := doGet()
+	if code != http.StatusOK || etag0 == "" {
+		t.Fatalf("initial GET expected 200 + ETag, got status=%d etag=%q", code, etag0)
+	}
+	tok0 := parseOpsCanvasConcurrencyToken(etag0)
+	if tok0 == "" {
+		t.Fatalf("expected non-empty parsed ETag token from %q", etag0)
+	}
+
+	initialBody := map[string]any{
+		"version":                  1,
+		"viewMode":                 "topology",
+		"expectedConcurrencyToken": tok0,
+		"nodes": map[string]any{
+			"task:t_live":     map[string]any{"x": 100, "y": 80, "width": 300, "height": 144},
+			"task:t_reopened": map[string]any{"x": 140, "y": 90, "width": 300, "height": 144},
+		},
+		"groups": []any{
+			map[string]any{"id": "grp_zone", "label": "Zone", "x": 40, "y": 40, "width": 440, "height": 260, "nodeIds": []string{"room:room_1"}},
+			map[string]any{"id": "grp_saved", "label": "Saved", "x": 80, "y": 40, "width": 360, "height": 260, "nodeIds": []string{"task:t_reopened"}},
+		},
+	}
+	code, etag1, _ := doPut(initialBody, "")
+	if code != http.StatusOK || etag1 == "" || etag1 == etag0 {
+		t.Fatalf("matching conditional PUT expected 200 + rotated ETag, got status=%d etag1=%q etag0=%q", code, etag1, etag0)
+	}
+	tok1 := parseOpsCanvasConcurrencyToken(etag1)
+
+	// 2. Pure status tick on already-visible t_live MUST keep ETag identical & allow PUT with tok1!
+	reader.mu.Lock()
+	rawState := reader.byActor["ten_occ"]
+	rawState.Tasks[0].State = "waiting"
+	rawState.Tasks[0].UpdatedAt = baseTime.Add(5 * time.Second)
+	reader.byActor["ten_occ"] = rawState
+	reader.mu.Unlock()
+
+	_, etagAfterTick, _ := doGet()
+	if etagAfterTick != etag1 {
+		t.Fatalf("pure status tick must not change concurrency ETag: before=%q after=%q", etag1, etagAfterTick)
+	}
+	tickPutBody := map[string]any{
+		"version":                  1,
+		"viewMode":                 "topology",
+		"expectedConcurrencyToken": tok1,
+		"nodes": map[string]any{
+			"task:t_live":     map[string]any{"x": 200, "y": 80, "width": 300, "height": 144},
+			"task:t_reopened": map[string]any{"x": 140, "y": 90, "width": 300, "height": 144},
+		},
+		"groups": initialBody["groups"],
+	}
+	code, etag2, _ := doPut(tickPutBody, "")
+	if code != http.StatusOK || etag2 == "" {
+		t.Fatalf("conditional PUT after pure status tick expected 200, got status=%d etag=%q", code, etag2)
+	}
+	tok2 := parseOpsCanvasConcurrencyToken(etag2)
+
+	// 3. Remote client updates grp_zone width 440 -> 580; stale tok2 PUT MUST fail 409 & preserve 580!
+	remoteBody := map[string]any{
+		"version":                  1,
+		"viewMode":                 "topology",
+		"expectedConcurrencyToken": tok2,
+		"nodes":                    tickPutBody["nodes"],
+		"groups": []any{
+			map[string]any{"id": "grp_zone", "label": "Zone", "x": 40, "y": 40, "width": 580, "height": 260, "nodeIds": []string{"room:room_1"}},
+			map[string]any{"id": "grp_saved", "label": "Saved", "x": 80, "y": 40, "width": 360, "height": 260, "nodeIds": []string{"task:t_reopened"}},
+		},
+	}
+	code, etag580, _ := doPut(remoteBody, "")
+	if code != http.StatusOK || etag580 == "" {
+		t.Fatalf("remote 580 PUT expected 200, got status=%d", code)
+	}
+
+	staleBody := map[string]any{
+		"version":                  1,
+		"viewMode":                 "topology",
+		"expectedConcurrencyToken": tok2,
+		"nodes": map[string]any{
+			"task:t_live": map[string]any{"x": 950, "y": 80, "width": 300, "height": 144},
+		},
+		"groups": []any{
+			map[string]any{"id": "grp_zone", "label": "Zone", "x": 40, "y": 40, "width": 440, "height": 260, "nodeIds": []string{"room:room_1"}},
+		},
+	}
+	code, conflictETag, conflictResp := doPut(staleBody, "")
+	if code != http.StatusConflict {
+		t.Fatalf("stale tok2 JSON-body PUT expected 409 Conflict, got %d body=%+v", code, conflictResp)
+	}
+	if conflictETag != etag580 {
+		t.Fatalf("409 response ETag mismatch: got %q want %q", conflictETag, etag580)
+	}
+	errObj, _ := conflictResp["error"].(map[string]any)
+	if errObj["code"] != "OPS_CANVAS_LAYOUT_CONFLICT" {
+		t.Fatalf("409 response error code mismatch: got %+v", conflictResp)
+	}
+
+	// Same stale token via If-Match header also returns 409 Conflict!
+	delete(staleBody, "expectedConcurrencyToken")
+	code, conflictHeaderETag, _ := doPut(staleBody, etag2)
+	if code != http.StatusConflict || conflictHeaderETag != etag580 {
+		t.Fatalf("stale If-Match PUT expected 409 + fresh ETag, got status=%d etag=%q", code, conflictHeaderETag)
+	}
+
+	// Mismatched If-Match vs expectedConcurrencyToken returns 400 INVALID_REQUEST!
+	staleBody["expectedConcurrencyToken"] = tok2
+	code, _, _ = doPut(staleBody, etag580)
+	if code != http.StatusBadRequest {
+		t.Fatalf("mismatched If-Match vs body token expected 400, got %d", code)
+	}
+
+	// Confirm remote width 580 and grp_saved were NEVER overwritten!
+	snapAfter409, err := a.opsCanvas.GetSnapshot(context.Background(), opscanvas.Scope{TenantID: "ten_occ", AccountID: "acc_occ", HumanActorID: "human_occ"})
+	if err != nil {
+		t.Fatalf("GetSnapshot after 409: %v", err)
+	}
+	var gotZoneWidth float64
+	for _, g := range snapAfter409.Layout.Groups {
+		if g.ID == "grp_zone" {
+			gotZoneWidth = g.Width
+		}
+	}
+	if gotZoneWidth != 580 {
+		t.Fatalf("409 stale PUT overwrote remote grp_zone width: got %v want 580", gotZoneWidth)
+	}
+
+	// 4. Late task re-entry: t_reopened reopens -> token changes -> stale pre-reentry tok580 PUT fails 409
+	//    and preserves saved (140, 90) & grp_saved!
+	tok580 := parseOpsCanvasConcurrencyToken(etag580)
+	reader.mu.Lock()
+	rawState = reader.byActor["ten_occ"]
+	rawState.Tasks[1].State = "in_progress"
+	rawState.Tasks[1].UpdatedAt = baseTime.Add(1 * time.Minute)
+	reader.byActor["ten_occ"] = rawState
+	reader.mu.Unlock()
+
+	_, etagReentered, _ := doGet()
+	if etagReentered == etag580 {
+		t.Fatalf("late task re-entry must change concurrency ETag: both=%q", etagReentered)
+	}
+	reentryStaleBody := map[string]any{
+		"version":                  1,
+		"viewMode":                 "topology",
+		"expectedConcurrencyToken": tok580,
+		"nodes": map[string]any{
+			"task:t_live": map[string]any{"x": 999, "y": 80, "width": 300, "height": 144},
+		},
+		"groups": []any{
+			map[string]any{"id": "grp_zone", "label": "Zone", "x": 40, "y": 40, "width": 580, "height": 260, "nodeIds": []string{"room:room_1"}},
+		},
+	}
+	code, reentryConflictETag, _ := doPut(reentryStaleBody, "")
+	if code != http.StatusConflict || reentryConflictETag != etagReentered {
+		t.Fatalf("stale pre-reentry PUT expected 409 + fresh reentered ETag, got status=%d etag=%q want=%q",
+			code, reentryConflictETag, etagReentered)
+	}
+	snapAfterReentry409, err := a.opsCanvas.GetSnapshot(context.Background(), opscanvas.Scope{TenantID: "ten_occ", AccountID: "acc_occ", HumanActorID: "human_occ"})
+	if err != nil {
+		t.Fatalf("GetSnapshot after re-entry 409: %v", err)
+	}
+	savedReopenedGeom, ok := snapAfterReentry409.Layout.Nodes["task:t_reopened"]
+	if !ok || savedReopenedGeom.X != 140 || savedReopenedGeom.Y != 90 {
+		t.Fatalf("re-entry 409 lost saved task:t_reopened geometry: %+v", savedReopenedGeom)
+	}
+	hasSavedGroup := false
+	for _, g := range snapAfterReentry409.Layout.Groups {
+		if g.ID == "grp_saved" {
+			hasSavedGroup = true
+		}
+	}
+	if !hasSavedGroup {
+		t.Fatalf("re-entry 409 lost grp_saved: %+v", snapAfterReentry409.Layout.Groups)
+	}
+
+	// 5. Omitted token (no expectedConcurrencyToken and no If-Match) stays backward-compatible 200 OK!
+	uncondBody := map[string]any{
+		"version":  1,
+		"viewMode": "topology",
+		"nodes": map[string]any{
+			"task:t_live":     map[string]any{"x": 250, "y": 80, "width": 300, "height": 144},
+			"task:t_reopened": map[string]any{"x": 140, "y": 90, "width": 300, "height": 144},
+		},
+		"groups": remoteBody["groups"],
+	}
+	code, etagUncond, _ := doPut(uncondBody, "")
+	if code != http.StatusOK || etagUncond == "" {
+		t.Fatalf("backward-compatible unconditional PUT expected 200 + ETag, got status=%d etag=%q", code, etagUncond)
+	}
+
+	// 6. Concurrent conditional PUT race: 4 goroutines race on the exact same starting token ->
+	//    exactly 1 succeeds (200 OK) and 3 receive 409 Conflict with zero data races.
+	sharedTok := parseOpsCanvasConcurrencyToken(etagUncond)
+	var okCount atomic.Int32
+	var conflictCount atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i += 1 {
+		idx := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			raceBody := map[string]any{
+				"version":                  1,
+				"viewMode":                 "topology",
+				"expectedConcurrencyToken": sharedTok,
+				"nodes": map[string]any{
+					"task:t_live":     map[string]any{"x": 300 + idx*10, "y": 80, "width": 300, "height": 144},
+					"task:t_reopened": map[string]any{"x": 140, "y": 90, "width": 300, "height": 144},
+				},
+				"groups": remoteBody["groups"],
+			}
+			st, _, _ := doPut(raceBody, "")
+			switch st {
+			case http.StatusOK:
+				okCount.Add(1)
+			case http.StatusConflict:
+				conflictCount.Add(1)
+			default:
+				t.Errorf("concurrent conditional PUT unexpected status %d", st)
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount.Load() != 1 || conflictCount.Load() != 3 {
+		t.Fatalf("concurrent conditional PUT race expected 1x200 + 3x409, got ok=%d conflict=%d",
+			okCount.Load(), conflictCount.Load())
 	}
 }

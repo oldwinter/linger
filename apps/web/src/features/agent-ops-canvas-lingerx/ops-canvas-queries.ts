@@ -31,6 +31,7 @@ import {
   sanitizeDetailReason,
 } from "./ops-canvas-model";
 import {
+  extractOpsCanvasETag,
   getOpsCanvasTenantSyncStore,
   hasQueryAbandonedRefresh,
   normalizeOpsCanvasSnapshot,
@@ -155,9 +156,13 @@ function handleTenantSseSignal(
   const category = classifyOpsCanvasSignal(signal, tenantId);
   if (category === "none") return;
 
-  if (category === "layout-critical") {
+  if (category === "transport-resync" || category === "layout-critical") {
     const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-    store.markPendingResync();
+    if (category === "transport-resync") {
+      store.markTransportResync();
+    } else {
+      store.markPendingResync();
+    }
     if (store.isQueueBusy()) {
       return;
     }
@@ -218,7 +223,11 @@ const OPS_CANVAS_STATUS_ONLY_RESOURCES = new Set<string>([
   "directory",
 ]);
 
-type OpsCanvasSignalCategory = "none" | "layout-critical" | "status-only";
+type OpsCanvasSignalCategory =
+  | "none"
+  | "transport-resync"
+  | "layout-critical"
+  | "status-only";
 
 function isExplicitStatusScopedOpsCanvasHint(
   hint: Extract<TeamHubEventSignal, { type: "resource.invalidated" }>["hint"],
@@ -236,7 +245,7 @@ function classifyOpsCanvasSignal(
   tenantId: string,
 ): OpsCanvasSignalCategory {
   if (signal.type === "stream.resync" || signal.type === "room.resync") {
-    return "layout-critical";
+    return "transport-resync";
   }
   if (signal.type === "room.event") {
     const kind = signal.event.event_type;
@@ -311,12 +320,15 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
       const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
       const fetchTokens = store.beginAuthoritativeSnapshotFetch();
       try {
-        const raw = await teamHubData(
-          runtime.client.api.GET("/v0/tenants/{tenantId}/ops-canvas/snapshot", {
+        const res = await runtime.client.api.GET(
+          "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+          {
             params: { path: { tenantId } },
             signal,
-          }),
+          },
         );
+        const raw = res.data as OpsCanvasSnapshotResponse;
+        const concurrencyToken = extractOpsCanvasETag(res.response);
         // R11-01: Never accept or release write locks from an aborted GET even
         // when the underlying transport resolves after signal cancellation.
         if (signal?.aborted) {
@@ -326,7 +338,9 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
             ) ?? normalizeOpsCanvasSnapshot(raw)
           );
         }
-        return store.ingestAuthoritativeSnapshot(raw, fetchTokens);
+        return store.ingestAuthoritativeSnapshot(raw, fetchTokens, {
+          concurrencyToken,
+        });
       } catch (err) {
         store.failAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch, {
           aborted: Boolean(signal?.aborted),
@@ -556,6 +570,7 @@ export function useLegacyOpsCanvasFallback(
 }
 
 const latestLayoutWriteSeqByTenant = new Map<string, number>();
+const layoutResponseETags = new WeakMap<object, string | null>();
 
 export function useSaveOpsCanvasLayout(tenantId: string) {
   const runtime = useOptionalTeamHubRuntime();
@@ -583,12 +598,26 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       if (!runtime) {
         throw new Error("TeamHub runtime is unavailable.");
       }
-      return await teamHubData(
-        runtime.client.api.PUT("/v0/tenants/{tenantId}/ops-canvas/layout", {
-          body,
+      const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
+      const expectedToken = store?.getLastAcceptedConcurrencyToken() ?? null;
+      const requestBody = expectedToken
+        ? ({
+            ...body,
+            expectedConcurrencyToken: expectedToken,
+          } as OpsCanvasLayoutUpdateRequest)
+        : body;
+      const res = await runtime.client.api.PUT(
+        "/v0/tenants/{tenantId}/ops-canvas/layout",
+        {
+          body: requestBody,
           params: { path: { tenantId } },
-        }),
+        },
       );
+      const saved = res.data as OpsCanvasLayout;
+      if (saved && typeof saved === "object") {
+        layoutResponseETags.set(saved, extractOpsCanvasETag(res.response));
+      }
+      return saved;
     },
     onSuccess: (layout, _variables, context) => {
       // Ignore stale out-of-order PUT responses so a slower older save never
@@ -600,7 +629,11 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
         return;
       }
       const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
-      store?.advanceWriteEpoch(layout);
+      const nextToken =
+        layout && typeof layout === "object"
+          ? (layoutResponseETags.get(layout) ?? null)
+          : null;
+      store?.advanceWriteEpoch(layout, nextToken);
       queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
         (current) => {

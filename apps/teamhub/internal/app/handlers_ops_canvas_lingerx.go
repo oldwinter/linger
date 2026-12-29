@@ -42,6 +42,9 @@ func (a *App) getOpsCanvasSnapshot(c *gin.Context) {
 		a.writeOpsCanvasError(c, "load ops canvas snapshot", err)
 		return
 	}
+	if etag := formatOpsCanvasETag(computeOpsCanvasConcurrencyToken(snap)); etag != "" {
+		c.Header("ETag", etag)
+	}
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.JSON(http.StatusOK, toPublicOpsCanvasSnapshot(snap))
@@ -113,7 +116,10 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req httpapi.OpsCanvasLayoutUpdateRequest
+	var req struct {
+		httpapi.OpsCanvasLayoutUpdateRequest
+		ExpectedConcurrencyToken *string `json:"expectedConcurrencyToken,omitempty"`
+	}
 	err := decodeStrictJSON(
 		http.MaxBytesReader(c.Writer, c.Request.Body, opscanvas.MaxLayoutBodyBytes),
 		&req,
@@ -147,11 +153,43 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 		return
 	}
 
-	domainLayout := fromPublicOpsCanvasLayoutRequest(req)
-	saved, err := a.opsCanvas.SaveLayout(c.Request.Context(), scope, domainLayout)
+	bodyToken := ""
+	if req.ExpectedConcurrencyToken != nil {
+		bodyToken = parseOpsCanvasConcurrencyToken(*req.ExpectedConcurrencyToken)
+	}
+	headerToken := parseOpsCanvasConcurrencyToken(c.GetHeader("If-Match"))
+	if bodyToken != "" && headerToken != "" && bodyToken != headerToken {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "If-Match header does not match expectedConcurrencyToken")
+		return
+	}
+	expectedToken := bodyToken
+	if expectedToken == "" {
+		expectedToken = headerToken
+	}
+
+	domainLayout := fromPublicOpsCanvasLayoutRequest(req.OpsCanvasLayoutUpdateRequest)
+	saved, nextToken, err := a.saveOpsCanvasLayoutConditional(c.Request.Context(), scope, domainLayout, expectedToken)
 	if err != nil {
+		var conflictErr *opsCanvasLayoutConflictError
+		if errors.As(err, &conflictErr) {
+			if etag := formatOpsCanvasETag(conflictErr.CurrentToken); etag != "" {
+				c.Header("ETag", etag)
+			}
+			c.Header("Cache-Control", "no-store")
+			c.Header("X-Content-Type-Options", "nosniff")
+			a.writeError(
+				c,
+				http.StatusConflict,
+				"OPS_CANVAS_LAYOUT_CONFLICT",
+				"Ops canvas snapshot changed before layout save; refresh and retry",
+			)
+			return
+		}
 		a.writeOpsCanvasError(c, "save ops canvas layout", err)
 		return
+	}
+	if etag := formatOpsCanvasETag(nextToken); etag != "" {
+		c.Header("ETag", etag)
 	}
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")

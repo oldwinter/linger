@@ -7290,17 +7290,26 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     });
     await new Promise((r) => setTimeout(r, 10));
 
-    // 3. [R15-01] Sustained lifecycle `ops-canvas` invalidations arriving during
-    //    EVERY resync GET with unchanged topology MUST NOT starve queued PUT #4
-    //    (commits cleanly after 4 identical authoritative GETs)!
+    // 3. [R15-01 & R17 P3-02/P2-01] Genuine 33-event sustained lifecycle
+    //    `ops-canvas` invalidation burst with unchanged topology MUST NOT starve
+    //    edit #1 (PUT #5) OR a second queued edit (PUT #6), AND `stream.resync`
+    //    MUST remain non-bypassable in the mounted React view!
     dragTaskByDx(15, 804); // 975 -> 990 (PUT #4 starts)
     await waitFor(() => expect(putBodies.length).toBe(4));
-    act(() => {
-      runtime.events.emitSignal({
-        hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
-        type: "resource.invalidated",
+    let mountedBurstCount = 0;
+    const emitMountedOpsCanvas = (n: number) => {
+      act(() => {
+        for (let k = 0; k < n; k += 1) {
+          runtime.events.emitSignal({
+            hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+            type: "resource.invalidated",
+          });
+          mountedBurstCount += 1;
+        }
       });
-    });
+    };
+
+    emitMountedOpsCanvas(5);
     dragTaskByDx(15, 805); // 990 -> 1005 (queued PUT #5 behind `ops-canvas` resync!)
     act(() => {
       putResolvers[3]!({ ...putBodies[3]!, updatedAt: "2026-12-29T00:00:05Z" });
@@ -7319,12 +7328,8 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     for (let burst = 0; burst < 4; burst += 1) {
       await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
       expect(putBodies.length).toBe(4);
-      // Continuous lifecycle `ops-canvas` invalidation arrives during EVERY GET!
+      emitMountedOpsCanvas(4);
       act(() => {
-        runtime.events.emitSignal({
-          hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
-          type: "resource.invalidated",
-        });
         heldGets.shift()!.resolve({
           ...settledSnapAt990,
           generatedAt: `2026-12-29T00:00:1${burst}Z`,
@@ -7333,7 +7338,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
             status: burst % 2 === 0 ? "working" : "waiting",
             updatedAt: `2026-12-29T00:00:1${burst}Z`,
           })),
-          revision: `rev-r15-mounted-burst-${burst}`,
+          revision: `rev-r17-mounted-burst-${burst}`,
         });
       });
     }
@@ -7345,8 +7350,73 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       x: 140,
       y: 90,
     });
+
+    // Queue second edit (x=1020) while PUT #5 is in flight under remaining 12 events (total = 33!)
+    emitMountedOpsCanvas(4);
+    dragTaskByDx(15, 806); // 1005 -> 1020
     act(() => {
       putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-29T00:00:20Z" });
+    });
+
+    const settledSnapAt1005: OpsCanvasSnapshotResponse = {
+      ...settledSnapAt990,
+      layout: {
+        ...settledSnapAt990.layout,
+        nodes: {
+          ...settledSnapAt990.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 1005, y: 80 },
+        },
+      },
+    };
+    for (let burst = 0; burst < 4; burst += 1) {
+      await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+      expect(putBodies.length).toBe(5);
+      emitMountedOpsCanvas(2);
+      act(() => {
+        heldGets.shift()!.resolve({
+          ...settledSnapAt1005,
+          generatedAt: `2026-12-29T00:00:3${burst}Z`,
+          revision: `rev-r17-mounted-edit2-${burst}`,
+        });
+      });
+    }
+    expect(mountedBurstCount).toBe(33);
+    await waitFor(() => expect(putBodies.length).toBe(6));
+    expect(putBodies[5]!.nodes["task:t1"]?.x).toBe(1020);
+    expect(putBodies[5]!.nodes["task:t_restored"]).toMatchObject({
+      x: 140,
+      y: 90,
+    });
+
+    // Verify `stream.resync` is non-bypassable in mounted React view!
+    act(() => {
+      runtime.events.emitSignal({
+        type: "stream.resync",
+      });
+    });
+    dragTaskByDx(15, 807); // 1020 -> 1035
+    act(() => {
+      putResolvers[5]!({ ...putBodies[5]!, updatedAt: "2026-12-29T00:00:40Z" });
+    });
+    await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+    expect(putBodies.length).toBe(6);
+    act(() => {
+      heldGets.shift()!.resolve({
+        ...settledSnapAt1005,
+        layout: {
+          ...settledSnapAt1005.layout,
+          nodes: {
+            ...settledSnapAt1005.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 1020, y: 80 },
+          },
+        },
+        revision: "rev-r17-stream-resync-settled",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(7));
+    expect(putBodies[6]!.nodes["task:t1"]?.x).toBe(1035);
+    act(() => {
+      putResolvers[6]!({ ...putBodies[6]!, updatedAt: "2026-12-29T00:00:45Z" });
     });
     view.unmount();
     queryClient.removeQueries({ exact: true, queryKey: key });
