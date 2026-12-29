@@ -16,12 +16,15 @@ const LEGACY_LOCK_NAME = "daemon.lock";
 const BRIDGE_REACHABILITY_TIMEOUT_MS = 150;
 const DARWIN_FLOCK_PROBE_TIMEOUT_MS = 500;
 const DARWIN_FLOCK_PERL_SCRIPT =
-  "use Fcntl ':flock'; " +
-  "(open(my $fh, '+<', $ARGV[0]) || open($fh, '<', $ARGV[0])) or exit 2; " +
+  "use strict; use warnings; use Fcntl ':flock'; use Errno (); " +
+  "my $p = $ARGV[0]; my $fh; " +
+  "if (!open($fh, '+<', $p) && !open($fh, '<', $p)) { exit($!{ENOENT} ? 3 : 2); } " +
   "if (flock($fh, LOCK_EX | LOCK_NB)) { flock($fh, LOCK_UN); close($fh); exit 0; } " +
-  "close($fh); exit 1;";
+  "my $held = ($!{EWOULDBLOCK} || $!{EAGAIN}) ? 1 : 0; " +
+  "close($fh); exit($held ? 1 : 2);";
 
 export type InstanceLeaseLockState = "held" | "free" | "absent" | "unknown";
+export type DaemonInstanceLeaseState = "held" | "free" | "unknown";
 
 export type LeaseFlockProbeExecFileSync = (
   file: string,
@@ -113,7 +116,7 @@ function probePosixPerlFlockFile(
   const runExec = execFileFn ?? defaultFlockExecFileSync;
   for (const perlBinary of ["/usr/bin/perl", "perl"]) {
     try {
-      runExec(perlBinary, ["-e", DARWIN_FLOCK_PERL_SCRIPT, lockPath], {
+      runExec(perlBinary, ["-e", DARWIN_FLOCK_PERL_SCRIPT, "--", lockPath], {
         encoding: "utf8",
         timeout: DARWIN_FLOCK_PROBE_TIMEOUT_MS,
         stdio: ["ignore", "ignore", "ignore"],
@@ -128,6 +131,7 @@ function probePosixPerlFlockFile(
         continue;
       }
       if (err.status === 1) return "held";
+      if (err.status === 3) return "absent";
       return "unknown";
     }
   }
@@ -202,53 +206,80 @@ export function probeInstanceLeaseLock(
 }
 
 /**
- * Checks whether a previous daemon still holds the instance lease for
- * `stateDirectory`.
+ * Probes the tri-state instance lease state (`"held"`, `"free"`, or `"unknown"`)
+ * for `stateDirectory`.
  *
- * Authoritative precedence:
- * 1. If the OS lease lock file (`daemon-instance.lock`) exists and its OS
- *    `flock` state can be probed (`"held"` or `"free"`), that OS lock state is
- *    authoritative: returning `true` even when `owner.json` is missing and
- *    returning `false` immediately once unlocked even if a stale `owner.json`
- *    remains on disk pointing at an unrelated live process.
- * 2. Only when the lock file is absent or unprobeable (e.g. Windows or synthetic
- *    mock daemons without `daemon-instance.lock`), consult `owner.json` AND
- *    require positive live OS process-identity verification via
- *    `captureAttachedProcessIdentity` so stale `owner.json` files never block
- *    recovery.
+ * Fail-closed guarantees:
+ * 1. When an OS lease lock file (`daemon-instance.lock` or regular-file
+ *    `daemon.lock`) exists and its OS `flock` state is `"held"` or `"free"`,
+ *    that OS lock state is authoritative.
+ * 2. When a POSIX OS lease lock file exists on disk and probing returns
+ *    `"unknown"` (e.g. transient `ETIMEDOUT` or `EPERM`), NEVER treat it as
+ *    `"free"` (even when `owner.json` is absent): return `"held"` if live
+ *    `owner.json` verification confirms a live daemon, otherwise `"unknown"` so
+ *    callers keep polling within `stopGraceMs` and fail closed on timeout.
+ * 3. When no lock file is present on disk (or on `win32` where `flock` is not
+ *    available), consult `owner.json` with positive live OS identity
+ *    verification (`captureAttachedProcessIdentity`).
+ */
+export function probeDaemonInstanceLeaseState(
+  stateDirectory: string | undefined,
+  expectedOwner?: Pick<DaemonOwnerRecord, "pid" | "nonce">,
+  options?: ProbeInstanceLeaseOptions,
+): DaemonInstanceLeaseState {
+  if (!stateDirectory) return "free";
+  const platform = options?.platform ?? process.platform;
+  const lockState = probeInstanceLeaseLock(stateDirectory, {
+    platform,
+    ...(options?.flockExecFile ? { flockExecFile: options.flockExecFile } : {}),
+  });
+  if (lockState === "held") return "held";
+  if (lockState === "free") return "free";
+
+  const currentOwner = readDaemonOwnerFile(stateDirectory);
+  if (currentOwner) {
+    const ownerMatches =
+      !expectedOwner ||
+      (currentOwner.pid === expectedOwner.pid &&
+        currentOwner.nonce === expectedOwner.nonce);
+    if (ownerMatches) {
+      const verified = captureAttachedProcessIdentity(currentOwner.pid, {
+        stateDirectory,
+        platform,
+        ...(options?.executablePath
+          ? { executablePath: options.executablePath }
+          : {}),
+        ...(options?.processExecFile
+          ? { execFile: options.processExecFile }
+          : {}),
+      });
+      if (verified) {
+        return verified.osVerified ? "held" : "unknown";
+      }
+    }
+  }
+
+  // On POSIX, if a lock file exists on disk and probing it returned "unknown",
+  // never treat the lease as free until a probe positively confirms "free".
+  if (lockState === "unknown" && platform !== "win32") {
+    return "unknown";
+  }
+  return "free";
+}
+
+/**
+ * Fail-closed boolean wrapper around `probeDaemonInstanceLeaseState`: returns
+ * `true` for both `"held"` and `"unknown"` and `false` ONLY when `"free"`.
  */
 export function isDaemonInstanceLeaseHeld(
   stateDirectory: string | undefined,
   expectedOwner?: Pick<DaemonOwnerRecord, "pid" | "nonce">,
   options?: ProbeInstanceLeaseOptions,
 ): boolean {
-  if (!stateDirectory) return false;
-  const platform = options?.platform ?? process.platform;
-  const lockState = probeInstanceLeaseLock(stateDirectory, {
-    platform,
-    ...(options?.flockExecFile ? { flockExecFile: options.flockExecFile } : {}),
-  });
-  if (lockState === "held") return true;
-  if (lockState === "free") return false;
-
-  const currentOwner = readDaemonOwnerFile(stateDirectory);
-  if (!currentOwner) return false;
-  if (
-    expectedOwner &&
-    (currentOwner.pid !== expectedOwner.pid ||
-      currentOwner.nonce !== expectedOwner.nonce)
-  ) {
-    return false;
-  }
-  const verified = captureAttachedProcessIdentity(currentOwner.pid, {
-    stateDirectory,
-    platform,
-    ...(options?.executablePath
-      ? { executablePath: options.executablePath }
-      : {}),
-    ...(options?.processExecFile ? { execFile: options.processExecFile } : {}),
-  });
-  return Boolean(verified && verified.osVerified);
+  return (
+    probeDaemonInstanceLeaseState(stateDirectory, expectedOwner, options) !==
+    "free"
+  );
 }
 
 /**

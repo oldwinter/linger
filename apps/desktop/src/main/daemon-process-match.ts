@@ -29,6 +29,7 @@ const ANSIC_MONTHS: Readonly<Record<string, number>> = {
 const SCRIPT_INTERPRETER_BASENAMES = new Set([
   "node",
   "nodejs",
+  "electron",
   "sh",
   "bash",
   "zsh",
@@ -284,45 +285,95 @@ export function linuxExecutableMatches(
   return false;
 }
 
-export function darwinCommandMatches(
+export function isScriptInterpreterExecutable(executablePath: string): boolean {
+  const trimmed = executablePath.trim();
+  if (!trimmed) return false;
+  const base = path.posix.basename(trimmed).toLowerCase();
+  return SCRIPT_INTERPRETER_BASENAMES.has(base);
+}
+
+function stripLeadingExecutable(
   command: string,
-  executablePath: string | undefined,
-): boolean {
-  if (!executablePath || !command) return false;
+  comm: string,
+): string | undefined {
   const trimmedCmd = command.trim();
-  if (!trimmedCmd) return false;
-  const expected = canonicalPathForComparison(executablePath, "darwin");
-  if (
-    commandStartsWithExecutable(trimmedCmd, executablePath, true) ||
-    commandStartsWithExecutable(trimmedCmd, expected, true)
-  ) {
-    return true;
+  const trimmedComm = comm.trim();
+  if (!trimmedCmd || !trimmedComm) return undefined;
+  if (commandStartsWithExecutable(trimmedCmd, trimmedComm, true)) {
+    return trimmedCmd.slice(trimmedComm.length).trimStart();
   }
-  const tokens = trimmedCmd.split(/\s+/);
-  const firstToken = tokens[0];
-  if (!firstToken) return false;
+  const canonicalComm = canonicalPathForComparison(trimmedComm, "darwin");
+  if (commandStartsWithExecutable(trimmedCmd, canonicalComm, true)) {
+    return trimmedCmd.slice(canonicalComm.length).trimStart();
+  }
+  const firstToken = trimmedCmd.split(/\s+/)[0];
   if (
+    firstToken &&
     path.isAbsolute(firstToken) &&
-    canonicalPathForComparison(firstToken, "darwin") === expected
+    canonicalPathForComparison(firstToken, "darwin") === canonicalComm
+  ) {
+    return trimmedCmd.slice(firstToken.length).trimStart();
+  }
+  return undefined;
+}
+
+function hasExactArgumentBoundary(remainder: string): boolean {
+  const trimmed = remainder.trimStart();
+  return trimmed.length === 0 || trimmed.startsWith("-");
+}
+
+function matchesScriptArgument(
+  afterInterp: string,
+  executablePath: string,
+  expectedCanonical: string,
+): boolean {
+  if (!afterInterp) return false;
+  if (
+    commandStartsWithExecutable(afterInterp, executablePath, true) &&
+    hasExactArgumentBoundary(afterInterp.slice(executablePath.length))
   ) {
     return true;
   }
-  const interpBase = path.posix.basename(firstToken).toLowerCase();
-  if (tokens.length >= 2 && SCRIPT_INTERPRETER_BASENAMES.has(interpBase)) {
-    const afterInterp = trimmedCmd.slice(firstToken.length).trimStart();
-    if (
-      commandStartsWithExecutable(afterInterp, executablePath, true) ||
-      commandStartsWithExecutable(afterInterp, expected, true)
-    ) {
-      return true;
-    }
-    const secondToken = tokens[1]!;
-    if (
-      path.isAbsolute(secondToken) &&
-      canonicalPathForComparison(secondToken, "darwin") === expected
-    ) {
-      return true;
-    }
+  if (
+    commandStartsWithExecutable(afterInterp, expectedCanonical, true) &&
+    hasExactArgumentBoundary(afterInterp.slice(expectedCanonical.length))
+  ) {
+    return true;
+  }
+  const firstArg = afterInterp.split(/\s+/)[0];
+  if (
+    firstArg &&
+    path.isAbsolute(firstArg) &&
+    canonicalPathForComparison(firstArg, "darwin") === expectedCanonical &&
+    hasExactArgumentBoundary(afterInterp.slice(firstArg.length))
+  ) {
+    return true;
   }
   return false;
+}
+
+export function darwinExecutableMatches(
+  proc: { readonly comm: string; readonly command?: string },
+  executablePath: string | undefined,
+): boolean {
+  if (!executablePath) return false;
+  const comm = proc.comm.trim();
+  if (!comm) return false;
+  const expected = canonicalPathForComparison(executablePath, "darwin");
+  // Primary match: exact equality on `ps -ww -o comm=` (never split on spaces),
+  // so `"linger-computer-daemon Helper"` can never match `"linger-computer-daemon"`.
+  if (
+    path.isAbsolute(comm) &&
+    canonicalPathForComparison(comm, "darwin") === expected
+  ) {
+    return true;
+  }
+  // Secondary match ONLY when `comm` is an explicit known script/test runtime
+  // interpreter (node, electron, sh, python, perl, etc.) running a script path.
+  if (!isScriptInterpreterExecutable(comm) || !proc.command) {
+    return false;
+  }
+  const afterInterp = stripLeadingExecutable(proc.command, comm);
+  if (!afterInterp) return false;
+  return matchesScriptArgument(afterInterp, executablePath, expected);
 }

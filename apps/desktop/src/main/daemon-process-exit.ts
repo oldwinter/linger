@@ -16,9 +16,10 @@ import {
   isSafeKillableChildPid,
 } from "./computer-daemon-bridge.js";
 import {
-  darwinCommandMatches,
+  darwinExecutableMatches,
   darwinOwnerStartTimeMatches,
   darwinUtcStartTimesEqualExact,
+  isScriptInterpreterExecutable,
   isStrictPositiveIntString,
   linuxExecutableMatches,
   normalizeProcessStartTime,
@@ -104,11 +105,19 @@ interface LinuxProcessSnapshot {
   readonly argv: readonly string[];
 }
 
-interface DarwinProcessSnapshot {
+interface DarwinPsLine {
   readonly uid: number;
   readonly state: string;
   readonly startTime: string;
   readonly command: string;
+}
+
+interface DarwinProcessSnapshot {
+  readonly uid: number;
+  readonly state: string;
+  readonly startTime: string;
+  readonly comm: string;
+  readonly command?: string;
 }
 
 interface WindowsProcessSnapshot {
@@ -163,9 +172,7 @@ export function parseLinuxProcStat(
   return { state, startTime };
 }
 
-export function parseDarwinPsLine(
-  raw: string,
-): DarwinProcessSnapshot | undefined {
+export function parseDarwinPsLine(raw: string): DarwinPsLine | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
   const match = DARWIN_PS_LINE_PATTERN.exec(trimmed);
@@ -338,27 +345,74 @@ function inspectDarwinProcess(
     return undefined;
   }
   const runExec = execFileFn ?? defaultExecFileSync;
+  const psOptions = {
+    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    encoding: "utf8" as const,
+    timeout: DARWIN_PS_TIMEOUT_MS,
+    stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"],
+    windowsHide: true as const,
+  };
   for (const psBinary of ["/bin/ps", "ps"]) {
     try {
-      const stdout = runExec(
+      // Query `comm=` directly so macOS returns the exact executable path
+      // including spaces without CLI arguments (preventing a binary named
+      // "linger-computer-daemon Helper" from matching "linger-computer-daemon").
+      const commStdout = runExec(
         psBinary,
-        ["-ww", "-o", "uid=,stat=,lstart=,command=", "-p", String(pid)],
-        {
-          env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-          encoding: "utf8",
-          timeout: DARWIN_PS_TIMEOUT_MS,
-          stdio: ["ignore", "pipe", "ignore"],
-          windowsHide: true,
-        },
+        ["-ww", "-o", "uid=,stat=,lstart=,comm=", "-p", String(pid)],
+        psOptions,
       );
-      const firstLine = stdout
+      const firstCommLine = commStdout
         .split(/\r?\n/)
         .map((line) => line.trim())
         .find((line) => line.length > 0);
-      if (!firstLine) {
+      if (!firstCommLine) {
         return isProcessExited(pid) ? "esrch" : undefined;
       }
-      return parseDarwinPsLine(firstLine);
+      const parsed = parseDarwinPsLine(firstCommLine);
+      if (!parsed) return undefined;
+      const comm = parsed.command;
+      if (!isScriptInterpreterExecutable(comm)) {
+        return {
+          uid: parsed.uid,
+          state: parsed.state,
+          startTime: parsed.startTime,
+          comm,
+        };
+      }
+      // Only query `command=` when `comm` is an explicit script/test runtime
+      // interpreter, verifying uid + startTime match atomically.
+      try {
+        const argsStdout = runExec(
+          psBinary,
+          ["-ww", "-o", "uid=,stat=,lstart=,command=", "-p", String(pid)],
+          psOptions,
+        );
+        const firstArgsLine = argsStdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line.length > 0);
+        if (!firstArgsLine) {
+          return isProcessExited(pid) ? "esrch" : undefined;
+        }
+        const argsParsed = parseDarwinPsLine(firstArgsLine);
+        if (
+          !argsParsed ||
+          argsParsed.uid !== parsed.uid ||
+          !darwinUtcStartTimesEqualExact(argsParsed.startTime, parsed.startTime)
+        ) {
+          return undefined;
+        }
+        return {
+          uid: parsed.uid,
+          state: parsed.state,
+          startTime: parsed.startTime,
+          comm,
+          command: argsParsed.command,
+        };
+      } catch {
+        return isProcessExited(pid) ? "esrch" : undefined;
+      }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (psBinary === "/bin/ps" && code === "ENOENT") {
@@ -561,7 +615,7 @@ export function captureAttachedProcessIdentity(
     if (ownerMatches) {
       const exeConflict =
         Boolean(options?.executablePath) &&
-        !darwinCommandMatches(proc.command, options?.executablePath);
+        !darwinExecutableMatches(proc, options?.executablePath);
       if (
         darwinOwnerStartTimeMatches(owner.startTime, proc.startTime) &&
         !exeConflict
@@ -586,7 +640,7 @@ export function captureAttachedProcessIdentity(
       // Conflicting owner.json start time or executable proves PID reuse.
       return undefined;
     }
-    if (darwinCommandMatches(proc.command, options?.executablePath)) {
+    if (darwinExecutableMatches(proc, options?.executablePath)) {
       return {
         pid,
         platform,
@@ -719,7 +773,7 @@ export function probeAttachedProcessExit(
     }
     if (
       identity.executablePath &&
-      !darwinCommandMatches(proc.command, identity.executablePath)
+      !darwinExecutableMatches(proc, identity.executablePath)
     ) {
       return true;
     }
@@ -809,7 +863,7 @@ export function canSafelySignalAttachedProcess(
     }
     if (
       identity.executablePath &&
-      !darwinCommandMatches(proc.command, identity.executablePath)
+      !darwinExecutableMatches(proc, identity.executablePath)
     ) {
       return "exited";
     }

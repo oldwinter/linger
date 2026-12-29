@@ -56,8 +56,8 @@ import {
   type PrivateSocketValidation,
 } from "./computer-daemon-bridge.js";
 import {
-  isDaemonInstanceLeaseHeld,
   isDesktopBridgeSocketReachable,
+  probeDaemonInstanceLeaseState,
 } from "./daemon-lease-probe.js";
 import {
   canSafelySignalAttachedProcess,
@@ -5442,19 +5442,19 @@ export class ComputerDaemonModule implements Module {
           return;
         }
         if (bridgeExitedCleanly && requireLeaseReleaseOnSocketExit) {
-          if (
-            !isDaemonInstanceLeaseHeld(
-              stateDirectory,
-              preShutdownOwner,
-              leaseProbeOptions,
-            )
-          ) {
+          const leaseState = probeDaemonInstanceLeaseState(
+            stateDirectory,
+            preShutdownOwner,
+            leaseProbeOptions,
+          );
+          if (leaseState === "free") {
             finish(true);
             return;
           }
           this.#ctx?.log.warn("computer_daemon.kill_timeout", {
             grace_ms: stopGraceMs,
             kill_fallback_ms: killFallbackMs,
+            lease_state: leaseState,
           });
           finish(false);
           return;
@@ -5567,21 +5567,21 @@ export class ComputerDaemonModule implements Module {
             child.mode === "socket" &&
             requireLeaseReleaseOnSocketExit &&
             stateDirectory &&
-            isDaemonInstanceLeaseHeld(
+            probeDaemonInstanceLeaseState(
               stateDirectory,
               preShutdownOwner,
               leaseProbeOptions,
-            )
+            ) !== "free"
           ) {
             bridgeExitedCleanly = true;
             if (!pollInterval) {
               pollInterval = setInterval(() => {
                 if (
-                  !isDaemonInstanceLeaseHeld(
+                  probeDaemonInstanceLeaseState(
                     stateDirectory,
                     preShutdownOwner,
                     leaseProbeOptions,
-                  )
+                  ) === "free"
                 ) {
                   finish(true);
                 }
@@ -5644,7 +5644,7 @@ export class ComputerDaemonModule implements Module {
         return true;
       }
       if (
-        isDaemonInstanceLeaseHeld(
+        probeDaemonInstanceLeaseState(
           barrier.stateDirectory,
           barrier.ownerSnapshot,
           {
@@ -5653,7 +5653,7 @@ export class ComputerDaemonModule implements Module {
               ? { executablePath: barrier.executablePath }
               : {}),
           },
-        )
+        ) !== "free"
       ) {
         return true;
       }

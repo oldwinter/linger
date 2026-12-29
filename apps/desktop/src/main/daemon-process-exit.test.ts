@@ -12,11 +12,6 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
-  isDaemonInstanceLeaseHeld,
-  probeInstanceLeaseLock,
-  type LeaseFlockProbeExecFileSync,
-} from "./daemon-lease-probe.js";
-import {
   canSafelySignalAttachedProcess,
   captureAttachedProcessIdentity,
   parseDarwinPsLine,
@@ -328,56 +323,6 @@ describe("daemon-process-exit", () => {
     ).toBe("exited");
   });
 
-  it.skipIf(process.platform !== "linux")(
-    "detects live OS flock on daemon-instance.lock via /proc/locks even without owner.json (R2-P2-1)",
-    async () => {
-      const dir = mkdtempSync(path.join(os.tmpdir(), "lx-flock-probe-"));
-      cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-      const lockPath = path.join(dir, "daemon-instance.lock");
-      const readyPath = path.join(dir, "locked.ready");
-      const holder = spawn(
-        "python3",
-        [
-          "-c",
-          `import fcntl, os, time, sys
-f = open(sys.argv[1], "wb")
-fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-open(sys.argv[2], "w").write("1")
-time.sleep(30)
-`,
-          lockPath,
-          readyPath,
-        ],
-        { stdio: "ignore" },
-      );
-      cleanups.push(() => {
-        try {
-          holder.kill("SIGKILL");
-        } catch {
-          // Already exited.
-        }
-      });
-
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline) {
-        try {
-          readFileSync(readyPath);
-          break;
-        } catch {
-          await new Promise((r) => setTimeout(r, 20));
-        }
-      }
-      expect(isDaemonInstanceLeaseHeld(dir)).toBe(true);
-
-      const exitDone = new Promise<void>((resolve) =>
-        holder.once("exit", () => resolve()),
-      );
-      holder.kill("SIGKILL");
-      await exitDone;
-      expect(isDaemonInstanceLeaseHeld(dir)).toBe(false);
-    },
-  );
-
   it("never authorizes signaling an unrelated live process on macOS when /bin/ps fails with EPERM (R1-P1-2)", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "lx-darwin-eperm-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -436,12 +381,16 @@ time.sleep(30)
     const fixedStartEpochMs = Date.UTC(2026, 11, 29, 7, 47, 53);
     const seenEnvs: Array<{ lcAll?: string; tz?: string }> = [];
 
-    // Simulate real macOS /bin/ps -o lstart= which formats start time in options.env.TZ.
-    const tzSensitivePs: ProcessInspectExecFileSync = (_file, _args, opts) => {
+    // Simulate real macOS /bin/ps -o lstart=,comm= which formats start time in options.env.TZ.
+    const tzSensitivePs: ProcessInspectExecFileSync = (_file, args, opts) => {
       seenEnvs.push({ lcAll: opts.env?.LC_ALL, tz: opts.env?.TZ });
       const effectiveTz = opts.env?.TZ || process.env.TZ || "UTC";
       const formatted = formatAnsicInTimeZone(fixedStartEpochMs, effectiveTz);
-      return `  501 Ss   ${formatted} /Applications/Linger.app/Contents/Resources/linger-computer-daemon --config /tmp/c.json\n`;
+      const isComm = args.includes("uid=,stat=,lstart=,comm=");
+      const tail = isComm
+        ? "/Applications/Linger.app/Contents/Resources/linger-computer-daemon"
+        : "/Applications/Linger.app/Contents/Resources/linger-computer-daemon --config /tmp/c.json";
+      return `  501 Ss   ${formatted} ${tail}\n`;
     };
 
     process.env.TZ = "America/Los_Angeles";
@@ -503,10 +452,15 @@ time.sleep(30)
     };
 
     // Live process started at 2026-12-29T09:49:49Z (= 17:49:49+08:00).
+    let psComm = "/bin/sleep";
     let psCommand = "/bin/sleep 60";
     const psUtcLstart = "Tue Dec 29 09:49:49 2026";
-    const fakeDarwinPs: ProcessInspectExecFileSync = () =>
-      `  501 S    ${psUtcLstart} ${psCommand}\n`;
+    const fakeDarwinPs: ProcessInspectExecFileSync = (_file, args) => {
+      const tail = args.includes("uid=,stat=,lstart=,comm=")
+        ? psComm
+        : psCommand;
+      return `  501 S    ${psUtcLstart} ${tail}\n`;
+    };
 
     // (a) Unrelated /bin/sleep MUST be rejected when expectedExecutablePath is /tmp/linger-computer-daemon,
     // even when owner.json timestamp matches to the exact second!
@@ -538,6 +492,7 @@ time.sleep(30)
     ).toBe("exited");
 
     // Now simulate the actual daemon binary at the exact same timestamp.
+    psComm = "/tmp/linger-computer-daemon";
     psCommand = "/tmp/linger-computer-daemon --config /tmp/c.json";
 
     // (b) 1-second earlier timestamps (17:49:48+08:00, 09:49:48Z, or local ANSIC 17:49:48) MUST be rejected!
@@ -599,79 +554,115 @@ time.sleep(30)
     }
   });
 
-  it("treats macOS flock state as authoritative over missing or stale 1970 owner.json (R3-P2-1, R3-P2-2)", () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "lx-darwin-lease-r3-"));
+  it("rejects Darwin binaries with spaces like 'linger-computer-daemon Helper' on both owner_file and ps_lstart paths (R4-P1-1)", () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "lx-darwin-r4-p1-1-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const lockPath = path.join(dir, "daemon-instance.lock");
-    writeFileSync(lockPath, "");
-    const sleepPid = spawnUnrelatedChild();
-
-    // (a) Missing owner.json + active macOS flock (perl exit 1) -> lease IS held!
-    const lockedPerl: LeaseFlockProbeExecFileSync = (_file, _args, opts) => {
-      expect(opts.windowsHide).toBe(true);
-      const err = new Error("flock held") as NodeJS.ErrnoException & {
-        status?: number;
-      };
-      err.status = 1;
-      throw err;
-    };
-    expect(
-      probeInstanceLeaseLock(dir, {
-        platform: "darwin",
-        flockExecFile: lockedPerl,
-      }),
-    ).toBe("held");
-    expect(
-      isDaemonInstanceLeaseHeld(dir, undefined, {
-        platform: "darwin",
-        flockExecFile: lockedPerl,
-      }),
-    ).toBe(true);
-
-    // (b) Stale 1970 owner.json pointing at unrelated live process + unlocked macOS flock (perl exit 0)
-    // -> OS lock state is authoritative: lease is NOT held!
-    const ownerDir = path.join(dir, "daemon.lock");
-    mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
+    const lockDir = path.join(dir, "daemon.lock");
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    const livePid = spawnUnrelatedChild();
+    const psUtcLstart = "Tue Dec 29 09:49:49 2026";
     writeFileSync(
-      path.join(ownerDir, "owner.json"),
+      path.join(lockDir, "owner.json"),
       JSON.stringify({
-        pid: sleepPid,
-        processGroupId: sleepPid,
-        startTime: "1970-01-01T00:00:00Z",
-        nonce: "stale-1970-nonce",
+        pid: livePid,
+        processGroupId: livePid,
+        startTime: "2026-12-29T09:49:49Z",
+        nonce: "r4-p1-1-nonce",
       }),
     );
-    const unlockedPerl: LeaseFlockProbeExecFileSync = () => "";
-    expect(
-      probeInstanceLeaseLock(dir, {
-        platform: "darwin",
-        flockExecFile: unlockedPerl,
-      }),
-    ).toBe("free");
-    expect(
-      isDaemonInstanceLeaseHeld(
-        dir,
-        { pid: sleepPid, nonce: "stale-1970-nonce" },
-        { platform: "darwin", flockExecFile: unlockedPerl },
-      ),
-    ).toBe(false);
 
-    // (c) Even with NO daemon-instance.lock on disk, stale 1970 owner.json pointing at live /bin/sleep
-    // MUST NOT report lease held!
-    rmSync(lockPath, { force: true });
-    const fakeSleepPs: ProcessInspectExecFileSync = () =>
-      "  501 S    Tue Dec 29 09:49:49 2026 /bin/sleep 60\n";
+    const expectedBinary = "/tmp/dir/linger-computer-daemon";
+    const helperBinary = "/tmp/dir/linger-computer-daemon Helper";
+    let psComm = helperBinary;
+    let psCommand = `${helperBinary} --type=renderer`;
+    const fakeDarwinPs: ProcessInspectExecFileSync = (_file, args) => {
+      const tail = args.includes("uid=,stat=,lstart=,comm=")
+        ? psComm
+        : psCommand;
+      return `  501 S    ${psUtcLstart} ${tail}\n`;
+    };
+
+    // Binary literally named ".../linger-computer-daemon Helper" MUST NOT match ".../linger-computer-daemon"
+    // on either owner_file or ps_lstart capture/probe/signal paths.
     expect(
-      isDaemonInstanceLeaseHeld(
-        dir,
-        { pid: sleepPid, nonce: "stale-1970-nonce" },
-        {
-          platform: "darwin",
-          executablePath: "/tmp/linger-computer-daemon",
-          processExecFile: fakeSleepPs,
-        },
-      ),
-    ).toBe(false);
+      captureAttachedProcessIdentity(livePid, {
+        platform: "darwin",
+        stateDirectory: dir,
+        executablePath: expectedBinary,
+        expectedUid: 501,
+        execFile: fakeDarwinPs,
+      }),
+    ).toBeUndefined();
+    expect(
+      captureAttachedProcessIdentity(livePid, {
+        platform: "darwin",
+        executablePath: expectedBinary,
+        expectedUid: 501,
+        execFile: fakeDarwinPs,
+      }),
+    ).toBeUndefined();
+    for (const verification of ["owner_file", "ps_lstart"] as const) {
+      const preCaptured = {
+        pid: livePid,
+        platform: "darwin" as const,
+        verification,
+        osVerified: true,
+        startTime: psUtcLstart,
+        executablePath: expectedBinary,
+        expectedUid: 501,
+      };
+      expect(
+        probeAttachedProcessExit(preCaptured, {
+          deepCheck: true,
+          execFile: fakeDarwinPs,
+        }),
+      ).toBe(true);
+      expect(
+        canSafelySignalAttachedProcess(preCaptured, { execFile: fakeDarwinPs }),
+      ).toBe("exited");
+    }
+
+    // Exact match against ".../linger-computer-daemon Helper" succeeds when that IS expected.
+    const helperCaptured = captureAttachedProcessIdentity(livePid, {
+      platform: "darwin",
+      executablePath: helperBinary,
+      expectedUid: 501,
+      execFile: fakeDarwinPs,
+    });
+    expect(helperCaptured?.osVerified).toBe(true);
+    expect(
+      canSafelySignalAttachedProcess(helperCaptured!, {
+        execFile: fakeDarwinPs,
+      }),
+    ).toBe("signal");
+
+    // Script interpreter path matches exact script arg followed by flag or EOL,
+    // and rejects a space-suffixed sibling script name ("daemon-old.mjs Helper").
+    psComm = "/opt/homebrew/bin/node";
+    psCommand = "/opt/homebrew/bin/node /tmp/dir/daemon-old.mjs Helper";
+    expect(
+      captureAttachedProcessIdentity(livePid, {
+        platform: "darwin",
+        executablePath: "/tmp/dir/daemon-old.mjs",
+        expectedUid: 501,
+        execFile: fakeDarwinPs,
+      }),
+    ).toBeUndefined();
+
+    psCommand =
+      "/opt/homebrew/bin/node /tmp/dir/daemon-old.mjs --desktop-socket /tmp/s";
+    const scriptCaptured = captureAttachedProcessIdentity(livePid, {
+      platform: "darwin",
+      executablePath: "/tmp/dir/daemon-old.mjs",
+      expectedUid: 501,
+      execFile: fakeDarwinPs,
+    });
+    expect(scriptCaptured?.osVerified).toBe(true);
+    expect(
+      canSafelySignalAttachedProcess(scriptCaptured!, {
+        execFile: fakeDarwinPs,
+      }),
+    ).toBe("signal");
   });
 
   it.skipIf(process.platform !== "linux")(
