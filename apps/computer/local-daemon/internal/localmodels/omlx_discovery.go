@@ -20,7 +20,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -176,18 +175,24 @@ const (
 //     never killed on Close).
 //  3. Optional managed isolated `serve --headless` subprocess using a dedicated
 //     --base-path, ephemeral --api-key (CD-01), and --no-hf-cache.
+type omlxLocalhostFamilyDetector func() (hasIPv4, hasIPv6 bool)
+
+type omlxLoopbackDialFunc func(ctx context.Context, timeout time.Duration, network, addr string) (net.Conn, error)
+
 type OMLXDiscoveryOptions struct {
-	Environment      map[string]string
-	StateDirectory   string
-	ModelDir         string
-	HomeDir          string
-	AppBundleCLIPath string
-	ExtraBinDirs     []string
-	TotalMemoryBytes uint64
-	ProbeTimeout     time.Duration
-	HTTPClient       *http.Client
-	SkipStartManaged bool
-	Now              func() time.Time
+	Environment             map[string]string
+	StateDirectory          string
+	ModelDir                string
+	HomeDir                 string
+	AppBundleCLIPath        string
+	ExtraBinDirs            []string
+	TotalMemoryBytes        uint64
+	ProbeTimeout            time.Duration
+	HTTPClient              *http.Client
+	SkipStartManaged        bool
+	Now                     func() time.Time
+	detectLocalhostFamilies omlxLocalhostFamilyDetector
+	dialLoopback            omlxLoopbackDialFunc
 }
 
 // OMLXDiscoveryResult holds the discovered or managed OMLXBackend (if any).
@@ -245,7 +250,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 			TotalMemoryBytes:      opts.TotalMemoryBytes,
 			MaxContextTokens:      maxCtxTokens,
 			RuntimeDescriptorPath: runtimeDescriptorPath,
-			HTTPClient:            ensureOMLXDiscoveryLoopbackHTTPClient(opts.HTTPClient),
+			HTTPClient:            ensureOMLXDiscoveryLoopbackHTTPClientWithHooks(opts.HTTPClient, opts.detectLocalhostFamilies, opts.dialLoopback),
 			Now:                   opts.Now,
 		})
 		if err != nil {
@@ -297,7 +302,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 					}
 				}
 				candidateURL := fmt.Sprintf("http://%s:%d", probeHost, port)
-				outcome, attempts := probeOMLXAttachLoopback(ctx, candidateURL, opts.ProbeTimeout, opts.HTTPClient)
+				outcome, attempts := probeOMLXAttachLoopbackWithHooks(ctx, candidateURL, opts.ProbeTimeout, opts.HTTPClient, opts.detectLocalhostFamilies, opts.dialLoopback)
 				switch outcome.status {
 				case OMLXProbeHealthy:
 					if err := omlxParentContextErr(ctx, time.Now()); err != nil {
@@ -325,7 +330,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 						TotalMemoryBytes:      opts.TotalMemoryBytes,
 						MaxContextTokens:      maxCtxTokens,
 						RuntimeDescriptorPath: runtimeDescriptorPath,
-						HTTPClient:            ensureOMLXDiscoveryLoopbackHTTPClient(opts.HTTPClient),
+						HTTPClient:            ensureOMLXDiscoveryLoopbackHTTPClientWithHooks(opts.HTTPClient, opts.detectLocalhostFamilies, opts.dialLoopback),
 						Now:                   opts.Now,
 					})
 					if err != nil {
@@ -847,6 +852,17 @@ func omlxAttemptDeadlineErr(probeCtx context.Context, attemptDeadline, now time.
 }
 
 func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTimeout time.Duration, baseClient *http.Client) (omlxProbeOutcome, int) {
+	return probeOMLXAttachLoopbackWithHooks(ctx, baseURL, configuredTimeout, baseClient, nil, nil)
+}
+
+func probeOMLXAttachLoopbackWithHooks(
+	ctx context.Context,
+	baseURL string,
+	configuredTimeout time.Duration,
+	baseClient *http.Client,
+	detectFamilies omlxLocalhostFamilyDetector,
+	rawDial omlxLoopbackDialFunc,
+) (omlxProbeOutcome, int) {
 	now := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
@@ -888,7 +904,7 @@ func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTime
 	if attempt1Deadline.After(probeDeadline) {
 		attempt1Deadline = probeDeadline
 	}
-	first, issuedFirst := probeOMLXHealthLoopbackUntil(ctx, endpoint, attempt1Deadline, baseClient)
+	first, issuedFirst := probeOMLXHealthLoopbackUntilWithHooks(ctx, endpoint, attempt1Deadline, baseClient, detectFamilies, rawDial)
 	if !issuedFirst {
 		return first, 0
 	}
@@ -922,7 +938,7 @@ func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTime
 	if retryCap := retryStart.Add(maxRetryTimeout); retryCap.Before(attempt2Deadline) {
 		attempt2Deadline = retryCap
 	}
-	second, issuedSecond := probeOMLXHealthLoopbackUntil(ctx, endpoint, attempt2Deadline, baseClient)
+	second, issuedSecond := probeOMLXHealthLoopbackUntilWithHooks(ctx, endpoint, attempt2Deadline, baseClient, detectFamilies, rawDial)
 	if !issuedSecond {
 		if second.status == OMLXProbeCanceled {
 			return second, 1
@@ -933,6 +949,17 @@ func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTime
 }
 
 func probeOMLXHealthLoopback(ctx context.Context, baseURL string, timeout time.Duration, baseClient *http.Client) omlxProbeOutcome {
+	return probeOMLXHealthLoopbackWithHooks(ctx, baseURL, timeout, baseClient, nil, nil)
+}
+
+func probeOMLXHealthLoopbackWithHooks(
+	ctx context.Context,
+	baseURL string,
+	timeout time.Duration,
+	baseClient *http.Client,
+	detectFamilies omlxLocalhostFamilyDetector,
+	rawDial omlxLoopbackDialFunc,
+) omlxProbeOutcome {
 	now := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
@@ -951,11 +978,18 @@ func probeOMLXHealthLoopback(ctx context.Context, baseURL string, timeout time.D
 	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(attemptDeadline) {
 		attemptDeadline = parentDeadline
 	}
-	outcome, _ := probeOMLXHealthLoopbackUntil(ctx, endpoint, attemptDeadline, baseClient)
+	outcome, _ := probeOMLXHealthLoopbackUntilWithHooks(ctx, endpoint, attemptDeadline, baseClient, detectFamilies, rawDial)
 	return outcome
 }
 
-func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string, attemptDeadline time.Time, baseClient *http.Client) (omlxProbeOutcome, bool) {
+func probeOMLXHealthLoopbackUntilWithHooks(
+	ctx context.Context,
+	validatedEndpoint string,
+	attemptDeadline time.Time,
+	baseClient *http.Client,
+	detectFamilies omlxLocalhostFamilyDetector,
+	rawDial omlxLoopbackDialFunc,
+) (omlxProbeOutcome, bool) {
 	entryNow := time.Now()
 	if err := omlxParentContextErr(ctx, entryNow); err != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, false
@@ -963,6 +997,13 @@ func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string,
 	remaining := attemptDeadline.Sub(entryNow)
 	if remaining <= 0 {
 		return omlxProbeOutcome{status: OMLXProbeTimeout, err: context.DeadlineExceeded}, false
+	}
+	needV4, needV6 := true, true
+	if target, ok := parseOMLXDialTarget(validatedEndpoint); ok && target.hasTarget && target.ip == nil {
+		needV4, needV6 = resolveOMLXLocalhostFamilies(detectFamilies)
+	}
+	attemptFamilies := func() (bool, bool) {
+		return needV4, needV6
 	}
 	probeCtx, cancel := context.WithDeadline(ctx, attemptDeadline)
 	defer cancel()
@@ -974,7 +1015,7 @@ func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string,
 		h := host
 		connectedHost.CompareAndSwap(nil, &h)
 	}
-	client := wrapOneShotOMLXDiscoveryHTTPClient(baseClient, remaining, recordConnectedHost)
+	client := wrapOneShotOMLXDiscoveryHTTPClientWithHooks(baseClient, remaining, attemptFamilies, rawDial, recordConnectedHost)
 	client.Jar = nil
 	defer closeOwnedHTTPTransport(client)
 	traceCtx := httptrace.WithClientTrace(probeCtx, &httptrace.ClientTrace{
@@ -994,7 +1035,7 @@ func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string,
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := client.Do(req)
 	if err != nil {
-		return classifyOMLXProbeTransportError(ctx, probeCtx, attemptDeadline, time.Now(), validatedEndpoint, err), true
+		return classifyOMLXProbeTransportErrorWithFamilies(ctx, probeCtx, attemptDeadline, time.Now(), validatedEndpoint, err, needV4, needV6), true
 	}
 	if resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
@@ -1067,8 +1108,15 @@ func resolvedOMLXProbeBaseURL(validatedEndpoint, connectedHost string) string {
 	return parsed.Scheme + "://" + net.JoinHostPort(hostLiteral, parsed.Port()) + basePath
 }
 
-var detectOMLXLocalhostFamilies = sync.OnceValues(func() (bool, bool) {
-	addrs, err := net.InterfaceAddrs()
+func detectOMLXLocalhostFamilies() (bool, bool) {
+	return detectOMLXLocalhostFamiliesFromAddrs(net.InterfaceAddrs)
+}
+
+func detectOMLXLocalhostFamiliesFromAddrs(listAddrs func() ([]net.Addr, error)) (bool, bool) {
+	if listAddrs == nil {
+		return true, true
+	}
+	addrs, err := listAddrs()
 	if err != nil {
 		return true, true
 	}
@@ -1092,11 +1140,22 @@ var detectOMLXLocalhostFamilies = sync.OnceValues(func() (bool, bool) {
 			hasV6 = true
 		}
 	}
+	return normalizeOMLXLocalhostFamilies(hasV4, hasV6)
+}
+
+func normalizeOMLXLocalhostFamilies(hasV4, hasV6 bool) (bool, bool) {
 	if !hasV4 && !hasV6 {
 		return true, true
 	}
 	return hasV4, hasV6
-})
+}
+
+func resolveOMLXLocalhostFamilies(detect omlxLocalhostFamilyDetector) (bool, bool) {
+	if detect == nil {
+		return detectOMLXLocalhostFamilies()
+	}
+	return normalizeOMLXLocalhostFamilies(detect())
+}
 
 type omlxLoopbackDialCandidate struct {
 	network string
@@ -1105,6 +1164,15 @@ type omlxLoopbackDialCandidate struct {
 }
 
 func dialOMLXDiscoveryLoopback(timeout time.Duration, onConnected func(string)) func(ctx context.Context, network, address string) (net.Conn, error) {
+	return dialOMLXDiscoveryLoopbackWithHooks(timeout, nil, nil, onConnected)
+}
+
+func dialOMLXDiscoveryLoopbackWithHooks(
+	timeout time.Duration,
+	detectFamilies omlxLocalhostFamilyDetector,
+	rawDial omlxLoopbackDialFunc,
+	onConnected func(string),
+) func(ctx context.Context, network, address string) (net.Conn, error) {
 	baseTimeout := timeout
 	if baseTimeout <= 0 {
 		baseTimeout = 5 * time.Second
@@ -1164,7 +1232,6 @@ func dialOMLXDiscoveryLoopback(timeout time.Duration, onConnected func(string)) 
 				})
 			}
 		} else if strings.EqualFold(trimmedHost, "localhost") {
-			hasV4, hasV6 := detectOMLXLocalhostFamilies()
 			switch network {
 			case "tcp4":
 				candidates = append(candidates, omlxLoopbackDialCandidate{
@@ -1179,6 +1246,7 @@ func dialOMLXDiscoveryLoopback(timeout time.Duration, onConnected func(string)) 
 					ip:      "::1",
 				})
 			default:
+				hasV4, hasV6 := resolveOMLXLocalhostFamilies(detectFamilies)
 				if hasV4 {
 					candidates = append(candidates, omlxLoopbackDialCandidate{
 						network: "tcp4",
@@ -1221,8 +1289,14 @@ func dialOMLXDiscoveryLoopback(timeout time.Duration, onConnected func(string)) 
 					stepTimeout = split
 				}
 			}
-			dialer := net.Dialer{Timeout: stepTimeout}
-			conn, dialErr := dialer.DialContext(ctx, cand.network, cand.addr)
+			var conn net.Conn
+			var dialErr error
+			if rawDial != nil {
+				conn, dialErr = rawDial(ctx, stepTimeout, cand.network, cand.addr)
+			} else {
+				dialer := net.Dialer{Timeout: stepTimeout}
+				conn, dialErr = dialer.DialContext(ctx, cand.network, cand.addr)
+			}
 			if dialErr == nil {
 				if onConnected != nil {
 					onConnected(cand.ip)
@@ -1238,7 +1312,13 @@ func dialOMLXDiscoveryLoopback(timeout time.Duration, onConnected func(string)) 
 	}
 }
 
-func wrapOneShotOMLXDiscoveryHTTPClient(base *http.Client, timeout time.Duration, onConnected func(string)) *http.Client {
+func wrapOneShotOMLXDiscoveryHTTPClientWithHooks(
+	base *http.Client,
+	timeout time.Duration,
+	detectFamilies omlxLocalhostFamilyDetector,
+	rawDial omlxLoopbackDialFunc,
+	onConnected func(string),
+) *http.Client {
 	client := wrapOneShotDirectLoopbackHTTPClient(base, timeout)
 	if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
 		hasCustomDial := false
@@ -1248,24 +1328,28 @@ func wrapOneShotOMLXDiscoveryHTTPClient(base *http.Client, timeout time.Duration
 			}
 		}
 		if !hasCustomDial {
-			tr.DialContext = dialOMLXDiscoveryLoopback(timeout, onConnected)
+			tr.DialContext = dialOMLXDiscoveryLoopbackWithHooks(timeout, detectFamilies, rawDial, onConnected)
 		}
 	}
 	return client
 }
 
-func ensureOMLXDiscoveryLoopbackHTTPClient(base *http.Client) *http.Client {
+func ensureOMLXDiscoveryLoopbackHTTPClientWithHooks(
+	base *http.Client,
+	detectFamilies omlxLocalhostFamilyDetector,
+	rawDial omlxLoopbackDialFunc,
+) *http.Client {
 	if base == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = nil
-		tr.DialContext = dialOMLXDiscoveryLoopback(0, nil)
+		tr.DialContext = dialOMLXDiscoveryLoopbackWithHooks(0, detectFamilies, rawDial, nil)
 		return &http.Client{Transport: tr}
 	}
 	if base.Transport == nil {
 		cloned := *base
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = nil
-		tr.DialContext = dialOMLXDiscoveryLoopback(0, nil)
+		tr.DialContext = dialOMLXDiscoveryLoopbackWithHooks(0, detectFamilies, rawDial, nil)
 		cloned.Transport = tr
 		return &cloned
 	}
@@ -1273,7 +1357,7 @@ func ensureOMLXDiscoveryLoopbackHTTPClient(base *http.Client) *http.Client {
 		cloned := *base
 		trClone := tr.Clone()
 		trClone.Proxy = nil
-		trClone.DialContext = dialOMLXDiscoveryLoopback(0, nil)
+		trClone.DialContext = dialOMLXDiscoveryLoopbackWithHooks(0, detectFamilies, rawDial, nil)
 		cloned.Transport = trClone
 		return &cloned
 	}
@@ -1281,6 +1365,20 @@ func ensureOMLXDiscoveryLoopbackHTTPClient(base *http.Client) *http.Client {
 }
 
 func classifyOMLXProbeTransportError(parentCtx, probeCtx context.Context, attemptDeadline, now time.Time, validatedEndpoint string, err error) omlxProbeOutcome {
+	needV4, needV6 := true, true
+	if target, ok := parseOMLXDialTarget(validatedEndpoint); ok && target.hasTarget && target.ip == nil {
+		needV4, needV6 = detectOMLXLocalhostFamilies()
+	}
+	return classifyOMLXProbeTransportErrorWithFamilies(parentCtx, probeCtx, attemptDeadline, now, validatedEndpoint, err, needV4, needV6)
+}
+
+func classifyOMLXProbeTransportErrorWithFamilies(
+	parentCtx, probeCtx context.Context,
+	attemptDeadline, now time.Time,
+	validatedEndpoint string,
+	err error,
+	needV4, needV6 bool,
+) omlxProbeOutcome {
 	if parentErr := omlxParentContextErr(parentCtx, now); parentErr != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
 	}
@@ -1290,7 +1388,7 @@ func classifyOMLXProbeTransportError(parentCtx, probeCtx context.Context, attemp
 	if isOMLXProbeTimeout(probeCtx, attemptDeadline, now, err) {
 		return omlxProbeOutcome{status: OMLXProbeTimeout, err: err}
 	}
-	if isOMLXProbeConnRefusedAtEndpoint(err, validatedEndpoint) {
+	if isOMLXProbeConnRefusedAtEndpointWithFamilies(err, validatedEndpoint, runtime.GOOS, needV4, needV6) {
 		return omlxProbeOutcome{status: OMLXProbeConnRefused, err: err}
 	}
 	if isOMLXProbeConnResetOrEOF(err) {
@@ -1384,12 +1482,11 @@ func isOMLXProbeConnRefusedForOS(err error, goos string) bool {
 	return isOMLXProbeConnRefusedAtEndpointForOS(err, "", goos)
 }
 
-func isOMLXProbeConnRefusedAtEndpoint(err error, targetEndpoint string) bool {
-	return isOMLXProbeConnRefusedAtEndpointForOS(err, targetEndpoint, runtime.GOOS)
-}
-
 func isOMLXProbeConnRefusedAtEndpointForOS(err error, targetEndpoint, goos string) bool {
-	needV4, needV6 := detectOMLXLocalhostFamilies()
+	needV4, needV6 := true, true
+	if target, ok := parseOMLXDialTarget(targetEndpoint); ok && target.hasTarget && target.ip == nil {
+		needV4, needV6 = detectOMLXLocalhostFamilies()
+	}
 	return isOMLXProbeConnRefusedAtEndpointWithFamilies(err, targetEndpoint, goos, needV4, needV6)
 }
 
