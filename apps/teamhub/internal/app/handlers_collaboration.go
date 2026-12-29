@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -202,16 +203,37 @@ func (a *App) forwardRoomMessage(c *gin.Context) {
 	}
 }
 
+// A missing target opts into default delivery. Explicit nulls or repeated
+// targets must not silently downgrade a pinned send to default delivery.
+type messageComputerField struct {
+	id *string
+}
+
+func (field *messageComputerField) UnmarshalJSON(data []byte) error {
+	if field.id != nil {
+		return errors.New("duplicate target computer")
+	}
+	if err := json.Unmarshal(data, &field.id); err != nil || field.id == nil {
+		return errors.New("invalid target computer")
+	}
+	return nil
+}
+
 func (a *App) createMessage(c *gin.Context) {
 	key, ok := a.requireIdempotencyKey(c)
 	if !ok {
 		return
 	}
-	var request httpapi.MessageCreateRequest
-	if err := decodeJSON(c, &request); err != nil {
+	var input struct {
+		httpapi.MessageCreateRequest
+		Target messageComputerField `json:"target_computer_id"`
+	}
+	if err := decodeJSON(c, &input); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "message content is invalid")
 		return
 	}
+	request := input.MessageCreateRequest
+	request.TargetComputerId = input.Target.id
 	content, err := collaboration.NormalizeMessageCreateRequest(request)
 	if err != nil {
 		if errors.Is(err, collaboration.ErrInvalidRuntimeDirectives) {
@@ -222,6 +244,18 @@ func (a *App) createMessage(c *gin.Context) {
 		return
 	}
 	result, err := a.collaboration.CreateMessage(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"), request, content, key)
+	if errors.Is(err, collaboration.ErrTargetComputerUnavailable) {
+		a.writeError(c, http.StatusForbidden, "TARGET_COMPUTER_UNAVAILABLE", "This computer is no longer available. Choose another computer.")
+		return
+	}
+	if errors.Is(err, collaboration.ErrTargetComputerOffline) {
+		a.writeError(c, http.StatusConflict, "TARGET_COMPUTER_OFFLINE", "The selected computer is offline. Wait for it to reconnect or choose another computer.")
+		return
+	}
+	if errors.Is(err, collaboration.ErrTargetComputerMismatch) {
+		a.writeError(c, http.StatusConflict, "TARGET_COMPUTER_MISMATCH", "Choose a computer that runs the recipient or mention an Agent on the selected computer.")
+		return
+	}
 	if errors.Is(err, collaboration.ErrRoomMembersChanged) {
 		a.writeError(c, http.StatusConflict, "ROOM_MEMBERS_CHANGED", "The group changed. Check who will see this message before sending again.")
 		return

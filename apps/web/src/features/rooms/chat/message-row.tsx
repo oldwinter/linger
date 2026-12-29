@@ -1,3 +1,4 @@
+import { ComputerLabel } from "./target-computer/computer-label";
 /* oxlint-disable react-doctor/no-giant-component -- ConversationMessageRow still owns card, attachment, Thread, and runtime presentation; splitting that ownership is a separate refactor. */
 import "@/app/room-chat-surface.css";
 import {
@@ -1092,6 +1093,9 @@ function ConversationMessageRow({
         ) : null}
       </div>
       <div className="room-message-content min-w-0 flex-1">
+        {message.target_computer_id ? (
+          <ComputerLabel id={message.target_computer_id} />
+        ) : null}
         {!isOwn && showAuthor ? (
           <MessageAuthorHeader
             author={message.author}
@@ -2042,6 +2046,9 @@ export function PendingMessageRow({
         ) : null}
       </div>
       <div className="room-message-content min-w-0 flex-1">
+        {message.targetComputerId ? (
+          <ComputerLabel id={message.targetComputerId} />
+        ) : null}
         {contextMessages.length ? (
           <ReplyContext
             label={t(chatMessages.pendingReplyContext)}

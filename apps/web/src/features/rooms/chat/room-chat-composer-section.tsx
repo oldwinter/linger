@@ -1,3 +1,7 @@
+import {
+  useComputerTarget,
+  useDraftComputer,
+} from "./target-computer/computer-target";
 import { usePrivacyHold } from "../privacy-hold-lingerx/use-privacy-hold";
 import { OutboxReview } from "../privacy-hold-lingerx/outbox-review";
 import { useQuery } from "@tanstack/react-query";
@@ -556,8 +560,10 @@ export function RoomChatComposerSection({
       ),
     [agentDirectory.data?.items],
   );
+  const targetComputerId = useDraftComputer(draftScope);
   const localComputers = useQuery({
     ...localComputersQueryOptions(client, tenantId),
+    ...(targetComputerId ? { refetchInterval: 3000 } : {}),
     enabled: members.items.some((member) => member.actor.kind === "agent"),
     retry: false,
   });
@@ -1211,9 +1217,19 @@ export function RoomChatComposerSection({
     }
   };
 
+  const computer = useComputerTarget({
+    scope: draftScope,
+    id: targetComputerId,
+    computers: localComputers.data?.items,
+    unavailable: localComputers.isError,
+    hasFiles,
+    directComputerId: directAgentRegistration?.runtime.placement?.computer_id,
+    onChange: () => setPendingHighRiskSend(null),
+  });
   const handleSend = useCallback(
     (composition: MessageComposition) => {
-      if (!privacy.allowed()) return false;
+      if (computer.blocked || !privacy.allowed()) return false;
+      if (targetComputerId) composition = { ...composition, targetComputerId };
       const hasAttachmentsOrDocs =
         composition.files.length > 0 ||
         (composition.documentContexts?.length ?? 0) > 0;
@@ -1222,6 +1238,7 @@ export function RoomChatComposerSection({
         composition.mentions,
       );
       if (slashDecision.kind === "layer2_action" && !hasAttachmentsOrDocs) {
+        if (targetComputerId) throw new Error(computer.commandError);
         setLiveDraftBody("");
         setPendingHighRiskSend(null);
         runtimeSlash.executeLayer2Action(
@@ -1264,7 +1281,15 @@ export function RoomChatComposerSection({
       });
       return outcome === "blocked_high_risk" ? false : outcome;
     },
-    [interactions.composerRef, privacy, runtimeSlash, sendGuardedMessage],
+    [
+      computer.blocked,
+      computer.commandError,
+      targetComputerId,
+      interactions.composerRef,
+      privacy,
+      runtimeSlash,
+      sendGuardedMessage,
+    ],
   );
 
   const currentRoomIdRef = useRef(roomId);
@@ -1773,6 +1798,7 @@ export function RoomChatComposerSection({
         {delivery.quoteExpired && (
           <QuoteExpiredNotice onDismiss={delivery.dismissQuoteNotice} />
         )}
+        {computer.notice}
         <MessageComposer
           admittableAgentIds={admittableAgentIds}
           agentPeek={agentPeek}
@@ -1841,6 +1867,7 @@ export function RoomChatComposerSection({
             writeRoomComposerDraft(draftScope, {
               ...draft,
               // Reply context and material selection own their own fields.
+              targetComputerId: stored.targetComputerId,
               inlineQuotes: stored.inlineQuotes,
               blockQuote: stored.blockQuote,
               contextMessages: stored.contextMessages,
@@ -1882,21 +1909,24 @@ export function RoomChatComposerSection({
           slashCommands={slashCommands}
           slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
           toolbarAddon={
-            <Suspense fallback={null}>
-              <ComposerPrivacyShield
-                agentWorking={agentWorking}
-                directAgentRuntime={directAgentRegistration?.runtime}
-                draftBody={deferredDraftBody}
-                onChannelSync={handleChannelSync}
-                onDraftCheckerSync={handleDraftCheckerSync}
-                onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
-                onOverviewSync={handleOverviewSync}
-                onReplaceDraftBody={handleReplaceDraftBody}
-                roomId={roomId}
-                teamHubClient={client}
-                tenantId={tenantId}
-              />
-            </Suspense>
+            <>
+              {computer.picker}
+              <Suspense fallback={null}>
+                <ComposerPrivacyShield
+                  agentWorking={agentWorking}
+                  directAgentRuntime={directAgentRegistration?.runtime}
+                  draftBody={deferredDraftBody}
+                  onChannelSync={handleChannelSync}
+                  onDraftCheckerSync={handleDraftCheckerSync}
+                  onOpenJury={localJuryEnabled ? openJuryDialog : undefined}
+                  onOverviewSync={handleOverviewSync}
+                  onReplaceDraftBody={handleReplaceDraftBody}
+                  roomId={roomId}
+                  teamHubClient={client}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            </>
           }
           onVoiceModePresentation={updateVoiceLiveDraft}
           onCancelAttachment={delivery.cancelAttachment}
@@ -1963,7 +1993,9 @@ export function RoomChatComposerSection({
             ) : undefined
           }
           onSend={handleSend}
-          sendBlocked={Boolean(directPeerState.blockedPlugin)}
+          sendBlocked={
+            computer.blocked || Boolean(directPeerState.blockedPlugin)
+          }
           isVoiceDraftCurrent={(expected) =>
             readRoomComposerDraft(draftScope).body === expected
           }

@@ -31,10 +31,15 @@ func (s *Service) RoomQueuedMessages(ctx context.Context, accountID, roomID stri
 		if !exists {
 			idx = len(items)
 			indexByMessage[row.MessageID] = idx
+			var target *string
+			if row.TargetComputerID != "" {
+				target = &row.TargetComputerID
+			}
 			items = append(items, httpapi.RoomQueuedMessage{
-				MessageId:  row.MessageID,
-				RoomId:     row.RoomID,
-				RawMessage: row.RawMessage,
+				MessageId:        row.MessageID,
+				TargetComputerId: target,
+				RoomId:           row.RoomID,
+				RawMessage:       row.RawMessage,
 				Author: httpapi.ActorRef{
 					Id:          row.AuthorID,
 					TenantId:    row.TenantID,

@@ -21219,6 +21219,8 @@ export interface components {
       run_id?: string;
     };
     Message: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       id: components["schemas"]["Id"];
       tenant_id: components["schemas"]["Id"];
       room_id: components["schemas"]["Id"];
@@ -21865,6 +21867,8 @@ export interface components {
       status: "canceled" | "not_running";
     };
     RoomQueuedMessage: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       message_id: components["schemas"]["Id"];
       room_id: components["schemas"]["Id"];
       raw_message: string;
@@ -22415,6 +22419,8 @@ export interface components {
     };
     /** @description context_message_ids are optional context and never satisfy the Message content requirement by themselves. raw_message and segments may be empty only when attachment_upload_ids or context_document_version_ids is non-empty. */
     MessageCreateRequest: {
+      /** @description Explicit Local Computer required for this Message. Never substitute another Computer when unavailable. Omission keeps normal Agent delivery. */
+      target_computer_id?: components["schemas"]["Id"];
       /** @description Optional reviewed group roster. A change before commit rejects the send with ROOM_MEMBERS_CHANGED. */
       expected_membership?: {
         actor_id: components["schemas"]["Id"];

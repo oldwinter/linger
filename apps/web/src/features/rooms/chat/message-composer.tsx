@@ -171,6 +171,7 @@ export interface MessageComposition {
   validateQueuedSend?: () => boolean;
   clientId?: string;
   deliveryMode?: TeamHubMessageDeliveryMode;
+  targetComputerId?: string;
   runtimeDirectives?: TeamHubRuntimeDirectives;
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
   contextMessages?: TeamHubMessage[];

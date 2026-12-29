@@ -119,8 +119,20 @@ export function useRoomChatConversationState({
   });
   const firstMessageId = orderedMessages[0]?.id;
   const draftScope = useMemo(
-    () => ({ accountId: identity.account.id, roomId, tenantId }),
-    [identity.account.id, roomId, tenantId],
+    () => ({
+      accountId: identity.account.id,
+      roomId,
+      tenantId,
+      memoryOnly:
+        room.memory_excluded === true || room.side_chat_kind === "btw",
+    }),
+    [
+      identity.account.id,
+      roomId,
+      tenantId,
+      room.memory_excluded,
+      room.side_chat_kind,
+    ],
   );
   const initialDraft = readRoomComposerDraft(draftScope);
   const currentActorId = identity.actors.find(
@@ -185,6 +197,7 @@ export function useRoomChatConversationState({
     localComputers,
   );
   const interactions = useRoomMessageInteractions({
+    memoryOnly: draftScope.memoryOnly,
     accountId: identity.account.id,
     canCompose:
       !room.channel &&
