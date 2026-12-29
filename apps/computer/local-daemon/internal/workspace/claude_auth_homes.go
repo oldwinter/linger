@@ -78,6 +78,9 @@ func VisitClaudeAuthEnvironments(ctx context.Context, root string, environment m
 		err := func() error {
 			claudeAuthCheckMu.Lock()
 			defer claudeAuthCheckMu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			home, err := claimRuntimeHomePath(homePath)
 			if errors.Is(err, ErrRuntimeHomeInUse) {
 				return nil
@@ -90,7 +93,7 @@ func VisitClaudeAuthEnvironments(ctx context.Context, root string, environment m
 			for name, value := range environment {
 				prepared[name] = value
 			}
-			err = configureClaudeCredentials(configRoot, prepared, func() error {
+			err = configureClaudeCredentials(ctx, configRoot, prepared, func() error {
 				if retireResident(homePath) != nil {
 					return ErrRuntimeHomeInUse
 				}

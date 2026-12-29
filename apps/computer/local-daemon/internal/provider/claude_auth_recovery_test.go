@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -115,4 +116,371 @@ echo '{"loggedIn":true}'
 	if lines := strings.Count(string(probes), "\n"); lines != 2 {
 		t.Fatalf("ran %d authentication probes, want 2:\n%s", lines, probes)
 	}
+}
+
+func TestClaudeDiscoveryDefaultTimeoutVisitsManagedContextsAndDetectsAuthFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fixture")
+	}
+	root := t.TempDir()
+	executable := filepath.Join(root, "claude")
+	hostConfig := filepath.Join(root, ".claude")
+	homes := filepath.Join(root, "runtime-homes")
+	if err := os.MkdirAll(hostConfig, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostCred := `{"claudeAiOauth":{"accessToken":"host-token","expiresAt":4102444800000}}`
+	if err := os.WriteFile(filepath.Join(hostConfig, ".credentials.json"), []byte(hostCred), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var configDirs []string
+	for index := range 4 {
+		home := filepath.Join(homes, "claude", fmt.Sprintf("%064x", index))
+		configDir := filepath.Join(home, ".claude")
+		if err := os.MkdirAll(configDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Distinct newer native refreshes ensure all four managed Context homes
+		// retain distinct credentials and are each probed individually.
+		cred := fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"context-%d","expiresAt":%d}}`, index, 4102448400000+int64(index)*1000)
+		if err := os.WriteFile(filepath.Join(configDir, ".credentials.json"), []byte(cred), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		used := time.Now().Add(time.Duration(index-4) * time.Minute)
+		if err := os.Chtimes(home, used, used); err != nil {
+			t.Fatal(err)
+		}
+		configDirs = append(configDirs, configDir)
+	}
+
+	// Keep macOS Keychain lookups completely inside the test fixture.
+	securityPath := filepath.Join(root, "security")
+	securityTrace := filepath.Join(root, "security-trace")
+	securityScript := `#!/bin/sh
+if [ -n "$SECURITY_TRACE" ]; then
+  printf '%s\n' "$*" >> "$SECURITY_TRACE"
+fi
+if [ "$1" = "find-generic-password" ] && [ -n "$SECURITY_HOST_CRED" ]; then
+  for arg in "$@"; do
+    if [ "$arg" = "Claude Code-credentials" ]; then
+      printf '%s\n' "$SECURITY_HOST_CRED"
+      exit 0
+    fi
+  done
+fi
+exit 44
+`
+	if err := os.WriteFile(securityPath, []byte(securityScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("SECURITY_TRACE", securityTrace)
+	t.Setenv("SECURITY_HOST_CRED", hostCred)
+
+	claudeScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo '2.1.282 (Claude Code)'
+  exit 0
+fi
+if [ "$1 $2 $3" = "auth status --json" ]; then
+  echo "$CLAUDE_CONFIG_DIR" >> "$AUTH_TRACE"
+  if [ -n "$FAILED_CONFIG" ] && [ "$CLAUDE_CONFIG_DIR" = "$FAILED_CONFIG" ]; then
+    echo '{"loggedIn":false}'
+    exit 1
+  fi
+  echo '{"loggedIn":true}'
+  exit 0
+fi
+if [ "$1 $2" = "-p --input-format" ]; then
+  IFS= read -r _request
+  printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"linger-catalog","response":{"models":[{"value":"claude-fixture","displayName":"Claude fixture"}]}}}'
+  exit 0
+fi
+if [ "$1 $2" = "-p --output-format" ]; then
+  IFS= read -r _request
+  printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"linger-computer-doctor"}}'
+  exit 0
+fi
+exit 2
+`
+	if err := os.WriteFile(executable, []byte(claudeScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	primeTestExecutable(t, securityPath)
+	primeTestExecutable(t, executable, "AUTH_TRACE="+os.DevNull)
+	_ = os.Remove(securityTrace)
+
+	baseEnv := func(tracePath, failedConfig string) map[string]string {
+		return map[string]string{
+			"HOME":          root,
+			"PATH":          root + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"SHELL":         filepath.Join(root, "no-shell"),
+			"AUTH_TRACE":    tracePath,
+			"FAILED_CONFIG": failedConfig,
+		}
+	}
+
+	t.Run("discover_default_timeout_visits_all_managed_homes", func(t *testing.T) {
+		tracePath := filepath.Join(root, "trace-ready")
+		logged := captureProbeLog(t)
+		result, err := Discover(t.Context(), DiscoveryOptions{
+			Runtimes:        []string{"claude"},
+			ConfiguredPaths: map[string]string{"claude": executable},
+			RuntimeHomeRoot: homes,
+			Timeout:         0,
+			Environment:     baseEnv(tracePath, ""),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Diagnostics) != 1 || result.Diagnostics[0].Status != "ready" || result.Diagnostics[0].Error != nil {
+			t.Fatalf("Discover(Timeout=0) = %+v, want ready without error", result.Diagnostics)
+		}
+		traceBytes, err := os.ReadFile(tracePath)
+		if err != nil {
+			t.Fatalf("read auth trace: %v", err)
+		}
+		trace := string(traceBytes)
+		for i, configDir := range configDirs {
+			if !strings.Contains(trace, configDir+"\n") {
+				t.Fatalf("managed Claude Context home %d (%s) was skipped under default timeout:\n%s", i, configDir, trace)
+			}
+		}
+		if strings.Contains(logged.String(), "runner.runtime_auth.context_check_incomplete") {
+			t.Fatalf("unexpected context_check_incomplete warning under default timeout:\n%s", logged.String())
+		}
+		if runtime.GOOS == "darwin" {
+			secCalls, err := os.ReadFile(securityTrace)
+			if err != nil || !strings.Contains(string(secCalls), "Claude Code-credentials") {
+				t.Fatalf("expected isolated macOS Keychain stub calls under normalized probeCtx: err=%v calls=%q", err, string(secCalls))
+			}
+		}
+	})
+
+	t.Run("discover_default_timeout_detects_unauthenticated_managed_home", func(t *testing.T) {
+		tracePath := filepath.Join(root, "trace-unauth")
+		failedConfig := configDirs[3]
+		logged := captureProbeLog(t)
+		result, err := Discover(t.Context(), DiscoveryOptions{
+			Runtimes:        []string{"claude"},
+			ConfiguredPaths: map[string]string{"claude": executable},
+			RuntimeHomeRoot: homes,
+			Timeout:         0,
+			Environment:     baseEnv(tracePath, failedConfig),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Diagnostics) != 1 ||
+			result.Diagnostics[0].Status != "authentication_required" ||
+			result.Diagnostics[0].Error == nil ||
+			result.Diagnostics[0].Error.Code != "RUNTIME_AUTHENTICATION_REQUIRED" {
+			t.Fatalf("Discover(Timeout=0) missed unauthenticated managed Context home: %+v", result.Diagnostics)
+		}
+		traceBytes, err := os.ReadFile(tracePath)
+		if err != nil {
+			t.Fatalf("read auth trace: %v", err)
+		}
+		if !strings.Contains(string(traceBytes), failedConfig+"\n") {
+			t.Fatalf("unauthenticated managed Context home %s was not visited:\n%s", failedConfig, traceBytes)
+		}
+		if strings.Contains(logged.String(), "runner.runtime_auth.context_check_incomplete") {
+			t.Fatalf("unexpected context_check_incomplete warning when detecting unauthenticated Context home:\n%s", logged.String())
+		}
+	})
+
+	t.Run("direct_probe_normalizes_zero_and_negative_timeout", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			timeout time.Duration
+			call    func(env map[string]string, timeout time.Duration) runtimeProbeOutcome
+		}{
+			{
+				name:    "probeRuntimeAuthentication_zero",
+				timeout: 0,
+				call: func(env map[string]string, timeout time.Duration) runtimeProbeOutcome {
+					return probeRuntimeAuthentication(t.Context(), "claude", executable, env, timeout, probeOptions{runtimeHomeRoot: homes})
+				},
+			},
+			{
+				name:    "runRuntimeAuthenticationProbe_negative",
+				timeout: -time.Second,
+				call: func(env map[string]string, timeout time.Duration) runtimeProbeOutcome {
+					return runRuntimeAuthenticationProbe(t.Context(), "claude", executable, env, timeout, probeOptions{runtimeHomeRoot: homes})
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tracePath := filepath.Join(root, "trace-"+tc.name)
+				failedConfig := configDirs[0]
+				logged := captureProbeLog(t)
+				outcome := tc.call(baseEnv(tracePath, failedConfig), tc.timeout)
+				if outcome.Status != "authentication_required" || outcome.Code != "RUNTIME_AUTHENTICATION_REQUIRED" {
+					t.Fatalf("%s outcome = %+v, want authentication_required", tc.name, outcome)
+				}
+				traceBytes, err := os.ReadFile(tracePath)
+				if err != nil {
+					t.Fatalf("read auth trace: %v", err)
+				}
+				if !strings.Contains(string(traceBytes), failedConfig+"\n") {
+					t.Fatalf("%s did not visit managed Context home %s:\n%s", tc.name, failedConfig, traceBytes)
+				}
+				if strings.Contains(logged.String(), "runner.runtime_auth.context_check_incomplete") {
+					t.Fatalf("%s emitted spurious context_check_incomplete warning:\n%s", tc.name, logged.String())
+				}
+			})
+		}
+	})
+}
+
+func TestRuntimeAuthProbeTimeoutNormalizationAndSingleFlightKeys(t *testing.T) {
+	env := map[string]string{"HOME": "/tmp/linger-home"}
+	opts := probeOptions{runtimeHomeRoot: "/tmp/linger-homes"}
+
+	for _, runtimeType := range AllRuntimeTypes() {
+		wantDefault := authProbeCap
+		if runtimeType == "antigravity" {
+			wantDefault = antigravityAuthProbeCap
+		}
+		if got := boundedAuthTimeoutForRuntime(runtimeType, 0); got != wantDefault {
+			t.Fatalf("boundedAuthTimeoutForRuntime(%s, 0) = %v, want %v", runtimeType, got, wantDefault)
+		}
+		if got := boundedAuthTimeoutForRuntime(runtimeType, -time.Second); got != wantDefault {
+			t.Fatalf("boundedAuthTimeoutForRuntime(%s, -1s) = %v, want %v", runtimeType, got, wantDefault)
+		}
+		if got := boundedAuthTimeoutForRuntime(runtimeType, wantDefault); got != wantDefault {
+			t.Fatalf("boundedAuthTimeoutForRuntime(%s, %v) = %v, want %v", runtimeType, wantDefault, got, wantDefault)
+		}
+		if got := boundedAuthTimeoutForRuntime(runtimeType, 60*time.Second); got != wantDefault {
+			t.Fatalf("boundedAuthTimeoutForRuntime(%s, 60s) = %v, want %v", runtimeType, got, wantDefault)
+		}
+		explicitShort := 2 * time.Second
+		if got := boundedAuthTimeoutForRuntime(runtimeType, explicitShort); got != explicitShort {
+			t.Fatalf("boundedAuthTimeoutForRuntime(%s, %v) = %v, want %v", runtimeType, explicitShort, got, explicitShort)
+		}
+
+		keyZero := authProbeFlightKey(runtimeType, "/bin/runtime", env, 0, opts)
+		keyNeg := authProbeFlightKey(runtimeType, "/bin/runtime", env, -time.Second, opts)
+		keyCap := authProbeFlightKey(runtimeType, "/bin/runtime", env, wantDefault, opts)
+		keyOver := authProbeFlightKey(runtimeType, "/bin/runtime", env, 60*time.Second, opts)
+		keyShort := authProbeFlightKey(runtimeType, "/bin/runtime", env, explicitShort, opts)
+		if keyZero != keyNeg || keyZero != keyCap || keyZero != keyOver {
+			t.Fatalf("%s singleflight keys did not coalesce normalized timeouts: zero=%s neg=%s cap=%s over=%s",
+				runtimeType, keyZero, keyNeg, keyCap, keyOver)
+		}
+		if keyZero == keyShort {
+			t.Fatalf("%s explicit short timeout (%v) collided with normalized default key", runtimeType, explicitShort)
+		}
+		if runtimeType == "antigravity" {
+			if got := boundedAuthTimeoutForRuntime(runtimeType, authProbeCap); got != authProbeCap {
+				t.Fatalf("antigravity explicit %v was promoted to %v", authProbeCap, got)
+			}
+			keyExplicit15s := authProbeFlightKey(runtimeType, "/bin/runtime", env, authProbeCap, opts)
+			if keyZero == keyExplicit15s {
+				t.Fatal("antigravity explicit 15s key collided with 30s default key")
+			}
+		}
+	}
+
+	t.Run("coalesces_zero_negative_and_cap_in_flight_while_isolating_explicit_short", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX fixture")
+		}
+		root := t.TempDir()
+		executable := filepath.Join(root, "claude")
+		securityPath := filepath.Join(root, "security")
+		if err := os.WriteFile(securityPath, []byte("#!/bin/sh\nexit 44\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+		startedFile := filepath.Join(root, "started")
+		releaseFile := filepath.Join(root, "release")
+		traceFile := filepath.Join(root, "invocations")
+		script := `#!/bin/sh
+echo call >> "$INVOCATION_TRACE"
+if [ ! -f "$STARTED_FILE" ]; then
+  echo started > "$STARTED_FILE"
+fi
+while [ ! -f "$RELEASE_FILE" ]; do
+  /bin/sleep 0.01
+done
+echo '{"loggedIn":true}'
+`
+		if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		primeTestExecutable(t, securityPath)
+		envMap := map[string]string{
+			"HOME":              root,
+			"PATH":              root + string(os.PathListSeparator) + "/usr/bin:/bin",
+			"ANTHROPIC_API_KEY": "fixture-key",
+			"INVOCATION_TRACE":  traceFile,
+			"STARTED_FILE":      startedFile,
+			"RELEASE_FILE":      releaseFile,
+		}
+
+		// Launch leader with timeout=0; once it starts, launch callers with
+		// timeout=-1s and timeout=authProbeCap (must coalesce) plus an explicit
+		// shorter timeout=3s (must run independently).
+		outcomes := make([]runtimeProbeOutcome, 4)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			outcomes[0] = probeRuntimeAuthentication(t.Context(), "claude", executable, envMap, 0, probeOptions{})
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(startedFile); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if _, err := os.Stat(startedFile); err != nil {
+			t.Fatalf("leader auth probe did not start: %v", err)
+		}
+		for idx, timeout := range []time.Duration{-time.Second, authProbeCap, 3 * time.Second} {
+			wg.Add(1)
+			go func(slot int, dur time.Duration) {
+				defer wg.Done()
+				outcomes[slot] = probeRuntimeAuthentication(t.Context(), "claude", executable, envMap, dur, probeOptions{})
+			}(idx+1, timeout)
+		}
+		// Wait until both -1s and authProbeCap have joined the leader's flight
+		// (waiters == 3) and the explicit 3s caller has started its own flight,
+		// then release all in-flight probes deterministically.
+		defaultKey := authProbeFlightKey("claude", executable, envMap, 0, probeOptions{})
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			defaultAuthProbeFlight.mu.Lock()
+			call := defaultAuthProbeFlight.inFlight[defaultKey]
+			waiters := 0
+			if call != nil {
+				waiters = call.waiters
+			}
+			defaultAuthProbeFlight.mu.Unlock()
+			raw, err := os.ReadFile(traceFile)
+			if waiters == 3 && err == nil && strings.Count(string(raw), "\n") >= 2 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+
+		for i, out := range outcomes {
+			if out.Status != "ready" {
+				t.Fatalf("caller %d outcome = %+v, want ready", i, out)
+			}
+		}
+		rawTrace, err := os.ReadFile(traceFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Count(string(rawTrace), "\n"); got != 2 {
+			t.Fatalf("ran %d probes for [0, -1s, cap, 3s], want 2 (1 coalesced default + 1 explicit short):\n%s", got, rawTrace)
+		}
+	})
 }

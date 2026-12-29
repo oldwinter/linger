@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -27,7 +28,7 @@ func ConfigureClaudeContextHome(home, workspace, pluginRoot string, environment 
 	// Read the Computer's own configuration directory before seeding, which
 	// repoints CLAUDE_CONFIG_DIR at the isolated one.
 	configHome := ClaudeSourceHome(environment)
-	if err := configureClaudeCredentials(configRoot, environment, retireResident); err != nil {
+	if err := configureClaudeCredentials(context.Background(), configRoot, environment, retireResident); err != nil {
 		return nil, err
 	}
 	root, err := os.OpenRoot(workspace)

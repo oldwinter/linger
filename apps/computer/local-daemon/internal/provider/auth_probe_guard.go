@@ -35,11 +35,30 @@ const (
 var defaultAuthProbeFlight = newAuthProbeSingleFlight()
 
 type authProbeFlightCall struct {
-	done     chan struct{}
-	cancel   context.CancelFunc
-	waiters  int
-	canceled bool
-	outcome  runtimeProbeOutcome
+	done                chan struct{}
+	cancel              context.CancelCauseFunc
+	waiters             int
+	canceled            bool
+	completed           bool
+	outcome             runtimeProbeOutcome
+	optionalScanReady   bool
+	optionalScanRuntime string
+	optionalScanOutcome runtimeProbeOutcome
+	definiteLogout      bool
+}
+
+type authProbeOptionalScanPublisherKey struct{}
+
+type authProbeOptionalScanPublisher func(runtimeType string, outcome runtimeProbeOutcome)
+
+// publishOptionalAuthScanState records Claude-only optional managed-home scan
+// progress on the enclosing singleflight call so expiring deadline waiters can
+// preserve a proven host ready verdict without affecting other runtimes or
+// masking a confirmed logout.
+func publishOptionalAuthScanState(ctx context.Context, runtimeType string, outcome runtimeProbeOutcome) {
+	if publish, ok := ctx.Value(authProbeOptionalScanPublisherKey{}).(authProbeOptionalScanPublisher); ok && publish != nil {
+		publish(runtimeType, outcome)
+	}
 }
 
 // authProbeSingleFlight coalesces concurrent authentication probes targeting
@@ -76,24 +95,44 @@ func (f *authProbeSingleFlight) do(
 	// a single timeout would falsely cancel later stages when the caller's ctx
 	// had no deadline. Caller deadlines and cancellations are still enforced in
 	// await(), and runCancel fires immediately once the last waiter leaves.
-	runCtx, runCancel := context.WithCancel(context.Background())
+	runCtx, runCancel := context.WithCancelCause(context.Background())
 	call := &authProbeFlightCall{
 		done:    make(chan struct{}),
 		cancel:  runCancel,
 		waiters: 1,
 	}
+	flightCtx := context.WithValue(runCtx, authProbeOptionalScanPublisherKey{}, authProbeOptionalScanPublisher(func(runtimeType string, outcome runtimeProbeOutcome) {
+		if runtimeType != "claude" {
+			return
+		}
+		f.mu.Lock()
+		switch outcome.Status {
+		case "ready":
+			if !call.canceled && !call.definiteLogout && runCtx.Err() == nil {
+				call.optionalScanReady = true
+				call.optionalScanRuntime = runtimeType
+				call.optionalScanOutcome = cloneProbeOutcome(outcome)
+			}
+		case "authentication_required":
+			call.definiteLogout = true
+			call.optionalScanReady = false
+			call.optionalScanOutcome = cloneProbeOutcome(outcome)
+		}
+		f.mu.Unlock()
+	}))
 	f.inFlight[key] = call
 	f.mu.Unlock()
 
 	go func() {
-		outcome := fn(runCtx)
+		outcome := fn(flightCtx)
 		f.mu.Lock()
 		call.outcome = outcome
+		call.completed = true
 		if f.inFlight[key] == call {
 			delete(f.inFlight, key)
 		}
 		f.mu.Unlock()
-		runCancel()
+		runCancel(nil)
 		close(call.done)
 	}()
 
@@ -108,6 +147,18 @@ func (f *authProbeSingleFlight) await(ctx context.Context, key string, call *aut
 		f.mu.Lock()
 		call.waiters--
 		lastWaiter := call.waiters == 0
+		completed := call.completed
+		var completedOutcome runtimeProbeOutcome
+		if completed {
+			completedOutcome = cloneProbeOutcome(call.outcome)
+		}
+		definiteLogout := call.definiteLogout
+		optionalReady := call.optionalScanReady
+		optionalRuntime := call.optionalScanRuntime
+		var optionalOutcome runtimeProbeOutcome
+		if definiteLogout || optionalReady {
+			optionalOutcome = cloneProbeOutcome(call.optionalScanOutcome)
+		}
 		if lastWaiter {
 			call.canceled = true
 			if f.inFlight[key] == call {
@@ -116,11 +167,17 @@ func (f *authProbeSingleFlight) await(ctx context.Context, key string, call *aut
 		}
 		f.mu.Unlock()
 		if lastWaiter {
-			call.cancel()
+			call.cancel(ctx.Err())
 			<-call.done
 			// Preserve an explicit authentication_required verdict if the
 			// flight already observed sign-out before cancellation took effect.
 			if call.outcome.Status == "authentication_required" {
+				return cloneProbeOutcome(call.outcome)
+			}
+			// Preserve Claude host readiness strictly when host auth had
+			// already succeeded and entered its optional managed-home scan
+			// before cancellation took effect.
+			if call.outcome.Status == "ready" && optionalReady && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return cloneProbeOutcome(call.outcome)
 			}
 			// If the probe completed with a timeout or was canceled because the
@@ -141,6 +198,20 @@ func (f *authProbeSingleFlight) await(ctx context.Context, key string, call *aut
 				}
 				return out
 			}
+			return canceledProbeOutcome(ctx.Err())
+		}
+		if completed && completedOutcome.Status == "authentication_required" {
+			return completedOutcome
+		}
+		if definiteLogout {
+			return optionalOutcome
+		}
+		if optionalReady && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if completed && completedOutcome.Status == "ready" {
+				return completedOutcome
+			}
+			slog.Warn("runner.runtime_auth.context_check_incomplete", "runtime_type", optionalRuntime)
+			return optionalOutcome
 		}
 		return canceledProbeOutcome(ctx.Err())
 	}

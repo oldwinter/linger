@@ -2,5 +2,7 @@
 
 package workspace
 
-func readClaudeKeychain(string) ([]byte, error) { return nil, nil }
-func removeClaudeKeychain(string) error         { return nil }
+import "context"
+
+func readClaudeKeychain(context.Context, string) ([]byte, error) { return nil, nil }
+func removeClaudeKeychain(context.Context, string) error         { return nil }

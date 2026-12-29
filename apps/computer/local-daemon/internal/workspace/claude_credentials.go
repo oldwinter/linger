@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,7 +23,7 @@ var claudeKeychainRemove = removeClaudeKeychain
 // macOS shadows .credentials.json, including when its OAuth tokens are empty.
 // retireResident stops a parked Claude process on configRoot before any store
 // changes; nil means no process can be using configRoot.
-func configureClaudeCredentials(configRoot string, environment map[string]string, retireResident func() error) error {
+func configureClaudeCredentials(ctx context.Context, configRoot string, environment map[string]string, retireResident func() error) error {
 	source := environment["CLAUDE_CONFIG_DIR"]
 	keychainRoot := source // Empty selects Claude's default, unsuffixed login.
 	if source == "" {
@@ -38,7 +39,7 @@ func configureClaudeCredentials(configRoot string, environment map[string]string
 		var content []byte
 		if !explicitClaudeAuthEnvironment(environment) {
 			var err error
-			content, err = claudeKeychainRead(keychainRoot)
+			content, err = claudeKeychainRead(ctx, keychainRoot)
 			if err != nil {
 				return err
 			}
@@ -52,7 +53,7 @@ func configureClaudeCredentials(configRoot string, environment map[string]string
 				return errors.New("Claude credential is invalid")
 			}
 		}
-		if err := adoptClaudeCredential(configRoot, content, retireResident); err != nil {
+		if err := adoptClaudeCredential(ctx, configRoot, content, retireResident); err != nil {
 			return err
 		}
 	}
@@ -63,7 +64,7 @@ func configureClaudeCredentials(configRoot string, environment map[string]string
 // Track source generation separately from expiry: a new login/account can
 // have an equal/earlier expiry than a Context's refreshed token. If the source
 // has not changed, keep Claude's newer native refresh.
-func adoptClaudeCredential(configRoot string, source []byte, retireResident func() error) error {
+func adoptClaudeCredential(ctx context.Context, configRoot string, source []byte, retireResident func() error) error {
 	destination := filepath.Join(configRoot, ".credentials.json")
 	marker := filepath.Join(configRoot, ".linger-auth-source.sha256")
 	fingerprint := sha256.Sum256(source)
@@ -78,7 +79,7 @@ func adoptClaudeCredential(configRoot string, source []byte, retireResident func
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	scoped, err := claudeKeychainRead(configRoot)
+	scoped, err := claudeKeychainRead(ctx, configRoot)
 	if err != nil {
 		return err
 	}
@@ -119,7 +120,7 @@ func adoptClaudeCredential(configRoot string, source []byte, retireResident func
 		return err
 	}
 	if removeScoped {
-		if err := claudeKeychainRemove(configRoot); err != nil {
+		if err := claudeKeychainRemove(ctx, configRoot); err != nil {
 			return err
 		}
 	}
@@ -178,7 +179,13 @@ func explicitClaudeAuthEnvironment(environment map[string]string) bool {
 // state directory and abandoned directories are swept on restart. When empty,
 // it falls back to the OS temp directory and hardens the created directory with
 // privatefs before any credential is written.
-func ClaudeProbeEnvironment(environment map[string]string, baseDir string) (map[string]string, func(), error) {
+func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, baseDir string) (map[string]string, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	prepared := make(map[string]string, len(environment)+1)
 	for name, value := range environment {
 		prepared[name] = value
@@ -191,16 +198,16 @@ func ClaudeProbeEnvironment(environment map[string]string, baseDir string) (map[
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
-			_ = claudeKeychainRemove(configRoot)
+			_ = claudeKeychainRemove(context.Background(), configRoot)
 			_ = removeRoot()
 		})
 	}
 	if err := privatefs.EnsureDir(configRoot); err != nil {
-		release()
+		_ = removeRoot()
 		return nil, nil, err
 	}
-	if err := configureClaudeCredentials(configRoot, prepared, nil); err != nil {
-		release()
+	if err := configureClaudeCredentials(ctx, configRoot, prepared, nil); err != nil {
+		_ = removeRoot()
 		return nil, nil, err
 	}
 	return prepared, release, nil
@@ -237,7 +244,7 @@ func ClaudeModelInvokeEnvironment(configRoot string, environment map[string]stri
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return nil, errors.New("Claude configuration must be a managed directory")
 	}
-	if err := configureClaudeCredentials(configRoot, prepared, nil); err != nil {
+	if err := configureClaudeCredentials(context.Background(), configRoot, prepared, nil); err != nil {
 		return nil, err
 	}
 	return prepared, nil

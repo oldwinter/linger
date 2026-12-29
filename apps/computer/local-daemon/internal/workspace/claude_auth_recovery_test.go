@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -28,7 +29,7 @@ func TestClaudeReconcilesNativeKeychainAndHostRelogin(t *testing.T) {
 			stubClaudeKeychainEntries(t, entries)
 			configure := func() {
 				t.Helper()
-				if err := configureClaudeCredentials(root, map[string]string{"HOME": t.TempDir()}, nil); err != nil {
+				if err := configureClaudeCredentials(t.Context(), root, map[string]string{"HOME": t.TempDir()}, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -112,8 +113,8 @@ func TestClaudeScopedKeychainDeletionFailureDoesNotRecordRecovery(t *testing.T) 
 	root := t.TempDir()
 	entries := map[string][]byte{"": []byte(hostClaudeFixture), root: []byte(`{"claudeAiOauth":{"expiresAt":0}}`)}
 	stubClaudeKeychainEntries(t, entries)
-	claudeKeychainRemove = func(string) error { return errors.New("fixture access denied") }
-	err := configureClaudeCredentials(root, map[string]string{"HOME": t.TempDir()}, nil)
+	claudeKeychainRemove = func(context.Context, string) error { return errors.New("fixture access denied") }
+	err := configureClaudeCredentials(t.Context(), root, map[string]string{"HOME": t.TempDir()}, nil)
 	if err == nil {
 		t.Fatal("failed cleanup was silently accepted")
 	}
@@ -125,7 +126,7 @@ func TestClaudeScopedKeychainDeletionFailureDoesNotRecordRecovery(t *testing.T) 
 func TestClaudeProbeReleasesNativeKeychain(t *testing.T) {
 	entries := map[string][]byte{"": []byte(hostClaudeFixture)}
 	stubClaudeKeychainEntries(t, entries)
-	prepared, release, err := ClaudeProbeEnvironment(map[string]string{"HOME": t.TempDir()}, "")
+	prepared, release, err := ClaudeProbeEnvironment(t.Context(), map[string]string{"HOME": t.TempDir()}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +142,7 @@ func TestClaudeConfiguredSourceUsesItsOwnKeychain(t *testing.T) {
 	source, root := t.TempDir(), t.TempDir()
 	entries := map[string][]byte{"": []byte(refreshedClaudeFixture), source: []byte(hostClaudeFixture)}
 	stubClaudeKeychainEntries(t, entries)
-	if err := configureClaudeCredentials(root, map[string]string{"HOME": t.TempDir(), "CLAUDE_CONFIG_DIR": source}, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), root, map[string]string{"HOME": t.TempDir(), "CLAUDE_CONFIG_DIR": source}, nil); err != nil {
 		t.Fatal(err)
 	}
 	body, _ := os.ReadFile(filepath.Join(root, ".credentials.json"))

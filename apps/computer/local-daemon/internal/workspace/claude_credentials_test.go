@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,8 +19,8 @@ func stubClaudeKeychain(t *testing.T, content string) {
 func stubClaudeKeychainEntries(t *testing.T, entries map[string][]byte) {
 	t.Helper()
 	previousRead, previousRemove := claudeKeychainRead, claudeKeychainRemove
-	claudeKeychainRead = func(root string) ([]byte, error) { return entries[root], nil }
-	claudeKeychainRemove = func(root string) error {
+	claudeKeychainRead = func(_ context.Context, root string) ([]byte, error) { return entries[root], nil }
+	claudeKeychainRemove = func(_ context.Context, root string) error {
 		if root == "" {
 			t.Fatal("attempted to delete Host login")
 		}
@@ -50,7 +51,7 @@ func TestClaudeCredentialsPreferTheNativeKeychainOverAStaleHostFile(t *testing.T
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(filepath.Join(configRoot, ".credentials.json"))
@@ -72,7 +73,7 @@ func TestClaudeCredentialsAdoptTheHostKeychainWithoutAFile(t *testing.T) {
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(filepath.Join(configRoot, ".credentials.json"))
@@ -108,7 +109,7 @@ func TestClaudeCredentialsLeaveExplicitEnvironmentAuthAlone(t *testing.T) {
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(configRoot, ".credentials.json")); !os.IsNotExist(err) {
@@ -123,7 +124,7 @@ func TestClaudeCredentialsRejectAMalformedKeychain(t *testing.T) {
 	if err := os.MkdirAll(configRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureClaudeCredentials(configRoot, environment, nil); err == nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err == nil {
 		t.Fatal("malformed Keychain must not be reported as authenticated")
 	}
 	if _, err := os.Stat(filepath.Join(configRoot, ".credentials.json")); !os.IsNotExist(err) {
@@ -137,7 +138,7 @@ func TestClaudeCredentialsRejectAMalformedKeychain(t *testing.T) {
 func TestClaudeProbeEnvironmentMatchesTheContextRuntimeHome(t *testing.T) {
 	_, environment := claudeSource(t)
 	stubClaudeKeychain(t, `{"claudeAiOauth":{"accessToken":"keychain"}}`)
-	prepared, release, err := ClaudeProbeEnvironment(environment, "")
+	prepared, release, err := ClaudeProbeEnvironment(t.Context(), environment, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +166,7 @@ func TestClaudeProbeEnvironmentMatchesTheContextRuntimeHome(t *testing.T) {
 func TestClaudeProbeEnvironmentReportsNoCredentialWhenTheHostHasNone(t *testing.T) {
 	_, environment := claudeSource(t)
 	stubClaudeKeychain(t, "")
-	prepared, release, err := ClaudeProbeEnvironment(environment, "")
+	prepared, release, err := ClaudeProbeEnvironment(t.Context(), environment, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +220,7 @@ func TestClaudeCredentialsKeepARefreshedRuntimeToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -247,7 +248,7 @@ func TestClaudeCredentialsAdoptANewerHostLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -276,7 +277,7 @@ func TestClaudeCredentialsWithoutAnExpiryFollowTheHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -375,7 +376,7 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 		_, environment := claudeSource(t)
 		stubClaudeKeychain(t, `{"claudeAiOauth":{"accessToken":"keychain"}}`)
 		stateTempBase := filepath.Join(t.TempDir(), "daemon-state", "operation-tmp")
-		prepared, release, err := ClaudeProbeEnvironment(environment, stateTempBase)
+		prepared, release, err := ClaudeProbeEnvironment(t.Context(), environment, stateTempBase)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -412,7 +413,7 @@ func TestClaudeConfigRootEntryPointsProtectDirectoriesAndKeepProbesInStateBase(t
 	t.Run("ClaudeProbeEnvironment fallback protects OS temp dir", func(t *testing.T) {
 		_, environment := claudeSource(t)
 		stubClaudeKeychain(t, `{"claudeAiOauth":{"accessToken":"keychain"}}`)
-		prepared, release, err := ClaudeProbeEnvironment(environment, "")
+		prepared, release, err := ClaudeProbeEnvironment(t.Context(), environment, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -461,7 +462,7 @@ func TestClaudeCredentialsRepairLegacyLoosePermissionsOnUnchangedFastPath(t *tes
 	token := `{"claudeAiOauth":{"accessToken":"keychain","expiresAt":4102444800000}}`
 	stubClaudeKeychain(t, token)
 	configRoot := filepath.Join(t.TempDir(), ".claude")
-	if err := configureClaudeCredentials(configRoot, environment, nil); err != nil {
+	if err := configureClaudeCredentials(t.Context(), configRoot, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	credPath := filepath.Join(configRoot, ".credentials.json")
@@ -484,7 +485,7 @@ func TestClaudeCredentialsRepairLegacyLoosePermissionsOnUnchangedFastPath(t *tes
 	// Re-run with unchanged source and a resident process: files and directory
 	// must be repaired in place without retiring the resident.
 	retired := 0
-	if err := configureClaudeCredentials(configRoot, map[string]string{"HOME": environment["HOME"]}, func() error {
+	if err := configureClaudeCredentials(t.Context(), configRoot, map[string]string{"HOME": environment["HOME"]}, func() error {
 		retired++
 		return nil
 	}); err != nil {

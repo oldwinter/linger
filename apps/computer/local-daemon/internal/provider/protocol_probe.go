@@ -22,6 +22,8 @@ const maxProbeOutputBytes = 1024 * 1024
 
 var errProbeOutputLimit = errors.New("Runtime probe output exceeded one MiB")
 
+var errClaudeAuthStop = errors.New("claude authentication probe stopped")
+
 // authProbeCap bounds every authentication probe; tests lower it while no
 // probe runs.
 var authProbeCap = 15 * time.Second
@@ -135,11 +137,21 @@ func probeRuntime(ctx context.Context, runtimeType, executable string, environme
 	if options.defaultTimeout {
 		authTimeout = 0
 	}
+	effectiveAuthTimeout := boundedAuthTimeoutForRuntime(runtimeType, authTimeout)
 	authentication := runtimeProbeOutcome{Status: "ready"}
 	if policy.authenticationBeforeProtocol && policy.authenticationProbe != nil {
-		authCtx, authCancel := context.WithTimeout(ctx, boundedAuthTimeoutForRuntime(runtimeType, authTimeout))
-		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, authTimeout, options)
-		authCancel()
+		if runtimeType == "claude" {
+			// Claude checks the host login and then optionally scans managed
+			// Context homes under separate stage-scoped budgets inside
+			// runRuntimeAuthenticationProbe. Passing ctx directly prevents a
+			// single-stage outer deadline from cutting off a slow optional
+			// Context scan and discarding a healthy host verdict.
+			authentication = probeRuntimeAuthentication(ctx, runtimeType, executable, environment, effectiveAuthTimeout, options)
+		} else {
+			authCtx, authCancel := context.WithTimeout(ctx, effectiveAuthTimeout)
+			authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, effectiveAuthTimeout, options)
+			authCancel()
+		}
 		if authentication.Status != "ready" {
 			return authentication
 		}
@@ -169,8 +181,8 @@ func probeRuntime(ctx context.Context, runtimeType, executable string, environme
 		return runtimeProbeOutcome{Status: "incompatible", Code: "RUNTIME_INCOMPATIBLE", Message: "Runtime protocol handshake failed"}
 	}
 	if !policy.authenticationBeforeProtocol && policy.authenticationProbe != nil {
-		authCtx, authCancel := context.WithTimeout(ctx, boundedAuthTimeoutForRuntime(runtimeType, authTimeout))
-		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, authTimeout, options)
+		authCtx, authCancel := context.WithTimeout(ctx, effectiveAuthTimeout)
+		authentication = probeRuntimeAuthentication(authCtx, runtimeType, executable, environment, effectiveAuthTimeout, options)
 		authCancel()
 	}
 	authentication.protocolVerified = true
@@ -368,18 +380,26 @@ func probeClaudeAuthentication(ctx context.Context, executable string, environme
 	// happens to sit next to: execution moves CLAUDE_CONFIG_DIR to an isolated
 	// Context Runtime home, so a probe against the Host configuration can
 	// report ready for a Runtime that cannot authenticate once it runs.
-	prepared, release, err := localworkspace.ClaudeProbeEnvironment(environment, options.tempBase)
+	effectiveTimeout := boundedAuthTimeout(timeout)
+	hostCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
+	defer cancel()
+	prepared, release, err := localworkspace.ClaudeProbeEnvironment(hostCtx, environment, options.tempBase)
 	if err != nil {
-		return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Claude authentication status could not be verified"}
+		return runtimeProbeOutcome{
+			Status:   "error",
+			Code:     "RUNTIME_DIAGNOSTIC_FAILED",
+			Message:  "Claude authentication status could not be verified",
+			timedOut: errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(hostCtx), context.DeadlineExceeded),
+		}
 	}
 	defer release()
-	return probeClaudeAuthStatus(ctx, executable, prepared, timeout)
+	return probeClaudeAuthStatus(hostCtx, executable, prepared, effectiveTimeout)
 }
 
 func probeClaudeAuthStatus(ctx context.Context, executable string, prepared map[string]string, timeout time.Duration) runtimeProbeOutcome {
 	effectiveTimeout := boundedAuthTimeout(timeout)
 	stdout, _, err := runBoundedProbe(ctx, executable, []string{"auth", "status", "--json"}, native.ClaudeEnvironment(prepared), "", effectiveTimeout)
-	timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
+	timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(context.Cause(ctx), context.DeadlineExceeded)
 	var status struct {
 		LoggedIn *bool `json:"loggedIn"`
 	}
@@ -393,7 +413,7 @@ func probeClaudeAuthStatus(ctx context.Context, executable string, prepared map[
 	if !*status.LoggedIn && errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
 		return runtimeProbeOutcome{Status: "authentication_required", Code: "RUNTIME_AUTHENTICATION_REQUIRED", Message: "Claude Code login is required"}
 	}
-	return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Claude authentication status probe failed"}
+	return runtimeProbeOutcome{Status: "error", Code: "RUNTIME_DIAGNOSTIC_FAILED", Message: "Claude authentication status probe failed", timedOut: timedOut}
 }
 
 func boundedAuthTimeout(timeout time.Duration) time.Duration {
@@ -426,6 +446,9 @@ func boundedAuthTimeoutForRuntime(runtimeType string, timeout time.Duration) tim
 func protocolProbeTimeout(runtimeType string, timeout time.Duration, defaultTimeout bool) time.Duration {
 	if defaultTimeout && runtimeType == "antigravity" {
 		return boundedAntigravityAuthTimeout(0)
+	}
+	if timeout <= 0 {
+		return discoveryStageBudget
 	}
 	return timeout
 }
@@ -530,31 +553,45 @@ func (b *boundedProbeBuffer) String() string {
 }
 
 func probeRuntimeAuthentication(ctx context.Context, runtimeType, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
-	key := authProbeFlightKey(runtimeType, executable, environment, timeout, options)
+	effectiveTimeout := boundedAuthTimeoutForRuntime(runtimeType, timeout)
+	key := authProbeFlightKey(runtimeType, executable, environment, effectiveTimeout, options)
 	outcome, _ := defaultAuthProbeFlight.do(ctx, key, func(flightCtx context.Context) runtimeProbeOutcome {
-		return runRuntimeAuthenticationProbe(flightCtx, runtimeType, executable, environment, timeout, options)
+		return runRuntimeAuthenticationProbe(flightCtx, runtimeType, executable, environment, effectiveTimeout, options)
 	})
 	return outcome
 }
 
 func runRuntimeAuthenticationProbe(ctx context.Context, runtimeType, executable string, environment map[string]string, timeout time.Duration, options probeOptions) runtimeProbeOutcome {
-	outcome := runtimeDetectionPolicies[runtimeType].authenticationProbe(ctx, executable, environment, timeout, options)
-	if runtimeType != "claude" || outcome.Status != "ready" || options.runtimeHomeRoot == "" {
+	effectiveTimeout := boundedAuthTimeoutForRuntime(runtimeType, timeout)
+	outcome := runtimeDetectionPolicies[runtimeType].authenticationProbe(ctx, executable, environment, effectiveTimeout, options)
+	if runtimeType != "claude" || outcome.Status != "ready" || options.runtimeHomeRoot == "" || ctx.Err() != nil {
 		return outcome
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	publishOptionalAuthScanState(ctx, runtimeType, outcome)
+	probeCtx, cancel := context.WithTimeout(ctx, effectiveTimeout)
 	defer cancel()
 	err := localworkspace.VisitClaudeAuthEnvironments(probeCtx, options.runtimeHomeRoot, environment, retireClaudeResident, func(prepared map[string]string) error {
 		// The host check above already proved the executable and its login
 		// work. Only a definite logout in a Context home changes that result;
 		// a slow or unreadable probe there proves nothing either way.
-		checked := probeClaudeAuthStatus(probeCtx, executable, prepared, timeout)
+		checked := probeClaudeAuthStatus(probeCtx, executable, prepared, effectiveTimeout)
 		if checked.Status == "authentication_required" {
+			publishOptionalAuthScanState(ctx, runtimeType, checked)
 			outcome = checked
+			return errClaudeAuthStop
+		}
+		if checked.Status != "ready" && (checked.timedOut || probeCtx.Err() != nil) {
+			if cause := context.Cause(probeCtx); cause != nil {
+				return cause
+			}
+			return context.DeadlineExceeded
 		}
 		return nil
 	})
-	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+	if errors.Is(err, errClaudeAuthStop) {
+		return outcome
+	}
+	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(context.Cause(probeCtx), context.DeadlineExceeded)) {
 		// Homes the budget did not reach are unknown, not failed; each
 		// Operation reconciles its own home before Claude starts.
 		slog.Warn("runner.runtime_auth.context_check_incomplete", "runtime_type", runtimeType)

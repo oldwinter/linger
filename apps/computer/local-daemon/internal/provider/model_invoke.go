@@ -423,9 +423,12 @@ func (m ModelInvoker) invoke(ctx context.Context, request ModelInvokeRequest, in
 	if request.RuntimeType == "codex" {
 		invocation, err = codexModelInvocation(request, environment, root, work, installed, m.codexModelsCache())
 	} else {
-		invocation, err = claudeModelInvocation(request, environment, root, m.ClaudeConfigRoot, m.TempBase, installed)
+		invocation, err = claudeModelInvocation(ctx, request, environment, root, m.ClaudeConfigRoot, m.TempBase, installed)
 	}
 	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			return ModelInvokeResult{Outcome: ModelInvokeCanceled, Reason: "Model invocation was canceled"}
+		}
 		var unavailable modelInvokeUnavailableError
 		if errors.As(err, &unavailable) {
 			return ModelInvokeResult{Outcome: unavailable.outcome, Reason: unavailable.reason}
@@ -977,12 +980,12 @@ func (e *codexInvokeEvents) diagnostics() (string, native.RuntimeFailureDiagnost
 	return "", e.lastDiagnostics
 }
 
-func claudeModelInvocation(request ModelInvokeRequest, environment map[string]string, root, configRoot, tempBase string, installed ModelInvokeRuntime) (modelInvocation, error) {
+func claudeModelInvocation(ctx context.Context, request ModelInvokeRequest, environment map[string]string, root, configRoot, tempBase string, installed ModelInvokeRuntime) (modelInvocation, error) {
 	var prepared map[string]string
 	var release func()
 	var err error
 	if configRoot == "" {
-		prepared, release, err = localworkspace.ClaudeProbeEnvironment(environment, tempBase)
+		prepared, release, err = localworkspace.ClaudeProbeEnvironment(ctx, environment, tempBase)
 	} else {
 		prepared, err = localworkspace.ClaudeModelInvokeEnvironment(configRoot, environment)
 	}
