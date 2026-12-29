@@ -1123,6 +1123,7 @@ export class ComputerDaemonModule implements Module {
       }
     | undefined;
   #proxySyncGeneration = 0;
+  #proxySyncInFlight = 0;
   #observedExecutablePath: string | undefined;
   #observedBridgeProtocolVersion: number | undefined;
   #observedAppVersion: string | undefined;
@@ -1320,6 +1321,24 @@ export class ComputerDaemonModule implements Module {
 
   canDetachForUpdate(): boolean {
     return Boolean(this.#child?.detach);
+  }
+
+  // True whenever Desktop currently owns, is opening/syncing, or has not yet
+  // settled whether it must open an in-process loopback runtime proxy relay
+  // for the live managed Daemon. Restarting Electron closes that loopback
+  // listener and breaks in-flight Agent runtime requests, so shell-restart
+  // survival must fail closed until active work finishes.
+  hasDesktopOwnedRuntimeProxy(): boolean {
+    if (this.#activeProxy !== undefined || this.#proxySyncInFlight > 0) {
+      return true;
+    }
+    return Boolean(
+      this.#child &&
+      this.#childKind !== "standalone" &&
+      this.#options.resolveProxy &&
+      !isDesktopAirgapEnabled() &&
+      this.#env === undefined,
+    );
   }
 
   // Rotates the live Daemon to the expected binary right now and waits for the
@@ -2879,39 +2898,49 @@ export class ComputerDaemonModule implements Module {
     if (enabled) {
       this.#closeActiveProxy();
     }
-    const result = await new Promise<{
-      readonly acked: boolean;
-      readonly blockedCount: number;
-    }>((resolve) => {
-      const timer = setTimeout(() => {
-        this.#pendingAirgapAcks.delete(id);
-        resolve({ acked: false, blockedCount: 0 });
-      }, timeoutMs);
-      timer.unref?.();
-      this.#pendingAirgapAcks.set(id, (ack) => {
-        clearTimeout(timer);
-        if (!ack) {
-          resolve({ acked: false, blockedCount: 0 });
-          return;
-        }
-        resolve({ acked: true, blockedCount: ack.blockedCount });
-      });
-      const sent = this.#send(this.#child, {
-        type: "airgap.set",
-        id,
-        enabled,
-        source,
-      });
-      if (!sent) {
-        clearTimeout(timer);
-        this.#pendingAirgapAcks.delete(id);
-        resolve({ acked: false, blockedCount: 0 });
-      }
-    });
-    if (!enabled && result.acked && this.#child && !this.#stopping) {
-      void this.syncRuntimeProxy();
+    const restoringProxy = !enabled && Boolean(this.#options.resolveProxy);
+    if (restoringProxy) {
+      this.#proxySyncInFlight += 1;
     }
-    return result;
+    try {
+      const result = await new Promise<{
+        readonly acked: boolean;
+        readonly blockedCount: number;
+      }>((resolve) => {
+        const timer = setTimeout(() => {
+          this.#pendingAirgapAcks.delete(id);
+          resolve({ acked: false, blockedCount: 0 });
+        }, timeoutMs);
+        timer.unref?.();
+        this.#pendingAirgapAcks.set(id, (ack) => {
+          clearTimeout(timer);
+          if (!ack) {
+            resolve({ acked: false, blockedCount: 0 });
+            return;
+          }
+          resolve({ acked: true, blockedCount: ack.blockedCount });
+        });
+        const sent = this.#send(this.#child, {
+          type: "airgap.set",
+          id,
+          enabled,
+          source,
+        });
+        if (!sent) {
+          clearTimeout(timer);
+          this.#pendingAirgapAcks.delete(id);
+          resolve({ acked: false, blockedCount: 0 });
+        }
+      });
+      if (!enabled && result.acked && this.#child && !this.#stopping) {
+        void this.syncRuntimeProxy();
+      }
+      return result;
+    } finally {
+      if (restoringProxy) {
+        this.#proxySyncInFlight -= 1;
+      }
+    }
   }
 
   async setRuntimeModule(
@@ -3449,48 +3478,53 @@ export class ComputerDaemonModule implements Module {
       credential.gatewayUrl,
       ...(config.serverUrl ? [config.serverUrl] : []),
     ];
-    let proxy: Awaited<ReturnType<typeof openDaemonProxy>>;
+    this.#proxySyncInFlight += 1;
     try {
-      proxy = await openDaemonProxy(
-        baseEnv,
-        this.#options.resolveProxy,
-        directUrls,
-      );
-    } catch (error) {
-      ctx.log.warn("computer_daemon.runtime_proxy_sync_failed", {
-        error: String(error),
+      let proxy: Awaited<ReturnType<typeof openDaemonProxy>>;
+      try {
+        proxy = await openDaemonProxy(
+          baseEnv,
+          this.#options.resolveProxy,
+          directUrls,
+        );
+      } catch (error) {
+        ctx.log.warn("computer_daemon.runtime_proxy_sync_failed", {
+          error: String(error),
+        });
+        return;
+      }
+      if (
+        this.#stopping ||
+        this.#child !== child ||
+        syncGeneration !== this.#proxySyncGeneration ||
+        isDesktopAirgapEnabled()
+      ) {
+        proxy.close?.();
+        return;
+      }
+      const payload = extractDesktopRuntimeProxy(proxy.env, baseEnv);
+      const previousProxy = this.#activeProxy;
+      this.#activeProxy = proxy.close
+        ? {
+            close: proxy.close,
+            payload,
+            ...(observedPid !== undefined ? { pid: observedPid } : {}),
+          }
+        : undefined;
+      this.#send(child, {
+        type: "update_runtime_proxy",
+        ...payload,
       });
-      return;
+      if (previousProxy && previousProxy.close !== proxy.close) {
+        previousProxy.close();
+      }
+      ctx.log.info("computer_daemon.runtime_proxy_synced", {
+        source: proxy.source,
+        has_https_proxy: Boolean(payload.https_proxy),
+      });
+    } finally {
+      this.#proxySyncInFlight -= 1;
     }
-    if (
-      this.#stopping ||
-      this.#child !== child ||
-      syncGeneration !== this.#proxySyncGeneration ||
-      isDesktopAirgapEnabled()
-    ) {
-      proxy.close?.();
-      return;
-    }
-    const payload = extractDesktopRuntimeProxy(proxy.env, baseEnv);
-    const previousProxy = this.#activeProxy;
-    this.#activeProxy = proxy.close
-      ? {
-          close: proxy.close,
-          payload,
-          ...(observedPid !== undefined ? { pid: observedPid } : {}),
-        }
-      : undefined;
-    this.#send(child, {
-      type: "update_runtime_proxy",
-      ...payload,
-    });
-    if (previousProxy && previousProxy.close !== proxy.close) {
-      previousProxy.close();
-    }
-    ctx.log.info("computer_daemon.runtime_proxy_synced", {
-      source: proxy.source,
-      has_https_proxy: Boolean(payload.https_proxy),
-    });
   }
 
   async #tryAttachExistingDaemon(
@@ -3964,6 +3998,7 @@ export class ComputerDaemonModule implements Module {
       let startingDriver: HostDriver | undefined;
       let closeProxy: (() => void) | undefined;
       let proxyPayload: DesktopBridgeRuntimeProxy | undefined;
+      let proxySyncTracked = false;
       let launchedGatewayOnly = false;
       try {
         let config = ctx.config.get();
@@ -4119,6 +4154,8 @@ export class ComputerDaemonModule implements Module {
             credential.gatewayUrl,
             ...(config.serverUrl ? [config.serverUrl] : []),
           ];
+          this.#proxySyncInFlight += 1;
+          proxySyncTracked = true;
           const proxy = await openDaemonProxy(
             env,
             this.#options.resolveProxy,
@@ -4315,15 +4352,15 @@ export class ComputerDaemonModule implements Module {
             );
         const childPid = positiveChildPid(child.pid);
         if (closeProxy) {
+          const ownedClose = closeProxy;
+          const previousProxy = this.#activeProxy;
+          this.#activeProxy = {
+            close: ownedClose,
+            payload: proxyPayload ?? {},
+            ...(childPid !== undefined ? { pid: childPid } : {}),
+          };
+          previousProxy?.close();
           if (child.onProcessExit) {
-            const ownedClose = closeProxy;
-            const previousProxy = this.#activeProxy;
-            this.#activeProxy = {
-              close: ownedClose,
-              payload: proxyPayload ?? {},
-              ...(childPid !== undefined ? { pid: childPid } : {}),
-            };
-            previousProxy?.close();
             child.onProcessExit(() => {
               if (
                 this.#activeProxy &&
@@ -4335,7 +4372,13 @@ export class ComputerDaemonModule implements Module {
               }
             });
           } else {
-            child.onExit(closeProxy);
+            child.onExit(() => {
+              if (this.#activeProxy?.close === ownedClose) {
+                this.#closeActiveProxy();
+              } else {
+                ownedClose();
+              }
+            });
           }
         } else if (child.onProcessExit && childPid !== undefined) {
           child.onProcessExit(() => {
@@ -4378,6 +4421,10 @@ export class ComputerDaemonModule implements Module {
         if (options?.throwOnFailure) throw new Error(reason, { cause: error });
         return { kind: "skipped" };
       } finally {
+        if (proxySyncTracked) {
+          this.#proxySyncInFlight -= 1;
+          proxySyncTracked = false;
+        }
         // Until spawn succeeds, even a superseded launch owns its listener.
         closeProxy?.();
       }

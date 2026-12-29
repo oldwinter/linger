@@ -690,4 +690,139 @@ describe("UpdaterModule zero-interrupt Shell update survival & cleanup hold", ()
       await host.stop("quit");
     }
   });
+
+  it("defers active-work updates with desktop_owned_runtime_proxy and restarts cleanly once idle", async () => {
+    // 1. Busy manual install defers with desktop_owned_runtime_proxy, then restarts cleanly on drain.
+    {
+      const feed = signedRelease("0.28.0");
+      const stopTasks = vi.fn(async () => {});
+      const { updater, host, setRunning, restartCalls, bundle } = await setup(
+        feed,
+        {
+          stopTasksBeforeUpdate: stopTasks,
+          canSurviveShellRestart: () => ({
+            eligible: false,
+            reason: "desktop_owned_runtime_proxy",
+          }),
+        },
+      );
+      try {
+        await updater.check();
+        setRunning(1);
+
+        await updater.install({ userInitiated: true });
+        expect(updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.28.0",
+          waitingReason: "desktop_owned_runtime_proxy",
+        });
+        expect(stopTasks).not.toHaveBeenCalled();
+        expect(restartCalls).toEqual([]);
+        expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+          "0.16.7",
+        );
+
+        // Once active work drains, installs with cleanRestart: true.
+        setRunning(0);
+        await vi.waitFor(() => expect(restartCalls).toHaveLength(1));
+        expect(restartCalls[0]).toEqual({ cleanRestart: true });
+        expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+          PACKAGE.toString("utf8"),
+        );
+      } finally {
+        await host.stop("quit");
+      }
+    }
+
+    // 2. Idle manual and auto-install still proceed immediately when desktop-owned proxy is active.
+    for (const autoInstall of [false, true]) {
+      const feed = signedRelease(autoInstall ? "0.28.2" : "0.28.1");
+      const { updater, host, restartCalls, bundle } = await setup(
+        feed,
+        {
+          canSurviveShellRestart: () => ({
+            eligible: false,
+            reason: "desktop_owned_runtime_proxy",
+          }),
+        },
+        { autoInstallUpdatesWhenIdle: autoInstall },
+      );
+      try {
+        await updater.check();
+        if (!autoInstall) {
+          await updater.install({ userInitiated: true });
+        }
+        await vi.waitFor(() => expect(restartCalls).toHaveLength(1));
+        expect(restartCalls[0]).toEqual({ cleanRestart: true });
+        expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+          PACKAGE.toString("utf8"),
+        );
+      } finally {
+        await host.stop("quit");
+      }
+    }
+  });
+
+  it("re-checks canSurviveShellRestart after isVoiceIdle during wait and vetoes install when a desktop-owned proxy opens mid-wait", async () => {
+    const feed = signedRelease("0.29.0");
+    let proxyActive = false;
+    let resolveVoiceIdle!: (idle: boolean) => void;
+    let voiceChecks = 0;
+    const { updater, host, setRunning, restartCalls, bundle } = await setup(
+      feed,
+      {
+        idleDebounceMs: 10,
+        isVoiceIdle: () => {
+          voiceChecks += 1;
+          if (voiceChecks === 1) {
+            return new Promise<boolean>((resolve) => {
+              resolveVoiceIdle = resolve;
+            });
+          }
+          return true;
+        },
+        canSurviveShellRestart: () =>
+          proxyActive
+            ? {
+                eligible: false,
+                reason: "desktop_owned_runtime_proxy",
+              }
+            : { eligible: true },
+      },
+      { autoInstallUpdatesWhenIdle: true },
+    );
+    try {
+      setRunning(1);
+      await updater.check();
+
+      // Auto-install initially assessed eligible (survive_active_work=true) and
+      // entered the debounce wait; wait until isVoiceIdle() is in flight.
+      await vi.waitFor(() => expect(voiceChecks).toBe(1));
+
+      // Desktop opens a loopback proxy while isVoiceIdle() is pending.
+      proxyActive = true;
+      resolveVoiceIdle(true);
+
+      // Final pre-install survival re-check vetoes shell-restart survival.
+      await vi.waitFor(() =>
+        expect(updater.state()).toEqual({
+          kind: "waiting",
+          version: "0.29.0",
+          waitingReason: "desktop_owned_runtime_proxy",
+        }),
+      );
+      expect(restartCalls).toEqual([]);
+      expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe("0.16.7");
+
+      // Once active work drains, cleanRestart proceeds safely.
+      setRunning(0);
+      await vi.waitFor(() => expect(restartCalls).toHaveLength(1));
+      expect(restartCalls[0]).toEqual({ cleanRestart: true });
+      expect(readFileSync(path.join(bundle, "version"), "utf8")).toBe(
+        PACKAGE.toString("utf8"),
+      );
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

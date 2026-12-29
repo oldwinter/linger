@@ -541,4 +541,280 @@ describe("ComputerDaemonModule proxy relay timeout protection & attach sync", ()
       }
     }
   });
+
+  it("reports hasDesktopOwnedRuntimeProxy accurately for loopback proxy vs explicit HTTPS_PROXY/ALL_PROXY env", async () => {
+    // 1. No explicit env proxy + resolveProxy (even returning DIRECT) -> Desktop owns loopback relay.
+    {
+      const directory = createTempDir("linger-proxy-owned-direct-");
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      let spawned: SocketFakeChild | undefined;
+      const daemon = new ComputerDaemonModule({
+        spawn: (_configFile, env, launchOptions) => {
+          spawned = new SocketFakeChild(71001, env, launchOptions);
+          return spawned;
+        },
+        attachSocket: async () => undefined,
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: { HOME: "/Users/me" },
+        resolveProxy: async () => "DIRECT",
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toBeDefined());
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+
+      // Connect timeout keeps the child PID and its loopback proxy alive.
+      spawned!.emitTimeout();
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+
+      await daemon.detachForUpdate();
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
+    }
+
+    // 2. Explicit HTTPS_PROXY or ALL_PROXY in env -> external proxy wins, no loopback relay owned.
+    for (const [envKey, envValue] of [
+      ["HTTPS_PROXY", "http://127.0.0.1:7890"],
+      ["ALL_PROXY", "socks5h://127.0.0.1:7891"],
+    ] as const) {
+      const directory = createTempDir(`linger-proxy-env-${envKey}-`);
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      let spawned: SocketFakeChild | undefined;
+      const daemon = new ComputerDaemonModule({
+        spawn: (_configFile, env, launchOptions) => {
+          spawned = new SocketFakeChild(71002, env, launchOptions);
+          return spawned;
+        },
+        attachSocket: async () => undefined,
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: { HOME: "/Users/me", [envKey]: envValue },
+        resolveProxy: async () => "PROXY 127.0.0.1:7890",
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toBeDefined());
+      expect(spawned!.env.LINGER_RUNTIME_HTTPS_PROXY).toBeUndefined();
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
+      await daemon.stop("quit");
+    }
+
+    // 3. Stdio-style child without onProcessExit still tracks active loopback proxy until exit.
+    {
+      const directory = createTempDir("linger-proxy-stdio-");
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      const exitListeners: Array<
+        (code: number | null, reason?: string) => void
+      > = [];
+      let spawned = false;
+      const daemon = new ComputerDaemonModule({
+        spawn: () => {
+          spawned = true;
+          return {
+            pid: 71003,
+            onExit: (listener) => exitListeners.push(listener),
+            onLine: () => {},
+            write: () => {},
+            stop: () => {
+              for (const fn of exitListeners.splice(0)) fn(0);
+            },
+            kill: () => {},
+          };
+        },
+        detachedSocket: false,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: { HOME: "/Users/me" },
+        resolveProxy: async () => "PROXY 127.0.0.1:7890",
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toBe(true));
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+      await daemon.stop("quit");
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
+    }
+  });
+
+  it("fails closed on hasDesktopOwnedRuntimeProxy during early-attach pending env, in-flight proxy sync, and airgap-off restore", async () => {
+    // 1. Early attach while env Promise is still pending -> fail closed until settled.
+    {
+      const directory = createTempDir("linger-proxy-early-attach-");
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      let resolveEnv!: (env: Record<string, string>) => void;
+      const pendingEnv = new Promise<Record<string, string>>((resolve) => {
+        resolveEnv = resolve;
+      });
+      const pendingProxyResolvers: Array<(value: string) => void> = [];
+      const attachedChild = new SocketFakeChild(72001);
+      const daemon = new ComputerDaemonModule({
+        spawn: vi.fn(),
+        attachSocket: async () => {
+          setTimeout(() => {
+            attachedChild.send({
+              type: "status",
+              computer_id: "computer-proxy-1",
+              gateway_state: "connected",
+              pid: 72001,
+              bridge_protocol_version: MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION,
+            });
+          }, 5);
+          return attachedChild;
+        },
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: pendingEnv,
+        resolveProxy: () =>
+          new Promise<string>((resolve) => {
+            pendingProxyResolvers.push(resolve);
+          }),
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(daemon.canDetachForUpdate()).toBe(true));
+
+      // Env has not settled yet -> must fail closed before proxy sync even starts.
+      expect(pendingProxyResolvers).toHaveLength(0);
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+
+      // Resolve env without explicit proxy -> openDaemonProxy starts and stays fail-closed in flight.
+      resolveEnv({ HOME: "/Users/me" });
+      await vi.waitFor(() =>
+        expect(pendingProxyResolvers.length).toBeGreaterThanOrEqual(2),
+      );
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+
+      // Complete all proxy lookups -> active loopback proxy keeps hasDesktopOwnedRuntimeProxy true.
+      for (const resolve of pendingProxyResolvers.splice(0)) {
+        resolve("PROXY 127.0.0.1:7890");
+      }
+      await vi.waitFor(() =>
+        expect(
+          attachedChild.written.some(
+            (msg) => msg.type === "update_runtime_proxy",
+          ),
+        ).toBe(true),
+      );
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+      await daemon.detachForUpdate();
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
+    }
+
+    // 2. Early attach whose env later resolves with explicit HTTPS_PROXY settles cleanly to false.
+    {
+      const directory = createTempDir("linger-proxy-early-explicit-");
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      let resolveEnv!: (env: Record<string, string>) => void;
+      const pendingEnv = new Promise<Record<string, string>>((resolve) => {
+        resolveEnv = resolve;
+      });
+      const attachedChild = new SocketFakeChild(72002);
+      const daemon = new ComputerDaemonModule({
+        spawn: vi.fn(),
+        attachSocket: async () => {
+          setTimeout(() => {
+            attachedChild.send({
+              type: "status",
+              computer_id: "computer-proxy-1",
+              gateway_state: "connected",
+              pid: 72002,
+              bridge_protocol_version: MIN_COMPATIBLE_BRIDGE_PROTOCOL_VERSION,
+            });
+          }, 5);
+          return attachedChild;
+        },
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: pendingEnv,
+        resolveProxy: async () => "PROXY 127.0.0.1:7890",
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(daemon.canDetachForUpdate()).toBe(true));
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+
+      resolveEnv({ HOME: "/Users/me", HTTPS_PROXY: "http://127.0.0.1:8080" });
+      await vi.waitFor(() =>
+        expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false),
+      );
+      await daemon.detachForUpdate();
+    }
+
+    // 3. Airgap disable fails closed while awaiting airgap.ack and replacement proxy open.
+    {
+      const directory = createTempDir("linger-proxy-airgap-inflight-");
+      const computerDir = path.join(directory, "computer");
+      const { credentials, ctx } = createContextAndStores(directory);
+      let spawned: SocketFakeChild | undefined;
+      let pendingOffAckId: string | undefined;
+      const daemon = new ComputerDaemonModule({
+        spawn: (_configFile, env, launchOptions) => {
+          const child = new SocketFakeChild(72003, env, launchOptions);
+          const originalWrite = child.write.bind(child);
+          child.write = (line: string) => {
+            originalWrite(line);
+            const msg = JSON.parse(line) as Record<string, unknown>;
+            if (msg.type === "airgap.set" && typeof msg.id === "string") {
+              if (msg.enabled) {
+                child.send({
+                  type: "airgap.ack",
+                  id: msg.id,
+                  enabled: true,
+                  blocked_count: 0,
+                });
+              } else {
+                pendingOffAckId = msg.id;
+              }
+            }
+          };
+          spawned = child;
+          return child;
+        },
+        attachSocket: async () => undefined,
+        detachedSocket: true,
+        credentials,
+        directory: computerDir,
+        platform: "darwin",
+        env: { HOME: "/Users/me" },
+        resolveProxy: async () => "PROXY 127.0.0.1:7890",
+      });
+      await daemon.start(ctx);
+      await vi.waitFor(() => expect(spawned).toBeDefined());
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+
+      setDesktopAirgapEnabledFlag(true);
+      expect((await daemon.setAirgap(true, "test")).acked).toBe(true);
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(false);
+
+      // Start turning airgap off: before airgap.ack arrives, must fail closed.
+      setDesktopAirgapEnabledFlag(false);
+      const offPromise = daemon.setAirgap(false, "test");
+      await vi.waitFor(() => expect(pendingOffAckId).toBeDefined());
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+
+      spawned!.send({
+        type: "airgap.ack",
+        id: pendingOffAckId,
+        enabled: false,
+        blocked_count: 0,
+      });
+      expect((await offPromise).acked).toBe(true);
+      await vi.waitFor(() =>
+        expect(
+          spawned!.written.some((msg) => msg.type === "update_runtime_proxy"),
+        ).toBe(true),
+      );
+      expect(daemon.hasDesktopOwnedRuntimeProxy()).toBe(true);
+      await daemon.stop("quit");
+    }
+  });
 });
