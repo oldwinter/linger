@@ -53,17 +53,21 @@ signed app the installed app replaces itself with. The release's signed
 manifest lists it (scripts/ci/desktop-release.sh manifest).
 """
 import argparse
+import atexit
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import json
 import os
 import plistlib
 import re
+import selectors
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import xml.parsers.expat
@@ -1325,14 +1329,1102 @@ def _dsstore_python():
 
 _WHOLE_DISK_DEV_RE = re.compile(r"^/dev/disk\d+$")
 _PARTITION_DISK_DEV_RE = re.compile(r"^(/dev/disk\d+)s\d+(?:s\d+)*$")
+_DISK_DEV_NODE_RE = re.compile(r"^/dev/disk\d+(?:s\d+)*$")
 
 _DMG_STATUS_ATTACHED = "attached"
 _DMG_STATUS_NOT_ATTACHED = "not_attached"
 _DMG_STATUS_UNKNOWN = "unknown"
 
+_DEFAULT_FORCE_DETACH_ATTEMPTS = 4
+_FORCE_DETACH_MAX_BACKOFF_SECONDS = 8
+_HDIUTIL_INFO_TIMEOUT_SECONDS = 15
+_HDIUTIL_DETACH_TIMEOUT_SECONDS = 30
+_DEFAULT_DETACH_MAX_TOTAL_SECONDS = 90.0
+_MDUTIL_TIMEOUT_SECONDS = 5
+_SYNC_TIMEOUT_SECONDS = 5.0
+_LSOF_TIMEOUT_SECONDS = 5
+_SUBPROCESS_REAP_RESERVE_SECONDS = 0.3
+_DEADLINE_HANDOFF_MARGIN_SECONDS = 0.015
+_DEFERRED_REAPER_MAX_ERROR_RETRIES = 3
+_DEFERRED_REAPER_ERROR_BACKOFF_SECONDS = 0.02
+_LSOF_MAX_LINES = 20
+_LSOF_MAX_CHARS = 1500
+_LSOF_MAX_BYTES = 8192
+
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+_UNREAPED_SUBPROCESSES_LOCK = threading.Lock()
+_UNREAPED_SUBPROCESSES_COND = threading.Condition(_UNREAPED_SUBPROCESSES_LOCK)
+_UNREAPED_SUBPROCESSES = {}
+_DEFERRED_REAPER_THREADS = set()
+_DEFERRED_REAPER_ACTIVE_USERS = 0
+_ATEXIT_REAPER_REGISTERED = False
+_REAL_POPEN_TYPE = subprocess.Popen
+
 
 class _UnconfirmedDmgDetachError(RuntimeError):
     """Raised when a mounted DMG could not be confirmed detached."""
+
+
+def _warn(message):
+    """Best-effort stderr warning that never raises or masks an active exception."""
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _set_reaped_returncode(proc, status=None):
+    """Populates `proc.returncode` after `os.waitpid` directly reaped a real `Popen`."""
+    if getattr(proc, "returncode", None) is not None:
+        return
+    if status is not None:
+        to_exitcode = getattr(os, "waitstatus_to_exitcode", None)
+        if to_exitcode is not None:
+            try:
+                proc.returncode = to_exitcode(status)
+                return
+            except ValueError:
+                pass
+    try:
+        proc.returncode = -9
+    except Exception:
+        pass
+
+
+def _try_reap_tracked_process(proc, *, blocking=False, timeout=None):
+    """Attempts to reap `proc`; returns `(reaped, errored)`.
+
+    Returns `reaped=True` ONLY when reaping is genuinely confirmed (`proc.returncode`
+    is populated, `proc.poll()` returned non-None, or `os.waitpid` confirmed exit /
+    `ECHILD` on a real `subprocess.Popen`). Never drops `proc` on exceptions.
+    """
+    if getattr(proc, "returncode", None) is not None:
+        return True, False
+
+    errored = False
+    try:
+        if proc.poll() is not None:
+            return True, False
+    except Exception:
+        errored = True
+
+    if blocking:
+        try:
+            if timeout is None:
+                proc.wait()
+            else:
+                proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            errored = True
+        if getattr(proc, "returncode", None) is not None:
+            return True, False
+        try:
+            if proc.poll() is not None:
+                return True, False
+        except Exception:
+            errored = True
+
+    if isinstance(proc, _REAL_POPEN_TYPE):
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            try:
+                reaped_pid, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError as error:
+                if error.errno == errno.ECHILD:
+                    _set_reaped_returncode(proc)
+                    return True, False
+                errored = True
+            except OSError:
+                errored = True
+            else:
+                if reaped_pid == pid:
+                    _set_reaped_returncode(proc, status)
+                    return True, False
+
+    if getattr(proc, "returncode", None) is not None:
+        return True, False
+    return False, errored
+
+
+def _reap_tracked_subprocesses():
+    """Non-blocking sweep of deferred-reap subprocesses; removes ONLY confirmed-reaped entries."""
+    with _UNREAPED_SUBPROCESSES_LOCK:
+        pending = list(_UNREAPED_SUBPROCESSES.items())
+    reaped_ids = []
+    for key, proc in pending:
+        reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+        if reaped:
+            reaped_ids.append(key)
+    if reaped_ids:
+        with _UNREAPED_SUBPROCESSES_LOCK:
+            for key in reaped_ids:
+                _UNREAPED_SUBPROCESSES.pop(key, None)
+
+
+def _atexit_reap_tracked_subprocesses():
+    """Process-exit safety net that drains any tracked unreaped subprocesses."""
+    with _UNREAPED_SUBPROCESSES_LOCK:
+        pending = list(_UNREAPED_SUBPROCESSES.items())
+    for key, proc in pending:
+        try:
+            reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+            if not reaped:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                reaped, _ = _try_reap_tracked_process(proc, blocking=True, timeout=1.0)
+            if reaped:
+                with _UNREAPED_SUBPROCESSES_LOCK:
+                    _UNREAPED_SUBPROCESSES.pop(key, None)
+        except Exception:
+            pass
+
+
+def _ensure_atexit_reaper_registered_locked():
+    """Registers the process-wide `atexit` drain hook once idempotently (caller holds lock)."""
+    global _ATEXIT_REAPER_REGISTERED
+    if not _ATEXIT_REAPER_REGISTERED:
+        atexit.register(_atexit_reap_tracked_subprocesses)
+        _ATEXIT_REAPER_REGISTERED = True
+
+
+def _singleton_reaper_loop():
+    """Bounded singleton daemon reaper that drains `_UNREAPED_SUBPROCESSES`."""
+    current = threading.current_thread()
+    error_counts = {}
+    stalled_keys = set()
+    try:
+        while True:
+            with _UNREAPED_SUBPROCESSES_COND:
+                live_keys = set(_UNREAPED_SUBPROCESSES.keys())
+                stalled_keys.intersection_update(live_keys)
+                for stale_key in list(error_counts.keys()):
+                    if stale_key not in live_keys:
+                        error_counts.pop(stale_key, None)
+                actionable = [
+                    (key, proc)
+                    for key, proc in _UNREAPED_SUBPROCESSES.items()
+                    if key not in stalled_keys
+                ]
+                if not actionable:
+                    if _DEFERRED_REAPER_ACTIVE_USERS > 0:
+                        _UNREAPED_SUBPROCESSES_COND.wait(timeout=0.5)
+                        continue
+                    # Remove self while holding the lock before returning so a concurrent
+                    # caller never mistakes an exiting reaper for an active singleton.
+                    _DEFERRED_REAPER_THREADS.discard(current)
+                    return
+
+            need_error_backoff = False
+            for key, proc in actionable:
+                # Keep each wait slice bounded so a slow/D-state child never starves
+                # reaping of other deferred children in the singleton reaper.
+                wait_slice = 0.1 if len(actionable) == 1 else 0.05
+                reaped, errored = _try_reap_tracked_process(
+                    proc, blocking=True, timeout=wait_slice
+                )
+                if reaped:
+                    with _UNREAPED_SUBPROCESSES_LOCK:
+                        _UNREAPED_SUBPROCESSES.pop(key, None)
+                    error_counts.pop(key, None)
+                    stalled_keys.discard(key)
+                    continue
+                if errored:
+                    attempts = error_counts.get(key, 0) + 1
+                    error_counts[key] = attempts
+                    if attempts >= _DEFERRED_REAPER_MAX_ERROR_RETRIES:
+                        stalled_keys.add(key)
+                        pid = getattr(proc, "pid", None)
+                        _warn(
+                            f"warning: deferred reaper encountered repeated errors waiting "
+                            f"on pid={pid}; keeping process tracked for sweep/atexit reaping"
+                        )
+                    else:
+                        need_error_backoff = True
+
+            if need_error_backoff:
+                with _UNREAPED_SUBPROCESSES_COND:
+                    _UNREAPED_SUBPROCESSES_COND.wait(
+                        timeout=_DEFERRED_REAPER_ERROR_BACKOFF_SECONDS
+                    )
+    finally:
+        with _UNREAPED_SUBPROCESSES_LOCK:
+            _DEFERRED_REAPER_THREADS.discard(current)
+
+
+def _ensure_singleton_reaper_started_locked():
+    """Ensures the bounded singleton reaper thread is running (caller holds lock).
+
+    Publishes the thread into `_DEFERRED_REAPER_THREADS` ONLY after `start()`
+    succeeds so concurrent joiners can never observe an unstarted thread.
+    Returns `None` on success or the caught `(RuntimeError, OSError)`.
+    """
+    dead = [t for t in _DEFERRED_REAPER_THREADS if not t.is_alive()]
+    for thread in dead:
+        _DEFERRED_REAPER_THREADS.discard(thread)
+    if _DEFERRED_REAPER_THREADS:
+        return None
+    reaper = threading.Thread(
+        target=_singleton_reaper_loop,
+        name="linger-dmg-reaper",
+        daemon=True,
+    )
+    try:
+        reaper.start()
+    except (RuntimeError, OSError) as error:
+        return error
+    _DEFERRED_REAPER_THREADS.add(reaper)
+    return None
+
+
+def _acquire_deferred_reaper(context_label):
+    """Ensures the bounded singleton reaper is ready BEFORE spawning an optional subprocess."""
+    global _DEFERRED_REAPER_ACTIVE_USERS
+    _reap_tracked_subprocesses()
+    with _UNREAPED_SUBPROCESSES_COND:
+        _ensure_atexit_reaper_registered_locked()
+        _DEFERRED_REAPER_ACTIVE_USERS += 1
+        start_error = _ensure_singleton_reaper_started_locked()
+        if start_error is not None:
+            _DEFERRED_REAPER_ACTIVE_USERS = max(0, _DEFERRED_REAPER_ACTIVE_USERS - 1)
+    if start_error is not None:
+        _warn(
+            f"warning: skipping optional {context_label} subprocess because deferred "
+            f"reaper thread could not start: {start_error}"
+        )
+        return False
+    return True
+
+
+def _release_deferred_reaper():
+    """Releases an optional subprocess reservation and notifies the singleton reaper."""
+    global _DEFERRED_REAPER_ACTIVE_USERS
+    with _UNREAPED_SUBPROCESSES_COND:
+        _DEFERRED_REAPER_ACTIVE_USERS = max(0, _DEFERRED_REAPER_ACTIVE_USERS - 1)
+        _UNREAPED_SUBPROCESSES_COND.notify_all()
+    _reap_tracked_subprocesses()
+
+
+def _track_unreaped_process(proc):
+    """Records a killed-but-unreaped child and wakes/starts the bounded singleton reaper.
+
+    Always keeps `proc` in `_UNREAPED_SUBPROCESSES` until reaping is genuinely
+    confirmed, even if starting the background thread fails.
+    """
+    key = id(proc)
+    pid = getattr(proc, "pid", None)
+    with _UNREAPED_SUBPROCESSES_COND:
+        _ensure_atexit_reaper_registered_locked()
+        already_tracked = key in _UNREAPED_SUBPROCESSES
+        _UNREAPED_SUBPROCESSES[key] = proc
+        start_error = _ensure_singleton_reaper_started_locked()
+        _UNREAPED_SUBPROCESSES_COND.notify_all()
+
+    if not already_tracked:
+        _warn(
+            f"warning: subprocess pid={pid} remained unreaped after kill within detach "
+            "deadline; deferring reap to background daemon thread"
+        )
+    if start_error is not None:
+        _warn(
+            f"warning: failed to start deferred reaper thread for pid={pid} "
+            f"({start_error}); keeping process tracked for sweep/atexit reaping"
+        )
+
+
+def _wait_for_deferred_reapers(timeout=2.0):
+    """Best-effort wait for active background deferred-reap threads."""
+    end = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _UNREAPED_SUBPROCESSES_LOCK:
+            threads = list(_DEFERRED_REAPER_THREADS)
+        if not threads:
+            break
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            break
+        for thread in threads:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            thread.join(timeout=left)
+    _reap_tracked_subprocesses()
+
+
+def _reap_subprocess(
+    proc,
+    *,
+    deadline,
+    monotonic,
+    reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
+    graceful=False,
+):
+    """Stops and reaps a subprocess strictly within `deadline`.
+
+    Clamps post-kill waiting strictly to real remaining time minus
+    `_DEADLINE_HANDOFF_MARGIN_SECONDS` so real-clock handoff and unwinding stay
+    strictly within `deadline`. If a killed child still has not exited when the
+    margin is reached, explicitly tracks it in the bounded singleton deferred
+    reaper (with sweep/`atexit` fallback) so no zombie is abandoned silently.
+    """
+    _reap_tracked_subprocesses()
+    reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+    if reaped:
+        return
+    reap_cap = max(0.0, float(reap_reserve))
+    if graceful:
+        if deadline is None:
+            grace_wait = 0.1
+        else:
+            grace_wait = (deadline - reap_cap) - monotonic()
+        if grace_wait > 0:
+            try:
+                proc.wait(timeout=min(0.1, grace_wait))
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+    reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+    if not reaped:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        if deadline is None:
+            reap_wait = reap_cap if reap_cap > 0 else _SUBPROCESS_REAP_RESERVE_SECONDS
+        else:
+            remaining = deadline - monotonic()
+            available_wait = remaining - _DEADLINE_HANDOFF_MARGIN_SECONDS
+            if available_wait > 0:
+                reap_wait = (
+                    min(reap_cap, available_wait) if reap_cap > 0 else available_wait
+                )
+            else:
+                reap_wait = 0.0
+        if reap_wait > 0:
+            try:
+                proc.wait(timeout=reap_wait)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+        if not reaped:
+            _track_unreaped_process(proc)
+
+
+def _flush_filesystem_buffers(
+    *,
+    deadline=None,
+    monotonic_fn=None,
+    timeout=_SYNC_TIMEOUT_SECONDS,
+    reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
+):
+    """Best-effort abortable kernel filesystem buffer flush bounded by deadline.
+
+    Ensures the bounded singleton deferred reaper is ready before launching the
+    optional `sync` subprocess so a slow or stalled flush never blocks past the
+    detach budget and never leaves an unreaped child. Non-fatal.
+    """
+    sync_bin = shutil.which("sync")
+    if not sync_bin and os.path.isfile("/bin/sync"):
+        sync_bin = "/bin/sync"
+    if not sync_bin:
+        return False
+
+    monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
+    local_deadline = monotonic() + max(0.0, float(timeout))
+    effective_deadline = (
+        min(float(deadline), local_deadline) if deadline is not None else local_deadline
+    )
+    reserve = max(0.0, float(reap_reserve))
+    work_deadline = effective_deadline - reserve
+    if (work_deadline - monotonic()) <= 0:
+        return False
+
+    if not _acquire_deferred_reaper("sync flush"):
+        return False
+
+    completed = False
+    try:
+        if (work_deadline - monotonic()) <= 0:
+            return False
+        try:
+            proc = subprocess.Popen(
+                [sync_bin],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            _warn(f"warning: failed to start sync flush ({sync_bin}): {error}")
+            return False
+
+        try:
+            wait_timeout = work_deadline - monotonic()
+            if wait_timeout > 0:
+                proc.wait(timeout=wait_timeout)
+                completed = proc.returncode == 0
+        except subprocess.TimeoutExpired:
+            completed = False
+        except (OSError, subprocess.SubprocessError):
+            completed = False
+        finally:
+            _reap_subprocess(
+                proc,
+                deadline=effective_deadline,
+                monotonic=monotonic,
+                reap_reserve=reserve,
+                graceful=False,
+            )
+    finally:
+        _release_deferred_reaper()
+    return completed
+
+
+def _coerce_path_str(path):
+    """Converts a str/bytes/os.PathLike path to str, or returns None if invalid/empty."""
+    if path is None:
+        return None
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return None
+    if isinstance(raw, bytes):
+        raw = os.fsdecode(raw)
+    if not isinstance(raw, str) or not raw:
+        return None
+    return raw
+
+
+def _is_device_target(path):
+    """Returns True if exact unstripped path (raw, normpath, abspath, realpath, or stat) targets a device."""
+    raw = _coerce_path_str(path)
+    if not raw or not raw.strip():
+        return False
+
+    exact_candidates = [raw]
+    for transform in (os.path.normpath, os.path.abspath, os.path.realpath):
+        try:
+            exact_candidates.append(transform(raw))
+        except OSError:
+            pass
+
+    textual_candidates = list(exact_candidates)
+    # Also check whitespace-stripped string ONLY for textual /dev/* matching
+    # (never substituting stripped for exact unstripped realpath/stat inspection).
+    stripped = raw.strip()
+    if stripped != raw:
+        textual_candidates.append(stripped)
+        try:
+            textual_candidates.append(os.path.normpath(stripped))
+        except OSError:
+            pass
+
+    for candidate in textual_candidates:
+        collapsed = (
+            "/" + candidate.lstrip("/") if candidate.startswith("/") else candidate
+        )
+        if _normalize_disk_device(collapsed) is not None:
+            return True
+        if (
+            collapsed == "/dev"
+            or collapsed.startswith("/dev/")
+            or collapsed == "/private/dev"
+            or collapsed.startswith("/private/dev/")
+        ):
+            return True
+
+    seen_stat = set()
+    for target in exact_candidates:
+        if target in seen_stat:
+            continue
+        seen_stat.add(target)
+        for stat_fn in (os.lstat, os.stat):
+            try:
+                mode = stat_fn(target).st_mode
+            except OSError:
+                continue
+            if stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
+                return True
+    return False
+
+
+def _stat_verified_mountpoint(mountpoint, *, expected_stat=None):
+    """Verifies mountpoint is a real non-symlink mounted directory matching expected_stat if given.
+
+    Returns `(real_mountpoint, lstat_result)` on success, or `(None, None)` fail-closed.
+    """
+    mp_path = _coerce_path_str(mountpoint)
+    if not mp_path:
+        return None, None
+    try:
+        mp_stat = os.lstat(mp_path)
+    except OSError:
+        return None, None
+    if stat.S_ISLNK(mp_stat.st_mode) or not stat.S_ISDIR(mp_stat.st_mode):
+        return None, None
+    if expected_stat is not None and (
+        mp_stat.st_dev != expected_stat.st_dev
+        or mp_stat.st_ino != expected_stat.st_ino
+    ):
+        return None, None
+    try:
+        if not os.path.ismount(mp_path):
+            return None, None
+    except OSError:
+        return None, None
+    return os.path.realpath(mp_path), mp_stat
+
+
+def _verify_mounted_dmg_mountpoint_with_status(
+    mountpoint,
+    *,
+    image_path=None,
+    timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
+    expected_stat=None,
+):
+    """Verifies mountpoint is a real non-symlink mounted directory (and bound to image_path if given).
+
+    Returns `(real_mp, mp_stat, ownership_status, verified_dev, detail)`.
+    """
+    real_mp, mp_stat = _stat_verified_mountpoint(
+        mountpoint, expected_stat=expected_stat
+    )
+    if not real_mp or mp_stat is None:
+        return None, None, None, None, ""
+    if image_path is not None:
+        status, verified_dev, detail, _, mount_points = _inspect_attached_dmg(
+            image_path, timeout=timeout
+        )
+        if status != _DMG_STATUS_ATTACHED or not verified_dev:
+            return None, None, status, verified_dev, detail
+        if real_mp not in mount_points:
+            return None, None, _DMG_STATUS_ATTACHED, verified_dev, ""
+        return real_mp, mp_stat, _DMG_STATUS_ATTACHED, verified_dev, ""
+    return real_mp, mp_stat, None, None, ""
+
+
+def _verify_mounted_dmg_mountpoint(
+    mountpoint,
+    *,
+    image_path=None,
+    timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
+    expected_stat=None,
+):
+    """Verifies mountpoint is a real non-symlink mounted directory (and belongs to image_path if given).
+
+    Returns `(real_mountpoint, lstat_result)` on success, or `(None, None)` fail-closed.
+    """
+    real_mp, mp_stat, _, _, _ = _verify_mounted_dmg_mountpoint_with_status(
+        mountpoint,
+        image_path=image_path,
+        timeout=timeout,
+        expected_stat=expected_stat,
+    )
+    return real_mp, mp_stat
+
+
+def _run_mdutil_disable(real_mp, *, timeout=_MDUTIL_TIMEOUT_SECONDS, mdutil_bin=None):
+    """Invokes `mdutil -i off` against an already-verified mountpoint path. Non-fatal."""
+    executable = mdutil_bin if mdutil_bin is not None else shutil.which("mdutil")
+    if not real_mp or not executable:
+        return False
+    bounded_timeout = float(timeout)
+    if bounded_timeout <= 0:
+        return False
+    try:
+        result = subprocess.run(
+            [executable, "-i", "off", real_mp],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=bounded_timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        _warn(f"warning: mdutil -i off {real_mp} failed: {error}")
+        return False
+    return result.returncode == 0
+
+
+def _disable_spotlight_for_mount(
+    mountpoint,
+    *,
+    image_path=None,
+    expected_stat=None,
+    info_timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
+    mdutil_timeout=_MDUTIL_TIMEOUT_SECONDS,
+    deadline=None,
+    monotonic_fn=None,
+    fail_closed=False,
+    return_status=False,
+):
+    """Best-effort request for Spotlight (mds/mds_stores) to disengage a verified mounted DMG.
+
+    Resolves `mdutil` ONCE before mount verification, verifies `mountpoint` is a
+    real non-symlink mounted directory bound to canonical `image_path` (when
+    provided), and immediately after the final mount-identity re-verification
+    launches the pre-resolved `mdutil` executable with zero intervening lookups.
+    When `fail_closed=True`, uncertain ownership (`unknown`, timeout, or missing
+    validated `/dev/diskN`) raises `_UnconfirmedDmgDetachError`.
+    """
+    def _finish(ran_ok, status):
+        return (ran_ok, status) if return_status else ran_ok
+
+    mdutil_bin = shutil.which("mdutil")
+    if not mdutil_bin:
+        return _finish(False, None)
+
+    monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
+    effective_info_timeout = info_timeout
+    if deadline is not None:
+        effective_info_timeout = _remaining_budget_timeout(
+            info_timeout, deadline, monotonic
+        )
+        if effective_info_timeout is None:
+            if fail_closed:
+                raise _UnconfirmedDmgDetachError(
+                    f"Timed out verifying Spotlight mount for DMG {image_path or mountpoint}: "
+                    "wall-clock budget expired"
+                )
+            return _finish(False, _DMG_STATUS_UNKNOWN if image_path is not None else None)
+
+    real_mp, mp_stat, status, verified_dev, detail = (
+        _verify_mounted_dmg_mountpoint_with_status(
+            mountpoint,
+            image_path=image_path,
+            timeout=effective_info_timeout,
+            expected_stat=expected_stat,
+        )
+    )
+    if image_path is not None:
+        if status == _DMG_STATUS_NOT_ATTACHED:
+            return _finish(False, _DMG_STATUS_NOT_ATTACHED)
+        if status is not None and (status != _DMG_STATUS_ATTACHED or not verified_dev):
+            if fail_closed:
+                raise _UnconfirmedDmgDetachError(
+                    f"Refusing hdiutil detach -force for {image_path} "
+                    f"(status={status}): {detail or 'missing validated /dev/diskN device'}"
+                )
+            return _finish(False, status)
+    if not real_mp or mp_stat is None:
+        return _finish(False, status)
+
+    effective_mdutil_timeout = mdutil_timeout
+    if deadline is not None:
+        effective_mdutil_timeout = _remaining_budget_timeout(
+            mdutil_timeout, deadline, monotonic
+        )
+        if effective_mdutil_timeout is None:
+            if fail_closed:
+                raise _UnconfirmedDmgDetachError(
+                    f"Timed out before running mdutil for DMG {image_path or mountpoint}: "
+                    "wall-clock budget expired"
+                )
+            return _finish(False, status)
+
+    # Final mount-identity re-verification immediately before launching the
+    # pre-resolved `mdutil_bin` (zero `which()` or other lookups in between).
+    recheck_mp, _ = _stat_verified_mountpoint(mountpoint, expected_stat=mp_stat)
+    if not recheck_mp or recheck_mp != real_mp:
+        return _finish(False, status)
+
+    return _finish(
+        _run_mdutil_disable(
+            real_mp, timeout=effective_mdutil_timeout, mdutil_bin=mdutil_bin
+        ),
+        status,
+    )
+
+
+def _suppress_dmg_indexing(
+    mountpoint,
+    *,
+    image_path=None,
+    info_timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
+    mdutil_timeout=_MDUTIL_TIMEOUT_SECONDS,
+):
+    """Prevents Spotlight and FSEvents from indexing a verified mounted RW staging DMG.
+
+    Verifies `mountpoint` is a real non-symlink mounted directory belonging to
+    `image_path` (when provided), creates `.metadata_never_index` and
+    `.fseventsd/no_log` via `dir_fd` + `O_NOFOLLOW` so symlinks can never redirect
+    writes outside the mount, and re-verifies mountpoint identity after closing
+    `dir_fd` before requesting best-effort `mdutil -i off`. Non-fatal.
+    """
+    real_mp, mp_stat = _verify_mounted_dmg_mountpoint(
+        mountpoint, image_path=image_path, timeout=info_timeout
+    )
+    if not real_mp or mp_stat is None:
+        return False
+
+    mnt_fd = None
+    verified_fd_stat = None
+    try:
+        mnt_fd = os.open(mountpoint, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        fd_stat = os.fstat(mnt_fd)
+        if fd_stat.st_dev != mp_stat.st_dev or fd_stat.st_ino != mp_stat.st_ino:
+            _warn(
+                f"warning: refusing to write indexing markers in {mountpoint}: "
+                "mountpoint identity changed"
+            )
+            return False
+        verified_fd_stat = fd_stat
+
+        try:
+            marker_fd = os.open(
+                ".metadata_never_index",
+                os.O_CREAT | os.O_WRONLY | _O_NOFOLLOW,
+                0o644,
+                dir_fd=mnt_fd,
+            )
+            os.close(marker_fd)
+        except OSError as error:
+            _warn(
+                f"warning: failed to write {os.path.join(real_mp, '.metadata_never_index')}: {error}"
+            )
+
+        fsevents_fd = None
+        try:
+            try:
+                os.mkdir(".fseventsd", 0o755, dir_fd=mnt_fd)
+            except FileExistsError:
+                pass
+            fsevents_fd = os.open(
+                ".fseventsd",
+                os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW,
+                dir_fd=mnt_fd,
+            )
+            fsev_stat = os.fstat(fsevents_fd)
+            if fsev_stat.st_dev != fd_stat.st_dev:
+                raise OSError(".fseventsd resides on a different filesystem")
+            no_log_fd = os.open(
+                "no_log",
+                os.O_CREAT | os.O_WRONLY | _O_NOFOLLOW,
+                0o644,
+                dir_fd=fsevents_fd,
+            )
+            os.close(no_log_fd)
+        except OSError as error:
+            _warn(
+                f"warning: failed to write {os.path.join(real_mp, '.fseventsd', 'no_log')}: {error}"
+            )
+        finally:
+            if fsevents_fd is not None:
+                try:
+                    os.close(fsevents_fd)
+                except OSError:
+                    pass
+    except OSError as error:
+        _warn(f"warning: failed to open mountpoint {mountpoint} for indexing opt-out: {error}")
+        return False
+    finally:
+        if mnt_fd is not None:
+            try:
+                os.close(mnt_fd)
+            except OSError:
+                pass
+
+    # Re-verify mount identity (lstat, ismount, (st_dev, st_ino), and fresh
+    # hdiutil info binding) after closing `dir_fd` before running `mdutil -i off`.
+    _disable_spotlight_for_mount(
+        mountpoint,
+        image_path=image_path,
+        expected_stat=verified_fd_stat,
+        info_timeout=info_timeout,
+        mdutil_timeout=mdutil_timeout,
+        fail_closed=False,
+    )
+    return True
+
+
+def _truncate_diagnostic_output(
+    text,
+    *,
+    max_lines=_LSOF_MAX_LINES,
+    max_chars=_LSOF_MAX_CHARS,
+    force_truncated=False,
+):
+    """Bounds multi-line diagnostic output so error messages and CI logs stay concise."""
+    if not text:
+        return ""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    truncated = bool(force_truncated)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        truncated = True
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        joined = joined[:max_chars].rstrip()
+        truncated = True
+    if truncated:
+        joined += "\n... (truncated)"
+    return joined
+
+
+def _run_bounded_diagnostic_command(
+    cmd,
+    *,
+    timeout=_LSOF_TIMEOUT_SECONDS,
+    deadline=None,
+    reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
+    max_lines=_LSOF_MAX_LINES,
+    max_chars=_LSOF_MAX_CHARS,
+    max_bytes=_LSOF_MAX_BYTES,
+    monotonic_fn=None,
+):
+    """Runs a diagnostic command, reading stdout incrementally with strict memory and time caps.
+
+    Reserves `reap_reserve` seconds inside the effective deadline BEFORE spawning
+    so timed-out or truncated children are killed and reaped strictly within the
+    caller's remaining budget (or deferred to a tracked daemon reaper if still
+    exiting at deadline). Returns `(output, note)`.
+    """
+    monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
+    budget = max(0.0, float(timeout))
+    local_deadline = monotonic() + budget
+    effective_deadline = (
+        min(float(deadline), local_deadline) if deadline is not None else local_deadline
+    )
+    reserve = max(0.0, float(reap_reserve))
+    read_deadline = effective_deadline - reserve
+    if (read_deadline - monotonic()) <= 0:
+        return "", "diagnostics skipped: detach time budget exhausted"
+    if not _acquire_deferred_reaper("diagnostic"):
+        return "", "diagnostics skipped: deferred reaper unavailable"
+    chunks = []
+    total_bytes = 0
+    truncated = False
+    timed_out = False
+    try:
+        if (read_deadline - monotonic()) <= 0:
+            return "", "diagnostics skipped: detach time budget exhausted"
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            return "", f"{' '.join(cmd)} failed: {error}"
+
+        selector = None
+        try:
+            stdout = proc.stdout
+            if stdout is not None:
+                fd = None
+                try:
+                    fd = stdout.fileno()
+                except (AttributeError, OSError, ValueError):
+                    fd = None
+
+                if fd is not None:
+                    selector = selectors.DefaultSelector()
+                    selector.register(fd, selectors.EVENT_READ)
+                    while True:
+                        remaining_read = read_deadline - monotonic()
+                        if remaining_read <= 0:
+                            timed_out = True
+                            break
+                        events = selector.select(timeout=min(remaining_read, 0.05))
+                        if not events:
+                            if proc.poll() is not None and not selector.select(timeout=0):
+                                break
+                            continue
+                        to_read = min(4096, max_bytes - total_bytes + 1)
+                        if to_read <= 0:
+                            truncated = True
+                            break
+                        data = os.read(fd, to_read)
+                        if not data:
+                            break
+                        if total_bytes + len(data) > max_bytes:
+                            keep = max_bytes - total_bytes
+                            if keep > 0:
+                                chunks.append(data[:keep])
+                            total_bytes = max_bytes
+                            truncated = True
+                            break
+                        chunks.append(data)
+                        total_bytes += len(data)
+                        non_empty = [
+                            line.rstrip()
+                            for line in b"".join(chunks)
+                            .decode("utf-8", errors="replace")
+                            .splitlines()
+                            if line.strip()
+                        ]
+                        if (
+                            len(non_empty) > max_lines
+                            or len("\n".join(non_empty)) > max_chars
+                        ):
+                            truncated = True
+                            break
+                else:
+                    while True:
+                        if read_deadline - monotonic() <= 0:
+                            timed_out = True
+                            break
+                        to_read = min(4096, max_bytes - total_bytes + 1)
+                        if to_read <= 0:
+                            truncated = True
+                            break
+                        data = stdout.read(to_read)
+                        if not data:
+                            break
+                        if isinstance(data, str):
+                            data = data.encode("utf-8", errors="replace")
+                        if total_bytes + len(data) > max_bytes:
+                            keep = max_bytes - total_bytes
+                            if keep > 0:
+                                chunks.append(data[:keep])
+                            total_bytes = max_bytes
+                            truncated = True
+                            break
+                        chunks.append(data)
+                        total_bytes += len(data)
+                        non_empty = [
+                            line.rstrip()
+                            for line in b"".join(chunks)
+                            .decode("utf-8", errors="replace")
+                            .splitlines()
+                            if line.strip()
+                        ]
+                        if (
+                            len(non_empty) > max_lines
+                            or len("\n".join(non_empty)) > max_chars
+                        ):
+                            truncated = True
+                            break
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return "", f"{' '.join(cmd)} failed: {error}"
+        finally:
+            if selector is not None:
+                try:
+                    selector.close()
+                except Exception:
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            _reap_subprocess(
+                proc,
+                deadline=effective_deadline,
+                monotonic=monotonic,
+                reap_reserve=reserve,
+                graceful=(not truncated and not timed_out),
+            )
+    finally:
+        _release_deferred_reaper()
+
+    raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+    output = _truncate_diagnostic_output(
+        raw_text,
+        max_lines=max_lines,
+        max_chars=max_chars,
+        force_truncated=truncated or timed_out,
+    )
+    if output:
+        return output, ""
+    if timed_out:
+        return "", f"{' '.join(cmd)} timed out after {timeout:.1f}s"
+    return "", ""
+
+
+def _collect_dmg_busy_diagnostics(
+    mountpoint,
+    *,
+    image_path=None,
+    info_timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
+    timeout=_LSOF_TIMEOUT_SECONDS,
+    deadline=None,
+    reap_reserve=_SUBPROCESS_REAP_RESERVE_SECONDS,
+    monotonic_fn=None,
+):
+    """Collects a bounded, best-effort summary of processes holding a busy DMG open.
+
+    Shares the caller's absolute `deadline` (if provided) and reserves
+    `reap_reserve` seconds before spawning `lsof` so diagnostics and child
+    reaping never push total elapsed time past the detach budget. Never raises.
+    """
+    monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
+    reserve = max(0.0, float(reap_reserve))
+    if deadline is not None and (deadline - monotonic()) <= reserve:
+        return "diagnostics skipped: detach time budget exhausted"
+    if not shutil.which("lsof"):
+        return ""
+
+    commands = []
+    if image_path is not None:
+        effective_info_timeout = float(info_timeout)
+        if deadline is not None:
+            remaining = deadline - monotonic()
+            if remaining <= reserve:
+                return "diagnostics skipped: detach time budget exhausted"
+            effective_info_timeout = min(effective_info_timeout, remaining)
+        status, _, _, dev_entries, mount_points = _inspect_attached_dmg(
+            image_path, timeout=effective_info_timeout
+        )
+        if deadline is not None and (deadline - monotonic()) <= reserve:
+            return "diagnostics skipped: detach time budget exhausted"
+        if status != _DMG_STATUS_ATTACHED:
+            return ""
+
+        candidate_mps = []
+        mp_hint = _coerce_path_str(mountpoint)
+        if mp_hint:
+            real_hint = os.path.realpath(mp_hint)
+            if real_hint in mount_points:
+                candidate_mps.append(mp_hint)
+        for mp in mount_points:
+            if all(os.path.realpath(existing) != mp for existing in candidate_mps):
+                candidate_mps.append(mp)
+
+        for mp in candidate_mps:
+            verified_mp, _ = _verify_mounted_dmg_mountpoint(mp)
+            if verified_mp:
+                commands.append(["lsof", "-nP", "+f", "--", verified_mp])
+
+        dev_targets = [dev for dev in dev_entries if os.path.exists(dev)]
+        if dev_targets:
+            commands.append(["lsof", "-nP", "--", *dev_targets])
+    else:
+        verified_mp, _ = _verify_mounted_dmg_mountpoint(mountpoint)
+        if verified_mp:
+            commands.append(["lsof", "-nP", "+f", "--", verified_mp])
+
+    if not commands:
+        return ""
+
+    local_lsof_deadline = monotonic() + max(0.0, float(timeout))
+    diag_deadline = (
+        min(float(deadline), local_lsof_deadline)
+        if deadline is not None
+        else local_lsof_deadline
+    )
+    notes = []
+    for cmd in commands:
+        cmd_timeout = diag_deadline - monotonic()
+        if cmd_timeout <= reserve:
+            if not notes:
+                notes.append("diagnostics skipped: detach time budget exhausted")
+            break
+        output, note = _run_bounded_diagnostic_command(
+            cmd,
+            timeout=cmd_timeout,
+            deadline=diag_deadline,
+            reap_reserve=reserve,
+            monotonic_fn=monotonic,
+        )
+        if output:
+            return output
+        if note:
+            notes.append(note)
+    return "; ".join(notes)
 
 
 def _decode_process_output(data):
@@ -1360,11 +2452,7 @@ def _parse_plist_output(raw_output, label):
         ValueError,
         TypeError,
     ) as error:
-        print(
-            f"warning: failed to parse {label} plist output: {error}",
-            file=sys.stderr,
-            flush=True,
-        )
+        _warn(f"warning: failed to parse {label} plist output: {error}")
         return None
 
 
@@ -1423,42 +2511,87 @@ def _parse_attached_dmg_device(plist_output):
     return _select_whole_disk_dev_entry(payload.get("system-entities"))
 
 
-def _query_attached_dmg(image_path):
-    """Queries `hdiutil info -plist` for an attached disk image matching image_path.
+def _collect_entity_disk_nodes_and_mountpoints(entities):
+    """Extracts validated `/dev/disk*` device nodes and canonical mountpoints from system-entities."""
+    if not isinstance(entities, list):
+        return (), ()
+    dev_nodes = []
+    seen_devs = set()
+    mount_points = []
+    seen_mps = set()
+    for entity in entities:
+        if not isinstance(entity, dict):
+            continue
+        dev_entry = entity.get("dev-entry")
+        if isinstance(dev_entry, str):
+            cleaned = dev_entry.strip()
+            if _DISK_DEV_NODE_RE.match(cleaned) and cleaned not in seen_devs:
+                seen_devs.add(cleaned)
+                dev_nodes.append(cleaned)
+        mp = entity.get("mount-point")
+        if isinstance(mp, str) and mp:
+            real_mp = os.path.realpath(mp)
+            if real_mp not in seen_mps:
+                seen_mps.add(real_mp)
+                mount_points.append(real_mp)
+    return tuple(dev_nodes), tuple(mount_points)
 
-    Returns a strictly 3-state tuple `(status, dev_entry, detail)`:
-        ("attached", "/dev/diskN" or None, detail) if image_path matches an attached entry,
-        ("not_attached", None, "") ONLY when hdiutil info exits 0, parses as a dict with
-            a list `images`, every entry is a dict with a non-empty string `image-path`,
-            and none match canonical `os.path.realpath(image_path)`,
-        ("unknown", None, reason) otherwise (fail-closed).
+
+def _inspect_attached_dmg(image_path, *, timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS):
+    """Queries `hdiutil info -plist` with bounded timeout for an attached disk image.
+
+    Returns a strictly 3-state 5-tuple
+    `(status, dev_entry, detail, device_entries, mount_points)`:
+        ("attached", "/dev/diskN" or None, detail, ("/dev/diskN", ...), ("/mp", ...)),
+        ("not_attached", None, "", (), ()) ONLY when hdiutil info exits 0, parses as
+            a dict with a list `images`, every entry is a dict with a non-empty string
+            `image-path`, and none match canonical `os.path.realpath(image_path)`,
+        ("unknown", None, reason, (), ()) otherwise (fail-closed, including timeouts).
     """
-    result = subprocess.run(
-        ["hdiutil", "info", "-plist"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["hdiutil", "info", "-plist"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        reason = f"hdiutil info -plist timed out after {timeout}s"
+        _warn(f"warning: {reason}")
+        return (_DMG_STATUS_UNKNOWN, None, reason, (), ())
+    except (OSError, subprocess.SubprocessError) as error:
+        reason = f"hdiutil info -plist failed: {error}"
+        _warn(f"warning: {reason}")
+        return (_DMG_STATUS_UNKNOWN, None, reason, (), ())
+
     if result.returncode != 0:
         detail = _format_detach_diagnostic(result)
         reason = f"hdiutil info -plist failed (exit {result.returncode}): {detail}"
-        print(f"warning: {reason}", file=sys.stderr, flush=True)
-        return (_DMG_STATUS_UNKNOWN, None, reason)
+        _warn(f"warning: {reason}")
+        return (_DMG_STATUS_UNKNOWN, None, reason, (), ())
     payload = _parse_plist_output(result.stdout, "hdiutil info -plist")
     if not isinstance(payload, dict):
         return (
             _DMG_STATUS_UNKNOWN,
             None,
             "hdiutil info -plist returned unparseable or non-dict plist",
+            (),
+            (),
         )
     images = payload.get("images")
     if not isinstance(images, list):
         reason = "hdiutil info -plist payload is missing list 'images'"
-        print(f"warning: {reason}", file=sys.stderr, flush=True)
-        return (_DMG_STATUS_UNKNOWN, None, reason)
+        _warn(f"warning: {reason}")
+        return (_DMG_STATUS_UNKNOWN, None, reason, (), ())
 
     target_real = os.path.realpath(image_path)
+    matched_dev = None
     matched_without_dev = False
+    matched_devs = []
+    seen_devs = set()
+    matched_mps = []
+    seen_mps = set()
     incomplete_reason = ""
     for index, image in enumerate(images):
         if not isinstance(image, dict):
@@ -1473,24 +2606,62 @@ def _query_attached_dmg(image_path):
                 )
             continue
         if os.path.realpath(candidate) == target_real:
-            dev_entry = _select_whole_disk_dev_entry(image.get("system-entities"))
+            entities = image.get("system-entities")
+            dev_entry = _select_whole_disk_dev_entry(entities)
+            nodes, mps = _collect_entity_disk_nodes_and_mountpoints(entities)
+            for node in nodes:
+                if node not in seen_devs:
+                    seen_devs.add(node)
+                    matched_devs.append(node)
+            for mp in mps:
+                if mp not in seen_mps:
+                    seen_mps.add(mp)
+                    matched_mps.append(mp)
             if dev_entry:
-                return (_DMG_STATUS_ATTACHED, dev_entry, "")
-            matched_without_dev = True
+                if matched_dev is None:
+                    matched_dev = dev_entry
+                if dev_entry not in seen_devs:
+                    seen_devs.add(dev_entry)
+                    matched_devs.insert(0, dev_entry)
+            else:
+                matched_without_dev = True
 
+    if matched_dev is not None:
+        return (
+            _DMG_STATUS_ATTACHED,
+            matched_dev,
+            "",
+            tuple(matched_devs),
+            tuple(matched_mps),
+        )
     if matched_without_dev:
         return (
             _DMG_STATUS_ATTACHED,
             None,
             f"attached image {image_path} has no validated /dev/diskN system-entity",
+            tuple(matched_devs),
+            tuple(matched_mps),
         )
     if incomplete_reason:
-        print(f"warning: {incomplete_reason}", file=sys.stderr, flush=True)
-        return (_DMG_STATUS_UNKNOWN, None, incomplete_reason)
-    return (_DMG_STATUS_NOT_ATTACHED, None, "")
+        _warn(f"warning: {incomplete_reason}")
+        return (_DMG_STATUS_UNKNOWN, None, incomplete_reason, (), ())
+    return (_DMG_STATUS_NOT_ATTACHED, None, "", (), ())
 
 
-def _run_hdiutil_detach(target, *, force=False):
+def _query_attached_dmg(image_path, *, timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS):
+    """Queries `hdiutil info -plist` for an attached disk image matching image_path.
+
+    Returns a strictly 3-state tuple `(status, dev_entry, detail)`.
+    """
+    status, dev_entry, detail, _, _ = _inspect_attached_dmg(
+        image_path, timeout=timeout
+    )
+    return (status, dev_entry, detail)
+
+
+def _run_hdiutil_detach(
+    target, *, force=False, timeout=_HDIUTIL_DETACH_TIMEOUT_SECONDS
+):
     cmd = ["hdiutil", "detach"]
     if force:
         cmd.append("-force")
@@ -1499,6 +2670,7 @@ def _run_hdiutil_detach(target, *, force=False):
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=timeout,
         check=False,
     )
 
@@ -1511,146 +2683,437 @@ def _format_detach_diagnostic(result):
     return stdout_text or "(no stderr)"
 
 
-def _detach_dmg_mount(mountpoint, attempts=5, *, image_path=None, device=None):
+def _format_timeout_diagnostic(error, label, timeout):
+    stderr_text = _decode_process_output(getattr(error, "stderr", None))
+    stdout_text = _decode_process_output(getattr(error, "stdout", None))
+    detail = stderr_text or stdout_text
+    base = f"{label} timed out after {timeout:.1f}s"
+    return f"{base}: {detail}" if detail else base
+
+
+def _remaining_budget_timeout(cap, deadline, monotonic):
+    remaining = deadline - monotonic()
+    if remaining <= _DEADLINE_HANDOFF_MARGIN_SECONDS + 1e-6:
+        return None
+    return min(float(cap), remaining)
+
+
+def _sleep_within_budget(seconds, deadline, monotonic, sleep):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return False
+    delay = min(seconds, remaining)
+    if delay > 0:
+        sleep(delay)
+    return (deadline - monotonic()) > 0
+
+
+def _detach_dmg_mount(
+    mountpoint,
+    attempts=5,
+    *,
+    image_path=None,
+    device=None,
+    force_attempts=_DEFAULT_FORCE_DETACH_ATTEMPTS,
+    sleep_fn=None,
+    monotonic_fn=None,
+    info_timeout=_HDIUTIL_INFO_TIMEOUT_SECONDS,
+    detach_timeout=_HDIUTIL_DETACH_TIMEOUT_SECONDS,
+    max_total_seconds=_DEFAULT_DETACH_MAX_TOTAL_SECONDS,
+):
     """Detaches a temporary mounted DMG, retrying briefly if macOS daemons hold a handle.
 
     When `image_path` is provided, re-verifies the backing whole-disk `/dev/diskN`
-    entry from `hdiutil info -plist` before EVERY detach and `-force` attempt so a
-    stale device number reassigned to another disk image is never touched, and fails
-    closed unless `hdiutil info -plist` explicitly confirms `not_attached`.
+    entry from `hdiutil info -plist` immediately before EVERY regular and `-force`
+    attempt (with zero external commands in between) so a stale device number
+    reassigned to another disk image is never touched, fails closed immediately on
+    `unknown` or missing validated device, and enforces explicit per-command
+    timeouts plus an overall wall-clock cap.
     """
     total_attempts = max(1, attempts)
+    total_force_attempts = max(1, force_attempts)
+    sleep = time.sleep if sleep_fn is None else sleep_fn
+    monotonic = time.monotonic if monotonic_fn is None else monotonic_fn
+    budget_seconds = max(0.0, float(max_total_seconds))
+    deadline = monotonic() + budget_seconds
 
     if not image_path:
         if device is not None:
             raise ValueError(
-                "device requires image_path so device identity can be verified via hdiutil info"
+                "detaching a disk device requires image_path so device identity "
+                "can be verified via hdiutil info"
             )
-        target = _normalize_disk_device(mountpoint) or os.path.realpath(mountpoint)
+        mountpoint_str = _coerce_path_str(mountpoint)
+        if not mountpoint_str or not mountpoint_str.strip():
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing detach for empty or invalid mountpoint {mountpoint!r}"
+            )
+        target = os.path.realpath(mountpoint_str)
+        if _is_device_target(mountpoint_str) or _is_device_target(target):
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing unverified device detach for {mountpoint!r} "
+                f"(resolved={target!r}): detaching a disk device requires "
+                "image_path so device identity can be verified via hdiutil info"
+            )
         last_error = ""
         for attempt in range(1, total_attempts + 1):
-            result = _run_hdiutil_detach(target, force=False)
-            if result.returncode == 0:
-                return
-            last_error = _format_detach_diagnostic(result)
-            print(
-                f"hdiutil detach attempt {attempt}/{total_attempts} for {target} "
-                f"failed (exit {result.returncode}): {last_error}",
-                file=sys.stderr,
-                flush=True,
-            )
+            cmd_timeout = _remaining_budget_timeout(detach_timeout, deadline, monotonic)
+            if cmd_timeout is None:
+                raise _UnconfirmedDmgDetachError(
+                    f"Timed out detaching DMG {target} after {budget_seconds:.1f}s "
+                    f"budget: {last_error or 'wall-clock budget expired'}"
+                )
+            try:
+                result = _run_hdiutil_detach(target, force=False, timeout=cmd_timeout)
+            except subprocess.TimeoutExpired as error:
+                last_error = _format_timeout_diagnostic(
+                    error, f"hdiutil detach {target}", cmd_timeout
+                )
+                _warn(
+                    f"hdiutil detach attempt {attempt}/{total_attempts} for {target} "
+                    f"failed: {last_error}"
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                last_error = str(error)
+                _warn(
+                    f"hdiutil detach attempt {attempt}/{total_attempts} for {target} "
+                    f"failed: {last_error}"
+                )
+            else:
+                if result.returncode == 0:
+                    return
+                last_error = _format_detach_diagnostic(result)
+                _warn(
+                    f"hdiutil detach attempt {attempt}/{total_attempts} for {target} "
+                    f"failed (exit {result.returncode}): {last_error}"
+                )
             if attempt < total_attempts:
-                time.sleep(attempt)
-        force_result = _run_hdiutil_detach(target, force=True)
-        if force_result.returncode == 0:
-            return
-        force_error = _format_detach_diagnostic(force_result)
-        print(
-            f"hdiutil detach -force for {target} failed "
-            f"(exit {force_result.returncode}): {force_error}",
-            file=sys.stderr,
-            flush=True,
+                if not _sleep_within_budget(attempt, deadline, monotonic, sleep):
+                    raise _UnconfirmedDmgDetachError(
+                        f"Timed out detaching DMG {target} after {budget_seconds:.1f}s "
+                        f"budget: {last_error or 'wall-clock budget expired'}"
+                    )
+
+        # Preserve single-shot legacy mountpoint-only `-force` without blind retries
+        # because there is no canonical `image_path` ownership binding, and re-check
+        # that neither raw nor canonicalized target resolves to a `/dev/*` device.
+        force_target = os.path.realpath(mountpoint_str)
+        if _is_device_target(mountpoint_str) or _is_device_target(force_target):
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing unverified hdiutil detach -force for device target "
+                f"{mountpoint!r} (resolved={force_target!r}): detaching a disk "
+                "device requires image_path"
+            )
+        cmd_timeout = _remaining_budget_timeout(detach_timeout, deadline, monotonic)
+        if cmd_timeout is None:
+            raise _UnconfirmedDmgDetachError(
+                f"Timed out detaching DMG {force_target} after {budget_seconds:.1f}s "
+                f"budget before -force: {last_error or 'wall-clock budget expired'}"
+            )
+        force_exit = "error"
+        force_error = ""
+        try:
+            force_result = _run_hdiutil_detach(
+                force_target, force=True, timeout=cmd_timeout
+            )
+        except subprocess.TimeoutExpired as error:
+            force_exit = "timeout"
+            force_error = _format_timeout_diagnostic(
+                error, f"hdiutil detach -force {force_target}", cmd_timeout
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            force_error = str(error)
+        else:
+            if force_result.returncode == 0:
+                return
+            force_exit = force_result.returncode
+            force_error = _format_detach_diagnostic(force_result)
+        _warn(
+            f"hdiutil detach -force for {force_target} failed "
+            f"(exit {force_exit}): {force_error}"
         )
+        holders = _collect_dmg_busy_diagnostics(
+            mountpoint_str,
+            timeout=_LSOF_TIMEOUT_SECONDS,
+            deadline=deadline,
+            monotonic_fn=monotonic,
+        )
+        if holders:
+            _warn(f"open-file holders for {force_target}:\n{holders}")
+        holder_suffix = f"; open-file holders:\n{holders}" if holders else ""
         raise _UnconfirmedDmgDetachError(
-            f"Failed to detach DMG {target} "
-            f"(exit={force_result.returncode}): {force_error or last_error}"
+            f"Failed to detach DMG {force_target} "
+            f"(exit={force_exit}): {force_error or last_error}{holder_suffix}"
         )
 
     last_error = ""
+    last_verified_dev = None
     for attempt in range(1, total_attempts + 1):
-        status, verified_dev, info_detail = _query_attached_dmg(image_path)
+        cmd_info_timeout = _remaining_budget_timeout(info_timeout, deadline, monotonic)
+        if cmd_info_timeout is None:
+            raise _UnconfirmedDmgDetachError(
+                f"Timed out detaching DMG {image_path} after {budget_seconds:.1f}s "
+                f"budget (last_device={last_verified_dev or device!r}): "
+                f"{last_error or 'wall-clock budget expired'}"
+            )
+        status, verified_dev, info_detail = _query_attached_dmg(
+            image_path, timeout=cmd_info_timeout
+        )
         if status == _DMG_STATUS_NOT_ATTACHED:
             if attempt > 1 or last_error:
-                print(
-                    f"hdiutil info confirms {image_path} is detached",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                _warn(f"hdiutil info confirms {image_path} is detached")
             return
         if status != _DMG_STATUS_ATTACHED or not verified_dev:
-            last_error = info_detail or f"hdiutil info returned {status}"
-            print(
-                f"hdiutil detach attempt {attempt}/{total_attempts} skipped for {image_path}: "
-                f"{last_error}",
-                file=sys.stderr,
-                flush=True,
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing hdiutil detach -force or further detach for {image_path} "
+                f"(initial_device={device!r}, status={status}): "
+                f"{info_detail or last_error or 'missing validated /dev/diskN device'}"
             )
-            if attempt < total_attempts:
-                time.sleep(attempt)
-            continue
 
-        result = _run_hdiutil_detach(verified_dev, force=False)
-        if result.returncode == 0:
-            post_status, post_dev, post_detail = _query_attached_dmg(image_path)
-            if post_status == _DMG_STATUS_NOT_ATTACHED:
-                return
-            if post_status == _DMG_STATUS_ATTACHED:
+        last_verified_dev = verified_dev
+        cmd_detach_timeout = _remaining_budget_timeout(
+            detach_timeout, deadline, monotonic
+        )
+        if cmd_detach_timeout is None:
+            raise _UnconfirmedDmgDetachError(
+                f"Timed out detaching DMG {image_path} after {budget_seconds:.1f}s "
+                f"budget (last_device={verified_dev}): "
+                f"{last_error or 'wall-clock budget expired'}"
+            )
+        try:
+            result = _run_hdiutil_detach(
+                verified_dev, force=False, timeout=cmd_detach_timeout
+            )
+        except subprocess.TimeoutExpired as error:
+            last_error = _format_timeout_diagnostic(
+                error, f"hdiutil detach {verified_dev}", cmd_detach_timeout
+            )
+            _warn(
+                f"hdiutil detach attempt {attempt}/{total_attempts} for {verified_dev} "
+                f"failed: {last_error}"
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            last_error = str(error)
+            _warn(
+                f"hdiutil detach attempt {attempt}/{total_attempts} for {verified_dev} "
+                f"failed: {last_error}"
+            )
+        else:
+            if result.returncode == 0:
+                post_info_timeout = _remaining_budget_timeout(
+                    info_timeout, deadline, monotonic
+                )
+                if post_info_timeout is None:
+                    raise _UnconfirmedDmgDetachError(
+                        f"Timed out confirming detach of DMG {image_path} after "
+                        f"{budget_seconds:.1f}s budget (last_device={verified_dev})"
+                    )
+                post_status, post_dev, post_detail = _query_attached_dmg(
+                    image_path, timeout=post_info_timeout
+                )
+                if post_status == _DMG_STATUS_NOT_ATTACHED:
+                    return
+                if post_status != _DMG_STATUS_ATTACHED or not post_dev:
+                    raise _UnconfirmedDmgDetachError(
+                        f"Refusing hdiutil detach -force for {image_path} after hdiutil "
+                        f"detach {verified_dev} exited 0 (status={post_status}): "
+                        f"{post_detail or 'missing validated /dev/diskN device'}"
+                    )
                 last_error = (
-                    f"DMG {image_path} is still attached as {post_dev or verified_dev} "
+                    f"DMG {image_path} is still attached as {post_dev} "
                     f"after hdiutil detach {verified_dev} exited 0"
                 )
+                _warn(f"warning: {last_error}")
             else:
-                last_error = (
-                    f"could not confirm detach of {image_path} after hdiutil detach "
-                    f"{verified_dev} exited 0: {post_detail}"
+                last_error = _format_detach_diagnostic(result)
+                _warn(
+                    f"hdiutil detach attempt {attempt}/{total_attempts} for {verified_dev} "
+                    f"failed (exit {result.returncode}): {last_error}"
                 )
-            print(f"warning: {last_error}", file=sys.stderr, flush=True)
-        else:
-            last_error = _format_detach_diagnostic(result)
-            print(
-                f"hdiutil detach attempt {attempt}/{total_attempts} for {verified_dev} "
-                f"failed (exit {result.returncode}): {last_error}",
-                file=sys.stderr,
-                flush=True,
-            )
 
         if attempt < total_attempts:
-            time.sleep(attempt)
+            if not _sleep_within_budget(attempt, deadline, monotonic, sleep):
+                raise _UnconfirmedDmgDetachError(
+                    f"Timed out detaching DMG {image_path} after {budget_seconds:.1f}s "
+                    f"budget (last_device={last_verified_dev}): "
+                    f"{last_error or 'wall-clock budget expired'}"
+                )
 
-    # Re-verify live attachment immediately before issuing -force so a stale
-    # device entry or unknown hdiutil info state can never force-detach another disk.
-    status, verified_dev, info_detail = _query_attached_dmg(image_path)
-    if status == _DMG_STATUS_NOT_ATTACHED:
-        print(
-            f"hdiutil info confirms {image_path} is detached before -force",
-            file=sys.stderr,
-            flush=True,
-        )
-        return
-    if status != _DMG_STATUS_ATTACHED or not verified_dev:
+    # Perform the one-time Spotlight nudge and kernel buffer flush BEFORE the
+    # pre-`-force` ownership verification loop so there is zero TOCTOU window
+    # between `_query_attached_dmg(image_path)` and `hdiutil detach -force`.
+    # Propagate uncertain ownership (unknown/timeout/missing-device) fail-closed,
+    # and short-circuit immediately if `not_attached` is already confirmed.
+    if _remaining_budget_timeout(_MDUTIL_TIMEOUT_SECONDS, deadline, monotonic) is None:
         raise _UnconfirmedDmgDetachError(
-            f"Refusing hdiutil detach -force for {image_path} (initial_device={device!r}, "
-            f"status={status}): {info_detail or last_error or 'no diagnostics'}"
+            f"Timed out detaching DMG {image_path} after {budget_seconds:.1f}s "
+            f"budget before -force (last_device={last_verified_dev or device!r}): "
+            f"{last_error or 'wall-clock budget expired'}"
         )
-
-    force_result = _run_hdiutil_detach(verified_dev, force=True)
-    force_error = _format_detach_diagnostic(force_result)
-    if force_result.returncode != 0:
-        print(
-            f"hdiutil detach -force for {verified_dev} failed "
-            f"(exit {force_result.returncode}): {force_error}",
-            file=sys.stderr,
-            flush=True,
+    _, spotlight_status = _disable_spotlight_for_mount(
+        mountpoint,
+        image_path=image_path,
+        info_timeout=info_timeout,
+        mdutil_timeout=_MDUTIL_TIMEOUT_SECONDS,
+        deadline=deadline,
+        monotonic_fn=monotonic,
+        fail_closed=True,
+        return_status=True,
+    )
+    if spotlight_status == _DMG_STATUS_NOT_ATTACHED:
+        _warn(
+            f"hdiutil info confirms {image_path} is detached before Spotlight nudge"
         )
-
-    post_status, remaining_dev, post_detail = _query_attached_dmg(image_path)
-    if post_status == _DMG_STATUS_NOT_ATTACHED:
         return
-    if post_status == _DMG_STATUS_ATTACHED and force_result.returncode == 0:
-        time.sleep(0.5)
-        post_status, remaining_dev, post_detail = _query_attached_dmg(image_path)
-        if post_status == _DMG_STATUS_NOT_ATTACHED:
+    if (deadline - monotonic()) > _SUBPROCESS_REAP_RESERVE_SECONDS:
+        _flush_filesystem_buffers(deadline=deadline, monotonic_fn=monotonic)
+
+    # Re-verify live attachment IMMEDIATELY before EVERY -force attempt (with zero
+    # external helper commands in between) so a stale device entry or unknown
+    # hdiutil info state can never force-detach another disk.
+    last_remaining_dev = None
+    last_force_exit = "error"
+    last_force_error = ""
+    for force_attempt in range(1, total_force_attempts + 1):
+        cmd_info_timeout = _remaining_budget_timeout(info_timeout, deadline, monotonic)
+        if cmd_info_timeout is None:
+            raise _UnconfirmedDmgDetachError(
+                f"Timed out detaching DMG {image_path} after {budget_seconds:.1f}s "
+                f"budget during -force attempt {force_attempt}/{total_force_attempts} "
+                f"(last_device={last_remaining_dev or last_verified_dev or device!r}): "
+                f"{last_force_error or last_error or 'wall-clock budget expired'}"
+            )
+        status, verified_dev, info_detail = _query_attached_dmg(
+            image_path, timeout=cmd_info_timeout
+        )
+        if status == _DMG_STATUS_NOT_ATTACHED:
+            _warn(
+                f"hdiutil info confirms {image_path} is detached before -force "
+                f"(attempt {force_attempt}/{total_force_attempts})"
+            )
             return
-    if post_status == _DMG_STATUS_ATTACHED:
-        raise _UnconfirmedDmgDetachError(
-            f"DMG {image_path} is still attached as {remaining_dev or verified_dev} "
-            f"after hdiutil detach -force {verified_dev} "
-            f"(exit={force_result.returncode}, stderr={force_error})"
+        if status != _DMG_STATUS_ATTACHED or not verified_dev:
+            raise _UnconfirmedDmgDetachError(
+                f"Refusing hdiutil detach -force for {image_path} "
+                f"(initial_device={device!r}, status={status}): "
+                f"{info_detail or last_force_error or last_error or 'missing validated /dev/diskN device'}"
+            )
+
+        cmd_detach_timeout = _remaining_budget_timeout(
+            detach_timeout, deadline, monotonic
         )
+        if cmd_detach_timeout is None:
+            raise _UnconfirmedDmgDetachError(
+                f"Timed out detaching DMG {image_path} after {budget_seconds:.1f}s "
+                f"budget before -force attempt {force_attempt}/{total_force_attempts} "
+                f"(last_device={verified_dev}): "
+                f"{last_force_error or last_error or 'wall-clock budget expired'}"
+            )
+
+        last_verified_dev = verified_dev
+        force_result = None
+        try:
+            force_result = _run_hdiutil_detach(
+                verified_dev, force=True, timeout=cmd_detach_timeout
+            )
+        except subprocess.TimeoutExpired as error:
+            force_exit = "timeout"
+            force_error = _format_timeout_diagnostic(
+                error, f"hdiutil detach -force {verified_dev}", cmd_detach_timeout
+            )
+            _warn(
+                f"hdiutil detach -force attempt {force_attempt}/{total_force_attempts} "
+                f"for {verified_dev} failed: {force_error}"
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            force_exit = "error"
+            force_error = str(error)
+            _warn(
+                f"hdiutil detach -force attempt {force_attempt}/{total_force_attempts} "
+                f"for {verified_dev} failed: {force_error}"
+            )
+        else:
+            force_exit = force_result.returncode
+            force_error = _format_detach_diagnostic(force_result)
+            if force_result.returncode != 0:
+                _warn(
+                    f"hdiutil detach -force attempt {force_attempt}/{total_force_attempts} "
+                    f"for {verified_dev} failed (exit {force_result.returncode}): {force_error}"
+                )
+
+        last_force_exit = force_exit
+        last_force_error = force_error
+
+        post_info_timeout = _remaining_budget_timeout(info_timeout, deadline, monotonic)
+        if post_info_timeout is None:
+            raise _UnconfirmedDmgDetachError(
+                f"Timed out confirming detach of DMG {image_path} after "
+                f"{budget_seconds:.1f}s budget following hdiutil detach -force "
+                f"{verified_dev} (exit={force_exit}, stderr={force_error})"
+            )
+        post_status, remaining_dev, post_detail = _query_attached_dmg(
+            image_path, timeout=post_info_timeout
+        )
+        if post_status == _DMG_STATUS_NOT_ATTACHED:
+            if force_exit != 0:
+                _warn(
+                    f"hdiutil info confirms {image_path} is detached after -force "
+                    f"attempt {force_attempt}/{total_force_attempts}"
+                )
+            return
+        if post_status != _DMG_STATUS_ATTACHED or not remaining_dev:
+            raise _UnconfirmedDmgDetachError(
+                f"Failed to confirm DMG {image_path} is detached after hdiutil detach -force "
+                f"{verified_dev} (exit={force_exit}, stderr={force_error}, status={post_status}): "
+                f"{post_detail or last_error or 'missing validated /dev/diskN device'}"
+            )
+
+        if force_exit == 0 and force_attempt == total_force_attempts:
+            if _sleep_within_budget(0.5, deadline, monotonic, sleep):
+                settle_timeout = _remaining_budget_timeout(
+                    info_timeout, deadline, monotonic
+                )
+                if settle_timeout is not None:
+                    post_status, remaining_dev, post_detail = _query_attached_dmg(
+                        image_path, timeout=settle_timeout
+                    )
+                    if post_status == _DMG_STATUS_NOT_ATTACHED:
+                        return
+                    if post_status != _DMG_STATUS_ATTACHED or not remaining_dev:
+                        raise _UnconfirmedDmgDetachError(
+                            f"Failed to confirm DMG {image_path} is detached after hdiutil "
+                            f"detach -force {verified_dev} (exit={force_exit}, "
+                            f"stderr={force_error}, status={post_status}): "
+                            f"{post_detail or last_error or 'missing validated /dev/diskN device'}"
+                        )
+
+        last_remaining_dev = remaining_dev
+        if force_attempt < total_force_attempts:
+            backoff = min(2 ** (force_attempt - 1), _FORCE_DETACH_MAX_BACKOFF_SECONDS)
+            if not _sleep_within_budget(backoff, deadline, monotonic, sleep):
+                raise _UnconfirmedDmgDetachError(
+                    f"Timed out detaching DMG {image_path} after {budget_seconds:.1f}s "
+                    f"budget (still attached as {remaining_dev}, last_device={verified_dev}, "
+                    f"exit={force_exit}, stderr={force_error})"
+                )
+
+    reported_dev = last_remaining_dev or last_verified_dev
+    holders = _collect_dmg_busy_diagnostics(
+        mountpoint,
+        image_path=image_path,
+        info_timeout=info_timeout,
+        timeout=_LSOF_TIMEOUT_SECONDS,
+        deadline=deadline,
+        monotonic_fn=monotonic,
+    )
+    if holders:
+        _warn(f"open-file holders for {image_path} ({reported_dev}):\n{holders}")
+    holder_suffix = f"; open-file holders:\n{holders}" if holders else ""
     raise _UnconfirmedDmgDetachError(
-        f"Failed to confirm DMG {image_path} is detached after hdiutil detach -force "
-        f"{verified_dev} (exit={force_result.returncode}, stderr={force_error}): "
-        f"{post_detail or last_error}"
+        f"DMG {image_path} is still attached as {reported_dev} "
+        f"after {total_force_attempts} hdiutil detach -force attempts "
+        f"(last_device={last_verified_dev}, exit={last_force_exit}, "
+        f"stderr={last_force_error}){holder_suffix}"
     )
 
 
@@ -1659,37 +3122,29 @@ def _remove_empty_mountpoint(mountpoint, expected_stat):
     try:
         current_stat = os.lstat(mountpoint)
         if stat.S_ISLNK(current_stat.st_mode) or not stat.S_ISDIR(current_stat.st_mode):
-            print(
-                f"warning: refusing to remove mountpoint {mountpoint}: path is no longer a directory",
-                file=sys.stderr,
-                flush=True,
+            _warn(
+                f"warning: refusing to remove mountpoint {mountpoint}: path is no longer a directory"
             )
             return False
         if os.path.ismount(mountpoint):
-            print(
-                f"warning: refusing to remove mountpoint {mountpoint}: a volume is mounted there",
-                file=sys.stderr,
-                flush=True,
+            _warn(
+                f"warning: refusing to remove mountpoint {mountpoint}: a volume is mounted there"
             )
             return False
         if (
             current_stat.st_dev != expected_stat.st_dev
             or current_stat.st_ino != expected_stat.st_ino
         ):
-            print(
-                f"warning: refusing to remove mountpoint {mountpoint}: directory identity changed",
-                file=sys.stderr,
-                flush=True,
+            _warn(
+                f"warning: refusing to remove mountpoint {mountpoint}: directory identity changed"
             )
             return False
         os.rmdir(mountpoint)
     except FileNotFoundError:
         return True
     except OSError as error:
-        print(
-            f"warning: failed to inspect or remove mountpoint {mountpoint}: {error}",
-            file=sys.stderr,
-            flush=True,
+        _warn(
+            f"warning: failed to inspect or remove mountpoint {mountpoint}: {error}"
         )
         return False
     return True
@@ -1774,6 +3229,7 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
         mountpoint_stat = os.lstat(mountpoint)
         mount_confirmed_detached = True
         mountpoint_removed = False
+        outer_active_exc = None
         try:
             run(
                 "hdiutil",
@@ -1795,6 +3251,7 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                     "attach",
                     "-nobrowse",
                     "-noverify",
+                    "-noautoopen",
                     "-readwrite",
                     "-mountpoint",
                     mountpoint,
@@ -1810,19 +3267,19 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                     _detach_dmg_mount(mountpoint, image_path=rw_dmg)
                     mount_confirmed_detached = True
                 except Exception as detach_error:
-                    print(
+                    _warn(
                         f"warning: failed to confirm cleanup after hdiutil attach error "
-                        f"for {rw_dmg}: {detach_error}",
-                        file=sys.stderr,
-                        flush=True,
+                        f"for {rw_dmg}: {detach_error}"
                     )
                 raise
 
             dev_entry = None
+            staging_active_exc = None
             try:
                 dev_entry = _parse_attached_dmg_device(
                     getattr(attach_result, "stdout", None)
                 )
+                _suppress_dmg_indexing(mountpoint, image_path=rw_dmg)
                 bg_dir = os.path.join(mountpoint, ".background")
                 os.makedirs(bg_dir, exist_ok=True)
                 bg_dst = os.path.join(bg_dir, "background.tiff")
@@ -1845,41 +3302,76 @@ def build_dmg_ulmo(stage, workdir, output, volume_name):
                     str(bg_cnid),
                     stdout=subprocess.DEVNULL,
                 )
+            except BaseException as exc:
+                staging_active_exc = exc
+                raise
             finally:
-                _detach_dmg_mount(mountpoint, image_path=rw_dmg, device=dev_entry)
-                mount_confirmed_detached = True
-                mountpoint_removed = _remove_empty_mountpoint(
-                    mountpoint, mountpoint_stat
-                )
+                try:
+                    _flush_filesystem_buffers()
+                except Exception as flush_error:
+                    _warn(
+                        f"warning: failed to flush filesystem buffers before detaching "
+                        f"{rw_dmg}: {flush_error}"
+                    )
+                try:
+                    _detach_dmg_mount(mountpoint, image_path=rw_dmg, device=dev_entry)
+                    mount_confirmed_detached = True
+                except Exception as detach_error:
+                    if staging_active_exc is None:
+                        raise
+                    _warn(
+                        f"warning: failed to confirm detach of {rw_dmg} while handling "
+                        f"{type(staging_active_exc).__name__}: {detach_error}"
+                    )
+                if mount_confirmed_detached:
+                    try:
+                        mountpoint_removed = _remove_empty_mountpoint(
+                            mountpoint, mountpoint_stat
+                        )
+                    except Exception as rmdir_error:
+                        _warn(
+                            f"warning: failed to remove mountpoint {mountpoint}: {rmdir_error}"
+                        )
             _convert_to_ulmo(rw_dmg, output)
+        except BaseException as exc:
+            outer_active_exc = exc
+            raise
         finally:
-            exc_in_flight = sys.exc_info()[0] is not None
             if mount_confirmed_detached:
                 rw_remove_error = None
-                if os.path.exists(rw_dmg):
+                try:
+                    rw_exists = os.path.exists(rw_dmg)
+                except OSError as error:
+                    rw_exists = False
+                    rw_remove_error = error
+                    _warn(
+                        f"warning: failed to inspect temporary DMG {rw_dmg}: {error}"
+                    )
+                if rw_exists:
                     try:
                         os.remove(rw_dmg)
                     except FileNotFoundError:
                         pass
                     except OSError as error:
                         rw_remove_error = error
-                        print(
-                            f"warning: failed to remove temporary DMG {rw_dmg}: {error}",
-                            file=sys.stderr,
-                            flush=True,
+                        _warn(
+                            f"warning: failed to remove temporary DMG {rw_dmg}: {error}"
                         )
                 if not mountpoint_removed:
-                    mountpoint_removed = _remove_empty_mountpoint(
-                        mountpoint, mountpoint_stat
-                    )
-                if rw_remove_error is not None and not exc_in_flight:
+                    try:
+                        mountpoint_removed = _remove_empty_mountpoint(
+                            mountpoint, mountpoint_stat
+                        )
+                    except Exception as rmdir_error:
+                        _warn(
+                            f"warning: failed to remove mountpoint {mountpoint}: {rmdir_error}"
+                        )
+                if rw_remove_error is not None and outer_active_exc is None:
                     raise rw_remove_error
             else:
-                print(
+                _warn(
                     f"warning: skipping removal of {mountpoint} and {rw_dmg} because "
-                    "DMG detach was not confirmed",
-                    file=sys.stderr,
-                    flush=True,
+                    "DMG detach was not confirmed"
                 )
     else:
         run(
@@ -2121,19 +3613,20 @@ def main():
                 )
             except OSError as error:
                 rw_left = True
-                print(
-                    f"warning: keeping {workdir} after cleanup check error: {error}",
-                    file=sys.stderr,
-                    flush=True,
+                _warn(
+                    f"warning: keeping {workdir} after cleanup check error: {error}"
                 )
             if rw_left:
-                print(
-                    f"warning: keeping {workdir} because rw-layout.dmg detach was not confirmed",
-                    file=sys.stderr,
-                    flush=True,
+                _warn(
+                    f"warning: keeping {workdir} because rw-layout.dmg detach was not confirmed"
                 )
             else:
-                shutil.rmtree(workdir, ignore_errors=True)
+                try:
+                    shutil.rmtree(workdir, ignore_errors=True)
+                except OSError as error:
+                    _warn(
+                        f"warning: failed to remove temporary workdir {workdir}: {error}"
+                    )
 
 
 if __name__ == "__main__":
