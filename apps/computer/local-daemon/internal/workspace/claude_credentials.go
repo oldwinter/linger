@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -275,7 +276,59 @@ func SetClaudeKeychainHooksForTest(
 	}
 }
 
-const maxClaudeKeychainErrorWalkDepth = 64
+const maxClaudeKeychainErrorWalkNodes = 1024
+
+type claudeKeychainErrorClass struct {
+	isTimeout          bool
+	isDeadlineExceeded bool
+	isCanceled         bool
+	hasCycle           bool
+	incomplete         bool
+}
+
+type uncomparableSliceKey struct {
+	typ reflect.Type
+	ptr uintptr
+	len int
+}
+
+func isTypedNilError(err error) bool {
+	if err == nil {
+		return true
+	}
+	rv := reflect.ValueOf(err)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func errorVisitedKey(err error) (any, bool) {
+	rt := reflect.TypeOf(err)
+	if rt == nil {
+		return nil, false
+	}
+	if rt.Comparable() {
+		return err, true
+	}
+	rv := reflect.ValueOf(err)
+	if rv.Kind() == reflect.Slice && rv.Len() > 0 {
+		return uncomparableSliceKey{typ: rt, ptr: rv.Pointer(), len: rv.Len()}, true
+	}
+	return nil, false
+}
+
+func isErrorWrapperNode(err error) bool {
+	if _, ok := err.(interface{ Unwrap() []error }); ok {
+		return true
+	}
+	if _, ok := err.(interface{ Unwrap() error }); ok {
+		return true
+	}
+	return false
+}
 
 func matchesErrorSentinelNode(err, target error) bool {
 	if any(err) == any(target) {
@@ -285,48 +338,116 @@ func matchesErrorSentinelNode(err, target error) bool {
 	return ok && matcher != nil && matcher.Is(target)
 }
 
-func walkClaudeKeychainErrorTree(err error, depth int, match func(error) bool) bool {
-	if err == nil || depth >= maxClaudeKeychainErrorWalkDepth {
-		return false
+func classifyClaudeKeychainError(err error) claudeKeychainErrorClass {
+	var class claudeKeychainErrorClass
+	if err == nil {
+		return class
 	}
-	if match(err) {
-		return true
-	}
-	if multi, ok := err.(interface{ Unwrap() []error }); ok {
-		for _, child := range multi.Unwrap() {
-			if walkClaudeKeychainErrorTree(child, depth+1, match) {
+	visited := make(map[any]struct{}, 16)
+	queue := make([]error, 0, 16)
+	enqueued := 0
+
+	tryEnqueue := func(node error) bool {
+		if node == nil || isTypedNilError(node) {
+			return true
+		}
+		key, hasKey := errorVisitedKey(node)
+		if hasKey {
+			if _, seen := visited[key]; seen {
+				if isErrorWrapperNode(node) {
+					class.hasCycle = true
+				}
 				return true
 			}
 		}
+		if enqueued >= maxClaudeKeychainErrorWalkNodes {
+			class.incomplete = true
+			return false
+		}
+		if hasKey {
+			visited[key] = struct{}{}
+		}
+		enqueued++
+		queue = append(queue, node)
+		return true
 	}
-	if single, ok := err.(interface{ Unwrap() error }); ok {
-		if walkClaudeKeychainErrorTree(single.Unwrap(), depth+1, match) {
-			return true
+
+	tryEnqueue(err)
+	for head := 0; head < len(queue); head++ {
+		node := queue[head]
+		if matchesErrorSentinelNode(node, context.DeadlineExceeded) {
+			class.isTimeout = true
+			class.isDeadlineExceeded = true
+		}
+		if matchesErrorSentinelNode(node, os.ErrDeadlineExceeded) {
+			class.isTimeout = true
+		}
+		if matchesErrorSentinelNode(node, context.Canceled) {
+			class.isCanceled = true
+		}
+		if timeoutErr, ok := node.(interface{ Timeout() bool }); ok && timeoutErr != nil && timeoutErr.Timeout() {
+			class.isTimeout = true
+		}
+		if multi, ok := node.(interface{ Unwrap() []error }); ok {
+			for _, child := range multi.Unwrap() {
+				if !tryEnqueue(child) {
+					break
+				}
+			}
+		}
+		if single, ok := node.(interface{ Unwrap() error }); ok {
+			tryEnqueue(single.Unwrap())
 		}
 	}
-	return false
+	return class
 }
 
 func isClaudeKeychainTimeoutError(err error) bool {
-	return walkClaudeKeychainErrorTree(err, 0, func(node error) bool {
-		if matchesErrorSentinelNode(node, context.DeadlineExceeded) || matchesErrorSentinelNode(node, os.ErrDeadlineExceeded) {
-			return true
-		}
-		timeoutErr, ok := node.(interface{ Timeout() bool })
-		return ok && timeoutErr != nil && timeoutErr.Timeout()
-	})
+	class := classifyClaudeKeychainError(err)
+	return class.isTimeout || class.incomplete
 }
 
 func normalizeClaudeKeychainCleanupError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if isClaudeKeychainTimeoutError(err) && !walkClaudeKeychainErrorTree(err, 0, func(node error) bool {
-		return matchesErrorSentinelNode(node, context.DeadlineExceeded)
-	}) {
-		return errors.Join(err, context.DeadlineExceeded)
+	return normalizeClaudeKeychainCleanupErrorWithClass(err, classifyClaudeKeychainError(err))
+}
+
+func normalizeClaudeKeychainCleanupErrorWithClass(err error, class claudeKeychainErrorClass) error {
+	if err == nil {
+		return nil
 	}
-	return err
+	if !class.hasCycle && !class.incomplete {
+		if class.isTimeout && !class.isDeadlineExceeded {
+			return errors.Join(err, context.DeadlineExceeded)
+		}
+		return err
+	}
+	// Never wrap raw cyclic or over-budget error chains or invoke err.Error();
+	// emit a flat acyclic error joined only with clean context sentinels so
+	// downstream errors.Is checks finish in O(1) without looping.
+	var base error
+	switch {
+	case class.hasCycle && class.incomplete:
+		base = errors.New("claude keychain cleanup failed: cyclic or over-budget error chain")
+	case class.hasCycle:
+		base = errors.New("claude keychain cleanup failed: cyclic error chain")
+	default:
+		base = errors.New("claude keychain cleanup failed: over-budget error chain")
+	}
+	parts := make([]error, 0, 3)
+	parts = append(parts, base)
+	if class.isTimeout || class.incomplete {
+		parts = append(parts, context.DeadlineExceeded)
+	}
+	if class.isCanceled {
+		parts = append(parts, context.Canceled)
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return errors.Join(parts...)
 }
 
 func removeProbeRootWithFallback(root string, removeRoot func() error) (err error) {
@@ -436,12 +557,13 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 			keychainCleaned := false
 			if ctxErr := ctx.Err(); ctxErr == nil {
 				if err := removeFn(withClaudeKeychainBinary(ctx, capturedBinary), configRoot); err != nil {
-					releaseErr = normalizeClaudeKeychainCleanupError(err)
-					if ctx.Err() != nil || isClaudeKeychainTimeoutError(err) {
-						// Synchronous delete was aborted by caller cancellation
-						// or hit its internal deletion timeout; preserve the
-						// normalized error and schedule one bounded detached
-						// retry on the already-reserved cleanup slot.
+					errClass := classifyClaudeKeychainError(err)
+					releaseErr = normalizeClaudeKeychainCleanupErrorWithClass(err, errClass)
+					if ctx.Err() != nil || errClass.isTimeout || errClass.incomplete {
+						// Synchronous delete was aborted by caller cancellation,
+						// hit a timeout, or produced an over-budget error chain;
+						// preserve/normalize the error and schedule one bounded
+						// detached retry on the already-reserved cleanup slot.
 						detachedScheduled = scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot, releaseSlot)
 					}
 				} else {
@@ -455,10 +577,11 @@ func ClaudeProbeEnvironment(ctx context.Context, environment map[string]string, 
 				detachedScheduled = scheduleDetachedClaudeKeychainRemove(removeFn, capturedBinary, configRoot, releaseSlot)
 			}
 			if err := removeRoot(); err != nil {
+				sanitizedRootErr := normalizeClaudeKeychainCleanupError(err)
 				if releaseErr == nil {
-					releaseErr = normalizeClaudeKeychainCleanupError(err)
+					releaseErr = sanitizedRootErr
 				} else {
-					releaseErr = errors.Join(releaseErr, err)
+					releaseErr = errors.Join(releaseErr, sanitizedRootErr)
 				}
 			}
 			removeCompleted = true

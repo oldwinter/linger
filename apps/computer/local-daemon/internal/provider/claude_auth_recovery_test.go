@@ -797,6 +797,28 @@ func (e *providerSyntheticTimeoutError) Error() string { return e.message }
 
 func (e *providerSyntheticTimeoutError) Timeout() bool { return true }
 
+type providerBranchCycleError struct {
+	timeout  bool
+	children []error
+	unwraps  atomic.Int32
+}
+
+func (e *providerBranchCycleError) Error() string {
+	panic("must not call Error() on cyclic error")
+}
+
+func (e *providerBranchCycleError) Timeout() bool { return e.timeout }
+
+func (e *providerBranchCycleError) Unwrap() []error {
+	e.unwraps.Add(1)
+	return e.children
+}
+
+type providerChainWrapError struct{ inner error }
+
+func (e *providerChainWrapError) Error() string { return "wrap" }
+func (e *providerChainWrapError) Unwrap() error { return e.inner }
+
 func TestClaudeProbeNonContextKeychainTimeoutNeverPublishesReady(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX fixture")
@@ -818,41 +840,42 @@ func TestClaudeProbeNonContextKeychainTimeoutNeverPublishesReady(t *testing.T) {
 	primeTestExecutable(t, executable, "WARM_STUB=1")
 	env := map[string]string{"HOME": home, "PATH": root + string(os.PathListSeparator) + "/usr/bin:/bin"}
 
+	wrapChain := func(leaf error, depth int) error {
+		cur := leaf
+		for range depth {
+			cur = &providerChainWrapError{inner: cur}
+		}
+		return cur
+	}
+	makeCycle := func(timeout bool, extra ...error) (*providerBranchCycleError, error) {
+		c := &providerBranchCycleError{timeout: timeout}
+		c.children = append([]error{c, c}, extra...)
+		return c, c
+	}
+
+	timeoutCycle, timeoutCycleErr := makeCycle(true)
+	cancelCycle, cancelCycleErr := makeCycle(false, context.Canceled)
+	plainCycle, plainCycleErr := makeCycle(false)
+
 	cases := []struct {
-		name     string
-		firstErr error
+		name               string
+		firstErr           error
+		cycleGuard         *providerBranchCycleError
+		wantStatus         string
+		wantTimedOut       bool
+		wantFailureKind    runtimeProbeFailureKind
+		wantDeleteAttempts int32
 	}{
-		{
-			name:     "os_err_deadline_exceeded",
-			firstErr: os.ErrDeadlineExceeded,
-		},
-		{
-			name:     "bare_timeout_interface_error",
-			firstErr: &providerSyntheticTimeoutError{message: "bare keychain timeout"},
-		},
-		{
-			name:     "wrapped_timeout_interface_error",
-			firstErr: fmt.Errorf("keychain delete stalled: %w", &providerSyntheticTimeoutError{message: "wrapped keychain timeout"}),
-		},
-		{
-			name: "path_error_wrapping_false_timeout_around_wrapped_timeout",
-			firstErr: &os.PathError{
-				Op:   "remove",
-				Path: "x",
-				Err:  fmt.Errorf("wrap: %w", &providerSyntheticTimeoutError{message: "nested timeout behind PathError"}),
-			},
-		},
-		{
-			name: "joined_error_with_path_error_wrapping_timeout",
-			firstErr: errors.Join(
-				errors.New("unrelated warning"),
-				&os.PathError{
-					Op:   "remove",
-					Path: "y",
-					Err:  fmt.Errorf("wrap: %w", &providerSyntheticTimeoutError{message: "joined nested timeout"}),
-				},
-			),
-		},
+		{name: "os_err_deadline_exceeded", firstErr: os.ErrDeadlineExceeded, wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "bare_timeout_interface_error", firstErr: &providerSyntheticTimeoutError{message: "bare keychain timeout"}, wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "wrapped_timeout_interface_error", firstErr: fmt.Errorf("keychain delete stalled: %w", &providerSyntheticTimeoutError{message: "wrapped keychain timeout"}), wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "path_error_wrapping_false_timeout_around_wrapped_timeout", firstErr: &os.PathError{Op: "remove", Path: "x", Err: fmt.Errorf("wrap: %w", &providerSyntheticTimeoutError{message: "nested timeout behind PathError"})}, wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "joined_error_with_path_error_wrapping_timeout", firstErr: errors.Join(errors.New("unrelated warning"), &os.PathError{Op: "remove", Path: "y", Err: fmt.Errorf("wrap: %w", &providerSyntheticTimeoutError{message: "joined nested timeout"})}), wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "deep_80_wrapper_acyclic_timeout", firstErr: wrapChain(&providerSyntheticTimeoutError{message: "deep 80 timeout"}, 80), wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "over_budget_1200_wrapper_chain_fails_closed", firstErr: wrapChain(errors.New("deep non-timeout"), 1200), wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "branching_timeout_cycle", firstErr: timeoutCycleErr, cycleGuard: timeoutCycle, wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "branching_cancel_cycle", firstErr: cancelCycleErr, cycleGuard: cancelCycle, wantStatus: "error", wantTimedOut: false, wantFailureKind: runtimeProbeFailureCanceled, wantDeleteAttempts: 1},
+		{name: "branching_non_timeout_non_cancel_cycle", firstErr: plainCycleErr, cycleGuard: plainCycle, wantStatus: "ready", wantTimedOut: false, wantFailureKind: runtimeProbeFailureNone, wantDeleteAttempts: 1},
 	}
 
 	for _, tc := range cases {
@@ -888,18 +911,25 @@ func TestClaudeProbeNonContextKeychainTimeoutNeverPublishesReady(t *testing.T) {
 			liveCtx, liveCancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer liveCancel()
 			outcome := probeClaudeAuthentication(liveCtx, executable, env, 15*time.Second, probeOptions{tempBase: tempBase})
-			if outcome.Status != "error" || outcome.Code != "RUNTIME_DIAGNOSTIC_FAILED" || !outcome.timedOut || outcome.failureKind != runtimeProbeFailureTimeout {
-				t.Fatalf("%s: probeClaudeAuthentication = %+v, want timeout error (never ready)", tc.name, outcome)
+			if outcome.Status != tc.wantStatus || outcome.timedOut != tc.wantTimedOut || outcome.failureKind != tc.wantFailureKind {
+				t.Fatalf("%s: probeClaudeAuthentication = %+v, want status=%q timedOut=%v failureKind=%v", tc.name, outcome, tc.wantStatus, tc.wantTimedOut, tc.wantFailureKind)
+			}
+			if tc.cycleGuard != nil {
+				if count := tc.cycleGuard.unwraps.Load(); count > 32 {
+					t.Fatalf("%s: cycle Unwrap() called %d times, want <= 32", tc.name, count)
+				}
 			}
 			localworkspace.WaitForClaudeKeychainCleanup()
-			if attempts := deleteAttempts.Load(); attempts != 2 {
-				t.Fatalf("%s: deleteAttempts = %d, want 2 (1 timed-out sync + 1 bounded retry)", tc.name, attempts)
+			if attempts := deleteAttempts.Load(); attempts != tc.wantDeleteAttempts {
+				t.Fatalf("%s: deleteAttempts = %d, want %d", tc.name, attempts, tc.wantDeleteAttempts)
 			}
-			mu.Lock()
-			leftover := len(scopedEntries)
-			mu.Unlock()
-			if leftover != 0 {
-				t.Fatalf("%s: %d synthetic scoped Keychain entries leaked after bounded retry", tc.name, leftover)
+			if tc.wantDeleteAttempts == 2 {
+				mu.Lock()
+				leftover := len(scopedEntries)
+				mu.Unlock()
+				if leftover != 0 {
+					t.Fatalf("%s: %d synthetic scoped Keychain entries leaked after bounded retry", tc.name, leftover)
+				}
 			}
 			if entries, err := os.ReadDir(tempBase); err != nil && !os.IsNotExist(err) {
 				t.Fatalf("%s: read tempBase: %v", tc.name, err)
