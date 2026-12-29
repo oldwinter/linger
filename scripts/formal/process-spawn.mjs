@@ -250,33 +250,79 @@ export function terminateProcessTree(
     useProcessGroup = false,
     signal = "SIGKILL",
     killProcessImpl,
+    killFallbackMs = 150,
+    isChildClosed,
+    onTreeCleanupDone,
   } = {},
 ) {
   const pid = child?.pid;
   if (platform === "win32") {
-    if (isPositivePid(pid)) {
+    const killRootFallback = () => {
+      if (isChildClosed?.()) return;
       try {
-        const killer = spawnImpl(
-          "taskkill",
-          ["/T", "/F", "/PID", String(pid)],
-          {
-            stdio: "ignore",
-            shell: false,
-            windowsHide: true,
-          },
-        );
-        killer?.on?.("error", () => {});
-        killer?.unref?.();
+        child?.kill?.("SIGKILL");
       } catch {
-        // Ignore taskkill errors when the process already exited or taskkill is unavailable.
+        // Ignore kill failures when the child has already exited.
       }
+    };
+
+    if (!isPositivePid(pid)) {
+      killRootFallback();
+      onTreeCleanupDone?.({ usedFallback: true });
+      return () => {};
     }
+
+    let done = false;
+    let fallbackTimer;
+
+    const complete = (triggerFallback) => {
+      if (done) return;
+      done = true;
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+      }
+      if (triggerFallback) {
+        killRootFallback();
+      }
+      onTreeCleanupDone?.({ usedFallback: triggerFallback });
+    };
+
+    let killer;
     try {
-      child?.kill?.("SIGKILL");
+      killer = spawnImpl("taskkill", ["/T", "/F", "/PID", String(pid)], {
+        stdio: "ignore",
+        shell: false,
+        windowsHide: true,
+      });
     } catch {
-      // Ignore kill failures when the child has already exited.
+      complete(true);
+      return () => {};
     }
-    return;
+
+    if (!killer || typeof killer.on !== "function") {
+      complete(true);
+      return () => {};
+    }
+
+    killer.unref?.();
+    killer.on("error", () => {
+      complete(true);
+    });
+    killer.on("close", (code) => {
+      complete(code !== 0);
+    });
+    fallbackTimer = setTimeout(() => {
+      complete(true);
+    }, killFallbackMs);
+
+    return () => {
+      done = true;
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = undefined;
+      }
+    };
   }
 
   let killedGroup = false;
@@ -302,6 +348,8 @@ export function terminateProcessTree(
       // Ignore kill failures when the child has already exited.
     }
   }
+  onTreeCleanupDone?.({ usedFallback: !killedGroup });
+  return () => {};
 }
 
 export function spawnFormalProcess(
@@ -344,6 +392,10 @@ export function spawnFormalProcess(
     timeoutMs > 0 ? Math.min(250, Math.max(50, Math.floor(timeoutMs / 2))) : 0;
   const escalationMs =
     settleGraceMs > 0 ? Math.max(10, Math.floor(settleGraceMs / 2)) : 0;
+  const win32KillFallbackMs =
+    settleGraceMs > 0 ? Math.min(250, Math.max(100, settleGraceMs)) : 0;
+  const win32PostCleanupGraceMs =
+    settleGraceMs > 0 ? Math.min(100, settleGraceMs) : 0;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -391,15 +443,21 @@ export function spawnFormalProcess(
       const stderrState = { bytes: 0 };
       let timedOut = false;
       let sentSigkill = false;
+      let childClosed = false;
+      let closedCode = null;
+      let waitingForWin32TreeCleanup = false;
       let spawnError;
       let abandoned = false;
       let killTimer;
       let settleTimer;
+      let cancelTreeCleanup;
 
       const clearTimers = () => {
         if (timer) clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
         if (settleTimer) clearTimeout(settleTimer);
+        cancelTreeCleanup?.();
+        cancelTreeCleanup = undefined;
       };
 
       const finish = (code) => {
@@ -428,6 +486,13 @@ export function spawnFormalProcess(
         });
       };
 
+      const armSettleTimer = (delayMs) => {
+        if (abandoned || settled || settleTimer) return;
+        settleTimer = setTimeout(() => {
+          finish(childClosed ? closedCode : null);
+        }, delayMs);
+      };
+
       const timer =
         timeoutMs > 0
           ? setTimeout(() => {
@@ -436,40 +501,48 @@ export function spawnFormalProcess(
               destroyChildStreams(child);
               if (platform === "win32") {
                 sentSigkill = true;
-                terminateProcessTree(child, {
+                waitingForWin32TreeCleanup = true;
+                cancelTreeCleanup = terminateProcessTree(child, {
                   platform,
                   spawnImpl,
                   useProcessGroup: false,
                   signal: "SIGKILL",
                   killProcessImpl,
+                  killFallbackMs: win32KillFallbackMs,
+                  isChildClosed: () => childClosed,
+                  onTreeCleanupDone: () => {
+                    waitingForWin32TreeCleanup = false;
+                    if (abandoned || settled) return;
+                    if (childClosed) {
+                      finish(closedCode);
+                      return;
+                    }
+                    armSettleTimer(win32PostCleanupGraceMs);
+                  },
                 });
-              } else {
+                return;
+              }
+
+              terminateProcessTree(child, {
+                platform,
+                spawnImpl,
+                useProcessGroup: useDetachedProcessGroup,
+                signal: "SIGTERM",
+                killProcessImpl,
+              });
+              if (abandoned || settled) return;
+              killTimer = setTimeout(() => {
+                if (abandoned || settled) return;
+                sentSigkill = true;
                 terminateProcessTree(child, {
                   platform,
                   spawnImpl,
                   useProcessGroup: useDetachedProcessGroup,
-                  signal: "SIGTERM",
+                  signal: "SIGKILL",
                   killProcessImpl,
                 });
-                if (abandoned || settled) return;
-                killTimer = setTimeout(() => {
-                  if (abandoned || settled) return;
-                  sentSigkill = true;
-                  terminateProcessTree(child, {
-                    platform,
-                    spawnImpl,
-                    useProcessGroup: useDetachedProcessGroup,
-                    signal: "SIGKILL",
-                    killProcessImpl,
-                  });
-                }, escalationMs);
-                killTimer.unref?.();
-              }
-              if (abandoned || settled) return;
-              settleTimer = setTimeout(() => {
-                finish(null);
-              }, settleGraceMs);
-              settleTimer.unref?.();
+              }, escalationMs);
+              armSettleTimer(settleGraceMs);
             }, timeoutMs)
           : undefined;
 
@@ -494,6 +567,12 @@ export function spawnFormalProcess(
         }
       });
       child.on("close", (code) => {
+        if (abandoned || settled) return;
+        childClosed = true;
+        closedCode = code;
+        if (timedOut && waitingForWin32TreeCleanup) {
+          return;
+        }
         finish(code);
       });
     };

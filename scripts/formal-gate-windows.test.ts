@@ -810,9 +810,10 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
     expect(elapsedMs).toBeLessThan(400);
   });
 
-  it("invokes taskkill /T /F /PID <pid> with windowsHide: true on simulated win32 timeout", async () => {
+  it("invokes taskkill /T /F /PID <pid> with windowsHide: true and defers root SIGKILL fallback on win32 timeout", async () => {
     const calls: RecordedSpawnCall[] = [];
     const targetChild = createFakeChild(4321);
+    let killSignalsAtTaskkillSpawn: Array<string | undefined> = [];
     const result = await spawnRecorder(["pnpm", "exec", "vitest"], {
       platform: "win32",
       env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
@@ -824,6 +825,7 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
       ) => {
         calls.push({ command, args, options });
         if (command === "taskkill") {
+          killSignalsAtTaskkillSpawn = [...targetChild.killSignals];
           return createFakeChild(4322);
         }
         return targetChild;
@@ -832,7 +834,8 @@ describe("formal gate Windows Node 26 .cmd/.bat spawn safety", () => {
 
     expect(result.timedOut).toBe(true);
     expect(result.exitCode).toBeNull();
-    expect(targetChild.killSignals).toContain("SIGKILL");
+    expect(killSignalsAtTaskkillSpawn).toEqual([]);
+    expect(targetChild.killSignals).toEqual(["SIGKILL"]);
     const taskkillCall = calls.find((call) => call.command === "taskkill");
     expect(taskkillCall).toEqual({
       command: "taskkill",
