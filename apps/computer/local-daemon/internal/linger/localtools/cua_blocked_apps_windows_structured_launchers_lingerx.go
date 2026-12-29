@@ -183,7 +183,13 @@ func isWindowsTarLongDataValueFlag(lowName string) bool {
 		"xattrs-include", "xattrs-exclude", "warning", "sort", "hole-detection":
 		return true
 	default:
-		return false
+		return isUnambiguousOptionPrefix(lowName, "directory", 3) ||
+			isUnambiguousOptionPrefix(lowName, "options", 3) ||
+			isUnambiguousOptionPrefix(lowName, "files-from", 6) ||
+			isUnambiguousOptionPrefix(lowName, "exclude-from", 9) ||
+			isUnambiguousOptionPrefix(lowName, "format", 4) ||
+			isUnambiguousOptionPrefix(lowName, "include", 4) ||
+			isUnambiguousOptionPrefix(lowName, "strip-components", 7)
 	}
 }
 
@@ -302,11 +308,15 @@ func extractWindowsTarCommandArgs(args []string) []string {
 	var cmds []string
 	i := 0
 	createMode := false
+	hasMemberSource := false
 	if len(args) > 0 {
 		first := stripWindowsShellEscapes(stripQuoteChars(strings.TrimSpace(args[0])))
 		if isWindowsTarOldStyleBundle(first) {
 			if strings.ContainsRune(first, 'c') && !strings.ContainsAny(first, "xt") {
 				createMode = true
+			}
+			if strings.ContainsRune(first, 'T') {
+				hasMemberSource = true
 			}
 			nextArg := 1
 			hasCmdAfterAmbig := false
@@ -380,15 +390,23 @@ func extractWindowsTarCommandArgs(args []string) []string {
 				rawBody = cleanTok[2:]
 			}
 			bodyLow := asciiLowerString(rawBody)
-			if bodyLow == "create" {
+			bodyName, _, _ := strings.Cut(bodyLow, "=")
+			if bodyName == "create" {
 				createMode = true
-			} else if bodyLow == "extract" || bodyLow == "get" || bodyLow == "list" {
+			} else if bodyName == "extract" || bodyName == "get" || bodyName == "list" {
 				createMode = false
+			} else if isUnambiguousOptionPrefix(bodyName, "files-from", 6) {
+				hasMemberSource = true
 			}
 			processWindowsTarLongOption(rawBody, args, &i, &cmds, false)
 			continue
 		}
 		if len(cleanTok) < 2 || cleanTok[0] != '-' {
+			if len(cleanTok) > 1 && cleanTok[0] == '@' {
+				// bsdtar `@archive` member-source operand: do not suppress subsequent `-W`.
+				hasMemberSource = true
+				continue
+			}
 			sawPositional = true
 			continue
 		}
@@ -440,12 +458,17 @@ func extractWindowsTarCommandArgs(args []string) []string {
 				if i+1 < len(args) {
 					nextArg := strings.TrimSpace(args[i+1])
 					if nextArg != "" && !strings.HasPrefix(nextArg, "-") {
+						nextLow := asciiLowerString(normalizeOptionTokenForPrefix(nextArg))
+						nextName, _, nextHasEq := strings.Cut(nextLow, "=")
+						if isUnambiguousOptionPrefix(nextName, "files-from", 6) {
+							hasMemberSource = true
+						}
 						if looksLikeWindowsTarWLongOption(nextArg) {
-							// In create mode with no positional members before or after
-							// `-W us <arg>` (e.g. GNU `tar -cf archive.tar -W us Backup`),
-							// bsdtar errors with "no files or directories specified" and
-							// GNU tar treats `-W` as `--verify` archiving `us` and `Backup`.
-							if !strings.ContainsRune(nextArg, '=') && createMode && i+3 == len(args) {
+							// In create mode with no member source (-T/--files-from/@archive)
+							// and no positional members before or after `-W us <arg>`
+							// (e.g. GNU `tar -cf archive.tar -W us Backup`), bsdtar errors with
+							// "no files or directories specified" while GNU tar archives both.
+							if !nextHasEq && createMode && !hasMemberSource && i+3 == len(args) {
 								i += 2
 								break
 							}
@@ -453,10 +476,15 @@ func extractWindowsTarCommandArgs(args []string) []string {
 							processWindowsTarLongOption(args[i], args, &i, &cmds, true)
 							break
 						}
-						// Consume single-word bsdtar -W boolean/data option argument
-						// (such as `-W verbose` or `-W gzip`) WITHOUT setting sawPositional
-						// so subsequent `-W us=1Password` flags are still parsed.
+						// Consume bsdtar `-W <opt>` (and its separate data value when
+						// `<opt>` is a value-taking long flag such as `file`, `directory`,
+						// `options`, `files-from` followed by a non-flag token) WITHOUT
+						// setting sawPositional, so subsequent `-W us=1Password` flags parse.
 						i++
+						if !nextHasEq && isWindowsTarLongDataValueFlag(nextName) &&
+							i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
+							i++
+						}
 					}
 				}
 				break
@@ -485,6 +513,9 @@ func extractWindowsTarCommandArgs(args []string) []string {
 				break
 			}
 			if strings.IndexByte("fCbTXKVNgL", ch) >= 0 {
+				if ch == 'T' {
+					hasMemberSource = true
+				}
 				if j+1 >= len(cleanTok) && i+1 < len(args) {
 					i++
 				}
@@ -824,12 +855,18 @@ func analyzeWindowsStructuredLauncherArgvWithFallback(kind windowsStructuredLaun
 	case winStructuredLauncherTar:
 		var out []*permission.Desktop
 		for _, cmdStr := range extractWindowsTarCommandArgs(args) {
+			if hasPosixDollarRef(cmdStr) {
+				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic variable in tar command option"))
+			}
 			out = append(out, analyzeWindowsEmbeddedCommandStringWithFallback(cmdStr, depth+1, allowTailFallback)...)
 		}
 		return out, true
 	case winStructuredLauncherSSH, winStructuredLauncherSFTP, winStructuredLauncherSCP:
 		var out []*permission.Desktop
 		for _, cmdStr := range extractWindowsOpenSSHCommandArgs(kind, args) {
+			if hasPosixDollarRef(cmdStr) {
+				out = append(out, windowsFailClosedBlockedAppDesktop("dynamic variable in OpenSSH command option"))
+			}
 			out = append(out, analyzeWindowsEmbeddedCommandStringWithFallback(cmdStr, depth+1, allowTailFallback)...)
 		}
 		return out, true

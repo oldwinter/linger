@@ -1,9 +1,76 @@
 package localtools
 
 import (
+	"encoding/base64"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
+
+func isPowerShellEncodedCommandFlag(tok string) bool {
+	const encodedCommandName = "encodedcommand"
+	low := asciiLowerString(stripWindowsPairedInlineQuotes(strings.TrimSpace(tok)))
+	if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
+		return false
+	}
+	flag := low[1:]
+	if flag == "e" || flag == "ec" {
+		return true
+	}
+	return len(flag) >= 2 && len(flag) <= len(encodedCommandName) && encodedCommandName[:len(flag)] == flag
+}
+
+func extractPowerShellEncodedCommandInline(tok string) (string, bool) {
+	trimmed := stripWindowsPairedInlineQuotes(strings.TrimSpace(tok))
+	if len(trimmed) < 4 || (trimmed[0] != '-' && trimmed[0] != '/') {
+		return "", false
+	}
+	flagPart, valPart, hasColon := strings.Cut(trimmed, ":")
+	if !hasColon || strings.TrimSpace(valPart) == "" {
+		return "", false
+	}
+	if !isPowerShellEncodedCommandFlag(flagPart) {
+		return "", false
+	}
+	return strings.TrimSpace(valPart), true
+}
+
+func decodePowerShellEncodedCommand(raw string) string {
+	cleaned := strings.TrimSpace(strings.Trim(raw, `"'`))
+	if cleaned == "" || len(cleaned) > 24*1024 {
+		return ""
+	}
+	var decoded []byte
+	var err error
+	if decoded, err = base64.StdEncoding.DecodeString(cleaned); err != nil {
+		if decoded, err = base64.RawStdEncoding.DecodeString(cleaned); err != nil {
+			return ""
+		}
+	}
+	if len(decoded) == 0 || len(decoded) > 16*1024 {
+		return ""
+	}
+	if len(decoded)%2 == 0 {
+		zeroHigh := 0
+		units := make([]uint16, len(decoded)/2)
+		for i := range units {
+			lo := decoded[i*2]
+			hi := decoded[i*2+1]
+			if hi == 0 && lo != 0 {
+				zeroHigh++
+			}
+			units[i] = uint16(lo) | uint16(hi)<<8
+		}
+		if zeroHigh >= len(units)/2 {
+			return strings.TrimSpace(string(utf16.Decode(units)))
+		}
+	}
+	if utf8.Valid(decoded) {
+		return strings.TrimSpace(string(decoded))
+	}
+	return ""
+}
 
 func isWindowsPowerShellIEXCmdlet(raw string) bool {
 	low := asciiLowerString(stripWindowsPairedInlineQuotes(unwrapMatchingQuotes(strings.TrimSpace(raw))))
@@ -362,14 +429,50 @@ func foldPowerShellDynamicCallOperator(raw string) (string, bool) {
 }
 
 // extractPowerShellDynamicCallRest returns the argument tail after a dynamic
-// `& (...)` or `. (...)` call expression so non-foldable dynamic calls such as
-// `& ($cmd) -ArgumentList '-D1Password' -FilePath sftp` still fail closed.
+// `& (...)` / `. (...)` or unparenthesized `& $var` / `. $var` call expression
+// so non-foldable dynamic calls such as `& ($cmd) -ArgumentList '-D1Password' -FilePath sftp`
+// and `& $x -ArgumentList '-D1Password' -FilePath sftp` still fail closed.
 func extractPowerShellDynamicCallRest(raw string) (string, bool) {
-	_, rest, ok := findPowerShellDynamicCallParens(raw)
-	if !ok || rest == "" {
+	if _, rest, ok := findPowerShellDynamicCallParens(raw); ok && rest != "" {
+		return rest, true
+	}
+	s := strings.TrimSpace(raw)
+	if len(s) < 3 || (s[0] != '&' && s[0] != '.') {
 		return "", false
 	}
-	return rest, true
+	pos := 1
+	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	if pos >= len(s) || s[pos] != '$' {
+		return "", false
+	}
+	braceDepth := 0
+	bracketDepth := 0
+	j := pos + 1
+	for j < len(s) {
+		switch s[j] {
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ' ', '\t':
+			if braceDepth == 0 && bracketDepth == 0 {
+				rest := strings.TrimSpace(s[j+1:])
+				return rest, rest != ""
+			}
+		}
+		j++
+	}
+	return "", false
 }
 
 func formatPowerShellCWAArgValue(val string) string {
@@ -384,29 +487,56 @@ func isASCIIIdentChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-// substitutePowerShellCWAArgs substitutes PowerShell 7.4+ -CommandWithArgs /
-// -cwa positional argument references (`$args[0]`, `$($args[0])`, `$args`,
-// `@args`) into cmdStr using byte-length-preserving ASCII casefolding.
-func substitutePowerShellCWAArgs(cmdStr string, cwaArgs []string) string {
-	if len(cwaArgs) == 0 {
-		return cmdStr
+func resolvePowerShellArgsIndex(rawIdx string, n int) (int, bool) {
+	idx, err := strconv.Atoi(strings.TrimSpace(rawIdx))
+	if err != nil {
+		return 0, false
 	}
+	if idx < 0 {
+		idx = n + idx
+	}
+	if idx < 0 || idx >= n {
+		return 0, false
+	}
+	return idx, true
+}
+
+// substitutePowerShellCWAArgs substitutes PowerShell 7.4+ -CommandWithArgs /
+// -cwa positional argument references (`$args[0]`, `$args[-1]`, `$($args[-1])`,
+// `$args`, `@args`) into cmdStr using byte-length-preserving ASCII casefolding.
+// Returns hasUnresolved=true if any `$args[...]` could not be resolved cleanly.
+func substitutePowerShellCWAArgs(cmdStr string, cwaArgs []string) (string, bool) {
 	low := asciiLowerString(cmdStr)
 	if !strings.Contains(low, "args") {
-		return cmdStr
+		return cmdStr, false
 	}
 	var b strings.Builder
 	b.Grow(len(cmdStr) + 32)
+	hasUnresolved := false
+	writeAllArgs := func() {
+		for j, v := range cwaArgs {
+			if j > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(formatPowerShellCWAArgValue(v))
+		}
+	}
 	for i := 0; i < len(cmdStr); {
-		// Handle `$($args[k])` subexpression wrapper cleanly.
+		// Handle `$($args[k])` subexpression wrapper cleanly (including negative indices).
 		if i+8 < len(cmdStr) && cmdStr[i] == '$' && cmdStr[i+1] == '(' && low[i+2:i+8] == "$args[" {
 			endBr := strings.IndexByte(cmdStr[i+8:], ']')
 			if endBr > 0 && i+8+endBr+1 < len(cmdStr) && cmdStr[i+8+endBr+1] == ')' {
-				if idx, err := strconv.Atoi(strings.TrimSpace(cmdStr[i+8 : i+8+endBr])); err == nil && idx >= 0 && idx < len(cwaArgs) {
+				if idx, ok := resolvePowerShellArgsIndex(cmdStr[i+8:i+8+endBr], len(cwaArgs)); ok {
 					b.WriteString(formatPowerShellCWAArgValue(cwaArgs[idx]))
 					i = i + 8 + endBr + 2
 					continue
 				}
+				if len(cwaArgs) > 0 {
+					writeAllArgs()
+					i = i + 8 + endBr + 2
+					continue
+				}
+				hasUnresolved = true
 			}
 		}
 		if i+5 <= len(cmdStr) && (cmdStr[i] == '$' || cmdStr[i] == '@') && low[i+1:i+5] == "args" {
@@ -414,18 +544,23 @@ func substitutePowerShellCWAArgs(cmdStr string, cwaArgs []string) string {
 			if after < len(cmdStr) && cmdStr[after] == '[' {
 				endBr := strings.IndexByte(cmdStr[after+1:], ']')
 				if endBr > 0 {
-					if idx, err := strconv.Atoi(strings.TrimSpace(cmdStr[after+1 : after+1+endBr])); err == nil && idx >= 0 && idx < len(cwaArgs) {
+					if idx, ok := resolvePowerShellArgsIndex(cmdStr[after+1:after+1+endBr], len(cwaArgs)); ok {
 						b.WriteString(formatPowerShellCWAArgValue(cwaArgs[idx]))
 						i = after + 1 + endBr + 1
 						continue
 					}
+					if len(cwaArgs) > 0 {
+						writeAllArgs()
+						i = after + 1 + endBr + 1
+						continue
+					}
+					hasUnresolved = true
 				}
 			} else if after == len(cmdStr) || !isASCIIIdentChar(cmdStr[after]) {
-				for j, v := range cwaArgs {
-					if j > 0 {
-						b.WriteByte(' ')
-					}
-					b.WriteString(formatPowerShellCWAArgValue(v))
+				if len(cwaArgs) > 0 {
+					writeAllArgs()
+				} else {
+					hasUnresolved = true
 				}
 				i = after
 				continue
@@ -434,5 +569,5 @@ func substitutePowerShellCWAArgs(cmdStr string, cwaArgs []string) string {
 		b.WriteByte(cmdStr[i])
 		i++
 	}
-	return b.String()
+	return b.String(), hasUnresolved
 }

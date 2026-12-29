@@ -28,10 +28,13 @@ func isWindowsPowerShellBenignStartupFlag(raw string) (matched bool, takesVal bo
 	body, _, hasColon := strings.Cut(low[1:], ":")
 	switch {
 	case isUnambiguousOptionPrefix(body, "noprofile", 3),
+		isUnambiguousOptionPrefix(body, "noprofileloadtime", 10),
 		isUnambiguousOptionPrefix(body, "noninteractive", 3),
 		isUnambiguousOptionPrefix(body, "interactive", 3),
 		isUnambiguousOptionPrefix(body, "nologo", 3),
-		body == "sta", body == "mta",
+		isUnambiguousOptionPrefix(body, "mta", 1),
+		body == "s", body == "st", body == "sta",
+		isUnambiguousOptionPrefix(body, "sshservermode", 3),
 		isUnambiguousOptionPrefix(body, "noexit", 3),
 		isUnambiguousOptionPrefix(body, "login", 1):
 		return true, false
@@ -39,11 +42,12 @@ func isWindowsPowerShellBenignStartupFlag(raw string) (matched bool, takesVal bo
 		isUnambiguousOptionPrefix(body, "executionpolicy", 2),
 		isUnambiguousOptionPrefix(body, "windowstyle", 1),
 		isUnambiguousOptionPrefix(body, "version", 1),
-		body == "if", isUnambiguousOptionPrefix(body, "inputformat", 2),
-		body == "of", isUnambiguousOptionPrefix(body, "outputformat", 2),
+		body == "i", body == "if", body == "in", isUnambiguousOptionPrefix(body, "inputformat", 4),
+		body == "o", body == "of", isUnambiguousOptionPrefix(body, "outputformat", 2),
 		body == "wd", isUnambiguousOptionPrefix(body, "workingdirectory", 2),
 		isUnambiguousOptionPrefix(body, "configurationname", 4),
-		isUnambiguousOptionPrefix(body, "settingsfile", 4),
+		isUnambiguousOptionPrefix(body, "configurationfile", 14),
+		isUnambiguousOptionPrefix(body, "settingsfile", 3),
 		isUnambiguousOptionPrefix(body, "custompipename", 4):
 		return true, !hasColon
 	default:
@@ -84,7 +88,11 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 					if isCWA {
 						if hasColon && inlineCmd != "" {
 							extra := splitWindowsWTArgTokens(tail)
-							return []string{substitutePowerShellCWAArgs(unwrapMatchingQuotes(inlineCmd), extra)}, true
+							sub, unresolved := substitutePowerShellCWAArgs(unwrapMatchingQuotes(inlineCmd), extra)
+							if unresolved {
+								return nil, false
+							}
+							return []string{sub}, true
 						}
 						if tail == "" || tail == "-" {
 							return nil, false
@@ -94,9 +102,17 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 							return nil, false
 						}
 						if len(parts) == 1 {
-							return []string{parts[0]}, true
+							sub, unresolved := substitutePowerShellCWAArgs(parts[0], nil)
+							if unresolved {
+								return nil, false
+							}
+							return []string{sub}, true
 						}
-						return []string{substitutePowerShellCWAArgs(parts[0], parts[1:])}, true
+						sub, unresolved := substitutePowerShellCWAArgs(parts[0], parts[1:])
+						if unresolved {
+							return nil, false
+						}
+						return []string{sub}, true
 					}
 					if hasColon {
 						if inlineCmd != "" && tail != "" {
@@ -142,15 +158,27 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 		if matched, inlineCmd, hasColon, isCWA := matchPowerShellCommandFlag(tok); matched {
 			if isCWA {
 				if hasColon && inlineCmd != "" {
-					return []string{substitutePowerShellCWAArgs(unwrapMatchingQuotes(inlineCmd), args[idx+1:])}, true
+					sub, unresolved := substitutePowerShellCWAArgs(unwrapMatchingQuotes(inlineCmd), args[idx+1:])
+					if unresolved {
+						return nil, false
+					}
+					return []string{sub}, true
 				}
 				if idx+1 >= len(args) || strings.TrimSpace(args[idx+1]) == "-" {
 					return nil, false
 				}
 				if idx+2 < len(args) {
-					return []string{substitutePowerShellCWAArgs(unwrapMatchingQuotes(args[idx+1]), args[idx+2:])}, true
+					sub, unresolved := substitutePowerShellCWAArgs(unwrapMatchingQuotes(args[idx+1]), args[idx+2:])
+					if unresolved {
+						return nil, false
+					}
+					return []string{sub}, true
 				}
-				return []string{unwrapMatchingQuotes(args[idx+1])}, true
+				sub, unresolved := substitutePowerShellCWAArgs(unwrapMatchingQuotes(args[idx+1]), nil)
+				if unresolved {
+					return nil, false
+				}
+				return []string{sub}, true
 			}
 			if hasColon && inlineCmd != "" {
 				rest := make([]string, 0, 1+len(args)-idx-1)

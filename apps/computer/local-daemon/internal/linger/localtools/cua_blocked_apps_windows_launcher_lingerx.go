@@ -1,10 +1,7 @@
 package localtools
 
 import (
-	"encoding/base64"
 	"strings"
-	"unicode/utf16"
-	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
@@ -180,13 +177,24 @@ func isWindowsExtensionlessPathLauncherBase(base string) bool {
 	}
 }
 
-// splitWindowsLeadingExePathAndArgs splits an unquoted Windows absolute/env
-// executable path (which may contain spaces and may omit .exe, such as
-// `C:\Program Files\PowerShell\7\pwsh sftp -D1Password` or
+// splitWindowsLeadingExePathAndArgs splits a quoted or unquoted Windows
+// absolute/env executable path (which may contain spaces and may omit .exe,
+// such as `"C:\Program Files\PowerShell\7\pwsh" sftp -D1Password` or
 // `C:\Program Files\WindowsApps\...\wt new-tab sftp -D1Password`) into
 // (exePath, restArgs, true) using byte-length-preserving ASCII casefolding.
 func splitWindowsLeadingExePathAndArgs(raw string) (exePath string, rest string, matched bool) {
-	unescapedFull := stripWindowsShellEscapes(raw)
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') {
+		q := s[0]
+		if closeQ := strings.IndexByte(s[1:], q); closeQ > 0 {
+			quotedPart := stripWindowsShellEscapes(strings.TrimSpace(s[1 : closeQ+1]))
+			tailPart := strings.TrimSpace(s[closeQ+2:])
+			if isWindowsAbsoluteOrEnvPathPrefix(quotedPart) {
+				return quotedPart, tailPart, true
+			}
+		}
+	}
+	unescapedFull := stripWindowsShellEscapes(s)
 	if !isWindowsAbsoluteOrEnvPathPrefix(unescapedFull) {
 		return "", "", false
 	}
@@ -249,7 +257,7 @@ func extractWindowsLeadingExeToken(trimmed string) string {
 }
 
 func normalizeWindowsLauncherBase(raw string) string {
-	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+	trimmed := unwrapMatchingQuotes(strings.TrimSpace(raw))
 	if trimmed == "" {
 		return ""
 	}
@@ -626,7 +634,7 @@ func isWindowsPowerShellAUMID(raw string) bool {
 }
 
 func isWindowsIndirectLauncher(raw string) bool {
-	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
+	trimmed := unwrapMatchingQuotes(strings.TrimSpace(raw))
 	if trimmed == "" {
 		return false
 	}
@@ -795,70 +803,6 @@ func extractStringSliceFieldValues(raw any) []string {
 		return out
 	}
 	return nil
-}
-
-func isPowerShellEncodedCommandFlag(tok string) bool {
-	const encodedCommandName = "encodedcommand"
-	low := asciiLowerString(stripWindowsPairedInlineQuotes(strings.TrimSpace(tok)))
-	if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
-		return false
-	}
-	flag := low[1:]
-	if flag == "e" || flag == "ec" {
-		return true
-	}
-	return len(flag) >= 2 && len(flag) <= len(encodedCommandName) && encodedCommandName[:len(flag)] == flag
-}
-
-func extractPowerShellEncodedCommandInline(tok string) (string, bool) {
-	trimmed := stripWindowsPairedInlineQuotes(strings.TrimSpace(tok))
-	if len(trimmed) < 4 || (trimmed[0] != '-' && trimmed[0] != '/') {
-		return "", false
-	}
-	flagPart, valPart, hasColon := strings.Cut(trimmed, ":")
-	if !hasColon || strings.TrimSpace(valPart) == "" {
-		return "", false
-	}
-	if !isPowerShellEncodedCommandFlag(flagPart) {
-		return "", false
-	}
-	return strings.TrimSpace(valPart), true
-}
-
-func decodePowerShellEncodedCommand(raw string) string {
-	cleaned := strings.TrimSpace(strings.Trim(raw, `"'`))
-	if cleaned == "" || len(cleaned) > 24*1024 {
-		return ""
-	}
-	var decoded []byte
-	var err error
-	if decoded, err = base64.StdEncoding.DecodeString(cleaned); err != nil {
-		if decoded, err = base64.RawStdEncoding.DecodeString(cleaned); err != nil {
-			return ""
-		}
-	}
-	if len(decoded) == 0 || len(decoded) > 16*1024 {
-		return ""
-	}
-	if len(decoded)%2 == 0 {
-		zeroHigh := 0
-		units := make([]uint16, len(decoded)/2)
-		for i := range units {
-			lo := decoded[i*2]
-			hi := decoded[i*2+1]
-			if hi == 0 && lo != 0 {
-				zeroHigh++
-			}
-			units[i] = uint16(lo) | uint16(hi)<<8
-		}
-		if zeroHigh >= len(units)/2 {
-			return strings.TrimSpace(string(utf16.Decode(units)))
-		}
-	}
-	if utf8.Valid(decoded) {
-		return strings.TrimSpace(string(decoded))
-	}
-	return ""
 }
 
 func tokenizeWindowsShellString(input string) []string {

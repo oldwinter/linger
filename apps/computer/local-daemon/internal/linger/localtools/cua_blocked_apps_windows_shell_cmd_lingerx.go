@@ -151,20 +151,28 @@ func unwrapCmdOuterCommandQuotes(raw string) string {
 	return strings.TrimSpace(inner)
 }
 
-// unwrapCmdRule2TrailingVariant implements real cmd.exe Rule 2 when a command
-// starts with `"` and has trailing characters after its last `"` (such as
-// `"tar -cf "NUL" -I1Password "a`), removing index 0 and the last `"` without
-// mangling separate quoted tokens such as `"echo" "tag=Backup" foo`.
-func unwrapCmdRule2TrailingVariant(raw string) (string, bool) {
+// unwrapCmdRule2Variant implements real cmd.exe Rule 2 outer quote stripping
+// (removing index 0 and the last `"`) both when trailing text follows the last
+// quote (e.g. `"tar -cf "NUL" -I1Password "a`) and when quote-parity flip can
+// expose cmd metacharacters inside quoted tokens (e.g.
+// `"tar" "-cf" "NUL" "& 1Password"`), while leaving benign separate-quoted
+// commands without metacharacters (e.g. `"echo" "tag=Backup" foo`) untouched.
+func unwrapCmdRule2Variant(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if len(trimmed) < 4 || trimmed[0] != '"' {
 		return "", false
 	}
 	lastQ := strings.LastIndexByte(trimmed, '"')
-	if lastQ <= 0 || lastQ >= len(trimmed)-1 {
+	if lastQ <= 0 {
 		return "", false
 	}
 	mid := trimmed[1:lastQ]
+	if strings.Count(trimmed, `"`) >= 3 && strings.ContainsAny(mid, "&|<>()^") {
+		return strings.TrimSpace(mid + trimmed[lastQ+1:]), true
+	}
+	if lastQ >= len(trimmed)-1 {
+		return "", false
+	}
 	firstInnerQ := strings.IndexByte(mid, '"')
 	firstSpace := strings.IndexAny(mid, " \t")
 	if firstInnerQ < 0 {
@@ -661,15 +669,15 @@ func splitWindowsCmdIfElseBranches(argv []string, quoted []bool) (thenArgv []str
 }
 
 // splitAttachedCmdTail extracts a command fragment attached directly after an
-// `if` RHS token via `(`, `,`, `;`, or `=` (e.g. `1==1(sftp`, `1==1,sftp`, `0(sftp`).
+// `if` RHS token via `(`, `,`, `;`, or `=` (e.g. `1==1(sftp`, `1==1,sftp`, `1==1=sftp`).
 func splitAttachedCmdTail(rhs string) (string, bool) {
-	pos := strings.IndexAny(rhs, "(,;")
+	pos := strings.IndexAny(rhs, "(,;=")
 	if pos <= 0 {
 		return "", false
 	}
 	tail := rhs[pos:]
 	if tail[0] != '(' {
-		tail = strings.TrimLeft(tail, ",;")
+		tail = strings.TrimLeft(tail, ",;=")
 	}
 	if tail == "" {
 		return "", false
@@ -852,8 +860,8 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 					}
 					continue
 				}
+				jLow := asciiLowerString(jt)
 				if parenDepth == 0 {
-					jLow := asciiLowerString(jt)
 					if jLow == "do" && j+1 < end {
 						doIdx = j
 						break
@@ -867,6 +875,29 @@ func stripWindowsCmdCommandPrefixes(argv []string, quoted []bool) ([]string, []b
 							doIdx = j
 							doAttached = restTok
 							break
+						}
+					}
+				}
+				// Handle `)do` / `)do(` / `)do,` / `)do;` / `)do=` attached directly
+				// to the closing paren of `in (...)` (e.g. `for %i in (1)do(sftp ...)`).
+				if closeDo := strings.Index(jLow, ")do"); closeDo >= 0 {
+					depthAtClose := parenDepth + strings.Count(jt[:closeDo+1], "(") - strings.Count(jt[:closeDo+1], ")")
+					if depthAtClose <= 0 {
+						afterDo := closeDo + 3
+						if afterDo == len(jLow) && j+1 < end {
+							doIdx = j
+							break
+						}
+						if afterDo < len(jLow) && (jLow[afterDo] == '(' || jLow[afterDo] == ',' || jLow[afterDo] == ';' || jLow[afterDo] == '=') {
+							restTok := jt[afterDo:]
+							if restTok[0] != '(' {
+								restTok = strings.TrimLeft(restTok, ",;=")
+							}
+							if restTok != "" {
+								doIdx = j
+								doAttached = restTok
+								break
+							}
 						}
 					}
 				}

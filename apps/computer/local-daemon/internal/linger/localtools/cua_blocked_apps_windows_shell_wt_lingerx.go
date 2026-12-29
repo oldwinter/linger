@@ -288,14 +288,16 @@ func analyzeWindowsWTArgsWithFallback(args []string, depth int, allowTailFallbac
 		return nil, true
 	}
 	var out []*permission.Desktop
+	allOK := true
 	for _, sub := range subcmds {
 		cands, ok := analyzeWindowsWTSubcommandWithFallback(sub, depth, allowTailFallback)
 		if !ok {
-			return nil, false
+			allOK = false
+			continue
 		}
 		out = append(out, cands...)
 	}
-	return out, true
+	return out, allOK
 }
 
 func analyzeWindowsUnwrappedTargetWithFallback(targetExe string, targetRest []string, restQuoted []bool, depth int, allowTailFallback bool) ([]*permission.Desktop, bool) {

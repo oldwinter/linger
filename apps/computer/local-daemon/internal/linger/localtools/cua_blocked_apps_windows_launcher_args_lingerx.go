@@ -315,7 +315,7 @@ func resolveStructuredWindowsShellStringWithFallback(raw string, dialect windows
 	}
 	var rule2AltCands []*permission.Desktop
 	if dialect == winShellDialectCmd {
-		if alt, ok := unwrapCmdRule2TrailingVariant(raw); ok {
+		if alt, ok := unwrapCmdRule2Variant(raw); ok {
 			if altCands, altHandled := resolveStructuredWindowsShellStringWithFallback(alt, winShellDialectCmd, depth+1, allowTailFallback); altHandled {
 				rule2AltCands = append(rule2AltCands, altCands...)
 			} else {
@@ -830,12 +830,16 @@ func windowsDesktopCandidatesFromLaunchPayloadWithFallback(step map[string]any, 
 	// Decode forfiles /c hex escapes (0x09, 0x20-0x7E) BEFORE structured parsing.
 	isForfiles := false
 	isPosixShell := false
+	isPowerShell := false
 	for _, ref := range launchRefs {
 		if normalizeWindowsLauncherBase(ref) == "forfiles" {
 			isForfiles = true
 		}
 		if isWindowsPosixShellWrapper(ref) || isWindowsWSLWrapper(ref) {
 			isPosixShell = true
+		}
+		if isWindowsPowerShellLauncher(ref) {
+			isPowerShell = true
 		}
 	}
 	if isForfiles {
@@ -881,6 +885,8 @@ func windowsDesktopCandidatesFromLaunchPayloadWithFallback(step map[string]any, 
 			} else {
 				out = append(out, extractWindowsPowerShellCommandCandidatesWithFallback(item, 0, allowTailFallback)...)
 			}
+		} else if isPowerShell {
+			out = append(out, extractWindowsPowerShellCommandCandidatesWithFallback(item, 0, allowTailFallback)...)
 		} else {
 			out = append(out, extractWindowsCommandArgCandidatesWithFallback(item, isIndirect, 0, allowTailFallback)...)
 		}
