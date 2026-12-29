@@ -3,6 +3,7 @@ package document
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -36,15 +37,24 @@ func (s *CommentService) ReplyForAgent(ctx context.Context, input AgentReplyInpu
 		PrincipalID: "agent:" + input.AgentManagementID, ThreadID: input.ThreadID,
 		IdempotencyKey: input.IdempotencyKey, ParentCommentID: input.ParentCommentID,
 		Segments: input.Segments,
-	}, func(ctx context.Context, queries *store.Queries, threadID string, referenceActorIDs []string) ([]store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
-		scope, err := queries.GetRoomDocumentCommentReplyScope(ctx, threadID)
+	}, func(ctx context.Context, tx pgx.Tx, queries *store.Queries, threadID string, referenceActorIDs []string) (string, []store.ListCurrentRoomDocumentCommentReferenceActorsRow, error) {
+		thread, err := queries.GetRoomDocumentCommentThreadForAgent(ctx, store.GetRoomDocumentCommentThreadForAgentParams{
+			AgentManagementID: input.AgentManagementID, ThreadID: threadID,
+		})
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
-		return prepareHumanAgentMentionReferences(
-			ctx, queries, scope.DocumentID, nil,
+		if err := requireActiveAgentEnterpriseMembership(ctx, tx, thread.CreatorTenantID, input.AgentManagementID); err != nil {
+			return "", nil, err
+		}
+		referenceActors, err := prepareHumanAgentMentionReferences(
+			ctx, queries, thread.DocumentID, nil,
 			mentionPrincipal{Kind: "agent", ID: input.AgentManagementID}, referenceActorIDs,
 		)
+		if err != nil {
+			return "", nil, err
+		}
+		return thread.DocumentID, referenceActors, nil
 	}, func(ctx context.Context, queries *store.Queries, threadID string) (replyAuthority, error) {
 		record, err := queries.GetRoomDocumentCommentReplyAuthorityForAgent(ctx, store.GetRoomDocumentCommentReplyAuthorityForAgentParams{
 			AgentManagementID: input.AgentManagementID, ThreadID: threadID,

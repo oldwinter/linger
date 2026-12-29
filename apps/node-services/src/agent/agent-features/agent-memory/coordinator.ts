@@ -16,6 +16,11 @@ import type { LocalRuntimeSettings } from "../../runtime-settings.js";
 import type { TeamHubRuntimeStateClient } from "../../executor/teamhub-runtime-state-client.js";
 import type { AgentLogger } from "../../observability/agent-log.js";
 import {
+  isSupportedLocalRuntimeType,
+  LOCAL_RUNTIME_TRAITS,
+  type LocalRuntimeType,
+} from "../../runner-gateway/local-computer-management.js";
+import {
   ModelCallError,
   schemaProblem,
   type ModelCall,
@@ -980,16 +985,7 @@ export class AgentMemoryCoordinator {
        */
       canReadHistory?: (
         computerId: string,
-        runtimeType:
-          | "codex"
-          | "claude"
-          | "pi"
-          | "antigravity"
-          | "gemini"
-          | "cursor"
-          | "opencode"
-          | "hermes"
-          | "dsh",
+        runtimeType: LocalRuntimeType,
       ) => boolean;
       readonly memoryTurnGuard?: MemoryTurnGuard;
       readonly dream?: AgentMemoryDreamConfig;
@@ -1248,13 +1244,7 @@ export class AgentMemoryCoordinator {
       return true;
     }
     const runtime = ghost.runtime.placement.runtimeType;
-    if (
-      runtime !== "codex" &&
-      runtime !== "claude" &&
-      runtime !== "pi" &&
-      runtime !== "antigravity"
-    )
-      return true;
+    if (!isSupportedLocalRuntimeType(runtime)) return true;
     const computerId = ghost.runtime.placement.computerId;
     // Both stages run on the Agent's own Computer and Runtime.
     const placement = {
@@ -1300,9 +1290,19 @@ export class AgentMemoryCoordinator {
       this.#lastRunAt.set(agentId, this.#now());
     // Reading history is not an execution demand: an offline or sleeping
     // Computer is skipped. Pending stages and consolidation need no Computer.
+    const supportsHistory =
+      LOCAL_RUNTIME_TRAITS[runtime].supportsDetachedHistory;
     const canRead = () =>
-      this.options.canReadHistory?.(computerId, runtime) ?? true;
+      supportsHistory &&
+      (this.options.canReadHistory?.(computerId, runtime) ?? true);
     const readable = canRead();
+    if (
+      !supportsHistory &&
+      !document.pending &&
+      !Object.values(document.sessions).some((session) => session.raw_memory)
+    ) {
+      return true;
+    }
     let settled = true;
     let completedStages = 0;
     let hadInvalidRequestShrink = false;
@@ -2393,7 +2393,7 @@ export class AgentMemoryCoordinator {
       readonly ownerActorId: string;
       readonly agentId: string;
       readonly computerId: string;
-      readonly runtimeType: "codex" | "claude" | "pi" | "antigravity";
+      readonly runtimeType: LocalRuntimeType;
       readonly model?: string;
     };
     readonly budgetOf: () => Promise<MemoryBudget>;

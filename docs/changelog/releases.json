@@ -2,6 +2,96 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.16.3",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "修复首次设置时本地模型网关启动失败的问题",
+        "summary": "如果之前在首次设置时遇到启动错误，更新后可以直接重试“仅启动本地模型网关”。",
+        "highlights": [],
+        "fixes": [
+          "网关会自动使用应用自带的运行环境，无需先创建工作区或另装 Node.js。",
+          "打开网关时会先检查运行状态。暂时失去连接时，仍能看到上次确认的共享设置。"
+        ]
+      },
+      "en": {
+        "headline": "Fixed local model gateway startup during setup",
+        "summary": "If the gateway failed to open during setup, update LingerX and select “Start the local model gateway only” again.",
+        "highlights": [],
+        "fixes": [
+          "The gateway uses the runtime included with LingerX. You can start it without creating a workspace or installing Node.js separately.",
+          "The gateway checks its status before offering Start or Stop. If the connection drops, your last confirmed sharing settings stay visible."
+        ]
+      }
+    },
+    {
+      "version": "0.16.2",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "给撤销多留一点时间，让跳转跟着你的习惯走",
+        "summary": "把文档移入回收站后，即使有新通知进来，也能更从容地撤销。使用键盘、触屏或开启减少动态效果时，操作反馈也更一致。",
+        "highlights": [
+          {
+            "icon": "layout",
+            "module": "rooms",
+            "actionPath": "library",
+            "title": "撤销时不用抢时间",
+            "summary": "鼠标悬停或键盘焦点留在通知上时，倒计时会暂停。一批通知同时出现时，会优先保留带操作的通知。"
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "跳转和展开更轻快",
+            "summary": "文档定位、任务跳转和聊天导航会考虑系统减少动态效果与省电设置。筛选技能时会展开匹配项，清空筛选后恢复原来的展开状态。"
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "下载时仍能随时取消",
+            "summary": "桌面网关刷新下载进度时，取消按钮会保留键盘焦点。进度条平滑更新，开启减少动态效果后直接显示最新进度。"
+          }
+        ],
+        "fixes": [
+          "删除、移动和恢复等操作进行中，暂时不能用的关闭按钮会明确变灰。",
+          "修复 Windows 上部分安装路径含特殊字符时命令行工具无法启动的问题。",
+          "减少空闲对话中的后台查询。"
+        ]
+      },
+      "en": {
+        "headline": "More time to undo and calmer navigation",
+        "summary": "Moving a document to Trash is easier to undo, even as new notifications arrive. Keyboard, touch and reduced-motion feedback is more consistent across the app.",
+        "highlights": [
+          {
+            "icon": "layout",
+            "module": "rooms",
+            "actionPath": "library",
+            "title": "Keep Undo within reach",
+            "summary": "Notification timers pause while you hover or keep keyboard focus inside. When notifications stack up, actions take priority over passive updates."
+          },
+          {
+            "icon": "message",
+            "module": "rooms",
+            "actionPath": "rooms",
+            "title": "Navigate with less motion",
+            "summary": "Document links, task jumps and chat navigation respect reduced motion and power saving. Filtering Skills shows matching items and clearing the filter restores your previous view."
+          },
+          {
+            "icon": "cpu",
+            "module": "models",
+            "actionPath": "settings/models",
+            "title": "Keep control of downloads",
+            "summary": "In the Desktop gateway, Cancel keeps keyboard focus as download progress updates. The bar moves smoothly or shows the latest value immediately with reduced motion."
+          }
+        ],
+        "fixes": [
+          "Unavailable close buttons are visibly disabled during operations such as deletion, moves and restores.",
+          "Fixed Windows command-line startup for installation paths containing certain special characters.",
+          "Reduced background checks in idle chats."
+        ]
+      }
+    },
+    {
       "version": "0.16.1",
       "publishedAt": "2026-12-28",
       "zh": {

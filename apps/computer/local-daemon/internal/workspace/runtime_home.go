@@ -105,11 +105,38 @@ type RuntimeHome struct {
 	once          sync.Once
 }
 
-// userHome is the Computer user's HOME used for `.agents/skills` inheritance;
-// empty falls back to the parent of sharedHome. The home's models cache is
-// seeded from the other Context homes, the source home and modelsCacheHomes.
-func PrepareCodexRuntimeHome(ctx context.Context, root, sharedHome string, identity RuntimeHomeIdentity, codexVersion string, logger *slog.Logger, userHome string, modelsCacheHomes ...string) (*RuntimeHome, error) {
-	return PrepareCodexRuntimeHomeForMode(ctx, root, sharedHome, identity, codexVersion, false, logger, userHome, modelsCacheHomes...)
+// PrepareCodexRuntimeHome projects Codex settings and Skills into a Context home.
+// If opts.UserHome is empty, Skills are inherited from the parent of opts.SharedHome.
+// The models cache is seeded from peer Context homes, opts.SharedHome and modelsCacheHomes.
+func PrepareCodexRuntimeHome(ctx context.Context, root string, identity RuntimeHomeIdentity, opts CodexHomeOptions, logger *slog.Logger, modelsCacheHomes ...string) (*RuntimeHome, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(opts.SharedHome) || identity.ProviderType != "codex" {
+		return nil, errors.New("Codex Runtime home source or identity is invalid")
+	}
+	home, err := claimRuntimeHome(root, identity)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS == "darwin" && opts.ReadOnlySweep {
+		if err := home.prepareCodexSweep(identity, logger); err != nil {
+			_ = home.Close()
+			return nil, fmt.Errorf("prepare Codex sweep home: %w", err)
+		}
+	}
+	opts.ModelsCache = &CodexModelsCachePeers{Roots: []string{filepath.Dir(home.Path)}, Homes: modelsCacheHomes}
+	projection, err := PrepareCodexHome(home.Path, opts, logger)
+	if err != nil {
+		_ = home.Close()
+		return nil, err
+	}
+	home.ConfigArgs, home.ConfigDigest, home.SkillDigest, home.ModelProvider = projection.Args, projection.ConfigDigest, projection.SkillDigest, projection.ModelProvider
+	if err := ctx.Err(); err != nil {
+		_ = home.Close()
+		return nil, err
+	}
+	return home, nil
 }
 
 // PrepareCodexRuntimeHomeForMode prepares a Codex Runtime home with the
@@ -122,38 +149,13 @@ func PrepareCodexRuntimeHomeForMode(ctx context.Context, root, sharedHome string
 // passing the session's working directory so repo-visible root checks align
 // with Codex CLI's cwd discovery rules (project_root_markers=[]).
 func PrepareCodexRuntimeHomeForWorkingDir(ctx context.Context, root, sharedHome string, identity RuntimeHomeIdentity, codexVersion string, readOnlySweep bool, workingDirectory string, logger *slog.Logger, userHome string, modelsCacheHomes ...string) (*RuntimeHome, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !filepath.IsAbs(sharedHome) || identity.ProviderType != "codex" {
-		return nil, errors.New("Codex Runtime home source or identity is invalid")
-	}
-	home, err := claimRuntimeHome(root, identity)
-	if err != nil {
-		return nil, err
-	}
-	if runtime.GOOS == "darwin" && readOnlySweep {
-		if err := home.prepareCodexSweep(identity, logger); err != nil {
-			_ = home.Close()
-			return nil, fmt.Errorf("prepare Codex sweep home: %w", err)
-		}
-	}
-	projection, err := PrepareCodexHome(home.Path, CodexHomeOptions{
-		SharedHome: sharedHome, UserHome: userHome, CodexVersion: codexVersion,
+	return PrepareCodexRuntimeHome(ctx, root, identity, CodexHomeOptions{
+		SharedHome:       sharedHome,
+		UserHome:         userHome,
+		CodexVersion:     codexVersion,
 		WorkingDirectory: workingDirectory,
 		ReadOnlySweep:    readOnlySweep,
-		ModelsCache:      &CodexModelsCachePeers{Roots: []string{filepath.Dir(home.Path)}, Homes: modelsCacheHomes},
-	}, logger)
-	if err != nil {
-		_ = home.Close()
-		return nil, err
-	}
-	home.ConfigArgs, home.ConfigDigest, home.SkillDigest, home.ModelProvider = projection.Args, projection.ConfigDigest, projection.SkillDigest, projection.ModelProvider
-	if err := ctx.Err(); err != nil {
-		_ = home.Close()
-		return nil, err
-	}
-	return home, nil
+	}, logger, modelsCacheHomes...)
 }
 
 func PrepareClaudeRuntimeHome(ctx context.Context, root string, identity RuntimeHomeIdentity) (*RuntimeHome, error) {

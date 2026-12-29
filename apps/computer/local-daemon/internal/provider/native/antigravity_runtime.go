@@ -31,9 +31,8 @@ import (
 )
 
 const (
-	// antigravityDefaultModel keeps the model the account already selects.
 	antigravityDefaultModel = "antigravity-default"
-	antigravityEventBuffer  = 256
+	antigravityEventBuffer  = acpEventBuffer
 	antigravityWriteGuide   = "For workspace files, use write_file or edit_file with a Path relative to the current working directory. Linger resolves it before execution. Do not copy the workspace hash into the path."
 )
 
@@ -45,13 +44,15 @@ var (
 	antigravityOnSteerQueued            func()
 )
 
+func (e *AntigravityHookEndpoint) bindTurn(_ *acpTurn, _ string) func() { return func() {} }
+func (*AntigravityHookEndpoint) promptGuide() string                    { return antigravityWriteGuide }
+
 func isAntigravityReadOnlySweep(profile Profile, spec RunSpec) bool {
 	if spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep {
 		return true
 	}
 	return permission.PolicyModeFromEnv(profile.Env) == permission.PolicyModeReadOnlySweep
 }
-
 func antigravityHookConfig(logger *slog.Logger) (*AntigravityHookEndpoint, []string) {
 	ep, err := antigravityHookEndpointFunc()
 	if err != nil {
@@ -139,6 +140,117 @@ func antigravityWaitingForHumanCheck(spec RunSpec) func() bool {
 		}
 		return spec.HumanInteraction != nil && spec.HumanInteraction.WaitingForHuman()
 	}
+}
+
+// antigravitySettledRun is a Run that never launched a turn: its events are
+// closed and its single Outcome is ready.
+func antigravitySettledRun(outcome Outcome) *Run {
+	events := make(chan Event)
+	close(events)
+	outcomes := make(chan Outcome, 1)
+	outcomes <- outcome
+	close(outcomes)
+	return &Run{Events: events, Outcome: outcomes}
+}
+
+// prestart launches `agy acp` ahead of a Room-presence Run, checks ACP
+// capabilities, warms the backend with session/list without creating any
+// conversation, and parks the unbound process for the Context's next Run.
+func (r *antigravityRuntime) prestart(ctx context.Context, spec RunSpec, program, key string) (*Run, error) {
+	if key == "" || !antigravityResidents.enabled() {
+		return nil, fmt.Errorf("%w: Antigravity residency is unavailable", ErrProviderPrepareNotEligible)
+	}
+	if isAntigravityReadOnlySweep(r.profile, spec) || antigravitySandboxReadOnlySweep(r.profile) {
+		return nil, fmt.Errorf("%w: Antigravity read_only_sweep does not prestart residents", ErrProviderPrepareNotEligible)
+	}
+	fence := captureReleaseFence(r.profile)
+	epoch := antigravityResidents.currentEpoch()
+	hookEP, hookArgs := antigravityHookConfig(r.profile.Logger)
+	if _, err := antigravityLaunchArgs(spec.RuntimeHome, hookArgs); err != nil {
+		return nil, err
+	}
+	hookDir := ""
+	if hookEP != nil {
+		hookDir = hookEP.Dir()
+	}
+	mcpShape, _, mcpEligible := residentMCPShape(spec.MCPServers)
+	wantShape := antigravityShapeFor(program, r.profile, spec, hookDir, mcpShape, mcpEligible)
+
+	live, fields := antigravityResidents.peek(key, antigravityMismatch(wantShape, spec))
+	if live && len(fields) == 0 {
+		antigravityResidents.touch(key)
+		return antigravitySettledRun(Outcome{Status: statusCompleted, SessionID: spec.ResumeID}), nil
+	}
+	reason := "spawn"
+	if live {
+		reason = "incompatible"
+	}
+	stopped, err := antigravityResidents.stopWhere(reason, func(proc *acpProcess) bool { return proc.res.key == key }, r.profile.Logger)
+	for range stopped {
+		spec.Readiness.recycled(reason, fields)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var releaseTemp func() error
+	if r.profile.RetainProcessTemp != nil {
+		if releaseTemp, err = r.profile.RetainProcessTemp(); err != nil {
+			return nil, fmt.Errorf("Antigravity process temp directory could not be retained: %w", err)
+		}
+	}
+	launchEnv, err := prepareAntigravityLaunchEnv(ctx, r.profile, spec, hookDir, hookArgs)
+	if err != nil {
+		if releaseTemp != nil {
+			_ = releaseTemp()
+		}
+		return nil, err
+	}
+	releaseAllTemp := chainAntigravityCleanup(launchEnv.cleanup, releaseTemp)
+	proc, err := startACP(antigravityInvocation(program, r.profile, launchEnv), spec.Dir, r.profile.Logger, nil, launchEnv.launchArgs...)
+	if err != nil {
+		if releaseAllTemp != nil {
+			_ = releaseAllTemp()
+		}
+		return nil, err
+	}
+	proc.runtimeHome = launchEnv.runtimeHome
+	proc.res.bindEpoch(epoch)
+	proc.res.bindLive(key, r.profile, cleanAntigravityRuntimeHome(spec.RuntimeHome), proc.pid, "antigravity", proc.alive)
+	proc.hookEP = hookEP
+	proc.storeRoot = launchEnv.storeRoot
+	proc.releaseTemp = releaseAllTemp
+	spec.Readiness.spawned()
+
+	caps, err := acpInitialize(ctx, proc.conn)
+	if err != nil {
+		antigravityResidents.retire(proc)
+		if hint := proc.sanitizedStderr(); hint != "" {
+			return nil, fmt.Errorf("initialize Antigravity pre-start: %w; antigravity stderr: %s", err, hint)
+		}
+		return nil, fmt.Errorf("initialize Antigravity pre-start: %w", err)
+	}
+	if !caps.supportsResidency() {
+		antigravityResidents.retire(proc)
+		return nil, fmt.Errorf("%w: Antigravity ACP server lacks session list or resume support", ErrProviderPrepareNotEligible)
+	}
+	_, err = acpOpenSession(ctx, proc.conn, r.profile.Env, nil, func() (json.RawMessage, error) {
+		return proc.conn.call(ctx, "session/list", map[string]any{"cwd": spec.Dir})
+	})
+	if err != nil {
+		antigravityResidents.retire(proc)
+		if acpNeedsAuth(err) {
+			return nil, errors.New("Antigravity sign-in is required")
+		}
+		return nil, fmt.Errorf("warm Antigravity pre-start: %w", err)
+	}
+	proc.caps = caps
+	proc.agyShape = wantShape
+	if !antigravityResidents.park(proc, fence, true, r.profile.Logger, spec.Readiness) {
+		antigravityResidents.retire(proc)
+		return nil, errors.New("Antigravity provider prepare could not park the process")
+	}
+	return antigravitySettledRun(Outcome{Status: statusCompleted, SessionID: spec.ResumeID, Parked: true}), nil
 }
 
 func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Run, error) {
@@ -395,14 +507,18 @@ func newAntigravityTurn(
 	runCtx context.Context, cancel context.CancelFunc, profile Profile, spec RunSpec, proc *acpProcess,
 	reused, adopted bool, fence releaseFence, parkShape *antigravityShape,
 ) *antigravityTurn {
+	var hookEP *AntigravityHookEndpoint
+	if proc != nil {
+		hookEP, _ = proc.hookEP.(*AntigravityHookEndpoint)
+	}
 	return &antigravityTurn{
 		profile: profile, spec: spec, proc: proc, runCtx: runCtx, cancel: cancel,
 		reused: reused, adopted: adopted, fence: fence, parkShape: parkShape,
 		turnID: "antigravity-turn-" + piRandomHex(12),
-		hookEP: proc.hookEP,
+		hookEP: hookEP,
 		events: make(chan Event, antigravityEventBuffer), outcome: make(chan Outcome, 1),
 		wakeCh: make(chan struct{}, 1), configOptionsCh: make(chan struct{}, 1), done: make(chan struct{}),
-		tools: map[string]BackgroundTool{}, phase: "running",
+		tools: map[string]BackgroundTool{}, calls: map[string]acpUpdate{}, phase: "running",
 		requests: newModelRequestClock(GranularityDelta),
 	}
 }
@@ -418,52 +534,54 @@ func (s *antigravitySteer) resolve(err error) {
 	s.once.Do(func() { s.done <- err })
 }
 
-type acpPromptResult struct {
-	gen uint64
-	raw json.RawMessage
-	err error
-}
+type antigravityTokens = acpTokens
 
-// acpPromptQueue preserves wire-order prompt replies delivered on the ACP
-// reader goroutine without blocking it.
-type acpPromptQueue struct {
-	mu    sync.Mutex
-	items []acpPromptResult
-	ready chan struct{}
-}
-
-func newACPPromptQueue() *acpPromptQueue {
-	return &acpPromptQueue{ready: make(chan struct{}, 1)}
-}
-
-func (q *acpPromptQueue) push(res acpPromptResult) {
-	q.mu.Lock()
-	q.items = append(q.items, res)
-	select {
-	case q.ready <- struct{}{}:
-	default:
+// recordTurnLink persists the mapping from native Antigravity turn keys
+// written at or after this turn's transcript offset to t.turnID.
+func (t *acpTurn) recordTurnLink(force bool) {
+	t.mu.Lock()
+	if !force && t.turnLinked {
+		t.mu.Unlock()
+		return
 	}
-	q.mu.Unlock()
-}
-
-func (q *acpPromptQueue) pop() (acpPromptResult, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.items) == 0 {
-		return acpPromptResult{}, false
+	appDataDir := t.appDataDir
+	sessionID := t.sessionID
+	offset := t.transcriptOffset
+	turnID := t.turnID
+	t.mu.Unlock()
+	if appDataDir == "" || sessionID == "" || turnID == "" || offset < 0 {
+		return
 	}
-	res := q.items[0]
-	q.items[0] = acpPromptResult{}
-	q.items = q.items[1:]
-	if len(q.items) == 0 {
-		q.items = nil
-	} else {
-		select {
-		case q.ready <- struct{}{}:
-		default:
+	if !force {
+		// ACP can stream many chunks between transcript writes.
+		size := antigravityTranscriptOffset(appDataDir, sessionID)
+		if size < 0 {
+			return
 		}
+		t.mu.Lock()
+		if t.turnLinked || t.sessionID != sessionID || t.turnID != turnID || size == t.transcriptSizeChecked {
+			t.mu.Unlock()
+			return
+		}
+		t.transcriptSizeChecked = size
+		t.mu.Unlock()
 	}
-	return res, true
+	if recorded, err := runtimehistory.RecordAntigravityTurn(appDataDir, sessionID, turnID, offset); err == nil && recorded {
+		t.mu.Lock()
+		t.turnLinked = true
+		t.mu.Unlock()
+	}
+}
+
+func (p *acpProcess) noteTranscriptPath(req AntigravityHookRequest) {
+	if p == nil || req.TranscriptPath == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.sessionID == "" || p.sessionID == req.ConversationID {
+		p.transcriptPath = req.TranscriptPath
+	}
+	p.mu.Unlock()
 }
 
 // antigravityTurn is the one prompt of an Operation.
@@ -529,6 +647,7 @@ type antigravityTurn struct {
 	postToolOutput        strings.Builder
 	lastMessageChunk      string
 	tools                 map[string]BackgroundTool
+	calls                 map[string]acpUpdate
 	// Last progress per started call. Keep the IDs through the turn so a repeated
 	// start cannot reopen a finished activity.
 	publishedTools map[string]string
@@ -543,6 +662,32 @@ func (t *antigravityTurn) transcriptSnapshot() []permission.TranscriptEntry {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.transcript.snapshot()
+}
+
+func (t *antigravityTurn) rememberCall(update acpUpdate) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, terminal := antigravityTerminalStatus(update.Status); terminal || update.ToolCallID == "" {
+		delete(t.calls, update.ToolCallID)
+		return
+	}
+	if t.calls == nil {
+		t.calls = make(map[string]acpUpdate)
+	}
+	t.calls[update.ToolCallID] = t.calls[update.ToolCallID].merge(update)
+}
+
+func (t *antigravityTurn) reportedCalls() map[string]acpUpdate {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.calls) == 0 {
+		return nil
+	}
+	out := make(map[string]acpUpdate, len(t.calls))
+	for id, call := range t.calls {
+		out[id] = call
+	}
+	return out
 }
 
 func (t *antigravityTurn) unregister() {
@@ -759,7 +904,9 @@ func (t *antigravityTurn) filePathHook(tool string, args map[string]any, dir str
 	if acp != nil {
 		source = "acp"
 		kind := strings.ToLower(strings.TrimSpace(acp.Kind))
-		if !slices.Contains(antigravityFileTools, tool) && antigravityActivity(tool, kind) != ActivityFileChange {
+		// An MCP tool edits or deletes its server's own objects, not local files.
+		_, mcp := activityForMCPToolName(tool)
+		if mcp || !slices.Contains(antigravityFileTools, tool) && !slices.Contains([]string{"edit", "delete", "move"}, kind) {
 			return AntigravityHookResponse{}
 		}
 		if kind == "move" {
@@ -1026,7 +1173,7 @@ func (t *antigravityTurn) park(outcome Outcome) bool {
 	clean := !t.background && len(t.tools) == 0 && t.sessionID != ""
 	t.mu.Unlock()
 	if outcome.Status != statusCompleted || t.runCtx.Err() != nil || !clean ||
-		p.shape == nil || !p.caps.supportsResidency() || !p.alive() ||
+		p.agyShape == nil || !p.caps.supportsResidency() || !p.alive() ||
 		!antigravityResidents.enabled() {
 		return false
 	}
@@ -1174,7 +1321,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			}
 			t.proc.caps = caps
 			if caps.supportsResidency() && t.parkShape != nil {
-				t.proc.shape = t.parkShape
+				t.proc.agyShape = t.parkShape
 			}
 		} else {
 			caps = t.proc.caps
@@ -1266,7 +1413,7 @@ func (t *antigravityTurn) exchange(prompt string, servers []any) Outcome {
 			return failed("rate_limited", "Antigravity cooldown is active")
 		}
 		if t.adopted {
-			t.proc.shape = t.parkShape
+			t.proc.agyShape = t.parkShape
 		}
 		offeredModels, offeredPairs, defaultModel, effort := t.initialSessionOptions(session)
 		t.mu.Lock()
@@ -1771,7 +1918,7 @@ func (t *antigravityTurn) launchPrompt(sessionID, text string, gen uint64, queue
 	t.promptFirstItemAt = time.Time{}
 	t.postToolOutput.Reset()
 	t.mu.Unlock()
-	release, err := t.proc.conn.sendRequestCallback("session/prompt", map[string]any{
+	release, err := t.proc.conn.sendRequestCallback(t.runCtx, "session/prompt", map[string]any{
 		"sessionId": sessionID,
 		"prompt":    []any{map[string]any{"type": "text", "text": text}},
 	}, func(frame acpFrame) {
@@ -1937,35 +2084,10 @@ func (t *antigravityTurn) configure(sessionID, option, value string) ([]acpConfi
 		return nil, err
 	}
 	var result struct {
-		ConfigOptions []acpConfigOption `json:"configOptions"`
+		ConfigOptions acpConfigOptions `json:"configOptions"`
 	}
 	_ = json.Unmarshal(raw, &result)
 	return result.ConfigOptions, nil
-}
-
-type antigravityTokens struct {
-	InputTokens       int64 `json:"inputTokens"`
-	OutputTokens      int64 `json:"outputTokens"`
-	ThoughtTokens     int64 `json:"thoughtTokens"`
-	CachedReadTokens  int64 `json:"cachedReadTokens"`
-	CachedWriteTokens int64 `json:"cachedWriteTokens"`
-}
-
-func (u antigravityTokens) nonzero() bool {
-	return u.InputTokens > 0 || u.OutputTokens > 0 || u.ThoughtTokens > 0 || u.CachedReadTokens > 0 || u.CachedWriteTokens > 0
-}
-
-// count maps ACP usage onto TokenCount. Antigravity ACP inputTokens already
-// excludes cachedReadTokens and cachedWriteTokens, while thoughtTokens are
-// reported separately from outputTokens and merged into Output.
-func (u antigravityTokens) count() TokenCount {
-	return TokenCount{
-		Input:      max(u.InputTokens, 0),
-		Output:     max(u.OutputTokens, 0) + max(u.ThoughtTokens, 0),
-		CacheRead:  max(u.CachedReadTokens, 0),
-		CacheWrite: max(u.CachedWriteTokens, 0),
-		Reasoning:  max(u.ThoughtTokens, 0),
-	}
 }
 
 // handle runs on the ACP reader for every notification and agent request.
@@ -1974,39 +2096,13 @@ func (t *antigravityTurn) handle(frame acpFrame) {
 	case "session/update":
 		t.update(frame.Params, time.Now())
 	case "session/request_permission":
-		go t.permission(frame)
+		calls := t.reportedCalls()
+		go t.permission(frame, calls)
 	default:
 		if len(frame.ID) > 0 {
 			_ = t.proc.conn.respondError(frame.ID, -32601, "method not supported by Linger")
 		}
 	}
-}
-
-type acpUpdate struct {
-	Locations []struct {
-		Path string `json:"path"`
-	} `json:"locations,omitempty"`
-	SessionUpdate     string            `json:"sessionUpdate"`
-	Content           json.RawMessage   `json:"content"`
-	Name              string            `json:"name"`
-	MessageID         string            `json:"messageId"`
-	ToolCallID        string            `json:"toolCallId"`
-	Title             string            `json:"title"`
-	Kind              string            `json:"kind"`
-	Status            string            `json:"status"`
-	RawInput          json.RawMessage   `json:"rawInput"`
-	RawOutput         json.RawMessage   `json:"rawOutput"`
-	Used              *int64            `json:"used,omitempty"`
-	Size              json.RawMessage   `json:"size,omitempty"`
-	ConfigOptions     []acpConfigOption `json:"configOptions,omitempty"`
-	AvailableCommands json.RawMessage   `json:"availableCommands,omitempty"`
-	// Meta stays raw JSON so unrelated ACP providers that emit arbitrary
-	// types inside `_meta` never cause `session/update` decoding to drop frames.
-	Meta    json.RawMessage `json:"_meta,omitempty"`
-	Entries []struct {
-		Content string `json:"content"`
-		Status  string `json:"status"`
-	} `json:"entries"`
 }
 
 // started reports the turn-started status, which carries the session: the
@@ -2120,6 +2216,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 			t.emit(Event{Kind: EventReasoning, ObservedAt: observed, ModelMessageID: update.MessageID, Body: text})
 		}
 	case "tool_call":
+		t.rememberCall(update)
 		toolName := antigravityToolName(update)
 		callID := antigravityInvocationID(update.ToolCallID)
 		// Text after a tool call is a new message.
@@ -2146,6 +2243,7 @@ func (t *antigravityTurn) update(params json.RawMessage, observed time.Time) {
 		})
 		t.toolResult(update, observed)
 	case "tool_call_update":
+		t.rememberCall(update)
 		if _, terminal := antigravityTerminalStatus(update.Status); terminal {
 			t.toolResult(update, observed)
 		} else {
@@ -2318,7 +2416,7 @@ func antigravityToolStatus(update acpUpdate) string {
 // permission review when it has one, otherwise with allow_once, as
 // the Runtime runs with the Agent's full local authority. It never selects
 // allow_always so child runtimes cannot persist session-wide auto-approvals.
-func (t *antigravityTurn) permission(frame acpFrame) {
+func (t *antigravityTurn) permission(frame acpFrame, calls ...map[string]acpUpdate) {
 	var request struct {
 		ToolCall acpUpdate             `json:"toolCall"`
 		Options  []acpPermissionOption `json:"options"`
@@ -2330,6 +2428,9 @@ func (t *antigravityTurn) permission(frame acpFrame) {
 	// ACP can omit the tool name and may be the only check when hooks
 	// are unavailable. Check the target before any automatic approval.
 	call := request.ToolCall
+	if len(calls) > 0 && calls[0] != nil {
+		call = calls[0][request.ToolCall.ToolCallID].merge(request.ToolCall)
+	}
 	tool, input := antigravityToolName(call), antigravityInput(call.RawInput)
 	allow := !t.compaction && t.filePathHook(tool, input, t.spec.Dir, &call).Decision != "deny"
 	if allow && (isAntigravityReadOnlySweep(t.profile, t.spec) || !shouldAutoAllowActiveRunCommunicationACPCall(t.spec, call)) {
@@ -2344,7 +2445,7 @@ func (t *antigravityTurn) permission(frame acpFrame) {
 			}
 		}
 		if reviewer != nil {
-			prepared := antigravityPreparedReview(request.ToolCall, t.spec.Dir, reviewer, t.transcriptSnapshot())
+			prepared := antigravityPreparedReview(call, t.spec.Dir, reviewer, t.transcriptSnapshot())
 			if prepared.localDeny {
 				allow = false
 			} else {
@@ -2438,33 +2539,6 @@ func antigravityPreparedReview(call acpUpdate, workspace string, reviewer *permi
 // antigravityReview builds the permission review of one tool call.
 func antigravityReview(call acpUpdate, workspace string) permission.Request {
 	return antigravityPreparedReview(call, workspace, nil, nil).request
-}
-
-// toolReview builds the permission review of one call of a Runtime that
-// hands the Daemon its tool calls. A command call is reviewed as a shell
-// command, from its input's "command", so the shared shell rules apply.
-func toolReview(runtime, tool string, isCommand bool, input map[string]any, workspace string) permission.Request {
-	if input == nil {
-		input = map[string]any{}
-	}
-	encoded, _ := json.Marshal(input)
-	command := ""
-	if isCommand {
-		command, _ = input["command"].(string)
-		if tool == "powershell" {
-			tool = "PowerShell"
-		} else {
-			tool = "Bash"
-		}
-	}
-	request := permission.Request{Action: permission.Action{
-		Runtime: runtime, Surface: permission.Surface(tool, command), Tool: tool,
-		Command: command, Input: string(encoded),
-	}}
-	if isCommand {
-		request.Evidence = permission.ScriptEvidence(command, workspace)
-	}
-	return request
 }
 
 // recordTurnLink persists the mapping from native Antigravity turn keys
@@ -2566,55 +2640,12 @@ func antigravityInvocationID(native string) string {
 	return "antigravity-call-" + hex.EncodeToString(sum[:])
 }
 
-// acpContentText is the text of one ACP content block.
-func acpContentText(raw json.RawMessage, audience string) string {
-	var block struct {
-		Type        string `json:"type"`
-		Text        string `json:"text"`
-		Annotations struct {
-			Audience []string `json:"audience"`
-		} `json:"annotations"`
-	}
-	if json.Unmarshal(raw, &block) != nil || block.Type != "text" {
-		return ""
-	}
-	if audience != "" && block.Annotations.Audience != nil && !slices.Contains(block.Annotations.Audience, audience) {
-		return ""
-	}
-	return block.Text
-}
-
-// acpToolOutput joins the text of a tool call's content list.
-func acpToolOutput(raw json.RawMessage) string {
-	var items []struct {
-		Type    string          `json:"type"`
-		Content json.RawMessage `json:"content"`
-	}
-	if json.Unmarshal(raw, &items) != nil {
-		return ""
-	}
-	var text strings.Builder
-	for _, item := range items {
-		if item.Type == "content" {
-			text.WriteString(acpContentText(item.Content, ""))
-		}
-	}
-	return text.String()
-}
-
 type acpMCPOptions struct {
 	AbsoluteStdioCommands         bool
 	SkipUnsupportedHTTPTransports bool
 	WorkDir                       string
 	Env                           map[string]string
 	Logger                        *slog.Logger
-}
-
-// acpMCPServers turns the Operation's {"mcpServers":{...}} document into
-// ACP's server list: stdio servers with name/value environment pairs, and
-// HTTP servers with name/value headers.
-func acpMCPServers(config json.RawMessage) ([]any, error) {
-	return acpMCPServersWithOptions(config, acpMCPOptions{})
 }
 
 func acpMCPServersWithOptions(config json.RawMessage, opts acpMCPOptions) ([]any, error) {
@@ -2751,20 +2782,6 @@ func stdioExecutableCandidates(dir, name string) []string {
 		filepath.Join(dir, name+".com"),
 		filepath.Join(dir, name),
 	}
-}
-
-func acpPairs(value any) []any {
-	object, _ := value.(map[string]any)
-	keys := make([]string, 0, len(object))
-	for key := range object {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	pairs := make([]any, 0, len(keys))
-	for _, key := range keys {
-		pairs = append(pairs, map[string]any{"name": key, "value": fmt.Sprint(object[key])})
-	}
-	return pairs
 }
 
 const (

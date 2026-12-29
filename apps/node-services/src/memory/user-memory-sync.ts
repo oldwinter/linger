@@ -1,18 +1,18 @@
 // Memory's three writers of memory.md: a newly published Profile Revision
 // (TeamHub asks once per publication), nightly Daily and weekly Weekly. Each also refreshes the
 // read-only projection memory/me/memory.md.
-import fs from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { isNodeError } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 import { memoryDatabase } from "./database.js";
 import { localDate } from "./date.js";
-import { withDirectoryLock, assertDirectoryLock } from "./filesystem-lock.js";
+import { withDirectoryLock } from "./filesystem-lock.js";
 import {
-  ensureDir,
   markMemoryChanged,
   MEMORY_REVISION_FILE,
+  readSafeTextFile,
+  safeRegularFileExists,
+  writeAtomicTextFile,
 } from "./fs-utils.js";
 import { normalizeValidMemoryMarkdown } from "./okf-validation.js";
 import { agentWorkspaceRoot, memoryFilePath } from "./paths.js";
@@ -55,19 +55,16 @@ ${renderUserMemory(revision?.sections ?? emptyUserMemory()).replace(
 
 /** Stage outside the Agent's mounted tree, including while replacing the Markdown. */
 async function publishProjectionFile(
+  memoryRoot: string,
   state: string,
   target: string,
   content: string,
 ): Promise<void> {
-  const temporary = path.join(state, `${randomUUID()}.tmp`);
-  try {
-    assertDirectoryLock();
-    await fs.writeFile(temporary, content, { mode: 0o600, flag: "wx" });
-    assertDirectoryLock();
-    await fs.rename(temporary, target);
-  } finally {
-    await fs.rm(temporary, { force: true });
-  }
+  await writeAtomicTextFile(target, content, {
+    rootDir: memoryRoot,
+    stagingDir: state,
+    preserveDestinationPath: true,
+  });
 }
 
 export async function projectUserMemory(
@@ -91,35 +88,32 @@ export async function projectUserMemory(
       renderUserMemoryFile(await store.latest(owner)),
     );
     const digest = sha256Hex(content);
-    const current = await fs
-      .readFile(target, "utf8")
-      .catch((error: unknown) => {
+    const current = await readSafeTextFile(target, {
+      rootDir: memoryRoot,
+    }).catch((error: unknown) => {
+      if (isNodeError(error, "ENOENT")) return null;
+      throw error;
+    });
+    if (current === content) {
+      const published = await readSafeTextFile(receipt, {
+        rootDir: memoryRoot,
+      }).catch((error: unknown) => {
         if (isNodeError(error, "ENOENT")) return null;
         throw error;
       });
-    if (current === content) {
-      const published = await fs
-        .readFile(receipt, "utf8")
-        .catch((error: unknown) => {
-          if (isNodeError(error, "ENOENT")) return null;
-          throw error;
-        });
       if (published?.trim() === digest) {
         // The Agent still needs the marker to mount an unchanged projection.
         const marker = path.join(workspace, MEMORY_REVISION_FILE);
-        try {
-          if ((await fs.lstat(marker)).isFile()) return;
-        } catch (error) {
-          if (!isNodeError(error, "ENOENT")) throw error;
+        if (await safeRegularFileExists(marker, { rootDir: memoryRoot })) {
+          return;
         }
       }
     } else {
-      await ensureDir(path.dirname(target));
-      await publishProjectionFile(projection, target, content);
+      await publishProjectionFile(memoryRoot, projection, target, content);
     }
     await markMemoryChanged(memoryRoot, subjectKey);
     // A matching receipt attests that the projection and its marker were published.
-    await publishProjectionFile(projection, receipt, `${digest}\n`);
+    await publishProjectionFile(memoryRoot, projection, receipt, `${digest}\n`);
   });
 }
 
@@ -148,12 +142,14 @@ async function maintain(
   });
 }
 
-async function readReport(file: string): Promise<string> {
+async function readReport(memoryRoot: string, file: string): Promise<string> {
   return reportEvidence(
-    await fs.readFile(file, "utf8").catch((error: unknown) => {
-      if (isNodeError(error, "ENOENT")) return "";
-      throw error;
-    }),
+    await readSafeTextFile(file, { rootDir: memoryRoot }).catch(
+      (error: unknown) => {
+        if (isNodeError(error, "ENOENT")) return "";
+        throw error;
+      },
+    ),
   );
 }
 
@@ -281,7 +277,11 @@ export async function syncDailyMemory(
     "timeline/daily",
     `${date}.md`,
   );
-  const parts = dailyEvidenceParts(sessions, await readReport(dailyPath), date);
+  const parts = dailyEvidenceParts(
+    sessions,
+    await readReport(memoryRoot, dailyPath),
+    date,
+  );
   await maintain(memoryRoot, subject, { cadence: "daily", date, parts }, store);
 }
 
@@ -316,6 +316,7 @@ export async function syncWeeklyMemory(
   store: UserMemoryStore = postgresUserMemoryStore(memoryDatabase()),
 ): Promise<void> {
   const weekly = await readReport(
+    memoryRoot,
     memoryFilePath(
       memoryRoot,
       subject.memorySubjectKey,

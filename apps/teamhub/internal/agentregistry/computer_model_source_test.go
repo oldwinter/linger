@@ -1,6 +1,10 @@
 package agentregistry
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+)
 
 func TestMatchesModelSourceSwitchScopeIncludesLegacyByokAgents(t *testing.T) {
 	tests := []struct {
@@ -83,5 +87,23 @@ func TestIsValidReasoningEffortTokenAndComputerAgentScope(t *testing.T) {
 	}
 	if MatchesComputerAgentScope(ComputerAgentScopeSelected, []string{"actor_other"}, "actor_2", "agent_2", "general", false) {
 		t.Fatal("selected scope must skip unselected agent")
+	}
+}
+
+func TestSwitchComputerRuntimeRejectsSelectorOver120Chars(t *testing.T) {
+	svc := &Service{}
+	overLimit := "localmodels-byok/" + strings.Repeat("a", 104) // 121 chars
+	if len(overLimit) != 121 {
+		t.Fatalf("expected 121-char selector, got %d", len(overLimit))
+	}
+	_, err := svc.SwitchComputerRuntime(context.Background(), ComputerRuntimeSwitch{
+		TenantID:     "tenant_1",
+		OwnerActorID: "actor_1",
+		ComputerID:   "lc_1",
+		RuntimeType:  "pi",
+		Model:        overLimit,
+	})
+	if err == nil {
+		t.Fatal("expected SwitchComputerRuntime to reject 121-char model selector before DB mutation")
 	}
 }

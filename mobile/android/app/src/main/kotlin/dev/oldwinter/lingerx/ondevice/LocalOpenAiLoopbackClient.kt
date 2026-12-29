@@ -19,7 +19,6 @@ import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * Strict loopback OpenAI-compatible HTTP/SSE client for local phone servers such as
@@ -45,19 +44,29 @@ class LocalOpenAiLoopbackClient {
         val startedMs = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL("$base/models").openConnection() as HttpURLConnection).apply {
+            conn = LoopbackUrlGuard.openLoopbackConnection(
+                url = "$base/models",
+                connectTimeoutMs = PROBE_TIMEOUT_MS,
+                readTimeoutMs = PROBE_TIMEOUT_MS,
+            ).apply {
                 requestMethod = "GET"
-                connectTimeout = PROBE_TIMEOUT_MS
-                readTimeout = PROBE_TIMEOUT_MS
                 setRequestProperty("Accept", "application/json")
                 if (bearerToken.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer ${bearerToken.trim()}")
                 }
             }
             val code = conn.responseCode
+            val latency = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+            if (code in 300..399) {
+                return@withContext ProbeStatus(
+                    probing = false,
+                    reachable = false,
+                    latencyMs = latency,
+                    error = "Loopback redirects are disallowed (HTTP $code)",
+                )
+            }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            val latency = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
             if (code !in 200..299) {
                 return@withContext ProbeStatus(
                     probing = false,
@@ -121,11 +130,13 @@ class LocalOpenAiLoopbackClient {
             )
         }.toString()
 
-        val conn = (URL("$base/chat/completions").openConnection() as HttpURLConnection).apply {
+        val conn = LoopbackUrlGuard.openLoopbackConnection(
+            url = "$base/chat/completions",
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = STREAM_READ_TIMEOUT_MS,
+        ).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = STREAM_READ_TIMEOUT_MS
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "text/event-stream, application/json")
             if (bearerToken.isNotBlank()) {
@@ -144,6 +155,9 @@ class LocalOpenAiLoopbackClient {
             }
 
             val code = conn.responseCode
+            if (code in 300..399) {
+                throw IOException("Loopback redirects are disallowed (HTTP $code)")
+            }
             if (code !in 200..299) {
                 val errBody = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                 throw IOException("Local server returned HTTP $code${errBody.take(200).takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()}")

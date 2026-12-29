@@ -4,12 +4,20 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	daemonproc "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	daemonnative "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 func setupDaemonOrphanHygiene(stateDirectory string) func() {
+	if strings.TrimSpace(stateDirectory) != "" {
+		_ = sandbox.ConfigureWindowsACLJournalDir(filepath.Join(stateDirectory, "sandbox-acl-journal"))
+	}
+	if err := sandbox.RecoverStaleWindowsACLLeases(); err != nil {
+		slog.Warn("daemon.startup_windows_acl_recovery_failed", "error", err)
+	}
 	daemonInstanceID := daemonproc.CurrentDaemonInstanceID()
 	daemonPID := os.Getpid()
 	daemonproc.SetLineageRegistryDir(stateDirectory)

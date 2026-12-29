@@ -10,4 +10,5 @@ export const appNames = {
   opencode: "OpenCode",
   hermes: "Hermes",
   dsh: "DeepSeek Harness",
+  acp: "ACP",
 } satisfies Record<Runtime, string>;

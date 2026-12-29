@@ -19,6 +19,83 @@ func snapshotLineageProcesses() ([]lineageProcessInfo, error) {
 	return res.processes, err
 }
 
+// snapshotBasicProcessesPlatform collects only /proc/<pid>/stat metadata for
+// same-UID non-zombie processes without reading exe, cwd, cmdline, or environ
+// for unrelated processes.
+func snapshotBasicProcessesPlatform() ([]lineageProcessInfo, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	ownUID := uint32(os.Getuid())
+	out := make([]lineageProcessInfo, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 1 {
+			continue
+		}
+		procDir := filepath.Join("/proc", entry.Name())
+		fi, err := os.Stat(procDir)
+		if err != nil {
+			continue
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || st.Uid != ownUID {
+			continue
+		}
+		statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+		if err != nil {
+			continue
+		}
+		name, state, ppid, pgid, startToken, ok := parseLinuxProcStat(string(statBytes))
+		if !ok || state == "Z" || state == "X" {
+			continue
+		}
+		out = append(out, lineageProcessInfo{
+			PID:           pid,
+			PPID:          ppid,
+			PGID:          pgid,
+			UID:           st.Uid,
+			StartToken:    startToken,
+			Name:          name,
+			EnvReadFailed: true,
+		})
+	}
+	return out, nil
+}
+
+// enrichCandidateProcessPlatform reads exe, cmdline, and environ for a single
+// candidate process without reading cwd (unused by launch descendant tracking).
+func enrichCandidateProcessPlatform(info *lineageProcessInfo) {
+	if info == nil || info.PID <= 1 {
+		return
+	}
+	procDir := filepath.Join("/proc", strconv.Itoa(info.PID))
+	if exe, err := os.Readlink(filepath.Join(procDir, "exe")); err == nil {
+		info.ExecPath = strings.TrimSuffix(exe, " (deleted)")
+	} else {
+		info.ExecPath = ""
+	}
+	if cmdline, err := os.ReadFile(filepath.Join(procDir, "cmdline")); err == nil && len(cmdline) > 0 {
+		info.Args = parseNulSeparated(cmdline)
+	} else {
+		info.Args = nil
+	}
+	if envBytes, envErr := os.ReadFile(filepath.Join(procDir, "environ")); envErr != nil || len(envBytes) == 0 {
+		info.Env = nil
+		info.EnvReadFailed = true
+		info.EnvTagConflict = false
+	} else {
+		env, envOK, envConflict := parseLinuxEnviron(envBytes)
+		info.Env = env
+		info.EnvReadFailed = !envOK
+		info.EnvTagConflict = envConflict
+	}
+}
+
 func snapshotLineageProcessesWithStatus() (lineageSnapshotResult, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -260,6 +337,34 @@ func lookupProcessStartTokenPlatform(pid int) string {
 	return tok
 }
 
+// lookupOwnedRootStartTokenPlatform captures the kernel birth token of a
+// newly started direct child before cmd.Wait() has reaped it, tolerating
+// already-exited zombie state ("Z") so fast commands like /usr/bin/true never
+// lose their birth identity during start().
+func lookupOwnedRootStartTokenPlatform(pid int) string {
+	if pid <= 1 {
+		return ""
+	}
+	procDir := filepath.Join("/proc", strconv.Itoa(pid))
+	fi, err := os.Stat(procDir)
+	if err != nil {
+		return ""
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != uint32(os.Getuid()) {
+		return ""
+	}
+	statBytes, err := os.ReadFile(filepath.Join(procDir, "stat"))
+	if err != nil {
+		return ""
+	}
+	_, state, _, _, startToken, ok := parseLinuxProcStat(string(statBytes))
+	if !ok || state == "X" {
+		return ""
+	}
+	return startToken
+}
+
 func verifyProcessIdentity(pid int, expectedStartToken string) bool {
 	if pid <= 1 || expectedStartToken == "" {
 		return false
@@ -272,10 +377,10 @@ func signalVerifiedLineageProcessAtomic(
 	pid int,
 	expectedStartToken string,
 	sig syscall.Signal,
-	runCritical func(send func() bool) bool,
-) bool {
+	runCritical func(send func() error) (bool, error),
+) (bool, error) {
 	if pid <= 1 || expectedStartToken == "" {
-		return false
+		return false, nil
 	}
 	// Open pidfd FIRST so the kernel pins the target process while we verify
 	// UID, non-zombie state, exact birth token, and live ownership invariants.
@@ -283,35 +388,35 @@ func signalVerifiedLineageProcessAtomic(
 	if openErr == nil {
 		defer func() { _ = unix.Close(pidfd) }()
 		if !verifyProcessIdentity(pid, expectedStartToken) {
-			return false
+			return false, nil
 		}
-		send := func() bool {
+		send := func() error {
 			// Confirm pidfd still references a live task after reading /proc/<pid>
 			// so a reaped-and-reused PID cannot slip past the handle check.
-			if unix.PidfdSendSignal(pidfd, 0, nil, 0) != nil {
-				return false
+			if probeErr := unix.PidfdSendSignal(pidfd, 0, nil, 0); probeErr != nil {
+				return probeErr
 			}
-			return unix.PidfdSendSignal(pidfd, sig, nil, 0) == nil
+			return unix.PidfdSendSignal(pidfd, sig, nil, 0)
 		}
 		if runCritical != nil {
 			return runCritical(send)
 		}
-		return send()
+		return true, send()
 	}
 	if errors.Is(openErr, unix.ESRCH) {
-		return false
+		return false, nil
 	}
 	if errors.Is(openErr, unix.ENOSYS) || errors.Is(openErr, unix.EOPNOTSUPP) {
 		if !verifyProcessIdentity(pid, expectedStartToken) {
-			return false
+			return false, nil
 		}
-		send := func() bool {
-			return syscall.Kill(pid, sig) == nil
+		send := func() error {
+			return syscall.Kill(pid, sig)
 		}
 		if runCritical != nil {
 			return runCritical(send)
 		}
-		return send()
+		return true, send()
 	}
-	return false
+	return false, nil
 }

@@ -217,6 +217,7 @@ export function RearviewEntriesDrawer({
   }>({ key: "", entries: EMPTY_DRAWER_ENTRIES, hasMore: false });
   const [loadingMore, setLoadingMore] = useState(false);
   const requestSeqRef = useRef(0);
+  const loadingMoreInFlightRef = useRef(false);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -248,14 +249,17 @@ export function RearviewEntriesDrawer({
   useEffect(() => {
     if (awaitingDebounce) return;
     const seq = ++requestSeqRef.current;
-    void client
-      .entries({
-        filter,
-        ...(ipcQuery ? { query: ipcQuery } : {}),
-        offset: 0,
-        limit: pageSize + 1,
-      })
-      .then((rows) => {
+    loadingMoreInFlightRef.current = false;
+    void (async () => {
+      try {
+        const rows = await Promise.resolve(
+          client.entries({
+            filter,
+            ...(ipcQuery ? { query: ipcQuery } : {}),
+            offset: 0,
+            limit: pageSize + 1,
+          }),
+        );
         if (requestSeqRef.current !== seq) return;
         setLoadingMore(false);
         const safeRows = Array.isArray(rows) ? rows : EMPTY_DRAWER_ENTRIES;
@@ -264,8 +268,7 @@ export function RearviewEntriesDrawer({
           entries: safeRows.slice(0, pageSize),
           hasMore: safeRows.length > pageSize,
         });
-      })
-      .catch(() => {
+      } catch {
         if (requestSeqRef.current !== seq) return;
         setLoadingMore(false);
         setPageState({
@@ -273,7 +276,8 @@ export function RearviewEntriesDrawer({
           entries: EMPTY_DRAWER_ENTRIES,
           hasMore: false,
         });
-      });
+      }
+    })();
   }, [awaitingDebounce, client, filter, ipcQuery, pageSize, requestKey]);
 
   const loading = awaitingDebounce || pageState.key !== requestKey;
@@ -281,18 +285,23 @@ export function RearviewEntriesDrawer({
   const hasMore = pageState.key === requestKey && pageState.hasMore;
 
   const handleLoadMore = useCallback(() => {
-    if (loadingMore || loading || !hasMore) return;
+    if (loadingMoreInFlightRef.current || loadingMore || loading || !hasMore) {
+      return;
+    }
     const seq = requestSeqRef.current;
     const nextOffset = entries.length;
+    loadingMoreInFlightRef.current = true;
     setLoadingMore(true);
-    void client
-      .entries({
-        filter,
-        ...(ipcQuery ? { query: ipcQuery } : {}),
-        offset: nextOffset,
-        limit: pageSize + 1,
-      })
-      .then((rows) => {
+    void (async () => {
+      try {
+        const rows = await Promise.resolve(
+          client.entries({
+            filter,
+            ...(ipcQuery ? { query: ipcQuery } : {}),
+            offset: nextOffset,
+            limit: pageSize + 1,
+          }),
+        );
         if (requestSeqRef.current !== seq) return;
         const safeRows = Array.isArray(rows) ? rows : EMPTY_DRAWER_ENTRIES;
         const page = safeRows.slice(0, pageSize);
@@ -312,18 +321,15 @@ export function RearviewEntriesDrawer({
             hasMore: safeRows.length > pageSize,
           };
         });
-      })
-      .catch(() => {
-        if (requestSeqRef.current !== seq) return;
-        setPageState((current) =>
-          current.key === requestKey ? { ...current, hasMore: false } : current,
-        );
-      })
-      .finally(() => {
+      } catch {
+        // Keep hasMore intact on transient failures so Load More stays available for retry.
+      } finally {
         if (requestSeqRef.current === seq) {
+          loadingMoreInFlightRef.current = false;
           setLoadingMore(false);
         }
-      });
+      }
+    })();
   }, [
     client,
     entries.length,

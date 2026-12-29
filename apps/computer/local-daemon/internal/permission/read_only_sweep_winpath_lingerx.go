@@ -290,18 +290,85 @@ func evalSweepSymlinksWithMissingTailUsingLstat(
 	}
 }
 
+type sweepFS struct {
+	evalSymlinks func(string) (string, error)
+	lstat        func(string) (os.FileInfo, error)
+	stat         func(string) (os.FileInfo, error)
+	linkCount    func(string, os.FileInfo) (int64, error)
+}
+
+func (s sweepFS) withDefaults() sweepFS {
+	if s.lstat == nil {
+		s.lstat = os.Lstat
+	}
+	if s.stat == nil {
+		s.stat = os.Stat
+	}
+	if s.linkCount == nil {
+		s.linkCount = fileLinkCountOS
+	}
+	return s
+}
+
+func checkSweepFileHardlink(candidate, realPath, goos string, fs sweepFS) string {
+	info, err := fs.lstat(realPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || isWindowsWildcardInvalidNameErr(goos, realPath, err) {
+			return ""
+		}
+		return fmt.Sprintf("path %q link count cannot be verified in read_only_sweep mode", candidate)
+	}
+	if info == nil {
+		return fmt.Sprintf("path %q link count cannot be verified in read_only_sweep mode", candidate)
+	}
+	if isSweepReparseOrSymlinkInfo(realPath, info) {
+		return fmt.Sprintf("reparse point or directory junction %q is forbidden in read_only_sweep mode", candidate)
+	}
+	// Directories naturally have Nlink >= 2 on Unix; enforce single-link
+	// confinement strictly on existing non-directory files.
+	if info.IsDir() {
+		return ""
+	}
+	links, linkErr := fs.linkCount(realPath, info)
+	if linkErr != nil {
+		if errors.Is(linkErr, os.ErrNotExist) {
+			return ""
+		}
+		return fmt.Sprintf("path %q link count cannot be verified in read_only_sweep mode", candidate)
+	}
+	if links > 1 {
+		return fmt.Sprintf("hardlink path %q (links=%d) is forbidden in read_only_sweep mode", candidate, links)
+	}
+	if links != 1 {
+		return fmt.Sprintf("path %q link count cannot be verified in read_only_sweep mode", candidate)
+	}
+	return ""
+}
+
+func confineSweepPathWithSweepFS(
+	candidate, workspace, goos string,
+	fs sweepFS,
+) string {
+	return confineSweepPathWithFS(candidate, workspace, goos, fs.evalSymlinks, fs.lstat, fs.stat, fs.linkCount)
+}
+
 func confineSweepPathWithFS(
 	candidate, workspace, goos string,
 	evalSymlinks func(string) (string, error),
 	lstat func(string) (os.FileInfo, error),
 	stat func(string) (os.FileInfo, error),
+	linkCountOpt ...func(string, os.FileInfo) (int64, error),
 ) string {
-	if lstat == nil {
-		lstat = os.Lstat
+	var linkCount func(string, os.FileInfo) (int64, error)
+	if len(linkCountOpt) > 0 {
+		linkCount = linkCountOpt[0]
 	}
-	if stat == nil {
-		stat = os.Stat
-	}
+	fs := sweepFS{
+		evalSymlinks: evalSymlinks,
+		lstat:        lstat,
+		stat:         stat,
+		linkCount:    linkCount,
+	}.withDefaults()
 
 	trimmed := strings.TrimSpace(candidate)
 	if trimmed == "" {
@@ -326,22 +393,25 @@ func confineSweepPathWithFS(
 			return fmt.Sprintf("external path %q is forbidden in read_only_sweep mode", candidate)
 		}
 		if cwd, cwdErr := os.Getwd(); cwdErr == nil {
-			if resolvedCwd, resErr := evalSweepPath(evalSymlinks, cwd); resErr == nil {
+			if resolvedCwd, resErr := evalSweepPath(fs.evalSymlinks, cwd); resErr == nil {
 				resolvedCwd = filepath.Clean(resolvedCwd)
-				if reason := checkSweepWorkspaceAncestorsUsing(candidate, resolvedCwd, trimmed, goos, evalSymlinks, lstat); reason != "" {
+				if reason := checkSweepWorkspaceAncestorsUsing(candidate, resolvedCwd, trimmed, goos, fs.evalSymlinks, fs.lstat); reason != "" {
 					return reason
 				}
 			}
 		}
-		if realPath, err := evalSweepPath(evalSymlinks, trimmed); err == nil {
-			if isSweepReparseOrSymlinkWithLstat(realPath, lstat) {
+		if realPath, err := evalSweepPath(fs.evalSymlinks, trimmed); err == nil {
+			if isSweepReparseOrSymlinkWithLstat(realPath, fs.lstat) {
 				return fmt.Sprintf("reparse point or directory junction %q is forbidden in read_only_sweep mode", candidate)
 			}
 			if isSweepProtectedPath(realPath, "") {
 				return fmt.Sprintf("symlink target for %q points to protected path in read_only_sweep mode", candidate)
 			}
+			if reason := checkSweepFileHardlink(candidate, realPath, goos, fs); reason != "" {
+				return reason
+			}
 			if cwd, cwdErr := os.Getwd(); cwdErr == nil {
-				if resolvedCwd, resErr := evalSweepPath(evalSymlinks, cwd); resErr == nil {
+				if resolvedCwd, resErr := evalSweepPath(fs.evalSymlinks, cwd); resErr == nil {
 					rel, relErr := filepath.Rel(filepath.Clean(resolvedCwd), filepath.Clean(realPath))
 					if relErr != nil || !isSweepWithinRel(rel) {
 						return fmt.Sprintf("symlink target for %q escapes working directory in read_only_sweep mode", candidate)
@@ -351,7 +421,7 @@ func confineSweepPathWithFS(
 					}
 				}
 			}
-		} else if isSweepReparseOrSymlinkWithLstat(trimmed, lstat) {
+		} else if isSweepReparseOrSymlinkWithLstat(trimmed, fs.lstat) {
 			return fmt.Sprintf("dangling symlink or reparse point %q is forbidden in read_only_sweep mode", candidate)
 		}
 		return ""
@@ -374,7 +444,7 @@ func confineSweepPathWithFS(
 		lexTarget = filepath.Clean(filepath.Join(absWS, trimmed))
 	}
 
-	resolvedWS, wsErr := evalSweepPath(evalSymlinks, absWS)
+	resolvedWS, wsErr := evalSweepPath(fs.evalSymlinks, absWS)
 	if wsErr == nil {
 		resolvedWS = filepath.Clean(resolvedWS)
 	}
@@ -398,17 +468,17 @@ func confineSweepPathWithFS(
 
 	// Resolve symlinks and reparse points along every ancestor segment and the
 	// deepest existing prefix when the workspace exists on disk so junctions,
-	// mount points, and symlinks escaping the workspace or targeting protected
-	// dotfiles cannot bypass lexical path checks.
+	// mount points, symlinks, and hardlinks escaping the workspace or targeting
+	// protected dotfiles cannot bypass lexical path checks.
 	if wsErr == nil {
-		if reason := checkSweepWorkspaceAncestorsUsing(candidate, resolvedWS, rel, goos, evalSymlinks, lstat); reason != "" {
+		if reason := checkSweepWorkspaceAncestorsUsing(candidate, resolvedWS, rel, goos, fs.evalSymlinks, fs.lstat); reason != "" {
 			return reason
 		}
 		targetForEval := lexTarget
 		if !filepath.IsAbs(trimmed) && !isWindowsDrivePath(trimmed) {
 			targetForEval = filepath.Clean(filepath.Join(resolvedWS, trimmed))
 		}
-		realPath, evalErr := evalSweepSymlinksWithMissingTailUsingLstat(resolvedWS, targetForEval, goos, evalSymlinks, lstat, stat)
+		realPath, evalErr := evalSweepSymlinksWithMissingTailUsingLstat(resolvedWS, targetForEval, goos, fs.evalSymlinks, fs.lstat, fs.stat)
 		if evalErr != nil {
 			return fmt.Sprintf("path %q cannot be resolved safely inside workspace in read_only_sweep mode", candidate)
 		}
@@ -418,6 +488,9 @@ func confineSweepPathWithFS(
 		}
 		if isSensitiveHostPath(filepath.ToSlash(realPath)) || (realRel != "." && IsProtectedWorkspacePath(realRel)) {
 			return fmt.Sprintf("symlink target for %q points to protected workspace path in read_only_sweep mode", candidate)
+		}
+		if reason := checkSweepFileHardlink(candidate, realPath, goos, fs); reason != "" {
+			return reason
 		}
 	}
 	return ""

@@ -1200,6 +1200,7 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
       { lazy: lazySettingsRoute("enterprise"), path: "enterprise" },
       { lazy: lazySettingsRoute("mcp"), path: "mcp" },
+      { lazy: lazySettingsRoute("plugins"), path: "plugins" },
       {
         children: [
           { Component: RedirectToDefaultTool, index: true },

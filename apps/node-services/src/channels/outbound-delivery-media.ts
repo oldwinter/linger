@@ -470,6 +470,7 @@ export async function deliverOutboundTrailingMedia(params: {
         sendAuth,
         docFallbackBarrier.beforePhysicalSend,
         docFallbackBarrier.disarmPhysicalSend,
+        "fallback:" + doc.document_id,
       );
       if (fallback.ok) {
         onSentOutbound();

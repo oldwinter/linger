@@ -18,16 +18,32 @@ const (
 	byokCredentialsSchema   = "localmodels.byok-credentials/v2"
 	byokCredentialsV1Schema = "localmodels.byok-credentials/v1"
 	byokCredentialsFileName = "byok.json"
+	selfHostedStateFileName = "self-hosted.json"
 
-	defaultByokContextWindow = uint64(131072)
-	maxByokContextWindow     = uint64(2147483647)
-	minByokConcurrency       = uint64(1)
-	maxByokConcurrency       = uint64(32)
+	defaultByokContextWindow     = uint64(131072)
+	maxByokContextWindow         = uint64(2147483647)
+	minByokConcurrency           = uint64(1)
+	maxByokConcurrency           = uint64(32)
+	maxRuntimeModelSelectorBytes = 120
+	hostedProviderHashHexLen     = 24
 )
+
+func validByokSelectorLength(modelID string) bool {
+	return modelID != "" && len(byokPiProviderID)+1+len(modelID) <= maxRuntimeModelSelectorBytes
+}
+
+func validHostedSelectorLength(modelID string) bool {
+	return modelID != "" && len(byokPiProviderID)+1+hostedProviderHashHexLen+1+len(modelID) <= maxRuntimeModelSelectorBytes
+}
+
+func validRemoteKitSelectorLength(modelID string) bool {
+	return modelID != "" && len(remoteKitPrefix)+hostedProviderHashHexLen+1+len(modelID) <= maxRuntimeModelSelectorBytes
+}
 
 // ByokCredentials holds validated BYOK endpoint settings persisted in
 // <state_dir>/byok.json with owner-only permissions.
 type ByokCredentials struct {
+	selfHosted            bool
 	Schema                string   `json:"schema"`
 	Protocol              string   `json:"protocol"`
 	BaseURL               string   `json:"base_url"`
@@ -71,13 +87,48 @@ func (c ByokCredentials) ModelsURL() string {
 	return c.BaseURL + c.Path + "/models"
 }
 
-// LoadByokCredentials reads saved BYOK credentials from <stateDir>/byok.json,
-// returning (nil, nil) when absent. Legacy v1 files are upgraded to v2 on disk.
+// LoadByokCredentials reads only the saved BYOK account, regardless of the active source.
 func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
+	return loadEndpointCredentials(stateDir, false)
+}
+
+// EndpointCredentials returns the credentials for the selected Pi endpoint.
+func (s *OverlayState) EndpointCredentials(stateDir string) (*ByokCredentials, error) {
+	return loadEndpointCredentials(stateDir, s != nil && s.HostedEndpoint)
+}
+
+// EndpointCapabilities describes each saved endpoint, active or not.
+func EndpointCapabilities(stateDir string) []PiCapabilities {
+	var endpoints []PiCapabilities
+	for _, hosted := range []bool{false, true} {
+		if creds, _ := loadEndpointCredentials(stateDir, hosted); creds != nil {
+			endpoints = append(endpoints, creds.PiCapabilities())
+		}
+	}
+	return endpoints
+}
+
+func (c ByokCredentials) providerID() string {
+	if c.selfHosted {
+		return endpointProvider(byokPiProviderID+"-", c.BaseURL, c.ModelID)
+	}
+	return byokPiProviderID
+}
+
+func (c ByokCredentials) selector() string { return c.providerID() + "/" + c.ModelID }
+
+func credentialsPath(stateDir string, hosted bool) string {
+	if hosted {
+		return filepath.Join(stateDir, selfHostedStateFileName)
+	}
+	return filepath.Join(stateDir, byokCredentialsFileName)
+}
+
+func loadEndpointCredentials(stateDir string, hosted bool) (*ByokCredentials, error) {
 	if stateDir == "" {
 		return nil, nil
 	}
-	path := filepath.Join(stateDir, byokCredentialsFileName)
+	path := credentialsPath(stateDir, hosted)
 
 	cacheGen := byokCredentialsCache.snapshotGen()
 	info, statErr := os.Lstat(path)
@@ -171,6 +222,10 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 		byokCredentialsCache.invalidate(path)
 		return nil, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Saved BYOK model ID is invalid."}
 	}
+	if (hosted && !validHostedSelectorLength(modelID)) || (!hosted && !validByokSelectorLength(modelID)) {
+		byokCredentialsCache.invalidate(path)
+		return nil, &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Saved BYOK model ID exceeds the supported length."}
+	}
 	window := doc.ContextWindow
 	// Legacy files did not record whether the owner chose the saved window.
 	// Protect any positive value until a new save opts into automatic sizing.
@@ -189,6 +244,7 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 	}
 
 	creds := &ByokCredentials{
+		selfHosted:            hosted,
 		Schema:                byokCredentialsSchema,
 		Protocol:              doc.Protocol,
 		BaseURL:               baseURL,
@@ -222,17 +278,20 @@ func LoadByokCredentials(stateDir string) (*ByokCredentials, error) {
 }
 
 // SaveByokCredentials atomically persists BYOK credentials with owner-only
-// permissions in <stateDir>/byok.json.
+// permissions in the selected source's private file.
 func SaveByokCredentials(stateDir string, creds ByokCredentials) error {
 	if stateDir == "" {
 		return &ModelSourceError{Code: CodeToolFailed, Message: "Model source state directory is not configured."}
+	}
+	if creds.ModelID == "" || len(creds.selector()) > maxRuntimeModelSelectorBytes {
+		return &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Model ID exceeds the supported length."}
 	}
 	creds.Schema = byokCredentialsSchema
 
 	creds.SupportedEfforts = sanitizeByokEfforts(creds.SupportedEfforts)
 
 	creds.KeySaved = creds.APIKey != ""
-	path := filepath.Join(stateDir, byokCredentialsFileName)
+	path := credentialsPath(stateDir, creds.selfHosted)
 	err := writePrivateJSON(path, creds)
 	byokCredentialsCache.invalidate(path)
 	if err != nil {

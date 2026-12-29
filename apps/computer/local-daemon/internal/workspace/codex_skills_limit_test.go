@@ -2566,7 +2566,7 @@ func TestCodexSkillSyncAndRollbackStayPinnedAcrossDirectoryRename(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	syncRes, err := syncCodexSkills(skillsRoot, target, shared, user, "", nil, slog.New(&captureLogHandler{}))
+	syncRes, err := syncCodexSkills(skillsRoot, target, shared, user, "", "", nil, slog.New(&captureLogHandler{}))
 	if err != nil {
 		t.Fatalf("syncCodexSkills on pinned skillsRoot failed: %v", err)
 	}
@@ -2622,7 +2622,7 @@ func TestSyncClaudeSkillsEnforcesBoundedPlatformAndBatchedCleanup(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
-		if _, err := SyncClaudeSkills(configRoot, configHome, platformRoot); !errors.Is(err, ErrSkillScanLimitExceeded) {
+		if _, err := SyncClaudeSkills(configRoot, configHome, "", platformRoot); !errors.Is(err, ErrSkillScanLimitExceeded) {
 			t.Fatalf("SyncClaudeSkills(4100 platform entries) err = %v, want ErrSkillScanLimitExceeded", err)
 		}
 	})
@@ -2644,7 +2644,7 @@ func TestSyncClaudeSkillsEnforcesBoundedPlatformAndBatchedCleanup(t *testing.T) 
 				t.Fatal(err)
 			}
 		}
-		linked, err := SyncClaudeSkills(configRoot, configHome, "")
+		linked, err := SyncClaudeSkills(configRoot, configHome, "", "")
 		if err != nil {
 			t.Fatalf("SyncClaudeSkills batched cleanup failed: %v", err)
 		}
@@ -8004,7 +8004,7 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(roSkills, 0o700) })
 		if os.Geteuid() != 0 {
-			if _, err := SyncClaudeSkills(roRoot, claudeHome, ""); err == nil || strings.Contains(err.Error(), "claude-ro-secret") || strings.Contains(err.Error(), user) {
+			if _, err := SyncClaudeSkills(roRoot, claudeHome, "", ""); err == nil || strings.Contains(err.Error(), "claude-ro-secret") || strings.Contains(err.Error(), user) {
 				t.Fatalf("SyncClaudeSkills permission error leaked host path or succeeded: %v", err)
 			}
 		}
@@ -8024,7 +8024,7 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 		if err := os.Symlink(victimDir, filepath.Join(claudeConfigRoot, "skills")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := SyncClaudeSkills(claudeConfigRoot, filepath.Join(user, ".claude"), ""); err == nil {
+		if _, err := SyncClaudeSkills(claudeConfigRoot, filepath.Join(user, ".claude"), "", ""); err == nil {
 			t.Fatal("SyncClaudeSkills accepted symlinked skills target")
 		}
 		if raw, err := os.ReadFile(precious); err != nil || string(raw) != "keep" {
@@ -8448,7 +8448,7 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 		claudeSkills := filepath.Join(claudeHome, "skills")
 		configRoot := filepath.Join(home, "isolated-claude")
 		writeSyntheticCodexSkill(t, filepath.Join(claudeSkills, "kept-skill"), "kept-skill", "Kept skill")
-		linked, err := SyncClaudeSkills(configRoot, claudeHome, "")
+		linked, err := SyncClaudeSkills(configRoot, claudeHome, "", "")
 		if err != nil || !slices.Equal(linked, []string{"kept-skill"}) {
 			t.Fatalf("initial SyncClaudeSkills = (%v, %v), want [kept-skill]", linked, err)
 		}
@@ -8458,7 +8458,7 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if _, err := SyncClaudeSkills(configRoot, claudeHome, ""); !errors.Is(err, ErrSkillScanLimitExceeded) {
+		if _, err := SyncClaudeSkills(configRoot, claudeHome, "", ""); !errors.Is(err, ErrSkillScanLimitExceeded) {
 			t.Fatalf("SyncClaudeSkills(scan limit) err = %v, want ErrSkillScanLimitExceeded", err)
 		}
 		if _, err := os.Lstat(filepath.Join(configRoot, "skills", "kept-skill")); err != nil {
@@ -8469,14 +8469,14 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 			permSkills := filepath.Join(permHome, "skills")
 			permConfigRoot := filepath.Join(t.TempDir(), "isolated")
 			writeSyntheticCodexSkill(t, filepath.Join(permSkills, "still-here"), "still-here", "Keep on EACCES")
-			if _, err := SyncClaudeSkills(permConfigRoot, permHome, ""); err != nil {
+			if _, err := SyncClaudeSkills(permConfigRoot, permHome, "", ""); err != nil {
 				t.Fatalf("initial SyncClaudeSkills(perm): %v", err)
 			}
 			if err := os.Chmod(permSkills, 0o000); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = os.Chmod(permSkills, 0o700) })
-			if _, err := SyncClaudeSkills(permConfigRoot, permHome, ""); !errors.Is(err, ErrSkillDirectoryUnreadable) {
+			if _, err := SyncClaudeSkills(permConfigRoot, permHome, "", ""); !errors.Is(err, ErrSkillDirectoryUnreadable) {
 				t.Fatalf("SyncClaudeSkills(EACCES) err = %v, want ErrSkillDirectoryUnreadable", err)
 			}
 			if _, err := os.Lstat(filepath.Join(permConfigRoot, "skills", "still-here")); err != nil {
@@ -8497,7 +8497,7 @@ func TestCodexSkillScanLeanRegressionSuite(t *testing.T) {
 			t.Fatal("DiscoverClaudeSkills accepted symlinked configHome/skills root")
 		}
 		symConfigRoot := filepath.Join(t.TempDir(), "isolated")
-		if _, err := SyncClaudeSkills(symConfigRoot, symClaudeHome, ""); err == nil {
+		if _, err := SyncClaudeSkills(symConfigRoot, symClaudeHome, "", ""); err == nil {
 			t.Fatal("SyncClaudeSkills accepted symlinked configHome/skills root")
 		}
 		if _, err := os.Lstat(filepath.Join(symConfigRoot, "skills", "ext-skill")); !os.IsNotExist(err) {

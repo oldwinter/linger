@@ -4,7 +4,7 @@ import {
   RefreshIcon,
   Settings01Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -20,8 +20,8 @@ import { cn } from "@/lib/cn";
 
 import { mcpDiagnosisMessages as m } from "./mcp-diagnosis.messages";
 import {
+  createRoomMcpDiagnosisSelector,
   resolveSafeMcpSettingsRoute,
-  selectActiveRoomMcpDiagnosis,
   type ActiveRoomMcpDiagnosis,
   type McpFailureReason,
 } from "./mcp-diagnosis-state";
@@ -39,6 +39,7 @@ function formatReasonLabel(t: Translate, reason: McpFailureReason): string {
 
 export interface McpMissingDiagnosisHostProps {
   readonly redeliverRoomRun?: (runId: string) => Promise<unknown> | void;
+  readonly roomId?: string;
   readonly runStatuses: readonly TeamHubRunStatus[];
   readonly runtimePresentationEventsByRunStatusId: Readonly<
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
@@ -52,22 +53,29 @@ export interface McpMissingDiagnosisHostProps {
  */
 export function McpMissingDiagnosisHost({
   redeliverRoomRun,
+  roomId,
   runStatuses,
   runtimePresentationEventsByRunStatusId,
   tenantId,
 }: McpMissingDiagnosisHostProps) {
+  const [selector] = useState(() => createRoomMcpDiagnosisSelector());
+  useEffect(() => selector.mount(), [selector]);
+
   const diagnosis = useMemo(
     () =>
-      selectActiveRoomMcpDiagnosis({
+      selector.select({
+        roomId,
         runStatuses,
         runtimePresentationEventsByRunStatusId,
       }),
-    [runStatuses, runtimePresentationEventsByRunStatusId],
+    [roomId, runStatuses, runtimePresentationEventsByRunStatusId, selector],
   );
   if (!diagnosis) return null;
+  const effectiveRoomKey = roomId ?? runStatuses[0]?.room_id ?? "";
   return (
     <McpMissingDiagnosisBar
       diagnosis={diagnosis}
+      key={effectiveRoomKey}
       onRetry={
         diagnosis.retryable && diagnosis.retryRunId && redeliverRoomRun
           ? async () => {

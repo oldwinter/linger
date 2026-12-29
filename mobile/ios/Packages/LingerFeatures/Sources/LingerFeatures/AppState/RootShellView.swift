@@ -7,6 +7,7 @@ import SwiftUI
 /// compact/split workspace shell, overlaid with Mode Preview bar, Offline/Expired banners,
 /// Host Switcher, Deep-Link Pair Confirmation, and Biometric Privacy/Lock cover.
 public struct RootShellView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -79,7 +80,7 @@ public struct RootShellView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.bottom, bottomInset)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
                     .zIndex(20)
                 }
             }
@@ -95,7 +96,7 @@ public struct RootShellView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, toastBottomInset)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
             }
 
             if showLockCover {

@@ -239,7 +239,7 @@ func TestApplyRuntimeDiscoveryAndMonitorPreserveAdoptedBAndInvalidateNewAccountO
 		t.Fatal(err)
 	}
 	controller := &controlController{daemon: localDaemon, diagnostics: initial.Diagnostics}
-	inventory, err := newRuntimeInventory(computer, provider.NewRejectedModels(nil), initialRuntimes, initial.Diagnostics, 1)
+	inventory, err := newRuntimeInventory(computer, provider.NewRejectedModels(nil), initialRuntimes, initial, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,7 +549,7 @@ func TestResolvedStaleASnapshotBeforeBConfirmationHitsBCooldownAfterConfirmation
 		t.Fatal(err)
 	}
 	controller := &controlController{daemon: localDaemon, diagnostics: initial.Diagnostics}
-	inventory, err := newRuntimeInventory(computer, provider.NewRejectedModels(nil), initialRuntimes, initial.Diagnostics, 1)
+	inventory, err := newRuntimeInventory(computer, provider.NewRejectedModels(nil), initialRuntimes, initial, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,7 +734,7 @@ func TestApplyRuntimeDiscoveryPreservesIdentityAndRejectionsOnInconclusiveProbe(
 	rejected.SetCheckedFingerprint("antigravity", func() (string, bool) { return "fp-a", false })
 	rejected.Reject("antigravity", "gemini-4-neon")
 
-	inventory, err := newRuntimeInventory(computer, rejected, initialRuntimes, initial.Diagnostics, 1)
+	inventory, err := newRuntimeInventory(computer, rejected, initialRuntimes, initial, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

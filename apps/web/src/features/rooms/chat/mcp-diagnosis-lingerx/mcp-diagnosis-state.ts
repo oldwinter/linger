@@ -62,20 +62,112 @@ function parseTimestampMs(value?: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-/**
- * Projects the active missing/failed MCP server diagnosis for a Room from its
- * Run statuses and presentation event streams. Automatically clears stale
- * diagnoses when a later healthy signal or completed healthy Run arrives for
- * the same Agent. Returns null when every bound MCP server is healthy (or none
- * are configured).
- */
-export function selectActiveRoomMcpDiagnosis(input: {
+export interface SelectActiveRoomMcpDiagnosisInput {
+  readonly roomId?: string;
   readonly runStatuses: readonly TeamHubRunStatus[];
   readonly runtimePresentationEventsByRunStatusId: Readonly<
     Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
   >;
-}): ActiveRoomMcpDiagnosis | null {
-  const orderedRuns = [...input.runStatuses].sort((left, right) => {
+}
+
+export interface PerRunMcpDiagnosisSummary {
+  readonly latestDegraded?: {
+    readonly diagnosis: McpDiagnosis;
+    readonly ordinal: string;
+  };
+  readonly runCleared: boolean;
+  readonly runHasDegraded: boolean;
+}
+
+export interface RoomMcpDiagnosisSelector {
+  clear(): void;
+  getCachedRunStatusIds(): readonly string[];
+  mount(): () => void;
+  select(
+    input: SelectActiveRoomMcpDiagnosisInput,
+  ): ActiveRoomMcpDiagnosis | null;
+}
+
+interface CachedRunSummaryEntry {
+  readonly eventsRef: readonly TeamHubRuntimePresentationEventRecord[];
+  readonly summary: PerRunMcpDiagnosisSummary;
+}
+
+const EMPTY_PER_RUN_SUMMARY: PerRunMcpDiagnosisSummary = {
+  runCleared: false,
+  runHasDegraded: false,
+};
+
+function summarizeRunMcpDiagnosisEvents(
+  records: readonly TeamHubRuntimePresentationEventRecord[],
+): PerRunMcpDiagnosisSummary {
+  if (records.length === 0) {
+    return EMPTY_PER_RUN_SUMMARY;
+  }
+
+  const orderedRecords = [...records].sort((left, right) => {
+    const a = BigInt(left.event_ordinal);
+    const b = BigInt(right.event_ordinal);
+    return a < b ? -1 : a > b ? 1 : 0;
+  });
+
+  let runHasDegraded = false;
+  let runCleared = false;
+  let latestDegraded:
+    | { readonly diagnosis: McpDiagnosis; readonly ordinal: string }
+    | undefined;
+
+  for (const record of orderedRecords) {
+    const { event } = record;
+    if (event.type !== "status.changed") continue;
+    if (event.status === "stopped") {
+      const failureDiag =
+        event.outcome === "failed" ? event.failure?.mcp_diagnosis : undefined;
+      if (
+        failureDiag?.status === "degraded" &&
+        (failureDiag.servers?.length ?? 0) > 0
+      ) {
+        runHasDegraded = true;
+        runCleared = false;
+        latestDegraded = {
+          diagnosis: failureDiag,
+          ordinal: record.event_ordinal,
+        };
+      } else if (event.outcome === "completed" && !runHasDegraded) {
+        runCleared = true;
+        latestDegraded = undefined;
+      }
+      continue;
+    }
+    const diag = event.mcp_diagnosis;
+    if (!diag) continue;
+    if (diag.status === "healthy") {
+      runHasDegraded = false;
+      runCleared = true;
+      latestDegraded = undefined;
+    } else if (diag.status === "degraded" && (diag.servers?.length ?? 0) > 0) {
+      runHasDegraded = true;
+      runCleared = false;
+      latestDegraded = { diagnosis: diag, ordinal: record.event_ordinal };
+    }
+  }
+
+  if (!runHasDegraded && !runCleared && !latestDegraded) {
+    return EMPTY_PER_RUN_SUMMARY;
+  }
+
+  return {
+    latestDegraded,
+    runCleared,
+    runHasDegraded,
+  };
+}
+
+function projectActiveRoomMcpDiagnosis(
+  runStatuses: readonly TeamHubRunStatus[],
+  getRunSummary: (runStatusId: string) => PerRunMcpDiagnosisSummary,
+): ActiveRoomMcpDiagnosis | null {
+  const orderedRuns = [...runStatuses].sort((left, right) => {
     const leftTime = parseTimestampMs(left.updated_at ?? left.created_at);
     const rightTime = parseTimestampMs(right.updated_at ?? right.created_at);
     if (leftTime !== rightTime) return leftTime - rightTime;
@@ -86,68 +178,22 @@ export function selectActiveRoomMcpDiagnosis(input: {
 
   for (const runStatus of orderedRuns) {
     const agentId = runStatus.agent.id;
-    const records =
-      input.runtimePresentationEventsByRunStatusId[runStatus.id] ?? [];
-    const orderedRecords = [...records].sort((left, right) => {
-      const a = BigInt(left.event_ordinal);
-      const b = BigInt(right.event_ordinal);
-      return a < b ? -1 : a > b ? 1 : 0;
-    });
+    const summary = getRunSummary(runStatus.id);
 
-    let runHasDegraded = false;
-    let runCleared = false;
-    let latestDegraded:
-      | { readonly diagnosis: McpDiagnosis; readonly ordinal: string }
-      | undefined;
-
-    for (const record of orderedRecords) {
-      const { event } = record;
-      if (event.type !== "status.changed") continue;
-      if (event.status === "stopped") {
-        const failureDiag =
-          event.outcome === "failed" ? event.failure?.mcp_diagnosis : undefined;
-        if (
-          failureDiag?.status === "degraded" &&
-          (failureDiag.servers?.length ?? 0) > 0
-        ) {
-          runHasDegraded = true;
-          runCleared = false;
-          latestDegraded = {
-            diagnosis: failureDiag,
-            ordinal: record.event_ordinal,
-          };
-        } else if (event.outcome === "completed" && !runHasDegraded) {
-          runCleared = true;
-          latestDegraded = undefined;
-        }
-        continue;
-      }
-      const diag = event.mcp_diagnosis;
-      if (!diag) continue;
-      if (diag.status === "healthy") {
-        runHasDegraded = false;
-        runCleared = true;
-        latestDegraded = undefined;
-      } else if (
-        diag.status === "degraded" &&
-        (diag.servers?.length ?? 0) > 0
-      ) {
-        runHasDegraded = true;
-        runCleared = false;
-        latestDegraded = { diagnosis: diag, ordinal: record.event_ordinal };
-      }
-    }
-
-    if (runCleared || (runStatus.status === "completed" && !runHasDegraded)) {
+    if (
+      summary.runCleared ||
+      (runStatus.status === "completed" && !summary.runHasDegraded)
+    ) {
       activeByAgent.delete(agentId);
       continue;
     }
 
-    if (latestDegraded) {
+    if (summary.latestDegraded) {
       activeByAgent.set(agentId, {
-        agentActorId: latestDegraded.diagnosis.agent_actor_id ?? agentId,
-        diagnosis: latestDegraded.diagnosis,
-        eventOrdinal: latestDegraded.ordinal,
+        agentActorId:
+          summary.latestDegraded.diagnosis.agent_actor_id ?? agentId,
+        diagnosis: summary.latestDegraded.diagnosis,
+        eventOrdinal: summary.latestDegraded.ordinal,
         runId: runStatus.run_id,
         runStatusId: runStatus.id,
         updatedAtMs: parseTimestampMs(
@@ -204,4 +250,138 @@ export function selectActiveRoomMcpDiagnosis(input: {
     settingsRoute,
     signature,
   };
+}
+
+function readRunEvents(
+  eventsByRunStatusId: Readonly<
+    Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+  >,
+  runStatusId: string,
+): readonly TeamHubRuntimePresentationEventRecord[] | undefined {
+  return Object.hasOwn(eventsByRunStatusId, runStatusId)
+    ? eventsByRunStatusId[runStatusId]
+    : undefined;
+}
+
+function resolveEffectiveRoomKey(
+  roomId: string | undefined,
+  runStatuses: readonly TeamHubRunStatus[],
+): string | undefined {
+  if (roomId !== undefined) return roomId;
+  return runStatuses[0]?.room_id;
+}
+
+/**
+ * Creates a lifecycle-scoped incremental selector that caches each Run's
+ * reduced MCP diagnosis summary by its event-array reference, evicts deleted
+ * Run IDs on every update, and clears all cached state on Room switch or
+ * unmount.
+ */
+export function createRoomMcpDiagnosisSelector(): RoomMcpDiagnosisSelector {
+  const perRunCache = new Map<string, CachedRunSummaryEntry>();
+  let lastRoomKey: string | undefined;
+  let mountedCount = 0;
+
+  function clear(): void {
+    perRunCache.clear();
+    lastRoomKey = undefined;
+  }
+
+  function mount(): () => void {
+    mountedCount += 1;
+    let cleanedUp = false;
+    return () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      mountedCount = Math.max(0, mountedCount - 1);
+      // Defer unmount cleanup by one microtask so React StrictMode's
+      // synchronous simulated unmount+remount keeps the initial cache warm.
+      queueMicrotask(() => {
+        if (mountedCount === 0) {
+          clear();
+        }
+      });
+    };
+  }
+
+  function select(
+    input: SelectActiveRoomMcpDiagnosisInput,
+  ): ActiveRoomMcpDiagnosis | null {
+    const effectiveRoomKey = resolveEffectiveRoomKey(
+      input.roomId,
+      input.runStatuses,
+    );
+    if (effectiveRoomKey !== lastRoomKey) {
+      perRunCache.clear();
+      lastRoomKey = effectiveRoomKey;
+    }
+
+    if (input.runStatuses.length === 0) {
+      perRunCache.clear();
+      return null;
+    }
+
+    const activeRunStatusIds = new Set<string>();
+    const diagnosis = projectActiveRoomMcpDiagnosis(
+      input.runStatuses,
+      (runStatusId) => {
+        const records = readRunEvents(
+          input.runtimePresentationEventsByRunStatusId,
+          runStatusId,
+        );
+        if (!records) {
+          perRunCache.delete(runStatusId);
+          return EMPTY_PER_RUN_SUMMARY;
+        }
+        activeRunStatusIds.add(runStatusId);
+        const cached = perRunCache.get(runStatusId);
+        if (cached && cached.eventsRef === records) {
+          return cached.summary;
+        }
+        const summary = summarizeRunMcpDiagnosisEvents(records);
+        perRunCache.set(runStatusId, { eventsRef: records, summary });
+        return summary;
+      },
+    );
+
+    for (const cachedRunStatusId of perRunCache.keys()) {
+      if (!activeRunStatusIds.has(cachedRunStatusId)) {
+        perRunCache.delete(cachedRunStatusId);
+      }
+    }
+
+    return diagnosis;
+  }
+
+  function getCachedRunStatusIds(): readonly string[] {
+    return [...perRunCache.keys()];
+  }
+
+  return {
+    clear,
+    getCachedRunStatusIds,
+    mount,
+    select,
+  };
+}
+
+/**
+ * Projects the active missing/failed MCP server diagnosis for a Room from its
+ * Run statuses and presentation event streams. Automatically clears stale
+ * diagnoses when a later healthy signal or completed healthy Run arrives for
+ * the same Agent. Returns null when every bound MCP server is healthy (or none
+ * are configured).
+ */
+export function selectActiveRoomMcpDiagnosis(
+  input: SelectActiveRoomMcpDiagnosisInput,
+): ActiveRoomMcpDiagnosis | null {
+  return projectActiveRoomMcpDiagnosis(input.runStatuses, (runStatusId) => {
+    const records = readRunEvents(
+      input.runtimePresentationEventsByRunStatusId,
+      runStatusId,
+    );
+    return records
+      ? summarizeRunMcpDiagnosisEvents(records)
+      : EMPTY_PER_RUN_SUMMARY;
+  });
 }

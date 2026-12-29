@@ -448,7 +448,7 @@ func (t *TtsLibrary) Refresh(ctx context.Context) wire.LocalTtsSnapshot {
 func (t *TtsLibrary) RefreshRuntime(ctx context.Context) wire.LocalTtsSnapshot {
 	t.refreshMu.Lock()
 	defer t.refreshMu.Unlock()
-	if t.library != nil && (t.library.remoteAudioSelector() != "" || t.currentTool().hasModelServer()) {
+	if t.library != nil && (t.library.RemoteAudioSelector() != "" || t.currentTool().hasModelServer()) {
 		return t.refreshLocked(ctx)
 	}
 	if t.currentTool() == nil {
@@ -474,7 +474,7 @@ func (t *TtsLibrary) RefreshRuntime(ctx context.Context) wire.LocalTtsSnapshot {
 }
 
 func (t *TtsLibrary) refreshLocked(ctx context.Context) wire.LocalTtsSnapshot {
-	if selector := t.library.remoteAudioSelector(); selector != "" {
+	if selector := t.library.RemoteAudioSelector(); selector != "" {
 		return t.refreshRemote(ctx, selector)
 	}
 	tool, toolGen := t.currentToolSnapshot()
@@ -813,7 +813,7 @@ func (t *TtsLibrary) hasAdoptedJobLocked(snapshot wire.LocalTtsSnapshot) bool {
 // Act executes one owner-chosen TTS action (download, cancel, remove, load,
 // unload, configure, refresh) and returns nil when accepted or a refusal.
 func (t *TtsLibrary) Act(ctx context.Context, action TtsAction, deadline time.Time) (refusal *wire.LocalTtsActionRefusal, answered bool) {
-	if t.library.remoteAudioSelector() != "" {
+	if t.library.RemoteAudioSelector() != "" {
 		if action.Name == TtsActionRefresh {
 			t.Refresh(ctx)
 			return nil, true
@@ -821,7 +821,7 @@ func (t *TtsLibrary) Act(ctx context.Context, action TtsAction, deadline time.Ti
 		return &wire.LocalTtsActionRefusal{Code: CodeToolFailed, Detail: "Manage the audio deployment on its Kit host."}, true
 	}
 	if err := t.toolHandle.activate(ctx, false); err != nil {
-		return &wire.LocalTtsActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare the LocalModels Kit."}, true
+		return &wire.LocalTtsActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare Linger Model Runtime."}, true
 	}
 	if t.currentTool() == nil {
 		return &wire.LocalTtsActionRefusal{Code: CodeToolNotInstalled}, true
@@ -1710,7 +1710,7 @@ func (t *TtsLibrary) tryDirectUnload(
 // ShutdownSidecar asks the installed Kit to stop its local worker.
 // Only legacy Kits permit direct loopback control.
 func (t *TtsLibrary) ShutdownSidecar(ctx context.Context) error {
-	if t.library.remoteAudioSelector() != "" {
+	if t.library.RemoteAudioSelector() != "" {
 		return nil
 	}
 	tool := t.currentTool()

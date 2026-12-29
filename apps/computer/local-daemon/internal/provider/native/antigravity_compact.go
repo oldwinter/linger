@@ -119,7 +119,7 @@ func (s *ParkedSession) compactAntigravity(ctx context.Context, instructions str
 		model = strings.TrimSpace(proc.defaultModel)
 	}
 	proc.mu.Unlock()
-	hookEP := proc.hookEP
+	hookEP, _ := proc.hookEP.(*AntigravityHookEndpoint)
 
 	if sessionID == "" || !proc.alive() {
 		antigravityResidents.retire(proc)
@@ -208,8 +208,8 @@ func (s *ParkedSession) compactAntigravity(ctx context.Context, instructions str
 	}
 
 	var result struct {
-		StopReason string             `json:"stopReason"`
-		Usage      *antigravityTokens `json:"usage"`
+		StopReason string     `json:"stopReason"`
+		Usage      *acpTokens `json:"usage"`
 	}
 	unmarshalErr := json.Unmarshal(raw, &result)
 	var compactUsage *TokenCount

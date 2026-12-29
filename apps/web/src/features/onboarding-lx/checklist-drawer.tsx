@@ -348,8 +348,8 @@ export function OnboardingLxChecklistDrawer() {
           <div className="mt-3 flex items-center gap-2">
             <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
               <div
-                className="olx-accent-fill h-full rounded-full transition-all duration-300"
-                style={{ width: `${progressPct}%` }}
+                className="olx-accent-fill ui-progress-fill"
+                style={{ transform: `scaleX(${progressPct / 100})` }}
               />
             </div>
             <span className="text-[11px] font-medium tabular-nums text-muted-foreground">

@@ -776,8 +776,9 @@ func (s *Service) RestoreGalleryItem(ctx context.Context, input RestoreGalleryIt
 	}, nil
 }
 
-// RestoreAllGallery removes all per-account soft-hide tombstones in one Tenant
-// and returns the count of currently accessible gallery images restored.
+// RestoreAllGallery removes per-account soft-hide tombstones only for currently
+// accessible, non-trashed gallery images in one Tenant (preserving tombstones
+// for trashed or inaccessible documents) and returns the exact count deleted.
 func (s *Service) RestoreAllGallery(ctx context.Context, input RestoreAllGalleryInput) (RestoreAllGalleryResult, error) {
 	if s == nil || s.pool == nil ||
 		input.AccountID == "" || invalidDocumentText(input.AccountID) ||

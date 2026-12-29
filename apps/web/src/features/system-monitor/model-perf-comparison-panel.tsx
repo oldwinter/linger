@@ -6,7 +6,15 @@ import type { Language, Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { formatInteger, formatMs, formatRate } from "./system-monitor-format";
+import {
+  asNonEmptyString,
+  asRecord,
+  asString,
+  finiteNumber,
+  formatInteger,
+  formatMs,
+  formatRate,
+} from "./system-monitor-format";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import {
   localPerfRollupQueryOptions,
@@ -72,20 +80,21 @@ function isKnownLocalEngine(engine: string | null | undefined): boolean {
 }
 
 function formatPerfEngineBadge(row: ComparisonModelRow, t: Translate): string {
-  const normalized = normalizeEngineToken(row.engine);
+  const rawEngine = asString(row.engine).trim();
+  const normalized = normalizeEngineToken(rawEngine);
   if (row.executionTier === "local") {
     if (Object.hasOwn(LOCAL_ENGINE_DISPLAY, normalized)) {
       return LOCAL_ENGINE_DISPLAY[normalized]!;
     }
     if (normalized && normalized !== "local") {
-      return row.engine.trim();
+      return rawEngine;
     }
     return t(m.perfLocalBadge);
   }
   if (GENERIC_PROXY_ENGINES.has(normalized)) {
     return t(m.perfCloudProxyBadge);
   }
-  return t(m.perfCloudProviderBadge, { provider: row.engine.trim() });
+  return t(m.perfCloudProviderBadge, { provider: rawEngine });
 }
 
 interface ComparisonModelRow {
@@ -110,8 +119,8 @@ export interface ModelPerfComparisonPanelProps {
   readonly client: TeamHubClient;
   readonly tenantId: string;
   readonly computerId: string;
-  readonly hardware: SystemTelemetryHardware;
-  readonly inference: SystemTelemetryInference;
+  readonly hardware: SystemTelemetryHardware | null | undefined;
+  readonly inference: SystemTelemetryInference | null | undefined;
 }
 
 /**
@@ -133,74 +142,97 @@ export function ModelPerfComparisonPanel({
     localPerfRollupQueryOptions(client, tenantId, computerId, windowRange),
   );
 
+  const loadedModelsInput = inference?.loaded_models;
   const rows = useMemo<readonly ComparisonModelRow[]>(() => {
     const byId = new Map<string, ComparisonModelRow>();
-    const loadedModels = Array.isArray(inference.loaded_models)
-      ? inference.loaded_models.filter(
+    const loadedModels = Array.isArray(loadedModelsInput)
+      ? loadedModelsInput.filter(
           (model): model is NonNullable<typeof model> =>
-            Boolean(model && typeof model.id === "string"),
+            asRecord(model) !== null &&
+            typeof model.id === "string" &&
+            model.id.length > 0,
         )
       : [];
     const loadedById = new Map(loadedModels.map((model) => [model.id, model]));
     const rollupModels: readonly LocalModelPerfRollup[] = Array.isArray(
       rollupQuery.data?.models,
     )
-      ? rollupQuery.data.models.filter((item): item is LocalModelPerfRollup =>
-          Boolean(item && typeof item.model_id === "string"),
+      ? rollupQuery.data.models.filter(
+          (item): item is LocalModelPerfRollup =>
+            asRecord(item) !== null &&
+            typeof item.model_id === "string" &&
+            item.model_id.length > 0,
         )
       : [];
 
     for (const item of rollupModels) {
-      const decode = item.decode_tok_s_p50 ?? item.decode_tok_s_avg ?? 0;
-      const prefill = item.prefill_tok_s_p50 ?? item.prefill_tok_s_avg ?? 0;
+      const decode =
+        finiteNumber(item.decode_tok_s_p50) ??
+        finiteNumber(item.decode_tok_s_avg) ??
+        0;
+      const prefill =
+        finiteNumber(item.prefill_tok_s_p50) ??
+        finiteNumber(item.prefill_tok_s_avg) ??
+        0;
+      const promptTokens = finiteNumber(item.prompt_tokens) ?? 0;
+      const cachedTokens = finiteNumber(item.cached_tokens) ?? 0;
       const cacheHitPct =
-        item.prompt_tokens > 0
-          ? Math.round((item.cached_tokens / item.prompt_tokens) * 1000) / 10
+        promptTokens > 0
+          ? Math.round((cachedTokens / promptTokens) * 1000) / 10
           : null;
       const loadedMatch = loadedById.get(item.model_id);
-      const isLocal = Boolean(loadedMatch) || isKnownLocalEngine(item.engine);
+      const itemEngine = asString(item.engine);
+      const loadedEngine = asString(loadedMatch?.engine);
+      const loadedName = asNonEmptyString(loadedMatch?.name);
+      const isLocal = Boolean(loadedMatch) || isKnownLocalEngine(itemEngine);
       const resolvedEngine =
         isLocal &&
-        loadedMatch?.engine &&
-        (!item.engine || normalizeEngineToken(item.engine) === "local")
-          ? loadedMatch.engine
-          : item.engine || "";
+        loadedEngine &&
+        (!itemEngine || normalizeEngineToken(itemEngine) === "local")
+          ? loadedEngine
+          : itemEngine;
       byId.set(item.model_id, {
         id: item.model_id,
-        name: loadedMatch?.name || item.model_id,
+        name: loadedName ?? item.model_id,
         engine: resolvedEngine,
         executionTier: isLocal ? "local" : "proxy",
         prefillTokS: prefill,
         decodeTokS: decode,
-        requestCount: item.request_count,
-        decodeP50: item.decode_tok_s_p50,
-        decodeP95: item.decode_tok_s_p95,
-        ttftP50: item.ttft_ms_p50,
-        ttftP95: item.ttft_ms_p95,
+        requestCount: finiteNumber(item.request_count) ?? 0,
+        decodeP50: finiteNumber(item.decode_tok_s_p50),
+        decodeP95: finiteNumber(item.decode_tok_s_p95),
+        ttftP50: finiteNumber(item.ttft_ms_p50),
+        ttftP95: finiteNumber(item.ttft_ms_p95),
         cacheHitPct,
-        evictionCount: item.eviction_count,
-        errorCount: item.error_count,
+        evictionCount: finiteNumber(item.eviction_count) ?? 0,
+        errorCount: finiteNumber(item.error_count) ?? 0,
         isWarmOnly: false,
       });
     }
 
     for (const model of loadedModels) {
+      const modelEngine = asString(model.engine);
+      const modelName = asNonEmptyString(model.name);
       const warmDecode =
-        model.avg_generation_tps ?? model.warm_decode_tok_s ?? 0;
+        finiteNumber(model.avg_generation_tps) ??
+        finiteNumber(model.warm_decode_tok_s) ??
+        0;
       const warmPrefill =
-        model.avg_prefill_tps ?? model.warm_prefill_tok_s ?? 0;
+        finiteNumber(model.avg_prefill_tps) ??
+        finiteNumber(model.warm_prefill_tok_s) ??
+        0;
       const existing = byId.get(model.id);
       if (existing) {
         byId.set(model.id, {
           ...existing,
           engine:
-            model.engine &&
+            modelEngine &&
             (!existing.engine ||
               normalizeEngineToken(existing.engine) === "local")
-              ? model.engine
+              ? modelEngine
               : existing.engine,
           executionTier: "local",
-          name: model.name || existing.name,
+          name: modelName ?? existing.name,
           decodeTokS:
             existing.decodeTokS > 0 ? existing.decodeTokS : warmDecode,
           prefillTokS:
@@ -209,8 +241,8 @@ export function ModelPerfComparisonPanel({
       } else if (warmDecode > 0 || warmPrefill > 0) {
         byId.set(model.id, {
           id: model.id,
-          name: model.name || model.id,
-          engine: model.engine || "",
+          name: modelName ?? model.id,
+          engine: modelEngine,
           executionTier: "local",
           prefillTokS: warmPrefill,
           decodeTokS: warmDecode,
@@ -226,9 +258,9 @@ export function ModelPerfComparisonPanel({
       (a, b) =>
         b.requestCount - a.requestCount ||
         b.decodeTokS - a.decodeTokS ||
-        a.name.localeCompare(b.name),
+        asString(a.name).localeCompare(asString(b.name)),
     );
-  }, [inference.loaded_models, rollupQuery.data?.models]);
+  }, [loadedModelsInput, rollupQuery.data?.models]);
 
   const localRows = useMemo(
     () => rows.filter((row) => row.executionTier === "local"),
@@ -239,8 +271,10 @@ export function ModelPerfComparisonPanel({
     [rows],
   );
 
-  const decodeCeiling = inference.theoretical_decode_ceiling_tok_s ?? null;
-  const theoreticalBw = hardware.bandwidth.theoretical_gb_s;
+  const decodeCeiling = finiteNumber(
+    inference?.theoretical_decode_ceiling_tok_s,
+  );
+  const theoreticalBw = finiteNumber(hardware?.bandwidth?.theoretical_gb_s);
 
   return (
     <section
@@ -497,13 +531,10 @@ function PerfModelRowList({
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                   <div
-                    className={cn(
-                      "h-full rounded-full transition-[width]",
-                      "duration-200 motion-reduce:transition-none",
-                    )}
+                    className={"ui-progress-fill"}
                     style={{
                       backgroundColor: "var(--telemetry-kv)",
-                      width: `${prefillPct}%`,
+                      transform: `scaleX(${prefillPct / 100})`,
                     }}
                   />
                 </div>
@@ -523,13 +554,10 @@ function PerfModelRowList({
                 </div>
                 <div className="relative h-1.5 w-full rounded-full bg-muted">
                   <div
-                    className={cn(
-                      "h-full rounded-full transition-[width]",
-                      "duration-200 motion-reduce:transition-none",
-                    )}
+                    className={"ui-progress-fill"}
                     style={{
                       backgroundColor: "var(--telemetry-weights)",
-                      width: `${decodePct}%`,
+                      transform: `scaleX(${decodePct / 100})`,
                     }}
                   />
                   {ceilingMarkerPct != null ? (

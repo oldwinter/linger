@@ -56,6 +56,7 @@ import type {
 } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubActorRef,
+  TeamHubLocalComputer,
   TeamHubMessage,
   TeamHubMessageDocumentSegment,
   TeamHubRoomRunRedeliverResult,
@@ -149,6 +150,7 @@ interface MessageTimelineProps {
   backgroundTasks?: readonly TenantRunningTask[];
   canLoadOlder: boolean;
   currentActorId?: string;
+  authorizationComputer?: TeamHubLocalComputer;
   /** Direct Room or Side Chat peer Agent whose primary color tints outgoing own bubbles. */
   directAgentPeer?: TeamHubActorRef;
   directPeerId?: string;
@@ -258,6 +260,7 @@ export function MessageTimeline({
   currentActorId,
   directAgentPeer,
   directPeerId,
+  authorizationComputer,
   documentTitles = EMPTY_LABELS,
   documentMetadata = EMPTY_DOCUMENT_METADATA,
   emptyState,
@@ -767,6 +770,9 @@ export function MessageTimeline({
         }
         actorDisplayNames={actorDisplayNames}
         authorComputerIdentity={agentComputerByActorId?.get(message.author.id)}
+        authorizationComputer={
+          message.author.id === directPeerId ? authorizationComputer : undefined
+        }
         currentActorId={currentActorId}
         directAgentPeer={directAgentPeer}
         documentTitles={referenceTitles}

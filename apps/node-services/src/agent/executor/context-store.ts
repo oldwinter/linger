@@ -3,7 +3,6 @@ import { createAgentLogger } from "../observability/agent-log.js";
 import type { ExecutionContextRef } from "./context-ref.js";
 import {
   encodeExecutionContextRef,
-  isMetaRoomChannel,
   type ContextCompactionState,
   type ContextTargetResidency,
   type EnsureExecutionContextResult,
@@ -933,8 +932,10 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
   } else if (roomKind !== undefined)
     throw new Error("Room kind is allowed only for a Meta Context");
   const roomChannel =
-    ref.kind === "meta" && isMetaRoomChannel(context.room_channel)
-      ? context.room_channel
+    ref.kind === "meta" && context.room_channel
+      ? context.room_channel.startsWith("plugin.")
+        ? { capabilities: context.room_channel_capabilities ?? ["text"] }
+        : context.room_channel
       : undefined;
   const {
     task_skills: taskSkills,

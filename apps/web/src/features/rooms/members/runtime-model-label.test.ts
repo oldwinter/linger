@@ -8,6 +8,18 @@ import { formatRuntimeModel, runtimeModelLabel } from "./runtime-model-label";
 afterEach(() => resetLanguageForTest());
 
 describe("runtimeModelLabel", () => {
+  it("hides the private provider suffix", () => {
+    expect(
+      runtimeModelLabel(
+        {
+          id: "localmodels-byok-studio/qwen",
+          label: "localmodels-byok-studio/qwen",
+        },
+        translate,
+      ),
+    ).not.toContain("localmodels-byok-studio");
+  });
+
   it("words TeamHub's stand-in default model by its id", async () => {
     await setLanguage("zh-CN");
     expect(
@@ -144,7 +156,7 @@ describe("runtimeModelLabel", () => {
     });
   });
 
-  it("names the independent Kit model and preserves its exact selector", () => {
+  it("names a self-hosted model and preserves its exact selector", () => {
     const id =
       "localmodels-lib-remote.bb0f486e89fdb36f9e33bfa4/spark-x2.6-4b-q4km:Q4_K_M";
     expect(
@@ -152,18 +164,50 @@ describe("runtimeModelLabel", () => {
     ).toMatchObject({
       isDefault: true,
       name: "Spark X2.6 4B",
-      subtitle: "Independent Kit · Q4_K_M",
+      subtitle: "Self-hosted model · Q4_K_M",
       rawId: id,
     });
-    const plain = "localmodels-lib-remote.abc/model-7b";
+    for (const provider of [
+      "localmodels-lib-remote.abc",
+      "localmodels-byok-abc",
+    ]) {
+      const plain = provider + "/model-7b";
+      expect(
+        formatRuntimeModel({ id: plain, label: plain }, translate),
+      ).toMatchObject({
+        name: "Model 7B",
+        subtitle: "Self-hosted model",
+        isDefault: false,
+        rawId: plain,
+      });
+    }
+  });
+
+  it("keeps the source out of the name and states it on the second line", () => {
+    const format = (id: string) =>
+      formatRuntimeModel({ id, label: id }, translate);
     expect(
-      formatRuntimeModel({ id: plain, label: plain }, translate),
+      format("localmodels-lib-remote.abc/local-qwen3.5-2b:Q4_K_M"),
     ).toMatchObject({
-      name: "Model 7B",
-      subtitle: "Independent Kit",
-      isDefault: false,
-      rawId: plain,
+      name: "Qwen 3.5 2B",
+      subtitle: "Self-hosted model · Q4_K_M",
+      rawId: "localmodels-lib-remote.abc/local-qwen3.5-2b:Q4_K_M",
     });
+    expect(format("localmodels-lib-qwen3-4b-q4_k_m")).toMatchObject({
+      name: "Qwen 3 4B",
+      subtitle: "Local · Q4_K_M",
+    });
+    // An imported file can be the same model as a downloaded one.
+    expect(format("localmodels-lib-local-qwen3-4b-q4_k_m")).toMatchObject({
+      name: "Qwen 3 4B",
+      subtitle: "Local · Imported · Q4_K_M",
+    });
+    expect(format("localmodels-byok/deepseek/deepseek-v4.1")).toMatchObject({
+      name: "DeepSeek V4.1",
+      subtitle: "BYOK · deepseek/deepseek-v4.1",
+    });
+    // The owner chose this name on an ordinary server.
+    expect(format("localmodels-byok-abc/local-lab").name).toBe("Local Lab");
   });
 
   it("extracts quantization from both underscore and real daemon hyphen-delimited localmodels-lib Pi IDs", async () => {

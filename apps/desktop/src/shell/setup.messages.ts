@@ -8,13 +8,12 @@ export const setupMessages = defineMessages("setup", {
   // The two-step welcome: a source, then its settings.
   welcomeTitle: "Welcome to LingerX",
   chooseTitle: "Create your first agent",
-  standaloneGatewayTitle:
-    "Start as Local Model Gateway (No database or account)",
+  standaloneGatewayTitle: "Start the local model gateway only",
   standaloneGatewayDesc:
-    "Instant launch · Zero local database · Upgrade to full LingerX anytime",
+    "No account or workspace needed. You can set up full LingerX later.",
   standaloneGatewayStarting: "Starting Local Model Gateway…",
   standaloneUpgradeBanner:
-    "Upgrading from Standalone Gateway · Downloaded models, gateway port, and API key will be kept.",
+    "Setting up full LingerX. Your downloaded models, gateway port and API key will stay the same.",
   gettingReady: "Getting ready",
   sourceLocalAbout: "Running AI models on this device",
   sourceLocalAboutModel: "{model} · On this computer",

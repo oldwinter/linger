@@ -49,7 +49,7 @@ func (m *Manager) checkoutAgentBrowser(ctx context.Context, op *operation, nb *n
 		m.agentBrowserSessions = map[string]*agentBrowserSession{}
 	}
 	existing := m.agentBrowserSessions[key]
-	if existing != nil && !existing.inUse && existing.browser == nb && !existing.client.closed() && !existing.proxy.isUnknown() {
+	if existing != nil && !existing.inUse && existing.browser == nb && existing.client.reusable() && !existing.proxy.isUnknown() {
 		existing.inUse = true
 		existing.idleGen++
 		if existing.idle != nil {
@@ -147,7 +147,7 @@ func (m *Manager) releaseAgentBrowser(session *agentBrowserSession, healthy bool
 		default:
 		}
 	}
-	if healthy && (session.client == nil || session.client.closed() || session.proxy.isUnknown()) {
+	if healthy && (!session.client.reusable() || session.proxy.isUnknown()) {
 		healthy = false
 	}
 	m.mu.Lock()

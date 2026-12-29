@@ -67,6 +67,8 @@ type RuntimeMonitorOptions struct {
 	// example after a local model load changed Pi's model list. The request
 	// waits while FullRefreshAllowed is false.
 	Refresh <-chan struct{}
+	// Reshape publishes a changed overlay without rediscovering unrelated runtimes.
+	Reshape <-chan struct{}
 	// RefreshRuntime asks for an immediate targeted re-probe of the named
 	// Runtime type (for example after a live operation fails with
 	// authentication_required), bypassing ready-state throttling and backoff.
@@ -174,9 +176,11 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			options.CatalogLKGCache.SaveFromDiagnostic(*agy)
 		}
 	}
-	published := shape(current)
+	var published DiscoveryResult
 	if options.InitialPublished != nil {
 		published = *options.InitialPublished
+	} else {
+		published = shape(current)
 	}
 	antigravityTracker := newAntigravityMonitorTracker(current.Diagnostics)
 	activeDiscovery := resolveDiscovery()
@@ -296,18 +300,18 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		if options.RefreshAllowed == nil || options.RefreshAllowed() {
 			targeted := activeDiscovery
 			targeted.Runtimes = slices.Clone(options.BackfillRuntimes)
+			backfillAntigravityFP := localworkspace.AntigravityAuthFingerprint(activeDiscovery.Environment)
 			probeStarted := time.Now()
 			found, err := discover(ctx, targeted, false)
 			if err != nil {
 				if ctx.Err() != nil {
 					return context.Cause(ctx)
 				}
-				if options.OnError != nil {
-					options.OnError(err)
-					requested = true
-				} else {
+				if options.OnError == nil {
 					return err
 				}
+				options.OnError(err)
+				requested = true
 			} else {
 				now := time.Now()
 				updateBackoffForDiagnosticsWithLKG(backoff, current, published, found.Diagnostics, options.BackfillRuntimes, false, probeStarted, now, options.RefreshInterval, stabilityWindow, options.CatalogLKGCache != nil)
@@ -332,6 +336,9 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 				} else {
 					antigravityTracker.recordPublishOutcome(backfillFresh, nil)
 					current, published = merged, shaped
+					if slices.Contains(options.BackfillRuntimes, "antigravity") && antigravityResultConclusive(found) {
+						lastAntigravityAuthFingerprint = backfillAntigravityFP
+					}
 					if fp, ok, inc := observeAntigravityCred(current.Diagnostics, activeDiscovery); !inc {
 						prevAntigravityCred, hasPrevAntigravityCred = fp, ok
 					}
@@ -354,6 +361,22 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 		case <-ticker.C:
 			tick++
 			isTick = true
+		case <-options.Reshape:
+			if options.RefreshAllowed != nil && !options.RefreshAllowed() {
+				continue
+			}
+			shaped := shape(current)
+			if !sameRuntimeDiagnostics(published.Diagnostics, shaped.Diagnostics) || !reflect.DeepEqual(published.PluginInventory, shaped.PluginInventory) {
+				if err := options.OnChanged(shaped); err != nil {
+					if options.OnError == nil {
+						return err
+					}
+					options.OnError(err)
+					continue
+				}
+				published = shaped
+			}
+			continue
 		case <-options.Refresh:
 			requested = true
 		case kind := <-options.RefreshRuntime:
@@ -759,7 +782,8 @@ func MonitorRuntimeDiagnostics(ctx context.Context, options RuntimeMonitorOption
 			continue
 		}
 		shaped := shape(next)
-		if shouldSkipUnchangedMonitorPublish(envChanged, catalogReconciled, antigravityCredChanged, observedConflict, forceAntigravityReconcile, published.Diagnostics, shaped.Diagnostics) {
+		if reflect.DeepEqual(published.PluginInventory, shaped.PluginInventory) &&
+			shouldSkipUnchangedMonitorPublish(envChanged, catalogReconciled, antigravityCredChanged, observedConflict, forceAntigravityReconcile, published.Diagnostics, shaped.Diagnostics) {
 			// Retain internal probe provenance even when the public status did not
 			// change; only this provenance permits a safe auth-only recovery.
 			current = next

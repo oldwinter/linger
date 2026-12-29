@@ -16,6 +16,7 @@ type fakeOMLXController struct {
 	sampleIdx    int
 	pollErr      error
 	pollCalls    atomic.Int32
+	pollBaseURL  string
 	abortCalls   atomic.Int32
 	abortBaseURL string
 	abortServed  string
@@ -24,10 +25,11 @@ type fakeOMLXController struct {
 	abortDone    chan struct{}
 }
 
-func (f *fakeOMLXController) PollPrefill(_ context.Context, _, requestID string) (OMLXPrefillSample, bool, error) {
+func (f *fakeOMLXController) PollPrefill(_ context.Context, baseURL, requestID string) (OMLXPrefillSample, bool, error) {
 	f.pollCalls.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.pollBaseURL = baseURL
 	if f.pollErr != nil {
 		return OMLXPrefillSample{}, false, f.pollErr
 	}
@@ -504,4 +506,83 @@ func TestPiTurnOMLXStaleEndedDoesNotStopNewerPrefillPoll(t *testing.T) {
 
 	turn.clearActiveOMLXRequest()
 	turn.stopAndWaitOMLXPrefillPoll()
+}
+
+func TestPiTurnOMLXPreservesMountedPublishedBaseURL(t *testing.T) {
+	origInterval := omlxPrefillPollInterval
+	origTimeout := omlxPrefillPollRequestTimeout
+	omlxPrefillPollInterval = 10 * time.Millisecond
+	omlxPrefillPollRequestTimeout = 100 * time.Millisecond
+	t.Cleanup(func() {
+		omlxPrefillPollInterval = origInterval
+		omlxPrefillPollRequestTimeout = origTimeout
+	})
+
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+	}{
+		{name: "root_v1", baseURL: "http://127.0.0.1:8000/v1"},
+		{name: "mounted_custom_v1", baseURL: "http://127.0.0.1:8000/custom/v1/v1"},
+		{name: "mounted_custom_V1", baseURL: "http://127.0.0.1:8000/custom/V1/v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := &fakeOMLXController{
+				samples: []OMLXPrefillSample{
+					{RequestID: "req-mount-1", Processed: 250, Total: 1000, Speed: 850, Phase: "prefill"},
+				},
+				abortDone: make(chan struct{}),
+			}
+			turn := newTestPiTurn(t)
+			turn.localEngine = "omlx"
+			turn.omlxController = ctrl
+			turn.omlxPrefillEnabled = true
+			turn.mu.Lock()
+			turn.active = true
+			turn.prefillPending = true
+			turn.mu.Unlock()
+
+			payload, _ := json.Marshal(piOMLXRequestMeta{
+				State:     "started",
+				RequestID: "req-mount-1",
+				Model:     "Qwen3.5-9B",
+				BaseURL:   tc.baseURL,
+			})
+			turn.observeOMLXRequest(string(payload))
+
+			deadline := time.After(2 * time.Second)
+			gotProgress := false
+			for !gotProgress {
+				select {
+				case ev := <-turn.events:
+					if ev.Kind == EventPrefillProgress && ev.PrefillProgress != nil {
+						gotProgress = true
+					}
+				case <-deadline:
+					t.Fatalf("%s: timed out waiting for prefill progress", tc.name)
+				}
+			}
+
+			turn.cancel()
+			turn.abortActiveOMLXRequest()
+			turn.stopAndWaitOMLXPrefillPoll()
+
+			select {
+			case <-ctrl.abortDone:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: timed out waiting for abort", tc.name)
+			}
+
+			ctrl.mu.Lock()
+			gotPollBase := ctrl.pollBaseURL
+			gotAbortBase := ctrl.abortBaseURL
+			ctrl.mu.Unlock()
+			if gotPollBase != tc.baseURL {
+				t.Fatalf("%s: PollPrefill baseURL = %q, want %q", tc.name, gotPollBase, tc.baseURL)
+			}
+			if gotAbortBase != tc.baseURL {
+				t.Fatalf("%s: AbortRequest baseURL = %q, want %q", tc.name, gotAbortBase, tc.baseURL)
+			}
+		})
+	}
 }

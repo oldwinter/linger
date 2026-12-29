@@ -1102,9 +1102,11 @@ export async function sendTextWithRetry(
   auth?: OutboundSendAuth,
   beforePhysicalSend?: OutboundBeforePhysicalSendHook,
   disarmPhysicalSend?: OutboundDisarmPhysicalSendHook,
+  deliveryPart?: string,
 ): Promise<SendOutcome> {
   const beforeAttempt = makeBeforeAttemptCheck(runner, auth);
   const payload = {
+    ...(deliveryPart ? { deliveryPart } : {}),
     text,
     roomSeq,
     ...(teamHubMessageId ? { teamHubMessageId } : {}),
@@ -1244,7 +1246,10 @@ export async function deliverDocument(
   const downloaded = await ctx.teamHub.downloadDocument(
     runner.bindingId,
     documentId,
-    MAX_OUTBOUND_DOCUMENT_BYTES,
+    Math.min(
+      MAX_OUTBOUND_DOCUMENT_BYTES,
+      runner.adapter.capabilities.maxMediaBytes ?? Infinity,
+    ),
     runner.signal,
   );
   if (!(await verifyRunnerAuthorized(runner, ctx, eventRoomId))) {
@@ -1268,12 +1273,21 @@ export async function deliverDocument(
   );
   const mediaType = rawMediaType || (markdown ? "text/markdown" : undefined);
 
+  const allowed = runner.adapter.capabilities.media;
+  if (
+    allowed &&
+    !allowed.includes(mediaType?.startsWith("image/") ? "image" : "file")
+  ) {
+    return { delivered: false };
+  }
+
   const outcome = await sendMediaWithRetry(
     runner,
     {
       filename,
       ...(mediaType ? { mediaType } : {}),
       bytes: downloaded.bytes,
+      deliveryPart: "media:" + documentId,
       roomSeq,
       ...(teamHubMessageId ? { teamHubMessageId } : {}),
       ...(runner.signal ? { signal: runner.signal } : {}),

@@ -109,7 +109,7 @@ func TestRuntimeInventoryReconcilesAntigravityOnFreshProbeWithoutStaleBroadcastL
 	}
 
 	controller := &controlController{daemon: localDaemon, diagnostics: initialResult.Diagnostics}
-	inventory, err := newRuntimeInventory(computer, rejected, initialRuntimes, initialResult.Diagnostics, 10)
+	inventory, err := newRuntimeInventory(computer, rejected, initialRuntimes, initialResult, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

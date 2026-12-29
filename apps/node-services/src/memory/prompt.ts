@@ -1,8 +1,11 @@
 import { weeklySourceCatalog } from "./report-source-references.js";
 import { weeklyReportSchema } from "./weekly-report.js";
-import fs from "node:fs/promises";
 import path from "node:path";
-import { writeAtomicJsonFile, writeTextFile } from "./fs-utils.js";
+import {
+  readSafeTextFile,
+  writeAtomicJsonFile,
+  writeTextFile,
+} from "./fs-utils.js";
 import { weeklyUpdateDir, type CliOptions } from "./options.js";
 import { promptRoot } from "./paths.js";
 import {
@@ -123,9 +126,9 @@ async function renderWeeklyPrompt(
   >,
 ): Promise<{ instructions: string; input: string; prompt: string }> {
   const template = (
-    await fs.readFile(
+    await readSafeTextFile(
       path.join(promptRoot, "sync", "weekly", "weekly-user.md"),
-      "utf8",
+      { rootDir: promptRoot },
     )
   ).trim();
   const instructions = `${template}\n\n${renderSyncPolicyBoundary("weekly")}`;

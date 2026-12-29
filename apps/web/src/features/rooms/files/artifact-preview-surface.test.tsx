@@ -169,3 +169,207 @@ describe("ArtifactPreviewSurface sidebar diff toolbar layout", () => {
     expect(screen.getByText("v2\uff08\u5f53\u524d\uff09")).toBeVisible();
   });
 });
+
+async function createSidebarHtmlFixture(options?: { multiVersion?: boolean }) {
+  const runtime = createDocumentTestRuntime();
+  const v1Html =
+    "<!doctype html><html><body><h1>Prototype v1</h1><p>Initial draft</p></body></html>";
+  const v1File = new File([v1Html], "prototype.html", {
+    type: "text/html",
+  });
+  const baseDoc = await seedRoomUpload(runtime, "doc-sidebar-html", {
+    file: v1File,
+    representationFormat: "html",
+  });
+  const v1Id = baseDoc.current_version!.id;
+  const v1 = runtime.seed.documentVersions.get(v1Id)!;
+
+  if (!options?.multiVersion) {
+    return { doc: baseDoc, runtime, versionId: v1.id };
+  }
+
+  const v2Html =
+    "<!doctype html><html><body><h1>Prototype v2</h1><p>Refined layout</p></body></html>";
+  const v2Blob = new Blob([v2Html], { type: "text/html" });
+  const v2: TeamHubDocumentVersion = {
+    created_at: "2026-12-27T12:00:00Z",
+    created_by: v1.created_by,
+    document_id: baseDoc.id,
+    filename: "prototype.html",
+    id: "version-doc-sidebar-html-v2",
+    media_type: "text/html",
+    representation_format: "html",
+    sha256: await digestBlobSha256(v2Blob),
+    size_bytes: v2Blob.size,
+    source: "ordinary_upload",
+    version_number: 2,
+  };
+  runtime.seed.documentVersions.set(v2.id, v2);
+  runtime.seed.documentVersionContents.set(v2.id, v2Blob);
+
+  const updatedDoc: TeamHubDocument = {
+    ...baseDoc,
+    capabilities: { ...baseDoc.capabilities, write: true },
+    current_version: {
+      id: v2.id,
+      sha256: v2.sha256,
+      version_number: v2.version_number,
+    },
+    format: "html",
+    status: "active",
+  };
+
+  return { doc: updatedDoc, runtime, versionId: v2.id };
+}
+
+describe("ArtifactPreviewSurface sidebar HTML workbench docked layout", () => {
+  beforeEach(() => {
+    clearArtifactLastViewedStorage();
+    resetLanguageForTest();
+  });
+
+  afterEach(() => {
+    clearArtifactLastViewedStorage();
+    resetLanguageForTest();
+    vi.restoreAllMocks();
+  });
+
+  it("docks sidebar artifact actions in-flow above HtmlArtifactWorkbench for single-version HTML previews with zero duplicate controls", async () => {
+    const { doc, runtime, versionId } = await createSidebarHtmlFixture();
+
+    render(
+      <StrictMode>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface
+            document={doc}
+            node={doc}
+            openDocumentHref="/t/ten-1/library/doc-sidebar-html"
+            variant="sidebar"
+            versionId={versionId}
+          />
+        </TeamHubRuntimeProvider>
+      </StrictMode>,
+    );
+
+    const workbench = await screen.findByTestId("html-artifact-workbench");
+    const toolbar = screen.getByRole("toolbar");
+    const dockedActions = screen.getByTestId("artifact-sidebar-actions");
+
+    expect(dockedActions).toHaveAttribute("data-layout", "docked");
+    expect(dockedActions.className).not.toContain("absolute");
+    expect(dockedActions.className).not.toContain("right-2");
+    expect(dockedActions.className).not.toContain("top-2");
+
+    // Docked utility strip precedes the HTML workbench toolbar in document flow.
+    expect(
+      dockedActions.compareDocumentPosition(workbench) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      dockedActions.compareDocumentPosition(toolbar) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // No duplicate top-bar controls across docked actions and WorkbenchToolbar.
+    expect(screen.getAllByTestId("artifact-export-trigger")).toHaveLength(1);
+    expect(screen.getAllByRole("link", { name: "Open document" })).toHaveLength(
+      1,
+    );
+    expect(
+      screen.getAllByRole("button", { name: "Download prototype.html" }),
+    ).toHaveLength(1);
+    expect(screen.queryByTestId("artifact-mode-diff")).toBeNull();
+
+    // WorkbenchToolbar mode toggle remains directly interactive.
+    const annotateButton = screen.getByTestId("html-workbench-mode-annotate");
+    fireEvent.click(annotateButton);
+    expect(annotateButton).toHaveAttribute("aria-checked", "true");
+    expect(workbench).toHaveAttribute("data-html-workbench-mode", "annotate");
+  });
+
+  it("keeps sidebar actions docked across HTML preview and Before/After diff transitions", async () => {
+    const { doc, runtime, versionId } = await createSidebarHtmlFixture({
+      multiVersion: true,
+    });
+
+    render(
+      <StrictMode>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface
+            document={doc}
+            node={doc}
+            openDocumentHref="/t/ten-1/library/doc-sidebar-html"
+            variant="sidebar"
+            versionId={versionId}
+          />
+        </TeamHubRuntimeProvider>
+      </StrictMode>,
+    );
+
+    const workbench = await screen.findByTestId("html-artifact-workbench");
+    const dockedActions = screen.getByTestId("artifact-sidebar-actions");
+    expect(dockedActions).toHaveAttribute("data-layout", "docked");
+    expect(dockedActions.className).not.toContain("absolute");
+    expect(
+      dockedActions.compareDocumentPosition(workbench) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const previewTab = screen.getByTestId("artifact-mode-preview");
+    const diffTab = screen.getByTestId("artifact-mode-diff");
+    expect(previewTab).toHaveAttribute("aria-pressed", "true");
+    expect(diffTab).toHaveAttribute("aria-pressed", "false");
+
+    // Switch to diff mode: stays docked in-flow above the diff view.
+    fireEvent.click(diffTab);
+    const diffView = await screen.findByTestId("artifact-diff-view");
+    expect(diffView).toBeVisible();
+    expect(screen.getByTestId("artifact-sidebar-actions")).toHaveAttribute(
+      "data-layout",
+      "docked",
+    );
+
+    // Return to HTML preview: stays docked above HtmlArtifactWorkbench (never floating).
+    fireEvent.click(screen.getByTestId("artifact-mode-preview"));
+    const restoredWorkbench = await screen.findByTestId(
+      "html-artifact-workbench",
+    );
+    const restoredActions = screen.getByTestId("artifact-sidebar-actions");
+    expect(restoredActions).toHaveAttribute("data-layout", "docked");
+    expect(restoredActions.className).not.toContain("absolute");
+    expect(
+      restoredActions.compareDocumentPosition(restoredWorkbench) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("renders docked HTML sidebar actions cleanly in zh-CN alongside WorkbenchToolbar", async () => {
+    await setLanguage("zh-CN");
+    const { doc, runtime, versionId } = await createSidebarHtmlFixture({
+      multiVersion: true,
+    });
+
+    render(
+      <StrictMode>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ArtifactPreviewSurface
+            document={doc}
+            node={doc}
+            variant="sidebar"
+            versionId={versionId}
+          />
+        </TeamHubRuntimeProvider>
+      </StrictMode>,
+    );
+
+    const workbench = await screen.findByTestId("html-artifact-workbench");
+    const dockedActions = screen.getByTestId("artifact-sidebar-actions");
+    expect(dockedActions).toHaveAttribute("data-layout", "docked");
+    expect(dockedActions.className).not.toContain("absolute");
+    expect(
+      dockedActions.compareDocumentPosition(workbench) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.getByTestId("html-workbench-mode-annotate")).toBeVisible();
+  });
+});

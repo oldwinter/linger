@@ -72,7 +72,8 @@ export function CompanionConflictDialog({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!busy}
+      closeDisabled={busy}
+      closeOnBackdrop
       description={t(m.conflictDialogDescription, {
         path: conflict.source_path,
       })}
@@ -152,9 +153,7 @@ export function CompanionConflictDialog({
           </div>
         </div>
       }
-      onClose={() => {
-        if (!busy) onClose();
-      }}
+      onClose={onClose}
       size="xl"
       title={t(m.conflictDialogTitle)}
     >
