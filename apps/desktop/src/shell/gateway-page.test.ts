@@ -5450,5 +5450,452 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       expect(gwBanner.textContent).toBe("PORT_IN_USE");
       realBridge.dispose();
     });
+
+    it("revalidates secret generation inside the clipboard queue across all 8 3-operation R3 queue modes while keeping placeholder snippets independent (R3 P2-A)", async () => {
+      type R4QueueMode =
+        | "language"
+        | "reject-first"
+        | "hide"
+        | "no-value"
+        | "snippet"
+        | "control"
+        | "reject-new"
+        | "hide-new";
+
+      const clickUserButton = async (btn: FakeElement): Promise<void> => {
+        if (btn.disabled) return;
+        await btn.dispatch("click");
+      };
+
+      const expectedByMode: Record<
+        R4QueueMode,
+        {
+          preView: [string, string, boolean, boolean];
+          submitted: string[];
+          committed: string[];
+          toasts: string[];
+          postView: [string, string, boolean, boolean];
+        }
+      > = {
+        language: {
+          preView: [
+            "sk-lx-****1234",
+            zhCN.gatewayConsole.actionReveal,
+            false,
+            false,
+          ],
+          submitted: ["url"],
+          committed: ["url"],
+          toasts: [zhCN.gatewayConsole.toastCopied],
+          postView: [
+            "sk-lx-****1234",
+            zhCN.gatewayConsole.actionReveal,
+            false,
+            false,
+          ],
+        },
+        "reject-first": {
+          preView: [
+            "sk-lx-****1234",
+            zhCN.gatewayConsole.actionReveal,
+            false,
+            false,
+          ],
+          submitted: ["url"],
+          committed: [],
+          toasts: [zhCN.gatewayConsole.toastCopyFailed],
+          postView: [
+            "sk-lx-****1234",
+            zhCN.gatewayConsole.actionReveal,
+            false,
+            false,
+          ],
+        },
+        hide: {
+          preView: ["sk-lx-****1234", "Reveal", false, false],
+          submitted: ["url"],
+          committed: ["url"],
+          toasts: ["Copied to clipboard."],
+          postView: ["sk-lx-****1234", "Reveal", false, false],
+        },
+        "no-value": {
+          preView: ["sk-lx-****1234", "Reveal", false, false],
+          submitted: ["url"],
+          committed: ["url"],
+          toasts: ["API key rotated.", "Copied to clipboard."],
+          postView: ["sk-lx-****1234", "Reveal", false, false],
+        },
+        snippet: {
+          preView: [
+            "sk-lx-****1234",
+            zhCN.gatewayConsole.actionReveal,
+            false,
+            false,
+          ],
+          submitted: ["url"],
+          committed: ["url"],
+          toasts: [zhCN.gatewayConsole.toastCopied],
+          postView: [
+            "sk-lx-****1234",
+            zhCN.gatewayConsole.actionReveal,
+            false,
+            false,
+          ],
+        },
+        control: {
+          preView: ["sk-lx-fresh-new", "Hide", false, true],
+          submitted: ["url", "new"],
+          committed: ["url", "new"],
+          toasts: ["Copied to clipboard.", "Copied to clipboard."],
+          postView: ["sk-lx-fresh-new", "Hide", false, false],
+        },
+        "reject-new": {
+          preView: ["sk-lx-fresh-new", "Hide", false, true],
+          submitted: ["url", "new"],
+          committed: ["url"],
+          toasts: ["Copied to clipboard.", "API key rotated."],
+          postView: ["sk-lx-fresh-new", "Hide", false, false],
+        },
+        "hide-new": {
+          preView: ["sk-lx-****1234", "Reveal", true, true],
+          submitted: ["url"],
+          committed: ["url"],
+          toasts: ["Copied to clipboard."],
+          postView: ["sk-lx-****1234", "Reveal", false, false],
+        },
+      };
+
+      const modes: R4QueueMode[] = [
+        "language",
+        "reject-first",
+        "hide",
+        "no-value",
+        "snippet",
+        "control",
+        "reject-new",
+        "hide-new",
+      ];
+
+      for (const mode of modes) {
+        const urlWrite = createDeferred<boolean>();
+        const readOld = createDeferred<unknown>();
+        const rotateCall = createDeferred<unknown>();
+        const submitted: string[] = [];
+        const committed: string[] = [];
+
+        const mounted = await mountGatewayConsoleScript({
+          waitForBootstrap: true,
+          clipboardWriteText: async (text) => {
+            const tag = text.startsWith("http://")
+              ? "url"
+              : text.includes('="sk-lx-stale-old"')
+                ? "snippet-old"
+                : text === "sk-lx-stale-old"
+                  ? "old"
+                  : text === "sk-lx-fresh-new"
+                    ? "new"
+                    : text;
+            submitted.push(tag);
+            if (tag === "url") {
+              const ok = await urlWrite.promise;
+              if (ok) committed.push(tag);
+              return ok;
+            }
+            if (mode === "reject-new" && tag === "new") {
+              throw new Error("busy");
+            }
+            committed.push(tag);
+            return true;
+          },
+          unifiedGatewayOverrides: {
+            getSecret: () => readOld.promise,
+            rotateKey: () => rotateCall.promise,
+          },
+        });
+
+        const toast = mounted.byId.get("toast")!;
+        const toasts: string[] = [];
+        let curToast = toast.textContent;
+        Object.defineProperty(toast, "textContent", {
+          get: () => curToast,
+          set: (val: string) => {
+            curToast = val;
+            toasts.push(val);
+          },
+        });
+
+        const displayEl = mounted.byId.get("api-key-display")!;
+        const revealBtn = mounted.byId.get("btn-reveal-key")!;
+        const resetBtn = mounted.byId.get("btn-reset-key")!;
+        const view = (): [string, string, boolean, boolean] => [
+          displayEl.textContent,
+          revealBtn.textContent,
+          revealBtn.disabled,
+          resetBtn.disabled,
+        ];
+
+        const endpointCopyBtn = mounted.byId
+          .get("endpoint-list")!
+          .children[0]?.children.find((child) => child.tagName === "BUTTON");
+        expect(endpointCopyBtn, `${mode} endpoint copy button`).toBeDefined();
+
+        const endpointCopyTask = clickUserButton(endpointCopyBtn!);
+        await flushMicrotasks();
+        expect(submitted, `${mode} initial url submit`).toEqual(["url"]);
+
+        readOld.resolve({
+          ok: true,
+          data: { apiKey: "sk-lx-stale-old", keyVersion: 1 },
+        });
+
+        let queuedSecretTask: Promise<void> = Promise.resolve();
+        if (mode === "hide") {
+          await clickUserButton(revealBtn);
+          await flushMicrotasks();
+        }
+        if (mode === "snippet") {
+          await clickUserButton(mounted.byId.get("btn-open-docs")!);
+          await clickUserButton(mounted.byId.get("btn-docs-reveal-key")!);
+          await flushMicrotasks();
+          queuedSecretTask = clickUserButton(
+            mounted.byId.get("btn-docs-copy")!,
+          );
+          await flushMicrotasks();
+          await clickUserButton(mounted.byId.get("btn-close-docs")!);
+        } else if (mode !== "hide-new") {
+          queuedSecretTask = clickUserButton(mounted.byId.get("btn-copy-key")!);
+          await flushMicrotasks();
+        }
+
+        await clickUserButton(resetBtn);
+        const rotateTask = clickUserButton(
+          mounted.byId.get("btn-confirm-reset-key")!,
+        );
+        await flushMicrotasks();
+
+        if (mode === "hide") {
+          expect(
+            revealBtn.disabled,
+            "hide mode Hide enabled during reset",
+          ).toBe(false);
+          await clickUserButton(revealBtn);
+          await flushMicrotasks();
+        }
+        if (
+          mode === "language" ||
+          mode === "reject-first" ||
+          mode === "snippet"
+        ) {
+          await mounted.navItems.get("settings")!.dispatch("click");
+          mounted.emitLanguageChanged("zh-CN");
+          await flushMicrotasks();
+        }
+
+        rotateCall.resolve(
+          mode === "no-value"
+            ? { ok: true, data: {} }
+            : {
+                ok: true,
+                data: { apiKey: "sk-lx-fresh-new", keyVersion: 2 },
+              },
+        );
+        await flushMicrotasks(12);
+
+        if (mode === "hide-new") {
+          expect(
+            [revealBtn.textContent, revealBtn.disabled],
+            "hide-new Hide enabled while new key is queued",
+          ).toEqual(["Hide", false]);
+          await clickUserButton(revealBtn);
+          await flushMicrotasks();
+        }
+
+        const expected = expectedByMode[mode];
+        const preView = view();
+        const atRelease = [...submitted];
+        expect(preView, `${mode} pre-release view`).toEqual(expected.preView);
+        expect(atRelease, `${mode} submitted before url release`).toEqual([
+          "url",
+        ]);
+
+        if (mode === "reject-first") {
+          urlWrite.reject(new Error("busy"));
+        } else {
+          urlWrite.resolve(true);
+        }
+
+        await Promise.allSettled([
+          endpointCopyTask,
+          queuedSecretTask,
+          rotateTask,
+        ]);
+        await flushMicrotasks(16);
+
+        expect(resetBtn.disabled, `${mode} reset unlocked`).toBe(false);
+        expect(submitted, `${mode} submitted after drain`).toEqual(
+          expected.submitted,
+        );
+        expect(committed, `${mode} committed after drain`).toEqual(
+          expected.committed,
+        );
+        expect(toasts, `${mode} toasts`).toEqual(expected.toasts);
+        expect(toasts.length, `${mode} toast count`).toBe(
+          expected.toasts.length,
+        );
+        expect(view(), `${mode} post-drain view`).toEqual(expected.postView);
+      }
+
+      // Placeholder-only Docs snippet remains independent of secretEpoch / docsModalEpoch across rotation.
+      const placeholderUrlWrite = createDeferred<boolean>();
+      const placeholderSubmitted: string[] = [];
+      const placeholderCommitted: string[] = [];
+      const placeholderMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        clipboardWriteText: async (text) => {
+          const tag = text.startsWith("http://")
+            ? "url"
+            : text.includes("sk-lx-YOUR_API_KEY")
+              ? "snippet-placeholder"
+              : text === "sk-lx-rotated-after-placeholder"
+                ? "new"
+                : text;
+          placeholderSubmitted.push(tag);
+          if (tag === "url") {
+            const ok = await placeholderUrlWrite.promise;
+            if (ok) placeholderCommitted.push(tag);
+            return ok;
+          }
+          placeholderCommitted.push(tag);
+          return true;
+        },
+        unifiedGatewayOverrides: {
+          rotateKey: async () => ({
+            ok: true,
+            data: { apiKey: "sk-lx-rotated-after-placeholder" },
+          }),
+        },
+      });
+      const placeholderEndpointBtn = placeholderMounted.byId
+        .get("endpoint-list")!
+        .children[0]?.children.find((child) => child.tagName === "BUTTON");
+      const placeholderUrlTask = clickUserButton(placeholderEndpointBtn!);
+      await flushMicrotasks();
+
+      await clickUserButton(placeholderMounted.byId.get("btn-open-docs")!);
+      const placeholderDocsCopyTask = clickUserButton(
+        placeholderMounted.byId.get("btn-docs-copy")!,
+      );
+      await flushMicrotasks();
+      await clickUserButton(placeholderMounted.byId.get("btn-close-docs")!);
+
+      await clickUserButton(placeholderMounted.byId.get("btn-reset-key")!);
+      const placeholderRotateTask = clickUserButton(
+        placeholderMounted.byId.get("btn-confirm-reset-key")!,
+      );
+      await flushMicrotasks(12);
+      expect(placeholderSubmitted).toEqual(["url"]);
+
+      placeholderUrlWrite.resolve(true);
+      await Promise.allSettled([
+        placeholderUrlTask,
+        placeholderDocsCopyTask,
+        placeholderRotateTask,
+      ]);
+      await flushMicrotasks(16);
+      expect(placeholderSubmitted).toEqual([
+        "url",
+        "snippet-placeholder",
+        "new",
+      ]);
+      expect(placeholderCommitted).toEqual([
+        "url",
+        "snippet-placeholder",
+        "new",
+      ]);
+    });
+
+    it("keeps Hide enabled when a key is visible even while an obsolete reveal-key read is pending (R3 P3)", async () => {
+      const readOld = createDeferred<unknown>();
+      const rotateCall = createDeferred<unknown>();
+      let secretCallCount = 0;
+      const committed: string[] = [];
+
+      const clickUserButton = async (btn: FakeElement): Promise<void> => {
+        if (btn.disabled) return;
+        await btn.dispatch("click");
+      };
+
+      const mounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        clipboardWriteText: async (text) => {
+          committed.push(text);
+          return true;
+        },
+        unifiedGatewayOverrides: {
+          getSecret: () => {
+            secretCallCount += 1;
+            if (secretCallCount === 1) {
+              return readOld.promise;
+            }
+            return Promise.resolve({
+              ok: true,
+              data: { apiKey: "sk-lx-fresh-new", keyVersion: 2 },
+            });
+          },
+          rotateKey: () => rotateCall.promise,
+        },
+      });
+
+      const displayEl = mounted.byId.get("api-key-display")!;
+      const revealBtn = mounted.byId.get("btn-reveal-key")!;
+      const resetBtn = mounted.byId.get("btn-reset-key")!;
+      const view = (): [string, string, boolean, boolean] => [
+        displayEl.textContent,
+        revealBtn.textContent,
+        revealBtn.disabled,
+        resetBtn.disabled,
+      ];
+
+      const staleRevealTask = clickUserButton(revealBtn);
+      await flushMicrotasks();
+      expect(secretCallCount).toBe(1);
+      expect(revealBtn.disabled).toBe(true);
+
+      await clickUserButton(resetBtn);
+      const rotateTask = clickUserButton(
+        mounted.byId.get("btn-confirm-reset-key")!,
+      );
+      await flushMicrotasks();
+      rotateCall.resolve({
+        ok: true,
+        data: { apiKey: "sk-lx-fresh-new", keyVersion: 2 },
+      });
+      await rotateTask;
+      await flushMicrotasks();
+
+      // Rotation completed while readOld is still pending: Hide MUST be enabled.
+      expect(view()).toEqual(["sk-lx-fresh-new", "Hide", false, false]);
+      expect(committed).toEqual(["sk-lx-fresh-new"]);
+
+      // First click on Hide immediately masks the visible key even before readOld settles.
+      await clickUserButton(revealBtn);
+      await flushMicrotasks();
+      expect(view()).toEqual(["sk-lx-****1234", "Reveal", false, false]);
+
+      // Settling obsolete readOld keeps the key masked and Reveal enabled.
+      readOld.resolve({
+        ok: true,
+        data: { apiKey: "sk-lx-stale-old", keyVersion: 1 },
+      });
+      await staleRevealTask;
+      await flushMicrotasks();
+      expect(view()).toEqual(["sk-lx-****1234", "Reveal", false, false]);
+
+      // Subsequent Reveal click works normally.
+      await clickUserButton(revealBtn);
+      await flushMicrotasks();
+      expect(secretCallCount).toBe(2);
+      expect(view()).toEqual(["sk-lx-fresh-new", "Hide", false, false]);
+    });
   });
 });
