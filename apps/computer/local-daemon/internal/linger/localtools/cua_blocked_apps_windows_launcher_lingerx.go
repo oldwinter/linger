@@ -21,6 +21,7 @@ var windowsIndirectLauncherTokens = map[string]bool{
 	"comspec":                  true,
 	"commandprompt":            true,
 	"powershell":               true,
+	"powershell_ise":           true,
 	"powershellise":            true,
 	"windowspowershell":        true,
 	"pwsh":                     true,
@@ -143,20 +144,20 @@ func isWindowsComSpecToken(raw string) bool {
 	}
 	unescaped := stripWindowsShellEscapes(firstTok)
 	inner := strings.TrimRight(strings.ToLower(stripWindowsEnvVarWrapper(unescaped)), ". \t")
-	return normalizeWindowsAppToken(inner) == "comspec"
+	return inner == "comspec"
 }
 
-func normalizeWindowsLauncherBase(raw string) (base string, clean string) {
+func normalizeWindowsLauncherBase(raw string) string {
 	trimmed := strings.Trim(strings.TrimSpace(raw), `"'`)
 	if trimmed == "" {
-		return "", ""
+		return ""
 	}
 	firstTok := trimmed
 	if fields := tokenizeWindowsShellString(trimmed); len(fields) > 0 {
 		firstTok = fields[0]
 	}
 	unescaped := stripWindowsShellEscapes(firstTok)
-	base = strings.ToLower(permission.NormalizeWindowsAppPathBase(unescaped))
+	base := strings.ToLower(permission.NormalizeWindowsAppPathBase(unescaped))
 	if base == "" {
 		base = strings.ToLower(strings.Trim(unescaped, `"'`))
 	}
@@ -174,12 +175,40 @@ func normalizeWindowsLauncherBase(raw string) (base string, clean string) {
 			break
 		}
 	}
-	return base, normalizeWindowsAppToken(base)
+	return base
+}
+
+func matchesWindows83LauncherPrefix(base, prefix string) bool {
+	if len(base) > 8 || !strings.HasSuffix(prefix, "~") {
+		return false
+	}
+	prefStem := strings.TrimSuffix(prefix, "~")
+	if len(prefStem) != 6 {
+		return false
+	}
+	tilde := strings.IndexByte(base, '~')
+	if tilde < 5 || tilde+1 >= len(base) {
+		return false
+	}
+	head := base[:tilde]
+	digits := base[tilde+1:]
+	if len(head)+1+len(digits) != 8 {
+		return false
+	}
+	if digits[0] < '1' || digits[0] > '9' {
+		return false
+	}
+	for i := 1; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return head == prefStem[:len(head)]
 }
 
 func isWindowsSchtasksLauncher(raw string) bool {
-	base, clean := normalizeWindowsLauncherBase(raw)
-	return clean == "schtasks" || strings.HasPrefix(base, "schtas~")
+	base := normalizeWindowsLauncherBase(raw)
+	return base == "schtasks" || matchesWindows83LauncherPrefix(base, "schtas~")
 }
 
 func hasWindowsSchtasksUnsafeMeta(raw string) bool {
@@ -338,8 +367,8 @@ func isWindowsCmdLauncher(raw string) bool {
 	if isWindowsComSpecToken(raw) {
 		return true
 	}
-	_, clean := normalizeWindowsLauncherBase(raw)
-	return clean == "cmd" || clean == "commandprompt"
+	base := normalizeWindowsLauncherBase(raw)
+	return base == "cmd" || base == "commandprompt"
 }
 
 func isWindowsCmdWrapperSwitch(tok string) bool {
@@ -448,7 +477,7 @@ func isWindowsIndirectLauncher(raw string) bool {
 	if isWindowsComSpecToken(unescaped) {
 		return true
 	}
-	for _, candidate := range []string{firstTok, unescaped} {
+	for _, candidate := range []string{trimmed, firstTok, unescaped} {
 		if spec := resolveCanonicalWindowsAppSpec(candidate); spec != nil {
 			switch spec.canonicalName {
 			case "Command Prompt", "PowerShell", "File Explorer", "Windows Terminal":
@@ -456,19 +485,19 @@ func isWindowsIndirectLauncher(raw string) bool {
 			}
 		}
 	}
-	base, clean := normalizeWindowsLauncherBase(raw)
-	if windowsIndirectLauncherTokens[clean] {
+	base := normalizeWindowsLauncherBase(raw)
+	if windowsIndirectLauncherTokens[base] {
 		return true
 	}
 	for _, pref := range windowsIndirectLauncher83Prefixes {
-		if strings.HasPrefix(base, pref) {
+		if matchesWindows83LauncherPrefix(base, pref) {
 			return true
 		}
 	}
 	if strings.Contains(unescaped, "~") {
 		if longPath := strings.TrimSpace(windowsResolveLongPath(unescaped)); longPath != "" && !strings.EqualFold(longPath, unescaped) {
-			_, longClean := normalizeWindowsLauncherBase(longPath)
-			if windowsIndirectLauncherTokens[longClean] {
+			longBase := normalizeWindowsLauncherBase(longPath)
+			if windowsIndirectLauncherTokens[longBase] {
 				return true
 			}
 		}
@@ -761,6 +790,13 @@ func extractWindowsCommandArgCandidates(raw string, isIndirect bool, depth int) 
 		}
 		return out
 	}
+	if serviceExes, ok := parseReadOnlyWindowsServiceQueryCommand(rawTrimmed); ok {
+		var out []*permission.Desktop
+		for _, exe := range serviceExes {
+			out = append(out, windowsDesktopCandidatesFromResolvedPath(exe, true)...)
+		}
+		return out
+	}
 	trimmed := strings.Trim(rawTrimmed, `"'`)
 	if trimmed == "" {
 		return nil
@@ -880,6 +916,9 @@ func windowsDesktopCandidatesFromLaunchPayload(step map[string]any, launchRefs [
 	}
 	if !hasURLField {
 		if cands, ok := resolveReadOnlyWindowsSchtasksPayloadCandidates(items, launchRefs); ok {
+			return cands
+		}
+		if cands, ok := resolveReadOnlyWindowsServiceQueryPayloadCandidates(items, launchRefs); ok {
 			return cands
 		}
 	}

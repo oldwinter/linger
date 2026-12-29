@@ -2,6 +2,7 @@ package localtools
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -731,23 +732,50 @@ func (op *operation) resolveWindowsRunScriptBodyCandidatesDepth(ctx context.Cont
 			collectPartialOrString(payload, shellLike)
 			if launchLike && len(args) > 1 {
 				launchRefs := []string{payload}
+				if shellLike {
+					launchRefs = append(launchRefs, "cmd")
+				}
 				isIndirect := shellLike || isWindowsIndirectLauncher(payload)
+				var positionalStrings []any
+				flushPositionalStrings := func() {
+					if len(positionalStrings) == 0 {
+						return
+					}
+					out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"arguments": positionalStrings}, launchRefs)...)
+					positionalStrings = nil
+				}
 				for _, extra := range args[1:] {
 					if isUnresolvedJSValue(extra) {
+						flushPositionalStrings()
 						collectPartialOrString(extra, isIndirect)
 						p.sawDynamicRisk = true
 						continue
 					}
 					switch typed := extra.(type) {
 					case map[string]any:
+						flushPositionalStrings()
 						if payloadHasUnresolvedFields(typed, true, 0) {
 							p.sawDynamicRisk = true
 						}
 						if cleanedExtra, ok := sanitizeJSEvalValue(typed, 0).(map[string]any); ok {
-							out = append(out, op.collectWindowsStepCandidates("launch_app", cleanedExtra, 0)...)
-							out = append(out, windowsDesktopCandidatesFromLaunchPayload(cleanedExtra, launchRefs)...)
+							hasExplicitName := false
+							for k := range cleanedExtra {
+								if strings.EqualFold(strings.TrimSpace(k), "name") {
+									hasExplicitName = true
+									break
+								}
+							}
+							if !hasExplicitName {
+								merged := maps.Clone(cleanedExtra)
+								merged["name"] = payload
+								out = append(out, op.collectWindowsStepCandidates("launch_app", merged, 0)...)
+							} else {
+								out = append(out, op.collectWindowsStepCandidates("launch_app", cleanedExtra, 0)...)
+								out = append(out, windowsDesktopCandidatesFromLaunchPayload(cleanedExtra, launchRefs)...)
+							}
 						}
 					case []any:
+						flushPositionalStrings()
 						if valueHasUnresolvedJS(typed, 0) {
 							p.sawDynamicRisk = true
 						}
@@ -755,9 +783,10 @@ func (op *operation) resolveWindowsRunScriptBodyCandidatesDepth(ctx context.Cont
 							out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"arguments": cleanedArr}, launchRefs)...)
 						}
 					case string:
-						out = append(out, extractWindowsCommandArgCandidates(typed, isIndirect, 0)...)
+						positionalStrings = append(positionalStrings, typed)
 					}
 				}
+				flushPositionalStrings()
 			}
 		default:
 			if launchLike {

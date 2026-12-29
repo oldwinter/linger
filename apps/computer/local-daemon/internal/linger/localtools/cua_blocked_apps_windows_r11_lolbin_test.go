@@ -365,3 +365,292 @@ func TestWindowsBlockedAppsR11Issue3103System32LOLBins(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsBlockedAppsR11R2ReviewRegressions(t *testing.T) {
+	backupStore := permission.NewCuaBlockedAppsStore("")
+	if _, err := backupStore.Save([]permission.CuaBlockedAppEntry{
+		{
+			ID:        "win-backup",
+			Label:     "Backup",
+			MatchKind: permission.CuaMatchKindProcessName,
+			Pattern:   "Backup.exe",
+			Source:    permission.CuaBlockedSourceCustom,
+		},
+		{
+			ID:        "win-1pw",
+			Label:     "1Password",
+			MatchKind: permission.CuaMatchKindProcessName,
+			Pattern:   "1Password.exe",
+			Source:    permission.CuaBlockedSourcePreset,
+		},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	origFg := windowsForegroundWindow
+	t.Cleanup(func() { windowsForegroundWindow = origFg })
+	windowsForegroundWindow = func(context.Context) (int, int64, error) { return 0, 0, nil }
+
+	op := &operation{manager: &Manager{goos: "windows", cuaBlockedApps: backupStore}}
+
+	t.Run("P2-1/positional_ui_launchApp_query_parity", func(t *testing.T) {
+		allowedScripts := []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "positional string schtasks /query /tn Backup",
+				script: `ui.launchApp("schtasks.exe", "/query /tn Backup");`,
+			},
+			{
+				name:   "positional multi-string schtasks /query /tn Backup",
+				script: `ui.launchApp("schtasks.exe", "/query", "/tn", "Backup");`,
+			},
+			{
+				name:   "positional array schtasks /query /tn Backup",
+				script: `ui.launchApp("schtasks.exe", ["/query", "/tn", "Backup"]);`,
+			},
+			{
+				name:   "positional options object schtasks /query /tn Backup",
+				script: `ui.launchApp("schtasks.exe", { additional_arguments: ["/query", "/tn", "Backup"] });`,
+			},
+			{
+				name:   "object form schtasks /query /tn Backup",
+				script: `ui.launchApp({ name: "schtasks.exe", additional_arguments: ["/query", "/tn", "Backup"] });`,
+			},
+			{
+				name:   "positional string sc query Backup",
+				script: `ui.launchApp("sc.exe", "query Backup");`,
+			},
+			{
+				name:   "positional multi-string sc query Backup",
+				script: `ui.launchApp("sc.exe", "query", "Backup");`,
+			},
+			{
+				name:   "positional string net user Backup",
+				script: `ui.launchApp("net.exe", "user Backup");`,
+			},
+			{
+				name:   "positional string net1 user Backup",
+				script: `ui.launchApp("net1.exe", "user Backup");`,
+			},
+		}
+		for _, tc := range allowedScripts {
+			t.Run("allow/"+tc.name, func(t *testing.T) {
+				raw, err := json.Marshal(map[string]any{"script": tc.script})
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				if err := op.checkBlockedComputerCall(context.Background(), "run_script", raw); err != nil {
+					t.Fatalf("allowed script %q falsely blocked: %v", tc.script, err)
+				}
+			})
+		}
+
+		blockedScripts := []struct {
+			name   string
+			script string
+		}{
+			{
+				name:   "positional string schtasks /run /tn Backup",
+				script: `ui.launchApp("schtasks.exe", "/run /tn Backup");`,
+			},
+			{
+				name:   "positional string schtasks /create /tr Backup.exe",
+				script: `ui.launchApp("schtasks.exe", "/create /tn t /tr Backup.exe /sc once /st 00:00");`,
+			},
+			{
+				name:   "positional string schtasks /query chained with &&",
+				script: `ui.launchApp("schtasks.exe", "/query /tn Backup && Backup.exe");`,
+			},
+			{
+				name:   "positional string sc start Backup",
+				script: `ui.launchApp("sc.exe", "start Backup");`,
+			},
+			{
+				name:   "positional string sc create binPath= Backup.exe",
+				script: `ui.launchApp("sc.exe", "create svc binPath= Backup.exe");`,
+			},
+			{
+				name:   "positional string net start Backup",
+				script: `ui.launchApp("net.exe", "start Backup");`,
+			},
+			{
+				name:   "positional string net1 start Backup",
+				script: `ui.launchApp("net1.exe", "start Backup");`,
+			},
+			{
+				name:   "positional string SyncAppvPublishingServer",
+				script: `ui.launchApp("SyncAppvPublishingServer.exe", "n; Start-Process 1Password");`,
+			},
+			{
+				name:   "positional multi-string powershell -EncodedCommand",
+				script: `ui.launchApp("powershell.exe", "-EncodedCommand", "` + encodePowerShellUTF16LEBase64("Start-Process Backup.exe") + `");`,
+			},
+			{
+				name:   "positional dynamic arg after query string fails closed",
+				script: `ui.launchApp("schtasks.exe", "/query", dynArg);`,
+			},
+		}
+		for _, tc := range blockedScripts {
+			t.Run("block/"+tc.name, func(t *testing.T) {
+				raw, err := json.Marshal(map[string]any{"script": tc.script})
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				assertWindowsCallBlocked(t, op, backupStore, "run_script", string(raw))
+			})
+		}
+	})
+
+	t.Run("P2-2/sc_net_net1_readonly_queries_vs_mutations", func(t *testing.T) {
+		allowedCalls := []struct {
+			name string
+			tool string
+			args string
+		}{
+			{name: "sc query Backup split args", tool: "launch_app", args: `{"name":"sc","additional_arguments":["query","Backup"]}`},
+			{name: "sc.exe query Backup single arg", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["query Backup"]}`},
+			{name: "sc query Backup single command string", tool: "launch_app", args: `{"name":"sc query Backup"}`},
+			{name: "sc queryex Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["queryex","Backup","state=","all"]}`},
+			{name: "sc qc Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["qc","Backup"]}`},
+			{name: "sc qdescription Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["qdescription","Backup"]}`},
+			{name: "sc qfailure Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["qfailure","Backup"]}`},
+			{name: "sc qsidtype Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["qsidtype","Backup"]}`},
+			{name: "sc getdisplayname Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["getdisplayname","Backup"]}`},
+			{name: "sc getkeyname Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["getkeyname","Backup"]}`},
+			{name: "sc enumdepend Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["enumdepend","Backup"]}`},
+			{name: "sc remote qc Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["\\\\localhost","qc","Backup"]}`},
+			{name: "cmd /c sc query Backup", tool: "launch_app", args: `{"name":"cmd.exe","additional_arguments":["/c","sc","query","Backup"]}`},
+			{name: "cmd /c sc query Backup single string", tool: "launch_app", args: `{"name":"cmd.exe","additional_arguments":["/c","sc query Backup"]}`},
+			{name: "net user Backup split args", tool: "launch_app", args: `{"name":"net","additional_arguments":["user","Backup"]}`},
+			{name: "net.exe user Backup single command string", tool: "launch_app", args: `{"name":"net user Backup"}`},
+			{name: "net user Backup /domain", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["user","Backup","/domain"]}`},
+			{name: "net1 user Backup", tool: "launch_app", args: `{"name":"net1.exe","additional_arguments":["user","Backup"]}`},
+			{name: "net localgroup Backup", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["localgroup","Backup"]}`},
+			{name: "net group Backup /domain", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["group","Backup","/domain"]}`},
+			{name: "net share Backup", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["share","Backup"]}`},
+			{name: "net view", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["view"]}`},
+			{name: "net accounts /domain", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["accounts","/domain"]}`},
+			{name: "net session /list", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["session","/list"]}`},
+			{name: "net statistics workstation", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["statistics","workstation"]}`},
+			{name: "net config server", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["config","server"]}`},
+			{name: "cmd /c net user Backup", tool: "launch_app", args: `{"name":"cmd.exe","additional_arguments":["/c","net","user","Backup"]}`},
+			{name: "run_script shell sc query Backup", tool: "run_script", args: `{"script":"cua.call(\"shell\", { command: \"sc query Backup\" });"}`},
+			{name: "run_script shell net user Backup", tool: "run_script", args: `{"script":"cua.call(\"shell\", { command: \"net user Backup\" });"}`},
+		}
+		for _, tc := range allowedCalls {
+			t.Run("allow/"+tc.name, func(t *testing.T) {
+				if err := op.checkBlockedComputerCall(context.Background(), tc.tool, json.RawMessage(tc.args)); err != nil {
+					t.Fatalf("allowed %s(%s) falsely blocked: %v", tc.tool, tc.args, err)
+				}
+			})
+		}
+
+		blockedCalls := []struct {
+			name string
+			tool string
+			args string
+		}{
+			{name: "sc start Backup", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["start","Backup"]}`},
+			{name: "sc create svc binPath= Backup.exe", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["create","svc","binPath=","Backup.exe"]}`},
+			{name: "sc config svc binPath= Backup.exe", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["config","svc","binPath=","Backup.exe"]}`},
+			{name: "sc query Backup with forbidden binPath=", tool: "launch_app", args: `{"name":"sc.exe","additional_arguments":["query","Backup","binPath=","Backup.exe"]}`},
+			{name: "sc query Backup chained with &&", tool: "launch_app", args: `{"name":"sc query Backup && Backup.exe"}`},
+			{name: "net start Backup", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["start","Backup"]}`},
+			{name: "net1 start Backup", tool: "launch_app", args: `{"name":"net1.exe","additional_arguments":["start","Backup"]}`},
+			{name: "net user Backup /add", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["user","Backup","/add"]}`},
+			{name: "net user Backup password mutation", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["user","Backup","NewPass123!"]}`},
+			{name: "net user Backup /scriptpath:Backup.exe", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["user","Backup","/scriptpath:Backup.exe"]}`},
+			{name: "net share Backup=C:\\Backup mutation", tool: "launch_app", args: `{"name":"net.exe","additional_arguments":["share","Backup=C:\\Backup"]}`},
+			{name: "net user Backup chained with &&", tool: "launch_app", args: `{"name":"net user Backup && Backup.exe"}`},
+			{name: "cmd /c sc start Backup", tool: "launch_app", args: `{"name":"cmd.exe","additional_arguments":["/c","sc","start","Backup"]}`},
+			{name: "cmd /c net start Backup", tool: "launch_app", args: `{"name":"cmd.exe","additional_arguments":["/c","net","start","Backup"]}`},
+		}
+		for _, tc := range blockedCalls {
+			t.Run("block/"+tc.name, func(t *testing.T) {
+				assertWindowsCallBlocked(t, op, backupStore, tc.tool, tc.args)
+			})
+		}
+
+		// Explicitly blocking sc.exe or net.exe still blocks read-only queries.
+		scNetStore := permission.NewCuaBlockedAppsStore("")
+		if _, err := scNetStore.Save([]permission.CuaBlockedAppEntry{
+			{ID: "win-sc", Label: "SC", MatchKind: permission.CuaMatchKindProcessName, Pattern: "sc.exe", Source: permission.CuaBlockedSourceCustom},
+			{ID: "win-net", Label: "Net", MatchKind: permission.CuaMatchKindProcessName, Pattern: "net.exe", Source: permission.CuaBlockedSourceCustom},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		opScNet := &operation{manager: &Manager{goos: "windows", cuaBlockedApps: scNetStore}}
+		assertWindowsCallBlocked(t, opScNet, scNetStore, "launch_app", `{"name":"sc.exe","additional_arguments":["query","Backup"]}`)
+		assertWindowsCallBlocked(t, opScNet, scNetStore, "launch_app", `{"name":"cmd.exe","additional_arguments":["/c","sc","query","Backup"]}`)
+		assertWindowsCallBlocked(t, opScNet, scNetStore, "launch_app", `{"name":"net.exe","additional_arguments":["user","Backup"]}`)
+	})
+
+	t.Run("P3-1/literal_launcher_stem_no_punctuation_collapse", func(t *testing.T) {
+		for _, nonLauncher := range []string{"S-C.exe", "s-c", "s_c.exe", "net-1.exe", "net_1.exe", "c-m-d-tool.exe"} {
+			if isWindowsIndirectLauncher(nonLauncher) {
+				t.Fatalf("isWindowsIndirectLauncher(%q) = true, want false", nonLauncher)
+			}
+		}
+		for _, realLauncher := range []string{"sc.exe", "SC", `C:\Windows\System32\sc.exe`, "s^c.exe", "sc.exe.", "sc.exe::$DATA", "net1.exe", "NET1", "n^et1.exe", "powershell_ise.exe"} {
+			if !isWindowsIndirectLauncher(realLauncher) {
+				t.Fatalf("isWindowsIndirectLauncher(%q) = false, want true", realLauncher)
+			}
+		}
+
+		// End-to-end: S-C.exe and net-1.exe with bare argument "Backup" must NOT be blocked.
+		for _, args := range []string{
+			`{"name":"S-C.exe","additional_arguments":["Backup"]}`,
+			`{"name":"net-1.exe","additional_arguments":["Backup"]}`,
+		} {
+			if err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(args)); err != nil {
+				t.Fatalf("non-launcher %s falsely blocked: %v", args, err)
+			}
+		}
+		// Real caret-obfuscated sc and net1 launchers STILL block.
+		assertWindowsCallBlocked(t, op, backupStore, "launch_app", `{"name":"s^c.exe","additional_arguments":["start","Backup"]}`)
+		assertWindowsCallBlocked(t, op, backupStore, "launch_app", `{"name":"net1.exe","additional_arguments":["start","Backup"]}`)
+	})
+
+	t.Run("P3-2/strict_windows_83_short_name_validation", func(t *testing.T) {
+		for _, non83 := range []string{
+			"script~preview.exe",
+			"script~preview",
+			"script~0.exe",
+			"script~12.exe",
+			"script~12345.exe",
+			"script~1a.exe",
+			"scrip~1.exe",
+			"syncap~beta.exe",
+			"schtas~preview.exe",
+		} {
+			if isWindowsIndirectLauncher(non83) {
+				t.Fatalf("isWindowsIndirectLauncher(%q) = true, want false", non83)
+			}
+		}
+		for _, valid83 := range []string{
+			"script~1.exe",
+			"SCRIPT~9.EXE",
+			"scrip~10.exe",
+			"syncap~1.exe",
+			"synca~12.exe",
+			"mavinj~1.exe",
+			"presen~1.exe",
+			"infdef~1.exe",
+			"instal~1.exe",
+			"schtas~1.exe",
+		} {
+			if !isWindowsIndirectLauncher(valid83) {
+				t.Fatalf("isWindowsIndirectLauncher(%q) = false, want true", valid83)
+			}
+		}
+
+		// End-to-end: script~preview.exe with bare argument "Backup" must NOT be blocked.
+		if err := op.checkBlockedComputerCall(context.Background(), "launch_app", json.RawMessage(`{"name":"script~preview.exe","additional_arguments":["Backup"]}`)); err != nil {
+			t.Fatalf("script~preview.exe falsely blocked: %v", err)
+		}
+		// Genuine 8.3 aliases STILL block.
+		assertWindowsCallBlocked(t, op, backupStore, "launch_app", `{"name":"script~1.exe","additional_arguments":["-appvscript","Backup"]}`)
+		assertWindowsCallBlocked(t, op, backupStore, "launch_app", `{"name":"syncap~1.exe","additional_arguments":["n; Start-Process Backup"]}`)
+	})
+}
