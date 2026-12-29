@@ -13570,6 +13570,10 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       data: OpsCanvasSnapshotResponse;
       response: Response;
     }) => void;
+    let resolveGet2!: (res: {
+      data: OpsCanvasSnapshotResponse;
+      response: Response;
+    }) => void;
     const client = {
       api: {
         GET: () => {
@@ -13579,9 +13583,8 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
               resolveGet1 = resolve;
             });
           }
-          return Promise.resolve({
-            data: serverDeletedZoneSnap,
-            response: new Response(null, { headers: { ETag: `"${tok2}"` } }),
+          return new Promise((resolve) => {
+            resolveGet2 = resolve;
           });
         },
         PUT: () => {
@@ -13614,12 +13617,30 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       layout: publicAckLayout,
       parsedETag: { kind: "strong", token: tok1 },
     });
+    expect(readQuerySnapshotTokenProvenance(qc, tid).provenance).toEqual({
+      kind: "tokenized",
+      token: tok1,
+    });
 
-    // 3. Resolve earlier GET #1 omitting server-deleted zone Z -> MUST run current-epoch GET #2
-    //    which reconciles full topology, retires orphaned groupPos[Z] with conflict, and avoids empty PUT!
+    // 3. Resolve earlier GET #1 omitting server-deleted zone Z -> MUST preserve tok1 while
+    //    starting current-epoch GET #2 (not binding stale GET #1 provenance)!
     resolveGet1({
       data: { ...norm0, revision: "rev-r29-p22-old-epoch", zones: [] },
       response: new Response(null, { headers: { ETag: `"${tok0}"` } }),
+    });
+    await waitUntil(
+      () => Boolean(resolveGet2),
+      "R29 P2-2 fresh GET #2 started",
+    );
+    expect(readQuerySnapshotTokenProvenance(qc, tid).provenance).toEqual({
+      kind: "tokenized",
+      token: tok1,
+    });
+
+    // 4. Resolve current-epoch GET #2 -> binds tok2, reconciles full topology, retires orphaned groupPos[Z]
+    resolveGet2({
+      data: serverDeletedZoneSnap,
+      response: new Response(null, { headers: { ETag: `"${tok2}"` } }),
     });
 
     await waitUntil(
@@ -13628,6 +13649,10 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     );
     expect(getCalls).toBe(2);
     expect(putCalls).toBe(0);
+    expect(readQuerySnapshotTokenProvenance(qc, tid).provenance).toEqual({
+      kind: "tokenized",
+      token: tok2,
+    });
     expect(
       conflicts.filter((e) => e.code === "OPS_CANVAS_LAYOUT_CONFLICT"),
     ).toHaveLength(1);
@@ -13811,5 +13836,463 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
         .size,
     ).toBe(0);
     expect(hasQueryAbandonedRefresh(qc, tid)).toBe(true);
+  });
+
+  it("[R30 F1] delayed successful PUT 200 retires unrelated queued scalar overridden remotely while still advancing baselines for own echoed edits", async () => {
+    // Case A: Delayed 200 on A (task:t2=540) after remote saved task:t1=220 (T2) retires queued B (task:t1=150)
+    {
+      const tok0 = hexTokR23(0x3001);
+      const tok1 = hexTokR23(0x3002);
+      const tok2 = hexTokR23(0x3003);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r30_f1_delayed_200_remote_conflict";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      const errors: Array<{ code: string }> = [];
+      const sentBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+      let putCalls = 0;
+      let resolvePut1!: (res: {
+        data: OpsCanvasSnapshotResponse["layout"];
+        response: Response;
+      }) => void;
+      const client = {
+        api: {
+          GET: () =>
+            Promise.resolve({
+              data: qc.getQueryData<OpsCanvasSnapshotResponse>(key)!,
+              response: new Response(null, { headers: { ETag: `"${tok2}"` } }),
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            putCalls += 1;
+            const body = opts.body as OpsCanvasSnapshotResponse["layout"];
+            sentBodies.push(body);
+            if (putCalls === 1) {
+              return new Promise((resolve) => {
+                resolvePut1 = resolve;
+              });
+            }
+            return Promise.resolve({
+              data: body,
+              response: new Response(null, { headers: { ETag: `"${tok2}"` } }),
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+
+      // 1. Dispatch PUT A moving ONLY task:t2=540 (held)
+      store.recordNodePos("task:t2", 540, 80);
+      store.scheduleLayoutPut({
+        client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      });
+      await waitUntil(() => Boolean(resolvePut1), "R30 F1A PUT A dispatched");
+
+      // 2. Queue B moving task:t1=150 (based on 100) while PUT A is in flight
+      store.recordNodePos("task:t1", 150, 80);
+      store.scheduleLayoutPut({
+        client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      });
+
+      // 3. Remote client saves task:t1=220 alongside task:t2=540; visibility GET accepts T2
+      const remoteSnapT2: OpsCanvasSnapshotResponse = {
+        ...norm0,
+        layout: {
+          ...norm0.layout,
+          nodes: {
+            ...norm0.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 220, y: 80 },
+            "task:t2": { height: 144, width: 300, x: 540, y: 80 },
+          },
+          updatedAt: "2026-12-30T00:10:00Z",
+        },
+        revision: "rev-r30-f1a-remote-t2",
+      };
+      const tVis = store.beginAuthoritativeSnapshotFetch();
+      const normVis = store.ingestAuthoritativeSnapshot(remoteSnapT2, tVis, {
+        concurrencyToken: tok2,
+      });
+      store.endAuthoritativeSnapshotFetch(tVis.fetchEpoch);
+      qc.setQueryData(key, normVis);
+
+      // 4. Delayed 200 for PUT A resolves -> MUST retire queued B (150) with conflict and send 0 follow-up PUT!
+      resolvePut1({
+        data: {
+          ...sentBodies[0]!,
+          updatedAt: "2026-12-30T00:09:50Z",
+        },
+        response: new Response(null, { headers: { ETag: `"${tok1}"` } }),
+      });
+
+      await waitUntil(() => !store.isQueueBusy(), "R30 F1A settled");
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(putCalls).toBe(1);
+      expect(sentBodies.some((b) => b.nodes["task:t1"]?.x === 150)).toBe(false);
+      expect(
+        errors.filter((e) => e.code === "OPS_CANVAS_LAYOUT_CONFLICT"),
+      ).toHaveLength(1);
+      expect(
+        qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.layout.nodes["task:t1"]
+          ?.x,
+      ).toBe(220);
+
+      unsub();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        "R30 F1A evicted",
+      );
+    }
+
+    // Case B: Sequential local edits on the SAME node (A sends 140, B queues 170 -> A 200 advances base to 140 and commits 170)
+    {
+      const tok0 = hexTokR23(0x3004);
+      const tok1 = hexTokR23(0x3005);
+      const tok2 = hexTokR23(0x3006);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r30_f1_sequential_same_node_echo";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      const errors: Array<{ code: string }> = [];
+      const sentBodies: Array<
+        OpsCanvasSnapshotResponse["layout"] & {
+          readonly expectedConcurrencyToken?: string;
+        }
+      > = [];
+      let putCalls = 0;
+      let resolvePut1!: (res: {
+        data: OpsCanvasSnapshotResponse["layout"];
+        response: Response;
+      }) => void;
+      const client = {
+        api: {
+          GET: () =>
+            Promise.resolve({
+              data: qc.getQueryData<OpsCanvasSnapshotResponse>(key)!,
+              response: new Response(null, { headers: { ETag: `"${tok1}"` } }),
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            putCalls += 1;
+            const body = opts.body as OpsCanvasSnapshotResponse["layout"] & {
+              readonly expectedConcurrencyToken?: string;
+            };
+            sentBodies.push(body);
+            if (putCalls === 1) {
+              return new Promise((resolve) => {
+                resolvePut1 = resolve;
+              });
+            }
+            return Promise.resolve({
+              data: { ...body, updatedAt: "2026-12-30T00:10:30Z" },
+              response: new Response(null, { headers: { ETag: `"${tok2}"` } }),
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+
+      store.recordNodePos("task:t1", 140, 80);
+      store.scheduleLayoutPut({
+        client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      });
+      await waitUntil(() => Boolean(resolvePut1), "R30 F1B PUT A dispatched");
+
+      store.recordNodePos("task:t1", 170, 80);
+      store.scheduleLayoutPut({
+        client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      });
+
+      resolvePut1({
+        data: { ...sentBodies[0]!, updatedAt: "2026-12-30T00:10:15Z" },
+        response: new Response(null, { headers: { ETag: `"${tok1}"` } }),
+      });
+
+      await waitUntil(
+        () => putCalls === 2 && !store.isQueueBusy(),
+        "R30 F1B PUT #2 settled",
+      );
+      expect(sentBodies[1]!.expectedConcurrencyToken).toBe(tok1);
+      expect(sentBodies[1]!.nodes["task:t1"]?.x).toBe(170);
+      expect(errors).toHaveLength(0);
+
+      unsub();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        "R30 F1B evicted",
+      );
+    }
+  });
+
+  it("[R30 F2] advancing scalar delta baseline on matching authoritative echo preserves fresh 170 edit across 504 replay in both edit-after-echo and edit-before-echo orderings", async () => {
+    for (const ordering of ["edit-after-echo", "edit-before-echo"] as const) {
+      const tok0 = hexTokR23(ordering === "edit-after-echo" ? 0x3010 : 0x3014);
+      const tok1 = hexTokR23(ordering === "edit-after-echo" ? 0x3011 : 0x3015);
+      const tok2 = hexTokR23(ordering === "edit-after-echo" ? 0x3012 : 0x3016);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = `t_r30_f2_${ordering}`;
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      const errors: Array<{ code: string }> = [];
+      const sentBodies: Array<
+        OpsCanvasSnapshotResponse["layout"] & {
+          readonly expectedConcurrencyToken?: string;
+        }
+      > = [];
+      let putCalls = 0;
+      let rejectPut1!: (err: unknown) => void;
+      const client = {
+        api: {
+          GET: () =>
+            Promise.resolve({
+              data: qc.getQueryData<OpsCanvasSnapshotResponse>(key)!,
+              response: new Response(null, { headers: { ETag: `"${tok1}"` } }),
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            putCalls += 1;
+            const body = opts.body as OpsCanvasSnapshotResponse["layout"] & {
+              readonly expectedConcurrencyToken?: string;
+            };
+            sentBodies.push(body);
+            if (putCalls === 1) {
+              return new Promise((_resolve, reject) => {
+                rejectPut1 = reject;
+              });
+            }
+            return Promise.resolve({
+              data: { ...body, updatedAt: "2026-12-30T00:11:30Z" },
+              response: new Response(null, { headers: { ETag: `"${tok2}"` } }),
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+
+      // 1. Dispatch PUT A moving task:t1=150 (held)
+      store.recordNodePos("task:t1", 150, 80);
+      store.scheduleLayoutPut({
+        client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      });
+      await waitUntil(
+        () => Boolean(rejectPut1),
+        `R30 F2 (${ordering}) PUT A dispatched`,
+      );
+
+      const applyPublicEcho = () => {
+        commitPublicSaveOpsCanvasLayoutAck(qc, tid, {
+          baseSnapshot: norm0,
+          layout: {
+            ...norm0.layout,
+            nodes: {
+              ...norm0.layout.nodes,
+              "task:t1": { height: 144, width: 300, x: 150, y: 80 },
+            },
+            updatedAt: "2026-12-30T00:11:10Z",
+          },
+          parsedETag: { kind: "strong", token: tok1 },
+        });
+      };
+
+      const applyUserEdit170 = () => {
+        store.recordNodePos("task:t1", 170, 80);
+        store.scheduleLayoutPut({
+          client,
+          fallbackLens: "topology",
+          fallbackViewport: { x: 0, y: 0, zoom: 1 },
+          onError: (err: { code: string }) => errors.push(err),
+          queryClient: qc,
+          stageSize: { height: 800, width: 1200 },
+        });
+      };
+
+      if (ordering === "edit-after-echo") {
+        applyPublicEcho();
+        applyUserEdit170();
+      } else {
+        applyUserEdit170();
+        applyPublicEcho();
+      }
+
+      // 3. PUT A fails 504 -> fresh 170 edit MUST survive replay with 0 false conflicts and commit with tok1!
+      rejectPut1(
+        Object.assign(new Error("Gateway timeout"), {
+          code: "GATEWAY_TIMEOUT",
+          status: 504,
+        }),
+      );
+
+      await waitUntil(
+        () => putCalls === 2 && !store.isQueueBusy(),
+        `R30 F2 (${ordering}) PUT #2 committed 170`,
+      );
+      expect(sentBodies[1]!.expectedConcurrencyToken).toBe(tok1);
+      expect(sentBodies[1]!.nodes["task:t1"]?.x).toBe(170);
+      expect(
+        errors.filter((e) => e.code === "OPS_CANVAS_LAYOUT_CONFLICT"),
+      ).toHaveLength(0);
+
+      unsub();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        `R30 F2 (${ordering}) evicted`,
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+    }
+  });
+
+  it("[R30 F3] mounted consumer immediately receives latched conflict after late retryable 409 leaves zero local deltas behind resyncBlockedByFailure", async () => {
+    const tok0 = hexTokR23(0x3020);
+    const tok1 = hexTokR23(0x3021);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const tid = "t_r30_f3_mounted_late_409_conflict_delivery";
+    const key = opsCanvasSnapshotQueryKey(tid);
+    const store = getOpsCanvasTenantSyncStore(qc, tid);
+    const unsub = store.subscribe(() => {});
+    const conflicts: Array<{ code: string }> = [];
+    const unsubErr = store.registerErrorConsumer((err) => {
+      conflicts.push(err);
+    });
+
+    const base = makeR22Base({ emptyGroup: true });
+    const t0 = store.beginAuthoritativeSnapshotFetch();
+    const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+      concurrencyToken: tok0,
+    });
+    store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+    qc.setQueryData(key, norm0);
+
+    let rejectPut1!: (err: unknown) => void;
+    const client = {
+      api: {
+        GET: () =>
+          Promise.resolve({
+            data: qc.getQueryData<OpsCanvasSnapshotResponse>(key)!,
+            response: new Response(null, { headers: { ETag: `"${tok1}"` } }),
+          }),
+        PUT: () =>
+          new Promise((_resolve, reject) => {
+            rejectPut1 = reject;
+          }),
+      },
+    } as unknown as Parameters<
+      OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+    >[0]["client"];
+
+    // 1. Dispatch PUT A requesting task:t1=150 (held) while consumer stays mounted
+    store.recordNodePos("task:t1", 150, 80);
+    store.scheduleLayoutPut({
+      client,
+      fallbackLens: "topology",
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      queryClient: qc,
+      stageSize: { height: 800, width: 1200 },
+    });
+    await waitUntil(() => Boolean(rejectPut1), "R30 F3 PUT A dispatched");
+
+    // 2. Visibility GET fails 500 -> arms resyncBlockedByFailure = true
+    store.markPendingResync();
+    const tVis = store.beginAuthoritativeSnapshotFetch();
+    store.failAuthoritativeSnapshotFetch(tVis.fetchEpoch);
+    store.endAuthoritativeSnapshotFetch(tVis.fetchEpoch);
+    expect(store.isBlockedByResyncFailure()).toBe(true);
+
+    // 3. Competing public ACK confirms task:t1=220 (retiring sole delta & latching conflict)
+    commitPublicSaveOpsCanvasLayoutAck(qc, tid, {
+      baseSnapshot: norm0,
+      layout: {
+        ...norm0.layout,
+        nodes: {
+          ...norm0.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 220, y: 80 },
+        },
+        updatedAt: "2026-12-30T00:12:10Z",
+      },
+      parsedETag: { kind: "strong", token: tok1 },
+    });
+    expect(conflicts).toHaveLength(0);
+
+    // 4. PUT A returns retryable 409 -> mounted consumer MUST immediately receive exact 1 conflict!
+    rejectPut1(new OpsCanvasLayoutConflictError("stale layout"));
+
+    await waitUntil(() => !store.isQueueBusy(), "R30 F3 PUT settled");
+    expect(store.hasPendingPut()).toBe(false);
+    expect(
+      conflicts.filter((e) => e.code === "OPS_CANVAS_LAYOUT_CONFLICT"),
+    ).toHaveLength(1);
+
+    unsubErr();
+    unsub();
+    await waitUntil(
+      () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+      "R30 F3 store evicted",
+    );
+    expect(
+      (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+        .size,
+    ).toBe(0);
   });
 });

@@ -1558,13 +1558,8 @@ export class OpsCanvasTenantSyncStore {
     return false;
   }
 
-  private hasActiveAuthoritativeFetchAtCurrentWriteEpoch(
-    excludeFetchEpoch?: number,
-  ): boolean {
+  private hasActiveAuthoritativeFetchAtCurrentWriteEpoch(): boolean {
     for (const ep of this.activeAuthoritativeFetchEpochs) {
-      if (excludeFetchEpoch !== undefined && ep === excludeFetchEpoch) {
-        continue;
-      }
       const meta = this.fetchStartMeta.get(ep);
       if (
         meta &&
@@ -1673,6 +1668,10 @@ export class OpsCanvasTenantSyncStore {
     ) {
       return;
     }
+    // R30 [F5]: Any non-aborted current/newer HTTP failure clears any earlier
+    // clean writeEpoch-supersession marker so a later failed fetch can never
+    // be misclassified as clean supersession.
+    this.lastWriteEpochSupersededFetchEpoch = 0;
     if (
       this.hasPendingResync() &&
       fetchEpoch >= this.requiredResyncFetchEpoch &&
@@ -1700,17 +1699,21 @@ export class OpsCanvasTenantSyncStore {
         this.requiredResyncFetchEpoch,
         nextFailureEpoch,
       );
-      if (
-        this.listeners.size > 0 &&
-        !this.putInFlight &&
-        !this.resyncInFlight &&
-        this.hasPendingNonLayoutRefresh() &&
-        !this.hasActiveAuthoritativeFetchCoveringStatusDemand(fetchEpoch)
-      ) {
-        this.scheduleBoundedFailedResyncStatusRefresh(this.queryClient);
-      }
     } else if (this.writeDrainTrackingActive) {
       this.resetWriteDrainProgress();
+    }
+    // R30 [F4]: Evaluate mounted uncovered status demand whenever
+    // `resyncBlockedByFailure` is already active — even when a newer layout
+    // invalidation bumped `requiredResyncFetchEpoch` past this failing retry.
+    if (
+      this.resyncBlockedByFailure &&
+      this.listeners.size > 0 &&
+      !this.putInFlight &&
+      !this.resyncInFlight &&
+      this.hasPendingNonLayoutRefresh() &&
+      !this.hasActiveAuthoritativeFetchCoveringStatusDemand(fetchEpoch)
+    ) {
+      this.scheduleBoundedFailedResyncStatusRefresh(this.queryClient);
     }
   }
 
@@ -1973,9 +1976,9 @@ export class OpsCanvasTenantSyncStore {
    * resyncBlockedByFailure still holds queued local work. Bounded strictly to
    * once per writeEpoch; HTTP failures never enter this path.
    */
-  private scheduleSupersededFailureRecoveryRefresh(): void {
-    if (this.failureRecoveryFollowUpWriteEpoch >= this.writeEpoch) return;
-    if (this.hasActiveAuthoritativeFetchAtCurrentWriteEpoch()) return;
+  private scheduleSupersededFailureRecoveryRefresh(): boolean {
+    if (this.failureRecoveryFollowUpWriteEpoch >= this.writeEpoch) return false;
+    if (this.hasActiveAuthoritativeFetchAtCurrentWriteEpoch()) return false;
     this.failureRecoveryFollowUpWriteEpoch = this.writeEpoch;
     this.clearStatusRefreshRetryTimer();
     this.statusRefreshRetryTimer = setTimeout(() => {
@@ -2001,6 +2004,7 @@ export class OpsCanvasTenantSyncStore {
         queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
       });
     }, 0);
+    return true;
   }
 
   /**
@@ -3397,7 +3401,10 @@ export class OpsCanvasTenantSyncStore {
     }
     const status = advanceFieldTracker(tracker, remoteVal, (a, b) => a === b);
     if (!deltaAxis) return undefined;
-    if (status === "echo" && deltaAxis.opId > this.inFlightOpId) {
+    // R30 [F2]: Advance delta baseline on authoritative matching echo for BOTH
+    // original in-flight deltas and queued successors so fresh edits made
+    // after a confirmed echo inherit the echoed baseline across 504 replay.
+    if (status === "echo") {
       deltaAxis.base = { kind: "present", value: remoteVal };
     } else if (status === "overridden" && deltaAxis.opId <= this.inFlightOpId) {
       this.conflictDetectedInEditGen = true;
@@ -3753,7 +3760,7 @@ export class OpsCanvasTenantSyncStore {
         );
         const delta = this.groupLabel.get(groupId);
         if (!delta) continue;
-        if (status === "echo" && delta.opId > this.inFlightOpId) {
+        if (status === "echo") {
           delta.base = { kind: "present", value: remote.label };
         } else if (status === "overridden" && delta.opId <= this.inFlightOpId) {
           this.conflictDetectedInEditGen = true;
@@ -3933,11 +3940,7 @@ export class OpsCanvasTenantSyncStore {
               status = "overridden";
             }
           }
-          if (
-            status === "echo" &&
-            this.viewportDelta &&
-            this.viewportDelta.opId > this.inFlightOpId
-          ) {
+          if (status === "echo" && this.viewportDelta) {
             this.viewportDelta.base = { kind: "present", value: remoteVp };
           } else if (
             status === "overridden" &&
@@ -3976,11 +3979,7 @@ export class OpsCanvasTenantSyncStore {
             remoteLens,
             (a, b) => a === b,
           );
-          if (
-            status === "echo" &&
-            this.lensDelta &&
-            this.lensDelta.opId > this.inFlightOpId
-          ) {
+          if (status === "echo" && this.lensDelta) {
             this.lensDelta.base = { kind: "present", value: remoteLens };
           } else if (
             status === "overridden" &&
@@ -4921,6 +4920,12 @@ export class OpsCanvasTenantSyncStore {
             this.requiredResyncFetchEpoch,
           )
         ) {
+          const awaitedCoveringEpochs = new Set<number>();
+          for (const ep of this.activeAuthoritativeFetchEpochs) {
+            if (ep >= this.requiredResyncFetchEpoch) {
+              awaitedCoveringEpochs.add(ep);
+            }
+          }
           await new Promise<void>((resolve) => {
             this.activeFetchSettledResolvers.push(resolve);
           });
@@ -4943,8 +4948,7 @@ export class OpsCanvasTenantSyncStore {
           }
           if (this.resyncBlockedByFailure) {
             if (
-              this.lastWriteEpochSupersededFetchEpoch >=
-              this.requiredResyncFetchEpoch
+              awaitedCoveringEpochs.has(this.lastWriteEpochSupersededFetchEpoch)
             ) {
               return "superseded-by-write-epoch";
             }
@@ -5232,6 +5236,7 @@ export class OpsCanvasTenantSyncStore {
     this.pendingPutFromConflictRebase =
       hasRemainingDeltas && fromConflictRebase;
     this.conflictObservedDuringDrain = false;
+    let scheduledSupersededRecovery = false;
     if (
       supersededByWriteEpoch &&
       this.resyncBlockedByFailure &&
@@ -5240,8 +5245,11 @@ export class OpsCanvasTenantSyncStore {
       !this.putInFlight &&
       !this.resyncInFlight
     ) {
-      this.scheduleSupersededFailureRecoveryRefresh();
-    } else if (
+      scheduledSupersededRecovery =
+        this.scheduleSupersededFailureRecoveryRefresh();
+    }
+    if (
+      !scheduledSupersededRecovery &&
       this.listeners.size > 0 &&
       this.hasPendingNonLayoutRefresh() &&
       !this.putInFlight &&
@@ -6069,19 +6077,14 @@ export class OpsCanvasTenantSyncStore {
       const representedNodeIds = new Set<string>(
         Object.keys(prepared.payload.nodes ?? {}),
       );
-      this.ackDeltasAndAdvanceBaselines(
-        flushedOpId,
-        reconciledLayout,
-        serverLayout,
-        {
-          payloadGroupById,
-          representedNodeIds,
-          sentCreatedGroupIds,
-          sentDeletedGroupIds,
-          sentGroupMemberAdditions,
-          sentGroupMemberRemovals,
-        },
-      );
+      this.ackDeltasAndAdvanceBaselines(flushedOpId, reconciledLayout, {
+        payloadGroupById,
+        representedNodeIds,
+        sentCreatedGroupIds,
+        sentDeletedGroupIds,
+        sentGroupMemberAdditions,
+        sentGroupMemberRemovals,
+      });
       // R22/R25 [P2-7 & F5]: Unconditionally clear redundant `pendingPut`
       // whenever zero unconfirmed local deltas survive after ACK settlement
       // (whether aborted on override OR retired by authoritative GET while in
@@ -6243,6 +6246,20 @@ export class OpsCanvasTenantSyncStore {
         this.finishTerminalWriteExit(this.lastPutContext ?? ctx);
       } else {
         this.notify();
+      }
+      if (
+        this.resyncBlockedByFailure &&
+        !this.putInFlight &&
+        !this.resyncInFlight &&
+        !this.settlingPut &&
+        !this.pendingPut &&
+        !this.hasUnconfirmedLayoutDeltas() &&
+        this.unreportedConflictError !== null &&
+        this.errorConsumers.length > 0
+      ) {
+        this.deliverUnreportedConflictIfPossible(
+          (this.lastPutContext ?? ctx).onError,
+        );
       }
       if (
         this.resyncBlockedByFailure &&
@@ -6469,7 +6486,6 @@ export class OpsCanvasTenantSyncStore {
   private ackDeltasAndAdvanceBaselines(
     flushedOpId: number,
     reconciledLayout: OpsCanvasSnapshotResponse["layout"],
-    serverLayout: OpsCanvasSnapshotResponse["layout"],
     ackMeta: {
       readonly payloadGroupById: ReadonlyMap<string, OpsCanvasGroupGeometry>;
       readonly representedNodeIds: ReadonlySet<string>;
@@ -6498,9 +6514,56 @@ export class OpsCanvasTenantSyncStore {
     const confirmedLens = reconciledLayout.viewMode
       ? normalizeLens(reconciledLayout.viewMode)
       : null;
-    const serverLens = serverLayout.viewMode
-      ? normalizeLens(serverLayout.viewMode)
-      : null;
+
+    // R30 [F1]: Before advancing surviving queued scalar/viewport/lens
+    // baselines on PUT 200 settlement, reconcile queued fields against
+    // intervening authoritative remote changes — advance baselines ONLY on
+    // confirmed local echoes of this PUT or unchanged baselines, and retire
+    // stale queued fields overridden by an unrelated remote write with conflict!
+    const reconcileSurvivingScalarOnAck = <T>(
+      delta: FieldDelta<T>,
+      confirmedVal: T | undefined,
+      tracker: InFlightFieldTracker<T> | undefined,
+      sentCreatedVal: T | undefined,
+      equals: (a: T, b: T) => boolean = (a, b) => a === b,
+    ): FieldDelta<T> | undefined => {
+      if (confirmedVal === undefined) {
+        if (tracker) {
+          delta.base = { kind: "absent" };
+          return delta;
+        }
+        if (delta.base.kind === "present") {
+          this.conflictDetectedInEditGen = true;
+          this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
+          return undefined;
+        }
+        return delta;
+      }
+      if (equals(confirmedVal, delta.value)) {
+        delta.base = { kind: "present", value: confirmedVal };
+        return delta;
+      }
+      if (tracker) {
+        delta.base = { kind: "present", value: confirmedVal };
+        return delta;
+      }
+      if (
+        sentCreatedVal !== undefined &&
+        equals(confirmedVal, sentCreatedVal)
+      ) {
+        delta.base = { kind: "present", value: confirmedVal };
+        return delta;
+      }
+      if (
+        delta.base.kind === "present" &&
+        equals(confirmedVal, delta.base.value)
+      ) {
+        return delta;
+      }
+      this.conflictDetectedInEditGen = true;
+      this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
+      return undefined;
+    };
 
     this.confirmedServerNodes = new Map(Object.entries(confirmedNodes));
     this.confirmedServerGroups = confirmedGroupsById;
@@ -6510,22 +6573,29 @@ export class OpsCanvasTenantSyncStore {
     for (const [id, delta] of this.nodePos.entries()) {
       const confirmed = confirmedNodes[id];
       const wasRepresented = ackMeta.representedNodeIds.has(id);
+      const tracker = this.inFlightNodeTrackers.get(id);
       if (delta.x) {
         if (delta.x.opId <= flushedOpId && wasRepresented) {
           delta.x = undefined;
         } else {
-          delta.x.base = confirmed
-            ? { kind: "present", value: confirmed.x }
-            : { kind: "absent" };
+          delta.x = reconcileSurvivingScalarOnAck(
+            delta.x,
+            confirmed?.x,
+            tracker?.x,
+            undefined,
+          );
         }
       }
       if (delta.y) {
         if (delta.y.opId <= flushedOpId && wasRepresented) {
           delta.y = undefined;
         } else {
-          delta.y.base = confirmed
-            ? { kind: "present", value: confirmed.y }
-            : { kind: "absent" };
+          delta.y = reconcileSurvivingScalarOnAck(
+            delta.y,
+            confirmed?.y,
+            tracker?.y,
+            undefined,
+          );
         }
       }
       if (!delta.x && !delta.y) {
@@ -6537,6 +6607,14 @@ export class OpsCanvasTenantSyncStore {
       const confirmed = confirmedGroupsById.get(id);
       const wasRepresented = ackMeta.payloadGroupById.has(id);
       const supersededBySentDelete = ackMeta.sentDeletedGroupIds.has(id);
+      const tracker = this.inFlightGroupPosTrackers.get(id);
+      const createTracker = this.inFlightGroupCreateTrackers.get(id);
+      const sentCreated =
+        ackMeta.sentCreatedGroupIds.has(id) &&
+        !createTracker?.remoteDiverged &&
+        !createTracker?.remoteDeleted
+          ? ackMeta.payloadGroupById.get(id)
+          : undefined;
       if (delta.x) {
         if (delta.x.opId <= flushedOpId && wasRepresented) {
           delta.x = undefined;
@@ -6545,9 +6623,12 @@ export class OpsCanvasTenantSyncStore {
           this.conflictDetectedInEditGen = true;
           this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
         } else {
-          delta.x.base = confirmed
-            ? { kind: "present", value: confirmed.x }
-            : { kind: "absent" };
+          delta.x = reconcileSurvivingScalarOnAck(
+            delta.x,
+            confirmed?.x,
+            tracker?.x,
+            sentCreated?.x,
+          );
         }
       }
       if (delta.y) {
@@ -6558,9 +6639,12 @@ export class OpsCanvasTenantSyncStore {
           this.conflictDetectedInEditGen = true;
           this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
         } else {
-          delta.y.base = confirmed
-            ? { kind: "present", value: confirmed.y }
-            : { kind: "absent" };
+          delta.y = reconcileSurvivingScalarOnAck(
+            delta.y,
+            confirmed?.y,
+            tracker?.y,
+            sentCreated?.y,
+          );
         }
       }
       if (!delta.x && !delta.y) {
@@ -6572,6 +6656,14 @@ export class OpsCanvasTenantSyncStore {
       const confirmed = confirmedGroupsById.get(id);
       const wasRepresented = ackMeta.payloadGroupById.has(id);
       const supersededBySentDelete = ackMeta.sentDeletedGroupIds.has(id);
+      const tracker = this.inFlightGroupSizeTrackers.get(id);
+      const createTracker = this.inFlightGroupCreateTrackers.get(id);
+      const sentCreated =
+        ackMeta.sentCreatedGroupIds.has(id) &&
+        !createTracker?.remoteDiverged &&
+        !createTracker?.remoteDeleted
+          ? ackMeta.payloadGroupById.get(id)
+          : undefined;
       if (delta.width) {
         if (delta.width.opId <= flushedOpId && wasRepresented) {
           delta.width = undefined;
@@ -6580,9 +6672,12 @@ export class OpsCanvasTenantSyncStore {
           this.conflictDetectedInEditGen = true;
           this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
         } else {
-          delta.width.base = confirmed
-            ? { kind: "present", value: confirmed.width }
-            : { kind: "absent" };
+          delta.width = reconcileSurvivingScalarOnAck(
+            delta.width,
+            confirmed?.width,
+            tracker?.width,
+            sentCreated?.width,
+          );
         }
       }
       if (delta.height) {
@@ -6593,9 +6688,12 @@ export class OpsCanvasTenantSyncStore {
           this.conflictDetectedInEditGen = true;
           this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
         } else {
-          delta.height.base = confirmed
-            ? { kind: "present", value: confirmed.height }
-            : { kind: "absent" };
+          delta.height = reconcileSurvivingScalarOnAck(
+            delta.height,
+            confirmed?.height,
+            tracker?.height,
+            sentCreated?.height,
+          );
         }
       }
       if (!delta.width && !delta.height) {
@@ -6616,9 +6714,23 @@ export class OpsCanvasTenantSyncStore {
         this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
       } else {
         const confirmed = confirmedGroupsById.get(id);
-        delta.base = confirmed
-          ? { kind: "present", value: confirmed.label }
-          : { kind: "absent" };
+        const tracker = this.inFlightGroupLabelTrackers.get(id);
+        const createTracker = this.inFlightGroupCreateTrackers.get(id);
+        const sentCreated =
+          ackMeta.sentCreatedGroupIds.has(id) &&
+          !createTracker?.remoteDiverged &&
+          !createTracker?.remoteDeleted
+            ? ackMeta.payloadGroupById.get(id)
+            : undefined;
+        const reconciled = reconcileSurvivingScalarOnAck(
+          delta,
+          confirmed?.label,
+          tracker,
+          sentCreated?.label,
+        );
+        if (!reconciled) {
+          this.groupLabel.delete(id);
+        }
       }
     }
 
@@ -6629,6 +6741,12 @@ export class OpsCanvasTenantSyncStore {
         : null;
       const sentAdds = ackMeta.sentGroupMemberAdditions.get(groupId);
       const sentRemoves = ackMeta.sentGroupMemberRemovals.get(groupId);
+      const memberTrackers = this.inFlightGroupMemberTrackers.get(groupId);
+      const createTracker = this.inFlightGroupCreateTrackers.get(groupId);
+      const createdByThisPut =
+        ackMeta.sentCreatedGroupIds.has(groupId) &&
+        !createTracker?.remoteDiverged &&
+        !createTracker?.remoteDeleted;
       for (const [nodeId, entry] of memberMap.entries()) {
         if (entry.opId <= flushedOpId) {
           // R22 [P2-2]: Acknowledge ONLY if the exact (groupId, nodeId, action)
@@ -6648,8 +6766,29 @@ export class OpsCanvasTenantSyncStore {
               code: "OPS_CANVAS_LAYOUT_CONFLICT",
             };
           }
-        } else if (confirmedMemberSet) {
-          entry.basePresent = confirmedMemberSet.has(nodeId);
+        } else if (!confirmedMemberSet) {
+          memberMap.delete(nodeId);
+          this.conflictDetectedInEditGen = true;
+          this.unreportedConflictError = {
+            code: "OPS_CANVAS_LAYOUT_CONFLICT",
+          };
+        } else {
+          const confirmedHas = confirmedMemberSet.has(nodeId);
+          const desiredHas = entry.action === "add";
+          const tracker = memberTrackers?.get(nodeId);
+          if (
+            confirmedHas === desiredHas ||
+            createdByThisPut ||
+            Boolean(tracker)
+          ) {
+            entry.basePresent = confirmedHas;
+          } else if (confirmedHas !== entry.basePresent) {
+            memberMap.delete(nodeId);
+            this.conflictDetectedInEditGen = true;
+            this.unreportedConflictError = {
+              code: "OPS_CANVAS_LAYOUT_CONFLICT",
+            };
+          }
         }
       }
       if (memberMap.size === 0) {
@@ -6735,16 +6874,32 @@ export class OpsCanvasTenantSyncStore {
     if (this.viewportDelta) {
       if (this.viewportDelta.opId <= flushedOpId) {
         this.viewportDelta = null;
-      } else if (confirmedVp) {
-        this.viewportDelta.base = { kind: "present", value: confirmedVp };
+      } else {
+        this.viewportDelta =
+          reconcileSurvivingScalarOnAck(
+            this.viewportDelta,
+            confirmedVp ?? undefined,
+            this.inFlightViewportTracker ?? undefined,
+            undefined,
+            (a, b) =>
+              sameViewport(a, b) ||
+              isExactSerializedViewportEcho(a, b) ||
+              isExactSerializedViewportEcho(b, a),
+          ) ?? null;
       }
     }
 
     if (this.lensDelta) {
       if (this.lensDelta.opId <= flushedOpId) {
         this.lensDelta = null;
-      } else if (confirmedLens && serverLens && confirmedLens === serverLens) {
-        this.lensDelta.base = { kind: "present", value: confirmedLens };
+      } else {
+        this.lensDelta =
+          reconcileSurvivingScalarOnAck(
+            this.lensDelta,
+            confirmedLens ?? undefined,
+            this.inFlightLensTracker ?? undefined,
+            undefined,
+          ) ?? null;
       }
     }
     return { abortedQueuedDelete };
