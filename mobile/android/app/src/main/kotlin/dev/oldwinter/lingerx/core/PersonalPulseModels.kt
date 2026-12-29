@@ -214,6 +214,8 @@ data class PersonalPulseUndoBanner(
     @param:StringRes val messageRes: Int,
     val canUndo: Boolean = true,
     val token: Long = 0L,
+    val committedAfterSeq: Long = 0L,
+    val editionDate: String = "",
 )
 
 data class PersonalPulsePreferencesPatch(

@@ -398,7 +398,20 @@ class PersonalPulseController(
     fun selectCategory(category: PersonalPulseCategoryFilter) {
         if (_state.value.category == category && _state.value.loaded) return
         cancelGeneratingPoll()
-        _state.update { it.copy(category = category, generatingPollExhausted = false, errorRes = null) }
+        briefGen.incrementAndGet()
+        val projectedForCategory: PersonalMomentsEditionResponseDto? = synchronized(mutationLock) {
+            latestServerEdition?.let { raw ->
+                projectVisibleEditionLocked(raw, latestServerEditionSeq, category)
+            }
+        }
+        _state.update { cur ->
+            cur.copy(
+                category = category,
+                edition = projectedForCategory ?: cur.edition,
+                generatingPollExhausted = false,
+                errorRes = null,
+            )
+        }
         loadBrief(category = category, refresh = false)
     }
 
@@ -429,16 +442,16 @@ class PersonalPulseController(
         val activeGw = activeGateway() ?: return
         if (!isOnline() && !isDemoMode()) {
             cancelGeneratingPoll()
-            activeManualRefreshToken.set(0L)
-            manualRefreshInFlight.set(false)
-            _state.update {
-                it.copy(
+            // R6 P3: Preserve activeManualRefreshToken / manualRefreshInFlight / isRefreshing
+            // across offline category switches until the in-flight manual refresh finishes or reset() runs.
+            _state.update { cur ->
+                cur.copy(
                     loading = false,
-                    isRefreshing = false,
                     generatingPollingActive = false,
                     generatingPollExhausted = false,
                     loaded = true,
                     offline = true,
+                    category = category,
                     errorRes = null,
                 )
             }
@@ -581,6 +594,7 @@ class PersonalPulseController(
         allowStartGeneratingPoll: Boolean = true,
     ) {
         if (resp.ok && decoded != null) {
+            val activeCategory = _state.value.category
             val reconciledEdition: PersonalMomentsEditionResponseDto? = synchronized(mutationLock) {
                 if (requestSeq < latestServerEditionSeq) {
                     return@synchronized null
@@ -595,19 +609,34 @@ class PersonalPulseController(
                 }
                 latestServerEdition = decoded.edition
                 latestServerEditionSeq = requestSeq
-                projectVisibleEditionLocked(decoded.edition, requestSeq)
+                projectVisibleEditionLocked(decoded.edition, requestSeq, activeCategory)
             }
             if (reconciledEdition == null) return
 
             val hasNew = reconciledEdition.moments.any { it.isNew }
             val incomingCurationLoaded = decoded.curation != null && (decoded.curationLoaded || decoded.demo)
             _state.update { cur ->
+                // R6 P2-4: Retire expired Snooze / Undo banner once an authoritative post-commit GET
+                // returns the moment in curated/overflow or advances to a different edition date.
+                val nextBanner = cur.undoBanner?.let { banner ->
+                    val editionDateChanged = banner.editionDate.isNotBlank() &&
+                        decoded.edition.referenceDay.isNotBlank() &&
+                        decoded.edition.referenceDay != banner.editionDate
+                    val momentReturned = decoded.edition.moments.any { it.key == banner.moment.key } ||
+                        decoded.edition.overflowMoments.any { it.key == banner.moment.key }
+                    if (requestSeq > banner.committedAfterSeq && (editionDateChanged || momentReturned)) {
+                        null
+                    } else {
+                        banner
+                    }
+                }
                 cur.copy(
                     loading = false,
                     loaded = true,
                     demo = decoded.demo,
                     offline = false,
                     edition = reconciledEdition,
+                    undoBanner = nextBanner,
                     generatingPollExhausted = if (reconciledEdition.generating) cur.generatingPollExhausted else false,
                     curation = if (incomingCurationLoaded) decoded.curation else cur.curation,
                     curationLoaded = incomingCurationLoaded || cur.curationLoaded,
@@ -655,10 +684,15 @@ class PersonalPulseController(
         }
     }
 
-    /** Must be called while holding [mutationLock]. */
+    /**
+     * Pure projection bound strictly to [category], sequence-bound hidden keys, and
+     * canonical cross-list key deduplication (`curated` then `overflow`).
+     * Must be called while holding [mutationLock].
+     */
     private fun projectVisibleEditionLocked(
         raw: PersonalMomentsEditionResponseDto,
         seq: Long,
+        category: PersonalPulseCategoryFilter = _state.value.category,
     ): PersonalMomentsEditionResponseDto {
         val hiddenKeys = HashSet<String>(pendingHiddenMomentKeys)
         for ((key, committedSeq) in committedHiddenAfterSeq) {
@@ -666,18 +700,40 @@ class PersonalPulseController(
                 hiddenKeys.add(key)
             }
         }
-        if (hiddenKeys.isEmpty()) return raw
-        val filteredCurated = raw.moments.filterNot { it.key in hiddenKeys }
-        val filteredOverflow = raw.overflowMoments.filterNot { it.key in hiddenKeys }
-        val removed = (raw.moments.size - filteredCurated.size) +
-            (raw.overflowMoments.size - filteredOverflow.size)
-        if (removed == 0) return raw
+        val seenKeys = HashSet<String>()
+        val filteredCurated = ArrayList<PersonalMomentItemDto>(raw.moments.size)
+        var hiddenAdded = 0
+        for (item in raw.moments) {
+            if (!PersonalPulseValidation.matchesCategory(item, category)) continue
+            if (item.key in hiddenKeys) {
+                if (seenKeys.add(item.key)) hiddenAdded++
+                continue
+            }
+            if (seenKeys.add(item.key)) {
+                filteredCurated.add(item)
+            }
+        }
+        val filteredOverflow = ArrayList<PersonalMomentItemDto>(raw.overflowMoments.size)
+        for (item in raw.overflowMoments) {
+            if (!PersonalPulseValidation.matchesCategory(item, category)) continue
+            if (item.key in hiddenKeys) {
+                if (seenKeys.add(item.key)) hiddenAdded++
+                continue
+            }
+            if (seenKeys.add(item.key)) {
+                filteredOverflow.add(item)
+            }
+        }
+        val unchanged = hiddenAdded == 0 &&
+            filteredCurated.size == raw.moments.size &&
+            filteredOverflow.size == raw.overflowMoments.size
+        if (unchanged) return raw
         return raw.copy(
             moments = filteredCurated,
             overflowMoments = filteredOverflow,
             curatedCount = filteredCurated.size,
             newCount = filteredCurated.count { it.isNew },
-            hiddenCount = raw.hiddenCount + removed,
+            hiddenCount = raw.hiddenCount + hiddenAdded,
         )
     }
 
@@ -797,6 +853,7 @@ class PersonalPulseController(
 
         // Serialize per-moment mutations and record pendingHiddenMomentKeys BEFORE dispatch
         // so concurrent refresh=false polls never resurrect this card while in flight.
+        val activeCategoryAtStart = _state.value.category
         val optimisticEdition: PersonalMomentsEditionResponseDto?
         val acquired = synchronized(mutationLock) {
             if (key in inFlightMomentKeys) {
@@ -809,7 +866,7 @@ class PersonalPulseController(
                 }
                 optimisticEdition = if (removesFromStream) {
                     latestServerEdition?.let { raw ->
-                        projectVisibleEditionLocked(raw, latestServerEditionSeq)
+                        projectVisibleEditionLocked(raw, latestServerEditionSeq, activeCategoryAtStart)
                     }
                 } else {
                     null
@@ -852,21 +909,29 @@ class PersonalPulseController(
             withContext(mainDispatcher) {
                 val epochMatches = hostEpoch.get() == epoch
                 val staleRejection = !resp.ok && isStaleWorkspaceCode(resp.code)
+                val activeCategory = _state.value.category
+                var committedSeqForBanner = 0L
+                var editionDateForBanner = ""
                 val projectedAfterCommitOrFailure: PersonalMomentsEditionResponseDto? = synchronized(mutationLock) {
                     if (!epochMatches) {
                         return@synchronized null
                     }
                     inFlightMomentKeys.remove(key)
-                    pendingHiddenMomentKeys.remove(key)
-                    if (resp.ok && decoded != null && removesFromStream) {
-                        // P2-3: Sequence-bind committed hides to the highest brief request already initiated.
+                    if (removesFromStream && ((resp.ok && decoded != null) || staleRejection)) {
+                        // R5 P2-3 + R6 P2-1: Sequence-bind committed hides AND stale-scope suppressions
+                        // BEFORE removing from pendingHiddenMomentKeys so a subsequent projection never
+                        // resurrects the card prior to a fresh authoritative GET or workspace reset.
                         val currentSeq = briefRequestSeq.get()
                         val prevSeq = committedHiddenAfterSeq[key] ?: 0L
-                        committedHiddenAfterSeq[key] = maxOf(prevSeq, currentSeq)
+                        val boundSeq = maxOf(prevSeq, currentSeq)
+                        committedHiddenAfterSeq[key] = boundSeq
+                        committedSeqForBanner = boundSeq
                     }
+                    pendingHiddenMomentKeys.remove(key)
+                    editionDateForBanner = latestServerEdition?.referenceDay.orEmpty()
                     if (!staleRejection && removesFromStream) {
                         latestServerEdition?.let { raw ->
-                            projectVisibleEditionLocked(raw, latestServerEditionSeq)
+                            projectVisibleEditionLocked(raw, latestServerEditionSeq, activeCategory)
                         }
                     } else {
                         null
@@ -883,6 +948,8 @@ class PersonalPulseController(
                             messageRes = R.string.pulse_toast_snoozed,
                             canUndo = true,
                             token = bannerTokenSeq.incrementAndGet(),
+                            committedAfterSeq = committedSeqForBanner,
+                            editionDate = editionDateForBanner,
                         )
                         // TeamHub stay_silent writes a 30-day topic suppression with no
                         // acknowledge reversal; surface an honest non-undoable notice instead.
@@ -893,6 +960,8 @@ class PersonalPulseController(
                             messageRes = R.string.pulse_muted_notice_30d,
                             canUndo = false,
                             token = bannerTokenSeq.incrementAndGet(),
+                            committedAfterSeq = committedSeqForBanner,
+                            editionDate = editionDateForBanner,
                         )
                         else -> null
                     }
@@ -997,6 +1066,7 @@ class PersonalPulseController(
             val resp = activeGw.dispatch("pulse.moment.feedback", payload)
             withContext(mainDispatcher) {
                 val epochMatches = hostEpoch.get() == epoch
+                val activeCategory = _state.value.category
                 val restored = banner.moment.copy(muted = false, snoozedUntil = "")
                 val projectedAfterUndo: PersonalMomentsEditionResponseDto? = synchronized(mutationLock) {
                     if (!epochMatches) return@synchronized null
@@ -1005,13 +1075,14 @@ class PersonalPulseController(
                     pendingHiddenMomentKeys.remove(key)
                     committedHiddenAfterSeq.remove(key)
                     val curRaw = latestServerEdition ?: return@synchronized null
-                    val updatedRaw = if (PersonalPulseValidation.matchesCategory(restored, _state.value.category)) {
-                        upsertRestoredMoment(curRaw, restored, fromOverflow = banner.fromOverflow)
-                    } else {
-                        curRaw
-                    }
+                    val updatedRaw = reconcileUndoneMoment(
+                        edition = curRaw,
+                        snapshot = restored,
+                        fromOverflow = banner.fromOverflow,
+                        bannerEditionDate = banner.editionDate,
+                    )
                     latestServerEdition = updatedRaw
-                    projectVisibleEditionLocked(updatedRaw, latestServerEditionSeq)
+                    projectVisibleEditionLocked(updatedRaw, latestServerEditionSeq, activeCategory)
                 }
                 if (!epochMatches) return@withContext
                 if (resp.ok) {
@@ -1050,38 +1121,61 @@ class PersonalPulseController(
         }
     }
 
-    private fun upsertRestoredMoment(
+    /**
+     * R6 P2-3: Reconciles an undone moment strictly against [latestServerEdition]:
+     * - If the server edition already carries [snapshot.key] in EITHER curated or overflow
+     *   (e.g. a silent poll moved or refreshed it), keep that single up-to-date server copy
+     *   in its server-assigned list instead of inserting a duplicate stale snapshot.
+     * - Only when [snapshot.key] is absent from both lists (and edition dates match), strip
+     *   defensively and insert [snapshot] into its original list.
+     */
+    private fun reconcileUndoneMoment(
         edition: PersonalMomentsEditionResponseDto,
-        item: PersonalMomentItemDto,
+        snapshot: PersonalMomentItemDto,
         fromOverflow: Boolean,
+        bannerEditionDate: String,
     ): PersonalMomentsEditionResponseDto {
-        if (fromOverflow) {
-            val existingIdx = edition.overflowMoments.indexOfFirst { it.key == item.key }
-            if (existingIdx >= 0) {
-                val replaced = edition.overflowMoments.toMutableList().apply { set(existingIdx, item) }
-                return edition.copy(overflowMoments = replaced)
+        val key = snapshot.key
+        val inCurated = edition.moments.any { it.key == key }
+        val inOverflow = edition.overflowMoments.any { it.key == key }
+        if (inCurated) {
+            val cleanedCurated = edition.moments.map {
+                if (it.key == key) it.copy(muted = false, snoozedUntil = "") else it
             }
-            val next = ArrayList<PersonalMomentItemDto>(edition.overflowMoments.size + 1).apply {
-                add(item)
-                addAll(edition.overflowMoments)
+            val dedupedOverflow = edition.overflowMoments.filterNot { it.key == key }
+            return edition.copy(moments = cleanedCurated, overflowMoments = dedupedOverflow)
+        }
+        if (inOverflow) {
+            val cleanedOverflow = edition.overflowMoments.map {
+                if (it.key == key) it.copy(muted = false, snoozedUntil = "") else it
+            }
+            return edition.copy(overflowMoments = cleanedOverflow)
+        }
+        val sameEditionDate = bannerEditionDate.isBlank() ||
+            edition.referenceDay.isBlank() ||
+            edition.referenceDay == bannerEditionDate
+        if (!sameEditionDate) return edition
+        val cleanCurated = edition.moments.filterNot { it.key == key }
+        val cleanOverflow = edition.overflowMoments.filterNot { it.key == key }
+        if (fromOverflow) {
+            val nextOverflow = ArrayList<PersonalMomentItemDto>(cleanOverflow.size + 1).apply {
+                add(snapshot)
+                addAll(cleanOverflow)
             }
             return edition.copy(
-                overflowMoments = next,
+                moments = cleanCurated,
+                overflowMoments = nextOverflow,
                 hiddenCount = (edition.hiddenCount - 1).coerceAtLeast(0),
             )
         }
-        val existingIdx = edition.moments.indexOfFirst { it.key == item.key }
-        if (existingIdx >= 0) {
-            val replaced = edition.moments.toMutableList().apply { set(existingIdx, item) }
-            return edition.copy(moments = replaced)
-        }
-        val next = ArrayList<PersonalMomentItemDto>(edition.moments.size + 1).apply {
-            add(item)
-            addAll(edition.moments)
+        val nextCurated = ArrayList<PersonalMomentItemDto>(cleanCurated.size + 1).apply {
+            add(snapshot)
+            addAll(cleanCurated)
         }
         return edition.copy(
-            moments = next,
-            curatedCount = next.size,
+            moments = nextCurated,
+            overflowMoments = cleanOverflow,
+            curatedCount = nextCurated.size,
             hiddenCount = (edition.hiddenCount - 1).coerceAtLeast(0),
         )
     }

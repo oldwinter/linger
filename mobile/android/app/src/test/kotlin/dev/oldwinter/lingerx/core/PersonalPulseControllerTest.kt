@@ -997,4 +997,367 @@ class PersonalPulseControllerTest {
         assertFalse(controller.state.value.loaded)
         assertFalse(controller.state.value.curationLoaded)
     }
+
+    @Test
+    fun `R6 P2-1 stale-scope and workspace-changed suppression survives hiding another card until fresh GET`() {
+        for (staleCode in listOf("STALE_SCOPE", "WORKSPACE_CHANGED")) {
+            var briefGetCount = 0
+            val gateway = object : PersonalPulseGateway {
+                override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                    "pulse.brief.get" -> {
+                        briefGetCount++
+                        okResp(
+                            PersonalPulseBriefDto(
+                                edition = sampleEdition(),
+                                curation = sampleCuration(),
+                                curationLoaded = true,
+                            ),
+                        )
+                    }
+                    "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                    "pulse.moment.feedback" -> {
+                        val key = payload!!.jsonObject["moment_key"]!!.jsonPrimitive.content
+                        if (key == "mom_1") {
+                            ActionResponseDto(ok = false, code = staleCode, message = "stale scope")
+                        } else {
+                            okResp(
+                                PersonalPulseFeedbackResultDto(
+                                    result = PersonalMomentFeedbackResponseDto(
+                                        momentKey = key,
+                                        action = "stay_silent",
+                                        muted = true,
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                    else -> ActionResponseDto(ok = false)
+                }
+            }
+            val controller = PersonalPulseController(
+                scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+                isNativeCoreActive = { true },
+                gateway = gateway,
+                ioDispatcher = ImmediateDispatcher,
+                mainDispatcher = ImmediateDispatcher,
+            )
+
+            controller.loadBrief()
+            assertEquals(1, briefGetCount)
+            val momA = controller.state.value.edition!!.moments.first { it.key == "mom_1" }
+            val momB = controller.state.value.edition!!.moments.first { it.key == "mom_2" }
+
+            // Hide A -> bridge rejects with STALE_SCOPE / WORKSPACE_CHANGED: A stays hidden, no error/undo banner.
+            controller.submitFeedback(momA, PersonalPulseFeedbackKind.SNOOZE_8H)
+            assertEquals(listOf("mom_2"), controller.state.value.edition!!.moments.map { it.key })
+            assertNull(controller.state.value.errorRes)
+            assertNull(controller.state.value.undoBanner)
+
+            // Hide B -> re-projecting latestServerEdition MUST keep A hidden with only 1 GET total!
+            controller.submitFeedback(momB, PersonalPulseFeedbackKind.LESS_LIKE_THIS)
+            assertEquals(1, briefGetCount)
+            assertEquals(emptyList<String>(), controller.state.value.edition!!.moments.map { it.key })
+
+            // Fresh authoritative GET (seq > entrySeq) prunes stale suppression and shows server truth.
+            controller.loadBrief(refresh = true)
+            assertEquals(2, briefGetCount)
+            assertEquals(listOf("mom_1", "mom_2"), controller.state.value.edition!!.moments.map { it.key })
+        }
+    }
+
+    @Test
+    fun `R6 P2-2 failed feedback and Undo respect selectedCategory even when category GET fails`() {
+        val ioQueue = ManualQueueDispatcher()
+        var failFeedback = true
+        var failReflectionsGet = true
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    val cat = payload?.jsonObject?.get("category")?.jsonPrimitive?.content ?: "all"
+                    if (cat == "reflections" && failReflectionsGet) {
+                        ActionResponseDto(ok = false, code = "INTERNAL", message = "reflections unavailable")
+                    } else {
+                        okResp(
+                            PersonalPulseBriefDto(
+                                edition = sampleEdition(),
+                                curation = sampleCuration(),
+                                curationLoaded = true,
+                            ),
+                        )
+                    }
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                "pulse.moment.feedback" -> {
+                    val key = payload!!.jsonObject["moment_key"]!!.jsonPrimitive.content
+                    val action = payload.jsonObject["action"]!!.jsonPrimitive.content
+                    if (failFeedback && action == "follow_up_later") {
+                        ActionResponseDto(ok = false, code = "INTERNAL", message = "HTTP 500")
+                    } else {
+                        okResp(
+                            PersonalPulseFeedbackResultDto(
+                                result = PersonalMomentFeedbackResponseDto(
+                                    momentKey = key,
+                                    action = action,
+                                    snoozedUntil = if (action == "follow_up_later") "2026-12-29T15:00:00Z" else "",
+                                ),
+                            ),
+                        )
+                    }
+                }
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        // Part (a): Hide goal A (pending, will fail) -> switch to Reflections -> Reflections GET fails ->
+        // feedback on A fails -> visible under Reflections MUST stay ONLY reflection B!
+        controller.loadBrief()
+        ioQueue.drainAll()
+        val goalA = controller.state.value.edition!!.moments.first { it.key == "mom_1" } // goal_proof
+        controller.submitFeedback(goalA, PersonalPulseFeedbackKind.SNOOZE_8H)
+        controller.selectCategory(PersonalPulseCategoryFilter.REFLECTIONS)
+        assertTrue(ioQueue.runLast()) // Reflections GET fails
+        assertEquals(PersonalPulseCategoryFilter.REFLECTIONS, controller.state.value.category)
+        assertEquals(listOf("mom_2"), controller.state.value.edition!!.moments.map { it.key })
+
+        ioQueue.drainAll() // feedback on goal A fails
+        assertEquals(listOf("mom_2"), controller.state.value.edition!!.moments.map { it.key })
+
+        // Part (b): Switch back to ALL -> Snooze goal A (succeeds) -> switch to Reflections (GET fails) ->
+        // Undo goal A (succeeds) -> visible under Reflections MUST STILL stay ONLY reflection B!
+        failFeedback = false
+        controller.selectCategory(PersonalPulseCategoryFilter.ALL)
+        ioQueue.drainAll()
+        controller.submitFeedback(goalA, PersonalPulseFeedbackKind.SNOOZE_8H)
+        ioQueue.drainAll()
+        assertTrue(controller.state.value.undoBanner?.canUndo == true)
+
+        controller.selectCategory(PersonalPulseCategoryFilter.REFLECTIONS)
+        ioQueue.drainAll() // Reflections GET fails
+        assertEquals(listOf("mom_2"), controller.state.value.edition!!.moments.map { it.key })
+
+        controller.undoLastFeedback()
+        ioQueue.drainAll()
+        assertNull(controller.state.value.undoBanner)
+        assertEquals(listOf("mom_2"), controller.state.value.edition!!.moments.map { it.key })
+        assertEquals(listOf("mom_overflow_1"), controller.state.value.edition!!.overflowMoments.map { it.key })
+        assertTrue(controller.state.value.edition!!.overflowMoments.all { it.category == "reflections" })
+    }
+
+    @Test
+    fun `R6 P2-3 Undo reconciles by canonical momentKey across curated and overflow without duplicates`() {
+        val ioQueue = ManualQueueDispatcher()
+        var moveAToOverflow = false
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    val base = sampleEdition()
+                    val ed = if (moveAToOverflow) {
+                        val movedA = base.moments.first { it.key == "mom_1" }.copy(title = "Fresh server title in overflow")
+                        val remainingB = base.moments.filterNot { it.key == "mom_1" }
+                        base.copy(
+                            moments = remainingB,
+                            overflowMoments = listOf(movedA),
+                            curatedCount = remainingB.size,
+                        )
+                    } else {
+                        base
+                    }
+                    okResp(PersonalPulseBriefDto(edition = ed, curation = sampleCuration(), curationLoaded = true))
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                "pulse.moment.feedback" -> {
+                    val key = payload!!.jsonObject["moment_key"]!!.jsonPrimitive.content
+                    val action = payload.jsonObject["action"]!!.jsonPrimitive.content
+                    okResp(
+                        PersonalPulseFeedbackResultDto(
+                            result = PersonalMomentFeedbackResponseDto(
+                                momentKey = key,
+                                action = action,
+                                snoozedUntil = if (action == "follow_up_later") "2026-12-29T15:00:00Z" else "",
+                            ),
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        // 1. Load initial brief with mom_1 in curated.
+        controller.loadBrief()
+        ioQueue.drainAll()
+        val momA = controller.state.value.edition!!.moments.first { it.key == "mom_1" }
+
+        // 2. Snooze mom_1 (held in flight) while a silent poll moves mom_1 to overflow with a fresh title.
+        controller.submitFeedback(momA, PersonalPulseFeedbackKind.SNOOZE_8H)
+        moveAToOverflow = true
+        controller.loadBrief(refresh = false)
+        assertTrue(ioQueue.runLast()) // poll finishes first; mom_1 stays hidden while snooze is pending
+        assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+        assertFalse(controller.state.value.edition!!.overflowMoments.any { it.key == "mom_1" })
+
+        // 3. Snooze commits -> Undo banner armed -> user taps Undo.
+        ioQueue.drainAll()
+        assertTrue(controller.state.value.undoBanner?.canUndo == true)
+        controller.undoLastFeedback()
+        ioQueue.drainAll()
+
+        // 4. Strictly 1 copy of mom_1 total: in overflow with updated server title, 0 in curated!
+        val ed = controller.state.value.edition!!
+        assertEquals(0, ed.moments.count { it.key == "mom_1" })
+        assertEquals(1, ed.overflowMoments.count { it.key == "mom_1" })
+        assertEquals("Fresh server title in overflow", ed.overflowMoments.first { it.key == "mom_1" }.title)
+    }
+
+    @Test
+    fun `R6 P2-4 authoritative post-commit reload returning expired snooze retires Undo banner and preserves fresh title`() {
+        val ioQueue = ManualQueueDispatcher()
+        var serverMode = "initial" // initial -> snoozed_absent -> expired_returned
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    val base = sampleEdition()
+                    val ed = when (serverMode) {
+                        "snoozed_absent" -> base.copy(
+                            moments = base.moments.filterNot { it.key == "mom_1" },
+                            curatedCount = 1,
+                        )
+                        "expired_returned" -> base.copy(
+                            moments = base.moments.map {
+                                if (it.key == "mom_1") it.copy(title = "Fresh title after 8h snooze expiry") else it
+                            },
+                        )
+                        else -> base
+                    }
+                    okResp(PersonalPulseBriefDto(edition = ed, curation = sampleCuration(), curationLoaded = true))
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                "pulse.moment.feedback" -> {
+                    val key = payload!!.jsonObject["moment_key"]!!.jsonPrimitive.content
+                    val action = payload.jsonObject["action"]!!.jsonPrimitive.content
+                    okResp(
+                        PersonalPulseFeedbackResultDto(
+                            result = PersonalMomentFeedbackResponseDto(
+                                momentKey = key,
+                                action = action,
+                                snoozedUntil = if (action == "follow_up_later") "2026-12-29T15:00:00Z" else "",
+                            ),
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        controller.loadBrief()
+        ioQueue.drainAll()
+        val momA = controller.state.value.edition!!.moments.first { it.key == "mom_1" }
+
+        // Start Snooze on mom_1 + start a pre-commit poll BEFORE commit.
+        controller.submitFeedback(momA, PersonalPulseFeedbackKind.SNOOZE_8H)
+        controller.loadBrief(refresh = false)
+        assertTrue(ioQueue.runNext()) // snooze commits first
+        assertNotNull(controller.state.value.undoBanner)
+
+        // Pre-commit poll arrives returning stale mom_1 -> mom_1 stays hidden AND Undo banner stays active!
+        ioQueue.drainAll()
+        assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+        assertNotNull(controller.state.value.undoBanner)
+
+        // Post-commit GET while mom_1 is STILL absent on server -> Undo banner stays active!
+        serverMode = "snoozed_absent"
+        controller.loadBrief(refresh = false)
+        ioQueue.drainAll()
+        assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+        assertNotNull(controller.state.value.undoBanner)
+
+        // Post-commit GET after 8h snooze expiry returning mom_1 with fresh title ->
+        // Undo banner MUST immediately retire and fresh title MUST display cleanly!
+        serverMode = "expired_returned"
+        controller.loadBrief(refresh = true)
+        ioQueue.drainAll()
+        assertNull(controller.state.value.undoBanner)
+        val freshMom = controller.state.value.edition!!.moments.firstOrNull { it.key == "mom_1" }
+        assertNotNull(freshMom)
+        assertEquals("Fresh title after 8h snooze expiry", freshMom!!.title)
+    }
+
+    @Test
+    fun `R6 P3 offline category switch preserves manualRefreshToken until in-flight refresh completes`() {
+        val ioQueue = ManualQueueDispatcher()
+        var online = true
+        val refreshFlags = mutableListOf<Boolean>()
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    refreshFlags.add(payload?.jsonObject?.get("refresh")?.jsonPrimitive?.boolean ?: false)
+                    okResp(
+                        PersonalPulseBriefDto(
+                            edition = sampleEdition(),
+                            curation = sampleCuration(),
+                            curationLoaded = true,
+                        ),
+                    )
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            isOnline = { online },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        // 1. Initial load (refresh=false).
+        controller.loadBrief(refresh = false)
+        ioQueue.drainAll()
+        assertEquals(listOf(false), refreshFlags)
+
+        // 2. Start forced manual refresh=true (held in ioQueue).
+        controller.loadBrief(refresh = true)
+        assertTrue(controller.state.value.isRefreshing)
+
+        // 3. Go offline without workspace reset and switch category -> MUST preserve manualRefreshToken & isRefreshing!
+        online = false
+        controller.selectCategory(PersonalPulseCategoryFilter.REFLECTIONS)
+        assertTrue(controller.state.value.offline)
+        assertTrue(controller.state.value.isRefreshing)
+
+        // 4. Reconnect while first forced refresh=true is still held -> tap refresh -> MUST coalesce ([false, true])!
+        online = true
+        controller.loadBrief(refresh = true)
+        ioQueue.drainAll()
+        assertEquals(listOf(false, true), refreshFlags)
+        assertFalse(controller.state.value.isRefreshing)
+
+        // 5. After completion, a subsequent manual tap cleanly dispatches a new refresh=true!
+        controller.loadBrief(refresh = true)
+        ioQueue.drainAll()
+        assertEquals(listOf(false, true, true), refreshFlags)
+        assertFalse(controller.state.value.isRefreshing)
+    }
 }

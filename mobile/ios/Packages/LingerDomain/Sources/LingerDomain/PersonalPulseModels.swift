@@ -36,6 +36,8 @@ public struct PersonalPulseUndoBanner: Equatable, Sendable {
     public let messageKey: String
     public let canUndo: Bool
     public let token: UUID
+    public let committedAfterSeq: UInt64
+    public let editionDate: String
 
     public init(
         moment: PersonalMomentItemDTO,
@@ -43,7 +45,9 @@ public struct PersonalPulseUndoBanner: Equatable, Sendable {
         fromOverflow: Bool = false,
         messageKey: String,
         canUndo: Bool = true,
-        token: UUID = UUID()
+        token: UUID = UUID(),
+        committedAfterSeq: UInt64 = 0,
+        editionDate: String = ""
     ) {
         self.moment = moment
         self.action = action
@@ -51,6 +55,8 @@ public struct PersonalPulseUndoBanner: Equatable, Sendable {
         self.messageKey = messageKey
         self.canUndo = canUndo
         self.token = token
+        self.committedAfterSeq = committedAfterSeq
+        self.editionDate = editionDate
     }
 }
 

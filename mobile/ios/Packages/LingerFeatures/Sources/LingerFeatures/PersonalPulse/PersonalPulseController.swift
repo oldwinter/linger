@@ -155,8 +155,12 @@ public final class PersonalPulseController {
     public func selectCategory(_ next: PersonalPulseCategoryFilter, workspace: WorkspaceLease? = nil) async {
         if category == next && loaded { return }
         cancelGeneratingPoll()
+        briefGen &+= 1
         generatingPollExhausted = false
         category = next
+        if let raw = latestServerEdition {
+            edition = projectVisibleEdition(raw, seq: latestServerEditionSeq, filter: next)
+        }
         errorMessage = nil
         await loadBrief(category: next, refresh: false, workspace: workspace)
     }
@@ -202,13 +206,14 @@ public final class PersonalPulseController {
         let activeCategory = targetCategory ?? category
         if isOffline() && !isDemoMode() {
             cancelGeneratingPoll()
-            activeManualRefreshToken = nil
+            // R6 P3: Preserve activeManualRefreshToken / isRefreshing across offline category
+            // switches until the in-flight manual refresh completes or reset() runs.
             loading = false
-            isRefreshing = false
             generatingPollingActive = false
             generatingPollExhausted = false
             loaded = true
             offline = true
+            category = activeCategory
             errorMessage = nil
             return
         }
@@ -325,7 +330,20 @@ public final class PersonalPulseController {
             committedHiddenAfterSeq = committedHiddenAfterSeq.filter { $0.value >= requestSeq }
             latestServerEdition = decoded.edition
             latestServerEditionSeq = requestSeq
-            let reconciledEdition = projectVisibleEdition(decoded.edition, seq: requestSeq)
+            let reconciledEdition = projectVisibleEdition(decoded.edition, seq: requestSeq, filter: category)
+
+            // R6 P2-4: Retire expired Snooze / Undo banner once an authoritative post-commit GET
+            // returns the moment in curated/overflow or advances to a different edition date.
+            if let banner = undoBanner, requestSeq > banner.committedAfterSeq {
+                let editionDateChanged = !banner.editionDate.isEmpty
+                    && !decoded.edition.referenceDay.isEmpty
+                    && decoded.edition.referenceDay != banner.editionDate
+                let momentReturned = decoded.edition.moments.contains(where: { $0.key == banner.moment.key })
+                    || decoded.edition.overflowMoments.contains(where: { $0.key == banner.moment.key })
+                if editionDateChanged || momentReturned {
+                    undoBanner = nil
+                }
+            }
 
             loading = false
             loaded = true
@@ -383,25 +401,53 @@ public final class PersonalPulseController {
         }
     }
 
+    /// Pure projection bound strictly to `filter`, sequence-bound hidden keys, and
+    /// canonical cross-list key deduplication (`curated` then `overflow`).
     private func projectVisibleEdition(
         _ raw: PersonalMomentsEditionResponseDTO,
-        seq: UInt64
+        seq: UInt64,
+        filter: PersonalPulseCategoryFilter? = nil
     ) -> PersonalMomentsEditionResponseDTO {
+        let activeFilter = filter ?? category
         var hiddenKeys = pendingHiddenMomentKeys
         for (key, committedSeq) in committedHiddenAfterSeq where seq <= committedSeq {
             hiddenKeys.insert(key)
         }
-        guard !hiddenKeys.isEmpty else { return raw }
-        let filteredCurated = raw.moments.filter { !hiddenKeys.contains($0.key) }
-        let filteredOverflow = raw.overflowMoments.filter { !hiddenKeys.contains($0.key) }
-        let removed = (raw.moments.count - filteredCurated.count)
-            + (raw.overflowMoments.count - filteredOverflow.count)
-        guard removed > 0 else { return raw }
+        var seenKeys = Set<String>()
+        var filteredCurated: [PersonalMomentItemDTO] = []
+        filteredCurated.reserveCapacity(raw.moments.count)
+        var hiddenAdded = 0
+        for item in raw.moments {
+            guard PersonalPulseValidation.matchesCategory(item, filter: activeFilter) else { continue }
+            if hiddenKeys.contains(item.key) {
+                if seenKeys.insert(item.key).inserted { hiddenAdded += 1 }
+                continue
+            }
+            if seenKeys.insert(item.key).inserted {
+                filteredCurated.append(item)
+            }
+        }
+        var filteredOverflow: [PersonalMomentItemDTO] = []
+        filteredOverflow.reserveCapacity(raw.overflowMoments.count)
+        for item in raw.overflowMoments {
+            guard PersonalPulseValidation.matchesCategory(item, filter: activeFilter) else { continue }
+            if hiddenKeys.contains(item.key) {
+                if seenKeys.insert(item.key).inserted { hiddenAdded += 1 }
+                continue
+            }
+            if seenKeys.insert(item.key).inserted {
+                filteredOverflow.append(item)
+            }
+        }
+        let unchanged = hiddenAdded == 0
+            && filteredCurated.count == raw.moments.count
+            && filteredOverflow.count == raw.overflowMoments.count
+        guard !unchanged else { return raw }
         return copyEdition(
             raw,
             moments: filteredCurated,
             overflowMoments: filteredOverflow,
-            hiddenCount: raw.hiddenCount + removed
+            hiddenCount: raw.hiddenCount + hiddenAdded
         )
     }
 
@@ -511,7 +557,7 @@ public final class PersonalPulseController {
         if removesFromStream {
             pendingHiddenMomentKeys.insert(key)
             if let raw = latestServerEdition {
-                edition = projectVisibleEdition(raw, seq: latestServerEditionSeq)
+                edition = projectVisibleEdition(raw, seq: latestServerEditionSeq, filter: category)
             }
         }
         errorMessage = nil
@@ -532,21 +578,29 @@ public final class PersonalPulseController {
 
         let resp = await dispatch(type: "pulse.moment.feedback", payload: .object(obj), workspace: lease)
         let epochMatches = (hostEpoch == epoch)
+        let decodedFeedback = resp.ok ? (try? resp.data?.decode(PersonalPulseFeedbackResultDTO.self)) : nil
+        let staleRejection = !resp.ok && (isStaleWorkspaceCode(resp.code) || !lease.isCurrent)
+        var committedSeqForBanner: UInt64 = 0
         if epochMatches {
             inFlightMomentKeys.remove(key)
+            if removesFromStream && (decodedFeedback != nil || staleRejection) {
+                // R5 P2-3 + R6 P2-1: Sequence-bind committed hides AND stale-scope suppressions
+                // BEFORE removing from pendingHiddenMomentKeys so a subsequent projection never
+                // resurrects the card prior to a fresh authoritative GET or workspace reset.
+                let prevSeq = committedHiddenAfterSeq[key] ?? 0
+                let boundSeq = max(prevSeq, briefRequestSeq)
+                committedHiddenAfterSeq[key] = boundSeq
+                committedSeqForBanner = boundSeq
+            }
             pendingHiddenMomentKeys.remove(key)
             pendingFeedbackKeys.remove(key)
         }
         guard epochMatches else { return }
 
-        if resp.ok, let decoded = try? resp.data?.decode(PersonalPulseFeedbackResultDTO.self) {
-            if removesFromStream {
-                // P2-3: Sequence-bind committed hides to the highest brief request already initiated.
-                let prevSeq = committedHiddenAfterSeq[key] ?? 0
-                committedHiddenAfterSeq[key] = max(prevSeq, briefRequestSeq)
-                if let raw = latestServerEdition {
-                    edition = projectVisibleEdition(raw, seq: latestServerEditionSeq)
-                }
+        let editionDateForBanner = latestServerEdition?.referenceDay ?? ""
+        if let decoded = decodedFeedback {
+            if removesFromStream, let raw = latestServerEdition {
+                edition = projectVisibleEdition(raw, seq: latestServerEditionSeq, filter: category)
             }
             let savedPocketConfirmed = decoded.result.savedToPocketNote
             if action == .gotIt {
@@ -565,7 +619,9 @@ public final class PersonalPulseController {
                     action: action,
                     fromOverflow: fromOverflow,
                     messageKey: "pulse_toast_snoozed",
-                    canUndo: true
+                    canUndo: true,
+                    committedAfterSeq: committedSeqForBanner,
+                    editionDate: editionDateForBanner
                 )
             } else if action == .lessLikeThis {
                 // TeamHub stay_silent writes a 30-day topic suppression with no acknowledge
@@ -575,21 +631,22 @@ public final class PersonalPulseController {
                     action: action,
                     fromOverflow: fromOverflow,
                     messageKey: "pulse_muted_notice_30d",
-                    canUndo: false
+                    canUndo: false,
+                    committedAfterSeq: committedSeqForBanner,
+                    editionDate: editionDateForBanner
                 )
             }
             return
         }
 
-        // P2-1: Never roll back into a new workspace when rejected with WORKSPACE_CHANGED / STALE_SCOPE or stale lease.
-        if isStaleWorkspaceCode(resp.code) || !lease.isCurrent {
+        // R6 P2-1: Never roll back into a new workspace when rejected with WORKSPACE_CHANGED / STALE_SCOPE or stale lease.
+        if staleRejection {
             return
         }
 
-        // P2-2: Re-project from latestServerEdition so an ordinary failure cleanly
-        // restores this card even when a background silent poll arrived mid-flight.
+        // R6 P2-2: Re-project from latestServerEdition strictly under active category.
         if removesFromStream, let raw = latestServerEdition {
-            edition = projectVisibleEdition(raw, seq: latestServerEditionSeq)
+            edition = projectVisibleEdition(raw, seq: latestServerEditionSeq, filter: category)
         }
         if undoBanner?.moment.key == key {
             undoBanner = nil
@@ -665,14 +722,14 @@ public final class PersonalPulseController {
                 topicSignature: banner.moment.topicSignature
             )
             if let curRaw = latestServerEdition {
-                let updatedRaw: PersonalMomentsEditionResponseDTO
-                if PersonalPulseValidation.matchesCategory(restored, filter: category) {
-                    updatedRaw = upsertRestoredMoment(curRaw, item: restored, fromOverflow: banner.fromOverflow)
-                } else {
-                    updatedRaw = curRaw
-                }
+                let updatedRaw = reconcileUndoneMoment(
+                    curRaw,
+                    snapshot: restored,
+                    fromOverflow: banner.fromOverflow,
+                    bannerEditionDate: banner.editionDate
+                )
                 latestServerEdition = updatedRaw
-                edition = projectVisibleEdition(updatedRaw, seq: latestServerEditionSeq)
+                edition = projectVisibleEdition(updatedRaw, seq: latestServerEditionSeq, filter: category)
             }
             if undoBanner?.token == bannerToken {
                 undoBanner = nil
@@ -879,36 +936,80 @@ public final class PersonalPulseController {
 
     // MARK: - Helpers
 
-    private func upsertRestoredMoment(
+    /// R6 P2-3: Reconciles an undone moment strictly against `latestServerEdition`:
+    /// - If the server edition already carries `snapshot.key` in EITHER curated or overflow
+    ///   (e.g. a silent poll moved or refreshed it), keep that single up-to-date server copy
+    ///   in its server-assigned list instead of inserting a duplicate stale snapshot.
+    /// - Only when `snapshot.key` is absent from both lists (and edition dates match), strip
+    ///   defensively and insert `snapshot` into its original list.
+    private func reconcileUndoneMoment(
         _ current: PersonalMomentsEditionResponseDTO,
-        item: PersonalMomentItemDTO,
-        fromOverflow: Bool
+        snapshot: PersonalMomentItemDTO,
+        fromOverflow: Bool,
+        bannerEditionDate: String
     ) -> PersonalMomentsEditionResponseDTO {
-        if fromOverflow {
-            if let existingIdx = current.overflowMoments.firstIndex(where: { $0.key == item.key }) {
-                var replaced = current.overflowMoments
-                replaced[existingIdx] = item
-                return copyEdition(current, overflowMoments: replaced)
+        let key = snapshot.key
+        if current.moments.contains(where: { $0.key == key }) {
+            let cleanedCurated = current.moments.map {
+                $0.key == key ? clearSuppressionFlags($0) : $0
             }
-            var next = current.overflowMoments
-            next.insert(item, at: 0)
+            let dedupedOverflow = current.overflowMoments.filter { $0.key != key }
+            return copyEdition(current, moments: cleanedCurated, overflowMoments: dedupedOverflow)
+        }
+        if current.overflowMoments.contains(where: { $0.key == key }) {
+            let cleanedOverflow = current.overflowMoments.map {
+                $0.key == key ? clearSuppressionFlags($0) : $0
+            }
+            return copyEdition(current, overflowMoments: cleanedOverflow)
+        }
+        let sameEditionDate = bannerEditionDate.isEmpty
+            || current.referenceDay.isEmpty
+            || current.referenceDay == bannerEditionDate
+        guard sameEditionDate else { return current }
+        let cleanCurated = current.moments.filter { $0.key != key }
+        let cleanOverflow = current.overflowMoments.filter { $0.key != key }
+        if fromOverflow {
+            var nextOverflow = cleanOverflow
+            nextOverflow.insert(snapshot, at: 0)
             return copyEdition(
                 current,
-                overflowMoments: next,
+                moments: cleanCurated,
+                overflowMoments: nextOverflow,
                 hiddenCount: max(0, current.hiddenCount - 1)
             )
         }
-        if let existingIdx = current.moments.firstIndex(where: { $0.key == item.key }) {
-            var replaced = current.moments
-            replaced[existingIdx] = item
-            return copyEdition(current, moments: replaced)
-        }
-        var next = current.moments
-        next.insert(item, at: 0)
+        var nextCurated = cleanCurated
+        nextCurated.insert(snapshot, at: 0)
         return copyEdition(
             current,
-            moments: next,
+            moments: nextCurated,
+            overflowMoments: cleanOverflow,
             hiddenCount: max(0, current.hiddenCount - 1)
+        )
+    }
+
+    private func clearSuppressionFlags(_ item: PersonalMomentItemDTO) -> PersonalMomentItemDTO {
+        PersonalMomentItemDTO(
+            key: item.key,
+            category: item.category,
+            kind: item.kind,
+            title: item.title,
+            summary: item.summary,
+            timestamp: item.timestamp,
+            sourceLabel: item.sourceLabel,
+            sourceRef: item.sourceRef,
+            routePath: item.routePath,
+            proof: item.proof,
+            feedbackAction: PersonalPulseFeedbackKind.gotIt.rawValue,
+            feedbackRuleId: item.feedbackRuleId,
+            isNew: item.isNew,
+            snoozedUntil: "",
+            muted: false,
+            priorityScore: item.priorityScore,
+            goalId: item.goalId,
+            evidenceRefs: item.evidenceRefs,
+            recommendedAction: item.recommendedAction,
+            topicSignature: item.topicSignature
         )
     }
 

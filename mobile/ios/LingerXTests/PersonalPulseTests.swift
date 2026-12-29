@@ -18,12 +18,17 @@ private actor PulseTestBridge: CoreBridgeClient {
 
     var calls: [RecordedCall] = []
     var failFeedbackKeys: Set<String> = []
+    var failFeedbackActions: Set<String>? = nil
+    var failBriefCategories: Set<String> = []
     var rejectWorkspaceChangedTypes: Set<String> = []
+    var rejectWorkspaceChangedKeys: Set<String>? = nil
     var rejectWorkspaceChangedCode: String = "WORKSPACE_CHANGED"
     var holdNextDispatchesCount: Int = 0
     var holdActionTypes: Set<String>? = nil
     private var heldContinuations: [CheckedContinuation<Void, Never>] = []
     var moments: [PersonalMomentItemDTO]
+    var overflowMoments: [PersonalMomentItemDTO] = []
+    var referenceDay: String = "2026-12-29"
     var curation: PersonalPulseCurationDTO
     var curationLoadFails: Bool = false
     var saveToPocketFails: Bool = false
@@ -69,7 +74,10 @@ private actor PulseTestBridge: CoreBridgeClient {
 
     func setOptions(
         failFeedbackKeys: Set<String>? = nil,
+        failFeedbackActions: Set<String>? = nil,
+        failBriefCategories: Set<String>? = nil,
         rejectWorkspaceChangedTypes: Set<String>? = nil,
+        rejectWorkspaceChangedKeys: Set<String>? = nil,
         rejectWorkspaceChangedCode: String? = nil,
         holdNextDispatchesCount: Int? = nil,
         holdActionTypes: Set<String>? = nil,
@@ -77,10 +85,15 @@ private actor PulseTestBridge: CoreBridgeClient {
         saveToPocketFails: Bool? = nil,
         generatingRemaining: Int? = nil,
         moments: [PersonalMomentItemDTO]? = nil,
+        overflowMoments: [PersonalMomentItemDTO]? = nil,
+        referenceDay: String? = nil,
         curation: PersonalPulseCurationDTO? = nil
     ) {
         if let failFeedbackKeys { self.failFeedbackKeys = failFeedbackKeys }
+        if let failFeedbackActions { self.failFeedbackActions = failFeedbackActions }
+        if let failBriefCategories { self.failBriefCategories = failBriefCategories }
         if let rejectWorkspaceChangedTypes { self.rejectWorkspaceChangedTypes = rejectWorkspaceChangedTypes }
+        if let rejectWorkspaceChangedKeys { self.rejectWorkspaceChangedKeys = rejectWorkspaceChangedKeys }
         if let rejectWorkspaceChangedCode { self.rejectWorkspaceChangedCode = rejectWorkspaceChangedCode }
         if let holdNextDispatchesCount {
             self.holdNextDispatchesCount = holdNextDispatchesCount
@@ -92,6 +105,8 @@ private actor PulseTestBridge: CoreBridgeClient {
         if let saveToPocketFails { self.saveToPocketFails = saveToPocketFails }
         if let generatingRemaining { self.generatingRemaining = generatingRemaining }
         if let moments { self.moments = moments }
+        if let overflowMoments { self.overflowMoments = overflowMoments }
+        if let referenceDay { self.referenceDay = referenceDay }
         if let curation { self.curation = curation }
     }
 
@@ -151,7 +166,10 @@ private actor PulseTestBridge: CoreBridgeClient {
             return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
         }
         if rejectWorkspaceChangedTypes.contains(type) {
-            return ActionResponseDTO(ok: false, code: rejectWorkspaceChangedCode)
+            let momentKey = payload?.objectValue?["moment_key"]?.stringValue ?? ""
+            if rejectWorkspaceChangedKeys == nil || rejectWorkspaceChangedKeys?.contains(momentKey) == true {
+                return ActionResponseDTO(ok: false, code: rejectWorkspaceChangedCode)
+            }
         }
         return respond(type: type, payload: payload)
     }
@@ -160,19 +178,26 @@ private actor PulseTestBridge: CoreBridgeClient {
         switch type {
         case "pulse.brief.get":
             let cat = payload?.objectValue?["category"]?.stringValue ?? "all"
+            if failBriefCategories.contains(cat) {
+                return ActionResponseDTO(ok: false, rev: 1, code: "INTERNAL", message: "category brief failed")
+            }
             let filtered = moments.filter { item in
+                (cat.isEmpty || cat == "all" || item.category == cat) && !item.muted && item.snoozedUntil.isEmpty
+            }
+            let filteredOverflow = overflowMoments.filter { item in
                 (cat.isEmpty || cat == "all" || item.category == cat) && !item.muted && item.snoozedUntil.isEmpty
             }
             let isGen = generatingRemaining > 0
             if generatingRemaining > 0 { generatingRemaining -= 1 }
             let ed = PersonalMomentsEditionResponseDTO(
                 editionSlot: "morning",
-                referenceDay: "2026-12-29",
+                referenceDay: referenceDay,
                 generatedAt: "2026-12-29T07:00:00Z",
                 headline: "Today's Brief",
                 moments: filtered,
                 generating: isGen,
-                curatedCount: filtered.count
+                curatedCount: filtered.count,
+                overflowMoments: filteredOverflow
             )
             let dto = PersonalPulseBriefDTO(
                 edition: ed,
@@ -187,7 +212,9 @@ private actor PulseTestBridge: CoreBridgeClient {
         case "pulse.moment.feedback":
             let key = payload?.objectValue?["moment_key"]?.stringValue ?? ""
             let action = payload?.objectValue?["action"]?.stringValue ?? ""
-            if failFeedbackKeys.contains(key) {
+            if failFeedbackKeys.contains(key),
+               (failFeedbackActions == nil || failFeedbackActions?.contains(action) == true)
+            {
                 return ActionResponseDTO(ok: false, rev: 1, code: "ACTION_FAILED", message: "transient failure")
             }
             let res = PersonalMomentFeedbackResponseDTO(
@@ -836,5 +863,277 @@ final class PersonalPulseTests: XCTestCase {
         XCTAssertEqual(refreshFlags.count, 8)
         XCTAssertEqual(refreshFlags.filter { $0 }.count, 1)
         XCTAssertEqual(refreshFlags.last, false)
+    }
+
+    @MainActor
+    func testR6P2StaleScopeSuppressionSurvivesHidingAnotherCardUntilFreshGet() async throws {
+        for staleCode in ["STALE_SCOPE", "WORKSPACE_CHANGED"] {
+            let spy = PulseTestBridge()
+            let lease1 = try XCTUnwrap(WorkspaceLease(scope: "ws_r6_stale", generation: 1))
+            let lease2 = try XCTUnwrap(WorkspaceLease(scope: "ws_r6_stale", generation: 2))
+            var activeLease: WorkspaceLease? = lease1
+
+            let ctrl = PersonalPulseController(
+                bridge: spy,
+                workspaceProvider: { activeLease },
+                onWorkspaceChanged: { activeLease = lease2 },
+                isDemoMode: { false },
+                isOffline: { false },
+                languageProvider: { .en }
+            )
+
+            await ctrl.loadBrief(refresh: false)
+            let momA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" }))
+            let momB = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_b" }))
+
+            // Hide A -> bridge rejects with STALE_SCOPE / WORKSPACE_CHANGED (before reset):
+            // A stays hidden, no error/undo banner.
+            await spy.setOptions(
+                rejectWorkspaceChangedTypes: ["pulse.moment.feedback"],
+                rejectWorkspaceChangedKeys: ["mom_a"],
+                rejectWorkspaceChangedCode: staleCode
+            )
+            await ctrl.submitFeedback(item: momA, action: .snooze8h)
+            XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_b"])
+            XCTAssertNil(ctrl.errorMessage)
+            XCTAssertNil(ctrl.undoBanner)
+
+            // Hide B -> re-projecting latestServerEdition MUST keep A hidden with only 1 GET total!
+            await ctrl.submitFeedback(item: momB, action: .lessLikeThis)
+            let callsBeforeFreshGet = await spy.recordedCalls()
+            let getCountBeforeFresh = callsBeforeFreshGet.filter { $0.type == "pulse.brief.get" }.count
+            XCTAssertEqual(getCountBeforeFresh, 1)
+            XCTAssertEqual(ctrl.edition?.moments.map(\.key), [])
+
+            // Fresh authoritative GET prunes stale suppression and shows server truth.
+            await ctrl.loadBrief(refresh: true)
+            let callsAfterFreshGet = await spy.recordedCalls()
+            let getCountAfterFresh = callsAfterFreshGet.filter { $0.type == "pulse.brief.get" }.count
+            XCTAssertEqual(getCountAfterFresh, 2)
+            XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_a", "mom_b"])
+        }
+    }
+
+    @MainActor
+    func testR6P2FailedFeedbackAndUndoRespectSelectedCategoryWhenCategoryGetFails() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r6_cat", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        let goalA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" })) // goal_proof
+
+        // Part (a): Hold failing snooze on goal A -> switch to Reflections (GET fails) ->
+        // feedback on A fails -> visible under Reflections MUST stay ONLY reflection mom_b!
+        await spy.setOptions(
+            failFeedbackKeys: ["mom_a"],
+            failFeedbackActions: ["follow_up_later"],
+            failBriefCategories: ["reflections"],
+            holdNextDispatchesCount: 1,
+            holdActionTypes: ["pulse.moment.feedback"]
+        )
+        let failTask = Task { await ctrl.submitFeedback(item: goalA, action: .snooze8h, workspace: lease) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+
+        await ctrl.selectCategory(.reflections, workspace: lease)
+        XCTAssertEqual(ctrl.category, .reflections)
+        XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_b"])
+
+        await spy.releaseAllHeld()
+        await failTask.value
+        XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_b"])
+
+        // Part (b): Return to All -> Snooze goal A (succeeds) -> switch to Reflections (GET fails) ->
+        // Undo goal A (succeeds) -> visible under Reflections MUST STILL stay ONLY reflection mom_b!
+        await spy.setOptions(failFeedbackKeys: [])
+        await ctrl.selectCategory(.all, workspace: lease)
+        await ctrl.submitFeedback(item: goalA, action: .snooze8h, workspace: lease)
+        XCTAssertEqual(ctrl.undoBanner?.canUndo, true)
+
+        await ctrl.selectCategory(.reflections, workspace: lease)
+        XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_b"])
+
+        await ctrl.undoLastFeedback(workspace: lease)
+        XCTAssertNil(ctrl.undoBanner)
+        XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_b"])
+        XCTAssertTrue(ctrl.edition?.overflowMoments.isEmpty ?? false)
+    }
+
+    @MainActor
+    func testR6P2UndoReconcilesByCanonicalMomentKeyAcrossCuratedAndOverflowWithoutDuplicates() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r6_undo_move", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        // 1. Initial brief has mom_a in curated.
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        let momA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" }))
+        let momB = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_b" }))
+
+        // 2. Hold snooze on mom_a while a silent poll moves mom_a to overflow with an updated title.
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.moment.feedback"])
+        let snoozeTask = Task { await ctrl.submitFeedback(item: momA, action: .snooze8h, workspace: lease) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+
+        let movedA = PersonalMomentItemDTO(
+            key: "mom_a",
+            category: "goal_proof",
+            kind: "checkpoint_ready",
+            title: "Fresh server title in overflow",
+            summary: "Moved to overflow by server.",
+            timestamp: "2026-12-29T06:50:00Z",
+            sourceLabel: "Goal progress",
+            topicSignature: "release-checkpoint"
+        )
+        await spy.setOptions(moments: [momB], overflowMoments: [movedA])
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        XCTAssertFalse(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? true)
+        XCTAssertFalse(ctrl.edition?.overflowMoments.contains(where: { $0.key == "mom_a" }) ?? true)
+
+        // 3. Commit snooze -> tap Undo -> strictly 1 copy of mom_a in overflow with updated title!
+        await spy.releaseAllHeld()
+        await snoozeTask.value
+        XCTAssertEqual(ctrl.undoBanner?.canUndo, true)
+
+        await ctrl.undoLastFeedback(workspace: lease)
+        XCTAssertNil(ctrl.undoBanner)
+        let curatedCopies = ctrl.edition?.moments.filter { $0.key == "mom_a" } ?? []
+        let overflowCopies = ctrl.edition?.overflowMoments.filter { $0.key == "mom_a" } ?? []
+        XCTAssertEqual(curatedCopies.count, 0)
+        XCTAssertEqual(overflowCopies.count, 1)
+        XCTAssertEqual(overflowCopies.first?.title, "Fresh server title in overflow")
+    }
+
+    @MainActor
+    func testR6P2AuthoritativePostCommitReloadRetiresExpiredSnoozeUndoBanner() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r6_retire", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        let momA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" }))
+        let momB = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_b" }))
+
+        // Start snooze (held) and a pre-commit poll (held) BEFORE commit.
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.moment.feedback"])
+        let snoozeTask = Task { await ctrl.submitFeedback(item: momA, action: .snooze8h, workspace: lease) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.brief.get"])
+        let preCommitPoll = Task { await ctrl.loadBrief(refresh: false, workspace: lease) }
+        while await spy.heldCount() < 2 {
+            await Task.yield()
+        }
+
+        // Commit snooze FIRST, then complete pre-commit poll -> mom_a stays hidden AND Undo banner stays active!
+        await spy.releaseNextHeld()
+        await snoozeTask.value
+        XCTAssertNotNil(ctrl.undoBanner)
+
+        await spy.releaseAllHeld()
+        await preCommitPoll.value
+        XCTAssertFalse(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? true)
+        XCTAssertNotNil(ctrl.undoBanner)
+
+        // Post-commit GET where mom_a is still absent on server -> Undo banner stays active!
+        await spy.setOptions(moments: [momB])
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        XCTAssertFalse(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? true)
+        XCTAssertNotNil(ctrl.undoBanner)
+
+        // Post-commit GET after snooze expires returning mom_a with fresh title ->
+        // Undo banner MUST retire immediately and fresh title MUST be preserved!
+        let freshA = PersonalMomentItemDTO(
+            key: "mom_a",
+            category: "goal_proof",
+            kind: "checkpoint_ready",
+            title: "Fresh title after 8h snooze expiry",
+            summary: "Returned after snooze expired.",
+            timestamp: "2026-12-29T15:00:00Z",
+            sourceLabel: "Goal progress",
+            topicSignature: "release-checkpoint"
+        )
+        await spy.setOptions(moments: [freshA, momB])
+        await ctrl.loadBrief(refresh: true, workspace: lease)
+        XCTAssertNil(ctrl.undoBanner)
+        let returnedA = ctrl.edition?.moments.first(where: { $0.key == "mom_a" })
+        XCTAssertEqual(returnedA?.title, "Fresh title after 8h snooze expiry")
+    }
+
+    @MainActor
+    func testR6P3OfflineCategorySwitchPreservesManualRefreshTokenUntilCompletion() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r6_offline", generation: 1))
+        var offline = false
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { offline },
+            languageProvider: { .en }
+        )
+
+        // 1. Initial load (refresh=false).
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+
+        // 2. Start forced manual refresh=true (held in flight).
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.brief.get"])
+        let refresh1 = Task { await ctrl.loadBrief(refresh: true, workspace: lease) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+        XCTAssertTrue(ctrl.isRefreshing)
+
+        // 3. Go offline without workspace reset and switch category -> MUST preserve manual refresh ownership!
+        offline = true
+        await ctrl.selectCategory(.reflections, workspace: lease)
+        XCTAssertTrue(ctrl.offline)
+        XCTAssertTrue(ctrl.isRefreshing)
+
+        // 4. Reconnect while first forced refresh=true is still held -> tap refresh -> coalesces ([false, true])!
+        offline = false
+        await ctrl.loadBrief(refresh: true, workspace: lease)
+        let callsWhileHeld = await spy.recordedCalls()
+        let flagsWhileHeld = callsWhileHeld
+            .filter { $0.type == "pulse.brief.get" }
+            .map { $0.payload?.objectValue?["refresh"]?.boolValue ?? false }
+        XCTAssertEqual(flagsWhileHeld, [false, true])
+
+        // 5. Release first manual refresh -> completes & clears isRefreshing -> next tap dispatches refresh=true!
+        await spy.releaseAllHeld()
+        await refresh1.value
+        XCTAssertFalse(ctrl.isRefreshing)
+
+        await ctrl.loadBrief(refresh: true, workspace: lease)
+        XCTAssertFalse(ctrl.isRefreshing)
+        let callsAfter = await spy.recordedCalls()
+        let flagsAfter = callsAfter
+            .filter { $0.type == "pulse.brief.get" }
+            .map { $0.payload?.objectValue?["refresh"]?.boolValue ?? false }
+        XCTAssertEqual(flagsAfter, [false, true, true])
     }
 }
