@@ -91,6 +91,17 @@ describe("daemon-process-exit", () => {
       startTime: "Tue Dec 29 15:47:53 2026",
       command: "",
     });
+    // Preserves literal trailing and path-component-leading ASCII spaces (R5-P1-1).
+    expect(
+      parseDarwinPsLine(
+        "  501 S    Tue Dec 29 09:49:49 2026     /tmp/dir/linger-computer-daemon \n",
+      ),
+    ).toEqual({
+      uid: 501,
+      state: "S",
+      startTime: "Tue Dec 29 09:49:49 2026",
+      command: "/tmp/dir/linger-computer-daemon ",
+    });
   });
 
   it("parses Windows process inspection JSON output cleanly", () => {
@@ -554,8 +565,8 @@ describe("daemon-process-exit", () => {
     }
   });
 
-  it("rejects Darwin binaries with spaces like 'linger-computer-daemon Helper' on both owner_file and ps_lstart paths (R4-P1-1)", () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "lx-darwin-r4-p1-1-"));
+  function setupDarwinExeFixture(prefix: string) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const lockDir = path.join(dir, "daemon.lock");
     mkdirSync(lockDir, { recursive: true, mode: 0o700 });
@@ -567,102 +578,174 @@ describe("daemon-process-exit", () => {
         pid: livePid,
         processGroupId: livePid,
         startTime: "2026-12-29T09:49:49Z",
-        nonce: "r4-p1-1-nonce",
+        nonce: `${prefix}nonce`,
       }),
     );
+    const state = { comm: "", command: "" };
+    const fakeDarwinPs: ProcessInspectExecFileSync = (_file, args) =>
+      `  501 S    ${psUtcLstart} ${args.includes("uid=,stat=,lstart=,comm=") ? state.comm : state.command}\n`;
+    const assertRejectedBoth = (executablePath: string): void => {
+      for (const opts of [
+        { stateDirectory: dir },
+        {} as Record<string, never>,
+      ]) {
+        expect(
+          captureAttachedProcessIdentity(livePid, {
+            platform: "darwin",
+            ...opts,
+            executablePath,
+            expectedUid: 501,
+            execFile: fakeDarwinPs,
+          }),
+        ).toBeUndefined();
+      }
+      for (const verification of ["owner_file", "ps_lstart"] as const) {
+        const preCaptured = {
+          pid: livePid,
+          platform: "darwin" as const,
+          verification,
+          osVerified: true,
+          startTime: psUtcLstart,
+          executablePath,
+          expectedUid: 501,
+        };
+        expect(
+          probeAttachedProcessExit(preCaptured, {
+            deepCheck: true,
+            execFile: fakeDarwinPs,
+          }),
+        ).toBe(true);
+        expect(
+          canSafelySignalAttachedProcess(preCaptured, {
+            execFile: fakeDarwinPs,
+          }),
+        ).toBe("exited");
+      }
+    };
+    return { dir, livePid, state, fakeDarwinPs, assertRejectedBoth };
+  }
 
+  it("rejects Darwin binaries with spaces like 'linger-computer-daemon Helper' on both owner_file and ps_lstart paths (R4-P1-1)", () => {
+    const f = setupDarwinExeFixture("lx-darwin-r4-p1-1-");
     const expectedBinary = "/tmp/dir/linger-computer-daemon";
     const helperBinary = "/tmp/dir/linger-computer-daemon Helper";
-    let psComm = helperBinary;
-    let psCommand = `${helperBinary} --type=renderer`;
-    const fakeDarwinPs: ProcessInspectExecFileSync = (_file, args) => {
-      const tail = args.includes("uid=,stat=,lstart=,comm=")
-        ? psComm
-        : psCommand;
-      return `  501 S    ${psUtcLstart} ${tail}\n`;
-    };
+    f.state.comm = helperBinary;
+    f.state.command = `${helperBinary} --type=renderer`;
 
-    // Binary literally named ".../linger-computer-daemon Helper" MUST NOT match ".../linger-computer-daemon"
-    // on either owner_file or ps_lstart capture/probe/signal paths.
-    expect(
-      captureAttachedProcessIdentity(livePid, {
-        platform: "darwin",
-        stateDirectory: dir,
-        executablePath: expectedBinary,
-        expectedUid: 501,
-        execFile: fakeDarwinPs,
-      }),
-    ).toBeUndefined();
-    expect(
-      captureAttachedProcessIdentity(livePid, {
-        platform: "darwin",
-        executablePath: expectedBinary,
-        expectedUid: 501,
-        execFile: fakeDarwinPs,
-      }),
-    ).toBeUndefined();
-    for (const verification of ["owner_file", "ps_lstart"] as const) {
-      const preCaptured = {
-        pid: livePid,
-        platform: "darwin" as const,
-        verification,
-        osVerified: true,
-        startTime: psUtcLstart,
-        executablePath: expectedBinary,
-        expectedUid: 501,
-      };
-      expect(
-        probeAttachedProcessExit(preCaptured, {
-          deepCheck: true,
-          execFile: fakeDarwinPs,
-        }),
-      ).toBe(true);
-      expect(
-        canSafelySignalAttachedProcess(preCaptured, { execFile: fakeDarwinPs }),
-      ).toBe("exited");
-    }
+    f.assertRejectedBoth(expectedBinary);
 
-    // Exact match against ".../linger-computer-daemon Helper" succeeds when that IS expected.
-    const helperCaptured = captureAttachedProcessIdentity(livePid, {
+    const helperCaptured = captureAttachedProcessIdentity(f.livePid, {
       platform: "darwin",
       executablePath: helperBinary,
       expectedUid: 501,
-      execFile: fakeDarwinPs,
+      execFile: f.fakeDarwinPs,
     });
     expect(helperCaptured?.osVerified).toBe(true);
     expect(
       canSafelySignalAttachedProcess(helperCaptured!, {
-        execFile: fakeDarwinPs,
+        execFile: f.fakeDarwinPs,
       }),
     ).toBe("signal");
 
-    // Script interpreter path matches exact script arg followed by flag or EOL,
-    // and rejects a space-suffixed sibling script name ("daemon-old.mjs Helper").
-    psComm = "/opt/homebrew/bin/node";
-    psCommand = "/opt/homebrew/bin/node /tmp/dir/daemon-old.mjs Helper";
-    expect(
-      captureAttachedProcessIdentity(livePid, {
-        platform: "darwin",
-        executablePath: "/tmp/dir/daemon-old.mjs",
-        expectedUid: 501,
-        execFile: fakeDarwinPs,
-      }),
-    ).toBeUndefined();
+    f.state.comm = "/opt/homebrew/bin/node";
+    f.state.command = "/opt/homebrew/bin/node /tmp/dir/daemon-old.mjs Helper";
+    f.assertRejectedBoth("/tmp/dir/daemon-old.mjs");
 
-    psCommand =
+    f.state.command =
       "/opt/homebrew/bin/node /tmp/dir/daemon-old.mjs --desktop-socket /tmp/s";
-    const scriptCaptured = captureAttachedProcessIdentity(livePid, {
+    const scriptCaptured = captureAttachedProcessIdentity(f.livePid, {
       platform: "darwin",
       executablePath: "/tmp/dir/daemon-old.mjs",
       expectedUid: 501,
-      execFile: fakeDarwinPs,
+      execFile: f.fakeDarwinPs,
     });
     expect(scriptCaptured?.osVerified).toBe(true);
     expect(
       canSafelySignalAttachedProcess(scriptCaptured!, {
-        execFile: fakeDarwinPs,
+        execFile: f.fakeDarwinPs,
       }),
     ).toBe("signal");
+  });
+
+  it("preserves trailing space in Darwin comm= and rejects 'linger-computer-daemon ' on both owner_file and ps_lstart paths (R5-P1-1)", () => {
+    const f = setupDarwinExeFixture("lx-darwin-r5-p1-1-");
+    const expectedBinary = path.join(f.dir, "linger-computer-daemon");
+    const trailingSpaceBinary = `${expectedBinary} `;
+    f.state.comm = trailingSpaceBinary;
+    f.state.command = `${trailingSpaceBinary} --config /tmp/c.json`;
+
+    f.assertRejectedBoth(expectedBinary);
+
+    const exactSpaceCaptured = captureAttachedProcessIdentity(f.livePid, {
+      platform: "darwin",
+      stateDirectory: f.dir,
+      executablePath: trailingSpaceBinary,
+      expectedUid: 501,
+      execFile: f.fakeDarwinPs,
+    });
+    expect(exactSpaceCaptured?.osVerified).toBe(true);
+    expect(
+      canSafelySignalAttachedProcess(exactSpaceCaptured!, {
+        execFile: f.fakeDarwinPs,
+      }),
+    ).toBe("signal");
+
+    f.state.comm = "/tmp/node ";
+    f.state.command = `/tmp/node  ${expectedBinary}`;
+    f.assertRejectedBoth(expectedBinary);
+  });
+
+  it("rejects ambiguous flattened macOS interpreter command lines like '- Copy' and existing '--copy' scripts (R5-P1-2)", () => {
+    const f = setupDarwinExeFixture("lx-darwin-r5-p1-2-");
+    const expectedScript = path.join(f.dir, "linger-computer-daemon");
+    writeFileSync(expectedScript, "#!/usr/bin/env node\n");
+    const dashCopyScript = `${expectedScript} - Copy`;
+    const doubleDashCopyScript = `${expectedScript} --copy`;
+    const doubleDashSockScript = `${expectedScript} --desktop-bridge-sock`;
+    f.state.comm = "/opt/homebrew/bin/node";
+
+    // "- Copy" rejected both on disk and nonexistent; "--copy" rejected on disk & absent;
+    // trailing space, double-space, and existing longer daemon-flag script all fail closed.
+    writeFileSync(dashCopyScript, "#!/usr/bin/env node\n");
+    f.state.command = `${f.state.comm} ${dashCopyScript}`;
+    f.assertRejectedBoth(expectedScript);
+    rmSync(dashCopyScript, { force: true });
+    f.assertRejectedBoth(expectedScript);
+
+    writeFileSync(doubleDashCopyScript, "#!/usr/bin/env node\n");
+    f.state.command = `${f.state.comm} ${doubleDashCopyScript}`;
+    f.assertRejectedBoth(expectedScript);
+    rmSync(doubleDashCopyScript, { force: true });
+    f.assertRejectedBoth(expectedScript);
+
+    f.state.command = `${f.state.comm} ${expectedScript} `;
+    f.assertRejectedBoth(expectedScript);
+    f.state.command = `${f.state.comm} ${expectedScript}  --desktop-bridge-sock /tmp/s.sock`;
+    f.assertRejectedBoth(expectedScript);
+
+    writeFileSync(doubleDashSockScript, "#!/usr/bin/env node\n");
+    f.state.command = `${f.state.comm} ${expectedScript} --desktop-bridge-sock /tmp/s.sock`;
+    f.assertRejectedBoth(expectedScript);
+    rmSync(doubleDashSockScript, { force: true });
+
+    for (const validCommand of [
+      `${f.state.comm} ${expectedScript}`,
+      `${f.state.comm} ${expectedScript} --desktop-bridge-sock /tmp/s.sock`,
+      `${f.state.comm} --experimental-strip-types ${expectedScript} --desktop-socket /tmp/s.sock`,
+    ]) {
+      f.state.command = validCommand;
+      const captured = captureAttachedProcessIdentity(f.livePid, {
+        platform: "darwin",
+        stateDirectory: f.dir,
+        executablePath: expectedScript,
+        expectedUid: 501,
+        execFile: f.fakeDarwinPs,
+      });
+      expect(captured?.osVerified).toBe(true);
+      expect(
+        canSafelySignalAttachedProcess(captured!, { execFile: f.fakeDarwinPs }),
+      ).toBe("signal");
+    }
   });
 
   it.skipIf(process.platform !== "linux")(

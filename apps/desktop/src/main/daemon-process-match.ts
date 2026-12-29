@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import path from "node:path";
 
 import { canonicalPathForComparison } from "./computer-daemon-bridge.js";
@@ -239,24 +240,6 @@ export function darwinUtcStartTimesEqualExact(a: string, b: string): boolean {
   return secA !== undefined && secB !== undefined && secA === secB;
 }
 
-function commandStartsWithExecutable(
-  command: string,
-  prefixPath: string,
-  caseInsensitive: boolean,
-): boolean {
-  const trimmedCmd = command.trimStart();
-  if (!prefixPath || trimmedCmd.length < prefixPath.length) return false;
-  const head = trimmedCmd.slice(0, prefixPath.length);
-  const matched = caseInsensitive
-    ? head.toLowerCase() === prefixPath.toLowerCase()
-    : head === prefixPath;
-  if (!matched) return false;
-  return (
-    trimmedCmd.length === prefixPath.length ||
-    /\s/.test(trimmedCmd[prefixPath.length]!)
-  );
-}
-
 export function linuxExecutableMatches(
   proc: { readonly exePath?: string; readonly argv: readonly string[] },
   executablePath: string | undefined,
@@ -285,10 +268,35 @@ export function linuxExecutableMatches(
   return false;
 }
 
+const KNOWN_DAEMON_VALUE_OPTIONS = new Set([
+  "--config",
+  "--desktop-socket",
+  "--desktop-bridge-sock",
+  "--state-dir",
+]);
+
+const KNOWN_DAEMON_BOOLEAN_OPTIONS = new Set([
+  "--gateway-only",
+  "--standalone-gateway",
+]);
+
+const LEADING_INTERPRETER_LONG_FLAG_PATTERN =
+  /^--(?!eval\b|print\b|check\b)[a-z][a-z0-9-]+(?:=[^\s]+)? /;
+const DARWIN_LONG_OPTION_BOUNDARY_PATTERN = /^ --[a-z][a-z0-9-]*(?:=| |$)/;
+
+function pathEntryExists(candidatePath: string): boolean {
+  try {
+    lstatSync(candidatePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function isScriptInterpreterExecutable(executablePath: string): boolean {
-  const trimmed = executablePath.trim();
-  if (!trimmed) return false;
-  const base = path.posix.basename(trimmed).toLowerCase();
+  if (!executablePath || executablePath.trim().length === 0) return false;
+  // Never trim executablePath so a binary named "node " is not misclassified.
+  const base = path.posix.basename(executablePath).toLowerCase();
   return SCRIPT_INTERPRETER_BASENAMES.has(base);
 }
 
@@ -296,30 +304,111 @@ function stripLeadingExecutable(
   command: string,
   comm: string,
 ): string | undefined {
-  const trimmedCmd = command.trim();
-  const trimmedComm = comm.trim();
-  if (!trimmedCmd || !trimmedComm) return undefined;
-  if (commandStartsWithExecutable(trimmedCmd, trimmedComm, true)) {
-    return trimmedCmd.slice(trimmedComm.length).trimStart();
-  }
-  const canonicalComm = canonicalPathForComparison(trimmedComm, "darwin");
-  if (commandStartsWithExecutable(trimmedCmd, canonicalComm, true)) {
-    return trimmedCmd.slice(canonicalComm.length).trimStart();
-  }
-  const firstToken = trimmedCmd.split(/\s+/)[0];
+  if (!command || !comm) return undefined;
   if (
-    firstToken &&
-    path.isAbsolute(firstToken) &&
-    canonicalPathForComparison(firstToken, "darwin") === canonicalComm
+    command.length > comm.length &&
+    command.slice(0, comm.length).toLowerCase() === comm.toLowerCase() &&
+    command[comm.length] === " "
   ) {
-    return trimmedCmd.slice(firstToken.length).trimStart();
+    return command.slice(comm.length + 1);
+  }
+  const canonicalComm = canonicalPathForComparison(comm, "darwin");
+  if (
+    command.length > canonicalComm.length &&
+    command.slice(0, canonicalComm.length).toLowerCase() ===
+      canonicalComm.toLowerCase() &&
+    command[canonicalComm.length] === " "
+  ) {
+    return command.slice(canonicalComm.length + 1);
+  }
+  const firstSpace = command.indexOf(" ");
+  if (firstSpace > 0) {
+    const firstToken = command.slice(0, firstSpace);
+    if (
+      path.isAbsolute(firstToken) &&
+      canonicalPathForComparison(firstToken, "darwin") === canonicalComm
+    ) {
+      return command.slice(firstSpace + 1);
+    }
   }
   return undefined;
 }
 
-function hasExactArgumentBoundary(remainder: string): boolean {
-  const trimmed = remainder.trimStart();
-  return trimmed.length === 0 || trimmed.startsWith("-");
+function stripLeadingInterpreterLongFlags(afterInterp: string): string {
+  let cursor = afterInterp;
+  while (cursor.startsWith("--") && !pathEntryExists(cursor)) {
+    const match = LEADING_INTERPRETER_LONG_FLAG_PATTERN.exec(cursor);
+    if (!match) break;
+    cursor = cursor.slice(match[0].length);
+  }
+  return cursor;
+}
+
+function matchPrefixWithSpaceOrEnd(
+  text: string,
+  prefix: string,
+): { readonly matchedPrefix: string; readonly remainder: string } | undefined {
+  if (!prefix || text.length < prefix.length) return undefined;
+  if (text.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) {
+    return undefined;
+  }
+  if (text.length > prefix.length && text[prefix.length] !== " ") {
+    return undefined;
+  }
+  return {
+    matchedPrefix: text.slice(0, prefix.length),
+    remainder: text.slice(prefix.length),
+  };
+}
+
+function hasLongerExistingPath(
+  basePaths: readonly string[],
+  remainder: string,
+): boolean {
+  const uniqueBases = Array.from(new Set(basePaths.filter(Boolean)));
+  for (let i = 1; i <= remainder.length; i += 1) {
+    if (i === remainder.length || remainder[i] === " ") {
+      const suffix = remainder.slice(0, i);
+      for (const base of uniqueBases) {
+        if (pathEntryExists(base + suffix)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isStrictDaemonLongOptionArgs(remainder: string): boolean {
+  if (!DARWIN_LONG_OPTION_BOUNDARY_PATTERN.test(remainder)) {
+    return false;
+  }
+  if (remainder.endsWith(" ")) {
+    return false;
+  }
+  const segments = remainder.slice(1).split(/ (?=--)/);
+  if (segments.length === 0) return false;
+  for (const segment of segments) {
+    if (KNOWN_DAEMON_BOOLEAN_OPTIONS.has(segment)) {
+      continue;
+    }
+    const valueMatch = /^(--[a-z][a-z0-9-]*)(?:=| )(.+)$/.exec(segment);
+    if (!valueMatch?.[1] || !valueMatch[2]) {
+      return false;
+    }
+    if (!KNOWN_DAEMON_VALUE_OPTIONS.has(valueMatch[1])) {
+      return false;
+    }
+    const value = valueMatch[2];
+    if (
+      value.startsWith(" ") ||
+      value.endsWith(" ") ||
+      /^--?(?:\s|$)/.test(value)
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function matchesScriptArgument(
@@ -328,40 +417,59 @@ function matchesScriptArgument(
   expectedCanonical: string,
 ): boolean {
   if (!afterInterp) return false;
-  if (
-    commandStartsWithExecutable(afterInterp, executablePath, true) &&
-    hasExactArgumentBoundary(afterInterp.slice(executablePath.length))
-  ) {
+  const scriptAndArgs = stripLeadingInterpreterLongFlags(afterInterp);
+  if (!scriptAndArgs) return false;
+
+  let match =
+    matchPrefixWithSpaceOrEnd(scriptAndArgs, executablePath) ??
+    matchPrefixWithSpaceOrEnd(scriptAndArgs, expectedCanonical);
+  if (!match) {
+    const firstSpace = scriptAndArgs.indexOf(" ");
+    const firstToken =
+      firstSpace === -1 ? scriptAndArgs : scriptAndArgs.slice(0, firstSpace);
+    if (
+      firstToken &&
+      path.isAbsolute(firstToken) &&
+      canonicalPathForComparison(firstToken, "darwin") === expectedCanonical
+    ) {
+      match = {
+        matchedPrefix: firstToken,
+        remainder: scriptAndArgs.slice(firstToken.length),
+      };
+    }
+  }
+  if (!match) return false;
+
+  // Case 1: exact zero-extra-args match (unambiguous, preserves trailing spaces).
+  if (match.remainder.length === 0) {
     return true;
   }
+
+  // Case 2: fail closed on any longer existing filesystem prefix AND require
+  // strict known daemon long-option tokens (never bare "-" or "- Copy").
   if (
-    commandStartsWithExecutable(afterInterp, expectedCanonical, true) &&
-    hasExactArgumentBoundary(afterInterp.slice(expectedCanonical.length))
+    hasLongerExistingPath(
+      [match.matchedPrefix, executablePath, expectedCanonical],
+      match.remainder,
+    )
   ) {
-    return true;
+    return false;
   }
-  const firstArg = afterInterp.split(/\s+/)[0];
-  if (
-    firstArg &&
-    path.isAbsolute(firstArg) &&
-    canonicalPathForComparison(firstArg, "darwin") === expectedCanonical &&
-    hasExactArgumentBoundary(afterInterp.slice(firstArg.length))
-  ) {
-    return true;
-  }
-  return false;
+  return isStrictDaemonLongOptionArgs(match.remainder);
 }
 
 export function darwinExecutableMatches(
   proc: { readonly comm: string; readonly command?: string },
   executablePath: string | undefined,
 ): boolean {
-  if (!executablePath) return false;
-  const comm = proc.comm.trim();
-  if (!comm) return false;
+  if (!executablePath || executablePath.trim().length === 0) return false;
+  // Preserve exact leading/trailing ASCII space bytes on comm; never trim.
+  const comm = proc.comm;
+  if (!comm || comm.trim().length === 0) return false;
   const expected = canonicalPathForComparison(executablePath, "darwin");
   // Primary match: exact equality on `ps -ww -o comm=` (never split on spaces),
-  // so `"linger-computer-daemon Helper"` can never match `"linger-computer-daemon"`.
+  // so `"linger-computer-daemon Helper"` and `"linger-computer-daemon "` can
+  // never match `"linger-computer-daemon"`.
   if (
     path.isAbsolute(comm) &&
     canonicalPathForComparison(comm, "darwin") === expected

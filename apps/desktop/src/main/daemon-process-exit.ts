@@ -173,14 +173,18 @@ export function parseLinuxProcStat(
 }
 
 export function parseDarwinPsLine(raw: string): DarwinPsLine | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const match = DARWIN_PS_LINE_PATTERN.exec(trimmed);
+  // Strip ONLY line terminators (\r?\n) and leading spaces before uid=;
+  // never trimEnd() so literal trailing ASCII spaces in comm=/command=
+  // (e.g. "/tmp/dir/linger-computer-daemon ") are preserved byte-for-byte.
+  const withoutNewline = raw.replace(/\r?\n$/, "");
+  const leadingTrimmed = withoutNewline.trimStart();
+  if (!leadingTrimmed) return undefined;
+  const match = DARWIN_PS_LINE_PATTERN.exec(leadingTrimmed);
   if (!match) return undefined;
   const uid = Number(match[1]);
   const stat = match[2];
   const startTime = match[3];
-  const command = match[4]?.trim() ?? "";
+  const command = match[4] ?? "";
   if (!Number.isInteger(uid) || uid < 0 || !stat || !startTime) {
     return undefined;
   }
@@ -364,8 +368,7 @@ function inspectDarwinProcess(
       );
       const firstCommLine = commStdout
         .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line.length > 0);
+        .find((line) => line.trim().length > 0);
       if (!firstCommLine) {
         return isProcessExited(pid) ? "esrch" : undefined;
       }
@@ -390,8 +393,7 @@ function inspectDarwinProcess(
         );
         const firstArgsLine = argsStdout
           .split(/\r?\n/)
-          .map((line) => line.trim())
-          .find((line) => line.length > 0);
+          .find((line) => line.trim().length > 0);
         if (!firstArgsLine) {
           return isProcessExited(pid) ? "esrch" : undefined;
         }
