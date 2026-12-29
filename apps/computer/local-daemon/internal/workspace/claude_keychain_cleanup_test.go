@@ -404,18 +404,36 @@ func TestClaudeProbePanickingRemoveRootNeverLeaksTempDirsOrSlots(t *testing.T) {
 }
 
 type countingBranchCycleError struct {
-	timeout  bool
-	children []error
-	unwraps  atomic.Int32
+	timeout      bool
+	children     []error
+	unwraps      atomic.Int32
+	timeoutCalls atomic.Int32
 }
 
 func (e *countingBranchCycleError) Error() string {
 	panic("must not call Error() on cyclic keychain cleanup error")
 }
 
-func (e *countingBranchCycleError) Timeout() bool { return e.timeout }
+func (e *countingBranchCycleError) Timeout() bool {
+	e.timeoutCalls.Add(1)
+	return e.timeout
+}
 
 func (e *countingBranchCycleError) Unwrap() []error {
+	e.unwraps.Add(1)
+	return e.children
+}
+
+type plainBranchCycleError struct {
+	children []error
+	unwraps  atomic.Int32
+}
+
+func (e *plainBranchCycleError) Error() string {
+	panic("must not call Error() on cyclic keychain cleanup error")
+}
+
+func (e *plainBranchCycleError) Unwrap() []error {
 	e.unwraps.Add(1)
 	return e.children
 }
@@ -558,17 +576,17 @@ func TestClaudeKeychainDeepChainsCyclesAndEdgeErrors(t *testing.T) {
 	t.Run("branching_self_cycles_sanitize_in_o1_unwraps", func(t *testing.T) {
 		for _, tc := range []struct {
 			name               string
-			makeCycle          func() *countingBranchCycleError
+			makeCycle          func() (*atomic.Int32, error)
 			wantDeadline       bool
 			wantCanceled       bool
 			wantDeleteAttempts int32
 		}{
 			{
 				name: "timeout_cycle",
-				makeCycle: func() *countingBranchCycleError {
+				makeCycle: func() (*atomic.Int32, error) {
 					c := &countingBranchCycleError{timeout: true}
 					c.children = []error{c, c}
-					return c
+					return &c.unwraps, c
 				},
 				wantDeadline:       true,
 				wantCanceled:       false,
@@ -576,10 +594,10 @@ func TestClaudeKeychainDeepChainsCyclesAndEdgeErrors(t *testing.T) {
 			},
 			{
 				name: "cancel_cycle",
-				makeCycle: func() *countingBranchCycleError {
-					c := &countingBranchCycleError{}
+				makeCycle: func() (*atomic.Int32, error) {
+					c := &plainBranchCycleError{}
 					c.children = []error{c, c, context.Canceled}
-					return c
+					return &c.unwraps, c
 				},
 				wantDeadline:       false,
 				wantCanceled:       true,
@@ -587,10 +605,10 @@ func TestClaudeKeychainDeepChainsCyclesAndEdgeErrors(t *testing.T) {
 			},
 			{
 				name: "non_timeout_non_cancel_cycle",
-				makeCycle: func() *countingBranchCycleError {
-					c := &countingBranchCycleError{}
+				makeCycle: func() (*atomic.Int32, error) {
+					c := &plainBranchCycleError{}
 					c.children = []error{c, c}
-					return c
+					return &c.unwraps, c
 				},
 				wantDeadline:       false,
 				wantCanceled:       false,
@@ -598,7 +616,7 @@ func TestClaudeKeychainDeepChainsCyclesAndEdgeErrors(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				cycleErr := tc.makeCycle()
+				unwrapCounter, cycleErr := tc.makeCycle()
 				var deleteAttempts atomic.Int32
 				restore := SetClaudeKeychainHooksForTest(
 					func(context.Context, string) ([]byte, error) { return []byte(hostClaudeFixture), nil },
@@ -628,7 +646,7 @@ func TestClaudeKeychainDeepChainsCyclesAndEdgeErrors(t *testing.T) {
 				if got := errors.Is(relErr, context.Canceled); got != tc.wantCanceled {
 					t.Fatalf("errors.Is(relErr, Canceled) = %v, want %v (err=%v)", got, tc.wantCanceled, relErr)
 				}
-				if count := cycleErr.unwraps.Load(); count > 32 {
+				if count := unwrapCounter.Load(); count > 32 {
 					t.Fatalf("branching cycle Unwrap() called %d times, want <= 32", count)
 				}
 				WaitForClaudeKeychainCleanup()
@@ -660,7 +678,7 @@ func TestClaudeKeychainDeepChainsCyclesAndEdgeErrors(t *testing.T) {
 		}
 
 		// Cyclic error returned by removeRoot() must also be sanitized to acyclic.
-		rootCycle := &countingBranchCycleError{}
+		rootCycle := &plainBranchCycleError{}
 		rootCycle.children = []error{rootCycle, rootCycle}
 		previousTempRoot := claudeProbeTempRoot
 		claudeProbeTempRoot = func(baseDir, prefix string) (string, func() error, error) {
@@ -692,6 +710,171 @@ func TestClaudeKeychainDeepChainsCyclesAndEdgeErrors(t *testing.T) {
 		}
 		if count := rootCycle.unwraps.Load(); count > 32 {
 			t.Fatalf("cyclic removeRoot Unwrap() called %d times, want <= 32", count)
+		}
+	})
+}
+
+type sliceTypedError []string
+
+func (s sliceTypedError) Error() string { return strings.Join(s, ",") }
+
+// valueInterfaceWrapperError has a comparable reflect.Type (struct{ err error }),
+// yet reflect.Value.Comparable() is false when err holds a slice-typed error.
+type valueInterfaceWrapperError struct {
+	err error
+}
+
+func (e valueInterfaceWrapperError) Error() string { return "value-interface-wrap" }
+func (e valueInterfaceWrapperError) Unwrap() error { return e.err }
+
+type countingLeafTimeoutError struct {
+	calls atomic.Int32
+}
+
+func (e *countingLeafTimeoutError) Error() string { return "counting leaf timeout" }
+func (e *countingLeafTimeoutError) Timeout() bool { e.calls.Add(1); return true }
+
+type delegatingTimeoutCycleError struct {
+	inner        error
+	timeoutCalls atomic.Int32
+	unwraps      atomic.Int32
+}
+
+func (e *delegatingTimeoutCycleError) Error() string {
+	panic("must not call Error() on delegating cycle")
+}
+func (e *delegatingTimeoutCycleError) Unwrap() error { e.unwraps.Add(1); return e.inner }
+func (e *delegatingTimeoutCycleError) Timeout() bool {
+	e.timeoutCalls.Add(1)
+	if t, ok := e.inner.(interface{ Timeout() bool }); ok {
+		return t.Timeout()
+	}
+	return false
+}
+
+func TestClaudeKeychainTwoPassDFSRegressions(t *testing.T) {
+	runProbeRelease := func(t *testing.T, firstErr error) (int32, error) {
+		t.Helper()
+		var deleteAttempts atomic.Int32
+		restore := SetClaudeKeychainHooksForTest(
+			func(context.Context, string) ([]byte, error) { return []byte(hostClaudeFixture), nil },
+			func(context.Context, string) error {
+				if deleteAttempts.Add(1) == 1 {
+					return firstErr
+				}
+				return nil
+			},
+		)
+		t.Cleanup(func() {
+			WaitForClaudeKeychainCleanup()
+			restore()
+		})
+		_, release, err := ClaudeProbeEnvironment(t.Context(), map[string]string{"HOME": t.TempDir()}, "")
+		if err != nil {
+			t.Fatalf("ClaudeProbeEnvironment setup: %v", err)
+		}
+		relErr := release()
+		WaitForClaudeKeychainCleanup()
+		if used := len(claudeProbeCleanupSlots); used != 0 {
+			t.Fatalf("cleanup slot leaked: len=%d", used)
+		}
+		return deleteAttempts.Load(), relErr
+	}
+
+	t.Run("uncomparable_value_struct_holding_slice_error_never_panics", func(t *testing.T) {
+		sliceWrap := valueInterfaceWrapperError{err: sliceTypedError{"a", "b"}}
+		class := classifyClaudeKeychainError(sliceWrap)
+		if class.isTimeout || class.hasCycle || class.incomplete || class.hasUnsafeNode {
+			t.Fatalf("classify(valueWrapper{sliceErr}) = %+v, want clean non-timeout", class)
+		}
+		joinedWithTimeout := errors.Join(sliceWrap, valueInterfaceWrapperError{err: &syntheticKeychainTimeoutError{message: "inner"}})
+		attempts, relErr := runProbeRelease(t, joinedWithTimeout)
+		if !errors.Is(relErr, context.DeadlineExceeded) || attempts != 2 {
+			t.Fatalf("uncomparable timeout join = (%v, attempts=%d), want DeadlineExceeded + 2 attempts", relErr, attempts)
+		}
+	})
+
+	t.Run("typed_nil_path_error_alone_and_joined_sanitizes_without_panic", func(t *testing.T) {
+		var typedNil *os.PathError
+		for _, tc := range []struct {
+			name         string
+			err          error
+			wantDeadline bool
+			wantAttempts int32
+		}{
+			{name: "alone", err: typedNil, wantDeadline: false, wantAttempts: 1},
+			{name: "joined_with_plain", err: errors.Join(typedNil, errors.New("other")), wantDeadline: false, wantAttempts: 1},
+			{name: "joined_with_timeout", err: errors.Join(typedNil, os.ErrDeadlineExceeded), wantDeadline: true, wantAttempts: 2},
+			{name: "delegating_wrapper_over_typed_nil", err: &delegatingTimeoutCycleError{inner: typedNil}, wantDeadline: true, wantAttempts: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				attempts, relErr := runProbeRelease(t, tc.err)
+				if got := errors.Is(relErr, context.DeadlineExceeded); got != tc.wantDeadline {
+					t.Fatalf("errors.Is(DeadlineExceeded) = %v, want %v (err=%v)", got, tc.wantDeadline, relErr)
+				}
+				_ = errors.Is(relErr, context.Canceled)
+				if attempts != tc.wantAttempts {
+					t.Fatalf("deleteAttempts = %d, want %d", attempts, tc.wantAttempts)
+				}
+			})
+		}
+	})
+
+	t.Run("over_budget_1200_path_errors_and_delegating_cycle_zero_timeout_calls", func(t *testing.T) {
+		leaf := &countingLeafTimeoutError{}
+		var deepPath error = leaf
+		for range 1200 {
+			deepPath = &os.PathError{Op: "remove", Path: "x", Err: deepPath}
+		}
+		attempts, relErr := runProbeRelease(t, deepPath)
+		if leaf.calls.Load() != 0 {
+			t.Fatalf("over-budget 1200 *os.PathError invoked out-of-budget leaf Timeout() %d times, want 0", leaf.calls.Load())
+		}
+		if !errors.Is(relErr, context.DeadlineExceeded) || attempts != 2 {
+			t.Fatalf("1200 *os.PathError = (%v, attempts=%d), want fail-closed DeadlineExceeded + 2 attempts", relErr, attempts)
+		}
+
+		delCycle := &delegatingTimeoutCycleError{}
+		delCycle.inner = delCycle
+		attempts, relErr = runProbeRelease(t, delCycle)
+		if delCycle.timeoutCalls.Load() != 0 {
+			t.Fatalf("delegating timeout cycle invoked Timeout() %d times, want 0", delCycle.timeoutCalls.Load())
+		}
+		if delCycle.unwraps.Load() > 32 {
+			t.Fatalf("delegating cycle Unwrap() called %d times, want <= 32", delCycle.unwraps.Load())
+		}
+		if !errors.Is(relErr, context.DeadlineExceeded) || attempts != 2 {
+			t.Fatalf("delegating cycle = (%v, attempts=%d), want fail-closed DeadlineExceeded + 2 attempts", relErr, attempts)
+		}
+	})
+
+	t.Run("shared_acyclic_dag_preserves_original_error_and_caps_exponential_dag", func(t *testing.T) {
+		sentinel := errors.New("shared-acyclic-sentinel")
+		sharedPlain := fmt.Errorf("shared plain: %w", sentinel)
+		dagPlain := errors.Join(sharedPlain, sharedPlain)
+		if class := classifyClaudeKeychainError(dagPlain); class.hasCycle || class.incomplete {
+			t.Fatalf("classify(shared acyclic DAG) = %+v, want hasCycle=false incomplete=false", class)
+		}
+		attempts, relErr := runProbeRelease(t, dagPlain)
+		if !errors.Is(relErr, sharedPlain) || !errors.Is(relErr, sentinel) || errors.Is(relErr, context.DeadlineExceeded) || attempts != 1 {
+			t.Fatalf("shared plain DAG = (%v, attempts=%d), want original error preserved + 1 attempt", relErr, attempts)
+		}
+
+		sharedTimeout := fmt.Errorf("shared timeout: %w", &syntheticKeychainTimeoutError{message: "shared-to"})
+		dagTimeout := errors.Join(sharedTimeout, sharedTimeout)
+		attempts, relErr = runProbeRelease(t, dagTimeout)
+		if !errors.Is(relErr, context.DeadlineExceeded) || !errors.Is(relErr, sharedTimeout) || attempts != 2 {
+			t.Fatalf("shared timeout DAG = (%v, attempts=%d), want DeadlineExceeded + original preserved + 2 attempts", relErr, attempts)
+		}
+
+		// Exponential 30-level binary diamond exceeds path budget and sanitizes cleanly.
+		var expDAG error = errors.New("diamond-leaf")
+		for range 30 {
+			expDAG = errors.Join(expDAG, expDAG)
+		}
+		attempts, relErr = runProbeRelease(t, expDAG)
+		if !errors.Is(relErr, context.DeadlineExceeded) || attempts != 2 {
+			t.Fatalf("exponential 30-level DAG = (%v, attempts=%d), want fail-closed DeadlineExceeded + 2 attempts", relErr, attempts)
 		}
 	})
 }

@@ -814,6 +814,20 @@ func (e *providerBranchCycleError) Unwrap() []error {
 	return e.children
 }
 
+type providerPlainBranchCycleError struct {
+	children []error
+	unwraps  atomic.Int32
+}
+
+func (e *providerPlainBranchCycleError) Error() string {
+	panic("must not call Error() on cyclic error")
+}
+
+func (e *providerPlainBranchCycleError) Unwrap() []error {
+	e.unwraps.Add(1)
+	return e.children
+}
+
 type providerChainWrapError struct{ inner error }
 
 func (e *providerChainWrapError) Error() string { return "wrap" }
@@ -847,20 +861,25 @@ func TestClaudeProbeNonContextKeychainTimeoutNeverPublishesReady(t *testing.T) {
 		}
 		return cur
 	}
-	makeCycle := func(timeout bool, extra ...error) (*providerBranchCycleError, error) {
-		c := &providerBranchCycleError{timeout: timeout}
+	makeTimeoutCycle := func() (*atomic.Int32, error) {
+		c := &providerBranchCycleError{timeout: true}
+		c.children = []error{c, c}
+		return &c.unwraps, c
+	}
+	makePlainCycle := func(extra ...error) (*atomic.Int32, error) {
+		c := &providerPlainBranchCycleError{}
 		c.children = append([]error{c, c}, extra...)
-		return c, c
+		return &c.unwraps, c
 	}
 
-	timeoutCycle, timeoutCycleErr := makeCycle(true)
-	cancelCycle, cancelCycleErr := makeCycle(false, context.Canceled)
-	plainCycle, plainCycleErr := makeCycle(false)
+	timeoutCycleUnwraps, timeoutCycleErr := makeTimeoutCycle()
+	cancelCycleUnwraps, cancelCycleErr := makePlainCycle(context.Canceled)
+	plainCycleUnwraps, plainCycleErr := makePlainCycle()
 
 	cases := []struct {
 		name               string
 		firstErr           error
-		cycleGuard         *providerBranchCycleError
+		cycleUnwraps       *atomic.Int32
 		wantStatus         string
 		wantTimedOut       bool
 		wantFailureKind    runtimeProbeFailureKind
@@ -873,9 +892,9 @@ func TestClaudeProbeNonContextKeychainTimeoutNeverPublishesReady(t *testing.T) {
 		{name: "joined_error_with_path_error_wrapping_timeout", firstErr: errors.Join(errors.New("unrelated warning"), &os.PathError{Op: "remove", Path: "y", Err: fmt.Errorf("wrap: %w", &providerSyntheticTimeoutError{message: "joined nested timeout"})}), wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
 		{name: "deep_80_wrapper_acyclic_timeout", firstErr: wrapChain(&providerSyntheticTimeoutError{message: "deep 80 timeout"}, 80), wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
 		{name: "over_budget_1200_wrapper_chain_fails_closed", firstErr: wrapChain(errors.New("deep non-timeout"), 1200), wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
-		{name: "branching_timeout_cycle", firstErr: timeoutCycleErr, cycleGuard: timeoutCycle, wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
-		{name: "branching_cancel_cycle", firstErr: cancelCycleErr, cycleGuard: cancelCycle, wantStatus: "error", wantTimedOut: false, wantFailureKind: runtimeProbeFailureCanceled, wantDeleteAttempts: 1},
-		{name: "branching_non_timeout_non_cancel_cycle", firstErr: plainCycleErr, cycleGuard: plainCycle, wantStatus: "ready", wantTimedOut: false, wantFailureKind: runtimeProbeFailureNone, wantDeleteAttempts: 1},
+		{name: "branching_timeout_cycle", firstErr: timeoutCycleErr, cycleUnwraps: timeoutCycleUnwraps, wantStatus: "error", wantTimedOut: true, wantFailureKind: runtimeProbeFailureTimeout, wantDeleteAttempts: 2},
+		{name: "branching_cancel_cycle", firstErr: cancelCycleErr, cycleUnwraps: cancelCycleUnwraps, wantStatus: "error", wantTimedOut: false, wantFailureKind: runtimeProbeFailureCanceled, wantDeleteAttempts: 1},
+		{name: "branching_non_timeout_non_cancel_cycle", firstErr: plainCycleErr, cycleUnwraps: plainCycleUnwraps, wantStatus: "ready", wantTimedOut: false, wantFailureKind: runtimeProbeFailureNone, wantDeleteAttempts: 1},
 	}
 
 	for _, tc := range cases {
@@ -914,8 +933,8 @@ func TestClaudeProbeNonContextKeychainTimeoutNeverPublishesReady(t *testing.T) {
 			if outcome.Status != tc.wantStatus || outcome.timedOut != tc.wantTimedOut || outcome.failureKind != tc.wantFailureKind {
 				t.Fatalf("%s: probeClaudeAuthentication = %+v, want status=%q timedOut=%v failureKind=%v", tc.name, outcome, tc.wantStatus, tc.wantTimedOut, tc.wantFailureKind)
 			}
-			if tc.cycleGuard != nil {
-				if count := tc.cycleGuard.unwraps.Load(); count > 32 {
+			if tc.cycleUnwraps != nil {
+				if count := tc.cycleUnwraps.Load(); count > 32 {
 					t.Fatalf("%s: cycle Unwrap() called %d times, want <= 32", tc.name, count)
 				}
 			}
