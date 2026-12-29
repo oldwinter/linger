@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strconv"
@@ -305,12 +306,339 @@ func IsRelayPairingURI(raw string) bool {
 	return strings.TrimSpace(u.Query().Get("d")) != ""
 }
 
+var (
+	relayPairingRootAllowedKeys = map[string]struct{}{
+		"v":          {},
+		"name":       {},
+		"host_key":   {},
+		"invite":     {},
+		"expires_at": {},
+		"relay":      {},
+		"relays":     {},
+		"lan":        {},
+		"vpn":        {},
+	}
+	relayEndpointAllowedKeys = map[string]struct{}{
+		"id":                {},
+		"url":               {},
+		"label":             {},
+		"spki_pins":         {},
+		"static_public_key": {},
+	}
+)
+
+// validateStrictJSONStringSurrogates scans every JSON string literal in raw and
+// rejects unpaired UTF-16 surrogate escapes (\uD800..\uDFFF) as well as
+// malformed \uXXXX escapes, matching mobile strict RFC 8259 parsers instead of
+// letting encoding/json silently substitute U+FFFD. Valid surrogate pairs,
+// genuine U+FFFD, and escaped literal backslashes (e.g. "\\uD800") remain accepted.
+func validateStrictJSONStringSurrogates(raw []byte) error {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '"' {
+			continue
+		}
+		i++ // advance past opening quote
+		closed := false
+		for i < len(raw) {
+			b := raw[i]
+			if b == '"' {
+				closed = true
+				break
+			}
+			if b < 0x20 {
+				return errors.New("unescaped control character in JSON string")
+			}
+			if b != '\\' {
+				i++
+				continue
+			}
+			i++
+			if i >= len(raw) {
+				return errors.New("unterminated escape sequence in JSON string")
+			}
+			switch raw[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				unit, nextIdx, err := parseStrictJSONHex4(raw, i+1)
+				if err != nil {
+					return err
+				}
+				i = nextIdx
+				if unit >= 0xD800 && unit <= 0xDBFF {
+					if i+1 >= len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+						return fmt.Errorf("unpaired high UTF-16 surrogate \\u%04X in JSON string", unit)
+					}
+					low, afterLow, err := parseStrictJSONHex4(raw, i+2)
+					if err != nil {
+						return err
+					}
+					if low < 0xDC00 || low > 0xDFFF {
+						return fmt.Errorf("unpaired high UTF-16 surrogate \\u%04X followed by \\u%04X in JSON string", unit, low)
+					}
+					i = afterLow
+				} else if unit >= 0xDC00 && unit <= 0xDFFF {
+					return fmt.Errorf("unpaired low UTF-16 surrogate \\u%04X in JSON string", unit)
+				}
+			default:
+				return errors.New("invalid escape sequence in JSON string")
+			}
+		}
+		if !closed {
+			return errors.New("unterminated JSON string literal")
+		}
+	}
+	return nil
+}
+
+func parseStrictJSONHex4(raw []byte, start int) (uint16, int, error) {
+	if start+4 > len(raw) {
+		return 0, 0, errors.New("truncated \\uXXXX escape in JSON string")
+	}
+	var val uint16
+	for k := 0; k < 4; k++ {
+		b := raw[start+k]
+		var nibble uint16
+		switch {
+		case b >= '0' && b <= '9':
+			nibble = uint16(b - '0')
+		case b >= 'a' && b <= 'f':
+			nibble = uint16(b - 'a' + 10)
+		case b >= 'A' && b <= 'F':
+			nibble = uint16(b - 'A' + 10)
+		default:
+			return 0, 0, errors.New("invalid hex digit in \\uXXXX escape in JSON string")
+		}
+		val = (val << 4) | nibble
+	}
+	return val, start + 4, nil
+}
+
+// validateStrictRelayPairingJSON enforces exact canonical lowercase keys,
+// zero duplicate or case-colliding keys, strict schema value types, and zero
+// trailing tokens before json.Unmarshal so Go matches mobile preview parsers.
+func validateStrictRelayPairingJSON(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return errors.New("relay pairing JSON is not valid UTF-8")
+	}
+	if err := validateStrictJSONStringSurrogates(raw); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("root JSON value must be an object")
+	}
+
+	seen := make(map[string]struct{}, len(relayPairingRootAllowedKeys))
+	seenFolded := make(map[string]struct{}, len(relayPairingRootAllowedKeys))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key string")
+		}
+		folded := strings.ToLower(key)
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate JSON key %q", key)
+		}
+		if _, dup := seenFolded[folded]; dup {
+			return fmt.Errorf("case-colliding JSON key %q", key)
+		}
+		if _, allowed := relayPairingRootAllowedKeys[key]; !allowed {
+			return fmt.Errorf("disallowed JSON key %q", key)
+		}
+		seen[key] = struct{}{}
+		seenFolded[folded] = struct{}{}
+
+		switch key {
+		case "v":
+			valTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			num, ok := valTok.(json.Number)
+			if !ok {
+				return errors.New("field v must be an integer")
+			}
+			if _, err := strconv.Atoi(string(num)); err != nil {
+				return fmt.Errorf("field v must be an integer: %w", err)
+			}
+		case "name", "host_key", "invite", "expires_at", "relay":
+			if err := expectJSONStringOrNull(dec, key); err != nil {
+				return err
+			}
+		case "lan", "vpn":
+			if err := expectJSONStringArrayOrNull(dec, key); err != nil {
+				return err
+			}
+		case "relays":
+			if err := expectJSONRelayArrayOrNull(dec); err != nil {
+				return err
+			}
+		}
+	}
+
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return errors.New("expected closing brace for root JSON object")
+	}
+	if extraTok, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return fmt.Errorf("trailing data after JSON object: %w", err)
+		}
+		return fmt.Errorf("unexpected trailing JSON token %v", extraTok)
+	}
+	return nil
+}
+
+func expectJSONStringOrNull(dec *json.Decoder, field string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		return nil
+	}
+	if _, ok := tok.(string); !ok {
+		return fmt.Errorf("field %s must be a string or null", field)
+	}
+	return nil
+}
+
+func expectJSONStringArrayOrNull(dec *json.Decoder, field string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		return nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return fmt.Errorf("field %s must be an array of strings or null", field)
+	}
+	for dec.More() {
+		elemTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if _, ok := elemTok.(string); !ok {
+			return fmt.Errorf("field %s elements must be non-null strings", field)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+		return fmt.Errorf("expected closing bracket for field %s", field)
+	}
+	return nil
+}
+
+func expectJSONRelayArrayOrNull(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		return nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '[' {
+		return errors.New("field relays must be an array of objects or null")
+	}
+	for dec.More() {
+		if err := expectJSONRelayObject(dec); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+		return errors.New("expected closing bracket for field relays")
+	}
+	return nil
+}
+
+func expectJSONRelayObject(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("relays elements must be JSON objects")
+	}
+	seen := make(map[string]struct{}, len(relayEndpointAllowedKeys))
+	seenFolded := make(map[string]struct{}, len(relayEndpointAllowedKeys))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key string in relays element")
+		}
+		folded := strings.ToLower(key)
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("duplicate JSON key %q in relays element", key)
+		}
+		if _, dup := seenFolded[folded]; dup {
+			return fmt.Errorf("case-colliding JSON key %q in relays element", key)
+		}
+		if _, allowed := relayEndpointAllowedKeys[key]; !allowed {
+			return fmt.Errorf("disallowed JSON key %q in relays element", key)
+		}
+		seen[key] = struct{}{}
+		seenFolded[folded] = struct{}{}
+
+		switch key {
+		case "id", "url", "label", "static_public_key":
+			if err := expectJSONStringOrNull(dec, "relays."+key); err != nil {
+				return err
+			}
+		case "spki_pins":
+			if err := expectJSONStringArrayOrNull(dec, "relays.spki_pins"); err != nil {
+				return err
+			}
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+		return errors.New("expected closing brace for relays object")
+	}
+	return nil
+}
+
 // ParseRelayPairingURI parses and validates a TeamHub Noise_XK pairing URI
 // (`linger://pair?d=<base64url(JSON)>` or `lingerx://pair?d=...`).
 func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 	raw = strings.Trim(raw, " \t")
 	if raw == "" {
 		return RelayPairingPayload{}, errors.New("discovery: empty pairing URI")
+	}
+	if strings.Contains(raw, "#") {
+		return RelayPairingPayload{}, errors.New("discovery: pairing URI must not contain a fragment")
 	}
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < 0x20 || raw[i] == 0x7f {
@@ -330,7 +658,27 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 	if u.User != nil {
 		return RelayPairingPayload{}, errors.New("discovery: pairing URI must not contain userinfo")
 	}
-	encoded := strings.TrimSpace(u.Query().Get("d"))
+	if u.RawQuery == "" {
+		return RelayPairingPayload{}, errors.New("discovery: missing relay pairing data parameter d")
+	}
+	if strings.HasPrefix(u.RawQuery, "&") || strings.HasSuffix(u.RawQuery, "&") || strings.Contains(u.RawQuery, "&&") {
+		return RelayPairingPayload{}, errors.New("discovery: malformed empty query segment in relay pairing URI")
+	}
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return RelayPairingPayload{}, fmt.Errorf("discovery: invalid relay pairing query: %w", err)
+	}
+	dVals, hasD := q["d"]
+	if !hasD || len(dVals) == 0 {
+		return RelayPairingPayload{}, errors.New("discovery: missing relay pairing data parameter d")
+	}
+	if len(dVals) > 1 {
+		return RelayPairingPayload{}, errors.New("discovery: duplicate relay pairing data parameter d")
+	}
+	if len(q) != 1 {
+		return RelayPairingPayload{}, errors.New("discovery: unexpected extra query parameters in relay pairing URI")
+	}
+	encoded := strings.TrimSpace(dVals[0])
 	if encoded == "" {
 		return RelayPairingPayload{}, errors.New("discovery: missing relay pairing data parameter d")
 	}
@@ -341,6 +689,9 @@ func ParseRelayPairingURI(raw string) (RelayPairingPayload, error) {
 		} else {
 			return RelayPairingPayload{}, fmt.Errorf("discovery: decode relay pairing data: %w", err)
 		}
+	}
+	if err := validateStrictRelayPairingJSON(decoded); err != nil {
+		return RelayPairingPayload{}, fmt.Errorf("discovery: strict relay pairing JSON validation: %w", err)
 	}
 	var wire wireParseRelayPairingPayload
 	if err := json.Unmarshal(decoded, &wire); err != nil {
