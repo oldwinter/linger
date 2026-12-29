@@ -1,15 +1,14 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { RoomComposerDraft } from "../../room-drafts";
 import type {
+  InlineQuote,
   PersistedRoomMessageIntent,
   RoomMessageOutboxScope,
-} from "../room-message-outbox";
+} from "../room-message-intent";
+
+export type { InlineQuote };
 
 type Scope = Pick<RoomMessageOutboxScope, "roomId" | "tenantId">;
-export interface InlineQuote {
-  messageId: string;
-  text: string;
-}
 
 export function quoteKey({ tenantId, roomId }: Scope) {
   return ["withdrawn-room-message", tenantId, roomId] as const;
