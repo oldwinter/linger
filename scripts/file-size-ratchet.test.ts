@@ -115,16 +115,42 @@ function captureIo(): CapturedIo {
   return state;
 }
 
-function runIsolatedGit(repoDir: string, args: string[]): string {
+function runIsolatedGit(
+  repoDir: string,
+  args: string[],
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): string {
+  const effectiveArgs =
+    args[0] === "init" ? ["init", "--template=", ...args.slice(1)] : args;
   return execFileSync(
     "git",
-    ["-c", "core.excludesFile=", "-c", "commit.gpgsign=false", ...args],
+    [
+      "-c",
+      "core.excludesFile=",
+      "-c",
+      "commit.gpgsign=false",
+      ...effectiveArgs,
+    ],
     {
       cwd: repoDir,
       encoding: "utf8",
-      env: buildIsolatedGitEnv(process.env),
+      env: buildIsolatedGitEnv(baseEnv),
     },
   );
+}
+
+function stripPathEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  emptyDir: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (key.toUpperCase() === "PATH") continue;
+    env[key] = value;
+  }
+  env.PATH = emptyDir;
+  return env;
 }
 
 describe("file-size-ratchet pure helpers", () => {
@@ -147,12 +173,16 @@ describe("file-size-ratchet pure helpers", () => {
     expect(countLines(makeLines(1000, "\r\n"))).toBe(1000);
   });
 
-  it("strips external GIT_* repo-override and config variables in buildIsolatedGitEnv", () => {
+  it("strips ALL case-insensitive GIT_* env vars including mixed-case Git_Index_File and GIT_TEMPLATE_DIR", () => {
     const cleaned = buildIsolatedGitEnv({
       PATH: "/usr/bin",
       GIT_DIR: "/other/.git",
+      git_dir: "/other-lower/.git",
       GIT_WORK_TREE: "/other",
       GIT_INDEX_FILE: "/other/.git/index",
+      Git_Index_File: "/mixed-case/.git/index",
+      GIT_TEMPLATE_DIR: "/malicious/template",
+      Git_Template_Dir: "/mixed/template",
       GIT_COMMON_DIR: "/other/.git",
       GIT_OBJECT_DIRECTORY: "/other/.git/objects",
       GIT_ALTERNATE_OBJECT_DIRECTORIES: "/alt/objects",
@@ -161,18 +191,19 @@ describe("file-size-ratchet pure helpers", () => {
       GIT_CONFIG_KEY_0: "core.excludesFile",
       GIT_CONFIG_VALUE_0: "/bad",
       GIT_CONFIG_GLOBAL: "/bad/gitconfig",
+      Git_Config_Global: "/mixed/gitconfig",
       GIT_CONFIG_SYSTEM: "/bad/system",
+      GIT_CUSTOM_ANYTHING: "should-be-stripped",
     });
     expect(cleaned.PATH).toBe("/usr/bin");
-    expect(cleaned.GIT_DIR).toBeUndefined();
-    expect(cleaned.GIT_WORK_TREE).toBeUndefined();
-    expect(cleaned.GIT_INDEX_FILE).toBeUndefined();
-    expect(cleaned.GIT_COMMON_DIR).toBeUndefined();
-    expect(cleaned.GIT_OBJECT_DIRECTORY).toBeUndefined();
-    expect(cleaned.GIT_ALTERNATE_OBJECT_DIRECTORIES).toBeUndefined();
-    expect(cleaned.GIT_CONFIG_PARAMETERS).toBeUndefined();
-    expect(cleaned.GIT_CONFIG_KEY_0).toBeUndefined();
-    expect(cleaned.GIT_CONFIG_VALUE_0).toBeUndefined();
+    for (const key of Object.keys(cleaned)) {
+      if (key.toUpperCase().startsWith("GIT_")) {
+        expect(["GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"]).toContain(key);
+      }
+    }
+    expect(cleaned.Git_Index_File).toBeUndefined();
+    expect(cleaned.GIT_TEMPLATE_DIR).toBeUndefined();
+    expect(cleaned.GIT_CUSTOM_ANYTHING).toBeUndefined();
     expect(cleaned.GIT_CONFIG_NOSYSTEM).toBe("1");
     expect(cleaned.GIT_CONFIG_GLOBAL).toBe(
       process.platform === "win32" ? "NUL" : "/dev/null",
@@ -525,6 +556,118 @@ describe("file-size-ratchet fixture enforcement", () => {
     expect(fs.readFileSync(baselinePath, "utf8")).toBe(beforeRaw);
   });
 
+  it("in auto mode fails closed when .git (dir or worktree file) exists and git cannot execute, while plain non-Git fixtures still work", () => {
+    const emptyBinDir = makeTempDir("file-size-ratchet-no-git-bin-");
+    const noGitEnv = stripPathEnv(process.env, emptyBinDir);
+
+    // (a1) Standard Git repo (.git directory) when git binary is unavailable in PATH -> fail closed on BOTH --check and --update.
+    const gitRepoDir = makeTempDir("file-size-ratchet-auto-git-dir-");
+    const gitBaseline = path.join(gitRepoDir, "baseline.json");
+    writeBaseline(gitBaseline, { "apps/web/src/legacy.ts": 1400 });
+    const gitBaselineBefore = fs.readFileSync(gitBaseline, "utf8");
+    runIsolatedGit(gitRepoDir, ["init", "-q"]);
+    writeRepoFile(gitRepoDir, "apps/web/src/legacy.ts", makeLines(1200));
+    runIsolatedGit(gitRepoDir, ["add", "apps/web/src/legacy.ts"]);
+
+    const checkNoGit = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--root", gitRepoDir, "--baseline", gitBaseline],
+      { encoding: "utf8", env: noGitEnv },
+    );
+    expect(checkNoGit.status).toBe(1);
+    expect(checkNoGit.stderr).toContain("refusing filesystem fallback");
+
+    const updateNoGit = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--update", "--root", gitRepoDir, "--baseline", gitBaseline],
+      { encoding: "utf8", env: noGitEnv },
+    );
+    expect(updateNoGit.status).toBe(1);
+    expect(updateNoGit.stderr).toContain("refusing filesystem fallback");
+    expect(fs.readFileSync(gitBaseline, "utf8")).toBe(gitBaselineBefore);
+
+    // (a2) Git worktree (.git pointer file) when git binary is unavailable -> fail closed on BOTH --check and --update.
+    const worktreeDir = makeTempDir("file-size-ratchet-auto-worktree-");
+    const worktreeBaseline = path.join(worktreeDir, "baseline.json");
+    writeBaseline(worktreeBaseline, { "apps/web/src/legacy.ts": 1400 });
+    const worktreeBaselineBefore = fs.readFileSync(worktreeBaseline, "utf8");
+    fs.writeFileSync(
+      path.join(worktreeDir, ".git"),
+      `gitdir: ${path.join(gitRepoDir, ".git").replaceAll("\\", "/")}\n`,
+      "utf8",
+    );
+    writeRepoFile(worktreeDir, "apps/web/src/legacy.ts", makeLines(1200));
+
+    const checkWorktreeNoGit = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--root", worktreeDir, "--baseline", worktreeBaseline],
+      { encoding: "utf8", env: noGitEnv },
+    );
+    expect(checkWorktreeNoGit.status).toBe(1);
+    expect(checkWorktreeNoGit.stderr).toContain("refusing filesystem fallback");
+
+    const updateWorktreeNoGit = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        "--update",
+        "--root",
+        worktreeDir,
+        "--baseline",
+        worktreeBaseline,
+      ],
+      { encoding: "utf8", env: noGitEnv },
+    );
+    expect(updateWorktreeNoGit.status).toBe(1);
+    expect(updateWorktreeNoGit.stderr).toContain(
+      "refusing filesystem fallback",
+    );
+    expect(fs.readFileSync(worktreeBaseline, "utf8")).toBe(
+      worktreeBaselineBefore,
+    );
+
+    // (a3) Corrupted .git pointer file fails closed even when git binary IS available.
+    const brokenGitDir = makeTempDir("file-size-ratchet-broken-git-");
+    const brokenBaseline = path.join(brokenGitDir, "baseline.json");
+    writeBaseline(brokenBaseline, { "apps/web/src/legacy.ts": 1400 });
+    fs.writeFileSync(
+      path.join(brokenGitDir, ".git"),
+      "gitdir: /nonexistent/corrupted/gitdir\n",
+      "utf8",
+    );
+    writeRepoFile(brokenGitDir, "apps/web/src/legacy.ts", makeLines(1200));
+    expect(() =>
+      checkFileSizeRatchet({
+        rootDir: brokenGitDir,
+        baselinePath: brokenBaseline,
+      }),
+    ).toThrow(/refusing filesystem fallback/);
+
+    // (b) Plain non-Git fixture directory (no .git entry) continues to work in auto mode even without git in PATH.
+    const plainDir = makeTempDir("file-size-ratchet-plain-auto-");
+    const plainBaseline = path.join(plainDir, "baseline.json");
+    writeBaseline(plainBaseline, { "apps/web/src/legacy.ts": 1400 });
+    writeRepoFile(plainDir, "apps/web/src/legacy.ts", makeLines(1200));
+
+    const checkPlain = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--root", plainDir, "--baseline", plainBaseline],
+      { encoding: "utf8", env: noGitEnv },
+    );
+    expect(checkPlain.status).toBe(0);
+    expect(checkPlain.stdout).toContain("file-size-ratchet: PASS");
+
+    const updatePlain = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--update", "--root", plainDir, "--baseline", plainBaseline],
+      { encoding: "utf8", env: noGitEnv },
+    );
+    expect(updatePlain.status).toBe(0);
+    expect(loadBaseline(plainBaseline).files["apps/web/src/legacy.ts"]).toBe(
+      1200,
+    );
+  });
+
   it("passes new production files <= 1000 lines and fails 1001-line new files (including ones with DO NOT EDIT string literal)", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
@@ -695,6 +838,27 @@ describe("file-size-ratchet fixture enforcement", () => {
     expect(res.ok).toBe(true);
     expect(res.scannedCount).toBe(3);
     expect(res.exemptGeneratedCount).toBe(1);
+
+    // Exact prefix counterexample: unrelated production dirs sharing a segment name
+    // (like apps/web/src/testserver/runtime.ts) MUST remain guarded, never exempted.
+    expect(isTargetSourcePath("apps/web/src/testserver/runtime.ts")).toBe(true);
+    expect(isTargetSourcePath("apps/web/src/kitfixture/runtime.ts")).toBe(true);
+    expect(isTargetSourcePath("apps/web/src/gittest/runtime.ts")).toBe(true);
+    expect(isTargetSourcePath("apps/web/src/testgorace/runtime.ts")).toBe(true);
+
+    writeRepoFile(dir, "apps/web/src/testserver/runtime.ts", makeLines(1001));
+    const counterRes = checkFileSizeRatchet({ rootDir: dir, baselinePath });
+    expect(counterRes.ok).toBe(false);
+    expect(counterRes.violations).toEqual([
+      {
+        path: "apps/web/src/testserver/runtime.ts",
+        kind: "new_file_exceeds_limit",
+        lines: 1001,
+        baselineLines: null,
+        maxLines: 1000,
+        overage: 1,
+      },
+    ]);
   });
 
   it("rejects symlinked scan roots and symlinked directory ancestors escaping root in both fs and git modes", () => {
@@ -760,15 +924,37 @@ describe("file-size-ratchet fixture enforcement", () => {
     ).toThrow(/Symlink directory ancestor rejected/);
   });
 
-  it("respects repo .gitignore while isolating against poisoned GIT_* env vars and global excludesFile", () => {
+  it("respects repo .gitignore while isolating against mixed-case Git_Index_File, malicious GIT_TEMPLATE_DIR, and global excludesFile", () => {
     const dir = makeTempDir("file-size-ratchet-git-");
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {});
 
-    runIsolatedGit(dir, ["init", "-q"]);
+    // Malicious template dir containing info/exclude hiding all *.ts files must NOT leak into git init.
+    const poisonDir = makeTempDir("file-size-ratchet-poison-");
+    const badTemplateDir = path.join(poisonDir, "template");
+    fs.mkdirSync(path.join(badTemplateDir, "info"), { recursive: true });
+    fs.writeFileSync(
+      path.join(badTemplateDir, "info", "exclude"),
+      "*.ts\n",
+      "utf8",
+    );
+
+    runIsolatedGit(dir, ["init", "-q"], {
+      ...process.env,
+      GIT_TEMPLATE_DIR: badTemplateDir,
+      Git_Index_File: path.join(poisonDir, "nonexistent-mixed-index"),
+    });
+    const repoInfoExclude = path.join(dir, ".git", "info", "exclude");
+    if (fs.existsSync(repoInfoExclude)) {
+      expect(fs.readFileSync(repoInfoExclude, "utf8")).not.toContain("*.ts");
+    }
+
     writeRepoFile(dir, ".gitignore", "apps/web/scratch-ignored/\n");
     writeRepoFile(dir, "apps/web/src/tracked.ts", makeLines(50));
-    runIsolatedGit(dir, ["add", ".gitignore", "apps/web/src/tracked.ts"]);
+    runIsolatedGit(dir, ["add", ".gitignore", "apps/web/src/tracked.ts"], {
+      ...process.env,
+      Git_Index_File: path.join(poisonDir, "nonexistent-mixed-index"),
+    });
 
     // Ignored giant file must be skipped; untracked non-ignored giant file must fail.
     writeRepoFile(dir, "apps/web/scratch-ignored/huge.ts", makeLines(1500));
@@ -778,8 +964,7 @@ describe("file-size-ratchet fixture enforcement", () => {
 
     writeRepoFile(dir, "apps/web/src/untracked-huge.ts", makeLines(1005));
 
-    // Poison subprocess env with GIT_INDEX_FILE, GIT_DIR, and a global excludesFile hiding *.ts.
-    const poisonDir = makeTempDir("file-size-ratchet-poison-");
+    // Poison subprocess env with mixed-case Git_Index_File, GIT_TEMPLATE_DIR, GIT_DIR, and global excludesFile hiding *.ts.
     const globalIgnore = path.join(poisonDir, "global-ignore");
     const globalConfig = path.join(poisonDir, "global-config");
     fs.writeFileSync(globalIgnore, "*.ts\n", "utf8");
@@ -797,6 +982,8 @@ describe("file-size-ratchet fixture enforcement", () => {
           ...process.env,
           GIT_DIR: path.join(poisonDir, "nonexistent.git"),
           GIT_INDEX_FILE: path.join(poisonDir, "nonexistent-index"),
+          Git_Index_File: path.join(poisonDir, "nonexistent-mixed-index"),
+          GIT_TEMPLATE_DIR: badTemplateDir,
           GIT_CONFIG_GLOBAL: globalConfig,
         },
       },

@@ -16,32 +16,22 @@ export const LEGACY_GROWTH_MARGIN = 50;
 export const SCAN_ROOTS = Object.freeze(["apps", "packages"]);
 export const SOURCE_EXTENSIONS = new Set([".go", ".ts", ".tsx"]);
 export const EXEMPT_DIR_SEGMENTS = new Set(
-  "node_modules dist build .next out coverage vendor testdata fixtures generated contracts-go __tests__ __mocks__ mocks locales i18n test tests e2e testsupport test-support acceptance benchmarks scripts kitfixture gittest testgorace testserver".split(
+  "node_modules dist build .next out coverage vendor testdata fixtures generated contracts-go __tests__ __mocks__ mocks locales i18n test tests e2e testsupport test-support acceptance benchmarks scripts".split(
     " ",
   ),
 );
+export const EXEMPT_DIR_PREFIXES = Object.freeze([
+  "apps/computer/local-daemon/internal/kitfixture/",
+  "apps/computer/local-daemon/internal/platform/readonlygit/gittest/",
+  "apps/computer/local-daemon/internal/testgorace/",
+  "apps/teamhub/internal/mobilegateway/testserver/",
+]);
 export const EXEMPT_FILE_PATTERN =
   /(?:_test\.go|_fixture\.go|\.test\.(?:ts|tsx)|\.spec\.(?:ts|tsx)|\.tear\.(?:ts|tsx)|\.system\.ts|\.messages\.(?:ts|tsx)|\.pb\.go|_gen\.go|\.gen\.go|_sql\.go|\.sql\.go|\.d\.ts|\.generated\.ts|(?:^|\/)vitest\.[^/]+\.ts|(?:^|\/)test-support\.tsx?|(?:\.test[.-]helpers?|-test-helpers?|\.(?:test-support|fixtures?)|-test-(?:support|fixtures?|data|runtime)|-fixtures?)\.(?:ts|tsx))$/;
 export const GENERATED_HEADER_PATTERN =
   /(?:Code generated\b|DO NOT EDIT\b|@generated\b|\bauto-generated\b)/i;
 
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const GIT_REPO_ENV_VARS = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_COMMON_DIR",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_PREFIX",
-  "GIT_SUPER_PREFIX",
-  "GIT_QUARANTINE_PATH",
-  "GIT_CONFIG_PARAMETERS",
-  "GIT_CONFIG_COUNT",
-  "GIT_CONFIG_GLOBAL",
-  "GIT_CONFIG_SYSTEM",
-  "GIT_CONFIG_NOSYSTEM",
-]);
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
 export const DEFAULT_BASELINE_PATH = path.join(
@@ -72,18 +62,17 @@ export function buildIsolatedGitEnv(baseEnv = process.env) {
   const env = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (
-      GIT_REPO_ENV_VARS.has(key) ||
-      key.startsWith("GIT_CONFIG_KEY_") ||
-      key.startsWith("GIT_CONFIG_VALUE_")
-    ) {
-      continue;
-    }
+    if (key.toUpperCase().startsWith("GIT_")) continue;
     env[key] = value;
   }
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
   return env;
+}
+
+function isExemptDirPrefix(relDir) {
+  const withSlash = relDir.endsWith("/") ? relDir : `${relDir}/`;
+  return EXEMPT_DIR_PREFIXES.some((prefix) => withSlash.startsWith(prefix));
 }
 
 export function normalizeRepoPath(filePath) {
@@ -102,6 +91,7 @@ export function isTargetSourcePath(filePath) {
   if (parts.length < 2 || !SCAN_ROOTS.includes(parts[0])) return false;
   if (!SOURCE_EXTENSIONS.has(path.posix.extname(rel))) return false;
   return (
+    !EXEMPT_DIR_PREFIXES.some((prefix) => rel.startsWith(prefix)) &&
     !parts.slice(1, -1).some((seg) => EXEMPT_DIR_SEGMENTS.has(seg)) &&
     !EXEMPT_FILE_PATTERN.test(rel)
   );
@@ -377,7 +367,28 @@ function validateRootAndScanDirs(rootDir) {
   return { rootReal, presentRoots, verifiedDirs };
 }
 
-function tryListGitFiles(rootDir, rootReal, presentRoots) {
+function detectDotGit(rootDir) {
+  const dotGitPath = path.join(rootDir, ".git");
+  let st;
+  try {
+    st = fs.lstatSync(dotGitPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw new Error(
+      `Failed to inspect .git at repository root ${rootDir}: ${errMsg(err)}`,
+      { cause: err },
+    );
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Symlinked .git entry is rejected at ${rootDir}`);
+  }
+  if (!st.isDirectory() && !st.isFile()) {
+    throw new Error(`Unexpected .git entry type at ${rootDir}`);
+  }
+  return true;
+}
+
+function listGitFilesStrict(rootDir, rootReal, presentRoots) {
   const io = {
     cwd: rootDir,
     encoding: "utf8",
@@ -392,16 +403,31 @@ function tryListGitFiles(rootDir, rootReal, presentRoots) {
       [...GIT_BASE_ARGS, "rev-parse", "--show-toplevel"],
       io,
     ).trim();
-  } catch {
-    return null;
+  } catch (err) {
+    throw new Error(
+      `Git scan failed for repository root ${rootDir} (.git present; refusing filesystem fallback): ${errMsg(err)}`,
+      { cause: err },
+    );
   }
-  if (!top || fs.realpathSync(top) !== rootReal) return null;
+  if (!top || fs.realpathSync(top) !== rootReal) {
+    throw new Error(
+      `Git top-level "${top}" does not match repository root "${rootDir}" (.git present; refusing filesystem fallback)`,
+    );
+  }
 
-  const trackedRaw = execFileSync(
-    "git",
-    [...GIT_BASE_ARGS, "ls-files", "-v", "-z", "--", ...SCAN_ROOTS],
-    io,
-  );
+  let trackedRaw;
+  try {
+    trackedRaw = execFileSync(
+      "git",
+      [...GIT_BASE_ARGS, "ls-files", "-v", "-z", "--", ...SCAN_ROOTS],
+      io,
+    );
+  } catch (err) {
+    throw new Error(
+      `Git tracked-file scan failed for repository root ${rootDir}: ${errMsg(err)}`,
+      { cause: err },
+    );
+  }
   const discovered = [];
   for (const record of trackedRaw.split("\0")) {
     if (!record) continue;
@@ -415,19 +441,27 @@ function tryListGitFiles(rootDir, rootReal, presentRoots) {
     discovered.push(relPath);
   }
 
-  const othersRaw = execFileSync(
-    "git",
-    [
-      ...GIT_BASE_ARGS,
-      "ls-files",
-      "-z",
-      "--others",
-      "--exclude-standard",
-      "--",
-      ...presentRoots,
-    ],
-    io,
-  );
+  let othersRaw;
+  try {
+    othersRaw = execFileSync(
+      "git",
+      [
+        ...GIT_BASE_ARGS,
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        "--",
+        ...presentRoots,
+      ],
+      io,
+    );
+  } catch (err) {
+    throw new Error(
+      `Git untracked-file scan failed for repository root ${rootDir}: ${errMsg(err)}`,
+      { cause: err },
+    );
+  }
   for (const relPath of othersRaw.split("\0")) {
     if (relPath) discovered.push(relPath);
   }
@@ -443,8 +477,12 @@ function walkFilesystemFiles(rootDir, rootReal, presentRoots) {
         withFileTypes: true,
       })) {
         const child = `${rel}/${e.name}`;
+        const exemptDir =
+          e.name === ".git" ||
+          EXEMPT_DIR_SEGMENTS.has(e.name) ||
+          isExemptDirPrefix(child);
         if (e.isSymbolicLink()) {
-          if (e.name === ".git" || EXEMPT_DIR_SEGMENTS.has(e.name)) continue;
+          if (exemptDir) continue;
           let targetStat;
           try {
             targetStat = fs.statSync(path.join(rootDir, child));
@@ -465,11 +503,7 @@ function walkFilesystemFiles(rootDir, rootReal, presentRoots) {
           continue;
         }
         if (e.isFile()) found.push(child);
-        else if (
-          e.isDirectory() &&
-          e.name !== ".git" &&
-          !EXEMPT_DIR_SEGMENTS.has(e.name)
-        ) {
+        else if (e.isDirectory() && !exemptDir) {
           stack.push(child);
         }
       }
@@ -479,15 +513,19 @@ function walkFilesystemFiles(rootDir, rootReal, presentRoots) {
 }
 
 function listCandidates(rootDir, rootReal, presentRoots, scanMode) {
-  const gitFiles =
-    scanMode !== "fs" ? tryListGitFiles(rootDir, rootReal, presentRoots) : null;
-  if (scanMode === "git" && gitFiles === null)
-    throw new Error(`Not a git repository root: ${rootDir}`);
-  const items = (
-    gitFiles ?? walkFilesystemFiles(rootDir, rootReal, presentRoots)
-  )
-    .map(normalizeRepoPath)
-    .filter(Boolean);
+  let rawFiles;
+  if (scanMode === "fs") {
+    rawFiles = walkFilesystemFiles(rootDir, rootReal, presentRoots);
+  } else {
+    const hasDotGit = detectDotGit(rootDir);
+    if (scanMode === "git" && !hasDotGit) {
+      throw new Error(`Not a git repository root: ${rootDir}`);
+    }
+    rawFiles = hasDotGit
+      ? listGitFilesStrict(rootDir, rootReal, presentRoots)
+      : walkFilesystemFiles(rootDir, rootReal, presentRoots);
+  }
+  const items = rawFiles.map(normalizeRepoPath).filter(Boolean);
   return [...new Set(items)].sort(compareCodepoint);
 }
 
