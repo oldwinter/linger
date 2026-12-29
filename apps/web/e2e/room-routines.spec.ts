@@ -65,6 +65,8 @@ test("weekly routine creates one persisted selection, reopens, edits and fires o
   };
   try {
     await test.step("Create one Mon–Fri routine through Agent details", async () => {
+      // Reset leaves @official's assigned Computer disconnected. This journey needs a ready Agent.
+      await harness.connectOwnerComputer();
       await signIn(page);
       const joined = await page.request.put(
         `/v0/rooms/${fixture.room_id}/members/${agentActorId}`,
