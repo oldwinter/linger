@@ -41,21 +41,24 @@ import { sequenceIds } from "../../runner-gateway/runner-gateway-fixtures.js";
 
 const OWNER = { tenantId: "tenant-acme", ownerActorId: "actor-alice" };
 const COMPUTER_ID = "runner-local";
-const TEN_AM_SHANGHAI = new Date("2026-12-29T10:00:00+08:00").getTime();
-const TWO_FIFTY_EIGHT_AM_SHANGHAI = new Date(
-  "2026-12-29T02:58:00+08:00",
-).getTime();
-
-function makeSyntheticBloatedMemory(count = 220): string {
-  const lines = ["## Synthetic Memories", ""];
-  for (let i = 0; i < count; i += 1) {
-    lines.push(
+const TEN_AM = new Date("2026-12-29T10:00:00+08:00").getTime();
+const TWO_FIFTY_EIGHT_AM = new Date("2026-12-29T02:58:00+08:00").getTime();
+const BLOATED_MEMORY = [
+  "## Synthetic Memories",
+  "",
+  ...Array.from(
+    { length: 220 },
+    (_, i) =>
       `- 2026-12-${String((i % 28) + 1).padStart(2, "0")} fact-${String(i).padStart(3, "0")}: unique durable record payload ${"k".repeat(120)}`,
-    );
-  }
-  lines.push("");
-  return lines.join("\n");
-}
+  ),
+  "",
+].join("\n");
+
+const META_CONTEXT_A = encodeExecutionContextRef({
+  kind: "meta",
+  agentId: "A",
+  roomId: "room-A",
+});
 
 function diagnosticRow(
   type: RuntimeDiagnostic["type"],
@@ -99,6 +102,19 @@ function diagnosticRow(
   };
 }
 
+const PI_ONLY = (): RunnerHello["runtime_diagnostics"] => [
+  diagnosticRow("pi", "ready"),
+];
+const PI_AND_AGY = (): RunnerHello["runtime_diagnostics"] => [
+  diagnosticRow("pi", "ready"),
+  diagnosticRow("antigravity", "ready"),
+];
+const scanRange = (startSec: number, endSec: number, stepSec = 30): number[] =>
+  Array.from(
+    { length: Math.floor((endSec - startSec) / stepSec) + 1 },
+    (_, i) => startSec + i * stepSec,
+  );
+
 interface MockInvokeReply {
   readonly outcome: ModelInvoked["outcome"];
   readonly text?: string;
@@ -118,9 +134,7 @@ class AutoAnsweringPeer implements RunnerGatewayPeer {
   ) {}
 
   async send(envelope: AgentToDaemonEnvelope): Promise<void> {
-    if (envelope.type !== "execute" || envelope.kind !== "model_invoke") {
-      return;
-    }
+    if (envelope.type !== "execute" || envelope.kind !== "model_invoke") return;
     this.dispatches.push({ atMs: this.now(), command: envelope });
     const reply = this.answer(envelope);
     queueMicrotask(() => {
@@ -151,7 +165,6 @@ interface AgentSetup {
 const bloatedAgent = (
   agentId: string,
   ghostRuntimeType: LocalRuntimeType,
-  memory: string,
   revision = 5,
 ): AgentSetup => ({
   agentId,
@@ -159,31 +172,28 @@ const bloatedAgent = (
   document: {
     revision,
     summary: `Summary for ${agentId}`,
-    memory,
+    memory: BLOATED_MEMORY,
     sessions: {},
     cursors: {},
   },
 });
 
-const explicitAntigravityOverride = (agentId = "A"): ModelPlacement[] => [
+const explicitAgyOverride = (agentId = "A"): ModelPlacement[] => [
   {
     ...OWNER,
     agentId,
     computerId: COMPUTER_ID,
     runtimeType: "pi",
     workloadOverrides: {
-      agent_memory: {
-        computerId: COMPUTER_ID,
-        runtimeType: "antigravity",
-      },
+      agent_memory: { computerId: COMPUTER_ID, runtimeType: "antigravity" },
     },
   },
 ];
 
 interface ScenarioHarnessOptions {
-  readonly startMs: number;
+  readonly startMs?: number;
   readonly agents: readonly AgentSetup[];
-  readonly initialDiagnostics: RunnerHello["runtime_diagnostics"];
+  readonly initialDiagnostics?: RunnerHello["runtime_diagnostics"];
   readonly initialPendingFrame?: boolean;
   readonly ownerPlacements?: readonly ModelPlacement[];
   readonly wireReadinessHook?: boolean;
@@ -192,9 +202,11 @@ interface ScenarioHarnessOptions {
 }
 
 async function createScenarioHarness(options: ScenarioHarnessOptions) {
+  const startMs = options.startMs ?? TEN_AM;
   vi.useFakeTimers();
-  vi.setSystemTime(options.startMs);
+  vi.setSystemTime(startMs);
 
+  const initialDiagnostics = options.initialDiagnostics ?? PI_ONLY();
   const recordFailedSpy = vi.spyOn(
     AgentMemoryDreamScheduler.prototype,
     "recordFailed",
@@ -212,21 +224,18 @@ async function createScenarioHarness(options: ScenarioHarnessOptions) {
         }
       : {}),
   });
-  const answer =
+  const peer = new AutoAnsweringPeer(
+    () => Date.now(),
     options.answer ??
-    (() => ({
-      outcome: "completed" as const,
-      text: JSON.stringify({
-        summary: "Dream compact summary",
-        edits: [],
-        ops: [],
-      }),
-    }));
-  const peer = new AutoAnsweringPeer(() => Date.now(), answer);
-  const initialReadyRuntimes = options.initialDiagnostics
-    .filter((row) => row.status === "ready")
-    .map((row) => row.type);
-
+      (() => ({
+        outcome: "completed" as const,
+        text: JSON.stringify({
+          summary: "Dream compact summary",
+          edits: [],
+          ops: [],
+        }),
+      })),
+  );
   const connection = await gateway.acceptConnection(
     { runnerId: COMPUTER_ID, credentialGeneration: 0, tenantOwners: [OWNER] },
     {
@@ -238,10 +247,12 @@ async function createScenarioHarness(options: ScenarioHarnessOptions) {
       capabilities: [...CURRENT_RUNNER_CAPABILITIES],
       runner_id: COMPUTER_ID,
       connection_nonce: "nonce-1",
-      sent_at: new Date(options.startMs).toISOString(),
+      sent_at: new Date(startMs).toISOString(),
       capacity: 4,
-      runtimes: initialReadyRuntimes,
-      runtime_diagnostics: options.initialDiagnostics,
+      runtimes: initialDiagnostics
+        .filter((row) => row.status === "ready")
+        .map((row) => row.type),
+      runtime_diagnostics: initialDiagnostics,
       workspace_grants: [
         {
           grant_id: "grant-owner",
@@ -274,16 +285,15 @@ async function createScenarioHarness(options: ScenarioHarnessOptions) {
     });
   };
   if (options.initialPendingFrame !== false) {
-    await pushDiagnostics(options.initialDiagnostics, true);
+    await pushDiagnostics(initialDiagnostics, true);
   }
 
-  const documents = new Map<string, MemoryDocument>();
-  const ghostByAgent = new Map<string, LocalRuntimeType>();
-  for (const agent of options.agents) {
-    documents.set(agent.agentId, structuredClone(agent.document));
-    ghostByAgent.set(agent.agentId, agent.ghostRuntimeType);
-  }
-
+  const documents = new Map<string, MemoryDocument>(
+    options.agents.map((a) => [a.agentId, structuredClone(a.document)]),
+  );
+  const ghostByAgent = new Map<string, LocalRuntimeType>(
+    options.agents.map((a) => [a.agentId, a.ghostRuntimeType]),
+  );
   const memory: MemoryClient = {
     read: vi.fn(async (id: string) => structuredClone(documents.get(id)!)),
     commit: vi.fn(async (id: string, doc: MemoryDocument) => {
@@ -298,20 +308,20 @@ async function createScenarioHarness(options: ScenarioHarnessOptions) {
   const host = {
     getGhost: vi.fn(async (agentId: string) => {
       const runtimeType = ghostByAgent.get(agentId);
-      if (!runtimeType) return null;
-      return {
-        runtime: {
-          type: "local",
-          placement: { ...OWNER, computerId: COMPUTER_ID, runtimeType },
-        },
-      };
+      return runtimeType
+        ? {
+            runtime: {
+              type: "local",
+              placement: { ...OWNER, computerId: COMPUTER_ID, runtimeType },
+            },
+          }
+        : null;
     }),
     inspectDebugContextHistory: vi.fn(),
   } as unknown as AgentMemoryHost;
   const runtimeState = {
-    listContexts: async (id?: string) => {
-      const ids = id ? [id] : options.agents.map((agent) => agent.agentId);
-      return ids.map((agentId) => ({
+    listContexts: async (id?: string) =>
+      (id ? [id] : options.agents.map((a) => a.agentId)).map((agentId) => ({
         ref: {
           kind: "meta" as const,
           agent_id: agentId,
@@ -323,8 +333,7 @@ async function createScenarioHarness(options: ScenarioHarnessOptions) {
           roomId: `room-${agentId}`,
         }),
         next_input_sequence: "1",
-      }));
-    },
+      })),
     getWorkState: vi.fn(async () => ({ has_pending_work: false })),
   } as unknown as TeamHubRuntimeStateClient;
 
@@ -359,9 +368,24 @@ async function createScenarioHarness(options: ScenarioHarnessOptions) {
     }
   }
 
+  const setOffsetSec = (sec: number): void => {
+    vi.setSystemTime(startMs + sec * 1_000);
+  };
   const flushMicrotasks = async (rounds = 64): Promise<void> => {
-    for (let i = 0; i < rounds; i += 1) {
-      await Promise.resolve();
+    for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+  };
+  const pushAt = async (
+    sec: number,
+    rows: RunnerHello["runtime_diagnostics"],
+    pending: boolean,
+  ): Promise<void> => {
+    setOffsetSec(sec);
+    await pushDiagnostics(rows, pending);
+  };
+  const scanAt = async (offsetsSec: readonly number[]): Promise<void> => {
+    for (const sec of offsetsSec) {
+      setOffsetSec(sec);
+      await coordinator.reconcile();
     }
   };
 
@@ -374,15 +398,13 @@ async function createScenarioHarness(options: ScenarioHarnessOptions) {
     coordinator,
     recordFailedSpy,
     backgroundOutcomes,
-    pushDiagnostics,
     flushMicrotasks,
-    setOffsetSec: (sec: number) => {
-      vi.setSystemTime(options.startMs + sec * 1_000);
-    },
+    pushAt,
+    scanAt,
     dispatchOffsetsSec: (agentId?: string) =>
       peer.dispatches
         .filter((d) => (agentId ? d.command.agent_id === agentId : true))
-        .map((d) => (d.atMs - options.startMs) / 1_000),
+        .map((d) => (d.atMs - startMs) / 1_000),
     cleanup: async () => {
       unsubscribeReady();
       await coordinator.close();
@@ -392,6 +414,20 @@ async function createScenarioHarness(options: ScenarioHarnessOptions) {
   };
 }
 
+type ScenarioHarness = Awaited<ReturnType<typeof createScenarioHarness>>;
+
+async function withHarness(
+  options: ScenarioHarnessOptions,
+  body: (h: ScenarioHarness) => Promise<void>,
+): Promise<void> {
+  const h = await createScenarioHarness(options);
+  try {
+    await body(h);
+  } finally {
+    await h.cleanup();
+  }
+}
+
 describe("Dream over-budget cooldown during initial runtime diagnostics pending (#3233)", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -399,618 +435,457 @@ describe("Dream over-budget cooldown during initial runtime diagnostics pending 
   });
 
   it("(1a) explicit antigravity target defers at t=0 without recordFailed, dispatches once at t=4s on readiness, ignores duplicate readiness, and obeys 6h cooldown thereafter", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    expect(inspectMemoryMetrics(bloated).isBloated).toBe(true);
-
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [bloatedAgent("A", "pi", bloated)],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      ownerPlacements: explicitAntigravityOverride("A"),
-      wireReadinessHook: true,
-    });
-
-    try {
-      await h.coordinator.reconcile();
-      expect(h.peer.dispatches).toHaveLength(0);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-      expect(h.logger.log).toHaveBeenCalledWith(
-        "info",
-        "agent_memory.reconcile_deferred_diagnostics_pending",
-        expect.objectContaining({ agentId: "A" }),
-      );
-      expect(h.logger.log).not.toHaveBeenCalledWith(
-        "warn",
-        "agent_memory.reconcile_failed",
-        expect.anything(),
-      );
-
-      // t = 4s: antigravity becomes ready; duplicate readiness while in flight must not double-dispatch.
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.peer.dispatches[0]!.command.runtime_type).toBe("antigravity");
-
-      // t = 5s: backfill completes + post-completion duplicate readiness must not double-dispatch.
-      h.setOffsetSec(5);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        false,
-      );
-      h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
-      h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-
-      for (const sec of [30, 60, 90, 3_600, 21_570, 21_600]) {
-        h.setOffsetSec(sec);
+    expect(inspectMemoryMetrics(BLOATED_MEMORY).isBloated).toBe(true);
+    await withHarness(
+      {
+        agents: [bloatedAgent("A", "pi")],
+        ownerPlacements: explicitAgyOverride("A"),
+      },
+      async (h) => {
         await h.coordinator.reconcile();
-      }
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.peer.dispatches).toHaveLength(0);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+        expect(h.logger.log).toHaveBeenCalledWith(
+          "info",
+          "agent_memory.reconcile_deferred_diagnostics_pending",
+          expect.objectContaining({ agentId: "A" }),
+        );
+        expect(h.logger.log).not.toHaveBeenCalledWith(
+          "warn",
+          "agent_memory.reconcile_failed",
+          expect.anything(),
+        );
 
-      h.setOffsetSec(4 + DREAM_BLOAT_COOLDOWN_MS / 1_000);
-      await h.coordinator.reconcile();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4, 21_604]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-    } finally {
-      await h.cleanup();
-    }
+        // t = 4s: antigravity ready; in-flight duplicate readiness must not double-dispatch.
+        await h.pushAt(4, PI_AND_AGY(), true);
+        h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.peer.dispatches[0]!.command.runtime_type).toBe("antigravity");
+
+        // t = 5s: backfill completes + post-completion duplicate readiness must not double-dispatch.
+        await h.pushAt(5, PI_AND_AGY(), false);
+        h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
+        h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+
+        await h.scanAt([30, 60, 90, 3_600, 21_570, 21_600]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+
+        await h.scanAt([4 + DREAM_BLOAT_COOLDOWN_MS / 1_000]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([4, 21_604]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+      },
+    );
   });
 
   it("(1b) explicit antigravity target recovers on scan at t=60s (not 21,600s) even without readiness notifications", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [bloatedAgent("A", "pi", bloated)],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      ownerPlacements: explicitAntigravityOverride("A"),
-      wireReadinessHook: false,
-    });
-
-    try {
-      await h.coordinator.reconcile();
-      expect(h.peer.dispatches).toHaveLength(0);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      h.setOffsetSec(5);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        false,
-      );
-
-      for (const sec of [30, 60, 90, 120]) {
-        h.setOffsetSec(sec);
+    await withHarness(
+      {
+        agents: [bloatedAgent("A", "pi")],
+        ownerPlacements: explicitAgyOverride("A"),
+        wireReadinessHook: false,
+      },
+      async (h) => {
         await h.coordinator.reconcile();
-      }
-      expect(h.dispatchOffsetsSec("A")).toEqual([60]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-    } finally {
-      await h.cleanup();
-    }
+        expect(h.peer.dispatches).toHaveLength(0);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+
+        await h.pushAt(4, PI_AND_AGY(), true);
+        await h.pushAt(5, PI_AND_AGY(), false);
+        await h.scanAt([30, 60, 90, 120]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([60]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+      },
+    );
   });
 
   it("(2) implicit antigravity placement with no Claude/Codex fallback recovers once without 6h cooldown or spurious background failure", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [bloatedAgent("A", "antigravity", bloated, 7)],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      ownerPlacements: [
-        {
-          ...OWNER,
-          agentId: "A",
-          agentActorId: "agent-actor-A",
-          computerId: COMPUTER_ID,
-          runtimeType: "antigravity",
-        },
-      ],
-      wireReadinessHook: true,
-    });
-
-    try {
-      await h.coordinator.reconcile();
-      expect(h.peer.dispatches).toHaveLength(0);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-      expect(h.backgroundOutcomes).toHaveLength(0);
-
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.peer.dispatches[0]!.command.runtime_type).toBe("antigravity");
-
-      h.setOffsetSec(5);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        false,
-      );
-      h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
-      await h.flushMicrotasks();
-
-      for (const sec of [30, 60, 90]) {
-        h.setOffsetSec(sec);
+    await withHarness(
+      {
+        agents: [bloatedAgent("A", "antigravity", 7)],
+        ownerPlacements: [
+          {
+            ...OWNER,
+            agentId: "A",
+            agentActorId: "agent-actor-A",
+            computerId: COMPUTER_ID,
+            runtimeType: "antigravity",
+          },
+        ],
+      },
+      async (h) => {
         await h.coordinator.reconcile();
-      }
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-    } finally {
-      await h.cleanup();
-    }
+        expect(h.peer.dispatches).toHaveLength(0);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+        expect(h.backgroundOutcomes).toHaveLength(0);
+
+        await h.pushAt(4, PI_AND_AGY(), true);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.peer.dispatches[0]!.command.runtime_type).toBe("antigravity");
+
+        await h.pushAt(5, PI_AND_AGY(), false);
+        h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["antigravity"]);
+        await h.flushMicrotasks();
+        await h.scanAt([30, 60, 90]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+      },
+    );
   });
 
   it("(3) control: initially ready antigravity dispatches at t=0 and obeys normal 6h (21,600s) cooldown while memory stays over budget", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [bloatedAgent("A", "antigravity", bloated, 3)],
-      initialDiagnostics: [
-        diagnosticRow("pi", "ready"),
-        diagnosticRow("antigravity", "ready"),
-      ],
-      initialPendingFrame: false,
-      wireReadinessHook: true,
-    });
-
-    try {
-      await h.coordinator.reconcile();
-      expect(h.dispatchOffsetsSec("A")).toEqual([0]);
-
-      for (const sec of [30, 60, 3_600, 10_800, 21_570]) {
-        h.setOffsetSec(sec);
+    await withHarness(
+      {
+        agents: [bloatedAgent("A", "antigravity", 3)],
+        initialDiagnostics: PI_AND_AGY(),
+        initialPendingFrame: false,
+      },
+      async (h) => {
         await h.coordinator.reconcile();
-      }
-      expect(h.dispatchOffsetsSec("A")).toEqual([0]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([0]);
 
-      h.setOffsetSec(21_600);
-      await h.coordinator.reconcile();
-      expect(h.dispatchOffsetsSec("A")).toEqual([0, 21_600]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-    } finally {
-      await h.cleanup();
-    }
+        await h.scanAt([30, 60, 3_600, 10_800, 21_570]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([0]);
+
+        await h.scanAt([21_600]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([0, 21_600]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+      },
+    );
   });
 
   it("(4a) pending extract checkpoint preserves attempt=1 across initial-diagnostics deferral and recovers cleanly once ready", async () => {
-    const contextKey = encodeExecutionContextRef({
-      kind: "meta",
-      agentId: "A",
-      roomId: "room-A",
-    });
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [
-        {
-          agentId: "A",
-          ghostRuntimeType: "antigravity",
-          observeInitially: false,
-          document: {
-            revision: 4,
-            summary: "Existing summary",
-            memory: "## Notes\n\n- Stable note\n",
-            sessions: {},
-            cursors: {},
-            pending: {
-              stage: "extract",
-              prompt: JSON.stringify({
-                source_context: contextKey,
-                previous: null,
-                records: [
-                  {
-                    ordinal: 0,
-                    category: "message",
-                    nativeRecord: { role: "user", text: "Remember lantern-42" },
-                  },
-                ],
-              }),
-              source_key: "source-a",
-              thread_id: "thread-1",
-              through: 0,
-              attempt: 1,
+    await withHarness(
+      {
+        agents: [
+          {
+            agentId: "A",
+            ghostRuntimeType: "antigravity",
+            observeInitially: false,
+            document: {
+              revision: 4,
+              summary: "Existing summary",
+              memory: "## Notes\n\n- Stable note\n",
+              sessions: {},
+              cursors: {},
+              pending: {
+                stage: "extract",
+                prompt: JSON.stringify({
+                  source_context: META_CONTEXT_A,
+                  previous: null,
+                  records: [
+                    {
+                      ordinal: 0,
+                      category: "message",
+                      nativeRecord: {
+                        role: "user",
+                        text: "Remember lantern-42",
+                      },
+                    },
+                  ],
+                }),
+                source_key: "source-a",
+                thread_id: "thread-1",
+                through: 0,
+                attempt: 1,
+              },
             },
           },
-        },
-      ],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      wireReadinessHook: true,
-      answer: () => ({
-        outcome: "completed",
-        text: JSON.stringify({
-          session_summary: "Lantern release note",
-          raw_memory: "- Release code is lantern-42",
+        ],
+        answer: () => ({
+          outcome: "completed",
+          text: JSON.stringify({
+            session_summary: "Lantern release note",
+            raw_memory: "- Release code is lantern-42",
+          }),
         }),
-      }),
-    });
+      },
+      async (h) => {
+        await h.coordinator.reconcile();
+        expect(h.peer.dispatches).toHaveLength(0);
+        expect(h.memory.commit).not.toHaveBeenCalled();
+        expect(h.documents.get("A")!.pending?.attempt).toBe(1);
 
-    try {
-      await h.coordinator.reconcile();
-      expect(h.peer.dispatches).toHaveLength(0);
-      expect(h.memory.commit).not.toHaveBeenCalled();
-      expect(h.documents.get("A")!.pending?.attempt).toBe(1);
-
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.documents.get("A")!.pending).toBeUndefined();
-      expect(h.documents.get("A")!.sessions["source-a"]?.raw_memory).toContain(
-        "lantern-42",
-      );
-      expect(h.documents.get("A")!.cursors["source-a"]).toEqual({
-        thread_id: "thread-1",
-        through: 0,
-      });
-    } finally {
-      await h.cleanup();
-    }
+        await h.pushAt(4, PI_AND_AGY(), true);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.documents.get("A")!.pending).toBeUndefined();
+        expect(
+          h.documents.get("A")!.sessions["source-a"]?.raw_memory,
+        ).toContain("lantern-42");
+        expect(h.documents.get("A")!.cursors["source-a"]).toEqual({
+          thread_id: "thread-1",
+          through: 0,
+        });
+      },
+    );
   });
 
   it("(4b) pending consolidate checkpoint preserves attempt=1 across initial-diagnostics deferral and recovers cleanly once ready", async () => {
-    const contextKey = encodeExecutionContextRef({
-      kind: "meta",
-      agentId: "A",
-      roomId: "room-A",
-    });
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [
-        {
-          agentId: "A",
-          ghostRuntimeType: "antigravity",
-          observeInitially: false,
-          document: {
-            revision: 6,
-            summary: "Existing summary",
-            memory: "## Notes\n\n- Existing durable note\n",
-            sessions: {
-              "source-a": {
-                context_key: contextKey,
-                thread_id: "thread-1",
-                through: 0,
-                summary: "Lantern summary",
-                raw_memory: "- Release code is lantern-42",
-                updated_revision: 5,
+    await withHarness(
+      {
+        agents: [
+          {
+            agentId: "A",
+            ghostRuntimeType: "antigravity",
+            observeInitially: false,
+            document: {
+              revision: 6,
+              summary: "Existing summary",
+              memory: "## Notes\n\n- Existing durable note\n",
+              sessions: {
+                "source-a": {
+                  context_key: META_CONTEXT_A,
+                  thread_id: "thread-1",
+                  through: 0,
+                  summary: "Lantern summary",
+                  raw_memory: "- Release code is lantern-42",
+                  updated_revision: 5,
+                },
+              },
+              cursors: { "source-a": { thread_id: "thread-1", through: 0 } },
+              pending: {
+                stage: "consolidate",
+                prompt: JSON.stringify({
+                  previous: {
+                    summary: "Existing summary",
+                    memory: "## Notes\n\n- Existing durable note\n",
+                  },
+                  memory_sections: ["Notes"],
+                  memory_limit_bytes: 50_000,
+                  extractions: [
+                    {
+                      key: "source-a",
+                      context_key: META_CONTEXT_A,
+                      summary: "Lantern summary",
+                      raw_memory: "- Release code is lantern-42",
+                    },
+                  ],
+                }),
+                attempt: 1,
               },
             },
-            cursors: { "source-a": { thread_id: "thread-1", through: 0 } },
-            pending: {
-              stage: "consolidate",
-              prompt: JSON.stringify({
-                previous: {
-                  summary: "Existing summary",
-                  memory: "## Notes\n\n- Existing durable note\n",
-                },
-                memory_sections: ["Notes"],
-                memory_limit_bytes: 50_000,
-                extractions: [
-                  {
-                    key: "source-a",
-                    context_key: contextKey,
-                    summary: "Lantern summary",
-                    raw_memory: "- Release code is lantern-42",
-                  },
-                ],
-              }),
-              attempt: 1,
-            },
           },
-        },
-      ],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      wireReadinessHook: true,
-      answer: () => ({
-        outcome: "completed",
-        text: JSON.stringify({
-          summary: "Consolidated lantern summary",
-          edits: [
-            {
-              op: "add",
-              heading: "Releases",
-              content: "- Release code is lantern-42",
-            },
-          ],
-          ops: [],
+        ],
+        answer: () => ({
+          outcome: "completed",
+          text: JSON.stringify({
+            summary: "Consolidated lantern summary",
+            edits: [
+              {
+                op: "add",
+                heading: "Releases",
+                content: "- Release code is lantern-42",
+              },
+            ],
+            ops: [],
+          }),
         }),
-      }),
-    });
+      },
+      async (h) => {
+        await h.coordinator.reconcile();
+        expect(h.peer.dispatches).toHaveLength(0);
+        expect(h.memory.commit).not.toHaveBeenCalled();
+        expect(h.documents.get("A")!.pending?.attempt).toBe(1);
 
-    try {
-      await h.coordinator.reconcile();
-      expect(h.peer.dispatches).toHaveLength(0);
-      expect(h.memory.commit).not.toHaveBeenCalled();
-      expect(h.documents.get("A")!.pending?.attempt).toBe(1);
-
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.documents.get("A")!.pending).toBeUndefined();
-      expect(h.documents.get("A")!.memory).toContain("lantern-42");
-      expect(h.documents.get("A")!.sessions["source-a"]?.raw_memory).toBe("");
-    } finally {
-      await h.cleanup();
-    }
+        await h.pushAt(4, PI_AND_AGY(), true);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.documents.get("A")!.pending).toBeUndefined();
+        expect(h.documents.get("A")!.memory).toContain("lantern-42");
+        expect(h.documents.get("A")!.sessions["source-a"]?.raw_memory).toBe("");
+      },
+    );
   });
 
   it("(5a) 02:58 deferral recovery before 03:00 deduplicates across the 03:00 daily-schedule boundary without double dispatch even when memory stays bloated after commit", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    const h = await createScenarioHarness({
-      startMs: TWO_FIFTY_EIGHT_AM_SHANGHAI,
-      agents: [bloatedAgent("A", "antigravity", bloated, 9)],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      wireReadinessHook: true,
-      answer: (command) => {
-        const parsed = JSON.parse(command.input) as {
-          annotated_memory: string;
-        };
-        const refs = [
-          ...parsed.annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
-        ].map((match) => match[1]!);
-        return {
-          outcome: "completed",
-          text: JSON.stringify({
-            summary: "Partially trimmed pre-3am summary",
-            edits: [],
-            ops: refs.slice(0, 10).map((target) => ({
-              op: "demote",
-              keep: null,
-              drop: null,
-              merged_text: null,
-              target,
-              reason: null,
-              month_key: "2026-12",
-            })),
-          }),
-        };
+    await withHarness(
+      {
+        startMs: TWO_FIFTY_EIGHT_AM,
+        agents: [bloatedAgent("A", "antigravity", 9)],
+        answer: (command) => {
+          const { annotated_memory } = JSON.parse(command.input) as {
+            annotated_memory: string;
+          };
+          const refs = [
+            ...annotated_memory.matchAll(/\[(L\d+#[a-f0-9]{4})\]/gu),
+          ].map((match) => match[1]!);
+          return {
+            outcome: "completed",
+            text: JSON.stringify({
+              summary: "Partially trimmed pre-3am summary",
+              edits: [],
+              ops: refs.slice(0, 10).map((target) => ({
+                op: "demote",
+                keep: null,
+                drop: null,
+                merged_text: null,
+                target,
+                reason: null,
+                month_key: "2026-12",
+              })),
+            }),
+          };
+        },
       },
-    });
-
-    try {
-      await h.coordinator.reconcile();
-      expect(h.peer.dispatches).toHaveLength(0);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.documents.get("A")!.revision).toBe(10);
-      expect(inspectMemoryMetrics(h.documents.get("A")!.memory).isBloated).toBe(
-        true,
-      );
-
-      h.setOffsetSec(5);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        false,
-      );
-
-      for (const sec of [30, 60, 90, 120, 150, 180, 300]) {
-        h.setOffsetSec(sec);
+      async (h) => {
         await h.coordinator.reconcile();
-      }
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-    } finally {
-      await h.cleanup();
-    }
+        expect(h.peer.dispatches).toHaveLength(0);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+
+        await h.pushAt(4, PI_AND_AGY(), true);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.documents.get("A")!.revision).toBe(10);
+        expect(
+          inspectMemoryMetrics(h.documents.get("A")!.memory).isBloated,
+        ).toBe(true);
+
+        await h.pushAt(5, PI_AND_AGY(), false);
+        await h.scanAt([30, 60, 90, 120, 150, 180, 300]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+      },
+    );
   });
 
   it("(5b) deferral crossing 03:00 recovers once as daily_schedule and does not double-dispatch over_budget at 03:00:30", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    const h = await createScenarioHarness({
-      startMs: new Date("2026-12-29T02:59:58+08:00").getTime(),
-      agents: [bloatedAgent("A", "antigravity", bloated, 9)],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      wireReadinessHook: true,
-    });
-
-    try {
-      await h.coordinator.reconcile();
-      expect(h.peer.dispatches).toHaveLength(0);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.coordinator.lastDreamSummary("A")?.reason).toBe(
-        "daily_schedule",
-      );
-
-      h.setOffsetSec(5);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        false,
-      );
-
-      for (const sec of [32, 62, 92, 302]) {
-        h.setOffsetSec(sec);
+    await withHarness(
+      {
+        startMs: new Date("2026-12-29T02:59:58+08:00").getTime(),
+        agents: [bloatedAgent("A", "antigravity", 9)],
+      },
+      async (h) => {
         await h.coordinator.reconcile();
-      }
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-    } finally {
-      await h.cleanup();
-    }
+        expect(h.peer.dispatches).toHaveLength(0);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+
+        await h.pushAt(4, PI_AND_AGY(), true);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.coordinator.lastDreamSummary("A")?.reason).toBe(
+          "daily_schedule",
+        );
+
+        await h.pushAt(5, PI_AND_AGY(), false);
+        await h.scanAt([32, 62, 92, 302]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+      },
+    );
   });
 
   it("(6a) isolation: already-ready sibling runtime (pi) dispatches at t=0 without waiting on pending antigravity", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [
-        bloatedAgent("A", "antigravity", bloated, 1),
-        bloatedAgent("B", "pi", bloated, 1),
-      ],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      wireReadinessHook: true,
-    });
+    await withHarness(
+      {
+        agents: [
+          bloatedAgent("A", "antigravity", 1),
+          bloatedAgent("B", "pi", 1),
+        ],
+      },
+      async (h) => {
+        await h.coordinator.reconcile();
+        expect(h.dispatchOffsetsSec("B")).toEqual([0]);
+        expect(h.dispatchOffsetsSec("A")).toEqual([]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
 
-    try {
-      await h.coordinator.reconcile();
-      expect(h.dispatchOffsetsSec("B")).toEqual([0]);
-      expect(h.dispatchOffsetsSec("A")).toEqual([]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+        h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["pi"]);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([]);
 
-      // Unrelated pi readiness notification does not wake A.
-      h.coordinator.notifyRuntimeReady(COMPUTER_ID, ["pi"]);
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([]);
-
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.dispatchOffsetsSec("B")).toEqual([0]);
-    } finally {
-      await h.cleanup();
-    }
+        await h.pushAt(4, PI_AND_AGY(), true);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.dispatchOffsetsSec("B")).toEqual([0]);
+      },
+    );
   });
 
   it.each(["absent", "not_installed"] as const)(
     "(6b) permanent unavailability (%s) after runtime_diagnostics_pending=false engages recordFailed and 6h cooldown without spinning",
     async (finalState) => {
-      const bloated = makeSyntheticBloatedMemory(220);
-      const h = await createScenarioHarness({
-        startMs: TEN_AM_SHANGHAI,
-        agents: [bloatedAgent("A", "antigravity", bloated, 2)],
-        initialDiagnostics: [diagnosticRow("pi", "ready")],
-        wireReadinessHook: true,
-      });
-
-      try {
-        await h.coordinator.reconcile();
-        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-
-        h.setOffsetSec(5);
-        await h.pushDiagnostics(
-          finalState === "absent"
-            ? [diagnosticRow("pi", "ready")]
-            : [
-                diagnosticRow("pi", "ready"),
-                diagnosticRow("antigravity", "not_installed"),
-              ],
-          false,
-        );
-
-        h.setOffsetSec(30);
-        await h.coordinator.reconcile();
-        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-
-        h.setOffsetSec(60);
-        await h.coordinator.reconcile();
-        expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
-        expect(h.peer.dispatches).toHaveLength(0);
-
-        for (let sec = 90; sec <= 3_600; sec += 30) {
-          h.setOffsetSec(sec);
+      await withHarness(
+        { agents: [bloatedAgent("A", "antigravity", 2)] },
+        async (h) => {
           await h.coordinator.reconcile();
-        }
-        expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
-        expect(h.peer.dispatches).toHaveLength(0);
-      } finally {
-        await h.cleanup();
-      }
+          expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+
+          await h.pushAt(
+            5,
+            finalState === "absent"
+              ? PI_ONLY()
+              : [
+                  diagnosticRow("pi", "ready"),
+                  diagnosticRow("antigravity", "not_installed"),
+                ],
+            false,
+          );
+          await h.scanAt([30]);
+          expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+
+          await h.scanAt([60]);
+          expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
+          expect(h.peer.dispatches).toHaveLength(0);
+
+          await h.scanAt(scanRange(90, 3_600));
+          expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
+          expect(h.peer.dispatches).toHaveLength(0);
+        },
+      );
     },
   );
 
   it("(6c) stuck/timed-out diagnostics backfill falls back to recordFailed and bounded cooldown after sync timeout", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [bloatedAgent("A", "antigravity", bloated, 2)],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
-      wireReadinessHook: true,
-    });
-
-    try {
-      await h.coordinator.reconcile();
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-
-      await vi.advanceTimersByTimeAsync(11_000);
-      expect(
-        h.gateway.modelInvokeAvailability(COMPUTER_ID, "antigravity"),
-      ).toEqual({ status: "unknown" });
-
-      h.setOffsetSec(60);
-      await h.coordinator.reconcile();
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
-
-      for (let sec = 90; sec <= 3_600; sec += 30) {
-        h.setOffsetSec(sec);
+    await withHarness(
+      {
+        agents: [bloatedAgent("A", "antigravity", 2)],
+        initialRuntimeDiagnosticsSyncTimeoutMs: 10_000,
+      },
+      async (h) => {
         await h.coordinator.reconcile();
-      }
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
-      expect(h.peer.dispatches).toHaveLength(0);
-    } finally {
-      await h.cleanup();
-    }
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+
+        await vi.advanceTimersByTimeAsync(11_000);
+        expect(
+          h.gateway.modelInvokeAvailability(COMPUTER_ID, "antigravity"),
+        ).toEqual({ status: "unknown" });
+
+        await h.scanAt([60]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
+
+        await h.scanAt(scanRange(90, 3_600));
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
+        expect(h.peer.dispatches).toHaveLength(0);
+      },
+    );
   });
 
   it("(6d) real post-dispatch execution failure still triggers recordFailed and 6h cooldown without spinning", async () => {
-    const bloated = makeSyntheticBloatedMemory(220);
-    const h = await createScenarioHarness({
-      startMs: TEN_AM_SHANGHAI,
-      agents: [bloatedAgent("A", "antigravity", bloated, 2)],
-      initialDiagnostics: [diagnosticRow("pi", "ready")],
-      wireReadinessHook: true,
-      answer: () => ({
-        outcome: "runtime_unavailable",
-        reason: "Upstream Antigravity execution failed after dispatch",
-      }),
-    });
-
-    try {
-      await h.coordinator.reconcile();
-      expect(h.peer.dispatches).toHaveLength(0);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
-
-      h.setOffsetSec(4);
-      await h.pushDiagnostics(
-        [diagnosticRow("pi", "ready"), diagnosticRow("antigravity", "ready")],
-        true,
-      );
-      await h.flushMicrotasks();
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
-
-      for (let sec = 30; sec <= 3_600; sec += 30) {
-        h.setOffsetSec(sec);
+    await withHarness(
+      {
+        agents: [bloatedAgent("A", "antigravity", 2)],
+        answer: () => ({
+          outcome: "runtime_unavailable",
+          reason: "Upstream Antigravity execution failed after dispatch",
+        }),
+      },
+      async (h) => {
         await h.coordinator.reconcile();
-      }
-      expect(h.dispatchOffsetsSec("A")).toEqual([4]);
-      expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      await h.cleanup();
-    }
+        expect(h.peer.dispatches).toHaveLength(0);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(0);
+
+        await h.pushAt(4, PI_AND_AGY(), true);
+        await h.flushMicrotasks();
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
+
+        await h.scanAt(scanRange(30, 3_600));
+        expect(h.dispatchOffsetsSec("A")).toEqual([4]);
+        expect(h.recordFailedSpy).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 });
