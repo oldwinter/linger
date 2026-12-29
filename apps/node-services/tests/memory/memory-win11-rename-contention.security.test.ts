@@ -1,11 +1,15 @@
-import fs from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import fs, { type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isNodeError } from "@linger/service-kit";
 import {
+  activeDirectoryLockScope,
   comparablePath,
   UnsafeDirectoryError,
+  withDirectoryLock,
 } from "../../src/memory/filesystem-lock.js";
 import {
   markMemoryChanged,
@@ -18,16 +22,40 @@ import {
 } from "../../src/memory/fs-utils.js";
 import { trySymlinkFile } from "./symlink-directory.js";
 
-async function trySymlinkDirectory(
-  target: string,
-  link: string,
-): Promise<boolean> {
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type PathMatcher = (candidate: unknown) => boolean;
+
+function createDeferred() {
+  let resolve = () => {};
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+function patchHandleBigIntStat(
+  handle: FileHandle,
+  patch: Partial<Pick<BigIntStats, "nlink" | "dev" | "ino">>,
+): void {
+  const realStat = handle.stat.bind(handle);
+  handle.stat = (async (opts?: { bigint?: boolean }) => {
+    const stat = await realStat(opts as never);
+    return typeof stat.nlink === "bigint"
+      ? (Object.assign(
+          Object.create(Object.getPrototypeOf(stat)),
+          stat,
+          patch,
+        ) as BigIntStats)
+      : stat;
+  }) as typeof handle.stat;
+}
+
+async function trySymlinkDirectory(target: string, link: string) {
   try {
-    await fs.symlink(
-      target,
-      link,
-      process.platform === "win32" ? "junction" : "dir",
-    );
+    const kind = process.platform === "win32" ? "junction" : "dir";
+    await fs.symlink(target, link, kind);
     return true;
   } catch (error) {
     if (
@@ -52,20 +80,225 @@ async function withPlatform<T>(
   try {
     return await run();
   } finally {
-    if (descriptor) {
-      Object.defineProperty(process, "platform", descriptor);
-    }
+    if (descriptor) Object.defineProperty(process, "platform", descriptor);
   }
 }
 
 async function listTmpEntries(dir: string): Promise<string[]> {
-  return (await fs.readdir(dir).catch(() => [])).filter((name) =>
-    name.endsWith(".tmp"),
-  );
+  return (await fs.readdir(dir)).filter((name) => name.endsWith(".tmp"));
+}
+
+async function expectCleanQueueAndDir(dir: string): Promise<void> {
+  expect(pendingMemoryRevisionQueueCount()).toBe(0);
+  expect(await listTmpEntries(dir)).toEqual([]);
 }
 
 function makeErrno(code: string, message = `simulated ${code}`): Error {
   return Object.assign(new Error(message), { code });
+}
+
+async function makeFixtureFileMatcher(filePath: string): Promise<PathMatcher> {
+  const canonicalParent = await fs.realpath(path.dirname(filePath));
+  const candidates = [
+    path.resolve(filePath),
+    path.join(canonicalParent, path.basename(filePath)),
+  ];
+  return (candidate) => {
+    if (typeof candidate !== "string") return false;
+    const target = comparablePath(path.resolve(candidate));
+    return candidates.some((entry) => comparablePath(entry) === target);
+  };
+}
+
+async function makeFixtureDirMatcher(
+  dirs: readonly string[],
+): Promise<PathMatcher> {
+  const rawDirs: string[] = [];
+  for (const dir of dirs) {
+    rawDirs.push(path.resolve(dir));
+    const canonical = await fs.realpath(dir).catch(() => undefined);
+    if (canonical !== undefined) rawDirs.push(path.resolve(canonical));
+  }
+  return (candidate) => {
+    if (typeof candidate !== "string") return false;
+    const resolved = comparablePath(path.resolve(candidate));
+    return rawDirs.some((rawDir) => {
+      const dir = comparablePath(rawDir);
+      const prefix = dir.endsWith(path.sep) ? dir : `${dir}${path.sep}`;
+      return resolved === dir || resolved.startsWith(prefix);
+    });
+  };
+}
+
+function spyFixtureRenames(
+  matcher: PathMatcher,
+  onMatch: (
+    from: string,
+    to: string,
+    attempt: number,
+    realRename: typeof fs.rename,
+  ) => Promise<void>,
+) {
+  const realRename = fs.rename.bind(fs);
+  let attempts = 0;
+  const spy = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+    if (!matcher(to)) return realRename(from, to);
+    attempts += 1;
+    return onMatch(String(from), String(to), attempts, realRename);
+  });
+  return { attempts: () => attempts, restore: () => spy.mockRestore() };
+}
+
+function spyFixtureOpens(
+  matcher: PathMatcher,
+  onHandle?: (candidate: string, handle: FileHandle) => void,
+) {
+  const realOpen = fs.open.bind(fs);
+  let active = false;
+  let calls = 0;
+  const spy = vi
+    .spyOn(fs, "open")
+    .mockImplementation(async (candidate, flags, mode) => {
+      if (active && matcher(candidate)) calls += 1;
+      const handle = await realOpen(candidate, flags, mode);
+      if (onHandle && typeof candidate === "string" && matcher(candidate)) {
+        onHandle(candidate, handle);
+      }
+      return handle;
+    });
+  return {
+    setActive: (next: boolean) => {
+      active = next;
+    },
+    count: () => calls,
+    restore: () => spy.mockRestore(),
+  };
+}
+
+function pauseFirstFixtureRename(
+  matcher: PathMatcher,
+  options?: {
+    readonly throwOnFirst?: () => Error;
+    readonly afterFirstRename?: () => Promise<void>;
+  },
+) {
+  const entered = createDeferred();
+  const gate = createDeferred();
+  const spy = spyFixtureRenames(
+    matcher,
+    async (from, to, attempt, realRename) => {
+      if (attempt !== 1) return realRename(from, to);
+      entered.resolve();
+      await gate.promise;
+      if (options?.throwOnFirst) throw options.throwOnFirst();
+      await realRename(from, to);
+      if (options?.afterFirstRename) await options.afterFirstRename();
+    },
+  );
+  return {
+    entered: entered.promise,
+    release: () => gate.resolve(),
+    calls: spy.attempts,
+    restore: () => {
+      gate.resolve();
+      spy.restore();
+    },
+  };
+}
+
+function observeRevisionQueueRegistrations(canonicalWorkspace: string) {
+  const queueKey = comparablePath(
+    path.join(canonicalWorkspace, MEMORY_REVISION_FILE),
+  );
+  const realMapSet = Map.prototype.set;
+  let enqueues = 0;
+  const waiters: Array<{ targetCount: number; resolve: () => void }> = [];
+
+  const spy = vi.spyOn(Map.prototype, "set").mockImplementation(function (
+    this: Map<unknown, unknown>,
+    key,
+    value,
+  ) {
+    const result = realMapSet.call(this, key, value);
+    if (key === queueKey) {
+      enqueues += 1;
+      for (let i = waiters.length - 1; i >= 0; i -= 1) {
+        if (enqueues >= waiters[i]!.targetCount) {
+          waiters.splice(i, 1)[0]!.resolve();
+        }
+      }
+    }
+    return result;
+  });
+
+  return {
+    count: () => enqueues,
+    waitForCount: async (targetCount: number) => {
+      if (enqueues < targetCount) {
+        await new Promise<void>((resolve) =>
+          waiters.push({ targetCount, resolve }),
+        );
+      }
+      // Yield one microtask so the waiter has suspended on `await previous`.
+      await Promise.resolve();
+    },
+    restore: () => spy.mockRestore(),
+  };
+}
+
+async function runQueuedPair<T1, T2>(params: {
+  readonly canonicalWorkspace: string;
+  readonly pause: {
+    readonly entered: Promise<void>;
+    readonly release: () => void;
+    readonly restore: () => void;
+  };
+  readonly openDirs: readonly string[];
+  readonly startFirst: () => Promise<T1>;
+  readonly startSecond: () => Promise<T2>;
+  readonly keepOpenTrackingAfterRelease?: boolean;
+  readonly beforeRelease?: () => void;
+  readonly onOpenHandle?: (candidate: string, handle: FileHandle) => void;
+}) {
+  const queue = observeRevisionQueueRegistrations(params.canonicalWorkspace);
+  const opens = spyFixtureOpens(
+    await makeFixtureDirMatcher(params.openDirs),
+    params.onOpenHandle,
+  );
+  try {
+    const firstPromise = params.startFirst();
+    await params.pause.entered;
+    opens.setActive(true);
+    const secondPromise = params.startSecond();
+    await queue.waitForCount(2);
+    expect(pendingMemoryRevisionQueueCount()).toBe(1);
+    expect(opens.count()).toBe(0);
+    if (!params.keepOpenTrackingAfterRelease) opens.setActive(false);
+    params.beforeRelease?.();
+    params.pause.release();
+    const [first, second] = await Promise.allSettled([
+      firstPromise,
+      secondPromise,
+    ]);
+    return {
+      first,
+      second,
+      queuedOpens: opens.count(),
+      enqueues: queue.count(),
+    };
+  } finally {
+    opens.restore();
+    params.pause.restore();
+    queue.restore();
+  }
+}
+
+function expectRejected(
+  result: PromiseSettledResult<unknown>,
+  matcher: (reason: unknown) => void,
+): void {
+  expect(result.status).toBe("rejected");
+  if (result.status === "rejected") matcher(result.reason);
 }
 
 describe("Memory Win11 rename contention and revision serialization regressions (#3102)", () => {
@@ -85,34 +318,24 @@ describe("Memory Win11 rename contention and revision serialization regressions 
     await fs.rm(outsideDir, { recursive: true, force: true });
   });
 
-  it("serializes 16-way and 32-way concurrent markMemoryChanged calls with monotonic revisions and zero queue leaks", async () => {
+  it("serializes 16-way and 32-way concurrent markMemoryChanged calls with distinct ordered revisions and zero queue leaks", async () => {
     const workspace = path.join(root, "agent_serial");
     const target = path.join(workspace, MEMORY_REVISION_FILE);
     await markMemoryChanged(root, "agent_serial");
-    const initialContent = await fs.readFile(target, "utf8");
-    const canonicalTarget = path.join(
-      await fs.realpath(workspace),
-      MEMORY_REVISION_FILE,
-    );
-
-    const realRename = fs.rename.bind(fs);
+    const isTarget = await makeFixtureFileMatcher(target);
 
     for (const concurrency of [16, 32] as const) {
+      const waveInitialContent = await fs.readFile(target, "utf8");
+      const waveInitialToken = waveInitialContent.split("\n")[0]!;
       let activeRenames = 0;
       let maxConcurrentRenames = 0;
       let observedQueueCountWhileActive = 0;
       const committedContents: string[] = [];
+      const observedPreRenameDisk: string[] = [];
 
-      const renameSpy = vi
-        .spyOn(fs, "rename")
-        .mockImplementation(async (from, to) => {
-          const toPath = path.resolve(String(to));
-          if (
-            toPath !== path.resolve(target) &&
-            toPath !== path.resolve(canonicalTarget)
-          ) {
-            return realRename(from, to);
-          }
+      const renameSpy = spyFixtureRenames(
+        isTarget,
+        async (from, to, _attempt, realRename) => {
           activeRenames += 1;
           maxConcurrentRenames = Math.max(maxConcurrentRenames, activeRenames);
           observedQueueCountWhileActive = Math.max(
@@ -120,15 +343,17 @@ describe("Memory Win11 rename contention and revision serialization regressions 
             pendingMemoryRevisionQueueCount(),
           );
           try {
-            const staged = await fs.readFile(String(from), "utf8");
+            const onDiskBefore = await fs.readFile(target, "utf8");
+            const staged = await fs.readFile(from, "utf8");
             await new Promise<void>((resolve) => setImmediate(resolve));
             await realRename(from, to);
+            observedPreRenameDisk.push(onDiskBefore);
             committedContents.push(staged);
           } finally {
             activeRenames -= 1;
           }
-        });
-
+        },
+      );
       try {
         await Promise.all(
           Array.from({ length: concurrency }, () =>
@@ -136,7 +361,7 @@ describe("Memory Win11 rename contention and revision serialization regressions 
           ),
         );
       } finally {
-        renameSpy.mockRestore();
+        renameSpy.restore();
       }
 
       expect(maxConcurrentRenames).toBe(1);
@@ -144,19 +369,23 @@ describe("Memory Win11 rename contention and revision serialization regressions 
       expect(pendingMemoryRevisionQueueCount()).toBe(0);
       expect(committedContents).toHaveLength(concurrency);
 
-      const tokens = committedContents.map((entry) => entry.split("\n")[0]!);
-      const timestamps = committedContents.map((entry) =>
-        Date.parse(entry.split("\n")[1]!),
-      );
-      expect(new Set(tokens).size).toBe(concurrency);
-      for (let i = 1; i < timestamps.length; i += 1) {
-        expect(timestamps[i]!).toBeGreaterThanOrEqual(timestamps[i - 1]!);
+      const tokens: string[] = [];
+      for (let i = 0; i < committedContents.length; i += 1) {
+        const expectedPrev =
+          i === 0 ? waveInitialContent : committedContents[i - 1]!;
+        expect(observedPreRenameDisk[i]).toBe(expectedPrev);
+        const [token, isoTimestamp] = committedContents[i]!.split("\n");
+        expect(token).toMatch(UUID_RE);
+        expect(Number.isFinite(Date.parse(isoTimestamp ?? ""))).toBe(true);
+        tokens.push(token!);
       }
+      expect(new Set(tokens).size).toBe(concurrency);
+      expect(tokens).not.toContain(waveInitialToken);
 
       const finalContent = await fs.readFile(target, "utf8");
       expect(finalContent).toBe(committedContents.at(-1));
-      expect(finalContent).not.toBe(initialContent);
-      expect(await listTmpEntries(workspace)).toEqual([]);
+      expect(finalContent).not.toBe(waveInitialContent);
+      await expectCleanQueueAndDir(workspace);
     }
   });
 
@@ -164,27 +393,61 @@ describe("Memory Win11 rename contention and revision serialization regressions 
     const aliasWorkspace = path.join(root, "agent_alias");
     const aliasTarget = path.join(aliasWorkspace, MEMORY_REVISION_FILE);
     await markMemoryChanged(root, "agent_alias");
+    const canonicalAliasWorkspace = await fs.realpath(aliasWorkspace);
+    const isAliasTarget = await makeFixtureFileMatcher(aliasTarget);
 
     const aliasRoots = [root, path.join(root, "agent_alias", "..")];
     const symlinkedRoot = path.join(outsideDir, "root-alias");
     if (await trySymlinkDirectory(root, symlinkedRoot)) {
       aliasRoots.push(symlinkedRoot);
     }
+    const extraAliasPaths = new Set(
+      aliasRoots.map((r) =>
+        comparablePath(
+          path.resolve(path.join(r, "agent_alias", MEMORY_REVISION_FILE)),
+        ),
+      ),
+    );
+    const matchesAnyAliasTarget: PathMatcher = (candidate) =>
+      isAliasTarget(candidate) ||
+      (typeof candidate === "string" &&
+        extraAliasPaths.has(comparablePath(path.resolve(candidate))));
 
-    const realRename = fs.rename.bind(fs);
+    // Deterministically prove aliased dataRoot callers enqueue behind paused caller 1.
+    const aliasQueue = observeRevisionQueueRegistrations(
+      canonicalAliasWorkspace,
+    );
+    const aliasPause = pauseFirstFixtureRename(matchesAnyAliasTarget);
+    const aliasOpens = spyFixtureOpens(
+      await makeFixtureDirMatcher([aliasWorkspace]),
+    );
+    try {
+      const aliasFirst = markMemoryChanged(aliasRoots[0]!, "agent_alias");
+      await aliasPause.entered;
+      aliasOpens.setActive(true);
+      const queuedCalls = aliasRoots
+        .slice(1)
+        .map((aliasRoot) => markMemoryChanged(aliasRoot, "agent_alias"));
+      await aliasQueue.waitForCount(aliasRoots.length);
+      expect(pendingMemoryRevisionQueueCount()).toBe(1);
+      expect(aliasOpens.count()).toBe(0);
+      aliasOpens.setActive(false);
+      aliasPause.release();
+      await Promise.all([aliasFirst, ...queuedCalls]);
+      expect(aliasQueue.count()).toBe(aliasRoots.length);
+      expect(pendingMemoryRevisionQueueCount()).toBe(0);
+    } finally {
+      aliasOpens.restore();
+      aliasPause.restore();
+      aliasQueue.restore();
+    }
+
+    // 12-way concurrent burst across all aliased roots stays strictly serialized.
     let activeAliasRenames = 0;
     let maxAliasRenames = 0;
-    const aliasRenameSpy = vi
-      .spyOn(fs, "rename")
-      .mockImplementation(async (from, to) => {
-        if (path.basename(String(to)) !== MEMORY_REVISION_FILE) {
-          return realRename(from, to);
-        }
-        const resolvedParent = await fs.realpath(path.dirname(String(to)));
-        const canonicalAlias = await fs.realpath(aliasWorkspace);
-        if (comparablePath(resolvedParent) !== comparablePath(canonicalAlias)) {
-          return realRename(from, to);
-        }
+    const aliasRenameSpy = spyFixtureRenames(
+      matchesAnyAliasTarget,
+      async (from, to, _attempt, realRename) => {
         activeAliasRenames += 1;
         maxAliasRenames = Math.max(maxAliasRenames, activeAliasRenames);
         try {
@@ -193,8 +456,8 @@ describe("Memory Win11 rename contention and revision serialization regressions 
         } finally {
           activeAliasRenames -= 1;
         }
-      });
-
+      },
+    );
     try {
       await Promise.all(
         Array.from({ length: 12 }, (_, index) =>
@@ -205,165 +468,251 @@ describe("Memory Win11 rename contention and revision serialization regressions 
         ),
       );
       expect(maxAliasRenames).toBe(1);
-      expect(pendingMemoryRevisionQueueCount()).toBe(0);
       expect(await fs.readFile(aliasTarget, "utf8")).toBeTruthy();
+      await expectCleanQueueAndDir(aliasWorkspace);
     } finally {
-      aliasRenameSpy.mockRestore();
+      aliasRenameSpy.restore();
     }
 
     // Distinct workspaces do not block one another.
-    const workspaceA = path.join(root, "agent_one");
-    const targetA = path.join(workspaceA, MEMORY_REVISION_FILE);
+    const targetA = path.join(root, "agent_one", MEMORY_REVISION_FILE);
     await markMemoryChanged(root, "agent_one");
     await markMemoryChanged(root, "agent_two");
-
-    let enteredA = false;
-    let releaseA: () => void = () => undefined;
-    const gateA = new Promise<void>((resolve) => {
-      releaseA = resolve;
-    });
-    let notifyEnteredA: () => void = () => undefined;
-    const enteredAPromise = new Promise<void>((resolve) => {
-      notifyEnteredA = resolve;
-    });
-
-    const parallelSpy = vi
-      .spyOn(fs, "rename")
-      .mockImplementation(async (from, to) => {
-        if (path.resolve(String(to)) === path.resolve(targetA) && !enteredA) {
-          enteredA = true;
-          notifyEnteredA();
-          await gateA;
-        }
-        return realRename(from, to);
-      });
-
+    const parallelPause = pauseFirstFixtureRename(
+      await makeFixtureFileMatcher(targetA),
+    );
     try {
       const writeA = markMemoryChanged(root, "agent_one");
-      await enteredAPromise;
+      await parallelPause.entered;
       expect(pendingMemoryRevisionQueueCount()).toBe(1);
-
-      // agent_two completes while agent_one is still paused inside fs.rename.
       await markMemoryChanged(root, "agent_two");
       expect(pendingMemoryRevisionQueueCount()).toBe(1);
-
-      releaseA();
+      parallelPause.release();
       await writeA;
       expect(pendingMemoryRevisionQueueCount()).toBe(0);
     } finally {
-      releaseA();
-      parallelSpy.mockRestore();
+      parallelPause.restore();
     }
   });
 
-  it("isolates queue failures, revalidates queued callers after TOCTOU swaps, and leaks zero map entries", async () => {
-    const workspace = path.join(root, "agent_fault");
-    const target = path.join(workspace, MEMORY_REVISION_FILE);
-    await markMemoryChanged(root, "agent_fault");
+  it("isolates queue failures, preserves waiter AsyncLocalStorage lock context, and revalidates TOCTOU swaps", async () => {
+    const realRealpath = fs.realpath.bind(fs);
 
-    const realRename = fs.rename.bind(fs);
-    let callCount = 0;
-    let notifyFaultEntered: () => void = () => undefined;
-    const faultEntered = new Promise<void>((resolve) => {
-      notifyFaultEntered = resolve;
-    });
-    let releaseFault: () => void = () => undefined;
-    const faultGate = new Promise<void>((resolve) => {
-      releaseFault = resolve;
-    });
-    const faultSpy = vi
-      .spyOn(fs, "rename")
-      .mockImplementation(async (from, to) => {
-        if (path.resolve(String(to)) !== path.resolve(target)) {
-          return realRename(from, to);
+    // 1. EIO on caller 1 releases deterministically queued caller 2 cleanly with waited-branch recheck.
+    const faultWorkspace = path.join(root, "agent_fault");
+    const faultTarget = path.join(faultWorkspace, MEMORY_REVISION_FILE);
+    await markMemoryChanged(root, "agent_fault");
+    const canonicalFaultWorkspace = await fs.realpath(faultWorkspace);
+    const faultPause = pauseFirstFixtureRename(
+      await makeFixtureFileMatcher(faultTarget),
+      { throwOnFirst: () => makeErrno("EIO") },
+    );
+    let postReleaseRealpathChecks = 0;
+    let trackRecheck = false;
+    const faultRealpathSpy = vi
+      .spyOn(fs, "realpath")
+      .mockImplementation(async (candidate, options) => {
+        if (
+          trackRecheck &&
+          typeof candidate === "string" &&
+          comparablePath(path.resolve(candidate)) ===
+            comparablePath(canonicalFaultWorkspace)
+        ) {
+          postReleaseRealpathChecks += 1;
         }
-        callCount += 1;
-        if (callCount === 1) {
-          notifyFaultEntered();
-          await faultGate;
-          throw makeErrno("EIO");
+        return realRealpath(candidate, options as never);
+      });
+    try {
+      const result = await runQueuedPair({
+        canonicalWorkspace: canonicalFaultWorkspace,
+        pause: faultPause,
+        openDirs: [faultWorkspace],
+        startFirst: () => markMemoryChanged(root, "agent_fault"),
+        startSecond: () => markMemoryChanged(root, "agent_fault"),
+        beforeRelease: () => {
+          trackRecheck = true;
+        },
+      });
+      expect(result.enqueues).toBe(2);
+      expectRejected(result.first, (err) =>
+        expect(err).toMatchObject({ code: "EIO" }),
+      );
+      expect(result.second.status).toBe("fulfilled");
+      expect(faultPause.calls()).toBe(2);
+      expect(postReleaseRealpathChecks).toBeGreaterThanOrEqual(2);
+      await expectCleanQueueAndDir(faultWorkspace);
+    } finally {
+      faultRealpathSpy.mockRestore();
+    }
+
+    // 2. Queued waiter preserves its own AsyncLocalStorage lock context across queue waiting.
+    const lockWorkspace = path.join(root, "agent_lock_iso");
+    const lockTarget = path.join(lockWorkspace, MEMORY_REVISION_FILE);
+    await markMemoryChanged(root, "agent_lock_iso");
+    const canonicalLockWorkspace = await fs.realpath(lockWorkspace);
+    const isLockTarget = await makeFixtureFileMatcher(lockTarget);
+
+    const [lockA, lockB, lockC, lockD] = await Promise.all(
+      ["lock-a", "lock-b", "lock-c", "lock-d"].map(async (name) => {
+        const dir = path.join(root, name);
+        await fs.mkdir(dir, { recursive: true });
+        return { dir, canonical: await fs.realpath(dir) };
+      }),
+    );
+    const trackedLocks = new Set(
+      [lockA!, lockB!, lockC!, lockD!].map((e) => comparablePath(e.canonical)),
+    );
+    const compromiseCallbacks = new Map<string, (error: Error) => void>();
+    const acquiredReleases: Array<() => Promise<void>> = [];
+    const realLock = lockfile.lock.bind(lockfile);
+    const lockSpy = vi
+      .spyOn(lockfile, "lock")
+      .mockImplementation(async (file, opts) => {
+        const key = comparablePath(path.resolve(file));
+        if (trackedLocks.has(key) && opts?.onCompromised) {
+          compromiseCallbacks.set(key, opts.onCompromised);
         }
-        return realRename(from, to);
+        const release = await realLock(file, opts);
+        if (trackedLocks.has(key)) acquiredReleases.push(release);
+        return release;
       });
 
     try {
-      const firstPromise = markMemoryChanged(root, "agent_fault");
-      await faultEntered;
-      const secondPromise = markMemoryChanged(root, "agent_fault");
-      releaseFault();
-      const [first, second] = await Promise.allSettled([
-        firstPromise,
-        secondPromise,
-      ]);
-      expect(first.status).toBe("rejected");
-      if (first.status === "rejected") {
-        expect(first.reason).toMatchObject({ code: "EIO" });
+      // 2a. Caller 1 compromises during temp sync -> caller 1 fails with 0 renames;
+      //     queued caller 2 wakes up with lockB AsyncLocalStorage context and succeeds.
+      const syncEntered = createDeferred();
+      const syncGate = createDeferred();
+      let pausedSyncOnce = false;
+      const observedRenameScopes: Array<string | undefined> = [];
+      const lockRenameSpy = spyFixtureRenames(
+        isLockTarget,
+        async (from, to, _attempt, realRename) => {
+          observedRenameScopes.push(
+            activeDirectoryLockScope()?.canonicalDirectory,
+          );
+          return realRename(from, to);
+        },
+      );
+      try {
+        const res = await runQueuedPair({
+          canonicalWorkspace: canonicalLockWorkspace,
+          pause: {
+            entered: syncEntered.promise,
+            release: () => syncGate.resolve(),
+            restore: () => syncGate.resolve(),
+          },
+          openDirs: [lockWorkspace],
+          onOpenHandle: (candidate, handle) => {
+            if (!pausedSyncOnce && candidate.endsWith(".tmp")) {
+              pausedSyncOnce = true;
+              const realSync = handle.sync.bind(handle);
+              handle.sync = async () => {
+                await realSync();
+                syncEntered.resolve();
+                await syncGate.promise;
+              };
+            }
+          },
+          startFirst: () =>
+            withDirectoryLock(lockA!.dir, () =>
+              markMemoryChanged(root, "agent_lock_iso"),
+            ),
+          startSecond: () =>
+            withDirectoryLock(lockB!.dir, async () => {
+              await markMemoryChanged(root, "agent_lock_iso");
+              return activeDirectoryLockScope()?.canonicalDirectory;
+            }),
+          beforeRelease: () => {
+            compromiseCallbacks.get(comparablePath(lockA!.canonical))?.(
+              new Error("caller-1 lock compromised"),
+            );
+          },
+        });
+        expect(res.enqueues).toBe(2);
+        expectRejected(res.first, (err) =>
+          expect((err as Error).message).toContain("caller-1 lock compromised"),
+        );
+        expect(res.second).toEqual({
+          status: "fulfilled",
+          value: lockB!.canonical,
+        });
+        expect(observedRenameScopes).toEqual([lockB!.canonical]);
+        await expectCleanQueueAndDir(lockWorkspace);
+      } finally {
+        syncGate.resolve();
+        lockRenameSpy.restore();
       }
-      expect(second.status).toBe("fulfilled");
-      expect(pendingMemoryRevisionQueueCount()).toBe(0);
-      expect(await listTmpEntries(workspace)).toEqual([]);
+
+      // 2b. Caller 2 lock compromises while queued behind healthy caller 1 ->
+      //     caller 1 succeeds; caller 2 fails immediately on wake with 0 temp opens.
+      const resB = await runQueuedPair({
+        canonicalWorkspace: canonicalLockWorkspace,
+        pause: pauseFirstFixtureRename(isLockTarget),
+        openDirs: [lockWorkspace],
+        keepOpenTrackingAfterRelease: true,
+        startFirst: () =>
+          withDirectoryLock(lockC!.dir, async () => {
+            await markMemoryChanged(root, "agent_lock_iso");
+            return activeDirectoryLockScope()?.canonicalDirectory;
+          }),
+        startSecond: () =>
+          withDirectoryLock(lockD!.dir, () =>
+            markMemoryChanged(root, "agent_lock_iso"),
+          ),
+        beforeRelease: () =>
+          compromiseCallbacks.get(comparablePath(lockD!.canonical))?.(
+            new Error("caller-2 lock compromised"),
+          ),
+      });
+      expect(resB.enqueues).toBe(2);
+      expect(resB.first).toEqual({
+        status: "fulfilled",
+        value: lockC!.canonical,
+      });
+      expectRejected(resB.second, (err) =>
+        expect((err as Error).message).toContain("caller-2 lock compromised"),
+      );
+      expect(resB.queuedOpens).toBe(0);
+      await expectCleanQueueAndDir(lockWorkspace);
     } finally {
-      releaseFault();
-      faultSpy.mockRestore();
+      lockSpy.mockRestore();
+      await Promise.all(
+        acquiredReleases.map((release) => release().catch(() => undefined)),
+      );
     }
 
-    // Hardlink planted on memory.revision while caller 2 waits in the queue fails closed.
+    // 3. Hardlink planted on memory.revision while caller 2 is deterministically queued fails closed.
     const outsideSecret = path.join(outsideDir, "queued-secret.txt");
     await fs.writeFile(outsideSecret, "QUEUED_SECRET\n", "utf8");
     const toctouWorkspace = path.join(root, "agent_queued_toctou");
     const toctouTarget = path.join(toctouWorkspace, MEMORY_REVISION_FILE);
     await markMemoryChanged(root, "agent_queued_toctou");
-
-    let firstCompleted = false;
-    let notifyToctouEntered: () => void = () => undefined;
-    const toctouEntered = new Promise<void>((resolve) => {
-      notifyToctouEntered = resolve;
+    const toctouRes = await runQueuedPair({
+      canonicalWorkspace: await fs.realpath(toctouWorkspace),
+      pause: pauseFirstFixtureRename(
+        await makeFixtureFileMatcher(toctouTarget),
+        {
+          afterFirstRename: async () => {
+            await fs.unlink(toctouTarget);
+            await fs.link(outsideSecret, toctouTarget);
+          },
+        },
+      ),
+      openDirs: [toctouWorkspace],
+      keepOpenTrackingAfterRelease: true,
+      startFirst: () => markMemoryChanged(root, "agent_queued_toctou"),
+      startSecond: () => markMemoryChanged(root, "agent_queued_toctou"),
     });
-    let releaseToctou: () => void = () => undefined;
-    const toctouGate = new Promise<void>((resolve) => {
-      releaseToctou = resolve;
-    });
-    const toctouSpy = vi
-      .spyOn(fs, "rename")
-      .mockImplementation(async (from, to) => {
-        if (path.resolve(String(to)) !== path.resolve(toctouTarget)) {
-          return realRename(from, to);
-        }
-        if (!firstCompleted) {
-          notifyToctouEntered();
-          await toctouGate;
-        }
-        await realRename(from, to);
-        if (!firstCompleted) {
-          firstCompleted = true;
-          await fs.unlink(toctouTarget);
-          await fs.link(outsideSecret, toctouTarget);
-        }
-      });
+    expect(toctouRes.enqueues).toBe(2);
+    expect(toctouRes.first.status).toBe("fulfilled");
+    expectRejected(toctouRes.second, (err) =>
+      expect(err).toBeInstanceOf(UnsafeDirectoryError),
+    );
+    expect(toctouRes.queuedOpens).toBe(0);
+    expect(await fs.readFile(outsideSecret, "utf8")).toBe("QUEUED_SECRET\n");
+    await expectCleanQueueAndDir(toctouWorkspace);
 
-    try {
-      const firstPromise = markMemoryChanged(root, "agent_queued_toctou");
-      await toctouEntered;
-      const secondPromise = markMemoryChanged(root, "agent_queued_toctou");
-      releaseToctou();
-      const [first, second] = await Promise.allSettled([
-        firstPromise,
-        secondPromise,
-      ]);
-      expect(first.status).toBe("fulfilled");
-      expect(second.status).toBe("rejected");
-      if (second.status === "rejected") {
-        expect(second.reason).toBeInstanceOf(UnsafeDirectoryError);
-      }
-      expect(await fs.readFile(outsideSecret, "utf8")).toBe("QUEUED_SECRET\n");
-      expect(pendingMemoryRevisionQueueCount()).toBe(0);
-      expect(await listTmpEntries(toctouWorkspace)).toEqual([]);
-    } finally {
-      releaseToctou();
-      toctouSpy.mockRestore();
-    }
-
-    // Workspace directory swapped to a symlink while caller 2 waits in the queue fails closed before staging a temp file.
+    // 4. Workspace swapped to a symlink while caller 2 is deterministically queued fails closed before staging a temp file.
     const swapOutside = path.join(outsideDir, "queued-dir-escape");
     await fs.mkdir(swapOutside, { recursive: true });
     const probeLink = path.join(root, "queued-dir-probe");
@@ -372,96 +721,30 @@ describe("Memory Win11 rename contention and revision serialization regressions 
       const swapWorkspace = path.join(root, "agent_queued_swap");
       const swapTarget = path.join(swapWorkspace, MEMORY_REVISION_FILE);
       await markMemoryChanged(root, "agent_queued_swap");
-      const canonicalSwapWorkspace = await fs.realpath(swapWorkspace);
-
-      let swapped = false;
-      let notifySwapEntered: () => void = () => undefined;
-      const swapEntered = new Promise<void>((resolve) => {
-        notifySwapEntered = resolve;
+      const swapRes = await runQueuedPair({
+        canonicalWorkspace: await fs.realpath(swapWorkspace),
+        pause: pauseFirstFixtureRename(
+          await makeFixtureFileMatcher(swapTarget),
+          {
+            afterFirstRename: async () => {
+              await fs.rm(swapWorkspace, { recursive: true, force: true });
+              await trySymlinkDirectory(swapOutside, swapWorkspace);
+            },
+          },
+        ),
+        openDirs: [swapWorkspace, swapOutside],
+        keepOpenTrackingAfterRelease: true,
+        startFirst: () => markMemoryChanged(root, "agent_queued_swap"),
+        startSecond: () => markMemoryChanged(root, "agent_queued_swap"),
       });
-      let releaseSwap: () => void = () => undefined;
-      const swapGate = new Promise<void>((resolve) => {
-        releaseSwap = resolve;
-      });
-      const swapSpy = vi
-        .spyOn(fs, "rename")
-        .mockImplementation(async (from, to) => {
-          if (path.resolve(String(to)) !== path.resolve(swapTarget)) {
-            return realRename(from, to);
-          }
-          if (!swapped) {
-            notifySwapEntered();
-            await swapGate;
-          }
-          await realRename(from, to);
-          if (!swapped) {
-            swapped = true;
-            await fs.rm(swapWorkspace, { recursive: true, force: true });
-            await trySymlinkDirectory(swapOutside, swapWorkspace);
-          }
-        });
-
-      const realLstat = fs.lstat.bind(fs);
-      const expectedLstatMatches =
-        comparablePath(path.resolve(swapWorkspace)) ===
-        comparablePath(path.resolve(canonicalSwapWorkspace))
-          ? 2
-          : 1;
-      let lstatMatches = 0;
-      let notifySecondQueued: () => void = () => undefined;
-      const secondQueued = new Promise<void>((resolve) => {
-        notifySecondQueued = resolve;
-      });
-      let watchSecondPreQueue = false;
-      const lstatSpy = vi
-        .spyOn(fs, "lstat")
-        .mockImplementation(async (candidate, options) => {
-          const stat = await realLstat(candidate, options as never);
-          if (
-            watchSecondPreQueue &&
-            lstatMatches < expectedLstatMatches &&
-            typeof candidate === "string" &&
-            comparablePath(path.resolve(candidate)) ===
-              comparablePath(path.resolve(canonicalSwapWorkspace))
-          ) {
-            lstatMatches += 1;
-            if (lstatMatches === expectedLstatMatches) {
-              setImmediate(notifySecondQueued);
-            }
-          }
-          return stat;
-        });
-
-      try {
-        const firstPromise = markMemoryChanged(root, "agent_queued_swap");
-        await swapEntered;
-        watchSecondPreQueue = true;
-        const secondPromise = markMemoryChanged(root, "agent_queued_swap");
-        await secondQueued;
-        watchSecondPreQueue = false;
-        const openSpy = vi.spyOn(fs, "open");
-        try {
-          releaseSwap();
-          const [first, second] = await Promise.allSettled([
-            firstPromise,
-            secondPromise,
-          ]);
-          expect(first.status).toBe("fulfilled");
-          expect(second.status).toBe("rejected");
-          if (second.status === "rejected") {
-            expect(second.reason).toBeInstanceOf(UnsafeDirectoryError);
-          }
-          expect(openSpy).not.toHaveBeenCalled();
-        } finally {
-          openSpy.mockRestore();
-        }
-        expect(await fs.readdir(swapOutside)).toEqual([]);
-        expect(pendingMemoryRevisionQueueCount()).toBe(0);
-      } finally {
-        releaseSwap();
-        lstatSpy.mockRestore();
-        swapSpy.mockRestore();
-      }
+      expect(swapRes.enqueues).toBe(2);
+      expect(swapRes.first.status).toBe("fulfilled");
+      expectRejected(swapRes.second, (err) =>
+        expect(err).toBeInstanceOf(UnsafeDirectoryError),
+      );
+      expect(swapRes.queuedOpens).toBe(0);
+      expect(await fs.readdir(swapOutside)).toEqual([]);
+      expect(pendingMemoryRevisionQueueCount()).toBe(0);
     }
   });
 
@@ -471,7 +754,6 @@ describe("Memory Win11 rename contention and revision serialization regressions 
     await markMemoryChanged(root, "agent_win32_burst");
     const before = await fs.readFile(target, "utf8");
 
-    const realRename = fs.rename.bind(fs);
     const transientCodes = ["EPERM", "EBUSY", "EACCES"] as const;
     const attemptsByTemp = new Map<string, number>();
     let activeRenames = 0;
@@ -480,32 +762,28 @@ describe("Memory Win11 rename contention and revision serialization regressions 
     let completedWrites = 0;
 
     const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0);
-    const renameSpy = vi
-      .spyOn(fs, "rename")
-      .mockImplementation(async (from, to) => {
-        if (path.resolve(String(to)) !== path.resolve(target)) {
-          return realRename(from, to);
-        }
+    const renameSpy = spyFixtureRenames(
+      await makeFixtureFileMatcher(target),
+      async (from, to, _attempt, realRename) => {
         activeRenames += 1;
         maxConcurrentRenames = Math.max(maxConcurrentRenames, activeRenames);
         try {
-          const tmpKey = String(from);
-          const attempt = (attemptsByTemp.get(tmpKey) ?? 0) + 1;
-          attemptsByTemp.set(tmpKey, attempt);
+          const attempt = (attemptsByTemp.get(from) ?? 0) + 1;
+          attemptsByTemp.set(from, attempt);
           const requiredFailures = completedWrites === 0 ? 7 : 1;
           if (attempt <= requiredFailures) {
             injectedFailures += 1;
-            const code =
-              transientCodes[injectedFailures % transientCodes.length]!;
-            throw makeErrno(code);
+            throw makeErrno(
+              transientCodes[injectedFailures % transientCodes.length]!,
+            );
           }
           await realRename(from, to);
           completedWrites += 1;
         } finally {
           activeRenames -= 1;
         }
-      });
-
+      },
+    );
     try {
       await withPlatform("win32", async () => {
         await Promise.all(
@@ -516,51 +794,67 @@ describe("Memory Win11 rename contention and revision serialization regressions 
       });
       expect(randomSpy).toHaveBeenCalledTimes(7 + 15);
     } finally {
-      renameSpy.mockRestore();
+      renameSpy.restore();
       randomSpy.mockRestore();
     }
 
     expect(maxConcurrentRenames).toBe(1);
     expect(completedWrites).toBe(16);
     expect(injectedFailures).toBe(7 + 15);
-    expect(pendingMemoryRevisionQueueCount()).toBe(0);
     expect(await fs.readFile(target, "utf8")).not.toBe(before);
-    expect(await listTmpEntries(workspace)).toEqual([]);
+    await expectCleanQueueAndDir(workspace);
   });
 
   it("retries >5 transient Win32 rename errors with jitter, fails closed immediately on security/non-transient errors, and cleans up on exhaustion", async () => {
     expect(WINDOWS_RENAME_MAX_ATTEMPTS).toBeGreaterThanOrEqual(16);
     const realRename = fs.rename.bind(fs);
+    const isInFixtures = await makeFixtureDirMatcher([root, outsideDir]);
+    const runRenameFailCase = async (
+      name: string,
+      code: string,
+      expectedAttempts: number,
+      useTextWriter = false,
+    ) => {
+      const target = path.join(root, name);
+      const spy = spyFixtureRenames(
+        await makeFixtureFileMatcher(target),
+        async () => {
+          throw makeErrno(code);
+        },
+      );
+      try {
+        const op = useTextWriter
+          ? writeAtomicTextFile(target, "payload\n", { rootDir: root })
+          : writeAtomicJsonFile(target, { code }, root);
+        await expect(op).rejects.toMatchObject({ code });
+        expect(spy.attempts()).toBe(expectedAttempts);
+        expect(await listTmpEntries(root)).toEqual([]);
+      } finally {
+        spy.restore();
+      }
+    };
 
     await withPlatform("win32", async () => {
       // 1. Succeeds after 8 transient EPERM/EBUSY/EACCES failures (> old MAX_ATTEMPTS = 5).
       const transientTarget = path.join(root, "jitter-recover.json");
       const transientCodes = ["EPERM", "EBUSY", "EACCES"] as const;
-      let transientAttempts = 0;
       const randomValues = [0, 0.25, 0.5, 0.75, 1, 0.1, 0.9, 0.4];
       let randomIndex = 0;
-      const randomSpy = vi.spyOn(Math, "random").mockImplementation(() => {
-        const value = randomValues[randomIndex % randomValues.length]!;
-        randomIndex += 1;
-        return value;
-      });
-      const transientSpy = vi
-        .spyOn(fs, "rename")
-        .mockImplementation(async (from, to) => {
-          if (path.basename(String(to)) !== "jitter-recover.json") {
-            return realRename(from, to);
+      const randomSpy = vi
+        .spyOn(Math, "random")
+        .mockImplementation(() => randomValues[randomIndex++ % 8]!);
+      const transientSpy = spyFixtureRenames(
+        await makeFixtureFileMatcher(transientTarget),
+        async (from, to, attempt, doRename) => {
+          if (attempt <= 8) {
+            throw makeErrno(transientCodes[(attempt - 1) % 3]!);
           }
-          transientAttempts += 1;
-          if (transientAttempts <= 8) {
-            throw makeErrno(
-              transientCodes[(transientAttempts - 1) % transientCodes.length]!,
-            );
-          }
-          return realRename(from, to);
-        });
+          return doRename(from, to);
+        },
+      );
       try {
         await writeAtomicJsonFile(transientTarget, { recovered: true }, root);
-        expect(transientAttempts).toBe(9);
+        expect(transientSpy.attempts()).toBe(9);
         expect(randomSpy).toHaveBeenCalledTimes(8);
         expect(
           await readJsonFile<{ recovered: boolean }>(transientTarget, {
@@ -569,67 +863,44 @@ describe("Memory Win11 rename contention and revision serialization regressions 
         ).toEqual({ recovered: true });
         expect(await listTmpEntries(root)).toEqual([]);
       } finally {
-        transientSpy.mockRestore();
+        transientSpy.restore();
         randomSpy.mockRestore();
       }
 
-      // 2. Fails closed immediately (1 rename attempt, 0 retries) on ELOOP and EIO, cleaning up .tmp.
+      // 2. Immediate fail-closed (1 rename attempt, 0 retries) on ELOOP and EIO, cleaning up .tmp.
       for (const fatalCode of ["ELOOP", "EIO"] as const) {
-        const fatalTarget = path.join(root, `fatal-${fatalCode}.txt`);
-        let fatalAttempts = 0;
-        const fatalSpy = vi
-          .spyOn(fs, "rename")
-          .mockImplementation(async (from, to) => {
-            if (path.basename(String(to)) !== `fatal-${fatalCode}.txt`) {
-              return realRename(from, to);
-            }
-            fatalAttempts += 1;
-            throw makeErrno(fatalCode);
-          });
-        try {
-          await expect(
-            writeAtomicTextFile(fatalTarget, "payload\n", { rootDir: root }),
-          ).rejects.toMatchObject({ code: fatalCode });
-          expect(fatalAttempts).toBe(1);
-          expect(await listTmpEntries(root)).toEqual([]);
-        } finally {
-          fatalSpy.mockRestore();
-        }
+        await runRenameFailCase(`fatal-${fatalCode}.txt`, fatalCode, 1, true);
       }
 
-      // 3. Rejects hardlinks, ADS paths, and symlinks with 0 rename attempts and 0 .tmp leaks.
+      // 3. Rejects hardlinks, ADS paths, and symlinks with 0 fixture rename attempts and 0 .tmp leaks.
       const outsideSecret = path.join(outsideDir, "security-target.json");
       await fs.writeFile(outsideSecret, '{"secret":true}\n', "utf8");
       const hardlinkTarget = path.join(root, "hardlink-dest.json");
       await fs.link(outsideSecret, hardlinkTarget);
 
-      const noRenameSpy = vi.spyOn(fs, "rename");
+      let fixtureRenameCalls = 0;
+      const noRenameSpy = vi
+        .spyOn(fs, "rename")
+        .mockImplementation(async (from, to) => {
+          if (isInFixtures(from) || isInFixtures(to)) fixtureRenameCalls += 1;
+          return realRename(from, to);
+        });
       try {
-        await expect(
-          writeAtomicJsonFile(hardlinkTarget, { bad: true }, root),
-        ).rejects.toBeInstanceOf(UnsafeDirectoryError);
-        await expect(
-          writeAtomicJsonFile(
-            path.join(root, "ads.json:evil"),
-            { bad: true },
-            root,
-          ),
-        ).rejects.toBeInstanceOf(UnsafeDirectoryError);
-        await expect(
-          writeAtomicJsonFile(
-            path.join(root, "ads.json::$DATA"),
-            { bad: true },
-            root,
-          ),
-        ).rejects.toBeInstanceOf(UnsafeDirectoryError);
-
+        const badPaths = [
+          hardlinkTarget,
+          path.join(root, "ads.json:evil"),
+          path.join(root, "ads.json::$DATA"),
+        ];
         const symlinkTarget = path.join(root, "symlink-dest.json");
         if (await trySymlinkFile(outsideSecret, symlinkTarget)) {
+          badPaths.push(symlinkTarget);
+        }
+        for (const badPath of badPaths) {
           await expect(
-            writeAtomicJsonFile(symlinkTarget, { bad: true }, root),
+            writeAtomicJsonFile(badPath, { bad: true }, root),
           ).rejects.toBeInstanceOf(UnsafeDirectoryError);
         }
-        expect(noRenameSpy).not.toHaveBeenCalled();
+        expect(fixtureRenameCalls).toBe(0);
         expect(await fs.readFile(outsideSecret, "utf8")).toBe(
           '{"secret":true}\n',
         );
@@ -639,53 +910,22 @@ describe("Memory Win11 rename contention and revision serialization regressions 
       }
 
       // 4. Exhausted transient EPERM retries propagate EPERM and always remove the staged .tmp file.
-      const exhaustTarget = path.join(root, "exhaust-eperm.json");
-      let exhaustAttempts = 0;
       const fastRandomSpy = vi.spyOn(Math, "random").mockReturnValue(0);
-      const exhaustSpy = vi
-        .spyOn(fs, "rename")
-        .mockImplementation(async (from, to) => {
-          if (path.basename(String(to)) !== "exhaust-eperm.json") {
-            return realRename(from, to);
-          }
-          exhaustAttempts += 1;
-          throw makeErrno("EPERM");
-        });
       try {
-        await expect(
-          writeAtomicJsonFile(exhaustTarget, { stuck: true }, root),
-        ).rejects.toMatchObject({ code: "EPERM" });
-        expect(exhaustAttempts).toBe(WINDOWS_RENAME_MAX_ATTEMPTS);
-        expect(await listTmpEntries(root)).toEqual([]);
+        await runRenameFailCase(
+          "exhaust-eperm.json",
+          "EPERM",
+          WINDOWS_RENAME_MAX_ATTEMPTS,
+        );
       } finally {
-        exhaustSpy.mockRestore();
         fastRandomSpy.mockRestore();
       }
     });
 
     // 5. Non-Windows POSIX never retries EPERM on rename and cleans up .tmp immediately.
-    await withPlatform("linux", async () => {
-      const posixTarget = path.join(root, "posix-eperm.json");
-      let posixAttempts = 0;
-      const posixSpy = vi
-        .spyOn(fs, "rename")
-        .mockImplementation(async (from, to) => {
-          if (path.basename(String(to)) !== "posix-eperm.json") {
-            return realRename(from, to);
-          }
-          posixAttempts += 1;
-          throw makeErrno("EPERM");
-        });
-      try {
-        await expect(
-          writeAtomicJsonFile(posixTarget, { posix: true }, root),
-        ).rejects.toMatchObject({ code: "EPERM" });
-        expect(posixAttempts).toBe(1);
-        expect(await listTmpEntries(root)).toEqual([]);
-      } finally {
-        posixSpy.mockRestore();
-      }
-    });
+    await withPlatform("linux", () =>
+      runRenameFailCase("posix-eperm.json", "EPERM", 1),
+    );
   });
 
   it("verifies Win32-safe nlink === 0n retry and unreplaced nlink === 0n rejection without open-handle rename", async () => {
@@ -694,6 +934,7 @@ describe("Memory Win11 rename contention and revision serialization regressions 
     await withPlatform("win32", async () => {
       const replaceTarget = path.join(root, "win32-replace-nlink0.json");
       await writeAtomicJsonFile(replaceTarget, { seq: 1 }, root);
+      const isReplaceTarget = await makeFixtureFileMatcher(replaceTarget);
       const priorStat = await fs.lstat(replaceTarget, { bigint: true });
 
       let triggered = false;
@@ -701,33 +942,22 @@ describe("Memory Win11 rename contention and revision serialization regressions 
       const replaceSpy = vi
         .spyOn(fs, "open")
         .mockImplementation(async (candidate, flags, mode) => {
-          if (
-            typeof candidate === "string" &&
-            path.basename(candidate) === "win32-replace-nlink0.json"
-          ) {
+          if (isReplaceTarget(candidate)) {
             openCalls += 1;
             if (!triggered) {
               triggered = true;
               await writeAtomicJsonFile(replaceTarget, { seq: 2 }, root);
               const handle = await realOpen(candidate, flags, mode);
-              const realStat = handle.stat.bind(handle);
-              handle.stat = (async (opts?: { bigint?: boolean }) => {
-                const stat = await realStat(opts as never);
-                if (typeof stat.nlink === "bigint") {
-                  return Object.assign(
-                    Object.create(Object.getPrototypeOf(stat)),
-                    stat,
-                    { nlink: 0n, dev: priorStat.dev, ino: priorStat.ino },
-                  );
-                }
-                return stat;
-              }) as typeof handle.stat;
+              patchHandleBigIntStat(handle, {
+                nlink: 0n,
+                dev: priorStat.dev,
+                ino: priorStat.ino,
+              });
               return handle;
             }
           }
           return realOpen(candidate, flags, mode);
         });
-
       try {
         expect(
           await readJsonFile<{ seq: number }>(replaceTarget, { rootDir: root }),
@@ -740,32 +970,18 @@ describe("Memory Win11 rename contention and revision serialization regressions 
 
       const staleTarget = path.join(root, "win32-stale-nlink0.json");
       await writeAtomicJsonFile(staleTarget, { seq: 1 }, root);
+      const isStaleTarget = await makeFixtureFileMatcher(staleTarget);
       let staleOpenCalls = 0;
       const staleSpy = vi
         .spyOn(fs, "open")
         .mockImplementation(async (candidate, flags, mode) => {
           const handle = await realOpen(candidate, flags, mode);
-          if (
-            typeof candidate === "string" &&
-            path.basename(candidate) === "win32-stale-nlink0.json"
-          ) {
+          if (isStaleTarget(candidate)) {
             staleOpenCalls += 1;
-            const realStat = handle.stat.bind(handle);
-            handle.stat = (async (opts?: { bigint?: boolean }) => {
-              const stat = await realStat(opts as never);
-              if (typeof stat.nlink === "bigint") {
-                return Object.assign(
-                  Object.create(Object.getPrototypeOf(stat)),
-                  stat,
-                  { nlink: 0n },
-                );
-              }
-              return stat;
-            }) as typeof handle.stat;
+            patchHandleBigIntStat(handle, { nlink: 0n });
           }
           return handle;
         });
-
       try {
         await expect(
           readJsonFile(staleTarget, { rootDir: root }),
