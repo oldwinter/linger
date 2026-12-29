@@ -72,6 +72,10 @@ const (
 	defaultOMLXReadyPollInterval     = 100 * time.Millisecond
 	defaultOMLXAsyncLoadTimeout      = 5 * time.Minute
 	defaultOMLXSettingsTimeout       = 2 * time.Second
+	defaultOMLXAuxPinSnapshotBudget  = time.Second
+	omlxAuxPinMaxAttempts            = 3
+	omlxAuxPinBaseBackoff            = 2 * time.Second
+	omlxAuxPinMaxBackoff             = 30 * time.Second
 	defaultOMLXAbortTimeout          = 2 * time.Second
 	defaultOMLXUnloadPollInterval    = 150 * time.Millisecond
 	defaultOMLXUnloadDrainTimeout    = 8 * time.Second
@@ -779,7 +783,9 @@ type OMLXBackend struct {
 	servedModels          map[string]string
 	configModelTypes      map[string]string
 	pinnedModels          map[string]bool
-	attemptedPinModels    map[string]bool
+	auxPinStates          map[string]*omlxAuxPinState
+	auxPinGeneration      uint64
+	auxPinSeq             uint64
 	attemptedA8Models     map[string]bool
 	tunedA8Models         map[string]bool
 	anePrefillModels      map[string]bool
@@ -1079,7 +1085,7 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		genCancel:             genCancel,
 		configModelTypes:      make(map[string]string),
 		pinnedModels:          make(map[string]bool),
-		attemptedPinModels:    make(map[string]bool),
+		auxPinStates:          make(map[string]*omlxAuxPinState),
 		attemptedA8Models:     make(map[string]bool),
 		tunedA8Models:         make(map[string]bool),
 		anePrefillModels:      make(map[string]bool),
@@ -1800,6 +1806,9 @@ func (b *OMLXBackend) advanceGenerationLocked() {
 		b.genCancel()
 	}
 	b.processGeneration++
+	clear(b.auxPinStates)
+	b.auxPinSeq = 0
+	b.auxPinGeneration = b.processGeneration
 	b.genCtx, b.genCancel = context.WithCancel(context.Background())
 	b.cancelStaleInflightRequestsLocked()
 	if b.genChangedCh != nil {
@@ -5496,7 +5505,7 @@ func (b *OMLXBackend) configureModelSettingsAt(ctx context.Context, baseURL, mod
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := doObserved(b.client, req, "probe", "metadata")
 	if err != nil {
-		return errors.New("omlx settings request failed")
+		return errOMLXSettingsRequestFailed
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -5582,6 +5591,392 @@ func (b *OMLXBackend) fetchModelSettingsAt(ctx context.Context, baseURL, modelID
 const maxOMLXSettingsJSONDepth = 64
 
 var errOMLXDuplicateSettingsKey = errors.New("duplicate key in omlx settings payload")
+
+var errOMLXSettingsRequestFailed = errors.New("omlx settings request failed")
+
+type omlxAuxPinStatus uint8
+
+const (
+	omlxAuxPinUnattempted omlxAuxPinStatus = iota
+	omlxAuxPinRetryable
+	omlxAuxPinSucceeded
+	omlxAuxPinUnsupported
+	omlxAuxPinExhausted
+)
+
+type omlxAuxPinOutcome uint8
+
+const (
+	omlxAuxPinOutcomeSucceeded omlxAuxPinOutcome = iota
+	omlxAuxPinOutcomeRetryable
+	omlxAuxPinOutcomeUnsupported
+	omlxAuxPinOutcomeCanceled
+)
+
+type omlxAuxPinState struct {
+	status         omlxAuxPinStatus
+	inFlight       bool
+	attempts       int
+	nextRetryAt    time.Time
+	lastAttemptSeq uint64
+}
+
+type omlxAuxPinCandidate struct {
+	servedID  string
+	wireID    string
+	sizeBytes uint64
+}
+
+type omlxRankedAuxPinCandidate struct {
+	cand        omlxAuxPinCandidate
+	unattempted bool
+	attemptSeq  uint64
+	catalogIdx  int
+}
+
+func omlxAuxPinBackoff(attempts int) time.Duration {
+	if attempts <= 1 {
+		return omlxAuxPinBaseBackoff
+	}
+	shift := min(attempts-1, 16)
+	backoff := omlxAuxPinBaseBackoff << shift
+	if backoff <= 0 || backoff > omlxAuxPinMaxBackoff {
+		return omlxAuxPinMaxBackoff
+	}
+	return backoff
+}
+
+func (b *OMLXBackend) auxPinNow() time.Time {
+	if b != nil && b.now != nil {
+		return b.now()
+	}
+	return time.Now()
+}
+
+func (b *OMLXBackend) syncAuxPinGenerationLocked() {
+	if b.auxPinStates == nil {
+		b.auxPinStates = make(map[string]*omlxAuxPinState)
+		b.auxPinGeneration = b.processGeneration
+		b.auxPinSeq = 0
+		return
+	}
+	if b.auxPinGeneration != b.processGeneration {
+		clear(b.auxPinStates)
+		b.auxPinSeq = 0
+		b.auxPinGeneration = b.processGeneration
+	}
+}
+
+func (b *OMLXBackend) canAuxPinInGenerationLocked(snapGen uint64, snapExited chan struct{}, baseURL string) bool {
+	if b.terminationCauseLocked(snapGen, snapExited) != nil {
+		return false
+	}
+	if baseURL != "" && b.baseURL != baseURL {
+		return false
+	}
+	return true
+}
+
+func (b *OMLXBackend) isCurrentAuxPinGeneration(snapGen uint64, snapExited chan struct{}, baseURL string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.syncAuxPinGenerationLocked()
+	return b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) && b.auxPinGeneration == snapGen
+}
+
+func (b *OMLXBackend) orderAuxPinCandidates(
+	snapGen uint64,
+	snapExited chan struct{},
+	baseURL string,
+	candidates []omlxAuxPinCandidate,
+	now time.Time,
+) []omlxAuxPinCandidate {
+	b.mu.Lock()
+	b.syncAuxPinGenerationLocked()
+	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
+		b.mu.Unlock()
+		return nil
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	ranked := make([]omlxRankedAuxPinCandidate, 0, len(candidates))
+	for idx, cand := range candidates {
+		if cand.servedID == "" {
+			continue
+		}
+		if _, dup := seen[cand.servedID]; dup {
+			continue
+		}
+		seen[cand.servedID] = struct{}{}
+
+		unattempted := true
+		var attemptSeq uint64
+		if st := b.auxPinStates[cand.servedID]; st != nil {
+			if st.inFlight {
+				continue
+			}
+			switch st.status {
+			case omlxAuxPinSucceeded, omlxAuxPinUnsupported, omlxAuxPinExhausted:
+				continue
+			case omlxAuxPinRetryable:
+				if st.attempts >= omlxAuxPinMaxAttempts {
+					continue
+				}
+				if !st.nextRetryAt.IsZero() && now.Before(st.nextRetryAt) {
+					continue
+				}
+				unattempted = false
+				attemptSeq = st.lastAttemptSeq
+			default:
+				unattempted = st.attempts == 0
+				attemptSeq = st.lastAttemptSeq
+			}
+		}
+		ranked = append(ranked, omlxRankedAuxPinCandidate{
+			cand:        cand,
+			unattempted: unattempted,
+			attemptSeq:  attemptSeq,
+			catalogIdx:  idx,
+		})
+	}
+	b.mu.Unlock()
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].unattempted != ranked[j].unattempted {
+			return ranked[i].unattempted
+		}
+		if ranked[i].attemptSeq != ranked[j].attemptSeq {
+			return ranked[i].attemptSeq < ranked[j].attemptSeq
+		}
+		return ranked[i].catalogIdx < ranked[j].catalogIdx
+	})
+
+	ordered := make([]omlxAuxPinCandidate, len(ranked))
+	for i, item := range ranked {
+		ordered[i] = item.cand
+	}
+	return ordered
+}
+
+func (b *OMLXBackend) beginAuxPinAttempt(
+	ctx context.Context,
+	snapGen uint64,
+	snapExited chan struct{},
+	baseURL string,
+	servedID string,
+	now time.Time,
+) (context.Context, uint64, func(), bool) {
+	if b == nil || servedID == "" {
+		return nil, 0, nil, false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, nil, false
+	}
+	b.mu.Lock()
+	b.syncAuxPinGenerationLocked()
+	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
+		b.mu.Unlock()
+		return nil, 0, nil, false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		b.mu.Unlock()
+		return nil, 0, nil, false
+	}
+	st := b.auxPinStates[servedID]
+	if st == nil {
+		st = &omlxAuxPinState{status: omlxAuxPinUnattempted}
+		b.auxPinStates[servedID] = st
+	}
+	if st.inFlight {
+		b.mu.Unlock()
+		return nil, 0, nil, false
+	}
+	switch st.status {
+	case omlxAuxPinSucceeded, omlxAuxPinUnsupported, omlxAuxPinExhausted:
+		b.mu.Unlock()
+		return nil, 0, nil, false
+	case omlxAuxPinRetryable:
+		if st.attempts >= omlxAuxPinMaxAttempts || (!st.nextRetryAt.IsZero() && now.Before(st.nextRetryAt)) {
+			b.mu.Unlock()
+			return nil, 0, nil, false
+		}
+	}
+
+	prevSeq := st.lastAttemptSeq
+	b.auxPinSeq++
+	st.lastAttemptSeq = b.auxPinSeq
+	st.inFlight = true
+
+	if b.inflightCancels == nil {
+		b.inflightCancels = make(map[uint64]omlxInflightCancel)
+	}
+	b.nextInflightID++
+	inflightID := b.nextInflightID
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	reqCtx, cancel := context.WithCancel(parentCtx)
+	reqCtx = withManagedRequestCancelGuard(reqCtx)
+	b.inflightCancels[inflightID] = omlxInflightCancel{gen: snapGen, cancel: cancel}
+	b.mu.Unlock()
+
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(b.inflightCancels, inflightID)
+			b.mu.Unlock()
+			cancel()
+		})
+	}
+	return reqCtx, prevSeq, done, true
+}
+
+func (b *OMLXBackend) classifyAuxPinOutcome(
+	ctx context.Context,
+	reqCancelErr error,
+	snapGen uint64,
+	snapExited chan struct{},
+	baseURL string,
+	err error,
+) omlxAuxPinOutcome {
+	if b.terminationCauseForBaseURL(snapGen, snapExited, baseURL) != nil {
+		return omlxAuxPinOutcomeCanceled
+	}
+	if err == nil {
+		return omlxAuxPinOutcomeSucceeded
+	}
+	// Caller cancellation or caller deadline expiry never consumes retry budget.
+	// Internal per-snapshot budget timeouts expire attemptCtx while ctx.Err()
+	// and reqCancelErr remain nil.
+	if ctx != nil && ctx.Err() != nil {
+		return omlxAuxPinOutcomeCanceled
+	}
+	if reqCancelErr != nil {
+		return omlxAuxPinOutcomeCanceled
+	}
+	var statusErr *omlxHTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch {
+		case statusErr.statusCode == http.StatusRequestTimeout,
+			statusErr.statusCode == http.StatusTooManyRequests:
+			return omlxAuxPinOutcomeRetryable
+		case statusErr.statusCode == http.StatusNotImplemented:
+			return omlxAuxPinOutcomeUnsupported
+		case statusErr.statusCode >= http.StatusInternalServerError && statusErr.statusCode < 600:
+			return omlxAuxPinOutcomeRetryable
+		default:
+			return omlxAuxPinOutcomeUnsupported
+		}
+	}
+	if errors.Is(err, errOMLXSettingsRequestFailed) {
+		return omlxAuxPinOutcomeRetryable
+	}
+	return omlxAuxPinOutcomeUnsupported
+}
+
+func (b *OMLXBackend) finishAuxPinAttempt(
+	snapGen uint64,
+	snapExited chan struct{},
+	baseURL string,
+	servedID string,
+	prevSeq uint64,
+	outcome omlxAuxPinOutcome,
+	completedAt time.Time,
+) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.syncAuxPinGenerationLocked()
+	if !b.canAuxPinInGenerationLocked(snapGen, snapExited, baseURL) || b.auxPinGeneration != snapGen {
+		return false
+	}
+	st := b.auxPinStates[servedID]
+	if st == nil {
+		return false
+	}
+	st.inFlight = false
+	switch outcome {
+	case omlxAuxPinOutcomeSucceeded:
+		st.status = omlxAuxPinSucceeded
+		st.nextRetryAt = time.Time{}
+		return true
+	case omlxAuxPinOutcomeUnsupported:
+		st.status = omlxAuxPinUnsupported
+		st.nextRetryAt = time.Time{}
+		return false
+	case omlxAuxPinOutcomeRetryable:
+		st.attempts++
+		if st.attempts >= omlxAuxPinMaxAttempts {
+			st.status = omlxAuxPinExhausted
+			st.nextRetryAt = time.Time{}
+		} else {
+			st.status = omlxAuxPinRetryable
+			st.nextRetryAt = completedAt.Add(omlxAuxPinBackoff(st.attempts))
+		}
+		return false
+	case omlxAuxPinOutcomeCanceled:
+		st.lastAttemptSeq = prevSeq
+		if st.status == omlxAuxPinUnattempted && st.attempts == 0 {
+			delete(b.auxPinStates, servedID)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (b *OMLXBackend) pinAuxiliaryModelsForSnapshot(
+	ctx context.Context,
+	snapGen uint64,
+	snapExited chan struct{},
+	baseURL string,
+	candidates []omlxAuxPinCandidate,
+	pinnedByID map[string]bool,
+) {
+	if b == nil || len(candidates) == 0 {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	pinStart := b.auxPinNow()
+	pinDeadline := pinStart.Add(defaultOMLXAuxPinSnapshotBudget)
+	ordered := b.orderAuxPinCandidates(snapGen, snapExited, baseURL, candidates, pinStart)
+	for _, cand := range ordered {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		now := b.auxPinNow()
+		remaining := pinDeadline.Sub(now)
+		if remaining <= 0 {
+			return
+		}
+		if !b.isCurrentAuxPinGeneration(snapGen, snapExited, baseURL) {
+			return
+		}
+		reqCtx, prevSeq, reqDone, claimed := b.beginAuxPinAttempt(ctx, snapGen, snapExited, baseURL, cand.servedID, now)
+		if !claimed {
+			continue
+		}
+		attemptTimeout := min(remaining, defaultOMLXSettingsTimeout)
+		attemptCtx, attemptCancel := context.WithTimeout(reqCtx, attemptTimeout)
+		err := b.configureModelSettingsAt(attemptCtx, baseURL, cand.servedID, map[string]any{"is_pinned": true})
+		reqCancelErr := reqCtx.Err()
+		outcome := b.classifyAuxPinOutcome(ctx, reqCancelErr, snapGen, snapExited, baseURL, err)
+		attemptCancel()
+		reqDone()
+		if b.finishAuxPinAttempt(snapGen, snapExited, baseURL, cand.servedID, prevSeq, outcome, b.auxPinNow()) {
+			pinnedByID[cand.servedID] = true
+			if cand.wireID != "" {
+				pinnedByID[cand.wireID] = true
+			}
+		}
+	}
+}
 
 func validateOMLXSettingsJSONNoDuplicateKeys(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -6827,6 +7222,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	b.mu.Lock()
 	cfg := b.cfg
 	snapGen := b.processGeneration
+	snapExited := b.exited
 	managed := b.isManagedLocked()
 	baseURL := b.baseURL
 	b.mu.Unlock()
@@ -6904,13 +7300,8 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		firstDecisionModel   string
 		loadedDecisionModel  string
 		embeddingModels      []OMLXEmbeddingModel
+		pinCandidates        []omlxAuxPinCandidate
 	)
-	type pinCandidate struct {
-		servedID  string
-		wireID    string
-		sizeBytes uint64
-	}
-	var pinCandidates []pinCandidate
 
 	for _, entry := range entries {
 		servedID := strings.TrimSpace(entry.ID)
@@ -6990,7 +7381,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			if hasLoadedFlag && b.apiKey != "" && (role == "embedding" || role == "reranker") && !entry.Pinned {
 				size := entry.effectiveMemoryBytes(entry.Loaded)
 				if size > 0 && size <= omlxMaxPinnedAuxModelBytes {
-					pinCandidates = append(pinCandidates, pinCandidate{
+					pinCandidates = append(pinCandidates, omlxAuxPinCandidate{
 						servedID:  servedID,
 						wireID:    wireID,
 						sizeBytes: size,
@@ -7197,27 +7588,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	// Best-effort pin newly discovered lightweight (<= 2 GiB) embedding/reranker
-	// models once per process so LLM prefill never evicts them (CD-09).
-	for _, cand := range pinCandidates {
-		b.mu.Lock()
-		alreadyAttempted := b.attemptedPinModels[cand.servedID]
-		if !alreadyAttempted {
-			b.attemptedPinModels[cand.servedID] = true
-		}
-		b.mu.Unlock()
-		if alreadyAttempted {
-			continue
-		}
-		pinCtx, cancel := context.WithTimeout(ctx, min(time.Second, defaultOMLXSettingsTimeout))
-		err := b.ConfigureModelSettings(pinCtx, cand.servedID, map[string]any{"is_pinned": true})
-		cancel()
-		if err == nil {
-			pinnedByID[cand.servedID] = true
-			if cand.wireID != "" {
-				pinnedByID[cand.wireID] = true
-			}
-		}
-	}
+	// models within a bounded per-snapshot budget and generation-scoped retry
+	// state so LLM prefill never evicts them into cold reloads.
+	b.pinAuxiliaryModelsForSnapshot(ctx, snapGen, snapExited, baseURL, pinCandidates, pinnedByID)
 
 	if statusPoolUsedBytes > usedPoolBytes {
 		usedPoolBytes = statusPoolUsedBytes
