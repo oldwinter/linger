@@ -11607,4 +11607,232 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         .size,
     ).toBe(0);
   });
+
+  it("[R35 P2-3] public useSaveOpsCanvasLayout returning first strong ETag during in-flight tokenless resync preserves queued store edit with guarded strong-token GET and zero unconditional PUTs", async () => {
+    const tok1 = "e351".repeat(16);
+    const tok2 = "e352".repeat(16);
+    const tok3 = "e353".repeat(16);
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+
+    const baseSnap: OpsCanvasSnapshotResponse = {
+      conflicts: [],
+      edges: [],
+      generatedAt: "2026-12-30T03:35:00Z",
+      handoffWires: [],
+      layout: {
+        groups: [],
+        nodes: {
+          "room:r2": { height: 144, width: 300, x: 400, y: 120 },
+          "task:t1": { height: 144, width: 300, x: 100, y: 80 },
+        },
+        updatedAt: "2026-12-30T03:35:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "working",
+          summary: "",
+          taskId: "t1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-30T03:35:00Z",
+        },
+        {
+          blockedBy: [],
+          id: "room:r2",
+          kind: "room",
+          roomId: "r2",
+          status: "waiting",
+          summary: "",
+          title: "Room 2",
+          triggers: [],
+          updatedAt: "2026-12-30T03:35:00Z",
+        },
+      ],
+      queueRules: [],
+      revision: "rev-r35-p2-3-base",
+      zones: [],
+    };
+
+    const store = getOpsCanvasTenantSyncStore(qc, tenantId);
+    const unsub = store.subscribe(() => {});
+    const t0 = store.beginAuthoritativeSnapshotFetch();
+    const norm0 = store.ingestAuthoritativeSnapshot(baseSnap, t0, {
+      concurrencyToken: null,
+      etagState: { kind: "absent" },
+    });
+    store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+    qc.setQueryData(key, norm0);
+
+    let getCalls = 0;
+    let resolveTokenlessGet1!: (res: Response) => void;
+    const putRecords: Array<{
+      readonly body: OpsCanvasSnapshotResponse["layout"] & {
+        readonly expectedConcurrencyToken?: string;
+      };
+      readonly source: "public" | "store";
+    }> = [];
+    const storeErrors: Array<{ code: string }> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveTokenlessGet1 = resolve;
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ...norm0,
+            layout: {
+              ...norm0.layout,
+              nodes: {
+                ...norm0.layout.nodes,
+                "room:r2": { height: 144, width: 300, x: 460, y: 120 },
+              },
+            },
+            revision: "rev-r35-p2-3-strong-get2",
+          }),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              ETag: `"${tok2}"`,
+            },
+            status: 200,
+          },
+        );
+      },
+    );
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const parsed = body as OpsCanvasSnapshotResponse["layout"] & {
+          readonly expectedConcurrencyToken?: string;
+        };
+        const isPublicHookCall = parsed.nodes?.["task:t1"]?.x !== 340;
+        putRecords.push({
+          body: parsed,
+          source: isPublicHookCall ? "public" : "store",
+        });
+        const responseTok = isPublicHookCall ? tok1 : tok3;
+        return new Response(
+          JSON.stringify({
+            ...parsed,
+            updatedAt: "2026-12-30T03:35:10Z",
+          }),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              ETag: `"${responseTok}"`,
+            },
+            status: 200,
+          },
+        );
+      },
+    );
+
+    let triggerPublicSave!: () => Promise<unknown>;
+    function PublicSaveHarness() {
+      const saveMutation = useSaveOpsCanvasLayout(tenantId);
+      triggerPublicSave = () =>
+        saveMutation.mutateAsync({
+          groups: [],
+          nodes: {
+            ...norm0.layout.nodes,
+            "room:r2": { height: 144, width: 300, x: 460, y: 120 },
+          },
+          version: 1,
+          viewMode: "topology",
+          viewport: { x: 0, y: 0, zoom: 1 },
+        });
+      return null;
+    }
+
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <PublicSaveHarness />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      // 1. Stage store local edit X starting a tokenless pre-PUT resync GET (held)
+      store.markPendingResync();
+      store.recordNodePos("task:t1", 340, 80);
+      store.scheduleLayoutPut({
+        client: runtime.client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => storeErrors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      });
+      await waitFor(() => expect(Boolean(resolveTokenlessGet1)).toBe(true));
+
+      // 2. Real public useSaveOpsCanvasLayout returns the tenant's first strong ETag (tok1)
+      await act(async () => {
+        await triggerPublicSave();
+      });
+
+      // 3. Held tokenless resync GET #1 now settles with NO ETag
+      act(() => {
+        resolveTokenlessGet1(
+          new Response(
+            JSON.stringify({
+              ...norm0,
+              revision: "rev-r35-p2-3-tokenless-get1",
+            }),
+            {
+              headers: { "Content-Type": "application/json" },
+              status: 200,
+            },
+          ),
+        );
+      });
+
+      // 4. Store MUST run guarded strong GET #2 (tok2) and commit edit X under tok2!
+      await waitFor(() => {
+        expect(putRecords.filter((r) => r.source === "store").length).toBe(1);
+        expect(store.isQueueBusy()).toBe(false);
+      });
+
+      const storePuts = putRecords.filter((r) => r.source === "store");
+      expect(getCalls).toBe(2);
+      expect(storeErrors).toHaveLength(0);
+      expect(storePuts).toHaveLength(1);
+      expect(storePuts[0]!.body.expectedConcurrencyToken).toBe(tok2);
+      expect(storePuts[0]!.body.nodes?.["task:t1"]?.x).toBe(340);
+      expect(
+        qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.layout.nodes?.[
+          "task:t1"
+        ]?.x,
+      ).toBe(340);
+    } finally {
+      view.unmount();
+      unsub();
+    }
+    await waitFor(() =>
+      expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),
+    );
+    expect(
+      (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+        .size,
+    ).toBe(0);
+  });
 });

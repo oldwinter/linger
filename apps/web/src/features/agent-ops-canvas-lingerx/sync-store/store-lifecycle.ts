@@ -231,11 +231,24 @@ export abstract class SyncStoreLifecycle extends SyncStoreFetchEpochs {
     readonly fromStrongGet?: boolean;
   }): void {
     const wasTokenized = isTenantEverTokenized(this.queryClient, this.tenantId);
+    // R35 [R34-P2-3]: Remain resilient regardless of caller ordering between
+    // `markTenantEverTokenized` and `recordObservedStrongTokenCapability`
+    // (0 new boolean flags): if the store itself still holds tokenless state
+    // or a tokenless resync cache ref, clear it and arm force-rebase ONCE.
+    const hadTokenlessOrUntokenizedState =
+      !wasTokenized ||
+      this.cachedTokenProvenance?.kind === "tokenless" ||
+      this.lastConfirmedSnapshotEntry?.provenance?.kind === "tokenless" ||
+      this.lastAcceptedAuthoritativeEntry?.provenance?.kind === "tokenless" ||
+      this.lastCommittedResyncCacheRef !== null;
     markTenantEverTokenized(this.queryClient, this.tenantId);
     markQueryEverTokenized(this.queryClient, this.tenantId);
-    if (!wasTokenized && !options?.fromStrongGet) {
+    if (!options?.fromStrongGet && hadTokenlessOrUntokenizedState) {
       this.lastCommittedResyncCacheRef = null;
-      if (this.resyncInFlight) {
+      if (
+        (this.resyncInFlight || this.activeAuthoritativeFetchEpochs.size > 0) &&
+        !this.hasPendingForceRebase()
+      ) {
         this.markForceRebaseResync();
       }
     }

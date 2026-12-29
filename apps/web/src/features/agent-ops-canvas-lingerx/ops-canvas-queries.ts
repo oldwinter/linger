@@ -766,12 +766,15 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       // onSuccess!) so a superseded PUT A returning the first strong ETag
       // permanently marks (queryClient, tenantId) as tokenized!
       if (parsedETag.kind === "strong") {
-        markTenantEverTokenized(queryClient, tenantId);
-        markQueryEverTokenized(queryClient, tenantId);
+        // R35 [R34-P2-3]: Notify any live sync store BEFORE marking tenant/Query
+        // tokenized so an in-flight tokenless pre-PUT resync always observes
+        // the transition and arms a fresh strong-token rebase GET.
         peekOpsCanvasTenantSyncStore(
           queryClient,
           tenantId,
         )?.recordObservedStrongTokenCapability();
+        markTenantEverTokenized(queryClient, tenantId);
+        markQueryEverTokenized(queryClient, tenantId);
       }
       if (saved && typeof saved === "object") {
         layoutResponseETags.set(saved, parsedETag);
@@ -788,9 +791,9 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       // BEFORE stale-sequence suppression and even when ACK retains a newer
       // remote layout (clearing any stale `"tokenless"` provenance!).
       if (parsedETag.kind === "strong") {
+        store?.recordObservedStrongTokenCapability();
         markTenantEverTokenized(queryClient, tenantId);
         markQueryEverTokenized(queryClient, tenantId);
-        store?.recordObservedStrongTokenCapability();
       }
       // Ignore stale out-of-order PUT responses so a slower older save never
       // reverts a newer drag/resize layout already committed locally.

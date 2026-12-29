@@ -36,14 +36,21 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
     readonly skipInitialResync?: boolean;
   }): Promise<void> {
     if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
-    const ctx = this.lastPutContext;
+    let ctx = this.lastPutContext;
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
-    // R34 [F1]: Fast path (no resync needed) runs 100% synchronously straight
-    // into `buildAndSealPutDispatchSync` + `ctx.client.api.PUT` with ZERO
-    // `await`; resync path awaits `drainPendingResyncs` then synchronously
-    // seals final provenance + payload and initiates `PUT` in the exact same turn!
+    // R34/R35 [F1, R34-P2-2]: Fast path (no resync needed) runs 100%
+    // synchronously straight into `buildAndSealPutDispatchSync` +
+    // `ctx.client.api.PUT` with ZERO `await`; resync path awaits
+    // `drainPendingResyncs`, reacquires the latest `this.lastPutContext` (in
+    // case a remount/refresh replaced it while awaiting), then synchronously
+    // seals final provenance + payload and initiates `PUT` in the same turn!
     let dispatch: PreparedPutDispatch | null = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      const latestAtIter = this.lastPutContext;
+      if (!latestAtIter || latestAtIter.queryClient !== this.queryClient) {
+        return;
+      }
+      ctx = latestAtIter;
       const pre = this.preparePrePutResyncSync(ctx, options);
       if (!pre) return;
       let phase = pre;
@@ -56,13 +63,21 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
           resyncOutcome === "superseded-by-write-epoch"
         ) {
           this.handleFailedResyncExit(
-            ctx,
+            this.lastPutContext ?? ctx,
             pre.fromConflictRebase,
             resyncOutcome === "superseded-by-write-epoch",
           );
           return;
         }
-        if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
+        const latestAfterResync = this.lastPutContext;
+        if (
+          this.isWriteDispatchBlocked() ||
+          !latestAfterResync ||
+          latestAfterResync.queryClient !== this.queryClient
+        ) {
+          return;
+        }
+        ctx = latestAfterResync;
         this.pendingPutFromConflictRebase = false;
         phase = {
           ...pre,
@@ -332,13 +347,15 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
         };
       }
 
-      // R21/R22 [P2-5]: Deliver any unreported conflict (from visibility GET
-      // deletion, obsolete unrepresented ops, or same-field reversal on queued
-      // delete) ONLY when a non-null handler exists; otherwise keep latched!
-      this.deliverUnreportedConflictIfPossible(ctx.onError);
+      // R21/R22/R35 [P2-5, R34-P2-2]: Deliver any unreported conflict using
+      // the freshest available error callback (in case remount updated ctx).
+      this.deliverUnreportedConflictIfPossible(
+        this.lastPutContext?.onError ?? ctx.onError,
+      );
 
       this.notify();
     } catch (err: unknown) {
+      const activeOnError = this.lastPutContext?.onError ?? ctx.onError;
       this.settlingPut = true;
       this.putInFlight = false;
       this.inFlightOpId = 0;
@@ -392,7 +409,7 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
         this.activePutRequiresPostWriteRefresh = false;
         this.clearLocalLayoutDeltas();
         this.unreportedConflictError = extractSyncError(err);
-        this.deliverUnreportedConflictIfPossible(ctx.onError);
+        this.deliverUnreportedConflictIfPossible(activeOnError);
         return;
       }
       // R19/R20/R21/R22/R23/R29: Terminal non-retryable server rejections
@@ -408,11 +425,11 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
           acceptedAuthEpochAtPutStart,
           writeEpochAtPutStart,
         );
-        this.dispatchErrorToRecipient(extractSyncError(err), ctx.onError);
+        this.dispatchErrorToRecipient(extractSyncError(err), activeOnError);
         if (pruneResult.rejectedDependentGroupIds.size > 0) {
           this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
         }
-        this.deliverUnreportedConflictIfPossible(ctx.onError);
+        this.deliverUnreportedConflictIfPossible(activeOnError);
         if (this.hasUnconfirmedLayoutDeltas()) {
           this.pendingPut = true;
           this.pendingPutFromConflictRebase = false;
@@ -477,8 +494,8 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
         this.pendingPut = false;
       }
       this.notify();
-      this.dispatchErrorToRecipient(extractSyncError(err), ctx.onError);
-      this.deliverUnreportedConflictIfPossible(ctx.onError);
+      this.dispatchErrorToRecipient(extractSyncError(err), activeOnError);
+      this.deliverUnreportedConflictIfPossible(activeOnError);
     } finally {
       this.settlingPut = false;
       this.putInFlight = false;

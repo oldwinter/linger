@@ -383,6 +383,25 @@ export function applyUncertainPutConfirmation(
     return set;
   };
 
+  // R35 [R34-P2-1]: Retire any dispatched `groupCreated` (`opId <= flushedOpId`)
+  // once the confirming authoritative GET shows the group present on the server
+  // (syncing `confirmedServerGroups` when geometry matches expected, while still
+  // retiring the creation delta on diverged remote edits so the store never
+  // stays non-idle or replays stale creation payloads). Leave absent creations
+  // alive when `!created.echoSeen` so pure pre-commit 504 retries create G.
+  for (const [id, created] of state.groupCreated.entries()) {
+    if (created.opId > flushedOpId) continue;
+    const replayG = replayGroupsById.get(id);
+    if (!replayG) continue;
+    if (doesGroupMatchExpected(id)) {
+      state.confirmedServerGroups.set(id, {
+        ...replayG,
+        nodeIds: [...safeStringArray(replayG.nodeIds)],
+      });
+    }
+    state.groupCreated.delete(id);
+  }
+
   for (const [id, delta] of state.groupPos.entries()) {
     const replayG = replayGroupsById.get(id);
     const payloadG = mat.payloadGroupById.get(id);
