@@ -1001,6 +1001,7 @@ export class OpsCanvasTenantSyncStore {
   private readonly onIdleEvict?: () => void;
   private unsubscribeQueryCache: (() => void) | null = null;
   private evictTimer: ReturnType<typeof setTimeout> | null = null;
+  private statusRefreshRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private isInternalCacheWrite = false;
   private lastObservedRawSnapshot: OpsCanvasSnapshotResponse | null = null;
 
@@ -1280,6 +1281,10 @@ export class OpsCanvasTenantSyncStore {
           );
         } else {
           invalidateQuerySnapshotTokenOnExternalWrite(event.query, data);
+          // R27 [P2-1]: External cache replacement invalidates any earlier
+          // accepted authoritative GET entry so a subsequent PUT failure catch
+          // can NEVER replay pre-replacement state or restore stale provenance!
+          this.lastAcceptedAuthoritativeEntry = null;
           const afterExternal = readQuerySnapshotTokenProvenance(
             this.queryClient,
             this.tenantId,
@@ -1432,6 +1437,9 @@ export class OpsCanvasTenantSyncStore {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+      if (this.listeners.size === 0) {
+        this.clearStatusRefreshRetryTimer();
+      }
       this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
     };
   }
@@ -1695,7 +1703,7 @@ export class OpsCanvasTenantSyncStore {
         }
       }, 0);
     }
-    this.scheduleIdleEvictionIfIdle();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
   beginSnapshotRead(): number {
@@ -1832,6 +1840,7 @@ export class OpsCanvasTenantSyncStore {
     this.resyncFailureRequiredFetchEpoch = 0;
     this.resyncFailedAtMs = 0;
     this.nonLayoutRefreshServicedSeq = this.nonLayoutRefreshRequestedSeq;
+    this.clearStatusRefreshRetryTimer();
     if (hadPendingOrFailed) {
       // R11-01: Any GET started BEFORE this unmount can NEVER satisfy the
       // replacement GET required on a subsequent warm remount!
@@ -1863,13 +1872,52 @@ export class OpsCanvasTenantSyncStore {
     return this.nonLayoutRefreshRequestedSeq > this.nonLayoutRefreshServicedSeq;
   }
 
+  private clearStatusRefreshRetryTimer(): void {
+    if (this.statusRefreshRetryTimer !== null) {
+      clearTimeout(this.statusRefreshRetryTimer);
+      this.statusRefreshRetryTimer = null;
+    }
+  }
+
   /**
-   * R26 [P2-5]: Centralized post-lock abandoned-resync release + idle eviction.
-   * When zero subscribers, zero error consumers, zero active locks, and zero
-   * local user operations remain, releases any stranded `resyncBlockedByFailure`
-   * or pending resync/refresh demand while preserving Query-scoped
-   * `abandonedRefreshQueries` and `pendingUndeliveredConflictByQuery` markers,
-   * then schedules deferred idle eviction (0 stores, 0 QueryCache listeners).
+   * R27 [P2-6]: Schedules ONE bounded debounced active-query refresh when a
+   * mounted standalone/queued resync fails with newly arrived uncovered
+   * `work-items` status demand, keeping `resyncBlockedByFailure = true` for
+   * writes until an authoritative GET actually succeeds.
+   */
+  private scheduleBoundedFailedResyncStatusRefresh(
+    queryClient: QueryClient,
+  ): void {
+    if (this.statusRefreshRetryTimer !== null) return;
+    const targetStatusSeq = this.nonLayoutRefreshRequestedSeq;
+    this.statusRefreshRetryTimer = setTimeout(() => {
+      this.statusRefreshRetryTimer = null;
+      if (
+        this.listeners.size === 0 ||
+        this.putInFlight ||
+        this.resyncInFlight ||
+        !this.hasPendingNonLayoutRefresh()
+      ) {
+        return;
+      }
+      this.nonLayoutRefreshServicedSeq = Math.max(
+        this.nonLayoutRefreshServicedSeq,
+        targetStatusSeq,
+      );
+      void queryClient.invalidateQueries({
+        exact: true,
+        queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
+      });
+    }, 250);
+  }
+
+  /**
+   * R26/R27 [P2-5]: Centralized post-lock abandoned-resync release + idle eviction.
+   * When zero subscribers, zero error consumers, zero active fetches, zero
+   * active locks, and zero local user operations remain, releases any stranded
+   * `resyncBlockedByFailure` or pending resync/refresh demand while preserving
+   * Query-scoped `abandonedRefreshQueries` and `pendingUndeliveredConflictByQuery`
+   * markers, then schedules deferred idle eviction (0 stores, 0 QueryCache listeners).
    */
   private releaseAbandonedResyncAndScheduleEvictionIfIdle(): void {
     if (
@@ -1884,7 +1932,8 @@ export class OpsCanvasTenantSyncStore {
       const hasAbandonedResync =
         this.resyncBlockedByFailure ||
         this.hasPendingResync() ||
-        this.hasPendingNonLayoutRefresh();
+        this.hasPendingNonLayoutRefresh() ||
+        this.statusRefreshRetryTimer !== null;
       if (hasAbandonedResync) {
         this.lastPutContext = null;
         this.lastConfirmedSnapshotEntry = null;
@@ -1968,7 +2017,7 @@ export class OpsCanvasTenantSyncStore {
           }
         }
       }
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
       return undefined;
     }
     const snapshot = {
@@ -1987,7 +2036,7 @@ export class OpsCanvasTenantSyncStore {
         }
       }
     }
-    this.scheduleIdleEvictionIfIdle();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
     return snapshot;
   }
 
@@ -2070,6 +2119,7 @@ export class OpsCanvasTenantSyncStore {
       !this.pendingPut &&
       !this.hasPendingResync() &&
       !this.hasPendingNonLayoutRefresh() &&
+      this.statusRefreshRetryTimer === null &&
       !this.hasUnconfirmedLayoutDeltas() &&
       !this.hasAnyActiveMembershipTransition() &&
       this.suspendedFallbackPromotions.length === 0 &&
@@ -2088,6 +2138,7 @@ export class OpsCanvasTenantSyncStore {
     this.evictTimer = setTimeout(() => {
       this.evictTimer = null;
       if (!this.isCompletelyIdle()) return;
+      this.clearStatusRefreshRetryTimer();
       this.unsubscribeQueryCache?.();
       this.unsubscribeQueryCache = null;
       this.lastPutContext = null;
@@ -2221,6 +2272,7 @@ export class OpsCanvasTenantSyncStore {
     this.cachedTokenProvenance = null;
     this.lastAcceptedConcurrencyToken = null;
     this.detachedProvenanceInvalidatedByExternalWrite = true;
+    this.lastAcceptedAuthoritativeEntry = null;
     if (this.lastConfirmedSnapshotEntry) {
       this.lastConfirmedSnapshotEntry = {
         provenance: null,
@@ -2265,6 +2317,36 @@ export class OpsCanvasTenantSyncStore {
       this.detachedProvenanceInvalidatedByExternalWrite = false;
     } else {
       this.invalidateTokenProvenance();
+    }
+    // R27 [P2-2]: Reconcile held frames for optimistically hidden zones
+    // directly from the complete server-committed `layout.groups` WITHOUT
+    // touching zone lifecycle (`held.zone` / `held.authoritativelyDeleted`),
+    // so an explicitly removed frame transitions to ABSENT and cannot be
+    // resurrected by an intervening store PUT while rollback still restores Z!
+    if (this.optimisticLifecycleHiddenZones.size > 0) {
+      const committedGroupsById = new Map<string, OpsCanvasGroupGeometry>();
+      for (const g of Array.isArray(layout?.groups) ? layout.groups : []) {
+        if (g && typeof g === "object" && safeIdString(g.id)) {
+          committedGroupsById.set(safeIdString(g.id), {
+            ...g,
+            id: safeIdString(g.id),
+            label: typeof g.label === "string" ? g.label : "",
+            nodeIds: safeStringArray(g.nodeIds),
+          });
+        }
+      }
+      for (const [
+        zoneId,
+        held,
+      ] of this.optimisticLifecycleHiddenZones.entries()) {
+        if (held.authoritativelyDeleted) continue;
+        const committedGroup = committedGroupsById.get(zoneId);
+        if (committedGroup) {
+          held.frame = { kind: "present", value: committedGroup };
+        } else {
+          held.frame = { kind: "absent" };
+        }
+      }
     }
     if (nextCached) {
       const reconcileSnapshot: OpsCanvasSnapshotResponse =
@@ -2767,6 +2849,9 @@ export class OpsCanvasTenantSyncStore {
         this.nonLayoutRefreshServicedSeq,
         startMeta.nonLayoutRefreshSeq,
       );
+      if (!this.hasPendingNonLayoutRefresh()) {
+        this.clearStatusRefreshRetryTimer();
+      }
       if (isFreshForResync) {
         clearQueryAbandonedRefresh(this.queryClient, this.tenantId);
       }
@@ -2793,6 +2878,7 @@ export class OpsCanvasTenantSyncStore {
         this.nonLayoutRefreshServicedSeq,
         this.nonLayoutRefreshRequestedSeq,
       );
+      this.clearStatusRefreshRetryTimer();
       if (isFreshForResync) {
         this.genuineResyncServicedSeq = Math.max(
           this.genuineResyncServicedSeq,
@@ -3410,6 +3496,7 @@ export class OpsCanvasTenantSyncStore {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
         if (
+          !skipTopologyAbsencePruning &&
           !this.groupCreated.has(groupId) &&
           !liveZoneById.has(groupId) &&
           !this.optimisticLifecycleHiddenZones.has(groupId)
@@ -3468,6 +3555,7 @@ export class OpsCanvasTenantSyncStore {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
         if (
+          !skipTopologyAbsencePruning &&
           !this.groupCreated.has(groupId) &&
           !liveZoneById.has(groupId) &&
           !this.optimisticLifecycleHiddenZones.has(groupId)
@@ -3545,6 +3633,7 @@ export class OpsCanvasTenantSyncStore {
       const remote = remoteGroupById.get(groupId);
       if (!remote) {
         if (
+          !skipTopologyAbsencePruning &&
           !this.groupCreated.has(groupId) &&
           !liveZoneById.has(groupId) &&
           !this.optimisticLifecycleHiddenZones.has(groupId)
@@ -3653,7 +3742,16 @@ export class OpsCanvasTenantSyncStore {
         this.groupCreated.has(groupId) ||
         (this.putInFlight && this.inFlightGroupCreateTrackers.has(groupId));
       if (!remote) {
-        if (isAuthoritativeFullSnapshot && !hasPendingOrInFlightCreation) {
+        // R27 [P2-4]: Never retire a surviving tombstone on authoritative
+        // absence while a post-settlement `forceRebase` GET is still pending
+        // (e.g. a delayed precommit retry GET `e` settling AFTER `504` armed
+        // forced rebase `e+1`). Genuine absence after the forced GET satisfies
+        // `forceRebase` still retires the tombstone cleanly.
+        if (
+          isAuthoritativeFullSnapshot &&
+          !hasPendingOrInFlightCreation &&
+          !this.hasPendingForceRebase()
+        ) {
           this.groupDeleted.delete(groupId);
         }
         continue;
@@ -4045,7 +4143,7 @@ export class OpsCanvasTenantSyncStore {
         this.pendingPut = false;
       }
       this.notify();
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
       return opId;
     }
     // R24 [P2-1]: Freeze the dispatched creation payload as `baseGroup` when
@@ -4423,7 +4521,7 @@ export class OpsCanvasTenantSyncStore {
       !this.hasQueuedLayoutDeltasAfterInFlight() &&
       !this.pendingPutFromConflictRebase
     ) {
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
       return;
     }
     this.cancelPendingEviction();
@@ -4920,6 +5018,7 @@ export class OpsCanvasTenantSyncStore {
     }
     const shouldFlushNonLayout = this.hasPendingNonLayoutRefresh();
     this.nonLayoutRefreshServicedSeq = this.nonLayoutRefreshRequestedSeq;
+    this.clearStatusRefreshRetryTimer();
     const savedQueryClient =
       savedCtx?.queryClient ?? this.lastPutContext?.queryClient;
     if (!this.pendingPut && !this.resyncBlockedByFailure) {
@@ -4939,7 +5038,7 @@ export class OpsCanvasTenantSyncStore {
       });
     }
     this.notify();
-    this.scheduleIdleEvictionIfIdle();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
   private async drainStandaloneResync(
@@ -4991,6 +5090,18 @@ export class OpsCanvasTenantSyncStore {
     this.pendingPutFromConflictRebase =
       hasRemainingDeltas && fromConflictRebase;
     this.conflictObservedDuringDrain = false;
+    // R27 [P2-6]: If a mounted view received uncovered `work-items` status
+    // demand while this now-failed resync GET was in flight (which early-returned
+    // without arming an SSE debounce timer), schedule ONE bounded debounced
+    // active-query refresh while keeping `resyncBlockedByFailure = true` for writes!
+    if (
+      this.listeners.size > 0 &&
+      this.hasPendingNonLayoutRefresh() &&
+      !this.putInFlight &&
+      !this.resyncInFlight
+    ) {
+      this.scheduleBoundedFailedResyncStatusRefresh(ctx.queryClient);
+    }
     this.notify();
     this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
@@ -5868,15 +5979,17 @@ export class OpsCanvasTenantSyncStore {
       ) {
         this.pendingPut = false;
       }
-      // R26 [P2-1 & P2-4]: Replay an in-flight authoritative GET ONLY when:
+      // R26/R27 [P2-1 & P2-4]: Replay an in-flight authoritative GET ONLY when:
       // 1. It was accepted strictly after this PUT started (`fetchEpoch`),
-      // 2. No newer writeEpoch (e.g. public-hook save) committed after it, AND
-      // 3. No post-settlement `forceRebase` was armed (so a precommit GET
+      // 2. Provenance was NOT invalidated by an external cache replacement,
+      // 3. No newer writeEpoch (e.g. public-hook save) committed after it, AND
+      // 4. No post-settlement `forceRebase` was armed (so a precommit GET
       //    never prematurely erases a queued deletion awaiting forced post-504 GET!).
       // Always pair the replayed snapshot with its OWN provenance!
       const authEntry = this.lastAcceptedAuthoritativeEntry;
       if (
         authEntry &&
+        !this.detachedProvenanceInvalidatedByExternalWrite &&
         authEntry.fetchEpoch > acceptedAuthEpochAtPutStart &&
         authEntry.writeEpoch === this.writeEpoch &&
         !this.hasPendingForceRebase()
@@ -6743,7 +6856,7 @@ export class OpsCanvasTenantSyncStore {
       }
       this.executePromotionOnLiveCache(liveCached, item);
     }
-    this.scheduleIdleEvictionIfIdle();
+    this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
   }
 
   private async runMemberTransitionWorker(
@@ -7047,7 +7160,7 @@ export class OpsCanvasTenantSyncStore {
 
       onInvalidate?.();
       this.notify();
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
     } catch (err: unknown) {
       const latestStaged = state.stagedPlacement;
       const onInvalidate = state.latestOnInvalidate;
@@ -7096,7 +7209,7 @@ export class OpsCanvasTenantSyncStore {
 
       onInvalidate?.();
       this.notify();
-      this.scheduleIdleEvictionIfIdle();
+      this.releaseAbandonedResyncAndScheduleEvictionIfIdle();
     }
   }
 }
