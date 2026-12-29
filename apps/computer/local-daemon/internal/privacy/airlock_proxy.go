@@ -376,7 +376,9 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		)
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, c.maxPayloadBytes+1))
-	_ = r.Body.Close()
+	if r.Context().Value(http.ServerContextKey) == nil {
+		_ = r.Body.Close()
+	}
 	if err != nil {
 		return nil, nil, err
 	}

@@ -893,6 +893,7 @@ func (p *ExternalGatewayProxy) serveHTTP(
 			}
 		}
 	}
+	cleanReq = privacy.DetachServerProxyRequestBody(cleanReq)
 	revProxy.ServeHTTP(w, cleanReq)
 }
 
