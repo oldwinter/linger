@@ -5,24 +5,45 @@ VARIABLE i
 
 traceVars == <<vars, i>>
 
+BaseKeys == {
+  "action",
+  "policyMode", "orgLocked", "orgDisallowOverride", "downgradeAttempted",
+  "vaultState", "vaultKeys", "opaqueTokState", "opaqueTokSet",
+  "reqCount", "reqPhase", "reqSession", "reqKind", "reqDefect", "reqSecret", "reqOpaque",
+  "scanDone", "rewrittenClean", "wireHasRawSecret", "opaqueValidated",
+  "resolverInvoked", "resolverChoice",
+  "upstreamCount", "upstreamHasRawSecret",
+  "ssePending", "sseOpaquePending", "sseLastOutput",
+  "lastRehydratedFrom", "lastRehydratedKey", "lastCapturedToken", "lastEchoKind", "lastOutcome"
+}
+
 TraceInit ==
   /\ Init
   /\ orgDisallowOverride = Trace[1].orgDisallowOverride
   /\ i = 1
 
+SeqToSet(seq) == {seq[k] : k \in 1..Len(seq)}
+
 (*
  * Real-code observable state projection asserted on every logged step.
- * Every field comes directly from PolicyEngine, Vault, opaqueTokenStore,
- * AirlockRoundTripper / AirlockHandler, SSERehydrator, and the mock upstream
- * transport. Zero shadow witness booleans and zero unconstrained \E variables.
+ * Every variable comes directly from live Go runtime observations
+ * (PolicyEngine, Vault.sessions placeholder entries, opaqueTokenStore SHA-256
+ * digests & access sequence, Classifier.Classify, DecisionResolver,
+ * inboundTrailerCheck, upstream wire bytes, AuditSink, SSERehydrator, and
+ * opaqueTokenSSEObserver). Zero synthesized phases, zero silent steps, and
+ * exact per-action DOMAIN enforcement on every trace entry.
  *)
 StateMatches(e) ==
   /\ policyMode' = e.policyMode
   /\ orgLocked' = e.orgLocked
   /\ orgDisallowOverride' = e.orgDisallowOverride
   /\ downgradeAttempted' = e.downgradeAttempted
-  /\ vaultSecret' = e.vaultSecret
-  /\ opaqueToken' = e.opaqueToken
+  /\ vaultState' = e.vaultState
+  /\ DOMAIN e.vaultKeys = Sessions
+  /\ vaultKeys' = [s \in Sessions |-> SeqToSet(e.vaultKeys[s])]
+  /\ opaqueTokState' = e.opaqueTokState
+  /\ DOMAIN e.opaqueTokSet = Sessions
+  /\ opaqueTokSet' = [s \in Sessions |-> SeqToSet(e.opaqueTokSet[s])]
   /\ reqCount' = e.reqCount
   /\ reqPhase' = e.reqPhase
   /\ reqSession' = e.reqSession
@@ -32,81 +53,142 @@ StateMatches(e) ==
   /\ reqOpaque' = e.reqOpaque
   /\ scanDone' = e.scanDone
   /\ rewrittenClean' = e.rewrittenClean
+  /\ wireHasRawSecret' = e.wireHasRawSecret
+  /\ opaqueValidated' = e.opaqueValidated
+  /\ resolverInvoked' = e.resolverInvoked
+  /\ resolverChoice' = e.resolverChoice
   /\ upstreamCount' = e.upstreamCount
   /\ upstreamHasRawSecret' = e.upstreamHasRawSecret
   /\ ssePending' = e.ssePending
   /\ sseOpaquePending' = e.sseOpaquePending
+  /\ sseLastOutput' = e.sseLastOutput
   /\ lastRehydratedFrom' = e.lastRehydratedFrom
+  /\ lastRehydratedKey' = e.lastRehydratedKey
+  /\ lastCapturedToken' = e.lastCapturedToken
   /\ lastEchoKind' = e.lastEchoKind
   /\ lastOutcome' = e.lastOutcome
 
 ActionStep(e) ==
-  \/ (e.action = "VaultPurge"
-        /\ "session" \in DOMAIN e
+  \/ (e.action = "VaultPurgeSecret"
+        /\ DOMAIN e = BaseKeys \cup {"session"}
         /\ e.session \in Sessions
-        /\ VaultPurgeFor(e.session))
+        /\ VaultPurgeSecretFor(e.session))
+  \/ (e.action = "VaultPurgeOpaque"
+        /\ DOMAIN e = BaseKeys \cup {"session"}
+        /\ e.session \in Sessions
+        /\ VaultPurgeOpaqueFor(e.session))
   \/ (e.action = "VaultExpire"
-        /\ "session" \in DOMAIN e
+        /\ DOMAIN e = BaseKeys \cup {"session", "target"}
         /\ e.session \in Sessions
-        /\ "target" \in DOMAIN e
         /\ e.target \in {"secret", "opaque", "both"}
         /\ VaultExpireFor(e.session, e.target))
-  \/ (e.action = "VaultSweep" /\ VaultSweep)
-  \/ (e.action = "PolicyDowngradeAttempt" /\ PolicyDowngradeAttempt)
+  \/ (e.action = "VaultSweep"
+        /\ DOMAIN e = BaseKeys
+        /\ VaultSweep)
+  \/ (e.action = "PolicyDowngradeAttempt"
+        /\ DOMAIN e = BaseKeys
+        /\ PolicyDowngradeAttempt)
   \/ (e.action = "RequestArrive"
-        /\ "session" \in DOMAIN e
+        /\ DOMAIN e = BaseKeys \cup {"session", "kind", "defect", "secret", "opaque"}
         /\ e.session \in Sessions
-        /\ "kind" \in DOMAIN e
-        /\ "defect" \in DOMAIN e
-        /\ "secret" \in DOMAIN e
-        /\ "opaque" \in DOMAIN e
         /\ RequestArriveWithParams(e.session, e.kind, e.defect, e.secret, e.opaque))
-  \/ (e.action = "BoundaryRejectTransport" /\ BoundaryRejectTransport)
-  \/ (e.action = "BoundaryRejectMeta" /\ BoundaryRejectMeta)
-  \/ (e.action = "BoundaryPass" /\ BoundaryPass)
-  \/ (e.action = "ReadOnlyPassthrough" /\ ReadOnlyPassthrough)
-  \/ (e.action = "RejectUnsupportedProto" /\ RejectUnsupportedProto)
-  \/ (e.action = "ProtoResolvedInference" /\ ProtoResolvedInference)
-  \/ (e.action = "FramingReject" /\ FramingReject)
-  \/ (e.action = "PostDrainTrailerReject" /\ PostDrainTrailerReject)
-  \/ (e.action = "DecodeAndScanPass" /\ DecodeAndScanPass)
-  \/ (e.action = "PolicyAllowClean" /\ PolicyAllowClean)
-  \/ (e.action = "PolicyPseudonymizeMedium" /\ PolicyPseudonymizeMedium)
-  \/ (e.action = "PolicyBlockHighRisk" /\ PolicyBlockHighRisk)
-  \/ (e.action = "PolicyOrgRejectOverride" /\ PolicyOrgRejectOverride)
-  \/ (e.action = "PolicyOwnerOverrideMask" /\ PolicyOwnerOverrideMask)
-  \/ (e.action = "PolicyBlockUnrewritable" /\ PolicyBlockUnrewritable)
-  \/ (e.action = "StrictRejectOpaquePayload" /\ StrictRejectOpaquePayload)
-  \/ (e.action = "StrictRejectUntrustedToken" /\ StrictRejectUntrustedToken)
-  \/ (e.action = "StrictPassAndDispatch" /\ StrictPassAndDispatch)
-  \/ (e.action = "UpstreamError" /\ UpstreamError)
-  \/ (e.action = "UpstreamJsonOversized" /\ UpstreamJsonOversized)
-  \/ (e.action = "UpstreamJsonClean"
-        /\ "captureToken" \in DOMAIN e
-        /\ e.captureToken \in BOOLEAN
-        /\ UpstreamJsonCleanWithCapture(e.captureToken))
-  \/ (e.action = "UpstreamJsonEchoSelf"
-        /\ "captureToken" \in DOMAIN e
-        /\ e.captureToken \in BOOLEAN
-        /\ UpstreamJsonEchoSelfWithCapture(e.captureToken))
-  \/ (e.action = "UpstreamJsonEchoForged"
-        /\ "captureToken" \in DOMAIN e
-        /\ e.captureToken \in BOOLEAN
-        /\ UpstreamJsonEchoForgedWithCapture(e.captureToken))
-  \/ (e.action = "UpstreamSseStart" /\ UpstreamSseStart)
-  \/ (e.action = "SseChunkPartialPlaceholder" /\ SseChunkPartialPlaceholder)
+  \/ (e.action = "BoundaryRejectTransport"
+        /\ DOMAIN e = BaseKeys
+        /\ BoundaryRejectTransport)
+  \/ (e.action = "BoundaryRejectMeta"
+        /\ DOMAIN e = BaseKeys
+        /\ BoundaryRejectMeta)
+  \/ (e.action = "ReadOnlyPassthrough"
+        /\ DOMAIN e = BaseKeys
+        /\ ReadOnlyPassthrough)
+  \/ (e.action = "RejectUnsupportedProto"
+        /\ DOMAIN e = BaseKeys
+        /\ RejectUnsupportedProto)
+  \/ (e.action = "FramingReject"
+        /\ DOMAIN e = BaseKeys
+        /\ FramingReject)
+  \/ (e.action = "EarlyTrailerReject"
+        /\ DOMAIN e = BaseKeys
+        /\ EarlyTrailerReject)
+  \/ (e.action = "DecodeAndScanPass"
+        /\ DOMAIN e = BaseKeys
+        /\ DecodeAndScanPass)
+  \/ (e.action = "PolicyResolveDecision"
+        /\ DOMAIN e = BaseKeys \cup {"choice"}
+        /\ e.choice \in ResolverChoices
+        /\ PolicyResolveDecisionWithChoice(e.choice))
+  \/ (e.action = "PolicyBlockHighRisk"
+        /\ DOMAIN e = BaseKeys
+        /\ PolicyBlockHighRisk)
+  \/ (e.action = "PolicyOrgRejectOverride"
+        /\ DOMAIN e = BaseKeys
+        /\ PolicyOrgRejectOverride)
+  \/ (e.action = "PolicyBlockUnrewritable"
+        /\ DOMAIN e = BaseKeys
+        /\ PolicyBlockUnrewritable)
+  \/ (e.action = "StrictRejectOpaquePayload"
+        /\ DOMAIN e = BaseKeys
+        /\ StrictRejectOpaquePayload)
+  \/ (e.action = "StrictRejectUntrustedToken"
+        /\ DOMAIN e = BaseKeys
+        /\ StrictRejectUntrustedToken)
+  \/ (e.action = "InspectAllowClean"
+        /\ DOMAIN e = BaseKeys
+        /\ InspectAllowClean)
+  \/ (e.action = "InspectPseudonymizeMedium"
+        /\ DOMAIN e = BaseKeys
+        /\ InspectPseudonymizeMedium)
+  \/ (e.action = "InspectOwnerOverrideMask"
+        /\ DOMAIN e = BaseKeys
+        /\ InspectOwnerOverrideMask)
+  \/ (e.action = "LateTrailerReject"
+        /\ DOMAIN e = BaseKeys
+        /\ LateTrailerReject)
+  \/ (e.action = "DispatchUpstream"
+        /\ DOMAIN e = BaseKeys
+        /\ DispatchUpstream)
+  \/ (e.action = "UpstreamNon2xx"
+        /\ DOMAIN e = BaseKeys \cup {"echoKey"}
+        /\ e.echoKey \in EchoPlaceholderKeys
+        /\ UpstreamNon2xxWithEcho(e.echoKey))
+  \/ (e.action = "UpstreamJsonOversized"
+        /\ DOMAIN e = BaseKeys
+        /\ UpstreamJsonOversized)
+  \/ (e.action = "UpstreamJsonResponse"
+        /\ DOMAIN e = BaseKeys \cup {"echoKey", "captureKind"}
+        /\ e.echoKey \in EchoPlaceholderKeys
+        /\ e.captureKind \in OptOpaqueTokenKinds
+        /\ UpstreamJsonResponseWith(e.echoKey, e.captureKind))
+  \/ (e.action = "UpstreamSseStart"
+        /\ DOMAIN e = BaseKeys
+        /\ UpstreamSseStart)
+  \/ (e.action = "SseChunkPartialPlaceholder"
+        /\ DOMAIN e = BaseKeys
+        /\ SseChunkPartialPlaceholder)
   \/ (e.action = "SseChunkCompletePlaceholder"
-        /\ "isSelf" \in DOMAIN e
-        /\ e.isSelf \in BOOLEAN
-        /\ SseChunkCompletePlaceholderWithKind(e.isSelf))
-  \/ (e.action = "SseOpaqueDeltaBuffer" /\ SseOpaqueDeltaBuffer)
-  \/ (e.action = "SseOpaqueBlockTaint" /\ SseOpaqueBlockTaint)
-  \/ (e.action = "SseOpaqueBlockStopCommit" /\ SseOpaqueBlockStopCommit)
+        /\ DOMAIN e = BaseKeys \cup {"echoKey"}
+        /\ e.echoKey \in {"email_1", "secret_1", "unknown"}
+        /\ SseChunkCompletePlaceholderWith(e.echoKey))
+  \/ (e.action = "SseOpaqueDirectCapture"
+        /\ DOMAIN e = BaseKeys
+        /\ SseOpaqueDirectCapture)
+  \/ (e.action = "SseOpaqueDeltaBuffer"
+        /\ DOMAIN e = BaseKeys
+        /\ SseOpaqueDeltaBuffer)
+  \/ (e.action = "SseOpaqueBlockTaint"
+        /\ DOMAIN e = BaseKeys
+        /\ SseOpaqueBlockTaint)
+  \/ (e.action = "SseOpaqueBlockStopCommit"
+        /\ DOMAIN e = BaseKeys
+        /\ SseOpaqueBlockStopCommit)
   \/ (e.action = "SseFinish"
-        /\ "cleanEOF" \in DOMAIN e
+        /\ DOMAIN e = BaseKeys \cup {"cleanEOF", "flushDirectTok"}
         /\ e.cleanEOF \in BOOLEAN
-        /\ SseFinishWithEOF(e.cleanEOF))
-  \/ (e.action = "Quiescent" /\ Quiescent)
+        /\ e.flushDirectTok \in BOOLEAN
+        /\ SseFinishWith(e.cleanEOF, e.flushDirectTok))
+  \/ (e.action = "Quiescent"
+        /\ DOMAIN e = BaseKeys
+        /\ Quiescent)
 
 Logged(e) ==
   /\ ActionStep(e)

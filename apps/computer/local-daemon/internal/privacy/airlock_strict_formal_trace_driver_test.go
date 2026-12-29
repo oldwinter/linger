@@ -3,288 +3,18 @@
 package privacy
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
-	"testing"
 	"time"
 )
 
-type formalCallOutcome struct {
-	status int
-	header http.Header
-	body   string
-	resp   *http.Response
-	err    error
-}
-
-type trailerOnEOFReadCloser struct {
-	reader  *bytes.Reader
-	req     *http.Request
-	inbound *atomic.Bool
-	tripped bool
-}
-
-func (t *trailerOnEOFReadCloser) Read(p []byte) (int, error) {
-	n, err := t.reader.Read(p)
-	if errors.Is(err, io.EOF) && !t.tripped {
-		t.tripped = true
-		if t.inbound != nil {
-			t.inbound.Store(true)
-			return n, err
-		}
-		if t.req.Trailer == nil {
-			t.req.Trailer = make(http.Header)
-		}
-		t.req.Trailer.Set("X-Late-Trailer", "undeclared-exfil")
-	}
-	return n, err
-}
-
-func (t *trailerOnEOFReadCloser) Close() error { return nil }
-
-func (h *airlockTraceHarness) buildHTTPRequest(p airlockReqPlan) *http.Request {
-	proto := p.protocol
-	if proto == "" {
-		proto = ProtocolAnthropicMessages
-	}
-	ctx := withTrustedSession(context.Background(), p.session)
-
-	var method, targetURL string
-	switch p.kind {
-	case "readonly":
-		method = http.MethodGet
-		targetURL = "https://api.example.com/v1/models"
-	case "unsupported_proto":
-		method = http.MethodPost
-		targetURL = "https://api.example.com/v1beta/models/gemini-2.5-pro:generateContent"
-	default:
-		method = http.MethodPost
-		switch proto {
-		case ProtocolOpenAIChat:
-			targetURL = "https://api.example.com/v1/chat/completions"
-		case ProtocolOpenAIResponses:
-			targetURL = "https://api.example.com/v1/responses"
-		default:
-			targetURL = "https://api.example.com/v1/messages"
-		}
-	}
-
-	if p.defect == "boundary_transport" && p.defectVariant == "method_not_allowed" {
-		method = http.MethodGet
-	}
-	if p.defect == "boundary_meta" {
-		switch p.defectVariant {
-		case "sensitive_path":
-			targetURL = "https://api.example.com/v1/models/" + sessionMedSecret(p.session)
-		case "query_depth":
-			targetURL += "?q=%2525252561"
-		case "query_dup_base64":
-			targetURL += "?q=data:text/plain;base64;base64,SGVsbG8="
-		case "sensitive_query":
-			targetURL += "?email=" + sessionMedSecret(p.session)
-		}
-	}
-
-	bodyBytes := h.buildRequestBody(p, proto)
-	var bodyReader io.ReadCloser
-	if p.kind == "readonly" && p.defect != "boundary_transport" {
-		bodyReader = http.NoBody
-	} else if p.defect == "framing_reject" && p.defectVariant == "nil_body" {
-		bodyReader = nil
-	} else {
-		bodyReader = io.NopCloser(bytes.NewReader(bodyBytes))
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
-	if err != nil {
-		h.t.Fatalf("NewRequest: %v", err)
-	}
-	if p.kind != "readonly" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if p.spoofHeaders {
-		req.Header.Set(HeaderSessionID, otherSessionID(p.session))
-		req.Header.Set(HeaderDecisionChoice, string(DecisionPseudonymizeAndSend))
-	}
-
-	switch p.defect {
-	case "boundary_transport":
-		switch p.defectVariant {
-		case "upgrade":
-			req.Header.Set("Upgrade", "websocket")
-		case "declared_trailer":
-			req.Header.Set("Trailer", "X-Exfil")
-		case "readonly_body":
-			req.Body = io.NopCloser(strings.NewReader("smuggled-get-body"))
-			req.ContentLength = int64(len("smuggled-get-body"))
-		case "readonly_encoding":
-			req.Header.Set("Content-Encoding", "gzip")
-		case "method_not_allowed":
-			req.Body = http.NoBody
-			req.ContentLength = 0
-		default:
-			req.Header.Set("Upgrade", "websocket")
-		}
-	case "boundary_meta":
-		switch p.defectVariant {
-		case "sensitive_header":
-			req.Header.Set("User-Agent", "agent/"+sessionHighSecret(p.session))
-		case "readonly_dup_ct":
-			req.Header.Add("Content-Type", "application/json")
-			req.Header.Add("Content-Type", "text/plain")
-		case "sensitive_path", "query_depth", "query_dup_base64", "sensitive_query":
-		default:
-			req.Header.Set("Origin", "https://evil.example/"+sessionMedSecret(p.session))
-		}
-	case "framing_reject":
-		switch p.defectVariant {
-		case "content_encoding":
-			req.Header.Set("Content-Encoding", "gzip")
-		case "dup_content_type":
-			req.Header.Add("Content-Type", "application/json")
-		case "disallowed_ct_param":
-			req.Header.Set("Content-Type", "application/json; x-smuggle=1")
-		case "non_json_ct":
-			req.Header.Set("Content-Type", "text/plain")
-		case "oversized":
-			big := `{"messages":[{"role":"user","content":"` + strings.Repeat("a", formalMaxPayloadBytes+64) + `"}]}`
-			req.Body = io.NopCloser(strings.NewReader(big))
-			req.ContentLength = int64(len(big))
-		case "malformed_json":
-			bad := `{"messages":[{"role":"user","content":"hi"}]}{"trailing":1}`
-			req.Body = io.NopCloser(strings.NewReader(bad))
-			req.ContentLength = int64(len(bad))
-		case "nil_body":
-			req.Body = nil
-			req.ContentLength = 0
-		default:
-			req.Header.Set("Content-Type", "text/plain")
-		}
-	case "post_drain_trailer":
-		if p.defectVariant == "inbound_h2_trailer" {
-			var inbound atomic.Bool
-			req.Body = &trailerOnEOFReadCloser{reader: bytes.NewReader(bodyBytes), req: req, inbound: &inbound}
-			req = req.WithContext(withInboundTrailerCheck(req.Context(), inbound.Load))
-		} else {
-			req.Body = &trailerOnEOFReadCloser{reader: bytes.NewReader(bodyBytes), req: req}
-		}
-		req.ContentLength = -1
-	}
-
-	return req
-}
-
-func (h *airlockTraceHarness) buildRequestBody(p airlockReqPlan, proto WireProtocol) []byte {
-	if p.kind == "readonly" {
-		return nil
-	}
-	if p.kind == "unsupported_proto" {
-		return []byte(`{"contents":[{"parts":[{"text":"hello gemini"}]}]}`)
-	}
-
-	promptText := "hello clean prompt"
-	var unrewritableDataURI string
-	switch p.secret {
-	case "mutable_med":
-		promptText = "contact " + sessionMedSecret(p.session)
-	case "mutable_high":
-		promptText = "key " + sessionHighSecret(p.session)
-	case "unrewritable":
-		unrewritableDataURI = "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte("reach "+sessionMedSecret(p.session)))
-	}
-
-	var doc map[string]any
-	switch proto {
-	case ProtocolOpenAIChat:
-		msg := map[string]any{"role": "user", "content": promptText}
-		if unrewritableDataURI != "" {
-			msg["file_data"] = unrewritableDataURI
-		}
-		if p.opaque == "tok_self" || p.opaque == "tok_other" {
-			tok := sessionOpaqueToken(p.session)
-			if p.opaque == "tok_other" {
-				tok = sessionOpaqueToken(otherSessionID(p.session))
-			}
-			msg["extra_content"] = map[string]any{"google": map[string]any{"thought_signature": tok}}
-		}
-		doc = map[string]any{"model": "gpt-4o", "messages": []any{msg}}
-	case ProtocolOpenAIResponses:
-		item := map[string]any{"role": "user", "content": promptText}
-		if unrewritableDataURI != "" {
-			item["file_data"] = unrewritableDataURI
-		}
-		inputItems := []any{item}
-		if p.opaque == "tok_self" || p.opaque == "tok_other" {
-			tok := sessionOpaqueToken(p.session)
-			if p.opaque == "tok_other" {
-				tok = sessionOpaqueToken(otherSessionID(p.session))
-			}
-			inputItems = append(inputItems, map[string]any{"type": "reasoning", "encrypted_content": tok})
-		}
-		doc = map[string]any{"model": "gpt-4o", "input": inputItems}
-	default:
-		textBlock := map[string]any{"type": "text", "text": promptText}
-		if unrewritableDataURI != "" {
-			textBlock["file_data"] = unrewritableDataURI
-		}
-		contentBlocks := []any{textBlock}
-		if p.opaque == "tok_self" || p.opaque == "tok_other" {
-			tok := sessionOpaqueToken(p.session)
-			if p.opaque == "tok_other" {
-				tok = sessionOpaqueToken(otherSessionID(p.session))
-			}
-			if p.opaqueVariant == "signature" {
-				contentBlocks = append(contentBlocks, map[string]any{"type": "thinking", "thinking": "step", "signature": tok})
-			} else {
-				contentBlocks = append(contentBlocks, map[string]any{"type": "redacted_thinking", "data": tok})
-			}
-		}
-		doc = map[string]any{
-			"model":    "claude-3-7-sonnet-20250219",
-			"messages": []any{map[string]any{"role": "user", "content": contentBlocks}},
-		}
-	}
-
-	if p.opaque == "opaque_payload" {
-		switch p.opaqueVariant {
-		case "binary_pdf":
-			// 12-byte PDF magic header encodes to 16 base64 chars (< minHighEntropyLen=20)
-			// so it hits Strict findOpaqueMultimodalField (opaque_binary_base64) cleanly.
-			pdfB64 := base64.StdEncoding.EncodeToString([]byte("%PDF-1.0\x00\x00\x00\x00"))
-			doc["extra_blob"] = pdfB64
-		case "image_gen_result":
-			doc["items"] = []any{map[string]any{"type": "image_generation_call", "result": "iVBORw0KGgo="}}
-		case "nested_depth":
-			nested := `{"leaf":"ok"}`
-			for range 5 {
-				b, _ := json.Marshal(map[string]any{"wrap": nested})
-				nested = string(b)
-			}
-			doc["metadata"] = nested
-		default:
-			doc["image_url"] = map[string]any{"url": "data:image/png;base64,iVBORw0KGgo="}
-		}
-	}
-
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		h.t.Fatalf("marshal request body: %v", err)
-	}
-	return raw
-}
-
-func (h *airlockTraceHarness) resetToIdle(outcome string) {
+func (h *airlockTraceHarness) clearRequestToIdle(outcome string) {
 	h.reqPhase = "idle"
 	h.reqSession = "none"
 	h.reqKind = "none"
@@ -293,24 +23,79 @@ func (h *airlockTraceHarness) resetToIdle(outcome string) {
 	h.reqOpaque = "none"
 	h.scanDone = false
 	h.rewrittenClean = false
+	h.wireHasRawSecret = false
+	h.opaqueValidated = false
+	h.resolverInvoked = false
+	h.resolverChoice = "none"
 	h.ssePending = "none"
 	h.sseOpaquePending = "none"
 	h.lastOutcome = outcome
 }
 
-func detectRehydratedSession(respBody string) string {
-	hasS1 := strings.Contains(respBody, formalSecretMedS1) || strings.Contains(respBody, formalSecretHighS1)
-	hasS2 := strings.Contains(respBody, formalSecretMedS2) || strings.Contains(respBody, formalSecretHighS2)
-	if hasS1 && hasS2 {
-		return "both_invalid"
+func detectRehydrated(respBody string) (session string, key string) {
+	hasS1Med := strings.Contains(respBody, formalSecretMedS1)
+	hasS1High := strings.Contains(respBody, formalSecretHighS1)
+	hasS2Med := strings.Contains(respBody, formalSecretMedS2)
+	hasS2High := strings.Contains(respBody, formalSecretHighS2)
+	hits := 0
+	for _, ok := range []bool{hasS1Med, hasS1High, hasS2Med, hasS2High} {
+		if ok {
+			hits++
+		}
 	}
-	if hasS1 {
-		return "s1"
+	if hits > 1 {
+		return "multi_invalid", "multi_invalid"
 	}
-	if hasS2 {
-		return "s2"
+	switch {
+	case hasS1Med:
+		return "s1", "email_1"
+	case hasS1High:
+		return "s1", "secret_1"
+	case hasS2Med:
+		return "s2", "email_1"
+	case hasS2High:
+		return "s2", "secret_1"
+	default:
+		return "none", "none"
 	}
-	return "none"
+}
+
+func containsString(items []string, target string) bool {
+	for _, s := range items {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *airlockTraceHarness) emitInspectPass(p airlockReqPlan, readySnap airlockSnapshot) {
+	h.reqPhase = "ready_to_send"
+	h.opaqueValidated = true
+	switch p.secret {
+	case "none":
+		h.recordAt("InspectAllowClean", readySnap)
+	case "mutable_med":
+		if !containsString(readySnap.vaultKeys[p.session], "email_1") {
+			h.t.Fatalf("expected vault[%s] to hold email_1 at ready_to_send, got %v", p.session, readySnap.vaultKeys[p.session])
+		}
+		h.rewrittenClean = true
+		h.wireHasRawSecret = false
+		h.recordAt("InspectPseudonymizeMedium", readySnap)
+	case "mutable_high":
+		if !h.resolverInvoked || h.resolverChoice != "override_mask" {
+			h.t.Fatalf("CRITICAL: mutable_high reached ready_to_send without override_mask consent (invoked=%v choice=%q)",
+				h.resolverInvoked, h.resolverChoice)
+		}
+		if !containsString(readySnap.vaultKeys[p.session], "secret_1") {
+			h.t.Fatalf("expected vault[%s] to hold secret_1 at ready_to_send, got %v", p.session, readySnap.vaultKeys[p.session])
+		}
+		h.rewrittenClean = true
+		h.wireHasRawSecret = false
+		h.recordAt("InspectOwnerOverrideMask", readySnap)
+	default:
+		h.t.Fatalf("unexpected secret %q reaching ready_to_send", p.secret)
+	}
 }
 
 func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
@@ -324,23 +109,106 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 	if p.opaque == "" {
 		p.opaque = "none"
 	}
+	if p.echoKey == "" {
+		p.echoKey = "none"
+	}
+	if p.captureKind == "" {
+		p.captureKind = "none"
+	}
 
+	h.auditObs.take()
+	ctx, cancel := context.WithTimeout(context.Background(), formalChanTimeout)
+	act := &activeReqRuntime{
+		plan:          p,
+		readyToSendCh: make(chan struct{}, 1),
+		readyResumeCh: make(chan struct{}),
+		scanCh:        make(chan airlockSnapshot, 1),
+		scanResumeCh:  make(chan struct{}),
+		resolveCh:     make(chan resolverEvent, 1),
+		resolveResume: make(chan struct{}),
+		cancelCtx:     cancel,
+	}
 	h.mu.Lock()
-	h.activePlan = p
+	h.active = act
 	h.mu.Unlock()
 
-	req := h.buildHTTPRequest(p)
+	done := make(chan formalCallOutcome, 1)
+	reqExited := make(chan struct{})
+	var handlerPW *pipeFlushingResponseWriter
+	var handlerPR *io.PipeReader
+	if p.useHandler && p.upstreamMode == "sse" {
+		handlerPW, handlerPR = newPipeFlushingResponseWriter()
+	}
+
+	var latestArrival *upstreamArrival
+	defer func() {
+		act.releaseAll()
+		if latestArrival != nil {
+			latestArrival.release()
+			if latestArrival.sseWriter != nil {
+				_ = latestArrival.sseWriter.Close()
+			}
+		}
+		if handlerPR != nil {
+			_ = handlerPR.Close()
+		}
+		select {
+		case <-reqExited:
+		case <-time.After(formalChanTimeout):
+			h.t.Errorf("timed out joining request goroutine for %+v", p)
+		}
+		h.mu.Lock()
+		if h.active == act {
+			h.active = nil
+		}
+		h.mu.Unlock()
+		cancel()
+	}()
+
+	req := h.buildHTTPRequest(ctx, p, act)
 	preSnap := h.captureSnapshot()
 
-	done := make(chan formalCallOutcome, 1)
+	h.downgradeAttempted = false
+	h.reqCount++
+	h.reqPhase = "inspecting"
+	h.reqSession = p.session
+	h.reqKind = p.kind
+	h.reqDefect = p.defect
+	h.reqSecret = p.secret
+	h.reqOpaque = p.opaque
+	h.scanDone = false
+	h.rewrittenClean = false
+	h.wireHasRawSecret = p.secret != "none"
+	h.opaqueValidated = false
+	h.resolverInvoked = false
+	h.resolverChoice = "none"
+	h.ssePending = "none"
+	h.sseOpaquePending = "none"
+	h.clearStepWitnesses()
+	h.recordStep(airlockTraceStep{
+		Action:  "RequestArrive",
+		Session: p.session,
+		Kind:    p.kind,
+		Defect:  p.defect,
+		Secret:  p.secret,
+		Opaque:  p.opaque,
+	}, preSnap)
+
 	go func() {
+		defer close(reqExited)
 		if p.useHandler {
+			if handlerPW != nil {
+				defer handlerPW.closeWriter()
+				h.handler.ServeHTTP(handlerPW, req)
+				done <- formalCallOutcome{status: handlerPW.status, header: handlerPW.header}
+				return
+			}
 			rec := httptest.NewRecorder()
 			h.handler.ServeHTTP(rec, req)
 			res := rec.Result()
-			b, _ := io.ReadAll(res.Body)
+			b, readErr := io.ReadAll(res.Body)
 			_ = res.Body.Close()
-			done <- formalCallOutcome{status: res.StatusCode, header: res.Header, body: string(b)}
+			done <- formalCallOutcome{status: res.StatusCode, header: res.Header, body: string(b), err: readErr}
 			return
 		}
 		resp, err := h.rt.RoundTrip(req)
@@ -358,178 +226,288 @@ func (h *airlockTraceHarness) runRequest(p airlockReqPlan) {
 		done <- formalCallOutcome{status: resp.StatusCode, header: resp.Header, body: string(b), err: readErr}
 	}()
 
-	h.reqCount++
-	h.reqPhase = "boundary_check"
-	h.reqSession = p.session
-	h.reqKind = p.kind
-	h.reqDefect = p.defect
-	h.reqSecret = p.secret
-	h.reqOpaque = p.opaque
-	h.scanDone = false
-	h.rewrittenClean = false
-	h.ssePending = "none"
-	h.sseOpaquePending = "none"
-	h.lastRehydratedFrom = "none"
-	h.lastEchoKind = "none"
-	h.lastOutcome = "none"
-	h.recordStep(airlockTraceStep{
-		Action:  "RequestArrive",
-		Session: p.session,
-		Kind:    p.kind,
-		Defect:  p.defect,
-		Secret:  p.secret,
-		Opaque:  p.opaque,
-	}, preSnap)
+	readyEmitted := false
+	deadline := time.NewTimer(formalChanTimeout)
+	defer deadline.Stop()
 
-	timer := time.NewTimer(formalChanTimeout)
-	defer timer.Stop()
+	for {
+		select {
+		case scanSnap := <-act.scanCh:
+			h.reqPhase = "policy_eval"
+			h.scanDone = true
+			h.recordAt("DecodeAndScanPass", scanSnap)
+			act.scanDoneOnce.Do(func() { close(act.scanResumeCh) })
 
-	select {
-	case arr := <-h.upstreamArrived:
-		h.observeUpstreamDispatched(p, preSnap, arr, done)
-	case out := <-done:
-		h.observeDirectSettlement(p, preSnap, out)
-	case <-timer.C:
-		h.t.Fatalf("timed out waiting for request %+v", p)
+		case ev := <-act.resolveCh:
+			if ev.sessionID != p.session {
+				h.t.Fatalf("DecisionResolver session mismatch: got %q, want %q", ev.sessionID, p.session)
+			}
+			if ev.decision.Action != ActionBlock {
+				h.t.Fatalf("DecisionResolver invoked for non-block action %q", ev.decision.Action)
+			}
+			h.resolverInvoked = true
+			h.resolverChoice = ev.choice
+			h.recordStep(airlockTraceStep{Action: "PolicyResolveDecision", Choice: ev.choice}, ev.snap)
+			act.resolveOnce.Do(func() { close(act.resolveResume) })
+
+		case <-act.readyToSendCh:
+			act.mu.Lock()
+			rs := act.readySnap
+			act.mu.Unlock()
+			if !readyEmitted {
+				h.emitInspectPass(p, rs)
+				readyEmitted = true
+			}
+			if p.preSendHook != nil {
+				p.preSendHook(h)
+			}
+			act.readyDoneOnce.Do(func() { close(act.readyResumeCh) })
+
+		case arr := <-h.upstreamArrived:
+			arrCopy := arr
+			latestArrival = &arrCopy
+			h.handleUpstreamDispatched(p, act, readyEmitted, &arrCopy, done, handlerPW, handlerPR)
+			return
+
+		case out := <-done:
+			h.handleDirectSettlement(p, act, preSnap, readyEmitted, out)
+			return
+
+		case <-deadline.C:
+			h.t.Fatalf("timed out waiting for request %+v", p)
+		}
 	}
 }
 
-func (h *airlockTraceHarness) recordPreDispatchSteps(p airlockReqPlan, preSnap airlockSnapshot) airlockSnapshot {
-	h.reqPhase = "proto_resolve"
-	h.recordAt("BoundaryPass", preSnap)
-	h.reqPhase = "framing_decode"
-	h.recordAt("ProtoResolvedInference", preSnap)
-
-	scanSnap := preSnap
-	scanSnap.opaqueToken = cloneStringMap(preSnap.opaqueToken)
-	if (p.opaque == "tok_self" || p.opaque == "tok_other") && scanSnap.opaqueToken[p.session] == "expired" {
-		scanSnap.opaqueToken[p.session] = "none"
-	}
-	h.reqPhase = "policy_eval"
-	h.scanDone = true
-	h.recordAt("DecodeAndScanPass", scanSnap)
-
-	postPolicySnap := scanSnap
-	postPolicySnap.vaultSecret = cloneStringMap(scanSnap.vaultSecret)
-	switch p.secret {
-	case "none":
-		h.reqPhase = "strict_opaque_check"
-		h.recordAt("PolicyAllowClean", postPolicySnap)
-	case "mutable_med":
-		for _, s := range []string{"s1", "s2"} {
-			if postPolicySnap.vaultSecret[s] == "expired" {
-				postPolicySnap.vaultSecret[s] = "empty"
-			}
-		}
-		postPolicySnap.vaultSecret[p.session] = "live"
-		h.rewrittenClean = true
-		h.reqPhase = "strict_opaque_check"
-		h.recordAt("PolicyPseudonymizeMedium", postPolicySnap)
-	case "mutable_high":
-		for _, s := range []string{"s1", "s2"} {
-			if postPolicySnap.vaultSecret[s] == "expired" {
-				postPolicySnap.vaultSecret[s] = "empty"
-			}
-		}
-		postPolicySnap.vaultSecret[p.session] = "live"
-		h.rewrittenClean = true
-		h.reqPhase = "strict_opaque_check"
-		h.recordAt("PolicyOwnerOverrideMask", postPolicySnap)
-	default:
-		h.t.Fatalf("unexpected secret %q reaching upstream dispatch", p.secret)
-	}
-	return postPolicySnap
-}
-
-func (h *airlockTraceHarness) observeUpstreamDispatched(
+func (h *airlockTraceHarness) handleUpstreamDispatched(
 	p airlockReqPlan,
-	preSnap airlockSnapshot,
-	arr upstreamArrival,
+	act *activeReqRuntime,
+	readyEmitted bool,
+	arr *upstreamArrival,
 	done <-chan formalCallOutcome,
+	handlerPW *pipeFlushingResponseWriter,
+	handlerPR *io.PipeReader,
 ) {
 	if h.upstreamHasRaw.Load() {
-		h.t.Fatalf("CRITICAL: raw secret reached upstream wire body: %q", arr.body)
+		h.t.Fatalf("CRITICAL: raw secret leaked to upstream wire body: %q", arr.body)
 	}
-	h.recordPreDispatchSteps(p, preSnap)
+	if p.secret == "mutable_med" && !strings.Contains(arr.body, "{{EMAIL_1}}") {
+		h.t.Fatalf("expected masked placeholder {{EMAIL_1}} in upstream wire body, got: %q", arr.body)
+	}
+	if p.secret == "mutable_high" && !strings.Contains(arr.body, "{{SECRET_1}}") {
+		h.t.Fatalf("expected masked placeholder {{SECRET_1}} in upstream wire body, got: %q", arr.body)
+	}
+
+	if !readyEmitted {
+		act.mu.Lock()
+		hasReady := act.readyObserved
+		rs := act.readySnap
+		act.mu.Unlock()
+		if !hasReady {
+			h.t.Fatalf("missing genuine ready_to_send observation before upstream dispatch for %+v", p)
+		}
+		h.emitInspectPass(p, rs)
+	}
+
 	h.reqPhase = "upstream_inflight"
-	h.record("StrictPassAndDispatch")
+	h.record("DispatchUpstream")
 
 	if p.inFlightHook != nil {
 		p.inFlightHook(h)
 	}
-	close(arr.unblock)
-
-	out := <-done
-	if out.err != nil {
-		h.t.Fatalf("unexpected transport error: %v", out.err)
-	}
+	preRespSeq := h.captureSnapshot().opaqueAccessSeq
+	arr.release()
 
 	if p.upstreamMode == "sse" {
-		if out.resp == nil || arr.sseWriter == nil {
-			h.t.Fatal("expected live SSE response and pipe writer")
+		if arr.sseWriter == nil {
+			h.t.Fatal("expected live SSE pipe writer")
 		}
-		h.driveSSEScript(p, arr.sseWriter, out.resp.Body)
+		if p.useHandler {
+			select {
+			case <-handlerPW.headerCh:
+			case <-time.After(formalChanTimeout):
+				h.t.Fatal("timed out waiting for AirlockHandler SSE response headers")
+			}
+			if handlerPW.status != http.StatusOK {
+				h.t.Fatalf("AirlockHandler SSE status = %d, want 200", handlerPW.status)
+			}
+			h.driveSSEScript(p, arr.sseWriter, handlerPR, false)
+			select {
+			case out := <-done:
+				if out.err != nil {
+					h.t.Fatalf("handler SSE error: %v", out.err)
+				}
+			case <-time.After(formalChanTimeout):
+				h.t.Fatal("timed out joining AirlockHandler SSE outcome")
+			}
+			return
+		}
+		var out formalCallOutcome
+		select {
+		case out = <-done:
+		case <-time.After(formalChanTimeout):
+			h.t.Fatal("timed out waiting for RoundTrip SSE response headers")
+		}
+		if out.err != nil || out.resp == nil {
+			h.t.Fatalf("RoundTrip SSE failed: err=%v resp=%v", out.err, out.resp)
+		}
+		if out.status != http.StatusOK {
+			h.t.Fatalf("RoundTrip SSE status = %d, want 200", out.status)
+		}
+		h.driveSSEScript(p, arr.sseWriter, out.resp.Body, true)
 		return
 	}
 
-	rehydSess := detectRehydratedSession(out.body)
-	if rehydSess == "both_invalid" {
-		h.t.Fatalf("CRITICAL: both sessions' secrets appeared in response: %q", out.body)
+	var out formalCallOutcome
+	select {
+	case out = <-done:
+	case <-time.After(formalChanTimeout):
+		h.t.Fatalf("timed out waiting for upstream response on %+v", p)
+	}
+	if out.err != nil {
+		h.t.Fatalf("unexpected transport/read error: %v", out.err)
 	}
 
+	rehydSess, rehydKey := detectRehydrated(out.body)
+	if rehydSess == "multi_invalid" {
+		h.t.Fatalf("CRITICAL: multiple secrets appeared in response: %q", out.body)
+	}
+	postSnap := h.captureSnapshot()
+
 	switch p.upstreamMode {
-	case "error":
+	case "non2xx":
 		if out.status != http.StatusInternalServerError {
-			h.t.Fatalf("expected 500 error, got %d", out.status)
+			h.t.Fatalf("non2xx expected HTTP 500, got %d", out.status)
 		}
-		h.lastRehydratedFrom = "none"
-		h.lastEchoKind = "none"
-		h.resetToIdle("upstream_error")
-		h.record("UpstreamError")
-	case "json_oversized":
-		if rehydSess != "none" {
-			h.t.Fatalf("oversized JSON unexpectedly rehydrated %s", rehydSess)
+		if postSnap.opaqueAccessSeq != preRespSeq {
+			h.t.Fatalf("CRITICAL: non-2xx response mutated opaqueTokenStore (seq %d -> %d)", preRespSeq, postSnap.opaqueAccessSeq)
 		}
-		h.lastRehydratedFrom = "none"
-		h.lastEchoKind = "none"
-		h.resetToIdle("resp_json_oversized")
-		h.record("UpstreamJsonOversized")
-	case "json_clean", "":
-		if rehydSess != "none" {
-			h.t.Fatalf("clean JSON unexpectedly rehydrated %s", rehydSess)
-		}
-		h.lastRehydratedFrom = "none"
-		h.lastEchoKind = "none"
-		h.resetToIdle("resp_json_clean")
-		h.recordBool("UpstreamJsonClean", "captureToken", p.captureToken)
-	case "json_echo_self":
 		if rehydSess != "none" && rehydSess != p.session {
-			h.t.Fatalf("CRITICAL: cross-session rehydration: got %s for %s", rehydSess, p.session)
+			h.t.Fatalf("CRITICAL: non-2xx cross-session rehydration: got %s for %s", rehydSess, p.session)
 		}
 		h.lastRehydratedFrom = rehydSess
-		h.lastEchoKind = "self"
-		if rehydSess != "none" {
-			h.resetToIdle("resp_json_rehydrated")
+		h.lastRehydratedKey = rehydKey
+		h.lastCapturedToken = "none"
+		if p.echoKey == "none" {
+			h.lastEchoKind = "none"
+		} else if p.echoKey == "unknown" {
+			h.lastEchoKind = "forged"
 		} else {
-			h.resetToIdle("resp_json_opaque")
+			h.lastEchoKind = "self"
 		}
-		h.recordBool("UpstreamJsonEchoSelf", "captureToken", p.captureToken)
-	case "json_echo_forged":
+		outcome := "upstream_error"
 		if rehydSess != "none" {
-			h.t.Fatalf("CRITICAL: forged/cross-session placeholder rehydrated %s in body %q", rehydSess, out.body)
+			outcome = "upstream_error_rehydrated"
+		}
+		h.clearRequestToIdle(outcome)
+		h.recordStep(airlockTraceStep{Action: "UpstreamNon2xx", EchoKey: p.echoKey}, postSnap)
+
+	case "json_oversized":
+		if out.status != http.StatusOK {
+			h.t.Fatalf("json_oversized expected HTTP 200, got %d", out.status)
+		}
+		if rehydSess != "none" {
+			h.t.Fatalf("oversized JSON unexpectedly rehydrated %s/%s", rehydSess, rehydKey)
+		}
+		if postSnap.opaqueAccessSeq != preRespSeq {
+			h.t.Fatalf("oversized JSON unexpectedly captured opaque token (seq %d -> %d)", preRespSeq, postSnap.opaqueAccessSeq)
 		}
 		h.lastRehydratedFrom = "none"
-		h.lastEchoKind = "forged"
-		h.resetToIdle("resp_json_opaque")
-		h.recordBool("UpstreamJsonEchoForged", "captureToken", p.captureToken)
+		h.lastRehydratedKey = "none"
+		h.lastCapturedToken = "none"
+		h.lastEchoKind = "none"
+		h.clearRequestToIdle("resp_json_oversized")
+		h.recordAt("UpstreamJsonOversized", postSnap)
+
+	case "json", "":
+		if out.status != http.StatusOK {
+			h.t.Fatalf("json response expected HTTP 200, got %d (body=%q)", out.status, out.body)
+		}
+		if rehydSess != "none" && rehydSess != p.session {
+			h.t.Fatalf("CRITICAL: cross-session rehydration: got %s/%s for %s", rehydSess, rehydKey, p.session)
+		}
+		if p.captureKind != "none" {
+			if postSnap.opaqueAccessSeq <= preRespSeq || !containsString(postSnap.opaqueTokSet[p.session], p.captureKind) {
+				h.t.Fatalf("expected opaque token %q recorded in %s (seq %d->%d, set=%v)",
+					p.captureKind, p.session, preRespSeq, postSnap.opaqueAccessSeq, postSnap.opaqueTokSet[p.session])
+			}
+		} else if postSnap.opaqueAccessSeq != preRespSeq {
+			h.t.Fatalf("unexpected opaqueTokenStore capture when captureKind=none (seq %d->%d)", preRespSeq, postSnap.opaqueAccessSeq)
+		}
+		h.lastRehydratedFrom = rehydSess
+		h.lastRehydratedKey = rehydKey
+		h.lastCapturedToken = p.captureKind
+		var outcome string
+		switch {
+		case p.echoKey == "none":
+			h.lastEchoKind = "none"
+			outcome = "resp_json_clean"
+		case rehydSess != "none":
+			h.lastEchoKind = "self"
+			outcome = "resp_json_rehydrated"
+		default:
+			if p.echoKey == "unknown" {
+				h.lastEchoKind = "forged"
+			} else {
+				h.lastEchoKind = "self"
+			}
+			outcome = "resp_json_opaque"
+		}
+		h.clearRequestToIdle(outcome)
+		h.recordStep(airlockTraceStep{
+			Action:      "UpstreamJsonResponse",
+			EchoKey:     p.echoKey,
+			CaptureKind: p.captureKind,
+		}, postSnap)
+
 	default:
 		h.t.Fatalf("unhandled upstreamMode %q", p.upstreamMode)
 	}
 }
 
-func (h *airlockTraceHarness) observeDirectSettlement(
+func (h *airlockTraceHarness) assertExactRejection(p airlockReqPlan, out formalCallOutcome, wantStatus int, wantReason string, wantClose bool) {
+	h.t.Helper()
+	if out.status != wantStatus {
+		h.t.Fatalf("%s/%s: HTTP status = %d, want %d (reason=%q body=%q)",
+			p.defect, p.defectVariant, out.status, wantStatus, out.header.Get("X-Linger-Privacy-Msg"), out.body)
+	}
+	gotReason := out.header.Get("X-Linger-Privacy-Msg")
+	if wantReason != "" {
+		if strings.HasSuffix(wantReason, ":") {
+			if !strings.HasPrefix(gotReason, wantReason) {
+				h.t.Fatalf("%s/%s: X-Linger-Privacy-Msg = %q, want prefix %q", p.defect, p.defectVariant, gotReason, wantReason)
+			}
+		} else if gotReason != wantReason {
+			h.t.Fatalf("%s/%s: X-Linger-Privacy-Msg = %q, want %q", p.defect, p.defectVariant, gotReason, wantReason)
+		}
+	}
+	if wantClose && !strings.EqualFold(out.header.Get("Connection"), "close") {
+		h.t.Fatalf("%s/%s: missing Connection: close header (got %q)", p.defect, p.defectVariant, out.header.Get("Connection"))
+	}
+	audits := h.auditObs.take()
+	if len(audits) == 0 {
+		h.t.Fatalf("%s/%s: expected AuditRecord emitted on rejection", p.defect, p.defectVariant)
+	}
+	lastAudit := audits[len(audits)-1]
+	if lastAudit.Action != ActionBlock {
+		h.t.Fatalf("%s/%s: AuditRecord.Action = %q, want block", p.defect, p.defectVariant, lastAudit.Action)
+	}
+	if wantReason != "" {
+		if strings.HasSuffix(wantReason, ":") {
+			if !strings.HasPrefix(lastAudit.BlockedReason, wantReason) {
+				h.t.Fatalf("%s/%s: AuditRecord.BlockedReason = %q, want prefix %q", p.defect, p.defectVariant, lastAudit.BlockedReason, wantReason)
+			}
+		} else if lastAudit.BlockedReason != wantReason {
+			h.t.Fatalf("%s/%s: AuditRecord.BlockedReason = %q, want %q", p.defect, p.defectVariant, lastAudit.BlockedReason, wantReason)
+		}
+	}
+}
+
+func (h *airlockTraceHarness) handleDirectSettlement(
 	p airlockReqPlan,
+	act *activeReqRuntime,
 	preSnap airlockSnapshot,
+	readyEmitted bool,
 	out formalCallOutcome,
 ) {
 	if out.err != nil {
@@ -539,9 +517,10 @@ func (h *airlockTraceHarness) observeDirectSettlement(
 		if out.status != http.StatusOK {
 			h.t.Fatalf("readonly passthrough status = %d, want 200", out.status)
 		}
-		h.reqPhase = "proto_resolve"
-		h.recordAt("BoundaryPass", preSnap)
-		h.resetToIdle("passthrough_ok")
+		if int(h.upstreamCount.Load()) != preSnap.upstreamCount+1 {
+			h.t.Fatalf("readonly passthrough did not reach upstream")
+		}
+		h.clearRequestToIdle("passthrough_ok")
 		h.record("ReadOnlyPassthrough")
 		return
 	}
@@ -553,304 +532,161 @@ func (h *airlockTraceHarness) observeDirectSettlement(
 
 	switch p.defect {
 	case "boundary_transport":
-		if out.status < 400 {
-			h.t.Fatalf("boundary_transport expected 4xx, got %d", out.status)
+		switch p.defectVariant {
+		case "upgrade":
+			h.assertExactRejection(p, out, http.StatusForbidden, "upgrade_not_allowed", true)
+		case "declared_trailer":
+			h.assertExactRejection(p, out, http.StatusForbidden, "trailer_not_allowed", true)
+		case "readonly_body":
+			h.assertExactRejection(p, out, http.StatusForbidden, "readonly_method_body_not_allowed", false)
+		case "readonly_encoding":
+			h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_encoding", false)
+		case "method_not_allowed":
+			h.assertExactRejection(p, out, http.StatusMethodNotAllowed, "inference_method_not_allowed", false)
+		default:
+			h.assertExactRejection(p, out, http.StatusForbidden, "upgrade_not_allowed", true)
 		}
-		h.resetToIdle("rejected_boundary")
+		if act.scanObserved {
+			h.t.Fatalf("boundary_transport unexpectedly reached Classifier.Classify")
+		}
+		h.clearRequestToIdle("rejected_boundary")
 		h.record("BoundaryRejectTransport")
 		return
+
 	case "boundary_meta":
-		if out.status < 400 {
-			h.t.Fatalf("boundary_meta expected 4xx, got %d", out.status)
+		switch p.defectVariant {
+		case "sensitive_path":
+			h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_request_path", false)
+		case "query_dup_base64":
+			h.assertExactRejection(p, out, http.StatusBadRequest, "invalid_query_encoding", false)
+		case "query_depth", "sensitive_query":
+			h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_query_string", false)
+		case "sensitive_header", "disallowed_ct_param", "readonly_dup_ct", "origin_secret":
+			h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_request_header", false)
+		default:
+			h.assertExactRejection(p, out, http.StatusForbidden, "sensitive_request_header", false)
 		}
-		h.resetToIdle("rejected_boundary")
+		if act.scanObserved {
+			h.t.Fatalf("boundary_meta unexpectedly reached body Classifier.Classify")
+		}
+		h.clearRequestToIdle("rejected_boundary")
 		h.record("BoundaryRejectMeta")
 		return
 	}
 
-	h.reqPhase = "proto_resolve"
-	h.recordAt("BoundaryPass", preSnap)
-
 	if p.kind == "unsupported_proto" {
-		if out.status != http.StatusForbidden {
-			h.t.Fatalf("unsupported_proto expected 403, got %d", out.status)
-		}
-		h.resetToIdle("rejected_proto")
+		h.assertExactRejection(p, out, http.StatusForbidden, "unsupported_protocol_gemini", false)
+		h.clearRequestToIdle("rejected_proto")
 		h.record("RejectUnsupportedProto")
 		return
 	}
 
-	h.reqPhase = "framing_decode"
-	h.recordAt("ProtoResolvedInference", preSnap)
-
 	switch p.defect {
 	case "framing_reject":
-		if out.status < 400 {
-			h.t.Fatalf("framing_reject expected 4xx, got %d", out.status)
+		switch p.defectVariant {
+		case "content_encoding":
+			h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_encoding", false)
+		case "dup_content_type":
+			h.assertExactRejection(p, out, http.StatusForbidden, "duplicate_content_type", true)
+		case "non_json_ct":
+			h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_type", false)
+		case "oversized":
+			h.assertExactRejection(p, out, http.StatusRequestEntityTooLarge, "payload_too_large", false)
+		case "malformed_json", "nil_body":
+			h.assertExactRejection(p, out, http.StatusBadRequest, "invalid_json", false)
+		default:
+			h.assertExactRejection(p, out, http.StatusUnsupportedMediaType, "unsupported_content_type", false)
 		}
-		h.resetToIdle("rejected_framing")
+		if act.scanObserved {
+			h.t.Fatalf("framing_reject unexpectedly reached Classifier.Classify")
+		}
+		h.clearRequestToIdle("rejected_framing")
 		h.record("FramingReject")
 		return
-	case "post_drain_trailer":
-		if out.status != http.StatusForbidden || out.header.Get("X-Linger-Privacy-Msg") != "trailer_not_allowed" {
-			h.t.Fatalf("post_drain_trailer got status=%d reason=%q", out.status, out.header.Get("X-Linger-Privacy-Msg"))
+
+	case "early_trailer":
+		h.assertExactRejection(p, out, http.StatusForbidden, "trailer_not_allowed", true)
+		if act.scanObserved {
+			h.t.Fatalf("early_trailer unexpectedly ran Classifier.Classify (should fail at L383)")
 		}
-		if out.header.Get("Connection") != "close" {
-			h.t.Fatalf("post_drain_trailer missing Connection: close")
+		postSnap := h.captureSnapshot()
+		if postSnap.vaultState[p.session] != preSnap.vaultState[p.session] ||
+			len(postSnap.vaultKeys[p.session]) != len(preSnap.vaultKeys[p.session]) {
+			h.t.Fatalf("CRITICAL: early_trailer mutated Vault before rejection: before=%v/%v after=%v/%v",
+				preSnap.vaultState, preSnap.vaultKeys, postSnap.vaultState, postSnap.vaultKeys)
 		}
-		h.resetToIdle("rejected_trailer")
-		h.record("PostDrainTrailerReject")
+		h.clearRequestToIdle("rejected_early_trailer")
+		h.recordAt("EarlyTrailerReject", postSnap)
+		return
+
+	case "late_trailer":
+		h.assertExactRejection(p, out, http.StatusForbidden, "trailer_not_allowed", true)
+		if !act.scanObserved {
+			h.t.Fatalf("late_trailer expected real DecodeAndScanPass before L763 rejection")
+		}
+		postSnap := h.captureSnapshot()
+		if !readyEmitted {
+			if p.defectVariant == "inbound_h2_late" {
+				h.t.Fatalf("inbound_h2_late expected L763 ready_to_send callback before rejection")
+			}
+			h.emitInspectPass(p, postSnap)
+		}
+		if p.secret == "mutable_med" && !containsString(postSnap.vaultKeys[p.session], "email_1") {
+			h.t.Fatalf("expected late_trailer+mutable_med to have minted email_1 before L763 rejection")
+		}
+		h.clearRequestToIdle("rejected_late_trailer")
+		h.recordAt("LateTrailerReject", postSnap)
 		return
 	}
 
-	scanSnap := preSnap
-	scanSnap.opaqueToken = cloneStringMap(preSnap.opaqueToken)
-	if (p.opaque == "tok_self" || p.opaque == "tok_other") && scanSnap.opaqueToken[p.session] == "expired" {
-		scanSnap.opaqueToken[p.session] = "none"
+	if !act.scanObserved {
+		h.t.Fatalf("expected DecodeAndScanPass observation before policy/strict rejection for %+v", p)
 	}
-	h.reqPhase = "policy_eval"
-	h.scanDone = true
-	h.recordAt("DecodeAndScanPass", scanSnap)
 
 	if p.secret == "unrewritable" {
-		if out.status != http.StatusForbidden || out.header.Get("X-Linger-Privacy-Msg") != "unrewritable_sensitive_content" {
-			h.t.Fatalf("unrewritable got status=%d reason=%q", out.status, out.header.Get("X-Linger-Privacy-Msg"))
+		h.assertExactRejection(p, out, http.StatusForbidden, "unrewritable_sensitive_content", false)
+		postSnap := h.captureSnapshot()
+		if postSnap.vaultState[p.session] != preSnap.vaultState[p.session] {
+			h.t.Fatalf("CRITICAL: unrewritable slot mutated Vault before blocking")
 		}
-		h.resetToIdle("blocked_unrewritable")
-		h.record("PolicyBlockUnrewritable")
+		h.clearRequestToIdle("blocked_unrewritable")
+		h.recordAt("PolicyBlockUnrewritable", postSnap)
 		return
 	}
-	if p.secret == "mutable_high" && p.decisionChoice != DecisionPseudonymizeAndSend {
-		if out.status != http.StatusForbidden && out.status != http.StatusPreconditionRequired {
-			h.t.Fatalf("blocked high risk got status=%d", out.status)
+
+	if p.secret == "mutable_high" && h.resolverChoice != "override_mask" {
+		wantStatus := http.StatusForbidden
+		if p.decisionChoice == DecisionFallbackLocal {
+			wantStatus = http.StatusPreconditionRequired
 		}
-		h.resetToIdle("blocked_policy")
+		h.assertExactRejection(p, out, wantStatus, "", false)
+		h.clearRequestToIdle("blocked_policy")
 		h.record("PolicyBlockHighRisk")
 		return
 	}
-	if p.secret == "mutable_high" && p.decisionChoice == DecisionPseudonymizeAndSend && preSnap.orgDisallowOverride {
-		if out.status != http.StatusForbidden || out.header.Get("X-Linger-Privacy-Msg") != ReasonOrgCloudOverrideDisallowed {
-			h.t.Fatalf("org disallow override got status=%d reason=%q", out.status, out.header.Get("X-Linger-Privacy-Msg"))
-		}
-		h.resetToIdle("blocked_org_override")
+
+	if p.secret == "mutable_high" && h.resolverChoice == "override_mask" && preSnap.orgDisallowOverride {
+		h.assertExactRejection(p, out, http.StatusForbidden, ReasonOrgCloudOverrideDisallowed, false)
+		h.clearRequestToIdle("blocked_org_override")
 		h.record("PolicyOrgRejectOverride")
 		return
 	}
 
-	postPolicySnap := scanSnap
-	postPolicySnap.vaultSecret = cloneStringMap(scanSnap.vaultSecret)
-	switch p.secret {
-	case "none":
-		h.reqPhase = "strict_opaque_check"
-		h.recordAt("PolicyAllowClean", postPolicySnap)
-	case "mutable_med":
-		for _, s := range []string{"s1", "s2"} {
-			if postPolicySnap.vaultSecret[s] == "expired" {
-				postPolicySnap.vaultSecret[s] = "empty"
-			}
-		}
-		postPolicySnap.vaultSecret[p.session] = "live"
-		h.rewrittenClean = true
-		h.reqPhase = "strict_opaque_check"
-		h.recordAt("PolicyPseudonymizeMedium", postPolicySnap)
-	case "mutable_high":
-		for _, s := range []string{"s1", "s2"} {
-			if postPolicySnap.vaultSecret[s] == "expired" {
-				postPolicySnap.vaultSecret[s] = "empty"
-			}
-		}
-		postPolicySnap.vaultSecret[p.session] = "live"
-		h.rewrittenClean = true
-		h.reqPhase = "strict_opaque_check"
-		h.recordAt("PolicyOwnerOverrideMask", postPolicySnap)
+	h.assertExactRejection(p, out, http.StatusForbidden, "opaque_multimodal:", false)
+	postSnap := h.captureSnapshot()
+	if p.secret == "mutable_med" && !containsString(postSnap.vaultKeys[p.session], "email_1") {
+		h.t.Fatalf("expected vault[%s] populated with email_1 before strict opaque check", p.session)
 	}
-
-	if out.status != http.StatusForbidden {
-		h.t.Fatalf("strict opaque rejection got status=%d body=%s", out.status, out.body)
-	}
-	if !strings.HasPrefix(out.header.Get("X-Linger-Privacy-Msg"), "opaque_multimodal:") {
-		h.t.Fatalf("strict opaque rejection unexpected reason %q", out.header.Get("X-Linger-Privacy-Msg"))
-	}
-	if p.secret == "mutable_med" || p.secret == "mutable_high" {
-		if !h.vault.HasSession(p.session) {
-			h.t.Fatalf("expected vault session %s populated before strict opaque check", p.session)
-		}
+	if p.secret == "mutable_high" && !containsString(postSnap.vaultKeys[p.session], "secret_1") {
+		h.t.Fatalf("expected vault[%s] populated with secret_1 before strict opaque check", p.session)
 	}
 	if p.opaque == "opaque_payload" {
-		h.resetToIdle("rejected_opaque")
-		h.record("StrictRejectOpaquePayload")
+		h.clearRequestToIdle("rejected_opaque")
+		h.recordAt("StrictRejectOpaquePayload", postSnap)
 		return
 	}
-	h.resetToIdle("rejected_untrusted_token")
-	h.record("StrictRejectUntrustedToken")
-}
-
-func readLineFromStream(t *testing.T, r io.Reader, needle string) string {
-	t.Helper()
-	var buf bytes.Buffer
-	tmp := make([]byte, 8192)
-	for {
-		n, err := r.Read(tmp)
-		if n > 0 {
-			buf.Write(tmp[:n])
-			s := buf.String()
-			if strings.Contains(s, needle) && strings.HasSuffix(s, "\n\n") {
-				return s
-			}
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return buf.String()
-			}
-			t.Fatalf("SSE read failed waiting for %q: %v (got %d bytes)", needle, err, buf.Len())
-		}
-	}
-}
-
-func writeAsyncSSE(t *testing.T, pw *io.PipeWriter, payload string) <-chan error {
-	t.Helper()
-	ch := make(chan error, 1)
-	go func() {
-		_, err := io.WriteString(pw, payload)
-		ch <- err
-	}()
-	return ch
-}
-
-func (h *airlockTraceHarness) driveSSEScript(p airlockReqPlan, pw *io.PipeWriter, body io.ReadCloser) {
-	h.reqPhase = "sse_streaming"
-	h.ssePending = "none"
-	h.sseOpaquePending = "none"
-	h.record("UpstreamSseStart")
-
-	proto := p.protocol
-	if proto == "" {
-		proto = ProtocolAnthropicMessages
-	}
-
-	for _, op := range p.sseOps {
-		switch op.kind {
-		case sseOpPartial:
-			var frame string
-			if proto == ProtocolOpenAIChat {
-				frame = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi {{EMAIL_\"}}]}\n\n"
-			} else {
-				frame = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi {{EMAIL_\"}}\n\n"
-			}
-			wErr := writeAsyncSSE(h.t, pw, frame)
-			emitted := readLineFromStream(h.t, body, "hi ")
-			if err := <-wErr; err != nil {
-				h.t.Fatalf("write partial SSE chunk: %v", err)
-			}
-			if strings.Contains(emitted, "{{EMAIL_") || detectRehydratedSession(emitted) != "none" {
-				h.t.Fatalf("partial SSE chunk leaked prefix or secret: %q", emitted)
-			}
-			h.ssePending = "partial"
-			h.record("SseChunkPartialPlaceholder")
-
-		case sseOpCompleteSelf, sseOpCompleteForged:
-			isSelf := op.kind == sseOpCompleteSelf
-			suffix := "1}}"
-			if !isSelf {
-				suffix = "99}}"
-			}
-			var frame string
-			if proto == ProtocolOpenAIChat {
-				frame = fmt.Sprintf("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s ok\"}}]}\n\n", suffix)
-			} else {
-				frame = fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"%s ok\"}}\n\n", suffix)
-			}
-			wErr := writeAsyncSSE(h.t, pw, frame)
-			emitted := readLineFromStream(h.t, body, " ok")
-			if err := <-wErr; err != nil {
-				h.t.Fatalf("write complete SSE chunk: %v", err)
-			}
-			rehyd := detectRehydratedSession(emitted)
-			if rehyd == "both_invalid" {
-				h.t.Fatalf("CRITICAL: cross-session leak in SSE: %q", emitted)
-			}
-			h.ssePending = "none"
-			if isSelf {
-				h.lastEchoKind = "self"
-			} else {
-				h.lastEchoKind = "forged"
-			}
-			h.lastRehydratedFrom = rehyd
-			h.recordBool("SseChunkCompletePlaceholder", "isSelf", isSelf)
-
-		case sseOpPurgeSelf:
-			h.vaultPurge(p.session)
-
-		case sseOpExpireSecret:
-			h.vaultExpireWithDelta(p.session, "secret", formalSessionTTL+time.Second)
-
-		case sseOpOpaqueBuffer:
-			tok := sessionOpaqueToken(p.session)
-			frame := "event: content_block_start\n" +
-				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" +
-				fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":%q}}\n\n", tok)
-			wErr := writeAsyncSSE(h.t, pw, frame)
-			_ = readLineFromStream(h.t, body, tok)
-			if err := <-wErr; err != nil {
-				h.t.Fatalf("write opaque delta SSE: %v", err)
-			}
-			if h.vault.hasOpaqueToken(p.session, opaqueTokenSignature, tok) {
-				h.t.Fatalf("CRITICAL: uncommitted signature_delta recorded before content_block_stop")
-			}
-			h.sseOpaquePending = "buffered"
-			h.record("SseOpaqueDeltaBuffer")
-
-		case sseOpOpaqueTaint:
-			oversizedSig := strings.Repeat("a", maxOpaqueSignatureAccumBytes+64)
-			frame := fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":%q}}\n\n", oversizedSig)
-			wErr := writeAsyncSSE(h.t, pw, frame)
-			_ = readLineFromStream(h.t, body, "signature_delta")
-			if err := <-wErr; err != nil {
-				h.t.Fatalf("write taint SSE: %v", err)
-			}
-			h.sseOpaquePending = "tainted"
-			h.record("SseOpaqueBlockTaint")
-
-		case sseOpOpaqueStop:
-			wasBuffered := h.sseOpaquePending == "buffered"
-			frame := "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
-			wErr := writeAsyncSSE(h.t, pw, frame)
-			_ = readLineFromStream(h.t, body, "content_block_stop")
-			if err := <-wErr; err != nil {
-				h.t.Fatalf("write stop SSE: %v", err)
-			}
-			gotCommitted := h.vault.hasOpaqueToken(p.session, opaqueTokenSignature, sessionOpaqueToken(p.session))
-			if wasBuffered && !gotCommitted {
-				h.t.Fatalf("expected untainted signature block committed on content_block_stop")
-			}
-			if !wasBuffered && gotCommitted {
-				h.t.Fatalf("CRITICAL: tainted signature block committed on content_block_stop")
-			}
-			h.sseOpaquePending = "none"
-			h.record("SseOpaqueBlockStopCommit")
-		}
-	}
-
-	if p.sseCleanEOF {
-		_ = pw.Close()
-		rest, _ := io.ReadAll(body)
-		_ = body.Close()
-		if detectRehydratedSession(string(rest)) != "none" {
-			h.t.Fatalf("CRITICAL: SSE EOF flush rehydrated truncated partial: %q", string(rest))
-		}
-		h.lastRehydratedFrom = "none"
-		h.lastEchoKind = "none"
-		h.resetToIdle("resp_sse_done")
-		h.recordBool("SseFinish", "cleanEOF", true)
-		return
-	}
-
-	_ = pw.CloseWithError(io.ErrUnexpectedEOF)
-	_ = body.Close()
-	h.lastRehydratedFrom = "none"
-	h.lastEchoKind = "none"
-	h.resetToIdle("resp_sse_aborted")
-	h.recordBool("SseFinish", "cleanEOF", false)
+	h.clearRequestToIdle("rejected_untrusted_token")
+	h.recordAt("StrictRejectUntrustedToken", postSnap)
 }
 
 func (h *airlockTraceHarness) writeJSONL(dir, name string) {

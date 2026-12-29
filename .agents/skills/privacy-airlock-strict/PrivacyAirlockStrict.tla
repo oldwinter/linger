@@ -7,31 +7,78 @@ Sessions == {"s1", "s2"}
 OptSessions == {"none", "s1", "s2"}
 PolicyModes == {"strict", "standard", "off"}
 VaultStates == {"empty", "live", "expired"}
+PlaceholderKeys == {"email_1", "secret_1"}
+OptPlaceholderKeys == {"none", "email_1", "secret_1"}
+EchoPlaceholderKeys == {"none", "email_1", "secret_1", "unknown"}
 OpaqueTokenStates == {"none", "live", "expired"}
+(* k1 = redacted_thinking / encrypted_content / thought_signature; k2 = Anthropic thinking signature. *)
+OpaqueTokenKinds == {"k1", "k2"}
+OptOpaqueTokenKinds == {"none", "k1", "k2"}
 
+(*
+ * Every phase maps 1-to-1 to a genuinely observable Go runtime boundary:
+ * - idle:              no request active
+ * - inspecting:        request entered RoundTrip / ServeHTTP
+ * - policy_eval:       Classifier.Classify observed after decode + collectPromptSlots
+ * - ready_to_send:     inspectAndRewriteRequest finished and released vault/token locks,
+ *                      observed before t.next.RoundTrip / h.next.ServeHTTP
+ * - upstream_inflight: upstream RoundTrip / ServeHTTP received canonical wire bytes
+ * - sse_streaming:     2xx text/event-stream response active
+ *)
 ReqPhases == {
   "idle",
-  "boundary_check",
-  "proto_resolve",
-  "framing_decode",
+  "inspecting",
   "policy_eval",
-  "strict_opaque_check",
+  "ready_to_send",
   "upstream_inflight",
   "sse_streaming"
 }
 
 ReqKinds == {"none", "readonly", "unsupported_proto", "inference"}
+
+(*
+ * Boundary and framing defect classes:
+ * - boundary_transport: Upgrade, declared Trailer, non-POST on inference, read-only body/encoding
+ * - boundary_meta:      non-skipped header (excluding isSkippedAirlockRequestHeader,
+ *                       airlock_http_boundary.go:778-788), disallowed CT param (L732,762),
+ *                       read-only duplicate CT, or URL path / query defect
+ * - framing_reject:     POST Content-Encoding, duplicate CT, non-JSON CT, nil/oversized/malformed JSON
+ * - early_trailer:      chunked/inbound trailer observed at L383 before decode/policy/Vault mutation
+ * - late_trailer:       late original req.Trailer or inbound H2 trailer caught at L763 after
+ *                       inspectAndRewriteRequest (which may already have minted a Vault entry)
+ *)
 ReqDefects == {
   "none",
   "boundary_transport",
   "boundary_meta",
   "framing_reject",
-  "post_drain_trailer"
+  "early_trailer",
+  "late_trailer"
 }
+
+(*
+ * Post-policy-classification active finding classes under default Strict policy (no unprotected
+ * AllowCategories exempting the matched category, org_regex.go:800-810):
+ * - none:         zero active findings (or all findings allowlisted before PolicyEngine action)
+ * - mutable_med:  policy-pseudonymized active finding in a rewritable slot (minting email_1)
+ * - mutable_high: policy-blocked active finding (Strict RiskHigh/RiskCritical default or explicit
+ *                 BlockCategories/RequiredBlockCategories, policy.go:166-188,303; minting secret_1
+ *                 only on affirmative owner override when ~orgDisallowOverride)
+ * - unrewritable: active finding in a read-only/decoded slot (slot.set == nil, airlock_proxy.go:493)
+ *)
 ReqSecrets == {"none", "mutable_med", "mutable_high", "unrewritable"}
-ReqOpaques == {"none", "opaque_payload", "tok_self", "tok_other"}
+ReqOpaques == {"none", "opaque_payload", "tok_self_k1", "tok_self_k2", "tok_other"}
+ResolverChoices == {"none", "abort", "fallback_local", "override_mask"}
 SsePendingStates == {"none", "partial"}
 SseOpaqueStates == {"none", "buffered", "tainted"}
+SseOutputStates == {
+  "none",
+  "prefix_held",
+  "rehydrated",
+  "literal_placeholder",
+  "flushed_literal",
+  "dropped"
+}
 EchoKinds == {"none", "self", "forged"}
 
 Outcomes == {
@@ -40,13 +87,15 @@ Outcomes == {
   "rejected_proto",
   "passthrough_ok",
   "rejected_framing",
-  "rejected_trailer",
+  "rejected_early_trailer",
+  "rejected_late_trailer",
   "blocked_policy",
   "blocked_org_override",
   "blocked_unrewritable",
   "rejected_opaque",
   "rejected_untrusted_token",
   "upstream_error",
+  "upstream_error_rehydrated",
   "resp_json_oversized",
   "resp_json_clean",
   "resp_json_rehydrated",
@@ -57,48 +106,70 @@ Outcomes == {
 
 VARIABLES
   policyMode, orgLocked, orgDisallowOverride, downgradeAttempted,
-  vaultSecret, opaqueToken,
+  vaultState, vaultKeys, opaqueTokState, opaqueTokSet,
   reqCount, reqPhase, reqSession, reqKind, reqDefect, reqSecret, reqOpaque,
-  scanDone, rewrittenClean,
+  scanDone, rewrittenClean, wireHasRawSecret, opaqueValidated,
+  resolverInvoked, resolverChoice,
   upstreamCount, upstreamHasRawSecret,
-  ssePending, sseOpaquePending,
-  lastRehydratedFrom, lastEchoKind, lastOutcome
+  ssePending, sseOpaquePending, sseLastOutput,
+  lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind, lastOutcome
 
 vars == <<
   policyMode, orgLocked, orgDisallowOverride, downgradeAttempted,
-  vaultSecret, opaqueToken,
+  vaultState, vaultKeys, opaqueTokState, opaqueTokSet,
   reqCount, reqPhase, reqSession, reqKind, reqDefect, reqSecret, reqOpaque,
-  scanDone, rewrittenClean,
+  scanDone, rewrittenClean, wireHasRawSecret, opaqueValidated,
+  resolverInvoked, resolverChoice,
   upstreamCount, upstreamHasRawSecret,
-  ssePending, sseOpaquePending,
-  lastRehydratedFrom, lastEchoKind, lastOutcome
+  ssePending, sseOpaquePending, sseLastOutput,
+  lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind, lastOutcome
 >>
 
 policyVars == <<policyMode, orgLocked, orgDisallowOverride, downgradeAttempted>>
-vaultVars == <<vaultSecret, opaqueToken>>
+vaultVars == <<vaultState, vaultKeys, opaqueTokState, opaqueTokSet>>
 reqAttrVars == <<reqSession, reqKind, reqDefect, reqSecret, reqOpaque>>
-scanVars == <<scanDone, rewrittenClean>>
+inspectVars == <<scanDone, rewrittenClean, wireHasRawSecret, opaqueValidated, resolverInvoked, resolverChoice>>
 upstreamVars == <<upstreamCount, upstreamHasRawSecret>>
-sseVars == <<ssePending, sseOpaquePending>>
-resultVars == <<lastRehydratedFrom, lastEchoKind, lastOutcome>>
+sseVars == <<ssePending, sseOpaquePending, sseLastOutput>>
+resultVars == <<lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind, lastOutcome>>
 
 Active == reqCount < MaxRequests \/ reqPhase /= "idle"
 
 OtherSession(s) == IF s = "s1" THEN "s2" ELSE "s1"
 
+SecretKeyFor(sec) ==
+  IF sec = "mutable_med" THEN "email_1"
+  ELSE IF sec = "mutable_high" THEN "secret_1"
+  ELSE "none"
+
 (* Mirrors Vault.sweepExpiredLocked (vault.go:367) called on GetOrCreatePlaceholder (L115). *)
-SweepExpiredSecrets(vs) ==
+SweepExpiredVaultState(vs) ==
   [s \in Sessions |-> IF vs[s] = "expired" THEN "empty" ELSE vs[s]]
 
+SweepExpiredVaultKeys(vs, vk) ==
+  [s \in Sessions |-> IF vs[s] = "expired" THEN {} ELSE vk[s]]
+
 (* Mirrors opaqueTokenStore.sweepExpiredLocked (airlock_opaque_tokens.go:206) called on record (L108). *)
-SweepExpiredTokens(ot) ==
-  [s \in Sessions |-> IF ot[s] = "expired" THEN "none" ELSE ot[s]]
+SweepExpiredTokState(ts) ==
+  [s \in Sessions |-> IF ts[s] = "expired" THEN "none" ELSE ts[s]]
+
+SweepExpiredTokSet(ts, tk) ==
+  [s \in Sessions |-> IF ts[s] = "expired" THEN {} ELSE tk[s]]
 
 (* Mirrors opaqueTokenStore.has lazy per-session TTL eviction (airlock_opaque_tokens.go:158-162). *)
-CheckOpaqueHas(ot, s) ==
-  [ot EXCEPT ![s] = IF ot[s] = "expired" THEN "none" ELSE ot[s]]
+CheckOpaqueState(ts, s) ==
+  [ts EXCEPT ![s] = IF ts[s] = "expired" THEN "none" ELSE ts[s]]
 
-(* Valid factored request shapes covering all Airlock transport, framing, policy, and Strict gates. *)
+CheckOpaqueSet(ts, tk, s) ==
+  [tk EXCEPT ![s] = IF ts[s] = "expired" THEN {} ELSE tk[s]]
+
+(* Strict opaque multimodal and kind+value+session token provenance gate (airlock_proxy.go:504-513). *)
+StrictOpaqueAllowed(s, opq, ts, tk) ==
+  \/ opq = "none"
+  \/ (opq = "tok_self_k1" /\ ts[s] = "live" /\ "k1" \in tk[s])
+  \/ (opq = "tok_self_k2" /\ ts[s] = "live" /\ "k2" \in tk[s])
+
+(* Valid factored request shapes covering all Airlock transport, framing, trailer, policy, and Strict gates. *)
 ValidRequestParams(s, kind, defect, secret, opaque) ==
   /\ s \in Sessions
   /\ kind \in {"readonly", "unsupported_proto", "inference"}
@@ -108,8 +179,11 @@ ValidRequestParams(s, kind, defect, secret, opaque) ==
      \/ /\ kind = "unsupported_proto"
         /\ defect = "none" /\ secret = "none" /\ opaque = "none"
      \/ /\ kind = "inference"
-        /\ defect \in {"boundary_transport", "boundary_meta", "framing_reject", "post_drain_trailer"}
+        /\ defect \in {"boundary_transport", "boundary_meta", "framing_reject"}
         /\ secret = "none" /\ opaque = "none"
+     \/ /\ kind = "inference"
+        /\ defect \in {"early_trailer", "late_trailer"}
+        /\ secret \in {"none", "mutable_med"} /\ opaque = "none"
      \/ /\ kind = "inference"
         /\ defect = "none"
         /\ secret \in {"none", "mutable_med", "mutable_high"}
@@ -119,74 +193,114 @@ ValidRequestParams(s, kind, defect, secret, opaque) ==
         /\ secret = "unrewritable"
         /\ opaque = "none"
 
-(*
- * Grounded line-for-line in:
- * - apps/computer/local-daemon/internal/privacy/airlock_proxy.go
- * - apps/computer/local-daemon/internal/privacy/airlock_http_boundary.go
- * - apps/computer/local-daemon/internal/privacy/airlock_query_guard.go
- * - apps/computer/local-daemon/internal/privacy/airlock_json_strict.go
- * - apps/computer/local-daemon/internal/privacy/airlock_content_slots.go
- * - apps/computer/local-daemon/internal/privacy/airlock_multimodal_strict.go
- * - apps/computer/local-daemon/internal/privacy/airlock_strict_opaque_tree.go
- * - apps/computer/local-daemon/internal/privacy/airlock_strict_encoded_scan.go
- * - apps/computer/local-daemon/internal/privacy/airlock_data_uri_sanitize.go
- * - apps/computer/local-daemon/internal/privacy/airlock_opaque_tokens.go
- * - apps/computer/local-daemon/internal/privacy/airlock_3187_helpers.go
- * - apps/computer/local-daemon/internal/privacy/airlock_3187_binary_zw_helpers.go
- * - apps/computer/local-daemon/internal/privacy/policy.go
- * - apps/computer/local-daemon/internal/privacy/org_regex.go
- * - apps/computer/local-daemon/internal/privacy/vault.go
- * - apps/computer/local-daemon/internal/privacy/stream_rehydrator.go
- * - apps/computer/local-daemon/internal/localmodels/byok_proxy.go
- * - apps/computer/local-daemon/internal/localmodels/external_gateway_proxy.go
- *)
+TypeOK ==
+  /\ policyMode \in PolicyModes
+  /\ orgLocked \in BOOLEAN
+  /\ orgDisallowOverride \in BOOLEAN
+  /\ downgradeAttempted \in BOOLEAN
+  /\ vaultState \in [Sessions -> VaultStates]
+  /\ vaultKeys \in [Sessions -> SUBSET PlaceholderKeys]
+  /\ \A s \in Sessions : (vaultState[s] = "empty") <=> (vaultKeys[s] = {})
+  /\ opaqueTokState \in [Sessions -> OpaqueTokenStates]
+  /\ opaqueTokSet \in [Sessions -> SUBSET OpaqueTokenKinds]
+  /\ \A s \in Sessions : (opaqueTokState[s] = "none") <=> (opaqueTokSet[s] = {})
+  /\ reqCount \in 0..MaxRequests
+  /\ reqPhase \in ReqPhases
+  /\ reqSession \in OptSessions
+  /\ reqKind \in ReqKinds
+  /\ reqDefect \in ReqDefects
+  /\ reqSecret \in ReqSecrets
+  /\ reqOpaque \in ReqOpaques
+  /\ scanDone \in BOOLEAN
+  /\ rewrittenClean \in BOOLEAN
+  /\ wireHasRawSecret \in BOOLEAN
+  /\ opaqueValidated \in BOOLEAN
+  /\ resolverInvoked \in BOOLEAN
+  /\ resolverChoice \in ResolverChoices
+  /\ upstreamCount \in 0..MaxRequests
+  /\ upstreamHasRawSecret \in BOOLEAN
+  /\ ssePending \in SsePendingStates
+  /\ sseOpaquePending \in SseOpaqueStates
+  /\ sseLastOutput \in SseOutputStates
+  /\ lastRehydratedFrom \in OptSessions
+  /\ lastRehydratedKey \in OptPlaceholderKeys
+  /\ lastCapturedToken \in OptOpaqueTokenKinds
+  /\ lastEchoKind \in EchoKinds
+  /\ lastOutcome \in Outcomes
 
 Init ==
   /\ policyMode = "strict"
   /\ orgLocked = TRUE
   /\ orgDisallowOverride \in BOOLEAN
   /\ downgradeAttempted = FALSE
-  /\ vaultSecret = [s \in Sessions |-> "empty"]
-  /\ opaqueToken = [s \in Sessions |-> "none"]
+  /\ vaultState = [s \in Sessions |-> "empty"]
+  /\ vaultKeys = [s \in Sessions |-> {}]
+  /\ opaqueTokState = [s \in Sessions |-> "none"]
+  /\ opaqueTokSet = [s \in Sessions |-> {}]
   /\ reqCount = 0
   /\ reqPhase = "idle"
   /\ reqSession = "none" /\ reqKind = "none" /\ reqDefect = "none"
   /\ reqSecret = "none" /\ reqOpaque = "none"
-  /\ scanDone = FALSE /\ rewrittenClean = FALSE
+  /\ scanDone = FALSE /\ rewrittenClean = FALSE /\ wireHasRawSecret = FALSE
+  /\ opaqueValidated = FALSE /\ resolverInvoked = FALSE /\ resolverChoice = "none"
   /\ upstreamCount = 0 /\ upstreamHasRawSecret = FALSE
-  /\ ssePending = "none" /\ sseOpaquePending = "none"
-  /\ lastRehydratedFrom = "none" /\ lastEchoKind = "none" /\ lastOutcome = "none"
+  /\ ssePending = "none" /\ sseOpaquePending = "none" /\ sseLastOutput = "none"
+  /\ lastRehydratedFrom = "none" /\ lastRehydratedKey = "none"
+  /\ lastCapturedToken = "none" /\ lastEchoKind = "none" /\ lastOutcome = "none"
 
 (* ---- Asynchronous Vault & Org-Policy Lifecycle Actions ---- *)
 
-(* Vault.Purge(s) (vault.go:264; ExternalGatewayProxy.revokeToken -> purgeVaultSessions L594,625):
-   immediately clears both placeholder mappings and captured opaque tokens for session s. *)
-VaultPurgeFor(s) ==
-  /\ Active /\ s \in Sessions
-  /\ (vaultSecret[s] /= "empty" \/ opaqueToken[s] /= "none")
-  /\ vaultSecret' = [vaultSecret EXCEPT ![s] = "empty"]
-  /\ opaqueToken' = [opaqueToken EXCEPT ![s] = "none"]
-  /\ UNCHANGED <<policyVars, reqCount, reqPhase, reqAttrVars, scanVars, upstreamVars, sseVars, resultVars>>
+ClearStepWitnesses ==
+  /\ sseLastOutput' = "none"
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none"
+  /\ lastCapturedToken' = "none" /\ lastEchoKind' = "none" /\ lastOutcome' = "none"
 
-VaultPurge ==
+(* Vault.Purge(s) lock 1 (vault.go:265-270): acquires v.mu, clears placeholder mappings,
+   and releases v.mu BEFORE acquiring v.opaqueTokens.mu (separated to model cross-lock interleaving). *)
+VaultPurgeSecretFor(s) ==
+  /\ Active /\ s \in Sessions
+  /\ vaultState[s] /= "empty"
+  /\ vaultState' = [vaultState EXCEPT ![s] = "empty"]
+  /\ vaultKeys' = [vaultKeys EXCEPT ![s] = {}]
+  /\ ClearStepWitnesses
+  /\ UNCHANGED <<policyVars, opaqueTokState, opaqueTokSet, reqCount, reqPhase, reqAttrVars,
+                 inspectVars, upstreamVars, ssePending, sseOpaquePending>>
+
+VaultPurgeSecret ==
   /\ Active
-  /\ \E s \in Sessions : VaultPurgeFor(s)
+  /\ \E s \in Sessions : VaultPurgeSecretFor(s)
+
+(* Vault.Purge(s) lock 2 (vault.go:271 -> airlock_opaque_tokens.go:173-183): acquires
+   opaqueTokens.mu and clears captured opaque token digests for session s. *)
+VaultPurgeOpaqueFor(s) ==
+  /\ Active /\ s \in Sessions
+  /\ opaqueTokState[s] /= "none"
+  /\ opaqueTokState' = [opaqueTokState EXCEPT ![s] = "none"]
+  /\ opaqueTokSet' = [opaqueTokSet EXCEPT ![s] = {}]
+  /\ ClearStepWitnesses
+  /\ UNCHANGED <<policyVars, vaultState, vaultKeys, reqCount, reqPhase, reqAttrVars,
+                 inspectVars, upstreamVars, ssePending, sseOpaquePending>>
+
+VaultPurgeOpaque ==
+  /\ Active
+  /\ \E s \in Sessions : VaultPurgeOpaqueFor(s)
 
 (* Wall clock advances past SessionTTL (vault.go:346, airlock_opaque_tokens.go:158):
-   placeholder vault and opaqueTokenStore track lastAccessed independently, so either or
-   both can expire for session s. *)
+   placeholder vault and opaqueTokenStore track lastAccessed independently. *)
 VaultExpireFor(s, target) ==
   /\ Active /\ s \in Sessions /\ target \in {"secret", "opaque", "both"}
-  /\ \/ /\ target = "secret" /\ vaultSecret[s] = "live"
-        /\ vaultSecret' = [vaultSecret EXCEPT ![s] = "expired"]
-        /\ opaqueToken' = opaqueToken
-     \/ /\ target = "opaque" /\ opaqueToken[s] = "live"
-        /\ vaultSecret' = vaultSecret
-        /\ opaqueToken' = [opaqueToken EXCEPT ![s] = "expired"]
-     \/ /\ target = "both" /\ vaultSecret[s] = "live" /\ opaqueToken[s] = "live"
-        /\ vaultSecret' = [vaultSecret EXCEPT ![s] = "expired"]
-        /\ opaqueToken' = [opaqueToken EXCEPT ![s] = "expired"]
-  /\ UNCHANGED <<policyVars, reqCount, reqPhase, reqAttrVars, scanVars, upstreamVars, sseVars, resultVars>>
+  /\ \/ /\ target = "secret" /\ vaultState[s] = "live"
+        /\ vaultState' = [vaultState EXCEPT ![s] = "expired"]
+        /\ opaqueTokState' = opaqueTokState
+     \/ /\ target = "opaque" /\ opaqueTokState[s] = "live"
+        /\ vaultState' = vaultState
+        /\ opaqueTokState' = [opaqueTokState EXCEPT ![s] = "expired"]
+     \/ /\ target = "both" /\ vaultState[s] = "live" /\ opaqueTokState[s] = "live"
+        /\ vaultState' = [vaultState EXCEPT ![s] = "expired"]
+        /\ opaqueTokState' = [opaqueTokState EXCEPT ![s] = "expired"]
+  /\ ClearStepWitnesses
+  /\ UNCHANGED <<policyVars, vaultKeys, opaqueTokSet, reqCount, reqPhase, reqAttrVars,
+                 inspectVars, upstreamVars, ssePending, sseOpaquePending>>
 
 VaultExpire ==
   /\ Active
@@ -195,36 +309,44 @@ VaultExpire ==
 (* Vault.SweepExpired() (vault.go:287): evicts all expired placeholder and opaque-token sessions. *)
 VaultSweep ==
   /\ Active
-  /\ \E s \in Sessions : vaultSecret[s] = "expired" \/ opaqueToken[s] = "expired"
-  /\ vaultSecret' = SweepExpiredSecrets(vaultSecret)
-  /\ opaqueToken' = SweepExpiredTokens(opaqueToken)
-  /\ UNCHANGED <<policyVars, reqCount, reqPhase, reqAttrVars, scanVars, upstreamVars, sseVars, resultVars>>
+  /\ \E s \in Sessions : vaultState[s] = "expired" \/ opaqueTokState[s] = "expired"
+  /\ vaultState' = SweepExpiredVaultState(vaultState)
+  /\ vaultKeys' = SweepExpiredVaultKeys(vaultState, vaultKeys)
+  /\ opaqueTokState' = SweepExpiredTokState(opaqueTokState)
+  /\ opaqueTokSet' = SweepExpiredTokSet(opaqueTokState, opaqueTokSet)
+  /\ ClearStepWitnesses
+  /\ UNCHANGED <<policyVars, reqCount, reqPhase, reqAttrVars, inspectVars, upstreamVars,
+                 ssePending, sseOpaquePending>>
 
-(* PolicyEngine.UpdatePersonalConfig / ValidatePersonalPolicyUpdate (org_regex.go:845,1027)
-   and UpdateConfig -> mergePolicyConfigWithLock (policy.go:127): attempting to downgrade
-   below an org-locked Strict floor fails closed and preserves policyMode = "strict". *)
+(* PolicyEngine.UpdatePersonalConfig / ValidatePersonalPolicyUpdate (org_regex.go:842,1026):
+   downgrade below an org-locked Strict floor fails closed and preserves policyMode = "strict". *)
 PolicyDowngradeAttempt ==
-  /\ Active /\ ~downgradeAttempted
+  /\ Active /\ reqPhase = "idle" /\ ~downgradeAttempted
   /\ downgradeAttempted' = TRUE
   /\ policyMode' = IF orgLocked THEN "strict" ELSE "off"
+  /\ ClearStepWitnesses
   /\ UNCHANGED <<orgLocked, orgDisallowOverride, vaultVars, reqCount, reqPhase,
-                 reqAttrVars, scanVars, upstreamVars, sseVars, resultVars>>
+                 reqAttrVars, inspectVars, upstreamVars, ssePending, sseOpaquePending>>
 
-(* ---- Outbound Request Admission & Inspection Pipeline ---- *)
+(* ---- Outbound Request Admission, Inspection & Lock-Released Send Pipeline ---- *)
 
 (* Request enters AirlockRoundTripper.RoundTrip / AirlockHandler.ServeHTTP (airlock_proxy.go:731,910)
-   with server-resolved trusted session s (resolveSessionID ignores client X-Linger-Privacy-Session). *)
+   with server-resolved trusted session s (client X-Linger-Privacy-Session/Decision headers ignored). *)
 RequestArriveWithParams(s, kind, defect, secret, opaque) ==
   /\ reqPhase = "idle" /\ reqCount < MaxRequests
   /\ ValidRequestParams(s, kind, defect, secret, opaque)
+  /\ downgradeAttempted' = FALSE
   /\ reqCount' = reqCount + 1
-  /\ reqPhase' = "boundary_check"
+  /\ reqPhase' = "inspecting"
   /\ reqSession' = s /\ reqKind' = kind /\ reqDefect' = defect
   /\ reqSecret' = secret /\ reqOpaque' = opaque
   /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ ssePending' = "none" /\ sseOpaquePending' = "none"
-  /\ lastRehydratedFrom' = "none" /\ lastEchoKind' = "none" /\ lastOutcome' = "none"
-  /\ UNCHANGED <<policyVars, vaultVars, upstreamVars>>
+  /\ wireHasRawSecret' = (secret /= "none")
+  /\ opaqueValidated' = FALSE /\ resolverInvoked' = FALSE /\ resolverChoice' = "none"
+  /\ ssePending' = "none" /\ sseOpaquePending' = "none" /\ sseLastOutput' = "none"
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none"
+  /\ lastCapturedToken' = "none" /\ lastEchoKind' = "none" /\ lastOutcome' = "none"
+  /\ UNCHANGED <<policyMode, orgLocked, orgDisallowOverride, vaultVars, upstreamVars>>
 
 RequestArrive ==
   /\ reqPhase = "idle" /\ reqCount < MaxRequests
@@ -232,424 +354,476 @@ RequestArrive ==
         defect \in ReqDefects, secret \in ReqSecrets, opaque \in ReqOpaques :
         RequestArriveWithParams(s, kind, defect, secret, opaque)
 
-(* guardHTTPBoundary (airlock_http_boundary.go:420-476) and PrepareServerRequest (L171-225):
-   rejects Upgrade (403, Connection: close), declared Trailer (403, Connection: close),
-   non-POST on inference endpoints (405), framed/non-empty read-only body (403), and
-   Content-Encoding on read-only methods (415) with zero upstream dispatch. *)
+(* Helper clearing active request state on rejection/block/settlement. *)
+ClearRequestToIdle(outcome) ==
+  /\ reqPhase' = "idle"
+  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
+  /\ reqSecret' = "none" /\ reqOpaque' = "none"
+  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE /\ wireHasRawSecret' = FALSE
+  /\ opaqueValidated' = FALSE /\ resolverInvoked' = FALSE /\ resolverChoice' = "none"
+  /\ ssePending' = "none" /\ sseOpaquePending' = "none"
+  /\ lastOutcome' = outcome
+
+(* guardHTTPBoundary (airlock_http_boundary.go:420-476): Upgrade (403), declared Trailer (403),
+   non-POST inference (405), read-only body (403), read-only Content-Encoding (415). *)
 BoundaryRejectTransport ==
-  /\ reqPhase = "boundary_check"
+  /\ reqPhase = "inspecting"
   /\ reqDefect = "boundary_transport"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ lastOutcome' = "rejected_boundary"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, scanVars, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
+  /\ ClearRequestToIdle("rejected_boundary")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
 
-(* guardHTTPBoundary (airlock_http_boundary.go:444,477-484): rejects oversized, malformed,
-   sensitive, or Strict-opaque URL path, query string (>3 percent layers, malformed query
-   data: URI, oversized base64), or request headers (duplicate CT on read-only, disallowed
-   CT params, sensitive/opaque headers) with zero upstream dispatch. *)
+(* guardHTTPBoundary (airlock_http_boundary.go:444,477-485,732,762): sensitive/opaque/oversized
+   URL path, query string, non-skipped request headers, disallowed Content-Type params (403), or
+   read-only duplicate Content-Type (403). *)
 BoundaryRejectMeta ==
-  /\ reqPhase = "boundary_check"
+  /\ reqPhase = "inspecting"
   /\ reqDefect = "boundary_meta"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ lastOutcome' = "rejected_boundary"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, scanVars, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
+  /\ ClearRequestToIdle("rejected_boundary")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
 
-(* guardHTTPBoundary succeeds when no transport or path/query/header boundary defect exists. *)
-BoundaryPass ==
-  /\ reqPhase = "boundary_check"
-  /\ reqDefect \notin {"boundary_transport", "boundary_meta"}
-  /\ reqPhase' = "proto_resolve"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqAttrVars, scanVars, upstreamVars, sseVars, resultVars>>
-
-(* resolveWireProtocol == ProtocolUnknown + isSafeReadOnlyMethod (airlock_proxy.go:749-752,923-926):
-   forwards empty-body read-only request (GET/HEAD/OPTIONS on non-inference path) via
-   clonePassthroughRequest after passing all boundary checks. *)
+(* Safe empty-body read-only pass-through (airlock_proxy.go:749-752,923-926). *)
 ReadOnlyPassthrough ==
-  /\ reqPhase = "proto_resolve"
+  /\ reqPhase = "inspecting"
   /\ reqKind = "readonly"
-  /\ upstreamCount' = upstreamCount + 1
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ lastOutcome' = "passthrough_ok"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, scanVars, upstreamHasRawSecret, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
-
-(* rejectUnsupportedProtocol (airlock_proxy.go:698-728,753-755,927-930): fails closed (403)
-   on non-read-only requests targeting unsupported wire protocols (e.g. Gemini /v1beta/...). *)
-RejectUnsupportedProto ==
-  /\ reqPhase = "proto_resolve"
-  /\ reqKind = "unsupported_proto"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ lastOutcome' = "rejected_proto"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, scanVars, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
-
-(* resolveWireProtocol matches OpenAI Chat, OpenAI Responses, or Anthropic Messages POST. *)
-ProtoResolvedInference ==
-  /\ reqPhase = "proto_resolve"
-  /\ reqKind = "inference"
-  /\ reqPhase' = "framing_decode"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqAttrVars, scanVars, upstreamVars, sseVars, resultVars>>
-
-(* inspectAndRewriteRequest (airlock_proxy.go:335-399): fails closed on Content-Encoding (415),
-   duplicate Content-Type (403 + Connection: close), non-JSON / disallowed-param Content-Type (415),
-   nil body (400), oversized body > maxPayloadBytes (413), or malformed / non-object / trailing /
-   depth>512 JSON (400). *)
-FramingReject ==
-  /\ reqPhase = "framing_decode"
-  /\ reqDefect = "framing_reject"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ lastOutcome' = "rejected_framing"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, scanVars, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
-
-(* inspectAndRewriteRequest (airlock_proxy.go:383) and RoundTrip (L763): rejects undeclared
-   HTTP/1.1 chunked trailers and HTTP/2 trailing headers detected after body drain (403,
-   Connection: close) with zero upstream dispatch (PR #3229 B2). *)
-PostDrainTrailerReject ==
-  /\ reqPhase = "framing_decode"
-  /\ reqDefect = "post_drain_trailer"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ lastOutcome' = "rejected_trailer"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, scanVars, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
-
-(* decodeStrictJSONObject + collectPromptSlots (with shadowed duplicate-key strings, nested JSON,
-   base64/data-URI/ZW/number views, and opaqueTokenStore.has provenance lookup) + HybridDetector
-   + OrgLock + PolicyEngine.Evaluate (airlock_proxy.go:390-450). *)
-DecodeAndScanPass ==
-  /\ reqPhase = "framing_decode"
   /\ reqDefect = "none"
+  /\ upstreamCount' = upstreamCount + 1
+  /\ ClearRequestToIdle("passthrough_ok")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamHasRawSecret, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
+
+(* rejectUnsupportedProtocol (airlock_proxy.go:698-728): 403 on non-read-only unsupported proto. *)
+RejectUnsupportedProto ==
+  /\ reqPhase = "inspecting"
+  /\ reqKind = "unsupported_proto"
+  /\ reqDefect = "none"
+  /\ ClearRequestToIdle("rejected_proto")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
+
+(* inspectAndRewriteRequest framing/decode rejections (airlock_proxy.go:345-399): POST
+   Content-Encoding (415), duplicate CT (403), non-JSON CT (415), nil/malformed JSON (400),
+   oversized body (413). *)
+FramingReject ==
+  /\ reqPhase = "inspecting"
+  /\ reqKind = "inference"
+  /\ reqDefect = "framing_reject"
+  /\ ClearRequestToIdle("rejected_framing")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
+
+(* Early post-drain trailer rejection at airlock_proxy.go:383 BEFORE decode/policy/Vault mutation
+   (403 trailer_not_allowed + Connection: close, Vault untouched even if secret = mutable_med). *)
+EarlyTrailerReject ==
+  /\ reqPhase = "inspecting"
+  /\ reqKind = "inference"
+  /\ reqDefect = "early_trailer"
+  /\ ClearRequestToIdle("rejected_early_trailer")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
+
+(* decodeStrictJSONObject + collectPromptSlots (with opaqueTokenStore.has lazy per-session TTL
+   eviction) + HybridDetector.Detect (observed live via Classifier.Classify, airlock_proxy.go:429). *)
+DecodeAndScanPass ==
+  /\ reqPhase = "inspecting"
+  /\ reqKind = "inference"
+  /\ reqDefect \in {"none", "late_trailer"}
   /\ reqPhase' = "policy_eval"
   /\ scanDone' = TRUE
-  /\ opaqueToken' =
-       IF reqOpaque \in {"tok_self", "tok_other"}
-         THEN CheckOpaqueHas(opaqueToken, reqSession)
-         ELSE opaqueToken
-  /\ UNCHANGED <<policyVars, vaultSecret, reqCount, reqAttrVars, rewrittenClean,
+  /\ opaqueTokState' =
+       IF reqOpaque \in {"tok_self_k1", "tok_self_k2", "tok_other"}
+         THEN CheckOpaqueState(opaqueTokState, reqSession)
+         ELSE opaqueTokState
+  /\ opaqueTokSet' =
+       IF reqOpaque \in {"tok_self_k1", "tok_self_k2", "tok_other"}
+         THEN CheckOpaqueSet(opaqueTokState, opaqueTokSet, reqSession)
+         ELSE opaqueTokSet
+  /\ UNCHANGED <<policyVars, vaultState, vaultKeys, reqCount, reqAttrVars,
+                 rewrittenClean, wireHasRawSecret, opaqueValidated, resolverInvoked, resolverChoice,
                  upstreamVars, sseVars, resultVars>>
 
-(* PolicyEngine.Evaluate -> ActionAllow when zero protected findings exist (policy.go:142). *)
-PolicyAllowClean ==
+(* Authenticated DecisionResolver callback invoked when PolicyEngine.Evaluate returns ActionBlock
+   (airlock_proxy.go:454-458). Records actual invocation and returned owner choice. *)
+PolicyResolveDecisionWithChoice(ch) ==
   /\ reqPhase = "policy_eval"
-  /\ reqSecret = "none"
-  /\ reqPhase' = "strict_opaque_check"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqAttrVars, scanVars, upstreamVars, sseVars, resultVars>>
+  /\ reqSecret = "mutable_high"
+  /\ ~resolverInvoked
+  /\ ch \in ResolverChoices
+  /\ resolverInvoked' = TRUE
+  /\ resolverChoice' = ch
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars,
+                 scanDone, rewrittenClean, wireHasRawSecret, opaqueValidated,
+                 upstreamVars, sseVars, resultVars>>
 
-(* PolicyEngine.Evaluate -> ActionPseudonymize on medium-risk finding in mutable slot:
-   pseudonymizeFilteredSlots (airlock_proxy.go:502) mints session-scoped placeholder in Vault. *)
-PolicyPseudonymizeMedium ==
+PolicyResolveDecision ==
   /\ reqPhase = "policy_eval"
-  /\ reqSecret = "mutable_med"
-  /\ vaultSecret' = [SweepExpiredSecrets(vaultSecret) EXCEPT ![reqSession] = "live"]
-  /\ rewrittenClean' = TRUE
-  /\ reqPhase' = "strict_opaque_check"
-  /\ UNCHANGED <<policyVars, opaqueToken, reqCount, reqAttrVars, scanDone, upstreamVars, sseVars, resultVars>>
+  /\ reqSecret = "mutable_high"
+  /\ ~resolverInvoked
+  /\ \E ch \in ResolverChoices : PolicyResolveDecisionWithChoice(ch)
 
-(* PolicyEngine.Evaluate -> ActionBlock on high/critical finding in Strict mode (policy.go:296)
-   with no DecisionResolver, DecisionAbort, or DecisionFallbackLocal -> 403/428, 0 upstream. *)
+(* PolicyEngine.ApplyDecision (policy.go:228-297): high-risk finding blocked when resolver returns
+   none, abort, or fallback_local (403/428, 0 upstream, Vault untouched). *)
 PolicyBlockHighRisk ==
   /\ reqPhase = "policy_eval"
   /\ reqSecret = "mutable_high"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ lastOutcome' = "blocked_policy"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
+  /\ resolverInvoked
+  /\ resolverChoice \in {"none", "abort", "fallback_local"}
+  /\ ClearRequestToIdle("blocked_policy")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
 
-(* PolicyEngine.ApplyDecision (policy.go:237-263): when org policy sets DisallowCloudOverride,
-   an owner DecisionPseudonymizeAndSend attempt is rejected fail-closed -> ActionBlock. *)
+(* PolicyEngine.ApplyDecision (policy.go:237-263): org DisallowCloudOverride rejects owner
+   override_mask attempt fail-closed (403 org_cloud_override_disallowed, Vault untouched). *)
 PolicyOrgRejectOverride ==
   /\ reqPhase = "policy_eval"
   /\ reqSecret = "mutable_high"
+  /\ resolverInvoked
+  /\ resolverChoice = "override_mask"
   /\ orgDisallowOverride
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ lastOutcome' = "blocked_org_override"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
+  /\ ClearRequestToIdle("blocked_org_override")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
 
-(* Authenticated DecisionResolver selects DecisionPseudonymizeAndSend when ~orgDisallowOverride
-   (airlock_proxy.go:454-496, policy.go:265-272; client X-Linger-Privacy-Decision header ignored):
-   masks the high-risk secret in mutable slot into reqSession's Vault before dispatch. *)
-PolicyOwnerOverrideMask ==
-  /\ reqPhase = "policy_eval"
-  /\ reqSecret = "mutable_high"
-  /\ ~orgDisallowOverride
-  /\ vaultSecret' = [SweepExpiredSecrets(vaultSecret) EXCEPT ![reqSession] = "live"]
-  /\ rewrittenClean' = TRUE
-  /\ reqPhase' = "strict_opaque_check"
-  /\ UNCHANGED <<policyVars, opaqueToken, reqCount, reqAttrVars, scanDone, upstreamVars, sseVars, resultVars>>
-
-(* Unrewritable-slot fail-closed guard (airlock_proxy.go:493-499): whenever a detected finding
-   resides in a read-only / decoded slot (slot.set == nil, e.g. decoded base64, data: URI, or
-   immutable metadata), ActionPseudonymize upgrades to ActionBlock BEFORE mutating Vault. *)
+(* Unrewritable-slot fail-closed upgrade (airlock_proxy.go:493-499): active finding in a
+   read-only slot (slot.set == nil) upgrades ActionPseudonymize to ActionBlock BEFORE Vault mint. *)
 PolicyBlockUnrewritable ==
   /\ reqPhase = "policy_eval"
   /\ reqSecret = "unrewritable"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ lastOutcome' = "blocked_unrewritable"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
+  /\ ClearRequestToIdle("blocked_unrewritable")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
 
-(* findOpaqueMultimodalField (airlock_proxy.go:504-513): in Strict mode, blocks opaque
-   multimodal payloads, binary base64, image_generation_call.result, strict opaque data: URIs,
-   oversized base64 (>2 MiB or >256 candidates), nested JSON depth >4, and encoding depth >4. *)
+(* Policy allows or masks (L502) and then Strict findOpaqueMultimodalField (L505) rejects an
+   opaque multimodal payload (403, 0 upstream). Mirrors L502 running before L505: if mutable_med
+   or approved mutable_high was present, its placeholder is minted into reqSession's Vault. *)
 StrictRejectOpaquePayload ==
-  /\ reqPhase = "strict_opaque_check"
+  /\ reqPhase = "policy_eval"
   /\ policyMode = "strict"
   /\ reqOpaque = "opaque_payload"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ lastOutcome' = "rejected_opaque"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
+  /\ reqSecret \in {"none", "mutable_med", "mutable_high"}
+  /\ (reqSecret = "mutable_high" =>
+        (resolverInvoked /\ resolverChoice = "override_mask" /\ ~orgDisallowOverride))
+  /\ IF reqSecret \in {"mutable_med", "mutable_high"}
+       THEN /\ vaultState' = [SweepExpiredVaultState(vaultState) EXCEPT ![reqSession] = "live"]
+            /\ vaultKeys' = [SweepExpiredVaultKeys(vaultState, vaultKeys)
+                               EXCEPT ![reqSession] = @ \cup {SecretKeyFor(reqSecret)}]
+       ELSE UNCHANGED <<vaultState, vaultKeys>>
+  /\ ClearRequestToIdle("rejected_opaque")
+  /\ UNCHANGED <<policyVars, opaqueTokState, opaqueTokSet, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
 
-(* findOpaqueMultimodalField -> checkOpaqueTokensOnMap (airlock_strict_opaque_tree.go:408):
-   in Strict mode, blocks forged, cross-session (tok_other), purged, expired, or uncommitted
-   opaque reasoning tokens (redacted_thinking.data, encrypted_content, signature, etc.). *)
+(* Strict checkOpaqueTokensOnMap (airlock_strict_opaque_tree.go:408) rejects forged, wrong-kind,
+   cross-session, purged, expired, or uncommitted opaque reasoning token (403, 0 upstream). *)
 StrictRejectUntrustedToken ==
-  /\ reqPhase = "strict_opaque_check"
+  /\ reqPhase = "policy_eval"
   /\ policyMode = "strict"
-  /\ (reqOpaque = "tok_other" \/ (reqOpaque = "tok_self" /\ opaqueToken[reqSession] /= "live"))
-  /\ opaqueToken' = CheckOpaqueHas(opaqueToken, reqSession)
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ lastOutcome' = "rejected_untrusted_token"
-  /\ UNCHANGED <<policyVars, vaultSecret, reqCount, upstreamVars, sseVars,
-                 lastRehydratedFrom, lastEchoKind>>
+  /\ reqOpaque \in {"tok_self_k1", "tok_self_k2", "tok_other"}
+  /\ ~StrictOpaqueAllowed(reqSession, reqOpaque, opaqueTokState, opaqueTokSet)
+  /\ reqSecret \in {"none", "mutable_med", "mutable_high"}
+  /\ (reqSecret = "mutable_high" =>
+        (resolverInvoked /\ resolverChoice = "override_mask" /\ ~orgDisallowOverride))
+  /\ IF reqSecret \in {"mutable_med", "mutable_high"}
+       THEN /\ vaultState' = [SweepExpiredVaultState(vaultState) EXCEPT ![reqSession] = "live"]
+            /\ vaultKeys' = [SweepExpiredVaultKeys(vaultState, vaultKeys)
+                               EXCEPT ![reqSession] = @ \cup {SecretKeyFor(reqSecret)}]
+       ELSE UNCHANGED <<vaultState, vaultKeys>>
+  /\ opaqueTokState' = CheckOpaqueState(opaqueTokState, reqSession)
+  /\ opaqueTokSet' = CheckOpaqueSet(opaqueTokState, opaqueTokSet, reqSession)
+  /\ ClearRequestToIdle("rejected_untrusted_token")
+  /\ UNCHANGED <<policyVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
 
-(* sanitizeNonStrictDataURIs + encodeCanonicalJSON + cloneRewrittenRequest + next.RoundTrip
-   (airlock_proxy.go:510-523,788): dispatches canonical rewritten bytes upstream only after
-   passing framing, scan, masking, and Strict opaque/token provenance checks. *)
-StrictPassAndDispatch ==
-  /\ reqPhase = "strict_opaque_check"
-  /\ scanDone
-  /\ (reqSecret /= "none" => rewrittenClean)
-  /\ (policyMode = "strict" =>
-        (reqOpaque = "none" \/ (reqOpaque = "tok_self" /\ opaqueToken[reqSession] = "live")))
+(* inspectAndRewriteRequest succeeds for clean request (L504-523), releases opaqueTokens.mu,
+   and enters ready_to_send BEFORE late-trailer check (L763) and next.RoundTrip (L790). *)
+InspectAllowClean ==
+  /\ reqPhase = "policy_eval"
+  /\ reqSecret = "none"
+  /\ (policyMode = "strict" => StrictOpaqueAllowed(reqSession, reqOpaque, opaqueTokState, opaqueTokSet))
+  /\ reqPhase' = "ready_to_send"
+  /\ opaqueValidated' = TRUE
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqAttrVars,
+                 scanDone, rewrittenClean, wireHasRawSecret, resolverInvoked, resolverChoice,
+                 upstreamVars, sseVars, resultVars>>
+
+(* inspectAndRewriteRequest pseudonymizes medium-risk finding (L502), passes Strict check (L505),
+   encodes canonical JSON (L517), releases locks, and enters ready_to_send. *)
+InspectPseudonymizeMedium ==
+  /\ reqPhase = "policy_eval"
+  /\ reqSecret = "mutable_med"
+  /\ (policyMode = "strict" => StrictOpaqueAllowed(reqSession, reqOpaque, opaqueTokState, opaqueTokSet))
+  /\ vaultState' = [SweepExpiredVaultState(vaultState) EXCEPT ![reqSession] = "live"]
+  /\ vaultKeys' = [SweepExpiredVaultKeys(vaultState, vaultKeys)
+                     EXCEPT ![reqSession] = @ \cup {"email_1"}]
+  /\ rewrittenClean' = TRUE
+  /\ wireHasRawSecret' = FALSE
+  /\ opaqueValidated' = TRUE
+  /\ reqPhase' = "ready_to_send"
+  /\ UNCHANGED <<policyVars, opaqueTokState, opaqueTokSet, reqCount, reqAttrVars,
+                 scanDone, resolverInvoked, resolverChoice, upstreamVars, sseVars, resultVars>>
+
+(* inspectAndRewriteRequest masks high-risk finding ONLY after affirmative owner override_mask
+   from authenticated DecisionResolver with ~orgDisallowOverride (L457-523), then enters ready_to_send. *)
+InspectOwnerOverrideMask ==
+  /\ reqPhase = "policy_eval"
+  /\ reqSecret = "mutable_high"
+  /\ resolverInvoked
+  /\ resolverChoice = "override_mask"
+  /\ ~orgDisallowOverride
+  /\ (policyMode = "strict" => StrictOpaqueAllowed(reqSession, reqOpaque, opaqueTokState, opaqueTokSet))
+  /\ vaultState' = [SweepExpiredVaultState(vaultState) EXCEPT ![reqSession] = "live"]
+  /\ vaultKeys' = [SweepExpiredVaultKeys(vaultState, vaultKeys)
+                     EXCEPT ![reqSession] = @ \cup {"secret_1"}]
+  /\ rewrittenClean' = TRUE
+  /\ wireHasRawSecret' = FALSE
+  /\ opaqueValidated' = TRUE
+  /\ reqPhase' = "ready_to_send"
+  /\ UNCHANGED <<policyVars, opaqueTokState, opaqueTokSet, reqCount, reqAttrVars,
+                 scanDone, resolverInvoked, resolverChoice, upstreamVars, sseVars, resultVars>>
+
+(* Late post-inspection trailer rejection at airlock_proxy.go:763 (after shallow copy missed
+   late origReq.Trailer allocation or inbound H2 trailer arrived after inspectAndRewriteRequest):
+   rejects 403 trailer_not_allowed + Connection: close with 0 upstream dispatch, preserving any
+   Vault placeholder already minted by L502. *)
+LateTrailerReject ==
+  /\ reqPhase = "ready_to_send"
+  /\ reqDefect = "late_trailer"
+  /\ ClearRequestToIdle("rejected_late_trailer")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput,
+                 lastRehydratedFrom, lastRehydratedKey, lastCapturedToken, lastEchoKind>>
+
+(* cloneRewrittenRequest + next.RoundTrip (airlock_proxy.go:788-790): sends already-encoded wire
+   bytes upstream with NO phantom re-checks of scanDone, rewrittenClean, or opaqueTokenStore. *)
+DispatchUpstream ==
+  /\ reqPhase = "ready_to_send"
+  /\ reqDefect /= "late_trailer"
   /\ reqPhase' = "upstream_inflight"
   /\ upstreamCount' = upstreamCount + 1
-  /\ upstreamHasRawSecret' = (upstreamHasRawSecret \/ (reqSecret /= "none" /\ ~rewrittenClean))
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqAttrVars, scanVars, sseVars, resultVars>>
+  /\ upstreamHasRawSecret' = (upstreamHasRawSecret \/ wireHasRawSecret)
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqAttrVars, inspectVars, sseVars, resultVars>>
 
 (* ---- Inbound Upstream Response, Token Capture & Rehydration ---- *)
 
-(* Upstream transport error or non-2xx HTTP status (airlock_proxy.go:788-806,1063,1136):
-   never captures opaque tokens from error responses. *)
-UpstreamError ==
-  /\ reqPhase = "upstream_inflight"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ lastRehydratedFrom' = "none" /\ lastEchoKind' = "none" /\ lastOutcome' = "upstream_error"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseVars>>
+(* Transport error or non-2xx JSON response (airlock_proxy.go:790-809,862-867):
+   NEVER captures opaque tokens; non-2xx JSON with live reqSession Vault MAY rehydrate
+   strictly reqSession's own minted placeholder keys (never cross-session/expired/forged). *)
+UpstreamNon2xxWithEcho(echoKey) ==
+  /\ reqPhase = "upstream_inflight" /\ echoKey \in EchoPlaceholderKeys
+  /\ IF echoKey \in PlaceholderKeys /\ vaultState[reqSession] = "live" /\ echoKey \in vaultKeys[reqSession]
+       THEN /\ lastRehydratedFrom' = reqSession
+            /\ lastRehydratedKey' = echoKey
+            /\ lastEchoKind' = "self"
+            /\ ClearRequestToIdle("upstream_error_rehydrated")
+       ELSE /\ lastRehydratedFrom' = "none"
+            /\ lastRehydratedKey' = "none"
+            /\ lastEchoKind' = IF echoKey = "none" THEN "none"
+                               ELSE IF echoKey = "unknown" THEN "forged"
+                               ELSE "self"
+            /\ ClearRequestToIdle("upstream_error")
+  /\ lastCapturedToken' = "none"
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput>>
 
-(* Oversized 2xx JSON response (> maxPayloadBytes, airlock_proxy.go:847-856): streams raw
-   bytes through without buffering OOM, opaque token capture, or placeholder rehydration. *)
+UpstreamNon2xx ==
+  /\ reqPhase = "upstream_inflight"
+  /\ \E echoKey \in EchoPlaceholderKeys : UpstreamNon2xxWithEcho(echoKey)
+
+(* Oversized 2xx JSON response (> maxPayloadBytes, airlock_proxy.go:849-858): streams raw bytes
+   through without opaque token capture or placeholder rehydration. *)
 UpstreamJsonOversized ==
   /\ reqPhase = "upstream_inflight"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ lastRehydratedFrom' = "none" /\ lastEchoKind' = "none" /\ lastOutcome' = "resp_json_oversized"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseVars>>
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none"
+  /\ lastCapturedToken' = "none" /\ lastEchoKind' = "none"
+  /\ ClearRequestToIdle("resp_json_oversized")
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars, sseLastOutput>>
 
-(* 2xx JSON response with no placeholder echoed (airlock_proxy.go:858-870): optionally
-   captures an upstream opaque reasoning token into reqSession's opaqueTokenStore. *)
-UpstreamJsonCleanWithCapture(capTok) ==
-  /\ reqPhase = "upstream_inflight" /\ capTok \in BOOLEAN
-  /\ opaqueToken' =
-       IF capTok
-         THEN [SweepExpiredTokens(opaqueToken) EXCEPT ![reqSession] = "live"]
-         ELSE opaqueToken
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ lastRehydratedFrom' = "none" /\ lastEchoKind' = "none" /\ lastOutcome' = "resp_json_clean"
-  /\ UNCHANGED <<policyVars, vaultSecret, reqCount, upstreamVars, sseVars>>
-
-UpstreamJsonClean ==
+(* 2xx JSON response (airlock_proxy.go:859-870): optionally captures opaque token kind k1 or k2
+   into reqSession's opaqueTokenStore and rehydrates echoKey strictly from reqSession's live Vault. *)
+UpstreamJsonResponseWith(echoKey, capKind) ==
   /\ reqPhase = "upstream_inflight"
-  /\ \E capTok \in BOOLEAN : UpstreamJsonCleanWithCapture(capTok)
-
-(* 2xx JSON response echoing a placeholder belonging to reqSession (airlock_proxy.go:631-668):
-   restores reqSession's raw secret IFF vaultSecret[reqSession] = "live"; if purged or expired
-   while upstream was in flight, leaves the placeholder verbatim opaque. *)
-UpstreamJsonEchoSelfWithCapture(capTok) ==
-  /\ reqPhase = "upstream_inflight" /\ capTok \in BOOLEAN
-  /\ opaqueToken' =
-       IF capTok
-         THEN [SweepExpiredTokens(opaqueToken) EXCEPT ![reqSession] = "live"]
-         ELSE opaqueToken
-  /\ IF vaultSecret[reqSession] = "live"
+  /\ echoKey \in EchoPlaceholderKeys /\ capKind \in OptOpaqueTokenKinds
+  /\ IF capKind /= "none"
+       THEN /\ opaqueTokState' = [SweepExpiredTokState(opaqueTokState) EXCEPT ![reqSession] = "live"]
+            /\ opaqueTokSet' = [SweepExpiredTokSet(opaqueTokState, opaqueTokSet)
+                                  EXCEPT ![reqSession] = @ \cup {capKind}]
+            /\ lastCapturedToken' = capKind
+       ELSE /\ opaqueTokState' = opaqueTokState
+            /\ opaqueTokSet' = opaqueTokSet
+            /\ lastCapturedToken' = "none"
+  /\ IF echoKey = "none"
+       THEN /\ lastRehydratedFrom' = "none"
+            /\ lastRehydratedKey' = "none"
+            /\ lastEchoKind' = "none"
+            /\ ClearRequestToIdle("resp_json_clean")
+       ELSE IF echoKey \in PlaceholderKeys /\ vaultState[reqSession] = "live" /\ echoKey \in vaultKeys[reqSession]
        THEN /\ lastRehydratedFrom' = reqSession
-            /\ lastOutcome' = "resp_json_rehydrated"
+            /\ lastRehydratedKey' = echoKey
+            /\ lastEchoKind' = "self"
+            /\ ClearRequestToIdle("resp_json_rehydrated")
        ELSE /\ lastRehydratedFrom' = "none"
-            /\ lastOutcome' = "resp_json_opaque"
-  /\ lastEchoKind' = "self"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ UNCHANGED <<policyVars, vaultSecret, reqCount, upstreamVars, sseVars>>
+            /\ lastRehydratedKey' = "none"
+            /\ lastEchoKind' = IF echoKey = "unknown" THEN "forged" ELSE "self"
+            /\ ClearRequestToIdle("resp_json_opaque")
+  /\ UNCHANGED <<policyVars, vaultState, vaultKeys, reqCount, upstreamVars, sseLastOutput>>
 
-UpstreamJsonEchoSelf ==
+UpstreamJsonResponse ==
   /\ reqPhase = "upstream_inflight"
-  /\ \E capTok \in BOOLEAN : UpstreamJsonEchoSelfWithCapture(capTok)
+  /\ \E echoKey \in EchoPlaceholderKeys, capKind \in OptOpaqueTokenKinds :
+        UpstreamJsonResponseWith(echoKey, capKind)
 
-(* 2xx JSON response echoing a forged, unknown, or other-session placeholder: Vault.Lookup
-   scopes strictly to reqSession, so unknown/cross-session tokens ALWAYS remain opaque. *)
-UpstreamJsonEchoForgedWithCapture(capTok) ==
-  /\ reqPhase = "upstream_inflight" /\ capTok \in BOOLEAN
-  /\ opaqueToken' =
-       IF capTok
-         THEN [SweepExpiredTokens(opaqueToken) EXCEPT ![reqSession] = "live"]
-         ELSE opaqueToken
-  /\ lastRehydratedFrom' = "none"
-  /\ lastEchoKind' = "forged"
-  /\ lastOutcome' = "resp_json_opaque"
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ UNCHANGED <<policyVars, vaultSecret, reqCount, upstreamVars, sseVars>>
-
-UpstreamJsonEchoForged ==
-  /\ reqPhase = "upstream_inflight"
-  /\ \E capTok \in BOOLEAN : UpstreamJsonEchoForgedWithCapture(capTok)
-
-(* Upstream returns 2xx text/event-stream (airlock_proxy.go:808-839,1059-1075). *)
+(* Upstream returns 2xx text/event-stream (airlock_proxy.go:808-839,1059-1075).
+   Outbound inspection attributes are settled and cleared upon entering inbound streaming
+   (only reqSession remains active for Vault rehydration and opaqueTokenStore capture). *)
 UpstreamSseStart ==
   /\ reqPhase = "upstream_inflight"
   /\ reqPhase' = "sse_streaming"
-  /\ ssePending' = "none" /\ sseOpaquePending' = "none"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqAttrVars, scanVars, upstreamVars, resultVars>>
+  /\ reqKind' = "none" /\ reqDefect' = "none" /\ reqSecret' = "none" /\ reqOpaque' = "none"
+  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE /\ wireHasRawSecret' = FALSE
+  /\ opaqueValidated' = FALSE /\ resolverInvoked' = FALSE /\ resolverChoice' = "none"
+  /\ ssePending' = "none" /\ sseOpaquePending' = "none" /\ sseLastOutput' = "none"
+  /\ lastCapturedToken' = "none"
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqSession, upstreamVars,
+                 lastRehydratedFrom, lastRehydratedKey, lastEchoKind, lastOutcome>>
 
-(* StreamRehydrator.Process (stream_rehydrator.go:71-130): while reqSession holds a live Vault
-   session, holds an incomplete trailing placeholder prefix (e.g. "{{EMAIL_") in pending. *)
+(* StreamRehydrator.Process (stream_rehydrator.go:71-130): while reqSession has a live Vault,
+   retains incomplete trailing placeholder prefix (e.g. "{{EMAIL_") without emitting it yet. *)
 SseChunkPartialPlaceholder ==
   /\ reqPhase = "sse_streaming"
   /\ ssePending = "none"
-  /\ vaultSecret[reqSession] = "live"
+  /\ vaultState[reqSession] = "live"
   /\ ssePending' = "partial"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars, scanVars, upstreamVars,
-                 sseOpaquePending, resultVars>>
+  /\ sseLastOutput' = "prefix_held"
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none"
+  /\ lastCapturedToken' = "none" /\ lastEchoKind' = "none"
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars, inspectVars, upstreamVars,
+                 sseOpaquePending, lastOutcome>>
 
-(* StreamRehydrator.Process (stream_rehydrator.go:71-125): completes a buffered placeholder
-   across chunk boundaries. Restores reqSession's secret IFF isSelf /\ vaultSecret[reqSession] = "live";
-   if forged or if VaultPurge/VaultExpire ran mid-stream, emits the literal placeholder opaque. *)
-SseChunkCompletePlaceholderWithKind(isSelf) ==
+(* StreamRehydrator.Process (stream_rehydrator.go:71-125): completes buffered placeholder across
+   chunk boundary. Rehydrates strictly IFF echoKey is in reqSession's live Vault; otherwise emits
+   literal placeholder text opaque. *)
+SseChunkCompletePlaceholderWith(echoKey) ==
   /\ reqPhase = "sse_streaming"
   /\ ssePending = "partial"
-  /\ isSelf \in BOOLEAN
+  /\ echoKey \in {"email_1", "secret_1", "unknown"}
   /\ ssePending' = "none"
-  /\ lastEchoKind' = IF isSelf THEN "self" ELSE "forged"
-  /\ lastRehydratedFrom' =
-       IF isSelf /\ vaultSecret[reqSession] = "live" THEN reqSession ELSE "none"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars, scanVars, upstreamVars,
+  /\ lastCapturedToken' = "none"
+  /\ IF echoKey \in PlaceholderKeys /\ vaultState[reqSession] = "live" /\ echoKey \in vaultKeys[reqSession]
+       THEN /\ lastRehydratedFrom' = reqSession
+            /\ lastRehydratedKey' = echoKey
+            /\ lastEchoKind' = "self"
+            /\ sseLastOutput' = "rehydrated"
+       ELSE /\ lastRehydratedFrom' = "none"
+            /\ lastRehydratedKey' = "none"
+            /\ lastEchoKind' = IF echoKey = "unknown" THEN "forged" ELSE "self"
+            /\ sseLastOutput' = "literal_placeholder"
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars, inspectVars, upstreamVars,
                  sseOpaquePending, lastOutcome>>
 
 SseChunkCompletePlaceholder ==
   /\ reqPhase = "sse_streaming"
   /\ ssePending = "partial"
-  /\ \E isSelf \in BOOLEAN : SseChunkCompletePlaceholderWithKind(isSelf)
+  /\ \E echoKey \in {"email_1", "secret_1", "unknown"} : SseChunkCompletePlaceholderWith(echoKey)
 
-(* opaqueTokenSSEObserver.processAnthropicFrame (airlock_opaque_tokens.go:667-710):
-   content_block_start / signature_delta buffers an opaque token without recording it yet. *)
+(* OpenAI Chat/Responses SSE direct opaque token capture (airlock_opaque_tokens.go:657-664,737-749):
+   records k1 directly on event dispatch without Anthropic block-stop staging. *)
+SseOpaqueDirectCapture ==
+  /\ reqPhase = "sse_streaming"
+  /\ opaqueTokState' = [SweepExpiredTokState(opaqueTokState) EXCEPT ![reqSession] = "live"]
+  /\ opaqueTokSet' = [SweepExpiredTokSet(opaqueTokState, opaqueTokSet)
+                        EXCEPT ![reqSession] = @ \cup {"k1"}]
+  /\ lastCapturedToken' = "k1"
+  /\ sseLastOutput' = "none"
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none" /\ lastEchoKind' = "none"
+  /\ UNCHANGED <<policyVars, vaultState, vaultKeys, reqCount, reqPhase, reqAttrVars, inspectVars,
+                 upstreamVars, ssePending, sseOpaquePending, lastOutcome>>
+
+(* Anthropic SSE incremental opaque token buffering (airlock_opaque_tokens.go:667-710):
+   content_block_start / signature_delta stages k2 without recording it yet. *)
 SseOpaqueDeltaBuffer ==
   /\ reqPhase = "sse_streaming"
   /\ sseOpaquePending = "none"
   /\ sseOpaquePending' = "buffered"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars, scanVars, upstreamVars,
-                 ssePending, resultVars>>
+  /\ sseLastOutput' = "none"
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none"
+  /\ lastCapturedToken' = "none" /\ lastEchoKind' = "none"
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars, inspectVars, upstreamVars,
+                 ssePending, lastOutcome>>
 
-(* opaqueTokenSSEObserver.markBlockTainted / taintActiveBlocks (airlock_opaque_tokens.go:783,885):
-   oversized SSE line/event or signature accumulation limit taints the pending block. *)
+(* opaqueTokenSSEObserver.markBlockTainted / taintActiveBlocks (airlock_opaque_tokens.go:783,885). *)
 SseOpaqueBlockTaint ==
   /\ reqPhase = "sse_streaming"
   /\ sseOpaquePending = "buffered"
   /\ sseOpaquePending' = "tainted"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars, scanVars, upstreamVars,
-                 ssePending, resultVars>>
+  /\ sseLastOutput' = "none"
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none"
+  /\ lastCapturedToken' = "none" /\ lastEchoKind' = "none"
+  /\ UNCHANGED <<policyVars, vaultVars, reqCount, reqPhase, reqAttrVars, inspectVars, upstreamVars,
+                 ssePending, lastOutcome>>
 
 (* opaqueTokenSSEObserver.commitBlockIndex (airlock_opaque_tokens.go:902-925):
-   content_block_stop records buffered token into reqSession's opaqueTokenStore ONLY if untainted;
-   tainted blocks are discarded without mutating opaqueTokenStore. *)
+   content_block_stop records k2 ONLY if untainted; tainted blocks are discarded. *)
 SseOpaqueBlockStopCommit ==
   /\ reqPhase = "sse_streaming"
   /\ sseOpaquePending \in {"buffered", "tainted"}
-  /\ opaqueToken' =
-       IF sseOpaquePending = "buffered"
-         THEN [SweepExpiredTokens(opaqueToken) EXCEPT ![reqSession] = "live"]
-         ELSE opaqueToken
+  /\ IF sseOpaquePending = "buffered"
+       THEN /\ opaqueTokState' = [SweepExpiredTokState(opaqueTokState) EXCEPT ![reqSession] = "live"]
+            /\ opaqueTokSet' = [SweepExpiredTokSet(opaqueTokState, opaqueTokSet)
+                                  EXCEPT ![reqSession] = @ \cup {"k2"}]
+            /\ lastCapturedToken' = "k2"
+       ELSE /\ opaqueTokState' = opaqueTokState
+            /\ opaqueTokSet' = opaqueTokSet
+            /\ lastCapturedToken' = "none"
   /\ sseOpaquePending' = "none"
-  /\ UNCHANGED <<policyVars, vaultSecret, reqCount, reqPhase, reqAttrVars, scanVars, upstreamVars,
-                 ssePending, resultVars>>
+  /\ sseLastOutput' = "none"
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none" /\ lastEchoKind' = "none"
+  /\ UNCHANGED <<policyVars, vaultState, vaultKeys, reqCount, reqPhase, reqAttrVars, inspectVars,
+                 upstreamVars, ssePending, lastOutcome>>
 
 (* SSERehydrator.Flush + opaqueTokenSSEObserver.Finish (stream_rehydrator.go:142,423;
-   airlock_opaque_tokens.go:526): flushes any partial placeholder prefix verbatim (never
-   rehydrating) and discards any uncommitted opaque block without recording it. *)
-SseFinishWithEOF(cleanEOF) ==
-  /\ reqPhase = "sse_streaming" /\ cleanEOF \in BOOLEAN
-  /\ reqPhase' = "idle"
-  /\ reqSession' = "none" /\ reqKind' = "none" /\ reqDefect' = "none"
-  /\ reqSecret' = "none" /\ reqOpaque' = "none"
-  /\ scanDone' = FALSE /\ rewrittenClean' = FALSE
-  /\ ssePending' = "none" /\ sseOpaquePending' = "none"
-  /\ lastRehydratedFrom' = "none" /\ lastEchoKind' = "none"
-  /\ lastOutcome' = IF cleanEOF THEN "resp_sse_done" ELSE "resp_sse_aborted"
-  /\ UNCHANGED <<policyVars, vaultVars, reqCount, upstreamVars>>
+   airlock_opaque_tokens.go:526-541):
+   - On cleanEOF: flushes any partial placeholder prefix verbatim ("flushed_literal", never
+     rehydrated), optionally dispatches a trailing complete OpenAI SSE event (flushDirectTok
+     -> captures k1), and ALWAYS discards uncommitted Anthropic incremental blocks (never k2).
+   - On abort (~cleanEOF): captures zero tokens and discards pending blocks. *)
+SseFinishWith(cleanEOF, flushDirectTok) ==
+  /\ reqPhase = "sse_streaming"
+  /\ cleanEOF \in BOOLEAN /\ flushDirectTok \in BOOLEAN
+  /\ (flushDirectTok => cleanEOF)
+  /\ IF flushDirectTok
+       THEN /\ opaqueTokState' = [SweepExpiredTokState(opaqueTokState) EXCEPT ![reqSession] = "live"]
+            /\ opaqueTokSet' = [SweepExpiredTokSet(opaqueTokState, opaqueTokSet)
+                                  EXCEPT ![reqSession] = @ \cup {"k1"}]
+            /\ lastCapturedToken' = "k1"
+       ELSE /\ opaqueTokState' = opaqueTokState
+            /\ opaqueTokSet' = opaqueTokSet
+            /\ lastCapturedToken' = "none"
+  /\ sseLastOutput' = IF cleanEOF /\ ssePending = "partial" THEN "flushed_literal" ELSE "none"
+  /\ lastRehydratedFrom' = "none" /\ lastRehydratedKey' = "none" /\ lastEchoKind' = "none"
+  /\ ClearRequestToIdle(IF cleanEOF THEN "resp_sse_done" ELSE "resp_sse_aborted")
+  /\ UNCHANGED <<policyVars, vaultState, vaultKeys, reqCount, upstreamVars>>
 
 SseFinish ==
   /\ reqPhase = "sse_streaming"
-  /\ \E cleanEOF \in BOOLEAN : SseFinishWithEOF(cleanEOF)
+  /\ \E cleanEOF \in BOOLEAN, flushDirectTok \in BOOLEAN : SseFinishWith(cleanEOF, flushDirectTok)
 
-(* Settled idle state: no request is wedged in inspection, upstream, or SSE streaming phases. *)
+(* Settled idle state: no request is wedged in inspection, ready_to_send, upstream, or SSE phases. *)
 Quiescent ==
   /\ reqPhase = "idle"
   /\ UNCHANGED vars
 
 Next ==
-  \/ VaultPurge \/ VaultExpire \/ VaultSweep \/ PolicyDowngradeAttempt
+  \/ VaultPurgeSecret \/ VaultPurgeOpaque \/ VaultExpire \/ VaultSweep \/ PolicyDowngradeAttempt
   \/ RequestArrive
-  \/ BoundaryRejectTransport \/ BoundaryRejectMeta \/ BoundaryPass
-  \/ ReadOnlyPassthrough \/ RejectUnsupportedProto \/ ProtoResolvedInference
-  \/ FramingReject \/ PostDrainTrailerReject \/ DecodeAndScanPass
-  \/ PolicyAllowClean \/ PolicyPseudonymizeMedium \/ PolicyBlockHighRisk
-  \/ PolicyOrgRejectOverride \/ PolicyOwnerOverrideMask \/ PolicyBlockUnrewritable
-  \/ StrictRejectOpaquePayload \/ StrictRejectUntrustedToken \/ StrictPassAndDispatch
-  \/ UpstreamError \/ UpstreamJsonOversized
-  \/ UpstreamJsonClean \/ UpstreamJsonEchoSelf \/ UpstreamJsonEchoForged \/ UpstreamSseStart
+  \/ BoundaryRejectTransport \/ BoundaryRejectMeta
+  \/ ReadOnlyPassthrough \/ RejectUnsupportedProto
+  \/ FramingReject \/ EarlyTrailerReject \/ DecodeAndScanPass
+  \/ PolicyResolveDecision \/ PolicyBlockHighRisk \/ PolicyOrgRejectOverride \/ PolicyBlockUnrewritable
+  \/ StrictRejectOpaquePayload \/ StrictRejectUntrustedToken
+  \/ InspectAllowClean \/ InspectPseudonymizeMedium \/ InspectOwnerOverrideMask
+  \/ LateTrailerReject \/ DispatchUpstream
+  \/ UpstreamNon2xx \/ UpstreamJsonOversized \/ UpstreamJsonResponse \/ UpstreamSseStart
   \/ SseChunkPartialPlaceholder \/ SseChunkCompletePlaceholder
-  \/ SseOpaqueDeltaBuffer \/ SseOpaqueBlockTaint \/ SseOpaqueBlockStopCommit \/ SseFinish
+  \/ SseOpaqueDirectCapture \/ SseOpaqueDeltaBuffer \/ SseOpaqueBlockTaint
+  \/ SseOpaqueBlockStopCommit \/ SseFinish
   \/ Quiescent
 
 Spec == Init /\ [][Next]_vars
@@ -657,60 +831,92 @@ Spec == Init /\ [][Next]_vars
 (* ---- Safety Properties & Invariants ---- *)
 
 (* 1. Every upstream dispatch completes the full Strict gate:
-      - Inference dispatches MUST pass boundary, framing, post-drain trailer, decode/scan,
-        policy evaluation, and Strict opaque/token provenance checks.
-      - Read-only pass-through MUST pass boundary checks with zero defect.
-      - Unsupported protocols, defect requests, unrewritable slots, and unverified opaque
-        payloads NEVER increment upstreamCount. *)
+      - Entering ready_to_send validates Strict opaque multimodal + exact kind/value/session
+        token provenance under opaqueTokens.mu (inlined directly so mutating StrictOpaqueAllowed
+        cannot weaken this property).
+      - Incrementing upstreamCount is strictly either safe defect-free read-only pass-through
+        or DispatchUpstream after passing scan, masking, Strict validation, and late-trailer guard. *)
 StrictScanCompleteBeforeUpstream ==
-  [][(upstreamCount' > upstreamCount) =>
-       (\/ (/\ reqPhase = "proto_resolve" /\ reqPhase' = "idle"
-            /\ reqKind = "readonly" /\ reqDefect = "none")
-        \/ (/\ reqPhase = "strict_opaque_check" /\ reqPhase' = "upstream_inflight"
-            /\ policyMode = "strict" /\ reqKind = "inference" /\ reqDefect = "none"
-            /\ scanDone /\ reqSecret /= "unrewritable"
-            /\ (reqOpaque = "none" \/ (reqOpaque = "tok_self" /\ opaqueToken[reqSession] = "live"))))]_vars
+  [][((reqPhase = "policy_eval" /\ reqPhase' = "ready_to_send") =>
+        (/\ policyMode = "strict" /\ reqKind = "inference"
+         /\ scanDone /\ reqSecret /= "unrewritable" /\ opaqueValidated'
+         /\ (\/ reqOpaque = "none"
+             \/ (reqOpaque = "tok_self_k1" /\ opaqueTokState[reqSession] = "live" /\ "k1" \in opaqueTokSet[reqSession])
+             \/ (reqOpaque = "tok_self_k2" /\ opaqueTokState[reqSession] = "live" /\ "k2" \in opaqueTokSet[reqSession]))))
+     /\ ((upstreamCount' > upstreamCount) =>
+          (\/ (/\ reqPhase = "inspecting" /\ reqPhase' = "idle"
+               /\ reqKind = "readonly" /\ reqDefect = "none")
+           \/ (/\ reqPhase = "ready_to_send" /\ reqPhase' = "upstream_inflight"
+               /\ policyMode = "strict" /\ reqKind = "inference" /\ reqDefect = "none"
+               /\ scanDone /\ opaqueValidated /\ reqSecret /= "unrewritable"
+               /\ ~wireHasRawSecret)))]_vars
 
 (* 2. Zero raw secret egress: upstream NEVER receives raw secret bytes; every inference dispatch
-      carrying a detected secret MUST have masked it into reqSession's live Vault (and high-risk
-      override MUST respect ~orgDisallowOverride). *)
+      with a detected secret MUST have rewritten wireHasRawSecret = FALSE, and high-risk dispatch
+      requires affirmative owner consent (resolverChoice = override_mask) with ~orgDisallowOverride. *)
 ZeroRawSecretEgress ==
   /\ ~upstreamHasRawSecret
   /\ (reqPhase = "upstream_inflight" =>
-        (reqSecret = "none" \/ (rewrittenClean /\ reqSecret \in {"mutable_med", "mutable_high"}
-                                /\ (reqSecret = "mutable_high" => ~orgDisallowOverride))))
+        (reqSecret = "none"
+         \/ (/\ ~wireHasRawSecret
+             /\ rewrittenClean
+             /\ reqSecret \in {"mutable_med", "mutable_high"}
+             /\ (reqSecret = "mutable_high" =>
+                   (resolverInvoked /\ resolverChoice = "override_mask" /\ ~orgDisallowOverride)))))
 
-(* 3. Cross-session & lifecycle isolation for both Vault placeholders and opaque reasoning tokens:
-      - Rehydration restores ONLY reqSession's own secret when reqSession's Vault is live and the
-        echoed placeholder is a genuine self placeholder (never cross-session, purged, expired,
-        or forged).
-      - Capturing an opaque reasoning token occurs ONLY for reqSession on a 2xx JSON response or
-        an untainted Anthropic SSE content_block_stop (never on upstream error, oversized JSON,
-        tainted block, or uncommitted stream abort/finish). *)
+(* 3. Bounded session, key-ownership, and token-identity isolation:
+      - Rehydration (2xx JSON, non-2xx JSON, or SSE) restores ONLY reqSession's own minted key
+        while reqSession's Vault is live (never cross-session, wrong-key, purged, expired, or forged).
+      - Capturing opaque token kind k occurs ONLY for reqSession via 2xx JSON, OpenAI SSE direct
+        capture (k1), OpenAI SSE clean-EOF trailing flush (k1), or untainted Anthropic SSE
+        content_block_stop (k2) -- never on non-2xx error, oversized JSON, tainted block, or abort. *)
 SessionVaultAndTokenIsolation ==
-  [][((((lastRehydratedFrom' /= "none" /\ lastRehydratedFrom' /= lastRehydratedFrom)
-        \/ (reqPhase = "upstream_inflight" /\ reqPhase' = "idle" /\ lastRehydratedFrom' /= "none")
-        \/ (reqPhase = "sse_streaming" /\ ssePending = "partial" /\ ssePending' = "none" /\ lastRehydratedFrom' /= "none"))
-          => (lastRehydratedFrom' = reqSession /\ vaultSecret[reqSession] = "live" /\ lastEchoKind' = "self")))
-     /\ (\A s \in Sessions :
-           (opaqueToken'[s] = "live" /\ opaqueToken[s] /= "live") =>
+  [][((((reqPhase = "upstream_inflight" /\ reqPhase' = "idle" /\ lastRehydratedFrom' /= "none")
+        \/ (reqPhase = "sse_streaming" /\ ssePending = "partial" /\ ssePending' = "none"
+            /\ lastRehydratedFrom' /= "none")
+        \/ (lastRehydratedFrom' /= "none" /\ lastRehydratedFrom' /= lastRehydratedFrom))
+          => (/\ lastRehydratedFrom' = reqSession
+              /\ vaultState[reqSession] = "live"
+              /\ lastRehydratedKey' \in PlaceholderKeys
+              /\ lastRehydratedKey' \in vaultKeys[reqSession]
+              /\ lastEchoKind' = "self")))
+     /\ (\A s \in Sessions, k \in OpaqueTokenKinds :
+           ((opaqueTokState'[s] = "live" /\ k \in opaqueTokSet'[s]
+             /\ ~(opaqueTokState[s] = "live" /\ k \in opaqueTokSet[s]))
+            \/ (lastCapturedToken' = k /\ s = reqSession
+                /\ (lastCapturedToken' /= lastCapturedToken
+                    \/ (reqPhase \in {"upstream_inflight", "sse_streaming"} /\ reqPhase' = "idle")))) =>
              (s = reqSession
               /\ (\/ (reqPhase = "upstream_inflight" /\ reqPhase' = "idle"
                       /\ lastOutcome' \in {"resp_json_clean", "resp_json_rehydrated", "resp_json_opaque"})
                   \/ (reqPhase = "sse_streaming" /\ reqPhase' = "sse_streaming"
-                      /\ sseOpaquePending = "buffered" /\ sseOpaquePending' = "none"))))]_vars
+                      /\ k = "k1" /\ sseOpaquePending' = sseOpaquePending)
+                  \/ (reqPhase = "sse_streaming" /\ reqPhase' = "sse_streaming"
+                      /\ k = "k2" /\ sseOpaquePending = "buffered" /\ sseOpaquePending' = "none")
+                  \/ (reqPhase = "sse_streaming" /\ reqPhase' = "idle"
+                      /\ k = "k1" /\ lastOutcome' = "resp_sse_done"))))]_vars
 
-(* 4. Streaming SSE chunk-boundary and incremental-block safety:
+(* 4. Streaming SSE chunk-boundary, literal-output witness, and incremental-block safety:
       - Outside sse_streaming, no partial placeholder or uncommitted opaque token buffer leaks.
-      - Entering ssePending = "partial" requires a live session Vault.
-      - SseFinish never rehydrates a truncated partial prefix and never records an uncommitted
-        opaque token block. *)
+      - Holding a partial prefix requires live reqSession Vault and emits prefix_held.
+      - SseFinish never rehydrates truncated partials, MUST flush truncated partials verbatim on
+        clean EOF (flushed_literal, never dropped), captures zero tokens on abort, and never
+        commits uncommitted Anthropic k2 blocks on clean EOF or abort. *)
 SseStreamBoundarySafety ==
   [][((reqPhase' /= "sse_streaming") => (ssePending' = "none" /\ sseOpaquePending' = "none"))
      /\ ((ssePending = "none" /\ ssePending' = "partial") =>
-           (reqPhase = "sse_streaming" /\ vaultSecret[reqSession] = "live"))
+           (reqPhase = "sse_streaming" /\ vaultState[reqSession] = "live" /\ sseLastOutput' = "prefix_held"))
      /\ ((reqPhase = "sse_streaming" /\ reqPhase' = "idle") =>
-           (lastRehydratedFrom' = "none" /\ opaqueToken' = opaqueToken))]_vars
+           (/\ lastRehydratedFrom' = "none"
+            /\ lastRehydratedKey' = "none"
+            /\ ((ssePending = "partial" /\ lastOutcome' = "resp_sse_done") =>
+                  sseLastOutput' = "flushed_literal")
+            /\ (lastOutcome' = "resp_sse_aborted" =>
+                  (opaqueTokState' = opaqueTokState /\ opaqueTokSet' = opaqueTokSet
+                   /\ lastCapturedToken' = "none"))
+            /\ (lastOutcome' = "resp_sse_done" =>
+                  (\A s \in Sessions : ("k2" \in opaqueTokSet'[s] => "k2" \in opaqueTokSet[s]))
+                  /\ lastCapturedToken' /= "k2")))]_vars
 
 (* 5. Organization-locked Strict mode monotonicity: personal downgrade attempts never weaken
       policyMode below strict. *)
