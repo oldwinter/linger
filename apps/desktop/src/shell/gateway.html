@@ -202,6 +202,30 @@
         -webkit-app-region: no-drag;
       }
 
+      .topbar-left {
+        flex-shrink: 0;
+      }
+
+      .topbar-right {
+        justify-content: flex-end;
+      }
+
+      /* Reserve both action slots while reading the local configuration. */
+      #btn-airgap-top {
+        min-inline-size: 9.5em;
+      }
+
+      #btn-return-full {
+        inline-size: 13.25em;
+        flex-shrink: 0;
+        white-space: normal;
+      }
+
+      button.awaiting-state:disabled {
+        visibility: hidden;
+        opacity: 0;
+      }
+
       .brand-mark {
         display: inline-flex;
         align-items: center;
@@ -992,6 +1016,16 @@
           padding: 16px;
         }
       }
+      @media (max-width: 779px) {
+        .mode-pill {
+          display: none;
+        }
+      }
+      @media (max-width: 640px) {
+        .brand-mark span {
+          display: none;
+        }
+      }
       @media (prefers-reduced-motion: reduce) {
         .btn,
         .nav-item,
@@ -1018,17 +1052,6 @@
           </span>
         </div>
         <div class="topbar-right">
-          <button
-            type="button"
-            class="btn btn-sm hidden"
-            id="btn-power-awake-top"
-            data-testid="topbar-power-awake-pill"
-          >
-            <span class="dot ok" id="power-awake-top-dot"></span>
-            <span id="power-awake-top-label" data-t="powerAwakePillActive"
-              >Running · Awake</span
-            >
-          </button>
           <div
             class="memory-capsule"
             id="memory-capsule"
@@ -1041,20 +1064,33 @@
           </div>
           <button
             type="button"
-            class="btn btn-sm"
-            id="btn-airgap-top"
-            data-testid="topbar-airgap-toggle"
+            class="btn btn-sm hidden"
+            id="btn-power-awake-top"
+            data-testid="topbar-power-awake-pill"
           >
-            <span data-t="airgapToggle">Air-Gapped</span>
+            <span class="dot ok" id="power-awake-top-dot"></span>
+            <span id="power-awake-top-label" data-t="powerAwakePillActive"
+              >Running · Awake</span
+            >
           </button>
           <button
             type="button"
-            class="btn btn-primary btn-sm"
+            class="btn btn-sm awaiting-state"
+            id="btn-airgap-top"
+            disabled
+            data-testid="topbar-airgap-toggle"
+          >
+            <span data-t="statusChecking">Checking…</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm awaiting-state"
             id="btn-return-full"
+            disabled
             data-testid="return-full-button"
           >
-            <span id="btn-return-full-label" data-t="returnToFull"
-              >Return to Full LingerX</span
+            <span id="btn-return-full-label" data-t="statusChecking"
+              >Checking…</span
             >
           </button>
         </div>
@@ -1787,7 +1823,9 @@
 
                 <div class="row-item">
                   <div class="row-meta">
-                    <strong data-t="settingsAirgapLabel"
+                    <strong
+                      id="settings-airgap-label"
+                      data-t="settingsAirgapLabel"
                       >Air-Gapped Mode</strong
                     >
                     <div class="subtext" data-t="settingsAirgapDesc">
@@ -1798,8 +1836,9 @@
                   <button
                     type="button"
                     role="switch"
-                    aria-checked="false"
-                    class="switch"
+                    aria-labelledby="settings-airgap-label"
+                    disabled
+                    class="switch awaiting-state"
                     id="switch-settings-airgap"
                   ></button>
                 </div>
@@ -2209,7 +2248,7 @@
           resources: null,
           resourcesAttempted: false,
           settings: null,
-          airgap: { enabled: false, blockedCount: 0 },
+          airgap: null,
           powerAwake: null,
           revealedKey: null,
           docsRevealedKey: null,
@@ -2743,11 +2782,21 @@
             }
           }
           const airgapBtn = $("btn-airgap-top");
+          const airgapSwitch = $("switch-settings-airgap");
+          for (const control of [airgapBtn, airgapSwitch]) {
+            control.disabled =
+              !state.airgap || state.inFlightActions.has("airgap");
+            control.classList.toggle("awaiting-state", !state.airgap);
+          }
           const airgapEnabled = Boolean(state.airgap?.enabled);
+          airgapSwitch.setAttribute("aria-checked", String(airgapEnabled));
           airgapBtn.classList.toggle("btn-pill-active", airgapEnabled);
-          airgapBtn.textContent = airgapEnabled
-            ? t("airgapActive")
-            : t("airgapToggle");
+          airgapBtn.setAttribute("aria-pressed", String(airgapEnabled));
+          airgapBtn.textContent = !state.airgap
+            ? t("statusChecking")
+            : airgapEnabled
+              ? t("airgapActive")
+              : t("airgapToggle");
 
           const awakeBtn = $("btn-power-awake-top");
           const awakeLabel = $("power-awake-top-label");
@@ -2772,8 +2821,13 @@
             state.exiting ||
             gm?.phase === "exiting_gateway" ||
             state.inFlightActions.has("upgrade-standalone");
-          exitBtn.disabled = isExiting;
-          if (standalone) {
+          const ready = gm?.appMode === "gateway" && gm.phase === "gateway";
+          exitBtn.disabled = !ready || isExiting;
+          $("btn-resources-upgrade-full").disabled = !ready || isExiting;
+          exitBtn.classList.toggle("awaiting-state", !ready && !isExiting);
+          if (!ready && !isExiting) {
+            exitLabel.textContent = t("statusChecking");
+          } else if (standalone) {
             exitLabel.textContent = t("upgradeToFull");
           } else if (isExiting) {
             const stepKey =
@@ -3951,10 +4005,6 @@
               btn.getAttribute("data-lang-val") === cfg.language,
             );
           }
-          $("switch-settings-airgap").setAttribute(
-            "aria-checked",
-            String(Boolean(state.airgap?.enabled)),
-          );
           $("switch-auto-start").setAttribute(
             "aria-checked",
             String(cfg.autoStartGateway !== false),
@@ -4225,36 +4275,64 @@
           renderResourcesSection();
         }
 
+        function applyGatewayMode(next) {
+          if (
+            !["gateway", "full"].includes(next?.appMode) ||
+            typeof next.phase !== "string" ||
+            (next.installKind !== undefined &&
+              !["managed", "standalone"].includes(next.installKind))
+          )
+            return;
+          state.gatewayMode = next;
+          syncControllerSnapshotSeq(next);
+          renderTopBar();
+          renderResourcesSection();
+          renderSettingsSection();
+        }
+
+        function applyAirgap(next) {
+          if (typeof next?.enabled !== "boolean") return;
+          state.airgap = next;
+          renderTopBar();
+          renderCatalogSection();
+        }
+
+        const pendingReads = new Set();
+        async function readMissingState(key, apply) {
+          if (state[key] || pendingReads.has(key)) return;
+          pendingReads.add(key);
+          let next;
+          try {
+            next = await api[key].getState();
+          } catch {
+            // Retry on the next visible poll without assuming a default.
+            return;
+          } finally {
+            pendingReads.delete(key);
+          }
+          // A live update received during the read takes precedence.
+          if (!state[key]) apply(next);
+        }
+
+        function refreshMissingControls() {
+          void readMissingState("gatewayMode", applyGatewayMode);
+          void readMissingState("airgap", applyAirgap);
+        }
+
         async function bootstrap() {
           try {
-            const [gmRes, settingsRes, airgapRes, powerAwakeRes] =
-              await Promise.allSettled([
-                api.gatewayMode.getState(),
-                api.settings.get(),
-                api.airgap.getState(),
-                api.powerAwake?.getState?.() ?? Promise.resolve(null),
-              ]);
-            if (
-              gmRes.status === "fulfilled" &&
-              gmRes.value &&
-              typeof gmRes.value === "object"
-            ) {
-              state.gatewayMode = gmRes.value;
-              syncControllerSnapshotSeq(gmRes.value);
-            }
+            renderTopBar();
+            refreshMissingControls();
+            const [settingsRes, powerAwakeRes] = await Promise.allSettled([
+              api.settings.get(),
+              api.powerAwake?.getState?.() ?? Promise.resolve(null),
+            ]);
             if (
               settingsRes.status === "fulfilled" &&
               settingsRes.value &&
               typeof settingsRes.value === "object"
             ) {
               state.settings = settingsRes.value;
-            }
-            if (
-              airgapRes.status === "fulfilled" &&
-              airgapRes.value &&
-              typeof airgapRes.value === "object"
-            ) {
-              state.airgap = airgapRes.value;
             }
             if (
               powerAwakeRes.status === "fulfilled" &&
@@ -4768,12 +4846,13 @@
 
         // Airgap toggles
         const toggleAirgap = async () => {
+          if (!state.airgap) return;
           await runLockedAction(
             "airgap",
             async () => {
-              const next = !state.airgap?.enabled;
+              const next = !state.airgap.enabled;
               const updated = await api.airgap.setEnabled(next, "ui");
-              if (updated && typeof updated === "object") {
+              if (typeof updated?.enabled === "boolean") {
                 state.airgap = updated;
               }
               await refreshGatewayData();
@@ -4876,11 +4955,11 @@
           );
         }
         $("btn-return-full").addEventListener("click", async () => {
+          if ($("btn-return-full").disabled) return;
           if (isStandaloneMode()) {
             openUpgradeModal($("btn-return-full"));
             return;
           }
-          if (state.exiting) return;
           state.exiting = true;
           renderTopBar();
           let exitedOk = false;
@@ -5164,22 +5243,9 @@
         });
 
         // Live push subscriptions
-        api.gatewayMode.onState((next) => {
-          if (!next || typeof next !== "object") return;
-          state.gatewayMode = next;
-          syncControllerSnapshotSeq(next);
-          renderTopBar();
-          renderResourcesSection();
-          renderSettingsSection();
-        });
+        api.gatewayMode.onState(applyGatewayMode);
         api.airgap.onState((next) => {
-          state.airgap =
-            next && typeof next === "object"
-              ? next
-              : { enabled: false, blockedCount: 0 };
-          renderTopBar();
-          renderSettingsSection();
-          renderCatalogSection();
+          applyAirgap(next);
           void refreshGatewayData().catch(() => undefined);
         });
         api.powerAwake?.onState?.((next) => {
@@ -5210,6 +5276,7 @@
         // Periodic lightweight poll (5s)
         setInterval(() => {
           if (document.visibilityState === "hidden") return;
+          refreshMissingControls();
           void refreshGatewayData().catch(() => undefined);
           if (state.tab === "resources") {
             void refreshResources().catch(() => undefined);
