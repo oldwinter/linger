@@ -130,11 +130,19 @@ func TestOM6BenchSSEStreamCancelExclusiveLocksAndDegradation(t *testing.T) {
 		defer srv.Close()
 
 		backend := newManagedTestOMLXBackend(t, srv)
+		lib := New(Options{
+			StateDirectory: t.TempDir(),
+			Backends:       []LocalModelBackend{backend},
+		})
+		t.Cleanup(lib.Close)
+		releaseChat := lib.EnterForegroundChat()
+		defer releaseChat()
+
 		handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
-			StandaloneBackend:         backend,
-			HostPlatform:              "darwin",
-			HostArch:                  "arm64",
-			ActiveForegroundChatCount: func() int { return 1 },
+			Library:           lib,
+			StandaloneBackend: backend,
+			HostPlatform:      "darwin",
+			HostArch:          "arm64",
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/v1/local-models/omlx/bench/start", strings.NewReader(`{"model_id":"qwen3-8b:4bit"}`))

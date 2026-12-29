@@ -26,10 +26,6 @@ type OMLXWave2HTTPOptions struct {
 	// in cross-platform tests to verify non-darwin/arm64 degradation deterministically.
 	HostPlatform string
 	HostArch     string
-	// ActiveForegroundChatCount optionally reports active foreground chat or
-	// inference turns beyond Library.ActiveInferenceLeaseCount() so OM6 bench
-	// start enforces strict foreground-chat exclusivity.
-	ActiveForegroundChatCount func() int
 	// BenchMaxDuration optionally caps OM6 benchmark SSE duration in tests.
 	BenchMaxDuration time.Duration
 }

@@ -187,9 +187,8 @@ func handleOMLXBenchStart(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 	}
 
 	runOpts := OMLXBenchRunOptions{
-		Library:                   opts.Library,
-		ActiveForegroundChatCount: opts.ActiveForegroundChatCount,
-		MaxDuration:               opts.BenchMaxDuration,
+		Library:     opts.Library,
+		MaxDuration: opts.BenchMaxDuration,
 	}
 	if wantsSSE {
 		runOpts.OnStreamOpen = func(_ string) {

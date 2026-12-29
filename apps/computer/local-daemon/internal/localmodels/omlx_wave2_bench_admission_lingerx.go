@@ -63,9 +63,40 @@ func (l *Library) activeInferenceLeaseCountLocked() int {
 	return total
 }
 
+func (l *Library) activeForegroundBusyLocked() bool {
+	return l.activeInferenceLeaseCountLocked() > 0 || l.supplementalForegroundChats > 0
+}
+
+// EnterForegroundChat registers an active supplemental foreground chat session
+// under Library.mu, immediately preempts any reserved or in-flight OM6
+// benchmark without blocking foreground chat, and returns an idempotent release
+// function.
+func (l *Library) EnterForegroundChat() (release func()) {
+	if l == nil {
+		return func() {}
+	}
+	l.mu.Lock()
+	l.supplementalForegroundChats++
+	cancels := l.preemptOMLXBenchReservationsLocked()
+	l.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.mu.Lock()
+			if l.supplementalForegroundChats > 0 {
+				l.supplementalForegroundChats--
+			}
+			l.mu.Unlock()
+		})
+	}
+}
+
 // reserveOMLXBenchAdmission atomically verifies that no foreground inference
-// lease is active and registers a preemptible benchmark reservation under l.mu
-// before StartBench begins upstream probes.
+// lease or supplemental foreground chat is active and registers a preemptible
+// benchmark reservation under l.mu before StartBench begins upstream probes.
 func (l *Library) reserveOMLXBenchAdmission(
 	backend *OMLXBackend,
 	benchID string,
@@ -79,7 +110,7 @@ func (l *Library) reserveOMLXBenchAdmission(
 	if l.closed || l.stoppingCount > 0 {
 		return nil, errOMLXDeliberateStop
 	}
-	if l.activeInferenceLeaseCountLocked() > 0 {
+	if l.activeForegroundBusyLocked() {
 		return nil, ErrOMLXBusyActiveChat
 	}
 	if l.omlxBenchReservations == nil {
@@ -114,7 +145,7 @@ func (l *Library) commitOMLXBenchDispatch(res *omlxBenchReservation) error {
 	if l.omlxBenchReservations[res.backend] != res {
 		return ErrOMLXBusyActiveChat
 	}
-	if res.preemptedByForeground.Load() || l.activeInferenceLeaseCountLocked() > 0 {
+	if res.preemptedByForeground.Load() || l.activeForegroundBusyLocked() {
 		return ErrOMLXBusyActiveChat
 	}
 	res.dispatched = true

@@ -77,13 +77,12 @@ type OMLXBenchCancelResult struct {
 // OMLXBenchRunOptions customizes foreground-chat gating and bounded duration
 // caps for StartBench (used both in production wiring and deterministic tests).
 type OMLXBenchRunOptions struct {
-	Library                   *Library
-	ActiveForegroundChatCount func() int
-	MaxDuration               time.Duration
-	HeaderTimeout             time.Duration
-	CancelTimeout             time.Duration
-	OnStreamOpen              func(benchID string)
-	OnEvent                   func(OMLXBenchEvent) error
+	Library       *Library
+	MaxDuration   time.Duration
+	HeaderTimeout time.Duration
+	CancelTimeout time.Duration
+	OnStreamOpen  func(benchID string)
+	OnEvent       func(OMLXBenchEvent) error
 	// testAfterActivityProbe is an internal test-only barrier hook invoked
 	// after /admin/api/activity completes and before atomic admission commit.
 	testAfterActivityProbe func()
@@ -131,12 +130,8 @@ func (b *OMLXBackend) StartBench(
 		}, nil
 	}
 
-	activeChatBusy := func() bool {
-		return opts.ActiveForegroundChatCount != nil && opts.ActiveForegroundChatCount() > 0
-	}
-
 	// Atomically reserve the single benchmark slot and enforce Layer 1
-	// foreground-chat exclusivity before issuing any upstream network probe.
+	// foreground-chat exclusivity under Library.mu before any upstream probe.
 	coord := b.benchCoordinator()
 	benchID := newOMLXBenchID()
 	served := b.resolveServedModelID(normReq.ModelID)
@@ -169,12 +164,6 @@ func (b *OMLXBackend) StartBench(
 		servedID: served,
 		cancel:   benchCancel,
 		done:     make(chan struct{}),
-	}
-
-	if activeChatBusy() {
-		benchCancel()
-		close(session.done)
-		return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
 	}
 
 	coord.mu.Lock()
@@ -290,7 +279,7 @@ func (b *OMLXBackend) StartBench(
 			ModelID:   normReq.ModelID,
 		}, nil
 	}
-	if upstreamBusy || activeChatBusy() {
+	if upstreamBusy {
 		return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
 	}
 	if opts.testAfterActivityProbe != nil {
@@ -298,11 +287,9 @@ func (b *OMLXBackend) StartBench(
 	}
 
 	// Atomically commit dispatch under Library.mu right before calling Do() so
-	// any foreground chat lease acquired during or after /admin/api/activity
-	// deterministically blocks /admin/api/bench/start without blocking chat.
-	if activeChatBusy() {
-		return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
-	}
+	// any foreground chat lease or supplemental session entered during or after
+	// /admin/api/activity deterministically blocks /admin/api/bench/start
+	// without blocking chat.
 	if commitErr := opts.Library.commitOMLXBenchDispatch(reservation); commitErr != nil {
 		if errors.Is(commitErr, ErrOMLXBusyActiveChat) {
 			return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat

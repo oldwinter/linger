@@ -503,3 +503,197 @@ func TestOM6R2F3UsageQueryStrictAllowlistAndDuplicateKeyRejection(t *testing.T) 
 		t.Fatalf("valid usage queries hit upstream %d times, want %d", got, len(validQueries))
 	}
 }
+
+func TestOM6R3N1SupplementalForegroundChatBarrierAndIdempotentRelease(t *testing.T) {
+	const modelID = "qwen3-8b:4bit"
+
+	t.Run("pre_dispatch_barrier_enter_foreground_chat_wins_without_blocking", func(t *testing.T) {
+		var benchStartHits atomic.Int32
+		var cancelHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0,"waiting":0,"prefilling":0,"generating":0}`))
+			case "/admin/api/bench/start":
+				_, _ = io.Copy(io.Discard, r.Body)
+				benchStartHits.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				_, _ = fmt.Fprint(w, `data: {"phase":"completed","progress":1,"prefill_tok_s":740,"decode_tok_s":65.5,"status":"completed"}`+"\n\n")
+			case "/admin/api/bench/cancel":
+				_, _ = io.Copy(io.Discard, r.Body)
+				cancelHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"cancelled":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		backend := newManagedTestOMLXBackend(t, srv)
+		// Deliberately no loaded model inference lease; tests supplemental foreground
+		// chat coordination purely through Library.EnterForegroundChat() under Library.mu.
+		lib := New(Options{
+			StateDirectory: t.TempDir(),
+			Backends:       []LocalModelBackend{backend},
+		})
+		t.Cleanup(lib.Close)
+
+		afterActivityReached := make(chan struct{})
+		releaseAfterActivity := make(chan struct{})
+
+		type benchOutcome struct {
+			res OMLXBenchResult
+			err error
+		}
+		benchDone := make(chan benchOutcome, 1)
+		go func() {
+			res, err := backend.StartBench(context.Background(), OMLXBenchStartRequest{ModelID: modelID}, OMLXBenchRunOptions{
+				Library: lib,
+				testAfterActivityProbe: func() {
+					close(afterActivityReached)
+					<-releaseAfterActivity
+				},
+			})
+			benchDone <- benchOutcome{res: res, err: err}
+		}()
+
+		select {
+		case <-afterActivityReached:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for StartBench to complete /admin/api/activity")
+		}
+
+		// Enter a supplemental foreground chat session while StartBench is parked
+		// right before commitOMLXBenchDispatch. Must return immediately without blocking.
+		enterDone := make(chan func(), 1)
+		go func() {
+			enterDone <- lib.EnterForegroundChat()
+		}()
+
+		var releaseChat func()
+		select {
+		case releaseChat = <-enterDone:
+		case <-time.After(2 * time.Second):
+			close(releaseAfterActivity)
+			t.Fatal("EnterForegroundChat blocked on parked benchmark reservation")
+		}
+
+		close(releaseAfterActivity)
+		var out benchOutcome
+		select {
+		case out = <-benchDone:
+		case <-time.After(3 * time.Second):
+			releaseChat()
+			t.Fatal("StartBench did not exit promptly after EnterForegroundChat preemption")
+		}
+
+		if !errors.Is(out.err, ErrOMLXBusyActiveChat) {
+			releaseChat()
+			t.Fatalf("StartBench err = %v, want ErrOMLXBusyActiveChat", out.err)
+		}
+		if out.res.ErrorCode != OMLXDegradeReasonBusyActiveChat {
+			releaseChat()
+			t.Fatalf("StartBench error_code = %q, want %q", out.res.ErrorCode, OMLXDegradeReasonBusyActiveChat)
+		}
+		if got := benchStartHits.Load(); got != 0 {
+			releaseChat()
+			t.Fatalf("upstream /admin/api/bench/start hits = %d, want 0", got)
+		}
+		if got := cancelHits.Load(); got != 0 {
+			releaseChat()
+			t.Fatalf("unexpected upstream /admin/api/bench/cancel hits = %d, want 0", got)
+		}
+		if backend.HasActiveBench() {
+			releaseChat()
+			t.Fatal("exclusive bench slot must be released after supplemental foreground chat preemption")
+		}
+
+		// Verify idempotent double-release does not underflow and subsequent bench succeeds.
+		releaseChat()
+		releaseChat()
+		res2, err2 := backend.StartBench(context.Background(), OMLXBenchStartRequest{ModelID: modelID}, OMLXBenchRunOptions{
+			Library: lib,
+		})
+		if err2 != nil || res2.Status != "completed" || res2.DecodeTokS != 65.5 {
+			t.Fatalf("retry StartBench after EnterForegroundChat release: res=%+v err=%v", res2, err2)
+		}
+		if got := benchStartHits.Load(); got != 1 {
+			t.Fatalf("upstream /admin/api/bench/start hits after retry = %d, want 1", got)
+		}
+	})
+
+	t.Run("in_flight_bench_preempted_by_enter_foreground_chat", func(t *testing.T) {
+		var cancelHits atomic.Int32
+		streamOpened := make(chan struct{})
+		var openOnce sync.Once
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/admin/api/activity":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"active_requests":0}`))
+			case "/admin/api/bench/start":
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				flusher, _ := w.(http.Flusher)
+				_, _ = fmt.Fprint(w, `data: {"phase":"prefill","progress":0.3,"status":"running"}`+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+				<-r.Context().Done()
+			case "/admin/api/bench/cancel":
+				_, _ = io.Copy(io.Discard, r.Body)
+				cancelHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"cancelled":true}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		backend := newManagedTestOMLXBackend(t, srv)
+		lib := New(Options{
+			StateDirectory: t.TempDir(),
+			Backends:       []LocalModelBackend{backend},
+		})
+		t.Cleanup(lib.Close)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := backend.StartBench(context.Background(), OMLXBenchStartRequest{ModelID: modelID}, OMLXBenchRunOptions{
+				Library: lib,
+				OnStreamOpen: func(string) {
+					openOnce.Do(func() { close(streamOpened) })
+				},
+			})
+			errCh <- err
+		}()
+
+		select {
+		case <-streamOpened:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for SSE bench stream open")
+		}
+
+		releaseChat := lib.EnterForegroundChat()
+		defer releaseChat()
+
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, ErrOMLXBusyActiveChat) {
+				t.Fatalf("in-flight bench err = %v, want ErrOMLXBusyActiveChat", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight bench did not abort promptly on EnterForegroundChat")
+		}
+		if got := cancelHits.Load(); got != 1 {
+			t.Fatalf("upstream /admin/api/bench/cancel hits = %d, want 1", got)
+		}
+		if backend.HasActiveBench() {
+			t.Fatal("exclusive bench slot must be released after in-flight preemption")
+		}
+	})
+}

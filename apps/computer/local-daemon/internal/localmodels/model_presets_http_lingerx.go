@@ -42,9 +42,6 @@ type ModelPresetsHTTPOptions struct {
 	// in cross-platform tests for oMLX Wave 2 endpoints.
 	HostPlatform string
 	HostArch     string
-	// ActiveForegroundChatCount optionally reports active foreground chat turns
-	// beyond Library.ActiveInferenceLeaseCount() for OM6 benchmark exclusivity.
-	ActiveForegroundChatCount func() int
 	// OMLXRestartOptions allows tests to inject deterministic drain/stop/start
 	// hooks into immediate-apply and single-model reset flows.
 	OMLXRestartOptions OMLXRestartTuningOptions
@@ -111,10 +108,9 @@ func NewModelPresetsHTTPHandler(opts ModelPresetsHTTPOptions) http.Handler {
 		return nil
 	}
 	omlxWave2Handler := NewOMLXWave2HTTPHandler(OMLXWave2HTTPOptions{
-		Library:                   opts.Library,
-		HostPlatform:              opts.HostPlatform,
-		HostArch:                  opts.HostArch,
-		ActiveForegroundChatCount: opts.ActiveForegroundChatCount,
+		Library:      opts.Library,
+		HostPlatform: opts.HostPlatform,
+		HostArch:     opts.HostArch,
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/v1/local-models/omlx/") {
