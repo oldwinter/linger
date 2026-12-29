@@ -10,6 +10,8 @@ import {
   DEFAULT_REPO_ROOT,
   LEGACY_GROWTH_MARGIN,
   NEW_FILE_MAX_LINES,
+  assertWritableBaselineTarget,
+  buildIsolatedGitEnv,
   checkFileSizeRatchet,
   compareCodepoint,
   countLines,
@@ -21,12 +23,15 @@ import {
   loadBaseline,
   normalizeRepoPath,
   parseCliArgs,
+  parseJsonStrict,
   runCli,
   updateFileSizeBaseline,
   validateBaseline,
+  writeBaselineAtomically,
 } from "./file-size-ratchet.mjs";
 
 const CLI_PATH = path.join(DEFAULT_REPO_ROOT, "scripts/file-size-ratchet.mjs");
+const DIR_SYMLINK_TYPE = process.platform === "win32" ? "junction" : "dir";
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -111,18 +116,15 @@ function captureIo(): CapturedIo {
 }
 
 function runIsolatedGit(repoDir: string, args: string[]): string {
-  const emptyConfig = path.join(repoDir, ".empty-gitconfig");
-  if (!fs.existsSync(emptyConfig)) fs.writeFileSync(emptyConfig, "", "utf8");
-  return execFileSync("git", args, {
-    cwd: repoDir,
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: emptyConfig,
-      GIT_CONFIG_SYSTEM: emptyConfig,
+  return execFileSync(
+    "git",
+    ["-c", "core.excludesFile=", "-c", "commit.gpgsign=false", ...args],
+    {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: buildIsolatedGitEnv(process.env),
     },
-  });
+  );
 }
 
 describe("file-size-ratchet pure helpers", () => {
@@ -143,6 +145,38 @@ describe("file-size-ratchet pure helpers", () => {
     expect(countLines("a\r\nb\r\n\r\n")).toBe(3);
     expect(countLines(makeLines(1000, "\n"))).toBe(1000);
     expect(countLines(makeLines(1000, "\r\n"))).toBe(1000);
+  });
+
+  it("strips external GIT_* repo-override and config variables in buildIsolatedGitEnv", () => {
+    const cleaned = buildIsolatedGitEnv({
+      PATH: "/usr/bin",
+      GIT_DIR: "/other/.git",
+      GIT_WORK_TREE: "/other",
+      GIT_INDEX_FILE: "/other/.git/index",
+      GIT_COMMON_DIR: "/other/.git",
+      GIT_OBJECT_DIRECTORY: "/other/.git/objects",
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: "/alt/objects",
+      GIT_CONFIG_PARAMETERS: "'core.excludesFile=/bad'",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.excludesFile",
+      GIT_CONFIG_VALUE_0: "/bad",
+      GIT_CONFIG_GLOBAL: "/bad/gitconfig",
+      GIT_CONFIG_SYSTEM: "/bad/system",
+    });
+    expect(cleaned.PATH).toBe("/usr/bin");
+    expect(cleaned.GIT_DIR).toBeUndefined();
+    expect(cleaned.GIT_WORK_TREE).toBeUndefined();
+    expect(cleaned.GIT_INDEX_FILE).toBeUndefined();
+    expect(cleaned.GIT_COMMON_DIR).toBeUndefined();
+    expect(cleaned.GIT_OBJECT_DIRECTORY).toBeUndefined();
+    expect(cleaned.GIT_ALTERNATE_OBJECT_DIRECTORIES).toBeUndefined();
+    expect(cleaned.GIT_CONFIG_PARAMETERS).toBeUndefined();
+    expect(cleaned.GIT_CONFIG_KEY_0).toBeUndefined();
+    expect(cleaned.GIT_CONFIG_VALUE_0).toBeUndefined();
+    expect(cleaned.GIT_CONFIG_NOSYSTEM).toBe("1");
+    expect(cleaned.GIT_CONFIG_GLOBAL).toBe(
+      process.platform === "win32" ? "NUL" : "/dev/null",
+    );
   });
 
   it("normalizes Windows backslash paths consistently for path filtering and evaluation against canonical POSIX baselines", () => {
@@ -232,7 +266,7 @@ describe("file-size-ratchet pure helpers", () => {
     expect(hasGeneratedHeader(afterLine10)).toBe(false);
   });
 
-  it("strictly validates baseline schema v1 parameters, raw POSIX keys, sort order, and > 1000 integer counts", () => {
+  it("strictly validates baseline schema v1 parameters, raw POSIX keys, duplicate JSON keys, sort order, and > 1000 integer counts", () => {
     expect(() => validateBaseline(null)).toThrow(/JSON object/);
     expect(() =>
       validateBaseline({
@@ -338,16 +372,55 @@ describe("file-size-ratchet pure helpers", () => {
         files: { "apps/a.ts": 900 },
       }),
     ).toThrow(/integer > 1000/);
+
+    // Duplicate JSON keys (top-level, inside files, CRLF, and Unicode escapes) must be rejected.
+    expect(() =>
+      parseJsonStrict(
+        '{\r\n  "version": 1,\r\n  "version": 1,\r\n  "files": {}\r\n}\r\n',
+      ),
+    ).toThrow(/Duplicate JSON key: "version"/);
+    expect(() =>
+      parseJsonStrict('{"files":{"apps/a.ts":1100,"apps/\\u0061.ts":2000}}'),
+    ).toThrow(/Duplicate JSON key: "apps\/a\.ts"/);
+
+    const dir = makeTempDir("file-size-ratchet-dup-json-");
+    writeRepoFile(dir, "apps/a.ts", makeLines(1200));
+    const dupFilesBaseline = path.join(dir, "dup-files.json");
+    fs.writeFileSync(
+      dupFilesBaseline,
+      '{\r\n  "version": 1,\r\n  "newFileMaxLines": 1000,\r\n  "legacyGrowthMargin": 50,\r\n  "files": {\r\n    "apps/a.ts": 1100,\r\n    "apps/a.ts": 2000\r\n  }\r\n}\r\n',
+      "utf8",
+    );
+    expect(() => loadBaseline(dupFilesBaseline)).toThrow(
+      /Duplicate JSON key: "apps\/a\.ts"/,
+    );
+    expect(() =>
+      checkFileSizeRatchet({ rootDir: dir, baselinePath: dupFilesBaseline }),
+    ).toThrow(/Duplicate JSON key: "apps\/a\.ts"/);
+
+    const dupTopBaseline = path.join(dir, "dup-top.json");
+    fs.writeFileSync(
+      dupTopBaseline,
+      '{\n  "version": 1,\n  "newFileMaxLines": 1000,\n  "legacyGrowthMargin": 50,\n  "legacyGrowthMargin": 50,\n  "files": {}\n}\n',
+      "utf8",
+    );
+    expect(() => loadBaseline(dupTopBaseline)).toThrow(
+      /Duplicate JSON key: "legacyGrowthMargin"/,
+    );
   });
 });
 
 describe("file-size-ratchet fixture enforcement", () => {
-  it("fails closed on nonexistent or empty --root for both --check and --update without wiping baseline", () => {
+  it("fails closed on nonexistent, empty, empty-apps, missing-required-root, and sparse/skip-worktree roots without wiping baseline", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
-    writeBaseline(baselinePath, { "apps/web/src/legacy.ts": 1400 });
+    writeBaseline(baselinePath, {
+      "apps/web/src/legacy.ts": 1400,
+      "packages/service-kit/src/big.ts": 1200,
+    });
     const beforeRaw = fs.readFileSync(baselinePath, "utf8");
 
+    // 1) Nonexistent --root
     const missingRoot = path.join(dir, "does-not-exist");
     expect(() =>
       checkFileSizeRatchet({ rootDir: missingRoot, baselinePath }),
@@ -356,6 +429,7 @@ describe("file-size-ratchet fixture enforcement", () => {
       updateFileSizeBaseline({ rootDir: missingRoot, baselinePath }),
     ).toThrow(/not accessible/);
 
+    // 2) Empty --root (neither apps/ nor packages/)
     const emptyRoot = makeTempDir("file-size-ratchet-empty-");
     expect(() =>
       checkFileSizeRatchet({ rootDir: emptyRoot, baselinePath }),
@@ -364,20 +438,90 @@ describe("file-size-ratchet fixture enforcement", () => {
       updateFileSizeBaseline({ rootDir: emptyRoot, baselinePath }),
     ).toThrow(/neither apps\/ nor packages\//);
 
-    const checkCli = captureIo();
-    expect(
-      runCli(["--root", emptyRoot, "--baseline", baselinePath], checkCli.io),
-    ).toBe(1);
-    expect(checkCli.stderr).toContain("neither apps/ nor packages/");
+    // 3) --root with ONLY an empty apps/ dir (must fail closed for BOTH --check and --update)
+    const emptyAppsRoot = makeTempDir("file-size-ratchet-empty-apps-");
+    fs.mkdirSync(path.join(emptyAppsRoot, "apps"), { recursive: true });
+    const appsOnlyBaseline = path.join(dir, "apps-only-baseline.json");
+    writeBaseline(appsOnlyBaseline, { "apps/web/src/legacy.ts": 1400 });
+    const appsOnlyBefore = fs.readFileSync(appsOnlyBaseline, "utf8");
+    expect(() =>
+      checkFileSizeRatchet({
+        rootDir: emptyAppsRoot,
+        baselinePath: appsOnlyBaseline,
+      }),
+    ).toThrow(/yielded 0 production source files/);
+    expect(() =>
+      updateFileSizeBaseline({
+        rootDir: emptyAppsRoot,
+        baselinePath: appsOnlyBaseline,
+      }),
+    ).toThrow(/yielded 0 production source files/);
 
-    const updateCli = captureIo();
+    const checkEmptyAppsCli = captureIo();
     expect(
       runCli(
-        ["--update", "--root", emptyRoot, "--baseline", baselinePath],
-        updateCli.io,
+        ["--root", emptyAppsRoot, "--baseline", appsOnlyBaseline],
+        checkEmptyAppsCli.io,
       ),
     ).toBe(1);
-    expect(updateCli.stderr).toContain("neither apps/ nor packages/");
+    expect(checkEmptyAppsCli.stderr).toContain(
+      "yielded 0 production source files",
+    );
+
+    const updateEmptyAppsCli = captureIo();
+    expect(
+      runCli(
+        ["--update", "--root", emptyAppsRoot, "--baseline", appsOnlyBaseline],
+        updateEmptyAppsCli.io,
+      ),
+    ).toBe(1);
+    expect(fs.readFileSync(appsOnlyBaseline, "utf8")).toBe(appsOnlyBefore);
+
+    // 4) Partial checkout with only packages/ present while baseline expects both apps/ and packages/
+    const partialRoot = makeTempDir("file-size-ratchet-partial-");
+    writeRepoFile(
+      partialRoot,
+      "packages/service-kit/src/big.ts",
+      makeLines(1200),
+    );
+    expect(() =>
+      checkFileSizeRatchet({ rootDir: partialRoot, baselinePath }),
+    ).toThrow(/Required scan root "apps\/" referenced by baseline is missing/);
+    expect(() =>
+      updateFileSizeBaseline({ rootDir: partialRoot, baselinePath }),
+    ).toThrow(/Required scan root "apps\/" referenced by baseline is missing/);
+    expect(fs.readFileSync(baselinePath, "utf8")).toBe(beforeRaw);
+
+    // 5) Git sparse / skip-worktree entry under scan roots must fail closed
+    const sparseRoot = makeTempDir("file-size-ratchet-sparse-");
+    runIsolatedGit(sparseRoot, ["init", "-q"]);
+    writeRepoFile(sparseRoot, "apps/web/src/legacy.ts", makeLines(1400));
+    writeRepoFile(sparseRoot, "apps/web/src/other.ts", makeLines(20));
+    writeRepoFile(
+      sparseRoot,
+      "packages/service-kit/src/big.ts",
+      makeLines(1200),
+    );
+    runIsolatedGit(sparseRoot, ["add", "."]);
+    runIsolatedGit(sparseRoot, [
+      "update-index",
+      "--skip-worktree",
+      "apps/web/src/legacy.ts",
+    ]);
+    expect(() =>
+      checkFileSizeRatchet({
+        rootDir: sparseRoot,
+        baselinePath,
+        scanMode: "git",
+      }),
+    ).toThrow(/Sparse checkout \/ skip-worktree entry detected/);
+    expect(() =>
+      updateFileSizeBaseline({
+        rootDir: sparseRoot,
+        baselinePath,
+        scanMode: "git",
+      }),
+    ).toThrow(/Sparse checkout \/ skip-worktree entry detected/);
     expect(fs.readFileSync(baselinePath, "utf8")).toBe(beforeRaw);
   });
 
@@ -455,7 +599,7 @@ describe("file-size-ratchet fixture enforcement", () => {
     ]);
   });
 
-  it("passes cleanly when a legacy baseline file is deleted or shrunk <= 1000 lines in a valid repo", () => {
+  it("passes cleanly when legacy monoliths are deleted or shrunk <= 1000 lines in a populated repo", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {
@@ -479,7 +623,7 @@ describe("file-size-ratchet fixture enforcement", () => {
     ]);
   });
 
-  it("exempts generated headers, tests, benchmarks, acceptance harnesses, app scripts, and test helpers/fixtures while keeping production files guarded", () => {
+  it("exempts generated headers, tests, benchmarks, acceptance harnesses, app scripts, and test-only helper packages while keeping production files guarded", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {});
@@ -491,6 +635,11 @@ describe("file-size-ratchet fixture enforcement", () => {
       "apps/teamhub/internal/app/unit_test.go": bigBody,
       "apps/computer/local-daemon/cmd/linger-computer-daemon/orphan_scope_fixture.go":
         bigBody,
+      "apps/computer/local-daemon/internal/kitfixture/paths.go": bigBody,
+      "apps/computer/local-daemon/internal/platform/readonlygit/gittest/drivers.go":
+        bigBody,
+      "apps/computer/local-daemon/internal/testgorace/gorace.go": bigBody,
+      "apps/teamhub/internal/mobilegateway/testserver/main.go": bigBody,
       "apps/web/src/feature.test.ts": bigBody,
       "apps/web/src/feature.spec.tsx": bigBody,
       "apps/web/src/__tests__/helper.ts": bigBody,
@@ -552,11 +701,15 @@ describe("file-size-ratchet fixture enforcement", () => {
     const outsideDir = makeTempDir("file-size-ratchet-outside-");
     writeRepoFile(outsideDir, "escaped.ts", makeLines(1500));
 
-    // Case 1: apps/ itself is a symlink escaping root.
+    // Case 1: apps/ itself is a symlink (junction on win32) escaping root.
     const rootWithLinkedApps = makeTempDir("file-size-ratchet-sym-apps-");
     const baseline1 = path.join(rootWithLinkedApps, "baseline.json");
     writeBaseline(baseline1, {});
-    fs.symlinkSync(outsideDir, path.join(rootWithLinkedApps, "apps"), "dir");
+    fs.symlinkSync(
+      outsideDir,
+      path.join(rootWithLinkedApps, "apps"),
+      DIR_SYMLINK_TYPE,
+    );
     expect(() =>
       checkFileSizeRatchet({
         rootDir: rootWithLinkedApps,
@@ -572,7 +725,7 @@ describe("file-size-ratchet fixture enforcement", () => {
     fs.symlinkSync(
       outsideDir,
       path.join(rootWithNestedLink, "apps/web/src/escape"),
-      "dir",
+      DIR_SYMLINK_TYPE,
     );
     expect(() =>
       checkFileSizeRatchet({
@@ -593,7 +746,11 @@ describe("file-size-ratchet fixture enforcement", () => {
       recursive: true,
       force: true,
     });
-    fs.symlinkSync(outsideDir, path.join(gitRoot, "apps/web/src/sub"), "dir");
+    fs.symlinkSync(
+      outsideDir,
+      path.join(gitRoot, "apps/web/src/sub"),
+      DIR_SYMLINK_TYPE,
+    );
     expect(() =>
       checkFileSizeRatchet({
         rootDir: gitRoot,
@@ -603,7 +760,7 @@ describe("file-size-ratchet fixture enforcement", () => {
     ).toThrow(/Symlink directory ancestor rejected/);
   });
 
-  it("respects .gitignore in isolated git repositories using staged files without needing git commit", () => {
+  it("respects repo .gitignore while isolating against poisoned GIT_* env vars and global excludesFile", () => {
     const dir = makeTempDir("file-size-ratchet-git-");
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {});
@@ -620,18 +777,40 @@ describe("file-size-ratchet fixture enforcement", () => {
     ).toBe(true);
 
     writeRepoFile(dir, "apps/web/src/untracked-huge.ts", makeLines(1005));
-    const fail = checkFileSizeRatchet({
-      rootDir: dir,
-      baselinePath,
-      scanMode: "git",
+
+    // Poison subprocess env with GIT_INDEX_FILE, GIT_DIR, and a global excludesFile hiding *.ts.
+    const poisonDir = makeTempDir("file-size-ratchet-poison-");
+    const globalIgnore = path.join(poisonDir, "global-ignore");
+    const globalConfig = path.join(poisonDir, "global-config");
+    fs.writeFileSync(globalIgnore, "*.ts\n", "utf8");
+    fs.writeFileSync(
+      globalConfig,
+      `[core]\n\texcludesFile = ${globalIgnore.replaceAll("\\", "/")}\n`,
+      "utf8",
+    );
+    const cli = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--root", dir, "--baseline", baselinePath, "--json"],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_DIR: path.join(poisonDir, "nonexistent.git"),
+          GIT_INDEX_FILE: path.join(poisonDir, "nonexistent-index"),
+          GIT_CONFIG_GLOBAL: globalConfig,
+        },
+      },
+    );
+    expect(cli.status).toBe(1);
+    expect(JSON.parse(cli.stdout)).toMatchObject({
+      ok: false,
+      violations: [
+        expect.objectContaining({ path: "apps/web/src/untracked-huge.ts" }),
+      ],
     });
-    expect(fail.ok).toBe(false);
-    expect(fail.violations.map((v) => v.path)).toEqual([
-      "apps/web/src/untracked-huge.ts",
-    ]);
   });
 
-  it("enforces monotonic downward --update, writes atomically with LF, and rejects symlinked baseline targets", () => {
+  it("enforces monotonic downward --update, writes atomically with exclusive wx fd, preserves pre-existing EEXIST files, and rejects symlinked baseline targets", () => {
     const dir = makeTempDir();
     const baselinePath = path.join(dir, "baseline.json");
     writeBaseline(baselinePath, {
@@ -706,24 +885,51 @@ describe("file-size-ratchet fixture enforcement", () => {
       "packages/z.go": 1400,
     });
 
+    // Exclusive wx openSync must NOT unlink a pre-existing file at tmpPath when EEXIST occurs.
+    const preExistingTmp = path.join(dir, "preexisting.tmp");
+    fs.writeFileSync(preExistingTmp, "do-not-delete\n", "utf8");
+    expect(() =>
+      writeBaselineAtomically(baselinePath, "{}\n", preExistingTmp),
+    ).toThrow(/EEXIST/);
+    expect(fs.readFileSync(preExistingTmp, "utf8")).toBe("do-not-delete\n");
+
     // Symlinked baseline target must be rejected without modifying the target file.
     const victimDir = makeTempDir("file-size-ratchet-victim-");
     const victimFile = path.join(victimDir, "victim.json");
     const sentinel = '{"sentinel":true}\n';
     fs.writeFileSync(victimFile, sentinel, "utf8");
     const symlinkBaseline = path.join(dir, "symlink-baseline.json");
-    fs.symlinkSync(victimFile, symlinkBaseline, "file");
-    expect(() =>
-      updateFileSizeBaseline({
-        rootDir: dir,
-        baselinePath: symlinkBaseline,
-        allowIncrease: true,
-      }),
-    ).toThrow(/Refusing to write through symlinked baseline/);
-    expect(fs.readFileSync(victimFile, "utf8")).toBe(sentinel);
-    expect(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp"))).toEqual(
-      [],
-    );
+    let createdFileSymlink = false;
+    try {
+      fs.symlinkSync(victimFile, symlinkBaseline, "file");
+      createdFileSymlink = true;
+    } catch (err) {
+      const code =
+        err && typeof err === "object" && "code" in err ? err.code : undefined;
+      if (
+        process.platform !== "win32" ||
+        (code !== "EPERM" && code !== "EACCES")
+      ) {
+        throw err;
+      }
+    }
+    if (createdFileSymlink) {
+      expect(() =>
+        updateFileSizeBaseline({
+          rootDir: dir,
+          baselinePath: symlinkBaseline,
+          allowIncrease: true,
+        }),
+      ).toThrow(/Refusing to write through symlinked baseline/);
+      expect(fs.readFileSync(victimFile, "utf8")).toBe(sentinel);
+    } else {
+      expect(() =>
+        assertWritableBaselineTarget(symlinkBaseline, () => ({
+          isSymbolicLink: () => true,
+          isFile: () => false,
+        })),
+      ).toThrow(/Refusing to write through symlinked baseline/);
+    }
   });
 
   it("validates CLI flags strictly (rejecting conflicting modes and missing or flag-like values)", () => {

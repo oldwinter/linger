@@ -16,7 +16,7 @@ export const LEGACY_GROWTH_MARGIN = 50;
 export const SCAN_ROOTS = Object.freeze(["apps", "packages"]);
 export const SOURCE_EXTENSIONS = new Set([".go", ".ts", ".tsx"]);
 export const EXEMPT_DIR_SEGMENTS = new Set(
-  "node_modules dist build .next out coverage vendor testdata fixtures generated contracts-go __tests__ __mocks__ mocks locales i18n test tests e2e testsupport test-support acceptance benchmarks scripts".split(
+  "node_modules dist build .next out coverage vendor testdata fixtures generated contracts-go __tests__ __mocks__ mocks locales i18n test tests e2e testsupport test-support acceptance benchmarks scripts kitfixture gittest testgorace testserver".split(
     " ",
   ),
 );
@@ -26,16 +26,36 @@ export const GENERATED_HEADER_PATTERN =
   /(?:Code generated\b|DO NOT EDIT\b|@generated\b|\bauto-generated\b)/i;
 
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const GIT_REPO_ENV_VARS = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_PREFIX",
+  "GIT_SUPER_PREFIX",
+  "GIT_QUARANTINE_PATH",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+]);
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, "..");
 export const DEFAULT_BASELINE_PATH = path.join(
   SCRIPT_DIR,
   "file-size-ratchet-baseline.json",
 );
-const GIT_LS =
-  "-c core.quotePath=false ls-files -z --cached --others --exclude-standard --".split(
-    " ",
-  );
+const GIT_BASE_ARGS = [
+  "-c",
+  "safe.directory=*",
+  "-c",
+  "core.quotePath=false",
+  "-c",
+  "core.excludesFile=",
+];
 const CLI_USAGE =
   "Usage: node scripts/file-size-ratchet.mjs [--check | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
 
@@ -47,6 +67,24 @@ const isInsideRoot = (rootReal, candidateReal) =>
   candidateReal.startsWith(
     rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`,
   );
+
+export function buildIsolatedGitEnv(baseEnv = process.env) {
+  const env = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (
+      GIT_REPO_ENV_VARS.has(key) ||
+      key.startsWith("GIT_CONFIG_KEY_") ||
+      key.startsWith("GIT_CONFIG_VALUE_")
+    ) {
+      continue;
+    }
+    env[key] = value;
+  }
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
+  return env;
+}
 
 export function normalizeRepoPath(filePath) {
   const cleaned = String(filePath ?? "")
@@ -137,6 +175,104 @@ export function countLines(content) {
   return lines;
 }
 
+// Strict RFC-8259 duplicate-key check across all JSON objects (CRLF- and escape-safe).
+export function parseJsonStrict(text) {
+  const parsed = JSON.parse(text);
+  let pos = 0;
+  const len = text.length;
+  const skipWs = () => {
+    while (pos < len) {
+      const ch = text.charCodeAt(pos);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) pos += 1;
+      else break;
+    }
+  };
+  const readString = () => {
+    const start = pos;
+    pos += 1; // opening quote
+    while (pos < len) {
+      const ch = text.charCodeAt(pos);
+      if (ch === 92) {
+        pos += 2;
+        continue;
+      }
+      if (ch === 34) {
+        pos += 1;
+        return JSON.parse(text.slice(start, pos));
+      }
+      pos += 1;
+    }
+    throw new Error("Unterminated JSON string");
+  };
+  const walkValue = () => {
+    skipWs();
+    const ch = text.charCodeAt(pos);
+    if (ch === 123) {
+      pos += 1;
+      skipWs();
+      if (text.charCodeAt(pos) === 125) {
+        pos += 1;
+        return;
+      }
+      const seen = new Set();
+      while (pos < len) {
+        skipWs();
+        const key = readString();
+        if (seen.has(key))
+          throw new Error(`Duplicate JSON key: ${JSON.stringify(key)}`);
+        seen.add(key);
+        skipWs();
+        pos += 1; // ':'
+        walkValue();
+        skipWs();
+        if (text.charCodeAt(pos) === 44) {
+          pos += 1;
+          continue;
+        }
+        pos += 1; // '}'
+        return;
+      }
+    } else if (ch === 91) {
+      pos += 1;
+      skipWs();
+      if (text.charCodeAt(pos) === 93) {
+        pos += 1;
+        return;
+      }
+      while (pos < len) {
+        walkValue();
+        skipWs();
+        if (text.charCodeAt(pos) === 44) {
+          pos += 1;
+          continue;
+        }
+        pos += 1; // ']'
+        return;
+      }
+    } else if (ch === 34) {
+      readString();
+    } else {
+      while (pos < len) {
+        const c = text.charCodeAt(pos);
+        if (
+          c === 44 ||
+          c === 125 ||
+          c === 93 ||
+          c === 32 ||
+          c === 9 ||
+          c === 10 ||
+          c === 13
+        ) {
+          break;
+        }
+        pos += 1;
+      }
+    }
+  };
+  walkValue();
+  return parsed;
+}
+
 function validateBaselineKey(rawKey) {
   const parts = typeof rawKey === "string" ? rawKey.split("/") : [];
   if (
@@ -198,7 +334,7 @@ export function validateBaseline(raw) {
 export const formatBaselineJson = (b) =>
   `${JSON.stringify(validateBaseline(b), null, 2)}\n`;
 export const loadBaseline = (p = DEFAULT_BASELINE_PATH) =>
-  validateBaseline(JSON.parse(fs.readFileSync(p, "utf8")));
+  validateBaseline(parseJsonStrict(fs.readFileSync(p, "utf8")));
 
 function validateRootAndScanDirs(rootDir) {
   let rootStat;
@@ -245,17 +381,57 @@ function tryListGitFiles(rootDir, rootReal, presentRoots) {
   const io = {
     cwd: rootDir,
     encoding: "utf8",
+    env: buildIsolatedGitEnv(process.env),
     stdio: ["ignore", "pipe", "ignore"],
     maxBuffer: 64 * 1024 * 1024,
   };
   let top;
   try {
-    top = execFileSync("git", ["rev-parse", "--show-toplevel"], io).trim();
+    top = execFileSync(
+      "git",
+      [...GIT_BASE_ARGS, "rev-parse", "--show-toplevel"],
+      io,
+    ).trim();
   } catch {
     return null;
   }
   if (!top || fs.realpathSync(top) !== rootReal) return null;
-  return execFileSync("git", [...GIT_LS, ...presentRoots], io).split("\0");
+
+  const trackedRaw = execFileSync(
+    "git",
+    [...GIT_BASE_ARGS, "ls-files", "-v", "-z", "--", ...SCAN_ROOTS],
+    io,
+  );
+  const discovered = [];
+  for (const record of trackedRaw.split("\0")) {
+    if (!record) continue;
+    const tag = record[0];
+    const relPath = record[1] === " " ? record.slice(2) : record;
+    if ((tag === "S" || tag === "s") && record[1] === " ") {
+      throw new Error(
+        `Sparse checkout / skip-worktree entry detected under scan roots: ${relPath}`,
+      );
+    }
+    discovered.push(relPath);
+  }
+
+  const othersRaw = execFileSync(
+    "git",
+    [
+      ...GIT_BASE_ARGS,
+      "ls-files",
+      "-z",
+      "--others",
+      "--exclude-standard",
+      "--",
+      ...presentRoots,
+    ],
+    io,
+  );
+  for (const relPath of othersRaw.split("\0")) {
+    if (relPath) discovered.push(relPath);
+  }
+  return discovered;
 }
 
 function walkFilesystemFiles(rootDir, rootReal, presentRoots) {
@@ -349,6 +525,29 @@ function assertSafeScannedFile(rootDir, rootReal, relPath, verifiedDirs) {
   return absPath;
 }
 
+function assertCompleteScanForBaseline(scan, baseline, rootDir) {
+  const requiredRoots = [
+    ...new Set(Object.keys(baseline.files).map((key) => key.split("/")[0])),
+  ].sort(compareCodepoint);
+  for (const root of requiredRoots) {
+    if (!scan.presentRoots.includes(root)) {
+      throw new Error(
+        `Required scan root "${root}/" referenced by baseline is missing under ${rootDir}`,
+      );
+    }
+    let count = 0;
+    const prefix = `${root}/`;
+    for (const relPath of scan.files.keys()) {
+      if (relPath.startsWith(prefix)) count += 1;
+    }
+    if (count === 0) {
+      throw new Error(
+        `Scan root "${root}/" yielded 0 production source files while baseline references entries under "${root}/"`,
+      );
+    }
+  }
+}
+
 export function discoverCandidateFiles(rootDir, { scanMode = "auto" } = {}) {
   const { rootReal, presentRoots } = validateRootAndScanDirs(rootDir);
   return listCandidates(rootDir, rootReal, presentRoots, scanMode);
@@ -377,7 +576,12 @@ export function scanProductionFiles(rootDir, { scanMode = "auto" } = {}) {
     if (hasGeneratedHeader(content)) exemptGeneratedCount += 1;
     else files.set(relPath, countLines(content));
   }
-  return { files, scannedCount: files.size, exemptGeneratedCount };
+  return {
+    files,
+    scannedCount: files.size,
+    exemptGeneratedCount,
+    presentRoots,
+  };
 }
 
 export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
@@ -429,17 +633,22 @@ export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
 }
 
 export function checkFileSizeRatchet(opts = {}) {
-  const scan = scanProductionFiles(opts.rootDir ?? DEFAULT_REPO_ROOT, opts);
+  const rootDir = opts.rootDir ?? DEFAULT_REPO_ROOT;
   const base = loadBaseline(opts.baselinePath ?? DEFAULT_BASELINE_PATH);
+  const scan = scanProductionFiles(rootDir, opts);
+  assertCompleteScanForBaseline(scan, base, rootDir);
   return {
     ...evaluateFileSizeRatchet(scan.files, base),
     exemptGeneratedCount: scan.exemptGeneratedCount,
   };
 }
 
-function assertWritableBaselineTarget(targetPath) {
+export function assertWritableBaselineTarget(
+  targetPath,
+  lstatFn = fs.lstatSync,
+) {
   try {
-    const st = fs.lstatSync(targetPath);
+    const st = lstatFn(targetPath);
     if (st.isSymbolicLink())
       throw new Error(
         `Refusing to write through symlinked baseline: ${targetPath}`,
@@ -451,28 +660,50 @@ function assertWritableBaselineTarget(targetPath) {
   }
 }
 
-function writeBaselineAtomically(targetPath, content) {
+export function writeBaselineAtomically(
+  targetPath,
+  content,
+  explicitTmpPath = null,
+) {
   assertWritableBaselineTarget(targetPath);
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(targetPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
-  );
+  const tmpPath =
+    explicitTmpPath ??
+    path.join(
+      dir,
+      `.${path.basename(targetPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+    );
+  let fd = null;
+  let created = false;
   try {
-    fs.writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx" });
+    fd = fs.openSync(tmpPath, "wx", 0o644);
+    created = true;
+    fs.writeFileSync(fd, content, "utf8");
+    fs.closeSync(fd);
+    fd = null;
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      // Preserve the original write or rename error.
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error while unwinding.
+      }
+    }
+    if (created) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Preserve the original write or rename error.
+      }
     }
     throw err;
   }
 }
 
 export function updateFileSizeBaseline(opts = {}) {
+  const rootDir = opts.rootDir ?? DEFAULT_REPO_ROOT;
   const baselinePath = opts.baselinePath ?? DEFAULT_BASELINE_PATH;
   const allowIncrease = Boolean(opts.allowIncrease);
   assertWritableBaselineTarget(baselinePath);
@@ -484,7 +715,8 @@ export function updateFileSizeBaseline(opts = {}) {
         legacyGrowthMargin: LEGACY_GROWTH_MARGIN,
         files: Object.create(null),
       };
-  const scan = scanProductionFiles(opts.rootDir ?? DEFAULT_REPO_ROOT, opts);
+  const scan = scanProductionFiles(rootDir, opts);
+  assertCompleteScanForBaseline(scan, existing, rootDir);
   const prevMap = new Map(Object.entries(existing.files));
   const nextFiles = Object.create(null);
   const [added, lowered, increased, blockedIncreases] = [[], [], [], []];
