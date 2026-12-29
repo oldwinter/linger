@@ -299,10 +299,14 @@ WITH affected AS (
 ), pins AS (
     DELETE FROM message_pins WHERE tenant_id=$1::text
       AND room_id=$2::text AND message_id=$3::text
+), reactions AS (
+    DELETE FROM message_reactions WHERE tenant_id=$1::text
+      AND room_id=$2::text AND message_id=$3::text
 )
 UPDATE room_events SET payload='{"kind":"message.hidden"}'::jsonb
 WHERE tenant_id=$1::text AND room_id=$2::text
-  AND event_type='message.created' AND resource_id=$3::text
+  AND event_type IN ('message.created','message.reactions.changed')
+  AND resource_id=$3::text
 `
 
 type RemoveWithdrawnMessageReferencesParams struct {

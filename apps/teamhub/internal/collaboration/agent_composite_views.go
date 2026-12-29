@@ -492,6 +492,18 @@ func listAgentRoomCatchupMessages(
    AND m.created_at >= $4
    AND m.created_at <= $5
    AND m.message_kind IN ('conversation', 'task_terminal_notice')
+   AND NOT EXISTS (
+       SELECT 1 FROM agent_runtime_inputs withdrawn
+       WHERE withdrawn.source_kind = 'inbox'
+         AND withdrawn.source_message_id = m.id
+         AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+         AND NOT EXISTS (
+             SELECT 1 FROM agent_runtime_inputs remaining
+             WHERE remaining.source_kind = 'inbox'
+               AND remaining.source_message_id = withdrawn.source_message_id
+               AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE
+         )
+   )
    AND (btrim(coalesce(m.body, '')) <> '' OR btrim(coalesce(m.card_title, '')) <> '')
    AND r.deleted_at IS NULL
    AND r.deletion_started_at IS NULL

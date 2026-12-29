@@ -58,6 +58,12 @@ JOIN rooms room
   ON room.id=membership.room_id AND room.tenant_id=membership.tenant_id AND room.deletion_started_at IS NULL
 WHERE message.id=$2::text
   AND message.tenant_id=$3::text
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 FOR KEY SHARE OF message,membership
 `
 
@@ -108,6 +114,12 @@ JOIN rooms room
   ON room.id=membership.room_id AND room.tenant_id=membership.tenant_id AND room.deletion_started_at IS NULL
 WHERE message.id=$2::text
   AND message.room_id=$3::text
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 FOR KEY SHARE OF message,membership
 `
 

@@ -90,6 +90,12 @@ func (q *Queries) CancelUndeliveredWakesForWebhookEndpoints(ctx context.Context,
 const countRoomConversationMessages = `-- name: CountRoomConversationMessages :one
 SELECT count(*)::bigint FROM messages
 WHERE room_id=$1::text AND message_kind='conversation'
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=messages.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 `
 
 func (q *Queries) CountRoomConversationMessages(ctx context.Context, roomID string) (int64, error) {
@@ -723,6 +729,12 @@ SELECT m.id, m.body, m.created_at, author.kind AS author_kind
 FROM messages m
 JOIN actors author ON author.id=m.author_actor_id
 WHERE m.room_id=$1::text AND m.message_kind='conversation'
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
 ORDER BY m.created_at, m.id
 OFFSET $2::bigint LIMIT $3::bigint
 `

@@ -2211,6 +2211,12 @@ WHERE msg.tenant_id = $2::text
   AND msg.card_context_message_id IS NULL
   AND char_length(btrim(msg.body)) >= 6
   AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=msg.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
+  AND NOT EXISTS (
       SELECT 1 FROM public.work_item_room_links work_room
       WHERE work_room.tenant_id = msg.tenant_id
         AND work_room.room_id = msg.room_id
@@ -2302,6 +2308,12 @@ WHERE msg.tenant_id = $2::text
   AND msg.message_kind = 'conversation'
   AND msg.card_context_message_id IS NULL
   AND char_length(btrim(msg.body)) >= 6
+  AND NOT EXISTS (
+    SELECT 1 FROM agent_runtime_inputs withdrawn
+    WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=msg.id
+      AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+  )
   AND msg.created_at >= $3::timestamptz
   AND msg.created_at < $4::timestamptz
 ORDER BY msg.created_at DESC, msg.id DESC

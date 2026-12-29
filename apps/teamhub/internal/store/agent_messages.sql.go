@@ -36,7 +36,13 @@ SELECT EXISTS(
     AND message.id=$3::text
     AND (message.message_kind='conversation'
       OR (message.message_kind='agent_runtime'
-        AND $4::text=ANY(message.mentioned_actor_ids))))
+        AND $4::text=ANY(message.mentioned_actor_ids)))
+    AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+        AND NOT EXISTS (SELECT 1 FROM agent_runtime_inputs remaining WHERE remaining.source_kind='inbox' AND remaining.source_message_id=withdrawn.source_message_id AND (remaining.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb) IS NOT TRUE)
+    ))
 `
 
 type IsAgentReplySourceMessageParams struct {
