@@ -145,20 +145,36 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 		t.Fatalf("post-save token mismatch against second instance GetSnapshot: put=%q get=%q", tok1, got)
 	}
 
-	// 1. [R20 P3-04] Zero-sleep deterministic cross-instance overlap between svcA and svcB:
-	//    svcA acquires the shared OS file lock first; svcB signals right before
-	//    entering withExclusiveFileLockCtx; svcA is released only AFTER svcB is
-	//    guaranteed to be contending -> svcA deterministically wins (width=580)
-	//    and svcB deterministically fails with LayoutConflictError(tokA)!
+	// 1. [R21 P3-2] Observed live OS file-lock contention between independent
+	//    *Service instances sharing DataRoot, with bounded timeouts on every wait:
+	//    - svcA acquires the exclusive OS file lock and holds it until releaseA.
+	//    - svcB enters withExclusiveFileLockCtx and blocks on the OS lock.
+	//    - svcC probes the same lock with a 30ms deadline and MUST fail with
+	//      context.DeadlineExceeded while svcA holds the lock AND svcB has NOT
+	//      entered the critical section (proving actual live lock contention!).
+	//    - Releasing svcA lets svcB enter strictly afterward and fail cleanly
+	//      with LayoutConflictError carrying svcA's exact post-save token!
+	const waitLimit = 5 * time.Second
 	aAcquired := make(chan struct{})
 	bEnteringFileLock := make(chan struct{})
+	bAcquired := make(chan struct{})
 	releaseA := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLockA := func() { releaseOnce.Do(func() { close(releaseA) }) }
+	defer releaseLockA()
+
 	svcA.store.onLayoutLockAcquiredHook = func() {
 		close(aAcquired)
-		<-releaseA
+		select {
+		case <-releaseA:
+		case <-time.After(waitLimit):
+		}
 	}
 	svcB.store.onLayoutLockBeforeFileLock = func() {
 		close(bEnteringFileLock)
+	}
+	svcB.store.onLayoutLockAcquiredHook = func() {
+		close(bAcquired)
 	}
 
 	var (
@@ -177,7 +193,11 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 		})
 	}()
 
-	<-aAcquired
+	select {
+	case <-aAcquired:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-2] timed out waiting for svcA to acquire layout lock")
+	}
 	go func() {
 		defer wg.Done()
 		candidate := cloneLayout(seedLayout)
@@ -186,11 +206,53 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 			ExpectedToken: tok1,
 		})
 	}()
-	<-bEnteringFileLock
-	close(releaseA)
-	wg.Wait()
+	select {
+	case <-bEnteringFileLock:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-2] timed out waiting for svcB to enter file-lock acquisition")
+	}
+
+	// Prove live OS file-lock contention while svcA holds the lock: a 3rd
+	// independent *Service instance probing with a short deadline MUST block
+	// until DeadlineExceeded, and svcB MUST NOT have acquired the lock yet!
+	svcProbe := New(Config{
+		Reader:   sharedReader,
+		DataRoot: sharedRoot,
+		Now:      func() time.Time { return now },
+	})
+	probeCtx, probeCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer probeCancel()
+	_, _, probeErr := svcProbe.SaveLayoutConditional(probeCtx, scope, cloneLayout(seedLayout), SaveLayoutConditionalOptions{
+		ExpectedToken: tok1,
+	})
+	if !errors.Is(probeErr, context.DeadlineExceeded) {
+		t.Fatalf("[P3-2] expected live OS file-lock contention probe to time out with DeadlineExceeded, got: %v", probeErr)
+	}
+	select {
+	case <-bAcquired:
+		t.Fatalf("[P3-2] svcB acquired layout lock while svcA still held it")
+	default:
+	}
+
+	releaseLockA()
+	select {
+	case <-bAcquired:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-2] timed out waiting for svcB to acquire layout lock after svcA released it")
+	}
+	wgDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-2] timed out waiting for concurrent svcA/svcB goroutines to finish")
+	}
 	svcA.store.onLayoutLockAcquiredHook = nil
 	svcB.store.onLayoutLockBeforeFileLock = nil
+	svcB.store.onLayoutLockAcquiredHook = nil
 
 	if saveErrA != nil {
 		t.Fatalf("[P3-04] expected svcA to win deterministically, got error: %v", saveErrA)
@@ -460,5 +522,88 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	}
 	if memSnap1.Layout.Nodes["task:t_live"].X != 333 {
 		t.Fatalf("[R20 P3-02] empty-root GET did not observe saved layout: %+v", memSnap1.Layout.Nodes)
+	}
+
+	// 5. [R21 P2-2] Distinguish pre-existing overlapping group membership from
+	//    explicit reassignment across visible group V and unseen group U!
+	overlapSeed := Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes: map[string]NodeGeometry{
+			"task:t_shared": {X: 100, Y: 100, Width: 300, Height: 144},
+			"task:t_move":   {X: 460, Y: 100, Width: 300, Height: 144},
+		},
+		Groups: []GroupGeometry{
+			{ID: "grp_visible", Label: "Visible V", X: 20, Y: 20, Width: 400, Height: 260, NodeIDs: []string{"task:t_shared"}},
+			{ID: "grp_unseen", Label: "Unseen U", X: 440, Y: 20, Width: 400, Height: 260, NodeIDs: []string{"task:t_shared", "task:t_move"}},
+		},
+	}
+	_, overlapTok0, err := svcA.SaveLayoutConditional(ctx, scope, overlapSeed, SaveLayoutConditionalOptions{})
+	if err != nil {
+		t.Fatalf("[R21 P2-2] seed overlap layout failed: %v", err)
+	}
+	// (a) Unrelated save with unchanged visible V (still containing task:t_shared)
+	//     and omitting unseen U -> U MUST keep task:t_shared (pre-existing overlap)!
+	unrelatedSave := Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes: map[string]NodeGeometry{
+			"task:t_shared": {X: 125, Y: 100, Width: 300, Height: 144},
+			"task:t_move":   {X: 460, Y: 100, Width: 300, Height: 144},
+		},
+		Groups: []GroupGeometry{
+			{ID: "grp_visible", Label: "Visible V", X: 20, Y: 20, Width: 400, Height: 260, NodeIDs: []string{"task:t_shared"}},
+		},
+	}
+	savedOverlap, overlapTok1, err := svcA.SaveLayoutConditional(ctx, scope, unrelatedSave, SaveLayoutConditionalOptions{
+		ExpectedToken:    overlapTok0,
+		HasKnownNodeIDs:  true,
+		KnownNodeIDs:     []string{"task:t_shared", "task:t_move"},
+		HasKnownGroupIDs: true,
+		KnownGroupIDs:    []string{"grp_visible"},
+	})
+	if err != nil {
+		t.Fatalf("[R21 P2-2] unrelated overlap save failed: %v", err)
+	}
+	var gotUnseenOverlap *GroupGeometry
+	for i := range savedOverlap.Groups {
+		if savedOverlap.Groups[i].ID == "grp_unseen" {
+			gotUnseenOverlap = &savedOverlap.Groups[i]
+		}
+	}
+	if gotUnseenOverlap == nil || len(gotUnseenOverlap.NodeIDs) != 2 ||
+		gotUnseenOverlap.NodeIDs[0] != "task:t_move" || gotUnseenOverlap.NodeIDs[1] != "task:t_shared" {
+		t.Fatalf("[R21 P2-2] expected unseen group U to keep pre-existing overlapping member [task:t_move task:t_shared], got %+v", gotUnseenOverlap)
+	}
+
+	// (b) Genuine reassignment: client newly adds task:t_move into grp_visible
+	//     while omitting grp_unseen -> task:t_move MUST be stripped from U,
+	//     while pre-existing overlap task:t_shared stays in BOTH V and U!
+	reassignSave := Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes:    unrelatedSave.Nodes,
+		Groups: []GroupGeometry{
+			{ID: "grp_visible", Label: "Visible V", X: 20, Y: 20, Width: 420, Height: 260, NodeIDs: []string{"task:t_shared", "task:t_move"}},
+		},
+	}
+	savedReassign, _, err := svcA.SaveLayoutConditional(ctx, scope, reassignSave, SaveLayoutConditionalOptions{
+		ExpectedToken:    overlapTok1,
+		HasKnownNodeIDs:  true,
+		KnownNodeIDs:     []string{"task:t_shared", "task:t_move"},
+		HasKnownGroupIDs: true,
+		KnownGroupIDs:    []string{"grp_visible"},
+	})
+	if err != nil {
+		t.Fatalf("[R21 P2-2] genuine reassignment save failed: %v", err)
+	}
+	var gotUnseenAfterReassign *GroupGeometry
+	for i := range savedReassign.Groups {
+		if savedReassign.Groups[i].ID == "grp_unseen" {
+			gotUnseenAfterReassign = &savedReassign.Groups[i]
+		}
+	}
+	if gotUnseenAfterReassign == nil || len(gotUnseenAfterReassign.NodeIDs) != 1 || gotUnseenAfterReassign.NodeIDs[0] != "task:t_shared" {
+		t.Fatalf("[R21 P2-2] expected genuine reassignment to strip task:t_move from U while keeping task:t_shared, got %+v", gotUnseenAfterReassign)
 	}
 }

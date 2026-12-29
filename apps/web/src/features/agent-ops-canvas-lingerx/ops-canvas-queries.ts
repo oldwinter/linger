@@ -579,8 +579,32 @@ export function useLegacyOpsCanvasFallback(
   ]);
 }
 
-const latestLayoutWriteSeqByTenant = new Map<string, number>();
+const latestLayoutWriteSeqByClient = new WeakMap<
+  QueryClient,
+  Map<string, number>
+>();
 const layoutResponseETags = new WeakMap<object, ParsedOpsCanvasETag>();
+
+function nextLayoutWriteSeq(
+  queryClient: QueryClient,
+  tenantId: string,
+): number {
+  let byTenant = latestLayoutWriteSeqByClient.get(queryClient);
+  if (!byTenant) {
+    byTenant = new Map<string, number>();
+    latestLayoutWriteSeqByClient.set(queryClient, byTenant);
+  }
+  const seq = (byTenant.get(tenantId) ?? 0) + 1;
+  byTenant.set(tenantId, seq);
+  return seq;
+}
+
+function getLatestLayoutWriteSeq(
+  queryClient: QueryClient,
+  tenantId: string,
+): number | undefined {
+  return latestLayoutWriteSeqByClient.get(queryClient)?.get(tenantId);
+}
 
 export type SaveOpsCanvasLayoutVariables =
   | OpsCanvasLayoutUpdateRequest
@@ -620,8 +644,7 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
     }
   >({
     onMutate: () => {
-      const seq = (latestLayoutWriteSeqByTenant.get(tenantId) ?? 0) + 1;
-      latestLayoutWriteSeqByTenant.set(tenantId, seq);
+      const seq = nextLayoutWriteSeq(queryClient, tenantId);
       const baseSnapshot = queryClient.getQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
       );
@@ -703,32 +726,45 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
         },
       );
       const saved = res.data as OpsCanvasLayout;
+      const parsedETag = parseOpsCanvasETag(res.response);
+      // R21 [P2-4]: Record strong ETag capability IMMEDIATELY upon parsing the
+      // HTTP PUT response (BEFORE any stale/superseded sequence exit in
+      // onSuccess!) so a superseded PUT A returning the first strong ETag
+      // permanently marks (queryClient, tenantId) as tokenized!
+      if (parsedETag.kind === "strong") {
+        markTenantEverTokenized(queryClient, tenantId);
+        markQueryEverTokenized(queryClient, tenantId);
+        peekOpsCanvasTenantSyncStore(
+          queryClient,
+          tenantId,
+        )?.recordObservedStrongTokenCapability();
+      }
       if (saved && typeof saved === "object") {
-        layoutResponseETags.set(saved, parseOpsCanvasETag(res.response));
+        layoutResponseETags.set(saved, parsedETag);
       }
       return saved;
     },
     onSuccess: (layout, _variables, context) => {
-      // Ignore stale out-of-order PUT responses so a slower older save never
-      // reverts a newer drag/resize layout already committed locally.
-      if (
-        context &&
-        latestLayoutWriteSeqByTenant.get(context.tenantId) !== context.seq
-      ) {
-        return;
-      }
       const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
       const parsedETag: ParsedOpsCanvasETag =
         layout && typeof layout === "object"
           ? (layoutResponseETags.get(layout) ?? { kind: "absent" })
           : { kind: "absent" };
-      // R20 [P2-04]: Unconditionally record strong token capability whenever
-      // PUT returns a strong ETag, even when ACK retains a newer remote layout
-      // (and clear any stale `"tokenless"` provenance on Query & store!).
+      // R20/R21 [P2-04 & P2-4]: Unconditionally record strong token capability
+      // BEFORE stale-sequence suppression and even when ACK retains a newer
+      // remote layout (clearing any stale `"tokenless"` provenance!).
       if (parsedETag.kind === "strong") {
         markTenantEverTokenized(queryClient, tenantId);
         markQueryEverTokenized(queryClient, tenantId);
         store?.recordObservedStrongTokenCapability();
+      }
+      // Ignore stale out-of-order PUT responses so a slower older save never
+      // reverts a newer drag/resize layout already committed locally.
+      if (
+        context &&
+        getLatestLayoutWriteSeq(queryClient, context.tenantId) !== context.seq
+      ) {
+        return;
       }
       const prevQueryState = readQuerySnapshotTokenProvenance(
         queryClient,

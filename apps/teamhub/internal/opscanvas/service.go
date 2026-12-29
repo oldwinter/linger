@@ -725,17 +725,29 @@ func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutCondit
 		existingGroupsByID[g.ID] = g
 	}
 	incomingGroupIDs := make(map[string]struct{}, len(merged.Groups))
-	assignedInIncomingGroups := make(map[string]struct{})
+	// [R21 P2-2]: Track ONLY nodes newly assigned into an incoming group
+	// (absent from that group's persisted membership) so pre-existing
+	// overlapping memberships across visible group V and unseen group U are
+	// never stripped on an unrelated save!
+	newlyAssignedInIncomingGroups := make(map[string]struct{})
 	for i := range merged.Groups {
 		g := &merged.Groups[i]
 		incomingGroupIDs[g.ID] = struct{}{}
+		prev, existed := existingGroupsByID[g.ID]
+		prevMemberSet := make(map[string]struct{}, len(prev.NodeIDs))
+		if existed {
+			for _, id := range prev.NodeIDs {
+				prevMemberSet[id] = struct{}{}
+			}
+		}
 		for _, id := range g.NodeIDs {
-			assignedInIncomingGroups[id] = struct{}{}
+			if _, alreadyInGroup := prevMemberSet[id]; !alreadyInGroup {
+				newlyAssignedInIncomingGroups[id] = struct{}{}
+			}
 		}
 		if !opts.HasKnownNodeIDs {
 			continue
 		}
-		prev, existed := existingGroupsByID[g.ID]
 		if !existed || len(prev.NodeIDs) == 0 {
 			continue
 		}
@@ -756,14 +768,13 @@ func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutCondit
 		sort.Strings(g.NodeIDs)
 	}
 
-	// [R20 P2-02]: Preserve omitted persisted group frames cleanly across BOTH
-	// full and partial knownNodeIds/knownGroupIds envelopes:
+	// [R20 P2-02 / R21 P2-2]: Preserve omitted persisted group frames cleanly
+	// across BOTH full and partial knownNodeIds/knownGroupIds envelopes:
 	//  - When HasKnownGroupIDs is true: ANY persisted group absent from
 	//    knownGroupIds is preserved regardless of member count (empty 0-member
 	//    frames and frames containing exclusively known nodes both survive!),
-	//    dropping only members explicitly reassigned by the client into an
-	//    incoming group (or known nodes explicitly removed from layout.Nodes
-	//    when the client didn't retain them).
+	//    dropping only members explicitly newly reassigned by the client into
+	//    an incoming group (preserving pre-existing overlapping memberships).
 	//  - When HasKnownGroupIDs is false and HasKnownNodeIDs is true: preserve
 	//    omitted groups carrying unseen node memberships with those unseen
 	//    members intact.
@@ -777,7 +788,7 @@ func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutCondit
 			}
 			keptMembers := make([]string, 0, len(prev.NodeIDs))
 			for _, memberID := range prev.NodeIDs {
-				if _, reassigned := assignedInIncomingGroups[memberID]; reassigned {
+				if _, reassigned := newlyAssignedInIncomingGroups[memberID]; reassigned {
 					continue
 				}
 				keptMembers = append(keptMembers, memberID)

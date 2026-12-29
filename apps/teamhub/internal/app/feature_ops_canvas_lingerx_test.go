@@ -731,6 +731,18 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 		{name: "[R20 P3-01] knownGroupIds with null element", bodyPatch: map[string]any{"knownGroupIds": []any{nil}}},
 		{name: "[R20 P3-01] knownNodeIds with numeric element", bodyPatch: map[string]any{"knownNodeIds": []any{123}}},
 		{name: "[R20 P3-01] knownGroupIds with object element", bodyPatch: map[string]any{"knownGroupIds": []any{map[string]any{"id": "g1"}}}},
+		{
+			name:          "[R21 P3-1] weak If-Match + knownNodeIds with null element must return 400 before 412",
+			ifMatchValues: []string{"W/" + etag1},
+			setIfMatch:    true,
+			bodyPatch:     map[string]any{"knownNodeIds": []any{nil}},
+		},
+		{
+			name:          "[R21 P3-1] weak If-Match + knownGroupIds with blank element must return 400 before 412",
+			ifMatchValues: []string{"W/" + etag1},
+			setIfMatch:    true,
+			bodyPatch:     map[string]any{"knownGroupIds": []any{"   "}},
+		},
 	}
 	for _, tc := range bad400Cases {
 		body := make(map[string]any, len(baseValidLayout)+1)

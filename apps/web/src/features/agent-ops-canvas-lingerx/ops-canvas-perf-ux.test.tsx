@@ -8062,6 +8062,214 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
 
     tlView.unmount();
     tlUnsub();
+
+    // 9. [R21 P2-4] Superseded PUT A returning first strong ETag (after PUT B
+    //    bounced on local dual-input validation) MUST permanently record strong
+    //    token capability, AND separate QueryClients sharing a tenantId MUST
+    //    have independent write sequences!
+    const supTenant = "tenant_r21_p24_superseded_and_scoped";
+    const supKey = opsCanvasSnapshotQueryKey(supTenant);
+    const qcA = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const qcB = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const storeA = getOpsCanvasTenantSyncStore(qcA, supTenant);
+    const storeB = getOpsCanvasTenantSyncStore(qcB, supTenant);
+    const unsubA = storeA.subscribe(() => {});
+    const unsubB = storeB.subscribe(() => {});
+
+    const supT0A = storeA.beginAuthoritativeSnapshotFetch();
+    const supBaseA = storeA.ingestAuthoritativeSnapshot(
+      { ...snap580, revision: "rev-r21-p24-a0" },
+      supT0A,
+      { etagState: { kind: "absent" } },
+    );
+    storeA.endAuthoritativeSnapshotFetch(supT0A.fetchEpoch);
+    qcA.setQueryData(supKey, supBaseA);
+
+    const supT0B = storeB.beginAuthoritativeSnapshotFetch();
+    const supBaseB = storeB.ingestAuthoritativeSnapshot(
+      { ...snap580, revision: "rev-r21-p24-b0" },
+      supT0B,
+      { etagState: { kind: "absent" } },
+    );
+    storeB.endAuthoritativeSnapshotFetch(supT0B.fetchEpoch);
+    qcB.setQueryData(supKey, supBaseB);
+
+    const tokSupStrong = "c".repeat(64);
+    let resolveSupPutA!: () => void;
+    let resolveSupPutBClient!: () => void;
+    let supPutCount = 0;
+    const supRuntime = createTestTeamHubRuntime();
+    supRuntime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        supPutCount += 1;
+        const callIndex = supPutCount;
+        const layout = body as Record<string, unknown>;
+        return new Promise((resolve) => {
+          const finish = () =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  ...layout,
+                  updatedAt: "2026-12-29T19:10:00Z",
+                }),
+                {
+                  headers: {
+                    "Content-Type": "application/json",
+                    ...(callIndex === 1 ? { ETag: `"${tokSupStrong}"` } : {}),
+                  },
+                  status: 200,
+                },
+              ),
+            );
+          if (callIndex === 1) {
+            resolveSupPutA = finish;
+          } else {
+            resolveSupPutBClient = finish;
+          }
+        });
+      },
+    );
+
+    type SaveVars = Parameters<
+      ReturnType<typeof useSaveOpsCanvasLayout>["mutateAsync"]
+    >[0];
+    let triggerSaveA!: (vars: SaveVars) => Promise<unknown>;
+    let triggerSaveB!: (vars: SaveVars) => Promise<unknown>;
+    function SupHarnessA() {
+      const m = useSaveOpsCanvasLayout(supTenant);
+      triggerSaveA = (vars) => m.mutateAsync(vars);
+      return null;
+    }
+    function SupHarnessB() {
+      const m = useSaveOpsCanvasLayout(supTenant);
+      triggerSaveB = (vars) => m.mutateAsync(vars);
+      return null;
+    }
+
+    const viewA = render(
+      <QueryClientProvider client={qcA}>
+        <TeamHubRuntimeProvider runtime={supRuntime}>
+          <SupHarnessA />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    const viewB = render(
+      <QueryClientProvider client={qcB}>
+        <TeamHubRuntimeProvider runtime={supRuntime}>
+          <SupHarnessB />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // (a) Start PUT A on qcA (tokenless)
+    let putAPromise!: Promise<unknown>;
+    act(() => {
+      putAPromise = triggerSaveA({
+        layout: {
+          groups: [],
+          nodes: { "task:t1": { height: 144, width: 300, x: 401, y: 80 } },
+          version: 1,
+          viewMode: "topology",
+        },
+        sourceSnapshot: qcA.getQueryData<OpsCanvasSnapshotResponse>(supKey)!,
+      });
+    });
+    await waitFor(() => expect(supPutCount).toBe(1));
+
+    // (b) Trigger PUT B on qcA that increments qcA's sequence then fails local dual-input validation!
+    let putBErr: unknown = null;
+    await act(async () => {
+      try {
+        await triggerSaveA({
+          expectedConcurrencyToken: "d".repeat(64),
+          layout: {
+            groups: [],
+            nodes: { "task:t1": { height: 144, width: 300, x: 402, y: 80 } },
+            version: 1,
+            viewMode: "topology",
+          },
+          sourceSnapshot: qcA.getQueryData<OpsCanvasSnapshotResponse>(supKey)!,
+        });
+      } catch (err) {
+        putBErr = err;
+      }
+    });
+    expect((putBErr as { code?: string })?.code).toBe(
+      "OPS_CANVAS_PRECONDITION_UNRESOLVED",
+    );
+
+    // (c) Now superseded PUT A returns the first strong ETag!
+    await act(async () => {
+      resolveSupPutA();
+      await putAPromise;
+    });
+
+    // Subsequent missing-ETag GET on qcA MUST NOT downgrade back to "tokenless"!
+    const supT1A = storeA.beginAuthoritativeSnapshotFetch();
+    const supMissingA = storeA.ingestAuthoritativeSnapshot(
+      { ...snap580, revision: "rev-r21-p24-a1-missing-etag" },
+      supT1A,
+      { etagState: { kind: "absent" } },
+    );
+    storeA.endAuthoritativeSnapshotFetch(supT1A.fetchEpoch);
+    qcA.setQueryData(supKey, supMissingA);
+
+    let afterSupersededErr: unknown = null;
+    await act(async () => {
+      try {
+        await triggerSaveA({
+          layout: {
+            groups: [],
+            nodes: { "task:t1": { height: 144, width: 300, x: 403, y: 80 } },
+            version: 1,
+            viewMode: "topology",
+          },
+          sourceSnapshot: qcA.getQueryData<OpsCanvasSnapshotResponse>(supKey)!,
+        });
+      } catch (err) {
+        afterSupersededErr = err;
+      }
+    });
+    expect(supPutCount).toBe(1); // 0 unconditional PUT after superseded strong ETag!
+    expect((afterSupersededErr as { code?: string })?.code).toBe(
+      "OPS_CANVAS_PRECONDITION_UNRESOLVED",
+    );
+
+    // (d) Meanwhile qcB sharing the SAME tenantId has its own independent sequence
+    //     and commits cleanly without being suppressed by qcA's higher seq!
+    let putBClientPromise!: Promise<unknown>;
+    act(() => {
+      putBClientPromise = triggerSaveB({
+        layout: {
+          groups: [],
+          nodes: { "task:t1": { height: 144, width: 300, x: 555, y: 80 } },
+          version: 1,
+          viewMode: "topology",
+        },
+        sourceSnapshot: qcB.getQueryData<OpsCanvasSnapshotResponse>(supKey)!,
+      });
+    });
+    await waitFor(() => expect(supPutCount).toBe(2));
+    await act(async () => {
+      resolveSupPutBClient();
+      await putBClientPromise;
+    });
+    expect(
+      qcB.getQueryData<OpsCanvasSnapshotResponse>(supKey)?.layout.nodes[
+        "task:t1"
+      ]?.x,
+    ).toBe(555);
+
+    viewB.unmount();
+    viewA.unmount();
+    unsubB();
+    unsubA();
     view.unmount();
   });
 });

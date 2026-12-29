@@ -250,26 +250,9 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 		)
 		return
 	}
-	if ifMatchWeak {
-		curToken, tokErr := a.opsCanvas.CurrentLayoutConcurrencyToken(c.Request.Context(), scope)
-		if tokErr != nil {
-			a.writeOpsCanvasError(c, "load ops canvas layout concurrency token", tokErr)
-			return
-		}
-		if etag := formatOpsCanvasETag(curToken); etag != "" {
-			c.Header("ETag", etag)
-		}
-		c.Header("Cache-Control", "no-store")
-		c.Header("X-Content-Type-Options", "nosniff")
-		a.writeError(
-			c,
-			http.StatusPreconditionFailed,
-			"OPS_CANVAS_PRECONDITION_FAILED",
-			"If-Match requires a strong ETag validator",
-		)
-		return
-	}
-
+	// [R21 P3-1]: Validate ALL request precondition inputs (If-Match syntax,
+	// expectedConcurrencyToken syntax, dual-input agreement, knownNodeIds, and
+	// knownGroupIds -> 400) strictly BEFORE weak-validator 412 classification!
 	knownNodeIDs, hasKnownNodeIDs, knownNodesInvalid := parseOpsCanvasOptionalStringList(
 		req.KnownNodeIds.Raw,
 		req.KnownNodeIds.Present,
@@ -286,6 +269,25 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 			http.StatusBadRequest,
 			"OPS_CANVAS_INVALID_PRECONDITION",
 			"Invalid ops canvas knownNodeIds/knownGroupIds precondition metadata",
+		)
+		return
+	}
+	if ifMatchWeak {
+		curToken, tokErr := a.opsCanvas.CurrentLayoutConcurrencyToken(c.Request.Context(), scope)
+		if tokErr != nil {
+			a.writeOpsCanvasError(c, "load ops canvas layout concurrency token", tokErr)
+			return
+		}
+		if etag := formatOpsCanvasETag(curToken); etag != "" {
+			c.Header("ETag", etag)
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Header("X-Content-Type-Options", "nosniff")
+		a.writeError(
+			c,
+			http.StatusPreconditionFailed,
+			"OPS_CANVAS_PRECONDITION_FAILED",
+			"If-Match requires a strong ETag validator",
 		)
 		return
 	}
