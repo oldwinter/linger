@@ -24,6 +24,7 @@ export interface ProbedOmlxAvailability {
   readonly localModelAvailable: boolean;
   readonly activeLocalModelId: string | null;
   readonly activeLocalModelBytes: number;
+  readonly memoryArbiterYielded?: boolean;
 }
 
 interface DecodedStatusModel {
@@ -221,6 +222,18 @@ function extractTopLevelMemoryBytes(doc: Record<string, unknown>): number {
   return bytes;
 }
 
+function extractReportedArbiterYielded(
+  doc: Record<string, unknown>,
+): boolean | undefined {
+  if (typeof doc.memory_arbiter_yielded === "boolean") {
+    return doc.memory_arbiter_yielded;
+  }
+  if (typeof doc.memoryArbiterYielded === "boolean") {
+    return doc.memoryArbiterYielded;
+  }
+  return undefined;
+}
+
 function selectPreferredLoadedModel(
   models: readonly DecodedStatusModel[],
   descriptorChatModel?: string,
@@ -248,9 +261,11 @@ function decodeModelsStatusPayload(payload: unknown): {
   readonly ok: boolean;
   readonly models: readonly DecodedStatusModel[];
   readonly poolUsedBytes: number;
+  readonly memoryArbiterYielded?: boolean;
 } {
   let list: unknown[] | undefined;
   let poolUsedBytes = 0;
+  let memoryArbiterYielded: boolean | undefined;
   if (Array.isArray(payload)) {
     list = payload;
   } else if (isRecord(payload)) {
@@ -260,6 +275,7 @@ function decodeModelsStatusPayload(payload: unknown): {
       list = payload.data;
     }
     poolUsedBytes = extractTopLevelMemoryBytes(payload);
+    memoryArbiterYielded = extractReportedArbiterYielded(payload);
   }
   if (!list) {
     return { ok: false, models: [], poolUsedBytes: 0 };
@@ -269,7 +285,12 @@ function decodeModelsStatusPayload(payload: unknown): {
     const decoded = decodeCatalogEntry(item, false);
     if (decoded) models.push(decoded);
   }
-  return { ok: true, models, poolUsedBytes };
+  return {
+    ok: true,
+    models,
+    poolUsedBytes,
+    ...(memoryArbiterYielded !== undefined ? { memoryArbiterYielded } : {}),
+  };
 }
 
 function decodeApiStatusPayload(payload: unknown): {
@@ -278,6 +299,7 @@ function decodeApiStatusPayload(payload: unknown): {
   readonly loadedModels: readonly DecodedStatusModel[];
   readonly loadedCountHint?: number;
   readonly poolUsedBytes: number;
+  readonly memoryArbiterYielded?: boolean;
 } {
   if (!isRecord(payload)) {
     return {
@@ -288,6 +310,7 @@ function decodeApiStatusPayload(payload: unknown): {
     };
   }
   const poolUsedBytes = extractTopLevelMemoryBytes(payload);
+  const memoryArbiterYielded = extractReportedArbiterYielded(payload);
   const topStatus =
     typeof payload.status === "string"
       ? payload.status.trim().toLowerCase()
@@ -359,6 +382,7 @@ function decodeApiStatusPayload(payload: unknown): {
     loadedModels,
     ...(loadedCountHint !== undefined ? { loadedCountHint } : {}),
     poolUsedBytes,
+    ...(memoryArbiterYielded !== undefined ? { memoryArbiterYielded } : {}),
   };
 }
 
@@ -558,12 +582,18 @@ export async function probeLoopbackOmlxAvailability(options: {
           localModelAvailable: false,
           activeLocalModelId: null,
           activeLocalModelBytes: activeBytes,
+          ...(decoded.memoryArbiterYielded !== undefined
+            ? { memoryArbiterYielded: decoded.memoryArbiterYielded }
+            : {}),
         };
       }
       return {
         localModelAvailable: true,
         activeLocalModelId: selected.id,
         activeLocalModelBytes: activeBytes,
+        ...(decoded.memoryArbiterYielded !== undefined
+          ? { memoryArbiterYielded: decoded.memoryArbiterYielded }
+          : {}),
       };
     }
   } else if (statusRes.outcome === "unreachable") {
@@ -593,7 +623,12 @@ export async function probeLoopbackOmlxAvailability(options: {
       apiStatusMemoryBytes = decoded.poolUsedBytes;
       apiStatusLoadedHint = decoded.loadedCountHint;
       if (apiStatusLoadedHint === 0) {
-        return offline;
+        return {
+          ...offline,
+          ...(decoded.memoryArbiterYielded !== undefined
+            ? { memoryArbiterYielded: decoded.memoryArbiterYielded }
+            : {}),
+        };
       }
       const selected = selectPreferredLoadedModel(
         decoded.loadedModels,
@@ -608,6 +643,9 @@ export async function probeLoopbackOmlxAvailability(options: {
           localModelAvailable: true,
           activeLocalModelId: selected.id,
           activeLocalModelBytes: Math.max(apiStatusMemoryBytes, sumBytes),
+          ...(decoded.memoryArbiterYielded !== undefined
+            ? { memoryArbiterYielded: decoded.memoryArbiterYielded }
+            : {}),
         };
       }
     }

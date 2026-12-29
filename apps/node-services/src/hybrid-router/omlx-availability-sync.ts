@@ -10,6 +10,10 @@ import {
   normalizeLoopbackChatCompletionsUrl,
 } from "../local-arena/types.js";
 import {
+  watchAvailabilityEventFile,
+  type AvailabilityEventFileWatcherHandle,
+} from "./availability-event-watcher.js";
+import {
   clampFiniteInt,
   DEFAULT_OMLX_PROBE_TIMEOUT_MS,
   MAX_REPORTED_MODEL_BYTES,
@@ -38,6 +42,8 @@ export interface OmlxAvailabilitySyncOptions {
   readonly hasExplicitUrlOverride?: boolean;
   /** Optional explicit path to `omlx-runtime.json`. */
   readonly descriptorFile?: string;
+  /** Optional atomic daemon availability-event signal file watched via `fs.watch` (`<100ms` propagation). */
+  readonly availabilityEventFile?: string;
   /** Optional environment override for descriptor and API key resolution. */
   readonly environment?: NodeJS.ProcessEnv;
   /** Periodic poll interval in ms (default 15,000 ms). */
@@ -124,7 +130,7 @@ export function startOmlxAvailabilitySync(
     15_000,
   );
   const fetchImpl = options.fetchImpl ?? fetch;
-  const nowMs = options.nowMs ?? (() => Date.now());
+  const nowMs = options.nowMs ?? (() => options.runtimeBridge.nowMs());
   const logger: JsonLogger =
     options.logger ??
     createJsonLogger({ service: "node-services" }).child({
@@ -153,6 +159,7 @@ export function startOmlxAvailabilitySync(
   let isInternalBridgeWrite = false;
   let inFlight: Promise<LocalRuntimeAvailabilitySnapshot> | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let fileWatcher: AvailabilityEventFileWatcherHandle | undefined;
 
   const hadOwnUpdateMethod = Object.hasOwn(
     options.runtimeBridge,
@@ -206,6 +213,46 @@ export function startOmlxAvailabilitySync(
     }
   };
 
+  const reconcilePoll = (params: {
+    readonly localModelAvailable: boolean;
+    readonly activeLocalModelId: string | null;
+    readonly activeLocalModelBytes: number;
+    readonly probedMemoryArbiterYielded?: boolean;
+    readonly pollStartedArbiterGeneration: number;
+    readonly pollStartedLocalGeneration: number;
+    readonly pollStartedAtMs: number;
+  }): LocalRuntimeAvailabilitySnapshot => {
+    const priorSyncedOnce = hasSyncedOnce;
+    hasSyncedOnce = true;
+    let updated: LocalRuntimeAvailabilitySnapshot;
+    if (
+      typeof options.runtimeBridge.reconcilePolledAvailability === "function"
+    ) {
+      updated = options.runtimeBridge.reconcilePolledAvailability({
+        localModelAvailable: params.localModelAvailable,
+        activeLocalModelId: params.activeLocalModelId,
+        activeLocalModelBytes: params.activeLocalModelBytes,
+        ...(params.probedMemoryArbiterYielded !== undefined
+          ? { probedMemoryArbiterYielded: params.probedMemoryArbiterYielded }
+          : {}),
+        pollStartedArbiterGeneration: params.pollStartedArbiterGeneration,
+        pollStartedLocalGeneration: params.pollStartedLocalGeneration,
+        pollStartedAtMs: params.pollStartedAtMs,
+        observedAtMs: nowMs(),
+        hasSyncedOnce: priorSyncedOnce,
+        writeAvailability: publishInternalAvailability,
+      });
+    } else {
+      updated = publishInternalAvailability({
+        localModelAvailable: params.localModelAvailable,
+        activeLocalModelId: params.activeLocalModelId,
+        activeLocalModelBytes: params.activeLocalModelBytes,
+      });
+    }
+    lastPublishedBytes = updated.activeLocalModelBytes;
+    return updated;
+  };
+
   const readCurrentTarget = (forceRevalidate: boolean) =>
     resolveLoopbackOmlxTarget({
       configuredUrl,
@@ -220,7 +267,11 @@ export function startOmlxAvailabilitySync(
       normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
     });
 
-  const publishNonChatSnapshot = (): LocalRuntimeAvailabilitySnapshot => {
+  const publishNonChatSnapshot = (
+    pollStartedArbiterGeneration: number,
+    pollStartedLocalGeneration: number,
+    pollStartedAtMs: number,
+  ): LocalRuntimeAvailabilitySnapshot => {
     const current = options.runtimeBridge.getAvailability();
     if (!hasExternalRetrievalBytes && current.activeLocalModelBytes > 0) {
       retrievalBytes = current.activeLocalModelBytes;
@@ -229,25 +280,16 @@ export function startOmlxAvailabilitySync(
     const nextBytes = hasExternalRetrievalBytes
       ? retrievalBytes
       : current.activeLocalModelBytes;
-    const changed =
-      !hasSyncedOnce ||
-      current.localModelAvailable !== false ||
-      current.activeLocalModelId !== null ||
-      current.activeLocalModelBytes !== nextBytes;
-    hasSyncedOnce = true;
-    if (!changed) {
-      lastPublishedBytes = current.activeLocalModelBytes;
-      return current;
-    }
     // Retrieval fallback proxies hold their own resident weights; clear
     // chat availability without zeroing activeLocalModelBytes.
-    const updated = publishInternalAvailability({
+    return reconcilePoll({
       localModelAvailable: false,
       activeLocalModelId: null,
       activeLocalModelBytes: nextBytes,
+      pollStartedArbiterGeneration,
+      pollStartedLocalGeneration,
+      pollStartedAtMs,
     });
-    lastPublishedBytes = updated.activeLocalModelBytes;
-    return updated;
   };
 
   const syncNow = (): Promise<LocalRuntimeAvailabilitySnapshot> => {
@@ -263,6 +305,11 @@ export function startOmlxAvailabilitySync(
           attempt <= MAX_TARGET_GENERATION_RETRIES;
           attempt += 1
         ) {
+          const pollStartedAtMs = nowMs();
+          const ordering =
+            typeof options.runtimeBridge.getAvailabilityOrdering === "function"
+              ? options.runtimeBridge.getAvailabilityOrdering()
+              : { arbiterGeneration: 0, localModelGeneration: 0 };
           const target = readCurrentTarget(attempt > 0);
           const beforeProbe = options.runtimeBridge.getAvailability();
           if (target.descriptorState.kind === "non_chat_provider") {
@@ -283,7 +330,11 @@ export function startOmlxAvailabilitySync(
             if (stopped || stopController.signal.aborted) {
               return options.runtimeBridge.getAvailability();
             }
-            return publishNonChatSnapshot();
+            return publishNonChatSnapshot(
+              ordering.arbiterGeneration,
+              ordering.localModelGeneration,
+              pollStartedAtMs,
+            );
           }
 
           const baseRootUrl = normalizeLoopbackRootUrl(target.endpointUrl);
@@ -309,7 +360,11 @@ export function startOmlxAvailabilitySync(
 
           const postProbeTarget = readCurrentTarget(true);
           if (postProbeTarget.nonChatDescriptorProvider) {
-            return publishNonChatSnapshot();
+            return publishNonChatSnapshot(
+              ordering.arbiterGeneration,
+              ordering.localModelGeneration,
+              pollStartedAtMs,
+            );
           }
           if (
             postProbeTarget.descriptorGeneration !== target.descriptorGeneration
@@ -336,24 +391,18 @@ export function startOmlxAvailabilitySync(
                   probed.activeLocalModelBytes + preservedRetrievalBytes,
                 )
               : probed.activeLocalModelBytes;
-          const changed =
-            !hasSyncedOnce ||
-            current.localModelAvailable !== probed.localModelAvailable ||
-            current.activeLocalModelId !== probed.activeLocalModelId ||
-            current.activeLocalModelBytes !== effectiveBytes;
-          hasSyncedOnce = true;
 
-          if (!changed) {
-            lastPublishedBytes = current.activeLocalModelBytes;
-            return current;
-          }
-          const updated = publishInternalAvailability({
+          return reconcilePoll({
             localModelAvailable: probed.localModelAvailable,
             activeLocalModelId: probed.activeLocalModelId,
             activeLocalModelBytes: effectiveBytes,
+            ...(probed.memoryArbiterYielded !== undefined
+              ? { probedMemoryArbiterYielded: probed.memoryArbiterYielded }
+              : {}),
+            pollStartedArbiterGeneration: ordering.arbiterGeneration,
+            pollStartedLocalGeneration: ordering.localModelGeneration,
+            pollStartedAtMs,
           });
-          lastPublishedBytes = updated.activeLocalModelBytes;
-          return updated;
         }
         return options.runtimeBridge.getAvailability();
       } catch (error) {
@@ -375,7 +424,7 @@ export function startOmlxAvailabilitySync(
 
   const stop = async (): Promise<void> => {
     if (stopped) {
-      await inFlight?.catch(() => undefined);
+      await Promise.allSettled([inFlight, fileWatcher?.stop()]);
       restoreBridgeUpdateMethod();
       return;
     }
@@ -388,7 +437,8 @@ export function startOmlxAvailabilitySync(
     if (!stopController.signal.aborted) {
       stopController.abort(new Error("oMLX availability sync stopped"));
     }
-    await inFlight?.catch(() => undefined);
+    await Promise.allSettled([inFlight, fileWatcher?.stop()]);
+    fileWatcher = undefined;
     restoreBridgeUpdateMethod();
   };
 
@@ -405,6 +455,24 @@ export function startOmlxAvailabilitySync(
       return { syncNow, stop };
     }
     options.signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  const eventFile = options.availabilityEventFile?.trim();
+  if (eventFile) {
+    fileWatcher = watchAvailabilityEventFile({
+      filePath: eventFile,
+      logger,
+      signal: stopController.signal,
+      onEvent: (event) => {
+        try {
+          options.runtimeBridge.publishAvailabilityEvent(event, "fs_signal");
+        } catch (error) {
+          logger.log("warn", "hybrid_router.availability_signal_rejected", {
+            error: sanitizeRouterErrorMessage(error),
+          });
+        }
+      },
+    });
   }
 
   // Kick off initial probe immediately (non-blocking) and schedule periodic syncs.

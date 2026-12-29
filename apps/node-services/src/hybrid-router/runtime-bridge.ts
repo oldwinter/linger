@@ -12,11 +12,31 @@ import {
   type UsageTotalsEntry,
 } from "../usage-totals.js";
 import {
+  AvailabilityOrderingGuard,
+  DEFAULT_YIELD_LEASE_TTL_MS,
+  eventToAvailabilityPatch,
+  parseAvailabilityPushEvent,
+  resolvePrivacyModePair,
+  type AvailabilityEventApplyResult,
+  type AvailabilityEventListener,
+  type AvailabilityEventSource,
+  type AvailabilityOrderingSnapshot,
+  type AvailabilityPushEventInput,
+  type LocalRuntimeAvailabilityPatch,
+  type LocalRuntimeAvailabilitySnapshot,
+  type PrivacyAirlockRoutingMode,
+} from "./availability-events.js";
+import {
   assertOptionalBooleanField,
   classifyExecutionTargetHardened,
   saturatingAddSafeInt,
 } from "./hardening-lingerx.js";
 import type { SavingsLedger } from "./savings-ledger.js";
+import {
+  evaluateTaskTierPolicy,
+  type TaskTierPolicyRequestInput,
+  type TaskTierRoutingDecision,
+} from "./task-tier-policy.js";
 import {
   hasAsciiControlChars,
   isDangerousKey,
@@ -28,26 +48,19 @@ import {
   type TokenUsageRecord,
 } from "./types.js";
 
+export type {
+  LocalRuntimeAvailabilityPatch,
+  LocalRuntimeAvailabilitySnapshot,
+} from "./availability-events.js";
+
 const DEFAULT_MAX_PENDING_RECORDS = 512;
 const MAX_MODEL_ID_LENGTH = 128;
 const MAX_REPORTED_MODEL_BYTES = 2 * 1024 ** 4; // 2 TiB upper sanity bound
 
-export interface LocalRuntimeAvailabilitySnapshot {
-  readonly localModelAvailable: boolean;
-  readonly memoryArbiterYielded: boolean;
-  readonly effectiveLocalAvailable: boolean;
+export interface LocalRuntimePrivacyPosture {
   readonly privacyAirlockEnabled: boolean;
-  readonly activeLocalModelId: string | null;
-  readonly activeLocalModelBytes: number;
-  readonly updatedAt: string;
-}
-
-export interface LocalRuntimeAvailabilityPatch {
-  readonly localModelAvailable?: boolean;
-  readonly memoryArbiterYielded?: boolean;
-  readonly privacyAirlockEnabled?: boolean;
-  readonly activeLocalModelId?: string | null;
-  readonly activeLocalModelBytes?: number | null;
+  readonly privacyAirlockMode: PrivacyAirlockRoutingMode;
+  readonly airGapped: boolean;
 }
 
 export interface RunOperationUsageInput {
@@ -57,10 +70,28 @@ export interface RunOperationUsageInput {
   readonly usage?: readonly Record<string, unknown>[];
 }
 
+export interface ReconcilePolledAvailabilityParams {
+  readonly localModelAvailable: boolean;
+  readonly activeLocalModelId: string | null;
+  readonly activeLocalModelBytes: number;
+  readonly probedMemoryArbiterYielded?: boolean;
+  readonly pollStartedArbiterGeneration: number;
+  readonly pollStartedLocalGeneration: number;
+  readonly pollStartedAtMs: number;
+  readonly observedAtMs?: number;
+  readonly hasSyncedOnce: boolean;
+  readonly writeAvailability?: (
+    patch: LocalRuntimeAvailabilityPatch,
+  ) => LocalRuntimeAvailabilitySnapshot;
+}
+
 export interface HybridRouterRuntimeBridgeOptions {
   readonly ledger: SavingsLedger;
   readonly localModelAvailable?: boolean;
   readonly privacyAirlockEnabled?: boolean;
+  readonly privacyAirlockMode?: PrivacyAirlockRoutingMode;
+  readonly airGapped?: boolean;
+  readonly defaultYieldLeaseTtlMs?: number;
   readonly logger?: JsonLogger;
   readonly now?: () => number;
   /** Hard bound on queued fire-and-forget ledger writes under burst load (default 512). */
@@ -99,9 +130,7 @@ function parseRawRunUsageEntry(
   raw: unknown,
   fallbackRuntime: UsageLocalRuntimeType,
 ): BridgeUsageEntry | null {
-  if (!isRecord(raw)) {
-    return null;
-  }
+  if (!isRecord(raw)) return null;
   const input = readNonNegativeInt(raw.input);
   const cacheRead = readNonNegativeInt(raw.cache_read);
   const cacheWrite = readNonNegativeInt(raw.cache_write);
@@ -153,9 +182,7 @@ function toTokenUsageRecord(params: {
     params.entry.cache_write,
   );
   const outputTokens = params.entry.output;
-  if (totalInputTokens <= 0 && outputTokens <= 0) {
-    return null;
-  }
+  if (totalInputTokens <= 0 && outputTokens <= 0) return null;
   const executedOn = classifyExecutionTarget(
     params.runtimeType,
     params.entry.model,
@@ -217,6 +244,8 @@ export class HybridRouterRuntimeBridge {
   readonly #logger: JsonLogger;
   readonly #now: () => number;
   readonly #maxPendingRecords: number;
+  readonly #ordering: AvailabilityOrderingGuard;
+  readonly #eventListeners = new Set<AvailabilityEventListener>();
   readonly #onAvailabilityChange?: (
     snapshot: LocalRuntimeAvailabilitySnapshot,
   ) => void;
@@ -224,9 +253,12 @@ export class HybridRouterRuntimeBridge {
   #localModelAvailable: boolean;
   #memoryArbiterYielded = false;
   #privacyAirlockEnabled: boolean;
+  #privacyAirlockMode: PrivacyAirlockRoutingMode;
+  #airGapped: boolean;
   #activeLocalModelId: string | null = null;
   #activeLocalModelBytes = 0;
   #updatedAt: string;
+  #suppressDirectOrderingHook = false;
   #pendingCount = 0;
   #droppedCount = 0;
   #recordQueue: Promise<void> = Promise.resolve();
@@ -245,6 +277,9 @@ export class HybridRouterRuntimeBridge {
       Number.isFinite(options.maxPendingRecords)
         ? Math.max(1, Math.min(8_192, Math.trunc(options.maxPendingRecords)))
         : DEFAULT_MAX_PENDING_RECORDS;
+    this.#ordering = new AvailabilityOrderingGuard(
+      options.defaultYieldLeaseTtlMs ?? DEFAULT_YIELD_LEASE_TTL_MS,
+    );
     this.#onAvailabilityChange = options.onAvailabilityChange;
 
     this.#localModelAvailable =
@@ -252,16 +287,42 @@ export class HybridRouterRuntimeBridge {
         options.localModelAvailable,
         "localModelAvailable",
       ) ?? true;
-    this.#privacyAirlockEnabled =
+    const initialEnabled =
       assertOptionalBooleanField(
         options.privacyAirlockEnabled,
         "privacyAirlockEnabled",
       ) ?? true;
+    const initialPrivacy = resolvePrivacyModePair(
+      initialEnabled,
+      initialEnabled ? "standard" : "off",
+      initialEnabled,
+      options.privacyAirlockMode,
+    );
+    this.#privacyAirlockMode = initialPrivacy.mode;
+    this.#privacyAirlockEnabled = initialPrivacy.enabled;
+    this.#airGapped =
+      assertOptionalBooleanField(options.airGapped, "airGapped") ?? false;
     this.#updatedAt = new Date(this.#now()).toISOString();
   }
 
   get droppedRecords(): number {
     return this.#droppedCount;
+  }
+
+  nowMs(): number {
+    return this.#now();
+  }
+
+  getAvailabilityOrdering(): AvailabilityOrderingSnapshot {
+    return this.#ordering.getSnapshot();
+  }
+
+  getPrivacyPosture(): LocalRuntimePrivacyPosture {
+    return {
+      privacyAirlockEnabled: this.#privacyAirlockEnabled,
+      privacyAirlockMode: this.#privacyAirlockMode,
+      airGapped: this.#airGapped,
+    };
   }
 
   getAvailability(): LocalRuntimeAvailabilitySnapshot {
@@ -276,6 +337,140 @@ export class HybridRouterRuntimeBridge {
       activeLocalModelBytes: this.#activeLocalModelBytes,
       updatedAt: this.#updatedAt,
     };
+  }
+
+  /** Subscribes an in-process listener to availability push transitions. */
+  onAvailabilityEvent(listener: AvailabilityEventListener): () => void {
+    this.#eventListeners.add(listener);
+    return () => {
+      this.#eventListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Publishes an event-driven MemoryArbiter / availability push transition
+   * (`<1ms` in-process propagation) guarded by monotonic sequence/timestamp/generation.
+   */
+  publishAvailabilityEvent(
+    rawInput: AvailabilityPushEventInput,
+    source: AvailabilityEventSource = "in_process",
+  ): AvailabilityEventApplyResult {
+    const parsed = parseAvailabilityPushEvent(rawInput);
+    if (!parsed.ok) {
+      throw new Error(parsed.message);
+    }
+    const event = parsed.event;
+    const nowMs = this.#now();
+    const verdict = this.#ordering.acceptEvent(event, nowMs);
+    if (!verdict.accept) {
+      const staleResult: AvailabilityEventApplyResult = {
+        applied: false,
+        source,
+        staleReason: verdict.staleReason,
+        event,
+        ordering: this.#ordering.getSnapshot(),
+        availability: this.getAvailability(),
+      };
+      this.#notifyEventListeners(staleResult);
+      return staleResult;
+    }
+
+    this.#suppressDirectOrderingHook = true;
+    let snapshot: LocalRuntimeAvailabilitySnapshot;
+    try {
+      snapshot = this.updateAvailability(eventToAvailabilityPatch(event));
+    } finally {
+      this.#suppressDirectOrderingHook = false;
+    }
+
+    const appliedResult: AvailabilityEventApplyResult = {
+      applied: true,
+      source,
+      event,
+      ordering: this.#ordering.getSnapshot(),
+      availability: snapshot,
+    };
+    this.#notifyEventListeners(appliedResult);
+    return appliedResult;
+  }
+
+  /**
+   * Reconciles a periodic oMLX / daemon poll snapshot without overwriting newer
+   * pushed `memoryArbiterYielded` events, while expiring stale yield leases.
+   */
+  reconcilePolledAvailability(
+    params: ReconcilePolledAvailabilityParams,
+  ): LocalRuntimeAvailabilitySnapshot {
+    const nowMs = params.observedAtMs ?? this.#now();
+    const evaluation = this.#ordering.evaluatePoll({
+      pollStartedArbiterGeneration: params.pollStartedArbiterGeneration,
+      pollStartedLocalGeneration: params.pollStartedLocalGeneration,
+      pollStartedAtMs: params.pollStartedAtMs,
+      nowMs,
+      currentMemoryArbiterYielded: this.#memoryArbiterYielded,
+      probedLocalModelAvailable: params.localModelAvailable,
+      ...(params.probedMemoryArbiterYielded !== undefined
+        ? { probedMemoryArbiterYielded: params.probedMemoryArbiterYielded }
+        : {}),
+    });
+
+    const current = this.getAvailability();
+    const patch: LocalRuntimeAvailabilityPatch = {
+      ...(evaluation.allowLocalModelUpdate
+        ? {
+            localModelAvailable: params.localModelAvailable,
+            activeLocalModelId: params.activeLocalModelId,
+            activeLocalModelBytes: params.activeLocalModelBytes,
+          }
+        : {}),
+      ...(evaluation.nextMemoryArbiterYielded !== undefined
+        ? { memoryArbiterYielded: evaluation.nextMemoryArbiterYielded }
+        : {}),
+    };
+
+    const localChanged =
+      evaluation.allowLocalModelUpdate &&
+      (!params.hasSyncedOnce ||
+        current.localModelAvailable !== params.localModelAvailable ||
+        current.activeLocalModelId !== params.activeLocalModelId ||
+        current.activeLocalModelBytes !== params.activeLocalModelBytes);
+    const arbiterChanged =
+      evaluation.nextMemoryArbiterYielded !== undefined &&
+      current.memoryArbiterYielded !== evaluation.nextMemoryArbiterYielded;
+
+    if (!localChanged && !arbiterChanged) {
+      return current;
+    }
+
+    const write =
+      params.writeAvailability ??
+      ((nextPatch) => this.updateAvailability(nextPatch));
+    this.#suppressDirectOrderingHook = true;
+    try {
+      return write(patch);
+    } finally {
+      this.#suppressDirectOrderingHook = false;
+    }
+  }
+
+  /**
+   * Evaluates deterministic task-tier routing against live runtime availability
+   * and Privacy Airlock / Air-Gapped Mode posture.
+   */
+  decideTaskTierRoute(
+    input: TaskTierPolicyRequestInput,
+  ): TaskTierRoutingDecision {
+    const availability = this.getAvailability();
+    return evaluateTaskTierPolicy({
+      ...input,
+      localModelAvailable: availability.localModelAvailable,
+      memoryArbiterYielded: availability.memoryArbiterYielded,
+      activeLocalModelId: availability.activeLocalModelId,
+      privacyAirlockEnabled:
+        input.privacyAirlockEnabled ?? this.#privacyAirlockEnabled,
+      privacyAirlockMode: input.privacyAirlockMode ?? this.#privacyAirlockMode,
+      airGapped: input.airGapped ?? this.#airGapped,
+    });
   }
 
   /**
@@ -318,6 +513,17 @@ export class HybridRouterRuntimeBridge {
       patch.privacyAirlockEnabled,
       "privacyAirlockEnabled",
     );
+    const nextAirGapped = assertOptionalBooleanField(
+      patch.airGapped,
+      "airGapped",
+    );
+    const nextPrivacy = resolvePrivacyModePair(
+      this.#privacyAirlockEnabled,
+      this.#privacyAirlockMode,
+      nextPrivacyAirlockEnabled,
+      patch.privacyAirlockMode,
+    );
+
     this.#activeLocalModelId = nextModelId;
     this.#activeLocalModelBytes = nextModelBytes;
     if (nextLocalAvailable !== undefined) {
@@ -326,8 +532,13 @@ export class HybridRouterRuntimeBridge {
     if (nextMemoryArbiterYielded !== undefined) {
       this.#memoryArbiterYielded = nextMemoryArbiterYielded;
     }
-    if (nextPrivacyAirlockEnabled !== undefined) {
-      this.#privacyAirlockEnabled = nextPrivacyAirlockEnabled;
+    this.#privacyAirlockEnabled = nextPrivacy.enabled;
+    this.#privacyAirlockMode = nextPrivacy.mode;
+    if (nextAirGapped !== undefined) {
+      this.#airGapped = nextAirGapped;
+    }
+    if (!this.#suppressDirectOrderingHook) {
+      this.#ordering.recordDirectUpdate(patch);
     }
 
     this.#updatedAt = new Date(this.#now()).toISOString();
@@ -368,9 +579,7 @@ export class HybridRouterRuntimeBridge {
         entry,
         timestamp: this.#now(),
       });
-      if (record) {
-        this.#enqueueRecord(record);
-      }
+      if (record) this.#enqueueRecord(record);
     } catch (error) {
       this.#logger.log("warn", "hybrid_router.usage_record_skipped", {
         source: "model_invoke",
@@ -396,9 +605,7 @@ export class HybridRouterRuntimeBridge {
           entry,
           timestamp: now,
         });
-        if (record) {
-          this.#enqueueRecord(record);
-        }
+        if (record) this.#enqueueRecord(record);
       }
     } catch (error) {
       this.#logger.log("warn", "hybrid_router.usage_record_skipped", {
@@ -426,9 +633,7 @@ export class HybridRouterRuntimeBridge {
           entry,
           timestamp: now,
         });
-        if (record) {
-          this.#enqueueRecord(record);
-        }
+        if (record) this.#enqueueRecord(record);
       }
     } catch (error) {
       this.#logger.log("warn", "hybrid_router.usage_record_skipped", {
@@ -441,6 +646,22 @@ export class HybridRouterRuntimeBridge {
   /** Drains all currently queued ledger writes. */
   async flush(): Promise<void> {
     await this.#recordQueue;
+  }
+
+  #notifyEventListeners(result: AvailabilityEventApplyResult): void {
+    for (const listener of [...this.#eventListeners]) {
+      try {
+        listener(result);
+      } catch (error) {
+        this.#logger.log(
+          "warn",
+          "hybrid_router.availability_event_listener_failed",
+          {
+            error: sanitizeRouterErrorMessage(error),
+          },
+        );
+      }
+    }
   }
 
   #enqueueRecord(record: TokenUsageRecord): void {
