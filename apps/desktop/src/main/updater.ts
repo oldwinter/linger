@@ -1,6 +1,6 @@
 import { execFile, spawn as spawnProcess } from "node:child_process";
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { constants as fsConstants, createReadStream } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import {
   access,
   chmod,
@@ -82,14 +82,23 @@ import {
   normalizeCleanupPath,
   restorePersistedStagedUpdate,
   rmOptionsForPlatform,
+  sha256DigestsEqual,
   stagedMetadataPath,
   stagedRootPath,
-  verifyPackageStream,
+  verifySignedManifestForStagedUpdate,
   verifyStagedWindowsApp,
   writeStagedMetadata,
+  type SignedStagedManifest,
   type StagedCompatMetadata,
   type StagedUpdate,
+  type VerifiedStagedWindowsApp,
 } from "./staged-update-store.js";
+import {
+  verifyWindowsAppBundleSignature,
+  parseWindowsAuthenticodeSignature,
+  type WindowsAuthenticodeDetails,
+  type WindowsAuthenticodeRunner,
+} from "./windows-app-signature.js";
 import {
   DEFAULT_CHECK_FAILURE_ESCALATION_THRESHOLD,
   UpdateFetchError,
@@ -411,7 +420,14 @@ export type SpawnSetup = (
 // a locked file, then closes; /relaunch starts Linger after.
 export const SETUP_ARGS = ["/update", "/relaunch"] as const;
 
-export { STAGED_METADATA_FILE, type QuitApplyResult };
+export {
+  STAGED_METADATA_FILE,
+  parseWindowsAuthenticodeSignature,
+  verifyWindowsAppBundleSignature,
+  type QuitApplyResult,
+  type WindowsAuthenticodeDetails,
+  type WindowsAuthenticodeRunner,
+};
 
 const CHECK_DELAY_MS = 60_000;
 const CHECK_INTERVAL_MS = 60 * 60_000;
@@ -503,16 +519,6 @@ function parseContentRange(
     return undefined;
   }
   return { start, end, total };
-}
-
-function sha256DigestsEqual(actualHex: string, expectedHex: string): boolean {
-  if (!SHA256_HEX_RE.test(actualHex) || !SHA256_HEX_RE.test(expectedHex)) {
-    return false;
-  }
-  return timingSafeEqual(
-    Buffer.from(actualHex, "hex"),
-    Buffer.from(expectedHex, "hex"),
-  );
 }
 
 async function settleWithinTimeout(
@@ -2503,6 +2509,7 @@ export class UpdaterModule implements Module {
       readonly background?: boolean;
       readonly sourceGeneration?: number;
       readonly signal?: AbortSignal;
+      readonly signedManifest?: SignedStagedManifest;
     } = {},
   ): Promise<void> {
     if (!this.#options.install) return;
@@ -2591,7 +2598,24 @@ export class UpdaterModule implements Module {
             shell.version,
             options.releaseNotesUrl,
           ),
-          manifestCompat: {},
+          manifestCompat: {
+            ...(shell.requiresCleanRestart !== undefined
+              ? { requiresCleanRestart: shell.requiresCleanRestart }
+              : {}),
+            ...(shell.minCompatibleBridgeProtocol !== undefined
+              ? {
+                  minCompatibleBridgeProtocol:
+                    shell.minCompatibleBridgeProtocol,
+                }
+              : {}),
+            ...(shell.minCompatibleBackendVersion !== undefined
+              ? {
+                  minCompatibleBackendVersion:
+                    shell.minCompatibleBackendVersion,
+                }
+              : {}),
+          },
+          signedManifest: options.signedManifest,
           forceDownload: false,
         });
       });
@@ -2659,11 +2683,16 @@ export class UpdaterModule implements Module {
           this.#setState({ kind: "idle" });
           return;
         }
+        const signatureText = signature.toString("utf8");
         const manifest = verifyManifest(
           bytes,
-          signature.toString("utf8"),
+          signatureText,
           this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
         );
+        const signedManifest: SignedStagedManifest = {
+          manifestBase64: bytes.toString("base64"),
+          signature: signatureText.trim(),
+        };
         const { selectedPkg, archivePkg } = selectUpdatePackage(
           manifest,
           install.kind,
@@ -2707,6 +2736,7 @@ export class UpdaterModule implements Module {
             : [],
           releasePage: releasePageUrl(feed, manifest.version),
           manifestCompat,
+          signedManifest,
           forceDownload,
         });
       }),
@@ -3422,6 +3452,7 @@ export class UpdaterModule implements Module {
     downloadUrls,
     releasePage,
     manifestCompat,
+    signedManifest,
     forceDownload,
     priorStagedRef,
     checkStopped,
@@ -3441,6 +3472,7 @@ export class UpdaterModule implements Module {
     readonly downloadUrls: readonly URL[];
     readonly releasePage: string;
     readonly manifestCompat: StagedCompatMetadata;
+    readonly signedManifest?: SignedStagedManifest;
     readonly forceDownload: boolean;
     readonly priorStagedRef: { current: StagedUpdate | undefined };
     readonly checkStopped: () => boolean;
@@ -3708,11 +3740,27 @@ export class UpdaterModule implements Module {
           install.kind === "windows-setup" &&
           install.installDir
         ) {
+          if (
+            !signedManifest ||
+            !verifySignedManifestForStagedUpdate({
+              signedManifest,
+              mode: "windows-archive",
+              version,
+              pkg: selectedPkg,
+              platform: this.#options.platform,
+              arch: this.#options.arch,
+              publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+              compat: manifestCompat,
+            })
+          ) {
+            await rm(file, this.#rmOptions()).catch(() => undefined);
+            throw new UpdateVerificationError(
+              "Signed release manifest is missing or invalid",
+            );
+          }
           let extractedWin: {
             readonly path: string;
-            readonly helperSha256: string;
-            readonly exeSha256: string;
-          };
+          } & VerifiedStagedWindowsApp;
           try {
             extractedWin = await this.#extractWindowsArchive(
               file,
@@ -3733,14 +3781,44 @@ export class UpdaterModule implements Module {
             pkg: selectedPkg,
             helperSha256: extractedWin.helperSha256,
             exeSha256: extractedWin.exeSha256,
+            appAsarSha256: extractedWin.appAsarSha256,
+            ...(extractedWin.appUnpackedSha256 !== undefined
+              ? { appUnpackedSha256: extractedWin.appUnpackedSha256 }
+              : {}),
+            signedManifest,
             ...manifestCompat,
           };
         } else {
+          if (
+            !signedManifest ||
+            !verifySignedManifestForStagedUpdate({
+              signedManifest,
+              mode: "windows-setup",
+              version,
+              pkg: selectedPkg,
+              platform: this.#options.platform,
+              arch: this.#options.arch,
+              publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+              compat: manifestCompat,
+            })
+          ) {
+            await rm(file, this.#rmOptions()).catch(() => undefined);
+            throw new UpdateVerificationError(
+              "Signed release manifest is missing or invalid",
+            );
+          }
+          try {
+            await this.#verifyWindowsAppSignature(file);
+          } catch (error) {
+            await rm(file, this.#rmOptions()).catch(() => undefined);
+            throw error;
+          }
           staged = {
             mode: "windows-setup",
             path: file,
             version,
             pkg: selectedPkg,
+            signedManifest,
             ...manifestCompat,
           };
         }
@@ -4809,7 +4887,8 @@ export class UpdaterModule implements Module {
   async #runSetup(): Promise<void> {
     await this.#withDownloadCleanupLock(async () => {
       const staged = this.#staged;
-      if (!staged) throw new UpdateError("No update is ready");
+      if (staged?.mode !== "windows-setup")
+        throw new UpdateError("No update is ready");
       const untrackStagedPath = this.#trackActivePath(staged.path);
       const untrackStagedRoot = this.#trackActivePath(
         this.#stagedRootPath(staged),
@@ -4819,6 +4898,41 @@ export class UpdaterModule implements Module {
       );
       let spawned = false;
       try {
+        if (
+          !isValidVersion(staged.version) ||
+          !verifySignedManifestForStagedUpdate({
+            signedManifest: staged.signedManifest,
+            mode: "windows-setup",
+            version: staged.version,
+            pkg: staged.pkg,
+            platform: this.#options.platform,
+            arch: this.#options.arch,
+            publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+            compat: {
+              ...(staged.requiresCleanRestart !== undefined
+                ? { requiresCleanRestart: staged.requiresCleanRestart }
+                : {}),
+              ...(staged.minCompatibleBridgeProtocol !== undefined
+                ? {
+                    minCompatibleBridgeProtocol:
+                      staged.minCompatibleBridgeProtocol,
+                  }
+                : {}),
+              ...(staged.minCompatibleBackendVersion !== undefined
+                ? {
+                    minCompatibleBackendVersion:
+                      staged.minCompatibleBackendVersion,
+                  }
+                : {}),
+            },
+          })
+        ) {
+          this.#staged = undefined;
+          await this.#clearStagedMetadata();
+          throw new UpdateVerificationError(
+            "Staged Windows setup program failed signed manifest verification",
+          );
+        }
         const setupInfo = await lstat(staged.path).catch(() => undefined);
         if (!setupInfo || setupInfo.isSymbolicLink() || !setupInfo.isFile()) {
           this.#staged = undefined;
@@ -4826,7 +4940,19 @@ export class UpdaterModule implements Module {
           throw new UpdateError("Staged setup program is missing or invalid");
         }
         try {
-          await verifyPackageStream(createReadStream(staged.path), staged.pkg);
+          const hashed = await sha256RegularFileNoFollow(
+            staged.path,
+            undefined,
+          );
+          if (
+            hashed.size !== staged.pkg.size ||
+            !sha256DigestsEqual(hashed.sha256, staged.pkg.sha256)
+          ) {
+            throw new UpdateVerificationError(
+              "Update package does not match its checksum",
+            );
+          }
+          await this.#verifyWindowsAppSignature(staged.path);
         } catch (error) {
           this.#staged = undefined;
           await this.#clearStagedMetadata();
@@ -4905,45 +5031,103 @@ export class UpdaterModule implements Module {
       try {
         await this.#ensureSafeDownloadDirectory();
         await mkdir(logDirectory, { recursive: true, mode: 0o700 });
-        let verified: {
-          readonly helperSha256: string;
-          readonly exeSha256: string;
-        };
         try {
-          verified = await verifyStagedWindowsApp(staged.path);
+          if (!isValidVersion(staged.version)) {
+            throw new UpdateVerificationError(
+              "Staged Windows update version is invalid",
+            );
+          }
           if (
-            staged.helperSha256 &&
-            !sha256DigestsEqual(verified.helperSha256, staged.helperSha256)
+            !SHA256_HEX_RE.test(staged.helperSha256) ||
+            !SHA256_HEX_RE.test(staged.exeSha256) ||
+            !SHA256_HEX_RE.test(staged.appAsarSha256) ||
+            (staged.appUnpackedSha256 !== undefined &&
+              !SHA256_HEX_RE.test(staged.appUnpackedSha256))
           ) {
-            throw new UpdateError(
+            throw new UpdateVerificationError(
+              "Staged Windows update metadata is missing verified checksums",
+            );
+          }
+          if (
+            !verifySignedManifestForStagedUpdate({
+              signedManifest: staged.signedManifest,
+              mode: "windows-archive",
+              version: staged.version,
+              pkg: staged.pkg,
+              platform: this.#options.platform,
+              arch: this.#options.arch,
+              publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
+              compat: {
+                ...(staged.requiresCleanRestart !== undefined
+                  ? { requiresCleanRestart: staged.requiresCleanRestart }
+                  : {}),
+                ...(staged.minCompatibleBridgeProtocol !== undefined
+                  ? {
+                      minCompatibleBridgeProtocol:
+                        staged.minCompatibleBridgeProtocol,
+                    }
+                  : {}),
+                ...(staged.minCompatibleBackendVersion !== undefined
+                  ? {
+                      minCompatibleBackendVersion:
+                        staged.minCompatibleBackendVersion,
+                    }
+                  : {}),
+              },
+            })
+          ) {
+            throw new UpdateVerificationError(
+              "Staged Windows update failed signed manifest verification",
+            );
+          }
+          const verified = await verifyStagedWindowsApp(staged.path);
+          if (!sha256DigestsEqual(verified.helperSha256, staged.helperSha256)) {
+            throw new UpdateVerificationError(
               "Staged Windows update helper does not match its verified checksum",
             );
           }
-          if (
-            staged.exeSha256 &&
-            !sha256DigestsEqual(verified.exeSha256, staged.exeSha256)
-          ) {
-            throw new UpdateError(
+          if (!sha256DigestsEqual(verified.exeSha256, staged.exeSha256)) {
+            throw new UpdateVerificationError(
               "Staged Windows app executable does not match its verified checksum",
             );
           }
+          if (
+            !sha256DigestsEqual(verified.appAsarSha256, staged.appAsarSha256)
+          ) {
+            throw new UpdateVerificationError(
+              "Staged Windows app archive does not match its verified checksum",
+            );
+          }
+          if (staged.appUnpackedSha256 !== undefined) {
+            if (
+              !verified.appUnpackedSha256 ||
+              !sha256DigestsEqual(
+                verified.appUnpackedSha256,
+                staged.appUnpackedSha256,
+              )
+            ) {
+              throw new UpdateVerificationError(
+                "Staged Windows unpacked resources do not match their verified checksum",
+              );
+            }
+          } else if (verified.appUnpackedSha256 !== undefined) {
+            throw new UpdateVerificationError(
+              "Staged Windows unpacked resources do not match their verified checksum",
+            );
+          }
+          await this.#verifyWindowsAppSignature(staged.path);
         } catch (error) {
           this.#staged = undefined;
           await this.#clearStagedMetadata();
           throw error;
-        }
-        if (this.#options.verifyWindowsAppSignature) {
-          await this.#options.verifyWindowsAppSignature(staged.path);
         }
         await copyFile(sourceHelper, helperPath, fsConstants.COPYFILE_EXCL);
         const copiedDigest = await sha256RegularFileNoFollow(
           helperPath,
           undefined,
         );
-        const expectedHelperSha256 =
-          staged.helperSha256 ?? verified.helperSha256;
-        if (!sha256DigestsEqual(copiedDigest.sha256, expectedHelperSha256)) {
-          throw new UpdateError(
+        if (!sha256DigestsEqual(copiedDigest.sha256, staged.helperSha256)) {
+          throw new UpdateVerificationError(
             "Copied Windows update helper failed checksum verification",
           );
         }
@@ -5022,11 +5206,7 @@ export class UpdaterModule implements Module {
     version: string,
     installDir: string,
     trackPath: (target: string) => void,
-  ): Promise<{
-    readonly path: string;
-    readonly helperSha256: string;
-    readonly exeSha256: string;
-  }> {
+  ): Promise<{ readonly path: string } & VerifiedStagedWindowsApp> {
     const parent = path.dirname(installDir);
     const stagedParent = path.join(parent, `${STAGED_PREFIX}${version}`);
     trackPath(stagedParent);
@@ -5036,19 +5216,9 @@ export class UpdaterModule implements Module {
       const app = path.join(stagedParent, "Linger");
       if (this.#options.extract) await this.#options.extract(archive, app);
       else await unpackWindowsApp(archive, app, this.#options.platform);
-      const { helperSha256, exeSha256 } = await verifyStagedWindowsApp(app);
-      if (this.#options.verifyWindowsAppSignature) {
-        try {
-          await this.#options.verifyWindowsAppSignature(app);
-        } catch (error) {
-          throw error instanceof UpdateVerificationError
-            ? error
-            : new UpdateVerificationError(
-                error instanceof Error ? error.message : String(error),
-              );
-        }
-      }
-      return { path: app, helperSha256, exeSha256 };
+      const verified = await verifyStagedWindowsApp(app);
+      await this.#verifyWindowsAppSignature(app);
+      return { path: app, ...verified };
     } catch (error) {
       await rm(stagedParent, this.#rmOptions(true)).catch((cleanupError) => {
         this.#ctx?.log.warn("update.cleanup_failed", {
@@ -5059,6 +5229,34 @@ export class UpdaterModule implements Module {
         ? error
         : new UpdateError(`Couldn't unpack the update: ${String(error)}`);
     }
+  }
+
+  #runningWindowsExecutable(): string {
+    const install = this.#options.install;
+    if (install?.kind === "windows-setup" && install.installDir) {
+      return path.join(install.installDir, "LingerX.exe");
+    }
+    return process.execPath;
+  }
+
+  async #verifyWindowsAppSignature(stagedTarget: string): Promise<void> {
+    if (this.#options.verifyWindowsAppSignature) {
+      try {
+        await this.#options.verifyWindowsAppSignature(stagedTarget);
+      } catch (error) {
+        throw error instanceof UpdateVerificationError
+          ? error
+          : new UpdateVerificationError(
+              error instanceof Error ? error.message : String(error),
+            );
+      }
+      return;
+    }
+    if (process.platform !== "win32") return;
+    await verifyWindowsAppBundleSignature(
+      stagedTarget,
+      this.#runningWindowsExecutable(),
+    );
   }
 
   #expectedUid(): number | undefined {
@@ -5555,7 +5753,11 @@ export class UpdaterModule implements Module {
       currentVersion: this.#options.version,
       downloadDirectory: this.#options.downloadDirectory,
       platform: this.#options.platform,
+      arch: this.#options.arch,
+      publicKey: this.#options.publicKey ?? UPDATE_PUBLIC_KEY,
       install: this.#options.install,
+      verifyWindowsAppSignature: (target) =>
+        this.#verifyWindowsAppSignature(target),
       ...(this.#ctx?.log ? { log: this.#ctx.log } : {}),
     });
     if (!restored || this.#generation !== generation || this.#staged) return;
@@ -5573,38 +5775,6 @@ export class UpdaterModule implements Module {
           reason: error instanceof Error ? error.message : String(error),
         });
         await this.#discardInvalidStage(stagedWrapper);
-        await this.#clearStagedMetadata();
-        return;
-      }
-      if (this.#generation !== generation || this.#staged) return;
-    } else if (restored.mode === "windows-archive") {
-      try {
-        const verified = await verifyStagedWindowsApp(restored.path);
-        if (
-          restored.helperSha256 &&
-          !sha256DigestsEqual(verified.helperSha256, restored.helperSha256)
-        ) {
-          throw new UpdateError(
-            "Staged Windows update helper does not match its verified checksum",
-          );
-        }
-        if (
-          restored.exeSha256 &&
-          !sha256DigestsEqual(verified.exeSha256, restored.exeSha256)
-        ) {
-          throw new UpdateError(
-            "Staged Windows app executable does not match its verified checksum",
-          );
-        }
-        if (this.#options.verifyWindowsAppSignature) {
-          await this.#options.verifyWindowsAppSignature(restored.path);
-        }
-      } catch (error) {
-        this.#ctx?.log.warn("update.staged_restore_rejected", {
-          version: restored.version,
-          reason: error instanceof Error ? error.message : String(error),
-        });
-        await this.#removeStaged(restored);
         await this.#clearStagedMetadata();
         return;
       }
