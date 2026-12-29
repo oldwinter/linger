@@ -224,6 +224,7 @@ type AppStore struct {
 	testAfterRelayWithdraw      func()
 	testBeforeBindWorkspace     func()
 	testAfterBindWorkspace      func()
+	testBeforeSupersededErrLock func()
 	biometricLocked             bool
 	notificationPrivacyEpoch    uint64
 	rttMs                       int

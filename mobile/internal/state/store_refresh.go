@@ -65,10 +65,16 @@ func (s *AppStore) revokeRefresh(client *api.Client, gen, seq uint64) {
 //     online so reconnect replay is preserved, or (empty, nil) when offline so
 //     offline replay stays suppressed.
 func (s *AppStore) supersededRefreshOutcomeLocked(
+	ctx context.Context,
 	connGen uint64,
 	client *api.Client,
 	expectedSession OutboxSession,
 ) (OutboxSession, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return OutboxSession{}, err
+		}
+	}
 	if s.connGen != connGen || s.client != client {
 		return OutboxSession{}, context.Canceled
 	}
@@ -103,15 +109,28 @@ func (s *AppStore) supersededTransientErrorOutcome(
 	expectedSession OutboxSession,
 	origErr error,
 ) (OutboxSession, error) {
-	if ctx.Err() != nil || identityDenied(origErr) {
+	if identityDenied(origErr) {
 		return OutboxSession{}, origErr
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return OutboxSession{}, err
+		}
+	}
+	if hook := s.testBeforeSupersededErrLock; hook != nil {
+		hook()
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return OutboxSession{}, err
+		}
+	}
 	if s.connGen != connGen || s.client != client || myRefreshSeq >= s.appliedRefreshSeq {
 		return OutboxSession{}, origErr
 	}
-	sess, supErr := s.supersededRefreshOutcomeLocked(connGen, client, expectedSession)
+	sess, supErr := s.supersededRefreshOutcomeLocked(ctx, connGen, client, expectedSession)
 	if supErr != nil || !sess.Verified || !sess.Online {
 		return OutboxSession{}, origErr
 	}
@@ -167,12 +186,16 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	// Revoke a previous binding as soon as the authenticated account
 	// changes, including when the following tenant request fails or stalls.
 	s.mu.Lock()
-	if s.connGen != connGen || s.client != client || ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return OutboxSession{}, err
+	}
+	if s.connGen != connGen || s.client != client {
 		s.mu.Unlock()
 		return OutboxSession{}, context.Canceled
 	}
 	if myRefreshSeq < s.appliedRefreshSeq {
-		sess, supErr := s.supersededRefreshOutcomeLocked(connGen, client, pinnedSession)
+		sess, supErr := s.supersededRefreshOutcomeLocked(ctx, connGen, client, pinnedSession)
 		s.mu.Unlock()
 		return sess, supErr
 	}
@@ -275,12 +298,16 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		}
 	}
 	s.mu.RLock()
-	if s.connGen != connGen || s.client != client || ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
+		s.mu.RUnlock()
+		return OutboxSession{}, err
+	}
+	if s.connGen != connGen || s.client != client {
 		s.mu.RUnlock()
 		return OutboxSession{}, context.Canceled
 	}
 	if myRefreshSeq < s.appliedRefreshSeq {
-		sess, supErr := s.supersededRefreshOutcomeLocked(connGen, client, pinnedSession)
+		sess, supErr := s.supersededRefreshOutcomeLocked(ctx, connGen, client, pinnedSession)
 		s.mu.RUnlock()
 		return sess, supErr
 	}
@@ -587,12 +614,16 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	}
 
 	s.mu.RLock()
-	if s.connGen != connGen || s.client != client || ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
+		s.mu.RUnlock()
+		return OutboxSession{}, err
+	}
+	if s.connGen != connGen || s.client != client {
 		s.mu.RUnlock()
 		return OutboxSession{}, context.Canceled
 	}
 	if myRefreshSeq < s.appliedRefreshSeq {
-		sess, supErr := s.supersededRefreshOutcomeLocked(connGen, client, session)
+		sess, supErr := s.supersededRefreshOutcomeLocked(ctx, connGen, client, session)
 		s.mu.RUnlock()
 		return sess, supErr
 	}
@@ -619,16 +650,20 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	}
 
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return OutboxSession{}, err
+	}
 	if s.connGen != connGen || s.client != client {
 		s.mu.Unlock()
 		return OutboxSession{}, context.Canceled
 	}
 	if myRefreshSeq < s.appliedRefreshSeq {
-		sess, supErr := s.supersededRefreshOutcomeLocked(connGen, client, session)
+		sess, supErr := s.supersededRefreshOutcomeLocked(ctx, connGen, client, session)
 		s.mu.Unlock()
 		return sess, supErr
 	}
-	if s.outboxSessionLocked().Generation != session.Generation || ctx.Err() != nil {
+	if s.outboxSessionLocked().Generation != session.Generation {
 		s.mu.Unlock()
 		return OutboxSession{}, context.Canceled
 	}
@@ -732,12 +767,16 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		// Re-verify generation before touching SQLite cache so a concurrent
 		// Disconnect() cannot race with cache writes or stats updates.
 		s.mu.RLock()
+		if err := ctx.Err(); err != nil {
+			s.mu.RUnlock()
+			return OutboxSession{}, err
+		}
 		sameConn := s.connGen == connGen && s.client == client && s.cacheStore == cs
 		superseded := myRefreshSeq < s.appliedRefreshSeq
 		var supSession OutboxSession
 		var supErr error
 		if sameConn && superseded {
-			supSession, supErr = s.supersededRefreshOutcomeLocked(connGen, client, session)
+			supSession, supErr = s.supersededRefreshOutcomeLocked(ctx, connGen, client, session)
 		}
 		s.mu.RUnlock()
 		if !sameConn {
@@ -767,12 +806,16 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	// Revalidate supersession and active binding after cache persistence so an
 	// unbound reset or owner change during UpsertRooms never returns nil.
 	s.mu.RLock()
-	if s.connGen != connGen || s.client != client || ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
+		s.mu.RUnlock()
+		return OutboxSession{}, err
+	}
+	if s.connGen != connGen || s.client != client {
 		s.mu.RUnlock()
 		return OutboxSession{}, context.Canceled
 	}
 	if myRefreshSeq < s.appliedRefreshSeq {
-		sess, supErr := s.supersededRefreshOutcomeLocked(connGen, client, session)
+		sess, supErr := s.supersededRefreshOutcomeLocked(ctx, connGen, client, session)
 		s.mu.RUnlock()
 		return sess, supErr
 	}

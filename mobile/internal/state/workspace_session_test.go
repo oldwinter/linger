@@ -1587,6 +1587,196 @@ func TestWorkspaceSupersededTransientRefreshErrorPreservesReplay(t *testing.T) {
 	})
 }
 
+func TestWorkspaceSupersededCanceledRefreshNeverReturnsNil(t *testing.T) {
+	t.Parallel()
+
+	t.Run("lock-wait-cancel-after-superseded-503", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+		srv.SeedAllFixtures()
+
+		store := newTestAppStore(t, nil)
+		if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+			t.Fatalf("ConfigurePreviewHost: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, store)
+
+		var gateMe atomic.Bool
+		gateMe.Store(true)
+		r1AtMe := make(chan struct{})
+		releaseR1Me := make(chan struct{})
+		freeR1Me := sync.OnceFunc(func() { close(releaseR1Me) })
+		t.Cleanup(freeR1Me)
+
+		srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == "/v0/me" && gateMe.Swap(false) {
+				close(r1AtMe)
+				select {
+				case <-releaseR1Me:
+				case <-r.Context().Done():
+					return true
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			return false
+		})
+
+		r1Ctx, r1Cancel := context.WithCancel(ctx)
+		defer r1Cancel()
+		// Cancel r1Ctx right after the pre-lock check and before s.mu.RLock() inside supersededTransientErrorOutcome.
+		store.testBeforeSupersededErrLock = func() {
+			r1Cancel()
+		}
+
+		r1Done := make(chan error, 1)
+		go func() { r1Done <- store.RefreshActiveHost(r1Ctx) }()
+		select {
+		case <-r1AtMe:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for R1 at /v0/me")
+		}
+
+		// Identical R2 succeeds and advances appliedRefreshSeq > R1.
+		if err := store.RefreshActiveHost(ctx); err != nil {
+			t.Fatalf("R2 RefreshActiveHost failed: %v", err)
+		}
+
+		// Release R1's 503: R1's ctx cancels while waiting to acquire s.mu.RLock().
+		freeR1Me()
+		if err := <-r1Done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("superseded 503 canceled while awaiting s.mu returned %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("cancel-during-legacy-messages-after-identical-r2", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+		srv.SeedAllFixtures()
+
+		store := newTestAppStore(t, nil)
+		if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+			t.Fatalf("ConfigurePreviewHost: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, store)
+
+		var gateMessages atomic.Bool
+		gateMessages.Store(true)
+		r1AtMessages := make(chan struct{})
+		releaseR1Messages := make(chan struct{})
+		freeR1Messages := sync.OnceFunc(func() { close(releaseR1Messages) })
+		t.Cleanup(freeR1Messages)
+
+		srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+			if strings.HasSuffix(r.URL.Path, "/inbox/needs-you") {
+				// Force legacy /messages scan path.
+				w.WriteHeader(http.StatusNotFound)
+				return true
+			}
+			if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v0/rooms/") && strings.HasSuffix(r.URL.Path, "/messages") && gateMessages.Swap(false) {
+				close(r1AtMessages)
+				select {
+				case <-releaseR1Messages:
+				case <-r.Context().Done():
+					return true
+				}
+			}
+			return false
+		})
+
+		r1Ctx, r1Cancel := context.WithCancel(ctx)
+		defer r1Cancel()
+		r1Done := make(chan error, 1)
+		go func() { r1Done <- store.RefreshActiveHost(r1Ctx) }()
+		select {
+		case <-r1AtMessages:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for R1 at legacy /messages")
+		}
+
+		// Identical R2 completes cleanly, superseding R1.
+		if err := store.RefreshActiveHost(ctx); err != nil {
+			t.Fatalf("R2 RefreshActiveHost failed: %v", err)
+		}
+
+		// Cancel R1 while blocked in /messages and release.
+		r1Cancel()
+		freeR1Messages()
+		if err := <-r1Done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("superseded R1 canceled during legacy /messages returned %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("cancel-during-cache-write-after-identical-r2", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatalf("NewFakeServer: %v", err)
+		}
+		t.Cleanup(srv.Close)
+		srv.SeedAllFixtures()
+
+		store := newTestAppStore(t, nil)
+		if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+			t.Fatalf("ConfigurePreviewHost: %v", err)
+		}
+		waitInitialConnectSettled(t, ctx, store)
+
+		var blockEmbed atomic.Bool
+		embedStarted := make(chan struct{})
+		releaseEmbed := make(chan struct{})
+		freeEmbed := sync.OnceFunc(func() { close(releaseEmbed) })
+		t.Cleanup(freeEmbed)
+		store.Cache().SetEmbedder("r6-cancel-cache-write", func(string) []float32 {
+			if blockEmbed.Swap(false) {
+				close(embedStarted)
+				<-releaseEmbed
+			}
+			return []float32{1, 0}
+		})
+
+		blockEmbed.Store(true)
+		r1Ctx, r1Cancel := context.WithCancel(ctx)
+		defer r1Cancel()
+		r1Done := make(chan error, 1)
+		go func() { r1Done <- store.RefreshActiveHost(r1Ctx) }()
+		select {
+		case <-embedStarted:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for R1 inside UpsertRooms")
+		}
+
+		// Identical R2 completes cleanly, superseding R1.
+		if err := store.RefreshActiveHost(ctx); err != nil {
+			t.Fatalf("R2 RefreshActiveHost failed: %v", err)
+		}
+
+		// Cancel R1 during UpsertRooms and release.
+		r1Cancel()
+		freeEmbed()
+		if err := <-r1Done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("superseded R1 canceled during UpsertRooms returned %v, want context.Canceled", err)
+		}
+	})
+}
+
 func TestWorkspaceSupersededRefreshNeverReturnsNilOnUnboundWorkspace(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)

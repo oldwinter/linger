@@ -199,12 +199,16 @@ func (s *AppStore) bindWorkspaceSession(
 	defer s.workspaceMu.Unlock()
 	s.mu.Lock()
 	h, ok := s.cfg.ActiveHost()
-	if !ok || s.connGen != gen || s.client != client || s.identityHostID != h.ID || (!s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt)) || s.biometricLocked || ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return OutboxSession{}, false, err
+	}
+	if !ok || s.connGen != gen || s.client != client || s.identityHostID != h.ID || (!s.profileAddedAt.IsZero() && !s.profileAddedAt.Equal(h.AddedAt)) || s.biometricLocked {
 		s.mu.Unlock()
 		return OutboxSession{}, false, context.Canceled
 	}
 	if seq < s.appliedRefreshSeq {
-		sess, supErr := s.supersededRefreshOutcomeLocked(gen, client, expectedSession)
+		sess, supErr := s.supersededRefreshOutcomeLocked(ctx, gen, client, expectedSession)
 		s.mu.Unlock()
 		return sess, true, supErr
 	}
