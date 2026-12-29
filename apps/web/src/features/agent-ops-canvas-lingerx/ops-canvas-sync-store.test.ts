@@ -10,7 +10,6 @@ import {
 } from "./ops-canvas-model";
 import {
   type OpsCanvasTenantSyncStore,
-  computeLayoutTopologySignature,
   getOpsCanvasTenantSyncStore,
   hasQueryAbandonedRefresh,
   markQueryAbandonedRefresh,
@@ -3288,130 +3287,10 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     ).toBe(0);
   });
 
-  it("[R10-02, R10-03, R11-08, R11-09] never caps or discards genuine layout invalidation chains, enforces raw persisted topology signatures, and closes R10 delimiter collision", async () => {
-    // [R10-03 & R11-09] Real R10 delimiter collision fixture (empty nodeIds,
-    // no duplicate trailing `,,[]` in label — fails on R10, passes on R12!)
+  it("[R10-02] never caps or discards genuine layout invalidation chains across identical intermediate widths", async () => {
+    // [R10-02a/b/c] Genuine layout-critical invalidation chains MUST drain 100%
+    // without ever capping or breaking early on identical intermediate widths!
     const base = makeBaseSnapshot();
-    const twoGroupSnap: OpsCanvasSnapshotResponse = {
-      ...base,
-      layout: {
-        ...base.layout,
-        groups: [
-          {
-            height: 260,
-            id: "grp_a",
-            label: "Group A",
-            nodeIds: [],
-            width: 440,
-            x: 100,
-            y: 40,
-          },
-          {
-            height: 260,
-            id: "grp_b",
-            label: "Group B",
-            nodeIds: [],
-            width: 320,
-            x: 600,
-            y: 40,
-          },
-        ],
-      },
-    };
-    const collidingLabelSnap: OpsCanvasSnapshotResponse = {
-      ...base,
-      layout: {
-        ...base.layout,
-        groups: [
-          {
-            height: 260,
-            id: "grp_a",
-            label: "Group A,,[];grp_b:600,40,320,260,Group B",
-            nodeIds: [],
-            width: 440,
-            x: 100,
-            y: 40,
-          },
-        ],
-      },
-    };
-    expect(computeLayoutTopologySignature(twoGroupSnap)).not.toBe(
-      computeLayoutTopologySignature(collidingLabelSnap),
-    );
-
-    // [R11-08] Raw persisted viewMode & viewport.zoom MUST NOT be collapsed by
-    // display normalization/clamping (`compact` vs `topology`, 0.1 vs 0.2, 3 vs 4)
-    expect(
-      computeLayoutTopologySignature({
-        ...base,
-        layout: { ...base.layout, viewMode: "compact" },
-      }),
-    ).not.toBe(
-      computeLayoutTopologySignature({
-        ...base,
-        layout: { ...base.layout, viewMode: "topology" },
-      }),
-    );
-    expect(
-      computeLayoutTopologySignature({
-        ...base,
-        layout: {
-          ...base.layout,
-          viewport: { x: 0, y: 0, zoom: 0.1 },
-        },
-      }),
-    ).not.toBe(
-      computeLayoutTopologySignature({
-        ...base,
-        layout: {
-          ...base.layout,
-          viewport: { x: 0, y: 0, zoom: 0.2 },
-        },
-      }),
-    );
-    expect(
-      computeLayoutTopologySignature({
-        ...base,
-        layout: {
-          ...base.layout,
-          viewport: { x: 0, y: 0, zoom: 3 },
-        },
-      }),
-    ).not.toBe(
-      computeLayoutTopologySignature({
-        ...base,
-        layout: {
-          ...base.layout,
-          viewport: { x: 0, y: 0, zoom: 4 },
-        },
-      }),
-    );
-
-    const baseSig = computeLayoutTopologySignature(base);
-    // Volatile-only changes MUST NOT change signature
-    expect(
-      computeLayoutTopologySignature({
-        ...base,
-        generatedAt: "2026-12-29T00:00:00Z",
-        nodes: base.nodes.map((n) => ({
-          ...n,
-          status: "done",
-          summary: "Volatile status changed",
-          updatedAt: "2026-12-29T00:00:00Z",
-        })),
-        revision: "rev-volatile-only",
-      }),
-    ).toBe(baseSig);
-
-    // Persisted layout.version change MUST change signature
-    expect(
-      computeLayoutTopologySignature({
-        ...base,
-        layout: { ...base.layout, version: (base.layout.version ?? 1) + 1 },
-      }),
-    ).not.toBe(baseSig);
-
-    // Persisted node roomId membership identity change MUST change signature
     const withRoomBase: OpsCanvasSnapshotResponse = {
       ...base,
       nodes: [
@@ -3444,39 +3323,6 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
         },
       ],
     };
-    const roomBaseSig = computeLayoutTopologySignature(withRoomBase);
-    expect(
-      computeLayoutTopologySignature({
-        ...withRoomBase,
-        nodes: withRoomBase.nodes.map((n) =>
-          n.id === "room:r1" ? { ...n, roomId: "r1_rebound" } : n,
-        ),
-      }),
-    ).not.toBe(roomBaseSig);
-
-    // Persisted zone sharedWikiRefs change MUST change signature
-    expect(
-      computeLayoutTopologySignature({
-        ...withRoomBase,
-        zones: [
-          {
-            ...withRoomBase.zones![0]!,
-            sharedWikiRefs: [
-              {
-                documentId: "doc_1",
-                kind: "document",
-                readOnly: true,
-                refId: "ref_1",
-                title: "Spec",
-              },
-            ],
-          },
-        ],
-      }),
-    ).not.toBe(roomBaseSig);
-
-    // [R10-02a/b/c] Genuine layout-critical invalidation chains MUST drain 100%
-    // without ever capping or breaking early on identical intermediate widths!
     const tenantId = "t_r10_genuine_chains";
     const key = opsCanvasSnapshotQueryKey(tenantId);
     const queryClient = new QueryClient({
@@ -3749,5 +3595,88 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     // Removing the Query drops the Query-lifetime WeakMap entry cleanly (0 leaks!)
     queryClient.removeQueries({ exact: true, queryKey: key });
     expect(hasQueryAbandonedRefresh(queryClient, tenantId)).toBe(false);
+  });
+
+  it("[R12-03] releases abandoned idle standalone resync failure (HTTP 500) after ACK PUT + unmount + eviction so store & QueryCache listener evict cleanly", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 0, retry: false } },
+    });
+    const tenantId = "t_r12_03_abandoned_resync_500";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const runtime = createTestTeamHubRuntime();
+    const baseSnap = makeBaseSnapshot();
+    queryClient.setQueryData(key, baseSnap);
+
+    let resolvePut:
+      | ((layout: OpsCanvasSnapshotResponse["layout"]) => void)
+      | null = null;
+    let rejectResyncGet: ((err: Error) => void) | null = null;
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) =>
+        new Promise((resolve) => {
+          resolvePut = (layout) => resolve(layout);
+          void body;
+        }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectResyncGet = reject;
+        }),
+    );
+
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    const unsub = store.subscribe(() => {});
+    store.hydrateIfUnseeded(baseSnap);
+
+    // 1. User drags task -> PUT starts.
+    store.recordNodePos("task:t1", 950, 120);
+    store.scheduleLayoutPut({
+      client: runtime.client,
+      fallbackLens: "topology",
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      queryClient,
+      stageSize: { height: 760, width: 1200 },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(resolvePut).not.toBeNull();
+
+    // 2. Layout-critical SSE arrives while PUT is in flight -> arms resync.
+    store.markPendingResync();
+
+    // 3. PUT ACKs -> all local deltas confirmed -> standalone resync GET starts.
+    resolvePut!({
+      ...baseSnap.layout,
+      nodes: {
+        ...baseSnap.layout.nodes,
+        "task:t1": { height: 144, width: 300, x: 950, y: 120 },
+      },
+      updatedAt: "2026-12-29T00:01:00Z",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(rejectResyncGet).not.toBeNull();
+
+    // 4. Last subscriber unmounts AND query evicts (gcTime: 0) WHILE resync GET
+    //    is still in flight.
+    unsub();
+    store.releaseAbandonedIdleResyncOnLastUnmount();
+    queryClient.removeQueries({ exact: true, queryKey: key });
+
+    // 5. In-flight standalone resync GET fails with HTTP 500 -> store MUST clear
+    //    resyncBlockedByFailure and evict (0 stores, 0 QueryCache listeners)!
+    rejectResyncGet!(new Error("HTTP 500 standalone resync failed"));
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(peekOpsCanvasTenantSyncStore(queryClient, tenantId)).toBeUndefined();
+    expect(
+      (queryClient.getQueryCache() as unknown as { listeners: Set<unknown> })
+        .listeners.size,
+    ).toBe(0);
+    expect(queryClient.getQueryCache().getAll().length).toBe(0);
   });
 });

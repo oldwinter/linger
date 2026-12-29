@@ -578,7 +578,7 @@ const KEYBOARD_RESIZE_LARGE_STEP = 48;
 
 /**
  * Dedicated top-level interaction overlay for group and Project Context Zone
- * corner resize handles. Mounted above node cards (`z-[25]`) so cards inside
+ * corner resize handles. Mounted above node cards (zIndex 25) so cards inside
  * a compact 320x220 zone can never occlude or trap the resize corner, and
  * supports keyboard resizing via Arrow keys and Enter.
  */
@@ -681,8 +681,9 @@ export const OpsCanvasGroupResizeOverlay = memo(
 
     return (
       <div
-        className="pointer-events-none absolute left-0 top-0 z-[25]"
+        className="pointer-events-none absolute left-0 top-0"
         data-testid="ops-canvas-group-resize-overlay"
+        style={{ zIndex: 25 }}
       >
         {validGroups.map((group) => {
           const isZone = Boolean(activeZonesById?.has(group.id));
@@ -696,7 +697,7 @@ export const OpsCanvasGroupResizeOverlay = memo(
               aria-label={t(m.groupResizeAria, {
                 label: safeLabel || group.id,
               })}
-              className="pointer-events-auto absolute left-0 top-0 inline-flex size-5 cursor-nwse-resize items-end justify-end rounded-br-xl p-1 text-app-muted/75 transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="pointer-events-auto absolute left-0 top-0 inline-flex size-5 cursor-nwse-resize items-end justify-end rounded-lg p-1 text-app-muted/75 transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-ops-group-resize={group.id}
               data-testid={`ops-canvas-group-resize-${group.id}`}
               data-voice-risk="confirm"

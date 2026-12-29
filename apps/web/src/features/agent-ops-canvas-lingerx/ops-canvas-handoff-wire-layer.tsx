@@ -227,6 +227,14 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
             transform: `translate3d(${pillPosition.x}px, ${pillPosition.y}px, 0) translate(-50%, -50%)`,
           };
 
+          const pillZIndex = isActionableApproval
+            ? 26
+            : isDimmed
+              ? 5
+              : isSelected || (Boolean(spotlightNodeId) && isSpotlightConnected)
+                ? 19
+                : 8;
+
           if (compact) {
             return (
               <button
@@ -238,16 +246,13 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                   "absolute flex size-[18px] items-center justify-center rounded-full border shadow-sm transition-opacity duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                   isActionableApproval
                     ? isDimmed
-                      ? "pointer-events-auto z-[26] opacity-90"
-                      : "pointer-events-auto z-[26] opacity-100"
+                      ? "pointer-events-auto opacity-90"
+                      : "pointer-events-auto opacity-100"
                     : isDimmed
-                      ? "pointer-events-none z-[5] opacity-25"
-                      : isSelected ||
-                          (Boolean(spotlightNodeId) && isSpotlightConnected)
-                        ? "pointer-events-auto z-[19] opacity-100"
-                        : "pointer-events-auto z-[8] opacity-100",
+                      ? "pointer-events-none"
+                      : "pointer-events-auto opacity-100",
                   visualStateCompactSurface(visualState),
-                  isSelected ? "ring-2 ring-app-ink/25" : undefined,
+                  isSelected ? "ring-2 ring-border/60" : undefined,
                 )}
                 data-ops-wire-id={wire.wireId}
                 data-ops-wire-spotlight={
@@ -269,7 +274,13 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
                     onInspectWire(wire.wireId);
                   }
                 }}
-                style={pillTransformStyle}
+                style={{
+                  ...pillTransformStyle,
+                  ...(isDimmed && !isActionableApproval
+                    ? { opacity: 0.25 }
+                    : {}),
+                  zIndex: pillZIndex,
+                }}
                 type="button"
               >
                 <CalmStatusDot
@@ -286,23 +297,20 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
               : visualState === "blocked" || visualState === "failed"
                 ? "border-(--app-status-danger-border) bg-app-surface"
                 : isSelected
-                  ? "border-app-ink/60 bg-app-surface ring-2 ring-app-ink/20"
+                  ? "border-app-ink/60 bg-app-surface ring-2 ring-border/60"
                   : "border-border bg-app-surface";
 
           return (
             <div
               className={cn(
-                "group absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm transition-[opacity,box-shadow] duration-150 hover:shadow-md motion-reduce:transition-none",
+                "group absolute flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs font-medium text-app-ink shadow-sm duration-150 hover:shadow-md motion-reduce:transition-none",
                 isActionableApproval
                   ? isDimmed
-                    ? "pointer-events-auto z-[26] opacity-90"
-                    : "pointer-events-auto z-[26] opacity-100"
+                    ? "pointer-events-auto opacity-90"
+                    : "pointer-events-auto opacity-100"
                   : isDimmed
-                    ? "pointer-events-none z-[5] opacity-20"
-                    : isSelected ||
-                        (Boolean(spotlightNodeId) && isSpotlightConnected)
-                      ? "pointer-events-auto z-[19] opacity-100"
-                      : "pointer-events-auto z-[8] opacity-100",
+                    ? "pointer-events-none"
+                    : "pointer-events-auto opacity-100",
                 pillBorderClass,
               )}
               data-ops-wire-id={wire.wireId}
@@ -316,7 +324,12 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
               data-ops-wire-state={visualState}
               data-testid={`ops-canvas-handoff-pill-${wire.wireId}`}
               key={wire.wireId}
-              style={pillTransformStyle}
+              style={{
+                ...pillTransformStyle,
+                ...(isDimmed && !isActionableApproval ? { opacity: 0.2 } : {}),
+                transitionProperty: "opacity, box-shadow",
+                zIndex: pillZIndex,
+              }}
             >
               <button
                 aria-label={t(m.handoffInspectWireAria, {
@@ -389,7 +402,7 @@ const HandoffWirePillsOverlay = memo(function HandoffWirePillsOverlay({
 
 /**
  * Interactive SVG + midpoint pill overlay for persistent Track B2 live handoff wires.
- * Viewport-culled, positioned via `translate3d` without per-pill `backdrop-filter`,
+ * Viewport-culled, positioned via `translate3d` without per-pill blur filter,
  * and uses lightweight CSS dash motion gated on tab visibility and `prefers-reduced-motion`.
  */
 export const OpsCanvasHandoffWireLayer = memo(

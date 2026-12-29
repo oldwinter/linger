@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
@@ -138,58 +140,122 @@ func (a *App) runOpsCanvasRoutineNow(
 	return err
 }
 
-type opsCanvasInvalidationScope string
+type opsCanvasSettlementCapture struct {
+	mu            sync.Mutex
+	published     bool
+	layoutMutated bool
+}
 
-const (
-	opsCanvasInvalidationScopeLayout opsCanvasInvalidationScope = "layout"
-	opsCanvasInvalidationScopeStatus opsCanvasInvalidationScope = "status"
-)
+type opsCanvasSettlementCaptureContextKey struct{}
 
-type opsCanvasInvalidationScopeContextKey struct{}
+type opsCanvasArchivedWorkItemTracker struct {
+	mu    sync.Mutex
+	items map[string]struct{}
+}
 
-const opsCanvasStatusHintSuffix = ":status"
-const opsCanvasMaxNotificationFieldBytes = 512
+const maxTrackedArchivedWorkItems = 4096
 
-func withOpsCanvasInvalidationScope(ctx context.Context, scope opsCanvasInvalidationScope) context.Context {
+var opsCanvasArchivedWorkItemsByApp sync.Map // map[*App]*opsCanvasArchivedWorkItemTracker
+
+func withOpsCanvasSettlementCapture(ctx context.Context, capture *opsCanvasSettlementCapture) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, opsCanvasInvalidationScopeContextKey{}, scope)
+	return context.WithValue(ctx, opsCanvasSettlementCaptureContextKey{}, capture)
 }
 
-func opsCanvasInvalidationScopeFromContext(ctx context.Context) opsCanvasInvalidationScope {
+func opsCanvasSettlementCaptureFromContext(ctx context.Context) *opsCanvasSettlementCapture {
 	if ctx == nil {
-		return opsCanvasInvalidationScopeLayout
+		return nil
 	}
-	if scope, ok := ctx.Value(opsCanvasInvalidationScopeContextKey{}).(opsCanvasInvalidationScope); ok && scope == opsCanvasInvalidationScopeStatus {
-		return opsCanvasInvalidationScopeStatus
-	}
-	return opsCanvasInvalidationScopeLayout
+	capture, _ := ctx.Value(opsCanvasSettlementCaptureContextKey{}).(*opsCanvasSettlementCapture)
+	return capture
 }
 
-func opsCanvasInvalidationResourceID(tenantID string, scope opsCanvasInvalidationScope) string {
-	if scope == opsCanvasInvalidationScopeStatus {
-		scoped := tenantID + opsCanvasStatusHintSuffix
-		if len(scoped) <= opsCanvasMaxNotificationFieldBytes {
-			return scoped
+func (a *App) trackOpsCanvasArchivedWorkItem(tenantID, workItemID string, archived bool) bool {
+	if a == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(workItemID) == "" {
+		return archived
+	}
+	key := tenantID + "\x00" + workItemID
+	raw, _ := opsCanvasArchivedWorkItemsByApp.LoadOrStore(a, &opsCanvasArchivedWorkItemTracker{
+		items: make(map[string]struct{}),
+	})
+	tracker := raw.(*opsCanvasArchivedWorkItemTracker)
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if archived {
+		if len(tracker.items) >= maxTrackedArchivedWorkItems {
+			clear(tracker.items)
+		}
+		tracker.items[key] = struct{}{}
+		return true
+	}
+	if _, wasArchived := tracker.items[key]; wasArchived {
+		delete(tracker.items, key)
+		return true
+	}
+	return false
+}
+
+func opsCanvasCallerIncludes(symbolSubstring string) bool {
+	var pcs [16]uintptr
+	n := runtime.Callers(2, pcs[:])
+	if n == 0 {
+		return false
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if strings.Contains(frame.Function, symbolSubstring) {
+			return true
+		}
+		if !more {
+			break
 		}
 	}
-	return tenantID
+	return false
 }
 
-func (a *App) publishOpsCanvasInvalidation(ctx context.Context, tenantID string) {
+// isDirectOpsCanvasStatusPublishCaller returns true ONLY when
+// publishOpsCanvasInvalidation was invoked directly by one of opscanvas.Service's
+// no-trigger status-refresh fallback branches (NOT by queueAfterEngine,
+// handoffWireEngine, WakeDispatcher, projectZoneEngine, or layout mutations).
+func isDirectOpsCanvasStatusPublishCaller() bool {
+	var pcs [8]uintptr
+	n := runtime.Callers(2, pcs[:])
+	if n == 0 {
+		return false
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		fn := frame.Function
+		if strings.HasSuffix(fn, ".publishOpsCanvasInvalidation") ||
+			strings.HasSuffix(fn, ".isDirectOpsCanvasStatusPublishCaller") {
+			if !more {
+				break
+			}
+			continue
+		}
+		return strings.HasSuffix(fn, "/opscanvas.(*Service).OnWorkItemSettled") ||
+			strings.HasSuffix(fn, "/opscanvas.(*Service).OnAgentWorkSettled") ||
+			strings.HasSuffix(fn, "/opscanvas.(*Service).OnRoutineRunSettled")
+	}
+	return false
+}
+
+func (a *App) emitOpsCanvasInvalidation(ctx context.Context, tenantID, resource string) {
 	if a == nil || strings.TrimSpace(tenantID) == "" {
 		return
 	}
-	resourceID := opsCanvasInvalidationResourceID(tenantID, opsCanvasInvalidationScopeFromContext(ctx))
-	// Prefer PostgreSQL NOTIFY when the realtime listener is active so multi-replica
-	// TeamHub instances broadcast uniformly; fall back to direct in-process Broker
-	// publish when running without a database listener (or in unit tests).
+	// Preserve the strict tenant-scoped ID wire contract (`id === tenantID`)
+	// with registered realtime resources only (`ops-canvas` for layout/topology
+	// changes; `work-items` for positively proven non-layout status refreshes).
 	if a.realtimeListener != nil && a.queries != nil {
 		if err := realtime.Invalidate(ctx, a.queries, realtime.Invalidation{
 			TenantID: tenantID,
-			Resource: realtime.InvalidateOpsCanvas,
-			ID:       resourceID,
+			Resource: resource,
+			ID:       tenantID,
 		}); err == nil {
 			return
 		}
@@ -197,79 +263,115 @@ func (a *App) publishOpsCanvasInvalidation(ctx context.Context, tenantID string)
 	if a.broker != nil {
 		a.broker.Publish(realtime.Event{
 			Topic:      realtime.TenantTopic(tenantID),
-			Kind:       realtime.InvalidationKindPrefix + realtime.InvalidateOpsCanvas,
-			ResourceID: resourceID,
+			Kind:       realtime.InvalidationKindPrefix + resource,
+			ResourceID: tenantID,
 		})
 	}
+}
+
+func (a *App) publishOpsCanvasInvalidation(ctx context.Context, tenantID string) {
+	if a == nil || strings.TrimSpace(tenantID) == "" {
+		return
+	}
+	if capture := opsCanvasSettlementCaptureFromContext(ctx); capture != nil {
+		isPureStatus := isDirectOpsCanvasStatusPublishCaller()
+		capture.mu.Lock()
+		capture.published = true
+		if !isPureStatus {
+			capture.layoutMutated = true
+		}
+		capture.mu.Unlock()
+		return
+	}
+	a.emitOpsCanvasInvalidation(ctx, tenantID, realtime.InvalidateOpsCanvas)
+}
+
+func (a *App) runOpsCanvasSettlement(
+	ctx context.Context,
+	tenantID string,
+	forceLayout bool,
+	fn func(context.Context) error,
+) error {
+	capture := &opsCanvasSettlementCapture{layoutMutated: forceLayout}
+	err := fn(withOpsCanvasSettlementCapture(ctx, capture))
+	capture.mu.Lock()
+	published := capture.published
+	layoutMutated := capture.layoutMutated
+	capture.mu.Unlock()
+	if err != nil {
+		if published || layoutMutated {
+			a.emitOpsCanvasInvalidation(ctx, tenantID, realtime.InvalidateOpsCanvas)
+		}
+		return err
+	}
+	if published {
+		if layoutMutated {
+			a.emitOpsCanvasInvalidation(ctx, tenantID, realtime.InvalidateOpsCanvas)
+		} else {
+			a.emitOpsCanvasInvalidation(ctx, tenantID, realtime.InvalidateWorkItems)
+		}
+	}
+	return nil
 }
 
 func (a *App) onOpsCanvasAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error {
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	return a.opsCanvas.OnAgentWorkSettled(
-		withOpsCanvasInvalidationScope(ctx, opsCanvasInvalidationScopeStatus),
-		tenantID,
-		agentActorID,
-	)
+	return a.runOpsCanvasSettlement(ctx, tenantID, false, func(sCtx context.Context) error {
+		return a.opsCanvas.OnAgentWorkSettled(sCtx, tenantID, agentActorID)
+	})
 }
 
 func (a *App) onOpsCanvasWorkItemSettled(ctx context.Context, tenantID, workItemID, state, resolution string, archived bool) error {
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	scope := opsCanvasInvalidationScopeStatus
-	if archived {
-		scope = opsCanvasInvalidationScopeLayout
-	}
-	return a.opsCanvas.OnWorkItemSettled(
-		withOpsCanvasInvalidationScope(ctx, scope),
-		tenantID,
-		workItemID,
-		state,
-		resolution,
-		archived,
-	)
+	// Both archiving AND unarchiving add/remove task nodes on the canvas graph
+	// and MUST emit layout-critical `ops-canvas` invalidations. Detecting
+	// unarchive via BOTH tracked archive state AND the `SetArchivedForHuman`
+	// call stack ensures unarchive remains layout-critical even after restarts.
+	archivalChanged := a.trackOpsCanvasArchivedWorkItem(tenantID, workItemID, archived)
+	forceLayout := archived || archivalChanged || opsCanvasCallerIncludes(".SetArchivedForHuman")
+	return a.runOpsCanvasSettlement(ctx, tenantID, forceLayout, func(sCtx context.Context) error {
+		return a.opsCanvas.OnWorkItemSettled(sCtx, tenantID, workItemID, state, resolution, archived)
+	})
 }
 
 func (a *App) onOpsCanvasTaskSettled(ctx context.Context, tenantID, taskID, workItemState, resolution string) error {
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	return a.opsCanvas.OnWorkItemSettled(
-		withOpsCanvasInvalidationScope(ctx, opsCanvasInvalidationScopeStatus),
-		tenantID,
-		taskID,
-		workItemState,
-		resolution,
-		false,
-	)
+	return a.runOpsCanvasSettlement(ctx, tenantID, false, func(sCtx context.Context) error {
+		return a.opsCanvas.OnWorkItemSettled(sCtx, tenantID, taskID, workItemState, resolution, false)
+	})
 }
 
 func (a *App) onOpsCanvasRoutineRunSettled(ctx context.Context, tenantID, routineID, status string) error {
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	return a.opsCanvas.OnRoutineRunSettled(
-		withOpsCanvasInvalidationScope(ctx, opsCanvasInvalidationScopeStatus),
-		tenantID,
-		routineID,
-		status,
-	)
+	return a.runOpsCanvasSettlement(ctx, tenantID, false, func(sCtx context.Context) error {
+		return a.opsCanvas.OnRoutineRunSettled(sCtx, tenantID, routineID, status)
+	})
 }
 
 func (a *App) onOpsCanvasDecisionSettled(ctx context.Context, event typedcard.DecisionSettledEvent) error {
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	return a.opsCanvas.OnDecisionSettled(
-		withOpsCanvasInvalidationScope(ctx, opsCanvasInvalidationScopeStatus),
-		event.TenantID,
-		event.DecisionID,
-		event.RoomID,
-		event.RequestedByActorID,
-		event.AlterEgoTaskID,
-		event.Decision,
-		event.Status,
-	)
+	// Settling a human decision removes a pending `approval` node + its edges
+	// from the canvas graph and may also trigger `on_approval` handoff wires.
+	return a.runOpsCanvasSettlement(ctx, event.TenantID, true, func(sCtx context.Context) error {
+		return a.opsCanvas.OnDecisionSettled(
+			sCtx,
+			event.TenantID,
+			event.DecisionID,
+			event.RoomID,
+			event.RequestedByActorID,
+			event.AlterEgoTaskID,
+			event.Decision,
+			event.Status,
+		)
+	})
 }

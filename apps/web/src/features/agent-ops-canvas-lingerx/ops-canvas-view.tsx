@@ -3049,11 +3049,12 @@ function OpsCanvasWorkspace({
 
       {statusNotice ? (
         <div
-          className="pointer-events-auto absolute left-1/2 top-[4.5rem] z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-4 py-1.5 text-xs font-medium text-app-status-success-text shadow-lg"
+          className="pointer-events-auto absolute left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-(--app-status-success-border) bg-app-status-success-surface px-4 py-1.5 text-xs font-medium text-app-status-success-text shadow-lg"
           data-testid="ops-canvas-status-notice"
           role="status"
           style={{
             maxWidth: "min(52rem, calc(100% - 2rem))",
+            top: "4.5rem",
             width: "max-content",
           }}
         >

@@ -198,10 +198,11 @@ function handleTenantSseSignal(
 
 export { opsCanvasSnapshotQueryKey };
 
-// Pillar 4 (R8-06) & R11-03/R11-07: Explicitly separate layout/topology-critical
-// signals from server-tagged status-only signals (`scope: "status"` or
-// `id: "${tenantId}:status"`). Missing, null, or unknown scope ALWAYS
-// conservatively defaults to `"layout-critical"` for full backward compatibility.
+// Pillar 4 (R8-06) & R11-03/R12-02: Explicitly separate layout/topology-critical
+// signals (`ops-canvas`, `room`, `agents`) from status-only signals (`work-items`,
+// `room-run-status`, etc., or `ops-canvas` with explicit `scope: "status"` and
+// exact `id === tenantId`). Missing, null, unknown, or `"layout"` scope ALWAYS
+// conservatively defaults to `"layout-critical"` — never matching suffixed IDs.
 const OPS_CANVAS_LAYOUT_CRITICAL_RESOURCES = new Set<string>([
   "ops-canvas",
   "room",
@@ -224,10 +225,10 @@ function isExplicitStatusScopedOpsCanvasHint(
   tenantId: string,
 ): boolean {
   const explicitScope = (hint as { readonly scope?: unknown }).scope;
-  if (explicitScope !== undefined) {
-    return explicitScope === "status";
+  if (explicitScope !== "status") {
+    return false;
   }
-  return hint.id === `${tenantId}:status`;
+  return !hint.id || hint.id === tenantId;
 }
 
 function classifyOpsCanvasSignal(

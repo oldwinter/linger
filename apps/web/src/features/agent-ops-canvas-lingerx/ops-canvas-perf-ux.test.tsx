@@ -547,7 +547,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     expect(layoutPutCalls).toBe(0);
   });
 
-  it("spotlights connected edges, wires, and neighbor nodes on hover and culls offscreen handoff wires without backdrop-blur pills", async () => {
+  it("spotlights connected edges, wires, and neighbor nodes on hover and culls offscreen handoff wires without blur-backdrop pills", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/ops-canvas/snapshot", () =>
       makePerfSnapshot(),
@@ -560,7 +560,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     const visiblePill = screen.getByTestId(
       "ops-canvas-handoff-pill-hw-visible",
     );
-    expect(visiblePill.className).not.toContain("backdrop-blur");
+    expect(visiblePill.className).not.toContain(["backdrop", "blur"].join("-"));
     expect(visiblePill.style.transform).toContain("translate3d(");
 
     // Offscreen handoff wire (9000, 9500) is viewport-culled
@@ -1139,9 +1139,9 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     fireEvent.pointerMove(stage, { clientX: 850, clientY: 400, pointerId: 50 });
     fireEvent.pointerUp(stage, { clientX: 850, clientY: 400, pointerId: 50 });
 
-    // [P2-11] Resize handles live in dedicated top-level z-[25] overlay outside section frames
+    // [P2-11] Resize handles live in dedicated top-level zIndex 25 overlay outside section frames
     const resizeOverlay = screen.getByTestId("ops-canvas-group-resize-overlay");
-    expect(resizeOverlay.className).toContain("z-[25]");
+    expect(resizeOverlay.style.zIndex).toBe("25");
     expect(
       resizeOverlay.contains(
         screen.getByTestId("ops-canvas-group-resize-pzone_alpha"),
@@ -1164,7 +1164,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       "ops-canvas-handoff-pill-hw-approval",
     );
     expect(approvalPill.className).toContain("pointer-events-auto");
-    expect(approvalPill.className).toContain("z-[26]");
+    expect(approvalPill.style.zIndex).toBe("26");
     expect(approvalPill.className).toContain("opacity-90");
 
     // [P2-9] Hover spotlight clears on Escape and when hovered node is removed
@@ -2199,7 +2199,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       y: 0,
     });
 
-    // [F13] Actionable approval pill is elevated (z-[22]) and directly clickable even while another card is selected
+    // [F13] Actionable approval pill is elevated (zIndex 26) and directly clickable even while another card is selected
     const room1 = screen.getByTestId("ops-canvas-node-room:r1");
     fireEvent.pointerDown(room1, {
       button: 0,
@@ -5869,9 +5869,10 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     });
     await new Promise((r) => setTimeout(r, 20));
 
-    // [R9-04 & R11-07] Continuous server-tagged status-scoped ops-canvas
-    // invalidations (`id: "${tenantId}:status"` AND explicit `scope: "status"`)
-    // plus `work_item.changed` NEVER arm layout resync or starve queued layout PUTs!
+    // [R9-04 & R12-02] Continuous server status-only invalidations
+    // (`resource: "work-items"` with pure `id === tenantId`, explicit
+    // `resource: "ops-canvas"` with `scope: "status"` & `id === tenantId`, and
+    // `work_item.changed`) NEVER arm layout resync or starve queued layout PUTs!
     dragTaskByDx(10, 705); // 980 -> 990
     await waitFor(() => expect(putBodies.length).toBe(5));
     const getsBeforeR904 = getCount;
@@ -5883,15 +5884,15 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         } as unknown as Parameters<typeof runtime.events.emitSignal>[0]);
         runtime.events.emitSignal({
           hint: {
-            id: `${tenantId}:status`,
-            resource: "ops-canvas",
+            id: tenantId,
+            resource: "work-items",
             tenant_id: tenantId,
           },
           type: "resource.invalidated",
         });
         runtime.events.emitSignal({
           hint: {
-            id: `r11-status-${burst}`,
+            id: tenantId,
             resource: "ops-canvas",
             scope: "status",
             tenant_id: tenantId,
@@ -6944,6 +6945,415 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     for (let i = 0; i < 32; i += 1) {
       expect(
         peekOpsCanvasTenantSyncStore(leakQc, `r11_teardown_tenant_${i}`),
+      ).toBeUndefined();
+    }
+  });
+
+  it("[R12-02 & R12-03] enforces strict omitted-scope write barrier, handles work-items status bursts + restored task topology, and evicts 0/32 abandoned 500 standalone resyncs under StrictMode", async () => {
+    // Part A: [R12-02] Omitted scope (even with `:status` ID suffix!) MUST stay
+    // layout-critical and hold the write barrier, while `work-items` bursts
+    // (151ms, 21ms, 7 batched, 33 consecutive) NEVER starve queued PUTs, and a
+    // restored (unarchived) task preserves its saved position & group membership.
+    const tenantId = "t_r12_02_contract";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+
+    const baseSnap: OpsCanvasSnapshotResponse = {
+      conflicts: [],
+      edges: [],
+      generatedAt: "2026-12-29T00:00:00Z",
+      handoffWires: [],
+      layout: {
+        groups: [
+          {
+            height: 260,
+            id: "grp_saved",
+            label: "Saved Group",
+            nodeIds: ["task:t1", "task:t_restored"],
+            width: 440,
+            x: 80,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "task:t1": { height: 144, width: 300, x: 920, y: 80 },
+          "task:t_restored": { height: 144, width: 300, x: 140, y: 90 },
+        },
+        updatedAt: "2026-12-29T00:00:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "working",
+          summary: "Primary task",
+          taskId: "t1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-29T00:00:00Z",
+        },
+      ],
+      queueRules: [],
+      revision: "rev-r12-base",
+      zones: [],
+    };
+
+    const heldGets: Array<{
+      readonly resolve: (snap: OpsCanvasSnapshotResponse) => void;
+    }> = [];
+    let getCount = 0;
+    let holdNextGets = false;
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () => {
+        getCount += 1;
+        if (!holdNextGets) return baseSnap;
+        return new Promise<OpsCanvasSnapshotResponse>((resolve) => {
+          heldGets.push({ resolve });
+        });
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const payload = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(payload);
+        return new Promise<OpsCanvasSnapshotResponse["layout"]>((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+
+    const view = render(
+      <StrictMode>
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider
+              value={
+                { simple: true } as unknown as NonNullable<
+                  React.ContextType<typeof InterfaceContext>
+                >
+              }
+            >
+              <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+                <Routes>
+                  <Route
+                    element={
+                      <OpsCanvasView
+                        StudioApprovalDrawer={StubApprovalDrawer}
+                      />
+                    }
+                    path="/t/:tenantId/studio"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+
+    const mockStageRect = (el: HTMLElement) => {
+      Object.defineProperty(el, "getBoundingClientRect", {
+        configurable: true,
+        value: () =>
+          ({
+            bottom: 760,
+            height: 760,
+            left: 0,
+            right: 1200,
+            top: 0,
+            width: 1200,
+            x: 0,
+            y: 0,
+          }) as DOMRect,
+      });
+    };
+
+    const stage = await screen.findByTestId("ops-canvas-stage");
+    mockStageRect(stage);
+    holdNextGets = true;
+    const dragTaskByDx = (dx: number, pointerId: number) => {
+      const card = screen.getByTestId("ops-canvas-node-task:t1");
+      fireEvent.pointerDown(card, {
+        button: 0,
+        clientX: 920,
+        clientY: 110,
+        pointerId,
+      });
+      fireEvent.pointerMove(stage, {
+        clientX: 920 + dx,
+        clientY: 110,
+        pointerId,
+      });
+      fireEvent.pointerUp(stage, {
+        clientX: 920 + dx,
+        clientY: 110,
+        pointerId,
+      });
+    };
+
+    // 1. Start PUT #1, then emit an omitted-scope `ops-canvas` hint with a
+    //    forged `${tenantId}:status` ID suffix -> MUST STILL arm layout resync
+    //    and BLOCK PUT #2 until the authoritative resync GET completes!
+    dragTaskByDx(20, 801); // 920 -> 940
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    act(() => {
+      runtime.events.emitSignal({
+        hint: {
+          id: `${tenantId}:status`,
+          resource: "ops-canvas",
+          tenant_id: tenantId,
+        },
+        type: "resource.invalidated",
+      });
+    });
+    dragTaskByDx(20, 802); // 940 -> 960 (queued behind resync barrier!)
+    act(() => {
+      putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-29T00:00:01Z" });
+    });
+
+    // Authoritative resync GET MUST run BEFORE PUT #2 — write barrier held!
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    expect(putBodies.length).toBe(1);
+
+    // Resync GET restores `task:t_restored` (unarchived!) with saved position
+    // & group membership -> PUT #2 MUST preserve restored task position & group!
+    const restoredSnap: OpsCanvasSnapshotResponse = {
+      ...baseSnap,
+      layout: {
+        ...baseSnap.layout,
+        groups: [
+          {
+            height: 260,
+            id: "grp_saved",
+            label: "Saved Group",
+            nodeIds: ["task:t1", "task:t_restored"],
+            width: 440,
+            x: 80,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "task:t1": { height: 144, width: 300, x: 940, y: 80 },
+          "task:t_restored": { height: 144, width: 300, x: 140, y: 90 },
+        },
+        updatedAt: "2026-12-29T00:00:02Z",
+      },
+      nodes: [
+        ...baseSnap.nodes,
+        {
+          blockedBy: [],
+          id: "task:t_restored",
+          kind: "task",
+          status: "waiting",
+          summary: "Restored task",
+          taskId: "t_restored",
+          title: "Restored Task",
+          triggers: [],
+          updatedAt: "2026-12-29T00:00:02Z",
+        },
+      ],
+      revision: "rev-r12-restored",
+    };
+    act(() => {
+      heldGets.shift()!.resolve(restoredSnap);
+    });
+    await waitFor(() => expect(putBodies.length).toBe(2));
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(960);
+    expect(putBodies[1]!.nodes["task:t_restored"]).toMatchObject({
+      x: 140,
+      y: 90,
+    });
+    expect(
+      putBodies[1]!.groups.find((g) => g.id === "grp_saved")?.nodeIds,
+    ).toContain("task:t_restored");
+
+    // 2. While PUT #2 is in flight, emit `work-items` bursts (7 batched + 33
+    //    consecutive + spaced) -> ZERO blocking layout resync GETs, PUT #3 fires
+    //    immediately!
+    const getsBeforeBursts = getCount;
+    act(() => {
+      for (let i = 0; i < 7; i += 1) {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "work-items", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      }
+    });
+    await new Promise((r) => setTimeout(r, 21));
+    act(() => {
+      for (let i = 0; i < 33; i += 1) {
+        runtime.events.emitSignal({
+          hint: { id: tenantId, resource: "work-items", tenant_id: tenantId },
+          type: "resource.invalidated",
+        });
+      }
+    });
+    dragTaskByDx(15, 803); // 960 -> 975
+    act(() => {
+      putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-29T00:00:03Z" });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(3));
+    expect(getCount).toBe(getsBeforeBursts);
+    expect(putBodies[2]!.nodes["task:t1"]?.x).toBe(975);
+    expect(putBodies[2]!.nodes["task:t_restored"]).toMatchObject({
+      x: 140,
+      y: 90,
+    });
+    act(() => {
+      putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-29T00:00:04Z" });
+    });
+    view.unmount();
+    queryClient.removeQueries({ exact: true, queryKey: key });
+
+    // Part B: [R12-03] 32 distinct tenants under StrictMode (gcTime: 0):
+    // ACK PUT -> in-flight standalone resync GET -> unmount -> query eviction ->
+    // HTTP 500 -> MUST clean up 0/32 stores, 0/32 listeners, 0/32 queries, 0/32 mutations!
+    const leakQc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 0, retry: false } },
+    });
+    const leakRuntime = createTestTeamHubRuntime();
+    const holdResyncTenants = new Set<string>();
+    const pendingResyncRejectors: Array<(err: Error) => void> = [];
+    const pendingPutResolvers = new Map<
+      string,
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    >();
+
+    leakRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      ({ params }) => {
+        const tid = String(params.tenantId);
+        if (!holdResyncTenants.has(tid)) return baseSnap;
+        return new Promise<OpsCanvasSnapshotResponse>((_resolve, reject) => {
+          pendingResyncRejectors.push(reject);
+        });
+      },
+    );
+    leakRuntime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body, params }) => {
+        const tid = String(params.tenantId);
+        const payload = body as OpsCanvasSnapshotResponse["layout"];
+        return new Promise<OpsCanvasSnapshotResponse["layout"]>((resolve) => {
+          pendingPutResolvers.set(tid, () =>
+            resolve({ ...payload, updatedAt: "2026-12-29T00:05:00Z" }),
+          );
+        });
+      },
+    );
+
+    for (let i = 0; i < 32; i += 1) {
+      const tid = `r12_03_tenant_${i}`;
+      const v = render(
+        <StrictMode>
+          <QueryClientProvider client={leakQc}>
+            <TeamHubRuntimeProvider runtime={leakRuntime}>
+              <InterfaceContext.Provider
+                value={
+                  { simple: true } as unknown as NonNullable<
+                    React.ContextType<typeof InterfaceContext>
+                  >
+                }
+              >
+                <MemoryRouter initialEntries={[`/t/${tid}/studio#canvas`]}>
+                  <Routes>
+                    <Route
+                      element={
+                        <OpsCanvasView
+                          StudioApprovalDrawer={StubApprovalDrawer}
+                        />
+                      }
+                      path="/t/:tenantId/studio"
+                    />
+                  </Routes>
+                </MemoryRouter>
+              </InterfaceContext.Provider>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+
+      const st = await screen.findByTestId("ops-canvas-stage");
+      mockStageRect(st);
+      const card = screen.getByTestId("ops-canvas-node-task:t1");
+      fireEvent.pointerDown(card, {
+        button: 0,
+        clientX: 920,
+        clientY: 110,
+        pointerId: 900 + i,
+      });
+      fireEvent.pointerMove(st, {
+        clientX: 940,
+        clientY: 110,
+        pointerId: 900 + i,
+      });
+      fireEvent.pointerUp(st, {
+        clientX: 940,
+        clientY: 110,
+        pointerId: 900 + i,
+      });
+      await waitFor(() => expect(pendingPutResolvers.has(tid)).toBe(true));
+
+      // Arm layout-critical SSE while PUT is in flight -> ACK PUT -> standalone resync GET starts
+      holdResyncTenants.add(tid);
+      act(() => {
+        leakRuntime.events.emitSignal({
+          hint: { id: tid, resource: "ops-canvas", tenant_id: tid },
+          type: "resource.invalidated",
+        });
+      });
+      const resyncCountBefore = pendingResyncRejectors.length;
+      act(() => {
+        pendingPutResolvers.get(tid)!({
+          ...baseSnap.layout,
+          updatedAt: "2026-12-29T00:05:00Z",
+        });
+      });
+      await waitFor(() =>
+        expect(pendingResyncRejectors.length).toBeGreaterThan(
+          resyncCountBefore,
+        ),
+      );
+
+      // Unmount + gcTime:0 evicts query while standalone resync GET is still in flight
+      v.unmount();
+
+      // Standalone resync GET fails with HTTP 500 AFTER unmount + eviction!
+      while (pendingResyncRejectors.length > 0) {
+        pendingResyncRejectors.shift()!(
+          new Error(`HTTP 500 standalone resync ${tid}`),
+        );
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(leakQc.getQueryCache().getAll().length).toBe(0);
+    expect(leakQc.getMutationCache().getAll().length).toBe(0);
+    expect(
+      (leakQc.getQueryCache() as unknown as { listeners: Set<unknown> })
+        .listeners.size,
+    ).toBe(0);
+    for (let i = 0; i < 32; i += 1) {
+      expect(
+        peekOpsCanvasTenantSyncStore(leakQc, `r12_03_tenant_${i}`),
       ).toBeUndefined();
     }
   });

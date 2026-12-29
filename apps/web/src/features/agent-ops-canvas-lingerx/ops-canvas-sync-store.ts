@@ -24,7 +24,6 @@ import type {
   OpsCanvasSnapshotResponse,
   OpsCanvasStageSize,
   OpsCanvasViewport,
-  OpsCanvasZoneWikiRef,
 } from "./ops-canvas-types";
 import {
   clampViewportLive,
@@ -481,239 +480,6 @@ function advanceFieldTracker<T>(
 }
 
 /**
- * R10-03 & R11-08: Collision-proof canonical `JSON.stringify` signature over ALL
- * RAW persisted layout, viewport, node membership identity, zone metadata, and
- * handoff wire topology fields BEFORE any display clamping or normalization —
- * preserving raw `viewMode` (`"compact"` vs `"topology"`) and raw persisted
- * `viewport.zoom` (`0.1` vs `0.2`, `3` vs `4`) while excluding ONLY volatile
- * status, activity count, and timestamp fields.
- */
-export function computeLayoutTopologySignature(
-  snapshot: OpsCanvasSnapshotResponse,
-): string {
-  const nodes: Array<{
-    readonly agentId: string | null;
-    readonly approvalId: string | null;
-    readonly automationId: string | null;
-    readonly id: string;
-    readonly kind: string;
-    readonly parentRoomId: string | null;
-    readonly roomId: string | null;
-    readonly taskId: string | null;
-  }> = [];
-  if (Array.isArray(snapshot?.nodes)) {
-    for (const rawNode of snapshot.nodes) {
-      if (!rawNode || typeof rawNode !== "object") continue;
-      const id = safeIdString(rawNode.id);
-      if (!id) continue;
-      nodes.push({
-        agentId: safeIdString(rawNode.agentId) || null,
-        approvalId: safeIdString(rawNode.approvalId) || null,
-        automationId: safeIdString(rawNode.automationId) || null,
-        id,
-        kind: typeof rawNode.kind === "string" ? rawNode.kind : "",
-        parentRoomId: safeIdString(rawNode.parentRoomId) || null,
-        roomId: safeIdString(rawNode.roomId) || null,
-        taskId: safeIdString(rawNode.taskId) || null,
-      });
-    }
-  }
-  nodes.sort((a, b) => a.id.localeCompare(b.id));
-
-  const layout = snapshot?.layout;
-  const vp = layout?.viewport;
-  const layoutNodeEntries: Array<
-    readonly [
-      string,
-      {
-        readonly height: number | null;
-        readonly width: number | null;
-        readonly x: number;
-        readonly y: number;
-      },
-    ]
-  > = [];
-  if (layout?.nodes && typeof layout.nodes === "object") {
-    for (const [rawId, g] of Object.entries(layout.nodes)) {
-      if (!g || typeof g !== "object") continue;
-      const id = safeIdString(rawId);
-      if (!id) continue;
-      layoutNodeEntries.push([
-        id,
-        {
-          height: typeof g.height === "number" ? g.height : null,
-          width: typeof g.width === "number" ? g.width : null,
-          x: g.x,
-          y: g.y,
-        },
-      ]);
-    }
-  }
-  layoutNodeEntries.sort(([a], [b]) => a.localeCompare(b));
-
-  const groups: Array<{
-    readonly color: string | null;
-    readonly height: number;
-    readonly id: string;
-    readonly label: string;
-    readonly nodeIds: string[];
-    readonly width: number;
-    readonly x: number;
-    readonly y: number;
-  }> = [];
-  if (Array.isArray(layout?.groups)) {
-    for (const g of layout.groups) {
-      if (!g || typeof g !== "object") continue;
-      const id = safeIdString(g.id);
-      if (!id) continue;
-      groups.push({
-        color: g.color ?? null,
-        height: g.height,
-        id,
-        label: typeof g.label === "string" ? g.label : "",
-        nodeIds: [...safeStringArray(g.nodeIds)].sort(),
-        width: g.width,
-        x: g.x,
-        y: g.y,
-      });
-    }
-  }
-  groups.sort((a, b) => a.id.localeCompare(b.id));
-
-  const zones: Array<{
-    readonly archivedAt: string | null;
-    readonly color: string | null;
-    readonly memberAgentIds: string[];
-    readonly memberRoomIds: string[];
-    readonly mountedSlotCount: number | null;
-    readonly operationId: string | null;
-    readonly paused: boolean;
-    readonly pausedAt: string | null;
-    readonly sharedWikiRefs: Array<{
-      readonly documentId: string | null;
-      readonly kind: string | null;
-      readonly readOnly: boolean;
-      readonly refId: string | null;
-      readonly title: string | null;
-      readonly wikiPageKey: string | null;
-    }>;
-    readonly title: string | null;
-    readonly zoneId: string;
-  }> = [];
-  const rawZones = Array.isArray(snapshot?.zones) ? snapshot.zones : [];
-  for (const rawZone of rawZones) {
-    const z = normalizeProjectZone(rawZone);
-    if (!z) continue;
-    const wikiRefs: Array<{
-      readonly documentId: string | null;
-      readonly kind: string | null;
-      readonly readOnly: boolean;
-      readonly refId: string | null;
-      readonly title: string | null;
-      readonly wikiPageKey: string | null;
-    }> = [];
-    if (Array.isArray(z.sharedWikiRefs)) {
-      for (const ref of z.sharedWikiRefs) {
-        if (!ref || typeof ref !== "object") continue;
-        const r = ref as Partial<OpsCanvasZoneWikiRef>;
-        wikiRefs.push({
-          documentId: r.documentId ?? null,
-          kind: r.kind ?? null,
-          readOnly: Boolean(r.readOnly),
-          refId: r.refId ?? null,
-          title: r.title ?? null,
-          wikiPageKey: r.wikiPageKey ?? null,
-        });
-      }
-    }
-    wikiRefs.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-    zones.push({
-      archivedAt: z.archivedAt ?? null,
-      color: z.color ?? null,
-      memberAgentIds: [...safeStringList(z.memberAgentIds)].sort(),
-      memberRoomIds: [...safeStringList(z.memberRoomIds)].sort(),
-      mountedSlotCount:
-        typeof z.mountedSlotCount === "number" ? z.mountedSlotCount : null,
-      operationId: z.operationId ?? null,
-      paused: Boolean(z.paused),
-      pausedAt: z.pausedAt ?? null,
-      sharedWikiRefs: wikiRefs,
-      title: z.title ?? null,
-      zoneId: z.zoneId,
-    });
-  }
-  zones.sort((a, b) => a.zoneId.localeCompare(b.zoneId));
-
-  const handoffWires: Array<{
-    readonly enabled: boolean;
-    readonly handIn: string | null;
-    readonly handoffPromptTemplate: string | null;
-    readonly maxHops: number | null;
-    readonly operationId: string | null;
-    readonly requireOwnerApproval: boolean;
-    readonly sendBackLimit: number | null;
-    readonly source: {
-      readonly id: string | null;
-      readonly kind: string | null;
-    } | null;
-    readonly sourceStepId: string | null;
-    readonly target: {
-      readonly id: string | null;
-      readonly kind: string | null;
-    } | null;
-    readonly targetStepId: string | null;
-    readonly trigger: string | null;
-    readonly wireId: string;
-    readonly workflowTemplateId: string | null;
-    readonly youReview: boolean | null;
-  }> = [];
-  if (Array.isArray(snapshot?.handoffWires)) {
-    for (const w of snapshot.handoffWires) {
-      if (!w || typeof w.wireId !== "string") continue;
-      handoffWires.push({
-        enabled: Boolean(w.enabled),
-        handIn: w.handIn ?? null,
-        handoffPromptTemplate: w.handoffPromptTemplate ?? null,
-        maxHops: typeof w.maxHops === "number" ? w.maxHops : null,
-        operationId: w.operationId ?? null,
-        requireOwnerApproval: Boolean(w.requireOwnerApproval),
-        sendBackLimit:
-          typeof w.sendBackLimit === "number" ? w.sendBackLimit : null,
-        source: w.source
-          ? { id: w.source.id ?? null, kind: w.source.kind ?? null }
-          : null,
-        sourceStepId: w.sourceStepId ?? null,
-        target: w.target
-          ? { id: w.target.id ?? null, kind: w.target.kind ?? null }
-          : null,
-        targetStepId: w.targetStepId ?? null,
-        trigger: w.trigger ?? null,
-        wireId: w.wireId,
-        workflowTemplateId: w.workflowTemplateId ?? null,
-        youReview: typeof w.youReview === "boolean" ? w.youReview : null,
-      });
-    }
-  }
-  handoffWires.sort((a, b) => a.wireId.localeCompare(b.wireId));
-
-  return JSON.stringify({
-    handoffWires,
-    layout: {
-      groups,
-      nodes: layoutNodeEntries,
-      version: typeof layout?.version === "number" ? layout.version : null,
-      viewMode: typeof layout?.viewMode === "string" ? layout.viewMode : null,
-      viewport:
-        vp && typeof vp === "object"
-          ? { x: vp.x, y: vp.y, zoom: vp.zoom }
-          : null,
-    },
-    nodes,
-    zones,
-  });
-}
-
-/**
  * QueryClient-scoped per-tenant synchronization store (R4-R6).
  *
  * Core invariants:
@@ -1149,6 +915,16 @@ export class OpsCanvasTenantSyncStore {
       fetchEpoch >= this.requiredResyncFetchEpoch &&
       !this.resyncInFlight
     ) {
+      // R12-03: If the last subscriber already unmounted with ZERO unconfirmed
+      // local edits before this idle GET failed, release the abandoned idle
+      // resync cleanly (marking any warm Query in `abandonedRefreshQueries`)
+      // instead of permanently stranding the store & QueryCache listener.
+      if (this.listeners.size === 0 && !this.hasPendingLocalWork()) {
+        this.lastPutContext = null;
+        this.lastConfirmedSnapshot = null;
+        this.releaseAbandonedIdleResyncOnLastUnmount();
+        return;
+      }
       this.resyncBlockedByFailure = true;
       this.resyncFailedAtMs = Date.now();
       this.requiredResyncFetchEpoch = Math.max(
@@ -1238,16 +1014,19 @@ export class OpsCanvasTenantSyncStore {
    * (Query-lifetime WeakMap, 0 leaked tenant IDs on gcTime:0 eviction!).
    * Preserves `resyncBlockedByFailure` whenever local user work exists (R8-05).
    */
-  releaseAbandonedIdleResyncOnLastUnmount(): boolean {
-    const hasLocalWork =
+  private hasPendingLocalWork(): boolean {
+    return (
       this.putInFlight ||
-      this.resyncInFlight ||
       this.pendingPut ||
       this.hasUnconfirmedLayoutDeltas() ||
       this.hasAnyActiveMembershipTransition() ||
       this.suspendedFallbackPromotions.length > 0 ||
-      this.optimisticLifecycleHiddenZones.size > 0;
-    if (hasLocalWork) {
+      this.optimisticLifecycleHiddenZones.size > 0
+    );
+  }
+
+  releaseAbandonedIdleResyncOnLastUnmount(): boolean {
+    if (this.resyncInFlight || this.hasPendingLocalWork()) {
       return false;
     }
     const hadPendingOrFailed =
@@ -3073,6 +2852,16 @@ export class OpsCanvasTenantSyncStore {
     if (ok && this.pendingPut && this.lastPutContext && !this.putInFlight) {
       this.pendingPut = false;
       void this.drainLayoutPutQueue();
+      return;
+    }
+    // R12-03: If the standalone resync failed (e.g. HTTP 500) AFTER the last
+    // subscriber unmounted and ZERO local edits remain (e.g. ACK PUT ->
+    // in-flight resync -> unmount -> gcTime:0 eviction -> 500), release the
+    // abandoned idle failure guard so the store & QueryCache listener evict!
+    if (!ok && this.listeners.size === 0 && !this.hasPendingLocalWork()) {
+      this.lastPutContext = null;
+      this.lastConfirmedSnapshot = null;
+      this.releaseAbandonedIdleResyncOnLastUnmount();
       return;
     }
     if (!this.pendingPut && !this.resyncBlockedByFailure) {

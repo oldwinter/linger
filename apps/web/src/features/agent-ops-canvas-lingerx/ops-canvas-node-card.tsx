@@ -310,24 +310,24 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
   }, [compact]);
 
   const borderClass = isWireHoverTarget
-    ? "border-app-info ring-2 ring-app-info/30"
+    ? "border-app-info ring-2 ring-app-focus/30"
     : projected.hasConflict || node.status === "error"
       ? "border-(--app-status-danger-border)"
       : isNeedsYou
         ? "border-(--app-status-warning-border)"
         : selected || spotlightState === "active"
-          ? "border-app-ink/60 ring-2 ring-app-ink/20"
+          ? "border-app-ink/60 ring-2 ring-border/60"
           : spotlightState === "connected"
-            ? "border-app-info/70 shadow-md"
+            ? "border-app-info shadow-md"
             : "border-border";
 
-  const zClass = isExpandedRoom
-    ? "z-20"
+  const cardZIndex = isExpandedRoom
+    ? undefined
     : spotlightState === "active" || selected
-      ? "z-[18]"
+      ? 18
       : spotlightState === "connected"
-        ? "z-[12]"
-        : "z-[10]";
+        ? 12
+        : 10;
 
   const spotlightOpacityClass =
     spotlightState === "dimmed" ? "opacity-55" : "opacity-100";
@@ -336,9 +336,9 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
     return (
       <article
         className={cn(
-          "absolute flex cursor-grab select-none rounded-2xl border bg-app-surface text-app-ink shadow-sm transition-[opacity,box-shadow] duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
+          "absolute flex cursor-grab select-none rounded-2xl border bg-app-surface text-app-ink shadow-sm duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
           borderClass,
-          zClass,
+          isExpandedRoom ? "z-20" : undefined,
           spotlightOpacityClass,
         )}
         data-ops-node-id={node.id}
@@ -360,7 +360,9 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
           contain: "layout style",
           height: `${OPS_CANVAS_COMPACT_HEIGHT}px`,
           transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
+          transitionProperty: "opacity, box-shadow",
           width: `${OPS_CANVAS_COMPACT_WIDTH}px`,
+          ...(cardZIndex !== undefined ? { zIndex: cardZIndex } : {}),
         }}
         tabIndex={-1}
       >
@@ -394,9 +396,9 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
   return (
     <article
       className={cn(
-        "absolute flex cursor-grab select-none flex-col justify-between rounded-2xl border bg-app-surface p-3.5 text-app-ink shadow-sm transition-[opacity,box-shadow] duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
+        "absolute flex cursor-grab select-none flex-col justify-between rounded-2xl border bg-app-surface p-3.5 text-app-ink shadow-sm duration-150 hover:shadow-md active:cursor-grabbing motion-reduce:transition-none",
         borderClass,
-        zClass,
+        isExpandedRoom ? "z-20" : undefined,
         spotlightOpacityClass,
       )}
       data-ops-node-id={node.id}
@@ -422,7 +424,9 @@ export const OpsCanvasNodeCard = memo(function OpsCanvasNodeCard({
         contain: "layout style",
         minHeight: `${OPS_CANVAS_DETAIL_HEIGHT}px`,
         transform: `translate3d(${geometry.x}px, ${geometry.y}px, 0)`,
+        transitionProperty: "opacity, box-shadow",
         width: `${OPS_CANVAS_DETAIL_WIDTH}px`,
+        ...(cardZIndex !== undefined ? { zIndex: cardZIndex } : {}),
       }}
       tabIndex={-1}
     >
