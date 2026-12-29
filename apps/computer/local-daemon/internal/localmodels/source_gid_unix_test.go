@@ -3,11 +3,21 @@
 package localmodels
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 )
+
+func isUnwritableSystemTmpErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES)
+}
 
 // makeGroupWritablePrimaryGIDDirs normalizes each directory's group ownership
 // to the current process's primary GID before loosening permissions to 0775.
@@ -55,13 +65,12 @@ func makeGroupWritablePrimaryGIDDirs(t *testing.T, dirs ...string) {
 
 func TestMakeGroupWritablePrimaryGIDDirsUnderSystemTmp(t *testing.T) {
 	t.Parallel()
-	if _, err := os.Stat("/tmp"); err != nil {
-		t.Skipf("/tmp unavailable: %v", err)
-	}
-
 	outer, err := os.MkdirTemp("/tmp", "linger-localmodels-gid-*")
 	if err != nil {
-		t.Fatal(err)
+		if isUnwritableSystemTmpErr(err) {
+			t.Skipf("skipping /tmp GID test: /tmp is not writable: %v", err)
+		}
+		t.Fatalf("MkdirTemp(/tmp): %v", err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(outer) })
 
@@ -144,5 +153,37 @@ func TestMakeGroupWritablePrimaryGIDDirsUnderSystemTmp(t *testing.T) {
 		if perm := info.Mode().Perm(); perm != 0o700 {
 			t.Fatalf("dir %s perm after tightening = %04o, want 0700", dir, perm)
 		}
+	}
+}
+
+func TestIsUnwritableSystemTmpErr(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"not_exist", os.ErrNotExist, true},
+		{"permission", os.ErrPermission, true},
+		{"eperm", syscall.EPERM, true},
+		{"eacces", syscall.EACCES, true},
+		{"erofs", syscall.EROFS, true},
+		{"wrapped_not_exist", fmt.Errorf("stat /tmp: %w", os.ErrNotExist), true},
+		{"wrapped_permission", fmt.Errorf("mkdir /tmp: %w", os.ErrPermission), true},
+		{"wrapped_eperm_path_error", &os.PathError{Op: "mkdir", Path: "/tmp/x", Err: syscall.EPERM}, true},
+		{"wrapped_eacces_path_error", &os.PathError{Op: "mkdir", Path: "/tmp/x", Err: syscall.EACCES}, true},
+		{"wrapped_erofs", fmt.Errorf("mkdir /tmp: %w", syscall.EROFS), true},
+		{"enospc", syscall.ENOSPC, false},
+		{"wrapped_enospc_path_error", &os.PathError{Op: "mkdir", Path: "/tmp/x", Err: syscall.ENOSPC}, false},
+		{"eio", syscall.EIO, false},
+		{"unexpected_other", errors.New("unexpected tmp failure"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isUnwritableSystemTmpErr(tc.err); got != tc.want {
+				t.Fatalf("isUnwritableSystemTmpErr(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
