@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { createJsonLogger } from "@linger/service-kit/node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { comparablePath } from "../../src/memory/filesystem-lock.js";
 
 const { stagePocketNoteMock } = vi.hoisted(() => ({
   stagePocketNoteMock: vi.fn(async () => false),
@@ -15,6 +16,7 @@ vi.mock("../../src/memory/pocket-note-source.js", () => ({
 
 import {
   readRecoverableJsonFile,
+  WINDOWS_RENAME_MAX_ATTEMPTS,
   writeAtomicJsonFile,
 } from "../../src/memory/fs-utils.js";
 import {
@@ -192,9 +194,21 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
     ).toEqual([]);
   });
 
-  it("retries transient Windows rename locks up to 5 attempts and cleans temp on exhaustion", async () => {
+  it("retries transient Windows rename locks up to WINDOWS_RENAME_MAX_ATTEMPTS and cleans temp on exhaustion", async () => {
     const target = path.join(root, "retry-target.json");
     await writeAtomicJsonFile(target, { version: 1 });
+    const targetCanonicalDir = await fs.realpath(path.dirname(target));
+    const targetCandidates = [
+      path.resolve(target),
+      path.join(targetCanonicalDir, path.basename(target)),
+    ];
+    const isTargetPath = (candidate: unknown): boolean => {
+      if (typeof candidate !== "string") return false;
+      const resolved = comparablePath(path.resolve(candidate));
+      return targetCandidates.some(
+        (entry) => comparablePath(entry) === resolved,
+      );
+    };
 
     const originalPlatform = Object.getOwnPropertyDescriptor(
       process,
@@ -211,6 +225,9 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       const transientSpy = vi
         .spyOn(fs, "rename")
         .mockImplementation(async (from, to) => {
+          if (!isTargetPath(to)) {
+            return realRename(from, to);
+          }
           transientAttempts += 1;
           if (transientAttempts <= 2) {
             throw Object.assign(new Error("transient lock"), {
@@ -219,32 +236,45 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
           }
           return realRename(from, to);
         });
-      await writeAtomicJsonFile(target, { version: 2 });
-      expect(transientAttempts).toBe(3);
-      expect(JSON.parse(await fs.readFile(target, "utf8"))).toEqual({
-        version: 2,
-      });
-      expect(
-        (await fs.readdir(root)).filter((name) => name.endsWith(".tmp")),
-      ).toEqual([]);
-      transientSpy.mockRestore();
+      try {
+        await writeAtomicJsonFile(target, { version: 2 });
+        expect(transientAttempts).toBe(3);
+        expect(JSON.parse(await fs.readFile(target, "utf8"))).toEqual({
+          version: 2,
+        });
+        expect(
+          (await fs.readdir(root)).filter((name) => name.endsWith(".tmp")),
+        ).toEqual([]);
+      } finally {
+        transientSpy.mockRestore();
+      }
 
-      // 2. Persistent EBUSY exhausts all 5 attempts, preserves original bytes, cleans temp.
+      // 2. Persistent EBUSY exhausts all WINDOWS_RENAME_MAX_ATTEMPTS, preserves original bytes, cleans temp.
       const beforeExhaust = await fs.readFile(target, "utf8");
       let exhaustAttempts = 0;
-      const exhaustSpy = vi.spyOn(fs, "rename").mockImplementation(async () => {
-        exhaustAttempts += 1;
-        throw Object.assign(new Error("permanently locked"), { code: "EBUSY" });
-      });
-      await expect(
-        writeAtomicJsonFile(target, { version: 3 }),
-      ).rejects.toMatchObject({ code: "EBUSY" });
-      expect(exhaustAttempts).toBe(5);
-      expect(await fs.readFile(target, "utf8")).toBe(beforeExhaust);
-      expect(
-        (await fs.readdir(root)).filter((name) => name.endsWith(".tmp")),
-      ).toEqual([]);
-      exhaustSpy.mockRestore();
+      const exhaustSpy = vi
+        .spyOn(fs, "rename")
+        .mockImplementation(async (from, to) => {
+          if (!isTargetPath(to)) {
+            return realRename(from, to);
+          }
+          exhaustAttempts += 1;
+          throw Object.assign(new Error("permanently locked"), {
+            code: "EBUSY",
+          });
+        });
+      try {
+        await expect(
+          writeAtomicJsonFile(target, { version: 3 }),
+        ).rejects.toMatchObject({ code: "EBUSY" });
+        expect(exhaustAttempts).toBe(WINDOWS_RENAME_MAX_ATTEMPTS);
+        expect(await fs.readFile(target, "utf8")).toBe(beforeExhaust);
+        expect(
+          (await fs.readdir(root)).filter((name) => name.endsWith(".tmp")),
+        ).toEqual([]);
+      } finally {
+        exhaustSpy.mockRestore();
+      }
 
       // 3. Corrupt snapshot hard-link exhaustion degrades gracefully and cleans temp.
       const cpInput = {
@@ -255,32 +285,52 @@ describe("Memory atomic JSON durability and non-destructive corrupt snapshots", 
       const cpPath = sessionlyCheckpointPath(root, cpInput);
       await fs.mkdir(path.dirname(cpPath), { recursive: true });
       await fs.writeFile(cpPath, "{corrupt", "utf8");
+      const cpCanonicalDir = await fs.realpath(path.dirname(cpPath));
+      const cpDirs = new Set([
+        comparablePath(path.resolve(path.dirname(cpPath))),
+        comparablePath(cpCanonicalDir),
+      ]);
+      const cpCorruptPrefix = `${path.basename(cpPath)}.corrupt.`;
+      const realLink = fs.link.bind(fs);
       let snapshotAttempts = 0;
-      const snapshotSpy = vi.spyOn(fs, "link").mockImplementation(async () => {
-        snapshotAttempts += 1;
-        throw Object.assign(new Error("snapshot link denied"), {
-          code: "EPERM",
+      const snapshotSpy = vi
+        .spyOn(fs, "link")
+        .mockImplementation(async (from, to) => {
+          const toStr = typeof to === "string" ? to : undefined;
+          if (
+            !toStr ||
+            !cpDirs.has(comparablePath(path.resolve(path.dirname(toStr)))) ||
+            !path.basename(toStr).startsWith(cpCorruptPrefix)
+          ) {
+            return realLink(from, to);
+          }
+          snapshotAttempts += 1;
+          throw Object.assign(new Error("snapshot link denied"), {
+            code: "EPERM",
+          });
         });
-      });
-      await expect(
-        readSessionlyCheckpoint(root, cpInput),
-      ).resolves.toBeUndefined();
-      expect(snapshotAttempts).toBe(5);
-      expect(await fs.readFile(cpPath, "utf8")).toBe("{corrupt");
-      expect(
-        (await fs.readdir(path.dirname(cpPath))).filter(
-          (name) => name.includes(".corrupt.") || name.endsWith(".tmp"),
-        ),
-      ).toEqual([]);
-      expect(logLines.map((line) => JSON.parse(line))).toContainEqual(
-        expect.objectContaining({
-          level: "warn",
-          event: "memory.sessionly_checkpoint_corrupt",
-          room_id: "room_win_snapshot",
-          quarantined: false,
-        }),
-      );
-      snapshotSpy.mockRestore();
+      try {
+        await expect(
+          readSessionlyCheckpoint(root, cpInput),
+        ).resolves.toBeUndefined();
+        expect(snapshotAttempts).toBe(WINDOWS_RENAME_MAX_ATTEMPTS);
+        expect(await fs.readFile(cpPath, "utf8")).toBe("{corrupt");
+        expect(
+          (await fs.readdir(path.dirname(cpPath))).filter(
+            (name) => name.includes(".corrupt.") || name.endsWith(".tmp"),
+          ),
+        ).toEqual([]);
+        expect(logLines.map((line) => JSON.parse(line))).toContainEqual(
+          expect.objectContaining({
+            level: "warn",
+            event: "memory.sessionly_checkpoint_corrupt",
+            room_id: "room_win_snapshot",
+            quarantined: false,
+          }),
+        );
+      } finally {
+        snapshotSpy.mockRestore();
+      }
     } finally {
       Object.defineProperty(process, "platform", originalPlatform);
     }

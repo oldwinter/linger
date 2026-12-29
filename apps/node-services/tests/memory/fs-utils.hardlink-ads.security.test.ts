@@ -7,6 +7,7 @@ import {
   assertNoAlternateDataStream,
   canonicalRealDirectory,
   canonicalRealFile,
+  comparablePath,
   hasUnsafeAlternateDataStream,
   UnsafeDirectoryError,
   withDirectoryLock,
@@ -205,32 +206,128 @@ describe("Memory fs-utils hardlink and NTFS ADS fail-closed confinement", () => 
     }
 
     // 2. Concurrent atomic replace leaving opened fd unlinked (nlink === 0n) retries cleanly and reads the new file.
+    const canonicalMemoryRoot = await fs.realpath(memoryRoot);
+    const makeFixtureFileMatcher = (filePath: string) => {
+      const candidates = [
+        path.resolve(filePath),
+        path.join(canonicalMemoryRoot, path.basename(filePath)),
+      ];
+      return (candidate: unknown): boolean => {
+        if (typeof candidate !== "string") return false;
+        const resolved = comparablePath(path.resolve(candidate));
+        return candidates.some((entry) => comparablePath(entry) === resolved);
+      };
+    };
+
     const replaceTarget = path.join(memoryRoot, "replace-nlink0.json");
+    const isReplaceTarget = makeFixtureFileMatcher(replaceTarget);
     await writeAtomicJsonFile(replaceTarget, { seq: 1 }, memoryRoot);
     let triggeredReplace = false;
-    const replaceSpy = vi
+    let replaceOpenCalls = 0;
+    if (process.platform !== "win32") {
+      // On POSIX, rename(2) over an open fd succeeds and drops the opened fd's nlink to 0n.
+      const replaceSpy = vi
+        .spyOn(fs, "open")
+        .mockImplementation(async (candidate, flags, mode) => {
+          const handle = await realOpen(candidate, flags, mode);
+          if (isReplaceTarget(candidate)) {
+            replaceOpenCalls += 1;
+            if (!triggeredReplace) {
+              triggeredReplace = true;
+              await writeAtomicJsonFile(replaceTarget, { seq: 2 }, memoryRoot);
+            }
+          }
+          return handle;
+        });
+      try {
+        expect(
+          await readJsonFile<{ seq: number }>(replaceTarget, {
+            rootDir: memoryRoot,
+          }),
+        ).toEqual({ seq: 2 });
+        expect(triggeredReplace).toBe(true);
+        expect(replaceOpenCalls).toBe(2);
+      } finally {
+        replaceSpy.mockRestore();
+      }
+    } else {
+      // On Windows NTFS, MoveFileExW onto a file with an open handle fails with EPERM.
+      // Replace before opening the handle, then report the superseded (nlink === 0n, prior ino)
+      // metadata on attempt 1 so readJsonFile exercises the exact nlink === 0n retry path.
+      const priorStat = await fs.lstat(replaceTarget, { bigint: true });
+      const replaceSpy = vi
+        .spyOn(fs, "open")
+        .mockImplementation(async (candidate, flags, mode) => {
+          if (isReplaceTarget(candidate)) {
+            replaceOpenCalls += 1;
+            if (!triggeredReplace) {
+              triggeredReplace = true;
+              await writeAtomicJsonFile(replaceTarget, { seq: 2 }, memoryRoot);
+              const handle = await realOpen(candidate, flags, mode);
+              const realStat = handle.stat.bind(handle);
+              handle.stat = (async (opts?: { bigint?: boolean }) => {
+                const stat = await realStat(opts as never);
+                if (typeof stat.nlink === "bigint") {
+                  return Object.assign(
+                    Object.create(Object.getPrototypeOf(stat)),
+                    stat,
+                    { nlink: 0n, dev: priorStat.dev, ino: priorStat.ino },
+                  );
+                }
+                return stat;
+              }) as typeof handle.stat;
+              return handle;
+            }
+          }
+          return realOpen(candidate, flags, mode);
+        });
+      try {
+        expect(
+          await readJsonFile<{ seq: number }>(replaceTarget, {
+            rootDir: memoryRoot,
+          }),
+        ).toEqual({ seq: 2 });
+        expect(triggeredReplace).toBe(true);
+        expect(replaceOpenCalls).toBe(2);
+      } finally {
+        replaceSpy.mockRestore();
+      }
+    }
+
+    // 2b. Post-open fstat reporting nlink === 0n without a concurrent inode replacement
+    // fails closed with UnsafeDirectoryError on every platform (POSIX and Windows).
+    const staleZeroTarget = path.join(memoryRoot, "stale-nlink0.json");
+    const isStaleZeroTarget = makeFixtureFileMatcher(staleZeroTarget);
+    await writeAtomicJsonFile(staleZeroTarget, { seq: 1 }, memoryRoot);
+    let staleZeroOpenCalls = 0;
+    const staleZeroSpy = vi
       .spyOn(fs, "open")
       .mockImplementation(async (candidate, flags, mode) => {
         const handle = await realOpen(candidate, flags, mode);
-        if (
-          !triggeredReplace &&
-          typeof candidate === "string" &&
-          path.basename(candidate) === "replace-nlink0.json"
-        ) {
-          triggeredReplace = true;
-          await writeAtomicJsonFile(replaceTarget, { seq: 2 }, memoryRoot);
+        if (isStaleZeroTarget(candidate)) {
+          staleZeroOpenCalls += 1;
+          const realStat = handle.stat.bind(handle);
+          handle.stat = (async (opts?: { bigint?: boolean }) => {
+            const stat = await realStat(opts as never);
+            if (typeof stat.nlink === "bigint") {
+              return Object.assign(
+                Object.create(Object.getPrototypeOf(stat)),
+                stat,
+                { nlink: 0n },
+              );
+            }
+            return stat;
+          }) as typeof handle.stat;
         }
         return handle;
       });
     try {
-      expect(
-        await readJsonFile<{ seq: number }>(replaceTarget, {
-          rootDir: memoryRoot,
-        }),
-      ).toEqual({ seq: 2 });
-      expect(triggeredReplace).toBe(true);
+      await expect(
+        readJsonFile(staleZeroTarget, { rootDir: memoryRoot }),
+      ).rejects.toBeInstanceOf(UnsafeDirectoryError);
+      expect(staleZeroOpenCalls).toBe(1);
     } finally {
-      replaceSpy.mockRestore();
+      staleZeroSpy.mockRestore();
     }
 
     // 3. TOCTOU hardlink created between writeAtomicJsonFile temp sync and rename is rejected before rename.
