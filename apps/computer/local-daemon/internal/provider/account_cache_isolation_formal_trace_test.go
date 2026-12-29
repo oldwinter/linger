@@ -533,6 +533,39 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 				h.Quiescent()
 			},
 		},
+		{
+			name: "33_op_finish_adopt_non_default_c2_h2_e2_wrapper_dimensions",
+			run: func(h *accountCacheTraceHarness) {
+				// Login-key OpFinishAdoptOnly on non-default c2, h2, e2, wrapper=true, superseded=none
+				h.OpStart("login_a2")
+				h.OpFinishAdoptOnly("c2", "h2", "e2", true, "none")
+				// Exact (c2, h2, e2) resolves; wrong home h1 or wrong exec e1 misses
+				h.ResolveObserved("c2", "h2", "e2", "none", true)
+				h.ResolveObserved("c2", "h1", "e2", "a2", true)
+				h.ResolveObserved("c2", "h2", "e1", "a2", true)
+				// Independent wrapper across cred switch c2 -> c1 on same (h2, e2) hits
+				h.CredSwitch("c2", "c1")
+				h.ResolveObserved("c1", "h2", "e2", "a2", true)
+				// Legacy-key OpFinishAdoptAndRecord on c2, h2, e2, wrapper=true, superseded=a1
+				h.OpStart("leg_c2_a2")
+				h.OpFinishAdoptAndRecord("c2", "h2", "e2", true, "a1", formalLongTTL)
+				h.CheckActive("leg_c2_a2")
+				h.ResolveObserved("c2", "h2", "e2", "a1", true)
+				// Confirm a2 then login-key OpFinishAdoptAndRecord on c2, h2, e2, wrapper=true, superseded=a1 chains obsSuperseded -> a2
+				h.ConfirmObserved("a2")
+				h.OpStart("login_a1")
+				h.OpFinishAdoptAndRecord("c2", "h2", "e2", true, "a1", formalLongTTL)
+				h.CheckActive("login_a1")
+				h.ResolveObserved("c2", "h2", "e2", "a2", true)
+				h.ResolveObserved("c2", "h2", "e2", "a1", true)
+				// Verify h2 adoption lineage does NOT merge an h1 legacy scope at old gen
+				h.OpStart("leg_c2_a2")
+				h.DirectAdopt("leg_c2_a2", "h2", "e2", true, "a3")
+				h.OpFinishAdoptAndRecord("c2", "h2", "e2", true, "a3", formalLongTTL)
+				h.CheckActive("leg_c2_a2")
+				h.Quiescent()
+			},
+		},
 	}
 
 	for _, sc := range scenarios {
@@ -630,7 +663,7 @@ func TestCrossTenantAccountCacheIsolationFormalTrace(t *testing.T) {
 						if bc == "none" {
 							bc = creds[rng.Intn(2)]
 						}
-						h.OpFinishAdoptAndRecord(bc, "h1", execs[rng.Intn(2)], rng.Intn(2) == 1, discChoices[rng.Intn(len(discChoices))], formalLongTTL+time.Duration(opBudget)*time.Hour)
+						h.OpFinishAdoptAndRecord(bc, homes[rng.Intn(2)], execs[rng.Intn(2)], rng.Intn(2) == 1, discChoices[rng.Intn(len(discChoices))], formalLongTTL+time.Duration(opBudget)*time.Hour)
 					}
 				case 5:
 					k := allKeys[rng.Intn(len(allKeys))]

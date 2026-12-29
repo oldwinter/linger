@@ -200,7 +200,7 @@ ActionStep(e) ==
         /\ LkgRestartReloadFor)
   \/ (e.action = "Quiescent"
         /\ DOMAIN e = BaseKeys
-        /\ Quiescent)
+        /\ QuiescentOp)
 
 Logged(e) ==
   /\ ActionStep(e)

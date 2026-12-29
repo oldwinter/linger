@@ -330,6 +330,22 @@
       ]
     },
     {
+      "id": "adoption-lineage-scope-cross-home-bypass",
+      "description": "Drop home = h1 scope-prefix guard in MatchesAdoptionLineageScope (quota_cooldown.go:678) so an h2 observed adoption falsely merges an h1 legacy 429",
+      "expectedViolation": "StaleGenerationFenceAndLineageSafety",
+      "expectedTraceActionSequence": [
+        "OpStart",
+        "DirectAdopt",
+        "OpFinishAdoptAndRecord"
+      ],
+      "replacements": [
+        {
+          "find": "MatchesAdoptionLineageScope(cred, home, acct, k, expectedGen) ==\n  /\\ obsAcct /= \"none\"\n  /\\ obsHasLineage\n  /\\ home = \"h1\"\n",
+          "replace": "MatchesAdoptionLineageScope(cred, home, acct, k, expectedGen) ==\n  /\\ obsAcct /= \"none\"\n  /\\ obsHasLineage\n"
+        }
+      ]
+    },
+    {
       "id": "stale-clear-login-limit-bypass",
       "description": "Allow AcceptsLoginLimit in OpFinishClear (violating quota_cooldown.go:341) so a stale pre-generation-bump success erases a newer login quota limit",
       "expectedViolation": "StaleGenerationFenceAndLineageSafety",

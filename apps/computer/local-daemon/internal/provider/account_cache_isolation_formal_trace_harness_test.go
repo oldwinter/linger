@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -56,6 +57,42 @@ type formalPendingRefresh struct {
 // AntigravityLKGCache.Lookup after c.mu is released in ApplyFallback.
 type formalPendingLkgLookup struct {
 	entry RuntimeCatalogLKGEntry
+}
+
+// trackerEntrySnap is a point-in-time read of one live quotaCooldownEntry under
+// tracker.mu, used to prove exact entry additions, deletions, pointer swaps,
+// and version bumps across each production call.
+type trackerEntrySnap struct {
+	ptr        *quotaCooldownEntry
+	version    uint64
+	email      string
+	subject    string
+	resetsAt   time.Time
+	limitedAt  time.Time
+	verifiedAt time.Time
+	live       bool
+}
+
+// trackerLiveSnap captures live QuotaCooldownTracker internal state under mu.
+type trackerLiveSnap struct {
+	gen          uint64
+	lastClearGen uint64
+	entries      map[string]trackerEntrySnap
+	obs          observedAccountIdentity
+	hasObs       bool
+	lin          credentialSwitchLineage
+	hasLin       bool
+}
+
+// lkgLiveSnap captures live AntigravityLKGCache memory Snapshot plus the real
+// on-disk runtime-catalog-lkg.json file contents.
+type lkgLiveSnap struct {
+	mem         RuntimeCatalogLKGEntry
+	hasMem      bool
+	memExpired  bool
+	disk        RuntimeCatalogLKGEntry
+	hasDisk     bool
+	diskExpired bool
 }
 
 type accountCacheTraceHarness struct {
@@ -168,14 +205,64 @@ func (h *accountCacheTraceHarness) execPath(e string) string {
 }
 
 func (h *accountCacheTraceHarness) decodeExec(path string) string {
-	switch filepath.Clean(strings.TrimSpace(path)) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "none"
+	}
+	switch filepath.Clean(trimmed) {
 	case h.execE1:
 		return "e1"
 	case h.execE2:
 		return "e2"
 	default:
+		h.t.Fatalf("unexpected live executable path %q", path)
 		return "none"
 	}
+}
+
+func (h *accountCacheTraceHarness) decodeEmail(email string) string {
+	switch strings.TrimSpace(email) {
+	case formalEmailA1:
+		return "a1"
+	case formalEmailA2:
+		return "a2"
+	case "":
+		return "none"
+	default:
+		h.t.Fatalf("unexpected live account email %q", email)
+		return "none"
+	}
+}
+
+func (h *accountCacheTraceHarness) decodeScopeAcct(scope string) string {
+	if scopeKeyHasSegment(scope, antigravityAcctTag(formalAcctHashA1)) {
+		return "a1"
+	}
+	if scopeKeyHasSegment(scope, antigravityAcctTag(formalAcctHashA2)) {
+		return "a2"
+	}
+	h.t.Fatalf("scope %q does not encode a known account tag", scope)
+	return "none"
+}
+
+func (h *accountCacheTraceHarness) decodeAcctTag(tag string) string {
+	switch tag {
+	case antigravityAcctTag(formalAcctHashA1):
+		return "a1"
+	case antigravityAcctTag(formalAcctHashA2):
+		return "a2"
+	default:
+		h.t.Fatalf("unexpected live lineage account tag %q", tag)
+		return "none"
+	}
+}
+
+func (h *accountCacheTraceHarness) mustKeyForScope(scope string) string {
+	key, ok := h.scopeToKey[scope]
+	if !ok {
+		h.t.Fatalf("observed live mutation on unmapped cooldown scope %q", scope)
+	}
+	return key
 }
 
 func decodeFormalDiscHash(hash string) string {
@@ -287,83 +374,163 @@ func (h *accountCacheTraceHarness) make429Event(
 	}
 }
 
-type formalWitness struct {
-	surface, result, quality   string
-	qAcct, sAcct, qCred, qHome string
-	qExec, sExec, mutKey       string
-}
-
-func emptyWitness() formalWitness {
-	return formalWitness{
-		surface: "none", result: "none", quality: "none",
-		qAcct: "none", sAcct: "none", qCred: "none", qHome: "none",
-		qExec: "none", sExec: "none", mutKey: "none",
-	}
-}
-
-func (h *accountCacheTraceHarness) snapshotLiveState(action string, args map[string]any, w formalWitness) {
+func (h *accountCacheTraceHarness) captureTrackerSnap() trackerLiveSnap {
 	h.t.Helper()
 	now := h.clock.Now().UTC()
-
 	h.tracker.mu.Lock()
-	gen := int(h.tracker.generations["antigravity"])
-	lastClearGen := int(h.tracker.lastAntigravityClear)
+	defer h.tracker.mu.Unlock()
+
+	snap := trackerLiveSnap{
+		gen:          h.tracker.generations["antigravity"],
+		lastClearGen: h.tracker.lastAntigravityClear,
+		entries:      make(map[string]trackerEntrySnap, len(h.tracker.entries)),
+	}
+	for scope, e := range h.tracker.entries {
+		if e == nil {
+			continue
+		}
+		snap.entries[scope] = trackerEntrySnap{
+			ptr:        e,
+			version:    e.version,
+			email:      e.accountEmail,
+			subject:    e.antigravitySubject,
+			resetsAt:   e.resetsAt,
+			limitedAt:  e.limitedAt,
+			verifiedAt: e.verifiedAt,
+			live:       e.resetsAt.After(now),
+		}
+	}
+	if obs, ok := h.tracker.observedIdentities["antigravity"]; ok && obs.accountKeyHash != "" {
+		snap.obs = obs
+		snap.hasObs = true
+	}
+	if lin, ok := h.tracker.switchLineages["antigravity"]; ok && (lin.authTag != "" || lin.acctTag != "") {
+		snap.lin = lin
+		snap.hasLin = true
+	}
+	return snap
+}
+
+func (h *accountCacheTraceHarness) captureLKGSnap() lkgLiveSnap {
+	h.t.Helper()
+	now := h.clock.Now().UTC()
+	var snap lkgLiveSnap
+	if entry, ok := h.lkg.Snapshot("antigravity"); ok && len(entry.Models) > 0 {
+		snap.mem = entry
+		snap.hasMem = true
+		snap.memExpired = !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt)
+	}
+	if raw, err := os.ReadFile(h.lkg.Path()); err == nil {
+		var diskFile runtimeCatalogLKGFile
+		if uerr := json.Unmarshal(raw, &diskFile); uerr != nil {
+			h.t.Fatalf("failed to parse live runtime-catalog-lkg.json: %v", uerr)
+		}
+		if entry, ok := diskFile.Entries["antigravity"]; ok && len(entry.Models) > 0 {
+			snap.disk = entry
+			snap.hasDisk = true
+			snap.diskExpired = !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt)
+		}
+	} else if !os.IsNotExist(err) {
+		h.t.Fatalf("failed to read live runtime-catalog-lkg.json: %v", err)
+	}
+	return snap
+}
+
+func diffTrackerEntries(before, after trackerLiveSnap) (mutated []string, removed []string) {
+	for scope := range before.entries {
+		if _, ok := after.entries[scope]; !ok {
+			removed = append(removed, scope)
+		}
+	}
+	for scope, ae := range after.entries {
+		be, existed := before.entries[scope]
+		if !existed || ae.ptr != be.ptr || ae.version != be.version {
+			mutated = append(mutated, scope)
+		}
+	}
+	slices.Sort(mutated)
+	slices.Sort(removed)
+	return mutated, removed
+}
+
+func lkgEntryEqual(a, b RuntimeCatalogLKGEntry) bool {
+	return a.Key == b.Key &&
+		a.ObservedAt.Equal(b.ObservedAt) &&
+		a.ExpiresAt.Equal(b.ExpiresAt) &&
+		reflect.DeepEqual(a.Models, b.Models)
+}
+
+func lkgSnapEqual(a, b lkgLiveSnap) bool {
+	if a.hasMem != b.hasMem || a.memExpired != b.memExpired || a.hasDisk != b.hasDisk || a.diskExpired != b.diskExpired {
+		return false
+	}
+	if a.hasMem && !lkgEntryEqual(a.mem, b.mem) {
+		return false
+	}
+	if a.hasDisk && !lkgEntryEqual(a.disk, b.disk) {
+		return false
+	}
+	return true
+}
+
+func (h *accountCacheTraceHarness) emitStep(
+	action string,
+	args map[string]any,
+	surface, result, quality string,
+	qAcct, sAcct, qCred, qHome, qExec, sExec, mutKey string,
+) {
+	h.t.Helper()
+	snap := h.captureTrackerSnap()
+	lkgSnap := h.captureLKGSnap()
 
 	cdOf := func(modelKey string) string {
-		entry, ok := h.tracker.entries[h.keyToScope[modelKey]]
-		if !ok || entry == nil {
+		e, ok := snap.entries[h.keyToScope[modelKey]]
+		if !ok {
 			return "empty"
 		}
-		if entry.resetsAt.After(now) {
+		if e.live {
 			return "live"
 		}
 		return "expired"
 	}
 	subjOf := func(loginKey string) bool {
-		entry, ok := h.tracker.entries[h.keyToScope[loginKey]]
-		return ok && entry != nil && entry.antigravitySubject != ""
+		e, ok := snap.entries[h.keyToScope[loginKey]]
+		return ok && e.subject != ""
 	}
-	cdLegC1A1 := cdOf("leg_c1_a1")
-	cdLegC1A2 := cdOf("leg_c1_a2")
-	cdLegC2A2 := cdOf("leg_c2_a2")
-	cdLoginA1 := cdOf("login_a1")
-	cdLoginA2 := cdOf("login_a2")
-	cdSubjLoginA1 := subjOf("login_a1")
-	cdSubjLoginA2 := subjOf("login_a2")
 
 	obsAcct, obsBaseCred, obsHome, obsExec, obsSuperseded := "none", "none", "none", "none", "none"
 	obsConfirmed, obsWrapper, obsHasLineage := false, false, false
 	obsFromGen, obsToGen := 0, 0
-	if obs, ok := h.tracker.observedIdentities["antigravity"]; ok && obs.accountKeyHash != "" {
-		obsAcct = decodeFormalDiscHash(obs.accountKeyHash)
-		obsBaseCred = decodeFormalCredFromScope(obs.baseScope)
-		obsHome = h.decodeHomeFromScope(obs.baseScope)
-		obsExec = h.decodeExec(obs.executablePath)
-		obsSuperseded = decodeFormalDiscHash(obs.supersededDiscoveryHash)
-		obsConfirmed = obs.confirmed
-		obsWrapper = obs.wrapper
-		obsHasLineage = obs.hasAdoptionLineage
-		obsFromGen = int(obs.adoptedFromGen)
-		obsToGen = int(obs.adoptedToGen)
+	if snap.hasObs {
+		obsAcct = decodeFormalDiscHash(snap.obs.accountKeyHash)
+		obsBaseCred = decodeFormalCredFromScope(snap.obs.baseScope)
+		obsHome = h.decodeHomeFromScope(snap.obs.baseScope)
+		obsExec = h.decodeExec(snap.obs.executablePath)
+		obsSuperseded = decodeFormalDiscHash(snap.obs.supersededDiscoveryHash)
+		obsConfirmed = snap.obs.confirmed
+		obsWrapper = snap.obs.wrapper
+		obsHasLineage = snap.obs.hasAdoptionLineage
+		obsFromGen = int(snap.obs.adoptedFromGen)
+		obsToGen = int(snap.obs.adoptedToGen)
 	}
 
 	linKind, linTarget := "none", "none"
 	linFromGen, linToGen := 0, 0
-	if lin, ok := h.tracker.switchLineages["antigravity"]; ok {
+	if snap.hasLin {
 		switch {
-		case lin.authTag == antigravityAuthTag(formalCredC1):
+		case snap.lin.authTag == antigravityAuthTag(formalCredC1):
 			linKind, linTarget = "auth", "c1"
-		case lin.authTag == antigravityAuthTag(formalCredC2):
+		case snap.lin.authTag == antigravityAuthTag(formalCredC2):
 			linKind, linTarget = "auth", "c2"
-		case lin.acctTag == antigravityAcctTag(formalAcctHashA1):
+		case snap.lin.acctTag == antigravityAcctTag(formalAcctHashA1):
 			linKind, linTarget = "acct", "a1"
-		case lin.acctTag == antigravityAcctTag(formalAcctHashA2):
+		case snap.lin.acctTag == antigravityAcctTag(formalAcctHashA2):
 			linKind, linTarget = "acct", "a2"
+		default:
+			h.t.Fatalf("unexpected live switchLineage: %+v", snap.lin)
 		}
-		if linKind != "none" {
-			linFromGen = int(lin.fromGen)
-			linToGen = int(lin.toGen)
-		}
+		linFromGen = int(snap.lin.fromGen)
+		linToGen = int(snap.lin.toGen)
 	}
 
 	refreshMode := "none"
@@ -380,9 +547,9 @@ func (h *accountCacheTraceHarness) snapshotLiveState(action string, args map[str
 			}
 			refreshReads = append(refreshReads, lk)
 			refreshGen = int(read.generation)
-			liveEntry := h.tracker.entries[read.key]
-			ptrMatch := liveEntry != nil && liveEntry == read.entry
-			verStale := ptrMatch && liveEntry.version != read.version
+			liveSnap, hasLive := snap.entries[read.key]
+			ptrMatch := hasLive && liveSnap.ptr == read.entry
+			verStale := ptrMatch && liveSnap.version != read.version
 			if lk == "login_a1" {
 				refreshPtrLoginA1 = ptrMatch
 				refreshVerStaleLoginA1 = verStale
@@ -393,32 +560,17 @@ func (h *accountCacheTraceHarness) snapshotLiveState(action string, args map[str
 		}
 		slices.Sort(refreshReads)
 	}
-	h.tracker.mu.Unlock()
 
 	lkgMemAcct, lkgMemExec := "none", "none"
-	lkgMemExpired := false
-	if entry, ok := h.lkg.Snapshot("antigravity"); ok && len(entry.Models) > 0 {
-		lkgMemAcct = decodeFormalDiscHash(entry.Key.AccountKeyHash)
-		lkgMemExec = h.decodeExec(entry.Key.CanonicalExecutable)
-		lkgMemExpired = !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt)
+	if lkgSnap.hasMem {
+		lkgMemAcct = decodeFormalDiscHash(lkgSnap.mem.Key.AccountKeyHash)
+		lkgMemExec = h.decodeExec(lkgSnap.mem.Key.CanonicalExecutable)
 	}
-
 	lkgDiskAcct, lkgDiskExec := "none", "none"
-	lkgDiskExpired := false
-	if raw, err := os.ReadFile(h.lkg.Path()); err == nil {
-		var diskFile runtimeCatalogLKGFile
-		if uerr := json.Unmarshal(raw, &diskFile); uerr != nil {
-			h.t.Fatalf("failed to parse live runtime-catalog-lkg.json: %v", uerr)
-		}
-		if entry, ok := diskFile.Entries["antigravity"]; ok && len(entry.Models) > 0 {
-			lkgDiskAcct = decodeFormalDiscHash(entry.Key.AccountKeyHash)
-			lkgDiskExec = h.decodeExec(entry.Key.CanonicalExecutable)
-			lkgDiskExpired = !entry.ExpiresAt.IsZero() && now.After(entry.ExpiresAt)
-		}
-	} else if !os.IsNotExist(err) {
-		h.t.Fatalf("failed to read live runtime-catalog-lkg.json: %v", err)
+	if lkgSnap.hasDisk {
+		lkgDiskAcct = decodeFormalDiscHash(lkgSnap.disk.Key.AccountKeyHash)
+		lkgDiskExec = h.decodeExec(lkgSnap.disk.Key.CanonicalExecutable)
 	}
-
 	lkgFbAcct, lkgFbExec := "none", "none"
 	if h.pendingLkg != nil {
 		lkgFbAcct = decodeFormalDiscHash(h.pendingLkg.entry.Key.AccountKeyHash)
@@ -435,15 +587,15 @@ func (h *accountCacheTraceHarness) snapshotLiveState(action string, args map[str
 
 	step := formalTraceStep{
 		"action":                 action,
-		"gen":                    gen,
-		"lastClearGen":           lastClearGen,
-		"cdLegC1A1":              cdLegC1A1,
-		"cdLegC1A2":              cdLegC1A2,
-		"cdLegC2A2":              cdLegC2A2,
-		"cdLoginA1":              cdLoginA1,
-		"cdLoginA2":              cdLoginA2,
-		"cdSubjLoginA1":          cdSubjLoginA1,
-		"cdSubjLoginA2":          cdSubjLoginA2,
+		"gen":                    int(snap.gen),
+		"lastClearGen":           int(snap.lastClearGen),
+		"cdLegC1A1":              cdOf("leg_c1_a1"),
+		"cdLegC1A2":              cdOf("leg_c1_a2"),
+		"cdLegC2A2":              cdOf("leg_c2_a2"),
+		"cdLoginA1":              cdOf("login_a1"),
+		"cdLoginA2":              cdOf("login_a2"),
+		"cdSubjLoginA1":          subjOf("login_a1"),
+		"cdSubjLoginA2":          subjOf("login_a2"),
 		"obsAcct":                obsAcct,
 		"obsBaseCred":            obsBaseCred,
 		"obsHome":                obsHome,
@@ -470,27 +622,281 @@ func (h *accountCacheTraceHarness) snapshotLiveState(action string, args map[str
 		"refreshVerStaleLoginA2": refreshVerStaleLoginA2,
 		"lkgMemAcct":             lkgMemAcct,
 		"lkgMemExec":             lkgMemExec,
-		"lkgMemExpired":          lkgMemExpired,
+		"lkgMemExpired":          lkgSnap.memExpired,
 		"lkgDiskAcct":            lkgDiskAcct,
 		"lkgDiskExec":            lkgDiskExec,
-		"lkgDiskExpired":         lkgDiskExpired,
+		"lkgDiskExpired":         lkgSnap.diskExpired,
 		"lkgFbAcct":              lkgFbAcct,
 		"lkgFbExec":              lkgFbExec,
-		"lastSurface":            w.surface,
-		"lastActionResult":       w.result,
-		"lastRefreshQuality":     w.quality,
-		"lastQueryAcct":          w.qAcct,
-		"lastServedAcct":         w.sAcct,
-		"lastQueryCred":          w.qCred,
-		"lastQueryHome":          w.qHome,
-		"lastQueryExec":          w.qExec,
-		"lastServedExec":         w.sExec,
-		"lastMutatedKey":         w.mutKey,
+		"lastSurface":            surface,
+		"lastActionResult":       result,
+		"lastRefreshQuality":     quality,
+		"lastQueryAcct":          qAcct,
+		"lastServedAcct":         sAcct,
+		"lastQueryCred":          qCred,
+		"lastQueryHome":          qHome,
+		"lastQueryExec":          qExec,
+		"lastServedExec":         sExec,
+		"lastMutatedKey":         mutKey,
 	}
 	for k, v := range args {
 		step[k] = v
 	}
 	h.steps = append(h.steps, step)
+}
+
+func (h *accountCacheTraceHarness) recordNeutralStep(action string, args map[string]any) {
+	h.t.Helper()
+	h.emitStep(action, args, "none", "none", "none", "none", "none", "none", "none", "none", "none", "none")
+}
+
+func (h *accountCacheTraceHarness) recordCooldownWrite(
+	action string,
+	args map[string]any,
+	scope string,
+	active QuotaCooldown,
+	applied bool,
+	before, after trackerLiveSnap,
+) {
+	h.t.Helper()
+	qAcct := h.decodeScopeAcct(scope)
+	mutated, removed := diffTrackerEntries(before, after)
+	if applied {
+		if len(removed) != 0 || len(mutated) != 1 || mutated[0] != scope {
+			h.t.Fatalf("%s applied=true but live diff mutated=%v removed=%v want scope=%s", action, mutated, removed, scope)
+		}
+		if active.AccountEmail == "" {
+			h.t.Fatalf("%s applied=true but returned QuotaCooldown has empty AccountEmail", action)
+		}
+		sAcct := h.decodeEmail(active.AccountEmail)
+		if sAcct != qAcct {
+			h.t.Fatalf("%s returned AccountEmail=%q (%s) mismatches scope acct %s", action, active.AccountEmail, sAcct, qAcct)
+		}
+		liveCD, isActiveNow := h.tracker.Active(scope)
+		if !isActiveNow || liveCD.AccountEmail != active.AccountEmail {
+			h.t.Fatalf("%s applied=true but Active(%s) returned active=%v email=%q want %q", action, scope, isActiveNow, liveCD.AccountEmail, active.AccountEmail)
+		}
+		mutKey := h.mustKeyForScope(mutated[0])
+		h.emitStep(action, args, "cooldown", "applied", "none", qAcct, sAcct, "none", "none", "none", "none", mutKey)
+		return
+	}
+	if len(mutated) != 0 || len(removed) != 0 || active != (QuotaCooldown{}) {
+		h.t.Fatalf("%s applied=false but mutated=%v removed=%v active=%+v", action, mutated, removed, active)
+	}
+	h.emitStep(action, args, "cooldown", "rejected", "none", qAcct, "none", "none", "none", "none", "none", "none")
+}
+
+func (h *accountCacheTraceHarness) recordCooldownClear(
+	action string,
+	args map[string]any,
+	scope string,
+	cleared bool,
+	before, after trackerLiveSnap,
+) {
+	h.t.Helper()
+	qAcct := h.decodeScopeAcct(scope)
+	mutated, removed := diffTrackerEntries(before, after)
+	if cleared {
+		if len(mutated) != 0 || len(removed) != 1 || removed[0] != scope {
+			h.t.Fatalf("%s cleared=true but live diff mutated=%v removed=%v want scope=%s", action, mutated, removed, scope)
+		}
+		mutKey := h.mustKeyForScope(removed[0])
+		h.emitStep(action, args, "cooldown", "cleared", "none", qAcct, "none", "none", "none", "none", "none", mutKey)
+		return
+	}
+	if len(mutated) != 0 || len(removed) != 0 {
+		h.t.Fatalf("%s cleared=false but live diff mutated=%v removed=%v", action, mutated, removed)
+	}
+	h.emitStep(action, args, "cooldown", "rejected", "none", qAcct, "none", "none", "none", "none", "none", "none")
+}
+
+func (h *accountCacheTraceHarness) recordCooldownActiveCheck(
+	action string,
+	args map[string]any,
+	scope string,
+	cd QuotaCooldown,
+	active bool,
+	before, after trackerLiveSnap,
+) {
+	h.t.Helper()
+	qAcct := h.decodeScopeAcct(scope)
+	mutKey := h.mustKeyForScope(scope)
+	mutated, removed := diffTrackerEntries(before, after)
+	if len(mutated) != 0 {
+		h.t.Fatalf("%s unexpectedly mutated scopes %v", action, mutated)
+	}
+	if active {
+		if len(removed) != 0 || !before.entries[scope].live || !after.entries[scope].live {
+			h.t.Fatalf("%s active=true contradicts live entry state removed=%v", action, removed)
+		}
+		if cd.AccountEmail == "" {
+			h.t.Fatalf("%s active=true returned empty AccountEmail", action)
+		}
+		sAcct := h.decodeEmail(cd.AccountEmail)
+		if sAcct != qAcct {
+			h.t.Fatalf("%s returned AccountEmail=%q (%s) mismatches scope acct %s", action, cd.AccountEmail, sAcct, qAcct)
+		}
+		h.emitStep(action, args, "cooldown", "hit", "none", qAcct, sAcct, "none", "none", "none", "none", mutKey)
+		return
+	}
+	if cd != (QuotaCooldown{}) {
+		h.t.Fatalf("%s active=false returned non-zero QuotaCooldown %+v", action, cd)
+	}
+	if _, still := after.entries[scope]; still {
+		h.t.Fatalf("%s active=false left entry %s unpruned in tracker", action, scope)
+	}
+	if _, hadBefore := before.entries[scope]; hadBefore {
+		if len(removed) != 1 || removed[0] != scope {
+			h.t.Fatalf("%s expected expired prune of %s, got removed=%v", action, scope, removed)
+		}
+	} else if len(removed) != 0 {
+		h.t.Fatalf("%s unexpectedly removed scopes %v", action, removed)
+	}
+	h.emitStep(action, args, "cooldown", "miss", "none", qAcct, "none", "none", "none", "none", "none", mutKey)
+}
+
+func (h *accountCacheTraceHarness) recordRuntimeInvalidation(
+	action string,
+	args map[string]any,
+	expectClearGenBump bool,
+	expectLinKind, expectLinTarget string,
+	before, after trackerLiveSnap,
+) {
+	h.t.Helper()
+	if after.gen != before.gen+1 {
+		h.t.Fatalf("%s expected gen=%d got %d", action, before.gen+1, after.gen)
+	}
+	qAcct := "none"
+	if expectClearGenBump {
+		if after.lastClearGen != after.gen || len(after.entries) != 0 || after.hasObs || after.hasLin {
+			h.t.Fatalf("%s did not fully clear runtime state", action)
+		}
+	} else {
+		if after.lastClearGen != before.lastClearGen {
+			h.t.Fatalf("%s unexpectedly changed lastClearGen from %d to %d", action, before.lastClearGen, after.lastClearGen)
+		}
+	}
+	switch expectLinKind {
+	case "none":
+		if after.hasObs || after.hasLin {
+			h.t.Fatalf("%s left obs=%v or lin=%v", action, after.hasObs, after.hasLin)
+		}
+		for scope := range after.entries {
+			if !antigravityLoginQuota(scope) {
+				h.t.Fatalf("%s left legacy cooldown scope %s", action, scope)
+			}
+		}
+	case "auth":
+		wantTag := antigravityAuthTag(formalCredValue(expectLinTarget))
+		if !after.hasLin || after.lin.authTag != wantTag || after.lin.toGen != after.gen {
+			h.t.Fatalf("%s switch lineage mismatch: got %+v want authTag=%s toGen=%d", action, after.lin, wantTag, after.gen)
+		}
+	case "acct":
+		wantTag := antigravityAcctTag(formalAcctHash(expectLinTarget))
+		if !after.hasLin || after.lin.acctTag != wantTag || after.lin.toGen != after.gen {
+			h.t.Fatalf("%s switch lineage mismatch: got %+v want acctTag=%s toGen=%d", action, after.lin, wantTag, after.gen)
+		}
+		// Derive lastQueryAcct strictly from live tracker.switchLineages["antigravity"].acctTag.
+		qAcct = h.decodeAcctTag(after.lin.acctTag)
+	}
+	h.emitStep(action, args, "cooldown", "cleared", "none", qAcct, "none", "none", "none", "none", "none", "none")
+}
+
+func (h *accountCacheTraceHarness) recordObservedAdoptOnly(
+	action string,
+	args map[string]any,
+	baseScope, execPath, supHash, expectedAcctHash string,
+	applied bool,
+	before, after trackerLiveSnap,
+) {
+	h.t.Helper()
+	qAcct := decodeFormalDiscHash(supHash)
+	qExec := h.decodeExec(execPath)
+	mutated, removed := diffTrackerEntries(before, after)
+	if applied {
+		if after.gen != before.gen+1 || !after.hasObs {
+			h.t.Fatalf("%s applied=true but gen=%d->%d hasObs=%v", action, before.gen, after.gen, after.hasObs)
+		}
+		if after.obs.accountKeyHash != expectedAcctHash || after.obs.baseScope != baseScope || after.obs.executablePath != execPath {
+			h.t.Fatalf("%s live obs mismatch: %+v", action, after.obs)
+		}
+		sAcct := decodeFormalDiscHash(after.obs.accountKeyHash)
+		if h.decodeEmail(after.obs.accountEmail) != sAcct {
+			h.t.Fatalf("%s live obs email %q disagrees with accountKeyHash %q", action, after.obs.accountEmail, after.obs.accountKeyHash)
+		}
+		for scope := range after.entries {
+			if !antigravityLoginQuota(scope) {
+				h.t.Fatalf("%s left legacy cooldown scope %s after adoption", action, scope)
+			}
+		}
+		if len(mutated) != 0 {
+			h.t.Fatalf("%s unexpectedly mutated cooldown entries %v", action, mutated)
+		}
+		sExec := h.decodeExec(after.obs.executablePath)
+		h.emitStep(action, args, "observed", "applied", "none", qAcct, sAcct, "none", "none", qExec, sExec, "none")
+		return
+	}
+	if after.gen != before.gen || after.obs != before.obs || len(mutated) != 0 || len(removed) != 0 {
+		h.t.Fatalf("%s applied=false but tracker state changed", action)
+	}
+	h.emitStep(action, args, "observed", "rejected", "none", qAcct, "none", "none", "none", qExec, "none", "none")
+}
+
+func (h *accountCacheTraceHarness) recordObservedAdoptAndRecord(
+	action string,
+	args map[string]any,
+	scope, baseScope, execPath string,
+	active QuotaCooldown,
+	applied bool,
+	before, after trackerLiveSnap,
+) {
+	h.t.Helper()
+	qAcct := h.decodeScopeAcct(scope)
+	qExec := h.decodeExec(execPath)
+	mutated, removed := diffTrackerEntries(before, after)
+	if applied {
+		if len(mutated) != 1 || mutated[0] != scope {
+			h.t.Fatalf("%s applied=true but mutated=%v want [%s]", action, mutated, scope)
+		}
+		if active.AccountEmail == "" {
+			h.t.Fatalf("%s applied=true returned empty QuotaCooldown.AccountEmail", action)
+		}
+		sAcct := h.decodeEmail(active.AccountEmail)
+		if sAcct != qAcct {
+			h.t.Fatalf("%s returned AccountEmail=%q (%s) mismatches scope acct %s", action, active.AccountEmail, sAcct, qAcct)
+		}
+		liveCD, isActiveNow := h.tracker.Active(scope)
+		if !isActiveNow || liveCD.AccountEmail != active.AccountEmail {
+			h.t.Fatalf("%s applied=true but Active(%s) returned active=%v email=%q", action, scope, isActiveNow, liveCD.AccountEmail)
+		}
+		if after.entries[scope].subject != "" {
+			h.t.Fatalf("%s adopted entry %s must not carry antigravitySubject %q", action, scope, after.entries[scope].subject)
+		}
+		mutKey := h.mustKeyForScope(mutated[0])
+		sExec := "none"
+		if after.gen > before.gen {
+			if after.gen != before.gen+1 || !after.hasObs || after.obs.baseScope != baseScope || after.obs.executablePath != execPath {
+				h.t.Fatalf("%s gen advanced but live obs invalid: %+v", action, after.obs)
+			}
+			if decodeFormalDiscHash(after.obs.accountKeyHash) != sAcct {
+				h.t.Fatalf("%s live obs acct %q mismatches recorded acct %s", action, after.obs.accountKeyHash, sAcct)
+			}
+			for liveScope := range after.entries {
+				if liveScope != scope && !antigravityLoginQuota(liveScope) {
+					h.t.Fatalf("%s left stale legacy scope %s after adoption", action, liveScope)
+				}
+			}
+			sExec = h.decodeExec(after.obs.executablePath)
+		} else if after.obs != before.obs || len(removed) != 0 {
+			h.t.Fatalf("%s merge-only branch unexpectedly changed obs or removed %v", action, removed)
+		}
+		h.emitStep(action, args, "cooldown", "applied", "none", qAcct, sAcct, "none", "none", qExec, sExec, mutKey)
+		return
+	}
+	if after.gen != before.gen || after.obs != before.obs || len(mutated) != 0 || len(removed) != 0 || active != (QuotaCooldown{}) {
+		h.t.Fatalf("%s applied=false but tracker state changed or returned active=%+v", action, active)
+	}
+	h.emitStep(action, args, "cooldown", "rejected", "none", qAcct, "none", "none", "none", qExec, "none", "none")
 }
 
 func (h *accountCacheTraceHarness) writeTrace(dir, name string) {

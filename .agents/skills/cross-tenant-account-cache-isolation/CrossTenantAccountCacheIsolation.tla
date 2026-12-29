@@ -60,6 +60,7 @@ refreshVars == <<refreshMode, refreshReads, refreshGen, refreshPtr, refreshVerSt
 lkgDiskVars == <<lkgDiskAcct, lkgDiskExec, lkgDiskExpired>>
 lkgVars == <<lkgMemAcct, lkgMemExec, lkgMemExpired, lkgDiskAcct, lkgDiskExec, lkgDiskExpired>>
 lkgFbVars == <<lkgFbAcct, lkgFbExec>>
+CoreView == <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgVars, lkgFbVars, opCount>>
 witnessVars == <<lastSurface, lastActionResult, lastRefreshQuality, lastQueryAcct, lastServedAcct, lastQueryCred, lastQueryHome, lastQueryExec, lastServedExec, lastMutatedKey>>
 
 Idle == ~opActive /\ refreshMode = "none" /\ lkgFbAcct = "none"
@@ -108,6 +109,7 @@ MatchesAdoptionLineageKey(k, expectedGen) ==
 MatchesAdoptionLineageScope(cred, home, acct, k, expectedGen) ==
   /\ obsAcct /= "none"
   /\ obsHasLineage
+  /\ home = "h1"
   /\ gen = obsToGen
   /\ expectedGen = obsFromGen
   /\ obsBaseCred = cred /\ obsHome = home /\ obsAcct = acct
@@ -331,11 +333,16 @@ OpFinishAdoptOnlyWith(baseCred, home, exec, wrapper, superseded) ==
 
 OpFinishAdoptOnly ==
   /\ opActive
-  /\ \E baseCred \in Creds, exec \in {"e1"}, wrapper \in BOOLEAN, superseded \in {"a3", "none"} :
-       /\ (~IsLoginKey(opKey) => baseCred = KeyAuth(opKey))
-       /\ (IsLoginKey(opKey) => (baseCred = "c1" /\ ~wrapper /\ superseded = "a3"))
-       /\ ((opGen = gen \/ MatchesSwitchLineageFor(baseCred, KeyAcct(opKey), opGen)) \/ (~wrapper /\ superseded = "none"))
-       /\ OpFinishAdoptOnlyWith(baseCred, "h1", exec, wrapper, superseded)
+  /\ \E baseCred \in (IF IsLoginKey(opKey) THEN Creds ELSE {KeyAuth(opKey)}) :
+       LET allowed == (opGen = gen \/ MatchesSwitchLineageFor(baseCred, KeyAcct(opKey), opGen))
+       IN IF allowed THEN
+            /\ gen < MaxGen
+            /\ \/ (\E home \in Homes, exec \in Execs, wrapper \in BOOLEAN :
+                     OpFinishAdoptOnlyWith(baseCred, home, exec, wrapper, "a3"))
+               \/ (\E superseded \in (DiscHashes \ {KeyAcct(opKey), "a3"}) :
+                     OpFinishAdoptOnlyWith(baseCred, "h1", "e1", FALSE, superseded))
+          ELSE
+            OpFinishAdoptOnlyWith(baseCred, "h1", "e1", FALSE, "none")
 
 (* Deferred observed-identity adoption + 429 record on BOTH legacy & login operations
    (antigravity_identity.go:658-678; quota_cooldown.go:764-805).
@@ -378,11 +385,29 @@ OpFinishAdoptAndRecordWith(baseCred, home, exec, wrapper, superseded) ==
 
 OpFinishAdoptAndRecord ==
   /\ opActive
-  /\ \E baseCred \in Creds, wrapper \in BOOLEAN :
-       /\ (~IsLoginKey(opKey) => baseCred = KeyAuth(opKey))
-       /\ (IsLoginKey(opKey) => (baseCred = "c1" /\ ~wrapper))
-       /\ ((opGen = gen \/ MatchesSwitchLineageKey(opKey, opGen)) \/ ~wrapper)
-       /\ OpFinishAdoptAndRecordWith(baseCred, "h1", "e1", wrapper, "a3")
+  /\ \E baseCred \in (IF IsLoginKey(opKey) THEN Creds ELSE {KeyAuth(opKey)}) :
+       LET acct == KeyAcct(opKey)
+           adoptAndWrite == (opGen = gen \/ MatchesSwitchLineageKey(opKey, opGen))
+           loginMerge == opGen /= gen /\ AcceptsLoginLimit(opKey, opGen)
+       IN \/ (loginMerge /\ OpFinishAdoptAndRecordWith(baseCred, "h1", "e1", FALSE, "a3"))
+          \/ (\E home \in Homes :
+                /\ ~loginMerge /\ opGen /= gen
+                /\ MatchesAdoptionLineageScope(baseCred, home, acct, opKey, opGen)
+                /\ OpFinishAdoptAndRecordWith(baseCred, home, "e1", FALSE, "a3"))
+          \/ (\E home \in Homes, exec \in Execs, wrapper \in BOOLEAN :
+                /\ ~loginMerge
+                /\ ~(opGen /= gen /\ MatchesAdoptionLineageScope(baseCred, home, acct, opKey, opGen))
+                /\ adoptAndWrite /\ gen < MaxGen
+                /\ OpFinishAdoptAndRecordWith(baseCred, home, exec, wrapper, "a3"))
+          \/ (\E superseded \in (DiscHashes \ {acct, "a3"}) :
+                /\ ~loginMerge
+                /\ ~(opGen /= gen /\ MatchesAdoptionLineageScope(baseCred, "h1", acct, opKey, opGen))
+                /\ adoptAndWrite /\ gen < MaxGen
+                /\ OpFinishAdoptAndRecordWith(baseCred, "h1", "e1", FALSE, superseded))
+          \/ (  ~loginMerge
+                /\ ~(opGen /= gen /\ MatchesAdoptionLineageScope(baseCred, "h1", acct, opKey, opGen))
+                /\ ~adoptAndWrite
+                /\ OpFinishAdoptAndRecordWith(baseCred, "h1", "e1", FALSE, "a3"))
 
 (* ---- 2. Synchronous Concurrent Cooldown & Wrapper Observations ---- *)
 
@@ -434,7 +459,7 @@ DirectAdoptFor(k, home, exec, wrapper, superseded) ==
 
 DirectAdopt ==
   /\ opCount < MaxOps /\ gen < MaxGen
-  /\ \E k \in LegacyKeys : DirectAdoptFor(k, "h1", "e1", TRUE, "a3")
+  /\ \E k \in LegacyKeys, home \in Homes : DirectAdoptFor(k, home, "e1", TRUE, "a3")
 
 (* Wrapper starts on discovered account without advancing generation or creating adoption lineage
    (quota_cooldown.go:546-567: confirmWrapperIdentity). *)
@@ -602,12 +627,14 @@ ResolveObservedFor(baseCred, home, exec, discAcct, fileWrapper) ==
 
 ResolveObserved ==
   /\ opCount < MaxOps /\ obsAcct /= "none"
-  /\ \E baseCred \in Creds, home \in Homes, exec \in Execs, discAcct \in DiscHashes, fileWrapper \in BOOLEAN :
-       /\ \/ (baseCred = obsBaseCred /\ home = obsHome /\ exec = obsExec /\ discAcct \in {obsAcct, obsSuperseded, OtherAccount(obsAcct)} /\ ~fileWrapper)
-          \/ (baseCred /= obsBaseCred /\ home = obsHome /\ exec = obsExec /\ discAcct = obsAcct /\ fileWrapper = TRUE)
-          \/ (baseCred = obsBaseCred /\ home /= obsHome /\ exec = obsExec /\ discAcct = obsAcct /\ fileWrapper = TRUE)
-          \/ (baseCred = obsBaseCred /\ home = obsHome /\ exec /= obsExec /\ discAcct = obsAcct /\ fileWrapper = TRUE)
-       /\ ResolveObservedFor(baseCred, home, exec, discAcct, fileWrapper)
+  /\ \/ (\E discAcct \in {obsAcct, obsSuperseded, OtherAccount(obsAcct)} :
+           ResolveObservedFor(obsBaseCred, obsHome, obsExec, discAcct, FALSE))
+     \/ (\E baseCred \in (Creds \ {obsBaseCred}) :
+           ResolveObservedFor(baseCred, obsHome, obsExec, obsAcct, TRUE))
+     \/ (\E home \in (Homes \ {obsHome}) :
+           ResolveObservedFor(obsBaseCred, home, obsExec, obsAcct, TRUE))
+     \/ (\E exec \in (Execs \ {obsExec}) :
+           ResolveObservedFor(obsBaseCred, obsHome, exec, obsAcct, TRUE))
 
 (* ---- 5. Multi-Entry & Live Async Quota Refresh Fencing (antigravity_quota.go) ---- *)
 
@@ -627,7 +654,7 @@ BeginRefreshQuotaOp ==
   /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, lkgVars, lkgFbVars, opCount>>
 
 BeginRefreshQuota ==
-  /\ opCount < MaxOps /\ refreshMode = "none" /\ lastSurface /= "refresh"
+  /\ opCount < MaxOps /\ refreshMode = "none"
   /\ BeginRefreshQuotaOp
 
 (* Single-key quotaReadLocked capture for live CLI usage refresh (antigravity_quota.go:255-257,495). *)
@@ -642,7 +669,7 @@ BeginRefreshLiveFor(k) ==
   /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, lkgVars, lkgFbVars, opCount>>
 
 BeginRefreshLive ==
-  /\ opCount < MaxOps /\ refreshMode = "none" /\ lastSurface /= "refresh"
+  /\ opCount < MaxOps /\ refreshMode = "none"
   /\ \E k \in LoginKeys : BeginRefreshLiveFor(k)
 
 (* Completes multi-entry BeginAntigravityQuotaRefresh closure over all captured reads
@@ -685,14 +712,12 @@ CompleteRefreshQuotaWith(snapAccts, inconclusive, snapFresh, clearLimit) ==
 CompleteRefreshQuota ==
   /\ refreshMode = "quota"
   /\ LET anyReady == \E lk \in refreshReads : cdState[lk] = "live" /\ cdSubj[lk] /\ refreshPtr[lk] /\ ~refreshVerStale[lk] /\ gen = refreshGen
-     IN \E snapAccts \in {"a1", "a2", "both"}, inconclusive \in BOOLEAN, snapFresh \in BOOLEAN, clearLimit \in BOOLEAN :
-          /\ \/ (snapAccts = "both" /\ ~inconclusive /\ snapFresh /\ clearLimit)
-             \/ (anyReady /\ snapAccts = "a1" /\ ~inconclusive /\ snapFresh /\ clearLimit)
-             \/ (anyReady /\ snapAccts = "a2" /\ ~inconclusive /\ snapFresh /\ clearLimit)
-             \/ (anyReady /\ snapAccts = "both" /\ ~inconclusive /\ snapFresh /\ ~clearLimit)
-             \/ (anyReady /\ snapAccts = "both" /\ inconclusive /\ snapFresh /\ clearLimit)
-             \/ (anyReady /\ snapAccts = "both" /\ ~inconclusive /\ ~snapFresh /\ clearLimit)
-          /\ CompleteRefreshQuotaWith(snapAccts, inconclusive, snapFresh, clearLimit)
+     IN \/ CompleteRefreshQuotaWith("both", FALSE, TRUE, TRUE)
+        \/ (anyReady /\ CompleteRefreshQuotaWith("a1", FALSE, TRUE, TRUE))
+        \/ (anyReady /\ CompleteRefreshQuotaWith("a2", FALSE, TRUE, TRUE))
+        \/ (anyReady /\ CompleteRefreshQuotaWith("both", FALSE, TRUE, FALSE))
+        \/ (anyReady /\ CompleteRefreshQuotaWith("both", TRUE, TRUE, TRUE))
+        \/ (anyReady /\ CompleteRefreshQuotaWith("both", FALSE, FALSE, TRUE))
 
 (* Completes live CLI agy usage reading via applyAntigravityLiveReading (antigravity_quota.go:311-336). *)
 CompleteRefreshLiveWith(readingValid, clearLimit) ==
@@ -723,9 +748,9 @@ CompleteRefreshLive ==
   /\ refreshMode = "live"
   /\ LET lk == CHOOSE k \in refreshReads : TRUE
          entryReady == cdState[lk] = "live" /\ refreshPtr[lk] /\ ~refreshVerStale[lk] /\ gen = refreshGen
-     IN \E readingValid \in BOOLEAN, clearLimit \in BOOLEAN :
-          /\ ((readingValid /\ clearLimit) \/ (entryReady /\ (readingValid \/ clearLimit)))
-          /\ CompleteRefreshLiveWith(readingValid, clearLimit)
+     IN \/ CompleteRefreshLiveWith(TRUE, TRUE)
+        \/ (entryReady /\ CompleteRefreshLiveWith(TRUE, FALSE))
+        \/ (entryReady /\ CompleteRefreshLiveWith(FALSE, TRUE))
 
 (* ---- 6. AntigravityLKGCache Memory, Disk, & Two-Step Lookup/ApplyFallback Isolation ---- *)
 
@@ -822,10 +847,14 @@ LkgRestartReload ==
   /\ opCount < MaxOps /\ (lkgDiskAcct /= "none" \/ opCount = 0)
   /\ LkgRestartReloadFor
 
-Quiescent ==
+QuiescentOp ==
   /\ Idle
   /\ ClearWitnesses
   /\ UNCHANGED <<trackerGenVars, cdVars, obsVars, linVars, opVars, refreshVars, lkgVars, lkgFbVars, opCount>>
+
+Quiescent ==
+  /\ opCount = MaxOps
+  /\ QuiescentOp
 
 Next ==
   \/ OpStart \/ OpFinishRecord429 \/ OpFinishClear \/ OpFinishAdoptOnly \/ OpFinishAdoptAndRecord
