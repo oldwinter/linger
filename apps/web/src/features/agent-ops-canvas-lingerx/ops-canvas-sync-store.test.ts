@@ -11,6 +11,7 @@ import {
 import {
   type OpsCanvasTenantSyncStore,
   OpsCanvasLayoutConflictError,
+  commitPublicSaveOpsCanvasLayoutAck,
   computeRawCanvasPersistenceSignature,
   getOpsCanvasTenantSyncStore,
   hasQueryAbandonedRefresh,
@@ -18,8 +19,10 @@ import {
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
   peekOpsCanvasTenantSyncStore,
+  readQuerySnapshotTokenProvenance,
   recordQuerySnapshotTokenProvenance,
   registerOpsCanvasErrorConsumer,
+  resolveSnapshotBoundProvenance,
 } from "./ops-canvas-sync-store";
 
 async function waitUntil(
@@ -435,7 +438,7 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       },
       revision: "rev-910",
     };
-    queryClient.setQueryData(key, sse910);
+    commitAuthoritativeGet(store, queryClient, key, sse910);
 
     // Queue an unrelated task drag while PUT #1 is still in flight
     store.recordNodePos("task:t1", 900, 80);
@@ -872,7 +875,7 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       },
       revision: "rev-unsaved-910",
     };
-    queryClient.setQueryData(key, sseMaterialized910);
+    commitAuthoritativeGet(store, queryClient, key, sseMaterialized910);
     store.recordGroupSize("grp_plain", 660, 300);
     store.scheduleLayoutPut({
       client: runtime.client,
@@ -1055,7 +1058,10 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     for (let i = 0; i < 2000; i += 1) {
       store.bumpNodeGen(`task:ephemeral-${i}`);
     }
-    store.reconcileWithRemoteSnapshot(cachedAfterPrecisionAck);
+    store.reconcileWithRemoteSnapshot(
+      { ...cachedAfterPrecisionAck },
+      { authoritativeFullSnapshot: true },
+    );
     const internals = store as unknown as {
       lastPutContext: unknown;
       lastConfirmedSnapshotEntry: unknown;
@@ -7676,7 +7682,9 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       groupMembers: Map<string, unknown>;
     };
     expect(internals.groupMembers.size).toBe(0);
-    expect(internals.groupDeleted.has("grp_unseen_not_in_known")).toBe(true);
+    // R25 [F4]: Pre-PUT authoritative GET confirms `grp_unseen_not_in_known` is
+    // absent on server and retires the tombstone cleanly instead of stranding it.
+    expect(internals.groupDeleted.has("grp_unseen_not_in_known")).toBe(false);
 
     // Pure F2 check (ONLY filtered member removal + live edit, zero other deltas) -> clean eviction!
     const qc2 = new QueryClient({
@@ -9395,32 +9403,39 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
         },
         revision: "rev-r24-p21-ord2-renamed",
       };
-      const sentBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+      const sentBodies: Array<
+        OpsCanvasSnapshotResponse["layout"] & {
+          readonly expectedConcurrencyToken?: string;
+          readonly knownGroupIds?: readonly string[];
+        }
+      > = [];
       const errors: Array<{ code: string }> = [];
       let rejectPutA!: (err: unknown) => void;
+      let getCalls = 0;
       const client = {
         api: {
-          GET: () =>
-            Promise.resolve({
+          GET: () => {
+            getCalls += 1;
+            return Promise.resolve({
               data: renamedRemoteSnap,
               response: new Response(null, {
                 headers: { ETag: `"${tokRenamed}"` },
               }),
-            }),
+            });
+          },
           PUT: (_path: string, opts: { body: unknown }) => {
-            const body = opts.body as OpsCanvasSnapshotResponse["layout"];
+            const body = opts.body as OpsCanvasSnapshotResponse["layout"] & {
+              readonly expectedConcurrencyToken?: string;
+              readonly knownGroupIds?: readonly string[];
+            };
             sentBodies.push(body);
             if (sentBodies.length === 1) {
               return new Promise((_resolve, reject) => {
                 rejectPutA = reject;
               });
             }
-            if (sentBodies.length === 2) {
-              // Stale T0 hits 409 because A committed & remote renamed to tokRenamed!
-              return Promise.reject(new OpsCanvasLayoutConflictError());
-            }
             throw new Error(
-              `Unexpected 3rd PUT erasing remote rename in P2-1 Ord2`,
+              `Unexpected follow-up PUT erasing remote rename in P2-1 Ord2`,
             );
           },
         },
@@ -9454,10 +9469,13 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
         () =>
           errors.some((e) => e.code === "OPS_CANVAS_LAYOUT_CONFLICT") &&
           !store.isQueueBusy(),
-        "P2-1 Ord2 aborted after 409 rebase GET",
+        "P2-1 Ord2 aborted after authoritative post-504 GET",
       );
 
-      expect(sentBodies.length).toBe(2); // PUT A + stale 409 probe; ZERO destructive PUT with tokRenamed!
+      // R25 [F4 & N1]: Post-504 authoritative GET runs BEFORE any PUT #2,
+      // detects `Remote Renamed After 504`, and aborts B with strictly 1 PUT!
+      expect(getCalls).toBe(1);
+      expect(sentBodies.length).toBe(1);
       expect(
         errors.filter((e) => e.code === "OPS_CANVAS_LAYOUT_CONFLICT"),
       ).toHaveLength(1);
@@ -9471,6 +9489,126 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       await waitUntil(
         () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
         "P2-1 Ord2 evict",
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+    }
+
+    // Ordering 2b (N1): 504 after A ACTUALLY committed unedited -> post-504
+    // authoritative GET returns G unmodified with tokCreated -> PUT #2 sends
+    // exact expectedConcurrencyToken=tokCreated, knownGroupIds containing G,
+    // and outgoing groups omitting G!
+    {
+      const tok0 = hexTokR23(0x2426);
+      const tokCreated = hexTokR23(0x2427);
+      const tokDeleted = hexTokR23(0x2428);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r24_p21_504_committed_unedited";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      const createdG = {
+        height: 240,
+        id: "grp_p21_ord2b",
+        label: "Created Unedited",
+        nodeIds: [] as string[],
+        width: 360,
+        x: 620,
+        y: 60,
+      };
+      const committedUneditedSnap: OpsCanvasSnapshotResponse = {
+        ...base,
+        layout: {
+          ...base.layout,
+          groups: [...base.layout.groups, createdG],
+        },
+        revision: "rev-r25-p21-ord2b-unedited",
+      };
+      const sentBodies: Array<
+        OpsCanvasSnapshotResponse["layout"] & {
+          readonly expectedConcurrencyToken?: string;
+          readonly knownGroupIds?: readonly string[];
+        }
+      > = [];
+      let rejectPutA!: (err: unknown) => void;
+      const client = {
+        api: {
+          GET: () =>
+            Promise.resolve({
+              data: committedUneditedSnap,
+              response: new Response(null, {
+                headers: { ETag: `"${tokCreated}"` },
+              }),
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            const body = opts.body as OpsCanvasSnapshotResponse["layout"] & {
+              readonly expectedConcurrencyToken?: string;
+              readonly knownGroupIds?: readonly string[];
+            };
+            sentBodies.push(body);
+            if (sentBodies.length === 1) {
+              return new Promise((_resolve, reject) => {
+                rejectPutA = reject;
+              });
+            }
+            return Promise.resolve({
+              data: { ...body, updatedAt: "2026-12-29T21:45:00Z" },
+              response: new Response(null, {
+                headers: { ETag: `"${tokDeleted}"` },
+              }),
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      store.recordGroupCreate(createdG);
+      store.scheduleLayoutPut(ctx);
+      await waitUntil(() => sentBodies.length === 1, "P2-1 Ord2b PUT A sent");
+      store.recordGroupDelete("grp_p21_ord2b");
+      store.scheduleLayoutPut(ctx);
+
+      rejectPutA(
+        Object.assign(new Error("Gateway Timeout"), {
+          code: "INTERNAL_ERROR",
+          status: 504,
+        }),
+      );
+      await waitUntil(
+        () => sentBodies.length === 2 && !store.isQueueBusy(),
+        "P2-1 Ord2b PUT #2 committed delete",
+      );
+
+      expect(sentBodies[1]!.expectedConcurrencyToken).toBe(tokCreated);
+      expect(sentBodies[1]!.knownGroupIds).toContain("grp_p21_ord2b");
+      expect(sentBodies[1]!.groups.map((g) => g.id)).not.toContain(
+        "grp_p21_ord2b",
+      );
+
+      unsub();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        "P2-1 Ord2b evict",
       );
       expect(
         (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
@@ -9919,5 +10057,1010 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
         .size,
     ).toBe(0);
+  });
+
+  it("[R25 F1] delayed public-hook ACK never restores stale T0 onto externally replaced B after eviction, and synchronous subscribers see final T1 immediately during notify()", async () => {
+    // Subcase A: Eviction -> external replacement B -> store recreation -> delayed ACK
+    {
+      const tok0 = hexTokR23(0x2501);
+      const tok1 = hexTokR23(0x2502);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r25_f1_delayed_ack_after_evict";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store1 = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub1 = store1.subscribe(() => {});
+      const snapA = makeR22Base({ emptyGroup: true });
+      const t0 = store1.beginAuthoritativeSnapshotFetch();
+      const normA = store1.ingestAuthoritativeSnapshot(snapA, t0, {
+        concurrencyToken: tok0,
+      });
+      store1.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, normA);
+
+      // Unsubscribe & allow idle eviction (warm Query retains A's record)
+      unsub1();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        "F1 store1 evicted",
+      );
+
+      // External replacement with B (different geometry & topology) while evicted
+      const snapB: OpsCanvasSnapshotResponse = {
+        ...normA,
+        layout: {
+          ...normA.layout,
+          nodes: {
+            ...normA.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 480, y: 120 },
+          },
+        },
+        nodes: [
+          ...normA.nodes,
+          {
+            blockedBy: [],
+            id: "task:t_ext_b",
+            kind: "task",
+            status: "waiting",
+            summary: "External node B",
+            taskId: "t_ext_b",
+            title: "External B",
+            triggers: [],
+            updatedAt: "2026-12-29T21:50:00Z",
+          },
+        ],
+        revision: "rev-r25-f1-external-b",
+      };
+      qc.setQueryData(key, snapB);
+      const storedB = qc.getQueryData<OpsCanvasSnapshotResponse>(key)!;
+      expect(readQuerySnapshotTokenProvenance(qc, tid).provenance).toBeNull();
+
+      // Recreate & subscribe store BEFORE delayed public-hook ACK arrives
+      const store2 = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub2 = store2.subscribe(() => {});
+
+      commitPublicSaveOpsCanvasLayoutAck(qc, tid, {
+        baseSnapshot: normA,
+        layout: {
+          ...normA.layout,
+          nodes: {
+            ...normA.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 260, y: 80 },
+          },
+        },
+        parsedETag: { kind: "strong", token: tok1 },
+      });
+
+      // B MUST stay untouched and its provenance MUST remain null (NEVER T0!)
+      expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)).toBe(storedB);
+      expect(readQuerySnapshotTokenProvenance(qc, tid).provenance).toBeNull();
+      expect(resolveSnapshotBoundProvenance(qc, tid, storedB)).toBeNull();
+      expect(store2.getLastAcceptedConcurrencyToken()).toBeNull();
+
+      unsub2();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        "F1 store2 evicted",
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+    }
+
+    // Subcase B: Synchronous subscriber inside notify() observes final T1 immediately
+    {
+      const tok0 = hexTokR23(0x2503);
+      const tok1 = hexTokR23(0x2504);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r25_f1_sync_notify_order";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const snapA = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const normA = store.ingestAuthoritativeSnapshot(snapA, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, normA);
+
+      const observedDuringNotify: Array<{
+        readonly queryToken: string | null;
+        readonly storeToken: string | null;
+      }> = [];
+      const unsub = store.subscribe(() => {
+        const live = qc.getQueryData<OpsCanvasSnapshotResponse>(key);
+        const prov = live
+          ? resolveSnapshotBoundProvenance(qc, tid, live)
+          : null;
+        observedDuringNotify.push({
+          queryToken: prov?.kind === "tokenized" ? prov.token : null,
+          storeToken: store.getLastAcceptedConcurrencyToken(),
+        });
+      });
+
+      const savedLayout: OpsCanvasSnapshotResponse["layout"] = {
+        ...normA.layout,
+        nodes: {
+          ...normA.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 245, y: 80 },
+        },
+        updatedAt: "2026-12-29T21:51:00Z",
+      };
+      commitPublicSaveOpsCanvasLayoutAck(qc, tid, {
+        baseSnapshot: normA,
+        layout: savedLayout,
+        parsedETag: { kind: "strong", token: tok1 },
+      });
+
+      expect(observedDuringNotify).toEqual([
+        { queryToken: tok1, storeToken: tok1 },
+      ]);
+
+      unsub();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        "F1 sync notify store evicted",
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+    }
+  });
+
+  it("[R25 F2] public-hook ACK reconciles surviving store deltas so a failed store move (150) never reverts a newer hook save (220) on subsequent unrelated store PUT", async () => {
+    const tok0 = hexTokR23(0x2510);
+    const tok1 = hexTokR23(0x2511);
+    const tok2 = hexTokR23(0x2512);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const tid = "t_r25_f2_hook_reconcile";
+    const key = opsCanvasSnapshotQueryKey(tid);
+    const store = getOpsCanvasTenantSyncStore(qc, tid);
+    const unsub = store.subscribe(() => {});
+    const base = makeR22Base({ emptyGroup: true });
+    const t0 = store.beginAuthoritativeSnapshotFetch();
+    const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+      concurrencyToken: tok0,
+    });
+    store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+    qc.setQueryData(key, norm0);
+
+    const sentBodies: Array<
+      OpsCanvasSnapshotResponse["layout"] & {
+        readonly expectedConcurrencyToken?: string;
+      }
+    > = [];
+    const client = {
+      api: {
+        GET: () =>
+          Promise.resolve({
+            data: norm0,
+            response: new Response(null, { headers: { ETag: `"${tok0}"` } }),
+          }),
+        PUT: (_path: string, opts: { body: unknown }) => {
+          const body = opts.body as OpsCanvasSnapshotResponse["layout"] & {
+            readonly expectedConcurrencyToken?: string;
+          };
+          sentBodies.push(body);
+          if (sentBodies.length === 1) {
+            return Promise.reject(
+              Object.assign(new Error("Gateway Timeout"), {
+                code: "INTERNAL_ERROR",
+                status: 504,
+              }),
+            );
+          }
+          return Promise.resolve({
+            data: { ...body, updatedAt: "2026-12-29T21:52:00Z" },
+            response: new Response(null, { headers: { ETag: `"${tok2}"` } }),
+          });
+        },
+      },
+    } as unknown as Parameters<
+      OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+    >[0]["client"];
+    const ctx = {
+      client,
+      fallbackLens: "topology" as const,
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      queryClient: qc,
+      stageSize: { height: 800, width: 1200 },
+    };
+
+    // Store move task:t1 100 -> 150 fails transiently 504 (delta retained)
+    store.recordNodePos("task:t1", 150, 80);
+    store.scheduleLayoutPut(ctx);
+    await waitUntil(
+      () => sentBodies.length === 1 && !store.isQueueBusy(),
+      "F2 PUT #1 failed 504",
+    );
+
+    // Public-hook save commits task:t1 = 220 with strong token T1
+    commitPublicSaveOpsCanvasLayoutAck(qc, tid, {
+      baseSnapshot: norm0,
+      layout: {
+        ...norm0.layout,
+        nodes: {
+          ...norm0.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 220, y: 80 },
+        },
+        updatedAt: "2026-12-29T21:51:30Z",
+      },
+      parsedETag: { kind: "strong", token: tok1 },
+    });
+
+    // Unrelated edit on task:t2 schedules store PUT #2 -> MUST submit t1=220 (NEVER stale 150!) with T1!
+    store.recordNodePos("task:t2", 640, 80);
+    store.scheduleLayoutPut(ctx);
+    await waitUntil(
+      () => sentBodies.length === 2 && !store.isQueueBusy(),
+      "F2 PUT #2 committed",
+    );
+
+    expect(sentBodies[1]!.expectedConcurrencyToken).toBe(tok1);
+    expect(sentBodies[1]!.nodes["task:t1"]?.x).toBe(220);
+    expect(sentBodies[1]!.nodes["task:t2"]?.x).toBe(640);
+
+    unsub();
+    await waitUntil(
+      () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+      "F2 store evicted",
+    );
+    expect(
+      (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+        .size,
+    ).toBe(0);
+  });
+
+  it("[R25 F3] non-authoritative cache projections never erase pending member ops on transient node absence and never poison confirmed scalar baselines", async () => {
+    // Trace A (Absence): create G + add live node N -> PUT A -> non-auth setQueryData omits N ->
+    // restores N -> 504 -> authoritative GET confirms N live -> retry commits G with N intact & 0 conflicts!
+    {
+      const tok0 = hexTokR23(0x2520);
+      const tok1 = hexTokR23(0x2521);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r25_f3_absence";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      const sentBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+      const errors: Array<{ code: string }> = [];
+      let rejectPutA!: (err: unknown) => void;
+      const client = {
+        api: {
+          GET: () =>
+            Promise.resolve({
+              data: base,
+              response: new Response(null, { headers: { ETag: `"${tok0}"` } }),
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            const body = opts.body as OpsCanvasSnapshotResponse["layout"];
+            sentBodies.push(body);
+            if (sentBodies.length === 1) {
+              return new Promise((_resolve, reject) => {
+                rejectPutA = reject;
+              });
+            }
+            return Promise.resolve({
+              data: { ...body, updatedAt: "2026-12-29T21:53:00Z" },
+              response: new Response(null, { headers: { ETag: `"${tok1}"` } }),
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      store.recordGroupCreate({
+        height: 240,
+        id: "grp_f3_live",
+        label: "F3 Group",
+        nodeIds: [],
+        width: 360,
+        x: 620,
+        y: 60,
+      });
+      store.recordOrdinaryGroupMemberChange("grp_f3_live", "task:t1", "add");
+      store.scheduleLayoutPut(ctx);
+      await waitUntil(() => sentBodies.length === 1, "F3 absence PUT A sent");
+
+      // Non-authoritative projection temporarily omits task:t1, then restores it
+      qc.setQueryData(key, {
+        ...norm0,
+        nodes: norm0.nodes.filter((n) => n.id !== "task:t1"),
+        revision: "rev-r25-f3-non-auth-omit",
+      });
+      qc.setQueryData(key, {
+        ...norm0,
+        revision: "rev-r25-f3-non-auth-restore",
+      });
+
+      rejectPutA(
+        Object.assign(new Error("Gateway Timeout"), {
+          code: "INTERNAL_ERROR",
+          status: 504,
+        }),
+      );
+      await waitUntil(() => !store.isQueueBusy(), "F3 absence 504 settled");
+
+      // Authoritative GET confirms task:t1 is live -> retry PUT #2 submits grp_f3_live WITH task:t1!
+      const tAuth = store.beginAuthoritativeSnapshotFetch();
+      const normAuth = store.ingestAuthoritativeSnapshot(base, tAuth, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(tAuth.fetchEpoch);
+      qc.setQueryData(key, normAuth);
+
+      store.scheduleLayoutPut(ctx);
+      await waitUntil(
+        () => sentBodies.length === 2 && !store.isQueueBusy(),
+        "F3 absence retry PUT #2 committed",
+      );
+
+      expect(
+        sentBodies[1]!.groups.find((g) => g.id === "grp_f3_live")?.nodeIds,
+      ).toContain("task:t1");
+      expect(
+        errors.filter((e) => e.code === "OPS_CANVAS_LAYOUT_CONFLICT"),
+      ).toHaveLength(0);
+
+      unsub();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        "F3 absence evicted",
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+    }
+
+    // Trace B (Scalar baseline poison): server N.x=100, local move N.x=150, non-auth
+    // setQueryData writes N.x=150, 504 failure, authoritative GET returns unchanged N.x=100 ->
+    // local edit N.x=150 is PRESERVED and commits on retry!
+    {
+      const tok0 = hexTokR23(0x2522);
+      const tok1 = hexTokR23(0x2523);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = "t_r25_f3_baseline_poison";
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      const sentBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+      const errors: Array<{ code: string }> = [];
+      let rejectPutA!: (err: unknown) => void;
+      const client = {
+        api: {
+          GET: () =>
+            Promise.resolve({
+              data: base,
+              response: new Response(null, { headers: { ETag: `"${tok0}"` } }),
+            }),
+          PUT: (_path: string, opts: { body: unknown }) => {
+            const body = opts.body as OpsCanvasSnapshotResponse["layout"];
+            sentBodies.push(body);
+            if (sentBodies.length === 1) {
+              return new Promise((_resolve, reject) => {
+                rejectPutA = reject;
+              });
+            }
+            return Promise.resolve({
+              data: { ...body, updatedAt: "2026-12-29T21:54:00Z" },
+              response: new Response(null, { headers: { ETag: `"${tok1}"` } }),
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: (err: { code: string }) => errors.push(err),
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      store.recordNodePos("task:t1", 150, 80);
+      store.scheduleLayoutPut(ctx);
+      await waitUntil(() => sentBodies.length === 1, "F3 baseline PUT A sent");
+
+      // Non-authoritative projection echoes local 150 into QueryCache
+      qc.setQueryData(key, {
+        ...norm0,
+        layout: {
+          ...norm0.layout,
+          nodes: {
+            ...norm0.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 150, y: 80 },
+          },
+        },
+        revision: "rev-r25-f3-non-auth-150",
+      });
+
+      rejectPutA(
+        Object.assign(new Error("Gateway Timeout"), {
+          code: "INTERNAL_ERROR",
+          status: 504,
+        }),
+      );
+      await waitUntil(() => !store.isQueueBusy(), "F3 baseline 504 settled");
+
+      // Authoritative GET returns unchanged server N.x=100 -> local N.x=150 MUST survive!
+      const tAuth = store.beginAuthoritativeSnapshotFetch();
+      const normAuth = store.ingestAuthoritativeSnapshot(base, tAuth, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(tAuth.fetchEpoch);
+      qc.setQueryData(key, normAuth);
+
+      store.scheduleLayoutPut(ctx);
+      await waitUntil(
+        () => sentBodies.length === 2 && !store.isQueueBusy(),
+        "F3 baseline retry PUT #2 committed",
+      );
+
+      expect(sentBodies[1]!.nodes["task:t1"]?.x).toBe(150);
+      expect(
+        errors.filter((e) => e.code === "OPS_CANVAS_LAYOUT_CONFLICT"),
+      ).toHaveLength(0);
+
+      unsub();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        "F3 baseline evicted",
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+    }
+  });
+
+  it("[R25 F4 & N1] never-committed creation 504 resolves queued delete via authoritative GET: 1 PUT alone and clean 200 with independent edit C, 0 tombstones & 0 leaked stores", async () => {
+    for (const withIndependentC of [false, true]) {
+      const seed = withIndependentC ? 0x2535 : 0x2530;
+      const tok0 = hexTokR23(seed + 1);
+      const tok2 = hexTokR23(seed + 2);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = `t_r25_f4_uncommitted_504_${withIndependentC ? "withC" : "alone"}`;
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      const sentBodies: Array<
+        OpsCanvasSnapshotResponse["layout"] & {
+          readonly expectedConcurrencyToken?: string;
+          readonly knownGroupIds?: readonly string[];
+        }
+      > = [];
+      let getCalls = 0;
+      let rejectPutA!: (err: unknown) => void;
+      const client = {
+        api: {
+          GET: () => {
+            getCalls += 1;
+            // Server still at unchanged T0 without grp_f4_ghost (A never committed!)
+            return Promise.resolve({
+              data: base,
+              response: new Response(null, { headers: { ETag: `"${tok0}"` } }),
+            });
+          },
+          PUT: (_path: string, opts: { body: unknown }) => {
+            const body = opts.body as OpsCanvasSnapshotResponse["layout"] & {
+              readonly expectedConcurrencyToken?: string;
+              readonly knownGroupIds?: readonly string[];
+            };
+            sentBodies.push(body);
+            if (sentBodies.length === 1) {
+              return new Promise((_resolve, reject) => {
+                rejectPutA = reject;
+              });
+            }
+            return Promise.resolve({
+              data: { ...body, updatedAt: "2026-12-29T21:55:00Z" },
+              response: new Response(null, { headers: { ETag: `"${tok2}"` } }),
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+      const ctx = {
+        client,
+        fallbackLens: "topology" as const,
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      };
+
+      store.recordGroupCreate({
+        height: 240,
+        id: "grp_f4_ghost",
+        label: "Ghost Group",
+        nodeIds: [],
+        width: 360,
+        x: 620,
+        y: 60,
+      });
+      store.scheduleLayoutPut(ctx);
+      await waitUntil(() => sentBodies.length === 1, "F4 PUT A sent");
+
+      store.recordGroupDelete("grp_f4_ghost");
+      if (withIndependentC) {
+        store.recordNodePos("task:t2", 715, 80);
+      }
+      store.scheduleLayoutPut(ctx);
+
+      rejectPutA(
+        Object.assign(new Error("Gateway Timeout"), {
+          code: "INTERNAL_ERROR",
+          status: 504,
+        }),
+      );
+      const expectedPuts = withIndependentC ? 2 : 1;
+      await waitUntil(
+        () =>
+          getCalls >= 1 &&
+          sentBodies.length === expectedPuts &&
+          !store.isQueueBusy(),
+        `F4 settled (${withIndependentC})`,
+      );
+
+      expect(getCalls).toBe(1);
+      expect(sentBodies.length).toBe(expectedPuts);
+      if (withIndependentC) {
+        expect(sentBodies[1]!.expectedConcurrencyToken).toBe(tok0);
+        expect(sentBodies[1]!.knownGroupIds).not.toContain("grp_f4_ghost");
+        expect(sentBodies[1]!.groups.map((g) => g.id)).not.toContain(
+          "grp_f4_ghost",
+        );
+        expect(sentBodies[1]!.nodes["task:t2"]?.x).toBe(715);
+      }
+      const internals = store as unknown as {
+        groupDeleted: Map<string, unknown>;
+      };
+      expect(internals.groupDeleted.size).toBe(0);
+
+      unsub();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        `F4 store evicted (${withIndependentC})`,
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+    }
+  });
+
+  it("[R25 F5] authoritative retirement of queued delete B while PUT A is in flight clears pendingPut on A ACK with strictly 1 PUT total and clean eviction", async () => {
+    const tok0 = hexTokR23(0x2540);
+    const tokGet = hexTokR23(0x2541);
+    const tokAck = hexTokR23(0x2542);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const tid = "t_r25_f5_retired_before_ack";
+    const key = opsCanvasSnapshotQueryKey(tid);
+    const store = getOpsCanvasTenantSyncStore(qc, tid);
+    const unsub = store.subscribe(() => {});
+    const base = makeR22Base({ emptyGroup: true });
+    const t0 = store.beginAuthoritativeSnapshotFetch();
+    const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+      concurrencyToken: tok0,
+    });
+    store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+    qc.setQueryData(key, norm0);
+
+    const sentBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    let resolvePutA!: (res: {
+      data: OpsCanvasSnapshotResponse["layout"];
+      response: Response;
+    }) => void;
+    const client = {
+      api: {
+        GET: () =>
+          Promise.resolve({
+            data: { ...base, layout: { ...base.layout, groups: [] } },
+            response: new Response(null, { headers: { ETag: `"${tokGet}"` } }),
+          }),
+        PUT: (_path: string, opts: { body: unknown }) => {
+          const body = opts.body as OpsCanvasSnapshotResponse["layout"];
+          sentBodies.push(body);
+          if (sentBodies.length === 1) {
+            return new Promise((resolve) => {
+              resolvePutA = resolve;
+            });
+          }
+          throw new Error("Unexpected redundant follow-up PUT in F5!");
+        },
+      },
+    } as unknown as Parameters<
+      OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+    >[0]["client"];
+    const ctx = {
+      client,
+      fallbackLens: "topology" as const,
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      queryClient: qc,
+      stageSize: { height: 800, width: 1200 },
+    };
+
+    // PUT A moves unrelated task:t1
+    store.recordNodePos("task:t1", 190, 80);
+    store.scheduleLayoutPut(ctx);
+    await waitUntil(() => sentBodies.length === 1, "F5 PUT A sent");
+
+    // While A is in flight, queue delete B of confirmed empty grp_zone (sets pendingPut=true)
+    store.recordGroupDelete("grp_zone");
+    store.scheduleLayoutPut(ctx);
+    expect(store.hasPendingPut()).toBe(true);
+
+    // Authoritative GET arrives BEFORE A's ACK showing grp_zone already deleted (retiring B)
+    const tVis = store.beginAuthoritativeSnapshotFetch();
+    const snapVis = store.ingestAuthoritativeSnapshot(
+      {
+        ...base,
+        layout: {
+          ...base.layout,
+          groups: [],
+          nodes: {
+            ...base.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 190, y: 80 },
+          },
+        },
+        revision: "rev-r25-f5-already-deleted",
+      },
+      tVis,
+      { concurrencyToken: tokGet },
+    );
+    store.endAuthoritativeSnapshotFetch(tVis.fetchEpoch);
+    qc.setQueryData(key, snapVis);
+
+    // A's delayed ACK settles -> MUST clear pendingPut and emit strictly 1 PUT total!
+    resolvePutA({
+      data: { ...sentBodies[0]!, updatedAt: "2026-12-29T21:56:00Z" },
+      response: new Response(null, { headers: { ETag: `"${tokAck}"` } }),
+    });
+    await waitUntil(() => !store.isQueueBusy(), "F5 PUT A settled");
+    await new Promise<void>((r) => setTimeout(r, 15));
+
+    expect(sentBodies.length).toBe(1);
+    expect(store.hasPendingPut()).toBe(false);
+
+    unsub();
+    await waitUntil(
+      () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+      "F5 store evicted",
+    );
+    expect(
+      (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+        .size,
+    ).toBe(0);
+  });
+
+  it("[R25 F6] chained second resync GET 500 delivers GET #1 established conflict cleanly and recovery emits 0 empty PUTs", async () => {
+    const tok0 = hexTokR23(0x2550);
+    const tok1 = hexTokR23(0x2551);
+    const tokRec = hexTokR23(0x2552);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const tid = "t_r25_f6_chained_resync_500";
+    const key = opsCanvasSnapshotQueryKey(tid);
+    const store = getOpsCanvasTenantSyncStore(qc, tid);
+    const unsub = store.subscribe(() => {});
+    const base = makeR22Base({ emptyGroup: true });
+    const t0 = store.beginAuthoritativeSnapshotFetch();
+    const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+      concurrencyToken: tok0,
+    });
+    store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+    qc.setQueryData(key, norm0);
+
+    const errors: Array<{ code: string }> = [];
+    const unregConsumer = registerOpsCanvasErrorConsumer(qc, tid, (err) => {
+      errors.push(err);
+      return true;
+    });
+
+    const renamedSnap: OpsCanvasSnapshotResponse = {
+      ...base,
+      layout: {
+        ...base.layout,
+        groups: base.layout.groups.map((g) =>
+          g.id === "grp_zone" ? { ...g, label: "Renamed By Remote" } : g,
+        ),
+      },
+      revision: "rev-r25-f6-renamed",
+    };
+
+    let getCount = 0;
+    let putCount = 0;
+    let resolveGet1!: (res: {
+      data: OpsCanvasSnapshotResponse;
+      response: Response;
+    }) => void;
+    let rejectGet2!: (err: unknown) => void;
+    const client = {
+      api: {
+        GET: () => {
+          getCount += 1;
+          if (getCount === 1) {
+            return new Promise((resolve) => {
+              resolveGet1 = resolve;
+            });
+          }
+          if (getCount === 2) {
+            return new Promise((_resolve, reject) => {
+              rejectGet2 = reject;
+            });
+          }
+          return Promise.resolve({
+            data: { ...renamedSnap, revision: "rev-r25-f6-recovered" },
+            response: new Response(null, { headers: { ETag: `"${tokRec}"` } }),
+          });
+        },
+        PUT: () => {
+          putCount += 1;
+          throw new Error("Unexpected empty PUT after F6 recovery!");
+        },
+      },
+    } as unknown as Parameters<
+      OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+    >[0]["client"];
+    const ctx = {
+      client,
+      fallbackLens: "topology" as const,
+      fallbackViewport: { x: 0, y: 0, zoom: 1 },
+      onError: () => false,
+      queryClient: qc,
+      stageSize: { height: 800, width: 1200 },
+    };
+
+    // Arm pre-PUT resync GET #1, record sole delete of grp_zone, schedule PUT
+    store.markPendingResync();
+    store.recordGroupDelete("grp_zone");
+    store.scheduleLayoutPut(ctx);
+    await waitUntil(() => getCount === 1, "F6 GET #1 started");
+
+    // Layout-critical SSE arrives while GET #1 is in flight -> arms GET #2!
+    store.markPendingResync();
+    // GET #1 completes with concurrent rename -> deletes sole delete & latches conflict
+    resolveGet1({
+      data: renamedSnap,
+      response: new Response(null, { headers: { ETag: `"${tok1}"` } }),
+    });
+    await waitUntil(() => getCount === 2, "F6 GET #2 started");
+
+    // GET #2 fails 500 -> failed resync exit MUST deliver GET #1 conflict AND clear pendingPut!
+    rejectGet2(
+      Object.assign(new Error("Internal Server Error"), {
+        code: "INTERNAL_ERROR",
+        status: 500,
+      }),
+    );
+    await waitUntil(
+      () => !store.isQueueBusy() && store.isBlockedByResyncFailure(),
+      "F6 GET #2 failed",
+    );
+
+    expect(errors).toEqual([{ code: "OPS_CANVAS_LAYOUT_CONFLICT" }]);
+    expect(store.hasPendingPut()).toBe(false);
+    expect(putCount).toBe(0);
+
+    // Replacement consumer registers & recoverBlockedResyncOnMount runs -> 0 PUTs & clean eviction!
+    unregConsumer();
+    const errors2: Array<{ code: string }> = [];
+    const unregConsumer2 = registerOpsCanvasErrorConsumer(qc, tid, (err) => {
+      errors2.push(err);
+      return true;
+    });
+    store.recoverBlockedResyncOnMount(ctx);
+    await waitUntil(
+      () =>
+        getCount === 3 &&
+        !store.isQueueBusy() &&
+        !store.isBlockedByResyncFailure(),
+      "F6 recovery GET settled",
+    );
+
+    expect(putCount).toBe(0);
+    expect(errors2).toEqual([]);
+
+    unregConsumer2();
+    unsub();
+    await waitUntil(
+      () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+      "F6 store evicted",
+    );
+    expect(
+      (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+        .size,
+    ).toBe(0);
+  });
+
+  it("[R25 F7] terminal 413 and exhausted 409 rejections during unmount evict store & QueryCache listener cleanly and preserve latched conflict on warm Query", async () => {
+    const cases: ReadonlyArray<{
+      readonly mode: "413-plain" | "413-with-conflict" | "409-exhausted";
+    }> = [
+      { mode: "413-plain" },
+      { mode: "413-with-conflict" },
+      { mode: "409-exhausted" },
+    ];
+
+    for (const [idx, c] of cases.entries()) {
+      const tok0 = hexTokR23(0x2560 + idx * 4);
+      const tokVis = hexTokR23(0x2561 + idx * 4);
+      const qc = new QueryClient({
+        defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+      });
+      const tid = `t_r25_f7_${c.mode}`;
+      const key = opsCanvasSnapshotQueryKey(tid);
+      const store = getOpsCanvasTenantSyncStore(qc, tid);
+      const unsub = store.subscribe(() => {});
+      const base = makeR22Base({ emptyGroup: true });
+      const t0 = store.beginAuthoritativeSnapshotFetch();
+      const norm0 = store.ingestAuthoritativeSnapshot(base, t0, {
+        concurrencyToken: tok0,
+      });
+      store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+      qc.setQueryData(key, norm0);
+
+      let mounted = true;
+      const unregConsumer = registerOpsCanvasErrorConsumer(qc, tid, () => {
+        return mounted;
+      });
+
+      let putCalls = 0;
+      let rejectFinalPut!: (err: unknown) => void;
+      const client = {
+        api: {
+          GET: () =>
+            Promise.resolve({
+              data: base,
+              response: new Response(null, {
+                headers: { ETag: `"${hexTokR23(0x2570 + putCalls)}"` },
+              }),
+            }),
+          PUT: () => {
+            putCalls += 1;
+            if (c.mode === "409-exhausted" && putCalls < 5) {
+              return Promise.reject(new OpsCanvasLayoutConflictError());
+            }
+            return new Promise((_resolve, reject) => {
+              rejectFinalPut = reject;
+            });
+          },
+        },
+      } as unknown as Parameters<
+        OpsCanvasTenantSyncStore["scheduleLayoutPut"]
+      >[0]["client"];
+
+      store.recordNodePos("task:t1", 210, 80);
+      if (c.mode === "413-with-conflict") {
+        store.recordGroupLabel("grp_zone", "Local Rename Before 413");
+      }
+      store.scheduleLayoutPut({
+        client,
+        fallbackLens: "topology",
+        fallbackViewport: { x: 0, y: 0, zoom: 1 },
+        onError: () => mounted,
+        queryClient: qc,
+        stageSize: { height: 800, width: 1200 },
+      });
+
+      const targetPutCalls = c.mode === "409-exhausted" ? 5 : 1;
+      await waitUntil(
+        () => putCalls === targetPutCalls && Boolean(rejectFinalPut),
+        `F7 ${c.mode} final PUT in flight`,
+      );
+
+      if (c.mode === "413-with-conflict") {
+        // Authoritative GET removes grp_zone while PUT is in flight -> latches conflict
+        const tVis = store.beginAuthoritativeSnapshotFetch();
+        const snapVis = store.ingestAuthoritativeSnapshot(
+          {
+            ...base,
+            layout: { ...base.layout, groups: [] },
+            revision: "rev-r25-f7-vis-conflict",
+          },
+          tVis,
+          { concurrencyToken: tokVis },
+        );
+        store.endAuthoritativeSnapshotFetch(tVis.fetchEpoch);
+        qc.setQueryData(key, snapVis);
+      }
+
+      // Unmount view & unregister consumer BEFORE terminal rejection settles!
+      mounted = false;
+      unregConsumer();
+      unsub();
+
+      rejectFinalPut(
+        c.mode === "409-exhausted"
+          ? new OpsCanvasLayoutConflictError()
+          : Object.assign(new Error("Payload Too Large"), {
+              code: "OPS_CANVAS_PAYLOAD_TOO_LARGE",
+              status: 413,
+            }),
+      );
+
+      // MUST evict cleanly to 0 active stores & 0 QueryCache listeners!
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        `F7 ${c.mode} store evicted`,
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+
+      // Remounting consumer on warm Query receives stashed conflict ONLY when latched!
+      const remountErrors: Array<{ code: string }> = [];
+      const unregRemount = registerOpsCanvasErrorConsumer(qc, tid, (err) => {
+        remountErrors.push(err);
+        return true;
+      });
+      if (c.mode === "413-plain") {
+        expect(remountErrors).toEqual([]);
+      } else {
+        expect(remountErrors).toEqual([{ code: "OPS_CANVAS_LAYOUT_CONFLICT" }]);
+      }
+      unregRemount();
+      await waitUntil(
+        () => peekOpsCanvasTenantSyncStore(qc, tid) === undefined,
+        `F7 ${c.mode} store re-evicted`,
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+    }
   });
 });

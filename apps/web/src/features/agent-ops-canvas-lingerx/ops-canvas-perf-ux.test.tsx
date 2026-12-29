@@ -7297,7 +7297,30 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     act(() => {
       putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-29T00:00:04Z" });
     });
-    await new Promise((r) => setTimeout(r, 10));
+    // [R25 CI-1] Deterministically drain the 1 trailing non-blocking `work-items`
+    // status refresh GET armed during step 2 before entering step 3 so its 250ms
+    // debounce timer can never race with step 3 or the post-PUT-6 quiescence check!
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    const settledSnapAt975: OpsCanvasSnapshotResponse = {
+      ...restoredSnap,
+      layout: {
+        ...restoredSnap.layout,
+        nodes: {
+          ...restoredSnap.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 975, y: 80 },
+        },
+      },
+      revision: "rev-r25-work-items-status-settled",
+    };
+    act(() => {
+      heldGets.shift()!.resolve(settledSnapAt975);
+    });
+    await waitFor(() => {
+      const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      expect(store.isQueueBusy()).toBe(false);
+      expect(store.hasPendingResync()).toBe(false);
+    });
+    expect(heldGets.length).toBe(0);
 
     // 3. [R15-01 & R17 P3-02/P2-01] Genuine 33-event sustained lifecycle
     //    `ops-canvas` invalidation burst with unchanged topology MUST NOT starve
@@ -7419,7 +7442,14 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         revision: "rev-r18-post-put6-settled",
       });
     });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor(() => {
+      const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+      expect(store.isQueueBusy()).toBe(false);
+      expect(store.hasPendingResync()).toBe(false);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(heldGets.length).toBe(0);
 
     // [P3-03] Independently prove `stream.resync` is non-bypassable in mounted React view:
@@ -8982,6 +9012,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
 
     const viewA = mountView();
     let viewC: ReturnType<typeof mountView> | null = null;
+    let viewD: ReturnType<typeof mountView> | null = null;
     try {
       await waitFor(() =>
         expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)).toBeDefined(),
@@ -9027,16 +9058,35 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
           .size,
       ).toBe(0);
 
-      // Mount replacement View C on the still-warm Query -> MUST visibly display conflict alert!
+      // Mount replacement View C on the still-warm Query -> MUST visibly display
+      // localized conflict alert text (R25 [N2])!
       viewC = mountView();
       await waitFor(() => {
         const banner = viewC!.getByTestId("ops-canvas-error-banner");
         expect(banner.getAttribute("role")).toBe("alert");
+        expect(banner).toHaveTextContent(
+          "Canvas action failed. Please try again.",
+        );
       });
+
+      // Subsequent clean remount (View D) MUST NOT redisplay the consumed conflict!
+      viewC.unmount();
+      viewC = null;
+      await waitFor(() =>
+        expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),
+      );
+      viewD = mountView();
+      await waitFor(() =>
+        expect(
+          viewD!.getByTestId("ops-canvas-auto-arrange"),
+        ).toBeInTheDocument(),
+      );
+      expect(viewD.queryByTestId("ops-canvas-error-banner")).toBeNull();
     } finally {
       resolvePutA.current?.();
       viewA.unmount();
       viewC?.unmount();
+      viewD?.unmount();
     }
     await waitFor(() =>
       expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),

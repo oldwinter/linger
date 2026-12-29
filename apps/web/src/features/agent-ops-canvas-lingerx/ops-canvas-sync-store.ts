@@ -1044,6 +1044,7 @@ export class OpsCanvasTenantSyncStore {
     {
       readonly forceRebaseSeq: number;
       readonly genuineResyncSeq: number;
+      readonly nonLayoutRefreshSeq: number;
       readonly postWriteRefreshSeq: number;
       readonly transportResyncSeq: number;
     }
@@ -1109,10 +1110,10 @@ export class OpsCanvasTenantSyncStore {
   private resyncBlockedByFailure = false;
   private resyncFailedAtMs = 0;
   private pendingPutResumeOnFreshSnapshot = false;
-  private pendingNonLayoutRefresh = false;
+  private nonLayoutRefreshRequestedSeq = 0;
+  private nonLayoutRefreshServicedSeq = 0;
   private inFlightOpId = 0;
   private pendingPut = false;
-  private cancelledUnsentCreateToIdle = false;
   // Pillar 3 & R11-03/R11-07/R17: Genuine layout-critical resync demand plus
   // non-bypassable transport resync (`stream.resync`/`room.resync`), post-write
   // refresh (`P2-03`), and `409 Conflict` rebase (`P2-01`) channels.
@@ -1355,6 +1356,7 @@ export class OpsCanvasTenantSyncStore {
       const cachedQuery = queryClient
         .getQueryCache()
         .find({ exact: true, queryKey });
+      const prevCacheData = cachedQuery?.state.data;
       const prevRec = cachedQuery
         ? querySnapshotTokenRecords.get(cachedQuery)
         : undefined;
@@ -1365,10 +1367,16 @@ export class OpsCanvasTenantSyncStore {
       if (next && typeof next === "object") {
         this.lastObservedRawSnapshot = next;
         // Keep internal optimistic non-layout cache patches (e.g. zone hide)
-        // from invalidating our own already-bound Query provenance; callers
-        // that mutate persisted layout (PUT ACK / resync GET) immediately
-        // overwrite provenance with their exact committed state right after.
-        if (cachedQuery && prevRec && prevRec.provenance) {
+        // from invalidating our own already-bound Query provenance ONLY when
+        // `prevRec.data` matches the exact pre-write cache object (R25 [F1]:
+        // never rebind stale provenance onto an externally replaced snapshot!).
+        if (
+          cachedQuery &&
+          prevRec &&
+          prevRec.provenance &&
+          prevCacheData !== undefined &&
+          prevRec.data === prevCacheData
+        ) {
           bindQuerySnapshotTokenProvenance(
             cachedQuery,
             next,
@@ -1560,6 +1568,7 @@ export class OpsCanvasTenantSyncStore {
     this.fetchStartMeta.set(fetchEpoch, {
       forceRebaseSeq: this.forceRebaseRequiredSeq,
       genuineResyncSeq: this.genuineResyncRequestedSeq,
+      nonLayoutRefreshSeq: this.nonLayoutRefreshRequestedSeq,
       postWriteRefreshSeq: this.postWriteRefreshRequiredSeq,
       transportResyncSeq: this.transportResyncRequiredSeq,
     });
@@ -1790,7 +1799,7 @@ export class OpsCanvasTenantSyncStore {
     const hadPendingOrFailed =
       this.hasPendingResync() ||
       this.resyncBlockedByFailure ||
-      this.pendingNonLayoutRefresh ||
+      this.hasPendingNonLayoutRefresh() ||
       hasQueryAbandonedRefresh(this.queryClient, this.tenantId);
 
     this.genuineResyncServicedSeq = Math.max(
@@ -1818,7 +1827,7 @@ export class OpsCanvasTenantSyncStore {
     this.resyncBlockedByFailure = false;
     this.resyncFailureRequiredFetchEpoch = 0;
     this.resyncFailedAtMs = 0;
-    this.pendingNonLayoutRefresh = false;
+    this.nonLayoutRefreshServicedSeq = this.nonLayoutRefreshRequestedSeq;
     if (hadPendingOrFailed) {
       // R11-01: Any GET started BEFORE this unmount can NEVER satisfy the
       // replacement GET required on a subsequent warm remount!
@@ -1846,9 +1855,13 @@ export class OpsCanvasTenantSyncStore {
     return this.releaseAbandonedIdleResyncOnLastUnmount();
   }
 
+  private hasPendingNonLayoutRefresh(): boolean {
+    return this.nonLayoutRefreshRequestedSeq > this.nonLayoutRefreshServicedSeq;
+  }
+
   markPendingNonLayoutRefresh(): void {
     this.cancelPendingEviction();
-    this.pendingNonLayoutRefresh = true;
+    this.nonLayoutRefreshRequestedSeq += 1;
   }
 
   clearPendingResync(): void {
@@ -2020,7 +2033,7 @@ export class OpsCanvasTenantSyncStore {
       !this.resyncBlockedByFailure &&
       !this.pendingPut &&
       !this.hasPendingResync() &&
-      !this.pendingNonLayoutRefresh &&
+      !this.hasPendingNonLayoutRefresh() &&
       !this.hasUnconfirmedLayoutDeltas() &&
       !this.hasAnyActiveMembershipTransition() &&
       this.suspendedFallbackPromotions.length === 0 &&
@@ -2195,10 +2208,12 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R24 [P2-3]: Atomically applies a public `useSaveOpsCanvasLayout` ACK's
-   * confirmed layout, writeEpoch, and provenance onto the subscribed store
-   * without tripping external-write invalidation (while preserving genuine
-   * external-write invalidation whenever `canBindAckProvenance === false`).
+   * R24/R25 [P2-3, F1 & F2]: Atomically applies a public `useSaveOpsCanvasLayout`
+   * ACK's confirmed layout, writeEpoch, and provenance onto the subscribed store.
+   * Reconciles surviving local deltas against the committed hook snapshot BEFORE
+   * replacing confirmed baselines (rejecting superseded store fields while
+   * preserving unrelated edits), expects final Query provenance to already be
+   * bound, and notifies subscribers LAST.
    */
   applyPublicHookAckState(
     layout: OpsCanvasLayout,
@@ -2207,42 +2222,57 @@ export class OpsCanvasTenantSyncStore {
     nextCached: OpsCanvasSnapshotResponse | undefined,
   ): void {
     this.advanceWriteEpoch(layout);
-    const normalizedNodes =
-      layout?.nodes && typeof layout.nodes === "object" ? layout.nodes : {};
-    const normalizedGroups = Array.isArray(layout?.groups) ? layout.groups : [];
-    const groupMap = new Map<string, OpsCanvasGroupGeometry>();
-    for (const g of normalizedGroups) {
-      if (g && typeof g === "object" && safeIdString(g.id)) {
-        groupMap.set(safeIdString(g.id), {
-          ...g,
-          id: safeIdString(g.id),
-          label: typeof g.label === "string" ? g.label : "",
-          nodeIds: safeStringArray(g.nodeIds),
-        });
-      }
-    }
-    this.confirmedServerNodes = new Map(Object.entries(normalizedNodes));
-    this.confirmedServerGroups = groupMap;
-    if (layout?.viewport) {
-      this.confirmedViewport = clampViewportLive(layout.viewport);
-    }
-    if (layout?.viewMode) {
-      this.confirmedLens = normalizeLens(layout.viewMode);
-    }
-    this.hasHydratedConfirmed = true;
     if (canBindAckProvenance) {
       this.cachedTokenProvenance = ackProvenance;
       this.lastAcceptedConcurrencyToken =
         ackProvenance?.kind === "tokenized" ? ackProvenance.token : null;
       this.detachedProvenanceInvalidatedByExternalWrite = false;
-      if (this.lastConfirmedSnapshotEntry && nextCached) {
+    } else {
+      this.invalidateTokenProvenance();
+    }
+    if (nextCached) {
+      const reconcileSnapshot: OpsCanvasSnapshotResponse =
+        canBindAckProvenance || !this.lastAcceptedAuthoritativeSnapshot
+          ? nextCached
+          : { ...this.lastAcceptedAuthoritativeSnapshot, layout };
+      this.lastObservedRawSnapshot = null;
+      this.reconcileWithRemoteSnapshot(reconcileSnapshot, {
+        allowClearResyncFailure: false,
+        authoritativeFullSnapshot: true,
+      });
+      this.lastObservedRawSnapshot = nextCached;
+      if (canBindAckProvenance && this.lastConfirmedSnapshotEntry) {
         this.lastConfirmedSnapshotEntry = {
           provenance: ackProvenance,
           snapshot: normalizeOpsCanvasSnapshot(nextCached),
         };
       }
     } else {
-      this.invalidateTokenProvenance();
+      const normalizedNodes =
+        layout?.nodes && typeof layout.nodes === "object" ? layout.nodes : {};
+      const normalizedGroups = Array.isArray(layout?.groups)
+        ? layout.groups
+        : [];
+      const groupMap = new Map<string, OpsCanvasGroupGeometry>();
+      for (const g of normalizedGroups) {
+        if (g && typeof g === "object" && safeIdString(g.id)) {
+          groupMap.set(safeIdString(g.id), {
+            ...g,
+            id: safeIdString(g.id),
+            label: typeof g.label === "string" ? g.label : "",
+            nodeIds: safeStringArray(g.nodeIds),
+          });
+        }
+      }
+      this.confirmedServerNodes = new Map(Object.entries(normalizedNodes));
+      this.confirmedServerGroups = groupMap;
+      if (layout?.viewport) {
+        this.confirmedViewport = clampViewportLive(layout.viewport);
+      }
+      if (layout?.viewMode) {
+        this.confirmedLens = normalizeLens(layout.viewMode);
+      }
+      this.hasHydratedConfirmed = true;
     }
     this.notify();
   }
@@ -2677,6 +2707,10 @@ export class OpsCanvasTenantSyncStore {
         this.genuineResyncServicedSeq,
         startMeta.genuineResyncSeq,
       );
+      this.nonLayoutRefreshServicedSeq = Math.max(
+        this.nonLayoutRefreshServicedSeq,
+        startMeta.nonLayoutRefreshSeq,
+      );
       if (isFreshForResync) {
         clearQueryAbandonedRefresh(this.queryClient, this.tenantId);
       }
@@ -2699,6 +2733,10 @@ export class OpsCanvasTenantSyncStore {
           this.forceRebaseRequiredSeq,
         );
       }
+      this.nonLayoutRefreshServicedSeq = Math.max(
+        this.nonLayoutRefreshServicedSeq,
+        this.nonLayoutRefreshRequestedSeq,
+      );
       if (isFreshForResync) {
         this.genuineResyncServicedSeq = Math.max(
           this.genuineResyncServicedSeq,
@@ -2937,69 +2975,84 @@ export class OpsCanvasTenantSyncStore {
 
     const isAuthoritativeFullSnapshot =
       options?.authoritativeFullSnapshot === true;
-    if (this.hasHydratedConfirmed) {
-      this.reconcileNodeDeltas(
-        liveNodeIds,
-        remoteNodes,
-        isAuthoritativeFullSnapshot,
-      );
-      this.reconcileGroupDeltas(
-        liveNodeIds,
-        liveZoneById,
-        remoteGroupById,
-        isAuthoritativeFullSnapshot,
-      );
-      this.reconcileViewportAndLensDeltas(
-        remoteVp,
-        remoteLens,
-        isAuthoritativeFullSnapshot,
-      );
-      // R21/R24 [P2-5]: Latch unreported conflict evidence independently of
-      // editGeneration / delayed 200 ACK AND record `conflictObservedDuringDrain`
-      // so drain control-flow gating is completely decoupled from notification
-      // consumption!
-      if (
-        this.conflictDetectedInEditGen ||
-        this.deleteConflictDetectedInEditGen
-      ) {
-        this.conflictObservedDuringDrain = true;
-        this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
-      }
-
-      // Drop speculative placements for deleted nodes
-      for (const state of this.memberTransitions.values()) {
+    // R25 [F3]: Gate ALL destructive absence cleanups, delta reconciliations,
+    // and confirmed-baseline replacements strictly on authoritative server
+    // snapshots so non-authoritative cache projections (e.g. optimistic wire
+    // removals or speculative patches) NEVER erase uncommitted operations or
+    // poison confirmed server baselines. One-time cold-cache hydration still
+    // seeds initial baselines when zero local deltas exist yet.
+    if (isAuthoritativeFullSnapshot) {
+      if (this.hasHydratedConfirmed) {
+        this.reconcileNodeDeltas(liveNodeIds, remoteNodes, true);
+        this.reconcileGroupDeltas(
+          liveNodeIds,
+          liveZoneById,
+          remoteGroupById,
+          true,
+        );
+        this.reconcileViewportAndLensDeltas(remoteVp, remoteLens, true);
+        // R21/R24 [P2-5]: Latch unreported conflict evidence independently of
+        // editGeneration / delayed 200 ACK AND record `conflictObservedDuringDrain`
+        // so drain control-flow gating is completely decoupled from notification
+        // consumption!
         if (
-          state.stagedPlacement &&
-          !liveNodeIds.has(state.stagedPlacement.nodeId)
+          this.conflictDetectedInEditGen ||
+          this.deleteConflictDetectedInEditGen
         ) {
-          state.stagedPlacement = null;
+          this.conflictObservedDuringDrain = true;
+          this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
+        }
+
+        // Drop speculative placements for deleted nodes
+        for (const state of this.memberTransitions.values()) {
+          if (
+            state.stagedPlacement &&
+            !liveNodeIds.has(state.stagedPlacement.nodeId)
+          ) {
+            state.stagedPlacement = null;
+          }
         }
       }
-    }
 
-    // R4-13: Prune obsolete nodeGen entries for removed nodes
-    for (const nodeId of this.nodeGen.keys()) {
-      if (
-        !liveNodeIds.has(nodeId) &&
-        !this.hasActiveMembershipTransitionForNode(nodeId)
-      ) {
-        this.nodeGen.delete(nodeId);
-        this.nodeIdToMemberKey.delete(nodeId);
+      // R4-13: Prune obsolete nodeGen entries for removed nodes
+      for (const nodeId of this.nodeGen.keys()) {
+        if (
+          !liveNodeIds.has(nodeId) &&
+          !this.hasActiveMembershipTransitionForNode(nodeId)
+        ) {
+          this.nodeGen.delete(nodeId);
+          this.nodeIdToMemberKey.delete(nodeId);
+        }
       }
-    }
 
-    // Refresh confirmed server baselines strictly from snapshot.layout
-    this.confirmedServerNodes = new Map(Object.entries(remoteNodes));
-    this.confirmedServerGroups = remoteGroupById;
-    if (remoteVp) this.confirmedViewport = remoteVp;
-    if (remoteLens) this.confirmedLens = remoteLens;
-    if (normalized.layout) {
-      this.lastConfirmedLayout =
-        remoteVp && remoteVp !== normalized.layout.viewport
-          ? { ...normalized.layout, viewport: remoteVp }
-          : normalized.layout;
+      // Refresh confirmed server baselines strictly from authoritative snapshot.layout
+      this.confirmedServerNodes = new Map(Object.entries(remoteNodes));
+      this.confirmedServerGroups = remoteGroupById;
+      if (remoteVp) this.confirmedViewport = remoteVp;
+      if (remoteLens) this.confirmedLens = remoteLens;
+      if (normalized.layout) {
+        this.lastConfirmedLayout =
+          remoteVp && remoteVp !== normalized.layout.viewport
+            ? { ...normalized.layout, viewport: remoteVp }
+            : normalized.layout;
+      }
+      this.hasHydratedConfirmed = true;
+    } else if (
+      !this.hasHydratedConfirmed &&
+      !this.hasUnconfirmedLayoutDeltas()
+    ) {
+      this.confirmedServerNodes = new Map(Object.entries(remoteNodes));
+      this.confirmedServerGroups = remoteGroupById;
+      if (remoteVp) this.confirmedViewport = remoteVp;
+      if (remoteLens) this.confirmedLens = remoteLens;
+      if (normalized.layout) {
+        this.lastConfirmedLayout =
+          remoteVp && remoteVp !== normalized.layout.viewport
+            ? { ...normalized.layout, viewport: remoteVp }
+            : normalized.layout;
+      }
+      this.hasHydratedConfirmed = true;
     }
-    this.hasHydratedConfirmed = true;
     // R24 [P2-5]: Suppress immediate consumer delivery while ANY PUT, resync,
     // pending drain, or active PUT settlement is running so mid-resync /
     // mid-settlement reconciliation can never clear drain gates or reverse
@@ -3656,7 +3709,6 @@ export class OpsCanvasTenantSyncStore {
 
   private bumpEditGeneration(): void {
     this.editGeneration += 1;
-    this.cancelledUnsentCreateToIdle = false;
     // R18/R19 [P3-2 & P2-6]: Every new user edit starts a fresh 5-attempt
     // conflict budget and fresh edit-generation conflict state.
     this.conflictAttemptsForEditGen = 0;
@@ -3915,7 +3967,6 @@ export class OpsCanvasTenantSyncStore {
         !this.pendingPutFromConflictRebase
       ) {
         this.pendingPut = false;
-        this.cancelledUnsentCreateToIdle = true;
       }
       this.notify();
       this.scheduleIdleEvictionIfIdle();
@@ -4293,10 +4344,9 @@ export class OpsCanvasTenantSyncStore {
 
   scheduleLayoutPut(context: PendingLayoutPutContext): void {
     if (
-      this.cancelledUnsentCreateToIdle &&
-      !this.hasQueuedLayoutDeltasAfterInFlight()
+      !this.hasQueuedLayoutDeltasAfterInFlight() &&
+      !this.pendingPutFromConflictRebase
     ) {
-      this.cancelledUnsentCreateToIdle = false;
       this.scheduleIdleEvictionIfIdle();
       return;
     }
@@ -4792,8 +4842,8 @@ export class OpsCanvasTenantSyncStore {
       void this.drainStandaloneResync(savedCtx);
       return;
     }
-    const shouldFlushNonLayout = this.pendingNonLayoutRefresh;
-    this.pendingNonLayoutRefresh = false;
+    const shouldFlushNonLayout = this.hasPendingNonLayoutRefresh();
+    this.nonLayoutRefreshServicedSeq = this.nonLayoutRefreshRequestedSeq;
     const savedQueryClient =
       savedCtx?.queryClient ?? this.lastPutContext?.queryClient;
     if (!this.pendingPut && !this.resyncBlockedByFailure) {
@@ -4834,24 +4884,42 @@ export class OpsCanvasTenantSyncStore {
       });
       return;
     }
-    // R12-03: If the standalone resync failed (e.g. HTTP 500) AFTER the last
-    // subscriber unmounted and ZERO local edits remain (e.g. ACK PUT ->
-    // in-flight resync -> unmount -> gcTime:0 eviction -> 500), release the
-    // abandoned idle failure guard so the store & QueryCache listener evict!
-    if (
-      outcome === "failed" &&
-      this.listeners.size === 0 &&
-      !this.hasPendingLocalWork()
-    ) {
-      this.lastPutContext = null;
-      this.lastConfirmedSnapshotEntry = null;
-      this.releaseAbandonedIdleResyncOnLastUnmount();
+    // R12-03 & R25 [F6]: Unified failed-resync exit delivers any established
+    // conflict and clears `pendingPut` when zero local deltas survive, then
+    // releases abandoned idle failure guards if unmounted with no local work.
+    if (outcome === "failed") {
+      this.handleFailedResyncExit(ctx, this.pendingPutFromConflictRebase);
+      if (this.listeners.size === 0 && !this.hasPendingLocalWork()) {
+        this.lastPutContext = null;
+        this.lastConfirmedSnapshotEntry = null;
+        this.releaseAbandonedIdleResyncOnLastUnmount();
+      }
       return;
     }
     if (!this.pendingPut && !this.resyncBlockedByFailure) {
       this.finishTerminalWriteExit(ctx);
       return;
     }
+    this.scheduleIdleEvictionIfIdle();
+  }
+
+  /**
+   * R25 [F6]: Unified failed-resync exit for `drainLayoutPutQueue`.
+   * `drainPendingResyncs` has already released `resyncInFlight = false`, so
+   * deliver any established conflict immediately and retain `pendingPut` ONLY
+   * when unconfirmed local deltas actually survive.
+   */
+  private handleFailedResyncExit(
+    ctx: PendingLayoutPutContext,
+    fromConflictRebase: boolean,
+  ): void {
+    this.deliverUnreportedConflictIfPossible(ctx.onError);
+    const hasRemainingDeltas = this.hasUnconfirmedLayoutDeltas();
+    this.pendingPut = hasRemainingDeltas;
+    this.pendingPutFromConflictRebase =
+      hasRemainingDeltas && fromConflictRebase;
+    this.conflictObservedDuringDrain = false;
+    this.notify();
     this.scheduleIdleEvictionIfIdle();
   }
 
@@ -4863,6 +4931,14 @@ export class OpsCanvasTenantSyncStore {
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
     const fromConflictRebase = this.pendingPutFromConflictRebase;
     const hadDeltasAtDrainStart = this.hasUnconfirmedLayoutDeltas();
+    // R25 [F5]: Unify pending-work gating on `hasUnconfirmedLayoutDeltas()` so
+    // an already-retired queued delta never triggers an empty full-layout PUT!
+    if (!hadDeltasAtDrainStart) {
+      this.pendingPut = false;
+      this.pendingPutFromConflictRebase = false;
+      this.finishTerminalWriteExit(ctx);
+      return;
+    }
     this.conflictObservedDuringDrain = false;
     let dispatchedViaBoundedEscape = Boolean(options?.skipInitialResync);
 
@@ -4908,6 +4984,25 @@ export class OpsCanvasTenantSyncStore {
           this.markForceRebaseResync();
         }
       }
+
+      // R25 [F4]: Any surviving queued deletion targeting a group absent from
+      // projected `knownGroupIds` (e.g. after uncertain creation 504) MUST run
+      // an authoritative GET BEFORE issuing another PUT so confirmed absence
+      // retires the tombstone instead of stranding it across a 200 ACK!
+      if (this.groupDeleted.size > 0) {
+        const currentForDelete =
+          liveCacheForProv ?? this.lastConfirmedSnapshotEntry?.snapshot;
+        const currentKnownGroupIds = new Set<string>([
+          ...(currentForDelete?.layout?.groups ?? []).map((g) => g.id),
+          ...(currentForDelete?.zones ?? []).map((z) => z.zoneId),
+        ]);
+        for (const groupId of this.groupDeleted.keys()) {
+          if (!currentKnownGroupIds.has(groupId)) {
+            this.markForceRebaseResync();
+            break;
+          }
+        }
+      }
     }
 
     // R6-03, R7-02, R8-05, Idle-SSE, R15-01 & R17/R18/R19: Drain armed
@@ -4915,15 +5010,16 @@ export class OpsCanvasTenantSyncStore {
     // BEFORE projecting PUT!
     let didInitialResync = false;
     this.lastCommittedResyncCacheRef = null;
-    if (!options?.skipInitialResync && this.hasPendingResync()) {
+    if (
+      (!options?.skipInitialResync || this.hasPendingForceRebase()) &&
+      this.hasPendingResync()
+    ) {
       didInitialResync = true;
       const resyncOutcome = await this.drainPendingResyncs(ctx, {
         forQueuedWrite: true,
       });
       if (resyncOutcome === "failed") {
-        this.pendingPut = true;
-        this.pendingPutFromConflictRebase = fromConflictRebase;
-        this.scheduleIdleEvictionIfIdle();
+        this.handleFailedResyncExit(ctx, fromConflictRebase);
         return;
       }
       if (resyncOutcome === "bounded-forward-progress") {
@@ -4959,9 +5055,7 @@ export class OpsCanvasTenantSyncStore {
             forQueuedWrite: true,
           });
           if (revalidateOutcome === "failed") {
-            this.pendingPut = true;
-            this.pendingPutFromConflictRebase = fromConflictRebase;
-            this.scheduleIdleEvictionIfIdle();
+            this.handleFailedResyncExit(ctx, fromConflictRebase);
             return;
           }
           if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
@@ -5002,9 +5096,7 @@ export class OpsCanvasTenantSyncStore {
           forQueuedWrite: true,
         });
         if (revalidateOutcome === "failed") {
-          this.pendingPut = true;
-          this.pendingPutFromConflictRebase = fromConflictRebase;
-          this.scheduleIdleEvictionIfIdle();
+          this.handleFailedResyncExit(ctx, fromConflictRebase);
           return;
         }
         if (this.isWriteDispatchBlocked() || !this.lastPutContext) return;
@@ -5370,6 +5462,8 @@ export class OpsCanvasTenantSyncStore {
       knownGroupIds,
       knownNodeIds,
     } as OpsCanvasLayoutUpdateRequest;
+    const acceptedAuthEpochAtPutStart =
+      this.lastAcceptedAuthoritativeFetchEpoch;
     this.putInFlight = true;
     this.inFlightOpId = flushedOpId;
     this.pendingPut = false;
@@ -5380,8 +5474,6 @@ export class OpsCanvasTenantSyncStore {
       this.markPendingNonLayoutRefresh();
     }
     void ctx.queryClient.cancelQueries({ exact: true, queryKey });
-
-    let terminatedEarlyInCatch = false;
 
     try {
       const putRes = await ctx.client.api.PUT(
@@ -5547,7 +5639,7 @@ export class OpsCanvasTenantSyncStore {
       const representedNodeIds = new Set<string>(
         Object.keys(prepared.payload.nodes ?? {}),
       );
-      const ackResult = this.ackDeltasAndAdvanceBaselines(
+      this.ackDeltasAndAdvanceBaselines(
         flushedOpId,
         reconciledLayout,
         serverLayout,
@@ -5560,12 +5652,11 @@ export class OpsCanvasTenantSyncStore {
           sentGroupMemberRemovals,
         },
       );
-      // R22 [P2-7]: If a queued delete behind this PUT was aborted due to
-      // concurrent remote override (e.g. Old -> New -> Old reversal) and zero
-      // unconfirmed deltas remain, clear pendingPut so no empty follow-up PUT
-      // dispatches in `finally`!
+      // R22/R25 [P2-7 & F5]: Unconditionally clear redundant `pendingPut`
+      // whenever zero unconfirmed local deltas survive after ACK settlement
+      // (whether aborted on override OR retired by authoritative GET while in
+      // flight!), preventing empty follow-up full-layout PUTs!
       if (
-        ackResult.abortedQueuedDelete &&
         !this.hasUnconfirmedLayoutDeltas() &&
         !this.pendingPutFromConflictRebase
       ) {
@@ -5599,8 +5690,7 @@ export class OpsCanvasTenantSyncStore {
       this.inFlightOpId = 0;
       // R23 [F1]: Evaluate overridden queued deletions BEFORE clearing
       // in-flight trackers on ALL failure paths (409, 4xx, 5xx, lost response)!
-      const abortedQueuedDeleteInCatch =
-        this.abortOverriddenQueuedDeletes(flushedOpId);
+      this.abortOverriddenQueuedDeletes(flushedOpId);
       this.clearInFlightTrackers();
       // R19 [P3-2]: Bind each in-flight PUT strictly to its originating
       // `sentEditGen`. A 409 on an OLD edit generation NEVER charges an attempt
@@ -5630,14 +5720,12 @@ export class OpsCanvasTenantSyncStore {
           return;
         }
         // Exhausted 5 total PUT attempts for this edit generation -> clear
-        // rejected deltas, report exact OPS_CANVAS_LAYOUT_CONFLICT, and clean up!
-        const savedCtx = this.lastPutContext;
+        // rejected deltas, report exact OPS_CANVAS_LAYOUT_CONFLICT, and exit
+        // through unified `finally` cleanup (R25 [F7])!
         this.activePutRequiresPostWriteRefresh = false;
         this.clearLocalLayoutDeltas();
         this.unreportedConflictError = extractSyncError(err);
         this.deliverUnreportedConflictIfPossible(ctx.onError);
-        terminatedEarlyInCatch = true;
-        this.finishTerminalWriteExit(savedCtx);
         return;
       }
       // R19/R20/R21/R22/R23 [P3-3, P2-01, P2-1 & F7]: Terminal non-retryable
@@ -5646,7 +5734,6 @@ export class OpsCanvasTenantSyncStore {
       // targeting a dispatched newly created group whose creation was rejected,
       // AND unconditionally deliver ANY already-latched conflict BEFORE cleanup!
       if (isTerminalLayoutRejectionError(err)) {
-        const savedCtx = this.lastPutContext;
         const pruneResult = this.pruneLocalLayoutDeltasUpTo(
           flushedOpId,
           sentCreatedGroupIds,
@@ -5665,29 +5752,40 @@ export class OpsCanvasTenantSyncStore {
         }
         this.activePutRequiresPostWriteRefresh = false;
         this.clearLocalLayoutDeltas();
-        terminatedEarlyInCatch = true;
-        this.finishTerminalWriteExit(savedCtx);
         return;
       }
       this.conflictAttemptsForEditGen = 0;
+      // R25 [F4]: When an uncertain creation fails (e.g. 504) while a queued
+      // deletion for that group survives, require an authoritative GET resync
+      // before any follow-up PUT so confirmed absence retires the tombstone.
+      for (const createdGroupId of sentCreatedGroupIds) {
+        if (this.groupDeleted.has(createdGroupId)) {
+          this.markForceRebaseResync();
+          break;
+        }
+      }
       if (
-        abortedQueuedDeleteInCatch &&
         !this.hasUnconfirmedLayoutDeltas() &&
         !this.pendingPutFromConflictRebase
       ) {
         this.pendingPut = false;
       }
-      const latestRaw =
-        ctx.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey) ??
-        this.lastConfirmedSnapshotEntry?.snapshot;
-      if (latestRaw) {
+      if (
+        this.lastAcceptedAuthoritativeFetchEpoch >
+          acceptedAuthEpochAtPutStart &&
+        this.lastAcceptedAuthoritativeSnapshot
+      ) {
         this.lastObservedRawSnapshot = null;
-        this.reconcileWithRemoteSnapshot(latestRaw, {
-          allowClearResyncFailure: false,
-          observeZones: false,
-        });
-        this.notify();
+        this.reconcileWithRemoteSnapshot(
+          this.lastAcceptedAuthoritativeSnapshot,
+          {
+            allowClearResyncFailure: false,
+            authoritativeFullSnapshot: true,
+            observeZones: false,
+          },
+        );
       }
+      this.notify();
       this.dispatchErrorToRecipient(extractSyncError(err), ctx.onError);
       this.deliverUnreportedConflictIfPossible(ctx.onError);
     } finally {
@@ -5696,34 +5794,33 @@ export class OpsCanvasTenantSyncStore {
       this.inFlightOpId = 0;
       this.clearInFlightTrackers();
 
-      if (!terminatedEarlyInCatch) {
-        // R17 [P2-03]: Arm post-write refresh gate strictly AFTER PUT settlement
-        // (requiring fetchEpoch >= fetchSeq + 1) so no visibility/unrelated GET
-        // that completed BEFORE PUT ACK can ever satisfy it!
-        const needsPostWriteRefresh = this.activePutRequiresPostWriteRefresh;
-        this.activePutRequiresPostWriteRefresh = false;
-        if (needsPostWriteRefresh) {
-          this.armPostWriteRefreshAfterPutSettlement();
-        }
-
-        // R18 [P2-05]: NEVER clear `this.pendingPut` before `drainLayoutPutQueue`
-        // actually accepts dispatch! If `resyncBlockedByFailure` is currently true
-        // (e.g. a visibility GET failed 500 while PUT #1 was in flight), keep
-        // `this.pendingPut = true` intact so recovery GET auto-drains edit #2 or 409 retry!
-        if (this.pendingPut && this.lastPutContext) {
-          if (!this.isWriteDispatchBlocked()) {
-            void this.drainLayoutPutQueue();
-          }
-        } else if (this.hasPendingResync() && this.lastPutContext) {
-          if (!this.isWriteDispatchBlocked()) {
-            void this.drainStandaloneResync(this.lastPutContext);
-          }
-        } else if (!this.resyncBlockedByFailure) {
-          this.finishTerminalWriteExit(this.lastPutContext);
-        } else {
-          this.scheduleIdleEvictionIfIdle();
-        }
+      // R17 [P2-03]: Arm post-write refresh gate strictly AFTER PUT settlement
+      // (requiring fetchEpoch >= fetchSeq + 1) so no visibility/unrelated GET
+      // that completed BEFORE PUT ACK can ever satisfy it!
+      const needsPostWriteRefresh = this.activePutRequiresPostWriteRefresh;
+      this.activePutRequiresPostWriteRefresh = false;
+      if (needsPostWriteRefresh) {
+        this.armPostWriteRefreshAfterPutSettlement();
       }
+
+      // R18/R25 [P2-05 & F7]: Single unified post-PUT exit path AFTER clearing
+      // `settlingPut = false` and `putInFlight = false`, guaranteeing terminal
+      // 4xx and exhausted 409 exits during unmount always schedule idle
+      // eviction (and stash any latched conflict on the warm Query).
+      if (this.pendingPut && this.lastPutContext) {
+        if (!this.isWriteDispatchBlocked()) {
+          void this.drainLayoutPutQueue();
+        }
+      } else if (this.hasPendingResync() && this.lastPutContext) {
+        if (!this.isWriteDispatchBlocked()) {
+          void this.drainStandaloneResync(this.lastPutContext);
+        }
+      } else if (!this.resyncBlockedByFailure) {
+        this.finishTerminalWriteExit(this.lastPutContext ?? ctx);
+      } else {
+        this.notify();
+      }
+      this.scheduleIdleEvictionIfIdle();
     }
   }
 
@@ -7197,59 +7294,59 @@ export function commitPublicSaveOpsCanvasLayoutAck(
 ): void {
   const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
   const queryKey = opsCanvasSnapshotQueryKey(tenantId);
+  const prevCacheBeforeWrite =
+    queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
+  if (!prevCacheBeforeWrite) {
+    return;
+  }
+  const normalizedPrev = normalizeOpsCanvasSnapshot(prevCacheBeforeWrite);
+  const normalizedBase = params.baseSnapshot
+    ? normalizeOpsCanvasSnapshot(params.baseSnapshot)
+    : undefined;
+  // R25 [F1]: Inspect the live Query snapshot BEFORE any cache write. If the
+  // cached layout already moved on (e.g. external replacement after eviction),
+  // skip `setCacheInternally` / `setQueryData` completely so neither the
+  // snapshot nor its provenance is touched!
+  if (
+    normalizedBase &&
+    prevCacheBeforeWrite !== params.baseSnapshot &&
+    !areCanvasLayoutsEqual(normalizedBase.layout, normalizedPrev.layout)
+  ) {
+    return;
+  }
+
   const prevQueryState = readQuerySnapshotTokenProvenance(
     queryClient,
     tenantId,
   );
-  const prevCacheBeforeWrite =
-    queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
-  const prevExactBoundProvenance = prevCacheBeforeWrite
-    ? resolveSnapshotBoundProvenance(
-        queryClient,
-        tenantId,
-        prevCacheBeforeWrite,
-      )
-    : null;
+  const prevExactBoundProvenance = resolveSnapshotBoundProvenance(
+    queryClient,
+    tenantId,
+    prevCacheBeforeWrite,
+  );
   const prevStoreExternallyInvalidated = Boolean(
     store?.isProvenanceInvalidatedByExternalWrite(),
   );
-  let retainedNewerCachedLayout = false;
-  let cacheTopologyOrIdentityReplaced =
-    !prevExactBoundProvenance || prevStoreExternallyInvalidated;
+  const cacheTopologyOrIdentityReplaced =
+    !prevExactBoundProvenance ||
+    prevStoreExternallyInvalidated ||
+    Boolean(
+      normalizedBase &&
+      prevCacheBeforeWrite !== params.baseSnapshot &&
+      computeRawCanvasPersistenceSignature(normalizedBase) !==
+        computeRawCanvasPersistenceSignature(normalizedPrev),
+    );
+
   const updater = (
     current: OpsCanvasSnapshotResponse | undefined,
   ): OpsCanvasSnapshotResponse | undefined => {
     if (!current) return current;
-    const normalizedCurrent = normalizeOpsCanvasSnapshot(current);
-    const normalizedBase = params.baseSnapshot
-      ? normalizeOpsCanvasSnapshot(params.baseSnapshot)
-      : undefined;
-    if (
-      normalizedBase &&
-      current !== params.baseSnapshot &&
-      !areCanvasLayoutsEqual(normalizedBase.layout, normalizedCurrent.layout)
-    ) {
-      retainedNewerCachedLayout = true;
-      return current;
-    }
-    if (
-      normalizedBase &&
-      current !== params.baseSnapshot &&
-      computeRawCanvasPersistenceSignature(normalizedBase) !==
-        computeRawCanvasPersistenceSignature(normalizedCurrent)
-    ) {
-      cacheTopologyOrIdentityReplaced = true;
-    }
-    return { ...normalizedCurrent, layout: params.layout };
+    return { ...normalizeOpsCanvasSnapshot(current), layout: params.layout };
   };
 
   const nextCached = store
     ? store.commitPublicHookCacheUpdate(queryClient, updater)
     : queryClient.setQueryData<OpsCanvasSnapshotResponse>(queryKey, updater);
-
-  if (retainedNewerCachedLayout) {
-    return;
-  }
 
   const canBindAckProvenance = !cacheTopologyOrIdentityReplaced;
   const wasTokenized =
@@ -7268,20 +7365,23 @@ export function commitPublicSaveOpsCanvasLayoutAck(
     }
   }
 
-  if (store) {
-    store.applyPublicHookAckState(
-      params.layout,
-      ackProvenance,
-      canBindAckProvenance,
-      nextCached,
-    );
-  }
+  // R25 [F1]: Bind final Query provenance BEFORE notifying store subscribers
+  // so no synchronous subscriber inside `notify()` ever transiently observes
+  // `nextCached` paired with the old token!
   if (nextCached) {
     recordQuerySnapshotTokenProvenance(
       queryClient,
       tenantId,
       nextCached,
       ackProvenance,
+    );
+  }
+  if (store) {
+    store.applyPublicHookAckState(
+      params.layout,
+      ackProvenance,
+      canBindAckProvenance,
+      nextCached,
     );
   }
 }

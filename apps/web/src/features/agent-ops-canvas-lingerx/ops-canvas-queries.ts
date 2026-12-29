@@ -170,6 +170,11 @@ function handleTenantSseSignal(
       store.markPendingResync();
     }
     if (store.isQueueBusy()) {
+      if (controller.debounceTimer !== undefined) {
+        window.clearTimeout(controller.debounceTimer);
+        controller.debounceTimer = undefined;
+      }
+      controller.pendingDebouncedCategory = null;
       return;
     }
     controller.pendingDebouncedCategory = "layout-critical";
