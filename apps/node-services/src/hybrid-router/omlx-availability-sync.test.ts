@@ -665,7 +665,17 @@ describe("omlx-availability-sync", () => {
       expect(seenNonString.some((r) => r.url.includes(":41234"))).toBe(false);
       expect(seenNonString.some((r) => r.auth !== null)).toBe(false);
 
-      for (const badProvider of [false, true, 0, 42, [], { id: "omlx" }]) {
+      for (const badProvider of [
+        "",
+        "   ",
+        "\t\r\n",
+        false,
+        true,
+        0,
+        42,
+        [],
+        { id: "omlx" },
+      ]) {
         nowMs += 1_000;
         atomicWriteJson(descriptorPath, {
           version: 1,
@@ -838,8 +848,154 @@ describe("omlx-availability-sync", () => {
       expect(recoveredSnap.activeLocalModelBytes).toBe(
         4 * 1024 ** 3 + retrievalFootprintBytes,
       );
+
+      // Equal-byte retrieval accounting is tested in its dedicated regression test below.
     } finally {
       await standaloneSyncer.stop();
+    }
+  });
+
+  it("preserves equal-byte retrieval memory across standalone chat probe failures and aborts mid-probe ONNX takeovers", async () => {
+    const dir = await makeTempDir();
+    const onnxKeyA = path.join(dir, "router-equal-onnx-a.key");
+    const onnxKeyB = path.join(dir, "router-equal-onnx-b.key");
+    writeFileSync(onnxKeyA, "router-equal-onnx-secret-a\n", { mode: 0o600 });
+    writeFileSync(onnxKeyB, "router-equal-onnx-secret-b\n", { mode: 0o600 });
+    const logger = createJsonLogger({
+      service: "node-services-test",
+      level: "off",
+    });
+    const toUrl = (input: URL | RequestInfo): string =>
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+    // 1. Equal-byte retrieval memory preservation when standalone chat probe subsequently fails.
+    const eqDescPath = path.join(dir, "equal-bytes-onnx.json");
+    atomicWriteJson(eqDescPath, {
+      version: 1,
+      provider: "onnx-runtime",
+      base_url: "http://127.0.0.1:41234",
+      api_key_file: onnxKeyA,
+    });
+    let eqNowMs = 0;
+    let eqStandaloneOnline = true;
+    const eqBridge = createHybridRouterRuntimeBridge({
+      ledger: createSavingsLedger({ logger }),
+      logger,
+    });
+    const eqSyncer = startOmlxAvailabilitySync({
+      runtimeBridge: eqBridge,
+      loopbackLlmUrl: "http://127.0.0.1:8333",
+      descriptorFile: eqDescPath,
+      environment: {},
+      pollIntervalMs: 60_000,
+      nowMs: () => eqNowMs,
+      logger,
+      fetchImpl: async () => {
+        if (!eqStandaloneOnline) {
+          throw new TypeError("connect ECONNREFUSED 127.0.0.1:8333");
+        }
+        return Response.json({
+          model_memory_used: 4 * 1024 ** 3,
+          models: [
+            {
+              id: "standalone-qwen-8333",
+              model_type: "llm",
+              loaded: true,
+              memory_bytes: 4 * 1024 ** 3,
+            },
+          ],
+        });
+      },
+    });
+    try {
+      const firstSnap = await eqSyncer.syncNow();
+      expect(firstSnap.activeLocalModelBytes).toBe(4 * 1024 ** 3);
+
+      // External retrieval reports the exact same byte count (4 GiB === lastPublishedBytes).
+      eqBridge.updateAvailability({
+        activeLocalModelBytes: 4 * 1024 ** 3,
+      });
+      eqStandaloneOnline = false;
+      eqNowMs += 6_000;
+      const equalOfflineSnap = await eqSyncer.syncNow();
+      expect(equalOfflineSnap.localModelAvailable).toBe(false);
+      expect(equalOfflineSnap.activeLocalModelId).toBeNull();
+      expect(equalOfflineSnap.activeLocalModelBytes).toBe(4 * 1024 ** 3);
+    } finally {
+      await eqSyncer.stop();
+    }
+
+    // 2. Accepts provider="mlx", aborts multi-step probes & discards stale availability on mid-probe ONNX takeover, and ignores non-loopback LAN port 8000 env vars.
+    const raceDescPath = path.join(dir, "race-mlx-onnx.json");
+    let raceNowMs = 0;
+    let triggerTakeoverOnProbe = false;
+    const raceUrls: string[] = [];
+    const raceBridge = createHybridRouterRuntimeBridge({
+      ledger: createSavingsLedger({ logger }),
+      logger,
+    });
+    atomicWriteJson(raceDescPath, {
+      version: 1,
+      provider: "  MLX ",
+      base_url: "http://127.0.0.1:8123",
+      api_key: "mlx-sync-secret",
+    });
+    const raceSyncer = startOmlxAvailabilitySync({
+      runtimeBridge: raceBridge,
+      descriptorFile: raceDescPath,
+      environment: {
+        LOCAL_AI_LAB_LLM_URL: "http://192.168.1.50:8000",
+      },
+      pollIntervalMs: 60_000,
+      nowMs: () => raceNowMs,
+      logger,
+      fetchImpl: async (input) => {
+        const url = toUrl(input);
+        raceUrls.push(url);
+        if (triggerTakeoverOnProbe) {
+          atomicWriteJson(raceDescPath, {
+            version: 1,
+            provider: "onnx-runtime",
+            base_url: "http://127.0.0.1:8123",
+            api_key_file: onnxKeyB,
+          });
+          return new Response("not found", { status: 404 });
+        }
+        return Response.json({
+          model_memory_used: 3 * 1024 ** 3,
+          models: [
+            {
+              id: "mlx-community/Qwen3-4B-4bit",
+              model_type: "llm",
+              loaded: true,
+              memory_bytes: 3 * 1024 ** 3,
+            },
+          ],
+        });
+      },
+    });
+    try {
+      const mlxSnap = await raceSyncer.syncNow();
+      expect(mlxSnap.localModelAvailable).toBe(true);
+      expect(mlxSnap.activeLocalModelId).toBe("mlx-community/Qwen3-4B-4bit");
+      expect(raceUrls).toEqual(["http://127.0.0.1:8123/v1/models/status"]);
+
+      raceUrls.length = 0;
+      fsAccessCounts.reset();
+      raceNowMs += 6_000;
+      triggerTakeoverOnProbe = true;
+      const raceSnap = await raceSyncer.syncNow();
+      expect(raceUrls).toEqual(["http://127.0.0.1:8123/v1/models/status"]);
+      expect(raceSnap.localModelAvailable).toBe(false);
+      expect(raceSnap.activeLocalModelId).toBeNull();
+      expect(fsAccessCounts.statCount(onnxKeyB)).toBe(0);
+      expect(fsAccessCounts.readCount(onnxKeyB)).toBe(0);
+    } finally {
+      await raceSyncer.stop();
     }
   });
 });

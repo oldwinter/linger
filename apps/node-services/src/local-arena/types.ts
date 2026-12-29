@@ -7,6 +7,7 @@ import {
   ArenaOmlxDescriptorCache,
   LoopbackServedModelResolver,
   resolveLoopbackOmlxTarget,
+  type ResolvedLoopbackOmlxTarget,
 } from "./omlx-runtime.js";
 
 export type LocalLlmRole = "system" | "user" | "assistant";
@@ -445,6 +446,54 @@ async function readBoundedResponseJson(
   return JSON.parse(text) as unknown;
 }
 
+function resolveCallerEndpointConfig(
+  options: LoopbackLlmCallerOptions,
+  env: NodeJS.ProcessEnv,
+): {
+  readonly configuredEndpointUrl: URL;
+  readonly hasExplicitUrlOverride: boolean;
+} {
+  if (options.loopbackLlmUrl !== undefined) {
+    return {
+      configuredEndpointUrl: normalizeLoopbackChatCompletionsUrl(
+        options.loopbackLlmUrl,
+      ),
+      hasExplicitUrlOverride:
+        options.hasExplicitUrlOverride ??
+        Boolean(options.loopbackLlmUrl.trim()),
+    };
+  }
+  if (options.baseUrl !== undefined) {
+    return {
+      configuredEndpointUrl: normalizeLoopbackChatCompletionsUrl(
+        options.baseUrl,
+      ),
+      hasExplicitUrlOverride: options.hasExplicitUrlOverride ?? false,
+    };
+  }
+  for (const candidate of [
+    env.LOCAL_AI_LAB_LLM_URL?.trim(),
+    env.LINGER_LOCAL_INFERENCE_URL?.trim(),
+    env.OMLX_BASE_URL?.trim(),
+  ]) {
+    if (!candidate) continue;
+    try {
+      return {
+        configuredEndpointUrl: normalizeLoopbackChatCompletionsUrl(candidate),
+        hasExplicitUrlOverride: options.hasExplicitUrlOverride ?? true,
+      };
+    } catch {
+      // Ignore non-loopback env values and continue fallback chain.
+    }
+  }
+  return {
+    configuredEndpointUrl: normalizeLoopbackChatCompletionsUrl(
+      DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+    ),
+    hasExplicitUrlOverride: options.hasExplicitUrlOverride ?? false,
+  };
+}
+
 /**
  * Creates a pluggable OpenAI-compatible local LLM caller locked to loopback,
  * with redirects disabled, per-request timeout, and bounded response reading.
@@ -453,19 +502,8 @@ export function createLoopbackLlmCaller(
   options: LoopbackLlmCallerOptions,
 ): LocalLlmCaller {
   const env = options.environment ?? process.env;
-  const rawConfiguredUrl =
-    options.loopbackLlmUrl !== undefined
-      ? options.loopbackLlmUrl
-      : options.baseUrl !== undefined
-        ? options.baseUrl
-        : env.LOCAL_AI_LAB_LLM_URL?.trim() ||
-          env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
-          env.OMLX_BASE_URL?.trim() ||
-          DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
-  const configuredEndpointUrl =
-    normalizeLoopbackChatCompletionsUrl(rawConfiguredUrl);
-  const hasExplicitUrlOverride =
-    options.hasExplicitUrlOverride ?? Boolean(options.loopbackLlmUrl?.trim());
+  const { configuredEndpointUrl, hasExplicitUrlOverride } =
+    resolveCallerEndpointConfig(options, env);
   const fetchImpl = options.fetchImpl ?? fetch;
   const nowMs = options.nowMs ?? (() => Date.now());
   const descriptorCache = new ArenaOmlxDescriptorCache({
@@ -512,30 +550,53 @@ export function createLoopbackLlmCaller(
     const startedAt = nowMs();
 
     try {
-      const runtime = resolveLoopbackOmlxTarget({
-        configuredUrl: configuredEndpointUrl,
-        defaultUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
-        urlSource: options.urlSource,
-        hasExplicitUrlOverride,
-        explicitApiKey: options.apiKey,
-        descriptorFile: options.descriptorFile,
-        environment: options.environment,
-        cache: descriptorCache,
-        assertLoopback: assertLoopbackUrl,
-        normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
-      });
-      if (runtime.descriptorGeneration !== lastDescriptorGeneration) {
-        lastDescriptorGeneration = runtime.descriptorGeneration;
-        modelResolver.clear();
-      }
-      if (runtime.nonChatDescriptorProvider) {
-        modelResolver.clear();
-        throw new LocalChatRuntimeUnavailableError(
-          runtime.nonChatDescriptorProvider,
-        );
-      }
+      const readTarget = (
+        forceRevalidate: boolean,
+      ): ResolvedLoopbackOmlxTarget => {
+        const target = resolveLoopbackOmlxTarget({
+          configuredUrl: configuredEndpointUrl,
+          defaultUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+          urlSource: options.urlSource,
+          hasExplicitUrlOverride,
+          forceRevalidate,
+          explicitApiKey: options.apiKey,
+          descriptorFile: options.descriptorFile,
+          environment: options.environment,
+          cache: descriptorCache,
+          assertLoopback: assertLoopbackUrl,
+          normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
+        });
+        if (target.descriptorGeneration !== lastDescriptorGeneration) {
+          lastDescriptorGeneration = target.descriptorGeneration;
+          modelResolver.clear();
+        }
+        return target;
+      };
 
-      const resolvedModelId = await modelResolver.resolveModelId({
+      const revalidateRuntime = (
+        forceRevalidate: boolean,
+      ): ResolvedLoopbackOmlxTarget => {
+        const target = readTarget(forceRevalidate);
+        if (target.nonChatDescriptorProvider) {
+          modelResolver.clear();
+          throw new LocalChatRuntimeUnavailableError(
+            target.nonChatDescriptorProvider,
+          );
+        }
+        return target;
+      };
+
+      const isGenerationCurrent = (generation: number): boolean => {
+        const latest = readTarget(true);
+        return (
+          !latest.nonChatDescriptorProvider &&
+          latest.descriptorGeneration === generation
+        );
+      };
+
+      let runtime = revalidateRuntime(false);
+
+      let resolvedModelId = await modelResolver.resolveModelId({
         requestedModelId: request.modelId,
         endpointUrl: runtime.endpointUrl,
         apiKey: runtime.apiKey,
@@ -543,15 +604,46 @@ export function createLoopbackLlmCaller(
         descriptorGeneration: runtime.descriptorGeneration,
         fetchImpl,
         cacheStoreHeader: OMLX_CACHE_STORE_HEADER,
+        beforeProbe: () => {
+          revalidateRuntime(true);
+        },
+        isGenerationCurrent,
         signal: requestController.signal,
       });
 
-      const buildHeaders = (): Record<string, string> => {
+      const postDiscoveryRuntime = revalidateRuntime(true);
+      if (
+        postDiscoveryRuntime.descriptorGeneration !==
+        runtime.descriptorGeneration
+      ) {
+        runtime = postDiscoveryRuntime;
+        resolvedModelId = await modelResolver.resolveModelId({
+          requestedModelId: request.modelId,
+          endpointUrl: runtime.endpointUrl,
+          apiKey: runtime.apiKey,
+          descriptorChatModel: runtime.chatModel,
+          descriptorGeneration: runtime.descriptorGeneration,
+          fetchImpl,
+          cacheStoreHeader: OMLX_CACHE_STORE_HEADER,
+          beforeProbe: () => {
+            revalidateRuntime(true);
+          },
+          isGenerationCurrent,
+          signal: requestController.signal,
+        });
+        runtime = revalidateRuntime(true);
+      } else {
+        runtime = postDiscoveryRuntime;
+      }
+
+      const buildHeaders = (
+        activeRuntime: ResolvedLoopbackOmlxTarget,
+      ): Record<string, string> => {
         const headers: Record<string, string> = {
           "content-type": "application/json",
         };
-        if (runtime.apiKey) {
-          headers.authorization = `Bearer ${runtime.apiKey}`;
+        if (activeRuntime.apiKey) {
+          headers.authorization = `Bearer ${activeRuntime.apiKey}`;
         }
         if (request.cacheStore !== "allow") {
           headers[OMLX_CACHE_STORE_HEADER] = "off";
@@ -559,7 +651,10 @@ export function createLoopbackLlmCaller(
         return headers;
       };
 
-      const sendRequest = async (modelToSend: string): Promise<Response> => {
+      const sendRequest = async (
+        modelToSend: string,
+        activeRuntime: ResolvedLoopbackOmlxTarget,
+      ): Promise<Response> => {
         const body: Record<string, unknown> = {
           model: modelToSend,
           messages: request.messages,
@@ -572,9 +667,9 @@ export function createLoopbackLlmCaller(
         if (request.responseFormat === "json_object") {
           body.response_format = { type: "json_object" };
         }
-        return fetchImpl(runtime.endpointUrl, {
+        return fetchImpl(activeRuntime.endpointUrl, {
           method: "POST",
-          headers: buildHeaders(),
+          headers: buildHeaders(activeRuntime),
           body: JSON.stringify(body),
           redirect: "error",
           signal: requestController.signal,
@@ -582,11 +677,17 @@ export function createLoopbackLlmCaller(
       };
 
       let effectiveModelId = resolvedModelId;
-      let response = await sendRequest(effectiveModelId);
+      let response = await sendRequest(effectiveModelId, runtime);
 
       // Self-heal once if oMLX rejects a wire/alias model ID with 400/404 by
       // probing /v1/models with Bearer auth to locate its exact servedID.
       if (response.status === 400 || response.status === 404) {
+        try {
+          runtime = revalidateRuntime(true);
+        } catch (error) {
+          await response.body?.cancel().catch(() => undefined);
+          throw error;
+        }
         modelResolver.invalidate(
           runtime.endpointUrl,
           runtime.descriptorGeneration,
@@ -600,12 +701,22 @@ export function createLoopbackLlmCaller(
           fetchImpl,
           cacheStoreHeader: OMLX_CACHE_STORE_HEADER,
           forceProbe: true,
+          beforeProbe: () => {
+            revalidateRuntime(true);
+          },
+          isGenerationCurrent,
           signal: requestController.signal,
         });
+        try {
+          runtime = revalidateRuntime(true);
+        } catch (error) {
+          await response.body?.cancel().catch(() => undefined);
+          throw error;
+        }
         if (retriedModelId !== effectiveModelId) {
           await response.body?.cancel().catch(() => undefined);
           effectiveModelId = retriedModelId;
-          response = await sendRequest(effectiveModelId);
+          response = await sendRequest(effectiveModelId, runtime);
         }
       }
 

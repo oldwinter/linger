@@ -2,8 +2,17 @@ import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 
+import {
+  classifyOmlxDescriptorProvider,
+  type OmlxDescriptorProviderClassification,
+} from "@linger/service-kit";
 import type { JsonLogger } from "@linger/service-kit/node";
 import { z } from "zod";
+
+export {
+  classifyOmlxDescriptorProvider,
+  type OmlxDescriptorProviderClassification,
+};
 
 import {
   assertLoopbackEndpoint,
@@ -155,43 +164,6 @@ type CompanionOmlxDescriptorState =
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export type OmlxDescriptorProviderClassification =
-  | { readonly kind: "omlx" }
-  | { readonly kind: "non_chat_provider"; readonly provider: string }
-  | { readonly kind: "invalid" };
-
-/**
- * Classifies the `provider` field of a v1 `omlx-runtime.json` descriptor.
- * Reserves the legacy oMLX default strictly for omitted or whitespace-only
- * strings; rejects `null`, non-string values, and control characters.
- */
-export function classifyOmlxDescriptorProvider(
-  rawProvider: unknown,
-): OmlxDescriptorProviderClassification {
-  if (rawProvider === undefined) {
-    return { kind: "omlx" };
-  }
-  if (typeof rawProvider !== "string") {
-    return { kind: "invalid" };
-  }
-  const trimmed = rawProvider.trim();
-  if (trimmed.length === 0) {
-    return { kind: "omlx" };
-  }
-  if (hasControlChars(trimmed)) {
-    return { kind: "invalid" };
-  }
-  const normalized = trimmed.toLowerCase();
-  if (
-    normalized === "omlx" ||
-    normalized.startsWith("omlx-") ||
-    normalized.startsWith("localmodels-lib-omlx")
-  ) {
-    return { kind: "omlx" };
-  }
-  return { kind: "non_chat_provider", provider: normalized };
 }
 
 interface CompanionKeyFileIdentity {
@@ -587,11 +559,30 @@ export function extractJsonPayload(raw: string): string {
   return trimmed;
 }
 
+function resolveCompanionEnvEndpointUrl(env: NodeJS.ProcessEnv): string {
+  for (const candidate of [
+    env.VOICE_LOCAL_LLM_URL?.trim(),
+    env.LOCAL_AI_LAB_LLM_URL?.trim(),
+    env.LINGER_LOCAL_INFERENCE_URL?.trim(),
+    env.OMLX_BASE_URL?.trim(),
+  ]) {
+    if (!candidate) continue;
+    try {
+      assertLoopbackEndpoint(candidate, { label: "local LLM endpoint" });
+      return candidate;
+    } catch {
+      // Ignore non-loopback env values and continue fallback chain.
+    }
+  }
+  return DEFAULT_OMLX_CHAT_COMPLETIONS_URL;
+}
+
 function resolveCompanionUrlSource(options: {
   readonly explicitSource?: "managed" | "explicit";
   readonly hasExplicitUrlOverride?: boolean;
   readonly hadEndpointOption: boolean;
   readonly configuredCompletionUrl: string;
+  readonly descriptorFile?: string;
   readonly env: NodeJS.ProcessEnv;
 }): "managed" | "explicit" {
   if (
@@ -604,25 +595,46 @@ function resolveCompanionUrlSource(options: {
     return options.hasExplicitUrlOverride ? "explicit" : "managed";
   }
   const voiceUrl = options.env.VOICE_LOCAL_LLM_URL?.trim() ?? "";
+  const labUrl = options.env.LOCAL_AI_LAB_LLM_URL?.trim() ?? "";
   const inferUrl = options.env.LINGER_LOCAL_INFERENCE_URL?.trim() ?? "";
   const omlxUrl = options.env.OMLX_BASE_URL?.trim() ?? "";
-  if (voiceUrl !== "" && omlxUrl === voiceUrl && inferUrl === "") {
-    if (options.hadEndpointOption) {
-      try {
-        const envCompletionUrl = normalizeLoopbackChatCompletionsUrl(voiceUrl, {
-          label: "local LLM endpoint",
-        });
-        if (options.configuredCompletionUrl !== envCompletionUrl) {
+  const hasDescriptorPath = Boolean(
+    resolveEnvDescriptorPath(options.descriptorFile, options.env),
+  );
+  if (
+    hasDescriptorPath &&
+    voiceUrl !== "" &&
+    omlxUrl === voiceUrl &&
+    labUrl === "" &&
+    inferUrl === ""
+  ) {
+    try {
+      const envCompletionUrl = normalizeLoopbackChatCompletionsUrl(voiceUrl, {
+        label: "local LLM endpoint",
+      });
+      if (voiceUrl === envCompletionUrl) {
+        if (
+          options.hadEndpointOption &&
+          options.configuredCompletionUrl !== envCompletionUrl
+        ) {
           return "explicit";
         }
-      } catch {
-        return "explicit";
+        return "managed";
       }
+    } catch {
+      // Fall through to valid-loopback scan below.
     }
-    return "managed";
   }
-  if (voiceUrl !== "" || inferUrl !== "" || omlxUrl !== "") {
-    return "explicit";
+  for (const candidate of [voiceUrl, labUrl, inferUrl, omlxUrl]) {
+    if (!candidate) continue;
+    try {
+      normalizeLoopbackChatCompletionsUrl(candidate, {
+        label: "local LLM endpoint",
+      });
+      return "explicit";
+    } catch {
+      // Ignore non-loopback env values and continue fallback chain.
+    }
   }
   if (!options.hadEndpointOption) {
     return "managed";
@@ -675,10 +687,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     const rawEndpointUrl =
       options.endpointUrl !== undefined
         ? options.endpointUrl
-        : env.VOICE_LOCAL_LLM_URL?.trim() ||
-          env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
-          env.OMLX_BASE_URL?.trim() ||
-          DEFAULT_OMLX_CHAT_COMPLETIONS_URL;
+        : resolveCompanionEnvEndpointUrl(env);
     const validated = assertLoopbackEndpoint(rawEndpointUrl, {
       label: "local LLM endpoint",
     });
@@ -687,16 +696,17 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       this.endpointUrl,
       { label: "local LLM endpoint" },
     );
+    this.#descriptorFile = options.descriptorFile?.trim() || undefined;
     this.#urlSource = resolveCompanionUrlSource({
       explicitSource: options.urlSource,
       hasExplicitUrlOverride: options.hasExplicitUrlOverride,
       hadEndpointOption: options.endpointUrl !== undefined,
       configuredCompletionUrl: this.#configuredCompletionUrl,
+      descriptorFile: this.#descriptorFile,
       env,
     });
     this.#model = options.model;
     this.#explicitApiKey = normalizeOptionalSecretOrId(options.apiKey);
-    this.#descriptorFile = options.descriptorFile?.trim() || undefined;
     this.#env = env;
     this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.#timeoutMs = options.timeoutMs ?? 20_000;
@@ -859,7 +869,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     }
   }
 
-  #readDescriptorState(): CompanionOmlxDescriptorState {
+  #readDescriptorState(forceRevalidate = false): CompanionOmlxDescriptorState {
     const descPath = resolveEnvDescriptorPath(this.#descriptorFile, this.#env);
     if (!descPath) {
       if (this.#descriptorCache !== null) {
@@ -907,7 +917,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
           readCompanionKeyFileIdentity(cached.apiKeyFile),
           cached.apiKeyFileIdentity,
         );
-      if (keyFileUnchanged && withinRefreshWindow) {
+      if (keyFileUnchanged && withinRefreshWindow && !forceRevalidate) {
         return cached.state;
       }
       if (keyFileUnchanged && cached.raw !== undefined) {
@@ -932,14 +942,14 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     }
   }
 
-  #resolveRuntimeTarget(): {
+  #resolveRuntimeTarget(forceRevalidate = false): {
     readonly completionUrl: string;
     readonly apiKey?: string;
     readonly descriptorChatModel?: string;
     readonly descriptorGeneration: number;
   } {
     const configuredCompletionUrl = this.#configuredCompletionUrl;
-    const descriptorState = this.#readDescriptorState();
+    const descriptorState = this.#readDescriptorState(forceRevalidate);
     const descriptorGeneration = this.#descriptorGeneration;
     const usesManagedTarget = this.#urlSource === "managed";
 
@@ -1010,6 +1020,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     ) {
       return this.#discoveredModels.models;
     }
+    this.#resolveRuntimeTarget(true);
     const modelsUrl = normalizeLoopbackModelsUrl(completionUrl, {
       label: "local LLM models endpoint",
     });
@@ -1045,14 +1056,19 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
             .map((entry) => entry.id.trim())
             .filter((id) => id.length > 0 && !hasControlChars(id));
           if (models.length > 0) {
-            if (this.#descriptorGeneration === descriptorGeneration) {
-              this.#discoveredModels = {
-                generation: descriptorGeneration,
-                endpointUrl: completionUrl,
-                models,
-                expiresAtMs: nowMs + this.#modelsCacheTtlMs,
-              };
+            const liveState = this.#readDescriptorState(true);
+            if (
+              liveState.kind === "non_chat_provider" ||
+              this.#descriptorGeneration !== descriptorGeneration
+            ) {
+              return [];
             }
+            this.#discoveredModels = {
+              generation: descriptorGeneration,
+              endpointUrl: completionUrl,
+              models,
+              expiresAtMs: nowMs + this.#modelsCacheTtlMs,
+            };
             return models;
           }
         }
@@ -1060,7 +1076,8 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     } catch (error) {
       if (
         error instanceof VoiceCompanionError &&
-        error.code === "privacy_non_loopback_endpoint"
+        (error.code === "privacy_non_loopback_endpoint" ||
+          (error.code === "local_llm_failed" && error.statusCode === 503))
       ) {
         throw error;
       }
@@ -1141,15 +1158,34 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     readonly maxTokens?: number;
     readonly signal?: AbortSignal;
   }): Promise<string> {
-    const { completionUrl, apiKey, descriptorChatModel, descriptorGeneration } =
-      this.#resolveRuntimeTarget();
-    const { modelId, autoDiscovered } = await this.#resolveModelId(
-      completionUrl,
-      apiKey,
-      descriptorChatModel,
-      descriptorGeneration,
+    let target = this.#resolveRuntimeTarget(false);
+    let resolved = await this.#resolveModelId(
+      target.completionUrl,
+      target.apiKey,
+      target.descriptorChatModel,
+      target.descriptorGeneration,
       input.signal,
     );
+
+    const postDiscoveryTarget = this.#resolveRuntimeTarget(true);
+    if (
+      postDiscoveryTarget.descriptorGeneration !== target.descriptorGeneration
+    ) {
+      target = postDiscoveryTarget;
+      resolved = await this.#resolveModelId(
+        target.completionUrl,
+        target.apiKey,
+        target.descriptorChatModel,
+        target.descriptorGeneration,
+        input.signal,
+      );
+      target = this.#resolveRuntimeTarget(true);
+    } else {
+      target = postDiscoveryTarget;
+    }
+
+    const { completionUrl, apiKey } = target;
+    const { modelId, autoDiscovered } = resolved;
 
     const headers: Record<string, string> = {
       "content-type": "application/json",

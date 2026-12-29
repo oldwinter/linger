@@ -1,4 +1,4 @@
-import { authorizationLink } from "./index.js";
+import { authorizationLink, classifyOmlxDescriptorProvider } from "./index.js";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -215,4 +215,58 @@ it("limits browser authorization to external secure names", () => {
   expect(authorizationLink("https://login.example.org/start")?.host).toBe(
     "login.example.org",
   );
+});
+
+describe("classifyOmlxDescriptorProvider", () => {
+  it("accepts omitted, omlx, and mlx chat providers while rejecting whitespace-only and non-string values", () => {
+    for (const chatProvider of [
+      undefined,
+      "omlx",
+      "  oMLX \n",
+      "omlx-managed",
+      "localmodels-lib-omlx-qwen",
+      "mlx",
+      "  MLX \t",
+      "mlx-lm",
+      "mlx_lm",
+      "localmodels-lib-mlx-qwen",
+    ]) {
+      expect(classifyOmlxDescriptorProvider(chatProvider)).toEqual({
+        kind: "omlx",
+      });
+    }
+
+    for (const [nonChat, expected] of [
+      ["onnx-runtime", "onnx-runtime"],
+      ["  ONNX-RUNTIME \n", "onnx-runtime"],
+      ["mlx-audio", "mlx-audio"],
+      ["mlx-video", "mlx-video"],
+      ["sherpa-onnx", "sherpa-onnx"],
+    ] as const) {
+      expect(classifyOmlxDescriptorProvider(nonChat)).toEqual({
+        kind: "non_chat_provider",
+        provider: expected,
+      });
+    }
+
+    for (const invalid of [
+      "",
+      "   ",
+      "\t\r\n",
+      null,
+      false,
+      true,
+      0,
+      42,
+      [],
+      { id: "omlx" },
+      "omlx\u0000",
+      "\u0007",
+      "\u000bomlx",
+    ] as const) {
+      expect(classifyOmlxDescriptorProvider(invalid)).toEqual({
+        kind: "invalid",
+      });
+    }
+  });
 });

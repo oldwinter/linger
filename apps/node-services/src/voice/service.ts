@@ -115,6 +115,7 @@ export function resolveCompanionLocalLlmEnv(
 
   const explicitCandidates = [
     env.VOICE_LOCAL_LLM_URL?.trim(),
+    env.LOCAL_AI_LAB_LLM_URL?.trim(),
     env.LINGER_LOCAL_INFERENCE_URL?.trim(),
     env.OMLX_BASE_URL?.trim(),
   ];
@@ -124,6 +125,9 @@ export function resolveCompanionLocalLlmEnv(
       const normalized =
         normalizeLoopbackChatCompletionsUrl(candidate).toString();
       result.VOICE_LOCAL_LLM_URL = normalized;
+      if (env.LOCAL_AI_LAB_LLM_URL !== undefined) {
+        result.LOCAL_AI_LAB_LLM_URL = "";
+      }
       if (env.LINGER_LOCAL_INFERENCE_URL !== undefined) {
         result.LINGER_LOCAL_INFERENCE_URL = "";
       }
@@ -137,6 +141,9 @@ export function resolveCompanionLocalLlmEnv(
   }
 
   if (descriptorFile) {
+    if (env.LOCAL_AI_LAB_LLM_URL !== undefined) {
+      result.LOCAL_AI_LAB_LLM_URL = "";
+    }
     if (env.LINGER_LOCAL_INFERENCE_URL !== undefined) {
       result.LINGER_LOCAL_INFERENCE_URL = "";
     }
@@ -162,6 +169,18 @@ export function resolveCompanionLocalLlmEnv(
     // so HttpLoopbackLlmClient stays wired without hitting the retrieval proxy.
     result.VOICE_LOCAL_LLM_URL = DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
     result.OMLX_BASE_URL = DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
+    return result;
+  }
+
+  for (const invalidInheritedKey of [
+    "VOICE_LOCAL_LLM_URL",
+    "LOCAL_AI_LAB_LLM_URL",
+    "LINGER_LOCAL_INFERENCE_URL",
+    "OMLX_BASE_URL",
+  ] as const) {
+    if (env[invalidInheritedKey]?.trim()) {
+      result[invalidInheritedKey] = "";
+    }
   }
 
   return result;

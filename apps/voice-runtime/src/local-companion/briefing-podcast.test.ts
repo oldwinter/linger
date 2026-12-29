@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
+import * as serviceKit from "@linger/service-kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { loadCompanionConfig } from "../config.js";
@@ -1008,24 +1009,33 @@ describe("BriefingPodcastProducer", () => {
     );
   });
 
-  it("rejects null and all non-string provider values with zero keyfile accesses and revalidates ONNX takeover inside the 5s window", async () => {
-    for (const omittedOrLegacy of [
+  it("rejects whitespace-only, null, and all non-string provider values with zero keyfile accesses, accepts mlx, and revalidates ONNX takeover inside 5s and mid-discovery", async () => {
+    expect(classifyOmlxDescriptorProvider).toBe(
+      Reflect.get(serviceKit, "classifyOmlxDescriptorProvider"),
+    );
+    for (const omittedOrChat of [
       undefined,
-      "",
-      "   ",
-      "\t\r\n",
       "omlx",
       "  oMLX ",
       "omlx-local",
       "localmodels-lib-omlx-qwen",
+      "mlx",
+      "  MLX \n",
+      "mlx-lm",
+      "mlx_lm",
+      "localmodels-lib-mlx-qwen",
     ]) {
-      expect(classifyOmlxDescriptorProvider(omittedOrLegacy)).toEqual({
+      expect(classifyOmlxDescriptorProvider(omittedOrChat)).toEqual({
         kind: "omlx",
       });
     }
     expect(classifyOmlxDescriptorProvider("onnx-runtime")).toEqual({
       kind: "non_chat_provider",
       provider: "onnx-runtime",
+    });
+    expect(classifyOmlxDescriptorProvider("mlx-audio")).toEqual({
+      kind: "non_chat_provider",
+      provider: "mlx-audio",
     });
 
     const dir = await makeTempDir();
@@ -1089,6 +1099,9 @@ describe("BriefingPodcastProducer", () => {
       now: () => nowMs,
     });
     for (const badProvider of [
+      "",
+      "   ",
+      "\t\r\n",
       null,
       false,
       true,
@@ -1098,6 +1111,7 @@ describe("BriefingPodcastProducer", () => {
       { id: "omlx" },
       "omlx\u0000",
       "\u0007",
+      "\u000bomlx",
     ]) {
       expect(classifyOmlxDescriptorProvider(badProvider)).toEqual({
         kind: "invalid",
@@ -1207,6 +1221,121 @@ describe("BriefingPodcastProducer", () => {
       "GET http://127.0.0.1:8000/v1/models",
       "POST http://127.0.0.1:8000/v1/chat/completions",
     ]);
+  });
+
+  it("aborts outbound POST when ONNX takes over during in-flight /v1/models discovery and accepts provider=mlx", async () => {
+    const dir = await makeTempDir();
+    const missingDescPath = path.join(dir, "briefing-race.json");
+    const onnxKeyB = path.join(dir, "briefing-race-onnx.key");
+    writeFileSync(onnxKeyB, "briefing-race-onnx-secret\n", { mode: 0o600 });
+
+    let nowMs = 0;
+    let servedModel = "mlx-community/Qwen3-4B-4bit";
+    const seen: Array<{
+      readonly method: string;
+      readonly url: string;
+      readonly auth: string | null;
+      readonly model?: string;
+    }> = [];
+    const mockFetch: typeof fetch = vi.fn(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const auth = new Headers(init?.headers).get("authorization");
+      const rawBody = typeof init?.body === "string" ? init.body : undefined;
+      const parsedBody = rawBody
+        ? (JSON.parse(rawBody) as { model?: string })
+        : undefined;
+      seen.push({
+        method,
+        url,
+        auth,
+        ...(parsedBody?.model ? { model: parsedBody.model } : {}),
+      });
+      if (method === "GET" && url.endsWith("/v1/models")) {
+        return Response.json({ data: [{ id: servedModel }] });
+      }
+      return Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({ model: parsedBody?.model ?? "ok" }),
+            },
+          },
+        ],
+      });
+    });
+
+    // 1. ONNX takeover during in-flight GET /v1/models aborts outbound POST with 0 keyfile reads.
+    atomicWriteJson(missingDescPath, {
+      version: 1,
+      provider: "omlx",
+      base_url: "http://127.0.0.1:8000",
+      api_key: "omlx-briefing-race-key",
+    });
+    const raceClient = new HttpLoopbackLlmClient({
+      endpointUrl: "http://127.0.0.1:8000",
+      model: "default",
+      descriptorFile: missingDescPath,
+      env: {},
+      fetchImpl: async (input, init) => {
+        const res = await mockFetch(input, init);
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url.endsWith("/v1/models")) {
+          atomicWriteJson(missingDescPath, {
+            version: 1,
+            provider: "onnx-runtime",
+            base_url: "http://127.0.0.1:8000",
+            api_key_file: onnxKeyB,
+          });
+        }
+        return res;
+      },
+      now: () => nowMs,
+    });
+    fsAccessCounts.reset();
+    await expect(
+      raceClient.completeJson({ systemPrompt: "sys", userPrompt: "usr" }),
+    ).rejects.toThrowError(
+      expect.objectContaining({ code: "local_llm_failed" }),
+    );
+    expect(seen.filter((r) => r.method === "POST")).toHaveLength(0);
+    expect(fsAccessCounts.statCount(onnxKeyB)).toBe(0);
+    expect(fsAccessCounts.readCount(onnxKeyB)).toBe(0);
+
+    // 2. provider="  MLX " succeeds end-to-end.
+    nowMs += 6_000;
+    servedModel = "mlx-community/Qwen3-4B-4bit";
+    atomicWriteJson(missingDescPath, {
+      version: 1,
+      provider: "  MLX ",
+      base_url: "http://127.0.0.1:8000",
+      api_key: "mlx-briefing-8000-key",
+    });
+    const windowClient = new HttpLoopbackLlmClient({
+      endpointUrl: "http://127.0.0.1:8000",
+      model: "default",
+      descriptorFile: missingDescPath,
+      env: {},
+      fetchImpl: mockFetch,
+      now: () => nowMs,
+    });
+    seen.length = 0;
+    const mlxOut = await windowClient.completeJson({
+      systemPrompt: "sys",
+      userPrompt: "usr",
+    });
+    expect(mlxOut).toContain("mlx-community/Qwen3-4B-4bit");
   });
 
   it("preserves managed vs explicit URL provenance across cold ONNX switches, oMLX port migrations, and explicit :8000 overrides", async () => {
@@ -1432,6 +1561,64 @@ describe("BriefingPodcastProducer", () => {
     expect(seen).toHaveLength(0);
     expect(fsAccessCounts.statCount(onnxKeyFile)).toBe(0);
     expect(fsAccessCounts.readCount(onnxKeyFile)).toBe(0);
+
+    // 4. LOCAL_AI_LAB_LLM_URL=:8000 and raw user VOICE_LOCAL_LLM_URL=:8000 + OMLX_BASE_URL=:8000 preserve explicit provenance across cold ONNX :41234, while non-loopback OMLX_BASE_URL=http://192.168.1.50:8000 keeps managed default :8000 provenance.
+    nowMs += 1_000;
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "onnx-runtime",
+      base_url: "http://127.0.0.1:41234",
+      api_key_file: onnxKeyFile,
+    });
+    for (const explicitEnv of [
+      {
+        LOCAL_AI_LAB_LLM_URL: "http://127.0.0.1:8000",
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      },
+      {
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000",
+        OMLX_BASE_URL: "http://127.0.0.1:8000",
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      },
+    ] as const) {
+      seen.length = 0;
+      const client = new HttpLoopbackLlmClient({
+        model: "pinned-8000",
+        env: explicitEnv,
+        fetchImpl: mockFetch,
+        now: () => nowMs,
+      });
+      await client.completeJson({ systemPrompt: "sys", userPrompt: "usr" });
+      expect(seen).toEqual([
+        {
+          method: "POST",
+          url: "http://127.0.0.1:8000/v1/chat/completions",
+          auth: null,
+          model: "pinned-8000",
+        },
+      ]);
+    }
+
+    seen.length = 0;
+    const lanFallbackManagedClient = new HttpLoopbackLlmClient({
+      endpointUrl: "http://127.0.0.1:8000",
+      model: "default",
+      env: {
+        OMLX_BASE_URL: "http://192.168.1.50:8000",
+        LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      },
+      fetchImpl: mockFetch,
+      now: () => nowMs,
+    });
+    await expect(
+      lanFallbackManagedClient.completeJson({
+        systemPrompt: "sys",
+        userPrompt: "usr",
+      }),
+    ).rejects.toThrowError(
+      expect.objectContaining({ code: "local_llm_failed" }),
+    );
+    expect(seen).toHaveLength(0);
   });
 });
 

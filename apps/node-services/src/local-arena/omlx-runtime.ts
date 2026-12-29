@@ -1,7 +1,16 @@
 import { lstatSync, readFileSync } from "node:fs";
 import path from "node:path";
 
-import { isRecord } from "@linger/service-kit";
+import {
+  classifyOmlxDescriptorProvider,
+  isRecord,
+  type OmlxDescriptorProviderClassification,
+} from "@linger/service-kit";
+
+export {
+  classifyOmlxDescriptorProvider,
+  type OmlxDescriptorProviderClassification,
+};
 
 const MAX_OMLX_DESCRIPTOR_BYTES = 64 * 1024;
 const MAX_OMLX_API_KEY_FILE_BYTES = 4 * 1024;
@@ -194,43 +203,6 @@ function resolveEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
     }
   }
   return undefined;
-}
-
-export type OmlxDescriptorProviderClassification =
-  | { readonly kind: "omlx" }
-  | { readonly kind: "non_chat_provider"; readonly provider: string }
-  | { readonly kind: "invalid" };
-
-/**
- * Classifies the `provider` field of a v1 `omlx-runtime.json` descriptor.
- * Reserves the legacy oMLX default strictly for omitted or whitespace-only
- * strings; rejects `null`, non-string values, and control characters.
- */
-export function classifyOmlxDescriptorProvider(
-  rawProvider: unknown,
-): OmlxDescriptorProviderClassification {
-  if (rawProvider === undefined) {
-    return { kind: "omlx" };
-  }
-  if (typeof rawProvider !== "string") {
-    return { kind: "invalid" };
-  }
-  const trimmed = rawProvider.trim();
-  if (trimmed.length === 0) {
-    return { kind: "omlx" };
-  }
-  if (hasControlChars(trimmed)) {
-    return { kind: "invalid" };
-  }
-  const normalized = trimmed.toLowerCase();
-  if (
-    normalized === "omlx" ||
-    normalized.startsWith("omlx-") ||
-    normalized.startsWith("localmodels-lib-omlx")
-  ) {
-    return { kind: "omlx" };
-  }
-  return { kind: "non_chat_provider", provider: normalized };
 }
 
 interface KeyFileStatIdentity {
@@ -470,7 +442,10 @@ export class ArenaOmlxDescriptorCache {
     return this.#generation;
   }
 
-  readState(descriptorPath: string | undefined): LocalArenaOmlxDescriptorState {
+  readState(
+    descriptorPath: string | undefined,
+    options?: { readonly forceRevalidate?: boolean },
+  ): LocalArenaOmlxDescriptorState {
     const trimmed = descriptorPath?.trim() ?? "";
     if (!trimmed || hasControlChars(trimmed)) {
       if (this.#lastPath !== "" || this.#state.kind !== "absent") {
@@ -529,7 +504,11 @@ export class ArenaOmlxDescriptorCache {
           readKeyFileIdentity(this.#lastApiKeyFile),
           this.#lastApiKeyFileIdentity,
         );
-      if (keyFileUnchanged && withinRefreshWindow) {
+      if (
+        keyFileUnchanged &&
+        withinRefreshWindow &&
+        !options?.forceRevalidate
+      ) {
         return this.#state;
       }
       if (keyFileUnchanged && this.#lastRaw !== undefined) {
@@ -616,11 +595,49 @@ export class ArenaOmlxDescriptorCache {
   }
 }
 
+function hasValidLoopbackEnvUrlOverride(
+  env: NodeJS.ProcessEnv,
+  descriptorPath: string | undefined,
+  assertLoopback: (rawUrl: string) => URL,
+  normalizeChatUrl: (rawUrl: string) => URL,
+): boolean {
+  const voiceUrl = env.VOICE_LOCAL_LLM_URL?.trim() ?? "";
+  const labUrl = env.LOCAL_AI_LAB_LLM_URL?.trim() ?? "";
+  const inferUrl = env.LINGER_LOCAL_INFERENCE_URL?.trim() ?? "";
+  const omlxUrl = env.OMLX_BASE_URL?.trim() ?? "";
+  if (
+    Boolean(descriptorPath) &&
+    voiceUrl !== "" &&
+    omlxUrl === voiceUrl &&
+    labUrl === "" &&
+    inferUrl === ""
+  ) {
+    try {
+      if (normalizeChatUrl(voiceUrl).toString() === voiceUrl) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  for (const candidate of [labUrl, inferUrl, omlxUrl]) {
+    if (!candidate) continue;
+    try {
+      assertLoopback(candidate);
+      return true;
+    } catch {
+      // Ignore non-loopback or malformed env candidates and continue.
+    }
+  }
+  return false;
+}
+
 export function resolveLoopbackOmlxTarget(options: {
   readonly configuredUrl: URL;
   readonly defaultUrl: string;
   readonly urlSource?: "managed" | "explicit";
   readonly hasExplicitUrlOverride?: boolean;
+  readonly forceRevalidate?: boolean;
   readonly explicitApiKey?: string;
   readonly descriptorFile?: string;
   readonly environment?: NodeJS.ProcessEnv;
@@ -633,12 +650,15 @@ export function resolveLoopbackOmlxTarget(options: {
     descriptorFile: options.descriptorFile,
     environment: env,
   });
-  const descriptorState = options.cache.readState(descriptorPath);
+  const descriptorState = options.cache.readState(descriptorPath, {
+    forceRevalidate: options.forceRevalidate,
+  });
   const descriptorGeneration = options.cache.generation;
-  const hasEnvUrlOverride = Boolean(
-    env.LOCAL_AI_LAB_LLM_URL?.trim() ||
-    env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
-    env.OMLX_BASE_URL?.trim(),
+  const hasEnvUrlOverride = hasValidLoopbackEnvUrlOverride(
+    env,
+    descriptorPath,
+    options.assertLoopback,
+    options.normalizeChatUrl,
   );
   const isDefaultTarget =
     options.urlSource === "managed"
@@ -806,6 +826,8 @@ export class LoopbackServedModelResolver {
     readonly fetchImpl: typeof fetch;
     readonly cacheStoreHeader: string;
     readonly forceProbe?: boolean;
+    readonly beforeProbe?: () => void;
+    readonly isGenerationCurrent?: (generation: number) => boolean;
     readonly signal?: AbortSignal;
   }): Promise<string> {
     const raw = options.requestedModelId.trim();
@@ -822,6 +844,8 @@ export class LoopbackServedModelResolver {
       fetchImpl: options.fetchImpl,
       cacheStoreHeader: options.cacheStoreHeader,
       forceProbe: options.forceProbe,
+      beforeProbe: options.beforeProbe,
+      isGenerationCurrent: options.isGenerationCurrent,
       signal: options.signal,
     });
     return `${resolvedBase}${adapterSuffix}`;
@@ -836,6 +860,8 @@ export class LoopbackServedModelResolver {
     readonly fetchImpl: typeof fetch;
     readonly cacheStoreHeader: string;
     readonly forceProbe?: boolean;
+    readonly beforeProbe?: () => void;
+    readonly isGenerationCurrent?: (generation: number) => boolean;
     readonly signal?: AbortSignal;
   }): Promise<string> {
     const candidate = stripPiProviderPrefix(options.baseModelId);
@@ -870,6 +896,8 @@ export class LoopbackServedModelResolver {
       fetchImpl: options.fetchImpl,
       cacheStoreHeader: options.cacheStoreHeader,
       forceRefresh: options.forceProbe === true,
+      beforeProbe: options.beforeProbe,
+      isGenerationCurrent: options.isGenerationCurrent,
       signal: options.signal,
     });
     if (models.length === 0) {
@@ -896,6 +924,8 @@ export class LoopbackServedModelResolver {
     readonly fetchImpl: typeof fetch;
     readonly cacheStoreHeader: string;
     readonly forceRefresh: boolean;
+    readonly beforeProbe?: () => void;
+    readonly isGenerationCurrent?: (generation: number) => boolean;
     readonly signal?: AbortSignal;
   }): Promise<readonly string[]> {
     const modelsUrl = buildLoopbackModelsListUrl(options.endpointUrl);
@@ -911,6 +941,8 @@ export class LoopbackServedModelResolver {
         return cached.models;
       }
     }
+
+    options.beforeProbe?.();
 
     const headers: Record<string, string> = {
       accept: "application/json",
@@ -946,6 +978,12 @@ export class LoopbackServedModelResolver {
       }
       const parsed = JSON.parse(text) as unknown;
       const models = extractModelIdsFromList(parsed);
+      const stillCurrent = options.isGenerationCurrent
+        ? options.isGenerationCurrent(options.descriptorGeneration)
+        : true;
+      if (!stillCurrent) {
+        return [];
+      }
       if (models.length > 0) {
         for (const [existingKey, existingEntry] of this.#cache.entries()) {
           if (existingEntry.generation < options.descriptorGeneration) {
@@ -959,7 +997,13 @@ export class LoopbackServedModelResolver {
         });
       }
       return models;
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.name === "LocalChatRuntimeUnavailableError"
+      ) {
+        throw error;
+      }
       return [];
     }
   }

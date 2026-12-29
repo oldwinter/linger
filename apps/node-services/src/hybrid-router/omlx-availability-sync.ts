@@ -46,6 +46,10 @@ export interface OmlxAvailabilitySyncOptions {
   readonly runtimeBridge: HybridRouterRuntimeBridge;
   /** Optional configured loopback chat/base URL (defaults to oMLX `:8000`). */
   readonly loopbackLlmUrl?: string;
+  /** Explicit URL provenance override (`"managed"` follows `omlx-runtime.json`; `"explicit"` pins the configured URL). */
+  readonly urlSource?: "managed" | "explicit";
+  /** Marks `loopbackLlmUrl` as an explicit user-selected endpoint even when it targets default port `:8000`. */
+  readonly hasExplicitUrlOverride?: boolean;
   /** Optional explicit path to `omlx-runtime.json`. */
   readonly descriptorFile?: string;
   /** Optional environment override for descriptor and API key resolution. */
@@ -530,6 +534,7 @@ export async function probeLoopbackOmlxAvailability(options: {
   readonly descriptorChatModel?: string;
   readonly fetchImpl?: typeof fetch;
   readonly probeTimeoutMs?: number;
+  readonly shouldContinue?: () => boolean;
   readonly signal?: AbortSignal;
 }): Promise<ProbedOmlxAvailability> {
   const offline: ProbedOmlxAvailability = {
@@ -569,6 +574,9 @@ export async function probeLoopbackOmlxAvailability(options: {
         );
       let activeBytes = Math.max(decoded.poolUsedBytes, sumLoadedBytes);
       if (selected && activeBytes === 0) {
+        if (options.shouldContinue && !options.shouldContinue()) {
+          return offline;
+        }
         // Enrich memory usage from /api/status if /v1/models/status omitted byte counts.
         const apiStatusRes = await fetchLoopbackStatusJson({
           url: `${root}/api/status`,
@@ -605,6 +613,10 @@ export async function probeLoopbackOmlxAvailability(options: {
       };
     }
   } else if (statusRes.outcome === "unreachable") {
+    return offline;
+  }
+
+  if (options.shouldContinue && !options.shouldContinue()) {
     return offline;
   }
 
@@ -649,6 +661,10 @@ export async function probeLoopbackOmlxAvailability(options: {
     return offline;
   }
 
+  if (options.shouldContinue && !options.shouldContinue()) {
+    return offline;
+  }
+
   // 3. Legacy fallback: /v1/models (OpenAI-compatible model catalog).
   const legacyRes = await fetchLoopbackStatusJson({
     url: `${root}/v1/models`,
@@ -683,6 +699,42 @@ export async function probeLoopbackOmlxAvailability(options: {
   };
 }
 
+function resolveSyncEndpointConfig(
+  options: OmlxAvailabilitySyncOptions,
+  env: NodeJS.ProcessEnv,
+): {
+  readonly configuredUrl: URL;
+  readonly hasExplicitUrlOverride: boolean;
+} {
+  const explicitOption = options.loopbackLlmUrl?.trim();
+  if (explicitOption) {
+    return {
+      configuredUrl: normalizeLoopbackChatCompletionsUrl(explicitOption),
+      hasExplicitUrlOverride: options.hasExplicitUrlOverride ?? true,
+    };
+  }
+  for (const candidate of [
+    env.LOCAL_AI_LAB_LLM_URL?.trim(),
+    env.LINGER_LOCAL_INFERENCE_URL?.trim(),
+    env.OMLX_BASE_URL?.trim(),
+  ]) {
+    if (!candidate) continue;
+    try {
+      return {
+        configuredUrl: normalizeLoopbackChatCompletionsUrl(candidate),
+        hasExplicitUrlOverride: options.hasExplicitUrlOverride ?? true,
+      };
+    } catch {
+      // Ignore non-loopback env values and continue fallback chain.
+    }
+  }
+  return {
+    configuredUrl: normalizeLoopbackChatCompletionsUrl(
+      DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+    ),
+    hasExplicitUrlOverride: options.hasExplicitUrlOverride ?? false,
+  };
+}
 /**
  * Periodically synchronizes live loopback oMLX model residency and memory
  * footprint into `HybridRouterRuntimeBridge` (keeping Hybrid Router and the
@@ -713,15 +765,10 @@ export function startOmlxAvailabilitySync(
       component: "omlx-availability-sync",
     });
 
-  const explicitRawUrl =
-    options.loopbackLlmUrl?.trim() ||
-    env.LOCAL_AI_LAB_LLM_URL?.trim() ||
-    env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
-    env.OMLX_BASE_URL?.trim();
-  const configuredRawUrl =
-    explicitRawUrl || DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
-  const configuredUrl = normalizeLoopbackChatCompletionsUrl(configuredRawUrl);
-  const hasExplicitUrlOverride = Boolean(explicitRawUrl);
+  const { configuredUrl, hasExplicitUrlOverride } = resolveSyncEndpointConfig(
+    options,
+    env,
+  );
 
   const descriptorCache = new ArenaOmlxDescriptorCache({
     assertLoopback: assertLoopbackUrl,
@@ -732,10 +779,109 @@ export function startOmlxAvailabilitySync(
   const stopController = new AbortController();
   let stopped = false;
   let hasSyncedOnce = false;
-  let retrievalBytes = 0;
+  const initialAvailability = options.runtimeBridge.getAvailability();
+  let retrievalBytes = initialAvailability.activeLocalModelBytes;
+  let hasExternalRetrievalBytes = retrievalBytes > 0;
   let lastPublishedBytes: number | undefined;
+  let isInternalBridgeWrite = false;
   let inFlight: Promise<LocalRuntimeAvailabilitySnapshot> | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
+
+  const hadOwnUpdateMethod = Object.hasOwn(
+    options.runtimeBridge,
+    "updateAvailability",
+  );
+  const rawUpdateMethod = options.runtimeBridge.updateAvailability;
+  const boundOriginalUpdate = rawUpdateMethod.bind(options.runtimeBridge);
+  const wrappedUpdateAvailability: HybridRouterRuntimeBridge["updateAvailability"] =
+    (patch) => {
+      const snapshot = boundOriginalUpdate(patch);
+      if (!isInternalBridgeWrite && patch.activeLocalModelBytes !== undefined) {
+        retrievalBytes = snapshot.activeLocalModelBytes;
+        hasExternalRetrievalBytes = true;
+      }
+      return snapshot;
+    };
+  let installedBridgeWrapper = false;
+  try {
+    options.runtimeBridge.updateAvailability = wrappedUpdateAvailability;
+    installedBridgeWrapper = true;
+  } catch {
+    installedBridgeWrapper = false;
+  }
+
+  const restoreBridgeUpdateMethod = (): void => {
+    if (!installedBridgeWrapper) return;
+    installedBridgeWrapper = false;
+    try {
+      if (
+        options.runtimeBridge.updateAvailability === wrappedUpdateAvailability
+      ) {
+        if (hadOwnUpdateMethod) {
+          options.runtimeBridge.updateAvailability = rawUpdateMethod;
+        } else {
+          Reflect.deleteProperty(options.runtimeBridge, "updateAvailability");
+        }
+      }
+    } catch {
+      // Non-configurable bridge stubs leave their method intact.
+    }
+  };
+
+  const publishInternalAvailability = (
+    patch: Parameters<HybridRouterRuntimeBridge["updateAvailability"]>[0],
+  ): LocalRuntimeAvailabilitySnapshot => {
+    isInternalBridgeWrite = true;
+    try {
+      return boundOriginalUpdate(patch);
+    } finally {
+      isInternalBridgeWrite = false;
+    }
+  };
+
+  const readCurrentTarget = (forceRevalidate: boolean) =>
+    resolveLoopbackOmlxTarget({
+      configuredUrl,
+      defaultUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+      urlSource: options.urlSource,
+      hasExplicitUrlOverride,
+      forceRevalidate,
+      descriptorFile: options.descriptorFile,
+      environment: env,
+      cache: descriptorCache,
+      assertLoopback: assertLoopbackUrl,
+      normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
+    });
+
+  const publishNonChatSnapshot = (): LocalRuntimeAvailabilitySnapshot => {
+    const current = options.runtimeBridge.getAvailability();
+    if (!hasExternalRetrievalBytes && current.activeLocalModelBytes > 0) {
+      retrievalBytes = current.activeLocalModelBytes;
+      hasExternalRetrievalBytes = true;
+    }
+    const nextBytes = hasExternalRetrievalBytes
+      ? retrievalBytes
+      : current.activeLocalModelBytes;
+    const changed =
+      !hasSyncedOnce ||
+      current.localModelAvailable !== false ||
+      current.activeLocalModelId !== null ||
+      current.activeLocalModelBytes !== nextBytes;
+    hasSyncedOnce = true;
+    if (!changed) {
+      lastPublishedBytes = current.activeLocalModelBytes;
+      return current;
+    }
+    // Retrieval fallback proxies hold their own resident weights; clear
+    // chat availability without zeroing activeLocalModelBytes.
+    const updated = publishInternalAvailability({
+      localModelAvailable: false,
+      activeLocalModelId: null,
+      activeLocalModelBytes: nextBytes,
+    });
+    lastPublishedBytes = updated.activeLocalModelBytes;
+    return updated;
+  };
 
   const syncNow = (): Promise<LocalRuntimeAvailabilitySnapshot> => {
     if (stopped || stopController.signal.aborted) {
@@ -745,62 +891,27 @@ export function startOmlxAvailabilitySync(
 
     const run = (async (): Promise<LocalRuntimeAvailabilitySnapshot> => {
       try {
-        const target = resolveLoopbackOmlxTarget({
-          configuredUrl,
-          defaultUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
-          hasExplicitUrlOverride,
-          descriptorFile: options.descriptorFile,
-          environment: env,
-          cache: descriptorCache,
-          assertLoopback: assertLoopbackUrl,
-          normalizeChatUrl: normalizeLoopbackChatCompletionsUrl,
-        });
+        const target = readCurrentTarget(false);
         const beforeProbe = options.runtimeBridge.getAvailability();
         if (target.descriptorState.kind === "non_chat_provider") {
           if (
-            lastPublishedBytes === undefined ||
-            beforeProbe.activeLocalModelBytes !== lastPublishedBytes
+            !installedBridgeWrapper &&
+            (lastPublishedBytes === undefined
+              ? beforeProbe.activeLocalModelBytes > 0
+              : beforeProbe.activeLocalModelBytes !== lastPublishedBytes)
           ) {
             retrievalBytes = beforeProbe.activeLocalModelBytes;
+            hasExternalRetrievalBytes = true;
           }
         } else {
           retrievalBytes = 0;
+          hasExternalRetrievalBytes = false;
         }
         if (target.nonChatDescriptorProvider) {
           if (stopped || stopController.signal.aborted) {
             return options.runtimeBridge.getAvailability();
           }
-          const current = options.runtimeBridge.getAvailability();
-          if (
-            current.activeLocalModelBytes !== beforeProbe.activeLocalModelBytes
-          ) {
-            retrievalBytes = current.activeLocalModelBytes;
-          }
-          const nextBytes = Math.max(
-            current.activeLocalModelBytes,
-            retrievalBytes,
-          );
-          const changed =
-            !hasSyncedOnce ||
-            current.localModelAvailable !== false ||
-            current.activeLocalModelId !== null ||
-            current.activeLocalModelBytes !== nextBytes;
-          hasSyncedOnce = true;
-          if (!changed) {
-            lastPublishedBytes = current.activeLocalModelBytes;
-            retrievalBytes = current.activeLocalModelBytes;
-            return current;
-          }
-          // Retrieval fallback proxies hold their own resident weights; clear
-          // chat availability without zeroing activeLocalModelBytes.
-          const updated = options.runtimeBridge.updateAvailability({
-            localModelAvailable: false,
-            activeLocalModelId: null,
-            activeLocalModelBytes: nextBytes,
-          });
-          lastPublishedBytes = updated.activeLocalModelBytes;
-          retrievalBytes = updated.activeLocalModelBytes;
-          return updated;
+          return publishNonChatSnapshot();
         }
         const baseRootUrl = normalizeLoopbackRootUrl(target.endpointUrl);
         const probed = await probeLoopbackOmlxAvailability({
@@ -809,6 +920,13 @@ export function startOmlxAvailabilitySync(
           descriptorChatModel: target.chatModel,
           fetchImpl,
           probeTimeoutMs,
+          shouldContinue: () => {
+            const live = readCurrentTarget(true);
+            return (
+              !live.nonChatDescriptorProvider &&
+              live.descriptorGeneration === target.descriptorGeneration
+            );
+          },
           signal: stopController.signal,
         });
 
@@ -816,18 +934,28 @@ export function startOmlxAvailabilitySync(
           return options.runtimeBridge.getAvailability();
         }
 
+        const postProbeTarget = readCurrentTarget(true);
+        if (postProbeTarget.nonChatDescriptorProvider) {
+          return publishNonChatSnapshot();
+        }
+
         const current = options.runtimeBridge.getAvailability();
         if (
-          target.descriptorState.kind === "non_chat_provider" &&
+          !installedBridgeWrapper &&
+          postProbeTarget.descriptorState.kind === "non_chat_provider" &&
           current.activeLocalModelBytes !== beforeProbe.activeLocalModelBytes
         ) {
           retrievalBytes = current.activeLocalModelBytes;
+          hasExternalRetrievalBytes = true;
         }
+        const preservedRetrievalBytes = hasExternalRetrievalBytes
+          ? retrievalBytes
+          : 0;
         const effectiveBytes =
-          target.descriptorState.kind === "non_chat_provider"
+          postProbeTarget.descriptorState.kind === "non_chat_provider"
             ? Math.min(
                 MAX_REPORTED_MODEL_BYTES,
-                probed.activeLocalModelBytes + retrievalBytes,
+                probed.activeLocalModelBytes + preservedRetrievalBytes,
               )
             : probed.activeLocalModelBytes;
         const changed =
@@ -841,7 +969,7 @@ export function startOmlxAvailabilitySync(
           lastPublishedBytes = current.activeLocalModelBytes;
           return current;
         }
-        const updated = options.runtimeBridge.updateAvailability({
+        const updated = publishInternalAvailability({
           localModelAvailable: probed.localModelAvailable,
           activeLocalModelId: probed.activeLocalModelId,
           activeLocalModelBytes: effectiveBytes,
@@ -868,6 +996,7 @@ export function startOmlxAvailabilitySync(
   const stop = async (): Promise<void> => {
     if (stopped) {
       await inFlight?.catch(() => undefined);
+      restoreBridgeUpdateMethod();
       return;
     }
     stopped = true;
@@ -880,6 +1009,7 @@ export function startOmlxAvailabilitySync(
       stopController.abort(new Error("oMLX availability sync stopped"));
     }
     await inFlight?.catch(() => undefined);
+    restoreBridgeUpdateMethod();
   };
 
   const onParentAbort = (): void => {

@@ -172,6 +172,10 @@ export async function mountLocalAiLabRoutes(
       loopbackLlmUrl: options.loopbackLlmUrl,
       environment: env,
     }),
+    ...(options.loopbackLlmUrl
+      ? { loopbackLlmUrl: options.loopbackLlmUrl }
+      : {}),
+    ...(options.omlxFetchImpl ? { fetchImpl: options.omlxFetchImpl } : {}),
     environment: env,
   });
 
