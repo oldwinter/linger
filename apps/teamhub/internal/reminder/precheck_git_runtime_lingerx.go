@@ -219,6 +219,49 @@ func collectGitFollowPositiveEndpoints(leadRevs []string) []string {
 	return endpoints
 }
 
+func inspectGitFollowPathAtEndpoint(
+	runCtx, parentCtx context.Context,
+	execPath, ep, repoRelSlash string,
+	env []string,
+	topLevel string,
+) (present, regularBlob, timedOut, canceled bool) {
+	probeArgs := []string{"ls-tree", "-z", ep, "--", repoRelSlash}
+	cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
+	cmd.Dir, cmd.Env = topLevel, env
+	out := &limitedPrecheckBuffer{limit: 16 << 10}
+	code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
+	if to || canc {
+		return false, false, to, canc
+	}
+	if execErr != nil || code != 0 || out.Truncated() {
+		return true, false, false, false
+	}
+	rawOut := out.Bytes()
+	if len(rawOut) == 0 {
+		return false, false, false, false
+	}
+	if rawOut[len(rawOut)-1] != '\x00' {
+		return true, false, false, false
+	}
+	records := bytes.Split(rawOut[:len(rawOut)-1], []byte{0})
+	if len(records) != 1 {
+		return true, false, false, false
+	}
+	meta, entryPath, hasTab := strings.Cut(string(records[0]), "\t")
+	if !hasTab || entryPath != repoRelSlash || isProtectedPrecheckPath(entryPath) {
+		return true, false, false, false
+	}
+	fields := strings.Fields(meta)
+	if len(fields) != 3 {
+		return true, false, false, false
+	}
+	mode, objType := fields[0], fields[1]
+	if objType != "blob" || (mode != "100644" && mode != "100755") {
+		return true, false, false, false
+	}
+	return true, true, false, false
+}
+
 func verifyConfinedGitFollowAtEndpoints(
 	runCtx, parentCtx context.Context,
 	execPath string,
@@ -232,44 +275,38 @@ func verifyConfinedGitFollowAtEndpoints(
 		return false, false, false
 	}
 	foundRegularBlob := false
+	checkedHEAD := false
 	for _, ep := range endpoints {
-		probeArgs := []string{"ls-tree", "-z", ep, "--", repoRelSlash}
-		cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
-		cmd.Dir, cmd.Env = topLevel, env
-		out := &limitedPrecheckBuffer{limit: 16 << 10}
-		code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
+		if ep == "HEAD" {
+			checkedHEAD = true
+		}
+		present, regularBlob, to, canc := inspectGitFollowPathAtEndpoint(
+			runCtx, parentCtx, execPath, ep, repoRelSlash, env, topLevel,
+		)
 		if to || canc {
 			return false, to, canc
 		}
-		if execErr != nil || code != 0 || out.Truncated() {
-			return false, false, false
-		}
-		rawOut := out.Bytes()
-		if len(rawOut) == 0 {
+		if !present {
 			continue
 		}
-		if rawOut[len(rawOut)-1] != '\x00' {
-			return false, false, false
-		}
-		records := bytes.Split(rawOut[:len(rawOut)-1], []byte{0})
-		if len(records) != 1 {
-			return false, false, false
-		}
-		meta, entryPath, hasTab := strings.Cut(string(records[0]), "\t")
-		if !hasTab || entryPath != repoRelSlash || isProtectedPrecheckPath(entryPath) {
-			return false, false, false
-		}
-		fields := strings.Fields(meta)
-		if len(fields) != 3 {
-			return false, false, false
-		}
-		mode, objType := fields[0], fields[1]
-		if objType != "blob" || (mode != "100644" && mode != "100755") {
+		if !regularBlob {
 			return false, false, false
 		}
 		foundRegularBlob = true
 	}
-	return foundRegularBlob, false, false
+	if foundRegularBlob {
+		return true, false, false
+	}
+	if len(leadRevs) > 0 && !checkedHEAD {
+		present, regularBlob, to, canc := inspectGitFollowPathAtEndpoint(
+			runCtx, parentCtx, execPath, "HEAD", repoRelSlash, env, topLevel,
+		)
+		if to || canc {
+			return false, to, canc
+		}
+		return present && regularBlob, false, false
+	}
+	return false, false, false
 }
 
 func verifyGitCommitRevOrRange(

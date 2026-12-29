@@ -309,6 +309,8 @@ func TestPrecheck3125R3P22GitLogFollowNoDoubleDashAndHistoricalRename(t *testing
 		{"historical_old_patch_with_dd", "git log -p --follow -- OLD.md"},
 		{"historical_old_head1_with_dd", "git log --follow HEAD~1 -- OLD.md"},
 		{"head1_existing_file_no_dd", "git log --follow HEAD~1 STILL_HERE.md"},
+		{"head1_renamed_new_no_dd", "git log --follow HEAD~1 NEW.md"},
+		{"head1_renamed_new_with_dd", "git log --follow HEAD~1 -- NEW.md"},
 		{"head_renamed_new_no_dd", "git log --follow HEAD NEW.md"},
 	}
 	for _, tc := range allowedZero {
@@ -598,6 +600,7 @@ func TestPrecheck3125R4P2GitLogFollowUnchangedRangeAtPositiveEndpoint(t *testing
 	}{
 		{"never_existed", "git log --follow HEAD~2..HEAD~1 -- NEVER_EXISTED.md && false"},
 		{"untracked_on_disk_range", "git log --follow HEAD~2..HEAD~1 -- LOCAL.md && false"},
+		{"untracked_on_disk_head1_no_dd", "git log --follow HEAD~1 LOCAL.md && false"},
 		{"untracked_on_disk_head", "git log --follow -- LOCAL.md && false"},
 		{"old_dir", "git log --follow HEAD~2..HEAD~1 -- old_dir && false"},
 		{"old_symlink", "git log --follow HEAD~2..HEAD~1 -- old_symlink && false"},

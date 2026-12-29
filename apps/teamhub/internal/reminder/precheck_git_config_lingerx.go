@@ -428,38 +428,48 @@ func classifyPureMetadataGitShortlogFlag(arg string) (pure, consumesNext bool) {
 	}
 }
 
+func parseGitShortlogWrapSegment(seg string, defaultVal int64) (int64, bool) {
+	if seg == "" {
+		return defaultVal, true
+	}
+	digits := strings.TrimPrefix(seg, "+")
+	if digits == "" || !isAllASCIIDigits(digits) {
+		return 0, false
+	}
+	parsed, err := strconv.ParseInt(seg, 10, 32)
+	if err != nil || parsed < 0 {
+		return 0, false
+	}
+	return parsed, true
+}
+
 func isValidGitShortlogWidthSpec(spec string) bool {
-	const (
-		defaultWidth   = int64(76)
-		defaultIndent1 = int64(6)
-		defaultIndent2 = int64(9)
-	)
 	if spec == "" {
 		return true
 	}
-	parts := strings.Split(spec, ",")
-	if len(parts) > 3 {
+	widthStr, rest, hasComma1 := strings.Cut(spec, ",")
+	width, ok := parseGitShortlogWrapSegment(widthStr, 76)
+	if !ok {
 		return false
 	}
-	vals := [3]int64{defaultWidth, defaultIndent1, defaultIndent2}
-	for i, part := range parts {
-		if part == "" {
-			continue
-		}
-		digits := part
-		if digits[0] == '+' {
-			digits = digits[1:]
-		}
-		if digits == "" || !isAllASCIIDigits(digits) {
+	indent1 := int64(6)
+	indent2 := int64(9)
+	if hasComma1 {
+		indent1Str, rest2, hasComma2 := strings.Cut(rest, ",")
+		indent1, ok = parseGitShortlogWrapSegment(indent1Str, 6)
+		if !ok {
 			return false
 		}
-		parsed, err := strconv.ParseInt(part, 10, 32)
-		if err != nil || parsed < 0 {
-			return false
+		if hasComma2 {
+			if strings.Contains(rest2, ",") {
+				return false
+			}
+			indent2, ok = parseGitShortlogWrapSegment(rest2, 9)
+			if !ok {
+				return false
+			}
 		}
-		vals[i] = parsed
 	}
-	width, indent1, indent2 := vals[0], vals[1], vals[2]
 	if width != 0 && (width <= indent1 || width <= indent2) {
 		return false
 	}
