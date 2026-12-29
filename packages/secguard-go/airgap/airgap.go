@@ -103,7 +103,7 @@ type closer interface {
 	CloseIdleConnections()
 }
 
-type defaultTransportGuardConfig struct {
+type transportGuardConfig struct {
 	ledger *networkactivity.Ledger
 	source string
 	kind   string
@@ -124,10 +124,26 @@ var (
 	weakTransports      = map[weak.Pointer[http.Transport]]struct{}{}
 	loopbackPool        = newLoopbackTransport()
 	defaultOnce         sync.Once
-	defaultGuardConfig  atomic.Pointer[defaultTransportGuardConfig]
+	defaultGuardConfig  atomic.Pointer[transportGuardConfig]
 	defaultGuardApplied atomic.Bool
-	defaultTransportRef *http.Transport
+	defaultTransportRef atomic.Pointer[http.Transport]
+	guardedTransportsMu sync.RWMutex
+	guardedTransports   = map[weak.Pointer[http.Transport]]*atomic.Pointer[transportGuardConfig]{}
 )
+
+func newTransportGuardConfig(ledger *networkactivity.Ledger, source, kind string) *transportGuardConfig {
+	if source == "" {
+		source = "sync"
+	}
+	if kind == "" {
+		kind = "unknown"
+	}
+	return &transportGuardConfig{
+		ledger: ledger,
+		source: source,
+		kind:   kind,
+	}
+}
 
 func newInstanceID() string {
 	var b [16]byte
@@ -147,19 +163,15 @@ func init() {
 		}
 		return CheckURL(req.URL.String()) != nil
 	})
-	defaultGuardConfig.Store(&defaultTransportGuardConfig{
-		source: "sync",
-		kind:   "unknown",
-	})
+	defaultGuardConfig.Store(newTransportGuardConfig(nil, "sync", "unknown"))
 	installDefaultTransportGuardOnInit()
 }
 
 func installDefaultTransportGuardOnInit() {
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		dt.Proxy = WrapProxy(dt.Proxy)
-		dt.DialContext = wrapDefaultTransportDialContext(dt.DialContext)
+		guardTransportFieldsOnce(dt, &defaultGuardConfig)
 		RegisterTransport(dt)
-		defaultTransportRef = dt
+		defaultTransportRef.Store(dt)
 		defaultGuardApplied.Store(true)
 	}
 }
@@ -656,12 +668,46 @@ func WrapProxy(base func(*http.Request) (*url.URL, error)) func(*http.Request) (
 // its TLSClientConfig, timeouts, and pool settings: suppresses Proxy under
 // Air-Gapped Mode, enforces pre-DNS loopback-only DialContext, registers the
 // transport for idle-pool eviction, and records blocked_by_airgap events.
+//
+// When tr is http.DefaultTransport or has already been hardened by
+// GuardTransportInPlace, only its atomic telemetry target is updated; no
+// transport struct fields are rewritten, so repeated calls never race with
+// concurrent Clone or RoundTrip operations.
 func GuardTransportInPlace(tr *http.Transport, ledger *networkactivity.Ledger, source, kind string) *http.Transport {
 	if tr == nil {
 		return nil
 	}
-	tr.Proxy = WrapProxy(tr.Proxy)
-	tr.DialContext = WrapDialContext(tr.DialContext, ledger, source, kind)
+	cfg := newTransportGuardConfig(ledger, source, kind)
+	if tr == defaultTransportRef.Load() {
+		defaultGuardConfig.Store(cfg)
+		return tr
+	}
+	wp := weak.Make(tr)
+	guardedTransportsMu.RLock()
+	cfgPtr, exists := guardedTransports[wp]
+	guardedTransportsMu.RUnlock()
+	if exists {
+		cfgPtr.Store(cfg)
+		return tr
+	}
+
+	guardedTransportsMu.Lock()
+	if cfgPtr, exists = guardedTransports[wp]; exists {
+		guardedTransportsMu.Unlock()
+		cfgPtr.Store(cfg)
+		return tr
+	}
+	cfgPtr = &atomic.Pointer[transportGuardConfig]{}
+	cfgPtr.Store(cfg)
+	guardTransportFieldsOnce(tr, cfgPtr)
+	guardedTransports[wp] = cfgPtr
+	guardedTransportsMu.Unlock()
+
+	runtime.AddCleanup(tr, func(p weak.Pointer[http.Transport]) {
+		guardedTransportsMu.Lock()
+		delete(guardedTransports, p)
+		guardedTransportsMu.Unlock()
+	}, wp)
 	RegisterTransport(tr)
 	return tr
 }
@@ -674,16 +720,15 @@ func GuardTransportInPlace(tr *http.Transport, ledger *networkactivity.Ledger, s
 func CloneDefaultTransport() *http.Transport {
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
 		tr := dt.Clone()
-		if dt != defaultTransportRef {
-			tr.Proxy = WrapProxy(tr.Proxy)
-			tr.DialContext = wrapDefaultTransportDialContext(tr.DialContext)
+		if dt != defaultTransportRef.Load() {
+			guardTransportFieldsOnce(tr, &defaultGuardConfig)
 		}
 		RegisterTransport(tr)
 		return tr
 	}
 	tr := &http.Transport{
 		Proxy:                 WrapProxy(http.ProxyFromEnvironment),
-		DialContext:           wrapDefaultTransportDialContext(nil),
+		DialContext:           wrapDynamicDialContext(nil, &defaultGuardConfig),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
@@ -700,26 +745,15 @@ func CloneDefaultTransport() *http.Transport {
 // runtime calls atomically swap only the telemetry target and never mutate
 // http.DefaultTransport fields concurrently with Clone or RoundTrip callers.
 func InstallDefaultTransportGuard(ledger *networkactivity.Ledger, source, kind string) {
-	if source == "" {
-		source = "sync"
-	}
-	if kind == "" {
-		kind = "unknown"
-	}
-	defaultGuardConfig.Store(&defaultTransportGuardConfig{
-		ledger: ledger,
-		source: source,
-		kind:   kind,
-	})
+	defaultGuardConfig.Store(newTransportGuardConfig(ledger, source, kind))
 	if defaultGuardApplied.Load() {
 		return
 	}
 	defaultOnce.Do(func() {
 		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-			dt.Proxy = WrapProxy(dt.Proxy)
-			dt.DialContext = wrapDefaultTransportDialContext(dt.DialContext)
+			guardTransportFieldsOnce(dt, &defaultGuardConfig)
 			RegisterTransport(dt)
-			defaultTransportRef = dt
+			defaultTransportRef.Store(dt)
 			defaultGuardApplied.Store(true)
 		} else if http.DefaultTransport != nil {
 			http.DefaultTransport = WrapTransport(http.DefaultTransport, ledger, source, kind)
@@ -728,23 +762,43 @@ func InstallDefaultTransportGuard(ledger *networkactivity.Ledger, source, kind s
 	})
 }
 
-func wrapDefaultTransportDialContext(
+func guardTransportFieldsOnce(tr *http.Transport, cfgPtr *atomic.Pointer[transportGuardConfig]) {
+	tr.Proxy = WrapProxy(tr.Proxy)
+	tr.DialContext = wrapDynamicDialContext(tr.DialContext, cfgPtr)
+	if tr.DialTLSContext != nil {
+		tr.DialTLSContext = wrapDynamicTLSGuardDialContext(tr.DialTLSContext, cfgPtr)
+	}
+	if tr.Dial != nil {
+		tr.Dial = wrapDynamicDial(tr.Dial, cfgPtr)
+	}
+	if tr.DialTLS != nil {
+		tr.DialTLS = wrapDynamicTLSGuardDial(tr.DialTLS, cfgPtr)
+	}
+}
+
+func recordBlockedWithConfig(cfgPtr *atomic.Pointer[transportGuardConfig], host string) {
+	var ledger *networkactivity.Ledger
+	source, kind := "sync", "unknown"
+	if cfgPtr != nil {
+		if cfg := cfgPtr.Load(); cfg != nil {
+			ledger = cfg.ledger
+			source = cfg.source
+			kind = cfg.kind
+		}
+	}
+	RecordBlocked(ledger, networkactivity.Scope{}, source, kind, host)
+}
+
+func wrapDynamicDialContext(
 	base func(ctx context.Context, network, addr string) (net.Conn, error),
+	cfgPtr *atomic.Pointer[transportGuardConfig],
 ) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	loopbackDial := netaddr.DialContext(netaddr.PolicyLoopbackOnly, 15*time.Second)
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if Enabled() {
 			host, _, err := net.SplitHostPort(addr)
 			if err != nil || netaddr.ValidateLoopbackHostSyntax(host) != nil {
-				cfg := defaultGuardConfig.Load()
-				var ledger *networkactivity.Ledger
-				source, kind := "sync", "unknown"
-				if cfg != nil {
-					ledger = cfg.ledger
-					source = cfg.source
-					kind = cfg.kind
-				}
-				RecordBlocked(ledger, networkactivity.Scope{}, source, kind, host)
+				recordBlockedWithConfig(cfgPtr, host)
 				return nil, ErrBlocked
 			}
 			return loopbackDial(ctx, network, addr)
@@ -753,6 +807,56 @@ func wrapDefaultTransportDialContext(
 			return (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, network, addr)
 		}
 		return base(ctx, network, addr)
+	}
+}
+
+func wrapDynamicTLSGuardDialContext(
+	base func(ctx context.Context, network, addr string) (net.Conn, error),
+	cfgPtr *atomic.Pointer[transportGuardConfig],
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if Enabled() {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil || netaddr.ValidateLoopbackHostSyntax(host) != nil {
+				recordBlockedWithConfig(cfgPtr, host)
+				return nil, ErrBlocked
+			}
+		}
+		return base(ctx, network, addr)
+	}
+}
+
+func wrapDynamicDial(
+	base func(network, addr string) (net.Conn, error),
+	cfgPtr *atomic.Pointer[transportGuardConfig],
+) func(network, addr string) (net.Conn, error) {
+	loopbackDial := netaddr.DialContext(netaddr.PolicyLoopbackOnly, 15*time.Second)
+	return func(network, addr string) (net.Conn, error) {
+		if Enabled() {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil || netaddr.ValidateLoopbackHostSyntax(host) != nil {
+				recordBlockedWithConfig(cfgPtr, host)
+				return nil, ErrBlocked
+			}
+			return loopbackDial(context.Background(), network, addr)
+		}
+		return base(network, addr)
+	}
+}
+
+func wrapDynamicTLSGuardDial(
+	base func(network, addr string) (net.Conn, error),
+	cfgPtr *atomic.Pointer[transportGuardConfig],
+) func(network, addr string) (net.Conn, error) {
+	return func(network, addr string) (net.Conn, error) {
+		if Enabled() {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil || netaddr.ValidateLoopbackHostSyntax(host) != nil {
+				recordBlockedWithConfig(cfgPtr, host)
+				return nil, ErrBlocked
+			}
+		}
+		return base(network, addr)
 	}
 }
 

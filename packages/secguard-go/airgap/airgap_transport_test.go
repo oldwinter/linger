@@ -208,3 +208,125 @@ func TestInstallDefaultTransportGuardConcurrentCloneRaceFree(t *testing.T) {
 	close(startCh)
 	wg.Wait()
 }
+
+func TestGuardTransportInPlaceConcurrentCloneAndRequestsRaceFree(t *testing.T) {
+	resetAirgapForTest(t)
+	prevCfg := defaultGuardConfig.Load()
+	t.Cleanup(func() {
+		defaultGuardConfig.Store(prevCfg)
+	})
+
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer localSrv.Close()
+
+	// Pre-guard sharedCustomTransport once before publishing it to concurrent
+	// workers; repeated GuardTransportInPlace calls must only swap its atomic
+	// telemetry config without rewriting any *http.Transport fields.
+	var initialLedger networkactivity.Ledger
+	sharedCustomTransport := GuardTransportInPlace(&http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     30 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+	}, &initialLedger, "custom", "probe")
+	defer sharedCustomTransport.CloseIdleConnections()
+
+	runConcurrentPhase := func(airgapOn bool) {
+		if _, err := SetEnabled(airgapOn, "test-guard-in-place-race", false); err != nil {
+			t.Fatalf("SetEnabled(%v): %v", airgapOn, err)
+		}
+		const workers = 18
+		const iterations = 35
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+
+		for i := range workers {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				var ledger networkactivity.Ledger
+				<-startCh
+				for j := range iterations {
+					switch (id + j) % 7 {
+					case 0:
+						InstallDefaultTransportGuard(&ledger, "sync", "unknown")
+					case 1:
+						GuardTransportInPlace(http.DefaultTransport.(*http.Transport), &ledger, "sync", "unknown")
+					case 2:
+						GuardTransportInPlace(sharedCustomTransport, &ledger, "custom", "probe")
+					case 3:
+						tr := CloneDefaultTransport()
+						tr.CloseIdleConnections()
+					case 4:
+						tr := http.DefaultTransport.(*http.Transport).Clone()
+						tr.CloseIdleConnections()
+					case 5:
+						tr := sharedCustomTransport.Clone()
+						tr.CloseIdleConnections()
+					case 6:
+						client := &http.Client{Transport: sharedCustomTransport, Timeout: 2 * time.Second}
+						if airgapOn {
+							resp, err := client.Get("http://192.0.2.1:18080/blocked")
+							if resp != nil {
+								_ = resp.Body.Close()
+							}
+							if !errors.Is(err, ErrBlocked) {
+								t.Errorf("airgapOn external GET err = %v, want ErrBlocked", err)
+								return
+							}
+						}
+						resp, err := client.Get(localSrv.URL)
+						if err != nil {
+							t.Errorf("airgapOn=%v loopback GET failed: %v", airgapOn, err)
+							return
+						}
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+					}
+				}
+			}(i)
+		}
+
+		close(startCh)
+		wg.Wait()
+	}
+
+	// Verify both Airgap-disabled (allowed loopback) and Airgap-enabled
+	// (external blocked with ErrBlocked + loopback allowed) phases under -race.
+	runConcurrentPhase(false)
+	runConcurrentPhase(true)
+
+	// Verify repeated GuardTransportInPlace atomically redirects telemetry for
+	// sharedCustomTransport without rewriting struct fields.
+	var updatedLedger networkactivity.Ledger
+	GuardTransportInPlace(sharedCustomTransport, &updatedLedger, "custom", "updated")
+	client := &http.Client{Transport: sharedCustomTransport, Timeout: 2 * time.Second}
+	resp, err := client.Get("http://192.0.2.1:18080/verify-ledger")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("post-swap external GET err = %v, want ErrBlocked", err)
+	}
+	if got := updatedLedger.BlockedCount("", networkactivity.ReasonBlockedByAirgap); got < 1 {
+		t.Fatalf("updatedLedger blocked count = %d, want >= 1", got)
+	}
+
+	// Verify transient CloneDefaultTransport calls do not grow guardedTransports.
+	guardedTransportsMu.RLock()
+	beforeGuarded := len(guardedTransports)
+	guardedTransportsMu.RUnlock()
+	for range 20 {
+		tr := CloneDefaultTransport()
+		tr.CloseIdleConnections()
+	}
+	guardedTransportsMu.RLock()
+	afterGuarded := len(guardedTransports)
+	guardedTransportsMu.RUnlock()
+	if afterGuarded > beforeGuarded {
+		t.Fatalf("CloneDefaultTransport grew guardedTransports from %d to %d", beforeGuarded, afterGuarded)
+	}
+}
