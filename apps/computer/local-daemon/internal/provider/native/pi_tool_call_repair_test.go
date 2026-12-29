@@ -143,6 +143,9 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"<think>plan</think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"<think>\n> quote inside think\n```xml\n</think>\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"<|channel|>\u0085analysis<|message|>plan<|end|><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"<think><|analysis|>draft<|end|>NOTE</think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"<|analysis|><think>draft<|end|>NOTE</think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"<|channel|>analysis<|message|><think>draft<|channel|>final<|message|>NOTE</think><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"Let me inspect the file.\n\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"Let me check tool_search and fixture_1.txt.\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 		} {
@@ -200,6 +203,10 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"Example <|tool_call|><think>NOTE</think><|/tool_call|>\n---",
 			"Example <|tool_call|><|analysis|>NOTE<|end|><|/tool_call|>\n---",
 			"Example <|tool_call|><think id=\"1\">NOTE</think><|/tool_call|>\n===\nBody",
+			"Example <|tool_call|><think><|analysis|>draft<|end|>NOTE</think><|/tool_call|>\n---",
+			"Example <|tool_call|><think><|analysis|>draft<|end|>NOTE</think><|/tool_call|>\n===\nBody",
+			"Example <|tool_call|><think><|analysis|>draft<|return|>NOTE</think><|/tool_call|>\n---",
+			"Example <|tool_call|><|analysis|><think>draft<|end|>NOTE</think><|/tool_call|>\n---",
 		}
 		for _, text := range r4Rejected {
 			scan := piExtractRawToolCallBlocks(text)
@@ -257,14 +264,26 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\u00a0",
 			`<tool_call>{"path":x"</tool_call>TAIL"}</tool_call>`,
 			`<tool_call>{"path":</tool_call>TAIL"}</tool_call>`,
+			`<tool_call>{"path":</tool_call>TAIL"}`,
+			`<|tool_call|>{"path":<|/tool_call|>TAIL"}`,
+			`<tool_call>{"path":}</tool_call>TAIL"}</tool_call>`,
+			`<|tool_call|>{"path":}<|/tool_call|>TAIL"}<|/tool_call|>`,
+			`<tool_call>[}</tool_call>TAIL"]</tool_call>`,
 			`<tool_call>{"name":"absent","arguments":{"path":x"</tool_call>TAIL"}}</tool_call>`,
 			`<|tool_call|>{"name":"absent","arguments":{"path":x"<|/tool_call|>TAIL"}}<|/tool_call|>`,
 			`<tool_call>read(path=fixture.txt)`,
 			`<tool_call>read(path=fixture.txt)</tool_call>`,
+			`<tool_call>read (path=fixture.txt)`,
+			`<tool_call>read (path=fixture.txt)</tool_call>`,
 			`<tool_call>path=fixture.txt`,
 			`<tool_call>path=fixture.txt</tool_call>`,
+			`<tool_call>path = fixture.txt`,
+			`<tool_call>path = fixture.txt</tool_call>`,
 			`<tool_call>path: fixture.txt`,
 			`<tool_call>path: fixture.txt</tool_call>`,
+			`<tool_call>path : fixture.txt`,
+			`<tool_call>path : fixture.txt</tool_call>`,
+			`<tool_call>name" : "read"</tool_call>`,
 		}
 		for _, text := range detected {
 			if !piHasUnrecoveredRawToolCall(text) {
@@ -278,6 +297,11 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"<tool_call>See section {1} for details.</tool_call>",
 			"<tool_call>Items [a, b] are optional.</tool_call>",
 			"<tool_call>Note: see section [1] for details.</tool_call>",
+			"<tool_call>See section [1]</tool_call>",
+			"<tool_call>See {name}</tool_call>",
+			"<tool_call>Items [a, b]</tool_call>",
+			"<tool_call>Note : see section [1]</tool_call>",
+			"<tool_call>Format is {host}:{port}</tool_call>",
 		} {
 			if piHasUnrecoveredRawToolCall(prose) {
 				t.Fatalf("expected non-JSON prose %q inside <tool_call> not to trigger leak detection", prose)
@@ -1156,7 +1180,7 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 		}
 		widths := []int{1, 9, 4096}
 
-		// 1. P1: 3 private variants x 3 providers x 3 fragment widths = 27 setext confirmations -> 0/27 private leaks.
+		// 1. P1: 3 base private variants + 3 nested channel-in-think variants x 3 providers x 3 fragment widths = 27 + 27 setext confirmations -> 0/54 private leaks.
 		setextPrivateVariants := []struct {
 			input string
 			want  string
@@ -1164,6 +1188,9 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			{"Example <|tool_call|><think>NOTE</think><|/tool_call|>\n---", "Example \n---"},
 			{"Example <|tool_call|><|analysis|>NOTE<|end|><|/tool_call|>\n---", "Example \n---"},
 			{"Example <|tool_call|><think id=\"1\">NOTE</think><|/tool_call|>\n===\nBody", "Example \n===\nBody"},
+			{"Example <|tool_call|><think><|analysis|>draft<|end|>NOTE</think><|/tool_call|>\n---", "Example \n---"},
+			{"Example <|tool_call|><think><|analysis|>draft<|end|>NOTE</think><|/tool_call|>\n===\nBody", "Example \n===\nBody"},
+			{"Example <|tool_call|><think><|analysis|>draft<|return|>NOTE</think><|/tool_call|>\n---", "Example \n---"},
 		}
 		for _, variant := range setextPrivateVariants {
 			for _, prov := range providers {
@@ -1189,7 +1216,35 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			}
 		}
 
-		// 2. P2 Finding 2: A2, A2b, and all 20 single-quote deletions recover locally and leak 0 TAIL on BYOK/gateway.
+		// 2. P2 Finding 2 + R7 P2-1: unresolved ambiguous tails, stray-brace opening-quote deletions, and all 20 single-quote deletions recover locally and leak 0 TAIL on BYOK/gateway.
+		for _, unresolved := range []string{
+			`<tool_call>{"path":</tool_call>TAIL"}`,
+			`<|tool_call|>{"path":<|/tool_call|>TAIL"}`,
+			`<tool_call>{"path":}</tool_call>TAIL"}</tool_call>`,
+			`<|tool_call|>{"path":}<|/tool_call|>TAIL"}<|/tool_call|>`,
+		} {
+			for _, prov := range providers {
+				for _, w := range widths {
+					if prov.isLocal {
+						out, prompts, streamed := runInProcessPiTurnScript(t, prov.engine, prov.requested, []inProcessPiScriptStep{
+							{provider: prov.provider, model: prov.model, text: unresolved, deltas: chunkByWidth(unresolved, w)},
+							{provider: prov.provider, model: prov.model, text: "Recovered", deltas: []string{"Recovered"}},
+						})
+						if out.Status != statusCompleted || out.Output != "Recovered" || len(prompts) != 2 || streamed != "Recovered" {
+							t.Fatalf("R7 P2-1 local w=%d %q: out=%+v prompts=%d streamed=%q", w, unresolved, out, len(prompts), streamed)
+						}
+					} else {
+						out, prompts, streamed := runInProcessPiTurnScript(t, prov.engine, prov.requested, []inProcessPiScriptStep{
+							{provider: prov.provider, model: prov.model, text: unresolved, deltas: chunkByWidth(unresolved, w)},
+						})
+						if out.Status != statusCompleted || len(prompts) != 1 || out.Output != "" || streamed != "" {
+							t.Fatalf("R7 P2-1 %s w=%d %q: out=%+v prompts=%d streamed=%q", prov.name, w, unresolved, out, len(prompts), streamed)
+						}
+					}
+				}
+			}
+		}
+
 		var quoteCases []string
 		quoteCases = append(quoteCases,
 			`<tool_call>{"path":x"</tool_call>TAIL"}</tool_call>`,
@@ -1277,11 +1332,15 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			}
 		}
 
-		// 4. P2 Finding 6: Unclosed non-JSON call expressions and KV fragments suppress cleanly at EOF on BYOK/gateway and recover locally.
+		// 4. P2 Finding 6 + R7 P2-2: Closed/unclosed non-JSON call expressions and KV fragments (including horizontal space before delimiters) suppress cleanly on BYOK/gateway and recover locally.
 		for _, eofCall := range []string{
 			"<tool_call>read(path=fixture.txt)",
+			"<tool_call>read (path=fixture.txt)",
+			"<tool_call>read (path=fixture.txt)</tool_call>",
 			"<tool_call>path=fixture.txt",
 			"<tool_call>path: fixture.txt",
+			"<tool_call>path : fixture.txt",
+			"<tool_call>path : fixture.txt</tool_call>",
 			`<tool_call>name: "read"`,
 		} {
 			for _, prov := range providers {
@@ -1306,11 +1365,13 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			}
 		}
 
-		// 5. P2 Finding 7: Bracketed and braced plain prose inside <tool_call> never triggers spurious local retries.
+		// 5. P2 Finding 7 + R7 P2-3: Embedded and terminal bracketed/braced plain prose inside <tool_call> never triggers spurious local retries.
 		for _, prose := range []string{
 			"<tool_call>See section [1] for details.</tool_call>",
 			"<tool_call>See section {1} for details.</tool_call>",
 			"<tool_call>Items [a, b] are optional.</tool_call>",
+			"<tool_call>See section [1]</tool_call>",
+			"<tool_call>See {name}</tool_call>",
 		} {
 			for _, prov := range providers {
 				for _, w := range widths {

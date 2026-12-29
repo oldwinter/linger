@@ -329,15 +329,20 @@ func piLooksStructuredCallOrKV(trimmed string) (bool, int) {
 		steps++
 		k++
 	}
-	if k >= n {
+	p := k
+	for p < n && (trimmed[p] == ' ' || trimmed[p] == '\t') {
+		steps++
+		p++
+	}
+	if p >= n {
 		return false, steps
 	}
-	if trimmed[k] == '(' {
+	if trimmed[p] == '(' || trimmed[p] == '=' {
 		return true, steps + 1
 	}
-	if trimmed[k] == ':' {
+	if trimmed[p] == ':' {
 		steps++
-		v := k + 1
+		v := p + 1
 		for v < n && (trimmed[v] == ' ' || trimmed[v] == '\t') {
 			steps++
 			v++
@@ -368,20 +373,14 @@ func piLooksStructuredCallOrKV(trimmed string) (bool, int) {
 				return true, steps
 			}
 		}
-		return false, steps
 	}
-	p := k
-	for p < n && (trimmed[p] == ' ' || trimmed[p] == '\t') {
-		steps++
-		p++
-	}
-	return p < n && trimmed[p] == '=', steps + 1
+	return false, steps
 }
 
 // piPayloadLooksToolAttempt reports whether a raw <tool_call> body looks like
 // a valid, malformed, scalar-JSON, call-expression, key/value, or empty
 // tool-call payload while preserving the plain-prose documentation exception
-// (including embedded citations or placeholders such as [1] or {name}).
+// (including embedded or terminal citations/placeholders such as [1] or {name}).
 func piPayloadLooksToolAttempt(raw string) bool {
 	ok, _ := piPayloadLooksToolAttemptCounted(raw)
 	return ok
@@ -396,15 +395,13 @@ func piPayloadLooksToolAttemptCounted(raw string) (bool, int) {
 	case '{', '[', '"', '<':
 		return true, steps + 1
 	}
-	if last := trimmed[len(trimmed)-1]; last == '}' || last == ']' {
-		return true, steps + 1
-	}
 	ok, callSteps := piLooksStructuredCallOrKV(trimmed)
 	steps += callSteps
 	if ok {
 		return true, steps
 	}
 	hasSpace := false
+	braceDepth, bracketDepth := 0, 0
 	for i := 0; i < len(trimmed); i++ {
 		steps++
 		c := trimmed[i]
@@ -412,19 +409,50 @@ func piPayloadLooksToolAttemptCounted(raw string) (bool, int) {
 			hasSpace = true
 			continue
 		}
-		if c == '"' && i+1 < len(trimmed) && trimmed[i+1] == ':' {
-			return true, steps
+		if c == '"' {
+			m := i + 1
+			for m < len(trimmed) && (trimmed[m] == ' ' || trimmed[m] == '\t') {
+				steps++
+				m++
+			}
+			if m < len(trimmed) && trimmed[m] == ':' {
+				return true, steps
+			}
+			continue
 		}
-		if c == '{' || c == '[' {
+		switch c {
+		case '{', '[':
+			if c == '{' {
+				braceDepth++
+			} else {
+				bracketDepth++
+			}
 			m := i + 1
 			for m < len(trimmed) && piIsJSONSpace(trimmed[m]) {
 				steps++
 				m++
 			}
-			if m < len(trimmed) && trimmed[m] == '"' {
+			if m < len(trimmed) && (trimmed[m] == '"' || trimmed[m] == '{' || trimmed[m] == '[') {
+				return true, steps
+			}
+		case '}':
+			if braceDepth == 0 {
+				return true, steps
+			}
+			braceDepth--
+		case ']':
+			if bracketDepth == 0 {
+				return true, steps
+			}
+			bracketDepth--
+		case ':', '=':
+			if braceDepth > 0 {
 				return true, steps
 			}
 		}
+	}
+	if braceDepth > 0 || bracketDepth > 0 {
+		return true, steps
 	}
 	if !hasSpace && len(trimmed) <= 64 && json.Valid([]byte(trimmed)) {
 		return true, steps + len(trimmed)
@@ -597,28 +625,82 @@ func piReadHarmonyChannelAfterHeader(text string, pos, limit int) (nextPos int, 
 }
 
 func piSkipHarmonySuppressedChannel(text string, pos, limit int) (nextPos int, steps int) {
+	channelOpen := true
+	var xmlStack []string
+	xmlMismatch := false
 	for i := pos; i < limit; {
 		steps++
 		if text[i] != '<' {
 			i++
 			continue
 		}
+		if i+2 < limit && text[i+1] == '/' {
+			k := i + 2
+			for k < limit && k-i < piAngleLimit && piNameByte(text[k]) {
+				steps++
+				k++
+			}
+			if k < limit && text[k] == '>' {
+				if closeName := strings.ToLower(text[i+2 : k]); piIsPrivateBlockTag(closeName) || piToolTagNames[closeName] {
+					i = k + 1
+					if !xmlMismatch && len(xmlStack) > 0 && xmlStack[len(xmlStack)-1] == closeName {
+						xmlStack = xmlStack[:len(xmlStack)-1]
+						if !channelOpen && len(xmlStack) == 0 {
+							return i, steps
+						}
+					} else if len(xmlStack) > 0 {
+						xmlMismatch = true
+					}
+					continue
+				}
+			}
+		}
 		k := i + 1
 		for k < limit && k-i < piAngleLimit-1 && (piNameByte(text[k]) || text[k] == '|') {
 			steps++
 			k++
 		}
-		if k < limit && text[k] == '>' {
+		if k > i+1 && k < limit && text[i+1] != '|' {
+			nestedName, nc := strings.ToLower(text[i+1:k]), text[k]
+			if !strings.Contains(nestedName, "|") && (piIsPrivateBlockTag(nestedName) || piToolTagNames[nestedName]) &&
+				(nc == '>' || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '/') {
+				afterHdr, selfClose, closed, attrSteps := piScanTagHeaderClose(text, k, limit)
+				steps += attrSteps
+				if !closed {
+					return limit, steps
+				}
+				if !selfClose {
+					if len(xmlStack) >= piPrivateMaxDepth || xmlMismatch {
+						xmlMismatch = true
+					} else {
+						xmlStack = append(xmlStack, nestedName)
+					}
+				}
+				i = afterHdr
+				continue
+			}
+		}
+		if channelOpen && k < limit && text[k] == '>' {
 			body := text[i+1 : k]
 			if core := strings.Trim(body, "|"); core != "" && !strings.Contains(core, "|") && (body[0] == '|' || body[len(body)-1] == '|') {
 				switch strings.ToLower(core) {
 				case "end", "return", "final":
-					return k + 1, steps
+					if len(xmlStack) == 0 && !xmlMismatch {
+						return k + 1, steps
+					}
+					channelOpen = false
+					i = k + 1
+					continue
 				case "channel":
 					afterChan, chanPrivate, chanSteps := piReadHarmonyChannelAfterHeader(text, k+1, limit)
 					steps += chanSteps
 					if !chanPrivate {
-						return afterChan, steps
+						if len(xmlStack) == 0 && !xmlMismatch {
+							return afterChan, steps
+						}
+						channelOpen = false
+						i = afterChan
+						continue
 					}
 					i = afterChan
 					continue
@@ -773,8 +855,10 @@ func piIsDisallowedPreambleInlineByte(b byte) bool {
 func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, closeLower string, maxBlockBytes int) (closePos int, nested bool, steps int) {
 	limit := min(textLimit, contentStart+maxBlockBytes+len(closeLower))
 	sub := text[:limit]
-	inString, escaped, prevIdent := false, false, false
-	jsonDepth, sawJSONToken, afterColon := 0, false, false
+	inString, escaped, inKeyString, expectObjKey, prevIdent := false, false, false, false, false
+	var lastStringByte byte
+	var objMask uint64
+	jsonDepth, sawJSONToken, afterColon, unquotedVal := 0, false, false, false
 	ambiguousClose, fallbackClose := -1, -1
 
 	for i := contentStart; i < limit; i++ {
@@ -783,11 +867,15 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 		if ch == '<' {
 			if !inString {
 				if piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
-					if jsonDepth == 0 && !afterColon {
+					if jsonDepth == 0 && !afterColon && !unquotedVal {
 						return i, false, steps
+					}
+					if afterColon {
+						unquotedVal = true
 					}
 					ambiguousClose = i
 					afterColon = false
+					expectObjKey = false
 					prevIdent = false
 					steps += len(closeLower) - 1
 					i += len(closeLower) - 1
@@ -802,7 +890,8 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 			} else if ambiguousClose != -1 {
 				if piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
 					ambiguousClose = i
-					inString, escaped, prevIdent, afterColon = false, false, false, false
+					inString, escaped, inKeyString, prevIdent, afterColon, unquotedVal = false, false, false, false, false, false
+					lastStringByte = 0
 					if jsonDepth == 0 {
 						return i, false, steps
 					}
@@ -817,8 +906,8 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 				fallbackClose = i
 			}
 		}
-		if i-contentStart > maxBlockBytes && ambiguousClose != -1 {
-			return ambiguousClose, false, steps
+		if i-contentStart > maxBlockBytes {
+			return -1, false, steps
 		}
 		if inString {
 			if escaped {
@@ -827,39 +916,77 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 				escaped = true
 			} else if ch == '"' {
 				inString, prevIdent = false, false
+				if inKeyString && lastStringByte == ':' {
+					afterColon = true
+				}
+				inKeyString = false
+				lastStringByte = 0
+			} else {
+				lastStringByte = ch
 			}
+			continue
+		}
+		if unquotedVal {
+			if ch == '"' {
+				unquotedVal = false
+			}
+			prevIdent, afterColon = false, false
 			continue
 		}
 		switch ch {
 		case '"':
 			if !prevIdent {
 				inString = true
+				inKeyString = expectObjKey
+				lastStringByte = 0
 				sawJSONToken = true
 			}
-			prevIdent, afterColon = false, false
-		case '{', '[':
+			expectObjKey, prevIdent, afterColon = false, false, false
+		case '{':
+			if jsonDepth >= 0 && jsonDepth < 64 {
+				objMask |= uint64(1) << jsonDepth
+			}
 			jsonDepth++
+			expectObjKey = true
+			sawJSONToken = true
+			prevIdent, afterColon = false, false
+		case '[':
+			if jsonDepth >= 0 && jsonDepth < 64 {
+				objMask &^= uint64(1) << jsonDepth
+			}
+			jsonDepth++
+			expectObjKey = false
 			sawJSONToken = true
 			prevIdent, afterColon = false, false
 		case '}', ']':
+			topIsObj := jsonDepth > 0 && jsonDepth <= 64 && (objMask&(uint64(1)<<(jsonDepth-1))) != 0
+			mismatch := jsonDepth > 0 && jsonDepth <= 64 && ((ch == '}' && !topIsObj) || (ch == ']' && topIsObj))
+			if afterColon || mismatch {
+				unquotedVal = true
+				afterColon = false
+				expectObjKey = false
+				prevIdent = false
+				continue
+			}
 			if jsonDepth > 0 {
 				jsonDepth--
 			}
+			expectObjKey, prevIdent, afterColon = false, false, false
+		case ',':
+			expectObjKey = jsonDepth > 0 && jsonDepth <= 64 && (objMask&(uint64(1)<<(jsonDepth-1))) != 0
 			prevIdent, afterColon = false, false
 		case ':':
 			afterColon = sawJSONToken
-			prevIdent = false
+			expectObjKey, prevIdent = false, false
 		case ' ', '\t', '\n', '\r':
 			prevIdent = false
 		default:
+			expectObjKey = false
 			prevIdent = piNameByte(ch)
 			afterColon = false
 		}
 	}
-	if ambiguousClose != -1 {
-		return ambiguousClose, false, steps
-	}
-	if fallbackClose != -1 {
+	if fallbackClose != -1 && ambiguousClose == -1 {
 		attempt, attemptSteps := piPayloadLooksToolAttemptCounted(text[contentStart:fallbackClose])
 		steps += attemptSteps
 		if !attempt {

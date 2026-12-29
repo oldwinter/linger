@@ -1331,6 +1331,9 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       "Example\n<tool_call>{}</tool_call>\n===\nBody",
       "Example <|tool_call|><think>NOTE</think><|/tool_call|>\n---",
       "Example <|tool_call|><|analysis|>NOTE<|end|><|/tool_call|>\n---",
+      "Example <|tool_call|><think><|analysis|>draft<|end|>NOTE</think><|/tool_call|>\n---",
+      "Example <|tool_call|><think><|analysis|>draft<|end|>NOTE</think><|/tool_call|>\n===\nBody",
+      "Example <|tool_call|><think><|analysis|>draft<|return|>NOTE</think><|/tool_call|>\n---",
     ];
 
     for (const text of examples) {
@@ -1365,6 +1368,8 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '<think>plan</think><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       '<think>\n> quote\n```xml\n</think>\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       '<|channel|>\u0085analysis<|message|>plan<|end|><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '<think><|analysis|>draft<|end|>NOTE</think><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '<|analysis|><think>draft<|end|>NOTE</think><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       'Let me inspect.\n\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       'Let me check tool_search and fixture_1.txt.\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
     ]) {
@@ -1495,12 +1500,25 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '<tool_call>{name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>',
       '<tool_call>{"path":x"</tool_call>TAIL"}</tool_call>',
       '<tool_call>{"path":</tool_call>TAIL"}</tool_call>',
+      '<tool_call>{"path":}</tool_call>TAIL"}</tool_call>',
+      '<|tool_call|>{"path":}<|/tool_call|>TAIL"}<|/tool_call|>',
+      '<tool_call>[}</tool_call>TAIL"]</tool_call>',
       '<tool_call>{"name":"absent","arguments":{"path":x"</tool_call>TAIL"}}</tool_call>',
       '<|tool_call|>{"name":"absent","arguments":{"path":x"<|/tool_call|>TAIL"}}<|/tool_call|>',
     ]) {
       const scanned = piMcp.extractRawToolCallBlocks(missingQuote);
       expect(scanned.blocks).toHaveLength(1);
       expect(scanned.blocks[0]?.raw).toContain("TAIL");
+    }
+
+    // Unresolved ambiguous closes without an outer close stay malformed rather than dropping into trailing prose.
+    for (const unresolvedAmbig of [
+      '<tool_call>{"path":</tool_call>TAIL"}',
+      '<|tool_call|>{"path":<|/tool_call|>TAIL"}',
+    ]) {
+      const scanned = piMcp.extractRawToolCallBlocks(unresolvedAmbig);
+      expect(scanned.blocks).toEqual([]);
+      expect(scanned.malformed).toBe(true);
     }
 
     // All 20 single-quote deletions across XML and special-token wrappers never truncate early at TAIL.
@@ -1533,11 +1551,18 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       }
     }
 
-    // Bracketed/braced plain prose and unclosed call expressions fail closed without tool repair.
+    // Bracketed/braced plain prose (embedded and terminal) and spaced/unclosed call or KV expressions fail closed without tool repair.
     for (const nonRepair of [
       "<tool_call>See section [1] for details.</tool_call>",
       "<tool_call>See section {1} for details.</tool_call>",
+      "<tool_call>See section [1]</tool_call>",
+      "<tool_call>See {name}</tool_call>",
+      '<tool_call>Don"t worry about [1]</tool_call>',
       "<tool_call>read(path=fixture.txt)",
+      "<tool_call>read (path=fixture.txt)</tool_call>",
+      "<tool_call>read (path=fixture.txt)",
+      "<tool_call>path : fixture.txt</tool_call>",
+      "<tool_call>path : fixture.txt",
     ]) {
       expect(
         piMcp.repairRawToolCallsFromMessage(

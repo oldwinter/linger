@@ -352,14 +352,22 @@ type piMarkupFilter struct {
 	specialToolDepth       int
 	specialToolOverflow    bool
 	specialToolRawOverflow bool
+	specialWaitChannel     bool
+	privChannelOpen        bool
 	specialRaw             []byte
 
-	toolJSONInString bool
-	toolJSONEscaped  bool
-	toolPrevIdent    bool
-	toolJSONDepth    int
-	toolSawJSONToken bool
-	toolAfterColon   bool
+	toolJSONInString   bool
+	toolJSONEscaped    bool
+	toolInKeyString    bool
+	toolLastStringByte byte
+	toolExpectObjKey   bool
+	toolObjMask        uint64
+	toolPrevIdent      bool
+	toolJSONDepth      int
+	toolSawJSONToken   bool
+	toolAfterColon     bool
+	toolColonAngle     bool
+	toolUnquotedVal    bool
 
 	ambigPending           bool
 	ambigOverflowOrPrivate bool
@@ -677,11 +685,19 @@ func (f *piMarkupFilter) resetFenceCloseLine() {
 func (f *piMarkupFilter) resetToolPayloadTracking() {
 	f.toolJSONInString = false
 	f.toolJSONEscaped = false
+	f.toolInKeyString = false
+	f.toolLastStringByte = 0
+	f.toolExpectObjKey = false
+	f.toolObjMask = 0
 	f.toolPrevIdent = false
 	f.toolJSONDepth = 0
 	f.toolSawJSONToken = false
 	f.toolAfterColon = false
+	f.toolColonAngle = false
+	f.toolUnquotedVal = false
 	f.toolSawPrivate = false
+	f.specialWaitChannel = false
+	f.privChannelOpen = false
 	f.ambigPending = false
 	f.ambigOverflowOrPrivate = false
 	f.ambigTailSawPrivate = false
@@ -936,43 +952,115 @@ func (f *piMarkupFilter) advanceToolJSONState(c byte) bool {
 		} else if c == '"' {
 			f.toolJSONInString = false
 			f.toolPrevIdent = false
+			if f.toolInKeyString && f.toolLastStringByte == ':' {
+				f.toolAfterColon = true
+			}
+			f.toolInKeyString = false
+			f.toolLastStringByte = 0
+		} else {
+			f.toolLastStringByte = c
 		}
 		return true
+	}
+	if f.toolUnquotedVal {
+		if c == '"' {
+			f.toolUnquotedVal = false
+		}
+		f.toolPrevIdent = false
+		f.toolAfterColon = false
+		f.toolColonAngle = false
+		return false
 	}
 	switch c {
 	case '"':
 		if !f.toolPrevIdent {
 			f.toolJSONInString = true
 			f.toolJSONEscaped = false
+			f.toolInKeyString = f.toolExpectObjKey
+			f.toolLastStringByte = 0
+			f.toolExpectObjKey = false
 			f.toolSawJSONToken = true
 			f.toolAfterColon = false
+			f.toolColonAngle = false
 			f.toolPrevIdent = false
 			return true
 		}
+		f.toolExpectObjKey = false
 		f.toolPrevIdent = false
 		f.toolAfterColon = false
+		f.toolColonAngle = false
 		return false
-	case '{', '[':
+	case '{':
+		if f.toolJSONDepth >= 0 && f.toolJSONDepth < 64 {
+			f.toolObjMask |= uint64(1) << f.toolJSONDepth
+		}
 		f.toolJSONDepth++
+		f.toolExpectObjKey = true
 		f.toolSawJSONToken = true
 		f.toolPrevIdent = false
 		f.toolAfterColon = false
+		f.toolColonAngle = false
+		return false
+	case '[':
+		if f.toolJSONDepth >= 0 && f.toolJSONDepth < 64 {
+			f.toolObjMask &^= uint64(1) << f.toolJSONDepth
+		}
+		f.toolJSONDepth++
+		f.toolExpectObjKey = false
+		f.toolSawJSONToken = true
+		f.toolPrevIdent = false
+		f.toolAfterColon = false
+		f.toolColonAngle = false
 		return false
 	case '}', ']':
+		topIsObj := f.toolJSONDepth > 0 && f.toolJSONDepth <= 64 &&
+			(f.toolObjMask&(uint64(1)<<(f.toolJSONDepth-1))) != 0
+		mismatch := f.toolJSONDepth > 0 && f.toolJSONDepth <= 64 &&
+			((c == '}' && !topIsObj) || (c == ']' && topIsObj))
+		if f.toolAfterColon || mismatch {
+			f.toolUnquotedVal = true
+			f.toolAfterColon = false
+			f.toolColonAngle = false
+			f.toolExpectObjKey = false
+			f.toolPrevIdent = false
+			return false
+		}
 		if f.toolJSONDepth > 0 {
 			f.toolJSONDepth--
 		}
+		f.toolExpectObjKey = false
 		f.toolPrevIdent = false
 		f.toolAfterColon = false
+		f.toolColonAngle = false
+		return false
+	case ',':
+		f.toolExpectObjKey = f.toolJSONDepth > 0 && f.toolJSONDepth <= 64 &&
+			(f.toolObjMask&(uint64(1)<<(f.toolJSONDepth-1))) != 0
+		f.toolPrevIdent = false
+		f.toolAfterColon = false
+		f.toolColonAngle = false
 		return false
 	case ':':
 		f.toolAfterColon = f.toolSawJSONToken
+		f.toolColonAngle = false
+		f.toolExpectObjKey = false
 		f.toolPrevIdent = false
+		return false
+	case '<':
+		f.toolColonAngle = f.toolAfterColon
+		f.toolAfterColon = false
+		f.toolExpectObjKey = false
+		f.toolPrevIdent = false
+		return false
+	case '>':
+		f.toolPrevIdent = false
+		f.toolAfterColon = false
 		return false
 	case ' ', '\t', '\n', '\r':
 		f.toolPrevIdent = false
 		return false
 	default:
+		f.toolExpectObjKey = false
 		f.toolPrevIdent = piNameByte(c)
 		f.toolAfterColon = false
 		return false
@@ -1013,7 +1101,12 @@ func piSpecialToolCloseKind(held []byte) (matched bool, boundary bool) {
 	return false, false
 }
 
-func piHasHarmonyPrivateSuffix(held []byte) bool {
+func piHarmonyChannelHeaderSuffix(held []byte) bool {
+	const tag = "<|channel|>"
+	return len(held) >= len(tag) && strings.EqualFold(string(held[len(held)-len(tag):]), tag)
+}
+
+func piHasHarmonyDirectPrivateSuffix(held []byte) bool {
 	if len(held) < 4 || held[len(held)-1] != '>' {
 		return false
 	}
@@ -1027,7 +1120,137 @@ func piHasHarmonyPrivateSuffix(held []byte) bool {
 		return false
 	}
 	lower := strings.ToLower(core)
-	return lower == "channel" || (lower != "tool_call" && piPrivateDirectTokens[lower])
+	return lower != "tool_call" && piPrivateDirectTokens[lower]
+}
+
+func piHasHarmonyPrivateSuffix(held []byte) bool {
+	return piHarmonyChannelHeaderSuffix(held) || piHasHarmonyDirectPrivateSuffix(held)
+}
+
+func (f *piMarkupFilter) hasInnerXMLPrivateScope() bool {
+	if f.privMismatch {
+		return true
+	}
+	if f.privPendingOpen && piIsPrivateBlockTag(f.privPendingName) {
+		return true
+	}
+	for _, tag := range f.privStack {
+		if piIsPrivateBlockTag(tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *piMarkupFilter) consumeSpecialInnerPrivateXML(c byte) bool {
+	if !f.privPendingOpen && !f.privMismatch && len(f.privStack) == 0 {
+		return false
+	}
+	if f.specialWaitChannel {
+		if len(f.channelBuf) == 0 && (len(f.channelRuneBuf) > 0 || c >= 0x80) {
+			f.channelRuneBuf = append(f.channelRuneBuf, c)
+			if utf8.FullRune(f.channelRuneBuf) {
+				r, _ := utf8.DecodeRune(f.channelRuneBuf)
+				f.channelRuneBuf = nil
+				if !unicode.IsSpace(r) && !unicode.Is(unicode.Cf, r) {
+					f.specialWaitChannel = false
+					f.privChannelOpen = false
+				}
+			}
+		} else if len(f.channelBuf) == 0 && unicode.IsSpace(rune(c)) {
+			// Skip leading ASCII whitespace before channel name.
+		} else if piNameByte(c) {
+			if len(f.channelBuf) < 128 {
+				f.channelBuf = append(f.channelBuf, c)
+			}
+		} else {
+			chName := strings.ToLower(string(f.channelBuf))
+			f.channelBuf = f.channelBuf[:0]
+			f.specialWaitChannel = false
+			f.privChannelOpen = chName != "" && chName != "final"
+		}
+	}
+	if f.privChannelOpen {
+		if piHarmonyChannelHeaderSuffix(f.held) {
+			f.specialWaitChannel = true
+			f.channelBuf = f.channelBuf[:0]
+			f.channelRuneBuf = nil
+		} else if _, boundary := piSpecialToolCloseKind(f.held); boundary {
+			f.privChannelOpen = false
+		}
+	}
+	if f.privPendingOpen {
+		if f.attrQuote != 0 {
+			if c == f.attrQuote {
+				f.attrQuote = 0
+				f.tagLastByte = c
+			}
+			return true
+		}
+		if c == '\'' || c == '"' {
+			f.attrQuote = c
+			f.tagLastByte = c
+			return true
+		}
+		if c != '>' {
+			f.tagLastByte = c
+			return true
+		}
+		f.privPendingOpen = false
+		if piToolTagNames[f.privPendingName] {
+			f.sawToolTag = true
+		}
+		if f.tagLastByte != '/' {
+			if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
+				f.privMismatch = true
+			} else {
+				f.privStack = append(f.privStack, f.privPendingName)
+			}
+		}
+		f.privPendingName = ""
+		return true
+	}
+	if name, ok := piPrivateCloseSuffix(f.held); ok {
+		if !f.privMismatch {
+			if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
+				f.privStack = f.privStack[:n-1]
+			} else {
+				f.privMismatch = true
+			}
+		}
+		return true
+	}
+	if name, exact, ok := piPrivateOpenSuffix(f.held); ok {
+		if exact {
+			if piToolTagNames[name] {
+				f.sawToolTag = true
+			}
+			if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
+				f.privMismatch = true
+			} else {
+				f.privStack = append(f.privStack, name)
+			}
+		} else {
+			f.privPendingOpen = true
+			f.privPendingName = name
+			f.attrQuote = 0
+			f.tagLastByte = c
+		}
+		return true
+	}
+	return true
+}
+
+func (f *piMarkupFilter) trimAmbigTailWindow() {
+	if len(f.ambigTail) >= piToolBlockLimit {
+		f.ambigOverflowOrPrivate = true
+		f.ambigRaw = f.ambigRaw[:0]
+		if len(f.ambigTail) > piPrivateWindowLimit {
+			trim := len(f.ambigTail) - piPrivateWindowLimit
+			copy(f.ambigTail, f.ambigTail[trim:])
+			f.ambigTail = f.ambigTail[:piPrivateWindowLimit]
+		}
+	}
 }
 
 func piBufferEndsWithPrivateMarker(buf []byte) bool {
@@ -1105,10 +1328,6 @@ func (f *piMarkupFilter) flushStateTail() string {
 }
 
 func (f *piMarkupFilter) flush() string {
-	var replayOut strings.Builder
-	if (f.state == piXMLToolBlock || f.state == piSpecialToolBlock) && f.ambigPending {
-		f.commitAmbiguousToolClose(&replayOut)
-	}
 	prefix := ""
 	if f.setextActive {
 		if f.state == piPlain && f.isConfirmedSetextUnderline() {
@@ -1119,7 +1338,7 @@ func (f *piMarkupFilter) flush() string {
 	}
 	tail := f.flushStateTail()
 	*f = piMarkupFilter{}
-	return replayOut.String() + prefix + tail
+	return prefix + tail
 }
 
 func (f *piMarkupFilter) emitLeadPrefix(out *strings.Builder) {
@@ -1651,11 +1870,29 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 
 	case piAngle:
 		if len(f.held) < piAngleLimit-1 &&
-			(piNameByte(c) || c == '|' || ((!f.toolSuppressionDisabled || f.angleSuppress) && len(f.held) == 2 && f.held[1] == '|' && c == '/')) {
+			(piNameByte(c) || c == '|' ||
+				(f.angleSuppress && len(f.held) == 1 && c == '/') ||
+				((!f.toolSuppressionDisabled || f.angleSuppress) && len(f.held) == 2 && f.held[1] == '|' && c == '/')) {
 			f.held = append(f.held, c)
 			return
 		}
 		body := string(f.held[1:])
+		if f.angleSuppress && c == '>' && strings.HasPrefix(body, "/") && len(body) > 1 && body[1] != '|' {
+			closeName := strings.ToLower(body[1:])
+			if piIsPrivateBlockTag(closeName) || piToolTagNames[closeName] {
+				if !f.privMismatch {
+					if n := len(f.privStack); n > 0 && f.privStack[n-1] == closeName {
+						f.privStack = f.privStack[:n-1]
+					} else if len(f.privStack) > 0 {
+						f.privMismatch = true
+					}
+				}
+			}
+			f.held = f.held[:0]
+			f.angleSuppress = false
+			f.state = piSuppressChannel
+			return
+		}
 		if c == '>' && strings.EqualFold(body, "|/tool_call|") {
 			if f.angleSuppress {
 				f.held = f.held[:0]
@@ -1713,9 +1950,13 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 						f.channelPrivate = false
 					case "end", "return", "final":
 						f.lastWasCR = false
-						f.state = piPlain
 						f.hasChannel = false
 						f.channelPrivate = false
+						if len(f.privStack) > 0 || f.privMismatch {
+							f.state = piPrivateBlock
+						} else {
+							f.state = piPlain
+						}
 					default:
 						f.state = piSuppressChannel
 					}
@@ -1726,6 +1967,10 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 					switch lowerCore {
 					case "channel":
 						f.onStagePrivateSpan()
+						f.privStack = nil
+						f.privPendingName = ""
+						f.privMismatch = false
+						f.privPendingOpen = false
 						f.state = piChannelName
 						f.channelBuf = f.channelBuf[:0]
 						f.hasChannel = false
@@ -1737,6 +1982,10 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 							f.hasChannel = false
 							f.channelPrivate = false
 							if private {
+								f.privStack = nil
+								f.privPendingName = ""
+								f.privMismatch = false
+								f.privPendingOpen = false
 								f.state = piSuppressChannel
 							}
 							return
@@ -1750,12 +1999,22 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 							f.specialToolOverflow = false
 							f.specialToolRawOverflow = false
 							f.specialRaw = append(append(f.specialRaw[:0], rawAngle...), '>')
+							f.privStack = nil
+							f.privPendingName = ""
+							f.privMismatch = false
+							f.privPendingOpen = false
+							f.channelBuf = f.channelBuf[:0]
+							f.channelRuneBuf = nil
 							f.resetToolPayloadTracking()
 							f.state = piSpecialToolBlock
 							return
 						}
 						if piPrivateDirectTokens[lowerCore] {
 							f.onStagePrivateSpan()
+							f.privStack = nil
+							f.privPendingName = ""
+							f.privMismatch = false
+							f.privPendingOpen = false
 							f.state = piSuppressChannel
 							f.hasChannel = false
 							f.channelPrivate = true
@@ -1771,6 +2030,12 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			f.held = f.held[:0]
 			if f.angleSuppress {
 				f.angleSuppress = false
+				lower := strings.ToLower(body)
+				if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
+					f.privMismatch = true
+				} else {
+					f.privStack = append(f.privStack, lower)
+				}
 				f.state = piSuppressChannel
 				return
 			}
@@ -1830,8 +2095,12 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			if matched, boundary := piSpecialToolCloseKind(f.ambigTail); matched {
 				f.toolJSONInString = false
 				f.toolJSONEscaped = false
+				f.toolInKeyString = false
+				f.toolLastStringByte = 0
 				f.toolPrevIdent = false
 				f.toolAfterColon = false
+				f.toolColonAngle = false
+				f.toolUnquotedVal = false
 				f.toolSawPrivate = f.toolSawPrivate || f.ambigTailSawPrivate
 				f.ambigTailSawPrivate = false
 				if boundary {
@@ -1866,9 +2135,14 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				}
 				return
 			}
-			if piBufferEndsWithToolOpen(f.ambigTail) || len(f.ambigTail) >= piToolBlockLimit {
-				f.commitAmbiguousToolClose(out)
+			if c == '>' {
+				f.toolColonAngle = false
 			}
+			if piBufferEndsWithToolOpen(f.ambigTail) {
+				f.commitAmbiguousToolClose(out)
+				return
+			}
+			f.trimAmbigTailWindow()
 			return
 		}
 
@@ -1884,21 +2158,136 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		if piBufferEndsWithPrivateMarker(f.held) {
 			f.toolSawPrivate = true
 		}
+		if f.consumeSpecialInnerPrivateXML(c) {
+			f.trimPrivateWindow()
+			return
+		}
+		if f.specialWaitChannel {
+			if len(f.channelBuf) == 0 && (len(f.channelRuneBuf) > 0 || c >= 0x80) {
+				f.channelRuneBuf = append(f.channelRuneBuf, c)
+				if !utf8.FullRune(f.channelRuneBuf) {
+					f.trimPrivateWindow()
+					return
+				}
+				r, _ := utf8.DecodeRune(f.channelRuneBuf)
+				buf := f.channelRuneBuf
+				f.channelRuneBuf = nil
+				if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) {
+					f.trimPrivateWindow()
+					return
+				}
+				f.specialWaitChannel = false
+				f.privChannelOpen = false
+				for _, b := range buf {
+					_ = f.advanceToolJSONState(b)
+				}
+				f.trimPrivateWindow()
+				return
+			}
+			if len(f.channelBuf) == 0 && unicode.IsSpace(rune(c)) {
+				f.trimPrivateWindow()
+				return
+			}
+			if piNameByte(c) {
+				if len(f.channelBuf) < 128 {
+					f.channelBuf = append(f.channelBuf, c)
+				}
+				f.trimPrivateWindow()
+				return
+			}
+			chName := strings.ToLower(string(f.channelBuf))
+			f.channelBuf = f.channelBuf[:0]
+			f.specialWaitChannel = false
+			f.privChannelOpen = chName != "" && chName != "final"
+		}
+		if f.privChannelOpen {
+			if name, exact, ok := piPrivateOpenSuffix(f.held); ok {
+				if piIsPrivateBlockTag(name) {
+					f.toolSawPrivate = true
+				}
+				if exact {
+					if piToolTagNames[name] {
+						f.sawToolTag = true
+					}
+					if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
+						f.privMismatch = true
+					} else {
+						f.privStack = append(f.privStack, name)
+					}
+				} else {
+					f.privPendingOpen = true
+					f.privPendingName = name
+					f.attrQuote = 0
+					f.tagLastByte = c
+				}
+				f.trimPrivateWindow()
+				return
+			}
+			if piHarmonyChannelHeaderSuffix(f.held) {
+				f.toolSawPrivate = true
+				f.specialWaitChannel = true
+				f.channelBuf = f.channelBuf[:0]
+				f.channelRuneBuf = nil
+				f.trimPrivateWindow()
+				return
+			}
+			if _, boundary := piSpecialToolCloseKind(f.held); boundary {
+				f.privChannelOpen = false
+			}
+			f.trimPrivateWindow()
+			return
+		}
 		inJSONString := f.advanceToolJSONState(c)
 		if !inJSONString {
+			if name, exact, ok := piPrivateOpenSuffix(f.held); ok && piIsPrivateBlockTag(name) {
+				f.toolSawPrivate = true
+				if exact {
+					f.privStack = append(f.privStack[:0], name)
+				} else {
+					f.privPendingOpen = true
+					f.privPendingName = name
+					f.attrQuote = 0
+					f.tagLastByte = c
+				}
+				f.toolColonAngle = false
+				f.trimPrivateWindow()
+				return
+			}
+			if piHarmonyChannelHeaderSuffix(f.held) {
+				f.toolSawPrivate = true
+				f.specialWaitChannel = true
+				f.channelBuf = f.channelBuf[:0]
+				f.channelRuneBuf = nil
+				f.toolColonAngle = false
+				f.trimPrivateWindow()
+				return
+			}
+			if piHasHarmonyDirectPrivateSuffix(f.held) {
+				f.toolSawPrivate = true
+				f.privChannelOpen = true
+				f.toolColonAngle = false
+				f.trimPrivateWindow()
+				return
+			}
 			if piSpecialToolOpenSuffix(f.held) {
 				if f.specialToolDepth >= piPrivateMaxDepth || f.specialToolOverflow {
 					f.specialToolOverflow = true
 				} else {
 					f.specialToolDepth++
 				}
+				f.toolColonAngle = false
 				f.trimPrivateWindow()
 				return
 			}
 			if matched, boundary := piSpecialToolCloseKind(f.held); matched {
+				colonAngle := f.toolColonAngle
+				f.toolColonAngle = false
 				if !f.specialToolOverflow {
 					if boundary || f.specialToolDepth <= 1 {
-						if !boundary && (f.toolJSONDepth > 0 || f.toolAfterColon) {
+						if !boundary && (f.toolJSONDepth > 0 || f.toolAfterColon || colonAngle || f.toolUnquotedVal) {
+							if f.toolAfterColon || colonAngle {
+								f.toolUnquotedVal = true
+							}
 							f.ambigPending = true
 							f.ambigOverflowOrPrivate = f.specialToolRawOverflow || f.toolSawPrivate
 							if !f.ambigOverflowOrPrivate {
@@ -1927,6 +2316,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 					f.specialToolDepth--
 				}
 			}
+			if c == '>' {
+				f.toolColonAngle = false
+			}
 		}
 		f.trimPrivateWindow()
 
@@ -1941,8 +2333,12 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				strings.EqualFold(string(f.ambigTail[len(f.ambigTail)-len(f.closeTag):]), f.closeTag) {
 				f.toolJSONInString = false
 				f.toolJSONEscaped = false
+				f.toolInKeyString = false
+				f.toolLastStringByte = 0
 				f.toolPrevIdent = false
 				f.toolAfterColon = false
+				f.toolColonAngle = false
+				f.toolUnquotedVal = false
 				f.toolSawPrivate = f.toolSawPrivate || f.ambigTailSawPrivate
 				f.ambigTailSawPrivate = false
 				if !f.ambigOverflowOrPrivate && !f.toolSawPrivate && len(f.ambigRaw)+len(f.ambigTail) <= piToolBlockLimit {
@@ -1964,9 +2360,14 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				}
 				return
 			}
-			if piBufferEndsWithToolOpen(f.ambigTail) || len(f.ambigTail) >= piToolBlockLimit {
-				f.commitAmbiguousToolClose(out)
+			if c == '>' {
+				f.toolColonAngle = false
 			}
+			if piBufferEndsWithToolOpen(f.ambigTail) {
+				f.commitAmbiguousToolClose(out)
+				return
+			}
+			f.trimAmbigTailWindow()
 			return
 		}
 
@@ -1993,6 +2394,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.tagLastByte = c
 			} else {
 				f.privPendingOpen = false
+				f.toolColonAngle = false
 				if piIsPrivateBlockTag(f.privPendingName) {
 					f.toolSawPrivate = true
 				}
@@ -2012,17 +2414,25 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			f.trimXMLHeld()
 			return
 		}
-		inJSONString := f.advanceToolJSONState(c)
+		inJSONString := false
+		if !f.hasInnerXMLPrivateScope() {
+			inJSONString = f.advanceToolJSONState(c)
+		}
 		if inJSONString {
 			f.trimXMLHeld()
 			return
 		}
 		if name, ok := piPrivateCloseSuffix(f.held); ok {
+			colonAngle := f.toolColonAngle
+			f.toolColonAngle = false
 			if !f.privMismatch {
 				if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
 					f.privStack = f.privStack[:n-1]
 					if len(f.privStack) == 0 {
-						if f.toolJSONDepth > 0 || f.toolAfterColon {
+						if f.toolJSONDepth > 0 || f.toolAfterColon || colonAngle || f.toolUnquotedVal {
+							if f.toolAfterColon || colonAngle {
+								f.toolUnquotedVal = true
+							}
 							f.ambigPending = true
 							f.ambigOverflowOrPrivate = f.toolOverflow || f.toolSawPrivate
 							if !f.ambigOverflowOrPrivate {
@@ -2056,6 +2466,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			return
 		}
 		if name, exact, ok := piPrivateOpenSuffix(f.held); ok {
+			f.toolColonAngle = false
 			if piIsPrivateBlockTag(name) {
 				f.toolSawPrivate = true
 			}
@@ -2077,6 +2488,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			}
 			f.trimXMLHeld()
 			return
+		}
+		if c == '>' {
+			f.toolColonAngle = false
 		}
 		if !f.toolOverflow && len(f.held) >= piToolBlockLimit {
 			f.toolOverflow = true
@@ -2180,6 +2594,14 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			f.hasChannel = true
 			f.channelPrivate = false
 			f.lastWasCR = false
+			if len(f.privStack) > 0 || f.privMismatch {
+				f.held = f.held[:0]
+				f.state = piPrivateBlock
+				for _, b := range buf {
+					f.consume(b, out)
+				}
+				return
+			}
 			f.state = piPlain
 			for _, b := range buf {
 				f.consume(b, out)
@@ -2201,6 +2623,13 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		f.channelPrivate = name != "" && name != "final"
 		if !f.channelPrivate {
 			f.lastWasCR = false
+		}
+		if !f.channelPrivate && (len(f.privStack) > 0 || f.privMismatch) {
+			f.hasChannel = false
+			f.held = f.held[:0]
+			f.state = piPrivateBlock
+			f.consume(c, out)
+			return
 		}
 		if c == '<' {
 			f.state = piAngle
@@ -2258,7 +2687,18 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		if c == '>' {
 			if f.angleSuppress {
 				f.angleSuppress = false
+				if !f.tagTool && f.tagLastByte != '/' {
+					name := strings.TrimSuffix(strings.TrimPrefix(f.closeTag, "</"), ">")
+					if name != "" {
+						if len(f.privStack) >= piPrivateMaxDepth || f.privMismatch {
+							f.privMismatch = true
+						} else {
+							f.privStack = append(f.privStack, name)
+						}
+					}
+				}
 				f.held = f.held[:0]
+				f.closeTag = ""
 				f.tagTool = false
 				f.toolOverflow = false
 				f.state = piSuppressChannel
