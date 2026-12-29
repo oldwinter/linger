@@ -32,8 +32,9 @@ func zm6MedianExplain(
 
 // TestPG17ZeroMigSixQueriesSkewRegressions verifies differential parity and
 // EXPLAIN (ANALYZE, BUFFERS) bounds on adversarial PG17 skew shapes: 1,000-room
-// search (before and after VACUUM), few-room short/wildcard/CJK/common/cursor
-// search including deleted and work Rooms, handover task-Room cardinalities
+// search (before, after VACUUM, and padded to 65 pages), few-room short,
+// wildcard, CJK, common, and 17-room cursor search including deleted and
+// 1,000-message excluded work Rooms, handover task-Room cardinalities
 // (N=1, 10, 62, 63, 1000) with multiple meta Contexts, and 64,000-item hot Rooms.
 func TestPG17ZeroMigSixQueriesSkewRegressions(t *testing.T) {
 	type skewBenchCase struct {
@@ -117,6 +118,62 @@ COMMIT;
 ANALYZE;
 `, n)
 	}
+
+	seedFewRoomsSQL := `
+BEGIN;
+SET LOCAL session_replication_role = replica;
+INSERT INTO accounts(id, email, password_hash) SELECT 'acct_' || g, 'u' || g || '@zm6.invalid', 'h' FROM generate_series(1, 21) g;
+INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle)
+SELECT 'h_' || g, 't_' || ((g - 1) % 5 + 1), 'human', 'Human ' || g, 'acct_' || g, NULL FROM generate_series(1, 21) g
+UNION ALL SELECT 'ag_' || g, 't_' || ((g - 1) % 5 + 1), 'agent', 'Agent ' || g, NULL, 'ag_' || g FROM generate_series(1, 100) g;
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, direct_human_actor_id, direct_agent_actor_id, parent_room_id, root_message_id)
+SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'Room ' || g, 'h_' || ((g - 1) % 5 + 1), CASE WHEN g <= 20 THEN 'h_' || ((g - 1) % 5 + 1) ELSE NULL END,
+       CASE WHEN g <= 20 THEN 'ag_' || g ELSE NULL END, CASE WHEN g > 120 THEN 'r_' || ((g - 121) % 25 + 1) ELSE NULL END, CASE WHEN g > 120 THEN 'm_root_' || g ELSE NULL END FROM generate_series(1, 160) g;
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('r_quiet', 't_1', 'Quiet Room', 'h_1');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, deletion_started_at, deletion_started_by_actor_id, deleted_at, deleted_by_actor_id)
+VALUES ('r_del_p', 't_1', 'Deleted Parent', 'h_1', timestamptz '2026-12-20T00:00:00Z', 'h_1', timestamptz '2026-12-20T00:00:00Z', 'h_1');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, parent_room_id, root_message_id) VALUES ('r_del_th', 't_1', 'Orphan Thread', 'h_1', 'r_del_p', 'm_del_root');
+INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('r_few_work', 't_1', 'Few Work Room', 'h_1'), ('r_few_dep', 't_1', 'Few Departed Room', 'h_1');
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'h_' || ((g - 1) % 5 + 1), 'owner', 'h_' || ((g - 1) % 5 + 1), 'ep_h_' || g FROM generate_series(1, 120) g
+UNION ALL SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'ag_' || ((g - 1) % 5 + 1), 'member', 'h_' || ((g - 1) % 5 + 1), 'ep_ag_' || g FROM generate_series(1, 120) g;
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id) VALUES
+  ('r_31', 't_1', 'h_6', 'member', 'h_1', 'ep_h6_31'),
+  ('r_31', 't_1', 'h_11', 'member', 'h_1', 'ep_h11_1'), ('r_36', 't_1', 'h_11', 'member', 'h_1', 'ep_h11_2'),
+  ('r_41', 't_1', 'h_11', 'member', 'h_1', 'ep_h11_3'), ('r_46', 't_1', 'h_11', 'member', 'h_1', 'ep_h11_4'),
+  ('r_31', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_1'), ('r_36', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_2'),
+  ('r_41', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_3'), ('r_46', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_4'),
+  ('r_51', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_5'),
+  ('r_del_p', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_del'),
+  ('r_56', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_56'),
+  ('r_61', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_61'),
+  ('r_few_work', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_work'),
+  ('r_few_dep', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_dep');
+UPDATE rooms
+SET deletion_started_at = timestamptz '2026-12-20T00:00:00Z',
+    deletion_started_by_actor_id = 'h_1',
+    deleted_at = timestamptz '2026-12-20T00:00:00Z',
+    deleted_by_actor_id = 'h_1'
+WHERE id IN ('r_56', 'r_61');
+INSERT INTO room_member_states(room_id, actor_id, read_through_room_seq, left_at, participation_epoch_id, left_room_seq) VALUES
+  ('r_few_dep', 'h_21', 1, timestamptz '2026-12-22T00:00:00Z', 'ep_h21_dep', 1);
+INSERT INTO work_item_room_links(work_item_id, tenant_id, link_type, room_id, linked_by_actor_id) VALUES
+  ('wi_few_work', 't_1', 'work', 'r_few_work', 'h_1');
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq)
+SELECT 'm_' || g, 't_' || (((g - 1) % 160) % 5 + 1), 'r_' || ((g - 1) % 160 + 1), 'h_' || (((g - 1) % 160) % 5 + 1),
+       CASE WHEN g % 7 = 0 THEN 'commonword status update ' || g ELSE 'routine chat message ' || g END,
+       timestamptz '2026-12-01T00:00:00Z' + (g * interval '10 seconds'), '[{"type":"text","text":"x"}]'::jsonb, 'conversation', g FROM generate_series(1, 24000) g;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) VALUES
+  ('m_del_th_1', 't_1', 'r_del_th', 'h_1', 'commonword orphan thread hidden', timestamptz '2026-12-25T10:00:00Z', '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 1),
+  ('m_few_work_1', 't_1', 'r_few_work', 'h_1', 'commonword work room hidden', timestamptz '2026-12-25T10:01:00Z', '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 1),
+  ('m_few_dep_1', 't_1', 'r_few_dep', 'h_1', 'commonword departed visible', timestamptz '2026-12-25T10:02:00Z', '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 1),
+  ('m_few_dep_2', 't_1', 'r_few_dep', 'h_1', 'commonword departed hidden', timestamptz '2026-12-25T10:03:00Z', '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 2);
+INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload) VALUES
+  ('ev_few_dep_1', 't_1', 'r_few_dep', 1, 'message.created', 'h_1', 'm_few_dep_1', '{}'::jsonb),
+  ('ev_few_dep_2', 't_1', 'r_few_dep', 2, 'message.created', 'h_1', 'm_few_dep_2', '{}'::jsonb);
+COMMIT;
+ANALYZE;
+`
 
 	runBenchSuite := func(t *testing.T, conn *pgxpool.Conn, prefix string, cases []skewBenchCase) {
 		t.Helper()
@@ -355,61 +412,6 @@ ANALYZE;
 		pool := zm6SetupIsolatedPool(t, "zm6_few_rooms")
 		ctx := t.Context()
 
-		seedFewRoomsSQL := `
-BEGIN;
-SET LOCAL session_replication_role = replica;
-INSERT INTO accounts(id, email, password_hash) SELECT 'acct_' || g, 'u' || g || '@zm6.invalid', 'h' FROM generate_series(1, 21) g;
-INSERT INTO actors(id, tenant_id, kind, display_name, account_id, handle)
-SELECT 'h_' || g, 't_' || ((g - 1) % 5 + 1), 'human', 'Human ' || g, 'acct_' || g, NULL FROM generate_series(1, 21) g
-UNION ALL SELECT 'ag_' || g, 't_' || ((g - 1) % 5 + 1), 'agent', 'Agent ' || g, NULL, 'ag_' || g FROM generate_series(1, 100) g;
-INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, direct_human_actor_id, direct_agent_actor_id, parent_room_id, root_message_id)
-SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'Room ' || g, 'h_' || ((g - 1) % 5 + 1), CASE WHEN g <= 20 THEN 'h_' || ((g - 1) % 5 + 1) ELSE NULL END,
-       CASE WHEN g <= 20 THEN 'ag_' || g ELSE NULL END, CASE WHEN g > 120 THEN 'r_' || ((g - 121) % 25 + 1) ELSE NULL END, CASE WHEN g > 120 THEN 'm_root_' || g ELSE NULL END FROM generate_series(1, 160) g;
-INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('r_quiet', 't_1', 'Quiet Room', 'h_1');
-INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, deletion_started_at, deletion_started_by_actor_id, deleted_at, deleted_by_actor_id)
-VALUES ('r_del_p', 't_1', 'Deleted Parent', 'h_1', timestamptz '2026-12-20T00:00:00Z', 'h_1', timestamptz '2026-12-20T00:00:00Z', 'h_1');
-INSERT INTO rooms(id, tenant_id, name, created_by_actor_id, parent_room_id, root_message_id) VALUES ('r_del_th', 't_1', 'Orphan Thread', 'h_1', 'r_del_p', 'm_del_root');
-INSERT INTO rooms(id, tenant_id, name, created_by_actor_id) VALUES ('r_few_work', 't_1', 'Few Work Room', 'h_1'), ('r_few_dep', 't_1', 'Few Departed Room', 'h_1');
-INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
-SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'h_' || ((g - 1) % 5 + 1), 'owner', 'h_' || ((g - 1) % 5 + 1), 'ep_h_' || g FROM generate_series(1, 120) g
-UNION ALL SELECT 'r_' || g, 't_' || ((g - 1) % 5 + 1), 'ag_' || ((g - 1) % 5 + 1), 'member', 'h_' || ((g - 1) % 5 + 1), 'ep_ag_' || g FROM generate_series(1, 120) g;
-INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id) VALUES
-  ('r_31', 't_1', 'h_6', 'member', 'h_1', 'ep_h6_31'),
-  ('r_31', 't_1', 'h_11', 'member', 'h_1', 'ep_h11_1'), ('r_36', 't_1', 'h_11', 'member', 'h_1', 'ep_h11_2'),
-  ('r_41', 't_1', 'h_11', 'member', 'h_1', 'ep_h11_3'), ('r_46', 't_1', 'h_11', 'member', 'h_1', 'ep_h11_4'),
-  ('r_31', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_1'), ('r_36', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_2'),
-  ('r_41', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_3'), ('r_46', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_4'),
-  ('r_51', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_5'),
-  ('r_del_p', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_del'),
-  ('r_56', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_56'),
-  ('r_61', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_61'),
-  ('r_few_work', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_work'),
-  ('r_few_dep', 't_1', 'h_21', 'member', 'h_1', 'ep_h21_dep');
-UPDATE rooms
-SET deletion_started_at = timestamptz '2026-12-20T00:00:00Z',
-    deletion_started_by_actor_id = 'h_1',
-    deleted_at = timestamptz '2026-12-20T00:00:00Z',
-    deleted_by_actor_id = 'h_1'
-WHERE id IN ('r_56', 'r_61');
-INSERT INTO room_member_states(room_id, actor_id, read_through_room_seq, left_at, participation_epoch_id, left_room_seq) VALUES
-  ('r_few_dep', 'h_21', 1, timestamptz '2026-12-22T00:00:00Z', 'ep_h21_dep', 1);
-INSERT INTO work_item_room_links(work_item_id, tenant_id, link_type, room_id, linked_by_actor_id) VALUES
-  ('wi_few_work', 't_1', 'work', 'r_few_work', 'h_1');
-INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq)
-SELECT 'm_' || g, 't_' || (((g - 1) % 160) % 5 + 1), 'r_' || ((g - 1) % 160 + 1), 'h_' || (((g - 1) % 160) % 5 + 1),
-       CASE WHEN g % 7 = 0 THEN 'commonword status update ' || g ELSE 'routine chat message ' || g END,
-       timestamptz '2026-12-01T00:00:00Z' + (g * interval '10 seconds'), '[{"type":"text","text":"x"}]'::jsonb, 'conversation', g FROM generate_series(1, 24000) g;
-INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq) VALUES
-  ('m_del_th_1', 't_1', 'r_del_th', 'h_1', 'commonword orphan thread hidden', timestamptz '2026-12-25T10:00:00Z', '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 1),
-  ('m_few_work_1', 't_1', 'r_few_work', 'h_1', 'commonword work room hidden', timestamptz '2026-12-25T10:01:00Z', '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 1),
-  ('m_few_dep_1', 't_1', 'r_few_dep', 'h_1', 'commonword departed visible', timestamptz '2026-12-25T10:02:00Z', '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 1),
-  ('m_few_dep_2', 't_1', 'r_few_dep', 'h_1', 'commonword departed hidden', timestamptz '2026-12-25T10:03:00Z', '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 2);
-INSERT INTO room_events(event_id, tenant_id, room_id, room_seq, event_type, actor_id, resource_id, payload) VALUES
-  ('ev_few_dep_1', 't_1', 'r_few_dep', 1, 'message.created', 'h_1', 'm_few_dep_1', '{}'::jsonb),
-  ('ev_few_dep_2', 't_1', 'r_few_dep', 2, 'message.created', 'h_1', 'm_few_dep_2', '{}'::jsonb);
-COMMIT;
-ANALYZE;
-`
 		if _, err := pool.Exec(ctx, seedFewRoomsSQL); err != nil {
 			t.Fatalf("seed few-room skew db: %v", err)
 		}
@@ -505,6 +507,231 @@ ANALYZE;
 			})
 		}
 		runBenchSuite(t, conn, "few_rooms", cases)
+	})
+
+	t.Run("Pad65Skew1k", func(t *testing.T) {
+		pool := zm6SetupIsolatedPool(t, "zm6_pad65")
+		ctx := t.Context()
+
+		if _, err := pool.Exec(ctx, seedSkewRoomsSQL(1000)); err != nil {
+			t.Fatalf("seed pad65 base db: %v", err)
+		}
+		padSQL := `
+BEGIN;
+SET LOCAL session_replication_role = replica;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq)
+SELECT 'pad_b_' || i, 't_b', 'r_b1', 'h_b1', 'hello',
+       timestamptz '2026-12-01T00:00:00Z' + (i * interval '1 second'),
+       '[{"type":"text","text":"hello"}]'::jsonb, 'conversation', 100 + i
+FROM generate_series(1, 1624) i;
+COMMIT;
+`
+		if _, err := pool.Exec(ctx, padSQL); err != nil {
+			t.Fatalf("pad pad65 db: %v", err)
+		}
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire conn: %v", err)
+		}
+		defer conn.Release()
+		if _, err := conn.Exec(ctx, "VACUUM (ANALYZE) messages"); err != nil {
+			t.Fatalf("vacuum analyze pad65 messages: %v", err)
+		}
+		var msgPages int64
+		if err := conn.QueryRow(ctx, "SELECT pg_relation_size('messages'::regclass) / 8192").Scan(&msgPages); err != nil {
+			t.Fatalf("query pad65 msg pages: %v", err)
+		}
+		if msgPages < 65 {
+			t.Fatalf("expected messages >= 65 pages after padding, got %d", msgPages)
+		}
+
+		q := store.New(pool)
+		q3Types := []string{"text", "text", "text", "text", "text", "int"}
+		type p3 = store.SearchVoiceLiveMessagesForAccountParams
+		parityChecks := 0
+		for _, tc := range []struct {
+			name     string
+			p        p3
+			nonEmpty bool
+		}{
+			{"acct_a1_hi_hidden_dep", p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, false},
+			{"acct_a1_hello_all", p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hello", PageLimit: 8}, true},
+			{"acct_a1_notfound", p3{AccountID: "acct_a1", TenantID: "t_a", Query: "notfound", PageLimit: 8}, false},
+			{"acct_a2_zero_rooms_hi", p3{AccountID: "acct_a2", TenantID: "t_a", Query: "hi", PageLimit: 8}, false},
+			{"acct_b1_single_room_hello", p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hello", PageLimit: 8}, true},
+		} {
+			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.SearchVoiceLiveMessagesForAccount(ctx, tc.p) })
+			baseArgs := []any{tc.p.AccountID, tc.p.TenantID, tc.p.RoomID, tc.p.Query, tc.p.Cursor, tc.p.PageLimit}
+			parityChecks += zm6AssertParityAllModes(t, conn, "Pad65/Q3/"+tc.name, q3Types, zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs, q3Types, s, a, tc.nonEmpty)
+			if _, err := q.SearchVoiceLiveMessagesForAccount(ctx, tc.p); err != nil {
+				t.Fatalf("Pad65/Q3/%s direct call failed: %v", tc.name, err)
+			}
+		}
+		t.Logf("Pad65 differential parity passed: %d mode-case comparisons (messages=%d pages)", parityChecks, msgPages)
+
+		var cases []skewBenchCase
+		for _, pc := range []struct {
+			name           string
+			p              p3
+			maxB           int64
+			requireAutoGen bool
+		}{
+			{"Q3 pad65 acct_a1 hi", p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hi", PageLimit: 8}, 85, true},
+			{"Q3 pad65 acct_a1 hello all", p3{AccountID: "acct_a1", TenantID: "t_a", Query: "hello", PageLimit: 8}, 250, true},
+			{"Q3 pad65 acct_a1 notfound", p3{AccountID: "acct_a1", TenantID: "t_a", Query: "notfound", PageLimit: 8}, 20, true},
+			{"Q3 pad65 acct_a2 hi", p3{AccountID: "acct_a2", TenantID: "t_a", Query: "hi", PageLimit: 8}, 15, true},
+			{"Q3 pad65 acct_b1 hello", p3{AccountID: "acct_b1", TenantID: "t_b", Query: "hello", PageLimit: 8}, 250, false},
+		} {
+			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.SearchVoiceLiveMessagesForAccount(ctx, pc.p) })
+			baseArgs := []any{pc.p.AccountID, pc.p.TenantID, pc.p.RoomID, pc.p.Query, pc.p.Cursor, pc.p.PageLimit}
+			cases = append(cases, skewBenchCase{
+				name: pc.name, baseTypes: q3Types, baseSQL: zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs: baseArgs,
+				liveTypes: q3Types, liveSQL: s, liveArgs: a,
+				maxCustomBuf: pc.maxB, maxGenericBuf: pc.maxB, maxAutoBuf: pc.maxB,
+				requireAutoGen: pc.requireAutoGen, forbidOverBase: true,
+			})
+		}
+		runBenchSuite(t, conn, "pad65", cases)
+	})
+
+	t.Run("WorkRoom1kFewRooms", func(t *testing.T) {
+		pool := zm6SetupIsolatedPool(t, "zm6_work1k")
+		ctx := t.Context()
+
+		if _, err := pool.Exec(ctx, seedFewRoomsSQL); err != nil {
+			t.Fatalf("seed work1k base db: %v", err)
+		}
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire conn: %v", err)
+		}
+		defer conn.Release()
+		for _, tbl := range []string{"room_members", "messages"} {
+			if _, err := conn.Exec(ctx, "VACUUM (ANALYZE) "+tbl); err != nil {
+				t.Fatalf("vacuum work1k base %s: %v", tbl, err)
+			}
+		}
+		workPadSQL := `
+BEGIN;
+SET LOCAL session_replication_role = replica;
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, created_at, segments, message_kind, room_seq)
+SELECT 'm_few_work_pad_' || i, 't_1', 'r_few_work', 'h_1', 'commonword hi',
+       timestamptz '2026-12-20T00:00:00Z' + (i * interval '1 second'),
+       '[{"type":"text","text":"x"}]'::jsonb, 'conversation', 100 + i
+FROM generate_series(1, 1000) i;
+COMMIT;
+ANALYZE messages;
+`
+		if _, err := conn.Exec(ctx, workPadSQL); err != nil {
+			t.Fatalf("insert 1000 work room messages: %v", err)
+		}
+
+		q := store.New(pool)
+		q3Types := []string{"text", "text", "text", "text", "text", "int"}
+		type p3 = store.SearchVoiceLiveMessagesForAccountParams
+		runWorkChecks := func(phase string) {
+			var cases []skewBenchCase
+			for _, wc := range []struct {
+				name     string
+				p        p3
+				maxB     int64
+				nonEmpty bool
+			}{
+				{fmt.Sprintf("Q3 work1k-%s acct_21 hi", phase), p3{AccountID: "acct_21", TenantID: "t_1", Query: "hi", PageLimit: 8}, 25, false},
+				{fmt.Sprintf("Q3 work1k-%s acct_21 commonword", phase), p3{AccountID: "acct_21", TenantID: "t_1", Query: "commonword", PageLimit: 8}, 40, true},
+			} {
+				s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.SearchVoiceLiveMessagesForAccount(ctx, wc.p) })
+				baseArgs := []any{wc.p.AccountID, wc.p.TenantID, wc.p.RoomID, wc.p.Query, wc.p.Cursor, wc.p.PageLimit}
+				zm6AssertParityAllModes(t, conn, "Work1k/"+phase+"/"+wc.name, q3Types, zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs, q3Types, s, a, wc.nonEmpty)
+				if _, err := q.SearchVoiceLiveMessagesForAccount(ctx, wc.p); err != nil {
+					t.Fatalf("Work1k/%s/%s direct call failed: %v", phase, wc.name, err)
+				}
+				cases = append(cases, skewBenchCase{
+					name: wc.name, baseTypes: q3Types, baseSQL: zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs: baseArgs,
+					liveTypes: q3Types, liveSQL: s, liveArgs: a, forbidSeqScanRels: []string{"messages"},
+					maxCustomBuf: wc.maxB, maxGenericBuf: wc.maxB, maxAutoBuf: wc.maxB,
+					requireAutoGen: true, forbidOverBase: true,
+				})
+			}
+			runBenchSuite(t, conn, "work1k_"+phase, cases)
+		}
+
+		runWorkChecks("prevac")
+		if _, err := conn.Exec(ctx, "VACUUM (ANALYZE) messages"); err != nil {
+			t.Fatalf("vacuum analyze work1k messages: %v", err)
+		}
+		runWorkChecks("postvac")
+	})
+
+	t.Run("Cursor17RoomsCliff", func(t *testing.T) {
+		pool := zm6SetupIsolatedPool(t, "zm6_17rooms")
+		ctx := t.Context()
+
+		if _, err := pool.Exec(ctx, seedFewRoomsSQL); err != nil {
+			t.Fatalf("seed 17-room base db: %v", err)
+		}
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire conn: %v", err)
+		}
+		defer conn.Release()
+		for _, tbl := range []string{"room_members", "messages"} {
+			if _, err := conn.Exec(ctx, "VACUUM (ANALYZE) "+tbl); err != nil {
+				t.Fatalf("vacuum 17-room base %s: %v", tbl, err)
+			}
+		}
+		addMembersSQL := `
+BEGIN;
+SET LOCAL session_replication_role = replica;
+INSERT INTO room_members(room_id, tenant_id, actor_id, role, added_by_actor_id, membership_epoch_id)
+SELECT 'r_' || g, 't_1', 'h_16', 'member', 'h_1', 'ep_h16_ext_' || g
+FROM generate_series(66, 116, 5) g
+UNION ALL
+SELECT 'r_26', 't_1', 'h_16', 'member', 'h_1', 'ep_h16_ext_26';
+COMMIT;
+ANALYZE room_members;
+`
+		if _, err := conn.Exec(ctx, addMembersSQL); err != nil {
+			t.Fatalf("add 17-room memberships: %v", err)
+		}
+		var memberRooms int64
+		if err := conn.QueryRow(ctx, "SELECT count(*) FROM room_members WHERE actor_id = 'h_16'").Scan(&memberRooms); err != nil {
+			t.Fatalf("count h_16 memberships: %v", err)
+		}
+		if memberRooms != 17 {
+			t.Fatalf("expected 17 memberships for h_16, got %d", memberRooms)
+		}
+
+		q := store.New(pool)
+		q3Types := []string{"text", "text", "text", "text", "text", "int"}
+		type p3 = store.SearchVoiceLiveMessagesForAccountParams
+		var cases []skewBenchCase
+		for _, rc := range []struct {
+			name     string
+			p        p3
+			maxB     int64
+			nonEmpty bool
+		}{
+			{"Q3 17-rooms hi+m_191", p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", Cursor: "m_191", PageLimit: 8}, 100, false},
+			{"Q3 17-rooms commonword+m_191", p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", Cursor: "m_191", PageLimit: 8}, 140, true},
+			{"Q3 17-rooms notfound+m_191", p3{AccountID: "acct_16", TenantID: "t_1", Query: "notfound", Cursor: "m_191", PageLimit: 8}, 130, false},
+			{"Q3 17-rooms hi no-cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: "hi", PageLimit: 8}, 650, false},
+			{"Q3 17-rooms commonword no-cursor", p3{AccountID: "acct_16", TenantID: "t_1", Query: "commonword", PageLimit: 8}, 650, true},
+		} {
+			s, a := zm6SpySQL(func(sq *store.Queries) { _, _ = sq.SearchVoiceLiveMessagesForAccount(ctx, rc.p) })
+			baseArgs := []any{rc.p.AccountID, rc.p.TenantID, rc.p.RoomID, rc.p.Query, rc.p.Cursor, rc.p.PageLimit}
+			zm6AssertParityAllModes(t, conn, "Cursor17/"+rc.name, q3Types, zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs, q3Types, s, a, rc.nonEmpty)
+			if _, err := q.SearchVoiceLiveMessagesForAccount(ctx, rc.p); err != nil {
+				t.Fatalf("Cursor17/%s direct call failed: %v", rc.name, err)
+			}
+			cases = append(cases, skewBenchCase{
+				name: rc.name, baseTypes: q3Types, baseSQL: zm6BaseSearchVoiceLiveMessagesForAccountSQL, baseArgs: baseArgs,
+				liveTypes: q3Types, liveSQL: s, liveArgs: a, forbidSeqScanRels: []string{"messages"},
+				maxCustomBuf: rc.maxB, maxGenericBuf: rc.maxB, maxAutoBuf: rc.maxB,
+				requireAutoGen: true, forbidOverBase: true,
+			})
+		}
+		runBenchSuite(t, conn, "cursor17", cases)
 	})
 
 	t.Run("HotRoom64kWorkItemsSkew", func(t *testing.T) {
