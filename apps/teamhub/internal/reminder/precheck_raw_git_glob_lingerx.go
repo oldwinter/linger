@@ -743,6 +743,14 @@ func addPOSIXCharClassBits(mask *[4]uint64, name string) bool {
 		setGlobBitRange(mask, 'A', 'Z')
 		setGlobBitRange(mask, '0', '9')
 		return true
+	case "blank":
+		setGlobBit(mask, ' ')
+		setGlobBit(mask, '\t')
+		return true
+	case "cntrl":
+		setGlobBitRange(mask, 0x00, 0x1f)
+		setGlobBit(mask, 0x7f)
+		return true
 	case "word":
 		setGlobBitRange(mask, 'a', 'z')
 		setGlobBitRange(mask, 'A', 'Z')
@@ -757,8 +765,24 @@ func addPOSIXCharClassBits(mask *[4]uint64, name string) bool {
 		setGlobBitRange(mask, 'a', 'f')
 		setGlobBitRange(mask, 'A', 'F')
 		return true
-	case "ascii", "graph", "print":
+	case "graph":
 		setGlobBitRange(mask, 0x21, 0x7e)
+		return true
+	case "print":
+		setGlobBitRange(mask, 0x20, 0x7e)
+		return true
+	case "punct":
+		setGlobBitRange(mask, 0x21, 0x2f)
+		setGlobBitRange(mask, 0x3a, 0x40)
+		setGlobBitRange(mask, 0x5b, 0x60)
+		setGlobBitRange(mask, 0x7b, 0x7e)
+		return true
+	case "space":
+		setGlobBitRange(mask, 0x09, 0x0d)
+		setGlobBit(mask, ' ')
+		return true
+	case "ascii":
+		setGlobBitRange(mask, 0x00, 0x7f)
 		return true
 	default:
 		return false

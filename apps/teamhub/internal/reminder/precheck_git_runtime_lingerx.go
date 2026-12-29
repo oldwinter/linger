@@ -19,71 +19,6 @@ const (
 	maxGitLsTreeCaptureBytes = 256 << 10
 )
 
-func isSafeGitPrecheckConfigListing(raw []byte) bool {
-	if len(raw) == 0 {
-		return true
-	}
-	trimmed := bytes.TrimSuffix(raw, []byte{0})
-	if len(trimmed) == 0 {
-		return true
-	}
-	parts := bytes.Split(trimmed, []byte{0})
-	if len(parts)%2 != 0 {
-		return false
-	}
-	for i := 0; i < len(parts); i += 2 {
-		scope := strings.ToLower(string(parts[i]))
-		name := strings.ToLower(string(parts[i+1]))
-		if strings.HasPrefix(name, "filter.") || name == "core.worktree" {
-			return false
-		}
-		if scope == "command" {
-			continue
-		}
-		if isBlockedRepoGitConfigKey(name) {
-			return false
-		}
-	}
-	return true
-}
-
-func isBlockedRepoGitConfigKey(lowerName string) bool {
-	if strings.HasPrefix(lowerName, "includeif.") ||
-		(strings.HasPrefix(lowerName, "credential.") && strings.HasSuffix(lowerName, ".helper")) ||
-		(strings.HasPrefix(lowerName, "remote.") && (strings.HasSuffix(lowerName, ".uploadpack") || strings.HasSuffix(lowerName, ".receivepack"))) {
-		return true
-	}
-	switch lowerName {
-	case "include.path",
-		"blame.ignorerevsfile",
-		"mailmap.file",
-		"mailmap.blob",
-		"diff.orderfile",
-		"core.excludesfile",
-		"core.attributesfile",
-		"commit.template",
-		"core.hookspath",
-		"core.fsmonitor",
-		"core.sshcommand",
-		"core.askpass",
-		"core.gitproxy",
-		"core.editor",
-		"diff.external",
-		"fsck.skiplist",
-		"gpg.program",
-		"gpg.ssh.program",
-		"gpg.x509.program",
-		"credential.helper",
-		"http.cookiefile",
-		"http.sslcainfo",
-		"http.sslcert",
-		"http.sslkey":
-		return true
-	default:
-		return false
-	}
-}
-
 func isGitDiffColonBlobPair(inv parsedReadOnlyGitInvocation) bool {
 	if inv.subcommand != "diff" || len(inv.preDoubleDashArgs) != 2 || len(inv.positionalArgs) != 2 {
 		return false
@@ -123,8 +58,111 @@ func verifyConfinedGitRuntimePolicy(
 	switch inv.subcommand {
 	case "cat-file", "show", "diff", "ls-tree":
 		return verifyConfinedGitObjectOperands(runCtx, parentCtx, execPath, args, inv, env, workDir)
+	case "log":
+		if hasFollow, followPath, followOK := gitLogFollowPathspec(inv); hasFollow {
+			if !followOK {
+				return false, false, false
+			}
+			return verifyConfinedGitFollowTarget(runCtx, parentCtx, execPath, args, inv, followPath, env, workDir, resolvedRoot)
+		}
 	}
 	return true, false, false
+}
+
+func verifyConfinedGitFollowTarget(
+	runCtx, parentCtx context.Context,
+	execPath string,
+	args []string,
+	inv parsedReadOnlyGitInvocation,
+	followPath string,
+	env []string,
+	workDir, resolvedRoot string,
+) (allowed, timedOut, canceled bool) {
+	if resolvedRoot == "" {
+		return false, false, false
+	}
+	topProbe := append(slices.Clone(args[:inv.subcommandIdx]), "rev-parse", "--show-toplevel")
+	topCmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(topProbe))
+	topCmd.Dir, topCmd.Env = workDir, env
+	topOut := &limitedPrecheckBuffer{limit: 8 << 10}
+	topCode, topTimedOut, topCanceled, topErr := executePrecheckProcess(runCtx, parentCtx, topCmd, precheckStderrDiscard, topOut)
+	if topTimedOut || topCanceled {
+		return false, topTimedOut, topCanceled
+	}
+	if topErr != nil || topCode != 0 || topOut.Truncated() {
+		return false, false, false
+	}
+	topLevel, err := resolveDirectoryInsideRoot(resolvedRoot, strings.TrimSpace(string(topOut.Bytes())))
+	if err != nil {
+		return false, false, false
+	}
+
+	effectiveDir := workDir
+	for _, cDir := range inv.globalCDirs {
+		effectiveDir = filepath.Join(effectiveDir, cDir)
+	}
+	resolvedEff, err := resolveDirectoryInsideRoot(resolvedRoot, effectiveDir)
+	if err != nil {
+		return false, false, false
+	}
+	absTarget := filepath.Clean(filepath.Join(resolvedEff, filepath.FromSlash(followPath)))
+	repoRel, err := filepath.Rel(topLevel, absTarget)
+	if err != nil || !isWithinPrecheckRel(repoRel) || repoRel == "." {
+		return false, false, false
+	}
+	repoRelSlash := filepath.ToSlash(repoRel)
+	if isProtectedPrecheckPath(repoRelSlash) {
+		return false, false, false
+	}
+
+	isRegularOnDisk := false
+	if info, lerr := os.Lstat(absTarget); lerr == nil {
+		if info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(absTarget, info) {
+			return false, false, false
+		}
+		isRegularOnDisk = info.Mode().IsRegular()
+	}
+
+	startRevs := []string{"HEAD"}
+	if inv.hasDoubleDash && len(inv.preDoubleDashArgs) > 0 {
+		startRevs = nil
+		for _, rev := range inv.preDoubleDashArgs {
+			if strings.Contains(rev, "..") {
+				_, right, _ := strings.Cut(rev, "..")
+				right = strings.TrimPrefix(right, ".")
+				if right != "" {
+					startRevs = append(startRevs, right)
+				}
+				continue
+			}
+			startRevs = append(startRevs, rev)
+		}
+		if len(startRevs) == 0 {
+			startRevs = []string{"HEAD"}
+		}
+	}
+
+	prefix := slices.Clone(args[:inv.subcommandIdx])
+	foundBlobInRev := false
+	for _, rev := range startRevs {
+		probeArgs := append(slices.Clone(prefix), "cat-file", "-t", rev+":"+repoRelSlash)
+		cmd := buildDirectPrecheckCommand(execPath, hardenGitPrecheckBaseArgs(probeArgs))
+		cmd.Dir, cmd.Env = workDir, env
+		out := &limitedPrecheckBuffer{limit: 256}
+		code, to, canc, execErr := executePrecheckProcess(runCtx, parentCtx, cmd, precheckStderrDiscard, out)
+		if to || canc {
+			return false, to, canc
+		}
+		if execErr != nil || code != 0 || out.Truncated() {
+			continue
+		}
+		objType := strings.TrimSpace(string(out.Bytes()))
+		if objType != "blob" {
+			return false, false, false
+		}
+		foundBlobInRev = true
+	}
+	return isRegularOnDisk || foundBlobInRev, false, false
 }
 
 func verifyConfinedGitWorkingTree(
@@ -444,17 +482,29 @@ func filterProtectedGitLsTreeOutput(raw []byte, truncated bool, args []string, r
 		return nil
 	}
 	nulDelim := false
+	nameOnly := false
 	for _, a := range inv.subArgs {
 		if a == "--" {
 			break
 		}
 		if a == "-z" {
 			nulDelim = true
-			break
+			continue
 		}
-		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'z') {
+		if strings.HasPrefix(a, "--") {
+			flagName, _, hasEq := strings.Cut(a, "=")
+			if !hasEq && len(flagName) >= 8 {
+				for _, opt := range []string{"--name-only", "--name-status"} {
+					if strings.HasPrefix(opt, flagName) {
+						nameOnly = true
+						break
+					}
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && strings.ContainsRune(a[1:], 'z') {
 			nulDelim = true
-			break
 		}
 	}
 
@@ -496,10 +546,14 @@ func filterProtectedGitLsTreeOutput(raw []byte, truncated bool, args []string, r
 			continue
 		}
 		entryPath := string(rec)
-		if _, afterTab, hasTab := strings.Cut(entryPath, "\t"); hasTab {
-			entryPath = afterTab
+		if !nameOnly {
+			if _, afterTab, hasTab := strings.Cut(entryPath, "\t"); hasTab {
+				entryPath = afterTab
+			}
 		}
-		entryPath = strings.TrimSuffix(entryPath, "\r")
+		if !nulDelim {
+			entryPath = strings.TrimSuffix(entryPath, "\r")
+		}
 		if isProtectedGitLsTreeEntry(entryPath, relPrefix, treePathPrefix) {
 			continue
 		}

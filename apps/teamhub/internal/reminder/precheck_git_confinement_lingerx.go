@@ -19,14 +19,16 @@ const (
 )
 
 type parsedReadOnlyGitInvocation struct {
-	subcommandIdx     int
-	globalCDirs       []string
-	subcommand        string
-	subArgs           []string
-	flagPathArgs      []string
-	lineRangeSpecs    []string
-	preDoubleDashArgs []string
-	positionalArgs    []string
+	subcommandIdx      int
+	globalCDirs        []string
+	subcommand         string
+	subArgs            []string
+	flagPathArgs       []string
+	lineRangeSpecs     []string
+	hasDoubleDash      bool
+	preDoubleDashArgs  []string
+	postDoubleDashArgs []string
+	positionalArgs     []string
 }
 
 func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, bool) {
@@ -107,6 +109,7 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		}
 		if !afterDoubleDash && arg == "--" {
 			afterDoubleDash = true
+			inv.hasDoubleDash = true
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
@@ -175,6 +178,8 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 		}
 		if !afterDoubleDash {
 			inv.preDoubleDashArgs = append(inv.preDoubleDashArgs, arg)
+		} else {
+			inv.postDoubleDashArgs = append(inv.postDoubleDashArgs, arg)
 		}
 		inv.positionalArgs = append(inv.positionalArgs, arg)
 	}
@@ -377,6 +382,17 @@ func validateServerFallbackGitClause(args []string, resolvedRoot string) error {
 	if inv.subcommand == "ls-tree" && len(inv.preDoubleDashArgs) == 0 {
 		return errors.New("git ls-tree requires an explicit tree-ish operand")
 	}
+	if inv.subcommand == "log" {
+		if hasFollow, followPath, followOK := gitLogFollowPathspec(inv); hasFollow {
+			if !followOK {
+				return errors.New("git log --follow requires a single literal non-protected file pathspec")
+			}
+			followAbs := filepath.Join(effectiveDir, filepath.FromSlash(followPath))
+			if info, statErr := os.Lstat(followAbs); statErr == nil && info.IsDir() {
+				return errors.New("git log --follow pathspec must not be a directory")
+			}
+		}
+	}
 	return nil
 }
 
@@ -512,7 +528,7 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 	}
 
 	visited := make(map[string]struct{}, 4)
-	if err := verifyConfinedGitDirTree(gitDir, visited); err != nil {
+	if err := verifyConfinedGitDirTree(gitDir, false, visited); err != nil {
 		return err
 	}
 	if err := verifyConfinedGitAlternates(resolvedRoot, gitDir, visited); err != nil {
@@ -543,7 +559,7 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 		if dirErr != nil {
 			return fmt.Errorf("git commondir escapes confined workspace: %w", dirErr)
 		}
-		if err := verifyConfinedGitDirTree(resolvedCommon, visited); err != nil {
+		if err := verifyConfinedGitDirTree(resolvedCommon, false, visited); err != nil {
 			return err
 		}
 		if err := verifyConfinedGitAlternates(resolvedRoot, resolvedCommon, visited); err != nil {
@@ -555,9 +571,11 @@ func verifyConfinedGitDirMetadata(resolvedRoot, gitDir string) error {
 
 // verifyConfinedGitDirTree recursively inspects a Git metadata directory tree
 // using os.Lstat and os.ReadDir without following symlinks, rejecting any
-// symlink, reparse point, multi-link hardlink, special file, or excessive
-// nesting/size at any depth (including objects/pack, refs/heads, packed-refs).
-func verifyConfinedGitDirTree(rootDir string, visited map[string]struct{}) error {
+// symlink, reparse point, special file, excessive nesting/size, or multi-link
+// hardlink on mutable metadata files (while permitting immutable content-
+// addressed object files under objects/pack/* and objects/<2-hex>/<hex> so
+// `git clone --local` source and clone repositories continue to work).
+func verifyConfinedGitDirTree(rootDir string, isObjectsRoot bool, visited map[string]struct{}) error {
 	cleanRoot := filepath.Clean(rootDir)
 	if _, seen := visited[cleanRoot]; seen {
 		return nil
@@ -571,9 +589,10 @@ func verifyConfinedGitDirTree(rootDir string, visited map[string]struct{}) error
 
 	type walkItem struct {
 		dir   string
+		rel   string
 		depth int
 	}
-	stack := []walkItem{{dir: cleanRoot, depth: 0}}
+	stack := []walkItem{{dir: cleanRoot, rel: "", depth: 0}}
 	entriesSeen := 0
 
 	for len(stack) > 0 {
@@ -589,7 +608,12 @@ func verifyConfinedGitDirTree(rootDir string, visited map[string]struct{}) error
 			if entriesSeen > maxGitDirWalkEntries {
 				return errors.New("git metadata directory exceeds safety walk budget")
 			}
-			childPath := filepath.Join(cur.dir, de.Name())
+			name := de.Name()
+			childPath := filepath.Join(cur.dir, name)
+			childRel := name
+			if cur.rel != "" {
+				childRel = cur.rel + "/" + name
+			}
 			linfo, lerr := os.Lstat(childPath)
 			if lerr != nil {
 				return errors.New("git metadata entry cannot be inspected safely")
@@ -602,8 +626,11 @@ func verifyConfinedGitDirTree(rootDir string, visited map[string]struct{}) error
 				if cur.depth+1 > maxGitDirWalkDepth {
 					return errors.New("git metadata directory nesting exceeds safety depth")
 				}
-				stack = append(stack, walkItem{dir: childPath, depth: cur.depth + 1})
+				stack = append(stack, walkItem{dir: childPath, rel: childRel, depth: cur.depth + 1})
 			case linfo.Mode().IsRegular():
+				if isAllowedHardLinkedGitObjectRelPath(childRel, isObjectsRoot) {
+					continue
+				}
 				links, linkErr := precheckFileLinkCount(childPath, linfo)
 				if linkErr != nil || links != 1 {
 					return errors.New("git metadata hardlink is forbidden")
@@ -614,6 +641,44 @@ func verifyConfinedGitDirTree(rootDir string, visited map[string]struct{}) error
 		}
 	}
 	return nil
+}
+
+func isAllowedHardLinkedGitObjectRelPath(rel string, isObjectsRoot bool) bool {
+	trimmed := rel
+	if !isObjectsRoot {
+		var ok bool
+		trimmed, ok = strings.CutPrefix(trimmed, "objects/")
+		if !ok {
+			return false
+		}
+	}
+	if trimmed == "info/packs" || trimmed == "info/commit-graph" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "info/commit-graphs/"); ok {
+		return rest != "" && !strings.ContainsRune(rest, '/')
+	}
+	dir, file, ok := strings.Cut(trimmed, "/")
+	if !ok || file == "" || strings.ContainsRune(file, '/') {
+		return false
+	}
+	if dir == "pack" {
+		return true
+	}
+	return len(dir) == 2 && isLowerHexString(dir) && len(file) >= 38 && isLowerHexString(file)
+}
+
+func isLowerHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func verifyConfinedGitAlternates(resolvedRoot, gitDir string, visited map[string]struct{}) error {
@@ -651,7 +716,7 @@ func verifyConfinedGitAlternates(resolvedRoot, gitDir string, visited map[string
 		if dirErr != nil {
 			return errors.New("git alternates target escapes confined workspace")
 		}
-		if err := verifyConfinedGitDirTree(resolvedAlt, visited); err != nil {
+		if err := verifyConfinedGitDirTree(resolvedAlt, true, visited); err != nil {
 			return err
 		}
 	}

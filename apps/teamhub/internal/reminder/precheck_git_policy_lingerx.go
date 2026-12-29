@@ -319,7 +319,8 @@ func isUnsafeGitPathOperand(arg string) bool {
 var gitPrecheckConfig = []string{
 	"core.fsmonitor=false", "diff.external=", "core.pager=cat", "pager.grep=false",
 	"log.showSignature=false", "gpg.program=false", "gpg.ssh.program=false", "gpg.x509.program=false",
-	"core.sshCommand=false", "core.attributesFile=" + os.DevNull, "core.hooksPath=" + os.DevNull,
+	"core.sshCommand=false", "core.askPass=false", "core.gitProxy=false", "core.editor=true",
+	"core.attributesFile=" + os.DevNull, "core.hooksPath=" + os.DevNull,
 	"credential.helper=", "submodule.recurse=false",
 	"blame.ignoreRevsFile=", "mailmap.file=", "mailmap.blob=", "log.mailmap=false",
 	"diff.orderFile=" + os.DevNull, "core.excludesFile=" + os.DevNull, "commit.template=",
@@ -355,14 +356,15 @@ func hardenGitPrecheckArgs(args []string) []string {
 	hardened = append(hardened, args[idx+1:]...)
 	inv, parsed := parseReadOnlyGitInvocation(args)
 	switch subcmd {
-	case "grep", "status", "ls-files", "shortlog", "rev-list":
+	case "grep", "status", "ls-files":
 		hardened = append(hardened, gitProtectedExcludePathspecs()...)
 	case "show":
-		if !parsed || (len(inv.lineRangeSpecs) == 0 && !isGitShowColonBlobOnly(inv)) {
+		if !parsed || (len(inv.lineRangeSpecs) == 0 && !isGitShowColonBlobOnly(inv) && !gitShowIsPureMetadataNoPatch(inv)) {
 			hardened = append(hardened, gitProtectedExcludePathspecs()...)
 		}
 	case "log":
-		if !parsed || len(inv.lineRangeSpecs) == 0 {
+		hasFollow, _, followValid := gitLogFollowPathspec(inv)
+		if !parsed || (len(inv.lineRangeSpecs) == 0 && !(hasFollow && followValid) && !gitLogIsPureMetadata(inv)) {
 			hardened = append(hardened, gitProtectedExcludePathspecs()...)
 		}
 	case "diff":
@@ -397,6 +399,9 @@ func applyHardenedGitPrecheckEnv(kept map[string]string) {
 // effective key names and scopes (including -C, includes, and worktreeConfig)
 // before allowing Git to inspect the working tree. Never expose config in Detail.
 func gitPrecheckFiltersSafe(ctx, parent context.Context, executable string, args, env []string, dir string) bool {
+	if parent != nil && parent.Err() != nil {
+		return false
+	}
 	idx := gitSubcommandIndex(args)
 	if idx < 0 {
 		return false
@@ -404,21 +409,14 @@ func gitPrecheckFiltersSafe(ctx, parent context.Context, executable string, args
 	localProbe := append(slices.Clone(args[:idx]), "config", "--local", "--null", "--list", "--name-only")
 	localCmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckBaseArgs(localProbe))
 	localCmd.Dir, localCmd.Env = dir, env
-	localOut := &limitedPrecheckBuffer{limit: 64 << 10}
-	localCode, localTimedOut, localCanceled, localErr := executePrecheckProcess(ctx, parent, localCmd, precheckStderrDiscard, localOut)
-	if localErr != nil || localCode != 0 || localTimedOut || localCanceled || localOut.Truncated() {
+	if !runGitLocalConfigRepoCheck(ctx, localCmd) {
 		return false
 	}
 
 	probe := append(slices.Clone(args[:idx]), "config", "--show-scope", "--includes", "--null", "--list", "--name-only")
 	cmd := buildDirectPrecheckCommand(executable, hardenGitPrecheckBaseArgs(probe))
 	cmd.Dir, cmd.Env = dir, env
-	out := &limitedPrecheckBuffer{limit: 64 << 10}
-	code, timedOut, canceled, err := executePrecheckProcess(ctx, parent, cmd, precheckStderrDiscard, out)
-	if err != nil || code != 0 || timedOut || canceled || out.Truncated() {
-		return false
-	}
-	return isSafeGitPrecheckConfigListing(out.Bytes())
+	return streamInspectGitConfigScopeKeys(ctx, cmd)
 }
 
 func resolvePrecheckExecutable(program, pathEnv string) string {
