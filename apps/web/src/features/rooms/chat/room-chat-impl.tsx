@@ -97,6 +97,11 @@ const LazySimpleChatActionStrip = lazy(() =>
   })),
 );
 
+const LazyMcpMissingDiagnosisHost = lazy(async () => ({
+  default: (await import("./mcp-diagnosis-lingerx/mcp-missing-diagnosis-bar"))
+    .McpMissingDiagnosisHost,
+}));
+
 export function RoomChatImpl() {
   const t = useT();
   // The sub-hooks run in this order so their effects keep the order the Room
@@ -114,7 +119,19 @@ export function RoomChatImpl() {
     setForwardMessage,
     tenantId,
   } = data;
-  const { currentActor, interactions, onboarding, timeline } = state;
+  const {
+    agentStreaming,
+    conversation,
+    currentActor,
+    dock,
+    interactions,
+    onboarding,
+    timeline,
+  } = state;
+  const hasRuntimeEventsForMcpDiagnosis =
+    conversation.streamingRunStatuses.length > 0 &&
+    Object.keys(agentStreaming.runtimePresentationEventsByRunStatusId).length >
+      0;
   const {
     onSaveHelperSnippet,
     registerComposerDraftInserter,
@@ -333,6 +350,18 @@ export function RoomChatImpl() {
               </Suspense>
             ) : null}
             <ReadAloudRoomDock roomId={roomId} tenantId={tenantId} />
+            {hasRuntimeEventsForMcpDiagnosis ? (
+              <Suspense fallback={null}>
+                <LazyMcpMissingDiagnosisHost
+                  redeliverRoomRun={dock.redeliverRoomRun}
+                  runStatuses={conversation.streamingRunStatuses}
+                  runtimePresentationEventsByRunStatusId={
+                    agentStreaming.runtimePresentationEventsByRunStatusId
+                  }
+                  tenantId={tenantId}
+                />
+              </Suspense>
+            ) : null}
             <Suspense fallback={null}>
               <LazyRoomChatComposerSection
                 onStarterAvailabilityChange={handleStarterAvailabilityChange}

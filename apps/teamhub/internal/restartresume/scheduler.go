@@ -402,6 +402,26 @@ func (s *Service) reconcileTrackedTaskDispatches(ctx context.Context, now time.T
 	}
 }
 
+const lookupActiveTasksSQL = `
+	SELECT wi.id::text
+	FROM public.work_items wi
+	WHERE wi.id = ANY($1::text[])
+	  AND wi.kind = 'task'
+	  AND wi.archived_at IS NULL
+	  AND (
+		wi.task_execution_status = 'running'
+		OR EXISTS (
+		  SELECT 1
+		  FROM public.agent_execution_contexts ctx
+		  JOIN public.agent_local_runs run ON run.context_key = ctx.context_key
+		  WHERE ctx.tenant_id = wi.tenant_id
+			AND ctx.task_id = wi.id
+			AND ctx.context_kind = 'alter_ego'
+			AND run.status IN ('queued', 'running')
+		)
+	  )
+`
+
 func (s *Service) lookupActiveTasks(ctx context.Context, taskIDs []string) (map[string]bool, bool) {
 	if len(taskIDs) == 0 {
 		return map[string]bool{}, true
@@ -416,22 +436,7 @@ func (s *Service) lookupActiveTasks(ctx context.Context, taskIDs []string) (map[
 	if s.pool == nil {
 		return nil, false
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT wi.id::text
-		FROM public.work_items wi
-		WHERE wi.id = ANY($1::text[])
-		  AND wi.archived_at IS NULL
-		  AND (
-			wi.task_execution_status = 'running'
-			OR EXISTS (
-			  SELECT 1
-			  FROM public.agent_execution_contexts ctx
-			  JOIN public.agent_local_runs run ON run.context_key = ctx.context_key
-			  WHERE ctx.task_id = wi.id
-				AND run.status IN ('queued', 'running')
-			)
-		  )
-	`, taskIDs)
+	rows, err := s.pool.Query(ctx, lookupActiveTasksSQL, taskIDs)
 	if err != nil {
 		return nil, false
 	}

@@ -30,7 +30,10 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 
-import { isLocalSkillRuntime } from "./skill-frontmatter";
+import {
+  isLocalSkillRuntime,
+  type LocalSkillRuntimeType,
+} from "./skill-frontmatter";
 
 export function skillManifestsQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "skill-manifests"] as const;
@@ -117,7 +120,7 @@ export function agentSkillBindingsQueryOptions(
 export function localSkillsScanQueryKey(
   tenantId: string,
   computerId: string,
-  runtimeType: TeamHubLocalRuntimeType,
+  runtimeType: LocalSkillRuntimeType,
 ) {
   return [
     "teamhub",
@@ -132,7 +135,7 @@ export function localSkillsScanQueryOptions(
   client: TeamHubClient,
   tenantId: string,
   computerId: string,
-  runtimeType: TeamHubLocalRuntimeType,
+  runtimeType: LocalSkillRuntimeType,
 ) {
   return queryOptions({
     queryKey: localSkillsScanQueryKey(tenantId, computerId, runtimeType),
@@ -317,7 +320,7 @@ export async function invalidateSkillQueries(
 
 interface RoomLocalSkillTarget {
   readonly computerId: string;
-  readonly runtimeType: TeamHubLocalRuntimeType;
+  readonly runtimeType: LocalSkillRuntimeType;
 }
 
 /**

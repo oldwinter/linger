@@ -501,6 +501,10 @@ const api: LingerDesktopApi = {
       };
     },
   },
+  plugins: {
+    importZip: (computerId) =>
+      ipcRenderer.invoke(IPC.pluginImportZip, computerId),
+  },
   ...(process.platform === "darwin"
     ? {
         permissions: {

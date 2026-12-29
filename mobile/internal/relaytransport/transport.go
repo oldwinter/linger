@@ -85,6 +85,14 @@ type CandidateEndpoint struct {
 	URL  string
 }
 
+// WelcomeSecuritySnapshot carries the cumulative validated per-relay TLS SPKI
+// pins and Noise Ed25519 static public keys accumulated across Welcome payloads
+// on a Transport up through the winning session installSeq.
+type WelcomeSecuritySnapshot struct {
+	SPKIPins         map[string][]string
+	StaticPublicKeys map[string]string
+}
+
 // TransportConfig configures a reconnecting Noise_XK Transport across direct
 // LAN/Tailscale/virtual LAN gateway sockets and apps/relay / Companion Cloud
 // Relay nodes.
@@ -114,6 +122,7 @@ type TransportConfig struct {
 	OnPendingRouteEvent   func(installSeq uint64, tier, endpoint string)
 	OnRTTUpdated          func(time.Duration)
 	OnWelcome             func(WelcomePayload)
+	OnWelcomeSeq          func(WelcomePayload, uint64, WelcomeSecuritySnapshot)
 	OnApproved            func()
 	OnRevoked             func(error)
 	// RouteSeqClock is an optional shared monotonic sequence clock injected by
@@ -138,6 +147,7 @@ type Transport struct {
 	onPendingRouteEvent func(installSeq uint64, tier, endpoint string)
 	onRTTUpdated        func(time.Duration)
 	onWelcome           func(WelcomePayload)
+	onWelcomeSeq        func(WelcomePayload, uint64, WelcomeSecuritySnapshot)
 	onApproved          func()
 	onRevoked           func(error)
 	closeCtx            context.Context
@@ -153,6 +163,8 @@ type Transport struct {
 	manualRelayURL          string
 	relaySPKIPins           map[string][]string
 	relayStaticPublicKeys   map[string]string
+	welcomeSPKIPins         map[string][]string
+	welcomeStaticKeys       map[string]string
 	preferredRoute          string
 	session                 *Session
 	lastInstalledSessionSeq uint64
@@ -181,29 +193,13 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 	if len(cfg.PhoneKey.Private) != 32 || len(cfg.PhoneKey.Public) != 32 {
 		return nil, errors.New("phone key pair must be 32 bytes")
 	}
-	relayPins := make(map[string][]string, len(cfg.RelaySPKIPins))
-	for rawURL, pins := range cfg.RelaySPKIPins {
-		key := NormalizeRelayEndpointKey(rawURL)
-		if key == "" || len(pins) == 0 {
-			continue
-		}
-		if _, err := parseSPKIPins(pins); err != nil {
-			return nil, fmt.Errorf("invalid relay SPKI pin for %q: %w", rawURL, err)
-		}
-		relayPins[key] = append([]string(nil), pins...)
+	relayPins, err := NormalizeRelaySPKIPinsMap(cfg.RelaySPKIPins)
+	if err != nil {
+		return nil, err
 	}
-	relayStaticKeys := make(map[string]string, len(cfg.RelayStaticPublicKeys))
-	for rawURL, rawStaticKey := range cfg.RelayStaticPublicKeys {
-		key := NormalizeRelayEndpointKey(rawURL)
-		trimmed := strings.TrimSpace(rawStaticKey)
-		if key == "" || trimmed == "" {
-			continue
-		}
-		decoded, err := ParseKey(trimmed)
-		if err != nil {
-			return nil, fmt.Errorf("invalid relay static public key for %q: %w", rawURL, err)
-		}
-		relayStaticKeys[key] = EncodeKey(decoded)
+	relayStaticKeys, err := NormalizeRelayStaticPublicKeysMap(cfg.RelayStaticPublicKeys)
+	if err != nil {
+		return nil, err
 	}
 	dialTimeout := cfg.DialTimeout
 	if dialTimeout <= 0 {
@@ -232,6 +228,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		onPendingRouteEvent:   cfg.OnPendingRouteEvent,
 		onRTTUpdated:          cfg.OnRTTUpdated,
 		onWelcome:             cfg.OnWelcome,
+		onWelcomeSeq:          cfg.OnWelcomeSeq,
 		onApproved:            cfg.OnApproved,
 		onRevoked:             cfg.OnRevoked,
 		closeCtx:              closeCtx,
@@ -445,8 +442,13 @@ func (t *Transport) SetRelaySPKIPins(endpointURL string, pins []string) error {
 	}
 	if len(pins) == 0 {
 		delete(t.relaySPKIPins, key)
+		delete(t.welcomeSPKIPins, key)
 	} else {
-		t.relaySPKIPins[key] = append([]string(nil), pins...)
+		copied := append([]string(nil), pins...)
+		t.relaySPKIPins[key] = copied
+		if _, exists := t.welcomeSPKIPins[key]; exists {
+			t.welcomeSPKIPins[key] = append([]string(nil), copied...)
+		}
 	}
 	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
@@ -496,8 +498,12 @@ func (t *Transport) SetRelayStaticPublicKey(endpointURL, staticPublicKey string)
 	}
 	if canonical == "" {
 		delete(t.relayStaticPublicKeys, key)
+		delete(t.welcomeStaticKeys, key)
 	} else {
 		t.relayStaticPublicKeys[key] = canonical
+		if _, exists := t.welcomeStaticKeys[key]; exists {
+			t.welcomeStaticKeys[key] = canonical
+		}
 	}
 	t.routeSeq = t.routeSeqClock.Add(1)
 	t.mu.Unlock()
@@ -790,11 +796,11 @@ func (t *Transport) tryLANUpgrade(ctx context.Context, canInstall func() bool, s
 		stopClose()
 		cancel()
 		if err == nil {
-			installed, ev, installSeq, cbs, oldRevokedErr := t.installSessionForCtx(ctx, sess, RouteLAN, ep, "try_lan_upgrade", false, true, suppressRouteCallbacks, canInstall)
+			installed, ev, installSeq, cbs, installErr := t.installSessionForCtx(ctx, sess, RouteLAN, ep, "try_lan_upgrade", false, true, suppressRouteCallbacks, canInstall)
 			if !installed {
-				if oldRevokedErr != nil {
+				if installErr != nil {
 					pendingCbs = cbs
-					return false, t.Diagnostics(), nil, 0, oldRevokedErr
+					return false, t.Diagnostics(), nil, 0, installErr
 				}
 				if cbs != nil && cbs.closeCandidate != nil {
 					rejectedCandidates = append(rejectedCandidates, cbs.closeCandidate)
@@ -1096,11 +1102,11 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 				dialFailedHigherTier = bestFailedTier
 				installReason = "auto_failover"
 			}
-			installed, _, installSeq, cbs, oldRevokedErr := t.installSessionForCtxWithFailedTier(nil, sess, cand.Tier, cand.URL, installReason, dialHadHigherFailure, dialFailedHigherTier, false, false, nil)
+			installed, _, installSeq, cbs, installErr := t.installSessionForCtxWithFailedTier(nil, sess, cand.Tier, cand.URL, installReason, dialHadHigherFailure, dialFailedHigherTier, false, false, nil)
 			if !installed {
-				if oldRevokedErr != nil {
+				if installErr != nil {
 					pendingCbs = cbs
-					return nil, 0, oldRevokedErr
+					return nil, 0, installErr
 				}
 				if cbs != nil && cbs.closeCandidate != nil {
 					rejectedCandidates = append(rejectedCandidates, cbs.closeCandidate)
@@ -1205,23 +1211,25 @@ func (t *Transport) ClaimPendingRouteEvent(installSeq uint64, tier, endpoint str
 }
 
 type sessionInstallCallbacks struct {
-	transport      *Transport
-	suppressRoute  bool
-	routeCb        func(tier, endpoint string)
-	routeSeqCb     func(tier, endpoint string, installSeq uint64)
-	tier           string
-	endpoint       string
-	installSeq     uint64
-	eventCb        func(RouteEvent)
-	eventSeqCb     func(ev RouteEvent, installSeq uint64)
-	pendingEventCb func(installSeq uint64, tier, endpoint string)
-	shouldEmitEv   bool
-	ev             RouteEvent
-	welcomeCb      func(WelcomePayload)
-	welcome        WelcomePayload
-	closeCandidate *Session
-	revokedCb      func(error)
-	revokedErr     error
+	transport       *Transport
+	suppressRoute   bool
+	routeCb         func(tier, endpoint string)
+	routeSeqCb      func(tier, endpoint string, installSeq uint64)
+	tier            string
+	endpoint        string
+	installSeq      uint64
+	eventCb         func(RouteEvent)
+	eventSeqCb      func(ev RouteEvent, installSeq uint64)
+	pendingEventCb  func(installSeq uint64, tier, endpoint string)
+	shouldEmitEv    bool
+	ev              RouteEvent
+	welcomeCb       func(WelcomePayload)
+	welcomeSeqCb    func(WelcomePayload, uint64, WelcomeSecuritySnapshot)
+	welcome         WelcomePayload
+	welcomeSecurity WelcomeSecuritySnapshot
+	closeCandidate  *Session
+	revokedCb       func(error)
+	revokedErr      error
 }
 
 func (c *sessionInstallCallbacks) emit() {
@@ -1279,8 +1287,19 @@ func (c *sessionInstallCallbacks) emit() {
 			}
 		}
 	}
-	if c.welcomeCb != nil && (c.transport == nil || !c.transport.isClosed()) {
-		c.welcomeCb(c.welcome)
+	if (c.welcomeSeqCb != nil || c.welcomeCb != nil) && (c.transport == nil || !c.transport.isClosed()) {
+		isCurrent := true
+		if c.transport != nil {
+			liveTier, liveEp, liveInstallSeq := c.transport.ActiveRouteWithSeq()
+			isCurrent = liveTier == c.tier && liveEp == c.endpoint && c.installSeq == liveInstallSeq
+		}
+		if isCurrent {
+			if c.welcomeSeqCb != nil {
+				c.welcomeSeqCb(c.welcome, c.installSeq, c.welcomeSecurity)
+			} else if c.welcomeCb != nil {
+				c.welcomeCb(c.welcome)
+			}
+		}
 	}
 }
 
@@ -1322,6 +1341,15 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 		return false, nil, 0, nil, nil
 	}
 	welcome := sess.Welcome()
+	nodes := AdvertisedRelays(welcome.Relays, welcome.Relay)
+	welcomePins, welcomeStaticKeys, welcomeErr := ExtractRelaySecurityBatch(nodes)
+	if welcomeErr != nil {
+		var closeCbs *sessionInstallCallbacks
+		if sess.Err() == nil {
+			closeCbs = &sessionInstallCallbacks{closeCandidate: sess}
+		}
+		return false, nil, 0, closeCbs, welcomeErr
+	}
 	now := time.Now().UTC()
 	t.mu.Lock()
 	// Reject a dial that completed after close, route withdrawal, suspension,
@@ -1407,24 +1435,34 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 			)
 		}
 	}
-	nodes := AdvertisedRelays(welcome.Relays, welcome.Relay)
 	if nodes != nil {
 		t.relayEndpoints = dedupeStrings(append([]string{t.manualRelayURL}, welcome.RelayURLs()...))
 	}
-	for _, r := range nodes {
-		if strings.TrimSpace(r.URL) != "" {
-			key := NormalizeRelayEndpointKey(r.URL)
-			if len(r.SPKIPins) > 0 {
-				if _, err := parseSPKIPins(r.SPKIPins); err == nil && key != "" {
-					if t.relaySPKIPins == nil {
-						t.relaySPKIPins = map[string][]string{}
-					}
-					t.relaySPKIPins[key] = append([]string(nil), r.SPKIPins...)
-				}
-			}
+	if len(welcomePins) > 0 {
+		if t.relaySPKIPins == nil {
+			t.relaySPKIPins = map[string][]string{}
+		}
+		if t.welcomeSPKIPins == nil {
+			t.welcomeSPKIPins = map[string][]string{}
+		}
+		for key, pins := range welcomePins {
+			t.relaySPKIPins[key] = append([]string(nil), pins...)
+			t.welcomeSPKIPins[key] = append([]string(nil), pins...)
 		}
 	}
-	t.relayStaticPublicKeys = MergeRelayStaticPublicKeys(t.relayStaticPublicKeys, nodes)
+	if len(welcomeStaticKeys) > 0 {
+		if t.relayStaticPublicKeys == nil {
+			t.relayStaticPublicKeys = map[string]string{}
+		}
+		if t.welcomeStaticKeys == nil {
+			t.welcomeStaticKeys = map[string]string{}
+		}
+		for key, staticKey := range welcomeStaticKeys {
+			t.relayStaticPublicKeys[key] = staticKey
+			t.welcomeStaticKeys[key] = staticKey
+		}
+	}
+	welcomeSecurity := t.cloneWelcomeSecuritySnapshotLocked()
 
 	strictFailedHigherTier := ""
 	if hadHigherTierFailure && isStrictlyHigherPriorityTier(failedHigherTier, tier) {
@@ -1522,6 +1560,7 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 	eventSeqCb := t.onRouteEventSeq
 	pendingEventCb := t.onPendingRouteEvent
 	welcomeCb := t.onWelcome
+	welcomeSeqCb := t.onWelcomeSeq
 	t.mu.Unlock()
 
 	var emittedEv *RouteEvent
@@ -1533,22 +1572,41 @@ func (t *Transport) installSessionForCtxWithFailedTier(
 		go func() { _ = old.Close() }()
 	}
 	cbs := &sessionInstallCallbacks{
-		transport:      t,
-		suppressRoute:  suppressRouteCallbacks,
-		routeCb:        routeCb,
-		routeSeqCb:     routeSeqCb,
-		tier:           tier,
-		endpoint:       endpoint,
-		installSeq:     installSeq,
-		eventCb:        eventCb,
-		eventSeqCb:     eventSeqCb,
-		pendingEventCb: pendingEventCb,
-		shouldEmitEv:   cbsShouldEmitEv,
-		ev:             cbsEv,
-		welcomeCb:      welcomeCb,
-		welcome:        welcome,
+		transport:       t,
+		suppressRoute:   suppressRouteCallbacks,
+		routeCb:         routeCb,
+		routeSeqCb:      routeSeqCb,
+		tier:            tier,
+		endpoint:        endpoint,
+		installSeq:      installSeq,
+		eventCb:         eventCb,
+		eventSeqCb:      eventSeqCb,
+		pendingEventCb:  pendingEventCb,
+		shouldEmitEv:    cbsShouldEmitEv,
+		ev:              cbsEv,
+		welcomeCb:       welcomeCb,
+		welcomeSeqCb:    welcomeSeqCb,
+		welcome:         welcome,
+		welcomeSecurity: welcomeSecurity,
 	}
 	return true, emittedEv, installSeq, cbs, nil
+}
+
+func (t *Transport) cloneWelcomeSecuritySnapshotLocked() WelcomeSecuritySnapshot {
+	var snap WelcomeSecuritySnapshot
+	if len(t.welcomeSPKIPins) > 0 {
+		snap.SPKIPins = make(map[string][]string, len(t.welcomeSPKIPins))
+		for k, pins := range t.welcomeSPKIPins {
+			snap.SPKIPins[k] = append([]string(nil), pins...)
+		}
+	}
+	if len(t.welcomeStaticKeys) > 0 {
+		snap.StaticPublicKeys = make(map[string]string, len(t.welcomeStaticKeys))
+		for k, sk := range t.welcomeStaticKeys {
+			snap.StaticPublicKeys[k] = sk
+		}
+	}
+	return snap
 }
 
 // RoundTrip executes req over the active Noise_XK session, reconnecting once
@@ -1607,6 +1665,8 @@ func (t *Transport) Close() error {
 	t.activeTier = ""
 	t.activeEndpoint = ""
 	t.pendingUndeliveredEvent = nil
+	t.welcomeSPKIPins = nil
+	t.welcomeStaticKeys = nil
 	t.lastRTT = 0
 	if sess == nil {
 		t.routeSeq = t.routeSeqClock.Add(1)
@@ -1749,21 +1809,23 @@ func isTailscaleEndpointURL(raw string) bool {
 
 // MergeRelayStaticPublicKeys parses and canonicalizes every valid non-empty
 // static_public_key from relays and merges them into dst keyed by normalized relay URL.
+// If relays contains conflicting or invalid SPKI pins or static keys for the same
+// canonical endpoint, the entire batch fails closed and dst is returned unmodified.
 func MergeRelayStaticPublicKeys(dst map[string]string, relays []RelayEndpoint) map[string]string {
-	for _, ep := range relays {
-		key := NormalizeRelayEndpointKey(ep.URL)
-		rawPub := strings.TrimSpace(ep.StaticPublicKey)
-		if key == "" || rawPub == "" {
-			continue
+	_, batch, err := ExtractRelaySecurityBatch(relays)
+	if err != nil || len(batch) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = map[string]string{}
+	}
+	for key, canonical := range batch {
+		for existingKey := range dst {
+			if existingKey != key && NormalizeRelayEndpointKey(existingKey) == key {
+				delete(dst, existingKey)
+			}
 		}
-		decoded, err := ParseKey(rawPub)
-		if err != nil {
-			continue
-		}
-		if dst == nil {
-			dst = map[string]string{}
-		}
-		dst[key] = EncodeKey(decoded)
+		dst[key] = canonical
 	}
 	return dst
 }

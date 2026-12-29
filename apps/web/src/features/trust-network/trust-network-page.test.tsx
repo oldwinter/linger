@@ -269,6 +269,12 @@ describe("TrustNetworkPage", () => {
     expect(
       await screen.findByText(/Air-Gapped Mode or organization relay lock/i),
     ).toBeVisible();
+    const airGapBanner = document.querySelector(
+      '[data-trust-airgap-banner="true"]',
+    );
+    expect(airGapBanner).toHaveClass(
+      "[--app-card-info-text:var(--composer-send-queue-foreground)]",
+    );
     const badge = screen
       .getByText("Air-Gapped · 0 B egress")
       .closest(".town-badge");
@@ -369,7 +375,14 @@ describe("TrustNetworkPage", () => {
         screen.queryByText("Companion Connected · Sync Available"),
       ).toBeNull();
       expect(screen.queryByText("Companion Sign-in Required")).toBeNull();
-      expect(screen.getByText("Local-only / offline handoff")).toBeVisible();
+      const summaryEl = screen.getByText("Local-only / offline handoff");
+      expect(summaryEl).toBeVisible();
+      expect(summaryEl).toHaveAttribute(
+        "title",
+        "Local-only / offline handoff",
+      );
+      expect(summaryEl).toHaveClass("[overflow-wrap:anywhere]");
+      expect(summaryEl).not.toHaveClass("truncate");
 
       const syncButton = screen.getByRole("button", { name: "Sync relay" });
       expect(syncButton).toBeDisabled();
@@ -429,9 +442,16 @@ describe("TrustNetworkPage", () => {
         "town-badge-neutral",
       );
       expect(screen.queryByText("E2EE \u4e2d\u7ee7\u5c31\u7eea")).toBeNull();
-      expect(
-        screen.getByText("\u4ec5\u672c\u5730 / \u79bb\u7ebf\u4ea4\u63a5"),
-      ).toBeVisible();
+      const zhSummaryEl = screen.getByText(
+        "\u4ec5\u672c\u5730 / \u79bb\u7ebf\u4ea4\u63a5",
+      );
+      expect(zhSummaryEl).toBeVisible();
+      expect(zhSummaryEl).toHaveAttribute(
+        "title",
+        "\u4ec5\u672c\u5730 / \u79bb\u7ebf\u4ea4\u63a5",
+      );
+      expect(zhSummaryEl).toHaveClass("[overflow-wrap:anywhere]");
+      expect(zhSummaryEl).not.toHaveClass("truncate");
 
       const syncButton = screen.getByRole("button", {
         name: "\u540c\u6b65\u4e2d\u7ee7",
@@ -486,6 +506,18 @@ describe("TrustNetworkPage", () => {
         screen.queryByText("Configure a Companion relay to sync"),
       ).toBeNull();
       expect(screen.queryByText("Sign in to Companion to sync")).toBeNull();
+      const awaitingSyncEl = screen.getByText(
+        "Companion connected · sync relay URL",
+      );
+      expect(awaitingSyncEl).toBeVisible();
+      expect(awaitingSyncEl).toHaveAttribute(
+        "title",
+        "Companion connected · sync relay URL",
+      );
+      expect(awaitingSyncEl).toHaveClass("[overflow-wrap:anywhere]");
+      expect(awaitingSyncEl).not.toHaveClass("truncate");
+      expect(awaitingSyncEl).not.toHaveClass("font-mono");
+      expect(screen.queryByText("Local-only / offline handoff")).toBeNull();
 
       const syncButton = screen.getByRole("button", { name: "Sync relay" });
       expect(syncButton).toBeEnabled();
@@ -515,6 +547,17 @@ describe("TrustNetworkPage", () => {
         ),
       ).toBeNull();
       expect(screen.queryByText("E2EE \u4e2d\u7ee7\u5c31\u7eea")).toBeNull();
+      const zhAwaitingSyncText =
+        "\u5df2\u8fde\u63a5 Companion\uff0c\u7b49\u5f85\u540c\u6b65\u4e2d\u7ee7\u5730\u5740";
+      const zhAwaitingSyncEl = screen.getByText(zhAwaitingSyncText);
+      expect(zhAwaitingSyncEl).toBeVisible();
+      expect(zhAwaitingSyncEl).toHaveAttribute("title", zhAwaitingSyncText);
+      expect(zhAwaitingSyncEl).toHaveClass("[overflow-wrap:anywhere]");
+      expect(zhAwaitingSyncEl).not.toHaveClass("truncate");
+      expect(zhAwaitingSyncEl).not.toHaveClass("font-mono");
+      expect(
+        screen.queryByText("\u4ec5\u672c\u5730 / \u79bb\u7ebf\u4ea4\u63a5"),
+      ).toBeNull();
 
       const zhSyncButton = screen.getByRole("button", {
         name: "\u540c\u6b65\u4e2d\u7ee7",
@@ -792,5 +835,72 @@ describe("TrustNetworkPage", () => {
     fireEvent.click(approveConsentBtn);
     await waitFor(() => expect(consentSpy).toHaveBeenCalledTimes(1));
     expect(await screen.findByText(/consent boom/i)).toBeVisible();
+  });
+
+  it("wraps configured Blind Relay URLs without truncation and shows local-only copy when air-gapped (#3065)", async () => {
+    const configuredRelayUrl = "wss://relay.example.invalid/v1/connect";
+    const runtime = createTestTeamHubRuntime();
+    seedTrustEndpoints(
+      runtime,
+      makeStatus({
+        air_gapped: false,
+        companion_configured: true,
+        relay_url: configuredRelayUrl,
+      }),
+    );
+
+    renderTrustPage(runtime);
+    const urlEl = await screen.findByText(configuredRelayUrl);
+    expect(urlEl).toBeVisible();
+    expect(urlEl).toHaveAttribute("title", configuredRelayUrl);
+    expect(urlEl).toHaveClass("font-mono", "[overflow-wrap:anywhere]");
+    expect(urlEl).not.toHaveClass("truncate");
+
+    cleanup();
+    await setLanguage("zh-CN");
+    renderTrustPage(runtime);
+    const zhUrlEl = await screen.findByText(configuredRelayUrl);
+    expect(zhUrlEl).toBeVisible();
+    expect(zhUrlEl).toHaveAttribute("title", configuredRelayUrl);
+    expect(zhUrlEl).toHaveClass("font-mono", "[overflow-wrap:anywhere]");
+    expect(zhUrlEl).not.toHaveClass("truncate");
+
+    // Air-gapped with companion_configured=true and empty relay_url must show local-only copy, not awaiting-sync.
+    cleanup();
+    resetLanguageForTest();
+    const airGappedRuntime = createTestTeamHubRuntime();
+    seedTrustEndpoints(
+      airGappedRuntime,
+      makeStatus({
+        air_gapped: true,
+        companion_configured: true,
+        relay_url: "",
+      }),
+    );
+
+    renderTrustPage(airGappedRuntime);
+    const enLocalEl = await screen.findByText("Local-only / offline handoff");
+    expect(enLocalEl).toBeVisible();
+    expect(enLocalEl).toHaveAttribute("title", "Local-only / offline handoff");
+    expect(enLocalEl).toHaveClass("[overflow-wrap:anywhere]");
+    expect(enLocalEl).not.toHaveClass("truncate");
+    expect(
+      screen.queryByText("Companion connected · sync relay URL"),
+    ).toBeNull();
+
+    cleanup();
+    await setLanguage("zh-CN");
+    renderTrustPage(airGappedRuntime);
+    const zhLocalText = "\u4ec5\u672c\u5730 / \u79bb\u7ebf\u4ea4\u63a5";
+    const zhLocalEl = await screen.findByText(zhLocalText);
+    expect(zhLocalEl).toBeVisible();
+    expect(zhLocalEl).toHaveAttribute("title", zhLocalText);
+    expect(zhLocalEl).toHaveClass("[overflow-wrap:anywhere]");
+    expect(zhLocalEl).not.toHaveClass("truncate");
+    expect(
+      screen.queryByText(
+        "\u5df2\u8fde\u63a5 Companion\uff0c\u7b49\u5f85\u540c\u6b65\u4e2d\u7ee7\u5730\u5740",
+      ),
+    ).toBeNull();
   });
 });

@@ -235,6 +235,23 @@ describe("UI primitives", () => {
     expect(onChange).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps focus rings visible when expansion does not produce a transition", () => {
+    const { container, rerender } = render(
+      <AutoHeight open={false}>Details</AutoHeight>,
+    );
+    const shell = container.firstElementChild!;
+    expect(shell).toHaveClass("overflow-hidden");
+    rerender(<AutoHeight open>Details</AutoHeight>);
+    expect(shell).not.toHaveClass("overflow-hidden");
+    expect(shell).not.toHaveAttribute("inert");
+  });
+
+  it("renders appearing content even without ResizeObserver", () => {
+    vi.stubGlobal("ResizeObserver", undefined);
+    render(<AutoHeight appear>Details</AutoHeight>);
+    expect(screen.getByText("Details")).toBeVisible();
+  });
+
   it("cancels AutoHeight appear animation frame on unmount and avoids redundant cancelAnimationFrame when appear is false", () => {
     const rafSpy = vi
       .spyOn(window, "requestAnimationFrame")

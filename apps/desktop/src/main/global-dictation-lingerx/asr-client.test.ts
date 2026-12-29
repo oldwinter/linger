@@ -157,6 +157,7 @@ describe("Global Dictation ASR client (local-first + honest cloud + zero vocab/t
       language: "en",
       transcriptionDestination: "local",
       providerLabel: "Local ASR (Whisper)",
+      providerEngine: "Whisper",
     });
 
     const serializedLogs = JSON.stringify(logs);

@@ -37,7 +37,9 @@ type preparedOperation struct {
 	cancel         context.CancelFunc
 	fingerprint    string
 	mcpProxies     *mcpproxy.Set
+	mcpDiagnosis   *mcpproxy.DiagnosisSummary
 	err            error
+	diagnosisMu    sync.RWMutex
 	activationMu   sync.RWMutex
 	activated      bool
 	resumeMu       sync.Mutex
@@ -54,6 +56,35 @@ func (p *preparedOperation) resumeMeasurement() *native.NativeResumeMeasurement 
 	p.resumeMu.Lock()
 	defer p.resumeMu.Unlock()
 	return p.nativeResume
+}
+
+func (p *preparedOperation) setDiagnosis(diag *mcpproxy.DiagnosisSummary) {
+	if p == nil || diag == nil {
+		return
+	}
+	copied := *diag
+	if len(diag.Servers) > 0 {
+		copied.Servers = append([]mcpproxy.ServerDiagnosis(nil), diag.Servers...)
+	}
+	p.diagnosisMu.Lock()
+	p.mcpDiagnosis = &copied
+	p.diagnosisMu.Unlock()
+}
+
+func (p *preparedOperation) diagnosis() *mcpproxy.DiagnosisSummary {
+	if p == nil {
+		return nil
+	}
+	p.diagnosisMu.RLock()
+	defer p.diagnosisMu.RUnlock()
+	if p.mcpDiagnosis == nil {
+		return nil
+	}
+	copied := *p.mcpDiagnosis
+	if len(p.mcpDiagnosis.Servers) > 0 {
+		copied.Servers = append([]mcpproxy.ServerDiagnosis(nil), p.mcpDiagnosis.Servers...)
+	}
+	return &copied
 }
 
 func (p *preparedOperation) activate() {
@@ -305,6 +336,11 @@ func (d *Daemon) runOperationPrepare(ctx context.Context, stream transport.Strea
 			BeforeToolCall: prepared.requireActivation,
 		})
 	}
+	mcpPrepareFailed := false
+	// A speculative catalog cannot pin an incomplete set of tools to a later turn.
+	if err == nil && proxies != nil && proxies.LocalToolsPending {
+		err = errors.New("local connector discovery is pending")
+	}
 	if err == nil {
 		spec.MCPConfig = proxies.Config()
 		spec.TrustedLocalMCPTools = proxies.LocalToolNames()
@@ -314,11 +350,21 @@ func (d *Daemon) runOperationPrepare(ctx context.Context, stream transport.Strea
 		prepared.nativeResume = result.NativeResume
 		prepared.resumeMu.Unlock()
 		err = prepareErr
+		mcpPrepareFailed = prepareErr != nil
 	}
 	if err == nil {
 		err = d.ledger.CompletePreparation(ctx, prepared.identity, command)
 	}
 	if err != nil {
+		// Snapshot bounded sanitized MCP failure diagnosis BEFORE canceling and
+		// closing preflight proxies only when PrepareMCP itself failed (not on
+		// unrelated prep errors or speculative cancellation) and the peer
+		// advertised mcp_diagnosis support.
+		if d.mcpDiagnosis.Load() && mcpPrepareFailed && !errors.Is(err, context.Canceled) {
+			if diag := d.collectPreflightMCPDiagnosis(proxies, err, true); diag != nil {
+				prepared.setDiagnosis(diag)
+			}
+		}
 		prepared.cancel()
 		closeErr := proxies.Close()
 		err = errors.Join(err, closeErr)

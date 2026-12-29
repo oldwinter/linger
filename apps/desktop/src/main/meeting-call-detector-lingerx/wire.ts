@@ -71,7 +71,10 @@ export function wireMeetingCallDetector(
   });
 
   return new MeetingCallDetectorController({
-    probe: createDefaultMeetingCallProbe({ platform: process.platform }),
+    probe: createDefaultMeetingCallProbe({
+      platform: process.platform,
+      ...(options.log ? { log: options.log } : {}),
+    }),
     screenMonitor: createElectronScreenMonitor(),
     recordingMonitor: {
       isMeetingRecordingActive: options.isMeetingRecordingActive,

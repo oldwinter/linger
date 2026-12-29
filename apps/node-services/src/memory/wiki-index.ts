@@ -1,13 +1,16 @@
-import fs from "node:fs/promises";
 import path from "node:path";
-import { isNodeError } from "@linger/service-kit";
 import type postgres from "postgres";
 
 import type { MemoryChunkIndex } from "./chunk-index.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { memoryDatabase } from "./database.js";
+import { UnsafeDirectoryError } from "./filesystem-lock.js";
 import { parseMemoryMarkdown } from "./markdown.js";
-import { pathExists } from "./fs-utils.js";
+import {
+  readSafeDirectoryEntries,
+  readSafeTextFile,
+  safeRegularFileExists,
+} from "./fs-utils.js";
 import { queryReadyMeetings } from "./ready-meetings.js";
 import {
   publishMemoryWiki,
@@ -408,11 +411,12 @@ export class WikiIndex {
         agentWorkspaceRoot(this.dataRoot, subject.agentManagementId),
         "memory-state/wiki-file-paths.json",
       );
-      if (!(await pathExists(marker))) {
+      if (!(await safeRegularFileExists(marker, { rootDir: this.dataRoot }))) {
         await this.#inLane(
           `${subject.tenantId}\n${subject.representedHumanActorId}\nwiki`,
           async () => {
-            if (await pathExists(marker)) return;
+            if (await safeRegularFileExists(marker, { rootDir: this.dataRoot }))
+              return;
             const { pages } = await readIndexedWiki(
               subject.tenantId,
               subject.representedHumanActorId,
@@ -456,29 +460,30 @@ export class WikiIndex {
           agentMemoryRoot(this.dataRoot, subject.agentManagementId),
           collection === "daily" ? "timeline/daily" : "timeline/weekly",
         );
-        let names: string[];
-        try {
-          names = await fs.readdir(root);
-        } catch (error) {
-          // A missing directory is not an empty report inventory.
-          if (isNodeError(error, "ENOENT")) return;
-          throw error;
-        }
+        const listing = await readSafeDirectoryEntries(this.dataRoot, root);
+        // A missing directory is not an empty report inventory.
+        if (!listing) return;
         const identity = identityOf(subject);
         const kept: string[] = [];
-        for (const name of names.sort()) {
-          if (!/^\d{4}-\d{2}-\d{2}\.md$/u.test(name)) continue;
-          const file = path.join(root, name);
-          const info = await fs.lstat(file);
-          if (!info.isFile() || info.isSymbolicLink())
-            throw new Error("Report inventory contains a non-regular file");
-          const content = await fs.readFile(file, "utf8");
+        for (const entry of listing.entries.sort((left, right) =>
+          left.name.localeCompare(right.name),
+        )) {
+          if (!/^\d{4}-\d{2}-\d{2}\.md$/u.test(entry.name)) continue;
+          if (entry.isSymbolicLink() || !entry.isFile()) {
+            throw new UnsafeDirectoryError(
+              "Report inventory contains a non-regular file",
+            );
+          }
+          const file = path.join(listing.canonicalDir, entry.name);
+          const content = await readSafeTextFile(file, {
+            rootDir: this.dataRoot,
+          });
           if (!content.trim())
             throw new Error("Empty report cannot replace an indexed report");
           const source = periodReportSource({
             identity,
             collection,
-            periodStart: name.slice(0, 10),
+            periodStart: entry.name.slice(0, 10),
             title: parseMemoryMarkdown(content).title,
             markdown: content,
           });

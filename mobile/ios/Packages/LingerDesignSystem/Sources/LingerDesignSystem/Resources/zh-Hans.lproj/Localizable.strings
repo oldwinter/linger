@@ -2920,6 +2920,7 @@
 "pair_confirm_mode_lan" = "局域网直连";
 "pair_confirm_mode_relay" = "E2EE 中继";
 "pair_confirm_mode_tailscale" = "Tailscale";
+"pair_confirm_mode_vpn" = "VPN / 虚拟局域网";
 "pair_confirm_plain_http_warning" = "此链接未启用 TLS 加密，默认禁止通过外部链接进行明文 HTTP 配对。";
 "pair_confirm_relay_key_label" = "中继公钥短码（hk）";
 "pair_confirm_security_label" = "传输安全";
@@ -2928,6 +2929,7 @@
 "pair_confirm_switch_warning_generic" = "确认后将配对此设备并切换当前活跃主机。";
 "pair_confirm_title" = "确认配对请求";
 "pair_confirm_unencrypted_value" = "未加密 HTTP（无 TLS 证书指纹）";
+"pair_confirm_vpn_routes_label" = "VPN 路由地址";
 "participation_actions_title" = "房间操作";
 "participation_leave_action" = "退出房间";
 "participation_leave_body" = "退出后将暂停接收此房间的动态，随时可重新加入。";

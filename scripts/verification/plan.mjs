@@ -158,6 +158,7 @@ export const stages = {
     "TestUnifiedDocumentSemanticMutationReportsAStaleExpectedRevision",
     "TestEventListenerP1QuietWakeBudgetIdempotentRetryAndDeleteCancelsWake",
     "TestCancelRunAuthOrderArchiveIdempotencyAndTenantIDReplay",
+    "TestGetRoomLastConversationAtWorkPostgres",
   ]),
   web: browser("web"),
   real: browser("real"),

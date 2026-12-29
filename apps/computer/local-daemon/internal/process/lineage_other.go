@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, _ int, _ string, _ bool, _ LineageTags) error {
+func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, _ int, _ string, _ bool, _ LineageTags, _ *launchGuardState) error {
 	if pgid <= 0 {
 		return os.ErrProcessDone
 	}
@@ -19,7 +19,7 @@ func signalOwnedGroupPlatform(pgid int, sig syscall.Signal, _ int, _ string, _ b
 	return err
 }
 
-func isOwnedGroupEmptyPlatform(pgid int, _ int, _ string, _ bool, _ LineageTags) (bool, error) {
+func isOwnedGroupEmptyPlatform(pgid int, _ int, _ string, _ bool, _ LineageTags, _ *launchGuardState) (bool, error) {
 	if pgid <= 0 {
 		return false, os.ErrProcessDone
 	}

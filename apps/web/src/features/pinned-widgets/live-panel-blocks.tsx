@@ -319,8 +319,8 @@ function TodoListBlockBody({
         <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
           <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
             <div
-              className="h-full rounded-full bg-primary transition-all duration-200"
-              style={{ width: `${pct}%` }}
+              className="ui-progress-fill bg-primary"
+              style={{ transform: `scaleX(${pct / 100})` }}
             />
           </div>
           <span className="shrink-0 tabular-nums">
@@ -622,10 +622,10 @@ function HabitTrackerBlockBody({
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                   <div
                     className={cn(
-                      "h-full rounded-full transition-all duration-200",
+                      "ui-progress-fill",
                       completed ? "bg-app-success" : "bg-primary",
                     )}
-                    style={{ width: `${pct}%` }}
+                    style={{ transform: `scaleX(${pct / 100})` }}
                   />
                 </div>
 

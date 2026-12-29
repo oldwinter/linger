@@ -413,12 +413,16 @@ func (s *AppStore) sessionWithHostFor(ctx context.Context) (OutboxSession, confi
 // workspace session. Caller must hold s.mu (read or write).
 func (s *AppStore) sameWorkspaceSessionLocked(expected OutboxSession) bool {
 	current := s.outboxSessionLocked()
+	// bindWorkspace publishes the verified identity before opening SQLite.
+	// An RPC started then owns no handle. A captured handle must still match.
+	cacheMatches := current.Cache == expected.Cache ||
+		(expected.Cache == nil && expected.Verified && current.Verified)
 	return current.Generation == expected.Generation &&
 		current.connGen == expected.connGen &&
 		current.Scope == expected.Scope &&
 		current.TenantID == expected.TenantID &&
 		current.Client == expected.Client &&
-		current.Cache == expected.Cache &&
+		cacheMatches &&
 		current.hostID == expected.hostID
 }
 

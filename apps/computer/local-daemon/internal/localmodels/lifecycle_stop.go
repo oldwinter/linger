@@ -135,7 +135,7 @@ func ReadResumeLocalModels(stateDir string) ([]string, bool) {
 		return nil, false
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || !ownedByCurrentUser(info) || info.Size() > maxResumeModelsBytes {
+	if err != nil || !info.Mode().IsRegular() || !ownedByCurrentUserAtPath(path, info) || info.Size() > maxResumeModelsBytes {
 		return nil, false
 	}
 	raw, err := readBounded(path, maxResumeModelsBytes)
@@ -250,8 +250,9 @@ func newDirectLoopbackStopClient(timeout time.Duration) *http.Client {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = base.Clone()
 		transport.Proxy = nil
+		transport.DisableKeepAlives = true
 	} else {
-		transport = &http.Transport{Proxy: nil}
+		transport = &http.Transport{Proxy: nil, DisableKeepAlives: true}
 	}
 	return &http.Client{
 		Timeout:   timeout,
@@ -373,6 +374,7 @@ func stopAll(
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
 		httpClient = newDirectLoopbackStopClient(sidecarHTTPStopTimeout)
+		defer httpClient.CloseIdleConnections()
 	}
 
 	var stateDir string
@@ -1396,7 +1398,7 @@ func retireLegacyFoundationsController(ctx context.Context, rootDir string, clie
 	controlJSON := filepath.Join(rootDir, "control.json")
 	controlKey := filepath.Join(rootDir, "control.key")
 	info, err := os.Lstat(controlJSON)
-	if err != nil || !info.Mode().IsRegular() || !ownedByCurrentUser(info) || info.Size() > maxLegacyControlBytes {
+	if err != nil || !info.Mode().IsRegular() || !ownedByCurrentUserAtPath(controlJSON, info) || info.Size() > maxLegacyControlBytes {
 		return
 	}
 	configRaw, err := readBounded(controlJSON, maxLegacyControlBytes)

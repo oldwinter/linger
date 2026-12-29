@@ -274,6 +274,30 @@ type OMLXConfig struct {
 	ExtraArgs          []string
 }
 
+var blockedOMLXLongFlags = []string{
+	"--mcp-config",
+	"--host",
+	"--bind",
+	"--listen",
+	"--port",
+	"--base-path",
+	"--api-key",
+	"--auth",
+	"--headless",
+	"--no-headless",
+	"--no-hf-cache",
+	"--model",
+	"--model-dir",
+	"--model-path",
+	"--memory-guard",
+	"--memory-guard-gb",
+	"--max-concurrent-requests",
+	"--hot-cache-max-size",
+	"--paged-ssd-cache-max-size",
+}
+
+var blockedOMLXShortFlags = []string{"-H", "-p", "-b", "-m"}
+
 // Validate checks loopback safety, port bounds, and guard constraints.
 func (c OMLXConfig) Validate() error {
 	if strings.TrimSpace(c.BaseURL) != "" {
@@ -310,34 +334,11 @@ func (c OMLXConfig) Validate() error {
 			}
 		}
 	}
-	for _, extra := range c.ExtraArgs {
-		trimmed := strings.TrimSpace(extra)
-		if trimmed == "" {
-			continue
-		}
-		if strings.ContainsAny(trimmed, "\x00\r\n;|&$`<>") {
-			return errors.New("omlx extra_args contains forbidden control or shell characters")
-		}
-		lower := strings.ToLower(trimmed)
-		if lower == "--mcp-config" || strings.HasPrefix(lower, "--mcp-config=") {
+	if err := ValidateExtraCLIArgs(c.ExtraArgs, blockedOMLXLongFlags, blockedOMLXShortFlags); err != nil {
+		if strings.Contains(err.Error(), "--mcp-config") {
 			return errors.New("omlx server-side --mcp-config is forbidden; MCP tools are managed solely by Pi Harness")
 		}
-		for _, blocked := range []string{
-			"--host", "--bind", "--listen", "--port",
-			"--base-path", "--api-key", "--no-hf-cache",
-			"--model-dir", "--memory-guard", "--memory-guard-gb",
-			"--max-concurrent-requests", "--hot-cache-max-size",
-			"--paged-ssd-cache-max-size",
-		} {
-			if lower == blocked || strings.HasPrefix(lower, blocked+"=") {
-				return fmt.Errorf("omlx extra arg %q is forbidden", blocked)
-			}
-		}
-		for _, blocked := range []string{"-H", "-p"} {
-			if trimmed == blocked || strings.HasPrefix(trimmed, blocked+"=") {
-				return fmt.Errorf("omlx extra arg %q is forbidden", blocked)
-			}
-		}
+		return fmt.Errorf("omlx %w", err)
 	}
 	return nil
 }
@@ -1048,7 +1049,10 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		hostBrandFn = func() string { return trimmedBrand }
 	}
 	telemetryClient, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{
-		BaseURL:      baseURL,
+		// Pass the published OpenAI endpoint URL (root + "/v1") so
+		// NewOMLXTelemetryClient's single "/v1" trim preserves mounts whose
+		// own path ends in "/v1" (such as "/custom/v1").
+		BaseURL:      omlxPublishedOpenAIBaseURL(baseURL),
 		APIKey:       apiKey,
 		HTTPClient:   httpClient,
 		Timeout:      min(timeout, defaultOMLXTelemetryTimeout),
@@ -1447,8 +1451,19 @@ func (b *OMLXBackend) Name() string {
 	return EngineOMLX
 }
 
+// omlxPublishedOpenAIBaseURL appends the OpenAI "/v1" suffix to an already
+// normalized backend root URL (matching Snapshot's endpoint construction) so
+// helpers that strip a single trailing "/v1" preserve mount paths ending in "/v1".
+func omlxPublishedOpenAIBaseURL(rootBaseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(rootBaseURL), "/")
+	if trimmed == "" {
+		return ""
+	}
+	return trimmed + "/v1"
+}
+
 func canonicalOMLXEndpoint(raw string) string {
-	return strings.TrimSuffix(normalizeEndpointURL(raw), "/v1")
+	return normalizeEndpointURL(raw)
 }
 
 func (b *OMLXBackend) canonicalEndpointLocked() string {
@@ -1835,7 +1850,11 @@ func (b *OMLXBackend) Close(ctx context.Context) error {
 		}
 	})
 	b.telemetry.ResetStallDetector()
-	return b.Stop(ctx)
+	err := b.Stop(ctx)
+	b.telemetry.CloseIdleConnections()
+	closeOwnedHTTPTransport(b.client)
+	closeOwnedHTTPTransport(b.loadClient)
+	return err
 }
 
 // Healthy checks both GET /health and secondary /admin/api/activity stall state.
@@ -6082,7 +6101,8 @@ func AbortOMLXRequest(ctx context.Context, client *http.Client, baseURL, apiKey,
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	ApplyOMLXCacheStoreOffHeader(req.Header)
-	httpClient := wrapDirectLoopbackHTTPClient(client, defaultOMLXAbortTimeout)
+	httpClient := wrapOneShotDirectLoopbackHTTPClient(client, defaultOMLXAbortTimeout)
+	defer closeOwnedHTTPTransport(httpClient)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		slog.Debug("local_models.omlx_request_abort_degraded", "reason", "transport_error")
@@ -6109,7 +6129,9 @@ func (b *OMLXBackend) AbortRequest(ctx context.Context, modelID, requestID strin
 			served = resolved
 		}
 	}
-	return AbortOMLXRequest(ctx, b.client, b.currentBaseURL(), b.apiKey, served, requestID)
+	// Pass the published OpenAI endpoint URL (root + "/v1") so
+	// AbortOMLXRequest's single "/v1" trim preserves mounts ending in "/v1".
+	return AbortOMLXRequest(ctx, b.client, omlxPublishedOpenAIBaseURL(b.currentBaseURL()), b.apiKey, served, requestID)
 }
 
 // CanAdminAbort reports whether this backend is a manageable or authenticated

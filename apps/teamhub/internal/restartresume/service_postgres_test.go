@@ -1046,7 +1046,7 @@ func TestMultiBotConcurrencyQueueDoesNotExpireAsStaleWhileComputerStaysOnline(t 
 		t.Fatalf("rec1 = %+v err=%v", rec1, err)
 	}
 	// Run #1 completes and frees concurrency slot 1/2.
-	f.mustExec(`UPDATE agent_local_runs SET status='succeeded', finished_at=clock_timestamp(), updated_at=clock_timestamp() WHERE run_id=$1`, rec1.ResumedRunID.String)
+	f.mustExec(`UPDATE agent_local_runs SET status='succeeded', terminal='{"type":"succeeded"}'::jsonb, finished_at=clock_timestamp(), updated_at=clock_timestamp() WHERE run_id=$1`, rec1.ResumedRunID.String)
 
 	// Sweep #2 must dispatch run-wave-3 instead of demoting it to stale_manual_only!
 	s2, err := f.svc.Sweep(ctx)
@@ -1070,7 +1070,7 @@ func TestMultiBotConcurrencyQueueDoesNotExpireAsStaleWhileComputerStaysOnline(t 
 	if err != nil || !rec2.ResumedRunID.Valid {
 		t.Fatalf("rec2 = %+v err=%v", rec2, err)
 	}
-	f.mustExec(`UPDATE agent_local_runs SET status='succeeded', finished_at=clock_timestamp(), updated_at=clock_timestamp() WHERE run_id=$1`, rec2.ResumedRunID.String)
+	f.mustExec(`UPDATE agent_local_runs SET status='succeeded', terminal='{"type":"succeeded"}'::jsonb, finished_at=clock_timestamp(), updated_at=clock_timestamp() WHERE run_id=$1`, rec2.ResumedRunID.String)
 
 	taskGateOnline, err := f.svc.EvaluateTaskCandidate(ctx, taskexecution.InterruptRecoveryGateRequest{
 		TaskID:         "task-wave-4",

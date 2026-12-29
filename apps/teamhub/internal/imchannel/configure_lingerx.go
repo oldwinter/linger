@@ -348,7 +348,7 @@ func (s *Service) ConfigureProvider(
 		return PairingChallengeResult{}, err
 	}
 
-	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider, stringField(normCfg, "display_label"))
 	if err != nil {
 		return PairingChallengeResult{}, err
 	}
@@ -396,7 +396,7 @@ func (s *Service) ConfigureProvider(
 		s.invalidateWatchedRooms()
 	}
 	_, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
-	s.reconcileBestEffort(ctx)
+	s.reconcileBestEffort()
 	res := PairingChallengeResult{
 		Binding:          s.bindingFromRow(row),
 		PairingCode:      code,
@@ -482,7 +482,7 @@ func (s *Service) RefreshPairingCode(
 		return PairingChallengeResult{}, err
 	}
 
-	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+	roomID, latestSeq, err := s.resolveOutboundWatermark(ctx, tenantID, accountID, provider, s.bindingFromRow(existing).DisplayLabel)
 	if err != nil {
 		return PairingChallengeResult{}, err
 	}
@@ -526,7 +526,7 @@ func (s *Service) RefreshPairingCode(
 		s.invalidateWatchedRooms()
 	}
 	_, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, row.ID)
-	s.reconcileBestEffort(ctx)
+	s.reconcileBestEffort()
 	res := PairingChallengeResult{
 		Binding:          s.bindingFromRow(row),
 		PairingCode:      code,

@@ -1,10 +1,10 @@
 // The Human's memory.md: TeamHub stores each version; Memory is its only
 // writer, from Profile revisions and nightly dreaming (no daytime writes).
-import fs from "node:fs/promises";
 import path from "node:path";
 import type postgres from "postgres";
 import { isRecord } from "@linger/service-kit";
 import { ModelCallError } from "../runtime-model-call.js";
+import { readSafeTextFile } from "./fs-utils.js";
 import { requestMemoryStructuredOutput } from "./llm.js";
 import { promptRoot } from "./paths.js";
 import { truncateUtf16 } from "../text-truncate.js";
@@ -407,9 +407,9 @@ export async function updateUserMemory(
 } | null> {
   const { capacity, compact } = userMemoryCapacity(input.current);
   if (!input.evidence.length && !compact) return null;
-  const system = await fs.readFile(
+  const system = await readSafeTextFile(
     path.join(promptRoot, "user-memory/update.md"),
-    "utf8",
+    { rootDir: promptRoot },
   );
   const evidence = input.evidence.map(({ ref, kind, content }) => ({
     ref,

@@ -84,13 +84,48 @@ function sameMembers<T>(left: readonly T[], right: readonly T[]): boolean {
   return left.every((item) => rightSet.has(item));
 }
 
+function normalizeStringList(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+function formatEngineLabel(engine: string, t: ReturnType<typeof useT>): string {
+  if (Object.hasOwn(ENGINE_LABELS, engine)) {
+    return t(ENGINE_LABELS[engine as WebLocalSearchEngine]);
+  }
+  return engine;
+}
+
+function formatFreeSourceLabel(
+  source: string,
+  t: ReturnType<typeof useT>,
+): string {
+  if (Object.hasOwn(FREE_SOURCE_LABELS, source)) {
+    return t(FREE_SOURCE_LABELS[source as WebFreeSearchSource]);
+  }
+  return source;
+}
+
 function normalizeLocalSearchDraft(
   config: WebLocalSearchConfig,
 ): LocalSearchDraft {
   return {
     enabled: Boolean(config.enabled),
-    sources: Array.isArray(config.sources) ? config.sources : [],
-    freeSources: Array.isArray(config.free_sources) ? config.free_sources : [],
+    sources: normalizeStringList(
+      config.sources,
+    ) as readonly WebLocalSearchEngine[],
+    freeSources: normalizeStringList(
+      config.free_sources,
+    ) as readonly WebFreeSearchSource[],
     limit:
       typeof config.limit === "number" && Number.isFinite(config.limit)
         ? Math.min(20, Math.max(1, Math.round(config.limit)))
@@ -162,6 +197,26 @@ export function WebSearchPreferencesSections({
     (!enterpriseModeActive || !enterpriseWebSearchBlocked);
 
   const serverLocalSearch = webSearch.data?.local_search;
+  const availableEngines = useMemo(
+    () =>
+      normalizeStringList(
+        serverLocalSearch?.available_engines,
+      ) as readonly WebLocalSearchEngine[],
+    [serverLocalSearch?.available_engines],
+  );
+  const availableFreeSources = useMemo(
+    () =>
+      normalizeStringList(
+        serverLocalSearch?.available_free_sources,
+      ) as readonly WebFreeSearchSource[],
+    [serverLocalSearch?.available_free_sources],
+  );
+  const maxEngines =
+    typeof serverLocalSearch?.max_engines === "number" &&
+    Number.isFinite(serverLocalSearch.max_engines) &&
+    serverLocalSearch.max_engines >= 1
+      ? Math.floor(serverLocalSearch.max_engines)
+      : Math.max(1, availableEngines.length);
   const serverDraft = useMemo(
     () =>
       serverLocalSearch ? normalizeLocalSearchDraft(serverLocalSearch) : null,
@@ -391,7 +446,7 @@ export function WebSearchPreferencesSections({
       );
       return;
     }
-    if (activeDraft.sources.length >= serverLocalSearch.max_engines) return;
+    if (activeDraft.sources.length >= maxEngines) return;
     updateSourcesOverride([...activeDraft.sources, engine]);
   }
 
@@ -527,7 +582,7 @@ export function WebSearchPreferencesSections({
                 </p>
                 <p className="mt-0.5 text-xs text-muted-foreground">
                   {t(tm.webSearchLocalEnginesHint, {
-                    max: serverLocalSearch.max_engines,
+                    max: maxEngines,
                   })}
                 </p>
               </div>
@@ -536,7 +591,7 @@ export function WebSearchPreferencesSections({
                 className="flex flex-wrap gap-1.5"
                 role="group"
               >
-                {serverLocalSearch.available_engines.map((engine) => {
+                {availableEngines.map((engine) => {
                   const selected = activeDraft.sources.includes(engine);
                   const lastSelected =
                     selected && activeDraft.sources.length <= 1;
@@ -558,14 +613,14 @@ export function WebSearchPreferencesSections({
                       type="button"
                     >
                       {selected ? <Icon icon={Tick02Icon} size={12} /> : null}
-                      <span>{t(ENGINE_LABELS[engine])}</span>
+                      <span>{formatEngineLabel(engine, t)}</span>
                     </button>
                   );
                 })}
               </div>
             </div>
 
-            {serverLocalSearch.available_free_sources.length > 0 ? (
+            {availableFreeSources.length > 0 ? (
               <div className="space-y-2.5 px-4 py-3.5">
                 <div>
                   <p className="text-sm font-medium text-foreground">
@@ -580,7 +635,7 @@ export function WebSearchPreferencesSections({
                   className="flex flex-wrap gap-1.5"
                   role="group"
                 >
-                  {serverLocalSearch.available_free_sources.map((source) => {
+                  {availableFreeSources.map((source) => {
                     const selected = activeDraft.freeSources.includes(source);
                     return (
                       <button
@@ -598,7 +653,7 @@ export function WebSearchPreferencesSections({
                         type="button"
                       >
                         {selected ? <Icon icon={Tick02Icon} size={12} /> : null}
-                        <span>{t(FREE_SOURCE_LABELS[source])}</span>
+                        <span>{formatFreeSourceLabel(source, t)}</span>
                       </button>
                     );
                   })}

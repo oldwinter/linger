@@ -114,20 +114,6 @@ func TestWindowsPrivatePathsRejectJunctionAncestors(t *testing.T) {
 		t.Fatal("junction protected as ordinary directory")
 	}
 }
-func TestWindowsPrivateOpenPinsFileAgainstReplacement(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "secret")
-	if err := WriteFile(path, []byte("first"), true); err != nil {
-		t.Fatal(err)
-	}
-	file, err := OpenRead(path, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	if err := os.Rename(path, path+".moved"); err == nil {
-		t.Fatal("opened private file was replaced")
-	}
-}
 
 func TestWindowsPrivateWritePreservesExistingParentPermissions(t *testing.T) {
 	root := t.TempDir()
@@ -486,44 +472,6 @@ func TestWindowsEnsureDirSkipsRewriteWhenAlreadyPrivate(t *testing.T) {
 	}
 }
 
-func TestReplaceFileRetriesTransientSharingErrors(t *testing.T) {
-	origRename := renameFile
-	origDelays := replaceRetryDelay
-	t.Cleanup(func() {
-		renameFile = origRename
-		replaceRetryDelay = origDelays
-	})
-	replaceRetryDelay = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
-
-	attempts := 0
-	renameFile = func(_, _ string) error {
-		attempts++
-		switch attempts {
-		case 1:
-			return &os.LinkError{Op: "rename", Err: windows.ERROR_SHARING_VIOLATION}
-		case 2:
-			return &os.LinkError{Op: "rename", Err: windows.ERROR_ACCESS_DENIED}
-		default:
-			return nil
-		}
-	}
-	if err := ReplaceFile("a.tmp", "a.json"); err != nil {
-		t.Fatalf("ReplaceFile failed after transient sharing errors: %v", err)
-	}
-	if attempts != 3 {
-		t.Fatalf("attempts = %d, want 3", attempts)
-	}
-
-	attempts = 0
-	renameFile = func(_, _ string) error {
-		attempts++
-		return &os.LinkError{Op: "rename", Err: windows.ERROR_FILE_NOT_FOUND}
-	}
-	if err := ReplaceFile("a.tmp", "a.json"); !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || attempts != 1 {
-		t.Fatalf("non-retryable error: err=%v attempts=%d, want ERROR_FILE_NOT_FOUND in 1 attempt", err, attempts)
-	}
-}
-
 func TestOpenReadAndCheckPathRetryTransientSharingErrors(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "blocked-apps.json")
 	if err := WriteFile(path, []byte(`{"version":1}`), true); err != nil {
@@ -592,6 +540,53 @@ func TestOpenReadAndCheckPathRetryTransientSharingErrors(t *testing.T) {
 	}
 }
 
+func TestWindowsOpenReadAndCheckPathRetryUnlinkedDuringReplace(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := WriteFile(path, []byte(`{"v":2}`), true); err != nil {
+		t.Fatal(err)
+	}
+
+	origValidate := validateFileHandle
+	origDelays := unlinkedOpenRetryDelays
+	t.Cleanup(func() {
+		validateFileHandle = origValidate
+		unlinkedOpenRetryDelays = origDelays
+	})
+	unlinkedOpenRetryDelays = []time.Duration{0, time.Millisecond, time.Millisecond}
+
+	attempts := 0
+	validateFileHandle = func(file *os.File, kind string, ownerOnly bool) error {
+		attempts++
+		if attempts <= 2 {
+			return errUnlinkedRegularFile
+		}
+		return origValidate(file, kind, ownerOnly)
+	}
+	got, err := ReadFile(path, 1024)
+	if err != nil || string(got) != `{"v":2}` {
+		t.Fatalf("ReadFile after transient unlinked validation = (%q, %v), want payload", got, err)
+	}
+	if attempts != 3 {
+		t.Fatalf("ReadFile validation attempts = %d, want 3", attempts)
+	}
+
+	attempts = 0
+	if err := CheckPath(path, "file", true); err != nil {
+		t.Fatalf("CheckPath after transient unlinked validation: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("CheckPath validation attempts = %d, want 3", attempts)
+	}
+
+	validateFileHandle = func(_ *os.File, _ string, _ bool) error {
+		return errUnlinkedRegularFile
+	}
+	if _, err := OpenRead(path, true); !errors.Is(err, errPrivateFileReplaced) {
+		t.Fatalf("exhausted unlinked OpenRead err = %v, want errPrivateFileReplaced", err)
+	}
+}
+
 func TestWin32ExtendedPath(t *testing.T) {
 	short := `C:\Users\tester\linger`
 	if got := win32ExtendedPath(short); got != short {
@@ -641,6 +636,16 @@ func TestWindowsEnsureDirLongPath(t *testing.T) {
 	}
 	if string(got) != "long-path-secret" {
 		t.Fatalf("ReadFile = %q, want %q", string(got), "long-path-secret")
+	}
+	if err := WriteFile(secret, []byte("long-path-replaced"), false); err != nil {
+		t.Fatalf("WriteFile replace(%d-byte path) failed: %v", len(secret), err)
+	}
+	gotReplaced, err := ReadFile(secret, 0)
+	if err != nil {
+		t.Fatalf("ReadFile after replace(%d-byte path) failed: %v", len(secret), err)
+	}
+	if string(gotReplaced) != "long-path-replaced" {
+		t.Fatalf("ReadFile after replace = %q, want %q", string(gotReplaced), "long-path-replaced")
 	}
 }
 

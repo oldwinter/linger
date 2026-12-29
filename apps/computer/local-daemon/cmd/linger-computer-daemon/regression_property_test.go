@@ -388,7 +388,7 @@ func TestPropertyRuntimeDiagnosticSignatureDedup_9b702999b(t *testing.T) {
 				genRuntimeDiagnostic(rt, "claude"),
 			}
 			initRuntimes := []string{"codex", "claude"}
-			inv, err := newRuntimeInventory(computerconfig.Config{}, nil, initRuntimes, initDiags, 1)
+			inv, err := newRuntimeInventory(computerconfig.Config{}, nil, initRuntimes, provider.DiscoveryResult{Diagnostics: initDiags}, 1)
 			if err != nil {
 				rt.Fatalf("newRuntimeInventory: %v", err)
 			}
@@ -417,7 +417,7 @@ func TestPropertyRuntimeDiagnosticSignatureDedup_9b702999b(t *testing.T) {
 					}
 				}
 
-				prev, published, pubErr := inv.publishIfChangedWithPrevious(context.Background(), nextRuntimes, nextDiags)
+				prev, published, pubErr := inv.publishIfChangedWithPrevious(context.Background(), nextRuntimes, provider.DiscoveryResult{Diagnostics: nextDiags})
 				if pubErr != nil {
 					rt.Fatalf("publishIfChangedWithPrevious: %v", pubErr)
 				}

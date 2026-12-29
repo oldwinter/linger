@@ -448,4 +448,168 @@ describe("direct TeamHub HTTP client", () => {
       expect(rendered).toContain("Retry after: 45s");
     },
   );
+
+  it("retries fenced 503 dependency_unavailable carrying X-TeamHub-Write-Fence: upgrading and reports dispatched=false on exhaustion", async () => {
+    const okSleeps: number[] = [];
+    const recoveringFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            error: {
+              code: "dependency_unavailable",
+              message: "Service upgrade in progress; please retry shortly",
+              request_id: "req_gallery_fence_1",
+              details: { retry_after_seconds: 5 },
+            },
+          },
+          {
+            status: 503,
+            headers: {
+              "Retry-After": "5",
+              "X-TeamHub-Write-Fence": "upgrading",
+              "Cache-Control": "no-store",
+            },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          status: "pending_confirmation",
+          approval_request_id: "dec_1",
+        }),
+      );
+    const okClient = createTeamHubClient(config, {
+      fetch: recoveringFetch,
+      sleep: async (ms) => {
+        okSleeps.push(ms);
+      },
+    });
+    expect(
+      await teamHubData(
+        okClient.api.POST("/api/agent/v1/library/gallery/clear", {
+          body: { origin: "generated" },
+          headers: operationHeaders("op-gallery-fence-1"),
+        }),
+      ),
+    ).toEqual({
+      status: "pending_confirmation",
+      approval_request_id: "dec_1",
+    });
+    expect(recoveringFetch).toHaveBeenCalledTimes(2);
+    expect(okSleeps).toEqual([5000]);
+
+    const exhaustedSleeps: number[] = [];
+    const exhaustedFetch = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json(
+        {
+          error: {
+            code: "dependency_unavailable",
+            message: "Service upgrade in progress; please retry shortly",
+            request_id: "req_gallery_fence_2",
+            details: { retry_after_seconds: 5 },
+          },
+        },
+        {
+          status: 503,
+          headers: {
+            "Retry-After": "5",
+            "X-TeamHub-Write-Fence": "upgrading",
+            "Cache-Control": "no-store",
+          },
+        },
+      ),
+    );
+    const exhaustedClient = createTeamHubClient(config, {
+      fetch: exhaustedFetch,
+      maxUpgradeRetries: 2,
+      sleep: async (ms) => {
+        exhaustedSleeps.push(ms);
+      },
+    });
+    let caught: unknown;
+    try {
+      await exhaustedClient.api.POST("/api/agent/v1/library/gallery/clear", {
+        body: { origin: "generated" },
+        headers: operationHeaders("op-gallery-fence-2"),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(CliError);
+    if (caught instanceof CliError) {
+      expect(caught.code).toBe("dependency_unavailable");
+      expect(caught.details).toMatchObject({
+        http_status: 503,
+        retryable: true,
+        dispatched: false,
+        retry_after_seconds: 5,
+        operation_id: "op-gallery-fence-2",
+        request_id: "req_gallery_fence_2",
+      });
+      const formatted = formatCommandError(caught, {
+        command: "gallery clear",
+      });
+      expect(formatted.details?.dispatched).toBe(false);
+      expect(formatted.details?.retryable).toBe(true);
+      expect(formatted.details?.retry_after_seconds).toBe(5);
+    }
+    expect(exhaustedFetch).toHaveBeenCalledTimes(3);
+    expect(exhaustedSleeps).toEqual([5000, 5000]);
+  });
+
+  it("does NOT retry unrelated 503 dependency_unavailable without X-TeamHub-Write-Fence: upgrading", async () => {
+    for (const fenceValue of [undefined, "other"]) {
+      const sleeps: number[] = [];
+      const headers: Record<string, string> = { "Retry-After": "5" };
+      if (fenceValue !== undefined) {
+        headers["X-TeamHub-Write-Fence"] = fenceValue;
+      }
+      const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+        Response.json(
+          {
+            error: {
+              code: "dependency_unavailable",
+              message: "Upstream storage temporarily unavailable",
+              request_id: "req_unrelated_503",
+              details: { retry_after_seconds: 5 },
+            },
+          },
+          {
+            status: 503,
+            headers,
+          },
+        ),
+      );
+      const client = createTeamHubClient(config, {
+        fetch: fetcher,
+        maxUpgradeRetries: 2,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+      let caught: unknown;
+      try {
+        await client.api.POST("/api/agent/v1/library/gallery/clear", {
+          body: { origin: "generated" },
+          headers: operationHeaders("op-unrelated-503"),
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(CliError);
+      if (caught instanceof CliError) {
+        expect(caught.code).toBe("dependency_unavailable");
+        expect(caught.details).toMatchObject({
+          http_status: 503,
+          retryable: true,
+          dispatched: true,
+          operation_id: "op-unrelated-503",
+          request_id: "req_unrelated_503",
+        });
+      }
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(sleeps).toEqual([]);
+    }
+  });
 });

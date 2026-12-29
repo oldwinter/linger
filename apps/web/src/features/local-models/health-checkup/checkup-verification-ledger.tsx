@@ -491,7 +491,8 @@ export function CheckupRollbackDialogs({
 
   return (
     <ModalDialog
-      closeOnBackdrop={!rollbackPending}
+      closeDisabled={rollbackPending}
+      closeOnBackdrop
       description={t(m.conflictManualDriftBody)}
       footer={
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -529,9 +530,7 @@ export function CheckupRollbackDialogs({
           </Button>
         </div>
       }
-      onClose={() => {
-        if (!rollbackPending) onCancel();
-      }}
+      onClose={onCancel}
       size="md"
       title={t(m.conflictManualDriftTitle)}
     >

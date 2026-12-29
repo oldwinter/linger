@@ -1,6 +1,10 @@
-import { lstatSync, readFileSync } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import path from "node:path";
 import { truncateUtf16 } from "../text-truncate.js";
+import {
+  lstatSafeSingleLinkFileSync,
+  readSafeRegularFileSync,
+} from "./fs-safe-paths.js";
 import { memoryLogger } from "./run-telemetry.js";
 
 export const DEFAULT_LOCAL_EMBEDDING_MODEL = "Qwen3-Embedding-0.6B";
@@ -294,29 +298,50 @@ function normalizeRerankModel(
   return trimmed;
 }
 
+interface FileStatFingerprint {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+function fileFingerprint(stat: BigIntStats): FileStatFingerprint {
+  return {
+    dev: stat.dev,
+    ino: stat.ino,
+    size: stat.size,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+  };
+}
+
+function sameFileFingerprint(
+  left: FileStatFingerprint | undefined,
+  right: FileStatFingerprint | undefined,
+): boolean {
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
 function readSafeApiKeyFile(keyFilePath: string): {
   apiKey?: string;
-  mtimeMs: number;
-  size: number;
+  fingerprint?: FileStatFingerprint;
 } {
-  if (!path.isAbsolute(keyFilePath)) {
-    return { mtimeMs: -1, size: -1 };
-  }
-  try {
-    const stat = lstatSync(keyFilePath);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_API_KEY_FILE_BYTES
-    ) {
-      return { mtimeMs: -1, size: -1 };
-    }
-    const apiKey = readFileSync(keyFilePath, "utf8").trim() || undefined;
-    return { apiKey, mtimeMs: stat.mtimeMs, size: stat.size };
-  } catch {
-    return { mtimeMs: -1, size: -1 };
-  }
+  if (!path.isAbsolute(keyFilePath)) return {};
+  const result = readSafeRegularFileSync(keyFilePath, {
+    maxBytes: MAX_OMLX_API_KEY_FILE_BYTES,
+  });
+  if (!result) return {};
+  const apiKey = result.bytes.toString("utf8").trim() || undefined;
+  return { apiKey, fingerprint: fileFingerprint(result.stat) };
 }
 
 function sameDescriptor(
@@ -342,43 +367,34 @@ function parseOMLXDescriptorContent(
 ): {
   descriptor?: OMLXRuntimeDescriptor;
   apiKeyFile?: string;
-  apiKeyFileMtimeMs: number;
-  apiKeyFileSize: number;
+  apiKeyFileFingerprint?: FileStatFingerprint;
 } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+    return {};
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
+    return {};
   }
   const record = parsed as Record<string, unknown>;
-  if (record.version !== 1) {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
-  }
+  if (record.version !== 1) return {};
   const rawBaseUrl = normalizeOptionalString(record.base_url);
-  if (!rawBaseUrl) {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
-  }
+  if (!rawBaseUrl) return {};
   const baseUrl = normalizeLoopbackBaseUrl(rawBaseUrl, allowRemoteHost);
-  if (!baseUrl) {
-    return { apiKeyFileMtimeMs: -1, apiKeyFileSize: -1 };
-  }
+  if (!baseUrl) return {};
 
   let apiKey = normalizeOptionalString(record.api_key);
   let apiKeyFile: string | undefined;
-  let apiKeyFileMtimeMs = -1;
-  let apiKeyFileSize = -1;
+  let apiKeyFileFingerprint: FileStatFingerprint | undefined;
   if (!apiKey) {
     const candidateKeyFile = normalizeOptionalString(record.api_key_file);
     if (candidateKeyFile) {
       apiKeyFile = candidateKeyFile;
       const keyResult = readSafeApiKeyFile(candidateKeyFile);
       apiKey = keyResult.apiKey;
-      apiKeyFileMtimeMs = keyResult.mtimeMs;
-      apiKeyFileSize = keyResult.size;
+      apiKeyFileFingerprint = keyResult.fingerprint;
     }
   }
 
@@ -400,8 +416,7 @@ function parseOMLXDescriptorContent(
       ...(updatedAt ? { updatedAt } : {}),
     },
     apiKeyFile,
-    apiKeyFileMtimeMs,
-    apiKeyFileSize,
+    apiKeyFileFingerprint,
   };
 }
 
@@ -415,21 +430,14 @@ export function readOMLXRuntimeDescriptor(
 ): OMLXRuntimeDescriptor | undefined {
   const trimmed = descriptorPath.trim();
   if (!trimmed) return undefined;
-  try {
-    const stat = lstatSync(trimmed);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
-    ) {
-      return undefined;
-    }
-    const raw = readFileSync(trimmed, "utf8");
-    return parseOMLXDescriptorContent(raw, allowRemoteHost).descriptor;
-  } catch {
-    return undefined;
-  }
+  const result = readSafeRegularFileSync(trimmed, {
+    maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
+  });
+  if (!result) return undefined;
+  return parseOMLXDescriptorContent(
+    result.bytes.toString("utf8"),
+    allowRemoteHost,
+  ).descriptor;
 }
 
 /**
@@ -444,11 +452,9 @@ export class OMLXDescriptorWatcher {
   readonly #now: () => number;
 
   #lastCheckAt = -1;
-  #lastMtimeMs = -1;
-  #lastSize = -1;
+  #lastFingerprint: FileStatFingerprint | undefined;
   #lastApiKeyFile: string | undefined;
-  #lastApiKeyFileMtimeMs = -1;
-  #lastApiKeyFileSize = -1;
+  #lastApiKeyFileFingerprint: FileStatFingerprint | undefined;
   #descriptor: OMLXRuntimeDescriptor | undefined;
 
   constructor(options: {
@@ -484,67 +490,48 @@ export class OMLXDescriptorWatcher {
     this.#lastCheckAt = now;
 
     const previous = this.#descriptor;
-    let stat;
-    try {
-      stat = lstatSync(this.#descriptorPath);
-    } catch {
-      this.#clear();
-      return { changed: previous !== undefined, descriptor: undefined };
-    }
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.size <= 0 ||
-      stat.size > MAX_OMLX_DESCRIPTOR_BYTES
-    ) {
-      this.#clear();
-      return { changed: previous !== undefined, descriptor: undefined };
-    }
-
-    if (stat.mtimeMs === this.#lastMtimeMs && stat.size === this.#lastSize) {
-      if (this.#lastApiKeyFile && this.#descriptor) {
-        let keyMtimeMs = -1;
-        let keySize = -1;
-        try {
-          const keyStat = lstatSync(this.#lastApiKeyFile);
-          if (
-            !keyStat.isSymbolicLink() &&
-            keyStat.isFile() &&
-            keyStat.size > 0 &&
-            keyStat.size <= MAX_OMLX_API_KEY_FILE_BYTES
-          ) {
-            keyMtimeMs = keyStat.mtimeMs;
-            keySize = keyStat.size;
-          }
-        } catch {
-          keyMtimeMs = -1;
-          keySize = -1;
-        }
-        if (
-          keyMtimeMs === this.#lastApiKeyFileMtimeMs &&
-          keySize === this.#lastApiKeyFileSize
-        ) {
+    if (!force) {
+      const stat = lstatSafeSingleLinkFileSync(this.#descriptorPath);
+      if (
+        !stat ||
+        stat.size <= 0n ||
+        stat.size > BigInt(MAX_OMLX_DESCRIPTOR_BYTES)
+      ) {
+        this.#clear();
+        return { changed: previous !== undefined, descriptor: undefined };
+      }
+      if (sameFileFingerprint(fileFingerprint(stat), this.#lastFingerprint)) {
+        if (!this.#lastApiKeyFile || !this.#descriptor) {
           return { changed: false, descriptor: this.#descriptor };
         }
-      } else {
-        return { changed: false, descriptor: this.#descriptor };
+        const keyStat = lstatSafeSingleLinkFileSync(this.#lastApiKeyFile);
+        const keyFp =
+          keyStat &&
+          keyStat.size > 0n &&
+          keyStat.size <= BigInt(MAX_OMLX_API_KEY_FILE_BYTES)
+            ? fileFingerprint(keyStat)
+            : undefined;
+        if (sameFileFingerprint(keyFp, this.#lastApiKeyFileFingerprint)) {
+          return { changed: false, descriptor: this.#descriptor };
+        }
       }
     }
 
-    let raw: string;
-    try {
-      raw = readFileSync(this.#descriptorPath, "utf8");
-    } catch {
+    const readResult = readSafeRegularFileSync(this.#descriptorPath, {
+      maxBytes: MAX_OMLX_DESCRIPTOR_BYTES,
+    });
+    if (!readResult) {
       this.#clear();
       return { changed: previous !== undefined, descriptor: undefined };
     }
-    this.#lastMtimeMs = stat.mtimeMs;
-    this.#lastSize = stat.size;
-    const parsed = parseOMLXDescriptorContent(raw, this.#allowRemoteHost);
+    this.#lastFingerprint = fileFingerprint(readResult.stat);
+    const parsed = parseOMLXDescriptorContent(
+      readResult.bytes.toString("utf8"),
+      this.#allowRemoteHost,
+    );
     this.#descriptor = parsed.descriptor;
     this.#lastApiKeyFile = parsed.apiKeyFile;
-    this.#lastApiKeyFileMtimeMs = parsed.apiKeyFileMtimeMs;
-    this.#lastApiKeyFileSize = parsed.apiKeyFileSize;
+    this.#lastApiKeyFileFingerprint = parsed.apiKeyFileFingerprint;
     return {
       changed: !sameDescriptor(previous, this.#descriptor),
       descriptor: this.#descriptor,
@@ -552,11 +539,9 @@ export class OMLXDescriptorWatcher {
   }
 
   #clear(): void {
-    this.#lastMtimeMs = -1;
-    this.#lastSize = -1;
+    this.#lastFingerprint = undefined;
     this.#lastApiKeyFile = undefined;
-    this.#lastApiKeyFileMtimeMs = -1;
-    this.#lastApiKeyFileSize = -1;
+    this.#lastApiKeyFileFingerprint = undefined;
     this.#descriptor = undefined;
   }
 }

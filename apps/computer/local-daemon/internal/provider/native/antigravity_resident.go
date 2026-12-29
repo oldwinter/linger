@@ -115,10 +115,10 @@ func (s *antigravityShape) differsBase(want *antigravityShape) []string {
 // model/thinking state.
 func antigravityMismatch(want *antigravityShape, spec RunSpec) func(*acpProcess) []string {
 	return func(p *acpProcess) []string {
-		if p.shape == nil || !p.caps.supportsResidency() {
+		if p.agyShape == nil || !p.caps.supportsResidency() {
 			return []string{"shape"}
 		}
-		fields := p.shape.differsBase(want)
+		fields := p.agyShape.differsBase(want)
 		if p.res.hasEpoch && p.res.epoch != antigravityResidents.currentEpoch() && !slices.Contains(fields, "auth") {
 			fields = append(fields, "auth")
 		}
@@ -139,7 +139,7 @@ func antigravityMismatch(want *antigravityShape, spec RunSpec) func(*acpProcess)
 		if spec.providerPrepare() {
 			return fields
 		}
-		if !want.mcpEligible || !p.shape.mcpEligible || p.shape.mcp != want.mcp {
+		if !want.mcpEligible || !p.agyShape.mcpEligible || p.agyShape.mcp != want.mcp {
 			fields = append(fields, "mcp")
 		}
 		if (spec.Model == "" || spec.Model == antigravityDefaultModel) && explicitModelSet && defaultModel == "" {

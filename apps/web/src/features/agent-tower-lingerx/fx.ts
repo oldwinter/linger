@@ -22,6 +22,7 @@ export class Effects {
   });
   private images = new Map<Perk, T.Texture>();
   private unit = new T.Object3D();
+  private scratchOffset = new T.Vector3();
   current: Perk | null = null;
   target: string | null = null;
   private elapsed = 0;
@@ -112,7 +113,9 @@ export class Effects {
         active === "vinyl" ? this.symbol : this.images.get(active)!;
       sprite.position
         .copy(p.group.position)
-        .add(new T.Vector3(0.76, 2.4 + 0.44 * Math.sin(i + t * 2), 0.55));
+        .add(
+          this.scratchOffset.set(0.76, 2.4 + 0.44 * Math.sin(i + t * 2), 0.55),
+        );
       sprite.scale.setScalar(1.09);
       sprite.material.rotation = 0.2 * Math.sin(t * 4);
     });

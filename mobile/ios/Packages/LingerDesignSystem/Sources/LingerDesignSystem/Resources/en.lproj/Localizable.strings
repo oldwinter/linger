@@ -2920,6 +2920,7 @@
 "pair_confirm_mode_lan" = "LAN Direct";
 "pair_confirm_mode_relay" = "E2EE Relay";
 "pair_confirm_mode_tailscale" = "Tailscale";
+"pair_confirm_mode_vpn" = "VPN / Virtual LAN";
 "pair_confirm_plain_http_warning" = "This link does not use TLS encryption. Plain HTTP deep-link pairing is blocked by default.";
 "pair_confirm_relay_key_label" = "Relay host key (hk)";
 "pair_confirm_security_label" = "Transport security";
@@ -2928,6 +2929,7 @@
 "pair_confirm_switch_warning_generic" = "Confirming will pair this device and switch your current active host.";
 "pair_confirm_title" = "Confirm pairing request";
 "pair_confirm_unencrypted_value" = "Unencrypted HTTP (no TLS fingerprint)";
+"pair_confirm_vpn_routes_label" = "VPN routes";
 "participation_actions_title" = "Room actions";
 "participation_leave_action" = "Leave room";
 "participation_leave_body" = "You will step out of this room and stop receiving updates until you rejoin.";

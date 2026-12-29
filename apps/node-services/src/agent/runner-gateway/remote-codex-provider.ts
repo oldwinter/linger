@@ -10,7 +10,11 @@ import { codexAgentInstructions } from "../codex-agent-instructions.js";
 import type { InstructionTier } from "../prompt/instruction-tier.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as waitForAdmission } from "node:timers/promises";
-import { LocalComputerOfflineError } from "./local-computer-management.js";
+import {
+  LOCAL_RUNTIME_TRAITS,
+  LocalComputerOfflineError,
+} from "./local-computer-management.js";
+import { unavailableRuntimeHistory } from "../executor/history.js";
 import { mapLocalRuntimeHistory } from "./local-runtime-history.js";
 import {
   localRunFailure,
@@ -292,14 +296,16 @@ export class RemoteRuntimeProvider implements AgentProvider {
     }
     const runtimeType = options.runtime.type;
     if (
-      (runtimeType === "codex" ||
-        runtimeType === "claude" ||
-        runtimeType === "pi" ||
-        runtimeType === "antigravity") &&
+      LOCAL_RUNTIME_TRAITS[runtimeType].supportsIdleCompaction &&
       options.dispatcher.compactParkedSession
     ) {
+      const compactable = runtimeType as
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity";
       this.compactSession = (session, compactOptions) =>
-        this.#compactSession(runtimeType, session, compactOptions);
+        this.#compactSession(compactable, session, compactOptions);
     }
   }
 
@@ -408,14 +414,21 @@ export class RemoteRuntimeProvider implements AgentProvider {
         : this.#debugRunnerRevision;
     const executionContextKey = this.#target.executionContextKey;
     const runtimeInstanceId = this.#target.runtimeInstanceId;
+    if (!LOCAL_RUNTIME_TRAITS[this.#runtime.type].supportsDetachedHistory) {
+      return unavailableRuntimeHistory(
+        this.#runtime.type,
+        "Local Runtime does not expose rollout history inspection",
+        "unsupported",
+      );
+    }
     if (!inspector || runnerRevision === undefined) {
       throw new Error(
         "Local Runtime does not expose rollout history inspection",
       );
     }
     if (
-      (this.#runtime.type === "codex" ||
-        this.#runtime.type === "antigravity") &&
+      LOCAL_RUNTIME_TRAITS[this.#runtime.type].sessionIdentityMode ===
+        "server_assigned" &&
       requireOpaqueObject(session, "session").threadId === ""
     ) {
       const antigravity = this.#runtime.type === "antigravity";
@@ -491,17 +504,19 @@ export class RemoteRuntimeProvider implements AgentProvider {
     // run.start reuses the same pending or UUID identity. CLI installation is
     // awaited by run.start (#start), off the activation path.
     this.#sessionOptions = sessionOptions;
-    // Self-named thread/ACP runtimes (Codex, Antigravity, Gemini, Cursor,
-    // OpenCode, Hermes, and DeepSeek Harness) create their own native session
-    // on the first run.start; an empty threadId marks a fresh session rather
-    // than sending a synthetic random sessionId to session/resume.
-    const session: RuntimeSession = isThreadIdSessionRuntime(this.#runtime.type)
-      ? { threadId: "" }
-      : {
-          provider: this.#runtime.type,
-          sessionId: randomUUID(),
-          lingerMaterialized: false,
-        };
+    // Self-named thread/ACP runtimes (Codex, Antigravity, ACP plugins, Gemini,
+    // Cursor, OpenCode, Hermes, and DeepSeek Harness) create their own native
+    // session on the first run.start; an empty threadId marks a fresh session
+    // rather than sending a synthetic random sessionId to session/resume.
+    const session: RuntimeSession =
+      LOCAL_RUNTIME_TRAITS[this.#runtime.type].sessionIdentityMode ===
+      "server_assigned"
+        ? { threadId: "" }
+        : {
+            provider: this.#runtime.type,
+            sessionId: randomUUID(),
+            lingerMaterialized: false,
+          };
     const durationMs = Date.now() - startedAt;
     this.#logger?.log("info", "runtime.remote_session.create.completed", {
       durationMs,
@@ -514,7 +529,9 @@ export class RemoteRuntimeProvider implements AgentProvider {
     session: RuntimeSession,
     options: ProviderSessionOptions,
   ): Promise<RuntimeSession> {
-    if (isThreadIdSessionRuntime(this.#runtime.type)) {
+    const identityMode =
+      LOCAL_RUNTIME_TRAITS[this.#runtime.type].sessionIdentityMode;
+    if (identityMode === "server_assigned") {
       const retained = requireOpaqueObject(session, "session");
       const normalizedThreadId = readRetainedThreadId(retained);
       if (normalizedThreadId === "") {
@@ -543,7 +560,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
       return retained;
     }
     const sessionOptions = toSessionOptions(options);
-    if (this.#runtime.type === "claude" || this.#runtime.type === "pi") {
+    if (identityMode === "client_assigned") {
       const retained = requireOpaqueObject(session, "session");
       if (typeof retained.sessionId !== "string" || !retained.sessionId) {
         throw new TypeError("Retained native session identity is invalid");
@@ -554,8 +571,10 @@ export class RemoteRuntimeProvider implements AgentProvider {
       return retained;
     }
     // Every Runtime returned above; activation sends no Daemon session.resume.
-    const unhandled: never = this.#runtime.type;
-    throw new TypeError(`Unsupported Runtime type: ${String(unhandled)}`);
+    const unhandled: never = identityMode;
+    throw new TypeError(
+      `Unsupported Runtime identity mode: ${String(unhandled)}`,
+    );
   }
 
   async startRun(
@@ -1205,18 +1224,11 @@ export class RemoteRuntimeProvider implements AgentProvider {
     const target = this.#target;
     const executionContextKey = target.executionContextKey;
     const runtime = this.#runtime.type;
-    if (
-      runtime !== "codex" &&
-      runtime !== "claude" &&
-      runtime !== "pi" &&
-      runtime !== "antigravity"
-    )
-      return "runtime_unsupported";
     if (this.#closePromise !== undefined) return "closed";
     if (!this.#sessionOptions) return "session_unavailable";
     const retained = requireOpaqueObject(session, "session");
     if (
-      (runtime === "claude" || runtime === "pi") &&
+      LOCAL_RUNTIME_TRAITS[runtime].sessionIdentityMode === "client_assigned" &&
       (typeof retained.sessionId !== "string" || retained.sessionId === "")
     ) {
       return "session_not_started";
@@ -1658,7 +1670,37 @@ const toRunEvent = (event: RunnerOperationEvent): RunEvent | null => {
         };
       }
       if (event.status === "working") {
-        return { type: event.type, status: event.status };
+        const mcpDiagnosis =
+          "mcp_diagnosis" in event && event.mcp_diagnosis !== undefined
+            ? {
+                status: event.mcp_diagnosis.status,
+                ...(event.mcp_diagnosis.servers === undefined
+                  ? {}
+                  : {
+                      servers: event.mcp_diagnosis.servers.map((server) => ({
+                        serverId: server.server_id,
+                        displayName: server.display_name,
+                        reason: server.reason,
+                        ...(server.detail === undefined
+                          ? {}
+                          : { detail: server.detail }),
+                        retryable: server.retryable,
+                      })),
+                    }),
+                retryable: event.mcp_diagnosis.retryable,
+                ...(event.mcp_diagnosis.settings_route === undefined
+                  ? {}
+                  : { settingsRoute: event.mcp_diagnosis.settings_route }),
+                ...(event.mcp_diagnosis.agent_actor_id === undefined
+                  ? {}
+                  : { agentActorId: event.mcp_diagnosis.agent_actor_id }),
+              }
+            : undefined;
+        return {
+          type: event.type,
+          status: event.status,
+          ...(mcpDiagnosis === undefined ? {} : { mcpDiagnosis }),
+        };
       }
       return {
         type: event.type,

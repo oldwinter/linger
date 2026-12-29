@@ -22,6 +22,7 @@ type ModelSourceManager interface {
 	Status(ctx context.Context) (wire.ModelSourceStatus, error)
 	TestByok(ctx context.Context, input wire.ByokConfigInput) (wire.ByokTestResult, error)
 	ListByokModels(ctx context.Context, input wire.ByokConfigInput) (wire.ByokModelList, error)
+	ListSelfHosted(ctx context.Context, input wire.ByokConfigInput) (wire.ByokModelList, error)
 	Apply(ctx context.Context, apply localmodels.ModelSourceApply) (wire.ModelSourceStatus, error)
 	// EnsureGateway brings back the BYOK gateway runtimeType reaches its
 	// model through when it does not answer.
@@ -141,6 +142,17 @@ func (d *Daemon) handleModelSourceCommand(ctx context.Context, stream transport.
 	var modelList *wire.ByokModelList
 	var actionErr error
 
+	hosted := d.selfHostedModels.Load() && d.directPiModelSource.Load()
+	if (request.SelfHosted != nil || request.ForgetSelfHosted != nil) && !hosted {
+		return sendFailed("MODEL_SOURCE_UNSUPPORTED", "Upgrade Linger to connect to self-hosted models.", false)
+	}
+	if request.ForgetSelfHosted != nil && (!*request.ForgetSelfHosted || request.Action != "apply" || request.KitAudio != nil) {
+		return sendFailed("MODEL_SOURCE_INVALID", "Invalid removal request.", false)
+	}
+	if (request.SelfHosted != nil && (request.Byok != nil || request.LocalModelID != "" || (request.Action != "models" && request.Action != "apply"))) ||
+		(request.KitAudio != nil && (request.SelfHosted == nil || request.Mode != "local" || request.Action != "apply")) {
+		return sendFailed("MODEL_SOURCE_INVALID", "Invalid self-hosted model request.", false)
+	}
 	switch request.Action {
 	case "status":
 		res, err := d.modelSource.Status(commandCtx)
@@ -160,6 +172,11 @@ func (d *Daemon) handleModelSourceCommand(ctx context.Context, stream transport.
 			testResult = &res
 		}
 	case "models":
+		if request.SelfHosted != nil {
+			res, err := d.modelSource.ListSelfHosted(commandCtx, *request.SelfHosted)
+			actionErr, modelList = err, &res
+			break
+		}
 		if request.Byok == nil || !validByokProtocol(request.Byok.Protocol) {
 			return sendFailed("BYOK_INVALID_CONFIG", "A BYOK endpoint with a supported wire format is required.", false)
 		}
@@ -183,10 +200,13 @@ func (d *Daemon) handleModelSourceCommand(ctx context.Context, stream transport.
 			return sendFailed("BYOK_INVALID_CONFIG", "A BYOK endpoint with a supported wire format is required.", false)
 		}
 		res, err := d.modelSource.Apply(commandCtx, localmodels.ModelSourceApply{
-			Mode:         request.Mode,
-			Runtime:      request.Runtime,
-			LocalModelID: request.LocalModelID,
-			Byok:         request.Byok,
+			Mode:             request.Mode,
+			Runtime:          request.Runtime,
+			LocalModelID:     request.LocalModelID,
+			Byok:             request.Byok,
+			ForgetSelfHosted: request.ForgetSelfHosted != nil,
+			SelfHosted:       request.SelfHosted,
+			RemoteAudio:      request.KitAudio != nil && *request.KitAudio,
 		})
 		if err != nil {
 			actionErr = err
@@ -221,6 +241,9 @@ func (d *Daemon) handleModelSourceCommand(ctx context.Context, stream transport.
 			// An Agent Service that predates dsh_runtime rejects
 			// status.runtime "dsh" and closes the connection with 1002.
 			return sendFailed("MODEL_SOURCE_UNSUPPORTED", "Upgrade Linger to manage DeepSeek Harness model source state.", false)
+		}
+		if !hosted {
+			status.SelfHosted = nil
 		}
 		if !d.byokEndpoint.Load() {
 			// An Agent Service that predates BYOK paths rejects the unknown keys.

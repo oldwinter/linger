@@ -1297,10 +1297,14 @@ describe("VoiceSettingsPage", () => {
     renderVoicePage(fixture);
     const panel = await findListening();
     expect(
-      await within(panel).findByText(/remote Kit could not provide/i),
+      await within(panel).findByText(
+        /self-hosted LingerX Model Runtime could not provide/i,
+      ),
     ).toBeInTheDocument();
     expect(
-      within(panel).getByText(/recordings are sent to the remote kit/i),
+      within(panel).getByText(
+        /recordings are sent to the self-hosted lingerx model runtime/i,
+      ),
     ).toBeInTheDocument();
   });
 
@@ -1319,7 +1323,9 @@ describe("VoiceSettingsPage", () => {
     const panel = await findListening();
     const row = await findSpeechRow(panel, "whisper-large-v3-turbo");
     expect(
-      screen.getByText(/recordings are sent to the remote kit/i),
+      screen.getByText(
+        /recordings are sent to the self-hosted lingerx model runtime/i,
+      ),
     ).toBeInTheDocument();
     expect(within(row).queryByRole("button", { name: /delete/i })).toBeNull();
     fireEvent.click(within(row).getByRole("radio"));

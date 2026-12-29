@@ -145,6 +145,7 @@ func TestReadOnlySweepRoutePolicyMatchesActionPolicyTable(t *testing.T) {
 		{http.MethodPost, "/api/agent/v1/personal-pulse/goals/query"},
 		{http.MethodGet, "/api/agent/v1/brief/today"},
 		{http.MethodGet, "/api/agent/v1/rooms/:roomId/catchup"},
+		{http.MethodGet, "/api/agent/v1/library/gallery"},
 	} {
 		if !readOnlySweepAllowedRoute(tc.method, tc.path, tc.path) {
 			t.Errorf("expected fixed read_only_sweep route %s %s to be allowed", tc.method, tc.path)
@@ -175,6 +176,10 @@ func TestReadOnlySweepRoutePolicyMatchesActionPolicyTable(t *testing.T) {
 		{http.MethodPost, "/api/agent/v1/computer/local-media/images/generations"},
 		{http.MethodPost, "/api/agent/v1/computer/local-media/jobs/:jobId"},
 		{http.MethodGet, "/api/agent/v1/computer/local-media/artifacts/:artifactId"},
+		{http.MethodPost, "/api/agent/v1/library/gallery/hide"},
+		{http.MethodPost, "/api/agent/v1/library/gallery/restore"},
+		{http.MethodPost, "/api/agent/v1/library/gallery/restore-all"},
+		{http.MethodPost, "/api/agent/v1/library/gallery/clear"},
 	} {
 		if readOnlySweepAllowedRoute(tc.method, tc.path, tc.path) {
 			t.Errorf("expected non-sweep route %s %s to be denied", tc.method, tc.path)
@@ -190,6 +195,7 @@ func TestReadOnlySweepRoutePolicyMatchesActionPolicyTable(t *testing.T) {
 		wikiPersonalReadOnlyAllowlistRoutes,
 		studioAlchemyWidgetsReadOnlyAllowlistRoutes,
 		briefingReadOnlyAllowlistRoutes,
+		libraryGalleryReadOnlyAllowlistRoutes,
 	} {
 		for _, routeKey := range slice {
 			method, path, _ := strings.Cut(routeKey, " ")

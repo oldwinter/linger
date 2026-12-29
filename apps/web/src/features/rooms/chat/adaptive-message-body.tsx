@@ -2,6 +2,7 @@ import { lazy, memo, Suspense, useCallback } from "react";
 
 import type {
   TeamHubActorRef,
+  TeamHubLocalComputer,
   TeamHubMessageDocumentSegment,
   TeamHubMessageSegment,
 } from "@/features/teamhub/teamhub-types";
@@ -52,6 +53,7 @@ function hasPotentialFollowupListMarker(body: string): boolean {
  * structured completed Agent replies) depending on workspace interface mode.
  */
 export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
+  authorizationComputer,
   authorKind,
   body,
   documentTitles,
@@ -65,6 +67,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
   segments,
   streaming = false,
 }: {
+  readonly authorizationComputer?: TeamHubLocalComputer;
   readonly authorKind: "agent" | "human";
   readonly body: string;
   readonly documentTitles: Readonly<Record<string, string>>;
@@ -102,6 +105,7 @@ export const AdaptiveMessageBody = memo(function AdaptiveMessageBody({
 
   const markdownFallback = (
     <MessageMarkdown
+      authorizationComputer={authorizationComputer}
       streaming={streaming}
       authorKind={authorKind}
       body={body}

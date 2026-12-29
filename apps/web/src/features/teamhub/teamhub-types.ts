@@ -122,8 +122,18 @@ export type TeamHubLocalRuntimeHealth =
   components["schemas"]["LocalRuntimeHealth"];
 export type TeamHubLocalRuntimeHealthObservation =
   components["schemas"]["LocalRuntimeHealthObservation"];
+export type TeamHubLocalComputer = components["schemas"]["LocalComputer"];
 export type TeamHubLocalComputerPage =
   components["schemas"]["LocalComputerPage"];
+export type TeamHubLocalComputerPlugin =
+  components["schemas"]["LocalComputerPlugin"];
+export type TeamHubPluginEnvKeySpec = components["schemas"]["PluginEnvKeySpec"];
+export type TeamHubPluginConfigureRequest =
+  components["schemas"]["PluginConfigureRequest"];
+export type TeamHubPluginConfigureView =
+  components["schemas"]["PluginConfigureView"];
+export type TeamHubPluginCapability = components["schemas"]["PluginCapability"];
+export type TeamHubPluginConnector = components["schemas"]["PluginConnector"];
 export type TeamHubLocalComputerAppGrant =
   components["schemas"]["LocalComputerAppGrant"];
 export type TeamHubLocalComputerAppGrantList =

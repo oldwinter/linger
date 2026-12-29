@@ -289,7 +289,7 @@ func messageSearchRoomModel(item store.SearchTenantMessagesForAccountRow) httpap
 		room.ArchivedAt = &archivedAt
 	}
 	if item.ChannelKind != "" {
-		channel := httpapi.RoomChannel(item.ChannelKind)
+		channel := item.ChannelKind
 		room.Channel = &channel
 	}
 	return room

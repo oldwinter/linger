@@ -1806,7 +1806,7 @@ LEFT JOIN LATERAL (
     FROM public.personal_pulse_editions e
     WHERE e.tenant_id = actor.tenant_id
       AND e.owner_actor_id = actor.id
-    ORDER BY e.generated_at DESC
+    ORDER BY e.generated_at DESC, e.edition_day DESC, e.locale ASC
     LIMIT 1
 ) latest ON true
 WHERE actor.kind = 'human'
@@ -1822,9 +1822,65 @@ WHERE actor.kind = 'human'
           WHERE i.tenant_id = actor.tenant_id AND i.owner_actor_id = actor.id AND i.status IN ('fresh', 'incubating')
       )
   )
-ORDER BY latest.generated_at ASC NULLS FIRST, actor.id ASC
-LIMIT $1::integer
+  AND (
+      coalesce(cur.auto_nightly_enabled, true) = true
+      OR (
+          latest.generated_at IS NOT NULL
+          AND latest.generated_at <= $1::timestamptz
+      )
+  )
+  AND NOT (
+      st.synthesis_requested_at IS NOT NULL
+      AND st.synthesis_requested_at >= $2::timestamptz
+      AND (latest.generated_at IS NULL OR st.synthesis_requested_at >= latest.generated_at)
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM public.river_job job
+      WHERE job.kind = 'maintenance.personal_pulse_synthesize'
+        AND job.args->>'tenant_id' = actor.tenant_id
+        AND job.args->>'owner_actor_id' = actor.id
+        AND job.state IN ('available', 'pending', 'retryable', 'running', 'scheduled')
+  )
+  AND (
+      NOT $3::boolean
+      OR (
+          NOT $4::boolean
+          AND (
+              latest.generated_at IS NOT NULL
+              OR (actor.tenant_id COLLATE "C", actor.id COLLATE "C")
+                 > ($5::text COLLATE "C", $6::text COLLATE "C")
+          )
+      )
+      OR (
+          $4::boolean
+          AND latest.generated_at IS NOT NULL
+          AND (latest.generated_at, actor.tenant_id COLLATE "C", actor.id COLLATE "C")
+              > (
+                  $7::timestamptz,
+                  $5::text COLLATE "C",
+                  $6::text COLLATE "C"
+              )
+      )
+  )
+ORDER BY
+    (latest.generated_at IS NOT NULL) ASC,
+    latest.generated_at ASC NULLS FIRST,
+    actor.tenant_id COLLATE "C" ASC,
+    actor.id COLLATE "C" ASC
+LIMIT $8::integer
 `
+
+type ListPulseSynthesisCandidateOwnersParams struct {
+	IncrementalCutoff    pgtype.Timestamptz `json:"incremental_cutoff"`
+	InFlightCutoff       pgtype.Timestamptz `json:"in_flight_cutoff"`
+	HasCursor            bool               `json:"has_cursor"`
+	CursorHasGeneratedAt bool               `json:"cursor_has_generated_at"`
+	CursorTenantID       string             `json:"cursor_tenant_id"`
+	CursorOwnerActorID   string             `json:"cursor_owner_actor_id"`
+	CursorGeneratedAt    pgtype.Timestamptz `json:"cursor_generated_at"`
+	LimitRows            int32              `json:"limit_rows"`
+}
 
 type ListPulseSynthesisCandidateOwnersRow struct {
 	TenantID             string             `json:"tenant_id"`
@@ -1839,9 +1895,21 @@ type ListPulseSynthesisCandidateOwnersRow struct {
 }
 
 // Active human actors that have Pulse state, curation, goals, or ideas and may
-// be due for scheduled morning or incremental async synthesis.
-func (q *Queries) ListPulseSynthesisCandidateOwners(ctx context.Context, limitRows int32) ([]ListPulseSynthesisCandidateOwnersRow, error) {
-	rows, err := q.db.Query(ctx, listPulseSynthesisCandidateOwners, limitRows)
+// be due for scheduled morning or incremental async synthesis. Excludes owners
+// ineligible for both paths (nightly disabled without an eligible incremental
+// window), currently in-flight synthesis watermarks, and owners with an active
+// River synthesis job, using deterministic NULL-safe keyset pagination.
+func (q *Queries) ListPulseSynthesisCandidateOwners(ctx context.Context, arg ListPulseSynthesisCandidateOwnersParams) ([]ListPulseSynthesisCandidateOwnersRow, error) {
+	rows, err := q.db.Query(ctx, listPulseSynthesisCandidateOwners,
+		arg.IncrementalCutoff,
+		arg.InFlightCutoff,
+		arg.HasCursor,
+		arg.CursorHasGeneratedAt,
+		arg.CursorTenantID,
+		arg.CursorOwnerActorID,
+		arg.CursorGeneratedAt,
+		arg.LimitRows,
+	)
 	if err != nil {
 		return nil, err
 	}

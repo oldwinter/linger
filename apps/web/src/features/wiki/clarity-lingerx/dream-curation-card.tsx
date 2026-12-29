@@ -1,16 +1,21 @@
 import { ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
-import { momentsEditionQueryKey } from "@/features/personal-pulse/queries";
+import {
+  isPulseAuthValidForEpoch,
+  useDreamCurationStatus,
+  usePulseAuthStatus,
+} from "@/features/personal-pulse/queries";
+import { personalPulseV2Messages as v2m } from "@/features/personal-pulse/v2-lingerx/personal-pulse-v2.messages";
+import { formatMorningHour } from "@/features/personal-pulse/v2-lingerx/personal-pulse-v2-model";
 import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
-import { dayKey } from "@/lib/date-format";
 
 import { deriveDreamCurationSummary } from "./dream-curation-model";
 import { knowledgeDreamClarityMessages as m } from "./knowledge-dream-clarity.messages";
@@ -37,63 +42,49 @@ function formatSnapshotTimestamp(iso: string | null, locale: string): string {
 
 /**
  * Calm, read-only transparency card surfacing nightly memory curation rules,
- * queued clues, and automated `nightly_dreaming` recovery snapshots on the
- * Wiki Home Page. Never uses `role="status"` so it stays isolated from Wiki
- * refresh live announcements.
+ * queued clues, nightly synthesis schedule, and automated `nightly_dreaming`
+ * recovery snapshots on the Wiki Home Page via `/dream-curation-status`.
+ * Never calls `/personal-pulse/moments` and never uses `role="status"` so it
+ * stays isolated from Wiki refresh live announcements.
  */
 export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
   const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
   const interfaceMode = useInterfaceMode();
   const simple = interfaceMode?.simple ?? false;
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
-  const effectiveDay = dayKey(new Date());
 
-  const enabled = Boolean(runtime && tenantId);
-
-  const momentsQuery = useQuery({
-    enabled,
-    queryFn: async ({ signal }) => {
-      if (!runtime) {
-        throw new Error("TeamHub runtime unavailable");
-      }
-      return await teamHubData(
-        runtime.client.api.GET(
-          "/v0/tenants/{tenantId}/personal-pulse/moments",
-          {
-            params: {
-              path: { tenantId },
-              query: {
-                category: "all",
-                day: effectiveDay,
-                locale: language,
-                tz_offset_minutes: -new Date().getTimezoneOffset(),
-              },
-            },
-            signal,
-          },
-        ),
-      );
-    },
-    queryKey: momentsEditionQueryKey(
-      tenantId,
-      "all",
-      effectiveDay,
-      false,
-      language,
-    ),
-    refetchOnWindowFocus: false,
-    retry: false,
-    staleTime: 60_000,
-  });
+  const authStatus = usePulseAuthStatus();
+  const resolvedAccountId = authStatus.resolvedAccountId;
+  const hasLivePrincipal =
+    typeof resolvedAccountId === "string" &&
+    resolvedAccountId.length > 0 &&
+    !authStatus.isMismatched &&
+    !authStatus.isSignedOut &&
+    !authStatus.awaitingPostClearPrincipal;
+  const enabled = Boolean(runtime && tenantId) && hasLivePrincipal;
+  const statusQuery = useDreamCurationStatus(tenantId, { enabled });
 
   const snapshotsQuery = useQuery({
     enabled,
+    placeholderData: undefined,
     queryFn: async ({ signal }) => {
-      if (!runtime) {
+      if (!runtime || !resolvedAccountId) {
         throw new Error("TeamHub runtime unavailable");
       }
-      return await teamHubData(
+      if (
+        !isPulseAuthValidForEpoch(
+          queryClient,
+          runtime,
+          authStatus.authEpoch,
+          undefined,
+          resolvedAccountId,
+        )
+      ) {
+        throw new Error("Session changed");
+      }
+      const data = await teamHubData(
         runtime.client.api.GET("/v0/tenants/{tenantId}/recovery/snapshots", {
           params: {
             path: { tenantId },
@@ -105,17 +96,36 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
           signal,
         }),
       );
+      if (
+        signal.aborted ||
+        !isPulseAuthValidForEpoch(
+          queryClient,
+          runtime,
+          authStatus.authEpoch,
+          undefined,
+          resolvedAccountId,
+        )
+      ) {
+        throw new Error("Session changed");
+      }
+      return data;
     },
-    queryKey: ["wiki-dream-clarity", "nightly-snapshots", tenantId],
+    queryKey: [
+      "wiki-dream-clarity",
+      "nightly-snapshots",
+      tenantId,
+      authStatus.authEpoch,
+      resolvedAccountId ?? "",
+    ],
     refetchOnWindowFocus: false,
     retry: false,
     staleTime: 60_000,
   });
 
   const summary = deriveDreamCurationSummary({
-    edition: momentsQuery.data,
-    editionError: momentsQuery.error,
-    editionPending: momentsQuery.isPending,
+    curationStatus: statusQuery.data,
+    curationStatusError: statusQuery.error,
+    curationStatusPending: statusQuery.isPending,
     runtimeAvailable: Boolean(runtime),
     snapshots: snapshotsQuery.data,
     snapshotsError: snapshotsQuery.error,
@@ -133,6 +143,14 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
     summary.latestSnapshotAt,
     locale,
   );
+  const scheduleLabel =
+    summary.autoNightlyEnabled === true && summary.localMorningHour !== null
+      ? t(v2m.wikiDreamAutoNightlySchedule, {
+          time: formatMorningHour(summary.localMorningHour),
+        })
+      : summary.autoNightlyEnabled === false
+        ? t(v2m.wikiDreamAutoNightlyPaused)
+        : "";
   const statusTone = summary.kind === "active" ? "online" : "idle";
 
   if (simple) {
@@ -158,9 +176,17 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
                   : m.simpleIdleTitle,
               )}
             </p>
-            {formattedSnapshotTime ? (
-              <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
-                {t(m.simpleLastSnapshot, { time: formattedSnapshotTime })}
+            {scheduleLabel || formattedSnapshotTime ? (
+              <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-muted-foreground">
+                {scheduleLabel ? <span>{scheduleLabel}</span> : null}
+                {scheduleLabel && formattedSnapshotTime ? (
+                  <span aria-hidden="true">·</span>
+                ) : null}
+                {formattedSnapshotTime ? (
+                  <span>
+                    {t(m.simpleLastSnapshot, { time: formattedSnapshotTime })}
+                  </span>
+                ) : null}
               </p>
             ) : null}
           </div>
@@ -224,6 +250,7 @@ export function DreamCurationCard({ tenantId }: DreamCurationCardProps) {
               </span>
             ) : null}
             <span>{t(m.expertCluesCount, { count: summary.cluesCount })}</span>
+            {scheduleLabel ? <span>{scheduleLabel}</span> : null}
           </>
         ) : null}
         {summary.snapshotsUnavailable ? (

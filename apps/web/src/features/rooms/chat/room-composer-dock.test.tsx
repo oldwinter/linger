@@ -10,6 +10,8 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
+  TeamHubLocalComputer,
+  TeamHubLocalComputerPlugin,
   TeamHubRoom,
   TeamHubTenantAgent,
   TeamHubTenantAgentAvailabilitySnapshot,
@@ -589,5 +591,63 @@ describe("RoomComposerDock empty-catalog diagnostic localization", () => {
     fireEvent.click(screen.getByRole("button", { name: zhCN.common.close }));
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.getByTestId("composer-slot")).toBeVisible();
+  });
+});
+
+describe("direct chat with a runtime plugin", () => {
+  const pluginRoom = {
+    id: "room",
+    tenant_id: "tenant",
+    kind: "direct",
+    direct_peer: { id: "agent", kind: "agent" },
+  } as unknown as TeamHubRoom;
+  const pluginAgent = {
+    actor: { id: "agent" },
+    runtime: {
+      model: "demo/default",
+      placement: { type: "local", computer_id: "mac", runtime_type: "acp" },
+    },
+  } as unknown as TeamHubTenantAgent;
+
+  function projectPlugin(plugin?: Partial<TeamHubLocalComputerPlugin>) {
+    const computer = {
+      computer_id: "mac",
+      status: "online",
+      local_plugins: plugin ? [{ id: "demo", enabled: true, ...plugin }] : [],
+    } as unknown as TeamHubLocalComputer;
+    return projectDirectPeerState(pluginRoom, [pluginAgent], undefined, [
+      computer,
+    ]);
+  }
+
+  it("allows sending only when the Computer can start the plugin", () => {
+    expect(projectPlugin({ status: "ready" }).blockedPlugin).toBeUndefined();
+    const blocked = [
+      undefined,
+      { enabled: false, status: "ready" },
+      { status: "authentication_required" },
+      { status: "not_installed" },
+      { status: "error" },
+    ] satisfies (Partial<TeamHubLocalComputerPlugin> | undefined)[];
+    for (const plugin of blocked)
+      expect(projectPlugin(plugin).blockedPlugin).toBeDefined();
+  });
+
+  it("links an enabled plugin that needs attention without telling the owner to enable it", () => {
+    render(
+      <MemoryRouter>
+        <RoomComposerDock
+          onRetry={() => {}}
+          state={projectPlugin({ status: "authentication_required" })}
+        />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /runtime plugin is not ready/,
+    );
+    expect(screen.getByRole("status")).not.toHaveTextContent(/enable/i);
+    expect(
+      screen.getByRole("link", { name: "Manage plugins" }),
+    ).toHaveAttribute("href", "/t/tenant/settings/plugins?computer=mac");
   });
 });

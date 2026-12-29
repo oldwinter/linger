@@ -47,8 +47,10 @@ export async function readSessionlyCheckpoint(
   },
 ): Promise<SessionlyCheckpoint | undefined> {
   const filePath = sessionlyCheckpointPath(memoryRoot, input);
-  const result = await readRecoverableJsonFile(filePath, (raw) =>
-    parseCheckpoint(raw, input),
+  const result = await readRecoverableJsonFile(
+    filePath,
+    (raw) => parseCheckpoint(raw, input),
+    { rootDir: memoryRoot },
   );
   if (result.status === "valid") {
     return result.value;
@@ -82,22 +84,26 @@ export async function writeSessionlyCheckpoint(
     summary?: SessionlyCheckpoint["summary"];
   },
 ): Promise<void> {
-  await writeAtomicJsonFile(sessionlyCheckpointPath(memoryRoot, input), {
-    schemaVersion: 1,
-    date: input.date,
-    memorySubjectKey: input.memorySubjectKey,
-    roomId: input.roomId,
-    lastMessage: input.lastMessage,
-    updatedAt: new Date().toISOString(),
-    ...(input.recordingId
-      ? {
-          recordingId: input.recordingId,
-          sourceVersion: input.sourceVersion,
-          recordingTitle: input.recordingTitle,
-          summary: input.summary,
-        }
-      : {}),
-  } satisfies SessionlyCheckpoint);
+  await writeAtomicJsonFile(
+    sessionlyCheckpointPath(memoryRoot, input),
+    {
+      schemaVersion: 1,
+      date: input.date,
+      memorySubjectKey: input.memorySubjectKey,
+      roomId: input.roomId,
+      lastMessage: input.lastMessage,
+      updatedAt: new Date().toISOString(),
+      ...(input.recordingId
+        ? {
+            recordingId: input.recordingId,
+            sourceVersion: input.sourceVersion,
+            recordingTitle: input.recordingTitle,
+            summary: input.summary,
+          }
+        : {}),
+    } satisfies SessionlyCheckpoint,
+    memoryRoot,
+  );
   await markMemoryChanged(memoryRoot, input.memorySubjectKey);
 }
 

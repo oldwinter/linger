@@ -595,6 +595,7 @@ export class RunLoop {
         signal,
       });
       if (result.status !== "compacted") return result;
+      this.#state.onSessionCompacted?.();
       await this.#commitDurably(() =>
         this.#state.setRuntimeSession(this.#runtimeSession),
       );
@@ -2695,6 +2696,13 @@ export class RunLoop {
       });
       return;
     }
+    // The Daemon reports a compaction that ends before run.started only as this
+    // return to working.
+    if (
+      event.status === "working" &&
+      execution.startupActivity?.title === "context_compaction"
+    )
+      this.#state.onSessionCompacted?.();
     this.#finishStartupActivity(execution, "succeeded");
     void this.#queuePreStartUpdate(execution, {
       type: "status.changed",
@@ -2702,6 +2710,9 @@ export class RunLoop {
       ...(stage === "loading_local_model" ? { stage } : {}),
       ...("title" in event && event.title !== undefined
         ? { title: event.title }
+        : {}),
+      ...("mcpDiagnosis" in event && event.mcpDiagnosis !== undefined
+        ? { mcpDiagnosis: event.mcpDiagnosis }
         : {}),
     });
   }
@@ -3031,19 +3042,24 @@ export class RunLoop {
         onProgressEvent?.(event);
         // The first native compaction continues the recovery already visible during startup.
         if (
+          event.type === "activity.started" &&
+          event.kind === "recovery" &&
+          event.title === "context_compaction"
+        ) {
+          nativeCompactionId = event.activityId;
+        } else if (
           startupCompactionId &&
           !nativeCompactionId &&
           event.type !== "run.started"
         ) {
-          if (
-            event.type === "activity.started" &&
-            event.kind === "recovery" &&
-            event.title === "context_compaction"
-          ) {
-            nativeCompactionId = event.activityId;
-          } else {
-            cancelUnfinishedCompaction();
-          }
+          cancelUnfinishedCompaction();
+        }
+        if (
+          event.type === "activity.finished" &&
+          event.activityId === nativeCompactionId &&
+          event.outcome === "succeeded"
+        ) {
+          this.#state.onSessionCompacted?.();
         }
         for (const update of this.#onRunEvent(event)) {
           if (
@@ -3626,12 +3642,20 @@ function coalescePendingStatusUpdates(pending: RuntimeStatusUpdate[]) {
   const retained: RuntimeStatusUpdate[] = [];
   const updated = new Set<string>();
   let hasNewerStatus = false;
+  let hasNewerMcpDiagnosis = false;
   let hasNewerUsage = false;
   for (let index = pending.length - 1; index >= 0; index--) {
     const update = pending[index]!;
     if (update.type === "status.changed") {
-      if (hasNewerStatus) continue;
-      hasNewerStatus = true;
+      const carriesMcpDiagnosis =
+        "mcpDiagnosis" in update && update.mcpDiagnosis !== undefined;
+      if (carriesMcpDiagnosis) {
+        if (hasNewerMcpDiagnosis) continue;
+        hasNewerMcpDiagnosis = true;
+      } else {
+        if (hasNewerStatus) continue;
+        hasNewerStatus = true;
+      }
     } else if (update.type === "usage.updated") {
       if (hasNewerUsage) continue;
       hasNewerUsage = true;

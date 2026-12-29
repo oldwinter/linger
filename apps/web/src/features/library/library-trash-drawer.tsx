@@ -499,7 +499,8 @@ export function LibraryTrashDrawer({
   return (
     <>
       <ModalDialog
-        closeOnBackdrop={!busy}
+        closeDisabled={busy}
+        closeOnBackdrop
         description={summaryDescription}
         footer={
           <div className="flex w-full flex-wrap items-center justify-between gap-2">
@@ -569,9 +570,7 @@ export function LibraryTrashDrawer({
             </div>
           </div>
         }
-        onClose={() => {
-          if (!busy) onClose();
-        }}
+        onClose={onClose}
         size="lg"
         title={t(m.trashTitle)}
       >
@@ -787,7 +786,8 @@ export function LibraryTrashDrawer({
       </ModalDialog>
       {confirmState ? (
         <ModalDialog
-          closeOnBackdrop={!bulkBusy}
+          closeDisabled={bulkBusy}
+          closeOnBackdrop
           description={
             confirmState.kind === "all"
               ? t(m.trashEmptyConfirmBody, {
@@ -817,9 +817,7 @@ export function LibraryTrashDrawer({
               </Button>
             </>
           }
-          onClose={() => {
-            if (!bulkBusy) setConfirmState(null);
-          }}
+          onClose={() => setConfirmState(null)}
           size="sm"
           title={
             confirmState.kind === "all"

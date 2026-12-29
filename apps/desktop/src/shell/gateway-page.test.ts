@@ -179,8 +179,15 @@ function collectText(el: FakeElement): string {
     .join(" ");
 }
 
+async function flushMicrotasks(turns = 8): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
 async function mountGatewayConsoleScript(options: {
   language?: "en" | "zh-CN";
+  waitForBootstrap?: boolean;
   gatewayModeState?: Record<string, unknown>;
   gatewayModeGetState?: () => Promise<unknown>;
   networkSnapshot?: () => Promise<unknown[]>;
@@ -599,8 +606,41 @@ async function mountGatewayConsoleScript(options: {
       : {}),
   };
 
+  const bootstrapPending = new Set<Promise<unknown>>();
+  let trackingBootstrap = options.waitForBootstrap === true;
+  const wrapBootstrap = (source: Record<string, unknown>) => {
+    const tracked: Record<string, unknown> = {};
+    for (const [section, methods] of Object.entries(source)) {
+      if (!methods || typeof methods !== "object") {
+        tracked[section] = methods;
+        continue;
+      }
+      const wrappedSection: Record<string, unknown> = { ...methods };
+      for (const [name, value] of Object.entries(wrappedSection)) {
+        if (typeof value !== "function" || name.startsWith("on")) continue;
+        wrappedSection[name] = (...args: unknown[]) => {
+          if (!trackingBootstrap) return value(...args);
+          let pending: Promise<unknown>;
+          try {
+            pending = Promise.resolve(value(...args));
+          } catch (error) {
+            return Promise.reject(error);
+          }
+          bootstrapPending.add(pending);
+          const cleanup = () => {
+            bootstrapPending.delete(pending);
+          };
+          pending.then(cleanup, cleanup);
+          return pending;
+        };
+      }
+      tracked[section] = wrappedSection;
+    }
+    return tracked;
+  };
+
   const sandboxWindow: Record<string, unknown> = {
-    lingerGatewayConsole: api,
+    lingerGatewayConsole: options.waitForBootstrap ? wrapBootstrap(api) : api,
   };
   const intervalCallbacks = new Map<number, () => unknown>();
   let nextIntervalId = 1;
@@ -632,8 +672,17 @@ async function mountGatewayConsoleScript(options: {
   for (const script of executableScripts) {
     vm.runInContext(script, context);
   }
-  // Allow async bootstrap() promises to settle.
-  await new Promise((r) => setTimeout(r, 20));
+  if (options.waitForBootstrap) {
+    await flushMicrotasks();
+    while (bootstrapPending.size > 0) {
+      await Promise.allSettled([...bootstrapPending]);
+      await flushMicrotasks();
+    }
+    trackingBootstrap = false;
+  } else {
+    // Allow async bootstrap() promises to settle.
+    await new Promise((r) => setTimeout(r, 20));
+  }
   return {
     byId,
     document,
@@ -658,6 +707,215 @@ async function mountGatewayConsoleScript(options: {
 }
 
 describe("Gateway Console shell page (app://shell/gateway.html)", () => {
+  it("waits for each mode before accepting actions and keeps a newer controller update", async () => {
+    let resolveMode!: (value: unknown) => void;
+    let resolveAirgap!: (value: unknown) => void;
+    const mode = new Promise((resolve) => {
+      resolveMode = resolve;
+    });
+    const airgap = new Promise((resolve) => {
+      resolveAirgap = resolve;
+    });
+    const mounted = await mountGatewayConsoleScript({
+      gatewayModeGetState: () => mode,
+      airgapGetState: () => airgap,
+    });
+    const exit = mounted.byId.get("btn-return-full")!;
+    const label = mounted.byId.get("btn-return-full-label")!;
+    const pill = mounted.byId.get("btn-airgap-top")!;
+    const toggle = mounted.byId.get("switch-settings-airgap")!;
+    for (const control of [exit, pill, toggle]) {
+      expect(control.disabled).toBe(true);
+      await control.dispatch("click");
+    }
+    expect(label.textContent).toBe("Checking…");
+    expect(mounted.api.gatewayMode.exit).not.toHaveBeenCalled();
+    expect(mounted.api.airgap.setEnabled).not.toHaveBeenCalled();
+    await mounted.triggerPollTick();
+    expect(mounted.api.gatewayMode.getState).toHaveBeenCalledTimes(1);
+    expect(mounted.api.airgap.getState).toHaveBeenCalledTimes(1);
+
+    mounted.emitGatewayModeState({
+      appMode: "gateway",
+      phase: "gateway",
+      installKind: "standalone",
+    });
+    expect(exit.disabled).toBe(false);
+    expect(label.textContent).toBe("Set up full LingerX");
+    expect(pill.disabled).toBe(true);
+    resolveMode({ appMode: "gateway", phase: "gateway" });
+    resolveAirgap({ enabled: true, blockedCount: 0 });
+    await flushMicrotasks();
+    expect(label.textContent).toBe("Set up full LingerX");
+    await exit.dispatch("click");
+    expect(mounted.document.activeElement?.id).toBe("btn-cancel-upgrade-full");
+    expect(mounted.api.gatewayMode.exit).not.toHaveBeenCalled();
+    expect(pill.disabled).toBe(false);
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(pill.textContent).toBe("Air-Gapped On");
+  });
+
+  it("retries only missing settings and supports a managed gateway without installKind", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeGetState: vi
+        .fn()
+        .mockRejectedValueOnce(new Error("unavailable"))
+        .mockResolvedValue({ appMode: "gateway", phase: "gateway" }),
+      airgapGetState: vi
+        .fn()
+        .mockResolvedValueOnce({})
+        .mockResolvedValue({ enabled: false }),
+    });
+    const exit = mounted.byId.get("btn-return-full")!;
+    const pill = mounted.byId.get("btn-airgap-top")!;
+    expect(exit.disabled).toBe(true);
+    expect(pill.disabled).toBe(true);
+    await mounted.triggerPollTick();
+    expect(mounted.byId.get("btn-return-full-label")!.textContent).toBe(
+      zhCN.gatewayConsole.returnToFull,
+    );
+    expect(exit.disabled).toBe(false);
+    expect(pill.disabled).toBe(false);
+    await mounted.triggerPollTick();
+    expect(mounted.api.gatewayMode.getState).toHaveBeenCalledTimes(2);
+    expect(mounted.api.airgap.getState).toHaveBeenCalledTimes(2);
+    await exit.dispatch("click");
+    expect(mounted.api.gatewayMode.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { appMode: "full", phase: "full" },
+    {
+      appMode: "gateway",
+      phase: "entering_gateway",
+      installKind: "standalone",
+    },
+  ])(
+    "recovers from $phase if the final gateway notification is missed",
+    async (initial) => {
+      const mounted = await mountGatewayConsoleScript({
+        gatewayModeGetState: vi
+          .fn()
+          .mockResolvedValueOnce(initial)
+          .mockResolvedValue({
+            appMode: "gateway",
+            installKind: "standalone",
+            phase: "gateway",
+          }),
+      });
+      const exit = mounted.byId.get("btn-return-full")!;
+      expect(exit.disabled).toBe(true);
+      await mounted.triggerPollTick();
+      expect(exit.disabled).toBe(false);
+      expect(mounted.byId.get("btn-return-full-label")!.textContent).toBe(
+        "Set up full LingerX",
+      );
+      await mounted.triggerPollTick();
+      expect(mounted.api.gatewayMode.getState).toHaveBeenCalledTimes(2);
+      expect(mounted.api.airgap.getState).toHaveBeenCalledTimes(1);
+      expect(mounted.api.gatewayMode.exit).not.toHaveBeenCalled();
+    },
+  );
+
+  it("waits for a real gateway status before offering Start or Stop", async () => {
+    let resolveStatus!: (value: unknown) => void;
+    const status = new Promise((resolve) => {
+      resolveStatus = resolve;
+    });
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: { getStatus: () => status },
+    });
+    const toggle = mounted.byId.get("btn-gw-toggle")!;
+    const label = mounted.byId.get("gw-status-label")!;
+    const badge = mounted.byId.get("gw-status-badge")!;
+    expect(label.textContent).toBe("Checking…");
+    expect(badge.getAttribute("aria-busy")).toBe("true");
+    expect(toggle.disabled).toBe(true);
+    expect(toggle.classList.contains("hidden")).toBe(true);
+    await toggle.dispatch("click");
+    expect(mounted.api.unifiedGateway.start).not.toHaveBeenCalled();
+    resolveStatus({ running: true, daemonReachable: true });
+    await flushMicrotasks();
+    expect(badge.getAttribute("aria-busy")).toBe("false");
+    expect(label.textContent).toBe("Running");
+    expect(toggle.textContent).toBe("Stop");
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.classList.contains("hidden")).toBe(false);
+  });
+
+  it("recovers from an unavailable gateway without suggesting a premature start", async () => {
+    const getStatus = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({ running: false, daemonReachable: true });
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      unifiedGatewayOverrides: { getStatus, listModels: async () => [] },
+    });
+    const toggle = mounted.byId.get("btn-gw-toggle")!;
+    expect(mounted.byId.get("gw-status-label")!.textContent).toBe(
+      zhCN.gatewayConsole.statusOffline,
+    );
+    expect(toggle.disabled).toBe(true);
+    expect(
+      mounted.byId.get("gw-model-search")!.classList.contains("hidden"),
+    ).toBe(true);
+    await mounted.triggerPollTick();
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.textContent).toBe(zhCN.gatewayConsole.actionStart);
+    expect(mounted.api.unifiedGateway.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps the focused Copy button across a metrics poll", async () => {
+    const mounted = await mountGatewayConsoleScript({});
+    const endpoints = mounted.byId.get("endpoint-list")!;
+    const copy = endpoints.children[0]!.children[3]!;
+    copy.focus();
+    await mounted.triggerPollTick();
+    expect(endpoints.children[0]!.children[3]).toBe(copy);
+    expect(mounted.document.activeElement).toBe(copy);
+  });
+
+  it("keeps the last LAN settings and focus while polling recovers", async () => {
+    const status = {
+      running: true,
+      daemonReachable: true,
+      lanEnabled: true,
+      lanBaseUrls: ["http://192.0.2.1:23333/v1"],
+      autoLoadIdle: false,
+    };
+    const getStatus = vi.fn().mockResolvedValue(status);
+    const mounted = await mountGatewayConsoleScript({
+      unifiedGatewayOverrides: { getStatus },
+    });
+    const lan = mounted.byId.get("switch-lan")!;
+    const auth = mounted.byId.get("switch-loopback-unauth")!;
+    const autoload = mounted.byId.get("switch-autoload")!;
+    const addresses = mounted.byId.get("lan-urls-box")!;
+    const copy = addresses.children[1]!.children[1]!;
+    copy.focus();
+    getStatus.mockRejectedValueOnce(new Error("connection lost"));
+    await mounted.triggerPollTick();
+    expect(lan.getAttribute("aria-checked")).toBe("true");
+    expect(autoload.getAttribute("aria-checked")).toBe("false");
+    for (const control of [lan, auth, autoload]) {
+      expect(control.disabled).toBe(true);
+      await control.dispatch("click");
+    }
+    expect(mounted.api.unifiedGateway.updateConfig).not.toHaveBeenCalled();
+    await mounted.triggerPollTick();
+    expect(lan.disabled).toBe(false);
+    expect(autoload.disabled).toBe(false);
+    expect(auth.disabled).toBe(true);
+    expect(addresses.children[1]!.children[1]).toBe(copy);
+    expect(mounted.document.activeElement).toBe(copy);
+    getStatus.mockResolvedValueOnce({ ...status, lanBaseUrls: [] });
+    await mounted.triggerPollTick();
+    expect(copy.isConnected).toBe(false);
+  });
+
   it("localizes cleanly in English and zh-CN without leaving unresolved data-t keys", () => {
     const enDoc = localizePage(
       gatewayHtml,
@@ -1598,6 +1856,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     const tmpRoot = mkdtempSync(
       path.join(os.tmpdir(), "linger-gw-page-r6-race-"),
     );
+    let ctrl: GatewayModeController | undefined;
+    let releaseDelayedA: (() => void) | undefined;
+    let delayedAPromise: Promise<unknown> | undefined;
     try {
       const home = path.join(tmpRoot, "home");
       const instRoot = instanceRoot({ name: "desktop", home });
@@ -1653,7 +1914,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           throw new Error("unused");
         },
       };
-      const ctrl = new GatewayModeController({
+      ctrl = new GatewayModeController({
         resourceManager: realBridge,
         resolveTargets: () => ({}),
         now: () => "2026-12-22T02:00:00.000Z",
@@ -1664,7 +1925,10 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
 
       // Gate request #2 (delayed healthy snapshot A, triggered by opening Resources tab).
       let callCount = 0;
-      let releaseDelayedA!: () => void;
+      let enteredDelayedA!: () => void;
+      const waitDelayedAReady = new Promise<void>((resolve) => {
+        enteredDelayedA = resolve;
+      });
       const delayedAGate = new Promise<void>((resolve) => {
         releaseDelayedA = resolve;
       });
@@ -1675,6 +1939,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           const myCall = callCount;
           const snap = await realBridge.getSnapshot();
           if (myCall === 2) {
+            enteredDelayedA();
             await delayedAGate;
           }
           return snap;
@@ -1693,22 +1958,41 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         (v) => v,
         gatedBridge,
         {
-          begin: () => ctrl.beginResourceSnapshotSync(),
+          begin: () => ctrl!.beginResourceSnapshotSync(),
           apply: (snapshot, seq) => {
-            ctrl.syncResourceSnapshot(snapshot, seq);
+            ctrl!.syncResourceSnapshot(snapshot, seq);
           },
         },
       );
       const invokeGetSnapshot = ipcHandlers.get(IPC.resourcesGetSnapshot)!;
 
+      let snapshotRequestCount = 0;
+      let refreshBPromise: Promise<unknown> | undefined;
+      let resolveRefreshBStarted!: () => void;
+      const waitRefreshBStarted = new Promise<void>((resolve) => {
+        resolveRefreshBStarted = resolve;
+      });
+
       const mounted = await mountGatewayConsoleScript({
         language: "zh-CN",
+        waitForBootstrap: true,
         gatewayModeState: ctrl.getState() as unknown as Record<string, unknown>,
-        resourcesSnapshot: async () => invokeGetSnapshot(),
+        resourcesSnapshot: () => {
+          snapshotRequestCount += 1;
+          const reqNum = snapshotRequestCount;
+          const pending = Promise.resolve(invokeGetSnapshot());
+          if (reqNum === 2) {
+            delayedAPromise = pending;
+          } else if (reqNum === 3) {
+            refreshBPromise = pending;
+            resolveRefreshBStarted();
+          }
+          return pending;
+        },
       });
       bus.on("gateway-mode.changed", () => {
         mounted.emitGatewayModeState(
-          ctrl.getState() as unknown as Record<string, unknown>,
+          ctrl!.getState() as unknown as Record<string, unknown>,
         );
       });
 
@@ -1723,8 +2007,8 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
 
       // 2. Click Resources tab -> fires delayed healthy snapshot A (call #2).
       await mounted.navItems.get("resources")!.dispatch("click");
-      await vi.waitFor(() => expect(callCount).toBe(2));
-      await new Promise((r) => setTimeout(r, 20));
+      await waitDelayedAReady;
+      expect(callCount).toBe(2);
 
       // 3. Truncate teamhub.json to 0 bytes & drop RSS to 0 -> click Refresh (snapshot B, call #3).
       writeFileSync(
@@ -1734,6 +2018,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       );
       reportedRssKb = 0;
       await mounted.byId.get("btn-refresh-resources")!.dispatch("click");
+      await waitRefreshBStarted;
+      await refreshBPromise;
+      await flushMicrotasks();
 
       const expectedPartialCapsule = zhCN.gatewayConsole.memoryCapsulePartial
         .replace("{used}", "0 B")
@@ -1745,19 +2032,18 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         .replace("{total}", "6")
         .replace("{unknown}", "1");
 
-      await vi.waitFor(() => {
-        expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
-        expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
-          expectedPartialCapsule,
-        );
-      });
+      expect(mounted.byId.get("res-saved-mem")!.textContent).toBe("600 MB");
+      expect(mounted.byId.get("memory-capsule-text")!.textContent).toBe(
+        expectedPartialCapsule,
+      );
       expect(ctrl.getState().stoppedServicesCount).toBe(5);
       expect(ctrl.getState().estimatedSavedBytes).toBe(600 * 1024 * 1024);
 
       // 4. Switch back to Gateway tab, THEN release delayed healthy snapshot A!
       await mounted.navItems.get("gateway")!.dispatch("click");
-      releaseDelayedA();
-      await new Promise((r) => setTimeout(r, 40));
+      releaseDelayedA!();
+      await delayedAPromise;
+      await flushMicrotasks();
 
       // 5. Controller, topbar capsule, AND resources panel MUST all remain locked
       // on B (5/6 + 1 unknown, 600 MB, 0 B RSS) — NEVER reverting to A (6/6, 720 MB, 350 MB)!
@@ -1790,6 +2076,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         zhCN.gatewayConsole.resourcesStoppedBadge,
       );
     } finally {
+      releaseDelayedA?.();
+      await delayedAPromise?.catch(() => undefined);
+      await ctrl?.stop();
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
@@ -3039,13 +3328,14 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       ],
     };
 
+    let catalog: unknown = goCatalogIdle;
     const bridge = new UnifiedGatewayBridge({
       requestDaemon: async (method, reqPath) => {
         if (
           method === "GET" &&
           reqPath.startsWith("/v1/unified-gateway/catalog")
         ) {
-          return { status: 200, body: { ok: true, data: goCatalogIdle } };
+          return { status: 200, body: { ok: true, data: catalog } };
         }
         if (
           method === "POST" &&
@@ -3153,6 +3443,17 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       zhCN.gatewayConsole.actionCancelDownload,
     )!;
     expect(cancelBtn).toBeDefined();
+    catalog = goCatalogDownloading;
+    for (const percent of [60, 77]) {
+      const model = goCatalogDownloading.models[0]!;
+      if (!("download" in model)) throw new Error("Missing progress");
+      model.download.percent = percent;
+      await mounted.triggerPollTick();
+      expect(collectText(catalogList)).toContain(`${percent}%`);
+      expect(
+        findButtonByText(catalogList, zhCN.gatewayConsole.actionCancelDownload),
+      ).toBe(cancelBtn);
+    }
     await cancelBtn.dispatch("click");
     await new Promise((r) => setTimeout(r, 15));
 

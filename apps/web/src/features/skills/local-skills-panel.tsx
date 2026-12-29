@@ -44,6 +44,7 @@ import {
   formatSkillBytes,
   isLocalSkillRuntime,
   LOCAL_SKILL_RUNTIMES,
+  type LocalSkillRuntimeType,
 } from "./skill-frontmatter";
 import {
   agentSkillBindingsQueryOptions,
@@ -58,7 +59,7 @@ import { skillsMessages as m } from "./skills.messages";
 
 interface ScannedLocalSkillEntry {
   readonly candidate: TeamHubLocalSkillCandidate;
-  readonly runtimeType: TeamHubLocalRuntimeType;
+  readonly runtimeType: LocalSkillRuntimeType;
 }
 
 interface PendingLocalImportConfirm {
@@ -66,7 +67,7 @@ interface PendingLocalImportConfirm {
   readonly hasScripts: boolean;
   readonly isUpdate: boolean;
   readonly rowKey: string;
-  readonly runtimeType: TeamHubLocalRuntimeType;
+  readonly runtimeType: LocalSkillRuntimeType;
 }
 
 interface ImportedSkillBanner {
@@ -182,14 +183,18 @@ export function useLocalInheritedSkillsSummary(
     [computersQuery.data?.items, placement],
   );
   const isOnline = computer?.status === "online";
+  const scannableRuntime =
+    placement && isLocalSkillRuntime(placement.runtimeType)
+      ? placement.runtimeType
+      : undefined;
   const scanQuery = useQuery({
     ...localSkillsScanQueryOptions(
       client,
       tenantId,
       placement?.computerId ?? "",
-      placement?.runtimeType ?? "codex",
+      scannableRuntime ?? "codex",
     ),
-    enabled: Boolean(placement && isOnline),
+    enabled: Boolean(placement && isOnline && scannableRuntime),
   });
   const items = useMemo(
     () =>
@@ -255,9 +260,13 @@ export function LocalSkillsPanel({
   const [selectedComputerId, setSelectedComputerId] = useState<string>(
     fixedComputerId ?? "",
   );
+  const scannableFixedRuntime =
+    fixedRuntimeType && isLocalSkillRuntime(fixedRuntimeType)
+      ? fixedRuntimeType
+      : undefined;
   const [selectedHarness, setSelectedHarness] = useState<
-    "all" | TeamHubLocalRuntimeType
-  >(fixedRuntimeType ?? "all");
+    "all" | LocalSkillRuntimeType
+  >(scannableFixedRuntime ?? "all");
   const harnessFilterRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [internalSearchQuery, setInternalSearchQuery] = useState("");
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -313,10 +322,12 @@ export function LocalSkillsPanel({
     );
   }, [computers, fixedComputerId, selectedComputerId]);
 
-  const availableRuntimes = useMemo<readonly TeamHubLocalRuntimeType[]>(() => {
-    if (fixedRuntimeType) return [fixedRuntimeType];
+  const availableRuntimes = useMemo<readonly LocalSkillRuntimeType[]>(() => {
+    if (fixedRuntimeType) {
+      return scannableFixedRuntime ? [scannableFixedRuntime] : [];
+    }
     if (!activeComputer) return [];
-    const advertised = new Set<TeamHubLocalRuntimeType>();
+    const advertised = new Set<LocalSkillRuntimeType>();
     for (const runtime of activeComputer.runtimes ?? []) {
       if (isLocalSkillRuntime(runtime.type)) {
         advertised.add(runtime.type);
@@ -328,9 +339,9 @@ export function LocalSkillsPanel({
     return LOCAL_SKILL_RUNTIMES.map((meta) => meta.id).filter((id) =>
       advertised.has(id),
     );
-  }, [activeComputer, fixedRuntimeType]);
+  }, [activeComputer, fixedRuntimeType, scannableFixedRuntime]);
 
-  const runtimesToScan = useMemo<readonly TeamHubLocalRuntimeType[]>(() => {
+  const runtimesToScan = useMemo<readonly LocalSkillRuntimeType[]>(() => {
     if (!activeComputer || activeComputer.status !== "online") return [];
     if (selectedHarness === "all") return availableRuntimes;
     if (availableRuntimes.includes(selectedHarness)) {
@@ -359,7 +370,7 @@ export function LocalSkillsPanel({
       readonly confirmScripts: boolean;
       readonly onConflict: "error" | "new_version";
       readonly rowKey: string;
-      readonly runtimeType: TeamHubLocalRuntimeType;
+      readonly runtimeType: LocalSkillRuntimeType;
     }) => {
       if (!activeComputer) throw new Error(t(m.noComputersConnected));
       const result = await importLocalSkill(

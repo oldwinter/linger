@@ -24,9 +24,11 @@ import (
 )
 
 const (
-	stableV090MigrationVersion  int64 = 1015
-	stableForwardOnlyBarrier    int64 = 1035
-	stableMinimumUpgradedSchema int64 = 1043
+	stableV090MigrationVersion     int64 = 1015
+	stableForwardOnlyBarrier       int64 = 1035
+	stableMinimumUpgradedSchema    int64 = 1043
+	stableReversibleTailCap        int64 = 1051
+	stableLatestForwardOnlyBarrier int64 = 1056
 )
 
 type stableRehearsalDigest struct {
@@ -416,38 +418,90 @@ func TestStableV090UpgradeAndRollbackRehearsal(t *testing.T) {
 	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, history)
 	checkState(db, targetVersion, true)
 
-	// Phase 5 (Rollback Path A): Verify reversible tail step-down (HEAD -> 1035),
-	// fail-closed forward-only barrier at 01035, and clean forward recovery back to HEAD.
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, os.DirFS(migrationDir))
+	// Phase 5a: Exercise the fixed 01056 forward-only barrier on an isolated
+	// clone capped at version 01056 so this check keeps validating 01056's
+	// P0001 guard even after future 01057+ migrations are added, then verify
+	// clean forward recovery all the way to HEAD.
+	if targetVersion >= stableLatestForwardOnlyBarrier {
+		barrierURL := snapshotDatabaseFromTemplate(ctx, t, preUpgradeSnapshotURL, "stable_v090_barrier_1056")
+		barrierDB := openMigrationTestDatabase(t, barrierURL)
+		barrierProvider, err := goose.NewProvider(goose.DialectPostgres, barrierDB, os.DirFS(migrationDir))
+		if err != nil {
+			t.Fatalf("create barrier goose provider: %v", err)
+		}
+		if _, err := barrierProvider.UpTo(ctx, stableLatestForwardOnlyBarrier); err != nil {
+			t.Fatalf("upgrade v0.9.0 -> forward-only barrier %d failed: %v", stableLatestForwardOnlyBarrier, err)
+		}
+		checkState(barrierDB, stableLatestForwardOnlyBarrier, false)
+		_, err = barrierProvider.DownTo(ctx, stableLatestForwardOnlyBarrier-1)
+		var barrierPartial *goose.PartialError
+		var barrierPgErr *pgconn.PgError
+		if !errors.As(err, &barrierPartial) || barrierPartial.Failed.Source.Version != stableLatestForwardOnlyBarrier ||
+			!errors.As(err, &barrierPgErr) || barrierPgErr.Code != "P0001" {
+			t.Fatalf("expected PostgreSQL P0001 at forward-only migration %d, got err=%v", stableLatestForwardOnlyBarrier, err)
+		}
+		if version, err := barrierProvider.GetDBVersion(ctx); err != nil || version != stableLatestForwardOnlyBarrier {
+			t.Fatalf("blocked %d rollback left version=%d, want %d, err=%v", stableLatestForwardOnlyBarrier, version, stableLatestForwardOnlyBarrier, err)
+		}
+		checkState(barrierDB, stableLatestForwardOnlyBarrier, false)
+		if err := migrations.Up(ctx, barrierURL); err != nil {
+			t.Fatalf("upgrade after blocked %d barrier failed: %v", stableLatestForwardOnlyBarrier, err)
+		}
+		assertUpgradedSchemaInvariants(ctx, t, barrierDB, syntheticRules, history)
+		checkState(barrierDB, targetVersion, false)
+	}
+
+	// Phase 5b (Rollback Path A): On an isolated pre-forward-only tail clone
+	// upgraded to 01051, verify reversible tail step-down (1051 -> 1035),
+	// fail-closed forward-only barrier at 01035, and clean forward recovery
+	// all the way through HEAD (01056).
+	tailURL := snapshotDatabaseFromTemplate(ctx, t, preUpgradeSnapshotURL, "stable_v090_tail")
+	tailDB := openMigrationTestDatabase(t, tailURL)
+	tailProvider, err := goose.NewProvider(goose.DialectPostgres, tailDB, os.DirFS(migrationDir))
 	if err != nil {
-		t.Fatalf("create upgraded goose provider: %v", err)
+		t.Fatalf("create tail goose provider: %v", err)
 	}
-	if _, err := provider.DownTo(ctx, stableForwardOnlyBarrier); err != nil {
-		t.Fatalf("tail step-down HEAD -> %d failed: %v", stableForwardOnlyBarrier, err)
+	if _, err := tailProvider.UpTo(ctx, stableReversibleTailCap); err != nil {
+		t.Fatalf("upgrade v0.9.0 -> reversible tail cap %d failed: %v", stableReversibleTailCap, err)
 	}
-	tailVersion, err := goose.GetDBVersionContext(ctx, db)
+	checkState(tailDB, stableReversibleTailCap, false)
+	if history.summaries {
+		if _, err := tailDB.ExecContext(ctx, `
+			INSERT INTO public.activity_group_summaries(tenant_id, room_id, segment_key, summary_en, summary_zh)
+			VALUES ('tenant_acme','room_rehearsal','stable','one','sample')
+		`); err != nil {
+			t.Fatalf("seed synthetic tail activity summary: %v", err)
+		}
+	}
+	assertStableTailSchema(ctx, t, tailDB, history, true)
+	checkState(tailDB, stableReversibleTailCap, true)
+
+	if _, err := tailProvider.DownTo(ctx, stableForwardOnlyBarrier); err != nil {
+		t.Fatalf("tail step-down %d -> %d failed: %v", stableReversibleTailCap, stableForwardOnlyBarrier, err)
+	}
+	tailVersion, err := goose.GetDBVersionContext(ctx, tailDB)
 	if err != nil || tailVersion != stableForwardOnlyBarrier {
 		t.Fatalf("tail rollback version=%d want=%d err=%v", tailVersion, stableForwardOnlyBarrier, err)
 	}
-	assertStableTailSchema(ctx, t, db, history, false)
-	checkState(db, stableForwardOnlyBarrier, true)
-	_, err = provider.DownTo(ctx, stableForwardOnlyBarrier-1)
+	assertStableTailSchema(ctx, t, tailDB, history, false)
+	checkState(tailDB, stableForwardOnlyBarrier, true)
+	_, err = tailProvider.DownTo(ctx, stableForwardOnlyBarrier-1)
 	var partial *goose.PartialError
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &partial) || partial.Failed.Source.Version != stableForwardOnlyBarrier ||
 		!errors.As(err, &pgErr) || pgErr.Code != "P0001" {
 		t.Fatalf("expected PostgreSQL P0001 at forward-only migration %d, got err=%v", stableForwardOnlyBarrier, err)
 	}
-	if version, err := provider.GetDBVersion(ctx); err != nil || version != stableForwardOnlyBarrier {
+	if version, err := tailProvider.GetDBVersion(ctx); err != nil || version != stableForwardOnlyBarrier {
 		t.Fatalf("blocked rollback left version=%d, want %d, err=%v", version, stableForwardOnlyBarrier, err)
 	}
-	assertStableTailSchema(ctx, t, db, history, false)
-	checkState(db, stableForwardOnlyBarrier, true)
-	if err := migrations.Up(ctx, databaseURL); err != nil {
+	assertStableTailSchema(ctx, t, tailDB, history, false)
+	checkState(tailDB, stableForwardOnlyBarrier, true)
+	if err := migrations.Up(ctx, tailURL); err != nil {
 		t.Fatalf("re-upgrade after tail rollback failed: %v", err)
 	}
-	assertUpgradedSchemaInvariants(ctx, t, db, syntheticRules, history)
-	checkState(db, targetVersion, true)
+	assertUpgradedSchemaInvariants(ctx, t, tailDB, syntheticRules, history)
+	checkState(tailDB, targetVersion, true)
 
 	// Phase 6 (Rollback Path B): Restore pre-upgrade snapshot to a fresh isolated DB,
 	// verify exact v0.9.0 (01015) schema & data parity, then re-upgrade cleanly to HEAD.

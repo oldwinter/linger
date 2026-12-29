@@ -1,15 +1,37 @@
 package dev.oldwinter.lingerx.core
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URI
 import java.util.Locale
 
+/** Structured reason why a World Radio network request or redirect was blocked fail-closed. */
+enum class WorldRadioBlockReason {
+    SSRF_BLOCKED,
+    AIR_GAPPED,
+    TOO_MANY_REDIRECTS,
+}
+
+/** Fail-closed transport exception thrown when a World Radio URL, redirect, DNS answer, or Air-Gap check blocks I/O. */
+class WorldRadioBlockedException(
+    val reason: WorldRadioBlockReason,
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
 /**
- * Pure offline SSRF, IMDS, credential, scheme, and length guard for World Radio
+ * SSRF, IMDS, credential, redirect, DNS-resolution, and length guard for World Radio
  * stream URLs on Android, aligned with Go `mobile/internal/config` and
  * `apps/computer/local-daemon/internal/worldradio/ssrf.go`.
  *
- * Performs purely syntactic host/IP validation with zero DNS lookups so it is
- * safe under Air-Gapped Mode and deterministic in JVM unit tests.
+ * URL validation helpers (`validateStreamUrl`, `resolveRedirectUrl`, `isPublicHostSyntax`)
+ * perform purely syntactic checks with zero DNS lookups so they are deterministic and safe
+ * under Air-Gapped Mode; connect-time IP checks (`validateResolvedAddresses`) enforce the
+ * same public-IP CIDR policy against resolved [InetAddress] records.
  */
 object WorldRadioUrlGuard {
     const val MAX_STREAM_URL_BYTES: Int = 2048
@@ -33,7 +55,7 @@ object WorldRadioUrlGuard {
         val trimmed = raw.trim(' ')
         if (trimmed.isEmpty()) return null
         if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_STREAM_URL_BYTES) return null
-        if (trimmed.any { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() }) return null
+        if (trimmed.any { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() || it == '\\' }) return null
 
         val uri = try {
             URI(trimmed)
@@ -61,11 +83,181 @@ object WorldRadioUrlGuard {
         return canonical
     }
 
+    /**
+     * Resolves an HTTP redirect `Location` header against [baseUrl] using OkHttp's WHATWG/RFC
+     * [okhttp3.HttpUrl.resolve] (preserving significant empty path segments such as `/a//b/`,
+     * query-only `?query`, fragment-only `#frag`, and empty-path bases) and validates that the
+     * resolved target is a safe public `https://` URL.
+     */
+    fun resolveRedirectUrl(baseUrl: String, locationHeader: String): String? {
+        val validBase = validateHttpsStreamUrl(baseUrl) ?: return null
+        val trimmedLocation = locationHeader.trim(' ')
+        if (trimmedLocation.isEmpty()) return null
+        if (trimmedLocation.toByteArray(Charsets.UTF_8).size > MAX_STREAM_URL_BYTES) return null
+        if (trimmedLocation.any { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() || it == '\\' }) {
+            return null
+        }
+
+        // Pre-validate explicit-authority redirects before HttpUrl canonicalization so non-canonical
+        // numeric IP forms (e.g. octal/hex/shortened IPv4) or embedded userinfo cannot slip through.
+        if (trimmedLocation.startsWith("//")) {
+            validateHttpsStreamUrl("https:$trimmedLocation") ?: return null
+        } else if (hasExplicitScheme(trimmedLocation)) {
+            validateHttpsStreamUrl(trimmedLocation) ?: return null
+        }
+
+        val baseHttpUrl = validBase.toHttpUrlOrNull() ?: return null
+        val resolved = baseHttpUrl.resolve(trimmedLocation)?.toString() ?: return null
+        return validateHttpsStreamUrl(resolved)
+    }
+
+    private fun hasExplicitScheme(location: String): Boolean {
+        val colon = location.indexOf(':')
+        if (colon <= 0) return false
+        for (i in 0 until colon) {
+            val ch = location[i]
+            if (ch == '/' || ch == '?' || ch == '#') return false
+        }
+        return true
+    }
+
+    /**
+     * Validates DNS-resolved IP addresses fail-closed before connecting a socket:
+     * - Rejects when [airGapped] is true, [hostname] is non-public, or [addresses] is empty.
+     * - Rejects the lookup if ANY returned IP is non-public, with one narrow exception matching
+     *   Desktop `worldradio/ssrf.go`: DNS-resolved `198.18.0.0/15` TUN Fake-IPs for public domain
+     *   names ONLY when this device currently has an UP non-loopback `198.18.0.0/15` interface.
+     * - Returns IPv4 addresses ahead of IPv6 addresses (stable order within each family).
+     */
+    fun validateResolvedAddresses(
+        hostname: String,
+        addresses: List<InetAddress>,
+        airGapped: Boolean = false,
+        hasActiveTunFakeIp: () -> Boolean = ::hasActiveTunFakeIpInterface,
+    ): List<InetAddress> {
+        if (airGapped) {
+            throw WorldRadioBlockedException(
+                WorldRadioBlockReason.AIR_GAPPED,
+                "World Radio network resolution blocked while Air-Gap mode is active.",
+            )
+        }
+        if (!isPublicHostSyntax(hostname)) {
+            throw WorldRadioBlockedException(
+                WorldRadioBlockReason.SSRF_BLOCKED,
+                "Blocked DNS resolution for non-public World Radio host.",
+            )
+        }
+        if (addresses.isEmpty()) {
+            throw WorldRadioBlockedException(
+                WorldRadioBlockReason.SSRF_BLOCKED,
+                "No IP addresses resolved for World Radio host.",
+            )
+        }
+
+        val literal = isIpLiteral(hostname)
+        var checkedTun = false
+        var tunActive = false
+        fun isTunActive(): Boolean {
+            if (!checkedTun) {
+                checkedTun = true
+                tunActive = runCatching { hasActiveTunFakeIp() }.getOrDefault(false)
+            }
+            return tunActive
+        }
+
+        val ipv4 = ArrayList<InetAddress>(addresses.size)
+        val ipv6 = ArrayList<InetAddress>(addresses.size)
+        for (addr in addresses) {
+            val allowed = isPublicInetAddress(addr) ||
+                (!literal && isTunFakeIpAddress(addr) && isTunActive())
+            if (!allowed) {
+                throw WorldRadioBlockedException(
+                    WorldRadioBlockReason.SSRF_BLOCKED,
+                    "World Radio stream target resolved to a disallowed non-public IP address.",
+                )
+            }
+            if (addr is Inet4Address || addr.address.size == 4) {
+                ipv4.add(addr)
+            } else {
+                ipv6.add(addr)
+            }
+        }
+        return when {
+            ipv6.isEmpty() -> ipv4
+            ipv4.isEmpty() -> ipv6
+            else -> ipv4 + ipv6
+        }
+    }
+
+    /** Returns true iff [address] is a globally routable public IPv4 or unzoned IPv6 address. */
+    fun isPublicInetAddress(address: InetAddress): Boolean {
+        if (address is Inet6Address && (address.scopeId != 0 || address.scopedInterface != null)) {
+            return false
+        }
+        val raw = address.address
+        return when (raw.size) {
+            4 -> isPublicIpv4(IntArray(4) { raw[it].toInt() and 0xff })
+            16 -> isPublicIpv6(raw)
+            else -> false
+        }
+    }
+
+    /** Returns true iff [address] falls inside RFC 2544 `198.18.0.0/15` (TUN Fake-IP pool). */
+    fun isTunFakeIpAddress(address: InetAddress): Boolean {
+        if (address is Inet6Address && (address.scopeId != 0 || address.scopedInterface != null)) {
+            return false
+        }
+        val raw = address.address
+        return when (raw.size) {
+            4 -> {
+                val a = raw[0].toInt() and 0xff
+                val b = raw[1].toInt() and 0xff
+                a == 198 && (b == 18 || b == 19)
+            }
+            16 -> {
+                val isIpv4Mapped = (0 until 10).all { raw[it].toInt() == 0 } &&
+                    (raw[10].toInt() and 0xff) == 0xff &&
+                    (raw[11].toInt() and 0xff) == 0xff
+                if (!isIpv4Mapped) {
+                    false
+                } else {
+                    val a = raw[12].toInt() and 0xff
+                    val b = raw[13].toInt() and 0xff
+                    a == 198 && (b == 18 || b == 19)
+                }
+            }
+            else -> false
+        }
+    }
+
+    /** Reports whether this device has an UP, non-loopback interface holding a `198.18.0.0/15` address. */
+    fun hasActiveTunFakeIpInterface(): Boolean = runCatching {
+        val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching false
+        while (ifaces.hasMoreElements()) {
+            val iface = ifaces.nextElement()
+            if (!iface.isUp || iface.isLoopback) continue
+            val addrs = iface.inetAddresses
+            while (addrs.hasMoreElements()) {
+                if (isTunFakeIpAddress(addrs.nextElement())) return@runCatching true
+            }
+        }
+        false
+    }.getOrDefault(false)
+
+    internal fun isIpLiteral(rawHost: String): Boolean {
+        val normalized = normalizeHost(rawHost)
+        if (normalized.isEmpty()) return false
+        return parseCanonicalIpv4(normalized) != null ||
+            parseIpv6(normalized) != null ||
+            isNonCanonicalNumericHost(normalized)
+    }
+
     internal fun isPublicHostSyntax(rawHost: String): Boolean {
         val trimmed = rawHost.trim()
         if (trimmed.isEmpty()) return false
         if (trimmed.any { it.code <= 0x20 || it.code == 0x7f }) return false
         if (trimmed.contains('%') || trimmed.contains('\\')) return false
+        if (trimmed.endsWith("..")) return false
 
         val normalized = normalizeHost(trimmed)
         if (normalized.isEmpty()) return false
@@ -83,8 +275,18 @@ object WorldRadioUrlGuard {
         }
         if (isNonCanonicalNumericHost(normalized)) return false
         if (isLocalOrInternalHostname(normalized)) return false
-        if (!normalized.contains('.')) return false
-        if (normalized.split('.').any { it.isEmpty() }) return false
+        if (normalized.length > 253 || !normalized.contains('.')) return false
+        val labels = normalized.split('.')
+        if (labels.any { label ->
+                label.isEmpty() ||
+                    label.length > 63 ||
+                    label.first() == '-' ||
+                    label.last() == '-' ||
+                    !label.all { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '-' }
+            }
+        ) {
+            return false
+        }
         return true
     }
 
@@ -128,10 +330,12 @@ object WorldRadioUrlGuard {
     private fun isLocalOrInternalHostname(normalized: String): Boolean =
         normalized.isEmpty() ||
             normalized == "localhost" ||
+            normalized == "invalid" ||
             normalized.endsWith(".localhost") ||
             normalized.endsWith(".local") ||
             normalized.endsWith(".internal") ||
             normalized.endsWith(".home.arpa") ||
+            normalized.endsWith(".invalid") ||
             isMetadataHostname(normalized)
 
     private fun isNonCanonicalNumericHost(normalized: String): Boolean {

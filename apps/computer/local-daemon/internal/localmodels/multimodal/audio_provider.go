@@ -4871,7 +4871,7 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 
 		if resp.StatusCode != http.StatusOK {
 			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-			if readErr != nil && leaseCtx.Err() != nil {
+			if leaseCtx.Err() != nil {
 				return leaseCtx.Err()
 			}
 			if readErr == nil && leaseCtx.Err() == nil {
@@ -5077,7 +5077,7 @@ func (p *AudioProvider) SynthesizeStream(
 
 		if resp.StatusCode != http.StatusOK {
 			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-			if readErr != nil && leaseCtx.Err() != nil {
+			if leaseCtx.Err() != nil {
 				return leaseCtx.Err()
 			}
 			if readErr == nil && leaseCtx.Err() == nil {

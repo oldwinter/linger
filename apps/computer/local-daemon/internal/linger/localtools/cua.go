@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"math"
@@ -5631,14 +5632,18 @@ func (c *cuaSession) drain() error {
 	if c.ended {
 		return nil
 	}
+	priorWriteID := c.client.activeWriteID()
 	ctx, cancel := cleanupContext()
 	defer cancel()
+	wroteAny := false
 	for _, session := range []struct {
 		label   string
 		started *bool
 	}{{c.label, &c.started}, {c.desktopLabel(), &c.desktop}} {
 		if *session.started {
-			if err := c.endSessionLocked(ctx, session.label); err != nil {
+			sessionWrote, err := c.endSessionLocked(ctx, session.label)
+			wroteAny = wroteAny || sessionWrote
+			if err != nil {
 				// Only allow proxy-close fallback on read-only sessions (for example
 				// when a cancelled get_window_state left stdio busy during shutdown).
 				// On macOS, c.client is only a stdio proxy to shared CuaDriver.app,
@@ -5651,6 +5656,21 @@ func (c *cuaSession) drain() error {
 					c.started = false
 					c.desktop = false
 					break
+				}
+				// Reclaim a mutated client only when:
+				// - its stdio stream is corrupted (partial frame written),
+				// - a write that was already wedged before drain() started is still
+				//   stuck after cleanupTimeout, or
+				// - zero end_session writes completed across the full cleanupTimeout
+				//   budget because the pollable stdin pipe stayed completely blocked
+				//   for the entire deadline (never killing a responsive driver whose
+				//   late poll simply crossed cleanupTimeout).
+				wedgedPriorWrite := priorWriteID != 0 && c.client.activeWriteID() == priorWriteID
+				fullBudgetWriteStall := !wroteAny && errors.Is(err, errWriteBlockedTimeout)
+				if c.client != nil && !c.client.isClosing() && (c.client.isWriteCorrupted() || wedgedPriorWrite || fullBudgetWriteStall) {
+					if closeErr := c.client.close(); closeErr != nil {
+						return errors.Join(err, closeErr)
+					}
 				}
 				return err
 			}
@@ -5667,31 +5687,36 @@ func (c *cuaSession) drain() error {
 
 func (c *cuaSession) desktopLabel() string { return c.label + "-desktop" }
 
-func (c *cuaSession) endSessionLocked(ctx context.Context, label string) error {
+func (c *cuaSession) endSessionLocked(ctx context.Context, label string) (bool, error) {
+	wroteAny := false
 	for {
 		if c.driverStoppedLocked() {
-			return nil
+			return wroteAny, nil
+		}
+		if c.client == nil || c.client.closed() || c.client.isClosing() {
+			return wroteAny, errors.Join(mcpproxy.ErrCleanupUnconfirmed, io.ErrClosedPipe)
 		}
 		result, err := c.client.request(ctx, "tools/call", map[string]any{"name": "end_session", "arguments": map[string]string{"session": label}})
 		if err != nil {
 			if c.driverStoppedLocked() {
-				return nil
+				return wroteAny, nil
 			}
-			return errors.Join(mcpproxy.ErrCleanupUnconfirmed, err)
+			return wroteAny, errors.Join(mcpproxy.ErrCleanupUnconfirmed, err)
 		}
+		wroteAny = true
 		var reply cuaResult
 		if json.Unmarshal(result, &reply) != nil {
-			return mcpproxy.ErrCleanupUnconfirmed
+			return wroteAny, mcpproxy.ErrCleanupUnconfirmed
 		}
 		if !reply.IsError && reply.Structured.Session == label && reply.Structured.Active != nil && !*reply.Structured.Active {
-			return nil
+			return wroteAny, nil
 		}
 		if reply.Structured.Code != "session_cleanup_pending" && reply.Structured.Code != "session_cleanup_partial" {
-			return mcpproxy.ErrCleanupUnconfirmed
+			return wroteAny, mcpproxy.ErrCleanupUnconfirmed
 		}
 		select {
 		case <-ctx.Done():
-			return mcpproxy.ErrCleanupUnconfirmed
+			return wroteAny, mcpproxy.ErrCleanupUnconfirmed
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -5733,7 +5758,7 @@ func schema(properties map[string]any, required ...string) json.RawMessage {
 func sleepContext(ctx context.Context, wait time.Duration) error {
 	select {
 	case <-ctx.Done():
-		return context.Cause(ctx)
+		return ctxCancelErr(ctx)
 	case <-time.After(wait):
 		return nil
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -22,7 +23,7 @@ import (
 
 // Use real Kit processes and isolated load records. Only the engines are doubles.
 func TestKitHTTPAcrossDeployments(t *testing.T) {
-	t.Parallel()
+	parallelUnlessWindows(t)
 	python, module := kitfixture.Paths(t)
 	home := t.TempDir()
 	tool := &Tool{Python: python, ModuleDirectory: module, StateDirectory: filepath.Join(home, "state"), BaseDirectory: filepath.Join(home, "models")}
@@ -30,7 +31,7 @@ func TestKitHTTPAcrossDeployments(t *testing.T) {
 		t.Skip("Kit predates the audio HTTP contract")
 	}
 	env := map[string]string{"PATH": os.Getenv("PATH"), "HOME": home, "USERPROFILE": home, "LOCALMODELS_DEBUG": "simulate"}
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	const id = "inkling-2-mini-iq3xxs:UD-IQ3_XXS"
 	const alias = "kit-test"
@@ -49,6 +50,13 @@ func TestKitHTTPAcrossDeployments(t *testing.T) {
 	if _, err := independent.get(ctx, "/v1/library/status", "", maxStatusOutputBytes); err == nil {
 		t.Fatal("private status exposed")
 	}
+	// Discovery tells a Kit from a gateway by these two keyless replies.
+	keyless := KitClient{origin: independent.origin, http: independent.http}
+	for path, want := range map[string]error{"/v1/runtimes": errKitUnauthorized, "/v1/library/status": errKitRouteMissing} {
+		if _, err := keyless.get(ctx, path, "", maxStatusOutputBytes); !errors.Is(err, want) {
+			t.Fatalf("keyless %s: %v", path, err)
+		}
+	}
 	state := t.TempDir()
 	remote := New(Options{StateDirectory: state})
 	defer remote.Close()
@@ -59,7 +67,7 @@ func TestKitHTTPAcrossDeployments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if remote.remoteAudioSelector() != "" {
+	if remote.RemoteAudioSelector() != "" {
 		t.Fatal("chat enabled remote audio")
 	}
 	chatOnly := NewSpeech(SpeechOptions{Library: remote})

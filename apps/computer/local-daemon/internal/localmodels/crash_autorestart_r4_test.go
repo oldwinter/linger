@@ -142,17 +142,20 @@ func TestR4ProvisionalLoadedRetryableErrorNotSuccess(t *testing.T) {
 	clock.Advance(2 * time.Second)
 	tm.Fire(clock.Now())
 
-	// Attempt 1 must be recorded as a (retryable) failure scheduling
-	// attempt 2 — not logged/stabilised as success.
+	// Attempt 1 must finish and schedule attempt 2 — not log/stabilize as
+	// success. Checking PendingAttempt == 2 and !InFlightRestart ensures
+	// attempt 1's provisional loaded refresh has settled before we publish the
+	// real failed row; otherwise Phase 4's early Attempt 1 charge lets this
+	// wait return while attempt 1 is still in flight and overwrite the failure.
 	waitFor(t, "attempt 2 scheduled after provisional-loaded refusal", func() bool {
 		st := lib.CrashAutoRestartStatus(testModel)
-		return st.PendingRestart && st.AttemptsInWindow == 1
+		return st.PendingRestart && !st.InFlightRestart && st.PendingAttempt == 2 && st.AttemptsInWindow == 1
 	})
+	tm2 := timers.waitNext(t)
 	// Publish the real failed row (the provisional loaded was a lie), then
 	// attempt 2 launches from the fresh failed row.
 	backend.SetModel(backendModelRow(testModel, "failed", "HEALTH_CHECK_FAILED", "engine crashed"))
 	lib.Refresh(context.Background())
-	tm2 := timers.waitNext(t)
 	clock.Advance(6 * time.Second)
 	tm2.Fire(clock.Now())
 	{

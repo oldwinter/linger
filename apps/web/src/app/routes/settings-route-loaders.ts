@@ -29,6 +29,7 @@ export type SettingsRouteKey =
   | "modules"
   | "knowledge-vaults"
   | "mcp"
+  | "plugins"
   | "tools-layout"
   | "tools-detail"
   | "labs"
@@ -194,6 +195,11 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/settings/tools-lingerx/settings-mcp-page")
         ).SettingsMcpPage,
+      };
+    case "plugins":
+      return {
+        Component: (await import("@/features/plugins/plugins-page"))
+          .PluginsPage,
       };
     case "tools-layout":
       return {

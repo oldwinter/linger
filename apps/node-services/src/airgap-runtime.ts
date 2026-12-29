@@ -95,6 +95,7 @@ const ledger = new AirgapBlockLedger();
 const activityEvents: NodeNetworkActivityEvent[] = [];
 let activitySeq = 0;
 const airgapListeners = new Set<(enabled: boolean) => void>();
+const poolEvictors = new Set<() => void>();
 const disabledModules = new Set<string>();
 const moduleListeners = new Set<(disabled: ReadonlySet<string>) => void>();
 
@@ -159,6 +160,24 @@ function evictIdlePools(): void {
     loopbackAgent = undefined;
     void stale.close().catch(() => undefined);
   }
+  for (const evict of poolEvictors) {
+    try {
+      evict();
+    } catch {
+      // Pool eviction must not break airgap transitions.
+    }
+  }
+}
+
+/**
+ * Registers an idle connection pool evictor invoked on Air-Gapped Mode
+ * activation and test reset without starting the airgap disk watcher.
+ */
+export function registerNodeAirgapPoolEvictor(evictor: () => void): () => void {
+  poolEvictors.add(evictor);
+  return () => {
+    poolEvictors.delete(evictor);
+  };
 }
 
 function resolveDispatchUrl(options: Dispatcher.DispatchOptions): string {

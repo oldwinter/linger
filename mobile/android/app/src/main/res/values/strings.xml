@@ -149,10 +149,12 @@
     <string name="pair_confirm_mode_label">Mode: %1$s</string>
     <string name="pair_confirm_mode_lan">LAN Direct</string>
     <string name="pair_confirm_mode_tailscale">Tailscale</string>
+    <string name="pair_confirm_mode_vpn">VPN / Virtual LAN</string>
     <string name="pair_confirm_mode_relay">E2EE Relay</string>
     <string name="pair_confirm_mode_direct">Direct</string>
     <string name="pair_confirm_address_label">Target host address</string>
     <string name="pair_confirm_fallback_label">Secondary route</string>
+    <string name="pair_confirm_vpn_routes_label">VPN routes</string>
     <string name="pair_confirm_fp_label">TLS fingerprint (fp)</string>
     <string name="pair_confirm_relay_key_label">Relay host key (hk)</string>
     <string name="pair_confirm_security_label">Transport security</string>

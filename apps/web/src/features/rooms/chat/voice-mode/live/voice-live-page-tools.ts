@@ -8,6 +8,7 @@
  */
 import { QueryClient } from "@tanstack/react-query";
 
+import { navigationScrollBehavior } from "@/app/scroll-behavior";
 import { teamHubDone } from "@/features/teamhub/teamhub-api";
 import { documentQueryOptions } from "../../../room-queries";
 import {
@@ -485,7 +486,10 @@ export async function runPageAction(
       );
       const heading = section ? offeredSection(section.id) : undefined;
       if (!heading) return notFound(target);
-      heading.scrollIntoView({ behavior: "smooth", block: "start" });
+      heading.scrollIntoView({
+        behavior: navigationScrollBehavior(),
+        block: "start",
+      });
       return done;
     }
     case "voice_window": {

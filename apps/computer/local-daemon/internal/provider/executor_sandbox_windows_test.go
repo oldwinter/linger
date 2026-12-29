@@ -80,6 +80,8 @@ func TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders(t *t
 				mode = "read_only_sweep"
 			}
 			t.Run(providerName+"_"+mode, func(t *testing.T) {
+				prevJournal := sandbox.ConfigureWindowsACLJournalDir(filepath.Join(t.TempDir(), "acl-journal"))
+				t.Cleanup(func() { sandbox.ConfigureWindowsACLJournalDir(prevJournal) })
 				root := filepath.Join(t.TempDir(), "Linger Provider Dir")
 				hostHome := filepath.Join(root, "home")
 				workDir := filepath.Join(root, "workspace")
@@ -184,4 +186,8 @@ func TestWindowsBuildOperationSandboxPolicyAllowsOwnedLaunchAcrossProviders(t *t
 			})
 		}
 	}
+
+	t.Run("ClaudeSettingsParentPinEndToEnd", func(t *testing.T) {
+		runClaudeSettingsSealWindowsParentPinEndToEnd(t)
+	})
 }

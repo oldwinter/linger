@@ -71,7 +71,7 @@ export const desktopUpdatesSettingsMessages = defineMessages(
     rollbackReasonUnavailable:
       "Version rollback is unavailable for this installation.",
     rollbackReasonUnsafe:
-      "This release includes database schema updates that cannot be downgraded automatically. Keep this version or restore from an external backup.",
+      "Automatic rollback is disabled because LingerX can’t confirm it’s safe to roll back to the version saved on this computer. Keep the current version or restore from an external backup.",
     rollbackReasonUpdateBusy:
       "Wait until the active update completes or is canceled before rolling back.",
     rollbackRollingBack: "Rolling back…",

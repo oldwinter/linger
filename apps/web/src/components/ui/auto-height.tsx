@@ -23,21 +23,19 @@ export function AutoHeight({
   const [height, setHeight] = useState<number | undefined>(
     appear ? 0 : undefined,
   );
-  const [moving, setMoving] = useState(appear);
+  const [moving, setMoving] = useState(false);
   // Growing from nothing, it also fades in, so the content never just cuts in.
   const [grown, setGrown] = useState(!appear);
 
   useLayoutEffect(() => {
     const element = inner.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    // The last measured height, so a change is detected outside the updater.
-    let measured: number | undefined = appear ? 0 : undefined;
-    const measure = () => {
-      const next = element.offsetHeight;
-      if (measured !== undefined && measured !== next) setMoving(true);
-      measured = next;
-      setHeight(next);
-    };
+    if (!element) return;
+    if (typeof ResizeObserver === "undefined") {
+      setHeight(undefined);
+      setGrown(true);
+      return;
+    }
+    const measure = () => setHeight(element.offsetHeight);
     // Starting from zero, grow on the next frame so the change animates.
     let frame = 0;
     if (appear) {
@@ -57,15 +55,8 @@ export function AutoHeight({
     };
   }, [appear]);
 
-  const first = useRef(true);
-  useLayoutEffect(() => {
-    if (first.current) {
-      first.current = false;
-      return;
-    }
-    setMoving(true);
-  }, [open]);
-
+  // No transition events fire for equal heights or reduced motion. Only clip
+  // while a real height transition is running, including rapid reversals.
   return (
     <div
       aria-hidden={open ? undefined : true}
@@ -75,8 +66,26 @@ export function AutoHeight({
         className,
       )}
       inert={open ? undefined : true}
+      onTransitionRun={(event) => {
+        if (
+          event.target === event.currentTarget &&
+          event.propertyName === "height"
+        )
+          setMoving(true);
+      }}
+      onTransitionCancel={(event) => {
+        if (
+          event.target === event.currentTarget &&
+          event.propertyName === "height"
+        )
+          setMoving(false);
+      }}
       onTransitionEnd={(event) => {
-        if (event.target === event.currentTarget) setMoving(false);
+        if (
+          event.target === event.currentTarget &&
+          event.propertyName === "height"
+        )
+          setMoving(false);
       }}
       style={{ height: open ? height : 0, opacity: open && grown ? 1 : 0 }}
     >

@@ -49,36 +49,221 @@ WHERE room_id=sqlc.arg(room_id)::text AND delivered_at < now() - interval '1 day
 -- name: GetRoomLastConversationAt :one
 -- Only answers from a Run started by a delivered wake are excluded. Ordinary
 -- replies, including late results and Runs merely steered by a wake, reset quiet.
-SELECT coalesce(max(m.created_at), '-infinity'::timestamptz)::timestamptz
-FROM messages m
-JOIN actors author ON author.id=m.author_actor_id
-WHERE m.room_id=sqlc.arg(room_id)::text AND m.message_kind='conversation'
-  AND (author.kind='human' OR NOT EXISTS (
-    SELECT 1 FROM agent_local_run_inputs relation
-    JOIN agent_runtime_inputs input
-      ON input.context_key=relation.context_key AND input.input_id=relation.input_id
-    JOIN proactive_pending_wakes wake
-      ON wake.room_id=m.room_id AND wake.agent_actor_id=m.author_actor_id
-     AND wake.delivered_at IS NOT NULL AND wake.message_id IS NOT NULL
-     AND (input.source_message_id=wake.message_id
-          OR jsonb_typeof(input.payload->'invocationMessageIds')='array'
-             AND input.payload->'invocationMessageIds' @> to_jsonb(wake.message_id))
-    WHERE relation.run_id=m.local_run_id AND relation.relation='initial'
-      AND NOT EXISTS (
-        SELECT 1 FROM agent_local_run_inputs human_relation
-        JOIN agent_runtime_inputs human_input
-          ON human_input.context_key=human_relation.context_key
-         AND human_input.input_id=human_relation.input_id
-        JOIN messages human_message ON human_message.room_id=m.room_id
-         AND (human_input.source_message_id=human_message.id
-              OR jsonb_typeof(human_input.payload->'invocationMessageIds')='array'
-                 AND human_input.payload->'invocationMessageIds' @> to_jsonb(human_message.id))
-        JOIN actors human_author ON human_author.id=human_message.author_actor_id
-        WHERE human_relation.run_id=m.local_run_id
-          AND human_relation.created_at <= m.created_at
-          AND human_message.message_kind='conversation' AND human_author.kind='human'
+-- Use the same room selectivity for the probe and history across prepared calls.
+-- Otherwise a large first room can keep later one-message rooms on custom plans.
+WITH target AS MATERIALIZED (SELECT sqlc.arg(room_id)::text AS id),
+recent AS MATERIALIZED (
+  SELECT m.id, m.created_at, m.author_actor_id, m.local_run_id, m.message_kind
+  FROM messages m WHERE m.room_id=(SELECT target.id FROM target)
+  ORDER BY m.created_at DESC, m.id DESC
+  LIMIT 32
+),
+-- Reuse the probe and seek only the older part of this room's time index.
+-- Without a range bound PG17 can scan every room at low work_mem. The ID
+-- breaks timestamp ties so the two parts neither overlap nor skip replies.
+boundary AS MATERIALIZED (
+  SELECT r.created_at, r.id FROM recent r ORDER BY r.created_at, r.id LIMIT 1
+),
+-- Read the oldest key only on fallback. Two time ranges keep the bitmap
+-- smaller when messages from many rooms share the same heap pages.
+history_bounds AS MATERIALIZED (
+  SELECT f.created_at AS first_at, b.created_at AS last_at, b.id,
+    CASE
+      WHEN NOT isfinite(f.created_at) OR NOT isfinite(b.created_at) THEN f.created_at
+      -- Halve the span before making an interval, which could otherwise overflow.
+      ELSE f.created_at + (extract(epoch FROM b.created_at) - extract(epoch FROM f.created_at)) / 2 * interval '1 second'
+    END AS mid_at
+  FROM boundary b CROSS JOIN (
+    SELECT m.created_at FROM messages m WHERE m.room_id=(SELECT target.id FROM target)
+    ORDER BY m.created_at, m.id LIMIT 1
+  ) f
+),
+room_conv AS MATERIALIZED (
+  SELECT m.id, m.created_at, m.author_actor_id, m.local_run_id, a.kind AS author_kind
+  FROM (
+    SELECT r.id, r.created_at, r.author_actor_id, r.local_run_id
+    FROM recent r WHERE r.message_kind='conversation'
+    UNION ALL
+    SELECT h.id, h.created_at, h.author_actor_id, h.local_run_id
+    FROM history_bounds b
+    CROSS JOIN LATERAL (VALUES
+      (b.first_at, b.mid_at, false),
+      (b.mid_at, b.last_at, true)
+    ) part(lo, hi, final_part)
+    -- Keep each bounded lookup parameterized. Flattening this join lets
+    -- PostgreSQL scan unrelated rooms before applying the time bounds.
+    CROSS JOIN LATERAL (
+      SELECT m.id, m.created_at, m.author_actor_id, m.local_run_id
+      FROM messages m
+      WHERE m.room_id=(SELECT target.id FROM target) AND m.message_kind='conversation'
+        AND m.created_at >= part.lo
+        AND (m.created_at < part.hi OR (part.final_part AND m.created_at=part.hi AND m.id < b.id))
+      OFFSET 0
+    ) h
+  ) m
+  JOIN actors a ON a.id=m.author_actor_id
+),
+-- The small ordered probe is usually enough. Past it, keep walking the time
+-- index in conversational rooms. Two conversations at the other end suffice
+-- to choose that path. Otherwise ask the lazy history scan for two rows: if
+-- there are fewer, reuse it below instead of visiting scattered runtime rows
+-- in timestamp order. Neither sample limits which messages can qualify.
+tip AS (
+  SELECT newest.created_at, newest.local_run_id, newest.author_actor_id, author.kind AS author_kind
+  FROM (
+    (SELECT r.created_at, r.author_actor_id, r.local_run_id
+     FROM recent r WHERE r.message_kind='conversation'
+     ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+    UNION ALL
+    (SELECT m.created_at, m.author_actor_id, m.local_run_id
+     FROM messages m
+     WHERE m.room_id=(SELECT target.id FROM target) AND m.message_kind='conversation'
+       AND (m.created_at, m.id) < (SELECT b.created_at, b.id FROM boundary b)
+       AND (EXISTS (
+         SELECT 1 FROM (
+           SELECT old.message_kind FROM messages old
+           WHERE old.room_id=(SELECT target.id FROM target)
+           ORDER BY old.created_at, old.id LIMIT 32
+         ) oldest
+         WHERE oldest.message_kind='conversation' OFFSET 1
+       ) OR EXISTS (SELECT 1 FROM room_conv OFFSET 1))
+     ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+    LIMIT 1
+  ) newest
+  JOIN actors author ON author.id=newest.author_actor_id
+),
+tip_result AS (
+  SELECT CASE
+    WHEN tip.author_kind='human' OR tip.local_run_id IS NULL THEN tip.created_at
+    WHEN EXISTS (
+      SELECT 1 FROM agent_local_run_inputs rel
+      JOIN agent_runtime_inputs human_input ON human_input.context_key=rel.context_key AND human_input.input_id=rel.input_id
+      JOIN messages hm ON hm.id=human_input.source_message_id
+        AND hm.room_id=sqlc.arg(room_id)::text AND hm.message_kind='conversation'
+      JOIN actors ha ON ha.id=hm.author_actor_id AND ha.kind='human'
+      WHERE rel.run_id=tip.local_run_id AND rel.created_at<=tip.created_at
+    ) THEN tip.created_at
+  END AS easy_at, tip.local_run_id, tip.created_at, tip.author_actor_id
+  FROM tip
+),
+-- Read raw entries before filtering. This proves a pending-only queue is
+-- harmless without decoding any JSON. A third entry means more may follow.
+first_wakes AS MATERIALIZED (
+  SELECT w.agent_actor_id, w.delivered_at, w.message_id
+  FROM proactive_pending_wakes w WHERE w.room_id=(SELECT target.id FROM target)
+  ORDER BY w.created_at, w.id LIMIT 3
+),
+resolved_tip AS (
+  SELECT coalesce(tip.easy_at, CASE WHEN (
+      SELECT 1 FROM first_wakes q
+      WHERE q.delivered_at IS NOT NULL AND q.message_id IS NOT NULL
+        AND q.agent_actor_id=tip.author_actor_id
+      LIMIT 1
+    ) IS NULL AND NOT EXISTS (SELECT 1 FROM first_wakes OFFSET 2) THEN tip.created_at
+    WHEN EXISTS (
+      SELECT 1 FROM (
+        SELECT hm.id FROM recent hm JOIN actors ha ON ha.id=hm.author_actor_id
+        WHERE hm.message_kind='conversation' AND ha.kind='human' OFFSET 0
+      ) human
+      WHERE EXISTS (
+        SELECT 1 FROM agent_local_run_inputs rel
+        JOIN agent_runtime_inputs inp ON inp.context_key=rel.context_key AND inp.input_id=rel.input_id
+        WHERE rel.run_id=tip.local_run_id AND rel.created_at<=tip.created_at
+          AND jsonb_typeof(inp.payload->'invocationMessageIds')='array'
+          AND inp.payload->'invocationMessageIds' @> to_jsonb(human.id)
       )
-  ));
+    ) THEN tip.created_at
+  END) AS created_at
+  FROM tip_result tip
+),
+-- For one Run and author, wake attribution is constant and a Human input
+-- remains effective for all later replies. Only the latest reply can win.
+candidate_runs AS MATERIALIZED (
+  SELECT c.local_run_id, c.author_actor_id, max(c.created_at) AS last_at
+  FROM room_conv c
+  WHERE c.created_at > coalesce((
+    SELECT max(h.created_at) FROM room_conv h
+    WHERE h.author_kind='human' OR h.local_run_id IS NULL
+  ), '-infinity'::timestamptz)
+    AND c.author_kind <> 'human' AND c.local_run_id IS NOT NULL
+  GROUP BY c.local_run_id, c.author_actor_id
+),
+inputs AS MATERIALIZED (
+  SELECT c.local_run_id, c.author_actor_id, r.relation='initial' AS initial,
+         r.created_at<=c.last_at AS timely, r.source_message_id, r.payload
+  FROM candidate_runs c
+  CROSS JOIN LATERAL (
+    SELECT rel.relation, rel.created_at, inp.source_message_id, inp.payload
+    FROM agent_local_run_inputs rel
+    JOIN agent_runtime_inputs inp ON inp.context_key=rel.context_key AND inp.input_id=rel.input_id
+    WHERE rel.run_id=c.local_run_id AND (rel.relation='initial' OR rel.created_at<=c.last_at)
+    OFFSET 0
+  ) r
+),
+refs AS MATERIALIZED (
+  SELECT i.local_run_id, i.author_actor_id, i.initial, i.timely, i.source_message_id AS message_id
+  FROM inputs i WHERE i.source_message_id IS NOT NULL
+  UNION
+  SELECT i.local_run_id, i.author_actor_id, i.initial, i.timely, elem #>> '{}'
+  FROM inputs i CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(i.payload->'invocationMessageIds')='array'
+         THEN i.payload->'invocationMessageIds' ELSE '[]'::jsonb END
+  ) elem
+  WHERE jsonb_typeof(elem)='string'
+),
+excluded AS (
+  -- A single candidate can stop at the first witness. Keep the payload
+  -- toasted until needed and test array membership without expanding it.
+  SELECT i.local_run_id, i.author_actor_id FROM inputs i
+  WHERE NOT EXISTS (SELECT 1 FROM candidate_runs OFFSET 1)
+    AND i.initial AND NOT EXISTS (
+      SELECT 1 FROM room_conv h JOIN inputs j ON j.timely
+        AND (j.source_message_id=h.id OR
+             jsonb_typeof(j.payload->'invocationMessageIds')='array'
+             AND j.payload->'invocationMessageIds' @> to_jsonb(h.id))
+      WHERE h.author_kind='human'
+    )
+    AND EXISTS (
+      SELECT 1 FROM (
+        SELECT q.agent_actor_id, q.message_id FROM first_wakes q
+        WHERE q.delivered_at IS NOT NULL AND q.message_id IS NOT NULL
+        UNION ALL
+        SELECT w.agent_actor_id, w.message_id FROM proactive_pending_wakes w
+        WHERE w.room_id=(SELECT target.id FROM target) AND w.delivered_at IS NOT NULL
+          AND w.message_id IS NOT NULL AND EXISTS (SELECT 1 FROM first_wakes OFFSET 2)
+      ) w
+      WHERE w.agent_actor_id=i.author_actor_id
+        AND (w.message_id=i.source_message_id OR
+             jsonb_typeof(i.payload->'invocationMessageIds')='array'
+             AND i.payload->'invocationMessageIds' @> to_jsonb(w.message_id))
+      -- Keep EXISTS correlated so PG17 can stop before hashing every wake.
+      OFFSET 0
+    )
+  UNION ALL
+  -- For multiple Runs, intersect keys before attributing them to Runs.
+  -- Duplicate deliveries therefore cannot multiply replies or references.
+  (SELECT r.local_run_id, r.author_actor_id FROM refs r
+   WHERE EXISTS (SELECT 1 FROM candidate_runs OFFSET 1)
+     AND r.initial AND (
+       (r.author_actor_id, r.message_id) IN
+         (SELECT f.agent_actor_id, f.message_id FROM first_wakes f WHERE f.delivered_at IS NOT NULL)
+       OR (r.author_actor_id, r.message_id) IN (
+         SELECT n.author_actor_id, n.message_id FROM refs n WHERE n.initial
+         INTERSECT
+         SELECT w.agent_actor_id, w.message_id FROM proactive_pending_wakes w
+         WHERE w.room_id=(SELECT target.id FROM target) AND w.delivered_at IS NOT NULL AND w.message_id IS NOT NULL
+       )
+     )
+   EXCEPT
+   SELECT r.local_run_id, r.author_actor_id FROM refs r
+   JOIN room_conv hm ON hm.id=r.message_id AND hm.author_kind='human'
+   WHERE r.timely AND EXISTS (SELECT 1 FROM candidate_runs OFFSET 1))
+)
+SELECT coalesce((SELECT created_at FROM resolved_tip), (
+  SELECT max(c.created_at) FROM room_conv c
+  WHERE c.author_kind='human' OR c.local_run_id IS NULL
+    OR (c.local_run_id, c.author_actor_id) NOT IN (SELECT local_run_id, author_actor_id FROM excluded)
+), '-infinity'::timestamptz)::timestamptz;
 
 -- name: GetAnotherMeDirectRoomAgent :one
 -- The AnotherMe of a direct Room, when the Room is a Human's AnotherMe Room.

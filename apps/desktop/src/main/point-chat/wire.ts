@@ -10,6 +10,7 @@ import type {
   PointNativeBridge,
   PointNativeBridgeLoadOptions,
 } from "./native-bridge-types.js";
+import { resolveWindowsUiaCacheDir } from "./windows-uia-helper.js";
 
 export interface WirePointChatOptions {
   readonly here: string;
@@ -18,15 +19,34 @@ export interface WirePointChatOptions {
   readonly nativeBridge?: PointNativeBridge;
 }
 
+function resolveWindowsCacheDir(): string | undefined {
+  if (process.platform !== "win32") return undefined;
+  const localAppDataCache = resolveWindowsUiaCacheDir({ env: process.env });
+  if (localAppDataCache) return localAppDataCache;
+  try {
+    const userData = app?.getPath?.("userData")?.trim();
+    if (userData) {
+      return resolveWindowsUiaCacheDir({
+        cacheDir: path.join(userData, "point-chat-cache"),
+      });
+    }
+  } catch {
+    // Fall back to default platform resolution.
+  }
+  return undefined;
+}
+
 function buildPlatformNativeBridgeOptions(
   here: string,
 ): PointNativeBridgeLoadOptions {
+  const cacheDir = resolveWindowsCacheDir();
   return {
     platform: process.platform,
     arch: process.arch,
     resourcesPath: process.resourcesPath,
     isPackaged: Boolean(app?.isPackaged),
     here,
+    ...(cacheDir ? { cacheDir } : {}),
     excludePid: process.pid,
     excludePids: collectLingerExcludePids(),
     dipToPhysicalPoint: (pt: { x: number; y: number }) => {

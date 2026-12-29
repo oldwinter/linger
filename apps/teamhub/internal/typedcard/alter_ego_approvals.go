@@ -48,11 +48,17 @@ func (s *Service) ExpireStoppedTaskApprovals(ctx context.Context, tenantID, task
 	rows, err := tx.Query(ctx, `UPDATE decisions SET status='expired', finished_at=clock_timestamp(), result=$3::jsonb
  WHERE tenant_id=$1 AND alter_ego_task_id=$2 AND status='pending'
   AND kind NOT IN ('connection_auth','provider_key','browser_connection','computer_permission','search_key','secure_form','web_site_auth')
- RETURNING decider_actor_id, message_id`, tenantID, taskID, resultJSON)
+ RETURNING id, kind, request, decider_actor_id, message_id`, tenantID, taskID, resultJSON)
 	if err != nil {
 		return err
 	}
-	type expiredCard struct{ DeciderID, MessageID string }
+	type expiredCard struct {
+		ID        string
+		Kind      string
+		Request   json.RawMessage
+		DeciderID string
+		MessageID string
+	}
 	expired, err := pgx.CollectRows(rows, pgx.RowToStructByPos[expiredCard])
 	if err != nil {
 		return err
@@ -63,5 +69,11 @@ func (s *Service) ExpireStoppedTaskApprovals(ctx context.Context, tenantID, task
 			return err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	for _, card := range expired {
+		_, _ = s.runDecisionCleanup(ctx, card.Kind, tenantID, card.ID, "expired", card.Request)
+	}
+	return nil
 }

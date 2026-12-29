@@ -2823,7 +2823,7 @@ func (l *Library) read(ctx context.Context, tool *Tool, gen uint64) (wire.LocalM
 	var baseSpecs []DirectPiModelSpec
 	if tool == nil || !tool.installed() {
 		if l.toolHandle != nil && l.toolHandle.StartupFailed() {
-			baseSnapshot = unavailable(CodeToolFailed, "Could not prepare the LocalModels Kit.", now)
+			baseSnapshot = unavailable(CodeToolFailed, "Could not prepare Linger Model Runtime.", now)
 		} else if l.toolHandle != nil && func() bool {
 			state := l.toolHandle.state.Load()
 			return state != nil && state.parkedReason == CodeToolInactive
@@ -3238,7 +3238,7 @@ func (l *Library) startKitSetup(ctx context.Context, deadline time.Time) (*wire.
 				l.refreshMu.Lock()
 				defer l.refreshMu.Unlock()
 				if l.currentTool() == nil {
-					l.commit(unavailable(CodeToolFailed, "Could not prepare the LocalModels Kit.", l.now()), false, nil)
+					l.commit(unavailable(CodeToolFailed, "Could not prepare Linger Model Runtime.", l.now()), false, nil)
 				}
 			}
 		})
@@ -3292,7 +3292,7 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 	}
 	if err := l.toolHandle.activate(ctx, false); err != nil {
 		if len(l.backends) == 0 {
-			return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare the LocalModels Kit."}, true
+			return &wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: "Could not prepare Linger Model Runtime."}, true
 		}
 		slog.Warn("local_models.kit_activate_failed_with_backends", "error", err)
 	}
@@ -5167,10 +5167,10 @@ func (l *Library) startLibraryStreamWithFence(
 		}
 		return nil, &refusal
 	}
-	exited := legacyExit(cmd)
+	exited, done := legacyExitWithDone(cmd)
 	ok = true
 	return func(consume func([]byte) bool) jobTailResult {
-		return l.tailLegacy(action, output.Name(), exited, consume)
+		return l.tailLegacyWithDone(action, output.Name(), exited, done, consume)
 	}, nil
 }
 
@@ -5284,7 +5284,11 @@ type jobTailResult struct {
 
 // Older installed Kits publish both upgrades and model actions to JSONL.
 func (l *Library) tailLegacy(action Action, path string, exited <-chan int, consume func([]byte) bool) jobTailResult {
-	defer func() { _ = os.Remove(path) }()
+	return l.tailLegacyWithDone(action, path, exited, nil, consume)
+}
+
+func (l *Library) tailLegacyWithDone(action Action, path string, exited <-chan int, done <-chan struct{}, consume func([]byte) bool) jobTailResult {
+	defer removeLegacyFiles(done, path)
 	var (
 		stderrRing []string
 		logged     int

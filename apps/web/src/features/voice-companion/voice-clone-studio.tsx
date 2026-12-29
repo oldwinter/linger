@@ -606,10 +606,12 @@ export function VoiceCloneStudio({
             >
               <div
                 className={cn(
-                  "h-full rounded-full transition-all duration-150 motion-reduce:transition-none",
+                  "ui-progress-fill",
                   qualityMeterColor(pendingClip.metrics.qualityScore),
                 )}
-                style={{ width: `${pendingClip.metrics.qualityScore}%` }}
+                style={{
+                  transform: `scaleX(${pendingClip.metrics.qualityScore / 100})`,
+                }}
               />
             </div>
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-app-muted">
