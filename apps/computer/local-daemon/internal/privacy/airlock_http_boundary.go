@@ -176,25 +176,25 @@ func checkReadOnlyBody(r *http.Request) (hasBody bool, consumedEOF bool, peekDon
 }
 
 // handleReadOnlyBodyTimeout aborts a stalled read-only body peek and returns
-// HTTP 408 with Connection: close. On real net/http servers (where
-// SetReadDeadline succeeds), it wakes up the socket read without triggering
-// net/http's synchronous body.Close() drain loop; on synthetic or custom
-// ResponseWriters without SetReadDeadline support (such as
-// httptest.ResponseRecorder), it closes body to cancel the blocked Read and
-// joins peekDone cleanly before returning 408.
-func handleReadOnlyBodyTimeout(w http.ResponseWriter, body io.ReadCloser, peekDone <-chan struct{}) {
+// HTTP 408 with Connection: close. On real net/http servers where
+// SetReadDeadline succeeds, it wakes up the socket read without triggering
+// net/http's synchronous body.Close() drain loop and joins peekDone cleanly.
+// When a real net/http.Server request passes through a ResponseWriter wrapper
+// hiding SetReadDeadline, it skips synchronous body.Close() so net/http.Server
+// delivers 408 immediately and tears down the connection via closeAfterReply.
+// On synthetic or custom ResponseWriters outside net/http.Server, it closes
+// r.Body and joins peekDone unconditionally before returning 408.
+func handleReadOnlyBodyTimeout(w http.ResponseWriter, r *http.Request, peekDone <-chan struct{}) {
 	w.Header().Set("Connection", "close")
-	rc := http.NewResponseController(w)
-	if err := rc.SetReadDeadline(time.Unix(1, 0)); err != nil && body != nil {
-		_ = body.Close()
+	interrupted := false
+	if err := http.NewResponseController(w).SetReadDeadline(time.Unix(1, 0)); err == nil {
+		interrupted = true
+	} else if r != nil && r.Context().Value(http.ServerContextKey) == nil && r.Body != nil {
+		_ = r.Body.Close()
+		interrupted = true
 	}
-	if peekDone != nil {
-		timer := time.NewTimer(10 * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-peekDone:
-		case <-timer.C:
-		}
+	if interrupted && peekDone != nil {
+		<-peekDone
 	}
 	http.Error(w, "request canceled while inspecting payload", http.StatusRequestTimeout)
 }

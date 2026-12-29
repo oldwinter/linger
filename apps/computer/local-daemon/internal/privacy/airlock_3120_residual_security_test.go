@@ -814,7 +814,7 @@ func TestAirlockIssue3120R2ReadOnlyBodyContextAndRoundTripContract(t *testing.T)
 			hPR, hPW := io.Pipe()
 			defer func() { _ = hPW.Close() }()
 			hReadDone := make(chan struct{}, 1)
-			hBody := &r3ReadDoneTracker{ReadCloser: hPR, readDone: hReadDone}
+			hBody := &r3ReadDoneTracker{ReadCloser: hPR, postUnblockDelay: 30 * time.Millisecond, readDone: hReadDone}
 			hCalls := 0
 			h := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				hCalls++
@@ -832,8 +832,8 @@ func TestAirlockIssue3120R2ReadOnlyBodyContextAndRoundTripContract(t *testing.T)
 			}
 			select {
 			case <-hReadDone:
-			case <-time.After(50 * time.Millisecond):
-				t.Fatalf("handler %s stalled pipe: peek goroutine still blocked before deferred pipe close", method)
+			default:
+				t.Fatalf("handler %s stalled pipe: peek goroutine still active immediately after ServeHTTP returned", method)
 			}
 			if hBody.inRead.Load() != 0 || hBody.closed.Load() != 1 {
 				t.Fatalf("handler %s stalled pipe: inRead=%d closed=%d, want 0/1", method, hBody.inRead.Load(), hBody.closed.Load())
