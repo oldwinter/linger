@@ -114,6 +114,7 @@ type byokPathProxy struct {
 	addr            string
 	capabilityToken string
 	airlockActive   bool
+	airlockRT       *privacy.AirlockRoundTripper
 	creds           ByokCredentials
 	listener        net.Listener
 	server          *http.Server
@@ -225,7 +226,9 @@ func startByokPathProxyWithAirlock(
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				return fmt.Errorf("upstream redirect (%d) is not allowed", resp.StatusCode)
 			}
-			if resp.StatusCode >= 400 && resp.Header.Get(privacy.HeaderAirlockAction) == string(privacy.ActionBlock) &&
+			if resp.StatusCode >= 400 &&
+				(resp.Header.Get(privacy.HeaderAirlockAction) == string(privacy.ActionBlock) ||
+					resp.Header.Get(privacy.HeaderAirlockAction) == string(privacy.DecisionFallbackLocal)) &&
 				resp.Request != nil && (resp.Request.ContentLength != 0 || len(resp.Request.TransferEncoding) > 0) {
 				resp.Header.Set("Connection", "close")
 			}
@@ -355,6 +358,7 @@ func startByokPathProxyWithAirlock(
 		addr:            boundAddr,
 		capabilityToken: capabilityToken,
 		airlockActive:   airlockActive,
+		airlockRT:       airlockRT,
 		creds:           creds,
 		listener:        listener,
 		server:          server,
@@ -503,6 +507,9 @@ func (p *byokPathProxy) Close() {
 		}
 		if p.serveDone != nil {
 			<-p.serveDone
+		}
+		if p.airlockRT != nil {
+			p.airlockRT.CloseIdleConnections()
 		}
 		if p.transport != nil {
 			p.transport.CloseIdleConnections()

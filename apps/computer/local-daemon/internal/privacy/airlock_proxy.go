@@ -142,22 +142,33 @@ type AirlockConfig struct {
 	// targeting custom non-standard upstream paths whose suffix does not match
 	// /chat/completions, /responses, or /messages.
 	DefaultProtocol WireProtocol
-	MaxPayloadBytes int64
-	Clock           func() time.Time
+	// LocalFallbackResolver optionally resolves a verified loopback local model
+	// runtime when an owner Decision Card or policy resolves to DecisionFallbackLocal.
+	// When nil, DecisionFallbackLocal fails closed with HTTP 428.
+	LocalFallbackResolver LocalFallbackResolver
+	// LocalFallbackTransport optionally overrides the loopback HTTP RoundTripper
+	// used for local fallback requests (for example TLS test servers on 127.0.0.1).
+	// Strict loopback URL validation and zero-redirect enforcement always apply.
+	LocalFallbackTransport http.RoundTripper
+	MaxPayloadBytes        int64
+	Clock                  func() time.Time
 }
 
 type airlockCore struct {
-	detector         *HybridDetector
-	policy           *PolicyEngine
-	vault            *Vault
-	audit            AuditSink
-	logger           *slog.Logger
-	decisionResolver DecisionResolver
-	sessionIDFunc    func(r *http.Request) string
-	defaultProtocol  WireProtocol
-	maxPayloadBytes  int64
-	now              func() time.Time
-	seq              atomic.Uint64
+	detector               *HybridDetector
+	policy                 *PolicyEngine
+	vault                  *Vault
+	audit                  AuditSink
+	logger                 *slog.Logger
+	decisionResolver       DecisionResolver
+	sessionIDFunc          func(r *http.Request) string
+	defaultProtocol        WireProtocol
+	localFallbackResolver  LocalFallbackResolver
+	localFallbackTransport http.RoundTripper
+	fallbackMetrics        localFallbackMetrics
+	maxPayloadBytes        int64
+	now                    func() time.Time
+	seq                    atomic.Uint64
 }
 
 func newAirlockCore(cfg AirlockConfig) *airlockCore {
@@ -185,17 +196,23 @@ func newAirlockCore(cfg AirlockConfig) *airlockCore {
 	if clock == nil {
 		clock = time.Now
 	}
+	fallbackTransport := cfg.LocalFallbackTransport
+	if fallbackTransport == nil && cfg.LocalFallbackResolver != nil {
+		fallbackTransport = defaultLocalFallbackLoopbackTransport()
+	}
 	return &airlockCore{
-		detector:         detector,
-		policy:           policy,
-		vault:            vault,
-		audit:            cfg.AuditSink,
-		logger:           logger,
-		decisionResolver: cfg.DecisionResolver,
-		sessionIDFunc:    cfg.SessionIDFunc,
-		defaultProtocol:  cfg.DefaultProtocol,
-		maxPayloadBytes:  maxBytes,
-		now:              clock,
+		detector:               detector,
+		policy:                 policy,
+		vault:                  vault,
+		audit:                  cfg.AuditSink,
+		logger:                 logger,
+		decisionResolver:       cfg.DecisionResolver,
+		sessionIDFunc:          cfg.SessionIDFunc,
+		defaultProtocol:        cfg.DefaultProtocol,
+		localFallbackResolver:  cfg.LocalFallbackResolver,
+		localFallbackTransport: fallbackTransport,
+		maxPayloadBytes:        maxBytes,
+		now:                    clock,
 	}
 }
 
@@ -305,6 +322,7 @@ type inspectedRequest struct {
 	domainClass        string
 	bytesSent          int64
 	rewrittenBody      []byte
+	fallbackDoc        map[string]any
 	action             PolicyAction
 	decision           PolicyDecision
 	resolved           ResolvedDecision
@@ -439,6 +457,13 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		choice = c.decisionResolver(decisionCtx, sessionID, decision)
 	}
 	resolved := c.policy.ApplyDecision(decision, choice)
+	if resolved.FallbackLocal && len(decision.AllowedChoices) > 0 && !slices.Contains(decision.AllowedChoices, DecisionFallbackLocal) {
+		resolved = ResolvedDecision{
+			Action:  ActionBlock,
+			Aborted: true,
+			Reason:  "fallback_local_disallowed_by_policy",
+		}
+	}
 
 	out := &inspectedRequest{
 		sessionID:          sessionID,
@@ -484,7 +509,8 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		}
 		out.maskedCount, postStrictSanitizers = pseudonymizeFilteredSlots(c.vault, sessionID, slots, filteredPerSlot)
 	}
-	if out.action != ActionBlock && c.policy.Config().Mode == PolicyModeStrict {
+	willForwardLocal := out.action == ActionBlock && out.resolved.FallbackLocal && c.localFallbackResolver != nil
+	if (out.action != ActionBlock || willForwardLocal) && c.policy.Config().Mode == PolicyModeStrict {
 		if field, opaque := findOpaqueMultimodalField(doc, proto, trustedTokens); opaque {
 			return reject(
 				http.StatusForbidden,
@@ -493,6 +519,19 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 				"opaque_multimodal:"+field,
 			)
 		}
+	}
+	if willForwardLocal {
+		if field, remote := findRemoteMultimodalFetchURL(doc); remote {
+			return reject(
+				http.StatusForbidden,
+				CodeAirlockRemoteMediaBlocked,
+				"Remote multimodal URLs cannot be fetched while routing through Privacy Airlock local fallback.",
+				"remote_multimodal_url:"+field,
+			)
+		}
+		sanitizeNonStrictDataURIs(doc, postStrictSanitizers)
+		out.fallbackDoc = doc
+		return out, nil, nil
 	}
 	if out.action != ActionBlock {
 		// Sanitize covert data: URI parameters and re-serialize canonical JSON.
@@ -669,6 +708,28 @@ func NewAirlockRoundTripper(next http.RoundTripper, cfg AirlockConfig) *AirlockR
 	}
 }
 
+// LocalFallbackMetrics returns secret-free counters for local fallback routing.
+func (t *AirlockRoundTripper) LocalFallbackMetrics() LocalFallbackMetricsSnapshot {
+	if t == nil || t.core == nil {
+		return LocalFallbackMetricsSnapshot{}
+	}
+	return t.core.fallbackMetrics.snapshot()
+}
+
+// CloseIdleConnections closes idle connections on both the cloud and loopback
+// local-fallback transports.
+func (t *AirlockRoundTripper) CloseIdleConnections() {
+	if t == nil {
+		return
+	}
+	if idler, ok := t.next.(closeIdler); ok {
+		idler.CloseIdleConnections()
+	}
+	if t.core != nil {
+		t.core.closeIdleLocalConnections()
+	}
+}
+
 func isSafeReadOnlyMethod(method string) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -743,6 +804,9 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 
 	if inspected.action == ActionBlock {
+		if inspected.resolved.FallbackLocal && t.core.localFallbackResolver != nil {
+			return t.core.roundTripLocalFallback(req, inspected)
+		}
 		t.core.emitAudit(inspected, 0, 0)
 		status, body, headers := t.core.buildBlockedResponse(inspected)
 		return buildSyntheticResponse(req, status, body, headers), nil
@@ -856,6 +920,22 @@ func NewAirlockHandler(next http.Handler, cfg AirlockConfig) *AirlockHandler {
 	}
 }
 
+// LocalFallbackMetrics returns secret-free counters for local fallback routing.
+func (h *AirlockHandler) LocalFallbackMetrics() LocalFallbackMetricsSnapshot {
+	if h == nil || h.core == nil {
+		return LocalFallbackMetricsSnapshot{}
+	}
+	return h.core.fallbackMetrics.snapshot()
+}
+
+// CloseIdleConnections closes any idle connections held by the loopback
+// local-fallback transport.
+func (h *AirlockHandler) CloseIdleConnections() {
+	if h != nil && h.core != nil {
+		h.core.closeIdleLocalConnections()
+	}
+}
+
 func buildSyntheticResponse(req *http.Request, status int, body []byte, headers map[string]string) *http.Response {
 	hdr := make(http.Header, len(headers))
 	for k, v := range headers {
@@ -908,6 +988,10 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if inspected.action == ActionBlock {
+		if inspected.resolved.FallbackLocal && h.core.localFallbackResolver != nil {
+			h.core.serveLocalFallbackHTTP(w, r, inspected)
+			return
+		}
 		h.core.emitAudit(inspected, 0, 0)
 		status, body, headers := h.core.buildBlockedResponse(inspected)
 		for k, v := range headers {

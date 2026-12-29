@@ -1014,6 +1014,28 @@ func New(options Options) (*Daemon, error) {
 		if snapshotter, ok := d.localModels.(localModelSnapshotProvider); ok {
 			d.localAiControl.SetLocalModelsSnapshotter(snapshotter.Snapshot)
 		}
+		if authProv, ok := d.localModels.(localmodels.BackendAuthProvider); ok {
+			d.localAiControl.SetLocalModelAuthResolver(authProv.LookupProbeAuth)
+		} else if specProv, ok := d.localModels.(localModelPiSpecProvider); ok {
+			d.localAiControl.SetLocalModelAuthResolver(func(model wire.LocalModel, baseURL string) (string, string, bool) {
+				normPi := localmodels.NormalizeLocalPiModel(model.PiModel)
+				if normPi == "" {
+					return "", "", false
+				}
+				spec, found := specProv.PiSpecForModel(normPi)
+				if !found || !sameLoopbackOrigin(spec.BaseURL, baseURL) {
+					return "", "", false
+				}
+				key := strings.TrimSpace(spec.APIKey)
+				if key == "" && strings.TrimSpace(spec.APIKeyFile) != "" {
+					key = readPrivateClassifierKeyFile(strings.TrimSpace(spec.APIKeyFile))
+				}
+				return strings.TrimSpace(spec.Model), key, true
+			})
+		}
+		if leaseGuard, ok := d.localModels.(localModelCheckedLeaseAcquirer); ok {
+			d.localAiControl.SetLocalModelLeaseAcquirer(leaseGuard.AcquireUseChecked)
+		}
 		if airlockSource, ok := d.modelSource.(airlockAwareModelSource); ok {
 			airlockSource.SetAirlockProvider(d.localAiControl)
 			d.localAiControl.SetOnAirlockPolicyChange(func() {
