@@ -19,7 +19,13 @@ function isExecutableFile(
     const resolved = realpathSync(candidate);
     const info = statSync(resolved);
     if (!info.isFile()) return null;
-    if (platform !== "win32" && (info.mode & 0o111) === 0) return null;
+    if (
+      process.platform !== "win32" &&
+      platform !== "win32" &&
+      (info.mode & 0o111) === 0
+    ) {
+      return null;
+    }
     return resolved;
   } catch {
     return null;

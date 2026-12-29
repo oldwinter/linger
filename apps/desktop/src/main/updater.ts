@@ -12,7 +12,6 @@ import {
   open,
   opendir,
   readdir,
-  rename,
   rm,
   rmdir,
   stat,
@@ -58,9 +57,12 @@ import {
   MAX_SYMLINK_HOPS,
   SHA256_HEX_RE,
   computeBundleTreeManifest,
+  fsRetryPlatform,
   manifestsMatch,
   readOnlyNoFollowFlags,
   readStagedBundleMetadata,
+  removeArchiveAfterExtract,
+  renameSwapEntry,
   sha256RegularFileNoFollow,
   verifyPosixOwnerAndMode,
   writeStagedBundleMetadataAtomically,
@@ -3726,7 +3728,7 @@ export class UpdaterModule implements Module {
               trackCheckPath,
             );
           } finally {
-            await rm(file, { force: true });
+            await removeArchiveAfterExtract(file, this.#rmOptions());
           }
           staged = {
             mode: "app-bundle",
@@ -5606,24 +5608,24 @@ export class UpdaterModule implements Module {
     let old = makeOldPath(backupDir);
     let untrackOld = this.#trackActivePath(old);
     try {
-      await rename(bundle, old);
+      await renameSwapEntry(bundle, old);
     } catch (error) {
       untrackOld();
       if (!fallbackBackupDir || !isPermissionDenied(error)) throw error;
       old = makeOldPath(fallbackBackupDir);
       untrackOld = this.#trackActivePath(old);
       try {
-        await rename(bundle, old);
+        await renameSwapEntry(bundle, old);
       } catch (fallbackError) {
         untrackOld();
         throw fallbackError;
       }
     }
     try {
-      await rename(stagedApp, bundle);
+      await renameSwapEntry(stagedApp, bundle);
     } catch (error) {
       try {
-        await rename(old, bundle);
+        await renameSwapEntry(old, bundle);
         untrackOld();
       } catch (restoreError) {
         this.#ctx?.log.error("update.swap_restore_failed", {
@@ -5732,7 +5734,7 @@ export class UpdaterModule implements Module {
   ): Promise<void> {
     return writeStagedMetadata({
       downloadDirectory: this.#options.downloadDirectory,
-      platform: this.#options.platform,
+      platform: fsRetryPlatform(this.#options.platform),
       staged,
       ...(staged.mode === "app-bundle"
         ? { targetBundle: this.#appBundle() }
@@ -5746,7 +5748,7 @@ export class UpdaterModule implements Module {
   #clearStagedMetadata(): Promise<void> {
     return clearStagedMetadata({
       downloadDirectory: this.#options.downloadDirectory,
-      platform: this.#options.platform,
+      platform: fsRetryPlatform(this.#options.platform),
     });
   }
 
@@ -5897,13 +5899,11 @@ export class UpdaterModule implements Module {
     }
   }
 
-  #rmOptions(recursive = false): {
-    readonly force: true;
-    readonly recursive?: true;
-    readonly maxRetries?: number;
-    readonly retryDelay?: number;
-  } {
-    return rmOptionsForPlatform(this.#options.platform, recursive);
+  #rmOptions(recursive = false): ReturnType<typeof rmOptionsForPlatform> {
+    return rmOptionsForPlatform(
+      fsRetryPlatform(this.#options.platform),
+      recursive,
+    );
   }
 
   async #isPreservablePartialDownload(

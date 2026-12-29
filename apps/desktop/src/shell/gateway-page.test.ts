@@ -1,10 +1,4 @@
-import {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -13,6 +7,10 @@ import {
   composeProject,
   instanceRoot,
 } from "@linger/local-installation/instance";
+import {
+  atomicPrivate,
+  privateDirectory,
+} from "@linger/local-installation/private-files";
 import { describe, expect, it, vi } from "vitest";
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
@@ -36,6 +34,29 @@ import { gatewayMessages } from "./gateway.messages.js";
 const shellDir = import.meta.dirname;
 const gatewayHtml = readFileSync(path.join(shellDir, "gateway.html"), "utf8");
 const messagesHtml = readFileSync(path.join(shellDir, "messages.html"), "utf8");
+
+async function writePrivateTestInstance(home: string): Promise<string> {
+  const instRoot = instanceRoot({ name: "desktop", home });
+  await privateDirectory(instRoot);
+  await privateDirectory(path.join(instRoot, "native", "processes"));
+  await atomicPrivate(
+    path.join(instRoot, "instance.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      name: "desktop",
+      mode: "source-native",
+      root: instRoot,
+      project: composeProject(instRoot, "desktop"),
+      origin: "http://localhost:3000",
+      port: 3000,
+      releaseDir: "/source",
+      computerConfig: path.join(instRoot, "computer", "config.json"),
+      computerExecutable: "linger-computer",
+    }),
+  );
+  await atomicPrivate(path.join(instRoot, "native.env"), "");
+  return instRoot;
+}
 
 interface FakeElement {
   id: string;
@@ -1641,28 +1662,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "linger-gw-page-p1-2-"));
     try {
       const home = path.join(tmpRoot, "home");
-      const instRoot = instanceRoot({ name: "desktop", home });
-      mkdirSync(path.join(instRoot, "native", "processes"), {
-        recursive: true,
-        mode: 0o700,
-      });
-      writeFileSync(
-        path.join(instRoot, "instance.json"),
-        JSON.stringify({
-          schemaVersion: 1,
-          name: "desktop",
-          mode: "source-native",
-          root: instRoot,
-          project: composeProject(instRoot, "desktop"),
-          origin: "http://localhost:3000",
-          port: 3000,
-          releaseDir: "/source",
-          computerConfig: path.join(instRoot, "computer", "config.json"),
-          computerExecutable: "linger-computer",
-        }),
-        { mode: 0o600 },
-      );
-      writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+      const instRoot = await writePrivateTestInstance(home);
 
       let reportedRssKb = 350 * 1024;
       const resourceManager = new ResourceManagerBridge({
@@ -1717,10 +1717,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       // 2. Dynamically truncate teamhub.json to 0 bytes AND drop RSS to 0, then click Refresh.
       // Even while cached gatewayMode still holds cold-boot 6 / 720 MiB and rss === 0,
       // both resources panel and topbar capsule MUST recompute to 5 stopped + 1 unknown (600 MB)!
-      writeFileSync(
+      await atomicPrivate(
         path.join(instRoot, "native", "processes", "teamhub.json"),
         "",
-        { mode: 0o600 },
       );
       reportedRssKb = 0;
 
@@ -1890,28 +1889,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     let delayedAPromise: Promise<unknown> | undefined;
     try {
       const home = path.join(tmpRoot, "home");
-      const instRoot = instanceRoot({ name: "desktop", home });
-      mkdirSync(path.join(instRoot, "native", "processes"), {
-        recursive: true,
-        mode: 0o700,
-      });
-      writeFileSync(
-        path.join(instRoot, "instance.json"),
-        JSON.stringify({
-          schemaVersion: 1,
-          name: "desktop",
-          mode: "source-native",
-          root: instRoot,
-          project: composeProject(instRoot, "desktop"),
-          origin: "http://localhost:3000",
-          port: 3000,
-          releaseDir: "/source",
-          computerConfig: path.join(instRoot, "computer", "config.json"),
-          computerExecutable: "linger-computer",
-        }),
-        { mode: 0o600 },
-      );
-      writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+      const instRoot = await writePrivateTestInstance(home);
 
       let reportedRssKb = 350 * 1024;
       const realBridge = new ResourceManagerBridge({
@@ -2040,10 +2018,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       expect(callCount).toBe(2);
 
       // 3. Truncate teamhub.json to 0 bytes & drop RSS to 0 -> click Refresh (snapshot B, call #3).
-      writeFileSync(
+      await atomicPrivate(
         path.join(instRoot, "native", "processes", "teamhub.json"),
         "",
-        { mode: 0o600 },
       );
       reportedRssKb = 0;
       await mounted.byId.get("btn-refresh-resources")!.dispatch("click");
@@ -2118,28 +2095,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
     );
     try {
       const home = path.join(tmpRoot, "home");
-      const instRoot = instanceRoot({ name: "desktop", home });
-      mkdirSync(path.join(instRoot, "native", "processes"), {
-        recursive: true,
-        mode: 0o700,
-      });
-      writeFileSync(
-        path.join(instRoot, "instance.json"),
-        JSON.stringify({
-          schemaVersion: 1,
-          name: "desktop",
-          mode: "source-native",
-          root: instRoot,
-          project: composeProject(instRoot, "desktop"),
-          origin: "http://localhost:3000",
-          port: 3000,
-          releaseDir: "/source",
-          computerConfig: path.join(instRoot, "computer", "config.json"),
-          computerExecutable: "linger-computer",
-        }),
-        { mode: 0o600 },
-      );
-      writeFileSync(path.join(instRoot, "native.env"), "", { mode: 0o600 });
+      const instRoot = await writePrivateTestInstance(home);
 
       const realBridge = new ResourceManagerBridge({
         requestDaemon: async () => ({ status: 200, body: {} }),
@@ -2233,10 +2189,9 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
 
       // 3. Truncate teamhub.json to 0 bytes and run DIRECT controller refreshResourceState()
       // (bypassing IPC!) -> controller advances resourceSnapshotSeq and broadcasts state!
-      writeFileSync(
+      await atomicPrivate(
         path.join(instRoot, "native", "processes", "teamhub.json"),
         "",
-        { mode: 0o600 },
       );
       const refreshedState = await ctrl.refreshResourceState();
       expect(refreshedState.stoppedServicesCount).toBe(5);

@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -20,6 +20,7 @@ import {
   extractPayloadArchive,
   normalizeSafeRelativePath,
 } from "../../packaging/win/extract-payload.mjs";
+import { runPython3 } from "./test-python-helper.js";
 
 // makensis runs only in the Windows packaging; these check how its script
 // stops Linger before files are replaced or removed.
@@ -148,17 +149,13 @@ it("extract-payload.mjs unpacks real solid --long=27 .tar.zst with PAX long path
       path.dirname(fileURLToPath(import.meta.url)),
       "../../packaging",
     );
-    execFileSync(
-      "python3",
-      [
-        "-c",
-        "import sys; sys.path.insert(0, sys.argv[1]); import archive; archive.tar_zst(sys.argv[2], '.', sys.argv[3], exclude=('resources/runtime/bin/node.exe',))",
-        archivePyDir,
-        stage,
-        payloadPath,
-      ],
-      { stdio: "pipe" },
-    );
+    runPython3([
+      "-c",
+      "import sys; sys.path.insert(0, sys.argv[1]); import archive; archive.tar_zst(sys.argv[2], '.', sys.argv[3], exclude=('resources/runtime/bin/node.exe',))",
+      archivePyDir,
+      stage,
+      payloadPath,
+    ]);
 
     const payloadBytes = readFileSync(payloadPath);
     const digest = createHash("sha256").update(payloadBytes).digest("hex");

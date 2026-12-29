@@ -2359,7 +2359,7 @@ describe("UpdaterModule with Windows archive self-update", () => {
       );
       expect(existsSync(stagedExe)).toBe(true);
       expect(readFileSync(stagedExe, "utf8")).toBe("MZ-real-zip-linger");
-      expect(readdirSync(downloads)).toEqual([]);
+      expect(readdirSync(downloads)).toEqual([STAGED_METADATA_FILE]);
 
       await updater.install();
       expect(quits()).toBe(1);
@@ -2506,6 +2506,7 @@ describe("UpdaterModule deferred startup cleanup", () => {
         writeValidMacApp(app, readFileSync(archive));
       },
       verifyMacAppSignature: async () => {},
+      verifyWindowsAppSignature: async () => {},
       ...options,
     });
     const host = testHost([stubModule("Config"), runtime, updater], {
@@ -6576,10 +6577,14 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       fetch: async (url, init) => {
         if (!url.pathname.endsWith(".tar.gz")) return feed.fetch(url);
         expect(new Headers(init?.headers).get("range")).toBe("bytes=20-");
+        let step = 0;
         const stream = new ReadableStream<Uint8Array>({
-          async start(controller) {
-            controller.enqueue(payload.subarray(20, 40));
-            await new Promise((resolve) => setTimeout(resolve, 10));
+          pull(controller) {
+            if (step === 0) {
+              step = 1;
+              controller.enqueue(payload.subarray(20, 40));
+              return;
+            }
             // Tamper byte 0 in-place after the resume prefix hash was seeded
             // while keeping the exact file size intact.
             const fd = openSync(partPath, "r+");
@@ -8075,15 +8080,14 @@ describe("UpdaterModule persisted staged recovery & quit-time apply (WHI-1900)",
       logDirectory: first.logs,
       install: { kind: "app-bundle", appBundle: first.bundle },
     });
+    const ready = { kind: "ready", version: "0.17.0" } as const;
     await relaunched.host.start();
-    expect(relaunched.updater.state()).toEqual({
-      kind: "ready",
-      version: "0.17.0",
-    });
-
+    expect(relaunched.updater.state()).toEqual(ready);
     await relaunched.updater.check();
     expect(requested).toContain(`${RELEASES}/download/v0.17.0/${file}`);
+    expect(relaunched.updater.state()).toEqual(ready);
     await relaunched.updater.install();
+    expect(relaunched.restarts()).toBe(1);
     expect(readFileSync(path.join(first.bundle, "version"), "utf8")).toBe(
       rebuiltBody.toString(),
     );

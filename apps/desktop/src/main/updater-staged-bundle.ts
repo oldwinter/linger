@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, type Stats } from "node:fs";
+import { constants as fsConstants, type RmOptions, type Stats } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
+
+import { renameRetrying } from "@linger/local-installation/fs-retry";
 
 import { UpdateError } from "./update-download.js";
 import { isValidVersion } from "./update-manifest.js";
@@ -426,9 +428,16 @@ export async function writeStagedBundleMetadataAtomically(
     if (process.platform !== "win32") {
       await fsPromises.chmod(tmp, 0o600);
     }
-    await fsPromises.rename(tmp, target);
+    await renameRetrying(tmp, target);
   } catch (error) {
-    await fsPromises.rm(tmp, { force: true }).catch(() => undefined);
+    await fsPromises
+      .rm(tmp, {
+        force: true,
+        ...(process.platform === "win32"
+          ? { maxRetries: 10, retryDelay: 200 }
+          : {}),
+      })
+      .catch(() => undefined);
     throw error;
   }
 }
@@ -499,4 +508,99 @@ export async function readStagedBundleMetadata(
     file: record.file,
     treeManifest,
   };
+}
+
+const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EBUSY", "EPERM"]);
+
+export function fsRetryPlatform(targetPlatform: string): NodeJS.Platform {
+  return process.platform === "win32"
+    ? "win32"
+    : (targetPlatform as NodeJS.Platform);
+}
+
+export async function renameSwapEntry(
+  from: string,
+  to: string,
+  options?: {
+    readonly platform?: NodeJS.Platform;
+    readonly maxAttempts?: number;
+    readonly rename?: (oldPath: string, newPath: string) => Promise<void>;
+    readonly sleep?: (ms: number) => Promise<void>;
+  },
+): Promise<void> {
+  const move = options?.rename ?? fsPromises.rename;
+  const platform = options?.platform ?? process.platform;
+  if (platform !== "win32") {
+    await move(from, to);
+    return;
+  }
+  const maxAttempts = options?.maxAttempts ?? 10;
+  const sleep =
+    options?.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await move(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (
+        !code ||
+        !WINDOWS_TRANSIENT_LOCK_CODES.has(code) ||
+        attempt >= maxAttempts
+      ) {
+        throw error;
+      }
+      await sleep(Math.min(20 * attempt, 200));
+    }
+  }
+}
+
+/**
+ * Removes an extracted archive file after unpacking using one single bounded
+ * retry loop on Windows (`EBUSY`/`EPERM`). Disables inner `fs.rm` retries
+ * (`maxRetries: 0`) so caller-supplied Windows `rmOptions` never multiply with
+ * the outer loop, ignores `ENOENT`, and rethrows permanent errors (`EIO`)
+ * immediately so extraction fails closed.
+ */
+export async function removeArchiveAfterExtract(
+  filePath: string,
+  rmOptions: RmOptions,
+  options?: {
+    readonly platform?: NodeJS.Platform;
+    readonly maxAttempts?: number;
+    readonly remove?: (target: string, opts: RmOptions) => Promise<void>;
+    readonly sleep?: (ms: number) => Promise<void>;
+  },
+): Promise<void> {
+  const remove = options?.remove ?? fsPromises.rm;
+  const platform = options?.platform ?? process.platform;
+  const maxAttempts = platform === "win32" ? (options?.maxAttempts ?? 10) : 1;
+  const sleep =
+    options?.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const effectiveOptions: RmOptions = {
+    ...rmOptions,
+    force: true,
+    maxRetries: 0,
+    retryDelay: 0,
+  };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await remove(filePath, effectiveOptions);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return;
+      if (
+        platform !== "win32" ||
+        !code ||
+        !WINDOWS_TRANSIENT_LOCK_CODES.has(code) ||
+        attempt >= maxAttempts
+      ) {
+        throw error;
+      }
+      await sleep(Math.min(20 * attempt, 200));
+    }
+  }
 }
