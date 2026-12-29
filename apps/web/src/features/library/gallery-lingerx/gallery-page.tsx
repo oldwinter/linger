@@ -214,27 +214,37 @@ interface DataRouterLocationLike {
         readonly hash: string;
         readonly pathname: string;
         readonly search: string;
+        readonly state?: unknown;
       };
       readonly state: string;
     };
   };
 }
 
-function hasPendingUnrelatedNavigation(
+function hasUnrelatedPendingNavigation(
   liveRouter: DataRouterLocationLike | null | undefined,
   renderedLocation: {
     readonly hash: string;
     readonly pathname: string;
     readonly search: string;
   },
+  pendingSelfStampNonce: string | null,
 ): boolean {
   if (!liveRouter) return false;
   const nav = liveRouter.state.navigation;
-  if (nav.state === "idle" || !nav.location) return false;
-  return (
-    nav.location.pathname !== renderedLocation.pathname ||
-    nav.historyAction === "POP"
-  );
+  if (nav.state === "idle") return false;
+  const navLoc = nav.location;
+  if (
+    navLoc !== undefined &&
+    pendingSelfStampNonce !== null &&
+    navLoc.pathname === renderedLocation.pathname &&
+    navLoc.search === renderedLocation.search &&
+    navLoc.hash === renderedLocation.hash &&
+    readLocationSearchOwnerStampNonce(navLoc.state) === pendingSelfStampNonce
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isLiveSelfStampOfCurrentLocation(
@@ -466,7 +476,9 @@ function ensureRouterFallbackCleanupSubscription(
       nextLoc.search !== prev.search ||
       nextLoc.hash !== prev.hash;
     if (!locationChanged) {
-      if (isPopOrAmbiguousShift(nextState.navigation, prev)) {
+      if (nextState.navigation.state === "idle") {
+        historyPositionDiverged = false;
+      } else if (isPopOrAmbiguousShift(nextState.navigation, prev)) {
         historyPositionDiverged = true;
       }
       return;
@@ -608,100 +620,60 @@ function withLocationSearchOwner(
   return Object.keys(base).length > 0 ? base : undefined;
 }
 
+interface LibraryGalleryDerivedState {
+  readonly accountId: string | undefined;
+  readonly activeWindow: Window | undefined;
+  readonly authScopeKey: string;
+  readonly canonicalUrlQuery: string;
+  readonly defaultOwnerFallbackScopeKey: object;
+  readonly effectiveUrlQuery: string;
+  readonly fallbackOwnerMap: Map<string, string> | null;
+  readonly filters: {
+    readonly hiddenOnly: boolean;
+    readonly origin: GalleryUrlState["origin"];
+    readonly query: string;
+    readonly roomId: string;
+  };
+  readonly hiddenOnly: boolean;
+  readonly instanceToken: object;
+  readonly isForeignUrlQuery: boolean;
+  readonly liveRouter: DataRouterLocationLike | null;
+  readonly navigationIdentity: string;
+  readonly origin: GalleryUrlState["origin"];
+  readonly ownerToStamp: GallerySearchOwner | null;
+  readonly pathSearchHash: string;
+  readonly queryClientId: string;
+  readonly roomId: string;
+  readonly searchOwnershipEntryKey: string;
+  readonly searchParams: URLSearchParams;
+  readonly setSearchParams: ReturnType<typeof useSearchParams>[1];
+  readonly sourceOwnerStampEntryKey: string;
+  readonly stateOwner: GallerySearchOwner | null;
+  readonly tenantId: string;
+}
+
 export function LibraryGalleryView({
   tenantId,
 }: {
   readonly tenantId: string;
 }) {
   const [instanceToken] = useState(() => ({}));
-  const [, bumpSupersededCheck] = useState(0);
   const dataRouterContext = useContext(UNSAFE_DataRouterContext);
+  const navigationContext = useContext(UNSAFE_NavigationContext);
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const accountId = identityQuery.data?.account.id;
   const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
-  const rawLiveRouter = dataRouterContext?.router ?? null;
-  const [syncedRouter, setSyncedRouter] = useState<object | null>(() =>
-    rawLiveRouter !== null &&
-    !isLiveRouterLocationSuperseded(rawLiveRouter, location, instanceToken)
-      ? rawLiveRouter
-      : null,
-  );
-  if (
-    rawLiveRouter !== syncedRouter &&
-    rawLiveRouter !== null &&
-    !isLiveRouterLocationSuperseded(rawLiveRouter, location, instanceToken)
-  ) {
-    setSyncedRouter(rawLiveRouter);
-  }
-  const liveRouter = rawLiveRouter === syncedRouter ? rawLiveRouter : null;
-  const handleSupersededInteraction = useCallback(() => {
-    bumpSupersededCheck((tick) => tick + 1);
-  }, []);
-
-  if (isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)) {
-    return null;
-  }
-
-  return (
-    <LibraryGalleryViewContent
-      accountId={accountId}
-      authScopeKey={authScopeKey}
-      instanceToken={instanceToken}
-      liveRouter={liveRouter}
-      onSupersededInteraction={handleSupersededInteraction}
-      tenantId={tenantId}
-    />
-  );
-}
-
-function useLibraryGalleryController({
-  accountId,
-  authScopeKey,
-  instanceToken,
-  liveRouter,
-  onSupersededInteraction,
-  tenantId,
-}: {
-  readonly accountId: string | undefined;
-  readonly authScopeKey: string;
-  readonly instanceToken: object;
-  readonly liveRouter: DataRouterLocationLike | null;
-  readonly onSupersededInteraction: () => void;
-  readonly tenantId: string;
-}) {
-  const t = useT();
-  const dataRouterContext = useContext(UNSAFE_DataRouterContext);
-  const navigationContext = useContext(UNSAFE_NavigationContext);
-  const location = useLocation();
-  const navigationType = useNavigationType();
-  const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const { client } = useTeamHubRuntime();
-  const queryClient = useQueryClient();
+  const liveRouter = dataRouterContext?.router ?? null;
   const routerScopeKey: object =
     dataRouterContext?.router ?? navigationContext.navigator;
   const activeWindow =
     dataRouterContext?.router.window ??
     (typeof window !== "undefined" ? window : undefined);
-  const clientId = getObjectIdentity(client);
   const queryClientId = getQueryClientInstanceId(queryClient);
-  const sessionKey = `${authScopeKey}::c${clientId}::q${queryClientId}`;
-  const bridgedOriginScopeKey = getBridgedUnresolvedOriginScopeKey(
-    queryClient,
-    tenantId,
-    authScopeKey,
-  );
-  const bridgedOriginSessionKey =
-    bridgedOriginScopeKey !== null
-      ? `${bridgedOriginScopeKey}::c${clientId}::q${queryClientId}`
-      : null;
-  const isCurrentSessionClearing = useGalleryClearPending(
-    queryClient,
-    authScopeKey,
-  );
 
   // URL search params are the single source of truth for origin, room, q, and hidden.
   const urlState = useMemo(
@@ -738,10 +710,6 @@ function useLibraryGalleryController({
     liveRouter,
     location,
     instanceToken,
-  );
-  const isPendingUnrelatedNavigation = hasPendingUnrelatedNavigation(
-    liveRouter,
-    location,
   );
   const liveSelfStampOwner =
     canonicalUrlQuery && isLiveSelfStampMatch && liveRouter !== null
@@ -803,12 +771,137 @@ function useLibraryGalleryController({
   const effectiveUrlQuery =
     isForeignUrlQuery || isSupersededLocation ? "" : canonicalUrlQuery;
 
+  const filters = useMemo(
+    () => ({
+      hiddenOnly,
+      origin,
+      query: effectiveUrlQuery,
+      roomId,
+    }),
+    [effectiveUrlQuery, hiddenOnly, origin, roomId],
+  );
+
+  // Live supersession gate on EVERY render (including initial mount and keyed
+  // remount) so superseded trees never claim fallback ownership or fire gallery GETs.
+  if (isSupersededLocation) {
+    return null;
+  }
+
+  return (
+    <LibraryGalleryQueryHost
+      accountId={accountId}
+      activeWindow={activeWindow}
+      authScopeKey={authScopeKey}
+      canonicalUrlQuery={canonicalUrlQuery}
+      defaultOwnerFallbackScopeKey={defaultOwnerFallbackScopeKey}
+      effectiveUrlQuery={effectiveUrlQuery}
+      fallbackOwnerMap={fallbackOwnerMap}
+      filters={filters}
+      hiddenOnly={hiddenOnly}
+      instanceToken={instanceToken}
+      isForeignUrlQuery={isForeignUrlQuery}
+      liveRouter={liveRouter}
+      navigationIdentity={navigationIdentity}
+      origin={origin}
+      ownerToStamp={ownerToStamp}
+      pathSearchHash={pathSearchHash}
+      queryClientId={queryClientId}
+      roomId={roomId}
+      searchOwnershipEntryKey={searchOwnershipEntryKey}
+      searchParams={searchParams}
+      setSearchParams={setSearchParams}
+      sourceOwnerStampEntryKey={sourceOwnerStampEntryKey}
+      stateOwner={stateOwner}
+      tenantId={tenantId}
+    />
+  );
+}
+
+// Stateless query-bearing host sitting strictly above child UI state so
+// independent child rerenders (dialog/lightbox/draft state) never re-invoke
+// useLibraryGallery with altered filters during a superseded frame.
+function LibraryGalleryQueryHost(props: LibraryGalleryDerivedState) {
+  const location = useLocation();
+  const gallery = useLibraryGallery(props.tenantId, props.filters);
+  if (
+    isLiveRouterLocationSuperseded(
+      props.liveRouter,
+      location,
+      props.instanceToken,
+    )
+  ) {
+    return null;
+  }
+  return <LibraryGalleryViewContent {...props} gallery={gallery} />;
+}
+
+function useLibraryGalleryController({
+  accountId,
+  activeWindow,
+  authScopeKey,
+  canonicalUrlQuery,
+  defaultOwnerFallbackScopeKey,
+  effectiveUrlQuery,
+  fallbackOwnerMap,
+  gallery,
+  hiddenOnly,
+  instanceToken,
+  isForeignUrlQuery,
+  liveRouter,
+  navigationIdentity,
+  origin,
+  ownerToStamp,
+  pathSearchHash,
+  queryClientId,
+  roomId,
+  searchOwnershipEntryKey,
+  searchParams,
+  setSearchParams,
+  sourceOwnerStampEntryKey,
+  stateOwner,
+  tenantId,
+}: LibraryGalleryDerivedState & {
+  readonly gallery: ReturnType<typeof useLibraryGallery>;
+}) {
+  const t = useT();
+  const dataRouterContext = useContext(UNSAFE_DataRouterContext);
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const navigate = useNavigate();
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const clientId = getObjectIdentity(client);
+  const sessionKey = `${authScopeKey}::c${clientId}::q${queryClientId}`;
+  const bridgedOriginScopeKey = getBridgedUnresolvedOriginScopeKey(
+    queryClient,
+    tenantId,
+    authScopeKey,
+  );
+  const bridgedOriginSessionKey =
+    bridgedOriginScopeKey !== null
+      ? `${bridgedOriginScopeKey}::c${clientId}::q${queryClientId}`
+      : null;
+  const isCurrentSessionClearing = useGalleryClearPending(
+    queryClient,
+    authScopeKey,
+  );
+  const isSupersededLocation = isLiveRouterLocationSuperseded(
+    liveRouter,
+    location,
+    instanceToken,
+  );
+  const pendingSelfStamp = pendingSelfOwnerStamps.get(instanceToken) ?? null;
+  const isPendingUnrelatedNavigation = hasUnrelatedPendingNavigation(
+    liveRouter,
+    location,
+    pendingSelfStamp?.nonce ?? null,
+  );
+
   // Draft search input preserves typed text across cold unresolved -> first
   // resolved hydration and nonce-matched self-triggered owner stamps, and
   // synchronously resets on ANY external navigation identity change (including
   // Back between identical consecutive URLs or origin/room Back with unchanged `q`).
   const incomingStampNonce = readLocationSearchOwnerStampNonce(location.state);
-  const pendingSelfStamp = pendingSelfOwnerStamps.get(instanceToken) ?? null;
   const isSelfOwnerStampTransition =
     pendingSelfStamp !== null &&
     incomingStampNonce !== null &&
@@ -1030,7 +1123,6 @@ function useLibraryGalleryController({
   const updateUrlState = useCallback(
     (patch: Partial<GalleryUrlState>) => {
       if (isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)) {
-        onSupersededInteraction();
         return;
       }
       const effectivePatch: Partial<GalleryUrlState> =
@@ -1070,7 +1162,6 @@ function useLibraryGalleryController({
       isForeignUrlQuery,
       liveRouter,
       location,
-      onSupersededInteraction,
       queryClientId,
       searchParams,
       setSearchParams,
@@ -1168,7 +1259,11 @@ function useLibraryGalleryController({
     if (
       isLiveRouterLocationSuperseded(liveRouter, location) ||
       isPendingUnrelatedNavigation ||
-      hasPendingUnrelatedNavigation(liveRouter, location) ||
+      hasUnrelatedPendingNavigation(
+        liveRouter,
+        location,
+        pendingSelfOwnerStamps.get(instanceToken)?.nonce ?? null,
+      ) ||
       fallbackOwnerMap === null ||
       stampOwnerAuthScopeKey === null ||
       stampOwnerClientInstanceId === null ||
@@ -1259,7 +1354,11 @@ function useLibraryGalleryController({
       isForeignUrlQuery &&
       !isLiveRouterLocationSuperseded(liveRouter, location, instanceToken) &&
       !isPendingUnrelatedNavigation &&
-      !hasPendingUnrelatedNavigation(liveRouter, location)
+      !hasUnrelatedPendingNavigation(
+        liveRouter,
+        location,
+        pendingSelfOwnerStamps.get(instanceToken)?.nonce ?? null,
+      )
     ) {
       if (fallbackOwnerMap !== null) {
         pendingForeignSearchClears.set(instanceToken, {
@@ -1316,7 +1415,15 @@ function useLibraryGalleryController({
     searchDebounceTimerRef.current = window.setTimeout(() => {
       searchDebounceTimerRef.current = null;
       if (scopeEpochRef.current !== scheduledScopeEpoch) return;
-      if (hasPendingUnrelatedNavigation(liveRouter, scheduledLocation)) return;
+      if (
+        hasUnrelatedPendingNavigation(
+          liveRouter,
+          scheduledLocation,
+          pendingSelfOwnerStamps.get(instanceToken)?.nonce ?? null,
+        )
+      ) {
+        return;
+      }
       latestUpdateUrlStateRef.current({ query: canonicalDraftQuery });
     }, SEARCH_DEBOUNCE_MS);
     return () => {
@@ -1326,6 +1433,7 @@ function useLibraryGalleryController({
     authScopeKey,
     clearPendingSearchTimer,
     effectiveUrlQuery,
+    instanceToken,
     isPendingUnrelatedNavigation,
     isSupersededLocation,
     liveRouter,
@@ -1340,7 +1448,6 @@ function useLibraryGalleryController({
   const handleSearchChange = useCallback(
     (nextValue: string) => {
       if (isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)) {
-        onSupersededInteraction();
         return;
       }
       setSearchDraftState({
@@ -1359,7 +1466,6 @@ function useLibraryGalleryController({
       liveRouter,
       location,
       navigationIdentity,
-      onSupersededInteraction,
       queryClientId,
       tenantId,
     ],
@@ -1386,16 +1492,6 @@ function useLibraryGalleryController({
     updateUrlState,
   ]);
 
-  const filters = useMemo(
-    () => ({
-      hiddenOnly,
-      origin,
-      query: effectiveUrlQuery,
-      roomId,
-    }),
-    [effectiveUrlQuery, hiddenOnly, origin, roomId],
-  );
-
   const {
     clearMutation,
     hiddenCount,
@@ -1408,7 +1504,7 @@ function useLibraryGalleryController({
     restoreMutation,
     rooms,
     totalCount,
-  } = useLibraryGallery(tenantId, filters);
+  } = gallery;
 
   const lightboxIndex = useMemo(() => {
     if (!lightboxVersionId) return -1;
@@ -1495,7 +1591,19 @@ function useLibraryGalleryController({
         });
         if (!isStillActiveScope()) return;
         showToast({ message: t(m.restoredToast), tone: "success" });
-        if (wasLastHiddenItem && activeHiddenOnlyRef.current) {
+        if (
+          wasLastHiddenItem &&
+          activeHiddenOnlyRef.current &&
+          !hasUnrelatedPendingNavigation(
+            liveRouter,
+            {
+              hash: location.hash,
+              pathname: location.pathname,
+              search: location.search,
+            },
+            pendingSelfOwnerStamps.get(instanceToken)?.nonce ?? null,
+          )
+        ) {
           setLightboxVersionId(null);
           latestUpdateUrlStateRef.current({ hiddenOnly: false });
         }
@@ -1525,8 +1633,13 @@ function useLibraryGalleryController({
       bridgedOriginSessionKey,
       hiddenCount,
       hiddenOnly,
+      instanceToken,
       items,
       lightboxVersionId,
+      liveRouter,
+      location.hash,
+      location.pathname,
+      location.search,
       query.hasNextPage,
       queryClient,
       restoreMutation,
@@ -1582,7 +1695,18 @@ function useLibraryGalleryController({
                 : t(m.restoreAllEmptyToast),
             tone: "success",
           });
-          if (activeHiddenOnlyRef.current) {
+          if (
+            activeHiddenOnlyRef.current &&
+            !hasUnrelatedPendingNavigation(
+              liveRouter,
+              {
+                hash: location.hash,
+                pathname: location.pathname,
+                search: location.search,
+              },
+              pendingSelfOwnerStamps.get(instanceToken)?.nonce ?? null,
+            )
+          ) {
             setLightboxVersionId(null);
             latestUpdateUrlStateRef.current({ hiddenOnly: false });
           }
@@ -1599,6 +1723,11 @@ function useLibraryGalleryController({
       });
   }, [
     bridgedOriginSessionKey,
+    instanceToken,
+    liveRouter,
+    location.hash,
+    location.pathname,
+    location.search,
     queryClient,
     restoreAllMutation,
     sessionKey,
@@ -2009,6 +2138,7 @@ function useLibraryGalleryController({
     isHiddenCountStale,
     isRefreshError,
     isRestoringAll,
+    isSupersededLocation,
     items,
     lightboxIndex,
     origin,
@@ -2280,6 +2410,7 @@ function LibraryGalleryViewContent(
     handleRestoreItem,
     hasActiveFilters,
     hiddenOnly,
+    isSupersededLocation,
     items,
     origin,
     query,
@@ -2290,6 +2421,10 @@ function LibraryGalleryViewContent(
     t,
     updateUrlState,
   } = controller;
+
+  if (isSupersededLocation) {
+    return null;
+  }
 
   return (
     <section
