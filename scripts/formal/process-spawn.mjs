@@ -13,6 +13,8 @@ export const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 // that perform unquoted %~1 expansion inside IF (...) blocks.
 const WINDOWS_BATCH_METACHAR_PATTERN = /["%!&|<>^`]/;
 const WINDOWS_BATCH_SAFE_BARE_PATTERN = /^[A-Za-z0-9_./\\:@+-]+$/;
+const WINDOWS_BATCH_SAFE_BARE_EXE_PATTERN =
+  /^(?:[A-Za-z]:\\)?[A-Za-z0-9_.\\-]+$/;
 const WINDOWS_BATCH_EXTENSION_PATTERN = /\.(?:cmd|bat)$/i;
 const WINDOWS_CMD_BASENAME_PATTERN = /^cmd\.exe$/i;
 const PNPM_JS_BASENAME_PATTERN = /^pnpm\.(?:c|m)?js$/i;
@@ -73,8 +75,10 @@ function isStrictPosixAbsolutePath(value) {
   return !segments.includes("..") && !segments.includes(".");
 }
 
-function isStrictAbsoluteEntrypointPath(value) {
-  return isStrictWindowsAbsolutePath(value) || isStrictPosixAbsolutePath(value);
+function isStrictAbsoluteEntrypointPath(value, platform = process.platform) {
+  return platform === "win32"
+    ? isStrictWindowsAbsolutePath(value)
+    : isStrictPosixAbsolutePath(value);
 }
 
 function resolveWindowsSystemRoot(env = process.env) {
@@ -113,10 +117,18 @@ export function isWindowsBatchFile(executable) {
 
 export function resolvePnpmJsEntrypoint(env = process.env, fileCheck) {
   const npmExecPath = readEnvCaseInsensitive(env, "npm_execpath")?.trim();
-  if (!isStrictAbsoluteEntrypointPath(npmExecPath)) {
+  const platform =
+    fileCheck &&
+    typeof fileCheck === "object" &&
+    typeof fileCheck.platform === "string"
+      ? fileCheck.platform
+      : process.platform;
+  if (!isStrictAbsoluteEntrypointPath(npmExecPath, platform)) {
     return undefined;
   }
-  const baseName = path.win32.basename(npmExecPath);
+  const baseName = (platform === "win32" ? path.win32 : path.posix).basename(
+    npmExecPath,
+  );
   if (!PNPM_JS_BASENAME_PATTERN.test(baseName)) {
     return undefined;
   }
@@ -154,10 +166,10 @@ export function quoteWindowsBatchToken(token, labelOrOptions = "argument") {
   if (token.length === 0) {
     return '""';
   }
-  if (
-    !(isExecutable && /^[@:]/.test(token)) &&
-    WINDOWS_BATCH_SAFE_BARE_PATTERN.test(token)
-  ) {
+  const safeBarePattern = isExecutable
+    ? WINDOWS_BATCH_SAFE_BARE_EXE_PATTERN
+    : WINDOWS_BATCH_SAFE_BARE_PATTERN;
+  if (safeBarePattern.test(token)) {
     return token;
   }
   const escaped = token.replace(/(\\*)$/, "$1$1");
@@ -186,7 +198,7 @@ export function resolveWindowsTaskkill(env = process.env) {
 export function computeWin32KillFallbackMs(timeoutMs) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return 0;
   if (timeoutMs <= 1_000) {
-    return Math.min(250, Math.max(80, Math.floor(timeoutMs * 0.75)));
+    return Math.min(250, Math.max(100, Math.floor(timeoutMs)));
   }
   return Math.min(2_000, Math.max(250, Math.floor(timeoutMs / 20)));
 }
@@ -234,7 +246,11 @@ export function resolveFormalCommandLaunch(
     const normalizedLower = rawExecutable.trim().toLowerCase();
     let batchTarget;
     if (normalizedLower === "pnpm" || normalizedLower === "pnpm.cmd") {
-      const pnpmJs = resolvePnpmJsEntrypoint(env, { statSync, existsSync });
+      const pnpmJs = resolvePnpmJsEntrypoint(env, {
+        statSync,
+        existsSync,
+        platform,
+      });
       if (pnpmJs) {
         return {
           command: execPath,
@@ -343,20 +359,23 @@ export function terminateProcessTree(
     const cleanupKiller = (terminateIfRunning) => {
       if (killerCleaned) return;
       killerCleaned = true;
-      destroyChildStreams(killer);
+      const activeKiller = killer;
+      killer = undefined;
+      if (!activeKiller) return;
+      destroyChildStreams(activeKiller);
       if (
         terminateIfRunning &&
         !killerExited &&
-        killer?.exitCode == null &&
-        killer?.signalCode == null
+        activeKiller.exitCode == null &&
+        activeKiller.signalCode == null
       ) {
         try {
-          killer?.kill?.("SIGKILL");
+          activeKiller.kill?.("SIGKILL");
         } catch {
           // Ignore kill failures when the taskkill helper has already exited.
         }
       }
-      killer?.unref?.();
+      activeKiller.unref?.();
     };
 
     const complete = (triggerFallback, terminateKiller) => {
@@ -416,6 +435,9 @@ export function terminateProcessTree(
           isEnoentError(err)
         ) {
           attemptAbandoned = true;
+          if (killer === attemptKiller) {
+            killer = undefined;
+          }
           destroyChildStreams(attemptKiller);
           attemptKiller.unref?.();
           launchTaskkill("taskkill", false);

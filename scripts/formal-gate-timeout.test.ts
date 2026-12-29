@@ -85,6 +85,7 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
       const started = Date.now();
       const result = await spawnFormalProcess(["node", "-e", parentScript], {
         platform: "win32",
+        env: { SystemRoot: "C:\\Windows" },
         execPath: process.execPath,
         timeoutMs: 150,
         spawnImpl: (
@@ -179,7 +180,10 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
 
       const result = await spawnFormalProcess(["pnpm", "--version"], {
         platform: "win32",
-        env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+        env: {
+          ComSpec: "C:\\Windows\\System32\\cmd.exe",
+          SystemRoot: "C:\\Windows",
+        },
         timeoutMs: 40,
         spawnImpl: (command: string) => {
           if (command === SYSTEM32_TASKKILL || command === "taskkill") {
@@ -240,6 +244,7 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
         "});",
         `const result = await spawnFormalProcess(["node", "-e", "0"], {`,
         `  platform: ${JSON.stringify(scenario.platform)},`,
+        '  env: { SystemRoot: "C:\\\\Windows" },',
         "  timeoutMs: 80,",
         "  spawnImpl: (cmd) => {",
         '    if (cmd === "C:\\\\Windows\\\\System32\\\\taskkill.exe" || cmd === "taskkill") {',
@@ -287,7 +292,10 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
       const started = Date.now();
       const result = await spawnFormalProcess(["pnpm", "--version"], {
         platform: "win32",
-        env: { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+        env: {
+          ComSpec: "C:\\Windows\\System32\\cmd.exe",
+          SystemRoot: "C:\\Windows",
+        },
         timeoutMs: 150,
         spawnImpl: (command: string) => {
           if (command === SYSTEM32_TASKKILL) {
@@ -331,6 +339,7 @@ describe("formal process-spawn timeout ordering and standalone settlement", () =
 
       const cancel = terminateProcessTree(new FakeChild(55556), {
         platform: "win32",
+        env: { SystemRoot: "C:\\Windows" },
         killFallbackMs: 2_000,
         spawnImpl: () => {
           const realHelper = spawn(
@@ -401,9 +410,9 @@ describe("formal process-spawn security hardening (PR #3165)", () => {
     );
   });
 
-  it("rejects relative, UNC, traversal, trailing-separator, and NTFS ADS npm_execpath values", () => {
+  it("enforces platform-specific strict absolute npm_execpath rules and rejects relative, UNC, traversal, trailing-separator, and ADS values", () => {
     const alwaysFile = () => ({ isFile: () => true });
-    const rejectedPaths = [
+    const win32RejectedPaths = [
       "pnpm.cjs",
       "./pnpm.cjs",
       "\\\\attacker\\share\\pnpm.cjs",
@@ -412,29 +421,71 @@ describe("formal process-spawn security hardening (PR #3165)", () => {
       "C:\\dir\\pnpm.cjs\\",
       "C:\\dir\\pnpm.cjs/",
       "C:\\dir\\pnpm.cjs:stream",
+      "/evil/pnpm.cjs",
+      "/dir:ads/pnpm.cjs",
+    ];
+    for (const candidate of win32RejectedPaths) {
+      expect(
+        resolvePnpmJsEntrypoint(
+          { npm_execpath: candidate },
+          { statSync: alwaysFile, platform: "win32" },
+        ),
+        `win32:${candidate}`,
+      ).toBeUndefined();
+    }
+
+    const posixRejectedPaths = [
+      "pnpm.cjs",
+      "./pnpm.cjs",
+      "//attacker/share/pnpm.cjs",
       "/tmp/../evil/pnpm.cjs",
       "/tmp/pnpm.cjs/",
       "/tmp/bad\\pnpm.cjs",
+      "C:\\tools\\pnpm.cjs",
     ];
-    for (const candidate of rejectedPaths) {
+    for (const candidate of posixRejectedPaths) {
       expect(
-        resolvePnpmJsEntrypoint({ npm_execpath: candidate }, alwaysFile),
-        candidate,
+        resolvePnpmJsEntrypoint(
+          { npm_execpath: candidate },
+          { statSync: alwaysFile, platform: "linux" },
+        ),
+        `linux:${candidate}`,
       ).toBeUndefined();
     }
 
     expect(
       resolvePnpmJsEntrypoint(
-        { npm_execpath: "C:\\Users\\ci\\pnpm\\dist\\pnpm.cjs" },
-        alwaysFile,
+        { npm_execpath: "C:\\tools\\pnpm.cjs" },
+        { statSync: alwaysFile, platform: "win32" },
       ),
-    ).toBe("C:\\Users\\ci\\pnpm\\dist\\pnpm.cjs");
+    ).toBe("C:\\tools\\pnpm.cjs");
     expect(
       resolvePnpmJsEntrypoint(
-        { npm_execpath: "/opt/pnpm/dist/pnpm.mjs" },
-        alwaysFile,
+        { npm_execpath: "/opt/homebrew/pnpm.cjs" },
+        { statSync: alwaysFile, platform: "linux" },
       ),
-    ).toBe("/opt/pnpm/dist/pnpm.mjs");
+    ).toBe("/opt/homebrew/pnpm.cjs");
+    expect(
+      resolvePnpmJsEntrypoint(
+        { npm_execpath: "/opt/homebrew/pnpm.cjs" },
+        { statSync: alwaysFile, platform: "darwin" },
+      ),
+    ).toBe("/opt/homebrew/pnpm.cjs");
+
+    for (const posixPath of ["/evil/pnpm.cjs", "/dir:ads/pnpm.cjs"]) {
+      const launch = resolveFormalCommandLaunch(["pnpm", "--version"], {
+        platform: "win32",
+        env: { npm_execpath: posixPath, SystemRoot: "C:\\Windows" },
+        statSync: alwaysFile,
+      });
+      expect(launch.command, posixPath).toBe("C:\\Windows\\System32\\cmd.exe");
+      expect(launch.args, posixPath).toEqual([
+        "/d",
+        "/s",
+        "/c",
+        '"pnpm.cmd --version"',
+      ]);
+    }
   });
 
   it("resolves taskkill.exe from validated SystemRoot/windir and falls back once to taskkill on ENOENT", async () => {
@@ -494,38 +545,231 @@ describe("formal process-spawn security hardening (PR #3165)", () => {
     }
   });
 
-  it("force-quotes Windows batch executables starting with @ or : without quoting normal @scope args", () => {
-    expect(quoteWindowsBatchToken("@tool.cmd", { isExecutable: true })).toBe(
-      '"@tool.cmd"',
+  it("keeps safe bare batch executables unquoted while force-quoting /, +, :, and @ executables", () => {
+    expect(quoteWindowsBatchToken("pnpm.cmd", { isExecutable: true })).toBe(
+      "pnpm.cmd",
     );
-    expect(quoteWindowsBatchToken(":label.cmd", { isExecutable: true })).toBe(
-      '":label.cmd"',
-    );
+    expect(
+      quoteWindowsBatchToken("C:\\tools\\pnpm.cmd", { isExecutable: true }),
+    ).toBe("C:\\tools\\pnpm.cmd");
+
+    for (const exe of [
+      "node_modules/.bin/tla.cmd",
+      "C:/tools/pnpm.cmd",
+      "echo+x.cmd",
+      "echo:x.cmd",
+      "@tool.cmd",
+      ":label.cmd",
+    ]) {
+      expect(quoteWindowsBatchToken(exe, { isExecutable: true }), exe).toBe(
+        `"${exe}"`,
+      );
+      const launch = resolveFormalCommandLaunch([exe, "arg1"], {
+        platform: "win32",
+        env: {},
+      });
+      expect(launch.args, exe).toEqual(["/d", "/s", "/c", `""${exe}" arg1"`]);
+    }
+
     expect(quoteWindowsBatchToken("@linger/node-services")).toBe(
       "@linger/node-services",
     );
-
-    const atLaunch = resolveFormalCommandLaunch(["@tool.cmd", "arg1"], {
-      platform: "win32",
-      env: {},
-    });
-    expect(atLaunch.args).toEqual(["/d", "/s", "/c", '""@tool.cmd" arg1"']);
-
-    const colonLaunch = resolveFormalCommandLaunch([":label.cmd", "arg1"], {
-      platform: "win32",
-      env: {},
-    });
-    expect(colonLaunch.args).toEqual(["/d", "/s", "/c", '"":label.cmd" arg1"']);
   });
 
-  it("scales win32KillFallbackMs smoothly from snappy test timeouts up to 2000ms for long runs", () => {
+  it("scales win32KillFallbackMs with >=100ms floor for short timeouts up to 2000ms for long runs", () => {
     expect(computeWin32KillFallbackMs(0)).toBe(0);
-    expect(computeWin32KillFallbackMs(50)).toBe(80);
-    expect(computeWin32KillFallbackMs(150)).toBe(112);
+    expect(computeWin32KillFallbackMs(50)).toBe(100);
+    expect(computeWin32KillFallbackMs(100)).toBe(100);
+    expect(computeWin32KillFallbackMs(150)).toBe(150);
+    expect(computeWin32KillFallbackMs(250)).toBe(250);
     expect(computeWin32KillFallbackMs(1_000)).toBe(250);
     expect(computeWin32KillFallbackMs(10_000)).toBe(500);
     expect(computeWin32KillFallbackMs(120_000)).toBe(2_000);
     expect(computeWin32KillFallbackMs(300_000)).toBe(2_000);
+  });
+
+  it("preserves uppercase SystemRoot C:\\WINDOWS when resolving and invoking taskkill.exe", async () => {
+    const uppercaseTaskkill = "C:\\WINDOWS\\System32\\taskkill.exe";
+    expect(resolveWindowsTaskkill({ SystemRoot: "C:\\WINDOWS" })).toBe(
+      uppercaseTaskkill,
+    );
+
+    const invokedCommands: string[] = [];
+    const targetChild = new FakeChild(6200);
+    const result = await spawnFormalProcess(["pnpm", "--version"], {
+      platform: "win32",
+      env: { SystemRoot: "C:\\WINDOWS" },
+      timeoutMs: 50,
+      spawnImpl: (command: string) => {
+        invokedCommands.push(command);
+        if (command === uppercaseTaskkill) {
+          const killer = new FakeChild(6201);
+          queueMicrotask(() => {
+            targetChild.emit("close", 1);
+            killer.emit("close", 0);
+          });
+          return killer;
+        }
+        return targetChild;
+      },
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(targetChild.killSignals).toEqual([]);
+    expect(invokedCommands).toEqual([
+      "C:\\WINDOWS\\System32\\cmd.exe",
+      uppercaseTaskkill,
+    ]);
+  });
+
+  it("gives a 90ms taskkill helper room under timeoutMs=100 to kill both parent and grandchild cleanly", async () => {
+    const tempDir = mkdtempSync(
+      path.join(tmpdir(), "linger-formal-win32-floor-"),
+    );
+    const grandPidPath = path.join(tempDir, "grand.pid");
+    let rootPid: number | undefined;
+    let grandPid: number | undefined;
+    let rootAliveWhenTaskkillRan = false;
+    let killSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+    try {
+      const parentScript = [
+        'const { spawn } = require("node:child_process");',
+        'const fs = require("node:fs");',
+        'const grand = spawn(process.execPath, ["-e", "setTimeout(() => {}, 900)"], { stdio: "inherit" });',
+        `fs.writeFileSync(${JSON.stringify(grandPidPath)}, String(grand.pid));`,
+        "setTimeout(() => {}, 900);",
+      ].join("\n");
+
+      const result = await spawnFormalProcess(["node", "-e", parentScript], {
+        platform: "win32",
+        env: { SystemRoot: "C:\\Windows" },
+        execPath: process.execPath,
+        timeoutMs: 100,
+        spawnImpl: (command: string, args: string[]) => {
+          if (command === SYSTEM32_TASKKILL) {
+            const killer = new FakeChild(99998);
+            setTimeout(() => {
+              rootAliveWhenTaskkillRan =
+                rootPid !== undefined && isPidAlive(rootPid);
+              try {
+                grandPid = Number(readFileSync(grandPidPath, "utf8").trim());
+              } catch {
+                grandPid = undefined;
+              }
+              if (grandPid && isPidAlive(grandPid)) {
+                try {
+                  process.kill(grandPid, "SIGKILL");
+                } catch {
+                  // Ignore already exited grandchild.
+                }
+              }
+              if (rootPid && isPidAlive(rootPid)) {
+                try {
+                  process.kill(rootPid, "SIGKILL");
+                } catch {
+                  // Ignore already exited parent.
+                }
+              }
+              killer.emit("close", 0);
+            }, 90);
+            return killer;
+          }
+
+          const realChild = spawn(command, args, {
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+          });
+          rootPid = realChild.pid;
+          killSpy = vi.spyOn(realChild, "kill");
+          return realChild;
+        },
+      });
+
+      expect(result.timedOut).toBe(true);
+      expect(rootPid).toBeGreaterThan(0);
+      expect(grandPid).toBeGreaterThan(0);
+      expect(rootAliveWhenTaskkillRan).toBe(true);
+      expect(killSpy).toBeDefined();
+      expect(killSpy).not.toHaveBeenCalled();
+
+      const deadline = Date.now() + 200;
+      while (
+        Date.now() < deadline &&
+        ((rootPid !== undefined && isPidAlive(rootPid)) ||
+          (grandPid !== undefined && isPidAlive(grandPid)))
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(rootPid !== undefined && isPidAlive(rootPid)).toBe(false);
+      expect(grandPid !== undefined && isPidAlive(grandPid)).toBe(false);
+    } finally {
+      for (const pid of [grandPid, rootPid]) {
+        if (pid && isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // Ignore cleanup errors.
+          }
+        }
+      }
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back once on double ENOENT and unrefs an abandoned primary taskkill helper at most once", async () => {
+    const enoent = Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" });
+
+    for (const primaryMode of ["sync-throw", "async-error"] as const) {
+      const invokedCommands: string[] = [];
+      const targetChild = new FakeChild(6300);
+      let primaryUnrefCount = 0;
+
+      const result = await spawnFormalProcess(["pnpm", "--version"], {
+        platform: "win32",
+        env: { SystemRoot: "D:\\MissingWin" },
+        timeoutMs: 40,
+        spawnImpl: (command: string) => {
+          invokedCommands.push(command);
+          if (command === "D:\\MissingWin\\System32\\taskkill.exe") {
+            if (primaryMode === "sync-throw") {
+              throw enoent;
+            }
+            const primaryKiller = new FakeChild(undefined);
+            primaryKiller.unref = () => {
+              primaryUnrefCount += 1;
+            };
+            queueMicrotask(() => {
+              primaryKiller.emit("error", enoent);
+              primaryKiller.emit("close", null);
+            });
+            return primaryKiller;
+          }
+          if (command === "taskkill") {
+            throw enoent;
+          }
+          return targetChild;
+        },
+      });
+
+      expect(result, primaryMode).toEqual({
+        stdout: "",
+        stderr: "",
+        output: "",
+        exitCode: null,
+        timedOut: true,
+        error: undefined,
+      });
+      expect(invokedCommands, primaryMode).toEqual([
+        "D:\\MissingWin\\System32\\cmd.exe",
+        "D:\\MissingWin\\System32\\taskkill.exe",
+        "taskkill",
+      ]);
+      expect(targetChild.killSignals, primaryMode).toEqual(["SIGKILL"]);
+      if (primaryMode === "async-error") {
+        expect(primaryUnrefCount).toBe(1);
+      }
+    }
   });
 
   it("forwards statSync and killProcessImpl through spawnRecorder", async () => {
