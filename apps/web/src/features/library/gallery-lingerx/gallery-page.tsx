@@ -110,15 +110,17 @@ const CLAIMED_URL_SEARCH_OWNERS_MAX_TEST_OVERRIDE_SYMBOL = Symbol.for(
 );
 
 function getMaxClaimedUrlSearchOwners(): number {
-  const override = (globalThis as Record<PropertyKey, unknown>)[
-    CLAIMED_URL_SEARCH_OWNERS_MAX_TEST_OVERRIDE_SYMBOL
-  ];
-  if (
-    typeof override === "number" &&
-    Number.isInteger(override) &&
-    override >= 1
-  ) {
-    return override;
+  if (import.meta.env.MODE === "test") {
+    const override = (globalThis as Record<PropertyKey, unknown>)[
+      CLAIMED_URL_SEARCH_OWNERS_MAX_TEST_OVERRIDE_SYMBOL
+    ];
+    if (
+      typeof override === "number" &&
+      Number.isInteger(override) &&
+      override >= 1
+    ) {
+      return override;
+    }
   }
   return MAX_CLAIMED_URL_SEARCH_OWNERS;
 }
@@ -149,13 +151,24 @@ interface DispatchedOwnerStamp {
   readonly ownerSignature: string;
 }
 
-interface PendingSearchSync {
-  readonly expectedTargetUrl: string;
-  readonly nonQueryLocationKey: string;
-  readonly sourceNavigationIdentity: string;
-  readonly targetQuery: string;
-  readonly token: string;
-}
+type PendingSearchSync =
+  | {
+      readonly expectedTargetUrl: string;
+      readonly nonQueryLocationKey: string;
+      readonly phase: "pending";
+      readonly sourceNavigationIdentity: string;
+      readonly targetQuery: string;
+      readonly token: string;
+    }
+  | {
+      readonly committedKey: string;
+      readonly expectedTargetUrl: string;
+      readonly nonQueryLocationKey: string;
+      readonly phase: "committed";
+      readonly sawNavigationAfterCommit: boolean;
+      readonly sourceNavigationIdentity: string;
+      readonly token: string;
+    };
 
 const OWNER_STAMP_RUNTIME_PREFIX =
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -247,7 +260,9 @@ interface DataRouterLocationLike {
       readonly state: string;
     };
   };
-  readonly subscribe: (fn: () => void) => () => void;
+  readonly subscribe: (
+    fn: (state: DataRouterLocationLike["state"]) => void,
+  ) => () => void;
 }
 
 function buildNonQuerySearchSignature(search: string): string {
@@ -269,13 +284,13 @@ function getActivePendingOwnSearchSync(
     readonly search: string;
   },
   instanceToken: object,
-): PendingSearchSync | null {
+): Extract<PendingSearchSync, { readonly phase: "pending" }> | null {
   if (!liveRouter) return null;
   const pending = pendingSearchSyncs.get(instanceToken);
-  if (!pending) return null;
+  if (!pending || pending.phase !== "pending") return null;
   const nav = liveRouter.state.navigation;
   if (nav.state === "idle" || !nav.location) return null;
-  if (nav.historyAction !== undefined && nav.historyAction !== "REPLACE") {
+  if (nav.historyAction !== "REPLACE") {
     return null;
   }
   const navTargetUrl = `${nav.location.pathname}${nav.location.search}${nav.location.hash}`;
@@ -1086,6 +1101,10 @@ function useLibraryGalleryController({
     navigationType === "REPLACE" &&
     !isForeignUrlQuery &&
     pendingSearchSync !== null &&
+    (liveRouter !== null
+      ? pendingSearchSync.phase === "committed" &&
+        location.key === pendingSearchSync.committedKey
+      : pendingSearchSync.phase === "pending") &&
     readLocationSearchSyncToken(location.state) === pendingSearchSync.token &&
     pathSearchHash === pendingSearchSync.expectedTargetUrl &&
     pendingSearchSync.nonQueryLocationKey === nonQueryLocationKey &&
@@ -1326,6 +1345,7 @@ function useLibraryGalleryController({
         pendingSearchSyncs.set(instanceToken, {
           expectedTargetUrl: `${location.pathname}${targetSearch}${location.hash}`,
           nonQueryLocationKey: `${location.pathname}|${buildNonQuerySearchSignature(targetSearch)}|${location.hash}`,
+          phase: "pending",
           sourceNavigationIdentity: navigationIdentity,
           targetQuery: canonicalQuery,
           token: searchSyncToken,
@@ -1397,6 +1417,60 @@ function useLibraryGalleryController({
     }
   }, [dataRouterContext, defaultOwnerFallbackScopeKey]);
 
+  // Synchronously bind each pending search-sync token to its exact committed
+  // router location.key (K1) inside liveRouter.subscribe and invalidate it on
+  // ANY subsequent router transition (even a batched same-URL cloned-state
+  // REPLACE K1 -> K2 occurring before React commits K1).
+  useLayoutEffect(() => {
+    if (!liveRouter) return;
+    return liveRouter.subscribe((nextState) => {
+      const current = pendingSearchSyncs.get(instanceToken);
+      if (!current) return;
+      if (nextState.navigation.state !== "idle") {
+        if (
+          current.phase === "committed" &&
+          !current.sawNavigationAfterCommit
+        ) {
+          pendingSearchSyncs.set(instanceToken, {
+            ...current,
+            sawNavigationAfterCommit: true,
+          });
+        }
+        return;
+      }
+      const liveLoc = nextState.location;
+      const liveUrl = `${liveLoc.pathname}${liveLoc.search}${liveLoc.hash}`;
+      if (current.phase === "pending") {
+        if (
+          nextState.historyAction === "REPLACE" &&
+          readLocationSearchSyncToken(liveLoc.state) === current.token &&
+          liveUrl === current.expectedTargetUrl
+        ) {
+          pendingSearchSyncs.set(instanceToken, {
+            committedKey: liveLoc.key,
+            expectedTargetUrl: current.expectedTargetUrl,
+            nonQueryLocationKey: current.nonQueryLocationKey,
+            phase: "committed",
+            sawNavigationAfterCommit: false,
+            sourceNavigationIdentity: current.sourceNavigationIdentity,
+            token: current.token,
+          });
+        } else {
+          pendingSearchSyncs.delete(instanceToken);
+        }
+        return;
+      }
+      if (
+        current.sawNavigationAfterCommit ||
+        liveLoc.key !== current.committedKey ||
+        liveUrl !== current.expectedTargetUrl ||
+        nextState.historyAction !== "REPLACE"
+      ) {
+        pendingSearchSyncs.delete(instanceToken);
+      }
+    });
+  }, [instanceToken, liveRouter]);
+
   // Consume any pending self-stamp nonce, foreign-clear record, and dispatched-stamp
   // dedup record once the target location commits (or if a different navigation
   // supersedes them). For DataRouters, the router-lifecycle subscriber handles
@@ -1442,21 +1516,15 @@ function useLibraryGalleryController({
       dispatchedOwnerStamps.delete(instanceToken);
     }
     const pendingSearch = pendingSearchSyncs.get(instanceToken);
-    if (pendingSearch) {
-      const liveLoc = liveRouter?.state.location;
-      const isAwaitingCommittedSelfSyncRender =
-        liveLoc !== undefined &&
-        `${liveLoc.pathname}${liveLoc.search}${liveLoc.hash}` ===
-          pendingSearch.expectedTargetUrl &&
-        readLocationSearchSyncToken(liveLoc.state) === pendingSearch.token;
-      if (
-        isSelfSearchSyncTransition ||
+    if (
+      pendingSearch &&
+      (isSelfSearchSyncTransition ||
         pendingSearch.sourceNavigationIdentity !== navigationIdentity ||
-        (liveRouter?.state.navigation.state === "idle" &&
-          !isAwaitingCommittedSelfSyncRender)
-      ) {
-        pendingSearchSyncs.delete(instanceToken);
-      }
+        (liveRouter !== null &&
+          liveRouter.state.navigation.state === "idle" &&
+          pendingSearch.phase === "pending"))
+    ) {
+      pendingSearchSyncs.delete(instanceToken);
     }
   }, [
     canonicalUrlQuery,
