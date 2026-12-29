@@ -20,9 +20,14 @@ import (
 )
 
 const (
-	arbiterPythonProbeScript  = "import sys; print(f'LINGER_PY3:{sys.version_info[0]}.{sys.version_info[1]}')"
+	arbiterPythonProbeScript = "import sys; print(f'LINGER_PY3:{sys.version_info[0]}.{sys.version_info[1]}')"
+	// arbiterPythonProbeTimeout bounds cold Python startup and hanging probes
+	// on Windows/macOS/Linux without causing false timeouts on slow cold hosts.
 	arbiterPythonProbeTimeout = 5 * time.Second
-	arbiterProbeWaitDelay     = 250 * time.Millisecond
+	// arbiterProbeWaitDelay bounds pipe I/O draining after the direct probe
+	// process exits or is canceled so inherited-pipe grandchildren cannot hold
+	// probe calls open past ~250-550ms on early exit or past deadline+250ms.
+	arbiterProbeWaitDelay = 250 * time.Millisecond
 )
 
 var (
@@ -35,10 +40,20 @@ func isWindowsAppsAliasPath(candidate string) bool {
 	return strings.Contains(normalized, "/microsoft/windowsapps/")
 }
 
+// runBoundedProbeCommand enforces two distinct termination invariants:
+//  1. When the direct probe child waits or hangs, total duration is bounded to
+//     timeout + arbiterProbeWaitDelay and the entire process group / Windows
+//     Job Object is killed on deadline expiry.
+//  2. When the direct probe child exits early while a grandchild holds
+//     inherited pipes open, cmd.WaitDelay + deferred tree kill completes
+//     subsecond (~300-550ms) even under the 5s default timeout.
 func runBoundedProbeCommand(timeout time.Duration, name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	return runBoundedProbeCommandContext(ctx, name, args...)
+}
 
+func runBoundedProbeCommandContext(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
@@ -270,84 +285,132 @@ func TestArbiterPythonHelperFiltersWindowsAppsStubs(t *testing.T) {
 	}
 }
 
+func assertGrandchildDead(t *testing.T, pidFile string) {
+	t.Helper()
+	rawPID, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("expected grandchild pid file %s to be written: %v", pidFile, readErr)
+	}
+	grandchildPID, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if convErr != nil || grandchildPID <= 0 {
+		t.Fatalf("invalid grandchild pid %q: %v", string(rawPID), convErr)
+	}
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for probePIDAlive(grandchildPID) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if probePIDAlive(grandchildPID) {
+		t.Fatalf("grandchild pid %d survived probe termination", grandchildPID)
+	}
+}
+
 func TestArbiterPythonProbeBoundsGrandchildPipeHold(t *testing.T) {
 	t.Parallel()
 	pyBin := resolveArbiterTestPython3(t)
 
-	for _, tc := range []struct {
-		name         string
-		parentSleeps bool
-		timeout      time.Duration
-		maxElapsed   time.Duration
-	}{
-		{
-			name:         "TimeoutWithGrandchildHoldingPipes",
-			parentSleeps: true,
-			timeout:      300 * time.Millisecond,
-			maxElapsed:   time.Second,
-		},
-		{
-			name:         "ParentExitsWithGrandchildHoldingPipes",
-			parentSleeps: false,
-			timeout:      arbiterPythonProbeTimeout,
-			maxElapsed:   1500 * time.Millisecond,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
-			parentTail := "sys.exit(0)"
-			if tc.parentSleeps {
-				parentTail = "time.sleep(7.5)"
+	// Case 1: Hanging parent + 7.5s grandchild holding inherited pipes.
+	// Separate cold Win11 startup from cancellation timing by waiting for the
+	// grandchild to atomically publish its PID file before canceling ctx.
+	t.Run("TimeoutWithGrandchildHoldingPipes", func(t *testing.T) {
+		t.Parallel()
+		pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+		grandchildScript := `import os, sys, time
+pid_file = sys.argv[1]
+tmp = pid_file + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    fh.write(str(os.getpid()))
+    fh.flush()
+os.replace(tmp, pid_file)
+time.sleep(7.5)
+`
+		parentScript := fmt.Sprintf(`import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", %q, sys.argv[1]])
+time.sleep(7.5)
+`, grandchildScript)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := runBoundedProbeCommandContext(ctx, pyBin, "-c", parentScript, pidFile)
+			errCh <- err
+		}()
+
+		startupDeadline := time.Now().Add(8 * time.Second)
+		for {
+			if _, statErr := os.Stat(pidFile); statErr == nil {
+				break
 			}
-			script := fmt.Sprintf(`import os, subprocess, sys, time
+			select {
+			case err := <-errCh:
+				t.Fatalf("probe exited before grandchild wrote pid file: %v", err)
+			default:
+			}
+			if time.Now().After(startupDeadline) {
+				cancel()
+				t.Fatalf("timed out waiting for grandchild pid file %s", pidFile)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		cancelStart := time.Now()
+		cancel()
+		err := <-errCh
+		elapsed := time.Since(cancelStart)
+		t.Logf("TimeoutWithGrandchildHoldingPipes cancel_elapsed=%v err=%v", elapsed, err)
+		if err == nil {
+			t.Fatalf("expected canceled probe with 7.5s grandchild pipe holder to fail, got nil in %v", elapsed)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("probe took %v after cancel, want < 1s (grandchild pipe hold leaked past cancel/WaitDelay)", elapsed)
+		}
+		assertGrandchildDead(t, pidFile)
+	})
+
+	// Case 2: Direct child exits early while a 7.5s grandchild holds inherited
+	// pipes open under the full default 5s arbiterPythonProbeTimeout.
+	t.Run("ParentExitsWithGrandchildHoldingPipes", func(t *testing.T) {
+		t.Parallel()
+		pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+		script := `import os, subprocess, sys
 pid_file = sys.argv[1]
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(7.5)"])
-with open(pid_file, "w", encoding="utf-8") as fh:
+tmp = pid_file + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
     fh.write(str(child.pid))
     fh.flush()
-%s
-`, parentTail)
+os.replace(tmp, pid_file)
+sys.exit(0)
+`
+		start := time.Now()
+		_, err := runBoundedProbeCommand(arbiterPythonProbeTimeout, pyBin, "-c", script, pidFile)
+		elapsed := time.Since(start)
+		t.Logf("ParentExitsWithGrandchildHoldingPipes elapsed=%v err=%v", elapsed, err)
+		if err == nil {
+			t.Fatalf("expected probe with 7.5s grandchild pipe holder to fail, got nil in %v", elapsed)
+		}
+		if elapsed >= 1500*time.Millisecond {
+			t.Fatalf("probe took %v under default 5s timeout, want < 1.5s", elapsed)
+		}
+		assertGrandchildDead(t, pidFile)
+	})
 
-			start := time.Now()
-			_, err := runBoundedProbeCommand(tc.timeout, pyBin, "-c", script, pidFile)
-			elapsed := time.Since(start)
-			t.Logf("%s elapsed=%v err=%v", tc.name, elapsed, err)
-			if err == nil {
-				t.Fatalf("expected probe with 7.5s grandchild pipe holder to fail, got nil in %v", elapsed)
-			}
-			if elapsed >= tc.maxElapsed {
-				t.Fatalf("probe took %v, want < %v (grandchild pipe hold leaked past timeout/WaitDelay)", elapsed, tc.maxElapsed)
-			}
-			rawPID, readErr := os.ReadFile(pidFile)
-			if readErr != nil {
-				t.Fatalf("expected grandchild pid file %s to be written before probe ended: %v", pidFile, readErr)
-			}
-			grandchildPID, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID)))
-			if convErr != nil || grandchildPID <= 0 {
-				t.Fatalf("invalid grandchild pid %q: %v", string(rawPID), convErr)
-			}
-			deadline := time.Now().Add(250 * time.Millisecond)
-			for probePIDAlive(grandchildPID) && time.Now().Before(deadline) {
-				time.Sleep(10 * time.Millisecond)
-			}
-			if probePIDAlive(grandchildPID) {
-				t.Fatalf("grandchild pid %d survived probe termination", grandchildPID)
-			}
-		})
-	}
-
+	// Case 3: validateRealPython3Executable against a wrapper script whose
+	// grandchild holds inherited pipes open for 7.5s under the default 5s timeout.
 	t.Run("ValidateRealPython3Default5sWithGrandchildHoldingPipes", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		pidFile := filepath.Join(dir, "grandchild.pid")
 		holderPy := filepath.Join(dir, "holder.py")
-		holderBody := `import subprocess, sys
+		holderBody := `import os, subprocess, sys
 pid_file = sys.argv[1]
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(7.5)"])
-with open(pid_file, "w", encoding="utf-8") as fh:
+tmp = pid_file + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
     fh.write(str(child.pid))
     fh.flush()
+os.replace(tmp, pid_file)
 print("LINGER_PY3:3.12", flush=True)
 `
 		if err := os.WriteFile(holderPy, []byte(holderBody), 0o600); err != nil {
@@ -378,20 +441,6 @@ print("LINGER_PY3:3.12", flush=True)
 		if elapsed >= 1500*time.Millisecond {
 			t.Fatalf("validateRealPython3Executable took %v, want < 1.5s under default 5s timeout", elapsed)
 		}
-		rawPID, readErr := os.ReadFile(pidFile)
-		if readErr != nil {
-			t.Fatalf("expected grandchild pid file %s to be written: %v", pidFile, readErr)
-		}
-		grandchildPID, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID)))
-		if convErr != nil || grandchildPID <= 0 {
-			t.Fatalf("invalid grandchild pid %q: %v", string(rawPID), convErr)
-		}
-		deadline := time.Now().Add(250 * time.Millisecond)
-		for probePIDAlive(grandchildPID) && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if probePIDAlive(grandchildPID) {
-			t.Fatalf("grandchild pid %d survived validateRealPython3Executable termination", grandchildPID)
-		}
+		assertGrandchildDead(t, pidFile)
 	})
 }
