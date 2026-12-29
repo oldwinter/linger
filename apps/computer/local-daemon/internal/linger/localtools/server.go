@@ -140,6 +140,12 @@ func (s *toolServer) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	var result any
 	startedTool := false
+	if request.Method == "tools/read_spill" && s.identity.BeforeToolCall != nil {
+		if err = s.identity.BeforeToolCall(); err != nil {
+			writeToolRPCError(w, request.ID, err.Error())
+			return
+		}
+	}
 	switch request.Method {
 	case "initialize":
 		result = map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{"tools": map[string]any{"listChanged": false}}, "serverInfo": map[string]string{"name": "linger-local-tools", "version": transport.ReleaseVersion}}
@@ -147,17 +153,24 @@ func (s *toolServer) handle(w http.ResponseWriter, r *http.Request) {
 		result = map[string]any{}
 	case "tools/list":
 		result = map[string]any{"tools": s.tools}
+	// tools/read_spill is a local LingerX control RPC. It is dispatched by the
+	// runtime tool layer, omitted from upstream tools/list, and uses the same
+	// BeforeToolCall permission boundary as tools/call.
 	case "tools/read_spill":
 		var params struct {
 			SpillID  string `json:"spill_id"`
 			Offset   int    `json:"offset"`
-			MaxBytes int    `json:"max_bytes"`
+			MaxBytes *int   `json:"max_bytes"`
 		}
 		if s.guard == nil || json.Unmarshal(request.Params, &params) != nil {
 			err = errors.New("Invalid spill continuation request")
 			break
 		}
-		chunk, readErr := s.guard.ReadSpill(params.SpillID, params.Offset, params.MaxBytes)
+		maxBytes := s.guard.maxBytes
+		if params.MaxBytes != nil {
+			maxBytes = *params.MaxBytes
+		}
+		chunk, readErr := s.guard.ReadSpill(params.SpillID, params.Offset, maxBytes)
 		if readErr != nil {
 			err = errors.New("Spill continuation is unavailable")
 			break
@@ -329,6 +342,13 @@ func toolError(err error, startedTool bool) json.RawMessage {
 const toolResponseMargin = 5 * time.Second
 
 type toolSchedulingKey struct{}
+
+func writeToolRPCError(w http.ResponseWriter, id json.RawMessage, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(mustToolJSON(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32001, "message": message}})))
+}
+
+func mustToolJSON(v any) []byte { b, _ := json.Marshal(v); return b }
 
 // schedulingContext stops new work on a caller cancellation. The supplied
 // context still bounds already dispatched work by the Operation and deadline.

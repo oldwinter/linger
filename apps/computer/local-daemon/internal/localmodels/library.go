@@ -350,6 +350,7 @@ type Library struct {
 	// Guarded by mu; each producer's entry is replaced ONLY on a successful read
 	// by that producer.
 	lastKnownProducerClaims map[string][]rawModelOwnershipClaim
+	jitOrigins              map[string]jitModelOrigin
 	restoreCancels          map[uint64]context.CancelFunc
 	nextRestoreID           uint64
 	// stopGen, stoppingCount, launchCtx/launchCancel, and activePreLaunch/preLaunchZero
@@ -475,7 +476,7 @@ func New(options Options) *Library {
 		deferredUpgradeWaiters:  make(map[string]uint64),
 		crashFailureKinds:       make(map[string]crashFailureKind),
 		carriedRows:             make(map[string]bool),
-		lastKnownProducerClaims: make(map[string][]rawModelOwnershipClaim),
+		lastKnownProducerClaims: make(map[string][]rawModelOwnershipClaim), jitOrigins: make(map[string]jitModelOrigin),
 	}
 	if options.MemoryArbiter != nil {
 		library.SetMemoryArbiter(options.MemoryArbiter)
@@ -513,7 +514,7 @@ func New(options Options) *Library {
 		// Output files of jobs a previous Daemon started are no longer read.
 		_ = os.RemoveAll(library.jobDirectory)
 	}
-	if library.idleUnloadTTL > 0 && (initialTool != nil || len(library.backends) > 0) {
+	if initialTool != nil || len(library.backends) > 0 {
 		library.ensureIdleSweeperRunning()
 	}
 	return library
@@ -2889,6 +2890,7 @@ func (l *Library) finalizeUnloadedModelsInternal(unloadedIDs map[string]struct{}
 	}
 	l.mu.Lock()
 	for id := range effectiveIDs {
+		l.clearJITModelOriginLocked(id)
 		if keepGen := preservePresetGen[id]; keepGen != 0 {
 			delete(l.activeLoadedPresets, id)
 			if !l.isPresetGenerationCurrentLocked(id, keepGen) {
@@ -4828,17 +4830,11 @@ func (l *Library) runBackendLoadActionWithOptions(
 		if opts.attemptCtx != nil {
 			parentCtx = opts.attemptCtx
 		}
-		if len(opts.jitReplacement) > 0 {
-			if err := l.unloadJITReplacementModels(parentCtx, opts.jitReplacement); err != nil {
-				answer.give(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: clip(redact.Text(err.Error()), 500)})
-				return
-			}
-		}
 		// Centralize unified-memory admission inside the load worker so the
 		// reservation stays task-bound until terminal publication or rollback,
 		// independent of caller context cancellation.
 		admitCtx, admitCancel := context.WithTimeout(parentCtx, l.actionTimeout)
-		arbGrant, arbRefusal, _ := l.admitModelLoadForAction(admitCtx, modelID, nil)
+		arbGrant, arbRefusal, _ := l.admitModelLoadForAction(admitCtx, modelID, opts.jitReplacement)
 		admitCancel()
 		if arbRefusal != nil {
 			if opts.usePresetGen {
@@ -4855,6 +4851,12 @@ func (l *Library) runBackendLoadActionWithOptions(
 				arbGrant.Release()
 			}
 		}()
+		if len(opts.jitReplacement) > 0 {
+			if err := l.unloadJITReplacementModels(parentCtx, opts.jitReplacement); err != nil {
+				answer.give(&wire.LocalModelActionRefusal{Code: CodeToolFailed, Detail: clip(redact.Text(err.Error()), 500)})
+				return
+			}
+		}
 		if opts.fenceLocked != nil {
 			l.mu.Lock()
 			allowed := opts.fenceLocked()
@@ -4985,6 +4987,12 @@ func (l *Library) runBackendLoadActionWithOptions(
 			l.bumpLoadCommitEpochLocked(modelID)
 			l.mu.Unlock()
 			l.Refresh(parentCtx)
+			l.mu.Lock()
+			if row := l.rowByIDLocked(modelID); row != nil && row.State == "loaded" {
+				l.setJITModelOriginLocked(modelID, opts.ensureOrigin)
+			}
+			l.mu.Unlock()
+			l.syncModelIdleTTLToBackend(parentCtx, modelID)
 			// Reset the crash breaker only for an explicit manual load whose
 			// settled refresh confirms "loaded"; an ensure-origin success
 			// leaves the budget to the verified stability window.
@@ -5228,7 +5236,6 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 
 func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadline time.Time, opts startLoadOptions) (*wire.LocalModelActionRefusal, bool) {
 	var startLogs []crashLogEntry
-	action, _ = l.prepareJITLoadAction(action, opts.ensureOrigin)
 	// Manual/ensure admission reserves the model synchronously through
 	// settled completion (released by the supervising goroutine once the
 	// job settles), so no automatic load can overlap this load even before
@@ -6243,6 +6250,11 @@ func (l *Library) superviseJobWithMode(action Action, events <-chan libraryEvent
 	l.downloadTracker.clear(action.Model)
 	l.jobEnded[action.Model] = l.commits
 	if action.Name == ActionLoad && final != nil && final.Event == "result" {
+		l.mu.Lock()
+		if row := l.rowByIDLocked(action.Model); row != nil && row.State == "loaded" {
+			l.setJITModelOriginLocked(action.Model, opts.ensureOrigin)
+		}
+		l.mu.Unlock()
 		delete(l.piInstances, action.Model)
 		l.touchActivityLocked(action.Model)
 		l.bumpLoadCommitEpochLocked(action.Model)
@@ -7953,7 +7965,6 @@ func (l *Library) touchActivityLocked(id string) {
 		l.activity[id] = act
 	}
 	act.lastUsedAt = l.now()
-	l.noteJITModelOriginLocked(id, false)
 }
 
 // syncLoadedActivityLocked initializes lastUsedAt for models already loaded on
@@ -7991,16 +8002,22 @@ func (l *Library) syncLoadedActivityLocked(snapshot wire.LocalModelsSnapshot) {
 			delete(l.activity, id)
 		}
 	}
+	for id := range l.jitOrigins {
+		if _, stillLoaded := loaded[id]; !stillLoaded {
+			delete(l.jitOrigins, id)
+		}
+	}
 }
 
 func (l *Library) runIdleSweeper() {
-	ticker := time.NewTicker(l.idleSweepInterval)
-	defer ticker.Stop()
 	for {
+		interval := l.idleSweepTick()
+		timer := time.NewTimer(interval)
 		select {
 		case <-l.ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			l.sweepIdleModels()
 			l.checkLoadedModelsHealthForAutoRestart()
 		}

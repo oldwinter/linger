@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
 var spillOwners sync.Map
@@ -21,6 +22,8 @@ func RegisterSpillOwner(path, scope string) {
 	}
 	spillOwners.Store(path, scope)
 }
+
+func UnregisterSpillOwner(path string) { spillOwners.Delete(path) }
 
 var (
 	// ErrSpillUnavailable reports an absent, expired, or unauthorized spill.
@@ -61,8 +64,9 @@ func validSpillID(id string) bool {
 	return strings.HasSuffix(id, ".txt") && len(id) <= 192
 }
 
-// ReadSpillChunk validates the operation-scoped spill path, rejects symlinks,
-// and applies both the caller's requested page size and the guard budget.
+// ReadSpillChunk serves the local tools/read_spill control RPC. The method is
+// intentionally absent from upstream MCP tools/list and uses the same
+// operation-scoped permission boundary as tools/call.
 func ReadSpillChunk(dir, scope, spillID string, offset, maxBytes, budget int) (SpillChunk, error) {
 	if strings.TrimSpace(dir) == "" || strings.TrimSpace(scope) == "" {
 		return SpillChunk{}, ErrSpillUnavailable
@@ -104,12 +108,16 @@ func ReadSpillChunk(dir, scope, spillID string, offset, maxBytes, budget int) (S
 	if err != nil || filepath.Dir(resolvedPath) != resolvedDir {
 		return SpillChunk{}, ErrSpillUnavailable
 	}
-	file, err := os.Open(path)
+	file, err := openSpillNoFollow(path)
 	if err != nil {
 		return SpillChunk{}, ErrSpillUnavailable
 	}
 	defer file.Close()
-	total := fileInfo.Size()
+	openedInfo, err := file.Stat()
+	if err != nil || !openedInfo.Mode().IsRegular() || !os.SameFile(fileInfo, openedInfo) {
+		return SpillChunk{}, ErrSpillUnavailable
+	}
+	total := openedInfo.Size()
 	if int64(offset) > total {
 		return SpillChunk{}, ErrSpillOffset
 	}
@@ -119,6 +127,15 @@ func ReadSpillChunk(dir, scope, spillID string, offset, maxBytes, budget int) (S
 		return SpillChunk{}, ErrSpillUnavailable
 	}
 	data = data[:read]
+	if int64(offset+read) < total && read > 0 && !utf8.Valid(data) {
+		for trim := read - 1; trim >= max(1, read-3); trim-- {
+			if utf8.Valid(data[:trim]) {
+				data = data[:trim]
+				read = trim
+				break
+			}
+		}
+	}
 	next := offset + read
 	return SpillChunk{SpillID: spillID, Offset: offset, NextOffset: next, TotalBytes: int(total), Data: data, EOF: int64(next) >= total}, nil
 }

@@ -87,6 +87,8 @@ type localModelIdleTTLOverrideProvider interface {
 	HasIdleTTLOverride(modelID string) bool
 }
 
+type localModelJITOriginProvider interface{ IsJITModelOriginAuto(modelID string) bool }
+
 type modelErrorRecorder interface {
 	RecordModelError(modelID, engine string)
 }

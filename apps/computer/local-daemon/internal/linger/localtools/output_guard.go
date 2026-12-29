@@ -37,6 +37,7 @@ type toolOutputGuard struct {
 	maskedCount     int
 	marshalFn       func(any) ([]byte, error)
 	spillScope      string
+	ownedSpills     map[string]struct{}
 }
 
 func newToolOutputGuard(spec provider.OperationSpec, fallbackDir string) *toolOutputGuard {
@@ -85,10 +86,18 @@ func (g *toolOutputGuard) Close() {
 	g.mu.Lock()
 	dir := g.spillDir
 	created := g.spillCreated
+	owned := make([]string, 0, len(g.ownedSpills))
+	for path := range g.ownedSpills {
+		owned = append(owned, path)
+	}
+	g.ownedSpills = nil
 	g.spillCreated = false
 	g.mu.Unlock()
 	if created && dir != "" {
 		_ = os.RemoveAll(dir)
+	}
+	for _, path := range owned {
+		mcpproxy.UnregisterSpillOwner(path)
 	}
 }
 
@@ -190,6 +199,7 @@ func (g *toolOutputGuard) MaskResult(toolName string, raw json.RawMessage) json.
 func discardSpillFile(spillPath string) {
 	if spillPath != "" {
 		_ = os.Remove(spillPath)
+		mcpproxy.UnregisterSpillOwner(spillPath)
 	}
 }
 
@@ -209,6 +219,10 @@ func (g *toolOutputGuard) writeSpillFile(toolName, content string) string {
 		mcpproxy.RegisterSpillOwner(filePath, g.spillScope)
 		g.mu.Lock()
 		g.spillCreated = true
+		if g.ownedSpills == nil {
+			g.ownedSpills = make(map[string]struct{})
+		}
+		g.ownedSpills[filePath] = struct{}{}
 		g.mu.Unlock()
 	}
 	return filePath
@@ -360,6 +374,7 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 	out := make([]any, len(items))
 	copy(out, items)
 	keptTotal := 0
+	headTotal := 0
 	changed := false
 	lastTextIdx := textIndices[len(textIndices)-1]
 
@@ -370,11 +385,18 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 			cloned[k] = v
 		}
 		text := origObj["text"].(string)
+		if idxPos > 0 {
+			headTotal += 2
+		}
 		budget := budgets[idxPos]
 		kept := text
 		if len(text) > budget {
-			kept = guardHeadTailExcerpt(text, budget)
+			var headBytes int
+			kept, headBytes = mcpproxy.HeadTailExcerptWithHeadBytes(text, budget)
+			headTotal += headBytes
 			changed = true
+		} else {
+			headTotal += len(kept)
 		}
 		keptTotal += len(kept)
 		cloned["text"] = kept
@@ -385,7 +407,7 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 	}
 	lastCloned := out[lastTextIdx].(map[string]any)
 	lastText := lastCloned["text"].(string)
-	lastCloned["text"] = lastText + guardFormatMaskedNoticeWithSpill(keptTotal, originalTotal, spillPath, guardSpillFileBytes(spillPath, originalTotal), "Narrow your query or snapshot selector.")
+	lastCloned["text"] = lastText + mcpproxy.FormatMaskedOutputNoticeWithCursor(keptTotal, headTotal, originalTotal, spillPath, guardSpillFileBytes(spillPath, originalTotal), "Narrow your query or snapshot selector.")
 	return out, keptTotal, true
 }
 
@@ -412,15 +434,18 @@ func maskStructuredContent(obj map[string]any, limitBytes int, spillPath string)
 	}
 	changed := false
 	keptTotal := 0
+	headTotal := 0
 	lastTruncatedKey := ""
 	for i, key := range presentKeys {
 		text := obj[key].(string)
 		budget := budgets[i]
 		if len(text) <= budget {
 			keptTotal += len(text)
+			headTotal += len(text)
 			continue
 		}
-		excerpt := guardHeadTailExcerpt(text, budget)
+		excerpt, headBytes := mcpproxy.HeadTailExcerptWithHeadBytes(text, budget)
+		headTotal += headBytes
 		cloned[key] = excerpt
 		keptTotal += len(excerpt)
 		changed = true
@@ -429,7 +454,7 @@ func maskStructuredContent(obj map[string]any, limitBytes int, spillPath string)
 	if !changed {
 		return obj, keptTotal, false
 	}
-	cloned[lastTruncatedKey] = cloned[lastTruncatedKey].(string) + guardFormatMaskedNoticeWithSpill(keptTotal, originalTotal, spillPath, guardSpillFileBytes(spillPath, originalTotal), "Narrow your query or snapshot selector.")
+	cloned[lastTruncatedKey] = cloned[lastTruncatedKey].(string) + mcpproxy.FormatMaskedOutputNoticeWithCursor(keptTotal, headTotal, originalTotal, spillPath, guardSpillFileBytes(spillPath, originalTotal), "Narrow your query or snapshot selector.")
 	cloned["output_masked"] = true
 	if spillPath != "" {
 		cloned["full_output_path"] = spillPath

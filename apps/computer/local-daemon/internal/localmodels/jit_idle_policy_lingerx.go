@@ -3,7 +3,6 @@ package localmodels
 import (
 	"context"
 	"sort"
-	"sync"
 	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -18,68 +17,44 @@ const (
 	jitModelOriginAuto
 )
 
-type jitIdlePolicyState struct {
-	mu      sync.Mutex
-	origins map[string]jitModelOrigin
-}
-
-var jitIdlePolicyStates sync.Map
-
-func (l *Library) jitIdlePolicyState() *jitIdlePolicyState {
-	if l == nil {
-		return nil
-	}
-	if state, ok := jitIdlePolicyStates.Load(l); ok {
-		return state.(*jitIdlePolicyState)
-	}
-	state := &jitIdlePolicyState{origins: make(map[string]jitModelOrigin)}
-	actual, _ := jitIdlePolicyStates.LoadOrStore(l, state)
-	return actual.(*jitIdlePolicyState)
-}
-
 // noteJITModelOriginLocked records the source that admitted a model. The
 // caller holds Library.mu. A settled snapshot only fills an unknown source so
 // it cannot turn a JIT model back into a manual model during Refresh.
 func (l *Library) noteJITModelOriginLocked(id string, automatic bool) {
-	state := l.jitIdlePolicyState()
-	if state == nil || id == "" {
+	if l == nil || id == "" {
 		return
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.origins == nil {
-		state.origins = make(map[string]jitModelOrigin)
+	if l.jitOrigins == nil {
+		l.jitOrigins = make(map[string]jitModelOrigin)
 	}
 	if automatic {
-		state.origins[id] = jitModelOriginAuto
-	} else if _, exists := state.origins[id]; !exists {
-		state.origins[id] = jitModelOriginManual
+		l.jitOrigins[id] = jitModelOriginAuto
+	} else if _, exists := l.jitOrigins[id]; !exists {
+		l.jitOrigins[id] = jitModelOriginManual
 	}
 }
 
 func (l *Library) setJITModelOriginLocked(id string, automatic bool) {
-	state := l.jitIdlePolicyState()
-	if state == nil || id == "" {
+	if l == nil || id == "" {
 		return
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.origins == nil {
-		state.origins = make(map[string]jitModelOrigin)
+	if l.jitOrigins == nil {
+		l.jitOrigins = make(map[string]jitModelOrigin)
 	}
 	if automatic {
-		state.origins[id] = jitModelOriginAuto
+		l.jitOrigins[id] = jitModelOriginAuto
 	} else {
-		state.origins[id] = jitModelOriginManual
+		l.jitOrigins[id] = jitModelOriginManual
 	}
 }
+
+func (l *Library) clearJITModelOriginLocked(id string) { delete(l.jitOrigins, id) }
 
 func (l *Library) prepareJITLoadAction(action Action, automatic bool) (Action, []string) {
 	if action.Name != ActionLoad {
 		return action, nil
 	}
 	l.mu.Lock()
-	l.setJITModelOriginLocked(action.Model, automatic)
 	if automatic && len(action.UnloadFirst) == 0 {
 		action.UnloadFirst = l.jitIdleReplacementCandidatesLocked(action.Model)
 	}
@@ -89,13 +64,10 @@ func (l *Library) prepareJITLoadAction(action Action, automatic bool) (Action, [
 }
 
 func (l *Library) modelJITOriginLocked(id string) jitModelOrigin {
-	state := l.jitIdlePolicyState()
-	if state == nil {
+	if l == nil || l.jitOrigins == nil {
 		return jitModelOriginManual
 	}
-	state.mu.Lock()
-	origin := state.origins[id]
-	state.mu.Unlock()
+	origin := l.jitOrigins[id]
 	if origin == 0 {
 		return jitModelOriginManual
 	}
@@ -125,6 +97,15 @@ func (l *Library) HasIdleTTLOverride(id string) bool {
 	defer l.mu.Unlock()
 	preset := l.activeLoadedPresets[id]
 	return preset != nil && preset.IdleTTLSeconds != nil && *preset.IdleTTLSeconds > 0
+}
+
+func (l *Library) IsJITModelOriginAuto(id string) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.modelJITOriginLocked(id) == jitModelOriginAuto
 }
 
 func (l *Library) idlePolicyExpiredLocked(id string, now time.Time) bool {
@@ -192,10 +173,12 @@ func (l *Library) unloadJITReplacementModels(ctx context.Context, ids []string) 
 	for _, id := range ids {
 		l.mu.Lock()
 		row := l.rowLocked(func(model wire.LocalModel) bool { return model.ID == id })
-		if row == nil || row.State != "loaded" || l.modelJITOriginLocked(id) != jitModelOriginAuto || l.hasActiveLeasesLocked(id) || l.isModelPinnedByBackend(id) {
+		if row == nil || row.State != "loaded" || l.modelJITOriginLocked(id) != jitModelOriginAuto || l.hasActiveLeasesLocked(id) || l.isModelPinnedByBackend(id) || l.modelHasActiveBenchmarkLocked(*row) || l.jobs[id] != nil || l.probes[id] != nil || l.prefixWarmups[id] != nil || l.hasPendingOrActiveEngineUpgradeLocked(id) {
 			l.mu.Unlock()
 			continue
 		}
+		_, warmupCancels := l.cancelPrefixWarmupLocked(id)
+		logs := l.crashAutoRestartDisarmModelLocked(id, "lru_eviction")
 		release, err := l.tryReserveUnloadLocked([]string{id}, false)
 		if err != nil {
 			l.mu.Unlock()
@@ -204,6 +187,8 @@ func (l *Library) unloadJITReplacementModels(ctx context.Context, ids []string) 
 		target := *row
 		epoch := l.loadCommitEpoch[id]
 		l.mu.Unlock()
+		invokeCancelFuncs(warmupCancels)
+		emitCrashLogEntries(logs)
 		l.notifyBeforeModelTeardown()
 		backend := l.idleUnloadBackendFor(target)
 		if backend == nil {

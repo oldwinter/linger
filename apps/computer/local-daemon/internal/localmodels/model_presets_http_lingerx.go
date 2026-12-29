@@ -69,6 +69,7 @@ type putModelPresetRequest struct {
 	SpeculativeDrafter   string   `json:"speculative_drafter,omitempty"`
 	LoRAAdapter          string   `json:"lora_adapter,omitempty"`
 	MoEOffloadEnabled    *bool    `json:"moe_offload_enabled,omitempty"`
+	IdleTTLSeconds       *int64   `json:"idle_ttl_seconds,omitempty"`
 	AdditionalAliases    []string `json:"additional_aliases,omitempty"`
 }
 

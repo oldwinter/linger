@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestE06SharedDynamicBudgetAndSpillContinuation(t *testing.T) {
@@ -92,5 +93,38 @@ func TestE06SpillSymlinkAndHardCeilingFailClosed(t *testing.T) {
 	info, err := os.Stat(path)
 	if err != nil || info.Size() != proxyToolOutputSpillMaxBytes {
 		t.Fatalf("spill ceiling size=%d err=%v want=%d", info.Size(), err, proxyToolOutputSpillMaxBytes)
+	}
+}
+
+func TestE06UTF8ContinuationPagesAndCloseOwnerCleanup(t *testing.T) {
+	dir := t.TempDir()
+	guard := newProxyOutputGuardForContext(dir, 8*1024, "scope")
+	original := strings.Repeat("\u4e2d\u6587\u6d4b\u8bd5\U0001f680", 200)
+	path := guard.writeSpill("utf8", original)
+	if path == "" {
+		t.Fatal("expected UTF-8 spill")
+	}
+	spillID := filepath.Base(path)
+	var joined bytes.Buffer
+	for offset := 0; ; {
+		page, err := guard.ReadSpill(spillID, offset, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.Valid(page.Data) {
+			t.Fatalf("page at %d is not valid UTF-8", offset)
+		}
+		joined.Write(page.Data)
+		if page.EOF {
+			break
+		}
+		offset = page.NextOffset
+	}
+	if joined.String() != original {
+		t.Fatal("UTF-8 continuation changed bytes")
+	}
+	guard.close()
+	if _, err := guard.ReadSpill(spillID, 0, 5); err == nil {
+		t.Fatal("closed guard retained spill ownership")
 	}
 }

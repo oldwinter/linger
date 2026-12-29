@@ -1,12 +1,37 @@
 package localmodels
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
+
+func TestE01ModelPresetIdleTTLPresentModifyAndClear(t *testing.T) {
+	var req putModelPresetRequest
+	if err := json.Unmarshal([]byte(`{"idle_ttl_seconds":30}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	incoming, presence, _, err := parsePutModelPresetPatch([]byte(`{"idle_ttl_seconds":30}`), req)
+	if err != nil || !presence.IdleTTLSeconds || incoming.IdleTTLSeconds == nil || *incoming.IdleTTLSeconds != 30 {
+		t.Fatalf("set idle ttl parse=%+v presence=%+v err=%v", incoming, presence, err)
+	}
+	merged := mergeModelPresetPatch(ModelPreset{}, incoming, presence)
+	if merged.IdleTTLSeconds == nil || *merged.IdleTTLSeconds != 30 {
+		t.Fatal("idle ttl was not persisted")
+	}
+	var clearReq putModelPresetRequest
+	incoming, presence, _, err = parsePutModelPresetPatch([]byte(`{"idle_ttl_seconds":null}`), clearReq)
+	if err != nil || !presence.IdleTTLSeconds {
+		t.Fatalf("clear idle ttl parse presence=%+v err=%v", presence, err)
+	}
+	merged = mergeModelPresetPatch(merged, incoming, presence)
+	if merged.IdleTTLSeconds != nil {
+		t.Fatal("explicit null did not clear idle ttl")
+	}
+}
 
 func TestE01IndependentIdleTTLByModelAndOrigin(t *testing.T) {
 	clock := time.Unix(1_000, 0)
