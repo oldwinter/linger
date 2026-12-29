@@ -265,6 +265,139 @@ final class Wave2PairingAndDeepLinkTests: XCTestCase {
         }
     }
 
+    func testSharedCrossPlatformPairURIParityCorpus() throws {
+        struct ParityCorpusCase: Decodable, Sendable {
+            let id: String
+            let kind: String
+            let uri: String
+            let expectValid: Bool
+            let expectedHostName: String?
+            let expectedIdentitySummary: String?
+            let expectedPrimaryTarget: String?
+
+            enum CodingKeys: String, CodingKey {
+                case id
+                case kind
+                case uri
+                case expectValid = "expect_valid"
+                case expectedHostName = "expected_host_name"
+                case expectedIdentitySummary = "expected_identity_summary"
+                case expectedPrimaryTarget = "expected_primary_target"
+            }
+        }
+
+        struct ParityCorpusFile: Decodable, Sendable {
+            let version: Int
+            let cases: [ParityCorpusCase]
+        }
+
+        let corpusURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("testdata/pair_uri_parity_corpus.json")
+        let data = try Data(contentsOf: corpusURL)
+        let corpus = try JSONDecoder().decode(ParityCorpusFile.self, from: data)
+        XCTAssertGreaterThanOrEqual(corpus.cases.count, 90, "Expected comprehensive shared corpus")
+
+        for tc in corpus.cases {
+            if tc.expectValid {
+                XCTAssertTrue(
+                    PairUriPreviewParser.isAcceptableDeepLink(tc.uri),
+                    "[\(tc.id)] expected isAcceptableDeepLink=true"
+                )
+                let parsed = try XCTUnwrap(
+                    PairUriPreviewParser.parse(tc.uri),
+                    "[\(tc.id)] expected PairUriPreviewParser.parse to succeed"
+                )
+                XCTAssertEqual(parsed.isRelayUri, tc.kind == "relay", "[\(tc.id)] isRelayUri mismatch")
+                XCTAssertEqual(parsed.hostName, tc.expectedHostName, "[\(tc.id)] hostName mismatch")
+                XCTAssertEqual(parsed.identitySummary, tc.expectedIdentitySummary, "[\(tc.id)] identitySummary mismatch")
+                XCTAssertEqual(parsed.targetAddress, tc.expectedPrimaryTarget, "[\(tc.id)] targetAddress mismatch")
+            } else {
+                XCTAssertNil(
+                    PairUriPreviewParser.parse(tc.uri),
+                    "[\(tc.id)] expected PairUriPreviewParser.parse to reject"
+                )
+                XCTAssertFalse(
+                    PairUriPreviewParser.isAcceptableDeepLink(tc.uri),
+                    "[\(tc.id)] expected isAcceptableDeepLink=false"
+                )
+            }
+        }
+    }
+
+    func testDeepLinkSecurityGateRejectsPreTrimOversizedControlAndBiDiPairURIs() throws {
+        struct ParityCorpusCase: Decodable, Sendable {
+            let id: String
+            let uri: String
+        }
+        struct ParityCorpusFile: Decodable, Sendable {
+            let cases: [ParityCorpusCase]
+        }
+
+        let corpusURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("testdata/pair_uri_parity_corpus.json")
+        let data = try Data(contentsOf: corpusURL)
+        let corpus = try JSONDecoder().decode(ParityCorpusFile.self, from: data)
+        var casesById: [String: String] = [:]
+        for tc in corpus.cases {
+            casesById[tc.id] = tc.uri
+        }
+
+        let rejectedIds = [
+            "relay_reject_pretrim_space_padded_gt_4096_bytes",
+            "relay_reject_pretrim_crlf_suffix",
+            "relay_reject_pretrim_bidi_prefix",
+            "companion_reject_pretrim_crlf_suffix",
+        ]
+        for id in rejectedIds {
+            let badUri = try XCTUnwrap(casesById[id], "Missing corpus case \(id)")
+
+            // Locked gate must ignore and never overwrite an already stashed valid link.
+            var lockedGate = DeepLinkSecurityGate(stashedDeepLink: "lingerx://room/room_keep")
+            XCTAssertEqual(
+                lockedGate.offer(rawUri: badUri, coreReady: true, biometricLocked: true),
+                .ignored,
+                "[\(id)] locked gate must ignore pre-trim invalid pair URI"
+            )
+            XCTAssertEqual(lockedGate.stashedDeepLink, "lingerx://room/room_keep")
+            XCTAssertNil(lockedGate.pendingPairConfirmation)
+
+            // Unlocked gate must never stage confirmation via offer or flushIfReady.
+            var unlockedGate = DeepLinkSecurityGate()
+            let unlockedDecision = unlockedGate.offer(rawUri: badUri, coreReady: true, biometricLocked: false)
+            if case .stagePairConfirmation = unlockedDecision {
+                XCTFail("[\(id)] unlocked gate must not stage confirmation")
+            }
+            XCTAssertNil(unlockedGate.pendingPairConfirmation, "[\(id)] pendingPairConfirmation must stay nil")
+
+            var flushGate = DeepLinkSecurityGate()
+            let flushDecision = flushGate.flushIfReady(
+                coreReady: true,
+                biometricLocked: false,
+                corePendingPairUri: badUri
+            )
+            if case .stagePairConfirmation = flushDecision {
+                XCTFail("[\(id)] flushIfReady must not stage confirmation")
+            }
+            XCTAssertNil(flushGate.pendingPairConfirmation, "[\(id)] flushIfReady pendingPairConfirmation must stay nil")
+        }
+
+        // Valid outer ASCII-space-padded URI within 4096B still stages cleanly.
+        let validPadded = try XCTUnwrap(casesById["relay_accept_outer_ascii_spaces_within_limit"])
+        var okGate = DeepLinkSecurityGate()
+        let okDecision = okGate.offer(rawUri: validPadded, coreReady: true, biometricLocked: false)
+        if case let .stagePairConfirmation(preview) = okDecision {
+            XCTAssertEqual(preview.hostName, "Studio Mac")
+        } else {
+            XCTFail("Expected valid space-padded pair URI to stage confirmation, got \(okDecision)")
+        }
+    }
+
     func testDeepLinkSecurityGateEnforcesBiometricLockAndExplicitConfirmation() {
         var gate = DeepLinkSecurityGate()
         let pairUri = lanPairUri(host: "100.64.2.9", name: "Tailscale+Mac")
