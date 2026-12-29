@@ -611,6 +611,232 @@ describe("DesktopUpdateEntry cold-start sheet handoff", () => {
     expect(screen.queryByText(/up to date/i)).toBeNull();
   });
 
+  it("releases only the superseded recovery getState() lock when live ready arrives, allowing Update Now while preventing stale settlement or rejection from unlocking install()", async () => {
+    // Part A: Obsolete recovery getState() resolves late while install() is in flight.
+    const first = createDeferredRuntime();
+    let checkCompletedA = false;
+    let resolveRecoveryA!: (state: DesktopUpdateState) => void;
+    let resolveInstallA!: () => void;
+    let pushStateA: ((next: DesktopUpdateState) => void) | undefined;
+    const getStateA = vi.fn(() => {
+      if (!checkCompletedA) {
+        return Promise.reject(new Error("IPC_BOOT_FAILURE"));
+      }
+      return new Promise<DesktopUpdateState>((resolve) => {
+        resolveRecoveryA = resolve;
+      });
+    });
+    const installA = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveInstallA = resolve;
+        }),
+    );
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      update: {
+        getState: getStateA,
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushStateA = cb;
+          return () => {
+            pushStateA = undefined;
+          };
+        },
+        check: vi.fn(async () => {
+          checkCompletedA = true;
+        }),
+        install: installA,
+      },
+    };
+
+    const viewA = render(
+      <StrictMode>
+        <DesktopUpdateEntry runtimeComponent={first.DeferredRuntime} />
+      </StrictMode>,
+    );
+    expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    await first.release();
+
+    const errorDialogA = await screen.findByRole("dialog", {
+      name: "Unable to Check for Updates",
+    });
+    const initialCallsA = getStateA.mock.calls.length;
+
+    fireEvent.click(
+      within(errorDialogA).getByRole("button", { name: "Check Again" }),
+    );
+    await waitFor(() =>
+      expect(getStateA).toHaveBeenCalledTimes(initialCallsA + 1),
+    );
+
+    // Emit valid live ready while recovery getState() is STILL pending.
+    act(() => {
+      pushStateA?.({
+        kind: "ready",
+        version: "0.4.5",
+        scope: "shell",
+      });
+    });
+    const readyDialogA = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.5",
+    });
+    expect(
+      within(readyDialogA).getByRole("button", { name: "Update Now" }),
+    ).toBeEnabled();
+
+    // Closing and reopening while recovery getState() is still pending keeps Update Now enabled.
+    fireEvent(readyDialogA, new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => {
+      expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    });
+    const reopenedDialogA = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.5",
+    });
+    const updateNowBtnA = within(reopenedDialogA).getByRole("button", {
+      name: "Update Now",
+    });
+    expect(updateNowBtnA).toBeEnabled();
+
+    // Clicking Update Now immediately starts install() even though recovery getState() is unresolved.
+    fireEvent.click(updateNowBtnA);
+    expect(installA).toHaveBeenCalledTimes(1);
+    expect(updateNowBtnA).toBeDisabled();
+
+    // Another live onState during install() must NOT release install()'s lock.
+    act(() => {
+      pushStateA?.({
+        kind: "ready",
+        version: "0.4.5",
+        scope: "shell",
+      });
+    });
+    expect(updateNowBtnA).toBeDisabled();
+
+    // Resolving the obsolete recovery getState() late must NOT unlock install() or clobber state.
+    await act(async () => {
+      resolveRecoveryA({ kind: "idle" });
+    });
+    expect(updateNowBtnA).toBeDisabled();
+    expect(
+      within(reopenedDialogA).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "ready");
+    expect(screen.queryByTestId("desktop-update-action-error")).toBeNull();
+    fireEvent.click(updateNowBtnA);
+    expect(installA).toHaveBeenCalledTimes(1);
+
+    // Resolving install() cleanly re-enables the button.
+    await act(async () => {
+      resolveInstallA();
+    });
+    await waitFor(() => expect(updateNowBtnA).toBeEnabled());
+    viewA.unmount();
+
+    // Part B: Obsolete recovery getState() rejects late while install() is in flight.
+    const second = createDeferredRuntime();
+    let checkCompletedB = false;
+    let rejectRecoveryB!: (error: Error) => void;
+    let resolveInstallB!: () => void;
+    let pushStateB: ((next: DesktopUpdateState) => void) | undefined;
+    const getStateB = vi.fn(() => {
+      if (!checkCompletedB) {
+        return Promise.reject(new Error("IPC_BOOT_FAILURE"));
+      }
+      return new Promise<DesktopUpdateState>((_resolve, reject) => {
+        rejectRecoveryB = reject;
+      });
+    });
+    const installB = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveInstallB = resolve;
+        }),
+    );
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      update: {
+        getState: getStateB,
+        getInfo: vi.fn(async () => ({
+          shellVersion: "0.3.12",
+          appVersion: "0.3.12",
+          channel: "stable",
+        })),
+        onState: (cb: (next: DesktopUpdateState) => void) => {
+          pushStateB = cb;
+          return () => {
+            pushStateB = undefined;
+          };
+        },
+        check: vi.fn(async () => {
+          checkCompletedB = true;
+        }),
+        install: installB,
+      },
+    };
+
+    render(
+      <StrictMode>
+        <DesktopUpdateEntry runtimeComponent={second.DeferredRuntime} />
+      </StrictMode>,
+    );
+    expect(openDesktopUpdatePanel({ mode: "sheet" })).toBe(true);
+    await second.release();
+
+    const errorDialogB = await screen.findByRole("dialog", {
+      name: "Unable to Check for Updates",
+    });
+    const initialCallsB = getStateB.mock.calls.length;
+
+    fireEvent.click(
+      within(errorDialogB).getByRole("button", { name: "Check Again" }),
+    );
+    await waitFor(() =>
+      expect(getStateB).toHaveBeenCalledTimes(initialCallsB + 1),
+    );
+
+    act(() => {
+      pushStateB?.({
+        kind: "ready",
+        version: "0.4.6",
+        scope: "shell",
+      });
+    });
+    const readyDialogB = await screen.findByRole("dialog", {
+      name: "LingerX 0.4.6",
+    });
+    const updateNowBtnB = within(readyDialogB).getByRole("button", {
+      name: "Update Now",
+    });
+    expect(updateNowBtnB).toBeEnabled();
+
+    fireEvent.click(updateNowBtnB);
+    expect(installB).toHaveBeenCalledTimes(1);
+    expect(updateNowBtnB).toBeDisabled();
+
+    // Rejecting obsolete recovery getState() must NOT unlock install(), show an error, or overwrite state.
+    await act(async () => {
+      rejectRecoveryB(new Error("STALE_RECOVERY_REJECTION"));
+    });
+    expect(updateNowBtnB).toBeDisabled();
+    expect(
+      within(readyDialogB).getByTestId("desktop-update-sheet-inner"),
+    ).toHaveAttribute("data-state", "ready");
+    expect(screen.queryByTestId("desktop-update-action-error")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await act(async () => {
+      resolveInstallB();
+    });
+    await waitFor(() => expect(updateNowBtnB).toBeEnabled());
+  });
+
   it("rejects malformed DesktopUpdateState payloads from getState() and ignores malformed onState() pushes without clobbering or suppressing valid state", async () => {
     // Part A: Malformed initial getState() ({} and { kind: "bogus" }) renders check-failed, never "up to date".
     for (const malformed of [{}, { kind: "bogus" }]) {
