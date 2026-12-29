@@ -346,7 +346,7 @@ func (a *localModelsCatalogAdapter) auxEmbeddingKeys(b *localmodels.OMLXBackend,
 			addKey(trimmed)
 			state := strings.TrimSpace(em.State)
 			loaded = state == "" || state == "loaded"
-			pinned = b.IsModelPinned(canon) || (served != "" && b.IsModelPinned(served))
+			pinned = b.IsAuxiliaryModelPinned(canon) || (served != "" && b.IsAuxiliaryModelPinned(served))
 			return keys, loaded, pinned
 		}
 	}
@@ -373,7 +373,7 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 					canonID = served
 				}
 				estBytes := a.resolveOMLXEmbeddingFootprint(em, canonID, served)
-				pinned := b.IsModelPinned(canonID) || (served != "" && b.IsModelPinned(served))
+				pinned := b.IsAuxiliaryModelPinned(canonID) || (served != "" && b.IsAuxiliaryModelPinned(served))
 				if arb := a.memoryArbiter(); arb != nil {
 					// Direct oMLX embedding loads are explicitly gated through
 					// MemoryArbiter with their resolved footprint (blocking during
@@ -388,7 +388,7 @@ func (a *localModelsCatalogAdapter) EnsureLoaded(ctx context.Context, modelID st
 					}
 					defer grant.Release()
 				}
-				if err := b.LoadModel(ctx, served); err != nil {
+				if err := b.LoadAuxiliaryModel(ctx, served); err != nil {
 					return mapArbiterGatewayError(err)
 				}
 				refreshOMLXCatalogSnapshot(ctx, b)

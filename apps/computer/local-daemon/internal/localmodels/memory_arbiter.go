@@ -515,6 +515,32 @@ type embeddingModelsProvider interface {
 	EmbeddingModels() []OMLXEmbeddingModel
 }
 
+func isAuxiliaryModelPinnedOnBackend(backend LocalModelBackend, canonID, servedID string) bool {
+	if backend == nil {
+		return false
+	}
+	canon := strings.TrimSpace(canonID)
+	served := strings.TrimSpace(servedID)
+	if auxPinned, ok := backend.(AuxiliaryPinnedModelBackend); ok {
+		if canon != "" && auxPinned.IsAuxiliaryModelPinned(canon) {
+			return true
+		}
+		if served != "" && served != canon && auxPinned.IsAuxiliaryModelPinned(served) {
+			return true
+		}
+		return false
+	}
+	if pinned, ok := backend.(PinnedModelBackend); ok {
+		if canon != "" && pinned.IsModelPinned(canon) {
+			return true
+		}
+		if served != "" && served != canon && pinned.IsModelPinned(served) {
+			return true
+		}
+	}
+	return false
+}
+
 // LoadedAuxiliaryModels returns currently loaded auxiliary/embedding models
 // exposed by registered backends (such as oMLX) that are not already present
 // in the primary chat snapshot, ensuring auxiliary footprints are accounted by
@@ -570,10 +596,7 @@ func (l *Library) LoadedAuxiliaryModels() []AuxiliaryModelFootprint {
 			if memBytes == 0 {
 				memBytes = DefaultAuxiliaryModelFallbackBytes
 			}
-			pinned := l.isModelPinnedByBackend(id)
-			if !pinned && strings.TrimSpace(em.ServedModel) != "" {
-				pinned = l.isModelPinnedByBackend(em.ServedModel)
-			}
+			pinned := isAuxiliaryModelPinnedOnBackend(backend, id, em.ServedModel)
 			out = append(out, AuxiliaryModelFootprint{
 				ID:          id,
 				Engine:      EngineOMLX,
@@ -687,31 +710,35 @@ func (l *Library) estimateModelMemoryBytesForID(modelID string) (estimatedBytes 
 			estimatedBytes = est
 		}
 	}
-	for _, backend := range l.backends {
-		embProv, ok := backend.(embeddingModelsProvider)
-		if !ok {
-			continue
-		}
-		for _, em := range embProv.EmbeddingModels() {
-			emID := strings.TrimSpace(em.ID)
-			emServed := strings.TrimSpace(em.ServedModel)
-			if emID == id || emServed == id || (emServed != "" && NormalizeOMLXModelID(emServed) == id) {
-				if !pinned && emServed != "" {
-					pinned = l.isModelPinnedByBackend(emServed)
-				}
-				if !pinned && emID != "" {
-					pinned = l.isModelPinnedByBackend(emID)
-				}
-				if emID != "" {
-					candidateNames = append(candidateNames, emID)
-				}
-				if emServed != "" {
-					candidateNames = append(candidateNames, emServed)
-				}
-				if est := EstimateEmbeddingMemoryBytes(em); est > estimatedBytes {
-					estimatedBytes = est
+	if matched == nil {
+		var matchedAux, auxPinned bool
+		for _, backend := range l.backends {
+			embProv, ok := backend.(embeddingModelsProvider)
+			if !ok {
+				continue
+			}
+			for _, em := range embProv.EmbeddingModels() {
+				emID := strings.TrimSpace(em.ID)
+				emServed := strings.TrimSpace(em.ServedModel)
+				if emID == id || emServed == id || (emServed != "" && NormalizeOMLXModelID(emServed) == id) {
+					matchedAux = true
+					if isAuxiliaryModelPinnedOnBackend(backend, emID, emServed) {
+						auxPinned = true
+					}
+					if emID != "" {
+						candidateNames = append(candidateNames, emID)
+					}
+					if emServed != "" {
+						candidateNames = append(candidateNames, emServed)
+					}
+					if est := EstimateEmbeddingMemoryBytes(em); est > estimatedBytes {
+						estimatedBytes = est
+					}
 				}
 			}
+		}
+		if matchedAux {
+			pinned = auxPinned
 		}
 	}
 	if estimatedBytes == 0 {
@@ -738,6 +765,32 @@ func (l *Library) resolveAuxiliaryModel(rawID string) resolvedAuxiliaryModel {
 	if trimmed == "" {
 		return resolvedAuxiliaryModel{}
 	}
+	buildResolved := func(backend LocalModelBackend, em OMLXEmbeddingModel) resolvedAuxiliaryModel {
+		emID := strings.TrimSpace(em.ID)
+		emServed := strings.TrimSpace(em.ServedModel)
+		normServed := NormalizeOMLXModelID(emServed)
+		canon := emID
+		if canon == "" {
+			canon = normServed
+		}
+		if canon == "" {
+			canon = emServed
+		}
+		if canon == "" {
+			canon = trimmed
+		}
+		state := strings.TrimSpace(em.State)
+		loaded := state == "" || state == "loaded"
+		pinned := isAuxiliaryModelPinnedOnBackend(backend, canon, emServed)
+		return resolvedAuxiliaryModel{
+			found:    true,
+			loaded:   loaded,
+			canonID:  canon,
+			servedID: emServed,
+			pinned:   pinned,
+		}
+	}
+	var fallback *resolvedAuxiliaryModel
 	for _, backend := range l.backends {
 		embProv, ok := backend.(embeddingModelsProvider)
 		if !ok {
@@ -747,30 +800,17 @@ func (l *Library) resolveAuxiliaryModel(rawID string) resolvedAuxiliaryModel {
 			emID := strings.TrimSpace(em.ID)
 			emServed := strings.TrimSpace(em.ServedModel)
 			normServed := NormalizeOMLXModelID(emServed)
-			if emID != trimmed && emServed != trimmed && (normServed == "" || normServed != trimmed) {
-				continue
+			if emID == trimmed {
+				return buildResolved(backend, em)
 			}
-			canon := emID
-			if canon == "" {
-				canon = normServed
-			}
-			if canon == "" {
-				canon = emServed
-			}
-			if canon == "" {
-				canon = trimmed
-			}
-			state := strings.TrimSpace(em.State)
-			loaded := state == "" || state == "loaded"
-			pinned := l.isModelPinnedByBackend(canon) || (emServed != "" && l.isModelPinnedByBackend(emServed))
-			return resolvedAuxiliaryModel{
-				found:    true,
-				loaded:   loaded,
-				canonID:  canon,
-				servedID: emServed,
-				pinned:   pinned,
+			if fallback == nil && (emServed == trimmed || (normServed != "" && normServed == trimmed)) {
+				cand := buildResolved(backend, em)
+				fallback = &cand
 			}
 		}
+	}
+	if fallback != nil {
+		return *fallback
 	}
 	return resolvedAuxiliaryModel{}
 }
@@ -820,9 +860,21 @@ func (l *Library) AcquireAuxiliaryUseCheckedWithError(modelID string) (func(), e
 		}
 		ids = append(ids, s)
 	}
+	hasPrimaryChatID := func(candidate string) bool {
+		if candidate == "" {
+			return false
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.current != nil && l.current.Available && l.rowByIDLocked(candidate) != nil
+	}
 	addID(resolved.canonID)
-	addID(resolved.servedID)
-	addID(trimmed)
+	if !hasPrimaryChatID(resolved.servedID) {
+		addID(resolved.servedID)
+	}
+	if !hasPrimaryChatID(trimmed) {
+		addID(trimmed)
+	}
 
 	arb := l.memoryArbiter()
 	if arb != nil {
@@ -1018,20 +1070,25 @@ func (l *Library) resolveRestoreAdmissionTarget(stateDir string, source *Overlay
 
 type auxiliaryEmbeddingUnloader struct {
 	backend     IdleUnloadableBackend
+	auxBackend  AuxiliaryUnloadableBackend
 	servedModel string
 }
 
 func (u auxiliaryEmbeddingUnloader) HandlesModel(wire.LocalModel) bool { return true }
 
 func (u auxiliaryEmbeddingUnloader) UnloadModel(ctx context.Context, _ string) error {
+	if u.auxBackend != nil {
+		return u.auxBackend.UnloadAuxiliaryModel(ctx, u.servedModel)
+	}
 	return u.backend.UnloadModel(ctx, u.servedModel)
 }
 
 func (l *Library) auxiliaryBackendForModelUnload(modelID string) (IdleUnloadableBackend, string) {
-	trimmed := strings.TrimSpace(modelID)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(modelID), "omlx-embed:"))
 	if trimmed == "" || len(l.backends) == 0 {
 		return nil, ""
 	}
+	var fallback *auxiliaryEmbeddingUnloader
 	for _, backend := range l.backends {
 		embProv, ok := backend.(embeddingModelsProvider)
 		if !ok {
@@ -1041,18 +1098,34 @@ func (l *Library) auxiliaryBackendForModelUnload(modelID string) (IdleUnloadable
 		if !ok {
 			continue
 		}
+		auxUnloadable, _ := backend.(AuxiliaryUnloadableBackend)
 		for _, em := range embProv.EmbeddingModels() {
-			if strings.TrimSpace(em.ID) == trimmed || strings.TrimSpace(em.ServedModel) == trimmed {
-				served := strings.TrimSpace(em.ServedModel)
-				if served == "" {
-					served = trimmed
-				}
-				return auxiliaryEmbeddingUnloader{
-					backend:     unloadable,
-					servedModel: served,
-				}, EngineOMLX
+			emID := strings.TrimSpace(em.ID)
+			emServed := strings.TrimSpace(em.ServedModel)
+			normServed := NormalizeOMLXModelID(emServed)
+			if emID != trimmed && emServed != trimmed && (normServed == "" || normServed != trimmed) {
+				continue
+			}
+			served := emServed
+			if served == "" {
+				served = trimmed
+			}
+			unloader := auxiliaryEmbeddingUnloader{
+				backend:     unloadable,
+				auxBackend:  auxUnloadable,
+				servedModel: served,
+			}
+			if emID == trimmed {
+				return unloader, EngineOMLX
+			}
+			if fallback == nil {
+				cand := unloader
+				fallback = &cand
 			}
 		}
+	}
+	if fallback != nil {
+		return *fallback, EngineOMLX
 	}
 	return nil, ""
 }

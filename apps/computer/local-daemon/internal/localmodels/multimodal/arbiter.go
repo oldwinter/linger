@@ -456,6 +456,7 @@ func (c *OMLXLLMController) LoadedModels(ctx context.Context) ([]LoadedModelInfo
 		}
 	}
 	if embProv, ok := c.backend.(omlxEmbeddingModelsProvider); ok {
+		auxPinnedBackend, _ := c.backend.(localmodels.AuxiliaryPinnedModelBackend)
 		for _, em := range embProv.EmbeddingModels() {
 			state := strings.TrimSpace(em.State)
 			if state != "" && state != "loaded" {
@@ -480,8 +481,12 @@ func (c *OMLXLLMController) LoadedModels(ctx context.Context) ([]LoadedModelInfo
 				memBytes = localmodels.DefaultAuxiliaryModelFallbackBytes
 			}
 			_, isPinned := c.pinnedIDs[id]
-			if !isPinned && pinnedBackend != nil {
-				isPinned = pinnedBackend.IsModelPinned(id) || (strings.TrimSpace(em.ServedModel) != "" && pinnedBackend.IsModelPinned(em.ServedModel))
+			if !isPinned {
+				if auxPinnedBackend != nil {
+					isPinned = auxPinnedBackend.IsAuxiliaryModelPinned(id) || (strings.TrimSpace(em.ServedModel) != "" && auxPinnedBackend.IsAuxiliaryModelPinned(em.ServedModel))
+				} else if pinnedBackend != nil {
+					isPinned = pinnedBackend.IsModelPinned(id) || (strings.TrimSpace(em.ServedModel) != "" && pinnedBackend.IsModelPinned(em.ServedModel))
+				}
 			}
 			out = append(out, LoadedModelInfo{
 				ID:          id,

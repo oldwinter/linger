@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1446,19 +1447,20 @@ func TestOMLXAuxPinRetryTargetsExactCatalogServedIDDespiteWireAliasCollision(t *
 				if len(auxFootprints) != 1 || auxFootprints[0].MemoryBytes != 500_000_000 {
 					t.Fatalf("Refresh %d LoadedAuxiliaryModels() = %+v, want 1 loaded 500MB auxiliary footprint", step, auxFootprints)
 				}
-				wantFootprintPinned := wantAuxPinned || (tc.chatPinned && tc.auxServedID == chatWireID)
-				if auxFootprints[0].Pinned != wantFootprintPinned {
-					t.Fatalf("Refresh %d LoadedAuxiliaryModels()[0].Pinned = %v, want %v", step, auxFootprints[0].Pinned, wantFootprintPinned)
+				if auxFootprints[0].Pinned != wantAuxPinned {
+					t.Fatalf("Refresh %d LoadedAuxiliaryModels()[0].Pinned = %v, want %v", step, auxFootprints[0].Pinned, wantAuxPinned)
 				}
-				rel, leaseErr := lib.AcquireAuxiliaryUseCheckedWithError("omlx-embed:" + tc.auxServedID)
-				if wantFootprintPinned {
-					if leaseErr != nil {
-						t.Fatalf("Refresh %d AcquireAuxiliaryUseCheckedWithError(omlx-embed:%s) err = %v, want nil for pinned embedding", step, tc.auxServedID, leaseErr)
+				for _, auxSelector := range []string{"omlx-embed:" + tc.auxServedID, "omlx-embed:" + embs[0].ID} {
+					rel, leaseErr := lib.AcquireAuxiliaryUseCheckedWithError(auxSelector)
+					if wantAuxPinned {
+						if leaseErr != nil {
+							t.Fatalf("Refresh %d AcquireAuxiliaryUseCheckedWithError(%s) err = %v, want nil for pinned embedding", step, auxSelector, leaseErr)
+						}
+						rel()
+					} else if leaseErr == nil {
+						rel()
+						t.Fatalf("Refresh %d AcquireAuxiliaryUseCheckedWithError(%s) succeeded while unpinned under active exclusive lease", step, auxSelector)
 					}
-					rel()
-				} else if leaseErr == nil {
-					rel()
-					t.Fatalf("Refresh %d AcquireAuxiliaryUseCheckedWithError(omlx-embed:%s) succeeded while unpinned under active exclusive lease", step, tc.auxServedID)
 				}
 				wantCanUnload := !tc.chatPinned
 				if got := lib.CanUnloadIdle(chatWireID); got != wantCanUnload {
@@ -2550,6 +2552,635 @@ func TestOMLXAuxPinArbiterVisibilityAndPinnedExecutionAcrossChatCollisionAndWire
 		}
 		if pinnedCount != 2 || unpinnedCount != 1 {
 			t.Fatalf("LoadedAuxiliaryModels() pinned=%d unpinned=%d (%+v), want pinned=2 unpinned=1", pinnedCount, unpinnedCount, aux)
+		}
+	})
+}
+
+func TestOMLXAuxPinR5RoleResolutionRegressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("p2_1_unload_embedding_alias_with_leased_colliding_chat_unloads_only_embedding", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu          sync.Mutex
+			unloadPaths []string
+			chatLoaded  = true
+			embLoaded   = true
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.EscapedPath(), "/unload"):
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				unloadPaths = append(unloadPaths, r.URL.EscapedPath())
+				switch r.URL.EscapedPath() {
+				case "/admin/api/models/" + url.PathEscape("team/alpha") + "/unload":
+					chatLoaded = false
+				case "/admin/api/models/" + url.PathEscape("team--alpha") + "/unload":
+					embLoaded = false
+				}
+				mu.Unlock()
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+				mu.Lock()
+				cLoaded := chatLoaded
+				eLoaded := embLoaded
+				mu.Unlock()
+				_, _ = fmt.Fprintf(w,
+					`{"models":[{"id":"team/alpha","model_type":"llm","loaded":%t,"is_pinned":false,"max_model_len":32768,"actual_size":5800000000},{"id":"team--alpha","model_type":"embedding","loaded":%t,"is_pinned":false,"actual_size":3000000000}]}`,
+					cLoaded,
+					eLoaded,
+				)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			APIKey:           "sk-r5-p2-1-leased",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			Backends:       []LocalModelBackend{backend},
+			StateDirectory: t.TempDir(),
+		})
+		t.Cleanup(func() {
+			lib.Close()
+			_ = backend.Close(context.Background())
+		})
+
+		ctx := context.Background()
+		snap := lib.Refresh(ctx)
+		if len(snap.Models) != 1 || snap.Models[0].ID != "team--alpha" {
+			t.Fatalf("Refresh snapshot = %+v, want chat wire ID team--alpha", snap)
+		}
+		_, releaseChat, err := lib.AcquireUseCheckedWithError(snap.Models[0].PiModel)
+		if err != nil {
+			t.Fatalf("AcquireUseCheckedWithError(%q): %v", snap.Models[0].PiModel, err)
+		}
+		defer releaseChat()
+
+		deadline := time.Now().Add(5 * time.Second)
+		if refusal, answered := lib.Act(ctx, Action{Name: ActionUnload, Model: snap.Models[0].ID}, deadline); !answered || refusal == nil || refusal.Code != CodeModelBusy {
+			t.Fatalf("Act(ActionUnload, chat=%q) = (%+v, %v), want (%s, true)", snap.Models[0].ID, refusal, answered, CodeModelBusy)
+		}
+
+		embs := backend.EmbeddingModels()
+		if len(embs) != 1 || embs[0].ID != "omlx-aux--team--alpha" || embs[0].ServedModel != "team--alpha" {
+			t.Fatalf("EmbeddingModels() = %+v, want disambiguated omlx-aux--team--alpha", embs)
+		}
+		if refusal, answered := lib.Act(ctx, Action{Name: ActionUnload, Model: embs[0].ID}, deadline); !answered || refusal != nil {
+			t.Fatalf("Act(ActionUnload, emb=%q) = (%+v, %v), want (nil, true)", embs[0].ID, refusal, answered)
+		}
+
+		wantEmbUnload := "/admin/api/models/" + url.PathEscape("team--alpha") + "/unload"
+		mu.Lock()
+		gotPaths := append([]string(nil), unloadPaths...)
+		stillChatLoaded := chatLoaded
+		mu.Unlock()
+		if len(gotPaths) != 1 || gotPaths[0] != wantEmbUnload {
+			t.Fatalf("unload POST paths = %v, want [%s]", gotPaths, wantEmbUnload)
+		}
+		if !stillChatLoaded {
+			t.Fatal("unloading embedding alias unloaded leased chat model team/alpha")
+		}
+	})
+
+	t.Run("p2_1_unload_embedding_alias_without_lease_targets_embedding_served_id", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu          sync.Mutex
+			unloadPaths []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.EscapedPath(), "/unload"):
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				unloadPaths = append(unloadPaths, r.URL.EscapedPath())
+				mu.Unlock()
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+				_, _ = io.WriteString(w, `{"models":[`+
+					`{"id":"team/alpha","model_type":"llm","loaded":true,"is_pinned":false,"max_model_len":32768,"actual_size":5800000000},`+
+					`{"id":"team--alpha","model_type":"embedding","loaded":true,"is_pinned":false,"actual_size":3000000000}`+
+					`]}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			APIKey:           "sk-r5-p2-1-unleased",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			Backends:       []LocalModelBackend{backend},
+			StateDirectory: t.TempDir(),
+		})
+		t.Cleanup(func() {
+			lib.Close()
+			_ = backend.Close(context.Background())
+		})
+
+		ctx := context.Background()
+		lib.Refresh(ctx)
+		embs := backend.EmbeddingModels()
+		if len(embs) != 1 {
+			t.Fatalf("EmbeddingModels() = %+v, want 1 entry", embs)
+		}
+		if refusal, answered := lib.Act(ctx, Action{Name: ActionUnload, Model: embs[0].ID}, time.Now().Add(5*time.Second)); !answered || refusal != nil {
+			t.Fatalf("Act(ActionUnload, %q) = (%+v, %v), want (nil, true)", embs[0].ID, refusal, answered)
+		}
+
+		wantEmbUnload := "/admin/api/models/" + url.PathEscape("team--alpha") + "/unload"
+		mu.Lock()
+		gotPaths := append([]string(nil), unloadPaths...)
+		mu.Unlock()
+		if len(gotPaths) != 1 || gotPaths[0] != wantEmbUnload {
+			t.Fatalf("unload POST paths = %v, want [%s]", gotPaths, wantEmbUnload)
+		}
+	})
+
+	t.Run("p2_2_chat_id_with_omlx_embed_prefix_http202_keeps_chat_precedence_and_zero_false_reclaim", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu          sync.Mutex
+			unloadPaths []string
+			embLoaded   = true
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.EscapedPath(), "/unload"):
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				unloadPaths = append(unloadPaths, r.URL.EscapedPath())
+				if r.URL.EscapedPath() == "/admin/api/models/alpha/unload" {
+					embLoaded = false
+				}
+				mu.Unlock()
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = io.WriteString(w, `{"status":"draining"}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+				mu.Lock()
+				eLoaded := embLoaded
+				mu.Unlock()
+				_, _ = fmt.Fprintf(w,
+					`{"models":[{"id":"omlx-embed:alpha","model_type":"llm","loaded":true,"is_pinned":false,"max_model_len":32768,"actual_size":5800000000},{"id":"alpha","model_type":"embedding","loaded":%t,"is_pinned":false,"actual_size":3000000000}]}`,
+					eLoaded,
+				)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:            srv.URL,
+			APIKey:             "sk-r5-p2-2-202",
+			TotalMemoryBytes:   24 << 30,
+			UnloadPollInterval: 20 * time.Millisecond,
+			UnloadDrainTimeout: 110 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			Backends:       []LocalModelBackend{backend},
+			StateDirectory: t.TempDir(),
+		})
+		t.Cleanup(func() {
+			lib.Close()
+			_ = backend.Close(context.Background())
+		})
+
+		ctx := context.Background()
+		snap := lib.Refresh(ctx)
+		if len(snap.Models) != 1 || snap.Models[0].ID != "omlx-embed:alpha" {
+			t.Fatalf("Refresh snapshot = %+v, want chat ID omlx-embed:alpha", snap)
+		}
+
+		rep := lib.UnloadIdleModels(ctx, "omlx-embed:alpha")
+		wantChatUnload := "/admin/api/models/" + url.PathEscape("omlx-embed:alpha") + "/unload"
+		mu.Lock()
+		gotPaths := append([]string(nil), unloadPaths...)
+		mu.Unlock()
+		if len(gotPaths) != 1 || gotPaths[0] != wantChatUnload {
+			t.Fatalf("unload POST paths = %v, want [%s]", gotPaths, wantChatUnload)
+		}
+		if rep.Confirmed != 0 || rep.Failed != 1 || rep.ReclaimedBytes != 0 {
+			t.Fatalf("UnloadIdleModels(omlx-embed:alpha) = %+v, want Confirmed=0 Failed=1 ReclaimedBytes=0", rep)
+		}
+	})
+
+	t.Run("p2_2_chat_id_with_omlx_embed_prefix_http200_targets_chat_path_and_preserves_embedding", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu          sync.Mutex
+			unloadPaths []string
+			chatLoaded  = true
+			embLoaded   = true
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.EscapedPath(), "/unload"):
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				unloadPaths = append(unloadPaths, r.URL.EscapedPath())
+				switch r.URL.EscapedPath() {
+				case "/admin/api/models/" + url.PathEscape("omlx-embed:alpha") + "/unload":
+					chatLoaded = false
+				case "/admin/api/models/alpha/unload":
+					embLoaded = false
+				}
+				mu.Unlock()
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+				mu.Lock()
+				cLoaded := chatLoaded
+				eLoaded := embLoaded
+				mu.Unlock()
+				_, _ = fmt.Fprintf(w,
+					`{"models":[{"id":"omlx-embed:alpha","model_type":"llm","loaded":%t,"is_pinned":false,"max_model_len":32768,"actual_size":5800000000},{"id":"alpha","model_type":"embedding","loaded":%t,"is_pinned":false,"actual_size":3000000000}]}`,
+					cLoaded,
+					eLoaded,
+				)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			APIKey:           "sk-r5-p2-2-200",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			Backends:       []LocalModelBackend{backend},
+			StateDirectory: t.TempDir(),
+		})
+		t.Cleanup(func() {
+			lib.Close()
+			_ = backend.Close(context.Background())
+		})
+
+		ctx := context.Background()
+		lib.Refresh(ctx)
+		rep := lib.UnloadIdleModels(ctx, "omlx-embed:alpha")
+		wantChatUnload := "/admin/api/models/" + url.PathEscape("omlx-embed:alpha") + "/unload"
+		mu.Lock()
+		gotPaths := append([]string(nil), unloadPaths...)
+		stillEmbLoaded := embLoaded
+		mu.Unlock()
+		if len(gotPaths) != 1 || gotPaths[0] != wantChatUnload {
+			t.Fatalf("unload POST paths = %v, want [%s]", gotPaths, wantChatUnload)
+		}
+		if rep.Confirmed != 1 || rep.Failed != 0 || rep.ReclaimedBytes != 5_800_000_000 {
+			t.Fatalf("UnloadIdleModels(omlx-embed:alpha) = %+v, want Confirmed=1 Failed=0 ReclaimedBytes=5800000000", rep)
+		}
+		if !stillEmbLoaded {
+			t.Fatal("unloading chat omlx-embed:alpha unloaded embedding alpha")
+		}
+	})
+
+	t.Run("p2_3_pinned_chat_never_authorizes_colliding_unpinned_embedding_under_exclusive_lease", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+				_, _ = io.WriteString(w, `{"models":[`+
+					`{"id":"team/alpha","model_type":"llm","loaded":true,"is_pinned":true,"max_model_len":32768,"actual_size":5800000000},`+
+					`{"id":"team--alpha","model_type":"embedding","loaded":true,"is_pinned":false,"actual_size":3000000000}`+
+					`]}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			APIKey:           "sk-r5-p2-3",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			Backends:       []LocalModelBackend{backend},
+			StateDirectory: t.TempDir(),
+		})
+		t.Cleanup(func() {
+			lib.Close()
+			_ = backend.Close(context.Background())
+		})
+
+		ctx := context.Background()
+		lib.Refresh(ctx)
+		arb := newFakeArbiterGuard()
+		arb.setExclusive(true)
+		lib.SetMemoryArbiter(arb)
+
+		embs := backend.EmbeddingModels()
+		if len(embs) != 1 || embs[0].ID != "omlx-aux--team--alpha" {
+			t.Fatalf("EmbeddingModels() = %+v, want omlx-aux--team--alpha", embs)
+		}
+		if !backend.IsModelPinned("team/alpha") || !backend.IsModelPinned("team--alpha") {
+			t.Fatalf("expected pinned chat team/alpha (wire team--alpha) to report true, got (%v, %v)",
+				backend.IsModelPinned("team/alpha"), backend.IsModelPinned("team--alpha"))
+		}
+		if backend.IsModelPinned(embs[0].ID) || backend.IsModelPinned("omlx-embed:"+embs[0].ID) || backend.IsModelPinned("omlx-embed:team--alpha") {
+			t.Fatalf("expected unpinned embedding alias and selectors to report false, got alias=%v prefAlias=%v prefServed=%v",
+				backend.IsModelPinned(embs[0].ID),
+				backend.IsModelPinned("omlx-embed:"+embs[0].ID),
+				backend.IsModelPinned("omlx-embed:team--alpha"))
+		}
+
+		aux := lib.LoadedAuxiliaryModels()
+		if len(aux) != 1 || aux[0].MemoryBytes != 3_000_000_000 || aux[0].Pinned {
+			t.Fatalf("LoadedAuxiliaryModels() = %+v, want 1 loaded 3GB auxiliary footprint with Pinned=false", aux)
+		}
+		if gotEst, gotPinned := lib.estimateModelMemoryBytesForID("team--alpha"); gotEst != 5_800_000_000 || !gotPinned {
+			t.Fatalf("estimateModelMemoryBytesForID(chat wire team--alpha) = (%d, %v), want (5800000000, true)", gotEst, gotPinned)
+		}
+		if gotEst, gotPinned := lib.estimateModelMemoryBytesForID(embs[0].ID); gotEst != 3_000_000_000 || gotPinned {
+			t.Fatalf("estimateModelMemoryBytesForID(aux alias %q) = (%d, %v), want (3000000000, false)", embs[0].ID, gotEst, gotPinned)
+		}
+		for _, selector := range []string{"omlx-embed:" + embs[0].ID, "omlx-embed:team--alpha"} {
+			if rel, leaseErr := lib.AcquireAuxiliaryUseCheckedWithError(selector); leaseErr == nil {
+				rel()
+				t.Fatalf("AcquireAuxiliaryUseCheckedWithError(%q) succeeded for unpinned embedding under active exclusive lease", selector)
+			}
+		}
+	})
+
+	t.Run("p2_2_both_roles_pin_lease_and_unload_when_chat_id_starts_with_omlx_embed_prefix", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu          sync.Mutex
+			chatPinned  bool
+			embPinned   = true
+			embSize     = uint64(500_000_000)
+			chatLoaded  = true
+			embLoaded   = true
+			unloadPaths []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodPut:
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusNoContent)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.EscapedPath(), "/unload"):
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				unloadPaths = append(unloadPaths, r.URL.EscapedPath())
+				if r.URL.EscapedPath() == "/admin/api/models/alpha/unload" {
+					embLoaded = false
+				}
+				if r.URL.EscapedPath() == "/admin/api/models/"+url.PathEscape("omlx-embed:alpha")+"/unload" {
+					chatLoaded = false
+				}
+				mu.Unlock()
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+				mu.Lock()
+				cp, ep, es, cl, el := chatPinned, embPinned, embSize, chatLoaded, embLoaded
+				mu.Unlock()
+				_, _ = fmt.Fprintf(w,
+					`{"models":[{"id":"omlx-embed:alpha","model_type":"llm","loaded":%t,"is_pinned":%t,"max_model_len":32768,"actual_size":5800000000},{"id":"alpha","model_type":"embedding","loaded":%t,"is_pinned":%t,"actual_size":%d}]}`,
+					cl, cp, el, ep, es,
+				)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:          srv.URL,
+			APIKey:           "sk-r5-p2-2-both-roles",
+			TotalMemoryBytes: 24 << 30,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			Backends:       []LocalModelBackend{backend},
+			StateDirectory: t.TempDir(),
+		})
+		t.Cleanup(func() {
+			lib.Close()
+			_ = backend.Close(context.Background())
+		})
+
+		ctx := context.Background()
+		arb := newFakeArbiterGuard()
+		arb.setExclusive(true)
+		lib.SetMemoryArbiter(arb)
+
+		// Phase 1: chat omlx-embed:alpha unpinned, embedding alpha pinned.
+		lib.Refresh(ctx)
+		if backend.IsModelPinned("omlx-embed:alpha") {
+			t.Fatal("IsModelPinned(omlx-embed:alpha) = true for unpinned chat, want false")
+		}
+		if !backend.IsAuxiliaryModelPinned("alpha") || !backend.IsAuxiliaryModelPinned("omlx-embed:alpha") {
+			t.Fatal("expected IsAuxiliaryModelPinned(alpha / omlx-embed:alpha) = true")
+		}
+		if !lib.CanUnloadIdle("omlx-embed:alpha") {
+			t.Fatal("CanUnloadIdle(omlx-embed:alpha) = false for unpinned chat, want true")
+		}
+		if err := lib.CheckModelExecutionAllowed("omlx-embed:alpha"); err == nil {
+			t.Fatal("CheckModelExecutionAllowed(omlx-embed:alpha) = nil for unpinned chat under exclusive lease, want refusal")
+		}
+		rel, err := lib.AcquireAuxiliaryUseCheckedWithError("omlx-embed:alpha")
+		if err != nil {
+			t.Fatalf("AcquireAuxiliaryUseCheckedWithError(omlx-embed:alpha) = %v, want nil for pinned embedding alpha", err)
+		}
+		rel()
+
+		// Phase 2: chat omlx-embed:alpha pinned, embedding alpha unpinned (3 GB).
+		mu.Lock()
+		chatPinned = true
+		embPinned = false
+		embSize = 3_000_000_000
+		mu.Unlock()
+		lib.Refresh(ctx)
+		if !backend.IsModelPinned("omlx-embed:alpha") {
+			t.Fatal("IsModelPinned(omlx-embed:alpha) = false for pinned chat, want true")
+		}
+		if backend.IsAuxiliaryModelPinned("alpha") || backend.IsAuxiliaryModelPinned("omlx-embed:alpha") {
+			t.Fatal("expected IsAuxiliaryModelPinned(alpha / omlx-embed:alpha) = false after unpin")
+		}
+		if lib.CanUnloadIdle("omlx-embed:alpha") {
+			t.Fatal("CanUnloadIdle(omlx-embed:alpha) = true for pinned chat, want false")
+		}
+		if err := lib.CheckModelExecutionAllowed("omlx-embed:alpha"); err != nil {
+			t.Fatalf("CheckModelExecutionAllowed(omlx-embed:alpha) = %v, want nil for pinned chat", err)
+		}
+		aux := lib.LoadedAuxiliaryModels()
+		if len(aux) != 1 || aux[0].ID != "alpha" || aux[0].Pinned {
+			t.Fatalf("LoadedAuxiliaryModels() = %+v, want unpinned alpha", aux)
+		}
+		if rel2, err2 := lib.AcquireAuxiliaryUseCheckedWithError("omlx-embed:alpha"); err2 == nil {
+			rel2()
+			t.Fatal("AcquireAuxiliaryUseCheckedWithError(omlx-embed:alpha) succeeded for unpinned embedding under exclusive lease")
+		}
+		if refusal, answered := lib.Act(ctx, Action{Name: ActionUnload, Model: "alpha"}, time.Now().Add(5*time.Second)); !answered || refusal != nil {
+			t.Fatalf("Act(ActionUnload, alpha) = (%+v, %v), want (nil, true)", refusal, answered)
+		}
+		mu.Lock()
+		gotUnloads := append([]string(nil), unloadPaths...)
+		stillChatLoaded := chatLoaded
+		mu.Unlock()
+		if len(gotUnloads) != 1 || gotUnloads[0] != "/admin/api/models/alpha/unload" || !stillChatLoaded {
+			t.Fatalf("auxiliary unload paths=%v chatLoaded=%v, want [/admin/api/models/alpha/unload] and chatLoaded=true", gotUnloads, stillChatLoaded)
+		}
+	})
+
+	t.Run("p2_1_http202_auxiliary_unload_and_load_isolate_poll_settlement_from_colliding_chat", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			mu          sync.Mutex
+			chatLoaded  bool
+			embLoaded   = true
+			drainEmb    bool
+			embPolls    int
+			actionPaths []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/health":
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			case r.Method == http.MethodPost && (strings.HasSuffix(r.URL.EscapedPath(), "/unload") || strings.HasSuffix(r.URL.EscapedPath(), "/load")):
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				actionPaths = append(actionPaths, r.URL.EscapedPath())
+				if strings.HasSuffix(r.URL.EscapedPath(), "/load") && r.URL.EscapedPath() == "/admin/api/models/team--alpha/load" {
+					embLoaded = true
+					mu.Unlock()
+					_, _ = io.WriteString(w, `{"status":"ok"}`)
+					return
+				}
+				embPolls = 0
+				mu.Unlock()
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = io.WriteString(w, `{"status":"draining"}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/models/status":
+				mu.Lock()
+				if drainEmb {
+					embPolls++
+					if embPolls >= 2 {
+						embLoaded = false
+					}
+				}
+				cl, el := chatLoaded, embLoaded
+				mu.Unlock()
+				_, _ = fmt.Fprintf(w,
+					`{"models":[{"id":"team/alpha","model_type":"llm","loaded":%t,"is_pinned":false,"max_model_len":32768,"estimated_size":5800000000},{"id":"team--alpha","model_type":"embedding","loaded":%t,"is_pinned":false,"actual_size":3000000000}]}`,
+					cl, el,
+				)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		backend, err := NewOMLXBackend(OMLXConfig{
+			BaseURL:            srv.URL,
+			APIKey:             "sk-r5-p2-1-202",
+			TotalMemoryBytes:   24 << 30,
+			UnloadPollInterval: 20 * time.Millisecond,
+			UnloadDrainTimeout: 110 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewOMLXBackend: %v", err)
+		}
+		lib := New(Options{
+			Backends:       []LocalModelBackend{backend},
+			StateDirectory: t.TempDir(),
+		})
+		t.Cleanup(func() {
+			lib.Close()
+			_ = backend.Close(context.Background())
+		})
+
+		ctx := context.Background()
+		lib.Refresh(ctx)
+		embs := backend.EmbeddingModels()
+		if len(embs) != 1 || embs[0].ID != "omlx-aux--team--alpha" {
+			t.Fatalf("EmbeddingModels() = %+v, want omlx-aux--team--alpha", embs)
+		}
+
+		// 1. Colliding chat team/alpha is idle (loaded=false) while embedding stays loaded=true:
+		// HTTP 202 auxiliary unload MUST NOT falsely settle on the idle chat row.
+		if err := backend.UnloadAuxiliaryModel(ctx, "team--alpha"); err == nil || !strings.Contains(err.Error(), "unload drain timed out") {
+			t.Fatalf("UnloadAuxiliaryModel(team--alpha) while still loaded = %v, want unload drain timeout", err)
+		}
+
+		// 2. Colliding chat team/alpha is loaded=true while embedding drains to loaded=false on poll 2:
+		// HTTP 202 auxiliary unload via Library.Act(embs[0].ID) MUST settle cleanly.
+		mu.Lock()
+		chatLoaded = true
+		drainEmb = true
+		actionPaths = nil
+		mu.Unlock()
+		if refusal, answered := lib.Act(ctx, Action{Name: ActionUnload, Model: embs[0].ID}, time.Now().Add(5*time.Second)); !answered || refusal != nil {
+			t.Fatalf("Act(ActionUnload, %q) = (%+v, %v), want (nil, true)", embs[0].ID, refusal, answered)
+		}
+
+		// 3. LoadAuxiliaryModel(team--alpha) MUST target /admin/api/models/team--alpha/load, never team%2Falpha.
+		mu.Lock()
+		drainEmb = false
+		mu.Unlock()
+		if err := backend.LoadAuxiliaryModel(ctx, "team--alpha"); err != nil {
+			t.Fatalf("LoadAuxiliaryModel(team--alpha): %v", err)
+		}
+		mu.Lock()
+		gotActions := append([]string(nil), actionPaths...)
+		mu.Unlock()
+		wantActions := []string{"/admin/api/models/team--alpha/unload", "/admin/api/models/team--alpha/load"}
+		if !slices.Equal(gotActions, wantActions) {
+			t.Fatalf("HTTP lifecycle paths = %v, want %v", gotActions, wantActions)
 		}
 	})
 }
