@@ -6,10 +6,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   buildChangelogFeed,
+  compareSemver,
   type ChangelogSourceFile,
 } from "../../../../scripts/ci/changelog.mjs";
 import { loadBundledChangelog } from "../../scripts/build-steps.mjs";
-import type { DesktopChangelogFeed } from "../shared/api.js";
+import type {
+  DesktopChangelogEntry,
+  DesktopChangelogFeed,
+} from "../shared/api.js";
 import { ChangelogClient, parseChangelogFeed } from "./changelog.js";
 import { changelogFeedUrls, DEFAULT_FEED_URL } from "./update-manifest.js";
 
@@ -91,15 +95,29 @@ describe("ChangelogClient", () => {
     ) as ChangelogSourceFile;
     const built = buildChangelogFeed(raw);
     expect(built.releases.length).toBeGreaterThan(0);
-    const latestVersion = built.releases[0]!.version;
     const parsed = parseChangelogFeed(built);
     expect(parsed).not.toBeNull();
-    expect(parsed?.releases.some((r) => r.version === latestVersion)).toBe(
-      true,
+    const versions = raw.releases
+      .map((entry) => entry.version)
+      .sort((a, b) => compareSemver(b, a));
+    const windowSize = 20;
+    expect(parsed?.releases.map((entry) => entry.version)).toEqual(
+      versions.slice(0, windowSize),
     );
 
-    const bundled = loadBundledChangelog(desktopDir, latestVersion);
-    expect(parseChangelogFeed(bundled)).not.toBeNull();
+    // Check each 20-release bundle so older entries stay covered when a new
+    // release pushes them out of the latest feed.
+    const history = new Map<string, DesktopChangelogEntry>();
+    for (let i = 0; i < versions.length; i += windowSize) {
+      const bundled = parseChangelogFeed(
+        loadBundledChangelog(desktopDir, versions[i]!),
+      );
+      expect(bundled?.releases.map((entry) => entry.version)).toEqual(
+        versions.slice(i, i + windowSize),
+      );
+      if (i === 0) expect(bundled?.releases).toEqual(parsed?.releases);
+      for (const entry of bundled!.releases) history.set(entry.version, entry);
+    }
 
     // Ensure recent shipped releases remain present in releases.json
     // so About > Changelog and What's New are never blank (#1572).
@@ -112,7 +130,7 @@ describe("ChangelogClient", () => {
       "0.7.0",
       "0.6.0",
     ]) {
-      const entry = parsed?.releases.find((r) => r.version === requiredVersion);
+      const entry = history.get(requiredVersion);
       expect(
         entry,
         `missing ${requiredVersion} in releases.json`,
@@ -123,17 +141,17 @@ describe("ChangelogClient", () => {
 
     // 0.10.2 is a pure bug-fix patch entry (highlights: [] with fixes) and
     // explicit module / actionPath metadata survives build -> bundle -> parse.
-    const entry0102 = parsed?.releases.find((r) => r.version === "0.10.2");
+    const entry0102 = history.get("0.10.2");
     expect(entry0102).toBeDefined();
     expect(entry0102!.zh.highlights).toEqual([]);
     expect(entry0102!.zh.fixes.length).toBeGreaterThan(0);
     expect(entry0102!.en.highlights).toEqual([]);
     expect(entry0102!.en.fixes.length).toBeGreaterThan(0);
 
-    const entry0100 = parsed?.releases.find((r) => r.version === "0.10.0");
+    const entry0100 = history.get("0.10.0");
     expect(entry0100?.zh.highlights[0]?.module).toBe("settings");
     expect(entry0100?.zh.highlights[0]?.actionPath).toBe("settings/system");
-    const entry090 = parsed?.releases.find((r) => r.version === "0.9.0");
+    const entry090 = history.get("0.9.0");
     expect(entry090?.zh.highlights[2]?.module).toBe("settings");
     expect(entry090?.en.highlights[2]?.module).toBe("settings");
 
