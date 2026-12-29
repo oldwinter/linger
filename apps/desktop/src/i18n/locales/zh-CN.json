@@ -372,6 +372,7 @@
     "settingsIdleTtlLabel": "空闲模型自动卸载",
     "settingsIdleTtlOff": "从不（常驻内存）",
     "settingsLanguageEn": "English",
+    "settingsLanguageFailed": "未能切换语言，请重试。",
     "settingsLanguageLabel": "界面语言",
     "settingsLanguageZh": "简体中文",
     "settingsPowerAwakeDesc": "本地模型忙碌时自动防止电脑休眠，完成后自动恢复正常省电。",

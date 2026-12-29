@@ -284,6 +284,7 @@ export const gatewayMessages = defineMessages("gatewayConsole", {
   settingsThemeBlack: "Pure Black",
   settingsLanguageLabel: "Language",
   settingsLanguageEn: "English",
+  settingsLanguageFailed: "Could not switch languages. Try again.",
   settingsLanguageZh: "\u7b80\u4f53\u4e2d\u6587",
   settingsAirgapLabel: "Air-Gapped Mode",
   settingsAirgapDesc:

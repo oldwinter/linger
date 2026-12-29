@@ -890,6 +890,10 @@
         box-shadow: var(--shadow-sm);
       }
 
+      .seg-btn[aria-disabled="true"] {
+        cursor: progress;
+      }
+
       /* Modal */
       .modal-backdrop {
         position: fixed;
@@ -1799,9 +1803,16 @@
 
                 <div class="row-item">
                   <div class="row-meta">
-                    <strong data-t="settingsLanguageLabel">Language</strong>
+                    <strong id="language-label" data-t="settingsLanguageLabel"
+                      >Language</strong
+                    >
                   </div>
-                  <div class="segmented" id="lang-segmented">
+                  <div
+                    class="segmented"
+                    id="lang-segmented"
+                    role="group"
+                    aria-labelledby="language-label"
+                  >
                     <button
                       type="button"
                       class="seg-btn"
@@ -2388,6 +2399,9 @@
           }
         }
 
+        // A normal data refresh also translates the panel. Otherwise translate
+        // its cached rows when shown, before waiting for any new data.
+        const pendingTranslations = new Map();
         function setTab(nextTab) {
           state.tab = nextTab;
           for (const item of document.querySelectorAll(".nav-item")) {
@@ -2399,6 +2413,7 @@
           for (const panel of document.querySelectorAll(".section-panel")) {
             panel.classList.toggle("active", panel.id === `panel-${nextTab}`);
           }
+          pendingTranslations.get(nextTab)?.();
           if (nextTab === "network") void refreshNetwork();
           if (nextTab === "resources") void refreshResources();
           if (nextTab === "models") {
@@ -2907,6 +2922,12 @@
           $("input-port").readOnly = !reachable;
         }
 
+        // Register labels on cached rows for the same in-place updates as static text.
+        function setTranslatedText(element, key) {
+          element.dataset.t = key;
+          element.textContent = t(key);
+        }
+
         let renderedEndpoints = [];
         function renderGatewayEndpoints(s) {
           const base = s?.baseUrl ?? "http://127.0.0.1:23333/v1";
@@ -2926,35 +2947,35 @@
             models: rawEp.models ?? `${base}/models`,
           };
           const rows = [
-            { method: "BASE", name: t("endpointBase"), url: ep.base },
-            { method: "POST", name: t("endpointChat"), url: ep.openaiChat },
+            { method: "BASE", labelKey: "endpointBase", url: ep.base },
+            { method: "POST", labelKey: "endpointChat", url: ep.openaiChat },
             {
               method: "POST",
-              name: t("endpointResponses"),
+              labelKey: "endpointResponses",
               url: ep.openaiResponses,
             },
             {
               method: "POST",
-              name: t("endpointAnthropic"),
+              labelKey: "endpointAnthropic",
               url: ep.anthropicMessages,
             },
             {
               method: "POST",
-              name: t("endpointEmbeddings"),
+              labelKey: "endpointEmbeddings",
               url: ep.openaiEmbeddings,
             },
             {
               method: "POST",
-              name: t("endpointTranscriptions"),
+              labelKey: "endpointTranscriptions",
               url: ep.audioTranscriptions,
             },
-            { method: "POST", name: t("endpointSpeech"), url: ep.audioSpeech },
+            { method: "POST", labelKey: "endpointSpeech", url: ep.audioSpeech },
             {
               method: "POST",
-              name: t("endpointImages"),
+              labelKey: "endpointImages",
               url: ep.imagesGenerations ?? `${base}/images/generations`,
             },
-            { method: "GET", name: t("endpointModels"), url: ep.models },
+            { method: "GET", labelKey: "endpointModels", url: ep.models },
           ];
           const epList = $("endpoint-list");
           // Keep the focused Copy button when a poll only updates counters.
@@ -2970,7 +2991,7 @@
             mTag.textContent = row.method;
             const nSpan = document.createElement("span");
             nSpan.className = "endpoint-name";
-            nSpan.textContent = row.name;
+            setTranslatedText(nSpan, row.labelKey);
             const uSpan = document.createElement("span");
             uSpan.className = "endpoint-url";
             uSpan.textContent = row.url;
@@ -2978,7 +2999,7 @@
             const cBtn = document.createElement("button");
             cBtn.type = "button";
             cBtn.className = "btn btn-sm";
-            cBtn.textContent = t("actionCopy");
+            setTranslatedText(cBtn, "actionCopy");
             cBtn.addEventListener("click", () => void copyText(row.url));
             div.append(mTag, nSpan, uSpan, cBtn);
             epList.appendChild(div);
@@ -3008,13 +3029,13 @@
             if (urls.length === 0) {
               const p = document.createElement("div");
               p.className = "subtext";
-              p.textContent = t("lanNoInterfaces");
+              setTranslatedText(p, "lanNoInterfaces");
               lanUrlsBox.appendChild(p);
             } else {
               const lbl = document.createElement("div");
               lbl.className = "subtext";
               lbl.style.marginBottom = "8px";
-              lbl.textContent = t("lanAddressesLabel");
+              setTranslatedText(lbl, "lanAddressesLabel");
               lanUrlsBox.appendChild(lbl);
               for (const url of urls) {
                 const line = document.createElement("div");
@@ -3029,7 +3050,7 @@
                 const copyBtn = document.createElement("button");
                 copyBtn.type = "button";
                 copyBtn.className = "btn btn-sm";
-                copyBtn.textContent = t("actionCopy");
+                setTranslatedText(copyBtn, "actionCopy");
                 copyBtn.addEventListener("click", () => void copyText(url));
                 line.append(code, copyBtn);
                 lanUrlsBox.appendChild(line);
@@ -3040,7 +3061,17 @@
           }
         }
 
+        function renderGatewayKey() {
+          $("api-key-display").textContent =
+            state.revealedKey ??
+            (state.gwStatus?.maskedApiKey || "sk-lx-••••••••");
+          $("btn-reveal-key").textContent = state.revealedKey
+            ? t("actionHide")
+            : t("actionReveal");
+        }
+
         function renderGatewaySection() {
+          pendingTranslations.delete("gateway");
           renderGatewayStatus();
           const s = state.gwStatus;
           const m = state.metrics;
@@ -3065,11 +3096,7 @@
           if (document.activeElement !== portInput && s?.port) {
             portInput.value = String(s.port);
           }
-          $("api-key-display").textContent =
-            state.revealedKey ?? (s?.maskedApiKey || "sk-lx-••••••••");
-          $("btn-reveal-key").textContent = state.revealedKey
-            ? t("actionHide")
-            : t("actionReveal");
+          renderGatewayKey();
 
           const unauthSwitch = $("switch-loopback-unauth");
           const lanLocked = Boolean(s?.lanEnabled);
@@ -3235,6 +3262,7 @@
         }
 
         function renderLocalModelsSection() {
+          pendingTranslations.delete("models");
           const models = Array.isArray(state.models) ? state.models : [];
           const loadedCount = models.filter((m) => m.state === "loaded").length;
           $("local-models-summary").textContent = t("localModelsCount", {
@@ -3385,7 +3413,7 @@
           const items = catalogModels.filter((item) => !item.installed);
           const layout = JSON.stringify([
             airgapBlocked,
-            t("actionCancelDownload"),
+            MESSAGES.language,
             items.map((item) => [
               item.id,
               item.name,
@@ -3727,6 +3755,7 @@
         }
 
         function renderNetworkSection() {
+          pendingTranslations.delete("network");
           const cloudBadge = $("network-cloud-badge");
           const tbody = $("network-tbody");
           tbody.replaceChildren();
@@ -3827,6 +3856,7 @@
         }
 
         function renderResourcesSection() {
+          pendingTranslations.delete("resources");
           const snap = state.resources;
           const gm = state.gatewayMode;
           const standalone = isStandaloneMode();
@@ -4006,12 +4036,6 @@
           const cfg = state.settings;
           if (!cfg) return;
           applyTheme(cfg.theme);
-          for (const btn of document.querySelectorAll("[data-lang-val]")) {
-            btn.classList.toggle(
-              "active",
-              btn.getAttribute("data-lang-val") === cfg.language,
-            );
-          }
           $("switch-auto-start").setAttribute(
             "aria-checked",
             String(cfg.autoStartGateway !== false),
@@ -5060,24 +5084,40 @@
         const langButtons = Array.from(
           document.querySelectorAll("[data-lang-val]"),
         );
+        let languageErrorTimer;
+        let pendingLanguage;
+        function renderLanguageChoice() {
+          for (const btn of langButtons) {
+            const selected =
+              btn.getAttribute("data-lang-val") === MESSAGES.language;
+            btn.classList.toggle("active", selected);
+            btn.setAttribute("aria-pressed", String(selected));
+            // Native disabled would discard keyboard focus while saving.
+            btn.setAttribute("aria-disabled", String(Boolean(pendingLanguage)));
+          }
+        }
+        renderLanguageChoice();
         for (const btn of langButtons) {
           btn.addEventListener("click", async () => {
             const language = btn.getAttribute("data-lang-val");
-            if (!language) return;
-            await runLockedAction(
-              "settings-lang",
-              async () => {
-                const next = await api.settings.update({ language });
-                if (next && typeof next === "object") {
-                  state.settings = next;
-                }
-                window.location?.reload?.();
-              },
-              {
-                controls: langButtons,
-                onSettled: () => renderSettingsSection(),
-              },
-            );
+            if (pendingLanguage || !language || language === MESSAGES.language)
+              return;
+            const request = { language };
+            pendingLanguage = request;
+            renderLanguageChoice();
+            try {
+              await api.settings.update(request);
+            } catch {
+              if (pendingLanguage === request) {
+                showToast(t("settingsLanguageFailed"), true);
+                languageErrorTimer = state.toastTimer;
+              }
+            } finally {
+              if (pendingLanguage === request) {
+                pendingLanguage = null;
+                renderLanguageChoice();
+              }
+            }
           });
         }
         $("select-idle-ttl").addEventListener("change", async (e) => {
@@ -5254,6 +5294,40 @@
         });
 
         // Live push subscriptions
+        api.settings.onLanguageChanged?.((payload) => {
+          if (!payload?.messages || payload.language === MESSAGES.language)
+            return;
+          // The saved language arrives before the settings reply finishes
+          // reading daemon status. A reversal can start immediately.
+          if (payload.language === pendingLanguage?.language)
+            pendingLanguage = null;
+          if (languageErrorTimer === state.toastTimer) {
+            clearTimeout(languageErrorTimer);
+            $("toast").classList.add("hidden");
+          }
+          renderStaticMessages(payload);
+          renderLanguageChoice();
+          state.revealedKey = null;
+          state.docsRevealedKey = null;
+          renderTopBar();
+          renderSettingsSection();
+          renderGatewayStatus();
+          renderGatewayKey();
+          renderDocsModal();
+          pendingTranslations.set("gateway", renderGatewaySection);
+          pendingTranslations.set("models", renderLocalModelsSection);
+          pendingTranslations.set("network", renderNetworkSection);
+          pendingTranslations.set("resources", renderResourcesSection);
+          pendingTranslations.get(state.tab)?.();
+          if (state.pendingRemoveModelId) {
+            const model = state.models.find(
+              (item) => item.id === state.pendingRemoveModelId,
+            );
+            $("remove-model-body").textContent = t("removeModelConfirmBody", {
+              model: model?.name || state.pendingRemoveModelId,
+            });
+          }
+        });
         api.gatewayMode.onState(applyGatewayMode);
         api.airgap.onState((next) => {
           applyAirgap(next);
