@@ -1504,9 +1504,7 @@ func TestP2_2_ONNXAdapterCloseRetainsResidentProviderUntilProcessReap(t *testing
 func TestP1_3_SherpaAudioGatedByMemoryArbiterExclusiveLeaseAndHeadroom(t *testing.T) {
 	t.Parallel()
 
-	wavFixture := make([]byte, 64)
-	copy(wavFixture[:4], "RIFF")
-	copy(wavFixture[8:12], "WAVE")
+	wavFixture := makeValidTestPCM16WAV()
 	wavB64 := base64.StdEncoding.EncodeToString(wavFixture)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2000,7 +1998,7 @@ func TestR3_P1_2_SherpaHardwareReloadWhileBusyRespectsOneCopyBudget(t *testing.T
 	}
 	t.Cleanup(func() { _ = prov.Close(context.Background()) })
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	firstDone := make(chan error, 1)
 	go func() {
 		_, trErr := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
@@ -2117,7 +2115,7 @@ func TestR3_P1_3_MLXColdStartDoesNotHideSherpaResidencyBytes(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = prov.Close(context.Background()) })
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	// 1. Load Sherpa FunASR so it is resident at 1,288,490,188 bytes.
 	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDFunASRNano,
@@ -2223,7 +2221,7 @@ func TestR3_P1_4_SherpaUnloadRetainsResidentAccountingUntilUnloadFinishes(t *tes
 			_, _ = w.Write([]byte(`{"text":"ok","language":"en","duration_ms":50,"model":"lx-funasr-nano-int8","effective_device":"cpu"}`))
 		case "/v1/tts/synthesize":
 			w.Header().Set("Content-Type", "audio/wav")
-			_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+			_, _ = w.Write(makeValidTestPCM16WAV())
 		case "/v1/unload":
 			unloadOnce.Do(func() {
 				close(unloadEntered)
@@ -2266,7 +2264,7 @@ func TestR3_P1_4_SherpaUnloadRetainsResidentAccountingUntilUnloadFinishes(t *tes
 	}
 	t.Cleanup(func() { _ = prov.Close(context.Background()) })
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDFunASRNano,
 		AudioWavBase64: wavB64,
@@ -3058,7 +3056,7 @@ func TestR4_P1_3_StoppingMLXWorkerBytesNeverCreditedAsReusableOverlap(t *testing
 		_ = prov.Close(context.Background())
 	})
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDQwen3ASR8Bit,
 		AudioWavBase64: wavB64,
@@ -3180,7 +3178,7 @@ func TestR4_P1_4_MLXNotAdmittedWhileSherpaStartupBlocked(t *testing.T) {
 			_ = prov.Close(context.Background())
 		})
 
-		wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+		wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 		sherpaDone := make(chan error, 1)
 		go func() {
 			_, sErr := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
@@ -3361,7 +3359,7 @@ func TestR4_P1_5_FailedUnloadHTTP500RetainsFunASRAccountingUntilConfirmedOrReape
 		_ = prov.Close(context.Background())
 	})
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDFunASRNano,
 		AudioWavBase64: wavB64,
@@ -3601,7 +3599,7 @@ func TestR4_P2_2_AudioProviderCloseDoesNotReturnOrUnregisterBeforeDoneCloses(t *
 		_ = prov.Close(context.Background())
 	})
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDFunASRNano,
 		AudioWavBase64: wavB64,
@@ -4020,7 +4018,7 @@ func TestR5_P1_1_LeasedMLXProtectedFromEvictionAndRevalidatesOverlapBeforeSpawn(
 		_ = prov.Close(context.Background())
 	})
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	// 1. First MLX Transcribe loads worker #1 (3.4 GB on 5 GB budget).
 	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDQwen3ASR8Bit,
@@ -4167,7 +4165,7 @@ func TestR5_P1_2_DelayedUnloadHTTP200FencedByModelLoadGen(t *testing.T) {
 			w.Header().Set("X-Audio-Sample-Rate", "24000")
 			w.Header().Set("X-Audio-Duration-Ms", "100")
 			w.Header().Set("X-Effective-Device", "cpu")
-			_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+			_, _ = w.Write(makeValidTestPCM16WAV())
 		case "/v1/unload":
 			if unloadSeq.Add(1) == 1 {
 				close(firstUnloadEntered)
@@ -4227,7 +4225,7 @@ func TestR5_P1_2_DelayedUnloadHTTP200FencedByModelLoadGen(t *testing.T) {
 		_ = prov.Close(context.Background())
 	})
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	// 1. Load FunASR on the Sherpa worker.
 	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDFunASRNano,
@@ -4645,7 +4643,7 @@ func TestR5_P2_3_CloseClosesManagerAndUnsubscribesBeforeCloseDoneAfterTimeout(t 
 		t.Fatalf("before Close: manager.closed=%v unsubAirgap_nil=%v, want false and non-nil", initClosed, initUnsub == nil)
 	}
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 	if _, err := prov.Transcribe(context.Background(), localmodels.SpeechTranscribeRequest{
 		ModelID:        ModelIDFunASRNano,
 		AudioWavBase64: wavB64,
@@ -4697,7 +4695,7 @@ func TestR6_P1_1_SherpaCancelledASRAfterLoadRetainsFunASRCharge(t *testing.T) {
 		llm14GiB      uint64 = 14 * giB
 	)
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 
 	t.Run("CancelledAfterFunASRLoadRetainsChargeAndGates14GiB", func(t *testing.T) {
 		t.Parallel()
@@ -4719,7 +4717,7 @@ func TestR6_P1_1_SherpaCancelledASRAfterLoadRetainsFunASRCharge(t *testing.T) {
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "cpu")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/asr/transcribe":
 				_, _ = io.Copy(io.Discard, r.Body)
 				// Simulate worker loading FunASR into RAM before caller cancels mid-decode.
@@ -4910,7 +4908,7 @@ func TestR6_P1_1_SherpaCancelledASRAfterLoadRetainsFunASRCharge(t *testing.T) {
 						w.Header().Set("X-Audio-Sample-Rate", "24000")
 						w.Header().Set("X-Audio-Duration-Ms", "100")
 						w.Header().Set("X-Effective-Device", "cpu")
-						_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+						_, _ = w.Write(makeValidTestPCM16WAV())
 					case "/v1/asr/transcribe":
 						_, _ = io.Copy(io.Discard, r.Body)
 						once.Do(func() { close(asrEntered) })
@@ -5010,7 +5008,7 @@ func TestR6_P1_1_SherpaCancelledASRAfterLoadRetainsFunASRCharge(t *testing.T) {
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "cpu")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/asr/transcribe":
 				gateMu.Lock()
 				failNow := asrShouldFail
@@ -5189,7 +5187,7 @@ func TestR6_P1_2_MLXCancelledASRHealthTimeoutRetainsLargerPossibleCharge(t *test
 		llm12Pt5GiB uint64 = (12 * giB) + (512 << 20) // 13,421,772,800
 	)
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 
 	t.Run("HealthLockTimeoutRetainsMaxChargeAndReconcilesAfterUnlock", func(t *testing.T) {
 		t.Parallel()
@@ -5208,7 +5206,7 @@ func TestR6_P1_2_MLXCancelledASRHealthTimeoutRetainsLargerPossibleCharge(t *test
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "metal")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/asr/transcribe":
 				_, _ = io.Copy(io.Discard, r.Body)
 				asrOnce.Do(func() { close(asrEntered) })
@@ -5389,7 +5387,7 @@ func TestR6_P1_2_MLXCancelledASRHealthTimeoutRetainsLargerPossibleCharge(t *test
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "metal")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/asr/transcribe":
 				_, _ = io.Copy(io.Discard, r.Body)
 				if allowASRSuccess.Load() {
@@ -5945,7 +5943,7 @@ func TestR7_P1_1_SherpaCancelMidConstructionFencedByActiveRequests(t *testing.T)
 		llm14GiB      uint64 = 14 * giB                  // 15,032,385,536
 	)
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 
 	t.Run("PausedMidFunASRConstructionActiveRequests1FencesAndBlocks14GiBOvercommit", func(t *testing.T) {
 		t.Parallel()
@@ -5973,7 +5971,7 @@ func TestR7_P1_1_SherpaCancelMidConstructionFencedByActiveRequests(t *testing.T)
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "cpu")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/asr/transcribe":
 				stateMu.Lock()
 				activeReqs++
@@ -6188,7 +6186,7 @@ func TestR7_P1_1_SherpaCancelMidConstructionFencedByActiveRequests(t *testing.T)
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "cpu")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/asr/transcribe":
 				_, _ = io.Copy(io.Discard, r.Body)
 				enteredOnce.Do(func() { close(asrEntered) })
@@ -6330,7 +6328,7 @@ func TestR7_P1_2_MLXCancelMidLoadFencedByActiveRequests(t *testing.T) {
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "metal")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/load":
 				stateMu.Lock()
 				activeReqs++
@@ -6537,7 +6535,7 @@ func TestR7_P1_2_MLXCancelMidLoadFencedByActiveRequests(t *testing.T) {
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "metal")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/load":
 				_, _ = io.Copy(io.Discard, r.Body)
 				enteredOnce.Do(func() { close(loadEntered) })
@@ -7058,7 +7056,7 @@ func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t 
 		llm14Pt5GiB    uint64 = (14 * giB) + (512 << 20)
 	)
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 
 	t.Run("MLXPreEvictionRefreshAndBackgroundRetryPreserveWarmTTSWithoutTestHelpers", func(t *testing.T) {
 		t.Parallel()
@@ -7081,7 +7079,7 @@ func TestR7_P2_ProductionHealthRetryPreventsUnnecessaryTTSAndRerankerEviction(t 
 						w.Header().Set("X-Audio-Sample-Rate", "24000")
 						w.Header().Set("X-Audio-Duration-Ms", "100")
 						w.Header().Set("X-Effective-Device", "metal")
-						_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+						_, _ = w.Write(makeValidTestPCM16WAV())
 					case "/v1/asr/transcribe":
 						_, _ = io.Copy(io.Discard, r.Body)
 						enteredOnce.Do(func() { close(asrEntered) })
@@ -7469,7 +7467,7 @@ func TestR8_P1_1_SherpaUnloadOvertakingCancelledPreLockFunASRRetainsCharge(t *te
 		llm14GiB      uint64 = 14 * giB                  // 15,032,385,536
 	)
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 
 	for _, tc := range []struct {
 		name            string
@@ -7500,7 +7498,7 @@ func TestR8_P1_1_SherpaUnloadOvertakingCancelledPreLockFunASRRetainsCharge(t *te
 					w.Header().Set("X-Audio-Sample-Rate", "24000")
 					w.Header().Set("X-Audio-Duration-Ms", "100")
 					w.Header().Set("X-Effective-Device", "cpu")
-					_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+					_, _ = w.Write(makeValidTestPCM16WAV())
 				case "/v1/asr/transcribe":
 					_, _ = io.Copy(io.Discard, r.Body)
 					stateMu.Lock()
@@ -7702,7 +7700,7 @@ func TestR8_P1_2_MLXTTSSuccessOvertakingCancelledPreLockASRRetainsLargerCharge(t
 		llm12Pt5GiB uint64 = (12 * giB) + (512 << 20)
 	)
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 
 	for _, tc := range []struct {
 		name             string
@@ -7736,7 +7734,7 @@ func TestR8_P1_2_MLXTTSSuccessOvertakingCancelledPreLockASRRetainsLargerCharge(t
 					w.Header().Set("X-Audio-Sample-Rate", "24000")
 					w.Header().Set("X-Audio-Duration-Ms", "100")
 					w.Header().Set("X-Effective-Device", "metal")
-					_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+					_, _ = w.Write(makeValidTestPCM16WAV())
 				case "/v1/asr/transcribe":
 					_, _ = io.Copy(io.Discard, r.Body)
 					stateMu.Lock()
@@ -8283,7 +8281,7 @@ func TestR8_P2_1_CancelledProbeNeverEvictsWarmMLXTTS(t *testing.T) {
 		llm12Pt5GiB uint64 = (12 * giB) + (512 << 20)
 	)
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 
 	for _, mode := range []string{"admit_llm", "acquire_slot"} {
 		t.Run(mode, func(t *testing.T) {
@@ -8307,7 +8305,7 @@ func TestR8_P2_1_CancelledProbeNeverEvictsWarmMLXTTS(t *testing.T) {
 					w.Header().Set("X-Audio-Sample-Rate", "24000")
 					w.Header().Set("X-Audio-Duration-Ms", "100")
 					w.Header().Set("X-Effective-Device", "metal")
-					_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+					_, _ = w.Write(makeValidTestPCM16WAV())
 				case "/v1/asr/transcribe":
 					_, _ = io.Copy(io.Discard, r.Body)
 					asrOnce.Do(func() { close(asrEntered) })
@@ -8489,7 +8487,7 @@ func TestR8_P2_2_CallerContextBoundsReapWaitWhileRetainingStoppingCharge(t *test
 		llm15GiB    uint64 = 15 * giB
 	)
 
-	wavB64 := base64.StdEncoding.EncodeToString([]byte("RIFF\x24\x00\x00\x00WAVEfmt "))
+	wavB64 := base64.StdEncoding.EncodeToString(makeValidTestPCM16WAV())
 
 	t.Run("MLXPreEvictionEmptyWorkerReapWaitBoundedBy100msCtx", func(t *testing.T) {
 		t.Parallel()
@@ -8506,7 +8504,7 @@ func TestR8_P2_2_CallerContextBoundsReapWaitWhileRetainingStoppingCharge(t *test
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "metal")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 			case "/v1/asr/transcribe":
 				_, _ = io.Copy(io.Discard, r.Body)
 				asrOnce.Do(func() { close(asrEntered) })
@@ -8834,7 +8832,7 @@ func TestR8_P2_2_CallerContextBoundsReapWaitWhileRetainingStoppingCharge(t *test
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "cpu")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -8950,7 +8948,7 @@ func TestR9_P2_SecondSynthesizeHonorsContextDeadlineWhileFirstReaps(t *testing.T
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "cpu")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -9137,7 +9135,7 @@ func TestR9_P2_SecondSynthesizeHonorsContextDeadlineWhileFirstReaps(t *testing.T
 				w.Header().Set("X-Audio-Sample-Rate", "24000")
 				w.Header().Set("X-Audio-Duration-Ms", "100")
 				w.Header().Set("X-Effective-Device", "metal")
-				_, _ = w.Write([]byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00"))
+				_, _ = w.Write(makeValidTestPCM16WAV())
 				return
 			}
 			w.WriteHeader(http.StatusOK)

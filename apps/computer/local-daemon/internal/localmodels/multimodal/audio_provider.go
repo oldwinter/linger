@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -53,6 +54,8 @@ const (
 	audioPreEvictHealthTimeout     = 350 * time.Millisecond
 	audioWorkerStopGrace           = 3 * time.Second
 	audioDefaultIdleSeconds        = 600
+	audioMaxASRRequestBytes        = 32 << 20
+	audioMaxASRDurationSeconds     = 600.0
 	audioMaxWavResponseBytes       = 2_600_000
 	audioMaxStreamChunkBytes       = 32 * 1024
 	audioMaxStreamTotalBytes       = 32 << 20
@@ -371,6 +374,138 @@ type mlxLeaseMeta struct {
 }
 
 var errMLXColdSpawnNeedsReadmit = errors.New("mlx audio cold spawn requires non-overlapping arbiter readmission")
+
+var errWAVZeroFrames = errors.New("empty WAV audio: zero audio frames")
+
+type parsedWAVMeta struct {
+	numChannels     uint16
+	sampleWidth     uint16
+	sampleRate      uint32
+	numFrames       uint32
+	durationSeconds float64
+}
+
+func validateWAVPayload(wavBytes []byte, maxBytes int, maxDurationSeconds float64) (parsedWAVMeta, error) {
+	totalLen := uint64(len(wavBytes))
+	if totalLen < 44 {
+		return parsedWAVMeta{}, errors.New("invalid WAV payload: shorter than 44-byte RIFF/WAVE header")
+	}
+	if maxBytes > 0 && len(wavBytes) > maxBytes {
+		return parsedWAVMeta{}, fmt.Errorf("WAV payload exceeds %d-byte limit", maxBytes)
+	}
+	if !bytes.Equal(wavBytes[:4], []byte("RIFF")) || !bytes.Equal(wavBytes[8:12], []byte("WAVE")) {
+		return parsedWAVMeta{}, errors.New("invalid RIFF/WAVE header")
+	}
+
+	riffSize := uint64(binary.LittleEndian.Uint32(wavBytes[4:8]))
+	if riffSize < 36 {
+		return parsedWAVMeta{}, errors.New("invalid WAV RIFF chunk size")
+	}
+	riffEnd := uint64(8) + riffSize
+	if riffEnd > totalLen {
+		return parsedWAVMeta{}, fmt.Errorf("truncated WAV container: RIFF declares %d bytes, got %d", riffEnd, totalLen)
+	}
+	paddedRiffEnd := riffEnd + (riffSize & 1)
+	if totalLen > paddedRiffEnd {
+		return parsedWAVMeta{}, fmt.Errorf("corrupt WAV container: %d unexpected trailing bytes after RIFF", totalLen-paddedRiffEnd)
+	}
+
+	offset := uint64(12)
+	seenFmt := false
+	seenData := false
+	var meta parsedWAVMeta
+	var frameSize uint32
+
+	for offset < riffEnd {
+		if offset+8 > riffEnd {
+			return parsedWAVMeta{}, errors.New("truncated WAV chunk header")
+		}
+		chunkID := wavBytes[offset : offset+4]
+		chunkSize := uint64(binary.LittleEndian.Uint32(wavBytes[offset+4 : offset+8]))
+		payloadStart := offset + 8
+		payloadEnd := payloadStart + chunkSize
+		if payloadEnd > riffEnd {
+			return parsedWAVMeta{}, fmt.Errorf("truncated WAV chunk %q: declares %d bytes, only %d remain", string(chunkID), chunkSize, riffEnd-payloadStart)
+		}
+
+		switch {
+		case bytes.Equal(chunkID, []byte("fmt ")):
+			if seenFmt {
+				return parsedWAVMeta{}, errors.New("corrupt WAV audio: duplicate fmt chunk")
+			}
+			if chunkSize < 16 {
+				return parsedWAVMeta{}, fmt.Errorf("invalid WAV fmt chunk size: %d", chunkSize)
+			}
+			fmtBuf := wavBytes[payloadStart : payloadStart+16]
+			audioFormat := binary.LittleEndian.Uint16(fmtBuf[0:2])
+			numChannels := binary.LittleEndian.Uint16(fmtBuf[2:4])
+			sampleRate := binary.LittleEndian.Uint32(fmtBuf[4:8])
+			blockAlign := binary.LittleEndian.Uint16(fmtBuf[12:14])
+			bitsPerSample := binary.LittleEndian.Uint16(fmtBuf[14:16])
+
+			if audioFormat != 1 {
+				return parsedWAVMeta{}, fmt.Errorf("unsupported WAV audio format tag: %d", audioFormat)
+			}
+			if numChannels < 1 || numChannels > 8 {
+				return parsedWAVMeta{}, fmt.Errorf("unsupported WAV channel count: %d", numChannels)
+			}
+			if sampleRate < 8000 || sampleRate > 192000 {
+				return parsedWAVMeta{}, fmt.Errorf("unsupported WAV sample rate: %d", sampleRate)
+			}
+			if bitsPerSample != 8 && bitsPerSample != 16 && bitsPerSample != 32 {
+				return parsedWAVMeta{}, fmt.Errorf("unsupported WAV bits per sample: %d", bitsPerSample)
+			}
+			sampleWidth := bitsPerSample / 8
+			expectedBlockAlign := numChannels * sampleWidth
+			if expectedBlockAlign == 0 || blockAlign != expectedBlockAlign {
+				return parsedWAVMeta{}, fmt.Errorf("invalid WAV block align: %d (expected %d)", blockAlign, expectedBlockAlign)
+			}
+			meta.numChannels = numChannels
+			meta.sampleWidth = sampleWidth
+			meta.sampleRate = sampleRate
+			frameSize = uint32(expectedBlockAlign)
+			seenFmt = true
+
+		case bytes.Equal(chunkID, []byte("data")):
+			if !seenFmt {
+				return parsedWAVMeta{}, errors.New("corrupt WAV audio: data chunk precedes fmt chunk")
+			}
+			if seenData {
+				return parsedWAVMeta{}, errors.New("corrupt WAV audio: duplicate data chunk")
+			}
+			if chunkSize == 0 {
+				return parsedWAVMeta{}, errWAVZeroFrames
+			}
+			if chunkSize%uint64(frameSize) != 0 {
+				return parsedWAVMeta{}, fmt.Errorf("corrupt WAV audio: data size %d is not aligned to frame size %d", chunkSize, frameSize)
+			}
+			numFrames := chunkSize / uint64(frameSize)
+			if numFrames == 0 {
+				return parsedWAVMeta{}, errWAVZeroFrames
+			}
+			durSec := float64(numFrames) / float64(meta.sampleRate)
+			if durSec <= 0 {
+				return parsedWAVMeta{}, errWAVZeroFrames
+			}
+			if maxDurationSeconds > 0 && durSec > maxDurationSeconds {
+				return parsedWAVMeta{}, fmt.Errorf("WAV audio duration %.1fs exceeds %.0fs limit", durSec, maxDurationSeconds)
+			}
+			meta.numFrames = uint32(numFrames)
+			meta.durationSeconds = durSec
+			seenData = true
+		}
+
+		offset = payloadEnd
+		if (chunkSize&1) == 1 && offset < riffEnd {
+			offset++
+		}
+	}
+
+	if !seenFmt || !seenData {
+		return parsedWAVMeta{}, errors.New("invalid WAV audio: missing fmt or data chunk")
+	}
+	return meta, nil
+}
 
 type audioInFlightStartup struct {
 	engine  string
@@ -4658,6 +4793,13 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 			Retryable: false,
 		}
 	}
+	if _, wavErr := validateWAVPayload(wavBytes, audioMaxASRRequestBytes, audioMaxASRDurationSeconds); wavErr != nil {
+		return localmodels.SpeechTranscribeResult{}, &localmodels.SpeechTranscribeError{
+			Code:      "INVALID_AUDIO",
+			Message:   wavErr.Error(),
+			Retryable: false,
+		}
+	}
 
 	lang := strings.TrimSpace(req.Language)
 	if len(req.SpokenLanguages) == 1 {
@@ -4736,7 +4878,13 @@ func (p *AudioProvider) Transcribe(ctx context.Context, req localmodels.SpeechTr
 			_ = json.Unmarshal(body, &errPayload)
 			code := strings.TrimSpace(errPayload.Code)
 			if code == "" {
-				code = "TRANSCRIBE_FAILED"
+				if resp.StatusCode == http.StatusBadRequest {
+					code = "INVALID_AUDIO"
+				} else {
+					code = "TRANSCRIBE_FAILED"
+				}
+			} else if resp.StatusCode == http.StatusBadRequest && code == "INVALID_REQUEST" {
+				code = "INVALID_AUDIO"
 			}
 			msg := strings.TrimSpace(errPayload.Error)
 			if msg == "" {
@@ -4940,8 +5088,13 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 			}
 			_ = json.Unmarshal(raw, &errPayload)
 			code := strings.TrimSpace(errPayload.Code)
-			if code == "" {
+			switch code {
+			case "":
 				code = "SYNTHESIZE_FAILED"
+			case "EMPTY_AUDIO":
+				code = "SYNTHESIZE_EMPTY_AUDIO"
+			case "TRUNCATED_AUDIO":
+				code = "SYNTHESIZE_TRUNCATED_AUDIO"
 			}
 			msg := strings.TrimSpace(errPayload.Error)
 			if msg == "" {
@@ -4958,17 +5111,31 @@ func (p *AudioProvider) Synthesize(ctx context.Context, req localmodels.TtsSynth
 			completeHTTP = true
 		}
 		if len(wavBytes) == 0 {
-			return &localmodels.TtsSynthesizeError{Code: "SYNTHESIZE_FAILED", Message: "Empty WAV response from audio worker.", Retryable: true}
+			return &localmodels.TtsSynthesizeError{Code: "SYNTHESIZE_EMPTY_AUDIO", Message: "Empty WAV response from audio worker.", Retryable: true}
 		}
 		if len(wavBytes) > audioMaxWavResponseBytes {
 			return &localmodels.TtsSynthesizeError{Code: "AUDIO_TOO_LARGE", Message: "Synthesized WAV exceeds frame limit.", Retryable: false}
+		}
+		wavMeta, wavErr := validateWAVPayload(wavBytes, audioMaxWavResponseBytes, 0)
+		if wavErr != nil {
+			code := "SYNTHESIZE_FAILED"
+			if errors.Is(wavErr, errWAVZeroFrames) {
+				code = "SYNTHESIZE_EMPTY_AUDIO"
+			}
+			return &localmodels.TtsSynthesizeError{
+				Code:      code,
+				Message:   fmt.Sprintf("Invalid WAV response from audio worker: %v", wavErr),
+				Retryable: true,
+			}
 		}
 
 		sampleRate := entry.SampleRate
 		if sr, parseErr := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("X-Audio-Sample-Rate")), 10, 64); parseErr == nil && sr >= 8000 {
 			sampleRate = sr
+		} else if wavMeta.sampleRate >= 8000 {
+			sampleRate = uint64(wavMeta.sampleRate)
 		}
-		durSec := 0.0
+		durSec := wavMeta.durationSeconds
 		if dms, parseErr := strconv.ParseFloat(strings.TrimSpace(resp.Header.Get("X-Audio-Duration-Ms")), 64); parseErr == nil && dms > 0 {
 			durSec = dms / 1000.0
 		}
@@ -5146,8 +5313,13 @@ func (p *AudioProvider) SynthesizeStream(
 			}
 			_ = json.Unmarshal(raw, &errPayload)
 			code := strings.TrimSpace(errPayload.Code)
-			if code == "" {
+			switch code {
+			case "":
 				code = "SYNTHESIZE_FAILED"
+			case "EMPTY_AUDIO":
+				code = "SYNTHESIZE_EMPTY_AUDIO"
+			case "TRUNCATED_AUDIO":
+				code = "SYNTHESIZE_TRUNCATED_AUDIO"
 			}
 			msg := strings.TrimSpace(errPayload.Error)
 			if msg == "" {
@@ -5227,7 +5399,28 @@ func (p *AudioProvider) SynthesizeStream(
 				if errors.Is(rErr, io.EOF) {
 					break
 				}
-				return rErr
+				return &localmodels.TtsSynthesizeError{
+					Code:      "SYNTHESIZE_READ_FAILED",
+					Message:   rErr.Error(),
+					Retryable: chunkCount == 0,
+				}
+			}
+		}
+
+		if len(pending) != 0 {
+			completeHTTP = leaseCtx.Err() == nil
+			return &localmodels.TtsSynthesizeError{
+				Code:      "SYNTHESIZE_TRUNCATED_AUDIO",
+				Message:   "Truncated PCM16 stream from audio worker: response ended on an odd byte count.",
+				Retryable: chunkCount == 0,
+			}
+		}
+		if totalBytes == 0 {
+			completeHTTP = leaseCtx.Err() == nil
+			return &localmodels.TtsSynthesizeError{
+				Code:      "SYNTHESIZE_EMPTY_AUDIO",
+				Message:   "Empty PCM16 stream from audio worker: zero audio samples synthesized.",
+				Retryable: true,
 			}
 		}
 

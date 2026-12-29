@@ -268,7 +268,11 @@ class TestONNXWorkerHelpers(unittest.TestCase):
             self.assertEqual(rebuilt_paths, [det_path])
             self.assertEqual(bundle["det_provider"], "CPUExecutionProvider")
             self.assertEqual(bundle["rec_provider"], "CoreMLExecutionProvider")
-            self.assertEqual(bundle["provider"], "CPUExecutionProvider")
+            self.assertEqual(
+                bundle["provider"],
+                "CPUExecutionProvider+CoreMLExecutionProvider",
+            )
+            self.assertTrue(bundle["mixed_providers"])
 
             # Case 2: rec fails on CoreML -> only rec rebuilt on CPU (det=1, rec=2).
             det_calls_2 = [0]
@@ -303,7 +307,11 @@ class TestONNXWorkerHelpers(unittest.TestCase):
             self.assertEqual(rebuilt_paths_2, [rec_path])
             self.assertEqual(bundle2["det_provider"], "CoreMLExecutionProvider")
             self.assertEqual(bundle2["rec_provider"], "CPUExecutionProvider")
-            self.assertEqual(bundle2["provider"], "CPUExecutionProvider")
+            self.assertEqual(
+                bundle2["provider"],
+                "CoreMLExecutionProvider+CPUExecutionProvider",
+            )
+            self.assertTrue(bundle2["mixed_providers"])
 
             # Case 3: CPU session failure must not retry endlessly.
             cpu_calls = [0]
@@ -405,7 +413,13 @@ class TestONNXWorkerHelpers(unittest.TestCase):
                         [f"{stage}_cpu_ok:req-1", f"{stage}_cpu_ok:req-2"],
                     )
                     self.assertEqual(bundle[f"{stage}_provider"], "CPUExecutionProvider")
-                    self.assertEqual(bundle["provider"], "CPUExecutionProvider")
+                    expected_mixed = (
+                        "CPUExecutionProvider+CoreMLExecutionProvider"
+                        if stage == "det"
+                        else "CoreMLExecutionProvider+CPUExecutionProvider"
+                    )
+                    self.assertEqual(bundle["provider"], expected_mixed)
+                    self.assertTrue(bundle["mixed_providers"])
 
 
 class TestONNXServerSecurityBoundary(unittest.TestCase):
