@@ -52,5 +52,8 @@ func up(ctx context.Context, databaseURL string, migrationFiles fs.FS) error {
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("apply migrations: %w", err)
 	}
+	if err := reconcileMessagesBodyTrgmIndex(ctx, db); err != nil {
+		return fmt.Errorf("reconcile messages body trgm index: %w", err)
+	}
 	return nil
 }
