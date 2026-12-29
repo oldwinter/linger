@@ -1108,7 +1108,13 @@ export class RunnerOperationState {
       case "operation.completed":
         this.#complete(() => this.#outcome.resolve(envelope.result), true);
         break;
-      case "operation.failed":
+      case "operation.failed": {
+        const failureDetail = !this.#accepted
+          ? structuredPreAdmissionFailureDetail(
+              envelope.error.failure?.detail,
+              envelope.error.code,
+            )
+          : undefined;
         logAgentEvent("error", "runner.operation.failed", {
           operationId: this.start.operation_id,
           computerId: this.start.runner_id,
@@ -1122,6 +1128,7 @@ export class RunnerOperationState {
           errorMessage: envelope.error.message,
           ...envelope.error.diagnostics,
           failureCode: envelope.error.failure?.code,
+          ...(failureDetail ? { failureDetail } : {}),
           runtimeType: this.start.runtime_type,
           runtimeVersion: envelope.error.failure?.runtime_version,
         });
@@ -1150,6 +1157,7 @@ export class RunnerOperationState {
           );
         }, true);
         break;
+      }
       case "operation.cancelled": {
         const id = this.#yieldSessionId;
         const runtime = this.start.runtime_type;
@@ -1373,6 +1381,70 @@ export class RunnerOperationState {
   #ack(throughSequence: number): OperationAck {
     return createOperationAck(this.start, this.#createId(), throughSequence);
   }
+}
+
+const PRE_ADMISSION_FAILURE_DETAIL_PATTERN =
+  /^stage=([a-z0-9_]+); code=([A-Z0-9_]+); reason=([a-z0-9_]+)$/;
+
+// Keep the pairs in sync with finishContextViewFailure and finishFailureWithDetail.
+const PRE_ADMISSION_FAILURE_PAIRS = new Set([
+  "context_view:CONTEXT_VIEW_FAILED",
+  "context_view:CONTEXT_RECOVERY_REQUIRED",
+  "context_view:SKILL_PACKAGE_UNAVAILABLE",
+  "operation_admission:RUNTIME_EXECUTION_FAILED",
+  "operation_resolve:RUNTIME_EXECUTION_FAILED",
+  "cli_run_context:RUNTIME_EXECUTION_FAILED",
+  "registration_snapshot:RUNTIME_EXECUTION_FAILED",
+]);
+
+const PRE_ADMISSION_FAILURE_REASONS = new Set([
+  "projection_recovery_required",
+  "skill_package_unavailable",
+  "context_conflict",
+  "storage_busy",
+  "storage_failed",
+  "input_download_unavailable",
+  "cli_credential_not_installed",
+  "run_token_exchange_failed",
+  "runtime_executable_changed",
+  "runtime_executable_unavailable",
+  "permission_denied",
+  "not_found",
+  "deadline_exceeded",
+  "canceled",
+  "admission_failed",
+  "missing_operation_identity",
+  "ensure_failed",
+  "resolve_failed",
+  "prepare_failed",
+  "invalid_snapshot",
+  "apply_failed",
+]);
+
+function structuredPreAdmissionFailureDetail(
+  detail: string | undefined,
+  envelopeCode: string,
+): string | undefined {
+  const trimmed = detail?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  const match = PRE_ADMISSION_FAILURE_DETAIL_PATTERN.exec(trimmed);
+  if (!match) {
+    return undefined;
+  }
+  const [, stage, code, reason] = match;
+  if (
+    !stage ||
+    !code ||
+    !reason ||
+    code !== envelopeCode ||
+    !PRE_ADMISSION_FAILURE_PAIRS.has(`${stage}:${code}`) ||
+    !PRE_ADMISSION_FAILURE_REASONS.has(reason)
+  ) {
+    return undefined;
+  }
+  return trimmed;
 }
 
 /**
