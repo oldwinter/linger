@@ -5145,7 +5145,20 @@ button.question-choice:focus-visible {
   padding: 0 0.625rem;
 }
 
-.app-work-surface:has(> .another-me-arrived-safe-slot) > .app-page-card {
+.app-work-surface:has(.another-me-arrived-safe-slot)
+  .room-composer-dock
+  .message-composer-input {
+  max-height: max(
+    40px,
+    calc(
+      100dvh - var(--app-web-topbar-height, 0px) -
+        var(--app-header-height, 56px) - 128px
+    )
+  ) !important;
+  overflow-y: auto !important;
+}
+
+.app-work-surface:has(.another-me-arrived-safe-slot) .app-room-surface {
   overflow-y: auto;
 }
 

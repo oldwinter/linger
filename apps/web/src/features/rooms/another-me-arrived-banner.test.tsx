@@ -673,19 +673,266 @@ describe("AnotherMeArrivedBanner", () => {
       name: "Another Me arrived",
     });
     expect(region).toHaveAttribute("data-notification-position", "bottom");
+    expect(region).toHaveAttribute("data-dismiss-scope", "all");
     expect(region).toHaveClass("border-t", "bg-app-surface");
     expect(within(region).queryAllByTestId("another-me-arrived-card")).toEqual(
       [],
     );
+    expect(within(region).getByText("· 2 alerts")).toBeVisible();
     expect(within(region).getByText(secondArrival.text)).toBeVisible();
     expect(within(region).queryByText(firstArrival.text)).toBeNull();
 
     fireEvent.click(within(region).getByRole("button", { name: "Open" }));
     expect(onOpen).toHaveBeenCalledWith(secondArrival);
 
-    fireEvent.click(within(region).getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(
+      within(region).getByRole("button", { name: "Dismiss all 2 alerts" }),
+    );
     expect(onDismissAll).toHaveBeenCalledOnce();
     expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it("P2-4: skips hidden/unfocusable composer and falls back to the next visible target instead of document.body", () => {
+    const view = render(
+      <div className="app-work-surface" data-testid="p2-4-surface">
+        <header className="room-header">
+          <button data-testid="header-fallback-btn" type="button">
+            History
+          </button>
+        </header>
+        <div style={{ display: "none" }}>
+          <div className="room-composer-dock">
+            <textarea aria-label="Hidden draft" data-testid="hidden-composer" />
+          </div>
+        </div>
+        <div className="room-composer-dock">
+          <textarea
+            aria-label="Unfocusable draft"
+            data-testid="noop-focus-composer"
+          />
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[firstArrival]}
+          onDismiss={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    const noopComposer = screen.getByTestId("noop-focus-composer");
+    // Simulate a hidden/inert composer whose .focus() does not move activeElement.
+    vi.spyOn(noopComposer, "focus").mockImplementation(() => undefined);
+
+    const dismissButton = screen.getByRole("button", { name: "Dismiss" });
+    dismissButton.focus();
+    fireEvent.keyDown(dismissButton, { key: "Escape" });
+
+    view.rerender(
+      <div className="app-work-surface" data-testid="p2-4-surface">
+        <header className="room-header">
+          <button data-testid="header-fallback-btn" type="button">
+            History
+          </button>
+        </header>
+        <div style={{ display: "none" }}>
+          <div className="room-composer-dock">
+            <textarea aria-label="Hidden draft" data-testid="hidden-composer" />
+          </div>
+        </div>
+        <div className="room-composer-dock">
+          <textarea
+            aria-label="Unfocusable draft"
+            data-testid="noop-focus-composer"
+          />
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[]}
+          onDismiss={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    expect(document.activeElement).toBe(
+      screen.getByTestId("header-fallback-btn"),
+    );
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("P2-6: preserves focus across Expand <-> Show fewer transitions and keeps Escape non-bubbling", async () => {
+    const parentKeyDown = vi.fn();
+    document.addEventListener("keydown", parentKeyDown);
+    const view = render(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="p2-6-surface"
+      >
+        <div className="app-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="p2-6-header" />
+            <div className="room-composer-dock" data-testid="p2-6-composer">
+              <textarea aria-label="Room draft" data-testid="p2-6-textarea" />
+            </div>
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[thirdArrival, secondArrival, firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    try {
+      // 100px vertical room -> compact entry with Expand button enabled.
+      mockRect(screen.getByTestId("p2-6-surface"), domRect(0, 0, 420, 420));
+      mockRect(screen.getByTestId("p2-6-header"), domRect(0, 0, 420, 44));
+      mockRect(screen.getByTestId("p2-6-composer"), domRect(0, 156, 420, 264));
+      fireEvent(window, new Event("resize"));
+
+      const expandToggle = await screen.findByTestId(
+        "another-me-arrived-overflow-toggle",
+      );
+      expect(expandToggle).toHaveTextContent("Expand");
+
+      const textarea = screen.getByTestId("p2-6-textarea");
+      textarea.focus();
+      fireEvent.focus(expandToggle, { relatedTarget: textarea });
+      expandToggle.focus();
+      expect(document.activeElement).toBe(expandToggle);
+
+      // Clicking Expand must explicitly transfer focus to the new "Show fewer" toggle.
+      fireEvent.click(expandToggle);
+      const collapseToggle = await screen.findByTestId(
+        "another-me-arrived-overflow-toggle",
+      );
+      expect(collapseToggle).toHaveTextContent("Show fewer");
+      expect(document.activeElement).toBe(collapseToggle);
+
+      // Clicking Show fewer must explicitly transfer focus back to "Expand".
+      fireEvent.click(collapseToggle);
+      const reExpandToggle = await screen.findByTestId(
+        "another-me-arrived-overflow-toggle",
+      );
+      expect(reExpandToggle).toHaveTextContent("Expand");
+      expect(document.activeElement).toBe(reExpandToggle);
+
+      // Expand again, then press Escape on "Show fewer" -> collapses, restores focus, and MUST NOT bubble!
+      fireEvent.click(reExpandToggle);
+      const activeCollapse = await screen.findByTestId(
+        "another-me-arrived-overflow-toggle",
+      );
+      fireEvent.keyDown(activeCollapse, { key: "Escape" });
+      expect(parentKeyDown).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(textarea);
+      expect(
+        screen.getByTestId("another-me-arrived-compact-entry"),
+      ).toBeVisible();
+
+      // Pressing Escape on compact "Expand" also restores focus without bubbling.
+      const compactToggle = screen.getByTestId(
+        "another-me-arrived-overflow-toggle",
+      );
+      fireEvent.focus(compactToggle, { relatedTarget: textarea });
+      compactToggle.focus();
+      fireEvent.keyDown(compactToggle, { key: "Escape" });
+      expect(parentKeyDown).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(textarea);
+    } finally {
+      document.removeEventListener("keydown", parentKeyDown);
+      view.unmount();
+    }
+  });
+
+  it("P3: portals top flow safe slot before .app-page-card to match visual/Tab order without mutating top-right preference, and localizes bottom dismiss-all in zh-CN", async () => {
+    const view = render(
+      <div
+        className="app-work-surface relative flex flex-col"
+        data-testid="p3-surface"
+      >
+        <div className="contents" data-arrival-top-slot="" />
+        <div className="app-page-card" data-testid="p3-page-card">
+          <main className="app-room-surface">
+            <header className="room-header" data-testid="p3-header" />
+            <div className="room-composer-dock" data-testid="p3-composer" />
+          </main>
+        </div>
+        <AnotherMeArrivedBanner
+          arrivals={[secondArrival, firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={vi.fn()}
+          onOpen={vi.fn()}
+          position="top-right"
+        />
+      </div>,
+    );
+
+    mockRect(screen.getByTestId("p3-surface"), domRect(0, 0, 420, 300));
+    mockRect(screen.getByTestId("p3-header"), domRect(0, 0, 420, 56));
+    mockRect(screen.getByTestId("p3-composer"), domRect(0, 74, 420, 226));
+    fireEvent(window, new Event("resize"));
+
+    let banner!: HTMLElement;
+    await vi.waitFor(() => {
+      banner = screen.getByTestId("another-me-arrived-banner");
+      expect(banner).toHaveAttribute("data-safe-slot", "top");
+    });
+    expect(banner).toHaveAttribute("data-notification-position", "top-right");
+    expect(banner).not.toHaveClass("order-first");
+
+    const pageCard = screen.getByTestId("p3-page-card");
+    expect(
+      banner.compareDocumentPosition(pageCard) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    view.unmount();
+
+    // Verify zh-CN bottom dismiss-all count, aria-label, and non-bubbling Escape.
+    await setLanguage("zh-CN");
+    const onDismissAll = vi.fn();
+    const parentKeyDown = vi.fn();
+    document.addEventListener("keydown", parentKeyDown);
+    try {
+      render(
+        <AnotherMeArrivedBanner
+          arrivals={[secondArrival, firstArrival]}
+          onDismiss={vi.fn()}
+          onDismissAll={onDismissAll}
+          onOpen={vi.fn()}
+          position="bottom"
+        />,
+      );
+      const bottomRegion = screen.getByRole("complementary", {
+        name: zhCN.roomList.anotherMeArrived,
+      });
+      expect(bottomRegion).toHaveAttribute("data-dismiss-scope", "all");
+      const expectedCountLabel =
+        zhCnArrivalMessages.arrivalNotificationPosition.totalArrivals.replace(
+          "{count}",
+          "2",
+        );
+      const expectedDismissAllLabel =
+        zhCnArrivalMessages.arrivalNotificationPosition.dismissAllArrivals.replace(
+          "{count}",
+          "2",
+        );
+      expect(
+        within(bottomRegion).getByText(`· ${expectedCountLabel}`),
+      ).toBeVisible();
+      const dismissAllButton = within(bottomRegion).getByRole("button", {
+        name: expectedDismissAllLabel,
+      });
+      fireEvent.keyDown(dismissAllButton, { key: "Escape" });
+      expect(parentKeyDown).not.toHaveBeenCalled();
+      expect(onDismissAll).toHaveBeenCalledOnce();
+    } finally {
+      document.removeEventListener("keydown", parentKeyDown);
+    }
   });
 
   it("F7 lifecycle: unbinds/rebinds list ResizeObserver across compact <-> list switches and cleans up every observer, listener, and rAF 1:1", async () => {

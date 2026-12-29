@@ -1281,3 +1281,595 @@ describe("F12: real useQuery / QueryObserver driven off-room resource.invalidate
     expect(result.current.arrivals).toEqual([]);
   });
 });
+
+describe("R4 P2 & P3 regressions", () => {
+  it("P2-1: does not treat a cached page ending at seq 10 plus locally appended human m13 as covering 11/12; backfills [m12, m11]", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(roomMessagesQueryKey("tenant-1", "room-me"), {
+      pageParams: [undefined],
+      pages: [
+        {
+          items: [
+            makeRoomMessage("m10", "Cached tenth", 10),
+            makeRoomMessage("m13", "Locally appended human reply", 13, {
+              author: {
+                display_name: "Owner",
+                id: "actor-owner",
+                kind: "human",
+                tenant_id: "tenant-1",
+              },
+            }),
+          ],
+          page: { has_more: false },
+          snapshot_room_seq: 10,
+        },
+      ],
+    });
+
+    const { client, getMock } = createBackfillClient(async () => ({
+      data: {
+        items: [
+          makeRoomMessage("m10", "Cached tenth", 10),
+          makeRoomMessage("m11", "Missed eleventh", 11),
+          makeRoomMessage("m12", "Missed twelfth", 12),
+          makeRoomMessage("m13", "Locally appended human reply", 13, {
+            author: {
+              display_name: "Owner",
+              id: "actor-owner",
+              kind: "human",
+              tenant_id: "tenant-1",
+            },
+          }),
+        ],
+        page: { has_more: false },
+      },
+    }));
+
+    const { rerender, result } = renderHook(
+      ({ rooms }: { rooms: TeamHubRoomListItem[] }) =>
+        useAnotherMeArrival({
+          accountId: "account-p2-1",
+          activeRoomId: "room-other",
+          agentActorId: "actor-me",
+          anotherMeRoomId: "room-me",
+          client,
+          queryClient,
+          rooms,
+          tenantId: "tenant-1",
+        }),
+      {
+        initialProps: {
+          rooms: makeRooms("m10", "Cached tenth", {
+            latestMessageSeq: 10,
+            latestRoomSeq: 10,
+          }),
+        },
+      },
+    );
+
+    rerender({
+      rooms: makeRooms("m13", "Locally appended human reply", {
+        authorId: "actor-owner",
+        authorKind: "human",
+        latestMessageSeq: 13,
+        latestRoomSeq: 13,
+        unreadCount: 2,
+      }),
+    });
+
+    await waitFor(() => {
+      expect(result.current.arrivals.map((a) => a.messageId)).toEqual([
+        "m12",
+        "m11",
+      ]);
+    });
+    expect(getMock).toHaveBeenCalledTimes(1);
+    queryClient.clear();
+  });
+
+  it("P2-2: aligns Quiet Hold boundaries under ±3s client clock skew, preserves unmuted gap 140 between holds 100-110 and 200-210, and clears activeHold when lifted in-room", async () => {
+    vi.useFakeTimers();
+
+    for (const skewMs of [3_000, -3_000]) {
+      const accountId = `account-p2-2-skew-${skewMs}`;
+      const baseServerMs = Date.parse("2026-11-15T10:00:00.000Z");
+      const setServerTime = (offsetSec: number) => {
+        vi.setSystemTime(baseServerMs + offsetSec * 1_000 + skewMs);
+      };
+      const serverIso = (offsetSec: number) =>
+        new Date(baseServerMs + offsetSec * 1_000).toISOString();
+
+      const observedIds: string[][] = [];
+      let backfillItems: TeamHubMessage[] = [];
+      const { client } = createBackfillClient(async () => ({
+        data: { items: backfillItems, page: { has_more: false } },
+      }));
+
+      setServerTime(0);
+      const { rerender, result, unmount } = renderHook(
+        ({
+          activeRoomId,
+          rooms,
+        }: {
+          activeRoomId: string;
+          rooms: TeamHubRoomListItem[];
+        }) => {
+          const out = useAnotherMeArrival({
+            accountId,
+            activeRoomId,
+            agentActorId: "actor-me",
+            anotherMeRoomId: "room-me",
+            client,
+            rooms,
+            tenantId: "tenant-1",
+          });
+          observedIds.push(out.arrivals.map((a) => a.messageId));
+          return out;
+        },
+        {
+          initialProps: {
+            activeRoomId: "room-other",
+            rooms: makeRooms("m1", "Baseline", {
+              createdAt: serverIso(-30),
+              latestRoomSeq: 1,
+            }),
+          },
+        },
+      );
+
+      // Hold 1: server [100s..110s], client skewed by ±3s.
+      setServerTime(100);
+      act(() => {
+        writeQuietUntil(accountId, Date.now() + 60_000);
+      });
+      setServerTime(110);
+      act(() => {
+        writeQuietUntil(accountId, undefined);
+      });
+
+      // Flush m2 created at 109.98s (during Hold 1) 50ms after unhold -> suppressed with zero flash!
+      observedIds.length = 0;
+      setServerTime(110.05);
+      rerender({
+        activeRoomId: "room-other",
+        rooms: makeRooms("m2", "Held during window 1", {
+          createdAt: serverIso(109.98),
+          latestRoomSeq: 2,
+        }),
+      });
+      expect(result.current.arrivals).toEqual([]);
+      expect(observedIds.every((ids) => !ids.includes("m2"))).toBe(true);
+
+      // Hold 2: server [200s..210s] (disjoint from [100s..110s]).
+      setServerTime(200);
+      act(() => {
+        writeQuietUntil(accountId, Date.now() + 60_000);
+      });
+      setServerTime(210);
+      act(() => {
+        writeQuietUntil(accountId, undefined);
+      });
+
+      // Backfill at 215s returns: held1 (105s), unmuted gap (140s), held2 (205s), post (215s).
+      // Must NOT swallow gap 140s, MUST suppress 105s and 205s!
+      backfillItems = [
+        makeRoomMessage("m-held1", "During hold 1", 3, {
+          created_at: serverIso(105),
+        }),
+        makeRoomMessage("m-gap140", "Unmuted gap message", 4, {
+          created_at: serverIso(140),
+        }),
+        makeRoomMessage("m-held2", "During hold 2", 5, {
+          created_at: serverIso(205),
+        }),
+        makeRoomMessage("m-post", "After hold 2", 6, {
+          created_at: serverIso(215),
+        }),
+      ];
+      setServerTime(215.05);
+      rerender({
+        activeRoomId: "room-other",
+        rooms: makeRooms("m-post", "After hold 2", {
+          createdAt: serverIso(215),
+          latestRoomSeq: 6,
+          unreadCount: 4,
+        }),
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.arrivals.map((a) => a.messageId)).toEqual([
+        "m-post",
+        "m-gap140",
+      ]);
+
+      // In-room Quiet Hold lift MUST clear activeHold so leaving immediately leaves no residual suppression.
+      setServerTime(300);
+      rerender({
+        activeRoomId: "room-me",
+        rooms: makeRooms("m-post", "After hold 2", {
+          createdAt: serverIso(215),
+          latestRoomSeq: 6,
+        }),
+      });
+      act(() => {
+        writeQuietUntil(accountId, Date.now() + 60_000);
+      });
+      setServerTime(305);
+      act(() => {
+        writeQuietUntil(accountId, undefined);
+      });
+      // Leave room at 306s and receive new message m7 at 306.5s -> must NOT be swallowed!
+      setServerTime(306);
+      rerender({
+        activeRoomId: "room-other",
+        rooms: makeRooms("m-post", "After hold 2", {
+          createdAt: serverIso(215),
+          latestRoomSeq: 6,
+        }),
+      });
+      setServerTime(306.55);
+      rerender({
+        activeRoomId: "room-other",
+        rooms: makeRooms("m7", "Fresh after in-room unhold", {
+          createdAt: serverIso(306.5),
+          latestRoomSeq: 7,
+          unreadCount: 1,
+        }),
+      });
+      expect(result.current.arrivals.map((a) => a.messageId)).toEqual(["m7"]);
+      unmount();
+    }
+  });
+
+  it("P2-3: transient missing anotherMeRoomId clears/aborts without replaying old m4/m8 on recovery, and agentActorId change separates scope and aborts old GET", async () => {
+    const signals: AbortSignal[] = [];
+    const { client, getMock } = createBackfillClient(async ({ signal }) => {
+      if (signal) signals.push(signal);
+      return await new Promise(() => undefined);
+    });
+
+    const { rerender, result } = renderHook(
+      ({
+        agentActorId,
+        anotherMeRoomId,
+        rooms,
+      }: {
+        agentActorId: string;
+        anotherMeRoomId: string | undefined;
+        rooms: TeamHubRoomListItem[];
+      }) =>
+        useAnotherMeArrival({
+          accountId: "account-p2-3",
+          activeRoomId: "room-other",
+          agentActorId,
+          anotherMeRoomId,
+          client,
+          rooms,
+          tenantId: "tenant-1",
+        }),
+      {
+        initialProps: {
+          agentActorId: "actor-me",
+          anotherMeRoomId: "room-me",
+          rooms: makeRooms("m1", "Baseline", { latestRoomSeq: 1 }),
+        },
+      },
+    );
+
+    // Jump 1 -> 4 starts GET #1 and shows m4.
+    rerender({
+      agentActorId: "actor-me",
+      anotherMeRoomId: "room-me",
+      rooms: makeRooms("m4", "Old fourth", {
+        latestRoomSeq: 4,
+        unreadCount: 3,
+      }),
+    });
+    expect(result.current.arrivals.map((a) => a.messageId)).toEqual(["m4"]);
+    expect(result.current.announcement).toContain("Old fourth");
+    expect(getMock).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+
+    // Transient missing anotherMeRoomId -> clears queue + announcement, aborts GET #1.
+    rerender({
+      agentActorId: "actor-me",
+      anotherMeRoomId: undefined,
+      rooms: makeRooms("m4", "Old fourth", {
+        latestRoomSeq: 4,
+        unreadCount: 3,
+      }),
+    });
+    expect(result.current.arrivals).toEqual([]);
+    expect(result.current.announcement).toBe("");
+    expect(signals[0]?.aborted).toBe(true);
+
+    // Recover same room at m8 -> establishes silent fresh baseline (NO replay of old m4 or m8, 0 GET).
+    rerender({
+      agentActorId: "actor-me",
+      anotherMeRoomId: "room-me",
+      rooms: makeRooms("m8", "Existing eighth on recovery", {
+        latestRoomSeq: 8,
+        unreadCount: 1,
+      }),
+    });
+    expect(result.current.arrivals).toEqual([]);
+    expect(getMock).toHaveBeenCalledTimes(1);
+
+    // Jump 8 -> 11 starts GET #2, then agentActorId changes -> MUST abort GET #2 and reset scope!
+    rerender({
+      agentActorId: "actor-me",
+      anotherMeRoomId: "room-me",
+      rooms: makeRooms("m11", "Eleventh", {
+        latestRoomSeq: 11,
+        unreadCount: 3,
+      }),
+    });
+    expect(getMock).toHaveBeenCalledTimes(2);
+    expect(signals[1]?.aborted).toBe(false);
+
+    rerender({
+      agentActorId: "actor-me-v2",
+      anotherMeRoomId: "room-me",
+      rooms: makeRooms("m11", "Eleventh", {
+        latestRoomSeq: 11,
+        unreadCount: 3,
+      }),
+    });
+    expect(signals[1]?.aborted).toBe(true);
+    expect(result.current.arrivals).toEqual([]);
+  });
+
+  it("P2-5: inherits earliest unfinished lower bound when 1->4 backfill is preempted by human m6 (returns [m5, m4, m3]) while still respecting read-through and dismissAll", async () => {
+    let callIndex = 0;
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<
+      (value: {
+        data: { items: TeamHubMessage[]; page: { has_more: boolean } };
+      }) => void
+    > = [];
+
+    const { client, getMock } = createBackfillClient(async ({ signal }) => {
+      callIndex += 1;
+      if (signal) signals.push(signal);
+      return await new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    const { rerender, result } = renderHook(
+      ({ rooms }: { rooms: TeamHubRoomListItem[] }) =>
+        useAnotherMeArrival({
+          accountId: "account-p2-5",
+          activeRoomId: "room-other",
+          agentActorId: "actor-me",
+          anotherMeRoomId: "room-me",
+          client,
+          rooms,
+          tenantId: "tenant-1",
+        }),
+      {
+        initialProps: {
+          rooms: makeRooms("m1", "Baseline", { latestRoomSeq: 1 }),
+        },
+      },
+    );
+
+    // Burst 1: 1 -> 4 starts GET #1 (fromSeq=1) and shows m4.
+    rerender({
+      rooms: makeRooms("m4", "Fourth", { latestRoomSeq: 4, unreadCount: 3 }),
+    });
+    expect(callIndex).toBe(1);
+    expect(result.current.arrivals.map((a) => a.messageId)).toEqual(["m4"]);
+
+    // Before GET #1 resolves, Another Me sends m5 and Human sends m6 -> preempts GET #1, inherits fromSeq=1!
+    rerender({
+      rooms: makeRooms("m6", "Human sixth", {
+        authorId: "actor-owner",
+        authorKind: "human",
+        latestMessageSeq: 6,
+        latestRoomSeq: 6,
+        unreadCount: 4,
+      }),
+    });
+    expect(getMock).toHaveBeenCalledTimes(2);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+
+    // Resolve GET #2 with m1..m6 -> MUST recover [m5, m4, m3] (does NOT drop m3!).
+    await act(async () => {
+      resolvers[1]?.({
+        data: {
+          items: [
+            makeRoomMessage("m1", "Baseline", 1),
+            makeRoomMessage("m2", "Second", 2),
+            makeRoomMessage("m3", "Third", 3),
+            makeRoomMessage("m4", "Fourth", 4),
+            makeRoomMessage("m5", "Fifth", 5),
+            makeRoomMessage("m6", "Human sixth", 6, {
+              author: {
+                display_name: "Owner",
+                id: "actor-owner",
+                kind: "human",
+                tenant_id: "tenant-1",
+              },
+            }),
+          ],
+          page: { has_more: false },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(result.current.arrivals.map((a) => a.messageId)).toEqual([
+      "m5",
+      "m4",
+      "m3",
+    ]);
+
+    // Verify dismissAll still forms a hard boundary that blocks earlier seqs on subsequent preemption.
+    act(() => {
+      result.current.dismissAll();
+    });
+    expect(result.current.arrivals).toEqual([]);
+
+    rerender({
+      rooms: makeRooms("m9", "Human ninth", {
+        authorId: "actor-owner",
+        authorKind: "human",
+        latestMessageSeq: 9,
+        latestRoomSeq: 9,
+        readThroughRoomSeq: 7,
+        unreadCount: 1,
+      }),
+    });
+    await act(async () => {
+      resolvers[2]?.({
+        data: {
+          items: [
+            makeRoomMessage("m5", "Dismissed fifth", 5),
+            makeRoomMessage("m7", "Read seventh", 7),
+            makeRoomMessage("m8", "Fresh eighth", 8),
+            makeRoomMessage("m9", "Human ninth", 9, {
+              author: {
+                display_name: "Owner",
+                id: "actor-owner",
+                kind: "human",
+                tenant_id: "tenant-1",
+              },
+            }),
+          ],
+          page: { has_more: false },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(result.current.arrivals.map((a) => a.messageId)).toEqual(["m8"]);
+  });
+
+  it("P3: rejects negative/Infinity room_seq instead of degrading to unsequenced, ignores foreign seq 200 latest_message, and suppresses cached m2 synchronously on same-render room leave", () => {
+    // Negative and Infinity seqs must be rejected outright by anotherMeArrival.
+    expect(
+      anotherMeArrival({
+        agentActorId: "actor-me",
+        held: false,
+        here: false,
+        latest: {
+          authorId: "actor-me",
+          authorName: "Another Me",
+          id: "m-neg",
+          raw: "Invalid negative seq",
+          roomSeq: -5,
+        },
+        seenId: "m1",
+      }),
+    ).toBeUndefined();
+    expect(
+      anotherMeArrival({
+        agentActorId: "actor-me",
+        held: false,
+        here: false,
+        latest: {
+          authorId: "actor-me",
+          authorName: "Another Me",
+          id: "m-inf",
+          raw: "Invalid infinity seq",
+          roomSeq: Number.POSITIVE_INFINITY,
+        },
+        seenId: "m1",
+      }),
+    ).toBeUndefined();
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(roomMessagesQueryKey("tenant-1", "room-me"), {
+      pageParams: [undefined],
+      pages: [
+        {
+          items: [
+            makeRoomMessage("m1", "Baseline", 1),
+            makeRoomMessage("m2", "Viewed while in-room", 2),
+          ],
+          page: { has_more: false },
+          snapshot_room_seq: 2,
+        },
+      ],
+    });
+
+    const renderLog: Array<{
+      readonly announcement: string;
+      readonly ids: string[];
+    }> = [];
+
+    const { rerender, result } = renderHook(
+      ({
+        activeRoomId,
+        rooms,
+      }: {
+        activeRoomId: string;
+        rooms: TeamHubRoomListItem[];
+      }) => {
+        const out = useAnotherMeArrival({
+          accountId: "account-p3",
+          activeRoomId,
+          agentActorId: "actor-me",
+          anotherMeRoomId: "room-me",
+          queryClient,
+          rooms,
+          tenantId: "tenant-1",
+        });
+        renderLog.push({
+          announcement: out.announcement,
+          ids: out.arrivals.map((a) => a.messageId),
+        });
+        return out;
+      },
+      {
+        initialProps: {
+          activeRoomId: "room-me",
+          rooms: makeRooms("m1", "Baseline", { latestRoomSeq: 1 }),
+        },
+      },
+    );
+
+    // Same-render leave: switch activeRoomId away from room-me while rooms now carries m2 (already in cache).
+    // m2 MUST be suppressed on the leave render itself (zero transient flash or announcement!).
+    renderLog.length = 0;
+    rerender({
+      activeRoomId: "room-other",
+      rooms: makeRooms("m2", "Viewed while in-room", { latestRoomSeq: 2 }),
+    });
+    expect(result.current.arrivals).toEqual([]);
+    expect(renderLog.every((entry) => entry.ids.length === 0)).toBe(true);
+    expect(renderLog.every((entry) => entry.announcement === "")).toBe(true);
+
+    // Foreign-room/tenant latest_message carrying seq 200 MUST NOT poison watermarks.
+    const poisonedRooms = makeRooms("m-foreign", "Cross-room payload", {
+      latestMessageSeq: 200,
+      latestRoomSeq: 2,
+    });
+    (
+      poisonedRooms[0]!.latest_message as unknown as Record<string, unknown>
+    ).room_id = "room-other-foreign";
+    rerender({
+      activeRoomId: "room-other",
+      rooms: poisonedRooms,
+    });
+    expect(result.current.arrivals).toEqual([]);
+
+    // Real subsequent message m5 (seq 5) MUST still arrive (watermark was NOT poisoned to 200!).
+    rerender({
+      activeRoomId: "room-other",
+      rooms: makeRooms("m5", "Genuine fifth after foreign payload", {
+        latestMessageSeq: 5,
+        latestRoomSeq: 5,
+        unreadCount: 1,
+      }),
+    });
+    expect(result.current.arrivals.map((a) => a.messageId)).toEqual(["m5"]);
+    queryClient.clear();
+  });
+});

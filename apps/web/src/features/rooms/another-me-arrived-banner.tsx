@@ -10,7 +10,9 @@ import {
   type FocusEvent,
   type KeyboardEvent,
   type MouseEvent,
+  type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -48,22 +50,33 @@ interface PendingFocusRestore {
 }
 
 function BottomArrivalContent({
+  dismissesAll,
   item,
   onDismiss,
   onOpen,
+  totalCount,
 }: {
+  readonly dismissesAll: boolean;
   readonly item: AnotherMeArrival;
   readonly onDismiss: (
     restoreFocus: boolean,
     preferAction: "dismiss" | "open",
   ) => void;
   readonly onOpen: (arrival: AnotherMeArrival) => void;
+  readonly totalCount: number;
 }) {
   const t = useT();
+  const dismissLabel = dismissesAll
+    ? t(posMessages.dismissAllArrivals, { count: totalCount })
+    : t(m.dismiss);
+  const countLabel =
+    totalCount > 1 ? t(posMessages.totalArrivals, { count: totalCount }) : null;
+
   const handleEscape =
     (preferAction: "dismiss" | "open") =>
     (event: KeyboardEvent<HTMLButtonElement>) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         onDismiss(true, preferAction);
       }
@@ -83,6 +96,11 @@ function BottomArrivalContent({
       <div className="min-w-0 flex-1">
         <p className="truncate text-sm font-medium text-foreground">
           {item.name}
+          {countLabel ? (
+            <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+              {`· ${countLabel}`}
+            </span>
+          ) : null}
         </p>
         <p className="line-clamp-3 text-sm wrap-anywhere text-muted-foreground">
           {item.text}
@@ -98,11 +116,12 @@ function BottomArrivalContent({
         {t(commonMessages.open)}
       </Button>
       <button
-        aria-label={t(m.dismiss)}
+        aria-label={dismissLabel}
         className="flex size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
         data-voice-close
         onClick={handleDismissClick}
         onKeyDown={handleEscape("dismiss")}
+        title={dismissLabel}
         type="button"
       >
         <Icon icon={Cancel01Icon} size={14} />
@@ -120,6 +139,7 @@ function CompactArrivalEntry({
   onOpen,
   onOverflowToggleKeyDown,
   onScheduleFocusRestore,
+  toggleRef,
   totalCount,
 }: {
   readonly canExpand: boolean;
@@ -135,6 +155,7 @@ function CompactArrivalEntry({
     dismissedId: string | null,
     preferAction: "dismiss" | "open",
   ) => void;
+  readonly toggleRef?: RefObject<HTMLButtonElement | null>;
   readonly totalCount: number;
 }) {
   const t = useT();
@@ -203,6 +224,7 @@ function CompactArrivalEntry({
           data-testid="another-me-arrived-overflow-toggle"
           onClick={onExpand}
           onKeyDown={onOverflowToggleKeyDown}
+          ref={toggleRef}
           type="button"
         >
           {t(posMessages.expandArrivals)}
@@ -352,6 +374,8 @@ export function AnotherMeArrivedBanner({
   const asideRef = useRef<HTMLElement | null>(null);
   const containerRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const overflowToggleRef = useRef<HTMLButtonElement | null>(null);
+  const pendingToggleFocusRef = useRef(false);
   const observerHandleRef = useRef<ObserveFloatingArrivalLayoutHandle | null>(
     null,
   );
@@ -361,6 +385,7 @@ export function AnotherMeArrivedBanner({
   const [measurement, setMeasurement] = useState<FloatingArrivalMeasurement>(
     EMPTY_FLOATING_ARRIVAL_MEASUREMENT,
   );
+  const [topSlotEl, setTopSlotEl] = useState<HTMLElement | null>(null);
   const [expanded, setExpanded] = useState(false);
 
   useLayoutEffect(() => {
@@ -436,9 +461,16 @@ export function AnotherMeArrivedBanner({
 
   useLayoutEffect(() => {
     const aside = asideRef.current;
-    const container = aside?.parentElement ?? null;
+    const container =
+      aside?.closest<HTMLElement>(".app-work-surface") ??
+      aside?.parentElement ??
+      null;
     if (container) {
       containerRef.current = container;
+      const slot = container.querySelector<HTMLElement>(
+        ":scope > [data-arrival-top-slot]",
+      );
+      setTopSlotEl(slot);
     }
     if (!floatingActive || !aside || !container) {
       observerHandleRef.current = null;
@@ -446,9 +478,9 @@ export function AnotherMeArrivedBanner({
       return undefined;
     }
     const handle = observeFloatingArrivalLayout({
-      aside,
       container,
       getActiveMessageIds: () => activeMessageIdsRef.current,
+      getAside: () => asideRef.current,
       getList: () => listRef.current,
       onMeasure: handleMeasure,
     });
@@ -460,6 +492,14 @@ export function AnotherMeArrivedBanner({
       }
     };
   }, [floatingActive, handleMeasure]);
+
+  // P2-6: Preserve keyboard focus on the Expand/Show fewer toggle when the
+  // button transitions between CompactArrivalEntry and the expanded card list.
+  useLayoutEffect(() => {
+    if (!pendingToggleFocusRef.current) return;
+    pendingToggleFocusRef.current = false;
+    overflowToggleRef.current?.focus();
+  }, [expanded, showCompactEntry]);
 
   // Restore focus to a surviving banner action, valid original focus, or stable
   // shell target after explicit Escape or keyboard dismiss.
@@ -530,10 +570,16 @@ export function AnotherMeArrivedBanner({
     };
   };
 
+  const handleToggleExpanded = () => {
+    pendingToggleFocusRef.current = true;
+    setExpanded((prev) => !prev);
+  };
+
   const handleOverflowToggleKeyDown = (
     event: KeyboardEvent<HTMLButtonElement>,
   ) => {
     if (event.key !== "Escape") return;
+    event.preventDefault();
     event.stopPropagation();
     if (isExpanded) {
       setExpanded(false);
@@ -571,18 +617,21 @@ export function AnotherMeArrivedBanner({
 
   if (position === "bottom") {
     const latest = items[0]!;
+    const dismissesAll = items.length > 1 && Boolean(onDismissAll);
     return (
       <>
         {liveRegion}
         <aside
           aria-label={t(m.anotherMeArrived)}
           className="flex min-w-0 shrink-0 items-center gap-3 border-t border-app-border bg-app-surface px-3 py-2"
+          data-dismiss-scope={dismissesAll ? "all" : "single"}
           data-notification-position="bottom"
           data-testid="another-me-arrived-banner"
           onFocusCapture={handleFocusCapture}
           ref={asideRef}
         >
           <BottomArrivalContent
+            dismissesAll={dismissesAll}
             item={latest}
             onDismiss={(restoreFocus, preferAction) => {
               if (restoreFocus) {
@@ -592,48 +641,55 @@ export function AnotherMeArrivedBanner({
               else onDismiss(latest.messageId);
             }}
             onOpen={onOpen}
+            totalCount={items.length}
           />
         </aside>
       </>
     );
   }
 
-  // F2: Dedicated document-flow safe slot for extreme short space so neither
-  // top toolbars (title, history, more, sidebar, task) nor the composer are
-  // occluded, while preserving the user's `top-right` preference.
+  // F2 + P3: Dedicated document-flow safe slot for extreme short space. When
+  // `[data-arrival-top-slot]` is available in RoomShell, portal the top slot
+  // before `.app-page-card` so DOM and Tab order match visual order without
+  // overwriting the user's `top-right` preference.
   if (flowSafeSlot !== null) {
+    const useTopPortal = flowSafeSlot === "top" && topSlotEl !== null;
     const slotClassName =
       flowSafeSlot === "top"
-        ? "another-me-arrived-safe-slot order-first relative z-[47] flex min-w-0 shrink-0 items-center justify-end border-b border-border/60 bg-app-surface px-2.5 py-1"
+        ? `another-me-arrived-safe-slot ${useTopPortal ? "" : "order-first "}relative z-[47] flex min-w-0 shrink-0 items-center justify-end border-b border-border/60 bg-app-surface px-2.5 py-1`
         : "another-me-arrived-safe-slot relative z-[47] flex min-w-0 shrink-0 items-center justify-end border-t border-border/60 bg-app-surface px-2.5 py-1";
+    const safeSlotAside = (
+      <aside
+        aria-label={t(m.anotherMeArrived)}
+        className={slotClassName}
+        data-compact="true"
+        data-compact-entry="true"
+        data-constrained="true"
+        data-desktop-no-drag=""
+        data-notification-position="top-right"
+        data-safe-slot={flowSafeSlot}
+        data-testid="another-me-arrived-banner"
+        onFocusCapture={handleFocusCapture}
+        ref={asideRef}
+      >
+        <CompactArrivalEntry
+          canExpand={false}
+          item={items[0]!}
+          onDismiss={onDismiss}
+          onDismissAll={onDismissAll}
+          onExpand={handleToggleExpanded}
+          onOpen={onOpen}
+          onOverflowToggleKeyDown={handleOverflowToggleKeyDown}
+          onScheduleFocusRestore={scheduleFocusRestore}
+          toggleRef={overflowToggleRef}
+          totalCount={items.length}
+        />
+      </aside>
+    );
     return (
       <>
         {liveRegion}
-        <aside
-          aria-label={t(m.anotherMeArrived)}
-          className={slotClassName}
-          data-compact="true"
-          data-compact-entry="true"
-          data-constrained="true"
-          data-desktop-no-drag=""
-          data-notification-position="top-right"
-          data-safe-slot={flowSafeSlot}
-          data-testid="another-me-arrived-banner"
-          onFocusCapture={handleFocusCapture}
-          ref={asideRef}
-        >
-          <CompactArrivalEntry
-            canExpand={false}
-            item={items[0]!}
-            onDismiss={onDismiss}
-            onDismissAll={onDismissAll}
-            onExpand={() => setExpanded(true)}
-            onOpen={onOpen}
-            onOverflowToggleKeyDown={handleOverflowToggleKeyDown}
-            onScheduleFocusRestore={scheduleFocusRestore}
-            totalCount={items.length}
-          />
-        </aside>
+        {useTopPortal ? createPortal(safeSlotAside, topSlotEl) : safeSlotAside}
       </>
     );
   }
@@ -671,10 +727,11 @@ export function AnotherMeArrivedBanner({
             item={items[0]!}
             onDismiss={onDismiss}
             onDismissAll={onDismissAll}
-            onExpand={() => setExpanded(true)}
+            onExpand={handleToggleExpanded}
             onOpen={onOpen}
             onOverflowToggleKeyDown={handleOverflowToggleKeyDown}
             onScheduleFocusRestore={scheduleFocusRestore}
+            toggleRef={overflowToggleRef}
             totalCount={items.length}
           />
         ) : (
@@ -705,8 +762,9 @@ export function AnotherMeArrivedBanner({
                 className="pointer-events-auto inline-flex h-7 shrink-0 items-center rounded-full border border-border/90 bg-popover px-3 text-xs font-medium text-foreground shadow-sm transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
                 data-desktop-no-drag=""
                 data-testid="another-me-arrived-overflow-toggle"
-                onClick={() => setExpanded((prev) => !prev)}
+                onClick={handleToggleExpanded}
                 onKeyDown={handleOverflowToggleKeyDown}
+                ref={overflowToggleRef}
                 type="button"
               >
                 {isExpanded

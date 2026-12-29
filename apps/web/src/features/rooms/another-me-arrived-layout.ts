@@ -1,4 +1,7 @@
 import type { AnotherMeArrival } from "./another-me-arrived";
+import { restoreArrivalFocus } from "./another-me-arrived-focus";
+
+export { restoreArrivalFocus };
 
 const NARROW_CONTAINER_BREAKPOINT_PX = 460;
 const NARROW_VIEWPORT_BREAKPOINT_PX = 640;
@@ -55,15 +58,6 @@ const BOTTOM_OBSTACLE_SELECTOR = [
 ].join(", ");
 
 const OBSERVED_OBSTACLES_SELECTOR = `${TOP_OBSTACLE_SELECTOR}, ${RIGHT_SIDEBAR_SELECTOR}, ${BOTTOM_OBSTACLE_SELECTOR}`;
-
-const SHELL_FALLBACK_FOCUS_SELECTORS = [
-  ".app-room-surface .room-composer-dock textarea:not([disabled])",
-  ".app-room-surface .message-composer-input:not([disabled])",
-  ".room-header button:not([disabled])",
-  '.app-navigation a[aria-current="page"]',
-  'main button:not([disabled]), main a[href], main [tabindex="0"]',
-  'button:not([disabled]), a[href], [tabindex="0"]',
-] as const;
 
 export type SafeSlotPlacement = "bottom" | "top" | null;
 
@@ -126,123 +120,6 @@ function isInsideClosedPanelSidebar(element: Element): boolean {
   return Boolean(sidebar && sidebar.getAttribute("data-open") !== "true");
 }
 
-function isFocusableElement(element: HTMLElement): boolean {
-  if (!element.isConnected) return false;
-  if (element.hasAttribute("disabled")) return false;
-  if (element.closest("[inert]")) return false;
-  if (element.getAttribute("aria-hidden") === "true") return false;
-  return true;
-}
-
-function findCardElement(
-  aside: HTMLElement,
-  messageId: string,
-): HTMLElement | null {
-  for (const card of aside.querySelectorAll<HTMLElement>(
-    '[data-testid="another-me-arrived-card"]',
-  )) {
-    if (card.dataset.messageId === messageId) return card;
-  }
-  return null;
-}
-
-export function focusCardAction(
-  card: HTMLElement,
-  preferAction: "dismiss" | "open",
-): boolean {
-  const preferred =
-    preferAction === "dismiss"
-      ? card.querySelector<HTMLElement>("button[data-voice-close]")
-      : card.querySelector<HTMLElement>("button[data-arrival-open]");
-  const target = preferred ?? card.querySelector<HTMLElement>("button");
-  if (!target || !isFocusableElement(target)) return false;
-  target.focus();
-  return true;
-}
-
-/**
- * Restores keyboard focus after an explicit Escape or keyboard dismiss in
- * priority order:
- * 1. Surviving banner action (neighbor card, compact entry, or overflow toggle)
- * 2. Original pre-banner focused element (if still connected and focusable)
- * 3. Stable shell target (composer, header button, active nav link, or main control)
- * Never called on passive mount/update/mouse-click, so typing focus is untouched.
- */
-export function restoreArrivalFocus(options: {
-  readonly aside: HTMLElement | null;
-  readonly container: HTMLElement | null;
-  readonly fallback: HTMLElement | null;
-  readonly neighborId: string | null;
-  readonly preferAction: "dismiss" | "open";
-}): boolean {
-  const { aside, container, fallback, neighborId, preferAction } = options;
-
-  // 1. Surviving banner action.
-  if (aside?.isConnected) {
-    if (neighborId) {
-      const neighborCard = findCardElement(aside, neighborId);
-      if (neighborCard && focusCardAction(neighborCard, preferAction)) {
-        return true;
-      }
-    }
-    const survivingContainer =
-      aside.querySelector<HTMLElement>(
-        '[data-testid="another-me-arrived-card"]',
-      ) ??
-      aside.querySelector<HTMLElement>(
-        '[data-testid="another-me-arrived-compact-entry"]',
-      );
-    if (
-      survivingContainer &&
-      focusCardAction(survivingContainer, preferAction)
-    ) {
-      return true;
-    }
-    const survivingToggle = aside.querySelector<HTMLElement>(
-      '[data-testid="another-me-arrived-overflow-toggle"]',
-    );
-    if (survivingToggle && isFocusableElement(survivingToggle)) {
-      survivingToggle.focus();
-      return true;
-    }
-  }
-
-  // 2. Valid original focused element.
-  if (fallback && isFocusableElement(fallback)) {
-    fallback.focus();
-    return true;
-  }
-
-  // 3. Stable shell target outside the arrival banner.
-  const searchRoots: Array<ParentNode> = [];
-  const doc =
-    container?.ownerDocument ??
-    fallback?.ownerDocument ??
-    aside?.ownerDocument ??
-    (typeof document !== "undefined" ? document : null);
-  const shell =
-    container?.closest<HTMLElement>(".app-shell") ??
-    doc?.querySelector<HTMLElement>(".app-shell") ??
-    null;
-  if (container?.isConnected) searchRoots.push(container);
-  if (shell?.isConnected && shell !== container) searchRoots.push(shell);
-  if (doc?.body) searchRoots.push(doc.body);
-
-  for (const root of searchRoots) {
-    for (const selector of SHELL_FALLBACK_FOCUS_SELECTORS) {
-      for (const candidate of root.querySelectorAll<HTMLElement>(selector)) {
-        if (candidate.closest('[data-testid="another-me-arrived-banner"]')) {
-          continue;
-        }
-        if (!isFocusableElement(candidate)) continue;
-        candidate.focus();
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 function nodeAffectsLayoutObstacles(
   node: Node,
   container: HTMLElement,
@@ -269,6 +146,7 @@ function hasPrePageCardTopChrome(container: HTMLElement): boolean {
     if (!(child instanceof HTMLElement)) continue;
     if (child.classList.contains("app-page-card")) break;
     if (
+      child.hasAttribute("data-arrival-top-slot") ||
       child.dataset.testid === "another-me-arrived-banner" ||
       child.dataset.testid === "another-me-arrived-live-region"
     ) {
@@ -378,6 +256,7 @@ export function computeFloatingArrivalLayout(
     if (
       !(child instanceof HTMLElement) ||
       child.classList.contains("app-page-card") ||
+      child.hasAttribute("data-arrival-top-slot") ||
       child.dataset.testid === "another-me-arrived-banner" ||
       child.dataset.testid === "another-me-arrived-live-region"
     ) {
@@ -679,9 +558,9 @@ function measureCardHeightsInDom(aside: HTMLElement): Record<string, number> {
 }
 
 export interface ObserveFloatingArrivalLayoutOptions {
-  readonly aside: HTMLElement;
   readonly container: HTMLElement;
   readonly getActiveMessageIds: () => readonly string[];
+  readonly getAside: () => HTMLElement | null;
   readonly getList: () => HTMLElement | null;
   readonly onMeasure: (measurement: FloatingArrivalMeasurement) => void;
 }
@@ -699,9 +578,9 @@ export interface ObserveFloatingArrivalLayoutHandle {
  * entry <-> card list switches.
  */
 export function observeFloatingArrivalLayout({
-  aside,
   container,
   getActiveMessageIds,
+  getAside,
   getList,
   onMeasure,
 }: ObserveFloatingArrivalLayoutOptions): ObserveFloatingArrivalLayoutHandle {
@@ -762,7 +641,8 @@ export function observeFloatingArrivalLayout({
     for (const [id, height] of Object.entries(cachedCardHeights)) {
       if (activeIds.has(id)) nextHeights[id] = height;
     }
-    const domHeights = measureCardHeightsInDom(aside);
+    const liveAside = getAside();
+    const domHeights = liveAside ? measureCardHeightsInDom(liveAside) : {};
     for (const [id, height] of Object.entries(domHeights)) {
       if (activeIds.has(id)) nextHeights[id] = height;
     }
@@ -850,10 +730,25 @@ export function observeFloatingArrivalLayout({
     typeof MutationObserver !== "undefined"
       ? new MutationObserver((records) => {
           if (disposed) return;
+          const liveAside = getAside();
           let affectsLayout = false;
           for (const record of records) {
-            if (aside.contains(record.target)) continue;
+            if (liveAside?.contains(record.target)) continue;
+            if (
+              record.target instanceof Element &&
+              record.target.closest("[data-arrival-top-slot]")
+            ) {
+              continue;
+            }
             for (const added of record.addedNodes) {
+              if (
+                added instanceof Element &&
+                (added.getAttribute("data-testid") ===
+                  "another-me-arrived-banner" ||
+                  added.hasAttribute("data-arrival-top-slot"))
+              ) {
+                continue;
+              }
               if (nodeAffectsLayoutObstacles(added, container)) {
                 affectsLayout = true;
                 break;
@@ -861,6 +756,14 @@ export function observeFloatingArrivalLayout({
             }
             if (affectsLayout) break;
             for (const removed of record.removedNodes) {
+              if (
+                removed instanceof Element &&
+                (removed.getAttribute("data-testid") ===
+                  "another-me-arrived-banner" ||
+                  removed.hasAttribute("data-arrival-top-slot"))
+              ) {
+                continue;
+              }
               if (nodeAffectsLayoutObstacles(removed, container)) {
                 affectsLayout = true;
                 break;
