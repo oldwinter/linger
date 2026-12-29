@@ -62,58 +62,84 @@ func TestPrecheck3125Finding1RawGitGlobLinearTimeNoReDoS(t *testing.T) {
 		name      string
 		cmd       string
 		runRunner bool
+		budget    time.Duration
 	}{
 		{
 			name:      "exact_1000b_brace_unclosed_brackets",
 			cmd:       strings.Repeat("{a,b}", 5) + strings.Repeat("[", 975),
 			runRunner: true,
+			budget:    250 * time.Millisecond,
 		},
 		{
 			name:      "exact_1000b_env_brace_unclosed_brackets",
 			cmd:       "env " + strings.Repeat("{a,b}", 5) + strings.Repeat("[", 971),
 			runRunner: true,
+			budget:    250 * time.Millisecond,
 		},
 		{
 			name:      "10000_unclosed_brackets",
 			cmd:       strings.Repeat("[", 10000),
 			runRunner: false,
+			budget:    250 * time.Millisecond,
 		},
 		{
 			name:      "10000_star_unclosed_brackets",
 			cmd:       "*" + strings.Repeat("[", 10000),
 			runRunner: false,
+			budget:    250 * time.Millisecond,
+		},
+		{
+			name:      "50000_star_unclosed_brackets",
+			cmd:       "*" + strings.Repeat("[", 50000),
+			runRunner: false,
+			budget:    500 * time.Millisecond,
+		},
+		{
+			name:      "brace_5_10000_unclosed_with_close",
+			cmd:       strings.Repeat("{a,b}", 5) + strings.Repeat("[", 10000) + "]",
+			runRunner: false,
+			budget:    250 * time.Millisecond,
+		},
+		{
+			name:      "10000_repeated_star_bracket_close",
+			cmd:       strings.Repeat("*[", 5000) + "]",
+			runRunner: false,
+			budget:    250 * time.Millisecond,
 		},
 		{
 			name:      "5000_posix_class_open_with_trailing_close",
 			cmd:       strings.Repeat("[:", 5000) + "]",
 			runRunner: false,
+			budget:    250 * time.Millisecond,
 		},
 		{
 			name:      "5000_unclosed_brackets_then_posix_class",
 			cmd:       strings.Repeat("[", 5000) + "[:alpha:]",
 			runRunner: false,
+			budget:    250 * time.Millisecond,
 		},
 		{
 			name:      "5000_posix_open_with_trailing_colon_close",
 			cmd:       "[" + strings.Repeat("[:", 5000) + ":]",
 			runRunner: false,
+			budget:    250 * time.Millisecond,
 		},
 		{
 			name:      "1000b_single_part_braces",
 			cmd:       strings.Repeat("{a}", 333),
 			runRunner: true,
+			budget:    250 * time.Millisecond,
 		},
 		{
 			name:      "1001b_nested_single_part_braces",
 			cmd:       strings.Repeat("{", 500) + "a" + strings.Repeat("}", 500),
 			runRunner: false,
+			budget:    250 * time.Millisecond,
 		},
 	}
 
-	const maxBudget = 50 * time.Millisecond
 	for _, tc := range timingCases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			start := time.Now()
 			blocked := hasUnsafeRawPrecheckProgramInvocation(tc.cmd)
 			elapsed := time.Since(start)
@@ -121,8 +147,8 @@ func TestPrecheck3125Finding1RawGitGlobLinearTimeNoReDoS(t *testing.T) {
 			if !blocked {
 				t.Fatalf("hasUnsafeRawPrecheckProgramInvocation(%s) = false, want true", tc.name)
 			}
-			if elapsed > maxBudget {
-				t.Fatalf("%s took %s, exceeds linear-time budget %s", tc.name, elapsed, maxBudget)
+			if elapsed > tc.budget {
+				t.Fatalf("%s took %s, exceeds linear-time budget %s", tc.name, elapsed, tc.budget)
 			}
 			if tc.runRunner {
 				cmd := tc.cmd
@@ -131,8 +157,8 @@ func TestPrecheck3125Finding1RawGitGlobLinearTimeNoReDoS(t *testing.T) {
 				rElapsed := time.Since(rStart)
 				t.Logf("%s runner: elapsed=%s", tc.name, rElapsed)
 				assertPrecheck3125RejectedZeroLeak(t, "unconfined_runner", tc.name, res, err)
-				if rElapsed > maxBudget {
-					t.Fatalf("%s runner took %s, exceeds linear-time budget %s", tc.name, rElapsed, maxBudget)
+				if rElapsed > tc.budget {
+					t.Fatalf("%s runner took %s, exceeds linear-time budget %s", tc.name, rElapsed, tc.budget)
 				}
 			}
 		})

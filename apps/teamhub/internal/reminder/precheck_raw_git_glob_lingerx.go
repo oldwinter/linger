@@ -515,9 +515,9 @@ func shellGlobCouldMatchFold(pattern, target string) bool {
 // to match, parsing stops early and returns parsedGlob{impossible: true}.
 func parseGlobPattern(pattern string, maxTargetLen int) parsedGlob {
 	var bracketScan []int
-	if strings.IndexByte(pattern, '[') >= 0 && strings.IndexByte(pattern, ']') >= 0 {
-		bracketScan = precomputeGlobBracketCloses(pattern)
-	}
+	bracketBase := -1
+	noCloseBracket := false
+	bracketChecked := false
 
 	atoms := make([]globAtom, 0, min(len(pattern), 16))
 	minLen := 0
@@ -539,8 +539,12 @@ func parseGlobPattern(pattern string, maxTargetLen int) parsedGlob {
 			atoms = append(atoms, globAtom{kind: globAtomAny})
 			i++
 		case '[':
+			minLen++
+			if maxTargetLen > 0 && minLen > maxTargetLen {
+				return parsedGlob{impossible: true}
+			}
 			endIdx := -1
-			if bracketScan != nil {
+			if !noCloseBracket {
 				k := i + 1
 				if k < len(pattern) && (pattern[k] == '!' || pattern[k] == '^') {
 					k++
@@ -549,12 +553,30 @@ func parseGlobPattern(pattern string, maxTargetLen int) parsedGlob {
 					k++
 				}
 				if k < len(pattern) {
-					endIdx = bracketScan[k]
+					if !bracketChecked {
+						bracketChecked = true
+						tail := pattern[i:]
+						if strings.IndexByte(tail, ']') < 0 {
+							noCloseBracket = true
+						} else if strings.Contains(tail, "[:") {
+							bracketBase = i
+							bracketScan = precomputeGlobBracketCloses(tail)
+						}
+					}
+					if !noCloseBracket {
+						if bracketScan != nil {
+							if relIdx := k - bracketBase; relIdx >= 0 && relIdx < len(bracketScan) {
+								if relEnd := bracketScan[relIdx]; relEnd >= 0 {
+									endIdx = bracketBase + relEnd
+								}
+							}
+						} else if rel := strings.IndexByte(pattern[k:], ']'); rel >= 0 {
+							endIdx = k + rel
+						} else {
+							noCloseBracket = true
+						}
+					}
 				}
-			}
-			minLen++
-			if maxTargetLen > 0 && minLen > maxTargetLen {
-				return parsedGlob{impossible: true}
 			}
 			if endIdx < 0 {
 				atoms = append(atoms, globAtom{kind: globAtomLiteral, lit: '['})
