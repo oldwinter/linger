@@ -112,7 +112,10 @@ data class LingerUiState(
     val libraryDocs: List<LibraryDocDto> = emptyList(),
     val isRefreshing: Boolean = false,
     val bannerError: String? = null,
+    val bannerErrorOrigin: BannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+    val bannerErrorDetailKind: OfflineBannerDetailKind? = null,
     val lastCoreTransientError: String? = null,
+    val lastCoreTransientDetailKind: OfflineBannerDetailKind? = null,
     val connectReturnRoute: AppRoute? = null,
     val busy: Boolean = false,
     val awaitingRelayApproval: Boolean = false,
@@ -213,3 +216,39 @@ internal fun LingerUiState.ownsVoiceSession(expected: VoicePreparedSessionDto) =
 internal fun LingerUiState.hasVoiceSurface(session: VoicePreparedSessionDto): Boolean =
     !core.suspended && !core.biometricLocked &&
         ((route as? AppRoute.Voice)?.roomId == session.roomId || minimizedVoice?.roomId == session.roomId)
+
+internal fun LingerUiState.withTrustedBannerError(message: String): LingerUiState = copy(
+    bannerError = message,
+    bannerErrorOrigin = BannerErrorOrigin.TRUSTED_LOCAL_RESOURCE,
+    bannerErrorDetailKind = OfflineBannerDetailKind.NONE,
+)
+
+internal fun LingerUiState.withUntrustedBannerError(
+    rawMessage: String?,
+    fallbackTrustedMessage: String? = null,
+): LingerUiState {
+    val trimmed = rawMessage?.trim().orEmpty()
+    if (trimmed.isEmpty()) {
+        return if (!fallbackTrustedMessage.isNullOrBlank()) {
+            withTrustedBannerError(fallbackTrustedMessage)
+        } else {
+            clearBannerErrorState()
+        }
+    }
+    val rawDetail = classifyOfflineBannerDetail(trimmed)
+    if (rawDetail == OfflineBannerDetailKind.NONE && !fallbackTrustedMessage.isNullOrBlank()) {
+        return withTrustedBannerError(fallbackTrustedMessage)
+    }
+    val stored = sanitizeCoreErrorMessage(trimmed) ?: trimmed
+    return copy(
+        bannerError = stored,
+        bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+        bannerErrorDetailKind = rawDetail,
+    )
+}
+
+internal fun LingerUiState.clearBannerErrorState(): LingerUiState = copy(
+    bannerError = null,
+    bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+    bannerErrorDetailKind = null,
+)

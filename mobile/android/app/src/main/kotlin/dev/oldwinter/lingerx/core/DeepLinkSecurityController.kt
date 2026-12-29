@@ -895,7 +895,13 @@ class DeepLinkSecurityController(
     private fun stage(preview: PendingPairConfirmation) {
         updateState {
             val core = if (it.core.pendingPairUri == preview.rawUri) it.core.copy(pendingPairUri = "") else it.core
-            it.copy(pendingPairConfirmation = preview, core = core, bannerError = null)
+            it.copy(
+                pendingPairConfirmation = preview,
+                core = core,
+                bannerError = null,
+                bannerErrorOrigin = BannerErrorOrigin.UNTRUSTED_CORE_OR_NETWORK,
+                bannerErrorDetailKind = null,
+            )
         }
     }
 
