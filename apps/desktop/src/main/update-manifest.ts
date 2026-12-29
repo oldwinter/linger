@@ -31,6 +31,7 @@ export const SIGNATURE_FILE = "manifest.json.sig";
 export const APP_MANIFEST_FILE = "app-manifest.json";
 export const APP_SIGNATURE_FILE = "app-manifest.json.sig";
 export const CHANGELOG_FILE = "changelog.json";
+export const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 
 // LingerX release update key. The private half lives in GitHub Actions secrets.
 export const UPDATE_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
