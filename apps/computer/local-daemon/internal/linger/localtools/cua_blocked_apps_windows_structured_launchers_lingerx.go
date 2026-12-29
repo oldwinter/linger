@@ -6,7 +6,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
-const maxWindowsCommandInspectDepth = 8
+const maxWindowsCommandInspectDepth = 32
 
 type windowsStructuredLauncherKind uint8
 
@@ -58,10 +58,6 @@ func windowsStructuredLauncherKindForExe(raw string) windowsStructuredLauncherKi
 	if trimmed == "" {
 		return winStructuredLauncherNone
 	}
-	// Resolve the full executable path/basename directly without splitting on
-	// spaces so paths like `C:\Program Files\OpenSSH\ssh.exe` match while
-	// multi-token command lines like `tar.exe -cf NUL -I1Password` are split
-	// into argv segments instead of treated as bare executables.
 	unescaped := stripWindowsShellEscapes(trimmed)
 	directBase := strings.ToLower(permission.NormalizeWindowsAppPathBase(unescaped))
 	if directBase != "" && !strings.ContainsAny(directBase, " \t") {
@@ -82,8 +78,35 @@ func windowsStructuredLauncherKindForExe(raw string) windowsStructuredLauncherKi
 	return winStructuredLauncherNone
 }
 
+func isUnambiguousOptionPrefix(cand, full string, minLen int) bool {
+	return len(cand) >= minLen && len(cand) <= len(full) && full[:len(cand)] == cand
+}
+
+func stripQuoteChars(s string) string {
+	if !strings.ContainsAny(s, `"'`) {
+		return s
+	}
+	return strings.NewReplacer(`"`, "", `'`, "").Replace(s)
+}
+
+// normalizeOptionTokenForPrefix strips embedded quote characters from the
+// option-flag head (up to the first '=' or whitespace) so tokens such as
+// `--"us"=1Password`, `"--us"=1Password`, `"-I"1Password`, `"-o"ProxyCommand=1Password`,
+// and `"-S"1Password` normalize cleanly while keeping quoted values intact.
+func normalizeOptionTokenForPrefix(raw string) string {
+	tok := unwrapMatchingQuotes(strings.TrimSpace(raw))
+	if tok == "" {
+		return ""
+	}
+	cut := strings.IndexAny(tok, "= \t")
+	if cut < 0 {
+		return stripQuoteChars(tok)
+	}
+	return stripQuoteChars(tok[:cut]) + tok[cut:]
+}
+
 func isWindowsTarOldStyleBundle(tok string) bool {
-	if tok == "" || len(tok) > 64 || tok[0] == '-' {
+	if tok == "" || tok[0] == '-' {
 		return false
 	}
 	hasMode := false
@@ -101,28 +124,57 @@ func isWindowsTarOldStyleBundle(tok string) bool {
 	return hasMode
 }
 
+// isBsdtarSubstitutionPattern reports whether arg matches bsdtar's
+// `<delim>old<delim>new<delim>[flags]` substitution syntax without swallowing
+// command-bearing flags such as `-I1Password`, `-F1Password`, `-W...`, or `--...`.
 func isBsdtarSubstitutionPattern(arg string) bool {
 	s := unwrapMatchingQuotes(strings.TrimSpace(arg))
-	if len(s) < 3 {
+	if len(s) < 3 || strings.HasPrefix(s, "--") {
 		return false
 	}
 	delim := s[0]
-	if delim == '-' || (delim >= 'a' && delim <= 'z') || (delim >= 'A' && delim <= 'Z') || (delim >= '0' && delim <= '9') {
+	count := 0
+	secondDelim := -1
+	lastDelim := -1
+	for i := 0; i < len(s); i++ {
+		if s[i] == delim {
+			count++
+			if count == 2 {
+				secondDelim = i
+			}
+			if count == 3 {
+				lastDelim = i
+				break
+			}
+		}
+	}
+	if count < 3 || lastDelim < 2 {
 		return false
 	}
-	return strings.Count(s, string(delim)) >= 3
+	if delim == '-' && secondDelim > 1 && strings.ContainsAny(s[1:secondDelim], "IFW") {
+		return false
+	}
+	for i := lastDelim + 1; i < len(s); i++ {
+		if strings.IndexByte("gpshHrRbi123456789", s[i]) < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func isWindowsTarLongDataValueFlag(lowName string) bool {
 	switch lowName {
 	case "file", "directory", "cd", "files-from", "exclude", "exclude-from",
-		"include", "options", "format", "strip-components", "blocking-factor",
-		"block-size", "tape-length", "label", "newer", "newer-mtime",
-		"newer-than", "older", "older-mtime", "older-than", "uid", "uname",
-		"gid", "gname", "mtime", "passphrase", "add-file", "listed-incremental",
-		"record-size", "suffix", "transform", "xform", "group",
-		"owner", "mode", "pax-option", "sparse-version", "quoting-style",
-		"verbosity", "substitute":
+		"exclude-tag", "exclude-tag-all", "exclude-tag-under",
+		"include", "index-file", "options", "format", "strip-components",
+		"blocking-factor", "block-size", "tape-length", "label",
+		"newer", "newer-mtime", "newer-than", "older", "older-mtime",
+		"older-than", "after-date", "uid", "uname", "gid", "gname", "mtime",
+		"passphrase", "add-file", "listed-incremental", "record-size",
+		"suffix", "transform", "xform", "group", "owner", "owner-map",
+		"group-map", "mode", "pax-option", "sparse-version", "quoting-style",
+		"verbosity", "substitute", "starting-file", "volno-file",
+		"xattrs-include", "xattrs-exclude", "warning", "sort", "hole-detection":
 		return true
 	default:
 		return false
@@ -137,10 +189,6 @@ const (
 	winTarLongCmdCheckpointAction
 )
 
-func isUnambiguousOptionPrefix(cand, full string, minLen int) bool {
-	return len(cand) >= minLen && len(cand) <= len(full) && full[:len(cand)] == cand
-}
-
 // matchWindowsTarLongCommandOption matches bsdtar/GNU tar command-bearing long
 // options and their unambiguous prefixes without colliding with benign flags
 // such as --to-stdout, --index-file, --incremental, --newer*, or --checkpoint.
@@ -148,13 +196,15 @@ func matchWindowsTarLongCommandOption(lowName string) windowsTarLongCommandKind 
 	switch {
 	case isUnambiguousOptionPrefix(lowName, "use-compress-program", 2):
 		return winTarLongCmdExec
-	case isUnambiguousOptionPrefix(lowName, "rsh-command", 3):
+	case isUnambiguousOptionPrefix(lowName, "rsh-command", 2):
+		return winTarLongCmdExec
+	case isUnambiguousOptionPrefix(lowName, "rmt-command", 3):
 		return winTarLongCmdExec
 	case isUnambiguousOptionPrefix(lowName, "to-command", 4):
 		return winTarLongCmdExec
 	case isUnambiguousOptionPrefix(lowName, "info-script", 3):
 		return winTarLongCmdExec
-	case isUnambiguousOptionPrefix(lowName, "new-volume-script", 5):
+	case isUnambiguousOptionPrefix(lowName, "new-volume-script", 4):
 		return winTarLongCmdExec
 	case isUnambiguousOptionPrefix(lowName, "checkpoint-action", 11):
 		return winTarLongCmdCheckpointAction
@@ -163,14 +213,29 @@ func matchWindowsTarLongCommandOption(lowName string) windowsTarLongCommandKind 
 	}
 }
 
+func looksLikeWindowsTarWLongOption(cand string) bool {
+	s := normalizeOptionTokenForPrefix(cand)
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	if strings.ContainsRune(s, '=') {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(s))
+	if matchWindowsTarLongCommandOption(low) != winTarLongCmdNone || isWindowsTarLongDataValueFlag(low) {
+		return true
+	}
+	return len(low) >= 4 && strings.ContainsRune(low, '-')
+}
+
 func processWindowsTarLongOption(rawBody string, args []string, idx *int, cmds *[]string) {
-	tok := unwrapMatchingQuotes(strings.TrimSpace(rawBody))
+	tok := normalizeOptionTokenForPrefix(rawBody)
 	if tok == "" {
 		return
 	}
 	cleanTok := stripWindowsShellEscapes(tok)
 	name, val, hasEq := strings.Cut(cleanTok, "=")
-	lowName := strings.ToLower(strings.TrimSpace(name))
+	lowName := strings.ToLower(strings.TrimSpace(stripQuoteChars(name)))
 	rawVal := ""
 	if hasEq {
 		if eqIdx := strings.IndexByte(tok, '='); eqIdx >= 0 {
@@ -213,7 +278,7 @@ func extractWindowsTarCommandArgs(args []string) []string {
 	var cmds []string
 	i := 0
 	if len(args) > 0 {
-		first := stripWindowsShellEscapes(unwrapMatchingQuotes(strings.TrimSpace(args[0])))
+		first := stripWindowsShellEscapes(stripQuoteChars(strings.TrimSpace(args[0])))
 		if isWindowsTarOldStyleBundle(first) {
 			nextArg := 1
 			for j := 0; j < len(first); j++ {
@@ -225,7 +290,7 @@ func extractWindowsTarCommandArgs(args []string) []string {
 						nextArg++
 					}
 				case ch == 'W':
-					if nextArg < len(args) {
+					if nextArg < len(args) && looksLikeWindowsTarWLongOption(args[nextArg]) {
 						cur := nextArg
 						processWindowsTarLongOption(args[cur], args, &cur, &cmds)
 						nextArg = cur + 1
@@ -249,7 +314,7 @@ func extractWindowsTarCommandArgs(args []string) []string {
 		if rawArg == "" {
 			continue
 		}
-		tok := unwrapMatchingQuotes(rawArg)
+		tok := normalizeOptionTokenForPrefix(rawArg)
 		if tok == "--" {
 			break
 		}
@@ -278,22 +343,30 @@ func extractWindowsTarCommandArgs(args []string) []string {
 					break
 				}
 				if ch == 'W' {
-					var longBody string
 					if j+1 < len(cleanTok) {
-						if rawPos := strings.IndexByte(tok, 'W'); rawPos >= 0 && rawPos+1 < len(tok) {
-							longBody = strings.TrimSpace(strings.TrimPrefix(tok[rawPos+1:], "="))
-						} else {
-							longBody = strings.TrimSpace(strings.TrimPrefix(cleanTok[j+1:], "="))
+						rem := cleanTok[j+1:]
+						if looksLikeWindowsTarWLongOption(strings.TrimPrefix(rem, "=")) {
+							longBody := strings.TrimSpace(strings.TrimPrefix(rem, "="))
+							if rawPos := strings.IndexByte(tok, 'W'); rawPos >= 0 && rawPos+1 < len(tok) {
+								longBody = strings.TrimSpace(strings.TrimPrefix(tok[rawPos+1:], "="))
+							}
+							processWindowsTarLongOption(longBody, args, &i, &cmds)
+							break
 						}
-					} else if i+1 < len(args) {
-						i++
-						longBody = args[i]
+						// GNU tar -W is boolean --verify (e.g. `-cWf archive.tar`).
+						continue
 					}
-					processWindowsTarLongOption(longBody, args, &i, &cmds)
+					if i+1 < len(args) && looksLikeWindowsTarWLongOption(args[i+1]) {
+						i++
+						processWindowsTarLongOption(args[i], args, &i, &cmds)
+					}
 					break
 				}
 				if ch == 's' {
 					if j+1 < len(cleanTok) {
+						if isBsdtarSubstitutionPattern(cleanTok[j+1:]) {
+							break
+						}
 						nextCh := cleanTok[j+1]
 						isLetter := (nextCh >= 'a' && nextCh <= 'z') || (nextCh >= 'A' && nextCh <= 'Z')
 						if !isLetter {
@@ -318,11 +391,37 @@ func extractWindowsTarCommandArgs(args []string) []string {
 	return cmds
 }
 
-func stripQuoteChars(s string) string {
-	if !strings.ContainsAny(s, `"'`) {
-		return s
+func extractOpenSSHMatchExecCommand(rest string) (string, bool) {
+	// OpenSSH Match directives allow criteria before `exec`, e.g.
+	// `Match host * exec "cmd /c start 1Password"` or `Match all exec 1Password`.
+	segs := splitWindowsShellCommandSegments(rest, winShellDialectCmd)
+	if len(segs) == 0 {
+		return "", false
 	}
-	return strings.NewReplacer(`"`, "", `'`, "").Replace(s)
+	toks := segs[0].argv
+	for i := 0; i < len(toks); i++ {
+		tok := strings.TrimSpace(toks[i])
+		low := strings.ToLower(stripQuoteChars(tok))
+		if low == "exec" {
+			if i+1 < len(toks) {
+				cmd := strings.TrimSpace(strings.Join(toks[i+1:], " "))
+				if cmd != "" {
+					return cmd, true
+				}
+			}
+			return "", false
+		}
+		if k, v, hasEq := strings.Cut(tok, "="); hasEq && strings.EqualFold(strings.TrimSpace(stripQuoteChars(k)), "exec") {
+			cmd := strings.TrimSpace(v)
+			if i+1 < len(toks) {
+				cmd = strings.TrimSpace(cmd + " " + strings.Join(toks[i+1:], " "))
+			}
+			if cmd != "" {
+				return cmd, true
+			}
+		}
+	}
+	return "", false
 }
 
 func extractOpenSSHCommandDirective(optVal string) (string, bool) {
@@ -346,18 +445,7 @@ func extractOpenSSHCommandDirective(optVal string) (string, bool) {
 	case "proxycommand", "localcommand", "knownhostscommand", "remotecommand", "matchexec":
 		return rest, true
 	case "match":
-		subDelim := strings.IndexAny(rest, "= \t")
-		if subDelim > 0 {
-			subKey := strings.ToLower(strings.TrimSpace(stripQuoteChars(rest[:subDelim])))
-			if subKey == "exec" {
-				after := strings.TrimSpace(rest[subDelim:])
-				after = strings.TrimSpace(strings.TrimPrefix(after, "="))
-				if after != "" {
-					return after, true
-				}
-			}
-		}
-		return "", false
+		return extractOpenSSHMatchExecCommand(rest)
 	default:
 		return "", false
 	}
@@ -395,7 +483,7 @@ func extractWindowsOpenSSHCommandArgs(kind windowsStructuredLauncherKind, args [
 		if rawArg == "" {
 			continue
 		}
-		tok := unwrapMatchingQuotes(rawArg)
+		tok := normalizeOptionTokenForPrefix(rawArg)
 		if tok == "--" {
 			break
 		}
@@ -450,8 +538,8 @@ func extractWindowsOpenSSHCommandArgs(kind windowsStructuredLauncherKind, args [
 }
 
 // isWindowsSudoLongValueFlag reports only long sudo options that take a
-// mandatory separate argument. Boolean flags such as --askpass, --inline,
-// --new-window, --disable-input, and --preserve-env (without =) are excluded.
+// mandatory separate argument. Boolean flags such as --askpass, --edit,
+// --inline, --new-window, --disable-input, and --preserve-env (without =) are excluded.
 func isWindowsSudoLongValueFlag(lowName string) bool {
 	switch lowName {
 	case "chdir", "user", "group", "prompt", "close-from", "command-timeout",
@@ -477,6 +565,7 @@ func consumesNextWindowsSudoShortFlagArg(shortBody string) bool {
 
 func parseWindowsSudoCommand(args []string) (targetExe string, targetArgs []string, hasTarget bool) {
 	afterRun := false
+	sawEdit := false
 	for i := 0; i < len(args); i++ {
 		rawArg := strings.TrimSpace(args[i])
 		if rawArg == "" {
@@ -484,6 +573,9 @@ func parseWindowsSudoCommand(args []string) (targetExe string, targetArgs []stri
 		}
 		tok := unwrapMatchingQuotes(rawArg)
 		if tok == "--" {
+			if sawEdit {
+				return "", nil, false
+			}
 			if i+1 < len(args) {
 				return args[i+1], args[i+2:], true
 			}
@@ -491,6 +583,10 @@ func parseWindowsSudoCommand(args []string) (targetExe string, targetArgs []stri
 		}
 		if strings.HasPrefix(tok, "--") {
 			flagName := strings.ToLower(tok[2:])
+			if flagName == "edit" {
+				sawEdit = true
+				continue
+			}
 			if strings.ContainsRune(flagName, '=') {
 				continue
 			}
@@ -500,10 +596,28 @@ func parseWindowsSudoCommand(args []string) (targetExe string, targetArgs []stri
 			continue
 		}
 		if len(tok) >= 2 && tok[0] == '-' {
-			if consumesNextWindowsSudoShortFlagArg(tok[1:]) && i+1 < len(args) {
+			body := tok[1:]
+			// Track Unix `sudo -e <file>` (edit mode; operands are data files).
+			for j := 0; j < len(body); j++ {
+				if body[j] == '=' || strings.IndexByte("DugpCTRUrt", body[j]) >= 0 {
+					break
+				}
+				if body[j] == 'e' {
+					sawEdit = true
+				}
+			}
+			if consumesNextWindowsSudoShortFlagArg(body) && i+1 < len(args) {
+				i++
+			} else if body == "h" && i+2 < len(args) {
+				// Unix `sudo -h <host> <cmd>` consumes <host> only when a
+				// command operand follows; bare `sudo -h 1Password` never
+				// swallows `1Password`.
 				i++
 			}
 			continue
+		}
+		if sawEdit {
+			return "", nil, false
 		}
 		if !afterRun {
 			switch strings.ToLower(tok) {
@@ -523,7 +637,7 @@ func parseWindowsSudoCommand(args []string) (targetExe string, targetArgs []stri
 }
 
 func isSingleStructuredCommandOptionArg(kind windowsStructuredLauncherKind, raw string) bool {
-	tok := stripWindowsShellEscapes(unwrapMatchingQuotes(strings.TrimSpace(raw)))
+	tok := stripWindowsShellEscapes(normalizeOptionTokenForPrefix(raw))
 	if strings.HasPrefix(tok, "--") {
 		if name, _, hasEq := strings.Cut(tok[2:], "="); hasEq {
 			return kind == winStructuredLauncherTar && matchWindowsTarLongCommandOption(strings.ToLower(strings.TrimSpace(name))) != winTarLongCmdNone
@@ -559,7 +673,7 @@ func analyzeWindowsStructuredLauncherArgs(kind windowsStructuredLauncherKind, ar
 	if len(args) == 0 {
 		return nil, true
 	}
-	if len(args) == 1 && strings.ContainsAny(args[0], " \t&|;\r\n<>") && !isSingleStructuredCommandOptionArg(kind, args[0]) {
+	if len(args) == 1 && strings.ContainsAny(args[0], " \t&|\r\n<>") && !isSingleStructuredCommandOptionArg(kind, args[0]) {
 		segs := splitWindowsShellCommandSegments(args[0], winShellDialectCmd)
 		if len(segs) > 0 {
 			var out []*permission.Desktop
