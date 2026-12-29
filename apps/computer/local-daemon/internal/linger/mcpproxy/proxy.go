@@ -37,6 +37,7 @@ type OperationIdentity struct {
 	OperationID      string
 	ExecutionLeaseID string
 	RuntimeType      string
+	ContextWindow    int
 	OutputSpillDir   string
 	BaselineStore    *ToolBaselineStore
 	OnBaselineDrift  func(ToolBaselineDrift)
@@ -202,7 +203,7 @@ func openProxy(ctx context.Context, descriptor Descriptor, operation OperationId
 		},
 		ctx: proxyCtx, cancel: cancel, slots: make(chan struct{}, maxActiveRequests),
 		catalog:  newCatalogState(),
-		guard:    newProxyOutputGuard(operation.OutputSpillDir),
+		guard:    newProxyOutputGuardForContext(operation.OutputSpillDir, operation.ContextWindow, operation.OperationID+"\x00"+operation.ExecutionLeaseID),
 		baseline: newProxyBaselineGuard(descriptor, operation),
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -289,6 +290,10 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 			p.catalog.finish(ErrToolsBaselineBlocked)
 		}
 		p.baseline.writeBlockedRPC(writer, baselineRPC.singleRPCID)
+		return
+	}
+	if request.Method == http.MethodPost && rpc.Method == "tools/read_spill" {
+		p.writeSpillChunk(writer, rpc)
 		return
 	}
 	deadline := time.Now().Add(reconnectGrace)
@@ -393,6 +398,39 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 	if _, err := io.Copy(downstream, response.Body); err != nil && observed != nil {
 		observed.interrupted = true
 	}
+}
+
+func (p *proxy) writeSpillChunk(writer http.ResponseWriter, request rpcRequest) {
+	var params struct {
+		SpillID  string `json:"spill_id"`
+		Offset   int    `json:"offset"`
+		MaxBytes int    `json:"max_bytes"`
+	}
+	if json.Unmarshal(request.Params, &params) != nil || p.guard == nil {
+		http.Error(writer, "Invalid spill continuation request", http.StatusBadRequest)
+		return
+	}
+	chunk, err := p.guard.ReadSpill(params.SpillID, params.Offset, params.MaxBytes)
+	if err != nil {
+		http.Error(writer, "Spill continuation is unavailable", http.StatusBadRequest)
+		return
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": request.ID,
+		"result": map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": string(chunk.Data)}},
+			"structuredContent": map[string]any{
+				"spill_id": chunk.SpillID, "offset": chunk.Offset, "next_offset": chunk.NextOffset,
+				"total_bytes": chunk.TotalBytes, "shown_bytes": len(chunk.Data), "eof": chunk.EOF,
+			},
+		},
+	})
+	if err != nil {
+		http.Error(writer, "Spill continuation encoding failed", http.StatusBadGateway)
+		return
+	}
+	writer.Header().Set("Content-Type", "application/json")
+	_, _ = writer.Write(encoded)
 }
 
 type sseResponseWriter struct {

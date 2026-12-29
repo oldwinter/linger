@@ -74,6 +74,20 @@ func (l *Library) setJITModelOriginLocked(id string, automatic bool) {
 	}
 }
 
+func (l *Library) prepareJITLoadAction(action Action, automatic bool) (Action, []string) {
+	if action.Name != ActionLoad {
+		return action, nil
+	}
+	l.mu.Lock()
+	l.setJITModelOriginLocked(action.Model, automatic)
+	if automatic && len(action.UnloadFirst) == 0 {
+		action.UnloadFirst = l.jitIdleReplacementCandidatesLocked(action.Model)
+	}
+	replacement := append([]string(nil), action.UnloadFirst...)
+	l.mu.Unlock()
+	return action, replacement
+}
+
 func (l *Library) modelJITOriginLocked(id string) jitModelOrigin {
 	state := l.jitIdlePolicyState()
 	if state == nil {

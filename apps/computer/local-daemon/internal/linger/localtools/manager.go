@@ -548,7 +548,7 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	if m.pauseGateEnabled() {
 		gate = newPauseGate(defaultMaxPauseBudget)
 	}
-	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, openKitchenGate: newPauseGate(defaultMaxPauseBudget), outputGuard: newToolOutputGuard(spec, directory), secretScrubber: vault.NewSecretScrubber(0, 0)}
+	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, openKitchenGate: newPauseGate(defaultMaxPauseBudget), outputGuard: newToolOutputGuardWithScope(spec, directory, identity.OperationID+"\x00"+identity.ExecutionLeaseID), secretScrubber: vault.NewSecretScrubber(0, 0)}
 	var err error
 	// The owner's saved connection, read now, applies to this whole task.
 	// Capture the owner's disconnect generation under browserMu so a disconnect
@@ -1618,8 +1618,9 @@ func (m *Manager) resolveUIOutputGuard(spec provider.OperationSpec, identity mcp
 }
 
 var (
-	guardOperationSpillDir  = mcpproxy.OperationSpillDir
-	guardWriteSpillFile     = mcpproxy.WriteSpillFile
-	guardFormatMaskedNotice = mcpproxy.FormatMaskedOutputNotice
-	guardHeadTailExcerpt    = mcpproxy.HeadTailExcerpt
+	guardOperationSpillDir           = mcpproxy.OperationSpillDir
+	guardWriteSpillFile              = mcpproxy.WriteSpillFile
+	guardFormatMaskedNoticeWithSpill = mcpproxy.FormatMaskedOutputNoticeWithSpill
+	guardHeadTailExcerpt             = mcpproxy.HeadTailExcerpt
+	guardSpillFileBytes              = mcpproxy.SpillFileBytes
 )

@@ -3753,19 +3753,9 @@ func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (r
 // the crash circuit breaker; only an explicit manual success (or verified
 // stability) does.
 func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline time.Time, ensureOrigin bool) (refusal *wire.LocalModelActionRefusal, answered bool) {
-	if action.Name == ActionLoad {
-		l.mu.Lock()
-		l.setJITModelOriginLocked(action.Model, ensureOrigin)
-		l.mu.Unlock()
-	}
+	action, replacement := l.prepareJITLoadAction(action, ensureOrigin)
 	if action.Name == ActionLoad {
 		if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
-			var replacement []string
-			if ensureOrigin {
-				l.mu.Lock()
-				replacement = l.jitIdleReplacementCandidatesLocked(action.Model)
-				l.mu.Unlock()
-			}
 			return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin, jitReplacement: replacement})
 		}
 		l.mu.Lock()
@@ -3774,12 +3764,7 @@ func (l *Library) actWithOrigin(ctx context.Context, action Action, deadline tim
 		if !known && l.hasLoadableBackend() {
 			l.Refresh(ctx)
 			if backend, engine := l.backendForModelLoad(action.Model); backend != nil {
-				var replacement []string
-				if ensureOrigin {
-					l.mu.Lock()
-					replacement = l.jitIdleReplacementCandidatesLocked(action.Model)
-					l.mu.Unlock()
-				}
+				action, replacement = l.prepareJITLoadAction(action, ensureOrigin)
 				return l.runBackendLoadActionWithOptions(ctx, action.Model, backend, engine, deadline, backendLoadOptions{ensureOrigin: ensureOrigin, jitReplacement: replacement})
 			}
 		}
@@ -5243,16 +5228,7 @@ func (l *Library) startLoad(ctx context.Context, action Action, deadline time.Ti
 
 func (l *Library) startLoadWithOptions(ctx context.Context, action Action, deadline time.Time, opts startLoadOptions) (*wire.LocalModelActionRefusal, bool) {
 	var startLogs []crashLogEntry
-	if action.Name == ActionLoad {
-		l.mu.Lock()
-		l.setJITModelOriginLocked(action.Model, opts.ensureOrigin)
-		l.mu.Unlock()
-	}
-	if opts.ensureOrigin && len(action.UnloadFirst) == 0 {
-		l.mu.Lock()
-		action.UnloadFirst = l.jitIdleReplacementCandidatesLocked(action.Model)
-		l.mu.Unlock()
-	}
+	action, _ = l.prepareJITLoadAction(action, opts.ensureOrigin)
 	// Manual/ensure admission reserves the model synchronously through
 	// settled completion (released by the supervising goroutine once the
 	// job settles), so no automatic load can overlap this load even before

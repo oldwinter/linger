@@ -27,3 +27,24 @@ func toolOutputTokenLimit(contextWindow int) int {
 	}
 	return min(max(contextWindow*toolOutputWindowPercent/100, minToolOutputTokens), maxToolOutputTokens)
 }
+
+// ToolOutputByteLimit returns the shared byte budget used by local tools and
+// proxied MCP tools. The native runtimes estimate dense tool text at four
+// bytes per token, so callers keep one budget unit across every tool surface.
+func ToolOutputByteLimit(contextWindow int) int {
+	return SharedToolOutputByteLimit(contextWindow)
+}
+
+// SharedToolOutputByteLimit keeps the established compact allowance for small
+// local windows and expands only when the selected model has room for it. The
+// larger tiers reuse the native token calculation and remain below the hard
+// spill cap owned by the tool guards.
+func SharedToolOutputByteLimit(contextWindow int) int {
+	if contextWindow <= 0 {
+		return 16 * 1024
+	}
+	if contextWindow <= 64*1024 {
+		return 8 * 1024
+	}
+	return toolOutputTokenLimit(contextWindow) * 4
+}

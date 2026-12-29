@@ -9,17 +9,16 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/mcpproxy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 const (
 	defaultToolOutputMaxBytes       = 16 * 1024
 	defaultToolOutputTightMaxBytes  = 4 * 1024
 	defaultToolOutputCumulativeCap  = 96 * 1024
-	smallCtxToolOutputMaxBytes      = 8 * 1024
-	smallCtxToolOutputTightMaxBytes = 3 * 1024
 	smallCtxToolOutputCumulativeCap = 48 * 1024
-	smallContextWindowThreshold     = 64 * 1024
 	toolOutputSpillMaxFileBytes     = 4 * 1024 * 1024
 )
 
@@ -37,23 +36,27 @@ type toolOutputGuard struct {
 	spillSeq        int
 	maskedCount     int
 	marshalFn       func(any) ([]byte, error)
+	spillScope      string
 }
 
 func newToolOutputGuard(spec provider.OperationSpec, fallbackDir string) *toolOutputGuard {
-	maxBytes := defaultToolOutputMaxBytes
-	tightMax := defaultToolOutputTightMaxBytes
+	return newToolOutputGuardWithScope(spec, fallbackDir, spec.ExecutionRunRef+"\x00"+spec.TaskID)
+}
+
+func newToolOutputGuardWithScope(spec provider.OperationSpec, fallbackDir, scope string) *toolOutputGuard {
 	cumLimit := defaultToolOutputCumulativeCap
-	if spec.ContextWindow > 0 && spec.ContextWindow <= smallContextWindowThreshold {
-		maxBytes = smallCtxToolOutputMaxBytes
-		tightMax = smallCtxToolOutputTightMaxBytes
+	if spec.ContextWindow > 0 && spec.ContextWindow <= 64*1024 {
 		cumLimit = smallCtxToolOutputCumulativeCap
 	}
+	maxBytes := native.ToolOutputByteLimit(spec.ContextWindow)
+	tightMax := max(defaultToolOutputTightMaxBytes, maxBytes/2)
 	spillDir := resolveToolOutputSpillDir(spec, fallbackDir)
 	return &toolOutputGuard{
 		maxBytes:        maxBytes,
 		tightMaxBytes:   tightMax,
 		cumulativeLimit: cumLimit,
 		spillDir:        spillDir,
+		spillScope:      scope,
 	}
 }
 
@@ -203,11 +206,20 @@ func (g *toolOutputGuard) writeSpillFile(toolName, content string) string {
 
 	filePath := guardWriteSpillFile(dir, "tool", toolName, seq, content, toolOutputSpillMaxFileBytes)
 	if filePath != "" {
+		mcpproxy.RegisterSpillOwner(filePath, g.spillScope)
 		g.mu.Lock()
 		g.spillCreated = true
 		g.mu.Unlock()
 	}
 	return filePath
+}
+
+// ReadSpill reads one bounded continuation slice from this operation's spill.
+func (g *toolOutputGuard) ReadSpill(spillID string, offset, maxBytes int) (mcpproxy.SpillChunk, error) {
+	if g == nil {
+		return mcpproxy.SpillChunk{}, mcpproxy.ErrSpillUnavailable
+	}
+	return mcpproxy.ReadSpillChunk(g.spillDir, g.spillScope, spillID, offset, maxBytes, g.maxBytes)
 }
 
 func measureContentTextBytes(items []any) int {
@@ -373,7 +385,7 @@ func maskContentItems(items []any, limitBytes, originalTotal int, spillPath stri
 	}
 	lastCloned := out[lastTextIdx].(map[string]any)
 	lastText := lastCloned["text"].(string)
-	lastCloned["text"] = lastText + guardFormatMaskedNotice(keptTotal, originalTotal, spillPath, "Narrow your query or snapshot selector.")
+	lastCloned["text"] = lastText + guardFormatMaskedNoticeWithSpill(keptTotal, originalTotal, spillPath, guardSpillFileBytes(spillPath, originalTotal), "Narrow your query or snapshot selector.")
 	return out, keptTotal, true
 }
 
@@ -417,7 +429,7 @@ func maskStructuredContent(obj map[string]any, limitBytes int, spillPath string)
 	if !changed {
 		return obj, keptTotal, false
 	}
-	cloned[lastTruncatedKey] = cloned[lastTruncatedKey].(string) + guardFormatMaskedNotice(keptTotal, originalTotal, spillPath, "Narrow your query or snapshot selector.")
+	cloned[lastTruncatedKey] = cloned[lastTruncatedKey].(string) + guardFormatMaskedNoticeWithSpill(keptTotal, originalTotal, spillPath, guardSpillFileBytes(spillPath, originalTotal), "Narrow your query or snapshot selector.")
 	cloned["output_masked"] = true
 	if spillPath != "" {
 		cloned["full_output_path"] = spillPath

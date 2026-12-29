@@ -147,6 +147,28 @@ func (s *toolServer) handle(w http.ResponseWriter, r *http.Request) {
 		result = map[string]any{}
 	case "tools/list":
 		result = map[string]any{"tools": s.tools}
+	case "tools/read_spill":
+		var params struct {
+			SpillID  string `json:"spill_id"`
+			Offset   int    `json:"offset"`
+			MaxBytes int    `json:"max_bytes"`
+		}
+		if s.guard == nil || json.Unmarshal(request.Params, &params) != nil {
+			err = errors.New("Invalid spill continuation request")
+			break
+		}
+		chunk, readErr := s.guard.ReadSpill(params.SpillID, params.Offset, params.MaxBytes)
+		if readErr != nil {
+			err = errors.New("Spill continuation is unavailable")
+			break
+		}
+		result = map[string]any{
+			"content": []any{map[string]any{"type": "text", "text": string(chunk.Data)}},
+			"structuredContent": map[string]any{
+				"spill_id": chunk.SpillID, "offset": chunk.Offset, "next_offset": chunk.NextOffset,
+				"total_bytes": chunk.TotalBytes, "shown_bytes": len(chunk.Data), "eof": chunk.EOF,
+			},
+		}
 	case "tools/call":
 		var params struct {
 			Name      string          `json:"name"`
