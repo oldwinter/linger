@@ -22,12 +22,11 @@ permissions:
 jobs:
   p0-agent-runtime-macos:
     name: P0 agent runtime & Seatbelt (macOS)
-    # Default to macos-26 (Apple Silicon, matching release.yml's fallback) while
-    # allowing repo-variable override via vars.CI_MACOS_RUNNER with the same
-    # same-repo guard as the Linux job so external fork PRs never route onto
-    # custom or self-hosted runners. Still exercises real macOS
-    # /usr/bin/sandbox-exec Seatbelt enforcement.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-26' }}
+    # Default to macos-26-intel while allowing repo-variable override via
+    # vars.CI_MACOS_RUNNER with the same same-repo guard as the Linux job so
+    # external fork PRs never route onto custom or self-hosted runners. Still
+    # exercises real macOS /usr/bin/sandbox-exec Seatbelt enforcement.
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-26-intel' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7

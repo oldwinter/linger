@@ -42,9 +42,9 @@ jobs:
   verify-macos:
     name: web-installer (macos ULMO dmg + size gate)
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    # Default to macos-26 (Apple Silicon) while allowing vars.CI_MACOS_RUNNER
-    # with a same-repo guard so external fork PRs never route to custom/self-hosted runners.
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-26' }}
+    # Default to macos-26-intel while allowing vars.CI_MACOS_RUNNER with a
+    # same-repo guard so external fork PRs never route to custom/self-hosted runners.
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-26-intel' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7

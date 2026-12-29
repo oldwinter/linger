@@ -963,7 +963,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
 
         const expectedFallback =
           matchedVar === "CI_MACOS_RUNNER"
-            ? "macos-26"
+            ? "macos-26-intel"
             : runsOn.includes("'ubuntu-24.04'")
               ? "ubuntu-24.04"
               : "ubuntu-latest";
@@ -1223,11 +1223,11 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
     expect(ci.jobs?.teamhub_cli_windows?.["runs-on"]).toBe("windows-latest");
   });
 
-  it("guards CI_MACOS_RUNNER with macos-26 fallback on macOS gate jobs and skips caches on self-hosted macOS runners", () => {
+  it("guards CI_MACOS_RUNNER with macos-26-intel fallback on macOS gate jobs and skips caches on self-hosted macOS runners", () => {
     const p0 = readWorkflow(".github/workflows/p0-agent-runtime-gate.yml");
     const webInstaller = readWorkflow(".github/workflows/web-installer.yml");
     const expectedMacosRunsOn =
-      "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-26' }}";
+      "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-26-intel' }}";
 
     const macosGateJobs = [
       [
@@ -1243,8 +1243,8 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
       expect(runsOn, label).toBe(expectedMacosRunsOn);
       expect(runsOn, label).toContain(SAME_REPO_GUARD);
       expect(runsOn, label).toContain("vars.CI_MACOS_RUNNER");
-      expect(runsOn, label).toContain("'macos-26'");
-      expect(runsOn, label).not.toContain("macos-26-intel");
+      expect(runsOn, label).toContain("'macos-26-intel'");
+      expect(runsOn, label).not.toContain("'macos-26'");
       for (const linuxVar of LINUX_RUNNER_VARS) {
         expect(runsOn, `${label} must not reference ${linuxVar}`).not.toContain(
           `vars.${linuxVar}`,
@@ -1275,7 +1275,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
         `${label} same-repo pull_request with CI_MACOS_RUNNER`,
       ).toBe(runnerContextBase.ciMacosRunner);
 
-      // Unset or empty vars.CI_MACOS_RUNNER falls back to macos-26 across trusted sources.
+      // Unset or empty vars.CI_MACOS_RUNNER falls back to macos-26-intel across trusted sources.
       for (const emptyMacosVar of ["", undefined] as const) {
         for (const [eventName, headRepoFullName] of [
           ["push", ""],
@@ -1291,12 +1291,12 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
               headRepoFullName,
             }),
             `${label} ${eventName} with CI_MACOS_RUNNER=${String(emptyMacosVar)}`,
-          ).toBe("macos-26");
+          ).toBe("macos-26-intel");
         }
       }
 
       // External fork and deleted-fork (null/missing/empty head.repo) PRs always
-      // fall back to macos-26 even when vars.CI_MACOS_RUNNER is set.
+      // fall back to macos-26-intel even when vars.CI_MACOS_RUNNER is set.
       for (const untrustedHeadRepo of [
         "external-contributor/linger",
         "",
@@ -1310,7 +1310,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
             headRepoFullName: untrustedHeadRepo,
           }),
           `${label} untrusted pull_request head.repo=${String(untrustedHeadRepo)}`,
-        ).toBe("macos-26");
+        ).toBe("macos-26-intel");
       }
       expect(
         evaluateRunsOnExpression(runsOn, {
@@ -1319,7 +1319,7 @@ describe("public-repo self-hosted runner defense-in-depth & workflow fast-track 
           headRepoFullName: "external-contributor/linger",
         }),
         `${label} external fork pull_request_target`,
-      ).toBe("macos-26");
+      ).toBe("macos-26-intel");
     }
 
     // All macOS actions/cache/{restore,save}@v6 steps in p0-agent-runtime-macos
