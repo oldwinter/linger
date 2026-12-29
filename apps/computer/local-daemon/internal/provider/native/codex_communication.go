@@ -2,6 +2,7 @@ package native
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"strings"
@@ -111,13 +112,92 @@ func (call codexRunCall) request() (runcommunication.Request, bool) {
 	return r, r.Options == nil
 }
 
+func (op *codexOperation) transportDead() bool {
+	if op.proc == nil || op.proc.transport == nil || op.proc.transport.dead == nil {
+		return false
+	}
+	select {
+	case <-op.proc.transport.dead:
+		return true
+	default:
+		return false
+	}
+}
+
+func (op *codexOperation) liveRunCallLocked(c codexRunCall) bool {
+	return op.gateArmed && !op.gateClosed && !op.runToolClosed && !op.transportDead() &&
+		op.gateTurn == c.TurnID && op.turnID == c.TurnID && op.steerable && !op.terminalSeen
+}
+
 func (op *codexOperation) liveRunCall(c codexRunCall) bool {
-	if op.streamCtx == nil || op.streamCtx.Err() != nil || op.proc.currentOp() != op || op.proc.boundThread() != c.ThreadID {
+	if op.streamCtx == nil || op.streamCtx.Err() != nil || op.proc == nil || op.proc.currentOp() != op || op.proc.boundThread() != c.ThreadID {
 		return false
 	}
 	op.mu.Lock()
 	defer op.mu.Unlock()
-	return op.gateArmed && !op.gateClosed && op.gateTurn == c.TurnID && op.turnID == c.TurnID && op.steerable && !op.terminalSeen
+	return op.liveRunCallLocked(c)
+}
+
+func (op *codexOperation) cancelActiveRunToolsLocked() {
+	for id, cancel := range op.runToolCancels {
+		cancel()
+		delete(op.runToolCancels, id)
+	}
+}
+
+func (op *codexOperation) closeRunToolsLocked() {
+	op.cancelActiveRunToolsLocked()
+	op.runToolClosed = true
+}
+
+func (op *codexOperation) closeRunTools() {
+	op.mu.Lock()
+	op.closeRunToolsLocked()
+	op.mu.Unlock()
+}
+
+func (op *codexOperation) latchRunToolDenied() {
+	op.mu.Lock()
+	op.cancelActiveRunToolsLocked()
+	op.runToolDenied.Store(true)
+	op.mu.Unlock()
+}
+
+func (op *codexOperation) canDispatchRunTool(c codexRunCall) bool {
+	if op.streamCtx == nil || op.streamCtx.Err() != nil || op.proc == nil || op.proc.currentOp() != op || op.proc.boundThread() != c.ThreadID {
+		return false
+	}
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return op.streamCtx.Err() == nil && op.liveRunCallLocked(c) && !op.runToolDenied.Load()
+}
+
+// beginRunToolCall atomically rechecks the live turn gate and denied latch under
+// op.mu and derives a per-call context from op.streamCtx that cancels immediately
+// if the turn gate closes or a declined TeamHub CLI write latches runToolDenied.
+func (op *codexOperation) beginRunToolCall(c codexRunCall) (context.Context, func(), bool) {
+	if op.streamCtx == nil || op.streamCtx.Err() != nil || op.proc == nil || op.proc.currentOp() != op || op.proc.boundThread() != c.ThreadID {
+		return nil, nil, false
+	}
+	op.mu.Lock()
+	if op.streamCtx.Err() != nil || !op.liveRunCallLocked(c) || op.runToolDenied.Load() {
+		op.mu.Unlock()
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithCancel(op.streamCtx)
+	op.runToolSeq++
+	id := op.runToolSeq
+	if op.runToolCancels == nil {
+		op.runToolCancels = make(map[uint64]context.CancelFunc, 1)
+	}
+	op.runToolCancels[id] = cancel
+	op.mu.Unlock()
+	return ctx, func() {
+		op.mu.Lock()
+		delete(op.runToolCancels, id)
+		op.mu.Unlock()
+		cancel()
+	}, true
 }
 
 // The RPC reader must keep consuming permission responses while this waits.
@@ -156,7 +236,7 @@ func (op *codexOperation) runToolResult(call codexRunCall) runToolResult {
 		if result.needsApproval {
 			status = "needs_approval"
 		} else {
-			op.runToolDenied.Store(true)
+			op.latchRunToolDenied()
 			status = "declined"
 		}
 	default:
@@ -199,10 +279,14 @@ func (op *codexOperation) executeRunTool(call codexRunCall) runToolResult {
 			return runToolResult{state: runcommunication.Unknown, message: verdict.Message}
 		}
 	}
-	if !op.liveRunCall(call) || op.runToolDenied.Load() {
+	callCtx, releaseCall, ok := op.beginRunToolCall(call)
+	if !ok {
 		return runToolResult{state: runcommunication.Denied}
 	}
-	return runToolResult{state: op.spec.Communication.Execute(op.streamCtx, r)}
+	defer releaseCall()
+	return runToolResult{state: op.spec.Communication.ExecuteGuarded(callCtx, r, func() bool {
+		return op.canDispatchRunTool(call)
+	})}
 }
 
 func (p *codexProcess) answerRunCall(op *codexOperation, id json.RawMessage, params json.RawMessage) {
