@@ -10090,8 +10090,23 @@ func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArb
 		if arb.HasResidentProviderForModality(ModalityONNX) {
 			t.Fatal("expected ONNX resident provider detached after nil Close")
 		}
+	}
+
+	waitOCRDoneAndAssertZeroONNXBytes := func(t *testing.T, ocrDone <-chan struct{}, arb *MemoryArbiter) {
+		t.Helper()
+		select {
+		case <-ocrDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for concurrent OCR call to return after Close")
+		}
 		if got := arb.Status().ONNXResidentBytes; got != 0 {
-			t.Fatalf("ONNXResidentBytes after nil Close = %d, want 0", got)
+			t.Fatalf("ONNXResidentBytes after OCR join = %d, want 0", got)
+		}
+		arb.mu.Lock()
+		remResident := len(arb.residentAdmissions)
+		arb.mu.Unlock()
+		if remResident != 0 {
+			t.Fatalf("outstanding residentAdmissions after OCR join = %d, want 0", remResident)
 		}
 	}
 
@@ -10173,7 +10188,7 @@ func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArb
 			}
 
 			assertZeroOpenExits(t, adapter, arb)
-			<-ocrDone
+			waitOCRDoneAndAssertZeroONNXBytes(t, ocrDone, arb)
 			arb.Close()
 		}
 	})
@@ -10281,7 +10296,7 @@ func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArb
 			t.Fatalf("second Close(context.Background()) after reap failed: %v", err)
 		}
 		assertZeroOpenExits(t, adapter, arb)
-		<-ocrDone
+		waitOCRDoneAndAssertZeroONNXBytes(t, ocrDone, arb)
 	})
 
 	t.Run("OCR_100ms_10x", func(t *testing.T) {
@@ -10331,7 +10346,7 @@ func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArb
 				t.Fatalf("iter %d: Close returned error: %v", iter, err)
 			}
 			assertZeroOpenExits(t, adapter, arb)
-			<-ocrDone
+			waitOCRDoneAndAssertZeroONNXBytes(t, ocrDone, arb)
 			arb.Close()
 		}
 	})
