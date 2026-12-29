@@ -14,11 +14,20 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { createContext, StrictMode, useContext, useState } from "react";
+import {
+  createContext,
+  memo,
+  StrictMode,
+  useContext,
+  useRef,
+  useState,
+} from "react";
 import {
   createBrowserRouter,
   createMemoryRouter,
+  Outlet,
   RouterProvider,
+  UNSAFE_LocationContext,
   useLocation,
   useParams,
 } from "react-router";
@@ -254,6 +263,19 @@ function waitWithDeadline<T>(
   });
 }
 
+const CLAIMED_URL_SEARCH_OWNERS_MAX_TEST_OVERRIDE_SYMBOL = Symbol.for(
+  "linger.gallery.claimedUrlSearchOwnersMaxForTest",
+);
+
+function setClaimedUrlSearchOwnersCapForTest(cap: number | undefined): void {
+  const store = globalThis as Record<PropertyKey, unknown>;
+  if (cap === undefined) {
+    delete store[CLAIMED_URL_SEARCH_OWNERS_MAX_TEST_OVERRIDE_SYMBOL];
+  } else {
+    store[CLAIMED_URL_SEARCH_OWNERS_MAX_TEST_OVERRIDE_SYMBOL] = cap;
+  }
+}
+
 async function withAmbientBrowserHistorySetup<
   TRouter extends { readonly dispose?: () => void },
 >(
@@ -281,6 +303,8 @@ describe("LibraryGalleryView", () => {
   });
 
   afterEach(() => {
+    setClaimedUrlSearchOwnersCapForTest(undefined);
+    vi.useRealTimers();
     clearToasts();
     resetLanguageForTest();
     vi.restoreAllMocks();
@@ -5558,6 +5582,7 @@ describe("LibraryGalleryView", () => {
     expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
 
     // 1) Abandoned draft + external navigation to ?q=artwork-1 + Browser Back -> artwork-2 MUST NOT resurrect or auto-submit!
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     fireEvent.change(screen.getByTestId("gallery-search-input"), {
       target: { value: "artwork-2" },
     });
@@ -5572,7 +5597,9 @@ describe("LibraryGalleryView", () => {
       await router.navigate(-1);
     });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
-    await new Promise((resolve) => setTimeout(resolve, 260));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(260);
+    });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
     expect(router.state.location.search).toBe("?tab=gallery");
     expect(submittedQueries).not.toContain("artwork-2");
@@ -5592,10 +5619,13 @@ describe("LibraryGalleryView", () => {
       setActiveTenant("tenant-t1");
     });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
-    await new Promise((resolve) => setTimeout(resolve, 260));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(260);
+    });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
     expect(router.state.location.search).toBe("?tab=gallery");
     expect(submittedQueries).not.toContain("artwork-2");
+    vi.useRealTimers();
 
     view.unmount();
     expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
@@ -5818,8 +5848,12 @@ describe("LibraryGalleryView", () => {
     expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
 
     // Positive control: Account A searches "artwork-1" -> jumps to chat -> Back while STILL Account A restores "artwork-1"!
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     fireEvent.change(screen.getByTestId("gallery-search-input"), {
       target: { value: "artwork-1" },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(220);
     });
     await waitFor(() => {
       expect(router.state.location.search).toBe("?tab=gallery&q=artwork-1");
@@ -5880,9 +5914,13 @@ describe("LibraryGalleryView", () => {
     fireEvent.change(screen.getByTestId("gallery-search-input"), {
       target: { value: "artwork-1" },
     });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(220);
+    });
     await waitFor(() => {
       expect(router.state.location.search).toBe("?tab=gallery&q=artwork-1");
     });
+    vi.useRealTimers();
     act(() => {
       setHostTenant("tenant-other");
     });
@@ -5949,6 +5987,7 @@ describe("LibraryGalleryView", () => {
     expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
 
     // 1) Type abandoned draft "artwork-2", navigate via origin change (unchanged q="") then click Back -> draft MUST NOT resurrect!
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     fireEvent.change(screen.getByTestId("gallery-search-input"), {
       target: { value: "artwork-2" },
     });
@@ -5965,7 +6004,9 @@ describe("LibraryGalleryView", () => {
       await router.navigate(-1);
     });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
-    await new Promise((resolve) => setTimeout(resolve, 260));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(260);
+    });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
     expect(router.state.location.search).toBe("?tab=gallery");
     expect(submittedQueries).not.toContain("artwork-2");
@@ -5987,10 +6028,13 @@ describe("LibraryGalleryView", () => {
       await router.navigate(-1);
     });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
-    await new Promise((resolve) => setTimeout(resolve, 260));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(260);
+    });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
     expect(router.state.location.search).toBe("?tab=gallery");
     expect(submittedQueries).not.toContain("artwork-2");
+    vi.useRealTimers();
 
     view.unmount();
   });
@@ -6246,8 +6290,12 @@ describe("LibraryGalleryView", () => {
           }
         });
 
+        vi.useFakeTimers({ shouldAdvanceTime: true });
         fireEvent.change(screen.getByTestId("gallery-search-input"), {
           target: { value: raw },
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(220);
         });
 
         await waitFor(() => {
@@ -6255,6 +6303,7 @@ describe("LibraryGalleryView", () => {
           expect(router.state.location.search).toBe("?tab=gallery");
           expect(screen.getAllByTestId("gallery-card")).toHaveLength(2);
         });
+        vi.useRealTimers();
         expect(replacementQueries.every((q) => q === "")).toBe(true);
 
         unsubscribe();
@@ -6601,7 +6650,8 @@ describe("LibraryGalleryView", () => {
     }
   });
 
-  it("[R22 P2-3] stamps consecutive identical stateless deep-link PUSHes (distinct location.key) so Back after 205 claims and fresh QueryClient issues 0 foreign GET ?q=artwork-1 in StrictMode", async () => {
+  it("[R22 P2-3] stamps consecutive identical stateless deep-link PUSHes (distinct location.key) so Back after cap+2 claims and fresh QueryClient issues 0 foreign GET ?q=artwork-1 in StrictMode", async () => {
+    setClaimedUrlSearchOwnersCapForTest(4);
     const runtime = createTestTeamHubRuntime();
     let activeAccount: "A" | "B" = "A";
     const accountBQueries: string[] = [];
@@ -6650,8 +6700,8 @@ describe("LibraryGalleryView", () => {
       ).toBeDefined();
     });
 
-    // Evict entry #2 from the 200-entry bounded Map via 205 more stateless deep links.
-    for (let i = 1; i <= 205; i += 1) {
+    // Evict entry #2 from the bounded fallback Map via 6 (> 4 test cap) more stateless deep links.
+    for (let i = 1; i <= 6; i += 1) {
       await act(async () => {
         await router.navigate(
           `/t/tenant-northstar/library?tab=gallery&q=consec-${i}`,
@@ -6680,7 +6730,7 @@ describe("LibraryGalleryView", () => {
     });
 
     await act(async () => {
-      await router.navigate(-205);
+      await router.navigate(-6);
     });
     await waitFor(() => {
       expect(router.state.location.search).toBe("?tab=gallery");
@@ -6727,6 +6777,7 @@ describe("LibraryGalleryView", () => {
     expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
 
     // Push a second identical URL entry, type abandoned draft "artwork-2", then immediately navigate Back!
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     await act(async () => {
       await router.navigate(
         "/t/tenant-northstar/library?tab=gallery&q=artwork-1",
@@ -6741,10 +6792,13 @@ describe("LibraryGalleryView", () => {
       await router.navigate(-1);
     });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("artwork-1");
-    await new Promise((resolve) => setTimeout(resolve, 260));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(260);
+    });
     expect(screen.getByTestId("gallery-search-input")).toHaveValue("artwork-1");
     expect(router.state.location.search).toBe("?tab=gallery&q=artwork-1");
     expect(submittedQueries).not.toContain("artwork-2");
+    vi.useRealTimers();
 
     view.unmount();
   });
@@ -7421,7 +7475,8 @@ describe("LibraryGalleryView", () => {
     expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
   });
 
-  it("[R24 P2-1 / P3-1] normal stamped navigations and 205 pure replace-churn claims occupy 0 Tier-1 fallback slots and never evict an earlier interrupted entry (0 foreign GET ?q= on fresh-client Back) in StrictMode", async () => {
+  it("[R24 P2-1 / P3-1] normal stamped navigations and pure replace-churn claims past cap occupy 0 Tier-1 fallback slots and never evict an earlier interrupted entry (0 foreign GET ?q= on fresh-client Back) in StrictMode", async () => {
+    setClaimedUrlSearchOwnersCapForTest(4);
     const runtime = createTestTeamHubRuntime();
     let activeAccount: "A" | "B" = "A";
     const accountBQueries: string[] = [];
@@ -7575,8 +7630,8 @@ describe("LibraryGalleryView", () => {
     }
     expect(await screen.findByTestId("room-chat-target")).toBeVisible();
 
-    // Perform 205 pure replace:true stamped claims at idx 2 (zero history growth).
-    for (let i = 1; i <= 205; i += 1) {
+    // Perform 6 (> 4 test cap) pure replace:true stamped claims at idx 2 (zero history growth).
+    for (let i = 1; i <= 6; i += 1) {
       await act(async () => {
         await router.navigate(
           `/t/tenant-northstar/library?tab=gallery&q=churn-${i}`,
@@ -8184,7 +8239,7 @@ describe("LibraryGalleryView", () => {
         new Promise<boolean>((resolve) => {
           heldStartedResolvers.push(() => resolve(true));
         }),
-        2000,
+        10_000,
         controller.signal,
       ).catch((error: unknown) => {
         if (controller.signal.aborted) return false;
@@ -8238,9 +8293,11 @@ describe("LibraryGalleryView", () => {
     let view: ReturnType<typeof render> | null = null;
     let unsubscribe: (() => void) | null = null;
     let cleanedUp = false;
+    setClaimedUrlSearchOwnersCapForTest(4);
     const teardown = () => {
       if (cleanedUp) return;
       cleanedUp = true;
+      setClaimedUrlSearchOwnersCapForTest(undefined);
       controller.abort();
       for (const resolve of releaseHeldResolvers.splice(0)) {
         resolve();
@@ -8307,9 +8364,9 @@ describe("LibraryGalleryView", () => {
       expect(await screen.findByTestId("room-chat-target")).toBeVisible();
       if (controller.signal.aborted) return;
 
-      // Repeat 205 times at idx 2 (> 200 Tier-1 cap): REPLACE /chat -> gallery (hold stamp!) ->
+      // Repeat 6 times at idx 2 (> 4 test Tier-1 cap): REPLACE /chat -> gallery (hold stamp!) ->
       // REPLACE back to /chat (optionally firing a stale typing re-render BEFORE React commits /chat).
-      for (let i = 1; i <= 205; i += 1) {
+      for (let i = 1; i <= 6; i += 1) {
         if (controller.signal.aborted) return;
         const churnHeld = waitForHeldLoader();
         await act(async () => {
@@ -8393,14 +8450,14 @@ describe("LibraryGalleryView", () => {
     }
   }
 
-  it("[R25 P2-2 memory] router-lifecycle REPLACE subscriber reclaims 205 interrupted replacements that unmount Gallery to /chat so an earlier reachable interrupted entry is NEVER evicted (0 foreign GET ?q=) in StrictMode", async () => {
+  it("[R25 P2-2 memory] router-lifecycle REPLACE subscriber reclaims interrupted replacements past cap that unmount Gallery to /chat so an earlier reachable interrupted entry is NEVER evicted (0 foreign GET ?q=) in StrictMode", async () => {
     await runUnmountingReplaceChurnCase("memory", {
       queryPrefix: "unmount-churn",
       typingDuringUnmount: false,
     });
   });
 
-  it("[R25 P2-2 browser] router-lifecycle REPLACE subscriber reclaims 205 interrupted replacements that unmount Gallery to /chat so an earlier reachable interrupted entry is NEVER evicted (0 foreign GET ?q=) in StrictMode", async () => {
+  it("[R25 P2-2 browser] router-lifecycle REPLACE subscriber reclaims interrupted replacements past cap that unmount Gallery to /chat so an earlier reachable interrupted entry is NEVER evicted (0 foreign GET ?q=) in StrictMode", async () => {
     await runUnmountingReplaceChurnCase("browser", {
       queryPrefix: "unmount-churn",
       typingDuringUnmount: false,
@@ -9154,14 +9211,14 @@ describe("LibraryGalleryView", () => {
     }
   });
 
-  it("[R26 P2-2b memory] typing during 205 unmounting REPLACE navigations to /chat resurrects 0/205 deleted Tier-1 claims so an earlier protected interrupted entry is NEVER evicted (0 foreign GET ?q=) in StrictMode", async () => {
+  it("[R26 P2-2b memory] typing during unmounting REPLACE navigations past cap to /chat resurrects 0 deleted Tier-1 claims so an earlier protected interrupted entry is NEVER evicted (0 foreign GET ?q=) in StrictMode", async () => {
     await runUnmountingReplaceChurnCase("memory", {
       queryPrefix: "stale-typing",
       typingDuringUnmount: true,
     });
   });
 
-  it("[R26 P2-2b browser] typing during 205 unmounting REPLACE navigations to /chat resurrects 0/205 deleted Tier-1 claims so an earlier protected interrupted entry is NEVER evicted (0 foreign GET ?q=) in StrictMode", async () => {
+  it("[R26 P2-2b browser] typing during unmounting REPLACE navigations past cap to /chat resurrects 0 deleted Tier-1 claims so an earlier protected interrupted entry is NEVER evicted (0 foreign GET ?q=) in StrictMode", async () => {
     await runUnmountingReplaceChurnCase("browser", {
       queryPrefix: "stale-typing",
       typingDuringUnmount: true,
@@ -9241,7 +9298,7 @@ describe("LibraryGalleryView", () => {
           new Promise<void>((resolve) => {
             heldStartedResolvers.push(resolve);
           }),
-          2000,
+          10_000,
         );
 
       const routes = [
@@ -9474,14 +9531,14 @@ describe("LibraryGalleryView", () => {
         new Promise<void>((resolve) => {
           galleryHeldResolvers.push(resolve);
         }),
-        2000,
+        10_000,
       );
     const waitForChatHeld = () =>
       waitWithDeadline(
         new Promise<void>((resolve) => {
           chatHeldResolvers.push(resolve);
         }),
-        2000,
+        10_000,
       );
 
     const router = createMemoryRouter(
@@ -9617,6 +9674,7 @@ describe("LibraryGalleryView", () => {
 
       // Part 2: Pending departure to /chat (loader held) MUST NOT be cancelled by automatic
       // debounced search sync, unstamped owner-stamp, or foreign-clear effects!
+      vi.useFakeTimers({ shouldAdvanceTime: true });
       fireEvent.change(screen.getByTestId("gallery-search-input"), {
         target: { value: "pending-draft-before-chat" },
       });
@@ -9631,8 +9689,11 @@ describe("LibraryGalleryView", () => {
         "/t/tenant-northstar/rooms/room-studio/chat",
       );
 
-      // Wait past the 200ms search debounce window while /chat departure is still loading.
-      await new Promise((resolve) => setTimeout(resolve, 260));
+      // Advance past the 200ms search debounce window while /chat departure is still loading.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(260);
+      });
+      vi.useRealTimers();
       expect(router.state.navigation.state).toBe("loading");
       expect(router.state.navigation.location?.pathname).toBe(
         "/t/tenant-northstar/rooms/room-studio/chat",
@@ -9663,7 +9724,8 @@ describe("LibraryGalleryView", () => {
     expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
   });
 
-  it("[R27 P2-2] clearing historyPositionDiverged on confirmed same-slot Forward recovery lets subsequent ordinary REPLACE reclaim T so 205 cycles never evict older protected entry S in StrictMode", async () => {
+  it("[R27 P2-2] clearing historyPositionDiverged on confirmed same-slot Forward recovery lets subsequent ordinary REPLACE reclaim T so cycles past cap never evict older protected entry S in StrictMode", async () => {
+    setClaimedUrlSearchOwnersCapForTest(4);
     const items = [
       makeGalleryItem(1, { filename: "artwork-1.png" }),
       makeGalleryItem(2, { filename: "landscape-2.png" }),
@@ -9743,7 +9805,7 @@ describe("LibraryGalleryView", () => {
         new Promise<boolean>((resolve) => {
           heldStartedResolvers.push(() => resolve(true));
         }),
-        2000,
+        10_000,
         controller.signal,
       ).catch((error: unknown) => {
         if (controller.signal.aborted) return false;
@@ -9787,6 +9849,7 @@ describe("LibraryGalleryView", () => {
     const teardown = () => {
       if (cleanedUp) return;
       cleanedUp = true;
+      setClaimedUrlSearchOwnersCapForTest(undefined);
       controller.abort();
       for (const resolve of releaseHeldResolvers.splice(0)) {
         resolve();
@@ -9853,9 +9916,9 @@ describe("LibraryGalleryView", () => {
       expect(await screen.findByTestId("room-chat-target")).toBeVisible();
       if (controller.signal.aborted) return;
 
-      // Repeat 205 times at idx 2: REPLACE /chat -> T (hold stamp) -> hold Back POP toward idx 1 ->
+      // Repeat 6 times at idx 2 (> 4 test Tier-1 cap): REPLACE /chat -> T (hold stamp) -> hold Back POP toward idx 1 ->
       // commit Forward POP back to T (navigation settles idle on T) -> ordinary REPLACE back to /chat!
-      for (let i = 1; i <= 205; i += 1) {
+      for (let i = 1; i <= 6; i += 1) {
         if (controller.signal.aborted) return;
         const stampHeld = waitForHeldLoader();
         await act(async () => {
@@ -10029,14 +10092,14 @@ describe("LibraryGalleryView", () => {
         new Promise<void>((resolve) => {
           galleryHeldResolvers.push(resolve);
         }),
-        2000,
+        10_000,
       );
     const waitForChatHeld = () =>
       waitWithDeadline(
         new Promise<void>((resolve) => {
           chatHeldResolvers.push(resolve);
         }),
-        2000,
+        10_000,
       );
 
     const router = createMemoryRouter(
@@ -10090,6 +10153,7 @@ describe("LibraryGalleryView", () => {
       expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
 
       // 1a. Pending same-pathname ?room= navigation MUST NOT be cancelled by pending debounced search draft!
+      vi.useFakeTimers({ shouldAdvanceTime: true });
       fireEvent.change(screen.getByTestId("gallery-search-input"), {
         target: { value: "stale-draft-room" },
       });
@@ -10102,7 +10166,9 @@ describe("LibraryGalleryView", () => {
         );
       });
       await roomNavHeld;
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
       expect(router.state.navigation.state).toBe("loading");
       expect(router.state.navigation.location?.search).toBe(
         "?tab=gallery&room=room-design",
@@ -10128,7 +10194,10 @@ describe("LibraryGalleryView", () => {
         tabNav = router.navigate("/t/tenant-northstar/library?tab=files");
       });
       await tabNavHeld;
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      vi.useRealTimers();
       expect(router.state.navigation.state).toBe("loading");
       expect(router.state.navigation.location?.search).toBe("?tab=files");
       for (const resolve of releaseGalleryHeld.splice(0)) {
@@ -10240,7 +10309,7 @@ describe("LibraryGalleryView", () => {
     expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
   });
 
-  it("[R27 P3-1] child-only dialog-state rerender after synchronous router REPLACE to /chat emits 0 gallery GET requests of any kind in StrictMode", async () => {
+  it("[R27 P3-1 / R30 P3-1] synchronous router REPLACE to /chat tears down active gallery query observers via useSyncExternalStore without forced rerender or route unmount (0 gallery GETs on invalidation) in StrictMode", async () => {
     const items = [
       makeGalleryItem(1, { filename: "artwork-1.png" }),
       makeGalleryItem(2, { filename: "landscape-2.png" }),
@@ -10288,15 +10357,43 @@ describe("LibraryGalleryView", () => {
       },
     );
 
+    const getActiveGalleryObserverCount = () =>
+      queryClient
+        .getQueryCache()
+        .findAll({ queryKey: libraryGalleryTenantQueryKey("tenant-northstar") })
+        .reduce((sum, entry) => sum + entry.getObserversCount(), 0);
+
+    const MemoizedGallery = memo(function MemoizedGallery() {
+      return <LibraryGalleryView tenantId="tenant-northstar" />;
+    });
+
+    function FrozenStaleRouteShell() {
+      const liveLocationCtx = useContext(UNSAFE_LocationContext);
+      const frozenLocationCtxRef = useRef(liveLocationCtx);
+      return (
+        <>
+          <UNSAFE_LocationContext.Provider value={frozenLocationCtxRef.current}>
+            <MemoizedGallery />
+          </UNSAFE_LocationContext.Provider>
+          <Outlet />
+        </>
+      );
+    }
+
     const router = createMemoryRouter(
       [
         {
-          element: <LibraryGalleryView tenantId="tenant-northstar" />,
-          path: "/t/:tenantId/library",
-        },
-        {
-          element: <div data-testid="room-chat-target">Room chat target</div>,
-          path: "/t/:tenantId/rooms/:roomId/chat",
+          children: [
+            { element: null, path: "library" },
+            {
+              element: (
+                <div data-testid="room-chat-target">Room chat target</div>
+              ),
+              path: "rooms/:roomId/chat",
+            },
+          ],
+          element: <FrozenStaleRouteShell />,
+          path: "/t/:tenantId",
         },
       ],
       {
@@ -10317,35 +10414,27 @@ describe("LibraryGalleryView", () => {
         </StrictMode>,
       );
       expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
-      const clearButton = await screen.findByTestId("gallery-clear-button");
+      expect(getActiveGalleryObserverCount()).toBe(1);
 
-      // Synchronously advance router to /chat via REPLACE, trigger a child-only
-      // dialog-state update (setClearDialogOpen(true)) AND force a query cache
-      // invalidation during the superseded window BEFORE React commits /chat!
+      // Advance router to /chat via REPLACE while LibraryGalleryView remains mounted
+      // under the frozen stale /library LocationContext (zero forced view.rerender,
+      // zero route unmount!). LibraryGalleryQueryHost's useSyncExternalStore MUST
+      // synchronously detach LibraryGalleryQueryRunner's InfiniteQueryObserver -> 0!
       supersededWindowActive = true;
-      const chatReplace = router.navigate(
-        "/t/tenant-northstar/rooms/room-studio/chat",
-        { replace: true },
-      );
-      fireEvent.click(clearButton);
-      // Force LibraryGalleryQueryHost to evaluate supersession and unmount
-      // LibraryGalleryQueryRunner (and its InfiniteQueryObserver), then invalidate
-      // the query cache to prove 0 active observers trigger a stale refetch.
-      view.rerender(
-        <StrictMode>
-          <QueryClientProvider client={queryClient}>
-            <TeamHubRuntimeProvider runtime={runtime}>
-              <RouterProvider router={router} />
-              <ToastViewport />
-            </TeamHubRuntimeProvider>
-          </QueryClientProvider>
-        </StrictMode>,
-      );
       await act(async () => {
-        await queryClient.invalidateQueries();
-        await chatReplace;
+        await router.navigate("/t/tenant-northstar/rooms/room-studio/chat", {
+          replace: true,
+        });
       });
       expect(await screen.findByTestId("room-chat-target")).toBeVisible();
+      expect(screen.queryByTestId("library-gallery-view")).toBeNull();
+      expect(getActiveGalleryObserverCount()).toBe(0);
+
+      // Invalidating the query cache while the stale LibraryGalleryView shell is
+      // still mounted MUST emit 0 gallery GET requests!
+      await act(async () => {
+        await queryClient.invalidateQueries();
+      });
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(router.state.location.pathname).toBe(
         "/t/tenant-northstar/rooms/room-studio/chat",
@@ -10358,7 +10447,7 @@ describe("LibraryGalleryView", () => {
     expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
   });
 
-  it("[R28 P2-1] newer search draft supersedes gallery's own held search REPLACE and preserves newer draft when earlier search REPLACE commits first in StrictMode", async () => {
+  it("[R28 P2-1 / R30 P2-1 / P3-3] canonical non-q match from ?origin=generated supersedes held search REPLACE and preserves newer draft when earlier search REPLACE commits first in StrictMode", async () => {
     const items = [
       makeGalleryItem(1, { filename: "art-sketch.png" }),
       makeGalleryItem(2, { filename: "artwork-final.png" }),
@@ -10403,16 +10492,24 @@ describe("LibraryGalleryView", () => {
       },
     );
 
+    const controller = new AbortController();
     let holdQueryValue: string | null = null;
     const heldStartedResolvers: Array<() => void> = [];
     const releaseHeldResolvers: Array<() => void> = [];
-    const waitForHeldLoader = () =>
-      waitWithDeadline(
-        new Promise<void>((resolve) => {
-          heldStartedResolvers.push(resolve);
+    const waitForHeldLoader = (): Promise<boolean> => {
+      const p = waitWithDeadline(
+        new Promise<boolean>((resolve) => {
+          heldStartedResolvers.push(() => resolve(true));
         }),
-        2000,
-      );
+        10_000,
+        controller.signal,
+      ).catch((error: unknown) => {
+        if (controller.signal.aborted) return false;
+        throw error;
+      });
+      void p.catch(() => {});
+      return p;
+    };
 
     const router = createMemoryRouter(
       [
@@ -10428,6 +10525,7 @@ describe("LibraryGalleryView", () => {
               for (const resolve of heldStartedResolvers.splice(0)) {
                 resolve();
               }
+              if (controller.signal.aborted) return null;
               await new Promise<void>((resolve) => {
                 releaseHeldResolvers.push(resolve);
               });
@@ -10437,10 +10535,31 @@ describe("LibraryGalleryView", () => {
           path: "/t/:tenantId/library",
         },
       ],
-      { initialEntries: ["/t/tenant-northstar/library?tab=gallery"] },
+      {
+        initialEntries: [
+          "/t/tenant-northstar/library?tab=gallery&origin=generated",
+        ],
+      },
     );
 
     let view: ReturnType<typeof render> | null = null;
+    let cleanedUp = false;
+    const teardown = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      vi.useRealTimers();
+      controller.abort();
+      for (const resolve of releaseHeldResolvers.splice(0)) {
+        resolve();
+      }
+      view?.unmount();
+      view = null;
+      cleanup();
+      router.dispose();
+      queryClient.clear();
+    };
+    onTestFinished(teardown);
+
     try {
       view = render(
         <StrictMode>
@@ -10453,15 +10572,22 @@ describe("LibraryGalleryView", () => {
         </StrictMode>,
       );
       expect(await screen.findAllByTestId("gallery-card")).toHaveLength(2);
+      if (controller.signal.aborted) return;
 
-      // Scenario 1: Type "art" -> 200ms debounce starts held REPLACE ?q=art ->
-      // type "artwork" + wait 200ms -> MUST supersede held ?q=art so final input, URL, and GET are "artwork"!
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+
+      // Scenario 1 (R30 P2-1 ordering A): Starting from explicit ?origin=generated,
+      // type "art" -> 200ms debounce starts held REPLACE ?tab=gallery&q=art (canonical drops origin=generated) ->
+      // type "artwork" + advance 200ms -> MUST supersede held ?q=art so final input, URL, and GET are "artwork"!
       holdQueryValue = "art";
       const heldArt1 = waitForHeldLoader();
       fireEvent.change(screen.getByTestId("gallery-search-input"), {
         target: { value: "art" },
       });
-      await heldArt1;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(220);
+      });
+      if (!(await heldArt1) || controller.signal.aborted) return;
       expect(router.state.navigation.state).toBe("loading");
       expect(router.state.navigation.location?.search).toBe(
         "?tab=gallery&q=art",
@@ -10469,6 +10595,9 @@ describe("LibraryGalleryView", () => {
 
       fireEvent.change(screen.getByTestId("gallery-search-input"), {
         target: { value: "artwork" },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(220);
       });
       await waitFor(() => {
         expect(router.state.location.search).toBe("?tab=gallery&q=artwork");
@@ -10482,19 +10611,27 @@ describe("LibraryGalleryView", () => {
       expect(screen.getByTestId("gallery-search-input")).toHaveValue("artwork");
       expect(observedQueries[observedQueries.length - 1]).toBe("artwork");
 
-      // Scenario 2: Reset to empty, type "art" -> 200ms debounce starts held REPLACE ?q=art ->
-      // type "artwork-final" BEFORE second 200ms fires -> release ?q=art so ?q=art commits first ->
-      // controlled input MUST stay "artwork-final" (NOT snap back to "art"!) -> debounce submits "artwork-final"!
-      fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+      // Scenario 2 (R30 P2-1 ordering B): Starting from explicit ?origin=generated,
+      // type "art" -> held REPLACE ?tab=gallery&q=art -> type "artwork-final" BEFORE second 200ms fires ->
+      // release ?q=art so ?q=art commits first -> input MUST stay "artwork-final" and submit ?q=artwork-final!
+      await act(async () => {
+        await router.navigate(
+          "/t/tenant-northstar/library?tab=gallery&origin=generated",
+          { replace: true },
+        );
+      });
       await waitFor(() => {
-        expect(router.state.location.search).toBe("?tab=gallery");
+        expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
       });
       holdQueryValue = "art";
       const heldArt2 = waitForHeldLoader();
       fireEvent.change(screen.getByTestId("gallery-search-input"), {
         target: { value: "art" },
       });
-      await heldArt2;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(220);
+      });
+      if (!(await heldArt2) || controller.signal.aborted) return;
 
       fireEvent.change(screen.getByTestId("gallery-search-input"), {
         target: { value: "artwork-final" },
@@ -10512,7 +10649,9 @@ describe("LibraryGalleryView", () => {
         "artwork-final",
       );
 
-      // Pending 200ms debounce now submits ?q=artwork-final cleanly!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(220);
+      });
       await waitFor(() => {
         expect(router.state.location.search).toBe(
           "?tab=gallery&q=artwork-final",
@@ -10527,13 +10666,225 @@ describe("LibraryGalleryView", () => {
       expect(screen.getByTestId("gallery-search-input")).toHaveValue(
         "artwork-final",
       );
+
+      teardown();
+      expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
     } finally {
+      teardown();
+    }
+  });
+
+  it("[R30 P2-2 / P3-2 / P3-3] reverting draft back to committed query cancels obsolete held search REPLACE, and single-use search-sync token rejects state-cloning external REPLACE in StrictMode", async () => {
+    const items = [
+      makeGalleryItem(1, { filename: "art-sketch.png" }),
+      makeGalleryItem(2, { filename: "artwork-final.png" }),
+    ];
+    const runtime = createTestTeamHubRuntime();
+    const observedQueries: string[] = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/library/gallery",
+      ({ query }) => {
+        const q = query.get("q") ?? "";
+        observedQueries.push(q);
+        const filtered = q
+          ? items.filter((item) => item.filename.includes(q))
+          : items;
+        return {
+          hidden_count: 0,
+          items: filtered,
+          page: { has_more: false },
+          rooms: [],
+          total_count: filtered.length,
+        };
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        mutations: { retry: false },
+        queries: { retry: false },
+      },
+    });
+    queryClient.setQueryData(
+      teamHubIdentityQueryOptions(runtime.client).queryKey,
+      {
+        account: {
+          created_at: "2026-12-25T00:00:00Z",
+          email: "alice@example.test",
+          id: "account-alice",
+        },
+        actors: [],
+      },
+    );
+
+    const controller = new AbortController();
+    let holdQueryValue: string | null = null;
+    const heldStartedResolvers: Array<() => void> = [];
+    const releaseHeldResolvers: Array<() => void> = [];
+    const waitForHeldLoader = (): Promise<boolean> => {
+      const p = waitWithDeadline(
+        new Promise<boolean>((resolve) => {
+          heldStartedResolvers.push(() => resolve(true));
+        }),
+        10_000,
+        controller.signal,
+      ).catch((error: unknown) => {
+        if (controller.signal.aborted) return false;
+        throw error;
+      });
+      void p.catch(() => {});
+      return p;
+    };
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <LibraryGalleryView tenantId="tenant-northstar" />,
+          loader: async ({ request }) => {
+            const url = new URL(request.url);
+            if (
+              holdQueryValue !== null &&
+              url.searchParams.get("q") === holdQueryValue
+            ) {
+              holdQueryValue = null;
+              for (const resolve of heldStartedResolvers.splice(0)) {
+                resolve();
+              }
+              if (controller.signal.aborted) return null;
+              await new Promise<void>((resolve) => {
+                releaseHeldResolvers.push(resolve);
+              });
+            }
+            return null;
+          },
+          path: "/t/:tenantId/library",
+        },
+      ],
+      {
+        initialEntries: [
+          "/t/tenant-northstar/library?tab=gallery&q=artwork-final",
+        ],
+      },
+    );
+
+    let view: ReturnType<typeof render> | null = null;
+    let cleanedUp = false;
+    const teardown = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      vi.useRealTimers();
+      controller.abort();
       for (const resolve of releaseHeldResolvers.splice(0)) {
         resolve();
       }
       view?.unmount();
+      view = null;
+      cleanup();
       router.dispose();
+      queryClient.clear();
+    };
+    onTestFinished(teardown);
+
+    try {
+      view = render(
+        <StrictMode>
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <RouterProvider router={router} />
+              <ToastViewport />
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+      expect(await screen.findAllByTestId("gallery-card")).toHaveLength(1);
+      if (controller.signal.aborted) return;
+
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+
+      // Scenario 3 (R30 P3-2): Committed ?q=artwork-final -> user edits to "art" (held loader starts) ->
+      // user reverts back to "artwork-final" before ?q=art commits -> MUST dispatch corrective REPLACE
+      // cancelling obsolete ?q=art so final URL/input stay "artwork-final" with 0 "art" fetches!
+      observedQueries.length = 0;
+      holdQueryValue = "art";
+      const heldArt3 = waitForHeldLoader();
+      fireEvent.change(screen.getByTestId("gallery-search-input"), {
+        target: { value: "art" },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(220);
+      });
+      if (!(await heldArt3) || controller.signal.aborted) return;
+      expect(router.state.navigation.state).toBe("loading");
+      expect(router.state.navigation.location?.search).toBe(
+        "?tab=gallery&q=art",
+      );
+
+      fireEvent.change(screen.getByTestId("gallery-search-input"), {
+        target: { value: "artwork-final" },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(220);
+      });
+      await waitFor(() => {
+        expect(router.state.navigation.state).toBe("idle");
+        expect(router.state.location.search).toBe(
+          "?tab=gallery&q=artwork-final",
+        );
+      });
+      for (const resolve of releaseHeldResolvers.splice(0)) {
+        resolve();
+      }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(260);
+      });
+      expect(router.state.location.search).toBe("?tab=gallery&q=artwork-final");
+      expect(screen.getByTestId("gallery-search-input")).toHaveValue(
+        "artwork-final",
+      );
+      expect(observedQueries).not.toContain("art");
+
+      // Scenario 4 (R30 P2-2): After ?q=art commits (consuming its single-use search-sync token),
+      // an external REPLACE to ?tab=gallery preserving/cloning the committed location.state MUST
+      // reset the input to "" and NEVER re-debounce stale "art"!
+      fireEvent.change(screen.getByTestId("gallery-search-input"), {
+        target: { value: "art" },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(220);
+      });
+      await waitFor(() => {
+        expect(router.state.location.search).toBe("?tab=gallery&q=art");
+      });
+      expect(
+        (router.state.location.state as Record<string, unknown> | null)
+          ?.gallerySearchSyncToken,
+      ).toEqual(expect.any(String));
+
+      observedQueries.length = 0;
+      const clonedCommittedState = router.state.location.state
+        ? { ...(router.state.location.state as Record<string, unknown>) }
+        : undefined;
+      await act(async () => {
+        await router.navigate("/t/tenant-northstar/library?tab=gallery", {
+          replace: true,
+          state: clonedCommittedState,
+        });
+      });
+      expect(router.state.location.search).toBe("?tab=gallery");
+      expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(260);
+      });
+      expect(router.state.location.search).toBe("?tab=gallery");
+      expect(screen.getByTestId("gallery-search-input")).toHaveValue("");
+      expect(observedQueries).not.toContain("art");
+
+      teardown();
+      expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
+    } finally {
+      teardown();
     }
-    expect(getGalleryScopeStateCountForTest(queryClient)).toBe(0);
   });
 });

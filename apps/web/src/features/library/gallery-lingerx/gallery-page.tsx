@@ -18,6 +18,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   UNSAFE_DataRouterContext,
@@ -102,8 +103,25 @@ const UNDO_TOAST_DURATION_MS = 5_000;
 const SEARCH_DEBOUNCE_MS = 200;
 const GALLERY_SEARCH_OWNER_STATE_KEY = "gallerySearchOwner";
 const GALLERY_SEARCH_OWNER_STAMP_NONCE_KEY = "gallerySearchOwnerStampNonce";
-const GALLERY_SEARCH_SYNC_INSTANCE_KEY = "gallerySearchSyncInstance";
+const GALLERY_SEARCH_SYNC_TOKEN_KEY = "gallerySearchSyncToken";
 const MAX_CLAIMED_URL_SEARCH_OWNERS = 200;
+const CLAIMED_URL_SEARCH_OWNERS_MAX_TEST_OVERRIDE_SYMBOL = Symbol.for(
+  "linger.gallery.claimedUrlSearchOwnersMaxForTest",
+);
+
+function getMaxClaimedUrlSearchOwners(): number {
+  const override = (globalThis as Record<PropertyKey, unknown>)[
+    CLAIMED_URL_SEARCH_OWNERS_MAX_TEST_OVERRIDE_SYMBOL
+  ];
+  if (
+    typeof override === "number" &&
+    Number.isInteger(override) &&
+    override >= 1
+  ) {
+    return override;
+  }
+  return MAX_CLAIMED_URL_SEARCH_OWNERS;
+}
 
 interface GallerySearchOwner {
   readonly authScopeKey: string;
@@ -131,6 +149,14 @@ interface DispatchedOwnerStamp {
   readonly ownerSignature: string;
 }
 
+interface PendingSearchSync {
+  readonly expectedTargetUrl: string;
+  readonly nonQueryLocationKey: string;
+  readonly sourceNavigationIdentity: string;
+  readonly targetQuery: string;
+  readonly token: string;
+}
+
 const OWNER_STAMP_RUNTIME_PREFIX =
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
     ? crypto.randomUUID()
@@ -155,6 +181,7 @@ const pendingForeignSearchClears = new WeakMap<
   PendingForeignSearchClear
 >();
 const dispatchedOwnerStamps = new WeakMap<object, DispatchedOwnerStamp>();
+const pendingSearchSyncs = new WeakMap<object, PendingSearchSync>();
 
 // Fixed-point idempotent normalization: handles trailing whitespace after
 // 200-char truncation and lone trailing UTF-16 high surrogates across
@@ -220,38 +247,49 @@ interface DataRouterLocationLike {
       readonly state: string;
     };
   };
+  readonly subscribe: (fn: () => void) => () => void;
 }
 
 function buildNonQuerySearchSignature(search: string): string {
-  const params = new URLSearchParams(search);
-  params.delete("q");
-  params.sort();
-  return params.toString();
+  const rawParams = new URLSearchParams(search);
+  const parsed = parseGalleryUrlState(rawParams);
+  const canonical = buildGallerySearchParams(rawParams, {
+    ...parsed,
+    query: "",
+  });
+  canonical.sort();
+  return canonical.toString();
 }
 
-function isOwnPendingSearchSync(
+function getActivePendingOwnSearchSync(
   liveRouter: DataRouterLocationLike | null | undefined,
   renderedLocation: {
     readonly hash: string;
     readonly pathname: string;
     readonly search: string;
   },
-  instanceSearchSyncId: string,
-): boolean {
-  if (!liveRouter) return false;
+  instanceToken: object,
+): PendingSearchSync | null {
+  if (!liveRouter) return null;
+  const pending = pendingSearchSyncs.get(instanceToken);
+  if (!pending) return null;
   const nav = liveRouter.state.navigation;
-  if (nav.state === "idle" || !nav.location) return false;
+  if (nav.state === "idle" || !nav.location) return null;
   if (nav.historyAction !== undefined && nav.historyAction !== "REPLACE") {
-    return false;
+    return null;
   }
-  return (
-    readLocationSearchSyncInstance(nav.location.state) ===
-      instanceSearchSyncId &&
-    nav.location.pathname === renderedLocation.pathname &&
-    nav.location.hash === renderedLocation.hash &&
-    buildNonQuerySearchSignature(nav.location.search) ===
-      buildNonQuerySearchSignature(renderedLocation.search)
-  );
+  const navTargetUrl = `${nav.location.pathname}${nav.location.search}${nav.location.hash}`;
+  const renderedNonQueryKey = `${renderedLocation.pathname}|${buildNonQuerySearchSignature(renderedLocation.search)}|${renderedLocation.hash}`;
+  const navNonQueryKey = `${nav.location.pathname}|${buildNonQuerySearchSignature(nav.location.search)}|${nav.location.hash}`;
+  if (
+    readLocationSearchSyncToken(nav.location.state) !== pending.token ||
+    navTargetUrl !== pending.expectedTargetUrl ||
+    navNonQueryKey !== pending.nonQueryLocationKey ||
+    renderedNonQueryKey !== pending.nonQueryLocationKey
+  ) {
+    return null;
+  }
+  return pending;
 }
 
 function hasUnrelatedPendingNavigation(
@@ -262,7 +300,7 @@ function hasUnrelatedPendingNavigation(
     readonly search: string;
   },
   pendingSelfStampNonce: string | null,
-  allowedSearchSyncInstanceId?: string,
+  allowSearchSyncInstanceToken?: object,
 ): boolean {
   if (!liveRouter) return false;
   const nav = liveRouter.state.navigation;
@@ -279,16 +317,33 @@ function hasUnrelatedPendingNavigation(
     return false;
   }
   if (
-    allowedSearchSyncInstanceId !== undefined &&
-    isOwnPendingSearchSync(
+    allowSearchSyncInstanceToken !== undefined &&
+    getActivePendingOwnSearchSync(
       liveRouter,
       renderedLocation,
-      allowedSearchSyncInstanceId,
-    )
+      allowSearchSyncInstanceToken,
+    ) !== null
   ) {
     return false;
   }
   return true;
+}
+
+function isLiveRouterLeavingGallery(
+  liveRouter: DataRouterLocationLike | null | undefined,
+  renderedLocation: {
+    readonly pathname: string;
+    readonly search: string;
+  },
+): boolean {
+  if (!liveRouter) return false;
+  const live = liveRouter.state.location;
+  if (live.pathname !== renderedLocation.pathname) {
+    return true;
+  }
+  const liveTab = new URLSearchParams(live.search).get("tab");
+  const renderedTab = new URLSearchParams(renderedLocation.search).get("tab");
+  return liveTab !== renderedTab;
 }
 
 function isLiveSelfStampOfCurrentLocation(
@@ -587,11 +642,15 @@ function writeClaimedUrlSearchOwner(
   entryKey: string,
   owner: GallerySearchOwner,
 ): void {
+  const maxEntries = getMaxClaimedUrlSearchOwners();
   if (map.has(entryKey)) {
     map.delete(entryKey);
-  } else if (map.size >= MAX_CLAIMED_URL_SEARCH_OWNERS) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey !== undefined) map.delete(oldestKey);
+  } else {
+    while (map.size >= maxEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
   }
   map.set(entryKey, serializeGallerySearchOwner(owner));
 }
@@ -641,10 +700,10 @@ function readLocationSearchOwnerStampNonce(state: unknown): string | null {
     : null;
 }
 
-function readLocationSearchSyncInstance(state: unknown): string | null {
+function readLocationSearchSyncToken(state: unknown): string | null {
   if (!state || typeof state !== "object") return null;
   const candidate = (state as Record<string, unknown>)[
-    GALLERY_SEARCH_SYNC_INSTANCE_KEY
+    GALLERY_SEARCH_SYNC_TOKEN_KEY
   ];
   return typeof candidate === "string" && candidate.length > 0
     ? candidate
@@ -655,7 +714,7 @@ function withLocationSearchOwner(
   currentState: unknown,
   owner: GallerySearchOwner | null,
   stampNonce?: string,
-  searchSyncInstanceId?: string,
+  searchSyncToken?: string,
 ): Record<string, unknown> | undefined {
   const base =
     currentState && typeof currentState === "object"
@@ -672,10 +731,10 @@ function withLocationSearchOwner(
     delete base[GALLERY_SEARCH_OWNER_STATE_KEY];
     delete base[GALLERY_SEARCH_OWNER_STAMP_NONCE_KEY];
   }
-  if (searchSyncInstanceId !== undefined) {
-    base[GALLERY_SEARCH_SYNC_INSTANCE_KEY] = searchSyncInstanceId;
+  if (searchSyncToken !== undefined) {
+    base[GALLERY_SEARCH_SYNC_TOKEN_KEY] = searchSyncToken;
   } else {
-    delete base[GALLERY_SEARCH_SYNC_INSTANCE_KEY];
+    delete base[GALLERY_SEARCH_SYNC_TOKEN_KEY];
   }
   return Object.keys(base).length > 0 ? base : undefined;
 }
@@ -877,17 +936,32 @@ export function LibraryGalleryView({
   );
 }
 
-// Stateless supersession gate strictly ABOVE useLibraryGallery so superseded
-// frames unmount LibraryGalleryQueryRunner (and its InfiniteQueryObserver)
-// before any cache notification or invalidation can trigger a stale refetch.
+// Stateless supersession gate strictly ABOVE useLibraryGallery so leaving the
+// gallery subscribes directly to liveRouter via useSyncExternalStore and
+// unmounts LibraryGalleryQueryRunner (and its InfiniteQueryObserver) even
+// before React Router's LocationContext re-renders the stale route tree.
 function LibraryGalleryQueryHost(props: LibraryGalleryDerivedState) {
+  const { instanceToken, liveRouter } = props;
   const location = useLocation();
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!liveRouter) return () => {};
+      return liveRouter.subscribe(onStoreChange);
+    },
+    [liveRouter],
+  );
+  const getLeavingSnapshot = useCallback(
+    () => isLiveRouterLeavingGallery(liveRouter, location),
+    [liveRouter, location],
+  );
+  const isLeavingGallery = useSyncExternalStore(
+    subscribe,
+    getLeavingSnapshot,
+    getLeavingSnapshot,
+  );
   if (
-    isLiveRouterLocationSuperseded(
-      props.liveRouter,
-      location,
-      props.instanceToken,
-    )
+    isLeavingGallery ||
+    isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)
   ) {
     return null;
   }
@@ -954,9 +1028,18 @@ function useLibraryGalleryController({
     location,
     instanceToken,
   );
-  const instanceSearchSyncId = `${OWNER_STAMP_RUNTIME_PREFIX}:inst:${getObjectIdentity(instanceToken)}`;
   const nonQueryLocationKey = `${location.pathname}|${buildNonQuerySearchSignature(location.search)}|${location.hash}`;
   const pendingSelfStamp = pendingSelfOwnerStamps.get(instanceToken) ?? null;
+  const pendingSearchSync = pendingSearchSyncs.get(instanceToken) ?? null;
+  const activePendingOwnSearch = getActivePendingOwnSearchSync(
+    liveRouter,
+    location,
+    instanceToken,
+  );
+  const effectiveSearchTargetQuery =
+    activePendingOwnSearch !== null
+      ? activePendingOwnSearch.targetQuery
+      : effectiveUrlQuery;
   const isPendingUnrelatedNavigation = hasUnrelatedPendingNavigation(
     liveRouter,
     location,
@@ -966,14 +1049,15 @@ function useLibraryGalleryController({
     liveRouter,
     location,
     pendingSelfStamp?.nonce ?? null,
-    instanceSearchSyncId,
+    instanceToken,
   );
 
   // Draft search input preserves typed text across cold unresolved -> first
   // resolved hydration, nonce-matched self-triggered owner stamps, and this
-  // instance's own in-flight debounced search replacements (same pathname and
-  // non-q params), while synchronously resetting on ANY external navigation
-  // identity change (including Back/Forward, tab/room/origin switches, or Clear).
+  // instance's single-use token- and target-URL-matched debounced search
+  // replacements (canonical non-q params), while synchronously resetting on ANY
+  // external navigation identity change (including Back/Forward, tab/room/origin
+  // switches, state-cloning external REPLACEs, or Clear).
   const incomingStampNonce = readLocationSearchOwnerStampNonce(location.state);
   const isSelfOwnerStampTransition =
     pendingSelfStamp !== null &&
@@ -1001,7 +1085,10 @@ function useLibraryGalleryController({
   const isSelfSearchSyncTransition =
     navigationType === "REPLACE" &&
     !isForeignUrlQuery &&
-    readLocationSearchSyncInstance(location.state) === instanceSearchSyncId &&
+    pendingSearchSync !== null &&
+    readLocationSearchSyncToken(location.state) === pendingSearchSync.token &&
+    pathSearchHash === pendingSearchSync.expectedTargetUrl &&
+    pendingSearchSync.nonQueryLocationKey === nonQueryLocationKey &&
     searchDraftState.syncedNonQueryLocationKey === nonQueryLocationKey;
   const isSameDraftScope =
     searchDraftState.tenantId === tenantId &&
@@ -1207,7 +1294,7 @@ function useLibraryGalleryController({
   const updateUrlState = useCallback(
     (
       patch: Partial<GalleryUrlState>,
-      options?: { readonly searchSyncInstanceId?: string },
+      options?: { readonly isSearchSync?: boolean },
     ) => {
       if (isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)) {
         return;
@@ -1230,12 +1317,39 @@ function useLibraryGalleryController({
             tenantId,
           }
         : null;
+      const serializedSearch = canonicalParams.toString();
+      const targetSearch = serializedSearch ? `?${serializedSearch}` : "";
+      const hadPendingSearchSync = pendingSearchSyncs.has(instanceToken);
+      let searchSyncToken: string | undefined;
+      if (options?.isSearchSync) {
+        searchSyncToken = createOwnerStampNonce();
+        pendingSearchSyncs.set(instanceToken, {
+          expectedTargetUrl: `${location.pathname}${targetSearch}${location.hash}`,
+          nonQueryLocationKey: `${location.pathname}|${buildNonQuerySearchSignature(targetSearch)}|${location.hash}`,
+          sourceNavigationIdentity: navigationIdentity,
+          targetQuery: canonicalQuery,
+          token: searchSyncToken,
+        });
+      } else {
+        pendingSearchSyncs.delete(instanceToken);
+      }
       const nextState = withLocationSearchOwner(
         location.state,
         nextOwner,
         undefined,
-        options?.searchSyncInstanceId,
+        searchSyncToken,
       );
+      if (options?.isSearchSync || hadPendingSearchSync) {
+        void navigate(
+          {
+            hash: location.hash,
+            pathname: location.pathname,
+            search: targetSearch,
+          },
+          { replace: true, state: nextState },
+        );
+        return;
+      }
       setSearchParams(
         (previous) => {
           const current = parseGalleryUrlState(previous);
@@ -1254,6 +1368,8 @@ function useLibraryGalleryController({
       isForeignUrlQuery,
       liveRouter,
       location,
+      navigate,
+      navigationIdentity,
       queryClientId,
       searchParams,
       setSearchParams,
@@ -1325,12 +1441,30 @@ function useLibraryGalleryController({
     ) {
       dispatchedOwnerStamps.delete(instanceToken);
     }
+    const pendingSearch = pendingSearchSyncs.get(instanceToken);
+    if (pendingSearch) {
+      const liveLoc = liveRouter?.state.location;
+      const isAwaitingCommittedSelfSyncRender =
+        liveLoc !== undefined &&
+        `${liveLoc.pathname}${liveLoc.search}${liveLoc.hash}` ===
+          pendingSearch.expectedTargetUrl &&
+        readLocationSearchSyncToken(liveLoc.state) === pendingSearch.token;
+      if (
+        isSelfSearchSyncTransition ||
+        pendingSearch.sourceNavigationIdentity !== navigationIdentity ||
+        (liveRouter?.state.navigation.state === "idle" &&
+          !isAwaitingCommittedSelfSyncRender)
+      ) {
+        pendingSearchSyncs.delete(instanceToken);
+      }
+    }
   }, [
     canonicalUrlQuery,
     hasStateOwner,
     instanceToken,
     isForeignUrlQuery,
     isSelfOwnerStampTransition,
+    isSelfSearchSyncTransition,
     liveRouter,
     location.pathname,
     navigationIdentity,
@@ -1488,14 +1622,15 @@ function useLibraryGalleryController({
 
   // Schedule debounced search updates declaratively so a pending draft typed
   // before cold /v0/me hydration cleanly reschedules after first hydration,
-  // and newer search edits can supersede this instance's own pending search REPLACE.
+  // and newer search edits (including reverting back to the committed query)
+  // can supersede this instance's own pending search REPLACE.
   useEffect(() => {
     if (isSupersededLocation || isPendingUnrelatedNavigationForSearch) {
       return;
     }
     const canonicalDraftQuery =
       canonicalizeGallerySearchOwnerQuery(searchDraft);
-    if (canonicalDraftQuery === effectiveUrlQuery) {
+    if (canonicalDraftQuery === effectiveSearchTargetQuery) {
       return;
     }
     clearPendingSearchTimer();
@@ -1513,14 +1648,14 @@ function useLibraryGalleryController({
           liveRouter,
           scheduledLocation,
           pendingSelfOwnerStamps.get(instanceToken)?.nonce ?? null,
-          instanceSearchSyncId,
+          instanceToken,
         )
       ) {
         return;
       }
       latestUpdateUrlStateRef.current(
         { query: canonicalDraftQuery },
-        { searchSyncInstanceId: instanceSearchSyncId },
+        { isSearchSync: true },
       );
     }, SEARCH_DEBOUNCE_MS);
     return () => {
@@ -1529,8 +1664,7 @@ function useLibraryGalleryController({
   }, [
     authScopeKey,
     clearPendingSearchTimer,
-    effectiveUrlQuery,
-    instanceSearchSyncId,
+    effectiveSearchTargetQuery,
     instanceToken,
     isPendingUnrelatedNavigationForSearch,
     isSupersededLocation,
@@ -2242,7 +2376,6 @@ function useLibraryGalleryController({
     isHiddenCountStale,
     isRefreshError,
     isRestoringAll,
-    isSupersededLocation,
     items,
     lightboxIndex,
     origin,
@@ -2514,7 +2647,6 @@ function LibraryGalleryViewContent(
     handleRestoreItem,
     hasActiveFilters,
     hiddenOnly,
-    isSupersededLocation,
     items,
     origin,
     query,
@@ -2525,10 +2657,6 @@ function LibraryGalleryViewContent(
     t,
     updateUrlState,
   } = controller;
-
-  if (isSupersededLocation) {
-    return null;
-  }
 
   return (
     <section
