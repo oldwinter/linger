@@ -251,6 +251,9 @@ func (r *claudeRuntime) launchProcess(spec RunSpec, launch claudeLaunch, front *
 	pipes.closeChildEnds()
 
 	proc := claudeNewProcess(claudeOwnedGroup{cmd}, logger)
+	if r.profile.claudeTerminationGrace > 0 {
+		proc.grace = r.profile.claudeTerminationGrace
+	}
 	if cmd.Process != nil {
 		proc.pid = cmd.Process.Pid
 	}

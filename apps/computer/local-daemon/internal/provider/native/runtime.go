@@ -161,6 +161,10 @@ type Profile struct {
 	// Resident runtimes that park a child across turns (such as Claude) retain
 	// their child's sandbox cleanups until resident process teardown instead.
 	OnSandboxCleanup func(func())
+	// claudeTerminationGrace optionally overrides the default SIGTERM grace
+	// window for spawned Claude processes in tests without mutating
+	// package-global timeout variables.
+	claudeTerminationGrace time.Duration
 }
 
 type RunSpec struct {

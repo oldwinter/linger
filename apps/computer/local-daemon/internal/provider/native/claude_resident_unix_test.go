@@ -73,13 +73,9 @@ func (c *claudeLogCapture) await(t *testing.T, prefix string, n int) []claudeLog
 
 func claudeEnableResidency(t *testing.T, cap int) {
 	t.Helper()
-	previousGrace := claudeTerminationGrace
-	// Three times the slow-term fake's exit delay, so it still exits by itself.
-	claudeTerminationGrace = 600 * time.Millisecond
 	withResidentCap(t, claudeResidents, cap)
 	t.Cleanup(func() {
 		_, _ = StopAllParkedResidents()
-		claudeTerminationGrace = previousGrace
 	})
 }
 
@@ -102,6 +98,8 @@ func claudeNewResidentHome(t *testing.T, extra map[string]string) *claudeResiden
 	}
 	home.profile = claudeFakeProfile(t, "resident", env)
 	home.profile.Logger = slog.New(home.logs)
+	// Three times the slow-term fake's exit delay, so it still exits by itself.
+	home.profile.claudeTerminationGrace = 600 * time.Millisecond
 	return home
 }
 
@@ -526,12 +524,15 @@ func claudeStuckResidentIn(t *testing.T, root string, scope Profile) *claudeProc
 	t.Helper()
 	group := &claudeFakeGroup{killsBeforeEmpty: -1}
 	p := claudeNewProcess(group, claudeQuietLogger())
+	p.grace = 600 * time.Millisecond
+	p.killWait = 50 * time.Millisecond
 	p.shape = &claudeShape{}
 	p.res.bind(root, scope)
 	p.stopRounds = claudeExtraKillRounds
 	claudeResidents.hold(p)
 	t.Cleanup(func() {
 		group.setEmptyAfter(0)
+		p.stop()
 		claudeResidents.forget(p)
 	})
 	return p
@@ -539,11 +540,10 @@ func claudeStuckResidentIn(t *testing.T, root string, scope Profile) *claudeProc
 
 func TestClaudeUnconfirmedTrees(t *testing.T) {
 	claudeEnableResidency(t, 8)
-	previous := claudeKillWait
-	claudeKillWait = 50 * time.Millisecond
-	defer func() { claudeKillWait = previous }()
 
 	fresh := claudeNewProcess(&claudeFakeGroup{killsBeforeEmpty: 1}, claudeQuietLogger())
+	fresh.grace = 600 * time.Millisecond
+	fresh.killWait = 50 * time.Millisecond
 	fresh.res.bind("/claude-test/fresh", Profile{})
 	if !fresh.stop() {
 		t.Fatal("first SIGKILL round did not confirm")
@@ -571,11 +571,17 @@ func TestClaudeUnconfirmedTrees(t *testing.T) {
 
 	reusedRoot := "/claude-test/reused"
 	group := &claudeFakeGroup{killsBeforeEmpty: -1}
-	t.Cleanup(func() { group.setEmptyAfter(0) })
 	reused := claudeNewProcess(group, claudeQuietLogger())
+	reused.grace = 600 * time.Millisecond
+	reused.killWait = 50 * time.Millisecond
 	reused.shape = &claudeShape{}
 	reused.res.bind(reusedRoot, Profile{})
 	reused.stopRounds = claudeExtraKillRounds
+	t.Cleanup(func() {
+		group.setEmptyAfter(0)
+		reused.stop()
+		claudeResidents.forget(reused)
+	})
 	claudeSettle(reused, false)
 	if _, _, err := claudeResidents.take(reusedRoot, want, claudeQuietLogger(), nil); err == nil {
 		t.Fatal("take ignored a held reused process")
@@ -609,7 +615,8 @@ func TestClaudeLaunchPublishesNonZeroPIDBeforeFirstPark(t *testing.T) {
 				"LINGERX_MANAGED": "1",
 				"LINGERX_OP_ID":   "op-claude-pre-park",
 			},
-			Logger: claudeQuietLogger(),
+			Logger:                 claudeQuietLogger(),
+			claudeTerminationGrace: 600 * time.Millisecond,
 		},
 	}
 	launch := claudeLaunch{
