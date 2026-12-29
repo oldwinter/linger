@@ -246,6 +246,9 @@ func harvestAllJSONStrings(v any, jsonDepth int, emit func(string)) {
 		if raw := typed.String(); len(raw) >= 8 {
 			emit(raw)
 		}
+		if normalized, ok := normalizeJSONNumberForInspection(typed.String()); ok {
+			emit(normalized)
+		}
 	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for k := range typed {

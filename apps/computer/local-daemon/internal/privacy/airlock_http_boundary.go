@@ -96,10 +96,15 @@ func clonePassthroughRequest(r *http.Request, bodyConsumed bool) *http.Request {
 	outReq := r.Clone(r.Context())
 	outReq.Header.Del(HeaderSessionID)
 	outReq.Header.Del(HeaderDecisionChoice)
+	outReq.Header.Del("Trailer")
+	outReq.Trailer = nil
 	if bodyConsumed {
 		outReq.Body = http.NoBody
 		outReq.ContentLength = 0
 		outReq.GetBody = nil
+		outReq.TransferEncoding = nil
+	} else if outReq.Body == nil || outReq.Body == http.NoBody {
+		outReq.TransferEncoding = nil
 	}
 	return outReq
 }
@@ -109,6 +114,9 @@ func cloneRewrittenRequest(r *http.Request, rewrittenBody []byte) *http.Request 
 	outReq.Header.Del(HeaderSessionID)
 	outReq.Header.Del(HeaderDecisionChoice)
 	outReq.Header.Del("Accept-Encoding")
+	outReq.Header.Del("Trailer")
+	outReq.Trailer = nil
+	outReq.TransferEncoding = nil
 	outReq.Body = io.NopCloser(bytes.NewReader(rewrittenBody))
 	outReq.ContentLength = int64(len(rewrittenBody))
 	outReq.Header.Set("Content-Length", strconv.Itoa(len(rewrittenBody)))
@@ -151,6 +159,83 @@ func isReverseProxyNoopCloseBody(body io.ReadCloser) bool {
 	return t != nil && t.Kind() == reflect.Pointer &&
 		t.Elem().PkgPath() == "net/http/httputil" &&
 		t.Elem().Name() == "noopCloseReader"
+}
+
+// PrepareServerRequest enforces pre-proxy HTTP boundary invariants (protocol
+// Upgrade rejection, HTTP/1.1 & HTTP/2 Trailer rejection, and framed read-only
+// body blocking) before an HTTP server handler forwards a request into an
+// httputil.ReverseProxy backed by t. It also binds a post-body inbound trailer
+// observer on the returned request context so undeclared HTTP/2 trailing
+// headers populated on origReq after ReverseProxy drains the body still fail
+// closed inside AirlockRoundTripper.
+func (t *AirlockRoundTripper) PrepareServerRequest(
+	w http.ResponseWriter,
+	origReq *http.Request,
+	cleanReq *http.Request,
+	target *url.URL,
+) (*http.Request, bool) {
+	if t == nil || t.core == nil || t.core.policy.Config().Mode == PolicyModeOff {
+		return cleanReq, false
+	}
+	if w == nil || cleanReq == nil {
+		return cleanReq, false
+	}
+	checkReq := origReq
+	if checkReq == nil {
+		checkReq = cleanReq
+	}
+	auditReq := auditRequestWithTarget(cleanReq, target)
+	if len(checkReq.Header.Values("Upgrade")) > 0 || len(cleanReq.Header.Values("Upgrade")) > 0 {
+		inspected, rej := t.core.buildGuardRejection(
+			auditReq, ProtocolUnknown, http.StatusForbidden,
+			"PRIVACY_AIRLOCK_UPGRADE_NOT_ALLOWED",
+			"HTTP Upgrade requests are not permitted while Privacy Airlock is active.",
+			"upgrade_not_allowed",
+		)
+		w.Header().Set("Connection", "close")
+		t.core.writeRequestRejection(w, cleanReq, inspected, rej)
+		return nil, true
+	}
+	if hasRequestTrailers(checkReq) || hasRequestTrailers(cleanReq) {
+		inspected, rej := t.core.buildGuardRejection(
+			auditReq, ProtocolUnknown, http.StatusForbidden,
+			"PRIVACY_AIRLOCK_TRAILER_NOT_ALLOWED",
+			"HTTP request trailers are not permitted while Privacy Airlock is active.",
+			"trailer_not_allowed",
+		)
+		w.Header().Set("Connection", "close")
+		t.core.writeRequestRejection(w, cleanReq, inspected, rej)
+		return nil, true
+	}
+	outReq, handled := t.PrepareServerReadOnlyRequest(w, cleanReq, target)
+	if handled {
+		return nil, true
+	}
+	if origReq != nil {
+		ctx := withInboundTrailerCheck(outReq.Context(), func() bool {
+			return len(origReq.Trailer) > 0
+		})
+		outReq = outReq.WithContext(ctx)
+	}
+	return outReq, false
+}
+
+func auditRequestWithTarget(r *http.Request, target *url.URL) *http.Request {
+	if r == nil || target == nil || target.Host == "" {
+		return r
+	}
+	cp := *r
+	if r.URL != nil {
+		u := *r.URL
+		u.Scheme = target.Scheme
+		u.Host = target.Host
+		cp.URL = &u
+	} else {
+		u := *target
+		cp.URL = &u
+	}
+	cp.Host = target.Host
+	return &cp
 }
 
 // PrepareServerReadOnlyRequest enforces the Privacy Airlock read-only body
@@ -336,6 +421,24 @@ func (c *airlockCore) guardHTTPBoundary(w http.ResponseWriter, r *http.Request) 
 	if r == nil {
 		return httpBoundaryResult{}
 	}
+	if len(r.Header.Values("Upgrade")) > 0 {
+		inspected, rej := c.buildGuardRejection(
+			r, ProtocolUnknown, http.StatusForbidden,
+			"PRIVACY_AIRLOCK_UPGRADE_NOT_ALLOWED",
+			"HTTP Upgrade requests are not permitted while Privacy Airlock is active.",
+			"upgrade_not_allowed",
+		)
+		return httpBoundaryResult{inspected: inspected, rej: rej, closeConn: true}
+	}
+	if hasRequestTrailers(r) {
+		inspected, rej := c.buildGuardRejection(
+			r, ProtocolUnknown, http.StatusForbidden,
+			"PRIVACY_AIRLOCK_TRAILER_NOT_ALLOWED",
+			"HTTP request trailers are not permitted while Privacy Airlock is active.",
+			"trailer_not_allowed",
+		)
+		return httpBoundaryResult{inspected: inspected, rej: rej, closeConn: true}
+	}
 	if inspected, rej := c.inspectRequestPath(r); rej != nil {
 		return httpBoundaryResult{inspected: inspected, rej: rej}
 	}
@@ -439,6 +542,10 @@ func (c *airlockCore) inspectRequestPath(r *http.Request) (*inspectedRequest, *a
 	var slots []textSlot
 	strictOpaque := false
 	strictMode := c.policy.Config().Mode == PolicyModeStrict
+	var strictTracker opaqueTokenChecker
+	if strictMode {
+		strictTracker = newStrictOpaqueTracker(&strictOpaque)
+	}
 
 	for _, variant := range variants {
 		for _, seg := range strings.Split(variant, "/") {
@@ -454,8 +561,8 @@ func (c *airlockCore) inspectRequestPath(r *http.Request) (*inspectedRequest, *a
 			}
 			structuredOnly := isKnownProviderIDPrefixToken(seg) || isUUIDShape(seg) || isBenignModelPathSegment(seg)
 			appendReadOnlyTextSlot(seg, structuredOnly, &slots)
-			appendCompactTokenSubScans(seg, nil, &slots)
-			appendStringEncodedInspectionSlots(seg, nil, &slots)
+			appendCompactTokenSubScans(seg, strictTracker, &slots)
+			appendStringEncodedInspectionSlots(seg, strictTracker, &slots)
 		}
 	}
 	if !strictOpaque && len(slots) == 0 {
@@ -587,14 +694,22 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 	var slots []textSlot
 	strictOpaque := false
 	strictMode := c.policy.Config().Mode == PolicyModeStrict
+	var strictTracker opaqueTokenChecker
+	if strictMode {
+		strictTracker = newStrictOpaqueTracker(&strictOpaque)
+	}
 
 	for _, name := range keys {
 		lowerName := strings.ToLower(name)
 		protocolHeader := isStructuredOnlyProtocolHeader(lowerName)
-		if !protocolHeader {
+		isContentType := lowerName == "content-type"
+		if isContentType && strictMode && len(r.Header[name]) > 1 && isSafeReadOnlyMethod(r.Method) {
+			strictOpaque = true
+		}
+		if !protocolHeader && !isContentType {
 			totalBytes += int64(len(name))
 			appendReadOnlyTextSlot(name, true, &slots)
-			appendCompactTokenSubScans(name, nil, &slots)
+			appendCompactTokenSubScans(name, strictTracker, &slots)
 		}
 		for _, val := range r.Header[name] {
 			trimmed := strings.TrimSpace(val)
@@ -610,20 +725,29 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 					"headers_too_large",
 				)
 			}
+			if isContentType {
+				if isAllowedRequestJSONContentType(trimmed) {
+					continue
+				}
+				if strictMode && hasDisallowedHeaderContentTypeParams(trimmed) {
+					strictOpaque = true
+				}
+				if strings.Contains(trimmed, ";") {
+					collectMediaTypeParametersResilient(trimmed, strictTracker, &slots)
+				}
+			}
 			if strictMode && (stringHasStrictOpaqueDataURI(trimmed) || exceedsStandaloneBase64InspectBudget(trimmed)) {
 				strictOpaque = true
 			}
 			if protocolHeader {
-				appendProtocolHeaderValueSlots(trimmed, &slots)
+				appendProtocolHeaderValueSlotsWithTracker(trimmed, strictTracker, &slots)
 				continue
 			}
-			appendReadOnlyTextSlot(trimmed, false, &slots)
-			appendCompactTokenSubScans(trimmed, nil, &slots)
-			appendStringEncodedInspectionSlots(trimmed, nil, &slots)
-			if unescaped, err := url.QueryUnescape(trimmed); err == nil && unescaped != trimmed {
-				appendReadOnlyTextSlot(unescaped, false, &slots)
-				appendStringEncodedInspectionSlots(unescaped, nil, &slots)
-			}
+			structuredOnly := lowerName == "if-none-match" && isBenignETagValue(trimmed)
+			appendReadOnlyTextSlot(trimmed, structuredOnly, &slots)
+			appendCompactTokenSubScans(trimmed, strictTracker, &slots)
+			appendStringEncodedInspectionSlots(trimmed, strictTracker, &slots)
+			appendBoundedPercentDecodedSlots(trimmed, structuredOnly, strictTracker, &slots)
 		}
 	}
 	if !strictOpaque && len(slots) == 0 {
@@ -648,34 +772,15 @@ func (c *airlockCore) inspectRequestHeaders(r *http.Request) (*inspectedRequest,
 }
 
 func appendProtocolHeaderValueSlots(trimmed string, slots *[]textSlot) {
-	appendReadOnlyTextSlot(trimmed, true, slots)
-	if !strings.Contains(trimmed, ",") {
-		appendCompactTokenSubScans(trimmed, nil, slots)
-		appendStandaloneBase64InspectionSlots(trimmed, nil, slots)
-		return
-	}
-	if containsDataSchemeASCII(trimmed) {
-		appendStringEncodedInspectionSlots(trimmed, nil, slots)
-	}
-	for _, part := range strings.Split(trimmed, ",") {
-		item := strings.TrimSpace(part)
-		if item == "" || item == trimmed {
-			continue
-		}
-		appendReadOnlyTextSlot(item, true, slots)
-		appendCompactTokenSubScans(item, nil, slots)
-		appendStandaloneBase64InspectionSlots(item, nil, slots)
-	}
+	appendProtocolHeaderValueSlotsWithTracker(trimmed, nil, slots)
 }
 
 func isSkippedAirlockRequestHeader(lowerName string) bool {
 	switch lowerName {
 	case "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-key",
 		"x-linger-privacy-session", "x-linger-privacy-decision",
-		"host", "content-type", "content-length", "content-encoding",
-		"accept", "accept-encoding", "accept-language", "connection", "keep-alive",
-		"user-agent", "transfer-encoding", "te", "trailer", "upgrade", "date",
-		"expect", "cache-control", "pragma", "if-none-match", "if-modified-since", "origin":
+		"host", "content-length", "content-encoding",
+		"connection", "keep-alive", "transfer-encoding", "te", "expect":
 		return true
 	default:
 		return false

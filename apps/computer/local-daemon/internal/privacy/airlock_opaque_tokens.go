@@ -29,6 +29,8 @@ const (
 	strictNestedDepthQueryKind      opaqueTokenKind = "strict_nested_depth_query"
 	strictEncodingDepthRecordKind   opaqueTokenKind = "strict_encoding_depth_record"
 	strictEncodingDepthQueryKind    opaqueTokenKind = "strict_encoding_depth_query"
+	strictBinaryBase64RecordKind    opaqueTokenKind = "strict_binary_base64_record"
+	strictBinaryBase64QueryKind     opaqueTokenKind = "strict_binary_base64_query"
 
 	defaultMaxOpaqueTokensPerSession = 256
 	maxOpaqueTokenCaptureBytes       = 1 << 20
@@ -266,6 +268,7 @@ func (d *HybridDetector) detectStructuredOnly(text string) []Finding {
 	if regexMatcher != nil {
 		raw = append(raw, regexMatcher.Detect(text)...)
 	}
+	raw = append(raw, d.detectZeroWidthStripped(text, glossary, regexMatcher, false, 0, 0)...)
 
 	filtered := make([]Finding, 0, len(raw))
 	for _, f := range raw {
@@ -285,6 +288,7 @@ func (c *airlockCore) opaqueTokenCheckerForSession(sessionID string) opaqueToken
 	hasStrictOversizedBase64 := false
 	hasStrictNestedDepth := false
 	hasStrictEncodingDepth := false
+	hasStrictBinaryBase64 := false
 	return func(kind opaqueTokenKind, value string) bool {
 		switch kind {
 		case strictDataURIRecordKind:
@@ -307,6 +311,11 @@ func (c *airlockCore) opaqueTokenCheckerForSession(sessionID string) opaqueToken
 			return true
 		case strictEncodingDepthQueryKind:
 			return hasStrictEncodingDepth
+		case strictBinaryBase64RecordKind:
+			hasStrictBinaryBase64 = true
+			return true
+		case strictBinaryBase64QueryKind:
+			return hasStrictBinaryBase64
 		}
 		if c.vault == nil || sessionID == "" {
 			return false

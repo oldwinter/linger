@@ -88,6 +88,11 @@ func collectContentMultimodalSlots(
 			collectStringOrNestedSlots(m, "data", true, trusted, slots)
 		}
 	}
+	if normalizeFieldKey(blockType) == "imagegenerationcall" {
+		if _, hasResult := m["result"]; hasResult {
+			collectStringOrNestedSlots(m, "result", true, trusted, slots)
+		}
+	}
 	if _, hasEnc := m["encrypted_content"]; hasEnc {
 		collectOpaqueProtectedFieldSlots(m, "encrypted_content", opaqueTokenEncryptedContent, trusted, slots)
 	}

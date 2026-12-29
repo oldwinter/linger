@@ -209,6 +209,8 @@ func startByokPathProxyWithAirlock(
 			pr.Out.Host = targetBase.Host
 			pr.Out.URL.RawQuery = sanitizeByokQuery(pr.In.URL.Path, pr.In.URL.RawQuery)
 			pr.Out.URL.ForceQuery = false
+			pr.Out.Header.Del("Trailer")
+			pr.Out.Trailer = nil
 			switch pr.In.URL.Path {
 			case "/v1/models", "/models":
 				pr.Out.URL.Path = modelsURL.Path
@@ -250,9 +252,14 @@ func startByokPathProxyWithAirlock(
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
-		if r.Header.Get("Origin") != "" {
+		if len(r.Header.Values("Origin")) > 0 {
 			closeProxyConnIfUnread(w, r)
 			http.Error(w, "cross-origin requests are not allowed", http.StatusForbidden)
+			return
+		}
+		if len(r.Header.Values("Upgrade")) > 0 {
+			w.Header().Set("Connection", "close")
+			http.Error(w, "protocol upgrade requests are not allowed", http.StatusForbidden)
 			return
 		}
 		if r.URL.Path == "/health" {
@@ -330,7 +337,7 @@ func startByokPathProxyWithAirlock(
 		cleanReq.RequestURI = ""
 		if airlockRT != nil {
 			var handled bool
-			cleanReq, handled = airlockRT.PrepareServerReadOnlyRequest(w, cleanReq, targetBase)
+			cleanReq, handled = airlockRT.PrepareServerRequest(w, r, cleanReq, targetBase)
 			if handled {
 				return
 			}
