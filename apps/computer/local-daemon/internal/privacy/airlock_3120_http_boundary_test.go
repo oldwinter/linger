@@ -3,6 +3,7 @@ package privacy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -251,6 +252,7 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 		t.Parallel()
 		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
 			var upstreamCalls atomic.Int32
+			var observedZeroCL atomic.Int32
 			airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				upstreamCalls.Add(1)
 				w.Header().Set("Content-Type", "application/json")
@@ -264,30 +266,46 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 				Vault:    NewVault(VaultConfig{}),
 			})
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Content-Length") == "0" && r.ContentLength == 0 {
+					observedZeroCL.Add(1)
+				}
 				airlock.ServeHTTP(&r5OpaqueResponseWriter{dst: w}, r)
 			}))
 			defer srv.Close()
 
 			for _, explicitZeroCL := range []bool{false, true} {
-				req, err := http.NewRequestWithContext(context.Background(), method, srv.URL+"/v1/models", http.NoBody)
+				conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
 				if err != nil {
-					t.Fatalf("new req: %v", err)
+					t.Fatalf("%s dial (zeroCL=%v): %v", method, explicitZeroCL, err)
 				}
+				var rawReq string
 				if explicitZeroCL {
-					req.Header.Set("Content-Length", "0")
+					rawReq = fmt.Sprintf("%s /v1/models HTTP/1.1\r\nHost: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+						method, srv.Listener.Addr().String())
+				} else {
+					rawReq = fmt.Sprintf("%s /v1/models HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+						method, srv.Listener.Addr().String())
 				}
-				resp, err := srv.Client().Do(req)
+				if _, err := io.WriteString(conn, rawReq); err != nil {
+					_ = conn.Close()
+					t.Fatalf("%s write wire request (zeroCL=%v): %v", method, explicitZeroCL, err)
+				}
+				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
 				if err != nil {
+					_ = conn.Close()
 					t.Fatalf("%s empty behind opaque wrapper (zeroCL=%v): %v", method, explicitZeroCL, err)
 				}
 				_, _ = io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
+				_ = conn.Close()
 				if resp.StatusCode != http.StatusOK {
 					t.Fatalf("%s empty behind opaque wrapper (zeroCL=%v): status=%d, want 200", method, explicitZeroCL, resp.StatusCode)
 				}
 			}
-			if upstreamCalls.Load() != 2 {
-				t.Fatalf("%s empty behind opaque wrapper: upstreamCalls=%d, want 2", method, upstreamCalls.Load())
+			if upstreamCalls.Load() != 2 || observedZeroCL.Load() != 1 {
+				t.Fatalf("%s empty behind opaque wrapper: upstreamCalls=%d observedZeroCL=%d, want 2/1",
+					method, upstreamCalls.Load(), observedZeroCL.Load())
 			}
 		}
 	})
@@ -462,4 +480,258 @@ func TestAirlockIssue3120R4ResponseRecorderPipeReadCancelsBeforeCleanup(t *testi
 			}
 		})
 	}
+}
+
+type r7RecordingDeadlineWriter struct {
+	dst   http.ResponseWriter
+	calls atomic.Int32
+	err   error
+}
+
+func (w *r7RecordingDeadlineWriter) Header() http.Header         { return w.dst.Header() }
+func (w *r7RecordingDeadlineWriter) Write(p []byte) (int, error) { return w.dst.Write(p) }
+func (w *r7RecordingDeadlineWriter) WriteHeader(code int)        { w.dst.WriteHeader(code) }
+func (w *r7RecordingDeadlineWriter) Unwrap() http.ResponseWriter { return w.dst }
+func (w *r7RecordingDeadlineWriter) SetReadDeadline(d time.Time) error {
+	w.calls.Add(1)
+	if w.err != nil {
+		return w.err
+	}
+	return http.NewResponseController(w.dst).SetReadDeadline(d)
+}
+
+type r7CyclicWriter struct {
+	next http.ResponseWriter
+}
+
+func (w *r7CyclicWriter) Header() http.Header         { return make(http.Header) }
+func (w *r7CyclicWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *r7CyclicWriter) WriteHeader(int)             {}
+func (w *r7CyclicWriter) Unwrap() http.ResponseWriter { return w.next }
+
+type r7SyntheticNoopDeadlineWriter struct {
+	hdr           http.Header
+	status        int
+	deadlineCalls atomic.Int32
+}
+
+func (w *r7SyntheticNoopDeadlineWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = make(http.Header)
+	}
+	return w.hdr
+}
+
+func (w *r7SyntheticNoopDeadlineWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return len(p), nil
+}
+
+func (w *r7SyntheticNoopDeadlineWriter) WriteHeader(code int) { w.status = code }
+func (w *r7SyntheticNoopDeadlineWriter) SetReadDeadline(time.Time) error {
+	w.deadlineCalls.Add(1)
+	return nil
+}
+
+func TestAirlockIssue3120R7ReadDeadlineProbeNoMutationFailingServerAndSyntheticNoop(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cyclic_unwrap_terminates_false", func(t *testing.T) {
+		t.Parallel()
+		a := &r7CyclicWriter{}
+		b := &r7CyclicWriter{next: a}
+		a.next = b
+		if supportsReadDeadline(a) {
+			t.Fatalf("cyclic Unwrap writer unexpectedly reported SetReadDeadline support")
+		}
+	})
+
+	t.Run("zero_set_read_deadline_calls_on_non_timeout_chunked_readonly", func(t *testing.T) {
+		t.Parallel()
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+			var upstreamCalls atomic.Int32
+			var deadlineCalls atomic.Int32
+			airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				upstreamCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}), AirlockConfig{
+				Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+				Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+				Vault:    NewVault(VaultConfig{}),
+			})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rw := &r7RecordingDeadlineWriter{dst: w}
+				airlock.ServeHTTP(rw, r)
+				deadlineCalls.Add(rw.calls.Load())
+			}))
+			srv.Config.ReadTimeout = time.Second
+			srv.Start()
+			defer srv.Close()
+
+			conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+			if err != nil {
+				t.Fatalf("%s dial: %v", method, err)
+			}
+			rawReq := fmt.Sprintf("%s /v1/models HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+				method, srv.Listener.Addr().String())
+			if _, err := io.WriteString(conn, rawReq); err != nil {
+				_ = conn.Close()
+				t.Fatalf("%s write: %v", method, err)
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
+			if err != nil {
+				_ = conn.Close()
+				t.Fatalf("%s read response: %v", method, err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			_ = conn.Close()
+
+			if resp.StatusCode != http.StatusOK || upstreamCalls.Load() != 1 || deadlineCalls.Load() != 0 {
+				t.Fatalf("%s fast chunked EOF: status=%d upstreamCalls=%d deadlineCalls=%d, want 200/1/0",
+					method, resp.StatusCode, upstreamCalls.Load(), deadlineCalls.Load())
+			}
+		}
+	})
+
+	t.Run("real_server_failing_set_read_deadline_still_joins_peek_before_return", func(t *testing.T) {
+		t.Parallel()
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+			t.Run(method, func(t *testing.T) {
+				t.Parallel()
+				var upstreamCalls atomic.Int32
+				var deadlineCalls atomic.Int32
+				var activeReads atomic.Int32
+				var syncClosed atomic.Int32
+				var readDoneAtReturn atomic.Bool
+				readDone := make(chan struct{})
+
+				airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					upstreamCalls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}), AirlockConfig{
+					Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+					Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+					Vault:    NewVault(VaultConfig{}),
+				})
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					ctx, cancel := context.WithTimeout(r.Context(), 30*time.Millisecond)
+					defer cancel()
+					tracker := &r3ReadDoneTracker{ReadCloser: r.Body, postUnblockDelay: 20 * time.Millisecond, readDone: readDone}
+					wrappedReq := r.WithContext(ctx)
+					wrappedReq.Body = tracker
+					rw := &r7RecordingDeadlineWriter{dst: w, err: errors.New("deadline failed")}
+					airlock.ServeHTTP(rw, wrappedReq)
+					deadlineCalls.Store(rw.calls.Load())
+					activeReads.Store(tracker.inRead.Load())
+					syncClosed.Store(tracker.closed.Load())
+					select {
+					case <-readDone:
+						readDoneAtReturn.Store(true)
+					default:
+					}
+				}))
+				defer srv.Close()
+
+				conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), time.Second)
+				if err != nil {
+					t.Fatalf("dial: %v", err)
+				}
+				defer func() { _ = conn.Close() }()
+
+				rawReq := fmt.Sprintf("%s /v1/models HTTP/1.1\r\nHost: %s\r\nTransfer-Encoding: chunked\r\n\r\n",
+					method, srv.Listener.Addr().String())
+				if _, err := io.WriteString(conn, rawReq); err != nil {
+					t.Fatalf("write headers: %v", err)
+				}
+				go func() {
+					time.Sleep(80 * time.Millisecond)
+					_, _ = io.WriteString(conn, "0\r\n\r\n")
+				}()
+
+				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: method})
+				if err != nil {
+					t.Fatalf("ReadResponse: %v", err)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+
+				if resp.StatusCode != http.StatusRequestTimeout || !resp.Close {
+					t.Fatalf("%s failing SetReadDeadline: status=%d resp.Close=%v, want 408/true", method, resp.StatusCode, resp.Close)
+				}
+				if deadlineCalls.Load() != 1 || syncClosed.Load() != 1 || !readDoneAtReturn.Load() || activeReads.Load() != 0 || upstreamCalls.Load() != 0 {
+					t.Fatalf("%s failing SetReadDeadline: deadlineCalls=%d syncClosed=%d readDoneAtReturn=%v activeReads=%d upstreamCalls=%d, want 1/1/true/0/0",
+						method, deadlineCalls.Load(), syncClosed.Load(), readDoneAtReturn.Load(), activeReads.Load(), upstreamCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("synthetic_noop_set_read_deadline_still_closes_body_promptly", func(t *testing.T) {
+		t.Parallel()
+		for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+			t.Run(method, func(t *testing.T) {
+				t.Parallel()
+				var upstreamCalls atomic.Int32
+				h := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					upstreamCalls.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}), AirlockConfig{
+					Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+					Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+					Vault:    NewVault(VaultConfig{}),
+				})
+
+				pr, pw := io.Pipe()
+				stopRelease := make(chan struct{})
+				releaseDone := make(chan struct{})
+				go func() {
+					defer close(releaseDone)
+					timer := time.NewTimer(250 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-stopRelease:
+					}
+					_ = pw.Close()
+				}()
+				defer func() {
+					close(stopRelease)
+					<-releaseDone
+				}()
+
+				readDone := make(chan struct{})
+				tracker := &r3ReadDoneTracker{ReadCloser: pr, postUnblockDelay: 20 * time.Millisecond, readDone: readDone}
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+				defer cancel()
+				req := httptest.NewRequest(method, "/v1/models", tracker).WithContext(ctx)
+				req.ContentLength = -1
+
+				nw := &r7SyntheticNoopDeadlineWriter{}
+				start := time.Now()
+				h.ServeHTTP(nw, req)
+				elapsed := time.Since(start)
+
+				if nw.status != http.StatusRequestTimeout || !strings.EqualFold(nw.Header().Get("Connection"), "close") {
+					t.Fatalf("%s synthetic noop deadline: status=%d Connection=%q, want 408/close", method, nw.status, nw.Header().Get("Connection"))
+				}
+				if elapsed >= 150*time.Millisecond {
+					t.Fatalf("%s synthetic noop deadline took %v (want < 150ms, must not wait for 250ms external pipe close)", method, elapsed)
+				}
+				select {
+				case <-readDone:
+				default:
+					t.Fatalf("%s synthetic noop deadline: peek goroutine still active immediately after ServeHTTP return", method)
+				}
+				if nw.deadlineCalls.Load() != 0 || tracker.closed.Load() != 1 || tracker.inRead.Load() != 0 || upstreamCalls.Load() != 0 {
+					t.Fatalf("%s synthetic noop deadline: deadlineCalls=%d closed=%d inRead=%d upstreamCalls=%d, want 0/1/0/0",
+						method, nw.deadlineCalls.Load(), tracker.closed.Load(), tracker.inRead.Load(), upstreamCalls.Load())
+				}
+			})
+		}
+	})
 }
