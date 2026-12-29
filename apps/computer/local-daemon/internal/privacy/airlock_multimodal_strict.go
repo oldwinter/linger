@@ -38,9 +38,9 @@ func collectContentMultimodalSlots(
 	if _, hasImageURL := m["image_url"]; hasImageURL {
 		collectImageURLSlots(m, trusted, slots)
 	}
-	for _, fdKey := range []string{"file_data", "fileData", "b64_json"} {
+	for _, fdKey := range []string{"file_data", "fileData", "b64_json", "b64Json"} {
 		if _, exists := m[fdKey]; exists {
-			collectStringOrNestedSlots(m, fdKey, true, slots)
+			collectStringOrNestedSlots(m, fdKey, true, trusted, slots)
 		}
 	}
 	for _, inlineKey := range []string{"inlineData", "inline_data"} {
@@ -51,17 +51,16 @@ func collectContentMultimodalSlots(
 	if _, hasFile := m["file"]; hasFile {
 		collectFileObjectSlots(m, trusted, slots)
 	}
-	if _, hasURL := m["url"]; hasURL {
-		collectStringOrNestedSlots(m, "url", false, slots)
-	}
-	if _, hasFileURL := m["file_url"]; hasFileURL {
-		collectStringOrNestedSlots(m, "file_url", false, slots)
+	for _, urlKey := range []string{"url", "file_url", "fileUrl", "audio_url", "audioUrl"} {
+		if _, exists := m[urlKey]; exists {
+			collectStringOrNestedSlots(m, urlKey, false, trusted, slots)
+		}
 	}
 	if _, hasAudio := m["audio"]; hasAudio {
-		collectAudioObjectSlots(m, "audio", slots)
+		collectAudioObjectSlots(m, "audio", trusted, slots)
 	}
 	if _, hasInputAudio := m["input_audio"]; hasInputAudio {
-		collectAudioObjectSlots(m, "input_audio", slots)
+		collectAudioObjectSlots(m, "input_audio", trusted, slots)
 	}
 	mediaKeys := make([]string, 0, 2)
 	thoughtKeys := make([]string, 0, 2)
@@ -74,7 +73,7 @@ func collectContentMultimodalSlots(
 	}
 	slices.Sort(mediaKeys)
 	for _, k := range mediaKeys {
-		collectMediaTypeFieldSlots(m, k, slots)
+		collectMediaTypeFieldSlots(m, k, trusted, slots)
 	}
 	slices.Sort(thoughtKeys)
 	for _, k := range thoughtKeys {
@@ -86,7 +85,7 @@ func collectContentMultimodalSlots(
 		if blockType == "redacted_thinking" {
 			collectOpaqueProtectedFieldSlots(m, "data", opaqueTokenRedactedThinking, trusted, slots)
 		} else {
-			collectStringOrNestedSlots(m, "data", true, slots)
+			collectStringOrNestedSlots(m, "data", true, trusted, slots)
 		}
 	}
 	if _, hasEnc := m["encrypted_content"]; hasEnc {
@@ -108,21 +107,21 @@ func collectSourceSlots(
 ) {
 	src, ok := m["source"].(map[string]any)
 	if !ok {
-		collectStringOrNestedSlots(m, "source", false, slots)
+		collectStringOrNestedSlots(m, "source", false, trusted, slots)
 		return
 	}
 	srcType := normalizeSourceType(stringField(src, "type"))
 	allowStandaloneBase64 := srcType != "text" && srcType != "url" && srcType != "content"
 	if _, hasData := src["data"]; hasData {
-		collectStringOrNestedSlots(src, "data", allowStandaloneBase64, slots)
+		collectStringOrNestedSlots(src, "data", allowStandaloneBase64, trusted, slots)
 	}
 	if _, hasURL := src["url"]; hasURL {
-		collectStringOrNestedSlots(src, "url", false, slots)
+		collectStringOrNestedSlots(src, "url", false, trusted, slots)
 	}
 	if _, hasContent := src["content"]; hasContent {
 		walkContent(src, "content")
 	}
-	collectKnownEnumFieldSlots(src, "type", isKnownSourceType, slots)
+	collectKnownEnumFieldSlots(src, "type", isKnownSourceType, trusted, slots)
 
 	extraKeys := make([]string, 0, len(src))
 	for k := range src {
@@ -130,7 +129,7 @@ func collectSourceSlots(
 		case k == "type" || k == "data" || k == "url" || k == "content":
 			continue
 		case isMediaTypeFieldKey(k):
-			collectMediaTypeFieldSlots(src, k, slots)
+			collectMediaTypeFieldSlots(src, k, trusted, slots)
 		default:
 			extraKeys = append(extraKeys, k)
 		}
@@ -145,20 +144,20 @@ func collectSourceSlots(
 func collectImageURLSlots(m map[string]any, trusted opaqueTokenChecker, slots *[]textSlot) {
 	imgObj, ok := m["image_url"].(map[string]any)
 	if !ok {
-		collectStringOrNestedSlots(m, "image_url", false, slots)
+		collectStringOrNestedSlots(m, "image_url", false, trusted, slots)
 		return
 	}
 	if _, hasURL := imgObj["url"]; hasURL {
-		collectStringOrNestedSlots(imgObj, "url", false, slots)
+		collectStringOrNestedSlots(imgObj, "url", false, trusted, slots)
 	}
-	collectKnownEnumFieldSlots(imgObj, "detail", isKnownImageDetail, slots)
+	collectKnownEnumFieldSlots(imgObj, "detail", isKnownImageDetail, trusted, slots)
 	extraKeys := make([]string, 0, len(imgObj))
 	for k := range imgObj {
 		switch {
 		case k == "url" || k == "detail":
 			continue
 		case isMediaTypeFieldKey(k):
-			collectMediaTypeFieldSlots(imgObj, k, slots)
+			collectMediaTypeFieldSlots(imgObj, k, trusted, slots)
 		default:
 			extraKeys = append(extraKeys, k)
 		}
@@ -173,22 +172,24 @@ func collectImageURLSlots(m map[string]any, trusted opaqueTokenChecker, slots *[
 func collectFileObjectSlots(m map[string]any, trusted opaqueTokenChecker, slots *[]textSlot) {
 	fileObj, ok := m["file"].(map[string]any)
 	if !ok {
-		collectStringOrNestedSlots(m, "file", false, slots)
+		collectStringOrNestedSlots(m, "file", false, trusted, slots)
 		return
 	}
-	for _, fdKey := range []string{"file_data", "data", "b64_json"} {
+	for _, fdKey := range []string{"file_data", "fileData", "data", "b64_json", "b64Json"} {
 		if _, exists := fileObj[fdKey]; exists {
-			collectStringOrNestedSlots(fileObj, fdKey, true, slots)
+			collectStringOrNestedSlots(fileObj, fdKey, true, trusted, slots)
 		}
 	}
-	collectProviderIDFieldSlots(fileObj, "file_id", slots)
+	for _, idKey := range []string{"file_id", "fileId"} {
+		collectProviderIDFieldSlots(fileObj, idKey, trusted, slots)
+	}
 	extraKeys := make([]string, 0, len(fileObj))
 	for k := range fileObj {
 		switch {
-		case k == "file_data" || k == "data" || k == "b64_json" || k == "file_id":
+		case k == "file_data" || k == "fileData" || k == "data" || k == "b64_json" || k == "b64Json" || k == "file_id" || k == "fileId":
 			continue
 		case isMediaTypeFieldKey(k):
-			collectMediaTypeFieldSlots(fileObj, k, slots)
+			collectMediaTypeFieldSlots(fileObj, k, trusted, slots)
 		default:
 			extraKeys = append(extraKeys, k)
 		}
@@ -200,20 +201,20 @@ func collectFileObjectSlots(m map[string]any, trusted opaqueTokenChecker, slots 
 	}
 }
 
-func collectAudioObjectSlots(m map[string]any, key string, slots *[]textSlot) {
+func collectAudioObjectSlots(m map[string]any, key string, trusted opaqueTokenChecker, slots *[]textSlot) {
 	audioObj, ok := m[key].(map[string]any)
 	if !ok {
-		collectStringOrNestedSlots(m, key, false, slots)
+		collectStringOrNestedSlots(m, key, false, trusted, slots)
 		return
 	}
 	if _, hasData := audioObj["data"]; hasData {
-		collectStringOrNestedSlots(audioObj, "data", true, slots)
+		collectStringOrNestedSlots(audioObj, "data", true, trusted, slots)
 	}
 	if _, hasTranscript := audioObj["transcript"]; hasTranscript {
-		collectStringOrNestedSlots(audioObj, "transcript", false, slots)
+		collectStringOrNestedSlots(audioObj, "transcript", false, trusted, slots)
 	}
-	collectProviderIDFieldSlots(audioObj, "id", slots)
-	collectKnownEnumFieldSlots(audioObj, "format", isKnownAudioFormat, slots)
+	collectProviderIDFieldSlots(audioObj, "id", trusted, slots)
+	collectKnownEnumFieldSlots(audioObj, "format", isKnownAudioFormat, trusted, slots)
 	extraKeys := make([]string, 0, len(audioObj))
 	for k := range audioObj {
 		switch k {
@@ -221,7 +222,7 @@ func collectAudioObjectSlots(m map[string]any, key string, slots *[]textSlot) {
 			continue
 		case "expires_at":
 			if val, exists := audioObj[k]; exists && val != nil {
-				collectReadOnlyNestedSlots(val, slots)
+				collectReadOnlyNestedSlots(val, trusted, slots)
 			}
 		default:
 			extraKeys = append(extraKeys, k)
@@ -230,18 +231,18 @@ func collectAudioObjectSlots(m map[string]any, key string, slots *[]textSlot) {
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
 		appendReadOnlyTextSlot(k, false, slots)
-		collectStringOrNestedSlots(audioObj, k, false, slots)
+		collectStringOrNestedSlots(audioObj, k, false, trusted, slots)
 	}
 }
 
-func collectMediaTypeFieldSlots(parent map[string]any, key string, slots *[]textSlot) {
+func collectMediaTypeFieldSlots(parent map[string]any, key string, trusted opaqueTokenChecker, slots *[]textSlot) {
 	val, exists := parent[key]
 	if !exists || val == nil {
 		return
 	}
 	raw, isStr := val.(string)
 	if !isStr {
-		collectReadOnlyNestedSlots(val, slots)
+		collectReadOnlyNestedSlots(val, trusted, slots)
 		return
 	}
 	if raw == "" || isCanonicalCleanMediaType(raw) {
@@ -249,13 +250,13 @@ func collectMediaTypeFieldSlots(parent map[string]any, key string, slots *[]text
 	}
 	appendReadOnlyTextSlot(raw, false, slots)
 	if isDataURI(raw) {
-		collectDataURIParameterSlots(raw, slots)
-		appendDecodedInspectionSlot(raw, false, slots)
+		collectDataURIParameterSlots(raw, trusted, slots)
+		appendDecodedInspectionSlot(raw, false, trusted, slots)
 	}
 	// Decode any non-charset MIME parameter values (including malformed headers)
 	// so encoded secrets smuggled in media_type/mimeType/content_type parameters
 	// are caught in Strict, Standard, and Permissive modes alike.
-	collectMediaTypeParametersResilient(raw, slots)
+	collectMediaTypeParametersResilient(raw, trusted, slots)
 }
 
 func collectOpaqueProtectedFieldSlots(
@@ -271,14 +272,14 @@ func collectOpaqueProtectedFieldSlots(
 	}
 	raw, isStr := val.(string)
 	if !isStr {
-		collectReadOnlyNestedSlots(val, slots)
+		collectReadOnlyNestedSlots(val, trusted, slots)
 		return
 	}
 	if raw == "" || (trusted != nil && trusted(kind, raw)) {
 		return
 	}
 	appendReadOnlyTextSlot(raw, false, slots)
-	appendDecodedInspectionSlot(raw, true, slots)
+	appendDecodedInspectionSlot(raw, true, trusted, slots)
 }
 
 func collectSignatureFieldSlots(
@@ -293,7 +294,7 @@ func collectSignatureFieldSlots(
 	}
 	raw, isStr := val.(string)
 	if !isStr {
-		collectReadOnlyNestedSlots(val, slots)
+		collectReadOnlyNestedSlots(val, trusted, slots)
 		return
 	}
 	if raw == "" || (trusted != nil && trusted(opaqueTokenSignature, raw)) {
@@ -309,16 +310,16 @@ func collectSignatureFieldSlots(
 		return
 	}
 	appendReadOnlyTextSlot(raw, false, slots)
-	appendDecodedInspectionSlot(raw, true, slots)
+	appendDecodedInspectionSlot(raw, true, trusted, slots)
 }
 
-func collectStringOrNestedSlots(parent map[string]any, key string, allowStandaloneBase64 bool, slots *[]textSlot) {
+func collectStringOrNestedSlots(parent map[string]any, key string, allowStandaloneBase64 bool, trusted opaqueTokenChecker, slots *[]textSlot) {
 	val, exists := parent[key]
 	if !exists || val == nil {
 		return
 	}
 	if _, isStr := val.(string); !isStr {
-		collectPromptAllStrings(val, 0, slots, nil)
+		collectPromptAllStrings(val, 0, slots, nil, trusted)
 		return
 	}
 	collectStringValueSlots(
@@ -330,16 +331,17 @@ func collectStringOrNestedSlots(parent map[string]any, key string, allowStandalo
 			parent[key] = v
 		},
 		allowStandaloneBase64,
+		trusted,
 		slots,
 	)
 }
 
-func collectSliceStringOrNestedSlots(items []any, idx int, allowStandaloneBase64 bool, slots *[]textSlot) {
+func collectSliceStringOrNestedSlots(items []any, idx int, allowStandaloneBase64 bool, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if idx < 0 || idx >= len(items) || items[idx] == nil {
 		return
 	}
 	if _, isStr := items[idx].(string); !isStr {
-		collectPromptAllStrings(items[idx], 0, slots, nil)
+		collectPromptAllStrings(items[idx], 0, slots, nil, trusted)
 		return
 	}
 	collectStringValueSlots(
@@ -351,6 +353,7 @@ func collectSliceStringOrNestedSlots(items []any, idx int, allowStandaloneBase64
 			items[idx] = v
 		},
 		allowStandaloneBase64,
+		trusted,
 		slots,
 	)
 }
@@ -359,6 +362,7 @@ func collectStringValueSlots(
 	getVal func() string,
 	setVal func(string),
 	allowStandaloneBase64 bool,
+	trusted opaqueTokenChecker,
 	slots *[]textSlot,
 ) {
 	raw := getVal()
@@ -370,49 +374,43 @@ func collectStringValueSlots(
 			get: getVal,
 			set: setVal,
 		})
-		collectDataURIParameterSlots(raw, slots)
-		appendStandaloneBase64InspectionSlots(payload, slots)
+		collectDataURIParameterSlots(raw, trusted, slots)
+		appendStringEncodedInspectionSlotsDepth(payload, 1, trusted, slots)
 		if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
 			appendReadOnlyTextSlot(unescaped, false, slots)
-			appendStringEncodedInspectionSlots(unescaped, slots)
+			appendStringEncodedInspectionSlotsDepth(unescaped, 0, trusted, slots)
 		}
-		if looksLikeJSONContainerOrString(payload) {
-			harvestEmbeddedStringSecrets(payload, 1, func(s string) {
-				appendReadOnlyTextSlot(s, false, slots)
-			})
-		}
+		appendNestedJSONReadOnlySlots(payload, 0, trusted, slots)
 		return
 	}
 	decodedText, decodedAuditable, ok := decodeInspectableSlotPayload(raw, allowStandaloneBase64)
 	// When raw is a valid base64 or canonical text data-URI payload whose
 	// decoded bytes are auditable UTF-8 text, scan the decoded text with full
-	// detection and scan the raw base64 container with structured detectors
-	// only so clean base64 text documents do not false-positive on Shannon
-	// entropy.
+	// detection (including recursive data: URI, base64, and nested JSON checks)
+	// and scan the raw base64 container with structured detectors only so clean
+	// base64 text documents do not false-positive on Shannon entropy.
 	*slots = append(*slots, textSlot{
 		get:            getVal,
 		set:            setVal,
 		structuredOnly: decodedAuditable,
 	})
 	if isDataURI(raw) {
-		collectDataURIParameterSlots(raw, slots)
+		collectDataURIParameterSlots(raw, trusted, slots)
 	}
 	if ok {
 		appendReadOnlyTextSlot(decodedText, false, slots)
+		appendDecodedTextInspectionSlots(decodedText, 1, trusted, slots)
 		return
+	}
+	if allowStandaloneBase64 && exceedsStandaloneBase64InspectBudget(raw) && trusted != nil {
+		trusted(strictOversizedBase64RecordKind, "oversized_base64")
 	}
 	if unescaped, changed := unescapeJSONUnicodeEscapes(raw); changed {
 		appendReadOnlyTextSlot(unescaped, false, slots)
-		appendStringEncodedInspectionSlots(unescaped, slots)
+		appendStringEncodedInspectionSlotsDepth(unescaped, 0, trusted, slots)
 	}
-	if !allowStandaloneBase64 {
-		appendStandaloneBase64InspectionSlots(raw, slots)
-	}
-	if looksLikeJSONContainerOrString(raw) {
-		harvestEmbeddedStringSecrets(raw, 1, func(s string) {
-			appendReadOnlyTextSlot(s, false, slots)
-		})
-	}
+	appendStringEncodedInspectionSlotsDepth(raw, 0, trusted, slots)
+	appendNestedJSONReadOnlySlots(raw, 0, trusted, slots)
 }
 
 func decodeInspectableSlotPayload(raw string, allowStandaloneBase64 bool) (decodedText string, decodedAuditable bool, ok bool) {
@@ -434,11 +432,12 @@ func decodeInspectableSlotPayload(raw string, allowStandaloneBase64 bool) (decod
 	return "", false, false
 }
 
-func appendDecodedInspectionSlot(raw string, allowStandaloneBase64 bool, slots *[]textSlot) {
+func appendDecodedInspectionSlot(raw string, allowStandaloneBase64 bool, trusted opaqueTokenChecker, slots *[]textSlot) {
 	if text, _, ok := decodeInspectableSlotPayload(raw, allowStandaloneBase64); ok {
 		// This view remains in the outgoing parent field. Unlike discarded
 		// duplicate JSON keys it cannot safely use a no-op setter.
 		appendReadOnlyTextSlot(text, false, slots)
+		appendDecodedTextInspectionSlots(text, 1, trusted, slots)
 	}
 }
 
@@ -497,6 +496,27 @@ func decodeDataURI(raw string) (string, []byte, bool) {
 		return "", nil, false
 	}
 	return fullMediaType, []byte(unescaped), true
+}
+
+func exceedsStandaloneBase64InspectBudget(raw string) bool {
+	maxEncoded := base64.StdEncoding.EncodedLen(maxMultimodalBase64InspectBytes)
+	if len(raw) <= maxEncoded {
+		return false
+	}
+	nonWS := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '=' || c == '-' || c == '_':
+			nonWS++
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			continue
+		default:
+			return false
+		}
+	}
+	return nonWS > maxEncoded
 }
 
 func decodeBoundedBase64(raw string) ([]byte, bool) {
@@ -691,7 +711,7 @@ func isOpaqueImageURLValue(v any) bool {
 		return true
 	}
 	mt, decoded, ok := decodeDataURI(rawURL)
-	return !ok || !isAuditableTextMediaType(mt) || !isValidAuditableTextBytes(decoded)
+	return !ok || !isAuditableTextMediaType(mt) || !isValidAuditableTextBytes(decoded) || stringHasStrictOpaqueDataURI(string(decoded))
 }
 
 func isOpaqueFileDataValue(v any) bool {
@@ -701,11 +721,11 @@ func isOpaqueFileDataValue(v any) bool {
 	}
 	if isDataURI(raw) {
 		mt, decoded, ok := decodeDataURI(raw)
-		return !ok || !isAuditableTextMediaType(mt) || !isValidAuditableTextBytes(decoded)
+		return !ok || !isAuditableTextMediaType(mt) || !isValidAuditableTextBytes(decoded) || stringHasStrictOpaqueDataURI(string(decoded))
 	}
 	// Bare file_data must decode completely within the inspection budget.
 	decoded, ok := decodeBoundedBase64(raw)
-	return !ok || !isValidAuditableTextBytes(decoded)
+	return !ok || !isValidAuditableTextBytes(decoded) || stringHasStrictOpaqueDataURI(string(decoded))
 }
 
 func stringField(m map[string]any, key string) string {

@@ -225,15 +225,35 @@ func isLikelyJSONSchemaNode(v any) bool {
 	return false
 }
 
+// normalizeFieldKey canonicalizes snake_case, camelCase, and kebab-case JSON
+// keys into lowercase ASCII without separators so Strict multimodal checks
+// cannot be bypassed by key-casing variants (e.g. fileUrl vs file_url).
+func normalizeFieldKey(key string) string {
+	trimmed := strings.TrimSpace(key)
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c == '_' || c == '-' {
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 func hasForbiddenSchemaPayloadKey(key string) bool {
 	if isMediaTypeFieldKey(key) || isThoughtSignatureFieldKey(key) {
 		return true
 	}
-	switch key {
-	case "url", "file_url", "fileUrl", "file_uri", "fileUri", "file_id", "fileId",
-		"file_data", "fileData", "inlineData", "inline_data", "image_url", "source",
-		"file", "data", "b64_json", "input_audio", "signature", "encrypted_content",
-		"encrypted_index":
+	switch normalizeFieldKey(key) {
+	case "url", "fileurl", "audiourl", "fileuri", "fileid",
+		"filedata", "inlinedata", "imageurl", "imagefile", "source",
+		"file", "data", "b64json", "inputaudio", "signature", "encryptedcontent",
+		"encryptedindex":
 		return true
 	default:
 		return false
@@ -265,9 +285,9 @@ func isJSONSchemaPrimitiveType(t string) bool {
 }
 
 func isMultimodalBlockType(lowerType string) bool {
-	switch lowerType {
-	case "document", "image", "input_image", "image_url", "file", "input_file",
-		"audio", "input_audio", "video", "input_video":
+	switch normalizeFieldKey(lowerType) {
+	case "document", "image", "inputimage", "imageurl", "imagefile", "file", "inputfile",
+		"audio", "inputaudio", "video", "inputvideo":
 		return true
 	default:
 		return false
@@ -280,6 +300,7 @@ func checkObjectOpaqueMultimodalDeep(
 	depth int,
 ) (string, bool) {
 	lowerType := normalizeSourceType(stringField(m, "type"))
+	normType := normalizeFieldKey(lowerType)
 
 	if field, opaque := checkAllMediaTypeFields(m, ""); opaque {
 		return field, true
@@ -287,62 +308,79 @@ func checkObjectOpaqueMultimodalDeep(
 	if field, opaque := checkOpaqueTokensOnMap(m, lowerType, trusted); opaque {
 		return field, true
 	}
-	if imgVal, hasImg := m["image_url"]; hasImg || lowerType == "image_url" || lowerType == "input_image" {
-		if field, opaque := checkOpaqueImageURLDeep(imgVal); opaque {
-			return field, true
-		}
+
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
 	}
-	if srcVal, hasSrc := m["source"]; hasSrc && srcVal != nil {
-		if field, opaque := checkSourceFieldDeep(srcVal, lowerType, trusted, depth+1); opaque {
-			return field, true
+	slices.Sort(keys)
+
+	hasImageURL := false
+	for _, k := range keys {
+		val := m[k]
+		if val == nil {
+			continue
 		}
-	}
-	for _, inlineKey := range []string{"inlineData", "inline_data"} {
-		if val, exists := m[inlineKey]; exists && val != nil {
-			if field, opaque := checkOpaqueInlineData(val, inlineKey); opaque {
+		switch normalizeFieldKey(k) {
+		case "imageurl":
+			hasImageURL = true
+			if field, opaque := checkOpaqueImageURLDeep(val); opaque {
+				return field, true
+			}
+		case "imagefile":
+			if isPresentNonEmptyOrNonString(m, k) {
+				return k, true
+			}
+		case "fileurl", "audiourl", "fileuri":
+			if isPresentNonEmptyOrNonString(m, k) {
+				return k, true
+			}
+		case "source":
+			if field, opaque := checkSourceFieldDeep(val, lowerType, trusted, depth+1); opaque {
+				return field, true
+			}
+		case "inlinedata":
+			if field, opaque := checkOpaqueInlineData(val, k); opaque {
+				return field, true
+			}
+		case "filedata", "b64json":
+			if isOpaqueFileDataValue(val) {
+				return k, true
+			}
+		case "url":
+			if s, ok := val.(string); ok && isDataURI(s) && isOpaqueFileDataValue(s) {
+				return k, true
+			}
+		case "file":
+			if field, opaque := checkOpaqueFileObjectDeep(val); opaque {
+				return field, true
+			}
+		case "fileid":
+			if _, isStr := val.(string); !isStr {
+				return k, true
+			}
+		case "inputaudio":
+			return "input_audio", true
+		case "audio":
+			if field, opaque := checkOpaqueAudioObject(val); opaque {
 				return field, true
 			}
 		}
 	}
-	for _, fdKey := range []string{"file_data", "fileData", "b64_json"} {
-		if val, exists := m[fdKey]; exists && val != nil {
-			if isOpaqueFileDataValue(val) {
-				return fdKey, true
-			}
-		}
-	}
-	for _, urlKey := range []string{"url", "file_url", "fileUrl"} {
-		if s, ok := m[urlKey].(string); ok && isDataURI(s) && isOpaqueFileDataValue(s) {
-			return urlKey, true
-		}
-	}
-	for _, uriKey := range []string{"file_uri", "fileUri"} {
-		if isPresentNonEmptyOrNonString(m, uriKey) {
-			return uriKey, true
-		}
-	}
-	if fileVal, hasFile := m["file"]; hasFile && fileVal != nil {
-		if field, opaque := checkOpaqueFileObjectDeep(fileVal); opaque {
+
+	if !hasImageURL && (normType == "imageurl" || normType == "inputimage") {
+		if field, opaque := checkOpaqueImageURLDeep(nil); opaque {
 			return field, true
 		}
 	}
-	for _, fidKey := range []string{"file_id", "fileId"} {
-		if fidVal, hasFID := m[fidKey]; hasFID && fidVal != nil {
-			if _, isStr := fidVal.(string); !isStr {
-				return fidKey, true
-			}
-		}
+	if normType == "inputaudio" {
+		return "input_audio", true
+	}
+	if normType == "imagefile" {
+		return "image_file", true
 	}
 	if field, opaque := checkMultimodalBlockByType(m, lowerType); opaque {
 		return field, true
-	}
-	if _, hasInputAudio := m["input_audio"]; hasInputAudio || lowerType == "input_audio" {
-		return "input_audio", true
-	}
-	if audioVal, hasAudio := m["audio"]; hasAudio && audioVal != nil {
-		if field, opaque := checkOpaqueAudioObject(audioVal); opaque {
-			return field, true
-		}
 	}
 	return "", false
 }
@@ -407,44 +445,58 @@ func checkOpaqueTokensOnMap(m map[string]any, lowerType string, trusted opaqueTo
 }
 
 func checkMultimodalBlockByType(m map[string]any, lowerType string) (string, bool) {
-	switch lowerType {
-	case "input_file", "file":
-		for _, k := range []string{"file_id", "fileId", "file_url", "fileUrl", "url"} {
-			if isPresentNonEmptyOrNonString(m, k) {
-				return lowerType + "." + k, true
-			}
+	normType := normalizeFieldKey(lowerType)
+	if !isMultimodalBlockType(lowerType) {
+		return "", false
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	for _, k := range keys {
+		val := m[k]
+		if val == nil {
+			continue
 		}
-		for _, k := range []string{"file_data", "data", "b64_json"} {
-			if val, exists := m[k]; exists && val != nil && isOpaqueFileDataValue(val) {
-				return lowerType + "." + k, true
+		nk := normalizeFieldKey(k)
+		switch normType {
+		case "inputfile", "file":
+			switch nk {
+			case "fileid", "fileurl", "audiourl", "fileuri", "url":
+				if isPresentNonEmptyOrNonString(m, k) {
+					return lowerType + "." + k, true
+				}
+			case "filedata", "data", "b64json":
+				if isOpaqueFileDataValue(val) {
+					return lowerType + "." + k, true
+				}
 			}
-		}
-	case "image", "input_image", "image_url":
-		for _, k := range []string{"data", "b64_json", "file_data"} {
-			if isPresentNonEmptyOrNonString(m, k) {
-				return lowerType + "." + k, true
+		case "image", "inputimage", "imageurl", "imagefile":
+			switch nk {
+			case "data", "b64json", "filedata", "url", "fileurl", "audiourl", "fileuri", "fileid", "imagefile":
+				if isPresentNonEmptyOrNonString(m, k) {
+					return lowerType + "." + k, true
+				}
 			}
-		}
-		for _, k := range []string{"url", "file_url", "file_id"} {
-			if isPresentNonEmptyOrNonString(m, k) {
-				return lowerType + "." + k, true
+		case "audio", "inputaudio", "video", "inputvideo":
+			switch nk {
+			case "data", "url", "b64json", "fileurl", "audiourl", "fileuri", "filedata", "fileid":
+				if isPresentNonEmptyOrNonString(m, k) {
+					return lowerType + "." + k, true
+				}
 			}
-		}
-	case "audio", "video", "input_video":
-		for _, k := range []string{"data", "url", "b64_json", "file_url", "file_data", "file_id"} {
-			if isPresentNonEmptyOrNonString(m, k) {
-				return lowerType + "." + k, true
-			}
-		}
-	case "document":
-		for _, k := range []string{"url", "file_url", "file_id"} {
-			if isPresentNonEmptyOrNonString(m, k) {
-				return "document." + k, true
-			}
-		}
-		for _, k := range []string{"data", "file_data", "b64_json"} {
-			if val, exists := m[k]; exists && val != nil && isOpaqueFileDataValue(val) {
-				return "document." + k, true
+		case "document":
+			switch nk {
+			case "url", "fileurl", "audiourl", "fileuri", "fileid", "imagefile":
+				if isPresentNonEmptyOrNonString(m, k) {
+					return "document." + k, true
+				}
+			case "data", "filedata", "b64json":
+				if isOpaqueFileDataValue(val) {
+					return "document." + k, true
+				}
 			}
 		}
 	}
@@ -480,9 +532,17 @@ func checkOpaqueAudioObject(v any) (string, bool) {
 	if field, opaque := checkAllMediaTypeFields(audioObj, "audio."); opaque {
 		return field, true
 	}
-	for _, k := range []string{"data", "url", "b64_json", "file_url", "file_data", "file_id"} {
-		if isPresentNonEmptyOrNonString(audioObj, k) {
-			return "audio." + k, true
+	keys := make([]string, 0, len(audioObj))
+	for k := range audioObj {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		switch normalizeFieldKey(k) {
+		case "data", "url", "b64json", "fileurl", "audiourl", "fileuri", "filedata", "fileid":
+			if isPresentNonEmptyOrNonString(audioObj, k) {
+				return "audio." + k, true
+			}
 		}
 	}
 	return "", false
@@ -548,9 +608,27 @@ func checkOpaqueSourceDeep(v any, trusted opaqueTokenChecker, depth int) (string
 	if field, opaque := checkAllMediaTypeFields(src, "document.source."); opaque {
 		return field, true
 	}
-	for _, k := range []string{"url", "file_url", "file_id"} {
-		if isPresentNonEmptyOrNonString(src, k) {
-			return "document.source." + k, true
+	keys := make([]string, 0, len(src))
+	for k := range src {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		switch normalizeFieldKey(k) {
+		case "url", "fileurl", "audiourl", "fileuri", "fileid", "imagefile":
+			if isPresentNonEmptyOrNonString(src, k) {
+				return "document.source." + k, true
+			}
+		case "filedata", "b64json":
+			if val := src[k]; val != nil && isOpaqueFileDataValue(val) {
+				return "document.source." + k, true
+			}
+		case "inlinedata":
+			if val := src[k]; val != nil {
+				if field, opaque := checkOpaqueInlineData(val, "document.source."+k); opaque {
+					return field, true
+				}
+			}
 		}
 	}
 	if contentVal, hasContent := src["content"]; hasContent {
@@ -582,7 +660,7 @@ func checkOpaqueSourceDeep(v any, trusted opaqueTokenChecker, depth int) (string
 			return "document.source", true
 		}
 		decoded, decOK := decodeBoundedBase64(dataStr)
-		if !decOK || !isValidAuditableTextBytes(decoded) {
+		if !decOK || !isValidAuditableTextBytes(decoded) || stringHasStrictOpaqueDataURI(string(decoded)) {
 			return "document.source", true
 		}
 		return "", false
@@ -599,14 +677,21 @@ func checkOpaqueFileObjectDeep(v any) (string, bool) {
 	if field, opaque := checkAllMediaTypeFields(fileObj, "file."); opaque {
 		return field, true
 	}
-	for _, k := range []string{"file_id", "fileId", "file_url", "fileUrl", "url"} {
-		if isPresentNonEmptyOrNonString(fileObj, k) {
-			return "file." + k, true
-		}
+	keys := make([]string, 0, len(fileObj))
+	for k := range fileObj {
+		keys = append(keys, k)
 	}
-	for _, k := range []string{"file_data", "data", "b64_json"} {
-		if val, exists := fileObj[k]; exists && val != nil && isOpaqueFileDataValue(val) {
-			return "file." + k, true
+	slices.Sort(keys)
+	for _, k := range keys {
+		switch normalizeFieldKey(k) {
+		case "fileid", "fileurl", "audiourl", "fileuri", "url":
+			if isPresentNonEmptyOrNonString(fileObj, k) {
+				return "file." + k, true
+			}
+		case "filedata", "data", "b64json":
+			if val := fileObj[k]; val != nil && isOpaqueFileDataValue(val) {
+				return "file." + k, true
+			}
 		}
 	}
 	return "", false
@@ -625,7 +710,7 @@ func checkOpaqueInlineData(v any, key string) (string, bool) {
 		return key + ".data", true
 	}
 	decoded, decOK := decodeBoundedBase64(dataStr)
-	if !decOK || !isValidAuditableTextBytes(decoded) {
+	if !decOK || !isValidAuditableTextBytes(decoded) || stringHasStrictOpaqueDataURI(string(decoded)) {
 		return key + ".data", true
 	}
 	return "", false
