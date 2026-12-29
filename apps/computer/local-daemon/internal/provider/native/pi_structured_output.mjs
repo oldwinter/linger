@@ -55,7 +55,16 @@ function nonNegativeInt(value) {
 }
 
 function isPlainRecord(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    value === Object.prototype
+  ) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function isDisabledThinkingToken(value) {

@@ -951,6 +951,10 @@ it("rejects array and non-record payloads without mutating or throwing", async (
     }),
   );
   const emit = await loadHooks(64);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
 
   const emptyArray: unknown[] = [];
   expect(
@@ -972,12 +976,197 @@ it("rejects array and non-record payloads without mutating or throwing", async (
     ).toBeUndefined();
   }
 
+  class CustomPayload {
+    model = "gpt-4o";
+  }
+  const mapPayload = new Map([["model", "gpt-4o"]]);
+  const frozenMapPayload = Object.freeze(new Map([["model", "gpt-4o"]]));
+  const setPayload = new Set(["gpt-4o"]);
+  const datePayload = new Date("2026-01-01T00:00:00.000Z");
+  const regexPayload = /gpt-4o/i;
+  const headersPayload = new Headers({ Authorization: "Bearer token" });
+  const bytesPayload = new Uint8Array([1, 2, 3]);
+  const classPayload = new CustomPayload();
+  const inheritedPayload: Record<string, unknown> = Object.create({
+    model: "gpt-4o",
+  });
+
+  for (const candidate of [
+    mapPayload,
+    frozenMapPayload,
+    setPayload,
+    datePayload,
+    regexPayload,
+    headersPayload,
+    bytesPayload,
+    classPayload,
+    inheritedPayload,
+    Object.prototype,
+  ]) {
+    const ownKeysBefore = Reflect.ownKeys(candidate);
+    expect(
+      emit(
+        "before_provider_request",
+        { payload: candidate, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(Reflect.ownKeys(candidate)).toEqual(ownKeysBefore);
+  }
+  expect([...mapPayload.entries()]).toEqual([["model", "gpt-4o"]]);
+  expect([...frozenMapPayload.entries()]).toEqual([["model", "gpt-4o"]]);
+  expect([...setPayload.values()]).toEqual(["gpt-4o"]);
+  expect(datePayload.toISOString()).toBe("2026-01-01T00:00:00.000Z");
+  expect(regexPayload.source).toBe("gpt-4o");
+  expect(regexPayload.flags).toBe("i");
+  expect(headersPayload.get("Authorization")).toBe("Bearer token");
+  expect([...bytesPayload]).toEqual([1, 2, 3]);
+  expect(classPayload.model).toBe("gpt-4o");
+
+  const expectedRewritten = {
+    model: "gpt-4o",
+    max_tokens: 256,
+    temperature: 0.5,
+    reasoning_budget_tokens: 128,
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "structured_output",
+        strict: true,
+        schema: { type: "object" },
+      },
+    },
+  };
+  expect(
+    emit("before_provider_request", { payload: { model: "gpt-4o" } }),
+  ).toEqual(expectedRewritten);
+
+  const nullProtoPayload: Record<string, unknown> = Object.create(null);
+  nullProtoPayload.model = "gpt-4o";
+  expect(
+    emit("before_provider_request", { payload: nullProtoPayload }),
+  ).toEqual(expectedRewritten);
+  expect(Object.getPrototypeOf(nullProtoPayload)).toBeNull();
+  expect(Object.keys(nullProtoPayload)).toEqual(["model"]);
+
   const headerArray: unknown[] = [];
   emit(
     "before_provider_headers",
-    { headers: headerArray, url: "http://127.0.0.1:8000/v1/chat/completions" },
-    { model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" } },
+    { headers: headerArray, url: loopbackUrl },
+    loopbackCtx,
   );
   expect(headerArray).toEqual([]);
   expect(Object.keys(headerArray)).toEqual([]);
+
+  const controlHeaders: Record<string, string> = {};
+  emit(
+    "before_provider_headers",
+    { headers: controlHeaders, url: loopbackUrl },
+    loopbackCtx,
+  );
+  expect(controlHeaders).toEqual({
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+});
+
+it("rejects non-plain-record headers including frozen Map while mutating plain and null-prototype loopback headers", async () => {
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  const emit = await loadHooks(65);
+  const loopbackUrl = "http://127.0.0.1:8000/v1/chat/completions";
+  const loopbackCtx = {
+    model: { provider: "omlx", baseUrl: "http://127.0.0.1:8000/v1" },
+  };
+
+  const frozenMapHeaders = Object.freeze(
+    new Map([["Authorization", "Bearer token"]]),
+  );
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: frozenMapHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(Reflect.ownKeys(frozenMapHeaders)).toEqual([]);
+  expect([...frozenMapHeaders.entries()]).toEqual([
+    ["Authorization", "Bearer token"],
+  ]);
+
+  class CustomHeaders {
+    Authorization = "Bearer token";
+  }
+  const mapHeaders = new Map([["Authorization", "Bearer token"]]);
+  const setHeaders = new Set(["Authorization"]);
+  const dateHeaders = new Date("2026-01-01T00:00:00.000Z");
+  const regexHeaders = /bearer/i;
+  const fetchHeaders = new Headers({ Authorization: "Bearer token" });
+  const bytesHeaders = new Uint8Array([1, 2, 3]);
+  const classHeaders = new CustomHeaders();
+  const inheritedHeaders: Record<string, unknown> = Object.create({
+    Authorization: "Bearer token",
+  });
+
+  for (const candidate of [
+    mapHeaders,
+    setHeaders,
+    dateHeaders,
+    regexHeaders,
+    fetchHeaders,
+    bytesHeaders,
+    classHeaders,
+    inheritedHeaders,
+    Object.prototype,
+  ]) {
+    const ownKeysBefore = Reflect.ownKeys(candidate);
+    expect(
+      emit(
+        "before_provider_headers",
+        { headers: candidate, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect(Reflect.ownKeys(candidate)).toEqual(ownKeysBefore);
+    expect("X-oMLX-Cache-Store" in candidate).toBe(false);
+    expect("X-oMLX-Cache" in candidate).toBe(false);
+  }
+  expect([...mapHeaders.entries()]).toEqual([
+    ["Authorization", "Bearer token"],
+  ]);
+  expect(fetchHeaders.get("Authorization")).toBe("Bearer token");
+  expect(fetchHeaders.get("X-oMLX-Cache-Store")).toBeNull();
+  expect(fetchHeaders.get("X-oMLX-Cache")).toBeNull();
+
+  const plainHeaders: Record<string, string> = {
+    Authorization: "Bearer token",
+  };
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: plainHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(plainHeaders).toEqual({
+    Authorization: "Bearer token",
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
+
+  const nullProtoHeaders: Record<string, string> = Object.create(null);
+  nullProtoHeaders.Authorization = "Bearer token";
+  expect(
+    emit(
+      "before_provider_headers",
+      { headers: nullProtoHeaders, url: loopbackUrl },
+      loopbackCtx,
+    ),
+  ).toBeUndefined();
+  expect(Object.getPrototypeOf(nullProtoHeaders)).toBeNull();
+  expect({ ...nullProtoHeaders }).toEqual({
+    Authorization: "Bearer token",
+    "X-oMLX-Cache-Store": "off",
+    "X-oMLX-Cache": "off",
+  });
 });
