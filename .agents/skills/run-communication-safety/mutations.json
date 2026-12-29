@@ -4,7 +4,7 @@
   "mutations": [
     {
       "id": "post-review-toctou-gate-drop",
-      "description": "Drop liveRunCall gate re-check on the reviewed post-review path (codex_communication.go:202) so turn/completed after admission or during review still enters Client.Execute (not masked by standard mode)",
+      "description": "Drop liveRunCall gate re-check on the reviewed post-review path (codex_communication.go:150,249) so turn/completed after admission or during review still enters Client.Execute (not masked by standard mode)",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "defaultCounterexample": true,
       "expectedTraceActionSequence": [
@@ -25,7 +25,7 @@
     },
     {
       "id": "post-review-toctou-denied-drop",
-      "description": "Drop op.runToolDenied.Load() re-check on the reviewed post-review path (codex_communication.go:202) so concurrent CLI decline after L177 or during review still enters Client.Execute (not masked by standard mode)",
+      "description": "Drop op.runToolDenied.Load() re-check on the reviewed post-review path (codex_communication.go:150,249) so concurrent CLI decline after L224 or during review still enters Client.Execute (not masked by standard mode)",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
       "expectedTraceActionSequence": [
         "CallAdmit",
@@ -45,7 +45,7 @@
     },
     {
       "id": "entry-denied-latch-review-drop",
-      "description": "Drop op.runToolDenied.Load() guard in ExecPreReviewPass (codex_communication.go:177) so a denied run enters permission review",
+      "description": "Drop op.runToolDenied.Load() guard in ExecPreReviewPass (codex_communication.go:224) so a denied run enters permission review",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
       "expectedTraceActionSequence": ["CliDeclineLatch", "ExecPreReviewPass"],
       "replacements": [
@@ -57,7 +57,7 @@
     },
     {
       "id": "entry-denied-latch-standard-drop",
-      "description": "Drop op.runToolDenied.Load() guard in ExecStandardToPostCheck (codex_communication.go:177) so a denied standard-mode run advances to post_review",
+      "description": "Drop op.runToolDenied.Load() guard in ExecStandardToPostCheck (codex_communication.go:224) so a denied standard-mode run advances to post_review",
       "expectedViolation": "ZeroWriteAfterDeniedLatch",
       "expectedTraceActionSequence": [
         "CliDeclineLatch",
@@ -77,14 +77,14 @@
       "expectedTraceActionSequence": ["PostCheckPass", "ClientAcquireGrant"],
       "replacements": [
         {
-          "find": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~streamCancelled\n  /\\ grantState = \"valid\"\n",
-          "replace": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~streamCancelled\n"
+          "find": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~CallCtxCancelled\n  /\\ grantState = \"valid\"\n",
+          "replace": "ClientAcquireGrant ==\n  /\\ callPhase = \"client_entering\"\n  /\\ ~CallCtxCancelled\n"
         }
       ]
     },
     {
       "id": "http-dispatch-ctx-guard-drop",
-      "description": "Drop streamCtx cancellation check in ClientSendHttp (client.go:123,132) so a cancelled streamCtx still dispatches a write HTTP POST",
+      "description": "Drop streamCtx cancellation check in ClientSendHttp (client.go:123,132) while keeping non-stream GateClose and CliDeclineLatch guards so a cancelled streamCtx still dispatches a write HTTP POST",
       "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
       "expectedTraceActionSequence": [
         "ClientAcquireGrant",
@@ -93,8 +93,72 @@
       ],
       "replacements": [
         {
-          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~streamCancelled\n",
-          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n"
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~CallCtxCancelled\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ (~streamCancelled => gateLive) /\\ ~runToolDenied\n"
+        }
+      ]
+    },
+    {
+      "id": "w2-gate-close-call-ctx-drop",
+      "description": "Revert W2 derived-context cancellation on GateClose (codex_events.go:170,308) so turn/completed after beginRunToolCall (codex_communication.go:161) passes ClientAcquireGrant",
+      "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
+      "expectedTraceActionSequence": [
+        "PostCheckPass",
+        "GateClose",
+        "ClientAcquireGrant"
+      ],
+      "replacements": [
+        {
+          "find": "CallCtxCancelled == streamCancelled \\/ ~gateLive \\/ runToolDenied\n",
+          "replace": "CallCtxCancelled == streamCancelled \\/ runToolDenied\n"
+        }
+      ]
+    },
+    {
+      "id": "w3-cli-decline-call-ctx-drop",
+      "description": "Revert W3 derived-context cancellation on CliDeclineLatch (codex_communication.go:138, codex_events.go:384) so a declined TeamHub CLI write after beginRunToolCall passes ClientAcquireGrant",
+      "expectedViolation": "ZeroWriteAfterDeniedLatch",
+      "expectedTraceActionSequence": [
+        "PostCheckPass",
+        "CliDeclineLatch",
+        "ClientAcquireGrant"
+      ],
+      "replacements": [
+        {
+          "find": "CallCtxCancelled == streamCancelled \\/ ~gateLive \\/ runToolDenied\n",
+          "replace": "CallCtxCancelled == streamCancelled \\/ ~gateLive\n"
+        }
+      ]
+    },
+    {
+      "id": "w2-http-dispatch-gate-drop",
+      "description": "Drop W2 derived callCtx gate check in ClientSendHttp (client.go:123,132) so GateClose between Client.once L115 and http.Do still dispatches a write HTTP POST",
+      "expectedViolation": "NoWriteWhenGateClosedOrGrantInvalid",
+      "expectedTraceActionSequence": [
+        "ClientAcquireGrant",
+        "GateClose",
+        "ClientSendHttp"
+      ],
+      "replacements": [
+        {
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~CallCtxCancelled\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~streamCancelled /\\ ~runToolDenied\n"
+        }
+      ]
+    },
+    {
+      "id": "w3-http-dispatch-denied-drop",
+      "description": "Drop W3 derived callCtx denied-latch check in ClientSendHttp (client.go:123,132) so CliDeclineLatch between Client.once L115 and http.Do still dispatches a write HTTP POST",
+      "expectedViolation": "ZeroWriteAfterDeniedLatch",
+      "expectedTraceActionSequence": [
+        "ClientAcquireGrant",
+        "CliDeclineLatch",
+        "ClientSendHttp"
+      ],
+      "replacements": [
+        {
+          "find": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~CallCtxCancelled\n",
+          "replace": "ClientSendHttp ==\n  /\\ callPhase = \"client_dispatching\"\n  /\\ ~streamCancelled /\\ gateLive\n"
         }
       ]
     },
@@ -109,14 +173,14 @@
       ],
       "replacements": [
         {
-          "find": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~streamCancelled /\\ grantState = \"valid\"\n",
-          "replace": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~streamCancelled\n"
+          "find": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~CallCtxCancelled /\\ grantState = \"valid\"\n",
+          "replace": "ReceiptAcquireGrant ==\n  /\\ callPhase = \"write_receipt_check\"\n  /\\ ~CallCtxCancelled\n"
         }
       ]
     },
     {
       "id": "uncertain-write-review-guard-drop",
-      "description": "Drop op.runWriteUncertain guard in ExecPreReviewPass (codex_communication.go:181) so a second write enters permission review after an uncertain write",
+      "description": "Drop op.runWriteUncertain guard in ExecPreReviewPass (codex_communication.go:228) so a second write enters permission review after an uncertain write",
       "expectedViolation": "ReceiptOnlyAfterUncertainWrite",
       "replacements": [
         {
@@ -127,7 +191,7 @@
     },
     {
       "id": "uncertain-write-standard-guard-drop",
-      "description": "Drop op.runWriteUncertain guard in ExecStandardToPostCheck (codex_communication.go:181) so a second write sends a write POST in standard mode after an uncertain write",
+      "description": "Drop op.runWriteUncertain guard in ExecStandardToPostCheck (codex_communication.go:228) so a second write sends a write POST in standard mode after an uncertain write",
       "expectedViolation": "ReceiptOnlyAfterUncertainWrite",
       "replacements": [
         {
@@ -171,7 +235,7 @@
     },
     {
       "id": "needs-approval-poisons-denied-latch",
-      "description": "Set runToolDenied on permission.NeedsApproval (violating codex_communication.go:155-160 retryability)",
+      "description": "Set runToolDenied on permission.NeedsApproval (violating codex_communication.go:203-207 retryability)",
       "expectedViolation": "NeedsApprovalPreservesRetryability",
       "expectedTraceActionSequence": [
         "ReviewerDispatch",
@@ -186,7 +250,7 @@
     },
     {
       "id": "hard-deny-misses-latch",
-      "description": "Omit op.runToolDenied.Store(true) on hard permission.Deny (codex_communication.go:159)",
+      "description": "Omit op.latchRunToolDenied() on hard permission.Deny (codex_communication.go:206)",
       "expectedViolation": "NeedsApprovalPreservesRetryability",
       "expectedTraceActionSequence": ["ReviewerDispatch", "ReviewResolveDeny"],
       "replacements": [

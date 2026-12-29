@@ -319,6 +319,7 @@ func (op *codexOperation) finish(ctx context.Context, failure codexFailure) Outc
 	proc := op.proc
 	out := Outcome{Status: failure.status, Error: failure.err, ResumeRefused: failure.resumeDenied}
 	op.mu.Lock()
+	op.cancelActiveRunToolsLocked()
 	out.TurnID = op.turnID
 	out.NativeResume = op.nativeResume
 	fingerprint := op.boundFingerprint

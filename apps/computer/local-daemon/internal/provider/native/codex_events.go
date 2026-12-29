@@ -167,6 +167,7 @@ func (op *codexOperation) admit(method, turnID, errorTurnID string) bool {
 			return false
 		}
 		op.gateClosed = true
+		op.cancelActiveRunToolsLocked()
 		return true
 	}
 	return turnID == "" || turnID == op.gateTurn
@@ -304,6 +305,7 @@ func (op *codexOperation) turnFinished(n *codexNotification) {
 	}
 	op.terminalSeen = true
 	op.steerable = false
+	op.cancelActiveRunToolsLocked()
 	status := n.Turn.Status
 	if status == "failed" {
 		message := "Codex turn failed"
@@ -379,7 +381,7 @@ func (op *codexOperation) item(method string, item *codexItem) {
 	}
 	if !started && item.Type == "commandExecution" && codexStatus(item.Status) == "declined" &&
 		codexCommandIsTeamHubMessageWrite(item.Command) {
-		op.runToolDenied.Store(true)
+		op.latchRunToolDenied()
 	}
 	if !started {
 		op.mu.Lock()

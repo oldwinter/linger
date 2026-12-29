@@ -125,6 +125,8 @@ type codexOperation struct {
 	steerable       bool
 	terminalSeen    bool
 	terminalAborted bool
+	runToolSeq      uint64
+	runToolCancels  map[uint64]context.CancelFunc
 	turnErr         string
 	turnDiag        RuntimeFailureDiagnostics
 	turnStartedAt   time.Time

@@ -1,10 +1,13 @@
 package native
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -216,5 +219,391 @@ func TestCodexRunToolNeedsApprovalPreservesMessageWithoutPoisoningWrites(t *test
 	}
 	if op.runWriteUncertain || op.runToolDenied.Load() || deliveries.Load() != 0 {
 		t.Fatalf("needs approval poisoned operation: uncertain=%v denied=%v deliveries=%d", op.runWriteUncertain, op.runToolDenied.Load(), deliveries.Load())
+	}
+}
+
+func newTestCodexCommOperation(t *testing.T, hubURL string) (*codexOperation, *runcommunication.Client, codexRunCall) {
+	t.Helper()
+	client := runcommunication.New(
+		clicredential.RunTokenRequest{TenantID: "tenant", AgentID: "agent", RunID: "run", ContextKind: "room", ContextID: "room", PolicyMode: "default"},
+		clicredential.IssuedRunToken{
+			CommunicationStandard: true,
+			CommunicationGrant:    "synthetic-grant",
+			AccessToken:           "th_run_synthetic.fixture",
+			RunID:                 "run",
+			ContextKind:           "room",
+			ContextID:             "room",
+			PolicyMode:            "default",
+			ExpiresAt:             time.Now().Add(time.Minute),
+			Profile:               clicredential.Profile{TenantID: "tenant", AgentID: "agent", URL: hubURL},
+		},
+	)
+	if client == nil {
+		t.Fatal("failed to construct runcommunication.Client fixture")
+	}
+	proc := &codexProcess{threadID: "thread"}
+	spec := RunSpec{
+		Communication:       client,
+		CodexVersion:        "0.179.0",
+		CodexPermissionHook: &permission.CodexHook{StopHook: true},
+	}
+	op := newCodexOperation(proc, Profile{}, spec, "", 1, false, true, slog.New(slog.DiscardHandler))
+	op.startStream(t.Context())
+	op.gateArmed = true
+	proc.op = op
+	if !op.admit("turn/started", "turn", "") {
+		t.Fatal("failed to admit turn/started")
+	}
+	n := &codexNotification{}
+	n.Turn.ID = "turn"
+	op.turnStarted(n)
+	t.Cleanup(func() {
+		op.cancelStream(nil)
+		op.closeStream()
+	})
+	call := codexRunCall{
+		CallID:    "call-w2-w3",
+		ThreadID:  "thread",
+		TurnID:    "turn",
+		Tool:      "teamhub_run_reply",
+		Arguments: json.RawMessage(`{"text":"Explicit answer"}`),
+	}
+	return op, client, call
+}
+
+func assertNoLeakedRunToolCancels(t *testing.T, op *codexOperation) {
+	t.Helper()
+	op.mu.Lock()
+	remaining := len(op.runToolCancels)
+	op.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("leaked %d active run-tool cancel registrations", remaining)
+	}
+}
+
+func TestCodexRunToolDerivedContextClosesW2AndW3BeforeTransport(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name           string
+		trigger        func(*codexOperation)
+		expectCanceled bool
+		expectState    runcommunication.State
+		expectHits     int32
+		expectDenied   bool
+	}{
+		{
+			name: "W2_admit_turn_completed",
+			trigger: func(op *codexOperation) {
+				if !op.admit("turn/completed", "turn", "") {
+					t.Error("expected turn/completed admission")
+				}
+			},
+			expectCanceled: true,
+			expectState:    runcommunication.Denied,
+			expectHits:     0,
+		},
+		{
+			name: "W2_turn_finished_direct",
+			trigger: func(op *codexOperation) {
+				n := &codexNotification{}
+				n.Turn.ID, n.Turn.Status = "turn", "completed"
+				op.turnFinished(n)
+			},
+			expectCanceled: true,
+			expectState:    runcommunication.Denied,
+			expectHits:     0,
+		},
+		{
+			name: "W3_cli_decline_latch",
+			trigger: func(op *codexOperation) {
+				op.item("item/completed", &codexItem{
+					ID:      "cli-declined",
+					Type:    "commandExecution",
+					Status:  "declined",
+					Command: json.RawMessage(`"teamhub message send --content rejected"`),
+				})
+			},
+			expectCanceled: true,
+			expectState:    runcommunication.Denied,
+			expectHits:     0,
+			expectDenied:   true,
+		},
+		{
+			name: "non_interference_foreign_turn_and_unrelated_cli",
+			trigger: func(op *codexOperation) {
+				if op.admit("turn/completed", "foreign-turn", "") {
+					t.Error("foreign turn/completed must not be admitted")
+				}
+				op.item("item/completed", &codexItem{
+					ID:      "cli-unrelated",
+					Type:    "commandExecution",
+					Status:  "declined",
+					Command: json.RawMessage(`["/bin/zsh", "-lc", "echo 'teamhub message send'"]`),
+				})
+			},
+			expectCanceled: false,
+			expectState:    runcommunication.Confirmed,
+			expectHits:     1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var hits atomic.Int32
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				_, _ = w.Write([]byte(`{"state":"confirmed"}`))
+			}))
+			defer hub.Close()
+
+			op, client, call := newTestCodexCommOperation(t, hub.URL)
+			req, ok := call.request()
+			if !ok {
+				t.Fatal("invalid fixture call")
+			}
+
+			// Simulate exact post-unlock window between beginRunToolCall (op.mu unlocked)
+			// and Client.Execute entering Client.once.
+			callCtx, releaseCall, ok := op.beginRunToolCall(call)
+			if !ok {
+				t.Fatal("expected beginRunToolCall to succeed while gate is live")
+			}
+			tc.trigger(op)
+			if op.streamCtx.Err() != nil {
+				t.Fatalf("parent streamCtx must stay active, got %v", op.streamCtx.Err())
+			}
+			if tc.expectCanceled {
+				if !errors.Is(callCtx.Err(), context.Canceled) {
+					t.Fatalf("derived callCtx err = %v, want context.Canceled", callCtx.Err())
+				}
+			} else if callCtx.Err() != nil {
+				t.Fatalf("derived callCtx unexpectedly canceled: %v", callCtx.Err())
+			}
+			if got := client.Execute(callCtx, req); got != tc.expectState {
+				t.Fatalf("client.Execute state = %q, want %q", got, tc.expectState)
+			}
+			if gotHits := hits.Load(); gotHits != tc.expectHits {
+				t.Fatalf("HTTP hits = %d, want %d", gotHits, tc.expectHits)
+			}
+			if tc.expectDenied && !op.runToolDenied.Load() {
+				t.Fatal("expected runToolDenied latch to be set")
+			}
+			releaseCall()
+			if !errors.Is(callCtx.Err(), context.Canceled) {
+				t.Fatalf("releaseCall must cancel derived context, got %v", callCtx.Err())
+			}
+			assertNoLeakedRunToolCancels(t, op)
+		})
+	}
+}
+
+func TestCodexRunToolDerivedContextCancelsInFlightRequestOnGateCloseAndCliDecline(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		trigger      func(*codexOperation)
+		expectDenied bool
+	}{
+		{
+			name: "W2_admit_turn_completed",
+			trigger: func(op *codexOperation) {
+				if !op.admit("turn/completed", "turn", "") {
+					t.Error("expected turn/completed admission")
+				}
+			},
+		},
+		{
+			name: "W2_turn_finished",
+			trigger: func(op *codexOperation) {
+				n := &codexNotification{}
+				n.Turn.ID, n.Turn.Status = "turn", "completed"
+				op.turnFinished(n)
+			},
+		},
+		{
+			name: "W3_cli_decline_latch",
+			trigger: func(op *codexOperation) {
+				op.item("item/completed", &codexItem{
+					ID:      "cli-declined-inflight",
+					Type:    "commandExecution",
+					Status:  "declined",
+					Command: json.RawMessage(`"teamhub message send --content blocked"`),
+				})
+			},
+			expectDenied: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var writes, receipts atomic.Int32
+			arrived := make(chan struct{})
+			ctxObservedCanceled := make(chan struct{})
+			unblock := make(chan struct{})
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req runcommunication.Request
+				if json.NewDecoder(r.Body).Decode(&req) != nil {
+					t.Error("invalid communication payload")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if req.Action == "status" {
+					receipts.Add(1)
+					_, _ = w.Write([]byte(`{"state":"unknown"}`))
+					return
+				}
+				writes.Add(1)
+				close(arrived)
+				select {
+				case <-r.Context().Done():
+					close(ctxObservedCanceled)
+				case <-unblock:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer func() {
+				close(unblock)
+				hub.Close()
+			}()
+
+			op, _, call := newTestCodexCommOperation(t, hub.URL)
+			done := make(chan runToolResult, 1)
+			go func() {
+				done <- op.runToolResult(call)
+			}()
+
+			select {
+			case <-arrived:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for in-flight HTTP write to reach TeamHub")
+			}
+
+			tc.trigger(op)
+
+			select {
+			case <-ctxObservedCanceled:
+			case <-time.After(10 * time.Second):
+				t.Fatal("in-flight HTTP request context was not canceled promptly")
+			}
+
+			var res runToolResult
+			select {
+			case res = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for runToolResult to abort after cancellation")
+			}
+
+			if res.state != runcommunication.Unknown {
+				t.Fatalf("aborted in-flight write state = %q, want unknown", res.state)
+			}
+			if writes.Load() != 1 || receipts.Load() != 0 {
+				t.Fatalf("writes=%d receipts=%d, want writes=1 receipts=0 (auto-receipt must be skipped)", writes.Load(), receipts.Load())
+			}
+			if op.streamCtx.Err() != nil {
+				t.Fatalf("parent streamCtx must remain active, got %v", op.streamCtx.Err())
+			}
+			if tc.expectDenied && !op.runToolDenied.Load() {
+				t.Fatal("expected runToolDenied latch to be set")
+			}
+			if !op.runWriteUncertain {
+				t.Fatal("expected aborted in-flight write to latch runWriteUncertain")
+			}
+			assertNoLeakedRunToolCancels(t, op)
+
+			// Subsequent write and status calls must fail closed before transport.
+			if got := op.runToolResult(call); got.state != runcommunication.Denied {
+				t.Fatalf("follow-up write state = %q, want denied", got.state)
+			}
+			statusCall := codexRunCall{
+				CallID:    "call-status-after",
+				ThreadID:  "thread",
+				TurnID:    "turn",
+				Tool:      "teamhub_run_status",
+				Arguments: json.RawMessage(`{"receipt":"reply"}`),
+			}
+			if got := op.runToolResult(statusCall); got.state != runcommunication.Denied {
+				t.Fatalf("follow-up status state = %q, want denied", got.state)
+			}
+			if writes.Load() != 1 || receipts.Load() != 0 {
+				t.Fatalf("follow-up calls reached transport: writes=%d receipts=%d", writes.Load(), receipts.Load())
+			}
+			assertNoLeakedRunToolCancels(t, op)
+		})
+	}
+}
+
+func TestCodexRunToolDerivedContextConcurrentStress(t *testing.T) {
+	t.Parallel()
+	const iterations = 32
+	for iter := range iterations {
+		unblock := make(chan struct{})
+		hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}))
+
+		op, _, call := newTestCodexCommOperation(t, hub.URL)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = op.runToolResult(call)
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 16 {
+				ctx, release, ok := op.beginRunToolCall(call)
+				if ok {
+					_ = ctx.Err()
+					release()
+				}
+				_ = op.liveRunCall(call)
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+			<-start
+			switch iter % 3 {
+			case 0:
+				op.admit("turn/completed", "turn", "")
+			case 1:
+				n := &codexNotification{}
+				n.Turn.ID, n.Turn.Status = "turn", "completed"
+				op.turnFinished(n)
+			default:
+				op.item("item/completed", &codexItem{
+					ID:      "cli-stress",
+					Type:    "commandExecution",
+					Status:  "declined",
+					Command: json.RawMessage(`"teamhub message send --content stress"`),
+				})
+			}
+			close(unblock)
+		}()
+
+		close(start)
+		wg.Wait()
+		hub.Close()
+
+		if op.streamCtx.Err() != nil {
+			t.Fatalf("iter %d: parent streamCtx canceled unexpectedly: %v", iter, op.streamCtx.Err())
+		}
+		assertNoLeakedRunToolCancels(t, op)
+		if _, _, ok := op.beginRunToolCall(call); ok {
+			t.Fatalf("iter %d: beginRunToolCall succeeded after close/decline", iter)
+		}
+		if res := op.runToolResult(call); res.state != runcommunication.Denied {
+			t.Fatalf("iter %d: post-trigger runToolResult = %q, want denied", iter, res.state)
+		}
+		assertNoLeakedRunToolCancels(t, op)
 	}
 }

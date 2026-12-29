@@ -745,6 +745,22 @@ func TestRunCommunicationFormalTrace(t *testing.T) {
 			h.runCall(wCall("d1", permission.Allow, "confirmed", false, "match"))
 			return h.steps
 		}},
+		{"31_w2_gate_close_inflight_cancels_call_ctx", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "reviewed", 0, 0)
+			c := wCall("d1", permission.Allow, "503", false, "match")
+			c.inFlight = (*formalTraceHarness).gateClose
+			h.runCall(c)
+			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+			return h.steps
+		}},
+		{"32_w3_cli_decline_inflight_cancels_call_ctx", func(t *testing.T) []formalTraceStep {
+			h := newFormalTraceHarness(t, "standard", 0, 0)
+			c := wCall("d1", permission.Allow, "503", false, "match")
+			c.inFlight = (*formalTraceHarness).cliDecline
+			h.runCall(c)
+			h.runCall(wCall("d2", permission.Allow, "confirmed", false, "match"))
+			return h.steps
+		}},
 	}
 	for _, tc := range curated {
 		t.Run(tc.name, func(t *testing.T) {
