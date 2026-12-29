@@ -1882,82 +1882,95 @@ func (q *Queries) ListWorkItemsForHuman(ctx context.Context, arg ListWorkItemsFo
 
 const listWorkItemsForRoom = `-- name: ListWorkItemsForRoom :many
 WITH caller AS MATERIALIZED (
-    SELECT id
-    FROM actors
-    WHERE tenant_id = $1::text
-      AND account_id = $8::text
-      AND kind = 'human'
+    SELECT id FROM actors
+    WHERE tenant_id = $1::text AND account_id = $8::text AND kind = 'human'
 ),
-candidate_ids AS (
-    SELECT link.work_item_id
-    FROM caller
+room_link_ids AS MATERIALIZED (
+    SELECT link.work_item_id FROM caller
     JOIN work_item_room_links link
-      ON link.room_id = $9::text
-     AND link.tenant_id = $1::text
-     AND link.link_type IN ('origin', 'work')
-    UNION
-    SELECT assignment.work_item_id
-    FROM caller
+      ON link.room_id = $9::text AND link.tenant_id = $1::text AND link.link_type = 'origin'
+    UNION ALL
+    SELECT link.work_item_id FROM caller
+    JOIN work_item_room_links link
+      ON link.room_id = $9::text AND link.tenant_id = $1::text AND link.link_type = 'work'
+    WHERE NOT EXISTS (
+        SELECT 1 FROM work_item_room_links origin_link
+        WHERE origin_link.work_item_id = link.work_item_id AND origin_link.link_type = 'origin'
+          AND origin_link.tenant_id = $1::text AND origin_link.room_id = $9::text
+    )
+),
+candidate_ids AS MATERIALIZED (
+    SELECT work_item_id FROM room_link_ids
+    UNION ALL
+    SELECT assignment.work_item_id FROM caller
     JOIN actors peer
-      ON peer.id = $10::text
-     AND peer.tenant_id = $1::text
-     AND peer.kind = 'agent'
+      ON peer.id = $10::text AND peer.tenant_id = $1::text AND peer.kind = 'agent'
     JOIN agent_registrations registration
-      ON registration.actor_id = peer.id
-     AND registration.tenant_id = $1::text
-     AND registration.status = 'active'
-     AND registration.created_by_actor_id = caller.id
+      ON registration.actor_id = peer.id AND registration.tenant_id = $1::text
+     AND registration.status = 'active' AND registration.created_by_actor_id = caller.id
     JOIN work_item_assignments assignment
-      ON assignment.actor_id = peer.id
-     AND assignment.tenant_id = $1::text
+      ON assignment.actor_id = peer.id AND assignment.tenant_id = $1::text
     WHERE $10::text <> ''
+      AND NOT EXISTS (SELECT 1 FROM room_link_ids rl WHERE rl.work_item_id = assignment.work_item_id)
+),
+candidate_probe AS MATERIALIZED (
+    SELECT (count(*) <= 500) AS is_small FROM (SELECT 1 FROM candidate_ids LIMIT 501) s
 )
-SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
-       wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
-       wi.archived_at, wi.created_at, wi.updated_at,
-       wi.task_source_key, wi.task_execution_generation, wi.task_execution_status,
-       wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control,
-       wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome,
-       wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
-       wi.task_control_requested_at, wi.task_control_payload,
-       wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
-       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
-       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
-FROM candidate_ids c
-JOIN work_items wi
-  ON wi.id = c.work_item_id
- AND wi.tenant_id = $1::text
-WHERE ($2::boolean OR wi.archived_at IS NULL)
-  AND (
-      NOT $3::boolean
-      OR (
-          CASE
-              WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
-              WHEN wi.state IN ('in_progress', 'waiting') THEN 1
-              WHEN wi.state = 'open' THEN 2
-              ELSE 3
-          END > $4::int
-          OR (
-              CASE
-                  WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
-                  WHEN wi.state IN ('in_progress', 'waiting') THEN 1
-                  WHEN wi.state = 'open' THEN 2
-                  ELSE 3
-              END = $4::int
-              AND (wi.updated_at, wi.id) < ($5::timestamptz, $6::text)
-          )
-      )
-  )
-ORDER BY
-  CASE
-      WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
-      WHEN wi.state IN ('in_progress', 'waiting') THEN 1
-      WHEN wi.state = 'open' THEN 2
-      ELSE 3
-  END ASC,
-  wi.updated_at DESC,
-  wi.id DESC
+SELECT page.id, page.tenant_id, page.number, page.kind, page.title, page.description, page.priority,
+       page.state, page.resolution, page.version, page.created_by_actor_id, page.updated_by_actor_id,
+       page.archived_at, page.created_at, page.updated_at, page.task_source_key, page.task_execution_generation,
+       page.task_execution_status, page.task_execution_revision, page.task_execution_reason_code,
+       page.task_desired_control, page.task_control_revision, page.task_control_settled_revision,
+       page.task_control_outcome, page.task_control_source_kind, page.task_control_source_id,
+       page.task_control_requested_by_actor_id, page.task_control_requested_at, page.task_control_payload,
+       page.task_execution_updated_at, page.task_next_reconcile_at, page.task_worker_id,
+       page.task_lease_token_hash, page.task_lease_generation, page.task_lease_expires_at, page.quiet,
+       page.wait_reason, page.wake_source, page.snoozed_until, page.external_links, page.external_taint,
+       page.goal_id, page.parent_work_item_id, page.deliverables_json, page.waiting_watchdog_notified_at
+FROM (
+    (
+        SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority, wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id, wi.archived_at, wi.created_at, wi.updated_at, wi.task_source_key, wi.task_execution_generation, wi.task_execution_status, wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control, wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome, wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id, wi.task_control_requested_at, wi.task_control_payload, wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id, wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet, wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id, wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at,
+               CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                    WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+                    WHEN wi.state = 'open' THEN 2 ELSE 3 END AS sort_rank
+        FROM candidate_ids c
+        CROSS JOIN LATERAL (
+            SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority, wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id, wi.archived_at, wi.created_at, wi.updated_at, wi.task_source_key, wi.task_execution_generation, wi.task_execution_status, wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control, wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome, wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id, wi.task_control_requested_at, wi.task_control_payload, wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id, wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet, wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id, wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at FROM work_items wi
+            WHERE wi.id = c.work_item_id AND wi.tenant_id = $1::text
+              AND ($2::boolean OR wi.archived_at IS NULL)
+              AND (NOT $3::boolean OR (
+                  CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                       WHEN wi.state IN ('in_progress', 'waiting') THEN 1 WHEN wi.state = 'open' THEN 2 ELSE 3 END > $4::int
+                  OR (CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                           WHEN wi.state IN ('in_progress', 'waiting') THEN 1 WHEN wi.state = 'open' THEN 2 ELSE 3 END = $4::int
+                      AND (wi.updated_at, wi.id) < ($5::timestamptz, $6::text))))
+        ) wi
+        WHERE (SELECT is_small FROM candidate_probe)
+        ORDER BY sort_rank ASC, wi.updated_at DESC, wi.id DESC
+        LIMIT $7::int
+    )
+    UNION ALL
+    (
+        SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority, wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id, wi.archived_at, wi.created_at, wi.updated_at, wi.task_source_key, wi.task_execution_generation, wi.task_execution_status, wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control, wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome, wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id, wi.task_control_requested_at, wi.task_control_payload, wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id, wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet, wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id, wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at,
+               CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                    WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+                    WHEN wi.state = 'open' THEN 2 ELSE 3 END AS sort_rank
+        FROM work_items wi
+        WHERE NOT (SELECT is_small FROM candidate_probe)
+          AND wi.tenant_id = $1::text
+          AND ($2::boolean OR wi.archived_at IS NULL)
+          AND EXISTS (SELECT 1 FROM candidate_ids c WHERE c.work_item_id = (wi.id || ''))
+          AND (NOT $3::boolean OR (
+              CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                   WHEN wi.state IN ('in_progress', 'waiting') THEN 1 WHEN wi.state = 'open' THEN 2 ELSE 3 END > $4::int
+              OR (CASE WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                       WHEN wi.state IN ('in_progress', 'waiting') THEN 1 WHEN wi.state = 'open' THEN 2 ELSE 3 END = $4::int
+                  AND (wi.updated_at, wi.id) < ($5::timestamptz, $6::text))))
+        ORDER BY sort_rank ASC, wi.updated_at DESC, wi.id DESC
+        LIMIT $7::int
+    )
+) page
+ORDER BY page.sort_rank ASC, page.updated_at DESC, page.id DESC
 LIMIT $7::int
 `
 
@@ -1974,8 +1987,9 @@ type ListWorkItemsForRoomParams struct {
 	PeerActorID     string             `json:"peer_actor_id"`
 }
 
-// Gather deduplicated candidate IDs from room-link and peer-assignment indexes
-// before hydrating work_items so direct-room peer listings avoid tenant scans.
+// Collect disjoint room-link and peer-assignment candidate IDs once, then pick
+// PK lookups for <=500 candidates or a Hash Semi Join for hot Rooms so generic
+// plans never probe work_items_pkey per row on large Rooms.
 func (q *Queries) ListWorkItemsForRoom(ctx context.Context, arg ListWorkItemsForRoomParams) ([]WorkItem, error) {
 	rows, err := q.db.Query(ctx, listWorkItemsForRoom,
 		arg.TenantID,
