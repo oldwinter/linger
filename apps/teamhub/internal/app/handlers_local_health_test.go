@@ -704,3 +704,28 @@ func TestLocalHealthMobileGatewayAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestAppLocalHealthReusesOrchestratorAcrossConcurrentCalls(t *testing.T) {
+	t.Parallel()
+
+	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	const callers = 16
+	results := make([]*localhealth.Orchestrator, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = a.localHealth()
+		}(i)
+	}
+	wg.Wait()
+	if results[0] == nil {
+		t.Fatal("expected non-nil local health orchestrator")
+	}
+	for i := 1; i < callers; i++ {
+		if results[i] != results[0] {
+			t.Fatalf("caller %d got distinct orchestrator instance %p != %p", i, results[i], results[0])
+		}
+	}
+}

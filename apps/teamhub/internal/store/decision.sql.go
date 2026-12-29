@@ -336,7 +336,7 @@ func (q *Queries) InsertDecision(ctx context.Context, arg InsertDecisionParams) 
 const listDecisionsByMessages = `-- name: ListDecisionsByMessages :many
 SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,alter_ego_task_id,status,
        request,view,answer,result,expires_at,decided_at,decided_by_actor_id,finished_at,created_at,
-       (screenshot IS NOT NULL)::boolean AS has_screenshot
+       (screenshot_media_type IS NOT NULL)::boolean AS has_screenshot
 FROM decisions
 WHERE message_id=ANY($1::text[])
 `
@@ -363,7 +363,9 @@ type ListDecisionsByMessagesRow struct {
 	HasScreenshot      bool               `json:"has_screenshot"`
 }
 
-// A card page never reads a permission card's screenshot.
+// A card page never reads a permission card's screenshot; decisions_screenshot_check
+// guarantees screenshot_media_type IS NOT NULL matches screenshot IS NOT NULL
+// without referencing the TOASTed bytea column.
 func (q *Queries) ListDecisionsByMessages(ctx context.Context, messageIds []string) ([]ListDecisionsByMessagesRow, error) {
 	rows, err := q.db.Query(ctx, listDecisionsByMessages, messageIds)
 	if err != nil {
@@ -407,7 +409,7 @@ func (q *Queries) ListDecisionsByMessages(ctx context.Context, messageIds []stri
 const listDecisionsByTenantMessages = `-- name: ListDecisionsByTenantMessages :many
 SELECT id,tenant_id,room_id,message_id,kind,requested_by_actor_id,decider_actor_id,alter_ego_task_id,status,
        request,view,answer,result,expires_at,decided_at,decided_by_actor_id,finished_at,created_at,
-       (screenshot IS NOT NULL)::boolean AS has_screenshot
+       (screenshot_media_type IS NOT NULL)::boolean AS has_screenshot
 FROM decisions
 WHERE tenant_id=$1::text
   AND message_id=ANY($2::text[])
@@ -440,7 +442,9 @@ type ListDecisionsByTenantMessagesRow struct {
 	HasScreenshot      bool               `json:"has_screenshot"`
 }
 
-// A tenant-scoped card snapshot batch never reads a permission card's screenshot.
+// A tenant-scoped card snapshot batch never reads a permission card's screenshot;
+// decisions_screenshot_check guarantees screenshot_media_type IS NOT NULL matches
+// screenshot IS NOT NULL without referencing the TOASTed bytea column.
 func (q *Queries) ListDecisionsByTenantMessages(ctx context.Context, arg ListDecisionsByTenantMessagesParams) ([]ListDecisionsByTenantMessagesRow, error) {
 	rows, err := q.db.Query(ctx, listDecisionsByTenantMessages, arg.TenantID, arg.MessageIds)
 	if err != nil {

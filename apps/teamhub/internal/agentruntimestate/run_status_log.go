@@ -30,14 +30,14 @@ type runStatusLog struct {
 // openRunStatusLog locks the status Room of runID and reads the log tail. It
 // returns nil when the Run shows no status.
 func openRunStatusLog(ctx context.Context, queries *store.Queries, runID string) (*runStatusLog, error) {
-	run, err := queries.GetAgentRunStatus(ctx, runID)
+	statusRoomID, err := queries.GetAgentRunStatusRoomID(ctx, runID)
 	if isNoRows(err) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	publishable, err := queries.LockAgentRunStatusRoom(ctx, run.StatusRoomID)
+	publishable, err := queries.LockAgentRunStatusRoom(ctx, statusRoomID)
 	if isNoRows(err) {
 		return nil, nil
 	}
@@ -45,7 +45,10 @@ func openRunStatusLog(ctx context.Context, queries *store.Queries, runID string)
 		return nil, err
 	}
 	// The Run may have stopped while this writer waited for the Room.
-	run, err = queries.GetAgentRunStatus(ctx, runID)
+	run, err := queries.GetAgentRunStatus(ctx, runID)
+	if isNoRows(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
