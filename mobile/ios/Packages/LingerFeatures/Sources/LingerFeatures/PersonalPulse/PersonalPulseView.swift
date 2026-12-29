@@ -5,17 +5,14 @@ import SwiftUI
 
 /// Personal Pulse v2 "Today's Brief" SwiftUI screen (strict parity with Android `PersonalPulseScreen.kt`):
 /// - At-a-Glance header with time-of-day slot, focus prompt badge, highlights, and quick actions
-/// - Moments feed with 1-tap feedback (Got it, Snooze 8h, Save to Pocket Notes, Less like this + Undo)
-/// - Quick Idea Capture sheet & Brief Preferences sheet (focus prompt, nightly schedule, quieted topics unmute)
+/// - Moments feed with 1-tap feedback (Got it, Snooze 8h + committed Undo, Save to Pocket Notes, Less like this + honest 30-day mute notice)
+/// - Workspace-scoped Quick Idea Capture sheet & Brief Preferences sheet (focus prompt, nightly schedule, quieted topics unmute)
 /// - Calm Loading, Empty, Offline, and fail-closed localized Error states
 public struct PersonalPulseView: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
 
     @Bindable public var store: LingerAppStore
-
-    @State private var showQuickIdeaSheet = false
-    @State private var showPreferencesSheet = false
 
     public init(store: LingerAppStore) {
         self.store = store
@@ -93,33 +90,68 @@ public struct PersonalPulseView: View {
                 .padding(.top, 12)
             }
             .refreshable {
-                await ctrl.loadBrief(refresh: true)
+                let ws = store.currentWorkspace
+                await ctrl.loadBrief(refresh: ctrl.edition?.generating != true, workspace: ws)
             }
         }
         .background(colors.canvas.ignoresSafeArea())
         .navigationBarHidden(true)
-        .task {
+        .onAppear {
+            ctrl.setScreenVisible(true)
+        }
+        .onDisappear {
+            ctrl.setScreenVisible(false)
+        }
+        .task(id: store.workspaceEpoch) {
             if !ctrl.loaded && !ctrl.loading {
-                await ctrl.loadBrief(refresh: false)
+                await ctrl.loadBrief(refresh: false, workspace: store.currentWorkspace)
             }
         }
-        .sheet(isPresented: $showQuickIdeaSheet) {
-            PersonalPulseQuickIdeaSheet(
-                controller: ctrl,
-                offline: mutationsDisabled,
-                onDismiss: { showQuickIdeaSheet = false }
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    store.pulseShowQuickIdeaSheet
+                        && store.pulseQuickIdeaSheetWorkspace != nil
+                        && store.pulseQuickIdeaSheetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearPulseQuickIdeaSheet() } }
             )
-            .environment(\.townColors, colors)
-            .environment(\.townLanguage, language)
+        ) {
+            if let sheetWorkspace = store.pulseQuickIdeaSheetWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
+                PersonalPulseQuickIdeaSheet(
+                    controller: ctrl,
+                    workspace: sheetWorkspace,
+                    offline: mutationsDisabled,
+                    onDismiss: { store.clearPulseQuickIdeaSheet() }
+                )
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+            }
         }
-        .sheet(isPresented: $showPreferencesSheet) {
-            PersonalPulsePreferencesSheet(
-                controller: ctrl,
-                offline: mutationsDisabled,
-                onDismiss: { showPreferencesSheet = false }
+        .sheet(
+            isPresented: Binding(
+                get: {
+                    store.pulseShowPreferencesSheet
+                        && store.pulsePreferencesSheetWorkspace != nil
+                        && store.pulsePreferencesSheetWorkspace === store.currentWorkspace
+                },
+                set: { if !$0 { store.clearPulsePreferencesSheet() } }
             )
-            .environment(\.townColors, colors)
-            .environment(\.townLanguage, language)
+        ) {
+            if let sheetWorkspace = store.pulsePreferencesSheetWorkspace,
+               sheetWorkspace === store.currentWorkspace
+            {
+                PersonalPulsePreferencesSheet(
+                    controller: ctrl,
+                    workspace: sheetWorkspace,
+                    offline: mutationsDisabled,
+                    onDismiss: { store.clearPulsePreferencesSheet() }
+                )
+                .environment(\.townColors, colors)
+                .environment(\.townLanguage, language)
+            }
         }
     }
 
@@ -127,6 +159,7 @@ public struct PersonalPulseView: View {
 
     private var headerBar: some View {
         let slotKey = PersonalPulseValidation.slotTitleKey(for: ctrl.edition?.editionSlot)
+        let isGenerating = ctrl.edition?.generating == true
         return HStack(spacing: 4) {
             TownCompactIconButton(
                 icon: .townBack,
@@ -153,23 +186,29 @@ public struct PersonalPulseView: View {
                 icon: .townPlus,
                 accessibilityLabel: TownL10n.string("pulse_quick_idea_a11y", language: language)
             ) {
-                ctrl.ideaErrorMessage = nil
-                showQuickIdeaSheet = true
+                store.stagePulseQuickIdeaSheet(workspace: store.currentWorkspace)
             }
 
-            TownCompactIconButton(
-                icon: .townRefresh,
-                accessibilityLabel: TownL10n.string("pulse_refresh_a11y", language: language)
-            ) {
-                Task { await ctrl.loadBrief(refresh: true) }
+            if isGenerating {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
+                    .accessibilityLabel(TownL10n.string("pulse_generating_banner", language: language))
+            } else {
+                TownCompactIconButton(
+                    icon: .townRefresh,
+                    accessibilityLabel: TownL10n.string("pulse_refresh_a11y", language: language)
+                ) {
+                    let ws = store.currentWorkspace
+                    Task { await ctrl.loadBrief(refresh: true, workspace: ws) }
+                }
             }
 
             TownCompactIconButton(
                 icon: .townSettings,
                 accessibilityLabel: TownL10n.string("pulse_preferences_a11y", language: language)
             ) {
-                ctrl.prefsErrorMessage = nil
-                showPreferencesSheet = true
+                store.stagePulsePreferencesSheet(workspace: store.currentWorkspace)
             }
         }
         .padding(.horizontal, 8)
@@ -183,7 +222,8 @@ public struct PersonalPulseView: View {
                 ForEach(PersonalPulseCategoryFilter.allCases) { filter in
                     let selected = ctrl.category == filter
                     Button {
-                        Task { await ctrl.selectCategory(filter) }
+                        let ws = store.currentWorkspace
+                        Task { await ctrl.selectCategory(filter, workspace: ws) }
                     } label: {
                         Text(TownL10n.string(filter.titleKey, language: language))
                             .font(TownTypography.badge.weight(selected ? .semibold : .medium))
@@ -198,6 +238,7 @@ public struct PersonalPulseView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
             .padding(.horizontal, 16)
@@ -206,7 +247,7 @@ public struct PersonalPulseView: View {
         .background(colors.canvasFlush)
     }
 
-    // MARK: - Undo Banner
+    // MARK: - Undo / Mute Notice Banner
 
     private func undoBannerView(_ banner: PersonalPulseUndoBanner) -> some View {
         HStack(spacing: 10) {
@@ -216,12 +257,21 @@ public struct PersonalPulseView: View {
                 .foregroundStyle(colors.ink)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            TownCompactButton(
-                label: TownL10n.string("pulse_action_undo", language: language),
-                primary: true,
-                loading: ctrl.undoing
-            ) {
-                Task { await ctrl.undoLastFeedback() }
+            if banner.canUndo {
+                TownCompactButton(
+                    label: TownL10n.string("pulse_action_undo", language: language),
+                    primary: true,
+                    loading: ctrl.undoing
+                ) {
+                    let ws = store.currentWorkspace
+                    Task { await ctrl.undoLastFeedback(workspace: ws) }
+                }
+            } else {
+                TownCompactButton(
+                    label: TownL10n.string("pulse_action_preferences", language: language)
+                ) {
+                    store.stagePulsePreferencesSheet(workspace: store.currentWorkspace)
+                }
             }
             TownCompactIconButton(
                 icon: .townClose,
@@ -326,8 +376,7 @@ public struct PersonalPulseView: View {
                     enabled: !mutationsDisabled,
                     fillWidth: true
                 ) {
-                    ctrl.ideaErrorMessage = nil
-                    showQuickIdeaSheet = true
+                    store.stagePulseQuickIdeaSheet(workspace: store.currentWorkspace)
                 }
 
                 TownCompactButton(
@@ -335,8 +384,7 @@ public struct PersonalPulseView: View {
                     leadingIcon: .townSettings,
                     fillWidth: true
                 ) {
-                    ctrl.prefsErrorMessage = nil
-                    showPreferencesSheet = true
+                    store.stagePulsePreferencesSheet(workspace: store.currentWorkspace)
                 }
             }
         }
@@ -397,7 +445,8 @@ public struct PersonalPulseView: View {
                     enabled: actionsEnabled,
                     fillWidth: true
                 ) {
-                    Task { await ctrl.submitFeedback(item: item, action: .gotIt, fromOverflow: fromOverflow) }
+                    let ws = store.currentWorkspace
+                    Task { await ctrl.submitFeedback(item: item, action: .gotIt, fromOverflow: fromOverflow, workspace: ws) }
                 }
 
                 TownCompactButton(
@@ -406,7 +455,8 @@ public struct PersonalPulseView: View {
                     enabled: actionsEnabled,
                     fillWidth: true
                 ) {
-                    Task { await ctrl.submitFeedback(item: item, action: .snooze8h, fromOverflow: fromOverflow) }
+                    let ws = store.currentWorkspace
+                    Task { await ctrl.submitFeedback(item: item, action: .snooze8h, fromOverflow: fromOverflow, workspace: ws) }
                 }
 
                 TownCompactButton(
@@ -416,7 +466,8 @@ public struct PersonalPulseView: View {
                     enabled: actionsEnabled,
                     fillWidth: true
                 ) {
-                    Task { await ctrl.submitFeedback(item: item, action: .saveToPocket, fromOverflow: fromOverflow) }
+                    let ws = store.currentWorkspace
+                    Task { await ctrl.submitFeedback(item: item, action: .saveToPocket, fromOverflow: fromOverflow, workspace: ws) }
                 }
 
                 TownCompactButton(
@@ -425,7 +476,8 @@ public struct PersonalPulseView: View {
                     enabled: actionsEnabled,
                     fillWidth: true
                 ) {
-                    Task { await ctrl.submitFeedback(item: item, action: .lessLikeThis, fromOverflow: fromOverflow) }
+                    let ws = store.currentWorkspace
+                    Task { await ctrl.submitFeedback(item: item, action: .lessLikeThis, fromOverflow: fromOverflow, workspace: ws) }
                 }
             }
         }
@@ -497,8 +549,7 @@ public struct PersonalPulseView: View {
                 leadingIcon: .townPlus,
                 enabled: !mutationsDisabled
             ) {
-                ctrl.ideaErrorMessage = nil
-                showQuickIdeaSheet = true
+                store.stagePulseQuickIdeaSheet(workspace: store.currentWorkspace)
             }
         }
         .padding(16)
@@ -519,7 +570,8 @@ public struct PersonalPulseView: View {
             TownSecondaryButton(
                 label: TownL10n.string("pulse_retry", language: language)
             ) {
-                Task { await ctrl.loadBrief(refresh: true) }
+                let ws = store.currentWorkspace
+                Task { await ctrl.loadBrief(refresh: true, workspace: ws) }
             }
         }
         .padding(16)
@@ -542,16 +594,38 @@ private struct PersonalPulseQuickIdeaSheet: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
 
-    @Bindable var controller: PersonalPulseController
+    let controller: PersonalPulseController
+    let workspace: WorkspaceLease
     let offline: Bool
     let onDismiss: () -> Void
 
     @State private var title = ""
     @State private var notes = ""
 
-    private var titleTooLong: Bool {
+    private var titleCount: Int {
         PersonalPulseValidation.countCodePoints(title.trimmingCharacters(in: .whitespacesAndNewlines))
-            > PersonalPulseValidation.ideaTitleMaxCodePoints
+    }
+
+    private var titleTooLong: Bool {
+        titleCount > PersonalPulseValidation.ideaTitleMaxCodePoints
+    }
+
+    private var notesCount: Int {
+        PersonalPulseValidation.countCodePoints(notes.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var notesTooLong: Bool {
+        notesCount > PersonalPulseValidation.ideaSummaryMaxCodePoints
+    }
+
+    private var activeValidationError: String? {
+        if titleTooLong {
+            return TownL10n.string("pulse_idea_title_too_long", language: language)
+        }
+        if notesTooLong {
+            return TownL10n.string("pulse_idea_notes_too_long", language: language)
+        }
+        return controller.ideaErrorMessage
     }
 
     var body: some View {
@@ -570,25 +644,47 @@ private struct PersonalPulseQuickIdeaSheet: View {
                         )
                     }
 
-                    if let err = controller.ideaErrorMessage, !err.isEmpty {
+                    if let err = activeValidationError, !err.isEmpty {
                         TownNoticeBanner(message: err, isError: true)
                     }
 
-                    TownLabeledTextField(
-                        label: TownL10n.string("pulse_idea_title_label", language: language),
-                        placeholder: TownL10n.string("pulse_idea_title_placeholder", language: language),
-                        text: $title,
-                        autocapitalization: .sentences,
-                        enabled: !controller.savingIdea && !offline
-                    )
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(TownL10n.string("pulse_idea_title_label", language: language))
+                                .font(TownTypography.eyebrow)
+                                .foregroundStyle(colors.inkSecondary)
+                            Spacer()
+                            Text(TownL10n.format("pulse_idea_title_counter", language: language, Int64(titleCount)))
+                                .font(TownTypography.badge)
+                                .monospacedDigit()
+                                .foregroundStyle(titleTooLong ? colors.danger : colors.inkSecondary)
+                        }
+                        TownLabeledTextField(
+                            placeholder: TownL10n.string("pulse_idea_title_placeholder", language: language),
+                            text: $title,
+                            autocapitalization: .sentences,
+                            enabled: !controller.savingIdea && !offline
+                        )
+                    }
 
-                    TownLabeledTextField(
-                        label: TownL10n.string("pulse_idea_notes_label", language: language),
-                        placeholder: TownL10n.string("pulse_idea_notes_placeholder", language: language),
-                        text: $notes,
-                        autocapitalization: .sentences,
-                        enabled: !controller.savingIdea && !offline
-                    )
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(TownL10n.string("pulse_idea_notes_label", language: language))
+                                .font(TownTypography.eyebrow)
+                                .foregroundStyle(colors.inkSecondary)
+                            Spacer()
+                            Text(TownL10n.format("pulse_idea_notes_counter", language: language, Int64(notesCount)))
+                                .font(TownTypography.badge)
+                                .monospacedDigit()
+                                .foregroundStyle(notesTooLong ? colors.danger : colors.inkSecondary)
+                        }
+                        TownLabeledTextField(
+                            placeholder: TownL10n.string("pulse_idea_notes_placeholder", language: language),
+                            text: $notes,
+                            autocapitalization: .sentences,
+                            enabled: !controller.savingIdea && !offline
+                        )
+                    }
 
                     HStack(spacing: 10) {
                         TownSecondaryButton(
@@ -602,10 +698,17 @@ private struct PersonalPulseQuickIdeaSheet: View {
                         TownPrimaryButton(
                             label: TownL10n.string("pulse_idea_save", language: language),
                             loading: controller.savingIdea,
-                            enabled: !offline && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !titleTooLong
+                            enabled: !offline
+                                && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && !titleTooLong
+                                && !notesTooLong
                         ) {
                             Task {
-                                let ok = await controller.captureIdea(title: title, summary: notes)
+                                let ok = await controller.captureIdea(
+                                    title: title,
+                                    summary: notes,
+                                    workspace: workspace
+                                )
                                 if ok {
                                     onDismiss()
                                 }
@@ -629,7 +732,8 @@ private struct PersonalPulsePreferencesSheet: View {
     @Environment(\.townColors) private var colors
     @Environment(\.townLanguage) private var language
 
-    @Bindable var controller: PersonalPulseController
+    let controller: PersonalPulseController
+    let workspace: WorkspaceLease
     let offline: Bool
     let onDismiss: () -> Void
 
@@ -645,6 +749,19 @@ private struct PersonalPulsePreferencesSheet: View {
 
     private var focusTooLong: Bool {
         focusCount > PersonalPulseValidation.focusPromptMaxCodePoints
+    }
+
+    private var controlsEnabled: Bool {
+        controller.curationLoaded && !controller.savingPreferences && !offline
+    }
+
+    private func hydrateIfLoaded() {
+        guard !hydrated, controller.curationLoaded, let cur = controller.curation else { return }
+        hydrated = true
+        focusPrompt = cur.focusPrompt
+        mutedTopics = cur.mutedTopics
+        autoNightly = cur.autoNightlyEnabled
+        morningHour = PersonalPulseValidation.clampMorningHour(cur.localMorningHour)
     }
 
     var body: some View {
@@ -663,6 +780,31 @@ private struct PersonalPulsePreferencesSheet: View {
                         )
                     }
 
+                    if !controller.curationLoaded {
+                        if controller.curationLoading {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text(TownL10n.string("pulse_prefs_loading", language: language))
+                                    .font(TownTypography.meta)
+                                    .foregroundStyle(colors.inkSecondary)
+                            }
+                            .padding(.vertical, 6)
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                TownNoticeBanner(
+                                    message: controller.curationLoadErrorMessage
+                                        ?? TownL10n.string("pulse_prefs_load_failed", language: language),
+                                    isError: true
+                                )
+                                TownSecondaryButton(
+                                    label: TownL10n.string("pulse_retry", language: language)
+                                ) {
+                                    Task { await controller.reloadPreferences(workspace: workspace) }
+                                }
+                            }
+                        }
+                    }
+
                     if let err = controller.prefsErrorMessage, !err.isEmpty {
                         TownNoticeBanner(message: err, isError: true)
                     }
@@ -676,13 +818,13 @@ private struct PersonalPulsePreferencesSheet: View {
                             Text(TownL10n.format("pulse_prefs_focus_counter", language: language, Int64(focusCount)))
                                 .font(TownTypography.badge)
                                 .monospacedDigit()
-                                .foregroundStyle(focusTooLong ? colors.danger : colors.inkSubtle)
+                                .foregroundStyle(focusTooLong ? colors.danger : colors.inkSecondary)
                         }
                         TownLabeledTextField(
                             placeholder: TownL10n.string("pulse_prefs_focus_placeholder", language: language),
                             text: $focusPrompt,
                             autocapitalization: .sentences,
-                            enabled: !controller.savingPreferences && !offline
+                            enabled: controlsEnabled
                         )
                     }
 
@@ -698,7 +840,7 @@ private struct PersonalPulsePreferencesSheet: View {
                             }
                         }
                         .tint(colors.switchTint)
-                        .disabled(controller.savingPreferences || offline)
+                        .disabled(!controlsEnabled)
                     }
                     .padding(12)
                     .background(
@@ -732,7 +874,8 @@ private struct PersonalPulsePreferencesSheet: View {
                                             )
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(!autoNightly || controller.savingPreferences || offline)
+                                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                                    .disabled(!autoNightly || !controlsEnabled)
                                 }
                             }
                         }
@@ -759,7 +902,7 @@ private struct PersonalPulsePreferencesSheet: View {
                                         TownCompactButton(
                                             label: TownL10n.string("pulse_prefs_unmute_action", language: language),
                                             leadingIcon: .townClose,
-                                            enabled: !controller.savingPreferences && !offline
+                                            enabled: controlsEnabled
                                         ) {
                                             mutedTopics.removeAll { $0 == topic }
                                         }
@@ -790,14 +933,15 @@ private struct PersonalPulsePreferencesSheet: View {
                         TownPrimaryButton(
                             label: TownL10n.string("pulse_prefs_save", language: language),
                             loading: controller.savingPreferences,
-                            enabled: !offline && !focusTooLong
+                            enabled: controller.curationLoaded && !offline && !focusTooLong
                         ) {
                             Task {
                                 let ok = await controller.savePreferences(
                                     focusPrompt: focusPrompt,
                                     mutedTopics: mutedTopics,
                                     autoNightlyEnabled: autoNightly,
-                                    localMorningHour: morningHour
+                                    localMorningHour: morningHour,
+                                    workspace: workspace
                                 )
                                 if ok {
                                     onDismiss()
@@ -812,13 +956,18 @@ private struct PersonalPulsePreferencesSheet: View {
             .navigationTitle(TownL10n.string("pulse_prefs_title", language: language))
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                if !hydrated {
-                    hydrated = true
-                    let cur = controller.curation ?? PersonalPulseCurationDTO()
-                    focusPrompt = cur.focusPrompt
-                    mutedTopics = cur.mutedTopics
-                    autoNightly = cur.autoNightlyEnabled
-                    morningHour = PersonalPulseValidation.clampMorningHour(cur.localMorningHour)
+                hydrateIfLoaded()
+            }
+            .onChange(of: controller.curationLoaded) { _, _ in
+                hydrateIfLoaded()
+            }
+            .onChange(of: controller.curation) { _, _ in
+                hydrateIfLoaded()
+            }
+            .task {
+                if !controller.curationLoaded && !controller.curationLoading {
+                    await controller.reloadPreferences(workspace: workspace)
+                    hydrateIfLoaded()
                 }
             }
         }

@@ -77,6 +77,7 @@ public actor MockCoreBridge: CoreBridgeClient {
     private var dispatches = 0
     private var snapshots = 0
     private var dispatchedHistory: [(type: String, payload: JSONValue?)] = []
+    private var dispatchedWorkspaceHistory: [(type: String, payload: JSONValue?, scope: String?, generation: UInt64?)] = []
 
     public var prefs = AppPreferencesDTO()
     public var simulateNativeActive = false
@@ -170,6 +171,9 @@ public actor MockCoreBridge: CoreBridgeClient {
         updatedAt: "2026-12-29T06:00:00Z"
     )
     public var personalPulseIdeas: [PersonalIdeaDTO] = []
+    public var mockPulseCurationLoadFails: Bool = false
+    public var mockPulseSaveToPocketFails: Bool = false
+    public var mockPulseGeneratingRemaining: Int = 0
 
     public init(
         hosts: [HostProfileDTO] = [
@@ -317,6 +321,31 @@ public actor MockCoreBridge: CoreBridgeClient {
         dispatchedHistory.map(\.type)
     }
 
+    public func recordedWorkspaceDispatches() -> [(type: String, payload: JSONValue?, scope: String?, generation: UInt64?)] {
+        dispatchedWorkspaceHistory
+    }
+
+    public func setPulseMockOptions(
+        curationLoadFails: Bool? = nil,
+        saveToPocketFails: Bool? = nil,
+        generatingRemaining: Int? = nil,
+        curationTimezone: String? = nil
+    ) {
+        if let curationLoadFails { mockPulseCurationLoadFails = curationLoadFails }
+        if let saveToPocketFails { mockPulseSaveToPocketFails = saveToPocketFails }
+        if let generatingRemaining { mockPulseGeneratingRemaining = generatingRemaining }
+        if let curationTimezone {
+            personalPulseCuration = PersonalPulseCurationDTO(
+                focusPrompt: personalPulseCuration.focusPrompt,
+                mutedTopics: personalPulseCuration.mutedTopics,
+                autoNightlyEnabled: personalPulseCuration.autoNightlyEnabled,
+                localMorningHour: personalPulseCuration.localMorningHour,
+                timezone: curationTimezone,
+                updatedAt: personalPulseCuration.updatedAt
+            )
+        }
+    }
+
     public func start(config: StartConfigDTO) async throws {
         running = true
         demoMode = config.demoMode
@@ -360,6 +389,19 @@ public actor MockCoreBridge: CoreBridgeClient {
             payload: payload,
             orderedPayload: payload.map(OrderedJSONValue.fromJSONValue),
             id: id
+        )
+    }
+
+    public func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        guard workspace.isCurrent else {
+            return ActionResponseDTO(ok: false, rev: rev, code: "WORKSPACE_CHANGED", message: "workspace changed")
+        }
+        dispatchedWorkspaceHistory.append((type: type, payload: payload, scope: workspace.scope, generation: workspace.generation))
+        return await dispatchInternal(
+            type: type,
+            payload: payload,
+            orderedPayload: payload.map(OrderedJSONValue.fromJSONValue),
+            id: nil
         )
     }
 
@@ -871,13 +913,32 @@ public actor MockCoreBridge: CoreBridgeClient {
         case "pulse.brief.get":
             let category = payload?.objectValue?["category"]?.stringValue ?? "all"
             let includeHidden = payload?.objectValue?["include_hidden"]?.boolValue ?? false
+            var hiddenCount = 0
             let filtered = personalPulseMoments.filter { item in
                 let catOK = category.isEmpty || category == "all" || item.category == category
+                guard catOK else { return false }
                 let hidden = item.muted || !item.snoozedUntil.isEmpty
-                return catOK && (includeHidden || !hidden)
+                if hidden && !includeHidden {
+                    hiddenCount += 1
+                    return false
+                }
+                return true
             }
-            let hiddenCount = personalPulseMoments.filter { $0.muted || !$0.snoozedUntil.isEmpty }.count
+            let filteredOverflow = personalPulseOverflowMoments.filter { item in
+                let catOK = category.isEmpty || category == "all" || item.category == category
+                guard catOK else { return false }
+                let hidden = item.muted || !item.snoozedUntil.isEmpty
+                if hidden && !includeHidden {
+                    hiddenCount += 1
+                    return false
+                }
+                return true
+            }
             let newCount = filtered.filter(\.isNew).count
+            let isGenerating = mockPulseGeneratingRemaining > 0
+            if mockPulseGeneratingRemaining > 0 {
+                mockPulseGeneratingRemaining -= 1
+            }
             let edition = PersonalMomentsEditionResponseDTO(
                 editionSlot: "morning",
                 referenceDay: "2026-12-29",
@@ -901,10 +962,16 @@ public actor MockCoreBridge: CoreBridgeClient {
                     "Mobile gateway allowlist and Go CoreBridge checks are green.",
                     "Design sync distilled 2 UX polish notes for Today's Brief.",
                 ],
+                generating: isGenerating,
                 curatedCount: filtered.count,
-                overflowMoments: personalPulseOverflowMoments
+                overflowMoments: filteredOverflow
             )
-            let dto = PersonalPulseBriefDTO(edition: edition, curation: personalPulseCuration, demo: demoMode)
+            let dto = PersonalPulseBriefDTO(
+                edition: edition,
+                curation: mockPulseCurationLoadFails ? nil : personalPulseCuration,
+                curationLoaded: !mockPulseCurationLoadFails,
+                demo: demoMode
+            )
             return ActionResponseDTO(id: id, ok: true, rev: rev, data: try? JSONValue.from(dto))
         case "pulse.brief.markSeen":
             let nowStr = ISO8601DateFormatter().string(from: Date())
@@ -947,7 +1014,7 @@ public actor MockCoreBridge: CoreBridgeClient {
                 ? ISO8601DateFormatter().string(from: now.addingTimeInterval(TimeInterval(max(1, snoozeHours) * 3600)))
                 : ""
             let muted = action == "stay_silent"
-            let savedPocket = action == "keep_note"
+            let savedPocket = action == "keep_note" && !mockPulseSaveToPocketFails
             let updateList: ([PersonalMomentItemDTO]) -> [PersonalMomentItemDTO] = { items in
                 items.map { item in
                     guard item.key == key else { return item }

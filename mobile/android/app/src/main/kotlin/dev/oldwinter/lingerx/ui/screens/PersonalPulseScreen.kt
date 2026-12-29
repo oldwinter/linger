@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -48,6 +49,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -113,6 +115,13 @@ fun PersonalPulseScreen(
 
     val mutationsDisabled = !isOnline && !isDemoMode
 
+    DisposableEffect(controller) {
+        controller.setScreenVisible(true)
+        onDispose {
+            controller.setScreenVisible(false)
+        }
+    }
+
     LaunchedEffect(controller) {
         if (!state.loaded && !state.loading) {
             controller.loadBrief(refresh = false)
@@ -143,7 +152,7 @@ fun PersonalPulseScreen(
                 },
                 onRefresh = {
                     haptics?.tick()
-                    controller.loadBrief(refresh = true)
+                    controller.loadBrief(refresh = state.edition?.generating != true)
                 },
                 onOpenPreferences = {
                     haptics?.tick()
@@ -169,6 +178,11 @@ fun PersonalPulseScreen(
                         haptics?.confirm()
                         controller.undoLastFeedback()
                     },
+                    onOpenPreferences = {
+                        haptics?.tick()
+                        controller.dismissPrefsError()
+                        activeSheet = PersonalPulseSheet.Preferences
+                    },
                     onDismiss = {
                         haptics?.tick()
                         controller.dismissUndoBanner()
@@ -189,7 +203,7 @@ fun PersonalPulseScreen(
 
             PullToRefreshBox(
                 isRefreshing = state.loading && state.loaded,
-                onRefresh = { controller.loadBrief(refresh = true) },
+                onRefresh = { controller.loadBrief(refresh = state.edition?.generating != true) },
                 state = pullState,
                 modifier = Modifier
                     .weight(1f)
@@ -267,10 +281,14 @@ fun PersonalPulseScreen(
         )
 
         PersonalPulseSheet.Preferences -> BriefPreferencesSheet(
-            curation = state.curation ?: PersonalPulseCurationDto(),
+            curation = state.curation,
+            curationLoaded = state.curationLoaded,
+            curationLoading = state.curationLoading,
+            curationLoadErrorRes = state.curationLoadErrorRes,
             saving = state.savingPreferences,
             offline = mutationsDisabled,
             errorRes = state.prefsErrorRes,
+            onRetryLoad = { controller.reloadPreferences() },
             onDismiss = {
                 controller.dismissPrefsError()
                 activeSheet = null
@@ -342,11 +360,24 @@ private fun PulseHeaderBar(
             contentDescription = stringResource(R.string.pulse_quick_idea_a11y),
             onClick = onQuickIdea,
         )
-        TownCompactIconButton(
-            iconRes = R.drawable.ic_town_refresh,
-            contentDescription = stringResource(R.string.pulse_refresh_a11y),
-            onClick = onRefresh,
-        )
+        if (edition?.generating == true) {
+            Box(
+                modifier = Modifier.size(TownTheme.spacing.touchTarget),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = colors.inkMuted,
+                )
+            }
+        } else {
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_refresh,
+                contentDescription = stringResource(R.string.pulse_refresh_a11y),
+                onClick = onRefresh,
+            )
+        }
         TownCompactIconButton(
             iconRes = R.drawable.ic_town_settings,
             contentDescription = stringResource(R.string.pulse_preferences_a11y),
@@ -378,10 +409,12 @@ private fun PulseCategoryFilterBar(
             PersonalPulseCategoryFilter.REFLECTIONS to R.string.pulse_filter_notes,
         )
         filters.forEach { (filter, labelRes) ->
+            val isSelected = selected == filter
             TownFilterChip(
                 label = stringResource(labelRes),
-                selected = selected == filter,
+                selected = isSelected,
                 onClick = { onSelect(filter) },
+                modifier = Modifier.semantics { this.selected = isSelected },
             )
         }
     }
@@ -392,14 +425,19 @@ private fun PulseUndoBannerRow(
     banner: PersonalPulseUndoBanner,
     undoing: Boolean,
     onUndo: () -> Unit,
+    onOpenPreferences: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val actionLabel = when {
+        banner.canUndo -> if (undoing) null else stringResource(R.string.pulse_action_undo)
+        else -> stringResource(R.string.pulse_action_preferences)
+    }
     TownNoticeBanner(
         message = stringResource(banner.messageRes),
         isError = false,
         isWarning = false,
-        actionLabel = if (undoing) null else stringResource(R.string.pulse_action_undo),
-        onAction = onUndo,
+        actionLabel = actionLabel,
+        onAction = if (banner.canUndo) onUndo else onOpenPreferences,
         onDismiss = onDismiss,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
     )
@@ -798,7 +836,9 @@ private fun QuickIdeaCaptureSheet(
     var title by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
     val titleCount = PersonalPulseValidation.countCodePoints(title.trim())
-    val tooLong = titleCount > PersonalPulseValidation.IDEA_TITLE_MAX_CODE_POINTS
+    val titleTooLong = titleCount > PersonalPulseValidation.IDEA_TITLE_MAX_CODE_POINTS
+    val notesCount = PersonalPulseValidation.countCodePoints(notes.trim())
+    val notesTooLong = notesCount > PersonalPulseValidation.IDEA_SUMMARY_MAX_CODE_POINTS
 
     TownModalSheet(
         onDismissRequest = onDismiss,
@@ -814,30 +854,70 @@ private fun QuickIdeaCaptureSheet(
                     isWarning = true,
                 )
             }
-            if (errorRes != null) {
+            val effectiveErr = when {
+                titleTooLong -> R.string.pulse_idea_title_too_long
+                notesTooLong -> R.string.pulse_idea_notes_too_long
+                else -> errorRes
+            }
+            if (effectiveErr != null) {
                 TownNoticeBanner(
-                    message = stringResource(errorRes),
+                    message = stringResource(effectiveErr),
                     isError = true,
                 )
             }
-            TownTextField(
-                value = title,
-                onValueChange = { title = it },
-                label = stringResource(R.string.pulse_idea_title_label),
-                placeholder = stringResource(R.string.pulse_idea_title_placeholder),
-                singleLine = true,
-                enabled = !saving && !offline,
-                isError = tooLong,
-            )
-            TownTextField(
-                value = notes,
-                onValueChange = { notes = it },
-                label = stringResource(R.string.pulse_idea_notes_label),
-                placeholder = stringResource(R.string.pulse_idea_notes_placeholder),
-                singleLine = false,
-                maxLines = 4,
-                enabled = !saving && !offline,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.pulse_idea_title_label),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                    )
+                    Text(
+                        text = stringResource(R.string.pulse_idea_title_counter, titleCount),
+                        style = TownTheme.typography.badge.tabular(),
+                        color = if (titleTooLong) colors.danger else colors.inkSecondary,
+                    )
+                }
+                TownTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    placeholder = stringResource(R.string.pulse_idea_title_placeholder),
+                    singleLine = true,
+                    enabled = !saving && !offline,
+                    isError = titleTooLong,
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.pulse_idea_notes_label),
+                        style = TownTheme.typography.eyebrow,
+                        color = colors.inkMuted,
+                    )
+                    Text(
+                        text = stringResource(R.string.pulse_idea_notes_counter, notesCount),
+                        style = TownTheme.typography.badge.tabular(),
+                        color = if (notesTooLong) colors.danger else colors.inkSecondary,
+                    )
+                }
+                TownTextField(
+                    value = notes,
+                    onValueChange = { notes = it },
+                    placeholder = stringResource(R.string.pulse_idea_notes_placeholder),
+                    singleLine = false,
+                    maxLines = 4,
+                    enabled = !saving && !offline,
+                    isError = notesTooLong,
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -853,7 +933,7 @@ private fun QuickIdeaCaptureSheet(
                 TownPrimaryButton(
                     label = stringResource(R.string.pulse_idea_save),
                     loading = saving,
-                    enabled = !offline && title.trim().isNotEmpty() && !tooLong,
+                    enabled = !offline && title.trim().isNotEmpty() && !titleTooLong && !notesTooLong,
                     onClick = { onSave(title, notes) },
                     modifier = Modifier
                         .weight(1f)
@@ -868,22 +948,35 @@ private fun QuickIdeaCaptureSheet(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun BriefPreferencesSheet(
-    curation: PersonalPulseCurationDto,
+    curation: PersonalPulseCurationDto?,
+    curationLoaded: Boolean,
+    curationLoading: Boolean,
+    curationLoadErrorRes: Int?,
     saving: Boolean,
     offline: Boolean,
     errorRes: Int?,
+    onRetryLoad: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (focusPrompt: String, mutedTopics: List<String>, autoNightly: Boolean, morningHour: Int) -> Unit,
 ) {
     val colors = TownTheme.colors
-    var focusPrompt by remember(curation) { mutableStateOf(curation.focusPrompt) }
-    var autoNightly by remember(curation) { mutableStateOf(curation.autoNightlyEnabled) }
-    var morningHour by remember(curation) { mutableIntStateOf(PersonalPulseValidation.clampMorningHour(curation.localMorningHour)) }
-    val mutedTopics = remember(curation) {
-        mutableStateListOf<String>().apply { addAll(curation.mutedTopics) }
+    var focusPrompt by remember(curation, curationLoaded) { mutableStateOf(curation?.focusPrompt.orEmpty()) }
+    var autoNightly by remember(curation, curationLoaded) { mutableStateOf(curation?.autoNightlyEnabled ?: true) }
+    var morningHour by remember(curation, curationLoaded) {
+        mutableIntStateOf(PersonalPulseValidation.clampMorningHour(curation?.localMorningHour ?: PersonalPulseValidation.DEFAULT_MORNING_HOUR))
+    }
+    val mutedTopics = remember(curation, curationLoaded) {
+        mutableStateListOf<String>().apply { addAll(curation?.mutedTopics.orEmpty()) }
     }
     val focusCount = PersonalPulseValidation.countCodePoints(focusPrompt.trim())
     val focusTooLong = focusCount > PersonalPulseValidation.FOCUS_PROMPT_MAX_CODE_POINTS
+    val controlsEnabled = curationLoaded && !saving && !offline
+
+    LaunchedEffect(curationLoaded) {
+        if (!curationLoaded && !curationLoading) {
+            onRetryLoad()
+        }
+    }
 
     TownModalSheet(
         onDismissRequest = onDismiss,
@@ -898,6 +991,35 @@ private fun BriefPreferencesSheet(
                     isError = false,
                     isWarning = true,
                 )
+            }
+            if (!curationLoaded) {
+                if (curationLoading) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.ink,
+                        )
+                        Text(
+                            text = stringResource(R.string.pulse_prefs_loading),
+                            style = TownTheme.typography.meta,
+                            color = colors.inkSecondary,
+                        )
+                    }
+                } else {
+                    TownNoticeBanner(
+                        message = stringResource(curationLoadErrorRes ?: R.string.pulse_prefs_load_failed),
+                        isError = true,
+                        actionLabel = stringResource(R.string.pulse_retry),
+                        onAction = onRetryLoad,
+                    )
+                }
             }
             if (errorRes != null) {
                 TownNoticeBanner(
@@ -920,7 +1042,7 @@ private fun BriefPreferencesSheet(
                     Text(
                         text = stringResource(R.string.pulse_prefs_focus_counter, focusCount),
                         style = TownTheme.typography.badge.tabular(),
-                        color = if (focusTooLong) colors.danger else colors.inkSubtle,
+                        color = if (focusTooLong) colors.danger else colors.inkSecondary,
                     )
                 }
                 TownTextField(
@@ -929,7 +1051,7 @@ private fun BriefPreferencesSheet(
                     placeholder = stringResource(R.string.pulse_prefs_focus_placeholder),
                     singleLine = false,
                     maxLines = 3,
-                    enabled = !saving && !offline,
+                    enabled = controlsEnabled,
                     isError = focusTooLong,
                 )
             }
@@ -958,7 +1080,7 @@ private fun BriefPreferencesSheet(
                 Switch(
                     checked = autoNightly,
                     onCheckedChange = { autoNightly = it },
-                    enabled = !saving && !offline,
+                    enabled = controlsEnabled,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = colors.onPrimary,
                         checkedTrackColor = colors.ink,
@@ -982,11 +1104,13 @@ private fun BriefPreferencesSheet(
                         (MorningHourChoices + morningHour).distinct().sorted()
                     }
                     choices.forEach { hour ->
+                        val isHourSelected = morningHour == hour
                         TownFilterChip(
                             label = PersonalPulseValidation.formatMorningHour(hour),
-                            selected = morningHour == hour,
-                            enabled = autoNightly && !saving && !offline,
+                            selected = isHourSelected,
+                            enabled = autoNightly && controlsEnabled,
                             onClick = { morningHour = hour },
+                            modifier = Modifier.semantics { this.selected = isHourSelected },
                         )
                     }
                 }
@@ -1018,7 +1142,7 @@ private fun BriefPreferencesSheet(
                                     .background(colors.muted)
                                     .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
                                     .semantics { contentDescription = unmuteA11y }
-                                    .clickable(enabled = !saving && !offline, role = Role.Button) {
+                                    .clickable(enabled = controlsEnabled, role = Role.Button) {
                                         mutedTopics.remove(topic)
                                     }
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1064,7 +1188,7 @@ private fun BriefPreferencesSheet(
                 TownPrimaryButton(
                     label = stringResource(R.string.pulse_prefs_save),
                     loading = saving,
-                    enabled = !offline && !focusTooLong,
+                    enabled = curationLoaded && !offline && !focusTooLong,
                     onClick = { onSave(focusPrompt, mutedTopics.toList(), autoNightly, morningHour) },
                     modifier = Modifier
                         .weight(1f)

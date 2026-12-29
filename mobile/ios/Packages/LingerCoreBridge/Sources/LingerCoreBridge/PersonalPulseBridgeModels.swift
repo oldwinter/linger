@@ -669,21 +669,25 @@ public struct PersonalIdeaDTO: Codable, Sendable, Equatable, Identifiable {
 public struct PersonalPulseBriefDTO: Codable, Sendable, Equatable {
     public let edition: PersonalMomentsEditionResponseDTO
     public let curation: PersonalPulseCurationDTO?
+    public let curationLoaded: Bool
     public let demo: Bool
 
     enum CodingKeys: String, CodingKey {
         case edition
         case curation
+        case curationLoaded = "curation_loaded"
         case demo
     }
 
     public init(
         edition: PersonalMomentsEditionResponseDTO = PersonalMomentsEditionResponseDTO(),
         curation: PersonalPulseCurationDTO? = nil,
+        curationLoaded: Bool = false,
         demo: Bool = false
     ) {
         self.edition = edition
         self.curation = curation
+        self.curationLoaded = curationLoaded
         self.demo = demo
     }
 
@@ -691,6 +695,7 @@ public struct PersonalPulseBriefDTO: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.edition = (try? c.decodeIfPresent(PersonalMomentsEditionResponseDTO.self, forKey: .edition)) ?? PersonalMomentsEditionResponseDTO()
         self.curation = try? c.decodeIfPresent(PersonalPulseCurationDTO.self, forKey: .curation)
+        self.curationLoaded = (try? c.decodeIfPresent(Bool.self, forKey: .curationLoaded)) ?? false
         self.demo = (try? c.decodeIfPresent(Bool.self, forKey: .demo)) ?? false
     }
 }

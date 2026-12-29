@@ -162,6 +162,7 @@ data class PersonalIdeaDto(
 data class PersonalPulseBriefDto(
     val edition: PersonalMomentsEditionResponseDto = PersonalMomentsEditionResponseDto(),
     val curation: PersonalPulseCurationDto? = null,
+    @SerialName("curation_loaded") val curationLoaded: Boolean = false,
     val demo: Boolean = false,
 )
 
@@ -211,6 +212,8 @@ data class PersonalPulseUndoBanner(
     val action: PersonalPulseFeedbackKind,
     val fromOverflow: Boolean = false,
     @param:StringRes val messageRes: Int,
+    val canUndo: Boolean = true,
+    val token: Long = 0L,
 )
 
 data class PersonalPulseUiState(
@@ -221,6 +224,9 @@ data class PersonalPulseUiState(
     val category: PersonalPulseCategoryFilter = PersonalPulseCategoryFilter.ALL,
     val edition: PersonalMomentsEditionResponseDto? = null,
     val curation: PersonalPulseCurationDto? = null,
+    val curationLoaded: Boolean = false,
+    val curationLoading: Boolean = false,
+    @param:StringRes val curationLoadErrorRes: Int? = null,
     val pendingFeedbackKeys: Set<String> = emptySet(),
     val acknowledgedKeys: Set<String> = emptySet(),
     val savedPocketKeys: Set<String> = emptySet(),
@@ -242,6 +248,9 @@ object PersonalPulseValidation {
     const val SNOOZE_HOURS_DEFAULT = 8
 
     fun countCodePoints(text: String): Int = text.codePointCount(0, text.length)
+
+    fun matchesCategory(moment: PersonalMomentItemDto, filter: PersonalPulseCategoryFilter): Boolean =
+        filter == PersonalPulseCategoryFilter.ALL || moment.category == filter.wireValue
 
     fun clampMorningHour(hour: Int): Int = hour.coerceIn(0, 23)
 

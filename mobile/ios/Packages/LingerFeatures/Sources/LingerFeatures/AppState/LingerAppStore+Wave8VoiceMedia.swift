@@ -210,7 +210,8 @@ extension LingerAppStore {
         if moreNavigationPath.last != .personalPulse {
             moreNavigationPath.append(.personalPulse)
         }
-        Task { await personalPulseController.loadBrief(refresh: false) }
+        let workspace = currentWorkspace
+        Task { await personalPulseController.loadBrief(refresh: false, workspace: workspace) }
     }
 
     /// Pins a chat message directly as a Graphite live card in the Pinned Cards wall (PR #543).

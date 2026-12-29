@@ -5,8 +5,212 @@ import LingerDomain
 import LingerFeatures
 import XCTest
 
+/// Deterministic controllable bridge spy for verifying P1-1 workspace-stamped dispatches,
+/// P2-2/P2-3 concurrent feedback interleaving, and P2-4 re-entrancy guards under Swift 6.
+private actor PulseTestBridge: CoreBridgeClient {
+    struct RecordedCall: Sendable {
+        let type: String
+        let payload: JSONValue?
+        let stamped: Bool
+        let scope: String?
+        let generation: UInt64?
+    }
+
+    var calls: [RecordedCall] = []
+    var failFeedbackKeys: Set<String> = []
+    var holdNextDispatchesCount: Int = 0
+    private var heldContinuations: [CheckedContinuation<Void, Never>] = []
+    var moments: [PersonalMomentItemDTO]
+    var curation: PersonalPulseCurationDTO
+    var curationLoadFails: Bool = false
+    var saveToPocketFails: Bool = false
+    var generatingRemaining: Int = 0
+    var ideaCounter: Int = 0
+
+    init(
+        moments: [PersonalMomentItemDTO] = [
+            PersonalMomentItemDTO(
+                key: "mom_a",
+                category: "goal_proof",
+                kind: "checkpoint_ready",
+                title: "Release checkpoint ready",
+                summary: "CoreBridge checks passed.",
+                timestamp: "2026-12-29T06:40:00Z",
+                sourceLabel: "Goal progress",
+                isNew: true,
+                topicSignature: "release-checkpoint"
+            ),
+            PersonalMomentItemDTO(
+                key: "mom_b",
+                category: "reflections",
+                kind: "meeting_digest",
+                title: "Design review notes",
+                summary: "Keep mute copy honest.",
+                timestamp: "2026-12-29T06:00:00Z",
+                sourceLabel: "Meeting notes",
+                topicSignature: "design-review"
+            ),
+        ],
+        curation: PersonalPulseCurationDTO = PersonalPulseCurationDTO(
+            focusPrompt: "Watch mobile blockers",
+            mutedTopics: ["Daily dependency bumps", "Newsletters"],
+            autoNightlyEnabled: true,
+            localMorningHour: 8,
+            timezone: "America/New_York",
+            updatedAt: "2026-12-29T06:00:00Z"
+        )
+    ) {
+        self.moments = moments
+        self.curation = curation
+    }
+
+    func setOptions(
+        failFeedbackKeys: Set<String>? = nil,
+        holdNextDispatchesCount: Int? = nil,
+        curationLoadFails: Bool? = nil,
+        saveToPocketFails: Bool? = nil,
+        generatingRemaining: Int? = nil
+    ) {
+        if let failFeedbackKeys { self.failFeedbackKeys = failFeedbackKeys }
+        if let holdNextDispatchesCount { self.holdNextDispatchesCount = holdNextDispatchesCount }
+        if let curationLoadFails { self.curationLoadFails = curationLoadFails }
+        if let saveToPocketFails { self.saveToPocketFails = saveToPocketFails }
+        if let generatingRemaining { self.generatingRemaining = generatingRemaining }
+    }
+
+    func releaseNextHeld() {
+        guard !heldContinuations.isEmpty else { return }
+        let cont = heldContinuations.removeFirst()
+        cont.resume()
+    }
+
+    func releaseAllHeld() {
+        let all = heldContinuations
+        heldContinuations.removeAll()
+        for c in all { c.resume() }
+    }
+
+    func heldCount() -> Int { heldContinuations.count }
+    func recordedCalls() -> [RecordedCall] { calls }
+
+    func start(config: StartConfigDTO) async throws {}
+    func stop() async -> Int32 { 0 }
+    func diagnostics() async -> CoreBridgeDiagnostics { CoreBridgeDiagnostics(isNativeActive: true, isRunning: true) }
+    func eventStream() async -> AsyncStream<EventEnvelopeDTO> { AsyncStream { $0.finish() } }
+    func snapshot(scopes: [String], roomId: String?, runId: String?, sinceRev: UInt64) async -> SnapshotResponseDTO {
+        SnapshotResponseDTO(ok: true, rev: 1)
+    }
+    func snapshot(scopes: [String], roomId: String?, workspace: WorkspaceLease) async -> SnapshotResponseDTO {
+        SnapshotResponseDTO(ok: true, rev: 1)
+    }
+
+    func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
+        calls.append(RecordedCall(type: type, payload: payload, stamped: false, scope: nil, generation: nil))
+        return ActionResponseDTO(ok: false, code: "UNSTAMPED_FORBIDDEN", message: "unstamped dispatch forbidden")
+    }
+
+    func dispatch(type: String, payload: JSONValue?, workspace: WorkspaceLease) async -> ActionResponseDTO {
+        guard workspace.isCurrent else {
+            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
+        }
+        calls.append(
+            RecordedCall(
+                type: type,
+                payload: payload,
+                stamped: true,
+                scope: workspace.scope,
+                generation: workspace.generation
+            )
+        )
+        if holdNextDispatchesCount > 0 {
+            holdNextDispatchesCount -= 1
+            await withCheckedContinuation { cont in
+                heldContinuations.append(cont)
+            }
+        }
+        guard workspace.isCurrent else {
+            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
+        }
+        return respond(type: type, payload: payload)
+    }
+
+    private func respond(type: String, payload: JSONValue?) -> ActionResponseDTO {
+        switch type {
+        case "pulse.brief.get":
+            let cat = payload?.objectValue?["category"]?.stringValue ?? "all"
+            let filtered = moments.filter { item in
+                (cat.isEmpty || cat == "all" || item.category == cat) && !item.muted && item.snoozedUntil.isEmpty
+            }
+            let isGen = generatingRemaining > 0
+            if generatingRemaining > 0 { generatingRemaining -= 1 }
+            let ed = PersonalMomentsEditionResponseDTO(
+                editionSlot: "morning",
+                referenceDay: "2026-12-29",
+                generatedAt: "2026-12-29T07:00:00Z",
+                headline: "Today's Brief",
+                moments: filtered,
+                generating: isGen,
+                curatedCount: filtered.count
+            )
+            let dto = PersonalPulseBriefDTO(
+                edition: ed,
+                curation: curationLoadFails ? nil : curation,
+                curationLoaded: !curationLoadFails,
+                demo: false
+            )
+            return ActionResponseDTO(ok: true, rev: 1, data: try? JSONValue.from(dto))
+        case "pulse.brief.markSeen":
+            let dto = PersonalPulseSeenDTO(lastSeenAt: "2026-12-29T07:05:00Z", demo: false)
+            return ActionResponseDTO(ok: true, rev: 1, data: try? JSONValue.from(dto))
+        case "pulse.moment.feedback":
+            let key = payload?.objectValue?["moment_key"]?.stringValue ?? ""
+            let action = payload?.objectValue?["action"]?.stringValue ?? ""
+            if failFeedbackKeys.contains(key) {
+                return ActionResponseDTO(ok: false, rev: 1, code: "ACTION_FAILED", message: "transient failure")
+            }
+            let res = PersonalMomentFeedbackResponseDTO(
+                momentKey: key,
+                action: action,
+                snoozedUntil: action == "follow_up_later" ? "2026-12-29T15:00:00Z" : "",
+                muted: action == "stay_silent",
+                savedToPocketNote: action == "keep_note" && !saveToPocketFails,
+                updatedAt: "2026-12-29T07:06:00Z"
+            )
+            return ActionResponseDTO(ok: true, rev: 1, data: try? JSONValue.from(PersonalPulseFeedbackResultDTO(result: res, demo: false)))
+        case "pulse.preferences.get":
+            if curationLoadFails {
+                return ActionResponseDTO(ok: false, rev: 1, code: "ACTION_FAILED", message: "curation unavailable")
+            }
+            return ActionResponseDTO(ok: true, rev: 1, data: try? JSONValue.from(PersonalPulsePreferencesDTO(curation: curation, demo: false)))
+        case "pulse.preferences.update":
+            let focus = payload?.objectValue?["focus_prompt"]?.stringValue ?? curation.focusPrompt
+            let muted = payload?.objectValue?["muted_topics"]?.arrayValue?.compactMap(\.stringValue) ?? curation.mutedTopics
+            let nightly = payload?.objectValue?["auto_nightly_enabled"]?.boolValue ?? curation.autoNightlyEnabled
+            let hour = payload?.objectValue?["local_morning_hour"]?.intValue.map(Int.init) ?? curation.localMorningHour
+            let tz = payload?.objectValue?["timezone"]?.stringValue ?? curation.timezone
+            curation = PersonalPulseCurationDTO(
+                focusPrompt: focus,
+                mutedTopics: muted,
+                autoNightlyEnabled: nightly,
+                localMorningHour: hour,
+                timezone: tz,
+                updatedAt: "2026-12-29T07:10:00Z"
+            )
+            return ActionResponseDTO(ok: true, rev: 1, data: try? JSONValue.from(PersonalPulsePreferencesDTO(curation: curation, demo: false)))
+        case "pulse.idea.create":
+            ideaCounter += 1
+            let title = payload?.objectValue?["title"]?.stringValue ?? ""
+            let summary = payload?.objectValue?["summary"]?.stringValue ?? ""
+            let idea = PersonalIdeaDTO(id: "idea_\(ideaCounter)", title: title, summary: summary)
+            return ActionResponseDTO(ok: true, rev: 1, data: try? JSONValue.from(PersonalPulseIdeaResultDTO(idea: idea, demo: false)))
+        default:
+            return ActionResponseDTO(ok: false, code: "UNKNOWN")
+        }
+    }
+}
+
 final class PersonalPulseTests: XCTestCase {
-    func testValidationHelpersAndFailClosedErrorSanitization() {
+    func testValidationHelpersAndStructuredCodeOnlyErrorSanitization() {
         XCTAssertEqual(PersonalPulseValidation.clampMorningHour(-2), 0)
         XCTAssertEqual(PersonalPulseValidation.clampMorningHour(29), 23)
         XCTAssertEqual(PersonalPulseValidation.formatMorningHour(7), "07:00")
@@ -16,116 +220,270 @@ final class PersonalPulseTests: XCTestCase {
             ["Newsletters", "CI noise"]
         )
 
-        let leakyRaw = "Bearer lingertok_secret123 https://10.0.0.5:48210/v0/tenants/t1/personal-pulse/moments"
+        // P3-3: Strictly structured error codes (never raw prose).
         let safeFallback = PersonalPulseValidation.safeErrorMessage(
             code: "ACTION_FAILED",
-            rawMessage: leakyRaw,
             fallbackKey: "pulse_err_load",
             language: .en
         )
         XCTAssertEqual(safeFallback, TownL10n.string("pulse_err_load", language: .en))
-        XCTAssertFalse(safeFallback.contains("lingertok_secret123"))
-        XCTAssertFalse(safeFallback.contains("10.0.0.5"))
 
         let authMsg = PersonalPulseValidation.safeErrorMessage(
             code: "UNAUTHORIZED",
-            rawMessage: leakyRaw,
             fallbackKey: "pulse_err_load",
             language: .en
         )
         XCTAssertEqual(authMsg, TownL10n.string("offline_workspace_banner_detail_auth_required", language: .en))
+
+        let timeoutMsg = PersonalPulseValidation.safeErrorMessage(
+            code: "TIMEOUT",
+            fallbackKey: "pulse_err_load",
+            language: .en
+        )
+        XCTAssertEqual(timeoutMsg, TownL10n.string("offline_workspace_banner_detail_timeout", language: .en))
     }
 
     @MainActor
-    func testPersonalPulseControllerLoadFeedbackUndoIdeaAndPreferences() async throws {
-        let bridge = MockCoreBridge()
-        var isOffline = false
-        var toasts: [(String, Bool)] = []
+    func testP1WorkspaceStampedDispatchAndStaleLeaseCancellation() async throws {
+        let spy = PulseTestBridge()
+        let leaseA = try XCTUnwrap(WorkspaceLease(scope: "ws_alpha", generation: 7))
+        let leaseB = try XCTUnwrap(WorkspaceLease(scope: "ws_beta", generation: 8))
+        var activeLease: WorkspaceLease? = leaseA
+
         let ctrl = PersonalPulseController(
-            bridge: bridge,
+            bridge: spy,
+            workspaceProvider: { activeLease },
             isDemoMode: { false },
-            isOffline: { isOffline },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        await ctrl.loadBrief(refresh: false)
+        XCTAssertTrue(ctrl.loaded)
+        XCTAssertEqual(ctrl.edition?.moments.count, 2)
+
+        // Every dispatched pulse.* action MUST carry the exact WorkspaceLease stamp.
+        let calls = await spy.recordedCalls()
+        XCTAssertFalse(calls.isEmpty)
+        for call in calls {
+            XCTAssertTrue(call.stamped, "Action \(call.type) must use workspace-stamped dispatch")
+            XCTAssertEqual(call.scope, "ws_alpha")
+            XCTAssertEqual(call.generation, 7)
+        }
+
+        // Switching workspace invalidates leaseA and rejects any write attempted under stale leaseA.
+        leaseA.invalidate()
+        activeLease = leaseB
+        ctrl.reset()
+
+        let staleIdeaOK = await ctrl.captureIdea(title: "Stale write", summary: "", workspace: leaseA)
+        XCTAssertFalse(staleIdeaOK)
+        let afterCalls = await spy.recordedCalls()
+        XCTAssertFalse(afterCalls.contains(where: { $0.type == "pulse.idea.create" }))
+    }
+
+    @MainActor
+    func testP1UnloadedCurationBlocksSaveAndPreservesServerTimezoneAndMutes() async throws {
+        let spy = PulseTestBridge()
+        await spy.setOptions(curationLoadFails: true)
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_prefs", generation: 1))
+
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        // 1. Brief loads with curation_loaded=false -> savePreferences MUST block and dispatch zero updates.
+        await ctrl.loadBrief(refresh: false)
+        XCTAssertFalse(ctrl.curationLoaded)
+        XCTAssertNotNil(ctrl.curationLoadErrorMessage)
+
+        let blockedSave = await ctrl.savePreferences(
+            focusPrompt: "Would wipe mutes",
+            mutedTopics: [],
+            autoNightlyEnabled: false,
+            localMorningHour: 6
+        )
+        XCTAssertFalse(blockedSave)
+        XCTAssertEqual(ctrl.prefsErrorMessage, TownL10n.string("pulse_prefs_load_failed", language: .en))
+        let callsBeforeReload = await spy.recordedCalls()
+        XCTAssertFalse(callsBeforeReload.contains(where: { $0.type == "pulse.preferences.update" }))
+
+        // 2. Reload curation cleanly -> edit ONLY focusPrompt -> server timezone & mutes preserved!
+        await spy.setOptions(curationLoadFails: false)
+        await ctrl.reloadPreferences()
+        XCTAssertTrue(ctrl.curationLoaded)
+        XCTAssertEqual(ctrl.curation?.timezone, "America/New_York")
+
+        let savedOK = await ctrl.savePreferences(
+            focusPrompt: "Watch Wave 3 release milestones",
+            mutedTopics: ["Daily dependency bumps", "Newsletters"],
+            autoNightlyEnabled: true,
+            localMorningHour: 8
+        )
+        XCTAssertTrue(savedOK)
+        let updateCall = try XCTUnwrap(await spy.recordedCalls().last(where: { $0.type == "pulse.preferences.update" }))
+        XCTAssertNil(updateCall.payload?.objectValue?["timezone"], "Must never overwrite server timezone with device timezone")
+        XCTAssertNil(updateCall.payload?.objectValue?["muted_topics"], "Must not rewrite unchanged muted_topics")
+        XCTAssertEqual(ctrl.curation?.timezone, "America/New_York")
+        XCTAssertEqual(ctrl.curation?.mutedTopics, ["Daily dependency bumps", "Newsletters"])
+    }
+
+    @MainActor
+    func testP1HonestStaySilentNoticeAndP2PocketNoteFalseAndSnoozeUndo() async throws {
+        let spy = PulseTestBridge()
+        await spy.setOptions(saveToPocketFails: true)
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_fb", generation: 1))
+        var toasts: [(String, Bool)] = []
+
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
             languageProvider: { .en },
             onToast: { msg, isErr in toasts.append((msg, isErr)) }
         )
-
-        let scopeA = WorkIdentityScopeKey(
-            hostId: "host_a",
-            accountId: "acc_a",
-            tenantId: "ten_a",
-            actorId: "act_a",
-            demoMode: false,
-            nativeCoreActive: true
-        )
-        let scopeB = WorkIdentityScopeKey(
-            hostId: "host_b",
-            accountId: "acc_b",
-            tenantId: "ten_b",
-            actorId: "act_b",
-            demoMode: false,
-            nativeCoreActive: true
-        )
-        ctrl.syncScope(scopeA)
-
-        // 1. Load Today's Brief.
         await ctrl.loadBrief(refresh: false)
-        XCTAssertTrue(ctrl.loaded)
-        XCTAssertEqual(ctrl.edition?.moments.count, 3)
-        XCTAssertEqual(ctrl.curation?.mutedTopics.count, 2)
-
-        // 2. Save to Pocket Notes & Less like this (30-day cooldown) + Undo restore.
         let first = try XCTUnwrap(ctrl.edition?.moments.first)
-        await ctrl.submitFeedback(item: first, action: .saveToPocket)
-        XCTAssertTrue(ctrl.savedPocketKeys.contains(first.key))
 
-        await ctrl.submitFeedback(item: first, action: .lessLikeThis)
-        XCTAssertEqual(ctrl.edition?.moments.count, 2)
-        XCTAssertEqual(ctrl.undoBanner?.messageKey, "pulse_toast_muted_cooldown")
+        // P2-1: saved_to_pocket_note == false MUST NOT set savedPocketKeys or success toast!
+        await ctrl.submitFeedback(item: first, action: .saveToPocket)
+        XCTAssertFalse(ctrl.savedPocketKeys.contains(first.key))
+        XCTAssertFalse(toasts.contains(where: { $0.0 == TownL10n.string("pulse_toast_saved_pocket", language: .en) }))
+        XCTAssertTrue(toasts.contains(where: { $0.0 == TownL10n.string("pulse_err_save_pocket", language: .en) && $0.1 }))
+
+        // Snooze 8h IS undoable: commit shows canUndo=true banner, Undo sends acknowledge and restores.
+        await ctrl.submitFeedback(item: first, action: .snooze8h)
+        XCTAssertEqual(ctrl.edition?.moments.count, 1)
+        XCTAssertEqual(ctrl.undoBanner?.canUndo, true)
+        XCTAssertEqual(ctrl.undoBanner?.messageKey, "pulse_toast_snoozed")
 
         await ctrl.undoLastFeedback()
         XCTAssertNil(ctrl.undoBanner)
-        XCTAssertEqual(ctrl.edition?.moments.count, 3)
-        XCTAssertTrue(toasts.contains(where: { $0.0 == TownL10n.string("pulse_toast_undone", language: .en) && !$0.1 }))
+        XCTAssertEqual(ctrl.edition?.moments.count, 2)
 
-        // 3. Quick Idea Capture validation, offline guard, and happy path.
-        isOffline = true
-        let offlineIdeaOK = await ctrl.captureIdea(title: "Offline test", summary: "")
-        XCTAssertFalse(offlineIdeaOK)
-        XCTAssertEqual(ctrl.ideaErrorMessage, TownL10n.string("pulse_idea_offline_hint", language: .en))
+        // P1-3: stay_silent surfaces honest non-undoable 30-day mute notice; undoLastFeedback is a strict no-op.
+        let countBeforeMute = await spy.recordedCalls().count
+        await ctrl.submitFeedback(item: first, action: .lessLikeThis)
+        XCTAssertEqual(ctrl.edition?.moments.count, 1)
+        XCTAssertEqual(ctrl.undoBanner?.canUndo, false)
+        XCTAssertEqual(ctrl.undoBanner?.messageKey, "pulse_muted_notice_30d")
 
-        isOffline = false
-        let emptyIdeaOK = await ctrl.captureIdea(title: "   ", summary: "")
-        XCTAssertFalse(emptyIdeaOK)
-        XCTAssertEqual(ctrl.ideaErrorMessage, TownL10n.string("pulse_idea_title_required", language: .en))
+        await ctrl.undoLastFeedback()
+        let countAfterNoop = await spy.recordedCalls().count
+        XCTAssertEqual(countAfterNoop, countBeforeMute + 1)
+        XCTAssertEqual(ctrl.edition?.moments.count, 1)
+    }
 
-        let savedIdeaOK = await ctrl.captureIdea(title: "Add calm haptic tick", summary: "Confirm undo silently")
-        XCTAssertTrue(savedIdeaOK)
-        XCTAssertNil(ctrl.ideaErrorMessage)
-
-        // 4. Brief Preferences update (focus prompt + unmute topic + morning hour).
-        let prefsOK = await ctrl.savePreferences(
-            focusPrompt: "Watch Wave 3 release milestones",
-            mutedTopics: ["Newsletter roundups"],
-            autoNightlyEnabled: true,
-            localMorningHour: 7,
-            timezone: "UTC"
+    @MainActor
+    func testP2RollbackIsolationFilterCheckDoubleSubmitAndUnicodeScalarBounds() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_race", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
         )
-        XCTAssertTrue(prefsOK)
-        XCTAssertEqual(ctrl.curation?.focusPrompt, "Watch Wave 3 release milestones")
-        XCTAssertEqual(ctrl.curation?.mutedTopics, ["Newsletter roundups"])
-        XCTAssertEqual(ctrl.curation?.localMorningHour, 7)
 
-        // 5. Error sanitization when CoreBridge returns an untrusted backend error.
-        await bridge.setActionError("pulse.brief.get", code: "ACTION_FAILED", message: "Bearer secret_xyz failed at https://192.168.1.9/internal")
+        await ctrl.loadBrief(refresh: false)
+        let momA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" })) // goal_proof
+        let momB = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_b" })) // reflections
+
+        // P2-2 + P2-3 Probe 1: Snooze A (fails) + Mute B (succeeds) concurrently ->
+        // Undo stays nil while in-flight; when A fails, A rolls back while B stays muted (NEVER revived!).
+        await spy.setOptions(failFeedbackKeys: ["mom_a"], holdNextDispatchesCount: 2)
+        let taskA = Task { await ctrl.submitFeedback(item: momA, action: .snooze8h) }
+        let taskB = Task { await ctrl.submitFeedback(item: momB, action: .lessLikeThis) }
+        while await spy.heldCount() < 2 {
+            await Task.yield()
+        }
+        XCTAssertNil(ctrl.undoBanner, "Undo banner must never appear before feedback commits")
+
+        await spy.releaseAllHeld()
+        await taskA.value
+        await taskB.value
+        XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_a"])
+        XCTAssertEqual(ctrl.undoBanner?.moment.key, "mom_b")
+        XCTAssertEqual(ctrl.undoBanner?.canUndo, false)
+
+        // P2-3 Probe 2: Snooze A (goal_proof) -> switch to reflections -> Undo A ->
+        // A MUST NOT be inserted into reflections list!
+        await spy.setOptions(failFeedbackKeys: [])
+        await ctrl.submitFeedback(item: momA, action: .snooze8h)
+        XCTAssertEqual(ctrl.undoBanner?.canUndo, true)
+
+        await ctrl.selectCategory(.reflections)
+        XCTAssertEqual(ctrl.category, .reflections)
+
+        await ctrl.undoLastFeedback()
+        XCTAssertNil(ctrl.undoBanner)
+        XCTAssertFalse(ctrl.edition?.moments.contains(where: { $0.key == "mom_a" }) ?? true)
+
+        // P2-5: 601 surrogate-pair emoji rejected with zero truncation; 600 accepted intact.
+        let over600 = String(repeating: "\u{1F600}", count: 601)
+        let rejected = await ctrl.captureIdea(title: "Emoji over", summary: over600)
+        XCTAssertFalse(rejected)
+        XCTAssertEqual(ctrl.ideaErrorMessage, TownL10n.string("pulse_idea_notes_too_long", language: .en))
+
+        // P2-4: Concurrent double-submit of captureIdea dispatches EXACTLY 1 pulse.idea.create.
+        let exact600 = String(repeating: "\u{1F600}", count: 600)
+        await spy.setOptions(holdNextDispatchesCount: 1)
+        let ideaTask1 = Task { await ctrl.captureIdea(title: "Double tap", summary: exact600) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+        let secondImmediate = await ctrl.captureIdea(title: "Double tap", summary: exact600)
+        XCTAssertFalse(secondImmediate)
+        await spy.releaseAllHeld()
+        let firstOK = await ideaTask1.value
+        XCTAssertTrue(firstOK)
+        let ideaCalls = await spy.recordedCalls().filter { $0.type == "pulse.idea.create" }
+        XCTAssertEqual(ideaCalls.count, 1)
+        XCTAssertEqual(ideaCalls.first?.payload?.objectValue?["summary"]?.stringValue, exact600)
+    }
+
+    @MainActor
+    func testP2BoundedGeneratingPollingAndP3OverflowFiltering() async throws {
+        let spy = PulseTestBridge()
+        await spy.setOptions(generatingRemaining: 2)
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_poll", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en },
+            generatingPollIntervalNs: 1_000_000,
+            maxGeneratingPolls: 6
+        )
+
+        ctrl.setScreenVisible(true)
         await ctrl.loadBrief(refresh: true)
-        XCTAssertEqual(ctrl.errorMessage, TownL10n.string("pulse_err_load", language: .en))
-        XCTAssertFalse((ctrl.errorMessage ?? "").contains("secret_xyz"))
+        // Wait briefly for bounded refresh=false polling to complete 2 polls and stop when generating == false.
+        for _ in 0..<40 where ctrl.edition?.generating == true {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(ctrl.edition?.generating, false)
+        let briefCalls = await spy.recordedCalls().filter { $0.type == "pulse.brief.get" }
+        let refreshFlags = briefCalls.map { $0.payload?.objectValue?["refresh"]?.boolValue ?? false }
+        XCTAssertEqual(refreshFlags, [true, false, false])
 
-        // 6. Scope switch resets state atomically.
-        ctrl.syncScope(scopeB)
-        XCTAssertFalse(ctrl.loaded)
-        XCTAssertNil(ctrl.edition)
-        XCTAssertNil(ctrl.curation)
-        XCTAssertNil(ctrl.errorMessage)
+        // P3-1: MockCoreBridge filters overflow moments identically to curated moments.
+        let mock = MockCoreBridge()
+        let mockLease = WorkspaceLease()
+        let goalResp = await mock.dispatch(
+            type: "pulse.brief.get",
+            payload: .object(["category": .string("goal_proof")]),
+            workspace: mockLease
+        )
+        let goalBrief = try XCTUnwrap(try? goalResp.data?.decode(PersonalPulseBriefDTO.self))
+        XCTAssertEqual(goalBrief.edition.moments.count, 1)
+        XCTAssertEqual(goalBrief.edition.overflowMoments.count, 0)
     }
 }

@@ -32,10 +32,12 @@
     <string name="pulse_action_less_like_this">少推此类</string>
     <string name="pulse_action_undo">撤销</string>
     <string name="pulse_action_restore">恢复显示</string>
+    <string name="pulse_action_preferences">偏好设置</string>
     <string name="pulse_toast_got_it">已标记为知道了。</string>
     <string name="pulse_toast_snoozed">已延后 8 小时提醒。</string>
     <string name="pulse_toast_saved_pocket">已存入今日随手记。</string>
     <string name="pulse_toast_muted_cooldown">未来 30 天内将少推类似主题。</string>
+    <string name="pulse_muted_notice_30d">已静默 30 天 · 可在偏好设置中管理</string>
     <string name="pulse_toast_undone">已恢复到今日简报。</string>
     <string name="pulse_overflow_show">展开另外 %1$d 条次要更新</string>
     <string name="pulse_overflow_hide">收起次要更新</string>
@@ -51,7 +53,10 @@
     <string name="pulse_idea_saved_toast">灵感已保存到个人脉动。</string>
     <string name="pulse_idea_offline_hint">连接主机后即可保存新灵感。</string>
     <string name="pulse_idea_title_required">请先输入灵感标题。</string>
+    <string name="pulse_idea_title_counter">%1$d / 140</string>
     <string name="pulse_idea_title_too_long">灵感标题请控制在 140 字以内。</string>
+    <string name="pulse_idea_notes_counter">%1$d / 600</string>
+    <string name="pulse_idea_notes_too_long">补充说明请控制在 600 字以内。</string>
 
     <string name="pulse_prefs_title">简报偏好</string>
     <string name="pulse_prefs_subtitle">调整今日简报关注的方向与夜间整理时间。</string>
@@ -66,6 +71,8 @@
     <string name="pulse_prefs_quieted_empty">暂无已静默的主题。</string>
     <string name="pulse_prefs_unmute_action">取消静默</string>
     <string name="pulse_prefs_unmute_a11y">取消静默主题 %1$s</string>
+    <string name="pulse_prefs_loading">正在加载当前偏好设置…</string>
+    <string name="pulse_prefs_load_failed">暂时无法加载当前偏好设置，请先重试加载，避免覆盖已有设置。</string>
     <string name="pulse_prefs_save">保存偏好</string>
     <string name="pulse_prefs_saved_toast">简报偏好已保存。</string>
     <string name="pulse_prefs_schedule_auto">夜间整理 · %1$s</string>
@@ -78,6 +85,7 @@
     <string name="pulse_offline_body">重新连接主机后，即可刷新今日简报、速记灵感或调整偏好。</string>
     <string name="pulse_err_load">暂时无法加载今日简报，请稍后再试。</string>
     <string name="pulse_err_feedback">反馈未能保存，请重试。</string>
+    <string name="pulse_err_save_pocket">未能保存到随手记，请重试。</string>
     <string name="pulse_err_prefs">简报偏好未能保存，请重试。</string>
     <string name="pulse_err_idea">灵感未能保存，请重试。</string>
     <string name="pulse_retry">重试</string>

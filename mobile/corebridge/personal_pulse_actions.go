@@ -17,9 +17,10 @@ import (
 
 // PersonalPulseBriefDTO is returned by pulse.brief.get.
 type PersonalPulseBriefDTO struct {
-	Edition  api.PersonalMomentsEditionResponse `json:"edition"`
-	Curation *api.PersonalPulseCuration         `json:"curation,omitempty"`
-	Demo     bool                               `json:"demo,omitempty"`
+	Edition        api.PersonalMomentsEditionResponse `json:"edition"`
+	Curation       *api.PersonalPulseCuration         `json:"curation,omitempty"`
+	CurationLoaded bool                               `json:"curation_loaded"`
+	Demo           bool                               `json:"demo,omitempty"`
 }
 
 // PersonalPulseSeenDTO is returned by pulse.brief.markSeen.
@@ -94,11 +95,12 @@ func (r *Runtime) handlePulseBriefGet(ctx context.Context, payload json.RawMessa
 		return nil, "INVALID_PAYLOAD", fmt.Errorf("corebridge: invalid pulse category %q", p.Category)
 	}
 	if d := r.demoRef(); d != nil {
-		ed, cur := demoPersonalPulseFor(d).brief(string(category), p.IncludeHidden)
+		ed, cur := d.personalPulse().brief(string(category), p.IncludeHidden)
 		return PersonalPulseBriefDTO{
-			Edition:  ed,
-			Curation: &cur,
-			Demo:     true,
+			Edition:        ed,
+			Curation:       &cur,
+			CurationLoaded: true,
+			Demo:           true,
 		}, "", nil
 	}
 	client, tenantID, code, err := r.requireConnectedTenant(ctx, "loading today's brief")
@@ -136,19 +138,22 @@ func (r *Runtime) handlePulseBriefGet(ctx context.Context, payload json.RawMessa
 	}
 	edition.Normalize()
 	var curPtr *api.PersonalPulseCuration
+	curationLoaded := false
 	if curationErr == nil {
 		curation.Normalize()
 		curPtr = &curation
+		curationLoaded = true
 	}
 	return PersonalPulseBriefDTO{
-		Edition:  edition,
-		Curation: curPtr,
+		Edition:        edition,
+		Curation:       curPtr,
+		CurationLoaded: curationLoaded,
 	}, "", nil
 }
 
 func (r *Runtime) handlePulseBriefMarkSeen(ctx context.Context) (any, string, error) {
 	if d := r.demoRef(); d != nil {
-		seenAt := demoPersonalPulseFor(d).markSeen()
+		seenAt := d.personalPulse().markSeen()
 		return PersonalPulseSeenDTO{
 			LastSeenAt: seenAt,
 			Demo:       true,
@@ -211,7 +216,7 @@ func (r *Runtime) handlePulseMomentFeedback(ctx context.Context, payload json.Ra
 	}
 
 	if d := r.demoRef(); d != nil {
-		res := demoPersonalPulseFor(d).feedback(req)
+		res := d.personalPulse().feedback(req)
 		return PersonalPulseFeedbackResultDTO{
 			Result: res,
 			Demo:   true,
@@ -232,7 +237,7 @@ func (r *Runtime) handlePulseMomentFeedback(ctx context.Context, payload json.Ra
 
 func (r *Runtime) handlePulsePreferencesGet(ctx context.Context) (any, string, error) {
 	if d := r.demoRef(); d != nil {
-		cur := demoPersonalPulseFor(d).getCuration()
+		cur := d.personalPulse().getCuration()
 		return PersonalPulsePreferencesDTO{
 			Curation: cur,
 			Demo:     true,
@@ -271,7 +276,7 @@ func (r *Runtime) handlePulsePreferencesUpdate(ctx context.Context, payload json
 	}
 
 	if d := r.demoRef(); d != nil {
-		cur := demoPersonalPulseFor(d).updateCuration(p)
+		cur := d.personalPulse().updateCuration(p)
 		return PersonalPulsePreferencesDTO{
 			Curation: cur,
 			Demo:     true,
@@ -324,7 +329,7 @@ func (r *Runtime) handlePulseIdeaCreate(ctx context.Context, payload json.RawMes
 	}
 
 	if d := r.demoRef(); d != nil {
-		idea := demoPersonalPulseFor(d).createIdea(req)
+		idea := d.personalPulse().createIdea(req)
 		return PersonalPulseIdeaResultDTO{
 			Idea: idea,
 			Demo: true,
@@ -345,11 +350,7 @@ func (r *Runtime) handlePulseIdeaCreate(ctx context.Context, payload json.RawMes
 }
 
 // --- Deterministic Demo Personal Pulse v2 State ---
-
-var (
-	demoPersonalPulseMu    sync.Mutex
-	demoPersonalPulseStore = map[*demoState]*personalPulseDemoState{}
-)
+// Owned directly by demoState so demo teardown / disable reclaims all state cleanly.
 
 type personalPulseDemoState struct {
 	mu      sync.Mutex
@@ -359,15 +360,13 @@ type personalPulseDemoState struct {
 	seq     int
 }
 
-func demoPersonalPulseFor(d *demoState) *personalPulseDemoState {
-	demoPersonalPulseMu.Lock()
-	defer demoPersonalPulseMu.Unlock()
-	st, ok := demoPersonalPulseStore[d]
-	if !ok {
-		st = newPersonalPulseDemoState()
-		demoPersonalPulseStore[d] = st
+func (d *demoState) personalPulse() *personalPulseDemoState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pulse == nil {
+		d.pulse = newPersonalPulseDemoState()
 	}
-	return st
+	return d.pulse
 }
 
 func newPersonalPulseDemoState() *personalPulseDemoState {
@@ -507,13 +506,25 @@ func (s *personalPulseDemoState) brief(category string, includeHidden bool) (api
 		}
 		filtered = append(filtered, item)
 	}
+	overflowFiltered := make([]api.PersonalMomentItem, 0, len(s.edition.OverflowMoments))
+	for _, item := range s.edition.OverflowMoments {
+		if category != "" && category != "all" && item.Category != category {
+			continue
+		}
+		isHidden := item.Muted || item.SnoozedUntil != ""
+		if isHidden && !includeHidden {
+			hidden++
+			continue
+		}
+		overflowFiltered = append(overflowFiltered, item)
+	}
 	ed.Moments = filtered
 	ed.HiddenCount = hidden
 	ed.NewCount = newCount
 	ed.CuratedCount = len(filtered)
 	ed.Highlights = append([]string(nil), s.edition.Highlights...)
 	ed.FocusPriorities = append([]api.PersonalMomentsFocusPriority(nil), s.edition.FocusPriorities...)
-	ed.OverflowMoments = append([]api.PersonalMomentItem(nil), s.edition.OverflowMoments...)
+	ed.OverflowMoments = overflowFiltered
 	ed.Normalize()
 
 	cur := s.cur

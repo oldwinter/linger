@@ -2,6 +2,7 @@ package corebridge
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,12 +25,36 @@ func TestPersonalPulseDemoModeLifecycle(t *testing.T) {
 
 	// 1. Load Today's Brief (edition + curation).
 	brief := dispatchWorkTestAction[PersonalPulseBriefDTO](t, rt, "pulse.brief.get", map[string]any{})
-	if !brief.Demo || len(brief.Edition.Moments) != 4 || brief.Curation == nil {
+	if !brief.Demo || len(brief.Edition.Moments) != 4 || brief.Curation == nil || !brief.CurationLoaded {
 		t.Fatalf("unexpected demo brief: %+v", brief)
 	}
 	if len(brief.Curation.MutedTopics) != 2 {
 		t.Fatalf("expected 2 seeded quieted topics, got %v", brief.Curation.MutedTopics)
 	}
+
+	// P3-1: Category filter applies to overflow cards identically to curated cards.
+	goalBrief := dispatchWorkTestAction[PersonalPulseBriefDTO](t, rt, "pulse.brief.get", map[string]any{"category": "goal_proof"})
+	if len(goalBrief.Edition.Moments) != 1 || len(goalBrief.Edition.OverflowMoments) != 0 {
+		t.Fatalf("expected 1 goal_proof moment and 0 reflection overflow moments, got curated=%d overflow=%d",
+			len(goalBrief.Edition.Moments), len(goalBrief.Edition.OverflowMoments))
+	}
+
+	// P3-1: Hiding an overflow card keeps it hidden on reload and counts it in hidden_count.
+	_ = dispatchWorkTestAction[PersonalPulseFeedbackResultDTO](t, rt, "pulse.moment.feedback", map[string]any{
+		"moment_key":   "demo_mom_overflow_5",
+		"action":       "follow_up_later",
+		"snooze_hours": 8,
+	})
+	reflectionsAfterHide := dispatchWorkTestAction[PersonalPulseBriefDTO](t, rt, "pulse.brief.get", map[string]any{"category": "reflections"})
+	if len(reflectionsAfterHide.Edition.OverflowMoments) != 0 || reflectionsAfterHide.Edition.HiddenCount != 1 {
+		t.Fatalf("expected hidden overflow moment excluded on reload, got overflow=%d hidden=%d",
+			len(reflectionsAfterHide.Edition.OverflowMoments), reflectionsAfterHide.Edition.HiddenCount)
+	}
+	// Undo snooze on overflow restores it cleanly.
+	_ = dispatchWorkTestAction[PersonalPulseFeedbackResultDTO](t, rt, "pulse.moment.feedback", map[string]any{
+		"moment_key": "demo_mom_overflow_5",
+		"action":     "acknowledge",
+	})
 
 	// 2. Mark seen clears is_new.
 	seen := dispatchWorkTestAction[PersonalPulseSeenDTO](t, rt, "pulse.brief.markSeen", map[string]any{})
@@ -103,14 +128,46 @@ func TestPersonalPulseDemoModeLifecycle(t *testing.T) {
 		t.Fatalf("preferences did not persist in demo state: %+v", fetchedPrefs.Curation)
 	}
 
-	// 5. Quick Idea Capture.
+	// 5. Quick Idea Capture + P2-5 rune/Unicode scalar validation (surrogate-pair emoji).
+	exact600 := strings.Repeat("\U0001F600", 600)
 	ideaRes := dispatchWorkTestAction[PersonalPulseIdeaResultDTO](t, rt, "pulse.idea.create", map[string]any{
 		"title":   "Add calm haptic tick on Undo",
-		"summary": "Confirm undo restores immediately without harsh alert tones.",
+		"summary": exact600,
 	})
-	if !ideaRes.Demo || ideaRes.Idea.ID == "" || ideaRes.Idea.Title != "Add calm haptic tick on Undo" {
+	if !ideaRes.Demo || ideaRes.Idea.ID == "" || ideaRes.Idea.Title != "Add calm haptic tick on Undo" || ideaRes.Idea.Summary != exact600 {
 		t.Fatalf("unexpected idea result: %+v", ideaRes)
 	}
+	over600Raw, _ := json.Marshal(ActionRequest{
+		V:    SchemaVersion,
+		Type: "pulse.idea.create",
+		Payload: mustMarshalRaw(map[string]any{
+			"title":   "Too long notes test",
+			"summary": strings.Repeat("\U0001F600", 601),
+		}),
+	})
+	overRespRaw, overErr := rt.Dispatch(over600Raw)
+	if overErr == nil {
+		t.Fatalf("expected INVALID_PAYLOAD for 601-rune summary, got %s", overRespRaw)
+	}
+	var overResp ActionResponse
+	_ = json.Unmarshal(overRespRaw, &overResp)
+	if overResp.Code != "INVALID_PAYLOAD" {
+		t.Fatalf("expected INVALID_PAYLOAD, got %q", overResp.Code)
+	}
+
+	// P3-2: Disabling and re-enabling demo mode resets demo Pulse state cleanly without leaking prior ideas/edits.
+	_ = dispatchWorkTestAction[map[string]any](t, rt, "demo.disable", map[string]any{})
+	_ = dispatchWorkTestAction[map[string]any](t, rt, "demo.enable", map[string]any{})
+	freshBrief := dispatchWorkTestAction[PersonalPulseBriefDTO](t, rt, "pulse.brief.get", map[string]any{})
+	if freshBrief.Edition.Metrics.FreshIdeas != 2 || len(freshBrief.Curation.MutedTopics) != 2 {
+		t.Fatalf("expected fresh demo pulse state after demo.disable/enable, got metrics=%+v curation=%+v",
+			freshBrief.Edition.Metrics, freshBrief.Curation)
+	}
+}
+
+func mustMarshalRaw(v any) json.RawMessage {
+	b, _ := json.Marshal(v)
+	return b
 }
 
 func TestPersonalPulseRealServerAndWorkspaceIsolation(t *testing.T) {
@@ -178,8 +235,26 @@ func TestPersonalPulseRealServerAndWorkspaceIsolation(t *testing.T) {
 
 	// Real server round-trip: load brief, feedback + undo, preferences, idea capture.
 	brief := dispatchWorkTestAction[PersonalPulseBriefDTO](t, rt, "pulse.brief.get", map[string]any{"category": "all"})
-	if brief.Demo || len(brief.Edition.Moments) != 3 || brief.Curation == nil {
+	if brief.Demo || len(brief.Edition.Moments) != 3 || brief.Curation == nil || !brief.CurationLoaded {
 		t.Fatalf("unexpected real brief: %+v", brief)
+	}
+
+	// P1-2: Partial curation failure must report curation_loaded=false and curation=nil (never fabricated defaults).
+	srv.PersonalPulseState().FailCurationGet = true
+	partialBrief := dispatchWorkTestAction[PersonalPulseBriefDTO](t, rt, "pulse.brief.get", map[string]any{"category": "all"})
+	srv.PersonalPulseState().FailCurationGet = false
+	if partialBrief.CurationLoaded || partialBrief.Curation != nil {
+		t.Fatalf("expected curation_loaded=false and nil curation on partial failure, got loaded=%v curation=%+v",
+			partialBrief.CurationLoaded, partialBrief.Curation)
+	}
+
+	// P1-2: Partial preferences update preserves untouched server timezone & muted_topics.
+	srv.PersonalPulseState().Curation.Timezone = "America/New_York"
+	partialPrefs := dispatchWorkTestAction[PersonalPulsePreferencesDTO](t, rt, "pulse.preferences.update", map[string]any{
+		"focus_prompt": "Preserve timezone check",
+	})
+	if partialPrefs.Curation.Timezone != "America/New_York" || len(partialPrefs.Curation.MutedTopics) != 2 {
+		t.Fatalf("expected partial preferences update to preserve server timezone & mutes, got %+v", partialPrefs.Curation)
 	}
 
 	fb := dispatchWorkTestAction[PersonalPulseFeedbackResultDTO](t, rt, "pulse.moment.feedback", map[string]any{

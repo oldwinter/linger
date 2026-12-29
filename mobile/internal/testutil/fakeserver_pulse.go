@@ -12,12 +12,13 @@ import (
 
 // PersonalPulseServerState stores mutable Personal Pulse v2 Today's Brief fixtures for FakeServer.
 type PersonalPulseServerState struct {
-	Edition    api.PersonalMomentsEditionResponse
-	Curation   api.PersonalPulseCuration
-	Ideas      []api.PersonalIdea
-	Feedbacks  []api.PersonalMomentFeedbackRequest
-	SeenCalls  int
-	NextIdeaNo int
+	Edition         api.PersonalMomentsEditionResponse
+	Curation        api.PersonalPulseCuration
+	Ideas           []api.PersonalIdea
+	Feedbacks       []api.PersonalMomentFeedbackRequest
+	SeenCalls       int
+	NextIdeaNo      int
+	FailCurationGet bool
 }
 
 func (f *FakeServer) ensurePersonalPulseStateLocked() *PersonalPulseServerState {
@@ -167,7 +168,20 @@ func (f *FakeServer) servePersonalPulseRoute(w http.ResponseWriter, r *http.Requ
 			}
 			filtered = append(filtered, item)
 		}
+		overflowFiltered := make([]api.PersonalMomentItem, 0, len(st.Edition.OverflowMoments))
+		for _, item := range st.Edition.OverflowMoments {
+			if category != "" && category != "all" && item.Category != category {
+				continue
+			}
+			isHidden := item.Muted || item.SnoozedUntil != ""
+			if isHidden && !includeHidden {
+				hiddenCount++
+				continue
+			}
+			overflowFiltered = append(overflowFiltered, item)
+		}
 		ed.Moments = filtered
+		ed.OverflowMoments = overflowFiltered
 		ed.HiddenCount = hiddenCount
 		ed.NewCount = newCount
 		ed.CuratedCount = len(filtered)
@@ -262,9 +276,15 @@ func (f *FakeServer) servePersonalPulseRoute(w http.ResponseWriter, r *http.Requ
 
 	case sub == "curation" && r.Method == http.MethodGet:
 		f.mu.Lock()
-		cur := f.ensurePersonalPulseStateLocked().Curation
+		st := f.ensurePersonalPulseStateLocked()
+		failCuration := st.FailCurationGet
+		cur := st.Curation
 		cur.Normalize()
 		f.mu.Unlock()
+		if failCuration {
+			writeJSONError(w, http.StatusServiceUnavailable, "CURATION_UNAVAILABLE", "curation temporarily unavailable")
+			return true
+		}
 		writeJSON(w, http.StatusOK, cur)
 		return true
 

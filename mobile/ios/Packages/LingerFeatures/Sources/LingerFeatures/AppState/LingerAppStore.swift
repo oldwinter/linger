@@ -321,6 +321,10 @@ public final class LingerAppStore {
     public private(set) var companionSurfacesController: CompanionSurfacesController
     public private(set) var worldRadioController: WorldRadioController
     public private(set) var personalPulseController: PersonalPulseController
+    public var pulseShowQuickIdeaSheet: Bool = false
+    public var pulseQuickIdeaSheetWorkspace: WorkspaceLease?
+    public var pulseShowPreferencesSheet: Bool = false
+    public var pulsePreferencesSheetWorkspace: WorkspaceLease?
     public var commuteCreationTarget: (roomId: String, messageId: String)?
     public var debugOpenPinnedCardEditor: Bool = false
 
@@ -506,6 +510,7 @@ public final class LingerAppStore {
         )
         self.personalPulseController = PersonalPulseController(
             bridge: bridge,
+            workspaceProvider: { nil },
             isDemoMode: { launchConfig.demoMode },
             isOffline: { launchConfig.simulateOffline },
             languageProvider: { launchConfig.initialLanguage ?? .system }
@@ -740,6 +745,8 @@ public final class LingerAppStore {
         )
         self.personalPulseController = PersonalPulseController(
             bridge: bridge,
+            workspaceProvider: { [weak self] in self?.currentWorkspace },
+            onWorkspaceChanged: { [weak self] in self?.retireWorkspaceContent() },
             isDemoMode: { [weak self] in self?.core.demoMode ?? launchConfig.demoMode },
             isOffline: { [weak self] in self?.isEffectivelyOffline ?? false },
             languageProvider: { [weak self] in self?.languagePreference ?? .system },

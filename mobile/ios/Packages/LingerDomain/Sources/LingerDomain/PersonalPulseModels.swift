@@ -34,17 +34,23 @@ public struct PersonalPulseUndoBanner: Equatable, Sendable {
     public let action: PersonalPulseFeedbackKind
     public let fromOverflow: Bool
     public let messageKey: String
+    public let canUndo: Bool
+    public let token: UUID
 
     public init(
         moment: PersonalMomentItemDTO,
         action: PersonalPulseFeedbackKind,
         fromOverflow: Bool = false,
-        messageKey: String
+        messageKey: String,
+        canUndo: Bool = true,
+        token: UUID = UUID()
     ) {
         self.moment = moment
         self.action = action
         self.fromOverflow = fromOverflow
         self.messageKey = messageKey
+        self.canUndo = canUndo
+        self.token = token
     }
 }
 
@@ -58,6 +64,10 @@ public enum PersonalPulseValidation {
 
     public static func countCodePoints(_ text: String) -> Int {
         text.unicodeScalars.count
+    }
+
+    public static func matchesCategory(_ moment: PersonalMomentItemDTO, filter: PersonalPulseCategoryFilter) -> Bool {
+        filter == .all || moment.category == filter.rawValue
     }
 
     public static func clampMorningHour(_ hour: Int) -> Int {
@@ -93,11 +103,10 @@ public enum PersonalPulseValidation {
         }
     }
 
-    /// Strictly allowlisted error resolver so untrusted CoreBridge or network messages
-    /// (tokens, JSON payloads, URLs, IP addresses, or stack traces) never leak into UI.
+    /// Maps errors strictly from structured CoreBridge error codes + localized fallback.
+    /// Raw backend prose is never inspected or surfaced to UI.
     public static func safeErrorMessage(
         code: String?,
-        rawMessage: String?,
         fallbackKey: String,
         language: AppLanguagePreference
     ) -> String {
@@ -109,34 +118,16 @@ public enum PersonalPulseValidation {
             return TownL10n.string("offline_workspace_banner_detail_timeout", language: language)
         case "NOT_CONNECTED", "HOST_OFFLINE", "OFFLINE", "NETWORK_UNAVAILABLE", "NO_INTERNET":
             return TownL10n.string("offline_workspace_banner_detail_network_offline", language: language)
-        case "TLS_MISMATCH", "SPKI_MISMATCH":
+        case "TLS_MISMATCH", "SPKI_MISMATCH", "TLS_ERROR":
             return TownL10n.string("offline_workspace_banner_detail_tls_error", language: language)
+        case "DNS_UNREACHABLE":
+            return TownL10n.string("offline_workspace_banner_detail_dns_unreachable", language: language)
+        case "CONNECTION_REFUSED":
+            return TownL10n.string("offline_workspace_banner_detail_connection_refused", language: language)
+        case "RELAY_DISCONNECTED":
+            return TownL10n.string("offline_workspace_banner_detail_relay_disconnected", language: language)
         default:
-            break
+            return TownL10n.string(fallbackKey, language: language)
         }
-
-        let trimmedRaw = (rawMessage ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmedRaw.lowercased()
-        let containsUnsafeStructure = trimmedRaw.contains("{")
-            || trimmedRaw.contains("}")
-            || trimmedRaw.contains("://")
-            || lower.contains("bearer ")
-            || lower.contains("token=")
-            || lower.contains("secret=")
-            || lower.contains("password")
-
-        if !containsUnsafeStructure {
-            if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
-                return TownL10n.string("offline_workspace_banner_detail_auth_required", language: language)
-            }
-            if lower.contains("timed out") || lower.contains("timeout") || lower.contains("deadline exceeded") {
-                return TownL10n.string("offline_workspace_banner_detail_timeout", language: language)
-            }
-            if lower.contains("offline") || lower.contains("network unavailable") || lower.contains("no internet") {
-                return TownL10n.string("offline_workspace_banner_detail_network_offline", language: language)
-            }
-        }
-
-        return TownL10n.string(fallbackKey, language: language)
     }
 }

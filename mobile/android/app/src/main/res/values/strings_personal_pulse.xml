@@ -32,10 +32,12 @@
     <string name="pulse_action_less_like_this">Less like this</string>
     <string name="pulse_action_undo">Undo</string>
     <string name="pulse_action_restore">Show again</string>
+    <string name="pulse_action_preferences">Preferences</string>
     <string name="pulse_toast_got_it">Marked as reviewed.</string>
     <string name="pulse_toast_snoozed">Snoozed for 8 hours.</string>
     <string name="pulse_toast_saved_pocket">Saved to today\'s Pocket Notes.</string>
     <string name="pulse_toast_muted_cooldown">Quieted similar topics for 30 days.</string>
+    <string name="pulse_muted_notice_30d">Muted for 30 days · Manage in Preferences</string>
     <string name="pulse_toast_undone">Restored to Today\'s Brief.</string>
     <string name="pulse_overflow_show">Show %1$d more updates</string>
     <string name="pulse_overflow_hide">Hide minor updates</string>
@@ -51,7 +53,10 @@
     <string name="pulse_idea_saved_toast">Idea saved to Personal Pulse.</string>
     <string name="pulse_idea_offline_hint">Connect to your host to save new ideas.</string>
     <string name="pulse_idea_title_required">Enter an idea title first.</string>
+    <string name="pulse_idea_title_counter">%1$d / 140</string>
     <string name="pulse_idea_title_too_long">Keep your idea title within 140 characters.</string>
+    <string name="pulse_idea_notes_counter">%1$d / 600</string>
+    <string name="pulse_idea_notes_too_long">Keep your notes within 600 characters.</string>
 
     <string name="pulse_prefs_title">Brief preferences</string>
     <string name="pulse_prefs_subtitle">Tune what Today\'s Brief watches for and when it prepares overnight.</string>
@@ -66,6 +71,8 @@
     <string name="pulse_prefs_quieted_empty">No quieted topics yet.</string>
     <string name="pulse_prefs_unmute_action">Unmute</string>
     <string name="pulse_prefs_unmute_a11y">Unmute topic %1$s</string>
+    <string name="pulse_prefs_loading">Loading current preferences…</string>
+    <string name="pulse_prefs_load_failed">Could not load current preferences. Retry before saving so existing settings stay safe.</string>
     <string name="pulse_prefs_save">Save preferences</string>
     <string name="pulse_prefs_saved_toast">Brief preferences saved.</string>
     <string name="pulse_prefs_schedule_auto">Nightly · %1$s</string>
@@ -78,6 +85,7 @@
     <string name="pulse_offline_body">Reconnect to your host to refresh Today\'s Brief, capture ideas, or tune preferences.</string>
     <string name="pulse_err_load">Could not load Today\'s Brief. Try again shortly.</string>
     <string name="pulse_err_feedback">Could not save your feedback. Please try again.</string>
+    <string name="pulse_err_save_pocket">Could not save to Pocket Notes. Please try again.</string>
     <string name="pulse_err_prefs">Could not save brief preferences. Please try again.</string>
     <string name="pulse_err_idea">Could not save your idea. Please try again.</string>
     <string name="pulse_retry">Try again</string>
