@@ -37,6 +37,8 @@ import {
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
   peekOpsCanvasTenantSyncStore,
+  recordQuerySnapshotTokenProvenance,
+  resolveSnapshotBoundConcurrencyToken,
 } from "./ops-canvas-sync-store";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
 import type {
@@ -572,6 +574,29 @@ export function useLegacyOpsCanvasFallback(
 const latestLayoutWriteSeqByTenant = new Map<string, number>();
 const layoutResponseETags = new WeakMap<object, string | null>();
 
+export type SaveOpsCanvasLayoutVariables =
+  | OpsCanvasLayoutUpdateRequest
+  | {
+      readonly layout: OpsCanvasLayoutUpdateRequest;
+      readonly expectedConcurrencyToken?: string | null;
+      readonly sourceSnapshot?: OpsCanvasSnapshotResponse;
+    };
+
+function isWrappedSaveLayoutVariables(
+  input: SaveOpsCanvasLayoutVariables,
+): input is {
+  readonly layout: OpsCanvasLayoutUpdateRequest;
+  readonly expectedConcurrencyToken?: string | null;
+  readonly sourceSnapshot?: OpsCanvasSnapshotResponse;
+} {
+  return (
+    Boolean(input) &&
+    typeof input === "object" &&
+    "layout" in input &&
+    !("nodes" in input)
+  );
+}
+
 export function useSaveOpsCanvasLayout(tenantId: string) {
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -579,7 +604,7 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
   return useMutation<
     OpsCanvasLayout,
     unknown,
-    OpsCanvasLayoutUpdateRequest,
+    SaveOpsCanvasLayoutVariables,
     {
       readonly baseSnapshot: OpsCanvasSnapshotResponse | undefined;
       readonly seq: number;
@@ -594,12 +619,33 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       );
       return { baseSnapshot, seq, tenantId };
     },
-    mutationFn: async (body) => {
+    mutationFn: async (variables) => {
       if (!runtime) {
         throw new Error("TeamHub runtime is unavailable.");
       }
-      const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
-      const expectedToken = store?.getLastAcceptedConcurrencyToken() ?? null;
+      // R18 [P2-03]: NEVER blindly pair an independently constructed request
+      // body with the store's latest concurrency token. Only attach
+      // `expectedConcurrencyToken` when explicitly supplied by the caller OR
+      // bound strictly to `sourceSnapshot` via Query-level token provenance!
+      let body: OpsCanvasLayoutUpdateRequest;
+      let expectedToken: string | null = null;
+      if (isWrappedSaveLayoutVariables(variables)) {
+        body = variables.layout;
+        if (
+          typeof variables.expectedConcurrencyToken === "string" &&
+          variables.expectedConcurrencyToken.trim().length > 0
+        ) {
+          expectedToken = variables.expectedConcurrencyToken.trim();
+        } else if (variables.sourceSnapshot) {
+          expectedToken = resolveSnapshotBoundConcurrencyToken(
+            queryClient,
+            tenantId,
+            variables.sourceSnapshot,
+          );
+        }
+      } else {
+        body = variables;
+      }
       const requestBody = expectedToken
         ? ({
             ...body,
@@ -634,7 +680,7 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
           ? (layoutResponseETags.get(layout) ?? null)
           : null;
       store?.advanceWriteEpoch(layout, nextToken);
-      queryClient.setQueryData<OpsCanvasSnapshotResponse>(
+      const nextCached = queryClient.setQueryData<OpsCanvasSnapshotResponse>(
         opsCanvasSnapshotQueryKey(tenantId),
         (current) => {
           if (!current) return current;
@@ -657,6 +703,14 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
           return { ...normalizedCurrent, layout };
         },
       );
+      if (nextCached) {
+        recordQuerySnapshotTokenProvenance(
+          queryClient,
+          tenantId,
+          nextCached,
+          nextToken ? { kind: "tokenized", token: nextToken } : null,
+        );
+      }
     },
   });
 }

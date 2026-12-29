@@ -28,7 +28,10 @@ import {
   prepareLayoutUpdatePayload,
   safeStringArray,
 } from "./ops-canvas-model";
-import { opsCanvasSnapshotQueryKey } from "./ops-canvas-queries";
+import {
+  opsCanvasSnapshotQueryKey,
+  useSaveOpsCanvasLayout,
+} from "./ops-canvas-queries";
 import {
   getOpsCanvasTenantSyncStore,
   peekOpsCanvasTenantSyncStore,
@@ -7388,35 +7391,86 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       y: 90,
     });
 
-    // Verify `stream.resync` is non-bypassable in mounted React view!
+    // Settle PUT #6 AND its post-write trailing refresh completely BEFORE testing
+    // `stream.resync` so there is ZERO overlapping post-write refresh gate ([P3-03])!
+    act(() => {
+      putResolvers[5]!({ ...putBodies[5]!, updatedAt: "2026-12-29T00:00:40Z" });
+    });
+    const settledSnapAt1020: OpsCanvasSnapshotResponse = {
+      ...settledSnapAt1005,
+      layout: {
+        ...settledSnapAt1005.layout,
+        nodes: {
+          ...settledSnapAt1005.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 1020, y: 80 },
+        },
+      },
+    };
+    await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      heldGets.shift()!.resolve({
+        ...settledSnapAt1020,
+        revision: "rev-r18-post-put6-settled",
+      });
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(heldGets.length).toBe(0);
+
+    // [P3-03] Independently prove `stream.resync` is non-bypassable in mounted React view:
+    // Reach streak=2 via 3 unchanged `ops-canvas` GETs, then fire `stream.resync` during GET #4 ->
+    // GET #4 MUST NOT escape via bounded forward-progress; PUT #7 waits for post-stream.resync GET #5!
+    dragTaskByDx(15, 807); // 1020 -> 1035 (PUT #7 starts cleanly)
+    await waitFor(() => expect(putBodies.length).toBe(7));
+    emitMountedOpsCanvas(1);
+    dragTaskByDx(15, 808); // 1035 -> 1050 (queued PUT #8 behind clean `ops-canvas` resync)
+    act(() => {
+      putResolvers[6]!({ ...putBodies[6]!, updatedAt: "2026-12-29T00:00:42Z" });
+    });
+    const settledSnapAt1035: OpsCanvasSnapshotResponse = {
+      ...settledSnapAt1020,
+      layout: {
+        ...settledSnapAt1020.layout,
+        nodes: {
+          ...settledSnapAt1020.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 1035, y: 80 },
+        },
+      },
+    };
+    for (let burst = 0; burst < 3; burst += 1) {
+      await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+      expect(putBodies.length).toBe(7);
+      emitMountedOpsCanvas(1);
+      act(() => {
+        heldGets.shift()!.resolve({
+          ...settledSnapAt1035,
+          revision: `rev-r18-pre-stream-resync-${burst}`,
+        });
+      });
+    }
+    // Now fire `stream.resync` while 4th GET is in flight -> MUST NOT escape!
+    await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
     act(() => {
       runtime.events.emitSignal({
         type: "stream.resync",
       });
-    });
-    dragTaskByDx(15, 807); // 1020 -> 1035
-    act(() => {
-      putResolvers[5]!({ ...putBodies[5]!, updatedAt: "2026-12-29T00:00:40Z" });
-    });
-    await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
-    expect(putBodies.length).toBe(6);
-    act(() => {
       heldGets.shift()!.resolve({
-        ...settledSnapAt1005,
-        layout: {
-          ...settledSnapAt1005.layout,
-          nodes: {
-            ...settledSnapAt1005.layout.nodes,
-            "task:t1": { height: 144, width: 300, x: 1020, y: 80 },
-          },
-        },
-        revision: "rev-r17-stream-resync-settled",
+        ...settledSnapAt1035,
+        revision: "rev-r18-4th-get-during-stream-resync",
       });
     });
-    await waitFor(() => expect(putBodies.length).toBe(7));
-    expect(putBodies[6]!.nodes["task:t1"]?.x).toBe(1035);
+    await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+    expect(putBodies.length).toBe(7);
+    // Post-stream.resync GET completes -> PUT #8 commits cleanly!
     act(() => {
-      putResolvers[6]!({ ...putBodies[6]!, updatedAt: "2026-12-29T00:00:45Z" });
+      heldGets.shift()!.resolve({
+        ...settledSnapAt1035,
+        revision: "rev-r18-post-stream-resync-settled",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(8));
+    expect(putBodies[7]!.nodes["task:t1"]?.x).toBe(1050);
+    act(() => {
+      putResolvers[7]!({ ...putBodies[7]!, updatedAt: "2026-12-29T00:00:45Z" });
     });
     view.unmount();
     queryClient.removeQueries({ exact: true, queryKey: key });
@@ -7556,5 +7610,136 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         peekOpsCanvasTenantSyncStore(leakQc, `r12_03_tenant_${i}`),
       ).toBeUndefined();
     }
+  });
+
+  it("[R18 P2-03] useSaveOpsCanvasLayout never attaches a newer store token to an independently constructed stale request body", async () => {
+    const tenantId = "t_r18_save_hook_provenance";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const sentBodies: Array<Record<string, unknown>> = [];
+
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        sentBodies.push(body as Record<string, unknown>);
+        return {
+          ...(body as Record<string, unknown>),
+          updatedAt: "2026-12-29T16:00:00Z",
+        };
+      },
+    );
+
+    const store = getOpsCanvasTenantSyncStore(qc, tenantId);
+    const unsub = store.subscribe(() => {});
+    const snap580: OpsCanvasSnapshotResponse = {
+      conflicts: [],
+      edges: [],
+      generatedAt: "2026-12-29T16:00:00Z",
+      layout: {
+        groups: [
+          {
+            height: 260,
+            id: "grp_z",
+            label: "Zone",
+            nodeIds: [],
+            width: 580,
+            x: 40,
+            y: 40,
+          },
+        ],
+        nodes: { "task:t1": { height: 144, width: 300, x: 100, y: 80 } },
+        updatedAt: "2026-12-29T16:00:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "working",
+          summary: "Task 1",
+          taskId: "t1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-29T16:00:00Z",
+        },
+      ],
+      queueRules: [],
+      revision: "rev-hook-580",
+      zones: [],
+    };
+    const tok = store.beginAuthoritativeSnapshotFetch();
+    const norm = store.ingestAuthoritativeSnapshot(snap580, tok, {
+      concurrencyToken: "tok_latest_580",
+    });
+    store.endAuthoritativeSnapshotFetch(tok.fetchEpoch);
+    qc.setQueryData(key, norm);
+
+    let triggerSave!: (
+      vars: Parameters<
+        ReturnType<typeof useSaveOpsCanvasLayout>["mutateAsync"]
+      >[0],
+    ) => Promise<unknown>;
+
+    function HookHarness() {
+      const mutation = useSaveOpsCanvasLayout(tenantId);
+      triggerSave = mutation.mutateAsync;
+      return null;
+    }
+
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <HookHarness />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // 1. Plain independently constructed stale layout body (width 440) MUST NOT
+    //    hijack the store's newer token "tok_latest_580"!
+    await act(async () => {
+      await triggerSave({
+        groups: [
+          {
+            height: 260,
+            id: "grp_z",
+            label: "Zone",
+            nodeIds: [],
+            width: 440,
+            x: 40,
+            y: 40,
+          },
+        ],
+        nodes: { "task:t1": { height: 144, width: 300, x: 100, y: 80 } },
+        version: 1,
+        viewMode: "topology",
+      });
+    });
+    expect(sentBodies.length).toBe(1);
+    expect(sentBodies[0]!.expectedConcurrencyToken).toBeUndefined();
+
+    // 2. Explicit expectedConcurrencyToken IS forwarded cleanly!
+    await act(async () => {
+      await triggerSave({
+        expectedConcurrencyToken: "tok_explicit_caller",
+        layout: {
+          groups: [],
+          nodes: { "task:t1": { height: 144, width: 300, x: 200, y: 80 } },
+          version: 1,
+          viewMode: "topology",
+        },
+      });
+    });
+    expect(sentBodies.length).toBe(2);
+    expect(sentBodies[1]!.expectedConcurrencyToken).toBe("tok_explicit_caller");
+
+    view.unmount();
+    unsub();
   });
 });

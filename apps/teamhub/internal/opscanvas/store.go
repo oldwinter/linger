@@ -1,6 +1,7 @@
 package opscanvas
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -98,16 +99,32 @@ func (s *sidecarStore) withQueueLock(tenantID string, fn func() error) error {
 // withLayoutLock serializes writes to a (tenantID, accountID) layout file
 // across goroutines and processes.
 func (s *sidecarStore) withLayoutLock(tenantID, accountID string, fn func() error) error {
+	return s.withLayoutLockCtx(context.Background(), tenantID, accountID, fn)
+}
+
+// withLayoutLockCtx serializes reads-check-writes on a (tenantID, accountID)
+// layout file across goroutines, multiple *Service/*App instances sharing root,
+// and separate OS processes while honoring ctx cancellation.
+func (s *sidecarStore) withLayoutLockCtx(ctx context.Context, tenantID, accountID string, fn func() error) error {
 	if s == nil {
 		return fn()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	mu := s.pathMutex("layout:" + tenantID + "\x00" + accountID)
 	mu.Lock()
 	defer mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.root == "" {
 		return fn()
 	}
-	return withExclusiveFileLock(s.layoutPath(tenantID, accountID), fn)
+	return withExclusiveFileLockCtx(ctx, s.layoutPath(tenantID, accountID), fn)
 }
 
 // DefaultLayout returns an empty normalized layout snapshot.
@@ -159,12 +176,25 @@ func (s *sidecarStore) LoadLayout(tenantID, accountID string, now time.Time) (La
 
 // SaveLayout validates and atomically persists a layout file with 0600 mode.
 func (s *sidecarStore) SaveLayout(tenantID, accountID string, input Layout, now time.Time) (Layout, error) {
-	normalized, err := ValidateAndNormalizeLayout(input, now)
+	normalized, encoded, err := prepareEncodedLayout(tenantID, accountID, input, now)
 	if err != nil {
 		return Layout{}, err
 	}
 	if s == nil || s.root == "" {
 		return normalized, nil
+	}
+	if err := s.withLayoutLock(tenantID, accountID, func() error {
+		return writeFileAtomic0600(s.layoutPath(tenantID, accountID), encoded)
+	}); err != nil {
+		return Layout{}, err
+	}
+	return cloneLayout(normalized), nil
+}
+
+func prepareEncodedLayout(tenantID, accountID string, input Layout, now time.Time) (Layout, []byte, error) {
+	normalized, err := ValidateAndNormalizeLayout(input, now)
+	if err != nil {
+		return Layout{}, nil, err
 	}
 	env := persistedLayoutEnvelope{
 		SchemaVersion: 1,
@@ -174,19 +204,20 @@ func (s *sidecarStore) SaveLayout(tenantID, accountID string, input Layout, now 
 	}
 	encoded, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
-		return Layout{}, fmt.Errorf("encode ops canvas layout: %w", err)
+		return Layout{}, nil, fmt.Errorf("encode ops canvas layout: %w", err)
 	}
 	if len(encoded) > MaxLayoutBodyBytes*2 {
-		return Layout{}, ErrPayloadTooLarge
+		return Layout{}, nil, ErrPayloadTooLarge
 	}
 	encoded = append(encoded, '\n')
+	return normalized, encoded, nil
+}
 
-	if err := s.withLayoutLock(tenantID, accountID, func() error {
-		return writeFileAtomic0600(s.layoutPath(tenantID, accountID), encoded)
-	}); err != nil {
-		return Layout{}, err
+func (s *sidecarStore) writePreparedLayoutLocked(tenantID, accountID string, encoded []byte) error {
+	if s == nil || s.root == "" {
+		return nil
 	}
-	return cloneLayout(normalized), nil
+	return writeFileAtomic0600(s.layoutPath(tenantID, accountID), encoded)
 }
 
 // LoadQueueRulesLocked reads the tenant's queue-after rules; caller holds lock

@@ -632,19 +632,34 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 		return rec.Code, rec.Header().Get("ETag"), decoded
 	}
 
-	doPut := func(body map[string]any, ifMatch string) (int, string, map[string]any) {
+	doPutWithHeaders := func(target *App, body map[string]any, ifMatchValues []string, setIfMatch bool) (int, string, map[string]any) {
 		raw, err := json.Marshal(body)
 		if err != nil {
 			t.Fatalf("marshal put body: %v", err)
 		}
 		c, rec := opsCanvasTestContext(http.MethodPut, "/v0/tenants/ten_occ/ops-canvas/layout", raw, params, session)
-		if ifMatch != "" {
-			c.Request.Header.Set("If-Match", ifMatch)
+		if setIfMatch {
+			c.Request.Header["If-Match"] = append([]string(nil), ifMatchValues...)
 		}
-		a.putOpsCanvasLayout(c)
+		target.putOpsCanvasLayout(c)
 		var decoded map[string]any
 		_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
 		return rec.Code, rec.Header().Get("ETag"), decoded
+	}
+
+	doPut := func(body map[string]any, ifMatch string) (int, string, map[string]any) {
+		if ifMatch != "" {
+			return doPutWithHeaders(a, body, []string{ifMatch}, true)
+		}
+		return doPutWithHeaders(a, body, nil, false)
+	}
+
+	extractDigest := func(etag string) string {
+		d, weak, invalid := parseOpsCanvasIfMatchHeader([]string{etag}, true)
+		if weak || invalid || d == "" {
+			t.Fatalf("expected strong 64-hex ETag, got %q (weak=%t invalid=%t)", etag, weak, invalid)
+		}
+		return d
 	}
 
 	// Seed initial layout including saved geometry for aged-out t_reopened + grp_saved + grp_zone(width 440).
@@ -652,10 +667,7 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 	if code != http.StatusOK || etag0 == "" {
 		t.Fatalf("initial GET expected 200 + ETag, got status=%d etag=%q", code, etag0)
 	}
-	tok0 := parseOpsCanvasConcurrencyToken(etag0)
-	if tok0 == "" {
-		t.Fatalf("expected non-empty parsed ETag token from %q", etag0)
-	}
+	tok0 := extractDigest(etag0)
 
 	initialBody := map[string]any{
 		"version":                  1,
@@ -674,7 +686,66 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 	if code != http.StatusOK || etag1 == "" || etag1 == etag0 {
 		t.Fatalf("matching conditional PUT expected 200 + rotated ETag, got status=%d etag1=%q etag0=%q", code, etag1, etag0)
 	}
-	tok1 := parseOpsCanvasConcurrencyToken(etag1)
+	// [P2-02] Verify post-save ETag matches a follow-up GET ETag byte-for-byte!
+	_, etag1Get, _ := doGet()
+	if etag1 != etag1Get {
+		t.Fatalf("PUT 200 ETag MUST equal follow-up GET ETag: put=%q get=%q", etag1, etag1Get)
+	}
+	tok1 := extractDigest(etag1)
+
+	// [P2-01] Strict presence-aware precondition parsing & strong ETag comparison:
+	// NEVER degrade supplied malformed/empty/null/weak/wildcard/list preconditions into unconditional writes!
+	baseValidLayout := map[string]any{
+		"version":  1,
+		"viewMode": "topology",
+		"nodes": map[string]any{
+			"task:t_live": map[string]any{"x": 777, "y": 80, "width": 300, "height": 144},
+		},
+		"groups": initialBody["groups"],
+	}
+	bad400Cases := []struct {
+		name          string
+		bodyPatch     map[string]any
+		ifMatchValues []string
+		setIfMatch    bool
+	}{
+		{name: "empty If-Match", ifMatchValues: []string{""}, setIfMatch: true},
+		{name: "malformed W/", ifMatchValues: []string{"W/"}, setIfMatch: true},
+		{name: "wildcard *", ifMatchValues: []string{"*"}, setIfMatch: true},
+		{name: "ETag list", ifMatchValues: []string{etag1 + ", " + etag0}, setIfMatch: true},
+		{name: "multiple If-Match headers", ifMatchValues: []string{etag1, etag1}, setIfMatch: true},
+		{name: "unquoted digest If-Match", ifMatchValues: []string{tok1}, setIfMatch: true},
+		{name: "empty JSON token", bodyPatch: map[string]any{"expectedConcurrencyToken": ""}},
+		{name: "null JSON token", bodyPatch: map[string]any{"expectedConcurrencyToken": nil}},
+		{name: "numeric JSON token", bodyPatch: map[string]any{"expectedConcurrencyToken": 123}},
+		{name: "non-hex JSON token", bodyPatch: map[string]any{"expectedConcurrencyToken": "not-a-64-hex-digest"}},
+	}
+	for _, tc := range bad400Cases {
+		body := make(map[string]any, len(baseValidLayout)+1)
+		for k, v := range baseValidLayout {
+			body[k] = v
+		}
+		for k, v := range tc.bodyPatch {
+			body[k] = v
+		}
+		st, _, resp := doPutWithHeaders(a, body, tc.ifMatchValues, tc.setIfMatch)
+		errObj, _ := resp["error"].(map[string]any)
+		if st != http.StatusBadRequest || errObj["code"] != "OPS_CANVAS_INVALID_PRECONDITION" {
+			t.Fatalf("[P2-01] %s expected 400 OPS_CANVAS_INVALID_PRECONDITION, got status=%d resp=%+v", tc.name, st, resp)
+		}
+	}
+	// Syntactically valid weak validator W/"<matching>" MUST be rejected with 412 + fresh ETag!
+	stWeak, weakRespETag, weakResp := doPutWithHeaders(a, baseValidLayout, []string{"W/" + etag1}, true)
+	weakErrObj, _ := weakResp["error"].(map[string]any)
+	if stWeak != http.StatusPreconditionFailed || weakErrObj["code"] != "OPS_CANVAS_PRECONDITION_FAILED" || weakRespETag != etag1 {
+		t.Fatalf("[P2-01] weak If-Match expected 412 OPS_CANVAS_PRECONDITION_FAILED + fresh ETag %q, got status=%d etag=%q resp=%+v",
+			etag1, stWeak, weakRespETag, weakResp)
+	}
+	// Verify none of the rejected preconditions overwrote x=100!
+	snapAfterBad, err := a.opsCanvas.GetSnapshot(context.Background(), opscanvas.Scope{TenantID: "ten_occ", AccountID: "acc_occ", HumanActorID: "human_occ"})
+	if err != nil || snapAfterBad.Layout.Nodes["task:t_live"].X != 100 {
+		t.Fatalf("[P2-01] rejected precondition mutated persisted layout: err=%v geom=%+v", err, snapAfterBad.Layout.Nodes["task:t_live"])
+	}
 
 	// 2. Pure status tick on already-visible t_live MUST keep ETag identical & allow PUT with tok1!
 	reader.mu.Lock()
@@ -702,7 +773,7 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 	if code != http.StatusOK || etag2 == "" {
 		t.Fatalf("conditional PUT after pure status tick expected 200, got status=%d etag=%q", code, etag2)
 	}
-	tok2 := parseOpsCanvasConcurrencyToken(etag2)
+	tok2 := extractDigest(etag2)
 
 	// 3. Remote client updates grp_zone width 440 -> 580; stale tok2 PUT MUST fail 409 & preserve 580!
 	remoteBody := map[string]any{
@@ -750,11 +821,12 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 		t.Fatalf("stale If-Match PUT expected 409 + fresh ETag, got status=%d etag=%q", code, conflictHeaderETag)
 	}
 
-	// Mismatched If-Match vs expectedConcurrencyToken returns 400 INVALID_REQUEST!
+	// Mismatched If-Match vs expectedConcurrencyToken returns 400 OPS_CANVAS_INVALID_PRECONDITION!
 	staleBody["expectedConcurrencyToken"] = tok2
-	code, _, _ = doPut(staleBody, etag580)
-	if code != http.StatusBadRequest {
-		t.Fatalf("mismatched If-Match vs body token expected 400, got %d", code)
+	code, _, mismatchResp := doPut(staleBody, etag580)
+	mismatchErrObj, _ := mismatchResp["error"].(map[string]any)
+	if code != http.StatusBadRequest || mismatchErrObj["code"] != "OPS_CANVAS_INVALID_PRECONDITION" {
+		t.Fatalf("mismatched If-Match vs body token expected 400 OPS_CANVAS_INVALID_PRECONDITION, got %d resp=%+v", code, mismatchResp)
 	}
 
 	// Confirm remote width 580 and grp_saved were NEVER overwritten!
@@ -773,8 +845,8 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 	}
 
 	// 4. Late task re-entry: t_reopened reopens -> token changes -> stale pre-reentry tok580 PUT fails 409
-	//    and preserves saved (140, 90) & grp_saved!
-	tok580 := parseOpsCanvasConcurrencyToken(etag580)
+	//    and preserves saved (140, 90) AND exact restored grp_saved member IDs [task:t_reopened] ([P3-03])!
+	tok580 := extractDigest(etag580)
 	reader.mu.Lock()
 	rawState = reader.byActor["ten_occ"]
 	rawState.Tasks[1].State = "in_progress"
@@ -810,14 +882,14 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 	if !ok || savedReopenedGeom.X != 140 || savedReopenedGeom.Y != 90 {
 		t.Fatalf("re-entry 409 lost saved task:t_reopened geometry: %+v", savedReopenedGeom)
 	}
-	hasSavedGroup := false
-	for _, g := range snapAfterReentry409.Layout.Groups {
-		if g.ID == "grp_saved" {
-			hasSavedGroup = true
+	var savedGroup *opscanvas.GroupGeometry
+	for i := range snapAfterReentry409.Layout.Groups {
+		if snapAfterReentry409.Layout.Groups[i].ID == "grp_saved" {
+			savedGroup = &snapAfterReentry409.Layout.Groups[i]
 		}
 	}
-	if !hasSavedGroup {
-		t.Fatalf("re-entry 409 lost grp_saved: %+v", snapAfterReentry409.Layout.Groups)
+	if savedGroup == nil || len(savedGroup.NodeIDs) != 1 || savedGroup.NodeIDs[0] != "task:t_reopened" {
+		t.Fatalf("[P3-03] re-entry 409 lost exact restored grp_saved member IDs [task:t_reopened]: %+v", savedGroup)
 	}
 
 	// 5. Omitted token (no expectedConcurrencyToken and no If-Match) stays backward-compatible 200 OK!
@@ -835,14 +907,39 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 		t.Fatalf("backward-compatible unconditional PUT expected 200 + ETag, got status=%d etag=%q", code, etagUncond)
 	}
 
-	// 6. Concurrent conditional PUT race: 4 goroutines race on the exact same starting token ->
-	//    exactly 1 succeeds (200 OK) and 3 receive 409 Conflict with zero data races.
-	sharedTok := parseOpsCanvasConcurrencyToken(etagUncond)
+	// 6. [P2-02 & P3-03] Two SEPARATE *App instances sharing the same dataRoot & reader:
+	//    concurrent multi-goroutine conditional PUTs sharing the same starting token serialize
+	//    via the shared storage file lock -> exact 1 succeeds (200 OK with exact post-save ETag
+	//    matching a subsequent GET!) and exact 1 receives 409 Conflict with fresh ETag!
+	appB := &App{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		broker: realtime.NewBroker(32),
+	}
+	appB.opsCanvas = opscanvas.New(opscanvas.Config{
+		Reader:         reader,
+		DataRoot:       dataRoot,
+		EventPublisher: appB.publishOpsCanvasInvalidation,
+		Logger:         appB.logger,
+		Now:            nowFn,
+	})
+	appB.attachOpsCanvasTracker(dataRoot, nowFn)
+
+	sharedTok := extractDigest(etagUncond)
 	var okCount atomic.Int32
 	var conflictCount atomic.Int32
+	var winningETag atomic.Value
+	var conflictSeenETag atomic.Value
 	var wg sync.WaitGroup
-	for i := 0; i < 4; i += 1 {
-		idx := i
+	contenders := []struct {
+		app *App
+		x   int
+	}{
+		{app: a, x: 310},
+		{app: appB, x: 420},
+	}
+	for _, contender := range contenders {
+		targetApp := contender.app
+		targetX := contender.x
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -851,25 +948,34 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 				"viewMode":                 "topology",
 				"expectedConcurrencyToken": sharedTok,
 				"nodes": map[string]any{
-					"task:t_live":     map[string]any{"x": 300 + idx*10, "y": 80, "width": 300, "height": 144},
+					"task:t_live":     map[string]any{"x": targetX, "y": 80, "width": 300, "height": 144},
 					"task:t_reopened": map[string]any{"x": 140, "y": 90, "width": 300, "height": 144},
 				},
 				"groups": remoteBody["groups"],
 			}
-			st, _, _ := doPut(raceBody, "")
+			st, respETag, _ := doPutWithHeaders(targetApp, raceBody, nil, false)
 			switch st {
 			case http.StatusOK:
 				okCount.Add(1)
+				winningETag.Store(respETag)
 			case http.StatusConflict:
 				conflictCount.Add(1)
+				conflictSeenETag.Store(respETag)
 			default:
-				t.Errorf("concurrent conditional PUT unexpected status %d", st)
+				t.Errorf("two-App concurrent conditional PUT unexpected status %d", st)
 			}
 		}()
 	}
 	wg.Wait()
-	if okCount.Load() != 1 || conflictCount.Load() != 3 {
-		t.Fatalf("concurrent conditional PUT race expected 1x200 + 3x409, got ok=%d conflict=%d",
+	if okCount.Load() != 1 || conflictCount.Load() != 1 {
+		t.Fatalf("two-App concurrent conditional PUT expected 1x200 + 1x409, got ok=%d conflict=%d",
 			okCount.Load(), conflictCount.Load())
+	}
+	_, liveETagAfterTwoApp, _ := doGet()
+	if winningETag.Load().(string) != liveETagAfterTwoApp {
+		t.Fatalf("two-App winner ETag != follow-up GET ETag: win=%q live=%q", winningETag.Load(), liveETagAfterTwoApp)
+	}
+	if conflictSeenETag.Load().(string) != liveETagAfterTwoApp {
+		t.Fatalf("two-App 409 ETag != follow-up GET ETag: conflict=%q live=%q", conflictSeenETag.Load(), liveETagAfterTwoApp)
 	}
 }

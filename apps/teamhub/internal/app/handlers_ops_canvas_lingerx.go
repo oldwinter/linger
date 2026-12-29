@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -9,6 +10,17 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/opscanvas"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+type optionalOpsCanvasJSONField struct {
+	Present bool
+	Raw     json.RawMessage
+}
+
+func (f *optionalOpsCanvasJSONField) UnmarshalJSON(data []byte) error {
+	f.Present = true
+	f.Raw = append([]byte(nil), data...)
+	return nil
+}
 
 func (a *App) opsCanvasScope(c *gin.Context) (opscanvas.Scope, bool) {
 	accountID, _, ok := studioSession(c)
@@ -42,7 +54,7 @@ func (a *App) getOpsCanvasSnapshot(c *gin.Context) {
 		a.writeOpsCanvasError(c, "load ops canvas snapshot", err)
 		return
 	}
-	if etag := formatOpsCanvasETag(computeOpsCanvasConcurrencyToken(snap)); etag != "" {
+	if etag := formatOpsCanvasETag(opscanvas.ComputeConcurrencyToken(snap)); etag != "" {
 		c.Header("ETag", etag)
 	}
 	c.Header("Cache-Control", "no-store")
@@ -118,7 +130,7 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 	}
 	var req struct {
 		httpapi.OpsCanvasLayoutUpdateRequest
-		ExpectedConcurrencyToken *string `json:"expectedConcurrencyToken,omitempty"`
+		ExpectedConcurrencyToken optionalOpsCanvasJSONField `json:"expectedConcurrencyToken"`
 	}
 	err := decodeStrictJSON(
 		http.MaxBytesReader(c.Writer, c.Request.Body, opscanvas.MaxLayoutBodyBytes),
@@ -153,13 +165,44 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 		return
 	}
 
-	bodyToken := ""
-	if req.ExpectedConcurrencyToken != nil {
-		bodyToken = parseOpsCanvasConcurrencyToken(*req.ExpectedConcurrencyToken)
+	ifMatchValues, hasIfMatch := c.Request.Header["If-Match"]
+	headerToken, ifMatchWeak, ifMatchInvalid := parseOpsCanvasIfMatchHeader(ifMatchValues, hasIfMatch)
+	bodyToken, jsonTokenInvalid := parseOpsCanvasJSONConcurrencyToken(
+		req.ExpectedConcurrencyToken.Raw,
+		req.ExpectedConcurrencyToken.Present,
+	)
+	if ifMatchInvalid || jsonTokenInvalid {
+		a.writeError(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_INVALID_PRECONDITION",
+			"Invalid ops canvas concurrency precondition",
+		)
+		return
 	}
-	headerToken := parseOpsCanvasConcurrencyToken(c.GetHeader("If-Match"))
+	if ifMatchWeak {
+		if curSnap, snapErr := a.opsCanvas.GetSnapshot(c.Request.Context(), scope); snapErr == nil {
+			if etag := formatOpsCanvasETag(opscanvas.ComputeConcurrencyToken(curSnap)); etag != "" {
+				c.Header("ETag", etag)
+			}
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Header("X-Content-Type-Options", "nosniff")
+		a.writeError(
+			c,
+			http.StatusPreconditionFailed,
+			"OPS_CANVAS_PRECONDITION_FAILED",
+			"If-Match requires a strong ETag validator",
+		)
+		return
+	}
 	if bodyToken != "" && headerToken != "" && bodyToken != headerToken {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "If-Match header does not match expectedConcurrencyToken")
+		a.writeError(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_INVALID_PRECONDITION",
+			"If-Match header does not match expectedConcurrencyToken",
+		)
 		return
 	}
 	expectedToken := bodyToken
@@ -168,9 +211,9 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 	}
 
 	domainLayout := fromPublicOpsCanvasLayoutRequest(req.OpsCanvasLayoutUpdateRequest)
-	saved, nextToken, err := a.saveOpsCanvasLayoutConditional(c.Request.Context(), scope, domainLayout, expectedToken)
+	saved, nextToken, err := a.opsCanvas.SaveLayoutConditional(c.Request.Context(), scope, domainLayout, expectedToken)
 	if err != nil {
-		var conflictErr *opsCanvasLayoutConflictError
+		var conflictErr *opscanvas.LayoutConflictError
 		if errors.As(err, &conflictErr) {
 			if etag := formatOpsCanvasETag(conflictErr.CurrentToken); etag != "" {
 				c.Header("ETag", etag)

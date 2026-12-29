@@ -2,8 +2,12 @@ package opscanvas
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -523,6 +527,429 @@ func countEnabledRoutinesInZone(automations []AutomationRecord, ownerAccountID s
 		}
 	}
 	return count
+}
+
+// LayoutConflictError reports that a conditional layout save observed a newer
+// authoritative snapshot concurrency token inside the shared storage lock.
+type LayoutConflictError struct {
+	CurrentToken string
+}
+
+func (e *LayoutConflictError) Error() string {
+	return "ops canvas snapshot changed before layout save"
+}
+
+// ComputeConcurrencyToken computes a deterministic 64-char lowercase hex SHA-256
+// token over the authoritative snapshot's persisted layout, visible node
+// topology (including blockedBy and triggers), edges, queue rules, handoff
+// wires (+ pending runs), and zones. Volatile fields (node status, summary,
+// runId, title, updatedAt, generatedAt, revision, conflicts) are intentionally
+// excluded so pure status ticks on already-visible nodes keep the token stable,
+// while any remote layout edit, zone/wire/queue mutation, or late task re-entry
+// changes the token immediately.
+func ComputeConcurrencyToken(snap Snapshot) string {
+	type triggerSig struct {
+		Source         string `json:"source"`
+		TargetRoomID   string `json:"targetRoomId"`
+		TargetAgentID  string `json:"targetAgentId"`
+		DeliveryTarget string `json:"deliveryTarget"`
+	}
+	type nodeSig struct {
+		ID           string       `json:"id"`
+		Kind         string       `json:"kind"`
+		RoomID       string       `json:"roomId"`
+		TaskID       string       `json:"taskId"`
+		ApprovalID   string       `json:"approvalId"`
+		AgentID      string       `json:"agentId"`
+		ParentRoomID string       `json:"parentRoomId"`
+		AutomationID string       `json:"automationId"`
+		BlockedBy    []string     `json:"blockedBy"`
+		Triggers     []triggerSig `json:"triggers"`
+	}
+	type edgeSig struct {
+		ID         string `json:"id"`
+		FromNodeID string `json:"fromNodeId"`
+		ToNodeID   string `json:"toNodeId"`
+		Kind       string `json:"kind"`
+		Label      string `json:"label"`
+	}
+	type queueRuleSig struct {
+		RuleID        string `json:"ruleId"`
+		WaitForNodeID string `json:"waitForNodeId"`
+		QueuedNodeID  string `json:"queuedNodeId"`
+		Status        string `json:"status"`
+	}
+	type pendingRunSig struct {
+		OperationID       string `json:"operationId"`
+		ApprovalRequestID string `json:"approvalRequestId"`
+		Status            string `json:"status"`
+		HopCount          int    `json:"hopCount"`
+	}
+	type wireSig struct {
+		WireID                string          `json:"wireId"`
+		OperationID           string          `json:"operationId"`
+		Source                HandoffEndpoint `json:"source"`
+		Target                HandoffEndpoint `json:"target"`
+		Trigger               string          `json:"trigger"`
+		HandoffPromptTemplate string          `json:"handoffPromptTemplate"`
+		RequireOwnerApproval  bool            `json:"requireOwnerApproval"`
+		YouReview             bool            `json:"youReview"`
+		SendBackLimit         int             `json:"sendBackLimit"`
+		WorkflowTemplateID    string          `json:"workflowTemplateId"`
+		SourceStepID          string          `json:"sourceStepId"`
+		TargetStepID          string          `json:"targetStepId"`
+		HandIn                string          `json:"handIn"`
+		Enabled               bool            `json:"enabled"`
+		MaxHops               int             `json:"maxHops"`
+		PendingRuns           []pendingRunSig `json:"pendingRuns"`
+	}
+	type wikiRefSig struct {
+		RefID       string `json:"refId"`
+		Kind        string `json:"kind"`
+		DocumentID  string `json:"documentId"`
+		WikiPageKey string `json:"wikiPageKey"`
+		Title       string `json:"title"`
+		ReadOnly    bool   `json:"readOnly"`
+	}
+	type zoneSig struct {
+		ZoneID           string       `json:"zoneId"`
+		OperationID      string       `json:"operationId"`
+		Title            string       `json:"title"`
+		Color            string       `json:"color"`
+		MemberRoomIDs    []string     `json:"memberRoomIds"`
+		MemberAgentIDs   []string     `json:"memberAgentIds"`
+		Paused           bool         `json:"paused"`
+		PausedAt         string       `json:"pausedAt"`
+		ArchivedAt       string       `json:"archivedAt"`
+		MountedSlotCount int          `json:"mountedSlotCount"`
+		SharedWikiRefs   []wikiRefSig `json:"sharedWikiRefs"`
+	}
+	type layoutNodeEntry struct {
+		ID     string  `json:"id"`
+		X      float64 `json:"x"`
+		Y      float64 `json:"y"`
+		Width  float64 `json:"width"`
+		Height float64 `json:"height"`
+	}
+	type layoutGroupSig struct {
+		ID      string   `json:"id"`
+		Label   string   `json:"label"`
+		X       float64  `json:"x"`
+		Y       float64  `json:"y"`
+		Width   float64  `json:"width"`
+		Height  float64  `json:"height"`
+		Color   string   `json:"color"`
+		NodeIDs []string `json:"nodeIds"`
+	}
+	type layoutSig struct {
+		Version  int               `json:"version"`
+		ViewMode string            `json:"viewMode"`
+		Viewport *Viewport         `json:"viewport"`
+		Nodes    []layoutNodeEntry `json:"nodes"`
+		Groups   []layoutGroupSig  `json:"groups"`
+	}
+
+	nodes := make([]nodeSig, 0, len(snap.Nodes))
+	for _, n := range snap.Nodes {
+		blocked := append([]string(nil), n.BlockedBy...)
+		sort.Strings(blocked)
+		triggers := make([]triggerSig, 0, len(n.Triggers))
+		for _, tr := range n.Triggers {
+			triggers = append(triggers, triggerSig{
+				Source:         tr.Source,
+				TargetRoomID:   tr.TargetRoomID,
+				TargetAgentID:  tr.TargetAgentID,
+				DeliveryTarget: tr.DeliveryTarget,
+			})
+		}
+		sort.Slice(triggers, func(i, j int) bool {
+			if triggers[i].Source != triggers[j].Source {
+				return triggers[i].Source < triggers[j].Source
+			}
+			if triggers[i].TargetRoomID != triggers[j].TargetRoomID {
+				return triggers[i].TargetRoomID < triggers[j].TargetRoomID
+			}
+			if triggers[i].TargetAgentID != triggers[j].TargetAgentID {
+				return triggers[i].TargetAgentID < triggers[j].TargetAgentID
+			}
+			return triggers[i].DeliveryTarget < triggers[j].DeliveryTarget
+		})
+		nodes = append(nodes, nodeSig{
+			ID:           n.ID,
+			Kind:         string(n.Kind),
+			RoomID:       n.RoomID,
+			TaskID:       n.TaskID,
+			ApprovalID:   n.ApprovalID,
+			AgentID:      n.AgentID,
+			ParentRoomID: n.ParentRoomID,
+			AutomationID: n.AutomationID,
+			BlockedBy:    blocked,
+			Triggers:     triggers,
+		})
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
+
+	edges := make([]edgeSig, 0, len(snap.Edges))
+	for _, e := range snap.Edges {
+		edges = append(edges, edgeSig{
+			ID:         e.ID,
+			FromNodeID: e.FromNodeID,
+			ToNodeID:   e.ToNodeID,
+			Kind:       string(e.Kind),
+			Label:      e.Label,
+		})
+	}
+	sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
+
+	queueRules := make([]queueRuleSig, 0, len(snap.QueueRules))
+	for _, r := range snap.QueueRules {
+		queueRules = append(queueRules, queueRuleSig{
+			RuleID:        r.RuleID,
+			WaitForNodeID: r.WaitForNodeID,
+			QueuedNodeID:  r.QueuedNodeID,
+			Status:        string(r.Status),
+		})
+	}
+	sort.Slice(queueRules, func(i, j int) bool { return queueRules[i].RuleID < queueRules[j].RuleID })
+
+	wires := make([]wireSig, 0, len(snap.HandoffWires))
+	for _, w := range snap.HandoffWires {
+		pending := make([]pendingRunSig, 0, len(w.PendingRuns))
+		for _, pr := range w.PendingRuns {
+			pending = append(pending, pendingRunSig{
+				OperationID:       pr.OperationID,
+				ApprovalRequestID: pr.ApprovalRequestID,
+				Status:            string(pr.Status),
+				HopCount:          pr.HopCount,
+			})
+		}
+		sort.Slice(pending, func(i, j int) bool { return pending[i].OperationID < pending[j].OperationID })
+		wires = append(wires, wireSig{
+			WireID:                w.WireID,
+			OperationID:           w.OperationID,
+			Source:                w.Source,
+			Target:                w.Target,
+			Trigger:               string(w.Trigger),
+			HandoffPromptTemplate: w.HandoffPromptTemplate,
+			RequireOwnerApproval:  w.RequireOwnerApproval,
+			YouReview:             w.YouReview,
+			SendBackLimit:         w.SendBackLimit,
+			WorkflowTemplateID:    w.WorkflowTemplateID,
+			SourceStepID:          w.SourceStepID,
+			TargetStepID:          w.TargetStepID,
+			HandIn:                w.HandIn,
+			Enabled:               w.Enabled,
+			MaxHops:               w.MaxHops,
+			PendingRuns:           pending,
+		})
+	}
+	sort.Slice(wires, func(i, j int) bool { return wires[i].WireID < wires[j].WireID })
+
+	zones := make([]zoneSig, 0, len(snap.Zones))
+	for _, z := range snap.Zones {
+		rooms := append([]string(nil), z.MemberRoomIDs...)
+		sort.Strings(rooms)
+		agents := append([]string(nil), z.MemberAgentIDs...)
+		sort.Strings(agents)
+		refs := make([]wikiRefSig, 0, len(z.SharedWikiRefs))
+		for _, ref := range z.SharedWikiRefs {
+			refs = append(refs, wikiRefSig{
+				RefID:       ref.RefID,
+				Kind:        string(ref.Kind),
+				DocumentID:  ref.DocumentID,
+				WikiPageKey: ref.WikiPageKey,
+				Title:       ref.Title,
+				ReadOnly:    ref.ReadOnly,
+			})
+		}
+		sort.Slice(refs, func(i, j int) bool {
+			if refs[i].RefID != refs[j].RefID {
+				return refs[i].RefID < refs[j].RefID
+			}
+			if refs[i].Kind != refs[j].Kind {
+				return refs[i].Kind < refs[j].Kind
+			}
+			if refs[i].DocumentID != refs[j].DocumentID {
+				return refs[i].DocumentID < refs[j].DocumentID
+			}
+			return refs[i].WikiPageKey < refs[j].WikiPageKey
+		})
+		pausedAt := ""
+		if z.PausedAt != nil {
+			pausedAt = z.PausedAt.UTC().Format(time.RFC3339Nano)
+		}
+		archivedAt := ""
+		if z.ArchivedAt != nil {
+			archivedAt = z.ArchivedAt.UTC().Format(time.RFC3339Nano)
+		}
+		zones = append(zones, zoneSig{
+			ZoneID:           z.ZoneID,
+			OperationID:      z.OperationID,
+			Title:            z.Title,
+			Color:            z.Color,
+			MemberRoomIDs:    rooms,
+			MemberAgentIDs:   agents,
+			Paused:           z.Paused,
+			PausedAt:         pausedAt,
+			ArchivedAt:       archivedAt,
+			MountedSlotCount: z.MountedSlotCount,
+			SharedWikiRefs:   refs,
+		})
+	}
+	sort.Slice(zones, func(i, j int) bool { return zones[i].ZoneID < zones[j].ZoneID })
+
+	layoutNodes := make([]layoutNodeEntry, 0, len(snap.Layout.Nodes))
+	for id, g := range snap.Layout.Nodes {
+		layoutNodes = append(layoutNodes, layoutNodeEntry{
+			ID:     id,
+			X:      g.X,
+			Y:      g.Y,
+			Width:  g.Width,
+			Height: g.Height,
+		})
+	}
+	sort.Slice(layoutNodes, func(i, j int) bool { return layoutNodes[i].ID < layoutNodes[j].ID })
+
+	layoutGroups := make([]layoutGroupSig, 0, len(snap.Layout.Groups))
+	for _, g := range snap.Layout.Groups {
+		nodeIDs := append([]string(nil), g.NodeIDs...)
+		sort.Strings(nodeIDs)
+		layoutGroups = append(layoutGroups, layoutGroupSig{
+			ID:      g.ID,
+			Label:   g.Label,
+			X:       g.X,
+			Y:       g.Y,
+			Width:   g.Width,
+			Height:  g.Height,
+			Color:   g.Color,
+			NodeIDs: nodeIDs,
+		})
+	}
+	sort.Slice(layoutGroups, func(i, j int) bool { return layoutGroups[i].ID < layoutGroups[j].ID })
+
+	payload := struct {
+		Nodes        []nodeSig      `json:"nodes"`
+		Edges        []edgeSig      `json:"edges"`
+		QueueRules   []queueRuleSig `json:"queueRules"`
+		HandoffWires []wireSig      `json:"handoffWires"`
+		Zones        []zoneSig      `json:"zones"`
+		Layout       layoutSig      `json:"layout"`
+	}{
+		Nodes:        nodes,
+		Edges:        edges,
+		QueueRules:   queueRules,
+		HandoffWires: wires,
+		Zones:        zones,
+		Layout: layoutSig{
+			Version:  snap.Layout.Version,
+			ViewMode: string(snap.Layout.ViewMode),
+			Viewport: snap.Layout.Viewport,
+			Nodes:    layoutNodes,
+			Groups:   layoutGroups,
+		},
+	}
+
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Service) buildSnapshotWithLayout(ctx context.Context, scope Scope, now time.Time, layout Layout) (Snapshot, error) {
+	if s == nil || s.reader == nil || s.queue == nil || s.handoff == nil || s.zones == nil {
+		return Snapshot{}, ErrUnavailable
+	}
+	raw, err := s.reader.LoadRawState(ctx, scope, now)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	rules, err := s.queue.ListRulesForAccount(scope)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	wires, err := s.handoff.listWiresForAccountWithVisible(ctx, scope, nil)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	zones, err := s.zones.ListZonesForAccount(scope, false)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return BuildSnapshotWithWiresAndZones(now, raw, rules, wires, zones, layout), nil
+}
+
+// SaveLayoutConditional atomically validates, checks expectedToken (when
+// non-empty) against a live snapshot built inside the cross-instance/cross-
+// process shared layout file lock, persists the layout, and computes the
+// authoritative post-save concurrency token before releasing the lock.
+//
+// When expectedToken is empty, executes a backward-compatible unconditional
+// save under the exact same shared storage lock (so unconditional writers
+// cannot race inside a conditional writer's read-check-write window) and
+// returns the post-save concurrency token when snapshot dependencies are available.
+func (s *Service) SaveLayoutConditional(
+	ctx context.Context,
+	scope Scope,
+	input Layout,
+	expectedToken string,
+) (Layout, string, error) {
+	if s == nil || s.store == nil {
+		return Layout{}, "", ErrUnavailable
+	}
+	if err := validateScope(scope); err != nil {
+		return Layout{}, "", err
+	}
+	expectedToken = strings.TrimSpace(expectedToken)
+	if expectedToken != "" && (s.reader == nil || s.queue == nil || s.handoff == nil || s.zones == nil) {
+		return Layout{}, "", ErrUnavailable
+	}
+
+	now := s.now().UTC()
+	normalized, encoded, err := prepareEncodedLayout(scope.TenantID, scope.AccountID, input, now)
+	if err != nil {
+		return Layout{}, "", err
+	}
+
+	var saved Layout
+	var postSaveToken string
+	lockErr := s.store.withLayoutLockCtx(ctx, scope.TenantID, scope.AccountID, func() error {
+		if expectedToken != "" {
+			existingLayout, loadErr := s.store.LoadLayout(scope.TenantID, scope.AccountID, now)
+			if loadErr != nil {
+				return loadErr
+			}
+			beforeSnap, snapErr := s.buildSnapshotWithLayout(ctx, scope, now, existingLayout)
+			if snapErr != nil {
+				return snapErr
+			}
+			currentToken := ComputeConcurrencyToken(beforeSnap)
+			if currentToken != expectedToken {
+				return &LayoutConflictError{CurrentToken: currentToken}
+			}
+		}
+
+		if writeErr := s.store.writePreparedLayoutLocked(scope.TenantID, scope.AccountID, encoded); writeErr != nil {
+			return writeErr
+		}
+		saved = cloneLayout(normalized)
+
+		// Compute the true post-save concurrency token from a fresh live
+		// snapshot built inside the same shared lock so the returned token
+		// reflects both the committed layout and live visible topology.
+		if s.reader != nil && s.queue != nil && s.handoff != nil && s.zones != nil {
+			if afterSnap, snapErr := s.buildSnapshotWithLayout(ctx, scope, now, saved); snapErr == nil {
+				postSaveToken = ComputeConcurrencyToken(afterSnap)
+			}
+		}
+		return nil
+	})
+	if lockErr != nil {
+		return Layout{}, "", lockErr
+	}
+
+	if s.publisher != nil {
+		s.publisher(ctx, scope.TenantID)
+	}
+	return saved, postSaveToken, nil
 }
 
 // SaveLayout validates and atomically persists the caller's canvas layout in

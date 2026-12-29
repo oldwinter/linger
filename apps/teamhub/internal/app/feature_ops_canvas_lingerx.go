@@ -50,6 +50,7 @@ type opsCanvasService interface {
 	ResolveMountedZoneContextForAgent(ctx context.Context, tenantID, accountID, agentActorID string) ([]opscanvas.MountedContextSlot, error)
 	IsRoutinePausedByZone(ctx context.Context, tenantID, ownerAccountID, roomID, agentActorID string) (bool, string)
 	SaveLayout(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout) (opscanvas.Layout, error)
+	SaveLayoutConditional(ctx context.Context, scope opscanvas.Scope, input opscanvas.Layout, expectedToken string) (opscanvas.Layout, string, error)
 	ExportCanvas(ctx context.Context, scope opscanvas.Scope) (opscanvas.ObsidianCanvasDocument, error)
 	OnAgentWorkSettled(ctx context.Context, tenantID, agentActorID string) error
 	OnWorkItemSettled(ctx context.Context, tenantID, workItemID, state, resolution string, archived bool) error
@@ -86,38 +87,23 @@ type opsCanvasTenantQueueState struct {
 // cycles whose active `queued`/`ready` queue-rule hash is unchanged).
 type opsCanvasSettlementTracker struct {
 	mu             sync.Mutex
-	layoutLocks    [64]sync.Mutex
 	dataRoot       string
 	now            func() time.Time
 	tenants        map[string]*opsCanvasTenantQueueState
 	notifyObserver func(ctx context.Context, tenantID, resource string)
 }
 
-func (t *opsCanvasSettlementTracker) layoutLockFor(tenantID, accountID string) *sync.Mutex {
-	if t == nil {
-		return nil
+func isValidOpsCanvasConcurrencyDigest(s string) bool {
+	if len(s) != 64 {
+		return false
 	}
-	sum := sha256.Sum256([]byte(tenantID + "\x00" + accountID))
-	return &t.layoutLocks[int(sum[0])%len(t.layoutLocks)]
-}
-
-type opsCanvasLayoutConflictError struct {
-	CurrentToken string
-}
-
-func (e *opsCanvasLayoutConflictError) Error() string {
-	return "ops canvas snapshot changed before layout save"
-}
-
-func parseOpsCanvasConcurrencyToken(raw string) string {
-	s := strings.TrimSpace(raw)
-	if len(s) >= 2 && (strings.HasPrefix(s, "W/") || strings.HasPrefix(s, "w/")) {
-		s = strings.TrimSpace(s[2:])
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
 	}
-	if len(s) >= 2 && strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"") {
-		s = s[1 : len(s)-1]
-	}
-	return strings.TrimSpace(s)
+	return true
 }
 
 func formatOpsCanvasETag(token string) string {
@@ -128,359 +114,52 @@ func formatOpsCanvasETag(token string) string {
 	return `"` + token + `"`
 }
 
-// computeOpsCanvasConcurrencyToken computes a deterministic SHA-256 token over
-// the authoritative snapshot's persisted layout, visible node topology, edges,
-// queue rules, handoff wires, and zones. Volatile fields (node status, summary,
-// runId, title, updatedAt, generatedAt, revision, conflicts) are excluded so
-// pure status ticks on already-visible nodes keep the token stable, while any
-// remote layout edit, zone/wire/queue mutation, or late task re-entry changes
-// the token immediately.
-func computeOpsCanvasConcurrencyToken(snap opscanvas.Snapshot) string {
-	type triggerSig struct {
-		Source         string `json:"source"`
-		TargetRoomID   string `json:"targetRoomId"`
-		TargetAgentID  string `json:"targetAgentId"`
-		DeliveryTarget string `json:"deliveryTarget"`
+// parseOpsCanvasIfMatchHeader strictly parses an HTTP If-Match header while
+// distinguishing genuine omission from empty, malformed, wildcard, list, weak,
+// and valid strong 64-hex entity-tag values (RFC 9110 §13.1.1).
+func parseOpsCanvasIfMatchHeader(values []string, present bool) (digest string, weakValid bool, invalid bool) {
+	if !present {
+		return "", false, false
 	}
-	type nodeSig struct {
-		ID           string       `json:"id"`
-		Kind         string       `json:"kind"`
-		RoomID       string       `json:"roomId"`
-		TaskID       string       `json:"taskId"`
-		ApprovalID   string       `json:"approvalId"`
-		AgentID      string       `json:"agentId"`
-		ParentRoomID string       `json:"parentRoomId"`
-		AutomationID string       `json:"automationId"`
-		BlockedBy    []string     `json:"blockedBy"`
-		Triggers     []triggerSig `json:"triggers"`
+	if len(values) != 1 {
+		return "", false, true
 	}
-	type edgeSig struct {
-		ID         string `json:"id"`
-		FromNodeID string `json:"fromNodeId"`
-		ToNodeID   string `json:"toNodeId"`
-		Kind       string `json:"kind"`
-		Label      string `json:"label"`
+	val := strings.TrimSpace(values[0])
+	if val == "" || val == "*" || strings.Contains(val, ",") {
+		return "", false, true
 	}
-	type queueRuleSig struct {
-		RuleID        string `json:"ruleId"`
-		WaitForNodeID string `json:"waitForNodeId"`
-		QueuedNodeID  string `json:"queuedNodeId"`
-		Status        string `json:"status"`
-	}
-	type pendingRunSig struct {
-		OperationID       string `json:"operationId"`
-		ApprovalRequestID string `json:"approvalRequestId"`
-		Status            string `json:"status"`
-		HopCount          int    `json:"hopCount"`
-	}
-	type wireSig struct {
-		WireID                string                    `json:"wireId"`
-		OperationID           string                    `json:"operationId"`
-		Source                opscanvas.HandoffEndpoint `json:"source"`
-		Target                opscanvas.HandoffEndpoint `json:"target"`
-		Trigger               string                    `json:"trigger"`
-		HandoffPromptTemplate string                    `json:"handoffPromptTemplate"`
-		RequireOwnerApproval  bool                      `json:"requireOwnerApproval"`
-		YouReview             bool                      `json:"youReview"`
-		SendBackLimit         int                       `json:"sendBackLimit"`
-		WorkflowTemplateID    string                    `json:"workflowTemplateId"`
-		SourceStepID          string                    `json:"sourceStepId"`
-		TargetStepID          string                    `json:"targetStepId"`
-		HandIn                string                    `json:"handIn"`
-		Enabled               bool                      `json:"enabled"`
-		MaxHops               int                       `json:"maxHops"`
-		PendingRuns           []pendingRunSig           `json:"pendingRuns"`
-	}
-	type wikiRefSig struct {
-		RefID       string `json:"refId"`
-		Kind        string `json:"kind"`
-		DocumentID  string `json:"documentId"`
-		WikiPageKey string `json:"wikiPageKey"`
-		Title       string `json:"title"`
-		ReadOnly    bool   `json:"readOnly"`
-	}
-	type zoneSig struct {
-		ZoneID           string       `json:"zoneId"`
-		OperationID      string       `json:"operationId"`
-		Title            string       `json:"title"`
-		Color            string       `json:"color"`
-		MemberRoomIDs    []string     `json:"memberRoomIds"`
-		MemberAgentIDs   []string     `json:"memberAgentIds"`
-		Paused           bool         `json:"paused"`
-		PausedAt         string       `json:"pausedAt"`
-		ArchivedAt       string       `json:"archivedAt"`
-		MountedSlotCount int          `json:"mountedSlotCount"`
-		SharedWikiRefs   []wikiRefSig `json:"sharedWikiRefs"`
-	}
-	type layoutNodeEntry struct {
-		ID     string  `json:"id"`
-		X      float64 `json:"x"`
-		Y      float64 `json:"y"`
-		Width  float64 `json:"width"`
-		Height float64 `json:"height"`
-	}
-	type layoutGroupSig struct {
-		ID      string   `json:"id"`
-		Label   string   `json:"label"`
-		X       float64  `json:"x"`
-		Y       float64  `json:"y"`
-		Width   float64  `json:"width"`
-		Height  float64  `json:"height"`
-		Color   string   `json:"color"`
-		NodeIDs []string `json:"nodeIds"`
-	}
-	type layoutSig struct {
-		Version  int                 `json:"version"`
-		ViewMode string              `json:"viewMode"`
-		Viewport *opscanvas.Viewport `json:"viewport"`
-		Nodes    []layoutNodeEntry   `json:"nodes"`
-		Groups   []layoutGroupSig    `json:"groups"`
-	}
-
-	nodes := make([]nodeSig, 0, len(snap.Nodes))
-	for _, n := range snap.Nodes {
-		blocked := append([]string(nil), n.BlockedBy...)
-		sort.Strings(blocked)
-		triggers := make([]triggerSig, 0, len(n.Triggers))
-		for _, tr := range n.Triggers {
-			triggers = append(triggers, triggerSig{
-				Source:         tr.Source,
-				TargetRoomID:   tr.TargetRoomID,
-				TargetAgentID:  tr.TargetAgentID,
-				DeliveryTarget: tr.DeliveryTarget,
-			})
+	if strings.HasPrefix(val, "W/") {
+		rest := val[2:]
+		if len(rest) >= 3 && rest[0] == '"' && rest[len(rest)-1] == '"' && !strings.Contains(rest[1:len(rest)-1], `"`) {
+			return "", true, false
 		}
-		sort.Slice(triggers, func(i, j int) bool {
-			if triggers[i].Source != triggers[j].Source {
-				return triggers[i].Source < triggers[j].Source
-			}
-			if triggers[i].TargetRoomID != triggers[j].TargetRoomID {
-				return triggers[i].TargetRoomID < triggers[j].TargetRoomID
-			}
-			if triggers[i].TargetAgentID != triggers[j].TargetAgentID {
-				return triggers[i].TargetAgentID < triggers[j].TargetAgentID
-			}
-			return triggers[i].DeliveryTarget < triggers[j].DeliveryTarget
-		})
-		nodes = append(nodes, nodeSig{
-			ID:           n.ID,
-			Kind:         string(n.Kind),
-			RoomID:       n.RoomID,
-			TaskID:       n.TaskID,
-			ApprovalID:   n.ApprovalID,
-			AgentID:      n.AgentID,
-			ParentRoomID: n.ParentRoomID,
-			AutomationID: n.AutomationID,
-			BlockedBy:    blocked,
-			Triggers:     triggers,
-		})
+		return "", false, true
 	}
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
-
-	edges := make([]edgeSig, 0, len(snap.Edges))
-	for _, e := range snap.Edges {
-		edges = append(edges, edgeSig{
-			ID:         e.ID,
-			FromNodeID: e.FromNodeID,
-			ToNodeID:   e.ToNodeID,
-			Kind:       string(e.Kind),
-			Label:      e.Label,
-		})
+	if len(val) == 66 && val[0] == '"' && val[65] == '"' && isValidOpsCanvasConcurrencyDigest(val[1:65]) {
+		return val[1:65], false, false
 	}
-	sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
-
-	queueRules := make([]queueRuleSig, 0, len(snap.QueueRules))
-	for _, r := range snap.QueueRules {
-		queueRules = append(queueRules, queueRuleSig{
-			RuleID:        r.RuleID,
-			WaitForNodeID: r.WaitForNodeID,
-			QueuedNodeID:  r.QueuedNodeID,
-			Status:        string(r.Status),
-		})
-	}
-	sort.Slice(queueRules, func(i, j int) bool { return queueRules[i].RuleID < queueRules[j].RuleID })
-
-	wires := make([]wireSig, 0, len(snap.HandoffWires))
-	for _, w := range snap.HandoffWires {
-		pending := make([]pendingRunSig, 0, len(w.PendingRuns))
-		for _, pr := range w.PendingRuns {
-			pending = append(pending, pendingRunSig{
-				OperationID:       pr.OperationID,
-				ApprovalRequestID: pr.ApprovalRequestID,
-				Status:            string(pr.Status),
-				HopCount:          pr.HopCount,
-			})
-		}
-		sort.Slice(pending, func(i, j int) bool { return pending[i].OperationID < pending[j].OperationID })
-		wires = append(wires, wireSig{
-			WireID:                w.WireID,
-			OperationID:           w.OperationID,
-			Source:                w.Source,
-			Target:                w.Target,
-			Trigger:               string(w.Trigger),
-			HandoffPromptTemplate: w.HandoffPromptTemplate,
-			RequireOwnerApproval:  w.RequireOwnerApproval,
-			YouReview:             w.YouReview,
-			SendBackLimit:         w.SendBackLimit,
-			WorkflowTemplateID:    w.WorkflowTemplateID,
-			SourceStepID:          w.SourceStepID,
-			TargetStepID:          w.TargetStepID,
-			HandIn:                w.HandIn,
-			Enabled:               w.Enabled,
-			MaxHops:               w.MaxHops,
-			PendingRuns:           pending,
-		})
-	}
-	sort.Slice(wires, func(i, j int) bool { return wires[i].WireID < wires[j].WireID })
-
-	zones := make([]zoneSig, 0, len(snap.Zones))
-	for _, z := range snap.Zones {
-		rooms := append([]string(nil), z.MemberRoomIDs...)
-		sort.Strings(rooms)
-		agents := append([]string(nil), z.MemberAgentIDs...)
-		sort.Strings(agents)
-		refs := make([]wikiRefSig, 0, len(z.SharedWikiRefs))
-		for _, ref := range z.SharedWikiRefs {
-			refs = append(refs, wikiRefSig{
-				RefID:       ref.RefID,
-				Kind:        string(ref.Kind),
-				DocumentID:  ref.DocumentID,
-				WikiPageKey: ref.WikiPageKey,
-				Title:       ref.Title,
-				ReadOnly:    ref.ReadOnly,
-			})
-		}
-		sort.Slice(refs, func(i, j int) bool {
-			if refs[i].RefID != refs[j].RefID {
-				return refs[i].RefID < refs[j].RefID
-			}
-			if refs[i].Kind != refs[j].Kind {
-				return refs[i].Kind < refs[j].Kind
-			}
-			if refs[i].DocumentID != refs[j].DocumentID {
-				return refs[i].DocumentID < refs[j].DocumentID
-			}
-			return refs[i].WikiPageKey < refs[j].WikiPageKey
-		})
-		pausedAt := ""
-		if z.PausedAt != nil {
-			pausedAt = z.PausedAt.UTC().Format(time.RFC3339Nano)
-		}
-		archivedAt := ""
-		if z.ArchivedAt != nil {
-			archivedAt = z.ArchivedAt.UTC().Format(time.RFC3339Nano)
-		}
-		zones = append(zones, zoneSig{
-			ZoneID:           z.ZoneID,
-			OperationID:      z.OperationID,
-			Title:            z.Title,
-			Color:            z.Color,
-			MemberRoomIDs:    rooms,
-			MemberAgentIDs:   agents,
-			Paused:           z.Paused,
-			PausedAt:         pausedAt,
-			ArchivedAt:       archivedAt,
-			MountedSlotCount: z.MountedSlotCount,
-			SharedWikiRefs:   refs,
-		})
-	}
-	sort.Slice(zones, func(i, j int) bool { return zones[i].ZoneID < zones[j].ZoneID })
-
-	layoutNodes := make([]layoutNodeEntry, 0, len(snap.Layout.Nodes))
-	for id, g := range snap.Layout.Nodes {
-		layoutNodes = append(layoutNodes, layoutNodeEntry{
-			ID:     id,
-			X:      g.X,
-			Y:      g.Y,
-			Width:  g.Width,
-			Height: g.Height,
-		})
-	}
-	sort.Slice(layoutNodes, func(i, j int) bool { return layoutNodes[i].ID < layoutNodes[j].ID })
-
-	layoutGroups := make([]layoutGroupSig, 0, len(snap.Layout.Groups))
-	for _, g := range snap.Layout.Groups {
-		nodeIDs := append([]string(nil), g.NodeIDs...)
-		sort.Strings(nodeIDs)
-		layoutGroups = append(layoutGroups, layoutGroupSig{
-			ID:      g.ID,
-			Label:   g.Label,
-			X:       g.X,
-			Y:       g.Y,
-			Width:   g.Width,
-			Height:  g.Height,
-			Color:   g.Color,
-			NodeIDs: nodeIDs,
-		})
-	}
-	sort.Slice(layoutGroups, func(i, j int) bool { return layoutGroups[i].ID < layoutGroups[j].ID })
-
-	payload := struct {
-		Nodes        []nodeSig      `json:"nodes"`
-		Edges        []edgeSig      `json:"edges"`
-		QueueRules   []queueRuleSig `json:"queueRules"`
-		HandoffWires []wireSig      `json:"handoffWires"`
-		Zones        []zoneSig      `json:"zones"`
-		Layout       layoutSig      `json:"layout"`
-	}{
-		Nodes:        nodes,
-		Edges:        edges,
-		QueueRules:   queueRules,
-		HandoffWires: wires,
-		Zones:        zones,
-		Layout: layoutSig{
-			Version:  snap.Layout.Version,
-			ViewMode: string(snap.Layout.ViewMode),
-			Viewport: snap.Layout.Viewport,
-			Nodes:    layoutNodes,
-			Groups:   layoutGroups,
-		},
-	}
-
-	raw, _ := json.Marshal(payload)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	return "", false, true
 }
 
-func (a *App) saveOpsCanvasLayoutConditional(
-	ctx context.Context,
-	scope opscanvas.Scope,
-	input opscanvas.Layout,
-	expectedToken string,
-) (opscanvas.Layout, string, error) {
-	if lock := a.opsCanvasTracker().layoutLockFor(scope.TenantID, scope.AccountID); lock != nil {
-		lock.Lock()
-		defer lock.Unlock()
+// parseOpsCanvasJSONConcurrencyToken strictly parses an explicit
+// expectedConcurrencyToken JSON field, rejecting null, empty/whitespace,
+// non-string, and non-64-hex values whenever the key is present.
+func parseOpsCanvasJSONConcurrencyToken(raw json.RawMessage, present bool) (digest string, invalid bool) {
+	if !present {
+		return "", false
 	}
-
-	if expectedToken != "" {
-		currentSnap, err := a.opsCanvas.GetSnapshot(ctx, scope)
-		if err != nil {
-			return opscanvas.Layout{}, "", err
-		}
-		currentToken := computeOpsCanvasConcurrencyToken(currentSnap)
-		if currentToken != expectedToken {
-			return opscanvas.Layout{}, currentToken, &opsCanvasLayoutConflictError{
-				CurrentToken: currentToken,
-			}
-		}
-		saved, err := a.opsCanvas.SaveLayout(ctx, scope, input)
-		if err != nil {
-			return opscanvas.Layout{}, "", err
-		}
-		postSnap := currentSnap
-		postSnap.Layout = saved
-		return saved, computeOpsCanvasConcurrencyToken(postSnap), nil
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", true
 	}
-
-	saved, err := a.opsCanvas.SaveLayout(ctx, scope, input)
-	if err != nil {
-		return opscanvas.Layout{}, "", err
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", true
 	}
-	if postSnap, snapErr := a.opsCanvas.GetSnapshot(ctx, scope); snapErr == nil {
-		return saved, computeOpsCanvasConcurrencyToken(postSnap), nil
+	if !isValidOpsCanvasConcurrencyDigest(s) {
+		return "", true
 	}
-	return saved, "", nil
+	return s, false
 }
 
 func newOpsCanvasSettlementTracker(dataRoot string, nowFn func() time.Time) *opsCanvasSettlementTracker {
