@@ -32,3 +32,27 @@ func precheckFileLinkCount(_ string, info os.FileInfo) (uint64, error) {
 func isPrecheckReparsePoint(_ string, info os.FileInfo) bool {
 	return info == nil || info.Mode()&os.ModeSymlink != 0
 }
+
+func precheckVerifyRegularSingleLinkControlFile(target string, info os.FileInfo) bool {
+	if info == nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false
+	}
+	links, err := precheckFileLinkCount(target, info)
+	if err != nil || links != 1 {
+		return false
+	}
+	fd, openErr := syscall.Open(target, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if openErr != nil {
+		return errors.Is(openErr, syscall.ENOENT)
+	}
+	defer func() { _ = syscall.Close(fd) }()
+
+	var fst syscall.Stat_t
+	if err := syscall.Fstat(fd, &fst); err != nil {
+		return false
+	}
+	if fst.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return false
+	}
+	return precheckStatNlinkUint64(fst.Nlink) == 1
+}

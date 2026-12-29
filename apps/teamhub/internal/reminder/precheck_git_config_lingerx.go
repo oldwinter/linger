@@ -231,27 +231,53 @@ func streamInspectGitConfigScopeKeysWithPolicy(
 func isBlockedRepoGitConfigKey(lowerName string) bool {
 	if strings.HasPrefix(lowerName, "includeif.") ||
 		strings.HasPrefix(lowerName, "filter.") ||
+		strings.HasPrefix(lowerName, "mergetool.") ||
+		strings.HasPrefix(lowerName, "difftool.") ||
+		strings.HasPrefix(lowerName, "uploadpack.") ||
+		strings.HasPrefix(lowerName, "alias.") ||
+		strings.HasPrefix(lowerName, "pager.") ||
+		strings.HasPrefix(lowerName, "browser.") ||
+		strings.HasPrefix(lowerName, "man.") ||
+		strings.HasPrefix(lowerName, "sendemail.") ||
 		(strings.HasPrefix(lowerName, "diff.") &&
 			(strings.HasSuffix(lowerName, ".command") ||
 				strings.HasSuffix(lowerName, ".textconv") ||
 				strings.HasSuffix(lowerName, ".cachetextconv"))) ||
+		(strings.HasPrefix(lowerName, "merge.") &&
+			(strings.HasSuffix(lowerName, ".driver") ||
+				strings.HasSuffix(lowerName, ".recursive"))) ||
 		(strings.HasPrefix(lowerName, "submodule.") &&
 			(strings.HasSuffix(lowerName, ".ignore") ||
 				strings.HasSuffix(lowerName, ".update"))) ||
 		(strings.HasPrefix(lowerName, "credential.") && strings.HasSuffix(lowerName, ".helper")) ||
 		(strings.HasPrefix(lowerName, "gpg.") && strings.HasSuffix(lowerName, ".program")) ||
-		(strings.HasPrefix(lowerName, "remote.") && (strings.HasSuffix(lowerName, ".uploadpack") || strings.HasSuffix(lowerName, ".receivepack"))) {
+		(strings.HasPrefix(lowerName, "protocol.") && strings.HasSuffix(lowerName, ".allow")) ||
+		(strings.HasPrefix(lowerName, "remote.") &&
+			(strings.HasSuffix(lowerName, ".uploadpack") ||
+				strings.HasSuffix(lowerName, ".receivepack") ||
+				strings.HasSuffix(lowerName, ".vcs") ||
+				strings.HasSuffix(lowerName, ".proxy"))) {
 		return true
 	}
 	// Single-valued keys overridden safely on every invocation by -c and
 	// GIT_CONFIG_* (core.hooksPath=/dev/null, core.fsmonitor=false,
-	// core.sshCommand=false, core.askPass=false, core.editor=true) are
-	// intentionally not rejected here so real Husky and developer repositories
-	// remain usable. Multi-valued keys like core.gitProxy (first-match-wins)
-	// and command-executing/submodule driver keys remain blocked fail-closed.
+	// core.sshCommand=false, core.askPass=false, core.editor=true,
+	// core.pager=cat) are intentionally not rejected here so real Husky and
+	// developer repositories remain usable. Multi-valued keys like
+	// core.gitProxy (first-match-wins) and command-executing/driver/attribute/
+	// rename-limit/submodule keys remain blocked fail-closed.
 	switch lowerName {
 	case "include.path",
 		"core.gitproxy",
+		"core.alternaterefscommand",
+		"core.alternaterefsprefixes",
+		"attr.tree",
+		"log.diffmerges",
+		"merge.default",
+		"merge.tool",
+		"merge.renamelimit",
+		"diff.renamelimit",
+		"diff.tool",
 		"blame.ignorerevsfile",
 		"mailmap.file",
 		"mailmap.blob",
@@ -265,13 +291,26 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 		"commit.template",
 		"diff.external",
 		"fsck.skiplist",
+		"fetch.fsck.skiplist",
+		"receive.fsck.skiplist",
+		"transfer.fsck.skiplist",
 		"core.notesref",
 		"notes.displayref",
 		"gpg.program",
 		"gpg.openpgp.program",
 		"gpg.ssh.program",
 		"gpg.x509.program",
+		"gpg.ssh.allowedsignersfile",
+		"gpg.ssh.revocationfile",
+		"gpg.ssh.defaultkeycommand",
 		"credential.helper",
+		"sequence.editor",
+		"web.browser",
+		"help.browser",
+		"interactive.difffilter",
+		"imap.tunnel",
+		"grep.fallbacktonoindex",
+		"protocol.allow",
 		"http.cookiefile",
 		"http.sslcainfo",
 		"http.sslcert",

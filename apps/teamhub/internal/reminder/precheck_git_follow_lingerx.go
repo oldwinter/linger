@@ -467,27 +467,74 @@ func verifyGitSingleCommitRev(
 	return execErr == nil && code == 0 && !out.Truncated() && strings.TrimSpace(string(out.Bytes())) != "", false, false
 }
 
-func collectGitFollowProbeFlags(subArgs []string) []string {
+func isGitFollowCommitFilterSeparateValueFlag(arg string) bool {
+	switch arg {
+	case "--author", "--committer", "--grep", "--grep-reflog",
+		"--since", "--after", "--until", "--before", "--since-as-filter",
+		"--max-age", "--min-age":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGitFollowCommitFilterEqFlag(name string) bool {
+	switch name {
+	case "--author", "--committer", "--grep", "--grep-reflog",
+		"--since", "--after", "--until", "--before", "--since-as-filter",
+		"--max-age", "--min-age",
+		"--min-parents", "--max-parents",
+		"--exclude", "--ancestry-path", "--no-walk":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGitFollowCommitFilterBoolFlag(name string) bool {
+	switch name {
+	case "--all-match", "--invert-grep",
+		"--regexp-ignore-case", "--basic-regexp", "--extended-regexp",
+		"--fixed-strings", "--perl-regexp",
+		"--merges", "--no-merges",
+		"--no-min-parents", "--no-max-parents",
+		"--ancestry-path", "--left-only", "--right-only",
+		"--cherry-pick", "--cherry", "--cherry-mark", "--boundary",
+		"--simplify-merges", "--full-history", "--dense", "--sparse",
+		"--simplify-by-decoration", "--exclude-first-parent-only",
+		"--no-walk", "--do-walk":
+		return true
+	default:
+		return false
+	}
+}
+
+func collectGitFollowProbeFlags(subcommand string, subArgs []string) []string {
 	var flags []string
 	addedAll := false
-	skipNext := false
-	for _, arg := range subArgs {
-		if skipNext {
-			skipNext = false
-			continue
-		}
+	for i := 0; i < len(subArgs); i++ {
+		arg := subArgs[i]
 		if arg == "--" {
 			break
 		}
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
-		if isGitLogNonPathValueFlag(arg) || isGitSeparatePathValueFlag(arg) || arg == "-L" {
+		if isGitFollowCommitFilterSeparateValueFlag(arg) {
+			if i+1 < len(subArgs) {
+				flags = append(flags, arg, subArgs[i+1])
+				i++
+			}
+			continue
+		}
+		if isGitSeparatePathValueFlag(arg) || arg == "-L" ||
+			(subcommand == "blame" && isGitBlameNonPathValueFlag(arg)) ||
+			(subcommand != "blame" && isGitLogNonPathValueFlag(arg)) {
 			if arg == "--glob" && !addedAll {
 				flags = append(flags, "--all")
 				addedAll = true
 			}
-			skipNext = true
+			i++
 			continue
 		}
 		name, _, hasEq := strings.Cut(arg, "=")
@@ -497,6 +544,12 @@ func collectGitFollowProbeFlags(subArgs []string) []string {
 				flags = append(flags, "--all")
 				addedAll = true
 			}
+		case hasEq && isGitFollowCommitFilterEqFlag(name):
+			flags = append(flags, arg)
+		case !hasEq && isGitFollowCommitFilterBoolFlag(name):
+			flags = append(flags, arg)
+		case subcommand != "blame" && (arg == "-i" || arg == "-E" || arg == "-F" || arg == "-P"):
+			flags = append(flags, arg)
 		case !hasEq && isGitLongFlagPrefix("--author-date-order", name, 10):
 			flags = append(flags, "--author-date-order")
 		case !hasEq && isGitLongFlagPrefix("--date-order", name, 7):
@@ -530,8 +583,8 @@ func inspectConfinedGitFollowHistory(
 	env []string,
 	topLevel string,
 ) (safe bool, validRecords int, timedOut, canceled bool) {
-	probeArgs := []string{"log", "--follow", "-m", "--format=", "--raw", "--no-abbrev", "-z"}
-	probeArgs = append(probeArgs, collectGitFollowProbeFlags(inv.subArgs)...)
+	probeArgs := []string{"-c", "diff.renameLimit=0", "log", "--follow", "--diff-merges=separate", "--format=", "--raw", "--no-abbrev", "-z"}
+	probeArgs = append(probeArgs, collectGitFollowProbeFlags(inv.subcommand, inv.subArgs)...)
 	probeArgs = append(probeArgs, leadRevs...)
 	probeArgs = append(probeArgs, "--", repoRelSlash)
 
