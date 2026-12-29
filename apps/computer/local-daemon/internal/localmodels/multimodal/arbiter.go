@@ -990,7 +990,7 @@ func ComputeSafeMultimodalBudget(totalBytes, metalWorkingSetBytes uint64) uint64
 		safe = Default24GBSafeBudgetBytes
 		if metalWorkingSetBytes > 0 {
 			// Respect Metal's working set ceiling with headroom for system compositor.
-			metalBound := (metalWorkingSetBytes * 90) / 100
+			metalBound := mulPercentFloor(metalWorkingSetBytes, 90)
 			if metalBound > 0 && metalBound < safe {
 				safe = metalBound
 			}
@@ -1002,6 +1002,15 @@ func ComputeSafeMultimodalBudget(totalBytes, metalWorkingSetBytes uint64) uint64
 		return Default24GBSafeBudgetBytes
 	}
 	return safe
+}
+
+// mulPercentFloor computes floor(bytes * pct / 100) without uint64 overflow
+// for any bytes in [0, math.MaxUint64] and pct in [0, 100].
+func mulPercentFloor(bytes, pct uint64) uint64 {
+	if pct >= 100 {
+		return bytes
+	}
+	return (bytes/100)*pct + ((bytes%100)*pct)/100
 }
 
 // NewMemoryArbiter initializes a MemoryArbiter calibrated to cfg.
@@ -3120,8 +3129,17 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 		skipEvictModality = ""
 		skipEvictProvider = resolvedProvider
 	}
+	const (
+		maxUnnamedUnloadPasses = 8
+		maxTotalUnloadPasses   = 32
+	)
 	evictedResidentGen := make(map[string]uint64)
 	unloadedLLMSet := make(map[string]struct{})
+	pendingUnnamedShrinkCheck := false
+	unnamedUnloadPasses := 0
+	totalUnloadPasses := 0
+	var lastUnnamedCount int
+	var lastUnnamedBytes uint64
 	var yieldedModels []string
 	didYieldAny := false
 	reconciledOnce := false
@@ -3170,19 +3188,42 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 			evictableResidentBytes = saturatingAddUint64(evictableResidentBytes, r.memoryBytes)
 		}
 
+		// Track unnamed unpinned models across unload passes: attempt UnloadModel(ctx, "")
+		// at most once unless unnamed count/bytes strictly decreased, so non-shrinking
+		// unnamed entries promptly mark "" non-evictable instead of spinning.
+		var curUnnamedCount int
+		var curUnnamedBytes uint64
+		for _, m := range snap.unpinnedResident {
+			if m.ID == "" {
+				curUnnamedCount++
+				curUnnamedBytes = saturatingAddUint64(curUnnamedBytes, m.MemoryBytes)
+			}
+		}
+		if pendingUnnamedShrinkCheck {
+			pendingUnnamedShrinkCheck = false
+			if curUnnamedCount > 0 {
+				unnamedShrank := (curUnnamedCount < lastUnnamedCount ||
+					(curUnnamedCount == lastUnnamedCount && curUnnamedBytes < lastUnnamedBytes)) &&
+					unnamedUnloadPasses < maxUnnamedUnloadPasses
+				if !unnamedShrank {
+					unloadedLLMSet[""] = struct{}{}
+				}
+			}
+		}
+
 		// Likewise, any unpinned LLM we already attempted to unload in this
-		// Acquire pass that is still reported loaded must be accounted as
-		// non-evictable remaining memory rather than assumed freed.
+		// Acquire pass that is still reported loaded (or after exhausting the
+		// bounded unload-pass cap) must be accounted as non-evictable remaining
+		// memory rather than assumed freed.
 		unpinned := make([]LoadedModelInfo, 0, len(snap.unpinnedResident))
 		var evictableLLMBytes uint64
 		stillLoadedAfterUnload := false
 		for _, m := range snap.unpinnedResident {
-			if m.ID != "" {
-				if _, alreadyUnloaded := unloadedLLMSet[m.ID]; alreadyUnloaded {
-					nonEvictableBytes = saturatingAddUint64(nonEvictableBytes, m.MemoryBytes)
-					stillLoadedAfterUnload = true
-					continue
-				}
+			_, alreadyUnloaded := unloadedLLMSet[m.ID]
+			if alreadyUnloaded || totalUnloadPasses >= maxTotalUnloadPasses {
+				nonEvictableBytes = saturatingAddUint64(nonEvictableBytes, m.MemoryBytes)
+				stillLoadedAfterUnload = true
+				continue
 			}
 			unpinned = append(unpinned, m)
 			evictableLLMBytes = saturatingAddUint64(evictableLLMBytes, m.MemoryBytes)
@@ -3231,15 +3272,19 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 
 		switch {
 		case exclusive:
-			if stillLoadedAfterUnload {
-				return nil, newArbiterLeaseError(ErrSoftYieldFailed, nil, "unpinned LLM remained resident after unload")
-			}
 			if minRequired > a.safeBudgetBytes {
 				return nil, newArbiterLeaseError(
 					ErrExceedsMemoryBudget,
 					nil,
 					fmt.Sprintf("pinned=%d + non_evictable=%d + requested=%d exceeds safe_budget=%d",
 						pinnedBytes, nonEvictableBytes, requestedPeak, a.safeBudgetBytes),
+				)
+			}
+			if stillLoadedAfterUnload {
+				return nil, newArbiterLeaseError(
+					ErrExceedsMemoryBudget,
+					nil,
+					"unpinned LLM remained resident after unload for exclusive lease",
 				)
 			}
 			if req.DisallowSoftYield && (len(evictableResidents) > 0 || len(unpinned) > 0) {
@@ -3273,18 +3318,26 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 				if a.isClosed() {
 					return nil, ErrArbiterClosed
 				}
-				yielded, unloadErr := a.unloadModels(ctx, unpinned)
+				unloadBatch, hasUnnamed := dedupeUnnamedUnloadModels(unpinned)
+				yielded, unloadErr := a.unloadModels(ctx, unloadBatch)
 				if unloadErr != nil {
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
 					return nil, newArbiterLeaseError(ErrSoftYieldFailed, unloadErr, "")
 				}
-				for _, m := range unpinned {
+				for _, m := range unloadBatch {
 					if m.ID != "" {
 						unloadedLLMSet[m.ID] = struct{}{}
 					}
 				}
+				if hasUnnamed {
+					pendingUnnamedShrinkCheck = true
+					unnamedUnloadPasses++
+					lastUnnamedCount = curUnnamedCount
+					lastUnnamedBytes = curUnnamedBytes
+				}
+				totalUnloadPasses++
 				yieldedModels = append(yieldedModels, yielded...)
 				didEvictOrUnload = true
 				didYieldAny = true
@@ -3374,18 +3427,26 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 				if a.isClosed() {
 					return nil, ErrArbiterClosed
 				}
-				yielded, unloadErr := a.unloadModels(ctx, toUnload)
+				unloadBatch, hasUnnamed := dedupeUnnamedUnloadModels(toUnload)
+				yielded, unloadErr := a.unloadModels(ctx, unloadBatch)
 				if unloadErr != nil {
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
 					return nil, newArbiterLeaseError(ErrSoftYieldFailed, unloadErr, "")
 				}
-				for _, m := range toUnload {
+				for _, m := range unloadBatch {
 					if m.ID != "" {
 						unloadedLLMSet[m.ID] = struct{}{}
 					}
 				}
+				if hasUnnamed {
+					pendingUnnamedShrinkCheck = true
+					unnamedUnloadPasses++
+					lastUnnamedCount = curUnnamedCount
+					lastUnnamedBytes = curUnnamedBytes
+				}
+				totalUnloadPasses++
 				yieldedModels = append(yieldedModels, yielded...)
 				didEvictOrUnload = true
 				didYieldAny = true
@@ -3480,6 +3541,21 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest, slo
 	}
 }
 
+func dedupeUnnamedUnloadModels(models []LoadedModelInfo) ([]LoadedModelInfo, bool) {
+	out := make([]LoadedModelInfo, 0, len(models))
+	hasUnnamed := false
+	for _, m := range models {
+		if m.ID == "" {
+			if hasUnnamed {
+				continue
+			}
+			hasUnnamed = true
+		}
+		out = append(out, m)
+	}
+	return out, hasUnnamed
+}
+
 func (a *MemoryArbiter) inspectLoadedModels(ctx context.Context) ([]LoadedModelInfo, error) {
 	if a.llm == nil {
 		return nil, nil
@@ -3518,7 +3594,9 @@ func (a *MemoryArbiter) unloadModels(ctx context.Context, models []LoadedModelIn
 		if err != nil {
 			return yielded, fmt.Errorf("unload %s: %w", m.ID, err)
 		}
-		yielded = append(yielded, m.ID)
+		if m.ID != "" {
+			yielded = append(yielded, m.ID)
+		}
 	}
 	return yielded, nil
 }

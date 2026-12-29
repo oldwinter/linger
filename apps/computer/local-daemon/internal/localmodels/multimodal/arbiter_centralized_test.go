@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -10350,4 +10352,533 @@ func TestR13_P2_1_ONNXCloseWaitsForConcurrentStartupWorkerReapBeforeDetachingArb
 			arb.Close()
 		}
 	})
+}
+
+func TestMemoryArbiterUnnamedAndNonShrinkingUnloadNoSpin(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Acquire_UnnamedNonShrinkingUnloadFailsClosedWithoutSpinOrWaiterStarvation", func(t *testing.T) {
+		t.Parallel()
+
+		var unloadCalls atomic.Int32
+		firstLoadSeen := make(chan struct{})
+		var firstLoadOnce sync.Once
+		allowFirstUnload := make(chan struct{})
+
+		ctrl := &hookLLMController{
+			onLoaded: func(context.Context) ([]LoadedModelInfo, error) {
+				firstLoadOnce.Do(func() { close(firstLoadSeen) })
+				return []LoadedModelInfo{
+					{ID: "   ", Engine: localmodels.EngineOMLX, MemoryBytes: 10 * giB, State: "loaded"},
+				}, nil
+			},
+			onUnload: func(_ context.Context, id string) error {
+				if id != "" {
+					t.Errorf("UnloadModel id = %q, want empty string", id)
+				}
+				<-allowFirstUnload
+				unloadCalls.Add(1)
+				return nil
+			},
+		}
+
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      giBFloat(15.5),
+			PinnedBytes:          giBFloat(1.3),
+			LLM:                  ctrl,
+			UnloadTimeout:        time.Second,
+		})
+		t.Cleanup(arb.Close)
+
+		req1Ctx, req1Cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer req1Cancel()
+		req1ErrCh := make(chan error, 1)
+		go func() {
+			lease, err := arb.Acquire(req1Ctx, LeaseRequest{
+				Modality:           ModalityImage,
+				ModelID:            PresetFlux2Klein4BID,
+				EstimatedPeakBytes: 8 * giB,
+			})
+			if lease != nil {
+				lease.Release()
+			}
+			req1ErrCh <- err
+		}()
+
+		<-firstLoadSeen
+
+		// Queue a concurrent Coexist waiter (1.3 + 10 + 2 = 13.3 <= 15.5 GiB) behind slotBusy.
+		waiterCtx, waiterCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer waiterCancel()
+		waiterLeaseCh := make(chan *Lease, 1)
+		waiterErrCh := make(chan error, 1)
+		go func() {
+			lease, err := arb.Acquire(waiterCtx, LeaseRequest{
+				Modality:           ModalityImage,
+				ModelID:            PresetZImageTurboID,
+				EstimatedPeakBytes: 2 * giB,
+			})
+			if err != nil {
+				waiterErrCh <- err
+				return
+			}
+			waiterLeaseCh <- lease
+		}()
+
+		deadline := time.Now().Add(100 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			arb.mu.Lock()
+			waiters := len(arb.waiters)
+			arb.mu.Unlock()
+			if waiters == 1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(allowFirstUnload)
+
+		err1 := <-req1ErrCh
+		if !errors.Is(err1, ErrExceedsMemoryBudget) {
+			t.Fatalf("Acquire with non-shrinking unnamed model err = %v, want ErrExceedsMemoryBudget (unloadCalls=%d)", err1, unloadCalls.Load())
+		}
+		if got := unloadCalls.Load(); got != 1 {
+			t.Fatalf("UnloadModel(\"\") calls = %d, want 1", got)
+		}
+
+		select {
+		case wLease := <-waiterLeaseCh:
+			if wLease.Strategy != StrategyCoexist {
+				wLease.Release()
+				t.Fatalf("queued waiter strategy = %s, want %s", wLease.Strategy, StrategyCoexist)
+			}
+			wLease.Release()
+		case wErr := <-waiterErrCh:
+			t.Fatalf("queued waiter failed: %v", wErr)
+		}
+	})
+
+	t.Run("AcquireExclusive_UnnamedNonShrinkingUnloadReleasesExclusiveAndWaiters", func(t *testing.T) {
+		t.Parallel()
+
+		for _, stubbornBytes := range []uint64{10 * giB, 2 * giB, 0} {
+			t.Run(fmt.Sprintf("bytes_%d", stubbornBytes), func(t *testing.T) {
+				t.Parallel()
+
+				var unloadCalls atomic.Int32
+				firstUnloadEntered := make(chan struct{})
+				var unloadOnce sync.Once
+				allowUnloadReturn := make(chan struct{})
+
+				ctrl := &hookLLMController{
+					onLoaded: func(context.Context) ([]LoadedModelInfo, error) {
+						return []LoadedModelInfo{
+							{ID: "", Engine: localmodels.EngineOMLX, MemoryBytes: stubbornBytes, State: "loaded"},
+						}, nil
+					},
+					onUnload: func(_ context.Context, id string) error {
+						if id != "" {
+							t.Errorf("UnloadModel id = %q, want empty string", id)
+						}
+						unloadOnce.Do(func() { close(firstUnloadEntered) })
+						<-allowUnloadReturn
+						unloadCalls.Add(1)
+						return nil
+					},
+				}
+
+				arb := NewMemoryArbiter(ArbiterConfig{
+					HostTotalMemoryBytes: 24 * giB,
+					SafeBudgetBytes:      giBFloat(15.5),
+					PinnedBytes:          giBFloat(1.3),
+					LLM:                  ctrl,
+					UnloadTimeout:        time.Second,
+				})
+				t.Cleanup(arb.Close)
+
+				exCtx, exCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer exCancel()
+				exErrCh := make(chan error, 1)
+				go func() {
+					lease, err := arb.AcquireExclusive(exCtx, LeaseRequest{
+						Modality:           ModalityVideo,
+						ModelID:            PresetWan21T2V13BID,
+						EstimatedPeakBytes: 8 * giB,
+					})
+					if lease != nil {
+						lease.Release()
+					}
+					exErrCh <- err
+				}()
+
+				<-firstUnloadEntered
+				if execErr := arb.AllowModelExecution("chat-llm", false); !errors.Is(execErr, ErrMemoryArbiterExclusiveLeaseActive) {
+					t.Fatalf("while admittingExclusive active, AllowModelExecution err = %v, want ErrMemoryArbiterExclusiveLeaseActive", execErr)
+				}
+
+				// Queue both an LLM waiter (WaitForRelease) and a slot waiter.
+				llmWaitCtx, llmWaitCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer llmWaitCancel()
+				llmAdmCh := make(chan error, 1)
+				go func() {
+					adm, admErr := arb.AdmitLLM(llmWaitCtx, LLMAdmissionRequest{
+						ModelID:        "chat-llm",
+						EstimatedBytes: 2 * giB,
+						WaitForRelease: true,
+					})
+					if adm != nil {
+						adm.Release()
+					}
+					llmAdmCh <- admErr
+				}()
+
+				slotWaitCtx, slotWaitCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer slotWaitCancel()
+				slotWaitCh := make(chan error, 1)
+				go func() {
+					lease, lErr := arb.Acquire(slotWaitCtx, LeaseRequest{
+						Modality:           ModalityImage,
+						ModelID:            PresetZImageTurboID,
+						EstimatedPeakBytes: 2 * giB,
+					})
+					if lease != nil {
+						lease.Release()
+					}
+					slotWaitCh <- lErr
+				}()
+
+				close(allowUnloadReturn)
+
+				exErr := <-exErrCh
+				if !errors.Is(exErr, ErrExceedsMemoryBudget) {
+					t.Fatalf("AcquireExclusive non-shrinking unnamed err = %v, want ErrExceedsMemoryBudget (calls=%d)", exErr, unloadCalls.Load())
+				}
+				if got := unloadCalls.Load(); got != 1 {
+					t.Fatalf("UnloadModel(\"\") calls = %d, want 1", got)
+				}
+				if execErr := arb.AllowModelExecution("chat-llm", false); execErr != nil {
+					t.Fatalf("post-failure AllowModelExecution err = %v, want nil (admittingExclusive leaked)", execErr)
+				}
+				if llmErr := <-llmAdmCh; llmErr != nil {
+					t.Fatalf("waiting AdmitLLM starved or failed: %v", llmErr)
+				}
+				if sErr := <-slotWaitCh; sErr != nil {
+					t.Fatalf("waiting Acquire starved or failed: %v", sErr)
+				}
+			})
+		}
+	})
+
+	t.Run("MultipleUnnamedModels_NoOpAttemptsOnceVsLegitimateShrinkSucceeds", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. Multiple unnamed entries with no-op UnloadModel("", nil) must attempt at most ONCE.
+		var noopCalls atomic.Int32
+		noopCtrl := &hookLLMController{
+			onLoaded: func(context.Context) ([]LoadedModelInfo, error) {
+				return []LoadedModelInfo{
+					{ID: "", Engine: localmodels.EngineOMLX, MemoryBytes: 5 * giB, State: "loaded"},
+					{ID: "", Engine: localmodels.EngineOMLX, MemoryBytes: 5 * giB, State: "loaded"},
+				}, nil
+			},
+			onUnload: func(context.Context, string) error {
+				noopCalls.Add(1)
+				return nil
+			},
+		}
+		noopArb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      giBFloat(15.5),
+			PinnedBytes:          giBFloat(1.3),
+			LLM:                  noopCtrl,
+		})
+		t.Cleanup(noopArb.Close)
+
+		noopCtx, noopCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer noopCancel()
+		if _, err := noopArb.Acquire(noopCtx, LeaseRequest{
+			Modality:           ModalityImage,
+			ModelID:            PresetFlux2Klein4BID,
+			EstimatedPeakBytes: 8 * giB,
+		}); !errors.Is(err, ErrExceedsMemoryBudget) {
+			t.Fatalf("multi-unnamed no-op Acquire err = %v, want ErrExceedsMemoryBudget", err)
+		}
+		if got := noopCalls.Load(); got != 1 {
+			t.Fatalf("multi-unnamed no-op UnloadModel(\"\") calls = %d, want 1", got)
+		}
+
+		// 2. Legitimate unnamed unload (both pop-one-per-call across 2 unnamed models and single unnamed model) succeeds cleanly.
+		var popMu sync.Mutex
+		popModels := []LoadedModelInfo{
+			{ID: "", Engine: localmodels.EngineOMLX, MemoryBytes: 5 * giB, State: "loaded"},
+			{ID: "", Engine: localmodels.EngineOMLX, MemoryBytes: 5 * giB, State: "loaded"},
+		}
+		var popCalls atomic.Int32
+		popCtrl := &hookLLMController{
+			onLoaded: func(context.Context) ([]LoadedModelInfo, error) {
+				popMu.Lock()
+				defer popMu.Unlock()
+				return append([]LoadedModelInfo(nil), popModels...), nil
+			},
+			onUnload: func(_ context.Context, id string) error {
+				if id != "" {
+					return fmt.Errorf("unexpected id %q", id)
+				}
+				popCalls.Add(1)
+				popMu.Lock()
+				if len(popModels) > 0 {
+					popModels = popModels[1:]
+				}
+				popMu.Unlock()
+				return nil
+			},
+		}
+		popArb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      giBFloat(15.5),
+			PinnedBytes:          giBFloat(1.3),
+			LLM:                  popCtrl,
+		})
+		t.Cleanup(popArb.Close)
+
+		// 1.3 pinned + 10.0 requested = 11.3 <= 15.5 once both 5 GiB unnamed entries unload.
+		softLease, err := popArb.Acquire(context.Background(), LeaseRequest{
+			Modality:           ModalityImage,
+			ModelID:            PresetFlux2Klein4BID,
+			EstimatedPeakBytes: 10 * giB,
+		})
+		if err != nil {
+			t.Fatalf("legitimate unnamed SoftYield Acquire failed: %v", err)
+		}
+		if softLease.Strategy != StrategySoftYield {
+			softLease.Release()
+			t.Fatalf("strategy = %s, want %s", softLease.Strategy, StrategySoftYield)
+		}
+		softLease.Release()
+		if got := popCalls.Load(); got != 2 {
+			t.Fatalf("popCalls = %d, want 2", got)
+		}
+
+		// Reload one unnamed model and verify AcquireExclusive succeeds when UnloadModel("") removes it.
+		popMu.Lock()
+		popModels = []LoadedModelInfo{
+			{ID: "", Engine: localmodels.EngineOMLX, MemoryBytes: 6 * giB, State: "loaded"},
+		}
+		popMu.Unlock()
+		exLease, err := popArb.AcquireExclusive(context.Background(), LeaseRequest{
+			Modality:           ModalityVideo,
+			ModelID:            PresetWan21T2V13BID,
+			EstimatedPeakBytes: 12 * giB,
+		})
+		if err != nil {
+			t.Fatalf("legitimate unnamed AcquireExclusive failed: %v", err)
+		}
+		if exLease.Strategy != StrategyExclusiveLease {
+			exLease.Release()
+			t.Fatalf("exclusive strategy = %s, want %s", exLease.Strategy, StrategyExclusiveLease)
+		}
+		exLease.Release()
+	})
+
+	t.Run("NamedAndMixedNonShrinkingCandidatesExhaustBoundedAndReturnExceedsMemoryBudget", func(t *testing.T) {
+		t.Parallel()
+
+		// Stubborn model A (8 GiB) fails to shrink; candidate B (6 GiB) shrinks -> SoftYield for 5 GiB (1.3+8+5=14.3<=15.5) succeeds!
+		var mu sync.Mutex
+		models := []LoadedModelInfo{
+			{ID: "stubborn-a", Engine: localmodels.EngineOMLX, MemoryBytes: 8 * giB, State: "loaded"},
+			{ID: "evictable-b", Engine: localmodels.EngineOMLX, MemoryBytes: 6 * giB, State: "loaded"},
+		}
+		attempts := make(map[string]int)
+		ctrl := &hookLLMController{
+			onLoaded: func(context.Context) ([]LoadedModelInfo, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]LoadedModelInfo(nil), models...), nil
+			},
+			onUnload: func(_ context.Context, id string) error {
+				mu.Lock()
+				defer mu.Unlock()
+				attempts[id]++
+				if id == "evictable-b" {
+					next := models[:0]
+					for _, m := range models {
+						if m.ID != "evictable-b" {
+							next = append(next, m)
+						}
+					}
+					models = next
+				}
+				return nil
+			},
+		}
+		arb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      giBFloat(15.5),
+			PinnedBytes:          giBFloat(1.3),
+			LLM:                  ctrl,
+		})
+		t.Cleanup(arb.Close)
+
+		lease, err := arb.Acquire(context.Background(), LeaseRequest{
+			Modality:           ModalityImage,
+			ModelID:            PresetZImageTurboID,
+			EstimatedPeakBytes: 5 * giB,
+		})
+		if err != nil {
+			t.Fatalf("Acquire falling back to second candidate failed: %v", err)
+		}
+		lease.Release()
+		mu.Lock()
+		gotA, gotB := attempts["stubborn-a"], attempts["evictable-b"]
+		mu.Unlock()
+		if gotA != 1 || gotB != 1 {
+			t.Fatalf("attempts = (stubborn-a:%d, evictable-b:%d), want (1, 1)", gotA, gotB)
+		}
+
+		// Now only stubborn-a (8 GiB) remains: both Acquire(8 GiB) and AcquireExclusive(8 GiB) must return ErrExceedsMemoryBudget after 1 attempt each.
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel1()
+		if _, err := arb.Acquire(ctx1, LeaseRequest{
+			Modality:           ModalityImage,
+			ModelID:            PresetFlux2Klein4BID,
+			EstimatedPeakBytes: 8 * giB,
+		}); !errors.Is(err, ErrExceedsMemoryBudget) {
+			t.Fatalf("Acquire with stubborn named model err = %v, want ErrExceedsMemoryBudget", err)
+		}
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel2()
+		if _, err := arb.AcquireExclusive(ctx2, LeaseRequest{
+			Modality:           ModalityVideo,
+			ModelID:            PresetWan21T2V13BID,
+			EstimatedPeakBytes: 5 * giB,
+		}); !errors.Is(err, ErrExceedsMemoryBudget) {
+			t.Fatalf("AcquireExclusive with stubborn named model err = %v, want ErrExceedsMemoryBudget", err)
+		}
+		mu.Lock()
+		finalA := attempts["stubborn-a"]
+		mu.Unlock()
+		if finalA != 3 {
+			t.Fatalf("stubborn-a total attempts across 3 admissions = %d, want 3 (1 per admission)", finalA)
+		}
+
+		// Even a pathological controller rotating synthetic IDs without shrinking must terminate in bounded passes.
+		var rotCalls atomic.Int32
+		rotCtrl := &hookLLMController{
+			onLoaded: func(context.Context) ([]LoadedModelInfo, error) {
+				id := fmt.Sprintf("rotating-%d", rotCalls.Load())
+				return []LoadedModelInfo{
+					{ID: id, Engine: localmodels.EngineOMLX, MemoryBytes: 10 * giB, State: "loaded"},
+				}, nil
+			},
+			onUnload: func(context.Context, string) error {
+				rotCalls.Add(1)
+				return nil
+			},
+		}
+		rotArb := NewMemoryArbiter(ArbiterConfig{
+			HostTotalMemoryBytes: 24 * giB,
+			SafeBudgetBytes:      giBFloat(15.5),
+			PinnedBytes:          giBFloat(1.3),
+			LLM:                  rotCtrl,
+		})
+		t.Cleanup(rotArb.Close)
+
+		if _, err := rotArb.Acquire(context.Background(), LeaseRequest{
+			Modality:           ModalityImage,
+			ModelID:            PresetFlux2Klein4BID,
+			EstimatedPeakBytes: 8 * giB,
+		}); !errors.Is(err, ErrExceedsMemoryBudget) {
+			t.Fatalf("rotating non-shrinking Acquire err = %v, want ErrExceedsMemoryBudget", err)
+		}
+		if got := rotCalls.Load(); got <= 0 || got > 32 {
+			t.Fatalf("rotating non-shrinking UnloadModel calls = %d, want in [1, 32]", got)
+		}
+	})
+}
+
+func TestComputeSafeMultimodalBudgetOverflowAndExactFloor(t *testing.T) {
+	t.Parallel()
+
+	bigPctFloor := func(v, pct uint64) uint64 {
+		num := new(big.Int).Mul(new(big.Int).SetUint64(v), new(big.Int).SetUint64(pct))
+		quo := new(big.Int).Div(num, big.NewInt(100))
+		return quo.Uint64()
+	}
+
+	// Exact Chaos QA R13 overflow reproducer: (math.MaxUint64/90)+2 = 204963823041217242
+	// previously wrapped (metalWorkingSetBytes * 90) around uint64 to 164 -> 164/100 = 1 byte!
+	const wrapInput uint64 = (math.MaxUint64 / 90) + 2
+	if wrapInput != 204963823041217242 {
+		t.Fatalf("wrapInput = %d, want 204963823041217242", wrapInput)
+	}
+	if got := ComputeSafeMultimodalBudget(24<<30, wrapInput); got != Default24GBSafeBudgetBytes {
+		t.Fatalf("ComputeSafeMultimodalBudget(24GiB, %d) = %d, want Default24GBSafeBudgetBytes (%d)",
+			wrapInput, got, Default24GBSafeBudgetBytes)
+	}
+
+	metalInputs := []uint64{
+		0,
+		1,
+		2,
+		9,
+		10,
+		11,
+		99,
+		100,
+		101,
+		999,
+		1000,
+		1 << 20,
+		8 << 30,
+		12 << 30,
+		16 << 30,
+		Default24GBSafeBudgetBytes,
+		24 << 30,
+		(math.MaxUint64 / 90),
+		(math.MaxUint64 / 90) + 1,
+		(math.MaxUint64 / 90) + 2,
+		(math.MaxUint64 / 85),
+		(math.MaxUint64 / 85) + 1,
+		(math.MaxUint64 / 85) + 2,
+		math.MaxUint64 - 99,
+		math.MaxUint64 - 1,
+		math.MaxUint64,
+	}
+
+	for _, metal := range metalInputs {
+		for _, pct := range []uint64{0, 1, 15, 50, 85, 90, 99, 100} {
+			if gotPct, wantPct := mulPercentFloor(metal, pct), bigPctFloor(metal, pct); gotPct != wantPct {
+				t.Fatalf("mulPercentFloor(%d, %d) = %d, want %d", metal, pct, gotPct, wantPct)
+			}
+		}
+		// 24 GiB tier uses 90% floor of metalWorkingSetBytes when > 0 and < Default24GBSafeBudgetBytes.
+		got24 := ComputeSafeMultimodalBudget(24<<30, metal)
+		want24 := Default24GBSafeBudgetBytes
+		if metal > 0 {
+			bound90 := bigPctFloor(metal, 90)
+			if bound90 > 0 && bound90 < want24 {
+				want24 = bound90
+			}
+		}
+		if got24 != want24 {
+			t.Fatalf("ComputeSafeMultimodalBudget(24GiB, %d) = %d, want %d", metal, got24, want24)
+		}
+
+		// 16 GiB and >24 GiB tiers delegate to ComputeUnifiedMemoryBudget (85% floor).
+		for _, total := range []uint64{16 << 30, 64 << 30, math.MaxUint64} {
+			got := ComputeSafeMultimodalBudget(total, metal)
+			want := localmodels.ComputeUnifiedMemoryBudget(total, metal).SafeCeiling
+			if want == 0 {
+				want = Default24GBSafeBudgetBytes
+			}
+			if got != want {
+				t.Fatalf("ComputeSafeMultimodalBudget(%d, %d) = %d, want %d", total, metal, got, want)
+			}
+		}
+	}
+
+	if gotZero := ComputeSafeMultimodalBudget(0, wrapInput); gotZero != Default24GBSafeBudgetBytes {
+		t.Fatalf("ComputeSafeMultimodalBudget(0, %d) = %d, want %d", wrapInput, gotZero, Default24GBSafeBudgetBytes)
+	}
 }
