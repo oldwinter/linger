@@ -1731,51 +1731,68 @@ it("ignores partially stripped and mutated Object.prototype instances across rea
     }
   }
 
-  // Foreign Object.prototype stripped down to two remaining built-in
-  // non-enumerable descriptors (toString + __proto__) is still rejected.
-  const minimalForeignProto: object = runInNewContext(`
-    const p = Object.prototype;
-    for (const key of [
-      "constructor",
-      "hasOwnProperty",
-      "isPrototypeOf",
-      "propertyIsEnumerable",
-      "valueOf",
-      "toLocaleString",
-      "__defineGetter__",
-      "__defineSetter__",
-      "__lookupGetter__",
-      "__lookupSetter__",
-    ]) {
-      delete p[key];
+  // Foreign Object.prototype stripped down to an explicit two-method set or any
+  // lone surviving built-in intrinsic (without assuming Annex B __proto__) is
+  // rejected in both mutable and frozen states.
+  const intrinsicMethodNames = [
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toString",
+    "valueOf",
+    "toLocaleString",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+  ];
+  const foreignProtoProbe: object = runInNewContext("Object.prototype");
+  const hasForeignProtoAccessor = Object.hasOwn(foreignProtoProbe, "__proto__");
+  const retainedIntrinsicSets: string[][] = [
+    ["toString", "valueOf"],
+    ...intrinsicMethodNames.map((name) => [name]),
+    ...(hasForeignProtoAccessor ? [["__proto__"]] : []),
+  ];
+  for (const keep of retainedIntrinsicSets) {
+    for (const frozen of [false, true]) {
+      const strippedProto: object = runInNewContext("Object.prototype");
+      const existingChild: object = Object.create(strippedProto);
+      for (const key of Reflect.ownKeys(strippedProto)) {
+        if (typeof key !== "string" || !keep.includes(key)) {
+          Reflect.deleteProperty(strippedProto, key);
+        }
+      }
+      if (frozen) {
+        Object.freeze(strippedProto);
+      }
+      const beforeKeys = Reflect.ownKeys(strippedProto);
+      expect(beforeKeys).toEqual(keep);
+      expect(
+        emit(
+          "before_provider_request",
+          { payload: strippedProto, url: loopbackUrl },
+          loopbackCtx,
+        ),
+        `keep=${keep.join(",")} frozen=${String(frozen)} request`,
+      ).toBeUndefined();
+      expect(
+        emit(
+          "before_provider_headers",
+          { headers: strippedProto, url: loopbackUrl },
+          loopbackCtx,
+        ),
+        `keep=${keep.join(",")} frozen=${String(frozen)} headers`,
+      ).toBeUndefined();
+      expect(Reflect.ownKeys(strippedProto)).toEqual(beforeKeys);
+      expect(Object.keys(strippedProto)).toEqual([]);
+      expect(
+        cacheFlags.map((flag) => Reflect.get(existingChild, flag)),
+      ).toEqual([undefined, undefined]);
     }
-    p;
-  `);
-  const minimalChild: object = Object.create(minimalForeignProto);
-  const minimalBeforeKeys = Reflect.ownKeys(minimalForeignProto);
-  expect(
-    emit(
-      "before_provider_request",
-      { payload: minimalForeignProto, url: loopbackUrl },
-      loopbackCtx,
-    ),
-  ).toBeUndefined();
-  expect(
-    emit(
-      "before_provider_headers",
-      { headers: minimalForeignProto, url: loopbackUrl },
-      loopbackCtx,
-    ),
-  ).toBeUndefined();
-  expect(Reflect.ownKeys(minimalForeignProto)).toEqual(minimalBeforeKeys);
-  expect(cacheFlags.map((flag) => Reflect.get(minimalChild, flag))).toEqual([
-    undefined,
-    undefined,
-  ]);
+  }
 
   // Real null-prototype dictionaries with ordinary properties shadowing
-  // Object.prototype names have zero non-enumerable intrinsic descriptors and
-  // remain eligible in both local and foreign realms.
+  // Object.prototype names remain eligible in both local and foreign realms.
   const localShadowedNullProto: object = Object.assign(Object.create(null), {
     constructor: "foo",
     toString: "bar",
@@ -1811,4 +1828,85 @@ it("ignores partially stripped and mutated Object.prototype instances across rea
     propertyIsEnumerable: 0,
     max_tokens: 64,
   });
+
+  // Genuine null-prototype dictionaries with non-enumerable user methods (such
+  // as custom toString and valueOf) retain token capping, schema injection, and
+  // loopback cache header writes without invoking the custom methods.
+  writeFileSync(
+    path.join(directory, "structured.json"),
+    JSON.stringify({ max_tokens: 64, schema: { type: "object" } }),
+  );
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_STORE_OFF", "1");
+  vi.stubEnv("LINGER_PI_OMLX_CACHE_OFF", "1");
+  const schemaEmit = await loadHooks(70);
+  let customMethodCalls = 0;
+  const localCustomMethodsRecord: Record<string, unknown> = Object.create(null);
+  localCustomMethodsRecord.max_tokens = 128;
+  Object.defineProperties(localCustomMethodsRecord, {
+    toString: {
+      value() {
+        customMethodCalls += 1;
+        return "request";
+      },
+    },
+    valueOf: {
+      value() {
+        customMethodCalls += 1;
+        return 0;
+      },
+    },
+  });
+  const foreignCustomMethodsRecord: object = runInNewContext(
+    `
+      const record = Object.create(null);
+      record.max_tokens = 128;
+      Object.defineProperties(record, {
+        toString: { value() { onCall(); return "request"; } },
+        valueOf: { value() { onCall(); return 0; } },
+      });
+      record;
+    `,
+    {
+      onCall: () => {
+        customMethodCalls += 1;
+      },
+    },
+  );
+
+  for (const [realm, record] of [
+    ["local", localCustomMethodsRecord],
+    ["foreign", foreignCustomMethodsRecord],
+  ] as const) {
+    expect(
+      schemaEmit(
+        "before_provider_request",
+        { payload: record, url: loopbackUrl },
+        loopbackCtx,
+      ),
+      `${realm} null-prototype record with hidden user methods`,
+    ).toEqual({
+      max_tokens: 64,
+      response_format: {
+        type: "json_schema",
+        json_schema: {
+          name: "structured_output",
+          strict: true,
+          schema: { type: "object" },
+        },
+      },
+    });
+    expect(
+      schemaEmit(
+        "before_provider_headers",
+        { headers: record, url: loopbackUrl },
+        loopbackCtx,
+      ),
+    ).toBeUndefined();
+    expect({ ...record }).toEqual({
+      max_tokens: 128,
+      "X-oMLX-Cache-Store": "off",
+      "X-oMLX-Cache": "off",
+    });
+  }
+  expect(customMethodCalls).toBe(0);
 });

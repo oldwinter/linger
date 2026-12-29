@@ -55,6 +55,21 @@ function nonNegativeInt(value) {
   return value === 0 ? 0 : value;
 }
 
+const OBJECT_PROTOTYPE = Object.prototype;
+const OBJECT_TO_STRING = Object.prototype.toString;
+const FUNCTION_TO_STRING = Function.prototype.toString;
+const HAS_OWN = Object.hasOwn;
+const GET_OWN_PROPERTY_DESCRIPTOR = Object.getOwnPropertyDescriptor;
+const GET_PROTOTYPE_OF = Object.getPrototypeOf;
+const INIT_PROTO_DESC = GET_OWN_PROPERTY_DESCRIPTOR(
+  OBJECT_PROTOTYPE,
+  "__proto__",
+);
+const HAS_THROWING_PROTO_ACCESSOR =
+  INIT_PROTO_DESC !== undefined &&
+  typeof INIT_PROTO_DESC.get === "function" &&
+  INIT_PROTO_DESC.get === INIT_PROTO_DESC.set;
+
 const OBJECT_PROTOTYPE_INTRINSIC_METHODS = [
   "hasOwnProperty",
   "isPrototypeOf",
@@ -68,40 +83,71 @@ const OBJECT_PROTOTYPE_INTRINSIC_METHODS = [
   "__lookupSetter__",
 ];
 
+function hasFunctionSource(fn, expectedSource) {
+  try {
+    return FUNCTION_TO_STRING.call(fn) === expectedSource;
+  } catch {
+    return false;
+  }
+}
+
+function isNativeNonConstructor(fn, expectedSource) {
+  return (
+    typeof fn === "function" &&
+    !types.isProxy(fn) &&
+    !HAS_OWN(fn, "prototype") &&
+    hasFunctionSource(fn, expectedSource)
+  );
+}
+
+function isNativeProtoAccessor(fn, expectedSource) {
+  if (typeof fn !== "function" || types.isProxy(fn)) {
+    return false;
+  }
+  if (!HAS_OWN(fn, "prototype")) {
+    return hasFunctionSource(fn, expectedSource);
+  }
+  return (
+    HAS_THROWING_PROTO_ACCESSOR &&
+    GET_OWN_PROPERTY_DESCRIPTOR(fn, "name")?.value === "" &&
+    hasFunctionSource(fn, "function () { [native code] }")
+  );
+}
+
 function hasForeignObjectPrototypeIntrinsics(value) {
-  let count = 0;
   for (const key of OBJECT_PROTOTYPE_INTRINSIC_METHODS) {
-    const desc = Object.getOwnPropertyDescriptor(value, key);
+    const desc = GET_OWN_PROPERTY_DESCRIPTOR(value, key);
     if (
       desc !== undefined &&
       !desc.enumerable &&
-      typeof desc.value === "function"
+      isNativeNonConstructor(desc.value, `function ${key}() { [native code] }`)
     ) {
-      count += 1;
-      if (count >= 2) {
-        return true;
-      }
+      return true;
     }
   }
-  const protoDesc = Object.getOwnPropertyDescriptor(value, "__proto__");
-  if (
+  const protoDesc = GET_OWN_PROPERTY_DESCRIPTOR(value, "__proto__");
+  return (
     protoDesc !== undefined &&
     !protoDesc.enumerable &&
-    (typeof protoDesc.get === "function" || typeof protoDesc.set === "function")
-  ) {
-    count += 1;
-  }
-  return count >= 2;
+    (isNativeProtoAccessor(
+      protoDesc.get,
+      "function get __proto__() { [native code] }",
+    ) ||
+      isNativeProtoAccessor(
+        protoDesc.set,
+        "function set __proto__() { [native code] }",
+      ))
+  );
 }
 
 function isObjectPrototypeLike(value, proto) {
-  const ctorDesc = Object.getOwnPropertyDescriptor(value, "constructor");
+  const ctorDesc = GET_OWN_PROPERTY_DESCRIPTOR(value, "constructor");
   if (ctorDesc !== undefined && typeof ctorDesc.value === "function") {
     if (types.isProxy(ctorDesc.value)) {
       return true;
     }
     try {
-      const protoDesc = Object.getOwnPropertyDescriptor(
+      const protoDesc = GET_OWN_PROPERTY_DESCRIPTOR(
         ctorDesc.value,
         "prototype",
       );
@@ -141,7 +187,7 @@ function isBuiltinOrExoticObject(value) {
 }
 
 function isPlainRecord(value) {
-  if (value === Object.prototype) {
+  if (value === OBJECT_PROTOTYPE) {
     return false;
   }
   if (
@@ -152,18 +198,18 @@ function isPlainRecord(value) {
   ) {
     return false;
   }
-  const proto = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) {
+  const proto = GET_PROTOTYPE_OF(value);
+  if (proto !== OBJECT_PROTOTYPE && proto !== null) {
     return false;
   }
   if (
     isObjectPrototypeLike(value, proto) ||
-    Object.hasOwn(value, Symbol.toStringTag)
+    HAS_OWN(value, Symbol.toStringTag)
   ) {
     return false;
   }
   try {
-    return Object.prototype.toString.call(value) === "[object Object]";
+    return OBJECT_TO_STRING.call(value) === "[object Object]";
   } catch {
     return false;
   }
