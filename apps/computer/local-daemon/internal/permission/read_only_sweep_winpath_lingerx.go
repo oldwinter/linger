@@ -12,6 +12,77 @@ import (
 
 const maxSweepSymlinkHops = 40
 
+func stripWindowsPathForWildcardCheck(p string) (string, bool) {
+	rest := p
+	if strings.HasPrefix(rest, `\\?\`) {
+		rest = rest[4:]
+		if !hasValidWindowsDriveRoot(rest) {
+			return "", false
+		}
+		return rest[2:], true
+	}
+	if isWindowsUNCOrDevicePath(rest) {
+		return "", false
+	}
+	if hasValidWindowsDriveRoot(rest) {
+		return rest[2:], true
+	}
+	return rest, true
+}
+
+func hasWindowsIllegalSweepPathChars(rest string) bool {
+	for i := 0; i < len(rest); i++ {
+		b := rest[i]
+		if b < 0x20 {
+			return true
+		}
+		switch b {
+		case ':', '<', '>', '"', '|':
+			return true
+		}
+	}
+	return false
+}
+
+func isValidWindowsSweepWildcardPath(root, p string) bool {
+	rest, ok := stripWindowsPathForWildcardCheck(p)
+	if !ok || hasWindowsIllegalSweepPathChars(rest) {
+		return false
+	}
+	inspect := rest
+	if root != "" {
+		if _, rootOK := stripWindowsPathForWildcardCheck(root); rootOK {
+			lowerRoot := strings.ToLower(path.Clean(strings.ReplaceAll(strings.TrimPrefix(root, `\\?\`), `\`, "/")))
+			lowerPath := strings.ToLower(path.Clean(strings.ReplaceAll(strings.TrimPrefix(p, `\\?\`), `\`, "/")))
+			if lowerPath == lowerRoot {
+				return false
+			}
+			prefix := lowerRoot
+			if !strings.HasSuffix(prefix, "/") {
+				prefix += "/"
+			}
+			if strings.HasPrefix(lowerPath, prefix) {
+				inspect = lowerPath[len(prefix):]
+			}
+		}
+	}
+	return strings.ContainsAny(inspect, "*?")
+}
+
+func isWindowsSweepWildcardInvalidNameErr(goos, root, cur string, err error) bool {
+	if goos != "windows" || !errors.Is(err, windowsErrorInvalidName) {
+		return false
+	}
+	if !isValidWindowsSweepWildcardPath(root, cur) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Path != "" {
+		return isValidWindowsSweepWildcardPath(root, pathErr.Path)
+	}
+	return isWindowsWildcardInvalidNameErr(goos, cur, err)
+}
+
 func isASCIIAlphaByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
@@ -183,7 +254,10 @@ func checkSweepWorkspaceAncestorsUsing(
 		cur = filepath.Join(cur, seg)
 		info, err := lstat(cur)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || isWindowsWildcardInvalidNameErr(goos, cur, err) {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			if isWindowsSweepWildcardInvalidNameErr(goos, resolvedRoot, cur, err) && !hasWindowsIllegalSweepPathChars(rel) {
 				break
 			}
 			return fmt.Sprintf("path %q cannot be resolved safely inside workspace in read_only_sweep mode", candidate)
@@ -206,7 +280,8 @@ func checkSweepWorkspaceAncestorsUsing(
 				return fmt.Sprintf("symlink path %q cannot be resolved safely inside workspace in read_only_sweep mode", candidate)
 			}
 			resolvedSeg = filepath.Clean(resolvedSeg)
-			if isSweepReparseOrSymlinkWithLstat(resolvedSeg, lstat) {
+			targetInfo, targetErr := lstat(resolvedSeg)
+			if targetErr != nil || targetInfo == nil || isSweepReparseOrSymlinkInfo(resolvedSeg, targetInfo) {
 				return fmt.Sprintf("reparse point or symlink in path %q cannot be resolved safely inside workspace in read_only_sweep mode", candidate)
 			}
 			segRel, relErr := filepath.Rel(resolvedRoot, resolvedSeg)
@@ -215,6 +290,9 @@ func checkSweepWorkspaceAncestorsUsing(
 			}
 			if isSensitiveHostPath(filepath.ToSlash(resolvedSeg)) || (segRel != "." && IsProtectedWorkspacePath(segRel)) {
 				return fmt.Sprintf("symlink target for %q points to protected workspace path in read_only_sweep mode", candidate)
+			}
+			if !targetInfo.IsDir() && i < len(parts)-1 {
+				return fmt.Sprintf("path %q cannot traverse non-directory segment in read_only_sweep mode", candidate)
 			}
 			cur = resolvedSeg
 			continue
@@ -275,7 +353,7 @@ func evalSweepSymlinksWithMissingTailUsingLstat(
 			}
 			return filepath.Clean(filepath.Join(parts...)), nil
 		}
-		if !errors.Is(err, os.ErrNotExist) && !isWindowsWildcardInvalidNameErr(goos, cur, err) {
+		if !errors.Is(err, os.ErrNotExist) && !isWindowsSweepWildcardInvalidNameErr(goos, cleanRoot, cur, err) {
 			return "", err
 		}
 		if (cleanRoot == "" || cur != cleanRoot) && isSweepReparseOrSymlinkWithLstat(cur, lstat) {
@@ -310,10 +388,10 @@ func (s sweepFS) withDefaults() sweepFS {
 	return s
 }
 
-func checkSweepFileHardlink(candidate, realPath, goos string, fs sweepFS) string {
+func checkSweepFileHardlink(candidate, resolvedRoot, realPath, goos string, fs sweepFS) string {
 	info, err := fs.lstat(realPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || isWindowsWildcardInvalidNameErr(goos, realPath, err) {
+		if errors.Is(err, os.ErrNotExist) || isWindowsSweepWildcardInvalidNameErr(goos, resolvedRoot, realPath, err) {
 			return ""
 		}
 		return fmt.Sprintf("path %q link count cannot be verified in read_only_sweep mode", candidate)
@@ -407,7 +485,7 @@ func confineSweepPathWithFS(
 			if isSweepProtectedPath(realPath, "") {
 				return fmt.Sprintf("symlink target for %q points to protected path in read_only_sweep mode", candidate)
 			}
-			if reason := checkSweepFileHardlink(candidate, realPath, goos, fs); reason != "" {
+			if reason := checkSweepFileHardlink(candidate, "", realPath, goos, fs); reason != "" {
 				return reason
 			}
 			if cwd, cwdErr := os.Getwd(); cwdErr == nil {
@@ -489,7 +567,7 @@ func confineSweepPathWithFS(
 		if isSensitiveHostPath(filepath.ToSlash(realPath)) || (realRel != "." && IsProtectedWorkspacePath(realRel)) {
 			return fmt.Sprintf("symlink target for %q points to protected workspace path in read_only_sweep mode", candidate)
 		}
-		if reason := checkSweepFileHardlink(candidate, realPath, goos, fs); reason != "" {
+		if reason := checkSweepFileHardlink(candidate, resolvedWS, realPath, goos, fs); reason != "" {
 			return reason
 		}
 	}

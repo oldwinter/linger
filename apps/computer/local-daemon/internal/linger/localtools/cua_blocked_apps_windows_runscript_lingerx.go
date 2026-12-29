@@ -729,6 +729,36 @@ func (op *operation) resolveWindowsRunScriptBodyCandidatesDepth(ctx context.Cont
 				out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"url": payload}, nil)...)
 			}
 			collectPartialOrString(payload, shellLike)
+			if launchLike && len(args) > 1 {
+				launchRefs := []string{payload}
+				isIndirect := shellLike || isWindowsIndirectLauncher(payload)
+				for _, extra := range args[1:] {
+					if isUnresolvedJSValue(extra) {
+						collectPartialOrString(extra, isIndirect)
+						p.sawDynamicRisk = true
+						continue
+					}
+					switch typed := extra.(type) {
+					case map[string]any:
+						if payloadHasUnresolvedFields(typed, true, 0) {
+							p.sawDynamicRisk = true
+						}
+						if cleanedExtra, ok := sanitizeJSEvalValue(typed, 0).(map[string]any); ok {
+							out = append(out, op.collectWindowsStepCandidates("launch_app", cleanedExtra, 0)...)
+							out = append(out, windowsDesktopCandidatesFromLaunchPayload(cleanedExtra, launchRefs)...)
+						}
+					case []any:
+						if valueHasUnresolvedJS(typed, 0) {
+							p.sawDynamicRisk = true
+						}
+						if cleanedArr := sanitizeJSEvalValue(typed, 0); cleanedArr != nil {
+							out = append(out, windowsDesktopCandidatesFromLaunchPayload(map[string]any{"arguments": cleanedArr}, launchRefs)...)
+						}
+					case string:
+						out = append(out, extractWindowsCommandArgCandidates(typed, isIndirect, 0)...)
+					}
+				}
+			}
 		default:
 			if launchLike {
 				p.sawDynamicRisk = true
