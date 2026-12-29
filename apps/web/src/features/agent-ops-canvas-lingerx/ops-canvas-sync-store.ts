@@ -3002,7 +3002,7 @@ export class OpsCanvasTenantSyncStore {
     this.hasHydratedConfirmed = true;
     // R24 [P2-5]: Suppress immediate consumer delivery while ANY PUT, resync,
     // pending drain, or active PUT settlement is running so mid-resync /
-    // mid-settlement reconciliation can never clear drain gates or invert
+    // mid-settlement reconciliation can never clear drain gates or reverse
     // transport-then-conflict error ordering!
     if (
       !this.putInFlight &&
