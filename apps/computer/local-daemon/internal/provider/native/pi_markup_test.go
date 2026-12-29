@@ -198,6 +198,44 @@ var piMarkupExamples = map[string]string{
 	"Example `<tool_call>\n{\"name\":\"read\"}\n</tool_call>` here.":                                                         "Example `<tool_call>\n{\"name\":\"read\"}\n</tool_call>` here.",
 	"# Heading <tool_call>{\"name\":\"read\"}</tool_call>":                                                                   "# Heading <tool_call>{\"name\":\"read\"}</tool_call>",
 	"Working. <tool_call><think>NOTE":                                                                                        "Working. ",
+
+	// P1-8 R5: escaped tool examples, pending list-item markers across unordered/ordered
+	// XML and special-token examples, setext --- / === heading underlines, malformed
+	// JSON prefixes / missing initial quotes with embedded closing tags, and EOF
+	// unclosed nested tool tags / malformed argument fragments.
+	"\\<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>":            "\\<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+	"Literal \\<tool_call>{\"name\":\"read\"}</tool_call>":                                             "Literal \\<tool_call>{\"name\":\"read\"}</tool_call>",
+	"\\<|tool_call|>{\"name\":\"read\"}<|/tool_call|>":                                                 "\\<|tool_call|>{\"name\":\"read\"}<|/tool_call|>",
+	"\\```tool_call\n{\"name\":\"read\"}\n```":                                                         "\\```tool_call\n{\"name\":\"read\"}\n```",
+	"\\~~~tool_call\n{\"name\":\"read\"}\n~~~":                                                         "\\~~~tool_call\n{\"name\":\"read\"}\n~~~",
+	"- <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>":            "- <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+	"* <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>":            "* <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+	"+ <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>":            "+ <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+	"1. <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>":           "1. <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+	"1) <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>":           "1) <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+	"- <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>":        "- <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>",
+	"* <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>":        "* <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>",
+	"+ <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>":        "+ <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>",
+	"1. <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>":       "1. <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>",
+	"1) <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>":       "1) <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>",
+	"Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n---": "Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n---",
+	"Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n===": "Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n===",
+	"Example <tool_call>{\"name\":\"read\"}</tool_call>\n---\nBody":                                    "Example <tool_call>{\"name\":\"read\"}</tool_call>\n---\nBody",
+	"Example <|tool_call|>{\"name\":\"read\"}<|/tool_call|>\n===\nBody":                                "Example <|tool_call|>{\"name\":\"read\"}<|/tool_call|>\n===\nBody",
+	"Example <tool_call>{\"name\":\"read\"}</tool_call>\n- - -":                                        "Example \n- - -",
+	`<tool_call>x {"name":"absent","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`:               "",
+	`<tool_call>name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`:                     "",
+	`<tool_call>{name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`:                    "",
+	`<|tool_call|>x {"name":"absent","arguments":{"path":"<|/tool_call|>TAIL"}}<|/tool_call|>`:         "",
+	`<|tool_call|>name":"read","arguments":{"path":"<|/tool_call|>TAIL"}}<|/tool_call|>`:               "",
+	`<tool_call><tool_call>{}</tool_call>`:                                                             "",
+	`<tool_call><function_call>{}</function_call>`:                                                     "",
+	`<tool_call><|tool_call|>{}<|/tool_call|>`:                                                         "",
+	`<tool_call>name":"read","arguments":{"path":"fixture.txt"}`:                                       "",
+	`<tool_call>x {"name":"read","arguments":{"path":"fixture.txt"}`:                                   "",
+	`<tool_call>null`:                 "",
+	`<tool_call>null</tool_call>`:     "",
+	"<tool_call>{}</tool_call>\u00a0": "\u00a0",
 }
 
 func TestPiMarkupToolBlockOverflowNeverReplays(t *testing.T) {

@@ -144,6 +144,7 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"<think>\n> quote inside think\n```xml\n</think>\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"<|channel|>\u0085analysis<|message|>plan<|end|><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"Let me inspect the file.\n\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"Let me check tool_search and fixture_1.txt.\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 		} {
 			if scan := piExtractRawToolCallBlocks(validAfterContext); len(scan.Blocks) != 1 || !piHasUnrecoveredRawToolCall(validAfterContext) {
 				t.Fatalf("validAfterContext %q: scan = %+v", validAfterContext, scan)
@@ -161,6 +162,7 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"\\` `<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>`",
 			"`\n===\n`<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>`",
 			"Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n---",
+			"Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n===",
 			"Example\r\r    <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
 			"```xml <think>NOTE\n```\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n</think>Visible",
 			"<|channel|>\u0085analysis<|message|><tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call><|end|>Visible",
@@ -169,6 +171,23 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"Use <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call> to read files.",
 			"Paragraph 1.\n\nParagraph 2.\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
 			"~~~xml\n" + strings.Repeat("a", 4_194_400) + "\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\n~~~",
+			"\\<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"Literal \\<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"Example:\n\\<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"\\<|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>",
+			"Literal \\<|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}<|/tool_call|>",
+			"\\```tool_call\n{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}\n```",
+			"\\~~~tool_call\n{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}\n~~~",
+			"Literal \\\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"<think>plan</think>\\<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"_Example_ <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"*Example* <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"__Example__ <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"**Example** <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"Checked **step 1**\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"Checked *step 1*\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"Checked _step 1_\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"Checked __step 1__\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
 		}
 		for _, text := range r4Rejected {
 			scan := piExtractRawToolCallBlocks(text)
@@ -207,6 +226,23 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"Let me check.\n<tool_call>\n```json\n{\"name\":\"read\"",
 			`<tool_call>{"name":"read","arguments":{"path":"` + strings.Repeat("a", piRawToolCallMaxBlockBytes+64) + `"}}</tool_call>`,
 			`<tool_call>{"name":"read","arguments":{"path":"` + strings.Repeat("\u4f8b", 11000) + `"}}</tool_call>`,
+			`<tool_call>x {"name":"absent","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`,
+			`<tool_call>name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`,
+			`<tool_call>{name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`,
+			`<tool_call><tool_call>{}</tool_call>`,
+			`<tool_call>name":"read","arguments":{"path":"fixture.txt"}`,
+			`<tool_call>null</tool_call>`,
+			`<tool_call>true</tool_call>`,
+			`<tool_call>false</tool_call>`,
+			`<tool_call>0</tool_call>`,
+			`<tool_call>42</tool_call>`,
+			`<tool_call>-1.5</tool_call>`,
+			`<tool_call>1e5</tool_call>`,
+			"<tool_call>\n```json\nnull\n```\n</tool_call>",
+			"<tool_call>{}</tool_call>\u00a0",
+			"<|tool_call|>{}<|/tool_call|>\u00a0",
+			"```tool_call\n{}\n```\n\u00a0",
+			"<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\u00a0",
 		}
 		for _, text := range detected {
 			if !piHasUnrecoveredRawToolCall(text) {
@@ -215,6 +251,9 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 		}
 		if piHasUnrecoveredRawToolCall("<tool_call>plain prose example</tool_call>") {
 			t.Fatal("expected non-JSON prose inside <tool_call> not to trigger leak detection")
+		}
+		if piHasUnrecoveredRawToolCall("<tool_call>not valid JSON</tool_call>") {
+			t.Fatal("expected non-JSON prose control inside <tool_call> not to trigger leak detection")
 		}
 		if piHasUnrecoveredRawToolCall(strings.Repeat("plain prose without tool calls\n", 10000)) {
 			t.Fatal("expected >256 KiB plain prose without tool calls not to trigger leak detection")
@@ -783,6 +822,36 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 				text:   "<tool_call>\n```json" + strings.Repeat(" ", 40) + "\n" + `{"name":"absent","arguments":{"x":"</tool_call>TAIL"}}` + "\n```\n</tool_call>",
 				deltas: []string{"<tool_call>\n```json" + strings.Repeat(" ", 40) + "\n", `{"name":"absent","arguments":{"x":"</tool_call>TAIL"}}`, "\n```\n</tool_call>"},
 			},
+			{
+				name:   "malformed prefix before json with quoted closing tag never leaks TAIL",
+				text:   `<tool_call>x {"name":"absent","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`,
+				deltas: []string{"<tool_call>x ", `{"name":"absent","arguments":{"path":"</tool_call>`, `TAIL"}}</tool_call>`},
+			},
+			{
+				name:   "missing initial quote with quoted closing tag retries and never leaks TAIL",
+				text:   `<tool_call>name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`,
+				deltas: []string{`<tool_call>name":"read","arguments":{"path":"`, `</tool_call>TAIL"}}`, `</tool_call>`},
+			},
+			{
+				name:   "unclosed outer xml with nested tool_call never flushes at EOF",
+				text:   `<tool_call><tool_call>{}</tool_call>`,
+				deltas: []string{"<tool_call>", "<tool_call>{}", "</tool_call>"},
+			},
+			{
+				name:   "unclosed malformed argument fragment never flushes at EOF",
+				text:   `<tool_call>name":"read","arguments":{"path":"fixture.txt"}`,
+				deltas: []string{`<tool_call>name":"read",`, `"arguments":{"path":"fixture.txt"}`},
+			},
+			{
+				name:   "scalar json null inside xml tool_call triggers bounded retry",
+				text:   `<tool_call>null</tool_call>`,
+				deltas: []string{"<tool_call>", "null", "</tool_call>"},
+			},
+			{
+				name:   "trailing NBSP after closed xml tool_call triggers bounded retry",
+				text:   "<tool_call>{}</tool_call>\u00a0",
+				deltas: []string{"<tool_call>{}", "</tool_call>", "\u00a0"},
+			},
 		}
 		for _, tc := range cases {
 			outcome, prompts, streamed := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
@@ -904,6 +973,30 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 		if len(prompts) != 1 {
 			t.Fatalf("BYOK prompts count = %d, want 1 (no local retries)", len(prompts))
 		}
+
+		// BYOK mirrors of malformed JSON prefixes, missing initial quotes, and incomplete nested/argument fragments
+		// must receive zero local retries AND leak zero tool markup or argument tails to public output/stream.
+		for _, byokCase := range []string{
+			`<tool_call>x {"name":"absent","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`,
+			`<tool_call>name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>`,
+			`<tool_call><tool_call>{}</tool_call>`,
+			`<tool_call>name":"read","arguments":{"path":"fixture.txt"}`,
+		} {
+			byokOut, byokPrompts, byokStreamed := runInProcessPiTurnScript(t, "polystrata", "localmodels-byok/qwen3-8b", []inProcessPiScriptStep{
+				{
+					provider: "localmodels-byok",
+					model:    "qwen3-8b",
+					text:     byokCase,
+					deltas:   []string{byokCase[:12], byokCase[12:]},
+				},
+			})
+			if byokOut.Status != statusCompleted || len(byokPrompts) != 1 {
+				t.Fatalf("BYOK %q: outcome=%+v prompts=%d, want 1-request completion", byokCase, byokOut, len(byokPrompts))
+			}
+			if byokOut.Output != "" || byokStreamed != "" {
+				t.Fatalf("BYOK %q leaked output=%q streamed=%q, want empty", byokCase, byokOut.Output, byokStreamed)
+			}
+		}
 	})
 
 	t.Run("local model markdown code fence, list/quote containers, and private spans do not trigger retry", func(t *testing.T) {
@@ -913,6 +1006,19 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			"Tab example:\n\t<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"- ~~~xml\n  <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n  ~~~",
 			"1. ```xml\n   <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n   ```",
+			"- <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"* <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"+ <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"1. <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"- <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}<|/tool_call|>",
+			"* <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}<|/tool_call|>",
+			"+ <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}<|/tool_call|>",
+			"1. <|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}<|/tool_call|>",
+			"Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n---",
+			"Example <tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>\n===",
+			"\\<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"Literal \\<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
+			"\\<|tool_call|>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}<|/tool_call|>",
 			"> Example:\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>",
 			"Example `<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>` here.",
 			"Example ``<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"a.go\"}}</tool_call>`` here.",

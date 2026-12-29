@@ -1297,6 +1297,29 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '> Example:\n\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       'Use <tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call> to read files.',
       'Paragraph 1.\n\nParagraph 2.\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      '\\<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      'Literal \\<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      'Example:\n\\<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '\\<|tool_call|>{"name": "read", "arguments": {"path": "fixture.txt"}}<|/tool_call|>',
+      'Literal \\<|tool_call|>{"name": "read", "arguments": {"path": "fixture.txt"}}<|/tool_call|>',
+      '\\```tool_call\n{"name": "read", "arguments": {"path": "fixture.txt"}}\n```',
+      '\\~~~tool_call\n{"name": "read", "arguments": {"path": "fixture.txt"}}\n~~~',
+      'Literal \\\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '<think>plan</think>\\<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '_Example_ <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '*Example* <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '__Example__ <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '**Example** <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      'Checked **step 1**\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      'Checked *step 1*\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      'Checked _step 1_\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      'Checked __step 1__\n<tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      'Example <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>\n===',
+      '- <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '* <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '+ <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '1. <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
+      '- <|tool_call|>{"name": "read", "arguments": {"path": "fixture.txt"}}<|/tool_call|>',
     ];
 
     for (const text of examples) {
@@ -1332,6 +1355,7 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '<think>\n> quote\n```xml\n</think>\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       '<|channel|>\u0085analysis<|message|>plan<|end|><tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
       'Let me inspect.\n\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
+      'Let me check tool_search and fixture_1.txt.\n<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>',
     ]) {
       expect(piMcp.extractRawToolCallBlocks(validAfter).blocks).toHaveLength(1);
     }
@@ -1442,7 +1466,27 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '<tool_call>{"name": "read", "arguments": [1, 2, 3]}</tool_call>',
       // Mixed valid + disallowed call in same message must fail closed completely
       '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\n<tool_call>{"name": "unknown_tool", "arguments": {}}</tool_call>',
+      // Scalar JSON payloads
+      "<tool_call>null</tool_call>",
+      "<tool_call>true</tool_call>",
+      "<tool_call>false</tool_call>",
+      "<tool_call>42</tool_call>",
+      // Missing initial quote with embedded closing tag inside string argument
+      '<tool_call>name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>',
+      '<tool_call>{name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>',
+      // Non-ASCII NBSP separator after outer close stays outside strict Stage C promotion
+      '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\u00a0',
     ];
+
+    // Missing-initial-quote blocks keep embedded </tool_call> inside string arguments intact.
+    for (const missingQuote of [
+      '<tool_call>name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>',
+      '<tool_call>{name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>',
+    ]) {
+      const scanned = piMcp.extractRawToolCallBlocks(missingQuote);
+      expect(scanned.blocks).toHaveLength(1);
+      expect(scanned.blocks[0]?.raw).toContain("</tool_call>TAIL");
+    }
 
     for (const text of rejectedPayloads) {
       expect(
@@ -1708,6 +1752,21 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
     expect(firstStats.steps!).toBeLessThanOrEqual(
       (largePara.length + tinyParas.length) * 8 + 64,
     );
+
+    // R5 Finding 2: Valid <tool_call> with 1,000..16,000 interior spaces trims in strictly linear O(n) steps.
+    const baseCall =
+      '<tool_call>{"name":"read","arguments":{"path":"fixture.txt"}}</tool_call>';
+    for (const n of [1_000, 2_000, 4_000, 8_000, 16_000]) {
+      const paddedCall = baseCall.replace(":", `:${" ".repeat(n)}`);
+      const padStats: { steps?: number } = {};
+      const scanned = piMcp.extractRawToolCallBlocks(paddedCall, {
+        stats: padStats,
+      });
+      expect(scanned.blocks).toHaveLength(1);
+      expect(scanned.malformed).toBe(false);
+      expect(scanned.exceededBounds).toBe(false);
+      expect(padStats.steps!).toBeLessThanOrEqual(paddedCall.length * 4 + 64);
+    }
   });
 
   it("managedExtension wires registerLocalRawToolCallRepair on non-warmup runs", async () => {

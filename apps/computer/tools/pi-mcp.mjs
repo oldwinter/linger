@@ -6058,6 +6058,7 @@ const RAW_PRIVATE_DIRECT_TOKENS = new Set([
   "function_call",
 ]);
 const RAW_HARMONY_WS_OR_CF_RE = /^[\s\u0085\p{Cf}]/u;
+const RAW_UNICODE_WORD_RE = /^[\p{L}\p{N}]/u;
 const RAW_TOOL_CALL_OPEN_TAG = "<tool_call>";
 const RAW_TOOL_CALL_CLOSE_TAG = "</tool_call>";
 const RAW_SPECIAL_TOOL_CALL_OPEN_TAG = "<|tool_call|>";
@@ -6089,6 +6090,98 @@ function isNameCharCode(code) {
     (code >= 48 && code <= 57) ||
     code === 95 ||
     code === 45
+  );
+}
+
+function isAsciiAlnumCode(code) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+function isAsciiPunctCode(code) {
+  return (
+    (code >= 0x21 && code <= 0x2f) ||
+    (code >= 0x3a && code <= 0x40) ||
+    (code >= 0x5b && code <= 0x60) ||
+    (code >= 0x7b && code <= 0x7e)
+  );
+}
+
+function trimAsciiPipes(str) {
+  let start = 0;
+  let end = str.length;
+  while (start < end && str.charCodeAt(start) === 124) start += 1;
+  while (end > start && str.charCodeAt(end - 1) === 124) end -= 1;
+  return str.slice(start, end);
+}
+
+function isToolPayloadSpaceCode(code) {
+  if (code <= 0x20) {
+    return (
+      code === 0x20 ||
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      code === 0x0b ||
+      code === 0x0c
+    );
+  }
+  return (
+    code === 0x0085 ||
+    code === 0x00a0 ||
+    code === 0xfeff ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function trimToolPayloadBounds(text, start, end) {
+  let s = start;
+  let e = end;
+  let steps = 0;
+  while (s < e) {
+    steps += 1;
+    if (!isToolPayloadSpaceCode(text.charCodeAt(s))) break;
+    s += 1;
+  }
+  while (e > s) {
+    steps += 1;
+    if (!isToolPayloadSpaceCode(text.charCodeAt(e - 1))) break;
+    e -= 1;
+  }
+  return { start: s, end: e, steps };
+}
+
+function hasWordCharBefore(text, pos, minStart) {
+  if (pos <= minStart) return false;
+  const prev = text.charCodeAt(pos - 1);
+  if (isAsciiAlnumCode(prev)) return true;
+  if (prev < 0x80) return false;
+  let start = pos - 1;
+  if (prev >= 0xdc00 && prev <= 0xdfff && pos - 2 >= minStart) {
+    const high = text.charCodeAt(pos - 2);
+    if (high >= 0xd800 && high <= 0xdbff) start = pos - 2;
+  }
+  return RAW_UNICODE_WORD_RE.test(text.slice(start, pos));
+}
+
+function hasWordCharAfter(text, pos, limit) {
+  if (pos >= limit) return false;
+  const next = text.charCodeAt(pos);
+  if (isAsciiAlnumCode(next)) return true;
+  if (next < 0x80) return false;
+  const cp = text.codePointAt(pos);
+  const width = cp !== undefined && cp > 0xffff ? 2 : 1;
+  return RAW_UNICODE_WORD_RE.test(
+    text.slice(pos, Math.min(limit, pos + width)),
   );
 }
 
@@ -6172,7 +6265,7 @@ function skipHarmonySuppressedChannel(text, pos, limit) {
     }
     if (k < limit && text[k] === ">") {
       const body = text.slice(i + 1, k);
-      const core = body.replace(/^\|+|\|+$/gu, "");
+      const core = trimAsciiPipes(body);
       if (
         core !== "" &&
         !core.includes("|") &&
@@ -6354,7 +6447,7 @@ function skipLeadingPrivateSpanAt(text, pos, limit) {
   }
 
   if (c === ">" && body.length >= 2 && body.startsWith("|")) {
-    const core = body.replace(/^\|+|\|+$/gu, "");
+    const core = trimAsciiPipes(body);
     if (core !== "" && !core.includes("|")) {
       const lowerCore = core.toLowerCase();
       const cursor = j + 1;
@@ -6480,11 +6573,13 @@ function isDisallowedPreambleLineStart(text, pos, limit) {
     b === "[" ||
     b === "]" ||
     b === "|" ||
-    b === "="
+    b === "=" ||
+    b === "*" ||
+    b === "_"
   ) {
     return { disallowed: true, steps: 1 };
   }
-  if (b === "-" || b === "*" || b === "+") {
+  if (b === "-" || b === "+") {
     if (pos + 1 >= limit) return { disallowed: true, steps: 1 };
     const next = text[pos + 1];
     return {
@@ -6496,9 +6591,6 @@ function isDisallowedPreambleLineStart(text, pos, limit) {
         next === b,
       steps: 2,
     };
-  }
-  if (b === "_") {
-    return { disallowed: pos + 1 < limit && text[pos + 1] === "_", steps: 2 };
   }
   const code = text.charCodeAt(pos);
   if (code >= 48 && code <= 57) {
@@ -6537,49 +6629,106 @@ function isDisallowedPreambleInlineChar(ch) {
     ch === "}" ||
     ch === "[" ||
     ch === "]" ||
-    ch === "|"
+    ch === "|" ||
+    ch === "*"
   );
 }
 
-function stripOptionalInnerFence(raw) {
-  const trimmed = raw.replace(/^[\s\u0085\uFEFF]+|[\s\u0085\uFEFF]+$/gu, "");
-  if (trimmed.length < 3 || (trimmed[0] !== "`" && trimmed[0] !== "~")) {
-    return trimmed;
+function stripOptionalInnerFenceBounds(text, start, end) {
+  const outer = trimToolPayloadBounds(text, start, end);
+  let steps = outer.steps;
+  const s = outer.start;
+  const e = outer.end;
+  if (e - s < 3 || (text[s] !== "`" && text[s] !== "~")) {
+    return { start: s, end: e, steps };
   }
-  const ch = trimmed[0];
+  const ch = text[s];
   let fenceLen = 0;
-  while (fenceLen < trimmed.length && trimmed[fenceLen] === ch) fenceLen += 1;
-  if (fenceLen < 3) return trimmed;
+  while (s + fenceLen < e && text[s + fenceLen] === ch) {
+    steps += 1;
+    fenceLen += 1;
+  }
+  if (fenceLen < 3) return { start: s, end: e, steps };
   let lineEnd = -1;
   let contentStart = -1;
-  for (let i = fenceLen; i < trimmed.length; i += 1) {
-    const w = lineBreakWidth(trimmed, i, trimmed.length);
+  for (let i = s + fenceLen; i < e; i += 1) {
+    steps += 1;
+    const w = lineBreakWidth(text, i, e);
     if (w > 0) {
       lineEnd = i;
       contentStart = i + w;
       break;
     }
   }
-  if (lineEnd === -1) return trimmed;
-  const header = trimmed
-    .slice(fenceLen, lineEnd)
-    .replace(/^[\s\u0085\uFEFF]+|[\s\u0085\uFEFF]+$/gu, "")
-    .toLowerCase();
-  if (header !== "" && header !== "json") return trimmed;
-  return trimmed
-    .slice(contentStart)
-    .replace(/^[\s\u0085\uFEFF]+|[\s\u0085\uFEFF]+$/gu, "");
+  if (lineEnd === -1) return { start: s, end: e, steps };
+  const hdrBounds = trimToolPayloadBounds(text, s + fenceLen, lineEnd);
+  steps += hdrBounds.steps;
+  const header = text.slice(hdrBounds.start, hdrBounds.end).toLowerCase();
+  if (header !== "" && header !== "json") {
+    return { start: s, end: e, steps };
+  }
+  let innerEnd = e;
+  if (innerEnd - contentStart >= fenceLen) {
+    let matchesCloser = true;
+    for (let k = 0; k < fenceLen; k += 1) {
+      steps += 1;
+      if (text[innerEnd - fenceLen + k] !== ch) {
+        matchesCloser = false;
+        break;
+      }
+    }
+    if (matchesCloser) {
+      let beforeEnd = innerEnd - fenceLen;
+      while (
+        beforeEnd > contentStart &&
+        (text[beforeEnd - 1] === " " ||
+          text[beforeEnd - 1] === "\t" ||
+          text[beforeEnd - 1] === ch)
+      ) {
+        steps += 1;
+        beforeEnd -= 1;
+      }
+      if (
+        beforeEnd === contentStart ||
+        text[beforeEnd - 1] === "\n" ||
+        text[beforeEnd - 1] === "\r"
+      ) {
+        innerEnd = beforeEnd;
+      }
+    }
+  }
+  const inner = trimToolPayloadBounds(text, contentStart, innerEnd);
+  return { start: inner.start, end: inner.end, steps: steps + inner.steps };
 }
 
-function payloadLooksToolAttempt(raw) {
-  const trimmed = stripOptionalInnerFence(raw);
-  if (!trimmed) return false;
-  const first = trimmed[0];
+function payloadLooksToolAttemptBounds(text, start, end) {
+  const inner = stripOptionalInnerFenceBounds(text, start, end);
+  let steps = inner.steps;
+  const s = inner.start;
+  const e = inner.end;
+  if (s >= e) return { looksLikeAttempt: false, steps };
+  const first = text[s];
   if (first === "{" || first === "[" || first === '"' || first === "<") {
-    return true;
+    return { looksLikeAttempt: true, steps };
   }
-  const last = trimmed[trimmed.length - 1];
-  return last === "}" || last === "]" || trimmed.includes('":');
+  const last = text[e - 1];
+  if (last === "}" || last === "]") {
+    return { looksLikeAttempt: true, steps };
+  }
+  for (let i = s; i < e; i += 1) {
+    steps += 1;
+    const ch = text[i];
+    if (
+      ch === "{" ||
+      ch === "}" ||
+      ch === "[" ||
+      ch === "]" ||
+      (ch === '"' && i + 1 < e && text[i + 1] === ":")
+    ) {
+      return { looksLikeAttempt: true, steps };
+    }
+  }
+  return { looksLikeAttempt: false, steps };
 }
 
 function findTagBlockClose(
@@ -6594,11 +6743,13 @@ function findTagBlockClose(
     limit,
     contentStart + maxBlockBytes + closeLower.length,
   );
-  const jsonLike = payloadLooksToolAttempt(text.slice(contentStart, charCap));
+  const attempt = payloadLooksToolAttemptBounds(text, contentStart, charCap);
+  const jsonLike = attempt.looksLikeAttempt;
   let inString = false;
   let escaped = false;
+  let prevIdent = false;
   let fallbackClose = -1;
-  let steps = 0;
+  let steps = attempt.steps;
   let utf8Bytes = 0;
   for (let i = contentStart; i < charCap; i += 1) {
     steps += 1;
@@ -6649,9 +6800,15 @@ function findTagBlockClose(
     if (inString) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
+      else if (ch === '"') {
+        inString = false;
+        prevIdent = false;
+      }
     } else if (ch === '"') {
-      inString = true;
+      if (!prevIdent) inString = true;
+      prevIdent = false;
+    } else {
+      prevIdent = isNameCharCode(code);
     }
   }
   if (!jsonLike && fallbackClose !== -1) {
@@ -6841,6 +6998,7 @@ export function extractRawToolCallBlocks(
       const startCheck = isDisallowedPreambleLineStart(text, i, limit);
       steps += startCheck.steps;
       if (startCheck.disallowed) return finish();
+      const lineContentStart = i;
       while (i < limit) {
         const w = lineBreakWidth(text, i, limit);
         if (w > 0) {
@@ -6851,6 +7009,23 @@ export function extractRawToolCallBlocks(
         steps += 1;
         const ch = text[i];
         if (isDisallowedPreambleInlineChar(ch)) return finish();
+        if (ch === "\\") {
+          if (i + 1 >= limit) return finish();
+          const nextCode = text.charCodeAt(i + 1);
+          if (
+            nextCode === 10 ||
+            nextCode === 13 ||
+            isAsciiPunctCode(nextCode)
+          ) {
+            return finish();
+          }
+        } else if (
+          ch === "_" &&
+          (!hasWordCharBefore(text, i, lineContentStart) ||
+            !hasWordCharAfter(text, i + 1, limit))
+        ) {
+          return finish();
+        }
         if (ch === "<") {
           if (matchToolCallTagOpenAt(text, i, limit)) {
             stageCAtLineStart = false;

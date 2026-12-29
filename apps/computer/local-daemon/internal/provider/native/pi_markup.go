@@ -60,18 +60,6 @@ const (
 )
 
 const (
-	piToolPayloadUnknown uint8 = iota
-	piToolPayloadJSON
-	piToolPayloadOther
-)
-
-const (
-	piToolInnerNone uint8 = iota
-	piToolInnerTicks
-	piToolInnerHeaderLine
-)
-
-const (
 	piFenceStageTicks uint8 = iota
 	piFenceStageBeforeInfo
 	piFenceStageToolWord
@@ -151,6 +139,7 @@ type piMDLineState struct {
 	hrCount                int
 	hrSetextOnly           bool
 	hrTrailingWS           bool
+	hrHadInternalSpace     bool
 	atxCount               int
 	fenceCloseSpaces       int
 	fenceCloseCount        int
@@ -171,10 +160,6 @@ func (m *piMDLineState) pushContainer(kind uint8, contentCol int) {
 		contentCol:     contentCol,
 		quoteCountUpTo: quotes,
 	})
-}
-
-func (m *piMDLineState) hasBlockquote() bool {
-	return len(m.containers) > 0 && m.containers[len(m.containers)-1].quoteCountUpTo > 0
 }
 
 func (m *piMDLineState) truncateAtFirstUnmatchedQuote(fromIdx int) int {
@@ -266,6 +251,7 @@ func (m *piMDLineState) beginLine() {
 	m.hrCount = 0
 	m.hrSetextOnly = false
 	m.hrTrailingWS = false
+	m.hrHadInternalSpace = false
 	m.atxCount = 0
 	m.resetOpaqueCloseLine()
 	if len(m.containers) > 0 {
@@ -359,7 +345,7 @@ func (m *piMDLineState) prepareBeforeFenceCandidate(c byte) bool {
 		m.phase = piMDPhaseOpen
 		return true
 	case piMDPhaseMatch:
-		if m.leaf == piMDLeafParagraph && m.hasBlockquote() {
+		if m.leaf == piMDLeafParagraph && len(m.containers) > m.matchIdx {
 			m.committedDepth = m.matchIdx
 			m.unmatchedLazyCandidate = true
 			m.phase = piMDPhaseOpen
@@ -379,6 +365,50 @@ func (m *piMDLineState) prepareBeforeFenceCandidate(c byte) bool {
 	}
 }
 
+func (m *piMDLineState) isSetextUnderlineLine() bool {
+	if m.leaf != piMDLeafParagraph || m.unmatchedLazyCandidate || m.inOpaqueFence || m.pendingFenceChar != 0 || m.hrHadInternalSpace {
+		return false
+	}
+	switch m.phase {
+	case piMDPhaseThematicOrSetext:
+		return (m.hrChar == '=' || m.hrChar == '-') && m.hrCount >= 1
+	case piMDPhasePendingBullet:
+		return m.bulletChar == '-' && m.hrCount == 0
+	case piMDPhaseAfterListMarker:
+		return m.bulletChar == '-' && m.hrChar == '-' && m.hrCount == 1
+	default:
+		return false
+	}
+}
+
+func (m *piMDLineState) protectsToolExample() bool {
+	if m.pendingFenceChar != 0 || m.lineATXHeading || m.lineLazyQuote || m.lineIndentedCode {
+		return true
+	}
+	switch m.phase {
+	case piMDPhaseMatch:
+		if m.matchIdx > 0 {
+			return true
+		}
+		if m.inOpaqueFence {
+			return m.col-m.baseCol >= 4
+		}
+		if m.leaf == piMDLeafParagraph && len(m.containers) > 0 {
+			return true
+		}
+		return m.col-m.baseCol >= 4
+	case piMDPhaseAfterQuote, piMDPhaseAfterListMarker, piMDPhaseOpaqueClose:
+		return true
+	case piMDPhaseOpen:
+		if m.col-m.baseCol >= 4 {
+			return true
+		}
+		return m.inOpaqueFence || m.unmatchedLazyCandidate || len(m.containers) > 0 || m.inlineCodeTicks > 0
+	default:
+		return m.inOpaqueFence || m.unmatchedLazyCandidate || len(m.containers) > 0 || m.inlineCodeTicks > 0
+	}
+}
+
 func (m *piMDLineState) observeNewline() {
 	m.finalizePendingInlineTicks()
 	if m.pendingFenceChar != 0 {
@@ -388,6 +418,13 @@ func (m *piMDLineState) observeNewline() {
 		m.inlineCodeTicks = 0
 		m.pendingFenceChar = 0
 		m.pendingFenceLen = 0
+		m.beginLine()
+		return
+	}
+	if m.isSetextUnderlineLine() {
+		m.containers = m.containers[:m.lineStartDepth]
+		m.leaf = piMDLeafNone
+		m.inlineCodeTicks = 0
 		m.beginLine()
 		return
 	}
@@ -453,13 +490,8 @@ func (m *piMDLineState) observeNewline() {
 		}
 	case piMDPhaseThematicOrSetext:
 		isHR := !m.hrSetextOnly && m.hrCount >= 3
-		isSetext := (m.hrSetextOnly || m.hrChar == '-') && m.hrCount >= 1 && m.leaf == piMDLeafParagraph && !m.unmatchedLazyCandidate
 		if isHR {
 			m.dropUnmatchedContainers()
-			m.containers = m.containers[:m.lineStartDepth]
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		} else if isSetext {
 			m.containers = m.containers[:m.lineStartDepth]
 			m.leaf = piMDLeafNone
 			m.inlineCodeTicks = 0
@@ -542,7 +574,7 @@ func (m *piMDLineState) observeByte(c byte) {
 			m.observeByte(c)
 			return
 		}
-		if m.leaf == piMDLeafParagraph && m.hasBlockquote() {
+		if m.leaf == piMDLeafParagraph && len(m.containers) > m.matchIdx {
 			m.committedDepth = m.matchIdx
 			m.unmatchedLazyCandidate = true
 			m.phase = piMDPhaseOpen
@@ -730,9 +762,11 @@ func (m *piMDLineState) observeByte(c byte) {
 		if c == ' ' || c == '\t' {
 			m.col = piMarkupNextCol(m.col, c)
 			if m.bulletChar == '-' || m.bulletChar == '*' {
-				m.hrChar = m.bulletChar
-				m.hrCount = 1
-				m.hrSetextOnly = false
+				if m.hrCount == 0 {
+					m.hrChar = m.bulletChar
+					m.hrCount = 1
+					m.hrSetextOnly = false
+				}
 			} else {
 				m.hrChar = 0
 				m.hrCount = 0
@@ -741,10 +775,16 @@ func (m *piMDLineState) observeByte(c byte) {
 			return
 		}
 		if (m.bulletChar == '-' || m.bulletChar == '*') && c == m.bulletChar {
-			m.hrChar = m.bulletChar
-			m.hrCount = 2
-			m.hrSetextOnly = false
-			m.hrTrailingWS = false
+			if m.hrCount == 0 {
+				m.hrChar = m.bulletChar
+				m.hrCount = 2
+				m.hrSetextOnly = false
+				m.hrTrailingWS = false
+			} else {
+				m.hrCount++
+				m.hrTrailingWS = false
+				m.hrHadInternalSpace = true
+			}
 			m.col++
 			m.phase = piMDPhaseThematicOrSetext
 			return
@@ -784,7 +824,7 @@ func (m *piMDLineState) observeByte(c byte) {
 	case piMDPhaseAfterListMarker:
 		if c == ' ' || c == '\t' {
 			m.col = piMarkupNextCol(m.col, c)
-			if m.col-m.afterMarkerCol > 4 {
+			if m.col-m.afterMarkerCol > 4 && !m.isSetextUnderlineLine() {
 				m.dropUnmatchedContainers()
 				m.pushContainer(piMDContainerList, m.afterMarkerCol+1)
 				m.baseCol = m.afterMarkerCol + 1
@@ -802,6 +842,7 @@ func (m *piMDLineState) observeByte(c byte) {
 		m.inlineCodeTicks = 0
 		if m.hrChar != 0 && c == m.hrChar && m.col-m.afterMarkerCol >= 1 {
 			m.hrCount++
+			m.hrHadInternalSpace = true
 			m.col++
 			m.afterMarkerCol = m.col
 			m.bulletChar = c
@@ -815,6 +856,10 @@ func (m *piMDLineState) observeByte(c byte) {
 
 	case piMDPhaseThematicOrSetext:
 		if c == m.hrChar && (!m.hrSetextOnly || !m.hrTrailingWS) {
+			if m.hrTrailingWS {
+				m.hrHadInternalSpace = true
+				m.hrTrailingWS = false
+			}
 			m.hrCount++
 			m.col++
 			return
@@ -1083,32 +1128,36 @@ type piMarkupFilter struct {
 	leadRuneBuf         []byte
 	leadInvisiblePrefix []byte
 
-	md                  piMDLineState
-	mdInitialized       bool
-	lastWasCR           bool
-	escapedAngle        bool
-	lineLeadStart       int
-	lineLeadSpaces      []byte
-	fenceChar           byte
-	fenceLen            int
-	fenceStage          uint8
-	fenceToolIdx        uint8
-	fenceExtraSpaces    int
-	fenceSkipLF         bool
-	fenceCloseLastCR    bool
-	fenceCloseSpaces    int
-	fenceCloseCount     int
-	fenceCloseTrail     bool
-	fenceCloseBad       bool
-	specialToolDepth    int
-	specialToolOverflow bool
-	toolPayloadKind     uint8
-	toolInnerStage      uint8
-	toolInnerFenceChar  byte
-	toolInnerTicks      int
-	toolRuneBuf         []byte
-	toolJSONInString    bool
-	toolJSONEscaped     bool
+	md                     piMDLineState
+	mdInitialized          bool
+	lastWasCR              bool
+	escapedAngle           bool
+	lineLeadStart          int
+	lineLeadSpaces         []byte
+	fenceChar              byte
+	fenceLen               int
+	fenceStage             uint8
+	fenceToolIdx           uint8
+	fenceExtraSpaces       int
+	fenceSkipLF            bool
+	fenceCloseLastCR       bool
+	fenceCloseSpaces       int
+	fenceCloseCount        int
+	fenceCloseTrail        bool
+	fenceCloseBad          bool
+	specialToolDepth       int
+	specialToolOverflow    bool
+	specialToolRawOverflow bool
+	specialRaw             []byte
+	toolJSONInString       bool
+	toolJSONEscaped        bool
+	toolPrevIdent          bool
+	toolSawAttempt         bool
+	setextActive           bool
+	setextAborted          bool
+	setextRaw              []byte
+	setextPub              []byte
+	setextLeadSnap         []byte
 }
 
 const piLeadJSONLimit = 64 * 1024
@@ -1130,14 +1179,7 @@ func (f *piMarkupFilter) ensureMDInit() {
 
 func (f *piMarkupFilter) isToolExampleProtected() bool {
 	f.ensureMDInit()
-	return f.escapedAngle ||
-		f.md.inOpaqueFence ||
-		f.md.pendingFenceChar != 0 ||
-		f.md.inlineCodeTicks > 0 ||
-		f.md.lineATXHeading ||
-		f.md.lineLazyQuote ||
-		f.md.lineIndentedCode ||
-		len(f.md.containers) > 0
+	return f.escapedAngle || f.md.protectsToolExample()
 }
 
 func (f *piMarkupFilter) resetLineLeadTracking() {
@@ -1153,14 +1195,53 @@ func (f *piMarkupFilter) resetFenceCloseLine() {
 }
 
 func (f *piMarkupFilter) resetToolPayloadTracking() {
-	f.toolPayloadKind = piToolPayloadUnknown
-	f.toolInnerStage = piToolInnerNone
-	f.toolInnerFenceChar = 0
-	f.toolInnerTicks = 0
-	f.toolRuneBuf = f.toolRuneBuf[:0]
 	f.toolJSONInString = false
 	f.toolJSONEscaped = false
+	f.toolPrevIdent = false
+	f.toolSawAttempt = false
 	f.toolSawPrivate = false
+}
+
+func (f *piMarkupFilter) clearSetext() {
+	f.setextActive = false
+	f.setextAborted = false
+	f.setextRaw = f.setextRaw[:0]
+	f.setextPub = f.setextPub[:0]
+	f.setextLeadSnap = f.setextLeadSnap[:0]
+}
+
+func (f *piMarkupFilter) canBufferForSetext(rawLen int) bool {
+	f.ensureMDInit()
+	return rawLen > 0 &&
+		len(f.setextRaw)+rawLen <= 2*piToolBlockLimit &&
+		!f.md.inOpaqueFence &&
+		f.md.pendingFenceChar == 0 &&
+		!f.md.lineATXHeading &&
+		!f.md.lineIndentedCode &&
+		!f.md.lineLazyQuote &&
+		len(f.md.containers) == 0
+}
+
+func (f *piMarkupFilter) recordClosedToolBlock(raw []byte, overflowOrPrivate bool) {
+	if !overflowOrPrivate && f.canBufferForSetext(len(raw)) {
+		if !f.setextActive {
+			f.setextActive = true
+			f.setextAborted = false
+			f.setextRaw = f.setextRaw[:0]
+			f.setextPub = f.setextPub[:0]
+			if !f.leadDone {
+				f.setextLeadSnap = append(f.setextLeadSnap[:0], f.leadInvisiblePrefix...)
+			} else {
+				f.setextLeadSnap = f.setextLeadSnap[:0]
+			}
+		}
+		f.setextRaw = append(f.setextRaw, raw...)
+		return
+	}
+	f.sawToolTag = true
+	if f.setextActive {
+		f.setextAborted = true
+	}
 }
 
 func (f *piMarkupFilter) emitLineLeadSpaces(out *strings.Builder) {
@@ -1228,97 +1309,50 @@ func (f *piMarkupFilter) consumeFenceCloseByte(c byte) bool {
 	return false
 }
 
-func (f *piMarkupFilter) advanceToolUnknownRune(r rune) {
-	switch f.toolInnerStage {
-	case piToolInnerNone:
-		if piIsTrimSpaceRune(r) {
-			return
+func (f *piMarkupFilter) advanceToolJSONState(c byte) bool {
+	switch c {
+	case '{', '}', '[', ']', '"', '<', '`', '~':
+		f.toolSawAttempt = true
+	}
+	if f.toolJSONInString {
+		if f.toolJSONEscaped {
+			f.toolJSONEscaped = false
+		} else if c == '\\' {
+			f.toolJSONEscaped = true
+		} else if c == '"' {
+			f.toolJSONInString = false
+			f.toolPrevIdent = false
 		}
-		switch r {
-		case '{', '[':
-			f.toolPayloadKind = piToolPayloadJSON
-		case '"':
-			f.toolPayloadKind = piToolPayloadJSON
+		return true
+	}
+	if c == '"' {
+		if !f.toolPrevIdent {
 			f.toolJSONInString = true
 			f.toolJSONEscaped = false
-		case '`', '~':
-			f.toolInnerFenceChar = byte(r)
-			f.toolInnerTicks = 1
-			f.toolInnerStage = piToolInnerTicks
-		default:
-			f.toolPayloadKind = piToolPayloadOther
+			return true
 		}
-	case piToolInnerTicks:
-		if r == rune(f.toolInnerFenceChar) {
-			f.toolInnerTicks++
-			return
-		}
-		if f.toolInnerTicks < 3 || (f.toolInnerFenceChar == '`' && r == '`') {
-			f.toolPayloadKind = piToolPayloadOther
-			f.toolInnerStage = piToolInnerNone
-			f.toolInnerTicks = 0
-			return
-		}
-		if r == '\n' || r == '\r' {
-			f.toolInnerStage = piToolInnerNone
-			f.toolInnerTicks = 0
-			return
-		}
-		f.toolInnerStage = piToolInnerHeaderLine
-	case piToolInnerHeaderLine:
-		if r == '\n' || r == '\r' {
-			f.toolInnerStage = piToolInnerNone
-			f.toolInnerTicks = 0
-			return
-		}
-		if f.toolInnerFenceChar == '`' && r == '`' {
-			f.toolPayloadKind = piToolPayloadOther
-			f.toolInnerStage = piToolInnerNone
-			f.toolInnerTicks = 0
-		}
+		f.toolPrevIdent = false
+		return false
 	}
+	f.toolPrevIdent = piNameByte(c)
+	return false
 }
 
-func (f *piMarkupFilter) advanceToolJSONState(c byte) bool {
-	switch f.toolPayloadKind {
-	case piToolPayloadUnknown:
-		if len(f.toolRuneBuf) > 0 || c >= 0x80 {
-			f.toolRuneBuf = append(f.toolRuneBuf, c)
-			if !utf8.FullRune(f.toolRuneBuf) {
-				return false
-			}
-			r, width := utf8.DecodeRune(f.toolRuneBuf)
-			if r == utf8.RuneError && width == 1 {
-				f.toolRuneBuf = f.toolRuneBuf[:0]
-				f.toolPayloadKind = piToolPayloadOther
-				return false
-			}
-			f.toolRuneBuf = f.toolRuneBuf[:0]
-			f.advanceToolUnknownRune(r)
-			return f.toolPayloadKind == piToolPayloadJSON && f.toolJSONInString
-		}
-		f.advanceToolUnknownRune(rune(c))
-		return f.toolPayloadKind == piToolPayloadJSON && f.toolJSONInString
-	case piToolPayloadJSON:
-		if f.toolJSONInString {
-			if f.toolJSONEscaped {
-				f.toolJSONEscaped = false
-			} else if c == '\\' {
-				f.toolJSONEscaped = true
-			} else if c == '"' {
-				f.toolJSONInString = false
-			}
-			return true
-		}
-		if c == '"' {
-			f.toolJSONInString = true
-			f.toolJSONEscaped = false
-			return true
-		}
-		return false
-	default:
-		return false
+func piXMLHeldBodyLooksToolAttempt(held []byte) bool {
+	if len(held) == 0 || held[0] != '<' {
+		return true
 	}
+	s := string(held)
+	j := 1
+	for j < len(s) && piNameByte(s[j]) {
+		j++
+	}
+	endPos, _, closed, _ := piScanTagHeaderClose(s, j, len(s))
+	if !closed {
+		return true
+	}
+	trimmed := piTrimToolPayloadSpace(s[endPos:])
+	return trimmed == "" || json.Valid([]byte(trimmed))
 }
 
 func piSpecialToolOpenSuffix(held []byte) bool {
@@ -1356,14 +1390,12 @@ func piHasHarmonyPrivateSuffix(held []byte) bool {
 	return lower == "channel" || (lower != "tool_call" && piPrivateDirectTokens[lower])
 }
 
-func (f *piMarkupFilter) flush() string {
+func (f *piMarkupFilter) flushStateTail() string {
 	switch f.state {
 	case piPrivateBlock, piSuppressChannel, piChannelName, piTagAttrs, piLeadJSON, piFenceToolCall, piSpecialToolBlock:
-		*f = piMarkupFilter{}
 		return ""
 	case piFenceHeader:
 		if f.fenceLen >= 3 && f.fenceStage == piFenceStageAfterToolWord && !f.isToolExampleProtected() {
-			*f = piMarkupFilter{}
 			return ""
 		}
 		var out strings.Builder
@@ -1374,17 +1406,27 @@ func (f *piMarkupFilter) flush() string {
 		for range f.fenceExtraSpaces {
 			out.WriteByte(' ')
 		}
-		*f = piMarkupFilter{}
 		return out.String()
 	case piXMLToolBlock:
-		if f.toolOverflow || f.toolSawPrivate || f.toolPayloadKind != piToolPayloadOther {
-			*f = piMarkupFilter{}
+		if f.toolOverflow || f.toolSawPrivate || f.toolSawAttempt || piXMLHeldBodyLooksToolAttempt(f.held) {
 			return ""
 		}
 	}
-	literal := string(f.leadInvisiblePrefix) + string(f.lineLeadSpaces) + string(f.leadRuneBuf) + string(f.held)
+	return string(f.leadInvisiblePrefix) + string(f.lineLeadSpaces) + string(f.leadRuneBuf) + string(f.held)
+}
+
+func (f *piMarkupFilter) flush() string {
+	prefix := ""
+	if f.setextActive {
+		if f.state == piPlain && !f.setextAborted && f.md.isSetextUnderlineLine() {
+			prefix = string(f.setextRaw)
+		} else {
+			prefix = string(f.setextPub)
+		}
+	}
+	tail := f.flushStateTail()
 	*f = piMarkupFilter{}
-	return literal
+	return prefix + tail
 }
 
 func (f *piMarkupFilter) emitLeadPrefix(out *strings.Builder) {
@@ -1477,7 +1519,7 @@ func piTextHasUnclosedTruncatedControl(raw string) bool {
 	}
 	var f piMarkupFilter
 	_ = f.push(raw)
-	if f.sawToolTag {
+	if f.sawToolTag || (f.setextActive && !(f.state == piPlain && !f.setextAborted && f.md.isSetextUnderlineLine())) {
 		return true
 	}
 	return f.hasUnclosedControl()
@@ -1512,9 +1554,55 @@ func piToolBlockCloseTag(name string) string {
 func (f *piMarkupFilter) push(chunk string) string {
 	var out strings.Builder
 	for i := 0; i < len(chunk); i++ {
-		f.consume(chunk[i], &out)
+		f.step(chunk[i], &out)
 	}
 	return out.String()
+}
+
+func (f *piMarkupFilter) step(c byte, out *strings.Builder) {
+	if !f.setextActive {
+		f.consume(c, out)
+		return
+	}
+	isNewline := f.state == piPlain && (c == '\r' || c == '\n') && !(c == '\n' && f.lastWasCR)
+	if isNewline && !f.setextAborted && f.md.isSetextUnderlineLine() {
+		var stage strings.Builder
+		f.consume(c, &stage)
+		if stage.Len() > 0 {
+			f.setextRaw = append(f.setextRaw, stage.String()...)
+		}
+		out.Write(f.setextRaw)
+		f.clearSetext()
+		return
+	}
+	wasLeadDone := f.leadDone
+	var stage strings.Builder
+	f.consume(c, &stage)
+	if stage.Len() > 0 {
+		emitted := stage.String()
+		f.setextPub = append(f.setextPub, emitted...)
+		if !wasLeadDone && f.leadDone && len(f.setextLeadSnap) > 0 && strings.HasPrefix(emitted, string(f.setextLeadSnap)) {
+			rest := emitted[len(f.setextLeadSnap):]
+			combined := make([]byte, 0, len(f.setextLeadSnap)+len(f.setextRaw)+len(rest))
+			combined = append(combined, f.setextLeadSnap...)
+			combined = append(combined, f.setextRaw...)
+			combined = append(combined, rest...)
+			f.setextRaw = combined
+			f.setextLeadSnap = f.setextLeadSnap[:0]
+		} else {
+			f.setextRaw = append(f.setextRaw, emitted...)
+		}
+	}
+	if f.setextAborted ||
+		len(f.setextRaw) > 2*piToolBlockLimit ||
+		f.state == piFenceToolCall ||
+		f.state == piLeadJSON ||
+		(isNewline && (f.md.leaf != piMDLeafParagraph || f.md.inOpaqueFence || len(f.md.containers) > 0)) ||
+		(f.state == piPlain && (f.md.inOpaqueFence || f.md.pendingFenceChar != 0 || f.md.lineATXHeading || f.md.lineIndentedCode || len(f.md.containers) > 0)) {
+		out.Write(f.setextPub)
+		f.sawToolTag = true
+		f.clearSetext()
+	}
 }
 
 func (f *piMarkupFilter) replayPlainByte(c byte, out *strings.Builder) {
@@ -1933,9 +2021,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			f.escapedAngle = false
 			lower := strings.ToLower(body)
 			f.tagTool = !isPrivateTag
-			if f.tagTool {
-				f.sawToolTag = true
-			}
 			f.attrQuote = 0
 			f.privSawNewline = (c == '\n' || c == '\r')
 			if f.tagTool {
@@ -1956,6 +2041,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			if !f.angleSuppress && leadingPipe && lowerCore == "tool_call" && f.isToolExampleProtected() {
 				// Protected Markdown example of <|tool_call|>: emit verbatim below.
 			} else {
+				rawAngle := f.held
 				f.escapedAngle = false
 				f.held = f.held[:0]
 				if f.angleSuppress {
@@ -2005,9 +2091,10 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 						return
 					default:
 						if lowerCore == "tool_call" {
-							f.sawToolTag = true
 							f.specialToolDepth = 1
 							f.specialToolOverflow = false
+							f.specialToolRawOverflow = false
+							f.specialRaw = append(append(f.specialRaw[:0], rawAngle...), '>')
 							f.resetToolPayloadTracking()
 							f.state = piSpecialToolBlock
 							return
@@ -2054,7 +2141,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.held = append(f.held, c)
 				f.closeTag = closeTag
 				f.toolOverflow = false
-				f.sawToolTag = true
 				f.privStack = []string{strings.ToLower(body)}
 				f.privPendingName = ""
 				f.privMismatch = false
@@ -2097,6 +2183,14 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 
 	case piSpecialToolBlock:
 		f.held = append(f.held, c)
+		if !f.specialToolRawOverflow {
+			if len(f.specialRaw) < piToolBlockLimit {
+				f.specialRaw = append(f.specialRaw, c)
+			} else {
+				f.specialToolRawOverflow = true
+				f.specialRaw = f.specialRaw[:0]
+			}
+		}
 		inJSONString := f.advanceToolJSONState(c)
 		if !inJSONString {
 			if piSpecialToolOpenSuffix(f.held) {
@@ -2111,9 +2205,12 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			if matched, boundary := piSpecialToolCloseKind(f.held); matched {
 				if !f.specialToolOverflow {
 					if boundary || f.specialToolDepth <= 1 {
+						f.recordClosedToolBlock(f.specialRaw, boundary || f.specialToolRawOverflow)
 						f.held = f.held[:0]
+						f.specialRaw = f.specialRaw[:0]
 						f.specialToolDepth = 0
 						f.specialToolOverflow = false
+						f.specialToolRawOverflow = false
 						f.resetToolPayloadTracking()
 						f.lastWasCR = false
 						f.state = piPlain
@@ -2178,6 +2275,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
 					f.privStack = f.privStack[:n-1]
 					if len(f.privStack) == 0 {
+						f.recordClosedToolBlock(f.held, f.toolOverflow || f.toolSawPrivate)
 						f.held = f.held[:0]
 						f.closeTag = ""
 						f.toolOverflow = false
@@ -2427,6 +2525,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.toolOverflow = false
 				f.state = piSuppressChannel
 			} else if f.tagLastByte == '/' {
+				if f.tagTool {
+					f.recordClosedToolBlock(f.held, f.toolOverflow)
+				}
 				f.held = f.held[:0]
 				f.closeTag = ""
 				f.tagTool = false
@@ -2439,7 +2540,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.state = piPlain
 			} else if f.tagTool {
 				f.tagTool = false
-				f.sawToolTag = true
 				f.privStack = []string{strings.TrimSuffix(strings.TrimPrefix(f.closeTag, "</"), ">")}
 				f.privPendingName = ""
 				f.privMismatch = false

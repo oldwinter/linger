@@ -1,6 +1,7 @@
 package native
 
 import (
+	"encoding/json"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -219,8 +220,9 @@ func piPayloadLooksJSONLike(raw string) bool {
 }
 
 // piPayloadLooksToolAttempt reports whether a closed raw <tool_call> body looks
-// like a valid, malformed, or empty tool-call payload while preserving the
-// non-empty plain-prose documentation exception (<tool_call>plain prose example</tool_call>).
+// like a valid, malformed, scalar-JSON, or empty tool-call payload while
+// preserving the non-empty plain-prose documentation exception
+// (<tool_call>plain prose example</tool_call>).
 func piPayloadLooksToolAttempt(raw string) bool {
 	trimmed := piStripOptionalInnerJSONFence(raw)
 	if trimmed == "" {
@@ -231,7 +233,10 @@ func piPayloadLooksToolAttempt(raw string) bool {
 		return true
 	}
 	last := trimmed[len(trimmed)-1]
-	return last == '}' || last == ']' || strings.Contains(trimmed, `":`)
+	if last == '}' || last == ']' || strings.ContainsAny(trimmed, "{}[]") || strings.Contains(trimmed, `":`) {
+		return true
+	}
+	return json.Valid([]byte(trimmed))
 }
 
 func piScanTagHeaderClose(text string, afterName, limit int) (endPos int, selfClose, closed bool, steps int) {
@@ -497,22 +502,54 @@ func piMatchToolCallFenceOpenAt(text string, pos, limit int) (piToolCallFenceHea
 	return piToolCallFenceHeader{}, steps, false
 }
 
+func piIsASCIIAlnum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func piHasWordRuneBefore(text string, pos, minStart int) bool {
+	if pos <= minStart {
+		return false
+	}
+	prev := text[pos-1]
+	if piIsASCIIAlnum(prev) {
+		return true
+	}
+	if prev < 0x80 {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(text[minStart:pos])
+	return r != utf8.RuneError && (unicode.IsLetter(r) || unicode.IsNumber(r))
+}
+
+func piHasWordRuneAfter(text string, pos, limit int) bool {
+	if pos >= limit {
+		return false
+	}
+	next := text[pos]
+	if piIsASCIIAlnum(next) {
+		return true
+	}
+	if next < 0x80 {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(text[pos:min(limit, pos+utf8.UTFMax)])
+	return r != utf8.RuneError && (unicode.IsLetter(r) || unicode.IsNumber(r))
+}
+
 func piIsDisallowedPreambleLineStart(text string, pos, limit int) (bool, int) {
 	if pos >= limit {
 		return true, 0
 	}
 	b := text[pos]
 	switch b {
-	case '>', '#', '`', '~', '<', '{', '}', '[', ']', '|', '=':
+	case '>', '#', '`', '~', '<', '{', '}', '[', ']', '|', '=', '*', '_':
 		return true, 1
-	case '-', '*', '+':
+	case '-', '+':
 		if pos+1 >= limit {
 			return true, 1
 		}
 		next := text[pos+1]
 		return next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == b, 2
-	case '_':
-		return pos+1 < limit && text[pos+1] == '_', 2
 	}
 	if b >= '0' && b <= '9' {
 		steps, d := 0, pos
@@ -533,7 +570,7 @@ func piIsDisallowedPreambleLineStart(text string, pos, limit int) (bool, int) {
 
 func piIsDisallowedPreambleInlineByte(b byte) bool {
 	switch b {
-	case '`', '~', '>', '{', '}', '[', ']', '|':
+	case '`', '~', '>', '{', '}', '[', ']', '|', '*':
 		return true
 	default:
 		return false
@@ -544,7 +581,7 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 	limit := min(textLimit, contentStart+maxBlockBytes+len(closeLower))
 	sub, rawWindow := text[:limit], text[contentStart:limit]
 	jsonLike := piStripOptionalInnerJSONFence(rawWindow) != "" && piPayloadLooksToolAttempt(rawWindow)
-	inString, escaped, fallbackClose := false, false, -1
+	inString, escaped, prevIdent, fallbackClose := false, false, false, -1
 	for i := contentStart; i < limit; i++ {
 		steps++
 		ch := text[i]
@@ -554,21 +591,27 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 			} else if ch == '\\' {
 				escaped = true
 			} else if ch == '"' {
-				inString = false
+				inString, prevIdent = false, false
 			} else if !jsonLike && fallbackClose == -1 && ch == '<' && piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
 				fallbackClose = i
 			}
 			continue
 		}
 		if ch == '"' {
-			inString = true
+			if !prevIdent {
+				inString = true
+			}
+			prevIdent = false
 		} else if ch == '<' {
+			prevIdent = false
 			if piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
 				return i, false, steps
 			}
 			if piMatchesASCIICaseInsensitiveAt(sub, i, openLower) {
 				return -1, true, steps
 			}
+		} else {
+			prevIdent = piNameByte(ch)
 		}
 	}
 	if !jsonLike && fallbackClose != -1 {
@@ -719,6 +762,7 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 				res.scanSteps = steps
 				return res
 			}
+			lineContentStart := i
 			for i < scanLimit {
 				if w := piLineBreakWidth(text, i, scanLimit); w > 0 {
 					steps, i = steps+w, i+w
@@ -729,6 +773,17 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 				if piIsDisallowedPreambleInlineByte(ch) {
 					res.scanSteps = steps
 					return res
+				}
+				if ch == '\\' {
+					if i+1 >= scanLimit || text[i+1] == '\n' || text[i+1] == '\r' || piIsASCIIPunct(text[i+1]) {
+						res.scanSteps = steps
+						return res
+					}
+				} else if ch == '_' {
+					if !piHasWordRuneBefore(text, i, lineContentStart) || !piHasWordRuneAfter(text, i+1, scanLimit) {
+						res.scanSteps = steps
+						return res
+					}
 				}
 				if ch == '<' {
 					if _, _, kind := piMatchToolCallTagOpenAt(text, i, scanLimit); kind != "" {
@@ -846,6 +901,15 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 				i++
 				continue
 			}
+			r, width := utf8.DecodeRuneInString(text[i:min(scanLimit, i+utf8.UTFMax)])
+			if r != utf8.RuneError && (unicode.IsSpace(r) || unicode.Is(unicode.Cf, r)) {
+				steps += width
+				i += width
+				if r == '\u0085' || r == '\u2028' || r == '\u2029' {
+					crossedLine, indentSpaces, hasTabIndent = true, 0, false
+				}
+				continue
+			}
 			break
 		}
 		if i >= scanLimit {
@@ -855,9 +919,19 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 		for _, delim := range []string{"<|end|>", "<|return|>"} {
 			if piMatchesASCIICaseInsensitiveAt(sub, i, delim) {
 				steps, i = steps+len(delim), i+len(delim)
-				for i < scanLimit && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n') {
-					steps++
-					i++
+				for i < scanLimit {
+					if text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n' {
+						steps++
+						i++
+						continue
+					}
+					r, width := utf8.DecodeRuneInString(text[i:min(scanLimit, i+utf8.UTFMax)])
+					if r != utf8.RuneError && (unicode.IsSpace(r) || unicode.Is(unicode.Cf, r)) {
+						steps += width
+						i += width
+						continue
+					}
+					break
 				}
 				if i < scanLimit {
 					res.Blocks, res.scanSteps = nil, steps
