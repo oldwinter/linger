@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -92,17 +93,34 @@ func decodeSingleJSONObject(body io.Reader, maxBytes int64, dst any, allowEmpty 
 	return 0, "", ""
 }
 
-func activeForegroundChatCounter(opts OMLXWave2HTTPOptions) func() int {
-	return func() int {
-		total := 0
-		if opts.Library != nil {
-			total += opts.Library.ActiveInferenceLeaseCount()
-		}
-		if opts.ActiveForegroundChatCount != nil {
-			total += opts.ActiveForegroundChatCount()
-		}
-		return total
+func parseStrictOMLXUsageQueryParams(rawQuery string) (OMLXUsageQuery, error) {
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return OMLXUsageQuery{}, ErrInvalidOMLXUsageQuery
 	}
+	for key, vals := range values {
+		switch key {
+		case "window", "limit", "model_id":
+			if len(vals) > 1 {
+				return OMLXUsageQuery{}, ErrInvalidOMLXUsageQuery
+			}
+		default:
+			return OMLXUsageQuery{}, ErrInvalidOMLXUsageQuery
+		}
+	}
+	var limit int
+	if rawLimit := strings.TrimSpace(values.Get("limit")); rawLimit != "" {
+		parsed, parseErr := strconv.Atoi(rawLimit)
+		if parseErr != nil || parsed < MinOMLXUsageLimit || parsed > MaxOMLXUsageLimit {
+			return OMLXUsageQuery{}, ErrInvalidOMLXUsageQuery
+		}
+		limit = parsed
+	}
+	return ValidateOMLXUsageQuery(OMLXUsageQuery{
+		Window:  values.Get("window"),
+		Limit:   limit,
+		ModelID: values.Get("model_id"),
+	})
 }
 
 func handleOMLXBenchStart(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
@@ -169,7 +187,8 @@ func handleOMLXBenchStart(w http.ResponseWriter, r *http.Request, opts OMLXWave2
 	}
 
 	runOpts := OMLXBenchRunOptions{
-		ActiveForegroundChatCount: activeForegroundChatCounter(opts),
+		Library:                   opts.Library,
+		ActiveForegroundChatCount: opts.ActiveForegroundChatCount,
 		MaxDuration:               opts.BenchMaxDuration,
 	}
 	if wantsSSE {
@@ -304,27 +323,13 @@ func handleOMLXBenchCancel(w http.ResponseWriter, r *http.Request, opts OMLXWave
 }
 
 func handleOMLXUsage(w http.ResponseWriter, r *http.Request, opts OMLXWave2HTTPOptions) {
-	q := r.URL.Query()
-	var limit int
-	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < MinOMLXUsageLimit || parsed > MaxOMLXUsageLimit {
-			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_usage_query", "limit must be an integer between 1 and 500.")
+	query, valErr := parseStrictOMLXUsageQueryParams(r.URL.RawQuery)
+	if valErr != nil {
+		if errors.Is(valErr, ErrInvalidOMLXModelPathSegment) {
+			writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_model_id", "Invalid oMLX model identifier.")
 			return
 		}
-		limit = parsed
-	}
-	query, valErr := ValidateOMLXUsageQuery(OMLXUsageQuery{
-		Window:  q.Get("window"),
-		Limit:   limit,
-		ModelID: q.Get("model_id"),
-	})
-	if valErr != nil {
-		code := "invalid_usage_query"
-		if errors.Is(valErr, ErrInvalidOMLXModelPathSegment) {
-			code = "invalid_model_id"
-		}
-		writeLocalModelsControlError(w, http.StatusBadRequest, code, valErr.Error())
+		writeLocalModelsControlError(w, http.StatusBadRequest, "invalid_usage_query", "Unsupported or malformed usage query parameters; only single window, limit, and model_id parameters are allowed.")
 		return
 	}
 	if !isAppleSiliconPlatform(opts.HostPlatform, opts.HostArch) {

@@ -3,15 +3,12 @@ package localmodels
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -80,111 +77,16 @@ type OMLXBenchCancelResult struct {
 // OMLXBenchRunOptions customizes foreground-chat gating and bounded duration
 // caps for StartBench (used both in production wiring and deterministic tests).
 type OMLXBenchRunOptions struct {
+	Library                   *Library
 	ActiveForegroundChatCount func() int
 	MaxDuration               time.Duration
 	HeaderTimeout             time.Duration
 	CancelTimeout             time.Duration
 	OnStreamOpen              func(benchID string)
 	OnEvent                   func(OMLXBenchEvent) error
-}
-
-type omlxActiveBench struct {
-	id       string
-	modelID  string
-	servedID string
-	baseURL  string
-	cancel   context.CancelFunc
-	done     chan struct{}
-	canceled bool
-}
-
-type omlxBenchCoordinator struct {
-	mu     sync.Mutex
-	active *omlxActiveBench
-}
-
-func (b *OMLXBackend) benchCoordinator() *omlxBenchCoordinator {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.bench == nil {
-		b.bench = &omlxBenchCoordinator{}
-	}
-	return b.bench
-}
-
-// ValidateAndClampOMLXBenchRequest strictly validates model_id and numeric
-// bounds for a local benchmark request, rejecting negative values or illegal
-// model identifiers and clamping positive values into safe runtime bounds.
-func ValidateAndClampOMLXBenchRequest(req OMLXBenchStartRequest) (OMLXBenchStartRequest, []string, error) {
-	if !ValidOMLXServedModelPathSegment(req.ModelID) {
-		return OMLXBenchStartRequest{}, nil, ErrInvalidOMLXModelPathSegment
-	}
-	if req.PromptTokens < 0 || req.OutputTokens < 0 || req.Runs < 0 {
-		return OMLXBenchStartRequest{}, nil, ErrInvalidOMLXBenchParams
-	}
-	var clamped []string
-	out := OMLXBenchStartRequest{
-		ModelID:      req.ModelID,
-		PromptTokens: req.PromptTokens,
-		OutputTokens: req.OutputTokens,
-		Runs:         req.Runs,
-	}
-	if out.PromptTokens == 0 {
-		out.PromptTokens = DefaultOMLXBenchPromptTokens
-	} else if out.PromptTokens < MinOMLXBenchPromptTokens {
-		out.PromptTokens = MinOMLXBenchPromptTokens
-		clamped = append(clamped, "prompt_tokens")
-	} else if out.PromptTokens > MaxOMLXBenchPromptTokens {
-		out.PromptTokens = MaxOMLXBenchPromptTokens
-		clamped = append(clamped, "prompt_tokens")
-	}
-
-	if out.OutputTokens == 0 {
-		out.OutputTokens = DefaultOMLXBenchOutputTokens
-	} else if out.OutputTokens < MinOMLXBenchOutputTokens {
-		out.OutputTokens = MinOMLXBenchOutputTokens
-		clamped = append(clamped, "output_tokens")
-	} else if out.OutputTokens > MaxOMLXBenchOutputTokens {
-		out.OutputTokens = MaxOMLXBenchOutputTokens
-		clamped = append(clamped, "output_tokens")
-	}
-
-	if out.Runs == 0 {
-		out.Runs = DefaultOMLXBenchRuns
-	} else if out.Runs < MinOMLXBenchRuns {
-		out.Runs = MinOMLXBenchRuns
-		clamped = append(clamped, "runs")
-	} else if out.Runs > MaxOMLXBenchRuns {
-		out.Runs = MaxOMLXBenchRuns
-		clamped = append(clamped, "runs")
-	}
-
-	return out, clamped, nil
-}
-
-func newOMLXBenchID() string {
-	var raw [8]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return fmt.Sprintf("bench-%d", time.Now().UTC().UnixNano())
-	}
-	return "bench-" + hex.EncodeToString(raw[:])
-}
-
-func validateOMLXBenchID(id string) bool {
-	if id == "" {
-		return true
-	}
-	if len(id) > 64 || id != strings.TrimSpace(id) {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if !isAlphaNum && c != '-' && c != '_' {
-			return false
-		}
-	}
-	return true
+	// testAfterActivityProbe is an internal test-only barrier hook invoked
+	// after /admin/api/activity completes and before atomic admission commit.
+	testAfterActivityProbe func()
 }
 
 // StartBench starts a single-flight, foreground-chat-exclusive local benchmark
@@ -269,6 +171,12 @@ func (b *OMLXBackend) StartBench(
 		done:     make(chan struct{}),
 	}
 
+	if activeChatBusy() {
+		benchCancel()
+		close(session.done)
+		return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
+	}
+
 	coord.mu.Lock()
 	if coord.active != nil {
 		coord.mu.Unlock()
@@ -282,21 +190,10 @@ func (b *OMLXBackend) StartBench(
 			ErrorCode: OMLXDegradeReasonBenchAlreadyRunning,
 		}, ErrOMLXBenchAlreadyRunning
 	}
-	if activeChatBusy() {
-		coord.mu.Unlock()
-		benchCancel()
-		close(session.done)
-		return OMLXBenchResult{
-			Supported: true,
-			Reason:    OMLXDegradeReasonBusyActiveChat,
-			ModelID:   normReq.ModelID,
-			Status:    "rejected",
-			ErrorCode: OMLXDegradeReasonBusyActiveChat,
-		}, ErrOMLXBusyActiveChat
-	}
 	coord.active = session
 	coord.mu.Unlock()
 
+	var reservation *omlxBenchReservation
 	upstreamStarted := false
 	interrupted := false
 	var cancelBaseURL string
@@ -305,6 +202,7 @@ func (b *OMLXBackend) StartBench(
 		if upstreamStarted && interrupted && cancelBaseURL != "" {
 			sendOMLXBenchCancelLoopback(cancelBaseURL, b.apiKey, benchID, served, b.client, cancelTimeout)
 		}
+		opts.Library.releaseOMLXBenchAdmission(reservation)
 		coord.mu.Lock()
 		if coord.active == session {
 			coord.active = nil
@@ -313,8 +211,33 @@ func (b *OMLXBackend) StartBench(
 		close(session.done)
 	}()
 
+	var admErr error
+	reservation, admErr = opts.Library.reserveOMLXBenchAdmission(b, benchID, benchCancel)
+	if admErr != nil {
+		if errors.Is(admErr, ErrOMLXBusyActiveChat) {
+			return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
+		}
+		if errors.Is(admErr, ErrOMLXBenchAlreadyRunning) {
+			return OMLXBenchResult{
+				Supported: true,
+				Reason:    OMLXDegradeReasonBenchAlreadyRunning,
+				ModelID:   normReq.ModelID,
+				Status:    "rejected",
+				ErrorCode: OMLXDegradeReasonBenchAlreadyRunning,
+			}, ErrOMLXBenchAlreadyRunning
+		}
+		return OMLXBenchResult{
+			Supported: false,
+			Reason:    OMLXDegradeReasonNotRunning,
+			ModelID:   normReq.ModelID,
+		}, nil
+	}
+
 	reqCtx, expectGen, exited, rawBaseURL, doneGen, genErr := b.beginCurrentManagedRequest(benchCtx)
 	if genErr != nil {
+		if reservation.wasPreemptedByForeground() {
+			return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
+		}
 		if errors.Is(genErr, errOMLXBackendClosed) || errors.Is(genErr, errOMLXDeliberateStop) || errors.Is(genErr, errOMLXProcessExited) {
 			return OMLXBenchResult{
 				Supported: false,
@@ -340,6 +263,9 @@ func (b *OMLXBackend) StartBench(
 
 	// Layer 2: live upstream oMLX /admin/api/activity foreground-request check.
 	upstreamBusy, actErr := b.probeUpstreamActiveRequests(reqCtx, normalizedBase)
+	if reservation.wasPreemptedByForeground() {
+		return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
+	}
 	if actErr != nil {
 		if errors.Is(actErr, ErrOMLXRedirectBlocked) {
 			return OMLXBenchResult{ModelID: normReq.ModelID}, actErr
@@ -365,13 +291,44 @@ func (b *OMLXBackend) StartBench(
 		}, nil
 	}
 	if upstreamBusy || activeChatBusy() {
+		return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
+	}
+	if opts.testAfterActivityProbe != nil {
+		opts.testAfterActivityProbe()
+	}
+
+	// Atomically commit dispatch under Library.mu right before calling Do() so
+	// any foreground chat lease acquired during or after /admin/api/activity
+	// deterministically blocks /admin/api/bench/start without blocking chat.
+	if activeChatBusy() {
+		return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
+	}
+	if commitErr := opts.Library.commitOMLXBenchDispatch(reservation); commitErr != nil {
+		if errors.Is(commitErr, ErrOMLXBusyActiveChat) {
+			return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
+		}
 		return OMLXBenchResult{
-			Supported: true,
-			Reason:    OMLXDegradeReasonBusyActiveChat,
+			Supported: false,
+			Reason:    OMLXDegradeReasonNotRunning,
 			ModelID:   normReq.ModelID,
-			Status:    "rejected",
-			ErrorCode: OMLXDegradeReasonBusyActiveChat,
-		}, ErrOMLXBusyActiveChat
+		}, nil
+	}
+	if reservation.wasPreemptedByForeground() {
+		return omlxBenchBusyActiveChatResult(normReq.ModelID, ""), ErrOMLXBusyActiveChat
+	}
+	if reqCtx.Err() != nil {
+		return OMLXBenchResult{
+			Supported:     true,
+			BenchID:       benchID,
+			ModelID:       normReq.ModelID,
+			Status:        "cancelled",
+			ErrorCode:     "bench_cancelled",
+			PromptTokens:  normReq.PromptTokens,
+			OutputTokens:  normReq.OutputTokens,
+			Runs:          normReq.Runs,
+			ClampedParams: clamped,
+			ObservedAt:    time.Now().UTC().Format(time.RFC3339),
+		}, reqCtx.Err()
 	}
 
 	payload := map[string]any{
@@ -408,24 +365,30 @@ func (b *OMLXBackend) StartBench(
 	ApplyOMLXCacheOffHeader(httpReq.Header)
 	ApplyOMLXCacheStoreOffHeader(httpReq.Header)
 
-	// Mark upstream dispatch intent BEFORE Do() so a cancel racing between
-	// upstream request admission and response header receipt still notifies
-	// POST /admin/api/bench/cancel cleanly.
+	// Mark upstream dispatch intent BEFORE Do() so any header timeout, cancel,
+	// preemption, or transport error after dispatch synchronously issues one
+	// bounded POST /admin/api/bench/cancel before releasing the local slot.
 	upstreamStarted = true
 	resp, err := streamClient.Do(httpReq)
 	if err != nil {
+		interrupted = true
+		if reservation.wasPreemptedByForeground() {
+			return omlxBenchBusyActiveChatResult(normReq.ModelID, benchID), ErrOMLXBusyActiveChat
+		}
 		if cause := b.terminationCauseForBaseURL(expectGen, exited, rawBaseURL); cause != nil {
-			interrupted = true
 			return OMLXBenchResult{ModelID: normReq.ModelID}, cause
 		}
 		if reqCtx.Err() != nil {
-			interrupted = true
+			errorCode := "bench_cancelled"
+			if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+				errorCode = "bench_timeout"
+			}
 			return OMLXBenchResult{
 				Supported:     true,
 				BenchID:       benchID,
 				ModelID:       normReq.ModelID,
 				Status:        "cancelled",
-				ErrorCode:     "bench_cancelled",
+				ErrorCode:     errorCode,
 				PromptTokens:  normReq.PromptTokens,
 				OutputTokens:  normReq.OutputTokens,
 				Runs:          normReq.Runs,
@@ -433,7 +396,21 @@ func (b *OMLXBackend) StartBench(
 				ObservedAt:    time.Now().UTC().Format(time.RFC3339),
 			}, reqCtx.Err()
 		}
-		upstreamStarted = false
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			return OMLXBenchResult{
+				Supported:     true,
+				BenchID:       benchID,
+				ModelID:       normReq.ModelID,
+				Status:        "failed",
+				ErrorCode:     "bench_timeout",
+				PromptTokens:  normReq.PromptTokens,
+				OutputTokens:  normReq.OutputTokens,
+				Runs:          normReq.Runs,
+				ClampedParams: clamped,
+				ObservedAt:    time.Now().UTC().Format(time.RFC3339),
+			}, err
+		}
 		return OMLXBenchResult{
 			Supported: false,
 			Reason:    OMLXDegradeReasonNotRunning,
@@ -447,38 +424,39 @@ func (b *OMLXBackend) StartBench(
 		_ = resp.Body.Close()
 	}()
 
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+	if isOMLXBenchExplicitRejectStatus(resp.StatusCode) {
+		// Upstream explicitly rejected bench/start without admitting a run.
 		upstreamStarted = false
-		return OMLXBenchResult{ModelID: normReq.ModelID}, ErrOMLXRedirectBlocked
-	}
-	if isOMLXWave2UnsupportedStatus(resp.StatusCode) {
-		upstreamStarted = false
-		return OMLXBenchResult{
-			Supported: false,
-			Reason:    OMLXDegradeReasonEndpointUnsupported,
-			ModelID:   normReq.ModelID,
-		}, nil
-	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		upstreamStarted = false
-		return OMLXBenchResult{
-			Supported: false,
-			Reason:    OMLXDegradeReasonAdminAuthRequired,
-			ModelID:   normReq.ModelID,
-		}, nil
-	}
-	if resp.StatusCode == http.StatusConflict {
-		upstreamStarted = false
-		return OMLXBenchResult{
-			Supported: true,
-			Reason:    OMLXDegradeReasonBenchAlreadyRunning,
-			ModelID:   normReq.ModelID,
-			Status:    "rejected",
-			ErrorCode: OMLXDegradeReasonBenchAlreadyRunning,
-		}, ErrOMLXBenchAlreadyRunning
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return OMLXBenchResult{ModelID: normReq.ModelID}, ErrOMLXRedirectBlocked
+		}
+		if isOMLXWave2UnsupportedStatus(resp.StatusCode) {
+			return OMLXBenchResult{
+				Supported: false,
+				Reason:    OMLXDegradeReasonEndpointUnsupported,
+				ModelID:   normReq.ModelID,
+			}, nil
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return OMLXBenchResult{
+				Supported: false,
+				Reason:    OMLXDegradeReasonAdminAuthRequired,
+				ModelID:   normReq.ModelID,
+			}, nil
+		}
+		if resp.StatusCode == http.StatusConflict {
+			return OMLXBenchResult{
+				Supported: true,
+				Reason:    OMLXDegradeReasonBenchAlreadyRunning,
+				ModelID:   normReq.ModelID,
+				Status:    "rejected",
+				ErrorCode: OMLXDegradeReasonBenchAlreadyRunning,
+			}, ErrOMLXBenchAlreadyRunning
+		}
+		return OMLXBenchResult{ModelID: normReq.ModelID}, &omlxHTTPStatusError{op: "bench/start", statusCode: resp.StatusCode}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		upstreamStarted = false
+		interrupted = true
 		return OMLXBenchResult{ModelID: normReq.ModelID}, &omlxHTTPStatusError{op: "bench/start", statusCode: resp.StatusCode}
 	}
 
@@ -526,6 +504,12 @@ func (b *OMLXBackend) StartBench(
 		}
 		if streamErr != nil {
 			interrupted = true
+			if reservation.wasPreemptedByForeground() {
+				res.Status = "cancelled"
+				res.ErrorCode = OMLXDegradeReasonBusyActiveChat
+				res.ObservedAt = time.Now().UTC().Format(time.RFC3339)
+				return res, ErrOMLXBusyActiveChat
+			}
 			if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) || reqCtx.Err() != nil {
 				res.Status = "cancelled"
 				res.ErrorCode = "bench_cancelled"
@@ -553,6 +537,12 @@ func (b *OMLXBackend) StartBench(
 	rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxOMLXWave2ResponseBytes+1))
 	if readErr != nil {
 		interrupted = true
+		if reservation.wasPreemptedByForeground() {
+			res.Status = "cancelled"
+			res.ErrorCode = OMLXDegradeReasonBusyActiveChat
+			res.ObservedAt = time.Now().UTC().Format(time.RFC3339)
+			return res, ErrOMLXBusyActiveChat
+		}
 		return res, errors.New("failed reading omlx bench response")
 	}
 	if int64(len(rawBody)) > maxOMLXWave2ResponseBytes {
@@ -561,6 +551,10 @@ func (b *OMLXBackend) StartBench(
 	}
 	ev, parseErr := ParseOMLXBenchEventPayload(rawBody, benchID, normReq, time.Now().UTC())
 	if parseErr != nil {
+		interrupted = true
+		res.Status = "failed"
+		res.ErrorCode = "bench_parse_error"
+		res.ObservedAt = time.Now().UTC().Format(time.RFC3339)
 		return res, parseErr
 	}
 	if ev.Status == "" || ev.Status == "running" {
@@ -586,93 +580,4 @@ func (b *OMLXBackend) StartBench(
 		}
 	}
 	return res, nil
-}
-
-// CancelBench cancels the currently active benchmark on this managed oMLX
-// backend, waits boundedly for the exclusive lock to release, and notifies
-// upstream POST /admin/api/bench/cancel.
-func (b *OMLXBackend) CancelBench(ctx context.Context, benchID string) (OMLXBenchCancelResult, error) {
-	trimmedID := strings.TrimSpace(benchID)
-	if !validateOMLXBenchID(trimmedID) {
-		return OMLXBenchCancelResult{}, ErrInvalidOMLXBenchParams
-	}
-	if b == nil {
-		return OMLXBenchCancelResult{
-			Supported: false,
-			Reason:    OMLXDegradeReasonNotRunning,
-			Status:    "idle",
-		}, nil
-	}
-	if !b.CanAdminWrite() {
-		return OMLXBenchCancelResult{
-			Supported: false,
-			Reason:    OMLXDegradeReasonReadOnlyExternalEngine,
-			Status:    "rejected",
-		}, ErrReadOnlyExternalEngine
-	}
-	if b.IsExplicitlyStoppedOrClosed() || strings.TrimSpace(b.currentBaseURL()) == "" {
-		return OMLXBenchCancelResult{
-			Supported: false,
-			Reason:    OMLXDegradeReasonNotRunning,
-			Status:    "idle",
-		}, nil
-	}
-
-	coord := b.benchCoordinator()
-	coord.mu.Lock()
-	active := coord.active
-	if active == nil || (trimmedID != "" && active.id != trimmedID) {
-		coord.mu.Unlock()
-		return OMLXBenchCancelResult{
-			Supported:  true,
-			Cancelled:  false,
-			BenchID:    trimmedID,
-			Status:     "idle",
-			ObservedAt: time.Now().UTC().Format(time.RFC3339),
-		}, nil
-	}
-	active.canceled = true
-	activeID := active.id
-	activeBaseURL := active.baseURL
-	activeServed := active.servedID
-	cancelFn := active.cancel
-	doneCh := active.done
-	coord.mu.Unlock()
-
-	cancelFn()
-
-	// Wait boundedly for StartBench's deferred cleanup (including upstream cancel
-	// and lock release) so lock release is guaranteed before CancelBench returns.
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	waitTimeout := defaultOMLXBenchCancelWait + 500*time.Millisecond
-	waitCtx, waitCancel := context.WithTimeout(ctx, waitTimeout)
-	defer waitCancel()
-	select {
-	case <-doneCh:
-	case <-waitCtx.Done():
-		if activeBaseURL != "" {
-			sendOMLXBenchCancelLoopback(activeBaseURL, b.apiKey, activeID, activeServed, b.client, defaultOMLXBenchCancelWait)
-		}
-	}
-	return OMLXBenchCancelResult{
-		Supported:  true,
-		Cancelled:  true,
-		BenchID:    activeID,
-		Status:     "cancelled",
-		ObservedAt: time.Now().UTC().Format(time.RFC3339),
-	}, nil
-}
-
-// HasActiveBench reports whether a benchmark currently holds the exclusive
-// lock on this backend.
-func (b *OMLXBackend) HasActiveBench() bool {
-	if b == nil {
-		return false
-	}
-	coord := b.benchCoordinator()
-	coord.mu.Lock()
-	defer coord.mu.Unlock()
-	return coord.active != nil
 }

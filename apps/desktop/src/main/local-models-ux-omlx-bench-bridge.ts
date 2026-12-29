@@ -43,6 +43,10 @@ interface ControlEnvelope<T = unknown> {
 export interface OmlxWave2Pr4BridgeOptions {
   readonly requestDaemon: DaemonControlRequester;
   readonly resolveStateDirectory?: () => string;
+  readonly resolveControlSocketPath?: (
+    stateDirectory: string,
+    platform: NodeJS.Platform,
+  ) => Promise<string>;
   readonly platform?: NodeJS.Platform;
 }
 
@@ -53,14 +57,20 @@ export interface OmlxWave2Pr4BridgeOptions {
 export class OmlxWave2Pr4Bridge {
   readonly #requestDaemon: DaemonControlRequester;
   readonly #resolveStateDirectory?: () => string;
+  readonly #resolveControlSocketPath?: (
+    stateDirectory: string,
+    platform: NodeJS.Platform,
+  ) => Promise<string>;
   readonly #platform: NodeJS.Platform;
   #benchDeliver?: (event: OmlxBenchEvent) => boolean;
   readonly #benchListeners = new Set<(event: OmlxBenchEvent) => void>();
-  #activeBenchReq?: http.ClientRequest;
+  readonly #activeBenchReqs = new Set<http.ClientRequest>();
+  #benchStopGeneration = 0;
 
   constructor(options: OmlxWave2Pr4BridgeOptions) {
     this.#requestDaemon = options.requestDaemon;
     this.#resolveStateDirectory = options.resolveStateDirectory;
+    this.#resolveControlSocketPath = options.resolveControlSocketPath;
     this.#platform = options.platform ?? process.platform;
   }
 
@@ -85,11 +95,11 @@ export class OmlxWave2Pr4Bridge {
   }
 
   stopBenchStream(): void {
-    if (this.#activeBenchReq) {
-      const req = this.#activeBenchReq;
-      this.#activeBenchReq = undefined;
+    this.#benchStopGeneration += 1;
+    for (const req of this.#activeBenchReqs) {
       req.destroy();
     }
+    this.#activeBenchReqs.clear();
   }
 
   async #controlCall<T>(
@@ -173,13 +183,28 @@ export class OmlxWave2Pr4Bridge {
     body: Record<string, unknown>,
     modelId: string,
   ): Promise<OmlxWave2Result<OmlxBenchStartData>> {
+    const startStopGeneration = this.#benchStopGeneration;
     let socketPath: string;
     try {
-      socketPath = await resolveDaemonControlSocketPathAsync(
+      const resolveSocket =
+        this.#resolveControlSocketPath ?? resolveDaemonControlSocketPathAsync;
+      socketPath = await resolveSocket(
         this.#resolveStateDirectory!(),
         this.#platform,
       );
     } catch (err) {
+      if (this.#benchStopGeneration !== startStopGeneration) {
+        return {
+          ok: true,
+          data: {
+            supported: true,
+            modelId,
+            status: "cancelled",
+            errorCode: "bench_cancelled",
+            events: [],
+          },
+        };
+      }
       return {
         ok: false,
         code: "DAEMON_UNAVAILABLE",
@@ -187,6 +212,19 @@ export class OmlxWave2Pr4Bridge {
           err instanceof Error
             ? err.message
             : "Local Computer Daemon control socket is unavailable.",
+      };
+    }
+
+    if (this.#benchStopGeneration !== startStopGeneration) {
+      return {
+        ok: true,
+        data: {
+          supported: true,
+          modelId,
+          status: "cancelled",
+          errorCode: "bench_cancelled",
+          events: [],
+        },
       };
     }
 
@@ -203,9 +241,7 @@ export class OmlxWave2Pr4Bridge {
           clearTimeout(timer);
           timer = undefined;
         }
-        if (this.#activeBenchReq === req) {
-          this.#activeBenchReq = undefined;
-        }
+        this.#activeBenchReqs.delete(req);
         resolve(result);
       };
 
@@ -382,7 +418,7 @@ export class OmlxWave2Pr4Bridge {
         },
       );
 
-      this.#activeBenchReq = req;
+      this.#activeBenchReqs.add(req);
       timer = setTimeout(() => {
         req.destroy();
         finish({
@@ -394,6 +430,28 @@ export class OmlxWave2Pr4Bridge {
       timer.unref?.();
 
       req.on("error", (err) => {
+        if (this.#benchStopGeneration !== startStopGeneration) {
+          const last = events[events.length - 1];
+          finish({
+            ok: true,
+            data: {
+              supported: true,
+              ...(last?.benchId ? { benchId: last.benchId } : {}),
+              modelId,
+              status: "cancelled",
+              errorCode: last?.errorCode ?? "bench_cancelled",
+              ...(last?.prefillTokS !== undefined
+                ? { prefillTokS: last.prefillTokS }
+                : {}),
+              ...(last?.decodeTokS !== undefined
+                ? { decodeTokS: last.decodeTokS }
+                : {}),
+              ...(last?.ttftMs !== undefined ? { ttftMs: last.ttftMs } : {}),
+              events,
+            },
+          });
+          return;
+        }
         finish({
           ok: false,
           code: "DAEMON_UNAVAILABLE",

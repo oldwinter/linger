@@ -18,8 +18,9 @@
   - [omlx_wave2_download_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_download_lingerx.go)
   - [omlx_wave2_client_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_client_lingerx.go)
   - [omlx_wave2_probe_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_probe_lingerx.go)
-- Go OM6 benchmark SSE coordinator/lock, SSE parser, and read-only usage passthrough:
+- Go OM6 benchmark SSE coordinator/lock, shared admission gate, SSE parser, and read-only usage passthrough:
   - [omlx_wave2_bench_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_bench_lingerx.go)
+  - [omlx_wave2_bench_admission_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_bench_admission_lingerx.go)
   - [omlx_wave2_bench_sse_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_bench_sse_lingerx.go)
   - [omlx_wave2_usage_lingerx.go](../apps/computer/local-daemon/internal/localmodels/omlx_wave2_usage_lingerx.go)
 - Go OM7 per-request LoRA validation/mutual exclusion, semantic model aliases & alias load/unload, and multimodal embedding capability probe:
@@ -147,12 +148,12 @@ All oMLX Wave 2 endpoints enforce direct loopback (`127.0.0.1` / `::1` / `localh
 Before opening upstream `/admin/api/bench/start`, the daemon enforces a two-layer exclusive lock:
 
 1. **Single-bench exclusion**: If another benchmark is already active or preflighting on this `OMLXBackend`, reject immediately with HTTP `409` (`code: "bench_already_running"`).
-2. **Foreground-chat exclusion (Layer 1 + Layer 2)**:
-   - Layer 1: Check daemon active inference leases (`Library.ActiveInferenceLeaseCount()`) and optional foreground chat counter. If `> 0`, reject immediately with HTTP `409` (`code: "busy_active_chat"`).
+2. **Foreground-chat exclusion (Shared `Library.mu` Admission Gate + Layer 2 Live Probe)**:
+   - Layer 1: Under the same `Library.mu` lock used by `AcquireUseCheckedWithError` / `AcquireAuxiliaryUseCheckedWithError`, `StartBench` atomically verifies `activeInferenceLeases == 0` and registers a preemptible `omlxBenchReservation`, then atomically commits dispatch under `Library.mu` right before calling upstream `/admin/api/bench/start`. Any foreground chat lease arriving at any point never blocks on benchmarks: it atomically increments inference leases, marks the benchmark reservation preempted, and fires its non-blocking cancel handle immediately (`409 busy_active_chat` before dispatch with `0` upstream `bench/start` calls, or immediate bounded `/admin/api/bench/cancel` if already running).
    - Layer 2: Probe loopback `GET /admin/api/activity`. If `active_requests > 0`, `waiting > 0`, `prefilling > 0`, or `generating > 0`, reject immediately with HTTP `409` (`code: "busy_active_chat"`).
    - Foreground chat is **never** interrupted, preempted, queued behind a benchmark, or unloaded.
 3. **Cancellation & Lock Release**:
-   - `POST /v1/local-models/omlx/bench/cancel` (optional `{"bench_id": "..."}`) or SSE client disconnect / context cancellation / renderer navigation immediately cancels the local stream context, issues a bounded loopback `POST /admin/api/bench/cancel` (`<= 2s`), releases the exclusive lock via `defer`, and tears down all owned HTTP transports (`+0` leaked goroutines).
+   - `POST /v1/local-models/omlx/bench/cancel` (optional `{"bench_id": "..."}`), foreground-chat preemption, SSE client disconnect / context cancellation / renderer navigation, response-header timeout, or post-dispatch SSE/non-SSE read/parse failure immediately cancels the local stream context, synchronously completes one bounded loopback `POST /admin/api/bench/cancel` (`<= 2s`) before releasing the exclusive lock via `defer`, and tears down all owned HTTP transports (`+0` leaked goroutines). Explicit non-accepting HTTP rejections (`3xx`, `400`, `401`, `403`, `404`, `405`, `409`, `422`, `501`) release the slot without issuing a spurious cancel.
 
 #### SSE Stream & Bounded Event Schema (`Accept: text/event-stream`)
 
@@ -181,7 +182,7 @@ Non-SSE JSON callers receive `{ ok: true, data: OMLXBenchResult }` with aggregat
 
 ### 3.2 Read-Only Bypass Usage History (`GET /v1/local-models/omlx/usage`)
 
-- Query parameters (strictly allowlisted; invalid inputs fail closed with `400 invalid_usage_query` / `400 invalid_model_id`):
+- Query parameters (strictly allowlisted — any unknown parameter key, duplicate key, or malformed query string fails closed with `400 invalid_usage_query` without echoing parameter values; invalid `model_id` fails closed with `400 invalid_model_id`):
   - `window`: `"1h" | "6h" | "24h" | "7d" | "30d" | "all"` (default `"24h"`)
   - `limit`: integer `1..500` (default `100`)
   - `model_id`: optional strict `ValidOMLXServedModelPathSegment`
@@ -209,7 +210,7 @@ Non-SSE JSON callers receive `{ ok: true, data: OMLXBenchResult }` with aggregat
   - Upstream `PUT /admin/api/models/{id}/settings` maps to `{"additional_aliases": [...]}`. On older oMLX HTTP `422 extra_forbidden`, `additional_aliases` is stripped cleanly without breaking sibling preset fields and reported in `degraded_capabilities` / `unsupported_fields`.
 - Alias-aware Load / Unload (`POST /v1/local-models/omlx/models/load` and `/unload`):
   - Request body: `{ "alias": "team/coder:v1" }` or `{ "model_id": "qwen3-8b:4bit" }`.
-  - Path segment is always escaped via `url.PathEscape(target)` (`/admin/api/models/team%2Fcoder%3Av1/load` or `/unload`).
+  - Path segment is always escaped via `url.PathEscape(target)` (`/admin/api/models/team%2Fcoder:v1/load` or `/unload`; Go `url.PathEscape` encodes path separators such as `/` as `%2F` while preserving RFC 3986 `pchar` characters such as `:`).
   - Managed writable oMLX only (external read-only engine returns `403 readonly_external_engine`).
 
 ### 4.3 Read-Only Multimodal Embedding Capability Probe
@@ -256,30 +257,30 @@ Non-SSE JSON callers receive `{ ok: true, data: OMLXBenchResult }` with aggregat
 
 ## 5. Complete Wave 2 Structured Error Code Enumeration
 
-| HTTP Status | Error Code                                 | Scope / Trigger                                                                         |
-| ----------- | ------------------------------------------ | --------------------------------------------------------------------------------------- | ---------------------------- |
-| `400`       | `invalid_model_id`                         | Model ID or alias failed strict path/character validation.                              |
-| `400`       | `invalid_bench_params`                     | Negative or malformed benchmark parameters or invalid `bench_id`.                       |
-| `400`       | `invalid_usage_query`                      | Unsupported `window` or out-of-range `limit` (`1..500`) on `/omlx/usage`.               |
-| `400`       | `invalid_additional_aliases`               | Malformed, reserved, colliding, duplicate, or `> 16` aliases in `additional_aliases`.   |
-| `400`       | `invalid_selected_files`                   | Unsafe, duplicate, non-relative, colliding, or symlink-traversing `selected_files`.     |
-| `400`       | `invalid_preset`                           | Preset schema error or explicit `null` on a non-nullable field.                         |
-| `400`       | `read_only_engine`                         | Preset write/delete attempted on an external or unmanaged engine.                       |
-| `400`       | `unsupported_preset_field`                 | oMLX-only preset field sent to a non-oMLX or unmanaged engine.                          |
-| `403`       | `readonly_external_engine`                 | Mutating oMLX admin action (`cache/clear`, `bench/*`, `models/load                      | unload`) on attached engine. |
-| `403`       | `airgap_blocked`                           | Model download blocked while Air-Gapped Mode is active.                                 |
-| `409`       | `busy_active_chat`                         | Benchmark refused because a foreground chat or inference request is active.             |
-| `409`       | `bench_already_running`                    | Concurrent second benchmark refused while one benchmark is already executing.           |
-| `409`       | `omlx_generation_changed`                  | Managed oMLX restarted or stopped while a generation-bound mutation was in flight.      |
-| `409`       | `speculative_lora_conflict`                | Bidirectional conflict between `dflash`/`mtp` and LoRA (preset, live, or per-request).  |
-| `409`       | `speculative_moe_offload_conflict`         | Bidirectional conflict between `dflash`/`mtp` and MoE SSD offload.                      |
-| `409`       | `mutually_exclusive_prerequisite_rejected` | Mandatory disable prerequisite rejected by upstream oMLX; dependent enable aborted.     |
-| `413`       | `prompt_too_large` / `payload_too_large`   | Cache probe prompt `> 65536` UTF-8 bytes or HTTP body exceeded safety cap.              |
-| `502`       | `upstream_redirect_blocked`                | Upstream loopback oMLX returned an HTTP 3xx redirect (strictly refused).                |
-| `502`       | `bench_stream_overflow`                    | Upstream benchmark SSE stream exceeded per-event byte (`64 KiB`) or count (`4096`) cap. |
-| `503`       | `speculative_conflict_check_unavailable`   | Live oMLX settings unreadable/malformed when verifying mutual exclusion (fail-closed).  |
-| `503` (inf) | `omlx_metal_oom`                           | Verified local oMLX inference HTTP 503 Metal memory pressure (`retryable: true`).       |
-| `422` (inf) | `per_request_lora_unsupported`             | Older oMLX rejected per-request `lora_adapter` (`fallback_allowed: true`).              |
+| HTTP Status | Error Code                                 | Scope / Trigger                                                                                              |
+| ----------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `400`       | `invalid_model_id`                         | Model ID or alias failed strict path/character validation.                                                   |
+| `400`       | `invalid_bench_params`                     | Negative or malformed benchmark parameters or invalid `bench_id`.                                            |
+| `400`       | `invalid_usage_query`                      | Unknown, duplicate, malformed, unsupported `window`, or out-of-range `limit` (`1..500`) on `/omlx/usage`.    |
+| `400`       | `invalid_additional_aliases`               | Malformed, reserved, colliding, duplicate, or `> 16` aliases in `additional_aliases`.                        |
+| `400`       | `invalid_selected_files`                   | Unsafe, duplicate, non-relative, colliding, or symlink-traversing `selected_files`.                          |
+| `400`       | `invalid_preset`                           | Preset schema error or explicit `null` on a non-nullable field.                                              |
+| `400`       | `read_only_engine`                         | Preset write/delete attempted on an external or unmanaged engine.                                            |
+| `400`       | `unsupported_preset_field`                 | oMLX-only preset field sent to a non-oMLX or unmanaged engine.                                               |
+| `403`       | `readonly_external_engine`                 | Mutating oMLX admin action (`cache/clear`, `bench/*`, `models/load` and `models/unload`) on attached engine. |
+| `403`       | `airgap_blocked`                           | Model download blocked while Air-Gapped Mode is active.                                                      |
+| `409`       | `busy_active_chat`                         | Benchmark refused because a foreground chat or inference request is active.                                  |
+| `409`       | `bench_already_running`                    | Concurrent second benchmark refused while one benchmark is already executing.                                |
+| `409`       | `omlx_generation_changed`                  | Managed oMLX restarted or stopped while a generation-bound mutation was in flight.                           |
+| `409`       | `speculative_lora_conflict`                | Bidirectional conflict between `dflash`/`mtp` and LoRA (preset, live, or per-request).                       |
+| `409`       | `speculative_moe_offload_conflict`         | Bidirectional conflict between `dflash`/`mtp` and MoE SSD offload.                                           |
+| `409`       | `mutually_exclusive_prerequisite_rejected` | Mandatory disable prerequisite rejected by upstream oMLX; dependent enable aborted.                          |
+| `413`       | `prompt_too_large` / `payload_too_large`   | Cache probe prompt `> 65536` UTF-8 bytes or HTTP body exceeded safety cap.                                   |
+| `502`       | `upstream_redirect_blocked`                | Upstream loopback oMLX returned an HTTP 3xx redirect (strictly refused).                                     |
+| `502`       | `bench_stream_overflow`                    | Upstream benchmark SSE stream exceeded per-event byte (`64 KiB`) or count (`4096`) cap.                      |
+| `503`       | `speculative_conflict_check_unavailable`   | Live oMLX settings unreadable/malformed when verifying mutual exclusion (fail-closed).                       |
+| `503` (inf) | `omlx_metal_oom`                           | Verified local oMLX inference HTTP 503 Metal memory pressure (`retryable: true`).                            |
+| `422` (inf) | `per_request_lora_unsupported`             | Older oMLX rejected per-request `lora_adapter` (`fallback_allowed: true`).                                   |
 
 ---
 

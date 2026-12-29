@@ -12,6 +12,7 @@ import {
 } from "../shared/local-models-ux-api.js";
 import { registerLocalModelsUxIpcHandlers } from "./desktop-ipc-local-models-ux.js";
 import { LocalModelsUxBridge } from "./local-models-ux-bridge.js";
+import { OmlxWave2Pr4Bridge } from "./local-models-ux-omlx-bench-bridge.js";
 import {
   resolveDaemonControlSocketPath,
   type DaemonControlRequester,
@@ -650,5 +651,103 @@ describe("oMLX Wave 2 PR-OM4 Desktop IPC, Zod, SSE Bridge & Preload", () => {
     expect(
       listeners.get(LOCAL_MODELS_UX_IPC.localModelsUxOmlxBenchEvent)?.size,
     ).toBe(0);
+  });
+
+  it("cancels pending SSE stream cleanly with zero http.request calls if stopBenchStream runs during socket path resolution", async () => {
+    const requestSpy = vi.spyOn(http, "request");
+    try {
+      let resolveSocket!: (socketPath: string) => void;
+      let resolutionStarted!: () => void;
+      const startedPromise = new Promise<void>((resolve) => {
+        resolutionStarted = resolve;
+      });
+      const deferredSocketPath = new Promise<string>((resolve) => {
+        resolveSocket = resolve;
+      });
+
+      const requestDaemon: DaemonControlRequester = vi.fn(async () => ({
+        status: 200,
+        body: { ok: true, data: {} },
+      }));
+      const bridge = new OmlxWave2Pr4Bridge({
+        requestDaemon,
+        resolveStateDirectory: () => "/tmp/fake-linger-state",
+        resolveControlSocketPath: async () => {
+          resolutionStarted();
+          return deferredSocketPath;
+        },
+      });
+      const events: OmlxBenchEvent[] = [];
+      const unsub = bridge.onOmlxBenchEvent((ev) => events.push(ev));
+
+      const benchPromise = bridge.startOmlxBench({
+        modelId: "qwen3-8b:4bit",
+      });
+
+      await startedPromise;
+      // Simulate window navigation / destroy / cancel arriving while
+      // resolveDaemonControlSocketPathAsync is still pending.
+      bridge.stopBenchStream();
+      resolveSocket("/tmp/fake-linger-state/control.sock");
+
+      const result = await benchPromise;
+      expect(requestSpy).not.toHaveBeenCalled();
+      expect(requestDaemon).not.toHaveBeenCalled();
+      expect(events).toHaveLength(0);
+      expect(result).toEqual({
+        ok: true,
+        data: {
+          supported: true,
+          modelId: "qwen3-8b:4bit",
+          status: "cancelled",
+          errorCode: "bench_cancelled",
+          events: [],
+        },
+      });
+
+      // Also verify rejection of pending socket resolution after stopBenchStream
+      // resolves cleanly as cancelled with zero http.request calls.
+      let rejectSocket!: (err: Error) => void;
+      let started2!: () => void;
+      const startedPromise2 = new Promise<void>((resolve) => {
+        started2 = resolve;
+      });
+      const deferredReject = new Promise<string>((_resolve, reject) => {
+        rejectSocket = reject;
+      });
+      const bridge2 = new OmlxWave2Pr4Bridge({
+        requestDaemon,
+        resolveStateDirectory: () => "/tmp/fake-linger-state",
+        resolveControlSocketPath: async () => {
+          started2();
+          return deferredReject;
+        },
+      });
+      const unsub2 = bridge2.onOmlxBenchEvent(() => {});
+      const benchPromise2 = bridge2.startOmlxBench({
+        modelId: "qwen3-8b:4bit",
+      });
+      await startedPromise2;
+      bridge2.stopBenchStream();
+      rejectSocket(new Error("socket vanished"));
+
+      const result2 = await benchPromise2;
+      expect(requestSpy).not.toHaveBeenCalled();
+      expect(result2).toEqual({
+        ok: true,
+        data: {
+          supported: true,
+          modelId: "qwen3-8b:4bit",
+          status: "cancelled",
+          errorCode: "bench_cancelled",
+          events: [],
+        },
+      });
+
+      unsub();
+      unsub2();
+    } finally {
+      requestSpy.mockRestore();
+    }
   });
 });
