@@ -6,7 +6,6 @@ public struct VoiceVocabularySettingsDTO: Codable, Sendable, Equatable {
     public let customVocabulary: [String]
     public let spokenLanguages: [String]
     public let summaryOutputLanguage: String
-    public let summaryOutputLanguageExplicit: Bool
     public let legacyLanguage: String
     public let updatedAt: String
 
@@ -14,7 +13,6 @@ public struct VoiceVocabularySettingsDTO: Codable, Sendable, Equatable {
         case customVocabulary = "custom_vocabulary"
         case spokenLanguages = "spoken_languages"
         case summaryOutputLanguage = "summary_output_language"
-        case summaryOutputLanguageExplicit = "summary_output_language_explicit"
         case legacyLanguage = "legacy_language"
         case updatedAt = "updated_at"
     }
@@ -23,14 +21,12 @@ public struct VoiceVocabularySettingsDTO: Codable, Sendable, Equatable {
         customVocabulary: [String] = [],
         spokenLanguages: [String] = [],
         summaryOutputLanguage: String = "auto_dominant",
-        summaryOutputLanguageExplicit: Bool = false,
         legacyLanguage: String = "",
         updatedAt: String = ""
     ) {
         self.customVocabulary = customVocabulary
         self.spokenLanguages = spokenLanguages
         self.summaryOutputLanguage = summaryOutputLanguage
-        self.summaryOutputLanguageExplicit = summaryOutputLanguageExplicit
         self.legacyLanguage = legacyLanguage
         self.updatedAt = updatedAt
     }
@@ -40,7 +36,6 @@ public struct VoiceVocabularySettingsDTO: Codable, Sendable, Equatable {
         self.customVocabulary = (try? c.decodeIfPresent([String].self, forKey: .customVocabulary)) ?? []
         self.spokenLanguages = (try? c.decodeIfPresent([String].self, forKey: .spokenLanguages)) ?? []
         self.summaryOutputLanguage = (try? c.decodeIfPresent(String.self, forKey: .summaryOutputLanguage)) ?? "auto_dominant"
-        self.summaryOutputLanguageExplicit = (try? c.decodeIfPresent(Bool.self, forKey: .summaryOutputLanguageExplicit)) ?? false
         self.legacyLanguage = (try? c.decodeIfPresent(String.self, forKey: .legacyLanguage)) ?? ""
         self.updatedAt = (try? c.decodeIfPresent(String.self, forKey: .updatedAt)) ?? ""
     }

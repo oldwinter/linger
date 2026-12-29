@@ -182,11 +182,12 @@ func buildVoiceSettingsWirePayload(st *VoiceVocabularyServerState) map[string]an
 	if spoken == nil {
 		spoken = []string{}
 	}
-	var summary any
-	if st.SummaryOutputLanguageExplicit {
-		summary = st.SummaryOutputLanguage
-	} else {
-		summary = nil
+	// Mirrors frozen TeamHub voiceSettingsModel (handlers_voice_settings.go):
+	// unset summary_output_language always serializes on the wire as
+	// "auto_dominant" while SummaryOutputLanguageExplicit stays false internally.
+	summary := st.SummaryOutputLanguage
+	if summary == "" {
+		summary = api.DefaultSummaryOutputLanguage
 	}
 	return map[string]any{
 		"speech_provider":         "auto",

@@ -46,19 +46,39 @@ func TestVoiceVocabularyIsolatedPatchPayloadsAndDecoding(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. GET preserves explicit null/unset summary_output_language metadata while defaulting display value to auto_dominant.
-	got, err := client.GetVoiceVocabularySettings(ctx, "ten_1")
-	if err != nil {
-		t.Fatalf("GetVoiceVocabularySettings: %v", err)
+	// 1. Wire "auto_dominant", null, and omitted summary_output_language all normalize identically.
+	var decodedVariants []VoiceVocabularySettings
+	for _, body := range []string{
+		`{"speech_provider":"auto","language":"en","custom_vocabulary":["Linger"],"spoken_languages":["en","zh"],"summary_output_language":"auto_dominant","updated_at":"2026-12-30T00:00:00Z"}`,
+		`{"speech_provider":"auto","language":"en","custom_vocabulary":["Linger"],"spoken_languages":["en","zh"],"summary_output_language":null,"updated_at":"2026-12-30T00:00:00Z"}`,
+		`{"speech_provider":"auto","language":"en","custom_vocabulary":["Linger"],"spoken_languages":["en","zh"],"updated_at":"2026-12-30T00:00:00Z"}`,
+	} {
+		mu.Lock()
+		nextBody = body
+		mu.Unlock()
+		got, err := client.GetVoiceVocabularySettings(ctx, "ten_1")
+		if err != nil {
+			t.Fatalf("GetVoiceVocabularySettings(%s): %v", body, err)
+		}
+		if got.SummaryOutputLanguage != DefaultSummaryOutputLanguage {
+			t.Fatalf("expected summary_output_language=%q, got %+v", DefaultSummaryOutputLanguage, got)
+		}
+		if !slices.Equal(got.CustomVocabulary, []string{"Linger"}) || !slices.Equal(got.SpokenLanguages, []string{"en", "zh"}) {
+			t.Fatalf("unexpected settings: %+v", got)
+		}
+		if got.LegacyLanguage != "en" {
+			t.Fatalf("expected LegacyLanguage=en, got %q", got.LegacyLanguage)
+		}
+		decodedVariants = append(decodedVariants, got)
 	}
-	if got.SummaryOutputLanguage != DefaultSummaryOutputLanguage || got.SummaryOutputLanguageExplicit {
-		t.Fatalf("expected unset summary_output_language default auto_dominant + explicit=false, got %+v", got)
-	}
-	if !slices.Equal(got.CustomVocabulary, []string{"Linger"}) || !slices.Equal(got.SpokenLanguages, []string{"en", "zh"}) {
-		t.Fatalf("unexpected settings: %+v", got)
-	}
-	if got.LegacyLanguage != "en" {
-		t.Fatalf("expected LegacyLanguage=en, got %q", got.LegacyLanguage)
+	for i := 1; i < len(decodedVariants); i++ {
+		if decodedVariants[i].SummaryOutputLanguage != decodedVariants[0].SummaryOutputLanguage ||
+			!slices.Equal(decodedVariants[i].CustomVocabulary, decodedVariants[0].CustomVocabulary) ||
+			!slices.Equal(decodedVariants[i].SpokenLanguages, decodedVariants[0].SpokenLanguages) ||
+			decodedVariants[i].LegacyLanguage != decodedVariants[0].LegacyLanguage ||
+			decodedVariants[i].UpdatedAt != decodedVariants[0].UpdatedAt {
+			t.Fatalf("variant %d differed from auto_dominant baseline: %+v vs %+v", i, decodedVariants[i], decodedVariants[0])
+		}
 	}
 
 	// 2. PatchCustomVocabulary sends ONLY {"custom_vocabulary":[...]} and preserves empty array [].
@@ -69,8 +89,8 @@ func TestVoiceVocabularyIsolatedPatchPayloadsAndDecoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PatchCustomVocabulary: %v", err)
 	}
-	if !patched.SummaryOutputLanguageExplicit || patched.SummaryOutputLanguage != "auto_dominant" {
-		t.Fatalf("expected explicit auto_dominant, got %+v", patched)
+	if patched.SummaryOutputLanguage != DefaultSummaryOutputLanguage {
+		t.Fatalf("expected auto_dominant, got %+v", patched)
 	}
 
 	// Clear all sends [] not null.
@@ -79,7 +99,8 @@ func TestVoiceVocabularyIsolatedPatchPayloadsAndDecoding(t *testing.T) {
 		t.Fatalf("PatchCustomVocabulary clear: %v", err)
 	}
 
-	// 3. PatchSpokenLanguages sends ONLY {"spoken_languages":[...]} and deduplicates case-insensitively on valid subtags.
+	// 3. PatchSpokenLanguages sends ONLY {"spoken_languages":[...]} (never summary_output_language)
+	//    and deduplicates case-insensitively on valid subtags.
 	_, err = client.PatchSpokenLanguages(ctx, "ten_1", []string{"zh-CN", "en", "zh-cn"})
 	if err != nil {
 		t.Fatalf("PatchSpokenLanguages: %v", err)
@@ -96,16 +117,16 @@ func TestVoiceVocabularyIsolatedPatchPayloadsAndDecoding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PatchSummaryOutputLanguage: %v", err)
 	}
-	if sumPatched.SummaryOutputLanguage != "zh-CN" || !sumPatched.SummaryOutputLanguageExplicit {
-		t.Fatalf("expected explicit zh-CN, got %+v", sumPatched)
+	if sumPatched.SummaryOutputLanguage != "zh-CN" {
+		t.Fatalf("expected zh-CN, got %+v", sumPatched)
 	}
 
 	mu.Lock()
 	captured := append([]struct{ method, path, body string }(nil), requests...)
 	mu.Unlock()
 
-	if len(captured) != 5 {
-		t.Fatalf("expected 5 requests, got %d", len(captured))
+	if len(captured) != 7 {
+		t.Fatalf("expected 7 requests, got %d", len(captured))
 	}
 	assertOnlyKeys := func(raw string, wantKey string) map[string]json.RawMessage {
 		t.Helper()
@@ -122,16 +143,19 @@ func TestVoiceVocabularyIsolatedPatchPayloadsAndDecoding(t *testing.T) {
 		return obj
 	}
 
-	assertOnlyKeys(captured[1].body, "custom_vocabulary")
-	clearObj := assertOnlyKeys(captured[2].body, "custom_vocabulary")
+	assertOnlyKeys(captured[3].body, "custom_vocabulary")
+	clearObj := assertOnlyKeys(captured[4].body, "custom_vocabulary")
 	if string(clearObj["custom_vocabulary"]) != "[]" {
 		t.Fatalf("expected clear custom_vocabulary to be [], got %s", clearObj["custom_vocabulary"])
 	}
-	spokenObj := assertOnlyKeys(captured[3].body, "spoken_languages")
+	spokenObj := assertOnlyKeys(captured[5].body, "spoken_languages")
 	if string(spokenObj["spoken_languages"]) != `["zh-CN","en"]` {
 		t.Fatalf("expected deduplicated spoken_languages [\"zh-CN\",\"en\"], got %s", spokenObj["spoken_languages"])
 	}
-	sumObj := assertOnlyKeys(captured[4].body, "summary_output_language")
+	if _, leaked := spokenObj["summary_output_language"]; leaked {
+		t.Fatalf("spoken_languages PATCH must never include summary_output_language: %s", captured[5].body)
+	}
+	sumObj := assertOnlyKeys(captured[6].body, "summary_output_language")
 	if string(sumObj["summary_output_language"]) != `"zh-CN"` {
 		t.Fatalf("expected summary_output_language \"zh-CN\", got %s", sumObj["summary_output_language"])
 	}

@@ -201,7 +201,6 @@ public final class VoiceVocabularyController {
             customVocabulary: (vocabSeq == startVocabSeq && !savingVocabulary) ? fetched.customVocabulary : settings.customVocabulary,
             spokenLanguages: (spokenSeq == startSpokenSeq && !savingSpokenLanguages) ? fetched.spokenLanguages : settings.spokenLanguages,
             summaryOutputLanguage: (summarySeq == startSummarySeq && !savingSummaryLanguage) ? fetched.summaryOutputLanguage : settings.summaryOutputLanguage,
-            summaryOutputLanguageExplicit: (summarySeq == startSummarySeq && !savingSummaryLanguage) ? fetched.summaryOutputLanguageExplicit : settings.summaryOutputLanguageExplicit,
             legacyLanguage: fetched.legacyLanguage,
             updatedAt: fetched.updatedAt.isEmpty ? settings.updatedAt : fetched.updatedAt
         )
@@ -439,7 +438,6 @@ public final class VoiceVocabularyController {
             customVocabulary: updated.customVocabulary,
             spokenLanguages: (!savingSpokenLanguages && spokenSeq == capturedSpokenSeq) ? updated.spokenLanguages : settings.spokenLanguages,
             summaryOutputLanguage: (!savingSummaryLanguage && summarySeq == capturedSummarySeq) ? updated.summaryOutputLanguage : settings.summaryOutputLanguage,
-            summaryOutputLanguageExplicit: (!savingSummaryLanguage && summarySeq == capturedSummarySeq) ? updated.summaryOutputLanguageExplicit : settings.summaryOutputLanguageExplicit,
             legacyLanguage: updated.legacyLanguage.isEmpty ? settings.legacyLanguage : updated.legacyLanguage,
             updatedAt: updated.updatedAt.isEmpty ? settings.updatedAt : updated.updatedAt
         )
@@ -697,7 +695,6 @@ public final class VoiceVocabularyController {
             customVocabulary: (!savingVocabulary && vocabSeq == capturedVocabSeq) ? updated.customVocabulary : settings.customVocabulary,
             spokenLanguages: updated.spokenLanguages,
             summaryOutputLanguage: (!savingSummaryLanguage && summarySeq == capturedSummarySeq) ? updated.summaryOutputLanguage : settings.summaryOutputLanguage,
-            summaryOutputLanguageExplicit: (!savingSummaryLanguage && summarySeq == capturedSummarySeq) ? updated.summaryOutputLanguageExplicit : settings.summaryOutputLanguageExplicit,
             legacyLanguage: updated.legacyLanguage.isEmpty ? settings.legacyLanguage : updated.legacyLanguage,
             updatedAt: updated.updatedAt.isEmpty ? settings.updatedAt : updated.updatedAt
         )
@@ -717,7 +714,6 @@ public final class VoiceVocabularyController {
         guard VoiceVocabularyModel.isValidSummaryOutputLanguage(trimmed) else { return false }
         if VoiceVocabularyModel.canonicalizeSummaryLanguage(trimmed).lowercased()
             == VoiceVocabularyModel.canonicalizeSummaryLanguage(settings.summaryOutputLanguage).lowercased()
-            && settings.summaryOutputLanguageExplicit
         {
             return false
         }
@@ -763,7 +759,6 @@ public final class VoiceVocabularyController {
             customVocabulary: (!savingVocabulary && vocabSeq == capturedVocabSeq) ? updated.customVocabulary : settings.customVocabulary,
             spokenLanguages: (!savingSpokenLanguages && spokenSeq == capturedSpokenSeq) ? updated.spokenLanguages : settings.spokenLanguages,
             summaryOutputLanguage: updated.summaryOutputLanguage,
-            summaryOutputLanguageExplicit: updated.summaryOutputLanguageExplicit,
             legacyLanguage: updated.legacyLanguage.isEmpty ? settings.legacyLanguage : updated.legacyLanguage,
             updatedAt: updated.updatedAt.isEmpty ? settings.updatedAt : updated.updatedAt
         )

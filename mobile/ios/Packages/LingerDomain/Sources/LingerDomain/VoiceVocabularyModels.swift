@@ -51,7 +51,7 @@ public struct NormalizedWikiSuggestion: Equatable, Sendable, Identifiable {
     }
 }
 
-public enum VocabularyValidationError: String, Equatable, Sendable {
+public enum VocabularyValidationError: String, Equatable, Sendable, Error {
     case empty
     case invalidChars
     case tooLong
@@ -215,7 +215,6 @@ public enum VoiceVocabularyModel {
             customVocabulary: normalizeWireCustomVocabulary(raw.customVocabulary),
             spokenLanguages: normalizeWireSpokenLanguages(raw.spokenLanguages),
             summaryOutputLanguage: validSummary ? trimmedSummary : VoiceVocabularyLimits.defaultSummaryOutputLanguage,
-            summaryOutputLanguageExplicit: validSummary && raw.summaryOutputLanguageExplicit,
             legacyLanguage: raw.legacyLanguage.trimmingCharacters(in: .whitespacesAndNewlines),
             updatedAt: raw.updatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
         )

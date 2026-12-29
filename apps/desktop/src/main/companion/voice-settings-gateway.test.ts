@@ -23,7 +23,12 @@ async function httpReq(
   path: string,
   headers: Record<string, string> = {},
   body?: Buffer | string,
-): Promise<{ status: number; body: string }> {
+  agent?: http.Agent,
+): Promise<{
+  status: number;
+  body: string;
+  headers: http.IncomingHttpHeaders;
+}> {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
@@ -32,6 +37,7 @@ async function httpReq(
         method,
         path,
         headers,
+        ...(agent ? { agent } : {}),
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -40,6 +46,7 @@ async function httpReq(
           resolve({
             status: res.statusCode ?? 0,
             body: Buffer.concat(chunks).toString("utf8"),
+            headers: res.headers,
           }),
         );
       },
@@ -429,6 +436,131 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
       expect(upstreamCalls, `${tc.name} must not reach TeamHub`).toHaveLength(
         0,
       );
+    }
+
+    // 5. Keep-alive framing safety: body-bearing rejected routes and guards
+    //    must close cleanly without desyncing subsequent requests on the same
+    //    keep-alive agent (5 consecutive cycles, zero ECONNRESET / socket hang up).
+    const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    cleanups.push(async () => {
+      keepAliveAgent.destroy();
+    });
+    const oversizedBody = `{"custom_vocabulary":["${"a".repeat(MAX_VOICE_SETTINGS_PATCH_BYTES + 64)}"]}`;
+
+    for (let cycle = 0; cycle < 5; cycle += 1) {
+      upstreamCalls.length = 0;
+      const putRejected = await httpReq(
+        listenPort,
+        "PUT",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        '{"custom_vocabulary":[]}',
+        keepAliveAgent,
+      );
+      expect(putRejected.status, `cycle ${cycle} PUT`).toBe(403);
+      expect(putRejected.headers.connection, `cycle ${cycle} PUT conn`).toBe(
+        "close",
+      );
+      expect(upstreamCalls).toHaveLength(0);
+
+      const patchAfterPut = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        '{"custom_vocabulary":["LingerX"]}',
+        keepAliveAgent,
+      );
+      expect(patchAfterPut.status, `cycle ${cycle} PATCH after PUT`).toBe(200);
+      expect(upstreamCalls).toHaveLength(1);
+      expect(upstreamCalls[0]!.body).toBe('{"custom_vocabulary":["LingerX"]}');
+
+      upstreamCalls.length = 0;
+      const postWikiRejected = await httpReq(
+        listenPort,
+        "POST",
+        "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
+        authHeaders,
+        '{"custom_vocabulary":[]}',
+        keepAliveAgent,
+      );
+      expect(postWikiRejected.status, `cycle ${cycle} POST wiki`).toBe(403);
+      expect(
+        postWikiRejected.headers.connection,
+        `cycle ${cycle} POST wiki conn`,
+      ).toBe("close");
+
+      const unauthPatchRejected = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        {
+          authorization: "Bearer invalid-token",
+          "content-type": "application/json",
+        },
+        '{"custom_vocabulary":["Blocked"]}',
+        keepAliveAgent,
+      );
+      expect(unauthPatchRejected.status, `cycle ${cycle} 401 PATCH`).toBe(401);
+      expect(
+        unauthPatchRejected.headers.connection,
+        `cycle ${cycle} 401 PATCH conn`,
+      ).toBe("close");
+
+      const forbiddenKeyRejected = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        '{"speech_provider":"cloud"}',
+        keepAliveAgent,
+      );
+      expect(
+        forbiddenKeyRejected.status,
+        `cycle ${cycle} forbidden key PATCH`,
+      ).toBe(403);
+
+      const gzipRejected = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        { ...authHeaders, "content-encoding": "gzip" },
+        '{"custom_vocabulary":[]}',
+        keepAliveAgent,
+      );
+      expect(gzipRejected.status, `cycle ${cycle} gzip PATCH`).toBe(400);
+
+      const oversizedRejected = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        oversizedBody,
+        keepAliveAgent,
+      );
+      expect(oversizedRejected.status, `cycle ${cycle} oversized PATCH`).toBe(
+        400,
+      );
+      expect(
+        oversizedRejected.headers.connection,
+        `cycle ${cycle} oversized PATCH conn`,
+      ).toBe("close");
+      expect(upstreamCalls).toHaveLength(0);
+
+      const patchAfterRejects = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        '{"custom_vocabulary":["LingerX"]}',
+        keepAliveAgent,
+      );
+      expect(
+        patchAfterRejects.status,
+        `cycle ${cycle} valid PATCH after rejects`,
+      ).toBe(200);
+      expect(upstreamCalls).toHaveLength(1);
+      expect(upstreamCalls[0]!.body).toBe('{"custom_vocabulary":["LingerX"]}');
     }
   });
 });

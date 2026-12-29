@@ -30,9 +30,6 @@ func TestVoiceVocabularyDemoModeLifecycle(t *testing.T) {
 	if !got.Demo || len(got.Settings.CustomVocabulary) == 0 || got.Settings.SummaryOutputLanguage != api.DefaultSummaryOutputLanguage {
 		t.Fatalf("unexpected initial demo voice vocabulary settings: %+v", got)
 	}
-	if got.Settings.SummaryOutputLanguageExplicit {
-		t.Fatalf("expected unset explicit flag initially, got %+v", got.Settings)
-	}
 
 	// 2. Wiki suggestions reflect already_in_vocabulary dynamically.
 	wiki := dispatchWorkTestAction[VoiceVocabularyWikiSuggestionsDTO](t, rt, "voice.vocabulary.wikiSuggestions", map[string]any{})
@@ -47,8 +44,8 @@ func TestVoiceVocabularyDemoModeLifecycle(t *testing.T) {
 	if !slices.Equal(updatedTerms.Settings.CustomVocabulary, []string{"Linger", "TeamHub", "Noise XK"}) {
 		t.Fatalf("unexpected updated terms: %+v", updatedTerms.Settings.CustomVocabulary)
 	}
-	if updatedTerms.Settings.SummaryOutputLanguageExplicit {
-		t.Fatalf("updating terms must not flip SummaryOutputLanguageExplicit")
+	if updatedTerms.Settings.SummaryOutputLanguage != api.DefaultSummaryOutputLanguage {
+		t.Fatalf("updating terms must not mutate summary_output_language: %+v", updatedTerms.Settings)
 	}
 
 	// 4. Update spoken languages without touching summary language.
@@ -58,16 +55,16 @@ func TestVoiceVocabularyDemoModeLifecycle(t *testing.T) {
 	if !slices.Equal(updatedSpoken.Settings.SpokenLanguages, []string{"zh", "en", "ja"}) {
 		t.Fatalf("unexpected spoken languages: %+v", updatedSpoken.Settings.SpokenLanguages)
 	}
-	if updatedSpoken.Settings.SummaryOutputLanguageExplicit {
-		t.Fatalf("updating spoken languages must not mutate summary_output_language")
+	if updatedSpoken.Settings.SummaryOutputLanguage != api.DefaultSummaryOutputLanguage {
+		t.Fatalf("updating spoken languages must not mutate summary_output_language: %+v", updatedSpoken.Settings)
 	}
 
 	// 5. Update summary output language independently.
 	updatedSummary := dispatchWorkTestAction[VoiceVocabularyStateDTO](t, rt, "voice.vocabulary.updateSummaryLanguage", map[string]any{
 		"summary_output_language": "zh-CN",
 	})
-	if updatedSummary.Settings.SummaryOutputLanguage != "zh-CN" || !updatedSummary.Settings.SummaryOutputLanguageExplicit {
-		t.Fatalf("expected explicit zh-CN summary language, got %+v", updatedSummary.Settings)
+	if updatedSummary.Settings.SummaryOutputLanguage != "zh-CN" {
+		t.Fatalf("expected zh-CN summary language, got %+v", updatedSummary.Settings)
 	}
 	if !slices.Equal(updatedSummary.Settings.SpokenLanguages, []string{"zh", "en", "ja"}) {
 		t.Fatalf("updating summary language must preserve spoken_languages")
@@ -135,24 +132,38 @@ func TestVoiceVocabularyLiveFakeServerIsolationAndWorkspaceFencing(t *testing.T)
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// 1. Initial GET preserves unset summary_output_language metadata.
+	// 1. Initial GET normalizes frozen TeamHub wire "auto_dominant" while server-side
+	//    SummaryOutputLanguageExplicit remains false.
 	initial := dispatchWorkTestAction[VoiceVocabularyStateDTO](t, rt, "voice.vocabulary.get", map[string]any{})
-	if initial.Demo || initial.Settings.SummaryOutputLanguageExplicit || initial.Settings.SummaryOutputLanguage != api.DefaultSummaryOutputLanguage {
+	if initial.Demo || initial.Settings.SummaryOutputLanguage != api.DefaultSummaryOutputLanguage {
 		t.Fatalf("unexpected live initial settings: %+v", initial)
 	}
+	if fs.VoiceVocabularyState().SummaryOutputLanguageExplicit {
+		t.Fatalf("server-side SummaryOutputLanguageExplicit must remain false on GET")
+	}
 
-	// 2. Isolated PATCHes each send ONLY their single field on the wire.
+	// 2. Isolated PATCHes each send ONLY their single field on the wire, preserving
+	//    server-side unset summary_output_language across vocabulary and spoken edits.
 	_ = dispatchWorkTestAction[VoiceVocabularyStateDTO](t, rt, "voice.vocabulary.updateTerms", map[string]any{
 		"terms": []string{"Linger", "TeamHub"},
 	})
+	if fs.VoiceVocabularyState().SummaryOutputLanguageExplicit {
+		t.Fatalf("updateTerms must not set server-side SummaryOutputLanguageExplicit")
+	}
 	_ = dispatchWorkTestAction[VoiceVocabularyStateDTO](t, rt, "voice.vocabulary.updateSpokenLanguages", map[string]any{
 		"spoken_languages": []string{"en", "ja"},
 	})
+	if fs.VoiceVocabularyState().SummaryOutputLanguageExplicit {
+		t.Fatalf("updateSpokenLanguages must not set server-side SummaryOutputLanguageExplicit")
+	}
 	sumDTO := dispatchWorkTestAction[VoiceVocabularyStateDTO](t, rt, "voice.vocabulary.updateSummaryLanguage", map[string]any{
 		"summary_output_language": "en",
 	})
-	if sumDTO.Settings.SummaryOutputLanguage != "en" || !sumDTO.Settings.SummaryOutputLanguageExplicit {
-		t.Fatalf("expected explicit en summary language, got %+v", sumDTO.Settings)
+	if sumDTO.Settings.SummaryOutputLanguage != "en" {
+		t.Fatalf("expected en summary language, got %+v", sumDTO.Settings)
+	}
+	if !fs.VoiceVocabularyState().SummaryOutputLanguageExplicit {
+		t.Fatalf("updateSummaryLanguage must set server-side SummaryOutputLanguageExplicit")
 	}
 
 	st := fs.VoiceVocabularyState()

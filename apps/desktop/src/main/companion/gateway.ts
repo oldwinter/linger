@@ -221,12 +221,32 @@ function writeError(
   extraHeaders: OutgoingHttpHeaders = {},
   details?: object,
 ): void {
+  const req = res.req;
+  const rawLen = req?.headers["content-length"];
+  const len = Array.isArray(rawLen) ? rawLen[0] : rawLen;
+  const unconsumedBody = Boolean(
+    req &&
+    !(req.complete && req.readableEnded) &&
+    (req.readableLength > 0 ||
+      req.headers["transfer-encoding"] !== undefined ||
+      (len !== undefined && len.trim() !== "0")),
+  );
   writeJson(
     res,
     status,
     { error: { code, message, ...(details ? { details } : {}) } },
-    extraHeaders,
+    unconsumedBody ? { connection: "close", ...extraHeaders } : extraHeaders,
   );
+  if (
+    unconsumedBody &&
+    extraHeaders.connection === undefined &&
+    extraHeaders.Connection === undefined &&
+    req &&
+    !req.readableEnded &&
+    !req.destroyed
+  ) {
+    req.resume();
+  }
 }
 
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {

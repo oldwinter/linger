@@ -54,7 +54,6 @@ internal class LocalDemoVoiceVocabularyGateway : VoiceVocabularyGateway {
         customVocabulary = listOf("Linger", "CoreBridge", "Soniox", "LiveKit"),
         spokenLanguages = listOf("en", "zh"),
         summaryOutputLanguage = VoiceVocabularyLimits.DEFAULT_SUMMARY_OUTPUT_LANGUAGE,
-        summaryOutputLanguageExplicit = false,
         legacyLanguage = "auto",
         updatedAt = Instant.now().toString(),
     )
@@ -95,7 +94,6 @@ internal class LocalDemoVoiceVocabularyGateway : VoiceVocabularyGateway {
                     }
                     settings = settings.copy(
                         summaryOutputLanguage = code.trim(),
-                        summaryOutputLanguageExplicit = true,
                         updatedAt = Instant.now().toString(),
                     )
                     okState()
@@ -260,11 +258,6 @@ class VoiceVocabularyController(
                         fetched.summaryOutputLanguage
                     } else {
                         cur.settings.summaryOutputLanguage
-                    },
-                    summaryOutputLanguageExplicit = if (summarySeq.get() == startSummarySeq && !cur.savingSummaryLanguage) {
-                        fetched.summaryOutputLanguageExplicit
-                    } else {
-                        cur.settings.summaryOutputLanguageExplicit
                     },
                     legacyLanguage = fetched.legacyLanguage,
                     updatedAt = fetched.updatedAt.ifBlank { cur.settings.updatedAt },
@@ -455,11 +448,6 @@ class VoiceVocabularyController(
                     updated.summaryOutputLanguage
                 } else {
                     cur.settings.summaryOutputLanguage
-                },
-                summaryOutputLanguageExplicit = if (!cur.savingSummaryLanguage && summarySeq.get() == capturedSummarySeq) {
-                    updated.summaryOutputLanguageExplicit
-                } else {
-                    cur.settings.summaryOutputLanguageExplicit
                 },
                 legacyLanguage = updated.legacyLanguage.ifBlank { cur.settings.legacyLanguage },
                 updatedAt = updated.updatedAt.ifBlank { cur.settings.updatedAt },
@@ -794,11 +782,6 @@ class VoiceVocabularyController(
                     } else {
                         cur.settings.summaryOutputLanguage
                     },
-                    summaryOutputLanguageExplicit = if (!cur.savingSummaryLanguage && summarySeq.get() == capturedSummarySeq) {
-                        updated.summaryOutputLanguageExplicit
-                    } else {
-                        cur.settings.summaryOutputLanguageExplicit
-                    },
                     legacyLanguage = updated.legacyLanguage.ifBlank { cur.settings.legacyLanguage },
                     updatedAt = updated.updatedAt.ifBlank { cur.settings.updatedAt },
                 )
@@ -820,9 +803,7 @@ class VoiceVocabularyController(
         if (!state.loaded || state.savingSummaryLanguage) return
         val trimmed = code.trim()
         if (!isValidSummaryOutputLanguage(trimmed)) return
-        if (canonicalizeSummaryLanguage(trimmed).equals(canonicalizeSummaryLanguage(state.settings.summaryOutputLanguage), ignoreCase = true) &&
-            state.settings.summaryOutputLanguageExplicit
-        ) {
+        if (canonicalizeSummaryLanguage(trimmed).equals(canonicalizeSummaryLanguage(state.settings.summaryOutputLanguage), ignoreCase = true)) {
             return
         }
         if (!isDemoMode() && !isOnline()) {
@@ -875,7 +856,6 @@ class VoiceVocabularyController(
                         cur.settings.spokenLanguages
                     },
                     summaryOutputLanguage = updated.summaryOutputLanguage,
-                    summaryOutputLanguageExplicit = updated.summaryOutputLanguageExplicit,
                     legacyLanguage = updated.legacyLanguage.ifBlank { cur.settings.legacyLanguage },
                     updatedAt = updated.updatedAt.ifBlank { cur.settings.updatedAt },
                 )

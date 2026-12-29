@@ -54,17 +54,20 @@ var (
 
 // VoiceVocabularySettings represents the mobile-safe personal vocabulary and
 // decoupled voice languages subset of GET/PATCH /v0/tenants/{tenantId}/voice-settings.
+// TeamHub's wire format serializes both unset and explicit auto_dominant summary
+// output language as "auto_dominant", so clients normalize unset/null/empty and
+// "auto_dominant" uniformly while relying on isolated single-field PATCHes to
+// leave server-side unset summary_output_language intact.
 type VoiceVocabularySettings struct {
-	CustomVocabulary              []string `json:"custom_vocabulary"`
-	SpokenLanguages               []string `json:"spoken_languages"`
-	SummaryOutputLanguage         string   `json:"summary_output_language"`
-	SummaryOutputLanguageExplicit bool     `json:"summary_output_language_explicit"`
-	LegacyLanguage                string   `json:"legacy_language,omitempty"`
-	UpdatedAt                     string   `json:"updated_at,omitempty"`
+	CustomVocabulary      []string `json:"custom_vocabulary"`
+	SpokenLanguages       []string `json:"spoken_languages"`
+	SummaryOutputLanguage string   `json:"summary_output_language"`
+	LegacyLanguage        string   `json:"legacy_language,omitempty"`
+	UpdatedAt             string   `json:"updated_at,omitempty"`
 }
 
 // Normalize replaces nil slices with empty slices and normalizes effective
-// summary output language defaults while preserving explicitness metadata.
+// summary output language defaults uniformly to DefaultSummaryOutputLanguage.
 func (s *VoiceVocabularySettings) Normalize() {
 	if s == nil {
 		return
@@ -76,7 +79,6 @@ func (s *VoiceVocabularySettings) Normalize() {
 		s.SummaryOutputLanguage = trimmed
 	} else {
 		s.SummaryOutputLanguage = DefaultSummaryOutputLanguage
-		s.SummaryOutputLanguageExplicit = false
 	}
 	s.LegacyLanguage = strings.TrimSpace(s.LegacyLanguage)
 	s.UpdatedAt = strings.TrimSpace(s.UpdatedAt)
@@ -358,23 +360,19 @@ type voiceSettingsWire struct {
 
 func decodeVoiceSettingsWire(wire voiceSettingsWire) VoiceVocabularySettings {
 	summary := DefaultSummaryOutputLanguage
-	explicit := false
 	if wire.SummaryOutputLanguage != nil {
 		trimmed := strings.TrimSpace(*wire.SummaryOutputLanguage)
 		if IsValidSummaryOutputLanguage(trimmed) {
 			summary = trimmed
-			explicit = true
 		}
 	}
-	out := VoiceVocabularySettings{
-		CustomVocabulary:              NormalizeWireCustomVocabulary(wire.CustomVocabulary),
-		SpokenLanguages:               NormalizeWireSpokenLanguages(wire.SpokenLanguages),
-		SummaryOutputLanguage:         summary,
-		SummaryOutputLanguageExplicit: explicit,
-		LegacyLanguage:                strings.TrimSpace(wire.Language),
-		UpdatedAt:                     strings.TrimSpace(wire.UpdatedAt),
+	return VoiceVocabularySettings{
+		CustomVocabulary:      NormalizeWireCustomVocabulary(wire.CustomVocabulary),
+		SpokenLanguages:       NormalizeWireSpokenLanguages(wire.SpokenLanguages),
+		SummaryOutputLanguage: summary,
+		LegacyLanguage:        strings.TrimSpace(wire.Language),
+		UpdatedAt:             strings.TrimSpace(wire.UpdatedAt),
 	}
-	return out
 }
 
 // GetVoiceVocabularySettings calls GET /v0/tenants/{tenantId}/voice-settings.

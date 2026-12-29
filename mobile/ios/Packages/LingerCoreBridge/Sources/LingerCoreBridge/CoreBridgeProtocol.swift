@@ -178,7 +178,6 @@ public actor MockCoreBridge: CoreBridgeClient {
         customVocabulary: ["Linger", "CoreBridge", "Soniox", "LiveKit"],
         spokenLanguages: ["en", "zh"],
         summaryOutputLanguage: "auto_dominant",
-        summaryOutputLanguageExplicit: false,
         legacyLanguage: "auto",
         updatedAt: "2026-12-30T00:00:00Z"
     )
@@ -1126,7 +1125,6 @@ public actor MockCoreBridge: CoreBridgeClient {
                 customVocabulary: terms,
                 spokenLanguages: voiceVocabularySettings.spokenLanguages,
                 summaryOutputLanguage: voiceVocabularySettings.summaryOutputLanguage,
-                summaryOutputLanguageExplicit: voiceVocabularySettings.summaryOutputLanguageExplicit,
                 legacyLanguage: voiceVocabularySettings.legacyLanguage,
                 updatedAt: ISO8601DateFormatter().string(from: Date())
             )
@@ -1138,7 +1136,6 @@ public actor MockCoreBridge: CoreBridgeClient {
                 customVocabulary: voiceVocabularySettings.customVocabulary,
                 spokenLanguages: langs,
                 summaryOutputLanguage: voiceVocabularySettings.summaryOutputLanguage,
-                summaryOutputLanguageExplicit: voiceVocabularySettings.summaryOutputLanguageExplicit,
                 legacyLanguage: voiceVocabularySettings.legacyLanguage,
                 updatedAt: ISO8601DateFormatter().string(from: Date())
             )
@@ -1150,7 +1147,6 @@ public actor MockCoreBridge: CoreBridgeClient {
                 customVocabulary: voiceVocabularySettings.customVocabulary,
                 spokenLanguages: voiceVocabularySettings.spokenLanguages,
                 summaryOutputLanguage: code,
-                summaryOutputLanguageExplicit: true,
                 legacyLanguage: voiceVocabularySettings.legacyLanguage,
                 updatedAt: ISO8601DateFormatter().string(from: Date())
             )

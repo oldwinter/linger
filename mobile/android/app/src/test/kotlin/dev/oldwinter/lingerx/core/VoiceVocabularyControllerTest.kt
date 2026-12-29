@@ -59,7 +59,6 @@ class VoiceVocabularyControllerTest {
             customVocabulary = listOf("Linger", "Soniox"),
             spokenLanguages = listOf("en", "zh"),
             summaryOutputLanguage = VoiceVocabularyLimits.DEFAULT_SUMMARY_OUTPUT_LANGUAGE,
-            summaryOutputLanguageExplicit = false,
             legacyLanguage = "auto",
             updatedAt = "2026-12-30T00:00:00Z",
         )
@@ -90,7 +89,6 @@ class VoiceVocabularyControllerTest {
                     val code = payload?.jsonObject?.get("summary_output_language")?.jsonPrimitive?.content.orEmpty()
                     serverSettings = serverSettings.copy(
                         summaryOutputLanguage = code,
-                        summaryOutputLanguageExplicit = true,
                     )
                     okState(serverSettings)
                 }
@@ -381,7 +379,6 @@ class VoiceVocabularyControllerTest {
                             customVocabulary = listOf("Linger", "Soniox"),
                             spokenLanguages = listOf("en", "zh", "ja"),
                             summaryOutputLanguage = "auto_dominant",
-                            summaryOutputLanguageExplicit = false,
                         ),
                     )
                     "voice.vocabulary.updateSummaryLanguage" -> gw.okState(
@@ -389,7 +386,6 @@ class VoiceVocabularyControllerTest {
                             customVocabulary = listOf("Linger", "Soniox"),
                             spokenLanguages = listOf("en", "zh"),
                             summaryOutputLanguage = "zh-CN",
-                            summaryOutputLanguageExplicit = true,
                         ),
                     )
                     else -> null
@@ -405,13 +401,11 @@ class VoiceVocabularyControllerTest {
             // Finish summary PATCH FIRST (out of order), then spoken PATCH SECOND!
             assertTrue(manual.runLast())
             assertEquals("zh-CN", ctrl.ui.value.settings.summaryOutputLanguage)
-            assertTrue(ctrl.ui.value.settings.summaryOutputLanguageExplicit)
 
             assertTrue(manual.runNext())
             // Both sections MUST survive intact without clobbering each other!
             assertEquals(listOf("en", "zh", "ja"), ctrl.ui.value.settings.spokenLanguages)
             assertEquals("zh-CN", ctrl.ui.value.settings.summaryOutputLanguage)
-            assertTrue(ctrl.ui.value.settings.summaryOutputLanguageExplicit)
         } finally {
             scope.cancel()
         }
@@ -493,7 +487,41 @@ class VoiceVocabularyControllerTest {
             assertTrue("CustomDemoWord" in ctrl.ui.value.settings.customVocabulary)
             ctrl.selectSummaryOutputLanguage("ja")
             assertEquals("ja", ctrl.ui.value.settings.summaryOutputLanguage)
-            assertTrue(ctrl.ui.value.settings.summaryOutputLanguageExplicit)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun summaryOutputLanguageAutoDominantNullAndOmittedNormalizeIdenticallyAndSpokenPatchIsIsolated() {
+        val rawAutoDominant =
+            """{"custom_vocabulary":["Linger"],"spoken_languages":["en"],"summary_output_language":"auto_dominant","legacy_language":"auto"}"""
+        val rawNull =
+            """{"custom_vocabulary":["Linger"],"spoken_languages":["en"],"summary_output_language":null,"legacy_language":"auto"}"""
+        val rawOmitted =
+            """{"custom_vocabulary":["Linger"],"spoken_languages":["en"],"legacy_language":"auto"}"""
+
+        val decodedAuto = CoreBridgeJson.decodeFromString<VoiceVocabularySettingsDto>(rawAutoDominant).normalized()
+        val decodedNull = CoreBridgeJson.decodeFromString<VoiceVocabularySettingsDto>(rawNull).normalized()
+        val decodedOmitted = CoreBridgeJson.decodeFromString<VoiceVocabularySettingsDto>(rawOmitted).normalized()
+
+        assertEquals(VoiceVocabularyLimits.DEFAULT_SUMMARY_OUTPUT_LANGUAGE, decodedAuto.summaryOutputLanguage)
+        assertEquals(decodedAuto, decodedNull)
+        assertEquals(decodedAuto, decodedOmitted)
+
+        val gw = FakeVoiceVocabularyGateway()
+        val (ctrl, scope) = newController(gw)
+        try {
+            ctrl.loadSettings()
+            gw.calls.clear()
+
+            ctrl.toggleSpokenLanguage("ja")
+            assertEquals(1, gw.calls.size)
+            assertEquals("voice.vocabulary.updateSpokenLanguages", gw.calls[0].first)
+            val payloadObj = gw.calls[0].second?.jsonObject
+            assertNotNull(payloadObj)
+            assertEquals(setOf("spoken_languages"), payloadObj!!.keys)
+            assertFalse("summary_output_language" in payloadObj.keys)
         } finally {
             scope.cancel()
         }

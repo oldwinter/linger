@@ -22,7 +22,6 @@ private actor VoiceVocabularyTestBridge: CoreBridgeClient {
         customVocabulary: ["Linger", "Soniox"],
         spokenLanguages: ["en", "zh"],
         summaryOutputLanguage: "auto_dominant",
-        summaryOutputLanguageExplicit: false,
         legacyLanguage: "auto",
         updatedAt: "2026-12-30T00:00:00Z"
     )
@@ -140,7 +139,6 @@ private actor VoiceVocabularyTestBridge: CoreBridgeClient {
                 customVocabulary: terms,
                 spokenLanguages: settings.spokenLanguages,
                 summaryOutputLanguage: settings.summaryOutputLanguage,
-                summaryOutputLanguageExplicit: settings.summaryOutputLanguageExplicit,
                 legacyLanguage: settings.legacyLanguage,
                 updatedAt: "2026-12-30T01:00:00Z"
             )
@@ -152,7 +150,6 @@ private actor VoiceVocabularyTestBridge: CoreBridgeClient {
                 customVocabulary: settings.customVocabulary,
                 spokenLanguages: langs,
                 summaryOutputLanguage: settings.summaryOutputLanguage,
-                summaryOutputLanguageExplicit: settings.summaryOutputLanguageExplicit,
                 legacyLanguage: settings.legacyLanguage,
                 updatedAt: "2026-12-30T01:00:00Z"
             )
@@ -164,7 +161,6 @@ private actor VoiceVocabularyTestBridge: CoreBridgeClient {
                 customVocabulary: settings.customVocabulary,
                 spokenLanguages: settings.spokenLanguages,
                 summaryOutputLanguage: code,
-                summaryOutputLanguageExplicit: true,
                 legacyLanguage: settings.legacyLanguage,
                 updatedAt: "2026-12-30T01:00:00Z"
             )
@@ -244,8 +240,7 @@ final class VoiceVocabularyTests: XCTestCase {
             VoiceVocabularySettingsDTO(
                 customVocabulary: ["Linger", "\u{039F}\u{03A3}", "\u{03BF}\u{03C2}"],
                 spokenLanguages: ["en"],
-                summaryOutputLanguage: "auto_dominant",
-                summaryOutputLanguageExplicit: false
+                summaryOutputLanguage: "auto_dominant"
             )
         )
         let lease = try XCTUnwrap(WorkspaceLease(scope: "host_1:acc_1:ten_1", generation: 1))
@@ -398,14 +393,12 @@ final class VoiceVocabularyTests: XCTestCase {
             "voice.vocabulary.updateSpokenLanguages": VoiceVocabularySettingsDTO(
                 customVocabulary: ["Linger", "Soniox"],
                 spokenLanguages: ["en", "zh", "ja"],
-                summaryOutputLanguage: "auto_dominant",
-                summaryOutputLanguageExplicit: false
+                summaryOutputLanguage: "auto_dominant"
             ),
             "voice.vocabulary.updateSummaryLanguage": VoiceVocabularySettingsDTO(
                 customVocabulary: ["Linger", "Soniox"],
                 spokenLanguages: ["en", "zh"],
-                summaryOutputLanguage: "zh-CN",
-                summaryOutputLanguageExplicit: true
+                summaryOutputLanguage: "zh-CN"
             ),
         ])
 
@@ -425,7 +418,6 @@ final class VoiceVocabularyTests: XCTestCase {
         let summaryRes = await summaryTask.value
         XCTAssertTrue(summaryRes)
         XCTAssertEqual(ctrl.settings.summaryOutputLanguage, "zh-CN")
-        XCTAssertTrue(ctrl.settings.summaryOutputLanguageExplicit)
 
         await spy.releaseHeld(for: "voice.vocabulary.updateSpokenLanguages")
         let spokenRes = await spokenTask.value
@@ -434,7 +426,6 @@ final class VoiceVocabularyTests: XCTestCase {
         // Both updates MUST survive intact without clobbering!
         XCTAssertEqual(ctrl.settings.spokenLanguages, ["en", "zh", "ja"])
         XCTAssertEqual(ctrl.settings.summaryOutputLanguage, "zh-CN")
-        XCTAssertTrue(ctrl.settings.summaryOutputLanguageExplicit)
     }
 
     func testWorkspaceSwitchAndWorkspaceChangedOrStaleScopeFencing() async throws {
@@ -504,8 +495,7 @@ final class VoiceVocabularyTests: XCTestCase {
             "voice.vocabulary.get": VoiceVocabularySettingsDTO(
                 customVocabulary: ["Linger", "Soniox"],
                 spokenLanguages: ["en", "zh"],
-                summaryOutputLanguage: "auto_dominant",
-                summaryOutputLanguageExplicit: false
+                summaryOutputLanguage: "auto_dominant"
             ),
         ])
         let lateGetTask = Task { await ctrl.loadSettings(refresh: true) }
@@ -522,5 +512,52 @@ final class VoiceVocabularyTests: XCTestCase {
         await spy.releaseHeld(for: "voice.vocabulary.get")
         await lateGetTask.value
         XCTAssertEqual(ctrl.settings.customVocabulary, ["Linger", "Soniox", "TeamHub"])
+    }
+
+    func testSummaryOutputLanguageWireDecodingParityAndIsolatedSpokenPatch() async throws {
+        let decoder = JSONDecoder()
+        let rawAutoDominant = Data(
+            #"{"custom_vocabulary":["Linger"],"spoken_languages":["en"],"summary_output_language":"auto_dominant","legacy_language":"auto"}"#.utf8
+        )
+        let rawNull = Data(
+            #"{"custom_vocabulary":["Linger"],"spoken_languages":["en"],"summary_output_language":null,"legacy_language":"auto"}"#.utf8
+        )
+        let rawOmitted = Data(
+            #"{"custom_vocabulary":["Linger"],"spoken_languages":["en"],"legacy_language":"auto"}"#.utf8
+        )
+
+        let decodedAuto = VoiceVocabularyModel.normalizeSettings(
+            try decoder.decode(VoiceVocabularySettingsDTO.self, from: rawAutoDominant)
+        )
+        let decodedNull = VoiceVocabularyModel.normalizeSettings(
+            try decoder.decode(VoiceVocabularySettingsDTO.self, from: rawNull)
+        )
+        let decodedOmitted = VoiceVocabularyModel.normalizeSettings(
+            try decoder.decode(VoiceVocabularySettingsDTO.self, from: rawOmitted)
+        )
+
+        XCTAssertEqual(decodedAuto.summaryOutputLanguage, VoiceVocabularyLimits.defaultSummaryOutputLanguage)
+        XCTAssertEqual(decodedAuto, decodedNull)
+        XCTAssertEqual(decodedAuto, decodedOmitted)
+
+        // Verify VocabularyValidationError conforms to Error cleanly under Result.get().
+        let invalidResult = VoiceVocabularyModel.validateCustomVocabularyTerm("bad\u{200B}term")
+        XCTAssertThrowsError(try invalidResult.get()) { error in
+            XCTAssertEqual(error as? VocabularyValidationError, .invalidChars)
+        }
+
+        // Isolated spoken_languages PATCH must NEVER include summary_output_language.
+        let spy = VoiceVocabularyTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "host_1:acc_1:ten_1", generation: 1))
+        let ctrl = makeController(spy: spy, leaseBox: { lease })
+        await ctrl.loadSettings()
+
+        let toggled = await ctrl.toggleSpokenLanguage("ja")
+        XCTAssertTrue(toggled)
+        let calls = await spy.calls
+        let spokenCall = try XCTUnwrap(calls.last { $0.type == "voice.vocabulary.updateSpokenLanguages" })
+        let payloadObj = try XCTUnwrap(spokenCall.payload?.objectValue)
+        XCTAssertEqual(Set(payloadObj.keys), Set(["spoken_languages"]))
+        XCTAssertNil(payloadObj["summary_output_language"])
     }
 }

@@ -216,12 +216,11 @@ func (d *demoState) voiceVocabularyState() *voiceVocabularyDemoState {
 	if d.voiceVocabulary == nil {
 		d.voiceVocabulary = &voiceVocabularyDemoState{
 			settings: api.VoiceVocabularySettings{
-				CustomVocabulary:              []string{"Linger", "CoreBridge", "Soniox", "LiveKit"},
-				SpokenLanguages:               []string{"en", "zh"},
-				SummaryOutputLanguage:         api.DefaultSummaryOutputLanguage,
-				SummaryOutputLanguageExplicit: false,
-				LegacyLanguage:                "auto",
-				UpdatedAt:                     time.Now().UTC().Format(time.RFC3339),
+				CustomVocabulary:      []string{"Linger", "CoreBridge", "Soniox", "LiveKit"},
+				SpokenLanguages:       []string{"en", "zh"},
+				SummaryOutputLanguage: api.DefaultSummaryOutputLanguage,
+				LegacyLanguage:        "auto",
+				UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 			},
 			suggestions: []api.VoiceVocabularyWikiSuggestion{
 				{Term: "Linger", SourceKind: "project", PageID: "demo_wiki_1", PageTitle: "Linger Architecture", AlreadyInVocabulary: true},
@@ -262,7 +261,6 @@ func (s *voiceVocabularyDemoState) updateSummaryLanguage(code string) api.VoiceV
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.settings.SummaryOutputLanguage = code
-	s.settings.SummaryOutputLanguageExplicit = true
 	s.settings.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	return cloneVoiceVocabularySettings(s.settings)
 }

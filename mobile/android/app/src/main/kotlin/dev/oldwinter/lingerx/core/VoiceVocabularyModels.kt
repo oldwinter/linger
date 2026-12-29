@@ -35,7 +35,6 @@ data class VoiceVocabularySettingsDto(
     @SerialName("custom_vocabulary") val customVocabulary: List<String> = emptyList(),
     @SerialName("spoken_languages") val spokenLanguages: List<String> = emptyList(),
     @SerialName("summary_output_language") val summaryOutputLanguage: String = VoiceVocabularyLimits.DEFAULT_SUMMARY_OUTPUT_LANGUAGE,
-    @SerialName("summary_output_language_explicit") val summaryOutputLanguageExplicit: Boolean = false,
     @SerialName("legacy_language") val legacyLanguage: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
 )
@@ -236,7 +235,6 @@ fun VoiceVocabularySettingsDto.normalized(): VoiceVocabularySettingsDto {
         customVocabulary = normalizeWireCustomVocabulary(customVocabulary),
         spokenLanguages = normalizeWireSpokenLanguages(spokenLanguages),
         summaryOutputLanguage = if (validSummary) summaryOutputLanguage.trim() else VoiceVocabularyLimits.DEFAULT_SUMMARY_OUTPUT_LANGUAGE,
-        summaryOutputLanguageExplicit = validSummary && summaryOutputLanguageExplicit,
         legacyLanguage = legacyLanguage.trim(),
         updatedAt = updatedAt.trim(),
     )
