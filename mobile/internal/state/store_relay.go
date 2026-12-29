@@ -636,9 +636,13 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 	}
 	s.transientError = ""
 	s.statusMessage = i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name})
+	s.beginBackgroundDrainLocked()
 	s.mu.Unlock()
 	s.startRealtime(client, myGen)
-	s.bgWG.Go(func() { s.drainOutboxes(sessCtx) })
+	s.bgWG.Go(func() {
+		defer s.endBackgroundDrain()
+		s.drainOutboxes(sessCtx)
+	})
 	if profile.PushEnabled {
 		s.bgWG.Go(func() {
 			_, _ = s.SyncPushGrant(sessCtx)

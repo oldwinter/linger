@@ -18,6 +18,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/helpers"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -644,7 +645,18 @@ func TestWorkspaceReconnectRechecksBeforeReplay(t *testing.T) {
 			rt, srv := startConnectedWorkFakeRuntime(t)
 			ctx := t.Context()
 			owner := rt.store.OutboxSession()
+			waitSSEState := func(want realtime.StreamState) {
+				t.Helper()
+				waitDeadline := time.Now().Add(4 * time.Second)
+				for rt.store.Snapshot().SSEState != want {
+					if time.Now().After(waitDeadline) {
+						t.Fatalf("SSE did not reach %q (got %q)", want, rt.store.Snapshot().SSEState)
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
 			rt.store.SetOnline(false)
+			waitSSEState(realtime.StatePaused)
 			if _, err := rt.store.QueueQuickAsk(ctx, "queued", api.QuickAskSourceMobile); err != nil {
 				t.Fatal(err)
 			}
@@ -755,11 +767,18 @@ func TestWorkspaceReconnectRechecksBeforeReplay(t *testing.T) {
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			pending.Store(false)
 			if mode != "same" {
 				if len(keys) != 0 {
 					t.Fatal("sent original work after identity loss")
 				}
+				if mode != "rejected" {
+					waitSSEState(realtime.StateConnected)
+				}
+				rt.store.SetOnline(false)
+				if mode != "rejected" {
+					waitSSEState(realtime.StatePaused)
+				}
+				pending.Store(false)
 				if err := rt.store.RefreshActiveHost(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -769,6 +788,9 @@ func TestWorkspaceReconnectRechecksBeforeReplay(t *testing.T) {
 				if got, err := rt.store.Cache().ListOutbox(ctx); err != nil || !slices.Equal(got, rows) {
 					t.Fatal("stale retry changed pending work")
 				}
+				rt.store.SetOnline(true)
+			} else {
+				pending.Store(false)
 			}
 			_, _ = rt.store.DrainMessageOutbox(ctx)
 			_, _ = rt.store.DrainQuickAskOutbox(ctx)

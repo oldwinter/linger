@@ -15,10 +15,10 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
 )
 
-func (s *AppStore) beginRefreshAttempt(recheck chan struct{}) (*api.Client, uint64, uint64) {
+func (s *AppStore) beginRefreshAttempt(recheck chan struct{}, requireOnline bool) (*api.Client, uint64, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.client == nil || s.biometricLocked || recheck != nil && (s.rechecking != recheck || !s.online) {
+	if s.client == nil || s.biometricLocked || (requireOnline && !s.online) || (recheck != nil && (s.rechecking != recheck || !s.online)) {
 		return nil, s.connGen, 0
 	}
 	s.refreshSeq++
@@ -78,19 +78,16 @@ func (s *AppStore) preserveUnloadedHelperSlicesLocked(
 // RefreshActiveHost fetches identity, companion status, rooms, work items,
 // routines, pocket notes, documents, computers, and updates SQLite cache.
 func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
-	return s.refreshActiveHost(ctx, nil)
-}
-
-func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) error {
-	return s.refreshHost(ctx, targets, nil)
+	_, err := s.refreshHost(ctx, nil, nil, false)
+	return err
 }
 
 // A reachability check needs only the identity leg. The stream already
 // schedules a full catch-up, including the per-room routine refreshes.
-func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, recheck chan struct{}) error {
-	client, connGen, myRefreshSeq := s.beginRefreshAttempt(recheck)
+func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, recheck chan struct{}, requireOnline bool) (OutboxSession, error) {
+	client, connGen, myRefreshSeq := s.beginRefreshAttempt(recheck, requireOnline)
 	if client == nil {
-		return errors.New(i18n.T("state.err.not_connected"))
+		return OutboxSession{}, errors.New(i18n.T("state.err.not_connected"))
 	}
 
 	me, err := client.GetMe(ctx)
@@ -101,7 +98,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		if identityDenied(err) {
 			s.revokeRefresh(client, connGen, myRefreshSeq)
 		}
-		return err
+		return OutboxSession{}, err
 	}
 
 	// Revoke a previous binding as soon as the authenticated account
@@ -109,13 +106,17 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.mu.Lock()
 	if s.connGen != connGen || s.client != client || myRefreshSeq < s.appliedRefreshSeq || ctx.Err() != nil {
 		s.mu.Unlock()
-		return context.Canceled
+		return OutboxSession{}, context.Canceled
 	}
 	h, ok := s.cfg.ActiveHost()
-	accountChanged := ok && h.AccountID != "" && h.AccountID != me.Account.ID
+	hasBinding := s.workspaceScope != "" || s.identity != nil || s.cacheStore != nil || (ok && s.cfg.CanResumeWorkspace(h, s.workspaceKey))
+	accountChanged := ok && h.AccountID != "" && h.AccountID != me.Account.ID && hasBinding
 	if accountChanged {
 		s.appliedRefreshSeq = myRefreshSeq
 		s.clearWorkspaceLocked()
+		if recheck != nil {
+			s.rechecking = recheck
+		}
 	}
 	s.mu.Unlock()
 	if accountChanged {
@@ -131,7 +132,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		s.mu.Lock()
 		if s.connGen != connGen || s.client != client || myRefreshSeq < s.appliedRefreshSeq {
 			s.mu.Unlock()
-			return context.Canceled
+			return OutboxSession{}, context.Canceled
 		}
 		if !errors.Is(tenantErr, api.ErrUnauthorized) && !relaytransport.IsPhoneRevokedError(tenantErr) && s.workspaceScope != "" {
 			_, _ = s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, "")
@@ -149,7 +150,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 			streamCancel()
 		}
 		s.notify()
-		return accessErr
+		return OutboxSession{}, accessErr
 	}
 	tenantID := ""
 	if len(tenants) > 0 {
@@ -160,7 +161,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	if tenantErr != nil && tenantID == "" && !routineAccessLost(tenantErr) {
 		// Without an actor fallback a transient error cannot establish that
 		// the previous tenant is gone.
-		return tenantErr
+		return OutboxSession{}, tenantErr
 	}
 
 	var compStatus *api.CompanionStatus
@@ -168,7 +169,7 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		st, stErr := client.GetCompanionStatus(ctx)
 		if identityDenied(stErr) {
 			s.revokeRefresh(client, connGen, myRefreshSeq)
-			return stErr
+			return OutboxSession{}, stErr
 		}
 		if stErr == nil {
 			compStatus = &st
@@ -179,23 +180,34 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 				s.expireWorkspaceLocked()
 				s.mu.Unlock()
 				s.notify()
-				return api.ErrUnauthorized
+				return OutboxSession{}, api.ErrUnauthorized
 			}
 			s.mu.Unlock()
 		}
 	}
-	if s.isRefreshSuperseded(connGen, client, myRefreshSeq) {
-		return nil
+	s.mu.RLock()
+	sameConn := s.connGen == connGen && s.client == client
+	superseded := myRefreshSeq < s.appliedRefreshSeq
+	verified := s.outboxSessionLocked().Verified
+	s.mu.RUnlock()
+	if !sameConn {
+		return OutboxSession{}, context.Canceled
+	}
+	if superseded {
+		if verified {
+			return OutboxSession{}, nil
+		}
+		return OutboxSession{}, context.Canceled
 	}
 	if err := s.bindWorkspace(ctx, client, connGen, myRefreshSeq, &me, tenantID); err != nil {
-		return err
+		return OutboxSession{}, err
 	}
 	session := s.OutboxSession()
 	if !session.Verified || session.Client != client {
-		return context.Canceled
+		return OutboxSession{}, context.Canceled
 	}
 	if recheck != nil {
-		return nil
+		return session, nil
 	}
 	ctx, cancel := session.Bind(ctx)
 	defer cancel()
@@ -471,17 +483,17 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 
 	if revokedErr != nil {
 		s.revokeRefresh(client, connGen, myRefreshSeq)
-		return revokedErr
+		return OutboxSession{}, revokedErr
 	}
 
 	if s.isRefreshSuperseded(connGen, client, myRefreshSeq) {
-		return nil
+		return OutboxSession{}, nil
 	}
 
 	// Reconcile membership even on directory or unrelated invalidations.
 
 	if err := s.refreshRoutines(ctx, client, tenantID, rooms, targets, directoryComplete); err != nil {
-		return err
+		return OutboxSession{}, err
 	}
 
 	// Legacy fallback: only scan the first 12 rooms when connected to an older host
@@ -501,15 +513,15 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 	s.mu.Lock()
 	if s.connGen != connGen || s.client != client {
 		s.mu.Unlock()
-		return context.Canceled
+		return OutboxSession{}, context.Canceled
 	}
 	if myRefreshSeq < s.appliedRefreshSeq {
 		s.mu.Unlock()
-		return nil
+		return OutboxSession{}, nil
 	}
 	if s.outboxSessionLocked().Generation != session.Generation || ctx.Err() != nil {
 		s.mu.Unlock()
-		return context.Canceled
+		return OutboxSession{}, context.Canceled
 	}
 	s.tenants = tenants
 	if !roomsLoaded && tenantID == s.tenantID {
@@ -611,10 +623,14 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		// Re-verify generation before touching SQLite cache so a concurrent
 		// Disconnect() cannot race with cache writes or stats updates.
 		s.mu.RLock()
-		stillCurrent := s.connGen == connGen && s.client == client && s.cacheStore == cs && myRefreshSeq >= s.appliedRefreshSeq
+		sameConn := s.connGen == connGen && s.client == client && s.cacheStore == cs
+		superseded := myRefreshSeq < s.appliedRefreshSeq
 		s.mu.RUnlock()
-		if !stillCurrent {
-			return context.Canceled
+		if !sameConn {
+			return OutboxSession{}, context.Canceled
+		}
+		if superseded {
+			return OutboxSession{}, nil
 		}
 		_ = cs.UpsertRooms(ctx, rooms)
 		_ = cs.UpsertWorkItems(ctx, workItems)
@@ -635,5 +651,5 @@ func (s *AppStore) refreshHost(ctx context.Context, targets routineRooms, rechec
 		}
 	}
 	s.notify()
-	return nil
+	return session, nil
 }

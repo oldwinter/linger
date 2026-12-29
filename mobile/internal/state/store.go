@@ -208,6 +208,8 @@ type AppStore struct {
 	offlineGen                  uint64
 	recheckIdentity             bool
 	rechecking                  chan struct{}
+	drainActive                 int
+	drainIdleCh                 chan struct{}
 	suspended                   bool
 	suspendedAtomic             atomic.Bool
 	suspendSeq                  uint64
@@ -1107,8 +1109,47 @@ func (s *AppStore) SetBiometricPreference(enabled bool) error {
 	return s.UpdatePreferences(p)
 }
 
+func (s *AppStore) beginBackgroundDrainLocked() {
+	s.drainActive++
+	if s.drainIdleCh == nil {
+		s.drainIdleCh = make(chan struct{})
+	}
+}
+
+func (s *AppStore) endBackgroundDrain() {
+	s.mu.Lock()
+	s.drainActive--
+	if s.drainActive == 0 && s.drainIdleCh != nil {
+		close(s.drainIdleCh)
+		s.drainIdleCh = nil
+	}
+	s.mu.Unlock()
+}
+
+// WaitBackgroundDrains blocks until all currently scheduled background outbox
+// drain tasks finish or ctx is canceled.
+func (s *AppStore) WaitBackgroundDrains(ctx context.Context) error {
+	for {
+		s.mu.RLock()
+		ch := s.drainIdleCh
+		s.mu.RUnlock()
+		if ch == nil {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 func (s *AppStore) drainOutboxes(ctx context.Context) {
 	session := s.SessionFor(ctx)
+	s.drainOutboxesForSession(ctx, session)
+}
+
+func (s *AppStore) drainOutboxesForSession(ctx context.Context, session OutboxSession) {
 	if !session.Online || session.Client == nil {
 		return
 	}
@@ -1128,6 +1169,7 @@ func (s *AppStore) SetOnline(online bool) {
 	if s.online && !online {
 		s.offlineGen++
 		s.pauseWorkspaceLocked()
+		s.rechecking = nil
 	} else if !s.online && online {
 		// Even a successful refresh while offline is not a verification
 		// for the new transport. Fence attempts that started before this edge.
@@ -1159,7 +1201,7 @@ func (s *AppStore) SetOnline(online bool) {
 		s.bgWG.Go(func() {
 			s.TryLANUpgrade(ctx)
 			if ready != nil {
-				err := s.refreshHost(ctx, nil, ready)
+				verifiedSession, err := s.refreshHost(ctx, nil, ready, true)
 				s.mu.Lock()
 				current := s.connGen == gen && s.rechecking == ready
 				if current {
@@ -1171,11 +1213,16 @@ func (s *AppStore) SetOnline(online bool) {
 					return
 				}
 				s.notify()
+				if verifiedSession.Verified {
+					s.onRoomOrgOnlineRecovered()
+					s.drainOutboxesForSession(ctx, verifiedSession)
+				}
+				return
 			}
 			if s.OutboxSession().Verified {
 				s.onRoomOrgOnlineRecovered()
 				s.drainOutboxes(ctx)
-			} else if ready == nil {
+			} else {
 				s.resumeWorkspace(ctx)
 			}
 		})
@@ -1783,6 +1830,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	}
 	s.syncClientRouteLocked(client)
 	s.transientError = ""
+	s.beginBackgroundDrainLocked()
 	s.mu.Unlock()
 	s.notify()
 
@@ -1791,7 +1839,10 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	// then drain any queued offline messages & edge handoffs.
 	s.startRealtime(client, myGen)
 	s.bgWG.Go(func() {
-		s.drainOutboxes(sessCtx)
+		func() {
+			defer s.endBackgroundDrain()
+			s.drainOutboxes(sessCtx)
+		}()
 		if profile.PushEnabled {
 			_, _ = s.SyncPushGrant(sessCtx)
 		}
@@ -2212,12 +2263,19 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		s.phase != prevPhase ||
 		s.offlineViewingCache != prevOffline ||
 		s.transientError != prevErr
+	drainOnConnect := st == realtime.StateConnected && !needHydrate
+	if drainOnConnect {
+		s.beginBackgroundDrainLocked()
+	}
 	s.mu.Unlock()
 	if st == realtime.StateConnected {
 		if needHydrate {
 			s.scheduleCoalescedRefresh(ctx, gen)
 		} else {
-			s.bgWG.Go(func() { s.drainOutboxes(ctx) })
+			s.bgWG.Go(func() {
+				defer s.endBackgroundDrain()
+				s.drainOutboxes(ctx)
+			})
 		}
 	}
 	if changed {

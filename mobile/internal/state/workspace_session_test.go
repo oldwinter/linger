@@ -2,15 +2,18 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
 var workspaceTestOpener = sync.OnceValue(cache.NewFastTestOpener)
@@ -105,5 +108,215 @@ func TestRotateActiveTokenDuringWorkspaceCacheMount(t *testing.T) {
 		if store.sameWorkspaceSessionLocked(stale) {
 			t.Errorf("accepted stale %s across cache mount", name)
 		}
+	}
+}
+
+func TestRefreshActiveHostConcurrentAccountSwitchDoesNotReturnNilUnbound(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
+
+	store := newTestAppStore(t, nil)
+	if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	oldScope := store.OutboxSession().Scope
+	if oldScope == "" {
+		t.Fatal("missing initial workspace scope")
+	}
+	store.SetOnline(false)
+
+	var tenantCalls atomic.Int32
+	r1AtTenants := make(chan struct{})
+	r2AtTenants := make(chan struct{})
+	releaseR1 := make(chan struct{})
+	releaseR2 := make(chan struct{})
+	freeR1 := sync.OnceFunc(func() { close(releaseR1) })
+	freeR2 := sync.OnceFunc(func() { close(releaseR2) })
+	t.Cleanup(func() {
+		freeR1()
+		freeR2()
+	})
+
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/v0/me":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "acc_switched"}})
+			return true
+		case "/v0/tenants":
+			n := tenantCalls.Add(1)
+			if n == 1 {
+				close(r1AtTenants)
+				select {
+				case <-releaseR1:
+				case <-r.Context().Done():
+					return true
+				}
+			} else if n == 2 {
+				close(r2AtTenants)
+				select {
+				case <-releaseR2:
+				case <-r.Context().Done():
+					return true
+				}
+			}
+			return false
+		}
+		return false
+	})
+
+	r1Done := make(chan error, 1)
+	go func() { r1Done <- store.RefreshActiveHost(ctx) }()
+	select {
+	case <-r1AtTenants:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Refresh 1 at /v0/tenants")
+	}
+
+	r2Done := make(chan error, 1)
+	go func() { r2Done <- store.RefreshActiveHost(ctx) }()
+	select {
+	case <-r2AtTenants:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for Refresh 2 at /v0/tenants")
+	}
+
+	// Release Refresh 1 while Refresh 2 is still blocked in /v0/tenants.
+	freeR1()
+	err1 := <-r1Done
+	if err1 == nil {
+		got := store.OutboxSession()
+		if !got.Verified || got.Scope == "" || got.Scope == oldScope {
+			t.Fatalf("Refresh 1 returned nil while workspace remained unbound: scope=%q verified=%v old=%q", got.Scope, got.Verified, oldScope)
+		}
+	}
+
+	freeR2()
+	if err2 := <-r2Done; err2 != nil {
+		t.Fatalf("Refresh 2 failed: %v", err2)
+	}
+	final := store.OutboxSession()
+	if !final.Verified || final.Scope == "" || final.Scope == oldScope {
+		t.Fatalf("expected switched workspace to be verified, got scope=%q verified=%v", final.Scope, final.Verified)
+	}
+}
+
+func TestScheduleRefreshWaitsForAccountChangeRecheckAndSkipsOffline(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	srv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	srv.SeedAllFixtures()
+
+	store := newTestAppStore(t, nil)
+	if err := store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+	oldScope := store.OutboxSession().Scope
+	store.SetOnline(false)
+
+	var meCalls atomic.Int32
+	secondMe := make(chan struct{}, 1)
+	recheckAtTenants := make(chan struct{})
+	releaseRecheck := make(chan struct{})
+	freeRecheck := sync.OnceFunc(func() { close(releaseRecheck) })
+	t.Cleanup(freeRecheck)
+	var gateTenants atomic.Bool
+	gateTenants.Store(true)
+
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/v0/me":
+			if meCalls.Add(1) == 2 {
+				select {
+				case secondMe <- struct{}{}:
+				default:
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "acc_recheck_switched"}})
+			return true
+		case "/v0/tenants":
+			if gateTenants.Swap(false) {
+				close(recheckAtTenants)
+				select {
+				case <-releaseRecheck:
+				case <-r.Context().Done():
+					return true
+				}
+			}
+			return false
+		}
+		return false
+	})
+
+	store.SetOnline(true)
+	select {
+	case <-recheckAtTenants:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for SetOnline recheck at /v0/tenants")
+	}
+
+	// Trigger scheduleCoalescedRefresh while SetOnline's account-change recheck
+	// has already cleared the old workspace but not yet finished ListTenants/bindWorkspace.
+	store.mu.RLock()
+	gen := store.connGen
+	store.mu.RUnlock()
+	store.scheduleCoalescedRefresh(ctx, gen)
+
+	select {
+	case <-secondMe:
+		t.Fatal("scheduleCoalescedRefresh issued /v0/me before account-change recheck completed")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	freeRecheck()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		store.mu.RLock()
+		running := store.refreshRunning
+		store.mu.RUnlock()
+		v := store.OutboxSession()
+		if !running && v.Verified && v.Scope != "" && v.Scope != oldScope {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for switched recheck + refresh to settle (running=%v scope=%q verified=%v)", running, v.Scope, v.Verified)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Once offline, scheduleCoalescedRefresh must not start a network refresh.
+	store.SetOnline(false)
+	meCalls.Store(0)
+	store.scheduleCoalescedRefresh(ctx, gen)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		store.mu.RLock()
+		running := store.refreshRunning
+		store.mu.RUnlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("offline scheduleCoalescedRefresh did not exit")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := meCalls.Load(); got != 0 {
+		t.Fatalf("offline scheduleCoalescedRefresh issued %d /v0/me requests, want 0", got)
 	}
 }

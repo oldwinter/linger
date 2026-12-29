@@ -317,6 +317,21 @@ func (s *AppStore) pauseWorkspaceLocked() {
 	s.recheckIdentity = true
 }
 
+// waitRecheck blocks until any active reachability identity recheck finishes
+// so a connection-level full refresh never starts in parallel with it.
+func (s *AppStore) waitRecheck(ctx context.Context) {
+	s.mu.RLock()
+	ready := s.rechecking
+	s.mu.RUnlock()
+	if ready == nil {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-ready:
+	}
+}
+
 // ReplaySession joins an in-flight reachability check for an immediate
 // manual retry. A changed owner must never inherit the caller's intent.
 func (s *AppStore) ReplaySession(ctx context.Context) OutboxSession {

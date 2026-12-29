@@ -313,6 +313,7 @@ func TestOfflineOutboxSkipsOtherTenants(t *testing.T) {
 func TestQuickAskTransientFailuresKeepOriginalKey(t *testing.T) {
 	t.Parallel()
 	rt, srv := startConnectedWorkFakeRuntime(t)
+	waitInitialOutboxDrainsSettled(t, rt)
 	srv.ConfigureHandoff(func(st *testutil.HandoffServerState) { st.FailQuickAskStatus = http.StatusServiceUnavailable })
 	queued := dispatchWorkTestAction[QuickTalkSubmitResultDTO](t, rt, "quicktalk.submit", map[string]any{"utterance": "keep asking", "include_audio": true, "timeout_ms": 12000})
 	if !queued.OfflineQueued {
