@@ -118,7 +118,11 @@ func ProjectAgentRuntimeConfigSnapshotWithMCPServers(
 	runtime := &response.Runtime
 	runtime.Type, runtime.Model, runtime.ReasoningEffort = "local", registration.RuntimeModel, effort
 	runtime.Placement.TenantId = registration.TenantID
-	runtime.Placement.OwnerActorId = registration.CreatedByActorID
+	runtime.Placement.OwnerActorId = EffectiveRegistrationOwner(
+		registration.UserArtifactOwnerActorID,
+		registration.RepresentedHumanActorID,
+		registration.CreatedByActorID,
+	)
 	runtime.Placement.ComputerId = registration.ComputerID.String
 	runtime.Placement.RuntimeType = teamhubinternal.LocalRuntimeType(registration.LocalRuntimeType.String)
 	runtime.Placement.WorkspaceGrantId = registration.WorkspaceGrantID.String

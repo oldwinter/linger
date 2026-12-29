@@ -54,7 +54,7 @@ func (s *Service) ExecuteTenantAgentProfileUpdate(
 		return httpapi.TenantAgent{}, err
 	}
 	switch {
-	case row.CreatedByActorID != creator.ID:
+	case EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID) != creator.ID:
 		return httpapi.TenantAgent{}, collaboration.ErrAgentSponsorRequired
 	case row.Status != "active",
 		// Another Me keeps its system description, instructions, and purpose; only its name changes.
