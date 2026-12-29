@@ -1136,4 +1136,119 @@ final class PersonalPulseTests: XCTestCase {
             .map { $0.payload?.objectValue?["refresh"]?.boolValue ?? false }
         XCTAssertEqual(flagsAfter, [false, true, true])
     }
+
+    @MainActor
+    func testR7P2CrossDayRolloverDuringInFlightSnoozeNeverArmsUndoBannerOrInsertsYesterdayCard() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r7_rollover_snooze", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        let dec30Card = PersonalMomentItemDTO(
+            key: "mom_dec30_c",
+            category: "goal_proof",
+            kind: "checkpoint_ready",
+            title: "Dec 30 fresh moment",
+            summary: "Today only.",
+            timestamp: "2026-12-30T07:00:00Z",
+            sourceLabel: "Goal progress"
+        )
+
+        // 1. Load Dec 29 brief and hold Dec 29 snooze on mom_a in flight.
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        let dec29MomA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" }))
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.moment.feedback"])
+        let snoozeTask = Task { await ctrl.submitFeedback(item: dec29MomA, action: .snooze8h, workspace: lease) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+
+        // 2. While Dec 29 snooze is in flight, Dec 30 silent poll returns Dec 30 edition omitting mom_a.
+        await spy.setOptions(moments: [dec30Card], overflowMoments: [], referenceDay: "2026-12-30")
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        XCTAssertEqual(ctrl.edition?.referenceDay, "2026-12-30")
+        XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_dec30_c"])
+
+        // 3. Dec 29 snooze commits -> MUST NOT arm Undo banner on Dec 30!
+        await spy.releaseAllHeld()
+        await snoozeTask.value
+        XCTAssertNil(ctrl.undoBanner)
+
+        // 4. Post-commit Dec 30 GET omitting mom_a keeps undoBanner nil; Undo dispatches 0 acknowledge calls.
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        XCTAssertNil(ctrl.undoBanner)
+        await ctrl.undoLastFeedback(workspace: lease)
+
+        let recorded = await spy.recordedCalls()
+        let feedbackActions = recorded
+            .filter { $0.type == "pulse.moment.feedback" }
+            .compactMap { $0.payload?.objectValue?["action"]?.stringValue }
+        XCTAssertEqual(feedbackActions, ["follow_up_later"])
+        XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_dec30_c"])
+        XCTAssertTrue(ctrl.edition?.overflowMoments.isEmpty ?? false)
+    }
+
+    @MainActor
+    func testR7P2PostCommitDayRolloverRetiresUndoBannerAndInFlightUndoRolloverNeverInsertsYesterdayCard() async throws {
+        let spy = PulseTestBridge()
+        let lease = try XCTUnwrap(WorkspaceLease(scope: "ws_r7_rollover_undo", generation: 1))
+        let ctrl = PersonalPulseController(
+            bridge: spy,
+            workspaceProvider: { lease },
+            isDemoMode: { false },
+            isOffline: { false },
+            languageProvider: { .en }
+        )
+
+        let dec30Card = PersonalMomentItemDTO(
+            key: "mom_dec30_c",
+            category: "goal_proof",
+            kind: "checkpoint_ready",
+            title: "Dec 30 fresh moment",
+            summary: "Today only.",
+            timestamp: "2026-12-30T07:00:00Z",
+            sourceLabel: "Goal progress"
+        )
+
+        // Part 1: Dec 29 snooze commits -> Undo banner armed with editionDate == 2026-12-29 ->
+        // Dec 30 edition arrives -> Undo banner immediately retires!
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        let dec29MomA = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_a" }))
+        let dec29MomB = try XCTUnwrap(ctrl.edition?.moments.first(where: { $0.key == "mom_b" }))
+        await ctrl.submitFeedback(item: dec29MomA, action: .snooze8h, workspace: lease)
+        XCTAssertEqual(ctrl.undoBanner?.editionDate, "2026-12-29")
+
+        await spy.setOptions(moments: [dec30Card], overflowMoments: [], referenceDay: "2026-12-30")
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        XCTAssertNil(ctrl.undoBanner)
+
+        // Part 2: Reset to Dec 29 -> Snooze commits -> Undo acknowledge held in flight ->
+        // Dec 30 edition arrives -> Undo completes -> Dec 29 mom_a is NOT inserted into Dec 30!
+        ctrl.reset()
+        await spy.setOptions(moments: [dec29MomA, dec29MomB], overflowMoments: [], referenceDay: "2026-12-29")
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        await ctrl.submitFeedback(item: dec29MomA, action: .snooze8h, workspace: lease)
+        XCTAssertEqual(ctrl.undoBanner?.editionDate, "2026-12-29")
+
+        await spy.setOptions(holdNextDispatchesCount: 1, holdActionTypes: ["pulse.moment.feedback"])
+        let undoTask = Task { await ctrl.undoLastFeedback(workspace: lease) }
+        while await spy.heldCount() < 1 {
+            await Task.yield()
+        }
+
+        await spy.setOptions(moments: [dec30Card], overflowMoments: [], referenceDay: "2026-12-30")
+        await ctrl.loadBrief(refresh: false, workspace: lease)
+        XCTAssertNil(ctrl.undoBanner)
+        XCTAssertEqual(ctrl.edition?.referenceDay, "2026-12-30")
+
+        await spy.releaseAllHeld()
+        await undoTask.value
+        XCTAssertEqual(ctrl.edition?.moments.map(\.key), ["mom_dec30_c"])
+        XCTAssertTrue(ctrl.edition?.overflowMoments.isEmpty ?? false)
+    }
 }

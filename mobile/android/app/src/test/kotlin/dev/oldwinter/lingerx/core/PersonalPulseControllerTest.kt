@@ -1360,4 +1360,173 @@ class PersonalPulseControllerTest {
         assertEquals(listOf(false, true, true), refreshFlags)
         assertFalse(controller.state.value.isRefreshing)
     }
+
+    @Test
+    fun `R7 P2 cross-day edition rollover while snooze is in flight never arms Undo banner or inserts yesterday card`() {
+        val ioQueue = ManualQueueDispatcher()
+        var currentDay = "2026-12-29"
+        val dispatchedFeedbackActions = mutableListOf<String>()
+        val dec30Card = PersonalMomentItemDto(
+            key = "mom_dec30_c",
+            category = "goal_proof",
+            kind = "checkpoint_ready",
+            title = "Dec 30 fresh moment",
+            summary = "Today only.",
+        )
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    val ed = if (currentDay == "2026-12-30") {
+                        sampleEdition().copy(
+                            referenceDay = "2026-12-30",
+                            moments = listOf(dec30Card),
+                            overflowMoments = emptyList(),
+                            curatedCount = 1,
+                        )
+                    } else {
+                        sampleEdition().copy(referenceDay = "2026-12-29")
+                    }
+                    okResp(PersonalPulseBriefDto(edition = ed, curation = sampleCuration(), curationLoaded = true))
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-30T07:05:00Z"))
+                "pulse.moment.feedback" -> {
+                    val key = payload!!.jsonObject["moment_key"]!!.jsonPrimitive.content
+                    val action = payload.jsonObject["action"]!!.jsonPrimitive.content
+                    dispatchedFeedbackActions.add(action)
+                    okResp(
+                        PersonalPulseFeedbackResultDto(
+                            result = PersonalMomentFeedbackResponseDto(
+                                momentKey = key,
+                                action = action,
+                                snoozedUntil = if (action == "follow_up_later") "2026-12-29T15:00:00Z" else "",
+                            ),
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        // 1. Load Dec 29 edition and start snooze on Dec 29 mom_1 (held in ioQueue).
+        controller.loadBrief()
+        ioQueue.drainAll()
+        val dec29MomA = controller.state.value.edition!!.moments.first { it.key == "mom_1" }
+        controller.submitFeedback(dec29MomA, PersonalPulseFeedbackKind.SNOOZE_8H)
+
+        // 2. While Dec 29 snooze is in flight, Dec 30 poll arrives omitting mom_1.
+        currentDay = "2026-12-30"
+        controller.loadBrief(refresh = false)
+        assertTrue(ioQueue.runLast())
+        assertEquals("2026-12-30", controller.state.value.edition!!.referenceDay)
+        assertEquals(listOf("mom_dec30_c"), controller.state.value.edition!!.moments.map { it.key })
+
+        // 3. Dec 29 snooze now commits -> MUST NOT arm Undo banner on Dec 30!
+        ioQueue.drainAll()
+        assertNull(controller.state.value.undoBanner)
+
+        // 4. Subsequent post-commit Dec 30 GET omitting mom_1 keeps undoBanner null; Undo is a no-op with 0 acknowledge calls.
+        controller.loadBrief(refresh = false)
+        ioQueue.drainAll()
+        assertNull(controller.state.value.undoBanner)
+        controller.undoLastFeedback()
+        ioQueue.drainAll()
+
+        assertEquals(listOf("follow_up_later"), dispatchedFeedbackActions)
+        assertEquals(listOf("mom_dec30_c"), controller.state.value.edition!!.moments.map { it.key })
+        assertTrue(controller.state.value.edition!!.overflowMoments.isEmpty())
+    }
+
+    @Test
+    fun `R7 P2 post-commit day rollover retires Undo banner and in-flight Undo rollover never inserts yesterday card`() {
+        val ioQueue = ManualQueueDispatcher()
+        var currentDay = "2026-12-29"
+        val dec30Card = PersonalMomentItemDto(
+            key = "mom_dec30_c",
+            category = "goal_proof",
+            kind = "checkpoint_ready",
+            title = "Dec 30 fresh moment",
+            summary = "Today only.",
+        )
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    val ed = if (currentDay == "2026-12-30") {
+                        sampleEdition().copy(
+                            referenceDay = "2026-12-30",
+                            moments = listOf(dec30Card),
+                            overflowMoments = emptyList(),
+                            curatedCount = 1,
+                        )
+                    } else {
+                        sampleEdition().copy(referenceDay = "2026-12-29")
+                    }
+                    okResp(PersonalPulseBriefDto(edition = ed, curation = sampleCuration(), curationLoaded = true))
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-30T07:05:00Z"))
+                "pulse.moment.feedback" -> {
+                    val key = payload!!.jsonObject["moment_key"]!!.jsonPrimitive.content
+                    val action = payload.jsonObject["action"]!!.jsonPrimitive.content
+                    okResp(
+                        PersonalPulseFeedbackResultDto(
+                            result = PersonalMomentFeedbackResponseDto(
+                                momentKey = key,
+                                action = action,
+                                snoozedUntil = if (action == "follow_up_later") "2026-12-29T15:00:00Z" else "",
+                            ),
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        // Part 1: Dec 29 snooze commits -> Undo banner armed with editionDate=2026-12-29 ->
+        // Dec 30 edition arrives -> Undo banner immediately retires to null!
+        controller.loadBrief()
+        ioQueue.drainAll()
+        val dec29MomA = controller.state.value.edition!!.moments.first { it.key == "mom_1" }
+        controller.submitFeedback(dec29MomA, PersonalPulseFeedbackKind.SNOOZE_8H)
+        ioQueue.drainAll()
+        assertEquals("2026-12-29", controller.state.value.undoBanner?.editionDate)
+
+        currentDay = "2026-12-30"
+        controller.loadBrief(refresh = false)
+        ioQueue.drainAll()
+        assertNull(controller.state.value.undoBanner)
+
+        // Part 2: Reset to Dec 29 -> Snooze commits -> Undo acknowledge is held in flight ->
+        // Dec 30 edition arrives -> Undo completes -> Dec 29 mom_1 is NOT inserted into Dec 30 edition!
+        controller.reset()
+        currentDay = "2026-12-29"
+        controller.loadBrief()
+        ioQueue.drainAll()
+        controller.submitFeedback(dec29MomA, PersonalPulseFeedbackKind.SNOOZE_8H)
+        ioQueue.drainAll()
+        assertEquals("2026-12-29", controller.state.value.undoBanner?.editionDate)
+
+        controller.undoLastFeedback() // queued acknowledge
+        currentDay = "2026-12-30"
+        controller.loadBrief(refresh = false)
+        assertTrue(ioQueue.runLast()) // Dec 30 edition arrives while acknowledge is in flight
+        assertNull(controller.state.value.undoBanner)
+        assertEquals("2026-12-30", controller.state.value.edition!!.referenceDay)
+
+        ioQueue.drainAll() // held Dec 29 acknowledge completes
+        assertEquals(listOf("mom_dec30_c"), controller.state.value.edition!!.moments.map { it.key })
+        assertTrue(controller.state.value.edition!!.overflowMoments.isEmpty())
+    }
 }

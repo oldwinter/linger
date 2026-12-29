@@ -360,6 +360,9 @@ class PersonalPulseController(
         code?.equals("WORKSPACE_CHANGED", ignoreCase = true) == true ||
             code?.equals("STALE_SCOPE", ignoreCase = true) == true
 
+    private fun isDifferentEditionDate(lhs: String, rhs: String): Boolean =
+        lhs.isNotBlank() && rhs.isNotBlank() && lhs != rhs
+
     private fun activeGateway(): PersonalPulseGateway? = when {
         isNativeCoreActive() -> gateway
         isDemoMode() -> localDemoGateway
@@ -599,12 +602,18 @@ class PersonalPulseController(
                 if (requestSeq < latestServerEditionSeq) {
                     return@synchronized null
                 }
-                // P2-3: Prune sequence-bound committed hides from earlier brief requests;
-                // requests initiated AFTER a hide committed are authoritative (expired 8h snoozes reappear).
-                val iter = committedHiddenAfterSeq.entries.iterator()
-                while (iter.hasNext()) {
-                    if (iter.next().value < requestSeq) {
-                        iter.remove()
+                val prevEditionDate = latestServerEdition?.referenceDay.orEmpty()
+                if (isDifferentEditionDate(prevEditionDate, decoded.edition.referenceDay)) {
+                    // R7 P2: Day rollover clears all stale previous-day committed hides immediately.
+                    committedHiddenAfterSeq.clear()
+                } else {
+                    // P2-3: Prune sequence-bound committed hides from earlier brief requests;
+                    // requests initiated AFTER a hide committed are authoritative (expired 8h snoozes reappear).
+                    val iter = committedHiddenAfterSeq.entries.iterator()
+                    while (iter.hasNext()) {
+                        if (iter.next().value < requestSeq) {
+                            iter.remove()
+                        }
                     }
                 }
                 latestServerEdition = decoded.edition
@@ -616,15 +625,14 @@ class PersonalPulseController(
             val hasNew = reconciledEdition.moments.any { it.isNew }
             val incomingCurationLoaded = decoded.curation != null && (decoded.curationLoaded || decoded.demo)
             _state.update { cur ->
-                // R6 P2-4: Retire expired Snooze / Undo banner once an authoritative post-commit GET
-                // returns the moment in curated/overflow or advances to a different edition date.
+                // R6 P2-4 + R7 P2: Retire any cross-day Undo banner immediately on day rollover
+                // (regardless of requestSeq), or on an authoritative same-day post-commit GET
+                // that returns the moment in curated/overflow.
                 val nextBanner = cur.undoBanner?.let { banner ->
-                    val editionDateChanged = banner.editionDate.isNotBlank() &&
-                        decoded.edition.referenceDay.isNotBlank() &&
-                        decoded.edition.referenceDay != banner.editionDate
+                    val editionDateChanged = isDifferentEditionDate(banner.editionDate, decoded.edition.referenceDay)
                     val momentReturned = decoded.edition.moments.any { it.key == banner.moment.key } ||
                         decoded.edition.overflowMoments.any { it.key == banner.moment.key }
-                    if (requestSeq > banner.committedAfterSeq && (editionDateChanged || momentReturned)) {
+                    if (editionDateChanged || (requestSeq > banner.committedAfterSeq && momentReturned)) {
                         null
                     } else {
                         banner
@@ -844,6 +852,7 @@ class PersonalPulseController(
         if (key.isEmpty()) return
 
         val currentEdition = _state.value.edition ?: return
+        val initiatingEditionDate = currentEdition.referenceDay
         val targetList = if (fromOverflow) currentEdition.overflowMoments else currentEdition.moments
         val originalIndex = targetList.indexOfFirst { it.key == key }
         if (originalIndex < 0) return
@@ -911,16 +920,19 @@ class PersonalPulseController(
                 val staleRejection = !resp.ok && isStaleWorkspaceCode(resp.code)
                 val activeCategory = _state.value.category
                 var committedSeqForBanner = 0L
-                var editionDateForBanner = ""
+                var currentEditionDate = ""
+                var rolledOverToNewDay = false
                 val projectedAfterCommitOrFailure: PersonalMomentsEditionResponseDto? = synchronized(mutationLock) {
                     if (!epochMatches) {
                         return@synchronized null
                     }
                     inFlightMomentKeys.remove(key)
-                    if (removesFromStream && ((resp.ok && decoded != null) || staleRejection)) {
-                        // R5 P2-3 + R6 P2-1: Sequence-bind committed hides AND stale-scope suppressions
-                        // BEFORE removing from pendingHiddenMomentKeys so a subsequent projection never
-                        // resurrects the card prior to a fresh authoritative GET or workspace reset.
+                    currentEditionDate = latestServerEdition?.referenceDay?.takeIf { it.isNotBlank() }
+                        ?: _state.value.edition?.referenceDay.orEmpty()
+                    rolledOverToNewDay = isDifferentEditionDate(initiatingEditionDate, currentEditionDate)
+                    if (!rolledOverToNewDay && removesFromStream && ((resp.ok && decoded != null) || staleRejection)) {
+                        // R5 P2-3 + R6 P2-1 + R7 P2: Sequence-bind committed hides AND stale-scope
+                        // suppressions only when still on the initiating edition date.
                         val currentSeq = briefRequestSeq.get()
                         val prevSeq = committedHiddenAfterSeq[key] ?: 0L
                         val boundSeq = maxOf(prevSeq, currentSeq)
@@ -928,7 +940,6 @@ class PersonalPulseController(
                         committedSeqForBanner = boundSeq
                     }
                     pendingHiddenMomentKeys.remove(key)
-                    editionDateForBanner = latestServerEdition?.referenceDay.orEmpty()
                     if (!staleRejection && removesFromStream) {
                         latestServerEdition?.let { raw ->
                             projectVisibleEditionLocked(raw, latestServerEditionSeq, activeCategory)
@@ -940,32 +951,41 @@ class PersonalPulseController(
                 if (!epochMatches) return@withContext
                 if (resp.ok && decoded != null) {
                     val savedPocketConfirmed = decoded.result.savedToPocketNote
-                    val nextBanner = when (action) {
-                        PersonalPulseFeedbackKind.SNOOZE_8H -> PersonalPulseUndoBanner(
-                            moment = item,
-                            action = action,
-                            fromOverflow = fromOverflow,
-                            messageRes = R.string.pulse_toast_snoozed,
-                            canUndo = true,
-                            token = bannerTokenSeq.incrementAndGet(),
-                            committedAfterSeq = committedSeqForBanner,
-                            editionDate = editionDateForBanner,
-                        )
-                        // TeamHub stay_silent writes a 30-day topic suppression with no
-                        // acknowledge reversal; surface an honest non-undoable notice instead.
-                        PersonalPulseFeedbackKind.LESS_LIKE_THIS -> PersonalPulseUndoBanner(
-                            moment = item,
-                            action = action,
-                            fromOverflow = fromOverflow,
-                            messageRes = R.string.pulse_muted_notice_30d,
-                            canUndo = false,
-                            token = bannerTokenSeq.incrementAndGet(),
-                            committedAfterSeq = committedSeqForBanner,
-                            editionDate = editionDateForBanner,
-                        )
-                        else -> null
+                    // R7 P2: Never arm a cross-day Undo / mute banner if the active edition
+                    // already rolled over while this feedback mutation was in flight.
+                    val nextBanner = if (rolledOverToNewDay) {
+                        null
+                    } else {
+                        when (action) {
+                            PersonalPulseFeedbackKind.SNOOZE_8H -> PersonalPulseUndoBanner(
+                                moment = item,
+                                action = action,
+                                fromOverflow = fromOverflow,
+                                messageRes = R.string.pulse_toast_snoozed,
+                                canUndo = true,
+                                token = bannerTokenSeq.incrementAndGet(),
+                                committedAfterSeq = committedSeqForBanner,
+                                editionDate = initiatingEditionDate,
+                            )
+                            // TeamHub stay_silent writes a 30-day topic suppression with no
+                            // acknowledge reversal; surface an honest non-undoable notice instead.
+                            PersonalPulseFeedbackKind.LESS_LIKE_THIS -> PersonalPulseUndoBanner(
+                                moment = item,
+                                action = action,
+                                fromOverflow = fromOverflow,
+                                messageRes = R.string.pulse_muted_notice_30d,
+                                canUndo = false,
+                                token = bannerTokenSeq.incrementAndGet(),
+                                committedAfterSeq = committedSeqForBanner,
+                                editionDate = initiatingEditionDate,
+                            )
+                            else -> null
+                        }
                     }
                     _state.update { cur ->
+                        val preservedBanner = cur.undoBanner?.takeUnless {
+                            isDifferentEditionDate(it.editionDate, currentEditionDate)
+                        }
                         cur.copy(
                             edition = projectedAfterCommitOrFailure ?: cur.edition,
                             pendingFeedbackKeys = cur.pendingFeedbackKeys - key,
@@ -979,7 +999,7 @@ class PersonalPulseController(
                             } else {
                                 cur.savedPocketKeys
                             },
-                            undoBanner = nextBanner ?: cur.undoBanner,
+                            undoBanner = nextBanner ?: preservedBanner,
                         )
                     }
                     when (action) {
@@ -1029,6 +1049,16 @@ class PersonalPulseController(
         // Only genuinely reversible actions (e.g. Snooze 8h) support Undo.
         if (!banner.canUndo || banner.action == PersonalPulseFeedbackKind.LESS_LIKE_THIS) return
         if (_state.value.undoing) return
+        // R7 P2: Block cross-day Undo execution before dispatching acknowledge.
+        val currentEditionDate = synchronized(mutationLock) { latestServerEdition?.referenceDay }
+            ?.takeIf { it.isNotBlank() }
+            ?: _state.value.edition?.referenceDay.orEmpty()
+        if (isDifferentEditionDate(banner.editionDate, currentEditionDate)) {
+            _state.update { cur ->
+                if (cur.undoBanner?.token == banner.token) cur.copy(undoBanner = null) else cur
+            }
+            return
+        }
         if (!isOnline() && !isDemoMode()) {
             showToast(strings(R.string.pulse_offline_title), true)
             return
@@ -1135,6 +1165,8 @@ class PersonalPulseController(
         fromOverflow: Boolean,
         bannerEditionDate: String,
     ): PersonalMomentsEditionResponseDto {
+        // R7 P2: Never mutate or insert yesterday's snapshot into a newer day's edition.
+        if (isDifferentEditionDate(bannerEditionDate, edition.referenceDay)) return edition
         val key = snapshot.key
         val inCurated = edition.moments.any { it.key == key }
         val inOverflow = edition.overflowMoments.any { it.key == key }
@@ -1151,10 +1183,6 @@ class PersonalPulseController(
             }
             return edition.copy(overflowMoments = cleanedOverflow)
         }
-        val sameEditionDate = bannerEditionDate.isBlank() ||
-            edition.referenceDay.isBlank() ||
-            edition.referenceDay == bannerEditionDate
-        if (!sameEditionDate) return edition
         val cleanCurated = edition.moments.filterNot { it.key == key }
         val cleanOverflow = edition.overflowMoments.filterNot { it.key == key }
         if (fromOverflow) {

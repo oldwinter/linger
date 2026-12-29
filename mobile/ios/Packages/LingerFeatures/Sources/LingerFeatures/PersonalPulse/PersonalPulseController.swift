@@ -74,6 +74,10 @@ public final class PersonalPulseController {
         return upper == "WORKSPACE_CHANGED" || upper == "STALE_SCOPE"
     }
 
+    private func isDifferentEditionDate(_ lhs: String, _ rhs: String) -> Bool {
+        !lhs.isEmpty && !rhs.isEmpty && lhs != rhs
+    }
+
     public init(
         bridge: any CoreBridgeClient,
         workspaceProvider: @escaping () -> WorkspaceLease?,
@@ -325,22 +329,27 @@ public final class PersonalPulseController {
     ) {
         if resp.ok, let decoded = try? resp.data?.decode(PersonalPulseBriefDTO.self) {
             guard requestSeq >= latestServerEditionSeq else { return }
-            // P2-3: Prune sequence-bound committed hides from earlier brief requests;
-            // requests initiated AFTER a hide committed are authoritative (expired 8h snoozes reappear).
-            committedHiddenAfterSeq = committedHiddenAfterSeq.filter { $0.value >= requestSeq }
+            let prevEditionDate = latestServerEdition?.referenceDay ?? ""
+            if isDifferentEditionDate(prevEditionDate, decoded.edition.referenceDay) {
+                // R7 P2: Day rollover clears all stale previous-day committed hides immediately.
+                committedHiddenAfterSeq.removeAll()
+            } else {
+                // P2-3: Prune sequence-bound committed hides from earlier brief requests;
+                // requests initiated AFTER a hide committed are authoritative (expired 8h snoozes reappear).
+                committedHiddenAfterSeq = committedHiddenAfterSeq.filter { $0.value >= requestSeq }
+            }
             latestServerEdition = decoded.edition
             latestServerEditionSeq = requestSeq
             let reconciledEdition = projectVisibleEdition(decoded.edition, seq: requestSeq, filter: category)
 
-            // R6 P2-4: Retire expired Snooze / Undo banner once an authoritative post-commit GET
-            // returns the moment in curated/overflow or advances to a different edition date.
-            if let banner = undoBanner, requestSeq > banner.committedAfterSeq {
-                let editionDateChanged = !banner.editionDate.isEmpty
-                    && !decoded.edition.referenceDay.isEmpty
-                    && decoded.edition.referenceDay != banner.editionDate
+            // R6 P2-4 + R7 P2: Retire any cross-day Undo banner immediately on day rollover
+            // (regardless of requestSeq), or on an authoritative same-day post-commit GET
+            // that returns the moment in curated/overflow.
+            if let banner = undoBanner {
+                let editionDateChanged = isDifferentEditionDate(banner.editionDate, decoded.edition.referenceDay)
                 let momentReturned = decoded.edition.moments.contains(where: { $0.key == banner.moment.key })
                     || decoded.edition.overflowMoments.contains(where: { $0.key == banner.moment.key })
-                if editionDateChanged || momentReturned {
+                if editionDateChanged || (requestSeq > banner.committedAfterSeq && momentReturned) {
                     undoBanner = nil
                 }
             }
@@ -546,6 +555,7 @@ public final class PersonalPulseController {
         let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !inFlightMomentKeys.contains(key), !pendingFeedbackKeys.contains(key) else { return }
         guard let currentEdition = edition else { return }
+        let initiatingEditionDate = currentEdition.referenceDay
         let targetList = fromOverflow ? currentEdition.overflowMoments : currentEdition.moments
         guard targetList.contains(where: { $0.key == key }) else { return }
 
@@ -580,13 +590,17 @@ public final class PersonalPulseController {
         let epochMatches = (hostEpoch == epoch)
         let decodedFeedback = resp.ok ? (try? resp.data?.decode(PersonalPulseFeedbackResultDTO.self)) : nil
         let staleRejection = !resp.ok && (isStaleWorkspaceCode(resp.code) || !lease.isCurrent)
+        let currentEditionDate: String = {
+            if let rawDay = latestServerEdition?.referenceDay, !rawDay.isEmpty { return rawDay }
+            return edition?.referenceDay ?? ""
+        }()
+        let rolledOverToNewDay = isDifferentEditionDate(initiatingEditionDate, currentEditionDate)
         var committedSeqForBanner: UInt64 = 0
         if epochMatches {
             inFlightMomentKeys.remove(key)
-            if removesFromStream && (decodedFeedback != nil || staleRejection) {
-                // R5 P2-3 + R6 P2-1: Sequence-bind committed hides AND stale-scope suppressions
-                // BEFORE removing from pendingHiddenMomentKeys so a subsequent projection never
-                // resurrects the card prior to a fresh authoritative GET or workspace reset.
+            if !rolledOverToNewDay && removesFromStream && (decodedFeedback != nil || staleRejection) {
+                // R5 P2-3 + R6 P2-1 + R7 P2: Sequence-bind committed hides AND stale-scope
+                // suppressions only when still on the initiating edition date.
                 let prevSeq = committedHiddenAfterSeq[key] ?? 0
                 let boundSeq = max(prevSeq, briefRequestSeq)
                 committedHiddenAfterSeq[key] = boundSeq
@@ -597,12 +611,16 @@ public final class PersonalPulseController {
         }
         guard epochMatches else { return }
 
-        let editionDateForBanner = latestServerEdition?.referenceDay ?? ""
         if let decoded = decodedFeedback {
             if removesFromStream, let raw = latestServerEdition {
                 edition = projectVisibleEdition(raw, seq: latestServerEditionSeq, filter: category)
             }
             let savedPocketConfirmed = decoded.result.savedToPocketNote
+            if let existingBanner = undoBanner,
+               isDifferentEditionDate(existingBanner.editionDate, currentEditionDate)
+            {
+                undoBanner = nil
+            }
             if action == .gotIt {
                 acknowledgedKeys.insert(key)
                 onToast(TownL10n.string("pulse_toast_got_it", language: lang), false)
@@ -614,27 +632,32 @@ public final class PersonalPulseController {
                     onToast(TownL10n.string("pulse_err_save_pocket", language: lang), true)
                 }
             } else if action == .snooze8h {
-                undoBanner = PersonalPulseUndoBanner(
-                    moment: item,
-                    action: action,
-                    fromOverflow: fromOverflow,
-                    messageKey: "pulse_toast_snoozed",
-                    canUndo: true,
-                    committedAfterSeq: committedSeqForBanner,
-                    editionDate: editionDateForBanner
-                )
+                // R7 P2: Never arm a cross-day Undo banner if the active edition already rolled over.
+                if !rolledOverToNewDay {
+                    undoBanner = PersonalPulseUndoBanner(
+                        moment: item,
+                        action: action,
+                        fromOverflow: fromOverflow,
+                        messageKey: "pulse_toast_snoozed",
+                        canUndo: true,
+                        committedAfterSeq: committedSeqForBanner,
+                        editionDate: initiatingEditionDate
+                    )
+                }
             } else if action == .lessLikeThis {
                 // TeamHub stay_silent writes a 30-day topic suppression with no acknowledge
-                // reversal; surface an honest non-undoable notice instead.
-                undoBanner = PersonalPulseUndoBanner(
-                    moment: item,
-                    action: action,
-                    fromOverflow: fromOverflow,
-                    messageKey: "pulse_muted_notice_30d",
-                    canUndo: false,
-                    committedAfterSeq: committedSeqForBanner,
-                    editionDate: editionDateForBanner
-                )
+                // reversal; surface an honest non-undoable notice instead (same day only).
+                if !rolledOverToNewDay {
+                    undoBanner = PersonalPulseUndoBanner(
+                        moment: item,
+                        action: action,
+                        fromOverflow: fromOverflow,
+                        messageKey: "pulse_muted_notice_30d",
+                        canUndo: false,
+                        committedAfterSeq: committedSeqForBanner,
+                        editionDate: initiatingEditionDate
+                    )
+                }
             }
             return
         }
@@ -665,6 +688,17 @@ public final class PersonalPulseController {
         guard let banner = undoBanner, !undoing else { return }
         // Only genuinely reversible actions (e.g. Snooze 8h) support Undo.
         guard banner.canUndo, banner.action != .lessLikeThis else { return }
+        // R7 P2: Block cross-day Undo execution before dispatching acknowledge.
+        let currentEditionDate: String = {
+            if let rawDay = latestServerEdition?.referenceDay, !rawDay.isEmpty { return rawDay }
+            return edition?.referenceDay ?? ""
+        }()
+        if isDifferentEditionDate(banner.editionDate, currentEditionDate) {
+            if undoBanner?.token == banner.token {
+                undoBanner = nil
+            }
+            return
+        }
         let lang = languageProvider()
         if isOffline() && !isDemoMode() {
             onToast(TownL10n.string("pulse_offline_title", language: lang), true)
@@ -948,6 +982,8 @@ public final class PersonalPulseController {
         fromOverflow: Bool,
         bannerEditionDate: String
     ) -> PersonalMomentsEditionResponseDTO {
+        // R7 P2: Never mutate or insert yesterday's snapshot into a newer day's edition.
+        guard !isDifferentEditionDate(bannerEditionDate, current.referenceDay) else { return current }
         let key = snapshot.key
         if current.moments.contains(where: { $0.key == key }) {
             let cleanedCurated = current.moments.map {
@@ -962,10 +998,6 @@ public final class PersonalPulseController {
             }
             return copyEdition(current, overflowMoments: cleanedOverflow)
         }
-        let sameEditionDate = bannerEditionDate.isEmpty
-            || current.referenceDay.isEmpty
-            || current.referenceDay == bannerEditionDate
-        guard sameEditionDate else { return current }
         let cleanCurated = current.moments.filter { $0.key != key }
         let cleanOverflow = current.overflowMoments.filter { $0.key != key }
         if fromOverflow {
