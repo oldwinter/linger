@@ -157,6 +157,7 @@ export const trustNetworkRelayStatusMessages = defineMessages(
     companionConnectedBadge: "Companion Connected · Sync Available",
     companionSignInRequiredBadge: "Companion Sign-in Required",
     localOnlyBadge: "Local-only · No relay",
+    relayAwaitingSync: "Companion connected · sync relay URL",
     syncNoRelayHint: "Configure a Companion relay to sync",
     syncSignInRequiredHint: "Sign in to Companion to sync",
   },

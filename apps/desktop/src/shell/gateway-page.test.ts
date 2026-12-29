@@ -707,6 +707,118 @@ async function mountGatewayConsoleScript(options: {
 }
 
 describe("Gateway Console shell page (app://shell/gateway.html)", () => {
+  it("waits for each mode before accepting actions and keeps a newer controller update", async () => {
+    let resolveMode!: (value: unknown) => void;
+    let resolveAirgap!: (value: unknown) => void;
+    const mode = new Promise((resolve) => {
+      resolveMode = resolve;
+    });
+    const airgap = new Promise((resolve) => {
+      resolveAirgap = resolve;
+    });
+    const mounted = await mountGatewayConsoleScript({
+      gatewayModeGetState: () => mode,
+      airgapGetState: () => airgap,
+    });
+    const exit = mounted.byId.get("btn-return-full")!;
+    const label = mounted.byId.get("btn-return-full-label")!;
+    const pill = mounted.byId.get("btn-airgap-top")!;
+    const toggle = mounted.byId.get("switch-settings-airgap")!;
+    for (const control of [exit, pill, toggle]) {
+      expect(control.disabled).toBe(true);
+      await control.dispatch("click");
+    }
+    expect(label.textContent).toBe("Checking…");
+    expect(mounted.api.gatewayMode.exit).not.toHaveBeenCalled();
+    expect(mounted.api.airgap.setEnabled).not.toHaveBeenCalled();
+    await mounted.triggerPollTick();
+    expect(mounted.api.gatewayMode.getState).toHaveBeenCalledTimes(1);
+    expect(mounted.api.airgap.getState).toHaveBeenCalledTimes(1);
+
+    mounted.emitGatewayModeState({
+      appMode: "gateway",
+      phase: "gateway",
+      installKind: "standalone",
+    });
+    expect(exit.disabled).toBe(false);
+    expect(label.textContent).toBe("Set up full LingerX");
+    expect(pill.disabled).toBe(true);
+    resolveMode({ appMode: "gateway", phase: "gateway" });
+    resolveAirgap({ enabled: true, blockedCount: 0 });
+    await flushMicrotasks();
+    expect(label.textContent).toBe("Set up full LingerX");
+    await exit.dispatch("click");
+    expect(mounted.document.activeElement?.id).toBe("btn-cancel-upgrade-full");
+    expect(mounted.api.gatewayMode.exit).not.toHaveBeenCalled();
+    expect(pill.disabled).toBe(false);
+    expect(toggle.disabled).toBe(false);
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(pill.textContent).toBe("Air-Gapped On");
+  });
+
+  it("retries only missing settings and supports a managed gateway without installKind", async () => {
+    const mounted = await mountGatewayConsoleScript({
+      language: "zh-CN",
+      gatewayModeGetState: vi
+        .fn()
+        .mockRejectedValueOnce(new Error("unavailable"))
+        .mockResolvedValue({ appMode: "gateway", phase: "gateway" }),
+      airgapGetState: vi
+        .fn()
+        .mockResolvedValueOnce({})
+        .mockResolvedValue({ enabled: false }),
+    });
+    const exit = mounted.byId.get("btn-return-full")!;
+    const pill = mounted.byId.get("btn-airgap-top")!;
+    expect(exit.disabled).toBe(true);
+    expect(pill.disabled).toBe(true);
+    await mounted.triggerPollTick();
+    expect(mounted.byId.get("btn-return-full-label")!.textContent).toBe(
+      zhCN.gatewayConsole.returnToFull,
+    );
+    expect(exit.disabled).toBe(false);
+    expect(pill.disabled).toBe(false);
+    await mounted.triggerPollTick();
+    expect(mounted.api.gatewayMode.getState).toHaveBeenCalledTimes(2);
+    expect(mounted.api.airgap.getState).toHaveBeenCalledTimes(2);
+    await exit.dispatch("click");
+    expect(mounted.api.gatewayMode.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { appMode: "full", phase: "full" },
+    {
+      appMode: "gateway",
+      phase: "entering_gateway",
+      installKind: "standalone",
+    },
+  ])(
+    "recovers from $phase if the final gateway notification is missed",
+    async (initial) => {
+      const mounted = await mountGatewayConsoleScript({
+        gatewayModeGetState: vi
+          .fn()
+          .mockResolvedValueOnce(initial)
+          .mockResolvedValue({
+            appMode: "gateway",
+            installKind: "standalone",
+            phase: "gateway",
+          }),
+      });
+      const exit = mounted.byId.get("btn-return-full")!;
+      expect(exit.disabled).toBe(true);
+      await mounted.triggerPollTick();
+      expect(exit.disabled).toBe(false);
+      expect(mounted.byId.get("btn-return-full-label")!.textContent).toBe(
+        "Set up full LingerX",
+      );
+      await mounted.triggerPollTick();
+      expect(mounted.api.gatewayMode.getState).toHaveBeenCalledTimes(2);
+      expect(mounted.api.airgap.getState).toHaveBeenCalledTimes(1);
+      expect(mounted.api.gatewayMode.exit).not.toHaveBeenCalled();
+    },
+  );
+
   it("waits for a real gateway status before offering Start or Stop", async () => {
     let resolveStatus!: (value: unknown) => void;
     const status = new Promise((resolve) => {

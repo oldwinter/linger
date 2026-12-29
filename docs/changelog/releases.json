@@ -2,6 +2,28 @@
   "schema": 1,
   "releases": [
     {
+      "version": "0.16.4",
+      "publishedAt": "2026-12-29",
+      "zh": {
+        "headline": "打开网关时，直接看到适合当前模式的操作",
+        "summary": "独立网关会在确认运行模式后显示“设置完整版 LingerX”，不再先闪过“返回完整版”。",
+        "highlights": [],
+        "fixes": [
+          "网关确认纯本地模式的开关状态后，才允许切换。读取失败时会自动重试。",
+          "内存用量和模式信息更新时，顶栏按钮保持在原位。"
+        ]
+      },
+      "en": {
+        "headline": "Gateway controls now wait for your settings",
+        "summary": "The standalone gateway shows “Set up full LingerX” once it confirms your mode. It no longer briefly offers to return to a workspace you haven't set up.",
+        "highlights": [],
+        "fixes": [
+          "The Air-Gapped switch becomes available once the gateway knows its current state. If the check fails, the gateway retries automatically.",
+          "Toolbar buttons stay in place as memory usage and mode information load."
+        ]
+      }
+    },
+    {
       "version": "0.16.3",
       "publishedAt": "2026-12-29",
       "zh": {
