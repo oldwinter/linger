@@ -1,8 +1,16 @@
-import type { SpawnSyncReturns, spawnSync } from "node:child_process";
+import {
+  spawn,
+  type SpawnSyncReturns,
+  type spawnSync,
+} from "node:child_process";
 import { EventEmitter } from "node:events";
+import { existsSync, writeFileSync, type RmOptions } from "node:fs";
 import type { Server } from "node:net";
+import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
+
+import { tempDirectory } from "./test-support.js";
 
 import {
   isIpv6RestrictedError,
@@ -291,18 +299,22 @@ describe("test-python-helper", () => {
 });
 
 describe("updater-staged-bundle Windows retry helpers", () => {
-  it("rethrows permanent EIO on archive removal while retrying transient Windows locks", async () => {
+  it("disables inner rm retries, fails closed on EIO, ignores ENOENT, and uses one bounded retry loop", async () => {
     const eioRemove = vi.fn(async () => {
       throw errnoError("EIO: i/o error", "EIO");
     });
     await expect(
       removeArchiveAfterExtract(
         "/tmp/pkg.tar.gz",
-        { force: true },
+        { force: true, maxRetries: 10, retryDelay: 200 },
         { platform: "win32", remove: eioRemove, sleep: async () => {} },
       ),
     ).rejects.toMatchObject({ code: "EIO" });
     expect(eioRemove).toHaveBeenCalledTimes(1);
+    expect(eioRemove).toHaveBeenCalledWith(
+      "/tmp/pkg.tar.gz",
+      expect.objectContaining({ force: true, maxRetries: 0, retryDelay: 0 }),
+    );
 
     const enoentRemove = vi.fn(async () => {
       throw errnoError("ENOENT", "ENOENT");
@@ -310,7 +322,7 @@ describe("updater-staged-bundle Windows retry helpers", () => {
     await expect(
       removeArchiveAfterExtract(
         "/tmp/missing.tar.gz",
-        { force: true },
+        { force: true, maxRetries: 10, retryDelay: 200 },
         { platform: "win32", remove: enoentRemove, sleep: async () => {} },
       ),
     ).resolves.toBeUndefined();
@@ -329,7 +341,97 @@ describe("updater-staged-bundle Windows retry helpers", () => {
       ),
     ).resolves.toBeUndefined();
     expect(transientRemove).toHaveBeenCalledTimes(3);
+
+    const persistentRemove = vi.fn(
+      async (_target: string, _opts: RmOptions) => {
+        throw errnoError("EBUSY: resource busy", "EBUSY");
+      },
+    );
+    await expect(
+      removeArchiveAfterExtract(
+        "/tmp/locked.tar.gz",
+        { force: true, maxRetries: 10, retryDelay: 200 },
+        { platform: "win32", remove: persistentRemove, sleep: async () => {} },
+      ),
+    ).rejects.toMatchObject({ code: "EBUSY" });
+    expect(persistentRemove).toHaveBeenCalledTimes(10);
+    for (const [, opts] of persistentRemove.mock.calls) {
+      expect(opts).toMatchObject({ force: true, maxRetries: 0, retryDelay: 0 });
+    }
   });
+
+  it.runIf(process.platform === "win32")(
+    "fails promptly on persistent Windows exclusive lock and succeeds on 350ms transient lock",
+    async () => {
+      const py = resolveRunnablePython3();
+      const dir = tempDirectory();
+      const holdLock = async (filePath: string, holdSeconds: number) => {
+        const child = spawn(
+          py.command,
+          [
+            ...py.prefixArgs,
+            "-u",
+            "-c",
+            'import sys, time; fp = open(sys.argv[1], "r+b"); print("LOCKED", flush=True); time.sleep(float(sys.argv[2])); fp.close()',
+            filePath,
+            String(holdSeconds),
+          ],
+          { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+        );
+        await new Promise<void>((resolve, reject) => {
+          child.once("error", reject);
+          child.stdout.once("data", () => resolve());
+        });
+        return child;
+      };
+
+      const stopLocker = async (child: ReturnType<typeof spawn>) => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const exited = new Promise<void>((resolve) =>
+          child.once("exit", () => resolve()),
+        );
+        child.kill();
+        await exited;
+      };
+
+      // 1. Persistent exclusive lock fails closed with EBUSY within one bounded loop (~0.9-1.5s, never 112s).
+      const lockedFile = path.join(dir, "persistent.tar.gz");
+      writeFileSync(lockedFile, "locked");
+      const persistentLocker = await holdLock(lockedFile, 10);
+      try {
+        const startedAt = Date.now();
+        await expect(
+          removeArchiveAfterExtract(lockedFile, {
+            force: true,
+            maxRetries: 10,
+            retryDelay: 200,
+          }),
+        ).rejects.toMatchObject({ code: "EBUSY" });
+        const elapsedMs = Date.now() - startedAt;
+        expect(elapsedMs).toBeLessThan(3_500);
+        expect(existsSync(lockedFile)).toBe(true);
+      } finally {
+        await stopLocker(persistentLocker);
+      }
+
+      // 2. Short transient lock (350ms) retries cleanly and removes the archive.
+      const transientFile = path.join(dir, "transient.tar.gz");
+      writeFileSync(transientFile, "transient");
+      const transientLocker = await holdLock(transientFile, 0.35);
+      try {
+        await expect(
+          removeArchiveAfterExtract(transientFile, {
+            force: true,
+            maxRetries: 10,
+            retryDelay: 200,
+          }),
+        ).resolves.toBeUndefined();
+        expect(existsSync(transientFile)).toBe(false);
+      } finally {
+        await stopLocker(transientLocker);
+      }
+    },
+  );
 
   it("retries transient EBUSY/EPERM on Windows swap rename while failing immediately on EACCES", async () => {
     let calls = 0;

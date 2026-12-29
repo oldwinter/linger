@@ -494,9 +494,11 @@ export async function renameSwapEntry(
 }
 
 /**
- * Removes an extracted archive file after unpacking. Retries transient Windows
- * host lock errors (`EBUSY`/`EPERM`), ignores `ENOENT`, and rethrows every
- * permanent error (such as `EIO`) so extraction fails closed.
+ * Removes an extracted archive file after unpacking using one single bounded
+ * retry loop on Windows (`EBUSY`/`EPERM`). Disables inner `fs.rm` retries
+ * (`maxRetries: 0`) so caller-supplied Windows `rmOptions` never multiply with
+ * the outer loop, ignores `ENOENT`, and rethrows permanent errors (`EIO`)
+ * immediately so extraction fails closed.
  */
 export async function removeArchiveAfterExtract(
   filePath: string,
@@ -514,7 +516,12 @@ export async function removeArchiveAfterExtract(
   const sleep =
     options?.sleep ??
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const effectiveOptions: RmOptions = { force: true, ...rmOptions };
+  const effectiveOptions: RmOptions = {
+    ...rmOptions,
+    force: true,
+    maxRetries: 0,
+    retryDelay: 0,
+  };
   for (let attempt = 1; ; attempt++) {
     try {
       await remove(filePath, effectiveOptions);
