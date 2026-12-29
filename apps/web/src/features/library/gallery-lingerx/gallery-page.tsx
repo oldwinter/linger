@@ -208,7 +208,33 @@ interface DataRouterLocationLike {
       readonly search: string;
       readonly state: unknown;
     };
+    readonly navigation: {
+      readonly historyAction?: string;
+      readonly location?: {
+        readonly hash: string;
+        readonly pathname: string;
+        readonly search: string;
+      };
+      readonly state: string;
+    };
   };
+}
+
+function hasPendingUnrelatedNavigation(
+  liveRouter: DataRouterLocationLike | null | undefined,
+  renderedLocation: {
+    readonly hash: string;
+    readonly pathname: string;
+    readonly search: string;
+  },
+): boolean {
+  if (!liveRouter) return false;
+  const nav = liveRouter.state.navigation;
+  if (nav.state === "idle" || !nav.location) return false;
+  return (
+    nav.location.pathname !== renderedLocation.pathname ||
+    nav.historyAction === "POP"
+  );
 }
 
 function isLiveSelfStampOfCurrentLocation(
@@ -365,6 +391,15 @@ function ensureRouterFallbackCleanupSubscription(
         readonly pathname: string;
         readonly search: string;
       };
+      readonly navigation: {
+        readonly historyAction?: string;
+        readonly location?: {
+          readonly hash: string;
+          readonly pathname: string;
+          readonly search: string;
+        };
+        readonly state: string;
+      };
     };
     readonly subscribe: (
       fn: (state: {
@@ -374,6 +409,15 @@ function ensureRouterFallbackCleanupSubscription(
           readonly key: string;
           readonly pathname: string;
           readonly search: string;
+        };
+        readonly navigation: {
+          readonly historyAction?: string;
+          readonly location?: {
+            readonly hash: string;
+            readonly pathname: string;
+            readonly search: string;
+          };
+          readonly state: string;
         };
       }) => void,
     ) => () => void;
@@ -390,6 +434,29 @@ function ensureRouterFallbackCleanupSubscription(
     pathname: router.state.location.pathname,
     search: router.state.location.search,
   };
+  const isPopOrAmbiguousShift = (
+    nav: {
+      readonly historyAction?: string;
+      readonly location?: {
+        readonly hash: string;
+        readonly pathname: string;
+        readonly search: string;
+      };
+      readonly state: string;
+    },
+    committed: RouterCommittedLocationSnapshot,
+  ): boolean =>
+    nav.state !== "idle" &&
+    (nav.historyAction === "POP" ||
+      (nav.historyAction === undefined &&
+        nav.location !== undefined &&
+        (nav.location.pathname !== committed.pathname ||
+          nav.location.search !== committed.search ||
+          nav.location.hash !== committed.hash)));
+  let historyPositionDiverged = isPopOrAmbiguousShift(
+    router.state.navigation,
+    lastCommitted,
+  );
   router.subscribe((nextState) => {
     const nextLoc = nextState.location;
     const prev = lastCommitted;
@@ -399,9 +466,12 @@ function ensureRouterFallbackCleanupSubscription(
       nextLoc.search !== prev.search ||
       nextLoc.hash !== prev.hash;
     if (!locationChanged) {
+      if (isPopOrAmbiguousShift(nextState.navigation, prev)) {
+        historyPositionDiverged = true;
+      }
       return;
     }
-    if (nextState.historyAction === "REPLACE") {
+    if (nextState.historyAction === "REPLACE" && !historyPositionDiverged) {
       const prevEntryKey = buildFallbackOwnershipEntryKey(
         prev.key,
         prev.pathname,
@@ -415,6 +485,7 @@ function ensureRouterFallbackCleanupSubscription(
         map?.delete(prevEntryKey);
       }
     }
+    historyPositionDiverged = false;
     lastCommitted = {
       hash: nextLoc.hash,
       key: nextLoc.key,
@@ -542,8 +613,66 @@ export function LibraryGalleryView({
 }: {
   readonly tenantId: string;
 }) {
-  const t = useT();
   const [instanceToken] = useState(() => ({}));
+  const [, bumpSupersededCheck] = useState(0);
+  const dataRouterContext = useContext(UNSAFE_DataRouterContext);
+  const location = useLocation();
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
+  const accountId = identityQuery.data?.account.id;
+  const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
+  const rawLiveRouter = dataRouterContext?.router ?? null;
+  const [syncedRouter, setSyncedRouter] = useState<object | null>(() =>
+    rawLiveRouter !== null &&
+    !isLiveRouterLocationSuperseded(rawLiveRouter, location, instanceToken)
+      ? rawLiveRouter
+      : null,
+  );
+  if (
+    rawLiveRouter !== syncedRouter &&
+    rawLiveRouter !== null &&
+    !isLiveRouterLocationSuperseded(rawLiveRouter, location, instanceToken)
+  ) {
+    setSyncedRouter(rawLiveRouter);
+  }
+  const liveRouter = rawLiveRouter === syncedRouter ? rawLiveRouter : null;
+  const handleSupersededInteraction = useCallback(() => {
+    bumpSupersededCheck((tick) => tick + 1);
+  }, []);
+
+  if (isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)) {
+    return null;
+  }
+
+  return (
+    <LibraryGalleryViewContent
+      accountId={accountId}
+      authScopeKey={authScopeKey}
+      instanceToken={instanceToken}
+      liveRouter={liveRouter}
+      onSupersededInteraction={handleSupersededInteraction}
+      tenantId={tenantId}
+    />
+  );
+}
+
+function useLibraryGalleryController({
+  accountId,
+  authScopeKey,
+  instanceToken,
+  liveRouter,
+  onSupersededInteraction,
+  tenantId,
+}: {
+  readonly accountId: string | undefined;
+  readonly authScopeKey: string;
+  readonly instanceToken: object;
+  readonly liveRouter: DataRouterLocationLike | null;
+  readonly onSupersededInteraction: () => void;
+  readonly tenantId: string;
+}) {
+  const t = useT();
   const dataRouterContext = useContext(UNSAFE_DataRouterContext);
   const navigationContext = useContext(UNSAFE_NavigationContext);
   const location = useLocation();
@@ -557,9 +686,6 @@ export function LibraryGalleryView({
   const activeWindow =
     dataRouterContext?.router.window ??
     (typeof window !== "undefined" ? window : undefined);
-  const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
-  const accountId = identityQuery.data?.account.id;
-  const authScopeKey = useGalleryAuthScope(queryClient, tenantId);
   const clientId = getObjectIdentity(client);
   const queryClientId = getQueryClientInstanceId(queryClient);
   const sessionKey = `${authScopeKey}::c${clientId}::q${queryClientId}`;
@@ -603,7 +729,6 @@ export function LibraryGalleryView({
     rawStateOwner.query === canonicalUrlQuery
       ? rawStateOwner
       : null;
-  const liveRouter = dataRouterContext?.router ?? null;
   const isLiveSelfStampMatch = isLiveSelfStampOfCurrentLocation(
     liveRouter,
     location,
@@ -613,6 +738,10 @@ export function LibraryGalleryView({
     liveRouter,
     location,
     instanceToken,
+  );
+  const isPendingUnrelatedNavigation = hasPendingUnrelatedNavigation(
+    liveRouter,
+    location,
   );
   const liveSelfStampOwner =
     canonicalUrlQuery && isLiveSelfStampMatch && liveRouter !== null
@@ -901,10 +1030,15 @@ export function LibraryGalleryView({
   const updateUrlState = useCallback(
     (patch: Partial<GalleryUrlState>) => {
       if (isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)) {
+        onSupersededInteraction();
         return;
       }
+      const effectivePatch: Partial<GalleryUrlState> =
+        isForeignUrlQuery && patch.query === undefined
+          ? { ...patch, query: "" }
+          : patch;
       const currentUrl = parseGalleryUrlState(searchParams);
-      const nextUrl: GalleryUrlState = { ...currentUrl, ...patch };
+      const nextUrl: GalleryUrlState = { ...currentUrl, ...effectivePatch };
       const canonicalParams = buildGallerySearchParams(searchParams, nextUrl);
       const canonicalQuery = canonicalizeGallerySearchOwnerQuery(
         parseGalleryUrlState(canonicalParams).query,
@@ -921,7 +1055,7 @@ export function LibraryGalleryView({
       setSearchParams(
         (previous) => {
           const current = parseGalleryUrlState(previous);
-          const next: GalleryUrlState = { ...current, ...patch };
+          const next: GalleryUrlState = { ...current, ...effectivePatch };
           const updated = buildGallerySearchParams(previous, next);
           return updated.toString() === previous.toString()
             ? previous
@@ -933,8 +1067,10 @@ export function LibraryGalleryView({
     [
       authScopeKey,
       instanceToken,
+      isForeignUrlQuery,
       liveRouter,
       location,
+      onSupersededInteraction,
       queryClientId,
       searchParams,
       setSearchParams,
@@ -1031,6 +1167,8 @@ export function LibraryGalleryView({
   useLayoutEffect(() => {
     if (
       isLiveRouterLocationSuperseded(liveRouter, location) ||
+      isPendingUnrelatedNavigation ||
+      hasPendingUnrelatedNavigation(liveRouter, location) ||
       fallbackOwnerMap === null ||
       stampOwnerAuthScopeKey === null ||
       stampOwnerClientInstanceId === null ||
@@ -1100,6 +1238,7 @@ export function LibraryGalleryView({
     activeWindow,
     fallbackOwnerMap,
     instanceToken,
+    isPendingUnrelatedNavigation,
     liveRouter,
     location,
     navigate,
@@ -1118,7 +1257,9 @@ export function LibraryGalleryView({
   useLayoutEffect(() => {
     if (
       isForeignUrlQuery &&
-      !isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)
+      !isLiveRouterLocationSuperseded(liveRouter, location, instanceToken) &&
+      !isPendingUnrelatedNavigation &&
+      !hasPendingUnrelatedNavigation(liveRouter, location)
     ) {
       if (fallbackOwnerMap !== null) {
         pendingForeignSearchClears.set(instanceToken, {
@@ -1146,6 +1287,7 @@ export function LibraryGalleryView({
     fallbackOwnerMap,
     instanceToken,
     isForeignUrlQuery,
+    isPendingUnrelatedNavigation,
     liveRouter,
     location,
     navigationIdentity,
@@ -1156,7 +1298,7 @@ export function LibraryGalleryView({
   // Schedule debounced search updates declaratively so a pending draft typed
   // before cold /v0/me hydration cleanly reschedules after first hydration.
   useEffect(() => {
-    if (isSupersededLocation) {
+    if (isSupersededLocation || isPendingUnrelatedNavigation) {
       return;
     }
     const canonicalDraftQuery =
@@ -1166,9 +1308,15 @@ export function LibraryGalleryView({
     }
     clearPendingSearchTimer();
     const scheduledScopeEpoch = scopeEpochRef.current;
+    const scheduledLocation = {
+      hash: location.hash,
+      pathname: location.pathname,
+      search: location.search,
+    };
     searchDebounceTimerRef.current = window.setTimeout(() => {
       searchDebounceTimerRef.current = null;
       if (scopeEpochRef.current !== scheduledScopeEpoch) return;
+      if (hasPendingUnrelatedNavigation(liveRouter, scheduledLocation)) return;
       latestUpdateUrlStateRef.current({ query: canonicalDraftQuery });
     }, SEARCH_DEBOUNCE_MS);
     return () => {
@@ -1178,7 +1326,12 @@ export function LibraryGalleryView({
     authScopeKey,
     clearPendingSearchTimer,
     effectiveUrlQuery,
+    isPendingUnrelatedNavigation,
     isSupersededLocation,
+    liveRouter,
+    location.hash,
+    location.pathname,
+    location.search,
     navigationIdentity,
     searchDraft,
     sessionKey,
@@ -1186,6 +1339,10 @@ export function LibraryGalleryView({
 
   const handleSearchChange = useCallback(
     (nextValue: string) => {
+      if (isLiveRouterLocationSuperseded(liveRouter, location, instanceToken)) {
+        onSupersededInteraction();
+        return;
+      }
       setSearchDraftState({
         authScopeKey,
         clientId,
@@ -1195,7 +1352,17 @@ export function LibraryGalleryView({
         value: nextValue,
       });
     },
-    [authScopeKey, clientId, navigationIdentity, queryClientId, tenantId],
+    [
+      authScopeKey,
+      clientId,
+      instanceToken,
+      liveRouter,
+      location,
+      navigationIdentity,
+      onSupersededInteraction,
+      queryClientId,
+      tenantId,
+    ],
   );
 
   const handleClearSearch = useCallback(() => {
@@ -1819,130 +1986,240 @@ export function LibraryGalleryView({
     updateUrlState,
   ]);
 
-  const hasActiveFilters = Boolean(roomId || urlQuery);
+  const hasActiveFilters = Boolean(roomId || effectiveUrlQuery);
   const showHiddenToggle = hiddenCount > 0 || hiddenOnly || isHiddenCountStale;
 
+  return {
+    clearDialogOpen,
+    handleAnnotateSubmit,
+    handleClearSearch,
+    handleConfirmClear,
+    handleHideItem,
+    handleJumpToConversation,
+    handleLoadMore,
+    handleResetFilters,
+    handleRestoreAll,
+    handleRestoreItem,
+    handleSearchChange,
+    handleToggleHiddenView,
+    hasActiveFilters,
+    hiddenCount,
+    hiddenOnly,
+    isCurrentSessionClearing,
+    isHiddenCountStale,
+    isRefreshError,
+    isRestoringAll,
+    items,
+    lightboxIndex,
+    origin,
+    query,
+    restoreError,
+    restoringVersionIds,
+    roomId,
+    rooms,
+    searchDraft,
+    setClearDialogOpen,
+    setLightboxVersionId,
+    setRestoreError,
+    showHiddenToggle,
+    t,
+    totalCount,
+    updateUrlState,
+  };
+}
+
+type LibraryGalleryController = ReturnType<typeof useLibraryGalleryController>;
+
+function LibraryGalleryDialogs({
+  accountId,
+  controller,
+}: {
+  readonly accountId: string | undefined;
+  readonly controller: LibraryGalleryController;
+}) {
+  const {
+    clearDialogOpen,
+    handleAnnotateSubmit,
+    handleConfirmClear,
+    handleHideItem,
+    handleJumpToConversation,
+    handleLoadMore,
+    handleRestoreItem,
+    hiddenOnly,
+    isCurrentSessionClearing,
+    isRefreshError,
+    items,
+    lightboxIndex,
+    query,
+    setClearDialogOpen,
+    setLightboxVersionId,
+    t,
+    totalCount,
+  } = controller;
+
   return (
-    <section
-      aria-label={t(m.sidebarLabel)}
-      className="flex flex-col gap-5"
-      data-testid="library-gallery-view"
+    <>
+      {lightboxIndex >= 0 ? (
+        <GalleryLightbox
+          activeIndex={lightboxIndex}
+          canAnnotate={Boolean(accountId)}
+          hasMore={Boolean(query.hasNextPage)}
+          isFetchNextPageError={query.isFetchNextPageError || isRefreshError}
+          items={items}
+          mode={hiddenOnly ? "hidden" : "visible"}
+          onAnnotateSubmit={handleAnnotateSubmit}
+          onClose={() => setLightboxVersionId(null)}
+          onHideItem={handleHideItem}
+          onJumpToConversation={handleJumpToConversation}
+          onLoadMore={handleLoadMore}
+          onRestoreItem={handleRestoreItem}
+          onSelectIndex={(idx) => {
+            const target = items[idx];
+            if (target) setLightboxVersionId(target.document_version_id);
+          }}
+          revocationEpoch={query.dataUpdatedAt}
+          totalCount={totalCount}
+        />
+      ) : null}
+
+      {clearDialogOpen ? (
+        <ConfirmDialog
+          confirmLabel={t(m.clearGalleryConfirmAction)}
+          confirmTone="danger"
+          description={t(m.clearGalleryConfirmBody)}
+          onCancel={() => setClearDialogOpen(false)}
+          onConfirm={() => {
+            void handleConfirmClear();
+          }}
+          pending={isCurrentSessionClearing}
+          title={t(m.clearGalleryConfirmTitle)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function LibraryGalleryFilterBar({
+  controller,
+}: {
+  readonly controller: LibraryGalleryController;
+}) {
+  const {
+    handleClearSearch,
+    handleRestoreAll,
+    handleSearchChange,
+    handleToggleHiddenView,
+    hiddenCount,
+    hiddenOnly,
+    isCurrentSessionClearing,
+    isHiddenCountStale,
+    isRestoringAll,
+    origin,
+    query,
+    roomId,
+    rooms,
+    searchDraft,
+    setClearDialogOpen,
+    setLightboxVersionId,
+    showHiddenToggle,
+    t,
+    totalCount,
+    updateUrlState,
+  } = controller;
+
+  return (
+    <div
+      aria-label={t(m.filterLabel)}
+      className="flex flex-wrap items-center justify-between gap-2.5"
+      role="region"
     >
-      {/* Filter bar */}
-      <div
-        aria-label={t(m.filterLabel)}
-        className="flex flex-wrap items-center justify-between gap-2.5"
-        role="region"
-      >
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <SegmentedTabs<"generated" | "all">
-            items={[
-              { id: "generated", label: t(m.originGenerated) },
-              { id: "all", label: t(m.originAll) },
-            ]}
-            label={t(m.originFilterLabel)}
-            onChange={(nextOrigin) => {
-              setLightboxVersionId(null);
-              updateUrlState({ origin: nextOrigin });
-            }}
-            value={origin}
-          />
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <SegmentedTabs<"generated" | "all">
+          items={[
+            { id: "generated", label: t(m.originGenerated) },
+            { id: "all", label: t(m.originAll) },
+          ]}
+          label={t(m.originFilterLabel)}
+          onChange={(nextOrigin) => {
+            setLightboxVersionId(null);
+            updateUrlState({ origin: nextOrigin });
+          }}
+          value={origin}
+        />
 
-          <Select
-            aria-label={t(m.filterByConversation)}
-            className="max-w-[220px]"
-            onValueChange={(nextValue) => {
-              setLightboxVersionId(null);
-              updateUrlState({
-                roomId: nextValue === ALL_ROOMS_VALUE ? "" : nextValue,
-              });
-            }}
-            placeholder={t(m.allConversations)}
-            value={roomId || ALL_ROOMS_VALUE}
-            variant="pill"
-          >
-            <SelectItem value={ALL_ROOMS_VALUE}>
-              {t(m.allConversations)}
+        <Select
+          aria-label={t(m.filterByConversation)}
+          className="max-w-[220px]"
+          onValueChange={(nextValue) => {
+            setLightboxVersionId(null);
+            updateUrlState({
+              roomId: nextValue === ALL_ROOMS_VALUE ? "" : nextValue,
+            });
+          }}
+          placeholder={t(m.allConversations)}
+          value={roomId || ALL_ROOMS_VALUE}
+          variant="pill"
+        >
+          <SelectItem value={ALL_ROOMS_VALUE}>
+            {t(m.allConversations)}
+          </SelectItem>
+          {rooms.map((room) => (
+            <SelectItem key={room.id} value={room.id}>
+              {`${room.name} (${room.image_count})`}
             </SelectItem>
-            {rooms.map((room) => (
-              <SelectItem key={room.id} value={room.id}>
-                {`${room.name} (${room.image_count})`}
-              </SelectItem>
-            ))}
-          </Select>
+          ))}
+        </Select>
 
-          <div className="relative flex min-w-[180px] flex-1 items-center sm:w-56 sm:flex-initial">
-            <Icon
-              className="pointer-events-none absolute left-2.5 text-muted-foreground"
-              icon={Search01Icon}
-              size={14}
-            />
-            <input
-              aria-label={t(m.searchLabel)}
-              className="h-8 w-full rounded-lg border border-border bg-card pr-7 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
-              data-testid="gallery-search-input"
-              onChange={(event) => handleSearchChange(event.target.value)}
-              placeholder={t(m.searchPlaceholder)}
-              role="searchbox"
-              type="text"
-              value={searchDraft}
-            />
-            {searchDraft ? (
-              <button
-                aria-label={t(m.clearSearch)}
-                className="absolute right-1.5 inline-flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-                onClick={handleClearSearch}
-                type="button"
-              >
-                <Icon icon={Cancel01Icon} size={12} />
-              </button>
-            ) : null}
-          </div>
-        </div>
-
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {showHiddenToggle ? (
-            <Button
-              aria-pressed={hiddenOnly}
-              data-testid="gallery-hidden-toggle"
-              onClick={handleToggleHiddenView}
-              size="compact"
-              tone={hiddenOnly ? "secondary" : "subtle"}
+        <div className="relative flex min-w-[180px] flex-1 items-center sm:w-56 sm:flex-initial">
+          <Icon
+            className="pointer-events-none absolute left-2.5 text-muted-foreground"
+            icon={Search01Icon}
+            size={14}
+          />
+          <input
+            aria-label={t(m.searchLabel)}
+            className="h-8 w-full rounded-lg border border-border bg-card pr-7 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:border-ring focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30"
+            data-testid="gallery-search-input"
+            onChange={(event) => handleSearchChange(event.target.value)}
+            placeholder={t(m.searchPlaceholder)}
+            role="searchbox"
+            type="text"
+            value={searchDraft}
+          />
+          {searchDraft ? (
+            <button
+              aria-label={t(m.clearSearch)}
+              className="absolute right-1.5 inline-flex size-5 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={handleClearSearch}
               type="button"
             >
-              <Icon icon={EyeOffIcon} size={13} />
-              <span className="tabular-nums">
-                {hiddenCount > 0 && !isHiddenCountStale
-                  ? t(m.hiddenToggleWithCount, { count: hiddenCount })
-                  : t(m.hiddenToggle)}
-              </span>
-            </Button>
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
           ) : null}
+        </div>
+      </div>
 
-          {hiddenOnly ? (
-            query.isSuccess && (totalCount > 0 || hiddenCount > 0) ? (
-              <>
-                <span
-                  className="text-xs text-muted-foreground tabular-nums"
-                  data-testid="gallery-total-count"
-                >
-                  {t(m.imageCount, { count: totalCount })}
-                </span>
-                <Button
-                  data-testid="gallery-restore-all-button"
-                  disabled={isRestoringAll}
-                  loading={isRestoringAll}
-                  onClick={handleRestoreAll}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  <Icon icon={RotateLeft01Icon} size={13} />
-                  <span>{t(m.restoreAll)}</span>
-                </Button>
-              </>
-            ) : null
-          ) : query.isSuccess && totalCount > 0 ? (
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {showHiddenToggle ? (
+          <Button
+            aria-pressed={hiddenOnly}
+            data-testid="gallery-hidden-toggle"
+            onClick={handleToggleHiddenView}
+            size="compact"
+            tone={hiddenOnly ? "secondary" : "subtle"}
+            type="button"
+          >
+            <Icon icon={EyeOffIcon} size={13} />
+            <span className="tabular-nums">
+              {hiddenCount > 0 && !isHiddenCountStale
+                ? t(m.hiddenToggleWithCount, { count: hiddenCount })
+                : t(m.hiddenToggle)}
+            </span>
+          </Button>
+        ) : null}
+
+        {hiddenOnly ? (
+          query.isSuccess && (totalCount > 0 || hiddenCount > 0) ? (
             <>
               <span
                 className="text-xs text-muted-foreground tabular-nums"
@@ -1951,21 +2228,76 @@ export function LibraryGalleryView({
                 {t(m.imageCount, { count: totalCount })}
               </span>
               <Button
-                data-testid="gallery-clear-button"
-                disabled={isCurrentSessionClearing}
-                loading={isCurrentSessionClearing}
-                onClick={() => setClearDialogOpen(true)}
+                data-testid="gallery-restore-all-button"
+                disabled={isRestoringAll}
+                loading={isRestoringAll}
+                onClick={handleRestoreAll}
                 size="compact"
-                tone="subtle"
+                tone="secondary"
                 type="button"
               >
-                <Icon icon={Delete02Icon} size={13} />
-                <span>{t(m.clearGallery)}</span>
+                <Icon icon={RotateLeft01Icon} size={13} />
+                <span>{t(m.restoreAll)}</span>
               </Button>
             </>
-          ) : null}
-        </div>
+          ) : null
+        ) : query.isSuccess && totalCount > 0 ? (
+          <>
+            <span
+              className="text-xs text-muted-foreground tabular-nums"
+              data-testid="gallery-total-count"
+            >
+              {t(m.imageCount, { count: totalCount })}
+            </span>
+            <Button
+              data-testid="gallery-clear-button"
+              disabled={isCurrentSessionClearing}
+              loading={isCurrentSessionClearing}
+              onClick={() => setClearDialogOpen(true)}
+              size="compact"
+              tone="subtle"
+              type="button"
+            >
+              <Icon icon={Delete02Icon} size={13} />
+              <span>{t(m.clearGallery)}</span>
+            </Button>
+          </>
+        ) : null}
       </div>
+    </div>
+  );
+}
+
+function LibraryGalleryViewContent(
+  props: Parameters<typeof useLibraryGalleryController>[0],
+) {
+  const controller = useLibraryGalleryController(props);
+  const {
+    handleHideItem,
+    handleJumpToConversation,
+    handleLoadMore,
+    handleResetFilters,
+    handleRestoreItem,
+    hasActiveFilters,
+    hiddenOnly,
+    items,
+    origin,
+    query,
+    restoreError,
+    restoringVersionIds,
+    setLightboxVersionId,
+    setRestoreError,
+    t,
+    updateUrlState,
+  } = controller;
+
+  return (
+    <section
+      aria-label={t(m.sidebarLabel)}
+      className="flex flex-col gap-5"
+      data-testid="library-gallery-view"
+    >
+      <LibraryGalleryFilterBar controller={controller} />
 
       {hiddenOnly ? (
         <div
@@ -2137,42 +2469,10 @@ export function LibraryGalleryView({
         />
       )}
 
-      {lightboxIndex >= 0 ? (
-        <GalleryLightbox
-          activeIndex={lightboxIndex}
-          isFetchNextPageError={query.isFetchNextPageError || isRefreshError}
-          canAnnotate={Boolean(accountId)}
-          hasMore={Boolean(query.hasNextPage)}
-          items={items}
-          mode={hiddenOnly ? "hidden" : "visible"}
-          onAnnotateSubmit={handleAnnotateSubmit}
-          onClose={() => setLightboxVersionId(null)}
-          onHideItem={handleHideItem}
-          onJumpToConversation={handleJumpToConversation}
-          onLoadMore={handleLoadMore}
-          onRestoreItem={handleRestoreItem}
-          onSelectIndex={(idx) => {
-            const target = items[idx];
-            if (target) setLightboxVersionId(target.document_version_id);
-          }}
-          revocationEpoch={query.dataUpdatedAt}
-          totalCount={totalCount}
-        />
-      ) : null}
-
-      {clearDialogOpen ? (
-        <ConfirmDialog
-          confirmLabel={t(m.clearGalleryConfirmAction)}
-          confirmTone="danger"
-          description={t(m.clearGalleryConfirmBody)}
-          onCancel={() => setClearDialogOpen(false)}
-          onConfirm={() => {
-            void handleConfirmClear();
-          }}
-          pending={isCurrentSessionClearing}
-          title={t(m.clearGalleryConfirmTitle)}
-        />
-      ) : null}
+      <LibraryGalleryDialogs
+        accountId={props.accountId}
+        controller={controller}
+      />
     </section>
   );
 }
