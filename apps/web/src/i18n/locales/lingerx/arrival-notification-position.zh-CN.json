@@ -3,6 +3,8 @@
     "label": "通知位置",
     "description": "选择 Another Me 新消息提醒在窗口中的显示位置。",
     "topRight": "右上角",
-    "bottomBanner": "底部横幅"
+    "bottomBanner": "底部横幅",
+    "moreArrivals": "还有 {count} 条提醒",
+    "collapseArrivals": "收起提醒"
   }
 }

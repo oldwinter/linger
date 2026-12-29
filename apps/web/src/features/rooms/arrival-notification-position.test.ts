@@ -2,6 +2,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { clearLocalAuthenticatedStorage } from "@/features/auth/local-authenticated-state";
 import {
   ACCOUNT_PREFERENCE_KEY_PREFIXES,
   clearAccountPreferenceKeys,
@@ -106,15 +107,21 @@ describe("arrival-notification-position preference", () => {
     expect(result.current).toBe("top-right");
   });
 
-  it("falls back to in-memory storage when localStorage throws", () => {
+  it("falls back to in-memory storage when localStorage throws and resets to default on sign-out for the same account", () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("blocked", "SecurityError");
     });
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new DOMException("blocked", "SecurityError");
     });
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new DOMException("blocked", "SecurityError");
+    });
+    vi.spyOn(Storage.prototype, "key").mockImplementation(() => {
+      throw new DOMException("blocked", "SecurityError");
+    });
 
-    const { result } = renderHook(() =>
+    const { result, unmount } = renderHook(() =>
       useArrivalNotificationPosition("account-blocked"),
     );
     expect(result.current).toBe("top-right");
@@ -123,5 +130,33 @@ describe("arrival-notification-position preference", () => {
       writeArrivalNotificationPosition("account-blocked", "bottom");
     });
     expect(result.current).toBe("bottom");
+    expect(readArrivalNotificationPosition("account-blocked")).toBe("bottom");
+
+    // Sign-out preference cleanup must clear the in-memory fallback too.
+    act(() => {
+      clearAccountPreferenceKeys();
+    });
+    expect(result.current).toBe("top-right");
+    expect(readArrivalNotificationPosition("account-blocked")).toBe(
+      "top-right",
+    );
+
+    // Also verify full clearLocalAuthenticatedStorage() sign-out path when the
+    // same account signs back in.
+    act(() => {
+      writeArrivalNotificationPosition("account-blocked", "bottom");
+    });
+    expect(result.current).toBe("bottom");
+    unmount();
+
+    clearLocalAuthenticatedStorage();
+    const relogin = renderHook(() =>
+      useArrivalNotificationPosition("account-blocked"),
+    );
+    expect(relogin.result.current).toBe("top-right");
+    expect(readArrivalNotificationPosition("account-blocked")).toBe(
+      "top-right",
+    );
+    relogin.unmount();
   });
 });

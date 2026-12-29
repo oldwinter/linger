@@ -325,6 +325,7 @@ function RoomShellReady({
     agentActorId: anotherMe?.agent_actor_id,
     anotherMeRoomId,
     rooms: roomsQuery.data?.items,
+    tenantId,
   });
   const arrivalNotificationPosition = useArrivalNotificationPosition(
     identity.account.id,
@@ -563,19 +564,33 @@ function RoomShellReady({
               anotherMeActorId={anotherMe?.agent_actor_id}
               anotherMeRoomId={anotherMe?.room_id}
               arrivalBanner={
-                arrived.arrivals.length > 0 && anotherMeRoomId ? (
-                  <Suspense fallback={null}>
-                    <AnotherMeArrivedBanner
-                      arrivals={arrived.arrivals}
-                      onDismiss={arrived.dismiss}
-                      onDismissAll={arrived.dismissAll}
-                      onOpen={(item) =>
-                        openRoom(anotherMeRoomId, item.messageId)
-                      }
-                      position={arrivalNotificationPosition}
-                    />
-                  </Suspense>
-                ) : null
+                <>
+                  {arrived.arrivals.length > 0 && anotherMeRoomId ? (
+                    <Suspense fallback={null}>
+                      <AnotherMeArrivedBanner
+                        announceLive={false}
+                        arrivals={arrived.arrivals}
+                        onDismiss={arrived.dismiss}
+                        onDismissAll={arrived.dismissAll}
+                        onOpen={(item) =>
+                          openRoom(anotherMeRoomId, item.messageId)
+                        }
+                        position={arrivalNotificationPosition}
+                      />
+                    </Suspense>
+                  ) : null}
+                  <div
+                    aria-atomic="true"
+                    aria-live="polite"
+                    className="sr-only"
+                    data-testid="another-me-arrived-live-region"
+                    role="status"
+                  >
+                    {arrived.arrival
+                      ? `${arrived.arrival.name}: ${arrived.arrival.text}`
+                      : ""}
+                  </div>
+                </>
               }
               tenantId={tenantId}
             />

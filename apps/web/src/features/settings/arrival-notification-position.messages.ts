@@ -8,5 +8,7 @@ export const arrivalNotificationPositionMessages = defineMessages(
       "Choose where new message alerts from Another Me appear inside the window.",
     topRight: "Top right",
     bottomBanner: "Bottom banner",
+    moreArrivals: "+{count} more",
+    collapseArrivals: "Show fewer",
   },
 );

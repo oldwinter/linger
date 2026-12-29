@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import {
   ACCOUNT_PREFERENCE_KEY_PREFIXES,
   notifyPreferenceChange,
+  registerAccountPreferenceCleaner,
   subscribePreferenceChange,
 } from "@/lib/local-preference-keys";
 import { createPreferenceStorage } from "@/lib/preference-storage";
@@ -72,6 +73,10 @@ export function clearArrivalNotificationPositions(): void {
   storage.clear(STORAGE_PREFIX);
   notifyPreferenceChange(POSITION_CHANGED_EVENT);
 }
+
+registerAccountPreferenceCleaner(() => {
+  clearArrivalNotificationPositions();
+});
 
 export function subscribeArrivalNotificationPosition(
   listener: () => void,

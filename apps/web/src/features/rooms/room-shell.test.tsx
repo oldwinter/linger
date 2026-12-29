@@ -974,8 +974,17 @@ describe("Room shell mention notifications", () => {
       });
     };
 
+    const liveRegion = screen.getByTestId("another-me-arrived-live-region");
+    expect(liveRegion).toHaveAttribute("aria-live", "polite");
+    expect(liveRegion).toHaveTextContent("");
+    expect(within(liveRegion).queryAllByRole("button")).toEqual([]);
+
     pushArrival("new-arrival-1", "The notes are ready.");
     const banner = await screen.findByRole("complementary", notice);
+    expect(liveRegion).toHaveTextContent(
+      "Jenny's Delegate: The notes are ready.",
+    );
+    expect(within(liveRegion).queryAllByRole("button")).toEqual([]);
     expect(banner.parentElement).toHaveClass(
       "app-work-surface",
       "relative",
@@ -1029,7 +1038,9 @@ describe("Room shell mention notifications", () => {
       ),
     );
     expect(router.state.location.search).toBe("?message=new-arrival-1");
-    expect(screen.queryByRole("complementary", notice)).toBeNull();
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", notice)).toBeNull(),
+    );
     expect(page).toBeVisible();
   });
 

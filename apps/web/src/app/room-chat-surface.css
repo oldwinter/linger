@@ -5099,13 +5099,14 @@ button.question-choice:focus-visible {
   );
   right: calc(env(safe-area-inset-right, 0px) + 12px);
   left: calc(env(safe-area-inset-left, 0px) + 12px);
+  max-height: calc(100% - var(--app-header-height, 56px) - 24px);
 }
 
 @media (min-width: 40rem) {
   .another-me-arrived-floating {
     right: calc(env(safe-area-inset-right, 0px) + 16px);
     left: auto;
-    width: min(22.5rem, calc(100% - 2rem));
+    width: min(20.5rem, calc(100% - 2rem));
     max-width: calc(
       100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) -
         32px
@@ -5118,7 +5119,7 @@ button.question-choice:focus-visible {
     top: calc(var(--app-web-topbar-height, 0px) + 12px);
     right: 16px;
     left: auto;
-    width: min(22.5rem, calc(100% - 2rem));
+    width: min(20.5rem, calc(100% - 2rem));
     max-width: calc(100% - 32px);
   }
 
@@ -5128,6 +5129,19 @@ button.question-choice:focus-visible {
       var(--app-web-topbar-height, 0px) + var(--app-header-height, 56px) + 12px
     );
   }
+}
+
+.another-me-arrived-floating[data-compact="true"] .another-me-arrived-list {
+  gap: 0.375rem;
+}
+
+.another-me-arrived-floating[data-compact="true"] .another-me-arrived-card {
+  padding: 0.625rem 0.75rem;
+}
+
+.another-me-arrived-floating[data-constrained="true"] .another-me-arrived-list {
+  padding-right: 2px;
+  padding-bottom: 2px;
 }
 
 .another-me-arrived-card {

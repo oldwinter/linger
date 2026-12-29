@@ -28,9 +28,28 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
     "lingerx:subsession-completion-notifications:v1:",
 } as const;
 
+const accountPreferenceCleaners = new Set<() => void>();
+
+/**
+ * Registers an in-memory cleanup callback that runs alongside
+ * `clearAccountPreferenceKeys()` (e.g., for preference stores that retain an
+ * in-memory fallback when `window.localStorage` throws `SecurityError`).
+ */
+export function registerAccountPreferenceCleaner(
+  cleaner: () => void,
+): () => void {
+  accountPreferenceCleaners.add(cleaner);
+  return () => {
+    accountPreferenceCleaners.delete(cleaner);
+  };
+}
+
 /** Removes all account-scoped browser preference keys without importing feature hooks. */
 export function clearAccountPreferenceKeys(): void {
   removePreferenceKeys(Object.values(ACCOUNT_PREFERENCE_KEY_PREFIXES));
+  for (const cleaner of accountPreferenceCleaners) {
+    cleaner();
+  }
 }
 
 /**

@@ -1,12 +1,21 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
+import type { TeamHubEventSignal } from "@/features/teamhub/event-transport";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import { registerAccountPreferenceCleaner } from "@/lib/local-preference-keys";
 
 import { useAnotherMeQuiet } from "./another-me-quiet";
 
 const BODY_LIMIT = 160;
 const MAX_DISMISSED_IDS = 32;
+const MAX_BUFFERED_ROOM_MESSAGES = 12;
 
 export const MAX_VISIBLE_ANOTHER_ME_ARRIVALS = 3;
 
@@ -15,6 +24,126 @@ export interface AnotherMeArrival {
   messageId: string;
   name: string;
   text: string;
+}
+
+export interface BatchedRoomCreatedMessage {
+  readonly authorId: string;
+  readonly authorName: string;
+  readonly id: string;
+  readonly raw: string;
+  readonly roomId: string;
+  readonly seq: number;
+  readonly tenantId: string;
+}
+
+const batchedRoomMessages = new Map<string, BatchedRoomCreatedMessage[]>();
+const batchedRoomListeners = new Set<() => void>();
+let batchedMessageSeq = 0;
+
+function batchedRoomKey(tenantId: string, roomId: string): string {
+  return `${tenantId}:${roomId}`;
+}
+
+function notifyBatchedRoomListeners(): void {
+  for (const listener of batchedRoomListeners) {
+    listener();
+  }
+}
+
+/**
+ * Records `message.created` payloads already delivered in a TeamHub event batch
+ * so rapid multi-message bursts within the 60ms coalescing window do not lose
+ * intermediate arrivals when the Room list refresh returns only `latest_message`.
+ * Does not issue any network requests or alter global query invalidation.
+ */
+export function recordBatchedRoomCreatedMessages(
+  signals: readonly TeamHubEventSignal[],
+): void {
+  let changed = false;
+  for (const signal of signals) {
+    if (
+      signal.type !== "room.event" ||
+      signal.event.event_type !== "message.created" ||
+      signal.event.payload.kind !== "message.created"
+    ) {
+      continue;
+    }
+    const message = signal.event.payload.message;
+    if (!message?.id || !signal.event.room_id || !signal.event.tenant_id) {
+      continue;
+    }
+    const key = batchedRoomKey(signal.event.tenant_id, signal.event.room_id);
+    const existing = batchedRoomMessages.get(key) ?? [];
+    batchedMessageSeq += 1;
+    const entry: BatchedRoomCreatedMessage = {
+      authorId: message.author?.id ?? "",
+      authorName: message.author?.display_name ?? "",
+      id: message.id,
+      raw: message.raw_message ?? "",
+      roomId: signal.event.room_id,
+      seq: batchedMessageSeq,
+      tenantId: signal.event.tenant_id,
+    };
+    const deduped = existing.filter((item) => item.id !== entry.id);
+    deduped.push(entry);
+    batchedRoomMessages.set(
+      key,
+      deduped.length > MAX_BUFFERED_ROOM_MESSAGES
+        ? deduped.slice(-MAX_BUFFERED_ROOM_MESSAGES)
+        : deduped,
+    );
+    changed = true;
+  }
+  if (changed) {
+    notifyBatchedRoomListeners();
+  }
+}
+
+export function clearBatchedRoomCreatedMessages(): void {
+  if (batchedRoomMessages.size === 0) return;
+  batchedRoomMessages.clear();
+  notifyBatchedRoomListeners();
+}
+
+function subscribeBatchedRoomCreatedMessages(listener: () => void): () => void {
+  batchedRoomListeners.add(listener);
+  return () => {
+    batchedRoomListeners.delete(listener);
+  };
+}
+
+function readBatchedRoomCreatedMessages(
+  tenantId: string | undefined,
+  roomId: string | undefined,
+): readonly BatchedRoomCreatedMessage[] {
+  if (!roomId) return EMPTY_BATCHED_MESSAGES;
+  if (tenantId) {
+    return (
+      batchedRoomMessages.get(batchedRoomKey(tenantId, roomId)) ??
+      EMPTY_BATCHED_MESSAGES
+    );
+  }
+  // Fallback when a caller omits tenantId: match the first roomId suffix.
+  const suffix = `:${roomId}`;
+  for (const [key, list] of batchedRoomMessages.entries()) {
+    if (key.endsWith(suffix)) return list;
+  }
+  return EMPTY_BATCHED_MESSAGES;
+}
+
+const EMPTY_BATCHED_MESSAGES: readonly BatchedRoomCreatedMessage[] = [];
+
+registerAccountPreferenceCleaner(() => {
+  clearBatchedRoomCreatedMessages();
+});
+
+if (import.meta.env.MODE === "test") {
+  (globalThis as { [key: symbol]: Set<() => void> | undefined })[
+    Symbol.for("linger.test.resetRegistry")
+  ]?.add(() => {
+    batchedRoomMessages.clear();
+    batchedMessageSeq = 0;
+  });
 }
 
 export interface AnotherMeArrivalInput {
@@ -95,6 +224,7 @@ export function mergeAnotherMeArrivals(
 }
 
 interface ArrivalScopeState {
+  readonly consumedBatchSeq: number;
   readonly dismissedIds: readonly string[];
   readonly queued: readonly AnotherMeArrival[];
   readonly scopeKey: string;
@@ -103,11 +233,30 @@ interface ArrivalScopeState {
 
 function emptyScopeState(scopeKey: string): ArrivalScopeState {
   return {
+    consumedBatchSeq: 0,
     dismissedIds: [],
     queued: [],
     scopeKey,
     seenId: undefined,
   };
+}
+
+function latestBatchSeqOf(
+  entries: readonly BatchedRoomCreatedMessage[],
+): number {
+  return entries.length > 0 ? entries[entries.length - 1]!.seq : 0;
+}
+
+function mergeArrivalList(
+  current: readonly AnotherMeArrival[],
+  additions: readonly AnotherMeArrival[],
+  maxVisible = MAX_VISIBLE_ANOTHER_ME_ARRIVALS,
+): readonly AnotherMeArrival[] {
+  let next = current;
+  for (const addition of additions) {
+    next = mergeAnotherMeArrivals(next, addition, maxVisible);
+  }
+  return next;
 }
 
 function appendDismissedIds(
@@ -131,12 +280,14 @@ export function useAnotherMeArrival({
   agentActorId,
   anotherMeRoomId,
   rooms,
+  tenantId,
 }: {
   accountId?: string;
   activeRoomId?: string;
   agentActorId?: string;
   anotherMeRoomId?: string;
   rooms: readonly TeamHubRoomListItem[] | undefined;
+  tenantId?: string;
 }) {
   const quiet = useAnotherMeQuiet(accountId);
   const scopeKey = `${accountId ?? ""}:${anotherMeRoomId ?? ""}`;
@@ -148,16 +299,57 @@ export function useAnotherMeArrival({
   const room = anotherMeRoomId
     ? rooms?.find((item) => item.id === anotherMeRoomId)
     : undefined;
+  const resolvedTenantId = tenantId ?? room?.tenant_id;
   const latest = room?.latest_message;
   const latestId = latest?.id ?? null;
   const here = Boolean(anotherMeRoomId && activeRoomId === anotherMeRoomId);
   const held = quiet.until !== undefined;
   const hasRooms = Boolean(rooms);
 
+  const batchedMessages = useSyncExternalStore(
+    subscribeBatchedRoomCreatedMessages,
+    () => readBatchedRoomCreatedMessages(resolvedTenantId, anotherMeRoomId),
+    () => EMPTY_BATCHED_MESSAGES,
+  );
+  const latestBatchSeq = latestBatchSeqOf(batchedMessages);
+
   const dismissedSet = useMemo(
     () => new Set(scoped.dismissedIds),
     [scoped.dismissedIds],
   );
+
+  const batchedCandidates = useMemo<readonly AnotherMeArrival[]>(() => {
+    if (scoped.seenId === undefined || held || here || !agentActorId) {
+      return [];
+    }
+    const items: AnotherMeArrival[] = [];
+    for (const entry of batchedMessages) {
+      if (entry.seq <= scoped.consumedBatchSeq) continue;
+      const arrived = anotherMeArrival({
+        agentActorId,
+        dismissedId: dismissedSet.has(entry.id) ? entry.id : undefined,
+        held,
+        here,
+        latest: {
+          authorId: entry.authorId,
+          authorName: entry.authorName,
+          id: entry.id,
+          raw: entry.raw,
+        },
+        seenId: scoped.seenId,
+      });
+      if (arrived) items.push(arrived);
+    }
+    return items;
+  }, [
+    agentActorId,
+    batchedMessages,
+    dismissedSet,
+    held,
+    here,
+    scoped.consumedBatchSeq,
+    scoped.seenId,
+  ]);
 
   const candidate = anotherMeArrival({
     agentActorId,
@@ -186,17 +378,52 @@ export function useAnotherMeArrival({
       const current =
         previous.scopeKey === scopeKey ? previous : emptyScopeState(scopeKey);
       if (current.seenId === undefined) {
-        return { ...current, seenId: latestId };
+        return {
+          ...current,
+          consumedBatchSeq: latestBatchSeq,
+          seenId: latestId,
+        };
       }
       if (here) {
-        if (current.seenId === latestId && current.queued.length === 0) {
+        const seenBatchIds =
+          latestBatchSeq > current.consumedBatchSeq
+            ? batchedMessages
+                .filter((entry) => entry.seq > current.consumedBatchSeq)
+                .map((entry) => entry.id)
+            : [];
+        const nextDismissedIds = appendDismissedIds(
+          current.dismissedIds,
+          seenBatchIds,
+        );
+        if (
+          current.seenId === latestId &&
+          current.queued.length === 0 &&
+          current.consumedBatchSeq === latestBatchSeq &&
+          nextDismissedIds === current.dismissedIds
+        ) {
           return previous === current ? previous : current;
         }
         return {
           ...current,
+          consumedBatchSeq: latestBatchSeq,
+          dismissedIds: nextDismissedIds,
           queued: [],
           seenId: latestId,
         };
+      }
+      if (held) {
+        if (current.consumedBatchSeq === latestBatchSeq) {
+          return previous === current ? previous : current;
+        }
+        return {
+          ...current,
+          consumedBatchSeq: latestBatchSeq,
+        };
+      }
+
+      let nextQueued = current.queued;
+      if (batchedCandidates.length > 0) {
+        nextQueued = mergeArrivalList(nextQueued, batchedCandidates);
       }
       if (
         candidateMessageId &&
@@ -204,30 +431,35 @@ export function useAnotherMeArrival({
         candidateName &&
         candidateText
       ) {
-        const nextQueued = mergeAnotherMeArrivals(current.queued, {
+        nextQueued = mergeAnotherMeArrivals(nextQueued, {
           actorId: candidateActorId,
           messageId: candidateMessageId,
           name: candidateName,
           text: candidateText,
         });
-        if (nextQueued === current.queued) {
-          return previous === current ? previous : current;
-        }
-        return {
-          ...current,
-          queued: nextQueued,
-        };
       }
-      return previous === current ? previous : current;
+      const seqChanged = latestBatchSeq > current.consumedBatchSeq;
+      if (nextQueued === current.queued && !seqChanged) {
+        return previous === current ? previous : current;
+      }
+      return {
+        ...current,
+        consumedBatchSeq: Math.max(current.consumedBatchSeq, latestBatchSeq),
+        queued: nextQueued,
+      };
     });
   }, [
     anotherMeRoomId,
+    batchedCandidates,
+    batchedMessages,
     candidateActorId,
     candidateMessageId,
     candidateName,
     candidateText,
     hasRooms,
+    held,
     here,
+    latestBatchSeq,
     latestId,
     scopeKey,
   ]);
@@ -237,8 +469,9 @@ export function useAnotherMeArrival({
     const visibleQueued = scoped.queued.filter(
       (item) => !dismissedSet.has(item.messageId),
     );
-    return mergeAnotherMeArrivals(visibleQueued, candidate);
-  }, [candidate, dismissedSet, held, here, scoped.queued]);
+    const withBatched = mergeArrivalList(visibleQueued, batchedCandidates);
+    return mergeAnotherMeArrivals(withBatched, candidate);
+  }, [batchedCandidates, candidate, dismissedSet, held, here, scoped.queued]);
 
   const arrival = arrivals[0];
 

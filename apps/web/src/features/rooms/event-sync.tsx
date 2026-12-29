@@ -43,6 +43,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { needsYouInboxQueryKey } from "./action-center/use-needs-you-inbox";
+import { recordBatchedRoomCreatedMessages } from "./another-me-arrived";
 import { tenantSideChatsQueryKey } from "./side-chat/side-chat-queries";
 import { notifySidebarOrganizationInvalidated } from "./sidebar-organization/sidebar-organization-sync";
 import {
@@ -230,6 +231,7 @@ export async function applyTeamHubEventSignals(
   signals: readonly TeamHubEventSignal[],
 ) {
   if (signals.length === 0) return;
+  recordBatchedRoomCreatedMessages(signals);
   const collector = createCollector();
 
   for (const signal of signals) {
