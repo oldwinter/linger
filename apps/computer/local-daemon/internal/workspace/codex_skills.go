@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pelletier/go-toml/v2"
+	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 	"gopkg.in/yaml.v3"
 )
@@ -1156,6 +1157,10 @@ func normalizeWindowsFinalPath(raw string) (string, error) {
 }
 
 func foldSkillPathKey(p string) string { return strings.ToLower(norm.NFC.String(filepath.Clean(p))) }
+
+func foldSkillNameKey(name string) string {
+	return norm.NFC.String(cases.Fold().String(norm.NFC.String(name)))
+}
 
 // streamSkillDir streams dir in 256-entry batches via a non-blocking open,
 // enforcing perDirLimit and MaxCodexSkillTotalScanEntries.
@@ -2851,7 +2856,13 @@ func forEachRootDirEntryBatched(dirRoot *os.Root, batchSize int, visit func(os.D
 }
 
 func safeSkillComponent(value string) bool {
-	return value != "" && value != "." && value != ".." && !strings.ContainsAny(value, "/\\")
+	if value == "" || value == "." || value == ".." {
+		return false
+	}
+	if strings.ContainsAny(value, `/\:`) || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return false
+	}
+	return !hasWin32TrailingSpaceOrDotSegment(value) && !isWindowsReservedDeviceName(value)
 }
 
 func isWindowsDrivePath(value string) bool {

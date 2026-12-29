@@ -44,10 +44,11 @@ func hasWin32TrailingSpaceOrDotInPath(raw string) bool {
 }
 
 // isWindowsReservedDeviceName reports whether a path segment matches a
-// reserved Windows DOS device name (CON, PRN, AUX, NUL, COM1-COM9,
-// LPT1-LPT9), case-insensitively, bare or with extensions, ADS colons, or
-// trailing ASCII spaces/dots before the stem (e.g., "CON.txt", "NUL.a.b",
-// "CON .txt").
+// reserved Windows DOS device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$,
+// COM1-COM9, LPT1-LPT9, and superscript COM/LPT digits U+00B9..U+00B3),
+// case-insensitively, bare or with extensions, ADS colons, or trailing ASCII
+// spaces/dots before the stem (e.g., "CON.txt", "NUL.a.b", "CON .txt",
+// "CONIN$.md", "COM\u00b9.txt").
 func isWindowsReservedDeviceName(segment string) bool {
 	trimmed := strings.TrimRight(segment, " .")
 	if trimmed == "" {
@@ -69,9 +70,79 @@ func isWindowsReservedDeviceName(segment string) bool {
 		}
 		prefix := stem[:3]
 		return strings.EqualFold(prefix, "COM") || strings.EqualFold(prefix, "LPT")
+	case 5:
+		prefix := stem[:3]
+		if !strings.EqualFold(prefix, "COM") && !strings.EqualFold(prefix, "LPT") {
+			return false
+		}
+		switch stem[3:] {
+		case "\u00b9", "\u00b2", "\u00b3":
+			return true
+		default:
+			return false
+		}
+	case 6:
+		return strings.EqualFold(stem, "CONIN$")
+	case 7:
+		return strings.EqualFold(stem, "CONOUT$")
 	default:
 		return false
 	}
+}
+
+// hasWindowsReservedDeviceNameInPath checks every raw segment in a path (split
+// on both '/' and '\' before path cleaning) for reserved Windows DOS device
+// names.
+func hasWindowsReservedDeviceNameInPath(raw string) bool {
+	rest := strings.ReplaceAll(raw, "/", `\`)
+	if strings.HasPrefix(rest, `\\?\`) {
+		rest = rest[4:]
+		if len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`) {
+			rest = rest[4:]
+		}
+	}
+	if hasWin32DrivePrefix(rest) {
+		rest = rest[2:]
+	}
+	for _, seg := range strings.Split(rest, `\`) {
+		if isWindowsReservedDeviceName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateWindowsProjectionLinkPath rejects link paths whose raw segments
+// could alias a sibling, DOS device, or alternate data stream under Win32
+// path normalization (trailing ASCII spaces/dots, reserved DOS device names,
+// NUL bytes, non-drive colons, or Win32 device namespaces such as `\\.\`).
+func validateWindowsProjectionLinkPath(raw string) error {
+	if raw == "" || strings.IndexByte(raw, 0) >= 0 {
+		return errors.New("unsafe Windows projection link path")
+	}
+	norm := strings.ReplaceAll(raw, "/", `\`)
+	if strings.HasPrefix(norm, `\\.\`) || norm == `\\.` || norm == `\\?` || strings.HasPrefix(norm, `\\\`) {
+		return errors.New("unsafe Windows projection link path")
+	}
+	if hasWin32TrailingSpaceOrDotInPath(norm) || hasWindowsReservedDeviceNameInPath(norm) {
+		return errors.New("unsafe Windows projection link path")
+	}
+	rest := norm
+	if strings.HasPrefix(rest, `\\?\`) {
+		rest = rest[4:]
+		if len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`) {
+			rest = rest[4:]
+		} else if len(rest) < 3 || !hasWin32DrivePrefix(rest) || rest[2] != '\\' {
+			return errors.New("unsafe Windows projection link path")
+		}
+	}
+	if hasWin32DrivePrefix(rest) {
+		rest = rest[2:]
+	}
+	if strings.Contains(rest, ":") {
+		return errors.New("unsafe Windows projection link path")
+	}
+	return nil
 }
 
 // isUnsafeWindowsSkillEntryName reports whether a directory entry name can

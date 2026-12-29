@@ -99,12 +99,50 @@ func OpenSkillDirectoryNonBlocking(dir string) (*os.File, error) {
 	return f, nil
 }
 
+func validateProjectionLinkPaths(source, destination string) error {
+	if err := validateWindowsProjectionLinkPath(destination); err != nil {
+		return err
+	}
+	return validateWindowsProjectionLinkPath(source)
+}
+
+func readProjectionLinkTarget(destination string) (string, error) {
+	extDst, err := win32ExtendedPath(destination)
+	if err != nil {
+		return "", err
+	}
+	return os.Readlink(extDst)
+}
+
+func removeProjectionLinkPath(destination string) error {
+	extDst, err := win32ExtendedPath(destination)
+	if err != nil {
+		return err
+	}
+	return os.Remove(extDst)
+}
+
+func createProjectionSymlink(target, destination string) error {
+	extDst, err := win32ExtendedPath(destination)
+	if err != nil {
+		return err
+	}
+	return os.Symlink(target, extDst)
+}
+
 // createExclusiveDirectoryLinkInRoot preserves Windows directory symlink and
 // junction fallback semantics without ever removing a pre-existing entry.
 // os.Root.Symlink on Windows creates file symlinks for targets outside the
 // root, so Windows uses exclusive os.Symlink + junction creation instead.
 func createExclusiveDirectoryLinkInRoot(_ *os.Root, linkName, source, skillsDirPath string) error {
-	info, err := os.Stat(source)
+	if !safeSkillComponent(linkName) {
+		return errors.New("unsafe Windows projection link path")
+	}
+	destination := filepath.Join(skillsDirPath, linkName)
+	if err := validateProjectionLinkPaths(source, destination); err != nil {
+		return err
+	}
+	info, err := statSkillPath(source)
 	if err != nil {
 		return err
 	}
@@ -115,8 +153,7 @@ func createExclusiveDirectoryLinkInRoot(_ *os.Root, linkName, source, skillsDirP
 	if err != nil {
 		return err
 	}
-	destination := filepath.Join(skillsDirPath, linkName)
-	if linkErr := os.Symlink(absolute, destination); linkErr != nil {
+	if linkErr := createProjectionSymlink(absolute, destination); linkErr != nil {
 		if errors.Is(linkErr, os.ErrExist) {
 			return linkErr
 		}
@@ -137,20 +174,27 @@ func recoverProjectionLink(src, dst string, directory bool, _ error) error {
 // CreateDirectoryLink creates link as a directory junction to target. A
 // junction needs no symlink privilege; removing it never touches the target.
 func CreateDirectoryLink(target, dst string) error {
+	if err := validateProjectionLinkPaths(target, dst); err != nil {
+		return err
+	}
+	extDst, err := win32ExtendedPath(dst)
+	if err != nil {
+		return err
+	}
 	absolute, err := filepath.Abs(target)
 	if err != nil {
 		return err
 	}
-	if err := os.Mkdir(dst, 0o700); err != nil {
+	if err := os.Mkdir(extDst, 0o700); err != nil {
 		return err
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_ = os.Remove(dst)
+			_ = os.Remove(extDst)
 		}
 	}()
-	name, err := windows.UTF16PtrFromString(dst)
+	name, err := windows.UTF16PtrFromString(extDst)
 	if err != nil {
 		return err
 	}
@@ -176,7 +220,7 @@ func copyFile(source, destination string) error {
 	if data == nil {
 		return os.ErrNotExist
 	}
-	root, err := os.OpenRoot(filepath.Dir(destination))
+	root, err := openSkillRoot(filepath.Dir(destination))
 	if err != nil {
 		return err
 	}
