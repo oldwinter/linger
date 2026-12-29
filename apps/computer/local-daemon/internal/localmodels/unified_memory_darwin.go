@@ -162,9 +162,12 @@ func (c *darwinPositiveCache[T]) get() T {
 
 // darwinUnifiedMemCache caches immutable physical RAM (hw.memsize) and Metal
 // recommendedMaxWorkingSetSize positively while reading iogpu.wired_limit_mb
-// live on every call. If a transient read error occurs after a confirmed
-// positive wired limit override, the last confirmed override is preserved as a
-// conservative ceiling until a subsequent read replaces or clears it.
+// live on every call. Reading and publishing iogpu.wired_limit_mb are
+// serialized under wiredMu (outside total and metal probes) so an older
+// concurrent sample cannot overwrite or clear a newer confirmed cap. If a
+// transient read error occurs after a confirmed positive wired limit override,
+// the last confirmed override is preserved as a conservative ceiling until a
+// subsequent read replaces or clears it.
 type darwinUnifiedMemCache struct {
 	total            *darwinPositiveCache[uint64]
 	metal            *darwinPositiveCache[uint64]
@@ -200,6 +203,32 @@ func newDarwinUnifiedMemCache(
 	}
 }
 
+func (c *darwinUnifiedMemCache) detectWiredLimitBytes() uint64 {
+	c.wiredMu.Lock()
+	defer c.wiredMu.Unlock()
+
+	if c.readWiredLimitMB == nil {
+		return 0
+	}
+	mb, status := c.readWiredLimitMB()
+	switch status {
+	case wiredLimitConfirmed:
+		if wiredBytes, valid := wiredLimitMBToBytes(mb); valid {
+			c.lastWiredBytes = wiredBytes
+			return wiredBytes
+		}
+		c.lastWiredBytes = 0
+		return 0
+	case wiredLimitTransientError:
+		return c.lastWiredBytes
+	default:
+		// wiredLimitUnsupported or wiredLimitInvalid: clear any stale override
+		// and fall through to the Metal working set probe.
+		c.lastWiredBytes = 0
+		return 0
+	}
+}
+
 func (c *darwinUnifiedMemCache) detect() (totalBytes, metalWorkingSetBytes uint64) {
 	if c == nil {
 		return 0, 0
@@ -207,38 +236,8 @@ func (c *darwinUnifiedMemCache) detect() (totalBytes, metalWorkingSetBytes uint6
 	if c.total != nil {
 		totalBytes = c.total.get()
 	}
-	if c.readWiredLimitMB != nil {
-		mb, status := c.readWiredLimitMB()
-		switch status {
-		case wiredLimitConfirmed:
-			if mb == 0 {
-				c.wiredMu.Lock()
-				c.lastWiredBytes = 0
-				c.wiredMu.Unlock()
-			} else if wiredBytes, valid := wiredLimitMBToBytes(mb); valid {
-				c.wiredMu.Lock()
-				c.lastWiredBytes = wiredBytes
-				c.wiredMu.Unlock()
-				return totalBytes, wiredBytes
-			} else {
-				c.wiredMu.Lock()
-				c.lastWiredBytes = 0
-				c.wiredMu.Unlock()
-			}
-		case wiredLimitTransientError:
-			c.wiredMu.Lock()
-			preserved := c.lastWiredBytes
-			c.wiredMu.Unlock()
-			if preserved > 0 {
-				return totalBytes, preserved
-			}
-		default:
-			// wiredLimitUnsupported or wiredLimitInvalid: clear any stale override
-			// and fall through to the Metal working set probe.
-			c.wiredMu.Lock()
-			c.lastWiredBytes = 0
-			c.wiredMu.Unlock()
-		}
+	if wiredBytes := c.detectWiredLimitBytes(); wiredBytes > 0 {
+		return totalBytes, wiredBytes
 	}
 	if c.metal != nil {
 		metalWorkingSetBytes = c.metal.get()

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -876,6 +877,39 @@ func TestDarwinUnifiedMemoryProbePanicDoesNotDeadlock(t *testing.T) {
 	if metalCalls.Load() != 2 {
 		t.Fatalf("post-panic metalCalls = %d, want 2", metalCalls.Load())
 	}
+
+	// Panic inside readWiredLimitMB must unlock wiredMu via defer and keep the prior cap intact.
+	var wiredStep atomic.Int32
+	wiredPanicCache := newDarwinUnifiedMemCache(
+		func() uint64 { return 24 << 30 },
+		func() (uint64, darwinWiredLimitStatus) {
+			switch wiredStep.Add(1) {
+			case 1:
+				return 2048, wiredLimitConfirmed
+			case 2:
+				panic("simulated wired limit reader panic")
+			default:
+				return 0, wiredLimitTransientError
+			}
+		},
+		func() uint64 { return 19_069_665_280 },
+		clock.Now,
+		30*time.Second,
+	)
+	if _, got := wiredPanicCache.detect(); got != 2048<<20 {
+		t.Fatalf("initial wired limit = %d, want %d", got, uint64(2048<<20))
+	}
+	wiredPanicked := make(chan any, 1)
+	go func() {
+		defer func() { wiredPanicked <- recover() }()
+		_, _ = wiredPanicCache.detect()
+	}()
+	if r := <-wiredPanicked; r == nil {
+		t.Fatal("expected wired limit reader to panic on step 2")
+	}
+	if _, got := wiredPanicCache.detect(); got != 2048<<20 {
+		t.Fatalf("post-wired-panic transient detect() = %d, want preserved %d", got, uint64(2048<<20))
+	}
 }
 
 func TestDarwinUnifiedMemoryClockRewindAllowsRetry(t *testing.T) {
@@ -1123,5 +1157,279 @@ func TestDarwinCPUBrandCacheRecoverySingleFlightAndPanicSafety(t *testing.T) {
 	}
 	if panicCalls.Load() != 2 {
 		t.Fatalf("post-panic brand calls = %d, want 2", panicCalls.Load())
+	}
+}
+
+func TestDarwinUnifiedMemoryWiredLimitSerializedOrdering(t *testing.T) {
+	t.Parallel()
+
+	const expected2048Ceiling uint64 = 1_825_361_100 // floor(2048 MiB * 85 / 100)
+
+	for _, change := range [][2]uint32{{12288, 2048}, {0, 2048}, {2048, 0}} {
+		for _, metal := range []uint64{0, 19_069_665_280} {
+			name := fmt.Sprintf("old%d_new%d_metal%d", change[0], change[1], metal)
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				var live atomic.Uint32
+				live.Store(change[0])
+				var readCalls atomic.Int32
+				var failEIO atomic.Bool
+
+				captured := make(chan struct{})
+				releaseA := make(chan struct{})
+
+				reader := func() (uint64, darwinWiredLimitStatus) {
+					n := readCalls.Add(1)
+					return readDarwinWiredLimitMBWith(func() ([]byte, error) {
+						if failEIO.Load() {
+							return nil, unix.EIO
+						}
+						raw := binary.LittleEndian.AppendUint32(nil, live.Load())
+						if n == 1 {
+							close(captured)
+							<-releaseA
+						}
+						return raw, nil
+					})
+				}
+
+				c := newDarwinUnifiedMemCache(
+					func() uint64 { return 24 << 30 },
+					reader,
+					func() uint64 { return metal },
+					nil,
+					30*time.Second,
+				)
+
+				aDone := make(chan uint64, 1)
+				go func() {
+					_, ws := c.detect()
+					aDone <- ws
+				}()
+				<-captured
+
+				// Update the live source value to change[1] while A is paused inside the read,
+				// then start B asynchronously so a serialized implementation blocks B on wiredMu
+				// rather than allowing B to publish ahead of A.
+				live.Store(change[1])
+				bStarted := make(chan struct{})
+				bDone := make(chan uint64, 1)
+				go func() {
+					close(bStarted)
+					_, ws := c.detect()
+					bDone <- ws
+				}()
+				<-bStarted
+				for range 64 {
+					runtime.Gosched()
+				}
+				if gotCalls := readCalls.Load(); gotCalls != 1 {
+					t.Errorf("concurrent reader B entered readWiredLimitMB while A was still in progress: readCalls=%d, want 1", gotCalls)
+				}
+
+				close(releaseA)
+				<-aDone
+				bWS := <-bDone
+
+				want := uint64(change[1]) << 20
+				if want == 0 {
+					want = metal
+				}
+				if bWS != want {
+					t.Fatalf("B workingSet = %d, want %d", bWS, want)
+				}
+
+				// Call C hits a transient EIO after both A and B finished; it must reflect
+				// B's newer confirmed limit, never A's older sample.
+				failEIO.Store(true)
+				ram, cWS := c.detect()
+				failEIO.Store(false)
+				_, dWS := c.detect()
+
+				if dWS != want {
+					t.Fatalf("control read D workingSet = %d, want %d", dWS, want)
+				}
+				if cWS != want {
+					b := ComputeUnifiedMemoryBudget(ram, cWS)
+					t.Fatalf("stale override on EIO: got=%d want=%d (SafeCeiling=%d MaxSafeConcurrency(0,2)=%d)",
+						cWS, want, b.SafeCeiling, b.MaxSafeConcurrency(0, 2))
+				}
+				if change[1] == 2048 {
+					b := ComputeUnifiedMemoryBudget(ram, cWS)
+					if b.SafeCeiling != expected2048Ceiling || b.MaxSafeConcurrency(0, 2) != 1 {
+						t.Fatalf("2048 MiB budget after EIO = (SafeCeiling=%d, conc=%d), want (%d, 1)",
+							b.SafeCeiling, b.MaxSafeConcurrency(0, 2), expected2048Ceiling)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDarwinUnifiedMemoryBlockedMetalWiredOrderSynctest(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var live atomic.Uint32
+		live.Store(0)
+		var readCalls atomic.Int32
+		var failENOMEM atomic.Bool
+		var metalCalls atomic.Int32
+
+		metalEntered := make(chan struct{})
+		releaseMetal := make(chan struct{})
+		aCaptured := make(chan struct{})
+		releaseA := make(chan struct{})
+
+		reader := func() (uint64, darwinWiredLimitStatus) {
+			n := readCalls.Add(1)
+			return readDarwinWiredLimitMBWith(func() ([]byte, error) {
+				if failENOMEM.Load() {
+					return nil, unix.ENOMEM
+				}
+				raw := binary.LittleEndian.AppendUint32(nil, live.Load())
+				if n == 2 {
+					close(aCaptured)
+					<-releaseA
+				}
+				return raw, nil
+			})
+		}
+
+		c := newDarwinUnifiedMemCache(
+			func() uint64 { return 24 << 30 },
+			reader,
+			func() uint64 {
+				if metalCalls.Add(1) == 1 {
+					close(metalEntered)
+				}
+				<-releaseMetal
+				return 19_069_665_280
+			},
+			time.Now,
+			30*time.Second,
+		)
+
+		// 1. Hold one Metal probe open on releaseMetal.
+		mDone := make(chan uint64, 1)
+		go func() {
+			_, ws := c.detect()
+			mDone <- ws
+		}()
+		<-metalEntered
+
+		// 2. Start A capturing 0 while Metal is blocked; update live to 2048 and start B.
+		aDone := make(chan uint64, 1)
+		go func() {
+			_, ws := c.detect()
+			aDone <- ws
+		}()
+		<-aCaptured
+
+		live.Store(2048)
+		bStarted := make(chan struct{})
+		bDone := make(chan uint64, 1)
+		go func() {
+			close(bStarted)
+			_, ws := c.detect()
+			bDone <- ws
+		}()
+		<-bStarted
+		for range 64 {
+			runtime.Gosched()
+		}
+		if gotCalls := readCalls.Load(); gotCalls != 2 {
+			t.Errorf("concurrent reader B entered readWiredLimitMB while A held wired read: readCalls=%d, want 2", gotCalls)
+		}
+
+		// Release A: A clears lastWiredBytes=0, unlocks wiredMu, and blocks in metal.get();
+		// B then acquires wiredMu, confirms 2048 MiB, and returns immediately without waiting on Metal.
+		close(releaseA)
+		bWS := <-bDone
+		if bWS != 2048<<20 {
+			close(releaseMetal)
+			<-mDone
+			<-aDone
+			t.Fatalf("B workingSet while Metal blocked = %d, want %d", bWS, uint64(2048<<20))
+		}
+
+		// Wait until M (on releaseMetal) and A (on metal single-flight done) are durably blocked.
+		synctest.Wait()
+
+		// 3. ENOMEM must preserve 2048 MiB and return immediately without blocking on Metal.
+		failENOMEM.Store(true)
+		_, cWS := c.detect()
+		failENOMEM.Store(false)
+		if cWS != 2048<<20 {
+			close(releaseMetal)
+			<-mDone
+			<-aDone
+			t.Fatalf("ENOMEM workingSet while Metal blocked = %d, want %d", cWS, uint64(2048<<20))
+		}
+
+		// Release Metal probe and verify both M and A receive the probed value with exactly 1 Metal call.
+		close(releaseMetal)
+		if mWS := <-mDone; mWS != 19_069_665_280 {
+			t.Fatalf("M workingSet = %d, want 19069665280", mWS)
+		}
+		if aWS := <-aDone; aWS != 19_069_665_280 {
+			t.Fatalf("A workingSet = %d, want 19069665280", aWS)
+		}
+		if got := metalCalls.Load(); got != 1 {
+			t.Fatalf("metalCalls = %d, want 1", got)
+		}
+	})
+}
+
+func TestDarwinUnifiedMemoryWiredLimitSchedulingStress(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rounds  = 200
+		readers = 16
+	)
+	for round := range rounds {
+		var sampleSeq atomic.Int32
+		var failEIO atomic.Bool
+
+		reader := func() (uint64, darwinWiredLimitStatus) {
+			return readDarwinWiredLimitMBWith(func() ([]byte, error) {
+				if failEIO.Load() {
+					return nil, unix.EIO
+				}
+				if sampleSeq.Add(1) < readers {
+					return binary.LittleEndian.AppendUint32(nil, 12288), nil
+				}
+				return binary.LittleEndian.AppendUint32(nil, 2048), nil
+			})
+		}
+
+		c := newDarwinUnifiedMemCache(
+			func() uint64 { return 24 << 30 },
+			reader,
+			func() uint64 { return 19_069_665_280 },
+			nil,
+			30*time.Second,
+		)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(readers)
+		for range readers {
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = c.detect()
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		failEIO.Store(true)
+		_, got := c.detect()
+		if got != 2048<<20 {
+			t.Fatalf("round %d: EIO after concurrent 12288->2048 readers got %d, want %d", round, got, uint64(2048<<20))
+		}
 	}
 }
