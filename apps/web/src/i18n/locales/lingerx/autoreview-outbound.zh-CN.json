@@ -1,0 +1,16 @@
+{
+  "autoreviewOutbound": {
+    "heading": "自动访问需要你的注意",
+    "explicitDenialTitle": "已暂停访问 {target}",
+    "explicitDenialBody": "该站点拒绝了自动访问。后续请求已暂停，后台不会继续重试。",
+    "temporaryHaltTitle": "已暂停访问 {target}",
+    "temporaryHaltBody": "对方连续暂时无法处理请求，自动访问已暂停。准备好后可以手动恢复。",
+    "cooldownTitle": "正在等待后再访问 {target}",
+    "cooldownBody": "对方暂时繁忙，我们会按要求等待，之后再恢复访问。",
+    "expectedResume": "预计 {until} 恢复（{remaining}）",
+    "noResumeTime": "等对方准备好后，我们会再次检查。",
+    "manualResumeAction": "恢复访问",
+    "resetAllAction": "恢复全部访问",
+    "resetFailed": "暂时无法恢复访问：{reason}"
+  }
+}

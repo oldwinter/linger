@@ -1628,12 +1628,36 @@ func (e AntigravityStorageMode) Valid() bool {
 	}
 }
 
+// Defines values for AutoReviewBreakerAlertKind.
+const (
+	AutoReviewBreakerAlertKindExplicitDenial    AutoReviewBreakerAlertKind = "explicit_denial"
+	AutoReviewBreakerAlertKindRateLimitCooldown AutoReviewBreakerAlertKind = "rate_limit_cooldown"
+	AutoReviewBreakerAlertKindTransientHalt     AutoReviewBreakerAlertKind = "transient_halt"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewBreakerAlertKind enum.
+func (e AutoReviewBreakerAlertKind) Valid() bool {
+	switch e {
+	case AutoReviewBreakerAlertKindExplicitDenial:
+		return true
+	case AutoReviewBreakerAlertKindRateLimitCooldown:
+		return true
+	case AutoReviewBreakerAlertKindTransientHalt:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AutoReviewBreakerAlertReason.
 const (
-	AutoReviewBreakerReasonConsecutiveHttp     AutoReviewBreakerAlertReason = "consecutive_429_403"
-	AutoReviewBreakerReasonHourQuota           AutoReviewBreakerAlertReason = "hour_quota_exceeded"
-	AutoReviewBreakerReasonMinuteQuota         AutoReviewBreakerAlertReason = "minute_quota_exceeded"
-	AutoReviewBreakerReasonUpstreamRateLimited AutoReviewBreakerAlertReason = "upstream_rate_limited"
+	AutoReviewBreakerReasonConsecutiveHttp          AutoReviewBreakerAlertReason = "consecutive_429_403"
+	AutoReviewBreakerReasonConsecutiveUpstreamError AutoReviewBreakerAlertReason = "consecutive_upstream_error"
+	AutoReviewBreakerReasonExplicitDenial           AutoReviewBreakerAlertReason = "explicit_denial"
+	AutoReviewBreakerReasonHourQuota                AutoReviewBreakerAlertReason = "hour_quota_exceeded"
+	AutoReviewBreakerReasonMinuteQuota              AutoReviewBreakerAlertReason = "minute_quota_exceeded"
+	AutoReviewBreakerReasonTransientLimit           AutoReviewBreakerAlertReason = "transient_limit"
+	AutoReviewBreakerReasonUpstreamRateLimited      AutoReviewBreakerAlertReason = "upstream_rate_limited"
 )
 
 // Valid indicates whether the value is a known member of the AutoReviewBreakerAlertReason enum.
@@ -1641,11 +1665,35 @@ func (e AutoReviewBreakerAlertReason) Valid() bool {
 	switch e {
 	case AutoReviewBreakerReasonConsecutiveHttp:
 		return true
+	case AutoReviewBreakerReasonConsecutiveUpstreamError:
+		return true
+	case AutoReviewBreakerReasonExplicitDenial:
+		return true
 	case AutoReviewBreakerReasonHourQuota:
 		return true
 	case AutoReviewBreakerReasonMinuteQuota:
 		return true
+	case AutoReviewBreakerReasonTransientLimit:
+		return true
 	case AutoReviewBreakerReasonUpstreamRateLimited:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AutoReviewBreakerAlertState.
+const (
+	AutoReviewBreakerAlertStateCooldown AutoReviewBreakerAlertState = "cooldown"
+	AutoReviewBreakerAlertStateHalted   AutoReviewBreakerAlertState = "halted"
+)
+
+// Valid indicates whether the value is a known member of the AutoReviewBreakerAlertState enum.
+func (e AutoReviewBreakerAlertState) Valid() bool {
+	switch e {
+	case AutoReviewBreakerAlertStateCooldown:
+		return true
+	case AutoReviewBreakerAlertStateHalted:
 		return true
 	default:
 		return false
@@ -21717,22 +21765,32 @@ type AutoReviewAutonomyRevokeResponse struct {
 
 // AutoReviewBreakerAlert defines model for AutoReviewBreakerAlert.
 type AutoReviewBreakerAlert struct {
-	CanManualReset     bool                         `json:"can_manual_reset"`
-	ConsecutiveErrors  int                          `json:"consecutive_errors"`
-	CooldownUntil      string                       `json:"cooldown_until"`
-	LastStatusCode     *int                         `json:"last_status_code,omitempty"`
-	LimitPerHour       int                          `json:"limit_per_hour"`
-	LimitPerMinute     int                          `json:"limit_per_minute"`
-	Reason             AutoReviewBreakerAlertReason `json:"reason"`
-	RequestsLastHour   int                          `json:"requests_last_hour"`
-	RequestsLastMinute int                          `json:"requests_last_minute"`
-	Source             *string                      `json:"source,omitempty"`
-	Target             string                       `json:"target"`
-	TrippedAt          string                       `json:"tripped_at"`
+	CanManualReset       bool                         `json:"can_manual_reset"`
+	ConsecutiveErrors    int                          `json:"consecutive_errors"`
+	CooldownUntil        string                       `json:"cooldown_until"`
+	Kind                 *AutoReviewBreakerAlertKind  `json:"kind,omitempty"`
+	LastStatusCode       *int                         `json:"last_status_code,omitempty"`
+	LimitPerHour         int                          `json:"limit_per_hour"`
+	LimitPerMinute       int                          `json:"limit_per_minute"`
+	ManualResumeRequired *bool                        `json:"manual_resume_required,omitempty"`
+	Reason               AutoReviewBreakerAlertReason `json:"reason"`
+	RequestsLastHour     int                          `json:"requests_last_hour"`
+	RequestsLastMinute   int                          `json:"requests_last_minute"`
+	RetryAfterUntil      *time.Time                   `json:"retry_after_until,omitempty"`
+	Source               *string                      `json:"source,omitempty"`
+	State                *AutoReviewBreakerAlertState `json:"state,omitempty"`
+	Target               string                       `json:"target"`
+	TrippedAt            string                       `json:"tripped_at"`
 }
+
+// AutoReviewBreakerAlertKind defines model for AutoReviewBreakerAlert.Kind.
+type AutoReviewBreakerAlertKind string
 
 // AutoReviewBreakerAlertReason defines model for AutoReviewBreakerAlert.Reason.
 type AutoReviewBreakerAlertReason string
+
+// AutoReviewBreakerAlertState defines model for AutoReviewBreakerAlert.State.
+type AutoReviewBreakerAlertState string
 
 // AutoReviewBreakerResetRequest defines model for AutoReviewBreakerResetRequest.
 type AutoReviewBreakerResetRequest struct {
