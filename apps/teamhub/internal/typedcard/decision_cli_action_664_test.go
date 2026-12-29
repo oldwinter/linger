@@ -183,3 +183,107 @@ func TestVerifyCliActionExecutionOwnershipChecksAgentComputerBinding(t *testing.
 		})
 	}
 }
+
+func TestVerifyCliActionExecutionOwnershipHumanInitiatedPath(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		actorKind    string
+		actorMissing bool
+		computerID   string
+		compOwner    string
+		compStatus   string
+		compMissing  bool
+		wantErr      error
+	}{
+		{
+			name:       "human owner with active owned computer succeeds",
+			actorKind:  "human",
+			computerID: "comp_1",
+			compOwner:  "actor_human_1",
+			compStatus: "online",
+			wantErr:    nil,
+		},
+		{
+			name:       "forged agent actor pretending agent==sponsor fails closed",
+			actorKind:  "agent",
+			computerID: "comp_1",
+			compOwner:  "actor_human_1",
+			compStatus: "online",
+			wantErr:    ErrForbidden,
+		},
+		{
+			name:         "missing actor fails closed",
+			actorMissing: true,
+			computerID:   "comp_1",
+			compOwner:    "actor_human_1",
+			compStatus:   "online",
+			wantErr:      ErrForbidden,
+		},
+		{
+			name:       "non-owner human fails closed",
+			actorKind:  "human",
+			computerID: "comp_1",
+			compOwner:  "actor_other_human",
+			compStatus: "online",
+			wantErr:    ErrForbidden,
+		},
+		{
+			name:       "removed computer fails closed",
+			actorKind:  "human",
+			computerID: "comp_1",
+			compOwner:  "actor_human_1",
+			compStatus: "removed",
+			wantErr:    ErrForbidden,
+		},
+		{
+			name:       "empty computer id fails closed on human path",
+			actorKind:  "human",
+			computerID: "",
+			wantErr:    ErrForbidden,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			q := stubCliActionReuseTx{
+				queryRowFn: func(_ context.Context, sql string, _ ...any) pgx.Row {
+					if strings.Contains(sql, "FROM actors") {
+						return stubCliActionRow{scanFn: func(dest ...any) error {
+							if tc.actorMissing {
+								return pgx.ErrNoRows
+							}
+							*(dest[0].(*string)) = tc.actorKind
+							return nil
+						}}
+					}
+					if strings.Contains(sql, "FROM local_computers") {
+						return stubCliActionRow{scanFn: func(dest ...any) error {
+							if tc.compMissing {
+								return pgx.ErrNoRows
+							}
+							*(dest[0].(*string)) = tc.compOwner
+							*(dest[1].(*string)) = tc.compStatus
+							return nil
+						}}
+					}
+					t.Fatalf("unexpected query: %s", sql)
+					return nil
+				},
+			}
+			err := verifyCliActionExecutionOwnership(
+				context.Background(),
+				q,
+				"tenant_1",
+				"actor_human_1",
+				"actor_human_1",
+				tc.computerID,
+			)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("verifyCliActionExecutionOwnership(human) err=%v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}

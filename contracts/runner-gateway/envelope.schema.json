@@ -458,7 +458,8 @@
         "runtime_diagnostics_pending",
         "self_hosted_models",
         "local_plugins",
-        "mcp_diagnosis"
+        "mcp_diagnosis",
+        "mcp_tools_baseline"
       ]
     },
     "McpFailureReason": {
@@ -467,7 +468,8 @@
         "start_failed",
         "timeout",
         "credentials_missing",
-        "policy_blocked"
+        "policy_blocked",
+        "tools_changed"
       ]
     },
     "McpServerDiagnosis": {
@@ -1368,6 +1370,19 @@
       "properties": {
         "name": {
           "$ref": "#/$defs/Id"
+        },
+        "server_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "transport": {
+          "type": "string",
+          "enum": ["streamable_http", "sse", "stdio", "relay"]
+        },
+        "endpoint_fingerprint": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
         },
         "relay_url": {
           "type": "string",
@@ -4215,7 +4230,10 @@
         "autoreview_evaluate",
         "update_org_policy",
         "org_policy_status",
-        "flush_enterprise_audit"
+        "flush_enterprise_audit",
+        "mcp_tools_baseline_list",
+        "mcp_tools_baseline_approve",
+        "mcp_tools_baseline_reject"
       ]
     },
     "CapabilityLocalAiControl": {
@@ -9404,6 +9422,10 @@
         "dsh_extensions_supported": {
           "description": "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
           "type": "boolean"
+        },
+        "mcp_tools_baseline_supported": {
+          "description": "Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.",
+          "type": "boolean"
         }
       }
     },
@@ -9465,6 +9487,10 @@
         },
         "dsh_extensions_supported": {
           "description": "Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.",
+          "type": "boolean"
+        },
+        "mcp_tools_baseline_supported": {
+          "description": "Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.",
           "type": "boolean"
         },
         "byok_display_name": {

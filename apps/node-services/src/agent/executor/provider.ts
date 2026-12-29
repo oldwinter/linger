@@ -447,7 +447,8 @@ export type RunMcpFailureReason =
   | "start_failed"
   | "timeout"
   | "credentials_missing"
-  | "policy_blocked";
+  | "policy_blocked"
+  | "tools_changed";
 
 export type RunMcpDiagnosisStatus = "degraded" | "healthy";
 

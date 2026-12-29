@@ -1331,6 +1331,9 @@ const (
 	LocalVaultSearch            LocalAiControlRequestAction = "local_vault_search"
 	LocalVaultStatus            LocalAiControlRequestAction = "local_vault_status"
 	LocalVaultUpdateAccess      LocalAiControlRequestAction = "local_vault_update_access"
+	McpToolsBaselineApprove     LocalAiControlRequestAction = "mcp_tools_baseline_approve"
+	McpToolsBaselineList        LocalAiControlRequestAction = "mcp_tools_baseline_list"
+	McpToolsBaselineReject      LocalAiControlRequestAction = "mcp_tools_baseline_reject"
 	MeshStatus                  LocalAiControlRequestAction = "mesh_status"
 	OrgPolicyStatus             LocalAiControlRequestAction = "org_policy_status"
 	PiCompactionThreshold       LocalAiControlRequestAction = "pi_compaction_threshold"
@@ -1461,6 +1464,12 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalVaultStatus:
 		return true
 	case LocalVaultUpdateAccess:
+		return true
+	case McpToolsBaselineApprove:
+		return true
+	case McpToolsBaselineList:
+		return true
+	case McpToolsBaselineReject:
 		return true
 	case MeshStatus:
 		return true

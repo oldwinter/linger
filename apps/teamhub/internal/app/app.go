@@ -256,6 +256,7 @@ type App struct {
 	agentEventStreamHeartbeatOverride time.Duration
 	agentEventStreamTimeoutOverride   time.Duration
 	cliCreateDecision                 func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
+	humanCliActionCreator             func(ctx context.Context, tenantID, humanActorID, computerID string, confirmation typedcard.CliActionConfirmationDecision) (typedcard.HumanCliActionConfirmationResult, error)
 	cliConfirmationRoom               func(ctx context.Context, auth agentauth.Authorization) (string, error)
 	cliComputerRuntimeSwitcher        func(ctx context.Context, input agentregistry.ComputerRuntimeSwitch) (agentregistry.ComputerRuntimeSwitchResult, error)
 	memory                            *memoryclient.Client

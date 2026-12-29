@@ -89,7 +89,7 @@ func cliActionFailed(outcome string) (typedcard.DecisionResult, error) {
 	return typedcard.DecisionResult{Status: "failed", Outcome: outcome}, nil
 }
 
-// registerW1ACliActionHandlers binds all 10 Wave 1A Tier C confirmation
+// registerW1ACliActionHandlers binds all 15 registered Tier C confirmation
 // executors on the App's CliActionRegistry so approved cards execute cleanly.
 func (a *App) registerW1ACliActionHandlers() {
 	if a == nil || a.cliActions == nil {
@@ -110,6 +110,7 @@ func (a *App) registerW1ACliActionHandlers() {
 		cliActionCodeModelsMultimodalRemove:  a.modelsMultimodalConfirmExecutor("remove"),
 		cliActionCodeModelsCustomInstall:     a.modelsCustomInstallExecutor(),
 		cliActionCodeModelsCustomRemove:      a.modelsCustomRemoveExecutor(),
+		cliActionCodeMcpToolsBaselineApprove: a.mcpToolsBaselineApproveExecutor(),
 	}
 	for code, handler := range registrations {
 		if _, exists := a.cliActions.Lookup(code); exists {

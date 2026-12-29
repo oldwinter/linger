@@ -552,6 +552,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.prestartRuntimeStages.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePrestartRuntimeStages))
 	d.activityProgress.Store(slices.Contains(command.ServiceFeatures, serviceFeatureActivityProgress))
 	d.mcpDiagnosis.Store(slices.Contains(command.ServiceFeatures, serviceFeatureMcpDiagnosis))
+	d.mcpToolsBaselineFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureMcpToolsBaseline))
 	d.modelResponseTelemetry.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTelemetry))
 	d.modelResponseTruncation.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponseTruncation))
 	d.modelResponsePromptCache.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelResponsePromptCache))
@@ -838,6 +839,10 @@ func (d *Daemon) updateRuntimeInventory(
 		supported := true
 		ev.DshExtensionsSupported = &supported
 	}
+	if d.mcpToolsBaselineFeature.Load() {
+		supported := true
+		ev.McpToolsBaselineSupported = &supported
+	}
 	if err := d.diagnosticsStream.Send(ctx, ev); err != nil {
 		return err
 	}
@@ -1010,6 +1015,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.prestartRuntimeStages.Store(false)
 		d.activityProgress.Store(false)
 		d.mcpDiagnosis.Store(false)
+		d.mcpToolsBaselineFeature.Store(false)
 		d.modelResponseTelemetry.Store(false)
 		d.modelResponseTruncation.Store(false)
 		d.modelResponsePromptCache.Store(false)
@@ -1199,28 +1205,6 @@ func (d *Daemon) negotiatedActivityProgress(event protocol.Event) protocol.Event
 	return event
 }
 
-// negotiatedMcpDiagnosis strips optional mcp_diagnosis payloads from
-// status.changed frames when replaying or delivering to an Agent Service
-// without serviceFeatureMcpDiagnosis.
-func (d *Daemon) negotiatedMcpDiagnosis(event protocol.Event) protocol.Event {
-	if d.mcpDiagnosis.Load() || event.Type != protocol.EventOperationEvent || !bytes.Contains(event.Payload, []byte(`"mcp_diagnosis"`)) {
-		return event
-	}
-	var body map[string]any
-	if json.Unmarshal(event.Payload, &body) != nil {
-		return event
-	}
-	kind, _ := body["type"].(string)
-	if kind != "status.changed" || body["mcp_diagnosis"] == nil {
-		return event
-	}
-	delete(body, "mcp_diagnosis")
-	if rewritten, err := json.Marshal(body); err == nil {
-		event.Payload = rewritten
-	}
-	return event
-}
-
 // negotiatedModelResponseTelemetry strips optional model.responded telemetry
 // and truncation fields when replaying or delivering to an Agent Service
 // without serviceFeatureModelResponseTelemetry or
@@ -1354,6 +1338,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	}
 	gates := d.diagnosticGates()
 	allowDSHExtensions := d.dshExtensions.Load()
+	allowMcpToolsBaseline := d.mcpToolsBaselineFeature.Load()
 	reportWindowsGitBash := d.WindowsGitBashReport()
 	reportByokDisplayName := d.ByokDisplayNameReport()
 	// Always replay retained events BEFORE sending the post-welcome diagnostics
@@ -1439,6 +1424,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		d.reportRuntimeDiagnosticsPending.Load() ||
 		d.cliTools.Load() ||
 		allowDSHExtensions ||
+		allowMcpToolsBaseline ||
 		reportByokDisplayName != nil ||
 		(gates.localPlugins && (inventory != nil || hasDeferredActiveOps || hasDeferredRunners))
 	if postWelcomeDiagEmpty && needPublish && !diagnosticsPayloadEmpty(d.runtimeDiagnostics) {
@@ -1487,6 +1473,10 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	if allowDSHExtensions {
 		supported := true
 		ev.DshExtensionsSupported = &supported
+	}
+	if allowMcpToolsBaseline {
+		supported := true
+		ev.McpToolsBaselineSupported = &supported
 	}
 	if err := stream.Send(ctx, ev); err != nil {
 		return err

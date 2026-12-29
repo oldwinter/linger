@@ -1,0 +1,139 @@
+localComputerMcpToolsBaselines:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: getLocalComputerMcpToolsBaselines
+    summary: List approved MCP tool baselines and pending tool-change diffs on an owned Local Computer.
+    responses:
+      "200":
+        description: Current MCP tools baseline status and pending drift diffs.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/mcp-tools-baseline.yaml#/components/schemas/LocalMcpToolsBaselinesView"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer request timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+approveLocalComputerMcpToolsBaseline:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: approveLocalComputerMcpToolsBaseline
+    summary: Create a Tier C cli_action_confirmation card to approve an exact reviewed MCP tools/list digest on an owned Local Computer (anti-TOCTOU).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/mcp-tools-baseline.yaml#/components/schemas/LocalMcpToolsBaselineDecisionRequest"
+    responses:
+      "200":
+        description: Created or reused Tier C cli_action_confirmation card bound to the exact reviewed MCP tools/list digest.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/mcp-tools-baseline.yaml#/components/schemas/McpToolsBaselineApprovalConfirmationView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer request timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
+
+rejectLocalComputerMcpToolsBaseline:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: rejectLocalComputerMcpToolsBaseline
+    summary: Reject a drifted MCP tools/list snapshot, preserving the prior baseline and keeping the server blocked.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/mcp-tools-baseline.yaml#/components/schemas/LocalMcpToolsBaselineDecisionRequest"
+    responses:
+      "200":
+        description: Updated MCP tools baseline snapshot after rejection.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/mcp-tools-baseline.yaml#/components/schemas/LocalMcpToolsBaselinesView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+      "504":
+        description: Local Computer request timed out.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"
