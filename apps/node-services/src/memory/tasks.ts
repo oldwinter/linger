@@ -31,6 +31,7 @@ import {
   followMeetingInTrackingItems,
   runWikiSessionSources,
   runWeeklyCli,
+  type RecordingRegenerateOverrides,
   type StagedMeeting,
 } from "./sync-runners.js";
 import {
@@ -163,12 +164,27 @@ export async function runMemoryTask(
           ? runtime.subjectLane(subject, work)
           : work();
       const meetings: StagedMeeting[] = [];
+      const recordingOverrides: RecordingRegenerateOverrides | undefined =
+        input.summaryOptions !== undefined || input.forceRegenerate
+          ? {
+              ...(input.summaryOptions
+                ? { summaryOptions: input.summaryOptions }
+                : {}),
+              ...(input.forceRegenerate ? { forceRegenerate: true } : {}),
+            }
+          : undefined;
       const result = await serialized(async () => {
-        const staged = await steps.wiki(
-          args,
-          runtime.generateMeetingSummary,
-          input.recordingId ? (meeting) => meetings.push(meeting) : undefined,
-        );
+        const onMeeting = input.recordingId
+          ? (meeting: StagedMeeting) => meetings.push(meeting)
+          : undefined;
+        const staged = recordingOverrides
+          ? await steps.wiki(
+              args,
+              runtime.generateMeetingSummary,
+              onMeeting,
+              recordingOverrides,
+            )
+          : await steps.wiki(args, runtime.generateMeetingSummary, onMeeting);
         if (staged.updatedSessionCount > 0)
           await taskState.markWikiPending(memoryRoot, input.date, subject);
         return staged;

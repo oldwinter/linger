@@ -21,9 +21,14 @@ import {
   MAX_SESSION_TRIGGER_ATTEMPTS,
   sessionTriggerScanSince,
   sessionTriggerTargetKey,
+  type AcceptRecordingRegenerationResult,
   type EnqueueRecordingOutcome,
   type SessionTriggerTarget,
 } from "./session-triggers.js";
+import type {
+  BoundRecordingSummaryOptions,
+  RecordingSessionSource,
+} from "./types.js";
 import {
   loadRecordingCandidates,
   recordingSourceVersion,
@@ -414,14 +419,32 @@ export async function regenerateMeetingSummary(input: {
   tenantId: string;
   ownerActorId: string;
   captureId: string;
+  optionsExplicit?: boolean;
   templateId?: string;
   lengthMode?: "concise" | "standard" | "detailed";
+  templateNameEn?: string;
+  templateSections?: RecordingSessionSource["summaryTemplateSections"];
+  templatePromptInstructions?: string;
+  templateAllowedVariables?: string[];
   force?: boolean;
   enqueueRecording: (
     target: SessionTriggerTarget,
     now: Date,
     prepare?: () => Promise<"enqueue" | "ready">,
   ) => Promise<EnqueueRecordingOutcome>;
+  acceptRecordingRegeneration?: (
+    target: SessionTriggerTarget,
+    now: Date,
+    prepare?: () => Promise<"enqueue" | "ready">,
+  ) => Promise<AcceptRecordingRegenerationResult>;
+  touchPendingRecordingRegeneration?: (
+    targetKey: string,
+    now: Date,
+    patch?: {
+      summaryOptions?: BoundRecordingSummaryOptions;
+      forceRegenerate?: boolean;
+    },
+  ) => Promise<string>;
   wakeTriggers?: () => void;
   now?: Date;
 }): Promise<components["schemas"]["MeetingSummaryRegenerateResult"]> {
@@ -461,8 +484,6 @@ export async function regenerateMeetingSummary(input: {
     return {
       capture_id: row.id,
       summary_status: "ready",
-      ...(input.templateId ? { template_id: input.templateId } : {}),
-      ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
     };
   }
   if (!SESSION_ID_PATTERN.test(row.room_id)) {
@@ -486,15 +507,77 @@ export async function regenerateMeetingSummary(input: {
       "Meeting recording is not eligible for summary regeneration",
     );
   }
+  const now = input.now ?? new Date();
+  const summaryOptions: BoundRecordingSummaryOptions | undefined =
+    input.optionsExplicit
+      ? {
+          ...(input.templateId ? { templateId: input.templateId } : {}),
+          ...(input.lengthMode ? { lengthMode: input.lengthMode } : {}),
+          ...(input.templateNameEn
+            ? { templateNameEn: input.templateNameEn }
+            : {}),
+          ...(input.templateSections && input.templateSections.length > 0
+            ? { templateSections: input.templateSections }
+            : {}),
+          ...(input.templatePromptInstructions
+            ? {
+                templatePromptInstructions: input.templatePromptInstructions,
+              }
+            : {}),
+          ...(input.templateAllowedVariables &&
+          input.templateAllowedVariables.length > 0
+            ? { templateAllowedVariables: input.templateAllowedVariables }
+            : {}),
+        }
+      : undefined;
+  const forceRegenerate = Boolean(input.force || input.optionsExplicit);
+
   if (
     activity.trigger_attempts !== null &&
     activity.trigger_attempts < MAX_SESSION_TRIGGER_ATTEMPTS
   ) {
-    return { capture_id: row.id, summary_status: "pending" };
+    if (!input.force && !input.optionsExplicit) {
+      const acceptedAt = await input.touchPendingRecordingRegeneration?.(
+        targetKey,
+        now,
+      );
+      return {
+        capture_id: row.id,
+        summary_status: "pending",
+        ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
+      };
+    }
+    if (!activity.ready_for_trigger) {
+      const acceptedAt = await input.touchPendingRecordingRegeneration?.(
+        targetKey,
+        now,
+        {
+          ...(summaryOptions ? { summaryOptions } : {}),
+          ...(forceRegenerate ? { forceRegenerate: true } : {}),
+        },
+      );
+      return {
+        capture_id: row.id,
+        summary_status: "pending",
+        ...(input.templateId ? { template_id: input.templateId } : {}),
+        ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+        ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
+      };
+    }
   }
   if (!activity.ready_for_trigger) {
     if (!source && activity.trigger_attempts === null) {
-      return { capture_id: row.id, summary_status: "pending" };
+      const acceptedAt = await input.touchPendingRecordingRegeneration?.(
+        targetKey,
+        now,
+      );
+      return {
+        capture_id: row.id,
+        summary_status: "pending",
+        ...(input.templateId ? { template_id: input.templateId } : {}),
+        ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+        ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
+      };
     }
     throw new MeetingSummaryRegenerateUnavailableError(
       "Meeting recording is not ready for summary regeneration",
@@ -513,62 +596,61 @@ export async function regenerateMeetingSummary(input: {
       "Meeting recording is not ready for summary regeneration",
     );
   }
-  const now = input.now ?? new Date();
-  const outcome = await input.enqueueRecording(
-    {
-      tenantId: input.tenantId,
-      memorySubjectKey: subject.agentManagementId,
-      roomId: candidate.roomId,
-      date: candidate.date,
-      recordingId: candidate.captureId,
-      version: recordingSourceVersion(candidate),
-      messageId: candidate.documentVersionId,
-      messageCreatedAt: candidate.readyAt,
-      lastActivityAt: now.toISOString(),
-    },
-    now,
-    async () => {
-      // Re-verify inside the trigger's per-key lane before touching disk so
-      // a concurrent or just-completed run's valid summary is never deleted.
-      const latestSource = await readSummarySource(
-        input.dataRoot,
-        subject.agentManagementId,
-        row,
-      );
-      const latestWikiPages = new Map(
-        latestSource && latestSource.markdown === undefined
-          ? (
-              await readIndexedWiki(input.tenantId, input.ownerActorId, [
-                latestSource.path,
-              ])
-            ).pages.map((page) => [page.key, page.content])
-          : [],
-      );
-      if (
-        !input.force &&
-        latestSource &&
-        meetingSummary(row, latestSource, latestWikiPages)
-      ) {
-        return "ready";
-      }
-      await removeSafeRegularFile(
-        sessionlyCheckpointPath(input.dataRoot, {
-          date: candidate.date,
-          memorySubjectKey: subject.agentManagementId,
-          roomId: candidate.roomId,
-          recordingId: candidate.captureId,
-        }),
-        { rootDir: input.dataRoot, ignoreMissing: true },
-      );
-      return "enqueue";
-    },
-  );
+  const target: SessionTriggerTarget = {
+    tenantId: input.tenantId,
+    memorySubjectKey: subject.agentManagementId,
+    roomId: candidate.roomId,
+    date: candidate.date,
+    recordingId: candidate.captureId,
+    version: recordingSourceVersion(candidate),
+    messageId: candidate.documentVersionId,
+    messageCreatedAt: candidate.readyAt,
+    lastActivityAt: now.toISOString(),
+    ...(summaryOptions ? { summaryOptions } : {}),
+    ...(forceRegenerate ? { forceRegenerate: true } : {}),
+  };
+  const prepare = async (): Promise<"enqueue" | "ready"> => {
+    // Re-verify inside the trigger's per-key lane before touching disk so
+    // a concurrent or just-completed run's valid summary is never deleted.
+    const latestSource = await readSummarySource(
+      input.dataRoot,
+      subject.agentManagementId,
+      row,
+    );
+    const latestWikiPages = new Map(
+      latestSource && latestSource.markdown === undefined
+        ? (
+            await readIndexedWiki(input.tenantId, input.ownerActorId, [
+              latestSource.path,
+            ])
+          ).pages.map((page) => [page.key, page.content])
+        : [],
+    );
+    if (
+      !input.force &&
+      latestSource &&
+      meetingSummary(row, latestSource, latestWikiPages)
+    ) {
+      return "ready";
+    }
+    await removeSafeRegularFile(
+      sessionlyCheckpointPath(input.dataRoot, {
+        date: candidate.date,
+        memorySubjectKey: subject.agentManagementId,
+        roomId: candidate.roomId,
+        recordingId: candidate.captureId,
+      }),
+      { rootDir: input.dataRoot, ignoreMissing: true },
+    );
+    return "enqueue";
+  };
+  const { outcome, acceptedAt } = input.acceptRecordingRegeneration
+    ? await input.acceptRecordingRegeneration(target, now, prepare)
+    : { outcome: await input.enqueueRecording(target, now, prepare) };
   if (outcome === "ready") {
     return {
       capture_id: row.id,
       summary_status: "ready",
-      ...(input.templateId ? { template_id: input.templateId } : {}),
-      ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
     };
   }
   if (outcome === "enqueued") {
@@ -579,5 +661,6 @@ export async function regenerateMeetingSummary(input: {
     summary_status: "pending",
     ...(input.templateId ? { template_id: input.templateId } : {}),
     ...(input.lengthMode ? { length_mode: input.lengthMode } : {}),
+    ...(acceptedAt ? { accepted_at: acceptedAt } : {}),
   };
 }

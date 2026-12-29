@@ -16,6 +16,7 @@ import {
 import { isComputerOffline } from "../runtime-model-call.js";
 import { redactSensitiveText } from "../sensitive-text.js";
 import { truncateUtf16 } from "../text-truncate.js";
+import type { BoundRecordingSummaryOptions } from "./types.js";
 
 export type MemoryScheduledTask =
   | {
@@ -28,6 +29,10 @@ export type MemoryScheduledTask =
       readonly resumeDownstream?: boolean;
       /** Publish the recording summary and leave follow-ups on its durable trigger. */
       readonly stageOnly?: boolean;
+      /** Bound effective summary options captured when Memory accepted Web regeneration. */
+      readonly summaryOptions?: BoundRecordingSummaryOptions;
+      /** True when an explicit forced/options-bound regeneration must bypass cached summary reuse. */
+      readonly forceRegenerate?: boolean;
     }
   | {
       readonly task: "daily";

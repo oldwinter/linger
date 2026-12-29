@@ -26,7 +26,10 @@ import { memoryFilePath } from "./paths.js";
 import { filesystemMemoryTaskState } from "./task-state.js";
 import type { MemoryScheduledTask } from "./scheduler.js";
 import { writeMemoryLog } from "./run-telemetry.js";
-import type { AnotherMeSubject } from "./types.js";
+import type {
+  AnotherMeSubject,
+  BoundRecordingSummaryOptions,
+} from "./types.js";
 
 export const ROOM_IDLE_MS = 10 * 60_000;
 const DISCOVERY_WINDOW_MS = 48 * 3_600_000;
@@ -46,6 +49,62 @@ export interface SessionTriggerTarget {
   messageCreatedAt: string;
   /** Latest activity in the entire Room, not just this business date. */
   lastActivityAt: string;
+  /** Explicit Web summary options bound when Memory accepted regeneration. */
+  summaryOptions?: BoundRecordingSummaryOptions;
+  /** Forces a fresh summary regeneration, bypassing cached summary reuse. */
+  forceRegenerate?: boolean;
+  /** Monotonic PG-clock acceptance timestamp recorded when regeneration was accepted. */
+  acceptedAt?: string;
+}
+
+/** Result of accepting an explicit recording regeneration in Memory. */
+export interface AcceptRecordingRegenerationResult {
+  outcome: EnqueueRecordingOutcome;
+  acceptedAt?: string;
+}
+
+const ISO_UTC_MICROS_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:Z|([+-])(\d{2}):(\d{2}))$/u;
+
+/** Parses an RFC 3339 / ISO-8601 timestamp string into UTC epoch microseconds. */
+export function parseIsoTimestampMicros(iso: string): bigint | undefined {
+  const match = ISO_UTC_MICROS_PATTERN.exec(iso.trim());
+  if (!match) return undefined;
+  const [, y, mo, d, h, mi, s, frac = "", tzSign, tzH, tzM] = match;
+  const baseMs = Date.UTC(
+    Number(y),
+    Number(mo) - 1,
+    Number(d),
+    Number(h),
+    Number(mi),
+    Number(s),
+  );
+  if (!Number.isFinite(baseMs)) return undefined;
+  const fracMicros = BigInt(frac.padEnd(6, "0").slice(0, 6));
+  let offsetUs = 0n;
+  if (tzSign && tzH && tzM) {
+    const minutes = BigInt(Number(tzH) * 60 + Number(tzM));
+    offsetUs = (tzSign === "+" ? -1n : 1n) * minutes * 60_000_000n;
+  }
+  return BigInt(baseMs) * 1000n + fracMicros + offsetUs;
+}
+
+/** Formats UTC epoch microseconds into an RFC 3339 microsecond timestamp string. */
+export function formatIsoTimestampMicros(epochUs: bigint): string {
+  const ms = Number(epochUs / 1000n);
+  const subMsMicros = Number(((epochUs % 1000n) + 1000n) % 1000n);
+  const iso = new Date(ms).toISOString();
+  return `${iso.slice(0, -1)}${String(subMsMicros).padStart(3, "0")}Z`;
+}
+
+/** Queries PostgreSQL server clock_timestamp() formatted as RFC 3339 UTC microseconds. */
+export async function queryPostgresClockIso(
+  sql: postgres.Sql,
+): Promise<string | undefined> {
+  const rows = await sql<{ accepted_at: string }[]>`
+    SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS accepted_at
+  `;
+  return rows[0]?.accepted_at;
 }
 
 /** The authorized candidate, including private questions, stays in memory.
@@ -96,6 +155,7 @@ export class SessionTriggerMonitor {
     }
   >();
   readonly #keyLane = createSubjectLane();
+  readonly #lastAcceptedAtUs = new Map<string, bigint>();
   onRecordingTitleChanged?: (source: RawSource) => void;
   #nextGeneration = 0;
   #loaded = false;
@@ -117,6 +177,7 @@ export class SessionTriggerMonitor {
       activatedAt: string,
     ) => Promise<DiscoveredTarget[]> = loadSessionTriggerTargets,
     readonly clock: () => Date = () => new Date(),
+    readonly queryDbClock?: () => Promise<string | undefined>,
   ) {}
 
   async poll(now: Date): Promise<void> {
@@ -146,6 +207,30 @@ export class SessionTriggerMonitor {
         )
           return;
         const existing = this.#pending.get(key);
+        // Preserve an explicit forced/options-bound regeneration queued for this
+        // capture: periodic discovery must never delete it due to an older
+        // checkpoint sharing the same recordingSourceVersion, nor drop its bound
+        // options. If transcript/private Q&A also changed, carry options forward.
+        if (existing?.target.forceRegenerate && !existing.started) {
+          if (existing.target.version !== target.version) {
+            const upgraded: PendingSessionTrigger = {
+              ...existing,
+              target: {
+                ...target,
+                ...(existing.target.summaryOptions
+                  ? { summaryOptions: existing.target.summaryOptions }
+                  : {}),
+                forceRegenerate: true,
+                ...(existing.target.acceptedAt
+                  ? { acceptedAt: existing.target.acceptedAt }
+                  : {}),
+              },
+            };
+            await this.store.savePending(key, upgraded);
+            this.#setPending(key, upgraded);
+          }
+          return;
+        }
         // A stale discovery can still report the prior transcript after an
         // explicit enqueue. Equal source timestamps do not order versions.
         if (
@@ -264,6 +349,7 @@ export class SessionTriggerMonitor {
       for (const { target } of [...this.#running.values()]) {
         if (
           target.recordingId &&
+          !target.forceRegenerate &&
           (await isSessionTargetProcessed(this.dataRoot, target))
         )
           collecting--;
@@ -303,6 +389,7 @@ export class SessionTriggerMonitor {
           stageOnly &&
           (!pending.target.recordingId ||
             (pending.started &&
+              !pending.target.forceRegenerate &&
               (await isSessionTargetProcessed(this.dataRoot, pending.target))))
         )
           return;
@@ -360,6 +447,74 @@ export class SessionTriggerMonitor {
     now: Date = this.clock(),
     prepare?: () => Promise<"enqueue" | "ready">,
   ): Promise<EnqueueRecordingOutcome> {
+    const { outcome } = await this.#enqueueRecordingInternal(
+      target,
+      now,
+      prepare,
+      false,
+    );
+    return outcome;
+  }
+
+  /**
+   * Queues or replaces a recording summary trigger and assigns a strictly
+   * monotonic PostgreSQL-clock acceptance timestamp inside the per-key lane.
+   * Returns `{ outcome: "ready" }` without an `acceptedAt` when `prepare`
+   * confirms a non-forced summary is already ready.
+   */
+  async acceptRecordingRegeneration(
+    target: SessionTriggerTarget,
+    now: Date = this.clock(),
+    prepare?: () => Promise<"enqueue" | "ready">,
+  ): Promise<AcceptRecordingRegenerationResult> {
+    return this.#enqueueRecordingInternal(target, now, prepare, true);
+  }
+
+  /**
+   * Assigns a strictly monotonic PostgreSQL-clock acceptance timestamp inside
+   * the per-key lane for an already-pending or Quick-Notes-held regeneration,
+   * optionally updating the queued trigger's bound options in place.
+   */
+  async touchPendingRecordingRegeneration(
+    key: string,
+    now: Date = this.clock(),
+    patch?: {
+      summaryOptions?: BoundRecordingSummaryOptions;
+      forceRegenerate?: boolean;
+    },
+  ): Promise<string> {
+    await this.#load(now);
+    return this.#keyLane(key, async () => {
+      const acceptedAt = await this.#nextAcceptedAt(key, now);
+      const existing = this.#pending.get(key);
+      if (patch && existing) {
+        const nextTarget: SessionTriggerTarget = {
+          ...existing.target,
+          acceptedAt,
+          ...(patch.summaryOptions
+            ? { summaryOptions: patch.summaryOptions }
+            : {}),
+          ...(patch.forceRegenerate ? { forceRegenerate: true } : {}),
+        };
+        const updated: PendingSessionTrigger = {
+          target: nextTarget,
+          attempts: 0,
+          nextAttemptAt: now.toISOString(),
+        };
+        await this.store.savePending(key, updated);
+        this.#setPending(key, updated);
+        this.#checkFailures.delete(key);
+      }
+      return acceptedAt;
+    });
+  }
+
+  async #enqueueRecordingInternal(
+    target: SessionTriggerTarget,
+    now: Date,
+    prepare: (() => Promise<"enqueue" | "ready">) | undefined,
+    assignAcceptedAt: boolean,
+  ): Promise<AcceptRecordingRegenerationResult> {
     await this.#load(now);
     validateTarget(target);
     if (!target.recordingId) {
@@ -368,28 +523,56 @@ export class SessionTriggerMonitor {
     const key = sessionTriggerTargetKey(target);
     return this.#keyLane(key, async () => {
       const active = this.#running.get(key)?.target;
+      const explicitForceOrOptions =
+        Boolean(target.forceRegenerate) || target.summaryOptions !== undefined;
       if (active) {
         const queued = this.#pending.get(key)?.target ?? active;
         if (
-          target.version === active.version ||
-          target.version === queued.version ||
-          Date.parse(target.messageCreatedAt) <
-            Date.parse(queued.messageCreatedAt)
-        )
-          return "running";
+          !explicitForceOrOptions &&
+          (target.version === active.version ||
+            target.version === queued.version ||
+            Date.parse(target.messageCreatedAt) <
+              Date.parse(queued.messageCreatedAt))
+        ) {
+          if (!assignAcceptedAt) return { outcome: "running" };
+          const acceptedAt = await this.#nextAcceptedAt(key, now);
+          return { outcome: "running", acceptedAt };
+        }
         // Persist the replacement without touching the running checkpoint.
         // Its fresh generation fences both completion and retry of the old run.
-      } else if (prepare && (await prepare()) === "ready") return "ready";
+      } else if (prepare && (await prepare()) === "ready") {
+        return { outcome: "ready" };
+      }
+      const acceptedAt = assignAcceptedAt
+        ? await this.#nextAcceptedAt(key, now)
+        : undefined;
+      const storedTarget: SessionTriggerTarget = acceptedAt
+        ? { ...target, acceptedAt }
+        : target;
       const pending: PendingSessionTrigger = {
-        target,
+        target: storedTarget,
         attempts: 0,
         nextAttemptAt: now.toISOString(),
       };
       await this.store.savePending(key, pending);
       this.#setPending(key, pending);
       this.#checkFailures.delete(key);
-      return "enqueued";
+      return acceptedAt
+        ? { outcome: "enqueued", acceptedAt }
+        : { outcome: "enqueued" };
     });
+  }
+
+  async #nextAcceptedAt(key: string, now: Date): Promise<string> {
+    const dbIso = this.queryDbClock ? await this.queryDbClock() : undefined;
+    const candidateUs =
+      (dbIso ? parseIsoTimestampMicros(dbIso) : undefined) ??
+      BigInt(now.getTime()) * 1000n;
+    const prev = this.#lastAcceptedAtUs.get(key);
+    const nextUs =
+      prev !== undefined && candidateUs <= prev ? prev + 1n : candidateUs;
+    this.#lastAcceptedAtUs.set(key, nextUs);
+    return formatIsoTimestampMicros(nextUs);
   }
 
   /** Return the matched checkpoint version, including a legacy version on
@@ -450,12 +633,17 @@ export class SessionTriggerMonitor {
           ...(stageOnly ? { stageOnly: true } : {}),
           roomId: target.roomId,
           ...(target.recordingId ? { recordingId: target.recordingId } : {}),
+          ...(target.summaryOptions
+            ? { summaryOptions: target.summaryOptions }
+            : {}),
+          ...(target.forceRegenerate ? { forceRegenerate: true } : {}),
         },
         `${key}:${target.version}`,
         target.recordingId ? "recording" : "idle",
         async () => {
           if (
             !resume &&
+            !target.forceRegenerate &&
             (await isSessionTargetProcessed(this.dataRoot, target))
           )
             return false;
@@ -485,6 +673,24 @@ export class SessionTriggerMonitor {
         },
       );
       if (!stageOnly) await this.#remove(key, dispatched, dispatchedGeneration);
+      else if (target.forceRegenerate) {
+        const stagedTarget: SessionTriggerTarget = { ...target };
+        delete stagedTarget.forceRegenerate;
+        const settled: PendingSessionTrigger = {
+          ...dispatched,
+          target: stagedTarget,
+        };
+        await this.#keyLane(key, async () => {
+          if (
+            this.#pending.get(key) !== dispatched ||
+            this.#pendingGeneration.get(key) !== dispatchedGeneration
+          ) {
+            return;
+          }
+          await this.store.savePending(key, settled);
+          this.#setPending(key, settled);
+        });
+      }
     } catch {
       const attempts = pending.attempts + 1;
       const next = {
@@ -569,8 +775,19 @@ export class SessionTriggerMonitor {
           this.#activatedAt = now.toISOString();
           await this.store.saveCursor({ activatedAt: this.#activatedAt });
         }
-        for (const pending of await this.store.loadPending())
-          this.#setPending(sessionTriggerTargetKey(pending.target), pending);
+        for (const pending of await this.store.loadPending()) {
+          const pendingKey = sessionTriggerTargetKey(pending.target);
+          this.#setPending(pendingKey, pending);
+          const acceptedUs = pending.target.acceptedAt
+            ? parseIsoTimestampMicros(pending.target.acceptedAt)
+            : undefined;
+          if (acceptedUs !== undefined) {
+            const prev = this.#lastAcceptedAtUs.get(pendingKey);
+            if (prev === undefined || acceptedUs > prev) {
+              this.#lastAcceptedAtUs.set(pendingKey, acceptedUs);
+            }
+          }
+        }
         this.#loaded = true;
       })().finally(() => {
         this.#loading = undefined;

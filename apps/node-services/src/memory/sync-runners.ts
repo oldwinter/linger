@@ -31,6 +31,7 @@ import {
   getTransientOwnerMemo,
   loadRecordingCandidates,
   recordingSourceVersion,
+  type RecordingCandidate,
 } from "./recording-collector.js";
 import { ensureMemoryScaffold } from "./scaffold.js";
 import {
@@ -53,6 +54,7 @@ import { memoryOutputPrefixes } from "./sync-policy.js";
 import { filesystemMemoryTaskState } from "./task-state.js";
 import type {
   AnotherMeSubject,
+  BoundRecordingSummaryOptions,
   DailyCollection,
   ExistingMemoryFile,
   MemoryUpdateOutput,
@@ -93,15 +95,32 @@ export interface StagedMeeting {
   evidenceVersion?: string;
 }
 
+export interface RecordingRegenerateOverrides {
+  summaryOptions?: BoundRecordingSummaryOptions;
+  forceRegenerate?: boolean;
+}
+
 export async function runWikiSessionSources(
   argv: string[],
   generateMeetingSummary?: GenerateMeetingSummary,
   onMeeting?: (meeting: StagedMeeting) => void,
+  recordingOverrides?: RecordingRegenerateOverrides,
 ): Promise<SessionlyRunResult> {
-  const { action, options } = parseSyncInvocation(argv, "run");
+  const { action, options: parsedOptions } = parseSyncInvocation(argv, "run");
   if (action !== "run") {
     throw new Error("Wiki Session source collection supports only run");
   }
+  const options: CliOptions = recordingOverrides
+    ? {
+        ...parsedOptions,
+        ...(recordingOverrides.summaryOptions
+          ? { summaryOptions: recordingOverrides.summaryOptions }
+          : {}),
+        ...(recordingOverrides.forceRegenerate
+          ? { forceRegenerate: true }
+          : {}),
+      }
+    : parsedOptions;
   const subjects = await prepareAnotherMeSubjects(options);
   const meetings: StagedMeeting[] = [];
   const collections = await collectSessionlyCommand(
@@ -240,6 +259,7 @@ export async function stageSessionRawForWiki(
       : undefined;
     const rawSha256 = sha256Hex(transcript);
     if (
+      !options.forceRegenerate &&
       checkpoint?.summary?.rawSha256 === rawSha256 &&
       checkpoint.lastMessage.messageId === recording.documentVersionId
     ) {
@@ -529,15 +549,18 @@ async function collectSessionlyCommand(
           throw new Error(
             "Recording business date does not match the requested Session",
           );
+        const effectiveCandidate = options.summaryOptions
+          ? applyBoundSummaryOptions(candidate, options.summaryOptions)
+          : candidate;
         const collection = await collectRecordingSession(
           options,
           subject,
-          candidate,
+          effectiveCandidate,
           (file) =>
             onMeeting({
               ...file,
               memorySubjectKey: subject.memorySubjectKey,
-              evidenceVersion: recordingSourceVersion(candidate),
+              evidenceVersion: recordingSourceVersion(effectiveCandidate),
             }),
         );
         if (collection) {
@@ -565,6 +588,37 @@ async function collectSessionlyCommand(
     );
   }
   return collections;
+}
+
+function applyBoundSummaryOptions(
+  candidate: RecordingCandidate,
+  bound: BoundRecordingSummaryOptions,
+): RecordingCandidate {
+  // Replace all template/length fields atomically so stale DB values from a
+  // prior custom template never bleed into a built-in or reset regeneration.
+  const next: RecordingCandidate = { ...candidate };
+  delete next.summaryTemplateId;
+  delete next.summaryLengthMode;
+  delete next.summaryTemplateName;
+  delete next.summaryTemplateSections;
+  delete next.summaryTemplatePromptInstructions;
+  delete next.summaryTemplateAllowedVariables;
+  if (bound.templateId) next.summaryTemplateId = bound.templateId;
+  if (bound.lengthMode) next.summaryLengthMode = bound.lengthMode;
+  if (bound.templateNameEn) next.summaryTemplateName = bound.templateNameEn;
+  if (bound.templateSections && bound.templateSections.length > 0) {
+    next.summaryTemplateSections = bound.templateSections;
+  }
+  if (bound.templatePromptInstructions) {
+    next.summaryTemplatePromptInstructions = bound.templatePromptInstructions;
+  }
+  if (
+    bound.templateAllowedVariables &&
+    bound.templateAllowedVariables.length > 0
+  ) {
+    next.summaryTemplateAllowedVariables = bound.templateAllowedVariables;
+  }
+  return next;
 }
 
 async function collectWeeklyUnlocked(

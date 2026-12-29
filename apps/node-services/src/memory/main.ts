@@ -13,7 +13,10 @@ import {
 } from "./scheduler-state.js";
 import { rebuildHoldsOwner, runRebuildStep } from "./rebuild.js";
 import { setMemoryLogger, writeMemoryLog } from "./run-telemetry.js";
-import { SessionTriggerMonitor } from "./session-triggers.js";
+import {
+  queryPostgresClockIso,
+  SessionTriggerMonitor,
+} from "./session-triggers.js";
 import { startMemoryServer } from "./server.js";
 import { runMemoryTask, runNightlyWikiLintForSubject } from "./tasks.js";
 import { retryDueNightlyWikiLints } from "./nightly-wiki-lint.js";
@@ -116,6 +119,9 @@ export async function startMemoryService({
     postgresSessionTriggerStore(memoryDatabase()),
     (input, period, reason, isReady) =>
       scheduler.runTarget(input, period, reason, isReady),
+    undefined,
+    undefined,
+    () => queryPostgresClockIso(memoryDatabase()),
   );
   const lintShutdown = new AbortController();
   // Retitle search results without admitting a Wiki refresh. Periodic Raw
@@ -237,6 +243,10 @@ export async function startMemoryService({
         ...input,
         enqueueRecording: (target, now, prepare) =>
           triggers.enqueueRecording(target, now, prepare),
+        acceptRecordingRegeneration: (target, now, prepare) =>
+          triggers.acceptRecordingRegeneration(target, now, prepare),
+        touchPendingRecordingRegeneration: (targetKey, now, patch) =>
+          triggers.touchPendingRecordingRegeneration(targetKey, now, patch),
         wakeTriggers: () => scheduler.requestPeriodic("session_triggers"),
       }),
     onPocketNoteChanged: async (change) => {
