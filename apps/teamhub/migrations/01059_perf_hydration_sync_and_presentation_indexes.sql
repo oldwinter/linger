@@ -199,6 +199,7 @@ DECLARE
     v_idx_oid oid;
     v_idx_valid boolean := false;
     v_fn_def text;
+    v_fn_proconfig text[];
 BEGIN
     PERFORM pg_catalog.set_config('search_path', '', true);
     v_idx_oid := pg_catalog.to_regclass('public.river_job_document_text_sync_pending_idx');
@@ -244,10 +245,14 @@ BEGIN
     END IF;
 
     v_fn_def := pg_catalog.pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure);
+    SELECT p.proconfig INTO v_fn_proconfig
+    FROM pg_catalog.pg_proc p
+    WHERE p.oid = 'public.enqueue_document_text_sync(text)'::regprocedure;
     IF NOT (v_idx_oid IS NOT NULL AND v_idx_valid)
         OR pg_catalog.strpos(v_fn_def, 'WHERE NOT EXISTS') > 0
         OR pg_catalog.strpos(v_fn_def, 'pg_advisory_xact_lock') > 0
-        OR pg_catalog.strpos(v_fn_def, 'SET search_path') = 0
+        OR v_fn_proconfig IS NULL
+        OR NOT ('search_path=public, pg_temp' = ANY (v_fn_proconfig))
     THEN
         CREATE OR REPLACE FUNCTION public.enqueue_document_text_sync(target_document_id text) RETURNS void
             LANGUAGE plpgsql

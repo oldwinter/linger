@@ -448,7 +448,8 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveAtomicInvarian
 		}
 
 		// Pre-create the canonical valid river_job index alongside a legacy
-		// unique_violation function body that lacks SET search_path.
+		// unique_violation function body whose proconfig is NULL yet contains
+		// a misleading comment mentioning "SET search_path".
 		if _, err := tempDB.ExecContext(ctx, `
 			CREATE UNIQUE INDEX river_job_document_text_sync_pending_idx
 			    ON public.river_job ((args ->> 'document_id'))
@@ -461,6 +462,7 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveAtomicInvarian
 			DECLARE
 			    v_constraint text;
 			BEGIN
+			    -- Caller may SET search_path before enqueue.
 			    BEGIN
 			        INSERT INTO river_job(kind, queue, args, max_attempts)
 			        VALUES ('document_text.sync', 'indexing', jsonb_build_object('document_id', target_document_id), 6);
@@ -474,6 +476,18 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveAtomicInvarian
 			END $$;
 		`); err != nil {
 			t.Fatalf("seed valid index + legacy unpinned function: %v", err)
+		}
+
+		var proconfigNullBefore bool
+		if err := tempDB.QueryRowContext(ctx, `
+			SELECT p.proconfig IS NULL
+			FROM pg_catalog.pg_proc p
+			WHERE p.oid = 'public.enqueue_document_text_sync(text)'::regprocedure
+		`).Scan(&proconfigNullBefore); err != nil {
+			t.Fatalf("check legacy proconfig before UpTo 1059: %v", err)
+		}
+		if !proconfigNullBefore {
+			t.Fatal("precondition failed: expected legacy function proconfig IS NULL")
 		}
 
 		var oidBefore uint32
@@ -501,12 +515,17 @@ func TestPerfHydrationSyncAndPresentationIndexesMigration01059LiveAtomicInvarian
 			t.Fatalf("UpTo 1059 unexpectedly replaced valid river_job index: oid %d -> %d", oidBefore, oidAfter)
 		}
 
-		var fnDef string
-		if err := tempDB.QueryRowContext(ctx, `SELECT pg_catalog.pg_get_functiondef('public.enqueue_document_text_sync(text)'::regprocedure)`).Scan(&fnDef); err != nil {
-			t.Fatalf("read upgraded function def: %v", err)
+		var hasPinnedSearchPath bool
+		if err := tempDB.QueryRowContext(ctx, `
+			SELECT p.proconfig IS NOT NULL
+			   AND 'search_path=public, pg_temp' = ANY (p.proconfig)
+			FROM pg_catalog.pg_proc p
+			WHERE p.oid = 'public.enqueue_document_text_sync(text)'::regprocedure
+		`).Scan(&hasPinnedSearchPath); err != nil {
+			t.Fatalf("read upgraded function proconfig: %v", err)
 		}
-		if !strings.Contains(fnDef, "SET search_path") {
-			t.Fatalf("expected upgraded enqueue_document_text_sync to contain SET search_path, got:\n%s", fnDef)
+		if !hasPinnedSearchPath {
+			t.Fatal("expected upgraded enqueue_document_text_sync pg_proc.proconfig to contain search_path=public, pg_temp")
 		}
 		verifyEnqueueUnderEmptySearchPath(t, ctx, tempDB, "doc_legacy_unpinned_upgraded")
 		assertIssue2333IndexCatalogState(t, ctx, tempDB, true, "after upgrading legacy unpinned function")
