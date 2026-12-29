@@ -53,7 +53,9 @@ signed app the installed app replaces itself with. The release's signed
 manifest lists it (scripts/ci/desktop-release.sh manifest).
 """
 import argparse
+import atexit
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import json
 import os
 import plistlib
@@ -1342,6 +1344,9 @@ _MDUTIL_TIMEOUT_SECONDS = 5
 _SYNC_TIMEOUT_SECONDS = 5.0
 _LSOF_TIMEOUT_SECONDS = 5
 _SUBPROCESS_REAP_RESERVE_SECONDS = 0.3
+_DEADLINE_HANDOFF_MARGIN_SECONDS = 0.015
+_DEFERRED_REAPER_MAX_ERROR_RETRIES = 3
+_DEFERRED_REAPER_ERROR_BACKOFF_SECONDS = 0.02
 _LSOF_MAX_LINES = 20
 _LSOF_MAX_CHARS = 1500
 _LSOF_MAX_BYTES = 8192
@@ -1350,8 +1355,12 @@ _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 _UNREAPED_SUBPROCESSES_LOCK = threading.Lock()
+_UNREAPED_SUBPROCESSES_COND = threading.Condition(_UNREAPED_SUBPROCESSES_LOCK)
 _UNREAPED_SUBPROCESSES = {}
 _DEFERRED_REAPER_THREADS = set()
+_DEFERRED_REAPER_ACTIVE_USERS = 0
+_ATEXIT_REAPER_REGISTERED = False
+_REAL_POPEN_TYPE = subprocess.Popen
 
 
 class _UnconfirmedDmgDetachError(RuntimeError):
@@ -1366,16 +1375,89 @@ def _warn(message):
         pass
 
 
+def _set_reaped_returncode(proc, status=None):
+    """Populates `proc.returncode` after `os.waitpid` directly reaped a real `Popen`."""
+    if getattr(proc, "returncode", None) is not None:
+        return
+    if status is not None:
+        to_exitcode = getattr(os, "waitstatus_to_exitcode", None)
+        if to_exitcode is not None:
+            try:
+                proc.returncode = to_exitcode(status)
+                return
+            except ValueError:
+                pass
+    try:
+        proc.returncode = -9
+    except Exception:
+        pass
+
+
+def _try_reap_tracked_process(proc, *, blocking=False, timeout=None):
+    """Attempts to reap `proc`; returns `(reaped, errored)`.
+
+    Returns `reaped=True` ONLY when reaping is genuinely confirmed (`proc.returncode`
+    is populated, `proc.poll()` returned non-None, or `os.waitpid` confirmed exit /
+    `ECHILD` on a real `subprocess.Popen`). Never drops `proc` on exceptions.
+    """
+    if getattr(proc, "returncode", None) is not None:
+        return True, False
+
+    errored = False
+    try:
+        if proc.poll() is not None:
+            return True, False
+    except Exception:
+        errored = True
+
+    if blocking:
+        try:
+            if timeout is None:
+                proc.wait()
+            else:
+                proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            errored = True
+        if getattr(proc, "returncode", None) is not None:
+            return True, False
+        try:
+            if proc.poll() is not None:
+                return True, False
+        except Exception:
+            errored = True
+
+    if isinstance(proc, _REAL_POPEN_TYPE):
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            try:
+                reaped_pid, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError as error:
+                if error.errno == errno.ECHILD:
+                    _set_reaped_returncode(proc)
+                    return True, False
+                errored = True
+            except OSError:
+                errored = True
+            else:
+                if reaped_pid == pid:
+                    _set_reaped_returncode(proc, status)
+                    return True, False
+
+    if getattr(proc, "returncode", None) is not None:
+        return True, False
+    return False, errored
+
+
 def _reap_tracked_subprocesses():
-    """Non-blocking sweep of deferred-reap subprocesses that have already exited."""
+    """Non-blocking sweep of deferred-reap subprocesses; removes ONLY confirmed-reaped entries."""
     with _UNREAPED_SUBPROCESSES_LOCK:
         pending = list(_UNREAPED_SUBPROCESSES.items())
     reaped_ids = []
     for key, proc in pending:
-        try:
-            if proc.poll() is not None:
-                reaped_ids.append(key)
-        except Exception:
+        reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+        if reaped:
             reaped_ids.append(key)
     if reaped_ids:
         with _UNREAPED_SUBPROCESSES_LOCK:
@@ -1383,43 +1465,176 @@ def _reap_tracked_subprocesses():
                 _UNREAPED_SUBPROCESSES.pop(key, None)
 
 
-def _track_unreaped_process(proc):
-    """Records a killed-but-unreaped child and starts a daemon thread to finish reaping it."""
-    key = id(proc)
-    pid = getattr(proc, "pid", None)
+def _atexit_reap_tracked_subprocesses():
+    """Process-exit safety net that drains any tracked unreaped subprocesses."""
     with _UNREAPED_SUBPROCESSES_LOCK:
-        if key in _UNREAPED_SUBPROCESSES:
-            return
-        _UNREAPED_SUBPROCESSES[key] = proc
-
-    _warn(
-        f"warning: subprocess pid={pid} remained unreaped after kill within detach "
-        "deadline; deferring reap to background daemon thread"
-    )
-
-    def _deferred_reap():
+        pending = list(_UNREAPED_SUBPROCESSES.items())
+    for key, proc in pending:
         try:
-            if proc.poll() is None:
-                proc.wait()
+            reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+            if not reaped:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                reaped, _ = _try_reap_tracked_process(proc, blocking=True, timeout=1.0)
+            if reaped:
+                with _UNREAPED_SUBPROCESSES_LOCK:
+                    _UNREAPED_SUBPROCESSES.pop(key, None)
         except Exception:
             pass
-        finally:
-            with _UNREAPED_SUBPROCESSES_LOCK:
-                _UNREAPED_SUBPROCESSES.pop(key, None)
-                _DEFERRED_REAPER_THREADS.discard(threading.current_thread())
 
+
+def _ensure_atexit_reaper_registered_locked():
+    """Registers the process-wide `atexit` drain hook once idempotently (caller holds lock)."""
+    global _ATEXIT_REAPER_REGISTERED
+    if not _ATEXIT_REAPER_REGISTERED:
+        atexit.register(_atexit_reap_tracked_subprocesses)
+        _ATEXIT_REAPER_REGISTERED = True
+
+
+def _singleton_reaper_loop():
+    """Bounded singleton daemon reaper that drains `_UNREAPED_SUBPROCESSES`."""
+    current = threading.current_thread()
+    error_counts = {}
+    stalled_keys = set()
+    try:
+        while True:
+            with _UNREAPED_SUBPROCESSES_COND:
+                live_keys = set(_UNREAPED_SUBPROCESSES.keys())
+                stalled_keys.intersection_update(live_keys)
+                for stale_key in list(error_counts.keys()):
+                    if stale_key not in live_keys:
+                        error_counts.pop(stale_key, None)
+                actionable = [
+                    (key, proc)
+                    for key, proc in _UNREAPED_SUBPROCESSES.items()
+                    if key not in stalled_keys
+                ]
+                if not actionable:
+                    if _DEFERRED_REAPER_ACTIVE_USERS > 0:
+                        _UNREAPED_SUBPROCESSES_COND.wait(timeout=0.5)
+                        continue
+                    # Remove self while holding the lock before returning so a concurrent
+                    # caller never mistakes an exiting reaper for an active singleton.
+                    _DEFERRED_REAPER_THREADS.discard(current)
+                    return
+
+            need_error_backoff = False
+            for key, proc in actionable:
+                # Keep each wait slice bounded so a slow/D-state child never starves
+                # reaping of other deferred children in the singleton reaper.
+                wait_slice = 0.1 if len(actionable) == 1 else 0.05
+                reaped, errored = _try_reap_tracked_process(
+                    proc, blocking=True, timeout=wait_slice
+                )
+                if reaped:
+                    with _UNREAPED_SUBPROCESSES_LOCK:
+                        _UNREAPED_SUBPROCESSES.pop(key, None)
+                    error_counts.pop(key, None)
+                    stalled_keys.discard(key)
+                    continue
+                if errored:
+                    attempts = error_counts.get(key, 0) + 1
+                    error_counts[key] = attempts
+                    if attempts >= _DEFERRED_REAPER_MAX_ERROR_RETRIES:
+                        stalled_keys.add(key)
+                        pid = getattr(proc, "pid", None)
+                        _warn(
+                            f"warning: deferred reaper encountered repeated errors waiting "
+                            f"on pid={pid}; keeping process tracked for sweep/atexit reaping"
+                        )
+                    else:
+                        need_error_backoff = True
+
+            if need_error_backoff:
+                with _UNREAPED_SUBPROCESSES_COND:
+                    _UNREAPED_SUBPROCESSES_COND.wait(
+                        timeout=_DEFERRED_REAPER_ERROR_BACKOFF_SECONDS
+                    )
+    finally:
+        with _UNREAPED_SUBPROCESSES_LOCK:
+            _DEFERRED_REAPER_THREADS.discard(current)
+
+
+def _ensure_singleton_reaper_started_locked():
+    """Ensures the bounded singleton reaper thread is running (caller holds lock).
+
+    Publishes the thread into `_DEFERRED_REAPER_THREADS` ONLY after `start()`
+    succeeds so concurrent joiners can never observe an unstarted thread.
+    Returns `None` on success or the caught `(RuntimeError, OSError)`.
+    """
+    dead = [t for t in _DEFERRED_REAPER_THREADS if not t.is_alive()]
+    for thread in dead:
+        _DEFERRED_REAPER_THREADS.discard(thread)
+    if _DEFERRED_REAPER_THREADS:
+        return None
     reaper = threading.Thread(
-        target=_deferred_reap,
-        name=f"linger-dmg-reaper-{pid if pid is not None else key}",
+        target=_singleton_reaper_loop,
+        name="linger-dmg-reaper",
         daemon=True,
     )
-    with _UNREAPED_SUBPROCESSES_LOCK:
-        _DEFERRED_REAPER_THREADS.add(reaper)
     try:
         reaper.start()
-    except RuntimeError:
-        with _UNREAPED_SUBPROCESSES_LOCK:
-            _DEFERRED_REAPER_THREADS.discard(reaper)
+    except (RuntimeError, OSError) as error:
+        return error
+    _DEFERRED_REAPER_THREADS.add(reaper)
+    return None
+
+
+def _acquire_deferred_reaper(context_label):
+    """Ensures the bounded singleton reaper is ready BEFORE spawning an optional subprocess."""
+    global _DEFERRED_REAPER_ACTIVE_USERS
+    _reap_tracked_subprocesses()
+    with _UNREAPED_SUBPROCESSES_COND:
+        _ensure_atexit_reaper_registered_locked()
+        _DEFERRED_REAPER_ACTIVE_USERS += 1
+        start_error = _ensure_singleton_reaper_started_locked()
+        if start_error is not None:
+            _DEFERRED_REAPER_ACTIVE_USERS = max(0, _DEFERRED_REAPER_ACTIVE_USERS - 1)
+    if start_error is not None:
+        _warn(
+            f"warning: skipping optional {context_label} subprocess because deferred "
+            f"reaper thread could not start: {start_error}"
+        )
+        return False
+    return True
+
+
+def _release_deferred_reaper():
+    """Releases an optional subprocess reservation and notifies the singleton reaper."""
+    global _DEFERRED_REAPER_ACTIVE_USERS
+    with _UNREAPED_SUBPROCESSES_COND:
+        _DEFERRED_REAPER_ACTIVE_USERS = max(0, _DEFERRED_REAPER_ACTIVE_USERS - 1)
+        _UNREAPED_SUBPROCESSES_COND.notify_all()
+    _reap_tracked_subprocesses()
+
+
+def _track_unreaped_process(proc):
+    """Records a killed-but-unreaped child and wakes/starts the bounded singleton reaper.
+
+    Always keeps `proc` in `_UNREAPED_SUBPROCESSES` until reaping is genuinely
+    confirmed, even if starting the background thread fails.
+    """
+    key = id(proc)
+    pid = getattr(proc, "pid", None)
+    with _UNREAPED_SUBPROCESSES_COND:
+        _ensure_atexit_reaper_registered_locked()
+        already_tracked = key in _UNREAPED_SUBPROCESSES
+        _UNREAPED_SUBPROCESSES[key] = proc
+        start_error = _ensure_singleton_reaper_started_locked()
+        _UNREAPED_SUBPROCESSES_COND.notify_all()
+
+    if not already_tracked:
+        _warn(
+            f"warning: subprocess pid={pid} remained unreaped after kill within detach "
+            "deadline; deferring reap to background daemon thread"
+        )
+    if start_error is not None:
+        _warn(
+            f"warning: failed to start deferred reaper thread for pid={pid} "
+            f"({start_error}); keeping process tracked for sweep/atexit reaping"
+        )
 
 
 def _wait_for_deferred_reapers(timeout=2.0):
@@ -1451,13 +1666,15 @@ def _reap_subprocess(
 ):
     """Stops and reaps a subprocess strictly within `deadline`.
 
-    Clamps post-kill waiting strictly to real remaining time (never exceeding
-    `deadline`). If a killed child still has not exited when `deadline` is
-    reached, explicitly tracks it in a daemon deferred reaper so no zombie is
-    abandoned silently.
+    Clamps post-kill waiting strictly to real remaining time minus
+    `_DEADLINE_HANDOFF_MARGIN_SECONDS` so real-clock handoff and unwinding stay
+    strictly within `deadline`. If a killed child still has not exited when the
+    margin is reached, explicitly tracks it in the bounded singleton deferred
+    reaper (with sweep/`atexit` fallback) so no zombie is abandoned silently.
     """
     _reap_tracked_subprocesses()
-    if proc.poll() is not None:
+    reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+    if reaped:
         return
     reap_cap = max(0.0, float(reap_reserve))
     if graceful:
@@ -1470,7 +1687,8 @@ def _reap_subprocess(
                 proc.wait(timeout=min(0.1, grace_wait))
             except (subprocess.TimeoutExpired, OSError):
                 pass
-    if proc.poll() is None:
+    reaped, _ = _try_reap_tracked_process(proc, blocking=False)
+    if not reaped:
         try:
             proc.kill()
         except OSError:
@@ -1479,8 +1697,11 @@ def _reap_subprocess(
             reap_wait = reap_cap if reap_cap > 0 else _SUBPROCESS_REAP_RESERVE_SECONDS
         else:
             remaining = deadline - monotonic()
-            if remaining > 0:
-                reap_wait = min(reap_cap, remaining) if reap_cap > 0 else remaining
+            available_wait = remaining - _DEADLINE_HANDOFF_MARGIN_SECONDS
+            if available_wait > 0:
+                reap_wait = (
+                    min(reap_cap, available_wait) if reap_cap > 0 else available_wait
+                )
             else:
                 reap_wait = 0.0
         if reap_wait > 0:
@@ -1488,12 +1709,7 @@ def _reap_subprocess(
                 proc.wait(timeout=reap_wait)
             except (subprocess.TimeoutExpired, OSError):
                 pass
-        reaped = getattr(proc, "returncode", None) is not None
-        if not reaped:
-            try:
-                reaped = proc.poll() is not None
-            except OSError:
-                reaped = False
+        reaped, _ = _try_reap_tracked_process(proc, blocking=False)
         if not reaped:
             _track_unreaped_process(proc)
 
@@ -1507,9 +1723,9 @@ def _flush_filesystem_buffers(
 ):
     """Best-effort abortable kernel filesystem buffer flush bounded by deadline.
 
-    Runs the system `sync` binary in a child process with an explicit reserved
-    child-reap window so a slow or stalled flush never blocks past the detach
-    budget and never leaves an unreaped child. Non-fatal.
+    Ensures the bounded singleton deferred reaper is ready before launching the
+    optional `sync` subprocess so a slow or stalled flush never blocks past the
+    detach budget and never leaves an unreaped child. Non-fatal.
     """
     sync_bin = shutil.which("sync")
     if not sync_bin and os.path.isfile("/bin/sync"):
@@ -1527,34 +1743,40 @@ def _flush_filesystem_buffers(
     if (work_deadline - monotonic()) <= 0:
         return False
 
-    try:
-        proc = subprocess.Popen(
-            [sync_bin],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        _warn(f"warning: failed to start sync flush ({sync_bin}): {error}")
+    if not _acquire_deferred_reaper("sync flush"):
         return False
 
     completed = False
     try:
-        wait_timeout = work_deadline - monotonic()
-        if wait_timeout > 0:
-            proc.wait(timeout=wait_timeout)
-            completed = proc.returncode == 0
-    except subprocess.TimeoutExpired:
-        completed = False
-    except (OSError, subprocess.SubprocessError):
-        completed = False
+        try:
+            proc = subprocess.Popen(
+                [sync_bin],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            _warn(f"warning: failed to start sync flush ({sync_bin}): {error}")
+            return False
+
+        try:
+            wait_timeout = work_deadline - monotonic()
+            if wait_timeout > 0:
+                proc.wait(timeout=wait_timeout)
+                completed = proc.returncode == 0
+        except subprocess.TimeoutExpired:
+            completed = False
+        except (OSError, subprocess.SubprocessError):
+            completed = False
+        finally:
+            _reap_subprocess(
+                proc,
+                deadline=effective_deadline,
+                monotonic=monotonic,
+                reap_reserve=reserve,
+                graceful=False,
+            )
     finally:
-        _reap_subprocess(
-            proc,
-            deadline=effective_deadline,
-            monotonic=monotonic,
-            reap_reserve=reserve,
-            graceful=False,
-        )
+        _release_deferred_reaper()
     return completed
 
 
@@ -1968,127 +2190,132 @@ def _run_bounded_diagnostic_command(
     read_deadline = effective_deadline - reserve
     if (read_deadline - monotonic()) <= 0:
         return "", "diagnostics skipped: detach time budget exhausted"
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        return "", f"{' '.join(cmd)} failed: {error}"
-
+    if not _acquire_deferred_reaper("diagnostic"):
+        return "", "diagnostics skipped: deferred reaper unavailable"
     chunks = []
     total_bytes = 0
     truncated = False
     timed_out = False
-    selector = None
     try:
-        stdout = proc.stdout
-        if stdout is not None:
-            fd = None
-            try:
-                fd = stdout.fileno()
-            except (AttributeError, OSError, ValueError):
-                fd = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            return "", f"{' '.join(cmd)} failed: {error}"
 
-            if fd is not None:
-                selector = selectors.DefaultSelector()
-                selector.register(fd, selectors.EVENT_READ)
-                while True:
-                    remaining_read = read_deadline - monotonic()
-                    if remaining_read <= 0:
-                        timed_out = True
-                        break
-                    events = selector.select(timeout=min(remaining_read, 0.05))
-                    if not events:
-                        if proc.poll() is not None and not selector.select(timeout=0):
+        selector = None
+        try:
+            stdout = proc.stdout
+            if stdout is not None:
+                fd = None
+                try:
+                    fd = stdout.fileno()
+                except (AttributeError, OSError, ValueError):
+                    fd = None
+
+                if fd is not None:
+                    selector = selectors.DefaultSelector()
+                    selector.register(fd, selectors.EVENT_READ)
+                    while True:
+                        remaining_read = read_deadline - monotonic()
+                        if remaining_read <= 0:
+                            timed_out = True
                             break
-                        continue
-                    to_read = min(4096, max_bytes - total_bytes + 1)
-                    if to_read <= 0:
-                        truncated = True
-                        break
-                    data = os.read(fd, to_read)
-                    if not data:
-                        break
-                    if total_bytes + len(data) > max_bytes:
-                        keep = max_bytes - total_bytes
-                        if keep > 0:
-                            chunks.append(data[:keep])
-                        total_bytes = max_bytes
-                        truncated = True
-                        break
-                    chunks.append(data)
-                    total_bytes += len(data)
-                    non_empty = [
-                        line.rstrip()
-                        for line in b"".join(chunks)
-                        .decode("utf-8", errors="replace")
-                        .splitlines()
-                        if line.strip()
-                    ]
-                    if (
-                        len(non_empty) > max_lines
-                        or len("\n".join(non_empty)) > max_chars
-                    ):
-                        truncated = True
-                        break
-            else:
-                while True:
-                    if read_deadline - monotonic() <= 0:
-                        timed_out = True
-                        break
-                    to_read = min(4096, max_bytes - total_bytes + 1)
-                    if to_read <= 0:
-                        truncated = True
-                        break
-                    data = stdout.read(to_read)
-                    if not data:
-                        break
-                    if isinstance(data, str):
-                        data = data.encode("utf-8", errors="replace")
-                    if total_bytes + len(data) > max_bytes:
-                        keep = max_bytes - total_bytes
-                        if keep > 0:
-                            chunks.append(data[:keep])
-                        total_bytes = max_bytes
-                        truncated = True
-                        break
-                    chunks.append(data)
-                    total_bytes += len(data)
-                    non_empty = [
-                        line.rstrip()
-                        for line in b"".join(chunks)
-                        .decode("utf-8", errors="replace")
-                        .splitlines()
-                        if line.strip()
-                    ]
-                    if (
-                        len(non_empty) > max_lines
-                        or len("\n".join(non_empty)) > max_chars
-                    ):
-                        truncated = True
-                        break
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return "", f"{' '.join(cmd)} failed: {error}"
+                        events = selector.select(timeout=min(remaining_read, 0.05))
+                        if not events:
+                            if proc.poll() is not None and not selector.select(timeout=0):
+                                break
+                            continue
+                        to_read = min(4096, max_bytes - total_bytes + 1)
+                        if to_read <= 0:
+                            truncated = True
+                            break
+                        data = os.read(fd, to_read)
+                        if not data:
+                            break
+                        if total_bytes + len(data) > max_bytes:
+                            keep = max_bytes - total_bytes
+                            if keep > 0:
+                                chunks.append(data[:keep])
+                            total_bytes = max_bytes
+                            truncated = True
+                            break
+                        chunks.append(data)
+                        total_bytes += len(data)
+                        non_empty = [
+                            line.rstrip()
+                            for line in b"".join(chunks)
+                            .decode("utf-8", errors="replace")
+                            .splitlines()
+                            if line.strip()
+                        ]
+                        if (
+                            len(non_empty) > max_lines
+                            or len("\n".join(non_empty)) > max_chars
+                        ):
+                            truncated = True
+                            break
+                else:
+                    while True:
+                        if read_deadline - monotonic() <= 0:
+                            timed_out = True
+                            break
+                        to_read = min(4096, max_bytes - total_bytes + 1)
+                        if to_read <= 0:
+                            truncated = True
+                            break
+                        data = stdout.read(to_read)
+                        if not data:
+                            break
+                        if isinstance(data, str):
+                            data = data.encode("utf-8", errors="replace")
+                        if total_bytes + len(data) > max_bytes:
+                            keep = max_bytes - total_bytes
+                            if keep > 0:
+                                chunks.append(data[:keep])
+                            total_bytes = max_bytes
+                            truncated = True
+                            break
+                        chunks.append(data)
+                        total_bytes += len(data)
+                        non_empty = [
+                            line.rstrip()
+                            for line in b"".join(chunks)
+                            .decode("utf-8", errors="replace")
+                            .splitlines()
+                            if line.strip()
+                        ]
+                        if (
+                            len(non_empty) > max_lines
+                            or len("\n".join(non_empty)) > max_chars
+                        ):
+                            truncated = True
+                            break
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return "", f"{' '.join(cmd)} failed: {error}"
+        finally:
+            if selector is not None:
+                try:
+                    selector.close()
+                except Exception:
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            _reap_subprocess(
+                proc,
+                deadline=effective_deadline,
+                monotonic=monotonic,
+                reap_reserve=reserve,
+                graceful=(not truncated and not timed_out),
+            )
     finally:
-        if selector is not None:
-            try:
-                selector.close()
-            except Exception:
-                pass
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
-        _reap_subprocess(
-            proc,
-            deadline=effective_deadline,
-            monotonic=monotonic,
-            reap_reserve=reserve,
-            graceful=(not truncated and not timed_out),
-        )
+        _release_deferred_reaper()
 
     raw_text = b"".join(chunks).decode("utf-8", errors="replace")
     output = _truncate_diagnostic_output(
@@ -2462,7 +2689,7 @@ def _format_timeout_diagnostic(error, label, timeout):
 
 def _remaining_budget_timeout(cap, deadline, monotonic):
     remaining = deadline - monotonic()
-    if remaining <= 0:
+    if remaining <= _DEADLINE_HANDOFF_MARGIN_SECONDS + 1e-6:
         return None
     return min(float(cap), remaining)
 
