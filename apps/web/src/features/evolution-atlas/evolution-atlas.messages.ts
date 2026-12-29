@@ -1429,13 +1429,13 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_voice_vocab_wiki_languages_ui_v0162_after:
     "Manage personal terms directly in Settings › Voice, review and import read-only Personal Wiki term suggestions without altering Wiki pages, and set spoken capture language independently from summary output language (PR #2971).",
   node_live_studio_tower_60fps_camera_v0162_title:
-    "Live Studio 3D Agent Tower 60fps frame budget and 2D/3D camera polish",
+    "Live Studio 3D Agent Tower adaptive 60fps frame budget and 2D/3D camera polish",
   node_live_studio_tower_60fps_camera_v0162_summary:
-    "Optimize Live Studio 3D Agent Tower rendering for a steady 60fps frame budget with geometry and nameplate caching, backdrop lifecycle cleanup, and smoother 2D-to-3D camera transitions.",
+    "Optimize Live Studio 3D Agent Tower with an adaptive 60/30/12/6fps frame budget (targeting 60fps during interaction and stepping down when idle), geometry and nameplate caching, backdrop lifecycle cleanup, and smoother 2D-to-3D camera transitions.",
   node_live_studio_tower_60fps_camera_v0162_before:
     "Complex 3D Agent Tower scenes could drop frames during camera pans, retain idle backdrop work, and feel abrupt when switching between 2D and 3D viewpoints.",
   node_live_studio_tower_60fps_camera_v0162_after:
-    "Keep Live Studio 3D Agent Tower responsive with frame-budgeted updates, cached geometries and nameplates, clean backdrop teardown when inactive, and calibrated 2D/3D camera easing (PR #3051).",
+    "Keep Live Studio 3D Agent Tower responsive with an adaptive 60/30/12/6fps frame budget that targets 60fps during interaction and steps down automatically when ambient, idle, or blurred, alongside cached geometries and nameplates, clean backdrop teardown when inactive, and calibrated 2D/3D camera easing (PR #3051).",
   node_calm_motion_undo_trash_lookaround_v0162_title:
     "Cross-platform calm motion, hover-paused Undo, steady Trash badge, and Look Around wrap",
   node_calm_motion_undo_trash_lookaround_v0162_summary:
@@ -1503,11 +1503,11 @@ export const atlasMilestoneMessages = defineMessages("atlasMilestones", {
   node_standalone_gateway_mode_readiness_v0164_title:
     "Standalone gateway confirmed-mode actions, Air-Gapped retry, and zero-shift toolbar",
   node_standalone_gateway_mode_readiness_v0164_summary:
-    "Wait for confirmed controller state before offering Desktop standalone gateway mode actions or toggling Air-Gapped mode, auto-retry missed reads or notifications on visible polls, and keep toolbar controls steady.",
+    "Gate Desktop standalone gateway mode actions on confirmed gateway mode and the Air-Gapped switch independently on confirmed Air-Gapped state, auto-retry failed reads or missed startup updates on visible polls, and keep toolbar controls steady.",
   node_standalone_gateway_mode_readiness_v0164_before:
     "Opening the Desktop standalone gateway console could briefly show full-workspace return buttons before mode confirmation, allow premature Air-Gapped toggles, miss a late startup notification, or shift toolbar buttons as readings loaded.",
   node_standalone_gateway_mode_readiness_v0164_after:
-    "Shows setup, exit, and Air-Gapped controls in Desktop gateway.html only after confirming controller state, retries failed reads and unsettled startup controls on visible polls while honoring live events over stale replies, and reserves toolbar space for zero-shift loading (commits 6cbe0743, c07a2d67).",
+    "In Desktop gateway.html, setup and exit mode actions wait for confirmed gateway mode while the Air-Gapped switch independently waits for confirmed Air-Gapped state; visible polls automatically retry failed reads and unsettled startup controls while honoring live events over stale replies, and reserved toolbar space keeps buttons steady as readings load (commits 6cbe0743, c07a2d67).",
   node_win11_mcpproxy_shadowgit_probe_v0164_title:
     "Windows mcpproxy stdio allowlist and Win11 shadow-git / lookaroundprobe cancel hardening",
   node_win11_mcpproxy_shadowgit_probe_v0164_summary:

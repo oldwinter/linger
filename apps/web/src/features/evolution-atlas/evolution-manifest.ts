@@ -20,12 +20,15 @@ export const GENESIS_TELEMETRY: GenesisTelemetry = {
   firstForkPr: 4,
   firstForkCommit: "28df5e91",
   firstForkDate: "2026-11-13",
-  // Snapshot of v0.16.4 at c07a2d676 (2026-12-29), excluding post-tag main commits
-  // (#2866/#3088/#3089/#3093+) and this Evolution Atlas PR.
+  // Snapshot of v0.16.4 at c07a2d676 (2026-12-29), scoped strictly to v0.16.4's
+  // git ancestry (v0.16.3 -> #3086 -> #3083 -> 6cbe0743 -> c07a2d67); excludes
+  // non-ancestor main commits (#2866/#3088/#3089/#3093+, PR #3092's merge commit
+  // 189e4f9f, and this Evolution Atlas PR).
   // forkExclusiveCommits: `git rev-list --count 51527e474..v0.16.4` = 3403 (3333 + 60 + 6 + 4).
   // mergedPrs: `gh api "search/issues?q=repo:oldwinter/linger+is:pr+is:merged+merged:<=2026-12-29T04:54:54Z"`
-  // anchored to #3083 mergedAt (1826 + 68 squashed PRs in v0.16.1..v0.16.4; v0.16.4 tagged
-  // PR #3092's tip commit c07a2d676 directly before merge commit 189e4f9f5 landed at 05:36:41Z).
+  // anchored to #3083 mergedAt (1826 + 68 squashed PRs in v0.16.1..v0.16.4; the
+  // v0.16.4 tag points directly to PR #3092's tip commit c07a2d67 rather than its
+  // main merge commit 189e4f9f, so #2866 and #3088 on main are not ancestors of v0.16.4).
   latestReleaseTag: "v0.16.4",
   latestReleaseDate: "2026-12-29",
   forkExclusiveCommits: 3403,
@@ -3790,9 +3793,10 @@ export const EVOLUTION_NODES: readonly EvolutionNodeDefinition[] = [
   },
 
   // --- v0.16.4 Milestones ---
-  // v0.16.4 tagged PR #3092's tip commit c07a2d67 directly (both 6cbe0743 and
-  // c07a2d67 are inside v0.16.3..v0.16.4; PR #3092's merge commit 189e4f9f
-  // landed on main afterward).
+  // The v0.16.4 tag points directly to PR #3092's tip commit c07a2d67
+  // (ancestry: v0.16.3 -> #3086 -> #3083 -> 6cbe0743 -> c07a2d67), so both
+  // 6cbe0743 and c07a2d67 are inside v0.16.3..v0.16.4 while PR #3092's merge
+  // commit 189e4f9f on main is outside v0.16.4's ancestry.
   {
     id: "standalone-gateway-mode-readiness-v0164",
     epochId: "craft",

@@ -672,6 +672,10 @@ describe("EvolutionAtlasPage", () => {
     expect(getActiveSpineTickLabels()).toEqual(["v0.16.4"]);
 
     // Index the raw release-videos manifest independently of the production resolver under test.
+    // The Inspector card resolves exact node version first (falling back to the latest v0.16.*
+    // series entry), whereas the shared v0.16 Genesis spine badge resolves the v0.16.* series
+    // entry independently. Keep both expectations decoupled so future v0.16.5+ additions never
+    // drift.
     const manifestByExactVersion = new Map(
       rawReleaseVideosManifest.releases.map((entry) => [entry.version, entry]),
     );
@@ -681,40 +685,47 @@ describe("EvolutionAtlasPage", () => {
       [...rawReleaseVideosManifest.releases]
         .reverse()
         .find((entry) => /^v0\.16\.\d+$/u.test(entry.version)) ?? null;
-    const expectedV164Film = exactV164 ?? latestV16SeriesFilm;
+    const expectedV164CardFilm = exactV164 ?? latestV16SeriesFilm;
 
-    if (expectedV164Film?.status === "ready") {
+    // 1) Inspector card expectation (exact v0.16.4 first, then v0.16.* series fallback)
+    if (expectedV164CardFilm?.status === "ready") {
       const v164FilmCard = within(inspector).getByTestId(
         "evolution-inspector-release-film",
       );
       expect(v164FilmCard).toHaveAttribute(
         "data-version",
-        expectedV164Film.version,
+        expectedV164CardFilm.version,
       );
       expect(v164FilmCard).toHaveAttribute("data-availability", "ready");
-      expect(
-        screen.getByTestId(
-          `evolution-spine-video-badge-${expectedV164Film.version}`,
-        ),
-      ).toBeInTheDocument();
-    } else if (expectedV164Film) {
+    } else if (expectedV164CardFilm) {
       const v164FilmCard = within(inspector).getByTestId(
         "evolution-inspector-release-film",
       );
       expect(v164FilmCard).toHaveAttribute(
         "data-version",
-        expectedV164Film.version,
+        expectedV164CardFilm.version,
       );
       expect(v164FilmCard).toHaveAttribute("data-availability", "upcoming");
-      expect(
-        screen.queryByTestId(
-          `evolution-spine-video-badge-${expectedV164Film.version}`,
-        ),
-      ).not.toBeInTheDocument();
     } else {
       expect(
         within(inspector).queryByTestId("evolution-inspector-release-film"),
       ).not.toBeInTheDocument();
+    }
+
+    // 2) Shared v0.16 Genesis spine badge expectation (strictly tracks latest v0.16.* series entry)
+    if (latestV16SeriesFilm?.status === "ready") {
+      expect(
+        screen.getByTestId(
+          `evolution-spine-video-badge-${latestV16SeriesFilm.version}`,
+        ),
+      ).toBeInTheDocument();
+    } else if (latestV16SeriesFilm) {
+      expect(
+        screen.queryByTestId(
+          `evolution-spine-video-badge-${latestV16SeriesFilm.version}`,
+        ),
+      ).not.toBeInTheDocument();
+    } else {
       expect(
         screen.queryByTestId("evolution-spine-video-badge-v0.16.4"),
       ).not.toBeInTheDocument();
@@ -781,17 +792,20 @@ describe("EvolutionAtlasPage", () => {
     );
   });
 
-  it("handles mocked v0.16.4 ready and upcoming release-film states cleanly without drift", () => {
+  it("decouples exact v0.16.4 card resolution from v0.16.* spine badge resolution across ready, upcoming, and v0.16.5+ series combinations", () => {
     setSkipEvolutionStrataCanvasForTest(true);
     const realResolve = evolutionReleaseVideos.resolveAtlasReleaseVideo;
-    const makeMockEntry = (status: "ready" | "upcoming") => ({
-      version: "v0.16.4",
+    const makeMockEntry = (
+      version: string,
+      status: "ready" | "upcoming",
+    ): evolutionReleaseVideos.AtlasReleaseVideoEntry => ({
+      version,
       baselineVersion: "v0.16.0",
       accentHex: "#005EC4",
       surfaceHex: "#0D0E10",
       durationSec: 36,
-      videoKey: "v0.16.4/lingerx-v0.16.4-atlas.mp4",
-      posterKey: "v0.16.4/poster.webp",
+      videoKey: `${version}/lingerx-${version}-atlas.mp4`,
+      posterKey: `${version}/poster.webp`,
       sha256: "0".repeat(64),
       sizeBytes: 1024,
       posterSha256: "1".repeat(64),
@@ -799,57 +813,103 @@ describe("EvolutionAtlasPage", () => {
       status,
     });
 
-    // 1) In-memory mocked ready state for v0.16.4
-    const readySpy = vi
-      .spyOn(evolutionReleaseVideos, "resolveAtlasReleaseVideo")
-      .mockImplementation((versionOrPrefix) =>
-        versionOrPrefix === "v0.16.4" || versionOrPrefix === "v0.16"
-          ? makeMockEntry("ready")
-          : realResolve(versionOrPrefix),
-      );
-    const readyView = renderAtlas();
-    fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
-    const readyInspector = screen.getByTestId("evolution-specimen-inspector");
-    const readyCard = within(readyInspector).getByTestId(
-      "evolution-inspector-release-film",
-    );
-    expect(readyCard).toHaveAttribute("data-version", "v0.16.4");
-    expect(readyCard).toHaveAttribute("data-availability", "ready");
-    expect(
-      within(readyInspector).getByTestId("evolution-inspector-watch-film"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByTestId("evolution-spine-video-badge-v0.16.4"),
-    ).toBeInTheDocument();
-    readyView.unmount();
-    readySpy.mockRestore();
+    const cases: ReadonlyArray<{
+      readonly name: string;
+      readonly exactV164: evolutionReleaseVideos.AtlasReleaseVideoEntry;
+      readonly seriesLatestV16: evolutionReleaseVideos.AtlasReleaseVideoEntry;
+      readonly expectedCardVersion: string;
+      readonly expectedCardAvailability: "ready" | "upcoming";
+      readonly expectedSpineBadgeVersion: string | null;
+      readonly absentSpineBadgeVersions: readonly string[];
+    }> = [
+      {
+        name: "v0.16.4 ready (exact + series)",
+        exactV164: makeMockEntry("v0.16.4", "ready"),
+        seriesLatestV16: makeMockEntry("v0.16.4", "ready"),
+        expectedCardVersion: "v0.16.4",
+        expectedCardAvailability: "ready",
+        expectedSpineBadgeVersion: "v0.16.4",
+        absentSpineBadgeVersions: ["v0.16.5"],
+      },
+      {
+        name: "v0.16.4 upcoming (exact + series)",
+        exactV164: makeMockEntry("v0.16.4", "upcoming"),
+        seriesLatestV16: makeMockEntry("v0.16.4", "upcoming"),
+        expectedCardVersion: "v0.16.4",
+        expectedCardAvailability: "upcoming",
+        expectedSpineBadgeVersion: null,
+        absentSpineBadgeVersions: ["v0.16.4", "v0.16.5"],
+      },
+      {
+        name: "v0.16.4 ready + later v0.16.5 ready on shared v0.16 spine",
+        exactV164: makeMockEntry("v0.16.4", "ready"),
+        seriesLatestV16: makeMockEntry("v0.16.5", "ready"),
+        expectedCardVersion: "v0.16.4",
+        expectedCardAvailability: "ready",
+        expectedSpineBadgeVersion: "v0.16.5",
+        absentSpineBadgeVersions: ["v0.16.4"],
+      },
+      {
+        name: "v0.16.4 ready + later v0.16.5 upcoming on shared v0.16 spine",
+        exactV164: makeMockEntry("v0.16.4", "ready"),
+        seriesLatestV16: makeMockEntry("v0.16.5", "upcoming"),
+        expectedCardVersion: "v0.16.4",
+        expectedCardAvailability: "ready",
+        expectedSpineBadgeVersion: null,
+        absentSpineBadgeVersions: ["v0.16.4", "v0.16.5"],
+      },
+    ];
 
-    // 2) In-memory mocked upcoming state for v0.16.4
-    const upcomingSpy = vi
-      .spyOn(evolutionReleaseVideos, "resolveAtlasReleaseVideo")
-      .mockImplementation((versionOrPrefix) =>
-        versionOrPrefix === "v0.16.4" || versionOrPrefix === "v0.16"
-          ? makeMockEntry("upcoming")
-          : realResolve(versionOrPrefix),
+    for (const tc of cases) {
+      const spy = vi
+        .spyOn(evolutionReleaseVideos, "resolveAtlasReleaseVideo")
+        .mockImplementation((versionOrPrefix) => {
+          if (versionOrPrefix === "v0.16.4") return tc.exactV164;
+          if (versionOrPrefix === "v0.16") return tc.seriesLatestV16;
+          return realResolve(versionOrPrefix);
+        });
+      const view = renderAtlas();
+      fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
+      const inspector = screen.getByTestId("evolution-specimen-inspector");
+      const card = within(inspector).getByTestId(
+        "evolution-inspector-release-film",
       );
-    const upcomingView = renderAtlas();
-    fireEvent.click(screen.getByTestId("evolution-inspector-toggle"));
-    const upcomingInspector = screen.getByTestId(
-      "evolution-specimen-inspector",
-    );
-    const upcomingCard = within(upcomingInspector).getByTestId(
-      "evolution-inspector-release-film",
-    );
-    expect(upcomingCard).toHaveAttribute("data-version", "v0.16.4");
-    expect(upcomingCard).toHaveAttribute("data-availability", "upcoming");
-    expect(
-      within(upcomingInspector).queryByTestId("evolution-inspector-watch-film"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByTestId("evolution-spine-video-badge-v0.16.4"),
-    ).not.toBeInTheDocument();
-    upcomingView.unmount();
-    upcomingSpy.mockRestore();
+      expect(card, tc.name).toHaveAttribute(
+        "data-version",
+        tc.expectedCardVersion,
+      );
+      expect(card, tc.name).toHaveAttribute(
+        "data-availability",
+        tc.expectedCardAvailability,
+      );
+      if (tc.expectedCardAvailability === "ready") {
+        expect(
+          within(inspector).getByTestId("evolution-inspector-watch-film"),
+          tc.name,
+        ).toBeInTheDocument();
+      } else {
+        expect(
+          within(inspector).queryByTestId("evolution-inspector-watch-film"),
+          tc.name,
+        ).not.toBeInTheDocument();
+      }
+      if (tc.expectedSpineBadgeVersion) {
+        expect(
+          screen.getByTestId(
+            `evolution-spine-video-badge-${tc.expectedSpineBadgeVersion}`,
+          ),
+          tc.name,
+        ).toBeInTheDocument();
+      }
+      for (const absentVersion of tc.absentSpineBadgeVersions) {
+        expect(
+          screen.queryByTestId(`evolution-spine-video-badge-${absentVersion}`),
+          `${tc.name} (absent ${absentVersion})`,
+        ).not.toBeInTheDocument();
+      }
+      view.unmount();
+      spy.mockRestore();
+    }
   });
 
   it("locates the exact v0.16.0 anchor from the release-film theater without regressing to v0.16.4, and keeps v0.15.0 and v0.14.0 locate targets intact", () => {
