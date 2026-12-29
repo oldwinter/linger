@@ -867,7 +867,7 @@ describe("BriefingPodcastProducer", () => {
     });
     const producer = new BriefingPodcastProducer({ llmClient: defaultClient });
 
-    for (const provider of ["onnx-runtime", "  ONNX-RUNTIME \n"]) {
+    for (const provider of ["onnx-runtime", "  ONNX-RUNTIME  "]) {
       nowMs += 10_000;
       await writeFile(
         descriptorPath,
@@ -1020,7 +1020,7 @@ describe("BriefingPodcastProducer", () => {
       "omlx-local",
       "localmodels-lib-omlx-qwen",
       "mlx",
-      "  MLX \n",
+      "  MLX  ",
       "mlx-lm",
       "mlx_lm",
       "localmodels-lib-mlx-qwen",
@@ -1109,9 +1109,16 @@ describe("BriefingPodcastProducer", () => {
       42,
       [],
       { id: "omlx" },
+      "omlx\n",
+      "\tmlx",
+      "mlx-lm\r",
+      "  MLX \n",
+      "omlx\tmanaged",
       "omlx\u0000",
       "\u0007",
       "\u000bomlx",
+      "omlx\u007f",
+      "omlx-test\u0081",
     ]) {
       expect(classifyOmlxDescriptorProvider(badProvider)).toEqual({
         kind: "invalid",
@@ -1619,6 +1626,72 @@ describe("BriefingPodcastProducer", () => {
       expect.objectContaining({ code: "local_llm_failed" }),
     );
     expect(seen).toHaveLength(0);
+
+    // 5. Standalone explicit :8000 retains /v1/models discovery for default, auto, and wire IDs while ONNX is resident on :41234.
+    nowMs += 6_000;
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "onnx-runtime",
+      base_url: "http://127.0.0.1:41234",
+      api_key_file: onnxKeyFile,
+    });
+    const forwardedStandaloneEnv: NodeJS.ProcessEnv = {
+      VOICE_COMPANION_TOKEN: "companion-tok",
+      VOICE_COMPANION_STORAGE_DIR: dir,
+      LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
+      VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+    };
+    const standaloneCfg = loadCompanionConfig(forwardedStandaloneEnv);
+    expect(standaloneCfg.llmModel).toBe("default");
+
+    for (const requestedModel of [
+      standaloneCfg.llmModel,
+      "auto",
+      "mlx-community--Qwen3-8B-4bit",
+    ]) {
+      const postedModels: string[] = [];
+      const strictStandaloneFetch: typeof fetch = vi.fn(async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (method === "GET" && url === "http://127.0.0.1:8000/v1/models") {
+          return Response.json({
+            data: [{ id: "mlx-community/Qwen3-8B-4bit" }],
+          });
+        }
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const parsedBody = JSON.parse(rawBody) as {
+          model?: string;
+        };
+        postedModels.push(parsedBody.model ?? "");
+        if (parsedBody.model === "mlx-community/Qwen3-8B-4bit") {
+          return Response.json({
+            choices: [{ message: { content: '{"ok":true}' } }],
+          });
+        }
+        return new Response("unknown model", { status: 404 });
+      });
+      fsAccessCounts.reset();
+      const standaloneDiscoveryClient = new HttpLoopbackLlmClient({
+        endpointUrl: standaloneCfg.llmEndpointUrl,
+        model: requestedModel,
+        env: forwardedStandaloneEnv,
+        fetchImpl: strictStandaloneFetch,
+        now: () => nowMs,
+      });
+      const out = await standaloneDiscoveryClient.completeJson({
+        systemPrompt: "sys",
+        userPrompt: "usr",
+      });
+      expect(out).toBe('{"ok":true}');
+      expect(postedModels).toEqual(["mlx-community/Qwen3-8B-4bit"]);
+      expect(fsAccessCounts.statCount(onnxKeyFile)).toBe(0);
+      expect(fsAccessCounts.readCount(onnxKeyFile)).toBe(0);
+    }
   });
 });
 

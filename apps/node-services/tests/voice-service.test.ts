@@ -1164,8 +1164,8 @@ describe("voice worker reconcile", () => {
       const onnxSecret = "onnx-voice-canary-do-not-leak";
       writeFileSync(onnxKeyFile, `${onnxSecret}\n`, { mode: 0o600 });
 
-      // 1. Exact and uppercase/whitespace onnx-runtime descriptors never route VOICE_LOCAL_LLM_URL to ONNX proxy or touch keyfile.
-      for (const provider of ["onnx-runtime", "  ONNX-RUNTIME \t"]) {
+      // 1. Exact and uppercase/space-padded onnx-runtime descriptors never route VOICE_LOCAL_LLM_URL to ONNX proxy or touch keyfile.
+      for (const provider of ["onnx-runtime", "  ONNX-RUNTIME  "]) {
         const tempDesc = `${descriptorPath}.tmp-${String(process.hrtime.bigint())}`;
         writeFileSync(
           tempDesc,
@@ -1206,6 +1206,14 @@ describe("voice worker reconcile", () => {
         42,
         [],
         { provider: "omlx" },
+        "omlx\n",
+        "\tmlx",
+        "mlx-lm\r",
+        "  ONNX-RUNTIME \t",
+        "omlx\tmanaged",
+        "omlx\u0000",
+        "omlx\u007f",
+        "omlx-test\u0081",
       ]) {
         writeFileSync(
           descriptorPath,

@@ -458,13 +458,13 @@ describe("omlx-availability-sync", () => {
       expect(onnxSnap1.activeLocalModelId).toBeNull();
       expect(onnxSnap1.activeLocalModelBytes).toBe(640 * 1024 ** 2);
 
-      // Uppercase/whitespace provider variant after cache expiry -> still 0 probes.
+      // Uppercase/space-padded provider variant after cache expiry -> still 0 probes.
       nowMs += 10_000;
       await fs.writeFile(
         descriptorPath,
         JSON.stringify({
           version: 1,
-          provider: "  ONNX-RUNTIME \n",
+          provider: "  ONNX-RUNTIME  ",
           base_url: "http://127.0.0.1:41234",
           api_key_file: onnxKeyFile,
           rerank_model: "qwen3-reranker-0.6b-onnx",
@@ -996,6 +996,190 @@ describe("omlx-availability-sync", () => {
       expect(fsAccessCounts.readCount(onnxKeyB)).toBe(0);
     } finally {
       await raceSyncer.stop();
+    }
+  });
+
+  it("rejects control-character descriptor providers without keyfile reads and re-probes when a managed oMLX endpoint is replaced mid-probe", async () => {
+    const dir = await makeTempDir();
+    const logger = createJsonLogger({
+      service: "node-services-test",
+      level: "off",
+    });
+    const toUrl = (input: URL | RequestInfo): string =>
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+
+    // 1. Control-character providers (LF, HT, CR, DEL, C1) never stat or read api_key_file and fall back to :8000.
+    const ctrlDescPath = path.join(dir, "ctrl-provider.json");
+    const ctrlMarker = path.join(dir, "ctrl-marker.key");
+    writeFileSync(ctrlMarker, "ctrl-marker-secret\n", { mode: 0o600 });
+
+    for (const badProvider of [
+      "omlx\n",
+      "\tmlx",
+      "mlx-lm\r",
+      "omlx\tmanaged",
+      "omlx\u007f",
+      "omlx-test\u0081",
+    ]) {
+      atomicWriteJson(ctrlDescPath, {
+        version: 1,
+        provider: badProvider,
+        base_url: "http://127.0.0.1:41234",
+        api_key_file: ctrlMarker,
+      });
+      const seenUrls: string[] = [];
+      const seenAuths: Array<string | null> = [];
+      const bridge = createHybridRouterRuntimeBridge({
+        ledger: createSavingsLedger({ logger }),
+        logger,
+      });
+      fsAccessCounts.reset();
+      const syncer = startOmlxAvailabilitySync({
+        runtimeBridge: bridge,
+        descriptorFile: ctrlDescPath,
+        environment: {},
+        pollIntervalMs: 60_000,
+        logger,
+        fetchImpl: async (input, init) => {
+          seenUrls.push(toUrl(input));
+          seenAuths.push(new Headers(init?.headers).get("authorization"));
+          return Response.json({
+            model_memory_used: 1024 ** 3,
+            models: [
+              {
+                id: "qwen-fallback-8000",
+                model_type: "llm",
+                loaded: true,
+                memory_bytes: 1024 ** 3,
+              },
+            ],
+          });
+        },
+      });
+      try {
+        const snap = await syncer.syncNow();
+        expect(snap.localModelAvailable).toBe(true);
+        expect(snap.activeLocalModelId).toBe("qwen-fallback-8000");
+        expect(seenUrls).toEqual(["http://127.0.0.1:8000/v1/models/status"]);
+        expect(seenAuths).toEqual([null]);
+        expect(fsAccessCounts.statCount(ctrlMarker)).toBe(0);
+        expect(fsAccessCounts.readCount(ctrlMarker)).toBe(0);
+      } finally {
+        await syncer.stop();
+      }
+    }
+
+    // 2. Managed oMLX on :41234 replaced mid-probe with oMLX on :45555 -> discards :41234 result and probes :45555 before publishing.
+    const migrateDescPath = path.join(dir, "migrate-omlx-ports.json");
+    atomicWriteJson(migrateDescPath, {
+      version: 1,
+      provider: "omlx",
+      base_url: "http://127.0.0.1:41234",
+      api_key: "key-41234",
+    });
+
+    let triggerPortSwap = false;
+    let port45555Online = false;
+    const migrateUrls: string[] = [];
+    const migrateBridge = createHybridRouterRuntimeBridge({
+      ledger: createSavingsLedger({ logger }),
+      logger,
+    });
+    const migrateSyncer = startOmlxAvailabilitySync({
+      runtimeBridge: migrateBridge,
+      descriptorFile: migrateDescPath,
+      environment: {},
+      pollIntervalMs: 60_000,
+      logger,
+      fetchImpl: async (input) => {
+        const url = toUrl(input);
+        migrateUrls.push(url);
+        if (url === "http://127.0.0.1:41234/v1/models/status") {
+          if (triggerPortSwap) {
+            atomicWriteJson(migrateDescPath, {
+              version: 1,
+              provider: "omlx",
+              base_url: "http://127.0.0.1:45555",
+              api_key: "key-45555",
+            });
+          }
+          return Response.json({
+            model_memory_used: 671_088_640,
+            models: [
+              {
+                id: "qwen",
+                model_type: "llm",
+                loaded: true,
+                memory_bytes: 671_088_640,
+              },
+            ],
+          });
+        }
+        if (url === "http://127.0.0.1:45555/v1/models/status") {
+          if (!port45555Online) {
+            return new Response("offline", { status: 503 });
+          }
+          return Response.json({
+            model_memory_used: 1_073_741_824,
+            models: [
+              {
+                id: "gemma-45555",
+                model_type: "llm",
+                loaded: true,
+                memory_bytes: 1_073_741_824,
+              },
+            ],
+          });
+        }
+        return new Response("unexpected", { status: 503 });
+      },
+    });
+
+    try {
+      const initialSnap = await migrateSyncer.syncNow();
+      expect(initialSnap.localModelAvailable).toBe(true);
+      expect(initialSnap.activeLocalModelId).toBe("qwen");
+
+      // Mid-probe switch to offline :45555 must not publish stale qwen from :41234.
+      migrateUrls.length = 0;
+      triggerPortSwap = true;
+      port45555Online = false;
+      const swappedOffline = await migrateSyncer.syncNow();
+      expect(migrateUrls).toEqual([
+        "http://127.0.0.1:41234/v1/models/status",
+        "http://127.0.0.1:45555/v1/models/status",
+      ]);
+      expect(swappedOffline.localModelAvailable).toBe(false);
+      expect(swappedOffline.activeLocalModelId).toBeNull();
+      expect(swappedOffline.activeLocalModelBytes).toBe(0);
+
+      // Reset to :41234 and mid-probe switch to online :45555 -> publishes gemma-45555 from :45555.
+      triggerPortSwap = false;
+      atomicWriteJson(migrateDescPath, {
+        version: 1,
+        provider: "omlx",
+        base_url: "http://127.0.0.1:41234",
+        api_key: "key-41234",
+      });
+      await migrateSyncer.syncNow();
+
+      migrateUrls.length = 0;
+      triggerPortSwap = true;
+      port45555Online = true;
+      const swappedOnline = await migrateSyncer.syncNow();
+      expect(migrateUrls).toEqual([
+        "http://127.0.0.1:41234/v1/models/status",
+        "http://127.0.0.1:45555/v1/models/status",
+      ]);
+      expect(swappedOnline.localModelAvailable).toBe(true);
+      expect(swappedOnline.activeLocalModelId).toBe("gemma-45555");
+      expect(swappedOnline.activeLocalModelBytes).toBe(1_073_741_824);
+    } finally {
+      await migrateSyncer.stop();
     }
   });
 });

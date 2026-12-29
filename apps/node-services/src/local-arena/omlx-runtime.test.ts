@@ -599,8 +599,8 @@ describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", (
       nowMs: () => nowMs,
     });
 
-    // 1. Exact and uppercase/whitespace provider="onnx-runtime" -> undefined chat descriptor, 0 HTTP calls, keyfile not inherited.
-    for (const provider of ["onnx-runtime", "  ONNX-RUNTIME \n"]) {
+    // 1. Exact and uppercase/space-padded provider="onnx-runtime" -> undefined chat descriptor, 0 HTTP calls, keyfile not inherited.
+    for (const provider of ["onnx-runtime", "  ONNX-RUNTIME  "]) {
       nowMs += 10_000;
       writeFileSync(
         descriptorPath,
@@ -779,7 +779,7 @@ describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", (
       "omlx-local",
       "localmodels-lib-omlx-qwen",
       "mlx",
-      "  MLX \n",
+      "  MLX  ",
       "mlx-lm",
       "mlx_lm",
       "localmodels-lib-mlx-qwen",
@@ -790,9 +790,10 @@ describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", (
     }
     for (const [nonChat, expected] of [
       ["onnx-runtime", "onnx-runtime"],
-      ["  ONNX-RUNTIME \n", "onnx-runtime"],
+      ["  ONNX-RUNTIME  ", "onnx-runtime"],
       ["mlx-audio", "mlx-audio"],
       ["mlx-video", "mlx-video"],
+      ["sherpa-onnx", "sherpa-onnx"],
     ] as const) {
       expect(classifyOmlxDescriptorProvider(nonChat)).toEqual({
         kind: "non_chat_provider",
@@ -837,9 +838,17 @@ describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", (
       42,
       [],
       { id: "omlx" },
+      "omlx\n",
+      "\tmlx",
+      "mlx-lm\r",
+      "  MLX \n",
+      "  ONNX-RUNTIME \n",
+      "omlx\tmanaged",
       "omlx\u0000",
       "\u0007",
       "\u000bomlx",
+      "omlx\u007f",
+      "omlx-test\u0081",
     ];
     let nowMs = 1_000;
     const cache = new ArenaOmlxDescriptorCache({
@@ -1336,5 +1345,160 @@ describe("local-arena managed oMLX Bearer auth and servedID alignment (#711)", (
       }),
     ).rejects.toBeInstanceOf(LocalChatRuntimeUnavailableError);
     expect(seenCalls).toHaveLength(0);
+  });
+
+  it("blocks authorized retry when ONNX or a new chat generation takes over during 404 response stream cancellation and preserves raw full :8000 env URL provenance", async () => {
+    const dir = makeTempDir();
+    const descriptorPath = path.join(dir, "omlx-runtime.json");
+    const onnxCancelKeyFile = path.join(dir, "onnx-cancel.key");
+    writeFileSync(onnxCancelKeyFile, "onnx-cancel-canary-never-read\n", {
+      mode: 0o600,
+    });
+
+    let nowMs = 1_000;
+    const postTakeoverCalls: Array<{
+      readonly url: string;
+      readonly auth: string | null;
+      readonly model?: string;
+    }> = [];
+    let cancelTookOver = false;
+    let cancelReplacement: Record<string, unknown> = {
+      version: 1,
+      provider: "onnx-runtime",
+      base_url: "http://127.0.0.1:41234",
+      api_key_file: onnxCancelKeyFile,
+    };
+
+    const cancelRaceFetch: typeof fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const auth = new Headers(init?.headers).get("authorization");
+      if (method === "GET" && url.endsWith("/v1/models")) {
+        return Response.json({ data: [{ id: "qwen" }] });
+      }
+      const rawBody = typeof init?.body === "string" ? init.body : "{}";
+      const parsedBody = JSON.parse(rawBody) as {
+        model?: string;
+      };
+      if (cancelTookOver) {
+        postTakeoverCalls.push({
+          url,
+          auth,
+          ...(parsedBody.model ? { model: parsedBody.model } : {}),
+        });
+      }
+      if (parsedBody.model === "stale") {
+        const stream = new ReadableStream<Uint8Array>({
+          async cancel() {
+            await Promise.resolve();
+            atomicWriteJson(descriptorPath, cancelReplacement);
+            cancelTookOver = true;
+          },
+        });
+        return new Response(stream, { status: 404 });
+      }
+      return Response.json({
+        choices: [{ message: { content: `accepted:${parsedBody.model}` } }],
+      });
+    };
+
+    // 1. ONNX takes over :41234 inside async cancel() of the 404 response -> 0 post-takeover POSTs, 0/0 ONNX marker accesses.
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "omlx",
+      base_url: "http://127.0.0.1:41234",
+      api_key: "omlx-synthetic-inline-key",
+      chat_model: "stale",
+    });
+    fsAccessCounts.reset();
+    const cancelRaceCaller = createLoopbackLlmCaller({
+      descriptorFile: descriptorPath,
+      environment: {},
+      fetchImpl: cancelRaceFetch,
+      nowMs: () => nowMs,
+    });
+    await expect(
+      cancelRaceCaller({
+        modelId: "auto",
+        messages: [{ role: "user", content: "cancel race onnx" }],
+        maxTokens: 16,
+      }),
+    ).rejects.toBeInstanceOf(LocalChatRuntimeUnavailableError);
+    expect(postTakeoverCalls).toEqual([]);
+    expect(fsAccessCounts.statCount(onnxCancelKeyFile)).toBe(0);
+    expect(fsAccessCounts.readCount(onnxCancelKeyFile)).toBe(0);
+
+    // 2. A new chat descriptor generation takes over inside async cancel() -> stale retry is discarded with 0 post-takeover POSTs.
+    nowMs += 6_000;
+    cancelTookOver = false;
+    postTakeoverCalls.length = 0;
+    cancelReplacement = {
+      version: 1,
+      provider: "omlx",
+      base_url: "http://127.0.0.1:45555",
+      api_key: "omlx-rotated-key",
+      chat_model: "gemma-3",
+    };
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "omlx",
+      base_url: "http://127.0.0.1:41234",
+      api_key: "omlx-synthetic-inline-key",
+      chat_model: "stale",
+    });
+    await expect(
+      cancelRaceCaller({
+        modelId: "auto",
+        messages: [{ role: "user", content: "cancel race generation swap" }],
+        maxTokens: 16,
+      }),
+    ).rejects.toThrow("HTTP 404 for model stale");
+    expect(postTakeoverCalls).toEqual([]);
+
+    // 3. Raw full-length VOICE_LOCAL_LLM_URL + OMLX_BASE_URL pair on :8000/v1/chat/completions preserves explicit provenance while ONNX owns :41234.
+    nowMs += 6_000;
+    atomicWriteJson(descriptorPath, {
+      version: 1,
+      provider: "onnx-runtime",
+      base_url: "http://127.0.0.1:41234",
+      api_key_file: onnxCancelKeyFile,
+    });
+    fsAccessCounts.reset();
+    const rawPairUrls: string[] = [];
+    const rawPairCaller = createLoopbackLlmCaller({
+      baseUrl: "http://127.0.0.1:8000/v1/chat/completions",
+      descriptorFile: descriptorPath,
+      environment: {
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:8000/v1/chat/completions",
+        OMLX_BASE_URL: "http://127.0.0.1:8000/v1/chat/completions",
+      },
+      fetchImpl: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        rawPairUrls.push(url);
+        return Response.json({
+          choices: [{ message: { content: "explicit-raw-8000-ok" } }],
+        });
+      },
+      nowMs: () => nowMs,
+    });
+    const rawPairRes = await rawPairCaller({
+      modelId: "qwen-8000",
+      messages: [{ role: "user", content: "raw full pair" }],
+      maxTokens: 16,
+    });
+    expect(rawPairRes.content).toBe("explicit-raw-8000-ok");
+    expect(rawPairUrls).toEqual(["http://127.0.0.1:8000/v1/chat/completions"]);
+    expect(fsAccessCounts.statCount(onnxCancelKeyFile)).toBe(0);
+    expect(fsAccessCounts.readCount(onnxCancelKeyFile)).toBe(0);
   });
 });

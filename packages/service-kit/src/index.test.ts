@@ -218,15 +218,15 @@ it("limits browser authorization to external secure names", () => {
 });
 
 describe("classifyOmlxDescriptorProvider", () => {
-  it("accepts omitted, omlx, and mlx chat providers while rejecting whitespace-only and non-string values", () => {
+  it("accepts omitted, omlx, and space-padded mlx chat providers while rejecting control characters, whitespace-only, and non-string values", () => {
     for (const chatProvider of [
       undefined,
       "omlx",
-      "  oMLX \n",
+      "  oMLX  ",
       "omlx-managed",
       "localmodels-lib-omlx-qwen",
       "mlx",
-      "  MLX \t",
+      "  MLX  ",
       "mlx-lm",
       "mlx_lm",
       "localmodels-lib-mlx-qwen",
@@ -238,7 +238,7 @@ describe("classifyOmlxDescriptorProvider", () => {
 
     for (const [nonChat, expected] of [
       ["onnx-runtime", "onnx-runtime"],
-      ["  ONNX-RUNTIME \n", "onnx-runtime"],
+      ["  ONNX-RUNTIME  ", "onnx-runtime"],
       ["mlx-audio", "mlx-audio"],
       ["mlx-video", "mlx-video"],
       ["sherpa-onnx", "sherpa-onnx"],
@@ -260,9 +260,25 @@ describe("classifyOmlxDescriptorProvider", () => {
       42,
       [],
       { id: "omlx" },
+      "omlx\n",
+      "\tmlx",
+      "mlx-lm\r",
+      "  oMLX \n",
+      "  MLX \t",
+      "  ONNX-RUNTIME \n",
+      "omlx\tmanaged",
       "omlx\u0000",
       "\u0007",
       "\u000bomlx",
+      "omlx\u007f",
+      "omlx-test\u0081",
+      "\u0080omlx",
+      "omlx\u0085",
+      "omlx\u009f",
+      "\u00a0omlx",
+      "omlx\u2028",
+      "omlx\u2029",
+      "\ufeffomlx",
     ] as const) {
       expect(classifyOmlxDescriptorProvider(invalid)).toEqual({
         kind: "invalid",

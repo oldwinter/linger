@@ -171,20 +171,15 @@ export type OmlxDescriptorProviderClassification =
   | { readonly kind: "non_chat_provider"; readonly provider: string }
   | { readonly kind: "invalid" };
 
-function hasProviderControlChars(
-  value: string,
-  allowTrimWhitespace: boolean,
-): boolean {
+const NON_SPACE_PROVIDER_WHITESPACE_RE = /[^\S ]/u;
+
+function hasDisallowedProviderChars(value: string): boolean {
+  if (NON_SPACE_PROVIDER_WHITESPACE_RE.test(value)) {
+    return true;
+  }
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
-    if (code === 0x7f) return true;
-    if (code <= 0x1f) {
-      if (
-        allowTrimWhitespace &&
-        (code === 0x09 || code === 0x0a || code === 0x0d)
-      ) {
-        continue;
-      }
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) || code === 0xfeff) {
       return true;
     }
   }
@@ -229,12 +224,12 @@ export function classifyOmlxDescriptorProvider(
   }
   if (
     typeof rawProvider !== "string" ||
-    hasProviderControlChars(rawProvider, true)
+    hasDisallowedProviderChars(rawProvider)
   ) {
     return { kind: "invalid" };
   }
   const trimmed = rawProvider.trim();
-  if (trimmed.length === 0 || hasProviderControlChars(trimmed, false)) {
+  if (trimmed.length === 0) {
     return { kind: "invalid" };
   }
   const normalized = trimmed.toLowerCase();
