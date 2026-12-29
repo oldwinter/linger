@@ -18,7 +18,11 @@ import {
   LOCAL_RUNTIME_TRAITS,
   type LocalRuntimeType,
 } from "../../runner-gateway/local-computer-management.js";
-import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
+import {
+  ModelCallError,
+  schemaProblem,
+  type ModelCall,
+} from "../../../runtime-model-call.js";
 import { sanitizeStructuredOutput } from "../../../structured-output-sanitize.js";
 import {
   ExhaustedCheckpoints,
@@ -2694,6 +2698,7 @@ export class AgentMemoryCoordinator {
             error,
             lastProtectedRejection,
             outputSchema,
+            schemaProblem,
           );
         if (finalAttemptEligibleForProtectedSalvage && lastProtectedRejection) {
           salvagedDream = salvageDreamProtectedOps({

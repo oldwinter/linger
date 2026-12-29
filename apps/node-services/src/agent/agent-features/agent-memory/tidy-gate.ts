@@ -1,8 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
-import type { LocalRuntimeType } from "../../runner-gateway/local-computer-management.js";
-import { schemaProblem } from "../../../runtime-model-call.js";
+import type { LocalRuntimeType } from "../../../runtime-model-call-teamhub.js";
 import {
   clearInitialRuntimeDiagnosticsPending,
   isInitialRuntimeDiagnosticsPending,
@@ -389,10 +388,14 @@ export function isEligibleFinalProtectedRejection(
       }
     | undefined,
   outputSchema: Readonly<Record<string, unknown>>,
+  checkSchemaProblem: (
+    schema: Readonly<Record<string, unknown>>,
+    candidate: unknown,
+  ) => string | undefined,
 ): boolean {
   if (!rejection) return false;
   if (!(rejection.error instanceof ProtectedRuleViolationError)) return false;
-  if (schemaProblem(outputSchema, rejection.sanitized) !== undefined) {
+  if (checkSchemaProblem(outputSchema, rejection.sanitized) !== undefined) {
     return false;
   }
   if (error instanceof ProtectedRuleViolationError) return true;
