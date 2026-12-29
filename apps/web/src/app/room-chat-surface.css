@@ -5092,3 +5092,63 @@ button.question-choice:focus-visible {
     opacity: 0.45;
   }
 }
+
+.another-me-arrived-floating {
+  top: calc(
+    env(safe-area-inset-top, 0px) + var(--app-header-height, 56px) + 8px
+  );
+  right: calc(env(safe-area-inset-right, 0px) + 12px);
+  left: calc(env(safe-area-inset-left, 0px) + 12px);
+}
+
+@media (min-width: 40rem) {
+  .another-me-arrived-floating {
+    right: calc(env(safe-area-inset-right, 0px) + 16px);
+    left: auto;
+    width: min(22.5rem, calc(100% - 2rem));
+    max-width: calc(
+      100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) -
+        32px
+    );
+  }
+}
+
+@media (min-width: 48rem) {
+  .another-me-arrived-floating {
+    top: calc(var(--app-web-topbar-height, 0px) + 12px);
+    right: 16px;
+    left: auto;
+    width: min(22.5rem, calc(100% - 2rem));
+    max-width: calc(100% - 32px);
+  }
+
+  .app-work-surface:has(.room-header) > .another-me-arrived-floating,
+  :root[data-desktop-shell] .another-me-arrived-floating {
+    top: calc(
+      var(--app-web-topbar-height, 0px) + var(--app-header-height, 56px) + 12px
+    );
+  }
+}
+
+.another-me-arrived-card {
+  animation: another-me-arrived-enter var(--app-floating-duration)
+    var(--ease-town-out) both;
+}
+
+@keyframes another-me-arrived-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .another-me-arrived-card {
+    animation: none;
+  }
+}
+
+:root[data-power-saving="on"] .another-me-arrived-card {
+  animation: none;
+  will-change: auto;
+}

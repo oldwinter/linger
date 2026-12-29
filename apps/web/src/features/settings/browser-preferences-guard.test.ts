@@ -73,6 +73,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Agent sidebar layout and trial expiry, scoped to the account, tenant and device and restored inline.",
   "features/rooms/another-me-quiet.ts":
     "The time Another Me stays quiet on this computer; clearing it would let reminders through early.",
+  "features/rooms/arrival-notification-position.ts":
+    "Per-Account in-app Another Me arrival notification position (`lingerx:arrival-notification-position:v1:*`), owned by Settings -> General -> Desktop notifications and cleared on logout; clearing browser caches must not reset an explicit Settings display preference.",
   "features/rooms/voice-control/speaker-names.ts":
     "Names given to the voices in a recording, kept with that recording on this computer.",
   "features/rooms/away-recap.ts":

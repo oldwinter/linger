@@ -130,6 +130,7 @@ import {
 } from "./route-loading-surface";
 import { TeamHubEventSync } from "./event-sync";
 import { useAnotherMeArrival } from "./another-me-arrived";
+import { useArrivalNotificationPosition } from "./arrival-notification-position";
 import { useAccountNotificationPreferences } from "@/features/settings/notification-preferences";
 import { useAnotherMeNotifications } from "./another-me-notifications";
 import { useRoomMentionNotifications } from "./room-mention-notifications";
@@ -325,6 +326,9 @@ function RoomShellReady({
     anotherMeRoomId,
     rooms: roomsQuery.data?.items,
   });
+  const arrivalNotificationPosition = useArrivalNotificationPosition(
+    identity.account.id,
+  );
   const [actionCenterState, setActionCenterState] =
     useState<ActionCenterShellState>(() => {
       if (!onRoomRoute) return { open: false, seq: 0 };
@@ -559,14 +563,16 @@ function RoomShellReady({
               anotherMeActorId={anotherMe?.agent_actor_id}
               anotherMeRoomId={anotherMe?.room_id}
               arrivalBanner={
-                arrived.arrival && anotherMeRoomId ? (
+                arrived.arrivals.length > 0 && anotherMeRoomId ? (
                   <Suspense fallback={null}>
                     <AnotherMeArrivedBanner
-                      arrival={arrived.arrival}
+                      arrivals={arrived.arrivals}
                       onDismiss={arrived.dismiss}
-                      onOpen={() =>
-                        openRoom(anotherMeRoomId, arrived.arrival?.messageId)
+                      onDismissAll={arrived.dismissAll}
+                      onOpen={(item) =>
+                        openRoom(anotherMeRoomId, item.messageId)
                       }
+                      position={arrivalNotificationPosition}
                     />
                   </Suspense>
                 ) : null
@@ -1278,7 +1284,7 @@ function RoomShellContent({
                   ref={setWebTopBarHost}
                 />
               ) : null}
-              <div className="app-work-surface flex min-w-0 flex-1 flex-col">
+              <div className="app-work-surface relative flex min-w-0 flex-1 flex-col">
                 {/* A Room puts this menu button in its own header, so narrow
                   screens keep one top bar there. */}
                 {roomOpen ? null : (
