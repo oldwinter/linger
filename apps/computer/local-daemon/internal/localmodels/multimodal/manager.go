@@ -1,7 +1,6 @@
 package multimodal
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -9,9 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,7 +31,6 @@ const (
 	defaultManagerSyncActionTimeout  = 30 * time.Second
 	defaultManagerAsyncAckTimeout    = 15 * time.Second
 	maxManagerStdoutBytes            = 1 << 20
-	maxManagerEventLineBytes         = 256 << 10
 	defaultManagerGracefulStopPeriod = 3 * time.Second
 )
 
@@ -184,41 +179,18 @@ type ManagerConfig struct {
 
 type activeChildJob struct {
 	reapMu       sync.Mutex
-	reaped       bool
 	cmd          *exec.Cmd
+	waitEntered  bool
+	released     bool
+	targetKey    string
 	req          ManagerActionRequest
 	jobID        string
 	kind         string
 	host         string
 	isNetwork    bool
 	airgapKilled atomic.Bool
+	ctxCancelled atomic.Bool
 	done         chan struct{}
-}
-
-func (j *activeChildJob) signalGroup(sig syscall.Signal) {
-	if j == nil {
-		return
-	}
-	j.reapMu.Lock()
-	defer j.reapMu.Unlock()
-	if j.reaped || j.cmd == nil {
-		return
-	}
-	_ = signalMultimodalGroup(j.cmd, sig)
-	_ = process.Signal(j.cmd, sig)
-}
-
-func (j *activeChildJob) markReapedAndKillGroup(forceKill bool) {
-	if j == nil {
-		return
-	}
-	j.reapMu.Lock()
-	if !j.reaped && forceKill && j.cmd != nil {
-		_ = signalMultimodalGroup(j.cmd, syscall.SIGKILL)
-		_ = process.Signal(j.cmd, syscall.SIGKILL)
-	}
-	j.reaped = true
-	j.reapMu.Unlock()
 }
 
 // Manager executes non-LLM multimodal engine and model management commands via
@@ -232,13 +204,17 @@ type Manager struct {
 	extraPathDirs        []string
 	pythonPath           string
 	configuredModDir     string
-	extractOnce          sync.Once
+	extractMu            sync.Mutex
 	extractedModuleDir   string
-	extractErr           error
 	mu                   sync.Mutex
 	closed               bool
+	closeCh              chan struct{}
+	syncInFlight         int
+	syncZeroCh           chan struct{}
 	airgapGen            uint64
 	activeJobs           map[*activeChildJob]struct{}
+	inFlightTargets      map[string]*activeChildJob
+	customSem            chan struct{}
 	unsubAirgap          func()
 	onAsyncActionSettled func(req ManagerActionRequest, err error)
 }
@@ -260,7 +236,23 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if stateDir == "" {
 		return nil, errors.New("multimodal manager requires state directory")
 	}
+	for _, p := range []string{
+		cfg.StateDirectory,
+		cfg.BaseDirectory,
+		cfg.ToolsDirectory,
+		cfg.OMLXModelDir,
+		cfg.PythonPath,
+		cfg.ModuleDirectory,
+		cfg.HomeDirectory,
+	} {
+		if strings.ContainsRune(p, 0) {
+			return nil, errors.New("multimodal manager path configuration contains NUL byte")
+		}
+	}
 	cleanState := filepath.Clean(stateDir)
+	if cleanState == "." {
+		return nil, errors.New("multimodal manager requires explicit state directory")
+	}
 	baseDir := strings.TrimSpace(cfg.BaseDirectory)
 	if baseDir == "" {
 		baseDir = filepath.Join(cleanState, "local-models", "models")
@@ -288,7 +280,10 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		extraPathDirs:        dedupeCleanDirs(append(append([]string(nil), cfg.ExtraPathDirs...), DefaultUserBinDirs()...)),
 		pythonPath:           strings.TrimSpace(cfg.PythonPath),
 		configuredModDir:     strings.TrimSpace(cfg.ModuleDirectory),
+		closeCh:              make(chan struct{}),
 		activeJobs:           make(map[*activeChildJob]struct{}),
+		inFlightTargets:      make(map[string]*activeChildJob),
+		customSem:            make(chan struct{}, 1),
 		onAsyncActionSettled: cfg.OnAsyncActionSettled,
 	}
 	mgr.unsubAirgap = airgap.OnChange(mgr.handleAirgapChange)
@@ -315,12 +310,12 @@ func (m *Manager) handleAirgapChange(enabled bool) {
 
 	for _, job := range targets {
 		airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, job.kind, job.host)
-		m.mu.Lock()
+		job.reapMu.Lock()
 		hasCmd := job.cmd != nil
-		m.mu.Unlock()
+		job.reapMu.Unlock()
 		if !hasCmd {
 			// Job is still between pre-registration and process.Start;
-			// startAsyncAction will immediately kill it on return from Start.
+			// its launcher immediately kills it on return from Start.
 			continue
 		}
 		job.signalGroup(syscall.SIGTERM)
@@ -485,18 +480,21 @@ func (m *Manager) resolveModuleDir() (string, error) {
 	if m.configuredModDir != "" {
 		return m.configuredModDir, nil
 	}
-	m.extractOnce.Do(func() {
-		extracted, err := localmodelsmultimodal.EnsureExtracted(m.stateDir)
-		if err != nil {
-			m.extractErr = err
-			return
+	m.extractMu.Lock()
+	defer m.extractMu.Unlock()
+	if m.extractedModuleDir != "" {
+		mainPy := filepath.Join(m.extractedModuleDir, "localmodels_multimodal", "__main__.py")
+		if info, err := os.Stat(mainPy); err == nil && !info.IsDir() {
+			return m.extractedModuleDir, nil
 		}
-		m.extractedModuleDir = extracted
-	})
-	if m.extractErr != nil {
-		return "", m.extractErr
+		m.extractedModuleDir = ""
 	}
-	return m.extractedModuleDir, nil
+	extracted, err := localmodelsmultimodal.EnsureExtracted(m.stateDir)
+	if err != nil {
+		return "", err
+	}
+	m.extractedModuleDir = extracted
+	return extracted, nil
 }
 
 func (m *Manager) commonArgs() []string {
@@ -557,23 +555,8 @@ func isSafeMultimodalJobID(jobID string) bool {
 	return true
 }
 
-func (m *Manager) buildCommand(ctx context.Context, subArgs []string) (*exec.Cmd, error) {
-	py, err := m.resolvePython()
-	if err != nil {
-		return nil, err
-	}
-	modDir, err := m.resolveModuleDir()
-	if err != nil {
-		return nil, err
-	}
-	argv := make([]string, 0, 5+len(subArgs))
-	argv = append(argv, "-P", "-s", "-m", "localmodels_multimodal")
-	argv = append(argv, subArgs...)
-	cmd := exec.CommandContext(ctx, py, argv...)
-	cmd.Cancel = func() error { return process.Signal(cmd, syscall.SIGKILL) }
-	m.configureCommand(cmd, py, modDir)
-	process.Prepare(cmd)
-	return cmd, nil
+func (m *Manager) buildCommand(_ context.Context, subArgs []string) (*exec.Cmd, error) {
+	return m.buildAsyncCommand(subArgs)
 }
 
 func (m *Manager) buildAsyncCommand(subArgs []string) (*exec.Cmd, error) {
@@ -589,6 +572,7 @@ func (m *Manager) buildAsyncCommand(subArgs []string) (*exec.Cmd, error) {
 	argv = append(argv, "-P", "-s", "-m", "localmodels_multimodal")
 	argv = append(argv, subArgs...)
 	cmd := exec.Command(py, argv...)
+	cmd.WaitDelay = defaultManagerPipeDrainTimeout
 	m.configureCommand(cmd, py, modDir)
 	process.Prepare(cmd)
 	return cmd, nil
@@ -602,9 +586,6 @@ func (m *Manager) configureCommand(cmd *exec.Cmd, py, modDir string) {
 		"PYTHONUTF8=1",
 		"PYTHONIOENCODING=utf-8",
 	}
-	if region := strings.TrimSpace(m.cfg.Region); region != "" {
-		extraEnv = append(extraEnv, "SIMPLEX_REGION="+region)
-	}
 	for _, key := range []string{
 		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
 		"SIMPLEX_REGION", "SIMPLEX_REGION_FILE", "UV_DEFAULT_INDEX", "PIP_INDEX_URL",
@@ -612,6 +593,10 @@ func (m *Manager) configureCommand(cmd *exec.Cmd, py, modDir string) {
 		if val := strings.TrimSpace(os.Getenv(key)); val != "" {
 			extraEnv = append(extraEnv, key+"="+val)
 		}
+	}
+	// Explicit ManagerConfig.Region takes precedence over inherited host SIMPLEX_REGION.
+	if region := strings.TrimSpace(m.cfg.Region); region != "" {
+		extraEnv = append(extraEnv, "SIMPLEX_REGION="+region)
 	}
 	env := buildIsolatedCLIEnv(os.Environ(), extraEnv, py, m.extraPathDirs)
 	// Append PYTHONPATH explicitly after buildIsolatedCLIEnv (which strips
@@ -632,36 +617,41 @@ func (m *Manager) Status(ctx context.Context) (ManagerStatus, error) {
 	if m == nil {
 		return ManagerStatus{}, errors.New("multimodal manager is nil")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	callCtx, cancel := context.WithTimeout(ctx, defaultManagerStatusTimeout)
-	defer cancel()
-
 	args := append([]string{"status"}, m.commonArgs()...)
 	args = append(args, "--json")
-	cmd, err := m.buildCommand(callCtx, args)
+
+	res, err := m.runManagedSyncCommand(ctx, defaultManagerStatusTimeout, args)
 	if err != nil {
 		return ManagerStatus{}, err
 	}
-	var stdout bytes.Buffer
-	var stderr boundedOutputBuffer
-	stderr.limit = maxCapturedCLIOutputBytes
-	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxManagerStdoutBytes}
-	cmd.Stderr = &stderr
-
-	if err := process.Start(cmd); err != nil {
-		return ManagerStatus{}, fmt.Errorf("start multimodal status: %w", err)
+	if res.runErr != nil {
+		return ManagerStatus{}, fmt.Errorf("multimodal status failed: %s", formatCLIExitError(res.runErr, res.stderr))
 	}
-	waitErr := process.Wait(cmd)
-	process.Release(cmd)
-	if waitErr != nil {
-		return ManagerStatus{}, fmt.Errorf("multimodal status failed: %s", formatCLIExitError(waitErr, stderr.String()))
+	if res.truncated {
+		return ManagerStatus{}, fmt.Errorf("multimodal status response exceeded %d byte limit", maxManagerStdoutBytes)
+	}
+	if len(res.stdout) < 2 || res.stdout[0] != '{' {
+		return ManagerStatus{}, errors.New("decode multimodal status: invalid or empty JSON object")
+	}
+	var errEnv struct {
+		OK      *bool  `json:"ok"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(res.stdout, &errEnv) == nil && errEnv.OK != nil && !*errEnv.OK {
+		code := strings.TrimSpace(errEnv.Code)
+		if code == "" {
+			code = "ACTION_FAILED"
+		}
+		return ManagerStatus{}, &ManagerActionError{Code: code, Message: errEnv.Message}
 	}
 
 	var doc ManagerStatus
-	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+	if err := json.Unmarshal(res.stdout, &doc); err != nil {
 		return ManagerStatus{}, fmt.Errorf("decode multimodal status: %w", err)
+	}
+	if strings.TrimSpace(doc.Schema) == "" && doc.Engines == nil && doc.Models == nil {
+		return ManagerStatus{}, errors.New("decode multimodal status: missing status fields")
 	}
 	if m.cfg.OMLXRunningProbe != nil {
 		running := m.cfg.OMLXRunningProbe()
@@ -763,20 +753,30 @@ func (m *Manager) Act(ctx context.Context, rawReq ManagerActionRequest) (Manager
 	}
 
 	if req.TargetType == "engine" && (req.Action == "start" || req.Action == "stop") {
+		ctrlCtx, release, beginErr := m.beginSyncCall(ctx, 0)
+		if beginErr != nil {
+			return ManagerStatus{}, beginErr
+		}
 		if m.cfg.OnOMLXServiceControl == nil {
+			release()
 			return ManagerStatus{}, &ManagerActionError{
 				Code:    "SERVICE_CONTROL_UNAVAILABLE",
 				Message: "oMLX lifecycle control is not wired on this computer.",
 			}
 		}
-		if err := m.cfg.OnOMLXServiceControl(ctx, req.Action); err != nil {
+		ctrlErr := m.cfg.OnOMLXServiceControl(ctrlCtx, req.Action)
+		release()
+		if ctrlErr != nil {
+			if m.isClosed() {
+				return ManagerStatus{}, errManagerClosed()
+			}
 			var actionErr *ManagerActionError
-			if errors.As(err, &actionErr) {
+			if errors.As(ctrlErr, &actionErr) {
 				return ManagerStatus{}, actionErr
 			}
 			return ManagerStatus{}, &ManagerActionError{
 				Code:    "ENGINE_CONTROL_FAILED",
-				Message: err.Error(),
+				Message: ctrlErr.Error(),
 			}
 		}
 		return m.Status(ctx)
@@ -785,6 +785,17 @@ func (m *Manager) Act(ctx context.Context, rawReq ManagerActionRequest) (Manager
 	isAsync := (req.TargetType == "engine" && req.Action == "install") ||
 		(req.TargetType == "model" && req.Action == "download")
 	if isAsync {
+		if err := ctx.Err(); err != nil {
+			return ManagerStatus{}, err
+		}
+		if m.isClosed() {
+			return ManagerStatus{}, errManagerClosed()
+		}
+		if req.TargetType == "model" {
+			if _, _, epErr := validateManagerHFEndpoint(m.cfg.HFEndpoint); epErr != nil {
+				return ManagerStatus{}, epErr
+			}
+		}
 		if airgap.Enabled() {
 			kind, host := m.outboundTargetForAction(req)
 			airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, kind, host)
@@ -798,6 +809,7 @@ func (m *Manager) Act(ctx context.Context, rawReq ManagerActionRequest) (Manager
 		}
 		return m.Status(ctx)
 	}
+
 	if err := m.runSyncAction(ctx, req); err != nil {
 		return ManagerStatus{}, err
 	}
@@ -805,42 +817,59 @@ func (m *Manager) Act(ctx context.Context, rawReq ManagerActionRequest) (Manager
 }
 
 func (m *Manager) runSyncAction(ctx context.Context, req ManagerActionRequest) error {
-	callCtx, cancel := context.WithTimeout(ctx, defaultManagerSyncActionTimeout)
-	defer cancel()
+	targetKey := req.TargetType + ":" + req.TargetID
+	if req.Action != "cancel" && m.hasInFlightTarget(targetKey) {
+		return &ManagerActionError{
+			Code:    "JOB_RUNNING",
+			Message: fmt.Sprintf("%s %q already has an active operation.", req.TargetType, req.TargetID),
+		}
+	}
 
 	args := []string{req.TargetType, req.Action, req.TargetID}
 	args = append(args, m.commonArgs()...)
 	args = append(args, "--json")
 
-	cmd, err := m.buildCommand(callCtx, args)
+	res, err := m.runManagedSyncCommand(ctx, defaultManagerSyncActionTimeout, args)
 	if err != nil {
 		return err
 	}
-	var stdout bytes.Buffer
-	var stderr boundedOutputBuffer
-	stderr.limit = maxCapturedCLIOutputBytes
-	cmd.Stdout = &limitedWriter{buf: &stdout, limit: maxManagerStdoutBytes}
-	cmd.Stderr = &stderr
-
-	if err := process.Start(cmd); err != nil {
-		return &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	if res.truncated {
+		return &ManagerActionError{
+			Code:    "OUTPUT_TOO_LARGE",
+			Message: "Multimodal action response exceeded maximum size limit.",
+		}
 	}
-	waitErr := process.Wait(cmd)
-	process.Release(cmd)
-
 	var resp struct {
 		OK      bool   `json:"ok"`
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}
-	if jsonErr := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &resp); jsonErr == nil && !resp.OK && resp.Code != "" {
-		return &ManagerActionError{Code: resp.Code, Message: resp.Message}
+	parsedOK := len(res.stdout) >= 2 && res.stdout[0] == '{' && json.Unmarshal(res.stdout, &resp) == nil
+	if parsedOK && !resp.OK {
+		code := strings.TrimSpace(resp.Code)
+		if code == "" {
+			code = "ACTION_FAILED"
+		}
+		msg := strings.TrimSpace(resp.Message)
+		if msg == "" {
+			msg = "Multimodal action reported ok=false."
+		}
+		return &ManagerActionError{Code: code, Message: msg}
 	}
-	if waitErr != nil {
+	if res.runErr != nil {
 		return &ManagerActionError{
 			Code:    "ACTION_FAILED",
-			Message: formatCLIExitError(waitErr, stderr.String()),
+			Message: formatCLIExitError(res.runErr, res.stderr),
 		}
+	}
+	if !parsedOK {
+		return &ManagerActionError{
+			Code:    "ACTION_FAILED",
+			Message: "Unexpected multimodal action response.",
+		}
+	}
+	if req.Action == "cancel" {
+		m.abortTargetJobAndWait(targetKey)
 	}
 	return nil
 }
@@ -852,10 +881,8 @@ func (m *Manager) outboundTargetForAction(req ManagerActionRequest) (kind, host 
 		}
 		return "engine_install", "pypi.org"
 	}
-	if raw := strings.TrimSpace(m.cfg.HFEndpoint); raw != "" {
-		if parsed, err := url.Parse(raw); err == nil && parsed.Hostname() != "" {
-			return "model_download", strings.ToLower(parsed.Hostname())
-		}
+	if _, epHost, err := validateManagerHFEndpoint(m.cfg.HFEndpoint); err == nil && epHost != "" {
+		return "model_download", epHost
 	}
 	switch strings.ToLower(strings.TrimSpace(m.cfg.Region)) {
 	case "cn":
@@ -932,54 +959,23 @@ func (m *Manager) cleanupStagingForJob(req ManagerActionRequest, jobID string) {
 }
 
 func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest) error {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
-	}
-	m.mu.Unlock()
-
-	activityKind, fallbackHost := m.outboundTargetForAction(req)
-	if airgap.Enabled() {
-		airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, activityKind, fallbackHost)
-		return &ManagerActionError{
-			Code:    airgap.ErrorCodeBlocked,
-			Message: "Air-Gapped Mode is active: downloading local engines or models is blocked.",
-		}
-	}
-
-	jobID := randomMultimodalJobID(req.TargetType)
-	args := []string{req.TargetType, req.Action, req.TargetID}
-	args = append(args, m.commonArgs()...)
-	args = append(args, "--job-id", jobID)
-	if req.TargetType == "model" && req.Action == "download" {
-		if region := strings.TrimSpace(m.cfg.Region); region != "" {
-			args = append(args, "--region", region)
-		}
-		if endpoint := strings.TrimSpace(m.cfg.HFEndpoint); endpoint != "" {
-			args = append(args, "--hf-endpoint", endpoint)
-		}
-	}
-	args = append(args, "--jsonl")
-
-	// Build command without a context so Go os/exec never sends a root-only
-	// SIGKILL ahead of our process-group SIGTERM/SIGKILL sequence.
-	cmd, err := m.buildAsyncCommand(args)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	var cleanedEndpoint string
+	if req.TargetType == "model" {
+		ep, _, epErr := validateManagerHFEndpoint(m.cfg.HFEndpoint)
+		if epErr != nil {
+			return epErr
+		}
+		cleanedEndpoint = ep
 	}
-	var stderr boundedOutputBuffer
-	stderr.limit = maxCapturedCLIOutputBytes
-	cmd.Stderr = &stderr
 
-	// Pre-register the job slot and re-check airgap AFTER PythonResolver/module
-	// resolution and strictly BEFORE process.Start so an airgap toggle during
-	// resolver startup or right before Start can never spawn an outbound worker.
+	activityKind, fallbackHost := m.outboundTargetForAction(req)
+	jobID := randomMultimodalJobID(req.TargetType)
+	targetKey := req.TargetType + ":" + req.TargetID
 	job := &activeChildJob{
+		targetKey: targetKey,
 		req:       req,
 		jobID:     jobID,
 		kind:      activityKind,
@@ -987,11 +983,12 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 		isNetwork: true,
 		done:      make(chan struct{}),
 	}
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		close(job.done)
-		return &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+		return errManagerClosed()
 	}
 	if airgap.Enabled() {
 		m.mu.Unlock()
@@ -1002,15 +999,76 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 			Message: "Air-Gapped Mode is active: downloading local engines or models is blocked.",
 		}
 	}
+	if m.inFlightTargets[targetKey] != nil {
+		m.mu.Unlock()
+		close(job.done)
+		return &ManagerActionError{
+			Code:    "JOB_RUNNING",
+			Message: fmt.Sprintf("%s %q already has an active operation.", req.TargetType, req.TargetID),
+		}
+	}
 	startGen := m.airgapGen
+	m.inFlightTargets[targetKey] = job
 	m.activeJobs[job] = struct{}{}
 	m.mu.Unlock()
 
-	if err := process.Start(cmd); err != nil {
-		m.mu.Lock()
-		delete(m.activeJobs, job)
-		m.mu.Unlock()
+	releasePreStart := func() {
+		m.unregisterJob(job)
 		close(job.done)
+	}
+
+	args := []string{req.TargetType, req.Action, req.TargetID}
+	args = append(args, m.commonArgs()...)
+	args = append(args, "--job-id", jobID)
+	if req.TargetType == "model" && req.Action == "download" {
+		if region := strings.TrimSpace(m.cfg.Region); region != "" {
+			args = append(args, "--region", region)
+		}
+		if cleanedEndpoint != "" {
+			args = append(args, "--hf-endpoint", cleanedEndpoint)
+		}
+	}
+	args = append(args, "--jsonl")
+
+	cmd, err := m.buildAsyncCommand(args)
+	if err != nil {
+		releasePreStart()
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		releasePreStart()
+		return ctxErr
+	}
+	m.mu.Lock()
+	preStartClosed := m.closed
+	preStartAirgap := airgap.Enabled() || job.airgapKilled.Load() || m.airgapGen != startGen
+	shouldRecordPreStart := preStartAirgap && job.airgapKilled.CompareAndSwap(false, true)
+	m.mu.Unlock()
+	if preStartClosed || preStartAirgap {
+		if shouldRecordPreStart {
+			airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, activityKind, fallbackHost)
+		}
+		releasePreStart()
+		if preStartAirgap {
+			return &ManagerActionError{
+				Code:    airgap.ErrorCodeBlocked,
+				Message: "Air-Gapped Mode is active: downloading local engines or models is blocked.",
+			}
+		}
+		return errManagerClosed()
+	}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		releasePreStart()
+		return &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
+	}
+	var stderr boundedOutputBuffer
+	stderr.limit = maxCapturedCLIOutputBytes
+	cmd.Stderr = &stderr
+
+	if err := process.Start(cmd); err != nil {
+		releasePreStart()
 		return &ManagerActionError{Code: "SPAWN_FAILED", Message: err.Error()}
 	}
 
@@ -1020,189 +1078,42 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 	job.reapMu.Unlock()
 	abortedClosed := m.closed
 	abortedAirgap := airgap.Enabled() || job.airgapKilled.Load() || m.airgapGen != startGen
-	if abortedClosed || abortedAirgap {
+	abortedCtx := ctx.Err() != nil
+	if abortedClosed || abortedAirgap || abortedCtx {
 		shouldRecordBlocked := abortedAirgap && job.airgapKilled.CompareAndSwap(false, true)
 		m.mu.Unlock()
 		if shouldRecordBlocked {
 			airgap.RecordBlocked(m.activityLedger(), networkactivity.Scope{}, networkactivity.SourceModel, activityKind, fallbackHost)
 		}
-		job.markReapedAndKillGroup(true)
+		_ = stdoutPipe.Close()
+		job.enterWait(true)
 		_ = process.Wait(cmd)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
-		process.Release(cmd)
+		job.finishWaitAndReap(true)
 		m.cleanupStagingForJob(req, job.jobID)
-		m.mu.Lock()
-		delete(m.activeJobs, job)
-		m.mu.Unlock()
-		close(job.done)
+		releasePreStart()
 		if abortedAirgap {
 			return &ManagerActionError{
 				Code:    airgap.ErrorCodeBlocked,
 				Message: "Air-Gapped Mode is active: downloading local engines or models is blocked.",
 			}
 		}
-		return &ManagerActionError{Code: "MANAGER_CLOSED", Message: "Multimodal manager is shutting down."}
+		if abortedClosed {
+			return errManagerClosed()
+		}
+		return ctx.Err()
 	}
 	m.mu.Unlock()
 
-	type firstEvent struct {
-		event   string
-		code    string
-		message string
-		eof     bool
-	}
-	ackCh := make(chan firstEvent, 1)
-
-	go func() {
-		var settledErr error
-		defer func() {
-			m.mu.Lock()
-			delete(m.activeJobs, job)
-			onSettled := m.onAsyncActionSettled
-			closed := m.closed
-			m.mu.Unlock()
-			if onSettled != nil && !closed {
-				onSettled(req, settledErr)
-			}
-			close(job.done)
-		}()
-		scanner := bufio.NewScanner(stdoutPipe)
-		scanner.Buffer(make([]byte, 4096), maxManagerEventLineBytes)
-		sentAck := false
-		recordedTransfers := false
-		var lastDoneBytes int64
-		var errorCode string
-		for scanner.Scan() {
-			line := bytes.TrimSpace(scanner.Bytes())
-			if len(line) == 0 {
-				continue
-			}
-			var ev struct {
-				Event            string   `json:"event"`
-				Code             string   `json:"code"`
-				Message          string   `json:"message"`
-				SourceHost       string   `json:"source_host"`
-				SourceHosts      []string `json:"source_hosts"`
-				TransferredBytes int64    `json:"transferred_bytes"`
-				DoneBytes        int64    `json:"done_bytes"`
-				Estimated        bool     `json:"estimated"`
-				Transfers        []struct {
-					Host          string `json:"host"`
-					BytesReceived int64  `json:"bytes_received"`
-					Status        string `json:"status"`
-					Estimated     bool   `json:"estimated"`
-				} `json:"transfers"`
-			}
-			if jsonErr := json.Unmarshal(line, &ev); jsonErr == nil {
-				if ev.Event == "error" && strings.TrimSpace(ev.Code) != "" {
-					errorCode = strings.TrimSpace(ev.Code)
-				}
-				if ev.Event == "progress" && ev.DoneBytes > lastDoneBytes {
-					lastDoneBytes = ev.DoneBytes
-				}
-				if !sentAck && ev.Event != "transfer_summary" {
-					sentAck = true
-					ackCh <- firstEvent{event: ev.Event, code: ev.Code, message: ev.Message}
-				}
-				if len(ev.Transfers) > 0 && !recordedTransfers {
-					recordedTransfers = true
-					for _, tr := range ev.Transfers {
-						host := strings.TrimSpace(tr.Host)
-						if host == "" {
-							host = fallbackHost
-						}
-						state := strings.ToLower(strings.TrimSpace(tr.Status))
-						switch state {
-						case "complete", "failed", "cancelled", "partial":
-						case "aborted":
-							state = "cancelled"
-						default:
-							if ev.Event == "result" {
-								state = "complete"
-							} else {
-								state = "failed"
-							}
-						}
-						if job.airgapKilled.Load() && state == "failed" {
-							state = "cancelled"
-						}
-						m.activityLedger().RecordTransfer(
-							networkactivity.Scope{},
-							networkactivity.SourceModel,
-							activityKind,
-							host,
-							0,
-							tr.BytesReceived,
-							tr.Estimated,
-							state,
-						)
-					}
-				} else if ev.Event == "result" && !recordedTransfers && (ev.TransferredBytes > 0 || strings.TrimSpace(ev.SourceHost) != "") {
-					recordedTransfers = true
-					host := strings.TrimSpace(ev.SourceHost)
-					if host == "" && len(ev.SourceHosts) > 0 {
-						host = strings.TrimSpace(ev.SourceHosts[0])
-					}
-					if host == "" {
-						host = fallbackHost
-					}
-					m.activityLedger().RecordTransfer(
-						networkactivity.Scope{},
-						networkactivity.SourceModel,
-						activityKind,
-						host,
-						0,
-						ev.TransferredBytes,
-						ev.Estimated,
-						"complete",
-					)
-				}
-			}
-		}
-		if !sentAck {
-			ackCh <- firstEvent{eof: true}
-		}
-		_, _ = io.Copy(io.Discard, stdoutPipe)
-		// Before reaping cmd (while PID/PGID cannot be recycled by the OS),
-		// forcibly kill any remaining descendants in the dedicated process group
-		// when aborted by airgap or manager shutdown.
-		m.mu.Lock()
-		managerClosed := m.closed
-		m.mu.Unlock()
-		job.markReapedAndKillGroup(job.airgapKilled.Load() || managerClosed)
-		waitErr := process.Wait(cmd)
-		_ = process.Signal(cmd, syscall.SIGKILL)
-		_ = process.WaitEmpty(cmd, 2*time.Second)
-		process.Release(cmd)
-
-		// Never clean disk when this invocation failed to acquire ownership
-		// (JOB_RUNNING), and only ever clean this exact job_id's staging dir.
-		if errorCode != "JOB_RUNNING" && (job.airgapKilled.Load() || waitErr != nil) {
-			m.cleanupStagingForJob(req, job.jobID)
-		}
-		if !recordedTransfers && lastDoneBytes > 0 {
-			state := "failed"
-			if job.airgapKilled.Load() {
-				state = "cancelled"
-			}
-			m.activityLedger().RecordTransfer(
-				networkactivity.Scope{},
-				networkactivity.SourceModel,
-				activityKind,
-				fallbackHost,
-				0,
-				lastDoneBytes,
-				true,
-				state,
-			)
-		}
-		if waitErr != nil {
-			settledErr = waitErr
-			slog.Debug("local_media.multimodal_job_exited", "target_type", req.TargetType, "target_id", req.TargetID, "action", req.Action, "error", waitErr)
-		} else if errorCode != "" {
-			settledErr = &ManagerActionError{Code: errorCode}
-		}
-	}()
+	ackCh := make(chan asyncFirstAck, 1)
+	go m.watchAsyncJobStream(
+		job,
+		cmd,
+		stdoutPipe,
+		req.TargetID,
+		ackCh,
+		func(_, jid string) { m.cleanupStagingForJob(req, jid) },
+		"local_media.multimodal_job_exited",
+	)
 
 	ackTimer := time.NewTimer(defaultManagerAsyncAckTimeout)
 	defer ackTimer.Stop()
@@ -1215,6 +1126,9 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 					Code:    airgap.ErrorCodeBlocked,
 					Message: "Air-Gapped Mode was enabled while downloading; transfer aborted.",
 				}
+			}
+			if m.isClosed() {
+				return errManagerClosed()
 			}
 			msg := strings.TrimSpace(stderr.String())
 			if msg == "" {
@@ -1237,20 +1151,30 @@ func (m *Manager) startAsyncAction(ctx context.Context, req ManagerActionRequest
 		}
 		return nil
 	case <-ctx.Done():
+		m.abortAsyncJobAndWait(job)
 		return ctx.Err()
+	case <-m.closeCh:
+		m.abortAsyncJobAndWait(job)
+		return errManagerClosed()
 	case <-ackTimer.C:
 		// Worker is running in background (e.g. slow venv creation); let status polling observe it.
 		return nil
 	}
 }
 
-// Close terminates any active background install/download subprocesses launched by this Manager.
+// Close terminates any active background or synchronous subprocesses launched by this Manager.
 func (m *Manager) Close(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
-	m.closed = true
+	if !m.closed {
+		m.closed = true
+		close(m.closeCh)
+	}
 	unsub := m.unsubAirgap
 	m.unsubAirgap = nil
 	children := make([]*activeChildJob, 0, len(m.activeJobs))
@@ -1266,36 +1190,55 @@ func (m *Manager) Close(ctx context.Context) error {
 	for _, job := range children {
 		job.signalGroup(syscall.SIGTERM)
 	}
-	deadline := time.Now().Add(defaultManagerGracefulStopPeriod)
-	if ctx != nil {
-		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-			deadline = d
+
+	allAsyncDone := make(chan struct{})
+	go func() {
+		for _, job := range children {
+			<-job.done
+		}
+		for {
+			m.mu.Lock()
+			var next *activeChildJob
+			for job := range m.activeJobs {
+				next = job
+				break
+			}
+			m.mu.Unlock()
+			if next == nil {
+				close(allAsyncDone)
+				return
+			}
+			<-next.done
+		}
+	}()
+
+	grace := defaultManagerGracefulStopPeriod
+	if d, ok := ctx.Deadline(); ok {
+		if rem := time.Until(d); rem < grace {
+			grace = max(rem, 0)
 		}
 	}
-	for time.Now().Before(deadline) {
-		m.mu.Lock()
-		remaining := len(m.activeJobs)
-		m.mu.Unlock()
-		if remaining == 0 {
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
+	graceTimer := time.NewTimer(grace)
+	defer graceTimer.Stop()
+
+	select {
+	case <-allAsyncDone:
+	case <-ctx.Done():
+		m.killRemainingActiveJobs()
+		m.waitChannelBounded(allAsyncDone, defaultManagerPostKillWaitBudget)
+	case <-graceTimer.C:
+		m.killRemainingActiveJobs()
+		m.waitChannelBounded(allAsyncDone, defaultManagerPostKillWaitBudget)
 	}
-	m.mu.Lock()
-	remainingJobs := make([]*activeChildJob, 0, len(m.activeJobs))
-	for job := range m.activeJobs {
-		remainingJobs = append(remainingJobs, job)
-	}
-	m.mu.Unlock()
-	for _, job := range remainingJobs {
-		job.signalGroup(syscall.SIGKILL)
-	}
+
+	m.waitSyncInFlightBounded(defaultManagerPostKillWaitBudget)
 	return nil
 }
 
 type limitedWriter struct {
-	buf   *bytes.Buffer
-	limit int
+	buf       *bytes.Buffer
+	limit     int
+	truncated bool
 }
 
 func (w *limitedWriter) Write(p []byte) (int, error) {
@@ -1305,7 +1248,10 @@ func (w *limitedWriter) Write(p []byte) (int, error) {
 			_, _ = w.buf.Write(p)
 		} else {
 			_, _ = w.buf.Write(p[:rem])
+			w.truncated = true
 		}
+	} else if len(p) > 0 {
+		w.truncated = true
 	}
 	return len(p), nil
 }
