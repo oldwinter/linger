@@ -631,6 +631,12 @@ func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool
 		return fmt.Errorf("downgrade %s to %s failed: target missing: %w", normPath, desired, os.ErrNotExist)
 	}
 	journalDir, journalEntryID, journalOwner := state.journalDir, state.journalEntryID, state.journalOwner
+	canonicalPath := state.path
+	if strings.TrimSpace(canonicalPath) == "" {
+		canonicalPath = normPath
+	}
+	pendingAliases, _ := mergeWindowsJournalAliasesChecked(clearedNormPaths, canonicalPath, normPath)
+	fileID, hasFileID, isDir := state.fileID, state.hasFileID, state.isDir
 	state.closePinHandle()
 	deleteWindowsSealEntryLocked(key, state)
 	windowsSealMu.Unlock()
@@ -649,11 +655,16 @@ func handleStaleAliasUnlock(key windowsSealKey, normPath string, isMismatch bool
 				)
 			} else {
 				enqueuePendingJournalOp(windowsPendingJournalOp{
-					kind:       windowsPendingJournalOpRemoveOwner,
-					key:        key,
-					journalDir: journalDir,
-					entryID:    journalEntryID,
-					owner:      journalOwner,
+					kind:          windowsPendingJournalOpRemoveOwner,
+					key:           key,
+					journalDir:    journalDir,
+					entryID:       journalEntryID,
+					owner:         journalOwner,
+					canonicalPath: canonicalPath,
+					aliases:       pendingAliases,
+					fileID:        fileID,
+					hasFileID:     hasFileID,
+					isDir:         isDir,
 				})
 			}
 		}
