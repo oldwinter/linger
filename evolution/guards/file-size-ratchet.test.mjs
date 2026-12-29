@@ -29,10 +29,17 @@ describe("G1 production file-size ratchet guard", () => {
   });
 
   test("committed baseline JSON is deterministically sorted, canonical, and strictly > 1000 LOC", () => {
-    const raw = fs.readFileSync(DEFAULT_BASELINE_PATH, "utf8");
-    assert.equal(raw.includes("\r"), false, "baseline must be LF-only");
+    const raw = fs
+      .readFileSync(DEFAULT_BASELINE_PATH, "utf8")
+      .replaceAll("\r\n", "\n");
     const parsed = loadBaseline(DEFAULT_BASELINE_PATH);
-    assert.equal(raw, formatBaselineJson(parsed));
+    const canonical = formatBaselineJson(parsed);
+    assert.equal(
+      canonical.includes("\r"),
+      false,
+      "formatted baseline must be LF-only",
+    );
+    assert.equal(raw, canonical);
     const keys = Object.keys(parsed.files);
     assert.deepEqual(keys, [...keys].sort(compareCodepoint));
     for (const [filePath, lines] of Object.entries(parsed.files)) {

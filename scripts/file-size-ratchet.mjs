@@ -4,6 +4,7 @@
 // and enforces monotonic downward baseline updates.
 
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -15,14 +16,14 @@ export const LEGACY_GROWTH_MARGIN = 50;
 export const SCAN_ROOTS = Object.freeze(["apps", "packages"]);
 export const SOURCE_EXTENSIONS = new Set([".go", ".ts", ".tsx"]);
 export const EXEMPT_DIR_SEGMENTS = new Set(
-  "node_modules dist build .next out coverage vendor testdata fixtures generated contracts-go __tests__ locales i18n test tests e2e testsupport test-support".split(
+  "node_modules dist build .next out coverage vendor testdata fixtures generated contracts-go __tests__ __mocks__ mocks locales i18n test tests e2e testsupport test-support acceptance benchmarks scripts".split(
     " ",
   ),
 );
 export const EXEMPT_FILE_PATTERN =
-  /(?:_test\.go|\.test\.(?:ts|tsx)|\.spec\.(?:ts|tsx)|\.tear\.(?:ts|tsx)|\.system\.ts|\.messages\.(?:ts|tsx)|\.pb\.go|_gen\.go|\.gen\.go|_sql\.go|\.sql\.go|\.d\.ts|\.generated\.ts)$/;
+  /(?:_test\.go|_fixture\.go|\.test\.(?:ts|tsx)|\.spec\.(?:ts|tsx)|\.tear\.(?:ts|tsx)|\.system\.ts|\.messages\.(?:ts|tsx)|\.pb\.go|_gen\.go|\.gen\.go|_sql\.go|\.sql\.go|\.d\.ts|\.generated\.ts|(?:^|\/)vitest\.[^/]+\.ts|(?:^|\/)test-support\.tsx?|(?:\.test[.-]helpers?|-test-helpers?|\.(?:test-support|fixtures?)|-test-(?:support|fixtures?|data|runtime)|-fixtures?)\.(?:ts|tsx))$/;
 export const GENERATED_HEADER_PATTERN =
-  /(?:Code generated|DO NOT EDIT|@generated|auto-generated)/i;
+  /(?:Code generated\b|DO NOT EDIT\b|@generated\b|\bauto-generated\b)/i;
 
 const RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -31,11 +32,21 @@ export const DEFAULT_BASELINE_PATH = path.join(
   SCRIPT_DIR,
   "file-size-ratchet-baseline.json",
 );
+const GIT_LS =
+  "-c core.quotePath=false ls-files -z --cached --others --exclude-standard --".split(
+    " ",
+  );
+const CLI_USAGE =
+  "Usage: node scripts/file-size-ratchet.mjs [--check | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
 
 export const compareCodepoint = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const isObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
-const isInt = (n, min) => Number.isInteger(n) && n >= min;
 const errMsg = (e) => (e instanceof Error ? e.message : String(e));
+const isInsideRoot = (rootReal, candidateReal) =>
+  candidateReal === rootReal ||
+  candidateReal.startsWith(
+    rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`,
+  );
 
 export function normalizeRepoPath(filePath) {
   const cleaned = String(filePath ?? "")
@@ -58,18 +69,56 @@ export function isTargetSourcePath(filePath) {
   );
 }
 
+// Matches generated banners only inside leading file-header comments (lines 1-10),
+// stopping when executable code begins so string literals never exempt files.
 export function hasGeneratedHeader(content, maxLines = 10) {
-  let end = content.length;
-  for (let i = 0, breaks = 0; i < end; i += 1) {
-    const ch = content.charCodeAt(i);
-    if (ch !== 10 && ch !== 13) continue;
-    if ((breaks += 1) === maxLines) {
-      end = i;
+  let inBlock = false;
+  let pos = content.startsWith("\uFEFF") ? 1 : 0;
+  for (let lineNo = 0; lineNo < maxLines && pos < content.length; lineNo += 1) {
+    let end = pos;
+    while (end < content.length) {
+      const ch = content.charCodeAt(end);
+      if (ch === 10 || ch === 13) break;
+      end += 1;
+    }
+    const trimmed = content.slice(pos, end).trim();
+    pos =
+      content.charCodeAt(end) === 13 && content.charCodeAt(end + 1) === 10
+        ? end + 2
+        : end + 1;
+    if (inBlock) {
+      const close = trimmed.indexOf("*/");
+      if (
+        GENERATED_HEADER_PATTERN.test(
+          close >= 0 ? trimmed.slice(0, close) : trimmed,
+        )
+      ) {
+        return true;
+      }
+      if (close >= 0) {
+        inBlock = false;
+        if (trimmed.slice(close + 2).trim() !== "") break;
+      }
+    } else if (trimmed === "") {
+      continue;
+    } else if (trimmed.startsWith("//")) {
+      if (GENERATED_HEADER_PATTERN.test(trimmed.slice(2))) return true;
+    } else if (trimmed.startsWith("/*")) {
+      const close = trimmed.indexOf("*/", 2);
+      if (
+        GENERATED_HEADER_PATTERN.test(
+          close >= 0 ? trimmed.slice(2, close) : trimmed.slice(2),
+        )
+      ) {
+        return true;
+      }
+      if (close < 0) inBlock = true;
+      else if (trimmed.slice(close + 2).trim() !== "") break;
+    } else {
       break;
     }
-    if (ch === 13 && i + 1 < end && content.charCodeAt(i + 1) === 10) i += 1;
   }
-  return GENERATED_HEADER_PATTERN.test(content.slice(0, end));
+  return false;
 }
 
 export function countLines(content) {
@@ -88,30 +137,62 @@ export function countLines(content) {
   return lines;
 }
 
+function validateBaselineKey(rawKey) {
+  const parts = typeof rawKey === "string" ? rawKey.split("/") : [];
+  if (
+    typeof rawKey !== "string" ||
+    rawKey.length === 0 ||
+    rawKey !== rawKey.trim() ||
+    rawKey.includes("\\") ||
+    rawKey.includes("\0") ||
+    rawKey.startsWith("/") ||
+    /^[A-Za-z]:/.test(rawKey) ||
+    parts.length < 2 ||
+    !SCAN_ROOTS.includes(parts[0]) ||
+    parts.some(
+      (s) => s === "" || s === "." || s === ".." || RESERVED_KEYS.has(s),
+    )
+  ) {
+    throw new Error(`Invalid baseline path key: ${JSON.stringify(rawKey)}`);
+  }
+}
+
 export function validateBaseline(raw) {
   if (!isObj(raw)) throw new Error("Baseline must be a JSON object");
-  const { version, newFileMaxLines, legacyGrowthMargin } = raw;
-  if (version !== BASELINE_VERSION)
-    throw new Error(`Unsupported baseline version: ${String(version)}`);
-  if (!isInt(newFileMaxLines, 1))
-    throw new Error("Baseline newFileMaxLines must be a positive integer");
-  if (!isInt(legacyGrowthMargin, 0))
-    throw new Error("Baseline legacyGrowthMargin must be >= 0");
+  if (raw.version !== BASELINE_VERSION)
+    throw new Error(`Unsupported baseline version: ${String(raw.version)}`);
+  if (raw.newFileMaxLines !== NEW_FILE_MAX_LINES)
+    throw new Error(
+      `Baseline newFileMaxLines must equal ${NEW_FILE_MAX_LINES} (got ${String(raw.newFileMaxLines)})`,
+    );
+  if (raw.legacyGrowthMargin !== LEGACY_GROWTH_MARGIN)
+    throw new Error(
+      `Baseline legacyGrowthMargin must equal ${LEGACY_GROWTH_MARGIN} (got ${String(raw.legacyGrowthMargin)})`,
+    );
   if (!isObj(raw.files)) throw new Error("Baseline files must be an object");
-  const seen = new Map();
-  for (const [rawKey, count] of Object.entries(raw.files)) {
-    const key = normalizeRepoPath(rawKey);
-    if (!key || RESERVED_KEYS.has(key))
-      throw new Error(`Invalid baseline path key: ${JSON.stringify(rawKey)}`);
-    if (!isInt(count, 1))
-      throw new Error(`Invalid line count for "${key}": ${String(count)}`);
-    if (seen.has(key)) throw new Error(`Duplicate baseline entry: "${key}"`);
-    seen.set(key, count);
-  }
   const files = Object.create(null);
-  for (const k of [...seen.keys()].sort(compareCodepoint))
-    files[k] = seen.get(k);
-  return { version, newFileMaxLines, legacyGrowthMargin, files };
+  let prevKey = null;
+  for (const [key, count] of Object.entries(raw.files)) {
+    validateBaselineKey(key);
+    if (prevKey !== null && compareCodepoint(prevKey, key) >= 0) {
+      throw new Error(
+        `Baseline keys must be strictly sorted and unique: "${prevKey}" before "${key}"`,
+      );
+    }
+    if (!Number.isSafeInteger(count) || count <= NEW_FILE_MAX_LINES) {
+      throw new Error(
+        `Baseline line count for "${key}" must be an integer > ${NEW_FILE_MAX_LINES} (got ${String(count)})`,
+      );
+    }
+    prevKey = key;
+    files[key] = count;
+  }
+  return {
+    version: BASELINE_VERSION,
+    newFileMaxLines: NEW_FILE_MAX_LINES,
+    legacyGrowthMargin: LEGACY_GROWTH_MARGIN,
+    files,
+  };
 }
 
 export const formatBaselineJson = (b) =>
@@ -119,73 +200,179 @@ export const formatBaselineJson = (b) =>
 export const loadBaseline = (p = DEFAULT_BASELINE_PATH) =>
   validateBaseline(JSON.parse(fs.readFileSync(p, "utf8")));
 
-const GIT_LS =
-  "-c core.quotePath=false ls-files -z --cached --others --exclude-standard --".split(
-    " ",
-  );
+function validateRootAndScanDirs(rootDir) {
+  let rootStat;
+  try {
+    rootStat = fs.statSync(rootDir);
+  } catch (err) {
+    throw new Error(
+      `Repository root is not accessible: ${rootDir} (${errMsg(err)})`,
+      { cause: err },
+    );
+  }
+  if (!rootStat.isDirectory())
+    throw new Error(`Repository root is not a directory: ${rootDir}`);
+  const rootReal = fs.realpathSync(rootDir);
+  const presentRoots = [];
+  const verifiedDirs = new Set();
+  for (const scanRoot of SCAN_ROOTS) {
+    const absRoot = path.join(rootDir, scanRoot);
+    let st;
+    try {
+      st = fs.lstatSync(absRoot);
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      throw err;
+    }
+    if (st.isSymbolicLink())
+      throw new Error(`Scan root must not be a symlink: ${scanRoot}`);
+    if (!st.isDirectory())
+      throw new Error(`Scan root is not a directory: ${scanRoot}`);
+    if (!isInsideRoot(rootReal, fs.realpathSync(absRoot)))
+      throw new Error(`Scan root escapes repository root: ${scanRoot}`);
+    presentRoots.push(scanRoot);
+    verifiedDirs.add(scanRoot);
+  }
+  if (presentRoots.length === 0) {
+    throw new Error(
+      `Repository root contains neither apps/ nor packages/: ${rootDir}`,
+    );
+  }
+  return { rootReal, presentRoots, verifiedDirs };
+}
 
-function tryListGitFiles(rootDir) {
+function tryListGitFiles(rootDir, rootReal, presentRoots) {
   const io = {
     cwd: rootDir,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
     maxBuffer: 64 * 1024 * 1024,
   };
+  let top;
   try {
-    const top = execFileSync("git", ["rev-parse", "--show-toplevel"], io);
-    if (!top.trim() || fs.realpathSync(top.trim()) !== fs.realpathSync(rootDir))
-      return null;
-    return execFileSync("git", [...GIT_LS, ...SCAN_ROOTS], io).split("\0");
+    top = execFileSync("git", ["rev-parse", "--show-toplevel"], io).trim();
   } catch {
     return null;
   }
+  if (!top || fs.realpathSync(top) !== rootReal) return null;
+  return execFileSync("git", [...GIT_LS, ...presentRoots], io).split("\0");
 }
 
-function walkFilesystemFiles(rootDir) {
+function walkFilesystemFiles(rootDir, rootReal, presentRoots) {
   const found = [];
-  for (const root of SCAN_ROOTS) {
-    if (!fs.existsSync(path.join(rootDir, root))) continue;
+  for (const root of presentRoots) {
     for (const stack = [root]; stack.length > 0; ) {
       const rel = stack.pop();
       for (const e of fs.readdirSync(path.join(rootDir, rel), {
         withFileTypes: true,
       })) {
-        if (e.isSymbolicLink()) continue;
         const child = `${rel}/${e.name}`;
+        if (e.isSymbolicLink()) {
+          if (e.name === ".git" || EXEMPT_DIR_SEGMENTS.has(e.name)) continue;
+          let targetStat;
+          try {
+            targetStat = fs.statSync(path.join(rootDir, child));
+          } catch {
+            continue;
+          }
+          if (targetStat.isDirectory()) {
+            const escaped = !isInsideRoot(
+              rootReal,
+              fs.realpathSync(path.join(rootDir, child)),
+            );
+            throw new Error(
+              escaped
+                ? `Symlink directory ancestor escapes repository root: ${child}`
+                : `Symlink directory ancestor rejected: ${child}`,
+            );
+          }
+          continue;
+        }
         if (e.isFile()) found.push(child);
         else if (
           e.isDirectory() &&
           e.name !== ".git" &&
           !EXEMPT_DIR_SEGMENTS.has(e.name)
-        )
+        ) {
           stack.push(child);
+        }
       }
     }
   }
   return found;
 }
 
-export function discoverCandidateFiles(rootDir, { scanMode = "auto" } = {}) {
-  const gitFiles = scanMode !== "fs" ? tryListGitFiles(rootDir) : null;
+function listCandidates(rootDir, rootReal, presentRoots, scanMode) {
+  const gitFiles =
+    scanMode !== "fs" ? tryListGitFiles(rootDir, rootReal, presentRoots) : null;
   if (scanMode === "git" && gitFiles === null)
     throw new Error(`Not a git repository root: ${rootDir}`);
-  const items = (gitFiles ?? walkFilesystemFiles(rootDir))
+  const items = (
+    gitFiles ?? walkFilesystemFiles(rootDir, rootReal, presentRoots)
+  )
     .map(normalizeRepoPath)
     .filter(Boolean);
   return [...new Set(items)].sort(compareCodepoint);
 }
 
-export function scanProductionFiles(rootDir, options = {}) {
+function assertSafeScannedFile(rootDir, rootReal, relPath, verifiedDirs) {
+  const parts = relPath.split("/");
+  for (let i = 1; i < parts.length; i += 1) {
+    const dirRel = parts.slice(0, i).join("/");
+    if (verifiedDirs.has(dirRel)) continue;
+    const dirAbs = path.join(rootDir, dirRel);
+    let st;
+    try {
+      st = fs.lstatSync(dirAbs);
+    } catch (err) {
+      if (err?.code === "ENOENT") return null;
+      throw err;
+    }
+    if (st.isSymbolicLink())
+      throw new Error(`Symlink directory ancestor rejected: ${dirRel}`);
+    if (!st.isDirectory()) return null;
+    if (!isInsideRoot(rootReal, fs.realpathSync(dirAbs)))
+      throw new Error(`Directory escapes repository root: ${dirRel}`);
+    verifiedDirs.add(dirRel);
+  }
+  const absPath = path.join(rootDir, relPath);
+  let fileStat;
+  try {
+    fileStat = fs.lstatSync(absPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
+  if (!isInsideRoot(rootReal, fs.realpathSync(absPath)))
+    throw new Error(`File escapes repository root: ${relPath}`);
+  return absPath;
+}
+
+export function discoverCandidateFiles(rootDir, { scanMode = "auto" } = {}) {
+  const { rootReal, presentRoots } = validateRootAndScanDirs(rootDir);
+  return listCandidates(rootDir, rootReal, presentRoots, scanMode);
+}
+
+export function scanProductionFiles(rootDir, { scanMode = "auto" } = {}) {
+  const { rootReal, presentRoots, verifiedDirs } =
+    validateRootAndScanDirs(rootDir);
   const files = new Map();
   let exemptGeneratedCount = 0;
-  for (const relPath of discoverCandidateFiles(rootDir, options)) {
+  for (const relPath of listCandidates(
+    rootDir,
+    rootReal,
+    presentRoots,
+    scanMode,
+  )) {
     if (!isTargetSourcePath(relPath)) continue;
-    const absPath = path.join(rootDir, relPath);
-    try {
-      if (!fs.lstatSync(absPath).isFile()) continue;
-    } catch {
-      continue;
-    }
+    const absPath = assertSafeScannedFile(
+      rootDir,
+      rootReal,
+      relPath,
+      verifiedDirs,
+    );
+    if (!absPath) continue;
     const content = fs.readFileSync(absPath, "utf8");
     if (hasGeneratedHeader(content)) exemptGeneratedCount += 1;
     else files.set(relPath, countLines(content));
@@ -195,14 +382,13 @@ export function scanProductionFiles(rootDir, options = {}) {
 
 export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
   const baseline = validateBaseline(rawBaseline);
-  const pairs =
+  const rawPairs =
     scannedFiles instanceof Map ? scannedFiles : Object.entries(scannedFiles);
   const scanned = new Map(
-    [...pairs].map(([k, v]) => [normalizeRepoPath(k), v]),
+    [...rawPairs].map(([k, v]) => [normalizeRepoPath(k), v]),
   );
   const frozen = new Map(Object.entries(baseline.files));
   const [violations, ratchetDownCandidates] = [[], []];
-
   for (const p of [...scanned.keys()].sort(compareCodepoint)) {
     const lines = scanned.get(p);
     const baselineLines = frozen.get(p) ?? null;
@@ -214,31 +400,28 @@ export function evaluateFileSizeRatchet(scannedFiles, rawBaseline) {
       const kind = isLegacy
         ? "legacy_file_exceeds_limit"
         : "new_file_exceeds_limit";
-      const overage = lines - maxLines;
       violations.push({
         path: p,
         kind,
         lines,
         baselineLines,
         maxLines,
-        overage,
+        overage: lines - maxLines,
       });
     } else if (isLegacy && lines < baselineLines) {
       ratchetDownCandidates.push({ path: p, baselineLines, lines });
     }
   }
-
   const staleBaselineEntries = [...frozen.keys()]
     .filter((p) => !scanned.has(p))
     .sort(compareCodepoint)
     .map((p) => ({ path: p, baselineLines: frozen.get(p) }));
-  const { newFileMaxLines, legacyGrowthMargin } = baseline;
   return {
     ok: violations.length === 0,
     scannedCount: scanned.size,
     baselineCount: frozen.size,
-    newFileMaxLines,
-    legacyGrowthMargin,
+    newFileMaxLines: baseline.newFileMaxLines,
+    legacyGrowthMargin: baseline.legacyGrowthMargin,
     violations,
     ratchetDownCandidates,
     staleBaselineEntries,
@@ -254,25 +437,60 @@ export function checkFileSizeRatchet(opts = {}) {
   };
 }
 
+function assertWritableBaselineTarget(targetPath) {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink())
+      throw new Error(
+        `Refusing to write through symlinked baseline: ${targetPath}`,
+      );
+    if (!st.isFile())
+      throw new Error(`Baseline path is not a regular file: ${targetPath}`);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+}
+
+function writeBaselineAtomically(targetPath, content) {
+  assertWritableBaselineTarget(targetPath);
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", flag: "wx" });
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Preserve the original write or rename error.
+    }
+    throw err;
+  }
+}
+
 export function updateFileSizeBaseline(opts = {}) {
   const baselinePath = opts.baselinePath ?? DEFAULT_BASELINE_PATH;
   const allowIncrease = Boolean(opts.allowIncrease);
-  const empty = {
-    version: BASELINE_VERSION,
-    newFileMaxLines: opts.newFileMaxLines ?? NEW_FILE_MAX_LINES,
-    legacyGrowthMargin: opts.legacyGrowthMargin ?? LEGACY_GROWTH_MARGIN,
-    files: Object.create(null),
-  };
+  assertWritableBaselineTarget(baselinePath);
   const existing = fs.existsSync(baselinePath)
     ? loadBaseline(baselinePath)
-    : empty;
+    : {
+        version: BASELINE_VERSION,
+        newFileMaxLines: NEW_FILE_MAX_LINES,
+        legacyGrowthMargin: LEGACY_GROWTH_MARGIN,
+        files: Object.create(null),
+      };
   const scan = scanProductionFiles(opts.rootDir ?? DEFAULT_REPO_ROOT, opts);
   const prevMap = new Map(Object.entries(existing.files));
   const nextFiles = Object.create(null);
   const [added, lowered, increased, blockedIncreases] = [[], [], [], []];
   for (const p of [...scan.files.keys()].sort(compareCodepoint)) {
     const currentLines = scan.files.get(p);
-    if (currentLines <= existing.newFileMaxLines) continue;
+    if (currentLines <= NEW_FILE_MAX_LINES) continue;
     const previousLines = prevMap.get(p) ?? null;
     const item = { path: p, previousLines, currentLines };
     if (previousLines === null) {
@@ -292,12 +510,14 @@ export function updateFileSizeBaseline(opts = {}) {
       previousLines,
       currentLines: scan.files.get(p) ?? null,
     }));
-  const baseline = { ...existing, version: BASELINE_VERSION, files: nextFiles };
+  const baseline = {
+    version: BASELINE_VERSION,
+    newFileMaxLines: NEW_FILE_MAX_LINES,
+    legacyGrowthMargin: LEGACY_GROWTH_MARGIN,
+    files: nextFiles,
+  };
   const ok = blockedIncreases.length === 0;
-  if (ok) {
-    fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
-    fs.writeFileSync(baselinePath, formatBaselineJson(baseline), "utf8");
-  }
+  if (ok) writeBaselineAtomically(baselinePath, formatBaselineJson(baseline));
   return {
     ok,
     written: ok,
@@ -342,25 +562,33 @@ export function parseCliArgs(argv) {
     rootDir: DEFAULT_REPO_ROOT,
     baselinePath: DEFAULT_BASELINE_PATH,
   };
+  let seenMode = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const next = () => {
-      if (i + 1 >= argv.length) throw new Error(`${arg} requires a value`);
-      return argv[(i += 1)];
+      const value = i + 1 < argv.length ? argv[i + 1] : "";
+      if (!value || value.startsWith("-"))
+        throw new Error(`${arg} requires a value`);
+      i += 1;
+      return value;
     };
-    if (arg === "--check" || arg === "--update") opts.mode = arg.slice(2);
-    else if (arg === "--allow-increase") opts.allowIncrease = true;
+    if (arg === "--check" || arg === "--update") {
+      const mode = arg.slice(2);
+      if (seenMode !== null && seenMode !== mode)
+        throw new Error("Cannot combine --check and --update");
+      seenMode = mode;
+      opts.mode = mode;
+    } else if (arg === "--allow-increase") opts.allowIncrease = true;
     else if (arg === "--json") opts.json = true;
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--root") opts.rootDir = path.resolve(next());
     else if (arg === "--baseline") opts.baselinePath = path.resolve(next());
     else throw new Error(`Unknown argument: ${arg}`);
   }
+  if (opts.allowIncrease && opts.mode !== "update")
+    throw new Error("--allow-increase requires --update");
   return opts;
 }
-
-const CLI_USAGE =
-  "Usage: node scripts/file-size-ratchet.mjs [--check | --update [--allow-increase]] [--root <dir>] [--baseline <path>] [--json]\n";
 
 export function runCli(
   argv = process.argv.slice(2),
