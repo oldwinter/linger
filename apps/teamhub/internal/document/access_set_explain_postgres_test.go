@@ -17,10 +17,9 @@ import (
 )
 
 type scaleFixture struct {
-	TenantID, AccAlice, ActorAlice, AccZero, ActorZero string
-	SampleIDs20, SampleIDs200, SampleIDs201            []string
-	SampleIDs400                                       []string
-	Denominators                                       scaleDenominators
+	TenantID, AccAlice, ActorAlice, AccZero, ActorZero    string
+	SampleIDs20, SampleIDs200, SampleIDs201, SampleIDs400 []string
+	Denominators                                          scaleDenominators
 }
 
 type scaleDenominators struct {
@@ -510,13 +509,14 @@ func openAutoExplainConn(ctx context.Context, tb testing.TB, dbURL string) (*pgx
 	if err != nil {
 		tb.Fatalf("pgx.ConnectConfig: %v", err)
 	}
+	tb.Cleanup(func() { closePGConn(conn) })
 	const setupSQL = `LOAD 'auto_explain';
 		SET auto_explain.log_min_duration = 0; SET auto_explain.log_analyze = on;
 		SET auto_explain.log_buffers = on; SET auto_explain.log_verbose = on;
 		SET auto_explain.log_format = json; SET auto_explain.log_nested_statements = on;
 		SET auto_explain.log_level = notice; SET client_min_messages = notice;`
 	if _, err := conn.Exec(ctx, setupSQL, pgx.QueryExecModeSimpleProtocol); err != nil {
-		_ = conn.Close(context.Background())
+		closePGConn(conn)
 		tb.Fatalf("configure auto_explain: %v", err)
 	}
 	return conn, col
@@ -628,6 +628,7 @@ func TestResolveHumanDocumentsAccessV2PreparedExplainRegressionPostgres(t *testi
 
 	// Prove live outer callers dispatch directly into the expected inner resolver SQL branches (zero drift).
 	driftConn, driftCol := openAutoExplainConn(ctx, t, dbURL)
+	defer closePGConn(driftConn)
 	for _, link := range []struct {
 		name, sql                string
 		expectInner, forbidInner []string
@@ -664,7 +665,7 @@ func TestResolveHumanDocumentsAccessV2PreparedExplainRegressionPostgres(t *testi
 			t.Fatalf("fast-path %s failed: %s", fp.name, strings.Join(errs, "; "))
 		}
 	}
-	_ = driftConn.Close(ctx)
+	closePGConn(driftConn)
 
 	// Inner resolver plan verification via PostgreSQL auto_explain (log_nested_statements = on)
 	// using a fresh backend per (branch, user) so PL/pgSQL SPI plan caching progresses cleanly
@@ -705,49 +706,48 @@ func TestResolveHumanDocumentsAccessV2PreparedExplainRegressionPostgres(t *testi
 			{"populated", f.AccAlice, f.ActorAlice, bc.popBound},
 			{"zero_row", f.AccZero, f.ActorZero, bc.zeroBound},
 		} {
-			aeConn, aeCol := openAutoExplainConn(ctx, t, dbURL)
-			for _, mode := range innerModes {
-				mustSimpleExec(ctx, t, aeConn, "SET plan_cache_mode = "+mode.cacheMode)
-				for i := 0; i < mode.warmups; i++ {
+			func() {
+				aeConn, aeCol := openAutoExplainConn(ctx, t, dbURL)
+				defer closePGConn(aeConn)
+				for _, mode := range innerModes {
+					mustSimpleExec(ctx, t, aeConn, "SET plan_cache_mode = "+mode.cacheMode)
+					for i := 0; i < mode.warmups; i++ {
+						mustQueryDrain(ctx, t, aeConn, bc.name, bc.callSQL, who.acc)
+					}
+					aeCol.reset()
 					mustQueryDrain(ctx, t, aeConn, bc.name, bc.callSQL, who.acc)
+					summary, capErrs := verifyAutoExplainCapture(aeCol.snapshot(), autoExplainExpectation{
+						OuterCount: 1, PrincipalCount: 1, GrantCount: 1,
+						OuterQueryExact: bc.callSQL, GrantExpect: bc.expectSub, GrantForbid: bc.forbidSub,
+					})
+					if len(capErrs) > 0 {
+						t.Fatalf("inner %s (%s/%s) auto_explain capture mismatch: %s", bc.name, mode.label, who.label, strings.Join(capErrs, "; "))
+					}
+					principalPlan, branchPlan := summary.Principal, summary.Grant
+					if errs := evaluateExplainGuard(*principalPlan, makeGuard(100, 0, 0, 2, 64, 64)); len(errs) > 0 {
+						t.Errorf("inner principal %s (%s/%s) violations: %s", bc.name, mode.label, who.label, strings.Join(errs, "; "))
+					}
+					th := who.bound
+					th.ExpectedPlanKind, th.FoldedLiteral, th.RequireParamToken = mode.expectedKind, who.actorID, mode.requireParam
+					if mode.label == "auto_warm" && who.label == "populated" {
+						th.ExpectedPlanKind, th.RequireParamToken = "spi_generic", true
+					}
+					spiKind := "generic"
+					if strings.Contains(branchPlan.RawJSON, who.actorID) {
+						spiKind = "custom"
+					}
+					t.Logf("INNER %-18s mode=%-13s actual=%-7s user=%-9s jit=%.2fms bufs=%d subplans=%d tree_visits=%.0f max_node=%.0f [%s] max_loops=%.0f [%s]",
+						bc.name, mode.label, spiKind, who.label, branchPlan.JITTotalMS,
+						branchPlan.SharedHits+branchPlan.SharedReads, branchPlan.SubPlanCount,
+						branchPlan.TreeRowVisits, branchPlan.MaxNodeRowVisits, branchPlan.MaxNodeDesc,
+						branchPlan.MaxScanLoops, branchPlan.MaxScanDesc)
+					innerWorst.observe(fmt.Sprintf("%s/%s/%s", bc.name, mode.label, who.label), *branchPlan, th)
+					if errs := evaluateExplainGuard(*branchPlan, th); len(errs) > 0 {
+						t.Errorf("INNER %s (%s/%s) plan guard violations: %s\nplan=%s",
+							bc.name, mode.label, who.label, strings.Join(errs, "; "), branchPlan.RawJSON)
+					}
 				}
-				aeCol.reset()
-				mustQueryDrain(ctx, t, aeConn, bc.name, bc.callSQL, who.acc)
-
-				summary, capErrs := verifyAutoExplainCapture(aeCol.snapshot(), autoExplainExpectation{
-					OuterCount: 1, PrincipalCount: 1, GrantCount: 1,
-					OuterQueryExact: bc.callSQL, GrantExpect: bc.expectSub, GrantForbid: bc.forbidSub,
-				})
-				if len(capErrs) > 0 {
-					t.Fatalf("inner %s (%s/%s) auto_explain capture mismatch: %s", bc.name, mode.label, who.label, strings.Join(capErrs, "; "))
-				}
-				principalPlan, branchPlan := summary.Principal, summary.Grant
-				if errs := evaluateExplainGuard(*principalPlan, makeGuard(100, 0, 0, 2, 64, 64)); len(errs) > 0 {
-					t.Errorf("inner principal %s (%s/%s) violations: %s", bc.name, mode.label, who.label, strings.Join(errs, "; "))
-				}
-				th := who.bound
-				th.ExpectedPlanKind, th.FoldedLiteral, th.RequireParamToken = mode.expectedKind, who.actorID, mode.requireParam
-				if mode.label == "auto_warm" && who.label == "populated" {
-					th.ExpectedPlanKind, th.RequireParamToken = "spi_generic", true
-				}
-
-				spiKind := "generic"
-				if strings.Contains(branchPlan.RawJSON, who.actorID) {
-					spiKind = "custom"
-				}
-				t.Logf("INNER %-18s mode=%-13s actual=%-7s user=%-9s jit=%.2fms bufs=%d subplans=%d tree_visits=%.0f max_node=%.0f [%s] max_loops=%.0f [%s]",
-					bc.name, mode.label, spiKind, who.label, branchPlan.JITTotalMS,
-					branchPlan.SharedHits+branchPlan.SharedReads, branchPlan.SubPlanCount,
-					branchPlan.TreeRowVisits, branchPlan.MaxNodeRowVisits, branchPlan.MaxNodeDesc,
-					branchPlan.MaxScanLoops, branchPlan.MaxScanDesc)
-				innerWorst.observe(fmt.Sprintf("%s/%s/%s", bc.name, mode.label, who.label), *branchPlan, th)
-
-				if errs := evaluateExplainGuard(*branchPlan, th); len(errs) > 0 {
-					t.Errorf("INNER %s (%s/%s) plan guard violations: %s\nplan=%s",
-						bc.name, mode.label, who.label, strings.Join(errs, "; "), branchPlan.RawJSON)
-				}
-			}
-			_ = aeConn.Close(ctx)
+			}()
 		}
 	}
 	t.Logf("INNER_WORST tree_visits=%.0f (%s) | max_node_visits=%.0f (%s) | max_scan_loops=%.0f (%s)",
@@ -973,21 +973,22 @@ func BenchmarkResolveHumanDocumentsAccessV2ScalePostgres(b *testing.B) {
 	}
 
 	b.ResetTimer()
-	for _, p := range pairs {
-		bm, am := measure5("b_before", p.beforeSQL, p.beforeArgs), measure5("b_after", p.afterSQL, p.afterArgs)
-		b.Logf("BENCH %-26s | BEFORE: exec=%7.2fms plan=%5.2fms jit=%6.2fms hits=%7d subplans=%d | AFTER: exec=%6.2fms plan=%5.2fms jit=%4.2fms hits=%6d subplans=%d | speedup=%.1fx",
-			p.name, bm.ExecutionMS, bm.PlanningMS, bm.JITTotalMS, bm.SharedHits+bm.SharedReads, bm.SubPlanCount,
-			am.ExecutionMS, am.PlanningMS, am.JITTotalMS, am.SharedHits+am.SharedReads, am.SubPlanCount, bm.ExecutionMS/max(am.ExecutionMS, 0.001))
+	for b.Loop() {
+		for _, p := range pairs {
+			bm, am := measure5("b_before", p.beforeSQL, p.beforeArgs), measure5("b_after", p.afterSQL, p.afterArgs)
+			b.Logf("BENCH %-26s | BEFORE: exec=%7.2fms plan=%5.2fms jit=%6.2fms hits=%7d subplans=%d | AFTER: exec=%6.2fms plan=%5.2fms jit=%4.2fms hits=%6d subplans=%d | speedup=%.1fx",
+				p.name, bm.ExecutionMS, bm.PlanningMS, bm.JITTotalMS, bm.SharedHits+bm.SharedReads, bm.SubPlanCount,
+				am.ExecutionMS, am.PlanningMS, am.JITTotalMS, am.SharedHits+am.SharedReads, am.SubPlanCount, bm.ExecutionMS/max(am.ExecutionMS, 0.001))
+		}
+		b1a := measure5("b_st_1a", legacyStorageTotalsSQL, fmt.Sprintf("'%s','%s','%s'", f.ActorAlice, f.TenantID, f.AccAlice))
+		b1b := measure5("b_st_1b", legacyStorageTopSQL, fmt.Sprintf("'%s','%s','%s',20", f.ActorAlice, f.TenantID, f.AccAlice))
+		b1c := measure5("b_st_1c", legacyStorageByOwnerSQL, fmt.Sprintf("'%s','%s','%s'", f.ActorAlice, f.TenantID, f.AccAlice))
+		afterSum := measure5("b_st_after", activeStorageSummarySQL, fmt.Sprintf("'%s','%s','%s',20", f.ActorAlice, f.TenantID, f.AccAlice))
+		beforeExec := b1a.ExecutionMS + b1b.ExecutionMS + b1c.ExecutionMS
+		b.Logf("BENCH %-26s | BEFORE(1A+1B+1C): exec=%7.2fms plan=%5.2fms jit=%6.2fms hits=%7d subplans=%d | AFTER(1Q): exec=%6.2fms plan=%5.2fms jit=%4.2fms hits=%6d subplans=%d | speedup=%.1fx",
+			"GetStorageSummary", beforeExec, b1a.PlanningMS+b1b.PlanningMS+b1c.PlanningMS, b1a.JITTotalMS+b1b.JITTotalMS+b1c.JITTotalMS,
+			b1a.SharedHits+b1a.SharedReads+b1b.SharedHits+b1b.SharedReads+b1c.SharedHits+b1c.SharedReads, b1a.SubPlanCount+b1b.SubPlanCount+b1c.SubPlanCount,
+			afterSum.ExecutionMS, afterSum.PlanningMS, afterSum.JITTotalMS, afterSum.SharedHits+afterSum.SharedReads, afterSum.SubPlanCount,
+			beforeExec/max(afterSum.ExecutionMS, 0.001))
 	}
-
-	b1a := measure5("b_st_1a", legacyStorageTotalsSQL, fmt.Sprintf("'%s','%s','%s'", f.ActorAlice, f.TenantID, f.AccAlice))
-	b1b := measure5("b_st_1b", legacyStorageTopSQL, fmt.Sprintf("'%s','%s','%s',20", f.ActorAlice, f.TenantID, f.AccAlice))
-	b1c := measure5("b_st_1c", legacyStorageByOwnerSQL, fmt.Sprintf("'%s','%s','%s'", f.ActorAlice, f.TenantID, f.AccAlice))
-	afterSum := measure5("b_st_after", activeStorageSummarySQL, fmt.Sprintf("'%s','%s','%s',20", f.ActorAlice, f.TenantID, f.AccAlice))
-	beforeExec := b1a.ExecutionMS + b1b.ExecutionMS + b1c.ExecutionMS
-	b.Logf("BENCH %-26s | BEFORE(1A+1B+1C): exec=%7.2fms plan=%5.2fms jit=%6.2fms hits=%7d subplans=%d | AFTER(1Q): exec=%6.2fms plan=%5.2fms jit=%4.2fms hits=%6d subplans=%d | speedup=%.1fx",
-		"GetStorageSummary", beforeExec, b1a.PlanningMS+b1b.PlanningMS+b1c.PlanningMS, b1a.JITTotalMS+b1b.JITTotalMS+b1c.JITTotalMS,
-		b1a.SharedHits+b1a.SharedReads+b1b.SharedHits+b1b.SharedReads+b1c.SharedHits+b1c.SharedReads, b1a.SubPlanCount+b1b.SubPlanCount+b1c.SubPlanCount,
-		afterSum.ExecutionMS, afterSum.PlanningMS, afterSum.JITTotalMS, afterSum.SharedHits+afterSum.SharedReads, afterSum.SubPlanCount,
-		beforeExec/max(afterSum.ExecutionMS, 0.001))
 }

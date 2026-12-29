@@ -24,13 +24,32 @@ func setupIsolatedAccessSetPool(tb testing.TB) *pgxpool.Pool {
 	return pool
 }
 
+func closePGConn(c *pgx.Conn) {
+	if c != nil && !c.IsClosed() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = c.Close(closeCtx)
+	}
+}
+
+func validateAccessSetControlDB(ctx context.Context) (string, error) {
+	controlCfg, err := testdb.ControlConfig(ctx)
+	if err != nil {
+		return "", fmt.Errorf("validate test control database: %w", err)
+	}
+	return controlCfg.ConnString(), nil
+}
+
 func setupIsolatedAccessSetPoolWithURL(tb testing.TB) (*pgxpool.Pool, string) {
 	tb.Helper()
-	controlURL := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
-	if controlURL == "" {
+	if strings.TrimSpace(os.Getenv("TEST_DATABASE_URL")) == "" {
 		tb.Skip("TEST_DATABASE_URL not set")
 	}
 	ctx := tb.Context()
+	controlURL, err := validateAccessSetControlDB(ctx)
+	if err != nil {
+		tb.Fatal(err)
+	}
 	controlPool, err := pgxpool.New(ctx, controlURL)
 	if err != nil {
 		tb.Fatalf("connect control db: %v", err)
@@ -42,14 +61,16 @@ func setupIsolatedAccessSetPoolWithURL(tb testing.TB) (*pgxpool.Pool, string) {
 		tb.Fatalf("rand db suffix: %v", err)
 	}
 	dbName := "doc_access_set_" + hex.EncodeToString(randBuf[:])
-	if _, err := controlPool.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
-		tb.Fatalf("create isolated test db %s: %v", dbName, err)
-	}
 	tb.Cleanup(func() {
 		dropCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		_, _ = controlPool.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()+" WITH (FORCE)")
+		if _, err := controlPool.Exec(dropCtx, "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()+" WITH (FORCE)"); err != nil {
+			tb.Errorf("drop temp db %s: %v", dbName, err)
+		}
 	})
+	if _, err := controlPool.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
+		tb.Fatalf("create isolated test db %s: %v", dbName, err)
+	}
 
 	testDBURL, err := testdb.WithDatabase(controlURL, dbName)
 	if err != nil {
@@ -953,5 +974,23 @@ func TestResolveHumanDocumentsAccessV2DifferentialParityPostgres(t *testing.T) {
 	}
 	if canonicalSHA256(t, wantDocs) != canonicalSHA256(t, gotDocs) {
 		t.Fatalf("effectiveDocumentsSQL parity mismatch:\nwant=%+v\ngot=%+v", wantDocs, gotDocs)
+	}
+}
+
+func TestResolveHumanDocumentsAccessV2ControlDBGuardRejectsUnmanagedURL(t *testing.T) {
+	for _, tc := range []struct{ name, url, token, want string }{
+		{"empty_url", "", "tok", "TEST_DATABASE_URL is required"},
+		{"missing_token", "postgres://teamhub:teamhub@127.0.0.1:5432/teamhub_test_control?sslmode=disable", "", "TEAMHUB_TEST_RUN_TOKEN is required"},
+		{"non_control_db", "postgres://teamhub:teamhub@127.0.0.1:5432/linger_dev?sslmode=disable", "tok", `refusing non-test control database "linger_dev"`},
+		{"default_postgres_db", "postgres://teamhub:teamhub@127.0.0.1:5432/postgres?sslmode=disable", "tok", `refusing non-test control database "postgres"`},
+		{"malformed_url", "://bad-url", "tok", "parse test control database URL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_DATABASE_URL", tc.url)
+			t.Setenv("TEAMHUB_TEST_RUN_TOKEN", tc.token)
+			if _, err := validateAccessSetControlDB(t.Context()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("validateAccessSetControlDB() err=%v, want substring %q", err, tc.want)
+			}
+		})
 	}
 }
