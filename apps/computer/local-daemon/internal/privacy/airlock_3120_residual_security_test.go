@@ -813,6 +813,8 @@ func TestAirlockIssue3120R2ReadOnlyBodyContextAndRoundTripContract(t *testing.T)
 
 			hPR, hPW := io.Pipe()
 			defer func() { _ = hPW.Close() }()
+			hReadDone := make(chan struct{}, 1)
+			hBody := &r3ReadDoneTracker{ReadCloser: hPR, readDone: hReadDone}
 			hCalls := 0
 			h := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				hCalls++
@@ -820,13 +822,21 @@ func TestAirlockIssue3120R2ReadOnlyBodyContextAndRoundTripContract(t *testing.T)
 			}), newCfg())
 			hCtx, hCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 			defer hCancel()
-			hReq := httptest.NewRequest(method, "/v1/models", hPR).WithContext(hCtx)
+			hReq := httptest.NewRequest(method, "/v1/models", hBody).WithContext(hCtx)
 			hReq.ContentLength = -1
 			rec := httptest.NewRecorder()
 			hStart := time.Now()
 			h.ServeHTTP(rec, hReq)
 			if time.Since(hStart) > 250*time.Millisecond || rec.Code != http.StatusRequestTimeout || hCalls != 0 {
 				t.Fatalf("handler %s stalled pipe: code=%d calls=%d elapsed=%v", method, rec.Code, hCalls, time.Since(hStart))
+			}
+			select {
+			case <-hReadDone:
+			case <-time.After(50 * time.Millisecond):
+				t.Fatalf("handler %s stalled pipe: peek goroutine still blocked before deferred pipe close", method)
+			}
+			if hBody.inRead.Load() != 0 || hBody.closed.Load() != 1 {
+				t.Fatalf("handler %s stalled pipe: inRead=%d closed=%d, want 0/1", method, hBody.inRead.Load(), hBody.closed.Load())
 			}
 		}
 	})

@@ -46,6 +46,7 @@ func (b *r3ZeroReadThenTailBody) Close() error {
 type r3ReadDoneTracker struct {
 	io.ReadCloser
 	inRead   atomic.Int32
+	closed   atomic.Int32
 	readDone chan struct{}
 }
 
@@ -61,6 +62,11 @@ func (b *r3ReadDoneTracker) Read(p []byte) (int, error) {
 	return b.ReadCloser.Read(p)
 }
 
+func (b *r3ReadDoneTracker) Close() error {
+	b.closed.Add(1)
+	return b.ReadCloser.Close()
+}
+
 func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 	t.Parallel()
 
@@ -72,6 +78,7 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 			var handlerDurNs atomic.Int64
 			readDone := make(chan struct{}, 1)
 			var activeReads atomic.Int32
+			var syncClosed atomic.Int32
 			airlock := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				upstreamCalls.Add(1)
 				w.WriteHeader(http.StatusOK)
@@ -90,6 +97,7 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 				wrappedReq.Body = tracker
 				airlock.ServeHTTP(w, wrappedReq)
 				activeReads.Store(tracker.inRead.Load())
+				syncClosed.Store(tracker.closed.Load())
 				handlerDurNs.Store(time.Since(start).Nanoseconds())
 			}))
 			defer srv.Close()
@@ -154,6 +162,9 @@ func TestAirlockIssue3120R3HTTP11SlowReadOnlyBody408NoDrainDelay(t *testing.T) {
 			}
 			if activeReads.Load() != 0 {
 				t.Fatalf("HTTP/1.1 %s activeReads=%d after ServeHTTP, want 0 (no goroutine leak)", method, activeReads.Load())
+			}
+			if syncClosed.Load() != 0 {
+				t.Fatalf("HTTP/1.1 %s syncClosed=%d, want 0 (must not call r.Body.Close when SetReadDeadline succeeds)", method, syncClosed.Load())
 			}
 			if upstreamCalls.Load() != 0 {
 				t.Fatalf("HTTP/1.1 %s upstreamCalls=%d, want 0", method, upstreamCalls.Load())
@@ -234,6 +245,100 @@ func TestAirlockIssue3120R3ConsecutiveEmptyReadsCapMatchesStdlib(t *testing.T) {
 					t.Fatalf("RT %s: status=%d calls=%d origBody=%v closed=%d, want %d/%d/true/1",
 						method, resp.StatusCode, rtCalls.Load(), rtReq.Body == rtBody, rtBody.closed.Load(), tc.wantStatus, tc.wantCalls)
 				}
+			}
+		})
+	}
+}
+
+type r4MinimalResponseWriter struct {
+	hdr    http.Header
+	status int
+}
+
+func (w *r4MinimalResponseWriter) Header() http.Header {
+	if w.hdr == nil {
+		w.hdr = make(http.Header)
+	}
+	return w.hdr
+}
+
+func (w *r4MinimalResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return len(p), nil
+}
+
+func (w *r4MinimalResponseWriter) WriteHeader(code int) {
+	w.status = code
+}
+
+func TestAirlockIssue3120R4ResponseRecorderPipeReadCancelsBeforeCleanup(t *testing.T) {
+	t.Parallel()
+
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			for _, writerKind := range []string{"response_recorder", "minimal_custom_writer"} {
+				t.Run(writerKind, func(t *testing.T) {
+					t.Parallel()
+					var upstreamCalls atomic.Int32
+					h := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						upstreamCalls.Add(1)
+						w.WriteHeader(http.StatusOK)
+					}), AirlockConfig{
+						Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+						Policy:   NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+						Vault:    NewVault(VaultConfig{}),
+					})
+
+					pr, pw := io.Pipe()
+					readDone := make(chan struct{}, 1)
+					tracker := &r3ReadDoneTracker{ReadCloser: pr, readDone: readDone}
+
+					ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+					defer cancel()
+					req := httptest.NewRequest(method, "/v1/models", tracker).WithContext(ctx)
+					req.ContentLength = -1
+
+					var status int
+					var connHdr string
+					start := time.Now()
+					if writerKind == "response_recorder" {
+						rec := httptest.NewRecorder()
+						h.ServeHTTP(rec, req)
+						status = rec.Code
+						connHdr = rec.Header().Get("Connection")
+					} else {
+						mw := &r4MinimalResponseWriter{}
+						h.ServeHTTP(mw, req)
+						status = mw.status
+						connHdr = mw.Header().Get("Connection")
+					}
+					elapsed := time.Since(start)
+
+					// Verify peek cancellation and goroutine exit BEFORE closing pw!
+					if status != http.StatusRequestTimeout || !strings.EqualFold(connHdr, "close") {
+						_ = pw.Close()
+						t.Fatalf("%s/%s: status=%d Connection=%q, want 408/close", method, writerKind, status, connHdr)
+					}
+					if elapsed > 150*time.Millisecond {
+						_ = pw.Close()
+						t.Fatalf("%s/%s: ServeHTTP took %v, want <= 150ms", method, writerKind, elapsed)
+					}
+					select {
+					case <-readDone:
+					case <-time.After(50 * time.Millisecond):
+						_ = pw.Close()
+						t.Fatalf("%s/%s: peek goroutine still active after ServeHTTP returned (before pipe writer close)", method, writerKind)
+					}
+					if tracker.inRead.Load() != 0 || tracker.closed.Load() != 1 || upstreamCalls.Load() != 0 {
+						_ = pw.Close()
+						t.Fatalf("%s/%s: inRead=%d closed=%d upstreamCalls=%d, want 0/1/0",
+							method, writerKind, tracker.inRead.Load(), tracker.closed.Load(), upstreamCalls.Load())
+					}
+					_ = pw.Close()
+				})
 			}
 		})
 	}

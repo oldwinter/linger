@@ -879,7 +879,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	boundary := h.core.guardHTTPBoundary(r)
 	if boundary.ctxErr != nil {
-		handleReadOnlyBodyTimeout(w, boundary.peekDone)
+		handleReadOnlyBodyTimeout(w, r.Body, boundary.peekDone)
 		return
 	}
 	if boundary.rej != nil {

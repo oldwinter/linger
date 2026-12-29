@@ -175,13 +175,20 @@ func checkReadOnlyBody(r *http.Request) (hasBody bool, consumedEOF bool, peekDon
 	}
 }
 
-// handleReadOnlyBodyTimeout aborts a stalled HTTP/1.1 read-only body peek and
-// returns HTTP 408 with Connection: close without synchronously triggering
-// net/http's body.Close() drain loop.
-func handleReadOnlyBodyTimeout(w http.ResponseWriter, peekDone <-chan struct{}) {
+// handleReadOnlyBodyTimeout aborts a stalled read-only body peek and returns
+// HTTP 408 with Connection: close. On real net/http servers (where
+// SetReadDeadline succeeds), it wakes up the socket read without triggering
+// net/http's synchronous body.Close() drain loop; on synthetic or custom
+// ResponseWriters without SetReadDeadline support (such as
+// httptest.ResponseRecorder), it closes body to cancel the blocked Read and
+// joins peekDone cleanly before returning 408.
+func handleReadOnlyBodyTimeout(w http.ResponseWriter, body io.ReadCloser, peekDone <-chan struct{}) {
 	w.Header().Set("Connection", "close")
 	rc := http.NewResponseController(w)
-	if err := rc.SetReadDeadline(time.Unix(1, 0)); err == nil && peekDone != nil {
+	if err := rc.SetReadDeadline(time.Unix(1, 0)); err != nil && body != nil {
+		_ = body.Close()
+	}
+	if peekDone != nil {
 		timer := time.NewTimer(10 * time.Millisecond)
 		defer timer.Stop()
 		select {
