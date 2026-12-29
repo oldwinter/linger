@@ -29,7 +29,10 @@ import {
   safeStringArray,
 } from "./ops-canvas-model";
 import { opsCanvasSnapshotQueryKey } from "./ops-canvas-queries";
-import { getOpsCanvasTenantSyncStore } from "./ops-canvas-sync-store";
+import {
+  getOpsCanvasTenantSyncStore,
+  peekOpsCanvasTenantSyncStore,
+} from "./ops-canvas-sync-store";
 import type {
   OpsCanvasGroupGeometry,
   OpsCanvasNodeGeometry,
@@ -5866,60 +5869,47 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     });
     await new Promise((r) => setTimeout(r, 20));
 
-    // [R9-04] Continuous work_item.changed + companion ops-canvas invalidations
-    // emitted during EVERY GET (changing revision/status, unchanged layout/zones)
-    // MUST NOT starve queued layout PUT — dispatches within <= 2 GETs!
+    // [R9-04 & R11-07] Continuous server-tagged status-scoped ops-canvas
+    // invalidations (`id: "${tenantId}:status"` AND explicit `scope: "status"`)
+    // plus `work_item.changed` NEVER arm layout resync or starve queued layout PUTs!
     dragTaskByDx(10, 705); // 980 -> 990
     await waitFor(() => expect(putBodies.length).toBe(5));
+    const getsBeforeR904 = getCount;
     act(() => {
-      runtime.events.emitSignal({
-        event: { event_type: "work_item.changed" },
-        type: "room.event",
-      } as unknown as Parameters<typeof runtime.events.emitSignal>[0]);
-      runtime.events.emitSignal({
-        hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
-        type: "resource.invalidated",
-      });
-    });
-    dragTaskByDx(15, 706); // 990 -> 1005
-    act(() => {
-      putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-28T17:00:04Z" });
-    });
-    const r904BaseSnap: OpsCanvasSnapshotResponse = {
-      ...snap600,
-      layout: {
-        ...snap600.layout,
-        nodes: {
-          ...snap600.layout.nodes,
-          "task:t1": { height: 144, width: 300, x: 990, y: 80 },
-        },
-      },
-    };
-    let r904Gets = 0;
-    for (let step = 1; step <= 3 && putBodies.length < 6; step += 1) {
-      await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
-      const g = heldGets.shift()!;
-      r904Gets += 1;
-      // Mirror real backend: emit BOTH work_item.changed + companion ops-canvas
-      // during EVERY GET while layout/zone topology stays identical!
-      act(() => {
+      for (let burst = 0; burst < 6; burst += 1) {
         runtime.events.emitSignal({
           event: { event_type: "work_item.changed" },
           type: "room.event",
         } as unknown as Parameters<typeof runtime.events.emitSignal>[0]);
         runtime.events.emitSignal({
-          hint: { id: "r10-inv", resource: "ops-canvas", tenant_id: tenantId },
+          hint: {
+            id: `${tenantId}:status`,
+            resource: "ops-canvas",
+            tenant_id: tenantId,
+          },
           type: "resource.invalidated",
         });
-        g.resolve({
-          ...r904BaseSnap,
-          revision: `rev-r904-tick-${step}`,
+        runtime.events.emitSignal({
+          hint: {
+            id: `r11-status-${burst}`,
+            resource: "ops-canvas",
+            scope: "status",
+            tenant_id: tenantId,
+          } as unknown as Extract<
+            Parameters<typeof runtime.events.emitSignal>[0],
+            { type: "resource.invalidated" }
+          >["hint"],
+          type: "resource.invalidated",
         });
-      });
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    expect(r904Gets).toBeLessThanOrEqual(2);
+      }
+    });
+    dragTaskByDx(15, 706); // 990 -> 1005
+    act(() => {
+      putResolvers[4]!({ ...putBodies[4]!, updatedAt: "2026-12-28T17:00:04Z" });
+    });
+    // Dispatches PUT #6 immediately with 0 blocking layout resync GETs!
     await waitFor(() => expect(putBodies.length).toBe(6));
+    expect(getCount).toBe(getsBeforeR904);
     expect(putBodies[5]!.nodes["task:t1"]?.x).toBe(1005);
     expect(putBodies[5]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
       600,
@@ -5931,11 +5921,11 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     while (heldGets.length > 0) {
       act(() => {
         heldGets.shift()!.resolve({
-          ...r904BaseSnap,
+          ...snap600,
           layout: {
-            ...r904BaseSnap.layout,
+            ...snap600.layout,
             nodes: {
-              ...r904BaseSnap.layout.nodes,
+              ...snap600.layout.nodes,
               "task:t1": { height: 144, width: 300, x: 1005, y: 80 },
             },
           },
@@ -6468,5 +6458,493 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         ?.layout?.groups?.find((g) => g.id === "grp_plain")?.width,
     ).toBe(700);
     view.unmount();
+  });
+
+  it("[R11-01, R11-02, R11-03, R11-04, R11-05, R11-06, R11-07] closes aborted/older-GET lock release, partial setQueryData warm remount, unscoped layout preservation, zero-leak 32-tenant teardown on reverse/failed-idle GETs, and status-scoped burst non-starvation", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+
+    const initialSnap: OpsCanvasSnapshotResponse = {
+      conflicts: [],
+      edges: [],
+      generatedAt: "2026-12-28T10:00:00Z",
+      handoffWires: [],
+      layout: {
+        groups: [
+          {
+            height: 260,
+            id: "grp_plain",
+            label: "Plain Group",
+            nodeIds: ["task:t1"],
+            width: 440,
+            x: 560,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "task:t1": { height: 144, width: 300, x: 850, y: 80 },
+        },
+        updatedAt: "2026-12-28T10:00:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "working",
+          summary: "Task 1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-28T10:00:00Z",
+        },
+      ],
+      queueRules: [],
+      revision: "rev-r12-initial",
+      zones: [],
+    };
+
+    let holdGets = false;
+    const heldGets: Array<{
+      resolve: (snap: OpsCanvasSnapshotResponse) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    const putBodies: OpsCanvasSnapshotResponse["layout"][] = [];
+    const putResolvers: Array<
+      (layout: OpsCanvasSnapshotResponse["layout"]) => void
+    > = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      ({ request }) => {
+        if (!holdGets) return initialSnap;
+        return new Promise((resolve, reject) => {
+          const entry = { reject, resolve };
+          heldGets.push(entry);
+          request.signal.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const layout = body as OpsCanvasSnapshotResponse["layout"];
+        putBodies.push(layout);
+        return new Promise((resolve) => {
+          putResolvers.push(resolve);
+        });
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+
+    const mountView = (strict = false) => {
+      const content = (
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider
+              value={
+                { simple: true } as unknown as NonNullable<
+                  React.ContextType<typeof InterfaceContext>
+                >
+              }
+            >
+              <MemoryRouter initialEntries={[`/t/${tenantId}/studio#canvas`]}>
+                <Routes>
+                  <Route
+                    element={
+                      <OpsCanvasView
+                        StudioApprovalDrawer={StubApprovalDrawer}
+                      />
+                    }
+                    path="/t/:tenantId/studio"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      );
+      return render(strict ? <StrictMode>{content}</StrictMode> : content);
+    };
+
+    const mockRect = (el: HTMLElement) =>
+      vi.spyOn(el, "getBoundingClientRect").mockReturnValue({
+        bottom: 800,
+        height: 800,
+        left: 0,
+        right: 1200,
+        toJSON: () => ({}),
+        top: 0,
+        width: 1200,
+        x: 0,
+        y: 0,
+      });
+
+    // [R11-01a] Abort-aware StrictMode warm remount: GET #1 aborts while GET #2
+    // is held -> drag to 950 MUST emit 0 premature 950/440 PUTs and drain 950/580!
+    let view = mountView(true);
+    await screen.findByTestId("ops-canvas-stage");
+    holdGets = true;
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    view.unmount();
+
+    view = mountView(true);
+    await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+    await new Promise((r) => setTimeout(r, 20));
+    const stage1 = await screen.findByTestId("ops-canvas-stage");
+    mockRect(stage1);
+    const t1 = screen.getByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerDown(t1, {
+      button: 0,
+      clientX: 860,
+      clientY: 100,
+      pointerId: 901,
+    });
+    fireEvent.pointerMove(stage1, {
+      clientX: 960,
+      clientY: 100,
+      pointerId: 901,
+    });
+    fireEvent.pointerUp(stage1, {
+      clientX: 960,
+      clientY: 100,
+      pointerId: 901,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(putBodies.length).toBe(0);
+
+    const snap580: OpsCanvasSnapshotResponse = {
+      ...initialSnap,
+      layout: {
+        ...initialSnap.layout,
+        groups: initialSnap.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 580 } : g,
+        ),
+      },
+      revision: "rev-r12-abort-580",
+    };
+    while (heldGets.length > 0) {
+      act(() => {
+        heldGets.shift()!.resolve(snap580);
+      });
+    }
+    await waitFor(() => expect(putBodies.length).toBe(1));
+    expect(putBodies[0]!.nodes["task:t1"]?.x).toBe(950);
+    expect(putBodies[0]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      580,
+    );
+    act(() => {
+      putResolvers[0]!({ ...putBodies[0]!, updatedAt: "2026-12-28T20:00:00Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R11-02] Idle teardown -> manual zone-only setQueryData clears isInvalidated
+    // -> warm remount MUST still fire replacement full-GET & drain 970/640!
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    view.unmount();
+
+    // Simulate manual partial cache patch clearing TanStack's isInvalidated!
+    queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, (curr) =>
+      curr ? { ...curr, revision: "rev-r12-manual-partial-patch" } : curr,
+    );
+    expect(
+      queryClient.getQueryCache().find({ exact: true, queryKey: key })?.state
+        .isInvalidated,
+    ).toBe(false);
+
+    view = mountView(false);
+    await waitFor(() => expect(heldGets.length).toBeGreaterThanOrEqual(1));
+    const stage2 = await screen.findByTestId("ops-canvas-stage");
+    mockRect(stage2);
+    const t2 = screen.getByTestId("ops-canvas-node-task:t1");
+    fireEvent.pointerDown(t2, {
+      button: 0,
+      clientX: 960,
+      clientY: 100,
+      pointerId: 902,
+    });
+    fireEvent.pointerMove(stage2, {
+      clientX: 980,
+      clientY: 100,
+      pointerId: 902,
+    });
+    fireEvent.pointerUp(stage2, {
+      clientX: 980,
+      clientY: 100,
+      pointerId: 902,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    expect(putBodies.length).toBe(1);
+
+    const snap640: OpsCanvasSnapshotResponse = {
+      ...snap580,
+      layout: {
+        ...snap580.layout,
+        groups: snap580.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 640 } : g,
+        ),
+        nodes: {
+          ...snap580.layout.nodes,
+          "task:t1": { height: 144, width: 300, x: 950, y: 80 },
+        },
+      },
+      revision: "rev-r12-partial-640",
+    };
+    while (heldGets.length > 0) {
+      act(() => {
+        heldGets.shift()!.resolve(snap640);
+      });
+    }
+    await waitFor(() => expect(putBodies.length).toBe(2));
+    expect(putBodies[1]!.nodes["task:t1"]?.x).toBe(970);
+    expect(putBodies[1]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      640,
+    );
+    act(() => {
+      putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T20:00:01Z" });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // [R11-03] Unmatched work_item.changed + independent unscoped layout
+    // invalidation 1ms later MUST NEVER be swallowed -> drains 990/720!
+    fireEvent.pointerDown(t2, {
+      button: 0,
+      clientX: 980,
+      clientY: 100,
+      pointerId: 903,
+    });
+    fireEvent.pointerMove(stage2, {
+      clientX: 990,
+      clientY: 100,
+      pointerId: 903,
+    });
+    fireEvent.pointerUp(stage2, {
+      clientX: 990,
+      clientY: 100,
+      pointerId: 903,
+    });
+    await waitFor(() => expect(putBodies.length).toBe(3));
+    act(() => {
+      runtime.events.emitSignal({
+        event: { event_type: "work_item.changed" },
+        type: "room.event",
+      } as unknown as Parameters<typeof runtime.events.emitSignal>[0]);
+      runtime.events.emitSignal({
+        hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+    });
+    fireEvent.pointerDown(t2, {
+      button: 0,
+      clientX: 990,
+      clientY: 100,
+      pointerId: 904,
+    });
+    fireEvent.pointerMove(stage2, {
+      clientX: 1000,
+      clientY: 100,
+      pointerId: 904,
+    });
+    fireEvent.pointerUp(stage2, {
+      clientX: 1000,
+      clientY: 100,
+      pointerId: 904,
+    });
+    act(() => {
+      putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T20:00:02Z" });
+    });
+    // Hop 1: 640 + another unmatched work_item.changed + unscoped layout invalidation
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    act(() => {
+      runtime.events.emitSignal({
+        event: { event_type: "work_item.changed" },
+        type: "room.event",
+      } as unknown as Parameters<typeof runtime.events.emitSignal>[0]);
+      runtime.events.emitSignal({
+        hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+      heldGets.shift()!.resolve({
+        ...snap640,
+        layout: {
+          ...snap640.layout,
+          nodes: {
+            ...snap640.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 980, y: 80 },
+          },
+        },
+        revision: "rev-r12-unswallowed-1",
+      });
+    });
+    // Hop 2: 640 + unscoped layout invalidation -> MUST NOT break early!
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    expect(putBodies.length).toBe(3);
+    act(() => {
+      runtime.events.emitSignal({
+        hint: { id: tenantId, resource: "ops-canvas", tenant_id: tenantId },
+        type: "resource.invalidated",
+      });
+      heldGets.shift()!.resolve({
+        ...snap640,
+        layout: {
+          ...snap640.layout,
+          nodes: {
+            ...snap640.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 980, y: 80 },
+          },
+        },
+        revision: "rev-r12-unswallowed-2",
+      });
+    });
+    // Hop 3: 720 -> drains 990/720!
+    await waitFor(() => expect(heldGets.length).toBe(1));
+    act(() => {
+      heldGets.shift()!.resolve({
+        ...snap640,
+        layout: {
+          ...snap640.layout,
+          groups: snap640.layout.groups.map((g) =>
+            g.id === "grp_plain" ? { ...g, width: 720 } : g,
+          ),
+          nodes: {
+            ...snap640.layout.nodes,
+            "task:t1": { height: 144, width: 300, x: 980, y: 80 },
+          },
+        },
+        revision: "rev-r12-unswallowed-720",
+      });
+    });
+    await waitFor(() => expect(putBodies.length).toBe(4));
+    expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(990);
+    expect(putBodies[3]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
+      720,
+    );
+    view.unmount();
+
+    // [R11-04, R11-05, R11-06] 32 distinct tenants under StrictMode:
+    // (a) 2 canvas invalidations + work_item.changed + immediate unmount -> 0/32 leaks!
+    // (b) warm remount -> failed idle warm replacement GET (500) -> unmount + evict -> 0/32 leaks!
+    const leakQc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 0, retry: false } },
+    });
+    const leakRuntime = createTestTeamHubRuntime();
+    const failWarmFor = new Set<string>();
+    leakRuntime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      ({ params }) => {
+        const tid = String(params.tenantId);
+        if (failWarmFor.has(tid)) {
+          return Promise.reject(new Error("idle warm GET 500"));
+        }
+        return initialSnap;
+      },
+    );
+
+    for (let i = 0; i < 32; i += 1) {
+      const tid = `r11_teardown_tenant_${i}`;
+      const renderTenant = () =>
+        render(
+          <StrictMode>
+            <QueryClientProvider client={leakQc}>
+              <TeamHubRuntimeProvider runtime={leakRuntime}>
+                <InterfaceContext.Provider
+                  value={
+                    { simple: true } as unknown as NonNullable<
+                      React.ContextType<typeof InterfaceContext>
+                    >
+                  }
+                >
+                  <MemoryRouter initialEntries={[`/t/${tid}/studio#canvas`]}>
+                    <Routes>
+                      <Route
+                        element={
+                          <OpsCanvasView
+                            StudioApprovalDrawer={StubApprovalDrawer}
+                          />
+                        }
+                        path="/t/:tenantId/studio"
+                      />
+                    </Routes>
+                  </MemoryRouter>
+                </InterfaceContext.Provider>
+              </TeamHubRuntimeProvider>
+            </QueryClientProvider>
+          </StrictMode>,
+        );
+
+      if (i < 16) {
+        // R11-04: 2 canvas invalidations + work_item.changed + immediate unmount
+        const v = renderTenant();
+        await screen.findByTestId("ops-canvas-stage");
+        act(() => {
+          leakRuntime.events.emitSignal({
+            hint: { id: tid, resource: "ops-canvas", tenant_id: tid },
+            type: "resource.invalidated",
+          });
+          leakRuntime.events.emitSignal({
+            hint: { id: tid, resource: "ops-canvas", tenant_id: tid },
+            type: "resource.invalidated",
+          });
+          leakRuntime.events.emitSignal({
+            event: { event_type: "work_item.changed" },
+            type: "room.event",
+          } as unknown as Parameters<typeof leakRuntime.events.emitSignal>[0]);
+        });
+        v.unmount();
+      } else {
+        // R11-05 & R11-06: warm remount -> failed idle warm GET -> unmount + evict
+        leakQc.setDefaultOptions({ queries: { gcTime: 60_000, retry: false } });
+        const v1 = renderTenant();
+        await screen.findByTestId("ops-canvas-stage");
+        act(() => {
+          leakRuntime.events.emitSignal({
+            hint: { id: tid, resource: "ops-canvas", tenant_id: tid },
+            type: "resource.invalidated",
+          });
+        });
+        v1.unmount();
+        failWarmFor.add(tid);
+        const v2 = renderTenant();
+        await new Promise((r) => setTimeout(r, 20));
+        v2.unmount();
+        leakQc.removeQueries({
+          predicate: (q) => q.queryKey.includes(tid),
+        });
+        leakQc.setDefaultOptions({ queries: { gcTime: 0, retry: false } });
+      }
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(leakQc.getQueryCache().getAll().length).toBe(0);
+    expect(leakQc.getMutationCache().getAll().length).toBe(0);
+    expect(
+      (leakQc.getQueryCache() as unknown as { listeners: Set<unknown> })
+        .listeners.size,
+    ).toBe(0);
+    for (let i = 0; i < 32; i += 1) {
+      expect(
+        peekOpsCanvasTenantSyncStore(leakQc, `r11_teardown_tenant_${i}`),
+      ).toBeUndefined();
+    }
   });
 });

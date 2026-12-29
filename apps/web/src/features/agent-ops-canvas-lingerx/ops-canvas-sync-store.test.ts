@@ -12,6 +12,8 @@ import {
   type OpsCanvasTenantSyncStore,
   computeLayoutTopologySignature,
   getOpsCanvasTenantSyncStore,
+  hasQueryAbandonedRefresh,
+  markQueryAbandonedRefresh,
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
   peekOpsCanvasTenantSyncStore,
@@ -25,7 +27,7 @@ function commitAuthoritativeGet(
 ): OpsCanvasSnapshotResponse {
   const tokens = store.beginAuthoritativeSnapshotFetch();
   const ingested = store.ingestAuthoritativeSnapshot(raw, tokens);
-  store.endAuthoritativeSnapshotFetch();
+  store.endAuthoritativeSnapshotFetch(tokens.fetchEpoch);
   queryClient.setQueryData<OpsCanvasSnapshotResponse>(key, ingested);
   return ingested;
 }
@@ -3128,53 +3130,20 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     putResolvers[1]!({ ...putBodies[1]!, updatedAt: "2026-12-28T16:00:01Z" });
     await flushMicrotasks();
 
-    // [R9-04 & R10-02] Continuous positively-identified companion `ops-canvas`
-    // invalidations during EVERY GET (changing revision/status, unchanged
-    // canonical layout/zone topology) MUST NOT starve queued layout PUTs —
-    // dispatches after 2 GETs!
+    // [R9-04 & R11-03/07] Status-only non-layout refreshes (markPendingNonLayoutRefresh)
+    // NEVER arm layout resync or starve queued layout PUTs — PUT #3 -> PUT #4
+    // dispatches immediately with 0 blocking resync GETs!
     store.recordNodePos("task:t1", 960, 80);
     store.scheduleLayoutPut(ctx);
     await flushMicrotasks();
     expect(putBodies.length).toBe(3);
-    store.markPendingCompanionResync();
+    store.markPendingNonLayoutRefresh();
     store.recordNodePos("task:t1", 975, 80);
     store.scheduleLayoutPut(ctx);
+    const getsBeforeStatusTick = getHandlers.length;
     putResolvers[2]!({ ...putBodies[2]!, updatedAt: "2026-12-28T16:00:02Z" });
     await flushMicrotasks();
-    const getsBeforeR904 = getHandlers.length;
-    expect(getsBeforeR904).toBe(2); // GET #1 of R9-04 is now held
-
-    // Emit companion invalidation during GET #1 -> resolve with unchanged layout
-    store.markPendingCompanionResync();
-    getHandlers[1]!.resolve({
-      ...snap580,
-      layout: {
-        ...snap580.layout,
-        nodes: {
-          ...snap580.layout.nodes,
-          "task:t1": { height: 144, width: 300, x: 960, y: 80 },
-        },
-      },
-      revision: "rev-r904-companion-1",
-    });
-    await flushMicrotasks();
-    expect(getHandlers.length).toBe(3); // GET #2 runs to verify
-
-    // Emit ANOTHER companion invalidation during GET #2 -> resolve with same layout
-    store.markPendingCompanionResync();
-    getHandlers[2]!.resolve({
-      ...snap580,
-      layout: {
-        ...snap580.layout,
-        nodes: {
-          ...snap580.layout.nodes,
-          "task:t1": { height: 144, width: 300, x: 960, y: 80 },
-        },
-      },
-      revision: "rev-r904-companion-2",
-    });
-    await flushMicrotasks();
-    // Anti-starvation breaker flushes PUT 975/580 immediately after GET #2!
+    expect(getHandlers.length).toBe(getsBeforeStatusTick);
     expect(putBodies.length).toBe(4);
     expect(putBodies[3]!.nodes["task:t1"]?.x).toBe(975);
     expect(putBodies[3]!.groups.find((g) => g.id === "grp_plain")?.width).toBe(
@@ -3276,7 +3245,7 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       rehydratedSnap,
       rehydrateTokens,
     );
-    store.endAuthoritativeSnapshotFetch();
+    store.endAuthoritativeSnapshotFetch(rehydrateTokens.fetchEpoch);
     queryClient.setQueryData(key, ingestedRehydrate);
     await flushMicrotasks();
     expect(deleteHandlers.length).toBe(1);
@@ -3294,7 +3263,7 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       { ...rehydratedSnap, revision: "rev-r902-rehydrate-2" },
       rehydrateTokens2,
     );
-    store.endAuthoritativeSnapshotFetch();
+    store.endAuthoritativeSnapshotFetch(rehydrateTokens2.fetchEpoch);
     queryClient.setQueryData(key, ingestedRehydrate2);
     await flushMicrotasks();
     expect(putBodies.length).toBe(putsBeforeRehydrate2 + 1);
@@ -3319,8 +3288,9 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     ).toBe(0);
   });
 
-  it("[R10-02, R10-03] never caps or discards genuine layout invalidation chains (440->440->580, 5-hop 440->480->520->560->580, combined zone+membership+viewport) and enforces collision-proof complete topology signatures", async () => {
-    // [R10-03] Collision resistance + field completeness of computeLayoutTopologySignature
+  it("[R10-02, R10-03, R11-08, R11-09] never caps or discards genuine layout invalidation chains, enforces raw persisted topology signatures, and closes R10 delimiter collision", async () => {
+    // [R10-03 & R11-09] Real R10 delimiter collision fixture (empty nodeIds,
+    // no duplicate trailing `,,[]` in label — fails on R10, passes on R12!)
     const base = makeBaseSnapshot();
     const twoGroupSnap: OpsCanvasSnapshotResponse = {
       ...base,
@@ -3331,7 +3301,7 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
             height: 260,
             id: "grp_a",
             label: "Group A",
-            nodeIds: ["task:t1"],
+            nodeIds: [],
             width: 440,
             x: 100,
             y: 40,
@@ -3356,8 +3326,8 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
           {
             height: 260,
             id: "grp_a",
-            label: "Group A,,[task:t1];grp_b:600,40,320,260,Group B,,[]",
-            nodeIds: ["task:t1"],
+            label: "Group A,,[];grp_b:600,40,320,260,Group B",
+            nodeIds: [],
             width: 440,
             x: 100,
             y: 40,
@@ -3367,6 +3337,54 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
     };
     expect(computeLayoutTopologySignature(twoGroupSnap)).not.toBe(
       computeLayoutTopologySignature(collidingLabelSnap),
+    );
+
+    // [R11-08] Raw persisted viewMode & viewport.zoom MUST NOT be collapsed by
+    // display normalization/clamping (`compact` vs `topology`, 0.1 vs 0.2, 3 vs 4)
+    expect(
+      computeLayoutTopologySignature({
+        ...base,
+        layout: { ...base.layout, viewMode: "compact" },
+      }),
+    ).not.toBe(
+      computeLayoutTopologySignature({
+        ...base,
+        layout: { ...base.layout, viewMode: "topology" },
+      }),
+    );
+    expect(
+      computeLayoutTopologySignature({
+        ...base,
+        layout: {
+          ...base.layout,
+          viewport: { x: 0, y: 0, zoom: 0.1 },
+        },
+      }),
+    ).not.toBe(
+      computeLayoutTopologySignature({
+        ...base,
+        layout: {
+          ...base.layout,
+          viewport: { x: 0, y: 0, zoom: 0.2 },
+        },
+      }),
+    );
+    expect(
+      computeLayoutTopologySignature({
+        ...base,
+        layout: {
+          ...base.layout,
+          viewport: { x: 0, y: 0, zoom: 3 },
+        },
+      }),
+    ).not.toBe(
+      computeLayoutTopologySignature({
+        ...base,
+        layout: {
+          ...base.layout,
+          viewport: { x: 0, y: 0, zoom: 4 },
+        },
+      }),
     );
 
     const baseSig = computeLayoutTopologySignature(base);
@@ -3641,5 +3659,95 @@ describe("ops-canvas-sync-store (QueryClient-scoped R4 concurrency guarantees)",
       (queryClient.getQueryCache() as unknown as { listeners: Set<unknown> })
         .listeners.size,
     ).toBe(0);
+  });
+
+  it("[R11-01, R11-02, R11-05, R11-06] binds write-lock release to non-aborted owning fetchEpoch, keeps Query-lifetime abandoned markers across partial setQueryData, and releases failed idle warm GETs cleanly", async () => {
+    const tenantId = "t_r11_unit";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const baseSnap = makeBaseSnapshot();
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    const unsub = store.subscribe(() => {});
+    commitAuthoritativeGet(store, queryClient, key, baseSnap);
+
+    // [R11-01] Start GET #1 (epoch 2) and GET #2 (epoch 3); aborting GET #1
+    // OR resolving older GET #1 with 440 MUST NOT release GET #2's write lock!
+    markQueryAbandonedRefresh(queryClient, tenantId);
+    expect(hasQueryAbandonedRefresh(queryClient, tenantId)).toBe(true);
+
+    const get1 = store.beginAuthoritativeSnapshotFetch();
+    const get2 = store.beginAuthoritativeSnapshotFetch();
+    store.armStaleCacheRefetchLock();
+    expect(store.hasPendingResync()).toBe(true);
+
+    // Aborting older GET #1 MUST NOT clear pending resync or abandoned marker
+    store.failAuthoritativeSnapshotFetch(get1.fetchEpoch, { aborted: true });
+    store.endAuthoritativeSnapshotFetch(get1.fetchEpoch);
+    expect(store.hasPendingResync()).toBe(true);
+    expect(hasQueryAbandonedRefresh(queryClient, tenantId)).toBe(true);
+
+    // Even if an older GET #1 resolved with 440 before GET #2, it is superseded!
+    const supersededRes = store.ingestAuthoritativeSnapshot(
+      { ...baseSnap, revision: "rev-old-get1" },
+      get1,
+    );
+    expect(supersededRes.revision).toBe(baseSnap.revision);
+    expect(store.hasPendingResync()).toBe(true);
+    expect(hasQueryAbandonedRefresh(queryClient, tenantId)).toBe(true);
+
+    // Non-aborted GET #2 resolves with 580 -> satisfies lock & clears marker!
+    const snap580: OpsCanvasSnapshotResponse = {
+      ...baseSnap,
+      layout: {
+        ...baseSnap.layout,
+        groups: baseSnap.layout.groups.map((g) =>
+          g.id === "grp_plain" ? { ...g, width: 580 } : g,
+        ),
+      },
+      revision: "rev-get2-580",
+    };
+    const accepted = store.ingestAuthoritativeSnapshot(snap580, get2);
+    store.endAuthoritativeSnapshotFetch(get2.fetchEpoch);
+    queryClient.setQueryData(key, accepted);
+    expect(store.hasPendingResync()).toBe(false);
+    expect(hasQueryAbandonedRefresh(queryClient, tenantId)).toBe(false);
+
+    // [R11-02] Manual setQueryData clearing isInvalidated MUST NOT clear
+    // Query-lifetime abandonedRefreshQueries marker!
+    markQueryAbandonedRefresh(queryClient, tenantId);
+    queryClient.setQueryData(key, {
+      ...snap580,
+      revision: "rev-partial-zone-patch",
+    });
+    const qAfterPatch = queryClient
+      .getQueryCache()
+      .find({ exact: true, queryKey: key });
+    expect(qAfterPatch?.state.isInvalidated).toBe(false);
+    expect(hasQueryAbandonedRefresh(queryClient, tenantId)).toBe(true);
+
+    // [R11-05 & R11-06] Failed idle warm replacement GET -> last unmount with
+    // zero local edits releases store & QueryCache listener; removing query
+    // releases Query-lifetime WeakMap entry cleanly!
+    const failGet = store.beginAuthoritativeSnapshotFetch();
+    store.failAuthoritativeSnapshotFetch(failGet.fetchEpoch, {
+      aborted: false,
+    });
+    store.endAuthoritativeSnapshotFetch(failGet.fetchEpoch);
+    expect(store.isBlockedByResyncFailure()).toBe(true);
+    expect(store.releaseAbandonedIdleResyncOnLastUnmount()).toBe(true);
+    expect(store.isBlockedByResyncFailure()).toBe(false);
+    unsub();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(peekOpsCanvasTenantSyncStore(queryClient, tenantId)).toBeUndefined();
+    expect(
+      (queryClient.getQueryCache() as unknown as { listeners: Set<unknown> })
+        .listeners.size,
+    ).toBe(0);
+
+    // Removing the Query drops the Query-lifetime WeakMap entry cleanly (0 leaks!)
+    queryClient.removeQueries({ exact: true, queryKey: key });
+    expect(hasQueryAbandonedRefresh(queryClient, tenantId)).toBe(false);
   });
 });

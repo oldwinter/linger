@@ -481,16 +481,16 @@ function advanceFieldTracker<T>(
 }
 
 /**
- * R10-03: Collision-proof canonical `JSON.stringify` signature over ALL
- * persisted layout, viewport, node membership identity, zone metadata, and
- * handoff wire topology fields — explicitly excluding ONLY volatile status,
- * activity count, and timestamp fields that churn on `work_item.changed`.
+ * R10-03 & R11-08: Collision-proof canonical `JSON.stringify` signature over ALL
+ * RAW persisted layout, viewport, node membership identity, zone metadata, and
+ * handoff wire topology fields BEFORE any display clamping or normalization —
+ * preserving raw `viewMode` (`"compact"` vs `"topology"`) and raw persisted
+ * `viewport.zoom` (`0.1` vs `0.2`, `3` vs `4`) while excluding ONLY volatile
+ * status, activity count, and timestamp fields.
  */
 export function computeLayoutTopologySignature(
   snapshot: OpsCanvasSnapshotResponse,
 ): string {
-  const normalized = normalizeOpsCanvasSnapshot(snapshot);
-
   const nodes: Array<{
     readonly agentId: string | null;
     readonly approvalId: string | null;
@@ -501,21 +501,26 @@ export function computeLayoutTopologySignature(
     readonly roomId: string | null;
     readonly taskId: string | null;
   }> = [];
-  for (const n of normalized.nodes) {
-    nodes.push({
-      agentId: n.agentId ?? null,
-      approvalId: n.approvalId ?? null,
-      automationId: n.automationId ?? null,
-      id: n.id,
-      kind: n.kind,
-      parentRoomId: n.parentRoomId ?? null,
-      roomId: n.roomId ?? null,
-      taskId: n.taskId ?? null,
-    });
+  if (Array.isArray(snapshot?.nodes)) {
+    for (const rawNode of snapshot.nodes) {
+      if (!rawNode || typeof rawNode !== "object") continue;
+      const id = safeIdString(rawNode.id);
+      if (!id) continue;
+      nodes.push({
+        agentId: safeIdString(rawNode.agentId) || null,
+        approvalId: safeIdString(rawNode.approvalId) || null,
+        automationId: safeIdString(rawNode.automationId) || null,
+        id,
+        kind: typeof rawNode.kind === "string" ? rawNode.kind : "",
+        parentRoomId: safeIdString(rawNode.parentRoomId) || null,
+        roomId: safeIdString(rawNode.roomId) || null,
+        taskId: safeIdString(rawNode.taskId) || null,
+      });
+    }
   }
   nodes.sort((a, b) => a.id.localeCompare(b.id));
 
-  const layout = normalized.layout;
+  const layout = snapshot?.layout;
   const vp = layout?.viewport;
   const layoutNodeEntries: Array<
     readonly [
@@ -528,16 +533,21 @@ export function computeLayoutTopologySignature(
       },
     ]
   > = [];
-  for (const [id, g] of Object.entries(layout?.nodes ?? {})) {
-    layoutNodeEntries.push([
-      id,
-      {
-        height: typeof g.height === "number" ? g.height : null,
-        width: typeof g.width === "number" ? g.width : null,
-        x: g.x,
-        y: g.y,
-      },
-    ]);
+  if (layout?.nodes && typeof layout.nodes === "object") {
+    for (const [rawId, g] of Object.entries(layout.nodes)) {
+      if (!g || typeof g !== "object") continue;
+      const id = safeIdString(rawId);
+      if (!id) continue;
+      layoutNodeEntries.push([
+        id,
+        {
+          height: typeof g.height === "number" ? g.height : null,
+          width: typeof g.width === "number" ? g.width : null,
+          x: g.x,
+          y: g.y,
+        },
+      ]);
+    }
   }
   layoutNodeEntries.sort(([a], [b]) => a.localeCompare(b));
 
@@ -553,11 +563,14 @@ export function computeLayoutTopologySignature(
   }> = [];
   if (Array.isArray(layout?.groups)) {
     for (const g of layout.groups) {
+      if (!g || typeof g !== "object") continue;
+      const id = safeIdString(g.id);
+      if (!id) continue;
       groups.push({
         color: g.color ?? null,
         height: g.height,
-        id: g.id,
-        label: g.label,
+        id,
+        label: typeof g.label === "string" ? g.label : "",
         nodeIds: [...safeStringArray(g.nodeIds)].sort(),
         width: g.width,
         x: g.x,
@@ -587,7 +600,7 @@ export function computeLayoutTopologySignature(
     readonly title: string | null;
     readonly zoneId: string;
   }> = [];
-  const rawZones = Array.isArray(normalized.zones) ? normalized.zones : [];
+  const rawZones = Array.isArray(snapshot?.zones) ? snapshot.zones : [];
   for (const rawZone of rawZones) {
     const z = normalizeProjectZone(rawZone);
     if (!z) continue;
@@ -654,8 +667,8 @@ export function computeLayoutTopologySignature(
     readonly workflowTemplateId: string | null;
     readonly youReview: boolean | null;
   }> = [];
-  if (Array.isArray(normalized.handoffWires)) {
-    for (const w of normalized.handoffWires) {
+  if (Array.isArray(snapshot?.handoffWires)) {
+    for (const w of snapshot.handoffWires) {
       if (!w || typeof w.wireId !== "string") continue;
       handoffWires.push({
         enabled: Boolean(w.enabled),
@@ -689,8 +702,11 @@ export function computeLayoutTopologySignature(
       groups,
       nodes: layoutNodeEntries,
       version: typeof layout?.version === "number" ? layout.version : null,
-      viewMode: layout?.viewMode ?? null,
-      viewport: vp ? { x: vp.x, y: vp.y, zoom: vp.zoom } : null,
+      viewMode: typeof layout?.viewMode === "string" ? layout.viewMode : null,
+      viewport:
+        vp && typeof vp === "object"
+          ? { x: vp.x, y: vp.y, zoom: vp.zoom }
+          : null,
     },
     nodes,
     zones,
@@ -721,16 +737,18 @@ export class OpsCanvasTenantSyncStore {
 
   private opSeq = 0;
   private writeEpoch = 0;
-  // Pillar 1 (R8-01, R8-02, R8-03, R8-04) & R9-01: Explicit monotonic full-GET
-  // fetchEpoch counters (100% independent of JS object identity / TanStack structuralSharing).
+  // Pillar 1 (R8-01..04), R9-01 & R11-01: Explicit monotonic full-GET
+  // fetchEpoch counters & active epoch set (100% independent of JS object
+  // identity / TanStack structuralSharing / aborted older fetches).
   private fetchSeq = 0;
   private latestActiveFetchEpoch = 0;
   private lastAcceptedAuthoritativeFetchEpoch = 0;
   private lastAcceptedAuthoritativeSnapshot: OpsCanvasSnapshotResponse | null =
     null;
-  private activeAuthoritativeFetchCount = 0;
+  private activeAuthoritativeFetchEpochs = new Set<number>();
   private activeFetchSettledResolvers: Array<() => void> = [];
   private requiredResyncFetchEpoch = 0;
+  private minRemountFetchEpoch = 0;
   private evictionFetchEpoch = 0;
   private cacheEvictedAwaitingAuthoritativeGet = false;
   private pendingResumeAfterAuthoritativeCommit = false;
@@ -784,15 +802,11 @@ export class OpsCanvasTenantSyncStore {
   private pendingNonLayoutRefresh = false;
   private inFlightOpId = 0;
   private pendingPut = false;
-  // Pillar 3 & R10-02: Dual-channel resync demand — genuine layout-critical
-  // invalidations are NEVER capped or discarded, while positively identified
-  // 1:1 `work_item.changed` companion bursts can short-circuit after unchanged
-  // canonical layout topology verification.
+  // Pillar 3 & R11-03/R11-07: Single genuine layout-critical resync demand
+  // channel (status-scoped SSE hints NEVER arm layout resync; genuine layout
+  // invalidations are NEVER capped or discarded).
   private genuineResyncRequestedSeq = 0;
   private genuineResyncServicedSeq = 0;
-  private companionResyncRequestedSeq = 0;
-  private companionResyncServicedSeq = 0;
-  private staleRefetchArmedSeq: number | null = null;
   private lastPutContext: PendingLayoutPutContext | null = null;
   private lastConfirmedSnapshot: OpsCanvasSnapshotResponse | null = null;
 
@@ -1030,24 +1044,36 @@ export class OpsCanvasTenantSyncStore {
     return this.genuineResyncRequestedSeq > this.genuineResyncServicedSeq;
   }
 
-  hasPendingCompanionResync(): boolean {
-    return this.companionResyncRequestedSeq > this.companionResyncServicedSeq;
-  }
-
   hasPendingResync(): boolean {
-    return this.hasPendingGenuineResync() || this.hasPendingCompanionResync();
+    return this.hasPendingGenuineResync();
   }
 
   isBlockedByResyncFailure(): boolean {
     return this.resyncBlockedByFailure;
   }
 
+  private hasActiveAuthoritativeFetchCovering(minEpoch: number): boolean {
+    for (const ep of this.activeAuthoritativeFetchEpochs) {
+      if (ep >= minEpoch) return true;
+    }
+    return false;
+  }
+
+  private maxActiveAuthoritativeFetchEpoch(): number {
+    let maxEp = 0;
+    for (const ep of this.activeAuthoritativeFetchEpochs) {
+      if (ep > maxEp) maxEp = ep;
+    }
+    return maxEp;
+  }
+
   /**
-   * Pillar 1 (R8-01, R8-02, R8-03, R8-04) & R10-01: Explicit full-snapshot GET
+   * Pillar 1 (R8-01..04), R10-01 & R11-01/02: Explicit full-snapshot GET
    * lifecycle hook returning a monotonic integer `fetchEpoch` and current
-   * `writeEpoch`. If this GET is a warm-remount replacement fetch for a cache
-   * invalidated by an abandoned idle-SSE teardown (`R10-01`), automatically
-   * arms write-queue resync protection bound directly to this `fetchEpoch`.
+   * `writeEpoch`. If this GET is a warm-remount replacement fetch for a query
+   * marked in `abandonedRefreshQueries`, arms write-queue resync protection
+   * bound directly to this `fetchEpoch` WITHOUT prematurely clearing the
+   * query-lifetime marker (cleared ONLY on non-aborted full-GET completion!).
    */
   beginAuthoritativeSnapshotFetch(): {
     readonly fetchEpoch: number;
@@ -1060,43 +1086,43 @@ export class OpsCanvasTenantSyncStore {
       this.latestActiveFetchEpoch,
       fetchEpoch,
     );
-    this.activeAuthoritativeFetchCount += 1;
-    if (consumeTenantAbandonedIdleSse(this.queryClient, this.tenantId)) {
-      const cachedQuery = this.queryClient.getQueryCache().find({
-        exact: true,
-        queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
-      });
-      if (
-        cachedQuery &&
-        cachedQuery.state.data !== undefined &&
-        cachedQuery.state.isInvalidated
-      ) {
-        this.genuineResyncRequestedSeq += 1;
-        this.staleRefetchArmedSeq = this.genuineResyncRequestedSeq;
-        this.requiredResyncFetchEpoch = Math.max(
-          this.requiredResyncFetchEpoch,
-          fetchEpoch,
-        );
-      }
+    this.activeAuthoritativeFetchEpochs.add(fetchEpoch);
+    if (
+      fetchEpoch >= this.minRemountFetchEpoch &&
+      hasQueryAbandonedRefresh(this.queryClient, this.tenantId)
+    ) {
+      this.genuineResyncRequestedSeq = Math.max(
+        this.genuineResyncRequestedSeq,
+        this.genuineResyncServicedSeq + 1,
+      );
+      this.requiredResyncFetchEpoch = Math.max(
+        this.requiredResyncFetchEpoch,
+        fetchEpoch,
+      );
     }
     return { fetchEpoch, writeEpoch: this.writeEpoch };
   }
 
   /**
-   * R10-01: Arms write-queue resync protection synchronously on warm remount
-   * when an abandoned idle-SSE teardown left a stale cached query pending
-   * replacement GET (binds to the active replacement GET if already started,
-   * or the imminent next GET if not started yet).
+   * R10-01 & R11-01/02: Arms write-queue resync protection synchronously on
+   * warm remount when an abandoned idle-SSE teardown left a cached query
+   * requiring an authoritative full-GET (independent of `isInvalidated`).
+   * Binds ONLY to a post-remount active fetch (`>= minRemountFetchEpoch`) or
+   * the next fetch epoch (`fetchSeq + 1`), NEVER to a cancelled pre-unmount GET.
    */
   armStaleCacheRefetchLock(): number {
     this.cancelPendingEviction();
-    this.genuineResyncRequestedSeq += 1;
-    this.staleRefetchArmedSeq = this.genuineResyncRequestedSeq;
+    this.genuineResyncRequestedSeq = Math.max(
+      this.genuineResyncRequestedSeq,
+      this.genuineResyncServicedSeq + 1,
+    );
+    const activeMax = this.maxActiveAuthoritativeFetchEpoch();
     const targetEpoch =
-      this.activeAuthoritativeFetchCount > 0 &&
-      this.latestActiveFetchEpoch >= this.requiredResyncFetchEpoch
-        ? this.latestActiveFetchEpoch
-        : this.fetchSeq + 1;
+      activeMax >=
+        Math.max(this.requiredResyncFetchEpoch, this.minRemountFetchEpoch) &&
+      activeMax > 0
+        ? activeMax
+        : Math.max(this.minRemountFetchEpoch, this.fetchSeq + 1);
     this.requiredResyncFetchEpoch = Math.max(
       this.requiredResyncFetchEpoch,
       targetEpoch,
@@ -1108,29 +1134,14 @@ export class OpsCanvasTenantSyncStore {
     fetchEpoch: number,
     options?: { readonly aborted?: boolean },
   ): void {
-    // R9-01: A late failure from a superseded GET older than an already-accepted
-    // authoritative GET must NEVER re-arm resyncBlockedByFailure.
-    if (fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch) {
-      return;
-    }
-    // R10-01: If a warm-remount replacement GET is cancelled by immediate
-    // unmount while idle (no local writes), release the abandoned refetch lock
-    // and re-arm the warm-cache marker so 0 listeners leak AND next remount locks.
+    // R9-01 & R11-01: An aborted fetch OR a superseded older fetch (older than
+    // either an already-accepted GET or a newer started GET) must NEVER release
+    // pending resync demand and must NEVER arm resyncBlockedByFailure.
     if (
-      options?.aborted &&
-      !this.putInFlight &&
-      !this.resyncInFlight &&
-      !this.pendingPut &&
-      !this.hasUnconfirmedLayoutDeltas() &&
-      this.staleRefetchArmedSeq !== null &&
-      this.genuineResyncRequestedSeq === this.staleRefetchArmedSeq
+      options?.aborted ||
+      fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch ||
+      fetchEpoch < this.latestActiveFetchEpoch
     ) {
-      this.genuineResyncServicedSeq = Math.max(
-        this.genuineResyncServicedSeq,
-        this.staleRefetchArmedSeq,
-      );
-      this.staleRefetchArmedSeq = null;
-      markTenantAbandonedIdleSse(this.queryClient, this.tenantId);
       return;
     }
     if (
@@ -1147,18 +1158,39 @@ export class OpsCanvasTenantSyncStore {
     }
   }
 
-  endAuthoritativeSnapshotFetch(): void {
-    if (this.activeAuthoritativeFetchCount > 0) {
-      this.activeAuthoritativeFetchCount -= 1;
+  endAuthoritativeSnapshotFetch(fetchEpoch?: number): void {
+    if (fetchEpoch !== undefined) {
+      this.activeAuthoritativeFetchEpochs.delete(fetchEpoch);
+    } else if (this.activeAuthoritativeFetchEpochs.size > 0) {
+      const oldest = this.activeAuthoritativeFetchEpochs.values().next().value;
+      if (oldest !== undefined) {
+        this.activeAuthoritativeFetchEpochs.delete(oldest);
+      }
     }
-    if (this.activeFetchSettledResolvers.length > 0) {
+    // R11-01: Do NOT wake resync waiters prematurely when an older/aborted GET
+    // settles while a newer replacement GET covering requiredResyncFetchEpoch
+    // is still actively in flight!
+    const stillCovered = this.hasActiveAuthoritativeFetchCovering(
+      this.requiredResyncFetchEpoch,
+    );
+    if (
+      this.activeFetchSettledResolvers.length > 0 &&
+      (!stillCovered ||
+        (fetchEpoch !== undefined &&
+          fetchEpoch >= this.requiredResyncFetchEpoch))
+    ) {
       // Defer wakeup by one macrotask fallback so TanStack Query's own
       // `query.setData(...)` commit (which wakes waiters immediately via
       // QueryCache.subscribe above) ALWAYS lands BEFORE `drainLayoutPutQueue`
       // reads `queryClient.getQueryData(queryKey)`, while errors/aborts still
       // wake waiters promptly!
       setTimeout(() => {
-        if (this.activeFetchSettledResolvers.length > 0) {
+        if (
+          this.activeFetchSettledResolvers.length > 0 &&
+          !this.hasActiveAuthoritativeFetchCovering(
+            this.requiredResyncFetchEpoch,
+          )
+        ) {
           const waiters = this.activeFetchSettledResolvers.splice(
             0,
             this.activeFetchSettledResolvers.length,
@@ -1189,41 +1221,6 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R10-02: Arms resync demand ONLY for a positively identified 1:1 companion
-   * `ops-canvas` invalidation paired with `work_item.changed`.
-   */
-  markPendingCompanionResync(): number {
-    this.cancelPendingEviction();
-    this.companionResyncRequestedSeq += 1;
-    this.requiredResyncFetchEpoch = Math.max(
-      this.requiredResyncFetchEpoch,
-      this.fetchSeq + 1,
-    );
-    return this.companionResyncRequestedSeq;
-  }
-
-  /**
-   * R10-02: Handles reverse-order synchronous burst (`ops-canvas` arriving
-   * immediately before its paired `work_item.changed`): reclassifies that exact
-   * single genuine seq token into the companion channel without affecting any
-   * earlier or subsequent genuine invalidations.
-   */
-  reclassifyRecentResyncAsCompanion(genuineSeq: number): number | null {
-    if (
-      this.genuineResyncRequestedSeq === genuineSeq &&
-      this.genuineResyncRequestedSeq > this.genuineResyncServicedSeq
-    ) {
-      this.genuineResyncRequestedSeq -= 1;
-      if (this.staleRefetchArmedSeq === genuineSeq) {
-        this.staleRefetchArmedSeq = null;
-      }
-      this.companionResyncRequestedSeq += 1;
-      return this.companionResyncRequestedSeq;
-    }
-    return null;
-  }
-
-  /**
    * R9-03 & R10-01: Arms resync demand for a debounced idle layout-critical
    * SSE signal and returns its sequence token so immediate unmount of the LAST
    * subscriber before the 250ms debounce fires can release abandoned idle demand
@@ -1234,63 +1231,63 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R9-03 & R10-01: Releases an unserviced idle-SSE resync token on last-subscriber
-   * unmount/hide ONLY when no write-queue work, local deltas, or newer resync
-   * demand exists. Returns `true` when an unserviced idle-SSE demand was released
-   * so callers can mark warm cached queries stale (`refetchType: "none"`) + arm
-   * warm-remount lock via `markTenantAbandonedIdleSse`.
+   * R9-03, R10-01, R11-04 & R11-05: Releases ALL idle-only pending/failed
+   * resync demand when the LAST visible subscriber unmounts AND zero local user
+   * work exists, so the store evicts cleanly (0/32 listeners & stores) while
+   * marking any warm cached `Query` object in `abandonedRefreshQueries`
+   * (Query-lifetime WeakMap, 0 leaked tenant IDs on gcTime:0 eviction!).
+   * Preserves `resyncBlockedByFailure` whenever local user work exists (R8-05).
+   */
+  releaseAbandonedIdleResyncOnLastUnmount(): boolean {
+    const hasLocalWork =
+      this.putInFlight ||
+      this.resyncInFlight ||
+      this.pendingPut ||
+      this.hasUnconfirmedLayoutDeltas() ||
+      this.hasAnyActiveMembershipTransition() ||
+      this.suspendedFallbackPromotions.length > 0 ||
+      this.optimisticLifecycleHiddenZones.size > 0;
+    if (hasLocalWork) {
+      return false;
+    }
+    const hadPendingOrFailed =
+      this.hasPendingResync() ||
+      this.resyncBlockedByFailure ||
+      this.pendingNonLayoutRefresh ||
+      hasQueryAbandonedRefresh(this.queryClient, this.tenantId);
+
+    this.genuineResyncServicedSeq = Math.max(
+      this.genuineResyncServicedSeq,
+      this.genuineResyncRequestedSeq,
+    );
+    this.resyncBlockedByFailure = false;
+    this.resyncFailedAtMs = 0;
+    this.pendingNonLayoutRefresh = false;
+    if (hadPendingOrFailed) {
+      // R11-01: Any GET started BEFORE this unmount can NEVER satisfy the
+      // replacement GET required on a subsequent warm remount!
+      this.minRemountFetchEpoch = Math.max(
+        this.minRemountFetchEpoch,
+        this.fetchSeq + 1,
+      );
+      markQueryAbandonedRefresh(this.queryClient, this.tenantId);
+    }
+    this.scheduleIdleEvictionIfIdle();
+    return hadPendingOrFailed;
+  }
+
+  /**
+   * Backward-compatible single-token helper used by unit tests.
    */
   releaseAbandonedIdleSseResync(armedSeq: number): boolean {
     if (this.genuineResyncServicedSeq >= armedSeq) {
       this.scheduleIdleEvictionIfIdle();
       return false;
     }
-    if (
-      this.putInFlight ||
-      this.resyncInFlight ||
-      this.pendingPut ||
-      this.resyncBlockedByFailure ||
-      this.hasUnconfirmedLayoutDeltas() ||
-      this.genuineResyncRequestedSeq !== armedSeq
-    ) {
+    if (this.genuineResyncRequestedSeq !== armedSeq) {
       return false;
     }
-    this.genuineResyncServicedSeq = Math.max(
-      this.genuineResyncServicedSeq,
-      armedSeq,
-    );
-    if (this.staleRefetchArmedSeq === armedSeq) {
-      this.staleRefetchArmedSeq = null;
-    }
-    this.scheduleIdleEvictionIfIdle();
-    return true;
-  }
-
-  /**
-   * R10-01 & R10-02: Releases an unserviced companion idle-SSE token on
-   * last-subscriber unmount/hide when completely idle.
-   */
-  releaseAbandonedIdleCompanionResync(armedCompanionSeq: number): boolean {
-    if (this.companionResyncServicedSeq >= armedCompanionSeq) {
-      this.scheduleIdleEvictionIfIdle();
-      return false;
-    }
-    if (
-      this.putInFlight ||
-      this.resyncInFlight ||
-      this.pendingPut ||
-      this.resyncBlockedByFailure ||
-      this.hasUnconfirmedLayoutDeltas() ||
-      this.companionResyncRequestedSeq !== armedCompanionSeq
-    ) {
-      return false;
-    }
-    this.companionResyncServicedSeq = Math.max(
-      this.companionResyncServicedSeq,
-      armedCompanionSeq,
-    );
-    this.scheduleIdleEvictionIfIdle();
-    return true;
+    return this.releaseAbandonedIdleResyncOnLastUnmount();
   }
 
   markPendingNonLayoutRefresh(): void {
@@ -1300,8 +1297,6 @@ export class OpsCanvasTenantSyncStore {
 
   clearPendingResync(): void {
     this.genuineResyncServicedSeq = this.genuineResyncRequestedSeq;
-    this.companionResyncServicedSeq = this.companionResyncRequestedSeq;
-    this.staleRefetchArmedSeq = null;
   }
 
   /**
@@ -1422,7 +1417,7 @@ export class OpsCanvasTenantSyncStore {
   private isCompletelyIdle(): boolean {
     return (
       this.listeners.size === 0 &&
-      this.activeAuthoritativeFetchCount === 0 &&
+      this.activeAuthoritativeFetchEpochs.size === 0 &&
       !this.putInFlight &&
       !this.resyncInFlight &&
       !this.resyncBlockedByFailure &&
@@ -1631,10 +1626,15 @@ export class OpsCanvasTenantSyncStore {
     const normalized = normalizeOpsCanvasSnapshot(raw);
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
 
-    // R9-01: Enforce monotonic fetchEpoch acceptance so an older overlapping
-    // GET (e.g. held resync GET #1 returning 440) can NEVER overwrite newer
-    // authoritative state (e.g. GET #2 returning 580) or drive resync drain.
-    if (tokens.fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch) {
+    // R9-01 & R11-01: Enforce monotonic fetchEpoch acceptance so an older
+    // overlapping or cancelled pre-remount GET (e.g. GET #1 returning 440) can
+    // NEVER overwrite newer authoritative state or settle a newer replacement
+    // GET's write lock!
+    if (
+      tokens.fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch ||
+      tokens.fetchEpoch < this.latestActiveFetchEpoch ||
+      tokens.fetchEpoch < this.minRemountFetchEpoch
+    ) {
       const liveCached =
         this.queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
       return {
@@ -1697,11 +1697,7 @@ export class OpsCanvasTenantSyncStore {
         this.genuineResyncServicedSeq,
         this.genuineResyncRequestedSeq,
       );
-      this.companionResyncServicedSeq = Math.max(
-        this.companionResyncServicedSeq,
-        this.companionResyncRequestedSeq,
-      );
-      this.staleRefetchArmedSeq = null;
+      clearQueryAbandonedRefresh(this.queryClient, this.tenantId);
     }
 
     this.reconcileWithRemoteSnapshot(withPreciseVp, {
@@ -1898,11 +1894,7 @@ export class OpsCanvasTenantSyncStore {
         this.genuineResyncServicedSeq,
         this.genuineResyncRequestedSeq,
       );
-      this.companionResyncServicedSeq = Math.max(
-        this.companionResyncServicedSeq,
-        this.companionResyncRequestedSeq,
-      );
-      this.staleRefetchArmedSeq = null;
+      clearQueryAbandonedRefresh(this.queryClient, this.tenantId);
       this.pendingPutResumeOnFreshSnapshot = true;
     }
 
@@ -2964,27 +2956,25 @@ export class OpsCanvasTenantSyncStore {
       // sending a stale PUT over unknown remote state, unless a newer GET
       // already superseded this fetchEpoch.
       const superseded =
-        fetchTokens.fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch;
+        fetchTokens.fetchEpoch < this.lastAcceptedAuthoritativeFetchEpoch ||
+        fetchTokens.fetchEpoch < this.latestActiveFetchEpoch;
       this.failAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch);
       return { ok: false, superseded };
     } finally {
-      this.endAuthoritativeSnapshotFetch();
+      this.endAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch);
     }
   }
 
   /**
-   * Invariant B, Pillar 3 & R9-01/R10-02/R10-03: Single exclusive resync drain loop.
-   * - Holds `resyncInFlight = true` continuously across chained layout-critical
-   *   resync signals (`genuineResyncRequestedSeq > genuineResyncServicedSeq`).
+   * Invariant B, Pillar 3 & R9-01/R11-01/R11-03: Single exclusive resync drain loop.
+   * - Holds `resyncInFlight = true` continuously across chained genuine
+   *   layout-critical resync signals (`genuineResyncRequestedSeq > genuineResyncServicedSeq`).
    * - Awaits an already-in-flight authoritative GET covering `requiredResyncFetchEpoch`
    *   instead of firing a duplicate GET (Idle-SSE & warm-remount lock).
-   * - Ignores superseded GET completions/failures (`fetchEpoch < lastAcceptedAuthoritativeFetchEpoch`)
-   *   so an older GET #1 can NEVER overwrite a newer GET #2 (R9-01).
-   * - NEVER caps or discards genuine layout-critical invalidation chains (R10-02).
-   * - Restricts anti-starvation short-circuiting STRICTLY to positively identified
-   *   1:1 `work_item.changed` companion bursts (when zero genuine resync is
-   *   pending) after verifying two consecutive GETs carry an identical
-   *   collision-proof canonical layout topology signature (R10-02 & R10-03).
+   * - Ignores superseded GET completions/failures (`fetchEpoch < lastAcceptedAuthoritativeFetchEpoch`
+   *   or `< latestActiveFetchEpoch`) so an older GET #1 can NEVER overwrite a newer GET #2.
+   * - NEVER caps or discards genuine layout-critical invalidation chains (status-scoped
+   *   SSE hints bypass layout resync entirely via explicit server `scope: "status"`).
    */
   private async drainPendingResyncs(
     ctx: PendingLayoutPutContext,
@@ -2992,15 +2982,14 @@ export class OpsCanvasTenantSyncStore {
     if (!this.hasPendingResync()) return true;
     const MAX_CONSECUTIVE_RESYNC_FAILURES = 2;
     let consecutiveFailures = 0;
-    let lastCompanionUnchangedSig: string | null = null;
     this.resyncInFlight = true;
     try {
       while (this.hasPendingResync()) {
         const targetGenuineSeq = this.genuineResyncRequestedSeq;
-        const targetCompanionSeq = this.companionResyncRequestedSeq;
         if (
-          this.activeAuthoritativeFetchCount > 0 &&
-          this.latestActiveFetchEpoch >= this.requiredResyncFetchEpoch
+          this.hasActiveAuthoritativeFetchCovering(
+            this.requiredResyncFetchEpoch,
+          )
         ) {
           await new Promise<void>((resolve) => {
             this.activeFetchSettledResolvers.push(resolve);
@@ -3010,25 +2999,22 @@ export class OpsCanvasTenantSyncStore {
             this.resyncFailedAtMs = 0;
             return true;
           }
+          if (
+            this.hasActiveAuthoritativeFetchCovering(
+              this.requiredResyncFetchEpoch,
+            )
+          ) {
+            continue;
+          }
           if (this.resyncBlockedByFailure) {
             consecutiveFailures += 1;
             if (
-              (this.genuineResyncRequestedSeq > targetGenuineSeq ||
-                this.companionResyncRequestedSeq > targetCompanionSeq) &&
+              this.genuineResyncRequestedSeq > targetGenuineSeq &&
               consecutiveFailures < MAX_CONSECUTIVE_RESYNC_FAILURES
             ) {
               continue;
             }
             return false;
-          }
-          if (
-            !this.hasPendingGenuineResync() &&
-            lastCompanionUnchangedSig === null &&
-            this.lastAcceptedAuthoritativeSnapshot
-          ) {
-            lastCompanionUnchangedSig = computeLayoutTopologySignature(
-              this.lastAcceptedAuthoritativeSnapshot,
-            );
           }
         }
 
@@ -3040,40 +3026,10 @@ export class OpsCanvasTenantSyncStore {
               this.genuineResyncServicedSeq,
               targetGenuineSeq,
             );
-            this.companionResyncServicedSeq = Math.max(
-              this.companionResyncServicedSeq,
-              targetCompanionSeq,
-            );
           }
           if (!this.hasPendingResync()) {
             break;
           }
-          if (resyncResult.superseded) {
-            continue;
-          }
-          // R10-02: NEVER cap or discard genuine layout-critical invalidations!
-          if (this.hasPendingGenuineResync()) {
-            lastCompanionUnchangedSig = null;
-            continue;
-          }
-          // Only positively identified work_item.changed companion demand remains:
-          // verify canonical layout topology signature across consecutive GETs.
-          const currentSig = resyncResult.snapshot
-            ? computeLayoutTopologySignature(resyncResult.snapshot)
-            : null;
-          if (
-            lastCompanionUnchangedSig !== null &&
-            currentSig !== null &&
-            currentSig === lastCompanionUnchangedSig
-          ) {
-            this.companionResyncServicedSeq = Math.max(
-              this.companionResyncServicedSeq,
-              this.companionResyncRequestedSeq,
-            );
-            this.pendingNonLayoutRefresh = true;
-            break;
-          }
-          lastCompanionUnchangedSig = currentSig;
           continue;
         }
 
@@ -3088,8 +3044,7 @@ export class OpsCanvasTenantSyncStore {
 
         consecutiveFailures += 1;
         if (
-          (this.genuineResyncRequestedSeq > targetGenuineSeq ||
-            this.companionResyncRequestedSeq > targetCompanionSeq) &&
+          this.genuineResyncRequestedSeq > targetGenuineSeq &&
           consecutiveFailures < MAX_CONSECUTIVE_RESYNC_FAILURES
         ) {
           continue;
@@ -4447,13 +4402,14 @@ const storesByQueryClient = new WeakMap<
   Map<string, OpsCanvasTenantSyncStore>
 >();
 
-// R10-01: Listener-free WeakMap tracking warm cached tenants whose last active
-// SSE subscriber unmounted before an idle-SSE debounce fired. Holds zero
-// QueryCache listeners, zero timers, and zero store instances; consumed on the
-// next warm remount to arm write-queue protection across the replacement GET.
-const abandonedIdleSseTenantsByClient = new WeakMap<QueryClient, Set<string>>();
+// R11-02 & R11-06: Query-lifetime WeakMap keyed directly on TanStack's `Query`
+// object instance. Holds ZERO strong references to tenant IDs or Query objects
+// (automatically GC-reclaimed on `gcTime: 0` eviction -> 0/32 leaked tenant IDs)
+// AND survives partial `setQueryData` writes that clear TanStack's `isInvalidated`
+// flag until a genuine non-aborted authoritative full-GET completes!
+const abandonedRefreshQueries = new WeakMap<object, true>();
 
-export function markTenantAbandonedIdleSse(
+export function markQueryAbandonedRefresh(
   queryClient: QueryClient,
   tenantId: string,
 ): void {
@@ -4462,42 +4418,36 @@ export function markTenantAbandonedIdleSse(
     .getQueryCache()
     .find({ exact: true, queryKey: key });
   if (!cachedQuery || cachedQuery.state.data === undefined) {
-    abandonedIdleSseTenantsByClient.get(queryClient)?.delete(tenantId);
     return;
   }
+  abandonedRefreshQueries.set(cachedQuery, true);
   void queryClient.invalidateQueries({
     exact: true,
     queryKey: key,
     refetchType: "none",
   });
-  let set = abandonedIdleSseTenantsByClient.get(queryClient);
-  if (!set) {
-    set = new Set();
-    abandonedIdleSseTenantsByClient.set(queryClient, set);
-  }
-  set.add(tenantId);
 }
 
-export function hasTenantAbandonedIdleSse(
+export function hasQueryAbandonedRefresh(
   queryClient: QueryClient,
   tenantId: string,
 ): boolean {
-  return Boolean(
-    abandonedIdleSseTenantsByClient.get(queryClient)?.has(tenantId),
-  );
+  const cachedQuery = queryClient
+    .getQueryCache()
+    .find({ exact: true, queryKey: opsCanvasSnapshotQueryKey(tenantId) });
+  return Boolean(cachedQuery && abandonedRefreshQueries.has(cachedQuery));
 }
 
-export function consumeTenantAbandonedIdleSse(
+export function clearQueryAbandonedRefresh(
   queryClient: QueryClient,
   tenantId: string,
-): boolean {
-  const set = abandonedIdleSseTenantsByClient.get(queryClient);
-  if (!set || !set.has(tenantId)) return false;
-  set.delete(tenantId);
-  if (set.size === 0) {
-    abandonedIdleSseTenantsByClient.delete(queryClient);
+): void {
+  const cachedQuery = queryClient
+    .getQueryCache()
+    .find({ exact: true, queryKey: opsCanvasSnapshotQueryKey(tenantId) });
+  if (cachedQuery) {
+    abandonedRefreshQueries.delete(cachedQuery);
   }
-  return true;
 }
 
 /**

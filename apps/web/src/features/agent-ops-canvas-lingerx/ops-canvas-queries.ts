@@ -31,10 +31,8 @@ import {
   sanitizeDetailReason,
 } from "./ops-canvas-model";
 import {
-  consumeTenantAbandonedIdleSse,
   getOpsCanvasTenantSyncStore,
-  hasTenantAbandonedIdleSse,
-  markTenantAbandonedIdleSse,
+  hasQueryAbandonedRefresh,
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
   peekOpsCanvasTenantSyncStore,
@@ -51,10 +49,6 @@ import type {
 } from "./ops-canvas-types";
 
 const OPS_CANVAS_SSE_COALESCE_MS = 250;
-// R10-02: Tight burst window for positively pairing 1:1 `work_item.changed`
-// room events with their companion `ops-canvas` resource invalidation.
-const OPS_CANVAS_COMPANION_BURST_WINDOW_MS = 150;
-const OPS_CANVAS_MAX_COMPANION_TOKENS = 4;
 
 type TeamHubRuntimeValue = NonNullable<
   ReturnType<typeof useOptionalTeamHubRuntime>
@@ -73,11 +67,6 @@ interface TenantSseController {
   >;
   debounceTimer: number | undefined;
   pendingDebouncedCategory: "layout-critical" | "status-only" | null;
-  pendingIdleGenuineSeq: number | null;
-  pendingIdleCompanionSeq: number | null;
-  pendingWorkItemCompanionTokens: number;
-  lastWorkItemChangedAtMs: number;
-  lastStandaloneOpsCanvasSignal: { seq: number; atMs: number } | null;
 }
 
 // R10-01: Per-(QueryClient, tenantId) ref-counted SSE controller so unmounting
@@ -101,12 +90,7 @@ function getOrCreateTenantSseController(
   if (!controller) {
     controller = {
       debounceTimer: undefined,
-      lastStandaloneOpsCanvasSignal: null,
-      lastWorkItemChangedAtMs: 0,
       pendingDebouncedCategory: null,
-      pendingIdleCompanionSeq: null,
-      pendingIdleGenuineSeq: null,
-      pendingWorkItemCompanionTokens: 0,
       runtimeSubscriptions: new Map(),
       subscribers: new Map(),
     };
@@ -151,31 +135,13 @@ function releaseIdleSseControllerDemand(
     controller.debounceTimer = undefined;
   }
   controller.pendingDebouncedCategory = null;
-  const abandonedGenuineSeq = controller.pendingIdleGenuineSeq;
-  const abandonedCompanionSeq = controller.pendingIdleCompanionSeq;
-  controller.pendingIdleGenuineSeq = null;
-  controller.pendingIdleCompanionSeq = null;
-  controller.lastStandaloneOpsCanvasSignal = null;
-  controller.pendingWorkItemCompanionTokens = 0;
-
-  if (abandonedGenuineSeq === null && abandonedCompanionSeq === null) {
-    return;
-  }
-  const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
-  let releasedAny = false;
-  if (abandonedGenuineSeq !== null) {
-    if (store?.releaseAbandonedIdleSseResync(abandonedGenuineSeq)) {
-      releasedAny = true;
-    }
-  }
-  if (abandonedCompanionSeq !== null) {
-    if (store?.releaseAbandonedIdleCompanionResync(abandonedCompanionSeq)) {
-      releasedAny = true;
-    }
-  }
-  if (releasedAny) {
-    markTenantAbandonedIdleSse(queryClient, tenantId);
-  }
+  // R11-04 & R11-05: Release ALL idle-only pending/failed resync demand when
+  // the last visible subscriber unmounts and zero local edits exist, while
+  // marking any warm cached Query in `abandonedRefreshQueries`.
+  peekOpsCanvasTenantSyncStore(
+    queryClient,
+    tenantId,
+  )?.releaseAbandonedIdleResyncOnLastUnmount();
 }
 
 function handleTenantSseSignal(
@@ -186,86 +152,14 @@ function handleTenantSseSignal(
 ): void {
   if (!hasAnyVisibleSseSubscriber(controller)) return;
 
-  const now = Date.now();
-  const isWorkItemChanged =
-    signal.type === "room.event" &&
-    signal.event.event_type === "work_item.changed";
-
-  if (isWorkItemChanged) {
-    // R10-02: Support reverse-order synchronous burst (`ops-canvas` arrived
-    // immediately before its paired `work_item.changed`): ONLY consume this
-    // event via reverse reclassification if that unserviced standalone signal
-    // was actually reclassified (non-null); otherwise always credit a companion
-    // token for the imminent companion `ops-canvas` invalidation!
-    let pairedReverse = false;
-    const recentStandalone = controller.lastStandaloneOpsCanvasSignal;
-    if (recentStandalone && now - recentStandalone.atMs <= 20) {
-      controller.lastStandaloneOpsCanvasSignal = null;
-      const reclassifiedCompanionSeq = peekOpsCanvasTenantSyncStore(
-        queryClient,
-        tenantId,
-      )?.reclassifyRecentResyncAsCompanion(recentStandalone.seq);
-      if (
-        reclassifiedCompanionSeq !== null &&
-        reclassifiedCompanionSeq !== undefined
-      ) {
-        pairedReverse = true;
-        if (controller.pendingIdleGenuineSeq === recentStandalone.seq) {
-          controller.pendingIdleGenuineSeq = null;
-          controller.pendingIdleCompanionSeq = reclassifiedCompanionSeq;
-        }
-      }
-    }
-    if (!pairedReverse) {
-      if (
-        now - controller.lastWorkItemChangedAtMs >
-        OPS_CANVAS_COMPANION_BURST_WINDOW_MS
-      ) {
-        controller.pendingWorkItemCompanionTokens = 0;
-      }
-      controller.pendingWorkItemCompanionTokens = Math.min(
-        OPS_CANVAS_MAX_COMPANION_TOKENS,
-        controller.pendingWorkItemCompanionTokens + 1,
-      );
-      controller.lastWorkItemChangedAtMs = now;
-    }
-  }
-
   const category = classifyOpsCanvasSignal(signal, tenantId);
   if (category === "none") return;
 
   if (category === "layout-critical") {
     const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-    const isOpsCanvasResource =
-      signal.type === "resource.invalidated" &&
-      signal.hint.resource === "ops-canvas";
-    const isPairedCompanion =
-      isOpsCanvasResource &&
-      controller.pendingWorkItemCompanionTokens > 0 &&
-      now - controller.lastWorkItemChangedAtMs <=
-        OPS_CANVAS_COMPANION_BURST_WINDOW_MS;
-
-    if (isPairedCompanion) {
-      controller.pendingWorkItemCompanionTokens -= 1;
-      controller.lastStandaloneOpsCanvasSignal = null;
-      if (store.isQueueBusy()) {
-        store.markPendingCompanionResync();
-        return;
-      }
-      controller.pendingIdleCompanionSeq = store.markPendingCompanionResync();
-    } else {
-      if (store.isQueueBusy()) {
-        const seq = store.markPendingResync();
-        controller.lastStandaloneOpsCanvasSignal = isOpsCanvasResource
-          ? { atMs: now, seq }
-          : null;
-        return;
-      }
-      const seq = store.markIdleSsePendingResync();
-      controller.pendingIdleGenuineSeq = seq;
-      controller.lastStandaloneOpsCanvasSignal = isOpsCanvasResource
-        ? { atMs: now, seq }
-        : null;
+    store.markPendingResync();
+    if (store.isQueueBusy()) {
+      return;
     }
     controller.pendingDebouncedCategory = "layout-critical";
   } else if (controller.pendingDebouncedCategory !== "layout-critical") {
@@ -278,27 +172,18 @@ function handleTenantSseSignal(
   controller.debounceTimer = window.setTimeout(() => {
     controller.debounceTimer = undefined;
     const debouncedCategory = controller.pendingDebouncedCategory;
-    const armedGenuineSeq = controller.pendingIdleGenuineSeq;
-    const armedCompanionSeq = controller.pendingIdleCompanionSeq;
     controller.pendingDebouncedCategory = null;
-    controller.pendingIdleGenuineSeq = null;
-    controller.pendingIdleCompanionSeq = null;
     if (!hasAnyVisibleSseSubscriber(controller)) return;
 
     const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
     if (store?.isQueueBusy()) {
-      if (
-        debouncedCategory === "status-only" &&
-        armedGenuineSeq === null &&
-        armedCompanionSeq === null
-      ) {
+      if (debouncedCategory === "status-only") {
         store.markPendingNonLayoutRefresh();
       }
       return;
     }
     if (
       debouncedCategory === "layout-critical" &&
-      (armedGenuineSeq !== null || armedCompanionSeq !== null) &&
       store &&
       !store.hasPendingResync()
     ) {
@@ -313,9 +198,10 @@ function handleTenantSseSignal(
 
 export { opsCanvasSnapshotQueryKey };
 
-// Pillar 4 (R8-06): Explicitly separate layout/topology-critical signals from
-// non-layout status signals so continuous `work_item.changed` ticks never arm
-// layout resync or starve queued layout PUT persistence.
+// Pillar 4 (R8-06) & R11-03/R11-07: Explicitly separate layout/topology-critical
+// signals from server-tagged status-only signals (`scope: "status"` or
+// `id: "${tenantId}:status"`). Missing, null, or unknown scope ALWAYS
+// conservatively defaults to `"layout-critical"` for full backward compatibility.
 const OPS_CANVAS_LAYOUT_CRITICAL_RESOURCES = new Set<string>([
   "ops-canvas",
   "room",
@@ -332,6 +218,17 @@ const OPS_CANVAS_STATUS_ONLY_RESOURCES = new Set<string>([
 ]);
 
 type OpsCanvasSignalCategory = "none" | "layout-critical" | "status-only";
+
+function isExplicitStatusScopedOpsCanvasHint(
+  hint: Extract<TeamHubEventSignal, { type: "resource.invalidated" }>["hint"],
+  tenantId: string,
+): boolean {
+  const explicitScope = (hint as { readonly scope?: unknown }).scope;
+  if (explicitScope !== undefined) {
+    return explicitScope === "status";
+  }
+  return hint.id === `${tenantId}:status`;
+}
 
 function classifyOpsCanvasSignal(
   signal: TeamHubEventSignal,
@@ -353,6 +250,11 @@ function classifyOpsCanvasSignal(
   }
   if (signal.hint.tenant_id && signal.hint.tenant_id !== tenantId) {
     return "none";
+  }
+  if (signal.hint.resource === "ops-canvas") {
+    return isExplicitStatusScopedOpsCanvasHint(signal.hint, tenantId)
+      ? "status-only"
+      : "layout-critical";
   }
   if (OPS_CANVAS_LAYOUT_CRITICAL_RESOURCES.has(signal.hint.resource)) {
     return "layout-critical";
@@ -414,6 +316,15 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
             signal,
           }),
         );
+        // R11-01: Never accept or release write locks from an aborted GET even
+        // when the underlying transport resolves after signal cancellation.
+        if (signal?.aborted) {
+          return (
+            queryClient.getQueryData<OpsCanvasSnapshotResponse>(
+              opsCanvasSnapshotQueryKey(tenantId),
+            ) ?? normalizeOpsCanvasSnapshot(raw)
+          );
+        }
         return store.ingestAuthoritativeSnapshot(raw, fetchTokens);
       } catch (err) {
         store.failAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch, {
@@ -421,7 +332,7 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
         });
         throw err;
       } finally {
-        store.endAuthoritativeSnapshotFetch();
+        store.endAuthoritativeSnapshotFetch(fetchTokens.fetchEpoch);
       }
     },
     queryKey: opsCanvasSnapshotQueryKey(tenantId),
@@ -438,26 +349,27 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
   const visibleRef = useRef(visible);
   const wasHiddenRef = useRef(!visible);
 
-  // R10-01: Synchronously arm write-queue protection on warm remount BEFORE
-  // paint or user pointer events if an earlier last-subscriber unmount left
-  // a stale invalidated cache awaiting its replacement GET.
+  // R10-01 & R11-02: Synchronously arm write-queue protection on warm remount
+  // BEFORE paint or user pointer events whenever the cached Query requires a
+  // replacement full-GET (tracked in Query-lifetime `abandonedRefreshQueries`
+  // independent of TanStack's `isInvalidated` flag!).
   useLayoutEffect(() => {
     if (!enabled || !runtime) return;
-    if (!hasTenantAbandonedIdleSse(queryClient, tenantId)) return;
     const key = opsCanvasSnapshotQueryKey(tenantId);
     const cachedQuery = queryClient
       .getQueryCache()
       .find({ exact: true, queryKey: key });
-    consumeTenantAbandonedIdleSse(queryClient, tenantId);
-    if (
-      cachedQuery &&
-      cachedQuery.state.data !== undefined &&
-      cachedQuery.state.isInvalidated
-    ) {
-      const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-      const armedSeq = store.armStaleCacheRefetchLock();
-      const controller = getOrCreateTenantSseController(queryClient, tenantId);
-      controller.pendingIdleGenuineSeq = armedSeq;
+    if (!cachedQuery || cachedQuery.state.data === undefined) return;
+    const hasAbandonedMarker = hasQueryAbandonedRefresh(queryClient, tenantId);
+    if (!hasAbandonedMarker && !cachedQuery.state.isInvalidated) return;
+    const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
+    store.armStaleCacheRefetchLock();
+    if (hasAbandonedMarker && !cachedQuery.state.isInvalidated) {
+      void queryClient.invalidateQueries({
+        exact: true,
+        queryKey: key,
+        refetchType: "none",
+      });
     }
   }, [enabled, queryClient, runtime, tenantId]);
 
@@ -471,21 +383,29 @@ export function useOpsCanvasSnapshot(tenantId: string, visible: boolean) {
       visible: visibleRef.current,
     });
 
-    // R10-01 (<StrictMode> parity): Also re-consume abandoned idle-SSE marker
-    // on effect re-attach after StrictMode's synthetic mount->cleanup->remount.
-    if (hasTenantAbandonedIdleSse(queryClient, tenantId)) {
-      const key = opsCanvasSnapshotQueryKey(tenantId);
-      const cachedQuery = queryClient
-        .getQueryCache()
-        .find({ exact: true, queryKey: key });
-      consumeTenantAbandonedIdleSse(queryClient, tenantId);
-      if (
-        cachedQuery &&
-        cachedQuery.state.data !== undefined &&
-        cachedQuery.state.isInvalidated
-      ) {
+    // R10-01, R11-01 & R11-02 (<StrictMode> & partial setQueryData parity):
+    // Re-arm write lock on effect attach and explicitly trigger an active
+    // replacement full-GET if a manual partial setQueryData cleared
+    // `isInvalidated` while unmounted so TanStack didn't auto-refetch on mount.
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const cachedQuery = queryClient
+      .getQueryCache()
+      .find({ exact: true, queryKey: key });
+    if (cachedQuery && cachedQuery.state.data !== undefined) {
+      const hasAbandonedMarker = hasQueryAbandonedRefresh(
+        queryClient,
+        tenantId,
+      );
+      if (hasAbandonedMarker || cachedQuery.state.isInvalidated) {
         const store = getOpsCanvasTenantSyncStore(queryClient, tenantId);
-        controller.pendingIdleGenuineSeq = store.armStaleCacheRefetchLock();
+        store.armStaleCacheRefetchLock();
+        if (hasAbandonedMarker && cachedQuery.state.fetchStatus === "idle") {
+          void queryClient.invalidateQueries({
+            exact: true,
+            queryKey: key,
+            refetchType: "active",
+          });
+        }
       }
     }
 

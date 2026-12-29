@@ -138,10 +138,50 @@ func (a *App) runOpsCanvasRoutineNow(
 	return err
 }
 
+type opsCanvasInvalidationScope string
+
+const (
+	opsCanvasInvalidationScopeLayout opsCanvasInvalidationScope = "layout"
+	opsCanvasInvalidationScopeStatus opsCanvasInvalidationScope = "status"
+)
+
+type opsCanvasInvalidationScopeContextKey struct{}
+
+const opsCanvasStatusHintSuffix = ":status"
+const opsCanvasMaxNotificationFieldBytes = 512
+
+func withOpsCanvasInvalidationScope(ctx context.Context, scope opsCanvasInvalidationScope) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, opsCanvasInvalidationScopeContextKey{}, scope)
+}
+
+func opsCanvasInvalidationScopeFromContext(ctx context.Context) opsCanvasInvalidationScope {
+	if ctx == nil {
+		return opsCanvasInvalidationScopeLayout
+	}
+	if scope, ok := ctx.Value(opsCanvasInvalidationScopeContextKey{}).(opsCanvasInvalidationScope); ok && scope == opsCanvasInvalidationScopeStatus {
+		return opsCanvasInvalidationScopeStatus
+	}
+	return opsCanvasInvalidationScopeLayout
+}
+
+func opsCanvasInvalidationResourceID(tenantID string, scope opsCanvasInvalidationScope) string {
+	if scope == opsCanvasInvalidationScopeStatus {
+		scoped := tenantID + opsCanvasStatusHintSuffix
+		if len(scoped) <= opsCanvasMaxNotificationFieldBytes {
+			return scoped
+		}
+	}
+	return tenantID
+}
+
 func (a *App) publishOpsCanvasInvalidation(ctx context.Context, tenantID string) {
 	if a == nil || strings.TrimSpace(tenantID) == "" {
 		return
 	}
+	resourceID := opsCanvasInvalidationResourceID(tenantID, opsCanvasInvalidationScopeFromContext(ctx))
 	// Prefer PostgreSQL NOTIFY when the realtime listener is active so multi-replica
 	// TeamHub instances broadcast uniformly; fall back to direct in-process Broker
 	// publish when running without a database listener (or in unit tests).
@@ -149,7 +189,7 @@ func (a *App) publishOpsCanvasInvalidation(ctx context.Context, tenantID string)
 		if err := realtime.Invalidate(ctx, a.queries, realtime.Invalidation{
 			TenantID: tenantID,
 			Resource: realtime.InvalidateOpsCanvas,
-			ID:       tenantID,
+			ID:       resourceID,
 		}); err == nil {
 			return
 		}
@@ -158,7 +198,7 @@ func (a *App) publishOpsCanvasInvalidation(ctx context.Context, tenantID string)
 		a.broker.Publish(realtime.Event{
 			Topic:      realtime.TenantTopic(tenantID),
 			Kind:       realtime.InvalidationKindPrefix + realtime.InvalidateOpsCanvas,
-			ResourceID: tenantID,
+			ResourceID: resourceID,
 		})
 	}
 }
@@ -167,28 +207,55 @@ func (a *App) onOpsCanvasAgentWorkSettled(ctx context.Context, tenantID, agentAc
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	return a.opsCanvas.OnAgentWorkSettled(ctx, tenantID, agentActorID)
+	return a.opsCanvas.OnAgentWorkSettled(
+		withOpsCanvasInvalidationScope(ctx, opsCanvasInvalidationScopeStatus),
+		tenantID,
+		agentActorID,
+	)
 }
 
 func (a *App) onOpsCanvasWorkItemSettled(ctx context.Context, tenantID, workItemID, state, resolution string, archived bool) error {
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	return a.opsCanvas.OnWorkItemSettled(ctx, tenantID, workItemID, state, resolution, archived)
+	scope := opsCanvasInvalidationScopeStatus
+	if archived {
+		scope = opsCanvasInvalidationScopeLayout
+	}
+	return a.opsCanvas.OnWorkItemSettled(
+		withOpsCanvasInvalidationScope(ctx, scope),
+		tenantID,
+		workItemID,
+		state,
+		resolution,
+		archived,
+	)
 }
 
 func (a *App) onOpsCanvasTaskSettled(ctx context.Context, tenantID, taskID, workItemState, resolution string) error {
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	return a.opsCanvas.OnWorkItemSettled(ctx, tenantID, taskID, workItemState, resolution, false)
+	return a.opsCanvas.OnWorkItemSettled(
+		withOpsCanvasInvalidationScope(ctx, opsCanvasInvalidationScopeStatus),
+		tenantID,
+		taskID,
+		workItemState,
+		resolution,
+		false,
+	)
 }
 
 func (a *App) onOpsCanvasRoutineRunSettled(ctx context.Context, tenantID, routineID, status string) error {
 	if a == nil || a.opsCanvas == nil {
 		return nil
 	}
-	return a.opsCanvas.OnRoutineRunSettled(ctx, tenantID, routineID, status)
+	return a.opsCanvas.OnRoutineRunSettled(
+		withOpsCanvasInvalidationScope(ctx, opsCanvasInvalidationScopeStatus),
+		tenantID,
+		routineID,
+		status,
+	)
 }
 
 func (a *App) onOpsCanvasDecisionSettled(ctx context.Context, event typedcard.DecisionSettledEvent) error {
@@ -196,7 +263,7 @@ func (a *App) onOpsCanvasDecisionSettled(ctx context.Context, event typedcard.De
 		return nil
 	}
 	return a.opsCanvas.OnDecisionSettled(
-		ctx,
+		withOpsCanvasInvalidationScope(ctx, opsCanvasInvalidationScopeStatus),
 		event.TenantID,
 		event.DecisionID,
 		event.RoomID,
