@@ -75,6 +75,7 @@ func TestWindowsACLLeaseQueryShortName(t *testing.T) {
 }
 
 func TestWindowsACLLeaseQueryPendingJournalPaths(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	canonical := filepath.Join(root, "Canonical")
 	alias := filepath.Join(root, "OtherName")
@@ -101,6 +102,7 @@ func TestWindowsACLLeaseQueryPendingJournalPaths(t *testing.T) {
 }
 
 func TestHasActiveWindowsACLLeaseOverlapAndRelease(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	cliDir := filepath.Join(root, ".teamhub", "cli")
 	if err := os.MkdirAll(cliDir, 0o700); err != nil {
@@ -143,6 +145,7 @@ func TestHasActiveWindowsACLLeaseOverlapAndRelease(t *testing.T) {
 }
 
 func TestWithWindowsACLLeaseExclusionHonorsTrackedBlockersAndSerializes(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	cliDir := filepath.Join(root, ".teamhub", "cli")
 	if err := os.MkdirAll(cliDir, 0o700); err != nil {
@@ -251,31 +254,49 @@ func TestWithWindowsACLLeaseExclusionHonorsTrackedBlockersAndSerializes(t *testi
 	// a concurrent SealReadOnlyPath must serialize behind fn rather than racing.
 	entered := make(chan struct{})
 	releaseFn := make(chan struct{})
+	exclusionDone := make(chan struct{})
 	sealDone := make(chan error, 1)
+	var (
+		exSkipped bool
+		exErr     error
+	)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		sk, exErr := WithWindowsACLLeaseExclusion(cliDir, func() error {
+		defer close(exclusionDone)
+		exSkipped, exErr = WithWindowsACLLeaseExclusion(cliDir, func() error {
 			close(entered)
 			<-releaseFn
 			return nil
 		})
-		if exErr != nil || sk {
-			t.Errorf("expected uncontested exclusion to run fn, got skipped=%v err=%v", sk, exErr)
-		}
 	}()
-	<-entered
+	enterTimer := time.NewTimer(2 * time.Second)
+	defer enterTimer.Stop()
+	select {
+	case <-entered:
+	case <-exclusionDone:
+		wg.Wait()
+		t.Fatalf("expected uncontested exclusion to run fn, got skipped=%v err=%v", exSkipped, exErr)
+	case <-enterTimer.C:
+		close(releaseFn)
+		t.Fatal("timed out waiting for WithWindowsACLLeaseExclusion to enter fn")
+	}
 	go func() {
 		sealDone <- SealReadOnlyPath(cliDir)
 	}()
 	select {
 	case err := <-sealDone:
+		close(releaseFn)
+		wg.Wait()
 		t.Fatalf("SealReadOnlyPath completed while WithWindowsACLLeaseExclusion held exclusion: %v", err)
 	case <-time.After(40 * time.Millisecond):
 	}
 	close(releaseFn)
 	wg.Wait()
+	if exErr != nil || exSkipped {
+		t.Fatalf("expected uncontested exclusion to run fn, got skipped=%v err=%v", exSkipped, exErr)
+	}
 	select {
 	case err := <-sealDone:
 		if err != nil {

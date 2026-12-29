@@ -152,7 +152,11 @@ func TestWindowsLegacyACLRepairPreservesPersistentJournalSeals(t *testing.T) {
 		if after := testDACLString(t, cliDir); after != before {
 			t.Fatalf("persistent journal seal was overwritten: before=%s after=%s", before, after)
 		}
-		if _, writeErr := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0); !errors.Is(writeErr, os.ErrPermission) {
+		f, writeErr := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0)
+		if f != nil {
+			_ = f.Close()
+		}
+		if !errors.Is(writeErr, os.ErrPermission) {
 			t.Fatalf("expected preserved FRFX seal to keep config.json non-writable, got err=%v", writeErr)
 		}
 	}
