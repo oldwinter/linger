@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -986,6 +987,7 @@ func TestProbeOMLXHealthLoopbackClassification(t *testing.T) {
 
 func TestResolveOMLXBinaryPathSkipsNonExecutableShadowing(t *testing.T) {
 	t.Run("windows_same_dir_exe_over_shim", func(t *testing.T) {
+		t.Setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
 		winPathDir := t.TempDir()
 		winShim := filepath.Join(winPathDir, "omlx")
 		winExe := filepath.Join(winPathDir, "omlx.exe")
@@ -1001,6 +1003,7 @@ func TestResolveOMLXBinaryPathSkipsNonExecutableShadowing(t *testing.T) {
 	})
 
 	t.Run("windows_later_dir_runnable_ext_over_earlier_bare_shim", func(t *testing.T) {
+		t.Setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
 		winDirA := t.TempDir()
 		winDirB := t.TempDir()
 		if err := os.WriteFile(filepath.Join(winDirA, "omlx"), []byte("#!/bin/sh\n"), 0o644); err != nil {
@@ -1385,23 +1388,33 @@ func TestDiscoverOrCreateOMLXBackendWrappedAndWindowsTimeoutsRetry(t *testing.T)
 
 func TestProbeOMLXAttachLoopbackTinyWindowRetryAndDeadlineCap(t *testing.T) {
 	for _, tc := range []struct {
-		budget time.Duration
-		runs   int
+		budget    time.Duration
+		wantSleep time.Duration
 	}{
-		{budget: 1 * time.Millisecond, runs: 40},
-		{budget: 5 * time.Millisecond, runs: 40},
-		{budget: 50 * time.Millisecond, runs: 10},
-		{budget: 100 * time.Millisecond, runs: 10},
-		{budget: 200 * time.Millisecond, runs: 10},
+		{budget: 1 * time.Millisecond, wantSleep: 0},
+		{budget: 2 * time.Millisecond, wantSleep: 0},
+		{budget: 3 * time.Millisecond, wantSleep: 0},
+		{budget: 4 * time.Millisecond, wantSleep: 0},
+		{budget: 5 * time.Millisecond, wantSleep: 0},
+		{budget: 35 * time.Millisecond, wantSleep: 0},
+		{budget: 36 * time.Millisecond, wantSleep: 2 * time.Millisecond},
+		{budget: 50 * time.Millisecond, wantSleep: 50 * time.Millisecond / 18},
+		{budget: 100 * time.Millisecond, wantSleep: 100 * time.Millisecond / 18},
+		{budget: 200 * time.Millisecond, wantSleep: 200 * time.Millisecond / 18},
 	} {
 		t.Run("configured_budget_"+tc.budget.String(), func(t *testing.T) {
-			wantSpan := tc.budget - (tc.budget / 3)
-			for i := 0; i < tc.runs; i++ {
+			synctest.Test(t, func(t *testing.T) {
+				wantSpan := tc.budget - (tc.budget / 3)
+				start := time.Now()
 				var attemptDeadlines [2]time.Time
+				var attemptStarts [2]time.Time
 				rt := &scriptedOMLXRoundTripper{
 					fn: func(attempt int, req *http.Request) (*http.Response, error) {
-						if dl, ok := req.Context().Deadline(); ok && attempt >= 1 && attempt <= 2 {
-							attemptDeadlines[attempt-1] = dl
+						if attempt >= 1 && attempt <= 2 {
+							attemptStarts[attempt-1] = time.Now()
+							if dl, ok := req.Context().Deadline(); ok {
+								attemptDeadlines[attempt-1] = dl
+							}
 						}
 						if attempt == 1 {
 							return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"busy"}`), nil
@@ -1411,20 +1424,26 @@ func TestProbeOMLXAttachLoopbackTinyWindowRetryAndDeadlineCap(t *testing.T) {
 				}
 				outcome, attempts := probeOMLXAttachLoopback(context.Background(), "http://127.0.0.1:18451", tc.budget, &http.Client{Transport: rt})
 				if outcome.status != OMLXProbeHealthy || attempts != 2 {
-					t.Fatalf("run %d (%s): outcome=%+v attempts=%d, want healthy in 2 attempts", i, tc.budget, outcome, attempts)
+					t.Fatalf("(%s): outcome=%+v attempts=%d, want healthy in 2 attempts", tc.budget, outcome, attempts)
 				}
 				for idx, dl := range attemptDeadlines {
 					if dl.IsZero() {
-						t.Fatalf("run %d: missing deadline on attempt %d", i, idx+1)
+						t.Fatalf("missing deadline on attempt %d", idx+1)
 					}
 				}
 				if gotSpan := attemptDeadlines[1].Sub(attemptDeadlines[0]); gotSpan != wantSpan {
-					t.Fatalf("run %d (%s): attempt deadline span = %s, want exact %s", i, tc.budget, gotSpan, wantSpan)
+					t.Fatalf("(%s): attempt deadline span = %s, want exact %s", tc.budget, gotSpan, wantSpan)
 				}
-			}
+				if gotCap := attemptDeadlines[1].Sub(start); gotCap != tc.budget {
+					t.Fatalf("(%s): attempt 2 deadline offset = %s, want exact %s", tc.budget, gotCap, tc.budget)
+				}
+				if gotSleep := attemptStarts[1].Sub(attemptStarts[0]); gotSleep != tc.wantSleep {
+					t.Fatalf("(%s): retry backoff sleep = %s, want %s", tc.budget, gotSleep, tc.wantSleep)
+				}
+			})
 		})
 		t.Run("parent_deadline_"+tc.budget.String(), func(t *testing.T) {
-			for i := 0; i < tc.runs; i++ {
+			synctest.Test(t, func(t *testing.T) {
 				var attemptDeadlines [2]time.Time
 				rt := &scriptedOMLXRoundTripper{
 					fn: func(attempt int, req *http.Request) (*http.Response, error) {
@@ -1438,21 +1457,500 @@ func TestProbeOMLXAttachLoopbackTinyWindowRetryAndDeadlineCap(t *testing.T) {
 					},
 				}
 				parentCtx, cancel := context.WithTimeout(context.Background(), tc.budget)
+				defer cancel()
 				parentDeadline, _ := parentCtx.Deadline()
-				outcome, attempts := probeOMLXAttachLoopback(parentCtx, "http://127.0.0.1:18451", tc.budget, &http.Client{Transport: rt})
-				cancel()
+				outcome, attempts := probeOMLXAttachLoopback(parentCtx, "http://127.0.0.1:18451", 0, &http.Client{Transport: rt})
 				if outcome.status != OMLXProbeHealthy || attempts != 2 {
-					t.Fatalf("run %d (%s): outcome=%+v attempts=%d, want healthy in 2 attempts", i, tc.budget, outcome, attempts)
+					t.Fatalf("(%s): outcome=%+v attempts=%d, want healthy in 2 attempts", tc.budget, outcome, attempts)
 				}
 				for idx, dl := range attemptDeadlines {
 					if dl.IsZero() {
-						t.Fatalf("run %d: missing deadline on attempt %d", i, idx+1)
+						t.Fatalf("missing deadline on attempt %d", idx+1)
 					}
 					if dl.After(parentDeadline) {
-						t.Fatalf("run %d: attempt %d deadline %v exceeded probe cap %v by %s", i, idx+1, dl, parentDeadline, dl.Sub(parentDeadline))
+						t.Fatalf("attempt %d deadline %v exceeded probe cap %v by %s", idx+1, dl, parentDeadline, dl.Sub(parentDeadline))
+					}
+				}
+			})
+		})
+	}
+
+	t.Run("real_clock_1ms_safe_expiration_and_deadline_cap", func(t *testing.T) {
+		const budget = 1 * time.Millisecond
+		for i := 0; i < 20; i++ {
+			var mu sync.Mutex
+			var observedDeadlines []time.Time
+			var secondServedAt time.Time
+			rt := &scriptedOMLXRoundTripper{
+				fn: func(attempt int, req *http.Request) (*http.Response, error) {
+					if dl, ok := req.Context().Deadline(); ok {
+						mu.Lock()
+						observedDeadlines = append(observedDeadlines, dl)
+						mu.Unlock()
+					}
+					if attempt == 1 {
+						return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "application/json", `{"error":"busy"}`), nil
+					}
+					mu.Lock()
+					secondServedAt = time.Now()
+					mu.Unlock()
+					return makeOMLXHTTPResponse(req, http.StatusOK, "application/json", `{"status":"ok"}`), nil
+				},
+			}
+			parentCtx, cancel := context.WithTimeout(context.Background(), budget)
+			parentDeadline, _ := parentCtx.Deadline()
+			outcome, attempts := probeOMLXAttachLoopback(parentCtx, "http://127.0.0.1:18451", budget, &http.Client{Transport: rt})
+			cancel()
+			if attempts < 0 || attempts > 2 {
+				t.Fatalf("run %d: unexpected attempts=%d", i, attempts)
+			}
+			mu.Lock()
+			dls := append([]time.Time(nil), observedDeadlines...)
+			served := secondServedAt
+			mu.Unlock()
+			for idx, dl := range dls {
+				if dl.After(parentDeadline) {
+					t.Fatalf("run %d: attempt %d deadline %v exceeded parentDeadline %v", i, idx+1, dl, parentDeadline)
+				}
+			}
+			switch outcome.status {
+			case OMLXProbeHealthy:
+				if attempts != 2 || !served.Before(parentDeadline) {
+					t.Fatalf("run %d: healthy outcome accepted outside budget (attempts=%d served=%v deadline=%v)", i, attempts, served, parentDeadline)
+				}
+			case OMLXProbeCanceled, OMLXProbeTimeout, OMLXProbeBusyStatus:
+			default:
+				t.Fatalf("run %d: unexpected real-clock 1ms outcome=%+v attempts=%d", i, outcome, attempts)
+			}
+		}
+	})
+}
+
+type delayedEOFBody struct {
+	ctx     context.Context
+	payload string
+	done    bool
+}
+
+func (b *delayedEOFBody) Read(p []byte) (int, error) {
+	if b.done {
+		return 0, io.EOF
+	}
+	<-b.ctx.Done()
+	b.done = true
+	n := copy(p, b.payload)
+	return n, io.EOF
+}
+
+func (b *delayedEOFBody) Close() error {
+	return nil
+}
+
+func TestDiscoverOrCreateOMLXBackendR2RegressionSuite(t *testing.T) {
+	t.Run("p2_1_long_html_comments_truncated_preambles_fragments_and_xhtml_rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "comment_exceeds_sample_window",
+				body: "<!--" + strings.Repeat("A", 4096) + "--><!doctype html><title>Local</title>",
+			},
+			{
+				name: "comment_ends_at_exact_cap_before_doctype",
+				body: "<!--" + strings.Repeat("A", 4089) + "--><!doctype html><title>Local</title>",
+			},
+			{
+				name: "comment_ends_with_single_angle_bracket_at_cap",
+				body: "<!--" + strings.Repeat("A", 4088) + "--><!doctype html><title>Local</title>",
+			},
+			{
+				name: "comment_ends_with_partial_doctype_at_cap_4084",
+				body: "<!--" + strings.Repeat("A", 4084) + "--><!doctype html><title>Local</title>",
+			},
+			{
+				name: "comment_ends_with_doctype_whitespace_partial_html_token",
+				body: "<!--" + strings.Repeat("A", 4077) + "--><!doctype html><title>Local</title>",
+			},
+			{
+				name: "comment_ends_with_partial_bom_at_cap",
+				body: "<!--" + strings.Repeat("A", 4087) + "-->\xef\xbb\xbf<!doctype html><title>Local</title>",
+			},
+			{
+				name: "whitespace_exceeds_sample_window_before_doctype",
+				body: strings.Repeat(" ", 4096) + "<!doctype html><title>Local</title>",
+			},
+			{
+				name: "abrupt_empty_comment_before_doctype_and_later_comment",
+				body: "<!--><!doctype html><!-- trailing -->ok",
+			},
+			{
+				name: "bang_closed_comment_before_doctype_and_later_comment",
+				body: "<!-- header --!><!doctype html><!-- trailing -->ok",
+			},
+			{
+				name: "comment_followed_by_head_without_html_tag",
+				body: "<!-- main --><head><title>Local server</title></head><body>App</body>",
+			},
+			{
+				name: "body_fragment_without_doctype_or_html",
+				body: "<body><h1>Local server</h1></body>",
+			},
+			{
+				name: "xml_declaration_followed_by_xhtml_plain_text",
+				body: `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Local</title></head><body>App</body></html>`,
+			},
+			{
+				name: "xml_declaration_followed_by_xhtml_root_without_doctype",
+				body: `<?xml version="1.0" encoding="utf-8"?>` + "\n" + `<html xmlns="http://www.w3.org/1999/xhtml"><body>App</body></html>`,
+			},
+			{
+				name: "xml_declaration_followed_by_namespaced_xhtml_root",
+				body: `<?xml version="1.0" encoding="utf-8"?><xhtml:html xmlns:xhtml="http://www.w3.org/1999/xhtml"><xhtml:body>App</xhtml:body></xhtml:html>`,
+			},
+			{
+				name: "unclosed_xml_declaration_exceeds_sample_window",
+				body: `<?xml version="1.0" ` + strings.Repeat(" ", 4096) + `?><html xmlns="http://www.w3.org/1999/xhtml"></html>`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/plain")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				parsed, err := url.Parse(srv.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				port, err := strconv.Atoi(parsed.Port())
+				if err != nil {
+					t.Fatal(err)
+				}
+				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+				settingsRaw, err := json.Marshal(map[string]any{
+					"server": map[string]any{"host": "127.0.0.1", "port": port},
+					"auth":   map[string]any{"api_key": "sk-user-external"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(fx.settingsPath, settingsRaw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				fx.settingsRaw = settingsRaw
+
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(nil, 0, nil))
+				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+					t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+				}
+				var probeErr *OMLXAttachProbeError
+				if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeUnexpectedHTML || probeErr.Attempts != 1 {
+					t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+				}
+				if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+					t.Fatalf("expected zero backend on %s, got %+v", tc.name, res)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
+		}
+	})
+
+	t.Run("p2_2_late_healthy_response_after_deadline_rejected_and_in_budget_retry_preserved", func(t *testing.T) {
+		t.Run("transport_returns_200_after_attempt_ctx_done", func(t *testing.T) {
+			fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+			rt := &scriptedOMLXRoundTripper{
+				fn: func(attempt int, req *http.Request) (*http.Response, error) {
+					if attempt == 1 {
+						return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "text/plain", "busy"), nil
+					}
+					<-req.Context().Done()
+					return makeOMLXHTTPResponse(req, http.StatusOK, "text/plain", "ok"), nil
+				},
+			}
+			res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 5*time.Millisecond, nil))
+			if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+				t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+			}
+			var probeErr *OMLXAttachProbeError
+			if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeTimeout || probeErr.Attempts != 2 {
+				t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+			}
+			fx.assertZeroStateDirSideEffects(t)
+		})
+
+		t.Run("body_read_finishes_after_attempt_ctx_done", func(t *testing.T) {
+			fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+			rt := &scriptedOMLXRoundTripper{
+				fn: func(attempt int, req *http.Request) (*http.Response, error) {
+					if attempt == 1 {
+						return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "text/plain", "busy"), nil
+					}
+					hdr := make(http.Header)
+					hdr.Set("Content-Type", "text/plain")
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Status:     "200 OK",
+						Header:     hdr,
+						Body:       &delayedEOFBody{ctx: req.Context(), payload: "ok"},
+						Request:    req,
+					}, nil
+				},
+			}
+			res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 5*time.Millisecond, nil))
+			if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+				t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+			}
+			var probeErr *OMLXAttachProbeError
+			if !errors.As(err, &probeErr) || probeErr.Status != OMLXProbeTimeout || probeErr.Attempts != 2 {
+				t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+			}
+			fx.assertZeroStateDirSideEffects(t)
+		})
+
+		t.Run("attempt1_late_200_retries_while_total_deadline_permits", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(attempt int, req *http.Request) (*http.Response, error) {
+						if attempt == 1 {
+							<-req.Context().Done()
+							return makeOMLXHTTPResponse(req, http.StatusOK, "text/plain", "ok"), nil
+						}
+						return makeOMLXHTTPResponse(req, http.StatusOK, "text/plain", "ok"), nil
+					},
+				}
+				outcome, attempts := probeOMLXAttachLoopback(context.Background(), "http://127.0.0.1:18451", 90*time.Millisecond, &http.Client{Transport: rt})
+				if outcome.status != OMLXProbeHealthy || attempts != 2 {
+					t.Fatalf("outcome=%+v attempts=%d, want healthy on attempt 2 while total budget remains", outcome, attempts)
+				}
+			})
+		})
+
+		t.Run("attempt1_late_200_past_total_deadline_does_not_retry", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(attempt int, req *http.Request) (*http.Response, error) {
+						if attempt == 1 {
+							time.Sleep(100 * time.Millisecond)
+							return makeOMLXHTTPResponse(req, http.StatusOK, "text/plain", "ok"), nil
+						}
+						return makeOMLXHTTPResponse(req, http.StatusOK, "text/plain", "ok"), nil
+					},
+				}
+				outcome, attempts := probeOMLXAttachLoopback(context.Background(), "http://127.0.0.1:18451", 90*time.Millisecond, &http.Client{Transport: rt})
+				if outcome.status != OMLXProbeTimeout || attempts != 1 {
+					t.Fatalf("outcome=%+v attempts=%d, want timeout after 1 attempt when total deadline already elapsed", outcome, attempts)
+				}
+			})
+		})
+
+		t.Run("parent_deadline_expiry_during_late_200_reports_caller_deadline", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "sk-user-external")
+				parentCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+				defer cancel()
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(attempt int, req *http.Request) (*http.Response, error) {
+						if attempt == 1 {
+							return makeOMLXHTTPResponse(req, http.StatusServiceUnavailable, "text/plain", "busy"), nil
+						}
+						<-req.Context().Done()
+						return makeOMLXHTTPResponse(req, http.StatusOK, "text/plain", "ok"), nil
+					},
+				}
+				res, err := DiscoverOrCreateOMLXBackend(parentCtx, fx.options(rt, 90*time.Millisecond, nil))
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("err = %v, want context.DeadlineExceeded (res=%+v)", err, res)
+				}
+				if errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+					t.Fatalf("caller deadline error %v must not masquerade as ErrOMLXAttachEndpointUnavailable", err)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
+		})
+
+		t.Run("live_http_server_late_body_never_accepted", func(t *testing.T) {
+			for _, budget := range []time.Duration{3 * time.Millisecond, 5 * time.Millisecond} {
+				for trial := 0; trial < 40; trial++ {
+					var first atomic.Pointer[time.Time]
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("Content-Type", "text/plain")
+						now := time.Now()
+						if first.CompareAndSwap(nil, &now) {
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+						w.Header().Set("Content-Length", "2")
+						w.WriteHeader(http.StatusOK)
+						if flusher, ok := w.(http.Flusher); ok {
+							flusher.Flush()
+						}
+						time.Sleep(time.Until(first.Load().Add(budget)))
+						_, _ = w.Write([]byte("ok"))
+					}))
+					out, _ := probeOMLXAttachLoopback(context.Background(), srv.URL, budget, nil)
+					srv.Close()
+					if out.status == OMLXProbeHealthy {
+						t.Fatalf("budget %s trial %d: accepted a late body after absolute probe deadline", budget, trial)
 					}
 				}
 			}
 		})
-	}
+	})
+
+	t.Run("p2_3_joined_timeout_and_non_dial_or_mixed_refusal_never_fall_back_to_managed", func(t *testing.T) {
+		dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ETIMEDOUT}
+		readRefused := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNREFUSED}
+		dialRefused := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+		readReset := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+		nestedDialOverReadRefused := &net.OpError{Op: "dial", Net: "tcp", Err: readRefused}
+		for _, tc := range []struct {
+			name       string
+			err        error
+			wantStatus OMLXProbeStatus
+			wantCalls  int32
+		}{
+			{
+				name:       "dial_timeout_joined_with_read_refused",
+				err:        errors.Join(dialTimeout, readRefused),
+				wantStatus: OMLXProbeTimeout,
+				wantCalls:  2,
+			},
+			{
+				name:       "read_refused_joined_with_dial_timeout",
+				err:        errors.Join(readRefused, dialTimeout),
+				wantStatus: OMLXProbeTimeout,
+				wantCalls:  2,
+			},
+			{
+				name:       "dial_refused_joined_with_dial_timeout_mixed_outcome",
+				err:        errors.Join(dialRefused, dialTimeout),
+				wantStatus: OMLXProbeTimeout,
+				wantCalls:  2,
+			},
+			{
+				name:       "dial_refused_joined_with_read_reset_mixed_outcome",
+				err:        errors.Join(dialRefused, readReset),
+				wantStatus: OMLXProbeConnReset,
+				wantCalls:  2,
+			},
+			{
+				name:       "dial_refused_joined_with_read_refused_mixed_outcome",
+				err:        errors.Join(dialRefused, readRefused),
+				wantStatus: OMLXProbeUnexpectedResponse,
+				wantCalls:  1,
+			},
+			{
+				name:       "nested_dial_op_wrapping_read_op_refused",
+				err:        nestedDialOverReadRefused,
+				wantStatus: OMLXProbeUnexpectedResponse,
+				wantCalls:  1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newOMLXDiscoveryFixture(t, "fixture")
+				rt := &scriptedOMLXRoundTripper{
+					fn: func(_ int, req *http.Request) (*http.Response, error) {
+						assertUnauthenticatedProbeRequest(t, req)
+						return nil, tc.err
+					},
+				}
+				res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+				if !errors.Is(err, ErrOMLXAttachEndpointUnavailable) {
+					t.Fatalf("err = %v, want ErrOMLXAttachEndpointUnavailable (res=%+v)", err, res)
+				}
+				var probeErr *OMLXAttachProbeError
+				if !errors.As(err, &probeErr) || probeErr.Status != tc.wantStatus || probeErr.Attempts != int(tc.wantCalls) {
+					t.Fatalf("unexpected OMLXAttachProbeError: %+v", probeErr)
+				}
+				if got := rt.calls.Load(); got != tc.wantCalls {
+					t.Fatalf("probe calls = %d, want %d", got, tc.wantCalls)
+				}
+				if res.Mode != OMLXDiscoveryNone || res.Backend != nil {
+					t.Fatalf("expected zero backend (no managed fallback), got %+v", res)
+				}
+				fx.assertZeroStateDirSideEffects(t)
+			})
+		}
+
+		// When all joined branches are genuine dial refusals (such as dual-stack ::1 + 127.0.0.1),
+		// managed fallback remains eligible.
+		dualStackDialRefused := errors.Join(
+			&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)},
+			&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)},
+		)
+		fx := newOMLXDiscoveryFixture(t, "fixture")
+		rt := &scriptedOMLXRoundTripper{
+			fn: func(_ int, req *http.Request) (*http.Response, error) {
+				assertUnauthenticatedProbeRequest(t, req)
+				return nil, dualStackDialRefused
+			},
+		}
+		res, err := DiscoverOrCreateOMLXBackend(context.Background(), fx.options(rt, 120*time.Millisecond, nil))
+		if err != nil {
+			t.Fatalf("unexpected error when all branches are dial refusals: %v", err)
+		}
+		if res.Mode != OMLXDiscoveryManaged || res.Backend == nil || rt.calls.Load() != 1 {
+			t.Fatalf("expected managed fallback in 1 call on dual-stack dial refusal, got res=%+v calls=%d", res, rt.calls.Load())
+		}
+	})
+
+	t.Run("p3_4_windows_bare_shim_deferred_across_candidates_and_direct_wrappers", func(t *testing.T) {
+		t.Setenv("PATHEXT", ".CMD;.EXE")
+		homeDir := t.TempDir()
+		appDir := t.TempDir()
+		dirA := t.TempDir()
+		dirB := t.TempDir()
+
+		bareApp := filepath.Join(appDir, "omlx-cli")
+		if err := os.WriteFile(bareApp, []byte("#!/bin/sh\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bareWrapper := filepath.Join(homeDir, ".omlx", "bin", "omlx")
+		if err := os.MkdirAll(filepath.Dir(bareWrapper), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bareWrapper, []byte("#!/bin/sh\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		barePathCLI := filepath.Join(dirA, "omlx-cli")
+		if err := os.WriteFile(barePathCLI, []byte("#!/bin/sh\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		winExeB := filepath.Join(dirB, "omlx.exe")
+		if err := os.WriteFile(winExeB, []byte("MZ"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Bare app CLI, bare home wrapper, and bare dirA/omlx-cli must all defer to dirB/omlx.exe.
+		if got := resolveOMLXBinaryPathWithAppForOS("", homeDir, bareApp, dirA+";"+dirB, "windows"); got != winExeB {
+			t.Fatalf("resolveOMLXBinaryPathWithAppForOS(windows) = %q, want runnable %q", got, winExeB)
+		}
+		if resolved, bare := lookupOMLXCandidatesInPathForOS([]string{"omlx-cli", "omlx"}, dirA+";"+dirB, "windows"); resolved != winExeB || bare != "" {
+			t.Fatalf("lookupOMLXCandidatesInPathForOS(windows) = (%q, %q), want (%q, \"\")", resolved, bare, winExeB)
+		}
+
+		// When home wrapper has a PATHEXT companion (.cmd), it still wins over PATH.
+		wrapperCmd := bareWrapper + ".cmd"
+		if err := os.WriteFile(wrapperCmd, []byte("@echo off\r\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolveOMLXBinaryPathWithAppForOS("", homeDir, bareApp, dirA+";"+dirB, "windows"); got != wrapperCmd {
+			t.Fatalf("resolveOMLXBinaryPathWithAppForOS(windows wrapper .cmd) = %q, want %q", got, wrapperCmd)
+		}
+		if err := os.Remove(wrapperCmd); err != nil {
+			t.Fatal(err)
+		}
+
+		// When no runnable PATHEXT candidate exists anywhere, bare fallback preserves stage priority.
+		if got := resolveOMLXBinaryPathWithAppForOS("", homeDir, "", dirA, "windows"); got != bareWrapper {
+			t.Fatalf("resolveOMLXBinaryPathWithAppForOS(windows bare wrapper fallback) = %q, want %q", got, bareWrapper)
+		}
+		if got := resolveOMLXBinaryPathWithAppForOS("", "", "", dirA, "windows"); got != barePathCLI {
+			t.Fatalf("resolveOMLXBinaryPathWithAppForOS(windows bare PATH fallback) = %q, want %q", got, barePathCLI)
+		}
+	})
 }

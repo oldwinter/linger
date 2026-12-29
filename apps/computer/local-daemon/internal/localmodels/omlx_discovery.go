@@ -210,7 +210,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := omlxParentContextErr(ctx, time.Now()); err != nil {
 		return OMLXDiscoveryResult{}, err
 	}
 	env := opts.Environment
@@ -262,7 +262,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 		}
 	}
 
-	if err := ctx.Err(); err != nil {
+	if err := omlxParentContextErr(ctx, time.Now()); err != nil {
 		return OMLXDiscoveryResult{}, err
 	}
 
@@ -292,7 +292,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 				outcome, attempts := probeOMLXAttachLoopback(ctx, candidateURL, opts.ProbeTimeout, opts.HTTPClient)
 				switch outcome.status {
 				case OMLXProbeHealthy:
-					if err := ctx.Err(); err != nil {
+					if err := omlxParentContextErr(ctx, time.Now()); err != nil {
 						return OMLXDiscoveryResult{}, err
 					}
 					apiKey := explicitKey
@@ -327,7 +327,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 				case OMLXProbeConnRefused:
 					// Confirmed no listener on settings.json port: eligible for Tier 3 managed fallback.
 				case OMLXProbeCanceled:
-					if err := ctx.Err(); err != nil {
+					if err := omlxParentContextErr(ctx, time.Now()); err != nil {
 						return OMLXDiscoveryResult{}, err
 					}
 					return OMLXDiscoveryResult{}, outcome.err
@@ -347,7 +347,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 	}
 
 	// Tier 3: Optional managed isolated `serve --headless` subprocess.
-	if err := ctx.Err(); err != nil {
+	if err := omlxParentContextErr(ctx, time.Now()); err != nil {
 		return OMLXDiscoveryResult{}, err
 	}
 	autoStartRaw := strings.ToLower(strings.TrimSpace(omlxEnvValue(env, OMLXAutoStartEnvKey)))
@@ -393,7 +393,7 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 		return OMLXDiscoveryResult{Mode: OMLXDiscoveryNone}, nil
 	}
 
-	if err := ctx.Err(); err != nil {
+	if err := omlxParentContextErr(ctx, time.Now()); err != nil {
 		return OMLXDiscoveryResult{}, err
 	}
 	port, err := pickFreeLoopbackPort()
@@ -492,29 +492,48 @@ func resolveOMLXBinaryPath(configuredPath, homeDir string) string {
 }
 
 func resolveOMLXBinaryPathWithApp(configuredPath, homeDir, appBundleCLI, pathEnv string) string {
+	return resolveOMLXBinaryPathWithAppForOS(configuredPath, homeDir, appBundleCLI, pathEnv, runtime.GOOS)
+}
+
+func resolveOMLXBinaryPathWithAppForOS(configuredPath, homeDir, appBundleCLI, pathEnv, goos string) string {
 	if configured := strings.TrimSpace(configuredPath); configured != "" {
-		return resolveSingleExecutable(configured, pathEnv)
+		return resolveSingleExecutableForOS(configured, pathEnv, goos)
 	}
+	bareFallback := ""
 	if appCLI := strings.TrimSpace(appBundleCLI); appCLI != "" {
-		if resolved := resolveOMLXDirectExecutable(appCLI); resolved != "" {
+		resolved, bare := resolveOMLXDirectExecutableCandidateForOS(appCLI, goos)
+		if resolved != "" {
 			return resolved
+		}
+		if bareFallback == "" && bare != "" {
+			bareFallback = bare
 		}
 	}
 	if home := strings.TrimSpace(homeDir); home != "" {
 		wrapper := filepath.Join(home, ".omlx", "bin", "omlx")
-		if resolved := resolveOMLXDirectExecutable(wrapper); resolved != "" {
+		resolved, bare := resolveOMLXDirectExecutableCandidateForOS(wrapper, goos)
+		if resolved != "" {
 			return resolved
 		}
-	}
-	for _, candidate := range []string{"omlx-cli", "omlx"} {
-		if found := lookupInPath(candidate, pathEnv); found != "" {
-			return found
+		if bareFallback == "" && bare != "" {
+			bareFallback = bare
 		}
 	}
-	return ""
+	resolved, bare := lookupOMLXCandidatesInPathForOS([]string{"omlx-cli", "omlx"}, pathEnv, goos)
+	if resolved != "" {
+		return resolved
+	}
+	if bareFallback == "" && bare != "" {
+		bareFallback = bare
+	}
+	return bareFallback
 }
 
 func resolveSingleExecutable(candidate, pathEnv string) string {
+	return resolveSingleExecutableForOS(candidate, pathEnv, runtime.GOOS)
+}
+
+func resolveSingleExecutableForOS(candidate, pathEnv, goos string) string {
 	if strings.ContainsAny(candidate, "\x00\r\n;|&$`<>") {
 		return ""
 	}
@@ -524,21 +543,39 @@ func resolveSingleExecutable(candidate, pathEnv string) string {
 		}
 	}
 	if filepath.IsAbs(candidate) {
-		return resolveOMLXDirectExecutable(filepath.Clean(candidate))
+		return resolveOMLXDirectExecutableForOS(filepath.Clean(candidate), goos)
 	}
 	if strings.HasPrefix(candidate, "-") {
 		return ""
 	}
-	return lookupInPath(candidate, pathEnv)
-}
-
-func lookupInPath(name, pathEnv string) string {
-	return lookupOMLXInPathForOS(name, pathEnv, runtime.GOOS)
+	return lookupOMLXInPathForOS(candidate, pathEnv, goos)
 }
 
 func lookupOMLXInPathForOS(name, pathEnv, goos string) string {
-	if strings.TrimSpace(pathEnv) == "" {
-		return ""
+	resolved, bare := lookupOMLXCandidateInPathForOS(name, pathEnv, goos)
+	if resolved != "" {
+		return resolved
+	}
+	return bare
+}
+
+func lookupOMLXCandidatesInPathForOS(names []string, pathEnv, goos string) (string, string) {
+	bareFallback := ""
+	for _, name := range names {
+		resolved, bare := lookupOMLXCandidateInPathForOS(name, pathEnv, goos)
+		if resolved != "" {
+			return resolved, ""
+		}
+		if bareFallback == "" && bare != "" {
+			bareFallback = bare
+		}
+	}
+	return "", bareFallback
+}
+
+func lookupOMLXCandidateInPathForOS(name, pathEnv, goos string) (string, string) {
+	if strings.TrimSpace(pathEnv) == "" || strings.TrimSpace(name) == "" {
+		return "", ""
 	}
 	dirs := splitOMLXPathListForOS(pathEnv, goos)
 	if goos == "windows" {
@@ -551,41 +588,45 @@ func lookupOMLXInPathForOS(name, pathEnv, goos string) string {
 				}
 				full := filepath.Join(dir, name)
 				for _, ext := range exts {
-					if isOMLXExecutableFileForOS(full+ext, goos) {
-						return full + ext
+					if match := matchOMLXExecutableFileForOS(full+ext, goos); match != "" {
+						return match, ""
 					}
 				}
-				if bareFallback == "" && isOMLXExecutableFileForOS(full, goos) {
-					bareFallback = full
+				if bareFallback == "" {
+					bareFallback = matchOMLXExecutableFileForOS(full, goos)
 				}
 			}
 			if goos == runtime.GOOS && pathEnv == os.Getenv("PATH") {
-				if found, err := exec.LookPath(name); err == nil && isOMLXExecutableFileForOS(found, goos) {
-					return found
+				if found, err := exec.LookPath(name); err == nil {
+					if match := matchOMLXExecutableFileForOS(found, goos); match != "" {
+						return match, ""
+					}
 				}
 			}
-			return bareFallback
+			return "", bareFallback
 		}
 		for _, dir := range dirs {
 			if dir == "" {
 				continue
 			}
 			full := filepath.Join(dir, name)
-			if isOMLXExecutableFileForOS(full, goos) {
-				return full
+			if match := matchOMLXExecutableFileForOS(full, goos); match != "" {
+				return match, ""
 			}
 			for _, ext := range exts {
-				if isOMLXExecutableFileForOS(full+ext, goos) {
-					return full + ext
+				if match := matchOMLXExecutableFileForOS(full+ext, goos); match != "" {
+					return match, ""
 				}
 			}
 		}
 		if goos == runtime.GOOS && pathEnv == os.Getenv("PATH") {
-			if found, err := exec.LookPath(name); err == nil && isOMLXExecutableFileForOS(found, goos) {
-				return found
+			if found, err := exec.LookPath(name); err == nil {
+				if match := matchOMLXExecutableFileForOS(found, goos); match != "" {
+					return match, ""
+				}
 			}
 		}
-		return ""
+		return "", ""
 	}
 	for _, dir := range dirs {
 		if dir == "" {
@@ -593,15 +634,15 @@ func lookupOMLXInPathForOS(name, pathEnv, goos string) string {
 		}
 		full := filepath.Join(dir, name)
 		if isOMLXExecutableFileForOS(full, goos) {
-			return full
+			return full, ""
 		}
 	}
 	if goos == runtime.GOOS && pathEnv == os.Getenv("PATH") {
 		if found, err := exec.LookPath(name); err == nil && isOMLXExecutableFileForOS(found, goos) {
-			return found
+			return found, ""
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func splitOMLXPathListForOS(pathEnv, goos string) []string {
@@ -634,20 +675,60 @@ func isOMLXExecutableFile(path string) bool {
 	return isOMLXExecutableFileForOS(path, runtime.GOOS)
 }
 
-func resolveOMLXDirectExecutable(path string) string {
-	return resolveOMLXDirectExecutableForOS(path, runtime.GOOS)
+func resolveOMLXDirectExecutableForOS(path, goos string) string {
+	resolved, bare := resolveOMLXDirectExecutableCandidateForOS(path, goos)
+	if resolved != "" {
+		return resolved
+	}
+	return bare
 }
 
-func resolveOMLXDirectExecutableForOS(path, goos string) string {
-	if goos == "windows" && !hasOMLXWindowsExt(path) {
-		for _, ext := range windowsOMLXPathExts() {
-			if isOMLXExecutableFileForOS(path+ext, goos) {
-				return path + ext
+func resolveOMLXDirectExecutableCandidateForOS(path, goos string) (string, string) {
+	if goos == "windows" {
+		exts := windowsOMLXPathExts()
+		if !hasOMLXWindowsExt(path) {
+			for _, ext := range exts {
+				if match := matchOMLXExecutableFileForOS(path+ext, goos); match != "" {
+					return match, ""
+				}
+			}
+			return "", matchOMLXExecutableFileForOS(path, goos)
+		}
+		if match := matchOMLXExecutableFileForOS(path, goos); match != "" {
+			return match, ""
+		}
+		for _, ext := range exts {
+			if match := matchOMLXExecutableFileForOS(path+ext, goos); match != "" {
+				return match, ""
 			}
 		}
+		return "", ""
 	}
 	if isOMLXExecutableFileForOS(path, goos) {
+		return path, ""
+	}
+	return "", ""
+}
+
+func matchOMLXExecutableFileForOS(path, goos string) string {
+	if isOMLXExecutableFileForOS(path, goos) {
 		return path
+	}
+	if goos == "windows" && runtime.GOOS != "windows" {
+		dir := filepath.Dir(path)
+		wantBase := filepath.Base(path)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return ""
+		}
+		for _, entry := range entries {
+			if strings.EqualFold(entry.Name(), wantBase) {
+				candidate := filepath.Join(dir, entry.Name())
+				if isOMLXExecutableFileForOS(candidate, goos) {
+					return candidate
+				}
+			}
+		}
 	}
 	return ""
 }
@@ -719,12 +800,45 @@ func (o omlxProbeOutcome) transient() bool {
 	}
 }
 
+func omlxParentContextErr(ctx context.Context, now time.Time) error {
+	if ctx == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dl, ok := ctx.Deadline(); ok && !dl.After(now) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func omlxAttemptDeadlineErr(probeCtx context.Context, attemptDeadline, now time.Time) error {
+	if probeCtx != nil {
+		if err := probeCtx.Err(); err != nil {
+			return err
+		}
+	}
+	if !attemptDeadline.IsZero() && !attemptDeadline.After(now) {
+		if probeCtx != nil {
+			if err := probeCtx.Err(); err != nil {
+				return err
+			}
+		}
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTimeout time.Duration, baseClient *http.Client) (omlxProbeOutcome, int) {
 	now := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := omlxParentContextErr(ctx, now); err != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 0
 	}
 	endpoint := strings.TrimRight(baseURL, "/") + "/health"
@@ -738,17 +852,9 @@ func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTime
 		totalBudget = configuredTimeout
 	}
 	probeDeadline := now.Add(totalBudget)
-	if parentDeadline, ok := ctx.Deadline(); ok {
-		if !parentDeadline.After(now) {
-			if err := ctx.Err(); err != nil {
-				return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 0
-			}
-			return omlxProbeOutcome{status: OMLXProbeCanceled, err: context.DeadlineExceeded}, 0
-		}
-		if parentDeadline.Before(probeDeadline) {
-			probeDeadline = parentDeadline
-			totalBudget = probeDeadline.Sub(now)
-		}
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(probeDeadline) {
+		probeDeadline = parentDeadline
+		totalBudget = probeDeadline.Sub(now)
 	}
 
 	initialTimeout := defaultOMLXAttachProbeTimeout
@@ -776,15 +882,13 @@ func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTime
 	if !first.transient() {
 		return first, 1
 	}
-	if err := ctx.Err(); err != nil {
+	postFirstNow := time.Now()
+	if err := omlxParentContextErr(ctx, postFirstNow); err != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
 	}
 
-	remaining := time.Until(probeDeadline)
+	remaining := probeDeadline.Sub(postFirstNow)
 	if remaining <= 0 {
-		if err := ctx.Err(); err != nil {
-			return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
-		}
 		return first, 1
 	}
 	sleepDur := min(backoff, remaining/2)
@@ -793,15 +897,12 @@ func probeOMLXAttachLoopback(ctx context.Context, baseURL string, configuredTime
 			return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
-	}
 
 	retryStart := time.Now()
+	if err := omlxParentContextErr(ctx, retryStart); err != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
+	}
 	if !retryStart.Before(probeDeadline) {
-		if err := ctx.Err(); err != nil {
-			return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, 1
-		}
 		return first, 1
 	}
 	attempt2Deadline := probeDeadline
@@ -823,7 +924,7 @@ func probeOMLXHealthLoopback(ctx context.Context, baseURL string, timeout time.D
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	if err := omlxParentContextErr(ctx, now); err != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}
 	}
 	endpoint := strings.TrimRight(baseURL, "/") + "/health"
@@ -842,14 +943,12 @@ func probeOMLXHealthLoopback(ctx context.Context, baseURL string, timeout time.D
 }
 
 func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string, attemptDeadline time.Time, baseClient *http.Client) (omlxProbeOutcome, bool) {
-	if err := ctx.Err(); err != nil {
+	entryNow := time.Now()
+	if err := omlxParentContextErr(ctx, entryNow); err != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, false
 	}
-	remaining := time.Until(attemptDeadline)
+	remaining := attemptDeadline.Sub(entryNow)
 	if remaining <= 0 {
-		if err := ctx.Err(); err != nil {
-			return omlxProbeOutcome{status: OMLXProbeCanceled, err: err}, false
-		}
 		return omlxProbeOutcome{status: OMLXProbeTimeout, err: context.DeadlineExceeded}, false
 	}
 	probeCtx, cancel := context.WithDeadline(ctx, attemptDeadline)
@@ -864,12 +963,13 @@ func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string,
 	ApplyOMLXCacheStoreOffHeader(req.Header)
 	resp, err := client.Do(req)
 	if err != nil {
-		return classifyOMLXProbeTransportError(ctx, probeCtx, err), true
+		return classifyOMLXProbeTransportError(ctx, probeCtx, attemptDeadline, time.Now(), err), true
 	}
 	if resp.Body != nil {
 		defer func() { _ = resp.Body.Close() }()
 	}
-	if parentErr := ctx.Err(); parentErr != nil {
+	headerNow := time.Now()
+	if parentErr := omlxParentContextErr(ctx, headerNow); parentErr != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}, true
 	}
 	switch {
@@ -883,33 +983,38 @@ func probeOMLXHealthLoopbackUntil(ctx context.Context, validatedEndpoint string,
 	if isOMLXHTMLMediaType(resp.Header.Get("Content-Type")) {
 		return omlxProbeOutcome{status: OMLXProbeUnexpectedHTML, httpStatus: http.StatusOK}, true
 	}
+	if attemptErr := omlxAttemptDeadlineErr(probeCtx, attemptDeadline, headerNow); attemptErr != nil {
+		return omlxProbeOutcome{status: OMLXProbeTimeout, err: attemptErr}, true
+	}
 	var bodySample []byte
 	var readErr error
 	if resp.Body != nil {
 		bodySample, readErr = io.ReadAll(io.LimitReader(resp.Body, maxOMLXAttachProbeBodyBytes))
 	}
-	if parentErr := ctx.Err(); parentErr != nil {
+	doneNow := time.Now()
+	if parentErr := omlxParentContextErr(ctx, doneNow); parentErr != nil {
 		return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}, true
 	}
 	if isOMLXHTMLBodySample(bodySample) {
 		return omlxProbeOutcome{status: OMLXProbeUnexpectedHTML, httpStatus: http.StatusOK}, true
 	}
 	if readErr != nil {
-		return classifyOMLXProbeReadError(ctx, probeCtx, readErr), true
+		return classifyOMLXProbeReadError(ctx, probeCtx, attemptDeadline, doneNow, readErr), true
+	}
+	if attemptErr := omlxAttemptDeadlineErr(probeCtx, attemptDeadline, doneNow); attemptErr != nil {
+		return omlxProbeOutcome{status: OMLXProbeTimeout, err: attemptErr}, true
 	}
 	return omlxProbeOutcome{status: OMLXProbeHealthy, httpStatus: http.StatusOK}, true
 }
 
-func classifyOMLXProbeTransportError(parentCtx, probeCtx context.Context, err error) omlxProbeOutcome {
-	if parentCtx != nil {
-		if parentErr := parentCtx.Err(); parentErr != nil {
-			return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
-		}
+func classifyOMLXProbeTransportError(parentCtx, probeCtx context.Context, attemptDeadline, now time.Time, err error) omlxProbeOutcome {
+	if parentErr := omlxParentContextErr(parentCtx, now); parentErr != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
 	}
 	if isOMLXProbeConnRefused(err) {
 		return omlxProbeOutcome{status: OMLXProbeConnRefused, err: err}
 	}
-	if isOMLXProbeTimeout(probeCtx, err) {
+	if isOMLXProbeTimeout(probeCtx, attemptDeadline, now, err) {
 		return omlxProbeOutcome{status: OMLXProbeTimeout, err: err}
 	}
 	if isOMLXProbeConnResetOrEOF(err) {
@@ -918,13 +1023,11 @@ func classifyOMLXProbeTransportError(parentCtx, probeCtx context.Context, err er
 	return omlxProbeOutcome{status: OMLXProbeUnexpectedResponse, err: err}
 }
 
-func classifyOMLXProbeReadError(parentCtx, probeCtx context.Context, err error) omlxProbeOutcome {
-	if parentCtx != nil {
-		if parentErr := parentCtx.Err(); parentErr != nil {
-			return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
-		}
+func classifyOMLXProbeReadError(parentCtx, probeCtx context.Context, attemptDeadline, now time.Time, err error) omlxProbeOutcome {
+	if parentErr := omlxParentContextErr(parentCtx, now); parentErr != nil {
+		return omlxProbeOutcome{status: OMLXProbeCanceled, err: parentErr}
 	}
-	if isOMLXProbeTimeout(probeCtx, err) {
+	if isOMLXProbeTimeout(probeCtx, attemptDeadline, now, err) {
 		return omlxProbeOutcome{status: OMLXProbeTimeout, err: err}
 	}
 	if isOMLXProbeConnResetOrEOF(err) {
@@ -941,20 +1044,71 @@ func isOMLXProbeConnRefusedForOS(err error, goos string) bool {
 	if err == nil {
 		return false
 	}
-	if isDialConnectionRefused(err) {
-		return true
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, windowsWSAETIMEDOUT) {
+		return false
 	}
-	if goos == "windows" {
-		var opErr *net.OpError
-		if errors.As(err, &opErr) && opErr.Op != "" && opErr.Op != "dial" {
-			return false
-		}
-		return errors.Is(err, windowsErrorConnectionRefused)
-	}
-	return false
+	hasLeaf := false
+	allRefused := walkOMLXConnRefusedTree(err, goos, 0, &hasLeaf)
+	return hasLeaf && allRefused
 }
 
-func isOMLXProbeTimeout(probeCtx context.Context, err error) bool {
+func walkOMLXConnRefusedTree(cur error, goos string, depth int, hasLeaf *bool) bool {
+	if cur == nil {
+		return true
+	}
+	if depth > 64 {
+		return false
+	}
+	if tc, ok := any(cur).(interface{ Timeout() bool }); ok && tc.Timeout() {
+		return false
+	}
+	switch node := any(cur).(type) {
+	case *net.OpError:
+		if node == nil || node.Op != "dial" {
+			return false
+		}
+	case *os.SyscallError:
+		if node == nil || !isOMLXDialSyscallName(node.Syscall) {
+			return false
+		}
+	}
+	if mu, ok := cur.(interface{ Unwrap() []error }); ok {
+		children := mu.Unwrap()
+		nonNilChildren := 0
+		for _, child := range children {
+			if child == nil {
+				continue
+			}
+			nonNilChildren++
+			if !walkOMLXConnRefusedTree(child, goos, depth+1, hasLeaf) {
+				return false
+			}
+		}
+		if nonNilChildren > 0 {
+			return true
+		}
+	}
+	if su, ok := cur.(interface{ Unwrap() error }); ok {
+		if next := su.Unwrap(); next != nil {
+			return walkOMLXConnRefusedTree(next, goos, depth+1, hasLeaf)
+		}
+	}
+	*hasLeaf = true
+	if errors.Is(cur, syscall.ECONNREFUSED) || errors.Is(cur, wsaeConnRefused) {
+		return true
+	}
+	return goos == "windows" && errors.Is(cur, windowsErrorConnectionRefused)
+}
+
+func isOMLXDialSyscallName(name string) bool {
+	return strings.EqualFold(name, "connect") || strings.EqualFold(name, "connectex")
+}
+
+func isOMLXProbeTimeout(probeCtx context.Context, attemptDeadline, now time.Time, err error) bool {
 	if err == nil {
 		return false
 	}
@@ -967,7 +1121,7 @@ func isOMLXProbeTimeout(probeCtx context.Context, err error) bool {
 	if hasNestedOMLXTimeout(err) {
 		return true
 	}
-	return probeCtx != nil && errors.Is(probeCtx.Err(), context.DeadlineExceeded)
+	return omlxAttemptDeadlineErr(probeCtx, attemptDeadline, now) != nil
 }
 
 func hasNestedOMLXTimeout(err error) bool {
@@ -1039,25 +1193,141 @@ func isOMLXHTMLMediaType(contentType string) bool {
 	return strings.EqualFold(mediaType, "text/html") || strings.EqualFold(mediaType, "application/xhtml+xml")
 }
 
+var omlxHTMLTagNames = []string{
+	"html",
+	"head",
+	"body",
+	"title",
+	"meta",
+	"link",
+	"base",
+	"style",
+	"script",
+	"noscript",
+	"template",
+	"main",
+	"header",
+	"footer",
+	"nav",
+	"section",
+	"article",
+	"aside",
+	"div",
+	"span",
+	"p",
+	"pre",
+	"blockquote",
+	"h1",
+	"h2",
+	"h3",
+	"h4",
+	"h5",
+	"h6",
+	"hgroup",
+	"ul",
+	"ol",
+	"li",
+	"dl",
+	"table",
+	"form",
+	"fieldset",
+	"dialog",
+	"details",
+	"a",
+	"b",
+	"i",
+	"strong",
+	"em",
+	"code",
+	"br",
+	"hr",
+	"img",
+	"svg",
+	"math",
+	"canvas",
+	"object",
+	"embed",
+	"video",
+	"audio",
+	"figure",
+	"iframe",
+	"frameset",
+	"frame",
+	"noframes",
+	"center",
+	"font",
+}
+
 func isOMLXHTMLBodySample(sample []byte) bool {
+	truncated := len(sample) >= maxOMLXAttachProbeBodyBytes
+	sawMarkupPreamble := false
 	trimmed := sample
 	for {
 		next := bytes.TrimLeft(trimmed, " \t\r\n\f")
-		next = bytes.TrimPrefix(next, []byte("\xef\xbb\xbf"))
-		if bytes.HasPrefix(next, []byte("<!--")) {
-			end := bytes.Index(next[4:], []byte("-->"))
-			if end < 0 {
-				return false
+		if afterBOM, ok := bytes.CutPrefix(next, []byte("\xef\xbb\xbf")); ok {
+			next = afterBOM
+		}
+		switch {
+		case bytes.HasPrefix(next, []byte("<!-->")):
+			sawMarkupPreamble = true
+			next = next[5:]
+		case bytes.HasPrefix(next, []byte("<!--->")):
+			sawMarkupPreamble = true
+			next = next[6:]
+		case bytes.HasPrefix(next, []byte("<!--")):
+			advance, closed := findOMLXHTMLCommentEnd(next[4:])
+			if !closed {
+				return true
 			}
-			next = next[4+end+3:]
+			sawMarkupPreamble = true
+			next = next[4+advance:]
+		case bytes.HasPrefix(next, []byte("<?")):
+			end := bytes.Index(next[2:], []byte("?>"))
+			if end < 0 {
+				return true
+			}
+			sawMarkupPreamble = true
+			next = next[2+end+2:]
 		}
 		if len(next) == len(trimmed) {
 			break
 		}
 		trimmed = next
 	}
-	return hasCaseInsensitiveHTMLDoctypePrefix(trimmed) ||
-		hasCaseInsensitiveHTMLTagPrefix(trimmed, "<html")
+	if len(trimmed) == 0 {
+		return truncated || sawMarkupPreamble
+	}
+	if hasCaseInsensitiveHTMLDoctypePrefix(trimmed) ||
+		hasCaseInsensitiveHTMLTag(trimmed) ||
+		hasCaseInsensitiveNamespacedXHTMLTag(trimmed) {
+		return true
+	}
+	if truncated || sawMarkupPreamble {
+		const utf8BOM = "\xef\xbb\xbf"
+		if len(trimmed) < len(utf8BOM) && bytes.Equal(trimmed, []byte(utf8BOM[:len(trimmed)])) {
+			return true
+		}
+		if len(trimmed) == 1 && trimmed[0] == '<' {
+			return true
+		}
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '<' && hasPartialOMLXHTMLMarker(trimmed) {
+		return true
+	}
+	return false
+}
+
+func findOMLXHTMLCommentEnd(afterOpen []byte) (int, bool) {
+	stdIdx := bytes.Index(afterOpen, []byte("-->"))
+	bangIdx := bytes.Index(afterOpen, []byte("--!>"))
+	switch {
+	case stdIdx < 0 && bangIdx < 0:
+		return 0, false
+	case stdIdx >= 0 && (bangIdx < 0 || stdIdx <= bangIdx):
+		return stdIdx + 3, true
+	default:
+		return bangIdx + 4, true
+	}
 }
 
 func hasCaseInsensitiveHTMLDoctypePrefix(buf []byte) bool {
@@ -1066,6 +1336,9 @@ func hasCaseInsensitiveHTMLDoctypePrefix(buf []byte) bool {
 		return false
 	}
 	rest := buf[len(doctypePrefix):]
+	if len(rest) > 0 && rest[0] == '>' {
+		return true
+	}
 	ws := 0
 	for ws < len(rest) && isOMLXHTMLWhitespace(rest[ws]) {
 		ws++
@@ -1074,6 +1347,45 @@ func hasCaseInsensitiveHTMLDoctypePrefix(buf []byte) bool {
 		return false
 	}
 	rest = rest[ws:]
+	for _, rootToken := range []string{"html", "xhtml"} {
+		if len(rest) < len(rootToken) || !strings.EqualFold(string(rest[:len(rootToken)]), rootToken) {
+			continue
+		}
+		if len(rest) == len(rootToken) {
+			return true
+		}
+		next := rest[len(rootToken)]
+		if next == '>' || next == '[' || isOMLXHTMLWhitespace(next) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCaseInsensitiveHTMLTag(buf []byte) bool {
+	if len(buf) < 2 || buf[0] != '<' {
+		return false
+	}
+	for _, tag := range omlxHTMLTagNames {
+		if hasCaseInsensitiveHTMLTagPrefix(buf, "<"+tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCaseInsensitiveNamespacedXHTMLTag(buf []byte) bool {
+	if len(buf) < 7 || buf[0] != '<' || !isASCIIXMLNameStart(buf[1]) {
+		return false
+	}
+	i := 2
+	for i < len(buf) && isASCIIXMLNameChar(buf[i]) {
+		i++
+	}
+	if i >= len(buf) || buf[i] != ':' {
+		return false
+	}
+	rest := buf[i+1:]
 	const htmlToken = "html"
 	if len(rest) < len(htmlToken) || !strings.EqualFold(string(rest[:len(htmlToken)]), htmlToken) {
 		return false
@@ -1081,8 +1393,69 @@ func hasCaseInsensitiveHTMLDoctypePrefix(buf []byte) bool {
 	if len(rest) == len(htmlToken) {
 		return true
 	}
-	next := rest[len(htmlToken)]
-	return next == '>' || isOMLXHTMLWhitespace(next)
+	switch rest[len(htmlToken)] {
+	case ' ', '\t', '\r', '\n', '\f', '>', '/':
+		return true
+	default:
+		return false
+	}
+}
+
+func hasPartialOMLXHTMLMarker(buf []byte) bool {
+	if len(buf) < 2 || buf[0] != '<' {
+		return false
+	}
+	const commentOpen = "<!--"
+	if len(buf) < len(commentOpen) && bytes.Equal(buf, []byte(commentOpen[:len(buf)])) {
+		return true
+	}
+	const doctypePrefix = "<!doctype"
+	if len(buf) <= len(doctypePrefix) && strings.EqualFold(string(buf), doctypePrefix[:len(buf)]) {
+		return true
+	}
+	if len(buf) > len(doctypePrefix) && strings.EqualFold(string(buf[:len(doctypePrefix)]), doctypePrefix) {
+		rest := buf[len(doctypePrefix):]
+		ws := 0
+		for ws < len(rest) && isOMLXHTMLWhitespace(rest[ws]) {
+			ws++
+		}
+		if ws > 0 {
+			afterWS := rest[ws:]
+			for _, rootToken := range []string{"html", "xhtml"} {
+				if len(afterWS) < len(rootToken) && strings.EqualFold(string(afterWS), rootToken[:len(afterWS)]) {
+					return true
+				}
+			}
+		}
+	}
+	for _, tag := range omlxHTMLTagNames {
+		tagPrefix := "<" + tag
+		if len(buf) < len(tagPrefix) && strings.EqualFold(string(buf), tagPrefix[:len(buf)]) {
+			return true
+		}
+	}
+	if isASCIIXMLNameStart(buf[1]) {
+		i := 2
+		for i < len(buf) && isASCIIXMLNameChar(buf[i]) {
+			i++
+		}
+		if i < len(buf) && buf[i] == ':' {
+			afterColon := buf[i+1:]
+			const htmlToken = "html"
+			if len(afterColon) < len(htmlToken) && strings.EqualFold(string(afterColon), htmlToken[:len(afterColon)]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isASCIIXMLNameStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isASCIIXMLNameChar(b byte) bool {
+	return isASCIIXMLNameStart(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
 }
 
 func isOMLXHTMLWhitespace(b byte) bool {
