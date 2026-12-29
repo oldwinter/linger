@@ -45,8 +45,17 @@ func test3187SyntheticHighEntropy() string {
 
 func newTest3187StrictServerH2(t *testing.T, upstreamCalls *atomic.Int32) (*httptest.Server, *http.Client) {
 	t.Helper()
+	return newTest3187StrictServerH2Capture(t, upstreamCalls, nil)
+}
+
+func newTest3187StrictServerH2Capture(t *testing.T, upstreamCalls *atomic.Int32, lastBody *atomic.Value) (*httptest.Server, *http.Client) {
+	t.Helper()
 	handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)
+		if lastBody != nil {
+			b, _ := io.ReadAll(r.Body)
+			lastBody.Store(string(b))
+		}
 		if len(r.Trailer) > 0 || len(r.Header.Values("Trailer")) > 0 {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, "trailer_leaked_upstream")
@@ -140,9 +149,10 @@ func TestAirlockIssue3187B1HeadersContentTypeAndUpgrade(t *testing.T) {
 		}{
 			{"exfil_param_aws_403", []string{`application/json; exfil="` + awsKey + `"`}, http.StatusForbidden, awsKey},
 			{"exfil_param_covert_403", []string{`application/json; exfil=covert_payload_123`}, http.StatusForbidden, ""},
-			{"duplicate_json_ct_415", []string{"application/json", "application/json"}, http.StatusUnsupportedMediaType, ""},
-			{"duplicate_json_plus_text_415", []string{"application/json", "text/plain"}, http.StatusUnsupportedMediaType, ""},
+			{"duplicate_json_ct_403", []string{"application/json", "application/json"}, http.StatusForbidden, ""},
+			{"duplicate_json_plus_text_403", []string{"application/json", "text/plain"}, http.StatusForbidden, ""},
 			{"duplicate_json_plus_exfil_403", []string{"application/json", `application/json; exfil="` + awsKey + `"`}, http.StatusForbidden, awsKey},
+			{"single_non_json_ct_still_415", []string{"text/plain"}, http.StatusUnsupportedMediaType, ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -151,11 +161,63 @@ func TestAirlockIssue3187B1HeadersContentTypeAndUpgrade(t *testing.T) {
 			})
 		}
 
-		// Verify over real HTTP/2 TLS server too.
+		// Verify duplicate Content-Type emits Connection: close + enterprise audit on H1 and RT.
+		var dupAudit captureEnterpriseAuditSink
+		var dupH1Calls atomic.Int32
+		dupH1Srv := httptest.NewServer(NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			dupH1Calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}), AirlockConfig{
+			Detector:  NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:    NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:     NewVault(VaultConfig{}),
+			AuditSink: &dupAudit,
+			Logger:    slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		}))
+		defer dupH1Srv.Close()
+		dupWire := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+			dupH1Srv.Listener.Addr().String(), len(cleanChat), cleanChat)
+		dupResp, dupBody := send3187RawH1Request(t, dupH1Srv.Listener.Addr().String(), http.MethodPost, dupWire)
+		if dupResp.StatusCode != http.StatusForbidden || !dupResp.Close || !strings.Contains(dupBody, "PRIVACY_AIRLOCK_HEADER_BLOCKED") || dupH1Calls.Load() != 0 {
+			t.Fatalf("H1 duplicate Content-Type: status=%d close=%v calls=%d body=%q, want 403/true/0", dupResp.StatusCode, dupResp.Close, dupH1Calls.Load(), dupBody)
+		}
+		if recs := dupAudit.snapshot(); len(recs) != 1 || recs[0].BlockedReason != "duplicate_content_type" {
+			t.Fatalf("H1 duplicate Content-Type enterprise audit=%+v, want 1 duplicate_content_type record", recs)
+		}
+
+		var dupRTCalls atomic.Int32
+		var dupRTAudit captureEnterpriseAuditSink
+		dupRT := NewAirlockRoundTripper(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			dupRTCalls.Add(1)
+			return nil, nil
+		}), AirlockConfig{
+			Detector:  NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+			Policy:    NewPolicyEngine(makePolicyForMode(PolicyModeStrict)),
+			Vault:     NewVault(VaultConfig{}),
+			AuditSink: &dupRTAudit,
+		})
+		dupRTReq, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", bytes.NewReader(cleanChat))
+		dupRTReq.Header["Content-Type"] = []string{"application/json", "application/json"}
+		dupRTResp, err := dupRT.RoundTrip(dupRTReq)
+		if err != nil {
+			t.Fatalf("RT duplicate Content-Type: %v", err)
+		}
+		_, _ = io.ReadAll(dupRTResp.Body)
+		_ = dupRTResp.Body.Close()
+		if dupRTResp.StatusCode != http.StatusForbidden || !dupRTResp.Close || dupRTResp.Header.Get("Connection") != "close" || dupRTCalls.Load() != 0 {
+			t.Fatalf("RT duplicate Content-Type: status=%d close=%v conn=%q calls=%d, want 403/true/close/0",
+				dupRTResp.StatusCode, dupRTResp.Close, dupRTResp.Header.Get("Connection"), dupRTCalls.Load())
+		}
+		if recs := dupRTAudit.snapshot(); len(recs) != 1 || recs[0].BlockedReason != "duplicate_content_type" {
+			t.Fatalf("RT duplicate Content-Type enterprise audit=%+v, want 1 duplicate_content_type record", recs)
+		}
+
+		// Verify over real HTTP/2 TLS server too (403 on all duplicate/exfil cases).
 		var h2Calls atomic.Int32
 		srv, client := newTest3187StrictServerH2(t, &h2Calls)
 		for _, ctVals := range [][]string{
 			{`application/json; exfil="` + awsKey + `"`},
+			{"application/json", "application/json"},
 			{"application/json", "text/plain"},
 		} {
 			req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/chat/completions", bytes.NewReader(cleanChat))
@@ -166,8 +228,8 @@ func TestAirlockIssue3187B1HeadersContentTypeAndUpgrade(t *testing.T) {
 			}
 			_, _ = io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			if resp.ProtoMajor != 2 || (resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusUnsupportedMediaType) {
-				t.Fatalf("H2 Content-Type %v: proto=%d status=%d, want H2 403/415", ctVals, resp.ProtoMajor, resp.StatusCode)
+			if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("H2 Content-Type %v: proto=%d status=%d, want H2 403", ctVals, resp.ProtoMajor, resp.StatusCode)
 			}
 		}
 		if h2Calls.Load() != 0 {
@@ -642,16 +704,70 @@ func TestAirlockIssue3187B7B8B9B10ProtocolHeadersNumbersDataURIQueryCompactAndZW
 
 	t.Run("b9_data_uri_whitespace_split_colon_prefix_and_query_guard", func(t *testing.T) {
 		t.Parallel()
-		for _, tc := range []struct{ name, content string }{
-			{"newline_split_b64_data_uri", "check data:text/plain;base64,MTIz\nLTQ1LTY3ODk= please"},
-			{"space_split_b64_data_uri", "check data:text/plain;base64,MTIz LTQ1LTY3ODk= please"},
-			{"quoted_crlf_split_b64_data_uri", `"data:text/plain;base64,MTIz` + "\r\n" + `LTQ1LTY3ODk="`},
+		b64OpenAI := base64.StdEncoding.EncodeToString([]byte(openAIKey))
+		b64NulOpenAI := base64.StdEncoding.EncodeToString([]byte("\x00" + openAIKey))
+		b64SecretSSN := base64.StdEncoding.EncodeToString([]byte("SECRET: 123-45-6789"))
+		b64Asia := base64.StdEncoding.EncodeToString([]byte(asiaKey))
+		for _, tc := range []struct{ name, content, leak string }{
+			{"newline_split_b64_data_uri", "check data:text/plain;base64,MTIz\nLTQ1LTY3ODk= please", "123-45-6789"},
+			{"space_split_b64_data_uri", "check data:text/plain;base64,MTIz LTQ1LTY3ODk= please", "123-45-6789"},
+			{"quoted_crlf_split_b64_data_uri", `"data:text/plain;base64,MTIz` + "\r\n" + `LTQ1LTY3ODk="`, "123-45-6789"},
+			{"space_split_openai_key_4char", "data:text/plain;base64," + b64OpenAI[:4] + " " + b64OpenAI[4:], openAIKey},
+			{"space_split_secret_u0vd_ukvu", "data:text/plain;base64," + b64SecretSSN[:4] + " " + b64SecretSSN[4:8] + " " + b64SecretSSN[8:], "123-45-6789"},
+			{"crlf_mime_wrapped_openai_key", "data:text/plain;base64," + b64OpenAI[:16] + "\r\n" + b64OpenAI[16:], openAIKey},
+			{"benign_prefix_space_secret_b64", "data:text/plain;base64,SGVsbG8gd29ybGQh " + b64OpenAI, openAIKey},
+			{"padded_benign_prefix_space_secret_b64", "data:text/plain;base64,SGVsbG8= " + b64OpenAI, openAIKey},
+			{"benign_prefix_space_upper_chunk_asia", "data:text/plain;base64,SGVsbG8gd29ybGQh " + b64Asia[:4] + " " + b64Asia[4:], asiaKey},
+			{"space_split_4char_aws_all_upper_chunks", "data:text/plain;base64,QUtJ QTAw MDBU RVNU RkFL RTk5 OTk=", awsKey},
+			{"benign_prefix_space_4char_split_nul_openai", "data:text/plain;base64,SGVsbG8gd29ybGQh " + b64NulOpenAI[:4] + " " + b64NulOpenAI[4:8] + " " + b64NulOpenAI[8:], openAIKey},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				assertBlockedBothTransports(t, PolicyModeStrict, "/v1/chat/completions",
-					chatMessagesBody(map[string]any{"role": "user", "content": tc.content}), "123-45-6789")
+					chatMessagesBody(map[string]any{"role": "user", "content": tc.content}), tc.leak)
 			})
+		}
+
+		// R2 benign regression: inline complete base64 data URI followed by uppercase
+		// acronym or prose word must forward unchanged in Strict mode across H1, H2, RT.
+		benignDataURIs := []string{
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh JSON is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh YAML is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh HTML is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh XML is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh CSV is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh API is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh SQL is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh HTTP is the protocol.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh TEXT is plain.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh UTF8 is the encoding.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh The format is clear.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh Note that it works.",
+			"data:text/plain;base64,SGVsbG8= JSON is next",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI is supported.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON is on the next line.",
+		}
+		for i, prompt := range benignDataURIs {
+			body := chatMessagesBody(map[string]any{"role": "user", "content": prompt})
+			wantRaw, _ := encodeCanonicalJSON(body)
+			assertExactUpstreamBodyBothTransports(t, PolicyModeStrict, "/v1/chat/completions", body, string(wantRaw))
+			if i == 0 {
+				var h2Calls atomic.Int32
+				var gotH2Body atomic.Value
+				h2Srv, h2Client := newTest3187StrictServerH2Capture(t, &h2Calls, &gotH2Body)
+				req, _ := http.NewRequest(http.MethodPost, h2Srv.URL+"/v1/chat/completions", bytes.NewReader(wantRaw))
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := h2Client.Do(req)
+				if err != nil {
+					t.Fatalf("H2 benign data URI Do: %v", err)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				gotBody, _ := gotH2Body.Load().(string)
+				if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK || h2Calls.Load() != 1 || gotBody != string(wantRaw) {
+					t.Fatalf("H2 benign data URI: proto=%d status=%d calls=%d body=%q", resp.ProtoMajor, resp.StatusCode, h2Calls.Load(), gotBody)
+				}
+			}
 		}
 
 		// Colon-prefixed covert data URI: blocked in Strict, stripped in Standard/Permissive.
@@ -750,156 +866,35 @@ func TestAirlockIssue3187BenignNormalRequestMatrixZeroFalsePositives(t *testing.
 		"X-Request-Id":        []string{"550e8400-e29b-41d4-a716-446655440000"},
 	}
 
+	jsonHdr := http.Header{"Content-Type": []string{"application/json"}}
 	postCases := []struct {
-		name     string
-		endpoint string
-		headers  http.Header
-		rawBody  string
+		name, endpoint string
+		headers        http.Header
+		rawBody        string
 	}{
-		{
-			name:     "full_benign_headers_and_prose",
-			endpoint: "/v1/chat/completions",
-			headers:  benignHeaders,
-			rawBody:  fmt.Sprintf(`{"model":"gpt-4o-2024-11-20","temperature":0.7,"messages":[{"role":"user","content":%q}]}`, longProse),
-		},
-		{
-			name:     "go_http_client_ua_and_utf8_no_hyphen",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json; charset=utf8"}, "User-Agent": []string{"Go-http-client/1.1"}},
-			rawBody:  `{"model":"gpt-5","messages":[{"role":"user","content":"Hello from Go client"}]}`,
-		},
-		{
-			name:     "browser_like_ua_and_strong_sha256_etag",
-			endpoint: "/v1/chat/completions",
-			headers: http.Header{
-				"Content-Type":  []string{"application/json"},
-				"User-Agent":    []string{"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"},
-				"If-None-Match": []string{`"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`},
-			},
-			rawBody: `{"model":"gpt-5","messages":[{"role":"user","content":"Check browser headers"}]}`,
-		},
-		{
-			name:     "normal_urls_openai_github_python",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","messages":[{"role":"user","content":"Docs: https://api.openai.com/v1/chat/completions https://github.com/oldwinter/linger/pull/3180 https://docs.python.org/3/library/json.html"}]}`,
-		},
-		{
-			name:     "normal_unix_file_paths_and_model_path",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"claude-3-7-sonnet-20250219","messages":[{"role":"user","content":"Edit /Users/alice/app/src/main.go and /v1/models/claude-3-7-sonnet-20250219 cleanly."}]}`,
-		},
-		{
-			name:     "unix_ms_timestamps_floats_negative_small_scientific",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","temperature":0.7,"seed":-1,"extra_body":{"ts":1768780800000,"lr":1e-5,"ratio":0.001,"neg":-42,"zero":0},"messages":[{"role":"user","content":"Numbers check"}]}`,
-		},
-		{
-			name:     "uuids_short_and_full_git_shas_and_provider_ids",
-			endpoint: "/v1/responses",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","previous_response_id":"resp_67ccd2bf17f0819081ff3bb2cf6508e60bb6a6b452d3795b","input":[{"type":"function_call","id":"fc_01A09q90qw90lq917835lq9","call_id":"call_abc123XYZ789012345678","name":"lookup","arguments":"{\"uuid\":\"550e8400-e29b-41d4-a716-446655440000\",\"short_sha\":\"7431a5079\",\"full_sha\":\"7431a50790b89d9ce706a11912d6eb578627ed2f\"}"}]}`,
-		},
-		{
-			name:     "clean_inline_data_uri_followed_by_prose",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","messages":[{"role":"user","content":"Here is data:text/plain;base64,SGVsbG8gd29ybGQh Please review it."}]}`,
-		},
-		{
-			name:     "clean_base64_text_document_anthropic",
-			endpoint: "/v1/messages",
-			headers:  benignHeaders,
-			rawBody:  `{"model":"claude-3-7-sonnet-20250219","max_tokens":128,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"SGVsbG8gd29ybGQgZnJvbSBhIGNsZWFuIHRleHQgZG9jdW1lbnQu"}}]}]}`,
-		},
-		{
-			name:     "clean_origin_header_on_handler_and_rt",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}, "Origin": []string{"https://api.openai.com"}},
-			rawBody:  `{"model":"gpt-5","messages":[{"role":"user","content":"Normal request with clean Origin"}]}`,
-		},
-		{
-			name:     "sse_stream_chat_request",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json; charset=utf-8"}, "Accept": []string{"text/event-stream"}, "Cache-Control": []string{"no-store, max-age=0"}},
-			rawBody:  `{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Stream a haiku about compilers."}]}`,
-		},
-		{
-			name:     "openai_json_schema_response_format",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","response_format":{"type":"json_schema","json_schema":{"name":"summary","schema":{"type":"object","properties":{"result":{"type":"string"},"file_id":{"type":"string"}},"required":["result"]}}},"messages":[{"role":"user","content":"Summarize release notes"}]}`,
-		},
-		{
-			name:     "anthropic_messages_with_tools_and_beta",
-			endpoint: "/v1/messages",
-			headers:  http.Header{"Content-Type": []string{"application/json"}, "Anthropic-Beta": []string{"prompt-caching-2024-07-31"}, "Anthropic-Version": []string{"2023-06-01"}},
-			rawBody:  `{"model":"claude-3-7-sonnet-20250219","max_tokens":256,"system":"You are a careful software engineer.","tools":[{"name":"read_doc","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"Inspect docs/README.md"}]}`,
-		},
-		{
-			name:     "anthropic_count_tokens_endpoint",
-			endpoint: "/v1/messages/count_tokens",
-			headers:  http.Header{"Content-Type": []string{"application/json"}, "Anthropic-Version": []string{"2023-06-01"}},
-			rawBody:  `{"model":"claude-3-7-sonnet-20250219","messages":[{"role":"user","content":"Count tokens for this short sentence."}]}`,
-		},
-		{
-			name:     "responses_with_instructions_and_reasoning",
-			endpoint: "/v1/responses",
-			headers:  http.Header{"Content-Type": []string{"application/json"}, "OpenAI-Organization": []string{"org-AbCdEf1234567890GhIjKl"}},
-			rawBody:  `{"model":"gpt-5","instructions":"Be concise.","reasoning":{"effort":"medium"},"input":"Compare B-trees and LSM-trees."}`,
-		},
-		{
-			name:     "sdk_stainless_and_w3c_traceparent_headers",
-			endpoint: "/v1/chat/completions",
-			headers: http.Header{
-				"Content-Type":        []string{"application/json"},
-				"X-Stainless-Lang":    []string{"js"},
-				"X-Stainless-Runtime": []string{"node"},
-				"Traceparent":         []string{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
-				"Idempotency-Key":     []string{"550e8400-e29b-41d4-a716-446655440000"},
-				"Accept-Language":     []string{"zh-CN,zh;q=0.9,en;q=0.8"},
-				"If-None-Match":       []string{`"etag-v1"`},
-			},
-			rawBody: `{"model":"gpt-5","messages":[{"role":"user","content":"Check SDK headers"}]}`,
-		},
-		{
-			name:     "code_snippet_camelcase_upper_snake_and_public_ip",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","messages":[{"role":"user","content":"func handleHTTPRequest() { const DEFAULT_MAX_RETRIES_FOR_UPSTREAM_HEALTH_PROBE_CONFIG_LIMIT_EXCEEDED_THRESHOLD_V2 = 3; dns := \"8.8.8.8\" }"}]}`,
-		},
-		{
-			name:     "github_commit_url_with_40_char_sha",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","messages":[{"role":"user","content":"Review https://github.com/oldwinter/linger/commit/7431a50790b89d9ce706a11912d6eb578627ed2f please."}]}`,
-		},
-		{
-			name:     "problem_plus_json_utf8_content_type",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/problem+json; charset=utf-8"}},
-			rawBody:  `{"model":"gpt-5","messages":[{"role":"user","content":"Verify +json subtype"}]}`,
-		},
-		{
-			name:     "nested_relative_paths_and_dated_slugs",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","messages":[{"role":"user","content":"Compare ./apps/computer/local-daemon/internal/privacy/airlock_proxy.go with https://example.com/2026-12-29/release-notes-v1.2.3.html"}]}`,
-		},
-		{
-			name:     "anthropic_cache_control_ephemeral_5m",
-			endpoint: "/v1/messages",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"claude-3-7-sonnet-20250219","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"Cached prompt block","cache_control":{"type":"ephemeral","ttl":"5m"}}]}]}`,
-		},
-		{
-			name:     "openai_metadata_source_and_tool_schema",
-			endpoint: "/v1/chat/completions",
-			headers:  http.Header{"Content-Type": []string{"application/json"}},
-			rawBody:  `{"model":"gpt-5","metadata":{"source":"web","env":"dev"},"messages":[{"role":"user","content":"Describe HTTP/2 multiplexing."}]}`,
-		},
+		{"full_benign_headers_and_prose", "/v1/chat/completions", benignHeaders, fmt.Sprintf(`{"model":"gpt-4o-2024-11-20","temperature":0.7,"messages":[{"role":"user","content":%q}]}`, longProse)},
+		{"go_http_client_ua_and_utf8_no_hyphen", "/v1/chat/completions", http.Header{"Content-Type": []string{"application/json; charset=utf8"}, "User-Agent": []string{"Go-http-client/1.1"}}, `{"model":"gpt-5","messages":[{"role":"user","content":"Hello from Go client"}]}`},
+		{"browser_like_ua_and_strong_sha256_etag", "/v1/chat/completions", http.Header{"Content-Type": []string{"application/json"}, "User-Agent": []string{"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"}, "If-None-Match": []string{`"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`}}, `{"model":"gpt-5","messages":[{"role":"user","content":"Check browser headers"}]}`},
+		{"normal_urls_openai_github_python", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","messages":[{"role":"user","content":"Docs: https://api.openai.com/v1/chat/completions https://github.com/oldwinter/linger/pull/3180 https://docs.python.org/3/library/json.html"}]}`},
+		{"normal_unix_file_paths_and_model_path", "/v1/chat/completions", jsonHdr, `{"model":"claude-3-7-sonnet-20250219","messages":[{"role":"user","content":"Edit /Users/alice/app/src/main.go and /v1/models/claude-3-7-sonnet-20250219 cleanly."}]}`},
+		{"unix_ms_timestamps_floats_negative_small_scientific", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","temperature":0.7,"seed":-1,"extra_body":{"ts":1768780800000,"lr":1e-5,"ratio":0.001,"neg":-42,"zero":0},"messages":[{"role":"user","content":"Numbers check"}]}`},
+		{"uuids_short_and_full_git_shas_and_provider_ids", "/v1/responses", jsonHdr, `{"model":"gpt-5","previous_response_id":"resp_67ccd2bf17f0819081ff3bb2cf6508e60bb6a6b452d3795b","input":[{"type":"function_call","id":"fc_01A09q90qw90lq917835lq9","call_id":"call_abc123XYZ789012345678","name":"lookup","arguments":"{\"uuid\":\"550e8400-e29b-41d4-a716-446655440000\",\"short_sha\":\"7431a5079\",\"full_sha\":\"7431a50790b89d9ce706a11912d6eb578627ed2f\"}"}]}`},
+		{"clean_inline_data_uri_followed_by_prose", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","messages":[{"role":"user","content":"Here is data:text/plain;base64,SGVsbG8gd29ybGQh Please review it."}]}`},
+		{"clean_inline_data_uri_followed_by_json_acronym", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","messages":[{"role":"user","content":"Read data:text/plain;base64,SGVsbG8gd29ybGQh JSON is the output format."}]}`},
+		{"clean_base64_text_document_anthropic", "/v1/messages", benignHeaders, `{"model":"claude-3-7-sonnet-20250219","max_tokens":128,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"SGVsbG8gd29ybGQgZnJvbSBhIGNsZWFuIHRleHQgZG9jdW1lbnQu"}}]}]}`},
+		{"clean_origin_header_on_handler_and_rt", "/v1/chat/completions", http.Header{"Content-Type": []string{"application/json"}, "Origin": []string{"https://api.openai.com"}}, `{"model":"gpt-5","messages":[{"role":"user","content":"Normal request with clean Origin"}]}`},
+		{"sse_stream_chat_request", "/v1/chat/completions", http.Header{"Content-Type": []string{"application/json; charset=utf-8"}, "Accept": []string{"text/event-stream"}, "Cache-Control": []string{"no-store, max-age=0"}}, `{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Stream a haiku about compilers."}]}`},
+		{"openai_json_schema_response_format", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","response_format":{"type":"json_schema","json_schema":{"name":"summary","schema":{"type":"object","properties":{"result":{"type":"string"},"file_id":{"type":"string"}},"required":["result"]}}},"messages":[{"role":"user","content":"Summarize release notes"}]}`},
+		{"anthropic_messages_with_tools_and_beta", "/v1/messages", http.Header{"Content-Type": []string{"application/json"}, "Anthropic-Beta": []string{"prompt-caching-2024-07-31"}, "Anthropic-Version": []string{"2023-06-01"}}, `{"model":"claude-3-7-sonnet-20250219","max_tokens":256,"system":"You are a careful software engineer.","tools":[{"name":"read_doc","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"Inspect docs/README.md"}]}`},
+		{"anthropic_count_tokens_endpoint", "/v1/messages/count_tokens", http.Header{"Content-Type": []string{"application/json"}, "Anthropic-Version": []string{"2023-06-01"}}, `{"model":"claude-3-7-sonnet-20250219","messages":[{"role":"user","content":"Count tokens for this short sentence."}]}`},
+		{"responses_with_instructions_and_reasoning", "/v1/responses", http.Header{"Content-Type": []string{"application/json"}, "OpenAI-Organization": []string{"org-AbCdEf1234567890GhIjKl"}}, `{"model":"gpt-5","instructions":"Be concise.","reasoning":{"effort":"medium"},"input":"Compare B-trees and LSM-trees."}`},
+		{"sdk_stainless_and_w3c_traceparent_headers", "/v1/chat/completions", http.Header{"Content-Type": []string{"application/json"}, "X-Stainless-Lang": []string{"js"}, "X-Stainless-Runtime": []string{"node"}, "Traceparent": []string{"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"}, "Idempotency-Key": []string{"550e8400-e29b-41d4-a716-446655440000"}, "Accept-Language": []string{"zh-CN,zh;q=0.9,en;q=0.8"}, "If-None-Match": []string{`"etag-v1"`}}, `{"model":"gpt-5","messages":[{"role":"user","content":"Check SDK headers"}]}`},
+		{"code_snippet_camelcase_upper_snake_and_public_ip", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","messages":[{"role":"user","content":"func handleHTTPRequest() { const DEFAULT_MAX_RETRIES_FOR_UPSTREAM_HEALTH_PROBE_CONFIG_LIMIT_EXCEEDED_THRESHOLD_V2 = 3; dns := \"8.8.8.8\" }"}]}`},
+		{"github_commit_url_with_40_char_sha", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","messages":[{"role":"user","content":"Review https://github.com/oldwinter/linger/commit/7431a50790b89d9ce706a11912d6eb578627ed2f please."}]}`},
+		{"problem_plus_json_utf8_content_type", "/v1/chat/completions", http.Header{"Content-Type": []string{"application/problem+json; charset=utf-8"}}, `{"model":"gpt-5","messages":[{"role":"user","content":"Verify +json subtype"}]}`},
+		{"nested_relative_paths_and_dated_slugs", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","messages":[{"role":"user","content":"Compare ./apps/computer/local-daemon/internal/privacy/airlock_proxy.go with https://example.com/2026-12-29/release-notes-v1.2.3.html"}]}`},
+		{"anthropic_cache_control_ephemeral_5m", "/v1/messages", jsonHdr, `{"model":"claude-3-7-sonnet-20250219","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"Cached prompt block","cache_control":{"type":"ephemeral","ttl":"5m"}}]}]}`},
+		{"openai_metadata_source_and_tool_schema", "/v1/chat/completions", jsonHdr, `{"model":"gpt-5","metadata":{"source":"web","env":"dev"},"messages":[{"role":"user","content":"Describe HTTP/2 multiplexing."}]}`},
 	}
 
 	for _, mode := range []PolicyMode{PolicyModeStrict, PolicyModeStandard, PolicyModePermissive} {

@@ -77,6 +77,75 @@ func isOrdinaryProseWord(tok string) bool {
 	return true
 }
 
+// isKnownUppercaseProseOrAcronym reports whether tok is a common uppercase
+// English prose word or technical acronym that frequently follows an inline
+// data: URI in normal prompts (e.g. "data:text/plain;base64,... JSON is ...").
+func isKnownUppercaseProseOrAcronym(tok string) bool {
+	switch tok {
+	case "JSON", "YAML", "YML", "HTTP", "HTTPS", "HTML", "XHTML", "REST", "GRPC", "GRAPHQL",
+		"TODO", "FIXME", "NOTE", "WARN", "INFO", "DEBUG", "ERROR",
+		"API", "SDK", "CLI", "GUI", "UI", "UX", "URL", "URI", "URN",
+		"SQL", "CSV", "TSV", "XML", "TOML", "INI", "ENV",
+		"UTF8", "UTF16", "UTF32", "ASCII", "BASE64", "HEX", "UUID", "JWT",
+		"TLS", "SSL", "SSH", "TCP", "UDP", "DNS", "IP",
+		"TEXT", "CODE", "TEST", "DATA", "FILE", "PATH", "BODY", "HEAD",
+		"POST", "GET", "PUT", "PATCH", "DELETE",
+		"TRUE", "FALSE", "NULL", "NONE",
+		"THIS", "THAT", "WITH", "FROM", "INTO",
+		"AND", "FOR", "THE", "NOT", "YES", "NO", "OK", "OR", "IN", "ON", "TO", "OF", "IS", "AS", "BY", "AT", "IF",
+		"ALL", "ANY", "END", "EOF", "SSE", "PDF", "PNG", "JPG", "JPEG", "GIF", "SVG", "WEBP", "ZIP", "GZIP", "TAR",
+		"MCP", "LLM", "AI", "OS", "CPU", "GPU", "RAM", "SSD",
+		"MD5", "SHA1", "SHA256", "SHA512", "HTTP1", "HTTP2", "HTTP3", "TLS12", "TLS13":
+		return true
+	default:
+		return false
+	}
+}
+
+// isAllUpperASCIIWord reports whether tok consists strictly of 2..16 uppercase
+// ASCII letters ([A-Z]).
+func isAllUpperASCIIWord(tok string) bool {
+	if len(tok) < 2 || len(tok) > 16 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < 'A' || tok[i] > 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+// isPureASCIIWord reports whether tok consists strictly of ASCII letters.
+func isPureASCIIWord(tok string) bool {
+	if len(tok) == 0 || len(tok) > 64 {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasIrreversibleNonTextByte reports whether decoded bytes already contain a
+// NUL, disallowed ASCII control byte, or invalid UTF-8 byte before the trailing
+// 3-byte UTF-8 boundary, so appending more base64 bytes can never produce valid
+// auditable text.
+func hasIrreversibleNonTextByte(b []byte) bool {
+	for _, c := range b {
+		if c == 0 || (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c == 0x7f {
+			return true
+		}
+	}
+	if len(b) <= 3 {
+		return false
+	}
+	return !utf8.Valid(b[:len(b)-3])
+}
+
 func hasHighEntropyShapeSampled(token string, minEntropy float64) bool {
 	if len(token) <= maxHighEntropyTokenLen {
 		return hasHighEntropyShape(token, minEntropy)

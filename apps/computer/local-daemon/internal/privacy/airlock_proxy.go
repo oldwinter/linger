@@ -351,6 +351,14 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		)
 	}
 	ctValues := r.Header.Values("Content-Type")
+	if len(ctValues) > 1 {
+		return reject(
+			http.StatusForbidden,
+			"PRIVACY_AIRLOCK_HEADER_BLOCKED",
+			"Duplicate Content-Type headers are not permitted while Privacy Airlock is active.",
+			"duplicate_content_type",
+		)
+	}
 	if len(ctValues) != 1 || !isJSONContentType(ctValues[0]) || hasDisallowedJSONContentTypeParams(ctValues[0]) {
 		return reject(
 			http.StatusUnsupportedMediaType,
@@ -762,7 +770,7 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 	if rej != nil {
 		resp := t.core.syntheticRejectionResponse(req, inspected, rej)
-		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" {
+		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" || rej.reason == "duplicate_content_type" {
 			resp.Header.Set("Connection", "close")
 			resp.Close = true
 		}
@@ -930,7 +938,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rej != nil {
-		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" {
+		if rej.reason == "trailer_not_allowed" || rej.reason == "upgrade_not_allowed" || rej.reason == "duplicate_content_type" {
 			w.Header().Set("Connection", "close")
 		}
 		h.core.writeRequestRejection(w, r, inspected, rej)

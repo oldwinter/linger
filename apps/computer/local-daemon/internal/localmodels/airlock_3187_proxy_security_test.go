@@ -226,10 +226,30 @@ func TestByokAndExternalGatewayProxyIssue3187B1B2Boundaries(t *testing.T) {
 						wantClose:  true,
 					},
 					{
-						name:   "duplicate_content_type",
+						name:   "duplicate_content_type_json_text",
 						method: http.MethodPost,
 						wire: fmt.Sprintf(
 							"POST %s/v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s",
+							h.prefix, h.addr, len(cleanChat), cleanChat,
+						),
+						wantStatus: http.StatusForbidden,
+						wantClose:  true,
+					},
+					{
+						name:   "duplicate_content_type_json_json",
+						method: http.MethodPost,
+						wire: fmt.Sprintf(
+							"POST %s/v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+							h.prefix, h.addr, len(cleanChat), cleanChat,
+						),
+						wantStatus: http.StatusForbidden,
+						wantClose:  true,
+					},
+					{
+						name:   "single_non_json_content_type_415",
+						method: http.MethodPost,
+						wire: fmt.Sprintf(
+							"POST %s/v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s",
 							h.prefix, h.addr, len(cleanChat), cleanChat,
 						),
 						wantStatus: http.StatusUnsupportedMediaType,
@@ -336,8 +356,11 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 	longProse := strings.Repeat("documentation configuration implementation authentication ", 25)
 
 	var byokCalls atomic.Int32
-	byokUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var byokLastBody atomic.Value
+	byokUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		byokCalls.Add(1)
+		b, _ := io.ReadAll(r.Body)
+		byokLastBody.Store(string(b))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
@@ -356,8 +379,11 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 	defer byokProxy.Close()
 
 	var extCalls atomic.Int32
-	extUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var extLastBody atomic.Value
+	extUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		extCalls.Add(1)
+		b, _ := io.ReadAll(r.Body)
+		extLastBody.Store(string(b))
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
@@ -380,12 +406,13 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 	defer lease.Revoke()
 
 	targets := []struct {
-		name    string
-		baseURL string
-		calls   *atomic.Int32
+		name     string
+		baseURL  string
+		calls    *atomic.Int32
+		lastBody *atomic.Value
 	}{
-		{"byok", fmt.Sprintf("http://%s/p/%s", byokProxy.addr, byokProxy.capabilityToken), &byokCalls},
-		{"extgw", fmt.Sprintf("http://%s/p/%s", extProxy.Addr(), lease.CapabilityToken()), &extCalls},
+		{"byok", fmt.Sprintf("http://%s/p/%s", byokProxy.addr, byokProxy.capabilityToken), &byokCalls, &byokLastBody},
+		{"extgw", fmt.Sprintf("http://%s/p/%s", extProxy.Addr(), lease.CapabilityToken()), &extCalls, &extLastBody},
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -404,6 +431,8 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 		{"b7_anthropic_beta_space_b64", "/v1/messages", map[string]string{"Anthropic-Beta": "prompt-caching-2024-07-31 " + b64SSN}, `{"model":"claude-3-7-sonnet-20250219","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`},
 		{"b8_scientific_visa_card", "/v1/chat/completions", nil, `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}],"extra_body":{"card":4.532015112830366e+15}}`},
 		{"b9_colon_prefix_covert_data_uri", "/v1/chat/completions", nil, `{"model":"gpt-5","messages":[{"role":"user","content":"x:data:text/plain;x-exfil=covertdata123,hi"}]}`},
+		{"b9_space_split_secret_data_uri", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":"data:text/plain;base64,%s %s"}]}`, b64OpenAI[:4], b64OpenAI[4:])},
+		{"b9_benign_prefix_space_secret_data_uri", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":"data:text/plain;base64,SGVsbG8gd29ybGQh %s"}]}`, b64OpenAI)},
 		{"b10_5plus_segment_compact_id", "/v1/responses", nil, fmt.Sprintf(`{"model":"gpt-5","input":[{"type":"function_call","call_id":"call-%s","name":"f","arguments":"{}"}]}`, segAnthropic)},
 		{"b10_zwsp_split_openai_key", "/v1/chat/completions", nil, fmt.Sprintf(`{"model":"gpt-5","messages":[{"role":"user","content":"%s\u200b%s"}]}`, openAIKey[:5], openAIKey[5:])},
 	}
@@ -451,6 +480,31 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK || tgt.calls.Load() != 1 {
 			t.Fatalf("%s benign request: status=%d calls=%d body=%s, want 200/1", tgt.name, resp.StatusCode, tgt.calls.Load(), string(respBody))
+		}
+
+		// R2 B9 benign data URI followed by uppercase acronyms/prose must pass 200 OK unchanged.
+		wantCalls := int32(1)
+		for _, prompt := range []string{
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh JSON is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh YAML is the output format.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh UTF8 is the encoding.",
+			"data:text/plain;base64,SGVsbG8= JSON is next",
+		} {
+			wantCalls++
+			raw := fmt.Sprintf(`{"messages":[{"content":%q,"role":"user"}],"model":"gpt-5"}`, prompt)
+			dReq, _ := http.NewRequest(http.MethodPost, tgt.baseURL+"/v1/chat/completions", bytes.NewBufferString(raw))
+			dReq.Header.Set("Content-Type", "application/json")
+			dResp, err := client.Do(dReq)
+			if err != nil {
+				t.Fatalf("%s benign data URI Do: %v", tgt.name, err)
+			}
+			dBody, _ := io.ReadAll(dResp.Body)
+			_ = dResp.Body.Close()
+			gotUpstream, _ := tgt.lastBody.Load().(string)
+			if dResp.StatusCode != http.StatusOK || tgt.calls.Load() != wantCalls || gotUpstream != raw {
+				t.Fatalf("%s benign data URI %q: status=%d calls=%d/%d got=%q want=%q body=%s",
+					tgt.name, prompt, dResp.StatusCode, tgt.calls.Load(), wantCalls, gotUpstream, raw, string(dBody))
+			}
 		}
 	}
 }
