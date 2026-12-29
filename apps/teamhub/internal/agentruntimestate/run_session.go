@@ -688,7 +688,7 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 		}
 		commitResult, finishedAt = "committed", finished.FinishedAt.Time
 		settledTenantID, settledActorID = contextRow.TenantID, contextRow.AgentActorID
-		if stop.status == "failed" {
+		if stop.status == "failed" && contextRow.ContextKind != "alter_ego" {
 			ev := InterruptedRunEvent{
 				RunID:      input.RunID,
 				ContextKey: input.ContextKey,

@@ -33,7 +33,7 @@ func TestInterruptionCommitEffects(t *testing.T) {
 	}{
 		{nil, store.New(f.pool)}, {&restartresume.Service{}, store.New(f.pool)}, {s, nil}, {s, &store.Queries{}},
 	} {
-		if after, err := tc.svc.HandleInterruptedRuns(ctx, tc.q, []agentruntimestate.InterruptedRunEvent{{RunID: "first"}}, true); after != nil || !errors.Is(err, restartresume.ErrInvalid) {
+		if after, err := tc.svc.HandleInterruptedRuns(ctx, tc.q, []agentruntimestate.InterruptedRunEvent{{RunID: "first"}}, true); after != nil || !errors.Is(err, restartresume.ErrInvalid) || !errors.Is(err, agentruntimestate.ErrDependency) {
 			t.Fatalf("missing dependency: %v", err)
 		}
 	}
@@ -95,12 +95,12 @@ func TestObservedHintChangedBeforeConsume(t *testing.T) {
 	}
 	changed := false
 	tr := &epochTrace{before: func(sql string) {
-		if strings.HasPrefix(sql, "-- name: ConsumeObservedShutdownHint ") {
+		if strings.HasPrefix(sql, "-- name: ConsumeObservedShutdownHints ") {
 			f.mustExec("UPDATE restart_resume_shutdown_hints SET cause='manual_quit' WHERE id=$1", hint.ID)
 			changed = true
 		}
 	}}
-	if _, err := f.runtimeState.StartEpoch(context.WithValue(ctx, epochTraceKey{}, tr), "new"); !changed || !errors.Is(err, restartresume.ErrConflict) {
+	if _, err := f.runtimeState.StartEpoch(context.WithValue(ctx, epochTraceKey{}, tr), "new"); !changed || !errors.Is(err, restartresume.ErrConflict) || !errors.Is(err, agentruntimestate.ErrConflict) {
 		t.Fatalf("changed=%t err=%v", changed, err)
 	}
 	epoch, err := f.runtimeState.StartEpoch(ctx, "retry")

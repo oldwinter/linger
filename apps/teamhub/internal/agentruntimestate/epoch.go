@@ -34,11 +34,16 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 	var afterCommit []func()
 	result, err := executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (EpochStart, error) {
 		var interruptedEvents []InterruptedRunEvent
+		previousStart, err := queries.GetInterruptionEpochStart(ctx)
+		if err != nil {
+			return EpochStart{}, err
+		}
 		// Deleting the previous epoch waits for every write that still holds it.
 		if err := queries.ReplaceAgentServiceEpoch(ctx); err != nil {
 			return EpochStart{}, err
 		}
-		if err := markLocalComputersOffline(ctx, queries); err != nil {
+		offline, err := markLocalComputersOffline(ctx, queries)
+		if err != nil {
 			return EpochStart{}, err
 		}
 		if err := queries.InsertAgentServiceEpoch(ctx, epoch); err != nil {
@@ -80,10 +85,16 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 						return EpochStart{}, err
 					}
 					result.InterruptedRunIDs = append(result.InterruptedRunIDs, run.RunID)
+					// Delegated Tasks have their own recovery gate. Use the locked
+					// execution context, never the Run's presentation kind.
+					if owner.ContextKind == "alter_ego" {
+						continue
+					}
 					ev := InterruptedRunEvent{
-						RunID:      run.RunID,
-						ContextKey: run.ContextKey,
-						Terminal:   append(json.RawMessage(nil), interruptedTerminal...),
+						PreviousEpochStart: previousStart.Time,
+						RunID:              run.RunID,
+						ContextKey:         run.ContextKey,
+						Terminal:           append(json.RawMessage(nil), interruptedTerminal...),
 					}
 					if ts, ok := preTimestamps[run.RunID]; ok {
 						if ts.UpdatedAt.Valid {
@@ -103,6 +114,11 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 				}
 			}
 			if err := settleSteersOfInterruptedRuns(ctx, queries, contextKey); err != nil {
+				return EpochStart{}, err
+			}
+		}
+		if len(result.InterruptedRunIDs) == 0 && len(offline) > 0 {
+			if err := queries.RetireIdleShutdownHints(ctx, offline); err != nil {
 				return EpochStart{}, err
 			}
 		}

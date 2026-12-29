@@ -26,7 +26,7 @@ func TestFinishInterruptionAtomicity(t *testing.T) {
 		input := agentruntimestate.FinishLocalRunInput{ContextKey: f.contextKey, RunID: id, Epoch: "old", Terminal: json.RawMessage(fmt.Sprintf(`{"type":"failed","error":%q}`, cause))}
 		attempt, cancel := context.WithCancel(ctx)
 		tr := &epochTrace{before: func(sql string) {
-			if strings.HasPrefix(sql, "-- name: GetRestartResumeRunSnapshot ") {
+			if strings.HasPrefix(sql, "-- name: ListInterruptedRecoveryInputs ") {
 				cancel()
 			}
 		}}
@@ -74,7 +74,7 @@ func TestLateObservationCannotUndoManualResume(t *testing.T) {
 	f.seedMetaRun("source", "msg", "failed", "foreground", "default", nil, started, started, started, "old")
 	var resumed string
 	tr := &epochTrace{before: func(sql string) {
-		if !strings.HasPrefix(sql, "-- name: UpsertRestartRecoveryRecord ") && !strings.HasPrefix(sql, "-- name: InsertInterruptedRecovery ") {
+		if !strings.HasPrefix(sql, "-- name: UpsertRestartRecoveryRecord ") && !strings.HasPrefix(sql, "-- name: InsertInterruptedRecoveries ") {
 			return
 		}
 		result, err := f.svc.ManualResumeRun(ctx, f.tenantID, f.roomID, "source", "manual")
@@ -100,9 +100,9 @@ func TestLateObservationCannotUndoManualResume(t *testing.T) {
 }
 
 func TestEpochConsumesOnlyObservedHints(t *testing.T) {
-	f := newTracedFixture(t, -1, -1, epochTracer{})
+	f := liveClockFixture(t)
 	ctx := t.Context()
-	f.mustExec("INSERT INTO agent_service_epochs(epoch) VALUES ('old')")
+
 	started := f.now.Add(-time.Minute)
 	f.seedMetaRun("source", "msg", "running", "foreground", "default", nil, started, started, started, "old")
 	hint, err := f.svc.RecordShutdownHint(ctx, f.tenantID, f.humanActorID, f.computerID, restartresume.ShutdownHintCleanRestartUpdate)
@@ -117,12 +117,12 @@ func TestEpochConsumesOnlyObservedHints(t *testing.T) {
 	defer pending.Rollback(ctx)
 	if _, err := pending.Exec(ctx, `INSERT INTO restart_resume_shutdown_hints(id,tenant_id,computer_id,cause,reported_at,expires_at)
         VALUES ('z-late',$1,$2,'manual_quit',$3,$4), ('other-tenant','elsewhere',$2,'manual_quit',$3,$4),
-               ('other-device',$1,'elsewhere','manual_quit',$3,$4)`, f.tenantID, f.computerID, hint.ReportedAt, hint.ExpiresAt); err != nil {
+               ('other-device',$1,'elsewhere','manual_quit',$3,$4)`, f.tenantID, f.computerID, hint.ReportedAt, hint.ReportedAt.Add(restartresume.ManualQuitHintTTL)); err != nil {
 		t.Fatal(err)
 	}
 	committed := false
 	tr := &epochTrace{before: func(sql string) {
-		if !strings.HasPrefix(sql, "-- name: UpsertRestartRecoveryRecord ") && !strings.HasPrefix(sql, "-- name: InsertInterruptedRecovery ") {
+		if !strings.HasPrefix(sql, "-- name: UpsertRestartRecoveryRecord ") && !strings.HasPrefix(sql, "-- name: InsertInterruptedRecoveries ") {
 			return
 		}
 		if err := pending.Commit(ctx); err != nil {
@@ -151,19 +151,19 @@ func TestEpochConsumesOnlyObservedHints(t *testing.T) {
 	}
 }
 
-// The second context observes the late quit. It cannot consume the first
-// context's only remaining evidence before that scheduled source is rechecked.
+// Both contexts share the same decision snapshot. Neither can consume a later
+// quit before the last scheduled source on that Computer has been rechecked.
 func TestQuitBetweenDecisionsOnOneComputer(t *testing.T) {
-	f := newTracedFixture(t, -1, -1, epochTracer{})
+	f := liveClockFixture(t)
 	ctx := t.Context()
-	f.mustExec("INSERT INTO agent_service_epochs(epoch) VALUES ('old')")
+
 	started := f.now.Add(-time.Minute)
 	f.seedMetaRun("a", "msg-a", "running", "foreground", "default", nil, started, started, started, "old")
 	f.contextKey, f.roomID, _, _ = f.addSecondaryMetaContext("other", "codex", "gpt-5.3-codex")
 	f.seedMetaRun("b", "msg-b", "running", "foreground", "default", nil, started, started, started, "old")
 	reported := false
 	tr := &epochTrace{before: func(sql string) {
-		if reported || !strings.HasPrefix(sql, "-- name: InsertInterruptedRecovery ") {
+		if reported || !strings.HasPrefix(sql, "-- name: InsertInterruptedRecoveries ") {
 			return
 		}
 		if _, err := f.svc.RecordShutdownHint(ctx, f.tenantID, f.humanActorID, f.computerID, restartresume.ShutdownHintManualQuit); err != nil {
@@ -176,7 +176,7 @@ func TestQuitBetweenDecisionsOnOneComputer(t *testing.T) {
 	}
 	f.mustExec("UPDATE local_computers SET status='online'")
 	stats, err := f.svc.Sweep(ctx)
-	if err != nil || stats.Suppressed != 1 || stats.Dispatched != 0 {
+	if err != nil || stats.Suppressed != 2 || stats.Dispatched != 0 {
 		t.Fatalf("first decision: %+v %v", stats, err)
 	}
 	var suppressed int
@@ -186,13 +186,12 @@ func TestQuitBetweenDecisionsOnOneComputer(t *testing.T) {
 }
 
 func TestNewerUpgradeStillWinsAtDispatch(t *testing.T) {
-	f := newFixture(t, -1, -1)
+	f := liveClockFixture(t)
 	ctx := t.Context()
-	f.mustExec("INSERT INTO agent_service_epochs(epoch) VALUES ('old')")
 	started := f.now.Add(-time.Minute)
 	f.seedMetaRun("active", "msg", "running", "foreground", "default", nil, started, started, started, "old")
-	f.mustExec(`INSERT INTO restart_resume_shutdown_hints(id,tenant_id,computer_id,cause,reported_at,expires_at)
-      VALUES ('a',$1,$2,'manual_quit',$3,$4),('b',$1,$2,'clean_restart_update',$3,$4)`, f.tenantID, f.computerID, f.now, f.now.Add(time.Hour))
+	reportHint(t, f, restartresume.ShutdownHintManualQuit)
+	reportHint(t, f, restartresume.ShutdownHintCleanRestartUpdate)
 	if _, err := f.runtimeState.StartEpoch(ctx, "new"); err != nil {
 		t.Fatal(err)
 	}

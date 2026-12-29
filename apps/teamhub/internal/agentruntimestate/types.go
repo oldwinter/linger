@@ -303,6 +303,8 @@ type RunRecoveryContext struct {
 // InterruptedRunEvent carries the pre-termination timestamps of a Run that
 // transitioned to failed so L2 recovery can measure true staleness.
 type InterruptedRunEvent struct {
+	// PreviousEpochStart bounds the shutdown-hint skew window at epoch replacement.
+	PreviousEpochStart    time.Time
 	RunID                 string
 	ContextKey            string
 	Terminal              json.RawMessage

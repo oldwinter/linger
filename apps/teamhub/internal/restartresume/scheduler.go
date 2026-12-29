@@ -44,6 +44,11 @@ func (s *Service) sweep(ctx context.Context, computerID string) (SweepStats, err
 		return stats, err
 	}
 	queries := store.New(s.pool)
+	if computerID == "" {
+		if err := queries.ExpireShutdownHints(ctx, quitLifetime()); err != nil {
+			return stats, err
+		}
+	}
 	expired, err := queries.ExpireStaleManualRestartRecoveries(ctx)
 	if err != nil {
 		return stats, err
@@ -208,18 +213,24 @@ func (s *Service) dispatchCandidateTx(
 	// A quit may commit after classification. Recheck the same device and
 	// run window under the context lock before creating any replacement.
 	cause := rec.InterruptedCause
+	var observed []store.RestartResumeShutdownHint
 	if !settings.ResumeAfterManualQuit {
 		start := snap.StartedAt
 		if !start.Valid {
 			start = snap.CreatedAt
 		}
-		hint, hintErr := queries.GetActiveRestartResumeShutdownHintForRun(ctx, store.GetActiveRestartResumeShutdownHintForRunParams{
-			TenantID: snap.TenantID, ComputerID: snap.ComputerID, RunStartedAt: start,
+		hint, hintErr := queries.LatestShutdownHintAtDispatch(ctx, store.LatestShutdownHintAtDispatchParams{
+			TenantID: snap.TenantID, ComputerID: snap.ComputerID, StartedAt: start,
 		})
 		if hintErr != nil && !errors.Is(hintErr, pgx.ErrNoRows) {
 			return dispatchOutcomeDeferred, hintErr
 		}
-		if hint.Cause == ShutdownHintManualQuit {
+		if hintErr == nil {
+			observed = append(observed, hint)
+		}
+		// The initial snapshot already accounted for clock skew. A hint
+		// carried across an epoch must not override a newer Run's decision.
+		if hint.Cause == ShutdownHintManualQuit && hint.ExpiresAt.Time.After(now) {
 			cause = CauseManualQuit
 		}
 	}
@@ -257,7 +268,15 @@ func (s *Service) dispatchCandidateTx(
 	})
 
 	if decision.State != StateScheduled {
-		if _, err := queries.TransitionScheduledRestartRecoveryState(ctx, store.TransitionScheduledRestartRecoveryStateParams{
+		if decision.State == StateSuppressedManualQuit {
+			n, err := queries.SuppressScheduledRunForQuit(ctx, rec.SourceRunID)
+			if err != nil {
+				return dispatchOutcomeDeferred, err
+			}
+			if n != 1 {
+				return dispatchOutcomeDeferred, ErrConflict
+			}
+		} else if _, err := queries.TransitionScheduledRestartRecoveryState(ctx, store.TransitionScheduledRestartRecoveryStateParams{
 			SourceRunID:       rec.SourceRunID,
 			RecoveryState:     decision.State,
 			SuppressionReason: optionalText(decision.SuppressionReason),
@@ -268,6 +287,9 @@ func (s *Service) dispatchCandidateTx(
 			if err := publishRoomRunInvalidation(ctx, queries, rec.TenantID, rec.StatusRoomID.String); err != nil {
 				return dispatchOutcomeDeferred, err
 			}
+		}
+		if err := consumeObserved(ctx, queries, observed); err != nil {
+			return dispatchOutcomeDeferred, err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return dispatchOutcomeDeferred, err
@@ -288,6 +310,9 @@ func (s *Service) dispatchCandidateTx(
 		return dispatchOutcomeDeferred, err
 	}
 	if err := publishRecoveryRunQueuedTx(ctx, queries, snap, newRunID); err != nil {
+		return dispatchOutcomeDeferred, err
+	}
+	if err := consumeObserved(ctx, queries, observed); err != nil {
 		return dispatchOutcomeDeferred, err
 	}
 	if err := tx.Commit(ctx); err != nil {
