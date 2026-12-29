@@ -17,6 +17,7 @@ export interface InlineQuote {
 }
 
 export interface RoomMessageOutboxScope {
+  memoryOnly?: boolean;
   accountId: string;
   roomId: string;
   tenantId: string;

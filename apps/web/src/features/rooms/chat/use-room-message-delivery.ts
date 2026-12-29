@@ -25,6 +25,7 @@ import {
 } from "./pending-message-failure";
 import {
   browserRoomMessageOutbox,
+  createMemoryRoomMessageOutbox,
   roomMessageReceipt,
   sameScope,
   StaleRoomMessageIntent,
@@ -51,6 +52,10 @@ import { rememberOwnSend } from "./recent-own-sends";
 import type { RoomMessageSender } from "./room-message-sender";
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 import { roomDiagnostic } from "@/lib/room-diagnostics";
+import {
+  invalidateTargetComputerQueries,
+  isTargetComputerError,
+} from "./target-computer-query-invalidation";
 
 type OutgoingMessage = PersistedRoomMessageIntent;
 
@@ -80,7 +85,7 @@ export function useRoomMessageDelivery({
   messagesQueryKey,
   onMessageCommitted,
   onMessagePresented,
-  outbox = browserRoomMessageOutbox,
+  outbox: suppliedOutbox,
   outboxScope,
   roomId,
   membershipRoomId = roomId,
@@ -109,6 +114,12 @@ export function useRoomMessageDelivery({
   membershipRoomId?: string;
   roomId: string;
 }) {
+  const privateOutbox = useMemo(
+    () =>
+      outboxScope.memoryOnly ? createMemoryRoomMessageOutbox() : undefined,
+    [outboxScope.memoryOnly],
+  );
+  const outbox = suppliedOutbox ?? privateOutbox ?? browserRoomMessageOutbox;
   const queryClient = useQueryClient();
   const [outgoing, setOutgoing] = useState<OutgoingMessage[]>([]);
   const t = useT();
@@ -363,7 +374,9 @@ export function useRoomMessageDelivery({
       }
       if (
         options.automatic &&
-        (saved.heldByPerson || saved.status !== "unknown")
+        (saved.targetComputerId ||
+          saved.heldByPerson ||
+          saved.status !== "unknown")
       ) {
         replaceOutgoing(normalizeRestoredIntent(saved));
         return false;
@@ -664,6 +677,9 @@ export function useRoomMessageDelivery({
         body: sending.wireBody,
         expectedMembership: sending.expectedMembership,
         deliveryMode: sending.deliveryMode,
+        ...(sending.targetComputerId
+          ? { targetComputerId: sending.targetComputerId }
+          : {}),
         ...(sending.runtimeDirectives
           ? { runtimeDirectives: sending.runtimeDirectives }
           : {}),
@@ -774,6 +790,27 @@ export function useRoomMessageDelivery({
               membershipRoomId,
             ),
           });
+        }
+        // A definitive device refusal belongs to the still-open composer.
+        // Do not leave a second retryable copy in the durable Outbox.
+        if (error instanceof TeamHubError) {
+          invalidateTargetComputerQueries(
+            queryClient,
+            current.scope.tenantId,
+            error.code,
+          );
+        }
+        if (
+          isNew &&
+          sending.targetComputerId &&
+          error instanceof TeamHubError &&
+          isTargetComputerError(error.code)
+        ) {
+          setOutgoing((items) =>
+            items.filter((item) => item.clientId !== sending.clientId),
+          );
+          await outbox.remove(sending.scope, sending.clientId);
+          throw error;
         }
         // A legacy roster check can fail before the final queue check.
         // Only the queue may retry an unposted draft, even if cleanup fails.
@@ -921,6 +958,12 @@ export function useRoomMessageDelivery({
       contextMessages: value.contextMessages ?? [],
       createdAt: Date.now(),
       deliveryMode: value.deliveryMode,
+      ...(value.targetComputerId
+        ? {
+            targetComputerId: value.targetComputerId,
+            heldByPerson: true as const,
+          }
+        : {}),
       idempotencyKey:
         value.messageIdempotencyKey ??
         value.attachmentIdempotencyKey ??

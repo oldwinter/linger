@@ -47,6 +47,7 @@ export interface RoomMessageSender {
     body: string;
     contextDocumentVersionIds?: string[];
     deliveryMode?: TeamHubMessageDeliveryMode;
+    targetComputerId?: string;
     documentReferences?: TeamHubMessageDocumentReference[];
     idempotencyKey: string;
     mentions: TeamHubActorRef[];
@@ -307,6 +308,9 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
         : { raw_message: "", segments: [] };
       const messageInput = {
         ...content,
+        ...(input.targetComputerId !== undefined
+          ? { target_computer_id: input.targetComputerId }
+          : {}),
         ...(input.deliveryMode ? { delivery_mode: input.deliveryMode } : {}),
         ...(prepared.runtimeDirectives
           ? { runtime_directives: prepared.runtimeDirectives }

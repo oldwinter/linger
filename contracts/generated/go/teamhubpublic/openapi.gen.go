@@ -33027,6 +33027,9 @@ type Message struct {
 	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
 	Segments          []MessageSegment   `json:"segments"`
 
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId Id                    `json:"tenant_id"`
 	Thread   *MessageThreadSummary `json:"thread,omitempty"`
@@ -33239,6 +33242,9 @@ type MessageCreateRequest struct {
 	// RuntimeDirectives Structured slash-command directives attached to a Human conversation Message and forwarded verbatim onto run.start for runtimes that support native slash commands (such as Antigravity /goal).
 	RuntimeDirectives *RuntimeDirectives `json:"runtime_directives,omitempty"`
 	Segments          []MessageSegment   `json:"segments"`
+
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
 
 	// VoiceLiveTurn Marks a Human Message as a turn the caller's own active chat_live VoiceSession answers. TeamHub records it once for that turn. A turn the live model handed to a live task (start_task or reply_to_task) is routed to Room Agents as usual; any other turn does not wake them. The marker never grants authority.
 	VoiceLiveTurn *VoiceLiveTurnMarker `json:"voice_live_turn,omitempty"`
@@ -37294,6 +37300,9 @@ type RoomQueuedMessage struct {
 
 	// TargetAgents Agents whose queued Local Run currently holds this unclaimed Message.
 	TargetAgents []ActorRef `json:"target_agents"`
+
+	// TargetComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TargetComputerId *Id `json:"target_computer_id,omitempty"`
 }
 
 // RoomQueuedMessageCancelResult defines model for RoomQueuedMessageCancelResult.

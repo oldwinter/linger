@@ -46,6 +46,58 @@ describe("Room Message delivery identity", () => {
     vi.unstubAllGlobals();
   });
 
+  it("carries a selected computer through the HTTP outbox and omits it on legacy sends", async () => {
+    const createMessage = vi
+      .fn<TestRouteHandler>()
+      .mockImplementation(() => committedMessage());
+    const { result } = renderLiveDelivery({ createMessage });
+    await act(async () => {
+      await result.current.sendMessage({
+        body: "Selected",
+        files: [],
+        mentions: [],
+        targetComputerId: "comp_b",
+      });
+      await result.current.sendMessage({
+        body: "Default",
+        files: [],
+        mentions: [],
+      });
+    });
+    const bodies = messageBodies(createMessage);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toHaveProperty("target_computer_id", "comp_b");
+    expect(bodies[1]).not.toHaveProperty("target_computer_id");
+  });
+
+  it("does not retry an explicitly refused computer on reconnect", async () => {
+    const createMessage = vi
+      .fn<TestRouteHandler>()
+      .mockImplementation(() =>
+        teamHubErrorResponse(409, "TARGET_COMPUTER_OFFLINE", "Offline"),
+      );
+    const { result, outbox } = renderLiveDelivery({ createMessage });
+    await act(async () => {
+      await expect(
+        result.current.sendMessage({
+          body: "Keep",
+          files: [],
+          mentions: [],
+          targetComputerId: "comp_b",
+        }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: { code: "TARGET_COMPUTER_OFFLINE" },
+      });
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(await outbox.list(testOutboxScope("room-1"))).toEqual([]);
+    expect(result.current.outgoing).toEqual([]);
+    expect(createMessage).toHaveBeenCalledTimes(1);
+  });
+
   it.each([408, 500, 504])(
     "keeps HTTP %i and subsequent refusals on the same uncertain send",
     async (status) => {
