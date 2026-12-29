@@ -15,12 +15,11 @@ type airlock3187ContextKey int
 const (
 	contextKeyInboundTrailerCheck airlock3187ContextKey = iota + 1
 
-	maxPercentDecodeLayers           = 3
-	maxCompactPrefixTailHits         = 16
-	maxCompactPrefixTailBytes        = 512
-	maxNormalizedNumberExponent      = 64
-	maxNormalizedNumberDigitCount    = 64
-	minEmbeddedBase64ContinuationLen = 12
+	maxPercentDecodeLayers        = 3
+	maxCompactPrefixTailHits      = 16
+	maxCompactPrefixTailBytes     = 512
+	maxNormalizedNumberExponent   = 64
+	maxNormalizedNumberDigitCount = 64
 )
 
 func withInboundTrailerCheck(ctx context.Context, check func() bool) context.Context {
@@ -394,7 +393,7 @@ func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, 
 			}
 			if shouldStopUnwrappedBase64Continuation(
 				s, payloadStart, j, tokEnd, limit, prev,
-				rawNextTok, nextTok, hasLineBreak, &prefixNonText,
+				nextTok, hasLineBreak, &prefixNonText,
 			) {
 				break
 			}
@@ -407,19 +406,26 @@ func scanBase64DataURIPayloadEnd(s string, payloadStart, limit int, closeDelim, 
 	return j
 }
 
+func unescapePercentIfNeeded(raw string) string {
+	if !strings.ContainsRune(raw, '%') {
+		return raw
+	}
+	u, err := url.PathUnescape(raw)
+	if err != nil {
+		return ""
+	}
+	return u
+}
+
 func decodeDataURIBase64Chunk(raw string) ([]byte, bool) {
-	unescaped := raw
-	if strings.ContainsRune(raw, '%') {
-		u, err := url.PathUnescape(raw)
-		if err != nil {
-			return nil, false
-		}
-		unescaped = u
+	unescaped := unescapePercentIfNeeded(raw)
+	if unescaped == "" {
+		return nil, false
 	}
 	return decodeBoundedBase64(unescaped)
 }
 
-func nextUnwrappedTokenIsBase64Continuation(s string, pos, limit int, prev byte) bool {
+func peekNextUnwrappedBase64Token(s string, pos, limit int, prev byte) (string, bool) {
 	wsEnd := pos
 	newlines := 0
 	for wsEnd < limit && isASCIIWhitespace(s[wsEnd]) {
@@ -429,7 +435,7 @@ func nextUnwrappedTokenIsBase64Continuation(s string, pos, limit int, prev byte)
 		wsEnd++
 	}
 	if wsEnd == pos || newlines >= 2 || wsEnd >= limit {
-		return false
+		return "", false
 	}
 	tokEnd := wsEnd
 	for tokEnd < limit && !isASCIIWhitespace(s[tokEnd]) {
@@ -439,56 +445,57 @@ func nextUnwrappedTokenIsBase64Continuation(s string, pos, limit int, prev byte)
 		tokEnd++
 	}
 	tok := strings.TrimRight(s[wsEnd:tokEnd], `'"<>)]}.!?;,:`)
-	if tok == "" || !isBase64OrPercentToken(tok) {
+	if tok == "" || !isBase64OrPercentToken(tok) || isOrdinaryProseWord(tok) {
+		return "", false
+	}
+	return tok, true
+}
+
+func isValidUnwrappedBase64PairContinuation(
+	s string,
+	tokEnd, limit int,
+	prev byte,
+	nextUnesc string,
+	hasLineBreak bool,
+) bool {
+	afterTok, ok := peekNextUnwrappedBase64Token(s, tokEnd, limit, prev)
+	if !ok {
 		return false
 	}
-	if isOrdinaryProseWord(tok) {
+	afterUnesc := unescapePercentIfNeeded(afterTok)
+	if afterUnesc == "" || (len(nextUnesc)+len(afterUnesc))%4 != 0 {
 		return false
 	}
-	if isAllUpperASCIIWord(tok) {
-		dec, ok := decodeDataURIBase64Chunk(tok)
-		if !ok || !isValidAuditableTextBytes(dec) {
-			return false
-		}
+	if pairDec, decOK := decodeBoundedBase64(nextUnesc + afterUnesc); decOK && isValidAuditableTextBytes(pairDec) {
+		return true
 	}
-	return true
+	return hasLineBreak && len(nextUnesc) >= 16 && len(nextUnesc)%4 == 0 && !isPureASCIIWord(nextUnesc)
 }
 
 func shouldStopUnwrappedBase64Continuation(
 	s string,
 	payloadStart, j, tokEnd, limit int,
 	prev byte,
-	rawNextTok, nextTok string,
+	nextTok string,
 	hasLineBreak bool,
 	prefixNonText *bool,
 ) bool {
 	if *prefixNonText || j-payloadStart > 4096 {
 		return false
 	}
-	allUpper := isAllUpperASCIIWord(nextTok)
-	pureWord := isPureASCIIWord(nextTok)
-	hasPad := strings.ContainsRune(nextTok, '=')
-	nextDec, nextDecOK := decodeDataURIBase64Chunk(nextTok)
+	nextUnesc := unescapePercentIfNeeded(nextTok)
+	if nextUnesc == "" {
+		return false
+	}
+	allUpper := isAllUpperASCIIWord(nextUnesc)
+	hasPad := strings.ContainsRune(nextUnesc, '=')
+	nextDec, nextDecOK := decodeBoundedBase64(nextUnesc)
 	nextAuditable := nextDecOK && isValidAuditableTextBytes(nextDec)
 
-	stopCandidate := false
-	switch {
-	case !hasLineBreak && allUpper:
-		if !nextAuditable || len(nextTok)%4 != 0 {
-			stopCandidate = true
-		}
-	case !hasLineBreak && !hasPad && !nextAuditable:
-		trailingPunct := len(nextTok) < len(rawNextTok)
-		if (pureWord || trailingPunct || len(nextTok) < minEmbeddedBase64ContinuationLen) &&
-			!nextUnwrappedTokenIsBase64Continuation(s, tokEnd, limit, prev) {
-			stopCandidate = true
-		}
-	case hasLineBreak && allUpper && !nextAuditable:
-		if !nextUnwrappedTokenIsBase64Continuation(s, tokEnd, limit, prev) {
-			stopCandidate = true
-		}
+	if nextAuditable && (len(nextUnesc)%4 == 0 || hasPad || !allUpper) {
+		return false
 	}
-	if !stopCandidate {
+	if isValidUnwrappedBase64PairContinuation(s, tokEnd, limit, prev, nextUnesc, hasLineBreak) {
 		return false
 	}
 

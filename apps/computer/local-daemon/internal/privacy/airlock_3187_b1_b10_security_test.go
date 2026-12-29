@@ -746,12 +746,16 @@ func TestAirlockIssue3187B7B8B9B10ProtocolHeadersNumbersDataURIQueryCompactAndZW
 			"data:text/plain;base64,SGVsbG8= JSON is next",
 			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI is supported.",
 			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON is on the next line.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI CSV export is preferred.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI UTF8 output please.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON CSV XML",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON UTF8 output",
 		}
 		for i, prompt := range benignDataURIs {
 			body := chatMessagesBody(map[string]any{"role": "user", "content": prompt})
 			wantRaw, _ := encodeCanonicalJSON(body)
 			assertExactUpstreamBodyBothTransports(t, PolicyModeStrict, "/v1/chat/completions", body, string(wantRaw))
-			if i == 0 {
+			if i == 0 || i >= 15 {
 				var h2Calls atomic.Int32
 				var gotH2Body atomic.Value
 				h2Srv, h2Client := newTest3187StrictServerH2Capture(t, &h2Calls, &gotH2Body)

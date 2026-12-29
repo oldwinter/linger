@@ -489,6 +489,10 @@ func TestByokAndExternalGatewayProxyIssue3187B3ToB10AndBenignMatrix(t *testing.T
 			"Read data:text/plain;base64,SGVsbG8gd29ybGQh YAML is the output format.",
 			"Read data:text/plain;base64,SGVsbG8gd29ybGQh UTF8 is the encoding.",
 			"data:text/plain;base64,SGVsbG8= JSON is next",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI CSV export is preferred.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh OpenAI UTF8 output please.",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON CSV XML",
+			"Read data:text/plain;base64,SGVsbG8gd29ybGQh\nJSON UTF8 output",
 		} {
 			wantCalls++
 			raw := fmt.Sprintf(`{"messages":[{"content":%q,"role":"user"}],"model":"gpt-5"}`, prompt)
