@@ -444,12 +444,12 @@ func isStrictOpaqueBinaryBase64(tok string, decoded []byte) bool {
 	}
 	hasMagic := hasBinaryFileMagic(decoded)
 	if isOrdinaryProseWord(compact) || isUUIDShape(compact) || isGitSHAShape(compact) ||
-		(!hasMagic && (isHexDigestToken(compact) || isPureHexString(compact))) ||
+		(!hasMagic && (isHexDigestToken(compact) || isPureHexString(compact) || isCamelCaseCodeIdentifier(compact))) ||
 		isBenignModelPathSegment(compact) || isDatedProtocolTag(compact) {
 		return false
 	}
 	if len(compact) <= 96 && isKnownProviderIDPrefixToken(compact) && !hasMagic {
-		return false
+		return hasProviderIDExplicitBinarySuffix3265(compact)
 	}
 	if strings.ContainsRune(compact, '/') && !hasMagic && looksLikeBenignSlashToken(compact) {
 		return false
@@ -508,15 +508,24 @@ func inspectDecodedBase64Bytes(tok string, decoded []byte, depth int, trusted op
 			appendDecodedTextInspectionSlots(utf16Text, depth+1, trusted, slots)
 		}
 	}
+	if utf32Text, ok := decodeUTF32TextIfLikely(decoded); ok {
+		appendReadOnlyTextSlot(utf32Text, false, slots)
+		if depth < maxBase64DecodeDepth {
+			appendDecodedTextInspectionSlots(utf32Text, depth+1, trusted, slots)
+		}
+	}
 	opaqueBinary := isStrictOpaqueBinaryBase64(tok, decoded)
 	nestedTrusted := opaqueTokenChecker(nil)
 	if opaqueBinary || hasBinaryFileMagic(decoded) {
 		nestedTrusted = trusted
 	}
 	if opaqueBinary && trusted != nil {
-		if hasBinaryFileMagic(decoded) {
+		switch {
+		case hasBinaryFileMagic(decoded):
 			trusted(strictDataURIRecordKind, "opaque_binary_base64")
-		} else {
+		case hasExplicitControlHeavyBinary3265(decoded):
+			trusted(strictBinaryBase64RecordKind, strictBinaryBase64ExplicitReason)
+		default:
 			trusted(strictBinaryBase64RecordKind, "opaque_binary_base64")
 		}
 	}

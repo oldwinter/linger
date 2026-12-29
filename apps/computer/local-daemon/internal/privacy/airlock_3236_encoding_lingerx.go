@@ -85,11 +85,21 @@ func appendBoundedPercentDecodedSlotsLenient(
 		appendStringEncodedInspectionSlots(s, strictTracker, slots)
 	}
 
+	if broken, changed := lenientPercentDecodeBreakInvalid(raw, false); changed && broken != raw {
+		emitDecoded(broken)
+	}
+	if brokenQ, changed := lenientPercentDecodeBreakInvalid(raw, true); changed && brokenQ != raw {
+		emitDecoded(brokenQ)
+	}
+
 	curPath := raw
 	curQuery := raw
 	for range maxPercentDecodeLayers {
 		advanced := false
 		if curPath != "" && strings.IndexByte(curPath, '%') >= 0 {
+			if broken, changed := lenientPercentDecodeBreakInvalid(curPath, false); changed && broken != curPath {
+				emitDecoded(broken)
+			}
 			if nextPath, pctChanged, _ := lenientPercentDecode(curPath, false); pctChanged && nextPath != curPath {
 				emitDecoded(nextPath)
 				curPath = nextPath
@@ -101,6 +111,9 @@ func appendBoundedPercentDecodedSlotsLenient(
 			curPath = ""
 		}
 		if curQuery != "" && strings.IndexByte(curQuery, '%') >= 0 {
+			if broken, changed := lenientPercentDecodeBreakInvalid(curQuery, true); changed && broken != curQuery {
+				emitDecoded(broken)
+			}
 			if nextQuery, pctChanged, anyChanged := lenientPercentDecode(curQuery, true); anyChanged && nextQuery != curQuery {
 				emitDecoded(nextQuery)
 				if pctChanged {
@@ -137,11 +150,20 @@ func appendBoundedPercentDecodedSlotsLenient(
 }
 
 func appendNestedQueryPercentDecodes(s string, emit func(string), depthExceeded *bool) {
+	if broken, changed := lenientPercentDecodeBreakInvalid(s, false); changed && broken != s {
+		emit(broken)
+	}
+	if brokenQ, changed := lenientPercentDecodeBreakInvalid(s, true); changed && brokenQ != s {
+		emit(brokenQ)
+	}
 	curPath := s
 	curQuery := s
 	for range 2 {
 		advanced := false
 		if curPath != "" && strings.IndexByte(curPath, '%') >= 0 {
+			if broken, changed := lenientPercentDecodeBreakInvalid(curPath, false); changed && broken != curPath {
+				emit(broken)
+			}
 			if nextPath, pctChanged, _ := lenientPercentDecode(curPath, false); pctChanged && nextPath != curPath {
 				emit(nextPath)
 				curPath = nextPath
@@ -153,6 +175,9 @@ func appendNestedQueryPercentDecodes(s string, emit func(string), depthExceeded 
 			curPath = ""
 		}
 		if curQuery != "" && strings.IndexByte(curQuery, '%') >= 0 {
+			if broken, changed := lenientPercentDecodeBreakInvalid(curQuery, true); changed && broken != curQuery {
+				emit(broken)
+			}
 			if nextQuery, pctChanged, anyChanged := lenientPercentDecode(curQuery, true); anyChanged && nextQuery != curQuery {
 				emit(nextQuery)
 				if pctChanged {
@@ -185,10 +210,16 @@ func appendNestedQueryPercentDecodes(s string, emit func(string), depthExceeded 
 }
 
 func appendNestedPathPercentDecodes(s string, emit func(string), depthExceeded *bool) {
+	if broken, changed := lenientPercentDecodeBreakInvalid(s, false); changed && broken != s {
+		emit(broken)
+	}
 	cur := s
 	for range 2 {
 		if strings.IndexByte(cur, '%') < 0 {
 			return
+		}
+		if broken, changed := lenientPercentDecodeBreakInvalid(cur, false); changed && broken != cur {
+			emit(broken)
 		}
 		next, pctChanged, _ := lenientPercentDecode(cur, false)
 		if !pctChanged || next == cur {
@@ -204,31 +235,16 @@ func appendNestedPathPercentDecodes(s string, emit func(string), depthExceeded *
 	}
 }
 
-// isZeroWidthFormatRuneExpanded matches every Unicode format control (Cf:
-// ZWSP/ZWNJ/ZWJ/BOM/WJ/BiDi marks & isolates/invisible math/Tag characters),
-// soft hyphen, CGJ, MVS, variation selectors (BMP + supplemental), and the
-// full Unicode Tag block with a zero-allocation ASCII fast path.
+// isZeroWidthFormatRuneExpanded matches every Unicode format control (Cf),
+// soft hyphen, combining diacritical marks (U+0300..U+036F), Hangul invisible
+// fillers (U+115F, U+1160, U+3164, U+FFA0), MVS, variation selectors, and the
+// Unicode Tag block with a zero-allocation ASCII fast path.
 func isZeroWidthFormatRuneExpanded(r rune) bool {
-	if r < 0x80 {
-		return false
-	}
-	return r == 0x00AD ||
-		r == 0x034F ||
-		r == 0x180E ||
-		(r >= 0xFE00 && r <= 0xFE0F) ||
-		(r >= 0xE0000 && r <= 0xE007F) ||
-		(r >= 0xE0100 && r <= 0xE01EF) ||
-		unicode.Is(unicode.Cf, r)
+	return isZeroWidthFormatRune3265(r)
 }
 
 func normalizeFullwidthASCIIRune(r rune) (rune, bool) {
-	if r >= 0xFF01 && r <= 0xFF5E {
-		return r - 0xFEE0, true
-	}
-	if r == 0x3000 {
-		return ' ', true
-	}
-	return r, false
+	return normalizeConfusableASCIIRune3265(r)
 }
 
 // needsInvisibleOrFullwidthNormalize returns false with zero allocations for
@@ -361,10 +377,9 @@ func peekUnwrappedBase64RunToken(s string, pos, limit int, prev byte) (tok strin
 }
 
 // isValidUnwrappedBase64RunContinuation looks ahead across a small bounded run
-// of consecutive whitespace-separated base64 chunks (such as 3-char chunks
-// "MTIz LTQ 1LT Y3O Dk=") and reports whether joining 2..K chunks yields either
-// explicitly padded base64 ending in '=' / '==' (length % 4 == 0) or aligned
-// base64 that decodes cleanly to valid auditable UTF-8 text.
+// of consecutive whitespace-separated base64 chunks (including 1-char and
+// 3-char splits) and reports whether joining 2..K chunks yields padded or
+// auditable base64.
 func isValidUnwrappedBase64RunContinuation(
 	s string,
 	tokEnd, limit int,
@@ -372,45 +387,7 @@ func isValidUnwrappedBase64RunContinuation(
 	firstUnesc string,
 	firstWasOrdinaryProse bool,
 ) bool {
-	var joined strings.Builder
-	joined.WriteString(firstUnesc)
-	hasNonProse := !firstWasOrdinaryProse
-	pos := tokEnd
-
-	for step := 1; step < maxLenientUnwrappedLookaheadTokens; step++ {
-		tok, nextPos, trimmedRight, ok := peekUnwrappedBase64RunToken(s, pos, limit, prev)
-		if !ok {
-			return false
-		}
-		unesc := unescapePercentIfNeeded(tok)
-		if unesc == "" || joined.Len()+len(unesc) > maxLenientUnwrappedLookaheadBytes {
-			return false
-		}
-		if !isOrdinaryProseWord(unesc) {
-			hasNonProse = true
-		}
-		joined.WriteString(unesc)
-		cand := joined.String()
-
-		if strings.ContainsRune(unesc, '=') {
-			if hasValidTrailingBase64Pad(cand) {
-				if _, decOK := decodeBoundedBase64(cand); decOK {
-					return true
-				}
-			}
-			return false
-		}
-		if len(cand)%4 == 0 && hasNonProse {
-			if dec, decOK := decodeBoundedBase64(cand); decOK && isValidAuditableTextBytes(dec) {
-				return true
-			}
-		}
-		if trimmedRight {
-			return false
-		}
-		pos = nextPos
-	}
-	return false
+	return isValidUnwrappedBase64RunContinuation3265(s, tokEnd, limit, prev, firstUnesc, firstWasOrdinaryProse)
 }
 
 // isShortLineBinaryContinuation detects short-line (<32 char) unpadded binary
@@ -552,78 +529,10 @@ func isPureHexString(s string) bool {
 }
 
 // isCamelCaseCodeIdentifier structurally recognizes ordinary ASCII camelCase /
-// PascalCase identifiers (including those containing a single short numeric tag
-// such as getCustomerOrderByIdV2, calculateSHA256Checksum,
-// http2ConnectionPoolSize, convertStringToUTF8Bytes, or
-// getHTTP2ConnectionStatus) without word lists, while rejecting random
-// high-entropy secrets.
+// PascalCase code and test identifiers without word lists while rejecting
+// random high-entropy secrets and opaque base64 blobs.
 func isCamelCaseCodeIdentifier(s string) bool {
-	if len(s) < 8 || len(s) > 96 {
-		return false
-	}
-	c0 := s[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
-		return false
-	}
-	var (
-		hasUpper, hasLower bool
-		lowerChars         int
-		digits             int
-		digitRuns          int
-		inDigit            bool
-		lowerRun           int
-		lowerRun3Chars     int
-		lowerRun3Count     int
-		maxLowerRun        int
-	)
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= 'a' && c <= 'z':
-			hasLower = true
-			lowerChars++
-			lowerRun++
-			if lowerRun > maxLowerRun {
-				maxLowerRun = lowerRun
-			}
-			inDigit = false
-		case c >= 'A' && c <= 'Z':
-			hasUpper = true
-			if lowerRun >= 3 {
-				lowerRun3Chars += lowerRun
-				lowerRun3Count++
-			}
-			lowerRun = 0
-			inDigit = false
-		case c >= '0' && c <= '9':
-			if lowerRun >= 3 {
-				lowerRun3Chars += lowerRun
-				lowerRun3Count++
-			}
-			lowerRun = 0
-			digits++
-			if !inDigit {
-				digitRuns++
-				inDigit = true
-			}
-		default:
-			return false
-		}
-	}
-	if lowerRun >= 3 {
-		lowerRun3Chars += lowerRun
-		lowerRun3Count++
-	}
-	if !hasUpper || !hasLower {
-		return false
-	}
-	if digitRuns > 1 || digits > 4 {
-		return false
-	}
-	if lowerChars*5 < len(s)*3 || lowerRun3Chars*2 < len(s) {
-		return false
-	}
-	return lowerRun3Count >= 2 || maxLowerRun >= 5
+	return isCamelCaseCodeIdentifier3265(s)
 }
 
 // isPureHexOrHyphenHex reports whether s is a single-case hexadecimal string
@@ -714,59 +623,7 @@ func hasEdgeOrConsecutiveSlugSep(s string) bool {
 // camelCase/PascalCase identifiers, words, UUIDs, hex digests, provider IDs,
 // and benign slugs.
 func isStrictOpaqueShortRawURLBinary(compact string, decoded []byte) bool {
-	if len(decoded) < minShortRawURLBinaryAutoBlockBytes {
-		return false
-	}
-	if isPureHexString(compact) || isPureHexOrHyphenHex(compact) || isLowercasePrefixHexID(compact) ||
-		isAllUpperASCIIWord(compact) ||
-		(isLowercaseBenignPathSlug(compact) && !hasEdgeOrConsecutiveSlugSep(compact)) ||
-		isUpperSnakeCaseIdentifier(compact) || allASCIIBase10(compact) ||
-		isCamelCaseCodeIdentifier(compact) {
-		return false
-	}
-	var (
-		hasNul               bool
-		controlNonWhitespace int
-		nonPrintable         int
-	)
-	for _, c := range decoded {
-		if c == 0 {
-			hasNul = true
-			controlNonWhitespace++
-			nonPrintable++
-			continue
-		}
-		if c == '\t' || c == '\n' || c == '\r' || (c >= 0x20 && c <= 0x7e) {
-			continue
-		}
-		nonPrintable++
-		if c < 0x20 || c == 0x7f {
-			controlNonWhitespace++
-		}
-	}
-	utf8Valid := utf8.Valid(decoded)
-	if !hasNul && utf8Valid && controlNonWhitespace == 0 {
-		return false
-	}
-	if len(decoded) < midShortRawURLBinaryAutoBlockBytes {
-		// Short (16..39 decoded bytes) pure-alphanumeric tokens must contain
-		// an explicit NUL byte AND high control-byte density (>= 1/3) so
-		// ordinary identifiers such as getCustomerOrderByIdV2 or
-		// calculateSHA256Checksum never false-positive, while low-byte binary
-		// payloads (e.g. 0x00..0x0f RawURLEncoding) remain blocked.
-		if !strings.ContainsAny(compact, "+/=-_") {
-			return hasNul && controlNonWhitespace*3 >= len(decoded)
-		}
-		return (hasNul && controlNonWhitespace*3 >= len(decoded)) ||
-			(!utf8Valid && (hasNul || controlNonWhitespace >= 2 || nonPrintable*5 >= len(decoded)*2))
-	}
-	// Medium (40..63 decoded bytes / >=54 base64 chars, e.g. 60 B arbitrary
-	// RawURLEncoding binary): exempt pure-letter camelCase words and require
-	// invalid UTF-8 plus strong binary byte distribution.
-	if isPureASCIIWord(compact) {
-		return false
-	}
-	return !utf8Valid && (hasNul || controlNonWhitespace >= 2 || nonPrintable*5 >= len(decoded)*2)
+	return isStrictOpaqueShortRawURLBinary3265(compact, decoded)
 }
 
 func compactSubScanBase64Tracker(raw string, trusted opaqueTokenChecker) opaqueTokenChecker {
@@ -777,7 +634,7 @@ func compactSubScanBase64Tracker(raw string, trusted opaqueTokenChecker) opaqueT
 		return trusted
 	}
 	return func(kind opaqueTokenKind, value string) bool {
-		if kind == strictBinaryBase64RecordKind {
+		if kind == strictBinaryBase64RecordKind && value != strictBinaryBase64ExplicitReason {
 			return false
 		}
 		return trusted(kind, value)
@@ -893,18 +750,20 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 		allOrdinaryProse := true
 		allWordOrSnake := true
 		hasPadOrStdSym := false
-		uniformWrap := len(lines[0]) >= 16 && len(lines[0])%4 == 0
+		uniformWrap := (len(lines[0]) >= 16 && len(lines) >= 2) || (len(lines[0]) >= 8 && len(lines) >= 3)
 		for idx, ln := range lines {
 			if !isOrdinaryProseWord(ln) {
 				allOrdinaryProse = false
 			}
-			if !isPureASCIIWord(ln) && !isUpperSnakeCaseIdentifier(ln) && !isLowercaseBenignPathSlug(ln) {
+			if !isPureASCIIWord(ln) && !isUpperSnakeCaseIdentifier(ln) && !isLowercaseBenignPathSlug(ln) && !isCamelCaseCodeIdentifier(ln) {
 				allWordOrSnake = false
 			}
 			if strings.ContainsAny(ln, "+/=") {
 				hasPadOrStdSym = true
 			}
 			if idx < len(lines)-1 && len(ln) != len(lines[0]) {
+				uniformWrap = false
+			} else if idx == len(lines)-1 && len(ln) > len(lines[0]) {
 				uniformWrap = false
 			}
 		}
@@ -931,6 +790,10 @@ func appendMultilineWrappedBase64Slots(raw string, depth int, trusted opaqueToke
 			return
 		}
 		if _, isUTF16 := decodeUTF16TextIfLikely(decoded); isUTF16 {
+			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
+			return
+		}
+		if _, isUTF32 := decodeUTF32TextIfLikely(decoded); isUTF32 {
 			inspectDecodedBase64Bytes(joined, decoded, depth, trusted, slots)
 			return
 		}
