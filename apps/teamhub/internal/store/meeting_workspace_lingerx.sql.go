@@ -138,28 +138,175 @@ func (q *Queries) ClearMeetingSelfSpeaker(ctx context.Context, arg ClearMeetingS
 	return err
 }
 
-const clearUncommittedMeetingSummaryConfig = `-- name: ClearUncommittedMeetingSummaryConfig :exec
-UPDATE public.meeting_summary_configs
-SET template_id = NULL,
-    length_mode = NULL,
-    calendar_series_id = NULL,
-    manual_requested_at = NULL,
-    updated_at = clock_timestamp()
-WHERE tenant_id = $1::text
-  AND owner_actor_id = $2::text
-  AND capture_session_id = $3::text
-  AND last_summary_memo_fused = true
+const confirmAgentMeetingSummaryConfig = `-- name: ConfirmAgentMeetingSummaryConfig :one
+INSERT INTO public.meeting_summary_configs (
+    tenant_id,
+    owner_actor_id,
+    capture_session_id,
+    manual_requested_at,
+    last_summary_memo_fused,
+    updated_at
+) VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    COALESCE($4::timestamptz, clock_timestamp()),
+    $5::boolean,
+    'epoch'::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
+SET manual_requested_at = GREATEST(
+        COALESCE(public.meeting_summary_configs.manual_requested_at, '-infinity'::timestamptz),
+        COALESCE($4::timestamptz, clock_timestamp())
+    ),
+    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused
+RETURNING tenant_id, owner_actor_id, capture_session_id, template_id, length_mode, calendar_series_id, manual_requested_at, last_summary_memo_fused, updated_at
 `
 
-type ClearUncommittedMeetingSummaryConfigParams struct {
-	TenantID         string `json:"tenant_id"`
-	OwnerActorID     string `json:"owner_actor_id"`
-	CaptureSessionID string `json:"capture_session_id"`
+type ConfirmAgentMeetingSummaryConfigParams struct {
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	CaptureSessionID     string             `json:"capture_session_id"`
+	AcceptedAt           pgtype.Timestamptz `json:"accepted_at"`
+	LastSummaryMemoFused bool               `json:"last_summary_memo_fused"`
 }
 
-func (q *Queries) ClearUncommittedMeetingSummaryConfig(ctx context.Context, arg ClearUncommittedMeetingSummaryConfigParams) error {
-	_, err := q.db.Exec(ctx, clearUncommittedMeetingSummaryConfig, arg.TenantID, arg.OwnerActorID, arg.CaptureSessionID)
-	return err
+func (q *Queries) ConfirmAgentMeetingSummaryConfig(ctx context.Context, arg ConfirmAgentMeetingSummaryConfigParams) (MeetingSummaryConfig, error) {
+	row := q.db.QueryRow(ctx, confirmAgentMeetingSummaryConfig,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.CaptureSessionID,
+		arg.AcceptedAt,
+		arg.LastSummaryMemoFused,
+	)
+	var i MeetingSummaryConfig
+	err := row.Scan(
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.CaptureSessionID,
+		&i.TemplateID,
+		&i.LengthMode,
+		&i.CalendarSeriesID,
+		&i.ManualRequestedAt,
+		&i.LastSummaryMemoFused,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const confirmWebMeetingSummaryConfig = `-- name: ConfirmWebMeetingSummaryConfig :one
+WITH resolved AS (
+    SELECT
+        CASE
+            WHEN $8::text IS NULL THEN NULL::text
+            WHEN $9::boolean THEN $8::text
+            WHEN EXISTS (
+                SELECT 1
+                FROM public.meeting_summary_templates tpl
+                WHERE tpl.tenant_id = $1::text
+                  AND tpl.owner_actor_id = $2::text
+                  AND tpl.id = $8::text
+            ) THEN $8::text
+            ELSE NULL::text
+        END AS template_id,
+        COALESCE($7::timestamptz, clock_timestamp()) AS insert_at
+)
+INSERT INTO public.meeting_summary_configs (
+    tenant_id,
+    owner_actor_id,
+    capture_session_id,
+    template_id,
+    length_mode,
+    calendar_series_id,
+    manual_requested_at,
+    last_summary_memo_fused,
+    updated_at
+)
+SELECT
+    $1::text,
+    $2::text,
+    $3::text,
+    resolved.template_id,
+    $4::text,
+    $5::text,
+    resolved.insert_at,
+    $6::boolean,
+    resolved.insert_at
+FROM resolved
+ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
+SET template_id = CASE
+        WHEN $7::timestamptz IS NULL
+          OR $7::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.template_id
+        ELSE public.meeting_summary_configs.template_id
+    END,
+    length_mode = CASE
+        WHEN $7::timestamptz IS NULL
+          OR $7::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.length_mode
+        ELSE public.meeting_summary_configs.length_mode
+    END,
+    calendar_series_id = CASE
+        WHEN $7::timestamptz IS NULL
+          OR $7::timestamptz > public.meeting_summary_configs.updated_at
+        THEN EXCLUDED.calendar_series_id
+        ELSE public.meeting_summary_configs.calendar_series_id
+    END,
+    manual_requested_at = GREATEST(
+        COALESCE(public.meeting_summary_configs.manual_requested_at, '-infinity'::timestamptz),
+        COALESCE(
+            $7::timestamptz,
+            GREATEST(clock_timestamp(), public.meeting_summary_configs.updated_at + interval '1 microsecond')
+        )
+    ),
+    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
+    updated_at = CASE
+        WHEN $7::timestamptz IS NULL
+        THEN GREATEST(clock_timestamp(), public.meeting_summary_configs.updated_at + interval '1 microsecond')
+        WHEN $7::timestamptz > public.meeting_summary_configs.updated_at
+        THEN $7::timestamptz
+        ELSE public.meeting_summary_configs.updated_at
+    END
+RETURNING tenant_id, owner_actor_id, capture_session_id, template_id, length_mode, calendar_series_id, manual_requested_at, last_summary_memo_fused, updated_at
+`
+
+type ConfirmWebMeetingSummaryConfigParams struct {
+	TenantID             string             `json:"tenant_id"`
+	OwnerActorID         string             `json:"owner_actor_id"`
+	CaptureSessionID     string             `json:"capture_session_id"`
+	LengthMode           pgtype.Text        `json:"length_mode"`
+	CalendarSeriesID     pgtype.Text        `json:"calendar_series_id"`
+	LastSummaryMemoFused bool               `json:"last_summary_memo_fused"`
+	AcceptedAt           pgtype.Timestamptz `json:"accepted_at"`
+	TemplateID           pgtype.Text        `json:"template_id"`
+	TemplateIsBuiltin    bool               `json:"template_is_builtin"`
+}
+
+func (q *Queries) ConfirmWebMeetingSummaryConfig(ctx context.Context, arg ConfirmWebMeetingSummaryConfigParams) (MeetingSummaryConfig, error) {
+	row := q.db.QueryRow(ctx, confirmWebMeetingSummaryConfig,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.CaptureSessionID,
+		arg.LengthMode,
+		arg.CalendarSeriesID,
+		arg.LastSummaryMemoFused,
+		arg.AcceptedAt,
+		arg.TemplateID,
+		arg.TemplateIsBuiltin,
+	)
+	var i MeetingSummaryConfig
+	err := row.Scan(
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.CaptureSessionID,
+		&i.TemplateID,
+		&i.LengthMode,
+		&i.CalendarSeriesID,
+		&i.ManualRequestedAt,
+		&i.LastSummaryMemoFused,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const createMeetingSummaryTemplate = `-- name: CreateMeetingSummaryTemplate :one
@@ -333,25 +480,6 @@ type DeleteSeriesDefaultsForTemplateParams struct {
 
 func (q *Queries) DeleteSeriesDefaultsForTemplate(ctx context.Context, arg DeleteSeriesDefaultsForTemplateParams) error {
 	_, err := q.db.Exec(ctx, deleteSeriesDefaultsForTemplate, arg.TenantID, arg.OwnerActorID, arg.TemplateID)
-	return err
-}
-
-const deleteUntaintedMeetingSummaryConfig = `-- name: DeleteUntaintedMeetingSummaryConfig :exec
-DELETE FROM public.meeting_summary_configs
-WHERE tenant_id = $1::text
-  AND owner_actor_id = $2::text
-  AND capture_session_id = $3::text
-  AND last_summary_memo_fused = false
-`
-
-type DeleteUntaintedMeetingSummaryConfigParams struct {
-	TenantID         string `json:"tenant_id"`
-	OwnerActorID     string `json:"owner_actor_id"`
-	CaptureSessionID string `json:"capture_session_id"`
-}
-
-func (q *Queries) DeleteUntaintedMeetingSummaryConfig(ctx context.Context, arg DeleteUntaintedMeetingSummaryConfigParams) error {
-	_, err := q.db.Exec(ctx, deleteUntaintedMeetingSummaryConfig, arg.TenantID, arg.OwnerActorID, arg.CaptureSessionID)
 	return err
 }
 
@@ -897,6 +1025,46 @@ func (q *Queries) ListMeetingSummaryTemplates(ctx context.Context, arg ListMeeti
 	return items, nil
 }
 
+const lockMeetingSummaryConfig = `-- name: LockMeetingSummaryConfig :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended(
+        'meeting_summary_config:' || $1::text || ':' || $2::text || ':' || $3::text,
+        0
+    )
+)
+`
+
+type LockMeetingSummaryConfigParams struct {
+	TenantID         string `json:"tenant_id"`
+	OwnerActorID     string `json:"owner_actor_id"`
+	CaptureSessionID string `json:"capture_session_id"`
+}
+
+func (q *Queries) LockMeetingSummaryConfig(ctx context.Context, arg LockMeetingSummaryConfigParams) error {
+	_, err := q.db.Exec(ctx, lockMeetingSummaryConfig, arg.TenantID, arg.OwnerActorID, arg.CaptureSessionID)
+	return err
+}
+
+const lockMeetingSummaryTemplateForShare = `-- name: LockMeetingSummaryTemplateForShare :exec
+SELECT 1
+FROM public.meeting_summary_templates
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND id = $3::text
+FOR SHARE
+`
+
+type LockMeetingSummaryTemplateForShareParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	TemplateID   string `json:"template_id"`
+}
+
+func (q *Queries) LockMeetingSummaryTemplateForShare(ctx context.Context, arg LockMeetingSummaryTemplateForShareParams) error {
+	_, err := q.db.Exec(ctx, lockMeetingSummaryTemplateForShare, arg.TenantID, arg.OwnerActorID, arg.TemplateID)
+	return err
+}
+
 const markMeetingSummaryMemoFused = `-- name: MarkMeetingSummaryMemoFused :exec
 INSERT INTO public.meeting_summary_configs (
     tenant_id,
@@ -909,11 +1077,10 @@ INSERT INTO public.meeting_summary_configs (
     $2::text,
     $3::text,
     $4::boolean,
-    clock_timestamp()
+    'epoch'::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
-SET last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
-    updated_at = clock_timestamp()
+SET last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused
 `
 
 type MarkMeetingSummaryMemoFusedParams struct {
@@ -964,12 +1131,21 @@ func (q *Queries) ResetDeletedTemplateFromPreferences(ctx context.Context, arg R
 }
 
 const resetSummaryConfigsForTemplate = `-- name: ResetSummaryConfigsForTemplate :exec
-UPDATE public.meeting_summary_configs
-SET template_id = NULL,
-    updated_at = clock_timestamp()
-WHERE tenant_id = $1::text
-  AND owner_actor_id = $2::text
-  AND template_id = $3::text
+WITH targets AS (
+    SELECT tenant_id, owner_actor_id, capture_session_id
+    FROM public.meeting_summary_configs
+    WHERE tenant_id = $1::text
+      AND owner_actor_id = $2::text
+      AND template_id = $3::text
+    ORDER BY capture_session_id ASC
+    FOR UPDATE
+)
+UPDATE public.meeting_summary_configs cfg
+SET template_id = NULL
+FROM targets
+WHERE cfg.tenant_id = targets.tenant_id
+  AND cfg.owner_actor_id = targets.owner_actor_id
+  AND cfg.capture_session_id = targets.capture_session_id
 `
 
 type ResetSummaryConfigsForTemplateParams struct {
@@ -980,46 +1156,6 @@ type ResetSummaryConfigsForTemplateParams struct {
 
 func (q *Queries) ResetSummaryConfigsForTemplate(ctx context.Context, arg ResetSummaryConfigsForTemplateParams) error {
 	_, err := q.db.Exec(ctx, resetSummaryConfigsForTemplate, arg.TenantID, arg.OwnerActorID, arg.TemplateID)
-	return err
-}
-
-const restoreMeetingSummaryConfig = `-- name: RestoreMeetingSummaryConfig :exec
-UPDATE public.meeting_summary_configs
-SET template_id = $1::text,
-    length_mode = $2::text,
-    calendar_series_id = $3::text,
-    manual_requested_at = $4::timestamptz,
-    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR $5::boolean,
-    updated_at = $6::timestamptz
-WHERE tenant_id = $7::text
-  AND owner_actor_id = $8::text
-  AND capture_session_id = $9::text
-`
-
-type RestoreMeetingSummaryConfigParams struct {
-	TemplateID           pgtype.Text        `json:"template_id"`
-	LengthMode           pgtype.Text        `json:"length_mode"`
-	CalendarSeriesID     pgtype.Text        `json:"calendar_series_id"`
-	ManualRequestedAt    pgtype.Timestamptz `json:"manual_requested_at"`
-	LastSummaryMemoFused bool               `json:"last_summary_memo_fused"`
-	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
-	TenantID             string             `json:"tenant_id"`
-	OwnerActorID         string             `json:"owner_actor_id"`
-	CaptureSessionID     string             `json:"capture_session_id"`
-}
-
-func (q *Queries) RestoreMeetingSummaryConfig(ctx context.Context, arg RestoreMeetingSummaryConfigParams) error {
-	_, err := q.db.Exec(ctx, restoreMeetingSummaryConfig,
-		arg.TemplateID,
-		arg.LengthMode,
-		arg.CalendarSeriesID,
-		arg.ManualRequestedAt,
-		arg.LastSummaryMemoFused,
-		arg.UpdatedAt,
-		arg.TenantID,
-		arg.OwnerActorID,
-		arg.CaptureSessionID,
-	)
 	return err
 }
 
@@ -1322,75 +1458,6 @@ func (q *Queries) UpsertMeetingSpeakerBinding(ctx context.Context, arg UpsertMee
 		&i.WikiContactID,
 		&i.ContactDocumentID,
 		&i.IsSelf,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const upsertMeetingSummaryConfig = `-- name: UpsertMeetingSummaryConfig :one
-INSERT INTO public.meeting_summary_configs (
-    tenant_id,
-    owner_actor_id,
-    capture_session_id,
-    template_id,
-    length_mode,
-    calendar_series_id,
-    manual_requested_at,
-    last_summary_memo_fused,
-    updated_at
-) VALUES (
-    $1::text,
-    $2::text,
-    $3::text,
-    $4::text,
-    $5::text,
-    $6::text,
-    $7::timestamptz,
-    $8::boolean,
-    clock_timestamp()
-)
-ON CONFLICT (tenant_id, owner_actor_id, capture_session_id) DO UPDATE
-SET template_id = EXCLUDED.template_id,
-    length_mode = EXCLUDED.length_mode,
-    calendar_series_id = EXCLUDED.calendar_series_id,
-    manual_requested_at = COALESCE(EXCLUDED.manual_requested_at, public.meeting_summary_configs.manual_requested_at),
-    last_summary_memo_fused = public.meeting_summary_configs.last_summary_memo_fused OR EXCLUDED.last_summary_memo_fused,
-    updated_at = clock_timestamp()
-RETURNING tenant_id, owner_actor_id, capture_session_id, template_id, length_mode, calendar_series_id, manual_requested_at, last_summary_memo_fused, updated_at
-`
-
-type UpsertMeetingSummaryConfigParams struct {
-	TenantID             string             `json:"tenant_id"`
-	OwnerActorID         string             `json:"owner_actor_id"`
-	CaptureSessionID     string             `json:"capture_session_id"`
-	TemplateID           pgtype.Text        `json:"template_id"`
-	LengthMode           pgtype.Text        `json:"length_mode"`
-	CalendarSeriesID     pgtype.Text        `json:"calendar_series_id"`
-	ManualRequestedAt    pgtype.Timestamptz `json:"manual_requested_at"`
-	LastSummaryMemoFused bool               `json:"last_summary_memo_fused"`
-}
-
-func (q *Queries) UpsertMeetingSummaryConfig(ctx context.Context, arg UpsertMeetingSummaryConfigParams) (MeetingSummaryConfig, error) {
-	row := q.db.QueryRow(ctx, upsertMeetingSummaryConfig,
-		arg.TenantID,
-		arg.OwnerActorID,
-		arg.CaptureSessionID,
-		arg.TemplateID,
-		arg.LengthMode,
-		arg.CalendarSeriesID,
-		arg.ManualRequestedAt,
-		arg.LastSummaryMemoFused,
-	)
-	var i MeetingSummaryConfig
-	err := row.Scan(
-		&i.TenantID,
-		&i.OwnerActorID,
-		&i.CaptureSessionID,
-		&i.TemplateID,
-		&i.LengthMode,
-		&i.CalendarSeriesID,
-		&i.ManualRequestedAt,
-		&i.LastSummaryMemoFused,
 		&i.UpdatedAt,
 	)
 	return i, err

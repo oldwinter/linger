@@ -507,7 +507,7 @@ export async function collectRecordingSession(
     subject,
     candidate,
   );
-  if (checkpoint && previousSession) {
+  if (!options.forceRegenerate && checkpoint && previousSession) {
     const unchanged = await syncRecordingTitle(
       options.memoryRoot,
       subject,

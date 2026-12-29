@@ -179,9 +179,18 @@ describe("Memory HTTP surface", () => {
       // Without a published Wiki consumer this route fails before reading the body.
       if (method !== "POST" || route.endsWith("published-wiki-graph-updates"))
         continue;
+      // Meeting summary regeneration allows up to 64 KiB for custom template payloads; other routes allow 16 KiB.
+      const oversizedChars =
+        route ===
+        `/internal/v1/memory/meetings/${sampleParams.captureSessionId}/regenerate`
+          ? 65_537
+          : 17_000;
       for (const [body, message] of [
         ["{", /JSON/u],
-        [`{"x":"${"a".repeat(17_000)}"}`, /^Request body is too large$/u],
+        [
+          `{"x":"${"a".repeat(oversizedChars)}"}`,
+          /^Request body is too large$/u,
+        ],
       ] as const) {
         const response = await fetch(`${url}${route}`, {
           body,

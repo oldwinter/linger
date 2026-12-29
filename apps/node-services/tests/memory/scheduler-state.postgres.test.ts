@@ -115,5 +115,126 @@ describe.runIf(Boolean(testDatabase))(
       await restarted.removePending(key);
       expect(await restarted.loadPending()).toEqual([]);
     });
+
+    it("allocates strictly monotonic acceptedAt via advisory lock and fences stale runTokens with SQL CAS", async () => {
+      const storeA = postgresSessionTriggerStore(sql);
+      const storeB = postgresSessionTriggerStore(sql);
+      const key = "b".repeat(64);
+      const baseTarget = {
+        tenantId: "tenant_cas",
+        memorySubjectKey: "agent_cas",
+        roomId: "room_cas",
+        date: "2026-09-29",
+        recordingId: "capture_cas_1",
+        version: "ver_1:sha_1",
+        messageId: "ver_1",
+        messageCreatedAt: "2026-09-29T01:00:00.000Z",
+        lastActivityAt: "2026-09-29T01:00:00.000Z",
+      };
+      const frozenClock = "2026-09-29T02:00:00.000000Z";
+
+      // Replica A inserts with token_a under frozen clock.
+      const resA = await storeA.savePendingAccepted!(key, {
+        recordingId: baseTarget.recordingId,
+        clockIso: frozenClock,
+        pending: {
+          target: {
+            ...baseTarget,
+            runToken: "token_a",
+            forceRegenerate: true,
+            summaryOptions: { templateId: "one_on_one", lengthMode: "concise" },
+          },
+          attempts: 0,
+          nextAttemptAt: "2026-09-29T02:00:00.000Z",
+        },
+      });
+      expect(resA.acceptedAt).toBe("2026-09-29T02:00:00.000000Z");
+
+      // Replica B replaces under the exact same frozen clock -> strictly +1us.
+      const resB = await storeB.savePendingAccepted!(key, {
+        recordingId: baseTarget.recordingId,
+        clockIso: frozenClock,
+        pending: {
+          target: {
+            ...baseTarget,
+            runToken: "token_b",
+            forceRegenerate: true,
+            summaryOptions: {
+              templateId: "product_review",
+              lengthMode: "detailed",
+            },
+          },
+          attempts: 0,
+          nextAttemptAt: "2026-09-29T02:00:00.000Z",
+        },
+      });
+      expect(resB.acceptedAt).toBe("2026-09-29T02:00:00.000001Z");
+
+      // Stale token_a cannot overwrite or delete token_b.
+      await expect(
+        storeA.savePendingIfRunToken!(key, "token_a", {
+          target: { ...baseTarget, runToken: "token_a" },
+          attempts: 1,
+          nextAttemptAt: "2026-09-29T02:01:00.000Z",
+          started: true,
+        }),
+      ).resolves.toBe(false);
+      await expect(
+        storeA.removePendingIfRunToken!(key, "token_a"),
+      ).resolves.toBe(false);
+
+      // Un-tokened discovery savePending must NOT overwrite token_b.
+      await storeA.savePending(key, {
+        target: baseTarget,
+        attempts: 0,
+        nextAttemptAt: "2026-09-29T02:00:00.000Z",
+      });
+      const [rowAfterDiscovery] = await storeB.loadPending();
+      expect(rowAfterDiscovery?.target.runToken).toBe("token_b");
+      expect(rowAfterDiscovery?.target.summaryOptions).toEqual({
+        templateId: "product_review",
+        lengthMode: "detailed",
+      });
+
+      // Patching existing row while preserving Quick Notes schedule bumps acceptedAt +1us.
+      const resPatch = await storeB.savePendingAccepted!(key, {
+        recordingId: baseTarget.recordingId,
+        clockIso: frozenClock,
+        patchExisting: {
+          summaryOptions: {
+            templateId: "decisions_actions",
+            lengthMode: "standard",
+          },
+          forceRegenerate: true,
+          deferredForQuickNotes: true,
+          preserveSchedule: true,
+          nextAttemptAt: "2026-09-29T02:01:00.000Z",
+          runToken: "token_c",
+        },
+      });
+      expect(resPatch.acceptedAt).toBe("2026-09-29T02:00:00.000002Z");
+      expect(resPatch.pending?.nextAttemptAt).toBe("2026-09-29T02:01:00.000Z");
+      expect(resPatch.pending?.target.runToken).toBe("token_c");
+
+      // Matching token_c updates and deletes cleanly.
+      await expect(
+        storeB.savePendingIfRunToken!(key, "token_c", {
+          ...resPatch.pending!,
+          started: true,
+        }),
+      ).resolves.toBe(true);
+      await expect(
+        storeB.removePendingIfRunToken!(key, "token_c"),
+      ).resolves.toBe(true);
+      expect(await storeB.loadPending()).toEqual([]);
+
+      // Real PG clock_timestamp() path (clockIso omitted) produces valid UTC microsecond timestamp.
+      const resLive = await storeA.savePendingAccepted!(key, {
+        recordingId: baseTarget.recordingId,
+      });
+      expect(resLive.acceptedAt).toMatch(
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/u,
+      );
+    });
   },
 );

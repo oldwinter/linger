@@ -129,6 +129,16 @@ export interface RecordingSessionSource {
   autoFormatVariables?: string[];
 }
 
+/** Explicit Web summary options bound onto an accepted regeneration trigger. */
+export interface BoundRecordingSummaryOptions {
+  templateId?: string;
+  lengthMode?: "concise" | "standard" | "detailed";
+  templateNameEn?: string;
+  templateSections?: RecordingSessionSource["summaryTemplateSections"];
+  templatePromptInstructions?: string;
+  templateAllowedVariables?: string[];
+}
+
 export interface SessionlyMessageCursor {
   messageId: string;
   createdAt: string;
