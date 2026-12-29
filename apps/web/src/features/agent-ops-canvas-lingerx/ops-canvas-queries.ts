@@ -25,19 +25,16 @@ import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 
 import {
-  areCanvasLayoutsEqual,
   buildLegacyFallbackSnapshot,
   generateQueueOperationId,
   sanitizeDetailReason,
 } from "./ops-canvas-model";
 import {
-  type CachedSnapshotTokenProvenance,
   OpsCanvasPreconditionUnresolvedError,
   type ParsedOpsCanvasETag,
-  computeRawCanvasPersistenceSignature,
+  commitPublicSaveOpsCanvasLayoutAck,
   getOpsCanvasTenantSyncStore,
   hasQueryAbandonedRefresh,
-  isTenantEverTokenized,
   isValidStrongOpsCanvasToken,
   markQueryEverTokenized,
   markTenantEverTokenized,
@@ -45,8 +42,6 @@ import {
   opsCanvasSnapshotQueryKey,
   parseOpsCanvasETag,
   peekOpsCanvasTenantSyncStore,
-  readQuerySnapshotTokenProvenance,
-  recordQuerySnapshotTokenProvenance,
   resolveSnapshotBoundProvenance,
 } from "./ops-canvas-sync-store";
 import { opsCanvasMessages as m } from "./ops-canvas.messages";
@@ -792,98 +787,14 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
       ) {
         return;
       }
-      const prevQueryState = readQuerySnapshotTokenProvenance(
-        queryClient,
-        tenantId,
-      );
-      const prevCacheBeforeWrite =
-        queryClient.getQueryData<OpsCanvasSnapshotResponse>(
-          opsCanvasSnapshotQueryKey(tenantId),
-        );
-      // R23 [F5]: Verify full projection identity and absence of external
-      // replacement BEFORE binding `ackProvenance` onto the merged cache entry!
-      const prevExactBoundProvenance = prevCacheBeforeWrite
-        ? resolveSnapshotBoundProvenance(
-            queryClient,
-            tenantId,
-            prevCacheBeforeWrite,
-          )
-        : null;
-      const prevStoreExternallyInvalidated = Boolean(
-        store?.isProvenanceInvalidatedByExternalWrite(),
-      );
-      let retainedNewerCachedLayout = false;
-      let cacheTopologyOrIdentityReplaced =
-        !prevExactBoundProvenance || prevStoreExternallyInvalidated;
-      const nextCached = queryClient.setQueryData<OpsCanvasSnapshotResponse>(
-        opsCanvasSnapshotQueryKey(tenantId),
-        (current) => {
-          if (!current) return current;
-          const normalizedCurrent = normalizeOpsCanvasSnapshot(current);
-          const normalizedBase = context?.baseSnapshot
-            ? normalizeOpsCanvasSnapshot(context.baseSnapshot)
-            : undefined;
-          // If a newer SSE snapshot with a different layout arrived while this PUT was in flight,
-          // retain the exact newer cached object & its existing provenance untouched!
-          if (
-            normalizedBase &&
-            current !== context?.baseSnapshot &&
-            !areCanvasLayoutsEqual(
-              normalizedBase.layout,
-              normalizedCurrent.layout,
-            )
-          ) {
-            retainedNewerCachedLayout = true;
-            return current;
-          }
-          if (
-            normalizedBase &&
-            current !== context?.baseSnapshot &&
-            computeRawCanvasPersistenceSignature(normalizedBase) !==
-              computeRawCanvasPersistenceSignature(normalizedCurrent)
-          ) {
-            cacheTopologyOrIdentityReplaced = true;
-          }
-          return { ...normalizedCurrent, layout };
-        },
-      );
-      // R19 [P2-5]: When ACK retained a newer cached layout, NEVER overwrite
-      // the newer layout's ETag provenance with this older PUT's ETag!
-      if (retainedNewerCachedLayout) {
-        return;
-      }
-      const canBindAckProvenance = !cacheTopologyOrIdentityReplaced;
-      const nextToken =
-        canBindAckProvenance && parsedETag.kind === "strong"
-          ? parsedETag.token
-          : null;
-      store?.advanceWriteEpoch(layout, nextToken);
-      if (!canBindAckProvenance) {
-        store?.invalidateTokenProvenance();
-      }
-      if (nextCached) {
-        const wasTokenized =
-          prevQueryState.everTokenized ||
-          isTenantEverTokenized(queryClient, tenantId);
-        let ackProvenance: CachedSnapshotTokenProvenance | null = null;
-        if (canBindAckProvenance) {
-          if (parsedETag.kind === "strong") {
-            ackProvenance = { kind: "tokenized", token: parsedETag.token };
-          } else if (
-            parsedETag.kind === "absent" &&
-            !wasTokenized &&
-            prevQueryState.provenance?.kind === "tokenless"
-          ) {
-            ackProvenance = { kind: "tokenless" };
-          }
-        }
-        recordQuerySnapshotTokenProvenance(
-          queryClient,
-          tenantId,
-          nextCached,
-          ackProvenance,
-        );
-      }
+      // R24 [P2-3]: Commit through the store-aware internal cache-write path
+      // so consecutive valid hook saves never self-invalidate provenance on a
+      // subscribed store, while preserving `F5` external replacement guards.
+      commitPublicSaveOpsCanvasLayoutAck(queryClient, tenantId, {
+        baseSnapshot: context?.baseSnapshot,
+        layout,
+        parsedETag,
+      });
     },
     onSettled: (_data, _error, _variables, context) => {
       if (context) {

@@ -2808,7 +2808,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         (putBodies[putBodies.length - 1]!.viewport?.zoom ?? 0) - expectedZoom,
       ),
     ).toBeLessThan(0.01);
-    act(() => {
+    await act(async () => {
       putResolvers[putResolvers.length - 1]!({
         ...putBodies[putBodies.length - 1]!,
         updatedAt: "2026-12-28T10:30:03Z",
@@ -3285,7 +3285,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     const savedArrangeZoom =
       putBodies[putBodies.length - 1]!.viewport?.zoom ?? 0;
     expect(savedArrangeZoom).toBeLessThan(1.2);
-    act(() => {
+    await act(async () => {
       putResolvers[putResolvers.length - 1]!({
         ...putBodies[putBodies.length - 1]!,
         updatedAt: "2026-12-28T10:40:03Z",
@@ -8105,6 +8105,7 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     const resolveSupPutBClient: { current: (() => void) | null } = {
       current: null,
     };
+    let allowClientBPut = false;
     let supPutCount = 0;
     const supRuntime = createTestTeamHubRuntime();
     supRuntime.server.on(
@@ -8113,12 +8114,23 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
       ({ body }) => {
         supPutCount += 1;
         const callIndex = supPutCount;
-        // [R23 N2] Fail immediately on unexpected PUT indices rather than
-        // silently overwriting an active deferred resolver!
+        const layout = body as Record<string, unknown>;
+        // [R23 N2 & R24 P3-2] Permit call #2 ONLY during the explicit Client B
+        // phase (verifying x === 555); immediately fail on any unexpected PUT
+        // during negative-assertion phases or any index > 2!
         if (callIndex > 2) {
           throw new Error(`Unexpected PUT call #${callIndex} in N2 test`);
         }
-        const layout = body as Record<string, unknown>;
+        if (callIndex === 2) {
+          const t1X = (
+            layout.nodes as Record<string, { x?: number }> | undefined
+          )?.["task:t1"]?.x;
+          if (!allowClientBPut || t1X !== 555) {
+            throw new Error(
+              `Unexpected PUT call #2 outside Client B phase (allow=${String(allowClientBPut)}, x=${String(t1X)})`,
+            );
+          }
+        }
         return new Promise((resolve) => {
           const finish = () =>
             resolve(
@@ -8255,9 +8267,10 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         "OPS_CANVAS_PRECONDITION_UNRESOLVED",
       );
 
-      // (d) [R22 P3-2 & P3-3 + R23 N2] Hold Client B's PUT in flight WHILE
-      //     advancing Client A's sequence on the SAME tenantId, assert Client A's
-      //     exact rejection code & exact in-flight PUT count while B is pending!
+      // (d) [R22 P3-2 & P3-3 + R23 N2 + R24 P3-2] Hold Client B's PUT in flight
+      //     WHILE advancing Client A's sequence on the SAME tenantId, permitting
+      //     the deferred 2nd PUT strictly in this Client B phase!
+      allowClientBPut = true;
       let putBClientPromise!: Promise<unknown>;
       act(() => {
         putBClientPromise = triggerSaveB({
@@ -8712,6 +8725,310 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
         resolvePutA.current = null;
         done?.();
       });
+      await waitFor(() => {
+        const banner = viewC!.getByTestId("ops-canvas-error-banner");
+        expect(banner.getAttribute("role")).toBe("alert");
+      });
+    } finally {
+      resolvePutA.current?.();
+      viewA.unmount();
+      viewC?.unmount();
+    }
+    await waitFor(() =>
+      expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),
+    );
+  });
+
+  it("[R24 P2-3] useSaveOpsCanvasLayout preserves chained token provenance across 3 consecutive snapshot-bound saves with a subscribed tenant store", async () => {
+    const tenantId = "t_r24_p23_three_consecutive_hook_saves";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const hexTok = (n: number) => n.toString(16).padStart(64, "0");
+    const tok0 = hexTok(0x2430);
+    const tok1 = hexTok(0x2431);
+    const tok2 = hexTok(0x2432);
+    const tok3 = hexTok(0x2433);
+    const responseTokens = [tok1, tok2, tok3];
+
+    const snap0: OpsCanvasSnapshotResponse = {
+      conflicts: [],
+      edges: [],
+      generatedAt: "2026-12-29T21:15:00Z",
+      handoffWires: [],
+      layout: {
+        groups: [],
+        nodes: { "task:t1": { height: 144, width: 300, x: 100, y: 80 } },
+        updatedAt: "2026-12-29T21:15:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      nodes: [
+        {
+          blockedBy: [],
+          id: "task:t1",
+          kind: "task",
+          status: "working",
+          summary: "",
+          taskId: "t1",
+          title: "Task 1",
+          triggers: [],
+          updatedAt: "2026-12-29T21:15:00Z",
+        },
+      ],
+      queueRules: [],
+      revision: "rev-r24-p23-0",
+      zones: [],
+    };
+
+    const store = getOpsCanvasTenantSyncStore(qc, tenantId);
+    const unsub = store.subscribe(() => {});
+    const t0 = store.beginAuthoritativeSnapshotFetch();
+    const norm0 = store.ingestAuthoritativeSnapshot(snap0, t0, {
+      concurrencyToken: tok0,
+    });
+    store.endAuthoritativeSnapshotFetch(t0.fetchEpoch);
+    qc.setQueryData(key, norm0);
+
+    const sentTokens: Array<unknown> = [];
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        const rec = body as Record<string, unknown>;
+        const idx = sentTokens.length;
+        sentTokens.push(rec.expectedConcurrencyToken);
+        return new Response(
+          JSON.stringify({
+            ...rec,
+            updatedAt: `2026-12-29T21:15:0${idx + 1}Z`,
+          }),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              ETag: `"${responseTokens[idx]!}"`,
+            },
+            status: 200,
+          },
+        );
+      },
+    );
+
+    let triggerSave!: (
+      vars: Parameters<
+        ReturnType<typeof useSaveOpsCanvasLayout>["mutateAsync"]
+      >[0],
+    ) => Promise<unknown>;
+    function ConsecutiveHarness() {
+      const m = useSaveOpsCanvasLayout(tenantId);
+      triggerSave = (vars) => m.mutateAsync(vars);
+      return null;
+    }
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <ConsecutiveHarness />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    try {
+      for (const nextX of [150, 220, 290]) {
+        const liveSnap = qc.getQueryData<OpsCanvasSnapshotResponse>(key)!;
+        await act(async () => {
+          await triggerSave({
+            layout: {
+              groups: [],
+              nodes: {
+                "task:t1": { height: 144, width: 300, x: nextX, y: 80 },
+              },
+              version: 1,
+              viewMode: "topology",
+            },
+            sourceSnapshot: liveSnap,
+          });
+        });
+      }
+
+      expect(sentTokens).toEqual([tok0, tok1, tok2]);
+      expect(readQuerySnapshotTokenProvenance(qc, tenantId).provenance).toEqual(
+        {
+          kind: "tokenized",
+          token: tok3,
+        },
+      );
+      expect(store.getLastAcceptedConcurrencyToken()).toBe(tok3);
+      expect(
+        qc.getQueryData<OpsCanvasSnapshotResponse>(key)?.layout.nodes["task:t1"]
+          ?.x,
+      ).toBe(290);
+    } finally {
+      view.unmount();
+      unsub();
+    }
+  });
+
+  it("[R24 P2-6] remounted OpsCanvasView receives undelivered conflict when View A PUT settles during unmount->remount gap after zero-delay eviction", async () => {
+    mockMatchMedia(true);
+    const tenantId = "t_r24_p26_react_gap_eviction";
+    const key = opsCanvasSnapshotQueryKey(tenantId);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { gcTime: 60_000, retry: false } },
+    });
+    const runtime = createTestTeamHubRuntime();
+    const hexTok = (n: number) => n.toString(16).padStart(64, "0");
+    const tok0 = hexTok(0x2465);
+    const tokVisDel = hexTok(0x2466);
+    const tokAckA = hexTok(0x2467);
+
+    const baseSnap = makePerfSnapshot({
+      layout: {
+        groups: [
+          {
+            height: 260,
+            id: "grp_p26_target",
+            label: "Group Gap",
+            nodeIds: [],
+            width: 440,
+            x: 40,
+            y: 40,
+          },
+        ],
+        nodes: {
+          "agent:a1": { height: 144, width: 300, x: 420, y: 80 },
+          "room:r1": { height: 144, width: 300, x: 80, y: 80 },
+          "room:r2": { height: 144, width: 300, x: 760, y: 80 },
+          "task:t1": { height: 144, width: 300, x: 420, y: 280 },
+        },
+        updatedAt: "2026-12-29T21:16:00Z",
+        version: 1,
+        viewMode: "topology",
+        viewport: { x: 0, y: 0, zoom: 1 },
+      },
+      revision: "rev-r24-p26-base",
+    });
+
+    const resolvePutA: { current: (() => void) | null } = { current: null };
+    let putCount = 0;
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/ops-canvas/snapshot",
+      () =>
+        new Response(JSON.stringify(baseSnap), {
+          headers: {
+            "Content-Type": "application/json",
+            ETag: `"${tok0}"`,
+          },
+          status: 200,
+        }),
+    );
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        putCount += 1;
+        const rec = body as Record<string, unknown>;
+        return new Promise((resolve) => {
+          resolvePutA.current = () =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  ...rec,
+                  updatedAt: "2026-12-29T21:16:10Z",
+                }),
+                {
+                  headers: {
+                    "Content-Type": "application/json",
+                    ETag: `"${tokAckA}"`,
+                  },
+                  status: 200,
+                },
+              ),
+            );
+        });
+      },
+    );
+
+    const mountView = () =>
+      render(
+        <QueryClientProvider client={qc}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <InterfaceContext.Provider
+              value={
+                { simple: false } as unknown as NonNullable<
+                  React.ContextType<typeof InterfaceContext>
+                >
+              }
+            >
+              <MemoryRouter initialEntries={[`/tenants/${tenantId}/studio`]}>
+                <Routes>
+                  <Route
+                    element={
+                      <OpsCanvasView
+                        StudioApprovalDrawer={StubApprovalDrawer}
+                      />
+                    }
+                    path="/tenants/:tenantId/studio"
+                  />
+                </Routes>
+              </MemoryRouter>
+            </InterfaceContext.Provider>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+    const viewA = mountView();
+    let viewC: ReturnType<typeof mountView> | null = null;
+    try {
+      await waitFor(() =>
+        expect(qc.getQueryData<OpsCanvasSnapshotResponse>(key)).toBeDefined(),
+      );
+      const store = getOpsCanvasTenantSyncStore(qc, tenantId);
+
+      // View A starts rename PUT
+      store.recordGroupLabel("grp_p26_target", "Renamed Before Gap");
+      const hudButton = await screen.findByTestId("ops-canvas-auto-arrange");
+      fireEvent.click(hudButton);
+      await waitFor(() => expect(putCount).toBe(1));
+
+      // Authoritative GET removes grp_p26_target -> latches conflict
+      act(() => {
+        const tVis = store.beginAuthoritativeSnapshotFetch();
+        const snapVis = store.ingestAuthoritativeSnapshot(
+          {
+            ...baseSnap,
+            layout: { ...baseSnap.layout, groups: [] },
+            revision: "rev-r24-p26-vis-del",
+          },
+          tVis,
+          { concurrencyToken: tokVisDel },
+        );
+        store.endAuthoritativeSnapshotFetch(tVis.fetchEpoch);
+        qc.setQueryData(key, snapVis);
+      });
+
+      // Unmount View A BEFORE PUT A settles
+      viewA.unmount();
+
+      // Resolve PUT A DURING the unmount->remount gap -> zero-delay eviction runs!
+      await act(async () => {
+        const done = resolvePutA.current;
+        resolvePutA.current = null;
+        done?.();
+      });
+      await waitFor(() =>
+        expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined(),
+      );
+      expect(
+        (qc.getQueryCache() as unknown as { listeners: Set<unknown> }).listeners
+          .size,
+      ).toBe(0);
+
+      // Mount replacement View C on the still-warm Query -> MUST visibly display conflict alert!
+      viewC = mountView();
       await waitFor(() => {
         const banner = viewC!.getByTestId("ops-canvas-error-banner");
         expect(banner.getAttribute("role")).toBe("alert");

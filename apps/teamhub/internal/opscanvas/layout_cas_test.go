@@ -288,7 +288,8 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 		t.Fatalf("[P3-1] timed out waiting for svcB to enter file-lock acquisition")
 	}
 
-	// [R23 N1] Prove live OS file-lock contention while svcA holds the lock:
+	// [R23 N1 & R24 P3-1] Prove live OS file-lock contention while svcA holds
+	// the lock using waitLimit-bounded goroutines:
 	// (a) Direct OS lock probe on layoutPath observes an actual unsuccessful
 	//     non-blocking OS lock attempt (contentionObserved == true) before
 	//     returning DeadlineExceeded without acquiring the lock.
@@ -296,10 +297,19 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	directProbeCtx := newOSContentionProbeContext(ctx)
 	directProbeCtx.arm()
 	var directProbeAcquired atomic.Bool
-	directProbeErr := withExclusiveFileLockCtx(directProbeCtx, layoutPath, func() error {
-		directProbeAcquired.Store(true)
-		return nil
-	})
+	directProbeDone := make(chan error, 1)
+	go func() {
+		directProbeDone <- withExclusiveFileLockCtx(directProbeCtx, layoutPath, func() error {
+			directProbeAcquired.Store(true)
+			return nil
+		})
+	}()
+	var directProbeErr error
+	select {
+	case directProbeErr = <-directProbeDone:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-1] timed out waiting for direct OS lock contention probe")
+	}
 	if !errors.Is(directProbeErr, context.DeadlineExceeded) {
 		t.Fatalf("[N1] expected direct OS lock contention probe to return DeadlineExceeded, got: %v", directProbeErr)
 	}
@@ -385,16 +395,26 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	svcB.store.onLayoutLockBeforeFileLock = nil
 	svcB.store.onLayoutLockAcquiredHook = nil
 
-	// [R23 N1] After svcA and svcB release the lock, an armed OS lock probe on
-	// layoutPath acquires immediately on the first non-blocking attempt without
-	// hitting post-contention Done().
+	// [R23 N1 & R24 P3-1] After svcA and svcB release the lock, an armed OS
+	// lock probe on layoutPath acquires immediately on the first non-blocking
+	// attempt without hitting post-contention Done(), bounded by waitLimit.
 	postReleaseCtx := newOSContentionProbeContext(ctx)
 	postReleaseCtx.arm()
 	var postReleaseAcquired atomic.Bool
-	if postErr := withExclusiveFileLockCtx(postReleaseCtx, layoutPath, func() error {
-		postReleaseAcquired.Store(true)
-		return nil
-	}); postErr != nil {
+	postReleaseDone := make(chan error, 1)
+	go func() {
+		postReleaseDone <- withExclusiveFileLockCtx(postReleaseCtx, layoutPath, func() error {
+			postReleaseAcquired.Store(true)
+			return nil
+		})
+	}()
+	var postErr error
+	select {
+	case postErr = <-postReleaseDone:
+	case <-time.After(waitLimit):
+		t.Fatalf("[P3-1] timed out waiting for post-release OS lock probe")
+	}
+	if postErr != nil {
 		t.Fatalf("[N1] expected post-release OS lock probe to succeed, got: %v", postErr)
 	}
 	if !postReleaseAcquired.Load() || postReleaseCtx.contentionObserved.Load() {

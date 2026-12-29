@@ -18,6 +18,7 @@ import {
 import type {
   OpsCanvasActionError,
   OpsCanvasGroupGeometry,
+  OpsCanvasLayout,
   OpsCanvasLayoutUpdateRequest,
   OpsCanvasLens,
   OpsCanvasNode,
@@ -804,6 +805,8 @@ interface InFlightSizeTracker {
 interface InFlightGroupCreateTracker {
   echoSeen: boolean;
   remoteDeleted: boolean;
+  remoteDiverged: boolean;
+  sentGroup: OpsCanvasGroupGeometry;
 }
 
 interface OptimisticLifecycleHiddenZone {
@@ -1077,6 +1080,7 @@ export class OpsCanvasTenantSyncStore {
       dispatchedOnce: boolean;
       echoSeen: boolean;
       group: OpsCanvasGroupGeometry;
+      lastDispatchedGroup?: OpsCanvasGroupGeometry;
       opId: number;
     }
   >();
@@ -1100,6 +1104,7 @@ export class OpsCanvasTenantSyncStore {
 
   // Serialized layout PUT queue (max 1 in-flight + 1 coalesced pending per tenant)
   private putInFlight = false;
+  private settlingPut = false;
   private resyncInFlight = false;
   private resyncBlockedByFailure = false;
   private resyncFailedAtMs = 0;
@@ -1107,6 +1112,7 @@ export class OpsCanvasTenantSyncStore {
   private pendingNonLayoutRefresh = false;
   private inFlightOpId = 0;
   private pendingPut = false;
+  private cancelledUnsentCreateToIdle = false;
   // Pillar 3 & R11-03/R11-07/R17: Genuine layout-critical resync demand plus
   // non-bypassable transport resync (`stream.resync`/`room.resync`), post-write
   // refresh (`P2-03`), and `409 Conflict` rebase (`P2-01`) channels.
@@ -1130,6 +1136,7 @@ export class OpsCanvasTenantSyncStore {
   private pendingPutFromConflictRebase = false;
   private conflictDetectedInEditGen = false;
   private deleteConflictDetectedInEditGen = false;
+  private conflictObservedDuringDrain = false;
   // R21 [P2-5]: Dedicated unreported conflict error that survives delayed 200
   // ACKs and subsequent unrelated local edits until delivered ONCE via onError.
   private unreportedConflictError: OpsCanvasActionError | null = null;
@@ -1949,6 +1956,45 @@ export class OpsCanvasTenantSyncStore {
     );
   }
 
+  /**
+   * R24 [P3-4]: True when any unconfirmed local layout delta was recorded
+   * strictly AFTER the currently in-flight PUT's `inFlightOpId` (or any delta
+   * exists when idle). Distinguishes in-flight PUT `X`'s own deltas from truly
+   * queued follow-up work when cancelling an unsent create+delete pair.
+   */
+  private hasQueuedLayoutDeltasAfterInFlight(): boolean {
+    if (!this.putInFlight) {
+      return this.hasUnconfirmedLayoutDeltas();
+    }
+    const minOpId = this.inFlightOpId;
+    for (const d of this.nodePos.values()) {
+      if (d.opId > minOpId) return true;
+    }
+    for (const d of this.groupPos.values()) {
+      if (d.opId > minOpId) return true;
+    }
+    for (const d of this.groupSize.values()) {
+      if (d.opId > minOpId) return true;
+    }
+    for (const d of this.groupLabel.values()) {
+      if (d.opId > minOpId) return true;
+    }
+    for (const memberMap of this.groupMembers.values()) {
+      for (const entry of memberMap.values()) {
+        if (entry.opId > minOpId) return true;
+      }
+    }
+    for (const d of this.groupCreated.values()) {
+      if (d.opId > minOpId) return true;
+    }
+    for (const t of this.groupDeleted.values()) {
+      if (t.opId > minOpId) return true;
+    }
+    if (this.viewportDelta && this.viewportDelta.opId > minOpId) return true;
+    if (this.lensDelta && this.lensDelta.opId > minOpId) return true;
+    return false;
+  }
+
   private hasAnyActiveMembershipTransition(): boolean {
     for (const state of this.memberTransitions.values()) {
       if (
@@ -1969,6 +2015,7 @@ export class OpsCanvasTenantSyncStore {
       this.errorConsumers.length === 0 &&
       this.activeAuthoritativeFetchEpochs.size === 0 &&
       !this.putInFlight &&
+      !this.settlingPut &&
       !this.resyncInFlight &&
       !this.resyncBlockedByFailure &&
       !this.pendingPut &&
@@ -2006,6 +2053,23 @@ export class OpsCanvasTenantSyncStore {
       this.pendingPutFromConflictRebase = false;
       this.conflictDetectedInEditGen = false;
       this.deleteConflictDetectedInEditGen = false;
+      this.conflictObservedDuringDrain = false;
+      // R24 [P2-6]: Stash any undelivered conflict on the live TanStack Query
+      // object before tearing down the idle store so a replacement view
+      // mounting after the unmount->remount gap still receives it ONCE while
+      // keeping 0 active stores and 0 QueryCache listeners while idle!
+      if (this.unreportedConflictError !== null) {
+        const cachedQuery = this.queryClient.getQueryCache().find({
+          exact: true,
+          queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
+        });
+        if (cachedQuery) {
+          pendingUndeliveredConflictByQuery.set(
+            cachedQuery,
+            this.unreportedConflictError,
+          );
+        }
+      }
       this.unreportedConflictError = null;
       this.activePutRequiresPostWriteRefresh = false;
       this.resetWriteDrainProgress();
@@ -2117,14 +2181,82 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R23 [F8]: Registers an active tenant-scoped error consumer. Delivers any
-   * already-latched conflict immediately when no PUT is in flight, and checks
-   * idle eviction when unregistered.
+   * R24 [P2-3]: Executes a public `useSaveOpsCanvasLayout` cache update inside
+   * the store's internal write guard so consecutive valid hook saves do NOT
+   * self-trigger external-write invalidation on a subscribed store.
+   */
+  commitPublicHookCacheUpdate(
+    queryClient: QueryClient,
+    updater: (
+      current: OpsCanvasSnapshotResponse | undefined,
+    ) => OpsCanvasSnapshotResponse | undefined,
+  ): OpsCanvasSnapshotResponse | undefined {
+    return this.setCacheInternally(queryClient, updater);
+  }
+
+  /**
+   * R24 [P2-3]: Atomically applies a public `useSaveOpsCanvasLayout` ACK's
+   * confirmed layout, writeEpoch, and provenance onto the subscribed store
+   * without tripping external-write invalidation (while preserving genuine
+   * external-write invalidation whenever `canBindAckProvenance === false`).
+   */
+  applyPublicHookAckState(
+    layout: OpsCanvasLayout,
+    ackProvenance: CachedSnapshotTokenProvenance | null,
+    canBindAckProvenance: boolean,
+    nextCached: OpsCanvasSnapshotResponse | undefined,
+  ): void {
+    this.advanceWriteEpoch(layout);
+    const normalizedNodes =
+      layout?.nodes && typeof layout.nodes === "object" ? layout.nodes : {};
+    const normalizedGroups = Array.isArray(layout?.groups) ? layout.groups : [];
+    const groupMap = new Map<string, OpsCanvasGroupGeometry>();
+    for (const g of normalizedGroups) {
+      if (g && typeof g === "object" && safeIdString(g.id)) {
+        groupMap.set(safeIdString(g.id), {
+          ...g,
+          id: safeIdString(g.id),
+          label: typeof g.label === "string" ? g.label : "",
+          nodeIds: safeStringArray(g.nodeIds),
+        });
+      }
+    }
+    this.confirmedServerNodes = new Map(Object.entries(normalizedNodes));
+    this.confirmedServerGroups = groupMap;
+    if (layout?.viewport) {
+      this.confirmedViewport = clampViewportLive(layout.viewport);
+    }
+    if (layout?.viewMode) {
+      this.confirmedLens = normalizeLens(layout.viewMode);
+    }
+    this.hasHydratedConfirmed = true;
+    if (canBindAckProvenance) {
+      this.cachedTokenProvenance = ackProvenance;
+      this.lastAcceptedConcurrencyToken =
+        ackProvenance?.kind === "tokenized" ? ackProvenance.token : null;
+      this.detachedProvenanceInvalidatedByExternalWrite = false;
+      if (this.lastConfirmedSnapshotEntry && nextCached) {
+        this.lastConfirmedSnapshotEntry = {
+          provenance: ackProvenance,
+          snapshot: normalizeOpsCanvasSnapshot(nextCached),
+        };
+      }
+    } else {
+      this.invalidateTokenProvenance();
+    }
+    this.notify();
+  }
+
+  /**
+   * R23/R24 [F8 & P2-5 & P2-6]: Registers an active tenant-scoped error
+   * consumer. Delivers any latched or Query-stashed undelivered conflict
+   * immediately when no PUT/resync/settlement is active, and checks idle
+   * eviction when unregistered.
    */
   registerErrorConsumer(consumer: OpsCanvasErrorHandler): () => void {
     this.cancelPendingEviction();
     this.errorConsumers.push(consumer);
-    if (!this.putInFlight && this.unreportedConflictError !== null) {
+    if (!this.putInFlight && !this.resyncInFlight && !this.settlingPut) {
       this.deliverUnreportedConflictIfPossible();
     }
     return () => {
@@ -2168,19 +2300,31 @@ export class OpsCanvasTenantSyncStore {
   }
 
   /**
-   * R22/R23 [P2-5 & F8]: Centralized conflict delivery — consumes
-   * `unreportedConflictError` ONLY when an active recipient accepts delivery
-   * (never when an unmounted callback returns `false` or no handler exists!).
+   * R22/R23/R24 [P2-5, F8 & P2-6]: Centralized conflict delivery — consumes
+   * `unreportedConflictError` (or a Query-stashed conflict from a prior gap
+   * eviction) ONLY when an active recipient accepts delivery (never when an
+   * unmounted callback returns `false` or no handler exists!).
    */
   private deliverUnreportedConflictIfPossible(
     handler?: OpsCanvasErrorHandler,
   ): boolean {
-    if (this.unreportedConflictError === null) return false;
-    const err = this.unreportedConflictError;
+    const cachedQuery = this.queryClient.getQueryCache().find({
+      exact: true,
+      queryKey: opsCanvasSnapshotQueryKey(this.tenantId),
+    });
+    const stashed =
+      this.unreportedConflictError === null && cachedQuery
+        ? pendingUndeliveredConflictByQuery.get(cachedQuery)
+        : undefined;
+    const err = this.unreportedConflictError ?? stashed ?? null;
+    if (err === null) return false;
     if (!this.dispatchErrorToRecipient(err, handler)) {
       return false;
     }
     this.unreportedConflictError = null;
+    if (cachedQuery) {
+      pendingUndeliveredConflictByQuery.delete(cachedQuery);
+    }
     this.conflictDetectedInEditGen = false;
     this.deleteConflictDetectedInEditGen = false;
     return true;
@@ -2794,20 +2938,31 @@ export class OpsCanvasTenantSyncStore {
     const isAuthoritativeFullSnapshot =
       options?.authoritativeFullSnapshot === true;
     if (this.hasHydratedConfirmed) {
-      this.reconcileNodeDeltas(liveNodeIds, remoteNodes);
+      this.reconcileNodeDeltas(
+        liveNodeIds,
+        remoteNodes,
+        isAuthoritativeFullSnapshot,
+      );
       this.reconcileGroupDeltas(
         liveNodeIds,
         liveZoneById,
         remoteGroupById,
         isAuthoritativeFullSnapshot,
       );
-      this.reconcileViewportAndLensDeltas(remoteVp, remoteLens);
-      // R21 [P2-5]: Latch unreported conflict evidence independently of
-      // editGeneration / delayed 200 ACK so it is delivered exactly once.
+      this.reconcileViewportAndLensDeltas(
+        remoteVp,
+        remoteLens,
+        isAuthoritativeFullSnapshot,
+      );
+      // R21/R24 [P2-5]: Latch unreported conflict evidence independently of
+      // editGeneration / delayed 200 ACK AND record `conflictObservedDuringDrain`
+      // so drain control-flow gating is completely decoupled from notification
+      // consumption!
       if (
         this.conflictDetectedInEditGen ||
         this.deleteConflictDetectedInEditGen
       ) {
+        this.conflictObservedDuringDrain = true;
         this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
       }
 
@@ -2845,9 +3000,15 @@ export class OpsCanvasTenantSyncStore {
           : normalized.layout;
     }
     this.hasHydratedConfirmed = true;
+    // R24 [P2-5]: Suppress immediate consumer delivery while ANY PUT, resync,
+    // pending drain, or active PUT settlement is running so mid-resync /
+    // mid-settlement reconciliation can never clear drain gates or invert
+    // transport-then-conflict error ordering!
     if (
       !this.putInFlight &&
       !this.pendingPut &&
+      !this.resyncInFlight &&
+      !this.settlingPut &&
       this.unreportedConflictError !== null &&
       this.errorConsumers.length > 0
     ) {
@@ -2946,9 +3107,12 @@ export class OpsCanvasTenantSyncStore {
   private reconcileNodeDeltas(
     liveNodeIds: ReadonlySet<string>,
     remoteNodes: Record<string, OpsCanvasNodeGeometry>,
+    isAuthoritativeFullSnapshot: boolean,
   ): void {
-    // Advance per-axis in-flight trackers FIRST (R18 [P2-04]: independent x vs y)
-    if (this.putInFlight) {
+    // Advance per-axis in-flight trackers strictly on authoritative full
+    // snapshots (R18 [P2-04] & R24 [P2-4]: non-authoritative projections never
+    // fabricate echoSeen or remoteOverridden!).
+    if (this.putInFlight && isAuthoritativeFullSnapshot) {
       for (const [nodeId, tracker] of this.inFlightNodeTrackers.entries()) {
         const remote = remoteNodes[nodeId];
         const delta = this.nodePos.get(nodeId);
@@ -3047,7 +3211,13 @@ export class OpsCanvasTenantSyncStore {
           : undefined;
         if (remoteGroupById.has(groupId)) {
           if (created) created.echoSeen = true;
-          if (tracker) tracker.echoSeen = true;
+          if (tracker) {
+            tracker.echoSeen = true;
+            const remoteG = remoteGroupById.get(groupId)!;
+            if (!samePersistedGroupGeometry(remoteG, tracker.sentGroup)) {
+              tracker.remoteDiverged = true;
+            }
+          }
         } else if (created?.echoSeen || tracker?.echoSeen) {
           if (tracker) tracker.remoteDeleted = true;
           const maxOp = this.putInFlight
@@ -3079,8 +3249,9 @@ export class OpsCanvasTenantSyncStore {
       }
     }
 
-    // 1. Group position (R18 [P2-04]: independent x vs y)
-    if (this.putInFlight) {
+    // 1. Group position (R18 [P2-04] & R24 [P2-4]: independent x vs y,
+    // authoritative full snapshots only for in-flight echo/override!)
+    if (this.putInFlight && isAuthoritativeFullSnapshot) {
       for (const [
         groupId,
         tracker,
@@ -3136,8 +3307,9 @@ export class OpsCanvasTenantSyncStore {
       }
     }
 
-    // 2. Group size (R18 [P2-04]: independent width vs height!)
-    if (this.putInFlight) {
+    // 2. Group size (R18 [P2-04] & R24 [P2-4]: independent width vs height,
+    // authoritative full snapshots only for in-flight echo/override!)
+    if (this.putInFlight && isAuthoritativeFullSnapshot) {
       for (const [
         groupId,
         tracker,
@@ -3201,8 +3373,8 @@ export class OpsCanvasTenantSyncStore {
       }
     }
 
-    // 3. Group label
-    if (this.putInFlight) {
+    // 3. Group label (R24 [P2-4]: authoritative full snapshots only for in-flight)
+    if (this.putInFlight && isAuthoritativeFullSnapshot) {
       for (const [
         groupId,
         tracker,
@@ -3274,8 +3446,10 @@ export class OpsCanvasTenantSyncStore {
       }
     }
 
-    // 4. Ordinary-group per-member echo & override tracking (F02)
-    if (this.putInFlight) {
+    // 4. Ordinary-group per-member echo & override tracking (F02 & R24 [P2-4]:
+    // authoritative full snapshots only so non-authoritative projections never
+    // fabricate echoSeen and erase uncommitted member additions!)
+    if (this.putInFlight && isAuthoritativeFullSnapshot) {
       for (const [
         groupId,
         trackerMap,
@@ -3339,19 +3513,18 @@ export class OpsCanvasTenantSyncStore {
       }
     }
 
-    // 5. R19 [P2-6] & R23 [F3]: Detect local group deletion vs concurrent
-    // remote group edit, and resolve ambiguous unknown tombstones
-    // (`baseGroup === null`) cleanly against authoritative full snapshots!
+    // 5. R19 [P2-6], R23 [F3] & R24 [P2-2]: Detect local group deletion vs
+    // concurrent remote group edit, retire ANY deletion tombstone unconditionally
+    // on authoritative absence when no pending/in-flight creation can still
+    // materialize the group, and conservatively conflict unknown tombstones if
+    // present on server!
     for (const [groupId, tomb] of this.groupDeleted.entries()) {
       const remote = remoteGroupById.get(groupId);
-      const hasInFlightCreation =
-        this.putInFlight && this.inFlightGroupCreateTrackers.has(groupId);
+      const hasPendingOrInFlightCreation =
+        this.groupCreated.has(groupId) ||
+        (this.putInFlight && this.inFlightGroupCreateTrackers.has(groupId));
       if (!remote) {
-        if (
-          isAuthoritativeFullSnapshot &&
-          tomb.baseGroup === null &&
-          !hasInFlightCreation
-        ) {
+        if (isAuthoritativeFullSnapshot && !hasPendingOrInFlightCreation) {
           this.groupDeleted.delete(groupId);
         }
         continue;
@@ -3359,7 +3532,7 @@ export class OpsCanvasTenantSyncStore {
       if (
         isAuthoritativeFullSnapshot &&
         tomb.baseGroup === null &&
-        !hasInFlightCreation
+        !hasPendingOrInFlightCreation
       ) {
         this.groupDeleted.delete(groupId);
         this.conflictDetectedInEditGen = true;
@@ -3381,42 +3554,45 @@ export class OpsCanvasTenantSyncStore {
   private reconcileViewportAndLensDeltas(
     remoteVp: OpsCanvasViewport | null,
     remoteLens: OpsCanvasLens | null,
+    isAuthoritativeFullSnapshot: boolean,
   ): void {
     if (remoteVp) {
       if (this.putInFlight && this.inFlightViewportTracker) {
-        // R6-08: Use exact serialized-echo matching ONLY (never round both
-        // sides) so a genuine remote precision edit (e.g. 0.253955 after echo
-        // 0.254 from local 0.254032) is recognized as a remote override before ACK.
-        const tracker = this.inFlightViewportTracker;
-        const isEcho =
-          sameViewport(remoteVp, tracker.sent) ||
-          isExactSerializedViewportEcho(tracker.sent, remoteVp);
-        let status: "echo" | "overridden" | "unchanged" = "unchanged";
-        if (isEcho) {
-          tracker.echoSeen = true;
-          status = "echo";
-        } else {
-          const differsFromBase =
-            tracker.base.kind === "absent" ||
-            !sameViewport(remoteVp, tracker.base.value);
-          if (tracker.echoSeen || differsFromBase) {
-            tracker.remoteOverridden = true;
-            status = "overridden";
+        if (isAuthoritativeFullSnapshot) {
+          // R6-08: Use exact serialized-echo matching ONLY (never round both
+          // sides) so a genuine remote precision edit (e.g. 0.253955 after echo
+          // 0.254 from local 0.254032) is recognized as a remote override before ACK.
+          const tracker = this.inFlightViewportTracker;
+          const isEcho =
+            sameViewport(remoteVp, tracker.sent) ||
+            isExactSerializedViewportEcho(tracker.sent, remoteVp);
+          let status: "echo" | "overridden" | "unchanged" = "unchanged";
+          if (isEcho) {
+            tracker.echoSeen = true;
+            status = "echo";
+          } else {
+            const differsFromBase =
+              tracker.base.kind === "absent" ||
+              !sameViewport(remoteVp, tracker.base.value);
+            if (tracker.echoSeen || differsFromBase) {
+              tracker.remoteOverridden = true;
+              status = "overridden";
+            }
           }
-        }
-        if (
-          status === "echo" &&
-          this.viewportDelta &&
-          this.viewportDelta.opId > this.inFlightOpId
-        ) {
-          this.viewportDelta.base = { kind: "present", value: remoteVp };
-        } else if (
-          status === "overridden" &&
-          this.viewportDelta &&
-          this.viewportDelta.opId <= this.inFlightOpId
-        ) {
-          this.conflictDetectedInEditGen = true;
-          this.viewportDelta = null;
+          if (
+            status === "echo" &&
+            this.viewportDelta &&
+            this.viewportDelta.opId > this.inFlightOpId
+          ) {
+            this.viewportDelta.base = { kind: "present", value: remoteVp };
+          } else if (
+            status === "overridden" &&
+            this.viewportDelta &&
+            this.viewportDelta.opId <= this.inFlightOpId
+          ) {
+            this.conflictDetectedInEditGen = true;
+            this.viewportDelta = null;
+          }
         }
       } else if (this.viewportDelta) {
         const matchesDelta =
@@ -3440,24 +3616,26 @@ export class OpsCanvasTenantSyncStore {
 
     if (remoteLens) {
       if (this.putInFlight && this.inFlightLensTracker) {
-        const status = advanceFieldTracker(
-          this.inFlightLensTracker,
-          remoteLens,
-          (a, b) => a === b,
-        );
-        if (
-          status === "echo" &&
-          this.lensDelta &&
-          this.lensDelta.opId > this.inFlightOpId
-        ) {
-          this.lensDelta.base = { kind: "present", value: remoteLens };
-        } else if (
-          status === "overridden" &&
-          this.lensDelta &&
-          this.lensDelta.opId <= this.inFlightOpId
-        ) {
-          this.conflictDetectedInEditGen = true;
-          this.lensDelta = null;
+        if (isAuthoritativeFullSnapshot) {
+          const status = advanceFieldTracker(
+            this.inFlightLensTracker,
+            remoteLens,
+            (a, b) => a === b,
+          );
+          if (
+            status === "echo" &&
+            this.lensDelta &&
+            this.lensDelta.opId > this.inFlightOpId
+          ) {
+            this.lensDelta.base = { kind: "present", value: remoteLens };
+          } else if (
+            status === "overridden" &&
+            this.lensDelta &&
+            this.lensDelta.opId <= this.inFlightOpId
+          ) {
+            this.conflictDetectedInEditGen = true;
+            this.lensDelta = null;
+          }
         }
       } else if (this.lensDelta) {
         const serverChanged =
@@ -3478,6 +3656,7 @@ export class OpsCanvasTenantSyncStore {
 
   private bumpEditGeneration(): void {
     this.editGeneration += 1;
+    this.cancelledUnsentCreateToIdle = false;
     // R18/R19 [P3-2 & P2-6]: Every new user edit starts a fresh 5-attempt
     // conflict budget and fresh edit-generation conflict state.
     this.conflictAttemptsForEditGen = 0;
@@ -3552,6 +3731,8 @@ export class OpsCanvasTenantSyncStore {
     if (
       !this.putInFlight &&
       !this.pendingPut &&
+      !this.resyncInFlight &&
+      !this.settlingPut &&
       this.errorConsumers.length > 0
     ) {
       this.deliverUnreportedConflictIfPossible();
@@ -3710,30 +3891,48 @@ export class OpsCanvasTenantSyncStore {
     this.bumpEditGeneration();
     const opId = this.nextOpId();
     const pendingCreate = this.groupCreated.get(groupId);
+    const inFlightCreate = this.inFlightGroupCreateTrackers.get(groupId);
     const confirmedGroup = this.confirmedServerGroups.get(groupId);
     const isProvablyUnsentLocalCreate =
       Boolean(pendingCreate) &&
       !pendingCreate!.dispatchedOnce &&
       !pendingCreate!.echoSeen &&
       !confirmedGroup &&
-      !this.inFlightGroupCreateTrackers.has(groupId);
+      !inFlightCreate;
     this.groupCreated.delete(groupId);
     this.groupPos.delete(groupId);
     this.groupSize.delete(groupId);
     this.groupLabel.delete(groupId);
     this.groupMembers.delete(groupId);
     if (isProvablyUnsentLocalCreate) {
-      // R23 [F3]: Cancel a provably unsent local creation together with all
-      // its unsent local deltas cleanly — NO dangling `groupDeleted` tombstone!
+      // R23 [F3] & R24 [P3-4]: Cancel a provably unsent local creation
+      // together with all its unsent local deltas cleanly — NO dangling
+      // `groupDeleted` tombstone, and clear redundant `pendingPut` if zero
+      // unconfirmed deltas remain!
       this.groupDeleted.delete(groupId);
+      if (
+        !this.hasQueuedLayoutDeltasAfterInFlight() &&
+        !this.pendingPutFromConflictRebase
+      ) {
+        this.pendingPut = false;
+        this.cancelledUnsentCreateToIdle = true;
+      }
       this.notify();
       this.scheduleIdleEvictionIfIdle();
       return opId;
     }
-    const baseGroup = confirmedGroup
+    // R24 [P2-1]: Freeze the dispatched creation payload as `baseGroup` when
+    // deleting a previously dispatched creation so uncertain/lost (504)
+    // settlement NEVER leaves `baseGroup === null` to erase a remote edit!
+    const sourceBase =
+      confirmedGroup ??
+      inFlightCreate?.sentGroup ??
+      pendingCreate?.lastDispatchedGroup ??
+      null;
+    const baseGroup = sourceBase
       ? {
-          ...confirmedGroup,
-          nodeIds: [...safeStringArray(confirmedGroup.nodeIds)],
+          ...sourceBase,
+          nodeIds: [...safeStringArray(sourceBase.nodeIds)],
         }
       : null;
     this.groupDeleted.set(groupId, { baseGroup, opId });
@@ -4093,6 +4292,14 @@ export class OpsCanvasTenantSyncStore {
   }
 
   scheduleLayoutPut(context: PendingLayoutPutContext): void {
+    if (
+      this.cancelledUnsentCreateToIdle &&
+      !this.hasQueuedLayoutDeltasAfterInFlight()
+    ) {
+      this.cancelledUnsentCreateToIdle = false;
+      this.scheduleIdleEvictionIfIdle();
+      return;
+    }
     this.cancelPendingEviction();
     this.lastPutContext = context;
     const cached = context.queryClient.getQueryData<OpsCanvasSnapshotResponse>(
@@ -4194,6 +4401,7 @@ export class OpsCanvasTenantSyncStore {
       }
       const anyInFlightGroupOpOverridden = Boolean(
         createTracker?.remoteDeleted ||
+        createTracker?.remoteDiverged ||
         posTracker?.x?.remoteOverridden ||
         posTracker?.y?.remoteOverridden ||
         sizeTracker?.width?.remoteOverridden ||
@@ -4654,6 +4862,8 @@ export class OpsCanvasTenantSyncStore {
     const ctx = this.lastPutContext;
     const queryKey = opsCanvasSnapshotQueryKey(this.tenantId);
     const fromConflictRebase = this.pendingPutFromConflictRebase;
+    const hadDeltasAtDrainStart = this.hasUnconfirmedLayoutDeltas();
+    this.conflictObservedDuringDrain = false;
     let dispatchedViaBoundedEscape = Boolean(options?.skipInitialResync);
 
     // R18/R19 [P2-03 & P2-4]: Strictly distinguish unknown provenance (forcing
@@ -4851,10 +5061,11 @@ export class OpsCanvasTenantSyncStore {
       return;
     }
 
-    // R21 [P2-7]: Before projecting/dispatching any queued group deletion B,
-    // compare live authoritative remote group state against B's strictly
-    // local-delta-advanced `baseGroup`. If a remote writer edited ANY field
-    // (e.g. color returned with token T2 before A's ACK), abort the destructive
+    // R21/R24 [P2-7 & P2-1]: Before projecting/dispatching any queued group
+    // deletion B, compare live authoritative remote group state against B's
+    // strictly local-delta-advanced `baseGroup` (or reject conservatively if a
+    // genuinely unknown tombstone `baseGroup === null` encounters a present
+    // group!). If a remote writer edited ANY field, abort the destructive
     // delete BEFORE sending PUT B and surface OPS_CANVAS_LAYOUT_CONFLICT!
     if (this.groupDeleted.size > 0) {
       const liveGroupsById = new Map<string, OpsCanvasGroupGeometry>();
@@ -4865,24 +5076,26 @@ export class OpsCanvasTenantSyncStore {
         const remoteG = liveGroupsById.get(groupId);
         if (
           remoteG &&
-          tomb.baseGroup &&
-          !samePersistedGroupGeometry(remoteG, tomb.baseGroup)
+          (!tomb.baseGroup ||
+            !samePersistedGroupGeometry(remoteG, tomb.baseGroup))
         ) {
           this.groupDeleted.delete(groupId);
           this.conflictDetectedInEditGen = true;
           this.deleteConflictDetectedInEditGen = true;
+          this.conflictObservedDuringDrain = true;
           this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
         }
       }
     }
 
-    // R19/R20/R21/R22 [P2-6, P2-07 & P2-5]: Surface explicit
-    // OPS_CANVAS_LAYOUT_CONFLICT ONCE via centralized delivery (consuming
-    // `unreportedConflictError` ONLY when a non-null handler exists!).
+    // R19/R20/R21/R22/R24 [P2-6, P2-07, P2-5 & P2-2]: Surface explicit
+    // OPS_CANVAS_LAYOUT_CONFLICT ONCE via centralized delivery, and decouple
+    // no-surviving-deltas abort gating from consumer notification consumption!
     const shouldReportConflict =
       this.unreportedConflictError !== null ||
       this.conflictDetectedInEditGen ||
-      this.deleteConflictDetectedInEditGen;
+      this.deleteConflictDetectedInEditGen ||
+      this.conflictObservedDuringDrain;
     if (shouldReportConflict) {
       if (this.unreportedConflictError === null) {
         this.unreportedConflictError = { code: "OPS_CANVAS_LAYOUT_CONFLICT" };
@@ -4890,9 +5103,10 @@ export class OpsCanvasTenantSyncStore {
       this.deliverUnreportedConflictIfPossible(ctx.onError);
       this.conflictDetectedInEditGen = false;
       this.deleteConflictDetectedInEditGen = false;
+      this.conflictObservedDuringDrain = false;
     }
     if (
-      (fromConflictRebase || shouldReportConflict) &&
+      (fromConflictRebase || shouldReportConflict || hadDeltasAtDrainStart) &&
       !this.hasUnconfirmedLayoutDeltas()
     ) {
       const savedCtx = this.lastPutContext;
@@ -5107,14 +5321,23 @@ export class OpsCanvasTenantSyncStore {
 
     const sentCreatedGroupIds = new Set<string>();
     for (const [groupId, created] of this.groupCreated.entries()) {
-      if (created.opId <= flushedOpId && payloadGroupById.has(groupId)) {
+      const sentG = payloadGroupById.get(groupId);
+      if (created.opId <= flushedOpId && sentG) {
+        const frozenSent: OpsCanvasGroupGeometry = {
+          ...sentG,
+          nodeIds: [...safeStringArray(sentG.nodeIds)],
+        };
         created.dispatchedOnce = true;
+        created.lastDispatchedGroup = frozenSent;
         sentCreatedGroupIds.add(groupId);
-        // R22 [P2-6]: Seed in-flight tracker with persisted `created.echoSeen`
-        // so echo history is NEVER lost across failed PUT attempts!
+        // R22/R24 [P2-6 & P2-1]: Seed in-flight tracker with persisted
+        // `created.echoSeen` and frozen dispatched payload `sentGroup` so echo
+        // and divergence history survive retries and lost responses!
         this.inFlightGroupCreateTrackers.set(groupId, {
           echoSeen: created.echoSeen,
           remoteDeleted: false,
+          remoteDiverged: false,
+          sentGroup: frozenSent,
         });
       }
     }
@@ -5168,6 +5391,7 @@ export class OpsCanvasTenantSyncStore {
           params: { path: { tenantId: this.tenantId } },
         },
       );
+      this.settlingPut = true;
       const serverLayoutRaw =
         putRes.data as OpsCanvasSnapshotResponse["layout"];
       const parsedPutETag = parseOpsCanvasETag(putRes.response);
@@ -5370,6 +5594,7 @@ export class OpsCanvasTenantSyncStore {
 
       this.notify();
     } catch (err: unknown) {
+      this.settlingPut = true;
       this.putInFlight = false;
       this.inFlightOpId = 0;
       // R23 [F1]: Evaluate overridden queued deletions BEFORE clearing
@@ -5466,6 +5691,7 @@ export class OpsCanvasTenantSyncStore {
       this.dispatchErrorToRecipient(extractSyncError(err), ctx.onError);
       this.deliverUnreportedConflictIfPossible(ctx.onError);
     } finally {
+      this.settlingPut = false;
       this.putInFlight = false;
       this.inFlightOpId = 0;
       this.clearInFlightTrackers();
@@ -6686,6 +6912,14 @@ const storesByQueryClient = new WeakMap<
 // flag until a genuine non-aborted authoritative full-GET completes!
 const abandonedRefreshQueries = new WeakMap<object, true>();
 
+// R24 [P2-6]: Query-lifetime WeakMap stashing an undelivered conflict across
+// zero-delay idle store eviction when a view unmounts before its in-flight PUT
+// settles and a replacement view later remounts onto the still-warm Query.
+const pendingUndeliveredConflictByQuery = new WeakMap<
+  object,
+  OpsCanvasActionError
+>();
+
 interface QuerySnapshotTokenRecord {
   data: OpsCanvasSnapshotResponse | null;
   everTokenized: boolean;
@@ -6943,6 +7177,113 @@ export function peekOpsCanvasTenantSyncStore(
   tenantId: string,
 ): OpsCanvasTenantSyncStore | undefined {
   return storesByQueryClient.get(queryClient)?.get(tenantId);
+}
+
+/**
+ * R24 [P2-3]: Store-aware atomic ACK commit for public `useSaveOpsCanvasLayout`.
+ * Executes `setQueryData` inside the subscribed store's internal write guard
+ * (when a store exists, without allocating one when absent) so consecutive valid
+ * saves never self-trigger external-write provenance invalidation, while still
+ * keeping provenance `null` after genuine external/topological replacement (`F5`).
+ */
+export function commitPublicSaveOpsCanvasLayoutAck(
+  queryClient: QueryClient,
+  tenantId: string,
+  params: {
+    readonly baseSnapshot: OpsCanvasSnapshotResponse | undefined;
+    readonly layout: OpsCanvasLayout;
+    readonly parsedETag: ParsedOpsCanvasETag;
+  },
+): void {
+  const store = peekOpsCanvasTenantSyncStore(queryClient, tenantId);
+  const queryKey = opsCanvasSnapshotQueryKey(tenantId);
+  const prevQueryState = readQuerySnapshotTokenProvenance(
+    queryClient,
+    tenantId,
+  );
+  const prevCacheBeforeWrite =
+    queryClient.getQueryData<OpsCanvasSnapshotResponse>(queryKey);
+  const prevExactBoundProvenance = prevCacheBeforeWrite
+    ? resolveSnapshotBoundProvenance(
+        queryClient,
+        tenantId,
+        prevCacheBeforeWrite,
+      )
+    : null;
+  const prevStoreExternallyInvalidated = Boolean(
+    store?.isProvenanceInvalidatedByExternalWrite(),
+  );
+  let retainedNewerCachedLayout = false;
+  let cacheTopologyOrIdentityReplaced =
+    !prevExactBoundProvenance || prevStoreExternallyInvalidated;
+  const updater = (
+    current: OpsCanvasSnapshotResponse | undefined,
+  ): OpsCanvasSnapshotResponse | undefined => {
+    if (!current) return current;
+    const normalizedCurrent = normalizeOpsCanvasSnapshot(current);
+    const normalizedBase = params.baseSnapshot
+      ? normalizeOpsCanvasSnapshot(params.baseSnapshot)
+      : undefined;
+    if (
+      normalizedBase &&
+      current !== params.baseSnapshot &&
+      !areCanvasLayoutsEqual(normalizedBase.layout, normalizedCurrent.layout)
+    ) {
+      retainedNewerCachedLayout = true;
+      return current;
+    }
+    if (
+      normalizedBase &&
+      current !== params.baseSnapshot &&
+      computeRawCanvasPersistenceSignature(normalizedBase) !==
+        computeRawCanvasPersistenceSignature(normalizedCurrent)
+    ) {
+      cacheTopologyOrIdentityReplaced = true;
+    }
+    return { ...normalizedCurrent, layout: params.layout };
+  };
+
+  const nextCached = store
+    ? store.commitPublicHookCacheUpdate(queryClient, updater)
+    : queryClient.setQueryData<OpsCanvasSnapshotResponse>(queryKey, updater);
+
+  if (retainedNewerCachedLayout) {
+    return;
+  }
+
+  const canBindAckProvenance = !cacheTopologyOrIdentityReplaced;
+  const wasTokenized =
+    prevQueryState.everTokenized ||
+    isTenantEverTokenized(queryClient, tenantId);
+  let ackProvenance: CachedSnapshotTokenProvenance | null = null;
+  if (canBindAckProvenance) {
+    if (params.parsedETag.kind === "strong") {
+      ackProvenance = { kind: "tokenized", token: params.parsedETag.token };
+    } else if (
+      params.parsedETag.kind === "absent" &&
+      !wasTokenized &&
+      prevQueryState.provenance?.kind === "tokenless"
+    ) {
+      ackProvenance = { kind: "tokenless" };
+    }
+  }
+
+  if (store) {
+    store.applyPublicHookAckState(
+      params.layout,
+      ackProvenance,
+      canBindAckProvenance,
+      nextCached,
+    );
+  }
+  if (nextCached) {
+    recordQuerySnapshotTokenProvenance(
+      queryClient,
+      tenantId,
+      nextCached,
+      ackProvenance,
+    );
+  }
 }
 
 export function registerOpsCanvasErrorConsumer(
