@@ -254,6 +254,16 @@ func appendCompactTokenSubScans(raw string, trusted opaqueTokenChecker, slots *[
 			start = i + 1
 		}
 	}
+
+	// Scan from known secret prefixes across the remaining tail so 5+ segment
+	// keys (e.g. call-sk-ant-api03-a1b2-c3d4-e5f6-g7h8) are never truncated.
+	segStarts := make([]int, len(segs))
+	segEnds := make([]int, len(segs))
+	for i, s := range segs {
+		segStarts[i] = s.start
+		segEnds[i] = s.end
+	}
+	appendCompactSecretPrefixTailScans(raw, segStarts, segEnds, emitStructured)
 }
 
 // isDatedProtocolTag reports whether s is a lowercase versioned protocol tag
@@ -332,10 +342,12 @@ func isKnownTopLevelProtocolKeyName(key string) bool {
 
 func appendJSONNumberInspectionSlot(num json.Number, slots *[]textSlot) {
 	raw := num.String()
-	if len(raw) < 8 {
-		return
+	if len(raw) >= 8 {
+		appendReadOnlyTextSlot(raw, true, slots)
 	}
-	appendReadOnlyTextSlot(raw, true, slots)
+	if normalized, ok := normalizeJSONNumberForInspection(raw); ok {
+		appendReadOnlyTextSlot(normalized, true, slots)
+	}
 }
 
 // collectDeepPromptStrings recursively collects text slots across arbitrary
@@ -425,6 +437,9 @@ func collectDeepMapEntry(
 	case normKey == "filedata" || normKey == "b64json":
 		collectStringOrNestedSlots(m, origKey, true, trusted, slots)
 		return
+	case origKey == "result" && normalizeFieldKey(blockType) == "imagegenerationcall":
+		collectStringOrNestedSlots(m, origKey, true, trusted, slots)
+		return
 	case origKey == "type":
 		if raw, isStr := val.(string); isStr && isDatedProtocolTag(raw) {
 			appendReadOnlyTextSlot(raw, true, slots)
@@ -502,20 +517,75 @@ func isThoughtSignatureFieldKey(key string) bool {
 }
 
 func looksLikeStandaloneBase64(raw string) bool {
+	trimmed := strings.Trim(raw, " \t\r\n")
+	if len(trimmed) < 12 {
+		return false
+	}
 	nonWS := 0
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
+	lineCount := 0
+	firstLineLen := -1
+	curLineLen := 0
+	padCount := 0
+	hasMixedSignal := false
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
 		switch {
-		case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-			c == '+' || c == '/' || c == '=' || c == '-' || c == '_':
+		case c == '\r' || c == '\n':
+			if curLineLen > 0 {
+				if lineCount == 0 {
+					firstLineLen = curLineLen
+				} else if curLineLen != firstLineLen {
+					// Allow a shorter final line only; checked if another line follows.
+					if i+1 < len(trimmed) && strings.Trim(trimmed[i+1:], " \t\r\n") != "" {
+						return false
+					}
+					if curLineLen > firstLineLen {
+						return false
+					}
+				}
+				lineCount++
+				curLineLen = 0
+			}
+		case c == ' ' || c == '\t':
+			// Single-space/tab prose sentences are not standalone base64.
+			return false
+		case c == '=':
+			padCount++
+			if padCount > 2 {
+				return false
+			}
+			hasMixedSignal = true
 			nonWS++
-		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
-			continue
+			curLineLen++
+		case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '-' || c == '_':
+			if padCount > 0 {
+				return false
+			}
+			if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' {
+				hasMixedSignal = true
+			}
+			nonWS++
+			curLineLen++
 		default:
 			return false
 		}
 	}
-	return nonWS >= 12
+	if curLineLen > 0 {
+		if lineCount > 0 && curLineLen > firstLineLen {
+			return false
+		}
+		lineCount++
+	}
+	if nonWS < 12 {
+		return false
+	}
+	if lineCount > 1 {
+		if firstLineLen < 8 || (!hasMixedSignal && firstLineLen < 16) {
+			return false
+		}
+	}
+	return true
 }
 
 // collectMediaTypeParametersResilient extracts inspection slots for every
