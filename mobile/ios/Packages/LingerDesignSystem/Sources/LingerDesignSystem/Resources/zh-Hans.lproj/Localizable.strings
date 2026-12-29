@@ -4883,12 +4883,11 @@
 "pulse_action_less_like_this" = "少推此类";
 "pulse_action_undo" = "撤销";
 "pulse_action_restore" = "恢复显示";
-"pulse_action_preferences" = "偏好设置";
 "pulse_toast_got_it" = "已标记为知道了。";
 "pulse_toast_snoozed" = "已延后 8 小时提醒。";
 "pulse_toast_saved_pocket" = "已存入今日随手记。";
 "pulse_toast_muted_cooldown" = "未来 30 天内将少推类似主题。";
-"pulse_muted_notice_30d" = "已静默 30 天 · 可在偏好设置中管理";
+"pulse_muted_notice_30d" = "已静默 30 天，同类动态将暂时减少出现。";
 "pulse_toast_undone" = "已恢复到今日简报。";
 "pulse_overflow_show" = "展开另外 %1$lld 条次要更新";
 "pulse_overflow_hide" = "收起次要更新";

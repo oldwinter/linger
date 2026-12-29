@@ -4883,12 +4883,11 @@
 "pulse_action_less_like_this" = "Less like this";
 "pulse_action_undo" = "Undo";
 "pulse_action_restore" = "Show again";
-"pulse_action_preferences" = "Preferences";
 "pulse_toast_got_it" = "Marked as reviewed.";
 "pulse_toast_snoozed" = "Snoozed for 8 hours.";
 "pulse_toast_saved_pocket" = "Saved to today's Pocket Notes.";
 "pulse_toast_muted_cooldown" = "Quieted similar topics for 30 days.";
-"pulse_muted_notice_30d" = "Muted for 30 days · Manage in Preferences";
+"pulse_muted_notice_30d" = "Muted for 30 days. Similar moments will stay quiet.";
 "pulse_toast_undone" = "Restored to Today's Brief.";
 "pulse_overflow_show" = "Show %1$lld more updates";
 "pulse_overflow_hide" = "Hide minor updates";

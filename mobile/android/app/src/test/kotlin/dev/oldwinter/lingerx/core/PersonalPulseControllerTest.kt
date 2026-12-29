@@ -41,6 +41,12 @@ class PersonalPulseControllerTest {
             return true
         }
 
+        fun runLast(): Boolean {
+            val last = queue.removeLastOrNull() ?: return false
+            last.run()
+            return true
+        }
+
         fun drainAll() {
             while (runNext()) Unit
         }
@@ -516,10 +522,263 @@ class PersonalPulseControllerTest {
         assertEquals(listOf(false), briefRefreshFlags)
         assertTrue(controller.state.value.edition!!.generating)
 
-        // Calling manual refresh=true while generating=true must coerce to refresh=false (never re-queue synthesis).
+        // Calling manual refresh=true while generating=true must coalesce (no duplicate refresh=true dispatch).
         controller.loadBrief(refresh = true)
-        assertEquals(listOf(false, false), briefRefreshFlags)
+        assertEquals(listOf(false), briefRefreshFlags)
         testScope.cancel()
+    }
+
+    @Test
+    fun `R4 P1-1 delayed callback from old workspace never mutates new workspace and WORKSPACE_CHANGED skips rollback`() {
+        val dispatched = mutableListOf<Pair<String, JsonElement?>>()
+        var activeWorkspace = "A"
+        var rejectFeedbackWorkspaceChanged = false
+        val momA = PersonalMomentItemDto(
+            key = "mom_a",
+            category = "goal_proof",
+            title = "Workspace A card",
+        )
+        val momNewOnly = PersonalMomentItemDto(
+            key = "new_only",
+            category = "goal_proof",
+            title = "Workspace B card",
+        )
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                dispatched.add(type to payload)
+                return when (type) {
+                    "pulse.brief.get" -> {
+                        val list = if (activeWorkspace == "A") listOf(momA) else listOf(momNewOnly)
+                        okResp(
+                            PersonalPulseBriefDto(
+                                edition = sampleEdition().copy(moments = list, overflowMoments = emptyList(), curatedCount = list.size),
+                                curation = sampleCuration(),
+                                curationLoaded = true,
+                            ),
+                        )
+                    }
+                    "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                    "pulse.moment.feedback" -> {
+                        if (rejectFeedbackWorkspaceChanged) {
+                            ActionResponseDto(ok = false, code = "WORKSPACE_CHANGED", message = "workspace changed")
+                        } else {
+                            okResp(PersonalPulseFeedbackResultDto())
+                        }
+                    }
+                    else -> ActionResponseDto(ok = false)
+                }
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ImmediateDispatcher,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        controller.loadBrief()
+        val epochA = controller.state.value.hostEpoch
+        assertEquals(listOf("mom_a"), controller.state.value.edition?.moments?.map { it.key })
+
+        // Switch to workspace B -> load [new_only].
+        activeWorkspace = "B"
+        controller.reset()
+        controller.loadBrief()
+        assertEquals(listOf("new_only"), controller.state.value.edition?.moments?.map { it.key })
+        val callsBeforeStale = dispatched.count { it.first == "pulse.moment.feedback" }
+
+        // Delayed UI callback from workspace A fires AFTER workspace B loaded (both with and without epoch).
+        controller.submitFeedback(momA, PersonalPulseFeedbackKind.SNOOZE_8H, expectedHostEpoch = epochA)
+        controller.submitFeedback(momA, PersonalPulseFeedbackKind.SNOOZE_8H)
+        assertEquals(listOf("new_only"), controller.state.value.edition?.moments?.map { it.key })
+        assertEquals(callsBeforeStale, dispatched.count { it.first == "pulse.moment.feedback" })
+
+        // Server rejecting an in-flight feedback with WORKSPACE_CHANGED must SKIP rollback.
+        rejectFeedbackWorkspaceChanged = true
+        controller.submitFeedback(momNewOnly, PersonalPulseFeedbackKind.SNOOZE_8H)
+        assertEquals(emptyList<String>(), controller.state.value.edition?.moments?.map { it.key })
+        assertNull(controller.state.value.errorRes)
+    }
+
+    @Test
+    fun `R4 P1-2 preferences draft per-field dirty tracking preserves newly polled mutes and server timezone`() {
+        val dispatched = mutableListOf<Pair<String, JsonElement?>>()
+        var liveCuration = PersonalPulseCurationDto(
+            focusPrompt = "Initial focus",
+            mutedTopics = emptyList(),
+            autoNightlyEnabled = true,
+            localMorningHour = 8,
+            timezone = "America/New_York",
+        )
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                dispatched.add(type to payload)
+                return when (type) {
+                    "pulse.brief.get" -> okResp(
+                        PersonalPulseBriefDto(
+                            edition = sampleEdition(),
+                            curation = liveCuration,
+                            curationLoaded = true,
+                        ),
+                    )
+                    "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                    "pulse.preferences.update" -> {
+                        val obj = payload!!.jsonObject
+                        liveCuration = liveCuration.copy(
+                            focusPrompt = obj["focus_prompt"]?.jsonPrimitive?.content ?: liveCuration.focusPrompt,
+                            mutedTopics = obj["muted_topics"]?.let { arr ->
+                                (arr as kotlinx.serialization.json.JsonArray).map { it.jsonPrimitive.content }
+                            } ?: liveCuration.mutedTopics,
+                            timezone = obj["timezone"]?.jsonPrimitive?.content ?: liveCuration.timezone,
+                        )
+                        okResp(PersonalPulsePreferencesDto(curation = liveCuration))
+                    }
+                    else -> ActionResponseDto(ok = false)
+                }
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ImmediateDispatcher,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        // 1. Sheet hydrates when server has mutedTopics = [].
+        controller.loadBrief()
+        var draft = PersonalPulsePreferencesDraft().syncedWithLive(controller.state.value.curation!!)
+        assertEquals(emptyList<String>(), draft.mutedTopics)
+
+        // 2. User edits ONLY focusPrompt.
+        draft = draft.withFocusPrompt("Only focus changed")
+        assertTrue(draft.focusDirty)
+        assertFalse(draft.mutedTopicsDirty)
+
+        // 3. Background poll arrives with newly added muted topic ["topic_x"].
+        liveCuration = liveCuration.copy(mutedTopics = listOf("topic_x"))
+        controller.loadBrief(refresh = false)
+        assertEquals(listOf("topic_x"), controller.state.value.curation?.mutedTopics)
+
+        // Even before re-syncing draft (and also after syncedWithLive), toPatch() MUST NOT emit muted_topics!
+        val patchBeforeSync = draft.toPatch()
+        assertEquals("Only focus changed", patchBeforeSync.focusPrompt)
+        assertNull(patchBeforeSync.mutedTopics)
+
+        draft = draft.syncedWithLive(controller.state.value.curation!!)
+        assertEquals("Only focus changed", draft.focusPrompt)
+        assertEquals(listOf("topic_x"), draft.mutedTopics)
+
+        var saved = false
+        controller.savePreferences(draft.toPatch()) { saved = true }
+        assertTrue(saved)
+        val putPayload = dispatched.last { it.first == "pulse.preferences.update" }.second!!.jsonObject
+        assertEquals("Only focus changed", putPayload["focus_prompt"]!!.jsonPrimitive.content)
+        assertNull("focus-only save must not send muted_topics", putPayload["muted_topics"])
+        assertNull("focus-only save must not send timezone", putPayload["timezone"])
+        assertEquals(listOf("topic_x"), controller.state.value.curation?.mutedTopics)
+        assertEquals("America/New_York", controller.state.value.curation?.timezone)
+    }
+
+    @Test
+    fun `R4 P2-2 concurrent brief poll never resurrects pending or committed muted card beside mute notice`() {
+        val ioQueue = ManualQueueDispatcher()
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                // Server continues returning stale edition containing mom_1 even while/after mute runs.
+                "pulse.brief.get" -> okResp(
+                    PersonalPulseBriefDto(
+                        edition = sampleEdition(),
+                        curation = sampleCuration(),
+                        curationLoaded = true,
+                    ),
+                )
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                "pulse.moment.feedback" -> {
+                    val key = payload!!.jsonObject["moment_key"]!!.jsonPrimitive.content
+                    val action = payload.jsonObject["action"]!!.jsonPrimitive.content
+                    okResp(
+                        PersonalPulseFeedbackResultDto(
+                            result = PersonalMomentFeedbackResponseDto(
+                                momentKey = key,
+                                action = action,
+                                muted = action == "stay_silent",
+                            ),
+                        ),
+                    )
+                }
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        controller.loadBrief()
+        ioQueue.drainAll()
+        val mom1 = controller.state.value.edition!!.moments.first { it.key == "mom_1" }
+
+        // Start stay_silent POST (queued first), then run a refresh=false poll returning stale mom_1 (queued second).
+        controller.submitFeedback(mom1, PersonalPulseFeedbackKind.LESS_LIKE_THIS)
+        controller.loadBrief(refresh = false)
+        // Complete the poll FIRST while stay_silent POST is STILL in flight: pendingHiddenMomentKeys MUST keep mom_1 hidden!
+        assertTrue(ioQueue.runLast())
+        assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+        assertNull(controller.state.value.undoBanner)
+
+        // Now complete the stay_silent POST -> commits mute notice and moves mom_1 to committedHiddenKeys.
+        ioQueue.drainAll()
+        assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+        assertEquals(R.string.pulse_muted_notice_30d, controller.state.value.undoBanner?.messageRes)
+        assertFalse(controller.state.value.undoBanner!!.canUndo)
+
+        // Another stale refresh=false poll after commit STILL cannot resurrect mom_1 beside the mute notice!
+        controller.loadBrief(refresh = false)
+        ioQueue.drainAll()
+        assertFalse(controller.state.value.edition!!.moments.any { it.key == "mom_1" })
+    }
+
+    @Test
+    fun `R4 P2-3 rapid manual refresh=true calls coalesce into strictly one refresh dispatch`() {
+        val ioQueue = ManualQueueDispatcher()
+        val refreshFlags = mutableListOf<Boolean>()
+        val gateway = object : PersonalPulseGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "pulse.brief.get" -> {
+                    refreshFlags.add(payload?.jsonObject?.get("refresh")?.jsonPrimitive?.boolean ?: false)
+                    okResp(
+                        PersonalPulseBriefDto(
+                            edition = sampleEdition(),
+                            curation = sampleCuration(),
+                            curationLoaded = true,
+                        ),
+                    )
+                }
+                "pulse.brief.markSeen" -> okResp(PersonalPulseSeenDto(lastSeenAt = "2026-12-29T07:05:00Z"))
+                else -> ActionResponseDto(ok = false)
+            }
+        }
+        val controller = PersonalPulseController(
+            scope = CoroutineScope(SupervisorJob() + ImmediateDispatcher),
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = ioQueue,
+            mainDispatcher = ImmediateDispatcher,
+        )
+
+        // Two rapid back-to-back manual refresh=true calls before the first finishes.
+        controller.loadBrief(refresh = true)
+        assertTrue(controller.state.value.isRefreshing)
+        controller.loadBrief(refresh = true)
+        ioQueue.drainAll()
+
+        assertEquals(listOf(true), refreshFlags)
+        assertFalse(controller.state.value.isRefreshing)
     }
 
     @Test

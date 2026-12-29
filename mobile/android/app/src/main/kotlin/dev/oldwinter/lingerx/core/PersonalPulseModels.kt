@@ -216,8 +216,75 @@ data class PersonalPulseUndoBanner(
     val token: Long = 0L,
 )
 
+data class PersonalPulsePreferencesPatch(
+    val focusPrompt: String? = null,
+    val mutedTopics: List<String>? = null,
+    val autoNightlyEnabled: Boolean? = null,
+    val localMorningHour: Int? = null,
+    val timezone: String? = null,
+)
+
+/**
+ * Per-field dirty-tracked draft for the Brief Preferences sheet.
+ * Untouched fields continuously sync from the latest live [PersonalPulseCurationDto],
+ * and [toPatch] emits ONLY user-dirtied fields so background updates (such as newly
+ * added muted topics or server timezone) are never erased by a partial edit.
+ */
+data class PersonalPulsePreferencesDraft(
+    val hydrated: Boolean = false,
+    val focusPrompt: String = "",
+    val mutedTopics: List<String> = emptyList(),
+    val autoNightlyEnabled: Boolean = true,
+    val localMorningHour: Int = PersonalPulseValidation.DEFAULT_MORNING_HOUR,
+    val focusDirty: Boolean = false,
+    val mutedTopicsDirty: Boolean = false,
+    val autoNightlyDirty: Boolean = false,
+    val morningHourDirty: Boolean = false,
+) {
+    fun syncedWithLive(curation: PersonalPulseCurationDto): PersonalPulsePreferencesDraft = copy(
+        hydrated = true,
+        focusPrompt = if (focusDirty) focusPrompt else curation.focusPrompt,
+        mutedTopics = if (mutedTopicsDirty) mutedTopics else curation.mutedTopics,
+        autoNightlyEnabled = if (autoNightlyDirty) autoNightlyEnabled else curation.autoNightlyEnabled,
+        localMorningHour = if (morningHourDirty) {
+            localMorningHour
+        } else {
+            PersonalPulseValidation.clampMorningHour(curation.localMorningHour)
+        },
+    )
+
+    fun withFocusPrompt(value: String): PersonalPulsePreferencesDraft = copy(
+        focusPrompt = value,
+        focusDirty = true,
+    )
+
+    fun withAutoNightly(value: Boolean): PersonalPulsePreferencesDraft = copy(
+        autoNightlyEnabled = value,
+        autoNightlyDirty = true,
+    )
+
+    fun withMorningHour(hour: Int): PersonalPulsePreferencesDraft = copy(
+        localMorningHour = PersonalPulseValidation.clampMorningHour(hour),
+        morningHourDirty = true,
+    )
+
+    fun withoutMutedTopic(topic: String): PersonalPulsePreferencesDraft = copy(
+        mutedTopics = mutedTopics.filterNot { it == topic },
+        mutedTopicsDirty = true,
+    )
+
+    fun toPatch(): PersonalPulsePreferencesPatch = PersonalPulsePreferencesPatch(
+        focusPrompt = if (focusDirty) focusPrompt else null,
+        mutedTopics = if (mutedTopicsDirty) mutedTopics else null,
+        autoNightlyEnabled = if (autoNightlyDirty) autoNightlyEnabled else null,
+        localMorningHour = if (morningHourDirty) localMorningHour else null,
+    )
+}
+
 data class PersonalPulseUiState(
+    val hostEpoch: Long = 0L,
     val loading: Boolean = false,
+    val isRefreshing: Boolean = false,
     val loaded: Boolean = false,
     val demo: Boolean = false,
     val offline: Boolean = false,

@@ -90,8 +90,9 @@ public struct PersonalPulseView: View {
                 .padding(.top, 12)
             }
             .refreshable {
+                guard !ctrl.isRefreshing && ctrl.edition?.generating != true else { return }
                 let ws = store.currentWorkspace
-                await ctrl.loadBrief(refresh: ctrl.edition?.generating != true, workspace: ws)
+                await ctrl.loadBrief(refresh: true, workspace: ws)
             }
         }
         .background(colors.canvas.ignoresSafeArea())
@@ -159,7 +160,7 @@ public struct PersonalPulseView: View {
 
     private var headerBar: some View {
         let slotKey = PersonalPulseValidation.slotTitleKey(for: ctrl.edition?.editionSlot)
-        let isGenerating = ctrl.edition?.generating == true
+        let refreshBusy = ctrl.isRefreshing || ctrl.edition?.generating == true
         return HStack(spacing: 4) {
             TownCompactIconButton(
                 icon: .townBack,
@@ -189,11 +190,11 @@ public struct PersonalPulseView: View {
                 store.stagePulseQuickIdeaSheet(workspace: store.currentWorkspace)
             }
 
-            if isGenerating {
+            if refreshBusy {
                 ProgressView()
                     .controlSize(.small)
                     .frame(width: TownSpacing.touchTarget, height: TownSpacing.touchTarget)
-                    .accessibilityLabel(TownL10n.string("pulse_generating_banner", language: language))
+                    .accessibilityLabel(TownL10n.string("pulse_refresh_a11y", language: language))
             } else {
                 TownCompactIconButton(
                     icon: .townRefresh,
@@ -265,12 +266,6 @@ public struct PersonalPulseView: View {
                 ) {
                     let ws = store.currentWorkspace
                     Task { await ctrl.undoLastFeedback(workspace: ws) }
-                }
-            } else {
-                TownCompactButton(
-                    label: TownL10n.string("pulse_action_preferences", language: language)
-                ) {
-                    store.stagePulsePreferencesSheet(workspace: store.currentWorkspace)
                 }
             }
             TownCompactIconButton(
@@ -395,6 +390,7 @@ public struct PersonalPulseView: View {
     // MARK: - Moment Card
 
     private func momentCard(_ item: PersonalMomentItemDTO, fromOverflow: Bool) -> some View {
+        let renderedWorkspace = store.currentWorkspace
         let pending = ctrl.pendingFeedbackKeys.contains(item.key)
         let acknowledged = ctrl.acknowledgedKeys.contains(item.key)
         let savedPocket = ctrl.savedPocketKeys.contains(item.key)
@@ -445,8 +441,7 @@ public struct PersonalPulseView: View {
                     enabled: actionsEnabled,
                     fillWidth: true
                 ) {
-                    let ws = store.currentWorkspace
-                    Task { await ctrl.submitFeedback(item: item, action: .gotIt, fromOverflow: fromOverflow, workspace: ws) }
+                    Task { await ctrl.submitFeedback(item: item, action: .gotIt, fromOverflow: fromOverflow, workspace: renderedWorkspace) }
                 }
 
                 TownCompactButton(
@@ -455,8 +450,7 @@ public struct PersonalPulseView: View {
                     enabled: actionsEnabled,
                     fillWidth: true
                 ) {
-                    let ws = store.currentWorkspace
-                    Task { await ctrl.submitFeedback(item: item, action: .snooze8h, fromOverflow: fromOverflow, workspace: ws) }
+                    Task { await ctrl.submitFeedback(item: item, action: .snooze8h, fromOverflow: fromOverflow, workspace: renderedWorkspace) }
                 }
 
                 TownCompactButton(
@@ -466,8 +460,7 @@ public struct PersonalPulseView: View {
                     enabled: actionsEnabled,
                     fillWidth: true
                 ) {
-                    let ws = store.currentWorkspace
-                    Task { await ctrl.submitFeedback(item: item, action: .saveToPocket, fromOverflow: fromOverflow, workspace: ws) }
+                    Task { await ctrl.submitFeedback(item: item, action: .saveToPocket, fromOverflow: fromOverflow, workspace: renderedWorkspace) }
                 }
 
                 TownCompactButton(
@@ -476,8 +469,7 @@ public struct PersonalPulseView: View {
                     enabled: actionsEnabled,
                     fillWidth: true
                 ) {
-                    let ws = store.currentWorkspace
-                    Task { await ctrl.submitFeedback(item: item, action: .lessLikeThis, fromOverflow: fromOverflow, workspace: ws) }
+                    Task { await ctrl.submitFeedback(item: item, action: .lessLikeThis, fromOverflow: fromOverflow, workspace: renderedWorkspace) }
                 }
             }
         }
@@ -737,14 +729,10 @@ private struct PersonalPulsePreferencesSheet: View {
     let offline: Bool
     let onDismiss: () -> Void
 
-    @State private var focusPrompt = ""
-    @State private var mutedTopics: [String] = []
-    @State private var autoNightly = true
-    @State private var morningHour = PersonalPulseValidation.defaultMorningHour
-    @State private var hydrated = false
+    @State private var draft = PersonalPulsePreferencesDraft()
 
     private var focusCount: Int {
-        PersonalPulseValidation.countCodePoints(focusPrompt.trimmingCharacters(in: .whitespacesAndNewlines))
+        PersonalPulseValidation.countCodePoints(draft.focusPrompt.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private var focusTooLong: Bool {
@@ -755,13 +743,9 @@ private struct PersonalPulsePreferencesSheet: View {
         controller.curationLoaded && !controller.savingPreferences && !offline
     }
 
-    private func hydrateIfLoaded() {
-        guard !hydrated, controller.curationLoaded, let cur = controller.curation else { return }
-        hydrated = true
-        focusPrompt = cur.focusPrompt
-        mutedTopics = cur.mutedTopics
-        autoNightly = cur.autoNightlyEnabled
-        morningHour = PersonalPulseValidation.clampMorningHour(cur.localMorningHour)
+    private func syncDraftFromLive() {
+        guard controller.curationLoaded, let cur = controller.curation else { return }
+        draft.syncWithLive(cur)
     }
 
     var body: some View {
@@ -822,14 +806,22 @@ private struct PersonalPulsePreferencesSheet: View {
                         }
                         TownLabeledTextField(
                             placeholder: TownL10n.string("pulse_prefs_focus_placeholder", language: language),
-                            text: $focusPrompt,
+                            text: Binding(
+                                get: { draft.focusPrompt },
+                                set: { draft.setFocusPrompt($0) }
+                            ),
                             autocapitalization: .sentences,
                             enabled: controlsEnabled
                         )
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Toggle(isOn: $autoNightly) {
+                        Toggle(
+                            isOn: Binding(
+                                get: { draft.autoNightlyEnabled },
+                                set: { draft.setAutoNightly($0) }
+                            )
+                        ) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(TownL10n.string("pulse_prefs_auto_nightly_title", language: language))
                                     .font(TownTypography.rowTitle)
@@ -853,13 +845,13 @@ private struct PersonalPulsePreferencesSheet: View {
                             .font(TownTypography.eyebrow)
                             .foregroundStyle(colors.inkSecondary)
 
-                        let hours = Array(Set(PersonalPulseValidation.morningHourChoices + [morningHour])).sorted()
+                        let hours = Array(Set(PersonalPulseValidation.morningHourChoices + [draft.localMorningHour])).sorted()
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(hours, id: \.self) { hour in
-                                    let selected = morningHour == hour
+                                    let selected = draft.localMorningHour == hour
                                     Button {
-                                        morningHour = hour
+                                        draft.setMorningHour(hour)
                                     } label: {
                                         Text(PersonalPulseValidation.formatMorningHour(hour))
                                             .font(TownTypography.badge.weight(selected ? .semibold : .medium))
@@ -875,7 +867,7 @@ private struct PersonalPulsePreferencesSheet: View {
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityAddTraits(selected ? [.isSelected] : [])
-                                    .disabled(!autoNightly || !controlsEnabled)
+                                    .disabled(!draft.autoNightlyEnabled || !controlsEnabled)
                                 }
                             }
                         }
@@ -886,13 +878,13 @@ private struct PersonalPulsePreferencesSheet: View {
                             .font(TownTypography.eyebrow)
                             .foregroundStyle(colors.inkSecondary)
 
-                        if mutedTopics.isEmpty {
+                        if draft.mutedTopics.isEmpty {
                             Text(TownL10n.string("pulse_prefs_quieted_empty", language: language))
                                 .font(TownTypography.meta)
                                 .foregroundStyle(colors.inkMuted)
                         } else {
                             VStack(spacing: 8) {
-                                ForEach(mutedTopics, id: \.self) { topic in
+                                ForEach(draft.mutedTopics, id: \.self) { topic in
                                     HStack(spacing: 8) {
                                         Text(topic)
                                             .font(TownTypography.meta)
@@ -904,7 +896,7 @@ private struct PersonalPulsePreferencesSheet: View {
                                             leadingIcon: .townClose,
                                             enabled: controlsEnabled
                                         ) {
-                                            mutedTopics.removeAll { $0 == topic }
+                                            draft.unmuteTopic(topic)
                                         }
                                         .accessibilityLabel(
                                             TownL10n.format("pulse_prefs_unmute_a11y", language: language, topic)
@@ -937,10 +929,7 @@ private struct PersonalPulsePreferencesSheet: View {
                         ) {
                             Task {
                                 let ok = await controller.savePreferences(
-                                    focusPrompt: focusPrompt,
-                                    mutedTopics: mutedTopics,
-                                    autoNightlyEnabled: autoNightly,
-                                    localMorningHour: morningHour,
+                                    patch: draft.toPatch(),
                                     workspace: workspace
                                 )
                                 if ok {
@@ -956,18 +945,18 @@ private struct PersonalPulsePreferencesSheet: View {
             .navigationTitle(TownL10n.string("pulse_prefs_title", language: language))
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                hydrateIfLoaded()
+                syncDraftFromLive()
             }
             .onChange(of: controller.curationLoaded) { _, _ in
-                hydrateIfLoaded()
+                syncDraftFromLive()
             }
             .onChange(of: controller.curation) { _, _ in
-                hydrateIfLoaded()
+                syncDraftFromLive()
             }
             .task {
                 if !controller.curationLoaded && !controller.curationLoading {
                     await controller.reloadPreferences(workspace: workspace)
-                    hydrateIfLoaded()
+                    syncDraftFromLive()
                 }
             }
         }

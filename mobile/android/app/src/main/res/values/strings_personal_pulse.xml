@@ -32,12 +32,11 @@
     <string name="pulse_action_less_like_this">Less like this</string>
     <string name="pulse_action_undo">Undo</string>
     <string name="pulse_action_restore">Show again</string>
-    <string name="pulse_action_preferences">Preferences</string>
     <string name="pulse_toast_got_it">Marked as reviewed.</string>
     <string name="pulse_toast_snoozed">Snoozed for 8 hours.</string>
     <string name="pulse_toast_saved_pocket">Saved to today\'s Pocket Notes.</string>
     <string name="pulse_toast_muted_cooldown">Quieted similar topics for 30 days.</string>
-    <string name="pulse_muted_notice_30d">Muted for 30 days · Manage in Preferences</string>
+    <string name="pulse_muted_notice_30d">Muted for 30 days. Similar moments will stay quiet.</string>
     <string name="pulse_toast_undone">Restored to Today\'s Brief.</string>
     <string name="pulse_overflow_show">Show %1$d more updates</string>
     <string name="pulse_overflow_hide">Hide minor updates</string>

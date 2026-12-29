@@ -37,8 +37,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,6 +59,8 @@ import dev.oldwinter.lingerx.core.PersonalPulseCategoryFilter
 import dev.oldwinter.lingerx.core.PersonalPulseController
 import dev.oldwinter.lingerx.core.PersonalPulseCurationDto
 import dev.oldwinter.lingerx.core.PersonalPulseFeedbackKind
+import dev.oldwinter.lingerx.core.PersonalPulsePreferencesDraft
+import dev.oldwinter.lingerx.core.PersonalPulsePreferencesPatch
 import dev.oldwinter.lingerx.core.PersonalPulseUiState
 import dev.oldwinter.lingerx.core.PersonalPulseUndoBanner
 import dev.oldwinter.lingerx.core.PersonalPulseValidation
@@ -114,6 +114,8 @@ fun PersonalPulseScreen(
     PullToRefreshThresholdHaptic(pullState)
 
     val mutationsDisabled = !isOnline && !isDemoMode
+    val refreshBusy = state.isRefreshing || state.edition?.generating == true
+    val renderedHostEpoch = state.hostEpoch
 
     DisposableEffect(controller) {
         controller.setScreenVisible(true)
@@ -141,6 +143,7 @@ fun PersonalPulseScreen(
         ) {
             PulseHeaderBar(
                 edition = state.edition,
+                refreshBusy = refreshBusy,
                 onBack = {
                     haptics?.tick()
                     onBack()
@@ -151,8 +154,10 @@ fun PersonalPulseScreen(
                     activeSheet = PersonalPulseSheet.QuickIdea
                 },
                 onRefresh = {
-                    haptics?.tick()
-                    controller.loadBrief(refresh = state.edition?.generating != true)
+                    if (!refreshBusy) {
+                        haptics?.tick()
+                        controller.loadBrief(refresh = true)
+                    }
                 },
                 onOpenPreferences = {
                     haptics?.tick()
@@ -178,11 +183,6 @@ fun PersonalPulseScreen(
                         haptics?.confirm()
                         controller.undoLastFeedback()
                     },
-                    onOpenPreferences = {
-                        haptics?.tick()
-                        controller.dismissPrefsError()
-                        activeSheet = PersonalPulseSheet.Preferences
-                    },
                     onDismiss = {
                         haptics?.tick()
                         controller.dismissUndoBanner()
@@ -202,8 +202,12 @@ fun PersonalPulseScreen(
             }
 
             PullToRefreshBox(
-                isRefreshing = state.loading && state.loaded,
-                onRefresh = { controller.loadBrief(refresh = state.edition?.generating != true) },
+                isRefreshing = state.isRefreshing || (state.loading && state.loaded),
+                onRefresh = {
+                    if (!refreshBusy) {
+                        controller.loadBrief(refresh = true)
+                    }
+                },
                 state = pullState,
                 modifier = Modifier
                     .weight(1f)
@@ -241,7 +245,12 @@ fun PersonalPulseScreen(
                             mutationsDisabled = mutationsDisabled,
                             onFeedback = { item, action, fromOverflow ->
                                 haptics?.confirm()
-                                controller.submitFeedback(item, action, fromOverflow)
+                                controller.submitFeedback(
+                                    item = item,
+                                    action = action,
+                                    fromOverflow = fromOverflow,
+                                    expectedHostEpoch = renderedHostEpoch,
+                                )
                             },
                             onToggleOverflow = {
                                 haptics?.tick()
@@ -293,13 +302,8 @@ fun PersonalPulseScreen(
                 controller.dismissPrefsError()
                 activeSheet = null
             },
-            onSave = { focusPrompt, mutedTopics, autoNightly, morningHour ->
-                controller.savePreferences(
-                    focusPrompt = focusPrompt,
-                    mutedTopics = mutedTopics,
-                    autoNightlyEnabled = autoNightly,
-                    localMorningHour = morningHour,
-                ) {
+            onSave = { patch ->
+                controller.savePreferences(patch = patch) {
                     activeSheet = null
                 }
             },
@@ -312,6 +316,7 @@ fun PersonalPulseScreen(
 @Composable
 private fun PulseHeaderBar(
     edition: PersonalMomentsEditionResponseDto?,
+    refreshBusy: Boolean,
     onBack: () -> Unit,
     onQuickIdea: () -> Unit,
     onRefresh: () -> Unit,
@@ -360,7 +365,7 @@ private fun PulseHeaderBar(
             contentDescription = stringResource(R.string.pulse_quick_idea_a11y),
             onClick = onQuickIdea,
         )
-        if (edition?.generating == true) {
+        if (refreshBusy) {
             Box(
                 modifier = Modifier.size(TownTheme.spacing.touchTarget),
                 contentAlignment = Alignment.Center,
@@ -425,19 +430,19 @@ private fun PulseUndoBannerRow(
     banner: PersonalPulseUndoBanner,
     undoing: Boolean,
     onUndo: () -> Unit,
-    onOpenPreferences: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val actionLabel = when {
-        banner.canUndo -> if (undoing) null else stringResource(R.string.pulse_action_undo)
-        else -> stringResource(R.string.pulse_action_preferences)
+    val actionLabel = if (banner.canUndo && !undoing) {
+        stringResource(R.string.pulse_action_undo)
+    } else {
+        null
     }
     TownNoticeBanner(
         message = stringResource(banner.messageRes),
         isError = false,
         isWarning = false,
         actionLabel = actionLabel,
-        onAction = if (banner.canUndo) onUndo else onOpenPreferences,
+        onAction = if (banner.canUndo) onUndo else null,
         onDismiss = onDismiss,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
     )
@@ -957,18 +962,24 @@ private fun BriefPreferencesSheet(
     errorRes: Int?,
     onRetryLoad: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (focusPrompt: String, mutedTopics: List<String>, autoNightly: Boolean, morningHour: Int) -> Unit,
+    onSave: (PersonalPulsePreferencesPatch) -> Unit,
 ) {
     val colors = TownTheme.colors
-    var focusPrompt by remember(curation, curationLoaded) { mutableStateOf(curation?.focusPrompt.orEmpty()) }
-    var autoNightly by remember(curation, curationLoaded) { mutableStateOf(curation?.autoNightlyEnabled ?: true) }
-    var morningHour by remember(curation, curationLoaded) {
-        mutableIntStateOf(PersonalPulseValidation.clampMorningHour(curation?.localMorningHour ?: PersonalPulseValidation.DEFAULT_MORNING_HOUR))
+    var draft by remember {
+        mutableStateOf(
+            if (curationLoaded && curation != null) {
+                PersonalPulsePreferencesDraft().syncedWithLive(curation)
+            } else {
+                PersonalPulsePreferencesDraft()
+            },
+        )
     }
-    val mutedTopics = remember(curation, curationLoaded) {
-        mutableStateListOf<String>().apply { addAll(curation?.mutedTopics.orEmpty()) }
+    LaunchedEffect(curation, curationLoaded) {
+        if (curationLoaded && curation != null) {
+            draft = draft.syncedWithLive(curation)
+        }
     }
-    val focusCount = PersonalPulseValidation.countCodePoints(focusPrompt.trim())
+    val focusCount = PersonalPulseValidation.countCodePoints(draft.focusPrompt.trim())
     val focusTooLong = focusCount > PersonalPulseValidation.FOCUS_PROMPT_MAX_CODE_POINTS
     val controlsEnabled = curationLoaded && !saving && !offline
 
@@ -1046,8 +1057,8 @@ private fun BriefPreferencesSheet(
                     )
                 }
                 TownTextField(
-                    value = focusPrompt,
-                    onValueChange = { focusPrompt = it },
+                    value = draft.focusPrompt,
+                    onValueChange = { draft = draft.withFocusPrompt(it) },
                     placeholder = stringResource(R.string.pulse_prefs_focus_placeholder),
                     singleLine = false,
                     maxLines = 3,
@@ -1078,8 +1089,8 @@ private fun BriefPreferencesSheet(
                     )
                 }
                 Switch(
-                    checked = autoNightly,
-                    onCheckedChange = { autoNightly = it },
+                    checked = draft.autoNightlyEnabled,
+                    onCheckedChange = { draft = draft.withAutoNightly(it) },
                     enabled = controlsEnabled,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = colors.onPrimary,
@@ -1100,16 +1111,16 @@ private fun BriefPreferencesSheet(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val choices = remember(morningHour) {
-                        (MorningHourChoices + morningHour).distinct().sorted()
+                    val choices = remember(draft.localMorningHour) {
+                        (MorningHourChoices + draft.localMorningHour).distinct().sorted()
                     }
                     choices.forEach { hour ->
-                        val isHourSelected = morningHour == hour
+                        val isHourSelected = draft.localMorningHour == hour
                         TownFilterChip(
                             label = PersonalPulseValidation.formatMorningHour(hour),
                             selected = isHourSelected,
-                            enabled = autoNightly && controlsEnabled,
-                            onClick = { morningHour = hour },
+                            enabled = draft.autoNightlyEnabled && controlsEnabled,
+                            onClick = { draft = draft.withMorningHour(hour) },
                             modifier = Modifier.semantics { this.selected = isHourSelected },
                         )
                     }
@@ -1122,7 +1133,7 @@ private fun BriefPreferencesSheet(
                     style = TownTheme.typography.eyebrow,
                     color = colors.inkMuted,
                 )
-                if (mutedTopics.isEmpty()) {
+                if (draft.mutedTopics.isEmpty()) {
                     Text(
                         text = stringResource(R.string.pulse_prefs_quieted_empty),
                         style = TownTheme.typography.meta,
@@ -1133,7 +1144,7 @@ private fun BriefPreferencesSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        mutedTopics.toList().forEach { topic ->
+                        draft.mutedTopics.forEach { topic ->
                             val unmuteA11y = stringResource(R.string.pulse_prefs_unmute_a11y, topic)
                             Row(
                                 modifier = Modifier
@@ -1143,7 +1154,7 @@ private fun BriefPreferencesSheet(
                                     .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
                                     .semantics { contentDescription = unmuteA11y }
                                     .clickable(enabled = controlsEnabled, role = Role.Button) {
-                                        mutedTopics.remove(topic)
+                                        draft = draft.withoutMutedTopic(topic)
                                     }
                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1189,7 +1200,7 @@ private fun BriefPreferencesSheet(
                     label = stringResource(R.string.pulse_prefs_save),
                     loading = saving,
                     enabled = curationLoaded && !offline && !focusTooLong,
-                    onClick = { onSave(focusPrompt, mutedTopics.toList(), autoNightly, morningHour) },
+                    onClick = { onSave(draft.toPatch()) },
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp),

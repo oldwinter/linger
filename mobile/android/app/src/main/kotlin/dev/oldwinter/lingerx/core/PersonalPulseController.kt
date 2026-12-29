@@ -342,8 +342,10 @@ class PersonalPulseController(
     private val ideaGen = AtomicLong(0L)
     private val bannerTokenSeq = AtomicLong(0L)
     private val screenVisible = AtomicBoolean(false)
+    private val manualRefreshInFlight = AtomicBoolean(false)
     private val mutationLock = Any()
     private val inFlightMomentKeys = HashSet<String>()
+    private val pendingHiddenMomentKeys = HashSet<String>()
     private val committedHiddenKeys = HashSet<String>()
     private var generatingPollJob: Job? = null
 
@@ -354,18 +356,20 @@ class PersonalPulseController(
     }
 
     fun reset() {
-        hostEpoch.incrementAndGet()
+        val nextEpoch = hostEpoch.incrementAndGet()
         briefGen.incrementAndGet()
         editionGen.incrementAndGet()
         prefsGen.incrementAndGet()
         ideaGen.incrementAndGet()
+        manualRefreshInFlight.set(false)
         cancelGeneratingPoll()
         synchronized(mutationLock) {
             inFlightMomentKeys.clear()
+            pendingHiddenMomentKeys.clear()
             committedHiddenKeys.clear()
         }
         localDemoGateway.reset()
-        _state.value = PersonalPulseUiState()
+        _state.value = PersonalPulseUiState(hostEpoch = nextEpoch)
     }
 
     fun setScreenVisible(visible: Boolean) {
@@ -413,9 +417,11 @@ class PersonalPulseController(
         val activeGw = activeGateway() ?: return
         if (!isOnline() && !isDemoMode()) {
             cancelGeneratingPoll()
+            manualRefreshInFlight.set(false)
             _state.update {
                 it.copy(
                     loading = false,
+                    isRefreshing = false,
                     loaded = true,
                     offline = true,
                     errorRes = null,
@@ -424,20 +430,29 @@ class PersonalPulseController(
             return
         }
 
-        // Never re-queue async generation when a synthesis pass is already running.
-        val effectiveRefresh = refresh && _state.value.edition?.generating != true
+        // P2-3 & P2-6: Coalesce rapid manual refresh=true calls synchronously before dispatch,
+        // and never re-queue async generation while synthesis is already running.
+        if (refresh) {
+            if (_state.value.edition?.generating == true || !manualRefreshInFlight.compareAndSet(false, true)) {
+                return
+            }
+        } else {
+            manualRefreshInFlight.set(false)
+        }
+
         val epoch = hostEpoch.get()
         val gen = briefGen.incrementAndGet()
         _state.update {
             it.copy(
                 loading = true,
+                isRefreshing = refresh,
                 offline = false,
                 category = category,
                 errorRes = null,
             )
         }
 
-        val payload = buildBriefPayload(category = category, refresh = effectiveRefresh)
+        val payload = buildBriefPayload(category = category, refresh = refresh)
 
         scope.launch(ioDispatcher) {
             val resp = activeGw.dispatch("pulse.brief.get", payload)
@@ -445,6 +460,9 @@ class PersonalPulseController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<PersonalPulseBriefDto>(raw) }.getOrNull()
             }
             withContext(mainDispatcher) {
+                if (refresh && briefGen.get() == gen) {
+                    manualRefreshInFlight.set(false)
+                }
                 if (hostEpoch.get() != epoch || briefGen.get() != gen) return@withContext
                 applyBriefResponse(
                     resp = resp,
@@ -452,6 +470,7 @@ class PersonalPulseController(
                     epoch = epoch,
                     activeGw = activeGw,
                     silent = false,
+                    isManualRefresh = refresh,
                 )
             }
         }
@@ -525,21 +544,33 @@ class PersonalPulseController(
         epoch: Long,
         activeGw: PersonalPulseGateway,
         silent: Boolean,
+        isManualRefresh: Boolean = false,
     ) {
         if (resp.ok && decoded != null) {
             editionGen.incrementAndGet()
-            synchronized(mutationLock) {
-                committedHiddenKeys.clear()
+            val prevRefDay = _state.value.edition?.referenceDay.orEmpty()
+            val hiddenKeys: Set<String> = synchronized(mutationLock) {
+                if (
+                    isManualRefresh &&
+                    prevRefDay.isNotBlank() &&
+                    decoded.edition.referenceDay.isNotBlank() &&
+                    decoded.edition.referenceDay != prevRefDay
+                ) {
+                    committedHiddenKeys.clear()
+                }
+                pendingHiddenMomentKeys + committedHiddenKeys
             }
-            val hasNew = decoded.edition.moments.any { it.isNew }
+            val reconciledEdition = reconcileHiddenMoments(decoded.edition, hiddenKeys)
+            val hasNew = reconciledEdition.moments.any { it.isNew }
             val incomingCurationLoaded = decoded.curation != null && (decoded.curationLoaded || decoded.demo)
             _state.update { cur ->
                 cur.copy(
                     loading = false,
+                    isRefreshing = if (silent) cur.isRefreshing else false,
                     loaded = true,
                     demo = decoded.demo,
                     offline = false,
-                    edition = decoded.edition,
+                    edition = reconciledEdition,
                     curation = if (incomingCurationLoaded) decoded.curation else cur.curation,
                     curationLoaded = incomingCurationLoaded || cur.curationLoaded,
                     curationLoadErrorRes = when {
@@ -553,7 +584,7 @@ class PersonalPulseController(
             if (hasNew) {
                 markBriefSeenQuietly(epoch, activeGw)
             }
-            if (decoded.edition.generating) {
+            if (reconciledEdition.generating) {
                 startGeneratingPollIfNeeded(epoch)
             } else {
                 cancelGeneratingPoll()
@@ -572,11 +603,31 @@ class PersonalPulseController(
         _state.update { cur ->
             cur.copy(
                 loading = false,
+                isRefreshing = false,
                 loaded = true,
                 offline = isOfflineErr && !isDemoMode(),
                 errorRes = if (isOfflineErr && cur.edition == null) null else errRes,
             )
         }
+    }
+
+    private fun reconcileHiddenMoments(
+        edition: PersonalMomentsEditionResponseDto,
+        hiddenKeys: Set<String>,
+    ): PersonalMomentsEditionResponseDto {
+        if (hiddenKeys.isEmpty()) return edition
+        val filteredCurated = edition.moments.filterNot { it.key in hiddenKeys }
+        val filteredOverflow = edition.overflowMoments.filterNot { it.key in hiddenKeys }
+        val removed = (edition.moments.size - filteredCurated.size) +
+            (edition.overflowMoments.size - filteredOverflow.size)
+        if (removed == 0) return edition
+        return edition.copy(
+            moments = filteredCurated,
+            overflowMoments = filteredOverflow,
+            curatedCount = filteredCurated.size,
+            newCount = filteredCurated.count { it.isNew },
+            hiddenCount = edition.hiddenCount + removed,
+        )
     }
 
     private fun startGeneratingPollIfNeeded(epoch: Long) {
@@ -640,8 +691,13 @@ class PersonalPulseController(
         item: PersonalMomentItemDto,
         action: PersonalPulseFeedbackKind,
         fromOverflow: Boolean = false,
+        expectedHostEpoch: Long? = null,
     ) {
         val activeGw = activeGateway() ?: return
+        val epoch = hostEpoch.get()
+        // P1-1: Validate initiating host epoch and active edition membership BEFORE
+        // performing any optimistic mutation or dispatching a feedback request.
+        if (expectedHostEpoch != null && expectedHostEpoch != epoch) return
         if (!isOnline() && !isDemoMode()) {
             _state.update { it.copy(offline = true) }
             showToast(strings(R.string.pulse_offline_title), true)
@@ -650,25 +706,30 @@ class PersonalPulseController(
         val key = item.key.trim()
         if (key.isEmpty()) return
 
-        // Serialize per-moment mutations so duplicate feedback or Undo cannot race.
+        val currentEdition = _state.value.edition ?: return
+        val targetList = if (fromOverflow) currentEdition.overflowMoments else currentEdition.moments
+        val originalIndex = targetList.indexOfFirst { it.key == key }
+        if (originalIndex < 0) return
+
+        val removesFromStream = action == PersonalPulseFeedbackKind.SNOOZE_8H ||
+            action == PersonalPulseFeedbackKind.LESS_LIKE_THIS
+
+        // Serialize per-moment mutations and record pendingHiddenMomentKeys BEFORE dispatch
+        // so concurrent refresh=false polls never resurrect this card while in flight.
         val acquired = synchronized(mutationLock) {
             if (key in inFlightMomentKeys) {
                 false
             } else {
                 inFlightMomentKeys.add(key)
+                if (removesFromStream) {
+                    pendingHiddenMomentKeys.add(key)
+                }
                 true
             }
         }
         if (!acquired) return
 
-        val epoch = hostEpoch.get()
         val startEditionGen = editionGen.get()
-        val removesFromStream = action == PersonalPulseFeedbackKind.SNOOZE_8H ||
-            action == PersonalPulseFeedbackKind.LESS_LIKE_THIS
-        val originalIndex = _state.value.edition?.let { ed ->
-            if (fromOverflow) ed.overflowMoments.indexOfFirst { it.key == key }
-            else ed.moments.indexOfFirst { it.key == key }
-        } ?: 0
 
         // Optimistically remove the card while keeping the Undo / mute banner hidden
         // until the server commits so Undo can never race ahead of the feedback POST.
@@ -710,13 +771,17 @@ class PersonalPulseController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<PersonalPulseFeedbackResultDto>(raw) }.getOrNull()
             }
             withContext(mainDispatcher) {
+                val epochMatches = hostEpoch.get() == epoch
                 synchronized(mutationLock) {
-                    inFlightMomentKeys.remove(key)
-                    if (hostEpoch.get() == epoch && resp.ok && decoded != null && removesFromStream) {
-                        committedHiddenKeys.add(key)
+                    if (epochMatches) {
+                        inFlightMomentKeys.remove(key)
+                        pendingHiddenMomentKeys.remove(key)
+                        if (resp.ok && decoded != null && removesFromStream) {
+                            committedHiddenKeys.add(key)
+                        }
                     }
                 }
-                if (hostEpoch.get() != epoch) return@withContext
+                if (!epochMatches) return@withContext
                 if (resp.ok && decoded != null) {
                     val savedPocketConfirmed = decoded.result.savedToPocketNote
                     val nextBanner = when (action) {
@@ -728,7 +793,7 @@ class PersonalPulseController(
                             canUndo = true,
                             token = bannerTokenSeq.incrementAndGet(),
                         )
-                        // TeamHub's stay_silent writes a 30-day topic suppression row with no
+                        // TeamHub stay_silent writes a 30-day topic suppression with no
                         // acknowledge reversal; surface an honest non-undoable notice instead.
                         PersonalPulseFeedbackKind.LESS_LIKE_THIS -> PersonalPulseUndoBanner(
                             moment = item,
@@ -769,6 +834,13 @@ class PersonalPulseController(
                         PersonalPulseFeedbackKind.LESS_LIKE_THIS -> Unit
                     }
                 } else {
+                    // P1-1: Never roll back into a new workspace when rejected with WORKSPACE_CHANGED.
+                    if (resp.code?.equals("WORKSPACE_CHANGED", ignoreCase = true) == true) {
+                        _state.update { cur ->
+                            cur.copy(pendingFeedbackKeys = cur.pendingFeedbackKeys - key)
+                        }
+                        return@withContext
+                    }
                     val errRes = PersonalPulseValidation.resolveSafeErrorRes(
                         rawMessage = resp.message,
                         rawCode = resp.code,
@@ -921,10 +993,24 @@ class PersonalPulseController(
     }
 
     fun savePreferences(
-        focusPrompt: String,
-        mutedTopics: List<String>,
-        autoNightlyEnabled: Boolean,
-        localMorningHour: Int,
+        patch: PersonalPulsePreferencesPatch,
+        onSaved: () -> Unit = {},
+    ) {
+        savePreferences(
+            focusPrompt = patch.focusPrompt,
+            mutedTopics = patch.mutedTopics,
+            autoNightlyEnabled = patch.autoNightlyEnabled,
+            localMorningHour = patch.localMorningHour,
+            timezone = patch.timezone,
+            onSaved = onSaved,
+        )
+    }
+
+    fun savePreferences(
+        focusPrompt: String? = null,
+        mutedTopics: List<String>? = null,
+        autoNightlyEnabled: Boolean? = null,
+        localMorningHour: Int? = null,
         timezone: String? = null,
         onSaved: () -> Unit = {},
     ) {
@@ -939,13 +1025,13 @@ class PersonalPulseController(
             _state.update { it.copy(prefsErrorRes = R.string.pulse_prefs_load_failed) }
             return
         }
-        val trimmedFocus = focusPrompt.trim()
-        if (PersonalPulseValidation.countCodePoints(trimmedFocus) > PersonalPulseValidation.FOCUS_PROMPT_MAX_CODE_POINTS) {
+        val trimmedFocus: String? = focusPrompt?.trim()
+        if (trimmedFocus != null && PersonalPulseValidation.countCodePoints(trimmedFocus) > PersonalPulseValidation.FOCUS_PROMPT_MAX_CODE_POINTS) {
             _state.update { it.copy(prefsErrorRes = R.string.pulse_prefs_focus_too_long) }
             return
         }
-        val cleanMuted = PersonalPulseValidation.normalizeMutedTopics(mutedTopics)
-        val clampedHour = PersonalPulseValidation.clampMorningHour(localMorningHour)
+        val cleanMuted: List<String>? = mutedTopics?.let(PersonalPulseValidation::normalizeMutedTopics)
+        val clampedHour: Int? = localMorningHour?.let(PersonalPulseValidation::clampMorningHour)
         val explicitTz = timezone?.trim().orEmpty()
         val effectiveTzToSend: String? = when {
             explicitTz.isNotEmpty() && explicitTz != baseCuration.timezone -> explicitTz
@@ -957,19 +1043,27 @@ class PersonalPulseController(
         val gen = prefsGen.incrementAndGet()
         _state.update { it.copy(savingPreferences = true, prefsErrorRes = null) }
 
-        val focusChanged = trimmedFocus != baseCuration.focusPrompt
-        val mutedChanged = cleanMuted != baseCuration.mutedTopics
-        val nightlyChanged = autoNightlyEnabled != baseCuration.autoNightlyEnabled
-        val hourChanged = clampedHour != PersonalPulseValidation.clampMorningHour(baseCuration.localMorningHour)
+        val focusChanged = trimmedFocus != null && trimmedFocus != baseCuration.focusPrompt
+        val mutedChanged = cleanMuted != null && cleanMuted != baseCuration.mutedTopics
+        val nightlyChanged = autoNightlyEnabled != null && autoNightlyEnabled != baseCuration.autoNightlyEnabled
+        val hourChanged = clampedHour != null && clampedHour != PersonalPulseValidation.clampMorningHour(baseCuration.localMorningHour)
         val anyChanged = focusChanged || mutedChanged || nightlyChanged || hourChanged || effectiveTzToSend != null
 
         val payload = buildJsonObject {
-            if (focusChanged || !anyChanged) put("focus_prompt", trimmedFocus)
+            if (focusChanged) {
+                put("focus_prompt", trimmedFocus)
+            } else if (!anyChanged) {
+                put("focus_prompt", baseCuration.focusPrompt)
+            }
             if (mutedChanged) {
                 put("muted_topics", buildJsonArray { cleanMuted.forEach { add(JsonPrimitive(it)) } })
             }
-            if (nightlyChanged) put("auto_nightly_enabled", autoNightlyEnabled)
-            if (hourChanged) put("local_morning_hour", clampedHour)
+            if (nightlyChanged) {
+                put("auto_nightly_enabled", autoNightlyEnabled)
+            }
+            if (hourChanged) {
+                put("local_morning_hour", clampedHour)
+            }
             if (effectiveTzToSend != null) put("timezone", effectiveTzToSend)
         }
 

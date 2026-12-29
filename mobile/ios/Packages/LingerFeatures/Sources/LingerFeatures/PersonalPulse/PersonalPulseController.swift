@@ -18,6 +18,7 @@ public final class PersonalPulseController {
     public static let defaultMaxGeneratingPolls: Int = 6
 
     public var loading: Bool = false
+    public var isRefreshing: Bool = false
     public var loaded: Bool = false
     public var demo: Bool = false
     public var offline: Bool = false
@@ -57,6 +58,7 @@ public final class PersonalPulseController {
     private var ideaGen: UInt64 = 0
     private var screenVisible: Bool = false
     private var inFlightMomentKeys: Set<String> = []
+    private var pendingHiddenMomentKeys: Set<String> = []
     private var committedHiddenKeys: Set<String> = []
     private var markSeenTask: Task<Void, Never>?
     private var generatingPollTask: Task<Void, Never>?
@@ -99,8 +101,10 @@ public final class PersonalPulseController {
         ideaGen &+= 1
         cancelBackgroundTasks()
         inFlightMomentKeys.removeAll()
+        pendingHiddenMomentKeys.removeAll()
         committedHiddenKeys.removeAll()
         loading = false
+        isRefreshing = false
         loaded = false
         demo = false
         offline = false
@@ -140,20 +144,27 @@ public final class PersonalPulseController {
         await loadBrief(category: next, refresh: false, workspace: workspace)
     }
 
+    private func validateWorkspaceLease(_ explicitWorkspace: WorkspaceLease?) -> WorkspaceLease? {
+        guard let activeWorkspace = workspaceProvider(), activeWorkspace.isCurrent else {
+            return nil
+        }
+        if let explicitWorkspace, explicitWorkspace !== activeWorkspace {
+            return nil
+        }
+        let lease = explicitWorkspace ?? activeWorkspace
+        guard lease.isCurrent else {
+            return nil
+        }
+        return lease
+    }
+
     /// Always dispatches via a validated, workspace-stamped `WorkspaceLease`. Never falls back to unstamped calls.
     private func dispatch(
         type: String,
         payload: JSONValue? = nil,
         workspace explicitWorkspace: WorkspaceLease? = nil
     ) async -> ActionResponseDTO {
-        guard let activeWorkspace = workspaceProvider(), activeWorkspace.isCurrent else {
-            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
-        }
-        if let explicitWorkspace, explicitWorkspace !== activeWorkspace {
-            return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
-        }
-        let lease = explicitWorkspace ?? activeWorkspace
-        guard lease.isCurrent else {
+        guard let lease = validateWorkspaceLease(explicitWorkspace) else {
             return ActionResponseDTO(ok: false, code: "WORKSPACE_CHANGED")
         }
         let resp = await bridge.dispatch(type: type, payload: payload, workspace: lease)
@@ -175,14 +186,24 @@ public final class PersonalPulseController {
         if isOffline() && !isDemoMode() {
             cancelGeneratingPoll()
             loading = false
+            isRefreshing = false
             loaded = true
             offline = true
             errorMessage = nil
             return
         }
 
-        // Never re-queue async generation when a synthesis pass is already running.
-        let effectiveRefresh = refresh && edition?.generating != true
+        // P2-3 & P2-6: Coalesce rapid manual refresh=true calls synchronously before any suspension,
+        // and never re-queue async generation while synthesis is already running.
+        if refresh {
+            if isRefreshing || edition?.generating == true {
+                return
+            }
+            isRefreshing = true
+        } else {
+            isRefreshing = false
+        }
+
         let epoch = hostEpoch
         briefGen &+= 1
         let gen = briefGen
@@ -193,11 +214,11 @@ public final class PersonalPulseController {
         errorMessage = nil
 
         let capturedLease = workspace ?? workspaceProvider()
-        let payload = buildBriefPayload(category: activeCategory, refresh: effectiveRefresh)
+        let payload = buildBriefPayload(category: activeCategory, refresh: refresh)
         let resp = await dispatch(type: "pulse.brief.get", payload: payload, workspace: capturedLease)
         guard hostEpoch == epoch, briefGen == gen else { return }
 
-        applyBriefResponse(resp, epoch: epoch, workspace: capturedLease, silent: false)
+        applyBriefResponse(resp, epoch: epoch, workspace: capturedLease, silent: false, isManualRefresh: refresh)
     }
 
     public func reloadPreferences(workspace: WorkspaceLease? = nil) async {
@@ -250,16 +271,30 @@ public final class PersonalPulseController {
         _ resp: ActionResponseDTO,
         epoch: UInt64,
         workspace: WorkspaceLease?,
-        silent: Bool
+        silent: Bool,
+        isManualRefresh: Bool = false
     ) {
         if resp.ok, let decoded = try? resp.data?.decode(PersonalPulseBriefDTO.self) {
             editionGen &+= 1
-            committedHiddenKeys.removeAll()
+            let prevRefDay = edition?.referenceDay ?? ""
+            if isManualRefresh,
+               !prevRefDay.isEmpty,
+               !decoded.edition.referenceDay.isEmpty,
+               decoded.edition.referenceDay != prevRefDay
+            {
+                committedHiddenKeys.removeAll()
+            }
+            let hiddenKeys = pendingHiddenMomentKeys.union(committedHiddenKeys)
+            let reconciledEdition = reconcileHiddenMoments(decoded.edition, hiddenKeys: hiddenKeys)
+
             loading = false
+            if !silent {
+                isRefreshing = false
+            }
             loaded = true
             demo = decoded.demo
             offline = false
-            edition = decoded.edition
+            edition = reconciledEdition
             let incomingCurationLoaded = decoded.curation != nil && (decoded.curationLoaded || decoded.demo)
             if incomingCurationLoaded, let cur = decoded.curation {
                 curation = cur
@@ -270,14 +305,14 @@ public final class PersonalPulseController {
             }
             errorMessage = nil
 
-            if decoded.edition.moments.contains(where: \.isNew) {
+            if reconciledEdition.moments.contains(where: \.isNew) {
                 markSeenTask?.cancel()
                 markSeenTask = Task { [weak self] in
                     guard let self, !Task.isCancelled, self.hostEpoch == epoch else { return }
                     _ = await self.dispatch(type: "pulse.brief.markSeen", payload: nil, workspace: workspace)
                 }
             }
-            if decoded.edition.generating {
+            if reconciledEdition.generating {
                 startGeneratingPollIfNeeded(epoch: epoch, workspace: workspace)
             } else {
                 cancelGeneratingPoll()
@@ -286,11 +321,15 @@ public final class PersonalPulseController {
         }
 
         if silent || resp.code == "WORKSPACE_CHANGED" {
-            if !silent { loading = false }
+            if !silent {
+                loading = false
+                isRefreshing = false
+            }
             return
         }
 
         loading = false
+        isRefreshing = false
         loaded = true
         let code = resp.code?.uppercased() ?? ""
         let isOfflineErr = code == "NOT_CONNECTED" || code == "HOST_OFFLINE" || isOffline()
@@ -302,6 +341,24 @@ public final class PersonalPulseController {
                 language: languageProvider()
             )
         }
+    }
+
+    private func reconcileHiddenMoments(
+        _ incoming: PersonalMomentsEditionResponseDTO,
+        hiddenKeys: Set<String>
+    ) -> PersonalMomentsEditionResponseDTO {
+        guard !hiddenKeys.isEmpty else { return incoming }
+        let filteredCurated = incoming.moments.filter { !hiddenKeys.contains($0.key) }
+        let filteredOverflow = incoming.overflowMoments.filter { !hiddenKeys.contains($0.key) }
+        let removed = (incoming.moments.count - filteredCurated.count)
+            + (incoming.overflowMoments.count - filteredOverflow.count)
+        guard removed > 0 else { return incoming }
+        return copyEdition(
+            incoming,
+            moments: filteredCurated,
+            overflowMoments: filteredOverflow,
+            hiddenCount: incoming.hiddenCount + removed
+        )
     }
 
     private func startGeneratingPollIfNeeded(epoch: UInt64, workspace: WorkspaceLease?) {
@@ -368,6 +425,9 @@ public final class PersonalPulseController {
         fromOverflow: Bool = false,
         workspace: WorkspaceLease? = nil
     ) async {
+        // P1-1: Validate captured WorkspaceLease & active edition membership BEFORE
+        // performing any optimistic mutation or dispatching a feedback POST.
+        guard let lease = validateWorkspaceLease(workspace) else { return }
         let lang = languageProvider()
         if isOffline() && !isDemoMode() {
             offline = true
@@ -376,28 +436,29 @@ public final class PersonalPulseController {
         }
         let key = item.key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !inFlightMomentKeys.contains(key), !pendingFeedbackKeys.contains(key) else { return }
+        guard let currentEdition = edition else { return }
+        let targetList = fromOverflow ? currentEdition.overflowMoments : currentEdition.moments
+        guard let originalIndex = targetList.firstIndex(where: { $0.key == key }) else { return }
 
         let epoch = hostEpoch
         let startEditionGen = editionGen
         let removesFromStream = action == .snooze8h || action == .lessLikeThis
-        let originalIndex: Int = {
-            guard let ed = edition else { return 0 }
-            let list = fromOverflow ? ed.overflowMoments : ed.moments
-            return list.firstIndex(where: { $0.key == key }) ?? 0
-        }()
 
         inFlightMomentKeys.insert(key)
         pendingFeedbackKeys.insert(key)
+        if removesFromStream {
+            pendingHiddenMomentKeys.insert(key)
+        }
         errorMessage = nil
 
         // Optimistically remove the card while keeping the Undo / mute banner hidden
         // until the server commits so Undo can never race ahead of the feedback POST.
-        if removesFromStream, let current = edition {
+        if removesFromStream {
             edition = copyEdition(
-                current,
-                moments: current.moments.filter { $0.key != key },
-                overflowMoments: current.overflowMoments.filter { $0.key != key },
-                hiddenCount: current.hiddenCount + 1
+                currentEdition,
+                moments: currentEdition.moments.filter { $0.key != key },
+                overflowMoments: currentEdition.overflowMoments.filter { $0.key != key },
+                hiddenCount: currentEdition.hiddenCount + 1
             )
         }
 
@@ -415,10 +476,14 @@ public final class PersonalPulseController {
             obj["topic_signature"] = .string(item.topicSignature)
         }
 
-        let resp = await dispatch(type: "pulse.moment.feedback", payload: .object(obj), workspace: workspace)
-        inFlightMomentKeys.remove(key)
-        guard hostEpoch == epoch else { return }
-        pendingFeedbackKeys.remove(key)
+        let resp = await dispatch(type: "pulse.moment.feedback", payload: .object(obj), workspace: lease)
+        let epochMatches = (hostEpoch == epoch)
+        if epochMatches {
+            inFlightMomentKeys.remove(key)
+            pendingHiddenMomentKeys.remove(key)
+            pendingFeedbackKeys.remove(key)
+        }
+        guard epochMatches else { return }
 
         if resp.ok, let decoded = try? resp.data?.decode(PersonalPulseFeedbackResultDTO.self) {
             if removesFromStream {
@@ -457,6 +522,11 @@ public final class PersonalPulseController {
             return
         }
 
+        // P1-1: Never roll back into a new workspace when rejected with WORKSPACE_CHANGED or stale lease.
+        if resp.code == "WORKSPACE_CHANGED" || !lease.isCurrent {
+            return
+        }
+
         // Per-item rollback: only restore THIS failed moment if still on the same
         // edition generation & matching filter — never revive unrelated muted cards.
         if removesFromStream,
@@ -470,7 +540,6 @@ public final class PersonalPulseController {
         if undoBanner?.moment.key == key {
             undoBanner = nil
         }
-        if resp.code == "WORKSPACE_CHANGED" { return }
         let msg = PersonalPulseValidation.safeErrorMessage(
             code: resp.code,
             fallbackKey: "pulse_err_feedback",
@@ -481,6 +550,7 @@ public final class PersonalPulseController {
     }
 
     public func undoLastFeedback(workspace: WorkspaceLease? = nil) async {
+        guard let lease = validateWorkspaceLease(workspace) else { return }
         guard let banner = undoBanner, !undoing else { return }
         // Only genuinely reversible actions (e.g. Snooze 8h) support Undo.
         guard banner.canUndo, banner.action != .lessLikeThis else { return }
@@ -506,11 +576,14 @@ public final class PersonalPulseController {
         if !banner.moment.title.isEmpty { obj["subject_title"] = .string(banner.moment.title) }
         if !banner.moment.topicSignature.isEmpty { obj["topic_signature"] = .string(banner.moment.topicSignature) }
 
-        let resp = await dispatch(type: "pulse.moment.feedback", payload: .object(obj), workspace: workspace)
-        inFlightMomentKeys.remove(key)
-        guard hostEpoch == epoch else { return }
-        pendingFeedbackKeys.remove(key)
-        undoing = false
+        let resp = await dispatch(type: "pulse.moment.feedback", payload: .object(obj), workspace: lease)
+        let epochMatches = (hostEpoch == epoch)
+        if epochMatches {
+            inFlightMomentKeys.remove(key)
+            pendingFeedbackKeys.remove(key)
+            undoing = false
+        }
+        guard epochMatches else { return }
 
         if resp.ok {
             committedHiddenKeys.remove(key)
@@ -546,7 +619,7 @@ public final class PersonalPulseController {
             return
         }
 
-        if resp.code == "WORKSPACE_CHANGED" { return }
+        if resp.code == "WORKSPACE_CHANGED" || !lease.isCurrent { return }
         let msg = PersonalPulseValidation.safeErrorMessage(
             code: resp.code,
             fallbackKey: "pulse_err_feedback",
@@ -558,10 +631,25 @@ public final class PersonalPulseController {
 
     @discardableResult
     public func savePreferences(
-        focusPrompt: String,
-        mutedTopics: [String],
-        autoNightlyEnabled: Bool,
-        localMorningHour: Int,
+        patch: PersonalPulsePreferencesPatch,
+        workspace: WorkspaceLease? = nil
+    ) async -> Bool {
+        await savePreferences(
+            focusPrompt: patch.focusPrompt,
+            mutedTopics: patch.mutedTopics,
+            autoNightlyEnabled: patch.autoNightlyEnabled,
+            localMorningHour: patch.localMorningHour,
+            timezone: patch.timezone,
+            workspace: workspace
+        )
+    }
+
+    @discardableResult
+    public func savePreferences(
+        focusPrompt: String? = nil,
+        mutedTopics: [String]? = nil,
+        autoNightlyEnabled: Bool? = nil,
+        localMorningHour: Int? = nil,
         timezone: String? = nil,
         workspace: WorkspaceLease? = nil
     ) async -> Bool {
@@ -575,13 +663,15 @@ public final class PersonalPulseController {
             prefsErrorMessage = TownL10n.string("pulse_prefs_load_failed", language: lang)
             return false
         }
-        let trimmedFocus = focusPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if PersonalPulseValidation.countCodePoints(trimmedFocus) > PersonalPulseValidation.focusPromptMaxCodePoints {
+        let trimmedFocus = focusPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedFocus,
+           PersonalPulseValidation.countCodePoints(trimmedFocus) > PersonalPulseValidation.focusPromptMaxCodePoints
+        {
             prefsErrorMessage = TownL10n.string("pulse_prefs_focus_too_long", language: lang)
             return false
         }
-        let cleanMuted = PersonalPulseValidation.normalizeMutedTopics(mutedTopics)
-        let clampedHour = PersonalPulseValidation.clampMorningHour(localMorningHour)
+        let cleanMuted = mutedTopics.map(PersonalPulseValidation.normalizeMutedTopics)
+        let clampedHour = localMorningHour.map(PersonalPulseValidation.clampMorningHour)
         let explicitTz = (timezone ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveTzToSend: String?
         if !explicitTz.isEmpty && explicitTz != baseCuration.timezone {
@@ -599,23 +689,25 @@ public final class PersonalPulseController {
         savingPreferences = true
         prefsErrorMessage = nil
 
-        let focusChanged = trimmedFocus != baseCuration.focusPrompt
-        let mutedChanged = cleanMuted != baseCuration.mutedTopics
-        let nightlyChanged = autoNightlyEnabled != baseCuration.autoNightlyEnabled
-        let hourChanged = clampedHour != PersonalPulseValidation.clampMorningHour(baseCuration.localMorningHour)
+        let focusChanged = trimmedFocus != nil && trimmedFocus != baseCuration.focusPrompt
+        let mutedChanged = cleanMuted != nil && cleanMuted != baseCuration.mutedTopics
+        let nightlyChanged = autoNightlyEnabled != nil && autoNightlyEnabled != baseCuration.autoNightlyEnabled
+        let hourChanged = clampedHour != nil && clampedHour != PersonalPulseValidation.clampMorningHour(baseCuration.localMorningHour)
         let anyChanged = focusChanged || mutedChanged || nightlyChanged || hourChanged || effectiveTzToSend != nil
 
         var obj: [String: JSONValue] = [:]
-        if focusChanged || !anyChanged {
+        if focusChanged, let trimmedFocus {
             obj["focus_prompt"] = .string(trimmedFocus)
+        } else if !anyChanged {
+            obj["focus_prompt"] = .string(baseCuration.focusPrompt)
         }
-        if mutedChanged {
+        if mutedChanged, let cleanMuted {
             obj["muted_topics"] = .array(cleanMuted.map(JSONValue.string))
         }
-        if nightlyChanged {
+        if nightlyChanged, let autoNightlyEnabled {
             obj["auto_nightly_enabled"] = .bool(autoNightlyEnabled)
         }
-        if hourChanged {
+        if hourChanged, let clampedHour {
             obj["local_morning_hour"] = .integer(Int64(clampedHour))
         }
         if let tz = effectiveTzToSend {

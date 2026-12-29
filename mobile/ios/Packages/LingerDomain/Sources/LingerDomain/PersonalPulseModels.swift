@@ -54,6 +54,105 @@ public struct PersonalPulseUndoBanner: Equatable, Sendable {
     }
 }
 
+public struct PersonalPulsePreferencesPatch: Equatable, Sendable {
+    public let focusPrompt: String?
+    public let mutedTopics: [String]?
+    public let autoNightlyEnabled: Bool?
+    public let localMorningHour: Int?
+    public let timezone: String?
+
+    public init(
+        focusPrompt: String? = nil,
+        mutedTopics: [String]? = nil,
+        autoNightlyEnabled: Bool? = nil,
+        localMorningHour: Int? = nil,
+        timezone: String? = nil
+    ) {
+        self.focusPrompt = focusPrompt
+        self.mutedTopics = mutedTopics
+        self.autoNightlyEnabled = autoNightlyEnabled
+        self.localMorningHour = localMorningHour
+        self.timezone = timezone
+    }
+}
+
+/// Per-field dirty-tracked draft for the Brief Preferences sheet.
+/// Untouched fields continuously sync from the latest live `PersonalPulseCurationDTO`,
+/// and `toPatch()` emits ONLY user-dirtied fields so concurrent server updates (such as
+/// newly added muted topics or server timezone) are never erased by a partial edit.
+public struct PersonalPulsePreferencesDraft: Equatable, Sendable {
+    public var hydrated: Bool
+    public var focusPrompt: String
+    public var mutedTopics: [String]
+    public var autoNightlyEnabled: Bool
+    public var localMorningHour: Int
+    public var focusDirty: Bool
+    public var mutedTopicsDirty: Bool
+    public var autoNightlyDirty: Bool
+    public var morningHourDirty: Bool
+
+    public init(
+        hydrated: Bool = false,
+        focusPrompt: String = "",
+        mutedTopics: [String] = [],
+        autoNightlyEnabled: Bool = true,
+        localMorningHour: Int = PersonalPulseValidation.defaultMorningHour,
+        focusDirty: Bool = false,
+        mutedTopicsDirty: Bool = false,
+        autoNightlyDirty: Bool = false,
+        morningHourDirty: Bool = false
+    ) {
+        self.hydrated = hydrated
+        self.focusPrompt = focusPrompt
+        self.mutedTopics = mutedTopics
+        self.autoNightlyEnabled = autoNightlyEnabled
+        self.localMorningHour = localMorningHour
+        self.focusDirty = focusDirty
+        self.mutedTopicsDirty = mutedTopicsDirty
+        self.autoNightlyDirty = autoNightlyDirty
+        self.morningHourDirty = morningHourDirty
+    }
+
+    public mutating func syncWithLive(_ curation: PersonalPulseCurationDTO) {
+        hydrated = true
+        if !focusDirty { focusPrompt = curation.focusPrompt }
+        if !mutedTopicsDirty { mutedTopics = curation.mutedTopics }
+        if !autoNightlyDirty { autoNightlyEnabled = curation.autoNightlyEnabled }
+        if !morningHourDirty {
+            localMorningHour = PersonalPulseValidation.clampMorningHour(curation.localMorningHour)
+        }
+    }
+
+    public mutating func setFocusPrompt(_ value: String) {
+        focusPrompt = value
+        focusDirty = true
+    }
+
+    public mutating func setAutoNightly(_ value: Bool) {
+        autoNightlyEnabled = value
+        autoNightlyDirty = true
+    }
+
+    public mutating func setMorningHour(_ hour: Int) {
+        localMorningHour = PersonalPulseValidation.clampMorningHour(hour)
+        morningHourDirty = true
+    }
+
+    public mutating func unmuteTopic(_ topic: String) {
+        mutedTopics.removeAll { $0 == topic }
+        mutedTopicsDirty = true
+    }
+
+    public func toPatch() -> PersonalPulsePreferencesPatch {
+        PersonalPulsePreferencesPatch(
+            focusPrompt: focusDirty ? focusPrompt : nil,
+            mutedTopics: mutedTopicsDirty ? mutedTopics : nil,
+            autoNightlyEnabled: autoNightlyDirty ? autoNightlyEnabled : nil,
+            localMorningHour: morningHourDirty ? localMorningHour : nil
+        )
+    }
+}
+
 public enum PersonalPulseValidation {
     public static let focusPromptMaxCodePoints = 400
     public static let ideaTitleMaxCodePoints = 140
