@@ -254,6 +254,11 @@ type Library struct {
 	// activity tracks active use leases and last-used timestamps by model ID
 	// for idle auto-unload.
 	activity map[string]*modelActivity
+	// omlxBenchReservations coordinates OM6 benchmark admission with foreground
+	// inference lease acquisition under mu without blocking foreground chat.
+	omlxBenchReservations       map[*OMLXBackend]*omlxBenchReservation
+	omlxBenchGen                uint64
+	supplementalForegroundChats int
 	// piInstances keeps a stable identity for each continuous model load.
 	piInstances map[string]*PiModelInstance
 	// kitGate protects child startup, shutdown and legacy pipe I/O. HTTP calls run outside it.

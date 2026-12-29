@@ -89,6 +89,7 @@ type PiModelCall struct {
 	RepetitionPenalty         *float64
 	MaxTokens                 int
 	PiDisableThinking         bool
+	LoRAAdapter               string
 	Effort                    string
 	MaxOutputChars            int
 	// Warmup marks a speculative session warm-up call. Excluded from the
@@ -162,6 +163,7 @@ func piModelCallRequestOptions(runtime PiModelRuntime, call PiModelCall) PiReque
 		RepetitionPenalty:     call.RepetitionPenalty,
 		MaxTokens:             call.MaxTokens,
 		DisableThinking:       call.PiDisableThinking,
+		LoRAAdapter:           call.LoRAAdapter,
 	}
 	if call.PiNativeJSONSchema {
 		reqOpts.Schema = call.OutputSchema

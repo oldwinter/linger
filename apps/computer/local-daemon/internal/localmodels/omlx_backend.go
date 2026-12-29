@@ -135,13 +135,19 @@ type PinnedModelBackend interface {
 // oMLX instance so the Unified Gateway can expose it on /v1/models and serve
 // /v1/embeddings without altering the chat-only wire LocalModelsSnapshot.
 type OMLXEmbeddingModel struct {
-	ID          string
-	ServedModel string
-	BaseURL     string
-	APIKey      string
-	State       string
-	SizeBytes   uint64
-	VRAMBytes   uint64
+	ID              string
+	ServedModel     string
+	BaseURL         string
+	APIKey          string
+	State           string
+	SizeBytes       uint64
+	VRAMBytes       uint64
+	ModelType       string
+	ConfigModelType string
+	Modalities      []string
+	Capabilities    []string
+	Dimensions      int
+	ContextLength   uint64
 }
 
 // OMLXRuntimeDescriptor is the v1 runtime descriptor atomically persisted at
@@ -812,7 +818,9 @@ type OMLXBackend struct {
 	exited                chan struct{}
 	running               bool
 	servedModels          map[string]string
+	modelAliases          map[string]string
 	configModelTypes      map[string]string
+	bench                 *omlxBenchCoordinator
 	pinnedModels          map[string]bool
 	attemptedPinModels    map[string]bool
 	attemptedA8Models     map[string]bool
@@ -2007,6 +2015,9 @@ func (b *OMLXBackend) resolveServedModelID(modelID string) string {
 	}
 	b.mu.Lock()
 	served := b.servedModels[trimmed]
+	if served == "" && len(b.modelAliases) > 0 {
+		served = b.modelAliases[strings.ToLower(trimmed)]
+	}
 	b.mu.Unlock()
 	if served != "" {
 		return served
@@ -6372,6 +6383,11 @@ type omlxCatalogEntry struct {
 	MaxModelLen           uint64
 	Vision                bool
 	Modalities            []string
+	SupportedModalities   []string
+	InputModalities       []string
+	Capabilities          []string
+	AdditionalAliases     []string
+	EmbeddingDimensions   int
 	Quantization          string
 	Parameters            string
 	MemoryBytes           uint64
@@ -6426,6 +6442,14 @@ type rawOMLXCatalogEntry struct {
 	Vision                bool     `json:"vision"`
 	SupportsVision        bool     `json:"supports_vision"`
 	Modalities            []string `json:"modalities"`
+	SupportedModalities   []string `json:"supported_modalities"`
+	InputModalities       []string `json:"input_modalities"`
+	Capabilities          []string `json:"capabilities"`
+	AdditionalAliases     []string `json:"additional_aliases"`
+	Aliases               []string `json:"aliases"`
+	EmbeddingDimensions   *float64 `json:"embedding_dimensions"`
+	Dimensions            *float64 `json:"dimensions"`
+	HiddenSize            *float64 `json:"hidden_size"`
 	Quantization          string   `json:"quantization"`
 	Parameters            string   `json:"parameters"`
 	ParameterSize         string   `json:"parameter_size"`
@@ -6519,6 +6543,11 @@ func (r rawOMLXCatalogEntry) toCatalogEntry(defaultLoaded bool) omlxCatalogEntry
 		MaxModelLen:           floatPtrToUint64(r.MaxModelLen),
 		Vision:                r.Vision || r.SupportsVision,
 		Modalities:            r.Modalities,
+		SupportedModalities:   r.SupportedModalities,
+		InputModalities:       r.InputModalities,
+		Capabilities:          r.Capabilities,
+		AdditionalAliases:     append(slices.Clone(r.AdditionalAliases), r.Aliases...),
+		EmbeddingDimensions:   int(min(maxOMLXEmbeddingDimensions, max(floatPtrToUint64(r.EmbeddingDimensions), floatPtrToUint64(r.Dimensions), floatPtrToUint64(r.HiddenSize)))),
 		Quantization:          strings.TrimSpace(r.Quantization),
 		Parameters:            params,
 		MemoryBytes:           floatPtrToUint64(r.MemoryBytes),
@@ -6983,6 +7012,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	seenServedByWireID := make(map[string]string, len(entries))
 	ambiguousWireIDs := make(map[string]struct{})
 	servedByWireID := make(map[string]string, len(entries))
+	aliasesByLower := make(map[string]string)
 	configTypes := make(map[string]string, len(entries))
 	pinnedByID := make(map[string]bool, len(entries))
 
@@ -7030,6 +7060,11 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 				configTypes[wireID] = entry.ConfigModelType
 			}
 		}
+		for _, alias := range entry.AdditionalAliases {
+			if a := strings.TrimSpace(alias); a != "" {
+				aliasesByLower[strings.ToLower(a)] = servedID
+			}
+		}
 
 		role := classifyOMLXModelRole(entry.ModelType, entry.EngineType, servedID)
 		if role != "llm" && role != "vlm" {
@@ -7060,15 +7095,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 				if !hasLoadedFlag || entry.Loaded {
 					embVRAM = entry.effectiveMemoryBytes(true)
 				}
-				embeddingModels = append(embeddingModels, OMLXEmbeddingModel{
-					ID:          embWireID,
-					ServedModel: servedID,
-					BaseURL:     v1URL,
-					APIKey:      b.apiKey,
-					State:       embState,
-					SizeBytes:   entry.effectiveMemoryBytes(false),
-					VRAMBytes:   embVRAM,
-				})
+				embeddingModels = append(embeddingModels, buildOMLXEmbeddingModel(embWireID, servedID, v1URL, b.apiKey, embState, entry, embVRAM))
 			case "reranker":
 				if firstRerankModel == "" {
 					firstRerankModel = servedID
@@ -7378,6 +7405,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		for wireID, servedID := range servedByWireID {
 			b.servedModels[wireID] = servedID
 		}
+		b.mergeModelAliasesLocked(aliasesByLower)
 		b.configModelTypes = configTypes
 		b.pinnedModels = pinnedByID
 		b.embeddingModels = embeddingModels

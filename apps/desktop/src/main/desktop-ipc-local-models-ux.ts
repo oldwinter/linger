@@ -1,9 +1,19 @@
 import { z } from "zod";
 
 import {
+  LOCAL_MODEL_OMLX_BENCH_OUTPUT_TOKENS_MAX,
+  LOCAL_MODEL_OMLX_BENCH_OUTPUT_TOKENS_MIN,
+  LOCAL_MODEL_OMLX_BENCH_PROMPT_TOKENS_MAX,
+  LOCAL_MODEL_OMLX_BENCH_PROMPT_TOKENS_MIN,
+  LOCAL_MODEL_OMLX_BENCH_RUNS_MAX,
+  LOCAL_MODEL_OMLX_BENCH_RUNS_MIN,
   LOCAL_MODEL_OMLX_CACHE_PROBE_MAX_PROMPT_BYTES,
   LOCAL_MODEL_OMLX_SELECTED_FILE_MAX_LEN,
   LOCAL_MODEL_OMLX_SELECTED_FILES_MAX_COUNT,
+  LOCAL_MODEL_OMLX_USAGE_LIMIT_MAX,
+  LOCAL_MODEL_OMLX_USAGE_LIMIT_MIN,
+  LOCAL_MODEL_PRESET_ADDITIONAL_ALIASES_MAX_COUNT,
+  LOCAL_MODEL_PRESET_ALIAS_MAX_LEN,
   LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MAX,
   LOCAL_MODEL_PRESET_GPU_POWER_LIMIT_W_MIN,
   LOCAL_MODEL_PRESET_LORA_ADAPTER_MAX_LEN,
@@ -111,6 +121,60 @@ const loraAdapterSchema = z
     "Invalid LoRA adapter identifier",
   );
 
+const omlxAliasPattern = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
+
+const RESERVED_OMLX_ALIASES = new Set([
+  "default",
+  "pi-default",
+  "auto",
+  "all",
+  "none",
+  "off",
+  "null",
+  "undefined",
+  "admin",
+  "health",
+  "status",
+  "models",
+  "v1",
+  "system",
+  "bench",
+  "usage",
+  "cache",
+]);
+
+function isSafeOmlxAlias(value: string): boolean {
+  if (value.length === 0 || value.length > LOCAL_MODEL_PRESET_ALIAS_MAX_LEN) {
+    return false;
+  }
+  if (value !== value.trim()) return false;
+  if (value.endsWith("/") || value.includes("..") || value.includes("//")) {
+    return false;
+  }
+  if (!omlxAliasPattern.test(value)) return false;
+  return !RESERVED_OMLX_ALIASES.has(value.toLowerCase());
+}
+
+const additionalAliasesSchema = z
+  .array(
+    z.string().refine(isSafeOmlxAlias, "Invalid oMLX semantic model alias"),
+  )
+  .max(LOCAL_MODEL_PRESET_ADDITIONAL_ALIASES_MAX_COUNT)
+  .superRefine((aliases, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < aliases.length; i += 1) {
+      const key = aliases[i]!.toLowerCase();
+      if (seen.has(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [i],
+          message: "Duplicate alias in additionalAliases",
+        });
+      }
+      seen.add(key);
+    }
+  });
+
 const runtimePresetFieldsSchema = z
   .object({
     contextLength: z.number().finite().int().min(1).max(1_048_576).optional(),
@@ -141,6 +205,7 @@ const runtimePresetFieldsSchema = z
     speculativeDrafter: speculativeDrafterSchema.optional(),
     loraAdapter: loraAdapterSchema.optional(),
     moeOffloadEnabled: z.boolean().optional(),
+    additionalAliases: additionalAliasesSchema.optional(),
   })
   .strict()
   .superRefine((val, ctx) => {
@@ -286,6 +351,86 @@ const omlxDownloadModelRequestSchema = z
 
 const emptyOmlxRequestSchema = z.object({}).strict().optional();
 
+const benchIdPattern = /^[A-Za-z0-9_-]{1,64}$/;
+
+const omlxBenchStartRequestSchema = z
+  .object({
+    modelId: omlxServedModelSegmentSchema,
+    promptTokens: z
+      .number()
+      .finite()
+      .int()
+      .min(LOCAL_MODEL_OMLX_BENCH_PROMPT_TOKENS_MIN)
+      .max(LOCAL_MODEL_OMLX_BENCH_PROMPT_TOKENS_MAX)
+      .optional(),
+    outputTokens: z
+      .number()
+      .finite()
+      .int()
+      .min(LOCAL_MODEL_OMLX_BENCH_OUTPUT_TOKENS_MIN)
+      .max(LOCAL_MODEL_OMLX_BENCH_OUTPUT_TOKENS_MAX)
+      .optional(),
+    runs: z
+      .number()
+      .finite()
+      .int()
+      .min(LOCAL_MODEL_OMLX_BENCH_RUNS_MIN)
+      .max(LOCAL_MODEL_OMLX_BENCH_RUNS_MAX)
+      .optional(),
+  })
+  .strict();
+
+const omlxBenchCancelRequestSchema = z
+  .object({
+    benchId: z
+      .string()
+      .trim()
+      .regex(benchIdPattern, "Invalid benchId")
+      .optional(),
+  })
+  .strict()
+  .optional();
+
+const omlxUsageRequestSchema = z
+  .object({
+    window: z.enum(["1h", "6h", "24h", "7d", "30d", "all"]).optional(),
+    limit: z
+      .number()
+      .finite()
+      .int()
+      .min(LOCAL_MODEL_OMLX_USAGE_LIMIT_MIN)
+      .max(LOCAL_MODEL_OMLX_USAGE_LIMIT_MAX)
+      .optional(),
+    modelId: omlxServedModelSegmentSchema.optional(),
+  })
+  .strict()
+  .optional();
+
+const omlxAliasOrModelTargetSchema = z
+  .string()
+  .refine(
+    (v) => isSafeOmlxServedModelSegment(v) || isSafeOmlxAlias(v),
+    "Invalid oMLX model identifier or semantic alias",
+  );
+
+const omlxAliasModelActionRequestSchema = z
+  .object({
+    modelId: omlxAliasOrModelTargetSchema.optional(),
+    alias: omlxAliasOrModelTargetSchema.optional(),
+  })
+  .strict()
+  .refine(
+    (v) => Boolean(v.alias?.trim() || v.modelId?.trim()),
+    "Either alias or modelId is required",
+  );
+
+const omlxEmbeddingCapabilitiesRequestSchema = z
+  .object({
+    modelId: omlxServedModelSegmentSchema.optional(),
+  })
+  .strict()
+  .optional();
+
 const saveModelPresetRequestSchema = z
   .object({
     modelId: modelIdFieldSchema,
@@ -294,7 +439,21 @@ const saveModelPresetRequestSchema = z
     applyNow: z.boolean().optional(),
     preset: runtimePresetFieldsSchema,
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    const aliases = val.preset.additionalAliases;
+    if (!aliases || aliases.length === 0) return;
+    const canon = val.modelId.trim().toLowerCase();
+    for (let i = 0; i < aliases.length; i += 1) {
+      if (aliases[i]!.toLowerCase() === canon) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["preset", "additionalAliases", i],
+          message: "Alias conflicts with canonical modelId",
+        });
+      }
+    }
+  });
 
 const deleteModelPresetRequestSchema = z
   .object({
@@ -306,6 +465,14 @@ const deleteModelPresetRequestSchema = z
   .strict()
   .optional();
 
+interface ObservableWebContentsLike {
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  removeListener?: (
+    event: string,
+    listener: (...args: unknown[]) => void,
+  ) => unknown;
+}
+
 export function registerLocalModelsUxIpcHandlers(
   handleMainFrame: (
     channel: string,
@@ -313,8 +480,59 @@ export function registerLocalModelsUxIpcHandlers(
   ) => void,
   rejectForbiddenKeys: (value: unknown) => unknown,
   bridge: LocalModelsUxBridge | undefined,
+  sendToWindow?: (channel: string, payload: unknown) => boolean,
+  getWebContents?: () => unknown,
 ): () => void {
   if (!bridge) return () => {};
+
+  let observedContents: ObservableWebContentsLike | undefined;
+  let detachListeners: (() => void) | undefined;
+
+  if (sendToWindow && typeof bridge.setBenchEventDeliverer === "function") {
+    bridge.setBenchEventDeliverer((event) =>
+      sendToWindow(LOCAL_MODELS_UX_IPC.localModelsUxOmlxBenchEvent, event),
+    );
+  }
+
+  const observeReset = () => {
+    const contents = getWebContents?.() as
+      | ObservableWebContentsLike
+      | undefined;
+    if (
+      !contents ||
+      typeof contents !== "object" ||
+      typeof contents.on !== "function" ||
+      observedContents === contents
+    ) {
+      return;
+    }
+    detachListeners?.();
+    observedContents = contents;
+    const stopActiveBench = () => {
+      if (observedContents === contents) {
+        bridge.stopBenchStream?.();
+      }
+    };
+    const onNavigate = (
+      _event: unknown,
+      _url: unknown,
+      isInPlace: unknown,
+      isMainFrame: unknown,
+    ) => {
+      if (isMainFrame !== false && isInPlace !== true) {
+        stopActiveBench();
+      }
+    };
+    contents.on("did-start-navigation", onNavigate);
+    contents.on("destroyed", stopActiveBench);
+    contents.on("render-process-gone", stopActiveBench);
+    detachListeners = () => {
+      contents.removeListener?.("did-start-navigation", onNavigate);
+      contents.removeListener?.("destroyed", stopActiveBench);
+      contents.removeListener?.("render-process-gone", stopActiveBench);
+    };
+  };
+  observeReset();
 
   handleMainFrame(LOCAL_MODELS_UX_IPC.localModelsUxGetEngineLogs, (req) => {
     const parsed = engineLogsRequestSchema.parse(
@@ -393,5 +611,61 @@ export function registerLocalModelsUxIpcHandlers(
     return bridge.downloadOmlxModel(parsed);
   });
 
-  return () => {};
+  handleMainFrame(LOCAL_MODELS_UX_IPC.localModelsUxStartOmlxBench, (req) => {
+    observeReset();
+    const parsed = omlxBenchStartRequestSchema.parse(rejectForbiddenKeys(req));
+    return bridge.startOmlxBench(parsed);
+  });
+
+  handleMainFrame(LOCAL_MODELS_UX_IPC.localModelsUxCancelOmlxBench, (req) => {
+    const parsed = omlxBenchCancelRequestSchema.parse(
+      req === undefined ? undefined : rejectForbiddenKeys(req),
+    );
+    return bridge.cancelOmlxBench(parsed);
+  });
+
+  handleMainFrame(LOCAL_MODELS_UX_IPC.localModelsUxGetOmlxUsage, (req) => {
+    const parsed = omlxUsageRequestSchema.parse(
+      req === undefined ? undefined : rejectForbiddenKeys(req),
+    );
+    return bridge.getOmlxUsage(parsed);
+  });
+
+  handleMainFrame(
+    LOCAL_MODELS_UX_IPC.localModelsUxLoadOmlxModelByAlias,
+    (req) => {
+      const parsed = omlxAliasModelActionRequestSchema.parse(
+        rejectForbiddenKeys(req),
+      );
+      return bridge.loadOmlxModelByAlias(parsed);
+    },
+  );
+
+  handleMainFrame(
+    LOCAL_MODELS_UX_IPC.localModelsUxUnloadOmlxModelByAlias,
+    (req) => {
+      const parsed = omlxAliasModelActionRequestSchema.parse(
+        rejectForbiddenKeys(req),
+      );
+      return bridge.unloadOmlxModelByAlias(parsed);
+    },
+  );
+
+  handleMainFrame(
+    LOCAL_MODELS_UX_IPC.localModelsUxGetOmlxEmbeddingCapabilities,
+    (req) => {
+      const parsed = omlxEmbeddingCapabilitiesRequestSchema.parse(
+        req === undefined ? undefined : rejectForbiddenKeys(req),
+      );
+      return bridge.getOmlxEmbeddingCapabilities(parsed);
+    },
+  );
+
+  return () => {
+    observedContents = undefined;
+    detachListeners?.();
+    detachListeners = undefined;
+    bridge.setBenchEventDeliverer?.(undefined);
+    bridge.stopBenchStream?.();
+  };
 }

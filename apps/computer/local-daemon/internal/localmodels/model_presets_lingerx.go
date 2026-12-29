@@ -83,6 +83,7 @@ type ModelPreset struct {
 	SpeculativeDrafter   string   `json:"speculative_drafter,omitempty"`
 	LoRAAdapter          string   `json:"lora_adapter,omitempty"`
 	MoEOffloadEnabled    *bool    `json:"moe_offload_enabled,omitempty"`
+	AdditionalAliases    []string `json:"additional_aliases,omitempty"`
 	UpdatedAt            string   `json:"updated_at,omitempty"`
 }
 
@@ -101,7 +102,8 @@ func (p ModelPreset) IsEmpty() bool {
 		p.SpeculativeDecoding == "" &&
 		p.SpeculativeDrafter == "" &&
 		p.LoRAAdapter == "" &&
-		p.MoEOffloadEnabled == nil
+		p.MoEOffloadEnabled == nil &&
+		len(p.AdditionalAliases) == 0
 }
 
 // ModelPresetFile is the persisted on-disk JSON document at
@@ -151,6 +153,7 @@ type ModelPresetCapabilities struct {
 	SupportsGPUPowerLimit                     bool              `json:"supports_gpu_power_limit"`
 	SupportsThinkingBudget                    bool              `json:"supports_thinking_budget"`
 	SupportsSpeculativeDecoding               bool              `json:"supports_speculative_decoding"`
+	SupportsAdditionalAliases                 bool              `json:"supports_additional_aliases,omitempty"`
 	HasActiveLoRA                             bool              `json:"has_active_lora,omitempty"`
 	MoEOffloadEnabled                         bool              `json:"moe_offload_enabled,omitempty"`
 	HasActiveSpeculative                      bool              `json:"has_active_speculative,omitempty"`
@@ -442,6 +445,7 @@ func ResolveModelPresetCapabilities(
 		caps.SupportsGPUPowerLimit = true
 		caps.SupportsThinkingBudget = true
 		caps.SupportsSpeculativeDecoding = true
+		caps.SupportsAdditionalAliases = true
 		caps.KVCacheCompressionRequiresReload = true
 		caps.KVCacheCompressionInvalidatesLegacyPrefix = true
 		caps.KVCacheCompressionNote = omlxKVCacheCompressionReloadNoteText
@@ -714,6 +718,17 @@ func ClampAndValidateModelPreset(
 		out.MoEOffloadEnabled = &v
 	}
 
+	if len(in.AdditionalAliases) > 0 {
+		if caps.Engine != EngineOMLX || !caps.Managed {
+			return ModelPreset{}, nil, fmt.Errorf("%w: additional_aliases", ErrUnsupportedOMLXPresetField)
+		}
+		validAliases, aliasErr := ValidateOMLXAdditionalAliases(in.AdditionalAliases, "")
+		if aliasErr != nil {
+			return ModelPreset{}, nil, aliasErr
+		}
+		out.AdditionalAliases = validAliases
+	}
+
 	// Mandatory server-side bidirectional mutual-exclusion guard:
 	// 1. Enabling DFlash or MTP speculative decoding MUST fail closed when
 	//    active LoRA or MoE SSD offload is enabled on the preset or live model.
@@ -757,6 +772,7 @@ func cloneModelPreset(in ModelPreset) ModelPreset {
 		SpeculativeDecoding:  in.SpeculativeDecoding,
 		SpeculativeDrafter:   in.SpeculativeDrafter,
 		LoRAAdapter:          in.LoRAAdapter,
+		AdditionalAliases:    cloneStringSlice(in.AdditionalAliases),
 		UpdatedAt:            in.UpdatedAt,
 	}
 	if in.ContextLength != nil {
