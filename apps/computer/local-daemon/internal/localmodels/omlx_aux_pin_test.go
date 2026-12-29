@@ -3,8 +3,10 @@ package localmodels
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -724,56 +726,34 @@ func TestOMLXAuxPinGenerationRestartResetsAndFencesStaleInFlightCompletion(t *te
 		}
 	})
 
-	t.Run("stale_inflight_completion_from_prior_generation_ignored", func(t *testing.T) {
+	t.Run("stale_inflight_404_after_stop_does_not_poison_new_generation", func(t *testing.T) {
 		t.Parallel()
 
-		const (
-			embRace  = "Qwen3-Embedding-Race"
-			rerStale = "Qwen3-Reranker-Stale200"
-		)
+		const embRace = "Qwen3-Embedding-Race"
 		clock := newTestClock(time.Date(2026, 12, 29, 11, 45, 0, 0, time.UTC))
 
 		var (
-			mu                  sync.Mutex
-			phase               = "gen0"
-			putsByPhaseAndModel = map[string]int{}
-			gen0RaceEntered     = make(chan struct{})
-			releaseGen0Race     = make(chan struct{})
-			gen0RerEntered      = make(chan struct{})
-			releaseGen0Rer      = make(chan struct{})
-			gen1RaceEntered     = make(chan struct{})
-			releaseGen1Race     = make(chan struct{})
+			calls            atomic.Int32
+			stale404Returned atomic.Bool
+			gen0Entered      = make(chan struct{})
+			releaseGen0      = make(chan struct{})
 		)
 
 		rt := &scriptedOMLXAuxPinTransport{
 			catalogFn: func(req *http.Request) (*http.Response, error) {
-				return jsonOMLXTestResponse(req, http.StatusOK, `{"models":[`+
-					`{"id":"`+embRace+`","model_type":"embedding","loaded":true,"is_pinned":false,"actual_size":500000000},`+
-					`{"id":"`+rerStale+`","model_type":"reranker","loaded":false,"is_pinned":false,"estimated_size":400000000}`+
-					`]}`), nil
+				return jsonOMLXTestResponse(req, http.StatusOK, singleAuxCatalogJSON(embRace, false)), nil
 			},
-			putSettingsFn: func(req *http.Request, modelID string, _ map[string]any) (*http.Response, error) {
-				mu.Lock()
-				curPhase := phase
-				putsByPhaseAndModel[curPhase+":"+modelID]++
-				callNum := putsByPhaseAndModel[curPhase+":"+modelID]
-				mu.Unlock()
-
-				switch {
-				case curPhase == "gen0" && modelID == embRace && callNum == 1:
-					close(gen0RaceEntered)
-					<-releaseGen0Race
-					// Return permanent 404 from stale gen 0 while gen 1 is active!
+			putSettingsFn: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
+				switch calls.Add(1) {
+				case 1:
+					close(gen0Entered)
+					<-releaseGen0
+					if req.Context().Err() == nil {
+						t.Error("expected old generation request context to be canceled by Stop")
+					}
+					stale404Returned.Store(true)
 					return jsonOMLXTestResponse(req, http.StatusNotFound, `{"detail":"stale 404"}`), nil
-				case curPhase == "gen0" && modelID == rerStale && callNum == 1:
-					close(gen0RerEntered)
-					<-releaseGen0Rer
-					// Return 200 OK from stale gen 0 after bump to gen 1!
-					return jsonOMLXTestResponse(req, http.StatusOK, `{"status":"stale ok"}`), nil
-				case curPhase == "gen1" && modelID == embRace && callNum == 1:
-					close(gen1RaceEntered)
-					<-releaseGen1Race
-					// Return transient 503 on gen 1 attempt 1 so we can prove gen 0's 404 did not poison gen 1.
+				case 2:
 					return jsonOMLXTestResponse(req, http.StatusServiceUnavailable, `{"detail":"gen1 busy"}`), nil
 				default:
 					return jsonOMLXTestResponse(req, http.StatusOK, `{"status":"ok"}`), nil
@@ -783,67 +763,156 @@ func TestOMLXAuxPinGenerationRestartResetsAndFencesStaleInFlightCompletion(t *te
 
 		backend := newAuxPinTestBackend(t, clock, rt)
 
-		// Start stale gen 0 Snapshot: pauses on embRace first.
 		gen0Done := make(chan error, 1)
 		go func() {
 			_, _, err := backend.Snapshot(context.Background(), clock.Now())
 			gen0Done <- err
 		}()
-		<-gen0RaceEntered
-
-		// Advance processGeneration (g -> g+1) while gen 0's PUT on embRace is in flight.
-		backend.mu.Lock()
-		backend.processGeneration++
-		mu.Lock()
-		phase = "gen1"
-		mu.Unlock()
-		backend.mu.Unlock()
-
-		// Start gen 1 Snapshot concurrently: must NOT be blocked by gen 0's stale inFlight entry.
-		gen1Snap1Done := make(chan error, 1)
-		go func() {
-			_, _, err := backend.Snapshot(context.Background(), clock.Now())
-			gen1Snap1Done <- err
-		}()
 		select {
-		case <-gen1RaceEntered:
-		case err := <-gen1Snap1Done:
-			close(releaseGen0Race)
-			close(releaseGen0Rer)
+		case <-gen0Entered:
+		case <-time.After(2 * time.Second):
+			close(releaseGen0)
+			t.Fatal("timed out waiting for gen 0 PUT")
+		}
+
+		if err := backend.Stop(context.Background()); err != nil {
+			close(releaseGen0)
 			<-gen0Done
-			t.Fatalf("gen 1 Snapshot finished without attempting %s (err=%v)", embRace, err)
+			t.Fatalf("Stop: %v", err)
 		}
 
-		// Release stale gen 0's embRace PUT (returns 404); gen 0 must NOT continue pinning rerStale
-		// once generation has advanced, nor poison gen 1's embRace state.
-		close(releaseGen0Race)
-		close(releaseGen0Rer)
-		if err := <-gen0Done; err != nil {
-			t.Fatalf("gen 0 Snapshot returned error: %v", err)
-		}
-		select {
-		case <-gen0RerEntered:
-			// Even if gen 0 had entered rerStale before noticing generation change, gen 1 must still pin rerStale.
-		default:
-		}
-
-		// Now let gen 1's first Snapshot finish (embRace gets 503, rerStale gets 200 OK).
-		close(releaseGen1Race)
-		if err := <-gen1Snap1Done; err != nil {
+		// Finish new-generation Snapshot 1 (transient 503) before old 404 finishes.
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			close(releaseGen0)
+			<-gen0Done
 			t.Fatalf("gen 1 Snapshot 1: %v", err)
 		}
 
-		if !backend.IsModelPinned(rerStale) {
-			t.Fatal("expected rerStale to be pinned in gen 1 despite stale gen 0 activity")
+		close(releaseGen0)
+		if err := <-gen0Done; err != nil {
+			t.Fatalf("gen 0 Snapshot returned error: %v", err)
+		}
+		if !stale404Returned.Load() {
+			t.Fatal("expected stale gen 0 404 branch to execute")
 		}
 
-		// Advance 2s backoff in gen 1: embRace MUST retry and succeed (not poisoned as unsupported by gen 0's 404).
+		backend.mu.Lock()
+		st := backend.auxPinStates[embRace]
+		inflightCount := len(backend.inflightCancels)
+		var gotStatus omlxAuxPinStatus
+		var gotInFlight bool
+		if st != nil {
+			gotStatus = st.status
+			gotInFlight = st.inFlight
+		}
+		backend.mu.Unlock()
+		if st == nil || gotInFlight || gotStatus != omlxAuxPinRetryable || inflightCount != 0 {
+			t.Fatalf("stale 404 altered gen 1 state: st=%+v inflightCancels=%d", st, inflightCount)
+		}
+
+		// Advance 2s backoff in gen 1: embRace must retry and succeed.
 		clock.Advance(2 * time.Second)
 		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
 			t.Fatalf("gen 1 Snapshot 2: %v", err)
 		}
 		if !backend.IsModelPinned(embRace) {
-			t.Fatal("expected embRace to retry and succeed in gen 1 (stale gen 0 404 must be ignored)")
+			t.Fatal("expected embRace to retry and succeed in gen 1 after stale gen 0 404 was fenced")
+		}
+		if got := calls.Load(); got != 3 {
+			t.Fatalf("total PUT calls = %d, want 3", got)
+		}
+	})
+
+	t.Run("stale_inflight_200_after_stop_does_not_poison_new_generation", func(t *testing.T) {
+		t.Parallel()
+
+		const rerStale = "Qwen3-Reranker-Stale200"
+		clock := newTestClock(time.Date(2026, 12, 29, 11, 50, 0, 0, time.UTC))
+
+		var (
+			calls            atomic.Int32
+			stale200Returned atomic.Bool
+			gen0Entered      = make(chan struct{})
+			releaseGen0      = make(chan struct{})
+		)
+
+		rt := &scriptedOMLXAuxPinTransport{
+			catalogFn: func(req *http.Request) (*http.Response, error) {
+				return jsonOMLXTestResponse(req, http.StatusOK, singleAuxCatalogJSON(rerStale, false)), nil
+			},
+			putSettingsFn: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					close(gen0Entered)
+					<-releaseGen0
+					if req.Context().Err() == nil {
+						t.Error("expected old generation request context to be canceled by Stop")
+					}
+					stale200Returned.Store(true)
+					return jsonOMLXTestResponse(req, http.StatusOK, `{"status":"stale ok"}`), nil
+				}
+				return jsonOMLXTestResponse(req, http.StatusNotFound, `{"detail":"unsupported in gen 1"}`), nil
+			},
+		}
+
+		backend := newAuxPinTestBackend(t, clock, rt)
+
+		gen0Done := make(chan error, 1)
+		go func() {
+			_, _, err := backend.Snapshot(context.Background(), clock.Now())
+			gen0Done <- err
+		}()
+		select {
+		case <-gen0Entered:
+		case <-time.After(2 * time.Second):
+			close(releaseGen0)
+			t.Fatal("timed out waiting for gen 0 PUT")
+		}
+
+		if err := backend.Stop(context.Background()); err != nil {
+			close(releaseGen0)
+			<-gen0Done
+			t.Fatalf("Stop: %v", err)
+		}
+
+		// Finish new-generation Snapshot returning permanent 404 before releasing old 200.
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			close(releaseGen0)
+			<-gen0Done
+			t.Fatalf("gen 1 Snapshot: %v", err)
+		}
+
+		close(releaseGen0)
+		if err := <-gen0Done; err != nil {
+			t.Fatalf("gen 0 Snapshot returned error: %v", err)
+		}
+		if !stale200Returned.Load() {
+			t.Fatal("expected stale gen 0 200 branch to execute")
+		}
+		if backend.IsModelPinned(rerStale) {
+			t.Fatal("stale gen 0 200 poisoned new generation pin cache")
+		}
+
+		backend.mu.Lock()
+		st := backend.auxPinStates[rerStale]
+		inflightCount := len(backend.inflightCancels)
+		var gotStatus omlxAuxPinStatus
+		var gotInFlight bool
+		if st != nil {
+			gotStatus = st.status
+			gotInFlight = st.inFlight
+		}
+		backend.mu.Unlock()
+		if st == nil || gotInFlight || gotStatus != omlxAuxPinUnsupported || inflightCount != 0 {
+			t.Fatalf("unexpected gen 1 state after stale 200: st=%+v inflightCancels=%d", st, inflightCount)
+		}
+
+		// Follow-up Snapshot in gen 1 must issue zero extra PUTs.
+		clock.Advance(10 * time.Second)
+		if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+			t.Fatalf("gen 1 follow-up Snapshot: %v", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("total PUT calls = %d, want 2", got)
 		}
 	})
 }
@@ -1096,4 +1165,479 @@ func TestOMLXAuxPinMultiCandidateFairnessAndBoundedSnapshotBudget(t *testing.T) 
 			t.Fatalf("observed PUT context remaining budget = %v, want clamped to <= 250ms parent deadline", got)
 		}
 	})
+}
+
+func newAuxPinLoopbackTestBackend(t *testing.T, catalog string, putHandler http.HandlerFunc) *OMLXBackend {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_, _ = io.Copy(io.Discard, r.Body)
+			putHandler(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		case "/v1/models/status":
+			_, _ = io.WriteString(w, catalog)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BaseURL:          srv.URL,
+		APIKey:           "sk-aux-pin-loopback",
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = backend.Close(context.Background())
+	})
+	return backend
+}
+
+func TestOMLXAuxPinSwitchingProtocolsUpgradeClosesImmediatelyWithoutBlocking(t *testing.T) {
+	t.Parallel()
+
+	const embID = "slow-upgrade-emb"
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	releasePeer := make(chan struct{})
+	var releaseOnce sync.Once
+	closePeer := func() { releaseOnce.Do(func() { close(releasePeer) }) }
+	t.Cleanup(closePeer)
+
+	backend := newAuxPinLoopbackTestBackend(t, singleAuxCatalogJSON(embID, false), func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("expected http.Hijacker on loopback test response")
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("Hijack: %v", err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = fmt.Fprint(buf, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: demo\r\n\r\n")
+		_ = buf.Flush()
+		close(entered)
+		<-releasePeer
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := backend.Snapshot(ctx, time.Now())
+		done <- err
+	}()
+
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("Snapshot returned before PUT entered: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for PUT handler")
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Snapshot failed on 101 response: %v", err)
+		}
+	case <-time.After(1200 * time.Millisecond):
+		closePeer()
+		t.Fatalf("Snapshot blocked on idle 101 upgraded stream; final err=%v", <-done)
+	}
+
+	backend.mu.Lock()
+	st := backend.auxPinStates[embID]
+	inflightCount := len(backend.inflightCancels)
+	var gotStatus omlxAuxPinStatus
+	var gotInFlight bool
+	if st != nil {
+		gotStatus = st.status
+		gotInFlight = st.inFlight
+	}
+	backend.mu.Unlock()
+	if st == nil || gotInFlight || gotStatus != omlxAuxPinUnsupported || inflightCount != 0 {
+		t.Fatalf("unexpected state after 101 response: st=%+v inflightCancels=%d", st, inflightCount)
+	}
+
+	// Second Snapshot while upgraded peer handler has not yet noticed must issue zero extra PUTs.
+	if _, _, err := backend.Snapshot(context.Background(), time.Now()); err != nil {
+		t.Fatalf("second Snapshot: %v", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("PUT count after 101 classification = %d, want 1", got)
+	}
+}
+
+func TestOMLXAuxPinRetryTargetsExactCatalogServedIDDespiteWireAliasCollision(t *testing.T) {
+	t.Parallel()
+
+	const (
+		llmServedID = "team/alpha"
+		embServedID = "team--alpha"
+		catalog     = `{"models":[` +
+			`{"id":"` + llmServedID + `","model_type":"llm","loaded":true,"is_pinned":false,"max_model_len":32768,"actual_size":5800000000},` +
+			`{"id":"` + embServedID + `","model_type":"embedding","loaded":true,"is_pinned":false,"actual_size":500000000}` +
+			`]}`
+	)
+
+	clock := newTestClock(time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC))
+	var (
+		mu           sync.Mutex
+		escapedPaths []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_, _ = io.Copy(io.Discard, r.Body)
+			mu.Lock()
+			escapedPaths = append(escapedPaths, r.URL.EscapedPath())
+			callNum := len(escapedPaths)
+			mu.Unlock()
+			if callNum == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+		case "/v1/models/status":
+			_, _ = io.WriteString(w, catalog)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BaseURL:          srv.URL,
+		APIKey:           "sk-aux-pin-alias",
+		TotalMemoryBytes: 24 << 30,
+		Now:              clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = backend.Close(context.Background())
+	})
+
+	if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+		t.Fatalf("Snapshot 1: %v", err)
+	}
+	clock.Advance(2100 * time.Millisecond)
+	if _, _, err := backend.Snapshot(context.Background(), clock.Now()); err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+
+	const wantPath = "/admin/api/models/team--alpha/settings"
+	mu.Lock()
+	gotPaths := append([]string(nil), escapedPaths...)
+	mu.Unlock()
+	if len(gotPaths) != 2 || gotPaths[0] != wantPath || gotPaths[1] != wantPath {
+		t.Fatalf("PUT escaped paths = %v, want [%s %s]", gotPaths, wantPath, wantPath)
+	}
+	if backend.IsModelPinned(llmServedID) {
+		t.Fatalf("expected large LLM %q to remain unpinned", llmServedID)
+	}
+
+	// Verify wire-ID alias resolution still works for callers supplying wire IDs directly.
+	if gotServed := backend.resolveServedModelID(embServedID); gotServed != llmServedID {
+		t.Fatalf("resolveServedModelID(%q) = %q, want %q", embServedID, gotServed, llmServedID)
+	}
+}
+
+func TestOMLXAuxPinShortParentDeadlinesRotateCandidatesWithoutStarvationOrRetryBurn(t *testing.T) {
+	t.Parallel()
+
+	const catalog = `{"models":[` +
+		`{"id":"slow-A","model_type":"embedding","loaded":true,"is_pinned":false,"actual_size":400000000},` +
+		`{"id":"fast-B","model_type":"reranker","loaded":true,"is_pinned":false,"actual_size":300000000}` +
+		`]}`
+
+	t.Run("rotates_past_slow_first_candidate_to_pin_later_unattempted_candidate", func(t *testing.T) {
+		t.Parallel()
+
+		var aCount, bCount atomic.Int32
+		backend := newAuxPinLoopbackTestBackend(t, catalog, func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "slow-A") {
+				aCount.Add(1)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+				return
+			}
+			bCount.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		})
+
+		var sawFastBPinned bool
+		for i := range 5 {
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+			_, _, err := backend.Snapshot(ctx, time.Now())
+			cancel()
+			if err != nil {
+				t.Fatalf("Snapshot %d: %v", i+1, err)
+			}
+			if backend.IsModelPinned("fast-B") {
+				sawFastBPinned = true
+			}
+		}
+
+		if gotB := bCount.Load(); gotB != 1 {
+			t.Fatalf("fast-B PUT count = %d, want 1 (slow-A count = %d)", gotB, aCount.Load())
+		}
+		if !sawFastBPinned {
+			t.Fatal("expected fast-B to report IsModelPinned=true on the snapshot that pinned it")
+		}
+		backend.mu.Lock()
+		stA := backend.auxPinStates["slow-A"]
+		stB := backend.auxPinStates["fast-B"]
+		inflightCount := len(backend.inflightCancels)
+		var attemptsA int
+		var inFlightA bool
+		var statusA, statusB omlxAuxPinStatus
+		if stA != nil {
+			attemptsA = stA.attempts
+			inFlightA = stA.inFlight
+			statusA = stA.status
+		}
+		if stB != nil {
+			statusB = stB.status
+		}
+		backend.mu.Unlock()
+		if stB == nil || statusB != omlxAuxPinSucceeded {
+			t.Fatalf("expected fast-B status=omlxAuxPinSucceeded, got %+v", stB)
+		}
+		if stA == nil || inFlightA || attemptsA != 0 || statusA != omlxAuxPinUnattempted || inflightCount != 0 {
+			t.Fatalf("unexpected slow-A state after parent-canceled dispatches: st=%+v inflightCancels=%d", stA, inflightCount)
+		}
+	})
+
+	t.Run("rotates_past_slow_canceled_candidate_to_retryable_candidate_after_backoff", func(t *testing.T) {
+		t.Parallel()
+
+		clock := newTestClock(time.Date(2026, 12, 29, 13, 15, 0, 0, time.UTC))
+		var bCalls atomic.Int32
+		rt := &scriptedOMLXAuxPinTransport{
+			catalogFn: func(req *http.Request) (*http.Response, error) {
+				return jsonOMLXTestResponse(req, http.StatusOK, catalog), nil
+			},
+			putSettingsFn: func(req *http.Request, modelID string, _ map[string]any) (*http.Response, error) {
+				if modelID == "slow-A" {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				if bCalls.Add(1) == 1 {
+					return jsonOMLXTestResponse(req, http.StatusServiceUnavailable, `{"detail":"busy"}`), nil
+				}
+				return jsonOMLXTestResponse(req, http.StatusNoContent, ""), nil
+			},
+		}
+		backend := newAuxPinTestBackend(t, clock, rt)
+
+		// Snapshot 1: slow-A is dispatched and canceled by short parent deadline.
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, _, err := backend.Snapshot(ctx1, clock.Now())
+		cancel1()
+		if err != nil {
+			t.Fatalf("Snapshot 1: %v", err)
+		}
+
+		// Snapshot 2: fast-B rotates ahead of slow-A and gets 503; remaining parent deadline cancels slow-A again.
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, _, err = backend.Snapshot(ctx2, clock.Now())
+		cancel2()
+		if err != nil {
+			t.Fatalf("Snapshot 2: %v", err)
+		}
+		if gotB := bCalls.Load(); gotB != 1 {
+			t.Fatalf("fast-B calls after Snapshot 2 = %d, want 1", gotB)
+		}
+
+		// Snapshot 3 after 2s backoff: fast-B (older dispatch seq) must run before slow-A and succeed.
+		clock.Advance(2100 * time.Millisecond)
+		ctx3, cancel3 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, _, err = backend.Snapshot(ctx3, clock.Now())
+		cancel3()
+		if err != nil {
+			t.Fatalf("Snapshot 3: %v", err)
+		}
+		if gotB := bCalls.Load(); gotB != 2 || !backend.IsModelPinned("fast-B") {
+			t.Fatalf("expected fast-B retried and pinned on Snapshot 3, calls=%d pinned=%v", gotB, backend.IsModelPinned("fast-B"))
+		}
+	})
+}
+
+func TestOMLXAuxPinLockContentionClampsRemainingBudgetAndReleasesExpiredClaim(t *testing.T) {
+	t.Parallel()
+
+	const catalog = `{"models":[` +
+		`{"id":"slow-A","model_type":"embedding","loaded":true,"is_pinned":false,"actual_size":400000000},` +
+		`{"id":"fast-B","model_type":"reranker","loaded":true,"is_pinned":false,"actual_size":300000000}` +
+		`]}`
+
+	t.Run("partial_lock_wait_subtracts_from_one_second_budget", func(t *testing.T) {
+		t.Parallel()
+
+		var calls atomic.Int32
+		backend := newAuxPinLoopbackTestBackend(t, catalog, func(_ http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		})
+
+		var tick int
+		startLock := make(chan struct{})
+		locked := make(chan struct{})
+		go func() {
+			<-startLock
+			backend.mu.Lock()
+			close(locked)
+			time.Sleep(450 * time.Millisecond)
+			backend.mu.Unlock()
+		}()
+		backend.now = func() time.Time {
+			tick++
+			if tick == 2 {
+				close(startLock)
+				<-locked
+			}
+			return time.Now()
+		}
+
+		start := time.Now()
+		backend.pinAuxiliaryModelsForSnapshot(
+			context.Background(),
+			0,
+			nil,
+			backend.baseURL,
+			[]omlxAuxPinCandidate{{servedID: "slow-A"}, {servedID: "fast-B"}},
+			map[string]bool{},
+		)
+		elapsed := time.Since(start)
+		if elapsed > 1200*time.Millisecond {
+			t.Fatalf("pin phase took %v after 450ms lock wait, want <= 1.2s", elapsed)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("PUT calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("expired_lock_wait_releases_claim_without_dispatch_or_attempt_charge", func(t *testing.T) {
+		t.Parallel()
+
+		clock := newTestClock(time.Date(2026, 12, 29, 13, 30, 0, 0, time.UTC))
+		var calls atomic.Int32
+		backend := newAuxPinTestBackend(t, clock, &scriptedOMLXAuxPinTransport{
+			catalogFn: func(req *http.Request) (*http.Response, error) {
+				return jsonOMLXTestResponse(req, http.StatusOK, catalog), nil
+			},
+			putSettingsFn: func(req *http.Request, _ string, _ map[string]any) (*http.Response, error) {
+				calls.Add(1)
+				return jsonOMLXTestResponse(req, http.StatusNoContent, ""), nil
+			},
+		})
+
+		var tick int
+		startLock := make(chan struct{})
+		locked := make(chan struct{})
+		go func() {
+			<-startLock
+			backend.mu.Lock()
+			close(locked)
+			clock.Advance(1050 * time.Millisecond)
+			backend.mu.Unlock()
+		}()
+		backend.now = func() time.Time {
+			tick++
+			if tick == 2 {
+				close(startLock)
+				<-locked
+			}
+			return clock.Now()
+		}
+
+		backend.pinAuxiliaryModelsForSnapshot(
+			context.Background(),
+			0,
+			nil,
+			backend.baseURL,
+			[]omlxAuxPinCandidate{{servedID: "slow-A"}, {servedID: "fast-B"}},
+			map[string]bool{},
+		)
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("expected 0 PUT dispatches when lock wait exhausted budget, got %d", got)
+		}
+		backend.mu.Lock()
+		stateLen := len(backend.auxPinStates)
+		seq := backend.auxPinSeq
+		inflightLen := len(backend.inflightCancels)
+		backend.mu.Unlock()
+		if stateLen != 0 || seq != 0 || inflightLen != 0 {
+			t.Fatalf("expired claim left state behind: len(auxPinStates)=%d auxPinSeq=%d len(inflightCancels)=%d", stateLen, seq, inflightLen)
+		}
+	})
+}
+
+func TestOMLXAuxPinPermanentStatusWithStalledBodyRecordedImmediately(t *testing.T) {
+	t.Parallel()
+
+	const embID = "slow-404-body"
+	var calls atomic.Int32
+	backend := newAuxPinLoopbackTestBackend(t, singleAuxCatalogJSON(embID, false), func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	})
+
+	for i := range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		_, _, err := backend.Snapshot(ctx, time.Now())
+		cancel()
+		if err != nil {
+			t.Fatalf("Snapshot %d: %v", i+1, err)
+		}
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("permanent 404 with stalled body dispatched %d PUTs, want 1", got)
+	}
+	backend.mu.Lock()
+	st := backend.auxPinStates[embID]
+	inflightLen := len(backend.inflightCancels)
+	var gotStatus omlxAuxPinStatus
+	var gotInFlight bool
+	if st != nil {
+		gotStatus = st.status
+		gotInFlight = st.inFlight
+	}
+	backend.mu.Unlock()
+	if st == nil || gotInFlight || gotStatus != omlxAuxPinUnsupported || inflightLen != 0 {
+		t.Fatalf("unexpected state after permanent 404: st=%+v inflightCancels=%d", st, inflightLen)
+	}
 }
