@@ -39,6 +39,7 @@ export interface RoomDraftScope {
 }
 
 export interface RoomComposerDraft {
+  inlineQuote?: { messageId: string; text: string };
   blockQuote?: RoomBlockQuote;
   contextMessages?: TeamHubMessage[];
   voiceMaterials?: VoiceDocumentSelection[];
@@ -353,6 +354,7 @@ export function hasStoredLocalQueue(
 export function resolveQueuedSubmissionRoute(
   composition: {
     readonly deliveryMode?: string;
+    readonly hasQuote?: boolean;
     readonly documentContexts?: readonly unknown[];
     readonly files: readonly unknown[];
     readonly voiceLiveTurn?: unknown;
@@ -361,6 +363,7 @@ export function resolveQueuedSubmissionRoute(
 ): "local_queue" | "block_mixed" | "direct_send" {
   if (composition.deliveryMode === "steer") return "direct_send";
   const textOnly =
+    !composition.hasQuote &&
     !composition.files.length &&
     !composition.documentContexts?.length &&
     !composition.voiceLiveTurn;
@@ -528,6 +531,20 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
     }
     const mentionTokens = parseMentionTokens(candidate.mentionTokens);
     return {
+      ...(isRecord(candidate.inlineQuote) &&
+      typeof candidate.inlineQuote.messageId === "string" &&
+      typeof candidate.inlineQuote.text === "string" &&
+      candidate.inlineQuote.text.length > 0 &&
+      typeof candidate.body === "string" &&
+      (candidate.body === candidate.inlineQuote.text ||
+        candidate.body.startsWith(candidate.inlineQuote.text + "\n"))
+        ? {
+            inlineQuote: {
+              messageId: candidate.inlineQuote.messageId,
+              text: candidate.inlineQuote.text,
+            },
+          }
+        : {}),
       ...(isBlockQuote(candidate.blockQuote)
         ? { blockQuote: candidate.blockQuote }
         : {}),

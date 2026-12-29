@@ -105,7 +105,7 @@ func (s *Service) CreateMessageWithTxGuard(
 			return idempotency.Result{}, err
 		}
 	}
-	if replay, found, err := idempotency.Replay(ctx, tx, idempotency.AccountKey(accountID, operation, key), requestHash); err != nil {
+	if replay, found, err := replayRoomMessage(ctx, tx, queries, idempotency.AccountKey(accountID, operation, key), hashInput, requestHash, tenantID, roomID); err != nil {
 		return idempotency.Result{}, err
 	} else if found {
 		return replay, tx.Commit(ctx)

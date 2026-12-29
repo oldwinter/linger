@@ -228,8 +228,8 @@ func (q *Queries) ListRoomEventWatermarksForAccount(ctx context.Context, arg Lis
 
 const listRoomEventsForAccount = `-- name: ListRoomEventsForAccount :many
 SELECT e.event_id, e.tenant_id, e.room_id, e.room_seq,
-       (CASE WHEN hidden_message.id IS NULL THEN e.event_type ELSE 'message.hidden' END)::text AS event_type,
-       e.actor_id, e.resource_id,
+       (CASE WHEN hidden_message.id IS NULL AND e.payload->>'kind' IS DISTINCT FROM 'message.hidden' THEN e.event_type ELSE 'message.hidden' END)::text AS event_type,
+       e.actor_id, (CASE WHEN e.payload->>'kind'='message.hidden' THEN e.event_id ELSE e.resource_id END)::text AS resource_id,
        (CASE WHEN hidden_message.id IS NULL THEN e.payload ELSE '{"kind":"message.hidden"}'::jsonb END)::jsonb AS payload,
        e.occurred_at,
        actor.kind AS actor_kind, actor.display_name AS actor_display_name
@@ -240,7 +240,11 @@ LEFT JOIN messages hidden_message
   ON e.event_type='message.created'
  AND hidden_message.id=e.resource_id
  AND hidden_message.room_id=e.room_id
- AND hidden_message.message_kind='task_terminal_notice'
+ AND (hidden_message.message_kind='task_terminal_notice' OR EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=e.resource_id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+  ))
 WHERE e.room_id=$1
   AND EXISTS (
     SELECT 1 FROM actors caller
@@ -278,8 +282,8 @@ type ListRoomEventsForAccountRow struct {
 	ActorDisplayName string             `json:"actor_display_name"`
 }
 
-// Task terminal notices are Agent-only history. Humans receive a payload-free
-// message.hidden placeholder so their room_seq cursor stays contiguous.
+// Task terminal notices and withdrawn content use a payload-free
+// message.hidden placeholder so the room_seq cursor stays contiguous.
 func (q *Queries) ListRoomEventsForAccount(ctx context.Context, arg ListRoomEventsForAccountParams) ([]ListRoomEventsForAccountRow, error) {
 	rows, err := q.db.Query(ctx, listRoomEventsForAccount,
 		arg.RoomID,

@@ -256,9 +256,18 @@ func Persist(ctx context.Context, queries *store.Queries, draft Draft) (Persiste
 	if err != nil {
 		return Persisted{}, err
 	}
-	contexts, contextMessageIDs, err := resolveContexts(ctx, queries, draft.RoomID, draft.ContextMessageIDs)
+	contexts, contextMessageIDs, err := resolveContexts(ctx, queries, draft.TenantID, draft.RoomID, draft.ContextMessageIDs)
 	if err != nil {
 		return Persisted{}, err
+	}
+	if draft.ReplyToMessageID != "" {
+		visible, err := queries.VisibleReplyTarget(ctx, store.VisibleReplyTargetParams{TenantID: draft.TenantID, RoomID: draft.RoomID, MessageID: draft.ReplyToMessageID})
+		if err != nil {
+			return Persisted{}, err
+		}
+		if !visible {
+			draft.ReplyToMessageID = ""
+		}
 	}
 	storedAttachments, err := encodeAttachments(attachments)
 	if err != nil {
@@ -544,20 +553,18 @@ func mentionsMatch(segments []Segment, mentions []store.Actor, allowExtraAgents 
 // resolveContexts checks the quoted Messages before the Message exists: each
 // a committed Message of the same Room, in the caller's order, within the
 // quoted text budget. It returns their payloads and IDs.
-func resolveContexts(ctx context.Context, queries *store.Queries, roomID string, contextMessageIDs []string) ([]contextMessage, []string, error) {
+func resolveContexts(ctx context.Context, queries *store.Queries, tenantID, roomID string, contextMessageIDs []string) ([]contextMessage, []string, error) {
 	if len(contextMessageIDs) == 0 {
 		return nil, []string{}, nil
 	}
 	rows, err := queries.ListMessageContextsForCreate(ctx, store.ListMessageContextsForCreateParams{
-		RoomID: roomID, ContextMessageIds: contextMessageIDs,
+		TenantID: tenantID, RoomID: roomID, ContextMessageIds: contextMessageIDs,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	// Unknown, other-Room and repeated IDs return fewer rows.
-	if len(rows) != len(contextMessageIDs) {
-		return nil, nil, ErrInvalidContext
-	}
+	// A reference may disappear while a client is offline. Persist only
+	// visible sources and keep the independently composed message intact.
 	contexts := make([]contextMessage, 0, len(rows))
 	ids := make([]string, 0, len(rows))
 	characters := 0

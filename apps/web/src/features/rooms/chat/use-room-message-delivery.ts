@@ -32,7 +32,17 @@ import {
   type RoomMessageOutbox,
   type RoomMessageOutboxScope,
 } from "./room-message-outbox";
-import { notifyCommittedIdempotencyKey } from "../room-drafts";
+import { useQuoteGuard } from "./retracted-quote-lingerx/use-quote-guard";
+import {
+  cleanIntent,
+  intentQuoteIds,
+  type InlineQuote,
+} from "./retracted-quote-lingerx/quotes";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import {
+  notifyCommittedIdempotencyKey,
+  readRoomComposerDraft,
+} from "../room-drafts";
 import { appendRoomMessage } from "./room-projection";
 import { rememberOwnSend } from "./recent-own-sends";
 import type { RoomMessageSender } from "./room-message-sender";
@@ -59,6 +69,8 @@ class RoomMessageOutboxPersistenceError extends Error {
 }
 
 export function useRoomMessageDelivery({
+  client,
+  onQuoteExpired,
   composition,
   documentsQueryKey,
   messagesQueryKey,
@@ -69,6 +81,8 @@ export function useRoomMessageDelivery({
   roomId,
   membershipRoomId = roomId,
 }: {
+  client?: Pick<TeamHubClient, "api">;
+  onQuoteExpired?: (id: string, body?: string) => void;
   composition: RoomMessageSender;
   documentsQueryKey?: QueryKey;
   messagesQueryKey: QueryKey;
@@ -94,6 +108,19 @@ export function useRoomMessageDelivery({
   const [outgoing, setOutgoing] = useState<OutgoingMessage[]>([]);
   const t = useT();
   const [outboxFailure, setOutboxFailure] = useState<OutboxFailure>();
+  const quotes = useQuoteGuard(
+    client,
+    outboxScope,
+    outbox,
+    outgoing,
+    setOutgoing,
+    onQuoteExpired,
+    (error) =>
+      setOutboxFailure({
+        reason: "normalization_failed",
+        detail: storageFailureDetail(error),
+      }),
+  );
   const [presentations, setPresentations] = useState<
     Record<string, TeamHubMessagePresentation>
   >({});
@@ -434,7 +461,7 @@ export function useRoomMessageDelivery({
     });
     const uncertain =
       current.status === "unknown" || (!isNew && current.status === "sending");
-    let sending = sendingIntent(current);
+    let sending = quotes.clean(sendingIntent(current));
     if (!globalThis.navigator?.locks && outbox.renew) {
       sending.deliveryLease = {
         owner: createLocalMessageId(),
@@ -540,7 +567,34 @@ export function useRoomMessageDelivery({
       const detail = queryClient.getQueryData<TeamHubRoom>(
         roomQueryKey(sending.scope.tenantId, membershipRoomId),
       );
+      sending = quotes.clean(sending);
       const result = await composition.createMessage({
+        ...(client && intentQuoteIds(sending).length
+          ? {
+              prepareQuotes: async () => {
+                const human = await quotes.verify(intentQuoteIds(sending));
+                sending = quotes.clean(sending);
+                // A queued human quote must remain revocable after the POST.
+                // Carry it as a Room context ID instead of copying the preview.
+                const references = new Set(
+                  sending.inlineQuotes
+                    ?.filter((q) => human.has(q.messageId))
+                    .map((q) => q.messageId),
+                );
+                const transport = cleanIntent(sending, references);
+                return {
+                  body: transport.wireBody,
+                  runtimeDirectives: transport.runtimeDirectives,
+                  contextMessageIds: [
+                    ...new Set([
+                      ...sending.contextMessages.map((item) => item.id),
+                      ...references,
+                    ]),
+                  ],
+                };
+              },
+            }
+          : {}),
         legacyMembership:
           detail && !detail.supports_membership_review
             ? { tenantId: sending.scope.tenantId, roomId: membershipRoomId }
@@ -717,6 +771,7 @@ export function useRoomMessageDelivery({
           });
           throw error;
         }
+        sending = quotes.clean(sending);
         const failed = uploadSaveFailed
           ? outboxPersistenceFailedIntent(
               {
@@ -807,7 +862,24 @@ export function useRoomMessageDelivery({
         clientId: createLocalMessageId(),
         file,
       }));
-    const current: OutgoingMessage = {
+    const draft = readRoomComposerDraft(outboxScope);
+    const inlineQuotes: InlineQuote[] = [];
+    const block = draft.blockQuote;
+    if (block) {
+      const text = "> " + block.markdown.replace(/\r\n?|\n/g, "$&> ");
+      if (value.body.startsWith(text))
+        inlineQuotes.push({ messageId: block.messageId, text });
+    }
+    if (
+      draft.inlineQuote &&
+      value.body.startsWith(
+        draft.inlineQuote.text,
+        inlineQuotes.length ? inlineQuotes[0]!.text.length + 2 : 0,
+      )
+    )
+      inlineQuotes.push(draft.inlineQuote);
+    const current: OutgoingMessage = quotes.clean({
+      ...(inlineQuotes.length ? { inlineQuotes } : {}),
       attachmentInputs,
       attachments: attachmentInputs.map(({ clientId, file }) => ({
         clientId,
@@ -845,7 +917,7 @@ export function useRoomMessageDelivery({
       status: "sending",
       wireBody: value.wireBody ?? value.body,
       voiceLiveTurn: value.voiceLiveTurn,
-    };
+    });
 
     setOutgoing((items) => [
       ...items.filter((item) => item.clientId !== current.clientId),
@@ -1051,6 +1123,9 @@ export function useRoomMessageDelivery({
     cancelAttachment,
     cancelMessage,
     enqueueMessage,
+    quoteExpired: quotes.quoteExpired,
+    expiredQuoteId: quotes.expiredQuoteId,
+    dismissQuoteNotice: quotes.dismissQuoteNotice,
     outboxError: outboxFailure
       ? describeOutboxFailure(outboxFailure, t)
       : undefined,

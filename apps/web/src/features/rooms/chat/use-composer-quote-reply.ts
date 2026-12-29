@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { findEveryoneMentionMatchesInPlainText } from "@/features/teamhub/everyone-mention";
 import {
@@ -77,6 +77,7 @@ function withoutStagedQuote(body: string, quote: string | undefined) {
 }
 
 export interface BlockQuoteOptions {
+  expiredId?: string;
   initial?: RoomBlockQuote;
   messages: readonly TeamHubMessage[];
   onChange: (quote?: RoomBlockQuote) => void;
@@ -107,6 +108,14 @@ export function useComposerBlockQuote({
   const [jumpFailed, setJumpFailed] = useState(false);
   const current = useRef(quote);
   const { setMessageError } = draft;
+
+  const expiredId = options?.expiredId;
+  useLayoutEffect(() => {
+    if (expiredId && current.current?.messageId === expiredId) {
+      current.current = undefined;
+      setQuote(undefined);
+    }
+  }, [expiredId]);
 
   function available(value: RoomBlockQuote) {
     const message = options?.messages.find(

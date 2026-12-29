@@ -267,6 +267,12 @@ func (s *Service) CancelQueuedRoomMessage(ctx context.Context, tenantID, roomID,
 		}
 
 		if canceledCount > 0 {
+			if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{TenantID: tenantID, RoomIds: []string{roomID}}); err != nil {
+				return QueuedMessageCancelResult{}, err
+			}
+			if err := queries.RemoveWithdrawnMessageReferences(ctx, store.RemoveWithdrawnMessageReferencesParams{TenantID: tenantID, RoomID: roomID, MessageID: messageID}); err != nil {
+				return QueuedMessageCancelResult{}, err
+			}
 			if !sawClaimed {
 				// Even if sibling inputs kept a shared queued LocalRun alive,
 				// messageID itself was withdrawn across every context and will

@@ -182,6 +182,11 @@ WITH requested_inboxes AS MATERIALIZED (
   ) event
   WHERE candidate.tenant_id=sqlc.arg(tenant_id)::text AND candidate.room_id=scope.room_id
     AND candidate.message_kind IN ('conversation','agent_runtime','task_terminal_notice')
+    AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+    )
     -- One optional-filter gate keeps a parameter-blind page from multiplying
     -- independent OR selectivities into an estimated single matching row,
     -- then preferring a full-Room bitmap scan/sort over the ordering index.
@@ -205,6 +210,11 @@ WITH requested_inboxes AS MATERIALIZED (
   ) event
   WHERE candidate.tenant_id=sqlc.arg(tenant_id)::text AND candidate.room_id=scope.room_id
     AND candidate.message_kind IN ('conversation','agent_runtime','task_terminal_notice')
+    AND NOT EXISTS (
+        SELECT 1 FROM agent_runtime_inputs withdrawn
+        WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
+          AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+    )
     -- One optional-filter gate keeps a parameter-blind page from multiplying
     -- independent OR selectivities into an estimated single matching row,
     -- then preferring a full-Room bitmap scan/sort over the ordering index.
@@ -280,6 +290,11 @@ WITH unscoped_memberships AS MATERIALIZED (
         WHERE m.id = req.id
           AND m.tenant_id = sqlc.arg(tenant_id)::text
           AND m.message_kind IN ('conversation', 'agent_runtime', 'task_terminal_notice')
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_runtime_inputs withdrawn
+              WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+                AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+          )
           AND (sqlc.arg(query)::text = '' OR strpos(lower(m.body), lower(sqlc.arg(query)::text)) > 0)
           AND (sqlc.arg(cursor_id)::text = '' OR (m.created_at, m.id) < (sqlc.arg(cursor_time)::timestamptz, sqlc.arg(cursor_id)::text))
         LIMIT 1
@@ -619,6 +634,11 @@ WITH unscoped_memberships AS MATERIALIZED (
       ON candidate.tenant_id = sqlc.arg(tenant_id)::text
      AND candidate.room_id = scope.room_id
      AND candidate.message_kind IN ('conversation', 'agent_runtime', 'task_terminal_notice')
+     AND NOT EXISTS (
+         SELECT 1 FROM agent_runtime_inputs withdrawn
+         WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
+           AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+     )
      AND strpos(lower(candidate.body), lower(sqlc.arg(query)::text)) > 0
      AND (sqlc.arg(cursor_id)::text = '' OR (candidate.created_at, candidate.id) < (sqlc.arg(cursor_time)::timestamptz, sqlc.arg(cursor_id)::text))
     CROSS JOIN LATERAL (
@@ -654,6 +674,11 @@ WITH unscoped_memberships AS MATERIALIZED (
          WHERE candidate.tenant_id = sqlc.arg(tenant_id)::text
            AND candidate.room_id = scope.room_id
            AND candidate.message_kind IN ('conversation', 'agent_runtime', 'task_terminal_notice')
+           AND NOT EXISTS (
+               SELECT 1 FROM agent_runtime_inputs withdrawn
+               WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
+                 AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+           )
            AND sqlc.arg(cursor_id)::text = ''
          ORDER BY candidate.created_at DESC, candidate.id DESC
          LIMIT sqlc.arg(page_limit)::int)
@@ -673,6 +698,11 @@ WITH unscoped_memberships AS MATERIALIZED (
          WHERE candidate.tenant_id = sqlc.arg(tenant_id)::text
            AND candidate.room_id = scope.room_id
            AND candidate.message_kind IN ('conversation', 'agent_runtime', 'task_terminal_notice')
+           AND NOT EXISTS (
+               SELECT 1 FROM agent_runtime_inputs withdrawn
+               WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=candidate.id
+                 AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+           )
            AND sqlc.arg(cursor_id)::text <> ''
            AND (candidate.created_at, candidate.id) < (sqlc.arg(cursor_time)::timestamptz, sqlc.arg(cursor_id)::text)
          ORDER BY candidate.created_at DESC, candidate.id DESC

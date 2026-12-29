@@ -211,6 +211,7 @@ export function useAgentRuntimeUpdatedAtByActorId(
 export function useRoomConversation({
   client,
   composition,
+  onQuoteExpired,
   currentActorId,
   directPeerAgentId,
   documentsQueryKey,
@@ -226,6 +227,7 @@ export function useRoomConversation({
 }: {
   client: TeamHubClient;
   composition: RoomMessageSender;
+  onQuoteExpired?: (id: string, body?: string) => void;
   currentActorId?: string;
   /** Streaming shows only this Agent: the peer of a Direct Room. */
   directPeerAgentId?: string;
@@ -260,6 +262,8 @@ export function useRoomConversation({
     tenantId,
   });
   const delivery = useRoomMessageDelivery({
+    client,
+    onQuoteExpired,
     composition,
     documentsQueryKey,
     messagesQueryKey,

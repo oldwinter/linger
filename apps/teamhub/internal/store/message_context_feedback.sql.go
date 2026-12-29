@@ -20,13 +20,20 @@ SELECT message.id AS context_message_id,message.body,message.segments,message.cr
 FROM messages message
 JOIN actors author
   ON author.id=message.author_actor_id AND author.tenant_id=message.tenant_id
-WHERE message.room_id=$1::text
-  AND message.id=ANY($2::text[])
-  AND message.message_kind<>'room_notice'
-ORDER BY array_position($2::text[],message.id)
+WHERE message.tenant_id=$1::text
+  AND message.room_id=$2::text
+  AND message.id=ANY($3::text[])
+  AND message.message_kind NOT IN ('room_notice','agent_runtime','task_terminal_notice')
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=message.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+  )
+ORDER BY array_position($3::text[],message.id)
 `
 
 type ListMessageContextsForCreateParams struct {
+	TenantID          string   `json:"tenant_id"`
 	RoomID            string   `json:"room_id"`
 	ContextMessageIds []string `json:"context_message_ids"`
 }
@@ -46,7 +53,7 @@ type ListMessageContextsForCreateRow struct {
 }
 
 func (q *Queries) ListMessageContextsForCreate(ctx context.Context, arg ListMessageContextsForCreateParams) ([]ListMessageContextsForCreateRow, error) {
-	rows, err := q.db.Query(ctx, listMessageContextsForCreate, arg.RoomID, arg.ContextMessageIds)
+	rows, err := q.db.Query(ctx, listMessageContextsForCreate, arg.TenantID, arg.RoomID, arg.ContextMessageIds)
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +101,12 @@ JOIN messages source
 JOIN actors author
   ON author.id=source.author_actor_id AND author.tenant_id=source.tenant_id
 WHERE message.id=ANY($1::text[])
+  AND source.message_kind NOT IN ('room_notice','agent_runtime','task_terminal_notice')
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_runtime_inputs withdrawn
+      WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=source.id
+        AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+  )
 ORDER BY array_position($1::text[],message.id),context.ordinality
 `
 
@@ -147,4 +160,83 @@ func (q *Queries) ListMessageContextsForMessages(ctx context.Context, messageIds
 		return nil, err
 	}
 	return items, nil
+}
+
+const removeWithdrawnMessageReferences = `-- name: RemoveWithdrawnMessageReferences :exec
+WITH affected AS (
+    UPDATE messages m
+    SET context_message_ids=array_remove(m.context_message_ids, $1::text),
+        reply_to_message_id=nullif(m.reply_to_message_id, $1::text)
+    WHERE m.tenant_id=$2::text AND m.room_id=$3::text
+      AND ($1::text=ANY(m.context_message_ids) OR m.reply_to_message_id=$1::text)
+    RETURNING m.id
+), events AS (
+    UPDATE room_events e
+    SET payload=jsonb_set(e.payload,'{message}',
+        ((e.payload->'message') - 'context_messages' - 'reply_to_message_id')
+        || CASE WHEN e.payload#>>'{message,reply_to_message_id}'<>$1::text
+                THEN jsonb_build_object('reply_to_message_id', e.payload#>>'{message,reply_to_message_id}') ELSE '{}'::jsonb END
+        || coalesce((SELECT jsonb_build_object('context_messages',jsonb_agg(item.value ORDER BY item.ord))
+            FROM jsonb_array_elements(e.payload#>'{message,context_messages}') WITH ORDINALITY item(value,ord)
+            WHERE item.value->>'message_id'<>$1::text HAVING count(*)>0),'{}'::jsonb))
+    WHERE e.event_type='message.created' AND e.room_id=$3::text
+      AND e.tenant_id=$2::text AND e.resource_id IN (SELECT id FROM affected)
+), uploads AS (
+    -- Only the upload events created in the same transaction as this
+    -- Message belong to it. Existing documents referenced by it stay live.
+    UPDATE room_events e SET payload='{"kind":"message.hidden"}'::jsonb
+    FROM messages m
+    WHERE m.id=$1::text AND m.room_id=$3::text AND m.tenant_id=$2::text
+      AND e.room_id=m.room_id AND e.tenant_id=m.tenant_id AND e.actor_id=m.author_actor_id
+      AND e.event_type='document.created' AND e.occurred_at=m.created_at
+      AND m.attachments @> jsonb_build_array(jsonb_build_object('document_id',e.resource_id))
+), revised AS (
+    SELECT i.context_key,i.input_id,jsonb_set(i.payload,'{acceptedNotification,messages,0,contextMessageIds}',
+        (i.payload#>'{acceptedNotification,messages,0,contextMessageIds}') - $1::text) AS body
+    FROM agent_runtime_inputs i
+    WHERE i.source_kind='inbox' AND i.source_message_id IN (SELECT id FROM affected)
+      AND i.payload#>'{acceptedNotification,messages,0,contextMessageIds}' ? $1::text
+)
+UPDATE agent_runtime_inputs i SET payload=revised.body,
+       payload_hash=sha256(convert_to(revised.body::text,'UTF8')),updated_at=clock_timestamp()
+FROM revised WHERE i.context_key=revised.context_key AND i.input_id=revised.input_id
+`
+
+type RemoveWithdrawnMessageReferencesParams struct {
+	MessageID string `json:"message_id"`
+	TenantID  string `json:"tenant_id"`
+	RoomID    string `json:"room_id"`
+}
+
+// Serialized with new Messages by the delivery Room lock. Frozen Inbox
+// notifications carry only context IDs. Event replay also has inline previews.
+func (q *Queries) RemoveWithdrawnMessageReferences(ctx context.Context, arg RemoveWithdrawnMessageReferencesParams) error {
+	_, err := q.db.Exec(ctx, removeWithdrawnMessageReferences, arg.MessageID, arg.TenantID, arg.RoomID)
+	return err
+}
+
+const visibleReplyTarget = `-- name: VisibleReplyTarget :one
+SELECT EXISTS (
+    SELECT 1 FROM messages m
+    WHERE m.id=$1::text AND m.room_id=$2::text
+      AND m.tenant_id=$3::text AND m.message_kind<>'room_notice'
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runtime_inputs withdrawn
+          WHERE withdrawn.source_kind='inbox' AND withdrawn.source_message_id=m.id
+            AND withdrawn.selection_result @> '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb
+      )
+)::boolean
+`
+
+type VisibleReplyTargetParams struct {
+	MessageID string `json:"message_id"`
+	RoomID    string `json:"room_id"`
+	TenantID  string `json:"tenant_id"`
+}
+
+func (q *Queries) VisibleReplyTarget(ctx context.Context, arg VisibleReplyTargetParams) (bool, error) {
+	row := q.db.QueryRow(ctx, visibleReplyTarget, arg.MessageID, arg.RoomID, arg.TenantID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
 }

@@ -191,8 +191,24 @@ export function useRoomMessageInteractions(input: {
                 });
             }
           : undefined,
-      stageQuoteReply: (reply: StagedQuoteReply) =>
-        composerRef.current?.stageQuoteReply(reply),
+      stageQuoteReply: (reply: StagedQuoteReply) => {
+        if (!composerRef.current || activeScope.current !== scopeKey) return;
+        composerRef.current.stageQuoteReply(reply);
+        if (draftScope && reply.sourceMessageId) {
+          const draft = readRoomComposerDraft(draftScope);
+          if (draft.blockQuote?.messageId === reply.sourceMessageId) return;
+          writeRoomComposerDraft(draftScope, {
+            ...draft,
+            body: draft.body.startsWith(reply.quote + "\n")
+              ? draft.body
+              : reply.quote + "\n\n" + draft.body,
+            inlineQuote: {
+              messageId: reply.sourceMessageId,
+              text: reply.quote,
+            },
+          });
+        }
+      },
     };
   }, [
     canCompose,

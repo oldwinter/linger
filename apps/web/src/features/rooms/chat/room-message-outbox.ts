@@ -1,3 +1,8 @@
+import {
+  cleanIntent,
+  intentQuoteIds,
+  type InlineQuote,
+} from "./retracted-quote-lingerx/quotes";
 import type { Audience } from "../privacy-hold-lingerx/membership";
 import type {
   TeamHubMessageDeliveryMode,
@@ -27,6 +32,7 @@ export interface RoomMessageOutboxScope {
 }
 
 export type PersistedRoomMessageIntent = PendingRoomMessage & {
+  inlineQuotes?: InlineQuote[];
   expectedMembership?: Audience;
   reviewRequired?: boolean;
   /** Random lock name shared only by tabs handling this intent. */
@@ -79,6 +85,7 @@ export function roomMessageReceipt(
 type Guard = PendingRoomMessage["status"] | PersistedRoomMessageIntent;
 
 export interface RoomMessageOutbox {
+  expireQuote?(scope: RoomMessageOutboxScope, id: string): Promise<void>;
   clearAccount(accountId: string): Promise<void>;
   list(scope: RoomMessageOutboxScope): Promise<PersistedRoomMessageIntent[]>;
   get?(
@@ -130,6 +137,11 @@ function checkIntent(
 export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
   const intents = new Map<string, PersistedRoomMessageIntent>();
   return {
+    async expireQuote(scope, id) {
+      for (const [key, item] of intents)
+        if (sameScope(scope, item.scope))
+          intents.set(key, cleanIntent(item, new Set([id])));
+    },
     async clearAccount(accountId) {
       for (const [key, intent] of intents) {
         if (intent.scope.accountId === accountId) intents.delete(key);
@@ -156,7 +168,14 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
         );
       intents.set(
         intentKey(intent.scope, intent.clientId),
-        cloneIntent(intent),
+        cloneIntent(
+          guard
+            ? retainRemovals(
+                intent,
+                intents.get(intentKey(intent.scope, intent.clientId))!,
+              )
+            : intent,
+        ),
       );
     },
     async remove(scope, clientId, expected, takeDraft) {
@@ -166,6 +185,19 @@ export function createMemoryRoomMessageOutbox(): RoomMessageOutbox {
       intents.delete(intentKey(scope, clientId));
     },
   };
+}
+
+// A delayed upload callback or failed POST must not restore a quote
+// that another tab removed from this immutable intent.
+function retainRemovals(
+  intent: PersistedRoomMessageIntent,
+  saved: PersistedRoomMessageIntent,
+) {
+  const allowed = new Set(intentQuoteIds(saved));
+  return cleanIntent(
+    intent,
+    new Set(intentQuoteIds(intent).filter((id) => !allowed.has(id))),
+  );
 }
 
 export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
@@ -182,6 +214,33 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
     // Restricted browser contexts can deny the channel but allow IndexedDB.
   }
   return {
+    async expireQuote(scope, id) {
+      const tx = await transaction("readwrite");
+      let changed = false;
+      await new Promise<void>((resolve, reject) => {
+        const cursor = tx
+          .objectStore(intentStore)
+          .index(accountIndex)
+          .openCursor(IDBKeyRange.only(scope.accountId));
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (!row) return;
+          const item = row.value as StoredIntent;
+          if (sameScope(scope, item.scope)) {
+            const clean = cleanIntent(item, new Set([id]));
+            if (clean !== item) {
+              row.update(clean);
+              changed = true;
+            }
+          }
+          row.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onabort = () =>
+          reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+      });
+      if (changed) changes?.postMessage(null);
+    },
     onRemoval(listener) {
       changes?.addEventListener("message", listener);
       return () => changes?.removeEventListener("message", listener);
@@ -251,7 +310,10 @@ export function createBrowserRoomMessageOutbox(): RoomMessageOutbox {
               saved.deliveryLease?.owner !== intent.deliveryLease?.owner
             )
               throw new StaleRoomMessageIntent();
-            write(store);
+            store.put({
+              ...retainRemovals(intent, saved),
+              key,
+            } satisfies StoredIntent);
           },
         );
       } else {

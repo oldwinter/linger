@@ -108,6 +108,8 @@ import { ActiveGoalBar } from "./runtime-slash-lingerx/active-goal-bar";
 import { RuntimeSlashNoticeBanner } from "./runtime-slash-lingerx/runtime-slash-notice-banner";
 import { useActiveGoalState } from "./runtime-slash-lingerx/use-active-goal-state";
 import { useRoomRuntimeSlashCommands } from "./runtime-slash-lingerx/use-room-runtime-slash-commands";
+import { draftQuoteIds } from "./retracted-quote-lingerx/quotes";
+import { QuoteExpiredNotice } from "./retracted-quote-lingerx/notice";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
 
@@ -421,6 +423,7 @@ export function RoomChatComposerSection({
     [currentActorId, members.items],
   );
   const queuedMessages = useRoomQueuedMessages({
+    draftScope,
     client,
     enabled:
       room.participation !== "left" && !room.archived_at && !room.channel,
@@ -1077,8 +1080,16 @@ export function RoomChatComposerSection({
   const deliverConfirmedComposition = useCallback(
     (composition: MessageComposition, bypassLocalQueueRouting?: boolean) => {
       if (bypassLocalQueueRouting) return commitSend(composition);
+      // The text-only local queue cannot carry quote provenance. Use
+      // the durable outbox and TeamHub queue for referenced messages.
       const route = resolveQueuedSubmissionRoute(
-        composition,
+        {
+          ...composition,
+          hasQuote: Boolean(
+            composition.contextMessages?.length ||
+            draftQuoteIds(readRoomComposerDraft(draftScope)).length,
+          ),
+        },
         hasLocalQueueItems || hasStoredLocalQueue(localQueueScope, false),
       );
       if (route === "direct_send") return commitSend(composition);
@@ -1114,6 +1125,7 @@ export function RoomChatComposerSection({
       agentStreaming.runStatuses,
       agentWorking,
       commitSend,
+      draftScope,
       directAgentPeer?.id,
       hasLocalQueueItems,
       localQueueScope,
@@ -1758,6 +1770,9 @@ export function RoomChatComposerSection({
             onDismiss={runtimeSlash.dismissNotice}
           />
         ) : null}
+        {delivery.quoteExpired && (
+          <QuoteExpiredNotice onDismiss={delivery.dismissQuoteNotice} />
+        )}
         <MessageComposer
           admittableAgentIds={admittableAgentIds}
           agentPeek={agentPeek}
@@ -1776,6 +1791,7 @@ export function RoomChatComposerSection({
             interactions.stageBlockQuote && !room.side_chat_of_room_id
               ? {
                   initial: initialDraft.blockQuote,
+                  expiredId: delivery.expiredQuoteId,
                   messages: orderedMessages,
                   onChange: (blockQuote) => {
                     setHasBlockQuote(Boolean(blockQuote));
@@ -1825,6 +1841,7 @@ export function RoomChatComposerSection({
             writeRoomComposerDraft(draftScope, {
               ...draft,
               // Reply context and material selection own their own fields.
+              inlineQuote: stored.inlineQuote,
               blockQuote: stored.blockQuote,
               contextMessages: stored.contextMessages,
               voiceMaterials: stored.voiceMaterials,
