@@ -19,8 +19,10 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
 } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -50,6 +52,9 @@ const LazyMediaAnnotationStudio = lazy(async () => ({
 }));
 
 const ZOOM_STEPS = [1, 1.5, 2, 3] as const;
+const DOWNLOAD_GESTURE_COOLDOWN_MS = 400;
+const HIDE_GESTURE_COOLDOWN_MS = 400;
+const RESTORE_GESTURE_COOLDOWN_MS = 400;
 
 function formatLightboxTimestamp(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -77,10 +82,14 @@ export interface GalleryLightboxProps {
     payload: AnnotationSubmitPayload,
   ) => AnnotationSubmitResult;
   readonly onClose: () => void;
-  readonly onHideItem: (item: TeamHubLibraryGalleryItem) => void;
+  readonly onHideItem: (
+    item: TeamHubLibraryGalleryItem,
+  ) => Promise<void> | void;
   readonly onJumpToConversation: (item: TeamHubLibraryGalleryItem) => void;
-  readonly onLoadMore: () => void;
-  readonly onRestoreItem?: (item: TeamHubLibraryGalleryItem) => void;
+  readonly onLoadMore: (trigger?: unknown) => void;
+  readonly onRestoreItem?: (
+    item: TeamHubLibraryGalleryItem,
+  ) => Promise<void> | void;
   readonly onSelectIndex: (index: number) => void;
   readonly revocationEpoch: number;
   readonly totalCount: number;
@@ -114,22 +123,70 @@ export function GalleryLightbox({
   const [annotatingSessionId, setAnnotatingSessionId] = useState<number | null>(
     null,
   );
-  const [downloading, setDownloading] = useState(false);
+  const [downloadingVersionIds, setDownloadingVersionIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set<string>());
+  const [hideInFlight, setHideInFlight] = useState(false);
+  const [hideCooldownActive, setHideCooldownActive] = useState(false);
+  const [restoringVersionIds, setRestoringVersionIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set<string>());
+  const [restoreCooldownActive, setRestoreCooldownActive] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<{
     readonly status: "copied" | "failed";
     readonly versionId: string;
   } | null>(null);
   const copyFeedbackTimerRef = useRef<number | null>(null);
+  const downloadInFlightVersionIdsRef = useRef<Set<string>>(new Set());
+  const downloadCooldownTimersRef = useRef<Map<string, number>>(new Map());
+  const copyInFlightVersionIdsRef = useRef<Set<string>>(new Set());
+  const hideInFlightRef = useRef(false);
+  const hideCooldownUntilRef = useRef(0);
+  const hideCooldownTimerRef = useRef<number | null>(null);
+  const restoreInFlightVersionIdsRef = useRef<Set<string>>(new Set());
+  const restoreCooldownUntilRef = useRef(0);
+  const restoreCooldownTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  const activeVersionId = item?.document_version_id ?? null;
+  const activeVersionIdRef = useRef<string | null>(activeVersionId);
+
+  useLayoutEffect(() => {
+    activeVersionIdRef.current = activeVersionId;
+  }, [activeVersionId]);
 
   useEffect(() => {
+    mountedRef.current = true;
+    const downloadInFlight = downloadInFlightVersionIdsRef.current;
+    const downloadCooldowns = downloadCooldownTimersRef.current;
+    const copyInFlight = copyInFlightVersionIdsRef.current;
+    const restoreInFlight = restoreInFlightVersionIdsRef.current;
     return () => {
+      mountedRef.current = false;
+      activeVersionIdRef.current = null;
+      downloadInFlight.clear();
+      for (const timer of downloadCooldowns.values()) {
+        window.clearTimeout(timer);
+      }
+      downloadCooldowns.clear();
+      copyInFlight.clear();
+      hideInFlightRef.current = false;
+      hideCooldownUntilRef.current = 0;
+      if (hideCooldownTimerRef.current !== null) {
+        window.clearTimeout(hideCooldownTimerRef.current);
+        hideCooldownTimerRef.current = null;
+      }
+      restoreInFlight.clear();
+      restoreCooldownUntilRef.current = 0;
+      if (restoreCooldownTimerRef.current !== null) {
+        window.clearTimeout(restoreCooldownTimerRef.current);
+        restoreCooldownTimerRef.current = null;
+      }
       if (copyFeedbackTimerRef.current !== null) {
         window.clearTimeout(copyFeedbackTimerRef.current);
       }
     };
   }, []);
-
-  const activeVersionId = item?.document_version_id ?? null;
   const zoomMode =
     zoomState.versionId === activeVersionId ? zoomState.mode : "fit";
   const zoomScale =
@@ -165,7 +222,7 @@ export function GalleryLightbox({
     if (activeIndex < items.length - 1) {
       onSelectIndex(activeIndex + 1);
     } else if (hasMore) {
-      onLoadMore();
+      onLoadMore(true);
     }
   }, [activeIndex, hasMore, items.length, onLoadMore, onSelectIndex]);
 
@@ -244,63 +301,216 @@ export function GalleryLightbox({
 
   if (!item) return null;
 
+  const downloading =
+    activeVersionId !== null && downloadingVersionIds.has(activeVersionId);
+
   async function handleDownload() {
-    if (!item || downloading) return;
-    setDownloading(true);
+    if (!item) return;
+    const targetVersionId = item.document_version_id;
+    const targetFilename = item.filename;
+    if (
+      downloadInFlightVersionIdsRef.current.has(targetVersionId) ||
+      downloadCooldownTimersRef.current.has(targetVersionId)
+    ) {
+      return;
+    }
+    downloadInFlightVersionIdsRef.current.add(targetVersionId);
+    const cooldownTimer = window.setTimeout(() => {
+      downloadCooldownTimersRef.current.delete(targetVersionId);
+    }, DOWNLOAD_GESTURE_COOLDOWN_MS);
+    downloadCooldownTimersRef.current.set(targetVersionId, cooldownTimer);
+    setDownloadingVersionIds((current) => {
+      const next = new Set(current);
+      next.add(targetVersionId);
+      return next;
+    });
     try {
-      const blob =
-        image.blob ??
-        (
-          await client.downloadDocumentVersion(item.document_version_id, {
-            expectedSizeBytes: item.size_bytes,
-          })
-        ).blob;
-      triggerArtifactDownload(blob, item.filename);
+      if (image.blob) {
+        triggerArtifactDownload(image.blob, targetFilename);
+        return;
+      }
+      const downloaded = await client.downloadDocumentVersion(targetVersionId, {
+        expectedSizeBytes: item.size_bytes,
+      });
+      if (
+        !mountedRef.current ||
+        activeVersionIdRef.current !== targetVersionId
+      ) {
+        return;
+      }
+      triggerArtifactDownload(downloaded.blob, targetFilename);
     } catch {
-      showToast({ message: t(m.downloadFailedToast), tone: "danger" });
+      const activeTimer =
+        downloadCooldownTimersRef.current.get(targetVersionId);
+      if (activeTimer !== undefined) {
+        window.clearTimeout(activeTimer);
+        downloadCooldownTimersRef.current.delete(targetVersionId);
+      }
+      if (
+        mountedRef.current &&
+        activeVersionIdRef.current === targetVersionId
+      ) {
+        showToast({ message: t(m.downloadFailedToast), tone: "danger" });
+      }
     } finally {
-      setDownloading(false);
+      downloadInFlightVersionIdsRef.current.delete(targetVersionId);
+      setDownloadingVersionIds((current) => {
+        if (!current.has(targetVersionId)) return current;
+        const next = new Set(current);
+        next.delete(targetVersionId);
+        return next;
+      });
     }
   }
 
   function handleCopy() {
     if (!item) return;
     const targetVersionId = item.document_version_id;
+    if (copyInFlightVersionIdsRef.current.has(targetVersionId)) return;
+    copyInFlightVersionIdsRef.current.add(targetVersionId);
     // Start clipboard.write synchronously inside the click handler (before any
     // await) so Safari/WebKit preserves user gesture activation while transcoding.
-    const sourceBlobPromise = image.blob
-      ? Promise.resolve(image.blob)
-      : client
-          .downloadDocumentVersion(targetVersionId, {
-            expectedSizeBytes: item.size_bytes,
-          })
-          .then((result) => result.blob);
+    try {
+      const sourceBlobPromise = image.blob
+        ? Promise.resolve(image.blob)
+        : client
+            .downloadDocumentVersion(targetVersionId, {
+              expectedSizeBytes: item.size_bytes,
+            })
+            .then((result) => result.blob);
 
-    const scheduleFeedbackReset = () => {
-      if (copyFeedbackTimerRef.current !== null) {
-        window.clearTimeout(copyFeedbackTimerRef.current);
-      }
-      copyFeedbackTimerRef.current = window.setTimeout(() => {
-        copyFeedbackTimerRef.current = null;
-        setCopyFeedback((current) =>
-          current?.versionId === targetVersionId ? null : current,
-        );
-      }, 3_000);
-    };
+      const scheduleFeedbackReset = () => {
+        if (copyFeedbackTimerRef.current !== null) {
+          window.clearTimeout(copyFeedbackTimerRef.current);
+        }
+        copyFeedbackTimerRef.current = window.setTimeout(() => {
+          copyFeedbackTimerRef.current = null;
+          if (mountedRef.current) {
+            setCopyFeedback((current) =>
+              current?.versionId === targetVersionId ? null : current,
+            );
+          }
+        }, 3_000);
+      };
 
-    void copyImageBlobToClipboard(sourceBlobPromise).then(
-      () => {
-        setCopyFeedback({ status: "copied", versionId: targetVersionId });
-        scheduleFeedbackReset();
-        showToast({ message: t(m.copiedImageToast), tone: "success" });
-      },
-      () => {
+      void copyImageBlobToClipboard(sourceBlobPromise)
+        .then(
+          () => {
+            if (
+              !mountedRef.current ||
+              activeVersionIdRef.current !== targetVersionId
+            ) {
+              return;
+            }
+            setCopyFeedback({ status: "copied", versionId: targetVersionId });
+            scheduleFeedbackReset();
+            showToast({ message: t(m.copiedImageToast), tone: "success" });
+          },
+          () => {
+            if (
+              !mountedRef.current ||
+              activeVersionIdRef.current !== targetVersionId
+            ) {
+              return;
+            }
+            setCopyFeedback({ status: "failed", versionId: targetVersionId });
+            scheduleFeedbackReset();
+            showToast({ message: t(m.copyImageFailedToast), tone: "danger" });
+          },
+        )
+        .finally(() => {
+          copyInFlightVersionIdsRef.current.delete(targetVersionId);
+        });
+    } catch {
+      copyInFlightVersionIdsRef.current.delete(targetVersionId);
+      if (
+        mountedRef.current &&
+        activeVersionIdRef.current === targetVersionId
+      ) {
         setCopyFeedback({ status: "failed", versionId: targetVersionId });
-        scheduleFeedbackReset();
         showToast({ message: t(m.copyImageFailedToast), tone: "danger" });
-      },
-    );
+      }
+    }
   }
+
+  async function handleLightboxHide(
+    event?: ReactMouseEvent<HTMLButtonElement>,
+  ) {
+    if (
+      !item ||
+      hideInFlightRef.current ||
+      Date.now() < hideCooldownUntilRef.current ||
+      (event !== undefined && event.detail >= 2)
+    ) {
+      return;
+    }
+    hideInFlightRef.current = true;
+    hideCooldownUntilRef.current = Date.now() + HIDE_GESTURE_COOLDOWN_MS;
+    setHideInFlight(true);
+    setHideCooldownActive(true);
+    if (hideCooldownTimerRef.current !== null) {
+      window.clearTimeout(hideCooldownTimerRef.current);
+    }
+    hideCooldownTimerRef.current = window.setTimeout(() => {
+      hideCooldownTimerRef.current = null;
+      setHideCooldownActive(false);
+    }, HIDE_GESTURE_COOLDOWN_MS);
+    try {
+      await onHideItem(item);
+    } finally {
+      hideInFlightRef.current = false;
+      setHideInFlight(false);
+    }
+  }
+
+  async function handleLightboxRestore(
+    event?: ReactMouseEvent<HTMLButtonElement>,
+  ) {
+    if (!item || !onRestoreItem) return;
+    const targetVersionId = item.document_version_id;
+    if (
+      restoreInFlightVersionIdsRef.current.has(targetVersionId) ||
+      Date.now() < restoreCooldownUntilRef.current ||
+      (event !== undefined && event.detail >= 2)
+    ) {
+      return;
+    }
+    restoreInFlightVersionIdsRef.current.add(targetVersionId);
+    restoreCooldownUntilRef.current = Date.now() + RESTORE_GESTURE_COOLDOWN_MS;
+    setRestoringVersionIds((current) => {
+      const next = new Set(current);
+      next.add(targetVersionId);
+      return next;
+    });
+    setRestoreCooldownActive(true);
+    if (restoreCooldownTimerRef.current !== null) {
+      window.clearTimeout(restoreCooldownTimerRef.current);
+    }
+    restoreCooldownTimerRef.current = window.setTimeout(() => {
+      restoreCooldownTimerRef.current = null;
+      if (mountedRef.current) {
+        setRestoreCooldownActive(false);
+      }
+    }, RESTORE_GESTURE_COOLDOWN_MS);
+    try {
+      await onRestoreItem(item);
+    } finally {
+      restoreInFlightVersionIdsRef.current.delete(targetVersionId);
+      if (mountedRef.current) {
+        setRestoringVersionIds((current) => {
+          if (!current.has(targetVersionId)) return current;
+          const next = new Set(current);
+          next.delete(targetVersionId);
+          return next;
+        });
+      }
+    }
+  }
+
+  const hiding = hideInFlight || hideCooldownActive;
+  const restoring =
+    (activeVersionId !== null && restoringVersionIds.has(activeVersionId)) ||
+    restoreCooldownActive;
 
   const activeCopyStatus =
     copyFeedback?.versionId === activeVersionId ? copyFeedback.status : null;
@@ -572,7 +782,8 @@ export function GalleryLightbox({
                 })}
                 className="!border-white/15 !bg-white/15 !text-white hover:!bg-white/25"
                 data-testid="gallery-lightbox-restore"
-                onClick={() => onRestoreItem(item)}
+                disabled={restoring}
+                onClick={(event) => void handleLightboxRestore(event)}
                 size="compact"
                 tone="ghost"
                 type="button"
@@ -588,7 +799,8 @@ export function GalleryLightbox({
                 className="!border-red-400/30 !bg-red-500/20 !text-red-100 hover:!bg-red-500/35"
                 data-testid="gallery-lightbox-hide"
                 data-voice-risk="never"
-                onClick={() => onHideItem(item)}
+                disabled={hiding}
+                onClick={(event) => void handleLightboxHide(event)}
                 size="compact"
                 title={t(m.removeFromGalleryHint)}
                 tone="ghost"
