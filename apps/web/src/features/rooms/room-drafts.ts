@@ -380,7 +380,9 @@ export function resolveQueuedSubmissionRoute(
     readonly voiceLiveTurn?: unknown;
   },
   hasPendingLocalQueue: boolean,
+  memoryOnly = false,
 ): "local_queue" | "block_mixed" | "direct_send" {
+  if (memoryOnly) return "direct_send";
   if (composition.deliveryMode === "steer") return "direct_send";
   const textOnly =
     !composition.targetComputerId &&

@@ -3,7 +3,7 @@ import {
   LaptopIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -72,6 +72,25 @@ export function useComputerTarget({
   const copy = computerCopy(language);
   const [open, setOpen] = useState(false);
   const [review, setReview] = useState(false);
+  const scopeKey = useMemo(
+    () =>
+      [
+        scope.accountId,
+        scope.tenantId,
+        scope.roomId,
+        scope.threadId ?? "",
+      ].join(":"),
+    [scope.accountId, scope.roomId, scope.tenantId, scope.threadId],
+  );
+  useEffect(() => {
+    setOpen(false);
+    setReview(false);
+  }, [scopeKey]);
+  const hasBindings = useSyncExternalStore(
+    subscribeRoomComposerDrafts,
+    () => hasComputerBindings(readRoomComposerDraft(scope), hasFiles),
+    () => false,
+  );
   const selected = computers?.find((item) => item.computer_id === id);
   const problem = !id
     ? undefined
@@ -84,8 +103,7 @@ export function useComputerTarget({
           : directComputerId && directComputerId !== id
             ? copy.mismatch
             : undefined;
-  const showReview =
-    review && hasComputerBindings(readRoomComposerDraft(scope), hasFiles);
+  const showReview = Boolean(id) && review && hasBindings;
   function choose(next?: string) {
     const draft = readRoomComposerDraft(scope);
     if (next === draft.targetComputerId) return;

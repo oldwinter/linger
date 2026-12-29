@@ -3,8 +3,30 @@ import { Icon } from "@/components/ui/icon";
 import { useTranslation } from "@/i18n/use-translation";
 import { computerCopy } from "./computer-copy";
 
-export function ComputerLabel({ id }: { id: string }) {
+export function computerLabelText(
+  id: string,
+  displayName: string | undefined,
+  computerWord: string,
+  shortId = id.slice(-8),
+) {
+  return displayName
+    ? `${displayName} · ${shortId}`
+    : `${computerWord} · ${id}`;
+}
+
+export function ComputerLabel({
+  id,
+  displayName,
+}: {
+  id: string;
+  displayName?: string;
+}) {
   const { language } = useTranslation();
+  const label = computerLabelText(
+    id,
+    displayName,
+    computerCopy(language).computer,
+  );
   return (
     <span
       data-message-computer={id}
@@ -12,9 +34,7 @@ export function ComputerLabel({ id }: { id: string }) {
       title={id}
     >
       <Icon icon={LaptopIcon} size={12} />
-      <span className="break-all">
-        {computerCopy(language).computer} · {id}
-      </span>
+      <span className="break-all">{label}</span>
     </span>
   );
 }

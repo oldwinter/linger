@@ -4,7 +4,6 @@ import {
 } from "./target-computer/computer-target";
 import { usePrivacyHold } from "../privacy-hold-lingerx/use-privacy-hold";
 import { OutboxReview } from "../privacy-hold-lingerx/outbox-review";
-import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
   Suspense,
@@ -19,8 +18,6 @@ import {
   type ComponentProps,
 } from "react";
 import { Link } from "react-router";
-
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 
 import {
   evaluateAirlockAutoResumeGate,
@@ -115,6 +112,13 @@ import { useRoomRuntimeSlashCommands } from "./runtime-slash-lingerx/use-room-ru
 import { draftQuoteIds } from "./retracted-quote-lingerx/quotes";
 import { QuoteExpiredNotice } from "./retracted-quote-lingerx/notice";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
+import { useRoomLocalComputersQuery } from "./use-room-local-computers-query";
+import {
+  highRiskSendBlockMessage,
+  highRiskSendErrorMessage,
+  shouldMountModelRecoverySlot,
+  useHighRiskSendNotice,
+} from "./high-risk-send-notice";
 import { RoomExecutionDock } from "./message-timeline";
 
 const LazyRoomArchivedBanner = lazy(async () => ({
@@ -479,11 +483,8 @@ export function RoomChatComposerSection({
     directAgentPeer?.id,
   );
   const latestRoomRun = agentStreaming.runStatuses.at(-1);
-  const shouldMountModelRecoverySlot =
-    hasLocalQueueItems ||
-    hasStoredLocalQueue(localQueueScope) ||
-    currentRunFailed ||
-    (latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
+  // prettier-ignore
+  const shouldMountRecovery = shouldMountModelRecoverySlot(draftScope.memoryOnly, hasLocalQueueItems, !draftScope.memoryOnly && hasStoredLocalQueue(localQueueScope), currentRunFailed, latestRoomRun?.status === "aborted" && !latestRoomRun.replied);
   const peekSuppressedWithQueue =
     peekSuppressed ||
     queuedMessages.visibleItems.length > 0 ||
@@ -561,12 +562,14 @@ export function RoomChatComposerSection({
     [agentDirectory.data?.items],
   );
   const targetComputerId = useDraftComputer(draftScope);
-  const localComputers = useQuery({
-    ...localComputersQueryOptions(client, tenantId),
-    ...(targetComputerId ? { refetchInterval: 3000 } : {}),
-    enabled: members.items.some((member) => member.actor.kind === "agent"),
-    retry: false,
-  });
+  const localComputers = useRoomLocalComputersQuery(
+    client,
+    tenantId,
+    targetComputerId,
+    room.direct_peer?.kind,
+    members.items,
+    mentionOptions,
+  );
   const hasAgentMembers = shouldWarnNoAgentMention({
     agentDirectoryReady: agentDirectory.isSuccess,
     direct: room.kind === "direct",
@@ -826,6 +829,7 @@ export function RoomChatComposerSection({
     readonly channel: PrivacyChannelStatus;
     readonly clearComposerDraft?: boolean;
   } | null>(null);
+  const highRiskSend = useHighRiskSendNotice();
   useEffect(() => {
     setPendingHighRiskSend(null);
   }, [localQueueScopeKey]);
@@ -1096,7 +1100,9 @@ export function RoomChatComposerSection({
             draftQuoteIds(readRoomComposerDraft(draftScope)).length,
           ),
         },
-        hasLocalQueueItems || hasStoredLocalQueue(localQueueScope, false),
+        !draftScope.memoryOnly &&
+          (hasLocalQueueItems || hasStoredLocalQueue(localQueueScope, false)),
+        draftScope.memoryOnly,
       );
       if (route === "direct_send") return commitSend(composition);
       if (route === "block_mixed") {
@@ -1200,6 +1206,16 @@ export function RoomChatComposerSection({
       setPendingHighRiskSend(null);
       return;
     }
+    const blockedMessage = highRiskSendBlockMessage(
+      computer.blocked,
+      targetComputerId,
+      pending.composition.targetComputerId,
+    );
+    if (blockedMessage) {
+      setPendingHighRiskSend(null);
+      highRiskSend.setMessage(blockedMessage);
+      return;
+    }
     setPendingHighRiskSend(null);
     if (pending.confirmStillValid && !pending.confirmStillValid()) return;
     try {
@@ -1212,8 +1228,8 @@ export function RoomChatComposerSection({
       if (pending.clearComposerDraft === true && result !== false) {
         interactions.composerRef.current?.clearDraft();
       }
-    } catch {
-      // Preserve composer draft when confirmed delivery or persistence fails.
+    } catch (error) {
+      highRiskSend.setMessage(highRiskSendErrorMessage(error));
     }
   };
 
@@ -1622,7 +1638,7 @@ export function RoomChatComposerSection({
           pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
           showTargetAgents={room.kind !== "direct"}
         />
-        {shouldMountModelRecoverySlot ? (
+        {shouldMountRecovery ? (
           <Suspense fallback={null}>
             <ModelRecoveryComposerSlot
               actions={actions}
@@ -1785,6 +1801,7 @@ export function RoomChatComposerSection({
           privacy={privacy}
           delivery={delivery}
           composer={interactions.composerRef}
+          draftScope={draftScope}
         />
         {privacy.banner}
         {canComposeInRoom ? recoveredEditBanner : null}
@@ -1799,6 +1816,7 @@ export function RoomChatComposerSection({
           <QuoteExpiredNotice onDismiss={delivery.dismissQuoteNotice} />
         )}
         {computer.notice}
+        {highRiskSend.notice}
         <MessageComposer
           admittableAgentIds={admittableAgentIds}
           agentPeek={agentPeek}

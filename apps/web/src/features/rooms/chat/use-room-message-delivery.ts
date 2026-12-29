@@ -52,6 +52,10 @@ import { rememberOwnSend } from "./recent-own-sends";
 import type { RoomMessageSender } from "./room-message-sender";
 import { isVoiceTurnIdempotencyKey } from "./voice-mode/voice-turn-key";
 import { roomDiagnostic } from "@/lib/room-diagnostics";
+import {
+  invalidateTargetComputerQueries,
+  isTargetComputerError,
+} from "./target-computer-query-invalidation";
 
 type OutgoingMessage = PersistedRoomMessageIntent;
 
@@ -789,15 +793,18 @@ export function useRoomMessageDelivery({
         }
         // A definitive device refusal belongs to the still-open composer.
         // Do not leave a second retryable copy in the durable Outbox.
+        if (error instanceof TeamHubError) {
+          invalidateTargetComputerQueries(
+            queryClient,
+            current.scope.tenantId,
+            error.code,
+          );
+        }
         if (
           isNew &&
           sending.targetComputerId &&
           error instanceof TeamHubError &&
-          [
-            "TARGET_COMPUTER_OFFLINE",
-            "TARGET_COMPUTER_UNAVAILABLE",
-            "TARGET_COMPUTER_MISMATCH",
-          ].includes(error.code)
+          isTargetComputerError(error.code)
         ) {
           setOutgoing((items) =>
             items.filter((item) => item.clientId !== sending.clientId),

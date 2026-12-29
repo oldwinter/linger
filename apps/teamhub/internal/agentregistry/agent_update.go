@@ -3,6 +3,7 @@ package agentregistry
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -91,6 +92,11 @@ func (s *Service) ExecuteTenantAgentUpdate(
 	var targetComputer store.RuntimeLocalComputer
 	var hasTargetComputer bool
 	if computerChanged || workspaceGrantChanged {
+		if computerChanged {
+			if err := lockAgentPlacementComputers(ctx, queries, row.ComputerID.String, *placement.ComputerId); err != nil {
+				return httpapi.TenantAgent{}, err
+			}
+		}
 		var err error
 		targetComputer, err = requireAgentPlacementTarget(ctx, queries, tenantID, creator.ID, *placement.ComputerId, *placement.WorkspaceGrantId)
 		if err != nil {
@@ -261,6 +267,36 @@ func (s *Service) ExecuteTenantAgentUpdate(
 	notifiedIDs = append(notifiedIDs, syncedAgentIDs...)
 	s.NotifyAgentRegistrationsChanged(ctx, notifiedIDs)
 	return agent, nil
+}
+
+// lockAgentPlacementComputers takes both ends of a placement move in one
+// deterministic order. Message creation only locks the selected computer and
+// never takes the registration lock, so this closes the move/send TOCTOU
+// without introducing an AB-BA lock cycle.
+func lockAgentPlacementComputers(
+	ctx context.Context,
+	queries *store.Queries,
+	sourceComputerID, targetComputerID string,
+) error {
+	ids := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	for _, id := range []string{sourceComputerID, targetComputerID} {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if _, err := queries.LockAgentRuntimeLocalComputer(ctx, id); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	return nil
 }
 
 // syncAnotherMeRuntimeFollowersTx mirrors an in-place Another Me Runtime

@@ -22,6 +22,7 @@ import {
   useComputerTarget,
   useDraftComputer,
 } from "./computer-target";
+import { canQueryLocalComputers } from "../target-computer-query-invalidation";
 
 const scope = { accountId: "owner", tenantId: "tenant", roomId: "one" };
 const second = { ...scope, roomId: "two" };
@@ -184,6 +185,46 @@ describe("Room computer selection", () => {
     expect(resolveQueuedSubmissionRoute(legacy, false)).toBe("local_queue");
     expect(resolveQueuedSubmissionRoute(pinned, false)).toBe("direct_send");
     expect(resolveQueuedSubmissionRoute(pinned, true)).toBe("block_mixed");
+  });
+  it("routes memory-only queued submissions through the in-memory outbox", () => {
+    expect(
+      resolveQueuedSubmissionRoute(
+        { deliveryMode: "queue", files: [] },
+        true,
+        true,
+      ),
+    ).toBe("direct_send");
+  });
+  it("keeps local computer discovery enabled for an @-available Agent", () => {
+    expect(canQueryLocalComputers(undefined, undefined, false, true)).toBe(
+      true,
+    );
+  });
+  it("keeps polling when a saved target remains after the last Agent leaves", () => {
+    expect(canQueryLocalComputers("comp_b", undefined, false, false)).toBe(
+      true,
+    );
+  });
+  it("removes the target-change review as soon as voice materials are removed", async () => {
+    render(<Composer />);
+    await choose("comp_b");
+    writeRoomComposerDraft(scope, {
+      ...readRoomComposerDraft(scope),
+      voiceMaterials: [
+        { id: "voice", documentId: "doc", title: "Brief", quote: "text" },
+      ],
+    });
+    await choose("comp_a");
+    expect(screen.getByText(computerCopy("en").bound)).toBeVisible();
+    writeRoomComposerDraft(scope, {
+      ...readRoomComposerDraft(scope),
+      voiceMaterials: [],
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByText(computerCopy("en").bound),
+      ).not.toBeInTheDocument(),
+    );
   });
   it("has distinct English and Chinese copy for every action and refusal", () => {
     const en = computerCopy("en");

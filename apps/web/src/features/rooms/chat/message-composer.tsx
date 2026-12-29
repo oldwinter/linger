@@ -1335,6 +1335,7 @@ function MessageComposerView({
             selectedFiles={selectedFiles}
             sendDisabled={
               controller.disabled ||
+              controller.sendBlocked ||
               submitting ||
               controller.resolvingDocumentLinks > 0 ||
               controller.unresolvedDocuments.length > 0 ||
