@@ -32,6 +32,23 @@ import {
   useOptionalTeachTask,
 } from "@/features/teach-task/entry";
 import { urlPreviewMessages as m } from "./url-preview.messages";
+import {
+  formatPreviewErrorCode,
+  normalizePreviewUrl,
+  parseSafePreviewUrl,
+  previewHost,
+  safePreviewUrl,
+  type PreviewLoadError,
+  type PreviewLoadErrorKind,
+} from "./url-preview-safety";
+
+export {
+  formatPreviewErrorCode,
+  previewHost,
+  safePreviewUrl,
+  type PreviewLoadError,
+  type PreviewLoadErrorKind,
+};
 
 const previewSandbox = "allow-forms allow-scripts";
 
@@ -45,20 +62,6 @@ interface PreviewBounds {
   y: number;
   width: number;
   height: number;
-}
-
-type PreviewLoadErrorKind =
-  | "network"
-  | "dns"
-  | "certificate"
-  | "timeout"
-  | "unknown";
-
-interface PreviewLoadError {
-  code: number;
-  description: string;
-  kind: PreviewLoadErrorKind;
-  url: string;
 }
 
 interface PreviewViewState {
@@ -112,49 +115,6 @@ function previewFrameSrc(url: string) {
   return `/__panel_url_preview?url=${encodeURIComponent(url)}`;
 }
 
-function safePreviewUrl(value: string | undefined) {
-  if (!value) return undefined;
-  try {
-    return normalizePreviewUrl(value);
-  } catch {
-    return undefined;
-  }
-}
-
-function normalizePreviewUrl(value: string) {
-  const input = value.trim();
-  const candidate = /^[a-z][a-z\d+.-]*:/i.test(input)
-    ? input
-    : `https://${input}`;
-  const url = new URL(candidate);
-  if (
-    !["http:", "https:"].includes(url.protocol) ||
-    url.username ||
-    url.password
-  ) {
-    throw new Error("Not an HTTP(S) URL without credentials.");
-  }
-  return url.href;
-}
-
-function previewHost(value: string): string | undefined {
-  try {
-    return new URL(value).host || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-const NET_ERROR_CODE_RE = /^(?:net::)?ERR_[A-Z0-9_]+$/;
-
-function formatPreviewErrorCode(error: PreviewLoadError): string | undefined {
-  const trimmed = error.description.trim();
-  if (NET_ERROR_CODE_RE.test(trimmed)) {
-    return trimmed.replace(/^net::/, "");
-  }
-  return undefined;
-}
-
 export function UrlPreviewPanel({
   hidden = false,
   onNavigateUrl,
@@ -189,7 +149,7 @@ export function UrlPreviewPanel({
 }
 
 /** The panel's navigation bar, shared by framed and native previews. */
-function PreviewToolbar({
+export function PreviewToolbar({
   address,
   canGoBack,
   canGoForward,
@@ -226,9 +186,10 @@ function PreviewToolbar({
 }) {
   const t = useT();
   const teachTask = useOptionalTeachTask();
+  const safeCurrentUrl = safePreviewUrl(currentUrl);
   return (
     <>
-      <div className="relative flex h-11 shrink-0 items-center gap-0.5 bg-card px-2">
+      <div className="relative flex h-11 min-w-0 shrink-0 items-center gap-0.5 bg-card px-2">
         <button
           aria-label={t(commonMessages.back)}
           className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
@@ -269,10 +230,10 @@ function PreviewToolbar({
           <label className="sr-only" htmlFor="panel-url-address">
             {t(m.urlAddress)}
           </label>
-          <div>
+          <div className="min-w-0">
             <input
               aria-invalid={invalidAddress}
-              className="h-8 w-full rounded-lg border border-transparent bg-transparent px-2 text-center text-xs text-muted-foreground outline-none transition-colors hover:bg-muted/50 focus:border-input focus:bg-card focus:text-foreground"
+              className="h-8 w-full min-w-0 rounded-lg border border-transparent bg-transparent px-2 text-center text-xs text-muted-foreground outline-none transition-colors hover:bg-muted/50 focus:border-input focus:bg-card focus:text-foreground"
               id="panel-url-address"
               onChange={(event) => onAddressChange(event.target.value)}
               placeholder={t(m.enterUrl)}
@@ -281,7 +242,7 @@ function PreviewToolbar({
             />
           </div>
         </form>
-        {previewViewId && currentUrl ? (
+        {previewViewId && safeCurrentUrl ? (
           <NativeZoom id={previewViewId} factor={zoomFactor ?? 1} />
         ) : null}
         {teachTask ? (
@@ -292,7 +253,7 @@ function PreviewToolbar({
             onClick={() =>
               teachTask.openStudio({
                 entry: "isolated_browser",
-                ...(currentUrl ? { initialUrl: currentUrl } : {}),
+                ...(safeCurrentUrl ? { initialUrl: safeCurrentUrl } : {}),
                 ...(previewViewId ? { previewViewId } : {}),
               })
             }
@@ -305,11 +266,11 @@ function PreviewToolbar({
             </span>
           </button>
         ) : null}
-        {currentUrl ? (
+        {safeCurrentUrl ? (
           <a
             aria-label={t(m.openInNewTab)}
             className="flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            href={currentUrl}
+            href={safeCurrentUrl}
             rel="noopener noreferrer"
             target="_blank"
             title={t(m.openInNewTab)}
@@ -341,23 +302,29 @@ function PreviewToolbar({
 }
 
 /** What the panel shows for a site that refuses to be framed. */
-function RefusedPage({ url }: { url: string }) {
+export function RefusedPage({ url }: { url: string }) {
   const t = useT();
+  const safeUrl = safePreviewUrl(url);
+  const host = previewHost(safeUrl);
   return (
-    <div className="flex flex-col items-start gap-2 p-4 text-sm">
-      <p className="font-medium text-foreground">{t(m.openSiteInNewTab)}</p>
-      <p className="text-muted-foreground">
-        {t(m.siteRefusesFrame, { host: new URL(url).host })}
+    <div className="flex min-w-0 flex-col items-start gap-2 p-4 text-sm">
+      <p className="w-full min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
+        {safeUrl ? t(m.openSiteInNewTab) : t(m.loadFailedTitle)}
       </p>
-      <a
-        className="inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-        href={url}
-        rel="noopener noreferrer"
-        target="_blank"
-      >
-        {t(m.openInNewTab)}
-        <Icon icon={ArrowUpRight01Icon} size={14} />
-      </a>
+      <p className="w-full min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+        {host ? t(m.siteRefusesFrame, { host }) : t(m.invalidUrl)}
+      </p>
+      {safeUrl ? (
+        <a
+          className="inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+          href={safeUrl}
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          {t(m.openInNewTab)}
+          <Icon icon={ArrowUpRight01Icon} size={14} />
+        </a>
+      ) : null}
     </div>
   );
 }
@@ -382,7 +349,7 @@ function failedPageDescription(
 }
 
 /** Friendly fallback shown when a native preview fails to load (DNS/network/TLS). */
-function FailedPage({
+export function FailedPage({
   error,
   onRetry,
 }: {
@@ -390,22 +357,27 @@ function FailedPage({
   onRetry: () => void;
 }) {
   const t = useT();
-  const host = previewHost(error.url);
+  const safeUrl = safePreviewUrl(error.url);
+  const host = previewHost(safeUrl);
   const description = host
     ? failedPageDescription(error.kind, host, t)
     : t(m.loadFailedGeneric);
   const detail = formatPreviewErrorCode(error);
   return (
     <div
-      className="flex h-full flex-col items-center justify-center px-6 py-8 text-center"
+      className="flex h-full min-w-0 flex-col items-center justify-center px-6 py-8 text-center"
       data-preview-error-kind={error.kind}
       role="alert"
     >
-      <div className="flex max-w-sm flex-col items-center gap-2 text-sm">
-        <p className="font-medium text-foreground">{t(m.loadFailedTitle)}</p>
-        <p className="text-muted-foreground">{description}</p>
+      <div className="flex w-full min-w-0 max-w-sm flex-col items-center gap-2 text-sm">
+        <p className="w-full min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
+          {t(m.loadFailedTitle)}
+        </p>
+        <p className="w-full min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+          {description}
+        </p>
         {detail ? (
-          <p className="font-mono text-[11px] text-muted-foreground/80">
+          <p className="w-full min-w-0 font-mono text-[11px] text-muted-foreground/80 [overflow-wrap:anywhere]">
             {detail}
           </p>
         ) : null}
@@ -418,10 +390,10 @@ function FailedPage({
             <Icon icon={RotateClockwiseIcon} size={13} />
             {t(commonMessages.retry)}
           </button>
-          {error.url ? (
+          {safeUrl ? (
             <a
               className="inline-flex items-center gap-1 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-              href={error.url}
+              href={safeUrl}
               rel="noopener noreferrer"
               target="_blank"
             >
@@ -480,11 +452,12 @@ function NativeUrlPreview({
         setState(next);
         // The address follows the page, without overwriting typing between
         // reports about the same page.
-        if (next.url && next.url !== shownUrl.current) {
-          shownUrl.current = next.url;
-          setAddress(next.url);
+        const safeNextUrl = safePreviewUrl(next.url);
+        if (safeNextUrl && safeNextUrl !== shownUrl.current) {
+          shownUrl.current = safeNextUrl;
+          setAddress(safeNextUrl);
           setInvalidAddress(false);
-          notifyNavigateUrl(next.url);
+          notifyNavigateUrl(safeNextUrl);
         }
       }),
     [id, view],
@@ -568,7 +541,7 @@ function NativeUrlPreview({
         onBack={() => command("back")}
         onEnvChange={(nextEnvId) => {
           setEnvId(nextEnvId);
-          const targetUrl = currentUrl ?? request?.url;
+          const targetUrl = safePreviewUrl(currentUrl) ?? request?.url;
           if (targetUrl) {
             setRequest((previous) => ({
               url: targetUrl,
@@ -582,7 +555,7 @@ function NativeUrlPreview({
         previewViewId={id}
         zoomFactor={state?.zoomFactor}
       />
-      <div className="min-h-0 flex-1 bg-card">
+      <div className="min-h-0 min-w-0 flex-1 bg-card">
         {!request ? (
           <p className="p-4 text-sm text-muted-foreground">
             {t(m.enterUrlToPreview)}
@@ -778,10 +751,12 @@ function FramedUrlPreview({
   const frameName = PREVIEW_FRAME_PREFIX + useId();
   const [refusedFrame, setRefusedFrame] = useState<RefusedFrame | null>(null);
   const currentUrl = history[index];
-  const frameKey = `${currentUrl}:${reloadKey}`;
+  const parsedCurrentUrl = parseSafePreviewUrl(currentUrl);
+  const safeCurrentUrl = parsedCurrentUrl?.href;
+  const frameKey = `${safeCurrentUrl ?? ""}:${reloadKey}`;
   const refused = refusedFrame?.frameKey === frameKey ? refusedFrame : null;
-  const externalOnly = currentUrl
-    ? shouldOpenUrlExternally(new URL(currentUrl))
+  const externalOnly = parsedCurrentUrl
+    ? shouldOpenUrlExternally(parsedCurrentUrl)
     : false;
 
   useEffect(
@@ -796,8 +771,16 @@ function FramedUrlPreview({
     function onMessage(event: MessageEvent) {
       if (event.source !== frameRef.current?.contentWindow) return;
       const data = event.data as { type?: string; url?: string } | null;
-      if (data?.type !== "linger-preview-navigate" || !data.url) return;
-      navigate(data.url, false);
+      if (
+        data?.type !== "linger-preview-navigate" ||
+        typeof data.url !== "string" ||
+        !data.url
+      ) {
+        return;
+      }
+      const safeNextUrl = safePreviewUrl(data.url);
+      if (!safeNextUrl) return;
+      navigate(safeNextUrl, false);
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -806,15 +789,20 @@ function FramedUrlPreview({
   function navigate(value: string, fromUser = true) {
     try {
       const url = normalizePreviewUrl(value);
-      if (fromUser && shouldOpenUrlExternally(new URL(url))) {
-        window.open(url, "_blank", "noopener,noreferrer");
+      const parsed = parseSafePreviewUrl(url);
+      if (!parsed) {
+        setInvalidAddress(true);
+        return;
       }
-      const next = [...history.slice(0, index + 1), url];
+      if (fromUser && shouldOpenUrlExternally(parsed)) {
+        window.open(parsed.href, "_blank", "noopener,noreferrer");
+      }
+      const next = [...history.slice(0, index + 1), parsed.href];
       setHistory(next);
       setIndex(next.length - 1);
-      setAddress(url);
+      setAddress(parsed.href);
       setInvalidAddress(false);
-      onNavigateUrl?.(url);
+      onNavigateUrl?.(parsed.href);
     } catch {
       setInvalidAddress(true);
     }
@@ -839,8 +827,8 @@ function FramedUrlPreview({
         address={address}
         canGoBack={index > 0}
         canGoForward={index >= 0 && index < history.length - 1}
-        canReload={Boolean(currentUrl) && !externalOnly}
-        currentUrl={currentUrl}
+        canReload={Boolean(safeCurrentUrl) && !externalOnly}
+        currentUrl={safeCurrentUrl}
         invalidAddress={invalidAddress}
         onAddressChange={setAddress}
         onBack={() => move(index - 1)}
@@ -848,8 +836,8 @@ function FramedUrlPreview({
         onReload={() => setReloadKey((value) => value + 1)}
         onSubmit={() => navigate(address)}
       />
-      <div className="min-h-0 flex-1 bg-card">
-        {!currentUrl ? (
+      <div className="min-h-0 min-w-0 flex-1 bg-card">
+        {!safeCurrentUrl ? (
           <p className="p-4 text-sm text-muted-foreground">
             {t(m.enterUrlToPreview)}
           </p>
@@ -861,7 +849,7 @@ function FramedUrlPreview({
           <RefusedPage url={refused.url} />
         ) : (
           <PreviewZoom key={frameKey}>
-            <FramingCheck url={currentUrl}>
+            <FramingCheck url={safeCurrentUrl}>
               <iframe
                 className="h-full w-full border-0 bg-app-surface"
                 name={frameName}
@@ -871,8 +859,8 @@ function FramedUrlPreview({
                     ? previewSandbox
                     : `${previewSandbox} allow-same-origin`
                 }
-                src={previewFrameSrc(currentUrl)}
-                title={t(m.previewTitle, { url: currentUrl })}
+                src={previewFrameSrc(safeCurrentUrl)}
+                title={t(m.previewTitle, { url: safeCurrentUrl })}
               />
             </FramingCheck>
           </PreviewZoom>
