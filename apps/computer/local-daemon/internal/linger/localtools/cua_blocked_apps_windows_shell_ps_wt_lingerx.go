@@ -56,9 +56,10 @@ func isWindowsPowerShellBenignStartupFlag(raw string) (matched bool, takesVal bo
 }
 
 // extractWindowsPowerShellCommandRest extracts the command tokens passed to
-// powershell/pwsh via -Command (or unambiguous prefixes -c/-co/...), or as
-// positional arguments following startup flags (including single-string args).
-func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
+// powershell/pwsh via -Command / -CommandWithArgs (or unambiguous prefixes),
+// or as positional arguments following startup flags (including single-string args).
+// Returns unresolvedArgs=true if a -cwa args reference could not be resolved.
+func extractWindowsPowerShellCommandRest(args []string) (rest []string, unresolvedArgs bool, ok bool) {
 	if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
 		raw := strings.TrimSpace(args[0])
 		if len(raw) >= 2 && (raw[0] == '-' || raw[0] == '/' || raw[0] == '"') {
@@ -68,7 +69,7 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 					pos++
 				}
 				if pos >= len(raw) {
-					return nil, false
+					return nil, false, false
 				}
 				end := pos
 				for end < len(raw) && raw[end] != ' ' && raw[end] != '\t' {
@@ -77,11 +78,11 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 				tok := stripWindowsPairedInlineQuotes(raw[pos:end])
 				low := asciiLowerString(tok)
 				if len(low) < 2 || (low[0] != '-' && low[0] != '/') {
-					return []string{strings.TrimSpace(raw[pos:])}, true
+					return []string{strings.TrimSpace(raw[pos:])}, false, true
 				}
 				if _, ok := extractPowerShellEncodedCommandInline(tok); ok || isPowerShellEncodedCommandFlag(low) ||
 					isUnambiguousOptionPrefix(strings.TrimLeft(low, "-/"), "file", 1) {
-					return nil, false
+					return nil, false, false
 				}
 				if matched, inlineCmd, hasColon, isCWA := matchPowerShellCommandFlag(tok); matched {
 					tail := strings.TrimSpace(raw[end:])
@@ -89,43 +90,34 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 						if hasColon && inlineCmd != "" {
 							extra := splitWindowsWTArgTokens(tail)
 							sub, unresolved := substitutePowerShellCWAArgs(unwrapMatchingQuotes(inlineCmd), extra)
-							if unresolved {
-								return nil, false
-							}
-							return []string{sub}, true
+							return []string{sub}, unresolved, !unresolved
 						}
 						if tail == "" || tail == "-" {
-							return nil, false
+							return nil, false, false
 						}
 						parts := splitWindowsWTArgTokens(tail)
 						if len(parts) == 0 {
-							return nil, false
+							return nil, false, false
 						}
 						if len(parts) == 1 {
 							sub, unresolved := substitutePowerShellCWAArgs(parts[0], nil)
-							if unresolved {
-								return nil, false
-							}
-							return []string{sub}, true
+							return []string{sub}, unresolved, !unresolved
 						}
 						sub, unresolved := substitutePowerShellCWAArgs(parts[0], parts[1:])
-						if unresolved {
-							return nil, false
-						}
-						return []string{sub}, true
+						return []string{sub}, unresolved, !unresolved
 					}
 					if hasColon {
 						if inlineCmd != "" && tail != "" {
-							return []string{inlineCmd + " " + tail}, true
+							return []string{inlineCmd + " " + tail}, false, true
 						}
 						if inlineCmd != "" {
-							return []string{inlineCmd}, true
+							return []string{inlineCmd}, false, true
 						}
 					}
 					if tail == "" || tail == "-" {
-						return nil, false
+						return nil, false, false
 					}
-					return []string{tail}, true
+					return []string{tail}, false, true
 				}
 				if ok, takesVal := isWindowsPowerShellBenignStartupFlag(low); ok {
 					pos = end
@@ -139,7 +131,7 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 					}
 					continue
 				}
-				return nil, false
+				return nil, false, false
 			}
 		}
 	}
@@ -153,43 +145,34 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 		}
 		if _, ok := extractPowerShellEncodedCommandInline(tok); ok || isPowerShellEncodedCommandFlag(low) ||
 			(isUnambiguousOptionPrefix(strings.TrimLeft(low, "-/"), "file", 1) && (low[0] == '-' || low[0] == '/')) {
-			return nil, false
+			return nil, false, false
 		}
 		if matched, inlineCmd, hasColon, isCWA := matchPowerShellCommandFlag(tok); matched {
 			if isCWA {
 				if hasColon && inlineCmd != "" {
 					sub, unresolved := substitutePowerShellCWAArgs(unwrapMatchingQuotes(inlineCmd), args[idx+1:])
-					if unresolved {
-						return nil, false
-					}
-					return []string{sub}, true
+					return []string{sub}, unresolved, !unresolved
 				}
 				if idx+1 >= len(args) || strings.TrimSpace(args[idx+1]) == "-" {
-					return nil, false
+					return nil, false, false
 				}
 				if idx+2 < len(args) {
 					sub, unresolved := substitutePowerShellCWAArgs(unwrapMatchingQuotes(args[idx+1]), args[idx+2:])
-					if unresolved {
-						return nil, false
-					}
-					return []string{sub}, true
+					return []string{sub}, unresolved, !unresolved
 				}
 				sub, unresolved := substitutePowerShellCWAArgs(unwrapMatchingQuotes(args[idx+1]), nil)
-				if unresolved {
-					return nil, false
-				}
-				return []string{sub}, true
+				return []string{sub}, unresolved, !unresolved
 			}
 			if hasColon && inlineCmd != "" {
 				rest := make([]string, 0, 1+len(args)-idx-1)
 				rest = append(rest, inlineCmd)
 				rest = append(rest, args[idx+1:]...)
-				return rest, true
+				return rest, false, true
 			}
 			if idx+1 >= len(args) || strings.TrimSpace(args[idx+1]) == "-" {
-				return nil, false
+				return nil, false, false
 			}
-			return args[idx+1:], true
+			return args[idx+1:], false, true
 		}
 		if ok, takesVal := isWindowsPowerShellBenignStartupFlag(low); ok {
 			idx++
@@ -199,11 +182,11 @@ func extractWindowsPowerShellCommandRest(args []string) ([]string, bool) {
 			continue
 		}
 		if low[0] == '-' || low[0] == '/' {
-			return nil, false
+			return nil, false, false
 		}
-		return args[idx:], true
+		return args[idx:], false, true
 	}
-	return nil, false
+	return nil, false, false
 }
 
 // joinPowerShellCommandArgs joins multi-element PowerShell command arguments

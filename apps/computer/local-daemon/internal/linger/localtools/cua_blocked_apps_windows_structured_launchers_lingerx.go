@@ -174,8 +174,9 @@ func isWindowsTarLongDataValueFlag(lowName string) bool {
 		"exclude-tag", "exclude-tag-all", "exclude-tag-under",
 		"include", "index-file", "options", "format", "strip-components",
 		"blocking-factor", "block-size", "tape-length", "label",
-		"newer", "newer-mtime", "newer-than", "older", "older-mtime",
-		"older-than", "after-date", "uid", "uname", "gid", "gname", "mtime",
+		"newer", "newer-mtime", "newer-than", "newer-mtime-than",
+		"older", "older-mtime", "older-than", "older-mtime-than",
+		"after-date", "uid", "uname", "gid", "gname", "mtime",
 		"passphrase", "add-file", "listed-incremental", "record-size",
 		"suffix", "transform", "xform", "group", "owner", "owner-map",
 		"group-map", "mode", "pax-option", "sparse-version", "quoting-style",
@@ -185,11 +186,18 @@ func isWindowsTarLongDataValueFlag(lowName string) bool {
 	default:
 		return isUnambiguousOptionPrefix(lowName, "directory", 3) ||
 			isUnambiguousOptionPrefix(lowName, "options", 3) ||
-			isUnambiguousOptionPrefix(lowName, "files-from", 6) ||
+			isUnambiguousOptionPrefix(lowName, "files-from", 5) ||
 			isUnambiguousOptionPrefix(lowName, "exclude-from", 9) ||
-			isUnambiguousOptionPrefix(lowName, "format", 4) ||
-			isUnambiguousOptionPrefix(lowName, "include", 4) ||
-			isUnambiguousOptionPrefix(lowName, "strip-components", 7)
+			isUnambiguousOptionPrefix(lowName, "format", 3) ||
+			isUnambiguousOptionPrefix(lowName, "include", 3) ||
+			isUnambiguousOptionPrefix(lowName, "strip-components", 5) ||
+			isUnambiguousOptionPrefix(lowName, "passphrase", 4) ||
+			isUnambiguousOptionPrefix(lowName, "newer-than", 7) ||
+			isUnambiguousOptionPrefix(lowName, "newer-mtime-than", 13) ||
+			isUnambiguousOptionPrefix(lowName, "older-than", 7) ||
+			isUnambiguousOptionPrefix(lowName, "older-mtime-than", 13) ||
+			isUnambiguousOptionPrefix(lowName, "block-size", 7) ||
+			isUnambiguousOptionPrefix(lowName, "blocking-factor", 8)
 	}
 }
 
@@ -247,6 +255,84 @@ func looksLikeWindowsTarWLongOption(cand string) bool {
 	}
 	low := asciiLowerString(strings.TrimSpace(s))
 	return matchWindowsTarWCommandOption(low) != winTarLongCmdNone
+}
+
+func isWindowsTarWAttachedLongOption(rem string) bool {
+	s := normalizeOptionTokenForPrefix(rem)
+	if len(s) < 2 || strings.HasPrefix(s, "-") {
+		return false
+	}
+	name, _, _ := strings.Cut(s, "=")
+	lowName := asciiLowerString(strings.TrimSpace(stripQuoteChars(name)))
+	return matchWindowsTarWCommandOption(lowName) != winTarLongCmdNone || isWindowsTarLongDataValueFlag(lowName)
+}
+
+// extractWindowsTarInlineCommandFromToken inspects a single consumed `-W` data
+// operand for self-contained GNU tar inline command payloads (such as
+// `-I1Password`, `-F1Password`, or `--use-compress-program=1Password`) without
+// consuming any subsequent argv token, preserving GNU `tar -W file -I1Password`.
+func extractWindowsTarInlineCommandFromToken(rawVal string, cmds *[]string) {
+	tok := normalizeOptionTokenForPrefix(strings.TrimSpace(rawVal))
+	if len(tok) < 3 || tok[0] != '-' {
+		return
+	}
+	clean := stripWindowsShellEscapes(tok)
+	if strings.HasPrefix(clean, "--") {
+		if strings.ContainsRune(clean, '=') {
+			rawBody := strings.TrimPrefix(tok, "--")
+			if rawBody == tok {
+				rawBody = clean[2:]
+			}
+			dummyIdx := 0
+			processWindowsTarLongOption(rawBody, []string{rawVal}, &dummyIdx, cmds, false)
+		}
+		return
+	}
+	for j := 1; j < len(clean); j++ {
+		if clean[j] == 'I' || clean[j] == 'F' {
+			if j+1 < len(clean) {
+				if val := strings.TrimSpace(strings.TrimPrefix(clean[j+1:], "=")); val != "" {
+					*cmds = append(*cmds, val)
+				}
+			}
+			return
+		}
+	}
+}
+
+func handleWindowsTarWLongOption(optTok string, args []string, idx int, cmds *[]string, createMode bool, hasMemberSource bool, attached bool) (int, bool) {
+	optLow := asciiLowerString(normalizeOptionTokenForPrefix(optTok))
+	optName, _, optHasEq := strings.Cut(optLow, "=")
+	if isUnambiguousOptionPrefix(optName, "files-from", 5) {
+		hasMemberSource = true
+	}
+	if looksLikeWindowsTarWLongOption(optTok) {
+		// In create mode with no member source (-T/--files-from/@archive)
+		// and no positional members before or after `-W us <arg>`
+		// (e.g. GNU `tar -cf archive.tar -W us Backup`), bsdtar errors with
+		// "no files or directories specified" while GNU tar archives both.
+		if !attached && !optHasEq && createMode && !hasMemberSource && idx+3 == len(args) {
+			return idx + 2, hasMemberSource
+		}
+		rawBody := optTok
+		if !attached {
+			idx++
+			rawBody = args[idx]
+		}
+		processWindowsTarLongOption(rawBody, args, &idx, cmds, true)
+		return idx, hasMemberSource
+	}
+	if !attached {
+		idx++
+	}
+	// Consume bsdtar `-W <value-opt>`'s data operand unconditionally (even if it
+	// starts with `-` such as `--`, `-f`, or `-I`) without setting sawPositional,
+	// while still checking if that token carries an inline GNU `-I<cmd>` payload.
+	if !optHasEq && isWindowsTarLongDataValueFlag(optName) && idx+1 < len(args) {
+		idx++
+		extractWindowsTarInlineCommandFromToken(args[idx], cmds)
+	}
+	return idx, hasMemberSource
 }
 
 func processWindowsTarLongOption(rawBody string, args []string, idx *int, cmds *[]string, fromShortW bool) {
@@ -395,7 +481,7 @@ func extractWindowsTarCommandArgs(args []string) []string {
 				createMode = true
 			} else if bodyName == "extract" || bodyName == "get" || bodyName == "list" {
 				createMode = false
-			} else if isUnambiguousOptionPrefix(bodyName, "files-from", 6) {
+			} else if isUnambiguousOptionPrefix(bodyName, "files-from", 5) {
 				hasMemberSource = true
 			}
 			processWindowsTarLongOption(rawBody, args, &i, &cmds, false)
@@ -434,23 +520,22 @@ func extractWindowsTarCommandArgs(args []string) []string {
 					continue
 				}
 				if j+1 < len(cleanTok) {
-					// O(1) guard: bsdtar's only command-bearing -W long option
-					// (`use-compress-program`) starts with 'u'/'U', never repeated
-					// 'W' or other short flags such as `-WWWW...fyear=2026.tar`.
+					// O(1) fast path: repeated `W` flags (such as `-WWWW...fyear=2026.tar`)
+					// skip immediately without allocating or rescanning the suffix.
+					if cleanTok[j+1] == 'W' {
+						continue
+					}
 					k := j + 1
 					if cleanTok[k] == '=' {
 						k++
 					}
-					if k < len(cleanTok) && (cleanTok[k] == 'u' || cleanTok[k] == 'U') {
-						rem := cleanTok[k:]
-						if looksLikeWindowsTarWLongOption(rem) {
-							longBody := strings.TrimSpace(rem)
-							if rawPos := strings.IndexByte(tok, 'W'); rawPos >= 0 && rawPos+1 < len(tok) {
-								longBody = strings.TrimSpace(strings.TrimPrefix(tok[rawPos+1:], "="))
-							}
-							processWindowsTarLongOption(longBody, args, &i, &cmds, true)
-							break
+					if k < len(cleanTok) && isWindowsTarWAttachedLongOption(cleanTok[k:]) {
+						longBody := strings.TrimSpace(cleanTok[k:])
+						if rawPos := strings.IndexByte(tok, 'W'); rawPos >= 0 && rawPos+1 < len(tok) {
+							longBody = strings.TrimSpace(strings.TrimPrefix(tok[rawPos+1:], "="))
 						}
+						i, hasMemberSource = handleWindowsTarWLongOption(longBody, args, i, &cmds, createMode, hasMemberSource, true)
+						break
 					}
 					// GNU tar -W is boolean --verify (e.g. `-cWf archive.tar`).
 					continue
@@ -458,33 +543,7 @@ func extractWindowsTarCommandArgs(args []string) []string {
 				if i+1 < len(args) {
 					nextArg := strings.TrimSpace(args[i+1])
 					if nextArg != "" && !strings.HasPrefix(nextArg, "-") {
-						nextLow := asciiLowerString(normalizeOptionTokenForPrefix(nextArg))
-						nextName, _, nextHasEq := strings.Cut(nextLow, "=")
-						if isUnambiguousOptionPrefix(nextName, "files-from", 6) {
-							hasMemberSource = true
-						}
-						if looksLikeWindowsTarWLongOption(nextArg) {
-							// In create mode with no member source (-T/--files-from/@archive)
-							// and no positional members before or after `-W us <arg>`
-							// (e.g. GNU `tar -cf archive.tar -W us Backup`), bsdtar errors with
-							// "no files or directories specified" while GNU tar archives both.
-							if !nextHasEq && createMode && !hasMemberSource && i+3 == len(args) {
-								i += 2
-								break
-							}
-							i++
-							processWindowsTarLongOption(args[i], args, &i, &cmds, true)
-							break
-						}
-						// Consume bsdtar `-W <opt>` (and its separate data value when
-						// `<opt>` is a value-taking long flag such as `file`, `directory`,
-						// `options`, `files-from` followed by a non-flag token) WITHOUT
-						// setting sawPositional, so subsequent `-W us=1Password` flags parse.
-						i++
-						if !nextHasEq && isWindowsTarLongDataValueFlag(nextName) &&
-							i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
-							i++
-						}
+						i, hasMemberSource = handleWindowsTarWLongOption(nextArg, args, i, &cmds, createMode, hasMemberSource, false)
 					}
 				}
 				break

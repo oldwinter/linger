@@ -101,8 +101,16 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 		argv, quoted, elseArgv, elseQuoted = splitWindowsCmdIfElseBranches(argv, quoted)
 	} else {
 		argv, quoted = stripPowerShellInvocationPrefixes(argv, quoted)
-		argv, quoted, _ = stripPowerShellAssignmentPrefix(argv, quoted)
+		var strippedAssign bool
+		argv, quoted, strippedAssign = stripPowerShellAssignmentPrefix(argv, quoted)
 		argv, quoted = stripPowerShellInvocationPrefixes(argv, quoted)
+		if strippedAssign && seg.unsafeMeta && !seg.hasRedirect {
+			rhsRaw := stripPowerShellRawAssignmentPrefix(seg.rawText)
+			if rhsRaw != "" && !strings.ContainsAny(rhsRaw, "$`(){}<>&|;\r\n") {
+				seg.unsafeMeta = false
+				seg.rawText = rhsRaw
+			}
+		}
 	}
 	if len(argv) == 0 {
 		return nil, true
@@ -197,15 +205,18 @@ func analyzeWindowsShellSegmentWithFallback(seg windowsShellSegment, dialect win
 			} else {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(foldedPS, true, 0, allowTailFallback)...)
 			}
-		} else if dynRest, ok := extractPowerShellDynamicCallRest(seg.rawText); ok {
-			// Unfolded dynamic call (`& ($cmd) -ArgumentList '-D1Password' -FilePath sftp`):
-			// also inspect Start-Process-shaped arguments on the tail so parameter order
-			// cannot hide `-FilePath` after `-ArgumentList`.
-			restSegs := splitWindowsShellCommandSegments(dynRest, winShellDialectPowerShell)
-			if len(restSegs) == 1 && len(restSegs[0].argv) > 0 {
-				if targetExe, targetArgs, spOK := unwrapWindowsPowerShellStartProcess(dynRest, restSegs[0].argv, restSegs[0].quoted); spOK {
-					if spCands, spHandled := analyzeWindowsUnwrappedTargetWithFallback(targetExe, targetArgs, nil, depth+1, allowTailFallback); spHandled {
-						out = append(out, spCands...)
+		} else if dynRest, isDyn := extractPowerShellDynamicCallRest(seg.rawText); isDyn {
+			// Unfolded dynamic call (`& $x ...`, `$null = & $x ...`, `& ($cmd) ...`):
+			// always fail closed (non-Start-Process targets like `& $x -D1Password`
+			// cannot be resolved statically) AND inspect any Start-Process-shaped tail.
+			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic PowerShell call operator target"))
+			if dynRest != "" {
+				restSegs := splitWindowsShellCommandSegments(dynRest, winShellDialectPowerShell)
+				if len(restSegs) == 1 && len(restSegs[0].argv) > 0 {
+					if targetExe, targetArgs, spOK := unwrapWindowsPowerShellStartProcess(dynRest, restSegs[0].argv, restSegs[0].quoted); spOK {
+						if spCands, spHandled := analyzeWindowsUnwrappedTargetWithFallback(targetExe, targetArgs, nil, depth+1, allowTailFallback); spHandled {
+							out = append(out, spCands...)
+						}
 					}
 				}
 			}
@@ -360,7 +371,7 @@ func resolveStructuredWindowsArgvSegmentsWithFallback(rest []string, quoted []bo
 	)
 	flush := func(pipedOut bool) {
 		if len(curArgv) > 0 {
-			cleanArgv, cleanQuoted, hasRedir, unsafeRedir := stripBenignWindowsRedirections(curArgv, curQuoted)
+			cleanArgv, cleanQuoted, hasRedir, unsafeRedir := stripBenignWindowsRedirections(curArgv, curQuoted, nil)
 			unsafeClean := unsafeRedir
 			for _, tok := range cleanArgv {
 				if strings.ContainsAny(tok, "&|()%!^`$\r\n{}") {
@@ -478,7 +489,11 @@ func analyzeWindowsCommandInvocationWithFallback(exe string, args []string, quot
 			}
 			return nil, false
 		case winWrapperPowerShell:
-			if rest, ok := extractWindowsPowerShellCommandRest(args); ok {
+			rest, unresolvedArgs, ok := extractWindowsPowerShellCommandRest(args)
+			if unresolvedArgs {
+				return append(exeCands, windowsFailClosedBlockedAppDesktop("unresolved PowerShell -CommandWithArgs reference")), true
+			}
+			if ok {
 				if segCands, handled := resolveStructuredWindowsArgvSegmentsWithFallback(rest, nil, winShellDialectPowerShell, depth, allowTailFallback); handled {
 					return append(exeCands, segCands...), true
 				}

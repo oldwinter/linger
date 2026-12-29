@@ -329,8 +329,44 @@ func unescapePowerShellBackticks(raw string) string {
 	return b.String()
 }
 
-func findPowerShellDynamicCallParens(raw string) (inner string, rest string, ok bool) {
+// stripPowerShellRawAssignmentPrefix strips a leading PowerShell variable
+// assignment such as `$null = ...`, `$res = ...`, or `[void]$x = ...` from a
+// raw segment string so dynamic `& $x` / `& (...)` detection applies to the RHS.
+func stripPowerShellRawAssignmentPrefix(raw string) string {
 	s := strings.TrimSpace(raw)
+	for strings.HasPrefix(s, "[") {
+		end := strings.IndexByte(s, ']')
+		if end <= 0 {
+			return strings.TrimSpace(raw)
+		}
+		s = strings.TrimSpace(s[end+1:])
+	}
+	if len(s) < 3 || s[0] != '$' {
+		return strings.TrimSpace(raw)
+	}
+	j := 1
+	if j < len(s) && s[j] == '{' {
+		end := strings.IndexByte(s[j+1:], '}')
+		if end <= 0 {
+			return strings.TrimSpace(raw)
+		}
+		j = j + 1 + end + 1
+	} else {
+		for j < len(s) && (isASCIIIdentChar(s[j]) || s[j] == ':') {
+			j++
+		}
+	}
+	for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		j++
+	}
+	if j < len(s) && s[j] == '=' && (j+1 >= len(s) || s[j+1] != '=') {
+		return strings.TrimSpace(s[j+1:])
+	}
+	return strings.TrimSpace(raw)
+}
+
+func findPowerShellDynamicCallParens(raw string) (inner string, rest string, ok bool) {
+	s := stripPowerShellRawAssignmentPrefix(raw)
 	if len(s) < 4 || (s[0] != '&' && s[0] != '.') {
 		return "", "", false
 	}
@@ -428,15 +464,14 @@ func foldPowerShellDynamicCallOperator(raw string) (string, bool) {
 	return cmdName + " " + rest, true
 }
 
-// extractPowerShellDynamicCallRest returns the argument tail after a dynamic
-// `& (...)` / `. (...)` or unparenthesized `& $var` / `. $var` call expression
-// so non-foldable dynamic calls such as `& ($cmd) -ArgumentList '-D1Password' -FilePath sftp`
-// and `& $x -ArgumentList '-D1Password' -FilePath sftp` still fail closed.
+// extractPowerShellDynamicCallRest detects dynamic PowerShell call operator
+// expressions (`& (...)`, `. (...)`, `& $var`, `. $var`, with or without a
+// leading `$null =` assignment prefix) and returns `(restArgs, true)`.
 func extractPowerShellDynamicCallRest(raw string) (string, bool) {
-	if _, rest, ok := findPowerShellDynamicCallParens(raw); ok && rest != "" {
+	if _, rest, ok := findPowerShellDynamicCallParens(raw); ok {
 		return rest, true
 	}
-	s := strings.TrimSpace(raw)
+	s := stripPowerShellRawAssignmentPrefix(raw)
 	if len(s) < 3 || (s[0] != '&' && s[0] != '.') {
 		return "", false
 	}
@@ -466,13 +501,12 @@ func extractPowerShellDynamicCallRest(raw string) (string, bool) {
 			}
 		case ' ', '\t':
 			if braceDepth == 0 && bracketDepth == 0 {
-				rest := strings.TrimSpace(s[j+1:])
-				return rest, rest != ""
+				return strings.TrimSpace(s[j+1:]), true
 			}
 		}
 		j++
 	}
-	return "", false
+	return "", true
 }
 
 func formatPowerShellCWAArgValue(val string) string {
@@ -501,10 +535,67 @@ func resolvePowerShellArgsIndex(rawIdx string, n int) (int, bool) {
 	return idx, true
 }
 
+func stripPowerShellScopePrefix(low string) string {
+	for _, scope := range []string{"local:", "script:", "global:", "private:"} {
+		if strings.HasPrefix(low, scope) {
+			return low[len(scope):]
+		}
+	}
+	return low
+}
+
+// matchPowerShellArgsRef matches `$args`, `@args`, `${args}`, `$local:args`,
+// `${local:args}`, `$script:args`, `$global:args`, `$private:args`, optional
+// `[index]` suffixes, and `$(...)` wrappers at cmdStr[start:].
+func matchPowerShellArgsRef(cmdStr, low string, start int) (indexExpr string, hasIndex bool, endIdx int, ok bool) {
+	if start+2 >= len(cmdStr) {
+		return "", false, start, false
+	}
+	if cmdStr[start] == '$' && cmdStr[start+1] == '(' {
+		idxExpr, hasIdx, innerEnd, innerOK := matchPowerShellArgsRef(cmdStr, low, start+2)
+		if innerOK && innerEnd < len(cmdStr) && cmdStr[innerEnd] == ')' {
+			return idxExpr, hasIdx, innerEnd + 1, true
+		}
+	}
+	if cmdStr[start] != '$' && cmdStr[start] != '@' {
+		return "", false, start, false
+	}
+	after := start + 1
+	if after < len(cmdStr) && cmdStr[after] == '{' {
+		endBrace := strings.IndexByte(cmdStr[after+1:], '}')
+		if endBrace <= 0 {
+			return "", false, start, false
+		}
+		innerLow := stripPowerShellScopePrefix(low[after+1 : after+1+endBrace])
+		if innerLow != "args" {
+			return "", false, start, false
+		}
+		after = after + 1 + endBrace + 1
+	} else {
+		remLow := low[after:]
+		trimmedScope := stripPowerShellScopePrefix(remLow)
+		scopeLen := len(remLow) - len(trimmedScope)
+		if !strings.HasPrefix(trimmedScope, "args") {
+			return "", false, start, false
+		}
+		after = after + scopeLen + 4
+		if after < len(cmdStr) && isASCIIIdentChar(cmdStr[after]) {
+			return "", false, start, false
+		}
+	}
+	if after < len(cmdStr) && cmdStr[after] == '[' {
+		endBr := strings.IndexByte(cmdStr[after+1:], ']')
+		if endBr > 0 {
+			return cmdStr[after+1 : after+1+endBr], true, after + 1 + endBr + 1, true
+		}
+	}
+	return "", false, after, true
+}
+
 // substitutePowerShellCWAArgs substitutes PowerShell 7.4+ -CommandWithArgs /
-// -cwa positional argument references (`$args[0]`, `$args[-1]`, `$($args[-1])`,
-// `$args`, `@args`) into cmdStr using byte-length-preserving ASCII casefolding.
-// Returns hasUnresolved=true if any `$args[...]` could not be resolved cleanly.
+// -cwa positional argument references (`$args`, `@args`, `${args}`,
+// `$local:args`, `$args[0]`, `$args[-1]`, `$($args[-1])`, etc.) into cmdStr
+// using byte-length-preserving ASCII casefolding.
 func substitutePowerShellCWAArgs(cmdStr string, cwaArgs []string) (string, bool) {
 	low := asciiLowerString(cmdStr)
 	if !strings.Contains(low, "args") {
@@ -522,49 +613,29 @@ func substitutePowerShellCWAArgs(cmdStr string, cwaArgs []string) (string, bool)
 		}
 	}
 	for i := 0; i < len(cmdStr); {
-		// Handle `$($args[k])` subexpression wrapper cleanly (including negative indices).
-		if i+8 < len(cmdStr) && cmdStr[i] == '$' && cmdStr[i+1] == '(' && low[i+2:i+8] == "$args[" {
-			endBr := strings.IndexByte(cmdStr[i+8:], ']')
-			if endBr > 0 && i+8+endBr+1 < len(cmdStr) && cmdStr[i+8+endBr+1] == ')' {
-				if idx, ok := resolvePowerShellArgsIndex(cmdStr[i+8:i+8+endBr], len(cwaArgs)); ok {
+		if indexExpr, hasIdx, endIdx, ok := matchPowerShellArgsRef(cmdStr, low, i); ok {
+			if hasIdx {
+				if idx, valid := resolvePowerShellArgsIndex(indexExpr, len(cwaArgs)); valid {
 					b.WriteString(formatPowerShellCWAArgValue(cwaArgs[idx]))
-					i = i + 8 + endBr + 2
+					i = endIdx
 					continue
 				}
 				if len(cwaArgs) > 0 {
 					writeAllArgs()
-					i = i + 8 + endBr + 2
+					i = endIdx
 					continue
 				}
 				hasUnresolved = true
-			}
-		}
-		if i+5 <= len(cmdStr) && (cmdStr[i] == '$' || cmdStr[i] == '@') && low[i+1:i+5] == "args" {
-			after := i + 5
-			if after < len(cmdStr) && cmdStr[after] == '[' {
-				endBr := strings.IndexByte(cmdStr[after+1:], ']')
-				if endBr > 0 {
-					if idx, ok := resolvePowerShellArgsIndex(cmdStr[after+1:after+1+endBr], len(cwaArgs)); ok {
-						b.WriteString(formatPowerShellCWAArgValue(cwaArgs[idx]))
-						i = after + 1 + endBr + 1
-						continue
-					}
-					if len(cwaArgs) > 0 {
-						writeAllArgs()
-						i = after + 1 + endBr + 1
-						continue
-					}
-					hasUnresolved = true
-				}
-			} else if after == len(cmdStr) || !isASCIIIdentChar(cmdStr[after]) {
-				if len(cwaArgs) > 0 {
-					writeAllArgs()
-				} else {
-					hasUnresolved = true
-				}
-				i = after
+				i = endIdx
 				continue
 			}
+			if len(cwaArgs) > 0 {
+				writeAllArgs()
+			} else {
+				hasUnresolved = true
+			}
+			i = endIdx
+			continue
 		}
 		b.WriteByte(cmdStr[i])
 		i++

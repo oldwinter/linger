@@ -227,6 +227,17 @@ func unwrapWindowsWSLTarget(args []string) (exe string, rest []string, posixCmd 
 	return "", nil, "", false
 }
 
+func extractPosixCCommand(cmdArgs []string) string {
+	script := cmdArgs[0]
+	if len(cmdArgs) > 1 {
+		if hasPosixPositionalRef(script) || (len(cmdArgs) >= 3 && strings.ContainsAny(script, " \t")) {
+			return substitutePosixPositionalArgs(script, cmdArgs[1], cmdArgs[2:])
+		}
+		return unwrapMatchingQuotes(strings.Join(cmdArgs, " "))
+	}
+	return script
+}
+
 func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe string, directRest []string, ok bool) {
 	if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
 		segs := splitPosixShellSegments(args[0])
@@ -236,16 +247,20 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 			return "", "", nil, false
 		}
 	}
+	sawC := false
 	for i := 0; i < len(args); i++ {
 		tok := stripWindowsPairedInlineQuotes(strings.TrimSpace(args[i]))
 		if tok == "" {
 			continue
 		}
 		if tok == "--" {
-			if i+1 < len(args) {
-				return "", args[i+1], args[i+2:], true
+			if i+1 >= len(args) {
+				return "", "", nil, false
 			}
-			return "", "", nil, false
+			if sawC {
+				return extractPosixCCommand(args[i+1:]), "", nil, true
+			}
+			return "", args[i+1], args[i+2:], true
 		}
 		low := asciiLowerString(tok)
 		if low == "--login" || low == "--noprofile" || low == "--norc" || low == "--posix" || low == "--restricted" {
@@ -285,24 +300,15 @@ func unwrapWindowsPosixShellTarget(args []string) (posixCmd string, directExe st
 				i++
 			}
 			if hasC {
-				if i+1 >= len(args) {
-					return "", "", nil, false
-				}
-				script := args[i+1]
-				if i+2 < len(args) {
-					if hasPosixPositionalRef(script) || (i+3 < len(args) && strings.ContainsAny(script, " \t")) {
-						arg0 := args[i+2]
-						posArgs := args[i+3:]
-						return substitutePosixPositionalArgs(script, arg0, posArgs), "", nil, true
-					}
-					return unwrapMatchingQuotes(strings.Join(args[i+1:], " ")), "", nil, true
-				}
-				return script, "", nil, true
+				sawC = true
 			}
 			continue
 		}
 		if strings.HasPrefix(low, "-") {
 			return "", "", nil, false
+		}
+		if sawC {
+			return extractPosixCCommand(args[i:]), "", nil, true
 		}
 		return "", args[i], args[i+1:], true
 	}
@@ -799,29 +805,19 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		return out, len(out) > 0
 	}
 	vars := make(map[string]string)
+	homeMutated := false
 	for _, seg := range segs {
-		segArgv, _ := substitutePosixSegmentVars(seg.argv, seg.quoted, vars)
-		// Capture simple `VAR=VAL` / `export VAR=VAL` bindings across segments
-		// so `A="C:/.../1Password.exe"; "$A"` and `X=-D1Password; sftp $X` resolve.
-		bindStart := 0
-		if len(segArgv) > 1 {
-			switch asciiLowerString(strings.TrimSpace(segArgv[0])) {
-			case "export", "local", "declare", "typeset", "readonly":
-				bindStart = 1
-			}
+		groupArgv, groupQuoted := stripPosixGroupingTokens(seg.argv, seg.quoted)
+		if len(groupArgv) == 0 {
+			continue
 		}
-		allBindings := bindStart < len(segArgv)
-		for j := bindStart; j < len(segArgv); j++ {
-			if !isPosixEnvAssignment(segArgv[j]) {
-				allBindings = false
-				break
+		segArgv, _ := substitutePosixSegmentVars(groupArgv, groupQuoted, vars)
+		if bindings, mutHome, isBindingOnly := extractPosixSegmentVarBindings(segArgv); isBindingOnly {
+			if mutHome {
+				homeMutated = true
 			}
-		}
-		if allBindings {
-			for j := bindStart; j < len(segArgv); j++ {
-				if name, val, ok := extractPosixAssignmentBinding(segArgv[j]); ok {
-					vars[name] = val
-				}
+			for k, v := range bindings {
+				vars[k] = v
 			}
 			if seg.unsafe && seg.rawText != "" {
 				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
@@ -830,6 +826,7 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 		}
 		// Record inline leading `VAR=VAL` bindings for this segment as well.
 		segVars := vars
+		segHomeMutated := homeMutated
 		hasInlineBind := false
 		for _, tok := range segArgv {
 			if name, val, ok := extractPosixAssignmentBinding(tok); ok {
@@ -841,6 +838,9 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 					hasInlineBind = true
 				}
 				segVars[name] = val
+				if name == "HOME" {
+					segHomeMutated = true
+				}
 			} else {
 				break
 			}
@@ -867,19 +867,21 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			}
 			continue
 		}
-		// Executable-position `$VAR` fails closed; only read-only `$HOME` / `${HOME}`
-		// in non-command data slots (such as echo or tar -f $HOME/out.tar) stays benign.
+		// Executable-position `$VAR` fails closed; only read-only unmutated
+		// `$HOME` / `${HOME}` in non-command data slots stays benign.
 		exeHasDollar := strings.ContainsRune(argv[0], '$')
-		exeUnsafe := seg.unsafe || exeHasDollar
+		exeUnsafe := seg.unsafe || exeHasDollar || (segHomeMutated && strings.ContainsRune(seg.rawText, '$'))
 		if !exeUnsafe && !seg.pipedOut && (strings.EqualFold(argv[0], "echo") || strings.EqualFold(argv[0], "printf")) {
 			continue
 		}
 		if exeHasDollar {
 			out = append(out, windowsFailClosedBlockedAppDesktop("dynamic POSIX shell variable target"))
 		}
-		if kind := windowsStructuredLauncherKindForExe(argv[0]); kind != winStructuredLauncherNone {
+		if windowsStructuredLauncherKindForExe(argv[0]) != winStructuredLauncherNone ||
+			windowsWrapperKindForExe(argv[0]) != winWrapperNone ||
+			isWindowsIndirectLauncher(argv[0]) {
 			for _, a := range argv[1:] {
-				if hasNonHomePosixVar(a) {
+				if hasUnsafePosixVarInLauncherArg(a, segHomeMutated) {
 					out = append(out, windowsFailClosedBlockedAppDesktop("unresolved POSIX variable in launcher argument"))
 					break
 				}
@@ -893,7 +895,12 @@ func analyzePosixShellCommandStringWithFallback(raw string, depth int, allowTail
 			continue
 		}
 		out = append(out, windowsDesktopCandidatesFromString(argv[0], true)...)
-		if exeUnsafe {
+		if isWindowsIndirectLauncher(argv[0]) && len(argv) > 1 {
+			out = append(out, windowsDesktopCandidatesFromLaunchPayloadWithFallback(map[string]any{"arguments": argv[1:]}, []string{argv[0]}, allowTailFallback)...)
+			if exeUnsafe {
+				out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
+			}
+		} else if exeUnsafe {
 			out = append(out, extractWindowsCommandArgCandidatesPlainWithFallback(seg.rawText, true, 0, allowTailFallback)...)
 		} else {
 			for _, arg := range argv[1:] {
