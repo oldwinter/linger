@@ -368,21 +368,20 @@ describe("AboutSettingsPage", () => {
       within(channelGroup).getByRole("radio", { name: "Stable" }),
     ).toHaveAttribute("aria-checked", "true");
     fireEvent.click(within(channelGroup).getByRole("radio", { name: "Daily" }));
-    await waitFor(() =>
-      expect(setPreferences).toHaveBeenCalledWith({ channel: "daily" }),
-    );
-    expect(screen.getByText(/One version a day at 04:00 CST/i)).toBeVisible();
+    expect(
+      await screen.findByText(/One version a day at 04:00 CST/i),
+    ).toBeVisible();
+    expect(setPreferences).toHaveBeenCalledWith({ channel: "daily" });
 
     // Toggle automatic background download off.
     const autoDownloadSwitch = screen.getByRole("switch", {
       name: "Download updates automatically",
     });
     fireEvent.click(autoDownloadSwitch);
-    await waitFor(() =>
-      expect(setPreferences).toHaveBeenCalledWith({
-        autoDownloadUpdates: false,
-      }),
-    );
+    await waitFor(() => expect(autoDownloadSwitch).not.toBeChecked());
+    expect(setPreferences).toHaveBeenCalledWith({
+      autoDownloadUpdates: false,
+    });
 
     // Emit a manual-download available update and verify Download button triggers download().
     act(() => {
@@ -892,7 +891,9 @@ describe("AboutSettingsPage", () => {
 
       expect(await screen.findByText("v0.10.4")).toBeVisible();
       expect(
-        screen.getByText("You are up to date on the Every version channel."),
+        await screen.findByText(
+          "You are up to date on the Every version channel.",
+        ),
       ).toBeVisible();
 
       const heroActions = screen.getByTestId("about-hero-actions");
@@ -1133,6 +1134,7 @@ describe("AboutSettingsPage", () => {
         name: "Try again",
       });
       expect(inlineRetry).toBeVisible();
+      await waitFor(() => expect(inlineRetry).toBeEnabled());
 
       // 4. New version found: automatically triggers modal open AND renders prominent upgrade card.
       fireEvent.click(inlineRetry);
@@ -1697,6 +1699,58 @@ describe("AboutSettingsPage", () => {
     expect(screen.queryByText("Update preferences saved.")).toBeNull();
   });
 
+  it("keeps technical diagnostics open and renders Last manifest URL once delayed getInfo hydrates", async () => {
+    let resolveInfo!: (info: DesktopAboutInfo) => void;
+    const malformedInfo = {
+      ...sampleAboutInfo(),
+      updateDiagnostics: {
+        ...sampleAboutInfo().updateDiagnostics,
+        lastManifestUrl: { url: "https://example.test/manifest.json" },
+      },
+    } as unknown as DesktopAboutInfo;
+
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      version: "0.3.12",
+      platform: "darwin",
+      about: {
+        getInfo: vi.fn(
+          () =>
+            new Promise<DesktopAboutInfo>((resolve) => {
+              resolveInfo = resolve;
+            }),
+        ),
+        revealPath: vi.fn(async () => undefined),
+        openExternal: vi.fn(async () => undefined),
+        restartApp: vi.fn(async () => undefined),
+      },
+      update: {
+        getState: vi.fn(async () => ({ kind: "idle" as const })),
+        onState: () => () => undefined,
+        check: vi.fn(async () => undefined),
+        install: vi.fn(async () => undefined),
+        setPreferences: vi.fn(async () => malformedInfo),
+      },
+    };
+
+    renderAboutPage();
+    expect(await screen.findByText("v0.3.12")).toBeVisible();
+
+    // User expands technical diagnostics before async getInfo() resolves.
+    const summary = screen.getByText("Technical & update diagnostics");
+    const details = summary.closest("details");
+    expect(details).not.toBeNull();
+    fireEvent.click(summary);
+    expect(details?.open).toBe(true);
+    expect(screen.queryByText("Last manifest URL")).toBeNull();
+
+    await act(async () => {
+      resolveInfo(malformedInfo);
+    });
+
+    expect(details?.open).toBe(true);
+    expect(await screen.findByText("Last manifest URL")).toBeVisible();
+  });
+
   it("surfaces localized actionFailed on raw IPC rejection without onState failure and avoids double alerts when onState already reported failure (P2-7)", async () => {
     const info = sampleAboutInfo();
     let pushState: ((next: DesktopUpdateState) => void) | undefined;
@@ -1740,7 +1794,7 @@ describe("AboutSettingsPage", () => {
 
     renderAboutPage();
     const heroActions = await screen.findByTestId("about-hero-actions");
-    const restartToUpdateBtn = within(heroActions).getByRole("button", {
+    const restartToUpdateBtn = await within(heroActions).findByRole("button", {
       name: "Restart to update",
     });
     expect(restartToUpdateBtn).toHaveAttribute("data-voice-risk", "never");
@@ -1757,6 +1811,9 @@ describe("AboutSettingsPage", () => {
     rejectWithState = true;
     fireEvent.click(restartToUpdateBtn);
     await waitFor(() => expect(install).toHaveBeenCalledTimes(2));
+    expect(
+      await screen.findByRole("button", { name: "Try again" }),
+    ).toBeEnabled();
     expect(screen.queryByTestId("about-update-action-error")).toBeNull();
     expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
@@ -2428,6 +2485,7 @@ describe("AboutSettingsPage", () => {
     );
 
     const heroActions = await screen.findByTestId("about-hero-actions");
+    await waitFor(() => expect(listeners.size).toBe(2));
     const checkBtn = within(heroActions).getByRole("button", {
       name: "Check for updates",
     });
@@ -2565,6 +2623,7 @@ describe("AboutSettingsPage", () => {
     );
 
     await screen.findByTestId("about-hero-actions");
+    await waitFor(() => expect(listeners.size).toBe(2));
 
     // 1. Open sheet and start Download A (download 1 hangs -> holds sheetActionInFlightRef).
     act(() => {

@@ -84,8 +84,8 @@ describe("TeamHubLoginPage", () => {
 
     blocked.unmount();
     renderAuthenticationPage({ login }, { queryClient, onAuthenticated });
-    await waitFor(() => expect(access).toHaveBeenCalledTimes(2));
-    expect(screen.getByLabelText("Password")).toBeVisible();
+    expect(await screen.findByLabelText("Password")).toBeVisible();
+    expect(access).toHaveBeenCalledTimes(2);
     expect(login).not.toHaveBeenCalled();
     fillSignIn();
     fireEvent.click(screen.getByRole("button", { name: "Log in" }));
@@ -337,7 +337,10 @@ describe("TeamHubLoginPage", () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
     fireEvent.submit(form);
-    await act(async () => release({ id: "late", identity: { actors: [] } }));
+    await act(async () => {
+      release({ id: "late", identity: { actors: [] } });
+      await vi.advanceTimersByTimeAsync(1);
+    });
     fireEvent.submit(form);
     expect(login).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("button", { name: "Log in" })).toBeDisabled();
@@ -1137,17 +1140,20 @@ describe("TeamHubLoginPage enterprise SSO hardening (#1097)", () => {
 
   it("survives Go null providers slice on /login without crashing", async () => {
     const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/enterprise/sso/providers", () => ({
-      enterprise_mode: true,
-      providers: null,
-    }));
+    let providersRequested = false;
+    runtime.server.on("GET", "/v0/enterprise/sso/providers", () => {
+      providersRequested = true;
+      return {
+        enterprise_mode: true,
+        providers: null,
+      };
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
 
     render(
-      <QueryClientProvider
-        client={
-          new QueryClient({ defaultOptions: { queries: { retry: false } } })
-        }
-      >
+      <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
           <MemoryRouter initialEntries={["/login"]}>
             <TeamHubLoginPage />
@@ -1156,7 +1162,14 @@ describe("TeamHubLoginPage enterprise SSO hardening (#1097)", () => {
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByLabelText("Email")).toBeVisible();
+    await waitFor(() =>
+      expect(
+        queryClient.getQueryState(enterpriseQueryKeys.publicSSOProviders())
+          ?.status,
+      ).toBe("success"),
+    );
+    expect(providersRequested).toBe(true);
+    expect(screen.getByLabelText("Email")).toBeVisible();
     expect(
       screen.getByLabelText("Password", { selector: "input" }),
     ).toBeVisible();
