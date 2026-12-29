@@ -171,72 +171,265 @@ func piIsTrimSpaceRune(r rune) bool {
 	return unicode.IsSpace(r) || r == '\uFEFF'
 }
 
-func piTrimToolPayloadSpace(s string) string {
-	return strings.TrimFunc(s, piIsTrimSpaceRune)
+func piIsPayloadIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
 
-func piStripOptionalInnerJSONFence(body string) string {
-	trimmed := piTrimToolPayloadSpace(body)
+func piIsPayloadIdentPart(b byte) bool {
+	return piIsPayloadIdentStart(b) || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '/'
+}
+
+func piTrimToolPayloadBoundsCounted(s string) (start, end, steps int) {
+	start, end = 0, len(s)
+	for start < end {
+		r, w := utf8.DecodeRuneInString(s[start:min(end, start+utf8.UTFMax)])
+		steps += w
+		if !piIsTrimSpaceRune(r) {
+			break
+		}
+		start += w
+	}
+	for end > start {
+		r, w := utf8.DecodeLastRuneInString(s[start:end])
+		steps += w
+		if !piIsTrimSpaceRune(r) {
+			break
+		}
+		end -= w
+	}
+	return start, end, steps
+}
+
+func piUnwrapOptionalInnerJSONFenceCounted(body string) (inner string, hasInnerFence bool, steps int) {
+	s, e, trimSteps := piTrimToolPayloadBoundsCounted(body)
+	steps += trimSteps
+	trimmed := body[s:e]
 	if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
-		return trimmed
+		return trimmed, false, steps
 	}
 	ch := trimmed[0]
 	fenceLen := 0
 	for fenceLen < len(trimmed) && trimmed[fenceLen] == ch {
+		steps++
 		fenceLen++
 	}
 	if fenceLen < 3 {
-		return trimmed
+		return trimmed, false, steps
 	}
 	lineEnd, contentStart := -1, -1
 	for i := fenceLen; i < len(trimmed); i++ {
+		steps++
 		if w := piLineBreakWidth(trimmed, i, len(trimmed)); w > 0 {
 			lineEnd, contentStart = i, i+w
 			break
 		}
 	}
 	if lineEnd < 0 {
-		return trimmed
-	}
-	if header := strings.ToLower(piTrimToolPayloadSpace(trimmed[fenceLen:lineEnd])); header != "" && header != "json" {
-		return trimmed
-	}
-	inner := trimmed[contentStart:]
-	if closer := strings.Repeat(string(ch), fenceLen); strings.HasSuffix(inner, closer) {
-		before := inner[:len(inner)-fenceLen]
-		for len(before) > 0 && (before[len(before)-1] == ' ' || before[len(before)-1] == '\t' || before[len(before)-1] == ch) {
-			before = before[:len(before)-1]
+		hs, he, hSteps := piTrimToolPayloadBoundsCounted(trimmed[fenceLen:])
+		steps += hSteps
+		header := strings.ToLower(trimmed[fenceLen+hs : fenceLen+he])
+		const jsonInfo = "json"
+		if len(header) <= len(jsonInfo) && jsonInfo[:len(header)] == header {
+			return "", true, steps
 		}
-		if len(before) == 0 || before[len(before)-1] == '\n' || before[len(before)-1] == '\r' {
-			inner = before
+		return trimmed, false, steps
+	}
+	hs, he, hSteps := piTrimToolPayloadBoundsCounted(trimmed[fenceLen:lineEnd])
+	steps += hSteps
+	if header := strings.ToLower(trimmed[fenceLen+hs : fenceLen+he]); header != "" && header != "json" {
+		return trimmed, false, steps
+	}
+	rest := trimmed[contentStart:]
+	if len(rest) >= fenceLen {
+		matchesCloser := true
+		for k := 0; k < fenceLen; k++ {
+			steps++
+			if rest[len(rest)-fenceLen+k] != ch {
+				matchesCloser = false
+				break
+			}
+		}
+		if matchesCloser {
+			before := rest[:len(rest)-fenceLen]
+			for len(before) > 0 && (before[len(before)-1] == ' ' || before[len(before)-1] == '\t' || before[len(before)-1] == ch) {
+				steps++
+				before = before[:len(before)-1]
+			}
+			if len(before) == 0 || before[len(before)-1] == '\n' || before[len(before)-1] == '\r' {
+				rest = before
+			}
 		}
 	}
-	return piTrimToolPayloadSpace(inner)
+	is, ie, iSteps := piTrimToolPayloadBoundsCounted(rest)
+	steps += iSteps
+	return rest[is:ie], true, steps
 }
 
-func piPayloadLooksJSONLike(raw string) bool {
-	trimmed := piStripOptionalInnerJSONFence(raw)
-	return trimmed != "" && (trimmed[0] == '{' || trimmed[0] == '[')
+func piPayloadLooksJSONLikeCounted(raw string) (bool, int) {
+	steps, i, n := 0, 0, len(raw)
+	for i < n {
+		r, w := utf8.DecodeRuneInString(raw[i:min(n, i+utf8.UTFMax)])
+		steps += w
+		if !piIsTrimSpaceRune(r) {
+			break
+		}
+		i += w
+	}
+	if i >= n {
+		return false, steps
+	}
+	if raw[i] == '{' || raw[i] == '[' {
+		return true, steps
+	}
+	if raw[i] != '`' && raw[i] != '~' {
+		return false, steps
+	}
+	ch, fenceLen := raw[i], 0
+	for i+fenceLen < n && raw[i+fenceLen] == ch {
+		steps++
+		fenceLen++
+	}
+	if fenceLen < 3 {
+		return false, steps
+	}
+	lineEnd, contentStart := -1, -1
+	for k := i + fenceLen; k < n; k++ {
+		steps++
+		if w := piLineBreakWidth(raw, k, n); w > 0 {
+			lineEnd, contentStart = k, k+w
+			break
+		}
+	}
+	if lineEnd < 0 {
+		return false, steps
+	}
+	hs, he, hSteps := piTrimToolPayloadBoundsCounted(raw[i+fenceLen : lineEnd])
+	steps += hSteps
+	if header := strings.ToLower(raw[i+fenceLen+hs : i+fenceLen+he]); header != "" && header != "json" {
+		return false, steps
+	}
+	for contentStart < n {
+		r, w := utf8.DecodeRuneInString(raw[contentStart:min(n, contentStart+utf8.UTFMax)])
+		steps += w
+		if !piIsTrimSpaceRune(r) {
+			break
+		}
+		contentStart += w
+	}
+	return contentStart < n && (raw[contentStart] == '{' || raw[contentStart] == '['), steps
 }
 
-// piPayloadLooksToolAttempt reports whether a closed raw <tool_call> body looks
-// like a valid, malformed, scalar-JSON, or empty tool-call payload while
-// preserving the non-empty plain-prose documentation exception
-// (<tool_call>plain prose example</tool_call>).
+func piLooksStructuredCallOrKV(trimmed string) (bool, int) {
+	n := len(trimmed)
+	if n == 0 || !piIsPayloadIdentStart(trimmed[0]) {
+		return false, 1
+	}
+	steps, k := 1, 1
+	for k < n && piIsPayloadIdentPart(trimmed[k]) {
+		steps++
+		k++
+	}
+	if k >= n {
+		return false, steps
+	}
+	if trimmed[k] == '(' {
+		return true, steps + 1
+	}
+	if trimmed[k] == ':' {
+		steps++
+		v := k + 1
+		for v < n && (trimmed[v] == ' ' || trimmed[v] == '\t') {
+			steps++
+			v++
+		}
+		if v >= n {
+			return true, steps
+		}
+		switch trimmed[v] {
+		case '"', '\'', '{', '[', '`':
+			return true, steps + 1
+		}
+		q := v
+		for q < n {
+			steps++
+			c := trimmed[q]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ';' {
+				break
+			}
+			q++
+		}
+		if q > v {
+			r := q
+			for r < n && (trimmed[r] == ' ' || trimmed[r] == '\t') {
+				steps++
+				r++
+			}
+			if r >= n || trimmed[r] == ',' || trimmed[r] == ';' || trimmed[r] == '\r' || trimmed[r] == '\n' {
+				return true, steps
+			}
+		}
+		return false, steps
+	}
+	p := k
+	for p < n && (trimmed[p] == ' ' || trimmed[p] == '\t') {
+		steps++
+		p++
+	}
+	return p < n && trimmed[p] == '=', steps + 1
+}
+
+// piPayloadLooksToolAttempt reports whether a raw <tool_call> body looks like
+// a valid, malformed, scalar-JSON, call-expression, key/value, or empty
+// tool-call payload while preserving the plain-prose documentation exception
+// (including embedded citations or placeholders such as [1] or {name}).
 func piPayloadLooksToolAttempt(raw string) bool {
-	trimmed := piStripOptionalInnerJSONFence(raw)
-	if trimmed == "" {
-		return true
+	ok, _ := piPayloadLooksToolAttemptCounted(raw)
+	return ok
+}
+
+func piPayloadLooksToolAttemptCounted(raw string) (bool, int) {
+	trimmed, hasInnerFence, steps := piUnwrapOptionalInnerJSONFenceCounted(raw)
+	if trimmed == "" || hasInnerFence {
+		return true, steps
 	}
 	switch trimmed[0] {
 	case '{', '[', '"', '<':
-		return true
+		return true, steps + 1
 	}
-	last := trimmed[len(trimmed)-1]
-	if last == '}' || last == ']' || strings.ContainsAny(trimmed, "{}[]") || strings.Contains(trimmed, `":`) {
-		return true
+	if last := trimmed[len(trimmed)-1]; last == '}' || last == ']' {
+		return true, steps + 1
 	}
-	return json.Valid([]byte(trimmed))
+	ok, callSteps := piLooksStructuredCallOrKV(trimmed)
+	steps += callSteps
+	if ok {
+		return true, steps
+	}
+	hasSpace := false
+	for i := 0; i < len(trimmed); i++ {
+		steps++
+		c := trimmed[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			hasSpace = true
+			continue
+		}
+		if c == '"' && i+1 < len(trimmed) && trimmed[i+1] == ':' {
+			return true, steps
+		}
+		if c == '{' || c == '[' {
+			m := i + 1
+			for m < len(trimmed) && piIsJSONSpace(trimmed[m]) {
+				steps++
+				m++
+			}
+			if m < len(trimmed) && trimmed[m] == '"' {
+				return true, steps
+			}
+		}
+	}
+	if !hasSpace && len(trimmed) <= 64 && json.Valid([]byte(trimmed)) {
+		return true, steps + len(trimmed)
+	}
+	return false, steps
 }
 
 func piScanTagHeaderClose(text string, afterName, limit int) (endPos int, selfClose, closed bool, steps int) {
@@ -579,12 +772,54 @@ func piIsDisallowedPreambleInlineByte(b byte) bool {
 
 func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, closeLower string, maxBlockBytes int) (closePos int, nested bool, steps int) {
 	limit := min(textLimit, contentStart+maxBlockBytes+len(closeLower))
-	sub, rawWindow := text[:limit], text[contentStart:limit]
-	jsonLike := piStripOptionalInnerJSONFence(rawWindow) != "" && piPayloadLooksToolAttempt(rawWindow)
-	inString, escaped, prevIdent, fallbackClose := false, false, false, -1
+	sub := text[:limit]
+	inString, escaped, prevIdent := false, false, false
+	jsonDepth, sawJSONToken, afterColon := 0, false, false
+	ambiguousClose, fallbackClose := -1, -1
+
 	for i := contentStart; i < limit; i++ {
 		steps++
 		ch := text[i]
+		if ch == '<' {
+			if !inString {
+				if piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
+					if jsonDepth == 0 && !afterColon {
+						return i, false, steps
+					}
+					ambiguousClose = i
+					afterColon = false
+					prevIdent = false
+					steps += len(closeLower) - 1
+					i += len(closeLower) - 1
+					continue
+				}
+				if piMatchesASCIICaseInsensitiveAt(sub, i, openLower) {
+					if ambiguousClose != -1 {
+						return ambiguousClose, false, steps
+					}
+					return -1, true, steps
+				}
+			} else if ambiguousClose != -1 {
+				if piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
+					ambiguousClose = i
+					inString, escaped, prevIdent, afterColon = false, false, false, false
+					if jsonDepth == 0 {
+						return i, false, steps
+					}
+					steps += len(closeLower) - 1
+					i += len(closeLower) - 1
+					continue
+				}
+				if piMatchesASCIICaseInsensitiveAt(sub, i, openLower) {
+					return ambiguousClose, false, steps
+				}
+			} else if fallbackClose == -1 && piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
+				fallbackClose = i
+			}
+		}
+		if i-contentStart > maxBlockBytes && ambiguousClose != -1 {
+			return ambiguousClose, false, steps
+		}
 		if inString {
 			if escaped {
 				escaped = false
@@ -592,30 +827,44 @@ func piFindTagBlockClose(text string, contentStart, textLimit int, openLower, cl
 				escaped = true
 			} else if ch == '"' {
 				inString, prevIdent = false, false
-			} else if !jsonLike && fallbackClose == -1 && ch == '<' && piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
-				fallbackClose = i
 			}
 			continue
 		}
-		if ch == '"' {
+		switch ch {
+		case '"':
 			if !prevIdent {
 				inString = true
+				sawJSONToken = true
 			}
+			prevIdent, afterColon = false, false
+		case '{', '[':
+			jsonDepth++
+			sawJSONToken = true
+			prevIdent, afterColon = false, false
+		case '}', ']':
+			if jsonDepth > 0 {
+				jsonDepth--
+			}
+			prevIdent, afterColon = false, false
+		case ':':
+			afterColon = sawJSONToken
 			prevIdent = false
-		} else if ch == '<' {
+		case ' ', '\t', '\n', '\r':
 			prevIdent = false
-			if piMatchesASCIICaseInsensitiveAt(sub, i, closeLower) {
-				return i, false, steps
-			}
-			if piMatchesASCIICaseInsensitiveAt(sub, i, openLower) {
-				return -1, true, steps
-			}
-		} else {
+		default:
 			prevIdent = piNameByte(ch)
+			afterColon = false
 		}
 	}
-	if !jsonLike && fallbackClose != -1 {
-		return fallbackClose, false, steps
+	if ambiguousClose != -1 {
+		return ambiguousClose, false, steps
+	}
+	if fallbackClose != -1 {
+		attempt, attemptSteps := piPayloadLooksToolAttemptCounted(text[contentStart:fallbackClose])
+		steps += attemptSteps
+		if !attempt {
+			return fallbackClose, false, steps
+		}
 	}
 	return -1, false, steps
 }
@@ -836,7 +1085,8 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 			steps += tagSteps
 			if nested || closePos == -1 {
 				res.UnrecoveredCandidate = true
-				jsonLike := piPayloadLooksJSONLike(text[contentStart:min(scanLimit, contentStart+piRawToolCallMaxBlockBytes)])
+				jsonLike, jlSteps := piPayloadLooksJSONLikeCounted(text[contentStart:min(scanLimit, contentStart+piRawToolCallMaxBlockBytes)])
+				steps += jlSteps
 				if !nested && len(text)-contentStart > piRawToolCallMaxBlockBytes {
 					res.ExceededBounds = true
 				} else {
@@ -872,7 +1122,9 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 			}
 			if closeEnd == -1 {
 				res.UnrecoveredCandidate, res.Malformed = true, true
-				res.UnclosedJSONLike = piPayloadLooksJSONLike(text[fence.contentStart:scanLimit])
+				jsonLike, jlSteps := piPayloadLooksJSONLikeCounted(text[fence.contentStart:min(scanLimit, fence.contentStart+piRawToolCallMaxBlockBytes)])
+				steps += jlSteps
+				res.UnclosedJSONLike = jsonLike
 				break
 			}
 			res.Blocks = append(res.Blocks, piRawToolCallBlock{Kind: "fenced_tool_call", Raw: text[fence.contentStart:closeLineStart]})
@@ -962,7 +1214,13 @@ func piExtractRawToolCallBlocks(text string) piRawToolCallScan {
 
 	if !res.Malformed && !res.UnclosedJSONLike {
 		for _, blk := range res.Blocks {
-			if blk.Kind != "xml_tool_call" || piPayloadLooksToolAttempt(blk.Raw) {
+			if blk.Kind != "xml_tool_call" {
+				res.UnrecoveredCandidate = true
+				break
+			}
+			attempt, attemptSteps := piPayloadLooksToolAttemptCounted(blk.Raw)
+			steps += attemptSteps
+			if attempt {
 				res.UnrecoveredCandidate = true
 				break
 			}

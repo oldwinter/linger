@@ -33,8 +33,8 @@ var (
 
 // piToolBlockLimit bounds a leaked XML tool block (<tool_call>...</tool_call>
 // or <tool_response>...</tool_response>). Blocks longer than this or left
-// unclosed fall back to literal text so memory stays bounded and chunk
-// invariance holds across all split boundaries.
+// unclosed fall back to bounded suppression or literal plain-prose text so
+// memory stays bounded and chunk invariance holds across all split boundaries.
 const piToolBlockLimit = 16 * 1024
 
 const piAltQuote = `<|"|>`
@@ -67,834 +67,17 @@ const (
 )
 
 const (
-	piMDContainerQuote uint8 = 1
-	piMDContainerList  uint8 = 2
+	piSetextULLead uint8 = iota
+	piSetextULBlankOrIndent
+	piSetextULChars
+	piSetextULPara
+	piSetextULBlockCheck
+	piSetextULAbort
 )
-
-const (
-	piMDLeafNone uint8 = iota
-	piMDLeafParagraph
-	piMDLeafIndented
-)
-
-const (
-	piMDPhaseMatch uint8 = iota
-	piMDPhaseAfterQuote
-	piMDPhaseOpen
-	piMDPhasePendingBullet
-	piMDPhasePendingOrdered
-	piMDPhaseAfterListMarker
-	piMDPhaseThematicOrSetext
-	piMDPhaseATX
-	piMDPhaseOpaqueClose
-	piMDPhaseContent
-)
-
-type piMDContainer struct {
-	kind           uint8
-	contentCol     int
-	quoteCountUpTo int
-}
-
-func piMarkupNextCol(col int, b byte) int {
-	if b == '\t' {
-		return col + (4 - (col % 4))
-	}
-	return col + 1
-}
-
-// piMDLineState tracks Markdown documentation context (blockquotes, lazy
-// continuations, list items, ATX/setext headings, indented code lines, opaque
-// code fences, and inline code spans) across streamed public bytes in strictly
-// O(1) amortized time per byte without disabling private or control filtering.
-type piMDLineState struct {
-	containers             []piMDContainer
-	leaf                   uint8
-	inOpaqueFence          bool
-	opaqueFenceChar        byte
-	opaqueFenceLen         int
-	pendingFenceChar       byte
-	pendingFenceLen        int
-	inlineCodeTicks        int
-	pendingInlineTicks     int
-	inlineEscaped          bool
-	phase                  uint8
-	col                    int
-	baseCol                int
-	matchIdx               int
-	lineStartDepth         int
-	committedDepth         int
-	unmatchedLazyCandidate bool
-	afterQuoteMatching     bool
-	lineIndentedCode       bool
-	lineLazyQuote          bool
-	lineATXHeading         bool
-	lineSawContent         bool
-	bulletChar             byte
-	afterMarkerCol         int
-	orderedDigits          int
-	orderedIsOne           bool
-	orderedDelimSeen       bool
-	hrChar                 byte
-	hrCount                int
-	hrSetextOnly           bool
-	hrTrailingWS           bool
-	hrHadInternalSpace     bool
-	atxCount               int
-	fenceCloseSpaces       int
-	fenceCloseCount        int
-	fenceCloseTrail        bool
-	fenceCloseBad          bool
-}
-
-func (m *piMDLineState) pushContainer(kind uint8, contentCol int) {
-	quotes := 0
-	if len(m.containers) > 0 {
-		quotes = m.containers[len(m.containers)-1].quoteCountUpTo
-	}
-	if kind == piMDContainerQuote {
-		quotes++
-	}
-	m.containers = append(m.containers, piMDContainer{
-		kind:           kind,
-		contentCol:     contentCol,
-		quoteCountUpTo: quotes,
-	})
-}
-
-func (m *piMDLineState) truncateAtFirstUnmatchedQuote(fromIdx int) int {
-	n := len(m.containers)
-	if fromIdx >= n {
-		return n
-	}
-	totalQuotes := m.containers[n-1].quoteCountUpTo
-	beforeQuotes := 0
-	if fromIdx > 0 {
-		beforeQuotes = m.containers[fromIdx-1].quoteCountUpTo
-	}
-	if totalQuotes == beforeQuotes {
-		return n
-	}
-	keep := fromIdx
-	for keep < n && m.containers[keep].kind == piMDContainerList {
-		keep++
-	}
-	m.containers = m.containers[:keep]
-	return keep
-}
-
-func (m *piMDLineState) finalizePendingInlineTicks() {
-	if m.pendingInlineTicks == 0 {
-		return
-	}
-	run := m.pendingInlineTicks
-	m.pendingInlineTicks = 0
-	if m.inlineCodeTicks == 0 {
-		m.inlineCodeTicks = run
-	} else if m.inlineCodeTicks == run {
-		m.inlineCodeTicks = 0
-	}
-}
-
-func (m *piMDLineState) applyBacktickRun(run int) {
-	if run <= 0 {
-		return
-	}
-	if m.inlineCodeTicks == 0 {
-		m.inlineCodeTicks = run
-	} else if m.inlineCodeTicks == run {
-		m.inlineCodeTicks = 0
-	}
-}
-
-func (m *piMDLineState) beginNonToolFenceHeaderLine(ch byte, length int) {
-	m.dropUnmatchedContainers()
-	m.leaf = piMDLeafNone
-	m.pendingFenceChar = ch
-	m.pendingFenceLen = length
-	m.phase = piMDPhaseContent
-}
-
-func (m *piMDLineState) cancelPendingFenceHeader() {
-	m.pendingFenceChar = 0
-	m.pendingFenceLen = 0
-}
-
-func (m *piMDLineState) resetOpaqueCloseLine() {
-	m.fenceCloseSpaces = 0
-	m.fenceCloseCount = 0
-	m.fenceCloseTrail = false
-	m.fenceCloseBad = false
-}
-
-func (m *piMDLineState) beginLine() {
-	m.col = 0
-	m.baseCol = 0
-	m.matchIdx = 0
-	m.lineStartDepth = len(m.containers)
-	m.committedDepth = len(m.containers)
-	m.unmatchedLazyCandidate = false
-	m.afterQuoteMatching = false
-	m.lineIndentedCode = false
-	m.lineLazyQuote = false
-	m.lineATXHeading = false
-	m.lineSawContent = false
-	m.inlineEscaped = false
-	m.pendingFenceChar = 0
-	m.pendingFenceLen = 0
-	m.bulletChar = 0
-	m.afterMarkerCol = 0
-	m.orderedDigits = 0
-	m.orderedIsOne = false
-	m.orderedDelimSeen = false
-	m.hrChar = 0
-	m.hrCount = 0
-	m.hrSetextOnly = false
-	m.hrTrailingWS = false
-	m.hrHadInternalSpace = false
-	m.atxCount = 0
-	m.resetOpaqueCloseLine()
-	if len(m.containers) > 0 {
-		m.phase = piMDPhaseMatch
-	} else if m.inOpaqueFence {
-		m.phase = piMDPhaseOpaqueClose
-	} else {
-		m.phase = piMDPhaseOpen
-	}
-}
-
-func (m *piMDLineState) resolvePendingAsParagraph() {
-	if m.unmatchedLazyCandidate {
-		m.unmatchedLazyCandidate = false
-		m.lineLazyQuote = true
-	}
-	m.leaf = piMDLeafParagraph
-	m.lineSawContent = true
-	m.phase = piMDPhaseContent
-}
-
-func (m *piMDLineState) dropUnmatchedContainers() {
-	if m.unmatchedLazyCandidate {
-		m.unmatchedLazyCandidate = false
-		m.containers = m.containers[:m.committedDepth]
-		m.lineStartDepth = len(m.containers)
-		m.leaf = piMDLeafNone
-	}
-}
-
-func (m *piMDLineState) confirmNonFenceContent() {
-	if m.inOpaqueFence {
-		m.fenceCloseBad = true
-		return
-	}
-	m.resolvePendingAsParagraph()
-}
-
-func (m *piMDLineState) confirmFenceOpen(ch byte, length int) (topLevel bool) {
-	m.dropUnmatchedContainers()
-	m.leaf = piMDLeafNone
-	m.inlineCodeTicks = 0
-	m.pendingInlineTicks = 0
-	m.pendingFenceChar = 0
-	m.pendingFenceLen = 0
-	topLevel = !m.inOpaqueFence && !m.lineATXHeading && len(m.containers) == 0 && !m.lineIndentedCode && !m.lineLazyQuote
-	if !topLevel && !m.inOpaqueFence {
-		m.inOpaqueFence = true
-		m.opaqueFenceChar = ch
-		m.opaqueFenceLen = length
-	}
-	return topLevel
-}
-
-func (m *piMDLineState) canStartFenceCandidate(c byte) bool {
-	if m.inOpaqueFence || m.inlineEscaped || (c != '`' && c != '~') {
-		return false
-	}
-	switch m.phase {
-	case piMDPhaseMatch, piMDPhaseOpen, piMDPhaseAfterListMarker, piMDPhaseAfterQuote:
-		return true
-	default:
-		return false
-	}
-}
-
-func (m *piMDLineState) prepareBeforeFenceCandidate(c byte) bool {
-	if m.inOpaqueFence || m.inlineEscaped {
-		return false
-	}
-	switch m.phase {
-	case piMDPhaseAfterQuote:
-		m.baseCol = m.col
-		if m.afterQuoteMatching {
-			m.afterQuoteMatching = false
-			m.matchIdx++
-			if m.matchIdx < len(m.containers) {
-				m.phase = piMDPhaseMatch
-				return m.prepareBeforeFenceCandidate(c)
-			}
-			m.committedDepth = len(m.containers)
-		}
-		m.phase = piMDPhaseOpen
-		return m.col-m.baseCol <= 3
-	case piMDPhaseAfterListMarker:
-		m.dropUnmatchedContainers()
-		m.pushContainer(piMDContainerList, m.col)
-		m.baseCol = m.col
-		m.leaf = piMDLeafNone
-		m.inlineCodeTicks = 0
-		m.phase = piMDPhaseOpen
-		return true
-	case piMDPhaseMatch:
-		if m.leaf == piMDLeafParagraph && len(m.containers) > m.matchIdx {
-			m.committedDepth = m.matchIdx
-			m.unmatchedLazyCandidate = true
-			m.phase = piMDPhaseOpen
-			return m.col-m.baseCol <= 3
-		}
-		m.containers = m.containers[:m.matchIdx]
-		m.lineStartDepth = len(m.containers)
-		m.committedDepth = len(m.containers)
-		m.leaf = piMDLeafNone
-		m.inlineCodeTicks = 0
-		m.phase = piMDPhaseOpen
-		return m.col-m.baseCol <= 3
-	case piMDPhaseOpen:
-		return !m.lineIndentedCode && m.col-m.baseCol <= 3
-	default:
-		return false
-	}
-}
-
-func (m *piMDLineState) isSetextUnderlineLine() bool {
-	if m.leaf != piMDLeafParagraph || m.unmatchedLazyCandidate || m.inOpaqueFence || m.pendingFenceChar != 0 || m.hrHadInternalSpace {
-		return false
-	}
-	switch m.phase {
-	case piMDPhaseThematicOrSetext:
-		return (m.hrChar == '=' || m.hrChar == '-') && m.hrCount >= 1
-	case piMDPhasePendingBullet:
-		return m.bulletChar == '-' && m.hrCount == 0
-	case piMDPhaseAfterListMarker:
-		return m.bulletChar == '-' && m.hrChar == '-' && m.hrCount == 1
-	default:
-		return false
-	}
-}
-
-func (m *piMDLineState) protectsToolExample() bool {
-	if m.pendingFenceChar != 0 || m.lineATXHeading || m.lineLazyQuote || m.lineIndentedCode {
-		return true
-	}
-	switch m.phase {
-	case piMDPhaseMatch:
-		if m.matchIdx > 0 {
-			return true
-		}
-		if m.inOpaqueFence {
-			return m.col-m.baseCol >= 4
-		}
-		if m.leaf == piMDLeafParagraph && len(m.containers) > 0 {
-			return true
-		}
-		return m.col-m.baseCol >= 4
-	case piMDPhaseAfterQuote, piMDPhaseAfterListMarker, piMDPhaseOpaqueClose:
-		return true
-	case piMDPhaseOpen:
-		if m.col-m.baseCol >= 4 {
-			return true
-		}
-		return m.inOpaqueFence || m.unmatchedLazyCandidate || len(m.containers) > 0 || m.inlineCodeTicks > 0
-	default:
-		return m.inOpaqueFence || m.unmatchedLazyCandidate || len(m.containers) > 0 || m.inlineCodeTicks > 0
-	}
-}
-
-func (m *piMDLineState) observeNewline() {
-	m.finalizePendingInlineTicks()
-	if m.pendingFenceChar != 0 {
-		m.inOpaqueFence = true
-		m.opaqueFenceChar = m.pendingFenceChar
-		m.opaqueFenceLen = m.pendingFenceLen
-		m.inlineCodeTicks = 0
-		m.pendingFenceChar = 0
-		m.pendingFenceLen = 0
-		m.beginLine()
-		return
-	}
-	if m.isSetextUnderlineLine() {
-		m.containers = m.containers[:m.lineStartDepth]
-		m.leaf = piMDLeafNone
-		m.inlineCodeTicks = 0
-		m.beginLine()
-		return
-	}
-	switch m.phase {
-	case piMDPhaseOpaqueClose:
-		if !m.fenceCloseBad && m.fenceCloseCount >= m.opaqueFenceLen {
-			m.inOpaqueFence = false
-		}
-	case piMDPhaseMatch:
-		keep := m.truncateAtFirstUnmatchedQuote(m.matchIdx)
-		if keep < m.lineStartDepth && m.inOpaqueFence {
-			m.inOpaqueFence = false
-		}
-		if !m.inOpaqueFence {
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		}
-	case piMDPhaseAfterQuote:
-		m.baseCol = m.col
-		if m.afterQuoteMatching {
-			m.afterQuoteMatching = false
-			m.matchIdx++
-			keep := m.truncateAtFirstUnmatchedQuote(m.matchIdx)
-			if keep < m.lineStartDepth && m.inOpaqueFence {
-				m.inOpaqueFence = false
-			}
-		}
-		if !m.inOpaqueFence {
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		}
-	case piMDPhaseOpen:
-		if m.unmatchedLazyCandidate {
-			m.dropUnmatchedContainers()
-			m.inlineCodeTicks = 0
-		} else if !m.inOpaqueFence && !m.lineSawContent {
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		}
-	case piMDPhasePendingBullet:
-		if m.leaf != piMDLeafParagraph && !m.unmatchedLazyCandidate {
-			m.pushContainer(piMDContainerList, m.afterMarkerCol+1)
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		} else if m.unmatchedLazyCandidate {
-			m.lineLazyQuote = true
-		}
-	case piMDPhasePendingOrdered:
-		if m.orderedDelimSeen && m.leaf != piMDLeafParagraph && !m.unmatchedLazyCandidate {
-			m.pushContainer(piMDContainerList, m.afterMarkerCol+1)
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		} else {
-			m.resolvePendingAsParagraph()
-		}
-	case piMDPhaseAfterListMarker:
-		if m.leaf != piMDLeafParagraph && !m.unmatchedLazyCandidate {
-			m.pushContainer(piMDContainerList, m.afterMarkerCol+1)
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		} else {
-			m.resolvePendingAsParagraph()
-		}
-	case piMDPhaseThematicOrSetext:
-		isHR := !m.hrSetextOnly && m.hrCount >= 3
-		if isHR {
-			m.dropUnmatchedContainers()
-			m.containers = m.containers[:m.lineStartDepth]
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		} else if m.hrCount == 1 && (m.hrChar == '-' || m.hrChar == '*') && m.leaf != piMDLeafParagraph && !m.unmatchedLazyCandidate {
-			m.pushContainer(piMDContainerList, m.afterMarkerCol+1)
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-		} else {
-			m.resolvePendingAsParagraph()
-		}
-	case piMDPhaseATX:
-		m.dropUnmatchedContainers()
-		m.leaf = piMDLeafNone
-		m.inlineCodeTicks = 0
-	}
-	if m.lineATXHeading {
-		m.inlineCodeTicks = 0
-	}
-	m.beginLine()
-}
-
-func (m *piMDLineState) observeByte(c byte) {
-	if c == '\r' || c == '\n' {
-		m.observeNewline()
-		return
-	}
-
-	switch m.phase {
-	case piMDPhaseMatch:
-		if m.matchIdx >= len(m.containers) {
-			if m.inOpaqueFence {
-				m.phase = piMDPhaseOpaqueClose
-			} else {
-				m.phase = piMDPhaseOpen
-			}
-			m.observeByte(c)
-			return
-		}
-		target := m.containers[m.matchIdx]
-		if target.kind == piMDContainerQuote {
-			if c == ' ' || c == '\t' {
-				next := piMarkupNextCol(m.col, c)
-				if next-m.baseCol <= 3 {
-					m.col = next
-					return
-				}
-			} else if c == '>' && m.col-m.baseCol <= 3 {
-				m.col++
-				m.baseCol = m.col
-				m.afterQuoteMatching = true
-				m.phase = piMDPhaseAfterQuote
-				return
-			}
-		} else {
-			if c == ' ' || c == '\t' {
-				m.col = piMarkupNextCol(m.col, c)
-				if m.col >= target.contentCol {
-					m.baseCol = target.contentCol
-					m.matchIdx++
-					if m.matchIdx >= len(m.containers) {
-						m.committedDepth = len(m.containers)
-						if m.inOpaqueFence {
-							m.phase = piMDPhaseOpaqueClose
-						} else {
-							m.phase = piMDPhaseOpen
-						}
-					}
-				}
-				return
-			}
-		}
-		if m.inOpaqueFence {
-			m.inOpaqueFence = false
-			m.containers = m.containers[:m.matchIdx]
-			m.lineStartDepth = len(m.containers)
-			m.committedDepth = len(m.containers)
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-			m.phase = piMDPhaseOpen
-			m.observeByte(c)
-			return
-		}
-		if m.leaf == piMDLeafParagraph && len(m.containers) > m.matchIdx {
-			m.committedDepth = m.matchIdx
-			m.unmatchedLazyCandidate = true
-			m.phase = piMDPhaseOpen
-			m.observeByte(c)
-			return
-		}
-		m.containers = m.containers[:m.matchIdx]
-		m.lineStartDepth = len(m.containers)
-		m.committedDepth = len(m.containers)
-		m.leaf = piMDLeafNone
-		m.inlineCodeTicks = 0
-		m.phase = piMDPhaseOpen
-		m.observeByte(c)
-
-	case piMDPhaseAfterQuote:
-		if c == ' ' {
-			m.col++
-			m.baseCol = m.col
-			if m.afterQuoteMatching {
-				m.afterQuoteMatching = false
-				m.matchIdx++
-				if m.matchIdx < len(m.containers) {
-					m.phase = piMDPhaseMatch
-				} else if m.inOpaqueFence {
-					m.phase = piMDPhaseOpaqueClose
-				} else {
-					m.phase = piMDPhaseOpen
-				}
-			} else {
-				m.phase = piMDPhaseOpen
-			}
-			return
-		}
-		if c == '\t' {
-			m.baseCol = m.col + 1
-			m.col = piMarkupNextCol(m.col, '\t')
-			if m.afterQuoteMatching {
-				m.afterQuoteMatching = false
-				m.matchIdx++
-				if m.matchIdx < len(m.containers) {
-					m.phase = piMDPhaseMatch
-				} else if m.inOpaqueFence {
-					m.phase = piMDPhaseOpaqueClose
-				} else {
-					m.phase = piMDPhaseOpen
-				}
-			} else {
-				m.phase = piMDPhaseOpen
-			}
-			return
-		}
-		m.baseCol = m.col
-		if m.afterQuoteMatching {
-			m.afterQuoteMatching = false
-			m.matchIdx++
-			if m.matchIdx < len(m.containers) {
-				m.phase = piMDPhaseMatch
-			} else if m.inOpaqueFence {
-				m.phase = piMDPhaseOpaqueClose
-			} else {
-				m.phase = piMDPhaseOpen
-			}
-		} else {
-			m.phase = piMDPhaseOpen
-		}
-		m.observeByte(c)
-
-	case piMDPhaseOpaqueClose:
-		if m.fenceCloseBad {
-			return
-		}
-		if m.fenceCloseCount == 0 {
-			if c == ' ' || c == '\t' {
-				next := piMarkupNextCol(m.col, c)
-				if next-m.baseCol <= 3 {
-					m.col = next
-					return
-				}
-				m.fenceCloseBad = true
-				return
-			}
-			if m.col-m.baseCol <= 3 && c == m.opaqueFenceChar {
-				m.fenceCloseCount = 1
-				return
-			}
-			m.fenceCloseBad = true
-			return
-		}
-		if !m.fenceCloseTrail && c == m.opaqueFenceChar {
-			m.fenceCloseCount++
-			return
-		}
-		if c == ' ' || c == '\t' {
-			m.fenceCloseTrail = true
-			return
-		}
-		m.fenceCloseBad = true
-
-	case piMDPhaseOpen:
-		if c == ' ' || c == '\t' {
-			m.col = piMarkupNextCol(m.col, c)
-			if m.col-m.baseCol >= 4 {
-				if m.unmatchedLazyCandidate {
-					m.resolvePendingAsParagraph()
-					return
-				}
-				m.lineIndentedCode = true
-				if m.leaf != piMDLeafParagraph {
-					m.leaf = piMDLeafIndented
-					m.inlineCodeTicks = 0
-				}
-				m.phase = piMDPhaseContent
-			}
-			return
-		}
-		if m.col-m.baseCol >= 4 {
-			if m.unmatchedLazyCandidate {
-				m.resolvePendingAsParagraph()
-				return
-			}
-			m.lineIndentedCode = true
-			if m.leaf != piMDLeafParagraph {
-				m.leaf = piMDLeafIndented
-				m.inlineCodeTicks = 0
-			}
-			m.phase = piMDPhaseContent
-			return
-		}
-		// Active multiline inline code continues unless a block construct below
-		// interrupts the paragraph; line-start markers like '>', '#', thematic
-		// breaks, lists, and setext underlines still interrupt.
-		if c == '>' {
-			m.dropUnmatchedContainers()
-			m.pushContainer(piMDContainerQuote, 0)
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-			m.col++
-			m.baseCol = m.col
-			m.afterQuoteMatching = false
-			m.phase = piMDPhaseAfterQuote
-			return
-		}
-		if c == '-' || c == '*' || c == '+' {
-			m.bulletChar = c
-			m.col++
-			m.afterMarkerCol = m.col
-			m.phase = piMDPhasePendingBullet
-			return
-		}
-		if c == '_' {
-			m.hrChar = '_'
-			m.hrCount = 1
-			m.hrSetextOnly = false
-			m.hrTrailingWS = false
-			m.col++
-			m.phase = piMDPhaseThematicOrSetext
-			return
-		}
-		if c == '=' && m.leaf == piMDLeafParagraph && !m.unmatchedLazyCandidate {
-			m.hrChar = '='
-			m.hrCount = 1
-			m.hrSetextOnly = true
-			m.hrTrailingWS = false
-			m.col++
-			m.phase = piMDPhaseThematicOrSetext
-			return
-		}
-		if c == '#' {
-			m.atxCount = 1
-			m.col++
-			m.phase = piMDPhaseATX
-			return
-		}
-		if c >= '0' && c <= '9' {
-			m.orderedDigits = 1
-			m.orderedIsOne = (c == '1')
-			m.orderedDelimSeen = false
-			m.col++
-			m.phase = piMDPhasePendingOrdered
-			return
-		}
-		m.resolvePendingAsParagraph()
-
-	case piMDPhasePendingBullet:
-		if c == ' ' || c == '\t' {
-			m.col = piMarkupNextCol(m.col, c)
-			if m.bulletChar == '-' || m.bulletChar == '*' {
-				if m.hrCount == 0 {
-					m.hrChar = m.bulletChar
-					m.hrCount = 1
-					m.hrSetextOnly = false
-				}
-			} else {
-				m.hrChar = 0
-				m.hrCount = 0
-			}
-			m.phase = piMDPhaseAfterListMarker
-			return
-		}
-		if (m.bulletChar == '-' || m.bulletChar == '*') && c == m.bulletChar {
-			if m.hrCount == 0 {
-				m.hrChar = m.bulletChar
-				m.hrCount = 2
-				m.hrSetextOnly = false
-				m.hrTrailingWS = false
-			} else {
-				m.hrCount++
-				m.hrTrailingWS = false
-				m.hrHadInternalSpace = true
-			}
-			m.col++
-			m.phase = piMDPhaseThematicOrSetext
-			return
-		}
-		m.resolvePendingAsParagraph()
-
-	case piMDPhasePendingOrdered:
-		if !m.orderedDelimSeen {
-			if c >= '0' && c <= '9' && m.orderedDigits < 9 {
-				m.orderedDigits++
-				m.orderedIsOne = false
-				m.col++
-				return
-			}
-			if c == '.' || c == ')' {
-				if (m.leaf == piMDLeafParagraph || m.unmatchedLazyCandidate) && !m.orderedIsOne {
-					m.resolvePendingAsParagraph()
-					return
-				}
-				m.orderedDelimSeen = true
-				m.col++
-				m.afterMarkerCol = m.col
-				return
-			}
-			m.resolvePendingAsParagraph()
-			return
-		}
-		if c == ' ' || c == '\t' {
-			m.col = piMarkupNextCol(m.col, c)
-			m.hrChar = 0
-			m.hrCount = 0
-			m.phase = piMDPhaseAfterListMarker
-			return
-		}
-		m.resolvePendingAsParagraph()
-
-	case piMDPhaseAfterListMarker:
-		if c == ' ' || c == '\t' {
-			m.col = piMarkupNextCol(m.col, c)
-			if m.col-m.afterMarkerCol > 4 && !m.isSetextUnderlineLine() {
-				m.dropUnmatchedContainers()
-				m.pushContainer(piMDContainerList, m.afterMarkerCol+1)
-				m.baseCol = m.afterMarkerCol + 1
-				m.lineIndentedCode = true
-				m.leaf = piMDLeafIndented
-				m.inlineCodeTicks = 0
-				m.phase = piMDPhaseContent
-			}
-			return
-		}
-		m.dropUnmatchedContainers()
-		m.pushContainer(piMDContainerList, m.col)
-		m.baseCol = m.col
-		m.leaf = piMDLeafNone
-		m.inlineCodeTicks = 0
-		if m.hrChar != 0 && c == m.hrChar && m.col-m.afterMarkerCol >= 1 {
-			m.hrCount++
-			m.hrHadInternalSpace = true
-			m.col++
-			m.afterMarkerCol = m.col
-			m.bulletChar = c
-			m.phase = piMDPhasePendingBullet
-			return
-		}
-		m.hrChar = 0
-		m.hrCount = 0
-		m.phase = piMDPhaseOpen
-		m.observeByte(c)
-
-	case piMDPhaseThematicOrSetext:
-		if c == m.hrChar && (!m.hrSetextOnly || !m.hrTrailingWS) {
-			if m.hrTrailingWS {
-				m.hrHadInternalSpace = true
-				m.hrTrailingWS = false
-			}
-			m.hrCount++
-			m.col++
-			return
-		}
-		if c == ' ' || c == '\t' {
-			m.hrTrailingWS = true
-			m.col = piMarkupNextCol(m.col, c)
-			return
-		}
-		m.resolvePendingAsParagraph()
-
-	case piMDPhaseATX:
-		if c == '#' && m.atxCount < 6 {
-			m.atxCount++
-			m.col++
-			return
-		}
-		if c == ' ' || c == '\t' {
-			m.dropUnmatchedContainers()
-			m.leaf = piMDLeafNone
-			m.inlineCodeTicks = 0
-			m.lineATXHeading = true
-			m.lineSawContent = true
-			m.phase = piMDPhaseContent
-			return
-		}
-		m.resolvePendingAsParagraph()
-
-	case piMDPhaseContent:
-		m.lineSawContent = true
-	}
-}
 
 // piPrivateBlockTags are reasoning/scratchpad tags whose contents must never
-// stream out as visible text; suppression runs until the matching close tag.
+// stream out as visible text; suppression runs unconditionally until the
+// matching close tag regardless of surrounding Markdown context.
 var piPrivateBlockTags = map[string]bool{
 	"think":      true,
 	"thinking":   true,
@@ -1088,6 +271,12 @@ func piHasControlEnvelope(raw string) bool {
 	return false
 }
 
+// piMarkupFilter strips private reasoning blocks, Harmony channels, and
+// control envelopes unconditionally across all contexts, while driving raw
+// tool-call markup suppression directly from the single-pass Stage A/B/C
+// positive allowlist. Once public output exits Stage B eligibility, tool-call
+// suppression disables permanently for the remainder of the turn so Markdown
+// documentation examples stream through losslessly in O(1) time per byte.
 type piMarkupFilter struct {
 	state                      piMarkupState
 	held                       []byte
@@ -1121,43 +310,76 @@ type piMarkupFilter struct {
 	privPendingName     string
 	privMismatch        bool
 	privPendingOpen     bool
-	privSawNewline      bool
 	channelRuneBuf      []byte
 	sawToolTag          bool
 	attrQuote           byte
 	leadRuneBuf         []byte
 	leadInvisiblePrefix []byte
 
-	md                     piMDLineState
-	mdInitialized          bool
-	lastWasCR              bool
-	escapedAngle           bool
-	lineLeadStart          int
-	lineLeadSpaces         []byte
-	fenceChar              byte
-	fenceLen               int
-	fenceStage             uint8
-	fenceToolIdx           uint8
-	fenceExtraSpaces       int
-	fenceSkipLF            bool
-	fenceCloseLastCR       bool
-	fenceCloseSpaces       int
-	fenceCloseCount        int
-	fenceCloseTrail        bool
-	fenceCloseBad          bool
+	// Stage A/B positive allowlist state for raw tool-call suppression.
+	stageInitialized        bool
+	toolSuppressionDisabled bool
+	stageInB                bool
+	stageInC                bool
+	stageClosedByBlank      bool
+	stageAtLineIndent       bool
+	stageLineSpaces         int
+	stageLineHasTab         bool
+	stagePendingSign        byte
+	stageOrderedDigits      uint8
+	stageOrderedDelim       bool
+	stagePendingBackslash   bool
+	stagePendingUnderscore  bool
+	stagePrevWordRune       bool
+	stageUTF8Buf            [4]byte
+	stageUTF8Len            uint8
+
+	lastWasCR      bool
+	lineLeadStart  int
+	lineLeadSpaces []byte
+	fenceChar      byte
+	fenceLen       int
+	fenceStage     uint8
+	fenceToolIdx   uint8
+	fenceExtra     int
+	fenceSkipLF    bool
+	fenceCloseCR   bool
+	fenceCloseSp   int
+	fenceCloseCnt  int
+	fenceCloseTrl  bool
+	fenceCloseBad  bool
+
 	specialToolDepth       int
 	specialToolOverflow    bool
 	specialToolRawOverflow bool
 	specialRaw             []byte
-	toolJSONInString       bool
-	toolJSONEscaped        bool
-	toolPrevIdent          bool
-	toolSawAttempt         bool
-	setextActive           bool
-	setextAborted          bool
-	setextRaw              []byte
-	setextPub              []byte
-	setextLeadSnap         []byte
+
+	toolJSONInString bool
+	toolJSONEscaped  bool
+	toolPrevIdent    bool
+	toolJSONDepth    int
+	toolSawJSONToken bool
+	toolAfterColon   bool
+
+	ambigPending           bool
+	ambigOverflowOrPrivate bool
+	ambigTailSawPrivate    bool
+	ambigRaw               []byte
+	ambigTail              []byte
+
+	setextActive      bool
+	setextAborted     bool
+	setextOnNewLine   bool
+	setextULPhase     uint8
+	setextULSpaces    int
+	setextULChar      byte
+	setextULCount     int
+	setextULTrailWS   bool
+	setextBlockMarker byte
+	setextBlockCount  int
+	setextBlockDelim  bool
+	setextRaw         []byte
+	setextPub         []byte
 }
 
 const piLeadJSONLimit = 64 * 1024
@@ -1170,16 +392,274 @@ func piFilterMarkup(text string) string {
 	return visible + f.flush()
 }
 
-func (f *piMarkupFilter) ensureMDInit() {
-	if !f.mdInitialized {
-		f.mdInitialized = true
-		f.md.beginLine()
+func (f *piMarkupFilter) ensureStageInit() {
+	if !f.stageInitialized {
+		f.stageInitialized = true
+		f.stageAtLineIndent = true
 	}
 }
 
-func (f *piMarkupFilter) isToolExampleProtected() bool {
-	f.ensureMDInit()
-	return f.escapedAngle || f.md.protectsToolExample()
+func (f *piMarkupFilter) disableToolSuppression() {
+	f.toolSuppressionDisabled = true
+}
+
+func (f *piMarkupFilter) beginStageLine() {
+	f.ensureStageInit()
+	f.stageAtLineIndent = true
+	f.stageLineSpaces = 0
+	f.stageLineHasTab = false
+	f.stagePendingSign = 0
+	f.stageOrderedDigits = 0
+	f.stageOrderedDelim = false
+	f.stagePendingBackslash = false
+	f.stagePendingUnderscore = false
+	f.stagePrevWordRune = false
+	f.stageUTF8Len = 0
+}
+
+// onStagePrivateSpan checks whether a leading Stage A private block began on a
+// 4-space or tab-indented line, which exits Stage A eligibility while keeping
+// private stripping unconditional.
+func (f *piMarkupFilter) onStagePrivateSpan() {
+	f.ensureStageInit()
+	if f.toolSuppressionDisabled {
+		return
+	}
+	if !f.stageInB && !f.stageInC && f.stageAtLineIndent && (f.stageLineHasTab || f.stageLineSpaces >= 4) {
+		f.disableToolSuppression()
+	}
+}
+
+// resolveStageBeforeCandidate resolves pending 1-byte Stage B lookaheads (line
+// indent >= 4 / tab, backslash escape, non-intraword underscore, or list marker)
+// immediately before inspecting a candidate '<', fence '`'/ '~', or 'c'/'r'.
+func (f *piMarkupFilter) resolveStageBeforeCandidate(c byte) {
+	f.ensureStageInit()
+	if f.toolSuppressionDisabled {
+		return
+	}
+	if f.stageAtLineIndent && (f.stageLineHasTab || f.stageLineSpaces >= 4) {
+		f.disableToolSuppression()
+		return
+	}
+	if f.stageUTF8Len > 0 {
+		f.stageUTF8Len = 0
+		f.stagePrevWordRune = false
+		if f.stagePendingUnderscore {
+			f.stagePendingUnderscore = false
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stagePendingSign != 0 {
+		sign := f.stagePendingSign
+		f.stagePendingSign = 0
+		if c == ' ' || c == '\t' || c == sign {
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stageOrderedDigits > 0 {
+		if f.stageOrderedDelim {
+			f.stageOrderedDigits = 0
+			f.stageOrderedDelim = false
+			if c == ' ' || c == '\t' {
+				f.disableToolSuppression()
+				return
+			}
+		} else if c < '0' || c > '9' || f.stageOrderedDigits >= 9 {
+			if c != '.' && c != ')' {
+				f.stageOrderedDigits = 0
+			}
+		}
+	}
+	if f.stagePendingBackslash {
+		f.stagePendingBackslash = false
+		if piIsASCIIPunct(c) {
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stagePendingUnderscore {
+		f.stagePendingUnderscore = false
+		if c < 0x80 && !piIsASCIIAlnum(c) {
+			f.disableToolSuppression()
+			return
+		}
+	}
+}
+
+func (f *piMarkupFilter) observeStageNewline() {
+	f.ensureStageInit()
+	if !f.toolSuppressionDisabled {
+		if f.stageUTF8Len > 0 {
+			f.stageUTF8Len = 0
+			if f.stagePendingUnderscore {
+				f.stagePendingUnderscore = false
+				f.disableToolSuppression()
+			}
+		}
+		if f.stagePendingBackslash || f.stagePendingUnderscore || f.stagePendingSign != 0 || f.stageOrderedDelim {
+			f.disableToolSuppression()
+		} else if f.stageAtLineIndent && f.stageInB && !f.stageInC {
+			f.stageClosedByBlank = true
+		}
+	}
+	f.beginStageLine()
+}
+
+func (f *piMarkupFilter) observeStagePlainByte(c byte) {
+	f.ensureStageInit()
+	if f.toolSuppressionDisabled {
+		return
+	}
+	if c == '\r' || c == '\n' {
+		f.observeStageNewline()
+		return
+	}
+	if f.stageAtLineIndent {
+		if c == ' ' {
+			f.stageLineSpaces++
+			return
+		}
+		if c == '\t' {
+			f.stageLineHasTab = true
+			return
+		}
+		if f.stageLineHasTab || f.stageLineSpaces >= 4 {
+			f.stageAtLineIndent = false
+			f.disableToolSuppression()
+			return
+		}
+		f.stageAtLineIndent = false
+		if f.stageClosedByBlank && !f.stageInC {
+			f.disableToolSuppression()
+			return
+		}
+		f.stageInB = true
+		if c < 0x80 {
+			switch c {
+			case '>', '#', '`', '~', '<', '{', '}', '[', ']', '|', '=', '*', '_':
+				f.disableToolSuppression()
+				return
+			case '-', '+':
+				f.stagePendingSign = c
+				f.stagePrevWordRune = false
+				return
+			case '\\':
+				f.stagePendingBackslash = true
+				f.stagePrevWordRune = false
+				return
+			}
+			if c >= '0' && c <= '9' {
+				f.stageOrderedDigits = 1
+				f.stageOrderedDelim = false
+				f.stagePrevWordRune = true
+				return
+			}
+			f.stagePrevWordRune = piIsASCIIAlnum(c)
+			return
+		}
+	}
+
+	if c >= 0x80 {
+		f.stagePendingSign = 0
+		f.stageOrderedDigits = 0
+		f.stageOrderedDelim = false
+		f.stagePendingBackslash = false
+		if int(f.stageUTF8Len) < len(f.stageUTF8Buf) {
+			f.stageUTF8Buf[f.stageUTF8Len] = c
+			f.stageUTF8Len++
+		}
+		if utf8.FullRune(f.stageUTF8Buf[:f.stageUTF8Len]) || int(f.stageUTF8Len) == len(f.stageUTF8Buf) {
+			r, _ := utf8.DecodeRune(f.stageUTF8Buf[:f.stageUTF8Len])
+			f.stageUTF8Len = 0
+			isWord := r != utf8.RuneError && (unicode.IsLetter(r) || unicode.IsNumber(r))
+			if f.stagePendingUnderscore {
+				f.stagePendingUnderscore = false
+				if !isWord {
+					f.disableToolSuppression()
+					return
+				}
+			}
+			f.stagePrevWordRune = isWord
+		}
+		return
+	}
+
+	if f.stageUTF8Len > 0 {
+		f.stageUTF8Len = 0
+		f.stagePrevWordRune = false
+		if f.stagePendingUnderscore {
+			f.stagePendingUnderscore = false
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stagePendingSign != 0 {
+		sign := f.stagePendingSign
+		f.stagePendingSign = 0
+		if c == ' ' || c == '\t' || c == sign {
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stageOrderedDigits > 0 {
+		if !f.stageOrderedDelim {
+			if c >= '0' && c <= '9' && f.stageOrderedDigits < 9 {
+				f.stageOrderedDigits++
+				f.stagePrevWordRune = true
+				return
+			}
+			if c == '.' || c == ')' {
+				f.stageOrderedDelim = true
+				f.stagePrevWordRune = false
+				return
+			}
+			f.stageOrderedDigits = 0
+		} else {
+			f.stageOrderedDigits = 0
+			f.stageOrderedDelim = false
+			if c == ' ' || c == '\t' {
+				f.disableToolSuppression()
+				return
+			}
+		}
+	}
+	if f.stagePendingBackslash {
+		f.stagePendingBackslash = false
+		if piIsASCIIPunct(c) {
+			f.disableToolSuppression()
+			return
+		}
+	}
+	if f.stagePendingUnderscore {
+		f.stagePendingUnderscore = false
+		if !piIsASCIIAlnum(c) {
+			f.disableToolSuppression()
+			return
+		}
+	}
+
+	if piIsDisallowedPreambleInlineByte(c) || c == '<' {
+		f.disableToolSuppression()
+		return
+	}
+	if c == '\\' {
+		f.stagePendingBackslash = true
+		f.stagePrevWordRune = false
+		return
+	}
+	if c == '_' {
+		if !f.stagePrevWordRune {
+			f.disableToolSuppression()
+			return
+		}
+		f.stagePendingUnderscore = true
+		f.stagePrevWordRune = false
+		return
+	}
+	f.stagePrevWordRune = piIsASCIIAlnum(c)
 }
 
 func (f *piMarkupFilter) resetLineLeadTracking() {
@@ -1188,9 +668,9 @@ func (f *piMarkupFilter) resetLineLeadTracking() {
 }
 
 func (f *piMarkupFilter) resetFenceCloseLine() {
-	f.fenceCloseSpaces = 0
-	f.fenceCloseCount = 0
-	f.fenceCloseTrail = false
+	f.fenceCloseSp = 0
+	f.fenceCloseCnt = 0
+	f.fenceCloseTrl = false
 	f.fenceCloseBad = false
 }
 
@@ -1198,42 +678,180 @@ func (f *piMarkupFilter) resetToolPayloadTracking() {
 	f.toolJSONInString = false
 	f.toolJSONEscaped = false
 	f.toolPrevIdent = false
-	f.toolSawAttempt = false
+	f.toolJSONDepth = 0
+	f.toolSawJSONToken = false
+	f.toolAfterColon = false
 	f.toolSawPrivate = false
+	f.ambigPending = false
+	f.ambigOverflowOrPrivate = false
+	f.ambigTailSawPrivate = false
+	f.ambigRaw = f.ambigRaw[:0]
+	f.ambigTail = f.ambigTail[:0]
 }
 
 func (f *piMarkupFilter) clearSetext() {
 	f.setextActive = false
 	f.setextAborted = false
+	f.setextOnNewLine = false
+	f.setextULPhase = piSetextULLead
+	f.setextULSpaces = 0
+	f.setextULChar = 0
+	f.setextULCount = 0
+	f.setextULTrailWS = false
+	f.setextBlockMarker = 0
+	f.setextBlockCount = 0
+	f.setextBlockDelim = false
 	f.setextRaw = f.setextRaw[:0]
 	f.setextPub = f.setextPub[:0]
-	f.setextLeadSnap = f.setextLeadSnap[:0]
 }
 
-func (f *piMarkupFilter) canBufferForSetext(rawLen int) bool {
-	f.ensureMDInit()
-	return rawLen > 0 &&
-		len(f.setextRaw)+rawLen <= 2*piToolBlockLimit &&
-		!f.md.inOpaqueFence &&
-		f.md.pendingFenceChar == 0 &&
-		!f.md.lineATXHeading &&
-		!f.md.lineIndentedCode &&
-		!f.md.lineLazyQuote &&
-		len(f.md.containers) == 0
+func (f *piMarkupFilter) beginSetextNewLine() {
+	f.setextOnNewLine = true
+	f.setextULPhase = piSetextULLead
+	f.setextULSpaces = 0
+	f.setextULChar = 0
+	f.setextULCount = 0
+	f.setextULTrailWS = false
+	f.setextBlockMarker = 0
+	f.setextBlockCount = 0
+	f.setextBlockDelim = false
+}
+
+func (f *piMarkupFilter) isConfirmedSetextUnderline() bool {
+	return f.setextActive &&
+		!f.setextAborted &&
+		f.setextOnNewLine &&
+		f.setextULPhase == piSetextULChars &&
+		f.setextULCount >= 1
+}
+
+func (f *piMarkupFilter) observeSetextNewLineByte(c byte) {
+	switch f.setextULPhase {
+	case piSetextULLead:
+		if c == ' ' && f.setextULSpaces < 3 {
+			f.setextULSpaces++
+			return
+		}
+		if c == ' ' || c == '\t' {
+			f.setextULPhase = piSetextULBlankOrIndent
+			return
+		}
+		if c == '=' || c == '-' {
+			f.setextULChar = c
+			f.setextULCount = 1
+			f.setextULTrailWS = false
+			f.setextULPhase = piSetextULChars
+			return
+		}
+		if c == '>' {
+			f.setextULPhase = piSetextULAbort
+			return
+		}
+		if c == '#' || c == '*' || c == '+' || c == '_' || c == '1' {
+			f.setextBlockMarker = c
+			f.setextBlockCount = 1
+			f.setextBlockDelim = false
+			f.setextULPhase = piSetextULBlockCheck
+			return
+		}
+		f.setextULPhase = piSetextULPara
+
+	case piSetextULBlankOrIndent:
+		if c != ' ' && c != '\t' {
+			f.setextULPhase = piSetextULPara
+		}
+
+	case piSetextULChars:
+		if c == f.setextULChar && !f.setextULTrailWS {
+			f.setextULCount++
+			return
+		}
+		if c == ' ' || c == '\t' {
+			f.setextULTrailWS = true
+			return
+		}
+		if f.setextULChar == '-' && f.setextULTrailWS {
+			// Either a spaced thematic break (- - -) or a bullet list item (- item),
+			// both of which interrupt a CommonMark paragraph.
+			f.setextULPhase = piSetextULAbort
+			return
+		}
+		f.setextULPhase = piSetextULPara
+
+	case piSetextULBlockCheck:
+		switch f.setextBlockMarker {
+		case '#':
+			if c == '#' && f.setextBlockCount < 6 {
+				f.setextBlockCount++
+				return
+			}
+			if c == ' ' || c == '\t' {
+				f.setextULPhase = piSetextULAbort
+				return
+			}
+			f.setextULPhase = piSetextULPara
+		case '+':
+			if c == ' ' || c == '\t' {
+				f.setextULPhase = piSetextULAbort
+				return
+			}
+			f.setextULPhase = piSetextULPara
+		case '*', '_':
+			if c == f.setextBlockMarker {
+				f.setextBlockCount++
+				if f.setextBlockCount >= 3 {
+					f.setextULPhase = piSetextULAbort
+				}
+				return
+			}
+			if c == ' ' || c == '\t' {
+				if f.setextBlockMarker == '*' && f.setextBlockCount == 1 {
+					f.setextULPhase = piSetextULAbort
+					return
+				}
+				return
+			}
+			f.setextULPhase = piSetextULPara
+		case '1':
+			if !f.setextBlockDelim && (c == '.' || c == ')') {
+				f.setextBlockDelim = true
+				return
+			}
+			if f.setextBlockDelim && (c == ' ' || c == '\t') {
+				f.setextULPhase = piSetextULAbort
+				return
+			}
+			f.setextULPhase = piSetextULPara
+		default:
+			f.setextULPhase = piSetextULPara
+		}
+	}
 }
 
 func (f *piMarkupFilter) recordClosedToolBlock(raw []byte, overflowOrPrivate bool) {
-	if !overflowOrPrivate && f.canBufferForSetext(len(raw)) {
+	f.stageInC = true
+	f.stageAtLineIndent = false
+	if !overflowOrPrivate && !f.toolSuppressionDisabled && len(raw) > 0 && len(f.setextRaw)+len(raw) <= 2*piToolBlockLimit {
 		if !f.setextActive {
 			f.setextActive = true
 			f.setextAborted = false
+			f.setextOnNewLine = false
 			f.setextRaw = f.setextRaw[:0]
 			f.setextPub = f.setextPub[:0]
-			if !f.leadDone {
-				f.setextLeadSnap = append(f.setextLeadSnap[:0], f.leadInvisiblePrefix...)
-			} else {
-				f.setextLeadSnap = f.setextLeadSnap[:0]
+			if !f.leadDone && len(f.leadInvisiblePrefix) > 0 {
+				f.setextRaw = append(f.setextRaw, f.leadInvisiblePrefix...)
+				f.setextPub = append(f.setextPub, f.leadInvisiblePrefix...)
+				f.leadInvisiblePrefix = f.leadInvisiblePrefix[:0]
+				f.lineLeadStart = 0
 			}
+			if len(f.lineLeadSpaces) > 0 {
+				f.setextRaw = append(f.setextRaw, f.lineLeadSpaces...)
+				f.setextPub = append(f.setextPub, f.lineLeadSpaces...)
+				f.lineLeadSpaces = f.lineLeadSpaces[:0]
+			}
+			f.leadDone = true
+		} else {
+			f.setextOnNewLine = false
 		}
 		f.setextRaw = append(f.setextRaw, raw...)
 		return
@@ -1255,11 +873,11 @@ func (f *piMarkupFilter) writeHeldFenceHeader(out *strings.Builder) {
 	f.emitLeadPrefix(out)
 	f.leadDone = true
 	out.Write(f.held)
-	if f.fenceExtraSpaces > 0 {
-		for range f.fenceExtraSpaces {
+	if f.fenceExtra > 0 {
+		for range f.fenceExtra {
 			out.WriteByte(' ')
 		}
-		f.fenceExtraSpaces = 0
+		f.fenceExtra = 0
 	}
 	f.held = f.held[:0]
 }
@@ -1271,38 +889,38 @@ func (f *piMarkupFilter) consumeFenceCloseByte(c byte) bool {
 			return false
 		}
 	}
-	if c == '\n' && f.fenceCloseLastCR {
-		f.fenceCloseLastCR = false
+	if c == '\n' && f.fenceCloseCR {
+		f.fenceCloseCR = false
 		return false
 	}
 	if c == '\r' || c == '\n' {
-		f.fenceCloseLastCR = (c == '\r')
-		closed := !f.fenceCloseBad && f.fenceCloseCount >= f.fenceLen
+		f.fenceCloseCR = (c == '\r')
+		closed := !f.fenceCloseBad && f.fenceCloseCnt >= f.fenceLen
 		f.resetFenceCloseLine()
 		return closed
 	}
-	f.fenceCloseLastCR = false
+	f.fenceCloseCR = false
 	if f.fenceCloseBad {
 		return false
 	}
-	if f.fenceCloseCount == 0 {
-		if c == ' ' && f.fenceCloseSpaces < 3 {
-			f.fenceCloseSpaces++
+	if f.fenceCloseCnt == 0 {
+		if c == ' ' && f.fenceCloseSp < 3 {
+			f.fenceCloseSp++
 			return false
 		}
 		if c == f.fenceChar {
-			f.fenceCloseCount = 1
+			f.fenceCloseCnt = 1
 			return false
 		}
 		f.fenceCloseBad = true
 		return false
 	}
-	if !f.fenceCloseTrail && c == f.fenceChar {
-		f.fenceCloseCount++
+	if !f.fenceCloseTrl && c == f.fenceChar {
+		f.fenceCloseCnt++
 		return false
 	}
 	if c == ' ' || c == '\t' {
-		f.fenceCloseTrail = true
+		f.fenceCloseTrl = true
 		return false
 	}
 	f.fenceCloseBad = true
@@ -1310,10 +928,6 @@ func (f *piMarkupFilter) consumeFenceCloseByte(c byte) bool {
 }
 
 func (f *piMarkupFilter) advanceToolJSONState(c byte) bool {
-	switch c {
-	case '{', '}', '[', ']', '"', '<', '`', '~':
-		f.toolSawAttempt = true
-	}
 	if f.toolJSONInString {
 		if f.toolJSONEscaped {
 			f.toolJSONEscaped = false
@@ -1325,17 +939,44 @@ func (f *piMarkupFilter) advanceToolJSONState(c byte) bool {
 		}
 		return true
 	}
-	if c == '"' {
+	switch c {
+	case '"':
 		if !f.toolPrevIdent {
 			f.toolJSONInString = true
 			f.toolJSONEscaped = false
+			f.toolSawJSONToken = true
+			f.toolAfterColon = false
+			f.toolPrevIdent = false
 			return true
 		}
 		f.toolPrevIdent = false
+		f.toolAfterColon = false
+		return false
+	case '{', '[':
+		f.toolJSONDepth++
+		f.toolSawJSONToken = true
+		f.toolPrevIdent = false
+		f.toolAfterColon = false
+		return false
+	case '}', ']':
+		if f.toolJSONDepth > 0 {
+			f.toolJSONDepth--
+		}
+		f.toolPrevIdent = false
+		f.toolAfterColon = false
+		return false
+	case ':':
+		f.toolAfterColon = f.toolSawJSONToken
+		f.toolPrevIdent = false
+		return false
+	case ' ', '\t', '\n', '\r':
+		f.toolPrevIdent = false
+		return false
+	default:
+		f.toolPrevIdent = piNameByte(c)
+		f.toolAfterColon = false
 		return false
 	}
-	f.toolPrevIdent = piNameByte(c)
-	return false
 }
 
 func piXMLHeldBodyLooksToolAttempt(held []byte) bool {
@@ -1351,8 +992,7 @@ func piXMLHeldBodyLooksToolAttempt(held []byte) bool {
 	if !closed {
 		return true
 	}
-	trimmed := piTrimToolPayloadSpace(s[endPos:])
-	return trimmed == "" || json.Valid([]byte(trimmed))
+	return piPayloadLooksToolAttempt(s[endPos:])
 }
 
 func piSpecialToolOpenSuffix(held []byte) bool {
@@ -1390,12 +1030,61 @@ func piHasHarmonyPrivateSuffix(held []byte) bool {
 	return lower == "channel" || (lower != "tool_call" && piPrivateDirectTokens[lower])
 }
 
+func piBufferEndsWithPrivateMarker(buf []byte) bool {
+	if piHasHarmonyPrivateSuffix(buf) {
+		return true
+	}
+	if name, _, ok := piPrivateOpenSuffix(buf); ok && piIsPrivateBlockTag(name) {
+		return true
+	}
+	if name, ok := piPrivateCloseSuffix(buf); ok && piIsPrivateBlockTag(name) {
+		return true
+	}
+	return false
+}
+
+func piBufferEndsWithToolOpen(buf []byte) bool {
+	if piSpecialToolOpenSuffix(buf) {
+		return true
+	}
+	if name, _, ok := piPrivateOpenSuffix(buf); ok && piToolTagNames[name] {
+		return true
+	}
+	return false
+}
+
+func (f *piMarkupFilter) commitAmbiguousToolClose(out *strings.Builder) {
+	ambigRaw := append([]byte(nil), f.ambigRaw...)
+	ambigBad := f.ambigOverflowOrPrivate
+	tail := append([]byte(nil), f.ambigTail...)
+
+	f.held = f.held[:0]
+	f.specialRaw = f.specialRaw[:0]
+	f.closeTag = ""
+	f.toolOverflow = false
+	f.specialToolDepth = 0
+	f.specialToolOverflow = false
+	f.specialToolRawOverflow = false
+	f.privPendingName = ""
+	f.privStack = nil
+	f.privMismatch = false
+	f.privPendingOpen = false
+	f.resetToolPayloadTracking()
+	f.lastWasCR = false
+	f.state = piPlain
+
+	f.recordClosedToolBlock(ambigRaw, ambigBad)
+	for _, b := range tail {
+		f.step(b, out)
+	}
+}
+
 func (f *piMarkupFilter) flushStateTail() string {
 	switch f.state {
 	case piPrivateBlock, piSuppressChannel, piChannelName, piTagAttrs, piLeadJSON, piFenceToolCall, piSpecialToolBlock:
 		return ""
 	case piFenceHeader:
-		if f.fenceLen >= 3 && f.fenceStage == piFenceStageAfterToolWord && !f.isToolExampleProtected() {
+		if !f.toolSuppressionDisabled && f.fenceLen >= 3 && f.fenceStage == piFenceStageAfterToolWord {
 			return ""
 		}
 		var out strings.Builder
@@ -1403,12 +1092,12 @@ func (f *piMarkupFilter) flushStateTail() string {
 		out.Write(f.lineLeadSpaces)
 		out.Write(f.leadRuneBuf)
 		out.Write(f.held)
-		for range f.fenceExtraSpaces {
+		for range f.fenceExtra {
 			out.WriteByte(' ')
 		}
 		return out.String()
 	case piXMLToolBlock:
-		if f.toolOverflow || f.toolSawPrivate || f.toolSawAttempt || piXMLHeldBodyLooksToolAttempt(f.held) {
+		if f.toolOverflow || f.toolSawPrivate || piHasTrailingPartialControlTag(string(f.held)) || piXMLHeldBodyLooksToolAttempt(f.held) {
 			return ""
 		}
 	}
@@ -1416,9 +1105,13 @@ func (f *piMarkupFilter) flushStateTail() string {
 }
 
 func (f *piMarkupFilter) flush() string {
+	var replayOut strings.Builder
+	if (f.state == piXMLToolBlock || f.state == piSpecialToolBlock) && f.ambigPending {
+		f.commitAmbiguousToolClose(&replayOut)
+	}
 	prefix := ""
 	if f.setextActive {
-		if f.state == piPlain && !f.setextAborted && f.md.isSetextUnderlineLine() {
+		if f.state == piPlain && f.isConfirmedSetextUnderline() {
 			prefix = string(f.setextRaw)
 		} else {
 			prefix = string(f.setextPub)
@@ -1426,7 +1119,7 @@ func (f *piMarkupFilter) flush() string {
 	}
 	tail := f.flushStateTail()
 	*f = piMarkupFilter{}
-	return prefix + tail
+	return replayOut.String() + prefix + tail
 }
 
 func (f *piMarkupFilter) emitLeadPrefix(out *strings.Builder) {
@@ -1449,11 +1142,8 @@ func (f *piMarkupFilter) consumeLeadRune(c byte, out *strings.Builder) {
 		f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, buf...)
 		return
 	}
-	f.ensureMDInit()
-	f.md.finalizePendingInlineTicks()
-	f.md.inlineEscaped = false
 	for _, b := range buf {
-		f.md.observeByte(b)
+		f.observeStagePlainByte(b)
 	}
 	f.emitLeadPrefix(out)
 	out.Write(buf)
@@ -1465,7 +1155,7 @@ func (f *piMarkupFilter) hasUnclosedControl() bool {
 	case piXMLToolBlock, piSpecialToolBlock, piFenceToolCall, piObject, piPrivateBlock, piSuppressChannel, piLeadJSON, piChannelName, piTagAttrs:
 		return true
 	case piFenceHeader:
-		return f.fenceLen >= 3 && f.fenceStage == piFenceStageAfterToolWord && !f.isToolExampleProtected()
+		return !f.toolSuppressionDisabled && f.fenceLen >= 3 && f.fenceStage == piFenceStageAfterToolWord
 	case piAngle:
 		if f.angleSuppress {
 			return true
@@ -1519,7 +1209,7 @@ func piTextHasUnclosedTruncatedControl(raw string) bool {
 	}
 	var f piMarkupFilter
 	_ = f.push(raw)
-	if f.sawToolTag || (f.setextActive && !(f.state == piPlain && !f.setextAborted && f.md.isSetextUnderlineLine())) {
+	if f.sawToolTag || (f.setextActive && !(f.state == piPlain && f.isConfirmedSetextUnderline())) {
 		return true
 	}
 	return f.hasUnclosedControl()
@@ -1564,72 +1254,86 @@ func (f *piMarkupFilter) step(c byte, out *strings.Builder) {
 		f.consume(c, out)
 		return
 	}
-	isNewline := f.state == piPlain && (c == '\r' || c == '\n') && !(c == '\n' && f.lastWasCR)
-	if isNewline && !f.setextAborted && f.md.isSetextUnderlineLine() {
+
+	if f.state == piPlain && c == '\n' && f.lastWasCR {
 		var stage strings.Builder
 		f.consume(c, &stage)
 		if stage.Len() > 0 {
-			f.setextRaw = append(f.setextRaw, stage.String()...)
+			emitted := stage.String()
+			f.setextRaw = append(f.setextRaw, emitted...)
+			f.setextPub = append(f.setextPub, emitted...)
 		}
-		out.Write(f.setextRaw)
-		f.clearSetext()
 		return
 	}
-	wasLeadDone := f.leadDone
+
+	isLineBreak := f.state == piPlain && (c == '\r' || c == '\n')
+	if isLineBreak {
+		if f.setextOnNewLine {
+			if f.isConfirmedSetextUnderline() {
+				var stage strings.Builder
+				f.consume(c, &stage)
+				if stage.Len() > 0 {
+					f.setextRaw = append(f.setextRaw, stage.String()...)
+				}
+				out.Write(f.setextRaw)
+				f.clearSetext()
+				f.disableToolSuppression()
+				return
+			}
+			if f.setextULPhase == piSetextULLead || f.setextULPhase == piSetextULBlankOrIndent ||
+				(f.setextULPhase == piSetextULBlockCheck && (f.setextBlockMarker == '#' || f.setextBlockMarker == '+' || (f.setextBlockMarker == '*' && f.setextBlockCount == 1) || (f.setextBlockMarker == '1' && f.setextBlockDelim))) {
+				var stage strings.Builder
+				f.consume(c, &stage)
+				if stage.Len() > 0 {
+					f.setextPub = append(f.setextPub, stage.String()...)
+				}
+				out.Write(f.setextPub)
+				f.sawToolTag = true
+				f.clearSetext()
+				return
+			}
+		}
+		var stage strings.Builder
+		f.consume(c, &stage)
+		if stage.Len() > 0 {
+			emitted := stage.String()
+			f.setextRaw = append(f.setextRaw, emitted...)
+			f.setextPub = append(f.setextPub, emitted...)
+		}
+		f.beginSetextNewLine()
+		if f.setextAborted || len(f.setextRaw) > 2*piToolBlockLimit {
+			out.Write(f.setextPub)
+			f.sawToolTag = true
+			f.clearSetext()
+		}
+		return
+	}
+
 	var stage strings.Builder
 	f.consume(c, &stage)
 	if stage.Len() > 0 {
 		emitted := stage.String()
 		f.setextPub = append(f.setextPub, emitted...)
-		if !wasLeadDone && f.leadDone && len(f.setextLeadSnap) > 0 && strings.HasPrefix(emitted, string(f.setextLeadSnap)) {
-			rest := emitted[len(f.setextLeadSnap):]
-			combined := make([]byte, 0, len(f.setextLeadSnap)+len(f.setextRaw)+len(rest))
-			combined = append(combined, f.setextLeadSnap...)
-			combined = append(combined, f.setextRaw...)
-			combined = append(combined, rest...)
-			f.setextRaw = combined
-			f.setextLeadSnap = f.setextLeadSnap[:0]
-		} else {
-			f.setextRaw = append(f.setextRaw, emitted...)
+		f.setextRaw = append(f.setextRaw, emitted...)
+		if f.setextOnNewLine {
+			for i := 0; i < len(emitted); i++ {
+				f.observeSetextNewLineByte(emitted[i])
+			}
 		}
 	}
 	if f.setextAborted ||
+		f.setextULPhase == piSetextULAbort ||
 		len(f.setextRaw) > 2*piToolBlockLimit ||
 		f.state == piFenceToolCall ||
-		f.state == piLeadJSON ||
-		(isNewline && (f.md.leaf != piMDLeafParagraph || f.md.inOpaqueFence || len(f.md.containers) > 0)) ||
-		(f.state == piPlain && (f.md.inOpaqueFence || f.md.pendingFenceChar != 0 || f.md.lineATXHeading || f.md.lineIndentedCode || len(f.md.containers) > 0)) {
+		f.state == piLeadJSON {
 		out.Write(f.setextPub)
 		f.sawToolTag = true
 		f.clearSetext()
 	}
 }
 
-func (f *piMarkupFilter) replayPlainByte(c byte, out *strings.Builder) {
-	f.ensureMDInit()
-	if c == '\n' && f.lastWasCR {
-		f.lastWasCR = false
-		out.WriteByte('\n')
-		f.resetLineLeadTracking()
-		return
-	}
-	if c == '\r' || c == '\n' {
-		f.lastWasCR = (c == '\r')
-		f.md.observeNewline()
-		out.WriteByte(c)
-		f.resetLineLeadTracking()
-		return
-	}
-	f.lastWasCR = false
-	if c != '`' && f.md.pendingInlineTicks > 0 {
-		f.md.finalizePendingInlineTicks()
-	}
-	f.md.observeByte(c)
-	out.WriteByte(c)
-}
-
 func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
-	f.ensureMDInit()
+	f.ensureStageInit()
 	switch f.state {
 	case piPlain:
 		if !f.leadDone && (len(f.leadRuneBuf) > 0 || c >= 0x80) {
@@ -1652,8 +1356,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 
 		if c == '\r' || c == '\n' {
 			f.lastWasCR = (c == '\r')
-			f.escapedAngle = false
-			f.md.observeNewline()
+			f.observeStageNewline()
 			if !f.leadDone {
 				f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
 			} else {
@@ -1665,28 +1368,8 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		f.lastWasCR = false
 
-		if c != '`' && f.md.pendingInlineTicks > 0 {
-			f.md.finalizePendingInlineTicks()
-		}
-
-		wasEscaped := false
-		if !f.md.inOpaqueFence && f.md.inlineCodeTicks == 0 && f.md.inlineEscaped {
-			f.md.inlineEscaped = false
-			if piIsASCIIPunct(c) {
-				wasEscaped = true
-			}
-		}
-
-		canHoldTopFenceIndent := !f.md.inOpaqueFence &&
-			f.md.pendingFenceChar == 0 &&
-			len(f.md.containers) == 0 &&
-			!f.md.lineIndentedCode &&
-			!f.md.lineLazyQuote &&
-			!f.md.lineATXHeading &&
-			f.md.phase == piMDPhaseOpen
-
-		if canHoldTopFenceIndent && c == ' ' && f.md.col < 3 {
-			f.md.observeByte(' ')
+		if !f.toolSuppressionDisabled && f.stageAtLineIndent && !f.stageLineHasTab && c == ' ' && f.stageLineSpaces < 3 {
+			f.observeStagePlainByte(' ')
 			if !f.leadDone {
 				f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, ' ')
 			} else {
@@ -1695,9 +1378,10 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			return
 		}
 
-		if !wasEscaped && (c == '`' || c == '~') && f.md.canStartFenceCandidate(c) && f.md.prepareBeforeFenceCandidate(c) {
-			f.held = f.held[:0]
-			if len(f.md.containers) == 0 && !f.md.lineLazyQuote && !f.md.lineIndentedCode && !f.md.lineATXHeading {
+		if !f.toolSuppressionDisabled && (c == '`' || c == '~') {
+			f.resolveStageBeforeCandidate(c)
+			if !f.toolSuppressionDisabled && f.stageAtLineIndent && !f.stageLineHasTab && f.stageLineSpaces <= 3 {
+				f.held = f.held[:0]
 				if !f.leadDone {
 					if f.lineLeadStart < len(f.leadInvisiblePrefix) {
 						f.held = append(f.held, f.leadInvisiblePrefix[f.lineLeadStart:]...)
@@ -1707,21 +1391,19 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 					f.held = append(f.held, f.lineLeadSpaces...)
 					f.lineLeadSpaces = f.lineLeadSpaces[:0]
 				}
-			} else if f.leadDone {
-				f.emitLineLeadSpaces(out)
+				f.held = append(f.held, c)
+				f.fenceChar = c
+				f.fenceLen = 1
+				f.fenceStage = piFenceStageTicks
+				f.fenceToolIdx = 0
+				f.fenceExtra = 0
+				f.state = piFenceHeader
+				return
 			}
-			f.held = append(f.held, c)
-			f.fenceChar = c
-			f.fenceLen = 1
-			f.fenceStage = piFenceStageTicks
-			f.fenceToolIdx = 0
-			f.fenceExtraSpaces = 0
-			f.state = piFenceHeader
-			return
 		}
 
 		if !f.leadDone && unicode.IsSpace(rune(c)) {
-			f.md.observeByte(c)
+			f.observeStagePlainByte(c)
 			f.leadInvisiblePrefix = append(f.leadInvisiblePrefix, c)
 			return
 		}
@@ -1730,68 +1412,25 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			f.emitLineLeadSpaces(out)
 		}
 
-		if wasEscaped {
-			f.md.confirmNonFenceContent()
-			if c == '<' {
-				f.escapedAngle = true
-				f.state = piAngle
-				f.held = append(f.held, '<')
-				return
-			}
-			if !f.leadDone {
-				f.emitLeadPrefix(out)
-				f.leadDone = true
-			}
-			out.WriteByte(c)
-			return
-		}
-
 		if c == '<' {
-			f.escapedAngle = false
+			f.resolveStageBeforeCandidate('<')
 			f.state = piAngle
 			f.held = append(f.held, '<')
 			return
 		}
 
-		f.md.observeByte(c)
-
-		if !f.md.inOpaqueFence && c == '`' {
-			if f.md.pendingFenceChar == '`' {
-				// Backtick info strings cannot contain '`'; opening fence run
-				// was an inline code span opener.
-				f.md.inlineCodeTicks = f.md.pendingFenceLen
-				f.md.pendingFenceChar = 0
-				f.md.pendingFenceLen = 0
-			}
-			f.md.pendingInlineTicks++
-			if !f.leadDone {
-				f.emitLeadPrefix(out)
-				f.leadDone = true
-			}
-			out.WriteByte('`')
-			return
-		}
-
-		if !f.md.inOpaqueFence && f.md.inlineCodeTicks == 0 && c == '\\' {
-			f.md.inlineEscaped = true
-			if !f.leadDone {
-				f.emitLeadPrefix(out)
-				f.leadDone = true
-			}
-			out.WriteByte('\\')
-			return
-		}
-
 		switch c {
 		case 'c':
-			if !f.isToolExampleProtected() {
+			f.resolveStageBeforeCandidate('c')
+			if !f.toolSuppressionDisabled {
 				f.prefix = "call:"
 				f.state = piPrefix
 				f.held = append(f.held, c)
 				return
 			}
 		case 'r':
-			if !f.isToolExampleProtected() {
+			f.resolveStageBeforeCandidate('r')
+			if !f.toolSuppressionDisabled {
 				f.prefix = "response:"
 				f.state = piPrefix
 				f.held = append(f.held, c)
@@ -1799,6 +1438,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			}
 		case '{':
 			if !f.leadDone && f.leadPassthrough {
+				f.observeStagePlainByte(c)
 				f.emitLeadPrefix(out)
 				f.leadDone = true
 				out.WriteByte(c)
@@ -1822,10 +1462,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.leadKeyBuf = f.leadKeyBuf[:0]
 				return
 			}
-			out.WriteByte(c)
-			return
 		}
 
+		f.observeStagePlainByte(c)
 		if !f.leadDone {
 			f.emitLeadPrefix(out)
 			f.leadDone = true
@@ -1841,19 +1480,16 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				if len(f.held) < piToolBlockLimit {
 					f.held = append(f.held, c)
 				} else {
+					f.disableToolSuppression()
 					f.writeHeldFenceHeader(out)
 					out.WriteByte(c)
-					f.md.confirmNonFenceContent()
 					f.state = piPlain
 				}
 				return
 			}
 			if f.fenceLen < 3 {
+				f.disableToolSuppression()
 				f.writeHeldFenceHeader(out)
-				f.md.confirmNonFenceContent()
-				if f.fenceChar == '`' {
-					f.md.applyBacktickRun(f.fenceLen)
-				}
 				f.state = piPlain
 				f.consume(c, out)
 				return
@@ -1867,19 +1503,18 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				if len(f.held) < piToolBlockLimit {
 					f.held = append(f.held, c)
 				} else if c == ' ' {
-					f.fenceExtraSpaces++
+					f.fenceExtra++
 				} else {
+					f.disableToolSuppression()
 					f.writeHeldFenceHeader(out)
-					f.md.beginNonToolFenceHeaderLine(f.fenceChar, f.fenceLen)
 					f.state = piPlain
 					f.consume(c, out)
 				}
 				return
 			}
 			if c == '\r' || c == '\n' {
-				// Empty info string fence (not tool_call).
+				f.disableToolSuppression()
 				f.writeHeldFenceHeader(out)
-				f.md.beginNonToolFenceHeaderLine(f.fenceChar, f.fenceLen)
 				f.state = piPlain
 				f.consume(c, out)
 				return
@@ -1890,8 +1525,8 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.fenceStage = piFenceStageToolWord
 				return
 			}
+			f.disableToolSuppression()
 			f.writeHeldFenceHeader(out)
-			f.md.beginNonToolFenceHeaderLine(f.fenceChar, f.fenceLen)
 			f.state = piPlain
 			f.consume(c, out)
 			return
@@ -1905,8 +1540,8 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				}
 				return
 			}
+			f.disableToolSuppression()
 			f.writeHeldFenceHeader(out)
-			f.md.beginNonToolFenceHeaderLine(f.fenceChar, f.fenceLen)
 			f.state = piPlain
 			f.consume(c, out)
 			return
@@ -1916,7 +1551,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				if len(f.held) < piToolBlockLimit {
 					f.held = append(f.held, c)
 				} else {
-					f.fenceExtraSpaces++
+					f.fenceExtra++
 				}
 				return
 			}
@@ -1927,26 +1562,20 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				}
 			}
 			if c == '\r' || c == '\n' {
-				topLevel := f.md.confirmFenceOpen(f.fenceChar, f.fenceLen)
-				if topLevel {
-					f.held = f.held[:0]
-					f.fenceExtraSpaces = 0
-					f.sawToolTag = true
-					f.fenceSkipLF = (c == '\r')
-					f.fenceCloseLastCR = false
-					f.resetFenceCloseLine()
-					f.md.beginLine()
-					f.resetLineLeadTracking()
-					f.state = piFenceToolCall
-					return
-				}
-				f.writeHeldFenceHeader(out)
-				f.state = piPlain
-				f.consume(c, out)
+				f.held = f.held[:0]
+				f.fenceExtra = 0
+				f.sawToolTag = true
+				f.stageInC = true
+				f.fenceSkipLF = (c == '\r')
+				f.fenceCloseCR = false
+				f.resetFenceCloseLine()
+				f.beginStageLine()
+				f.resetLineLeadTracking()
+				f.state = piFenceToolCall
 				return
 			}
+			f.disableToolSuppression()
 			f.writeHeldFenceHeader(out)
-			f.md.beginNonToolFenceHeaderLine(f.fenceChar, f.fenceLen)
 			f.state = piPlain
 			f.consume(c, out)
 			return
@@ -1954,10 +1583,10 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 
 	case piFenceToolCall:
 		if f.consumeFenceCloseByte(c) {
-			f.lastWasCR = f.fenceCloseLastCR
-			f.fenceCloseLastCR = false
+			f.lastWasCR = f.fenceCloseCR
+			f.fenceCloseCR = false
 			f.state = piPlain
-			f.md.beginLine()
+			f.beginStageLine()
 			f.resetLineLeadTracking()
 		}
 
@@ -1971,6 +1600,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		f.leadDone = true
 		f.emitLeadPrefix(out)
+		for _, b := range f.held {
+			f.observeStagePlainByte(b)
+		}
 		out.Write(f.held)
 		f.held = f.held[:0]
 		f.state = piPlain
@@ -1983,6 +1615,8 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		if c == '{' && len(f.held) > len(f.prefix) {
 			f.held = append(f.held, c)
+			f.stageInC = true
+			f.stageAtLineIndent = false
 			f.state = piObject
 			f.depth = 1
 			return
@@ -1994,7 +1628,11 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				if len(name) >= n && string(name[len(name)-n:]) == prefix[:n] {
 					f.leadDone = true
 					f.emitLeadPrefix(out)
-					out.Write(f.held[:len(f.held)-n])
+					emitted := f.held[:len(f.held)-n]
+					for _, b := range emitted {
+						f.observeStagePlainByte(b)
+					}
+					out.Write(emitted)
 					f.held = append(f.held[:0], prefix...)
 					f.prefix = prefix
 					return
@@ -2003,30 +1641,52 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 		f.leadDone = true
 		f.emitLeadPrefix(out)
+		for _, b := range f.held {
+			f.observeStagePlainByte(b)
+		}
 		out.Write(f.held)
 		f.held = f.held[:0]
 		f.state = piPlain
 		f.consume(c, out)
 
 	case piAngle:
-		if len(f.held) < piAngleLimit-1 && (piNameByte(c) || c == '|') {
+		if len(f.held) < piAngleLimit-1 &&
+			(piNameByte(c) || c == '|' || ((!f.toolSuppressionDisabled || f.angleSuppress) && len(f.held) == 2 && f.held[1] == '|' && c == '/')) {
 			f.held = append(f.held, c)
 			return
 		}
 		body := string(f.held[1:])
+		if c == '>' && strings.EqualFold(body, "|/tool_call|") {
+			if f.angleSuppress {
+				f.held = f.held[:0]
+				f.angleSuppress = false
+				f.state = piSuppressChannel
+				return
+			}
+			if !f.toolSuppressionDisabled {
+				f.held = f.held[:0]
+				f.sawToolTag = true
+				if f.setextActive {
+					f.setextAborted = true
+				}
+				f.state = piPlain
+				return
+			}
+		}
 		isPrivateTag := piIsPrivateBlockTag(body)
-		isAllowedToolTag := !isPrivateTag && !f.isToolExampleProtected() && piToolBlockCloseTag(strings.ToLower(body)) != ""
+		isAllowedToolTag := !isPrivateTag && !f.toolSuppressionDisabled && piToolBlockCloseTag(strings.ToLower(body)) != ""
 		if c != '>' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/') &&
 			(isPrivateTag || isAllowedToolTag) {
-			f.escapedAngle = false
 			lower := strings.ToLower(body)
 			f.tagTool = !isPrivateTag
 			f.attrQuote = 0
-			f.privSawNewline = (c == '\n' || c == '\r')
 			if f.tagTool {
 				f.closeTag = piToolBlockCloseTag(lower)
 				f.held = append(f.held, c)
 			} else {
+				if !f.angleSuppress {
+					f.onStagePrivateSpan()
+				}
 				f.closeTag = "</" + lower + ">"
 				f.held = f.held[:0]
 			}
@@ -2038,11 +1698,10 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		if c == '>' && core != "" && !strings.Contains(core, "|") && (body[0] == '|' || body[len(body)-1] == '|') {
 			leadingPipe := body[0] == '|'
 			lowerCore := strings.ToLower(core)
-			if !f.angleSuppress && leadingPipe && lowerCore == "tool_call" && f.isToolExampleProtected() {
+			if !f.angleSuppress && leadingPipe && lowerCore == "tool_call" && f.toolSuppressionDisabled {
 				// Protected Markdown example of <|tool_call|>: emit verbatim below.
 			} else {
 				rawAngle := f.held
-				f.escapedAngle = false
 				f.held = f.held[:0]
 				if f.angleSuppress {
 					f.angleSuppress = false
@@ -2053,10 +1712,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 						f.hasChannel = false
 						f.channelPrivate = false
 					case "end", "return", "final":
-						if f.privSawNewline {
-							f.md.cancelPendingFenceHeader()
-						}
-						f.privSawNewline = false
 						f.lastWasCR = false
 						f.state = piPlain
 						f.hasChannel = false
@@ -2070,7 +1725,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				if leadingPipe {
 					switch lowerCore {
 					case "channel":
-						f.privSawNewline = false
+						f.onStagePrivateSpan()
 						f.state = piChannelName
 						f.channelBuf = f.channelBuf[:0]
 						f.hasChannel = false
@@ -2100,7 +1755,7 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 							return
 						}
 						if piPrivateDirectTokens[lowerCore] {
-							f.privSawNewline = false
+							f.onStagePrivateSpan()
 							f.state = piSuppressChannel
 							f.hasChannel = false
 							f.channelPrivate = true
@@ -2113,25 +1768,23 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			}
 		}
 		if c == '>' && isPrivateTag {
-			f.escapedAngle = false
 			f.held = f.held[:0]
 			if f.angleSuppress {
 				f.angleSuppress = false
 				f.state = piSuppressChannel
 				return
 			}
+			f.onStagePrivateSpan()
 			f.closeTag = "</" + strings.ToLower(body) + ">"
 			f.privStack = []string{strings.ToLower(body)}
 			f.privPendingName = ""
 			f.privMismatch = false
 			f.privPendingOpen = false
-			f.privSawNewline = false
 			f.state = piPrivateBlock
 			return
 		}
-		if c == '>' && !f.isToolExampleProtected() {
+		if c == '>' && !f.toolSuppressionDisabled {
 			if closeTag := piToolBlockCloseTag(strings.ToLower(body)); closeTag != "" {
-				f.escapedAngle = false
 				if f.angleSuppress {
 					f.held = f.held[:0]
 					f.angleSuppress = false
@@ -2153,35 +1806,72 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		held := f.held
 		f.held = nil
 		if f.angleSuppress {
-			if c == '\n' || c == '\r' {
-				f.privSawNewline = true
-			}
 			f.angleSuppress = false
 			f.state = piSuppressChannel
 			return
 		}
-		if !f.escapedAngle {
-			f.md.observeByte('<')
-		}
-		protected := f.isToolExampleProtected()
-		f.escapedAngle = false
+		f.observeStagePlainByte('<')
 		f.state = piPlain
 		f.leadDone = true
 		f.emitLeadPrefix(out)
 		out.WriteByte('<')
-		if protected {
-			for _, b := range held[1:] {
-				f.replayPlainByte(b, out)
-			}
-			f.consume(c, out)
-			return
-		}
 		for _, b := range held[1:] {
 			f.consume(b, out)
 		}
 		f.consume(c, out)
 
 	case piSpecialToolBlock:
+		if f.ambigPending {
+			f.ambigTail = append(f.ambigTail, c)
+			if piBufferEndsWithPrivateMarker(f.ambigTail) {
+				f.ambigTailSawPrivate = true
+			}
+			_ = f.advanceToolJSONState(c)
+			if matched, boundary := piSpecialToolCloseKind(f.ambigTail); matched {
+				f.toolJSONInString = false
+				f.toolJSONEscaped = false
+				f.toolPrevIdent = false
+				f.toolAfterColon = false
+				f.toolSawPrivate = f.toolSawPrivate || f.ambigTailSawPrivate
+				f.ambigTailSawPrivate = false
+				if boundary {
+					f.recordClosedToolBlock(nil, true)
+					f.held = f.held[:0]
+					f.specialRaw = f.specialRaw[:0]
+					f.specialToolDepth = 0
+					f.specialToolOverflow = false
+					f.specialToolRawOverflow = false
+					f.resetToolPayloadTracking()
+					f.lastWasCR = false
+					f.state = piPlain
+					return
+				}
+				if !f.ambigOverflowOrPrivate && !f.toolSawPrivate && len(f.ambigRaw)+len(f.ambigTail) <= piToolBlockLimit {
+					f.ambigRaw = append(f.ambigRaw, f.ambigTail...)
+				} else {
+					f.ambigOverflowOrPrivate = true
+					f.ambigRaw = f.ambigRaw[:0]
+				}
+				f.ambigTail = f.ambigTail[:0]
+				if f.toolJSONDepth == 0 {
+					f.recordClosedToolBlock(f.ambigRaw, f.ambigOverflowOrPrivate)
+					f.held = f.held[:0]
+					f.specialRaw = f.specialRaw[:0]
+					f.specialToolDepth = 0
+					f.specialToolOverflow = false
+					f.specialToolRawOverflow = false
+					f.resetToolPayloadTracking()
+					f.lastWasCR = false
+					f.state = piPlain
+				}
+				return
+			}
+			if piBufferEndsWithToolOpen(f.ambigTail) || len(f.ambigTail) >= piToolBlockLimit {
+				f.commitAmbiguousToolClose(out)
+			}
+			return
+		}
+
 		f.held = append(f.held, c)
 		if !f.specialToolRawOverflow {
 			if len(f.specialRaw) < piToolBlockLimit {
@@ -2190,6 +1880,9 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.specialToolRawOverflow = true
 				f.specialRaw = f.specialRaw[:0]
 			}
+		}
+		if piBufferEndsWithPrivateMarker(f.held) {
+			f.toolSawPrivate = true
 		}
 		inJSONString := f.advanceToolJSONState(c)
 		if !inJSONString {
@@ -2205,7 +1898,22 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			if matched, boundary := piSpecialToolCloseKind(f.held); matched {
 				if !f.specialToolOverflow {
 					if boundary || f.specialToolDepth <= 1 {
-						f.recordClosedToolBlock(f.specialRaw, boundary || f.specialToolRawOverflow)
+						if !boundary && (f.toolJSONDepth > 0 || f.toolAfterColon) {
+							f.ambigPending = true
+							f.ambigOverflowOrPrivate = f.specialToolRawOverflow || f.toolSawPrivate
+							if !f.ambigOverflowOrPrivate {
+								f.ambigRaw = append(f.ambigRaw[:0], f.specialRaw...)
+							} else {
+								f.ambigRaw = f.ambigRaw[:0]
+							}
+							f.ambigTail = f.ambigTail[:0]
+							f.ambigTailSawPrivate = false
+							f.toolAfterColon = false
+							f.toolPrevIdent = false
+							f.trimPrivateWindow()
+							return
+						}
+						f.recordClosedToolBlock(f.specialRaw, boundary || f.specialToolRawOverflow || f.toolSawPrivate)
 						f.held = f.held[:0]
 						f.specialRaw = f.specialRaw[:0]
 						f.specialToolDepth = 0
@@ -2223,7 +1931,49 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		f.trimPrivateWindow()
 
 	case piXMLToolBlock:
+		if f.ambigPending {
+			f.ambigTail = append(f.ambigTail, c)
+			if piBufferEndsWithPrivateMarker(f.ambigTail) {
+				f.ambigTailSawPrivate = true
+			}
+			_ = f.advanceToolJSONState(c)
+			if len(f.closeTag) > 0 && len(f.ambigTail) >= len(f.closeTag) &&
+				strings.EqualFold(string(f.ambigTail[len(f.ambigTail)-len(f.closeTag):]), f.closeTag) {
+				f.toolJSONInString = false
+				f.toolJSONEscaped = false
+				f.toolPrevIdent = false
+				f.toolAfterColon = false
+				f.toolSawPrivate = f.toolSawPrivate || f.ambigTailSawPrivate
+				f.ambigTailSawPrivate = false
+				if !f.ambigOverflowOrPrivate && !f.toolSawPrivate && len(f.ambigRaw)+len(f.ambigTail) <= piToolBlockLimit {
+					f.ambigRaw = append(f.ambigRaw, f.ambigTail...)
+				} else {
+					f.ambigOverflowOrPrivate = true
+					f.ambigRaw = f.ambigRaw[:0]
+				}
+				f.ambigTail = f.ambigTail[:0]
+				if f.toolJSONDepth == 0 {
+					f.recordClosedToolBlock(f.ambigRaw, f.ambigOverflowOrPrivate)
+					f.held = f.held[:0]
+					f.closeTag = ""
+					f.toolOverflow = false
+					f.privPendingName = ""
+					f.resetToolPayloadTracking()
+					f.lastWasCR = false
+					f.state = piPlain
+				}
+				return
+			}
+			if piBufferEndsWithToolOpen(f.ambigTail) || len(f.ambigTail) >= piToolBlockLimit {
+				f.commitAmbiguousToolClose(out)
+			}
+			return
+		}
+
 		f.held = append(f.held, c)
+		if piBufferEndsWithPrivateMarker(f.held) {
+			f.toolSawPrivate = true
+		}
 		if f.privPendingOpen {
 			if f.attrQuote != 0 {
 				if c == f.attrQuote {
@@ -2267,14 +2017,26 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			f.trimXMLHeld()
 			return
 		}
-		if piHasHarmonyPrivateSuffix(f.held) {
-			f.toolSawPrivate = true
-		}
 		if name, ok := piPrivateCloseSuffix(f.held); ok {
 			if !f.privMismatch {
 				if n := len(f.privStack); n > 0 && f.privStack[n-1] == name {
 					f.privStack = f.privStack[:n-1]
 					if len(f.privStack) == 0 {
+						if f.toolJSONDepth > 0 || f.toolAfterColon {
+							f.ambigPending = true
+							f.ambigOverflowOrPrivate = f.toolOverflow || f.toolSawPrivate
+							if !f.ambigOverflowOrPrivate {
+								f.ambigRaw = append(f.ambigRaw[:0], f.held...)
+							} else {
+								f.ambigRaw = f.ambigRaw[:0]
+							}
+							f.ambigTail = f.ambigTail[:0]
+							f.ambigTailSawPrivate = false
+							f.toolAfterColon = false
+							f.toolPrevIdent = false
+							f.trimXMLHeld()
+							return
+						}
 						f.recordClosedToolBlock(f.held, f.toolOverflow || f.toolSawPrivate)
 						f.held = f.held[:0]
 						f.closeTag = ""
@@ -2328,9 +2090,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		}
 
 	case piPrivateBlock:
-		if c == '\n' || c == '\r' {
-			f.privSawNewline = true
-		}
 		f.held = append(f.held, c)
 		if f.privPendingOpen {
 			if f.attrQuote != 0 {
@@ -2374,10 +2133,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 						f.held = f.held[:0]
 						f.closeTag = ""
 						f.privPendingName = ""
-						if f.privSawNewline {
-							f.md.cancelPendingFenceHeader()
-						}
-						f.privSawNewline = false
 						f.lastWasCR = false
 						f.state = piPlain
 						return
@@ -2411,9 +2166,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		f.trimPrivateWindow()
 
 	case piChannelName:
-		if c == '\n' || c == '\r' {
-			f.privSawNewline = true
-		}
 		if len(f.channelBuf) == 0 && (len(f.channelRuneBuf) > 0 || c >= 0x80) {
 			f.channelRuneBuf = append(f.channelRuneBuf, c)
 			if !utf8.FullRune(f.channelRuneBuf) {
@@ -2427,10 +2179,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 			}
 			f.hasChannel = true
 			f.channelPrivate = false
-			if f.privSawNewline {
-				f.md.cancelPendingFenceHeader()
-			}
-			f.privSawNewline = false
 			f.lastWasCR = false
 			f.state = piPlain
 			for _, b := range buf {
@@ -2452,10 +2200,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		f.hasChannel = true
 		f.channelPrivate = name != "" && name != "final"
 		if !f.channelPrivate {
-			if f.privSawNewline {
-				f.md.cancelPendingFenceHeader()
-			}
-			f.privSawNewline = false
 			f.lastWasCR = false
 		}
 		if c == '<' {
@@ -2472,9 +2216,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		f.consume(c, out)
 
 	case piSuppressChannel:
-		if c == '\n' || c == '\r' {
-			f.privSawNewline = true
-		}
 		if c == '<' {
 			f.state = piAngle
 			f.angleSuppress = true
@@ -2485,9 +2226,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 		f.consumeLeadJSON(c, out)
 
 	case piTagAttrs:
-		if c == '\n' || c == '\r' {
-			f.privSawNewline = true
-		}
 		if f.tagTool {
 			f.held = append(f.held, c)
 			if f.toolOverflow {
@@ -2532,10 +2270,6 @@ func (f *piMarkupFilter) consume(c byte, out *strings.Builder) {
 				f.closeTag = ""
 				f.tagTool = false
 				f.toolOverflow = false
-				if f.privSawNewline {
-					f.md.cancelPendingFenceHeader()
-				}
-				f.privSawNewline = false
 				f.lastWasCR = false
 				f.state = piPlain
 			} else if f.tagTool {
@@ -2640,6 +2374,9 @@ func (f *piMarkupFilter) completeLeadJSON(out *strings.Builder) {
 	}
 	if control || overflow || piLeadJSONIsControl(held) {
 		return
+	}
+	for _, b := range held {
+		f.observeStagePlainByte(b)
 	}
 	out.Write(held)
 }

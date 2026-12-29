@@ -188,6 +188,18 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"Checked *step 1*\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
 			"Checked _step 1_\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
 			"Checked __step 1__\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>",
+			"*<tool_call>{}</tool_call>*",
+			"_<tool_call>{}</tool_call>_",
+			"**<tool_call>{}</tool_call>**",
+			"__<tool_call>{}</tool_call>__",
+			"~~<tool_call>{}</tool_call>~~",
+			"Example *<tool_call>{}</tool_call>*",
+			"Example _<tool_call>{}</tool_call>_",
+			"<tool_call>{}</tool_call>\n---",
+			"Example\n<tool_call>{}</tool_call>\n===\nBody",
+			"Example <|tool_call|><think>NOTE</think><|/tool_call|>\n---",
+			"Example <|tool_call|><|analysis|>NOTE<|end|><|/tool_call|>\n---",
+			"Example <|tool_call|><think id=\"1\">NOTE</think><|/tool_call|>\n===\nBody",
 		}
 		for _, text := range r4Rejected {
 			scan := piExtractRawToolCallBlocks(text)
@@ -243,17 +255,33 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 			"<|tool_call|>{}<|/tool_call|>\u00a0",
 			"```tool_call\n{}\n```\n\u00a0",
 			"<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"fixture.txt\"}}</tool_call>\u00a0",
+			`<tool_call>{"path":x"</tool_call>TAIL"}</tool_call>`,
+			`<tool_call>{"path":</tool_call>TAIL"}</tool_call>`,
+			`<tool_call>{"name":"absent","arguments":{"path":x"</tool_call>TAIL"}}</tool_call>`,
+			`<|tool_call|>{"name":"absent","arguments":{"path":x"<|/tool_call|>TAIL"}}<|/tool_call|>`,
+			`<tool_call>read(path=fixture.txt)`,
+			`<tool_call>read(path=fixture.txt)</tool_call>`,
+			`<tool_call>path=fixture.txt`,
+			`<tool_call>path=fixture.txt</tool_call>`,
+			`<tool_call>path: fixture.txt`,
+			`<tool_call>path: fixture.txt</tool_call>`,
 		}
 		for _, text := range detected {
 			if !piHasUnrecoveredRawToolCall(text) {
 				t.Fatalf("piHasUnrecoveredRawToolCall(len=%d) = false, want true", len(text))
 			}
 		}
-		if piHasUnrecoveredRawToolCall("<tool_call>plain prose example</tool_call>") {
-			t.Fatal("expected non-JSON prose inside <tool_call> not to trigger leak detection")
-		}
-		if piHasUnrecoveredRawToolCall("<tool_call>not valid JSON</tool_call>") {
-			t.Fatal("expected non-JSON prose control inside <tool_call> not to trigger leak detection")
+		for _, prose := range []string{
+			"<tool_call>plain prose example</tool_call>",
+			"<tool_call>not valid JSON</tool_call>",
+			"<tool_call>See section [1] for details.</tool_call>",
+			"<tool_call>See section {1} for details.</tool_call>",
+			"<tool_call>Items [a, b] are optional.</tool_call>",
+			"<tool_call>Note: see section [1] for details.</tool_call>",
+		} {
+			if piHasUnrecoveredRawToolCall(prose) {
+				t.Fatalf("expected non-JSON prose %q inside <tool_call> not to trigger leak detection", prose)
+			}
 		}
 		if piHasUnrecoveredRawToolCall(strings.Repeat("plain prose without tool calls\n", 10000)) {
 			t.Fatal("expected >256 KiB plain prose without tool calls not to trigger leak detection")
@@ -337,6 +365,24 @@ func TestPiRawToolCallDetectionAndBounds(t *testing.T) {
 		maxOrderSteps := 8*(largePara.Len()+len(tinyParas)) + 64
 		if firstScan.scanSteps > maxOrderSteps {
 			t.Fatalf("order scanSteps = %d, exceeds linear O(n) bound %d", firstScan.scanSteps, maxOrderSteps)
+		}
+
+		// R6 Finding 3: Multi-block control, 6n-padded, and scalar batches run in strictly linear O(n) steps.
+		for _, n := range []int{128, 256, 512, 1024} {
+			base := strings.Repeat("<tool_call>{}</tool_call>", n)
+			for _, batch := range []string{
+				base,
+				base + strings.Repeat(" ", 6*n),
+				strings.Repeat("<tool_call>null</tool_call>", n),
+			} {
+				batchScan := piExtractRawToolCallBlocks(batch)
+				if batchScan.Malformed || batchScan.ExceededBounds || len(batchScan.Blocks) != n {
+					t.Fatalf("n=%d len=%d: unexpected batch scan = %+v", n, len(batch), batchScan)
+				}
+				if batchScan.scanSteps > 3*len(batch)+64 {
+					t.Fatalf("n=%d len=%d: batch scanSteps=%d exceeds linear bound %d", n, len(batch), batchScan.scanSteps, 3*len(batch)+64)
+				}
+			}
 		}
 	})
 }
@@ -1080,6 +1126,202 @@ func TestPiTurnRawToolCallLeakBoundedRecoveryAndCloudPassthrough(t *testing.T) {
 			}
 			if len(prompts) != 1 {
 				t.Fatalf("private example %q: prompts=%d, want 1", tc.text, len(prompts))
+			}
+		}
+	})
+
+	t.Run("R6 matrix: 27 setext private confirmations, 20 quote-deletion sweeps, emphasis, tag-only setext, EOF call/KV, and bracketed prose", func(t *testing.T) {
+		chunkByWidth := func(s string, width int) []string {
+			if width <= 0 || width >= len(s) {
+				return []string{s}
+			}
+			var out []string
+			for i := 0; i < len(s); i += width {
+				out = append(out, s[i:min(i+width, len(s))])
+			}
+			return out
+		}
+
+		providers := []struct {
+			name      string
+			engine    string
+			requested string
+			provider  string
+			model     string
+			isLocal   bool
+		}{
+			{"local", "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", "localmodels-lib-qwen3-8b", "qwen3-8b", true},
+			{"byok", "polystrata", "localmodels-byok/qwen3-8b", "localmodels-byok", "qwen3-8b", false},
+			{"gateway", "llama.cpp", "extgw-magpie/qwen3-8b", "extgw-magpie", "qwen3-8b", false},
+		}
+		widths := []int{1, 9, 4096}
+
+		// 1. P1: 3 private variants x 3 providers x 3 fragment widths = 27 setext confirmations -> 0/27 private leaks.
+		setextPrivateVariants := []struct {
+			input string
+			want  string
+		}{
+			{"Example <|tool_call|><think>NOTE</think><|/tool_call|>\n---", "Example \n---"},
+			{"Example <|tool_call|><|analysis|>NOTE<|end|><|/tool_call|>\n---", "Example \n---"},
+			{"Example <|tool_call|><think id=\"1\">NOTE</think><|/tool_call|>\n===\nBody", "Example \n===\nBody"},
+		}
+		for _, variant := range setextPrivateVariants {
+			for _, prov := range providers {
+				for _, w := range widths {
+					out, prompts, streamed := runInProcessPiTurnScript(t, prov.engine, prov.requested, []inProcessPiScriptStep{
+						{
+							provider: prov.provider,
+							model:    prov.model,
+							text:     variant.input,
+							deltas:   chunkByWidth(variant.input, w),
+						},
+					})
+					if out.Status != statusCompleted || len(prompts) != 1 {
+						t.Fatalf("P1 setext %s w=%d: outcome=%+v prompts=%d", prov.name, w, out, len(prompts))
+					}
+					if out.Output != variant.want || streamed != variant.want {
+						t.Fatalf("P1 setext %s w=%d: output=%q streamed=%q, want %q", prov.name, w, out.Output, streamed, variant.want)
+					}
+					if strings.Contains(out.Output, "NOTE") || strings.Contains(streamed, "NOTE") {
+						t.Fatalf("P1 private NOTE leaked on %s w=%d", prov.name, w)
+					}
+				}
+			}
+		}
+
+		// 2. P2 Finding 2: A2, A2b, and all 20 single-quote deletions recover locally and leak 0 TAIL on BYOK/gateway.
+		var quoteCases []string
+		quoteCases = append(quoteCases,
+			`<tool_call>{"path":x"</tool_call>TAIL"}</tool_call>`,
+			`<tool_call>{"path":</tool_call>TAIL"}</tool_call>`,
+			`<tool_call>{"name":"absent","arguments":{"path":x"</tool_call>TAIL"}}</tool_call>`,
+			`<|tool_call|>{"name":"absent","arguments":{"path":x"<|/tool_call|>TAIL"}}<|/tool_call|>`,
+		)
+		for _, wrap := range [][2]string{
+			{"<tool_call>", "</tool_call>"},
+			{"<|tool_call|>", "<|/tool_call|>"},
+		} {
+			canonical := `{"name":"absent","arguments":{"path":"` + wrap[1] + `TAIL"}}`
+			for i := 0; i < len(canonical); i++ {
+				if canonical[i] == '"' {
+					quoteCases = append(quoteCases, wrap[0]+canonical[:i]+canonical[i+1:]+wrap[1])
+				}
+			}
+		}
+		for _, qc := range quoteCases {
+			localOut, localPrompts, localStreamed := runInProcessPiTurnScript(t, "omlx", "localmodels-lib-qwen3-8b/qwen3-8b", []inProcessPiScriptStep{
+				{
+					provider: "localmodels-lib-qwen3-8b",
+					model:    "qwen3-8b",
+					text:     qc,
+					deltas:   chunkByWidth(qc, 9),
+				},
+				{
+					provider: "localmodels-lib-qwen3-8b",
+					model:    "qwen3-8b",
+					text:     "Recovered",
+					deltas:   []string{"Recovered"},
+				},
+			})
+			if localOut.Status != statusCompleted || localOut.Output != "Recovered" || len(localPrompts) != 2 {
+				t.Fatalf("Finding 2 local %q: outcome=%+v prompts=%d", qc, localOut, len(localPrompts))
+			}
+			if strings.Contains(localStreamed, "TAIL") || strings.Contains(localStreamed, "tool_call") {
+				t.Fatalf("Finding 2 local %q leaked streamed=%q", qc, localStreamed)
+			}
+
+			for _, prov := range providers[1:] {
+				nlOut, nlPrompts, nlStreamed := runInProcessPiTurnScript(t, prov.engine, prov.requested, []inProcessPiScriptStep{
+					{
+						provider: prov.provider,
+						model:    prov.model,
+						text:     qc,
+						deltas:   chunkByWidth(qc, 9),
+					},
+				})
+				if nlOut.Status != statusCompleted || len(nlPrompts) != 1 || nlOut.Output != "" || nlStreamed != "" {
+					t.Fatalf("Finding 2 %s %q: out=%+v prompts=%d streamed=%q", prov.name, qc, nlOut, len(nlPrompts), nlStreamed)
+				}
+			}
+		}
+
+		// 3. P2 Findings 4 & 5: Emphasis and tag-only setext headings preserve exact streamed and final Markdown without retry.
+		for _, md := range []string{
+			"*<tool_call>{}</tool_call>*",
+			"**<tool_call>{}</tool_call>**",
+			"_<tool_call>{}</tool_call>_",
+			"__<tool_call>{}</tool_call>__",
+			"~~<tool_call>{}</tool_call>~~",
+			"_Example_ <tool_call>{}</tool_call>",
+			"*Example* <tool_call>{}</tool_call>",
+			"Example *<tool_call>{}</tool_call>*",
+			"Example _<tool_call>{}</tool_call>_",
+			"<tool_call>{}</tool_call>\n---",
+			"<|tool_call|>{}<|/tool_call|>\n===",
+			"Example\n<tool_call>{}</tool_call>\n===\nBody",
+		} {
+			for _, prov := range providers {
+				for _, w := range []int{1, 9} {
+					out, prompts, streamed := runInProcessPiTurnScript(t, prov.engine, prov.requested, []inProcessPiScriptStep{
+						{
+							provider: prov.provider,
+							model:    prov.model,
+							text:     md,
+							deltas:   chunkByWidth(md, w),
+						},
+					})
+					if out.Status != statusCompleted || len(prompts) != 1 || out.Output != md || streamed != md {
+						t.Fatalf("Findings 4/5 %s w=%d %q: out=%q streamed=%q prompts=%d", prov.name, w, md, out.Output, streamed, len(prompts))
+					}
+				}
+			}
+		}
+
+		// 4. P2 Finding 6: Unclosed non-JSON call expressions and KV fragments suppress cleanly at EOF on BYOK/gateway and recover locally.
+		for _, eofCall := range []string{
+			"<tool_call>read(path=fixture.txt)",
+			"<tool_call>path=fixture.txt",
+			"<tool_call>path: fixture.txt",
+			`<tool_call>name: "read"`,
+		} {
+			for _, prov := range providers {
+				for _, w := range widths {
+					if prov.isLocal {
+						out, prompts, streamed := runInProcessPiTurnScript(t, prov.engine, prov.requested, []inProcessPiScriptStep{
+							{provider: prov.provider, model: prov.model, text: eofCall, deltas: chunkByWidth(eofCall, w)},
+							{provider: prov.provider, model: prov.model, text: "Recovered", deltas: []string{"Recovered"}},
+						})
+						if out.Status != statusCompleted || out.Output != "Recovered" || len(prompts) != 2 || streamed != "Recovered" {
+							t.Fatalf("Finding 6 local w=%d %q: out=%+v prompts=%d streamed=%q", w, eofCall, out, len(prompts), streamed)
+						}
+					} else {
+						out, prompts, streamed := runInProcessPiTurnScript(t, prov.engine, prov.requested, []inProcessPiScriptStep{
+							{provider: prov.provider, model: prov.model, text: eofCall, deltas: chunkByWidth(eofCall, w)},
+						})
+						if out.Status != statusCompleted || len(prompts) != 1 || out.Output != "" || streamed != "" {
+							t.Fatalf("Finding 6 %s w=%d %q: out=%+v prompts=%d streamed=%q", prov.name, w, eofCall, out, len(prompts), streamed)
+						}
+					}
+				}
+			}
+		}
+
+		// 5. P2 Finding 7: Bracketed and braced plain prose inside <tool_call> never triggers spurious local retries.
+		for _, prose := range []string{
+			"<tool_call>See section [1] for details.</tool_call>",
+			"<tool_call>See section {1} for details.</tool_call>",
+			"<tool_call>Items [a, b] are optional.</tool_call>",
+		} {
+			for _, prov := range providers {
+				for _, w := range widths {
+					out, prompts, streamed := runInProcessPiTurnScript(t, prov.engine, prov.requested, []inProcessPiScriptStep{
+						{provider: prov.provider, model: prov.model, text: prose, deltas: chunkByWidth(prose, w)},
+						{provider: prov.provider, model: prov.model, text: "UNEXPECTED_RETRY", deltas: []string{"UNEXPECTED_RETRY"}},
+					})
+					if out.Status != statusCompleted || len(prompts) != 1 || out.Output != "" || streamed != "" {
+						t.Fatalf("Finding 7 %s w=%d %q: out=%+v prompts=%d streamed=%q", prov.name, w, prose, out, len(prompts), streamed)
+					}
+				}
 			}
 		}
 	})

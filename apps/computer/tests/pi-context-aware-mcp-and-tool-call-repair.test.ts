@@ -1320,6 +1320,17 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '+ <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
       '1. <tool_call>{"name": "read", "arguments": {"path": "fixture.txt"}}</tool_call>',
       '- <|tool_call|>{"name": "read", "arguments": {"path": "fixture.txt"}}<|/tool_call|>',
+      "*<tool_call>{}</tool_call>*",
+      "**<tool_call>{}</tool_call>**",
+      "_<tool_call>{}</tool_call>_",
+      "__<tool_call>{}</tool_call>__",
+      "~~<tool_call>{}</tool_call>~~",
+      "Example *<tool_call>{}</tool_call>*",
+      "Example _<tool_call>{}</tool_call>_",
+      "<tool_call>{}</tool_call>\n---",
+      "Example\n<tool_call>{}</tool_call>\n===\nBody",
+      "Example <|tool_call|><think>NOTE</think><|/tool_call|>\n---",
+      "Example <|tool_call|><|analysis|>NOTE<|end|><|/tool_call|>\n---",
     ];
 
     for (const text of examples) {
@@ -1478,14 +1489,67 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       '<tool_call>{"name": "read", "arguments": {"path": "a.ts"}}</tool_call>\u00a0',
     ];
 
-    // Missing-initial-quote blocks keep embedded </tool_call> inside string arguments intact.
+    // Missing-initial-quote and single-quote-deleted blocks keep embedded closing tags intact.
     for (const missingQuote of [
       '<tool_call>name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>',
       '<tool_call>{name":"read","arguments":{"path":"</tool_call>TAIL"}}</tool_call>',
+      '<tool_call>{"path":x"</tool_call>TAIL"}</tool_call>',
+      '<tool_call>{"path":</tool_call>TAIL"}</tool_call>',
+      '<tool_call>{"name":"absent","arguments":{"path":x"</tool_call>TAIL"}}</tool_call>',
+      '<|tool_call|>{"name":"absent","arguments":{"path":x"<|/tool_call|>TAIL"}}<|/tool_call|>',
     ]) {
       const scanned = piMcp.extractRawToolCallBlocks(missingQuote);
       expect(scanned.blocks).toHaveLength(1);
-      expect(scanned.blocks[0]?.raw).toContain("</tool_call>TAIL");
+      expect(scanned.blocks[0]?.raw).toContain("TAIL");
+    }
+
+    // All 20 single-quote deletions across XML and special-token wrappers never truncate early at TAIL.
+    for (const [openTag, closeTag] of [
+      ["<tool_call>", "</tool_call>"],
+      ["<|tool_call|>", "<|/tool_call|>"],
+    ] as const) {
+      const canonical = `{"name":"absent","arguments":{"path":"${closeTag}TAIL"}}`;
+      for (let pos = 0; pos < canonical.length; pos += 1) {
+        if (canonical[pos] !== '"') continue;
+        const mutated = `${openTag}${canonical.slice(0, pos)}${canonical.slice(pos + 1)}${closeTag}`;
+        const scanned = piMcp.extractRawToolCallBlocks(mutated);
+        expect(
+          scanned.malformed ||
+            (scanned.blocks.length === 1 &&
+              scanned.blocks[0]!.raw.includes(`${closeTag}TAIL`)),
+          `quote deletion at ${pos}: ${mutated}`,
+        ).toBe(true);
+        expect(
+          piMcp.repairRawToolCallsFromMessage(
+            {
+              role: "assistant",
+              stopReason: "stop",
+              content: [{ type: "text", text: mutated }],
+            },
+            pi,
+            { model: localQwen },
+          ),
+        ).toBeUndefined();
+      }
+    }
+
+    // Bracketed/braced plain prose and unclosed call expressions fail closed without tool repair.
+    for (const nonRepair of [
+      "<tool_call>See section [1] for details.</tool_call>",
+      "<tool_call>See section {1} for details.</tool_call>",
+      "<tool_call>read(path=fixture.txt)",
+    ]) {
+      expect(
+        piMcp.repairRawToolCallsFromMessage(
+          {
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text: nonRepair }],
+          },
+          pi,
+          { model: localQwen },
+        ),
+      ).toBeUndefined();
     }
 
     for (const text of rejectedPayloads) {
@@ -1766,6 +1830,36 @@ describe("Gap B: local raw <tool_call> emission repair", () => {
       expect(scanned.malformed).toBe(false);
       expect(scanned.exceededBounds).toBe(false);
       expect(padStats.steps!).toBeLessThanOrEqual(paddedCall.length * 4 + 64);
+    }
+
+    // R6 Finding 3: Multi-block control, 6n-padded, and scalar batches run in strictly linear O(n) steps.
+    for (const n of [128, 256, 512, 1024]) {
+      const base = "<tool_call>{}</tool_call>".repeat(n);
+      for (const batch of [
+        base,
+        `${base}${" ".repeat(6 * n)}`,
+        "<tool_call>null</tool_call>".repeat(n),
+      ]) {
+        const batchStats: { steps?: number } = {};
+        const scanned = piMcp.extractRawToolCallBlocks(batch, {
+          stats: batchStats,
+        });
+        expect(scanned.blocks).toHaveLength(n);
+        expect(scanned.malformed).toBe(false);
+        expect(scanned.exceededBounds).toBe(false);
+        expect(batchStats.steps!).toBeLessThanOrEqual(batch.length * 2 + 64);
+        expect(
+          piMcp.repairRawToolCallsFromMessage(
+            {
+              role: "assistant",
+              stopReason: "stop",
+              content: [{ type: "text", text: batch }],
+            },
+            pi,
+            { model: localQwen },
+          ),
+        ).toBeUndefined();
+      }
     }
   });
 
