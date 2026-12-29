@@ -4969,6 +4969,7 @@ export class UpdaterModule implements Module {
           }
           await this.#verifyWindowsAppSignature(staged.path);
         } catch (error) {
+          await this.#discardInvalidStage(stagedRootPath(staged));
           this.#staged = undefined;
           await this.#clearStagedMetadata();
           throw error;
@@ -5139,6 +5140,7 @@ export class UpdaterModule implements Module {
           }
           await this.#verifyWindowsAppSignature(staged.path);
         } catch (error) {
+          await this.#discardInvalidStage(stagedRootPath(staged));
           this.#staged = undefined;
           await this.#clearStagedMetadata();
           throw error;
@@ -5763,9 +5765,17 @@ export class UpdaterModule implements Module {
 
   async #stagedExists(staged: StagedUpdate): Promise<boolean> {
     const entry = await lstat(staged.path).catch(() => undefined);
-    return staged.mode === "windows-setup"
-      ? entry?.isFile() === true
-      : entry?.isDirectory() === true;
+    if (staged.mode === "windows-setup") {
+      return entry?.isFile() === true && !entry.isSymbolicLink();
+    }
+    if (!entry?.isDirectory() || entry.isSymbolicLink()) return false;
+    if (staged.mode === "windows-archive") {
+      const archiveEntry = await lstat(staged.archivePath).catch(
+        () => undefined,
+      );
+      return archiveEntry?.isFile() === true && !archiveEntry.isSymbolicLink();
+    }
+    return true;
   }
 
   async #removeStaged(
@@ -5780,11 +5790,13 @@ export class UpdaterModule implements Module {
     ) {
       return;
     }
-    await rm(target, this.#rmOptions(staged.mode !== "windows-setup")).catch(
-      (error) => {
-        this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
-      },
-    );
+    if (staged.mode !== "windows-setup") {
+      await this.#discardInvalidStage(target);
+      return;
+    }
+    await rm(target, this.#rmOptions(false)).catch((error) => {
+      this.#ctx?.log.warn("update.cleanup_failed", { error: String(error) });
+    });
   }
 
   #writeStagedMetadata(

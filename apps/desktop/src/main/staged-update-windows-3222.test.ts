@@ -4,6 +4,9 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -639,8 +642,89 @@ describe("Issue #3222: Win11 updater cryptographic ZIP-to-Tree binding & hardeni
           error: expect.stringMatching(/wrapper directory.*symbolic link/i),
         });
         expect(calls).toEqual([]);
+        // Wrapper symlink/junction is unlinked while decoy target stays intact.
+        expect(existsSync(stage.wrapperDir)).toBe(false);
+        expect(
+          existsSync(path.join(decoyWrapper, "Linger", "LingerX.exe")),
+        ).toBe(true);
       } finally {
         await host.stop("quit");
+      }
+    });
+
+    it("preserves archive.zip through restore/pre-swap verification and cleans up archive.zip + wrapperDir after apply swap or invalid-stage discard", async () => {
+      // 1. Verify Go apply helper cleans RetainedArchiveFileName strictly after
+      //    rename2 succeeds, guarding against reparse points before unlinking.
+      const applyGoPath = path.resolve(
+        import.meta.dirname,
+        "../../../computer/local-daemon/internal/platform/winupdate/apply_windows.go",
+      );
+      const applyGo = readFileSync(applyGoPath, "utf8");
+      expect(applyGo).toContain('RetainedArchiveFileName = "archive.zip"');
+      expect(applyGo).toContain("cleanupWrapperDir(");
+      const rename2Idx = applyGo.indexOf(
+        "renameWithRetry(ctx, deps.renameFn, validated.stagedDir, validated.installDir",
+      );
+      const cleanupCallIdx = applyGo.indexOf(
+        "cleanupWrapperDir(ctx, validated.wrapperDir",
+      );
+      expect(rename2Idx).toBeGreaterThan(-1);
+      expect(cleanupCallIdx).toBeGreaterThan(rename2Idx);
+      expect(applyGo).toContain("FILE_ATTRIBUTE_REPARSE_POINT");
+      expect(applyGo).not.toContain("os.RemoveAll(");
+
+      // 2. End-to-end UpdaterModule apply lifecycle: archive.zip stays intact
+      //    through restore and pre-swap verification, then post-swap helper
+      //    removes archive.zip and removes wrapperDir with zero ENOTEMPTY.
+      const stage = createFullWindowsArchiveStage();
+      await writeValidMetadataForStage(stage);
+      const { calls, spawn } = makeTestSpawnRecorder();
+      const { updater, host } = makeWinUpdater(stage, { spawn });
+      await host.start();
+      try {
+        expect(updater.state()).toEqual({
+          kind: "ready",
+          version: stage.version,
+        });
+        expect(existsSync(stage.archivePath)).toBe(true);
+
+        await updater.install();
+        expect(calls).toHaveLength(1);
+        expect(existsSync(stage.archivePath)).toBe(true);
+        const cfg = JSON.parse(readFileSync(calls[0]!.args[1]!, "utf8")) as {
+          installDir: string;
+          stagedDir: string;
+        };
+        const oldBackup = path.join(stage.programs, ".LingerX-old-test");
+        renameSync(cfg.installDir, oldBackup);
+        renameSync(cfg.stagedDir, cfg.installDir);
+        rmSync(path.join(path.dirname(cfg.stagedDir), "archive.zip"));
+        rmdirSync(path.dirname(cfg.stagedDir));
+        expect(existsSync(stage.archivePath)).toBe(false);
+        expect(existsSync(stage.wrapperDir)).toBe(false);
+      } finally {
+        await host.stop("quit");
+      }
+
+      // 3. Invalid-stage verification failure in install() discards archive.zip + wrapperDir.
+      const tampered = createFullWindowsArchiveStage();
+      await writeValidMetadataForStage(tampered);
+      const rec2 = makeTestSpawnRecorder();
+      const run2 = makeWinUpdater(tampered, { spawn: rec2.spawn });
+      await run2.host.start();
+      try {
+        expect(run2.updater.state()).toEqual({
+          kind: "ready",
+          version: tampered.version,
+        });
+        writeFileSync(path.join(tampered.stagedAppDir, "version.dll"), "evil");
+        await run2.updater.install();
+        expect(run2.updater.state().kind).toBe("failed");
+        expect(rec2.calls).toEqual([]);
+        expect(existsSync(tampered.archivePath)).toBe(false);
+        expect(existsSync(tampered.wrapperDir)).toBe(false);
+      } finally {
+        await run2.host.stop("quit");
       }
     });
   });

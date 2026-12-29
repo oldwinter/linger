@@ -97,6 +97,10 @@ func strPtr(v string) *string { return &v }
 
 func TestApplyHappyPathNestedWrapperAndRegistryUpdate(t *testing.T) {
 	parent, installDir, wrapperDir, stagedDir := setupDirs(t, true)
+	archivePath := filepath.Join(wrapperDir, RetainedArchiveFileName)
+	if err := os.WriteFile(archivePath, []byte("PK-retained-signed-zip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	regKey := createTestRegistryKey(t, strPtr(installDir), "0.16.0")
 	logDir := t.TempDir()
 	logPath := filepath.Join(logDir, "update-apply-0.17.0.log")
@@ -132,6 +136,9 @@ func TestApplyHappyPathNestedWrapperAndRegistryUpdate(t *testing.T) {
 		t.Fatalf("stop marker not preserved: %q (err=%v)", string(gotMarker), err)
 	}
 
+	if _, err := os.Lstat(archivePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected retained archive %s to be removed, err=%v", archivePath, err)
+	}
 	if _, err := os.Lstat(wrapperDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected wrapper dir %s to be removed, err=%v", wrapperDir, err)
 	}
@@ -163,6 +170,9 @@ func TestApplyHappyPathNestedWrapperAndRegistryUpdate(t *testing.T) {
 	logBytes, err := os.ReadFile(logPath)
 	if err != nil || !strings.Contains(string(logBytes), "apply completed version=0.17.0") {
 		t.Fatalf("expected diagnostic log in %s, got %q (err=%v)", logPath, string(logBytes), err)
+	}
+	if strings.Contains(string(logBytes), "cleanup wrapper") || strings.Contains(string(logBytes), "cleanup retained archive") {
+		t.Fatalf("expected clean wrapper and archive.zip removal without skipped warnings, log=%q", string(logBytes))
 	}
 }
 
@@ -276,7 +286,11 @@ func TestApplyRetriesThroughTemporaryFileLock(t *testing.T) {
 }
 
 func TestApplyRollsBackWhenPromoteFails(t *testing.T) {
-	parent, installDir, _, stagedDir := setupDirs(t, true)
+	parent, installDir, wrapperDir, stagedDir := setupDirs(t, true)
+	archivePath := filepath.Join(wrapperDir, RetainedArchiveFileName)
+	if err := os.WriteFile(archivePath, []byte("PK-keep-on-rollback"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var relaunched []string
 	deps := defaultApplyDeps()
 	deps.rename2Timeout = 100 * time.Millisecond
@@ -317,6 +331,10 @@ func TestApplyRollsBackWhenPromoteFails(t *testing.T) {
 	}
 	if len(relaunched) != 1 || relaunched[0] != filepath.Join(installDir, "LingerX.exe") {
 		t.Fatalf("expected relaunch of restored app, got %v", relaunched)
+	}
+	gotArchive, archiveErr := os.ReadFile(archivePath)
+	if archiveErr != nil || string(gotArchive) != "PK-keep-on-rollback" {
+		t.Fatalf("expected retained archive.zip to stay intact on rollback, got %q (err=%v)", string(gotArchive), archiveErr)
 	}
 }
 
@@ -853,5 +871,42 @@ func TestApplyConfigFileRelaunchesFromExeFolderWhenChdirFails(t *testing.T) {
 	// Empty asks launchDetached for the exe's own folder.
 	if len(relaunchDirs) != 1 || relaunchDirs[0] != "" {
 		t.Fatalf("relaunch dirs = %q, want [\"\"]", relaunchDirs)
+	}
+}
+
+func TestApplyCleanupWrapperRefusesReparseArchiveTarget(t *testing.T) {
+	_, installDir, wrapperDir, stagedDir := setupDirs(t, true)
+	outsideDir := filepath.Join(t.TempDir(), "OutsideKeep")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "keep.txt")
+	if err := os.WriteFile(outsideFile, []byte("do-not-delete"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archiveJunction := filepath.Join(wrapperDir, RetainedArchiveFileName)
+	if out, err := exec.Command("cmd.exe", "/c", "mklink", "/J", archiveJunction, outsideDir).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J failed: %v (%s)", err, string(out))
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(archiveJunction)
+	})
+
+	err := Apply(context.Background(), Request{
+		InstallDir:   installDir,
+		StagedDir:    stagedDir,
+		Version:      "0.17.0",
+		SkipRegistry: true,
+		Relaunch:     boolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+	gotKeep, readErr := os.ReadFile(outsideFile)
+	if readErr != nil || string(gotKeep) != "do-not-delete" {
+		t.Fatalf("outside junction target was modified or deleted: %q (err=%v)", string(gotKeep), readErr)
+	}
+	if _, statErr := os.Lstat(archiveJunction); statErr != nil {
+		t.Fatalf("expected reparse archive.zip entry not to be removed: %v", statErr)
 	}
 }
