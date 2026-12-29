@@ -318,7 +318,7 @@ func readProcessEnvironment(handle windows.Handle, params *windows.RTL_USER_PROC
 
 func isWindowsLineageEnvKey(key string) bool {
 	switch key {
-	case "LINGERX_MANAGED", "LINGERX_DAEMON_INSTANCE", "LINGERX_DAEMON_PID", "LINGERX_OP_ID", "LINGERX_AGENT_ID", "LINGERX_WORKITEM_ID":
+	case "LINGERX_MANAGED", "LINGERX_DAEMON_INSTANCE", "LINGERX_DAEMON_PID", "LINGERX_OP_ID", "LINGERX_LAUNCH_ID", "LINGERX_AGENT_ID", "LINGERX_WORKITEM_ID":
 		return true
 	default:
 		return false

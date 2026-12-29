@@ -2018,32 +2018,7 @@ export class UpdaterModule implements Module {
       return;
     }
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    const activeWork = this.#activeWorkCount(runtime);
-    let canSurvive = false;
-    if (activeWork > 0) {
-      if (!surviveActiveWork) return;
-      const assessment = await this.#assessShellRestartSurvival(version);
-      if (
-        this.#stopped ||
-        !this.#ctx ||
-        this.#generation !== generation ||
-        this.#state.kind !== "waiting" ||
-        this.#state.version !== version
-      ) {
-        return;
-      }
-      if (!assessment.eligible) {
-        this.#waitingSurvivesActiveWork = false;
-        this.#setState({
-          kind: "waiting",
-          version,
-          waitingReason: assessment.reason,
-        });
-        this.#scheduleDrainFence(version);
-        return;
-      }
-      canSurvive = true;
-    }
+    if (this.#activeWorkCount(runtime) > 0 && !surviveActiveWork) return;
     if (this.#options.isVoiceIdle) {
       const voiceIdle = await Promise.resolve(this.#options.isVoiceIdle())
         .then(Boolean)
@@ -2062,12 +2037,12 @@ export class UpdaterModule implements Module {
         this.#setState({ kind: "ready", version });
         return;
       }
-      if (!canSurvive && this.#activeWorkCount(runtime) > 0) return;
+      if (!surviveActiveWork && this.#activeWorkCount(runtime) > 0) return;
       if (!voiceIdle) {
         this.#scheduleIdleInstall(
           version,
           Math.max(this.#idleDebounceMs(), VOICE_RECHECK_MIN_MS),
-          { surviveActiveWork: canSurvive },
+          { surviveActiveWork },
         );
         return;
       }
@@ -2085,9 +2060,54 @@ export class UpdaterModule implements Module {
           forced: false,
         });
         this.#scheduleIdleInstall(version, remainingCooldownMs, {
-          surviveActiveWork: canSurvive,
+          surviveActiveWork,
         });
         return;
+      }
+    }
+    // Re-evaluate shell-restart survival after voice/cooldown checks right
+    // before installing so a loopback runtime proxy opened during the wait
+    // window still fails closed instead of breaking active runs.
+    let canSurvive = false;
+    if (this.#activeWorkCount(runtime) > 0) {
+      if (!surviveActiveWork) return;
+      const assessment = await this.#assessShellRestartSurvival(version);
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (this.#waitingSource === "auto" && !this.#isAutoInstallEnabled()) {
+        this.#clearWaitState();
+        this.#setState({ kind: "ready", version });
+        return;
+      }
+      if (!assessment.eligible) {
+        this.#waitingSurvivesActiveWork = false;
+        if (this.#activeWorkCount(runtime) > 0) {
+          this.#ctx.log.info("update.shell_survival_deferred", {
+            version,
+            waiting_reason: assessment.reason,
+            running: runtime.running(),
+            model_invokes:
+              typeof runtime.modelInvokes === "function"
+                ? runtime.modelInvokes()
+                : 0,
+          });
+          this.#setState({
+            kind: "waiting",
+            version,
+            waitingReason: assessment.reason,
+          });
+          this.#scheduleDrainFence(version);
+          return;
+        }
+      } else {
+        canSurvive = true;
       }
     }
     await this.#executeInstall(version, false, {
@@ -2926,19 +2946,33 @@ export class UpdaterModule implements Module {
           .#options.canSurviveShellRestart
           ? survival.reason
           : undefined;
-        if (this.#state.kind === "waiting") {
-          this.#waitingSource = "manual";
-          this.#waitingSurvivesActiveWork = false;
-          this.#setState({
-            kind: "waiting",
-            version,
-            ...(waitingReason ? { waitingReason } : {}),
-          });
-          this.#scheduleDrainFence(version);
+        if (this.#activeWorkCount(runtime) > 0) {
+          if (waitingReason) {
+            this.#ctx.log.info("update.shell_survival_deferred", {
+              version,
+              waiting_reason: waitingReason,
+              running: runtime.running(),
+              model_invokes:
+                typeof runtime.modelInvokes === "function"
+                  ? runtime.modelInvokes()
+                  : 0,
+              user_initiated: userInitiated,
+            });
+          }
+          if (this.#state.kind === "waiting") {
+            this.#waitingSource = "manual";
+            this.#waitingSurvivesActiveWork = false;
+            this.#setState({
+              kind: "waiting",
+              version,
+              ...(waitingReason ? { waitingReason } : {}),
+            });
+            this.#scheduleDrainFence(version);
+            return;
+          }
+          this.#enterWaiting(version, "manual", waitingReason);
           return;
         }
-        this.#enterWaiting(version, "manual", waitingReason);
-        return;
       }
     }
     await this.#executeInstall(version, force, {

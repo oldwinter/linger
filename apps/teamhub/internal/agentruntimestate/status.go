@@ -490,12 +490,13 @@ type normalizedPresentationEvent struct {
 }
 
 type workingStatusEvent struct {
-	Type       string     `json:"type"`
-	Status     string     `json:"status"`
-	Stage      *string    `json:"stage,omitempty"`
-	QueueAhead *int32     `json:"queue_ahead,omitempty"`
-	Title      *string    `json:"title,omitempty"`
-	GoalState  *GoalState `json:"goal_state,omitempty"`
+	Type         string        `json:"type"`
+	Status       string        `json:"status"`
+	Stage        *string       `json:"stage,omitempty"`
+	QueueAhead   *int32        `json:"queue_ahead,omitempty"`
+	Title        *string       `json:"title,omitempty"`
+	GoalState    *GoalState    `json:"goal_state,omitempty"`
+	McpDiagnosis *McpDiagnosis `json:"mcp_diagnosis,omitempty"`
 }
 
 type stoppedStatusEvent struct {
@@ -609,6 +610,10 @@ type usageUpdatedEvent struct {
 	Final                     *bool                      `json:"final,omitempty"`
 	Steps                     []usageUpdatedStep         `json:"steps,omitempty"`
 	EstimatedContextBreakdown *EstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
+	PromptCacheExpiresAt      *string                    `json:"prompt_cache_expires_at,omitempty"`
+	PromptCacheEstimated      *bool                      `json:"prompt_cache_estimated,omitempty"`
+	PromptCacheTokens         *int64                     `json:"prompt_cache_tokens,omitempty"`
+	PromptCacheTTLSeconds     *int32                     `json:"prompt_cache_ttl_seconds,omitempty"`
 }
 
 func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentationEvent, error) {
@@ -637,6 +642,13 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 				return normalizedPresentationEvent{}, ErrInvalid
 			}
 			event.GoalState = normalizedGoal
+		}
+		if event.McpDiagnosis != nil {
+			normalized, err := ValidateAndNormalizeMcpDiagnosis(event.McpDiagnosis)
+			if err != nil {
+				return normalizedPresentationEvent{}, ErrInvalid
+			}
+			event.McpDiagnosis = normalized
 		}
 		return normalizedEvent(event.Type, event)
 	case "plan.updated":
@@ -758,6 +770,9 @@ func hasExplicitNullUsageField(raw json.RawMessage) bool {
 	}
 	for key, value := range top {
 		if isJSONNullLiteral(value) {
+			if key == "prompt_cache_expires_at" {
+				continue
+			}
 			return true
 		}
 		switch key {
@@ -841,6 +856,25 @@ func validUsageUpdatedBoundedLabel(value *string, maxRunes int) bool {
 	return strings.TrimSpace(*value) != "" && len([]rune(*value)) <= maxRunes
 }
 
+func validUsageUpdatedPromptCache(event usageUpdatedEvent) bool {
+	if event.PromptCacheExpiresAt != nil {
+		trimmed := strings.TrimSpace(*event.PromptCacheExpiresAt)
+		if trimmed == "" {
+			return false
+		}
+		if _, err := time.Parse(time.RFC3339, trimmed); err != nil {
+			return false
+		}
+	}
+	if event.PromptCacheTokens != nil && (*event.PromptCacheTokens < 0 || *event.PromptCacheTokens > 9007199254740991) {
+		return false
+	}
+	if event.PromptCacheTTLSeconds != nil && (*event.PromptCacheTTLSeconds < 1 || *event.PromptCacheTTLSeconds > maxPromptCacheTTLSeconds) {
+		return false
+	}
+	return true
+}
+
 func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 	if event.Type != "usage.updated" ||
 		!validUsageUpdatedCounts(event.LastUsage) ||
@@ -849,6 +883,7 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 		!validUsageUpdatedRatio(event.KVHitRatio) ||
 		!validUsageUpdatedRatio(event.CumulativeKVHitRatio) ||
 		!validUsageUpdatedBoundedLabel(event.Engine, 64) ||
+		!validUsageUpdatedPromptCache(event) ||
 		!validUsageUpdatedDurationMs(event.PromptMs) ||
 		!validUsageUpdatedDurationMs(event.DecodeMs) ||
 		!validUsageUpdatedTokensPerSecond(event.TokensPerSecond) ||

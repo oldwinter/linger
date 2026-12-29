@@ -309,10 +309,181 @@ function safeWaitApprovalSuggestedCommand(
   return `teamhub wait approval ${candidate} --json`;
 }
 
+const GALLERY_OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u;
+const MEETING_SPEAKER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/u;
+const SAFE_DISPLAY_NAME_RE =
+  /^[^\p{Cc}\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069"`$;|&<>()\\]{1,120}$/u;
+const SAFE_WIKI_CONTACT_RE = /^[A-Za-z0-9._:/-]{1,120}$/u;
+const GALLERY_VALID_ORIGINS = new Set(["all", "generated", "uploaded"]);
+
+function buildVersionConflictDryRunSuggestion(
+  command: string | undefined,
+  input?: Record<string, unknown>,
+): string | undefined {
+  if (command === undefined || !DRY_RUN_SUPPORTED_COMMANDS.has(command)) {
+    return undefined;
+  }
+  if (command === "gallery hide" || command === "gallery restore") {
+    const versionId =
+      typeof input?.document_version_id === "string"
+        ? input.document_version_id
+        : undefined;
+    if (!versionId || !GALLERY_OPAQUE_ID_RE.test(versionId)) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub ${command} ${versionId} --dry-run --json`,
+    );
+  }
+  if (command === "gallery clear") {
+    if (input === undefined) {
+      return undefined;
+    }
+    const parts = ["teamhub", "gallery", "clear"];
+    if (typeof input.origin === "string") {
+      if (!GALLERY_VALID_ORIGINS.has(input.origin)) {
+        return undefined;
+      }
+      parts.push("--origin", input.origin);
+    }
+    if (typeof input.room_id === "string") {
+      if (!GALLERY_OPAQUE_ID_RE.test(input.room_id)) {
+        return undefined;
+      }
+      parts.push("--room-id", input.room_id);
+    }
+    parts.push("--dry-run", "--json");
+    return sanitizeSuggestedCommand(parts.join(" "));
+  }
+  if (command === "meetings memo set") {
+    const captureId =
+      typeof input?.capture_id === "string" ? input.capture_id : undefined;
+    if (!captureId || !GALLERY_OPAQUE_ID_RE.test(captureId)) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings memo get ${captureId} --json`,
+    );
+  }
+  if (command === "meetings transcript edit") {
+    const captureId =
+      typeof input?.capture_id === "string" ? input.capture_id : undefined;
+    if (!captureId || !GALLERY_OPAQUE_ID_RE.test(captureId)) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings transcript get ${captureId} --json`,
+    );
+  }
+  if (command === "meetings speakers set") {
+    const captureId =
+      typeof input?.capture_id === "string" ? input.capture_id : undefined;
+    const speakerId =
+      typeof input?.speaker_id === "string" ? input.speaker_id : undefined;
+    if (
+      !captureId ||
+      !GALLERY_OPAQUE_ID_RE.test(captureId) ||
+      !speakerId ||
+      !MEETING_SPEAKER_ID_RE.test(speakerId)
+    ) {
+      return undefined;
+    }
+    const formatOption = (
+      flag: string,
+      value: string,
+      quote: boolean,
+    ): string[] => {
+      if (value.startsWith("-")) {
+        return [quote ? `${flag}="${value}"` : `${flag}=${value}`];
+      }
+      return [flag, quote ? `"${value}"` : value];
+    };
+    const rawName =
+      typeof input?.display_name === "string" ? input.display_name.trim() : "";
+    const safeName =
+      rawName && SAFE_DISPLAY_NAME_RE.test(rawName) ? rawName : "NAME";
+    const parts = [
+      "teamhub",
+      "meetings",
+      "speakers",
+      "set",
+      captureId,
+      speakerId,
+      ...formatOption("--display-name", safeName, true),
+    ];
+    if (
+      typeof input?.wiki_contact_id === "string" &&
+      SAFE_WIKI_CONTACT_RE.test(input.wiki_contact_id)
+    ) {
+      parts.push(
+        ...formatOption("--wiki-contact-id", input.wiki_contact_id, false),
+      );
+    }
+    if (
+      typeof input?.contact_document_id === "string" &&
+      GALLERY_OPAQUE_ID_RE.test(input.contact_document_id)
+    ) {
+      parts.push("--contact-document-id", input.contact_document_id);
+    }
+    if (input?.self === true) {
+      parts.push("--self");
+      if (input?.no_save_self_profile === true) {
+        parts.push("--no-save-self-profile");
+      }
+    }
+    parts.push("--dry-run", "--json");
+    const fullCandidate = parts.join(" ");
+    const safeFull =
+      fullCandidate.length <= 500
+        ? sanitizeSuggestedCommand(fullCandidate)
+        : undefined;
+    if (safeFull && safeFull.length <= 500) {
+      return safeFull;
+    }
+    const fallbackCandidate = `teamhub meetings speakers set ${captureId} ${speakerId} --display-name "NAME" --dry-run --json`;
+    const safeFallback =
+      fallbackCandidate.length <= 500
+        ? sanitizeSuggestedCommand(fallbackCandidate)
+        : undefined;
+    return safeFallback && safeFallback.length <= 500
+      ? safeFallback
+      : undefined;
+  }
+  if (command === "meetings speakers delete") {
+    const captureId =
+      typeof input?.capture_id === "string" ? input.capture_id : undefined;
+    const speakerId =
+      typeof input?.speaker_id === "string" ? input.speaker_id : undefined;
+    if (
+      !captureId ||
+      !GALLERY_OPAQUE_ID_RE.test(captureId) ||
+      !speakerId ||
+      !MEETING_SPEAKER_ID_RE.test(speakerId)
+    ) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings speakers delete ${captureId} ${speakerId} --dry-run --json`,
+    );
+  }
+  if (command === "meetings hide") {
+    const captureId =
+      typeof input?.capture_id === "string" ? input.capture_id : undefined;
+    if (!captureId || !GALLERY_OPAQUE_ID_RE.test(captureId)) {
+      return undefined;
+    }
+    return sanitizeSuggestedCommand(
+      `teamhub meetings hide ${captureId} --dry-run --json`,
+    );
+  }
+  return sanitizeSuggestedCommand(`teamhub ${command} --dry-run --json`);
+}
+
 export function classifyErrorRecovery(
   error: CliError,
   sanitizedNextCommand?: string,
   command?: string,
+  input?: Record<string, unknown>,
 ): ErrorRecoveryGuidance {
   const httpStatus =
     typeof error.details.http_status === "number"
@@ -452,10 +623,8 @@ export function classifyErrorRecovery(
           ? "teamhub tracking-items list --json"
           : code === "task_finish_conflict"
             ? "teamhub task check --json"
-            : code === "version_conflict" &&
-                command !== undefined &&
-                DRY_RUN_SUPPORTED_COMMANDS.has(command)
-              ? sanitizeSuggestedCommand(`teamhub ${command} --dry-run --json`)
+            : code === "version_conflict"
+              ? buildVersionConflictDryRunSuggestion(command, input)
               : undefined;
     const suggested = sanitizedNextCommand ?? staticCmd;
     return {
@@ -570,7 +739,12 @@ export function classifyErrorRecovery(
 
 export function formatCommandError(
   error: CliError,
-  context: { command?: string; target?: CommandTarget; usage?: string[] },
+  context: {
+    command?: string;
+    target?: CommandTarget;
+    input?: Record<string, unknown>;
+    usage?: string[];
+  },
 ): CommandError {
   const code: string = error.code;
   const hasIssues =
@@ -663,6 +837,7 @@ export function formatCommandError(
     error,
     typeof details.next_command === "string" ? details.next_command : undefined,
     context.command,
+    context.input,
   );
   return {
     code: error.code,

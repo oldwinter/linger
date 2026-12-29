@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,6 +78,23 @@ var defaultRevokeRetryDelays = []time.Duration{
 // SupportedProviders lists the network IM providers currently implemented in this build.
 var SupportedProviders = RegisteredProviderIDs()
 
+// IsSupportedProvider reports whether provider is a built-in provider
+// implemented in this build or a valid namespaced local plugin channel ID.
+func IsSupportedProvider(provider string) bool {
+	if collaboration.IsPluginChannel(provider) {
+		return true
+	}
+	for _, p := range SupportedProviders {
+		if p == provider {
+			return true
+		}
+	}
+	return false
+}
+
+// Plugin exposes only server-installed channel metadata to the product client.
+type Plugin = httpapi.IMChannelPlugin
+
 // inboundStateStore holds the shared store operations used both by Store and by
 // transactional binding guards in inbound.go.
 type inboundStateStore interface {
@@ -87,6 +105,7 @@ type inboundStateStore interface {
 // Store is the minimal persistence contract required by Service.
 type Store interface {
 	inboundStateStore
+	GetAgentRuntimeLocalComputer(ctx context.Context, computerID string) (store.RuntimeLocalComputer, error)
 	ListIMChannelBindingsForActor(ctx context.Context, arg store.ListIMChannelBindingsForActorParams) ([]store.ImChannelBinding, error)
 	GetIMChannelBindingForActor(ctx context.Context, arg store.GetIMChannelBindingForActorParams) (store.ImChannelBinding, error)
 	GetIMChannelBindingByID(ctx context.Context, id string) (store.ImChannelBinding, error)
@@ -96,6 +115,9 @@ type Store interface {
 	GetChannelRoomForActor(ctx context.Context, arg store.GetChannelRoomForActorParams) (store.GetChannelRoomForActorRow, error)
 	ListDecisionsByMessages(ctx context.Context, messageIds []string) ([]store.ListDecisionsByMessagesRow, error)
 	IsDocumentBoundToRoom(ctx context.Context, arg store.IsDocumentBoundToRoomParams) (bool, error)
+	MarkIMChannelPairingStarted(ctx context.Context, id string) error
+	BeginIMChannelPairing(ctx context.Context, arg store.BeginIMChannelPairingParams) (int64, error)
+	CompleteIMChannelSessionCleanup(ctx context.Context, id string) error
 	UpsertIMChannelBinding(ctx context.Context, arg store.UpsertIMChannelBindingParams) (store.ImChannelBinding, error)
 	SetIMChannelBindingEnabled(ctx context.Context, arg store.SetIMChannelBindingEnabledParams) (store.ImChannelBinding, error)
 	DeleteIMChannelBindingAndRecordPendingRevoke(ctx context.Context, arg store.DeleteIMChannelBindingAndRecordPendingRevokeParams) (string, error)
@@ -113,7 +135,7 @@ type Store interface {
 
 // Collaboration is the TeamHub Room/Message service surface used by Service.
 type Collaboration interface {
-	OpenAnotherMeChannel(ctx context.Context, accountID, tenantID string, channel httpapi.RoomChannel) (collaboration.DirectRoom, error)
+	OpenAnotherMeChannel(ctx context.Context, accountID, tenantID string, channel httpapi.RoomChannel, label string) (collaboration.DirectRoom, error)
 	CreateMessage(ctx context.Context, accountID, roomID string, request httpapi.MessageCreateRequest, content collaboration.MessageContent, key string) (idempotency.Result, error)
 	ListMessages(ctx context.Context, accountID, roomID string, page collaboration.Page, stages collaboration.MessageReadStages) (httpapi.MessagePage, error)
 	ListRoomEvents(ctx context.Context, accountID, roomID string, after int64, limit int32) (collaboration.RoomEventPage, error)
@@ -129,6 +151,7 @@ type NodePairingResult struct {
 	PairingID   string
 	Provider    string
 	Status      string
+	Challenge   *httpapi.IMChannelAuthChallenge
 	QRCodeURL   string
 	ErrorCode   string
 	Credentials map[string]any
@@ -137,10 +160,11 @@ type NodePairingResult struct {
 
 // NodeClient talks to the Node Services channels role over the internal HTTP API.
 type NodeClient interface {
+	Plugins(ctx context.Context) ([]Plugin, error)
 	Reconcile(ctx context.Context) (int, error)
 	RevokeBinding(ctx context.Context, bindingID, reason string) error
 	WakeRoom(ctx context.Context, roomID string) error
-	StartPairing(ctx context.Context, provider string) (NodePairingResult, error)
+	StartPairing(ctx context.Context, provider string, target *ChannelTarget) (NodePairingResult, error)
 	PollPairing(ctx context.Context, pairingID string) (NodePairingResult, error)
 	SubmitPairingVerifyCode(ctx context.Context, pairingID, verifyCode string) (NodePairingResult, error)
 	TestChannel(ctx context.Context, provider string, credentials, cfg map[string]any) (NodeTestResult, error)
@@ -148,6 +172,8 @@ type NodeClient interface {
 
 // Binding is the public safe view of one IM channel binding (never exposes credentials).
 type Binding struct {
+	ComputerID               string
+	Fingerprint              string
 	ID                       string
 	Provider                 string
 	Region                   string
@@ -173,6 +199,7 @@ type Binding struct {
 type ListResult struct {
 	Available          bool
 	SupportedProviders []string
+	Plugins            []Plugin
 	Bindings           []Binding
 }
 
@@ -181,6 +208,7 @@ type PairingSession struct {
 	PairingID string
 	Provider  string
 	Status    string
+	Challenge *httpapi.IMChannelAuthChallenge
 	QRCodeURL string
 	ErrorCode string
 	Binding   *Binding
@@ -188,6 +216,7 @@ type PairingSession struct {
 
 // InternalBinding carries decrypted credentials and live cursors for Node Services.
 type InternalBinding struct {
+	CleanupPending    bool
 	ID                string
 	TenantID          string
 	AccountID         string
@@ -212,6 +241,7 @@ type InternalBinding struct {
 
 // StatusUpdate describes one runtime status/cursor update from Node Services.
 type StatusUpdate struct {
+	CleanupComplete                     bool
 	RuntimeStatus                       *string
 	RuntimeErrorCode                    *string
 	ClearErrorCode                      bool
@@ -310,6 +340,9 @@ type OutboundPage struct {
 // Service coordinates IM channel bindings, stateless pairing tokens, Room-scoped
 // inbound/outbound proxying, and wake dispatch.
 type Service struct {
+	pluginMu sync.RWMutex
+	plugins  []Plugin
+
 	store     Store
 	collab    Collaboration
 	decisions Decisions
@@ -478,14 +511,45 @@ func (s *Service) Available() bool {
 	return s.box != nil && s.node != nil
 }
 
-// IsSupportedProvider reports whether provider is implemented in this build.
-func IsSupportedProvider(provider string) bool {
-	for _, p := range SupportedProviders {
-		if p == provider {
-			return true
+// Refresh from the channels role on Settings reads. Polls use the last successful
+// snapshot so they do not make another request on each authorization step.
+func (s *Service) loadPlugins(ctx context.Context, refresh bool) ([]Plugin, error) {
+	s.pluginMu.RLock()
+	cached := s.plugins
+	s.pluginMu.RUnlock()
+	if s.node == nil || (!refresh && cached != nil) {
+		return cached, nil
+	}
+	list, err := s.node.Plugins(ctx)
+	if err != nil {
+		return cached, err
+	}
+	s.pluginMu.Lock()
+	s.plugins = list
+	s.pluginMu.Unlock()
+	return list, nil
+}
+
+// PluginName resolves an installed server plugin for a Channel Room.
+func (s *Service) PluginName(ctx context.Context, id string) (string, error) {
+	plugins, err := s.loadPlugins(ctx, false)
+	if err != nil || s.node == nil {
+		return "", ErrUnavailable
+	}
+	for _, p := range plugins {
+		if p.Id == id {
+			return p.Name, nil
 		}
 	}
-	return false
+	return "", ErrUnsupported
+}
+
+func (s *Service) checkProvider(ctx context.Context, id string) error {
+	if collaboration.IsPluginChannel(id) {
+		return nil
+	}
+	_, err := s.PluginName(ctx, id)
+	return err
 }
 
 // ListForActor returns supported providers and the Human Actor's current bindings.
@@ -501,10 +565,19 @@ func (s *Service) ListForActor(ctx context.Context, tenantID, humanActorID strin
 	for _, row := range rows {
 		bindings = append(bindings, s.bindingFromRow(row))
 	}
+	plugins, loadErr := s.loadPlugins(ctx, true)
+	if plugins == nil {
+		plugins = []Plugin{}
+	}
+	providers := append([]string(nil), SupportedProviders...)
+	for _, p := range plugins {
+		if !slices.Contains(providers, p.Id) {
+			providers = append(providers, p.Id)
+		}
+	}
 	return ListResult{
-		Available:          s.Available(),
-		SupportedProviders: append([]string(nil), SupportedProviders...),
-		Bindings:           bindings,
+		Available: s.Available() && loadErr == nil, Plugins: plugins, SupportedProviders: providers,
+		Bindings: bindings,
 	}, nil
 }
 
@@ -609,9 +682,7 @@ func (s *Service) withActorProviderTx(
 
 // SetEnabled enables or disables an existing binding and resets the outbound watermark on re-enable.
 func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActorID, provider string, enabled bool) (Binding, error) {
-	if !IsSupportedProvider(provider) {
-		return Binding{}, ErrUnsupported
-	}
+	// The persisted binding authorizes this toggle even during a catalog outage.
 	existing, err := s.getBindingForActor(ctx, tenantID, humanActorID, provider)
 	if err != nil {
 		return Binding{}, err
@@ -640,8 +711,19 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 		if err := s.ensureBindingBotNotActiveElsewhere(ctx, existing); err != nil {
 			return Binding{}, err
 		}
+		binding := s.bindingFromRow(existing)
+		if collaboration.IsPluginChannel(provider) {
+			// Check before creating a Room. The conditional UPDATE also guards concurrent removal.
+			computer, err := s.store.GetAgentRuntimeLocalComputer(ctx, binding.ComputerID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return Binding{}, err
+			}
+			if err != nil || computer.RemovedAt.Valid || computer.OwnerTenantID != tenantID || computer.OwnerActorID != humanActorID {
+				return Binding{}, ErrConflict
+			}
+		}
 		newID = idgen.New("imc")
-		roomID, latestSeq, err = s.resolveOutboundWatermark(ctx, tenantID, accountID, provider)
+		roomID, latestSeq, err = s.resolveOutboundWatermark(ctx, tenantID, accountID, provider, binding.DisplayLabel)
 		if err != nil {
 			return Binding{}, err
 		}
@@ -674,6 +756,9 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 		}
 		if getErr != nil {
 			return Binding{}, getErr
+		}
+		if current.ID == existing.ID && current.Enabled != enabled {
+			return Binding{}, ErrConflict
 		}
 		if !enabled && !current.Enabled {
 			pendingCount, revokeErr := s.drainPendingRevokes(ctx, tenantID, humanActorID, provider, "")
@@ -724,9 +809,6 @@ func (s *Service) SetEnabled(ctx context.Context, tenantID, accountID, humanActo
 // record in the same PostgreSQL transaction, then synchronously revokes the runner in Node
 // Services and removes the pending-revoke record only after confirmation.
 func (s *Service) Disconnect(ctx context.Context, tenantID, humanActorID, provider string) error {
-	if !IsSupportedProvider(provider) {
-		return ErrUnsupported
-	}
 	var deletedID string
 	scope := actorScope(tenantID, humanActorID, provider)
 	err := s.withActorProviderTx(ctx, scope, func(q Store) error {
@@ -773,7 +855,7 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 	}
 	items := make([]InternalBinding, 0, len(rows))
 	for _, row := range rows {
-		if s.isBindingRevoked(row.ID) {
+		if !row.CleanupPending && s.isBindingRevoked(row.ID) {
 			continue
 		}
 		plaintext, err := s.box.Open(row.SealedCredentials)
@@ -786,6 +868,11 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 			s.logger.Warn("imchannel.credentials_malformed", "binding_id", row.ID, "provider", row.Provider)
 			continue
 		}
+		if row.CleanupPending {
+			if pending, ok := creds["pending_session"].(string); ok {
+				creds = map[string]any{"session": pending}
+			}
+		}
 		cfg := decodeObjectJSON(row.ConfigJson)
 		state := decodeObjectJSON(row.AdapterStateJson)
 		hasRemote := strings.TrimSpace(stringField(cfg, "remote_user_id")) != "" || strings.TrimSpace(stringField(state, "remote_user_id")) != ""
@@ -796,6 +883,7 @@ func (s *Service) ListEnabledInternal(ctx context.Context) ([]InternalBinding, e
 			PairingLockedAt:       row.PairingLockedAt,
 		}, s.now(), hasRemote)
 		items = append(items, InternalBinding{
+			CleanupPending:    row.CleanupPending,
 			ID:                row.ID,
 			TenantID:          row.TenantID,
 			AccountID:         row.AccountID,
@@ -831,6 +919,12 @@ func (s *Service) ReportStatus(ctx context.Context, bindingID string, update Sta
 // and outbound progress for one binding and returns the authoritative post-update
 // runtime snapshot together with whether a conditional_runtime_clear matched.
 func (s *Service) ReportStatusWithResult(ctx context.Context, bindingID string, update StatusUpdate) (StatusReportResult, error) {
+	if update.CleanupComplete {
+		if err := s.store.CompleteIMChannelSessionCleanup(ctx, bindingID); err != nil {
+			return StatusReportResult{}, err
+		}
+		return StatusReportResult{RuntimeStatus: "disconnected"}, nil
+	}
 	if s.isBindingRevoked(bindingID) {
 		return StatusReportResult{}, ErrNotFound
 	}
@@ -1026,7 +1120,7 @@ func (s *Service) resolveChannelRoom(ctx context.Context, binding store.ImChanne
 	if !createIfMissing {
 		return "", "", ErrNotFound
 	}
-	opened, err := s.collab.OpenAnotherMeChannel(ctx, binding.AccountID, binding.TenantID, httpapi.RoomChannel(binding.Provider))
+	opened, err := s.collab.OpenAnotherMeChannel(ctx, binding.AccountID, binding.TenantID, binding.Provider, bindingFromRow(binding).DisplayLabel)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", ErrNotFound
 	}
@@ -1050,8 +1144,8 @@ func (s *Service) resolveChannelRoom(ctx context.Context, binding store.ImChanne
 	return opened.Room.Id, chat.AgentActorID, nil
 }
 
-func (s *Service) resolveOutboundWatermark(ctx context.Context, tenantID, accountID, provider string) (string, int64, error) {
-	opened, err := s.collab.OpenAnotherMeChannel(ctx, accountID, tenantID, httpapi.RoomChannel(provider))
+func (s *Service) resolveOutboundWatermark(ctx context.Context, tenantID, accountID, provider, label string) (string, int64, error) {
+	opened, err := s.collab.OpenAnotherMeChannel(ctx, accountID, tenantID, provider, label)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// Another Me has not been set up yet; the binding is allowed to save
 		// without a Room and will pick up the Room once Another Me exists.
@@ -1308,6 +1402,8 @@ func bindingFromRow(row store.ImChannelBinding) Binding {
 
 func bindingFromRowAt(row store.ImChannelBinding, now time.Time) Binding {
 	cfg := decodeObjectJSON(row.ConfigJson)
+	computerID := stringField(cfg, "computer_id")
+	fingerprint := stringField(cfg, "fingerprint")
 	label := stringField(cfg, "display_label")
 	botUsername := stringField(cfg, "bot_username")
 	remoteDisplayName := stringField(cfg, "remote_display_name")
@@ -1325,6 +1421,8 @@ func bindingFromRowAt(row store.ImChannelBinding, now time.Time) Binding {
 	}
 	pairingActive, pairingExpiresAt, pairingLocked, attemptsRemaining := pairingObservability(row, now, remoteUser != "")
 	return Binding{
+		ComputerID:               computerID,
+		Fingerprint:              fingerprint,
 		ID:                       row.ID,
 		Provider:                 row.Provider,
 		Region:                   region,

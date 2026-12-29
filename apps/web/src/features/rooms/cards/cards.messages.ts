@@ -108,6 +108,8 @@ export const cardsMessages = defineMessages("cards", {
   agentFieldInstructions: "instructions",
   agentDetails: "Agent details",
   agentChanges: "Proposed changes",
+  receiptPublished: "Published {name}",
+  receiptInstalled: "Installed {name}",
   // An Agent change.
   fieldDescription: "Description",
   fieldName: "Name",

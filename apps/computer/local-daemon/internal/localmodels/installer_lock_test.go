@@ -29,6 +29,7 @@ func holdInstallerLock(t *testing.T, path string) func() {
 	if _, err := conn.ExecContext(context.Background(), "CREATE TABLE IF NOT EXISTS lock_probe (id INTEGER)"); err != nil {
 		t.Fatal(err)
 	}
+	protectTestInstallerLockFile(t, path)
 	if _, err := conn.ExecContext(context.Background(), "BEGIN EXCLUSIVE"); err != nil {
 		t.Fatal(err)
 	}

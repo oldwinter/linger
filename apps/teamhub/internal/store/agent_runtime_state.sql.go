@@ -190,7 +190,7 @@ WHERE computer_id=$4::text
           AND daemon_identity_version=$3::bigint
       )
   )
-RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 `
 
 type BindAgentRuntimeLocalComputerDaemonIdentityParams struct {
@@ -229,6 +229,7 @@ func (q *Queries) BindAgentRuntimeLocalComputerDaemonIdentity(ctx context.Contex
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }
@@ -1465,7 +1466,7 @@ func (q *Queries) GetAgentRuntimeInput(ctx context.Context, arg GetAgentRuntimeI
 }
 
 const getAgentRuntimeLocalComputer = `-- name: GetAgentRuntimeLocalComputer :one
-SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 FROM runtime_local_computers
 WHERE computer_id=$1::text
 `
@@ -1494,6 +1495,7 @@ func (q *Queries) GetAgentRuntimeLocalComputer(ctx context.Context, computerID s
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }
@@ -2361,7 +2363,7 @@ INSERT INTO runtime_local_computers(
     $1::text,$2::text,'offline',
     $3::text,$4::text
 )
-RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 `
 
 type InsertAgentRuntimeLocalComputerParams struct {
@@ -2400,6 +2402,7 @@ func (q *Queries) InsertAgentRuntimeLocalComputer(ctx context.Context, arg Inser
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }
@@ -3335,7 +3338,7 @@ func (q *Queries) ListAgentRunnerPlacementsOnComputer(ctx context.Context, compu
 }
 
 const listAgentRuntimeLocalComputers = `-- name: ListAgentRuntimeLocalComputers :many
-SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 FROM runtime_local_computers
 WHERE status<>'removed'
 ORDER BY display_name,computer_id
@@ -3371,6 +3374,7 @@ func (q *Queries) ListAgentRuntimeLocalComputers(ctx context.Context) ([]Runtime
 			&i.RecommendedVersion,
 			&i.OwnerTenantID,
 			&i.OwnerActorID,
+			&i.PluginInventory,
 		); err != nil {
 			return nil, err
 		}
@@ -3847,7 +3851,7 @@ func (q *Queries) ListMessagesRoutineModelOverrides(ctx context.Context, arg Lis
 }
 
 const listOwnedLocalComputers = `-- name: ListOwnedLocalComputers :many
-SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 FROM runtime_local_computers
 WHERE owner_tenant_id=$1::text
   AND owner_actor_id=$2::text
@@ -3890,6 +3894,7 @@ func (q *Queries) ListOwnedLocalComputers(ctx context.Context, arg ListOwnedLoca
 			&i.RecommendedVersion,
 			&i.OwnerTenantID,
 			&i.OwnerActorID,
+			&i.PluginInventory,
 		); err != nil {
 			return nil, err
 		}
@@ -4311,15 +4316,19 @@ func (q *Queries) ListRoomAgentContextTelemetryBaseForAccount(ctx context.Contex
 }
 
 const listRoomChannelsByIDs = `-- name: ListRoomChannelsByIDs :many
-SELECT id, channel_kind::text AS channel_kind
-FROM rooms
-WHERE id = ANY($1::text[])
-  AND channel_kind IS NOT NULL
+SELECT r.id, r.channel_kind::text AS channel_kind,
+  COALESCE(b.config_json->'capabilities', '[]'::jsonb)::jsonb AS channel_capabilities
+FROM rooms r
+LEFT JOIN im_channel_bindings b ON b.human_actor_id = r.channel_human_actor_id
+  AND b.provider = r.channel_kind AND b.tenant_id = r.tenant_id AND b.enabled
+WHERE r.id = ANY($1::text[])
+  AND r.channel_kind IS NOT NULL
 `
 
 type ListRoomChannelsByIDsRow struct {
-	ID          string `json:"id"`
-	ChannelKind string `json:"channel_kind"`
+	ID                  string `json:"id"`
+	ChannelKind         string `json:"channel_kind"`
+	ChannelCapabilities []byte `json:"channel_capabilities"`
 }
 
 func (q *Queries) ListRoomChannelsByIDs(ctx context.Context, roomIds []string) ([]ListRoomChannelsByIDsRow, error) {
@@ -4331,7 +4340,7 @@ func (q *Queries) ListRoomChannelsByIDs(ctx context.Context, roomIds []string) (
 	items := []ListRoomChannelsByIDsRow{}
 	for rows.Next() {
 		var i ListRoomChannelsByIDsRow
-		if err := rows.Scan(&i.ID, &i.ChannelKind); err != nil {
+		if err := rows.Scan(&i.ID, &i.ChannelKind, &i.ChannelCapabilities); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -5028,6 +5037,326 @@ func (q *Queries) ListTenantUsageBucketsForAccount(ctx context.Context, arg List
 	items := []ListTenantUsageBucketsForAccountRow{}
 	for rows.Next() {
 		var i ListTenantUsageBucketsForAccountRow
+		if err := rows.Scan(
+			&i.BucketDay,
+			&i.AgentActorID,
+			&i.AgentDisplayName,
+			&i.RoomID,
+			&i.WorkloadKind,
+			&i.Provider,
+			&i.Model,
+			&i.RuntimeType,
+			&i.RuntimeModel,
+			&i.InputTokens,
+			&i.CacheReadTokens,
+			&i.CacheWriteTokens,
+			&i.OutputTokens,
+			&i.ReasoningTokens,
+			&i.LocalTokens,
+			&i.CloudTokens,
+			&i.RunCount,
+			&i.SucceededCount,
+			&i.FailedCount,
+			&i.CanceledCount,
+			&i.CompactionCount,
+			&i.EstimatedCostMicrousd,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenantUsageDailyBucketsFromRunsForAccount = `-- name: ListTenantUsageDailyBucketsFromRunsForAccount :many
+WITH scoped_runs AS (
+    SELECT run.run_id,
+           ((run.created_at AT TIME ZONE 'UTC')::date) AS bucket_day,
+           context.agent_actor_id,
+           coalesce(agent_actor.display_name, '')::text AS agent_display_name,
+           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS room_id,
+           CASE context.context_kind
+               WHEN 'meta' THEN 'chat'
+               WHEN 'alter_ego' THEN 'task'
+               WHEN 'document' THEN 'document'
+               ELSE 'run'
+           END::text AS workload_kind,
+           coalesce(NULLIF(btrim(registration.local_runtime_type), ''), 'unknown')::text AS runtime_type,
+           coalesce(NULLIF(btrim(registration.runtime_model), ''), 'unknown')::text AS runtime_model,
+           run.status,
+           run.usage
+    FROM agent_local_runs run
+    JOIN agent_execution_contexts context
+      ON context.context_key = run.context_key
+    JOIN actors caller
+      ON caller.tenant_id = context.tenant_id
+     AND caller.account_id = $1::text
+     AND caller.kind = 'human'
+    JOIN actors agent_actor
+      ON agent_actor.id = context.agent_actor_id
+     AND agent_actor.tenant_id = context.tenant_id
+    LEFT JOIN agent_registrations registration
+      ON registration.actor_id = context.agent_actor_id
+     AND registration.tenant_id = context.tenant_id
+     AND registration.status = 'active'
+    WHERE context.tenant_id = $2::text
+      AND run.created_at >= $3::timestamptz
+      AND run.created_at < $4::timestamptz
+      AND ($5::text = '' OR context.agent_actor_id = $5::text)
+      AND (
+          $6::text = ''
+          OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = $6::text
+      )
+      AND (
+          registration.visibility_scope = 'workspace'
+          OR registration.created_by_actor_id = caller.id
+          OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+          OR (
+              coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+              AND EXISTS (
+                  SELECT 1
+                  FROM active_room_members caller_member
+                  WHERE caller_member.room_id = collaboration_membership_room_id(
+                      coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+                  )
+                    AND caller_member.actor_id = caller.id
+              )
+          )
+      )
+),
+expanded_usage AS (
+    SELECT r.run_id,
+           r.bucket_day,
+           r.agent_actor_id,
+           r.agent_display_name,
+           r.room_id,
+           r.workload_kind,
+           r.status,
+           left(coalesce(NULLIF(btrim(entry->>'provider'), ''), r.runtime_type, 'unknown'), 64)::text AS provider,
+           left(coalesce(NULLIF(btrim(entry->>'model'), ''), r.runtime_model, 'unknown'), 128)::text AS model,
+           r.runtime_type,
+           r.runtime_model,
+           greatest(0, coalesce((CASE WHEN (entry->>'input') ~ '^[0-9]+$' THEN (entry->>'input')::bigint END), 0))::bigint AS input_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'cache_read') ~ '^[0-9]+$' THEN (entry->>'cache_read')::bigint END), 0))::bigint AS cache_read_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'cache_write') ~ '^[0-9]+$' THEN (entry->>'cache_write')::bigint END), 0))::bigint AS cache_write_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'output') ~ '^[0-9]+$' THEN (entry->>'output')::bigint END), 0))::bigint AS output_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'reasoning') ~ '^[0-9]+$' THEN (entry->>'reasoning')::bigint END), 0))::bigint AS reasoning_tokens,
+           greatest(0, coalesce((CASE WHEN (entry->>'compaction_count') ~ '^[0-9]+$' THEN (entry->>'compaction_count')::bigint END), 0))::bigint AS compaction_count,
+           row_number() OVER (PARTITION BY r.run_id ORDER BY op.key, ord) AS entry_rank
+    FROM scoped_runs r
+    CROSS JOIN LATERAL jsonb_each(r.usage) AS op(key, value)
+    CROSS JOIN LATERAL jsonb_array_elements(op.value) WITH ORDINALITY AS elem(entry, ord)
+    WHERE r.usage IS NOT NULL
+      AND jsonb_typeof(r.usage) = 'object'
+      AND jsonb_typeof(op.value) = 'array'
+      AND jsonb_typeof(entry) = 'object'
+),
+runs_without_usage AS (
+    SELECT r.run_id,
+           r.bucket_day,
+           r.agent_actor_id,
+           r.agent_display_name,
+           r.room_id,
+           r.workload_kind,
+           r.status,
+           left(CASE r.runtime_type
+               WHEN 'codex' THEN 'openai'
+               WHEN 'claude' THEN 'anthropic'
+               ELSE r.runtime_type
+           END, 64)::text AS provider,
+           left(r.runtime_model, 128)::text AS model,
+           r.runtime_type,
+           r.runtime_model,
+           0::bigint AS input_tokens,
+           0::bigint AS cache_read_tokens,
+           0::bigint AS cache_write_tokens,
+           0::bigint AS output_tokens,
+           0::bigint AS reasoning_tokens,
+           0::bigint AS compaction_count,
+           1::bigint AS entry_rank
+    FROM scoped_runs r
+    WHERE r.status IN ('succeeded', 'failed', 'canceled')
+      AND NOT EXISTS (SELECT 1 FROM expanded_usage eu WHERE eu.run_id = r.run_id)
+),
+combined AS (
+    SELECT run_id, bucket_day, agent_actor_id, agent_display_name, room_id, workload_kind, status, provider, model, runtime_type, runtime_model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, compaction_count, entry_rank FROM expanded_usage
+    UNION ALL
+    SELECT run_id, bucket_day, agent_actor_id, agent_display_name, room_id, workload_kind, status, provider, model, runtime_type, runtime_model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, compaction_count, entry_rank FROM runs_without_usage
+),
+classified_flags AS (
+    SELECT run_id, bucket_day, agent_actor_id, agent_display_name, room_id, workload_kind, status, provider, model, runtime_type, runtime_model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens, compaction_count, entry_rank,
+           (
+               btrim(lower(model)) IN ('pi-default', 'localmodels/localmodels-agent')
+               OR btrim(lower(model)) LIKE 'localmodels-lib-%'
+               OR btrim(lower(model)) LIKE 'localmodels-library/%'
+               OR btrim(lower(model)) LIKE 'local-llama/%'
+               OR btrim(lower(model)) LIKE 'omlx/%'
+               OR btrim(lower(model)) LIKE 'omlx-%'
+               OR btrim(lower(model)) LIKE 'o-mlx/%'
+               OR btrim(lower(model)) LIKE 'o-mlx-%'
+               OR btrim(lower(model)) LIKE 'mlx/%'
+               OR btrim(lower(model)) LIKE 'mlx-%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/o-mlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx-server/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx-serve/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx-lm/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx-serve/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/ollama/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/lmstudio/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/lm-studio/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/local-llama/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/llama.cpp/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/llamacpp/%'
+               OR (
+                   (
+                       btrim(lower(provider)) = 'pi'
+                       OR (btrim(lower(runtime_type)) = 'pi' AND btrim(lower(provider)) = 'unknown')
+                   )
+                   AND (
+                       btrim(lower(runtime_model)) IN ('pi-default', 'localmodels/localmodels-agent')
+                       OR btrim(lower(runtime_model)) LIKE 'localmodels-lib-%'
+                       OR btrim(lower(runtime_model)) LIKE 'localmodels-library/%'
+                       OR btrim(lower(runtime_model)) LIKE 'local-llama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'omlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'omlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'o-mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'o-mlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'mlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/o-mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx-server/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx-serve/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx-lm/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx-serve/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/ollama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/lmstudio/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/lm-studio/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/local-llama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/llama.cpp/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/llamacpp/%'
+                   )
+               )
+           ) AS is_local
+    FROM combined
+),
+classified AS (
+    SELECT bucket_day,
+           agent_actor_id,
+           agent_display_name,
+           room_id,
+           workload_kind,
+           provider,
+           model,
+           runtime_type,
+           runtime_model,
+           input_tokens,
+           cache_read_tokens,
+           cache_write_tokens,
+           output_tokens,
+           reasoning_tokens,
+           CASE
+               WHEN is_local THEN (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
+               ELSE 0::bigint
+           END AS local_tokens,
+           CASE
+               WHEN is_local THEN 0::bigint
+               ELSE (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
+           END AS cloud_tokens,
+           CASE WHEN entry_rank = 1 AND status IN ('succeeded', 'failed', 'canceled') THEN 1::bigint ELSE 0::bigint END AS run_count,
+           CASE WHEN entry_rank = 1 AND status = 'succeeded' THEN 1::bigint ELSE 0::bigint END AS succeeded_count,
+           CASE WHEN entry_rank = 1 AND status = 'failed' THEN 1::bigint ELSE 0::bigint END AS failed_count,
+           CASE WHEN entry_rank = 1 AND status = 'canceled' THEN 1::bigint ELSE 0::bigint END AS canceled_count,
+           compaction_count
+    FROM classified_flags
+)
+SELECT bucket_day::date AS bucket_day,
+       agent_actor_id,
+       agent_display_name,
+       room_id,
+       workload_kind,
+       provider,
+       model,
+       runtime_type,
+       runtime_model,
+       coalesce(sum(input_tokens), 0)::bigint AS input_tokens,
+       coalesce(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
+       coalesce(sum(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+       coalesce(sum(output_tokens), 0)::bigint AS output_tokens,
+       coalesce(sum(reasoning_tokens), 0)::bigint AS reasoning_tokens,
+       coalesce(sum(local_tokens), 0)::bigint AS local_tokens,
+       coalesce(sum(cloud_tokens), 0)::bigint AS cloud_tokens,
+       coalesce(sum(run_count), 0)::bigint AS run_count,
+       coalesce(sum(succeeded_count), 0)::bigint AS succeeded_count,
+       coalesce(sum(failed_count), 0)::bigint AS failed_count,
+       coalesce(sum(canceled_count), 0)::bigint AS canceled_count,
+       coalesce(sum(compaction_count), 0)::bigint AS compaction_count,
+       0::bigint AS estimated_cost_microusd
+FROM classified
+GROUP BY bucket_day, agent_actor_id, agent_display_name, room_id, workload_kind, provider, model, runtime_type, runtime_model
+ORDER BY bucket_day ASC, agent_actor_id, provider, model
+`
+
+type ListTenantUsageDailyBucketsFromRunsForAccountParams struct {
+	AccountID    string             `json:"account_id"`
+	TenantID     string             `json:"tenant_id"`
+	Since        pgtype.Timestamptz `json:"since"`
+	Until        pgtype.Timestamptz `json:"until"`
+	AgentActorID string             `json:"agent_actor_id"`
+	RoomID       string             `json:"room_id"`
+}
+
+type ListTenantUsageDailyBucketsFromRunsForAccountRow struct {
+	BucketDay             pgtype.Date `json:"bucket_day"`
+	AgentActorID          string      `json:"agent_actor_id"`
+	AgentDisplayName      string      `json:"agent_display_name"`
+	RoomID                string      `json:"room_id"`
+	WorkloadKind          string      `json:"workload_kind"`
+	Provider              string      `json:"provider"`
+	Model                 string      `json:"model"`
+	RuntimeType           string      `json:"runtime_type"`
+	RuntimeModel          string      `json:"runtime_model"`
+	InputTokens           int64       `json:"input_tokens"`
+	CacheReadTokens       int64       `json:"cache_read_tokens"`
+	CacheWriteTokens      int64       `json:"cache_write_tokens"`
+	OutputTokens          int64       `json:"output_tokens"`
+	ReasoningTokens       int64       `json:"reasoning_tokens"`
+	LocalTokens           int64       `json:"local_tokens"`
+	CloudTokens           int64       `json:"cloud_tokens"`
+	RunCount              int64       `json:"run_count"`
+	SucceededCount        int64       `json:"succeeded_count"`
+	FailedCount           int64       `json:"failed_count"`
+	CanceledCount         int64       `json:"canceled_count"`
+	CompactionCount       int64       `json:"compaction_count"`
+	EstimatedCostMicrousd int64       `json:"estimated_cost_microusd"`
+}
+
+// SQL-aggregated daily rollup directly from agent_local_runs over a bounded
+// [since, until) UTC window with no 5000-row cap, used to backfill pre-bucket
+// 53-week heatmap days (before the earliest agent_usage_buckets day) and to
+// avoid truncating >5000-run histories on unbucketed tenants.
+func (q *Queries) ListTenantUsageDailyBucketsFromRunsForAccount(ctx context.Context, arg ListTenantUsageDailyBucketsFromRunsForAccountParams) ([]ListTenantUsageDailyBucketsFromRunsForAccountRow, error) {
+	rows, err := q.db.Query(ctx, listTenantUsageDailyBucketsFromRunsForAccount,
+		arg.AccountID,
+		arg.TenantID,
+		arg.Since,
+		arg.Until,
+		arg.AgentActorID,
+		arg.RoomID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTenantUsageDailyBucketsFromRunsForAccountRow{}
+	for rows.Next() {
+		var i ListTenantUsageDailyBucketsFromRunsForAccountRow
 		if err := rows.Scan(
 			&i.BucketDay,
 			&i.AgentActorID,
@@ -5924,7 +6253,7 @@ func (q *Queries) LockAgentRunStatusRoom(ctx context.Context, roomID string) (bo
 }
 
 const lockAgentRuntimeLocalComputer = `-- name: LockAgentRuntimeLocalComputer :one
-SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 FROM runtime_local_computers
 WHERE computer_id=$1::text
 FOR UPDATE
@@ -5954,12 +6283,13 @@ func (q *Queries) LockAgentRuntimeLocalComputer(ctx context.Context, computerID 
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }
 
 const lockAgentRuntimeLocalComputerByDaemonID = `-- name: LockAgentRuntimeLocalComputerByDaemonID :one
-SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 FROM runtime_local_computers
 WHERE daemon_id=$1::text
   AND status<>'removed'
@@ -5990,6 +6320,7 @@ func (q *Queries) LockAgentRuntimeLocalComputerByDaemonID(ctx context.Context, d
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }
@@ -6241,7 +6572,7 @@ const markAgentRuntimeLocalComputersOffline = `-- name: MarkAgentRuntimeLocalCom
 UPDATE runtime_local_computers
 SET status='offline',active_operations=0,updated_at=clock_timestamp()
 WHERE status IN ('online','upgrade_required')
-RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 `
 
 func (q *Queries) MarkAgentRuntimeLocalComputersOffline(ctx context.Context) ([]RuntimeLocalComputer, error) {
@@ -6274,6 +6605,7 @@ func (q *Queries) MarkAgentRuntimeLocalComputersOffline(ctx context.Context) ([]
 			&i.RecommendedVersion,
 			&i.OwnerTenantID,
 			&i.OwnerActorID,
+			&i.PluginInventory,
 		); err != nil {
 			return nil, err
 		}
@@ -6356,13 +6688,14 @@ SET display_name=$1::text,
     platform=COALESCE($3::text,platform),
     runtime_inventory=$4::jsonb,
     runtime_diagnostics=$5::jsonb,
+    plugin_inventory=NULL,
     workspace_grants=$6::jsonb,
     daemon_version=COALESCE($7::text,daemon_version),
     recommended_version=COALESCE($8::text,recommended_version),
     last_seen_at=$9::timestamptz,
     updated_at=clock_timestamp()
 WHERE computer_id=$10::text AND status<>'removed'
-RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 `
 
 type ObserveAgentRuntimeLocalComputerParams struct {
@@ -6413,6 +6746,7 @@ func (q *Queries) ObserveAgentRuntimeLocalComputer(ctx context.Context, arg Obse
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }
@@ -6524,7 +6858,7 @@ UPDATE runtime_local_computers
 SET status='removed',removed_at=clock_timestamp(),updated_at=clock_timestamp(),
     daemon_id=NULL,daemon_public_key=NULL
 WHERE computer_id=$1::text AND status<>'removed'
-RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 `
 
 // A Daemon keeps its identity key across pairings, so the removed Computer
@@ -6553,6 +6887,7 @@ func (q *Queries) RemoveAgentRuntimeLocalComputer(ctx context.Context, computerI
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }
@@ -6756,7 +7091,7 @@ SET display_name=$1::text,
 WHERE computer_id=$2::text
   AND status<>'removed'
   AND credential_generation<9007199254740991
-RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 `
 
 type RotateAgentRuntimeLocalComputerCredentialParams struct {
@@ -6788,6 +7123,7 @@ func (q *Queries) RotateAgentRuntimeLocalComputerCredential(ctx context.Context,
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }
@@ -7412,20 +7748,23 @@ UPDATE runtime_local_computers
 SET status=$1::text,
     runtime_inventory=COALESCE($2::jsonb,runtime_inventory),
     runtime_diagnostics=COALESCE($3::jsonb,runtime_diagnostics),
-    daemon_version=COALESCE($4::text,daemon_version),
-    recommended_version=COALESCE($5::text,recommended_version),
+    plugin_inventory=CASE WHEN $3::jsonb IS NULL
+        THEN plugin_inventory ELSE $4::jsonb END,
+    daemon_version=COALESCE($5::text,daemon_version),
+    recommended_version=COALESCE($6::text,recommended_version),
     active_operations=CASE WHEN $1::text='online'
-        THEN COALESCE($6::integer,active_operations) ELSE 0 END,
-    last_seen_at=$7::timestamptz,
+        THEN COALESCE($7::integer,active_operations) ELSE 0 END,
+    last_seen_at=$8::timestamptz,
     updated_at=clock_timestamp()
-WHERE computer_id=$8::text AND status<>'removed'
-RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
+WHERE computer_id=$9::text AND status<>'removed'
+RETURNING computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id, plugin_inventory
 `
 
 type TouchAgentRuntimeLocalComputerParams struct {
 	Status             string             `json:"status"`
 	RuntimeInventory   []byte             `json:"runtime_inventory"`
 	RuntimeDiagnostics []byte             `json:"runtime_diagnostics"`
+	PluginInventory    []byte             `json:"plugin_inventory"`
 	DaemonVersion      pgtype.Text        `json:"daemon_version"`
 	RecommendedVersion pgtype.Text        `json:"recommended_version"`
 	ActiveOperations   pgtype.Int4        `json:"active_operations"`
@@ -7438,6 +7777,7 @@ func (q *Queries) TouchAgentRuntimeLocalComputer(ctx context.Context, arg TouchA
 		arg.Status,
 		arg.RuntimeInventory,
 		arg.RuntimeDiagnostics,
+		arg.PluginInventory,
 		arg.DaemonVersion,
 		arg.RecommendedVersion,
 		arg.ActiveOperations,
@@ -7466,6 +7806,7 @@ func (q *Queries) TouchAgentRuntimeLocalComputer(ctx context.Context, arg TouchA
 		&i.RecommendedVersion,
 		&i.OwnerTenantID,
 		&i.OwnerActorID,
+		&i.PluginInventory,
 	)
 	return i, err
 }

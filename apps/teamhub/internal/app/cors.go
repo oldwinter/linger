@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
 func (a *App) cors() gin.HandlerFunc {
@@ -42,6 +43,11 @@ func (a *App) cors() gin.HandlerFunc {
 		}
 	}
 	rejectCrossOriginMutation := func(c *gin.Context) {
+		if c.Request != nil && c.Request.URL != nil && isStrictAgentAPINoStorePath(c.Request.URL.Path) {
+			a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeForbidden, "Cross-origin state-changing request is not allowed")
+			c.Abort()
+			return
+		}
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Cross-origin state-changing request is not allowed")
 		c.Abort()
 	}

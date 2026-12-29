@@ -255,6 +255,7 @@ const READ_ONLY_LOCAL_IO_BLOCKED_COMMANDS: ReadonlySet<string> = new Set([
   "wiki export-garden",
   "briefing audio",
   "ocr",
+  "meetings memo set",
 ]);
 
 /**
@@ -688,6 +689,7 @@ function convertObjectArgsToArgv(
   const positionalNames = extractPositionalNames(def);
   const positionalsByIndex = new Map<number, string>();
   const explicitPositionals: string[] = [];
+  let explicitPositionalsSeen = false;
   const flagTokens: string[] = [];
   const emittedFlagNames = new Set<string>();
 
@@ -704,6 +706,13 @@ function convertObjectArgsToArgv(
       key === "_positionals" ||
       (key === "positionals" && !Object.hasOwn(allowedOptions, "--positionals"))
     ) {
+      if (explicitPositionalsSeen) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          "Conflicting positional arguments: do not pass both _positionals and positionals.",
+        );
+      }
+      explicitPositionalsSeen = true;
       if (!Array.isArray(value) || value.length > 16) {
         throw new McpProtocolError(
           JSONRPC_ERROR.INVALID_PARAMS,
@@ -794,10 +803,18 @@ function convertObjectArgsToArgv(
         Array.isArray(value) &&
         propSchema?.type === "array"
       ) {
-        if (value.length > 64) {
+        const maxListLength =
+          normalizedKey === "segment_ids" &&
+          typeof propSchema.maxItems === "number" &&
+          Number.isInteger(propSchema.maxItems) &&
+          propSchema.maxItems > 0 &&
+          propSchema.maxItems <= 200
+            ? propSchema.maxItems
+            : 64;
+        if (value.length > maxListLength) {
           throw new McpProtocolError(
             JSONRPC_ERROR.INVALID_PARAMS,
-            `Flag "${flagName}" exceeds maximum list length (64).`,
+            `Flag "${flagName}" exceeds maximum list length (${maxListLength}).`,
           );
         }
         if (value.length === 0) {
@@ -839,6 +856,22 @@ function convertObjectArgsToArgv(
       continue;
     }
 
+    if (
+      normalizedKey === "expected_state_version" &&
+      Object.hasOwn(allowedOptions, "--expected-version")
+    ) {
+      if (emittedFlagNames.has("--expected-version")) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          'Conflicting arguments: do not pass both "expected_version" and "expected_state_version".',
+        );
+      }
+      const str = scalarToCliString(value, key);
+      emittedFlagNames.add("--expected-version");
+      flagTokens.push(`--expected-version=${str}`);
+      continue;
+    }
+
     if (normalizedKey.endsWith("_ms") && normalizedKey.length > 3) {
       const baseKey = normalizedKey.slice(0, -3);
       const baseFlagName = keyToFlagName(baseKey);
@@ -875,6 +908,12 @@ function convertObjectArgsToArgv(
 
     const posIndex = positionalNames.indexOf(normalizedKey);
     if (posIndex >= 0) {
+      if (positionalsByIndex.has(posIndex)) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          `Duplicate or conflicting argument for positional parameter "${positionalNames[posIndex]}".`,
+        );
+      }
       const str = scalarToCliString(value, key);
       if (str.startsWith("-")) {
         throw new McpProtocolError(
@@ -901,6 +940,12 @@ function convertObjectArgsToArgv(
       schemaProps.length === 1 &&
       schemaProps[0] === normalizedKey
     ) {
+      if (positionalsByIndex.has(0)) {
+        throw new McpProtocolError(
+          JSONRPC_ERROR.INVALID_PARAMS,
+          `Duplicate or conflicting argument for positional parameter "${positionalNames[0]}".`,
+        );
+      }
       const str = scalarToCliString(value, key);
       if (str.startsWith("-")) {
         throw new McpProtocolError(
@@ -915,6 +960,13 @@ function convertObjectArgsToArgv(
     throw new McpProtocolError(
       JSONRPC_ERROR.INVALID_PARAMS,
       `Unknown argument "${sanitizeSingleLineText(key, 64)}" for command "${def.command.join(" ")}".`,
+    );
+  }
+
+  if (explicitPositionalsSeen && positionalsByIndex.size > 0) {
+    throw new McpProtocolError(
+      JSONRPC_ERROR.INVALID_PARAMS,
+      "Conflicting positional arguments: do not combine _positionals/positionals with named positional keys.",
     );
   }
 
@@ -1154,7 +1206,26 @@ function scanCommandArgv(
     }
 
     const next = argv[i + 1];
-    if (rejectsLeadingHyphen && (next === undefined || next.startsWith("-"))) {
+    const rejectsSeparateLeadingHyphen =
+      rejectsLeadingHyphen ||
+      definition.rejectLeadingHyphen === "separate-token";
+    const rejectsSeparateKnownFlag =
+      definition.rejectLeadingHyphen === "separate-known-flag";
+    const nextIsKnownFlag =
+      next !== undefined &&
+      next.startsWith("-") &&
+      next !== "-" &&
+      (next === "--" ||
+        lookupCommandOptionDefinition(
+          next.includes("=") ? next.slice(0, next.indexOf("=")) : next,
+          definitions,
+          globalDefinitions,
+        ) !== undefined);
+    if (
+      (rejectsSeparateLeadingHyphen &&
+        (next === undefined || next.startsWith("-"))) ||
+      (rejectsSeparateKnownFlag && (next === undefined || nextIsKnownFlag))
+    ) {
       markSyntaxError(i);
       flags.push({
         rawToken: token,

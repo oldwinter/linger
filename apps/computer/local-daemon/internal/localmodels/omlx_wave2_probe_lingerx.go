@@ -345,7 +345,7 @@ func (c *OMLXTelemetryClient) ProbeCache(ctx context.Context, req OMLXCacheProbe
 	if c == nil {
 		return OMLXCacheProbeResult{}, errors.New("omlx telemetry client is nil")
 	}
-	return ProbeOMLXCache(ctx, c.baseURL, c.apiKey, req, c.client, c.timeout)
+	return ProbeOMLXCache(ctx, omlxPublishedOpenAIBaseURL(c.baseURL), c.apiKey, req, c.client, c.timeout)
 }
 
 // ProbeCache queries read-only POST /admin/api/cache/probe on this backend.
@@ -373,7 +373,7 @@ func (b *OMLXBackend) ProbeCache(ctx context.Context, req OMLXCacheProbeRequest)
 			servedReq.ModelID = resolved
 		}
 	}
-	res, err := ProbeOMLXCache(ctx, b.currentBaseURL(), b.apiKey, servedReq, b.client, defaultOMLXWave2Timeout)
+	res, err := ProbeOMLXCache(ctx, omlxPublishedOpenAIBaseURL(b.currentBaseURL()), b.apiKey, servedReq, b.client, defaultOMLXWave2Timeout)
 	if res.ModelID == "" && modelID != "" {
 		res.ModelID = modelID
 	}
@@ -400,7 +400,7 @@ func (b *OMLXBackend) ProbeModelLiveConflicts(ctx context.Context, modelID strin
 		return unknownOMLXLiveConflictSnapshot(OMLXDegradeReasonNotRunning)
 	}
 	defer done()
-	baseURL := strings.TrimSuffix(validatedLoopbackURL(rawBaseURL), "/v1")
+	baseURL := validatedLoopbackURL(rawBaseURL)
 	if baseURL == "" {
 		return unknownOMLXLiveConflictSnapshot(OMLXDegradeReasonNotRunning)
 	}

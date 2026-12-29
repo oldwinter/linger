@@ -37,43 +37,57 @@ type MoveSharedDocumentInput struct {
 	MoveToRoot                      bool
 }
 
-func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string) ([]Placement, error) {
-	if accountID == "" || tenantID == "" || invalidDocumentText(accountID) || invalidDocumentText(tenantID) {
-		return nil, ErrInvalidInput
-	}
-	rows, err := s.pool.Query(ctx, `
-		WITH principal AS (
+const getSharedTreeSQL = `
+		WITH principal AS MATERIALIZED (
 			SELECT actor.id,actor.tenant_id FROM actors actor
 			WHERE actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human'
+		), owned_agents AS MATERIALIZED (
+			SELECT reg.actor_id
+			FROM agent_registrations reg
+			JOIN principal ON principal.tenant_id=reg.tenant_id
+			WHERE COALESCE(
+				reg.user_artifact_owner_actor_id,
+				reg.represented_human_actor_id,
+				reg.created_by_actor_id
+			)=principal.id
+		), wiki_page_bindings AS MATERIALIZED (
+			SELECT b.document_id,BOOL_OR(b.status='active') AS is_active_wiki_page
+			FROM document_context_bindings b
+			WHERE b.tenant_id=$2 AND b.binding_kind='wiki_page'
+			GROUP BY b.document_id
+		), asset_sizes AS MATERIALIZED (
+			SELECT a.document_id,SUM(a.size_bytes)::bigint AS size_bytes
+			FROM document_assets a
+			WHERE a.tenant_id=$2 AND a.status IN ('stored','available')
+			GROUP BY a.document_id
 		), accessible AS (
 			SELECT document.id,document.tenant_id,principal.id actor_id,
 			       document.title,document.format,
 			       CASE WHEN document.format='blocknote' THEN coalesce(document.native_representation_format,'markdown') ELSE document.format END representation_format,
-			       document.status,owner.id owner_id,owner.kind owner_kind,owner.display_name owner_name,
+			       document.status,document.created_at,
+			       owner.id owner_id,owner.kind owner_kind,owner.display_name owner_name,
 			       access.can_read,access.can_write,access.can_manage,access.can_read AS can_comment,
-			       (access.content_role IN ('owner','manager')
-			        AND NOT EXISTS (SELECT 1 FROM document_context_bindings page
-			          WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
-			            AND page.binding_kind='wiki_page')) AS can_delete,
-			       (`+effectiveDocumentOwnerSQL+`
-			        AND NOT EXISTS (SELECT 1 FROM document_context_bindings page
-			          WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
-			            AND page.binding_kind='wiki_page')) AS can_restore,
-			       NOT EXISTS (SELECT 1 FROM document_context_bindings page
-			         WHERE page.document_id=document.id AND page.tenant_id=document.tenant_id
-			           AND page.binding_kind='wiki_page') AS can_duplicate,
+			       (access.content_role IN ('owner','manager') AND wp.document_id IS NULL) AS can_delete,
+			       ((document.owner_actor_id=principal.id OR (document.owner_actor_kind='agent' AND oa.actor_id IS NOT NULL))
+			        AND wp.document_id IS NULL) AS can_restore,
+			       (wp.document_id IS NULL) AS can_duplicate,
 			       access.access_sources,
-			       EXISTS(SELECT 1 FROM document_bodies body WHERE body.document_id=document.id) draft_available,
-			       `+documentSizeBytesExprSQL+` size_bytes,
-			       greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id)) document_updated_at
-			FROM principal JOIN documents document ON document.tenant_id=principal.tenant_id
-			JOIN LATERAL resolve_human_document_access_v2($1,document.id) access ON true
+			       (body.document_id IS NOT NULL) AS draft_available,
+			       (COALESCE(ver.size_bytes,octet_length(body.state)::bigint,0)+COALESCE(asset_sizes.size_bytes,0)) AS size_bytes,
+			       greatest(document.updated_at,body.updated_at) AS document_updated_at
+			FROM resolve_human_documents_access_v2($1) access
+			JOIN documents document
+			  ON document.id=access.document_id AND document.tenant_id=$2 AND document.status='active'
+			CROSS JOIN principal
 			JOIN actors owner ON owner.id=document.owner_actor_id AND owner.tenant_id=document.tenant_id
-			WHERE document.status='active' AND document.owner_actor_id<>principal.id AND access.can_read
-			`+excludeMeetingDocumentsSQL+`
-			  AND NOT EXISTS (SELECT 1 FROM document_context_bindings wiki_binding
-			    WHERE wiki_binding.document_id=document.id AND wiki_binding.tenant_id=document.tenant_id
-			      AND wiki_binding.binding_kind='wiki_page' AND wiki_binding.status='active')
+			LEFT JOIN owned_agents oa ON oa.actor_id=document.owner_actor_id
+			LEFT JOIN wiki_page_bindings wp ON wp.document_id=document.id
+			LEFT JOIN document_versions ver ON ver.id=document.current_version_id AND ver.tenant_id=document.tenant_id
+			LEFT JOIN document_bodies body ON body.document_id=document.id
+			LEFT JOIN asset_sizes ON asset_sizes.document_id=document.id
+			WHERE document.owner_actor_id<>principal.id
+			  AND NOT COALESCE(wp.is_active_wiki_page,false)
+			` + excludeMeetingDocumentsSQL + `
 		), nodes AS (
 			SELECT folder.id,'folder'::text node_kind,folder.name,''::text document_id,
 			       folder.parent_id,folder.sort_key,folder.created_at,folder.updated_at,
@@ -88,14 +102,14 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			UNION ALL
 			SELECT coalesce(mapping.id,'shared_document_'||md5(accessible.actor_id||E'\\000'||accessible.id)),
 			       'document','',accessible.id,mapping.parent_id,coalesce(mapping.sort_key,accessible.id),
-			       coalesce(mapping.created_at,document.created_at),coalesce(mapping.updated_at,greatest(document.updated_at,(SELECT body.updated_at FROM document_bodies body WHERE body.document_id=document.id))),
+			       coalesce(mapping.created_at,accessible.created_at),coalesce(mapping.updated_at,accessible.document_updated_at),
 			       accessible.title,accessible.format,accessible.representation_format,accessible.status,
 			       accessible.owner_id,accessible.owner_kind,accessible.owner_name,
 			       accessible.can_read,accessible.can_write,accessible.can_manage,accessible.can_comment,
 			       accessible.can_delete,accessible.can_restore,accessible.can_duplicate,
 			       accessible.access_sources,
 			       accessible.draft_available,accessible.size_bytes,accessible.document_updated_at
-			FROM accessible JOIN documents document ON document.id=accessible.id AND document.tenant_id=accessible.tenant_id
+			FROM accessible
 			LEFT JOIN document_placements mapping ON mapping.scope_kind='shared' AND mapping.node_kind='document'
 			 AND mapping.tenant_id=accessible.tenant_id AND mapping.deleted_at IS NULL
 			 AND mapping.owner_human_actor_id=accessible.actor_id AND mapping.document_id=accessible.id
@@ -104,7 +118,16 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 		       title,format,representation_format,status,owner_id,owner_kind,owner_name,
 		       can_read,can_write,can_manage,can_comment,can_delete,can_restore,can_duplicate,
 		       access_sources,draft_available,size_bytes,document_updated_at FROM nodes
-		ORDER BY coalesce(parent_id,''),sort_key,id`, accountID, tenantID)
+		ORDER BY coalesce(parent_id,''),sort_key,id`
+
+// GetSharedTree returns the Human's shared-view Folders and active non-owned
+// readable Documents (excluding Meetings and active Wiki pages) ordered by
+// parent, sort key, and ID.
+func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string) ([]Placement, error) {
+	if accountID == "" || tenantID == "" || invalidDocumentText(accountID) || invalidDocumentText(tenantID) {
+		return nil, ErrInvalidInput
+	}
+	rows, err := s.pool.Query(ctx, getSharedTreeSQL, accountID, tenantID)
 	if err != nil {
 		return nil, err
 	}

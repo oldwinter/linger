@@ -185,6 +185,11 @@ const serviceFeaturePrestartRuntimeStages = "prestart_runtime_stages"
 // activity.updated events (including the prefilling_context response phase).
 const serviceFeatureActivityProgress = "activity_progress"
 
+// serviceFeatureMcpDiagnosis in runner.welcome's service_features says the
+// Agent Service accepts optional structured mcp_diagnosis payloads on
+// status.changed (working) events.
+const serviceFeatureMcpDiagnosis = "mcp_diagnosis"
+
 // serviceFeatureModelResponseTelemetry in runner.welcome's service_features
 // says the Agent Service accepts optional engine, native timing, and KV cache
 // telemetry fields on model.responded events.
@@ -194,6 +199,11 @@ const serviceFeatureModelResponseTelemetry = "model_response_telemetry"
 // says the Agent Service accepts optional truncated_reason on model.responded
 // events.
 const serviceFeatureModelResponseTruncation = "model_response_truncation"
+
+// serviceFeatureModelResponsePromptCache in runner.welcome's service_features
+// says the Agent Service accepts optional prompt_cache_ttl_seconds and
+// prompt_cache_expires_at on model.responded events.
+const serviceFeatureModelResponsePromptCache = "model_response_prompt_cache"
 
 // serviceFeatureWindowsGitBash in runner.welcome's service_features says the
 // Agent Service accepts windows_git_bash on post-welcome

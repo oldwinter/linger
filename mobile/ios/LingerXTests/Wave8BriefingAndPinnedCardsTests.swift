@@ -287,4 +287,122 @@ final class Wave8BriefingAndPinnedCardsTests: XCTestCase {
         XCTAssertTrue(isolation.pinnedWidgetCachedIDs.isEmpty)
         XCTAssertNil(isolation.briefingCachedSessionID)
     }
+
+    func testBriefingRecapRouteResolverGuardsLiveModeFromDemoFixtureFallback() {
+        let loadedRooms = [
+            RoomListItemDTO(id: "", name: "Ghost Room"),
+            RoomListItemDTO(id: "room_devops", name: "DevOps Alerts"),
+            RoomListItemDTO(id: "room_ops", name: "Ops"),
+            RoomListItemDTO(id: "room_design_sync", name: "Q4 Design Sync"),
+        ]
+
+        // Exact trimmed case-insensitive match wins over substring match in both live and demo mode
+        XCTAssertEqual(
+            BriefingRecapRouteResolver.resolve(roomName: "  ops  ", loadedRooms: loadedRooms, isDemoMode: false),
+            .openRoom("room_ops")
+        )
+        XCTAssertEqual(
+            BriefingRecapRouteResolver.resolve(roomName: "ops", loadedRooms: loadedRooms, isDemoMode: true),
+            .openRoom("room_ops")
+        )
+
+        // Substring match resolves real room ID in both modes
+        XCTAssertEqual(
+            BriefingRecapRouteResolver.resolve(roomName: "Design Sync", loadedRooms: loadedRooms, isDemoMode: false),
+            .openRoom("room_design_sync")
+        )
+        XCTAssertEqual(
+            BriefingRecapRouteResolver.resolve(roomName: "Design Sync", loadedRooms: loadedRooms, isDemoMode: true),
+            .openRoom("room_design_sync")
+        )
+
+        // Blank-ID room entry is ignored and never returned
+        XCTAssertEqual(
+            BriefingRecapRouteResolver.resolve(roomName: "Ghost Room", loadedRooms: loadedRooms, isDemoMode: false),
+            .openRoomsList
+        )
+
+        // Unmatched or blank roomName in demo mode preserves Wave3DemoFixtures.weeklyRoomId fallback
+        XCTAssertEqual(
+            BriefingRecapRouteResolver.resolve(roomName: "Missing Room", loadedRooms: loadedRooms, isDemoMode: true),
+            .openRoom(Wave3DemoFixtures.weeklyRoomId)
+        )
+        XCTAssertEqual(
+            BriefingRecapRouteResolver.resolve(roomName: "   ", loadedRooms: [], isDemoMode: true),
+            .openRoom(Wave3DemoFixtures.weeklyRoomId)
+        )
+
+        // Unmatched or blank roomName in live mode MUST route to .openRoomsList and NEVER Wave3DemoFixtures.weeklyRoomId
+        let liveUnmatched = BriefingRecapRouteResolver.resolve(
+            roomName: "Archived Quarterly Room",
+            loadedRooms: loadedRooms,
+            isDemoMode: false
+        )
+        XCTAssertEqual(liveUnmatched, .openRoomsList)
+        XCTAssertNotEqual(liveUnmatched, .openRoom(Wave3DemoFixtures.weeklyRoomId))
+
+        let liveEmptyRooms = BriefingRecapRouteResolver.resolve(
+            roomName: "Q4 Design Sync",
+            loadedRooms: [],
+            isDemoMode: false
+        )
+        XCTAssertEqual(liveEmptyRooms, .openRoomsList)
+        XCTAssertNotEqual(liveEmptyRooms, .openRoom(Wave3DemoFixtures.weeklyRoomId))
+    }
+
+    @MainActor
+    func testBriefingUnmatchedLiveRecapOpensRoomsListAndDismissesBriefing() async {
+        for initialHomeTab in [HomeTab.feed, HomeTab.bots] {
+            let store = LingerAppStore(
+                bridge: BriefingPinnedMockBridge(),
+                launchConfig: LaunchConfiguration(demoMode: false),
+                modeStorage: InMemoryKeyValueStorage(),
+                hadPriorCoreDataDirectory: false,
+                lockStorage: InMemoryKeyValueStorage(),
+                draftsSecretStore: InMemorySecretStore()
+            )
+            store.core.demoMode = false
+            store.homeTab = initialHomeTab
+            store.activeTab = .more
+            store.route = .main(.more)
+            store.moreNavigationPath = [.briefing]
+            store.chatNavigationPath = [.chat("room_stale", bot: nil)]
+
+            store.openRoomsListFromCompanionSurface()
+
+            XCTAssertEqual(store.activeTab, .rooms)
+            XCTAssertEqual(store.route, .main(.rooms))
+            XCTAssertEqual(store.homeTab, .sessions)
+            XCTAssertTrue(store.moreNavigationPath.isEmpty)
+            XCTAssertTrue(store.chatNavigationPath.isEmpty)
+            XCTAssertNotEqual(store.activeOpenRoomId, Wave3DemoFixtures.weeklyRoomId)
+        }
+    }
+
+    @MainActor
+    func testBriefingUnmatchedLiveRecapClearsFullStackedMoreAndChatHistory() async {
+        let store = LingerAppStore(
+            bridge: BriefingPinnedMockBridge(),
+            launchConfig: LaunchConfiguration(demoMode: false),
+            modeStorage: InMemoryKeyValueStorage(),
+            hadPriorCoreDataDirectory: false,
+            lockStorage: InMemoryKeyValueStorage(),
+            draftsSecretStore: InMemorySecretStore()
+        )
+        store.core.demoMode = false
+        store.homeTab = .feed
+        store.activeTab = .more
+        store.route = .main(.more)
+        store.moreNavigationPath = [.worldRadio, .briefing]
+        store.chatNavigationPath = [.chat("room_parent", bot: nil), .chat("room_child", bot: nil)]
+
+        store.openRoomsListFromCompanionSurface()
+
+        XCTAssertTrue(store.moreNavigationPath.isEmpty)
+        XCTAssertTrue(store.chatNavigationPath.isEmpty)
+        XCTAssertEqual(store.activeTab, .rooms)
+        XCTAssertEqual(store.route, .main(.rooms))
+        XCTAssertEqual(store.homeTab, .sessions)
+        XCTAssertNotEqual(store.activeOpenRoomId, Wave3DemoFixtures.weeklyRoomId)
+    }
 }

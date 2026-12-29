@@ -174,6 +174,7 @@ export type LocalRuntimeType =
   | "codex"
   | "pi"
   | "antigravity"
+  | "acp"
   | "gemini"
   | "cursor"
   | "opencode"
@@ -188,6 +189,7 @@ export function isSupportedLocalRuntimeType(
     value === "claude" ||
     value === "pi" ||
     value === "antigravity" ||
+    value === "acp" ||
     value === "gemini" ||
     value === "cursor" ||
     value === "opencode" ||
@@ -195,6 +197,102 @@ export function isSupportedLocalRuntimeType(
     value === "dsh"
   );
 }
+
+export const ALL_LOCAL_RUNTIME_TYPES: readonly LocalRuntimeType[] = [
+  "claude",
+  "codex",
+  "pi",
+  "antigravity",
+  "acp",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+  "dsh",
+];
+
+export interface LocalRuntimeTraits {
+  readonly sessionIdentityMode: "server_assigned" | "client_assigned";
+  readonly supportsIdleCompaction: boolean;
+  readonly supportsModelInvoke: boolean;
+  readonly supportsDetachedHistory: boolean;
+  readonly supportsTurnSteering: boolean;
+}
+
+export const LOCAL_RUNTIME_TRAITS: Readonly<
+  Record<LocalRuntimeType, LocalRuntimeTraits>
+> = {
+  codex: {
+    sessionIdentityMode: "server_assigned",
+    supportsIdleCompaction: true,
+    supportsModelInvoke: true,
+    supportsDetachedHistory: true,
+    supportsTurnSteering: true,
+  },
+  claude: {
+    sessionIdentityMode: "client_assigned",
+    supportsIdleCompaction: true,
+    supportsModelInvoke: true,
+    supportsDetachedHistory: true,
+    supportsTurnSteering: false,
+  },
+  pi: {
+    sessionIdentityMode: "client_assigned",
+    supportsIdleCompaction: true,
+    supportsModelInvoke: true,
+    supportsDetachedHistory: true,
+    supportsTurnSteering: false,
+  },
+  antigravity: {
+    sessionIdentityMode: "server_assigned",
+    supportsIdleCompaction: true,
+    supportsModelInvoke: true,
+    supportsDetachedHistory: true,
+    supportsTurnSteering: true,
+  },
+  acp: {
+    sessionIdentityMode: "server_assigned",
+    supportsIdleCompaction: false,
+    supportsModelInvoke: false,
+    supportsDetachedHistory: false,
+    supportsTurnSteering: false,
+  },
+  gemini: {
+    sessionIdentityMode: "server_assigned",
+    supportsIdleCompaction: false,
+    supportsModelInvoke: false,
+    supportsDetachedHistory: false,
+    supportsTurnSteering: false,
+  },
+  cursor: {
+    sessionIdentityMode: "server_assigned",
+    supportsIdleCompaction: false,
+    supportsModelInvoke: false,
+    supportsDetachedHistory: false,
+    supportsTurnSteering: false,
+  },
+  opencode: {
+    sessionIdentityMode: "server_assigned",
+    supportsIdleCompaction: false,
+    supportsModelInvoke: false,
+    supportsDetachedHistory: false,
+    supportsTurnSteering: false,
+  },
+  hermes: {
+    sessionIdentityMode: "server_assigned",
+    supportsIdleCompaction: false,
+    supportsModelInvoke: false,
+    supportsDetachedHistory: false,
+    supportsTurnSteering: false,
+  },
+  dsh: {
+    sessionIdentityMode: "server_assigned",
+    supportsIdleCompaction: false,
+    supportsModelInvoke: false,
+    supportsDetachedHistory: false,
+    supportsTurnSteering: false,
+  },
+};
 
 export interface PreviousRuntimeSession {
   readonly providerType: LocalRuntimeType;
@@ -299,6 +397,12 @@ export interface ModelRespondedEvent {
   tokensPerSecond?: number;
   /** Present when the model stopped early at the output token limit. */
   truncatedReason?: ModelTruncatedReason;
+  /** Optional provider-reported prompt cache TTL window in seconds. */
+  promptCacheTtlSeconds?: number;
+  /** Optional provider-reported prompt cache expiry timestamp (RFC3339). */
+  promptCacheExpiresAt?: string;
+  /** True when the prompt cache TTL is a conservative bound (e.g., mixed 5m+1h buckets). */
+  promptCacheEstimated?: boolean;
 }
 
 export type RunActivityStatus = "working" | "thinking" | "waiting_background";
@@ -339,6 +443,30 @@ export interface RunActivityContentBlock {
   label?: string;
 }
 
+export type RunMcpFailureReason =
+  | "start_failed"
+  | "timeout"
+  | "credentials_missing"
+  | "policy_blocked";
+
+export type RunMcpDiagnosisStatus = "degraded" | "healthy";
+
+export interface RunMcpServerDiagnosis {
+  readonly serverId: string;
+  readonly displayName: string;
+  readonly reason: RunMcpFailureReason;
+  readonly detail?: string;
+  readonly retryable: boolean;
+}
+
+export interface RunMcpDiagnosis {
+  readonly status: RunMcpDiagnosisStatus;
+  readonly servers?: readonly RunMcpServerDiagnosis[];
+  readonly retryable: boolean;
+  readonly settingsRoute?: string;
+  readonly agentActorId?: string;
+}
+
 export interface RunActivityProgress {
   done?: number;
   total?: number;
@@ -355,6 +483,7 @@ export type RunEvent =
       queueAhead?: number;
       title?: string;
       goalState?: GoalState;
+      mcpDiagnosis?: RunMcpDiagnosis;
     }
   | {
       type: "plan.updated";
@@ -670,6 +799,20 @@ export interface RuntimeExecutionFailure {
   executable_override?: string;
   /** Origin of the custom executable override ("env" or "config"). */
   executable_override_source?: "env" | "config";
+  /** Structured sanitized MCP server failure diagnosis when MCP startup degraded or failed. */
+  mcp_diagnosis?: {
+    status: RunMcpDiagnosisStatus;
+    servers?: {
+      server_id: string;
+      display_name: string;
+      reason: RunMcpFailureReason;
+      detail?: string;
+      retryable: boolean;
+    }[];
+    retryable: boolean;
+    settings_route?: string;
+    agent_actor_id?: string;
+  };
 }
 
 const MAX_RUNTIME_FAILURE_DETAIL_CHARS = 500;

@@ -13,6 +13,7 @@ import {
   PASSTHROUGH_MODEL_QUEUE_CONCURRENCY,
 } from "./model-queue-config.js";
 import {
+  byokProvider,
   endpointKey,
   isByokModelId,
   isExplicitCloudOrProxyDshModelId,
@@ -245,6 +246,28 @@ export function endpointConcurrency(
   apiInitialConcurrency?: number,
   runtimeType?: string,
 ): ConcurrencyRange {
+  if (runtimeType === undefined || runtimeType === "pi") {
+    const provider = byokProvider(targetModel);
+    if (provider && provider !== "localmodels-byok") {
+      const sameProvider = (id: string | undefined) =>
+        byokProvider(id) === provider;
+      const defaultModel = models?.find((model) => model.isDefault);
+      const selfHostedModel =
+        models?.find((model) => model.id === targetModel) ??
+        (defaultModel && sameProvider(defaultModel.id)
+          ? defaultModel
+          : undefined) ??
+        models?.find((model) => sameProvider(model.id));
+      if (isValidConcurrency(selfHostedModel?.concurrency)) {
+        return {
+          initial: selfHostedModel.concurrency,
+          max: selfHostedModel.concurrency,
+          fixed: true,
+        };
+      }
+      return PASSTHROUGH_MODEL_QUEUE_CONCURRENCY;
+    }
+  }
   if (
     !isLocalProtectedPiEndpoint(runtimeType, models, localModels, targetModel)
   ) {

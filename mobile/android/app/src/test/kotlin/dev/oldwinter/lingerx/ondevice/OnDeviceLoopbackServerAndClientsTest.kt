@@ -3,21 +3,31 @@ package dev.oldwinter.lingerx.ondevice
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.BufferedReader
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
 import java.net.ServerSocket
+import java.net.SocketAddress
+import java.net.URI
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class OnDeviceLoopbackServerAndClientsTest {
 
@@ -29,10 +39,11 @@ class OnDeviceLoopbackServerAndClientsTest {
     )
 
     private class TinyLoopbackHttpServer(
+        bindAddress: String = "127.0.0.1",
         private val handler: (TestHttpRequest, OutputStream) -> Unit,
     ) : Closeable {
         private val running = AtomicBoolean(true)
-        private val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        private val server = ServerSocket(0, 16, InetAddress.getByName(bindAddress))
         val port: Int get() = server.localPort
 
         private val thread = Thread {
@@ -279,7 +290,7 @@ class OnDeviceLoopbackServerAndClientsTest {
             assertEquals(85L, metrics.ttftMs)
             assertEquals(18.4, metrics.tokensPerSecond, 0.01)
 
-            client.abort(baseUrl, token, "local_chat_1")
+            assertTrue(client.abort(baseUrl, token, "local_chat_1"))
             assertEquals("local_chat_1", abortedSession)
         }
     }
@@ -346,5 +357,216 @@ class OnDeviceLoopbackServerAndClientsTest {
                 tempDir.deleteRecursively()
             }
         }
+    }
+
+    @Test
+    fun `loopback clients refuse HTTP 3xx redirects without hitting redirect targets`() = runBlocking {
+        val targetHits = AtomicInteger(0)
+        val targetAuthHeader = AtomicReference<String?>(null)
+        // Bind strictly on 127.0.0.1:0 (portable across macOS and Linux).
+        TinyLoopbackHttpServer { req, out ->
+            targetHits.incrementAndGet()
+            targetAuthHeader.set(req.headers["authorization"])
+            writeRawResponse(
+                out,
+                200,
+                "application/json",
+                """{"data":[{"id":"leaked-model"}],"ok":true,"pi_available":true,"choices":[{"message":{"content":"LEAKED"}}]}""".toByteArray(),
+            )
+        }.use { redirectTarget ->
+            val redirectLocations = listOf(
+                "http://127.0.0.1:${redirectTarget.port}/exfil",
+                "http://127.0.0.2:18080/exfil",
+            )
+            for (targetUrl in redirectLocations) {
+                for (status in listOf(301, 302, 303, 307, 308)) {
+                    TinyLoopbackHttpServer { _, out ->
+                        writeRawResponse(
+                            out,
+                            status,
+                            "text/plain",
+                            "redirecting".toByteArray(),
+                            extraHeaders = mapOf("Location" to targetUrl),
+                        )
+                    }.use { redirector ->
+                        val openAiClient = LocalOpenAiLoopbackClient()
+                        val openAiUrl = "http://127.0.0.1:${redirector.port}/v1"
+
+                        val modelProbe = openAiClient.probeModels(openAiUrl, "secret_token")
+                        assertFalse("probeModels must reject HTTP $status redirect to $targetUrl", modelProbe.reachable)
+                        assertTrue(modelProbe.discoveredModels.isEmpty())
+                        assertTrue(modelProbe.error.orEmpty().contains("HTTP $status"))
+
+                        val chatChunks = mutableListOf<String>()
+                        try {
+                            openAiClient.streamChatCompletion(
+                                rawUrl = openAiUrl,
+                                bearerToken = "secret_token",
+                                model = "test-model",
+                                messages = listOf("user" to "hello"),
+                                onTextDelta = { chatChunks += it },
+                            )
+                            fail("streamChatCompletion must reject HTTP $status redirect to $targetUrl")
+                        } catch (err: IOException) {
+                            assertTrue(err.message.orEmpty().contains("HTTP $status"))
+                        }
+                        assertTrue(chatChunks.isEmpty())
+
+                        val piClient = PhonePiBridgeClient()
+                        val piUrl = "http://127.0.0.1:${redirector.port}"
+
+                        val piProbe = piClient.probe(piUrl, "pi_secret")
+                        assertFalse("PhonePiBridgeClient.probe must reject HTTP $status redirect to $targetUrl", piProbe.reachable)
+                        assertTrue(piProbe.error.orEmpty().contains("HTTP $status"))
+
+                        val piDeltas = mutableListOf<String>()
+                        try {
+                            piClient.streamChat(
+                                rawUrl = piUrl,
+                                bearerToken = "pi_secret",
+                                sessionId = "local_chat_redirect",
+                                message = "hello",
+                                callbacks = GenerationChunkCallbacks(onTextDelta = { piDeltas += it }),
+                            )
+                            fail("PhonePiBridgeClient.streamChat must reject HTTP $status redirect to $targetUrl")
+                        } catch (err: IOException) {
+                            assertTrue(err.message.orEmpty().contains("HTTP $status"))
+                        }
+                        assertTrue(piDeltas.isEmpty())
+
+                        assertFalse(
+                            "PhonePiBridgeClient.abort must return false on HTTP $status redirect to $targetUrl",
+                            piClient.abort(piUrl, "pi_secret", "local_chat_redirect"),
+                        )
+                        assertFalse(
+                            "PhonePiBridgeClient.deleteSession must return false on HTTP $status redirect to $targetUrl",
+                            piClient.deleteSession(piUrl, "pi_secret", "local_chat_redirect"),
+                        )
+                    }
+                }
+            }
+        }
+        assertEquals("No loopback client may follow 3xx Location headers", 0, targetHits.get())
+        assertNull("No Authorization header may leak to redirect target", targetAuthHeader.get())
+    }
+
+    @Test
+    fun `loopback clients bypass default ProxySelector via Proxy NO_PROXY`() = runBlocking {
+        val token = "proxy_bypass_tok"
+        val deletedSessions = AtomicInteger(0)
+        val abortedSessions = AtomicInteger(0)
+        TinyLoopbackHttpServer { req, out ->
+            when (req.path) {
+                "/v1/models" -> writeRawResponse(
+                    out,
+                    200,
+                    "application/json",
+                    """{"data":[{"id":"local-qwen"}]}""".toByteArray(),
+                )
+                "/v1/chat/completions" -> writeRawResponse(
+                    out,
+                    200,
+                    "application/json",
+                    """{"model":"local-qwen","choices":[{"message":{"content":"direct-ok"}}]}""".toByteArray(),
+                )
+                "/health" -> writeRawResponse(
+                    out,
+                    200,
+                    "application/json",
+                    """{"ok":true,"pi_available":true,"pi_version":"1.6.0","cwd":"/tmp"}""".toByteArray(),
+                )
+                "/v1/pi/chat" -> writeRawResponse(
+                    out,
+                    200,
+                    "text/event-stream",
+                    "event: delta\ndata: {\"text\":\"pi-direct\"}\n\nevent: done\ndata: {\"aborted\":false}\n\n".toByteArray(),
+                )
+                "/v1/pi/abort" -> {
+                    abortedSessions.incrementAndGet()
+                    writeRawResponse(out, 200, "application/json", """{"ok":true}""".toByteArray())
+                }
+                "/v1/pi/sessions/sess_proxy_1" -> {
+                    deletedSessions.incrementAndGet()
+                    writeRawResponse(out, 204, "application/json", ByteArray(0))
+                }
+                else -> writeRawResponse(out, 404, "application/json", """{"error":"not_found"}""".toByteArray())
+            }
+        }.use { server ->
+            val proxySelectHits = AtomicInteger(0)
+            val previousSelector = ProxySelector.getDefault()
+            ProxySelector.setDefault(
+                object : ProxySelector() {
+                    override fun select(uri: URI?): MutableList<Proxy> {
+                        if (uri != null && uri.port == server.port) {
+                            proxySelectHits.incrementAndGet()
+                        }
+                        return mutableListOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", 1)))
+                    }
+
+                    override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
+                },
+            )
+            try {
+                val baseUrl = "http://127.0.0.1:${server.port}"
+                val openAiClient = LocalOpenAiLoopbackClient()
+                val probeModels = openAiClient.probeModels("$baseUrl/v1", token)
+                assertTrue(probeModels.reachable)
+                assertEquals(listOf("local-qwen"), probeModels.discoveredModels)
+
+                val chatChunks = mutableListOf<String>()
+                openAiClient.streamChatCompletion(
+                    rawUrl = "$baseUrl/v1",
+                    bearerToken = token,
+                    model = "local-qwen",
+                    messages = listOf("user" to "ping"),
+                    onTextDelta = { chatChunks += it },
+                )
+                assertEquals("direct-ok", chatChunks.joinToString(""))
+
+                val piClient = PhonePiBridgeClient()
+                val piProbe = piClient.probe(baseUrl, token)
+                assertTrue(piProbe.reachable)
+
+                val piDeltas = mutableListOf<String>()
+                piClient.streamChat(
+                    rawUrl = baseUrl,
+                    bearerToken = token,
+                    sessionId = "sess_proxy_1",
+                    message = "ping",
+                    callbacks = GenerationChunkCallbacks(onTextDelta = { piDeltas += it }),
+                )
+                assertEquals("pi-direct", piDeltas.joinToString(""))
+
+                assertTrue(piClient.abort(baseUrl, token, "sess_proxy_1"))
+                assertTrue(piClient.deleteSession(baseUrl, token, "sess_proxy_1"))
+                assertEquals(1, abortedSessions.get())
+                assertEquals(1, deletedSessions.get())
+                assertEquals("Proxy.NO_PROXY must bypass default ProxySelector", 0, proxySelectHits.get())
+            } finally {
+                ProxySelector.setDefault(previousSelector)
+            }
+        }
+    }
+
+    @Test
+    fun `loopback url guard rejects explicit port zero, out-of-range ports, and empty trailing colons`() {
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://127.0.0.2:8080", 8080))
+        assertFalse(LoopbackUrlGuard.isStrictLoopback("http://127.0.0.2:8080"))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1:0", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://localhost:0", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://[::1]:0", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1:65536", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1:", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://[::1]:", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1:abc", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1:-1", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://user@127.0.0.1:8080", 8080))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1", 0))
+        assertNull(LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1", 65536))
+
+        assertEquals("http://127.0.0.1:8080", LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1", 8080))
+        assertEquals("http://localhost:11438", LoopbackUrlGuard.validateAndNormalize("http://localhost", 11438))
+        assertEquals("http://[::1]:8080", LoopbackUrlGuard.validateAndNormalize("http://[::1]", 8080))
+        assertEquals("http://127.0.0.1:11437/v1", LoopbackUrlGuard.validateAndNormalize("http://127.0.0.1:11437/v1/", 8080))
     }
 }

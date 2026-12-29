@@ -2150,6 +2150,7 @@
 "notif_action_approval_updated_body" = "This request changed since the alert was sent. Tap to review.";
 "notif_action_approval_updated_title" = "Approval updated";
 "notif_action_approve" = "Approve";
+"notif_action_open" = "Open";
 "notif_action_open_to_reply" = "Open to reply";
 "notif_action_reject" = "Reject";
 "notif_action_reply" = "Reply";
@@ -2180,6 +2181,22 @@
 "notif_reply_send_failed" = "Could not send reply. Retry or discard.";
 "notif_reply_sending_status" = "Sending reply…";
 "notif_reply_uncertain_banner" = "Delivery uncertain. Check the room before dismissing.";
+"offline_workspace_banner_a11y_offline" = "Connection offline. Unsent drafts stay saved on this device.";
+"offline_workspace_banner_a11y_reconnecting" = "Reconnecting to your computer.";
+"offline_workspace_banner_body_offline" = "Offline — unsent drafts stay saved on this device.";
+"offline_workspace_banner_body_reconnecting" = "Reconnecting to your computer. Unsent drafts stay saved on this device.";
+"offline_workspace_banner_detail_auth_required" = "Authentication check needed on your computer.";
+"offline_workspace_banner_detail_connection_refused" = "Computer refused the connection.";
+"offline_workspace_banner_detail_dns_unreachable" = "Could not reach your computer.";
+"offline_workspace_banner_detail_network_offline" = "No internet connection on this device.";
+"offline_workspace_banner_detail_relay_disconnected" = "Relay connection was interrupted.";
+"offline_workspace_banner_detail_timeout" = "Connection timed out.";
+"offline_workspace_banner_detail_tls_error" = "Secure connection verification failed.";
+"offline_workspace_banner_switch_host_action" = "Switch Host";
+"offline_workspace_banner_title_offline" = "%1$@ · Offline";
+"offline_workspace_banner_title_offline_generic" = "Computer offline";
+"offline_workspace_banner_title_reconnecting" = "%1$@ · Reconnecting…";
+"offline_workspace_banner_title_reconnecting_generic" = "Reconnecting…";
 "onboarding_chat_no_model_hint" = "No model is ready on your connected computer yet. Open LingerX Desktop to enable a local model or signed-in tool in one click.";
 "onboarding_chat_starters_heading" = "Pick a quick way to start";
 "onboarding_connect_icebreaker_body" = "On your computer, press ⌘K and search \"Pair Phone\", or click \"Pair Phone\" in the menu bar tray to show a QR code.";
@@ -2920,6 +2937,7 @@
 "pair_confirm_mode_lan" = "LAN Direct";
 "pair_confirm_mode_relay" = "E2EE Relay";
 "pair_confirm_mode_tailscale" = "Tailscale";
+"pair_confirm_mode_vpn" = "VPN / Virtual LAN";
 "pair_confirm_plain_http_warning" = "This link does not use TLS encryption. Plain HTTP deep-link pairing is blocked by default.";
 "pair_confirm_relay_key_label" = "Relay host key (hk)";
 "pair_confirm_security_label" = "Transport security";
@@ -2928,6 +2946,7 @@
 "pair_confirm_switch_warning_generic" = "Confirming will pair this device and switch your current active host.";
 "pair_confirm_title" = "Confirm pairing request";
 "pair_confirm_unencrypted_value" = "Unencrypted HTTP (no TLS fingerprint)";
+"pair_confirm_vpn_routes_label" = "VPN routes";
 "participation_actions_title" = "Room actions";
 "participation_leave_action" = "Leave room";
 "participation_leave_body" = "You will step out of this room and stop receiving updates until you rejoin.";

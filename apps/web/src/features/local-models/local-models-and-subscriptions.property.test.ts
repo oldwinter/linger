@@ -209,10 +209,7 @@ describe("local-models memory capacity and live fit recommendations [8601eff0e]"
 });
 
 describe("resolveSubscriptionStatus inventory resolution [372e538dd]", () => {
-  const SUBSCRIPTION_PRIORITY: readonly Exclude<
-    TeamHubLocalRuntimeType,
-    "pi"
-  >[] = [
+  const SUBSCRIPTION_PRIORITY: readonly Exclude<ModelSourceRuntime, "pi">[] = [
     "claude",
     "codex",
     "antigravity",

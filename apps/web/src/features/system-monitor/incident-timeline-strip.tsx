@@ -11,6 +11,12 @@ import {
   parseValidTimestamp,
 } from "@/lib/date-format";
 
+import {
+  asNonEmptyString,
+  asRecord,
+  asString,
+  finiteNumber,
+} from "./system-monitor-format";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import type {
   SystemTelemetryEvent,
@@ -78,8 +84,8 @@ export function IncidentTimelineStrip({
   const safeEvents = useMemo(
     () =>
       Array.isArray(events)
-        ? events.filter((ev): ev is SystemTelemetryEvent =>
-            Boolean(ev && typeof ev === "object"),
+        ? events.filter(
+            (ev): ev is SystemTelemetryEvent => asRecord(ev) !== null,
           )
         : [],
     [events],
@@ -99,7 +105,11 @@ export function IncidentTimelineStrip({
   const filteredEvents = useMemo(() => {
     // Display newest events first.
     return [...safeEvents]
-      .sort((a, b) => b.timestamp_ms - a.timestamp_ms)
+      .sort(
+        (a, b) =>
+          (finiteNumber(b.timestamp_ms) ?? 0) -
+          (finiteNumber(a.timestamp_ms) ?? 0),
+      )
       .filter((ev) => matchesFilter(ev, filter));
   }, [safeEvents, filter]);
 
@@ -121,6 +131,8 @@ export function IncidentTimelineStrip({
         return t(m.eventKindDeviceFallback);
       case "airlock_hot_skip":
         return t(m.eventKindAirlockHotSkip);
+      default:
+        return asString(kind);
     }
   }
 
@@ -231,13 +243,22 @@ export function IncidentTimelineStrip({
             </p>
           ) : (
             <ol className="max-h-64 divide-y divide-border/60 overflow-y-auto pr-1">
-              {filteredEvents.map((ev) => {
-                const eventDate = parseValidTimestamp(ev.timestamp_ms);
+              {filteredEvents.map((ev, index) => {
+                const eventId = asNonEmptyString(ev.id) ?? `event-${index}`;
+                const eventKind = asString(ev.kind);
+                const eventModelId = asNonEmptyString(ev.model_id);
+                const eventSubsystem = asString(ev.subsystem);
+                const eventSummary = asString(ev.summary);
+                const eventTimestampMs = finiteNumber(ev.timestamp_ms);
+                const eventDate =
+                  eventTimestampMs != null
+                    ? parseValidTimestamp(eventTimestampMs)
+                    : null;
                 return (
                   <li
                     className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1 py-2 text-xs first:pt-0 last:pb-0"
-                    data-incident-event-kind={ev.kind}
-                    key={ev.id}
+                    data-incident-event-kind={eventKind}
+                    key={eventId}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -247,17 +268,17 @@ export function IncidentTimelineStrip({
                         <span className="font-medium text-foreground">
                           {kindLabel(ev.kind)}
                         </span>
-                        {ev.model_id ? (
+                        {eventModelId ? (
                           <span className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                            {ev.model_id}
+                            {eventModelId}
                           </span>
                         ) : null}
                         <span className="text-[10px] text-muted-foreground">
-                          {ev.subsystem}
+                          {eventSubsystem}
                         </span>
                       </div>
                       <p className="mt-0.5 text-xs text-muted-foreground">
-                        {ev.summary}
+                        {eventSummary}
                       </p>
                     </div>
                     <time
@@ -269,7 +290,9 @@ export function IncidentTimelineStrip({
                           : undefined
                       }
                     >
-                      {formatEventClock(ev.timestamp_ms, locale)}
+                      {eventTimestampMs != null
+                        ? formatEventClock(eventTimestampMs, locale)
+                        : "\u2014"}
                     </time>
                   </li>
                 );

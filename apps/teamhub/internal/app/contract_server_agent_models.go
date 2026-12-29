@@ -915,6 +915,13 @@ func (a *App) switchAgentModelSource(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "model_id is required when saved BYOK configuration has no default model")
 			return
 		}
+		if byokSelectorPrefixLen+len(confirmParams.ModelID) > maxRuntimeModelSelectorLen {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "model_id exceeds the supported length")
+			return
+		}
+	} else if confirmParams.ModelID != "" && len(confirmParams.ModelID) > maxRuntimeModelSelectorLen {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "model_id exceeds the supported length")
+		return
 	}
 
 	params, err := json.Marshal(confirmParams)

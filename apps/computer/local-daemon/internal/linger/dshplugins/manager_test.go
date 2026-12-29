@@ -249,11 +249,14 @@ func TestOfflineCatalogToggleAutoRollbackAndSurfaceDiscovery(t *testing.T) {
 }
 
 func TestInstallSecurityValidationInjectionAndAirgap(t *testing.T) {
+	// An ambient region must not affect managers with an explicit empty HostEnv.
+	t.Setenv("SIMPLEX_REGION", "cn")
 	stateDir := t.TempDir()
 	pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 
 	// Missing pnpm guidance check.
 	mgrNoPnpm := NewManager(ManagerOptions{
+		HostEnv:        map[string]string{},
 		StateDir:       stateDir,
 		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
@@ -267,6 +270,7 @@ func TestInstallSecurityValidationInjectionAndAirgap(t *testing.T) {
 
 	var ranArgs []string
 	mgr := NewManager(ManagerOptions{
+		HostEnv:        map[string]string{},
 		StateDir:       stateDir,
 		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
@@ -337,6 +341,8 @@ func TestInstallSecurityValidationInjectionAndAirgap(t *testing.T) {
 	// Air-Gapped Mode must block online installs and record 0-byte blocked_by_airgap!
 	ledger := &networkactivity.Ledger{}
 	mgrAirgap := NewManager(ManagerOptions{
+		HostEnv:        map[string]string{},
+		RegionEnv:      map[string]string{"SIMPLEX_REGION": "cn"},
 		StateDir:       stateDir,
 		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
@@ -352,8 +358,21 @@ func TestInstallSecurityValidationInjectionAndAirgap(t *testing.T) {
 		t.Fatalf("expected AIRGAP_BLOCKED on install in airgap mode, got %v", err)
 	}
 	events := ledger.Snapshot("")
-	if len(events) == 0 || events[0].Reason != networkactivity.ReasonBlockedByAirgap || events[0].Sent != 0 || events[0].Received != 0 {
+	if len(events) != 1 || events[0].Kind != "extension_install" || events[0].Reason != networkactivity.ReasonBlockedByAirgap || events[0].Sent != 0 || events[0].Received != 0 {
 		t.Fatalf("expected 0-byte blocked_by_airgap event, got %+v", events)
+	}
+	// The ledger masks non-allowlisted hosts, including the CN mirror.
+	if events[0].Target != "…" {
+		t.Fatalf("unexpected mirror disclosure: %q", events[0].Target)
+	}
+	if _, err := mgrAirgap.Install(t.Context(), InstallRequest{
+		SourceType: "git", Spec: "git+https://github.com/acme/helper.git#0123456789abcdef0123456789abcdef01234567", ConfirmRisks: true,
+	}); !errors.Is(err, airgap.ErrBlocked) {
+		t.Fatalf("expected blocked Git install, got %v", err)
+	}
+	events = ledger.Snapshot("")
+	if len(events) != 2 || events[1].Target != "github.com" || events[1].Sent != 0 || events[1].Received != 0 {
+		t.Fatalf("expected a blocked Git event without a mirror, got %+v", events)
 	}
 }
 
@@ -743,6 +762,7 @@ func TestStagedCandidateCutoverLeavesLiveUntouchedOnProbeFailure(t *testing.T) {
 
 	probePass := true
 	mgr := NewManager(ManagerOptions{
+		HostEnv:        map[string]string{},
 		StateDir:       stateDir,
 		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
@@ -915,6 +935,7 @@ func TestPostInstallManifestVerificationAndMarketPinning(t *testing.T) {
 
 	// 1. Exit 0 install with MISSING node_modules/<pkg>/package.json must be rejected (P1-05).
 	mgrMissingDisk := NewManager(ManagerOptions{
+		HostEnv:        map[string]string{},
 		StateDir:       stateDir,
 		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
@@ -940,6 +961,7 @@ func TestPostInstallManifestVerificationAndMarketPinning(t *testing.T) {
 	const pinnedSHA = "0123456789abcdef0123456789abcdef01234567"
 	var marketArgs []string
 	mgrMarket := NewManager(ManagerOptions{
+		HostEnv:        map[string]string{},
 		StateDir:       t.TempDir(),
 		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
@@ -1021,6 +1043,7 @@ func TestUninstallFailurePreservesLiveStateNeverFalseUninstalled(t *testing.T) {
 	removeMode := "install"
 	hasPnpm := true
 	mgr := NewManager(ManagerOptions{
+		HostEnv:        map[string]string{},
 		StateDir:       stateDir,
 		DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 		DSHPackageRoot: pkgRoot,
@@ -1413,6 +1436,7 @@ done
 		stateDir := t.TempDir()
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
+			HostEnv:        map[string]string{},
 			StateDir:       stateDir,
 			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
@@ -1468,6 +1492,7 @@ done
 		stateDir := t.TempDir()
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
+			HostEnv:        map[string]string{},
 			StateDir:       stateDir,
 			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
@@ -1616,6 +1641,7 @@ done
 		var capturedEnv map[string]string
 		var sawNpmrc bool
 		mgrP2 := NewManager(ManagerOptions{
+			HostEnv:        map[string]string{},
 			StateDir:       stateDir,
 			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
@@ -1795,6 +1821,7 @@ func TestCodexRound3ClosureRegressions(t *testing.T) {
 
 		probeCalled := false
 		mgr := NewManager(ManagerOptions{
+			HostEnv:        map[string]string{},
 			StateDir:       stateDir,
 			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
@@ -1916,6 +1943,7 @@ sleep 30
 
 		probeShouldPass := true
 		mgr := NewManager(ManagerOptions{
+			HostEnv:        map[string]string{},
 			StateDir:       stateDir,
 			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
@@ -2157,6 +2185,7 @@ sleep 30
 		stateDir := t.TempDir()
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		mgr := NewManager(ManagerOptions{
+			HostEnv:        map[string]string{},
 			StateDir:       stateDir,
 			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
@@ -2286,6 +2315,7 @@ func TestCodexRound4ClosureRegressions(t *testing.T) {
 		const gitCommit = "3333333333333333333333333333333333333333"
 
 		mgr := NewManager(ManagerOptions{
+			HostEnv:        map[string]string{},
 			StateDir:       stateDir,
 			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,
@@ -2405,6 +2435,7 @@ func TestCodexRound4ClosureRegressions(t *testing.T) {
 		pkgRoot := createFakeDSHInstallRoot(t, "0.3.0-rc.4")
 		const gitCommit = "4444444444444444444444444444444444444444"
 		mgr := NewManager(ManagerOptions{
+			HostEnv:        map[string]string{},
 			StateDir:       stateDir,
 			DSHBinaryPath:  filepath.Join(t.TempDir(), "dsh"),
 			DSHPackageRoot: pkgRoot,

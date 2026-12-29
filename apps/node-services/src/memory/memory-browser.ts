@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
-import fs from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
 import path from "node:path";
 
 import type { components } from "@linger/wire-contracts/node-services-internal/types";
 
 import { loadWikiGraphSubjectsForActor } from "./collector.js";
-import { walkFiles } from "./fs-utils.js";
+import {
+  readSafeTextFile,
+  readSafeTextFileWithStat,
+  walkFiles,
+} from "./fs-utils.js";
 import { parseMemoryMarkdown, stringValue } from "./markdown.js";
 import { agentMemoryRoot } from "./paths.js";
 import { browseMeetings } from "./meeting-browser.js";
@@ -90,7 +94,8 @@ export async function getMemoryEntry(input: {
   );
   const file = files.find((candidate) => candidate.id === input.entryId);
   if (!file) throw new MemoryBrowserNotFoundError("Memory entry was not found");
-  const content = await fs.readFile(file.absolutePath, "utf8");
+  const root = agentMemoryRoot(input.dataRoot, subject.agentManagementId);
+  const content = await readSafeTextFile(file.absolutePath, { rootDir: root });
   return {
     ...toEntry(file, truncateUtf16(content, maxContentChars)),
   };
@@ -121,9 +126,11 @@ async function collectMemoryFiles(
         .join("/");
       const category = classifyPath(relativePath);
       if (!category) continue;
-      const content = await fs.readFile(absolutePath, "utf8");
+      const { text: content, stat } = await readSafeTextFileWithStat(
+        absolutePath,
+        { rootDir: root },
+      );
       const parsed = parseMemoryMarkdown(content);
-      const stat = await fs.stat(absolutePath);
       const date = metadataDate(parsed.metadata.date) ?? pathDate(relativePath);
       files.push({
         id: entryId(agentId, relativePath),
@@ -132,7 +139,7 @@ async function collectMemoryFiles(
         absolutePath,
         title: parsed.title,
         summary: parsed.summary,
-        updatedAt: stat.mtime.toISOString(),
+        updatedAt: roundedMtimeIso(stat),
         ...(date ? { date } : {}),
       });
     }
@@ -142,6 +149,13 @@ async function collectMemoryFiles(
       right.updatedAt.localeCompare(left.updatedAt) ||
       left.relativePath.localeCompare(right.relativePath),
   );
+}
+
+function roundedMtimeIso(stat: BigIntStats): string {
+  const ns = stat.mtimeNs;
+  const ms =
+    ns >= 0n ? (ns + 500_000n) / 1_000_000n : -((-ns + 499_999n) / 1_000_000n);
+  return new Date(Number(ms)).toISOString();
 }
 
 function classifyPath(relativePath: string): MemoryEntryKind | undefined {

@@ -38,7 +38,7 @@ func (m *ModelSource) GatewayMode(runtimeType string) string {
 // in-process path proxy when saved BYOK credentials use a non-standard custom
 // path. Returns true when model-source.json changed.
 func (m *ModelSource) ReconcileOnStartup(ctx context.Context) bool {
-	if m.stateDir == "" || m.oneShot {
+	if m.stateDir == "" || m.oneShot || m.closedFlag.Load() {
 		return false
 	}
 	if _, err := RepairManagedPiModels(m.stateDir); err != nil {
@@ -50,41 +50,45 @@ func (m *ModelSource) ReconcileOnStartup(ctx context.Context) bool {
 	}
 	if before != nil && before.Mode == "subscription" && before.NeedsCleanup {
 		m.mu.Lock()
-		current := ReadOverlay(m.stateDir)
-		if current != nil && current.Mode == "subscription" && current.NeedsCleanup {
-			previousPaths := m.readExecutableRuntimePaths()
-			if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
-				Schema:       modelSourceSchema,
-				Mode:         "subscription",
-				Runtime:      current.Runtime,
-				RuntimeModel: "",
-				GatewayURL:   nil,
-				Environment:  map[string]string{},
-				RuntimePaths: previousPaths,
-			}); err != nil {
-				slog.Warn("model_source.startup_subscription_cleanup_failed", "error", err)
+		if !m.closed {
+			current := ReadOverlay(m.stateDir)
+			if current != nil && current.Mode == "subscription" && current.NeedsCleanup {
+				previousPaths := m.readExecutableRuntimePaths()
+				if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
+					Schema:       modelSourceSchema,
+					Mode:         "subscription",
+					Runtime:      current.Runtime,
+					RuntimeModel: "",
+					GatewayURL:   nil,
+					Environment:  map[string]string{},
+					RuntimePaths: previousPaths,
+				}); err != nil {
+					slog.Warn("model_source.startup_subscription_cleanup_failed", "error", err)
+				}
 			}
 		}
 		m.mu.Unlock()
 	}
 	if before != nil && before.Mode == "local" && (before.NeedsCleanup || NormalizeLocalPiModel(before.RuntimeModel) != before.RuntimeModel) {
 		m.mu.Lock()
-		current := ReadOverlay(m.stateDir)
-		if current != nil && current.Mode == "local" {
-			normalizedModel := NormalizeLocalPiModel(current.RuntimeModel)
-			if current.NeedsCleanup || normalizedModel != current.RuntimeModel {
-				previousPaths := m.readExecutableRuntimePaths()
-				if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
-					Schema:       modelSourceSchema,
-					Mode:         "local",
-					Runtime:      "pi",
-					RuntimeModel: normalizedModel,
-					RemoteAudio:  current.RemoteAudio,
-					GatewayURL:   nil,
-					Environment:  map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(m.stateDir)},
-					RuntimePaths: previousPaths,
-				}); err != nil {
-					slog.Warn("model_source.startup_local_cleanup_failed", "error", err)
+		if !m.closed {
+			current := ReadOverlay(m.stateDir)
+			if current != nil && current.Mode == "local" {
+				normalizedModel := NormalizeLocalPiModel(current.RuntimeModel)
+				if current.NeedsCleanup || normalizedModel != current.RuntimeModel {
+					previousPaths := m.readExecutableRuntimePaths()
+					if err := WriteModelSourceState(m.stateDir, storedModelSourceFile{
+						Schema:       modelSourceSchema,
+						Mode:         "local",
+						Runtime:      "pi",
+						RuntimeModel: normalizedModel,
+						RemoteAudio:  current.RemoteAudio,
+						GatewayURL:   nil,
+						Environment:  map[string]string{"PI_CODING_AGENT_DIR": ManagedPiDir(m.stateDir)},
+						RuntimePaths: previousPaths,
+					}); err != nil {
+						slog.Warn("model_source.startup_local_cleanup_failed", "error", err)
+					}
 				}
 			}
 		}
@@ -118,6 +122,12 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if m.closedFlag.Load() {
+		return &ModelSourceError{
+			Code:    CodeToolFailed,
+			Message: "Model source controller is closed.",
+		}
+	}
 	if m.stateDir == "" || m.oneShot || runtimeType != "pi" {
 		return nil
 	}
@@ -126,8 +136,7 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	if overlay != nil && overlay.Mode == "subscription" && !explicitByok {
 		return nil
 	}
-	isByokMode := overlay != nil && overlay.Mode == "byok"
-	creds, err := LoadByokCredentials(m.stateDir)
+	creds, isByokMode, err := gatewayCredentials(m.stateDir, overlay, model)
 	if err != nil {
 		if !isByokMode && !explicitByok {
 			slog.Warn("local_models.byok_secondary_sync_failed", "error", err)
@@ -141,15 +150,16 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	piBaseURL, piAPI, direct := DirectPiByokTarget(*creds)
 	airlockActive := m.airlockActive()
 	useDirect := direct && !airlockActive
-	expectedModel := byokPiProviderID + "/" + creds.ModelID
+	expectedModel := creds.selector()
 	piDir := ManagedPiDir(m.stateDir)
+	hasProxy := m.hasByokProxyForFast(creds.selfHosted)
 	if isByokMode {
-		if !overlay.NeedsCleanup && useDirect && !m.hasByokProxy.Load() && overlay.Runtime == "pi" && overlay.GatewayURL == "" &&
+		if !overlay.NeedsCleanup && useDirect && !hasProxy && overlay.Runtime == "pi" && overlay.GatewayURL == "" &&
 			overlay.RuntimeModel == expectedModel && overlay.Environment["PI_CODING_AGENT_DIR"] == piDir &&
 			managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
 			return nil
 		}
-	} else if useDirect && !m.hasByokProxy.Load() && managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
+	} else if useDirect && !hasProxy && managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
 		return nil
 	}
 
@@ -158,6 +168,12 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return &ModelSourceError{
+			Code:    CodeToolFailed,
+			Message: "Model source controller is closed.",
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -166,8 +182,7 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	if overlay != nil && overlay.Mode == "subscription" && !explicitByok {
 		return nil
 	}
-	isByokMode = overlay != nil && overlay.Mode == "byok"
-	creds, err = LoadByokCredentials(m.stateDir)
+	creds, isByokMode, err = gatewayCredentials(m.stateDir, overlay, model)
 	if err != nil {
 		if !isByokMode && !explicitByok {
 			slog.Warn("local_models.byok_secondary_sync_failed", "error", err)
@@ -178,20 +193,29 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	if creds == nil {
 		return nil
 	}
+	if len(creds.selector()) > maxRuntimeModelSelectorBytes {
+		err := &ModelSourceError{Code: "BYOK_INVALID_CONFIG", Message: "Saved BYOK model ID exceeds the supported length."}
+		if !isByokMode && !explicitByok {
+			slog.Warn("local_models.byok_secondary_sync_failed", "error", err)
+			return nil
+		}
+		return err
+	}
 	piBaseURL, piAPI, direct = DirectPiByokTarget(*creds)
 	airlockActive = m.airlockActive()
 	useDirect = direct && !airlockActive
-	expectedModel = byokPiProviderID + "/" + creds.ModelID
+	expectedModel = creds.selector()
+	proxy := m.byokProxies[creds.providerID()]
 	if isByokMode {
-		if !overlay.NeedsCleanup && useDirect && m.byokProxy == nil && overlay.Runtime == "pi" && overlay.GatewayURL == "" &&
+		if !overlay.NeedsCleanup && useDirect && proxy == nil && overlay.Runtime == "pi" && overlay.GatewayURL == "" &&
 			overlay.RuntimeModel == expectedModel && overlay.Environment["PI_CODING_AGENT_DIR"] == piDir &&
 			managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
 			return nil
 		}
-		if !overlay.NeedsCleanup && !useDirect && m.byokProxy != nil && m.byokProxy.Matches(*creds, airlockActive) &&
-			overlay.Runtime == "pi" && overlay.GatewayURL == m.byokProxy.GatewayURL() &&
+		if !overlay.NeedsCleanup && !useDirect && proxy != nil && proxy.Matches(*creds, airlockActive) &&
+			overlay.Runtime == "pi" && overlay.GatewayURL == proxy.GatewayURL() &&
 			overlay.RuntimeModel == expectedModel && overlay.Environment["PI_CODING_AGENT_DIR"] == piDir &&
-			managedPiMatchesByok(m.stateDir, *creds, m.byokProxy.PiBaseURL(creds.Protocol), piAPI) {
+			managedPiMatchesByok(m.stateDir, *creds, proxy.PiBaseURL(creds.Protocol), piAPI) {
 			return nil
 		}
 		previousPaths := m.readExecutableRuntimePaths()
@@ -205,11 +229,11 @@ func (m *ModelSource) EnsureGatewayForModel(ctx context.Context, runtimeType, mo
 	// saved BYOK provider and any loopback Airlock/custom-path proxy materialized
 	// inside Pi's unified models.json without overwriting model-source.json or
 	// settings.json's default. Only fail the call when it explicitly targeted BYOK.
-	if useDirect && m.byokProxy == nil && managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
+	if useDirect && proxy == nil && managedPiMatchesByok(m.stateDir, *creds, piBaseURL, piAPI) {
 		return nil
 	}
-	if !useDirect && m.byokProxy != nil && m.byokProxy.Matches(*creds, airlockActive) &&
-		managedPiMatchesByok(m.stateDir, *creds, m.byokProxy.PiBaseURL(creds.Protocol), piAPI) {
+	if !useDirect && proxy != nil && proxy.Matches(*creds, airlockActive) &&
+		managedPiMatchesByok(m.stateDir, *creds, proxy.PiBaseURL(creds.Protocol), piAPI) {
 		return nil
 	}
 	resolvedBaseURL, resolvedAPI, _, err := m.ensureByokTargetLocked(*creds)

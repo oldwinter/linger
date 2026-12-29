@@ -6,19 +6,22 @@ import type {
   LocalModelsSnapshot,
   LocalSpeechSnapshot,
   LocalTtsSnapshot,
+  PluginInventory,
   RunnerHello,
   RuntimeDiagnostics,
 } from "@linger/wire-contracts/runner-gateway/types";
 
-import type {
-  LocalReasoningEffort,
-  LocalRuntimeType,
+import {
+  projectPluginDiagnostic,
+  type LocalReasoningEffort,
+  type LocalRuntimeType,
 } from "./local-computer-management.js";
 import {
   TeamHubRuntimeStateError,
   type RuntimeStateSchemas,
   type TeamHubRuntimeStateClient,
 } from "../executor/teamhub-runtime-state-client.js";
+import { logAgentEvent } from "../observability/agent-log.js";
 import type { LiveVoicePrefix } from "../prompt/index.js";
 import { RunnerDaemonIdentityInUseError } from "./runner-operation.js";
 import type { LocalModelsKitStatusReport } from "./runner-local-models-kit.js";
@@ -60,6 +63,7 @@ export interface LocalComputerTouch {
   readonly activeOperations?: number;
   readonly runtimes?: readonly LocalRuntimeType[];
   readonly runtimeDiagnostics?: RuntimeDiagnostics;
+  readonly pluginInventory?: PluginInventory;
   readonly daemonVersion?: string;
   readonly recommendedVersion?: string;
 }
@@ -230,7 +234,7 @@ const buildTeamHubLocalComputerRegistry = (
     };
   },
   async touch(computerId, touch) {
-    await client.touchLocalComputer({
+    const heartbeat = {
       computer_id: computerId,
       status: touch.status,
       seen_at: seenAt.next(computerId, touch.seenAt),
@@ -249,7 +253,29 @@ const buildTeamHubLocalComputerRegistry = (
       ...(touch.recommendedVersion === undefined
         ? {}
         : { recommended_version: touch.recommendedVersion }),
-    });
+    };
+    if (!touch.pluginInventory) {
+      await client.touchLocalComputer(heartbeat);
+      return;
+    }
+    try {
+      await client.touchLocalComputer({
+        ...heartbeat,
+        plugin_inventory: {
+          allow_unverified: touch.pluginInventory.allow_unverified,
+          plugins: touch.pluginInventory.plugins.map(projectPluginDiagnostic),
+        },
+      });
+    } catch (error) {
+      // Older TeamHub decoders reject the entire diagnostics frame before persistence.
+      if (!(error instanceof TeamHubRuntimeStateError) || error.status !== 400)
+        throw error;
+      logAgentEvent("warn", "runner.plugin_inventory.rejected", {
+        computer_id: computerId,
+        error: String(error),
+      });
+      await client.touchLocalComputer(heartbeat);
+    }
   },
   async reportHerdrEvent(computerId, event) {
     await client.reportHerdrEvent?.({ computer_id: computerId, ...event });

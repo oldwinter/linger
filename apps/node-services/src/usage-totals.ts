@@ -19,6 +19,7 @@ export type UsageLocalRuntimeType =
   | "claude"
   | "pi"
   | "antigravity"
+  | "acp"
   | "gemini"
   | "cursor"
   | "opencode"
@@ -84,6 +85,8 @@ export function usageProviderForRuntime(
       return "antigravity";
     case "pi":
       return "pi";
+    case "acp":
+      return "unknown";
     case "gemini":
     case "cursor":
     case "opencode":

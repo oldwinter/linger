@@ -794,6 +794,31 @@ export const commandExamples: Record<string, string[]> = {
   brief_today: ["--window-hours", "24", "--limit", "5"],
   room_catchup: ["--room-id", "room_one", "--since", "6h", "--limit", "10"],
   skills_preflight: ["--commands", "pulse goals,brief today", "--offline"],
+  gallery_list: ["--origin", "generated", "--limit", "10"],
+  gallery_hide: ["doc_ver_example_1"],
+  gallery_restore: ["doc_ver_example_1"],
+  gallery_restore_all: [],
+  gallery_clear: ["--origin", "generated", "--rationale", "Declutter drafts"],
+  meetings_memo_get: ["capture_one"],
+  meetings_memo_set: ["capture_one", "--content", "Private follow-up notes"],
+  meetings_transcript_get: ["capture_one"],
+  meetings_transcript_edit: [
+    "capture_one",
+    "--operation",
+    "edit_text",
+    "--segment-id",
+    "seg_1",
+    "--text",
+    "Corrected transcript line",
+  ],
+  meetings_speaker_set: [
+    "capture_one",
+    "speaker_0",
+    "--display-name",
+    "Alice Chen",
+  ],
+  meetings_speaker_delete: ["capture_one", "speaker_0"],
+  meetings_hide: ["capture_one", "--rationale", "Accidental test recording"],
   ...briefingCommandExamples,
 };
 
@@ -1752,6 +1777,174 @@ export async function optionalAgentDomainMockResponse(
       updated_at: "2026-12-14T10:00:00Z",
       date: "2026-12-14",
       content: "# CLI Parity Sync\nShipped Personal Wiki CLI parity.",
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery") {
+    return Response.json({
+      items: [
+        {
+          document_version_id: "doc_ver_example_1",
+          document_id: "doc_example_1",
+          message_id: "msg_example_1",
+          room_id: "room_one",
+          room_name: "Design Studio",
+          filename: "hero-banner.png",
+          media_type: "image/png",
+          size_bytes: 245760,
+          sha256:
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          image_width: 1024,
+          image_height: 768,
+          origin: "generated",
+          author: {
+            id: "actor_agent_1",
+            kind: "agent",
+            display_name: "Linger",
+          },
+          created_at: "2026-12-14T10:00:00Z",
+        },
+      ],
+      total_count: 1,
+      hidden_count: 0,
+      rooms: [
+        {
+          id: "room_one",
+          name: "Design Studio",
+          image_count: 1,
+        },
+      ],
+      has_more: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery/hide") {
+    const body = (await request.json()) as { document_version_id: string };
+    return Response.json({
+      document_version_id: body.document_version_id,
+      hidden: true,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery/restore") {
+    const body = (await request.json()) as { document_version_id: string };
+    return Response.json({
+      document_version_id: body.document_version_id,
+      restored: true,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery/restore-all") {
+    return Response.json({
+      restored_count: 2,
+    });
+  }
+  if (endpoint === "/api/agent/v1/library/gallery/clear") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_gal_clear_1",
+      room_id: "room_one",
+      message_id: "msg_gal_clear_1",
+      expires_at: "2026-12-14T10:15:00Z",
+      action_code: "gallery.clear",
+      action_summary:
+        "Soft-hide 1 visible Library Gallery image (origin=generated); reversible via restore-all",
+    });
+  }
+  if (endpoint === "/api/agent/v1/meetings/memo") {
+    if (request.method === "GET") {
+      return Response.json({
+        capture_id: "capture_one",
+        memo_markdown: "Private meeting notes",
+        version: 1,
+        updated_at: "2026-12-14T10:00:00Z",
+        state_version: "mmemo1:1:1797242400000000000",
+      });
+    }
+    const body = (await request.json()) as {
+      capture_id: string;
+      memo_markdown: string;
+    };
+    return Response.json({
+      capture_id: body.capture_id,
+      memo_markdown: body.memo_markdown,
+      version: 2,
+      updated_at: "2026-12-14T10:05:00Z",
+      state_version: "mmemo1:2:1797242700000000000",
+    });
+  }
+  if (
+    endpoint === "/api/agent/v1/meetings/transcript" ||
+    endpoint === "/api/agent/v1/meetings/transcript/edits"
+  ) {
+    return Response.json({
+      capture_id: "capture_one",
+      revision_version: 1,
+      updated_at: "2026-12-14T10:05:00Z",
+      base_offset_ms: 0,
+      has_edits: true,
+      state_version: "mtrans1:1:1797242700000000000",
+      segments: [
+        {
+          id: "seg_1",
+          source_segment_ids: ["seg_1"],
+          start_offset_ms: 0,
+          end_offset_ms: 4200,
+          speaker_id: "speaker_0",
+          speaker_name: "Alice Chen",
+          speaker_is_self: false,
+          text: "Corrected transcript line",
+          edited: true,
+        },
+      ],
+      speakers: [
+        {
+          speaker_id: "speaker_0",
+          fallback_label: "Speaker 1",
+          display_name: "Alice Chen",
+          is_self: false,
+          segment_count: 1,
+          updated_at: "2026-12-14T10:05:00Z",
+        },
+      ],
+      rendered_markdown: "**Alice Chen**: Corrected transcript line",
+    });
+  }
+  if (endpoint === "/api/agent/v1/meetings/speakers/set") {
+    const body = (await request.json()) as {
+      capture_id: string;
+      speaker_id: string;
+      display_name: string;
+    };
+    return Response.json({
+      capture_id: body.capture_id,
+      speaker: {
+        speaker_id: body.speaker_id,
+        fallback_label: "Speaker 1",
+        display_name: body.display_name,
+        is_self: false,
+        segment_count: 1,
+        updated_at: "2026-12-14T10:05:00Z",
+      },
+      state_version: `mspk1:${body.speaker_id}:0123456789abcdef`,
+    });
+  }
+  if (endpoint === "/api/agent/v1/meetings/speakers/delete") {
+    const body = (await request.json()) as {
+      capture_id: string;
+      speaker_id: string;
+    };
+    return Response.json({
+      capture_id: body.capture_id,
+      speaker_id: body.speaker_id,
+      deleted: true,
+    });
+  }
+  if (endpoint === "/api/agent/v1/meetings/hide") {
+    return Response.json({
+      status: "pending_confirmation",
+      approval_request_id: "dec_mtg_hide_1",
+      room_id: "room_one",
+      message_id: "msg_mtg_hide_1",
+      expires_at: "2026-12-14T10:15:00Z",
+      action_code: "meetings.hide",
+      action_summary: "Hide meeting capture_one from your Meetings view",
     });
   }
   const sawMock = await studioAlchemyWidgetsMockResponse(endpoint, request);

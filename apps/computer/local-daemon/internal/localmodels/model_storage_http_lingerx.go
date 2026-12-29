@@ -623,9 +623,10 @@ func (l *Library) TrashDeleteModel(ctx context.Context, modelID string, permanen
 		candidates := permanentFreedCandidates(row.Storage)
 		refusal, answered := l.Act(ctx, Action{Name: ActionRemove, Model: modelID}, time.Now().Add(trashDeleteActTimeout))
 		if !answered {
-			// Answer 504 immediately; refresh asynchronously so the model
-			// list converges without delaying the unconfirmed response.
-			go l.Refresh(context.Background())
+			// Answer 504 immediately; schedule a lifecycle-tracked async
+			// refresh so the model list converges without delaying the
+			// unconfirmed response or outliving Library.Close.
+			l.RefreshAsync()
 			return result, ErrDeleteOutcomeUnconfirmed
 		}
 		if refusal != nil {

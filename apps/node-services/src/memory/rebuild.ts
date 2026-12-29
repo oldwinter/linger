@@ -1,7 +1,5 @@
 import { teamHubFetch } from "./teamhub-transport.js";
-import fs from "node:fs/promises";
 import path from "node:path";
-import { isNodeError } from "@linger/service-kit";
 import { postTeamHubMemoryWikiRefresh } from "@linger/wire-contracts/teamhub-internal/client";
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
 
@@ -9,7 +7,11 @@ import type { MemoryChunkIndex } from "./chunk-index.js";
 import { loadAnotherMeSubjects } from "./collector.js";
 import { memoryDatabase } from "./database.js";
 import type { WikiIndex, WikiIndexCollection } from "./wiki-index.js";
-import { markMemoryChanged } from "./fs-utils.js";
+import {
+  markMemoryChanged,
+  moveSafeWithinRoot,
+  readSafeDirectoryEntries,
+} from "./fs-utils.js";
 import { agentMemoryRoot, agentWorkspaceRoot } from "./paths.js";
 import { queryRecordingCandidates } from "./recording-collector.js";
 import { writeMemoryLog } from "./run-telemetry.js";
@@ -146,17 +148,19 @@ export async function archiveMemorySubjectState(
     agentWorkspaceRoot(dataRoot, subjectKey),
     `memory.pre-rebuild-${now.toISOString().replace(/[:.]/gu, "-")}`,
   );
-  await move(agentMemoryRoot(dataRoot, subjectKey), archive);
+  await move(dataRoot, agentMemoryRoot(dataRoot, subjectKey), archive);
   await move(
+    dataRoot,
     path.join(agentWorkspaceRoot(dataRoot, subjectKey), "memory-state"),
     path.join(archive, ".state"),
   );
   const updates = path.join(dataRoot, "updates");
   const visit = async (directory: string, depth: number): Promise<void> => {
-    for (const entry of await entries(directory)) {
+    for (const entry of await entries(dataRoot, directory)) {
       const source = path.join(directory, entry.name);
       if (entry.name === subjectKey || entry.name === `${subjectKey}.json`) {
         await move(
+          dataRoot,
           source,
           path.join(archive, ".updates", path.relative(updates, source)),
         );
@@ -173,20 +177,17 @@ export async function archiveMemorySubjectState(
   return archive;
 }
 
-async function entries(directory: string) {
-  try {
-    return await fs.readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if (isNodeError(error, "ENOENT")) return [];
-    throw error;
-  }
+async function entries(dataRoot: string, directory: string) {
+  const listing = await readSafeDirectoryEntries(dataRoot, directory);
+  return listing?.entries ?? [];
 }
 
-async function move(source: string, target: string): Promise<void> {
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  try {
-    await fs.rename(source, target);
-  } catch (error) {
-    if (!isNodeError(error, "ENOENT")) throw error;
-  }
+async function move(
+  dataRoot: string,
+  source: string,
+  target: string,
+): Promise<void> {
+  await moveSafeWithinRoot(source, target, dataRoot, {
+    ignoreMissingSource: true,
+  });
 }

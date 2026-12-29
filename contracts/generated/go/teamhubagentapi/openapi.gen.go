@@ -1112,6 +1112,63 @@ func (e AgentKnowledgeSearchRequestScope) Valid() bool {
 	}
 }
 
+// Defines values for AgentLibraryGalleryAuthorKind.
+const (
+	AgentLibraryGalleryAuthorKindAgent AgentLibraryGalleryAuthorKind = "agent"
+	AgentLibraryGalleryAuthorKindHuman AgentLibraryGalleryAuthorKind = "human"
+)
+
+// Valid indicates whether the value is a known member of the AgentLibraryGalleryAuthorKind enum.
+func (e AgentLibraryGalleryAuthorKind) Valid() bool {
+	switch e {
+	case AgentLibraryGalleryAuthorKindAgent:
+		return true
+	case AgentLibraryGalleryAuthorKindHuman:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLibraryGalleryItemOrigin.
+const (
+	AgentLibraryGalleryItemOriginGenerated AgentLibraryGalleryItemOrigin = "generated"
+	AgentLibraryGalleryItemOriginUploaded  AgentLibraryGalleryItemOrigin = "uploaded"
+)
+
+// Valid indicates whether the value is a known member of the AgentLibraryGalleryItemOrigin enum.
+func (e AgentLibraryGalleryItemOrigin) Valid() bool {
+	switch e {
+	case AgentLibraryGalleryItemOriginGenerated:
+		return true
+	case AgentLibraryGalleryItemOriginUploaded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentLibraryGalleryOriginFilter.
+const (
+	AgentLibraryGalleryOriginFilterAll       AgentLibraryGalleryOriginFilter = "all"
+	AgentLibraryGalleryOriginFilterGenerated AgentLibraryGalleryOriginFilter = "generated"
+	AgentLibraryGalleryOriginFilterUploaded  AgentLibraryGalleryOriginFilter = "uploaded"
+)
+
+// Valid indicates whether the value is a known member of the AgentLibraryGalleryOriginFilter enum.
+func (e AgentLibraryGalleryOriginFilter) Valid() bool {
+	switch e {
+	case AgentLibraryGalleryOriginFilterAll:
+		return true
+	case AgentLibraryGalleryOriginFilterGenerated:
+		return true
+	case AgentLibraryGalleryOriginFilterUploaded:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentLocalArenaPersonaInputPresetId.
 const (
 	AgentLocalArenaPresetCostController     AgentLocalArenaPersonaInputPresetId = "cost_controller"
@@ -1241,6 +1298,33 @@ func (e AgentMcpTransport) Valid() bool {
 	case AgentMcpTransportStdio:
 		return true
 	case AgentMcpTransportStreamableHttp:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentMeetingTranscriptEditOperation.
+const (
+	AgentMeetingTranscriptEditOperationAssignSegmentSpeaker AgentMeetingTranscriptEditOperation = "assign_segment_speaker"
+	AgentMeetingTranscriptEditOperationEditText             AgentMeetingTranscriptEditOperation = "edit_text"
+	AgentMeetingTranscriptEditOperationMergeSegments        AgentMeetingTranscriptEditOperation = "merge_segments"
+	AgentMeetingTranscriptEditOperationResetToOriginal      AgentMeetingTranscriptEditOperation = "reset_to_original"
+	AgentMeetingTranscriptEditOperationSplitSegment         AgentMeetingTranscriptEditOperation = "split_segment"
+)
+
+// Valid indicates whether the value is a known member of the AgentMeetingTranscriptEditOperation enum.
+func (e AgentMeetingTranscriptEditOperation) Valid() bool {
+	switch e {
+	case AgentMeetingTranscriptEditOperationAssignSegmentSpeaker:
+		return true
+	case AgentMeetingTranscriptEditOperationEditText:
+		return true
+	case AgentMeetingTranscriptEditOperationMergeSegments:
+		return true
+	case AgentMeetingTranscriptEditOperationResetToOriginal:
+		return true
+	case AgentMeetingTranscriptEditOperationSplitSegment:
 		return true
 	default:
 		return false
@@ -4897,6 +4981,7 @@ func (e JuryVoteStance) Valid() bool {
 
 // Defines values for LocalRuntimeType.
 const (
+	LocalRuntimeTypeAcp         LocalRuntimeType = "acp"
 	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
@@ -4911,6 +4996,8 @@ const (
 // Valid indicates whether the value is a known member of the LocalRuntimeType enum.
 func (e LocalRuntimeType) Valid() bool {
 	switch e {
+	case LocalRuntimeTypeAcp:
+		return true
 	case LocalRuntimeTypeAntigravity:
 		return true
 	case LocalRuntimeTypeClaude:
@@ -8763,6 +8850,169 @@ type AgentKnowledgeSearchRequest struct {
 // AgentKnowledgeSearchRequestScope Return only one list with the whole result size, summaries (Wiki pages and Daily/Weekly reports) or originals (conversations, recordings, mail, documents, notes, the Profile). Omit to get both.
 type AgentKnowledgeSearchRequestScope string
 
+// AgentLibraryGalleryAuthor defines model for AgentLibraryGalleryAuthor.
+type AgentLibraryGalleryAuthor struct {
+	DisplayName string `json:"display_name"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Kind Kind of actor that authored the source message for a gallery image.
+	Kind AgentLibraryGalleryAuthorKind `json:"kind"`
+}
+
+// AgentLibraryGalleryAuthorKind Kind of actor that authored the source message for a gallery image.
+type AgentLibraryGalleryAuthorKind string
+
+// AgentLibraryGalleryClearRequest defines model for AgentLibraryGalleryClearRequest.
+type AgentLibraryGalleryClearRequest struct {
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without creating a confirmation card or hiding images.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan; fails closed with HTTP 409 version_conflict before creating a confirmation card.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+
+	// Origin Origin filter for Library Image Gallery queries and clear operations.
+	Origin    *AgentLibraryGalleryOriginFilter `json:"origin,omitempty"`
+	Rationale *string                          `json:"rationale,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+}
+
+// AgentLibraryGalleryClearResponse defines model for AgentLibraryGalleryClearResponse.
+type AgentLibraryGalleryClearResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryGalleryHideRequest defines model for AgentLibraryGalleryHideRequest.
+type AgentLibraryGalleryHideRequest struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id `json:"document_version_id"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without hiding the image.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentLibraryGalleryHideResponse defines model for AgentLibraryGalleryHideResponse.
+type AgentLibraryGalleryHideResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryGalleryHideResult defines model for AgentLibraryGalleryHideResult.
+type AgentLibraryGalleryHideResult struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id   `json:"document_version_id"`
+	Hidden            bool `json:"hidden"`
+}
+
+// AgentLibraryGalleryItem Sanitized Library Image Gallery raster item metadata scoped to the calling AnotherMe's bound Human owner. Never exposes account_id, host filesystem paths, credentials, or signed download URLs.
+type AgentLibraryGalleryItem struct {
+	Author AgentLibraryGalleryAuthor `json:"author"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId Id `json:"document_id"`
+
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id     `json:"document_version_id"`
+	Filename          string `json:"filename"`
+	ImageHeight       *int   `json:"image_height,omitempty"`
+	ImageWidth        *int   `json:"image_width,omitempty"`
+	MediaType         string `json:"media_type"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId Id `json:"message_id"`
+
+	// Origin Whether a gallery image originated from an Agent or a Human upload.
+	Origin AgentLibraryGalleryItemOrigin `json:"origin"`
+
+	// ParentRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentRoomId *Id `json:"parent_room_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId    Id     `json:"room_id"`
+	RoomName  string `json:"room_name"`
+	Sha256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// AgentLibraryGalleryItemOrigin Whether a gallery image originated from an Agent or a Human upload.
+type AgentLibraryGalleryItemOrigin string
+
+// AgentLibraryGalleryListResponse defines model for AgentLibraryGalleryListResponse.
+type AgentLibraryGalleryListResponse struct {
+	HasMore     bool                             `json:"has_more"`
+	HiddenCount int                              `json:"hidden_count"`
+	Items       []AgentLibraryGalleryItem        `json:"items"`
+	NextCursor  *string                          `json:"next_cursor,omitempty"`
+	Rooms       []AgentLibraryGalleryRoomSummary `json:"rooms"`
+	TotalCount  int                              `json:"total_count"`
+}
+
+// AgentLibraryGalleryOriginFilter Origin filter for Library Image Gallery queries and clear operations.
+type AgentLibraryGalleryOriginFilter string
+
+// AgentLibraryGalleryRestoreAllRequest defines model for AgentLibraryGalleryRestoreAllRequest.
+type AgentLibraryGalleryRestoreAllRequest struct {
+	// DryRun When true, authorizes and returns a canonical dry-run plan without restoring hidden images.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentLibraryGalleryRestoreAllResponse defines model for AgentLibraryGalleryRestoreAllResponse.
+type AgentLibraryGalleryRestoreAllResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryGalleryRestoreAllResult defines model for AgentLibraryGalleryRestoreAllResult.
+type AgentLibraryGalleryRestoreAllResult struct {
+	RestoredCount int `json:"restored_count"`
+}
+
+// AgentLibraryGalleryRestoreRequest defines model for AgentLibraryGalleryRestoreRequest.
+type AgentLibraryGalleryRestoreRequest struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id `json:"document_version_id"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without restoring the image.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentLibraryGalleryRestoreResponse defines model for AgentLibraryGalleryRestoreResponse.
+type AgentLibraryGalleryRestoreResponse struct {
+	union json.RawMessage
+}
+
+// AgentLibraryGalleryRestoreResult defines model for AgentLibraryGalleryRestoreResult.
+type AgentLibraryGalleryRestoreResult struct {
+	// DocumentVersionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentVersionId Id   `json:"document_version_id"`
+	Restored          bool `json:"restored"`
+}
+
+// AgentLibraryGalleryRoomSummary defines model for AgentLibraryGalleryRoomSummary.
+type AgentLibraryGalleryRoomSummary struct {
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id     `json:"id"`
+	ImageCount int    `json:"image_count"`
+	Name       string `json:"name"`
+}
+
 // AgentListAgentAvatarsRequest Lists all active Sponsor-owned Agents (Another Me and General) with their avatars and primary colors.
 type AgentListAgentAvatarsRequest = map[string]interface{}
 
@@ -9088,6 +9338,25 @@ type AgentMcpServerScope string
 // AgentMcpTransport Transport protocol for an external Agent MCP server.
 type AgentMcpTransport string
 
+// AgentMeetingHideRequest defines model for AgentMeetingHideRequest.
+type AgentMeetingHideRequest struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId Id `json:"capture_id"`
+
+	// DryRun When true, runs full preflight authorization and returns a canonical dry-run plan without opening a confirmation card.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior dry-run plan (mhide1:...).
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	Rationale            *string `json:"rationale,omitempty"`
+}
+
+// AgentMeetingHideResponse defines model for AgentMeetingHideResponse.
+type AgentMeetingHideResponse struct {
+	union json.RawMessage
+}
+
 // AgentMeetingListRequest defines model for AgentMeetingListRequest.
 type AgentMeetingListRequest struct {
 	Cursor *string `json:"cursor,omitempty"`
@@ -9100,9 +9369,141 @@ type AgentMeetingListResponse struct {
 	NextCursor *string               `json:"next_cursor,omitempty"`
 }
 
+// AgentMeetingMemo defines model for AgentMeetingMemo.
+type AgentMeetingMemo struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId Id `json:"capture_id"`
+
+	// MemoMarkdown Owner-private Markdown memo for this meeting capture.
+	MemoMarkdown string `json:"memo_markdown"`
+
+	// StateVersion Deterministic state version token (mmemo1:...) to pass via expected_state_version on updates.
+	StateVersion string `json:"state_version"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+
+	// Version Monotonic optimistic-locking version (0 when no memo has been saved yet).
+	Version int `json:"version"`
+}
+
+// AgentMeetingMemoSetRequest defines model for AgentMeetingMemoSetRequest.
+type AgentMeetingMemoSetRequest struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId Id `json:"capture_id"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without modifying the memo.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior memo read or dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	MemoMarkdown         string  `json:"memo_markdown"`
+	OperationId          *string `json:"operation_id,omitempty"`
+}
+
+// AgentMeetingMemoSetResponse defines model for AgentMeetingMemoSetResponse.
+type AgentMeetingMemoSetResponse struct {
+	union json.RawMessage
+}
+
+// AgentMeetingOriginalTranscriptSegment defines model for AgentMeetingOriginalTranscriptSegment.
+type AgentMeetingOriginalTranscriptSegment struct {
+	EndOffsetMs   int64   `json:"end_offset_ms"`
+	Id            string  `json:"id"`
+	SpeakerId     *string `json:"speaker_id,omitempty"`
+	StartOffsetMs int64   `json:"start_offset_ms"`
+	Text          string  `json:"text"`
+}
+
 // AgentMeetingRegenerateRequest defines model for AgentMeetingRegenerateRequest.
 type AgentMeetingRegenerateRequest struct {
 	CaptureId string `json:"capture_id"`
+}
+
+// AgentMeetingSelfSpeakerProfile defines model for AgentMeetingSelfSpeakerProfile.
+type AgentMeetingSelfSpeakerProfile struct {
+	DefaultSpeakerId *string `json:"default_speaker_id,omitempty"`
+	DisplayName      *string `json:"display_name,omitempty"`
+	WikiContactId    *string `json:"wiki_contact_id,omitempty"`
+}
+
+// AgentMeetingSpeakerBinding defines model for AgentMeetingSpeakerBinding.
+type AgentMeetingSpeakerBinding struct {
+	// ContactDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContactDocumentId *Id    `json:"contact_document_id,omitempty"`
+	DisplayName       string `json:"display_name"`
+	FallbackLabel     string `json:"fallback_label"`
+	IsSelf            bool   `json:"is_self"`
+	SegmentCount      int    `json:"segment_count"`
+	SpeakerId         string `json:"speaker_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt     *Timestamp `json:"updated_at,omitempty"`
+	WikiContactId *string    `json:"wiki_contact_id,omitempty"`
+}
+
+// AgentMeetingSpeakerDeleteRequest defines model for AgentMeetingSpeakerDeleteRequest.
+type AgentMeetingSpeakerDeleteRequest struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId Id `json:"capture_id"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without removing the speaker binding.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token for this speaker binding (mspk1:...).
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+	SpeakerId            string  `json:"speaker_id"`
+}
+
+// AgentMeetingSpeakerDeleteResponse defines model for AgentMeetingSpeakerDeleteResponse.
+type AgentMeetingSpeakerDeleteResponse struct {
+	union json.RawMessage
+}
+
+// AgentMeetingSpeakerDeleteResult defines model for AgentMeetingSpeakerDeleteResult.
+type AgentMeetingSpeakerDeleteResult struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId Id     `json:"capture_id"`
+	Deleted   bool   `json:"deleted"`
+	SpeakerId string `json:"speaker_id"`
+}
+
+// AgentMeetingSpeakerSetRequest defines model for AgentMeetingSpeakerSetRequest.
+type AgentMeetingSpeakerSetRequest struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId Id `json:"capture_id"`
+
+	// ContactDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContactDocumentId *Id    `json:"contact_document_id,omitempty"`
+	DisplayName       string `json:"display_name"`
+
+	// DryRun When true, authorizes and returns a canonical dry-run plan without modifying the speaker binding.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token for this speaker binding (mspk1:...).
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	IsSelf               *bool   `json:"is_self,omitempty"`
+	OperationId          *string `json:"operation_id,omitempty"`
+
+	// SaveAsSelfProfile When is_self is true (defaults to true), also persists this binding to the actor's self_speaker_profile.
+	SaveAsSelfProfile *bool   `json:"save_as_self_profile,omitempty"`
+	SpeakerId         string  `json:"speaker_id"`
+	WikiContactId     *string `json:"wiki_contact_id,omitempty"`
+}
+
+// AgentMeetingSpeakerSetResponse defines model for AgentMeetingSpeakerSetResponse.
+type AgentMeetingSpeakerSetResponse struct {
+	union json.RawMessage
+}
+
+// AgentMeetingSpeakerSetResult defines model for AgentMeetingSpeakerSetResult.
+type AgentMeetingSpeakerSetResult struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId          Id                              `json:"capture_id"`
+	SelfSpeakerProfile *AgentMeetingSelfSpeakerProfile `json:"self_speaker_profile,omitempty"`
+	Speaker            AgentMeetingSpeakerBinding      `json:"speaker"`
+	StateVersion       string                          `json:"state_version"`
 }
 
 // AgentMeetingSummary defines model for AgentMeetingSummary.
@@ -9114,6 +9515,79 @@ type AgentMeetingSummary struct {
 	SummaryReady  bool                 `json:"summary_ready"`
 	SummaryStatus MeetingSummaryStatus `json:"summary_status"`
 	Title         string               `json:"title"`
+}
+
+// AgentMeetingTranscriptEditOperation Atomic non-destructive transcript edit operation.
+type AgentMeetingTranscriptEditOperation string
+
+// AgentMeetingTranscriptEditRequest defines model for AgentMeetingTranscriptEditRequest.
+type AgentMeetingTranscriptEditRequest struct {
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId Id `json:"capture_id"`
+
+	// DryRun When true, authorizes and previews the edit plan without mutating the transcript revision.
+	DryRun *bool `json:"dry_run,omitempty"`
+
+	// ExpectedStateVersion Optimistic-concurrency state version token from a prior transcript read or dry-run plan.
+	ExpectedStateVersion *string `json:"expected_state_version,omitempty"`
+	FirstSpeakerId       *string `json:"first_speaker_id,omitempty"`
+	FirstText            *string `json:"first_text,omitempty"`
+
+	// Operation Atomic non-destructive transcript edit operation.
+	Operation       AgentMeetingTranscriptEditOperation `json:"operation"`
+	OperationId     *string                             `json:"operation_id,omitempty"`
+	SecondSpeakerId *string                             `json:"second_speaker_id,omitempty"`
+	SecondText      *string                             `json:"second_text,omitempty"`
+	SegmentId       *string                             `json:"segment_id,omitempty"`
+	SegmentIds      *[]string                           `json:"segment_ids,omitempty"`
+	SpeakerId       *string                             `json:"speaker_id,omitempty"`
+	SplitOffsetMs   *int64                              `json:"split_offset_ms,omitempty"`
+	Text            *string                             `json:"text,omitempty"`
+}
+
+// AgentMeetingTranscriptEditResponse defines model for AgentMeetingTranscriptEditResponse.
+type AgentMeetingTranscriptEditResponse struct {
+	union json.RawMessage
+}
+
+// AgentMeetingTranscriptSegment defines model for AgentMeetingTranscriptSegment.
+type AgentMeetingTranscriptSegment struct {
+	// ContactDocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContactDocumentId *Id       `json:"contact_document_id,omitempty"`
+	Edited            bool      `json:"edited"`
+	EndOffsetMs       int64     `json:"end_offset_ms"`
+	Id                string    `json:"id"`
+	MergedFromIds     *[]string `json:"merged_from_ids,omitempty"`
+	SourceSegmentIds  []string  `json:"source_segment_ids"`
+	SpeakerId         *string   `json:"speaker_id,omitempty"`
+	SpeakerIsSelf     bool      `json:"speaker_is_self"`
+	SpeakerName       *string   `json:"speaker_name,omitempty"`
+	SplitFromId       *string   `json:"split_from_id,omitempty"`
+	StartOffsetMs     int64     `json:"start_offset_ms"`
+	Text              string    `json:"text"`
+	WikiContactId     *string   `json:"wiki_contact_id,omitempty"`
+}
+
+// AgentMeetingTranscriptWorkspace defines model for AgentMeetingTranscriptWorkspace.
+type AgentMeetingTranscriptWorkspace struct {
+	BaseOffsetMs int64 `json:"base_offset_ms"`
+
+	// CaptureId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CaptureId          Id                                       `json:"capture_id"`
+	HasEdits           bool                                     `json:"has_edits"`
+	OriginalMarkdown   *string                                  `json:"original_markdown,omitempty"`
+	OriginalSegments   *[]AgentMeetingOriginalTranscriptSegment `json:"original_segments,omitempty"`
+	RenderedMarkdown   string                                   `json:"rendered_markdown"`
+	RevisionVersion    int                                      `json:"revision_version"`
+	Segments           []AgentMeetingTranscriptSegment          `json:"segments"`
+	SelfSpeakerProfile *AgentMeetingSelfSpeakerProfile          `json:"self_speaker_profile,omitempty"`
+	Speakers           []AgentMeetingSpeakerBinding             `json:"speakers"`
+
+	// StateVersion Deterministic state version token (mtrans1:...) to pass via expected_state_version on transcript edits.
+	StateVersion string `json:"state_version"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
 }
 
 // AgentMessageCommitMultipart defines model for AgentMessageCommitMultipart.
@@ -15685,6 +16159,16 @@ type GetAgentNeedsYouInboxParams struct {
 	Limit          *int  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// ListAgentLibraryGalleryParams defines parameters for ListAgentLibraryGallery.
+type ListAgentLibraryGalleryParams struct {
+	Origin     *AgentLibraryGalleryOriginFilter `form:"origin,omitempty" json:"origin,omitempty"`
+	RoomId     *Id                              `form:"room_id,omitempty" json:"room_id,omitempty"`
+	Q          *string                          `form:"q,omitempty" json:"q,omitempty"`
+	HiddenOnly *bool                            `form:"hidden_only,omitempty" json:"hidden_only,omitempty"`
+	Cursor     *string                          `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit      *int                             `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // GetAgentCliLookAroundConfigParams defines parameters for GetAgentCliLookAroundConfig.
 type GetAgentCliLookAroundConfigParams struct {
 	// AgentId Optional active General Agent actor ID owned by the same Sponsor (requires Sponsor active in caller's Room).
@@ -15713,6 +16197,17 @@ type ListAgentCliLookAroundSuggestionsParams struct {
 
 // ListAgentCliLookAroundSuggestionsParamsStatus defines parameters for ListAgentCliLookAroundSuggestions.
 type ListAgentCliLookAroundSuggestionsParamsStatus string
+
+// GetAgentMeetingMemoParams defines parameters for GetAgentMeetingMemo.
+type GetAgentMeetingMemoParams struct {
+	CaptureId Id `form:"capture_id" json:"capture_id"`
+}
+
+// GetAgentMeetingTranscriptParams defines parameters for GetAgentMeetingTranscript.
+type GetAgentMeetingTranscriptParams struct {
+	CaptureId       Id    `form:"capture_id" json:"capture_id"`
+	IncludeOriginal *bool `form:"include_original,omitempty" json:"include_original,omitempty"`
+}
 
 // ListAgentModelsParams defines parameters for ListAgentModels.
 type ListAgentModelsParams struct {
@@ -16000,6 +16495,18 @@ type ReadAgentKnowledgeJSONRequestBody = AgentKnowledgeReadRequest
 // SearchAgentKnowledgeJSONRequestBody defines body for SearchAgentKnowledge for application/json ContentType.
 type SearchAgentKnowledgeJSONRequestBody = AgentKnowledgeSearchRequest
 
+// ClearAgentLibraryGalleryJSONRequestBody defines body for ClearAgentLibraryGallery for application/json ContentType.
+type ClearAgentLibraryGalleryJSONRequestBody = AgentLibraryGalleryClearRequest
+
+// HideAgentLibraryGalleryItemJSONRequestBody defines body for HideAgentLibraryGalleryItem for application/json ContentType.
+type HideAgentLibraryGalleryItemJSONRequestBody = AgentLibraryGalleryHideRequest
+
+// RestoreAgentLibraryGalleryItemJSONRequestBody defines body for RestoreAgentLibraryGalleryItem for application/json ContentType.
+type RestoreAgentLibraryGalleryItemJSONRequestBody = AgentLibraryGalleryRestoreRequest
+
+// RestoreAllAgentLibraryGalleryItemsJSONRequestBody defines body for RestoreAllAgentLibraryGalleryItems for application/json ContentType.
+type RestoreAllAgentLibraryGalleryItemsJSONRequestBody = AgentLibraryGalleryRestoreAllRequest
+
 // RunAgentLocalArenaDebateJSONRequestBody defines body for RunAgentLocalArenaDebate for application/json ContentType.
 type RunAgentLocalArenaDebateJSONRequestBody = AgentLocalArenaDebateRequest
 
@@ -16009,11 +16516,26 @@ type UpdateAgentCliLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdate
 // CreateAgentCliLookAroundSuggestionJSONRequestBody defines body for CreateAgentCliLookAroundSuggestion for application/json ContentType.
 type CreateAgentCliLookAroundSuggestionJSONRequestBody = AgentLookAroundSuggestionCreateRequest
 
+// HideAgentMeetingJSONRequestBody defines body for HideAgentMeeting for application/json ContentType.
+type HideAgentMeetingJSONRequestBody = AgentMeetingHideRequest
+
 // ListAgentMeetingsJSONRequestBody defines body for ListAgentMeetings for application/json ContentType.
 type ListAgentMeetingsJSONRequestBody = AgentMeetingListRequest
 
+// PutAgentMeetingMemoJSONRequestBody defines body for PutAgentMeetingMemo for application/json ContentType.
+type PutAgentMeetingMemoJSONRequestBody = AgentMeetingMemoSetRequest
+
 // RegenerateAgentMeetingSummaryJSONRequestBody defines body for RegenerateAgentMeetingSummary for application/json ContentType.
 type RegenerateAgentMeetingSummaryJSONRequestBody = AgentMeetingRegenerateRequest
+
+// DeleteAgentMeetingSpeakerJSONRequestBody defines body for DeleteAgentMeetingSpeaker for application/json ContentType.
+type DeleteAgentMeetingSpeakerJSONRequestBody = AgentMeetingSpeakerDeleteRequest
+
+// UpsertAgentMeetingSpeakerJSONRequestBody defines body for UpsertAgentMeetingSpeaker for application/json ContentType.
+type UpsertAgentMeetingSpeakerJSONRequestBody = AgentMeetingSpeakerSetRequest
+
+// ApplyAgentMeetingTranscriptEditJSONRequestBody defines body for ApplyAgentMeetingTranscriptEdit for application/json ContentType.
+type ApplyAgentMeetingTranscriptEditJSONRequestBody = AgentMeetingTranscriptEditRequest
 
 // ForgetAgentMemoryJSONRequestBody defines body for ForgetAgentMemory for application/json ContentType.
 type ForgetAgentMemoryJSONRequestBody = ForgetMemoryRequest
@@ -16779,6 +17301,564 @@ func (t AgentExecuteAppToolResponse) MarshalJSON() ([]byte, error) {
 }
 
 func (t *AgentExecuteAppToolResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentLibraryGalleryClearResponse as a AgentCliPendingConfirmationResponse
+func (t AgentLibraryGalleryClearResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentLibraryGalleryClearResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentLibraryGalleryClearResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentLibraryGalleryClearResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentLibraryGalleryClearResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryGalleryClearResponse as a AgentDryRunPlan
+func (t AgentLibraryGalleryClearResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryGalleryClearResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryClearResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryGalleryClearResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryClearResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryGalleryClearResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryGalleryClearResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryGalleryHideResult returns the union data inside the AgentLibraryGalleryHideResponse as a AgentLibraryGalleryHideResult
+func (t AgentLibraryGalleryHideResponse) AsAgentLibraryGalleryHideResult() (AgentLibraryGalleryHideResult, error) {
+	var body AgentLibraryGalleryHideResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryGalleryHideResult overwrites any union data inside the AgentLibraryGalleryHideResponse as the provided AgentLibraryGalleryHideResult
+func (t *AgentLibraryGalleryHideResponse) FromAgentLibraryGalleryHideResult(v AgentLibraryGalleryHideResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryGalleryHideResult performs a merge with any union data inside the AgentLibraryGalleryHideResponse, using the provided AgentLibraryGalleryHideResult
+func (t *AgentLibraryGalleryHideResponse) MergeAgentLibraryGalleryHideResult(v AgentLibraryGalleryHideResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryGalleryHideResponse as a AgentDryRunPlan
+func (t AgentLibraryGalleryHideResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryGalleryHideResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryHideResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryGalleryHideResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryHideResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryGalleryHideResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryGalleryHideResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryGalleryRestoreAllResult returns the union data inside the AgentLibraryGalleryRestoreAllResponse as a AgentLibraryGalleryRestoreAllResult
+func (t AgentLibraryGalleryRestoreAllResponse) AsAgentLibraryGalleryRestoreAllResult() (AgentLibraryGalleryRestoreAllResult, error) {
+	var body AgentLibraryGalleryRestoreAllResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryGalleryRestoreAllResult overwrites any union data inside the AgentLibraryGalleryRestoreAllResponse as the provided AgentLibraryGalleryRestoreAllResult
+func (t *AgentLibraryGalleryRestoreAllResponse) FromAgentLibraryGalleryRestoreAllResult(v AgentLibraryGalleryRestoreAllResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryGalleryRestoreAllResult performs a merge with any union data inside the AgentLibraryGalleryRestoreAllResponse, using the provided AgentLibraryGalleryRestoreAllResult
+func (t *AgentLibraryGalleryRestoreAllResponse) MergeAgentLibraryGalleryRestoreAllResult(v AgentLibraryGalleryRestoreAllResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryGalleryRestoreAllResponse as a AgentDryRunPlan
+func (t AgentLibraryGalleryRestoreAllResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryGalleryRestoreAllResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryRestoreAllResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryGalleryRestoreAllResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryRestoreAllResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryGalleryRestoreAllResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryGalleryRestoreAllResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentLibraryGalleryRestoreResult returns the union data inside the AgentLibraryGalleryRestoreResponse as a AgentLibraryGalleryRestoreResult
+func (t AgentLibraryGalleryRestoreResponse) AsAgentLibraryGalleryRestoreResult() (AgentLibraryGalleryRestoreResult, error) {
+	var body AgentLibraryGalleryRestoreResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentLibraryGalleryRestoreResult overwrites any union data inside the AgentLibraryGalleryRestoreResponse as the provided AgentLibraryGalleryRestoreResult
+func (t *AgentLibraryGalleryRestoreResponse) FromAgentLibraryGalleryRestoreResult(v AgentLibraryGalleryRestoreResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentLibraryGalleryRestoreResult performs a merge with any union data inside the AgentLibraryGalleryRestoreResponse, using the provided AgentLibraryGalleryRestoreResult
+func (t *AgentLibraryGalleryRestoreResponse) MergeAgentLibraryGalleryRestoreResult(v AgentLibraryGalleryRestoreResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentLibraryGalleryRestoreResponse as a AgentDryRunPlan
+func (t AgentLibraryGalleryRestoreResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentLibraryGalleryRestoreResponse as the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryRestoreResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentLibraryGalleryRestoreResponse, using the provided AgentDryRunPlan
+func (t *AgentLibraryGalleryRestoreResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentLibraryGalleryRestoreResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentLibraryGalleryRestoreResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentMeetingHideResponse as a AgentCliPendingConfirmationResponse
+func (t AgentMeetingHideResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
+	var body AgentCliPendingConfirmationResponse
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentMeetingHideResponse as the provided AgentCliPendingConfirmationResponse
+func (t *AgentMeetingHideResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentMeetingHideResponse, using the provided AgentCliPendingConfirmationResponse
+func (t *AgentMeetingHideResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentMeetingHideResponse as a AgentDryRunPlan
+func (t AgentMeetingHideResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentMeetingHideResponse as the provided AgentDryRunPlan
+func (t *AgentMeetingHideResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentMeetingHideResponse, using the provided AgentDryRunPlan
+func (t *AgentMeetingHideResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentMeetingHideResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentMeetingHideResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentMeetingMemo returns the union data inside the AgentMeetingMemoSetResponse as a AgentMeetingMemo
+func (t AgentMeetingMemoSetResponse) AsAgentMeetingMemo() (AgentMeetingMemo, error) {
+	var body AgentMeetingMemo
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentMeetingMemo overwrites any union data inside the AgentMeetingMemoSetResponse as the provided AgentMeetingMemo
+func (t *AgentMeetingMemoSetResponse) FromAgentMeetingMemo(v AgentMeetingMemo) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentMeetingMemo performs a merge with any union data inside the AgentMeetingMemoSetResponse, using the provided AgentMeetingMemo
+func (t *AgentMeetingMemoSetResponse) MergeAgentMeetingMemo(v AgentMeetingMemo) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentMeetingMemoSetResponse as a AgentDryRunPlan
+func (t AgentMeetingMemoSetResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentMeetingMemoSetResponse as the provided AgentDryRunPlan
+func (t *AgentMeetingMemoSetResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentMeetingMemoSetResponse, using the provided AgentDryRunPlan
+func (t *AgentMeetingMemoSetResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentMeetingMemoSetResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentMeetingMemoSetResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentMeetingSpeakerDeleteResult returns the union data inside the AgentMeetingSpeakerDeleteResponse as a AgentMeetingSpeakerDeleteResult
+func (t AgentMeetingSpeakerDeleteResponse) AsAgentMeetingSpeakerDeleteResult() (AgentMeetingSpeakerDeleteResult, error) {
+	var body AgentMeetingSpeakerDeleteResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentMeetingSpeakerDeleteResult overwrites any union data inside the AgentMeetingSpeakerDeleteResponse as the provided AgentMeetingSpeakerDeleteResult
+func (t *AgentMeetingSpeakerDeleteResponse) FromAgentMeetingSpeakerDeleteResult(v AgentMeetingSpeakerDeleteResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentMeetingSpeakerDeleteResult performs a merge with any union data inside the AgentMeetingSpeakerDeleteResponse, using the provided AgentMeetingSpeakerDeleteResult
+func (t *AgentMeetingSpeakerDeleteResponse) MergeAgentMeetingSpeakerDeleteResult(v AgentMeetingSpeakerDeleteResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentMeetingSpeakerDeleteResponse as a AgentDryRunPlan
+func (t AgentMeetingSpeakerDeleteResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentMeetingSpeakerDeleteResponse as the provided AgentDryRunPlan
+func (t *AgentMeetingSpeakerDeleteResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentMeetingSpeakerDeleteResponse, using the provided AgentDryRunPlan
+func (t *AgentMeetingSpeakerDeleteResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentMeetingSpeakerDeleteResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentMeetingSpeakerDeleteResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentMeetingSpeakerSetResult returns the union data inside the AgentMeetingSpeakerSetResponse as a AgentMeetingSpeakerSetResult
+func (t AgentMeetingSpeakerSetResponse) AsAgentMeetingSpeakerSetResult() (AgentMeetingSpeakerSetResult, error) {
+	var body AgentMeetingSpeakerSetResult
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentMeetingSpeakerSetResult overwrites any union data inside the AgentMeetingSpeakerSetResponse as the provided AgentMeetingSpeakerSetResult
+func (t *AgentMeetingSpeakerSetResponse) FromAgentMeetingSpeakerSetResult(v AgentMeetingSpeakerSetResult) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentMeetingSpeakerSetResult performs a merge with any union data inside the AgentMeetingSpeakerSetResponse, using the provided AgentMeetingSpeakerSetResult
+func (t *AgentMeetingSpeakerSetResponse) MergeAgentMeetingSpeakerSetResult(v AgentMeetingSpeakerSetResult) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentMeetingSpeakerSetResponse as a AgentDryRunPlan
+func (t AgentMeetingSpeakerSetResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentMeetingSpeakerSetResponse as the provided AgentDryRunPlan
+func (t *AgentMeetingSpeakerSetResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentMeetingSpeakerSetResponse, using the provided AgentDryRunPlan
+func (t *AgentMeetingSpeakerSetResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentMeetingSpeakerSetResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentMeetingSpeakerSetResponse) UnmarshalJSON(b []byte) error {
+	err := t.union.UnmarshalJSON(b)
+	return err
+}
+
+// AsAgentMeetingTranscriptWorkspace returns the union data inside the AgentMeetingTranscriptEditResponse as a AgentMeetingTranscriptWorkspace
+func (t AgentMeetingTranscriptEditResponse) AsAgentMeetingTranscriptWorkspace() (AgentMeetingTranscriptWorkspace, error) {
+	var body AgentMeetingTranscriptWorkspace
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentMeetingTranscriptWorkspace overwrites any union data inside the AgentMeetingTranscriptEditResponse as the provided AgentMeetingTranscriptWorkspace
+func (t *AgentMeetingTranscriptEditResponse) FromAgentMeetingTranscriptWorkspace(v AgentMeetingTranscriptWorkspace) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentMeetingTranscriptWorkspace performs a merge with any union data inside the AgentMeetingTranscriptEditResponse, using the provided AgentMeetingTranscriptWorkspace
+func (t *AgentMeetingTranscriptEditResponse) MergeAgentMeetingTranscriptWorkspace(v AgentMeetingTranscriptWorkspace) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentDryRunPlan returns the union data inside the AgentMeetingTranscriptEditResponse as a AgentDryRunPlan
+func (t AgentMeetingTranscriptEditResponse) AsAgentDryRunPlan() (AgentDryRunPlan, error) {
+	var body AgentDryRunPlan
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentDryRunPlan overwrites any union data inside the AgentMeetingTranscriptEditResponse as the provided AgentDryRunPlan
+func (t *AgentMeetingTranscriptEditResponse) FromAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentDryRunPlan performs a merge with any union data inside the AgentMeetingTranscriptEditResponse, using the provided AgentDryRunPlan
+func (t *AgentMeetingTranscriptEditResponse) MergeAgentDryRunPlan(v AgentDryRunPlan) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+func (t AgentMeetingTranscriptEditResponse) MarshalJSON() ([]byte, error) {
+	b, err := t.union.MarshalJSON()
+	return b, err
+}
+
+func (t *AgentMeetingTranscriptEditResponse) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

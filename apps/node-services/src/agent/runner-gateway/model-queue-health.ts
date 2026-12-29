@@ -160,12 +160,16 @@ export interface ModelEndpointView {
 
 /** Whether a Pi Runtime model ID belongs to the BYOK model source. */
 export function isByokModelId(id: string | undefined): boolean {
-  if (!id) return false;
-  return (
-    id === "localmodels-byok" ||
-    id === "localmodels/localmodels-byok" ||
-    id.startsWith("localmodels-byok/")
-  );
+  return managedPiModelSource(id) === "byok";
+}
+
+/** The Pi provider behind a BYOK model ID. A self-hosted server has its own, so
+ * it shares no place, limit, or cooldown with the BYOK account. */
+export function byokProvider(id: string | undefined): string | undefined {
+  if (!id || !isByokModelId(id)) return undefined;
+  const provider = id.trim().split("/", 1)[0];
+  // The legacy selector "localmodels/localmodels-byok" names the BYOK account.
+  return provider === "localmodels" ? "localmodels-byok" : provider;
 }
 
 /** Whether a DeepSeek Harness model ID explicitly targets DeepSeek cloud,
@@ -198,7 +202,8 @@ export function endpointModelLane(
     return `model:${normalized.toLowerCase()}`;
   }
   if (endpoint.runtimeType !== "pi") return undefined;
-  if (isByokModelId(endpoint.model)) return "byok";
+  const byok = byokProvider(endpoint.model);
+  if (byok) return byok;
   if (managedPiModelSource(endpoint.model) === "local") {
     return `local:${normalizeLocalPiModel(endpoint.model)}`;
   }

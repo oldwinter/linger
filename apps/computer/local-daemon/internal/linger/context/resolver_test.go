@@ -3,7 +3,9 @@ package lingercontext
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -33,6 +35,33 @@ type testContextViews struct{ root string }
 
 func (v testContextViews) ValidatedView(context.Context, string, json.RawMessage) (ViewRecord, error) {
 	return ViewRecord{WorkspacePath: v.root}, nil
+}
+
+func TestResolverMissingViewRootKeepsCausesPrivate(t *testing.T) {
+	store := openTestStore(t)
+	content := newTestContent(t)
+	digest := content.publish(t, "context-1", "runtime-1", []Mapping{
+		{Kind: "playground", TargetPath: "playground", Access: "read_write"},
+	}, nil, nil)
+	record, err := store.Ensure(t.Context(), testRequest("context-1", digest), ContentSource{ContentURL: content.url()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := cliTestResolver(record.WorkspacePath, nil)
+	resolver.Views = store
+	cmd := cliTestCommand("context-1")
+	cmd.ContextViewRef = json.RawMessage(`{"view_digest":"` + digest + `"}`)
+	if err := removeGeneration(store.root); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = resolver.Resolve(t.Context(), cmd, nil)
+	if !errors.Is(err, ErrContextConflict) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing View root must preserve conflict and filesystem causes, got %v", err)
+	}
+	if err.Error() != "Context View is unavailable" || strings.Contains(err.Error(), store.root) {
+		t.Fatalf("unexpected public error for missing View root: %q", err)
+	}
 }
 
 func TestExecutionResolverUsesOnlyLocalPathsAndEnvironment(t *testing.T) {

@@ -1,11 +1,13 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 )
 
 type preAdmissionFailingResolver struct {
@@ -585,6 +588,9 @@ func TestPreAdmissionOperationFailedMessageBoundsMatchEnvelopeSchema(t *testing.
 			} `json:"OperationFailed"`
 			RuntimeExecutionFailure struct {
 				Properties struct {
+					RuntimeType struct {
+						Enum []string `json:"enum"`
+					} `json:"runtime_type"`
 					Detail struct {
 						MinLength int `json:"minLength"`
 						MaxLength int `json:"maxLength"`
@@ -595,6 +601,16 @@ func TestPreAdmissionOperationFailedMessageBoundsMatchEnvelopeSchema(t *testing.
 	}
 	if err := json.Unmarshal(schemaBytes, &schema); err != nil {
 		t.Fatalf("parse envelope schema: %v", err)
+	}
+	runtimes := schema.Defs.RuntimeExecutionFailure.Properties.RuntimeType.Enum
+	if len(runtimes) != len(supportedWireRuntimeTypes) {
+		t.Fatalf("pre-admission runtimes %v differ from envelope %v", supportedWireRuntimeTypes, runtimes)
+	}
+	for _, runtimeType := range runtimes {
+		failure, ok := (&Daemon{}).preAdmissionFailure(runtimeType, "operation_resolve", operationCodeExecutionFailed, "resolve_failed")
+		if !ok || failure.RuntimeType != runtimeType || failure.Detail == "" {
+			t.Fatalf("missing structured pre-admission detail for %s: %+v", runtimeType, failure)
+		}
 	}
 	var minMsgLen, maxMsgLen int
 	for _, entry := range schema.Defs.OperationFailed.AllOf {
@@ -720,4 +736,237 @@ func TestPreAdmissionOperationFailedMessageBoundsMatchEnvelopeSchema(t *testing.
 			})
 		}
 	})
+}
+
+func TestPreAdmissionFailureLogsStructuredEventWithRedaction(t *testing.T) {
+	var buf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	stream := &fakeStream{}
+	permErr := fmt.Errorf("TeamHub CLI configuration path is invalid: %w", os.ErrPermission)
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		ControlPlane:      fakeControlPlane{stream: stream},
+		IdentityStore:     fakeStore{},
+		OperationResolver: preAdmissionFailingResolver{err: permErr},
+		RuntimeDiagnostics: json.RawMessage(
+			`[{"type":"pi","status":"ready","protocol":"rpc","version":"1.5.2","checked_at":"2026-12-28T00:00:00Z","models":[]}]`,
+		),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.runtimeFailureDetail.Store(true)
+
+	cmd := daemonOperationStart("op-log-perm", "agent-1")
+	cmd.RuntimeType = "pi"
+	if err := d.handleOperationStart(t.Context(), stream, cmd); err != nil {
+		t.Fatalf("handleOperationStart() error = %v", err)
+	}
+
+	events := stream.snapshotEvents()
+	if len(events) != 1 || events[0].Type != protocol.EventOperationFailed {
+		t.Fatalf("expected single operation.failed event, got %+v", events)
+	}
+	if events[0].Stage != "operation_admission" {
+		t.Fatalf("event.Stage = %q, want operation_admission", events[0].Stage)
+	}
+	var payload struct {
+		Failure *provider.RuntimeExecutionFailure `json:"failure"`
+	}
+	if err := json.Unmarshal(events[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	wantDetail := "stage=operation_resolve; code=RUNTIME_EXECUTION_FAILED; reason=permission_denied"
+	if payload.Failure == nil || payload.Failure.Detail != wantDetail {
+		t.Fatalf("failure = %+v, want detail %q", payload.Failure, wantDetail)
+	}
+
+	// Verify finishFailureWithDetail emits deterministic fixed public messages
+	// and never leaks raw paths (including parentheses + spaces) or secrets in
+	// daemon logs or wire payloads.
+	secretCmd := daemonOperationStart("op-log-secret", "agent-1")
+	secretCmd.RuntimeType = "pi"
+	if _, err := d.ledger.Begin(t.Context(), operationIdentity(secretCmd)); err != nil {
+		t.Fatal(err)
+	}
+	pathErr := &os.PathError{Op: "open", Path: `C:\Program Files (x86)\example-owned\config.json`, Err: os.ErrPermission}
+	if err := d.finishFailureWithDetail(
+		t.Context(),
+		stream,
+		secretCmd,
+		operationCodeExecutionFailed,
+		"resolve failed: "+pathErr.Error()+" Authorization: Bearer sk-secret1234567890abcdefghij",
+		"operation_resolve",
+		"permission_denied",
+	); err != nil {
+		t.Fatalf("finishFailureWithDetail() error = %v", err)
+	}
+
+	// Verify finishContextViewFailure also emits deterministic fixed public
+	// messages without leaking local paths (with parentheses/spaces) into wire
+	// payload or runner.operation.pre_admission_failed log.
+	cvCmd := daemonOperationStart("op-log-cv", "agent-1")
+	cvCmd.RuntimeType = "pi"
+	if _, err := d.ledger.Begin(t.Context(), operationIdentity(cvCmd)); err != nil {
+		t.Fatal(err)
+	}
+	cvPathErr := fmt.Errorf("%w: %w", lingercontext.ErrContextConflict, &os.PathError{
+		Op:   "stat",
+		Path: `C:\Program Files (x86)\Private Tenant Dir\view\manifest.json`,
+		Err:  os.ErrPermission,
+	})
+	if err := d.finishContextViewFailure(t.Context(), stream, cvCmd, cvPathErr); err != nil {
+		t.Fatalf("finishContextViewFailure() error = %v", err)
+	}
+
+	// Verify provider_prepare does not leak synthetic *os.PathError local paths
+	// into runner.provider.prepared reason.
+	pathLeakDaemon, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		ControlPlane:      fakeControlPlane{stream: &fakeStream{}},
+		IdentityStore:     fakeStore{},
+		OperationResolver: preAdmissionFailingResolver{err: pathErr},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepCmd := daemonOperationStart("op-prep-path", "agent-1")
+	prepCmd.RuntimeType = "pi"
+	_, prepOutcome, prepReason := pathLeakDaemon.resolveProviderPrepareSpec(
+		t.Context(),
+		prepCmd,
+		providerPrepareRequest{
+			PrepareID: "prep-path-leak",
+			Runtime:   json.RawMessage(`{"type":"pi"}`),
+			Session:   json.RawMessage(`{"provider":"pi","sessionId":"s-1","lingerMaterialized":true}`),
+		},
+		false,
+	)
+	if prepOutcome != "not_eligible" {
+		t.Fatalf("resolveProviderPrepareSpec outcome = %q, want not_eligible", prepOutcome)
+	}
+	if prepReason != "Operation resolve failed: permission_denied" {
+		t.Fatalf("resolveProviderPrepareSpec reason = %q, want structured path-free reason", prepReason)
+	}
+
+	// Verify PrepareProvider backend failures containing raw local paths with
+	// parentheses never leak into runner.provider.prepared wire receipt or logs.
+	backendLeakErr := fmt.Errorf(
+		"prepare Operation temp base: private path has an unsafe ancestor (%s): %w",
+		`C:\Program Files (x86)\secret-temp-dir\file.tmp`,
+		os.ErrPermission,
+	)
+	prepBackend := &providerPrepareBackend{failWith: backendLeakErr}
+	prepStream := &fakeStream{}
+	prepDaemon, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		ControlPlane:      fakeControlPlane{stream: prepStream},
+		IdentityStore:     fakeStore{},
+		OperationResolver: blankRoomResolver{provider: "codex", executable: "/bin/codex"},
+		Executor: provider.Executor{
+			NewBackend: func(string, native.Profile) (native.Runtime, error) {
+				return prepBackend, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepDaemon.touchParkedResident = func(string, string) bool { return false }
+	backendPrepCmd := providerPrepareCommand("prep-backend-leak")
+	if err := prepDaemon.handleProviderPrepare(t.Context(), prepStream, backendPrepCmd); err != nil {
+		t.Fatalf("handleProviderPrepare() error = %v", err)
+	}
+	receipt := waitForProviderPrepared(t, prepStream, "prep-backend-leak")
+	receiptReasonStr, _ := receipt["reason"].(string)
+	if receipt["outcome"] != "failed" || !strings.HasPrefix(receiptReasonStr, "Provider preparation failed: ") {
+		t.Fatalf("provider.prepared receipt = %v, want fixed structured reason", receipt)
+	}
+	for _, forbidden := range []string{"Program Files", "x86", "secret-temp-dir", "file.tmp", `C:\`} {
+		if strings.Contains(receiptReasonStr, forbidden) {
+			t.Fatalf("provider.prepared receipt reason leaked %q: %q", forbidden, receiptReasonStr)
+		}
+	}
+
+	// Verify wire operation.failed payloads for secretCmd and cvCmd contain ZERO
+	// leaked secrets or local filesystem paths.
+	allEvents := stream.snapshotEvents()
+	if len(allEvents) != 3 {
+		t.Fatalf("expected 3 operation.failed events, got %d", len(allEvents))
+	}
+	forbiddenTokens := []string{
+		"sk-secret1234567890abcdefghij",
+		"Program Files",
+		"x86",
+		"example-owned",
+		"config.json",
+		"Private Tenant Dir",
+		"manifest.json",
+		"secret-temp-dir",
+		"file.tmp",
+		`C:\`,
+	}
+	for _, ev := range allEvents {
+		wireJSON := string(ev.Payload)
+		for _, forbidden := range forbiddenTokens {
+			if strings.Contains(wireJSON, forbidden) {
+				t.Fatalf("sensitive text %q leaked into wire operation.failed payload for %s: %s", forbidden, ev.OperationID, wireJSON)
+			}
+		}
+	}
+
+	logged := buf.String()
+	var foundResolve, foundSecret, foundContextView, foundProviderPrepare bool
+	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		if rec["msg"] == "runner.operation.pre_admission_failed" || rec["msg"] == "runner.provider.prepare" {
+			for _, forbidden := range forbiddenTokens {
+				if strings.Contains(line, forbidden) {
+					t.Fatalf("sensitive text %q leaked into %v log: %s", forbidden, rec["msg"], line)
+				}
+			}
+		}
+		if rec["msg"] == "runner.provider.prepare" && rec["prepare_id"] == "prep-backend-leak" && rec["phase"] == "failed" {
+			foundProviderPrepare = true
+			continue
+		}
+		if rec["msg"] != "runner.operation.pre_admission_failed" {
+			continue
+		}
+		switch rec["operation_id"] {
+		case "op-log-perm":
+			if rec["stage"] == "operation_resolve" &&
+				rec["code"] == operationCodeExecutionFailed &&
+				rec["reason"] == "permission_denied" &&
+				rec["runtime_type"] == "pi" &&
+				rec["error"] == "Operation resolve failed: permission_denied" {
+				foundResolve = true
+			}
+		case "op-log-secret":
+			if rec["stage"] == "operation_resolve" &&
+				rec["reason"] == "permission_denied" &&
+				rec["error"] == "Operation resolve failed: permission_denied" {
+				foundSecret = true
+			}
+		case "op-log-cv":
+			if rec["stage"] == "context_view" &&
+				rec["reason"] == "context_conflict" &&
+				rec["error"] == "Context View unavailable: context_conflict" {
+				foundContextView = true
+			}
+		}
+	}
+	if !foundResolve || !foundSecret || !foundContextView || !foundProviderPrepare {
+		t.Fatalf("missing expected pre-admission logs (resolve=%v secret=%v cv=%v prepare=%v):\n%s",
+			foundResolve, foundSecret, foundContextView, foundProviderPrepare, logged)
+	}
 }

@@ -44,7 +44,12 @@ import {
   type ModelMoveDetailsScope,
 } from "./locmodel-ux-lingerx/model-storage-relocate-panel";
 
-const modes: readonly ModelSourceMode[] = ["local", "subscription", "byok"];
+const modes: readonly ModelsPageTab[] = [
+  "local",
+  "self_hosted",
+  "subscription",
+  "byok",
+];
 
 function safeRuntimeLabel(runtime: string | null | undefined): string {
   if (runtime && Object.hasOwn(modelSourceRuntimeLabels, runtime)) {
@@ -67,6 +72,11 @@ export function activeSourceLabel(
   magpie?: MagpieSourceContext,
 ) {
   const runtime = safeRuntimeLabel(status.runtime);
+  if (status.self_hosted?.active) {
+    return t(m.sourceHosted, {
+      model: status.self_hosted.endpoint.model_id ?? runtime,
+    });
+  }
   if (status.mode === "byok") {
     const model = resolveByokDisplayLabel(status.byok, runtime);
     return model ? t(m.sourceByok, { model }) : t(m.modeByok);
@@ -145,7 +155,10 @@ export function useModelSourceSwitch({
   const [leaveSubscription, setLeaveSubscription] =
     useState<ModelSourceSwitchRequest | null>(null);
   // The answer to the last switch, kept so its notice follows the language.
-  const [switched, setSwitched] = useState<ModelSourceView | null>(null);
+  const [switched, setSwitched] = useState<{
+    forgetSelfHosted: boolean;
+    view: ModelSourceView;
+  } | null>(null);
   const [failureError, setFailureError] = useState<ModelSourceFailure | null>(
     null,
   );
@@ -275,7 +288,10 @@ export function useModelSourceSwitch({
       setFailureError(null);
       setBusy(null);
       setLeaveSubscription(null);
-      setSwitched(view);
+      setSwitched({
+        forgetSelfHosted: Boolean(vars.body.forget_self_hosted),
+        view,
+      });
       setSaveRevision((current) => current + 1);
       onSwitchedRef.current?.();
     },
@@ -320,7 +336,8 @@ export function useModelSourceSwitch({
       if (
         currentStatus?.mode === "subscription" &&
         body.mode !== "subscription" &&
-        !body.force_terminate
+        !body.force_terminate &&
+        !body.forget_self_hosted
       ) {
         setLeaveSubscription(body);
         return;
@@ -334,10 +351,12 @@ export function useModelSourceSwitch({
       {switched ? (
         <div className="mt-4">
           <FormFeedback tone="success">
-            {switchedNotice(switched, t, {
-              magpieActive,
-              magpieTakenOverRuntimes,
-            })}
+            {switched.forgetSelfHosted
+              ? t(m.hostedRemoved)
+              : switchedNotice(switched.view, t, {
+                  magpieActive,
+                  magpieTakenOverRuntimes,
+                })}
           </FormFeedback>
         </div>
       ) : null}
@@ -358,9 +377,11 @@ export function useModelSourceSwitch({
           )}
           runtimeLabel={safeRuntimeLabel(currentStatus.runtime)}
           targetLabel={t(
-            Object.hasOwn(modelSourceModeLabels, leaveSubscription.mode)
-              ? modelSourceModeLabels[leaveSubscription.mode]
-              : m.modeLocal,
+            leaveSubscription.self_hosted
+              ? m.modeHosted
+              : Object.hasOwn(modelSourceModeLabels, leaveSubscription.mode)
+                ? modelSourceModeLabels[leaveSubscription.mode]
+                : m.modeLocal,
           )}
         />
       ) : null}
@@ -412,6 +433,8 @@ function switchedNotice(
     : [];
   const skipped = view.skipped_agent_count ?? skippedAgents.length;
   const ended = view.terminated_run_count ?? 0;
+  if (!updated && !ended && view.status.self_hosted?.active)
+    return t(m.hostedSaved);
   const piScoped = isPiScopedSwitch(view.status.mode, view.status.direct_pi);
   const hasExplicitModel =
     view.status.mode === "subscription" &&
@@ -577,13 +600,14 @@ function TerminateTasksDialog({
 }
 
 /** Tab union for Settings → Models. */
-export type ModelsPageTab = ModelSourceMode;
+export type ModelsPageTab = ModelSourceMode | "self_hosted";
 
 /** The offered model sources as a segmented control. */
 export function ModelSourceTabs({
   active,
   activeSummary,
   computerId,
+  hosted = false,
   moveDetailsScope,
   isLocalDesktop,
   magpieActive = false,
@@ -592,10 +616,11 @@ export function ModelSourceTabs({
   value,
 }: {
   /** The source Agents on this Computer use now, marked on its tab. */
-  active?: ModelSourceMode;
+  active?: ModelsPageTab;
   activeSummary?: string;
   /** The computer being viewed; gates the local-only relocate shortcut. */
   computerId?: string;
+  hosted?: boolean;
   moveDetailsScope?: ModelMoveDetailsScope;
   isLocalDesktop?: boolean;
   magpieActive?: boolean;
@@ -604,11 +629,15 @@ export function ModelSourceTabs({
   value: ModelsPageTab;
 }) {
   const t = useT();
-  const visibleModes = showByokTab
-    ? modes
-    : modes.filter((mode) => mode !== "byok");
+  const visibleModes = modes.filter(
+    (mode) =>
+      (mode !== "self_hosted" || hosted) && (mode !== "byok" || showByokTab),
+  );
 
-  function tabLabel(mode: ModelSourceMode) {
+  function tabLabel(mode: ModelsPageTab) {
+    if (mode === "self_hosted") {
+      return t(m.modeHosted);
+    }
     if (mode === "subscription" && magpieActive) {
       return t(m.modeAgentRuntimes);
     }

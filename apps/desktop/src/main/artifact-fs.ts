@@ -12,6 +12,7 @@ const WINDOWS_RESERVED_NAMES = new Set([
   "PRN",
   "AUX",
   "NUL",
+  "COM0",
   "COM1",
   "COM2",
   "COM3",
@@ -21,6 +22,10 @@ const WINDOWS_RESERVED_NAMES = new Set([
   "COM7",
   "COM8",
   "COM9",
+  "COM\u00B9",
+  "COM\u00B2",
+  "COM\u00B3",
+  "LPT0",
   "LPT1",
   "LPT2",
   "LPT3",
@@ -30,7 +35,18 @@ const WINDOWS_RESERVED_NAMES = new Set([
   "LPT7",
   "LPT8",
   "LPT9",
+  "LPT\u00B9",
+  "LPT\u00B2",
+  "LPT\u00B3",
 ]);
+
+function isWindowsReservedName(segment: string): boolean {
+  const baseStem = (segment.split(".")[0] ?? "")
+    .trim()
+    .replace(/[. ]+$/, "")
+    .toUpperCase();
+  return WINDOWS_RESERVED_NAMES.has(baseStem);
+}
 
 /** Splits a sanitized filename into stem + extension for truncation/numbering. */
 export function splitFilenameStemAndExt(safeFilename: string): {
@@ -60,8 +76,7 @@ export function sanitizeFolderSegment(raw: string): string {
   if (!cleaned || cleaned === "." || cleaned === "..") {
     return "";
   }
-  const stem = cleaned.split(".")[0]?.toUpperCase() ?? "";
-  const guarded = WINDOWS_RESERVED_NAMES.has(stem) ? `_${cleaned}` : cleaned;
+  const guarded = isWindowsReservedName(cleaned) ? `_${cleaned}` : cleaned;
   if (guarded.length <= MAX_SEGMENT_LENGTH) {
     return guarded;
   }
@@ -72,10 +87,12 @@ export function sanitizeFolderSegment(raw: string): string {
     const maxStem = Math.max(1, MAX_SEGMENT_LENGTH - ext.length);
     const truncatedStem = fileStem.slice(0, maxStem).replace(/[ .]+$/, "");
     if (truncatedStem) {
-      return `${truncatedStem}${ext}`;
+      const candidate = `${truncatedStem}${ext}`;
+      return isWindowsReservedName(candidate) ? `_${candidate}` : candidate;
     }
   }
-  return guarded.slice(0, MAX_SEGMENT_LENGTH).replace(/[ .]+$/, "");
+  const truncated = guarded.slice(0, MAX_SEGMENT_LENGTH).replace(/[ .]+$/, "");
+  return isWindowsReservedName(truncated) ? `_${truncated}` : truncated;
 }
 
 /**

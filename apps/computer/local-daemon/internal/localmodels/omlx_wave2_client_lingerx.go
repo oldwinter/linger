@@ -837,7 +837,7 @@ func (c *OMLXTelemetryClient) FetchHFRecommendations(ctx context.Context) (OMLXH
 	if c == nil {
 		return OMLXHFRecommendationsResult{Recommendations: []OMLXHFRecommendationItem{}}, errors.New("omlx telemetry client is nil")
 	}
-	return FetchOMLXHFRecommendations(ctx, c.baseURL, c.apiKey, c.client, c.timeout)
+	return FetchOMLXHFRecommendations(ctx, omlxPublishedOpenAIBaseURL(c.baseURL), c.apiKey, c.client, c.timeout)
 }
 
 // FetchMoEOffloadFit queries read-only GET /admin/api/models/{id}/moe-offload-fit
@@ -846,7 +846,7 @@ func (c *OMLXTelemetryClient) FetchMoEOffloadFit(ctx context.Context, modelID st
 	if c == nil {
 		return OMLXMoEOffloadFitResult{}, errors.New("omlx telemetry client is nil")
 	}
-	return FetchOMLXMoEOffloadFit(ctx, c.baseURL, c.apiKey, modelID, c.client, c.timeout)
+	return FetchOMLXMoEOffloadFit(ctx, omlxPublishedOpenAIBaseURL(c.baseURL), c.apiKey, modelID, c.client, c.timeout)
 }
 
 // FetchHFRecommendations queries GET /admin/api/hf/recommendations on this
@@ -859,7 +859,7 @@ func (b *OMLXBackend) FetchHFRecommendations(ctx context.Context) (OMLXHFRecomme
 			Recommendations: []OMLXHFRecommendationItem{},
 		}, nil
 	}
-	return FetchOMLXHFRecommendations(ctx, b.currentBaseURL(), b.apiKey, b.client, defaultOMLXWave2Timeout)
+	return FetchOMLXHFRecommendations(ctx, omlxPublishedOpenAIBaseURL(b.currentBaseURL()), b.apiKey, b.client, defaultOMLXWave2Timeout)
 }
 
 // FetchMoEOffloadFit queries GET /admin/api/models/{id}/moe-offload-fit on
@@ -879,7 +879,7 @@ func (b *OMLXBackend) FetchMoEOffloadFit(ctx context.Context, modelID string) (O
 	if !ValidOMLXServedModelPathSegment(served) {
 		served = modelID
 	}
-	res, err := FetchOMLXMoEOffloadFit(ctx, b.currentBaseURL(), b.apiKey, served, b.client, defaultOMLXWave2Timeout)
+	res, err := FetchOMLXMoEOffloadFit(ctx, omlxPublishedOpenAIBaseURL(b.currentBaseURL()), b.apiKey, served, b.client, defaultOMLXWave2Timeout)
 	if res.ModelID == "" {
 		res.ModelID = modelID
 	}
@@ -921,7 +921,7 @@ func (b *OMLXBackend) clearCacheGenerationBound(ctx context.Context, scope strin
 	}
 	defer done()
 
-	res, clearErr := ClearOMLXCache(reqCtx, baseURL, b.apiKey, scope, true, b.client, defaultOMLXWave2Timeout)
+	res, clearErr := ClearOMLXCache(reqCtx, omlxPublishedOpenAIBaseURL(baseURL), b.apiKey, scope, true, b.client, defaultOMLXWave2Timeout)
 	if cause := b.terminationCauseForBaseURL(expectGen, exited, baseURL); cause != nil {
 		return OMLXCacheClearResult{Scope: scope}, cause
 	}

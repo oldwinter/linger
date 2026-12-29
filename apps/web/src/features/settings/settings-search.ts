@@ -6,6 +6,7 @@ import type { useT } from "@/i18n/use-translation";
 import { actionReceiptMessages } from "../rooms/chat/action-receipt/action-receipt.messages";
 import { rearviewMessages } from "../rearview-lingerx/rearview.messages";
 import { networkMessages } from "../system-monitor/network-activity.messages";
+import { usageTelemetryMessages } from "../usage-telemetry/usage-telemetry.messages";
 import { pointChatSettingsMessages } from "./point-chat-settings.messages";
 import { settingsToolsMessages as tm } from "./tools-lingerx/settings-tools.messages";
 import {
@@ -55,6 +56,24 @@ export function searchSettings(
         to: "system?tab=network#action-receipts",
         label: t(actionReceiptMessages.visibilityTitle),
         keywords: ["action receipts", "\u64cd\u4f5c\u56de\u6267"],
+      },
+      {
+        icon: system.icon,
+        to: "system?tab=usage",
+        label: t(usageTelemetryMessages.tabUsageContext),
+        keywords: [
+          "usage",
+          "tokens",
+          "heatmap",
+          "cache",
+          "quota",
+          "cost",
+          "\u7528\u91cf",
+          "\u70ed\u529b\u56fe",
+          "\u7f13\u5b58",
+          "\u9650\u989d",
+          "\u8d39\u7528",
+        ],
       },
     );
   }

@@ -5645,3 +5645,95 @@ func TestOMLXWave2R10FilesPresentTrueWithMissingOrEmptyFilesFailsClosed(t *testi
 		}
 	})
 }
+
+// TestOMLXWave2MountedV1RootPreservedPost2967 verifies that backends and
+// telemetry clients mounted under a root path ending in "/v1" (such as
+// "/custom/v1", per #2967) do not lose their mount suffix when calling Wave 2
+// admin helpers or live conflict probes.
+func TestOMLXWave2MountedV1RootPreservedPost2967(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/custom/v1/admin/api/hf/recommendations":
+			_, _ = w.Write([]byte(`{"chip":"Apple M4","memory_gb":64,"recommendations":[{"id":"mlx-community/Qwen3-8B","name":"Qwen3 8B","quantization":"4bit"}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/custom/v1/admin/api/models/qwen3-8b:4bit/moe-offload-fit":
+			_, _ = w.Write([]byte(`{"model_id":"qwen3-8b:4bit","is_moe":true,"fits_in_memory":false,"ssd_offload_feasible":true,"expert_resident_ratio":0.6}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/custom/v1/admin/api/hot-cache/clear":
+			_, _ = w.Write([]byte(`{"cleared":true,"freed_bytes":4096,"cleared_entries":2}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/custom/v1/admin/api/cache/probe":
+			_, _ = w.Write([]byte(`{"model_id":"qwen3-8b:4bit","total_tokens":100,"hot_ram_tokens":60,"cold_ssd_tokens":20,"miss_tokens":20}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/custom/v1/admin/api/models/qwen3-8b:4bit/settings":
+			_, _ = w.Write([]byte(`{"lora_adapter":"","moe_offload_enabled":false,"speculative_decoding":"off"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx := context.Background()
+	mountedRoot := srv.URL + "/custom/v1"
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BaseURL:          mountedRoot + "/v1",
+		AllowAdminWrite:  true,
+		TotalMemoryBytes: 64 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	recs, err := backend.FetchHFRecommendations(ctx)
+	if err != nil || !recs.Supported || len(recs.Recommendations) != 1 {
+		t.Fatalf("backend.FetchHFRecommendations = (%+v, %v), want supported 1 item", recs, err)
+	}
+	fit, err := backend.FetchMoEOffloadFit(ctx, "qwen3-8b:4bit")
+	if err != nil || !fit.Supported || !fit.IsMoE {
+		t.Fatalf("backend.FetchMoEOffloadFit = (%+v, %v), want supported MoE", fit, err)
+	}
+	cleared, err := backend.ClearHotCache(ctx)
+	if err != nil || !cleared.Supported || !cleared.Cleared {
+		t.Fatalf("backend.ClearHotCache = (%+v, %v), want supported cleared", cleared, err)
+	}
+	probe, err := backend.ProbeCache(ctx, OMLXCacheProbeRequest{ModelID: "qwen3-8b:4bit", Prompt: "hello"})
+	if err != nil || !probe.Supported || probe.HotRAMTokens != 60 {
+		t.Fatalf("backend.ProbeCache = (%+v, %v), want supported 60 hot tokens", probe, err)
+	}
+	live := backend.ProbeModelLiveConflicts(ctx, "qwen3-8b:4bit")
+	if !live.Readable || live.ActiveLoRA != OMLXConflictStatusFalse || live.MoEOffload != OMLXConflictStatusFalse {
+		t.Fatalf("backend.ProbeModelLiveConflicts = %+v, want readable false conflicts", live)
+	}
+
+	telemetry, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{BaseURL: mountedRoot + "/v1"})
+	if err != nil {
+		t.Fatalf("NewOMLXTelemetryClient: %v", err)
+	}
+	tRecs, err := telemetry.FetchHFRecommendations(ctx)
+	if err != nil || !tRecs.Supported {
+		t.Fatalf("telemetry.FetchHFRecommendations = (%+v, %v), want supported", tRecs, err)
+	}
+	tFit, err := telemetry.FetchMoEOffloadFit(ctx, "qwen3-8b:4bit")
+	if err != nil || !tFit.Supported {
+		t.Fatalf("telemetry.FetchMoEOffloadFit = (%+v, %v), want supported", tFit, err)
+	}
+	tProbe, err := telemetry.ProbeCache(ctx, OMLXCacheProbeRequest{ModelID: "qwen3-8b:4bit", Prompt: "hello"})
+	if err != nil || !tProbe.Supported {
+		t.Fatalf("telemetry.ProbeCache = (%+v, %v), want supported", tProbe, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range paths {
+		if !strings.Contains(p, "/custom/v1/admin/api/") {
+			t.Fatalf("unexpected non-mounted request path %q (all: %v)", p, paths)
+		}
+	}
+}

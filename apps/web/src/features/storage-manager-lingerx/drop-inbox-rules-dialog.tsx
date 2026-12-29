@@ -28,6 +28,7 @@ import {
   prepareDropInboxEditorMarkdown,
   renderDropInboxRulesMarkdown,
 } from "./drop-inbox-rules-codec";
+import { toSafeStorageCount } from "./storage-count-format";
 import {
   formatFriendlyHomePath,
   type DesktopAssistantDropInboxStatus,
@@ -247,6 +248,8 @@ export default function DropInboxRulesDialog({
   }
 
   const loaded = canRead && status?.agent_id === agentId;
+  const processedCount = toSafeStorageCount(status?.processed_count);
+  const rejectedCount = toSafeStorageCount(status?.rejected_count);
   const isEnabled = loaded && status.enabled;
   const isWatching = isEnabled && status?.watcher_active === true;
   const inboxPath =
@@ -296,12 +299,11 @@ export default function DropInboxRulesDialog({
                           : m.dropInboxWatcherUnknown,
                 )}
               </span>
-              {status &&
-              (status.processed_count > 0 || status.rejected_count > 0) ? (
+              {status && (processedCount > 0 || rejectedCount > 0) ? (
                 <span className="text-[11px] tabular-nums text-muted-foreground">
                   {t(m.dropInboxCounters, {
-                    processed: status.processed_count,
-                    rejected: status.rejected_count,
+                    processed: processedCount,
+                    rejected: rejectedCount,
                   })}
                 </span>
               ) : null}

@@ -149,7 +149,10 @@ import {
   modelSourceReadErrorCopy,
   modelSourceRuntimeLabels,
 } from "./local-models-copy";
-import { independentKitModel } from "@/features/rooms/members/runtime-model-label";
+import {
+  independentKitModel,
+  runtimeModelLabel,
+} from "@/features/rooms/members/runtime-model-label";
 import { formatSubscriptionNotice } from "./subscription-notice";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
@@ -187,7 +190,8 @@ import {
   type ModelEntry,
   type ModelStatus,
 } from "./local-models-rules";
-import { type ByokDraftState, ByokPanel, isByokDraftDirty } from "./byok-panel";
+import { type ByokDraftState, isByokDraftDirty } from "./byok-endpoint";
+import { ByokPanel } from "./byok-panel";
 import {
   activeSourceLabel,
   ModelSourceTabs,
@@ -284,7 +288,12 @@ type InventoryComputer = TeamHubLocalComputerPage["items"][number];
  * and a browser the first one.
  */
 function parseModelsTab(raw: string | null): ModelsPageTab | undefined {
-  if (raw === "local" || raw === "subscription" || raw === "byok") {
+  if (
+    raw === "local" ||
+    raw === "self_hosted" ||
+    raw === "subscription" ||
+    raw === "byok"
+  ) {
     return raw;
   }
   return undefined;
@@ -655,14 +664,24 @@ function ComputerModels({
   }
   const [byokVisited, setByokVisited] = useState(false);
   const [gatewayRestored, setGatewayRestored] = useState(false);
+  const activeTab: ModelsPageTab | undefined = status?.self_hosted?.active
+    ? "self_hosted"
+    : status?.mode;
+  const supportsHosted = Boolean(status?.self_hosted && status.direct_pi);
+  const effectiveTab = tab === "self_hosted" && !supportsHosted ? null : tab;
+  const effectiveRequestedTab =
+    requestedTab === "self_hosted" && !supportsHosted
+      ? undefined
+      : requestedTab;
   const shownTab: ModelsPageTab =
-    tab ??
-    requestedTab ??
-    (status?.mode === "byok"
-      ? "byok"
-      : status?.mode === "subscription"
-        ? "subscription"
-        : "local");
+    effectiveTab ??
+    effectiveRequestedTab ??
+    (activeTab === "byok" ||
+    activeTab === "self_hosted" ||
+    activeTab === "subscription"
+      ? activeTab
+      : "local");
+  const hosted = shownTab === "self_hosted";
   const piPrewarmedRef = useRef(false);
   const triggerPiPrewarm = useCallback(
     (reason: "byok" | "local") => {
@@ -676,7 +695,8 @@ function ComputerModels({
   // source or the user explicitly opened BYOK; Subscription users visiting
   // Settings › Models stay untouched until they act.
   const piIntentReason: "byok" | "local" | null =
-    shownTab === "byok" && (tab === "byok" || status?.mode === "byok")
+    hosted ||
+    (shownTab === "byok" && (tab === "byok" || status?.mode === "byok"))
       ? "byok"
       : shownTab === "local" && status?.mode === "local"
         ? "local"
@@ -728,20 +748,23 @@ function ComputerModels({
   );
   const { switcher } = handoff;
   const switching = switcher.pending !== undefined;
-  // Preserve BYOK edits across Local model ↔ Subscription ↔ BYOK tab
-  // switches on this Computer, resetting automatically after a successful save
-  // or mode switch.
-  const byokDraftKey = status ? `${status.mode}:${switcher.saveRevision}` : "";
-  const [byokDraftState, setByokDraftState] = useState<{
-    draft: ByokDraftState;
+  // Preserve BYOK and Self-hosted edits separately across tab switches on this
+  // Computer, resetting automatically after a successful save or mode switch.
+  // Never share an unsaved key across the two endpoint forms.
+  const byokDraftKey = status
+    ? [status.mode, switcher.saveRevision].join(":")
+    : "";
+  const [drafts, setDrafts] = useState<{
     key: string;
-  } | null>(null);
-  const activeByokDraft =
-    byokDraftState && byokDraftState.key === byokDraftKey
-      ? byokDraftState.draft
-      : undefined;
+    byok?: ByokDraftState;
+    self_hosted?: ByokDraftState;
+  }>();
+  const current = drafts?.key === byokDraftKey ? drafts : undefined;
   const hasUnsavedByokChanges = Boolean(
-    status && activeByokDraft && isByokDraftDirty(activeByokDraft, status),
+    status &&
+    ((current?.byok && isByokDraftDirty(current.byok, status)) ||
+      (current?.self_hosted &&
+        isByokDraftDirty(current.self_hosted, status, true))),
   );
   const [pendingComputerAction, setPendingComputerAction] = useState<
     (() => void) | null
@@ -844,7 +867,7 @@ function ComputerModels({
     Boolean(setupAction(view)) &&
     !offline;
   const canRecheck = Boolean(
-    view?.available && view.viewer_is_owner && !offline,
+    view?.available && view.viewer_is_owner && !offline && !hosted,
   );
   useAutoDownloadSource({
     computerId,
@@ -1053,8 +1076,19 @@ function ComputerModels({
               <div className="flex min-h-8.5 items-center">
                 {status ? (
                   <ModelSourceTabs
-                    active={status.mode}
+                    active={activeTab}
+                    activeSummary={
+                      resolvedSubscription?.activeRuntimeReady
+                        ? activeSourceLabel(status, t, {
+                            magpieActive,
+                            magpieTakenOverRuntimes,
+                          })
+                        : undefined
+                    }
                     computerId={computerId}
+                    hosted={supportsHosted}
+                    isLocalDesktop={isLocalDesktop}
+                    magpieActive={magpieActive}
                     moveDetailsScope={{
                       id: JSON.stringify([
                         tenantId,
@@ -1072,16 +1106,6 @@ function ComputerModels({
                         !source.isError,
                       ),
                     }}
-                    isLocalDesktop={isLocalDesktop}
-                    activeSummary={
-                      resolvedSubscription?.activeRuntimeReady
-                        ? activeSourceLabel(status, t, {
-                            magpieActive,
-                            magpieTakenOverRuntimes,
-                          })
-                        : undefined
-                    }
-                    magpieActive={magpieActive}
                     onChange={changeTab}
                     showByokTab={showByokTab}
                     value={shownTab}
@@ -1227,7 +1251,41 @@ function ComputerModels({
               />
             </>
           ) : null}
-          {status && (shownTab === "byok" || byokVisited) ? (
+          {status && shownTab === "self_hosted" ? (
+            <>
+              {offline && view ? (
+                <Notice>
+                  <OfflineMessage
+                    lastSeenAt={view.computer?.last_seen_at}
+                    messages={[m.offlineByok, m.offlineByokLastSeen]}
+                    name={view.computer?.display_name || computerName}
+                    tenantId={tenantId}
+                  />
+                </Notice>
+              ) : null}
+              <ByokPanel
+                computerId={computerId}
+                disabled={switching || offline}
+                draft={current?.self_hosted}
+                hosted
+                key={`self_hosted:${byokDraftKey}`}
+                onDraftChange={(next) =>
+                  setDrafts({
+                    ...current,
+                    key: byokDraftKey,
+                    self_hosted: next ?? undefined,
+                  })
+                }
+                status={status}
+                switcher={switcher}
+                tenantId={tenantId}
+                visible
+              />
+            </>
+          ) : null}
+          {status &&
+          (shownTab === "byok" ||
+            (byokVisited && shownTab !== "self_hosted")) ? (
             <div hidden={shownTab !== "byok"}>
               {shownTab === "byok" && offline && view ? (
                 <Notice>
@@ -1281,12 +1339,15 @@ function ComputerModels({
                 collapsibleManual={gatewaySupported}
                 computerId={computerId}
                 disabled={switching || offline}
-                draft={activeByokDraft}
-                key={byokDraftKey}
+                draft={current?.byok}
+                hosted={false}
+                key={`byok:${byokDraftKey}`}
                 onDraftChange={(next) =>
-                  setByokDraftState(
-                    next ? { draft: next, key: byokDraftKey } : null,
-                  )
+                  setDrafts({
+                    ...current,
+                    byok: next ?? undefined,
+                    key: byokDraftKey,
+                  })
                 }
                 status={status}
                 switcher={switcher}
@@ -1296,7 +1357,9 @@ function ComputerModels({
             </div>
           ) : null}
           {status &&
-          (shownTab === "byok" || shownTab === "subscription") ? null : view ? (
+          (shownTab === "byok" ||
+            shownTab === "self_hosted" ||
+            shownTab === "subscription") ? null : view ? (
             <>
               {status?.mode === "subscription" && !magpieActive ? (
                 <div className="mt-5">
@@ -2048,10 +2111,11 @@ function Library({
     : libraryUnavailableCopy(view.reason?.code, name, t, {
         modelSourceUnavailable,
       });
-  const independent =
-    status?.mode === "local"
-      ? independentKitModel(status.runtime_model)
-      : undefined;
+  const sourceModel =
+    status?.mode === "local" ? (status.runtime_model ?? "") : "";
+  const independent = independentKitModel(sourceModel)
+    ? runtimeModelLabel({ id: sourceModel, label: sourceModel }, t)
+    : undefined;
   const setup = setupAction(view);
   const canRetryUnavailable =
     !offline && !readOnly && (view.reason?.code === "TOOL_FAILED" || setup);
@@ -2131,7 +2195,9 @@ function Library({
     !offline &&
     !readOnly &&
     Boolean(status) &&
-    (status?.direct_pi !== true || status.mode !== "local") &&
+    (status?.direct_pi !== true ||
+      status.mode !== "local" ||
+      Boolean(independent)) &&
     (entry.status === "loaded" ||
       (entry.status === "idle" && entry.model.fit !== "none")) &&
     !isModelSelected(entry);

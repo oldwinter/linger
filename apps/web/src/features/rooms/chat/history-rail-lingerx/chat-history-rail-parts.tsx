@@ -127,12 +127,12 @@ export const HistoryRailTickStrip = memo(function HistoryRailTickStrip({
               <span
                 aria-hidden="true"
                 className={cn(
-                  "rounded-full transition-all duration-150 motion-reduce:transition-none",
+                  "h-0.5 w-3.5 origin-right rounded-full transition-[background-color,scale] duration-(--app-micro-duration) ease-(--app-emphasized-curve) motion-reduce:transition-none",
                   tick.isActive
-                    ? "h-0.5 w-3.5 bg-foreground/85"
+                    ? "scale-x-100 bg-foreground/85"
                     : isHighlightedTick
-                      ? "h-0.5 w-3 bg-foreground/65"
-                      : "h-0.5 w-2 bg-foreground/20 group-hover:w-3 group-hover:bg-foreground/45",
+                      ? "scale-x-[0.857] bg-foreground/65"
+                      : "scale-x-[0.571] bg-foreground/20 group-hover:scale-x-[0.857] group-hover:bg-foreground/45",
                 )}
               />
             </button>

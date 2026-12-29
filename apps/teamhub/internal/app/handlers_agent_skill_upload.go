@@ -4,9 +4,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
@@ -15,8 +17,63 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+const agentSkillUploadConfirmationRequiredMessage = "Agents must publish or install Skills through the owner-confirmed Agent Skill publish endpoint"
+
+func hasForbiddenAuthorizationHeader(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	values := c.Request.Header.Values("Authorization")
+	if len(values) > 1 {
+		return true
+	}
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// forbidAgentCredentialOnHumanRoute fails closed with 403 Forbidden whenever
+// an Agent principal or any Authorization header attempts to bypass the
+// confirmation-gated Agent Skill publish route by hitting a human-only Skill
+// upload endpoint.
+func (a *App) forbidAgentCredentialOnHumanRoute() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if _, isAgent := agentcredential.PrincipalFromContext(c.Request.Context()); isAgent || hasForbiddenAuthorizationHeader(c) {
+			a.writeError(c, http.StatusForbidden, "FORBIDDEN", agentSkillUploadConfirmationRequiredMessage)
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+func (a *App) requireHumanSkillUploadSponsor(c *gin.Context) (string, bool) {
+	if _, isAgent := agentcredential.PrincipalFromContext(c.Request.Context()); isAgent || hasForbiddenAuthorizationHeader(c) {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", agentSkillUploadConfirmationRequiredMessage)
+		return "", false
+	}
+	raw, exists := c.Get(principalKey)
+	if !exists {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", agentSkillUploadConfirmationRequiredMessage)
+		return "", false
+	}
+	p, ok := raw.(principal)
+	if !ok || strings.TrimSpace(p.Session.AccountID) == "" || strings.TrimSpace(p.Session.HumanActorID) == "" {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", agentSkillUploadConfirmationRequiredMessage)
+		return "", false
+	}
+	return p.Session.AccountID, true
+}
+
 func (a *App) uploadAgentSkillPackage(c *gin.Context) {
-	accountID, tenantID, agentID := currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId")
+	accountID, ok := a.requireHumanSkillUploadSponsor(c)
+	if !ok {
+		return
+	}
+	tenantID, agentID := c.Param("tenantId"), c.Param("agentId")
 	if err := a.agents.AuthorizeSkillPackageUpload(c.Request.Context(), accountID, tenantID, agentID); a.notFoundOrError(c, "authorize Skill package upload", err) {
 		return
 	}

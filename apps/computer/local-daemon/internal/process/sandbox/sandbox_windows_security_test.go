@@ -16,6 +16,7 @@ import (
 )
 
 func TestWindowsSandboxRejectsAncestorJunctionFailClosed(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	outsideDir := filepath.Join(root, "outside")
 	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
@@ -81,6 +82,7 @@ func TestWindowsSandboxRejectsAncestorJunctionFailClosed(t *testing.T) {
 }
 
 func TestWindowsSandboxRejectsDirectTargetJunctionFailClosed(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	goodFile := filepath.Join(root, "a", "good.txt")
 	if err := os.MkdirAll(filepath.Dir(goodFile), 0o700); err != nil {
@@ -185,6 +187,7 @@ func TestWindowsSandboxReparseTagClassification(t *testing.T) {
 }
 
 func TestWindowsSandboxSealsProtectedChildAndDefersChildUnlockUntilAncestorUnlocks(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 
 	// 1. Directory containing BOTH an ordinary unprotected inherited file and a
@@ -284,6 +287,7 @@ func TestWindowsSandboxSealsProtectedChildAndDefersChildUnlockUntilAncestorUnloc
 }
 
 func TestWindowsSandboxWhitelistAttenuationAndZeroACEDenyAllFailClosed(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	sid, err := privatefs.CurrentSID()
 	if err != nil {
 		t.Fatalf("CurrentSID: %v", err)
@@ -442,6 +446,7 @@ func TestWindowsSandboxWhitelistAttenuationAndZeroACEDenyAllFailClosed(t *testin
 }
 
 func TestWindowsSandboxNonErrNotExistLstatFailsClosedAndRollsBack(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	root := t.TempDir()
 	goodFile := filepath.Join(root, "a", "b", "good.txt")
 	badFile := filepath.Join(root, "blocked.txt")
@@ -460,7 +465,7 @@ func TestWindowsSandboxNonErrNotExistLstatFailsClosedAndRollsBack(t *testing.T) 
 	lstatErr := &os.PathError{Op: "lstat", Path: badFile, Err: windows.ERROR_ACCESS_DENIED}
 	origLstat := lstatWindowsSealFn
 	lstatWindowsSealFn = func(name string) (os.FileInfo, error) {
-		if strings.EqualFold(filepath.Clean(name), filepath.Clean(badFile)) {
+		if matchesWindowsTestPath(name, badFile) {
 			return nil, lstatErr
 		}
 		return origLstat(name)
@@ -488,7 +493,7 @@ func TestWindowsSandboxNonErrNotExistLstatFailsClosedAndRollsBack(t *testing.T) 
 	// Mid-seal Lstat failure on badFile after goodFile was sealed -> goodFile rolled back.
 	badCalls := 0
 	lstatWindowsSealFn = func(name string) (os.FileInfo, error) {
-		if strings.EqualFold(filepath.Clean(name), filepath.Clean(badFile)) {
+		if matchesWindowsTestPath(name, badFile) {
 			badCalls++
 			if badCalls >= 2 {
 				return nil, lstatErr
@@ -509,6 +514,7 @@ func TestWindowsSandboxNonErrNotExistLstatFailsClosedAndRollsBack(t *testing.T) 
 }
 
 func TestWindowsSandboxUnlockNoOpAndMultiTargetRestoreFailureRetry(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	origBackoffs := restoreRetryBackoffs
 	origSchedule := windowsPendingRetrySchedule
 	restoreRetryBackoffs = []time.Duration{0}
@@ -560,7 +566,7 @@ func TestWindowsSandboxUnlockNoOpAndMultiTargetRestoreFailureRetry(t *testing.T)
 	restoreErrB := errors.New("restore B failed")
 	origRestoreFn := restoreWindowsDACLHandleFn
 	restoreWindowsDACLHandleFn = func(handle windows.Handle, cleanPath, origSDDL string, wasProtected bool) error {
-		if failFileB && strings.EqualFold(cleanPath, filepath.Clean(fileB)) {
+		if failFileB && matchesWindowsTestPath(cleanPath, fileB) {
 			return restoreErrB
 		}
 		return origRestoreFn(handle, cleanPath, origSDDL, wasProtected)
@@ -600,7 +606,7 @@ func TestWindowsSandboxUnlockNoOpAndMultiTargetRestoreFailureRetry(t *testing.T)
 	sealErrC := errors.New("seal C failed")
 	origSealFn := sealReadOnlyPathLeaseFn
 	sealReadOnlyPathLeaseFn = func(path string) (windowsSealLease, bool, error) {
-		if strings.EqualFold(filepath.Clean(path), filepath.Clean(fileC)) {
+		if matchesWindowsTestPath(path, fileC) {
 			return windowsSealLease{}, false, sealErrC
 		}
 		return origSealFn(path)
@@ -629,6 +635,7 @@ func TestWindowsSandboxUnlockNoOpAndMultiTargetRestoreFailureRetry(t *testing.T)
 }
 
 func TestWindowsSandboxIdentityMismatchDeletedAliasAndNonReparseAliases(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	sid, err := privatefs.CurrentSID()
 	if err != nil {
 		t.Fatalf("CurrentSID: %v", err)
@@ -751,6 +758,7 @@ func TestWindowsSandboxIdentityMismatchDeletedAliasAndNonReparseAliases(t *testi
 }
 
 func TestWindowsSandboxDeletedOrReplacedAncestorReleasesDeferredChildAndMatchesAliases(t *testing.T) {
+	useIsolatedWindowsJournalDir(t)
 	sid, err := privatefs.CurrentSID()
 	if err != nil {
 		t.Fatalf("CurrentSID: %v", err)

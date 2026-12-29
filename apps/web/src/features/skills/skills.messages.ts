@@ -197,7 +197,7 @@ export const skillsMessages = defineMessages("skills", {
     one: "{count} built-in Skill enabled by default",
     other: "{count} built-in Skills enabled by default",
   },
-  builtinCollapsedHint: "Enabled by default (read-only). Click to view all.",
+  builtinCollapsedHint: "Enabled by default. Read-only.",
   builtinDomainDocuments: "Documents & media ({count})",
   builtinDomainCollaboration: "Collaboration ({count})",
   builtinDomainPersonal: "Personal ({count})",

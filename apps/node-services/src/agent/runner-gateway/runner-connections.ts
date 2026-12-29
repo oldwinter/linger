@@ -38,6 +38,7 @@ import {
   FIRST_PI_MODEL_INVOKE_COMPUTER_VERSION,
   FIRST_ANTIGRAVITY_MODEL_INVOKE_COMPUTER_VERSION,
   FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
+  FIRST_SELF_HOSTED_COMPUTER_VERSION,
   FIRST_LOCAL_MODELS_DIAGNOSTICS_COMPUTER_VERSION,
   FIRST_MODEL_INVOKE_OUTCOMES_COMPUTER_VERSION,
   FIRST_LOCAL_MODELS_ENGINE_COMPUTER_VERSION,
@@ -55,6 +56,7 @@ import {
   FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   FIRST_RUNTIME_DIAGNOSTICS_PENDING_COMPUTER_VERSION,
+  LOCAL_RUNTIME_TRAITS,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
   type LocalReasoningEffort,
@@ -570,16 +572,36 @@ export class RunnerConnections {
         const dshInHello = hello.runtime_diagnostics.some(
           (diagnostic) => diagnostic.type === "dsh",
         );
-        const needsPostWelcomeDshSync =
+        const acpInHello = hello.runtime_diagnostics.some(
+          (diagnostic) => diagnostic.type === "acp",
+        );
+        const deferredPostWelcomeRuntimes = new Set<LocalRuntimeType>();
+        if (
           Boolean(welcome.service_features?.includes("dsh_runtime")) &&
           !dshInHello &&
           (pending.some(
             (operation) =>
               !operation.terminal && operation.start.runtime_type === "dsh",
           ) ||
-            placements.some((placement) => placement.runtimeType === "dsh"));
+            placements.some((placement) => placement.runtimeType === "dsh"))
+        ) {
+          deferredPostWelcomeRuntimes.add("dsh");
+        }
+        if (
+          Boolean(welcome.service_features?.includes("local_plugins")) &&
+          !acpInHello &&
+          (pending.some(
+            (operation) =>
+              !operation.terminal && operation.start.runtime_type === "acp",
+          ) ||
+            placements.some((placement) => placement.runtimeType === "acp"))
+        ) {
+          deferredPostWelcomeRuntimes.add("acp");
+        }
+        const needsPostWelcomeDshSync = deferredPostWelcomeRuntimes.size > 0;
         if (needsPostWelcomeDshSync) {
           connection.awaitingPostWelcomeDshSync = true;
+          connection.deferredPostWelcomeRuntimes = deferredPostWelcomeRuntimes;
         }
         const needsInitialRuntimeDiagnosticsSync =
           isComputerVersionAtLeast(
@@ -675,6 +697,15 @@ export class RunnerConnections {
             placements,
             placementConnectToken,
           );
+        const deferredAcpIdentities = !hello.runtimes.includes("acp")
+          ? placements
+              .filter((placement) => placement.runtimeType === "acp")
+              .map((placement) => ({
+                computerId: connection.runnerId,
+                tenantId: placement.tenantId,
+                agentId: placement.agentId,
+              }))
+          : undefined;
         // Mark reconciliation active right as start() begins (post-welcome and
         // post-registration-snapshot). start() populates #pending synchronously
         // before its first await, so concurrent remove/refresh calls serialize
@@ -684,6 +715,7 @@ export class RunnerConnections {
         await connection.agentRunnerReconciliation.start(
           initialPlacements,
           hello.agent_runners,
+          deferredAcpIdentities,
         );
         this.assertCurrentConnection(connection);
         this.#initialReconciliationComplete.add(connection);
@@ -877,6 +909,10 @@ export class RunnerConnections {
             {
               feature: "byok_endpoint",
               minVersion: FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
+            },
+            {
+              feature: "self_hosted_models",
+              minVersion: FIRST_SELF_HOSTED_COMPUTER_VERSION,
             },
             {
               feature: "local_models_diagnostics",
@@ -1135,6 +1171,9 @@ export class RunnerConnections {
           }
         }
         connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
+        if (envelope.plugin_inventory)
+          connection.pluginInventory = envelope.plugin_inventory;
+        else delete connection.pluginInventory;
         const addedActiveOperations: RunnerHello["active_operations"] = [];
         if (envelope.active_operations !== undefined) {
           this.owners
@@ -1196,6 +1235,9 @@ export class RunnerConnections {
           seenAt: new Date().toISOString(),
           runtimes: connection.hello.runtimes,
           runtimeDiagnostics: envelope.runtime_diagnostics,
+          ...(envelope.plugin_inventory && {
+            pluginInventory: envelope.plugin_inventory,
+          }),
         });
         if (!this.#isActiveConnection(connection)) return;
         for (const diagnostic of envelope.runtime_diagnostics) {
@@ -1289,6 +1331,7 @@ export class RunnerConnections {
         }
         if (connection.awaitingPostWelcomeDshSync) {
           connection.awaitingPostWelcomeDshSync = false;
+          delete connection.deferredPostWelcomeRuntimes;
           const dshSnapshots = mergeAgentRunnerSnapshots(
             connection.pendingPlacementSnapshots,
             envelope.agent_runners,
@@ -1433,6 +1476,10 @@ export class RunnerConnections {
       this.owners
         .capabilities()
         .receiveRuntimeSetupOutcome(connection, envelope);
+      return;
+    }
+    if (envelope.type === "executed" && envelope.kind === "local_plugin") {
+      this.owners.capabilities().receivePluginOutcome(connection, envelope);
       return;
     }
     if (envelope.type === "executed" && envelope.kind === "computer_tool") {
@@ -1622,19 +1669,11 @@ export class RunnerConnections {
   /** Whether the Computer can compact a parked session of this Runtime now. */
   supportsSessionCompaction(
     runnerId: string,
-    runtimeType:
-      | "codex"
-      | "claude"
-      | "pi"
-      | "antigravity"
-      | "gemini"
-      | "cursor"
-      | "opencode"
-      | "hermes"
-      | "dsh",
+    runtimeType: LocalRuntimeType,
   ): boolean {
     const connection = this.#connections.get(runnerId);
     return (
+      LOCAL_RUNTIME_TRAITS[runtimeType].supportsIdleCompaction &&
       isServingConnection(connection) &&
       (runtimeType === "codex" ||
         runtimeType === "claude" ||
@@ -1795,12 +1834,7 @@ export class RunnerConnections {
     const connection = this.#connections.get(runnerId);
     if (!connection?.connected) return { status: "offline" };
     if (!isServingConnection(connection)) return { status: "reconciling" };
-    if (
-      runtimeType !== "codex" &&
-      runtimeType !== "claude" &&
-      runtimeType !== "pi" &&
-      runtimeType !== "antigravity"
-    ) {
+    if (!LOCAL_RUNTIME_TRAITS[runtimeType].supportsModelInvoke) {
       return { status: "unsupported" };
     }
     const minimumVersion =
@@ -1915,6 +1949,26 @@ export class RunnerConnections {
       throw new LocalComputerPlacementError();
     }
     // A transient new-Run diagnostic must never mask a revoked owner/grant.
+    if (requirement.runtimeType === "acp" && modelId.includes("/")) {
+      const inventory = connection.pluginInventory;
+      const id = modelId.slice(0, modelId.indexOf("/"));
+      if (inventory) {
+        const selected = inventory.plugins.find((plugin) => plugin.id === id);
+        if (
+          !selected?.enabled ||
+          (selected.source === "local" && !inventory.allow_unverified)
+        ) {
+          throw new LocalComputerModelError(
+            "acp",
+            "Enable the runtime plugin or select another runtime.",
+          );
+        }
+        if (selected.status === "authentication_required")
+          throw new LocalRuntimeAuthenticationRequiredError("acp");
+        if (!selected.installed || selected.status !== "ready")
+          throw new LocalRuntimeAdmissionUnavailableError();
+      }
+    }
     assertRuntimeDiagnosticReady(connection, requirement.runtimeType);
     const runtimeModels = this.owners
       .preparation()
@@ -2071,6 +2125,7 @@ export class RunnerConnections {
       delete connection.postWelcomeDshSyncTimer;
     }
     connection.awaitingPostWelcomeDshSync = false;
+    delete connection.deferredPostWelcomeRuntimes;
     delete connection.deferredDshReconcileOperations;
     this.#reconciliationStarted.delete(connection);
     this.#initialReconciliationComplete.delete(connection);

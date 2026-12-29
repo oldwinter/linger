@@ -22,6 +22,7 @@ import (
 // The caller resolves the user identity and holds the Runtime home lease.
 // No process environment is consulted to choose a source home.
 type CodexHomeOptions struct {
+	PluginSkillRoot                    string
 	SharedHome, UserHome, CodexVersion string
 	WorkingDirectory                   string
 	CodexCustomArgs                    []string
@@ -235,7 +236,7 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 		// Compute skills and merged disable rules BEFORE publishing config.toml
 		// so no stripped intermediate config.toml is ever written to disk, and
 		// fail closed if scanning or stale-link cleanup fails.
-		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, opts.WorkingDirectory, config, logger)
+		syncResult, syncErr := syncCodexSkills(skillsRoot, home, opts.SharedHome, userHome, opts.WorkingDirectory, opts.PluginSkillRoot, config, logger)
 		if syncErr != nil {
 			sanitizedErr := sanitizeCodexSkillSyncError(syncErr)
 			if logger != nil {

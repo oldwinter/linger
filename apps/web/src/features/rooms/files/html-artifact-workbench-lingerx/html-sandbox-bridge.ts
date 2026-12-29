@@ -24,19 +24,43 @@ function isSafeLocalPreviewOrigin(parsed: URL): boolean {
   return false;
 }
 
-function parseSafeBaseUrl(rawHref: string | undefined): URL | null {
-  if (!rawHref) return null;
-  const trimmed = rawHref.trim();
-  if (!trimmed || hasControlChars(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === "https:" || isSafeLocalPreviewOrigin(parsed)) {
-      return parsed;
+const PREVIEW_SESSION_PREFIX_START_RE = /^\/v0\/document-previews(?:\/|$)/iu;
+const PREVIEW_SESSION_PATH_RE =
+  /^\/v0\/document-previews\/([A-Za-z0-9._~%-]+)\//u;
+
+interface ValidatedBaseContext {
+  readonly baseUrl: URL;
+  readonly cspSourcePrefix: string;
+  readonly allowedRewritePrefix: string;
+}
+
+function hasUnsafeBaseHrefChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code === 0x7f ||
+      code === 0x3b || // ;
+      code === 0x2c || // ,
+      code === 0x5c // \
+    ) {
+      return true;
     }
-    return null;
-  } catch {
-    return null;
   }
+  return /\s/u.test(value);
+}
+
+function hasEncodedTraversalOrBackslash(value: string): boolean {
+  const lower = value.toLowerCase();
+  if (lower.includes("%5c")) return true;
+  if (
+    lower.includes("%2e%2e") ||
+    lower.includes("..%2f") ||
+    lower.includes("%2f..")
+  ) {
+    return true;
+  }
+  return /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/u.test(lower);
 }
 
 function sanitizeCspOriginToken(origin: string): string | null {
@@ -45,20 +69,122 @@ function sanitizeCspOriginToken(origin: string): string | null {
   return origin;
 }
 
+function resolvePreviewSessionCspPrefix(
+  parsed: URL,
+  safeOrigin: string,
+): string | null {
+  const match = PREVIEW_SESSION_PATH_RE.exec(parsed.pathname);
+  if (!match?.[1]) return null;
+  const token = match[1];
+  const lowerToken = token.toLowerCase();
+  if (
+    token === "." ||
+    token === ".." ||
+    lowerToken.includes("%2e") ||
+    lowerToken.includes("%2f") ||
+    lowerToken.includes("%5c")
+  ) {
+    return null;
+  }
+  const candidate = `${safeOrigin}/v0/document-previews/${token}/`;
+  if (!/^https?:\/\/[^;\s,]+$/u.test(candidate)) return null;
+  return candidate;
+}
+
+function resolveDirectoryRewritePrefix(
+  parsed: URL,
+  safeOrigin: string,
+): string | null {
+  const lastSlash = parsed.pathname.lastIndexOf("/");
+  const dirPath =
+    lastSlash >= 0 ? parsed.pathname.slice(0, lastSlash + 1) : "/";
+  if (
+    hasUnsafeBaseHrefChars(dirPath) ||
+    hasEncodedTraversalOrBackslash(dirPath)
+  ) {
+    return null;
+  }
+  return `${safeOrigin}${dirPath}`;
+}
+
+function parseValidatedBaseContext(
+  rawHref: string | undefined,
+): ValidatedBaseContext | null {
+  if (
+    !rawHref ||
+    hasUnsafeBaseHrefChars(rawHref) ||
+    hasEncodedTraversalOrBackslash(rawHref)
+  ) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    if (rawHref.startsWith("/") && !rawHref.startsWith("//")) {
+      if (
+        typeof window === "undefined" ||
+        typeof window.location?.href !== "string"
+      ) {
+        return null;
+      }
+      parsed = new URL(rawHref, window.location.href);
+    } else {
+      parsed = new URL(rawHref);
+    }
+  } catch {
+    return null;
+  }
+
+  if (parsed.username || parsed.password) return null;
+  if (!(parsed.protocol === "https:" || isSafeLocalPreviewOrigin(parsed))) {
+    return null;
+  }
+
+  const safeOrigin = sanitizeCspOriginToken(parsed.origin);
+  if (!safeOrigin) return null;
+  if (
+    hasUnsafeBaseHrefChars(parsed.pathname) ||
+    hasEncodedTraversalOrBackslash(parsed.pathname)
+  ) {
+    return null;
+  }
+
+  // Fail closed for any /v0/document-previews/ path whose session token is invalid.
+  if (PREVIEW_SESSION_PREFIX_START_RE.test(parsed.pathname)) {
+    const sessionPrefix = resolvePreviewSessionCspPrefix(parsed, safeOrigin);
+    if (!sessionPrefix) return null;
+    return {
+      allowedRewritePrefix: sessionPrefix,
+      baseUrl: parsed,
+      cspSourcePrefix: sessionPrefix,
+    };
+  }
+
+  const directoryPrefix = resolveDirectoryRewritePrefix(parsed, safeOrigin);
+  if (!directoryPrefix) return null;
+  return {
+    allowedRewritePrefix: directoryPrefix,
+    baseUrl: parsed,
+    cspSourcePrefix: safeOrigin,
+  };
+}
+
 /**
  * Builds the sandboxed HTML preview CSP aligned with TeamHub's document preview
  * policy while strictly preserving zero-egress `connect-src 'none'`,
  * `frame-src 'none'`, `object-src 'none'`, and `form-action 'none'` and
  * disallowing wildcard plaintext `http:`.
+ *
+ * When `baseHref` targets a TeamHub `/v0/document-previews/<token>/` session,
+ * local HTTP subresource sources and `base-uri` are narrowed strictly to that
+ * validated preview-session directory prefix (and malformed preview-session
+ * URLs fail closed to `'none'`).
  */
 export function buildWorkbenchSandboxCsp(baseHref?: string): string {
-  const safeUrl = parseSafeBaseUrl(baseHref);
-  const safeOrigin = safeUrl ? sanitizeCspOriginToken(safeUrl.origin) : null;
+  const ctx = parseValidatedBaseContext(baseHref);
   const localHttpPrefix =
-    safeUrl && safeUrl.protocol === "http:" && safeOrigin
-      ? `${safeOrigin} `
-      : "";
-  const baseUriValue = safeOrigin ?? "'none'";
+    ctx && ctx.baseUrl.protocol === "http:" ? `${ctx.cspSourcePrefix} ` : "";
+  const baseUriValue = ctx ? ctx.cspSourcePrefix : "'none'";
   return `${[
     "default-src 'none'",
     `script-src 'unsafe-inline' ${localHttpPrefix}https: data: blob:`,
@@ -379,13 +505,13 @@ function scanStartTagEnd(html: string, startAfterName: number): number {
  * Linear-time raw-text / RCDATA element body scanner up to the matching end
  * tag (or EOF if unclosed). Tracks HTML5 script escaped / double-escaped state.
  */
-function scanRawTextElementEnd(
+function scanRawTextElementRange(
   html: string,
   bodyStart: number,
   lowerTagName: string,
-): number {
+): { readonly bodyEnd: number; readonly closeEnd: number } {
   const len = html.length;
-  if (lowerTagName === "plaintext") return len;
+  if (lowerTagName === "plaintext") return { bodyEnd: len, closeEnd: len };
 
   const tagLen = lowerTagName.length;
   const isScript = lowerTagName === "script";
@@ -435,12 +561,20 @@ function scanRawTextElementEnd(
           continue;
         }
         const closeEnd = scanStartTagEnd(html, afterName);
-        return closeEnd === -1 ? len : closeEnd;
+        return { bodyEnd: i, closeEnd: closeEnd === -1 ? len : closeEnd };
       }
     }
     i += 1;
   }
-  return len;
+  return { bodyEnd: len, closeEnd: len };
+}
+
+function scanRawTextElementEnd(
+  html: string,
+  bodyStart: number,
+  lowerTagName: string,
+): number {
+  return scanRawTextElementRange(html, bodyStart, lowerTagName).closeEnd;
 }
 
 interface HeadInjectionPoint {
@@ -581,6 +715,13 @@ function buildProbeScriptTag(nonce: string): string {
   const probeSource = `(function(){
 "use strict";
 try{if(document.currentScript)document.currentScript.remove();}catch(_e){}
+var NativeMessageChannel=typeof MessageChannel==="function"?MessageChannel:null;
+var nativePortProto=typeof MessagePort==="function"?MessagePort.prototype:null;
+var nativePortPost=nativePortProto&&typeof nativePortProto.postMessage==="function"?nativePortProto.postMessage:null;
+var nativePortStart=nativePortProto&&typeof nativePortProto.start==="function"?nativePortProto.start:null;
+var nativeParent=window.parent;
+var nativeParentPost=nativeParent&&typeof nativeParent.postMessage==="function"?nativeParent.postMessage:null;
+var nativeAddEventListener=typeof EventTarget==="function"&&EventTarget.prototype&&typeof EventTarget.prototype.addEventListener==="function"?EventTarget.prototype.addEventListener:null;
 var CHANNEL=${channelLiteral};
 var NONCE=${nonceLiteral};
 var MAX_ERRORS=${maxErrorsLiteral};
@@ -589,8 +730,50 @@ var mode="view";
 var prevCursor="";
 var hoverBox=null;
 var scrollRaf=0;
+var sendPortMessage=null;
+function onHostCommand(ev){
+  var d=ev&&ev.data;
+  if(!d||typeof d!=="object"||d.channel!==CHANNEL)return;
+  if(d.type==="set-mode"&&(d.mode==="view"||d.mode==="annotate")){
+    mode=d.mode;
+    if(document.documentElement){
+      if(mode==="annotate"){
+        prevCursor=document.documentElement.style.cursor||"";
+        document.documentElement.style.cursor="crosshair";
+      }else{
+        document.documentElement.style.cursor=prevCursor;
+        hideHoverBox();
+      }
+    }
+  }
+}
+if(NativeMessageChannel&&nativeParentPost){
+  try{
+    var channel=new NativeMessageChannel();
+    var port1=channel.port1;
+    var port2=channel.port2;
+    var postFn=nativePortPost||port1.postMessage;
+    if(typeof postFn==="function"){
+      sendPortMessage=postFn.bind(port1);
+    }
+    if(nativeAddEventListener){
+      nativeAddEventListener.call(port1,"message",onHostCommand);
+      if(nativePortStart){
+        try{nativePortStart.call(port1);}catch(_e){}
+      }else if(typeof port1.start==="function"){
+        try{port1.start();}catch(_e){}
+      }
+    }else{
+      port1.onmessage=onHostCommand;
+    }
+    nativeParentPost.call(nativeParent,{channel:CHANNEL,nonce:NONCE,type:"bridge-init"},"*",[port2]);
+  }catch(_e){
+    sendPortMessage=null;
+  }
+}
 function post(type,payload){
-  try{window.parent.postMessage({channel:CHANNEL,nonce:NONCE,type:type,payload:payload},"*");}catch(_e){}
+  if(!sendPortMessage)return;
+  try{sendPortMessage({channel:CHANNEL,nonce:NONCE,type:type,payload:payload});}catch(_e){}
 }
 function safeStr(v,maxLen){
   if(v==null)return "";
@@ -731,23 +914,6 @@ function scheduleScrollSync(){
 }
 window.addEventListener("scroll",scheduleScrollSync,{passive:true});
 window.addEventListener("resize",scheduleScrollSync,{passive:true});
-window.addEventListener("message",function(ev){
-  if(ev.source!==window.parent)return;
-  var d=ev.data;
-  if(!d||typeof d!=="object"||d.channel!==CHANNEL||d.nonce!==NONCE)return;
-  if(d.type==="set-mode"&&(d.mode==="view"||d.mode==="annotate")){
-    mode=d.mode;
-    if(document.documentElement){
-      if(mode==="annotate"){
-        prevCursor=document.documentElement.style.cursor||"";
-        document.documentElement.style.cursor="crosshair";
-      }else{
-        document.documentElement.style.cursor=prevCursor;
-        hideHoverBox();
-      }
-    }
-  }
-});
 function sendReady(){post("ready",readScroll());}
 if(document.readyState==="loading"){
   document.addEventListener("DOMContentLoaded",sendReady,{once:true});
@@ -760,10 +926,621 @@ window.addEventListener("load",sendReady,{once:true});
   return `<script data-lingerx-probe="1">${probeSource}</script>`;
 }
 
+const SRC_ATTR_TAGS = new Set([
+  "audio",
+  "embed",
+  "img",
+  "input",
+  "script",
+  "source",
+  "track",
+  "video",
+]);
+const SRCSET_ATTR_TAGS = new Set(["img", "source"]);
+const EXPLICIT_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
+
+const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = {
+  amp: "&",
+  apos: "'",
+  gt: ">",
+  lt: "<",
+  nbsp: "\u00a0",
+  quot: '"',
+};
+
+function safeUnicodeFromCodePoint(codePoint: number): string {
+  if (
+    !Number.isFinite(codePoint) ||
+    codePoint <= 0 ||
+    codePoint > 0x10ffff ||
+    (codePoint >= 0xd800 && codePoint <= 0xdfff)
+  ) {
+    return "\ufffd";
+  }
+  return String.fromCodePoint(codePoint);
+}
+
+/**
+ * Single-pass HTML attribute character reference decoder supporting standard
+ * named entities plus decimal (`&#32;`) and hexadecimal (`&#x20;`) numeric
+ * references without ever re-scanning emitted text.
+ */
+function decodeBasicHtmlEntities(value: string): string {
+  const len = value.length;
+  let out = "";
+  let i = 0;
+
+  while (i < len) {
+    const amp = value.indexOf("&", i);
+    if (amp === -1) {
+      return i === 0 ? value : out + value.slice(i);
+    }
+    if (amp > i) {
+      out += value.slice(i, amp);
+    }
+
+    const maxSemi = Math.min(len, amp + 12);
+    let semi = -1;
+    for (let p = amp + 1; p < maxSemi; p += 1) {
+      const c = value.charCodeAt(p);
+      if (c === 0x3b) {
+        semi = p;
+        break;
+      }
+      if (c === 0x26 || isAsciiWhitespace(c)) {
+        break;
+      }
+    }
+
+    if (semi > amp + 1) {
+      const entity = value.slice(amp + 1, semi);
+      let decoded: string | null = null;
+      if (entity.charCodeAt(0) === 0x23) {
+        const second = entity.charCodeAt(1);
+        if (second === 0x78 || second === 0x58) {
+          const hex = entity.slice(2);
+          if (/^[0-9a-fA-F]{1,6}$/u.test(hex)) {
+            decoded = safeUnicodeFromCodePoint(Number.parseInt(hex, 16));
+          }
+        } else {
+          const dec = entity.slice(1);
+          if (/^[0-9]{1,7}$/u.test(dec)) {
+            decoded = safeUnicodeFromCodePoint(Number.parseInt(dec, 10));
+          }
+        }
+      } else if (
+        Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, entity)
+      ) {
+        decoded = NAMED_HTML_ENTITIES[entity] ?? null;
+      }
+
+      if (decoded !== null) {
+        out += decoded;
+        i = semi + 1;
+        continue;
+      }
+    }
+
+    out += "&";
+    i = amp + 1;
+  }
+
+  return out;
+}
+
+function isHexDigitCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+/**
+ * Single-pass CSS Syntax Level 3 string escape decoder for quoted CSS
+ * `url("...")` / `url('...')` values (handles `\<1-6 hex>[ws]`, line
+ * continuations `\<newline>`, and literal character escapes).
+ */
+function decodeCssStringEscapes(raw: string): string {
+  const len = raw.length;
+  let out = "";
+  let i = 0;
+
+  while (i < len) {
+    const slash = raw.indexOf("\\", i);
+    if (slash === -1) {
+      return i === 0 ? raw : out + raw.slice(i);
+    }
+    if (slash > i) {
+      out += raw.slice(i, slash);
+    }
+    const next = slash + 1;
+    if (next >= len) {
+      out += "\ufffd";
+      break;
+    }
+    const nextCode = raw.charCodeAt(next);
+    if (
+      nextCode === 0x0d &&
+      next + 1 < len &&
+      raw.charCodeAt(next + 1) === 0x0a
+    ) {
+      i = next + 2;
+      continue;
+    }
+    if (nextCode === 0x0a || nextCode === 0x0d || nextCode === 0x0c) {
+      i = next + 1;
+      continue;
+    }
+    if (isHexDigitCode(nextCode)) {
+      let hexEnd = next + 1;
+      const maxHexEnd = Math.min(len, next + 6);
+      while (hexEnd < maxHexEnd && isHexDigitCode(raw.charCodeAt(hexEnd))) {
+        hexEnd += 1;
+      }
+      const codePoint = Number.parseInt(raw.slice(next, hexEnd), 16);
+      out += safeUnicodeFromCodePoint(codePoint);
+      let after = hexEnd;
+      if (after < len) {
+        const ws = raw.charCodeAt(after);
+        if (
+          ws === 0x0d &&
+          after + 1 < len &&
+          raw.charCodeAt(after + 1) === 0x0a
+        ) {
+          after += 2;
+        } else if (isAsciiWhitespace(ws)) {
+          after += 1;
+        }
+      }
+      i = after;
+      continue;
+    }
+    out += raw[next]!;
+    i = next + 1;
+  }
+
+  return out;
+}
+
+function resolveRelativeSubresourceUrl(
+  rawRef: string,
+  baseUrl: URL,
+  allowedPrefix: string,
+): string | null {
+  const trimmed = rawRef.trim();
+  if (!trimmed || hasControlChars(trimmed) || !allowedPrefix) return null;
+  if (
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("//") ||
+    EXPLICIT_URL_SCHEME_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  let resolved: URL;
+  try {
+    resolved = new URL(trimmed, baseUrl);
+  } catch {
+    return null;
+  }
+  if (resolved.origin !== baseUrl.origin) return null;
+  if (hasEncodedTraversalOrBackslash(resolved.pathname)) return null;
+  if (!resolved.href.startsWith(allowedPrefix)) return null;
+  return resolved.href;
+}
+
+function rewriteSrcsetAttribute(
+  decodedSrcset: string,
+  baseUrl: URL,
+  allowedPrefix: string,
+): string | null {
+  const len = decodedSrcset.length;
+  let i = 0;
+  let changed = false;
+  const parts: string[] = [];
+
+  while (i < len) {
+    while (
+      i < len &&
+      (isAsciiWhitespace(decodedSrcset.charCodeAt(i)) ||
+        decodedSrcset.charCodeAt(i) === 0x2c)
+    ) {
+      i += 1;
+    }
+    if (i >= len) break;
+
+    const urlStart = i;
+    while (i < len && !isAsciiWhitespace(decodedSrcset.charCodeAt(i))) {
+      i += 1;
+    }
+    let urlToken = decodedSrcset.slice(urlStart, i);
+    let descriptor = "";
+    if (urlToken.endsWith(",")) {
+      let end = urlToken.length;
+      while (end > 0 && urlToken.charCodeAt(end - 1) === 0x2c) {
+        end -= 1;
+      }
+      urlToken = urlToken.slice(0, end);
+    } else {
+      const descStart = i;
+      while (i < len && decodedSrcset.charCodeAt(i) !== 0x2c) {
+        i += 1;
+      }
+      descriptor = decodedSrcset.slice(descStart, i).trim();
+      if (i < len && decodedSrcset.charCodeAt(i) === 0x2c) i += 1;
+    }
+
+    const resolved = resolveRelativeSubresourceUrl(
+      urlToken,
+      baseUrl,
+      allowedPrefix,
+    );
+    if (resolved) {
+      changed = true;
+      parts.push(descriptor ? `${resolved} ${descriptor}` : resolved);
+    } else {
+      parts.push(descriptor ? `${urlToken} ${descriptor}` : urlToken);
+    }
+  }
+
+  return changed ? parts.join(", ") : null;
+}
+
+function isCssIdentChar(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f ||
+    code === 0x2d ||
+    code >= 0x80
+  );
+}
+
+function isIllegalUnquotedCssUrlChar(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    code === 0x7f ||
+    code === 0x22 || // "
+    code === 0x27 || // '
+    code === 0x28 || // (
+    code === 0x5c || // \
+    code === 0x3b || // ;
+    code === 0x7b || // {
+    code === 0x7d // }
+  );
+}
+
+function rewriteCssRelativeUrls(
+  css: string,
+  baseUrl: URL,
+  allowedPrefix: string,
+): string {
+  const len = css.length;
+  let out = "";
+  let lastEmit = 0;
+  let i = 0;
+
+  while (i < len) {
+    if (css.startsWith("/*", i)) {
+      const commentEnd = css.indexOf("*/", i + 2);
+      i = commentEnd === -1 ? len : commentEnd + 2;
+      continue;
+    }
+    const ch = css.charCodeAt(i);
+    if (ch === 0x22 || ch === 0x27) {
+      i += 1;
+      while (i < len) {
+        const q = css.charCodeAt(i);
+        if (q === 0x5c) {
+          i += 2;
+          continue;
+        }
+        if (q === ch) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (
+      (ch === 0x75 || ch === 0x55) &&
+      (i === 0 || !isCssIdentChar(css.charCodeAt(i - 1))) &&
+      i + 3 < len &&
+      css.slice(i, i + 4).toLowerCase() === "url("
+    ) {
+      let argStart = i + 4;
+      while (argStart < len && isAsciiWhitespace(css.charCodeAt(argStart))) {
+        argStart += 1;
+      }
+      if (argStart >= len) break;
+
+      const quote = css.charCodeAt(argStart);
+      if (quote === 0x22 || quote === 0x27) {
+        const valueStart = argStart + 1;
+        let p = valueStart;
+        while (p < len && css.charCodeAt(p) !== quote) {
+          if (css.charCodeAt(p) === 0x5c) p += 2;
+          else p += 1;
+        }
+        if (p >= len) break;
+        const rawUrl = decodeCssStringEscapes(css.slice(valueStart, p));
+        let afterQuote = p + 1;
+        while (
+          afterQuote < len &&
+          isAsciiWhitespace(css.charCodeAt(afterQuote))
+        ) {
+          afterQuote += 1;
+        }
+        if (afterQuote < len && css.charCodeAt(afterQuote) === 0x29) {
+          const resolved = resolveRelativeSubresourceUrl(
+            rawUrl,
+            baseUrl,
+            allowedPrefix,
+          );
+          if (resolved && !/["'()\\\s]/u.test(resolved)) {
+            out += `${css.slice(lastEmit, i)}url("${resolved}")`;
+            lastEmit = afterQuote + 1;
+          }
+          i = afterQuote + 1;
+          continue;
+        }
+        i = afterQuote;
+        continue;
+      }
+
+      // Single-pass strict O(n) scan for unquoted CSS url(...).
+      let p = argStart;
+      let urlEnd = argStart;
+      let seenTrailingWhitespace = false;
+      let closedAt = -1;
+      let abortChar = -1;
+      while (p < len) {
+        const c = css.charCodeAt(p);
+        if (c === 0x29) {
+          closedAt = p;
+          break;
+        }
+        if (isAsciiWhitespace(c)) {
+          seenTrailingWhitespace = true;
+          p += 1;
+          continue;
+        }
+        if (seenTrailingWhitespace || isIllegalUnquotedCssUrlChar(c)) {
+          abortChar = c;
+          break;
+        }
+        urlEnd = p + 1;
+        p += 1;
+      }
+
+      if (closedAt !== -1) {
+        const rawUrl = css.slice(argStart, urlEnd);
+        if (rawUrl) {
+          const resolved = resolveRelativeSubresourceUrl(
+            rawUrl,
+            baseUrl,
+            allowedPrefix,
+          );
+          if (resolved && !/["'()\\\s]/u.test(resolved)) {
+            out += `${css.slice(lastEmit, i)}url("${resolved}")`;
+            lastEmit = closedAt + 1;
+          }
+        }
+        i = closedAt + 1;
+        continue;
+      }
+
+      if (abortChar !== -1) {
+        i = abortChar === 0x28 ? Math.max(i + 4, p - 3) : Math.max(i + 4, p);
+        continue;
+      }
+
+      // Unclosed unquoted url( reaching EOF: never rescan earlier prefixes.
+      break;
+    }
+    i += 1;
+  }
+
+  return lastEmit === 0 ? css : out + css.slice(lastEmit);
+}
+
+function rewriteStartTagSubresourceAttributes(
+  tagText: string,
+  lowerTagName: string,
+  attrStartOffset: number,
+  baseUrl: URL,
+  allowedPrefix: string,
+): string {
+  const len = tagText.length;
+  let i = attrStartOffset;
+  let out = "";
+  let lastEmit = 0;
+
+  while (i < len) {
+    while (
+      i < len &&
+      (isAsciiWhitespace(tagText.charCodeAt(i)) ||
+        tagText.charCodeAt(i) === 0x2f)
+    ) {
+      i += 1;
+    }
+    if (i >= len || tagText.charCodeAt(i) === 0x3e) break;
+
+    const nameStart = i;
+    while (i < len) {
+      const c = tagText.charCodeAt(i);
+      if (isAsciiWhitespace(c) || c === 0x3d || c === 0x3e || c === 0x2f) break;
+      i += 1;
+    }
+    const attrName = tagText.slice(nameStart, i).toLowerCase();
+
+    while (i < len && isAsciiWhitespace(tagText.charCodeAt(i))) i += 1;
+    if (i >= len || tagText.charCodeAt(i) !== 0x3d) continue;
+    i += 1; // skip '='
+    while (i < len && isAsciiWhitespace(tagText.charCodeAt(i))) i += 1;
+    if (i >= len || tagText.charCodeAt(i) === 0x3e) break;
+
+    const valTokenStart = i;
+    const first = tagText.charCodeAt(i);
+    let rawVal: string;
+    let valTokenEnd = i;
+    if (first === 0x22 || first === 0x27) {
+      const close = tagText.indexOf(String.fromCharCode(first), i + 1);
+      if (close === -1) break;
+      rawVal = tagText.slice(i + 1, close);
+      valTokenEnd = close + 1;
+    } else {
+      while (
+        valTokenEnd < len &&
+        !isAsciiWhitespace(tagText.charCodeAt(valTokenEnd)) &&
+        tagText.charCodeAt(valTokenEnd) !== 0x3e
+      ) {
+        valTokenEnd += 1;
+      }
+      rawVal = tagText.slice(valTokenStart, valTokenEnd);
+    }
+    i = valTokenEnd;
+
+    let replacement: string | null = null;
+    if (
+      (attrName === "src" && SRC_ATTR_TAGS.has(lowerTagName)) ||
+      (attrName === "poster" && lowerTagName === "video") ||
+      (attrName === "href" && lowerTagName === "link")
+    ) {
+      replacement = resolveRelativeSubresourceUrl(
+        decodeBasicHtmlEntities(rawVal),
+        baseUrl,
+        allowedPrefix,
+      );
+    } else if (attrName === "srcset" && SRCSET_ATTR_TAGS.has(lowerTagName)) {
+      replacement = rewriteSrcsetAttribute(
+        decodeBasicHtmlEntities(rawVal),
+        baseUrl,
+        allowedPrefix,
+      );
+    } else if (attrName === "style") {
+      const decodedStyle = decodeBasicHtmlEntities(rawVal);
+      const rewrittenStyle = rewriteCssRelativeUrls(
+        decodedStyle,
+        baseUrl,
+        allowedPrefix,
+      );
+      if (rewrittenStyle !== decodedStyle) {
+        replacement = rewrittenStyle;
+      }
+    }
+
+    if (replacement !== null) {
+      out += `${tagText.slice(lastEmit, valTokenStart)}"${escapeHtmlAttribute(replacement)}"`;
+      lastEmit = valTokenEnd;
+    }
+  }
+
+  return lastEmit === 0 ? tagText : out + tagText.slice(lastEmit);
+}
+
+/**
+ * Resolves relative subresource URLs (`src`, `srcset`, `poster`, `<link href>`,
+ * and CSS `url(...)`) against the validated preview URL in linear time.
+ *
+ * Necessary because `apps/web/static-host.mjs` serves the parent Web document
+ * with `Content-Security-Policy: base-uri 'self'`, which `about:srcdoc` iframes
+ * inherit per CSP3 — blocking cross-origin `<base href>` elements when the
+ * preview host runs on a separate port or origin.
+ */
+function rewriteRelativeSubresourceUrls(
+  html: string,
+  baseUrl: URL,
+  allowedPrefix: string,
+): string {
+  const len = html.length;
+  let out = "";
+  let lastEmit = 0;
+  let i = 0;
+
+  while (i < len) {
+    const lt = html.indexOf("<", i);
+    if (lt === -1) break;
+    i = lt;
+
+    if (html.startsWith("<!--", i)) {
+      i = scanHtmlCommentEnd(html, i);
+      continue;
+    }
+    if (
+      i + 1 < len &&
+      (html.charCodeAt(i + 1) === 0x21 || html.charCodeAt(i + 1) === 0x3f)
+    ) {
+      const closeGt = html.indexOf(">", i + 2);
+      i = closeGt === -1 ? len : closeGt + 1;
+      continue;
+    }
+    if (i + 1 < len && html.charCodeAt(i + 1) === 0x2f) {
+      const closeGt = html.indexOf(">", i + 2);
+      i = closeGt === -1 ? len : closeGt + 1;
+      continue;
+    }
+    if (i + 1 < len && isAsciiAlpha(html.charCodeAt(i + 1))) {
+      let nameEnd = i + 2;
+      while (nameEnd < len && !isTagNameTerminator(html.charCodeAt(nameEnd))) {
+        nameEnd += 1;
+      }
+      const lowerTagName = html.slice(i + 1, nameEnd).toLowerCase();
+      const tagEnd = scanStartTagEnd(html, nameEnd);
+      if (tagEnd === -1) break;
+
+      const rawTag = html.slice(i, tagEnd);
+      const rewrittenTag = rewriteStartTagSubresourceAttributes(
+        rawTag,
+        lowerTagName,
+        nameEnd - i,
+        baseUrl,
+        allowedPrefix,
+      );
+      if (rewrittenTag !== rawTag) {
+        out += html.slice(lastEmit, i) + rewrittenTag;
+        lastEmit = tagEnd;
+      }
+
+      if (RAW_TEXT_ELEMENTS.has(lowerTagName)) {
+        const { bodyEnd, closeEnd } = scanRawTextElementRange(
+          html,
+          tagEnd,
+          lowerTagName,
+        );
+        if (lowerTagName === "style" && bodyEnd > tagEnd) {
+          const rawCss = html.slice(tagEnd, bodyEnd);
+          const rewrittenCss = rewriteCssRelativeUrls(
+            rawCss,
+            baseUrl,
+            allowedPrefix,
+          );
+          if (rewrittenCss !== rawCss) {
+            out += html.slice(lastEmit, tagEnd) + rewrittenCss;
+            lastEmit = bodyEnd;
+          }
+        }
+        i = closeEnd;
+        continue;
+      }
+
+      i = tagEnd;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return lastEmit === 0 ? html : out + html.slice(lastEmit);
+}
+
 /**
  * Instruments authored HTML with a zero-egress CSP meta tag, an optional safe
- * `<base>` element (only when the source lacks one), and a read-only head probe
- * script bound to the caller's 128-bit nonce.
+ * `<base>` element (only when the source lacks one), resolved relative
+ * subresource URLs confined to the validated preview session, and a read-only
+ * head probe script bound to the caller's 128-bit nonce.
  */
 export function buildInstrumentedHtmlDocument(
   rawHtml: string,
@@ -772,24 +1549,34 @@ export function buildInstrumentedHtmlDocument(
     readonly baseHref?: string;
   },
 ): string {
-  const safeBaseUrl = parseSafeBaseUrl(options.baseHref);
+  const baseCtx = parseValidatedBaseContext(options.baseHref);
+  const hasAuthorBase = hasExistingBaseTag(rawHtml);
+  const rewrittenHtml =
+    baseCtx && !hasAuthorBase
+      ? rewriteRelativeSubresourceUrls(
+          rawHtml,
+          baseCtx.baseUrl,
+          baseCtx.allowedRewritePrefix,
+        )
+      : rawHtml;
+
   const cspPolicy = buildWorkbenchSandboxCsp(options.baseHref);
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(cspPolicy)}">`;
   const baseTag =
-    safeBaseUrl && !hasExistingBaseTag(rawHtml)
-      ? `<base href="${escapeHtmlAttribute(safeBaseUrl.href)}">`
+    baseCtx && !hasAuthorBase
+      ? `<base href="${escapeHtmlAttribute(baseCtx.baseUrl.href)}">`
       : "";
   const headInjection = `${cspMeta}${baseTag}${buildProbeScriptTag(options.nonce)}`;
 
-  const target = findHeadInjectionPoint(rawHtml);
+  const target = findHeadInjectionPoint(rewrittenHtml);
   if (target.kind === "inside-head") {
-    return `${rawHtml.slice(0, target.insertAt)}${headInjection}${rawHtml.slice(target.insertAt)}`;
+    return `${rewrittenHtml.slice(0, target.insertAt)}${headInjection}${rewrittenHtml.slice(target.insertAt)}`;
   }
   if (target.kind === "after-html" || target.kind === "after-doctype") {
-    return `${rawHtml.slice(0, target.insertAt)}<head>${headInjection}</head>${rawHtml.slice(target.insertAt)}`;
+    return `${rewrittenHtml.slice(0, target.insertAt)}<head>${headInjection}</head>${rewrittenHtml.slice(target.insertAt)}`;
   }
 
-  return `<!doctype html><html><head><meta charset="utf-8">${headInjection}</head><body>${rawHtml}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8">${headInjection}</head><body>${rewrittenHtml}</body></html>`;
 }
 
 function readBoundedNonNegativeNumber(
@@ -828,19 +1615,58 @@ function parseScrollPayload(raw: unknown): SandboxScrollPayload | null {
 }
 
 /**
- * 5-layer host validator for messages coming from the sandboxed HTML preview:
- * 1. Exact `event.source === expectedSource` window identity check.
- * 2. Plain-object envelope check.
- * 3. Channel + 128-bit nonce equality check.
- * 4. Strict message type whitelist.
- * 5. Per-field finite number bounds & Unicode code-point truncation.
+ * Validates the one-time `bridge-init` handshake over public `window.onmessage`
+ * and returns the transferred private `MessagePort` for subsequent bidirectional
+ * communication.
  */
-export function parseBridgeMessage(
-  event: Pick<MessageEvent, "data" | "source">,
+export function parseBridgeInitHandshake(
+  event: Pick<MessageEvent, "data" | "origin" | "ports" | "source">,
   expectedSource: MessageEventSource | null,
   expectedNonce: string,
-): ParsedBridgeMessage | null {
+): MessagePort | null {
   if (!expectedSource || event.source !== expectedSource) return null;
+  if (event.origin !== "null") return null;
+  if (!expectedNonce || expectedNonce.length < 16) return null;
+
+  const data: unknown = event.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const envelope = data as Record<string, unknown>;
+
+  if (
+    envelope.channel !== HTML_WORKBENCH_BRIDGE_CHANNEL ||
+    envelope.type !== "bridge-init" ||
+    typeof envelope.nonce !== "string" ||
+    envelope.nonce !== expectedNonce
+  ) {
+    return null;
+  }
+
+  const ports = event.ports;
+  if (!ports || ports.length !== 1) return null;
+  const port = ports[0];
+  if (
+    !port ||
+    typeof port.postMessage !== "function" ||
+    typeof port.close !== "function"
+  ) {
+    return null;
+  }
+
+  return port;
+}
+
+/**
+ * Host validator for operational messages arriving strictly over the bound
+ * private `MessagePort` established during the one-time `bridge-init` handshake:
+ * 1. Plain-object envelope check.
+ * 2. Channel + 128-bit nonce equality check.
+ * 3. Strict message type whitelist.
+ * 4. Per-field finite number bounds & Unicode code-point truncation.
+ */
+export function parseBridgeMessage(
+  event: Pick<MessageEvent, "data">,
+  expectedNonce: string,
+): ParsedBridgeMessage | null {
   if (!expectedNonce || expectedNonce.length < 16) return null;
 
   const data: unknown = event.data;

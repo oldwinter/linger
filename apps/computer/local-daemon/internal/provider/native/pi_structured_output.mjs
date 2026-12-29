@@ -1,6 +1,96 @@
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
 
+const BUDGET_FIELD_RE = /^[a-z][a-z0-9_]{0,40}_budget(_tokens)?$/;
+const REASONING_BUDGET_FIELDS = [
+  "reasoning_budget_tokens",
+  "reasoning_budget",
+  "thinking_budget_tokens",
+  "thinking_budget",
+  "thinking_token_budget",
+  "reasoning_token_budget",
+];
+const NESTED_THINKING_BUDGET_KEYS = ["budget_tokens", "max_tokens", "budget"];
+const NESTED_REASONING_BUDGET_KEYS = ["max_tokens", "budget_tokens", "budget"];
+const ENVELOPE_KEYS = [
+  "schema",
+  "messages",
+  "reasoning_budget_tokens",
+  "reasoning_budget",
+  "reasoning_budget_field",
+  "thinking_budget",
+  "thinking_budget_tokens",
+  "thinking_token_budget",
+  "reasoning_token_budget",
+  "temperature",
+  "top_p",
+  "top_k",
+  "min_p",
+  "presence_penalty",
+  "repetition_penalty",
+  "sampling_defaults",
+  "max_tokens",
+  "disable_thinking",
+  "local_model",
+];
+
+function positiveTruncInt(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  const truncated = Math.trunc(value);
+  return truncated > 0 ? truncated : undefined;
+}
+
+function nonNegativeInt(value) {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    !Number.isSafeInteger(value)
+  ) {
+    return undefined;
+  }
+  return value === 0 ? 0 : value;
+}
+
+function isPlainRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isDisabledThinkingToken(value) {
+  if (value === false) {
+    return true;
+  }
+  if (typeof value !== "string") {
+    return false;
+  }
+  const normalized = value.trim().toLowerCase();
+  return (
+    normalized === "none" ||
+    normalized === "off" ||
+    normalized === "disabled" ||
+    normalized === "false"
+  );
+}
+
+function isNonPositiveFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value <= 0;
+}
+
+function finiteInRange(value, minVal, maxVal, { minExclusive = false } = {}) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  if (minExclusive ? value <= minVal : value < minVal) {
+    return undefined;
+  }
+  if (value > maxVal) {
+    return undefined;
+  }
+  return value;
+}
+
 const rawConfig = JSON.parse(
   readFileSync(new URL("./structured.json", import.meta.url), "utf8"),
 );
@@ -11,26 +101,117 @@ const isPlainObject =
 const isEnvelope =
   isPlainObject &&
   (Object.keys(rawConfig).length === 0 ||
-    "schema" in rawConfig ||
-    "messages" in rawConfig ||
-    "reasoning_budget_tokens" in rawConfig ||
-    "temperature" in rawConfig ||
-    "max_tokens" in rawConfig ||
-    "disable_thinking" in rawConfig);
+    ENVELOPE_KEYS.some((key) => key in rawConfig));
+const envelope = isEnvelope ? rawConfig : { schema: rawConfig };
 const {
   schema,
   messages,
-  reasoning_budget_tokens: budget,
-  temperature,
+  reasoning_budget_field: rawBudgetField,
+  temperature: rawTemperature,
+  top_p: rawTopP,
+  top_k: rawTopK,
+  min_p: rawMinP,
+  presence_penalty: rawPresencePenalty,
+  repetition_penalty: rawRepetitionPenalty,
+  sampling_defaults: rawSamplingDefaults,
   max_tokens: maxTokens,
   disable_thinking: disableThinking,
-} = isEnvelope ? rawConfig : { schema: rawConfig };
+  local_model: rawLocalModel,
+} = envelope;
+
+const explicitLocalModel =
+  typeof rawLocalModel === "boolean" ? rawLocalModel : undefined;
+
+const explicitBudgetField =
+  typeof rawBudgetField === "string" && BUDGET_FIELD_RE.test(rawBudgetField)
+    ? rawBudgetField
+    : "";
+
+const allBudgetFields =
+  explicitBudgetField && !REASONING_BUDGET_FIELDS.includes(explicitBudgetField)
+    ? [explicitBudgetField, ...REASONING_BUDGET_FIELDS]
+    : REASONING_BUDGET_FIELDS;
+
+let configuredBudget;
+let configuredBudgetField = explicitBudgetField || "reasoning_budget_tokens";
+let strictestConfigKey = "";
+for (const key of allBudgetFields) {
+  const parsed = positiveTruncInt(envelope[key]);
+  if (parsed !== undefined) {
+    if (configuredBudget === undefined || parsed < configuredBudget) {
+      configuredBudget = parsed;
+      strictestConfigKey = key;
+    }
+  }
+}
+if (!explicitBudgetField && strictestConfigKey) {
+  configuredBudgetField = strictestConfigKey;
+}
+
+const temperature = finiteInRange(rawTemperature, 0, 2);
+const topP = finiteInRange(rawTopP, 0, 1, { minExclusive: true });
+const topK = nonNegativeInt(rawTopK);
+const minP = finiteInRange(rawMinP, 0, 1);
+const presencePenalty = finiteInRange(rawPresencePenalty, -2, 2);
+const repetitionPenalty = finiteInRange(rawRepetitionPenalty, 0, 2, {
+  minExclusive: true,
+});
+const samplingDefaultsObj = isPlainRecord(rawSamplingDefaults)
+  ? rawSamplingDefaults
+  : {};
+const defaultTemperature = finiteInRange(samplingDefaultsObj.temperature, 0, 2);
+const defaultTopP = finiteInRange(samplingDefaultsObj.top_p, 0, 1, {
+  minExclusive: true,
+});
+const defaultTopK = nonNegativeInt(samplingDefaultsObj.top_k);
+const defaultMinP = finiteInRange(samplingDefaultsObj.min_p, 0, 1);
+const defaultPresencePenalty = finiteInRange(
+  samplingDefaultsObj.presence_penalty,
+  -2,
+  2,
+);
+const defaultRepetitionPenalty = finiteInRange(
+  samplingDefaultsObj.repetition_penalty,
+  0,
+  2,
+  { minExclusive: true },
+);
 const omlxCacheStoreOff = process.env.LINGER_PI_OMLX_CACHE_STORE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_STORE_OFF;
 const omlxCacheOff = process.env.LINGER_PI_OMLX_CACHE_OFF === "1";
 delete process.env.LINGER_PI_OMLX_CACHE_OFF;
 
 const OMLX_REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/;
+const OMLX_API_ENDPOINT_SUFFIX_RE =
+  /\/+(?:chat\/+completions|completions|responses|messages|embeddings|models)$/iu;
+const OMLX_TRAILING_V1_SEGMENT_RE = /\/+v1$/iu;
+
+function normalizeOmlxBasePath(rawPathname) {
+  return String(rawPathname ?? "")
+    .replace(/\/+$/u, "")
+    .replace(OMLX_API_ENDPOINT_SUFFIX_RE, "")
+    .replace(/\/+$/u, "");
+}
+
+function canonicalizeOmlxUrlParts(origin, basePath) {
+  const rootUrl = origin + basePath;
+  if (OMLX_TRAILING_V1_SEGMENT_RE.test(basePath)) {
+    const mountPath = basePath.replace(OMLX_TRAILING_V1_SEGMENT_RE, "");
+    const publishedUrl = origin + mountPath + "/v1";
+    return {
+      origin,
+      rootUrl,
+      publishedUrl,
+      baseUrl: publishedUrl,
+    };
+  }
+  return {
+    origin,
+    rootUrl,
+    publishedUrl: "",
+    baseUrl: rootUrl,
+  };
+}
 
 function parseStrictLoopbackOrigin(rawUrl) {
   const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
@@ -48,7 +229,7 @@ function parseStrictLoopbackOrigin(rawUrl) {
     if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
       return "";
     }
-    if (parsed.pathname.startsWith("/p/")) {
+    if (/^\/+p(?:\/|$)/u.test(parsed.pathname)) {
       return "";
     }
     return parsed.origin;
@@ -82,9 +263,14 @@ function hasStrictLoopbackTarget(event, ctx) {
 }
 
 function isLoopbackHttpBase(rawUrl) {
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) return undefined;
+  const value = rawUrl instanceof URL ? rawUrl.href : rawUrl;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes("?") || trimmed.includes("#")) {
+    return undefined;
+  }
   try {
-    const parsed = new URL(rawUrl.trim());
+    const parsed = new URL(trimmed);
     if (
       parsed.protocol !== "http:" ||
       !parsed.port ||
@@ -98,11 +284,75 @@ function isLoopbackHttpBase(rawUrl) {
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
     const isLoopback =
       host === "localhost" || host === "::1" || host === "127.0.0.1";
-    if (!isLoopback || parsed.pathname.startsWith("/p/")) return undefined;
-    return parsed;
+    if (!isLoopback || /^\/+p(?:\/|$)/u.test(parsed.pathname)) {
+      return undefined;
+    }
+    return canonicalizeOmlxUrlParts(
+      parsed.origin,
+      normalizeOmlxBasePath(parsed.pathname),
+    );
   } catch {
     return undefined;
   }
+}
+
+function findMatchingOmlxEntries(entries, reqTarget) {
+  if (!entries || entries.length === 0) {
+    return { matches: [], matchedPublished: false };
+  }
+  // Pass 1: match normalized published URLs (only final /v1 normalized) across
+  // all entries before falling back to raw-root matching.
+  if (reqTarget.publishedUrl) {
+    const barePublished = entries.filter(
+      (entry) =>
+        entry.publishedUrl === "" &&
+        entry.rootUrl + "/v1" === reqTarget.publishedUrl,
+    );
+    if (barePublished.length > 0) {
+      return { matches: barePublished, matchedPublished: true };
+    }
+    const exactPublished = entries.filter(
+      (entry) =>
+        entry.publishedUrl !== "" &&
+        entry.publishedUrl === reqTarget.publishedUrl,
+    );
+    if (exactPublished.length > 0) {
+      return { matches: exactPublished, matchedPublished: true };
+    }
+    const mountedV1BarePublished = entries.filter(
+      (entry) => entry.rootUrl + "/v1" === reqTarget.publishedUrl,
+    );
+    if (mountedV1BarePublished.length > 0) {
+      return { matches: mountedV1BarePublished, matchedPublished: true };
+    }
+  }
+  // Pass 2: raw-root fallback only when Pass 1 finds no published match.
+  const exactRoot = entries.filter(
+    (entry) => entry.rootUrl === reqTarget.rootUrl,
+  );
+  if (exactRoot.length > 0) {
+    return { matches: exactRoot, matchedPublished: false };
+  }
+  const bareOrigin = entries.filter((entry) => entry.rootUrl === entry.origin);
+  return { matches: bareOrigin, matchedPublished: false };
+}
+
+function resolvePendingOmlxConfig(queue, reqTarget) {
+  const { matches, matchedPublished } = findMatchingOmlxEntries(
+    queue,
+    reqTarget,
+  );
+  if (matches.length === 0) return undefined;
+  const cfg = matches[0];
+  const idx = queue.indexOf(cfg);
+  if (idx >= 0) queue.splice(idx, 1);
+  return {
+    cfg,
+    baseUrl:
+      matchedPublished && cfg.rootUrl !== reqTarget.rootUrl
+        ? reqTarget.publishedUrl
+        : reqTarget.rootUrl,
+  };
 }
 
 function readHeaderValue(rawHeaders, targetLower) {
@@ -154,27 +404,331 @@ const FIXED_TEMPERATURE_MODEL_RE =
 
 const CLAUDE_MODEL_RE = /(?:^|[/:])claude(?:[-_.\s:]|$)/iu;
 
-function isClaudeTemperatureBlocked(payload, payloadModel, requestedTemp) {
-  if (!CLAUDE_MODEL_RE.test(payloadModel)) return false;
-  if (typeof requestedTemp === "number" && requestedTemp > 1.0) {
+const LOCAL_MODEL_SELECTOR_PREFIXES = [
+  "localmodels-lib-",
+  "localmodels/",
+  "localmodels-library/",
+  "localmodels-llm/",
+  "local-llama/",
+  "llama.cpp/",
+  "llamacpp/",
+  "omlx/",
+  "omlx-",
+  "o-mlx/",
+  "o-mlx-",
+  "mlx/",
+  "mlx-",
+  "ollama/",
+  "lmstudio/",
+  "lm-studio/",
+  "local:",
+];
+
+const NON_LOCAL_MODEL_APIS = new Set([
+  "anthropic-messages",
+  "openai-responses",
+  "google-generative-ai",
+  "bedrock-converse-stream",
+]);
+
+function isByokProviderName(raw) {
+  if (typeof raw !== "string") return false;
+  const lower = raw.trim().toLowerCase();
+  return lower === "localmodels-byok" || lower.startsWith("localmodels-byok-");
+}
+
+function isByokModelSelector(raw) {
+  if (typeof raw !== "string") return false;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return false;
+  if (
+    lower === "localmodels-byok" ||
+    lower.endsWith("/localmodels-byok") ||
+    lower.startsWith("localmodels-byok/")
+  ) {
     return true;
   }
-  const thinkingType =
-    payload.thinking && typeof payload.thinking === "object"
-      ? String(payload.thinking.type ?? "").toLowerCase()
+  const slashIdx = lower.indexOf("/");
+  if (slashIdx < 0) return false;
+  const provider = lower.slice(0, slashIdx).trim();
+  const rest = lower.slice(slashIdx + 1).trim();
+  if (!rest) return false;
+  if (provider.startsWith("localmodels-byok-")) {
+    return true;
+  }
+  if (provider === "localmodels-library" || provider === "localmodels") {
+    const innerSlash = rest.indexOf("/");
+    if (innerSlash > 0) {
+      const innerProvider = rest.slice(0, innerSlash).trim();
+      const innerRest = rest.slice(innerSlash + 1).trim();
+      if (innerRest && isByokProviderName(innerProvider)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasLocalModelRemainder(value, prefix) {
+  if (!value.startsWith(prefix)) return false;
+  const rest = value.slice(prefix.length).trim();
+  if (!rest) return false;
+  if (prefix.endsWith("-")) {
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx >= 0) {
+      return (
+        rest.slice(0, slashIdx).trim() !== "" &&
+        rest.slice(slashIdx + 1).trim() !== ""
+      );
+    }
+  }
+  return true;
+}
+
+function isLocalModelSelector(modelId) {
+  if (typeof modelId !== "string") return false;
+  const lower = modelId.trim().toLowerCase();
+  if (
+    !lower ||
+    isByokModelSelector(lower) ||
+    lower === "extgw-magpie" ||
+    lower.startsWith("extgw-magpie/")
+  ) {
+    return false;
+  }
+  return LOCAL_MODEL_SELECTOR_PREFIXES.some((prefix) =>
+    hasLocalModelRemainder(lower, prefix),
+  );
+}
+
+function isLocalProviderName(provider, modelId) {
+  const lower =
+    typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  const trimmedModel = typeof modelId === "string" ? modelId.trim() : "";
+  const qualified = lower && trimmedModel ? `${lower}/${trimmedModel}` : "";
+  if (
+    !lower ||
+    lower === "extgw-magpie" ||
+    isByokProviderName(lower) ||
+    isByokModelSelector(qualified)
+  ) {
+    return false;
+  }
+  return (
+    lower === "localmodels" ||
+    lower === "localmodels-library" ||
+    lower === "localmodels-llm" ||
+    lower.startsWith("localmodels-lib-") ||
+    lower === "local-llama" ||
+    lower === "llama.cpp" ||
+    lower === "llamacpp" ||
+    lower === "omlx" ||
+    lower.startsWith("omlx-") ||
+    lower === "o-mlx" ||
+    lower.startsWith("o-mlx-") ||
+    lower === "mlx" ||
+    lower.startsWith("mlx-") ||
+    lower === "ollama" ||
+    lower === "lmstudio" ||
+    lower === "lm-studio"
+  );
+}
+
+function isAnthropicTarget(payloadModel, ctx) {
+  if (CLAUDE_MODEL_RE.test(payloadModel)) {
+    return true;
+  }
+  const api =
+    typeof ctx?.model?.api === "string"
+      ? ctx.model.api.trim().toLowerCase()
       : "";
+  if (api === "anthropic-messages" || api.startsWith("anthropic")) {
+    return true;
+  }
+  const provider =
+    typeof ctx?.model?.provider === "string"
+      ? ctx.model.provider.trim().toLowerCase()
+      : "";
+  if (provider === "anthropic") {
+    return true;
+  }
+  const ctxId = typeof ctx?.model?.id === "string" ? ctx.model.id.trim() : "";
+  return CLAUDE_MODEL_RE.test(ctxId);
+}
+
+function isLocalSamplingTarget(event, ctx, payloadModel) {
+  if (explicitLocalModel === false) {
+    return false;
+  }
+  if (isAnthropicTarget(payloadModel, ctx)) {
+    return false;
+  }
+  const ctxProvider =
+    typeof ctx?.model?.provider === "string"
+      ? ctx.model.provider.trim().toLowerCase()
+      : "";
+  const ctxId = typeof ctx?.model?.id === "string" ? ctx.model.id.trim() : "";
+  const ctxApi =
+    typeof ctx?.model?.api === "string"
+      ? ctx.model.api.trim().toLowerCase()
+      : "";
+  if (NON_LOCAL_MODEL_APIS.has(ctxApi)) {
+    return false;
+  }
+  if (ctxProvider !== "") {
+    return isLocalProviderName(ctxProvider, ctxId || payloadModel);
+  }
+  if (isByokModelSelector(ctxId) || isByokModelSelector(payloadModel)) {
+    return false;
+  }
+  if (explicitLocalModel === true) {
+    return true;
+  }
+  if (hasStrictLoopbackTarget(event, ctx)) {
+    return true;
+  }
+  return isLocalModelSelector(payloadModel);
+}
+
+function hasPayloadField(payload, key) {
+  return payload[key] !== undefined && payload[key] !== null;
+}
+
+function cloneStripNestedBudgetKeys(record, keys, keepKey = "") {
+  if (!isPlainRecord(record)) {
+    return undefined;
+  }
+  const cloned = { ...record };
+  for (const key of keys) {
+    if (key !== keepKey) {
+      delete cloned[key];
+    }
+  }
+  return Object.keys(cloned).length > 0 ? cloned : undefined;
+}
+
+function isPayloadThinkingDisabled(payload) {
+  if (isDisabledThinkingToken(payload.reasoning_effort)) {
+    return true;
+  }
+  if (payload.enable_thinking === false) {
+    return true;
+  }
+  if (
+    isPlainRecord(payload.chat_template_kwargs) &&
+    (payload.chat_template_kwargs.enable_thinking === false ||
+      payload.chat_template_kwargs.thinking === false)
+  ) {
+    return true;
+  }
+  if (isDisabledThinkingToken(payload.thinking)) {
+    return true;
+  }
+  if (isPlainRecord(payload.thinking)) {
+    if (
+      payload.thinking.enabled === false ||
+      isDisabledThinkingToken(payload.thinking.type) ||
+      isDisabledThinkingToken(payload.thinking.effort) ||
+      NESTED_THINKING_BUDGET_KEYS.some((key) =>
+        isNonPositiveFiniteNumber(payload.thinking[key]),
+      )
+    ) {
+      return true;
+    }
+  }
+  if (isDisabledThinkingToken(payload.reasoning)) {
+    return true;
+  }
+  if (isPlainRecord(payload.reasoning)) {
+    if (
+      payload.reasoning.enabled === false ||
+      isDisabledThinkingToken(payload.reasoning.effort) ||
+      isDisabledThinkingToken(payload.reasoning.type) ||
+      NESTED_REASONING_BUDGET_KEYS.some((key) =>
+        isNonPositiveFiniteNumber(payload.reasoning[key]),
+      )
+    ) {
+      return true;
+    }
+  }
+  for (const key of allBudgetFields) {
+    if (isNonPositiveFiniteNumber(payload[key])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasPositivePayloadBudget(payload) {
+  for (const key of allBudgetFields) {
+    if (positiveTruncInt(payload[key]) !== undefined) {
+      return true;
+    }
+  }
+  if (
+    isPlainRecord(payload.thinking) &&
+    NESTED_THINKING_BUDGET_KEYS.some(
+      (key) => positiveTruncInt(payload.thinking[key]) !== undefined,
+    )
+  ) {
+    return true;
+  }
+  if (
+    isPlainRecord(payload.reasoning) &&
+    NESTED_REASONING_BUDGET_KEYS.some(
+      (key) => positiveTruncInt(payload.reasoning[key]) !== undefined,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isClaudeTemperatureBlocked(
+  payload,
+  payloadModel,
+  requestedTemp,
+  isAnthropic,
+) {
+  if (!isAnthropic && !CLAUDE_MODEL_RE.test(payloadModel)) return false;
+  if (
+    (typeof requestedTemp === "number" && requestedTemp > 1.0) ||
+    (typeof payload.temperature === "number" && payload.temperature > 1.0)
+  ) {
+    return true;
+  }
+  const thinkingType = isPlainRecord(payload.thinking)
+    ? String(payload.thinking.type ?? "")
+        .trim()
+        .toLowerCase()
+    : "";
   if (thinkingType === "enabled" || thinkingType === "adaptive") {
     return true;
   }
-  if (typeof budget === "number" && budget > 0) {
+  if (
+    disableThinking !== true &&
+    (configuredBudget !== undefined || hasPositivePayloadBudget(payload))
+  ) {
     return true;
   }
   const effort =
     typeof payload.reasoning_effort === "string"
       ? payload.reasoning_effort.trim().toLowerCase()
       : "";
-  if (effort && effort !== "none" && effort !== "off") {
+  if (effort && !isDisabledThinkingToken(effort)) {
     return true;
+  }
+  if (isPlainRecord(payload.reasoning)) {
+    if (payload.reasoning.enabled === true) {
+      return true;
+    }
+    const rEffort =
+      typeof payload.reasoning.effort === "string"
+        ? payload.reasoning.effort.trim().toLowerCase()
+        : "";
+    if (rEffort && !isDisabledThinkingToken(rEffort)) {
+      return true;
+    }
   }
   return false;
 }
@@ -242,16 +796,29 @@ export default function registerStructuredOutputExtension(pi) {
       };
       listen("request:create", ({ request }) => {
         if (!request || request.method !== "POST") return;
-        const path = String(request.path ?? "").split("?", 1)[0];
-        if (!/\/(chat\/completions|messages|responses)$/.test(path)) return;
-        const origin = String(request.origin ?? "");
+        const path = String(request.path ?? "")
+          .split(/[?#]/u, 1)[0]
+          .replace(/\/+$/u, "");
+        if (
+          !path.startsWith("/") ||
+          !/\/(?:chat\/+completions|completions|messages|responses)$/iu.test(
+            path,
+          )
+        ) {
+          return;
+        }
+        const origin = String(request.origin ?? "").replace(/\/+$/u, "");
+        if (!origin) return;
+        const reqTarget = isLoopbackHttpBase(origin + path);
+        if (!reqTarget || reqTarget.origin !== origin) return;
         const queue = pendingByOrigin.get(origin);
-        if (!queue || queue.length === 0) return;
-        const cfg = queue.shift();
+        const resolved = resolvePendingOmlxConfig(queue, reqTarget);
+        if (!resolved) return;
+        const { cfg, baseUrl } = resolved;
         if (queue.length === 0) pendingByOrigin.delete(origin);
         const state = {
           origin: cfg.origin,
-          baseUrl: cfg.baseUrl,
+          baseUrl,
           model: cfg.model,
           send: cfg.send,
           requestId: "",
@@ -304,11 +871,21 @@ export default function registerStructuredOutputExtension(pi) {
     startTracking = (event, ctx) => {
       const baseRaw = ctx?.model?.baseUrl ?? ctx?.model?.baseURL;
       if (!hasStrictLoopbackTarget(event, ctx)) return;
-      const parsed = isLoopbackHttpBase(baseRaw);
-      if (!parsed || typeof ctx?.ui?.setStatus !== "function") return;
+      const baseTarget = isLoopbackHttpBase(baseRaw);
+      if (!baseTarget || typeof ctx?.ui?.setStatus !== "function") return;
+      let resolvedTarget = baseTarget;
+      if (resolvedTarget.rootUrl === resolvedTarget.origin) {
+        const eventTarget = isLoopbackHttpBase(
+          event?.baseUrl ?? event?.baseURL ?? event?.url,
+        );
+        if (eventTarget && eventTarget.origin === baseTarget.origin) {
+          resolvedTarget = eventTarget;
+        }
+      }
       const cfg = {
-        origin: parsed.origin,
-        baseUrl: parsed.origin,
+        origin: resolvedTarget.origin,
+        rootUrl: resolvedTarget.rootUrl,
+        publishedUrl: resolvedTarget.publishedUrl,
         model: typeof ctx?.model?.id === "string" ? ctx.model.id.trim() : "",
         send: ctx.ui.setStatus.bind(ctx.ui),
       };
@@ -327,21 +904,97 @@ export default function registerStructuredOutputExtension(pi) {
     }
     const payloadModel =
       typeof event.payload.model === "string" ? event.payload.model : "";
+    const isFixedTempModel = FIXED_TEMPERATURE_MODEL_RE.test(payloadModel);
+    const isAnthropic = isAnthropicTarget(payloadModel, ctx);
+    const isLocalTarget = isLocalSamplingTarget(event, ctx, payloadModel);
+    const hasExistingTopP = hasPayloadField(event.payload, "top_p");
+    const hasExistingTemp = hasPayloadField(event.payload, "temperature");
+    const effectiveTemperature =
+      temperature !== undefined
+        ? temperature
+        : isLocalTarget && !hasExistingTemp
+          ? defaultTemperature
+          : undefined;
+    const effectiveTopP =
+      topP !== undefined
+        ? topP
+        : isLocalTarget && !hasExistingTopP
+          ? defaultTopP
+          : undefined;
     const temperatureBlocked =
-      FIXED_TEMPERATURE_MODEL_RE.test(payloadModel) ||
-      isClaudeTemperatureBlocked(event.payload, payloadModel, temperature);
+      isFixedTempModel ||
+      isClaudeTemperatureBlocked(
+        event.payload,
+        payloadModel,
+        effectiveTemperature,
+        isAnthropic,
+      );
     const allowTemperature =
-      typeof temperature === "number" &&
-      Number.isFinite(temperature) &&
-      !temperatureBlocked;
+      effectiveTemperature !== undefined &&
+      !temperatureBlocked &&
+      !(isAnthropic && hasExistingTopP);
     const nextPayload = {
       ...event.payload,
       ...(messages ? { messages } : {}),
-      ...(budget ? { reasoning_budget_tokens: budget } : {}),
-      ...(allowTemperature ? { temperature } : {}),
+      ...(allowTemperature ? { temperature: effectiveTemperature } : {}),
     };
     if (temperatureBlocked) {
       delete nextPayload.temperature;
+    }
+    if (!isFixedTempModel) {
+      if (isAnthropic) {
+        if (
+          !temperatureBlocked &&
+          effectiveTopP !== undefined &&
+          !hasExistingTemp &&
+          !hasExistingTopP &&
+          nextPayload.temperature === undefined
+        ) {
+          nextPayload.top_p = effectiveTopP;
+        }
+      } else {
+        if (effectiveTopP !== undefined) {
+          nextPayload.top_p = effectiveTopP;
+        }
+        if (isLocalTarget) {
+          const effectiveTopK =
+            topK !== undefined
+              ? topK
+              : !hasPayloadField(event.payload, "top_k")
+                ? defaultTopK
+                : undefined;
+          const effectiveMinP =
+            minP !== undefined
+              ? minP
+              : !hasPayloadField(event.payload, "min_p")
+                ? defaultMinP
+                : undefined;
+          const effectivePresencePenalty =
+            presencePenalty !== undefined
+              ? presencePenalty
+              : !hasPayloadField(event.payload, "presence_penalty")
+                ? defaultPresencePenalty
+                : undefined;
+          const effectiveRepetitionPenalty =
+            repetitionPenalty !== undefined
+              ? repetitionPenalty
+              : !hasPayloadField(event.payload, "repetition_penalty")
+                ? defaultRepetitionPenalty
+                : undefined;
+          if (effectiveTopK !== undefined) {
+            nextPayload.top_k = effectiveTopK;
+          }
+          if (effectiveMinP !== undefined) {
+            nextPayload.min_p = effectiveMinP;
+          }
+          if (effectivePresencePenalty !== undefined) {
+            nextPayload.presence_penalty = effectivePresencePenalty;
+          }
+          if (effectiveRepetitionPenalty !== undefined) {
+            nextPayload.repetition_penalty = effectiveRepetitionPenalty;
+          }
+        }
+      }
     }
     // Emit only a single token-cap field (matching whichever key the provider
     // payload already uses) clamped to the minimum of all positive ceilings so
@@ -380,18 +1033,127 @@ export default function registerStructuredOutputExtension(pi) {
       }
     }
     if (disableThinking === true) {
-      const existingKwargs =
-        nextPayload.chat_template_kwargs &&
-        typeof nextPayload.chat_template_kwargs === "object" &&
-        !Array.isArray(nextPayload.chat_template_kwargs)
-          ? nextPayload.chat_template_kwargs
-          : {};
+      const existingKwargs = isPlainRecord(nextPayload.chat_template_kwargs)
+        ? nextPayload.chat_template_kwargs
+        : {};
       nextPayload.chat_template_kwargs = {
         ...existingKwargs,
         enable_thinking: false,
       };
       nextPayload.enable_thinking = false;
       delete nextPayload.reasoning_effort;
+      delete nextPayload.thinking;
+      delete nextPayload.reasoning;
+      for (const key of allBudgetFields) {
+        delete nextPayload[key];
+      }
+    } else if (
+      configuredBudget !== undefined &&
+      !isPayloadThinkingDisabled(nextPayload)
+    ) {
+      // Emit a single reasoning-budget field clamped to the lowest positive
+      // budget across both top-level aliases and nested thinking/reasoning
+      // objects so a tighter caller/gear cap is never raised and conflicting
+      // budget keys are never emitted together.
+      let clampedBudget = configuredBudget;
+      let strictestTopKey = "";
+      let strictestTopBudget;
+      for (const key of allBudgetFields) {
+        const existing = positiveTruncInt(nextPayload[key]);
+        if (existing !== undefined) {
+          if (
+            strictestTopBudget === undefined ||
+            existing < strictestTopBudget
+          ) {
+            strictestTopBudget = existing;
+            strictestTopKey = key;
+          }
+          if (existing < clampedBudget) {
+            clampedBudget = existing;
+          }
+        }
+      }
+      let strictestNested;
+      const scanNestedBudgets = (container, keys) => {
+        const record = nextPayload[container];
+        if (!isPlainRecord(record)) {
+          return;
+        }
+        for (const key of keys) {
+          const existing = positiveTruncInt(record[key]);
+          if (existing !== undefined) {
+            if (!strictestNested || existing < strictestNested.budget) {
+              strictestNested = { container, key, budget: existing };
+            }
+            if (existing < clampedBudget) {
+              clampedBudget = existing;
+            }
+          }
+        }
+      };
+      scanNestedBudgets("thinking", NESTED_THINKING_BUDGET_KEYS);
+      scanNestedBudgets("reasoning", NESTED_REASONING_BUDGET_KEYS);
+
+      const useNested =
+        !explicitBudgetField &&
+        strictestNested !== undefined &&
+        (strictestTopBudget === undefined ||
+          strictestNested.budget <= strictestTopBudget);
+
+      if (useNested) {
+        for (const key of allBudgetFields) {
+          delete nextPayload[key];
+        }
+        for (const [container, keys] of [
+          ["thinking", NESTED_THINKING_BUDGET_KEYS],
+          ["reasoning", NESTED_REASONING_BUDGET_KEYS],
+        ]) {
+          if (!isPlainRecord(nextPayload[container])) {
+            continue;
+          }
+          const keepKey =
+            strictestNested.container === container ? strictestNested.key : "";
+          const cleaned = cloneStripNestedBudgetKeys(
+            nextPayload[container],
+            keys,
+            keepKey,
+          );
+          if (cleaned) {
+            if (keepKey) {
+              cleaned[keepKey] = clampedBudget;
+            }
+            nextPayload[container] = cleaned;
+          } else {
+            delete nextPayload[container];
+          }
+        }
+      } else {
+        const targetKey =
+          explicitBudgetField || strictestTopKey || configuredBudgetField;
+        for (const key of allBudgetFields) {
+          if (key !== targetKey) {
+            delete nextPayload[key];
+          }
+        }
+        for (const [container, keys] of [
+          ["thinking", NESTED_THINKING_BUDGET_KEYS],
+          ["reasoning", NESTED_REASONING_BUDGET_KEYS],
+        ]) {
+          if (!isPlainRecord(nextPayload[container])) {
+            continue;
+          }
+          const cleaned = cloneStripNestedBudgetKeys(
+            nextPayload[container],
+            keys,
+          );
+          if (cleaned) {
+            nextPayload[container] = cleaned;
+          } else {
+            delete nextPayload[container];
+          }
+        }
+        nextPayload[targetKey] = clampedBudget;
+      }
     }
     // A warm-up only needs the model to read the prompt. It starts this
     // process, so its request is the first one. The environment holds the mark
@@ -402,7 +1164,7 @@ export default function registerStructuredOutputExtension(pi) {
       nextPayload.max_tokens = 1;
       warmup = "capped";
     }
-    if (schema && typeof schema === "object") {
+    if (isPlainRecord(schema)) {
       nextPayload.response_format = {
         type: "json_schema",
         json_schema: {

@@ -17,6 +17,8 @@ Start here to install, configure, and use LingerX across macOS, Windows, Linux, 
 
 ## Engineering, Deployment & Operations Guides
 
+See the [architecture overview](./architecture.md) for component relationships and the [architecture decision records](./adr/README.md) for the choices behind them.
+
 | Guide                                                               | What it covers                                                                                                 |
 | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | [Local Inference](./local-inference.md)                             | Local model engines, Model Autopilot planning, and BYOK/local server integration                               |

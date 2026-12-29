@@ -368,7 +368,8 @@ export function DesktopUpdateSheet({
         if (
           reason === "unsafe_runtime_path" ||
           reason === "platform_unsupported" ||
-          reason === "daemon_not_detachable"
+          reason === "daemon_not_detachable" ||
+          reason === "desktop_owned_runtime_proxy"
         ) {
           return t(m.subWaitingCleanRestart);
         }

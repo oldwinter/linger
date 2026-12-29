@@ -42,6 +42,7 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
+import { channelName } from "@/i18n/channel-name";
 import { useT } from "@/i18n/use-translation";
 
 import { BrandMark } from "@/components/ui/brand-mark";
@@ -519,7 +520,7 @@ export function RoomChatComposerSection({
     room.kind === "direct" ? (directPeerName ?? room.name) : room.name;
   const voiceModeTarget = useMemo(
     () =>
-      offersVoiceMaterials
+      !directPeerState.blockedPlugin && offersVoiceMaterials
         ? {
             accountId: draftScope.accountId,
             roomId,
@@ -530,6 +531,7 @@ export function RoomChatComposerSection({
         : undefined,
     [
       directAgentPeer,
+      directPeerState.blockedPlugin,
       draftScope.accountId,
       offersVoiceMaterials,
       roomId,
@@ -1944,6 +1946,7 @@ export function RoomChatComposerSection({
             ) : undefined
           }
           onSend={handleSend}
+          sendBlocked={Boolean(directPeerState.blockedPlugin)}
           isVoiceDraftCurrent={(expected) =>
             readRoomComposerDraft(draftScope).body === expected
           }
@@ -2156,7 +2159,11 @@ export function ChannelViewOnlyBanner({
   status,
 }: ChannelViewOnlyBannerProps) {
   const t = useT();
-  const channelLabel = channelDisplayName(channel, t, roomName);
+  const channelLabel = channelDisplayName(
+    channel,
+    t,
+    channelName(t, channel, roomName),
+  );
   const degraded = resolveChannelBannerPresentation({
     channelLabel,
     status,
@@ -2173,7 +2180,6 @@ export function ChannelViewOnlyBanner({
   const actionLabel = degraded
     ? degraded.actionLabel
     : t(anotherMeChannelsMessages.manageChannelAction);
-
   return (
     <div className="px-4 pb-4 pt-2">
       <div

@@ -19,7 +19,11 @@ import { EventBus, ModuleHost } from "../modules.js";
 import type { DesktopPermissionHost } from "../system-permissions.js";
 import { tempDirectory } from "../test-support.js";
 import type { GlobalDictationAsrClient } from "./asr-client.js";
-import { createDefaultAudioCapture } from "./audio-capture.js";
+import {
+  AudioCaptureError,
+  DEFAULT_CAPTURE_STARTUP_PROBE_MS,
+  createDefaultAudioCapture,
+} from "./audio-capture.js";
 import type {
   GlobalDictationCapsulePayload,
   GlobalDictationCapsuleView,
@@ -125,6 +129,7 @@ function createHarness(opts: HarnessOptions = {}) {
       capsulePayloads.push(payload);
     }),
     setExpanded: vi.fn(),
+    setLanguage: vi.fn(),
     hide: vi.fn(() => {
       capsuleVisible = false;
     }),
@@ -269,6 +274,9 @@ function createHarness(opts: HarnessOptions = {}) {
     controller,
     host,
     clipboard,
+    setCapsuleVisible: (next: boolean) => {
+      capsuleVisible = next;
+    },
     capsuleView,
     capsulePayloads,
     escapeHook,
@@ -1022,13 +1030,17 @@ describe("GlobalDictationController", () => {
     controller.updateSettings({ enabled: true, mode: "hands_free" });
 
     // 1. 5-minute circuit breaker escalates hung child #1 to SIGKILL.
-    await controller.handleShortcutPress();
+    const start1 = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await start1;
     const pid1 = nextPid;
     await vi.advanceTimersByTimeAsync(GLOBAL_DICTATION_MAX_DURATION_MS + 200);
     expect(signalsByPid.get(pid1)).toEqual(["SIGTERM", "SIGKILL"]);
 
     // 2. Meeting recording preemption escalates hung child #2 to SIGKILL.
-    await controller.handleShortcutPress();
+    const start2 = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await start2;
     const pid2 = nextPid;
     bus.emit("meeting-recording.changed", true);
     expect(signalsByPid.get(pid2)).toEqual(["SIGTERM"]);
@@ -1037,7 +1049,9 @@ describe("GlobalDictationController", () => {
 
     // 3. App quit / host.stop() escalates hung child #3 to SIGKILL and waits for exit.
     bus.emit("meeting-recording.changed", false);
-    await controller.handleShortcutPress();
+    const start3 = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await start3;
     const pid3 = nextPid;
     const stopPromise = host.stop("quit");
     expect(signalsByPid.get(pid3)).toEqual(["SIGTERM"]);
@@ -1440,7 +1454,9 @@ describe("GlobalDictationController", () => {
       mode: "hold_to_talk",
       livePreviewEnabled: false,
     });
-    await controller.handleShortcutPress();
+    const firstPress = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await firstPress;
     spawnedChildren[0]!.stdout.write(Buffer.from([1, 2, 3, 4]));
     await vi.advanceTimersByTimeAsync(4_500);
     expect(seenPartialWavs).toHaveLength(0);
@@ -1451,7 +1467,9 @@ describe("GlobalDictationController", () => {
     // 2. livePreviewEnabled: true -> skips ticks while ASR partial is in flight,
     //    and zeroizes partial WAV buffers in finally once ASR settles.
     controller.updateSettings({ livePreviewEnabled: true });
-    await controller.handleShortcutPress();
+    const secondPress = controller.handleShortcutPress();
+    await vi.advanceTimersByTimeAsync(DEFAULT_CAPTURE_STARTUP_PROBE_MS);
+    await secondPress;
     spawnedChildren[1]!.stdout.write(Buffer.from([10, 20, 30, 40]));
     await vi.advanceTimersByTimeAsync(1_500);
     expect(seenPartialWavs).toHaveLength(1);
@@ -1493,5 +1511,920 @@ describe("GlobalDictationController", () => {
     expect(transcribeSpy.mock.calls.length).toBe(callsAfterCrash);
 
     await host.stop("quit");
+  });
+
+  it("propagates language.changed events to the capsule view", async () => {
+    const h = createHarness();
+    await h.host.start();
+
+    h.bus.emit("language.changed", "zh-CN");
+    expect(h.capsuleView.setLanguage).toHaveBeenCalledWith("zh-CN");
+
+    h.bus.emit("language.changed", "en");
+    expect(h.capsuleView.setLanguage).toHaveBeenCalledWith("en");
+
+    await h.host.stop("quit");
+  });
+
+  it("P2-1: keeps Escape dismissal active while non-focusable fallback or blocked capsule is visible and unregisters on hide/close", async () => {
+    const h = createHarness({
+      finalText: "fallback text retained in memory",
+      probeResult: { status: "not_editable", isSecureInput: false },
+    });
+    await h.host.start();
+    h.controller.updateSettings({
+      enabled: true,
+      mode: "hold_to_talk",
+      autoInject: false,
+    });
+
+    await h.controller.handleShortcutPress();
+    expect(h.escapeHook.register).toHaveBeenCalledTimes(1);
+    expect(h.escapeHook.unregister).not.toHaveBeenCalled();
+
+    // Stopping listening enters fallback_memory_only with the capsule visible:
+    // Escape hook MUST remain registered (never unregistered while visible).
+    const fallbackRes = await h.controller.handleShortcutRelease();
+    expect(fallbackRes.state.state).toBe("fallback_memory_only");
+    expect(fallbackRes.state.noticeCode).toBe("auto_inject_disabled");
+    expect(h.capsuleView.isVisible()).toBe(true);
+    expect(h.escapeHook.unregister).not.toHaveBeenCalled();
+
+    // Pressing Escape dismisses the non-focusable fallback capsule and unregisters Escape cleanly.
+    h.triggerEscape();
+    await vi.waitFor(() => {
+      expect(h.capsuleView.isVisible()).toBe(false);
+    });
+    expect(h.controller.getState().state).toBe("idle");
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(1);
+    // RAM buffer remains copyable until explicitly cleared/disabled/quit.
+    expect(h.controller.getState().hasLastDictation).toBe(true);
+
+    // Clearing last dictation while fallback capsule is visible also unregisters Escape cleanly.
+    await h.controller.handleShortcutPress();
+    await h.controller.handleShortcutRelease();
+    expect(h.capsuleView.isVisible()).toBe(true);
+    expect(h.escapeHook.register).toHaveBeenCalledTimes(2);
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(1);
+    h.controller.clearLastDictation();
+    expect(h.capsuleView.isVisible()).toBe(false);
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(2);
+
+    // External capsule close/crash releases Escape hook immediately.
+    await h.controller.handleShortcutPress();
+    await h.controller.handleShortcutRelease();
+    expect(h.escapeHook.register).toHaveBeenCalledTimes(3);
+    h.capsuleView.hide();
+    h.controller.handleCapsuleClosed();
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(3);
+
+    await h.host.stop("quit");
+  });
+
+  it("P3-5: maps no-audio-input-device capture errors to actionable no_audio_input_device guidance instead of microphone_permission_missing", async () => {
+    const h = createHarness({
+      platform: "win32",
+      microphoneState: "granted",
+    });
+    h.audioCaptureStartSpy.mockRejectedValueOnce(
+      new AudioCaptureError(
+        "no_audio_input_device",
+        "No Windows microphone (DirectShow audio capture device) was found.",
+      ),
+    );
+    await h.host.start();
+    h.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+
+    const res = await h.controller.handleShortcutPress();
+    expect(res.ok).toBe(false);
+    expect(res.blockedReason).toBe("no_audio_input_device");
+    expect(res.blockedReason).not.toBe("microphone_permission_missing");
+    expect(res.state.state).toBe("blocked");
+    expect(res.state.blockedReason).toBe("no_audio_input_device");
+    expect(res.state.noticeCode).toBe("no_audio_input_device");
+    expect(res.state.noticeMessage).toMatch(/No microphone detected/i);
+    // Capsule stays visible with Escape active so user can dismiss the error notice.
+    expect(h.capsuleView.isVisible()).toBe(true);
+    expect(h.escapeHook.register).toHaveBeenCalledTimes(2);
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(1);
+    h.triggerEscape();
+    await vi.waitFor(() => {
+      expect(h.capsuleView.isVisible()).toBe(false);
+    });
+    expect(h.escapeHook.unregister).toHaveBeenCalledTimes(2);
+
+    await h.host.stop("quit");
+  });
+
+  it("aborts active listening, transcribing, and injecting sessions cleanly on external capsule visibility loss and preserves non-active dismissal", async () => {
+    vi.useFakeTimers();
+
+    const createActiveTrackingHarness = () => {
+      const h = createHarness({
+        finalText: "should not be injected after close",
+      });
+      let activeEscapeCount = 0;
+      vi.mocked(h.escapeHook.register).mockImplementation(() => {
+        activeEscapeCount += 1;
+      });
+      vi.mocked(h.escapeHook.unregister).mockImplementation(() => {
+        activeEscapeCount -= 1;
+      });
+      return {
+        ...h,
+        getActiveEscapeCount: () => activeEscapeCount,
+      };
+    };
+
+    // 1. External capsule close during listening aborts capture, clears timers,
+    //    transitions to idle, and unregisters Escape without double-closing.
+    const hListen = createActiveTrackingHarness();
+    await hListen.host.start();
+    hListen.controller.updateSettings({ enabled: true, mode: "hands_free" });
+
+    await hListen.controller.handleShortcutPress();
+    expect(hListen.controller.getState().state).toBe("listening");
+    expect(hListen.controller.getState().capsuleVisible).toBe(true);
+    expect(hListen.getActiveEscapeCount()).toBe(1);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+    const listenSignal = hListen.getLastCaptureAbortSignal();
+    const listenHideCallsBefore = vi.mocked(hListen.capsuleView.hide).mock.calls
+      .length;
+    // Simulate external close even before capsuleView.isVisible() flips.
+    hListen.controller.handleCapsuleClosed();
+
+    expect(listenSignal?.aborted).toBe(true);
+    expect(hListen.captureCancelSpy).toHaveBeenCalledTimes(1);
+    expect(hListen.controller.getState().state).toBe("idle");
+    expect(hListen.controller.getState().activeSessionId).toBeNull();
+    expect(hListen.controller.getState().capsuleVisible).toBe(false);
+    expect(hListen.getActiveEscapeCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(hListen.capsuleView.hide).toHaveBeenCalledTimes(
+      listenHideCallsBefore,
+    );
+
+    // Advancing past the circuit-breaker interval never restarts capture or injects text.
+    await vi.advanceTimersByTimeAsync(GLOBAL_DICTATION_MAX_DURATION_MS + 5_000);
+    expect(hListen.controller.getState().state).toBe("idle");
+    expect(hListen.captureStopSpy).not.toHaveBeenCalled();
+    expect(hListen.textInjector.injectText).not.toHaveBeenCalled();
+    expect(hListen.getActiveEscapeCount()).toBe(0);
+    await hListen.host.stop("quit");
+
+    // 2. External capsule close during transcribing aborts ASR and stays idle across ticks.
+    const hTranscribe = createActiveTrackingHarness();
+    let resolveTranscribe!: (value: {
+      text: string;
+      transcriptionDestination: "local";
+      providerLabel: string;
+    }) => void;
+    let transcribeSignal: AbortSignal | undefined;
+    hTranscribe.asrTranscribeSpy.mockImplementationOnce(
+      ({ signal }) =>
+        new Promise((resolve) => {
+          transcribeSignal = signal;
+          resolveTranscribe = resolve;
+        }),
+    );
+    await hTranscribe.host.start();
+    hTranscribe.controller.updateSettings({
+      enabled: true,
+      mode: "hold_to_talk",
+    });
+
+    await hTranscribe.controller.handleShortcutPress();
+    const releasePromise = hTranscribe.controller.handleShortcutRelease();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hTranscribe.controller.getState().state).toBe("transcribing");
+    expect(hTranscribe.getActiveEscapeCount()).toBe(1);
+
+    hTranscribe.capsuleView.hide();
+    const transcribeHideCallsBefore = vi.mocked(hTranscribe.capsuleView.hide)
+      .mock.calls.length;
+    hTranscribe.controller.handleCapsuleClosed();
+
+    expect(transcribeSignal?.aborted).toBe(true);
+    expect(hTranscribe.controller.getState().state).toBe("idle");
+    expect(hTranscribe.controller.getState().activeSessionId).toBeNull();
+    expect(hTranscribe.controller.getState().capsuleVisible).toBe(false);
+    expect(hTranscribe.getActiveEscapeCount()).toBe(0);
+    expect(hTranscribe.capsuleView.hide).toHaveBeenCalledTimes(
+      transcribeHideCallsBefore,
+    );
+
+    resolveTranscribe({
+      text: "late transcript",
+      transcriptionDestination: "local",
+      providerLabel: "Local ASR",
+    });
+    const transcribeOutcome = await releasePromise;
+    await Promise.resolve();
+    expect(transcribeOutcome.ok).toBe(false);
+    expect(hTranscribe.controller.getState().state).toBe("idle");
+    expect(hTranscribe.controller.getState().hasLastDictation).toBe(false);
+    expect(hTranscribe.platformProbe.probeFocusTarget).not.toHaveBeenCalled();
+    expect(hTranscribe.textInjector.injectText).not.toHaveBeenCalled();
+    expect(hTranscribe.getActiveEscapeCount()).toBe(0);
+    await hTranscribe.host.stop("quit");
+
+    // 3. External capsule close during injecting (both focus probe and text injection)
+    //    aborts active work cleanly, never falls back, and unregisters Escape.
+    const hProbe = createActiveTrackingHarness();
+    let resolveProbe!: (result: GlobalDictationFocusProbeResult) => void;
+    let probeSignal: AbortSignal | undefined;
+    vi.mocked(hProbe.platformProbe.probeFocusTarget).mockImplementationOnce(
+      (signal) =>
+        new Promise((resolve) => {
+          probeSignal = signal;
+          resolveProbe = resolve;
+        }),
+    );
+    await hProbe.host.start();
+    hProbe.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+
+    await hProbe.controller.handleShortcutPress();
+    const probeRelease = hProbe.controller.handleShortcutRelease();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hProbe.controller.getState().state).toBe("injecting");
+    expect(hProbe.getActiveEscapeCount()).toBe(1);
+
+    hProbe.capsuleView.hide();
+    hProbe.controller.handleCapsuleClosed();
+    expect(probeSignal?.aborted).toBe(true);
+    expect(hProbe.controller.getState().state).toBe("idle");
+    expect(hProbe.getActiveEscapeCount()).toBe(0);
+
+    resolveProbe({
+      status: "editable",
+      isSecureInput: false,
+      appName: "Notes",
+    });
+    const probeOutcome = await probeRelease;
+    await Promise.resolve();
+    expect(probeOutcome.ok).toBe(false);
+    expect(hProbe.textInjector.injectText).not.toHaveBeenCalled();
+    expect(hProbe.controller.getState().state).toBe("idle");
+    expect(hProbe.controller.getState().hasLastDictation).toBe(false);
+    expect(hProbe.getActiveEscapeCount()).toBe(0);
+    await hProbe.host.stop("quit");
+
+    const hInject = createActiveTrackingHarness();
+    let resolveInject!: (result: GlobalDictationInjectResult) => void;
+    let injectSignal: AbortSignal | undefined;
+    vi.mocked(hInject.textInjector.injectText).mockImplementationOnce(
+      (_text, opts) =>
+        new Promise((resolve) => {
+          injectSignal = opts?.signal;
+          resolveInject = resolve;
+        }),
+    );
+    await hInject.host.start();
+    hInject.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+
+    await hInject.controller.handleShortcutPress();
+    const injectRelease = hInject.controller.handleShortcutRelease();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(hInject.controller.getState().state).toBe("injecting");
+    expect(hInject.getActiveEscapeCount()).toBe(1);
+
+    hInject.capsuleView.hide();
+    hInject.controller.handleCapsuleClosed();
+    expect(injectSignal?.aborted).toBe(true);
+    expect(hInject.controller.getState().state).toBe("idle");
+    expect(hInject.getActiveEscapeCount()).toBe(0);
+
+    resolveInject({
+      ok: false,
+      reason: "injection_failed",
+      message: "Aborted during injection.",
+    });
+    const injectOutcome = await injectRelease;
+    await Promise.resolve();
+    expect(injectOutcome.ok).toBe(false);
+    expect(hInject.controller.getState().state).toBe("idle");
+    expect(hInject.controller.getState().hasLastDictation).toBe(false);
+    expect(hInject.getActiveEscapeCount()).toBe(0);
+
+    // 4. Non-active fallback_memory_only and blocked states release Escape on
+    //    external visibility loss without double-closing or discarding RAM fallback.
+    hInject.controller.updateSettings({ autoInject: false });
+    await hInject.controller.handleShortcutPress();
+    await hInject.controller.handleShortcutRelease();
+    expect(hInject.controller.getState().state).toBe("fallback_memory_only");
+    expect(hInject.getActiveEscapeCount()).toBe(1);
+
+    const fallbackHideCallsBefore = vi.mocked(hInject.capsuleView.hide).mock
+      .calls.length;
+    hInject.controller.handleCapsuleClosed();
+    expect(hInject.getActiveEscapeCount()).toBe(0);
+    expect(hInject.controller.getState().capsuleVisible).toBe(false);
+    expect(hInject.controller.getState().hasLastDictation).toBe(true);
+    expect(hInject.capsuleView.hide).toHaveBeenCalledTimes(
+      fallbackHideCallsBefore,
+    );
+
+    hInject.setMeetingActive(true);
+    await hInject.controller.handleShortcutPress();
+    expect(hInject.controller.getState().state).toBe("blocked");
+    expect(hInject.controller.getState().capsuleVisible).toBe(true);
+    expect(hInject.getActiveEscapeCount()).toBe(1);
+
+    const blockedHideCallsBefore = vi.mocked(hInject.capsuleView.hide).mock
+      .calls.length;
+    hInject.controller.handleCapsuleClosed();
+    expect(hInject.getActiveEscapeCount()).toBe(0);
+    expect(hInject.controller.getState().capsuleVisible).toBe(false);
+    expect(hInject.capsuleView.hide).toHaveBeenCalledTimes(
+      blockedHideCallsBefore,
+    );
+
+    await hInject.host.stop("quit");
+  });
+
+  it("refreshes visible capsule payloads on injecting entry and across meeting-pause and clearLastDictation transitions", async () => {
+    // 1. Entering injecting pushes an updated capsule payload so status does
+    //    not remain stuck on transcribing while probing/inserting text.
+    const h = createHarness({ finalText: "inserted sentence" });
+    let resolveProbe!: (result: GlobalDictationFocusProbeResult) => void;
+    vi.mocked(h.platformProbe.probeFocusTarget).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveProbe = resolve;
+        }),
+    );
+    await h.host.start();
+    h.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+
+    await h.controller.handleShortcutPress();
+    expect(h.capsulePayloads.at(-1)?.state).toBe("listening");
+
+    const releasePromise = h.controller.handleShortcutRelease();
+    await vi.waitFor(() => {
+      expect(h.controller.getState().state).toBe("injecting");
+    });
+    expect(h.capsulePayloads.map((payload) => payload.state)).toEqual([
+      "listening",
+      "transcribing",
+      "injecting",
+    ]);
+
+    resolveProbe({
+      status: "editable",
+      isSecureInput: false,
+      appName: "Notes",
+    });
+    const injectOutcome = await releasePromise;
+    expect(injectOutcome.ok).toBe(true);
+    expect(h.controller.getState().state).toBe("idle");
+
+    // 2. When a fallback_memory_only capsule is visible, meeting pause refreshes
+    //    the capsule out of fallback state and clearLastDictation refreshes
+    //    hasLastDictation to false so no stale Copy/fallback state remains.
+    h.controller.updateSettings({ autoInject: false });
+    await h.controller.handleShortcutPress();
+    await h.controller.handleShortcutRelease();
+    expect(h.controller.getState().state).toBe("fallback_memory_only");
+    expect(h.capsuleView.isVisible()).toBe(true);
+    expect(h.capsulePayloads.at(-1)).toMatchObject({
+      state: "fallback_memory_only",
+      hasLastDictation: true,
+    });
+
+    h.setMeetingActive(true);
+    expect(h.controller.getState().state).toBe("blocked");
+    expect(h.capsulePayloads.at(-1)).toMatchObject({
+      state: "blocked",
+      blockedReason: "meeting_recording_active",
+      noticeCode: "meeting_recording_active",
+      hasLastDictation: true,
+    });
+
+    h.controller.clearLastDictation();
+    expect(h.controller.getState().hasLastDictation).toBe(false);
+    expect(h.capsulePayloads.at(-1)).toMatchObject({
+      state: "blocked",
+      blockedReason: "meeting_recording_active",
+      noticeCode: "meeting_recording_active",
+      hasLastDictation: false,
+    });
+
+    // Meeting pause while capsule is hidden must not pop up or update the capsule.
+    h.setMeetingActive(false);
+    expect(h.capsuleView.isVisible()).toBe(false);
+    const payloadCountWhileHidden = h.capsulePayloads.length;
+    h.setMeetingActive(true);
+    expect(h.capsuleView.isVisible()).toBe(false);
+    expect(h.capsulePayloads).toHaveLength(payloadCountWhileHidden);
+
+    await h.host.stop("quit");
+  });
+
+  it("aborts the real default text injector on external capsule close without mutating clipboard or pasting, and restores clipboard when aborted post-write", async () => {
+    const createDefaultInjectorController = (options: {
+      readonly clipboard: {
+        availableFormats?: () => readonly string[] | Promise<readonly string[]>;
+        readText: () => string | Promise<string>;
+        writeText: (text: string) => void | Promise<void>;
+      };
+      readonly execCommand: ReturnType<typeof vi.fn>;
+    }) => {
+      let capsuleVisible = false;
+      let activeEscapeCount = 0;
+      const capsuleView: GlobalDictationCapsuleView = {
+        showInactive: vi.fn(() => {
+          capsuleVisible = true;
+        }),
+        update: vi.fn(),
+        setExpanded: vi.fn(),
+        setLanguage: vi.fn(),
+        hide: vi.fn(() => {
+          capsuleVisible = false;
+        }),
+        isVisible: vi.fn(() => capsuleVisible),
+        destroy: vi.fn(() => {
+          capsuleVisible = false;
+        }),
+      };
+      const escapeHook: GlobalDictationEscapeHook = {
+        register: vi.fn(() => {
+          activeEscapeCount += 1;
+        }),
+        unregister: vi.fn(() => {
+          activeEscapeCount -= 1;
+        }),
+      };
+      const controller = new GlobalDictationController({
+        platform: "darwin",
+        asrClient: {
+          resolveRoute: async () => ({
+            transcriptionDestination: "local",
+            providerLabel: "Local ASR",
+          }),
+          transcribe: async () => ({
+            text: "aborted dictation text",
+            transcriptionDestination: "local",
+            providerLabel: "Local ASR",
+          }),
+        },
+        platformProbe: {
+          platform: "darwin",
+          secureInputProbeSupported: true,
+          textInjectionSupported: true,
+          probeFocusTarget: async () => ({
+            status: "editable",
+            isSecureInput: false,
+            appName: "Notes",
+          }),
+        },
+        textInjector: createDefaultTextInjector({
+          platform: "darwin",
+          clipboard: options.clipboard,
+          execCommand: options.execCommand as unknown as Parameters<
+            typeof createDefaultTextInjector
+          >[0]["execCommand"],
+        }),
+        clipboard: options.clipboard,
+        audioCapture: {
+          start: async () => ({
+            stop: async () => Buffer.from("RIFF_WAV"),
+            cancel: () => undefined,
+          }),
+        },
+        capsuleView,
+        escapeHook,
+        permissions: {
+          permissions: {
+            status: () => [
+              {
+                id: "screen_recording",
+                state: "granted",
+                relaunch_required: false,
+              },
+              {
+                id: "accessibility",
+                state: "granted",
+                relaunch_required: false,
+              },
+              {
+                id: "microphone",
+                state: "granted",
+                relaunch_required: false,
+              },
+            ],
+            prompt: vi.fn(async () => []),
+            openSettings: vi.fn(async () => []),
+          },
+          openExternal: vi.fn(async () => undefined),
+          relaunch: vi.fn(),
+        },
+      });
+      const host = new ModuleHost([controller], {
+        config: new ConfigStore(path.join(tempDirectory(), "config.json")),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        bus: new EventBus(),
+      });
+      return {
+        controller,
+        host,
+        capsuleView,
+        escapeHook,
+        getActiveEscapeCount: () => activeEscapeCount,
+      };
+    };
+
+    // Case 1: External capsule close while the real default injector awaits clipboard.readText().
+    let resolveClipboardRead!: (value: string) => void;
+    let clipboardReadPending = false;
+    let clipboardValue = "user-original-clipboard";
+    const readPendingWriteSpy = vi.fn((value: string) => {
+      clipboardValue = value;
+    });
+    const readPendingExecSpy = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "injected" }),
+      stderr: "",
+    }));
+    const case1 = createDefaultInjectorController({
+      clipboard: {
+        availableFormats: async () => ["text/plain"],
+        readText: () =>
+          new Promise<string>((resolve) => {
+            clipboardReadPending = true;
+            resolveClipboardRead = resolve;
+          }),
+        writeText: readPendingWriteSpy,
+      },
+      execCommand: readPendingExecSpy,
+    });
+
+    await case1.host.start();
+    case1.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+    await case1.controller.handleShortcutPress();
+    const releaseWhileReading = case1.controller.handleShortcutRelease();
+
+    await vi.waitFor(() => {
+      expect(clipboardReadPending).toBe(true);
+    });
+    expect(case1.controller.getState().state).toBe("injecting");
+    expect(case1.getActiveEscapeCount()).toBe(1);
+
+    case1.capsuleView.hide();
+    case1.controller.handleCapsuleClosed();
+    expect(case1.controller.getState().state).toBe("idle");
+    expect(case1.getActiveEscapeCount()).toBe(0);
+
+    resolveClipboardRead(clipboardValue);
+    const case1Outcome = await releaseWhileReading;
+
+    expect(case1Outcome.ok).toBe(false);
+    expect(readPendingWriteSpy).not.toHaveBeenCalled();
+    expect(readPendingExecSpy).not.toHaveBeenCalled();
+    expect(clipboardValue).toBe("user-original-clipboard");
+    expect(case1.getActiveEscapeCount()).toBe(0);
+    expect(case1.controller.getState().state).toBe("idle");
+    expect(case1.controller.getState().hasLastDictation).toBe(false);
+    await case1.host.stop("quit");
+
+    // Case 2: External capsule close firing between clipboard write and paste invocation:
+    // paste runner MUST NOT be called and clipboard restoration MUST still run cleanly.
+    let currentClipboard = "user-original-clipboard";
+    let resolveDictationWrite!: () => void;
+    let writeCalls = 0;
+    const postWriteSpy = vi.fn((value: string) => {
+      writeCalls += 1;
+      currentClipboard = value;
+      if (writeCalls === 1) {
+        return new Promise<void>((resolve) => {
+          resolveDictationWrite = resolve;
+        });
+      }
+      return undefined;
+    });
+    const postWriteExecSpy = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "injected" }),
+      stderr: "",
+    }));
+    const case2 = createDefaultInjectorController({
+      clipboard: {
+        availableFormats: async () => ["text/plain"],
+        readText: async () => currentClipboard,
+        writeText: postWriteSpy,
+      },
+      execCommand: postWriteExecSpy,
+    });
+
+    await case2.host.start();
+    case2.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+    await case2.controller.handleShortcutPress();
+    const releaseDuringWrite = case2.controller.handleShortcutRelease();
+
+    await vi.waitFor(() => {
+      expect(writeCalls).toBe(1);
+    });
+    expect(currentClipboard).toBe("aborted dictation text");
+    expect(case2.controller.getState().state).toBe("injecting");
+    expect(case2.getActiveEscapeCount()).toBe(1);
+
+    case2.capsuleView.hide();
+    case2.controller.handleCapsuleClosed();
+    expect(case2.controller.getState().state).toBe("idle");
+    expect(case2.getActiveEscapeCount()).toBe(0);
+
+    resolveDictationWrite();
+    const case2Outcome = await releaseDuringWrite;
+
+    expect(case2Outcome.ok).toBe(false);
+    expect(postWriteExecSpy).not.toHaveBeenCalled();
+    expect(postWriteSpy).toHaveBeenCalledTimes(2);
+    expect(postWriteSpy).toHaveBeenNthCalledWith(1, "aborted dictation text");
+    expect(postWriteSpy).toHaveBeenNthCalledWith(2, "user-original-clipboard");
+    expect(currentClipboard).toBe("user-original-clipboard");
+    expect(case2.getActiveEscapeCount()).toBe(0);
+    expect(case2.controller.getState().state).toBe("idle");
+    expect(case2.controller.getState().hasLastDictation).toBe(false);
+    await case2.host.stop("quit");
+
+    // Case 3: User Escape cancellation while availableFormats() is pending skips
+    // readText, writeText, and paste runner completely without leaking Escape.
+    let resolveFormats!: (formats: readonly string[]) => void;
+    let formatsPending = false;
+    const formatsReadSpy = vi.fn(() => "user-original-clipboard");
+    const formatsWriteSpy = vi.fn();
+    const formatsExecSpy = vi.fn(async () => ({
+      stdout: JSON.stringify({ status: "injected" }),
+      stderr: "",
+    }));
+    const case3 = createDefaultInjectorController({
+      clipboard: {
+        availableFormats: () =>
+          new Promise<readonly string[]>((resolve) => {
+            formatsPending = true;
+            resolveFormats = resolve;
+          }),
+        readText: formatsReadSpy,
+        writeText: formatsWriteSpy,
+      },
+      execCommand: formatsExecSpy,
+    });
+
+    await case3.host.start();
+    case3.controller.updateSettings({ enabled: true, mode: "hold_to_talk" });
+    await case3.controller.handleShortcutPress();
+    const releaseDuringFormats = case3.controller.handleShortcutRelease();
+
+    await vi.waitFor(() => {
+      expect(formatsPending).toBe(true);
+    });
+    expect(case3.controller.getState().state).toBe("injecting");
+    expect(case3.getActiveEscapeCount()).toBe(1);
+
+    await case3.controller.cancelSession("user_escape");
+    expect(case3.controller.getState().state).toBe("idle");
+    expect(case3.getActiveEscapeCount()).toBe(0);
+
+    resolveFormats(["text/plain"]);
+    const case3Outcome = await releaseDuringFormats;
+
+    expect(case3Outcome.ok).toBe(false);
+    expect(formatsReadSpy).not.toHaveBeenCalled();
+    expect(formatsWriteSpy).not.toHaveBeenCalled();
+    expect(formatsExecSpy).not.toHaveBeenCalled();
+    expect(case3.getActiveEscapeCount()).toBe(0);
+    expect(case3.controller.getState().state).toBe("idle");
+    expect(case3.controller.getState().hasLastDictation).toBe(false);
+    await case3.host.stop("quit");
+  });
+
+  it("keeps capsule visibility reads pure across transient hides and syncs payloads and Escape on native visibility transitions", async () => {
+    vi.useFakeTimers();
+
+    // 1. Even without visibility callbacks, reading visibility during a transient
+    //    hide (listening tick or fallback Escape check) never latches #capsuleVisible false.
+    const hPure = createHarness({ finalText: "pure visibility check" });
+    await hPure.host.start();
+    hPure.controller.updateSettings({
+      enabled: true,
+      mode: "hands_free",
+      autoInject: false,
+    });
+
+    await hPure.controller.handleShortcutPress();
+    expect(hPure.controller.getState().capsuleVisible).toBe(true);
+
+    hPure.setCapsuleVisible(false);
+    const payloadsBeforeHiddenTick = hPure.capsulePayloads.length;
+    hPure.setNow(1_001_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hPure.controller.getState().capsuleVisible).toBe(false);
+    expect(hPure.capsulePayloads).toHaveLength(payloadsBeforeHiddenTick);
+
+    hPure.setCapsuleVisible(true);
+    expect(hPure.controller.getState().capsuleVisible).toBe(true);
+    hPure.controller.setPreviewExpanded(true);
+    expect(hPure.capsulePayloads.at(-1)).toMatchObject({
+      state: "listening",
+      expanded: true,
+      elapsedMs: 1_000,
+    });
+
+    await hPure.controller.handleShortcutPress();
+    expect(hPure.controller.getState().state).toBe("fallback_memory_only");
+    expect(hPure.controller.getState().capsuleVisible).toBe(true);
+
+    // Triggering Escape while transiently hidden does not latch #capsuleVisible false.
+    hPure.setCapsuleVisible(false);
+    hPure.triggerEscape();
+    expect(hPure.controller.getState().state).toBe("fallback_memory_only");
+
+    hPure.setCapsuleVisible(true);
+    expect(hPure.controller.getState().capsuleVisible).toBe(true);
+    hPure.controller.setPreviewExpanded(false);
+    expect(hPure.capsulePayloads.at(-1)).toMatchObject({
+      state: "fallback_memory_only",
+      expanded: false,
+    });
+    hPure.triggerEscape();
+    await vi.waitFor(() => {
+      expect(hPure.controller.getState().state).toBe("idle");
+    });
+    expect(hPure.capsuleView.isVisible()).toBe(false);
+    await hPure.host.stop("quit");
+
+    // 2. Explicit handleCapsuleVisibilityChanged(false/true) separates transient
+    //    native hides from explicit close across listening, fallback, blocked, and idle.
+    const hSync = createHarness({ finalText: "native visibility sync" });
+    let activeEscapeCount = 0;
+    let onEscapeCallback: (() => void) | undefined;
+    vi.mocked(hSync.escapeHook.register).mockImplementation((cb) => {
+      activeEscapeCount += 1;
+      onEscapeCallback = cb;
+    });
+    vi.mocked(hSync.escapeHook.unregister).mockImplementation(() => {
+      activeEscapeCount -= 1;
+      onEscapeCallback = undefined;
+    });
+
+    await hSync.host.start();
+    hSync.controller.updateSettings({
+      enabled: true,
+      mode: "hold_to_talk",
+      autoInject: false,
+    });
+
+    await hSync.controller.handleShortcutPress();
+    expect(activeEscapeCount).toBe(1);
+
+    hSync.setCapsuleVisible(false);
+    hSync.controller.handleCapsuleVisibilityChanged(false);
+    expect(hSync.controller.getState().state).toBe("listening");
+    expect(hSync.controller.getState().capsuleVisible).toBe(false);
+    expect(hSync.captureCancelSpy).not.toHaveBeenCalled();
+    expect(activeEscapeCount).toBe(1);
+
+    hSync.setNow(1_001_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    hSync.setCapsuleVisible(true);
+    hSync.controller.handleCapsuleVisibilityChanged(true);
+    expect(hSync.controller.getState().capsuleVisible).toBe(true);
+    expect(hSync.capsulePayloads.at(-1)).toMatchObject({
+      state: "listening",
+      elapsedMs: 1_000,
+    });
+
+    await hSync.controller.handleShortcutRelease();
+    expect(hSync.controller.getState().state).toBe("fallback_memory_only");
+    expect(activeEscapeCount).toBe(1);
+
+    hSync.setCapsuleVisible(false);
+    hSync.controller.handleCapsuleVisibilityChanged(false);
+    expect(hSync.controller.getState().state).toBe("fallback_memory_only");
+    expect(hSync.controller.getState().capsuleVisible).toBe(false);
+    expect(activeEscapeCount).toBe(0);
+
+    hSync.setCapsuleVisible(true);
+    hSync.controller.handleCapsuleVisibilityChanged(true);
+    expect(hSync.controller.getState().capsuleVisible).toBe(true);
+    expect(activeEscapeCount).toBe(1);
+    expect(hSync.capsulePayloads.at(-1)).toMatchObject({
+      state: "fallback_memory_only",
+      hasLastDictation: true,
+    });
+
+    hSync.controller.setPreviewExpanded(true);
+    expect(hSync.capsulePayloads.at(-1)).toMatchObject({
+      state: "fallback_memory_only",
+      expanded: true,
+    });
+
+    onEscapeCallback?.();
+    await vi.waitFor(() => {
+      expect(hSync.controller.getState().state).toBe("idle");
+    });
+    expect(activeEscapeCount).toBe(0);
+
+    // Blocked capsule also unregisters Escape on native hide and re-registers on native show.
+    hSync.setMeetingActive(true);
+    await hSync.controller.handleShortcutPress();
+    expect(hSync.controller.getState().state).toBe("blocked");
+    expect(hSync.controller.getState().capsuleVisible).toBe(true);
+    expect(activeEscapeCount).toBe(1);
+
+    hSync.setCapsuleVisible(false);
+    hSync.controller.handleCapsuleVisibilityChanged(false);
+    expect(hSync.controller.getState().capsuleVisible).toBe(false);
+    expect(activeEscapeCount).toBe(0);
+
+    hSync.setCapsuleVisible(true);
+    hSync.controller.handleCapsuleVisibilityChanged(true);
+    expect(hSync.controller.getState().capsuleVisible).toBe(true);
+    expect(activeEscapeCount).toBe(1);
+    expect(hSync.capsulePayloads.at(-1)).toMatchObject({
+      state: "blocked",
+      blockedReason: "meeting_recording_active",
+    });
+
+    onEscapeCallback?.();
+    await vi.waitFor(() => {
+      expect(hSync.capsuleView.isVisible()).toBe(false);
+    });
+    expect(activeEscapeCount).toBe(0);
+    hSync.setMeetingActive(false);
+
+    // Native show while idle re-hides the capsule without registering Escape.
+    hSync.setCapsuleVisible(true);
+    hSync.controller.handleCapsuleVisibilityChanged(true);
+    expect(hSync.capsuleView.isVisible()).toBe(false);
+    expect(hSync.controller.getState().capsuleVisible).toBe(false);
+    expect(activeEscapeCount).toBe(0);
+
+    await hSync.host.stop("quit");
+  });
+
+  it("disposes platformProbe cleanly on controller dispose() and zeroizeAndDispose()", async () => {
+    let resolveAsyncDispose!: () => void;
+    const probeDispose = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveAsyncDispose = resolve;
+        }),
+    );
+    const clipboard = {
+      availableFormats: () => ["text/plain"],
+      readText: () => "",
+      writeText: () => undefined,
+    };
+    const controller = new GlobalDictationController({
+      platform: "win32",
+      asrClient: {
+        resolveRoute: async () => ({
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+        transcribe: async () => ({
+          text: "",
+          transcriptionDestination: "local",
+          providerLabel: "Local ASR",
+        }),
+      },
+      platformProbe: {
+        platform: "win32",
+        secureInputProbeSupported: true,
+        textInjectionSupported: true,
+        probeFocusTarget: async () => ({
+          status: "editable",
+          isSecureInput: false,
+        }),
+        dispose: probeDispose,
+      },
+      textInjector: {
+        injectText: async () => ({ ok: true, method: "paste_restore" }),
+      },
+      clipboard,
+      audioCapture: {
+        start: async () => ({
+          stop: async () => Buffer.alloc(0),
+          cancel: () => undefined,
+        }),
+      },
+    });
+
+    let disposeSettled = false;
+    const disposePromise = controller.dispose().then(() => {
+      disposeSettled = true;
+    });
+    await Promise.resolve();
+    expect(probeDispose).toHaveBeenCalledTimes(1);
+    expect(disposeSettled).toBe(false);
+
+    resolveAsyncDispose();
+    await disposePromise;
+    expect(disposeSettled).toBe(true);
   });
 });

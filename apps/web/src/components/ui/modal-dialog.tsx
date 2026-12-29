@@ -21,17 +21,23 @@ import { useT } from "@/i18n/use-translation";
 export type DialogSize = "sm" | "md" | "lg" | "xl";
 
 interface DialogCloseButtonProps {
+  disabled?: boolean;
   onClick: () => void;
   ref?: Ref<HTMLButtonElement>;
 }
 
-export function DialogCloseButton({ onClick, ref }: DialogCloseButtonProps) {
+export function DialogCloseButton({
+  disabled,
+  onClick,
+  ref,
+}: DialogCloseButtonProps) {
   const t = useT();
   return (
     <button
       aria-label={t(commonMessages.close)}
       className="app-dialog-close"
       data-voice-close
+      disabled={disabled}
       onClick={onClick}
       ref={ref}
       type="button"
@@ -96,6 +102,7 @@ export function ModalDialog({
   ariaLabel,
   children,
   className = "",
+  closeDisabled = false,
   closeOnBackdrop = false,
   description,
   footer,
@@ -112,6 +119,8 @@ export function ModalDialog({
   ariaLabel?: string;
   children: ReactNode;
   className?: string;
+  /** Block Close, Escape and backdrop dismissal while an operation cannot be interrupted. */
+  closeDisabled?: boolean;
   closeOnBackdrop?: boolean;
   /** Optional subtitle under the title. */
   description?: ReactNode;
@@ -134,7 +143,9 @@ export function ModalDialog({
   trapFocus?: boolean;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const closeFromBackdrop = useEffectEvent(() => onClose());
+  const closeFromBackdrop = useEffectEvent(() => {
+    if (!closeDisabled) onClose();
+  });
   const resolveReturnFocus = useEffectEvent(() =>
     typeof returnFocusTo === "function"
       ? returnFocusTo()
@@ -299,7 +310,7 @@ export function ModalDialog({
           return;
         }
         event.preventDefault();
-        (onCancel ?? onClose)();
+        if (!closeDisabled) (onCancel ?? onClose)();
       }}
       onKeyDown={
         trapFocus
@@ -315,7 +326,7 @@ export function ModalDialog({
                 const dialog = dialogRef.current;
                 if (dialog && typeof dialog.showModal !== "function") {
                   event.preventDefault();
-                  (onCancel ?? onClose)();
+                  if (!closeDisabled) (onCancel ?? onClose)();
                 }
                 return;
               }
@@ -369,10 +380,18 @@ export function ModalDialog({
               {headerActions !== undefined ? (
                 <div className="flex shrink-0 items-center gap-1">
                   {headerActions}
-                  <DialogCloseButton onClick={onClose} ref={closeButtonRef} />
+                  <DialogCloseButton
+                    disabled={closeDisabled}
+                    onClick={onClose}
+                    ref={closeButtonRef}
+                  />
                 </div>
               ) : (
-                <DialogCloseButton onClick={onClose} ref={closeButtonRef} />
+                <DialogCloseButton
+                  disabled={closeDisabled}
+                  onClick={onClose}
+                  ref={closeButtonRef}
+                />
               )}
             </div>
             {description !== undefined ? (

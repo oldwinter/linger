@@ -152,6 +152,7 @@ public actor MockCoreBridge: CoreBridgeClient {
     ) {
         self.hosts = hosts
         self.activeHostId = hosts.first?.id
+        self.prefs.activeHostId = self.activeHostId
         self.discovered = [
             DiscoveredHostDTO(
                 instanceName: "Studio Mac._linger._tcp.local.",
@@ -266,7 +267,49 @@ public actor MockCoreBridge: CoreBridgeClient {
         rev += 1
     }
 
+    /// Dispatches an action using a raw JSON wire string so duplicate case-folded keys
+    /// preserve exact RFC 8259 wire order matching Go `corebridge` (`encoding/json.Unmarshal`).
+    public func dispatchRawJSON(
+        type: String,
+        rawJSONPayload: String?,
+        id: String? = nil
+    ) async -> ActionResponseDTO {
+        let trimmed = rawJSONPayload?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let orderedPayload: OrderedJSONValue?
+        if trimmed.isEmpty {
+            orderedPayload = nil
+        } else {
+            guard let parsed = Self.parseOrderedJSON(Data(trimmed.utf8)) else {
+                dispatches += 1
+                rev += 1
+                dispatchedHistory.append((type, nil))
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid JSON payload")
+            }
+            orderedPayload = parsed
+        }
+        return await dispatchInternal(
+            type: type,
+            payload: orderedPayload?.toJSONValue(),
+            orderedPayload: orderedPayload,
+            id: id
+        )
+    }
+
     public func dispatch(type: String, payload: JSONValue?, id: String?) async -> ActionResponseDTO {
+        await dispatchInternal(
+            type: type,
+            payload: payload,
+            orderedPayload: payload.map(OrderedJSONValue.fromJSONValue),
+            id: id
+        )
+    }
+
+    private func dispatchInternal(
+        type: String,
+        payload: JSONValue?,
+        orderedPayload: OrderedJSONValue?,
+        id: String?
+    ) async -> ActionResponseDTO {
         dispatches += 1
         rev += 1
         dispatchedHistory.append((type, payload))
@@ -277,15 +320,55 @@ public actor MockCoreBridge: CoreBridgeClient {
 
         switch type {
         case "prefs.setTheme":
-            if let next = payload?.objectValue?["theme"]?.stringValue { prefs.theme = next }
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
+                as: MockSetThemePayload.self,
+                schema: Self.setThemePayloadSchema,
+                emptyDefault: MockSetThemePayload(theme: nil)
+            ) else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid theme payload")
+            }
+            prefs.theme = Self.normalizeThemePreference(decoded.theme ?? "")
         case "prefs.setLanguage":
-            if let next = payload?.objectValue?["language"]?.stringValue { prefs.language = next }
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
+                as: MockSetLanguagePayload.self,
+                schema: Self.setLanguagePayloadSchema,
+                emptyDefault: MockSetLanguagePayload(language: nil)
+            ) else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid language payload")
+            }
+            prefs.language = Self.normalizeLanguagePreference(decoded.language ?? "")
         case "prefs.setHaptics":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.hapticsDisabled = !enabled }
         case "prefs.setBiometric":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.biometricLock = enabled }
         case "prefs.setComposerReturnSends":
             if let enabled = payload?.objectValue?["enabled"]?.boolValue { prefs.composerReturnSends = enabled }
+        case "prefs.update":
+            // Mirror Go corebridge (`bridge.go:1869` + `state/store.go:1018` + `config/store.go:179,1380`):
+            // apply JSON object members in exact wire order matching Go `encoding/json.Unmarshal`
+            // (case-insensitive struct tags, later non-null key overwrites earlier key, JSON `null`
+            // is a no-op on already-populated fields, nested structs merge in wire order, any
+            // wrong-typed occurrence fails with INVALID_PAYLOAD without mutating prefs), normalize
+            // absent/all-null theme and language to "system", and preserve existing `prefs.activeHostId`.
+            guard let decoded = Self.decodeOrderedMockPayload(
+                orderedPayload,
+                as: MockAppPreferencesUpdatePayload.self,
+                schema: Self.appPreferencesUpdateSchema,
+                emptyDefault: MockAppPreferencesUpdatePayload()
+            ) else {
+                return ActionResponseDTO(id: id, ok: false, rev: rev, code: "INVALID_PAYLOAD", message: "invalid prefs.update payload")
+            }
+            prefs = AppPreferencesDTO(
+                theme: Self.normalizeThemePreference(decoded.theme ?? ""),
+                language: Self.normalizeLanguagePreference(decoded.language ?? ""),
+                hapticsDisabled: decoded.hapticsDisabled ?? false,
+                biometricLock: decoded.biometricLock ?? false,
+                compactMode: decoded.compactMode ?? false,
+                composerReturnSends: decoded.composerReturnSends ?? false,
+                activeHostId: prefs.activeHostId
+            )
         case "lifecycle.setBiometricLocked":
             if let locked = payload?.objectValue?["locked"]?.boolValue { biometricLocked = locked }
         case "lifecycle.setSuspended":
@@ -320,6 +403,7 @@ public actor MockCoreBridge: CoreBridgeClient {
                let target = hosts.first(where: { $0.id == hostId })
             {
                 activeHostId = target.id
+                prefs.activeHostId = target.id
                 demoMode = false
                 phase = "connected"
                 online = true
@@ -366,6 +450,7 @@ public actor MockCoreBridge: CoreBridgeClient {
                 hosts.removeAll { $0.id == hostId }
                 if activeHostId == hostId {
                     activeHostId = hosts.first?.id
+                    prefs.activeHostId = activeHostId
                     if activeHostId == nil { phase = "disconnected" }
                 }
             }
@@ -876,6 +961,530 @@ public actor MockCoreBridge: CoreBridgeClient {
     public func eventStream() async -> AsyncStream<EventEnvelopeDTO> {
         AsyncStream { continuation in
             continuation.finish()
+        }
+    }
+
+    private struct MockSetThemePayload: Decodable {
+        let theme: String?
+    }
+
+    private struct MockSetLanguagePayload: Decodable {
+        let language: String?
+    }
+
+    private struct MockEdgeAIPreferencesPayload: Decodable {
+        let enabled: Bool?
+        let backend: String?
+        let bridgeURL: String?
+        let maxMemoryMB: Int?
+        let minBatteryPercent: Int?
+        let thermalGuard: String?
+        let secretGuardMode: String?
+        let voiceStructureDisabled: Bool?
+        let hybridSearchDisabled: Bool?
+        let decisionTriageDisabled: Bool?
+        let draftGuardDisabled: Bool?
+        let emergencyAssistDisabled: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case enabled
+            case backend
+            case bridgeURL = "bridge_url"
+            case maxMemoryMB = "max_memory_mb"
+            case minBatteryPercent = "min_battery_percent"
+            case thermalGuard = "thermal_guard"
+            case secretGuardMode = "secret_guard_mode"
+            case voiceStructureDisabled = "voice_structure_disabled"
+            case hybridSearchDisabled = "hybrid_search_disabled"
+            case decisionTriageDisabled = "decision_triage_disabled"
+            case draftGuardDisabled = "draft_guard_disabled"
+            case emergencyAssistDisabled = "emergency_assist_disabled"
+        }
+    }
+
+    private struct MockUpdatePreferencesPayload: Decodable {
+        let autoCheckDisabled: Bool?
+        let skippedVersion: String?
+        let lastCheckedAtUnix: Int64?
+        let etag: String?
+
+        enum CodingKeys: String, CodingKey {
+            case autoCheckDisabled = "auto_check_disabled"
+            case skippedVersion = "skipped_version"
+            case lastCheckedAtUnix = "last_checked_at_unix"
+            case etag
+        }
+    }
+
+    private struct MockWorldRadioFavoritePayload: Decodable {
+        let stationUUID: String?
+        let name: String?
+        let countryCode: String?
+        let city: String?
+        let lat: Double?
+        let lon: Double?
+        let streamURL: String?
+        let httpsReady: Bool?
+        let languages: [String?]?
+        let tags: [String?]?
+        let bitrate: Int?
+        let codec: String?
+        let savedAtMs: Int64?
+
+        enum CodingKeys: String, CodingKey {
+            case stationUUID = "station_uuid"
+            case name
+            case countryCode = "country_code"
+            case city
+            case lat
+            case lon
+            case streamURL = "stream_url"
+            case httpsReady = "https_ready"
+            case languages
+            case tags
+            case bitrate
+            case codec
+            case savedAtMs = "saved_at_ms"
+        }
+    }
+
+    private struct MockWorldRadioPreferencesPayload: Decodable {
+        let favorites: [MockWorldRadioFavoritePayload?]?
+        let exploredCountries: [String?]?
+        let skipKnownLanguages: [String?]?
+        let languageFilterMode: String?
+        let whitelistLanguages: [String?]?
+        let globeTheme: String?
+        let autoRoamMinutes: Int?
+        let totalListenMinutes: Int?
+        let customStations: [MockWorldRadioFavoritePayload?]?
+
+        enum CodingKeys: String, CodingKey {
+            case favorites
+            case exploredCountries = "explored_countries"
+            case skipKnownLanguages = "skip_known_languages"
+            case languageFilterMode = "language_filter_mode"
+            case whitelistLanguages = "whitelist_languages"
+            case globeTheme = "globe_theme"
+            case autoRoamMinutes = "auto_roam_minutes"
+            case totalListenMinutes = "total_listen_minutes"
+            case customStations = "custom_stations"
+        }
+    }
+
+    private struct MockAppPreferencesUpdatePayload: Decodable {
+        let theme: String?
+        let language: String?
+        let biometricLock: Bool?
+        let compactMode: Bool?
+        let hapticsDisabled: Bool?
+        let composerReturnSends: Bool?
+        let activeHostId: String?
+        let edgeAI: MockEdgeAIPreferencesPayload?
+        let updates: MockUpdatePreferencesPayload?
+        let worldRadio: MockWorldRadioPreferencesPayload?
+
+        init() {
+            self.theme = nil
+            self.language = nil
+            self.biometricLock = nil
+            self.compactMode = nil
+            self.hapticsDisabled = nil
+            self.composerReturnSends = nil
+            self.activeHostId = nil
+            self.edgeAI = nil
+            self.updates = nil
+            self.worldRadio = nil
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case theme
+            case language
+            case biometricLock = "biometric_lock"
+            case compactMode = "compact_mode"
+            case hapticsDisabled = "haptics_disabled"
+            case composerReturnSends = "composer_return_sends"
+            case activeHostId = "active_host_id"
+            case edgeAI = "edge_ai"
+            case updates
+            case worldRadio = "world_radio"
+        }
+    }
+
+    private final class MockJSONObjectSchema: Sendable {
+        let canonicalKeys: Set<String>
+        let nestedObjects: [String: MockJSONObjectSchema]
+        let nestedObjectArrays: [String: MockJSONObjectSchema]
+
+        init(
+            canonicalKeys: Set<String>,
+            nestedObjects: [String: MockJSONObjectSchema] = [:],
+            nestedObjectArrays: [String: MockJSONObjectSchema] = [:]
+        ) {
+            self.canonicalKeys = canonicalKeys
+            self.nestedObjects = nestedObjects
+            self.nestedObjectArrays = nestedObjectArrays
+        }
+    }
+
+    private static let setThemePayloadSchema = MockJSONObjectSchema(canonicalKeys: ["theme"])
+    private static let setLanguagePayloadSchema = MockJSONObjectSchema(canonicalKeys: ["language"])
+
+    private static let edgeAIPreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "enabled", "backend", "bridge_url", "max_memory_mb", "min_battery_percent",
+            "thermal_guard", "secret_guard_mode", "voice_structure_disabled",
+            "hybrid_search_disabled", "decision_triage_disabled",
+            "draft_guard_disabled", "emergency_assist_disabled",
+        ]
+    )
+
+    private static let updatePreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: ["auto_check_disabled", "skipped_version", "last_checked_at_unix", "etag"]
+    )
+
+    private static let worldRadioFavoriteSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "station_uuid", "name", "country_code", "city", "lat", "lon",
+            "stream_url", "https_ready", "languages", "tags", "bitrate", "codec", "saved_at_ms",
+        ]
+    )
+
+    private static let worldRadioPreferencesSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "favorites", "explored_countries", "skip_known_languages", "language_filter_mode",
+            "whitelist_languages", "globe_theme", "auto_roam_minutes", "total_listen_minutes",
+            "custom_stations",
+        ],
+        nestedObjectArrays: [
+            "favorites": worldRadioFavoriteSchema,
+            "custom_stations": worldRadioFavoriteSchema,
+        ]
+    )
+
+    private static let appPreferencesUpdateSchema = MockJSONObjectSchema(
+        canonicalKeys: [
+            "theme", "language", "biometric_lock", "compact_mode",
+            "haptics_disabled", "composer_return_sends", "active_host_id",
+            "edge_ai", "updates", "world_radio",
+        ],
+        nestedObjects: [
+            "edge_ai": edgeAIPreferencesSchema,
+            "updates": updatePreferencesSchema,
+            "world_radio": worldRadioPreferencesSchema,
+        ]
+    )
+
+    private enum OrderedJSONValue: Sendable {
+        case object([(key: String, value: OrderedJSONValue)])
+        case array([OrderedJSONValue])
+        case leaf(JSONValue)
+
+        var isNull: Bool {
+            if case .leaf(.null) = self { return true }
+            return false
+        }
+
+        func toJSONValue() -> JSONValue {
+            switch self {
+            case .leaf(let v):
+                return v
+            case .array(let elems):
+                return .array(elems.map { $0.toJSONValue() })
+            case .object(let members):
+                var dict: [String: JSONValue] = [:]
+                dict.reserveCapacity(members.count)
+                for (k, v) in members {
+                    dict[k] = v.toJSONValue()
+                }
+                return .object(dict)
+            }
+        }
+
+        static func fromJSONValue(_ value: JSONValue) -> OrderedJSONValue {
+            switch value {
+            case .object(let dict):
+                let ordered = dict.keys.sorted().map { k in
+                    (key: k, value: fromJSONValue(dict[k]!))
+                }
+                return .object(ordered)
+            case .array(let elems):
+                return .array(elems.map(fromJSONValue))
+            default:
+                return .leaf(value)
+            }
+        }
+    }
+
+    private struct OrderedJSONScanner {
+        let bytes: [UInt8]
+        var index: Int = 0
+
+        mutating func skipWhitespace() {
+            while index < bytes.count {
+                switch bytes[index] {
+                case 0x20, 0x09, 0x0A, 0x0D:
+                    index += 1
+                default:
+                    return
+                }
+            }
+        }
+
+        mutating func parseValue() -> OrderedJSONValue? {
+            skipWhitespace()
+            guard index < bytes.count else { return nil }
+            switch bytes[index] {
+            case 0x7B: // '{'
+                return parseObject()
+            case 0x5B: // '['
+                return parseArray()
+            case 0x22: // '"'
+                guard let str = parseString() else { return nil }
+                return .leaf(.string(str))
+            default:
+                return parsePrimitive()
+            }
+        }
+
+        mutating func parseObject() -> OrderedJSONValue? {
+            index += 1 // '{'
+            skipWhitespace()
+            var members: [(key: String, value: OrderedJSONValue)] = []
+            if index < bytes.count && bytes[index] == 0x7D { // '}'
+                index += 1
+                return .object(members)
+            }
+            while index < bytes.count {
+                skipWhitespace()
+                guard index < bytes.count && bytes[index] == 0x22,
+                      let key = parseString()
+                else { return nil }
+                skipWhitespace()
+                guard index < bytes.count && bytes[index] == 0x3A else { return nil } // ':'
+                index += 1
+                guard let val = parseValue() else { return nil }
+                members.append((key: key, value: val))
+                skipWhitespace()
+                guard index < bytes.count else { return nil }
+                if bytes[index] == 0x2C { // ','
+                    index += 1
+                    continue
+                }
+                if bytes[index] == 0x7D { // '}'
+                    index += 1
+                    return .object(members)
+                }
+                return nil
+            }
+            return nil
+        }
+
+        mutating func parseArray() -> OrderedJSONValue? {
+            index += 1 // '['
+            skipWhitespace()
+            var elems: [OrderedJSONValue] = []
+            if index < bytes.count && bytes[index] == 0x5D { // ']'
+                index += 1
+                return .array(elems)
+            }
+            while index < bytes.count {
+                guard let val = parseValue() else { return nil }
+                elems.append(val)
+                skipWhitespace()
+                guard index < bytes.count else { return nil }
+                if bytes[index] == 0x2C { // ','
+                    index += 1
+                    continue
+                }
+                if bytes[index] == 0x5D { // ']'
+                    index += 1
+                    return .array(elems)
+                }
+                return nil
+            }
+            return nil
+        }
+
+        mutating func parseString() -> String? {
+            let start = index
+            index += 1 // opening '"'
+            var escaped = false
+            while index < bytes.count {
+                let b = bytes[index]
+                index += 1
+                if escaped {
+                    escaped = false
+                    continue
+                }
+                if b == 0x5C { // '\\'
+                    escaped = true
+                    continue
+                }
+                if b == 0x22 { // closing '"'
+                    return try? CoreBridgeCodec.decoder.decode(String.self, from: Data(bytes[start..<index]))
+                }
+            }
+            return nil
+        }
+
+        mutating func parsePrimitive() -> OrderedJSONValue? {
+            let start = index
+            while index < bytes.count {
+                switch bytes[index] {
+                case 0x20, 0x09, 0x0A, 0x0D, 0x2C, 0x5D, 0x7D:
+                    break
+                default:
+                    index += 1
+                    continue
+                }
+                break
+            }
+            guard index > start,
+                  let leaf = try? CoreBridgeCodec.decoder.decode(JSONValue.self, from: Data(bytes[start..<index]))
+            else { return nil }
+            return .leaf(leaf)
+        }
+    }
+
+    private static func parseOrderedJSON(_ data: Data) -> OrderedJSONValue? {
+        var scanner = OrderedJSONScanner(bytes: [UInt8](data))
+        guard let root = scanner.parseValue() else { return nil }
+        scanner.skipWhitespace()
+        guard scanner.index == scanner.bytes.count else { return nil }
+        return root
+    }
+
+    /// Walks JSON object members in exact wire order matching Go `encoding/json.Unmarshal`:
+    /// - Matches struct keys case-insensitively (`rawKey.lowercased()`).
+    /// - Treats JSON `null` as a no-op on already-populated fields (only leaving a field
+    ///   absent/zero-value if every occurrence is `null` or omitted).
+    /// - Overwrites scalar/array fields in wire order (later non-null key wins) and merges
+    ///   nested struct objects recursively in wire order.
+    /// - Records every non-null occurrence in `typeCheckProbes` so any wrong-typed occurrence
+    ///   (earlier or later) rejects with `INVALID_PAYLOAD` without mutating preferences.
+    private static func canonicalizeOrderedObjectForGoParity(
+        _ members: [(key: String, value: OrderedJSONValue)],
+        schema: MockJSONObjectSchema
+    ) -> (primary: [String: JSONValue], typeCheckProbes: [[String: JSONValue]]) {
+        var primary: [String: JSONValue] = [:]
+        var typeCheckProbes: [[String: JSONValue]] = []
+
+        for (rawKey, rawVal) in members {
+            let canonical = rawKey.lowercased()
+            guard schema.canonicalKeys.contains(canonical) else { continue }
+            if rawVal.isNull {
+                // Go `encoding/json.Unmarshal` treats JSON `null` on scalar/struct/slice fields
+                // as a no-op when merging duplicate keys (only leaving zero value when never set).
+                continue
+            }
+
+            if let nestedSchema = schema.nestedObjects[canonical] {
+                if case .object(let childMembers) = rawVal {
+                    let childRes = canonicalizeOrderedObjectForGoParity(childMembers, schema: nestedSchema)
+                    for probe in childRes.typeCheckProbes {
+                        typeCheckProbes.append([canonical: .object(probe)])
+                    }
+                    if case .object(let existing) = primary[canonical] {
+                        var merged = existing
+                        for (k, v) in childRes.primary {
+                            merged[k] = v
+                        }
+                        primary[canonical] = .object(merged)
+                    } else {
+                        primary[canonical] = .object(childRes.primary)
+                    }
+                } else {
+                    let jv = rawVal.toJSONValue()
+                    typeCheckProbes.append([canonical: jv])
+                    primary[canonical] = jv
+                }
+            } else if let elemSchema = schema.nestedObjectArrays[canonical] {
+                if case .array(let elems) = rawVal {
+                    var outElems: [JSONValue] = []
+                    outElems.reserveCapacity(elems.count)
+                    for elem in elems {
+                        if case .object(let elemMembers) = elem {
+                            let elemRes = canonicalizeOrderedObjectForGoParity(elemMembers, schema: elemSchema)
+                            for probe in elemRes.typeCheckProbes {
+                                typeCheckProbes.append([canonical: .array([.object(probe)])])
+                            }
+                            outElems.append(.object(elemRes.primary))
+                        } else {
+                            outElems.append(elem.toJSONValue())
+                        }
+                    }
+                    let arrVal: JSONValue = .array(outElems)
+                    typeCheckProbes.append([canonical: arrVal])
+                    primary[canonical] = arrVal
+                } else {
+                    let jv = rawVal.toJSONValue()
+                    typeCheckProbes.append([canonical: jv])
+                    primary[canonical] = jv
+                }
+            } else {
+                let jv = rawVal.toJSONValue()
+                typeCheckProbes.append([canonical: jv])
+                primary[canonical] = jv
+            }
+        }
+
+        return (primary, typeCheckProbes)
+    }
+
+    private static func decodeOrderedMockPayload<T: Decodable>(
+        _ payload: OrderedJSONValue?,
+        as type: T.Type,
+        schema: MockJSONObjectSchema,
+        emptyDefault: T
+    ) -> T? {
+        switch payload {
+        case nil, .leaf(.null):
+            return emptyDefault
+        case .object(let members):
+            let (primary, probes) = canonicalizeOrderedObjectForGoParity(members, schema: schema)
+            for probe in probes {
+                guard (try? JSONValue.object(probe).decode(type)) != nil else {
+                    return nil
+                }
+            }
+            return try? JSONValue.object(primary).decode(type)
+        default:
+            return nil
+        }
+    }
+
+    private static func normalizeThemePreference(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "light":
+            return "light"
+        case "dark":
+            return "dark"
+        default:
+            return "system"
+        }
+    }
+
+    private static func normalizeLanguagePreference(_ raw: String) -> String {
+        let norm = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+            .lowercased()
+        switch norm {
+        case "", "system", "auto":
+            return "system"
+        case "en":
+            return "en"
+        case "zh":
+            return "zh-Hans"
+        default:
+            if norm.hasPrefix("en-") {
+                return "en"
+            }
+            if norm.hasPrefix("zh-") {
+                return "zh-Hans"
+            }
+            return "system"
         }
     }
 }

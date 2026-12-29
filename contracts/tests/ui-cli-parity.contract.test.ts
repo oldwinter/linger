@@ -950,6 +950,122 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "briefing_dj_speak",
     });
 
+    // Library Image Gallery parity (5 endpoints mapped: Tier A list, Tier B hide/restore/restore-all, Tier C clear).
+    expect(
+      byKey.get("GET /v0/tenants/{tenantId}/library/gallery"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["gallery", "list"],
+      server_action: "gallery_list",
+    });
+    expect(
+      byKey.get(
+        "DELETE /v0/tenants/{tenantId}/library/gallery/{documentVersionId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["gallery", "hide"],
+      server_action: "gallery_hide",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/library/gallery/{documentVersionId}/restore",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["gallery", "restore"],
+      server_action: "gallery_restore",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/library/gallery/restore-all"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["gallery", "restore-all"],
+      server_action: "gallery_restore_all",
+    });
+    expect(
+      byKey.get("POST /v0/tenants/{tenantId}/library/gallery/clear"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["gallery", "clear"],
+      server_action: "gallery_clear",
+    });
+
+    // Anarlog Meeting Workspace parity (P0-5a: 7 endpoints mapped — 2 Tier A, 4 Tier B, 1 Tier C).
+    expect(
+      byKey.get(
+        "GET /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["meetings", "memo", "get"],
+      server_action: "meetings_memo_get",
+    });
+    expect(
+      byKey.get(
+        "PUT /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/memo",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "memo", "set"],
+      server_action: "meetings_memo_set",
+    });
+    expect(
+      byKey.get(
+        "GET /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "A",
+      mapped_cli: ["meetings", "transcript", "get"],
+      server_action: "meetings_transcript_get",
+    });
+    expect(
+      byKey.get(
+        "POST /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/transcript/edits",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "transcript", "edit"],
+      server_action: "meetings_transcript_edit",
+    });
+    expect(
+      byKey.get(
+        "PUT /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "speakers", "set"],
+      server_action: "meetings_speaker_set",
+    });
+    expect(
+      byKey.get(
+        "DELETE /v0/tenants/{tenantId}/me/meetings/{captureSessionId}/speakers/{speakerId}",
+      ),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "B",
+      mapped_cli: ["meetings", "speakers", "delete"],
+      server_action: "meetings_speaker_delete",
+    });
+    expect(
+      byKey.get("DELETE /v0/tenants/{tenantId}/me/meetings/{captureSessionId}"),
+    ).toMatchObject({
+      status: "mapped",
+      tier: "C",
+      mapped_cli: ["meetings", "hide"],
+      server_action: "meetings_hide",
+    });
+
     // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces
     const virtualById = new Map(
       registry.virtual_surfaces.map((surface) => [surface.id, surface]),

@@ -116,8 +116,10 @@
         "HC_SOCKET",
         "HERDR_SOCKET_PATH",
         "HERMES_HOME",
+        "LINGER_ACP_MCP_ENDPOINT",
         "LINGER_ANTIGRAVITY_HOOK_PROCESS",
         "LINGER_ANTIGRAVITY_PATH",
+        "LINGER_CHANNEL_HOME",
         "LINGER_CLAUDE_PATH",
         "LINGER_CLAUDE_SESSION_ROOT",
         "LINGER_CLI_NODE_PATH",
@@ -348,6 +350,7 @@
       "owner": "docs",
       "description": "Optional loopback Local Media Gateway relay settings read by TeamHub to reach the co-located Local Computer Daemon's on-demand mflux image generation service without pushing large images over 4 MiB WebSocket frames.",
       "names": [
+        "TEAMHUB_LOCAL_MEDIA_GATEWAY_COMPUTER_ID",
         "TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE",
         "TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN",
         "TEAMHUB_LOCAL_MEDIA_GATEWAY_URL"
@@ -456,6 +459,11 @@
       "owner": "out-of-env",
       "description": "Go race detector runtime option (GORACE) read only by the test-only helper apps/computer/local-daemon/internal/testgorace to propagate atexit_sleep_ms=0 into sanitized fake os.Executable() test subprocesses without altering production environment sanitizers. Not part of .env.",
       "names": ["GORACE"]
+    },
+    "darwin-start-gate": {
+      "owner": "runtime",
+      "description": "Internal parent-to-child pipe file descriptor numbers passed exclusively to the short-lived Darwin exec start-gate helper (apps/computer/local-daemon/internal/process/start_gate_darwin.go) and stripped before syscall.Exec; never user configuration settings.",
+      "names": ["LINGERX_INTERNAL_EXEC_ACK_FD", "LINGERX_INTERNAL_EXEC_GATE_FD"]
     }
   }
 }

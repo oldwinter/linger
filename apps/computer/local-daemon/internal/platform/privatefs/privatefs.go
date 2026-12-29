@@ -10,7 +10,47 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"time"
 )
+
+// unlinkedOpenRetryDelays bounds retries when opening a live path races with an
+// in-flight atomic replacement and observes zero hard links during handle
+// validation (Linux ext4 drop_nlink before d_move, or Windows NTFS POSIX
+// FileRenameInfoEx unlinking the replaced entry). The first retry yields
+// immediately so genuine deletions observe ENOENT without delay; subsequent
+// progressive delays span typical filesystem rename latency.
+var unlinkedOpenRetryDelays = []time.Duration{
+	0,
+	100 * time.Microsecond,
+	200 * time.Microsecond,
+	500 * time.Microsecond,
+	1 * time.Millisecond,
+	2 * time.Millisecond,
+	4 * time.Millisecond,
+	8 * time.Millisecond,
+	10 * time.Millisecond,
+	15 * time.Millisecond,
+	20 * time.Millisecond,
+	25 * time.Millisecond,
+}
+
+var (
+	errUnlinkedRegularFile = errors.New("private file was unlinked during validation")
+	errPrivateFileReplaced = errors.New("private file was concurrently replaced")
+)
+
+func waitUnlinkedRetry(delay time.Duration, sleep func(time.Duration)) {
+	if delay <= 0 {
+		runtime.Gosched()
+		return
+	}
+	if sleep != nil {
+		sleep(delay)
+		return
+	}
+	time.Sleep(delay)
+}
 
 func ReadFile(path string, maximum int64) ([]byte, error) {
 	if maximum <= 0 {

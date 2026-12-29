@@ -12,10 +12,10 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { requireRoomRouteParam } from "./room-route-params";
-import { roomRunStatusesQueryOptions } from "./room-queries";
 import { roomRuntimePresentationEventsQueryOptions } from "./runtime-status/runtime-presentation-events-query";
 import { latestPlan, type SteerPlanStep } from "./steer-run";
 import { steerRunMessages as m } from "./steer-run.messages";
+import { useRoomRunStatusesQuery } from "./use-room-run-statuses-query";
 
 function stepLabelMessage(status: SteerPlanStep["status"]) {
   if (status === "completed") return m.stepCompleted;
@@ -35,10 +35,7 @@ export function SteerRunPage() {
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const roomId = requireRoomRouteParam(params.roomId, "Room");
   const headingId = useId();
-  const runs = useQuery({
-    ...roomRunStatusesQueryOptions(client, tenantId, roomId),
-    refetchInterval: 2_000,
-  });
+  const runs = useRoomRunStatusesQuery(tenantId, roomId);
   const workingRuns = useMemo(
     () => (runs.data?.items ?? []).filter(isRunWorking),
     [runs.data],

@@ -3,12 +3,13 @@ import { useRef, type KeyboardEvent } from "react";
 import { Link } from "react-router";
 
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
-import { StatusPill } from "@/components/ui/status-pill";
+import { CalmStatusDot } from "@/features/rooms/calm-status-lingerx/calm-status-dot";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { personalPulseMessages as m } from "./personal-pulse.messages";
+import { personalPulseV2Messages as v2m } from "./v2-lingerx/personal-pulse-v2.messages";
 
 export type PersonalPulseSection = "moments" | "ideas" | "goals";
 
@@ -26,9 +27,11 @@ const PULSE_NAV_ITEMS: readonly PulseNavItem[] = [
 
 export function PersonalPulseNav({
   active,
+  generating = false,
   tenantId,
 }: {
   readonly active: PersonalPulseSection;
+  readonly generating?: boolean;
   readonly tenantId: string;
 }) {
   const t = useT();
@@ -71,6 +74,7 @@ export function PersonalPulseNav({
                   ? "font-medium text-foreground"
                   : "font-normal text-muted-foreground hover:text-foreground",
               )}
+              data-voice-readonly=""
               key={item.id}
               onKeyDown={(event) => handleKeyDown(event, index)}
               ref={(node) => {
@@ -91,9 +95,15 @@ export function PersonalPulseNav({
         })}
       </div>
 
-      <div className="shrink-0 pb-2">
-        <StatusPill tone="success">{t(m.localFirstBadge)}</StatusPill>
-      </div>
+      {generating ? (
+        <div
+          className="inline-flex shrink-0 items-center gap-2 pb-2 text-xs text-muted-foreground"
+          data-testid="pulse-nav-generating"
+        >
+          <CalmStatusDot size="xs" tone="running" />
+          <span>{t(v2m.navGeneratingHint)}</span>
+        </div>
+      ) : null}
     </nav>
   );
 }
