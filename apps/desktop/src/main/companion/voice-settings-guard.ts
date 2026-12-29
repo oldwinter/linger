@@ -8,6 +8,7 @@ interface VoiceSettingsPatchGuardFailure {
   readonly status: 400 | 403;
   readonly code: "FORBIDDEN_FIELD" | "INVALID_REQUEST";
   readonly message: string;
+  readonly closeConnection?: boolean;
 }
 
 export type VoiceSettingsPatchGuardResult =
@@ -33,8 +34,11 @@ function fail(
   status: 400 | 403,
   code: "FORBIDDEN_FIELD" | "INVALID_REQUEST",
   message: string,
+  closeConnection?: boolean,
 ): VoiceSettingsPatchGuardFailure {
-  return { ok: false, status, code, message };
+  return closeConnection
+    ? { ok: false, status, code, message, closeConnection: true }
+    : { ok: false, status, code, message };
 }
 
 class StrictVoicePatchParser {
@@ -399,7 +403,6 @@ export async function readAndValidateVoiceSettingsPatchBody(
     for (const part of item.split(",")) {
       const normalized = part.trim().toLowerCase();
       if (normalized !== "" && normalized !== "identity") {
-        req.resume();
         return fail(
           400,
           "INVALID_REQUEST",
@@ -416,11 +419,21 @@ export async function readAndValidateVoiceSettingsPatchBody(
     Number.isFinite(declaredLength) &&
     declaredLength > MAX_VOICE_SETTINGS_PATCH_BYTES
   ) {
-    req.resume();
+    req.pause();
     return fail(
       400,
       "INVALID_REQUEST",
       "Voice settings update body exceeds the maximum allowed size.",
+      true,
+    );
+  }
+
+  if (req.aborted || req.destroyed) {
+    return fail(
+      400,
+      "INVALID_REQUEST",
+      "Voice settings update request was aborted.",
+      true,
     );
   }
 
@@ -442,6 +455,7 @@ export async function readAndValidateVoiceSettingsPatchBody(
       req.off("end", onEnd);
       req.off("error", onError);
       req.off("aborted", onAborted);
+      req.off("close", onClose);
       resolve(result);
     };
 
@@ -450,12 +464,13 @@ export async function readAndValidateVoiceSettingsPatchBody(
         typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       total += buf.length;
       if (total > MAX_VOICE_SETTINGS_PATCH_BYTES) {
-        req.resume();
+        req.pause();
         finish(
           fail(
             400,
             "INVALID_REQUEST",
             "Voice settings update body exceeds the maximum allowed size.",
+            true,
           ),
         );
         return;
@@ -469,6 +484,7 @@ export async function readAndValidateVoiceSettingsPatchBody(
           400,
           "INVALID_REQUEST",
           "Failed to read voice settings update body.",
+          true,
         ),
       );
     const onAborted = () =>
@@ -477,18 +493,32 @@ export async function readAndValidateVoiceSettingsPatchBody(
           400,
           "INVALID_REQUEST",
           "Voice settings update request was aborted.",
+          true,
         ),
       );
+    const onClose = () => {
+      if (!settled) {
+        finish(
+          fail(
+            400,
+            "INVALID_REQUEST",
+            "Voice settings update connection closed before body completed.",
+            true,
+          ),
+        );
+      }
+    };
 
     const timer =
       timeoutMs > 0 && Number.isFinite(timeoutMs)
         ? setTimeout(() => {
-            req.resume();
+            req.pause();
             finish(
               fail(
                 400,
                 "INVALID_REQUEST",
                 "Timed out reading voice settings update body.",
+                true,
               ),
             );
           }, timeoutMs)
@@ -499,6 +529,7 @@ export async function readAndValidateVoiceSettingsPatchBody(
     req.on("end", onEnd);
     req.on("error", onError);
     req.on("aborted", onAborted);
+    req.on("close", onClose);
   });
 
   if (!readResult.ok) return readResult;

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { silentLog, tempDirectory } from "../test-support.js";
 import { CompanionGateway } from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
+import { MAX_REJECTED_BODY_DRAIN_BYTES } from "./rejected-body-drain.js";
 import { MAX_VOICE_SETTINGS_PATCH_BYTES } from "./voice-settings-guard.js";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -54,6 +55,53 @@ async function httpReq(
     req.on("error", reject);
     if (body !== undefined) req.write(body);
     req.end();
+  });
+}
+
+async function httpReqDelayedChunk(
+  port: number,
+  method: string,
+  path: string,
+  headers: Record<string, string>,
+  body: string,
+  agent: http.Agent,
+  delayMs = 10,
+): Promise<{
+  status: number;
+  body: string;
+  headers: http.IncomingHttpHeaders;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method,
+        path,
+        headers,
+        agent,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+            headers: res.headers,
+          }),
+        );
+      },
+    );
+    req.on("error", reject);
+    req.flushHeaders();
+    const timer = setTimeout(() => {
+      if (!req.destroyed) {
+        req.write(body);
+        req.end();
+      }
+    }, delayMs);
+    req.once("close", () => clearTimeout(timer));
   });
 }
 
@@ -438,28 +486,60 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
       );
     }
 
-    // 5. Keep-alive framing safety: body-bearing rejected routes and guards
-    //    must close cleanly without desyncing subsequent requests on the same
-    //    keep-alive agent (5 consecutive cycles, zero ECONNRESET / socket hang up).
+    // 5. Keep-alive framing safety across BOTH chunked Transfer-Encoding (no
+    //    Content-Length + split headers/delayed chunk writes reproducing macOS
+    //    BSD TCP timing) AND explicit Content-Length on a shared keepAliveAgent
+    //    (5 consecutive cycles, zero ECONNRESET / socket hang up).
     const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
     cleanups.push(async () => {
       keepAliveAgent.destroy();
     });
-    const oversizedBody = `{"custom_vocabulary":["${"a".repeat(MAX_VOICE_SETTINGS_PATCH_BYTES + 64)}"]}`;
+    const smallBody = '{"custom_vocabulary":[]}';
+    const smallBodyLen = String(Buffer.byteLength(smallBody, "utf8"));
+    const oversizedRejectedBody = `{"custom_vocabulary":["${"b".repeat(MAX_REJECTED_BODY_DRAIN_BYTES + 8192)}"]}`;
+    const oversizedPatchBody = `{"custom_vocabulary":["${"a".repeat(MAX_VOICE_SETTINGS_PATCH_BYTES + 64)}"]}`;
 
     for (let cycle = 0; cycle < 5; cycle += 1) {
+      // 5a. PUT /voice-settings — chunked (no Content-Length) + delayed chunk + explicit Content-Length -> valid PATCH
       upstreamCalls.length = 0;
-      const putRejected = await httpReq(
+      const putChunked = await httpReq(
         listenPort,
         "PUT",
         "/v0/tenants/ten_1/voice-settings",
         authHeaders,
-        '{"custom_vocabulary":[]}',
+        smallBody,
         keepAliveAgent,
       );
-      expect(putRejected.status, `cycle ${cycle} PUT`).toBe(403);
-      expect(putRejected.headers.connection, `cycle ${cycle} PUT conn`).toBe(
-        "close",
+      expect(putChunked.status, `cycle ${cycle} PUT chunked`).toBe(403);
+      expect(
+        putChunked.headers.connection,
+        `cycle ${cycle} PUT chunked conn`,
+      ).not.toBe("close");
+
+      const putDelayed = await httpReqDelayedChunk(
+        listenPort,
+        "PUT",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        smallBody,
+        keepAliveAgent,
+      );
+      expect(putDelayed.status, `cycle ${cycle} PUT delayed chunk`).toBe(403);
+      expect(
+        putDelayed.headers.connection,
+        `cycle ${cycle} PUT delayed conn`,
+      ).not.toBe("close");
+
+      const putExplicitLen = await httpReq(
+        listenPort,
+        "PUT",
+        "/v0/tenants/ten_1/voice-settings",
+        { ...authHeaders, "content-length": smallBodyLen },
+        smallBody,
+        keepAliveAgent,
+      );
+      expect(putExplicitLen.status, `cycle ${cycle} PUT Content-Length`).toBe(
+        403,
       );
       expect(upstreamCalls).toHaveLength(0);
 
@@ -475,22 +555,65 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
       expect(upstreamCalls).toHaveLength(1);
       expect(upstreamCalls[0]!.body).toBe('{"custom_vocabulary":["LingerX"]}');
 
+      // 5b. POST .../wiki-suggestions — chunked + delayed chunk + explicit Content-Length -> valid PATCH
       upstreamCalls.length = 0;
-      const postWikiRejected = await httpReq(
+      const postWikiChunked = await httpReq(
         listenPort,
         "POST",
         "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
         authHeaders,
-        '{"custom_vocabulary":[]}',
+        smallBody,
         keepAliveAgent,
       );
-      expect(postWikiRejected.status, `cycle ${cycle} POST wiki`).toBe(403);
-      expect(
-        postWikiRejected.headers.connection,
-        `cycle ${cycle} POST wiki conn`,
-      ).toBe("close");
+      expect(postWikiChunked.status, `cycle ${cycle} POST wiki chunked`).toBe(
+        403,
+      );
 
-      const unauthPatchRejected = await httpReq(
+      const postWikiDelayed = await httpReqDelayedChunk(
+        listenPort,
+        "POST",
+        "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
+        authHeaders,
+        smallBody,
+        keepAliveAgent,
+      );
+      expect(
+        postWikiDelayed.status,
+        `cycle ${cycle} POST wiki delayed chunk`,
+      ).toBe(403);
+
+      const postWikiExplicitLen = await httpReq(
+        listenPort,
+        "POST",
+        "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
+        { ...authHeaders, "content-length": smallBodyLen },
+        smallBody,
+        keepAliveAgent,
+      );
+      expect(
+        postWikiExplicitLen.status,
+        `cycle ${cycle} POST wiki Content-Length`,
+      ).toBe(403);
+      expect(upstreamCalls).toHaveLength(0);
+
+      const patchAfterPostWiki = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        '{"custom_vocabulary":["LingerX"]}',
+        keepAliveAgent,
+      );
+      expect(
+        patchAfterPostWiki.status,
+        `cycle ${cycle} PATCH after POST wiki`,
+      ).toBe(200);
+      expect(upstreamCalls).toHaveLength(1);
+      expect(upstreamCalls[0]!.body).toBe('{"custom_vocabulary":["LingerX"]}');
+
+      // 5c. Guard-rejected PATCHes (unauthorized delayed chunk, forbidden key, gzip delayed chunk)
+      upstreamCalls.length = 0;
+      const unauthPatchRejected = await httpReqDelayedChunk(
         listenPort,
         "PATCH",
         "/v0/tenants/ten_1/voice-settings",
@@ -501,11 +624,10 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
         '{"custom_vocabulary":["Blocked"]}',
         keepAliveAgent,
       );
-      expect(unauthPatchRejected.status, `cycle ${cycle} 401 PATCH`).toBe(401);
       expect(
-        unauthPatchRejected.headers.connection,
-        `cycle ${cycle} 401 PATCH conn`,
-      ).toBe("close");
+        unauthPatchRejected.status,
+        `cycle ${cycle} 401 delayed PATCH`,
+      ).toBe(401);
 
       const forbiddenKeyRejected = await httpReq(
         listenPort,
@@ -520,34 +642,20 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
         `cycle ${cycle} forbidden key PATCH`,
       ).toBe(403);
 
-      const gzipRejected = await httpReq(
+      const gzipRejected = await httpReqDelayedChunk(
         listenPort,
         "PATCH",
         "/v0/tenants/ten_1/voice-settings",
         { ...authHeaders, "content-encoding": "gzip" },
-        '{"custom_vocabulary":[]}',
+        smallBody,
         keepAliveAgent,
       );
-      expect(gzipRejected.status, `cycle ${cycle} gzip PATCH`).toBe(400);
-
-      const oversizedRejected = await httpReq(
-        listenPort,
-        "PATCH",
-        "/v0/tenants/ten_1/voice-settings",
-        authHeaders,
-        oversizedBody,
-        keepAliveAgent,
-      );
-      expect(oversizedRejected.status, `cycle ${cycle} oversized PATCH`).toBe(
+      expect(gzipRejected.status, `cycle ${cycle} gzip delayed PATCH`).toBe(
         400,
       );
-      expect(
-        oversizedRejected.headers.connection,
-        `cycle ${cycle} oversized PATCH conn`,
-      ).toBe("close");
       expect(upstreamCalls).toHaveLength(0);
 
-      const patchAfterRejects = await httpReq(
+      const patchAfterGuards = await httpReq(
         listenPort,
         "PATCH",
         "/v0/tenants/ten_1/voice-settings",
@@ -556,11 +664,138 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
         keepAliveAgent,
       );
       expect(
-        patchAfterRejects.status,
-        `cycle ${cycle} valid PATCH after rejects`,
+        patchAfterGuards.status,
+        `cycle ${cycle} PATCH after guard rejects`,
+      ).toBe(200);
+      expect(upstreamCalls).toHaveLength(1);
+
+      // 5d. Oversized (> 64 KiB) rejected route body (both chunked and explicit
+      //     Content-Length) and oversized (> 256 KiB) PATCH stop draining and
+      //     close cleanly with connection: close; subsequent valid PATCH on the
+      //     same keepAliveAgent opens a fresh socket and returns 200.
+      upstreamCalls.length = 0;
+      const oversizedPutChunked = await httpReq(
+        listenPort,
+        "PUT",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        oversizedRejectedBody,
+        keepAliveAgent,
+      );
+      expect(
+        oversizedPutChunked.status,
+        `cycle ${cycle} oversized PUT chunked`,
+      ).toBe(403);
+      expect(
+        oversizedPutChunked.headers.connection,
+        `cycle ${cycle} oversized PUT chunked conn`,
+      ).toBe("close");
+
+      const oversizedPutExplicitLen = await httpReq(
+        listenPort,
+        "PUT",
+        "/v0/tenants/ten_1/voice-settings",
+        {
+          ...authHeaders,
+          "content-length": String(
+            Buffer.byteLength(oversizedRejectedBody, "utf8"),
+          ),
+        },
+        oversizedRejectedBody,
+        keepAliveAgent,
+      );
+      expect(
+        oversizedPutExplicitLen.status,
+        `cycle ${cycle} oversized PUT Content-Length`,
+      ).toBe(403);
+      expect(
+        oversizedPutExplicitLen.headers.connection,
+        `cycle ${cycle} oversized PUT CL conn`,
+      ).toBe("close");
+
+      const oversizedPatchRejected = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        oversizedPatchBody,
+        keepAliveAgent,
+      );
+      expect(
+        oversizedPatchRejected.status,
+        `cycle ${cycle} oversized PATCH`,
+      ).toBe(400);
+      expect(
+        oversizedPatchRejected.headers.connection,
+        `cycle ${cycle} oversized PATCH conn`,
+      ).toBe("close");
+      expect(upstreamCalls).toHaveLength(0);
+
+      const patchAfterOversized = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        '{"custom_vocabulary":["LingerX"]}',
+        keepAliveAgent,
+      );
+      expect(
+        patchAfterOversized.status,
+        `cycle ${cycle} valid PATCH after oversized`,
       ).toBe(200);
       expect(upstreamCalls).toHaveLength(1);
       expect(upstreamCalls[0]!.body).toBe('{"custom_vocabulary":["LingerX"]}');
     }
+
+    // 6. Stalled chunked body on a rejected route settles cleanly at the bounded
+    //    drain timeout with connection: close and never blocks subsequent requests.
+    upstreamCalls.length = 0;
+    const stalledResult = await new Promise<{
+      status: number;
+      connection: string | undefined;
+    }>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: listenPort,
+          method: "PUT",
+          path: "/v0/tenants/ten_1/voice-settings",
+          headers: authHeaders,
+          agent: keepAliveAgent,
+        },
+        (res) => {
+          res.on("data", () => {});
+          res.on("end", () => {
+            const out = {
+              status: res.statusCode ?? 0,
+              connection: res.headers.connection,
+            };
+            req.destroy();
+            resolve(out);
+          });
+        },
+      );
+      req.on("error", (err) => {
+        if ((err as NodeJS.ErrnoException).code === "ECONNRESET") return;
+        reject(err);
+      });
+      req.flushHeaders();
+      req.write('{"partial":');
+      // Intentionally never call req.end() to trigger bounded drain timeout.
+    });
+    expect(stalledResult.status).toBe(403);
+    expect(stalledResult.connection).toBe("close");
+    expect(upstreamCalls).toHaveLength(0);
+
+    const patchAfterStalled = await httpReq(
+      listenPort,
+      "PATCH",
+      "/v0/tenants/ten_1/voice-settings",
+      authHeaders,
+      '{"custom_vocabulary":["LingerX"]}',
+      keepAliveAgent,
+    );
+    expect(patchAfterStalled.status).toBe(200);
+    expect(upstreamCalls).toHaveLength(1);
   });
 });

@@ -49,6 +49,7 @@ import {
   isVoiceSettingsPatchRoute,
   readAndValidateVoiceSettingsPatchBody,
 } from "./voice-settings-guard.js";
+import { writeErrorWithBoundedDrain } from "./rejected-body-drain.js";
 
 export interface CompanionRuntimeStatusSnapshot {
   readonly computer_id: string | null;
@@ -221,32 +222,7 @@ function writeError(
   extraHeaders: OutgoingHttpHeaders = {},
   details?: object,
 ): void {
-  const req = res.req;
-  const rawLen = req?.headers["content-length"];
-  const len = Array.isArray(rawLen) ? rawLen[0] : rawLen;
-  const unconsumedBody = Boolean(
-    req &&
-    !(req.complete && req.readableEnded) &&
-    (req.readableLength > 0 ||
-      req.headers["transfer-encoding"] !== undefined ||
-      (len !== undefined && len.trim() !== "0")),
-  );
-  writeJson(
-    res,
-    status,
-    { error: { code, message, ...(details ? { details } : {}) } },
-    unconsumedBody ? { connection: "close", ...extraHeaders } : extraHeaders,
-  );
-  if (
-    unconsumedBody &&
-    extraHeaders.connection === undefined &&
-    extraHeaders.Connection === undefined &&
-    req &&
-    !req.readableEnded &&
-    !req.destroyed
-  ) {
-    req.resume();
-  }
+  writeErrorWithBoundedDrain(res, status, code, message, extraHeaders, details);
 }
 
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
@@ -1764,7 +1740,13 @@ export class CompanionGateway {
           this.#options.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS,
         );
         if (!guarded.ok) {
-          writeError(res, guarded.status, guarded.code, guarded.message);
+          writeError(
+            res,
+            guarded.status,
+            guarded.code,
+            guarded.message,
+            guarded.closeConnection ? { connection: "close" } : undefined,
+          );
           return;
         }
         overrideBody = guarded.canonicalBody;
