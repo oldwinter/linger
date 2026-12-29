@@ -96,13 +96,17 @@ function writeJsonPayload(
 }
 
 /**
- * Writes a JSON error response while safely handling unconsumed request bodies
- * on HTTP/1.1 keep-alive connections across both Linux and macOS (BSD TCP):
- * - Small chunked or Content-Length bodies (<= 64 KiB within 250 ms) are
- *   drained to `end` before sending the response so the peer finishes writing
- *   and never hits a TCP RST / `socket hang up` while framing stays in sync.
+ * Writes a JSON error response while safely handling unconsumed or unframed
+ * request bodies on HTTP/1.1 keep-alive connections across Linux and macOS:
+ * - Framed chunked or Content-Length bodies (<= 64 KiB within 250 ms) are
+ *   drained to `end` before sending the error response with `Connection: close`
+ *   so the peer finishes writing without hitting a BSD TCP RST / `socket hang up`.
  * - Oversized (> 64 KiB) or stalled (> 250 ms) rejected bodies stop draining
  *   (`req.pause()`), reply with `Connection: close`, and close gracefully.
+ * - Seemingly bodyless rejected requests (such as `DELETE` sent by Node's
+ *   `http.ClientRequest` with raw unframed trailing bytes and no `Content-Length`
+ *   or `Transfer-Encoding`) also reply with `Connection: close` so keep-alive
+ *   agents (including Node 26's `http.globalAgent`) never reuse a poisoned socket.
  */
 export function writeErrorWithBoundedDrain(
   res: ServerResponse,
@@ -125,6 +129,10 @@ export function writeErrorWithBoundedDrain(
   const body = { error: { code, message, ...(details ? { details } : {}) } };
   const req = res.req;
   const explicitConnection = getConnectionHeaderValue(extraHeaders);
+  const closeHeaders: OutgoingHttpHeaders = {
+    connection: "close",
+    ...extraHeaders,
+  };
 
   if (explicitConnection !== undefined) {
     if (
@@ -140,7 +148,10 @@ export function writeErrorWithBoundedDrain(
   }
 
   if (!req || !hasUnconsumedRequestBody(req)) {
-    writeJsonPayload(res, status, body, extraHeaders);
+    if (req) {
+      scheduleGracefulSocketClose(req, res);
+    }
+    writeJsonPayload(res, status, body, closeHeaders);
     return;
   }
 
@@ -150,10 +161,7 @@ export function writeErrorWithBoundedDrain(
   const writeAndClose = (): void => {
     if (!req.destroyed) req.pause();
     scheduleGracefulSocketClose(req, res);
-    writeJsonPayload(res, status, body, {
-      connection: "close",
-      ...extraHeaders,
-    });
+    writeJsonPayload(res, status, body, closeHeaders);
   };
 
   const declaredLength = parseDeclaredContentLength(req);
@@ -187,7 +195,8 @@ export function writeErrorWithBoundedDrain(
     req.off("close", onTerminate);
     res.off("close", onTerminate);
     if (cleanlyDrained) {
-      writeJsonPayload(res, status, body, extraHeaders);
+      scheduleGracefulSocketClose(req, res);
+      writeJsonPayload(res, status, body, closeHeaders);
     } else {
       writeAndClose();
     }

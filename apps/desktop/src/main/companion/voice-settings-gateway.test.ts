@@ -284,28 +284,50 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
       expect(upstreamCalls[0]!.contentEncoding).toBeUndefined();
     }
 
-    // 3. Disallowed HTTP methods fail before hitting TeamHub.
-    for (const [method, path] of [
-      ["PUT", "/v0/tenants/ten_1/voice-settings"],
-      ["POST", "/v0/tenants/ten_1/voice-settings"],
-      ["DELETE", "/v0/tenants/ten_1/voice-settings"],
-      ["POST", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
-      ["PATCH", "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions"],
-      [
-        "DELETE",
-        "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
-      ],
-    ] as const) {
-      upstreamCalls.length = 0;
-      const blocked = await httpReq(
-        listenPort,
-        method,
-        path,
-        authHeaders,
-        '{"custom_vocabulary":[]}',
-      );
-      expect(blocked.status, `${method} ${path}`).toBe(403);
-      expect(upstreamCalls).toHaveLength(0);
+    // 3. Disallowed HTTP methods fail before hitting TeamHub under BOTH the
+    //    default http.globalAgent and an explicit keepAlive: true agent
+    //    (matching Node 26's default http.globalAgent.keepAlive === true, where
+    //    unframed DELETE with a body previously poisoned keep-alive sockets).
+    const disallowedMethodAgent = new http.Agent({
+      keepAlive: true,
+      maxSockets: 1,
+    });
+    cleanups.push(async () => {
+      disallowedMethodAgent.destroy();
+    });
+    for (const agent of [undefined, disallowedMethodAgent]) {
+      for (const [method, path] of [
+        ["PUT", "/v0/tenants/ten_1/voice-settings"],
+        ["POST", "/v0/tenants/ten_1/voice-settings"],
+        ["DELETE", "/v0/tenants/ten_1/voice-settings"],
+        [
+          "POST",
+          "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
+        ],
+        [
+          "PATCH",
+          "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
+        ],
+        [
+          "DELETE",
+          "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
+        ],
+      ] as const) {
+        upstreamCalls.length = 0;
+        const blocked = await httpReq(
+          listenPort,
+          method,
+          path,
+          authHeaders,
+          '{"custom_vocabulary":[]}',
+          agent,
+        );
+        expect(blocked.status, `${method} ${path}`).toBe(403);
+        expect(blocked.headers.connection, `${method} ${path} conn`).toBe(
+          "close",
+        );
+        expect(upstreamCalls).toHaveLength(0);
+      }
     }
 
     // 4. Adversarial PATCH bodies fail with 403/400 and NEVER reach TeamHub.
@@ -514,7 +536,7 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
       expect(
         putChunked.headers.connection,
         `cycle ${cycle} PUT chunked conn`,
-      ).not.toBe("close");
+      ).toBe("close");
 
       const putDelayed = await httpReqDelayedChunk(
         listenPort,
@@ -528,7 +550,7 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
       expect(
         putDelayed.headers.connection,
         `cycle ${cycle} PUT delayed conn`,
-      ).not.toBe("close");
+      ).toBe("close");
 
       const putExplicitLen = await httpReq(
         listenPort,
@@ -607,6 +629,93 @@ describe("CompanionGateway voice-settings PATCH field allowlist & wiki-suggestio
       expect(
         patchAfterPostWiki.status,
         `cycle ${cycle} PATCH after POST wiki`,
+      ).toBe(200);
+      expect(upstreamCalls).toHaveLength(1);
+      expect(upstreamCalls[0]!.body).toBe('{"custom_vocabulary":["LingerX"]}');
+
+      // 5b-ii. Node 26 keep-alive unframed DELETE repro: DELETE with body and
+      //        NO Content-Length / Transfer-Encoding header must return
+      //        connection: close so keepAliveAgent never reuses a poisoned
+      //        socket for the immediately following valid PATCH or GET.
+      upstreamCalls.length = 0;
+      const deleteVoiceUnframed = await httpReq(
+        listenPort,
+        "DELETE",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        smallBody,
+        keepAliveAgent,
+      );
+      expect(
+        deleteVoiceUnframed.status,
+        `cycle ${cycle} unframed DELETE voice-settings`,
+      ).toBe(403);
+      expect(
+        deleteVoiceUnframed.headers.connection,
+        `cycle ${cycle} unframed DELETE voice-settings conn`,
+      ).toBe("close");
+      expect(upstreamCalls).toHaveLength(0);
+
+      const patchAfterDeleteVoice = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        '{"custom_vocabulary":["LingerX"]}',
+        keepAliveAgent,
+      );
+      expect(
+        patchAfterDeleteVoice.status,
+        `cycle ${cycle} PATCH after unframed DELETE voice-settings`,
+      ).toBe(200);
+      expect(upstreamCalls).toHaveLength(1);
+      expect(upstreamCalls[0]!.body).toBe('{"custom_vocabulary":["LingerX"]}');
+
+      upstreamCalls.length = 0;
+      const deleteWikiUnframed = await httpReq(
+        listenPort,
+        "DELETE",
+        "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
+        authHeaders,
+        smallBody,
+        keepAliveAgent,
+      );
+      expect(
+        deleteWikiUnframed.status,
+        `cycle ${cycle} unframed DELETE wiki-suggestions`,
+      ).toBe(403);
+      expect(
+        deleteWikiUnframed.headers.connection,
+        `cycle ${cycle} unframed DELETE wiki-suggestions conn`,
+      ).toBe("close");
+      expect(upstreamCalls).toHaveLength(0);
+
+      const getWikiAfterDelete = await httpReq(
+        listenPort,
+        "GET",
+        "/v0/tenants/ten_1/voice-settings/vocabulary/wiki-suggestions",
+        { authorization: `Bearer ${token}` },
+        undefined,
+        keepAliveAgent,
+      );
+      expect(
+        getWikiAfterDelete.status,
+        `cycle ${cycle} GET wiki after unframed DELETE wiki`,
+      ).toBe(200);
+      expect(upstreamCalls).toHaveLength(1);
+
+      upstreamCalls.length = 0;
+      const patchAfterDeleteWiki = await httpReq(
+        listenPort,
+        "PATCH",
+        "/v0/tenants/ten_1/voice-settings",
+        authHeaders,
+        '{"custom_vocabulary":["LingerX"]}',
+        keepAliveAgent,
+      );
+      expect(
+        patchAfterDeleteWiki.status,
+        `cycle ${cycle} PATCH after unframed DELETE wiki`,
       ).toBe(200);
       expect(upstreamCalls).toHaveLength(1);
       expect(upstreamCalls[0]!.body).toBe('{"custom_vocabulary":["LingerX"]}');
