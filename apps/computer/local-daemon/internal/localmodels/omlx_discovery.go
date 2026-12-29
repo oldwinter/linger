@@ -110,11 +110,12 @@ func DiscoverOrCreateOMLXBackend(ctx context.Context, opts OMLXDiscoveryOptions)
 		rawURL = strings.TrimSpace(omlxEnvValue(env, OMLXLegacyBaseURLEnvKey))
 	}
 	if rawURL != "" {
-		if validatedLoopbackURL(rawURL) == "" {
+		canonicalExplicitURL := canonicalOMLXLoopbackURL(rawURL)
+		if canonicalExplicitURL == "" {
 			return OMLXDiscoveryResult{}, errors.New("explicit oMLX base URL must be a direct loopback HTTP URL with an explicit port")
 		}
 		backend, err := NewOMLXBackend(OMLXConfig{
-			BaseURL:               rawURL,
+			BaseURL:               canonicalExplicitURL,
 			APIKey:                explicitKey,
 			APIKeyFile:            explicitKeyFile,
 			TotalMemoryBytes:      opts.TotalMemoryBytes,
