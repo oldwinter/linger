@@ -14,6 +14,7 @@ import (
 const (
 	maxGitMetadataFileBytes   = 4 << 10
 	maxGitAlternatesFileBytes = 16 << 10
+	maxGitAlternatesDepth     = 8
 	maxGitDirWalkDepth        = 32
 	maxGitDirWalkEntries      = 131072
 )
@@ -124,7 +125,7 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 						}
 						inv.flagPathArgs = append(inv.flagPathArgs, eqVal)
 					}
-				} else if subcommand == "grep" && name == "--regexp" {
+				} else if subcommand == "grep" && isGitLongFlagPrefix("--regexp", name, 5) {
 					grepHasExplicitPattern = true
 				}
 				continue
@@ -193,16 +194,32 @@ func parseReadOnlyGitInvocation(args []string) (parsedReadOnlyGitInvocation, boo
 	return inv, true
 }
 
+func isGitLongFlagPrefix(fullFlag, candidate string, minLen int) bool {
+	return len(candidate) >= minLen && strings.HasPrefix(fullFlag, candidate)
+}
+
 func parseGitGrepOption(arg string) (setsPattern, needsNextArg bool) {
 	if strings.HasPrefix(arg, "--") {
-		switch arg {
-		case "--regexp":
+		if isGitLongFlagPrefix("--regexp", arg, 5) {
 			return true, true
-		case "--after-context", "--before-context", "--context", "--max-count", "--max-depth", "--threads":
-			return false, true
-		default:
-			return false, false
 		}
+		for _, opt := range []struct {
+			full   string
+			minLen int
+		}{
+			{"--after-context", 4},
+			{"--before-context", 4},
+			{"--context", 5},
+			{"--max-count", 7},
+			{"--max-depth", 7},
+			{"--threads", 4},
+			{"--parent-basename", 4},
+		} {
+			if isGitLongFlagPrefix(opt.full, arg, opt.minLen) {
+				return false, true
+			}
+		}
+		return false, false
 	}
 	for i := 1; i < len(arg); i++ {
 		switch arg[i] {
@@ -272,15 +289,16 @@ func validateGitPathOperandLexical(raw string) bool {
 }
 
 func validateGitLineRangeSpecLexical(spec string) bool {
-	trimmed := strings.TrimSpace(spec)
-	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+	filePath, ok := extractGitLineRangeFilePath(spec)
+	if !ok {
 		return false
 	}
-	lastColon := strings.LastIndexByte(trimmed, ':')
-	if lastColon < 0 || lastColon+1 >= len(trimmed) {
+	trimmed := strings.TrimSpace(filePath)
+	if trimmed == "." || trimmed == "./" ||
+		strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, `\`) {
 		return false
 	}
-	return validateGitPathOperandLexical(trimmed[lastColon+1:])
+	return validateGitPathOperandLexical(trimmed)
 }
 
 func validateGitPositionalArgLexical(arg string) bool {
@@ -360,13 +378,21 @@ func validateServerFallbackGitClause(args []string, resolvedRoot string) error {
 			return fmt.Errorf("git flag path %q rejected: %w", p, err)
 		}
 	}
+	if len(inv.lineRangeSpecs) > 0 && len(inv.postDoubleDashArgs) > 0 {
+		return errors.New("git -L cannot be combined with post-double-dash pathspecs")
+	}
 	for _, spec := range inv.lineRangeSpecs {
-		lastColon := strings.LastIndexByte(spec, ':')
-		if lastColon < 0 || lastColon+1 >= len(spec) {
+		filePath, ok := extractGitLineRangeFilePath(spec)
+		if !ok {
 			return fmt.Errorf("git -L spec %q is invalid", spec)
 		}
-		if err := confinePath(spec[lastColon+1:]); err != nil {
+		if err := confinePath(filePath); err != nil {
 			return fmt.Errorf("git -L path %q rejected: %w", spec, err)
+		}
+		lineTargetAbs := filepath.Join(effectiveDir, filepath.FromSlash(filePath))
+		if info, statErr := os.Lstat(lineTargetAbs); statErr == nil &&
+			(info.IsDir() || info.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(lineTargetAbs, info)) {
+			return errors.New("git -L file target must not be a directory or symlink")
 		}
 	}
 	for _, arg := range inv.positionalArgs {
@@ -448,50 +474,69 @@ func existsOnDisk(p string) bool {
 // gitdir pointers, commondir pointers, or object alternates that escape
 // resolvedRoot.
 func verifyConfinedGitRepository(resolvedRoot, effectiveDir string) error {
+	_, _, err := verifyConfinedGitRepositoryDetailed(resolvedRoot, effectiveDir)
+	return err
+}
+
+func findConfinedGitRepoRoot(resolvedRoot, effectiveDir string) (repoRoot, gitDir string, err error) {
 	cur := filepath.Clean(effectiveDir)
 	for {
-		rel, err := filepath.Rel(resolvedRoot, cur)
-		if err != nil || !isWithinPrecheckRel(rel) {
-			return errors.New("git command requires a git repository inside the confined workspace")
+		rel, relErr := filepath.Rel(resolvedRoot, cur)
+		if relErr != nil || !isWithinPrecheckRel(rel) {
+			return "", "", errors.New("git command requires a git repository inside the confined workspace")
 		}
 		dotGit := filepath.Join(cur, ".git")
 		linfo, lerr := os.Lstat(dotGit)
 		if lerr != nil {
 			if !errors.Is(lerr, os.ErrNotExist) {
-				return errors.New("git metadata cannot be inspected safely")
+				return "", "", errors.New("git metadata cannot be inspected safely")
 			}
 			if cur == resolvedRoot {
-				return errors.New("git command requires a git repository inside the confined workspace")
+				return "", "", errors.New("git command requires a git repository inside the confined workspace")
 			}
 			parent := filepath.Dir(cur)
 			if parent == cur {
-				return errors.New("git command requires a git repository inside the confined workspace")
+				return "", "", errors.New("git command requires a git repository inside the confined workspace")
 			}
 			cur = parent
 			continue
 		}
 		if linfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(dotGit, linfo) {
-			return errors.New("git metadata symlink is forbidden")
+			return "", "", errors.New("git metadata symlink is forbidden")
 		}
 
-		var gitDir string
 		switch {
 		case linfo.IsDir():
 			gitDir = dotGit
 		case linfo.Mode().IsRegular():
 			if err := rejectHardLinkPrecheckFile(dotGit); err != nil {
-				return errors.New("gitdir pointer file hardlink is forbidden")
+				return "", "", errors.New("gitdir pointer file hardlink is forbidden")
 			}
-			resolvedTarget, err := resolveConfinedGitDirPointer(resolvedRoot, cur, dotGit)
-			if err != nil {
-				return err
+			resolvedTarget, ptrErr := resolveConfinedGitDirPointer(resolvedRoot, cur, dotGit)
+			if ptrErr != nil {
+				return "", "", ptrErr
 			}
 			gitDir = resolvedTarget
 		default:
-			return errors.New("git metadata entry is invalid")
+			return "", "", errors.New("git metadata entry is invalid")
 		}
-		return verifyConfinedGitDirMetadata(resolvedRoot, gitDir)
+		resolvedRepoRoot, rootErr := resolveDirectoryInsideRoot(resolvedRoot, cur)
+		if rootErr != nil {
+			return "", "", rootErr
+		}
+		return resolvedRepoRoot, gitDir, nil
 	}
+}
+
+func verifyConfinedGitRepositoryDetailed(resolvedRoot, effectiveDir string) (repoRoot, gitDir string, err error) {
+	repoRoot, gitDir, err = findConfinedGitRepoRoot(resolvedRoot, effectiveDir)
+	if err != nil {
+		return "", "", err
+	}
+	if err := verifyConfinedGitDirMetadata(resolvedRoot, gitDir); err != nil {
+		return "", "", err
+	}
+	return repoRoot, gitDir, nil
 }
 
 func resolveConfinedGitDirPointer(resolvedRoot, repoDir, dotGitFile string) (string, error) {
@@ -683,12 +728,51 @@ func isLowerHexString(s string) bool {
 }
 
 func verifyConfinedGitAlternates(resolvedRoot, gitDir string, visited map[string]struct{}) error {
-	httpAltPath := filepath.Join(gitDir, "objects", "info", "http-alternates")
+	objectsDir := filepath.Join(gitDir, "objects")
+	objInfo, err := os.Lstat(objectsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || objInfo.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(objectsDir, objInfo) || !objInfo.IsDir() {
+		return errors.New("git objects directory is unsafe")
+	}
+	resolvedObjectsDir, err := resolveDirectoryInsideRoot(resolvedRoot, objectsDir)
+	if err != nil {
+		return errors.New("git objects directory escapes confined workspace")
+	}
+	altVisited := make(map[string]struct{}, 4)
+	return verifyConfinedGitObjectsAlternates(resolvedRoot, resolvedObjectsDir, 0, visited, altVisited)
+}
+
+func verifyConfinedGitObjectsAlternates(
+	resolvedRoot, objectsDir string,
+	depth int,
+	treeVisited, altVisited map[string]struct{},
+) error {
+	if depth > maxGitAlternatesDepth {
+		return errors.New("git alternates chain exceeds safety depth")
+	}
+	cleanObjectsDir := filepath.Clean(objectsDir)
+	if _, seen := altVisited[cleanObjectsDir]; seen {
+		return nil
+	}
+	altVisited[cleanObjectsDir] = struct{}{}
+
+	infoDir := filepath.Join(cleanObjectsDir, "info")
+	infoDirStat, infoDirErr := os.Lstat(infoDir)
+	if errors.Is(infoDirErr, os.ErrNotExist) {
+		return nil
+	}
+	if infoDirErr != nil || infoDirStat.Mode()&os.ModeSymlink != 0 || isPrecheckReparsePoint(infoDir, infoDirStat) || !infoDirStat.IsDir() {
+		return errors.New("git alternates info directory is unsafe")
+	}
+
+	httpAltPath := filepath.Join(infoDir, "http-alternates")
 	if _, err := os.Lstat(httpAltPath); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("git http-alternates metadata is forbidden")
 	}
 
-	altPath := filepath.Join(gitDir, "objects", "info", "alternates")
+	altPath := filepath.Join(infoDir, "alternates")
 	info, err := os.Lstat(altPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -703,21 +787,29 @@ func verifyConfinedGitAlternates(resolvedRoot, gitDir string, visited map[string
 	if err != nil {
 		return errors.New("git alternates metadata cannot be read")
 	}
-	objectsDir := filepath.Join(gitDir, "objects")
 	for _, line := range strings.Split(string(raw), "\n") {
 		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
+		if strings.ContainsRune(trimmed, '\x00') || strings.HasPrefix(trimmed, "\"") {
+			return errors.New("git alternates entry is invalid")
+		}
 		target := trimmed
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(objectsDir, target)
+			target = filepath.Join(cleanObjectsDir, target)
 		}
 		resolvedAlt, dirErr := resolveDirectoryInsideRoot(resolvedRoot, target)
 		if dirErr != nil {
 			return errors.New("git alternates target escapes confined workspace")
 		}
-		if err := verifyConfinedGitDirTree(resolvedAlt, true, visited); err != nil {
+		if err := verifyConfinedGitDirTree(resolvedAlt, true, treeVisited); err != nil {
+			return err
+		}
+		if depth+1 > maxGitAlternatesDepth {
+			return errors.New("git alternates chain exceeds safety depth")
+		}
+		if err := verifyConfinedGitObjectsAlternates(resolvedRoot, resolvedAlt, depth+1, treeVisited, altVisited); err != nil {
 			return err
 		}
 	}

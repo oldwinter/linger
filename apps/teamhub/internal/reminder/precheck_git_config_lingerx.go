@@ -30,6 +30,24 @@ func isSafeGitPrecheckConfigEntry(scope, name string) bool {
 	return !isBlockedRepoGitConfigKey(lowerName)
 }
 
+func isSafeGitSubmoduleConfigEntry(scope, name string, sawWorktree *bool) bool {
+	lowerScope := strings.ToLower(scope)
+	lowerName := strings.ToLower(name)
+	if strings.HasPrefix(lowerName, "filter.") {
+		return false
+	}
+	if lowerScope == "command" {
+		return true
+	}
+	if lowerName == "core.worktree" {
+		if sawWorktree != nil {
+			*sawWorktree = true
+		}
+		return true
+	}
+	return !isBlockedRepoGitConfigKey(lowerName)
+}
+
 func runGitLocalConfigRepoCheck(runCtx context.Context, cmd *exec.Cmd) bool {
 	r, w, err := os.Pipe()
 	if err != nil {
@@ -121,6 +139,14 @@ func readBoundedNulToken(reader *bufio.Reader, totalBytes *int64) (tok string, e
 }
 
 func streamInspectGitConfigScopeKeys(runCtx context.Context, cmd *exec.Cmd) bool {
+	return streamInspectGitConfigScopeKeysWithPolicy(runCtx, cmd, isSafeGitPrecheckConfigEntry)
+}
+
+func streamInspectGitConfigScopeKeysWithPolicy(
+	runCtx context.Context,
+	cmd *exec.Cmd,
+	entryAllowed func(scope, name string) bool,
+) bool {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return false
@@ -173,7 +199,7 @@ func streamInspectGitConfigScopeKeys(runCtx context.Context, cmd *exec.Cmd) bool
 				return
 			}
 			entries++
-			if entries > maxGitConfigEntries || !isSafeGitPrecheckConfigEntry(scope, name) {
+			if entries > maxGitConfigEntries || !entryAllowed(scope, name) {
 				scanSafe = false
 				closeRead()
 				return
@@ -204,6 +230,14 @@ func streamInspectGitConfigScopeKeys(runCtx context.Context, cmd *exec.Cmd) bool
 
 func isBlockedRepoGitConfigKey(lowerName string) bool {
 	if strings.HasPrefix(lowerName, "includeif.") ||
+		strings.HasPrefix(lowerName, "filter.") ||
+		(strings.HasPrefix(lowerName, "diff.") &&
+			(strings.HasSuffix(lowerName, ".command") ||
+				strings.HasSuffix(lowerName, ".textconv") ||
+				strings.HasSuffix(lowerName, ".cachetextconv"))) ||
+		(strings.HasPrefix(lowerName, "submodule.") &&
+			(strings.HasSuffix(lowerName, ".ignore") ||
+				strings.HasSuffix(lowerName, ".update"))) ||
 		(strings.HasPrefix(lowerName, "credential.") && strings.HasSuffix(lowerName, ".helper")) ||
 		(strings.HasPrefix(lowerName, "remote.") && (strings.HasSuffix(lowerName, ".uploadpack") || strings.HasSuffix(lowerName, ".receivepack"))) {
 		return true
@@ -213,7 +247,7 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 	// core.sshCommand=false, core.askPass=false, core.editor=true) are
 	// intentionally not rejected here so real Husky and developer repositories
 	// remain usable. Multi-valued keys like core.gitProxy (first-match-wins)
-	// remain blocked fail-closed.
+	// and command-executing/submodule driver keys remain blocked fail-closed.
 	switch lowerName {
 	case "include.path",
 		"core.gitproxy",
@@ -221,6 +255,10 @@ func isBlockedRepoGitConfigKey(lowerName string) bool {
 		"mailmap.file",
 		"mailmap.blob",
 		"diff.orderfile",
+		"diff.submodule",
+		"diff.ignoresubmodules",
+		"status.submodulesummary",
+		"submodule.recurse",
 		"core.excludesfile",
 		"core.attributesfile",
 		"commit.template",
