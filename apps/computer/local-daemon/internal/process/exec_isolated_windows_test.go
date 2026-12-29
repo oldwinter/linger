@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -100,7 +101,13 @@ func TestRunIsolatedExecPreventsHandleInheritanceAndPreservesStdioAndExitCode(t 
 	if mode == "detached" {
 		readyFile := os.Getenv("LINGER_TEST_ISOLATED_READY")
 		stopFile := os.Getenv("LINGER_TEST_ISOLATED_STOP")
-		_ = os.WriteFile(readyFile, []byte("ok"), 0o600)
+		pidBytes := []byte(strconv.Itoa(os.Getpid()))
+		tmpReady := readyFile + ".tmp"
+		if err := os.WriteFile(tmpReady, pidBytes, 0o600); err == nil {
+			_ = os.Rename(tmpReady, readyFile)
+		} else {
+			_ = os.WriteFile(readyFile, pidBytes, 0o600)
+		}
 		deadline := time.Now().Add(15 * time.Second)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(stopFile); err == nil {
@@ -157,7 +164,13 @@ func TestRunIsolatedExecPreventsHandleInheritanceAndPreservesStdioAndExitCode(t 
 		dir := t.TempDir()
 		readyFile := filepath.Join(dir, "ready")
 		stopFile := filepath.Join(dir, "stop")
-		defer func() { _ = os.WriteFile(stopFile, []byte("stop"), 0o600) }()
+		var childPID uint32
+		defer func() {
+			_ = os.WriteFile(stopFile, []byte("stop"), 0o600)
+			if childPID != 0 {
+				waitDetachedHelperExit(t, childPID)
+			}
+		}()
 		t.Setenv("LINGER_TEST_ISOLATED_EXEC_HELPER", "detached")
 		t.Setenv("LINGER_TEST_ISOLATED_READY", readyFile)
 		t.Setenv("LINGER_TEST_ISOLATED_STOP", stopFile)
@@ -173,7 +186,12 @@ func TestRunIsolatedExecPreventsHandleInheritanceAndPreservesStdioAndExitCode(t 
 		}
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			if _, statErr := os.Stat(readyFile); statErr == nil {
+			if raw, readErr := os.ReadFile(readyFile); readErr == nil {
+				parsed, parseErr := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 32)
+				if parseErr != nil || parsed == 0 {
+					t.Fatalf("invalid detached helper PID in %s: %q (%v)", readyFile, string(raw), parseErr)
+				}
+				childPID = uint32(parsed)
 				break
 			}
 			if time.Now().After(deadline) {
@@ -266,4 +284,25 @@ func errorsIsExitCode(err error, target **exec.ExitError, want int) bool {
 	}
 	*target = exitErr
 	return exitErr.ExitCode() == want
+}
+
+func waitDetachedHelperExit(t *testing.T, pid uint32) {
+	t.Helper()
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	const waitTimeoutMS = 5000
+	event, waitErr := windows.WaitForSingleObject(h, waitTimeoutMS)
+	if waitErr == nil && event == windows.WAIT_OBJECT_0 {
+		return
+	}
+	term, termErr := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+	if termErr != nil {
+		return
+	}
+	defer func() { _ = windows.CloseHandle(term) }()
+	_ = windows.TerminateProcess(term, 1)
+	_, _ = windows.WaitForSingleObject(term, waitTimeoutMS)
 }
