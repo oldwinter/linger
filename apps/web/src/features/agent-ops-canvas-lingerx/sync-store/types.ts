@@ -262,6 +262,7 @@ export interface InFlightSizeTracker {
 
 export interface InFlightGroupCreateTracker {
   echoSeen: boolean;
+  readonly preDispatchGroup?: OpsCanvasGroupGeometry;
   remoteDeleted: boolean;
   remoteDiverged: boolean;
   sentGroup: OpsCanvasGroupGeometry;
@@ -448,6 +449,7 @@ export interface PendingUncertainPutContext {
   readonly flushedOpId: number;
   readonly materialization: PutPayloadMaterialization;
   readonly minConfirmationFetchEpoch: number;
+  readonly preDispatchGroupById?: ReadonlyMap<string, OpsCanvasGroupGeometry>;
   readonly writeEpoch: number;
 }
 
@@ -459,6 +461,7 @@ export interface PreparedPutDispatch {
   readonly payloadGroupById: Map<string, OpsCanvasGroupGeometry>;
   readonly payloadNodes: Readonly<Record<string, OpsCanvasNodeGeometry>>;
   readonly payloadViewMode: OpsCanvasLens;
+  readonly preDispatchGroupById: Map<string, OpsCanvasGroupGeometry>;
   readonly putMaterialization: PutPayloadMaterialization;
   readonly putRequestBody: OpsCanvasLayoutUpdateRequest;
   readonly sentCreatedGroupIds: Set<string>;

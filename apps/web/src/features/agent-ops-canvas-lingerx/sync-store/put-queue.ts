@@ -106,6 +106,7 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
       payloadGroupById,
       payloadNodes,
       payloadViewMode,
+      preDispatchGroupById,
       putMaterialization,
       putRequestBody,
       sentCreatedGroupIds,
@@ -458,6 +459,7 @@ export abstract class SyncStorePutQueue extends SyncStorePutPrepare {
         flushedOpId,
         materialization: putMaterialization,
         minConfirmationFetchEpoch: acceptedAuthEpochAtPutStart + 1,
+        preDispatchGroupById,
         writeEpoch: this.writeEpoch,
       };
       const replayedAfterFailure =

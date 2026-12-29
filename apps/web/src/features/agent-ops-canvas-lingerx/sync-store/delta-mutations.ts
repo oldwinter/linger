@@ -517,9 +517,17 @@ export abstract class SyncStoreDeltaMutations extends SyncStoreReconcileFields {
     for (const remoteGroup of rawReconciledGroups) {
       if (this.groupDeleted.has(remoteGroup.id)) continue;
       seenGroupIds.add(remoteGroup.id);
+      // R36 [R35-P2-1]: Never shadow an unsent or un-echoed same-ID local
+      // recreate (`G_new`) with a stale remote group (`G_old`) of the same ID.
+      const pendingCreate = this.groupCreated.get(remoteGroup.id);
+      const baseGroup =
+        pendingCreate &&
+        (!pendingCreate.dispatchedOnce || !pendingCreate.echoSeen)
+          ? pendingCreate.group
+          : remoteGroup;
       reconciledGroups.push(
         this.applyGroupDeltas(
-          remoteGroup,
+          baseGroup,
           liveNodeIds,
           targetZones,
           stagedOrdinaryOpsByGroup.get(remoteGroup.id),

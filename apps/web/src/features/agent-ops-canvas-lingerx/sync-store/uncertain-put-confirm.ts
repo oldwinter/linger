@@ -383,12 +383,12 @@ export function applyUncertainPutConfirmation(
     return set;
   };
 
-  // R35 [R34-P2-1]: Retire any dispatched `groupCreated` (`opId <= flushedOpId`)
-  // once the confirming authoritative GET shows the group present on the server
-  // (syncing `confirmedServerGroups` when geometry matches expected, while still
-  // retiring the creation delta on diverged remote edits so the store never
-  // stays non-idle or replays stale creation payloads). Leave absent creations
-  // alive when `!created.echoSeen` so pure pre-commit 504 retries create G.
+  // R35/R36 [R34-P2-1, R35-P2-1]: Retire any dispatched `groupCreated`
+  // (`opId <= flushedOpId`) once the confirming authoritative GET shows the
+  // group present on the server — syncing `confirmedServerGroups` when geometry
+  // matches expected, retiring diverged remote edits so the store never stays
+  // non-idle, and preserving same-ID recreates (`G_new`) when the server still
+  // holds unchanged pre-dispatch `G_old` (proving pre-commit 504).
   for (const [id, created] of state.groupCreated.entries()) {
     if (created.opId > flushedOpId) continue;
     const replayG = replayGroupsById.get(id);
@@ -398,6 +398,13 @@ export function applyUncertainPutConfirmation(
         ...replayG,
         nodeIds: [...safeStringArray(replayG.nodeIds)],
       });
+      state.groupCreated.delete(id);
+      continue;
+    }
+    const preDispatchG =
+      ctx.preDispatchGroupById?.get(id) ?? state.confirmedServerGroups.get(id);
+    if (preDispatchG && samePersistedGroupGeometry(preDispatchG, replayG)) {
+      continue;
     }
     state.groupCreated.delete(id);
   }

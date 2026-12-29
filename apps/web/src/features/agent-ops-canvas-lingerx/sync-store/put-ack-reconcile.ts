@@ -11,7 +11,7 @@ import {
   isExactSerializedViewportEcho,
 } from "../ops-canvas-viewport";
 
-import { sameViewport } from "./layout-math";
+import { samePersistedGroupGeometry, sameViewport } from "./layout-math";
 import { SyncStoreResyncController } from "./resync-controller";
 import type { FieldDelta, InFlightFieldTracker } from "./types";
 
@@ -154,8 +154,8 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
         }
         continue;
       }
+      const createTracker = this.inFlightGroupCreateTrackers.get(id);
       if (!cachedG) {
-        const createTracker = this.inFlightGroupCreateTrackers.get(id);
         if (createTracker?.remoteDeleted) {
           // R6-02: Server echoed our group creation and then remotely deleted
           // it before HTTP ACK — retire cleanly without resurrecting it!
@@ -165,7 +165,8 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
         const clearedSizeTracker = this.inFlightGroupSizeTrackers.get(id);
         const clearedLabelTracker = this.inFlightGroupLabelTrackers.get(id);
         if (
-          this.inFlightAuthoritativeClearedKeys.has(id) ||
+          (!sentCreatedGroupIds.has(id) &&
+            this.inFlightAuthoritativeClearedKeys.has(id)) ||
           clearedPosTracker?.x?.remoteClearedToAbsent ||
           clearedPosTracker?.y?.remoteClearedToAbsent ||
           clearedSizeTracker?.width?.remoteClearedToAbsent ||
@@ -177,6 +178,22 @@ export abstract class SyncStorePutAck extends SyncStoreResyncController {
         if (baseG && !sentCreatedGroupIds.has(id) && cachedLayout !== null) {
           continue;
         }
+        nextGroups.push(serverG);
+        continue;
+      }
+
+      // R36 [R35-P2-1]: When a non-diverged creation/recreate PUT (`G_new`)
+      // settles with HTTP 200 while cache still holds stale pre-dispatch
+      // `G_old` (or exact echo of `G_new`), commit `serverG` directly so stale
+      // `G_old` geometry/label/members never overwrite `G_new` on ACK!
+      if (
+        sentCreatedGroupIds.has(id) &&
+        createTracker &&
+        !createTracker.remoteDiverged &&
+        !createTracker.remoteDeleted &&
+        ((baseG !== undefined && samePersistedGroupGeometry(cachedG, baseG)) ||
+          samePersistedGroupGeometry(cachedG, serverG))
+      ) {
         nextGroups.push(serverG);
         continue;
       }

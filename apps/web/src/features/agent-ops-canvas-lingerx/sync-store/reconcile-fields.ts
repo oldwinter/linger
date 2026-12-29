@@ -177,14 +177,24 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
    */
   protected isUnEchoedGroupCreation(groupId: string): boolean {
     const created = this.groupCreated.get(groupId);
-    if (created?.echoSeen) {
-      return false;
+    if (created) {
+      if (!created.dispatchedOnce) {
+        return true;
+      }
+      if (created.echoSeen) {
+        return false;
+      }
+      const createTracker = this.inFlightGroupCreateTrackers.get(groupId);
+      if (createTracker) {
+        return !createTracker.echoSeen && !createTracker.remoteDeleted;
+      }
+      return true;
     }
     const createTracker = this.inFlightGroupCreateTrackers.get(groupId);
     if (createTracker) {
       return !createTracker.echoSeen && !createTracker.remoteDeleted;
     }
-    return Boolean(created) && !this.confirmedServerGroups.has(groupId);
+    return false;
   }
 
   protected reconcileGroupDeltas(
@@ -199,7 +209,10 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
     // delayed 200 ACK never resurrects an untracked cleared frame.
     if (this.putInFlight && isAuthoritativeFullSnapshot) {
       for (const groupId of this.confirmedServerGroups.keys()) {
-        if (!remoteGroupById.has(groupId)) {
+        if (
+          !remoteGroupById.has(groupId) &&
+          !this.isUnEchoedGroupCreation(groupId)
+        ) {
           this.inFlightAuthoritativeClearedKeys.add(groupId);
         }
       }
@@ -240,20 +253,57 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
           ? this.inFlightGroupCreateTrackers.get(groupId)
           : undefined;
         if (remoteGroupById.has(groupId)) {
-          if (created) created.echoSeen = true;
-          if (tracker) {
-            tracker.echoSeen = true;
-            const remoteG = remoteGroupById.get(groupId)!;
-            if (!samePersistedGroupGeometry(remoteG, tracker.sentGroup)) {
-              tracker.remoteDiverged = true;
+          const remoteG = remoteGroupById.get(groupId)!;
+          const preExistingGroup =
+            tracker?.preDispatchGroup ??
+            this.confirmedServerGroups.get(groupId);
+          // R36 [R35-P2-1]: Never mark an unsent creation (`!dispatchedOnce`)
+          // echoed from an older same-ID server group (`G_old`), and ignore
+          // unchanged pre-existing `G_old` on pre-commit visibility GETs while
+          // a same-ID recreate (`G_new`) is dispatched but un-echoed.
+          if (created && created.dispatchedOnce) {
+            const expectedCreated =
+              this.inFlightExpectedGroupById.get(groupId) ??
+              created.lastDispatchedGroup ??
+              created.group;
+            const isStalePreExisting =
+              !created.echoSeen &&
+              preExistingGroup !== undefined &&
+              samePersistedGroupGeometry(preExistingGroup, remoteG) &&
+              !samePersistedGroupGeometry(expectedCreated, remoteG);
+            if (!isStalePreExisting) {
+              created.echoSeen = true;
             }
           }
-        } else if (created?.echoSeen || tracker?.echoSeen) {
+          if (tracker) {
+            const expectedTracked =
+              this.inFlightExpectedGroupById.get(groupId) ?? tracker.sentGroup;
+            const isStalePreExisting =
+              !tracker.echoSeen &&
+              preExistingGroup !== undefined &&
+              samePersistedGroupGeometry(preExistingGroup, remoteG) &&
+              !samePersistedGroupGeometry(expectedTracked, remoteG);
+            if (!isStalePreExisting) {
+              tracker.echoSeen = true;
+              if (!samePersistedGroupGeometry(remoteG, expectedTracked)) {
+                tracker.remoteDiverged = true;
+              }
+            }
+          }
+        } else if (
+          (created?.dispatchedOnce && created.echoSeen) ||
+          tracker?.echoSeen
+        ) {
           if (tracker) tracker.remoteDeleted = true;
           const maxOp = this.putInFlight
             ? this.inFlightOpId
             : Number.MAX_SAFE_INTEGER;
-          if (created && created.opId <= maxOp) {
+          if (
+            created &&
+            created.dispatchedOnce &&
+            created.echoSeen &&
+            created.opId <= maxOp
+          ) {
             this.conflictDetectedInEditGen = true;
             this.groupCreated.delete(groupId);
           }
@@ -272,8 +322,17 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
             this.conflictDetectedInEditGen = true;
             this.groupLabel.delete(groupId);
           }
-          if (this.groupMembers.delete(groupId)) {
-            this.conflictDetectedInEditGen = true;
+          const memberMap = this.groupMembers.get(groupId);
+          if (memberMap) {
+            for (const [nodeId, entry] of memberMap.entries()) {
+              if (entry.opId <= maxOp) {
+                this.conflictDetectedInEditGen = true;
+                memberMap.delete(nodeId);
+              }
+            }
+            if (memberMap.size === 0) {
+              this.groupMembers.delete(groupId);
+            }
           }
         }
       }
@@ -343,6 +402,9 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
             this.groupPos.delete(groupId);
           }
         }
+        continue;
+      }
+      if (this.isUnEchoedGroupCreation(groupId)) {
         continue;
       }
       const inFlight = this.putInFlight
@@ -423,6 +485,9 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
             this.groupSize.delete(groupId);
           }
         }
+        continue;
+      }
+      if (this.isUnEchoedGroupCreation(groupId)) {
         continue;
       }
       const inFlight = this.putInFlight
@@ -517,6 +582,9 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
         }
         continue;
       }
+      if (this.isUnEchoedGroupCreation(groupId)) {
+        continue;
+      }
       if (this.putInFlight && this.inFlightGroupLabelTrackers.has(groupId)) {
         continue;
       }
@@ -589,6 +657,7 @@ export abstract class SyncStoreReconcileFields extends SyncStoreLifecycle {
           // tracker overridden even if the initial echo GET was skipped.
           const divergedFromCreatedGroup =
             createdSentMembers !== null &&
+            createTracker!.echoSeen &&
             sentHas &&
             createdSentMembers.has(nodeId) &&
             !remoteHas;

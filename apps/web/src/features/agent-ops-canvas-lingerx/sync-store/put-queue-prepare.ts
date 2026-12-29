@@ -540,6 +540,14 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
       };
     }
 
+    const baseGroupById = new Map<string, OpsCanvasGroupGeometry>();
+    for (const g of baseSnapshot.layout?.groups ?? []) {
+      baseGroupById.set(g.id, {
+        ...g,
+        nodeIds: [...safeStringArray(g.nodeIds)],
+      });
+    }
+    const preDispatchGroupById = new Map<string, OpsCanvasGroupGeometry>();
     const sentCreatedGroupIds = new Set<string>();
     for (const [groupId, created] of this.groupCreated.entries()) {
       const sentG = payloadGroupById.get(groupId);
@@ -548,14 +556,20 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
           ...sentG,
           nodeIds: [...safeStringArray(sentG.nodeIds)],
         };
+        const preDispatchGroup = baseGroupById.get(groupId);
+        if (preDispatchGroup) {
+          preDispatchGroupById.set(groupId, preDispatchGroup);
+        }
         created.dispatchedOnce = true;
         created.lastDispatchedGroup = frozenSent;
         sentCreatedGroupIds.add(groupId);
-        // R22/R24 [P2-6 & P2-1]: Seed in-flight tracker with persisted
-        // `created.echoSeen` and frozen dispatched payload `sentGroup` so echo
-        // and divergence history survive retries and lost responses!
+        // R22/R24/R36 [P2-6, P2-1, R35-P2-1]: Seed in-flight tracker with
+        // persisted `created.echoSeen`, frozen dispatched payload `sentGroup`,
+        // and any pre-existing server group `preDispatchGroup` so stale
+        // pre-commit echoes of `G_old` never spoof `G_new` echo/divergence!
         this.inFlightGroupCreateTrackers.set(groupId, {
           echoSeen: created.echoSeen,
+          preDispatchGroup,
           remoteDeleted: false,
           remoteDiverged: false,
           sentGroup: frozenSent,
@@ -682,6 +696,7 @@ export abstract class SyncStorePutPrepare extends SyncStorePutAck {
         payloadGroupById,
         payloadNodes: payloadToSend.nodes ?? {},
         payloadViewMode: normalizeLens(payloadToSend.viewMode),
+        preDispatchGroupById,
         putMaterialization,
         putRequestBody,
         sentCreatedGroupIds,
