@@ -1,12 +1,15 @@
 package mobilegateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -98,6 +101,30 @@ func (s *session) dispatchRequest(st *stream, raw []byte) {
 	request.RemoteAddr = "phone:" + phone.ID
 	if length := request.Header.Get("Content-Length"); length == "" {
 		request.ContentLength = -1
+	}
+	if isVoiceSettingsPatchRoute(method, target.Path) {
+		canonicalBody, guardErr := sanitizeMobileVoiceSettingsPatch(request.Body, request.Header)
+		_ = request.Body.Close()
+		if guardErr != nil {
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(guardErr.status)
+			payload, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"code":       guardErr.code,
+					"message":    guardErr.message,
+					"request_id": "",
+				},
+			})
+			_, _ = writer.Write(payload)
+			writer.end()
+			return
+		}
+		request.Body = io.NopCloser(bytes.NewReader(canonicalBody))
+		request.ContentLength = int64(len(canonicalBody))
+		request.Header.Set("Content-Length", strconv.Itoa(len(canonicalBody)))
+		request.Header.Set("Content-Type", "application/json; charset=utf-8")
+		request.Header.Del("Content-Encoding")
+		request.Header.Del("Transfer-Encoding")
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {

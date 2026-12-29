@@ -926,6 +926,23 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         { message, isError -> showToast(message, isError = isError) }, ::appString,
     )
     val worldRadio = WorldRadioController(application.applicationContext, workspaceJobs, { _uiState.value.nativeCoreActive }, { m, e -> showToast(m, isError = e) }, ::appString)
+    val personalPulse = PersonalPulseController(
+        scope = workspaceJobs,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        isOnline = { _uiState.value.core.online },
+        isDemoMode = { _uiState.value.core.demoMode },
+        localeProvider = { _uiState.value.core.activeLocale },
+        showToast = { message, isError -> showToast(message, isError = isError) },
+        strings = ::appString,
+    )
+    val voiceVocabulary = VoiceVocabularyController(
+        scope = workspaceJobs,
+        isNativeCoreActive = { _uiState.value.nativeCoreActive },
+        isOnline = { _uiState.value.core.online },
+        isDemoMode = { _uiState.value.core.demoMode },
+        showToast = { message, isError -> showToast(message, isError = isError) },
+        strings = ::appString,
+    )
 
     /** Native on-device LiteRT-LM inference, local model manager, and Phone Pi bridge controller. */
     val onDevice: dev.oldwinter.lingerx.ondevice.OnDeviceController by lazy {
@@ -2373,6 +2390,18 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(route = AppRoute.PinnedCards(returnRoute = backRoute)) }
     }
 
+    fun openPersonalPulse() {
+        val current = _uiState.value.route
+        val backRoute = if (current is AppRoute.PersonalPulse) current.returnRoute else current
+        _uiState.update { it.copy(route = AppRoute.PersonalPulse(returnRoute = backRoute)) }
+    }
+
+    fun openVoiceVocabulary() {
+        val current = _uiState.value.route
+        val backRoute = if (current is AppRoute.VoiceVocabulary) current.returnRoute else current
+        _uiState.update { it.copy(route = AppRoute.VoiceVocabulary(returnRoute = backRoute)) }
+    }
+
     fun openQuickTalk(prefill: String = "") {
         companion.openQuickTalk(prefill)
     }
@@ -2662,6 +2691,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             is AppRoute.WorldRadio -> navigateBackFromWorldRadio(route)
             is AppRoute.PinnedCards -> {
+                val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
+            is AppRoute.PersonalPulse -> {
+                val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
+                _uiState.update { it.copy(route = dest) }
+                true
+            }
+            is AppRoute.VoiceVocabulary -> {
                 val dest = route.returnRoute ?: AppRoute.Main(RootTab.MORE)
                 _uiState.update { it.copy(route = dest) }
                 true
@@ -3965,6 +4004,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         wikiMemory.reset()
         terminals.reset()
         companion.reset()
+        personalPulse.reset()
+        voiceVocabulary.reset()
         helpers.resetForHostSwitch()
         clearDemoRuntimeCaches()
         localMessages.clear()

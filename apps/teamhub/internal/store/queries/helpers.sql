@@ -2,19 +2,46 @@
 -- conversation-to-helper intake queries.
 
 -- name: ListAgentActiveRunBlockers :many
-SELECT run.run_id,
-       run.context_key,
-       coalesce(context.room_id, '')::text AS room_id,
-       coalesce(context.task_id, '')::text AS task_id,
-       run.status,
-       run.created_at
-FROM agent_local_runs run
-JOIN agent_execution_contexts context
-  ON context.context_key = run.context_key
-WHERE context.tenant_id = sqlc.arg(tenant_id)::text
-  AND context.agent_actor_id = sqlc.arg(agent_actor_id)::text
-  AND run.status IN ('queued', 'running')
-ORDER BY run.created_at DESC, run.run_id DESC;
+-- Split running and queued lookups so each branch uses its partial active-run
+-- index instead of scanning historical terminal runs for every Context.
+WITH agent_contexts AS MATERIALIZED (
+    SELECT context_key,
+           coalesce(room_id, '')::text AS room_id,
+           coalesce(task_id, '')::text AS task_id
+    FROM agent_execution_contexts
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+)
+SELECT run_id,
+       context_key,
+       room_id,
+       task_id,
+       status,
+       created_at
+FROM (
+    SELECT run.run_id,
+           run.context_key,
+           context.room_id,
+           context.task_id,
+           run.status,
+           run.created_at
+    FROM agent_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+     AND run.status = 'running'
+    UNION ALL
+    SELECT run.run_id,
+           run.context_key,
+           context.room_id,
+           context.task_id,
+           run.status,
+           run.created_at
+    FROM agent_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+     AND run.status = 'queued'
+) active_runs
+ORDER BY created_at DESC, run_id DESC;
 
 -- name: ListAgentSteeringInputBlockers :many
 SELECT input.input_id,

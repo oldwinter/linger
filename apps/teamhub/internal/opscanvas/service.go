@@ -525,25 +525,6 @@ func countEnabledRoutinesInZone(automations []AutomationRecord, ownerAccountID s
 	return count
 }
 
-// SaveLayout validates and atomically persists the caller's canvas layout in
-// tenant-and-account isolated 0600 sidecar storage and broadcasts an invalidation hint.
-func (s *Service) SaveLayout(ctx context.Context, scope Scope, input Layout) (Layout, error) {
-	if s == nil || s.store == nil {
-		return Layout{}, ErrUnavailable
-	}
-	if err := validateScope(scope); err != nil {
-		return Layout{}, err
-	}
-	saved, err := s.store.SaveLayout(scope.TenantID, scope.AccountID, input, s.now().UTC())
-	if err != nil {
-		return Layout{}, err
-	}
-	if s.publisher != nil {
-		s.publisher(ctx, scope.TenantID)
-	}
-	return saved, nil
-}
-
 // ExportCanvas projects the authorized live snapshot and exports a strictly
 // redacted Obsidian JSON Canvas 1.0 document.
 func (s *Service) ExportCanvas(ctx context.Context, scope Scope) (ObsidianCanvasDocument, error) {

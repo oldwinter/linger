@@ -130,7 +130,8 @@ export type ServiceFeature =
   | "runtime_diagnostics_pending"
   | "self_hosted_models"
   | "local_plugins"
-  | "mcp_diagnosis";
+  | "mcp_diagnosis"
+  | "mcp_tools_baseline";
 export type JsonValue =
   | null
   | boolean
@@ -560,7 +561,10 @@ export type LocalAiControlAction =
   | "autoreview_evaluate"
   | "update_org_policy"
   | "org_policy_status"
-  | "flush_enterprise_audit";
+  | "flush_enterprise_audit"
+  | "mcp_tools_baseline_list"
+  | "mcp_tools_baseline_approve"
+  | "mcp_tools_baseline_reject";
 /**
  * Runs a Computer-Owner-authorized read-only Antigravity status inspection on the host Computer without transmitting raw OAuth credentials.
  */
@@ -2604,7 +2608,8 @@ export type McpFailureReason =
   | "start_failed"
   | "timeout"
   | "credentials_missing"
-  | "policy_blocked";
+  | "policy_blocked"
+  | "tools_changed";
 export type OperationInputAck = OperationIdentity & {
   type: "operation.input_result";
   seq: PositiveInteger;
@@ -2932,6 +2937,9 @@ export interface SessionOptions {
 }
 export interface LocalMcpRelayDescriptor {
   name: Id;
+  server_id?: string;
+  transport?: "streamable_http" | "sse" | "stdio" | "relay";
+  endpoint_fingerprint?: string;
   relay_url: string;
   relay_token: string;
   /**
@@ -3717,6 +3725,10 @@ export interface RunnerHeartbeat {
    * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
    */
   dsh_extensions_supported?: boolean;
+  /**
+   * Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.
+   */
+  mcp_tools_baseline_supported?: boolean;
 }
 /**
  * Effective host memory pressure staggering policy configured on the Computer. Sent only when runner.welcome service_features names host_memory_pressure_policy.
@@ -3790,6 +3802,10 @@ export interface RunnerRuntimeDiagnostics {
    * Whether this Computer positively advertises managed DeepSeek Harness extension control actions (dsh_extensions_*). Sent only when runner.welcome service_features advertises dsh_extensions.
    */
   dsh_extensions_supported?: boolean;
+  /**
+   * Whether this Computer supports MCP tools/list baseline digest verification, extended relay identity metadata, and mcp_tools_baseline_* control actions. Sent only when runner.welcome service_features advertises mcp_tools_baseline.
+   */
+  mcp_tools_baseline_supported?: boolean;
   /**
    * Whether this Computer supports optional UI-only display_name on BYOK model-source commands and summaries. Sent only when runner.welcome service_features advertises byok_display_name.
    */

@@ -89,6 +89,10 @@ extension LingerAppStore {
         clearRoomCreateSheet()
         clearRoomOrganizeSheet()
         clearHelpersCreateSheet()
+        clearPulseQuickIdeaSheet()
+        clearPulsePreferencesSheet()
+        personalPulseController.reset()
+        voiceVocabularyController.reset()
         closeMailCanvas()
     }
 
@@ -134,6 +138,38 @@ extension LingerAppStore {
     func clearHelpersCreateSheet() {
         helpersShowCreateSheet = false
         helpersCreateSheetWorkspace = nil
+    }
+
+    func stagePulseQuickIdeaSheet(workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearPulseQuickIdeaSheet()
+            return
+        }
+        personalPulseController.ideaErrorMessage = nil
+        pulseQuickIdeaSheetWorkspace = workspace
+        pulseShowQuickIdeaSheet = true
+    }
+
+    func clearPulseQuickIdeaSheet() {
+        pulseShowQuickIdeaSheet = false
+        pulseQuickIdeaSheetWorkspace = nil
+        personalPulseController.ideaErrorMessage = nil
+    }
+
+    func stagePulsePreferencesSheet(workspace: WorkspaceLease?) {
+        guard let workspace, workspace === currentWorkspace else {
+            clearPulsePreferencesSheet()
+            return
+        }
+        personalPulseController.prefsErrorMessage = nil
+        pulsePreferencesSheetWorkspace = workspace
+        pulseShowPreferencesSheet = true
+    }
+
+    func clearPulsePreferencesSheet() {
+        pulseShowPreferencesSheet = false
+        pulsePreferencesSheetWorkspace = nil
+        personalPulseController.prefsErrorMessage = nil
     }
 
     func stageLiveSnoozeTarget(_ item: PendingDecisionDTO, workspace: WorkspaceLease?) {

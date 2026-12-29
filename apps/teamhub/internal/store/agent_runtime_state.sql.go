@@ -1565,6 +1565,7 @@ SELECT registration.actor_id,registration.tenant_id,registration.status,
        registration.computer_id,
        registration.local_runtime_type,registration.workspace_grant_id,
        registration.agent_type,registration.created_by_actor_id,
+       registration.represented_human_actor_id,registration.user_artifact_owner_actor_id,
        actor.display_name
 FROM agent_registrations registration
 JOIN actors actor
@@ -1590,6 +1591,8 @@ type GetAgentRuntimeRegistrationForRunnerByManagementIDRow struct {
 	WorkspaceGrantID             pgtype.Text `json:"workspace_grant_id"`
 	AgentType                    string      `json:"agent_type"`
 	CreatedByActorID             string      `json:"created_by_actor_id"`
+	RepresentedHumanActorID      pgtype.Text `json:"represented_human_actor_id"`
+	UserArtifactOwnerActorID     pgtype.Text `json:"user_artifact_owner_actor_id"`
 	DisplayName                  string      `json:"display_name"`
 }
 
@@ -1612,6 +1615,8 @@ func (q *Queries) GetAgentRuntimeRegistrationForRunnerByManagementID(ctx context
 		&i.WorkspaceGrantID,
 		&i.AgentType,
 		&i.CreatedByActorID,
+		&i.RepresentedHumanActorID,
+		&i.UserArtifactOwnerActorID,
 		&i.DisplayName,
 	)
 	return i, err
@@ -1884,6 +1889,7 @@ SELECT registration.actor_id,registration.tenant_id,registration.status,
        registration.computer_id,
        registration.local_runtime_type,registration.workspace_grant_id,
        registration.agent_type,registration.created_by_actor_id,
+       registration.represented_human_actor_id,registration.user_artifact_owner_actor_id,
        actor.display_name
 FROM agent_registrations registration
 JOIN actors actor
@@ -1909,6 +1915,8 @@ type GetMaterializableAgentRuntimeRegistrationByManagementIDRow struct {
 	WorkspaceGrantID             pgtype.Text `json:"workspace_grant_id"`
 	AgentType                    string      `json:"agent_type"`
 	CreatedByActorID             string      `json:"created_by_actor_id"`
+	RepresentedHumanActorID      pgtype.Text `json:"represented_human_actor_id"`
+	UserArtifactOwnerActorID     pgtype.Text `json:"user_artifact_owner_actor_id"`
 	DisplayName                  string      `json:"display_name"`
 }
 
@@ -1931,6 +1939,8 @@ func (q *Queries) GetMaterializableAgentRuntimeRegistrationByManagementID(ctx co
 		&i.WorkspaceGrantID,
 		&i.AgentType,
 		&i.CreatedByActorID,
+		&i.RepresentedHumanActorID,
+		&i.UserArtifactOwnerActorID,
 		&i.DisplayName,
 	)
 	return i, err
@@ -3275,6 +3285,7 @@ func (q *Queries) ListAgentPerRoomMetaContextCandidates(ctx context.Context, age
 const listAgentRunnerPlacementsOnComputer = `-- name: ListAgentRunnerPlacementsOnComputer :many
 SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_id,
        registration.actor_id,registration.tenant_id,registration.created_by_actor_id,
+       registration.represented_human_actor_id,registration.user_artifact_owner_actor_id,
        registration.agent_type,
        COALESCE(registration.local_runtime_type,'')::text AS local_runtime_type,
        registration.runtime_model,registration.runtime_reasoning_effort,
@@ -3284,24 +3295,26 @@ SELECT COALESCE(registration.agent_management_id,'')::text AS agent_management_i
 FROM agent_registrations registration
 JOIN local_computers computer ON computer.computer_id=registration.computer_id
   AND computer.owner_tenant_id=registration.tenant_id
-  AND computer.owner_actor_id=registration.created_by_actor_id
+  AND computer.owner_actor_id=COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)
 WHERE registration.computer_id=$1::text
   AND registration.status='active'
 ORDER BY registration.agent_management_id
 `
 
 type ListAgentRunnerPlacementsOnComputerRow struct {
-	AgentManagementID       string      `json:"agent_management_id"`
-	ActorID                 string      `json:"actor_id"`
-	TenantID                string      `json:"tenant_id"`
-	CreatedByActorID        string      `json:"created_by_actor_id"`
-	AgentType               string      `json:"agent_type"`
-	LocalRuntimeType        string      `json:"local_runtime_type"`
-	RuntimeModel            string      `json:"runtime_model"`
-	RuntimeReasoningEffort  pgtype.Text `json:"runtime_reasoning_effort"`
-	WorkspaceGrantID        string      `json:"workspace_grant_id"`
-	AssignmentRevision      int64       `json:"assignment_revision"`
-	FollowsAnotherMeRuntime bool        `json:"follows_another_me_runtime"`
+	AgentManagementID        string      `json:"agent_management_id"`
+	ActorID                  string      `json:"actor_id"`
+	TenantID                 string      `json:"tenant_id"`
+	CreatedByActorID         string      `json:"created_by_actor_id"`
+	RepresentedHumanActorID  pgtype.Text `json:"represented_human_actor_id"`
+	UserArtifactOwnerActorID pgtype.Text `json:"user_artifact_owner_actor_id"`
+	AgentType                string      `json:"agent_type"`
+	LocalRuntimeType         string      `json:"local_runtime_type"`
+	RuntimeModel             string      `json:"runtime_model"`
+	RuntimeReasoningEffort   pgtype.Text `json:"runtime_reasoning_effort"`
+	WorkspaceGrantID         string      `json:"workspace_grant_id"`
+	AssignmentRevision       int64       `json:"assignment_revision"`
+	FollowsAnotherMeRuntime  bool        `json:"follows_another_me_runtime"`
 }
 
 // The Agent Runners a Computer should hold: every active Agent its owner placed on it.
@@ -3319,6 +3332,8 @@ func (q *Queries) ListAgentRunnerPlacementsOnComputer(ctx context.Context, compu
 			&i.ActorID,
 			&i.TenantID,
 			&i.CreatedByActorID,
+			&i.RepresentedHumanActorID,
+			&i.UserArtifactOwnerActorID,
 			&i.AgentType,
 			&i.LocalRuntimeType,
 			&i.RuntimeModel,
@@ -3688,7 +3703,7 @@ WHERE registration.tenant_id=$1::text
   AND registration.local_runtime_type='pi'
   AND (
     registration.visibility_scope='workspace' OR
-    registration.created_by_actor_id=$3::text OR
+    COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)=$3::text OR
     EXISTS (
       SELECT 1
       FROM active_room_members viewer_membership

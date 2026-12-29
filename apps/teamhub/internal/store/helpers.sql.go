@@ -588,19 +588,44 @@ func (q *Queries) GetSponsorWikiPageForHelperKnowledge(ctx context.Context, arg 
 
 const listAgentActiveRunBlockers = `-- name: ListAgentActiveRunBlockers :many
 
-SELECT run.run_id,
-       run.context_key,
-       coalesce(context.room_id, '')::text AS room_id,
-       coalesce(context.task_id, '')::text AS task_id,
-       run.status,
-       run.created_at
-FROM agent_local_runs run
-JOIN agent_execution_contexts context
-  ON context.context_key = run.context_key
-WHERE context.tenant_id = $1::text
-  AND context.agent_actor_id = $2::text
-  AND run.status IN ('queued', 'running')
-ORDER BY run.created_at DESC, run.run_id DESC
+WITH agent_contexts AS MATERIALIZED (
+    SELECT context_key,
+           coalesce(room_id, '')::text AS room_id,
+           coalesce(task_id, '')::text AS task_id
+    FROM agent_execution_contexts
+    WHERE tenant_id = $1::text
+      AND agent_actor_id = $2::text
+)
+SELECT run_id,
+       context_key,
+       room_id,
+       task_id,
+       status,
+       created_at
+FROM (
+    SELECT run.run_id,
+           run.context_key,
+           context.room_id,
+           context.task_id,
+           run.status,
+           run.created_at
+    FROM agent_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+     AND run.status = 'running'
+    UNION ALL
+    SELECT run.run_id,
+           run.context_key,
+           context.room_id,
+           context.task_id,
+           run.status,
+           run.created_at
+    FROM agent_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+     AND run.status = 'queued'
+) active_runs
+ORDER BY created_at DESC, run_id DESC
 `
 
 type ListAgentActiveRunBlockersParams struct {
@@ -619,6 +644,8 @@ type ListAgentActiveRunBlockersRow struct {
 
 // Helper lifecycle, overview, knowledge sources, selective handoffs, and
 // conversation-to-helper intake queries.
+// Split running and queued lookups so each branch uses its partial active-run
+// index instead of scanning historical terminal runs for every Context.
 func (q *Queries) ListAgentActiveRunBlockers(ctx context.Context, arg ListAgentActiveRunBlockersParams) ([]ListAgentActiveRunBlockersRow, error) {
 	rows, err := q.db.Query(ctx, listAgentActiveRunBlockers, arg.TenantID, arg.AgentActorID)
 	if err != nil {

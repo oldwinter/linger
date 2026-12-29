@@ -29,7 +29,7 @@ func (s *Service) GetAgentBackgroundCard(ctx context.Context, accountID, tenantI
 	if reg.Status == "revoked" {
 		return httpapi.AgentBackgroundCard{}, ErrHelperNotFound
 	}
-	sponsor := reg.CreatedByActorID == callerID
+	sponsor := EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) == callerID
 	if !sponsor {
 		room, err := findDirectRoom(ctx, q, tenantID, callerID, agentID)
 		if err != nil {
@@ -84,7 +84,7 @@ func (s *Service) PutAgentBackgroundCard(ctx context.Context, tenantID, callerID
 	if reg.Status == "revoked" {
 		return empty, ErrHelperNotFound
 	}
-	if reg.CreatedByActorID != callerID {
+	if EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) != callerID {
 		return empty, collaboration.ErrAgentSponsorRequired
 	}
 	if reg.Status != "active" {

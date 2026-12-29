@@ -13,7 +13,16 @@ import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
-import { UrlPreviewPanel } from "./url-preview-panel";
+import {
+  FailedPage,
+  formatPreviewErrorCode,
+  previewHost,
+  PreviewToolbar,
+  RefusedPage,
+  safePreviewUrl,
+  UrlPreviewPanel,
+  type PreviewLoadError,
+} from "./url-preview-panel";
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -455,5 +464,364 @@ describe("URL preview in a native desktop view", () => {
       }),
     );
     expect(onNavigateUrl).toHaveBeenLastCalledWith("https://www.bilibili.com/");
+  });
+
+  it("renders FailedPage cleanly when native error.description is null", () => {
+    const { view, report } = setup();
+    render(<UrlPreviewPanel url="https://example.invalid/" />);
+    const id = view.open.mock.calls[0]![0];
+
+    act(() =>
+      report(id, {
+        url: "https://example.invalid/",
+        canGoBack: false,
+        canGoForward: false,
+        loading: false,
+        error: {
+          code: -105,
+          description: null,
+          kind: "dns",
+          url: "https://example.invalid/",
+        },
+      }),
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't load this page");
+    expect(alert).toHaveTextContent(
+      "Couldn't find the server for example.invalid.",
+    );
+  });
+
+  it("never emits unsafe href or navigates callbacks when native state reports non-http(s) URLs", () => {
+    const { view, report } = setup();
+    const onNavigateUrl = vi.fn();
+    render(
+      <UrlPreviewPanel
+        onNavigateUrl={onNavigateUrl}
+        url="https://example.com/"
+      />,
+    );
+    const id = view.open.mock.calls[0]![0];
+
+    act(() =>
+      report(id, {
+        url: "javascript:alert(1)",
+        canGoBack: false,
+        canGoForward: false,
+        loading: false,
+        error: {
+          code: -105,
+          description: null,
+          kind: "unknown",
+          url: "javascript:alert(1)",
+        },
+      }),
+    );
+
+    expect(document.querySelectorAll("a")).toHaveLength(0);
+    expect(onNavigateUrl).not.toHaveBeenCalled();
+  });
+});
+
+describe("URL preview hardening (Issue #3138)", () => {
+  const UNSAFE_OR_MALFORMED_URLS = [
+    "javascript:alert(1)",
+    "JAVASCRIPT:alert(1)",
+    "  javascript:alert(1)",
+    "java\tscript:alert(1)",
+    "data:text/html,hi",
+    "data:text/html,<svg onload=alert(1)>",
+    "file:///etc/passwd",
+    "file://attacker.example/etc/passwd",
+    "vbscript:msgbox(1)",
+    "blob:https://example.com/1",
+    ":::bad",
+    "not a url",
+    "https://user:pass@example.com/",
+    "https://example.com/\r\nfoo",
+    "https://example.com/\u0000foo",
+    "//evil.example/path",
+    "",
+    "   ",
+  ] as const;
+
+  const SAFE_URLS = [
+    {
+      input: "http://example.com/path",
+      normalized: "http://example.com/path",
+      host: "example.com",
+    },
+    {
+      input: "https://sub.example.com:8443/docs?a=1",
+      normalized: "https://sub.example.com:8443/docs?a=1",
+      host: "sub.example.com:8443",
+    },
+    {
+      input: "  HTTPS://EXAMPLE.COM/page  ",
+      normalized: "https://example.com/page",
+      host: "example.com",
+    },
+  ] as const;
+
+  afterEach(() => {
+    cleanup();
+    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  });
+
+  describe("formatPreviewErrorCode", () => {
+    it("handles null, undefined, empty, whitespace, and non-string descriptions safely", () => {
+      expect(formatPreviewErrorCode(null)).toBeUndefined();
+      expect(formatPreviewErrorCode(undefined)).toBeUndefined();
+      expect(formatPreviewErrorCode({ description: null })).toBeUndefined();
+      expect(
+        formatPreviewErrorCode({ description: undefined }),
+      ).toBeUndefined();
+      expect(formatPreviewErrorCode({ description: "" })).toBeUndefined();
+      expect(formatPreviewErrorCode({ description: "   " })).toBeUndefined();
+      expect(
+        formatPreviewErrorCode({
+          description: 123 as unknown as string,
+        }),
+      ).toBeUndefined();
+      expect(
+        formatPreviewErrorCode({
+          description: { code: -105 } as unknown as string,
+        }),
+      ).toBeUndefined();
+      expect(
+        formatPreviewErrorCode({
+          description: "  net::ERR_NAME_NOT_RESOLVED  ",
+        }),
+      ).toBe("ERR_NAME_NOT_RESOLVED");
+      expect(
+        formatPreviewErrorCode({
+          description: "ERR_CERT_AUTHORITY_INVALID",
+        }),
+      ).toBe("ERR_CERT_AUTHORITY_INVALID");
+    });
+
+    it.each([
+      { label: "null", description: null },
+      { label: "undefined", description: undefined },
+      { label: "empty string", description: "" },
+      { label: "whitespace string", description: "   " },
+      { label: "number runtime value", description: -105 as unknown as string },
+      {
+        label: "object runtime value",
+        description: { msg: "boom" } as unknown as string,
+      },
+    ])(
+      "renders FailedPage safely when error.description is $label",
+      ({ description }) => {
+        const error: PreviewLoadError = {
+          code: -105,
+          description,
+          kind: "dns",
+          url: "https://example.invalid/",
+        };
+        render(<FailedPage error={error} onRetry={vi.fn()} />);
+        const alert = screen.getByRole("alert");
+        expect(alert).toHaveTextContent("Couldn't load this page");
+        expect(alert).toHaveTextContent(
+          "Couldn't find the server for example.invalid.",
+        );
+      },
+    );
+  });
+
+  describe("safePreviewUrl and previewHost", () => {
+    it("normalizes valid http(s) URLs and extracts their host", () => {
+      for (const entry of SAFE_URLS) {
+        expect(safePreviewUrl(entry.input)).toBe(entry.normalized);
+        expect(previewHost(entry.input)).toBe(entry.host);
+      }
+    });
+
+    it("rejects non-http(s), control-char, credentialed, malformed, and non-string inputs", () => {
+      for (const bad of UNSAFE_OR_MALFORMED_URLS) {
+        expect(safePreviewUrl(bad)).toBeUndefined();
+        expect(previewHost(bad)).toBeUndefined();
+      }
+      for (const nonString of [null, undefined, 42, {}, []]) {
+        expect(safePreviewUrl(nonString)).toBeUndefined();
+        expect(previewHost(nonString)).toBeUndefined();
+      }
+    });
+  });
+
+  describe("PreviewToolbar href sanitization", () => {
+    const baseToolbarProps = {
+      address: "",
+      canGoBack: false,
+      canGoForward: false,
+      canReload: false,
+      invalidAddress: false,
+      onAddressChange: vi.fn(),
+      onBack: vi.fn(),
+      onForward: vi.fn(),
+      onReload: vi.fn(),
+      onSubmit: vi.fn(),
+    };
+
+    it.each(SAFE_URLS)(
+      "renders safe external link with rel=noopener noreferrer for $input",
+      ({ input, normalized }) => {
+        render(<PreviewToolbar {...baseToolbarProps} currentUrl={input} />);
+        const link = screen.getByRole("link", { name: "Open in new tab" });
+        expect(link).toHaveAttribute("href", normalized);
+        expect(link).toHaveAttribute("rel", "noopener noreferrer");
+        expect(link).toHaveAttribute("target", "_blank");
+      },
+    );
+
+    it.each(UNSAFE_OR_MALFORMED_URLS)(
+      "omits external link for unsafe/malformed currentUrl %j",
+      (badUrl) => {
+        render(<PreviewToolbar {...baseToolbarProps} currentUrl={badUrl} />);
+        expect(document.querySelectorAll("a")).toHaveLength(0);
+      },
+    );
+  });
+
+  describe("FailedPage href sanitization and wrapping layout", () => {
+    it.each(SAFE_URLS)(
+      "renders safe external link with rel=noopener noreferrer for $input",
+      ({ input, normalized }) => {
+        render(
+          <FailedPage
+            error={{
+              code: -105,
+              description: "ERR_NAME_NOT_RESOLVED",
+              kind: "dns",
+              url: input,
+            }}
+            onRetry={vi.fn()}
+          />,
+        );
+        const link = screen.getByRole("link", { name: "Open in new tab" });
+        expect(link).toHaveAttribute("href", normalized);
+        expect(link).toHaveAttribute("rel", "noopener noreferrer");
+        expect(link).toHaveAttribute("target", "_blank");
+      },
+    );
+
+    it.each(UNSAFE_OR_MALFORMED_URLS)(
+      "omits external link and does not throw for unsafe/malformed error.url %j",
+      (badUrl) => {
+        render(
+          <FailedPage
+            error={{
+              code: -105,
+              description: null,
+              kind: "dns",
+              url: badUrl,
+            }}
+            onRetry={vi.fn()}
+          />,
+        );
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Couldn't load this page",
+        );
+        expect(document.querySelectorAll("a")).toHaveLength(0);
+      },
+    );
+
+    it("applies w-full min-w-0 wrapper and [overflow-wrap:anywhere] on long hostname description", () => {
+      const longHost =
+        "previewnode0123456789012345678901234567890123456789012345678.tenantstaging01234567890123.example.invalid";
+      render(
+        <FailedPage
+          error={{
+            code: -105,
+            description: "ERR_NAME_NOT_RESOLVED",
+            kind: "dns",
+            url: `https://${longHost}/`,
+          }}
+          onRetry={vi.fn()}
+        />,
+      );
+      const alert = screen.getByRole("alert");
+      const inner = alert.firstElementChild as HTMLElement;
+      expect(inner.className).toContain("w-full");
+      expect(inner.className).toContain("min-w-0");
+      const description = screen.getByText(
+        `Couldn't find the server for ${longHost}. Check the address or your network connection.`,
+      );
+      expect(description.className).toContain("w-full");
+      expect(description.className).toContain("min-w-0");
+      expect(description.className).toContain("[overflow-wrap:anywhere]");
+    });
+  });
+
+  describe("RefusedPage href sanitization, malformed URL safety, and wrapping layout", () => {
+    it.each(SAFE_URLS)(
+      "renders safe external link with rel=noopener noreferrer for $input",
+      ({ input, normalized, host }) => {
+        render(<RefusedPage url={input} />);
+        expect(
+          screen.getByText(`${host} does not allow being shown in the app.`),
+        ).toBeInTheDocument();
+        const link = screen.getByRole("link", { name: "Open in new tab" });
+        expect(link).toHaveAttribute("href", normalized);
+        expect(link).toHaveAttribute("rel", "noopener noreferrer");
+        expect(link).toHaveAttribute("target", "_blank");
+      },
+    );
+
+    it.each(UNSAFE_OR_MALFORMED_URLS)(
+      "does not throw and omits external link for unsafe/malformed url %j",
+      (badUrl) => {
+        render(<RefusedPage url={badUrl} />);
+        expect(
+          screen.getByText("Enter a valid HTTP(S) URL without credentials."),
+        ).toBeInTheDocument();
+        expect(document.querySelectorAll("a")).toHaveLength(0);
+      },
+    );
+
+    it("applies min-w-0 wrapper and w-full min-w-0 [overflow-wrap:anywhere] on long refused host", () => {
+      const longHost =
+        "previewnode0123456789012345678901234567890123456789012345678.tenantstaging01234567890123.example.invalid";
+      const { container } = render(
+        <RefusedPage url={`https://${longHost}/login`} />,
+      );
+      const wrapper = container.firstElementChild as HTMLElement;
+      expect(wrapper.className).toContain("min-w-0");
+      const description = screen.getByText(
+        `${longHost} does not allow being shown in the app.`,
+      );
+      expect(description.className).toContain("w-full");
+      expect(description.className).toContain("min-w-0");
+      expect(description.className).toContain("[overflow-wrap:anywhere]");
+    });
+
+    it("handles refused desktop frame callback with malformed or javascript URL without throwing", () => {
+      let report: ((frameName: string, url: string) => void) | undefined;
+      (window as { lingerDesktop?: unknown }).lingerDesktop = {
+        preview: {
+          onFrameRefused: (
+            callback: (frameName: string, url: string) => void,
+          ) => {
+            report = callback;
+            return () => (report = undefined);
+          },
+        },
+      };
+      const { container } = render(
+        <UrlPreviewPanel url="https://linear.app/team/issue/A-1" />,
+      );
+      const frame = container.querySelector("iframe")!;
+
+      act(() => report!(frame.name, "javascript:alert(1)"));
+      const bodyDiv = container.querySelector("section > div.min-h-0")!;
+      expect(bodyDiv.querySelectorAll("a")).toHaveLength(0);
+      expect(
+        screen.getByText("Enter a valid HTTP(S) URL without credentials."),
+      ).toBeInTheDocument();
+
+      act(() => report!(frame.name, ":::bad"));
+      expect(bodyDiv.querySelectorAll("a")).toHaveLength(0);
+    });
   });
 });

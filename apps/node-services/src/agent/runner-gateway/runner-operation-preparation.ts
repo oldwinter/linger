@@ -311,6 +311,10 @@ const sameLocalMcpRelayDescriptor = (
   right: LocalMcpRelayDescriptor,
 ): boolean =>
   left.name === right.name &&
+  (left.server_id === undefined || left.server_id === right.server_id) &&
+  (left.transport === undefined || left.transport === right.transport) &&
+  (left.endpoint_fingerprint === undefined ||
+    left.endpoint_fingerprint === right.endpoint_fingerprint) &&
   left.relay_url === right.relay_url &&
   left.relay_token === right.relay_token &&
   left.expires_at === right.expires_at &&

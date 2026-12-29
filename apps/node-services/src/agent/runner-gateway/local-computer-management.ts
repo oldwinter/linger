@@ -375,6 +375,15 @@ export const isCliToolsControlAction = (action: string): boolean =>
 
 export const isDshExtensionsControlAction = (action: string): boolean =>
   DSH_EXTENSIONS_CONTROL_ACTIONS.has(action);
+
+const MCP_TOOLS_BASELINE_CONTROL_ACTIONS: ReadonlySet<string> = new Set([
+  "mcp_tools_baseline_list",
+  "mcp_tools_baseline_approve",
+  "mcp_tools_baseline_reject",
+]);
+
+export const isMcpToolsBaselineControlAction = (action: string): boolean =>
+  MCP_TOOLS_BASELINE_CONTROL_ACTIONS.has(action);
 // The first release that decodes `warmup` on `execute:model_invoke` so
 // speculative session warm-up calls may retain a verified idle resident
 // process after recoverable empty or length-truncated output. An older

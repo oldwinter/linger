@@ -236,6 +236,9 @@ type Options struct {
 	// by prefix warm-up so matching Runs align their <skills> block before the
 	// static-prefix boundary.
 	PinnedMinimalSkills *native.PinnedMinimalSkillsCache
+	// MCPToolsBaselineStore optionally overrides the persistent per-MCP-server
+	// tools/list baseline digest store (defaults to StateDirectory when set).
+	MCPToolsBaselineStore *mcpproxy.ToolBaselineStore
 	// Plugin configures and probes locally trusted external ACP 1.0 CLI plugins.
 	Plugin PluginManager
 }
@@ -335,6 +338,7 @@ type Daemon struct {
 	onRuntimeAuthFailure           func(runtimeType string)
 	modelInvokeUnready             func(runtimeType string) bool
 	openMCPProxies                 func(context.Context, json.RawMessage, mcpproxy.OperationIdentity) (*mcpproxy.Set, error)
+	mcpToolsBaseline               *mcpproxy.ToolBaselineStore
 	connectionEpoch                uint64
 	// contentURL is the current connection's context_content_url, read by
 	// dispatch workers that bring a Context to its View.
@@ -422,6 +426,7 @@ type Daemon struct {
 	prestartRuntimeStages     atomic.Bool
 	activityProgress          atomic.Bool
 	mcpDiagnosis              atomic.Bool
+	mcpToolsBaselineFeature   atomic.Bool
 	mcpDiagnosisTimeout       time.Duration
 	mcpDiagnosisPostExitGrace time.Duration
 	modelResponseTelemetry    atomic.Bool
@@ -943,6 +948,7 @@ func New(options Options) (*Daemon, error) {
 		windowsGitBash:                 windowsGitBash,
 		teamhubCLIBin:                  options.TeamHubCLIBin,
 		openMCPProxies:                 mcpproxy.Open,
+		mcpToolsBaseline:               resolveMCPToolsBaselineStore(options.MCPToolsBaselineStore, options.StateDirectory),
 		onModelUnavailable:             options.OnModelUnavailable,
 		captureModelRejectionSnapshot:  options.CaptureModelRejectionSnapshot,
 		onModelUnavailableWithSnapshot: options.OnModelUnavailableWithSnapshot,
@@ -984,6 +990,9 @@ func New(options Options) (*Daemon, error) {
 		})
 		if d.stateDirectory != "" {
 			d.localAiControl.SetStateDir(d.stateDirectory)
+		}
+		if d.mcpToolsBaseline != nil {
+			d.localAiControl.SetMCPToolsBaselineStore(d.mcpToolsBaseline)
 		}
 		if options.LookupDSHRuntime != nil {
 			d.localAiControl.SetDSHRuntimeLookup(options.LookupDSHRuntime)

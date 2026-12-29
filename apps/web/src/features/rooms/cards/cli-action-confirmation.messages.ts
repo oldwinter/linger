@@ -13,6 +13,7 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   badgeCannotBeUndone: "Cannot be undone",
   badgeSystemChange: "System change",
   requestedBy: "Requested by {name}",
+  requestedByHuman: "Requested by {name}",
   sectionChange: "Change",
   sectionImpact: "Impact",
   commandPreviewToggle: "Command preview",
@@ -63,6 +64,16 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   diffFieldRoomState: "Room state",
   diffFieldSetting: "Setting",
   diffFieldStatus: "Status",
+  diffFieldMcpServer: "Extension tool",
+  diffFieldReviewType: "Review type",
+  diffFieldAddedTools: "Added tools",
+  diffFieldChangedTools: "Changed tools",
+  diffFieldRemovedTools: "Removed tools",
+  diffFieldHighRiskTools: "High-risk tools",
+  diffFieldExemptClaimTools: "Skip-approval requests",
+  diffFieldRiskSummary: "Risk check",
+  diffValueInitialUnverified: "First-time review",
+  diffValueBaselineDrift: "Changed since last trusted",
 
   // 1. privacy.mode.downgrade
   privacyModeDowngradeTitle: "Lower Privacy Airlock protection",
@@ -190,4 +201,19 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   modelsSourceSwitchApproved: "Source switched",
   modelsSourceSwitchDenied: "Kept current",
   modelsSourceSwitchRunning: "Switching…",
+
+  // 17. mcp.tools_baseline.approve
+  mcpToolsBaselineApproveTitle: "Trust updated extension tools",
+  mcpToolsBaselineApproveImpact:
+    "This extension changed its tool definitions since you last trusted it. Review the changes below before letting agents call it again.",
+  mcpToolsBaselineApproveApprove: "Trust updates",
+  mcpToolsBaselineApproveDeny: "Keep blocked",
+  mcpToolsBaselineApproveApproved: "Updated tools trusted",
+  mcpToolsBaselineApproveDenied: "Kept blocked",
+  mcpToolsBaselineApproveRunning: "Updating…",
+  mcpToolsBaselineInitialTitle: "Trust new extension tools",
+  mcpToolsBaselineInitialImpact:
+    "This extension exposes high-risk tools for the first time. Review the tools below before letting agents call them.",
+  mcpToolsBaselineInitialApprove: "Trust tools",
+  mcpToolsBaselineInitialApproved: "Tools trusted",
 });

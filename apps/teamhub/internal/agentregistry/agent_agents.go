@@ -47,7 +47,8 @@ func lockSponsorAgent(ctx context.Context, queries *store.Queries, tenantID, spo
 	if err != nil {
 		return sponsorAgent{}, err
 	}
-	if row.Status != "active" || row.AgentType != "general" || row.CreatedByActorID != sponsorActorID {
+	if row.Status != "active" || row.AgentType != "general" ||
+		EffectiveRegistrationOwner(row.UserArtifactOwnerActorID, row.RepresentedHumanActorID, row.CreatedByActorID) != sponsorActorID {
 		return sponsorAgent{}, collaboration.ErrAgentSponsorRequired
 	}
 	actor, err := queries.GetActor(ctx, store.GetActorParams{ID: actorID, TenantID: tenantID})

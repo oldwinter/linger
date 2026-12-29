@@ -38,6 +38,34 @@ export const HYBRID_ROUTER_PREFIX = "/internal/v1/hybrid-router";
 
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 
+function resolveLocalAiLabLlmEndpoint(options: {
+  readonly loopbackLlmUrl?: string;
+  readonly environment?: NodeJS.ProcessEnv;
+}): {
+  readonly endpointUrl: string;
+  readonly urlSource: "managed" | "explicit";
+} {
+  const env = options.environment ?? process.env;
+  const explicitRawUrl =
+    options.loopbackLlmUrl?.trim() ||
+    env.LOCAL_AI_LAB_LLM_URL?.trim() ||
+    env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
+    env.OMLX_BASE_URL?.trim();
+  if (explicitRawUrl) {
+    return {
+      endpointUrl:
+        normalizeLoopbackChatCompletionsUrl(explicitRawUrl).toString(),
+      urlSource: "explicit",
+    };
+  }
+  return {
+    endpointUrl: normalizeLoopbackChatCompletionsUrl(
+      DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+    ).toString(),
+    urlSource: "managed",
+  };
+}
+
 /**
  * Resolves the loopback-only local oMLX chat-completions endpoint using the
  * unified precedence: explicit option -> `LOCAL_AI_LAB_LLM_URL` ->
@@ -47,14 +75,7 @@ export function resolveLocalAiLabLlmUrl(options: {
   readonly loopbackLlmUrl?: string;
   readonly environment?: NodeJS.ProcessEnv;
 }): string {
-  const env = options.environment ?? process.env;
-  const rawUrl =
-    options.loopbackLlmUrl?.trim() ||
-    env.LOCAL_AI_LAB_LLM_URL?.trim() ||
-    env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
-    env.OMLX_BASE_URL?.trim() ||
-    DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
-  return normalizeLoopbackChatCompletionsUrl(rawUrl).toString();
+  return resolveLocalAiLabLlmEndpoint(options).endpointUrl;
 }
 
 export interface MountLocalAiLabOptions {
@@ -167,11 +188,18 @@ export async function mountLocalAiLabRoutes(
     options.storageRoot ?? path.join(mirrorHome(env), "local-ai-lab");
   const routerDir = path.join(rootDir, "hybrid-router");
 
+  const resolvedLlmEndpoint = resolveLocalAiLabLlmEndpoint({
+    loopbackLlmUrl: options.loopbackLlmUrl,
+    environment: env,
+  });
+
   const llmCaller = createLoopbackLlmCaller({
-    baseUrl: resolveLocalAiLabLlmUrl({
-      loopbackLlmUrl: options.loopbackLlmUrl,
-      environment: env,
-    }),
+    baseUrl: resolvedLlmEndpoint.endpointUrl,
+    urlSource: resolvedLlmEndpoint.urlSource,
+    ...(options.loopbackLlmUrl
+      ? { loopbackLlmUrl: options.loopbackLlmUrl }
+      : {}),
+    ...(options.omlxFetchImpl ? { fetchImpl: options.omlxFetchImpl } : {}),
     environment: env,
   });
 
@@ -236,9 +264,8 @@ export async function mountLocalAiLabRoutes(
   const omlxSync = shouldSyncOmlx
     ? startOmlxAvailabilitySync({
         runtimeBridge,
-        ...(options.loopbackLlmUrl
-          ? { loopbackLlmUrl: options.loopbackLlmUrl }
-          : {}),
+        loopbackLlmUrl: resolvedLlmEndpoint.endpointUrl,
+        urlSource: resolvedLlmEndpoint.urlSource,
         environment: env,
         ...(options.omlxAvailabilityPollIntervalMs !== undefined
           ? { pollIntervalMs: options.omlxAvailabilityPollIntervalMs }

@@ -1163,6 +1163,7 @@ const (
 	AgentRuntimeMcpFailureReasonPolicyBlocked      AgentRuntimeMcpFailureReason = "policy_blocked"
 	AgentRuntimeMcpFailureReasonStartFailed        AgentRuntimeMcpFailureReason = "start_failed"
 	AgentRuntimeMcpFailureReasonTimeout            AgentRuntimeMcpFailureReason = "timeout"
+	AgentRuntimeMcpFailureReasonToolsChanged       AgentRuntimeMcpFailureReason = "tools_changed"
 )
 
 // Valid indicates whether the value is a known member of the AgentRuntimeMcpFailureReason enum.
@@ -1175,6 +1176,8 @@ func (e AgentRuntimeMcpFailureReason) Valid() bool {
 	case AgentRuntimeMcpFailureReasonStartFailed:
 		return true
 	case AgentRuntimeMcpFailureReasonTimeout:
+		return true
+	case AgentRuntimeMcpFailureReasonToolsChanged:
 		return true
 	default:
 		return false
@@ -11354,6 +11357,60 @@ func (e ManagedSetupRuntime) Valid() bool {
 	case ManagedSetupRuntimeClaude:
 		return true
 	case ManagedSetupRuntimeCodex:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for McpToolBaselineDiffEntryRiskLevel.
+const (
+	McpToolBaselineDiffEntryRiskLevelHigh McpToolBaselineDiffEntryRiskLevel = "high"
+	McpToolBaselineDiffEntryRiskLevelLow  McpToolBaselineDiffEntryRiskLevel = "low"
+)
+
+// Valid indicates whether the value is a known member of the McpToolBaselineDiffEntryRiskLevel enum.
+func (e McpToolBaselineDiffEntryRiskLevel) Valid() bool {
+	switch e {
+	case McpToolBaselineDiffEntryRiskLevelHigh:
+		return true
+	case McpToolBaselineDiffEntryRiskLevelLow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for McpToolsBaselineApprovalConfirmationViewStatus.
+const (
+	McpToolsBaselineApprovalStatusApproved  McpToolsBaselineApprovalConfirmationViewStatus = "approved"
+	McpToolsBaselineApprovalStatusDenied    McpToolsBaselineApprovalConfirmationViewStatus = "denied"
+	McpToolsBaselineApprovalStatusExecuting McpToolsBaselineApprovalConfirmationViewStatus = "executing"
+	McpToolsBaselineApprovalStatusExpired   McpToolsBaselineApprovalConfirmationViewStatus = "expired"
+	McpToolsBaselineApprovalStatusFailed    McpToolsBaselineApprovalConfirmationViewStatus = "failed"
+	McpToolsBaselineApprovalStatusPending   McpToolsBaselineApprovalConfirmationViewStatus = "pending"
+	McpToolsBaselineApprovalStatusSucceeded McpToolsBaselineApprovalConfirmationViewStatus = "succeeded"
+	McpToolsBaselineApprovalStatusUnknown   McpToolsBaselineApprovalConfirmationViewStatus = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the McpToolsBaselineApprovalConfirmationViewStatus enum.
+func (e McpToolsBaselineApprovalConfirmationViewStatus) Valid() bool {
+	switch e {
+	case McpToolsBaselineApprovalStatusApproved:
+		return true
+	case McpToolsBaselineApprovalStatusDenied:
+		return true
+	case McpToolsBaselineApprovalStatusExecuting:
+		return true
+	case McpToolsBaselineApprovalStatusExpired:
+		return true
+	case McpToolsBaselineApprovalStatusFailed:
+		return true
+	case McpToolsBaselineApprovalStatusPending:
+		return true
+	case McpToolsBaselineApprovalStatusSucceeded:
+		return true
+	case McpToolsBaselineApprovalStatusUnknown:
 		return true
 	default:
 		return false
@@ -30623,6 +30680,24 @@ type LocalIdentityProof struct {
 	Proof string `json:"proof"`
 }
 
+// LocalMcpToolsBaselineDecisionRequest defines model for LocalMcpToolsBaselineDecisionRequest.
+type LocalMcpToolsBaselineDecisionRequest struct {
+	ExpectedDigest string `json:"expected_digest"`
+	ServerKey      string `json:"server_key"`
+}
+
+// LocalMcpToolsBaselinesView defines model for LocalMcpToolsBaselinesView.
+type LocalMcpToolsBaselinesView struct {
+	Approved         []McpToolBaselineApprovedSummary `json:"approved"`
+	ComputerId       string                           `json:"computer_id"`
+	FailClosed       bool                             `json:"fail_closed"`
+	FailClosedReason *string                          `json:"fail_closed_reason,omitempty"`
+	Online           bool                             `json:"online"`
+	Pending          []McpToolBaselinePendingView     `json:"pending"`
+	Unsupported      *bool                            `json:"unsupported,omitempty"`
+	UpdatedAt        *string                          `json:"updated_at,omitempty"`
+}
+
 // LocalModel One validated chat model of the catalog on this platform and its state on this Computer. Sizes are bytes; readers format them.
 type LocalModel struct {
 	// ActiveParameters Parameters active per token on an moe model, such as 3B.
@@ -32495,6 +32570,83 @@ type MarkPersonalMomentsSeenResponse struct {
 	// LastSeenAt UTC timestamp in RFC 3339 format with an explicit offset.
 	LastSeenAt Timestamp `json:"last_seen_at"`
 }
+
+// McpToolBaselineApprovedSummary defines model for McpToolBaselineApprovedSummary.
+type McpToolBaselineApprovedSummary struct {
+	ApprovedAt          string `json:"approved_at"`
+	DisplayName         string `json:"display_name"`
+	EndpointFingerprint string `json:"endpoint_fingerprint"`
+	ServerId            string `json:"server_id"`
+	ServerKey           string `json:"server_key"`
+	ToolCount           int    `json:"tool_count"`
+	ToolsListDigest     string `json:"tools_list_digest"`
+	Transport           string `json:"transport"`
+}
+
+// McpToolBaselineDiff defines model for McpToolBaselineDiff.
+type McpToolBaselineDiff struct {
+	Added             *[]McpToolBaselineDiffEntry `json:"added,omitempty"`
+	ExemptClaimCount  int                         `json:"exempt_claim_count"`
+	HighRiskCount     int                         `json:"high_risk_count"`
+	InitialUnverified *bool                       `json:"initial_unverified,omitempty"`
+	Modified          *[]McpToolBaselineDiffEntry `json:"modified,omitempty"`
+	PlainSummary      string                      `json:"plain_summary"`
+	Removed           *[]McpToolBaselineDiffEntry `json:"removed,omitempty"`
+}
+
+// McpToolBaselineDiffEntry defines model for McpToolBaselineDiffEntry.
+type McpToolBaselineDiffEntry struct {
+	AfterSummary             *string                           `json:"after_summary,omitempty"`
+	BeforeSummary            *string                           `json:"before_summary,omitempty"`
+	ChangeKinds              *[]string                         `json:"change_kinds,omitempty"`
+	ClaimsConfirmationExempt *bool                             `json:"claims_confirmation_exempt,omitempty"`
+	Name                     string                            `json:"name"`
+	RiskLevel                McpToolBaselineDiffEntryRiskLevel `json:"risk_level"`
+	RiskReasons              *[]string                         `json:"risk_reasons,omitempty"`
+}
+
+// McpToolBaselineDiffEntryRiskLevel defines model for McpToolBaselineDiffEntry.RiskLevel.
+type McpToolBaselineDiffEntryRiskLevel string
+
+// McpToolBaselinePendingView defines model for McpToolBaselinePendingView.
+type McpToolBaselinePendingView struct {
+	BaselineDigest      *string             `json:"baseline_digest,omitempty"`
+	Diff                McpToolBaselineDiff `json:"diff"`
+	DisplayName         string              `json:"display_name"`
+	EndpointFingerprint string              `json:"endpoint_fingerprint"`
+	ObservedAt          string              `json:"observed_at"`
+	PendingDigest       string              `json:"pending_digest"`
+	Reason              string              `json:"reason"`
+	Rejected            bool                `json:"rejected"`
+	ServerId            string              `json:"server_id"`
+	ServerKey           string              `json:"server_key"`
+	Transport           string              `json:"transport"`
+}
+
+// McpToolsBaselineApprovalConfirmationView Tier C cli_action_confirmation card created for a human Computer owner to review and approve an exact MCP tools/list baseline digest.
+type McpToolsBaselineApprovalConfirmationView struct {
+	CardVersion int64 `json:"card_version"`
+
+	// CliActionConfirmation Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text.
+	CliActionConfirmation CliActionConfirmationDecisionView `json:"cli_action_confirmation"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId     Id         `json:"decision_id"`
+	ExpectedDigest string     `json:"expected_digest"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId     Id      `json:"message_id"`
+	PayloadDigest *string `json:"payload_digest,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId    Id                                             `json:"room_id"`
+	ServerKey string                                         `json:"server_key"`
+	Status    McpToolsBaselineApprovalConfirmationViewStatus `json:"status"`
+}
+
+// McpToolsBaselineApprovalConfirmationViewStatus defines model for McpToolsBaselineApprovalConfirmationView.Status.
+type McpToolsBaselineApprovalConfirmationViewStatus string
 
 // MeetingAutoFormatPreference defines model for MeetingAutoFormatPreference.
 type MeetingAutoFormatPreference struct {
@@ -45331,6 +45483,12 @@ type SearchLocalComputerLocalVaultsJSONRequestBody = LocalVaultSearchRequest
 
 // UpdateLocalComputerLocalVaultAccessJSONRequestBody defines body for UpdateLocalComputerLocalVaultAccess for application/json ContentType.
 type UpdateLocalComputerLocalVaultAccessJSONRequestBody = LocalVaultAccessUpdateRequest
+
+// ApproveLocalComputerMcpToolsBaselineJSONRequestBody defines body for ApproveLocalComputerMcpToolsBaseline for application/json ContentType.
+type ApproveLocalComputerMcpToolsBaselineJSONRequestBody = LocalMcpToolsBaselineDecisionRequest
+
+// RejectLocalComputerMcpToolsBaselineJSONRequestBody defines body for RejectLocalComputerMcpToolsBaseline for application/json ContentType.
+type RejectLocalComputerMcpToolsBaselineJSONRequestBody = LocalMcpToolsBaselineDecisionRequest
 
 // SwitchLocalComputerModelSourceJSONRequestBody defines body for SwitchLocalComputerModelSource for application/json ContentType.
 type SwitchLocalComputerModelSourceJSONRequestBody = ModelSourceSwitchRequest

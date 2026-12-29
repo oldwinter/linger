@@ -584,3 +584,244 @@ func TestVoiceLiveCalendarExplicitLooseBool(t *testing.T) {
 		})
 	}
 }
+
+func makeTestAttendees(n int) []string {
+	out := make([]string, n)
+	for i := range n {
+		out[i] = fmt.Sprintf("guest%03d@example.test", i)
+	}
+	return out
+}
+
+func TestVoiceLiveCalendarTimestampYearBounds(t *testing.T) {
+	t.Run("rejected draft timestamps", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			start     string
+			end       string
+			minutes   int
+			wantError string
+		}{
+			{"year 0000 utc", "0000-01-01T00:00:00Z", "", 0, "invalid_calendar_event"},
+			{"year 0000 positive offset", "0000-01-01T00:00:00+08:00", "", 0, "invalid_calendar_event"},
+			{"year 0000 start and end", "0000-01-01T00:00:00Z", "0000-01-01T01:00:00Z", 0, "invalid_calendar_event"},
+			{"year 0001 non-zero", "0001-01-01T00:00:01Z", "", 0, "invalid_calendar_event"},
+			{"pre-1970 utc", "1969-12-31T23:59:59Z", "", 0, "invalid_calendar_event"},
+			{"pre-1970 start crossing into 1970 end", "1969-12-31T23:30:00Z", "1970-01-01T00:30:00Z", 0, "invalid_calendar_event"},
+			{"pre-1970 local with 1970 utc", "1969-12-31T23:30:00-02:00", "", 0, "invalid_calendar_event"},
+			{"1970 local with pre-1970 utc", "1970-01-01T00:30:00+02:00", "", 0, "invalid_calendar_event"},
+			{"valid start with year 0000 end", "2026-12-30T10:00:00Z", "0000-01-01T01:00:00Z", 0, "invalid_calendar_event"},
+			{"valid start with pre-1970 end", "2026-12-30T10:00:00Z", "1969-12-31T23:59:59Z", 0, "invalid_calendar_event"},
+			{"9999 start whose default end overflows to 10000", "9999-12-31T23:30:00Z", "", 0, "invalid_calendar_event"},
+			{"9999 start whose duration overflows to 10000", "9999-12-31T22:00:00Z", "", 180, "invalid_calendar_event"},
+			{"9999 local whose utc overflows to 10000", "9999-12-31T23:30:00-02:00", "", 0, "invalid_calendar_event"},
+			{"valid 9999 start with utc-10000 end", "9999-12-31T21:00:00-02:00", "9999-12-31T22:30:00-02:00", 0, "invalid_calendar_event"},
+			{"post-9999 start rejected at decode", "10000-01-01T00:00:00Z", "", 0, "invalid_arguments"},
+			{"post-9999 end rejected at decode", "9999-12-31T22:00:00Z", "10000-01-01T00:00:00Z", 0, "invalid_arguments"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, session, f := newTestCalendar(t)
+				args := map[string]any{"title": "Boundary Check", "start": tc.start}
+				if tc.end != "" {
+					args["end"] = tc.end
+				}
+				if tc.minutes != 0 {
+					args["duration_minutes"] = tc.minutes
+				}
+				got := calendarCall(t, s, session, "draft", voicelive.ToolDraftCalendarEvent, args)
+				if got.Error != tc.wantError || len(s.calendarDrafts) != 0 || len(f.prepared) != 0 || len(f.events) != 0 {
+					t.Fatalf("got=%+v wantError=%q drafts=%d writes=%d", got, tc.wantError, len(s.calendarDrafts), len(f.events))
+				}
+			})
+		}
+	})
+
+	t.Run("apply rejects negative and post-9999 time.Time directly", func(t *testing.T) {
+		title := "Direct Check"
+		plus2 := time.FixedZone("+02:00", 2*3600)
+		minus2 := time.FixedZone("-02:00", -2*3600)
+		for _, tc := range []struct {
+			name  string
+			start time.Time
+			end   time.Time
+		}{
+			{"negative year", time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(-1, 1, 1, 1, 0, 0, 0, time.UTC)},
+			{"year 0000", time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(0, 1, 1, 1, 0, 0, 0, time.UTC)},
+			{"year 10000 start", time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(10000, 1, 1, 1, 0, 0, 0, time.UTC)},
+			{"year 10000 local with 9999 utc", time.Date(10000, 1, 1, 0, 30, 0, 0, plus2), time.Date(10000, 1, 1, 1, 30, 0, 0, plus2)},
+			{"year 9999 local with 10000 utc end", time.Date(9999, 12, 31, 21, 0, 0, 0, minus2), time.Date(9999, 12, 31, 22, 30, 0, 0, minus2)},
+			{"year 10000 end from valid start", time.Date(9999, 12, 31, 23, 0, 0, 0, time.UTC), time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				start, end := tc.start, tc.end
+				if _, ok := (calendarEvent{}).apply(calendarPatch{Title: &title, Start: &start, End: &end}); ok {
+					t.Fatalf("expected rejection for start=%v end=%v", start, end)
+				}
+			})
+		}
+	})
+
+	t.Run("accepted boundary timestamps", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			start   string
+			end     string
+			wantEnd string
+		}{
+			{"epoch lower bound utc", "1970-01-01T00:00:00Z", "", "1970-01-01T01:00:00Z"},
+			{"epoch lower bound with utc-safe offset", "1970-01-01T08:00:00+08:00", "", "1970-01-01T09:00:00+08:00"},
+			{"modern timestamp", "2026-12-30T10:00:00Z", "", "2026-12-30T11:00:00Z"},
+			{"upper bound 9999 default end", "9999-12-31T22:00:00Z", "", "9999-12-31T23:00:00Z"},
+			{"upper bound 9999 explicit end", "9999-12-31T22:00:00Z", "9999-12-31T23:59:59Z", "9999-12-31T23:59:59Z"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, session, f := newTestCalendar(t)
+				args := map[string]any{"title": "Valid Boundary", "start": tc.start}
+				if tc.end != "" {
+					args["end"] = tc.end
+				}
+				got := calendarCall(t, s, session, "draft", voicelive.ToolDraftCalendarEvent, args)
+				if got.Error != "" || got.Status != "needs_confirmation" || got.Revision != 1 || got.End.Format(time.RFC3339) != tc.wantEnd || len(f.prepared) != 0 {
+					t.Fatalf("got=%+v wantEnd=%s", got, tc.wantEnd)
+				}
+			})
+		}
+	})
+}
+
+func TestVoiceLiveCalendarAttendeeCapAndAtomicUpdates(t *testing.T) {
+	t.Run("exact cap accepted and confirmed", func(t *testing.T) {
+		s, session, f := newTestCalendar(t)
+		atCap := makeTestAttendees(maxVoiceCalendarAttendees)
+		draft := calendarCall(t, s, session, "one", voicelive.ToolDraftCalendarEvent, map[string]any{
+			"title": "All Hands", "start": "2026-12-30T10:00:00Z", "attendees": atCap,
+		})
+		if draft.Error != "" || draft.Status != "needs_confirmation" || draft.Revision != 1 || !slices.Equal(draft.Attendees, atCap) {
+			t.Fatalf("draft at exact cap=%+v len=%d", draft, len(draft.Attendees))
+		}
+		confirmed := calendarCall(t, s, session, "two", voicelive.ToolConfirmCalendarEvent, approveCalendar(draft))
+		if confirmed.Status != "succeeded" || len(f.events) != 1 {
+			t.Fatalf("confirm=%+v writes=%d", confirmed, len(f.events))
+		}
+		gotAttendees, ok := f.events[0]["attendees"].([]string)
+		if !ok || !slices.Equal(gotAttendees, atCap) || f.events[0]["send_updates"] != "all" {
+			t.Fatalf("dispatched event=%+v", f.events[0])
+		}
+	})
+
+	t.Run("case-insensitive duplicates within cap deduplicated", func(t *testing.T) {
+		s, session, _ := newTestCalendar(t)
+		draft := calendarCall(t, s, session, "one", voicelive.ToolDraftCalendarEvent, map[string]any{
+			"title":     "Sync",
+			"start":     "2026-12-30T10:00:00Z",
+			"attendees": []string{"Alice@example.test", "alice@example.test", "bob@example.test", "BOB@example.test"},
+		})
+		want := []string{"Alice@example.test", "bob@example.test"}
+		if draft.Error != "" || !slices.Equal(draft.Attendees, want) {
+			t.Fatalf("draft=%+v want=%v", draft, want)
+		}
+	})
+
+	t.Run("cap plus one, 500+, and duplicate-heavy raw slices rejected", func(t *testing.T) {
+		dupOverCap := make([]string, maxVoiceCalendarAttendees+1)
+		for i := range dupOverCap {
+			dupOverCap[i] = "same@example.test"
+		}
+		dupBlast := make([]string, 550)
+		for i := range dupBlast {
+			dupBlast[i] = "blast@example.test"
+		}
+		for _, tc := range []struct {
+			name      string
+			attendees []string
+		}{
+			{"cap plus one unique", makeTestAttendees(maxVoiceCalendarAttendees + 1)},
+			{"500 plus unique", makeTestAttendees(550)},
+			{"cap plus one duplicates before dedup", dupOverCap},
+			{"500 plus duplicates before dedup", dupBlast},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, session, f := newTestCalendar(t)
+				got := calendarCall(t, s, session, "draft", voicelive.ToolDraftCalendarEvent, map[string]any{
+					"title": "Invite Blast", "start": "2026-12-30T10:00:00Z", "attendees": tc.attendees,
+				})
+				if got.Error != "invalid_calendar_event" || len(s.calendarDrafts) != 0 || len(f.prepared) != 0 || len(f.events) != 0 {
+					t.Fatalf("got=%+v drafts=%d writes=%d", got, len(s.calendarDrafts), len(f.events))
+				}
+			})
+		}
+	})
+
+	t.Run("multi-turn revision failures reject atomically without mutating draft or bumping revision", func(t *testing.T) {
+		s, session, f := newTestCalendar(t)
+		initialAttendees := makeTestAttendees(30)
+		draft := calendarCall(t, s, session, "turn-1", voicelive.ToolDraftCalendarEvent, map[string]any{
+			"title":     "Design Review",
+			"start":     "2026-12-30T10:00:00Z",
+			"attendees": initialAttendees,
+			"location":  "Room B",
+			"notes":     "Initial agenda",
+		})
+		if draft.Error != "" || draft.Revision != 1 || len(draft.Attendees) != 30 {
+			t.Fatalf("initial draft=%+v", draft)
+		}
+
+		// Attempting to expand from 30 to 60 (30 + 30), cap+1, duplicate overflow, or invalid timestamps
+		// must fail atomically with zero mutation to prior state, revision, or confirmation token.
+		dupOverCap := make([]string, maxVoiceCalendarAttendees+1)
+		for i := range dupOverCap {
+			dupOverCap[i] = "guest000@example.test"
+		}
+		for _, tc := range []struct {
+			name      string
+			patch     map[string]any
+			wantError string
+		}{
+			{"30 plus 30 attendees", map[string]any{"attendees": makeTestAttendees(60)}, "invalid_calendar_event"},
+			{"cap plus one attendees", map[string]any{"attendees": makeTestAttendees(maxVoiceCalendarAttendees + 1)}, "invalid_calendar_event"},
+			{"duplicate overflow before dedup", map[string]any{"attendees": dupOverCap}, "invalid_calendar_event"},
+			{"year 0000 start", map[string]any{"start": "0000-01-01T00:00:00Z"}, "invalid_calendar_event"},
+			{"year 0000 offset start", map[string]any{"start": "0000-01-01T00:00:00+08:00"}, "invalid_calendar_event"},
+			{"pre-1970 start", map[string]any{"start": "1969-12-31T23:59:59Z"}, "invalid_calendar_event"},
+			{"year 0000 end", map[string]any{"end": "0000-01-01T01:00:00Z"}, "invalid_calendar_event"},
+			{"9999 start with default end overflow", map[string]any{"start": "9999-12-31T23:30:00Z"}, "invalid_calendar_event"},
+			{"post-9999 start decode failure", map[string]any{"start": "10000-01-01T00:00:00Z"}, "invalid_arguments"},
+		} {
+			args := map[string]any{"draft_id": draft.ID, "revision": draft.Revision}
+			for k, v := range tc.patch {
+				args[k] = v
+			}
+			got := calendarCall(t, s, session, "bad-"+tc.name, voicelive.ToolReviseCalendarEvent, args)
+			if got.Error != tc.wantError {
+				t.Fatalf("%s: got=%+v wantError=%q", tc.name, got, tc.wantError)
+			}
+			unchanged := calendarCall(t, s, session, "get-"+tc.name, voicelive.ToolGetCalendarDraft, struct{}{})
+			if !reflect.DeepEqual(unchanged, draft) || len(f.prepared) != 0 || len(f.events) != 0 {
+				t.Fatalf("%s mutated draft: got=%+v want=%+v", tc.name, unchanged, draft)
+			}
+		}
+
+		// Valid revision to exact cap (30 + 20 = 50) succeeds and bumps revision to 2.
+		atCap := makeTestAttendees(maxVoiceCalendarAttendees)
+		revised := calendarCall(t, s, session, "turn-2", voicelive.ToolReviseCalendarEvent, map[string]any{
+			"draft_id":  draft.ID,
+			"revision":  draft.Revision,
+			"attendees": atCap,
+		})
+		if revised.Error != "" || revised.Revision != 2 || revised.Token == draft.Token || !slices.Equal(revised.Attendees, atCap) {
+			t.Fatalf("valid revision to cap=%+v", revised)
+		}
+
+		// Direct apply on an already-oversized calendarEvent also fails even without p.Attendees.
+		title := "Still Invalid"
+		oversized := calendarEvent{
+			Title:     "Legacy Oversized",
+			Start:     time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC),
+			End:       time.Date(2026, 12, 30, 11, 0, 0, 0, time.UTC),
+			Attendees: makeTestAttendees(maxVoiceCalendarAttendees + 1),
+		}
+		if _, ok := oversized.apply(calendarPatch{Title: &title}); ok {
+			t.Fatal("apply accepted pre-existing oversized attendee list")
+		}
+	})
+}

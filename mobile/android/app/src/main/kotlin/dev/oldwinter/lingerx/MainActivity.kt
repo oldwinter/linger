@@ -182,6 +182,8 @@ import dev.oldwinter.lingerx.ui.screens.worldRadioPaletteFor
 import dev.oldwinter.lingerx.ui.screens.LocalChatScreen
 import dev.oldwinter.lingerx.ui.screens.MoreScreen
 import dev.oldwinter.lingerx.ui.screens.OnDeviceSettingsScreen
+import dev.oldwinter.lingerx.ui.screens.PersonalPulseScreen
+import dev.oldwinter.lingerx.ui.screens.VoiceVocabularyScreen
 import dev.oldwinter.lingerx.ui.screens.QuickTalkSheet
 import dev.oldwinter.lingerx.ui.screens.RoomChatScreen
 import dev.oldwinter.lingerx.ui.screens.rememberRunStop
@@ -219,6 +221,8 @@ private sealed interface TopLevelDestination {
     data object Briefing : TopLevelDestination
     data object WorldRadio : TopLevelDestination
     data object PinnedCards : TopLevelDestination
+    data object PersonalPulse : TopLevelDestination
+    data object VoiceVocabulary : TopLevelDestination
     data class SettingsDetail(val section: SettingsDetailSection) : TopLevelDestination
     data object LocalChat : TopLevelDestination
     data object OnDeviceSettings : TopLevelDestination
@@ -766,7 +770,7 @@ class MainActivity : FragmentActivity() {
                             is AppRoute.Main -> if (showNavRail) 18.dp else 70.dp
                             is AppRoute.RoomChat, is AppRoute.LocalChat -> if (showNavRail) 96.dp else 106.dp
                             is AppRoute.TerminalDetail -> 164.dp
-                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.SettingsDetail, is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> 20.dp
+                            is AppRoute.Connect, is AppRoute.Voice, is AppRoute.RunWatch, is AppRoute.Search, is AppRoute.RoomInspector, is AppRoute.DocumentReader, is AppRoute.Workspace, is AppRoute.Terminals, is AppRoute.Briefing, is AppRoute.WorldRadio, is AppRoute.PinnedCards, is AppRoute.PersonalPulse, is AppRoute.VoiceVocabulary, is AppRoute.SettingsDetail, is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.ArchivedHelpers -> 20.dp
                             is AppRoute.HelperDetail -> 84.dp
                         },
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
@@ -836,7 +840,7 @@ class MainActivity : FragmentActivity() {
                         } else {
                             colors.canvasFlush
                         }
-                        is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.SettingsDetail,
+                        is AppRoute.Briefing, is AppRoute.PinnedCards, is AppRoute.PersonalPulse, is AppRoute.VoiceVocabulary, is AppRoute.SettingsDetail,
                         is AppRoute.OnDeviceSettings, is AppRoute.Helpers, is AppRoute.HelperDetail,
                         is AppRoute.ArchivedHelpers -> colors.canvas
                         is AppRoute.WorldRadio -> worldRadioTopBackdrop ?: colors.canvasFlush
@@ -1745,6 +1749,8 @@ private fun AppRoute.toTopLevelDestination(): TopLevelDestination = when (this) 
     is AppRoute.Briefing -> TopLevelDestination.Briefing
     is AppRoute.WorldRadio -> TopLevelDestination.WorldRadio
     is AppRoute.PinnedCards -> TopLevelDestination.PinnedCards
+    is AppRoute.PersonalPulse -> TopLevelDestination.PersonalPulse
+    is AppRoute.VoiceVocabulary -> TopLevelDestination.VoiceVocabulary
     is AppRoute.SettingsDetail -> TopLevelDestination.SettingsDetail(section = section)
     is AppRoute.LocalChat -> TopLevelDestination.LocalChat
     is AppRoute.OnDeviceSettings -> TopLevelDestination.OnDeviceSettings
@@ -1760,6 +1766,8 @@ private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.Briefing -> 1.4f
     is TopLevelDestination.WorldRadio -> 1.4f
     is TopLevelDestination.PinnedCards -> 1.4f
+    is TopLevelDestination.PersonalPulse -> 1.4f
+    is TopLevelDestination.VoiceVocabulary -> 1.4f
     is TopLevelDestination.SettingsDetail -> 1.4f
     is TopLevelDestination.Helpers -> if (route is AppRoute.HelperDetail) 1.4f else 1.2f
     is TopLevelDestination.RoomInspector -> 1.5f
@@ -1913,6 +1921,10 @@ private fun WorkspaceRouter(
                     from is TopLevelDestination.WorldRadio ||
                     to is TopLevelDestination.PinnedCards ||
                     from is TopLevelDestination.PinnedCards ||
+                    to is TopLevelDestination.PersonalPulse ||
+                    from is TopLevelDestination.PersonalPulse ||
+                    to is TopLevelDestination.VoiceVocabulary ||
+                    from is TopLevelDestination.VoiceVocabulary ||
                     to is TopLevelDestination.SettingsDetail ||
                     from is TopLevelDestination.SettingsDetail ||
                     to is TopLevelDestination.LocalChat ||
@@ -2002,6 +2014,8 @@ private fun WorkspaceRouter(
                 is TopLevelDestination.Briefing -> "briefing"
                 is TopLevelDestination.WorldRadio -> "world_radio"
                 is TopLevelDestination.PinnedCards -> "pinned_cards"
+                is TopLevelDestination.PersonalPulse -> "personal_pulse"
+                is TopLevelDestination.VoiceVocabulary -> "voice_vocabulary"
                 is TopLevelDestination.SettingsDetail -> "settings_detail:${dest.section.name}"
                 is TopLevelDestination.LocalChat -> "local_chat"
                 is TopLevelDestination.OnDeviceSettings -> "ondevice_settings"
@@ -2161,6 +2175,28 @@ private fun WorkspaceRouter(
                 onBack = { viewModel.navigateBack() },
             ) {
                 RenderPinnedCardsDestination(state = state, viewModel = viewModel)
+            }
+
+            is TopLevelDestination.PersonalPulse -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderPersonalPulseDestination(state = state, viewModel = viewModel)
+            }
+
+            is TopLevelDestination.VoiceVocabulary -> PredictiveBackContainer(
+                enabled = PredictiveBackPolicy.shouldEnableForSurface(
+                    canNavigateBack = true,
+                    isBiometricLocked = state.core.biometricLocked,
+                    isRestricted = state.restricted,
+                ),
+                onBack = { viewModel.navigateBack() },
+            ) {
+                RenderVoiceVocabularyDestination(state = state, viewModel = viewModel)
             }
 
             is TopLevelDestination.SettingsDetail -> PredictiveBackContainer(
@@ -2577,6 +2613,8 @@ private fun FoldableWorkspaceRouter(
                             is AppRoute.Briefing -> RenderBriefingDestination(viewModel = viewModel)
                             is AppRoute.WorldRadio -> RenderWorldRadioDestination(viewModel = viewModel, isDark = isDark)
                             is AppRoute.PinnedCards -> RenderPinnedCardsDestination(state = state, viewModel = viewModel)
+                            is AppRoute.PersonalPulse -> RenderPersonalPulseDestination(state = state, viewModel = viewModel)
+                            is AppRoute.VoiceVocabulary -> RenderVoiceVocabularyDestination(state = state, viewModel = viewModel)
                             is AppRoute.SettingsDetail -> RenderSettingsDetailDestination(
                                 state = state,
                                 viewModel = viewModel,
@@ -2969,7 +3007,7 @@ private fun RenderMoreDestination(
             onOpenWorkspace = { viewModel.openWorkspace() },
             onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
             onOpenBriefing = { viewModel.openBriefing() }, onOpenWorldRadio = { viewModel.openWorldRadio() }, onOpenQuickTalk = { viewModel.openQuickTalk() },
-            onOpenPinnedCards = { viewModel.openPinnedCards() }, onOpenHelpers = { viewModel.openHelpers() },
+            onOpenPinnedCards = { viewModel.openPinnedCards() }, onOpenPersonalPulse = { viewModel.openPersonalPulse() }, onOpenVoiceVocabulary = { viewModel.openVoiceVocabulary() }, onOpenHelpers = { viewModel.openHelpers() },
             onOpenOnDeviceSettings = { viewModel.openOnDeviceSettings() },
             onOpenSettingsDetail = viewModel::openSettingsDetail, onDisconnect = viewModel::disconnectHost,
             onShowToast = { viewModel.showToast(it) }, selectedDetailSection = selectedDetailSection,
@@ -3027,6 +3065,32 @@ private fun RenderOnDeviceSettingsDestination(
         onBack = { viewModel.navigateBack() },
         onOpenLocalChat = { viewModel.openLocalChat() },
         onShowToast = { msg -> viewModel.showToast(msg) },
+    )
+}
+
+@Composable
+private fun RenderPersonalPulseDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+) {
+    PersonalPulseScreen(
+        controller = viewModel.personalPulse,
+        isOnline = state.core.online,
+        isDemoMode = state.core.demoMode,
+        onBack = { viewModel.navigateBack() },
+    )
+}
+
+@Composable
+private fun RenderVoiceVocabularyDestination(
+    state: LingerUiState,
+    viewModel: LingerAppViewModel,
+) {
+    VoiceVocabularyScreen(
+        controller = viewModel.voiceVocabulary,
+        isOnline = state.core.online,
+        isDemoMode = state.core.demoMode,
+        onBack = { viewModel.navigateBack() },
     )
 }
 

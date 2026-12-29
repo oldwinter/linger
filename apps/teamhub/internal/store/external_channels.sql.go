@@ -15,7 +15,7 @@ const authorizeExternalChannelRead = `-- name: AuthorizeExternalChannelRead :one
 SELECT registration.actor_id,
        registration.tenant_id,
        registration.agent_management_id,
-       registration.created_by_actor_id AS sponsor_actor_id,
+       COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS sponsor_actor_id,
        agent.display_name AS agent_display_name,
        caller.id AS caller_actor_id
 FROM agent_registrations registration
@@ -31,8 +31,7 @@ WHERE registration.actor_id = $1::text
   AND caller.account_id = $3::text
   AND caller.kind = 'human'
   AND (
-      registration.created_by_actor_id = caller.id
-      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
       OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
   )
 `
@@ -70,7 +69,7 @@ const authorizeExternalChannelWrite = `-- name: AuthorizeExternalChannelWrite :o
 SELECT registration.actor_id,
        registration.tenant_id,
        registration.agent_management_id,
-       registration.created_by_actor_id AS sponsor_actor_id,
+       COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS sponsor_actor_id,
        agent.display_name AS agent_display_name,
        caller.id AS caller_actor_id
 FROM agent_registrations registration
@@ -85,7 +84,7 @@ WHERE registration.actor_id = $1::text
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = $3::text
   AND caller.kind = 'human'
-  AND registration.created_by_actor_id = caller.id
+  AND COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id) = caller.id
 `
 
 type AuthorizeExternalChannelWriteParams struct {
@@ -396,7 +395,7 @@ const getExternalChannelAgentInfo = `-- name: GetExternalChannelAgentInfo :one
 SELECT registration.actor_id,
        registration.tenant_id,
        registration.agent_management_id,
-       registration.created_by_actor_id AS sponsor_actor_id,
+       COALESCE(registration.user_artifact_owner_actor_id, registration.represented_human_actor_id, registration.created_by_actor_id)::text AS sponsor_actor_id,
        agent.display_name AS agent_display_name
 FROM agent_registrations registration
 JOIN actors agent

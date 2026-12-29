@@ -211,6 +211,7 @@ func startByokPathProxyWithAirlock(
 			pr.Out.URL.ForceQuery = false
 			pr.Out.Header.Del("Trailer")
 			pr.Out.Trailer = nil
+			sanitizeByokAuthHeaders(pr, creds)
 			switch pr.In.URL.Path {
 			case "/v1/models", "/models":
 				pr.Out.URL.Path = modelsURL.Path
@@ -315,7 +316,10 @@ func startByokPathProxyWithAirlock(
 		reqCtx := r.Context()
 		if isInferencePath {
 			wireProto := wireProtocolForByok(creds.Protocol)
-			if strippedPath == "/v1/messages/count_tokens" || strippedPath == "/messages/count_tokens" {
+			switch strippedPath {
+			case "/v1/responses", "/responses":
+				wireProto = privacy.ProtocolOpenAIResponses
+			case "/v1/messages", "/messages", "/v1/messages/count_tokens", "/messages/count_tokens":
 				wireProto = privacy.ProtocolAnthropicMessages
 			}
 			reqCtx = privacy.WithWireProtocol(reqCtx, wireProto)
@@ -323,6 +327,12 @@ func startByokPathProxyWithAirlock(
 		} else {
 			reqCtx = privacy.WithAuditEndpoint(reqCtx, strippedPath)
 		}
+
+		expectedAuth := "authorization"
+		if creds.Protocol == "anthropic" {
+			expectedAuth = "x-api-key"
+		}
+		reqCtx = privacy.WithExpectedProxyAuthHeader(reqCtx, expectedAuth)
 
 		// Strip the /p/<token> prefix before routing, upstream forwarding, and
 		// Airlock audit recording so the capability token is never leaked.
@@ -384,6 +394,46 @@ func closeProxyConnIfUnread(w http.ResponseWriter, r *http.Request) {
 func writeProxyMethodNotAllowed(w http.ResponseWriter, r *http.Request) {
 	closeProxyConnIfUnread(w, r)
 	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+// sanitizeByokAuthHeaders strips all inbound provider auth headers,
+// Proxy-Authorization, and Cookie before injecting only the configured target
+// protocol's credential (or a single matching client header when creds.APIKey
+// is unset) so unused or multi-value auth headers never leak upstream.
+func sanitizeByokAuthHeaders(pr *httputil.ProxyRequest, creds ByokCredentials) {
+	var preservedAuth string
+	if creds.APIKey == "" {
+		if creds.Protocol == "anthropic" {
+			if vals := pr.In.Header.Values("X-Api-Key"); len(vals) == 1 {
+				preservedAuth = vals[0]
+			}
+		} else if vals := pr.In.Header.Values("Authorization"); len(vals) == 1 {
+			preservedAuth = vals[0]
+		}
+	}
+	for _, hdr := range []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"X-Api-Key",
+		"Api-Key",
+		"X-Goog-Api-Key",
+		"Cookie",
+	} {
+		pr.Out.Header.Del(hdr)
+	}
+	if creds.Protocol == "anthropic" {
+		if creds.APIKey != "" {
+			pr.Out.Header.Set("x-api-key", creds.APIKey)
+		} else if preservedAuth != "" {
+			pr.Out.Header.Set("x-api-key", preservedAuth)
+		}
+		return
+	}
+	if creds.APIKey != "" {
+		pr.Out.Header.Set("Authorization", "Bearer "+creds.APIKey)
+	} else if preservedAuth != "" {
+		pr.Out.Header.Set("Authorization", preservedAuth)
+	}
 }
 
 // sanitizeByokQuery drops client query parameters on all BYOK proxy routes

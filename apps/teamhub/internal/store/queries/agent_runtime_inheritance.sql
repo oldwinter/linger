@@ -7,6 +7,8 @@ SELECT actor_id,
        status,
        agent_type,
        created_by_actor_id,
+       represented_human_actor_id,
+       user_artifact_owner_actor_id,
        computer_id,
        workspace_grant_id,
        local_runtime_type,
@@ -26,6 +28,8 @@ SELECT actor_id,
        status,
        agent_type,
        created_by_actor_id,
+       represented_human_actor_id,
+       user_artifact_owner_actor_id,
        computer_id,
        workspace_grant_id,
        local_runtime_type,
@@ -37,7 +41,7 @@ SELECT actor_id,
        pending_runtime_reasoning_effort
 FROM agent_registrations
 WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND created_by_actor_id = sqlc.arg(sponsor_actor_id)::text
+  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) = sqlc.arg(sponsor_actor_id)::text
   AND agent_type = 'anotherme'
   AND status = 'active'
 LIMIT 1;

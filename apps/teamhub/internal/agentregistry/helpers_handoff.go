@@ -500,7 +500,7 @@ func collectHandoffCandidatesInTx(
 	ctx context.Context,
 	queries *store.Queries,
 	tenantID, sourceActorID string,
-	sourceReg store.GetAgentRegistrationByActorRow,
+	sourceReg store.GetAgentRegistrationRow,
 	workItemID *string,
 ) ([]httpapi.HelperHandoffCandidate, error) {
 	candidates := make([]httpapi.HelperHandoffCandidate, 0, 8)
@@ -708,14 +708,14 @@ func loadSponsorHelperInTx(
 	queries *store.Queries,
 	accountID, tenantID, actorID string,
 	allowArchived bool,
-) (store.Actor, store.GetAgentRegistrationByActorRow, store.Actor, error) {
+) (store.Actor, store.GetAgentRegistrationRow, store.Actor, error) {
 	caller, reg, err := requireSponsorHelperInTx(ctx, queries, accountID, tenantID, actorID, allowArchived)
 	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, store.Actor{}, err
+		return store.Actor{}, store.GetAgentRegistrationRow{}, store.Actor{}, err
 	}
 	actor, err := loadTenantActorByID(ctx, queries, tenantID, actorID)
 	if err != nil {
-		return store.Actor{}, store.GetAgentRegistrationByActorRow{}, store.Actor{}, err
+		return store.Actor{}, store.GetAgentRegistrationRow{}, store.Actor{}, err
 	}
 	return caller, reg, actor, nil
 }
@@ -769,7 +769,7 @@ func resolveHelperRuntimeInTx(
 	queries *store.Queries,
 	tenantID, sponsorActorID string,
 	explicit *httpapi.AgentRuntimeConfig,
-	fallbackReg *store.GetAgentRegistrationByActorRow,
+	fallbackReg *store.GetAgentRegistrationRow,
 ) (httpapi.AgentRuntimeConfig, bool, error) {
 	if explicit != nil {
 		if !ValidAgentRuntimeConfig(*explicit) {

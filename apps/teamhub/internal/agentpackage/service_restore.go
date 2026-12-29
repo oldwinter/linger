@@ -1232,7 +1232,8 @@ func (s *Service) lookupSponsorFallbackPlacement(
 			ActorID:  strings.TrimSpace(fallbackActorID),
 			TenantID: tenantID,
 		})
-		if err == nil && reg.Status == "active" && reg.TenantID == tenantID && reg.CreatedByActorID == sponsorActorID {
+		if err == nil && reg.Status == "active" && reg.TenantID == tenantID &&
+			agentregistry.EffectiveRegistrationOwner(reg.UserArtifactOwnerActorID, reg.RepresentedHumanActorID, reg.CreatedByActorID) == sponsorActorID {
 			// When the initiating Agent has an independent override (or IS Another Me),
 			// inherit it directly; when it follows Another Me, check Sponsor's live
 			// Another Me first and fall back to the initiating Agent if absent.
@@ -1276,7 +1277,7 @@ func (s *Service) lookupSponsorFallbackPlacement(
 		       END
 		FROM agent_registrations
 		WHERE tenant_id = $1
-		  AND created_by_actor_id = $2
+		  AND COALESCE(user_artifact_owner_actor_id, represented_human_actor_id, created_by_actor_id) = $2
 		  AND status = 'active'
 		  AND computer_id IS NOT NULL
 		  AND workspace_grant_id IS NOT NULL
