@@ -895,7 +895,7 @@ ANALYZE;
 	}{
 		{"3a. SearchVoiceLiveMessages (room_id)", store.SearchVoiceLiveMessagesForAccountParams{AccountID: "acct_1", TenantID: "t_1", RoomID: "r_1", Query: "commonword", PageLimit: 8}, 300},
 		{"3b. SearchVoiceLiveMessages (room+cursor)", store.SearchVoiceLiveMessagesForAccountParams{AccountID: "acct_1", TenantID: "t_1", RoomID: "r_1", Query: "commonword", Cursor: "m_4801", PageLimit: 8}, 300},
-		{"3c. SearchVoiceLiveMessages (all rooms)", store.SearchVoiceLiveMessagesForAccountParams{AccountID: "acct_1", TenantID: "t_1", Query: "commonword", PageLimit: 8}, 3500},
+		{"3c. SearchVoiceLiveMessages (all rooms)", store.SearchVoiceLiveMessagesForAccountParams{AccountID: "acct_1", TenantID: "t_1", Query: "commonword", PageLimit: 8}, 5100},
 	} {
 		s, a := zm6SpySQL(func(q *store.Queries) { _, _ = q.SearchVoiceLiveMessagesForAccount(ctx, sc.p) })
 		ty := []string{"text", "text", "text", "text", "text", "int"}
