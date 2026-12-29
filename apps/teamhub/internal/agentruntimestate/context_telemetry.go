@@ -716,12 +716,17 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		applyPersistedUsageUpdatedKV(last, selectedUsageUpdatedPayload, runtimeType, kvExpectedModel)
 		entry.LastUsage = last
 
+		promptCacheTargetModel := displayModel
+		if !isConcreteTelemetryModel(runtimeType, promptCacheTargetModel) {
+			promptCacheTargetModel = latestUsageModel
+		}
 		if cacheTelemetry := ResolvePromptCacheTelemetry(PromptCacheTelemetryInput{
 			IsLocal:               isLocal,
 			Availability:          availability,
 			Provider:              latestUsageProv,
 			RuntimeType:           runtimeType,
-			Model:                 kvExpectedModel,
+			Model:                 promptCacheTargetModel,
+			UsageModel:            latestUsageModel,
 			InputTokens:           inTok,
 			OutputTokens:          outTok,
 			HasSelectedStepTokens: true,

@@ -27,6 +27,7 @@ type PromptCacheTelemetryInput struct {
 	Provider              string
 	RuntimeType           string
 	Model                 string
+	UsageModel            string
 	InputTokens           int64
 	OutputTokens          int64
 	HasSelectedStepTokens bool
@@ -114,6 +115,20 @@ func ResolvePromptCacheTelemetry(input PromptCacheTelemetryInput) *PromptCacheTe
 	if isLocalOrUnknownPromptCacheTarget(input.IsLocal, input.Provider, input.RuntimeType, input.Model) {
 		return nil
 	}
+	// If the latest usage run executed on a different concrete model than the
+	// active/configured model (for example, a Routine model override ran on
+	// Opus while the Agent is configured for Sonnet), the provider prefix cache
+	// belongs to the override model and must not be surfaced under the active
+	// model.
+	if isConcreteTelemetryModel(input.RuntimeType, input.UsageModel) {
+		if isLocalOrUnknownPromptCacheTarget(false, "", input.RuntimeType, input.UsageModel) {
+			return nil
+		}
+		if isConcreteTelemetryModel(input.RuntimeType, input.Model) &&
+			!sameTelemetryModel(input.RuntimeType, input.UsageModel, input.Model) {
+			return nil
+		}
+	}
 	cachedTokens := max(input.CacheReadTokens, 0) + max(input.CacheWriteTokens, 0)
 	if cachedTokens <= 0 {
 		return nil
@@ -136,6 +151,10 @@ func ResolvePromptCacheTelemetry(input PromptCacheTelemetryInput) *PromptCacheTe
 					!sameTelemetryModel(input.RuntimeType, wire.Model, input.Model) {
 					return nil
 				}
+				if isConcreteTelemetryModel(input.RuntimeType, input.UsageModel) &&
+					!sameTelemetryModel(input.RuntimeType, wire.Model, input.UsageModel) {
+					return nil
+				}
 			}
 			if wire.LastUsage != nil {
 				if max(wire.LastUsage.CacheRead, 0) != max(input.CacheReadTokens, 0) ||
@@ -148,14 +167,19 @@ func ResolvePromptCacheTelemetry(input PromptCacheTelemetryInput) *PromptCacheTe
 					return nil
 				}
 			}
-			if wire.PromptCacheExpiresAt != nil && strings.TrimSpace(*wire.PromptCacheExpiresAt) != "" &&
-				wire.PromptCacheTTLSeconds != nil && *wire.PromptCacheTTLSeconds > 0 && *wire.PromptCacheTTLSeconds <= maxPromptCacheTTLSeconds {
-				if wire.PromptCacheTokens != nil && *wire.PromptCacheTokens > 0 && *wire.PromptCacheTokens != cachedTokens {
+			// Distinguish omitted (nil) from explicit 0 (or mismatched count)
+			// so an explicit prompt_cache_tokens: 0 is honored rather than
+			// overwritten by a positive fallback token count.
+			if wire.PromptCacheTokens != nil {
+				if *wire.PromptCacheTokens <= 0 || *wire.PromptCacheTokens != cachedTokens {
 					return nil
 				}
+			}
+			if wire.PromptCacheExpiresAt != nil && strings.TrimSpace(*wire.PromptCacheExpiresAt) != "" &&
+				wire.PromptCacheTTLSeconds != nil && *wire.PromptCacheTTLSeconds > 0 && *wire.PromptCacheTTLSeconds <= maxPromptCacheTTLSeconds {
 				if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(*wire.PromptCacheExpiresAt)); err == nil {
 					tokens := cachedTokens
-					if wire.PromptCacheTokens != nil && *wire.PromptCacheTokens > 0 {
+					if wire.PromptCacheTokens != nil {
 						tokens = *wire.PromptCacheTokens
 					}
 					estimated := false

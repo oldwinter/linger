@@ -14,10 +14,16 @@ import {
   ComposerContextGauge,
   OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
 } from "@/features/rooms/chat/composer-context-gauge";
+import {
+  CLEARED_PROMPT_CACHE_FIELDS,
+  resolveLivePromptCacheFields,
+  resolvePromptCacheStateFromEntry,
+} from "@/features/rooms/chat/prompt-cache-lingerx/prompt-cache-model";
 import { roomContextTelemetryQueryKey } from "@/features/rooms/room-queries";
 import type { TeamHubEventSignal } from "@/features/teamhub/event-transport";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubRoomAgentContextTelemetry,
   TeamHubRoomContextTelemetryList,
   TeamHubTenantUsageSummary,
   TeamHubUsageUpdatedEvent,
@@ -28,6 +34,8 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import {
   normalizeActivityHeatmap,
+  normalizeActivityHeatmapMetrics,
+  normalizeDailyBucketMetrics,
   normalizeTokenComposition,
 } from "../usage-telemetry-normalize";
 import { UsageTelemetryView } from "../usage-telemetry-view";
@@ -717,6 +725,76 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
         screen.queryByTestId("composer-context-prompt-cache-card"),
       ).not.toBeInTheDocument();
     });
+    it("honors explicit zero prompt_cache_tokens without substituting a positive cached fallback", () => {
+      const expiresAt = "2026-12-26T12:05:00.000Z";
+      const baseEntry: TeamHubRoomAgentContextTelemetry = {
+        agent_actor_id: "actor-claude",
+        availability: "exact",
+        compaction_count: 0,
+        instruction_tier: "full",
+        is_local: false,
+        model: "claude-sonnet-4-5",
+        runtime_type: "claude",
+        last_usage: {
+          input: 1_000,
+          cache_read: 20_000,
+          cache_write: 4_000,
+          output: 500,
+          context_used_tokens: 25_500,
+        },
+        prompt_cache_expires_at: expiresAt,
+        prompt_cache_estimated: false,
+        prompt_cache_tokens: 0,
+        prompt_cache_ttl_seconds: 300,
+      };
+      // Explicit 0 must NOT fall back to last_usage.cache_read + cache_write (24_000).
+      expect(resolvePromptCacheStateFromEntry(baseEntry)).toBeNull();
+
+      // Omitted prompt_cache_tokens still derives 24_000 from last_usage.
+      const omittedState = resolvePromptCacheStateFromEntry({
+        ...baseEntry,
+        prompt_cache_tokens: undefined,
+      });
+      expect(omittedState?.tokens).toBe(24_000);
+
+      // Live usage.updated with explicit prompt_cache_tokens: 0 clears instead of substituting 24_000.
+      const baseLiveUsage: TeamHubUsageUpdatedEvent = {
+        type: "usage.updated",
+        model: "claude-sonnet-4-5",
+        is_local: false,
+        cumulative_usage: {
+          input: 1_000,
+          cache_read: 20_000,
+          cache_write: 4_000,
+          output: 500,
+        },
+        last_usage: {
+          input: 1_000,
+          cache_read: 20_000,
+          cache_write: 4_000,
+          output: 500,
+        },
+        request_count: 1,
+        tool_count: 0,
+        tool_error_count: 0,
+        tool_total_ms: 0,
+        prompt_cache_expires_at: expiresAt,
+        prompt_cache_estimated: false,
+        prompt_cache_ttl_seconds: 300,
+      };
+      const livePatchZero = resolveLivePromptCacheFields(baseEntry, {
+        ...baseLiveUsage,
+        prompt_cache_tokens: 0,
+      });
+      expect(livePatchZero).toEqual(CLEARED_PROMPT_CACHE_FIELDS);
+
+      // Omitted live prompt_cache_tokens still falls back to 24_000.
+      const livePatchOmitted = resolveLivePromptCacheFields(
+        baseEntry,
+        baseLiveUsage,
+      );
+      expect(livePatchOmitted.prompt_cache_tokens).toBe(24_000);
+    });
   });
 
   describe("UsageTelemetryView 53-week heatmap, 5-way composition & null guards", () => {
@@ -1303,6 +1381,211 @@ describe("Usage Insights & Prompt Cache Telemetry (K7b)", () => {
           vi.advanceTimersByTime(86_400_000);
         });
         expect(invalidateSpy.mock.calls.length).toBe(callsBeforeUnmount);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("preserves null for missing metrics on dated rows (unavailable) while rendering genuine zero as 0", async () => {
+      const todayUtc = new Date().toISOString().slice(0, 10);
+      expect(
+        normalizeActivityHeatmapMetrics([
+          { date: todayUtc, runs: 2 },
+          {
+            date: "2026-12-25",
+            tokens: 0,
+            runs: 0,
+            estimated_cost_usd: 0,
+            level: 0,
+          },
+        ]),
+      ).toEqual([
+        {
+          date: todayUtc,
+          tokens: null,
+          runs: 2,
+          estimated_cost_usd: null,
+          level: 0,
+        },
+        {
+          date: "2026-12-25",
+          tokens: 0,
+          runs: 0,
+          estimated_cost_usd: 0,
+          level: 0,
+        },
+      ]);
+      expect(
+        normalizeDailyBucketMetrics([
+          { date: todayUtc },
+          {
+            date: "2026-12-25",
+            local_tokens: 0,
+            cloud_cached_tokens: 0,
+            cloud_uncached_tokens: 0,
+            output_tokens: 0,
+            runs: 0,
+            compactions: 0,
+            failures: 0,
+          },
+        ]),
+      ).toEqual([
+        {
+          date: todayUtc,
+          local_tokens: null,
+          cloud_cached_tokens: null,
+          cloud_uncached_tokens: null,
+          output_tokens: null,
+          runs: null,
+          compactions: null,
+          failures: null,
+        },
+        {
+          date: "2026-12-25",
+          local_tokens: 0,
+          cloud_cached_tokens: 0,
+          cloud_uncached_tokens: 0,
+          output_tokens: 0,
+          runs: 0,
+          compactions: 0,
+          failures: 0,
+        },
+      ]);
+
+      // 1. Dated row with omitted tokens/cost renders honest "—" (unavailable).
+      const missingRuntime = createTestTeamHubRuntime();
+      missingRuntime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/usage-summary",
+        () =>
+          makeRichSummary({
+            activity_heatmap: [
+              { date: todayUtc, runs: 1, level: 0 },
+            ] as unknown as TeamHubTenantUsageSummary["activity_heatmap"],
+            daily: [
+              { date: todayUtc },
+            ] as unknown as TeamHubTenantUsageSummary["daily"],
+          }),
+      );
+      writeSidebarQuotaBadgeMode("today_tokens");
+      const missingQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const missingView = render(
+        <QueryClientProvider client={missingQueryClient}>
+          <TeamHubRuntimeProvider runtime={missingRuntime}>
+            <MemoryRouter>
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        const tail = screen.getByTestId("sidebar-quota-tail");
+        expect(tail).toHaveAttribute("data-state", "unavailable");
+        expect(tail).toHaveTextContent("—");
+      });
+      missingView.unmount();
+
+      // 2. Genuine zero row renders "0" (ready).
+      const zeroRuntime = createTestTeamHubRuntime();
+      zeroRuntime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+        makeRichSummary({
+          activity_heatmap: [
+            {
+              date: todayUtc,
+              tokens: 0,
+              runs: 0,
+              estimated_cost_usd: 0,
+              level: 0,
+            },
+          ],
+        }),
+      );
+      writeSidebarQuotaBadgeMode("today_tokens");
+      const zeroQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={zeroQueryClient}>
+          <TeamHubRuntimeProvider runtime={zeroRuntime}>
+            <MemoryRouter>
+              <SidebarQuotaTail tenantId="tenant-1" />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+      await waitFor(() => {
+        const tail = screen.getByTestId("sidebar-quota-tail");
+        expect(tail).toHaveAttribute("data-state", "ready");
+        expect(tail).toHaveTextContent("0");
+      });
+    });
+
+    it("refreshes UTC day immediately when switching from tightest_plan_limit into today_tokens after UTC midnight", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date("2026-12-28T23:59:50.000Z"));
+        const runtime = createTestTeamHubRuntime();
+        runtime.server.on(
+          "GET",
+          "/v0/tenants/{tenantId}/local-computers",
+          () => ({ items: [] }),
+        );
+        runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", () =>
+          makeRichSummary({
+            activity_heatmap: [
+              {
+                date: "2026-12-28",
+                tokens: 11_000,
+                runs: 2,
+                estimated_cost_usd: 0.4,
+                level: 2,
+              },
+              {
+                date: "2026-12-29",
+                tokens: 42_000,
+                runs: 5,
+                estimated_cost_usd: 1.2,
+                level: 4,
+              },
+            ],
+          }),
+        );
+
+        writeSidebarQuotaBadgeMode("tightest_plan_limit");
+        const queryClient = new QueryClient({
+          defaultOptions: { queries: { retry: false } },
+        });
+        render(
+          <QueryClientProvider client={queryClient}>
+            <TeamHubRuntimeProvider runtime={runtime}>
+              <MemoryRouter>
+                <SidebarQuotaTail tenantId="tenant-1" />
+              </MemoryRouter>
+            </TeamHubRuntimeProvider>
+          </QueryClientProvider>,
+        );
+
+        // Advance clock across UTC midnight while in tightest_plan_limit mode.
+        await act(async () => {
+          vi.advanceTimersByTime(6 * 60 * 1000);
+        });
+        expect(new Date().toISOString().slice(0, 10)).toBe("2026-12-29");
+
+        // Switch into today_tokens: must immediately pick 2026-12-29 (42K), NOT 2026-12-28 (11K).
+        await act(async () => {
+          writeSidebarQuotaBadgeMode("today_tokens");
+          await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(screen.getByTestId("sidebar-quota-tail")).toHaveAttribute(
+          "data-state",
+          "ready",
+        );
+        expect(screen.getByTestId("sidebar-quota-tail")).toHaveTextContent(
+          "42K",
+        );
       } finally {
         vi.useRealTimers();
       }

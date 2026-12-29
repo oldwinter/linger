@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
@@ -16,8 +16,8 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
-  normalizeActivityHeatmap,
-  normalizeDailyBuckets,
+  normalizeActivityHeatmapMetrics,
+  normalizeDailyBucketMetrics,
 } from "../usage-telemetry-normalize";
 import {
   msUntilNextUtcMidnight,
@@ -53,25 +53,34 @@ export function extractTodayUsageMetrics(
   todayKey = todayUtcKey(),
 ): { readonly tokens: number | null; readonly costUsd: number | null } {
   if (!summary) return { tokens: null, costUsd: null };
-  const heatmap = normalizeActivityHeatmap(summary.activity_heatmap);
+  const daily = normalizeDailyBucketMetrics(summary.daily);
+  const dailyToday = daily.find((day) => day.date === todayKey);
+  const dailyTodayTokens =
+    dailyToday &&
+    dailyToday.local_tokens !== null &&
+    dailyToday.cloud_cached_tokens !== null &&
+    dailyToday.cloud_uncached_tokens !== null &&
+    dailyToday.output_tokens !== null
+      ? dailyToday.local_tokens +
+        dailyToday.cloud_cached_tokens +
+        dailyToday.cloud_uncached_tokens +
+        dailyToday.output_tokens
+      : null;
+
+  const heatmap = normalizeActivityHeatmapMetrics(summary.activity_heatmap);
   const heatToday = heatmap.find((day) => day.date === todayKey);
   if (heatToday) {
     return {
-      tokens: heatToday.tokens,
+      tokens: heatToday.tokens ?? dailyTodayTokens,
       costUsd: heatToday.estimated_cost_usd,
     };
   }
-  const daily = normalizeDailyBuckets(summary.daily);
-  const dailyToday = daily.find((day) => day.date === todayKey);
   if (dailyToday) {
     // Legacy servers return daily token buckets without per-day USD cost:
-    // surface real token counts while leaving today's cost honestly unavailable.
+    // surface real token counts (when present) while leaving today's cost
+    // honestly unavailable.
     return {
-      tokens:
-        dailyToday.local_tokens +
-        dailyToday.cloud_cached_tokens +
-        dailyToday.cloud_uncached_tokens +
-        dailyToday.output_tokens,
+      tokens: dailyTodayTokens,
       costUsd: null,
     };
   }
@@ -128,49 +137,59 @@ function EnabledSidebarQuotaTail({
   const queryClient = useQueryClient();
   const needsUsageSummary = mode === "today_tokens" || mode === "today_cost";
   const needsPlanLimit = mode === "tightest_plan_limit";
-  const [todayKey, setTodayKey] = useState(() => todayUtcKey());
+  const [utcDayKey, setUtcDayKey] = useState(() => todayUtcKey());
+  // Re-evaluate the current UTC day on render so switching into today-based
+  // modes after UTC midnight immediately reads the new day rather than
+  // retaining yesterday until the next midnight timer fires.
+  const liveUtcDayKey = todayUtcKey();
+  const effectiveTodayKey =
+    liveUtcDayKey !== utcDayKey ? liveUtcDayKey : utcDayKey;
+  const lastActiveDayRef = useRef(effectiveTodayKey);
 
-  // Live invalidation on Agent run completion / status changes and automatic
-  // UTC midnight rollover so today's sidebar totals never freeze across runs
-  // or day boundaries.
+  // Single-shot UTC midnight rollover timer keyed by effectiveTodayKey so each
+  // day boundary cleanly reschedules and tears down via direct clearTimeout.
   useEffect(() => {
     if (!needsUsageSummary) return;
+    if (lastActiveDayRef.current !== effectiveTodayKey) {
+      lastActiveDayRef.current = effectiveTodayKey;
+      void queryClient.invalidateQueries({
+        queryKey: tenantUsageSummaryQueryPrefix(tenantId),
+      });
+    }
+    const timerId = window.setTimeout(() => {
+      const nextDay = todayUtcKey();
+      lastActiveDayRef.current = nextDay;
+      setUtcDayKey(nextDay);
+      void queryClient.invalidateQueries({
+        queryKey: tenantUsageSummaryQueryPrefix(tenantId),
+      });
+    }, msUntilNextUtcMidnight());
 
-    let rolloverTimer: ReturnType<typeof setTimeout> | undefined;
-    const scheduleRollover = () => {
-      rolloverTimer = setTimeout(() => {
-        setTodayKey(todayUtcKey());
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [effectiveTodayKey, needsUsageSummary, queryClient, tenantId]);
+
+  // Live invalidation on Agent run completion / status changes.
+  useEffect(() => {
+    if (!needsUsageSummary || typeof events?.subscribeSignals !== "function") {
+      return;
+    }
+    return events.subscribeSignals((signal) => {
+      const matchesRunChange =
+        signal.type === "stream.resync" ||
+        (signal.type === "room.event" &&
+          signal.event.tenant_id === tenantId &&
+          signal.event.event_type === "agent_run.status_changed") ||
+        (signal.type === "resource.invalidated" &&
+          signal.hint.tenant_id === tenantId &&
+          signal.hint.resource === "room-run-status");
+      if (matchesRunChange) {
         void queryClient.invalidateQueries({
           queryKey: tenantUsageSummaryQueryPrefix(tenantId),
         });
-        scheduleRollover();
-      }, msUntilNextUtcMidnight());
-    };
-    scheduleRollover();
-
-    const unsubscribe =
-      typeof events?.subscribeSignals === "function"
-        ? events.subscribeSignals((signal) => {
-            const matchesRunChange =
-              signal.type === "stream.resync" ||
-              (signal.type === "room.event" &&
-                signal.event.tenant_id === tenantId &&
-                signal.event.event_type === "agent_run.status_changed") ||
-              (signal.type === "resource.invalidated" &&
-                signal.hint.tenant_id === tenantId &&
-                signal.hint.resource === "room-run-status");
-            if (matchesRunChange) {
-              void queryClient.invalidateQueries({
-                queryKey: tenantUsageSummaryQueryPrefix(tenantId),
-              });
-            }
-          })
-        : undefined;
-
-    return () => {
-      if (rolloverTimer !== undefined) clearTimeout(rolloverTimer);
-      unsubscribe?.();
-    };
+      }
+    });
   }, [events, needsUsageSummary, queryClient, tenantId]);
 
   const usageQuery = useQuery({
@@ -220,7 +239,7 @@ function EnabledSidebarQuotaTail({
 
     const today = usageQuery.isError
       ? { tokens: null, costUsd: null }
-      : extractTodayUsageMetrics(usageQuery.data, todayKey);
+      : extractTodayUsageMetrics(usageQuery.data, effectiveTodayKey);
     const metricValue = mode === "today_tokens" ? today.tokens : today.costUsd;
 
     if (metricValue === null) {

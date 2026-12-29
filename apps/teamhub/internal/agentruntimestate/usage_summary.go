@@ -327,10 +327,8 @@ func BuildTenantUsageSummaryFromBuckets(input TenantUsageBucketSummaryInput) htt
 		if modelName == "" {
 			modelName = "unknown"
 		}
-		isLocal := b.LocalTokens > 0 && b.CloudTokens == 0
-		if b.LocalTokens == 0 && b.CloudTokens == 0 {
-			isLocal = isUsageEntryLocal(providerName, modelName, b.RuntimeType, b.RuntimeModel)
-		}
+		isLocal := (b.LocalTokens > 0 && b.CloudTokens == 0) ||
+			isUsageEntryLocal(providerName, modelName, b.RuntimeType, b.RuntimeModel)
 
 		var cloudCost, cloudCachedCost, cloudUncachedCost, localSaving float64
 		var pricingMatch CloudPricingMatch
@@ -531,7 +529,8 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 			continue
 		}
 
-		if inHeatmapWindow {
+		completedRun := isCompletedUsageRunStatus(run.Status)
+		if inHeatmapWindow && completedRun {
 			heatmap[heatmapIdx].Runs++
 		}
 
@@ -575,7 +574,9 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 			continue
 		}
 
-		kpi.TotalRuns++
+		if completedRun {
+			kpi.TotalRuns++
+		}
 		switch run.Status {
 		case "succeeded":
 			kpi.SucceededRuns++
@@ -586,7 +587,7 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 		}
 
 		dayIdx, inDailyWindow := dailyIndex[runDayKey]
-		if inDailyWindow {
+		if inDailyWindow && completedRun {
 			daily[dayIdx].Runs++
 			if run.Status == "failed" {
 				daily[dayIdx].Failures++
@@ -605,6 +606,13 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 
 		durationMs := runRowDurationMs(run)
 
+		if !completedRun && len(byOp) == 0 {
+			if len(recentRuns) < maxTenantUsageRecentRuns {
+				recentRuns = append(recentRuns, toRecentRun(run, runTS, durationMs, 0, 0, failureCode))
+			}
+			continue
+		}
+
 		agentKey := run.AgentActorID
 		agentAcc, ok := agentAccs[agentKey]
 		if !ok {
@@ -614,7 +622,9 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 			}
 			agentAccs[agentKey] = agentAcc
 		}
-		agentAcc.runs++
+		if completedRun {
+			agentAcc.runs++
+		}
 		if run.Status == "failed" {
 			agentAcc.failedRuns++
 		}
@@ -745,9 +755,11 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 				modelAcc.cloudUncachedCostUSD += cloudUncachedCost
 				modelAcc.localSavingsUSD += localSaving
 				modelAcc.pricingEstimated = modelAcc.pricingEstimated || pricingEstimated
-				if _, counted := seenModelsInRun[modelKey]; !counted {
-					seenModelsInRun[modelKey] = struct{}{}
-					modelAcc.runs++
+				if completedRun {
+					if _, counted := seenModelsInRun[modelKey]; !counted {
+						seenModelsInRun[modelKey] = struct{}{}
+						modelAcc.runs++
+					}
 				}
 			}
 		}
@@ -964,6 +976,15 @@ func finalizeTenantUsageSummary(
 		summary.RecentRuns = &recentRuns
 	}
 	return summary
+}
+
+func isCompletedUsageRunStatus(status string) bool {
+	switch status {
+	case "succeeded", "failed", "canceled":
+		return true
+	default:
+		return false
+	}
 }
 
 func isUsageEntryLocal(provider, model, runtimeType, runtimeModel string) bool {

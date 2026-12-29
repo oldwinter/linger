@@ -514,4 +514,179 @@ func TestBuildTenantUsageSummaryFallback371DayHeatmapAndRangeIsolation(t *testin
 	}
 }
 
+func TestBuildTenantUsageSummaryExcludesQueuedAndRunningFromCompletedCounts(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	todayKey := now.Format("2006-01-02")
+	makeUsage := func(inTok, outTok int64) []byte {
+		raw, err := json.Marshal(map[string][]RunUsage{
+			"op_1": {
+				{
+					Model:          "claude-sonnet-4-5",
+					Provider:       "anthropic",
+					RunTokenCounts: RunTokenCounts{Input: inTok, Output: outTok},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	summary := BuildTenantUsageSummary(TenantUsageSummaryInput{
+		TenantID: "ten_inflight",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Runs: []TenantUsageRunRow{
+			{
+				RunID:            "run_ok",
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Coder",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "succeeded",
+				Usage:            makeUsage(1_000, 500),
+				CreatedAt:        pgtype.Timestamptz{Time: now.Add(-10 * time.Minute), Valid: true},
+				FinishedAt:       pgtype.Timestamptz{Time: now.Add(-9 * time.Minute), Valid: true},
+			},
+			{
+				RunID:            "run_running",
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Coder",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "running",
+				Usage:            makeUsage(200, 100),
+				CreatedAt:        pgtype.Timestamptz{Time: now.Add(-2 * time.Minute), Valid: true},
+			},
+			{
+				RunID:            "run_queued",
+				AgentActorID:     "agent_2",
+				AgentDisplayName: "QueuedOnly",
+				RuntimeType:      "claude",
+				RuntimeModel:     "claude-sonnet-4-5",
+				Status:           "queued",
+				Usage:            []byte(`{}`),
+				CreatedAt:        pgtype.Timestamptz{Time: now.Add(-1 * time.Minute), Valid: true},
+			},
+		},
+	})
+
+	if summary.Kpi.TotalRuns != 1 || summary.Kpi.SucceededRuns != 1 {
+		t.Fatalf("Kpi runs must exclude queued/running: got %+v", summary.Kpi)
+	}
+	if len(summary.ByAgent) != 1 || summary.ByAgent[0].AgentActorId != "agent_1" || summary.ByAgent[0].Runs != 1 {
+		t.Fatalf("ByAgent runs must exclude queued/running: got %+v", summary.ByAgent)
+	}
+	if len(summary.ByModel) != 1 || summary.ByModel[0].Runs != 1 {
+		t.Fatalf("ByModel runs must exclude queued/running: got %+v", summary.ByModel)
+	}
+	var todayDailyRuns, todayHeatmapRuns int64
+	for _, b := range summary.Daily {
+		if b.Date == todayKey {
+			todayDailyRuns = b.Runs
+		}
+	}
+	for _, h := range *summary.ActivityHeatmap {
+		if h.Date == todayKey {
+			todayHeatmapRuns = h.Runs
+		}
+	}
+	if todayDailyRuns != 1 || todayHeatmapRuns != 1 {
+		t.Fatalf("daily/heatmap completed runs must exclude queued/running: daily=%d heatmap=%d", todayDailyRuns, todayHeatmapRuns)
+	}
+	if summary.RecentRuns == nil || len(*summary.RecentRuns) != 3 {
+		t.Fatalf("RecentRuns should still surface active runs, got %v", summary.RecentRuns)
+	}
+}
+
+func TestBuildTenantUsageSummaryFromBucketsLocalExtgwMagpieParity(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	day120Ago := StartOfUTCDay(now).AddDate(0, 0, -120)
+	dayToday := StartOfUTCDay(now)
+
+	summary := BuildTenantUsageSummaryFromBuckets(TenantUsageBucketSummaryInput{
+		TenantID: "ten_magpie_local",
+		Range:    httpapi.TenantUsageSummaryRange7d,
+		Now:      now,
+		Buckets: []TenantUsageBucketRow{
+			{
+				BucketDay:    pgtype.Date{Time: dayToday, Valid: true},
+				AgentActorID: "agent_local",
+				Provider:     "extgw-magpie",
+				Model:        "extgw-magpie/omlx/qwen3-32b",
+				RuntimeType:  "pi",
+				RuntimeModel: "extgw-magpie/omlx/qwen3-32b",
+				InputTokens:  100_000,
+				OutputTokens: 20_000,
+				// Even if a pre-existing bucket row recorded tokens under CloudTokens,
+				// extgw-magpie/omlx/* must be classified locally with $0 cloud cost.
+				CloudTokens:    120_000,
+				RunCount:       2,
+				SucceededCount: 2,
+			},
+			{
+				BucketDay:      pgtype.Date{Time: day120Ago, Valid: true},
+				AgentActorID:   "agent_local",
+				Provider:       "extgw-magpie",
+				Model:          "extgw-magpie/ollama/llama3",
+				RuntimeType:    "pi",
+				RuntimeModel:   "extgw-magpie/ollama/llama3",
+				InputTokens:    50_000,
+				OutputTokens:   10_000,
+				LocalTokens:    60_000,
+				RunCount:       1,
+				SucceededCount: 1,
+			},
+			{
+				BucketDay:      pgtype.Date{Time: dayToday, Valid: true},
+				AgentActorID:   "agent_cloud",
+				Provider:       "extgw-magpie",
+				Model:          "extgw-magpie/claude-sonnet-4-6",
+				RuntimeType:    "pi",
+				RuntimeModel:   "extgw-magpie/claude-sonnet-4-6",
+				InputTokens:    100_000,
+				OutputTokens:   10_000,
+				CloudTokens:    110_000,
+				RunCount:       1,
+				SucceededCount: 1,
+			},
+		},
+	})
+
+	if summary.Kpi.LocalTokens != 120_000 || summary.Kpi.CloudTokens != 110_000 {
+		t.Fatalf("expected extgw-magpie/omlx local=120000 and extgw-magpie/claude cloud=110000, got %+v", summary.Kpi)
+	}
+	var foundOmlx, foundClaude bool
+	for _, m := range summary.ByModel {
+		switch m.Model {
+		case "extgw-magpie/omlx/qwen3-32b":
+			foundOmlx = true
+			if !m.IsLocal || m.EstimatedCloudCostUsd != 0 {
+				t.Fatalf("extgw-magpie/omlx must be local with $0 cloud cost, got %+v", m)
+			}
+		case "extgw-magpie/claude-sonnet-4-6":
+			foundClaude = true
+			if m.IsLocal || m.EstimatedCloudCostUsd <= 0 {
+				t.Fatalf("extgw-magpie/claude-sonnet-4-6 must stay cloud with positive cost, got %+v", m)
+			}
+		}
+	}
+	if !foundOmlx || !foundClaude {
+		t.Fatalf("expected both omlx and claude models in ByModel, got %+v", summary.ByModel)
+	}
+	want120Key := day120Ago.Format("2006-01-02")
+	for _, cell := range *summary.ActivityHeatmap {
+		if cell.Date == want120Key {
+			if cell.Tokens != 60_000 || cell.EstimatedCostUsd != 0 {
+				t.Fatalf("120d-ago extgw-magpie/ollama cell must have $0 cloud cost, got %+v", cell)
+			}
+		}
+	}
+}
+
 func int64Ptr(v int64) *int64 { return &v }

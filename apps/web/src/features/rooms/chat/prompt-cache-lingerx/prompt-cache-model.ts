@@ -247,11 +247,11 @@ export function resolvePromptCacheStateFromEntry(
   if (!expiresAtIso) return null;
   const expiresAtMs = Date.parse(expiresAtIso);
   if (!Number.isFinite(expiresAtMs)) return null;
+  const rawPromptCacheTokens = entry.prompt_cache_tokens;
   const tokens =
-    typeof entry.prompt_cache_tokens === "number" &&
-    Number.isFinite(entry.prompt_cache_tokens) &&
-    entry.prompt_cache_tokens > 0
-      ? Math.round(entry.prompt_cache_tokens)
+    typeof rawPromptCacheTokens === "number" &&
+    Number.isFinite(rawPromptCacheTokens)
+      ? Math.max(0, Math.round(rawPromptCacheTokens))
       : Math.max(0, entry.last_usage?.cache_read ?? 0) +
         Math.max(0, entry.last_usage?.cache_write ?? 0);
   if (tokens <= 0) return null;
@@ -305,6 +305,15 @@ export function resolveLivePromptCacheFields(
   if (cachedTokens <= 0) {
     return CLEARED_PROMPT_CACHE_FIELDS;
   }
+  const rawLivePromptCacheTokens = liveUsage.prompt_cache_tokens;
+  const explicitPromptCacheTokens =
+    typeof rawLivePromptCacheTokens === "number" &&
+    Number.isFinite(rawLivePromptCacheTokens)
+      ? Math.max(0, Math.round(rawLivePromptCacheTokens))
+      : undefined;
+  if (explicitPromptCacheTokens === 0) {
+    return CLEARED_PROMPT_CACHE_FIELDS;
+  }
   if (
     typeof liveUsage.prompt_cache_expires_at === "string" &&
     liveUsage.prompt_cache_expires_at.trim().length > 0 &&
@@ -315,11 +324,7 @@ export function resolveLivePromptCacheFields(
     return {
       prompt_cache_expires_at: liveUsage.prompt_cache_expires_at.trim(),
       prompt_cache_estimated: liveUsage.prompt_cache_estimated === true,
-      prompt_cache_tokens:
-        typeof liveUsage.prompt_cache_tokens === "number" &&
-        liveUsage.prompt_cache_tokens > 0
-          ? liveUsage.prompt_cache_tokens
-          : cachedTokens,
+      prompt_cache_tokens: explicitPromptCacheTokens ?? cachedTokens,
       prompt_cache_ttl_seconds: liveUsage.prompt_cache_ttl_seconds,
     };
   }

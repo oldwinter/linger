@@ -308,4 +308,106 @@ func TestResolvePromptCacheTelemetryRejectsMismatchedModelOrStep(t *testing.T) {
 			t.Fatalf("expected matching exact 1h telemetry, got %+v", gotMatch)
 		}
 	})
+
+	t.Run("Routine model override omits prompt cache under configured active model even without live event", func(t *testing.T) {
+		now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+		opusRunUsage, err := json.Marshal(map[string][]RunUsage{
+			"op_1": {
+				{
+					Model:          "claude-opus-4-6",
+					Provider:       "anthropic",
+					RunTokenCounts: RunTokenCounts{Input: 1000, CacheRead: 40000, CacheWrite: 4000, Output: 500},
+					Last:           &RunTokenCounts{Input: 1000, CacheRead: 40000, CacheWrite: 4000, Output: 500},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// No persisted usage.updated event: Agent is configured for Sonnet,
+		// Routine ran on Opus -> must NOT surface Opus cache under Sonnet.
+		gotNoLive := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID: "actor_claude",
+			RuntimeType:  "claude",
+			RuntimeModel: "claude-sonnet-4-5",
+			HasContext:   true,
+			HasSession:   true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_routine_opus",
+				Status:     "succeeded",
+				Usage:      opusRunUsage,
+				CreatedAt:  pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+			}},
+		})
+		if gotNoLive.Model == nil || *gotNoLive.Model != "claude-sonnet-4-5" {
+			t.Fatalf("expected active configured model claude-sonnet-4-5, got %v", gotNoLive.Model)
+		}
+		if gotNoLive.PromptCacheExpiresAt != nil || gotNoLive.PromptCacheTtlSeconds != nil || gotNoLive.PromptCacheTokens != nil {
+			t.Fatalf("expected nil prompt cache when Routine overrode configured model without live event, got expires=%v ttl=%v tokens=%v",
+				gotNoLive.PromptCacheExpiresAt, gotNoLive.PromptCacheTtlSeconds, gotNoLive.PromptCacheTokens)
+		}
+
+		// Even with persisted usage.updated matching Opus, must NOT circularly
+		// pass against Opus and attach under Sonnet.
+		opusPersisted := []byte(`{"type":"usage.updated","model":"claude-opus-4-6","last_usage":{"input":1000,"cache_read":40000,"cache_write":4000,"output":500},"prompt_cache_expires_at":"` + now.Add(time.Hour).Format(time.RFC3339) + `","prompt_cache_estimated":false,"prompt_cache_tokens":44000,"prompt_cache_ttl_seconds":3600}`)
+		gotWithLive := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+			AgentActorID: "actor_claude",
+			RuntimeType:  "claude",
+			RuntimeModel: "claude-sonnet-4-5",
+			HasContext:   true,
+			HasSession:   true,
+			Runs: []RoomContextRunUsageRow{{
+				RunID:      "run_routine_opus",
+				Status:     "succeeded",
+				Usage:      opusRunUsage,
+				CreatedAt:  pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+				FinishedAt: pgtype.Timestamptz{Time: now, Valid: true},
+			}},
+			UsageUpdatedByRunID: map[string][]byte{"run_routine_opus": opusPersisted},
+		})
+		if gotWithLive.PromptCacheExpiresAt != nil || gotWithLive.PromptCacheTtlSeconds != nil || gotWithLive.PromptCacheTokens != nil {
+			t.Fatalf("expected nil prompt cache when Routine persisted Opus event mismatches configured Sonnet model, got expires=%v ttl=%v tokens=%v",
+				gotWithLive.PromptCacheExpiresAt, gotWithLive.PromptCacheTtlSeconds, gotWithLive.PromptCacheTokens)
+		}
+	})
+
+	t.Run("explicit zero prompt_cache_tokens is honored instead of substituting positive fallback", func(t *testing.T) {
+		explicitZeroWithExpiry := []byte(`{"type":"usage.updated","model":"claude-sonnet-4-5","last_usage":{"input":1000,"cache_read":20000,"cache_write":4000,"output":500},"prompt_cache_expires_at":"` + expires + `","prompt_cache_estimated":false,"prompt_cache_tokens":0,"prompt_cache_ttl_seconds":3600}`)
+		if got := ResolvePromptCacheTelemetry(PromptCacheTelemetryInput{
+			Availability:          httpapi.RoomContextTelemetryAvailabilityExact,
+			Provider:              "anthropic",
+			RuntimeType:           "claude",
+			Model:                 "claude-sonnet-4-5",
+			InputTokens:           1000,
+			OutputTokens:          500,
+			HasSelectedStepTokens: true,
+			CacheReadTokens:       20000,
+			CacheWriteTokens:      4000,
+			LastTurnAt:            turnTime,
+			HasLastTurnTime:       true,
+			PersistedUsageUpdated: explicitZeroWithExpiry,
+		}); got != nil {
+			t.Fatalf("expected nil when prompt_cache_tokens is explicitly 0, got %+v", got)
+		}
+
+		omittedTokensWithExpiry := []byte(`{"type":"usage.updated","model":"claude-sonnet-4-5","last_usage":{"input":1000,"cache_read":20000,"cache_write":4000,"output":500},"prompt_cache_expires_at":"` + expires + `","prompt_cache_estimated":false,"prompt_cache_ttl_seconds":3600}`)
+		gotOmitted := ResolvePromptCacheTelemetry(PromptCacheTelemetryInput{
+			Availability:          httpapi.RoomContextTelemetryAvailabilityExact,
+			Provider:              "anthropic",
+			RuntimeType:           "claude",
+			Model:                 "claude-sonnet-4-5",
+			InputTokens:           1000,
+			OutputTokens:          500,
+			HasSelectedStepTokens: true,
+			CacheReadTokens:       20000,
+			CacheWriteTokens:      4000,
+			LastTurnAt:            turnTime,
+			HasLastTurnTime:       true,
+			PersistedUsageUpdated: omittedTokensWithExpiry,
+		})
+		if gotOmitted == nil || gotOmitted.Tokens != 24000 || gotOmitted.TTLSeconds != 3600 {
+			t.Fatalf("expected omitted prompt_cache_tokens to fall back to 24000, got %+v", gotOmitted)
+		}
+	})
 }

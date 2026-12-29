@@ -3064,12 +3064,73 @@ runs_without_usage AS (
            0::bigint AS compaction_count,
            1::bigint AS entry_rank
     FROM scoped_runs r
-    WHERE NOT EXISTS (SELECT 1 FROM expanded_usage eu WHERE eu.run_id = r.run_id)
+    WHERE r.status IN ('succeeded', 'failed', 'canceled')
+      AND NOT EXISTS (SELECT 1 FROM expanded_usage eu WHERE eu.run_id = r.run_id)
 ),
 combined AS (
     SELECT * FROM expanded_usage
     UNION ALL
     SELECT * FROM runs_without_usage
+),
+classified_flags AS (
+    SELECT *,
+           (
+               btrim(lower(model)) IN ('pi-default', 'localmodels/localmodels-agent')
+               OR btrim(lower(model)) LIKE 'localmodels-lib-%'
+               OR btrim(lower(model)) LIKE 'localmodels-library/%'
+               OR btrim(lower(model)) LIKE 'local-llama/%'
+               OR btrim(lower(model)) LIKE 'omlx/%'
+               OR btrim(lower(model)) LIKE 'omlx-%'
+               OR btrim(lower(model)) LIKE 'o-mlx/%'
+               OR btrim(lower(model)) LIKE 'o-mlx-%'
+               OR btrim(lower(model)) LIKE 'mlx/%'
+               OR btrim(lower(model)) LIKE 'mlx-%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/o-mlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx-server/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/omlx-serve/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx-lm/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/mlx-serve/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/ollama/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/lmstudio/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/lm-studio/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/local-llama/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/llama.cpp/%'
+               OR btrim(lower(model)) LIKE 'extgw-magpie/llamacpp/%'
+               OR (
+                   (
+                       btrim(lower(provider)) = 'pi'
+                       OR (btrim(lower(runtime_type)) = 'pi' AND btrim(lower(provider)) = 'unknown')
+                   )
+                   AND (
+                       btrim(lower(runtime_model)) IN ('pi-default', 'localmodels/localmodels-agent')
+                       OR btrim(lower(runtime_model)) LIKE 'localmodels-lib-%'
+                       OR btrim(lower(runtime_model)) LIKE 'localmodels-library/%'
+                       OR btrim(lower(runtime_model)) LIKE 'local-llama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'omlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'omlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'o-mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'o-mlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'mlx-%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/o-mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx-server/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/omlx-serve/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx-lm/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/mlx-serve/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/ollama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/lmstudio/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/lm-studio/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/local-llama/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/llama.cpp/%'
+                       OR btrim(lower(runtime_model)) LIKE 'extgw-magpie/llamacpp/%'
+                   )
+               )
+           ) AS is_local
+    FROM combined
 ),
 classified AS (
     SELECT bucket_day,
@@ -3087,61 +3148,19 @@ classified AS (
            output_tokens,
            reasoning_tokens,
            CASE
-               WHEN lower(model) IN ('pi-default', 'localmodels/localmodels-agent')
-                 OR lower(model) LIKE 'localmodels-lib-%'
-                 OR lower(model) LIKE 'localmodels-library/%'
-                 OR lower(model) LIKE 'local-llama/%'
-                 OR lower(model) LIKE 'omlx/%'
-                 OR lower(model) LIKE 'omlx-%'
-                 OR lower(model) LIKE 'o-mlx/%'
-                 OR lower(model) LIKE 'o-mlx-%'
-                 OR lower(model) LIKE 'mlx/%'
-                 OR lower(model) LIKE 'mlx-%'
-                 OR (
-                     lower(provider) IN ('pi', 'unknown')
-                     AND lower(runtime_type) = 'pi'
-                     AND (
-                         lower(runtime_model) IN ('pi-default', 'localmodels/localmodels-agent')
-                         OR lower(runtime_model) LIKE 'localmodels-lib-%'
-                         OR lower(runtime_model) LIKE 'localmodels-library/%'
-                         OR lower(runtime_model) LIKE 'omlx/%'
-                         OR lower(runtime_model) LIKE 'mlx/%'
-                     )
-                 )
-               THEN (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
+               WHEN is_local THEN (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
                ELSE 0::bigint
            END AS local_tokens,
            CASE
-               WHEN lower(model) IN ('pi-default', 'localmodels/localmodels-agent')
-                 OR lower(model) LIKE 'localmodels-lib-%'
-                 OR lower(model) LIKE 'localmodels-library/%'
-                 OR lower(model) LIKE 'local-llama/%'
-                 OR lower(model) LIKE 'omlx/%'
-                 OR lower(model) LIKE 'omlx-%'
-                 OR lower(model) LIKE 'o-mlx/%'
-                 OR lower(model) LIKE 'o-mlx-%'
-                 OR lower(model) LIKE 'mlx/%'
-                 OR lower(model) LIKE 'mlx-%'
-                 OR (
-                     lower(provider) IN ('pi', 'unknown')
-                     AND lower(runtime_type) = 'pi'
-                     AND (
-                         lower(runtime_model) IN ('pi-default', 'localmodels/localmodels-agent')
-                         OR lower(runtime_model) LIKE 'localmodels-lib-%'
-                         OR lower(runtime_model) LIKE 'localmodels-library/%'
-                         OR lower(runtime_model) LIKE 'omlx/%'
-                         OR lower(runtime_model) LIKE 'mlx/%'
-                     )
-                 )
-               THEN 0::bigint
+               WHEN is_local THEN 0::bigint
                ELSE (input_tokens + cache_read_tokens + cache_write_tokens + output_tokens)
            END AS cloud_tokens,
-           CASE WHEN entry_rank = 1 THEN 1::bigint ELSE 0::bigint END AS run_count,
+           CASE WHEN entry_rank = 1 AND status IN ('succeeded', 'failed', 'canceled') THEN 1::bigint ELSE 0::bigint END AS run_count,
            CASE WHEN entry_rank = 1 AND status = 'succeeded' THEN 1::bigint ELSE 0::bigint END AS succeeded_count,
            CASE WHEN entry_rank = 1 AND status = 'failed' THEN 1::bigint ELSE 0::bigint END AS failed_count,
            CASE WHEN entry_rank = 1 AND status = 'canceled' THEN 1::bigint ELSE 0::bigint END AS canceled_count,
            compaction_count
-    FROM combined
+    FROM classified_flags
 )
 SELECT bucket_day::date AS bucket_day,
        agent_actor_id,

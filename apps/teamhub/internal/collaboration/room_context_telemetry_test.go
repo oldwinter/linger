@@ -31,6 +31,7 @@ type roomContextTelemetryFakeDB struct {
 	tenantUsageRows              [][]any
 	lastBucketArgs               []any
 	lastSupplementalBucketArgs   []any
+	lastSupplementalBucketSQL    string
 	lastUsageArgs                []any
 	queryCount                   int
 	queriedKeys                  []string
@@ -103,6 +104,7 @@ func (db *roomContextTelemetryFakeDB) Query(_ context.Context, sql string, args 
 		return &threadBatchRows{values: db.tenantBucketRows}, nil
 	case strings.Contains(sql, "-- name: ListTenantUsageDailyBucketsFromRunsForAccount "):
 		db.lastSupplementalBucketArgs = append([]any(nil), args...)
+		db.lastSupplementalBucketSQL = sql
 		return &threadBatchRows{values: db.tenantSupplementalBucketRows}, nil
 	case strings.Contains(sql, "-- name: ListTenantUsageRecentRunsForAccount "):
 		return &threadBatchRows{values: db.tenantRecentRows}, nil
@@ -874,5 +876,181 @@ func TestTenantUsageSummaryOver5000RunsSwitchesToUncappedSQLRollup(t *testing.T)
 	}
 	if !found250 {
 		t.Fatalf("250d-ago day %s was truncated into a blank cell", key250)
+	}
+}
+
+func TestTenantUsageSummaryLocalExtgwMagpieOnBackfillAnd5000Cap(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	dayRecent := today.AddDate(0, 0, -5)
+	dayOld150 := today.AddDate(0, 0, -150)
+
+	// 1. >90-day supplemental backfill path with extgw-magpie/omlx and extgw-magpie/ollama.
+	dbBackfill := &roomContextTelemetryFakeDB{
+		tenantBucketRows: [][]any{
+			{
+				pgtype.Date{Time: dayRecent, Valid: true},
+				"actor_local",
+				"Local Agent",
+				"room_1",
+				"chat",
+				"extgw-magpie",
+				"extgw-magpie/omlx/qwen3-32b",
+				"pi",
+				"extgw-magpie/omlx/qwen3-32b",
+				int64(80_000),
+				int64(0),
+				int64(0),
+				int64(20_000),
+				int64(0),
+				int64(100_000),
+				int64(0),
+				int64(2),
+				int64(2),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+		tenantSupplementalBucketRows: [][]any{
+			{
+				pgtype.Date{Time: dayOld150, Valid: true},
+				"actor_local",
+				"Local Agent",
+				"room_1",
+				"chat",
+				"extgw-magpie",
+				"extgw-magpie/ollama/llama3",
+				"pi",
+				"extgw-magpie/ollama/llama3",
+				int64(60_000),
+				int64(0),
+				int64(0),
+				int64(15_000),
+				int64(0),
+				int64(75_000),
+				int64(0),
+				int64(1),
+				int64(1),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+	}
+	svcBackfill := &Service{queries: store.New(dbBackfill)}
+	gotBackfill, err := svcBackfill.TenantUsageSummary(t.Context(), "acc_owner", "tenant_local_backfill", httpapi.TenantUsageSummaryRange90d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary(backfill) error: %v", err)
+	}
+	if gotBackfill.Kpi.EstimatedCloudCostUsd != 0 || gotBackfill.Kpi.CloudTokens != 0 || gotBackfill.Kpi.LocalTokens != 100_000 {
+		t.Fatalf("expected $0 cloud cost and 100000 local tokens on extgw-magpie/omlx, got %+v", gotBackfill.Kpi)
+	}
+	key150 := dayOld150.Format("2006-01-02")
+	for _, cell := range *gotBackfill.ActivityHeatmap {
+		if cell.Date == key150 && (cell.Tokens != 75_000 || cell.EstimatedCostUsd != 0) {
+			t.Fatalf("150d-ago extgw-magpie/ollama cell = %+v, want 75000 tokens and $0 cloud cost", cell)
+		}
+	}
+
+	// Verify the SQL rollup query text actually classifies extgw-magpie local prefixes
+	// and excludes queued/running runs from completed run_count (parity with 00976).
+	if !strings.Contains(dbBackfill.lastSupplementalBucketSQL, "extgw-magpie/omlx/%") ||
+		!strings.Contains(dbBackfill.lastSupplementalBucketSQL, "extgw-magpie/ollama/%") ||
+		!strings.Contains(dbBackfill.lastSupplementalBucketSQL, "extgw-magpie/lmstudio/%") {
+		t.Fatalf("ListTenantUsageDailyBucketsFromRunsForAccount SQL missing extgw-magpie local prefixes")
+	}
+	if !strings.Contains(dbBackfill.lastSupplementalBucketSQL, "status IN ('succeeded', 'failed', 'canceled')") {
+		t.Fatalf("ListTenantUsageDailyBucketsFromRunsForAccount SQL must exclude queued/running from completed run counts")
+	}
+
+	// 2. >5000-row rollup path with extgw-magpie/omlx and extgw-magpie/ollama.
+	cappedRuns := make([][]any, tenantUsageRawRunsLimit)
+	for i := range cappedRuns {
+		cappedRuns[i] = []any{
+			fmt.Sprintf("run_local_%d", i),
+			"actor_local",
+			"Local Agent",
+			"room_1",
+			"pi",
+			"extgw-magpie/omlx/qwen3-32b",
+			"succeeded",
+			[]byte(`{"op_1":[{"model":"extgw-magpie/omlx/qwen3-32b","provider":"extgw-magpie","input":10,"output":5}]}`),
+			[]byte(`{}`),
+			pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			pgtype.Timestamptz{Time: now.Add(-time.Minute), Valid: true},
+			pgtype.Timestamptz{Time: now, Valid: true},
+			pgtype.Timestamptz{Time: now, Valid: true},
+		}
+	}
+	dbHeavy := &roomContextTelemetryFakeDB{
+		tenantUsageRows: cappedRuns,
+		tenantSupplementalBucketRows: [][]any{
+			{
+				pgtype.Date{Time: today, Valid: true},
+				"actor_local",
+				"Local Agent",
+				"room_1",
+				"chat",
+				"extgw-magpie",
+				"extgw-magpie/omlx/qwen3-32b",
+				"pi",
+				"extgw-magpie/omlx/qwen3-32b",
+				int64(40_000),
+				int64(0),
+				int64(0),
+				int64(10_000),
+				int64(0),
+				int64(50_000),
+				int64(0),
+				int64(5000),
+				int64(5000),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+			{
+				pgtype.Date{Time: dayOld150, Valid: true},
+				"actor_local",
+				"Local Agent",
+				"room_1",
+				"chat",
+				"extgw-magpie",
+				"extgw-magpie/ollama/llama3",
+				"pi",
+				"extgw-magpie/ollama/llama3",
+				int64(30_000),
+				int64(0),
+				int64(0),
+				int64(10_000),
+				int64(0),
+				int64(40_000),
+				int64(0),
+				int64(12),
+				int64(12),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+	}
+	svcHeavy := &Service{queries: store.New(dbHeavy)}
+	gotHeavy, err := svcHeavy.TenantUsageSummary(t.Context(), "acc_owner", "tenant_local_heavy", httpapi.TenantUsageSummaryRange7d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary(>5000 local) error: %v", err)
+	}
+	if gotHeavy.Kpi.EstimatedCloudCostUsd != 0 || gotHeavy.Kpi.CloudTokens != 0 || gotHeavy.Kpi.LocalTokens != 50_000 {
+		t.Fatalf("expected $0 cloud cost on >5000-row extgw-magpie/omlx rollup, got %+v", gotHeavy.Kpi)
+	}
+	for _, cell := range *gotHeavy.ActivityHeatmap {
+		if cell.Date == key150 && (cell.Tokens != 40_000 || cell.EstimatedCostUsd != 0) {
+			t.Fatalf("150d-ago >5000-row extgw-magpie/ollama cell = %+v, want 40000 tokens and $0 cloud cost", cell)
+		}
 	}
 }

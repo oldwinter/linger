@@ -9,7 +9,6 @@ import type {
 
 import {
   isPlainRecord,
-  normalizeActivityHeatmap,
   normalizeRecentRuns,
   normalizeTokenComposition,
   normalizeUsageKpi,
@@ -84,7 +83,7 @@ export function tenantUsageSummaryQueryOptions(
           ? raw.pricing_catalog_version
           : undefined;
       const activityHeatmap = Array.isArray(raw.activity_heatmap)
-        ? normalizeActivityHeatmap(raw.activity_heatmap)
+        ? (raw.activity_heatmap as TeamHubTenantUsageSummary["activity_heatmap"])
         : undefined;
       const tokenComposition = normalizeTokenComposition(raw.token_composition);
       return {

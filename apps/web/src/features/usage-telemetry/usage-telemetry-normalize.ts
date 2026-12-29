@@ -36,6 +36,12 @@ export function nonNegativeFinite(value: unknown): number {
     : 0;
 }
 
+export function nonNegativeFiniteOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
+
 export function clampPercentOrNaN(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return Number.NaN;
@@ -76,27 +82,55 @@ export function normalizeUsageKpi(raw: unknown): TeamHubTenantUsageKpiSummary {
   };
 }
 
-export function normalizeDailyBuckets(
+export interface NormalizedDailyBucketMetrics {
+  readonly date: string;
+  readonly local_tokens: number | null;
+  readonly cloud_cached_tokens: number | null;
+  readonly cloud_uncached_tokens: number | null;
+  readonly output_tokens: number | null;
+  readonly runs: number | null;
+  readonly compactions: number | null;
+  readonly failures: number | null;
+}
+
+export function normalizeDailyBucketMetrics(
   raw: unknown,
-): TeamHubTenantUsageDailyBucket[] {
+): NormalizedDailyBucketMetrics[] {
   if (!Array.isArray(raw)) return [];
-  const buckets: TeamHubTenantUsageDailyBucket[] = [];
+  const buckets: NormalizedDailyBucketMetrics[] = [];
   for (const item of raw) {
     if (!isPlainRecord(item)) continue;
     const date = nonEmptyString(item.date);
     if (!date) continue;
     buckets.push({
       date,
-      local_tokens: nonNegativeFinite(item.local_tokens),
-      cloud_cached_tokens: nonNegativeFinite(item.cloud_cached_tokens),
-      cloud_uncached_tokens: nonNegativeFinite(item.cloud_uncached_tokens),
-      output_tokens: nonNegativeFinite(item.output_tokens),
-      runs: nonNegativeFinite(item.runs),
-      compactions: nonNegativeFinite(item.compactions),
-      failures: nonNegativeFinite(item.failures),
+      local_tokens: nonNegativeFiniteOrNull(item.local_tokens),
+      cloud_cached_tokens: nonNegativeFiniteOrNull(item.cloud_cached_tokens),
+      cloud_uncached_tokens: nonNegativeFiniteOrNull(
+        item.cloud_uncached_tokens,
+      ),
+      output_tokens: nonNegativeFiniteOrNull(item.output_tokens),
+      runs: nonNegativeFiniteOrNull(item.runs),
+      compactions: nonNegativeFiniteOrNull(item.compactions),
+      failures: nonNegativeFiniteOrNull(item.failures),
     });
   }
   return buckets;
+}
+
+export function normalizeDailyBuckets(
+  raw: unknown,
+): TeamHubTenantUsageDailyBucket[] {
+  return normalizeDailyBucketMetrics(raw).map((bucket) => ({
+    date: bucket.date,
+    local_tokens: bucket.local_tokens ?? 0,
+    cloud_cached_tokens: bucket.cloud_cached_tokens ?? 0,
+    cloud_uncached_tokens: bucket.cloud_uncached_tokens ?? 0,
+    output_tokens: bucket.output_tokens ?? 0,
+    runs: bucket.runs ?? 0,
+    compactions: bucket.compactions ?? 0,
+    failures: bucket.failures ?? 0,
+  }));
 }
 
 export function normalizeFailureCodes(
@@ -233,11 +267,19 @@ export function normalizeRecentRuns(
   return runs;
 }
 
-export function normalizeActivityHeatmap(
+export interface NormalizedActivityHeatmapDayMetrics {
+  readonly date: string;
+  readonly tokens: number | null;
+  readonly runs: number | null;
+  readonly estimated_cost_usd: number | null;
+  readonly level: number;
+}
+
+export function normalizeActivityHeatmapMetrics(
   raw: unknown,
-): TeamHubTenantUsageHeatmapDay[] {
+): NormalizedActivityHeatmapDayMetrics[] {
   if (!Array.isArray(raw)) return [];
-  const days: TeamHubTenantUsageHeatmapDay[] = [];
+  const days: NormalizedActivityHeatmapDayMetrics[] = [];
   for (const item of raw) {
     if (!isPlainRecord(item)) continue;
     const date = nonEmptyString(item.date);
@@ -248,13 +290,25 @@ export function normalizeActivityHeatmap(
         : 0;
     days.push({
       date,
-      tokens: nonNegativeFinite(item.tokens),
-      runs: nonNegativeFinite(item.runs),
-      estimated_cost_usd: nonNegativeFinite(item.estimated_cost_usd),
+      tokens: nonNegativeFiniteOrNull(item.tokens),
+      runs: nonNegativeFiniteOrNull(item.runs),
+      estimated_cost_usd: nonNegativeFiniteOrNull(item.estimated_cost_usd),
       level: rawLevel,
     });
   }
   return days;
+}
+
+export function normalizeActivityHeatmap(
+  raw: unknown,
+): TeamHubTenantUsageHeatmapDay[] {
+  return normalizeActivityHeatmapMetrics(raw).map((day) => ({
+    date: day.date,
+    tokens: day.tokens ?? 0,
+    runs: day.runs ?? 0,
+    estimated_cost_usd: day.estimated_cost_usd ?? 0,
+    level: day.level,
+  }));
 }
 
 export function normalizeTokenComposition(
