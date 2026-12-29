@@ -24,7 +24,14 @@ afterEach(() => {
   document.documentElement.lang = "";
 });
 
-async function mountGateway(lanBaseUrls?: string[]) {
+async function mountGateway(
+  lanBaseUrls?: string[],
+  overrides: {
+    networkGetSnapshot?: () => Promise<unknown[]>;
+    getCatalog?: () => Promise<unknown>;
+    rotateKey?: () => Promise<unknown>;
+  } = {},
+) {
   vi.useFakeTimers();
   let receive: ((payload: ResolvedPageMessages) => void) | undefined;
   const update = vi.fn();
@@ -34,6 +41,9 @@ async function mountGateway(lanBaseUrls?: string[]) {
     lanEnabled: Boolean(lanBaseUrls),
     lanBaseUrls,
   }));
+  const networkGetSnapshot = vi.fn(
+    overrides.networkGetSnapshot ?? (async () => []),
+  );
   const settings = { theme: "dark", language: "en" };
   vi.stubGlobal("lingerGatewayConsole", {
     settings: {
@@ -59,9 +69,11 @@ async function mountGateway(lanBaseUrls?: string[]) {
       getStatus,
       listModels: async () => [{ id: "one", name: "Test model" }],
       getMetrics: async () => ({}),
+      ...(overrides.getCatalog ? { getCatalog: overrides.getCatalog } : {}),
+      ...(overrides.rotateKey ? { rotateKey: overrides.rotateKey } : {}),
     },
     resources: { getSnapshot: async () => null },
-    networkActivity: { getSnapshot: async () => [] },
+    networkActivity: { getSnapshot: networkGetSnapshot },
   });
   document.documentElement.innerHTML = localizePage(
     shellFile("gateway.html"),
@@ -75,6 +87,7 @@ async function mountGateway(lanBaseUrls?: string[]) {
     update,
     settings,
     getStatus,
+    networkGetSnapshot,
     switchTo: (language: "en" | "zh-CN") =>
       receive!(resolvePageMessages(gatewayMessages, language)),
   };
@@ -215,4 +228,90 @@ it("keeps the selected language, labels and keyboard focus together during a swi
     "Running",
   );
   expect(getStatus).toHaveBeenCalledTimes(1);
+});
+
+it("re-localizes cached network failure fallback, cyclic catalog errors, and pending key rotation across live language switches", async () => {
+  const cyclicCatalogError: Record<string, unknown> = {};
+  cyclicCatalogError.error = cyclicCatalogError;
+  let resolvePendingRotate!: (value: unknown) => void;
+  const pendingRotate = new Promise<unknown>((resolve) => {
+    resolvePendingRotate = resolve;
+  });
+
+  const bareNetworkFailure: unknown = { ok: false };
+  const { switchTo, networkGetSnapshot } = await mountGateway(undefined, {
+    networkGetSnapshot: vi
+      .fn<() => Promise<unknown[]>>()
+      .mockImplementationOnce(() => Promise.reject(bareNetworkFailure))
+      .mockImplementation(() => new Promise(() => {})),
+    getCatalog: async () => ({
+      available: true,
+      models: [
+        {
+          id: "cat-cyclic",
+          name: "Cyclic Catalog Model",
+          installed: false,
+          error: cyclicCatalogError,
+        },
+      ],
+    }),
+    rotateKey: () => pendingRotate,
+  });
+
+  const network = document.querySelector("#network-tbody")!;
+  expect(network.textContent).toBe(
+    "Could not load network activity: Request failed.",
+  );
+
+  // Start key rotation, then switch language before rotation resolves.
+  document.querySelector<HTMLButtonElement>("#btn-toggle-advanced")!.click();
+  document.querySelector<HTMLButtonElement>("#btn-reset-key")!.click();
+  document.querySelector<HTMLButtonElement>("#btn-confirm-reset-key")!.click();
+
+  document.querySelector<HTMLButtonElement>('[data-tab="settings"]')!.click();
+  switchTo("zh-CN");
+  document.querySelector<HTMLButtonElement>('[data-tab="network"]')!.click();
+  expect(networkGetSnapshot).toHaveBeenCalledTimes(2);
+  expect(network.textContent).toBe(
+    zhCN.gatewayConsole.networkLoadFailed.replace(
+      "{error}",
+      zhCN.gatewayConsole.errUnknownAction,
+    ),
+  );
+
+  // Switch back to English and to zh-CN again while snapshot remains pending.
+  switchTo("en");
+  expect(network.textContent).toBe(
+    "Could not load network activity: Request failed.",
+  );
+  switchTo("zh-CN");
+  expect(network.textContent).toBe(
+    zhCN.gatewayConsole.networkLoadFailed.replace(
+      "{error}",
+      zhCN.gatewayConsole.errUnknownAction,
+    ),
+  );
+
+  // Opening Models with a cyclic catalog error across languages never throws circular JSON.
+  document.querySelector<HTMLButtonElement>('[data-tab="models"]')!.click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(document.querySelector("#catalog-models-list")?.textContent).toContain(
+    zhCN.gatewayConsole.errUnknownAction,
+  );
+  switchTo("en");
+  expect(document.querySelector("#catalog-models-list")?.textContent).toContain(
+    "Request failed.",
+  );
+
+  // Completing the earlier pending rotation keeps the API key masked on return to Gateway.
+  resolvePendingRotate({
+    ok: true,
+    data: { apiKey: "sk-lx-rotated-hidden" },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  document.querySelector<HTMLButtonElement>('[data-tab="gateway"]')!.click();
+  expect(document.querySelector("#api-key-display")?.textContent).not.toBe(
+    "sk-lx-rotated-hidden",
+  );
+  expect(document.querySelector("#btn-reveal-key")?.textContent).toBe("Reveal");
 });

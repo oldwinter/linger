@@ -2221,9 +2221,9 @@ export class DesktopIpcModule implements Module {
         unifiedGateway: this.#localVaultsHost?.unifiedGateway,
         getConsoleSettings,
         updateConsoleSettings,
-        copyClipboard: (text) => {
+        copyClipboard: async (text) => {
           try {
-            void clipboard.writeText(text);
+            await clipboard.writeText(text);
             return true;
           } catch {
             return false;

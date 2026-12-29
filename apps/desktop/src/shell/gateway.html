@@ -2255,7 +2255,7 @@
           metrics: null,
           networkEvents: [],
           networkLoaded: false,
-          networkError: null,
+          networkError: { hasError: false, detail: null },
           resources: null,
           resourcesAttempted: false,
           settings: null,
@@ -2276,12 +2276,15 @@
           toastTimer: null,
         };
 
+        let secretEpoch = 0;
+        let docsModalEpoch = 0;
+
         const $ = (id) => document.getElementById(id);
 
         function sanitizeErrorText(val) {
           if (typeof val !== "string") return "";
           const trimmed = val.trim();
-          if (!trimmed || trimmed === "[object Object]") return "";
+          if (!trimmed || trimmed.includes("[object Object]")) return "";
           return trimmed;
         }
 
@@ -2315,6 +2318,12 @@
           const extracted = extractErrorText(err, new Set());
           if (extracted) return extracted;
           return sanitizeErrorText(fallback) || t("errUnknownAction");
+        }
+
+        function normalizeCatalogItemError(rawError) {
+          if (rawError == null || rawError === false) return "";
+          if (typeof rawError === "string" && !rawError.trim()) return "";
+          return formatErrorMessage(rawError);
         }
 
         async function runLockedAction(lockKey, task, options = {}) {
@@ -3452,23 +3461,38 @@
               )
             : [];
           const items = catalogModels.filter((item) => !item.installed);
+          const itemErrors = new Map();
+          for (const item of items) {
+            itemErrors.set(item.id, normalizeCatalogItemError(item.error));
+          }
           const layout = JSON.stringify([
             airgapBlocked,
             MESSAGES.language,
             items.map((item) => [
-              item.id,
-              item.name,
-              item.installed,
-              item.state,
-              item.error,
-              item.engine,
-              item.quant,
-              item.capabilities,
-              item.downloadBytes,
-              item.memoryBytes,
-              item.contextTokens,
-              item.fits,
-              item.recommended,
+              String(item.id),
+              typeof item.name === "string" ? item.name : "",
+              Boolean(item.installed),
+              typeof item.state === "string" ? item.state : "",
+              itemErrors.get(item.id) || "",
+              typeof item.engine === "string" ? item.engine : "",
+              typeof item.quant === "string" ? item.quant : "",
+              Array.isArray(item.capabilities)
+                ? item.capabilities.filter((cap) => typeof cap === "string")
+                : [],
+              typeof item.downloadBytes === "number" &&
+              Number.isFinite(item.downloadBytes)
+                ? item.downloadBytes
+                : 0,
+              typeof item.memoryBytes === "number" &&
+              Number.isFinite(item.memoryBytes)
+                ? item.memoryBytes
+                : 0,
+              typeof item.contextTokens === "number" &&
+              Number.isFinite(item.contextTokens)
+                ? item.contextTokens
+                : 0,
+              Boolean(item.fits),
+              Boolean(item.recommended),
               state.busyModelIds.has(item.id),
             ]),
           ]);
@@ -3550,11 +3574,12 @@
               details.appendChild(sub);
             }
             meta.append(top, details);
-            if (item.error) {
+            const itemError = itemErrors.get(item.id) || "";
+            if (itemError) {
               const errEl = document.createElement("div");
               errEl.className = "subtext";
               errEl.style.color = "var(--danger)";
-              errEl.textContent = formatErrorMessage(item.error);
+              errEl.textContent = itemError;
               meta.appendChild(errEl);
             }
 
@@ -3801,15 +3826,17 @@
           const tbody = $("network-tbody");
           tbody.replaceChildren();
 
-          if (!state.networkLoaded || state.networkError) {
+          if (!state.networkLoaded || state.networkError.hasError) {
             cloudBadge.className = "chip danger";
             cloudBadge.textContent = t("networkUnavailableBadge");
             const tr = document.createElement("tr");
             const td = document.createElement("td");
             td.colSpan = 7;
             td.className = "empty-state";
-            td.textContent = state.networkError
-              ? t("networkLoadFailed", { error: state.networkError })
+            td.textContent = state.networkError.hasError
+              ? t("networkLoadFailed", {
+                  error: state.networkError.detail || t("errUnknownAction"),
+                })
               : t("networkUnavailableBadge");
             tr.appendChild(td);
             tbody.appendChild(tr);
@@ -4272,11 +4299,14 @@
             state.networkEvents = Array.isArray(events)
               ? events.filter((ev) => ev && typeof ev === "object")
               : [];
-            state.networkError = null;
+            state.networkError = { hasError: false, detail: null };
             state.networkLoaded = true;
           } catch (err) {
             state.networkEvents = [];
-            state.networkError = formatErrorMessage(err);
+            state.networkError = {
+              hasError: true,
+              detail: extractErrorText(err, new Set()) || null,
+            };
             state.networkLoaded = true;
           }
           renderNetworkSection();
@@ -4535,6 +4565,7 @@
         }
 
         function openDocsModal() {
+          docsModalEpoch += 1;
           state.docsModalTrigger = getFocusableTrigger($("btn-open-docs"));
           state.docsRevealedKey = null;
           renderDocsModal();
@@ -4545,6 +4576,7 @@
         function closeDocsModal(options = {}) {
           const modal = $("docs-modal");
           if (modal.classList.contains("hidden")) return;
+          docsModalEpoch += 1;
           state.docsRevealedKey = null;
           modal.classList.add("hidden");
           const trigger = state.docsModalTrigger;
@@ -4722,14 +4754,25 @@
 
         $("btn-reveal-key").addEventListener("click", async () => {
           if (state.revealedKey) {
+            secretEpoch += 1;
             state.revealedKey = null;
             renderGatewaySection();
             return;
           }
+          const opEpoch = secretEpoch;
           await runLockedAction(
             "reveal-key",
             async () => {
-              const res = await api.unifiedGateway.getSecret();
+              let res;
+              try {
+                res = await api.unifiedGateway.getSecret();
+              } catch (err) {
+                if (opEpoch === secretEpoch) {
+                  showToast(formatErrorMessage(err), true);
+                }
+                return;
+              }
+              if (opEpoch !== secretEpoch) return;
               if (res?.ok && res.data?.apiKey) {
                 state.revealedKey = res.data.apiKey;
               } else {
@@ -4745,15 +4788,32 @@
 
         $("btn-copy-key").addEventListener("click", async () => {
           if (state.revealedKey) {
-            await copyText(state.revealedKey);
+            const opEpoch = secretEpoch;
+            const copied = await writeClipboardText(state.revealedKey);
+            if (opEpoch !== secretEpoch) return;
+            if (copied) showToast(t("toastCopied"));
+            else showToast(t("toastCopyFailed"), true);
             return;
           }
+          const opEpoch = secretEpoch;
           await runLockedAction(
             "copy-key",
             async () => {
-              const res = await api.unifiedGateway.getSecret();
+              let res;
+              try {
+                res = await api.unifiedGateway.getSecret();
+              } catch (err) {
+                if (opEpoch === secretEpoch) {
+                  showToast(formatErrorMessage(err), true);
+                }
+                return;
+              }
+              if (opEpoch !== secretEpoch) return;
               if (res?.ok && res.data?.apiKey) {
-                await copyText(res.data.apiKey);
+                const copied = await writeClipboardText(res.data.apiKey);
+                if (opEpoch !== secretEpoch) return;
+                if (copied) showToast(t("toastCopied"));
+                else showToast(t("toastCopyFailed"), true);
               } else {
                 showToast(formatErrorMessage(res), true);
               }
@@ -4778,18 +4838,35 @@
             "rotate-key",
             async () => {
               closeResetKeyModal({ restoreFocus: false });
+              const rotateEpoch = ++secretEpoch;
+              docsModalEpoch += 1;
               const res = await api.unifiedGateway.rotateKey();
               if (res?.ok) {
                 const nextKey =
                   typeof res.data?.apiKey === "string" && res.data.apiKey.trim()
                     ? res.data.apiKey
                     : null;
-                state.revealedKey = nextKey;
                 state.docsRevealedKey = null;
+                if (rotateEpoch !== secretEpoch) {
+                  state.revealedKey = null;
+                  await refreshGatewayData();
+                  return;
+                }
+                state.revealedKey = nextKey;
                 const copied = nextKey
                   ? await writeClipboardText(nextKey)
                   : false;
+                if (rotateEpoch !== secretEpoch) {
+                  state.revealedKey = null;
+                  await refreshGatewayData();
+                  return;
+                }
                 await refreshGatewayData();
+                if (rotateEpoch !== secretEpoch) {
+                  state.revealedKey = null;
+                  renderGatewaySection();
+                  return;
+                }
                 showToast(t(copied ? "toastCopied" : "toastKeyRotated"));
               } else {
                 showToast(formatErrorMessage(res), true);
@@ -4902,14 +4979,37 @@
         }
         $("btn-docs-reveal-key").addEventListener("click", async () => {
           if (state.docsRevealedKey) {
+            secretEpoch += 1;
+            docsModalEpoch += 1;
             state.docsRevealedKey = null;
             renderDocsModal();
             return;
           }
+          const opEpoch = secretEpoch;
+          const opDocsEpoch = docsModalEpoch;
           await runLockedAction(
             "docs-reveal-key",
             async () => {
-              const res = await api.unifiedGateway.getSecret();
+              let res;
+              try {
+                res = await api.unifiedGateway.getSecret();
+              } catch (err) {
+                if (
+                  opEpoch === secretEpoch &&
+                  opDocsEpoch === docsModalEpoch &&
+                  !$("docs-modal").classList.contains("hidden")
+                ) {
+                  showToast(formatErrorMessage(err), true);
+                }
+                return;
+              }
+              if (
+                opEpoch !== secretEpoch ||
+                opDocsEpoch !== docsModalEpoch ||
+                $("docs-modal").classList.contains("hidden")
+              ) {
+                return;
+              }
               if (res?.ok && res.data?.apiKey) {
                 state.docsRevealedKey = res.data.apiKey;
               } else {
@@ -5359,6 +5459,8 @@
           }
           renderStaticMessages(payload);
           renderLanguageChoice();
+          secretEpoch += 1;
+          docsModalEpoch += 1;
           state.revealedKey = null;
           state.docsRevealedKey = null;
           renderTopBar();

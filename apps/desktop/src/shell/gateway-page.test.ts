@@ -17,11 +17,17 @@ import { describe, expect, it, vi } from "vitest";
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { LANGUAGES } from "../i18n/language.js";
-import { localizePage, resolvePageMessages } from "../i18n/page.js";
+import {
+  localizePage,
+  resolvePageMessages,
+  type ResolvedPageMessages,
+} from "../i18n/page.js";
 import { ConfigStore } from "../main/config.js";
+import { registerGatewayModeIpcHandlers } from "../main/desktop-ipc-gateway-mode.js";
 import { registerResourceManagerIpcHandlers } from "../main/desktop-ipc-resource-manager.js";
 import { GatewayModeController } from "../main/gateway-mode-controller.js";
 import { EventBus, type ModuleContext } from "../main/modules.js";
+import type { LingerGatewayConsoleApi } from "../preload/gateway.js";
 import { ResourceManagerBridge } from "../main/resource-manager.js";
 import { IPC } from "../shared/api.js";
 import { UnifiedGatewayBridge } from "../main/unified-gateway.js";
@@ -242,13 +248,14 @@ async function mountGatewayConsoleScript(options: {
   for (const m of localizedHtml.matchAll(/\bid="([^"]+)"/g)) {
     if (m[1]) getOrCreate(m[1]);
   }
-  for (const modalId of [
+  for (const hiddenId of [
     "docs-modal",
     "reset-key-modal",
     "upgrade-full-modal",
     "remove-model-modal",
+    "toast",
   ]) {
-    getOrCreate(modalId).classList.add("hidden");
+    getOrCreate(hiddenId).classList.add("hidden");
   }
   const executableScripts: string[] = [];
   for (const match of scriptMatches) {
@@ -370,6 +377,9 @@ async function mountGatewayConsoleScript(options: {
 
   let onGatewayModeStateListener:
     | ((next: Record<string, unknown>) => void)
+    | undefined;
+  let onLanguageChangedListener:
+    | ((payload: ResolvedPageMessages) => void)
     | undefined;
   const api = {
     gatewayMode: {
@@ -550,6 +560,14 @@ async function mountGatewayConsoleScript(options: {
       ),
       update: vi.fn(),
       saveDiagnostics: vi.fn(),
+      onLanguageChanged: vi.fn(
+        (cb: (payload: ResolvedPageMessages) => void) => {
+          onLanguageChangedListener = cb;
+          return () => {
+            onLanguageChangedListener = undefined;
+          };
+        },
+      ),
     },
     ...(options.clipboardWriteText === null
       ? {}
@@ -666,6 +684,7 @@ async function mountGatewayConsoleScript(options: {
     clearInterval: (id: number) => {
       intervalCallbacks.delete(id);
     },
+    JSON,
     Map,
     Set,
     WeakSet,
@@ -711,6 +730,8 @@ async function mountGatewayConsoleScript(options: {
     },
     emitGatewayModeState: (next: Record<string, unknown>) =>
       onGatewayModeStateListener?.(next),
+    emitLanguageChanged: (next: "en" | "zh-CN") =>
+      onLanguageChangedListener?.(resolvePageMessages(gatewayMessages, next)),
   };
 }
 
@@ -4027,6 +4048,42 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           expectedEn: "Request failed.",
         },
         {
+          name: "prefixed [object Object] message string is sanitized",
+          payload: {
+            ok: false,
+            message: "Standalone daemon failed: [object Object]",
+          },
+          mode: "return",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "Error message ending in [object Object] is sanitized",
+          payload: new Error("Error: [object Object]"),
+          mode: "throw",
+          expectedEn: "Request failed.",
+        },
+        {
+          name: "contaminated multi-error message falls through to valid error field",
+          payload: {
+            ok: false,
+            message: "First: [object Object]; Second: [object Object]",
+            error: "Port 23333 already bound",
+          },
+          mode: "return",
+          expectedEn: "Port 23333 already bound",
+        },
+        {
+          name: "contaminated message and error fall through to valid code",
+          payload: {
+            ok: false,
+            message: "Outer: [object Object]",
+            error: "Inner: [object Object]",
+            code: "DAEMON_UNREACHABLE",
+          },
+          mode: "return",
+          expectedEn: "DAEMON_UNREACHABLE",
+        },
+        {
           name: "cyclic error object",
           payload: cyclicError,
           mode: "return",
@@ -4096,13 +4153,35 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         },
       });
       const toast = mounted.byId.get("toast")!;
+      let toastWrites = 0;
+      let currentToastText = toast.textContent;
+      Object.defineProperty(toast, "textContent", {
+        get: () => currentToastText,
+        set: (val: string) => {
+          currentToastText = val;
+          toastWrites += 1;
+        },
+      });
 
       for (const tc of cases) {
         currentCase = tc;
+        const writesBefore = toastWrites;
+        const stopCallsBefore =
+          mounted.api.unifiedGateway.stop.mock.calls.length;
+        toast.classList.add("hidden");
+        toast.classList.remove("danger");
         await mounted.byId.get("btn-gw-toggle")!.dispatch("click");
+        expect(
+          mounted.api.unifiedGateway.stop.mock.calls.length,
+          `stop ipc count: ${tc.name}`,
+        ).toBe(stopCallsBefore + 1);
+        expect(toastWrites, `stop toast delta: ${tc.name}`).toBe(
+          writesBefore + 1,
+        );
         expect(toast.textContent, `stop: ${tc.name}`).toBe(tc.expectedEn);
         expect(toast.textContent).not.toContain("[object Object]");
         expect(toast.classList.contains("danger")).toBe(true);
+        expect(toast.classList.contains("hidden")).toBe(false);
       }
 
       // Exercise remaining gateway action sites with bare { ok: false } & whitespace message
@@ -4113,28 +4192,69 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         expectedEn: "Request failed.",
       };
       mounted.byId.get("input-port")!.value = "18790";
-      for (const trigger of [
-        () => mounted.byId.get("switch-lan")!.dispatch("click"),
-        () => mounted.byId.get("btn-save-port")!.dispatch("click"),
-        () => mounted.byId.get("btn-reveal-key")!.dispatch("click"),
-        () => mounted.byId.get("btn-copy-key")!.dispatch("click"),
-        async () => {
-          await mounted.byId.get("btn-reset-key")!.dispatch("click");
-          await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+      for (const step of [
+        {
+          label: "switch-lan",
+          spy: () => mounted.api.unifiedGateway.updateConfig.mock.calls.length,
+          trigger: () => mounted.byId.get("switch-lan")!.dispatch("click"),
         },
-        () => mounted.byId.get("switch-loopback-unauth")!.dispatch("click"),
-        () => mounted.byId.get("switch-autoload")!.dispatch("click"),
-        async () => {
-          await mounted.byId.get("btn-open-docs")!.dispatch("click");
-          await mounted.byId.get("btn-docs-reveal-key")!.dispatch("click");
-          await mounted.byId.get("btn-close-docs")!.dispatch("click");
+        {
+          label: "btn-save-port",
+          spy: () => mounted.api.unifiedGateway.updateConfig.mock.calls.length,
+          trigger: () => mounted.byId.get("btn-save-port")!.dispatch("click"),
+        },
+        {
+          label: "btn-reveal-key",
+          spy: () => mounted.api.unifiedGateway.getSecret.mock.calls.length,
+          trigger: () => mounted.byId.get("btn-reveal-key")!.dispatch("click"),
+        },
+        {
+          label: "btn-copy-key",
+          spy: () => mounted.api.unifiedGateway.getSecret.mock.calls.length,
+          trigger: () => mounted.byId.get("btn-copy-key")!.dispatch("click"),
+        },
+        {
+          label: "rotate-key",
+          spy: () => mounted.api.unifiedGateway.rotateKey.mock.calls.length,
+          trigger: async () => {
+            await mounted.byId.get("btn-reset-key")!.dispatch("click");
+            await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+          },
+        },
+        {
+          label: "switch-loopback-unauth",
+          spy: () => mounted.api.unifiedGateway.updateConfig.mock.calls.length,
+          trigger: () =>
+            mounted.byId.get("switch-loopback-unauth")!.dispatch("click"),
+        },
+        {
+          label: "switch-autoload",
+          spy: () => mounted.api.unifiedGateway.updateConfig.mock.calls.length,
+          trigger: () => mounted.byId.get("switch-autoload")!.dispatch("click"),
+        },
+        {
+          label: "docs-reveal-key",
+          spy: () => mounted.api.unifiedGateway.getSecret.mock.calls.length,
+          trigger: async () => {
+            await mounted.byId.get("btn-open-docs")!.dispatch("click");
+            await mounted.byId.get("btn-docs-reveal-key")!.dispatch("click");
+            await mounted.byId.get("btn-close-docs")!.dispatch("click");
+          },
         },
       ]) {
-        toast.textContent = "";
-        await trigger();
-        expect(toast.textContent).toBe("Request failed.");
+        const writesBefore = toastWrites;
+        const callsBefore = step.spy();
+        toast.classList.add("hidden");
+        toast.classList.remove("danger");
+        await step.trigger();
+        expect(step.spy(), `${step.label} ipc count`).toBe(callsBefore + 1);
+        expect(toastWrites, `${step.label} toast delta`).toBe(writesBefore + 1);
+        expect(toast.textContent, `${step.label} toast text`).toBe(
+          "Request failed.",
+        );
         expect(toast.textContent).not.toContain("[object Object]");
         expect(toast.classList.contains("danger")).toBe(true);
+        expect(toast.classList.contains("hidden")).toBe(false);
       }
 
       // Return to Full LingerX exit() throwing plain { ok: false } object uses exitFailedFallback
@@ -4144,12 +4264,21 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         mode: "throw",
         expectedEn: "Could not restore Full LingerX.",
       };
+      const exitWritesBefore = toastWrites;
+      const exitCallsBefore = mounted.api.gatewayMode.exit.mock.calls.length;
+      toast.classList.add("hidden");
+      toast.classList.remove("danger");
       await mounted.byId.get("btn-return-full")!.dispatch("click");
+      expect(mounted.api.gatewayMode.exit).toHaveBeenCalledTimes(
+        exitCallsBefore + 1,
+      );
+      expect(toastWrites).toBe(exitWritesBefore + 1);
       expect(toast.textContent).toBe("Could not restore Full LingerX.");
+      expect(toast.classList.contains("danger")).toBe(true);
       expect(toast.textContent).not.toContain("[object Object]");
 
-      // Standalone upgrade, model exposure, model load/remove, catalog download/cancel,
-      // exportDiagnostics, and networkSnapshot rejection with bare { ok: false }
+      // Standalone upgrade, model exposure, model load/unload/remove, catalog download/cancel,
+      // exportDiagnostics, and networkSnapshot rejection with bare { ok: false } & wrapped [object Object]
       const findButton = (
         root: FakeElement,
         predicate: (el: FakeElement) => boolean,
@@ -4163,16 +4292,18 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
       };
 
       const bareFailure: unknown = { ok: false };
+      const wrappedFailure = "Standalone daemon failed: [object Object]";
       const extraMounted = await mountGatewayConsoleScript({
         waitForBootstrap: true,
         gatewayModeState: {
           appMode: "gateway",
           installKind: "standalone",
           phase: "gateway",
-          lastError: bareFailure,
+          lastError: wrappedFailure,
         },
         upgradeStandaloneToFull: async () => ({ ok: false }),
-        networkSnapshot: () => Promise.reject(bareFailure),
+        networkSnapshot: () =>
+          Promise.reject(new Error("Error: [object Object]")),
         catalogSnapshot: async () => ({
           available: true,
           airgapBlocked: false,
@@ -4184,7 +4315,7 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
               state: "available",
               fits: true,
               recommended: true,
-              error: { ok: false },
+              error: "Download failed: [object Object]",
             },
             {
               id: "cat-active-demo",
@@ -4201,6 +4332,32 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
         cancelModelDownload: async () => ({ ok: false }),
         removeModel: async () => ({ ok: false }),
         unifiedGatewayOverrides: {
+          getStatus: async () => ({
+            daemonReachable: true,
+            running: true,
+            enabled: true,
+            port: 23333,
+            boundPort: 23333,
+            baseUrl: "http://127.0.0.1:23333/v1",
+            lanEnabled: false,
+            lanEffective: false,
+            lanAddresses: [],
+            lanBaseUrls: [],
+            airgapEnabled: false,
+            airgapLanSuspended: false,
+            allowUnauthenticatedLocalhost: false,
+            authRequiredEffective: true,
+            autoLoadIdle: true,
+            idleUnloadTtlSec: 0,
+            activeRequests: 0,
+            hasApiKey: true,
+            maskedApiKey: "sk-lx-****1234",
+            modelCount: 2,
+            exposedModelCount: 1,
+            loadedModelCount: 1,
+            modelExposure: {},
+            lastError: "Gateway listen failed: [object Object]",
+          }),
           listModels: async () => [
             {
               id: "installed-demo:q4",
@@ -4210,77 +4367,189 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
               state: "idle",
               exposed: true,
             },
+            {
+              id: "loaded-demo:q4",
+              name: "Loaded Demo",
+              kind: "chat",
+              capabilities: ["chat"],
+              state: "loaded",
+              exposed: true,
+            },
           ],
           updateConfig: async () => ({ ok: false, message: "   " }),
         },
       });
-      extraMounted.api.unifiedGateway.loadModel.mockResolvedValue({
-        ok: false,
-      });
+      extraMounted.api.unifiedGateway.loadModel.mockResolvedValue(bareFailure);
+      extraMounted.api.unifiedGateway.unloadModel.mockResolvedValue(
+        bareFailure,
+      );
       extraMounted.api.resources.exportDiagnostics.mockResolvedValue({
         ok: false,
         message: "   ",
       });
 
-      expect(extraMounted.byId.get("global-banner")!.textContent).not.toContain(
-        "[object Object]",
+      const globalBanner = extraMounted.byId.get("global-banner")!;
+      expect(globalBanner.classList.contains("hidden")).toBe(false);
+      expect(globalBanner.classList.contains("danger")).toBe(true);
+      expect(globalBanner.textContent).toBe(
+        "Gateway Mode warning: Request failed.",
       );
-      expect(
-        collectText(extraMounted.byId.get("network-tbody")!),
-      ).not.toContain("[object Object]");
-      expect(
-        collectText(extraMounted.byId.get("catalog-models-list")!),
-      ).not.toContain("[object Object]");
+
+      const gwErrorBanner = extraMounted.byId.get("gw-error-banner")!;
+      expect(gwErrorBanner.classList.contains("hidden")).toBe(false);
+      expect(gwErrorBanner.textContent).toBe("Request failed.");
+
+      expect(collectText(extraMounted.byId.get("network-tbody")!)).toBe(
+        "Could not load network activity: Request failed.",
+      );
+
+      const catalogListText = collectText(
+        extraMounted.byId.get("catalog-models-list")!,
+      );
+      expect(catalogListText).toContain("Request failed.");
+      expect(catalogListText).not.toContain("[object Object]");
 
       const extraToast = extraMounted.byId.get("toast")!;
+      let extraToastWrites = 0;
+      let extraToastText = extraToast.textContent;
+      Object.defineProperty(extraToast, "textContent", {
+        get: () => extraToastText,
+        set: (val: string) => {
+          extraToastText = val;
+          extraToastWrites += 1;
+        },
+      });
+
+      const assertActionErrorToast = async (
+        label: string,
+        getCalls: () => number,
+        trigger: () => Promise<void>,
+        expectedMessage: string,
+      ) => {
+        const beforeWrites = extraToastWrites;
+        const beforeCalls = getCalls();
+        extraToast.classList.add("hidden");
+        extraToast.classList.remove("danger");
+        await trigger();
+        await flushMicrotasks();
+        expect(getCalls(), `${label} ipc count`).toBe(beforeCalls + 1);
+        expect(extraToastWrites, `${label} toast write delta`).toBe(
+          beforeWrites + 1,
+        );
+        expect(extraToast.textContent, `${label} toast text`).toBe(
+          expectedMessage,
+        );
+        expect(extraToast.classList.contains("danger")).toBe(true);
+        expect(extraToast.classList.contains("hidden")).toBe(false);
+      };
+
       const exposeSwitch = findButton(
         extraMounted.byId.get("gw-models-list")!,
         (el) => el.role === "switch",
       )!;
-      await exposeSwitch.dispatch("click");
-      expect(extraToast.textContent).toBe("Request failed.");
+      await assertActionErrorToast(
+        "expose-model",
+        () => extraMounted.api.unifiedGateway.updateConfig.mock.calls.length,
+        () => exposeSwitch.dispatch("click"),
+        "Request failed.",
+      );
 
       const loadBtn = findButton(
         extraMounted.byId.get("local-models-card")!,
         (el) => el.tagName === "BUTTON" && el.textContent === "Load",
       )!;
-      await loadBtn.dispatch("click");
-      expect(extraToast.textContent).toBe("Request failed.");
+      await assertActionErrorToast(
+        "load-model",
+        () => extraMounted.api.unifiedGateway.loadModel.mock.calls.length,
+        () => loadBtn.dispatch("click"),
+        "Request failed.",
+      );
+
+      const unloadBtn = findButton(
+        extraMounted.byId.get("local-models-card")!,
+        (el) => el.tagName === "BUTTON" && el.textContent === "Unload",
+      )!;
+      await assertActionErrorToast(
+        "unload-model",
+        () => extraMounted.api.unifiedGateway.unloadModel.mock.calls.length,
+        () => unloadBtn.dispatch("click"),
+        "Request failed.",
+      );
 
       const rmBtn = findButton(
         extraMounted.byId.get("local-models-card")!,
         (el) => el.tagName === "BUTTON" && el.textContent === "Remove",
       )!;
-      await rmBtn.dispatch("click");
-      await extraMounted.byId
-        .get("btn-confirm-remove-model")!
-        .dispatch("click");
-      expect(extraToast.textContent).toBe("Request failed.");
+      await assertActionErrorToast(
+        "remove-model",
+        () => extraMounted.api.unifiedGateway.removeModel!.mock.calls.length,
+        async () => {
+          await rmBtn.dispatch("click");
+          await extraMounted.byId
+            .get("btn-confirm-remove-model")!
+            .dispatch("click");
+        },
+        "Request failed.",
+      );
 
       const installBtn = findButton(
         extraMounted.byId.get("catalog-models-list")!,
         (el) => el.tagName === "BUTTON" && el.textContent === "Install",
       )!;
-      await installBtn.dispatch("click");
-      expect(extraToast.textContent).toBe("Request failed.");
+      await assertActionErrorToast(
+        "download-model",
+        () => extraMounted.api.unifiedGateway.downloadModel!.mock.calls.length,
+        () => installBtn.dispatch("click"),
+        "Request failed.",
+      );
 
       const cancelDlBtn = findButton(
         extraMounted.byId.get("catalog-models-list")!,
         (el) => el.tagName === "BUTTON" && el.textContent === "Cancel",
       )!;
-      await cancelDlBtn.dispatch("click");
-      expect(extraToast.textContent).toBe("Request failed.");
+      await assertActionErrorToast(
+        "cancel-download",
+        () =>
+          extraMounted.api.unifiedGateway.cancelModelDownload!.mock.calls
+            .length,
+        () => cancelDlBtn.dispatch("click"),
+        "Request failed.",
+      );
 
-      await extraMounted.byId.get("btn-return-full")!.dispatch("click");
-      await extraMounted.byId
-        .get("btn-confirm-upgrade-full")!
-        .dispatch("click");
-      expect(extraToast.textContent).toBe("Could not open full LingerX setup.");
+      await assertActionErrorToast(
+        "upgrade-standalone",
+        () =>
+          extraMounted.api.gatewayMode.upgradeStandaloneToFull.mock.calls
+            .length,
+        async () => {
+          await extraMounted.byId.get("btn-return-full")!.dispatch("click");
+          await extraMounted.byId
+            .get("btn-confirm-upgrade-full")!
+            .dispatch("click");
+        },
+        "Could not open full LingerX setup.",
+      );
 
-      await extraMounted.byId.get("btn-export-resources")!.dispatch("click");
-      expect(extraToast.textContent).toBe(
+      await assertActionErrorToast(
+        "export-diagnostics",
+        () => extraMounted.api.resources.exportDiagnostics.mock.calls.length,
+        () => extraMounted.byId.get("btn-export-resources")!.dispatch("click"),
         "Could not export resource snapshot.",
       );
+
+      // Unavailable catalog with wrapped [object Object] reason falls back to catalogUnavailable
+      const unavailableCatalogMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        catalogSnapshot: async () => ({
+          available: false,
+          airgapBlocked: false,
+          reason: "Catalog failure: [object Object]",
+          models: [],
+        }),
+      });
+      expect(
+        collectText(unavailableCatalogMounted.byId.get("catalog-models-list")!),
+      ).toBe(gatewayMessages.catalogUnavailable.source);
 
       // zh-CN localized generic fallback on { ok: false }
       const zhMounted = await mountGatewayConsoleScript({
@@ -4326,6 +4595,422 @@ describe("Gateway Console shell page (app://shell/gateway.html)", () => {
           }
         }
       }
+    });
+
+    const createDeferred = <T = void>() => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    it("awaits deferred native clipboard.writeText across registerGatewayModeIpcHandlers and gateway preload without early toasts or unhandled rejections (F1)", async () => {
+      const nativeWrites: string[] = [];
+      let pendingWrite = createDeferred();
+      let throwSynchronously = false;
+      const nativeClipboard = {
+        writeText: (text: string): Promise<void> => {
+          nativeWrites.push(text);
+          if (throwSynchronously) {
+            throw new Error("synchronous native clipboard throw");
+          }
+          return pendingWrite.promise;
+        },
+      };
+
+      const gatewayOnlyHandlers = new Map<
+        string,
+        (...args: unknown[]) => unknown
+      >();
+      registerGatewayModeIpcHandlers({
+        handleMainOrGateway: () => {},
+        handleGatewayOnly: (channel, handler) => {
+          gatewayOnlyHandlers.set(channel, handler);
+        },
+        rejectForbiddenKeys: (val) => val,
+        controller: undefined,
+        unifiedGateway: undefined,
+        getConsoleSettings: async () => ({
+          theme: "system",
+          language: "en",
+          autoStartGateway: true,
+          idleUnloadTtlSec: 0,
+          airgapEnabled: false,
+          airgapBlockedCount: 0,
+          appVersion: "1.0.0",
+          platform: "darwin",
+        }),
+        updateConsoleSettings: async () => ({
+          theme: "system",
+          language: "en",
+          autoStartGateway: true,
+          idleUnloadTtlSec: 0,
+          airgapEnabled: false,
+          airgapBlockedCount: 0,
+          appVersion: "1.0.0",
+          platform: "darwin",
+        }),
+        copyClipboard: async (text) => {
+          try {
+            await nativeClipboard.writeText(text);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        saveDiagnostics: async () => {},
+      });
+
+      let exposedBridge: LingerGatewayConsoleApi | undefined;
+      vi.resetModules();
+      vi.doMock("electron", () => ({
+        contextBridge: {
+          exposeInMainWorld: (
+            _name: string,
+            value: LingerGatewayConsoleApi,
+          ) => {
+            exposedBridge = value;
+          },
+        },
+        ipcRenderer: {
+          invoke: async (channel: string, ...args: unknown[]) => {
+            const handler = gatewayOnlyHandlers.get(channel);
+            if (!handler) throw new Error(`Missing handler for ${channel}`);
+            return await handler(...args);
+          },
+          on: vi.fn(),
+          off: vi.fn(),
+        },
+      }));
+      try {
+        await import("../preload/gateway.js");
+      } finally {
+        vi.doUnmock("electron");
+        vi.resetModules();
+      }
+      expect(exposedBridge).toBeDefined();
+
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandled);
+      try {
+        let keyCounter = 0;
+        const mounted = await mountGatewayConsoleScript({
+          waitForBootstrap: true,
+          clipboardWriteText: (text) =>
+            exposedBridge!.clipboard.writeText(text),
+          unifiedGatewayOverrides: {
+            rotateKey: async () => {
+              keyCounter += 1;
+              return {
+                ok: true,
+                data: { apiKey: `sk-lx-deferred-${String(keyCounter)}` },
+              };
+            },
+          },
+        });
+        const toast = mounted.byId.get("toast")!;
+        const resetBtn = mounted.byId.get("btn-reset-key")!;
+        const toastLog: Array<{ text: string; danger: boolean }> = [];
+        let toastText = toast.textContent;
+        Object.defineProperty(toast, "textContent", {
+          get: () => toastText,
+          set: (val: string) => {
+            toastText = val;
+            toastLog.push({
+              text: val,
+              danger: toast.classList.contains("danger"),
+            });
+          },
+        });
+
+        // 1. Deferred resolve: while pending, toast MUST NOT appear and Reset stays disabled.
+        await resetBtn.dispatch("click");
+        const firstConfirm = mounted.byId
+          .get("btn-confirm-reset-key")!
+          .dispatch("click");
+        await flushMicrotasks();
+        expect(nativeWrites).toEqual(["sk-lx-deferred-1"]);
+        expect(toastLog).toEqual([]);
+        expect(toast.classList.contains("hidden")).toBe(true);
+        expect(resetBtn.disabled).toBe(true);
+
+        pendingWrite.resolve();
+        await firstConfirm;
+        expect(toastLog).toEqual([
+          { text: "Copied to clipboard.", danger: false },
+        ]);
+        expect(resetBtn.disabled).toBe(false);
+
+        // 2. Deferred reject: while pending, no new toast; on reject, single rotated toast & 0 unhandled rejections.
+        pendingWrite = createDeferred();
+        toast.classList.add("hidden");
+        await resetBtn.dispatch("click");
+        const secondConfirm = mounted.byId
+          .get("btn-confirm-reset-key")!
+          .dispatch("click");
+        await flushMicrotasks();
+        expect(nativeWrites).toEqual(["sk-lx-deferred-1", "sk-lx-deferred-2"]);
+        expect(toastLog).toHaveLength(1);
+        expect(toast.classList.contains("hidden")).toBe(true);
+        expect(resetBtn.disabled).toBe(true);
+
+        pendingWrite.reject(new Error("native pasteboard rejected"));
+        await secondConfirm;
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(toastLog).toEqual([
+          { text: "Copied to clipboard.", danger: false },
+          { text: "API key rotated.", danger: false },
+        ]);
+        expect(resetBtn.disabled).toBe(false);
+        expect(unhandled).toEqual([]);
+
+        // 3. Synchronous native throw: single rotated toast & 0 unhandled rejections.
+        throwSynchronously = true;
+        await resetBtn.dispatch("click");
+        await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(toastLog).toEqual([
+          { text: "Copied to clipboard.", danger: false },
+          { text: "API key rotated.", danger: false },
+          { text: "API key rotated.", danger: false },
+        ]);
+        expect(unhandled).toEqual([]);
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+    });
+
+    it("discards stale getSecret() completions across Copy, Reveal, and Docs Reveal in both completion orders and keeps pending rotation masked across language switches (F2)", async () => {
+      for (const action of ["copy", "reveal"] as const) {
+        for (const order of [
+          "old-after-rotate",
+          "old-during-rotate",
+        ] as const) {
+          const oldRead = createDeferred<unknown>();
+          const rotateCall = createDeferred<unknown>();
+          const writes: string[] = [];
+          const mounted = await mountGatewayConsoleScript({
+            waitForBootstrap: true,
+            clipboardWriteText: async (text) => {
+              writes.push(text);
+              return true;
+            },
+            unifiedGatewayOverrides: {
+              getSecret: () => oldRead.promise,
+              rotateKey: () => rotateCall.promise,
+            },
+          });
+          const toast = mounted.byId.get("toast")!;
+          const toasts: string[] = [];
+          let curToast = toast.textContent;
+          Object.defineProperty(toast, "textContent", {
+            get: () => curToast,
+            set: (val: string) => {
+              curToast = val;
+              toasts.push(val);
+            },
+          });
+
+          const initialPromise =
+            action === "copy"
+              ? mounted.byId.get("btn-copy-key")!.dispatch("click")
+              : mounted.byId.get("btn-reveal-key")!.dispatch("click");
+          await flushMicrotasks();
+
+          await mounted.byId.get("btn-reset-key")!.dispatch("click");
+          const rotatePromise = mounted.byId
+            .get("btn-confirm-reset-key")!
+            .dispatch("click");
+          await flushMicrotasks();
+
+          if (order === "old-during-rotate") {
+            oldRead.resolve({ ok: true, data: { apiKey: "sk-lx-stale-old" } });
+            await initialPromise;
+            expect(writes).toEqual([]);
+            expect(toasts).toEqual([]);
+            rotateCall.resolve({
+              ok: true,
+              data: { apiKey: "sk-lx-fresh-new" },
+            });
+            await rotatePromise;
+          } else {
+            rotateCall.resolve({
+              ok: true,
+              data: { apiKey: "sk-lx-fresh-new" },
+            });
+            await rotatePromise;
+            oldRead.resolve({ ok: true, data: { apiKey: "sk-lx-stale-old" } });
+            await initialPromise;
+          }
+
+          expect(writes, `${action} ${order} writes`).toEqual([
+            "sk-lx-fresh-new",
+          ]);
+          expect(toasts, `${action} ${order} toasts`).toEqual([
+            "Copied to clipboard.",
+          ]);
+          expect(
+            mounted.byId.get("api-key-display")!.textContent,
+            `${action} ${order} display`,
+          ).toBe("sk-lx-fresh-new");
+        }
+      }
+
+      // Pending rotation + language switch remask: returning to Gateway keeps key masked.
+      const pendingRotate = createDeferred<unknown>();
+      let maskedAfterRotate = "sk-lx-****1234";
+      const remaskWrites: string[] = [];
+      const langMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        clipboardWriteText: async (text) => {
+          remaskWrites.push(text);
+          return true;
+        },
+        unifiedGatewayOverrides: {
+          getStatus: async () => ({
+            daemonReachable: true,
+            running: true,
+            enabled: true,
+            port: 23333,
+            boundPort: 23333,
+            baseUrl: "http://127.0.0.1:23333/v1",
+            lanEnabled: false,
+            lanEffective: false,
+            lanAddresses: [],
+            lanBaseUrls: [],
+            airgapEnabled: false,
+            airgapLanSuspended: false,
+            allowUnauthenticatedLocalhost: false,
+            authRequiredEffective: true,
+            autoLoadIdle: true,
+            idleUnloadTtlSec: 0,
+            activeRequests: 0,
+            hasApiKey: true,
+            maskedApiKey: maskedAfterRotate,
+            modelCount: 0,
+            exposedModelCount: 0,
+            loadedModelCount: 0,
+            modelExposure: {},
+          }),
+          rotateKey: () => pendingRotate.promise,
+        },
+      });
+      await langMounted.byId.get("btn-reset-key")!.dispatch("click");
+      const inflightRotate = langMounted.byId
+        .get("btn-confirm-reset-key")!
+        .dispatch("click");
+      await flushMicrotasks();
+
+      await langMounted.navItems.get("settings")!.dispatch("click");
+      langMounted.emitLanguageChanged("zh-CN");
+      maskedAfterRotate = "sk-lx-****9999";
+      pendingRotate.resolve({
+        ok: true,
+        data: { apiKey: "sk-lx-should-stay-masked-9999" },
+      });
+      await inflightRotate;
+      await langMounted.navItems.get("gateway")!.dispatch("click");
+
+      expect(langMounted.byId.get("api-key-display")!.textContent).toBe(
+        "sk-lx-****9999",
+      );
+      expect(langMounted.byId.get("btn-reveal-key")!.textContent).toBe(
+        zhCN.gatewayConsole.actionReveal,
+      );
+      expect(remaskWrites).toEqual([]);
+
+      // Preserves an already revealed key when rotateKey fails.
+      const preserveMounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        unifiedGatewayOverrides: {
+          getSecret: async () => ({
+            ok: true,
+            data: { apiKey: "sk-lx-existing-visible" },
+          }),
+          rotateKey: async () => ({ ok: false, error: "Daemon busy" }),
+        },
+      });
+      await preserveMounted.byId.get("btn-reveal-key")!.dispatch("click");
+      expect(preserveMounted.byId.get("api-key-display")!.textContent).toBe(
+        "sk-lx-existing-visible",
+      );
+      await preserveMounted.byId.get("btn-reset-key")!.dispatch("click");
+      await preserveMounted.byId
+        .get("btn-confirm-reset-key")!
+        .dispatch("click");
+      expect(preserveMounted.byId.get("api-key-display")!.textContent).toBe(
+        "sk-lx-existing-visible",
+      );
+      expect(preserveMounted.byId.get("toast")!.textContent).toBe(
+        "Daemon busy",
+      );
+      expect(
+        preserveMounted.byId.get("toast")!.classList.contains("danger"),
+      ).toBe(true);
+    });
+
+    it("normalizes cyclic catalog item errors across tab switches, language changes, and key rotation without circular JSON exceptions (F5)", async () => {
+      const cyclicErr: Record<string, unknown> = {};
+      cyclicErr.error = cyclicErr;
+
+      const mounted = await mountGatewayConsoleScript({
+        waitForBootstrap: true,
+        catalogSnapshot: async () => ({
+          available: true,
+          airgapBlocked: false,
+          models: [
+            {
+              id: "cyclic-model",
+              name: "Cyclic Model",
+              installed: false,
+              state: "available",
+              fits: true,
+              recommended: false,
+              error: cyclicErr,
+            },
+          ],
+        }),
+        unifiedGatewayOverrides: {
+          rotateKey: async () => ({
+            ok: true,
+            data: { apiKey: "sk-lx-after-cyclic-catalog" },
+          }),
+        },
+      });
+
+      await mounted.navItems.get("models")!.dispatch("click");
+      await flushMicrotasks();
+      expect(collectText(mounted.byId.get("catalog-models-list")!)).toContain(
+        "Request failed.",
+      );
+
+      await mounted.navItems.get("settings")!.dispatch("click");
+      mounted.emitLanguageChanged("zh-CN");
+      await mounted.navItems.get("models")!.dispatch("click");
+      await flushMicrotasks();
+      expect(collectText(mounted.byId.get("catalog-models-list")!)).toContain(
+        zhCN.gatewayConsole.errUnknownAction,
+      );
+
+      await mounted.navItems.get("settings")!.dispatch("click");
+      mounted.emitLanguageChanged("en");
+      await mounted.navItems.get("gateway")!.dispatch("click");
+      await flushMicrotasks();
+
+      await mounted.byId.get("btn-reset-key")!.dispatch("click");
+      await mounted.byId.get("btn-confirm-reset-key")!.dispatch("click");
+      expect(mounted.byId.get("toast")!.textContent).toBe(
+        "Copied to clipboard.",
+      );
+      expect(mounted.byId.get("toast")!.classList.contains("danger")).toBe(
+        false,
+      );
     });
   });
 });
