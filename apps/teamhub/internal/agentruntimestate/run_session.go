@@ -714,7 +714,7 @@ func (s *Service) FinishLocalRun(ctx context.Context, input FinishLocalRunInput)
 	if err == nil {
 		observeRunTerminalCommit(ctx, input.RunID, stop.status, commitResult, finishedAt)
 		if failedEvent != nil {
-			s.notifyRunsInterrupted(ctx, []InterruptedRunEvent{*failedEvent}, false)
+			s.notifyRunFailed(ctx, *failedEvent)
 		}
 		if settledActorID != "" {
 			s.notifyAgentLocalWorkSettled(ctx, settledTenantID, settledActorID)

@@ -3,6 +3,7 @@ package restartresume
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"strings"
@@ -468,16 +469,10 @@ func (s *Service) sleepCtx(d time.Duration) bool {
 	}
 }
 
-// HandleInterruptedRuns is the callback wired into agentruntimestate.Service.OnRunsInterrupted.
-func (s *Service) HandleInterruptedRuns(ctx context.Context, events []agentruntimestate.InterruptedRunEvent, fromEpochStart bool) error {
-	if s == nil || s.pool == nil {
-		return nil
-	}
-	if fromEpochStart {
-		s.OnEpochStarted()
-	}
-	now := s.nowFn()
-	var errs []error
+// HandleInterruptedRuns uses the caller's transaction for all epoch decisions,
+// including hint consumption. Only report durable outcomes after commit.
+func (s *Service) HandleInterruptedRuns(ctx context.Context, queries *store.Queries, events []agentruntimestate.InterruptedRunEvent, fromEpochStart bool) (func(), error) {
+	results := make([]RecordResult, 0, len(events))
 	for _, ev := range events {
 		obs := InterruptedRunObservation{
 			RunID:                 ev.RunID,
@@ -487,24 +482,29 @@ func (s *Service) HandleInterruptedRuns(ctx context.Context, events []agentrunti
 			StartedAt:             ev.StartedAt,
 			CreatedAt:             ev.CreatedAt,
 		}
-		if _, err := s.RecordInterruptedRun(ctx, obs); err != nil {
-			errs = append(errs, err)
-			s.logger.WarnContext(ctx, "restart_resume.record_interrupted_failed",
-				"run_id", ev.RunID, "context_key", ev.ContextKey, "error", err)
+		result, err := s.recordInterruptedRun(ctx, queries, obs)
+		if err != nil {
+			return nil, fmt.Errorf("record interrupted run %s: %w", ev.RunID, err)
 		}
+		results = append(results, result)
 	}
 	if fromEpochStart {
-		queries := store.New(s.pool)
-		dbNow, err := queries.RestartResumeDatabaseNow(ctx)
-		cutoff := now
-		if err == nil && dbNow.Valid {
-			cutoff = dbNow.Time.UTC()
+		cutoff, err := queries.RestartResumeDatabaseNow(ctx)
+		if err != nil {
+			return nil, err
 		}
-		if _, err := queries.ConsumeRestartResumeShutdownHintsBefore(ctx, pgtype.Timestamptz{Time: cutoff, Valid: true}); err != nil {
-			errs = append(errs, err)
+		if _, err := queries.ConsumeRestartResumeShutdownHintsBefore(ctx, cutoff); err != nil {
+			return nil, err
 		}
 	}
-	return errors.Join(errs...)
+	return func() {
+		if fromEpochStart {
+			s.OnEpochStarted()
+		}
+		for i, result := range results {
+			s.logRecordedRun(ctx, events[i].ContextKey, result)
+		}
+	}, nil
 }
 
 // RecordInterruptedRun inspects one newly-failed Run, evaluates all L2 rules,
@@ -514,7 +514,14 @@ func (s *Service) RecordInterruptedRun(ctx context.Context, obs InterruptedRunOb
 	if s == nil || s.pool == nil || strings.TrimSpace(obs.RunID) == "" {
 		return RecordResult{}, ErrInvalid
 	}
-	queries := store.New(s.pool)
+	result, err := s.recordInterruptedRun(ctx, store.New(s.pool), obs)
+	if err == nil {
+		s.logRecordedRun(ctx, obs.ContextKey, result)
+	}
+	return result, err
+}
+
+func (s *Service) recordInterruptedRun(ctx context.Context, queries *store.Queries, obs InterruptedRunObservation) (RecordResult, error) {
 	snap, err := queries.GetRestartResumeRunSnapshot(ctx, obs.RunID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RecordResult{}, nil
@@ -639,18 +646,10 @@ func (s *Service) RecordInterruptedRun(ctx context.Context, obs InterruptedRunOb
 	}
 
 	if statusRoomID.Valid && statusRoomID.String != "" && isManualCTASurfaceState(decision.State) {
-		_ = publishRoomRunInvalidation(ctx, queries, snap.TenantID, statusRoomID.String)
+		if err := publishRoomRunInvalidation(ctx, queries, snap.TenantID, statusRoomID.String); err != nil {
+			return RecordResult{}, err
+		}
 	}
-
-	s.logger.InfoContext(ctx, "restart_resume.candidate_recorded",
-		"source_run_id", saved.SourceRunID,
-		"root_run_id", saved.RootRunID,
-		"context_key", saved.ContextKey,
-		"cause", saved.InterruptedCause,
-		"recovery_state", saved.RecoveryState,
-		"suppression_reason", saved.SuppressionReason.String,
-		"attempt_number", saved.AttemptNumber,
-	)
 
 	return RecordResult{
 		Recorded:          true,
@@ -662,6 +661,21 @@ func (s *Service) RecordInterruptedRun(ctx context.Context, obs InterruptedRunOb
 		AttemptNumber:     saved.AttemptNumber,
 		NextEligibleAt:    optionalTimePtr(saved.NextEligibleAt),
 	}, nil
+}
+
+func (s *Service) logRecordedRun(ctx context.Context, contextKey string, saved RecordResult) {
+	if !saved.Recorded {
+		return
+	}
+	s.logger.InfoContext(ctx, "restart_resume.candidate_recorded",
+		"source_run_id", saved.SourceRunID,
+		"root_run_id", saved.RootRunID,
+		"context_key", contextKey,
+		"cause", saved.InterruptedCause,
+		"recovery_state", saved.RecoveryState,
+		"suppression_reason", saved.SuppressionReason,
+		"attempt_number", saved.AttemptNumber,
+	)
 }
 
 // ManualResumeRun handles POST /v1/rooms/:roomId/runs/:runId/resume. It is

@@ -31,8 +31,9 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 	if !validEpoch(epoch) {
 		return EpochStart{}, ErrInvalid
 	}
-	var interruptedEvents []InterruptedRunEvent
+	var afterCommit []func()
 	result, err := executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (EpochStart, error) {
+		var interruptedEvents []InterruptedRunEvent
 		// Deleting the previous epoch waits for every write that still holds it.
 		if err := queries.ReplaceAgentServiceEpoch(ctx); err != nil {
 			return EpochStart{}, err
@@ -110,12 +111,25 @@ func (s *Service) StartEpoch(ctx context.Context, epoch string) (EpochStart, err
 			return EpochStart{}, err
 		}
 		result.WaitingContextKeys = append(result.WaitingContextKeys, waiting...)
+		// A later epoch only sees running work. Never commit an interrupted
+		// terminal without its recovery decision, even partway through a batch.
+		for _, hook := range s.runsInterruptedHooks() {
+			after, err := hook(ctx, queries, interruptedEvents, true)
+			if err != nil {
+				return EpochStart{}, err
+			}
+			if after != nil {
+				afterCommit = append(afterCommit, after)
+			}
+		}
 		return result, nil
 	})
 	if err == nil {
 		slog.InfoContext(ctx, "agent_service.epoch_started", "epoch", epoch,
 			"interrupted_runs", len(result.InterruptedRunIDs), "waiting_contexts", len(result.WaitingContextKeys))
-		s.notifyRunsInterrupted(ctx, interruptedEvents, true)
+		for _, after := range afterCommit {
+			after()
+		}
 		s.notifyAgentWorkReconcile(ctx)
 	}
 	return result, err
