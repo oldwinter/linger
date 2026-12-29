@@ -556,7 +556,7 @@ type SaveLayoutConditionalOptions struct {
 // with sorted deduplicated nodeIds). Volatile timestamps (UpdatedAt) and live
 // DB topology/status fields are excluded so the token is 100% atomic with the
 // shared layout file lock and cannot drift from the persisted layout payload.
-func ComputeLayoutConcurrencyToken(layout Layout) string {
+func ComputeLayoutConcurrencyToken(layout Layout) (string, error) {
 	type layoutNodeEntry struct {
 		ID     string  `json:"id"`
 		X      float64 `json:"x"`
@@ -641,14 +641,17 @@ func ComputeLayoutConcurrencyToken(layout Layout) string {
 		Nodes:    layoutNodes,
 		Groups:   layoutGroups,
 	}
-	raw, _ := json.Marshal(payload)
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("encode ops canvas layout concurrency token: %w", err)
+	}
 	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // ComputeConcurrencyToken returns the canonical persisted-layout concurrency
 // token for a snapshot.
-func ComputeConcurrencyToken(snap Snapshot) string {
+func ComputeConcurrencyToken(snap Snapshot) (string, error) {
 	return ComputeLayoutConcurrencyToken(snap.Layout)
 }
 
@@ -668,7 +671,11 @@ func (s *Service) CurrentLayoutConcurrencyToken(ctx context.Context, scope Scope
 		if err != nil {
 			return err
 		}
-		token = ComputeLayoutConcurrencyToken(existing)
+		tok, tokErr := ComputeLayoutConcurrencyToken(existing)
+		if tokErr != nil {
+			return tokErr
+		}
+		token = tok
 		return nil
 	}); err != nil {
 		return "", err
@@ -677,13 +684,15 @@ func (s *Service) CurrentLayoutConcurrencyToken(ctx context.Context, scope Scope
 }
 
 func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutConditionalOptions) Layout {
-	if !opts.HasKnownNodeIDs {
+	if !opts.HasKnownNodeIDs && !opts.HasKnownGroupIDs {
 		return incoming
 	}
 	knownNodes := make(map[string]struct{}, len(opts.KnownNodeIDs))
-	for _, rawID := range opts.KnownNodeIDs {
-		if id := strings.TrimSpace(rawID); id != "" {
-			knownNodes[id] = struct{}{}
+	if opts.HasKnownNodeIDs {
+		for _, rawID := range opts.KnownNodeIDs {
+			if id := strings.TrimSpace(rawID); id != "" {
+				knownNodes[id] = struct{}{}
+			}
 		}
 	}
 	knownGroups := make(map[string]struct{}, len(opts.KnownGroupIDs))
@@ -699,14 +708,16 @@ func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutCondit
 	if merged.Nodes == nil {
 		merged.Nodes = make(map[string]NodeGeometry, len(existing.Nodes))
 	}
-	for nodeID, savedGeom := range existing.Nodes {
-		if _, inIncoming := merged.Nodes[nodeID]; inIncoming {
-			continue
+	if opts.HasKnownNodeIDs {
+		for nodeID, savedGeom := range existing.Nodes {
+			if _, inIncoming := merged.Nodes[nodeID]; inIncoming {
+				continue
+			}
+			if _, wasKnown := knownNodes[nodeID]; wasKnown {
+				continue
+			}
+			merged.Nodes[nodeID] = savedGeom
 		}
-		if _, wasKnown := knownNodes[nodeID]; wasKnown {
-			continue
-		}
-		merged.Nodes[nodeID] = savedGeom
 	}
 
 	existingGroupsByID := make(map[string]GroupGeometry, len(existing.Groups))
@@ -714,9 +725,16 @@ func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutCondit
 		existingGroupsByID[g.ID] = g
 	}
 	incomingGroupIDs := make(map[string]struct{}, len(merged.Groups))
+	assignedInIncomingGroups := make(map[string]struct{})
 	for i := range merged.Groups {
 		g := &merged.Groups[i]
 		incomingGroupIDs[g.ID] = struct{}{}
+		for _, id := range g.NodeIDs {
+			assignedInIncomingGroups[id] = struct{}{}
+		}
+		if !opts.HasKnownNodeIDs {
+			continue
+		}
 		prev, existed := existingGroupsByID[g.ID]
 		if !existed || len(prev.NodeIDs) == 0 {
 			continue
@@ -738,10 +756,17 @@ func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutCondit
 		sort.Strings(g.NodeIDs)
 	}
 
-	// Preserve an omitted persisted group when it still carries unseen node
-	// memberships and the caller never observed that group in its snapshot
-	// (preventing a stale client that never saw an aged-out/reopening task
-	// group from silently wiping its saved frame and member list).
+	// [R20 P2-02]: Preserve omitted persisted group frames cleanly across BOTH
+	// full and partial knownNodeIds/knownGroupIds envelopes:
+	//  - When HasKnownGroupIDs is true: ANY persisted group absent from
+	//    knownGroupIds is preserved regardless of member count (empty 0-member
+	//    frames and frames containing exclusively known nodes both survive!),
+	//    dropping only members explicitly reassigned by the client into an
+	//    incoming group (or known nodes explicitly removed from layout.Nodes
+	//    when the client didn't retain them).
+	//  - When HasKnownGroupIDs is false and HasKnownNodeIDs is true: preserve
+	//    omitted groups carrying unseen node memberships with those unseen
+	//    members intact.
 	for _, prev := range existing.Groups {
 		if _, inIncoming := incomingGroupIDs[prev.ID]; inIncoming {
 			continue
@@ -750,20 +775,34 @@ func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutCondit
 			if _, wasKnownGroup := knownGroups[prev.ID]; wasKnownGroup {
 				continue
 			}
-		}
-		unseenMembers := make([]string, 0, len(prev.NodeIDs))
-		for _, memberID := range prev.NodeIDs {
-			if _, wasKnown := knownNodes[memberID]; !wasKnown {
-				unseenMembers = append(unseenMembers, memberID)
+			keptMembers := make([]string, 0, len(prev.NodeIDs))
+			for _, memberID := range prev.NodeIDs {
+				if _, reassigned := assignedInIncomingGroups[memberID]; reassigned {
+					continue
+				}
+				keptMembers = append(keptMembers, memberID)
 			}
-		}
-		if len(unseenMembers) == 0 {
+			sort.Strings(keptMembers)
+			preserved := prev
+			preserved.NodeIDs = keptMembers
+			merged.Groups = append(merged.Groups, preserved)
 			continue
 		}
-		sort.Strings(unseenMembers)
-		preserved := prev
-		preserved.NodeIDs = unseenMembers
-		merged.Groups = append(merged.Groups, preserved)
+		if opts.HasKnownNodeIDs {
+			unseenMembers := make([]string, 0, len(prev.NodeIDs))
+			for _, memberID := range prev.NodeIDs {
+				if _, wasKnown := knownNodes[memberID]; !wasKnown {
+					unseenMembers = append(unseenMembers, memberID)
+				}
+			}
+			if len(unseenMembers) == 0 {
+				continue
+			}
+			sort.Strings(unseenMembers)
+			preserved := prev
+			preserved.NodeIDs = unseenMembers
+			merged.Groups = append(merged.Groups, preserved)
+		}
 	}
 	return merged
 }
@@ -771,9 +810,10 @@ func mergePreservedUnseenLayout(existing, incoming Layout, opts SaveLayoutCondit
 // SaveLayoutConditional atomically validates, checks opts.ExpectedToken (when
 // non-empty) against the persisted layout inside the cross-instance/cross-
 // process shared layout file lock, non-destructively preserves unseen persisted
-// node geometries and group memberships when opts.HasKnownNodeIDs is true,
-// writes the merged layout, and computes the exact post-save concurrency token
-// directly from the committed layout before releasing the lock.
+// node geometries and group frames/memberships when opts.HasKnownNodeIDs or
+// opts.HasKnownGroupIDs is true, writes the merged layout, and computes the
+// exact post-save concurrency token directly from the committed layout before
+// releasing the lock.
 //
 // When opts.ExpectedToken is empty, executes a backward-compatible unconditional
 // save under the exact same shared storage lock and still returns the exact
@@ -802,7 +842,7 @@ func (s *Service) SaveLayoutConditional(
 	var postSaveToken string
 	lockErr := s.store.withLayoutLockCtx(ctx, scope.TenantID, scope.AccountID, func() error {
 		var existingLayout Layout
-		needExisting := expectedToken != "" || opts.HasKnownNodeIDs
+		needExisting := expectedToken != "" || opts.HasKnownNodeIDs || opts.HasKnownGroupIDs
 		if needExisting {
 			var loadErr error
 			existingLayout, loadErr = s.store.LoadLayout(scope.TenantID, scope.AccountID, now)
@@ -811,7 +851,10 @@ func (s *Service) SaveLayoutConditional(
 			}
 		}
 		if expectedToken != "" {
-			currentToken := ComputeLayoutConcurrencyToken(existingLayout)
+			currentToken, tokErr := ComputeLayoutConcurrencyToken(existingLayout)
+			if tokErr != nil {
+				return tokErr
+			}
 			if currentToken != expectedToken {
 				return &LayoutConflictError{CurrentToken: currentToken}
 			}
@@ -819,7 +862,7 @@ func (s *Service) SaveLayoutConditional(
 
 		finalLayout := normalizedInput
 		finalEncoded := initialEncoded
-		if opts.HasKnownNodeIDs {
+		if opts.HasKnownNodeIDs || opts.HasKnownGroupIDs {
 			merged := mergePreservedUnseenLayout(existingLayout, normalizedInput, opts)
 			var prepErr error
 			finalLayout, finalEncoded, prepErr = prepareEncodedLayout(scope.TenantID, scope.AccountID, merged, now)
@@ -828,11 +871,15 @@ func (s *Service) SaveLayoutConditional(
 			}
 		}
 
-		if writeErr := s.store.writePreparedLayoutLocked(scope.TenantID, scope.AccountID, finalEncoded); writeErr != nil {
+		if writeErr := s.store.writePreparedLayoutLocked(scope.TenantID, scope.AccountID, finalLayout, finalEncoded); writeErr != nil {
 			return writeErr
 		}
 		saved = cloneLayout(finalLayout)
-		postSaveToken = ComputeLayoutConcurrencyToken(saved)
+		tok, tokErr := ComputeLayoutConcurrencyToken(saved)
+		if tokErr != nil {
+			return tokErr
+		}
+		postSaveToken = tok
 		return nil
 	})
 	if lockErr != nil {

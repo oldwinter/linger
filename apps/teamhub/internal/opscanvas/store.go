@@ -53,21 +53,26 @@ type persistedQueueRulesEnvelope struct {
 // sidecarStore persists per-tenant/account canvas layouts and per-tenant
 // queue-after rules locally with 0700 directory, 0600 atomic file writes, and
 // cross-process file locking (flock on POSIX, LockFileEx on Windows).
+// When root is empty, layouts are kept in an in-memory map guarded by mu so
+// GET/PUT parity and conditional CAS remain consistent even without disk storage.
 type sidecarStore struct {
-	root                     string
-	mu                       sync.RWMutex
-	fileLocksMu              sync.Mutex
-	fileLocks                map[string]*sync.Mutex
-	layoutLocksMu            sync.Mutex
-	layoutLocks              map[string]chan struct{}
-	wireLocksMu              sync.Mutex
-	wireLocks                map[string]chan struct{}
-	onLayoutLockAcquiredHook func()
+	root                       string
+	mu                         sync.RWMutex
+	memLayouts                 map[string]Layout
+	fileLocksMu                sync.Mutex
+	fileLocks                  map[string]*sync.Mutex
+	layoutLocksMu              sync.Mutex
+	layoutLocks                map[string]chan struct{}
+	wireLocksMu                sync.Mutex
+	wireLocks                  map[string]chan struct{}
+	onLayoutLockBeforeFileLock func()
+	onLayoutLockAcquiredHook   func()
 }
 
 func newSidecarStore(root string) *sidecarStore {
 	return &sidecarStore{
 		root:        strings.TrimSpace(root),
+		memLayouts:  make(map[string]Layout),
 		fileLocks:   make(map[string]*sync.Mutex),
 		layoutLocks: make(map[string]chan struct{}),
 		wireLocks:   make(map[string]chan struct{}),
@@ -153,6 +158,9 @@ func (s *sidecarStore) withLayoutLockCtx(ctx context.Context, tenantID, accountI
 	if s.root == "" {
 		return runLocked()
 	}
+	if s.onLayoutLockBeforeFileLock != nil {
+		s.onLayoutLockBeforeFileLock()
+	}
 	return withExclusiveFileLockCtx(ctx, s.layoutPath(tenantID, accountID), runLocked)
 }
 
@@ -180,11 +188,17 @@ func (s *sidecarStore) queueRulesPath(tenantID string) string {
 // LoadLayout returns the persisted layout for (tenantID, accountID), or a clean
 // empty default when none has been saved yet.
 func (s *sidecarStore) LoadLayout(tenantID, accountID string, now time.Time) (Layout, error) {
-	if s == nil || s.root == "" {
+	if s == nil {
 		return DefaultLayout(now), nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.root == "" {
+		if saved, ok := s.memLayouts[tenantID+"\x00"+accountID]; ok {
+			return normalizeStoredLayout(saved, now), nil
+		}
+		return DefaultLayout(now), nil
+	}
 
 	raw, err := os.ReadFile(s.layoutPath(tenantID, accountID))
 	if errors.Is(err, os.ErrNotExist) {
@@ -209,11 +223,11 @@ func (s *sidecarStore) SaveLayout(tenantID, accountID string, input Layout, now 
 	if err != nil {
 		return Layout{}, err
 	}
-	if s == nil || s.root == "" {
+	if s == nil {
 		return normalized, nil
 	}
 	if err := s.withLayoutLock(tenantID, accountID, func() error {
-		return writeFileAtomic0600(s.layoutPath(tenantID, accountID), encoded)
+		return s.writePreparedLayoutLocked(tenantID, accountID, normalized, encoded)
 	}); err != nil {
 		return Layout{}, err
 	}
@@ -242,8 +256,17 @@ func prepareEncodedLayout(tenantID, accountID string, input Layout, now time.Tim
 	return normalized, encoded, nil
 }
 
-func (s *sidecarStore) writePreparedLayoutLocked(tenantID, accountID string, encoded []byte) error {
-	if s == nil || s.root == "" {
+func (s *sidecarStore) writePreparedLayoutLocked(tenantID, accountID string, normalized Layout, encoded []byte) error {
+	if s == nil {
+		return nil
+	}
+	if s.root == "" {
+		s.mu.Lock()
+		if s.memLayouts == nil {
+			s.memLayouts = make(map[string]Layout)
+		}
+		s.memLayouts[tenantID+"\x00"+accountID] = cloneLayout(normalized)
+		s.mu.Unlock()
 		return nil
 	}
 	return writeFileAtomic0600(s.layoutPath(tenantID, accountID), encoded)

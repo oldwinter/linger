@@ -38,6 +38,8 @@ import {
   hasQueryAbandonedRefresh,
   isTenantEverTokenized,
   isValidStrongOpsCanvasToken,
+  markQueryEverTokenized,
+  markTenantEverTokenized,
   normalizeOpsCanvasSnapshot,
   opsCanvasSnapshotQueryKey,
   parseOpsCanvasETag,
@@ -648,7 +650,12 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
             throw new OpsCanvasPreconditionUnresolvedError();
           }
           expectedToken = trimmed;
-        } else if (variables.sourceSnapshot !== undefined) {
+        }
+        // R20 [P2-05]: ALWAYS validate `sourceSnapshot` against live cache
+        // identity and extract knownNodeIds/knownGroupIds EVEN WHEN an explicit
+        // `expectedConcurrencyToken` was also supplied (rejecting stale or
+        // disagreeing dual-input calls!).
+        if (variables.sourceSnapshot !== undefined) {
           const provenance = resolveSnapshotBoundProvenance(
             queryClient,
             tenantId,
@@ -657,7 +664,14 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
           if (!provenance) {
             throw new OpsCanvasPreconditionUnresolvedError();
           }
-          if (provenance.kind === "tokenized") {
+          if (expectedToken !== null) {
+            if (
+              provenance.kind !== "tokenized" ||
+              provenance.token !== expectedToken
+            ) {
+              throw new OpsCanvasPreconditionUnresolvedError();
+            }
+          } else if (provenance.kind === "tokenized") {
             expectedToken = provenance.token;
           }
           knownNodeIds = Array.isArray(variables.sourceSnapshot.nodes)
@@ -708,6 +722,14 @@ export function useSaveOpsCanvasLayout(tenantId: string) {
         layout && typeof layout === "object"
           ? (layoutResponseETags.get(layout) ?? { kind: "absent" })
           : { kind: "absent" };
+      // R20 [P2-04]: Unconditionally record strong token capability whenever
+      // PUT returns a strong ETag, even when ACK retains a newer remote layout
+      // (and clear any stale `"tokenless"` provenance on Query & store!).
+      if (parsedETag.kind === "strong") {
+        markTenantEverTokenized(queryClient, tenantId);
+        markQueryEverTokenized(queryClient, tenantId);
+        store?.recordObservedStrongTokenCapability();
+      }
       const prevQueryState = readQuerySnapshotTokenProvenance(
         queryClient,
         tenantId,

@@ -3,8 +3,8 @@ package opscanvas
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -34,17 +34,31 @@ func (r *casTestReader) NodeSucceeded(_ context.Context, _, _ string) (bool, err
 	return false, nil
 }
 
+func mustLayoutToken(t *testing.T, layout Layout) string {
+	t.Helper()
+	tok, err := ComputeLayoutConcurrencyToken(layout)
+	if err != nil {
+		t.Fatalf("ComputeLayoutConcurrencyToken: %v", err)
+	}
+	return tok
+}
+
 // TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry proves
-// [P2-2], [P2-3], [P3-1], and [P3-4]:
+// [P2-2], [P2-3], [P3-1], [P3-2], [P3-4], and [R20 P2-02]:
 //  1. Local layout lock acquisition honors ctx cancellation immediately ([P3-1]).
-//  2. Two separate *Service instances sharing DataRoot with forced deterministic
-//     overlap serialize atomically via the shared OS file lock: exact 1 wins
-//     and exact 1 fails with LayoutConflictError carrying the winner's exact
-//     post-save persisted-layout token (matching follow-up GetSnapshot) ([P3-4]).
-//  3. Mid-save task re-entry (task:t_reopened reopens AFTER LoadRawState returns
-//     and BEFORE SaveLayoutConditional writes) preserves saved (140, 90)
-//     geometry AND exact grp_saved membership [task:t_reopened] atomically on
-//     disk while still honoring intentional deletion of known visible nodes ([P2-2]).
+//  2. Two separate *Service instances sharing DataRoot serialize deterministically
+//     (zero time.Sleep): A acquires the shared file lock first, B enters the
+//     lock-acquisition path before A releases, A deterministically wins with
+//     exact post-save token matching follow-up GetSnapshot, and B deterministically
+//     receives LayoutConflictError carrying A's exact committed token ([P3-4]).
+//  3. Mid-save task re-entry preserves saved (140, 90) geometry AND exact
+//     grp_saved membership [task:t_reopened] atomically on disk ([P2-2]).
+//  4. Unseen group frames absent from knownGroupIds survive regardless of
+//     member count (empty 0-member frames & exclusively known-node frames),
+//     partial knownNodeIds/knownGroupIds envelopes work independently, and
+//     known omitted groups delete cleanly ([R20 P2-02]).
+//  5. Empty-root storage preserves GET/PUT parity and ComputeLayoutConcurrencyToken
+//     propagates encoding errors ([R20 P3-02]).
 func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testing.T) {
 	t.Parallel()
 
@@ -104,7 +118,7 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	if err != nil {
 		t.Fatalf("svcA.GetSnapshot(0): %v", err)
 	}
-	tok0 := ComputeLayoutConcurrencyToken(snap0.Layout)
+	tok0 := mustLayoutToken(t, snap0.Layout)
 	seedLayout := Layout{
 		Version:  1,
 		ViewMode: ViewModeTopology,
@@ -127,96 +141,88 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	if err != nil {
 		t.Fatalf("svcB.GetSnapshot(1): %v", err)
 	}
-	if got := ComputeLayoutConcurrencyToken(snap1B.Layout); got != tok1 {
+	if got := mustLayoutToken(t, snap1B.Layout); got != tok1 {
 		t.Fatalf("post-save token mismatch against second instance GetSnapshot: put=%q get=%q", tok1, got)
 	}
 
-	// 1. [P3-4] Deterministic forced-overlap concurrent cross-instance CAS between svcA and svcB!
-	//    svcA acquires the shared lock first and waits on releaseFirstLock while svcB is actively
-	//    blocked on the OS file lock, guaranteeing true overlapping execution!
-	firstEntered := make(chan struct{})
-	releaseFirst := make(chan struct{})
+	// 1. [R20 P3-04] Zero-sleep deterministic cross-instance overlap between svcA and svcB:
+	//    svcA acquires the shared OS file lock first; svcB signals right before
+	//    entering withExclusiveFileLockCtx; svcA is released only AFTER svcB is
+	//    guaranteed to be contending -> svcA deterministically wins (width=580)
+	//    and svcB deterministically fails with LayoutConflictError(tokA)!
+	aAcquired := make(chan struct{})
+	bEnteringFileLock := make(chan struct{})
+	releaseA := make(chan struct{})
 	svcA.store.onLayoutLockAcquiredHook = func() {
-		close(firstEntered)
-		<-releaseFirst
+		close(aAcquired)
+		<-releaseA
 	}
-	var wins atomic.Int32
-	var conflicts atomic.Int32
-	var winningToken atomic.Value
-	var conflictToken atomic.Value
+	svcB.store.onLayoutLockBeforeFileLock = func() {
+		close(bEnteringFileLock)
+	}
 
-	var wg sync.WaitGroup
+	var (
+		tokA     string
+		saveErrA error
+		saveErrB error
+		wg       sync.WaitGroup
+	)
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		candidate := cloneLayout(seedLayout)
 		candidate.Groups[0].Width = 580
-		_, nextTok, saveErr := svcA.SaveLayoutConditional(ctx, scope, candidate, SaveLayoutConditionalOptions{
+		_, tokA, saveErrA = svcA.SaveLayoutConditional(ctx, scope, candidate, SaveLayoutConditionalOptions{
 			ExpectedToken: tok1,
 		})
-		if saveErr == nil {
-			wins.Add(1)
-			winningToken.Store(nextTok)
-			return
-		}
-		var conflictErr *LayoutConflictError
-		if errors.As(saveErr, &conflictErr) {
-			conflicts.Add(1)
-			conflictToken.Store(conflictErr.CurrentToken)
-			return
-		}
-		t.Errorf("unexpected error from svcA during forced overlap CAS: %v", saveErr)
 	}()
 
-	<-firstEntered
+	<-aAcquired
 	go func() {
 		defer wg.Done()
 		candidate := cloneLayout(seedLayout)
 		candidate.Groups[0].Width = 720
-		_, nextTok, saveErr := svcB.SaveLayoutConditional(ctx, scope, candidate, SaveLayoutConditionalOptions{
+		_, _, saveErrB = svcB.SaveLayoutConditional(ctx, scope, candidate, SaveLayoutConditionalOptions{
 			ExpectedToken: tok1,
 		})
-		if saveErr == nil {
-			wins.Add(1)
-			winningToken.Store(nextTok)
-			return
-		}
-		var conflictErr *LayoutConflictError
-		if errors.As(saveErr, &conflictErr) {
-			conflicts.Add(1)
-			conflictToken.Store(conflictErr.CurrentToken)
-			return
-		}
-		t.Errorf("unexpected error from svcB during forced overlap CAS: %v", saveErr)
 	}()
-	// Yield briefly so svcB enters flock wait before releasing svcA.
-	time.Sleep(15 * time.Millisecond)
-	close(releaseFirst)
+	<-bEnteringFileLock
+	close(releaseA)
 	wg.Wait()
 	svcA.store.onLayoutLockAcquiredHook = nil
+	svcB.store.onLayoutLockBeforeFileLock = nil
 
-	if wins.Load() != 1 || conflicts.Load() != 1 {
-		t.Fatalf("forced-overlap two-instance CAS expected 1 win + 1 conflict, got wins=%d conflicts=%d", wins.Load(), conflicts.Load())
+	if saveErrA != nil {
+		t.Fatalf("[P3-04] expected svcA to win deterministically, got error: %v", saveErrA)
+	}
+	var conflictErrB *LayoutConflictError
+	if !errors.As(saveErrB, &conflictErrB) {
+		t.Fatalf("[P3-04] expected svcB to receive deterministic LayoutConflictError, got: %v", saveErrB)
 	}
 	snapAfterRace, err := svcA.GetSnapshot(ctx, scope)
 	if err != nil {
 		t.Fatalf("GetSnapshot after cross-instance race: %v", err)
 	}
-	liveTokAfterRace := ComputeLayoutConcurrencyToken(snapAfterRace.Layout)
-	if winningToken.Load().(string) != liveTokAfterRace {
-		t.Fatalf("winning post-save token != follow-up GetSnapshot token: win=%q live=%q",
-			winningToken.Load(), liveTokAfterRace)
+	liveTokAfterRace := mustLayoutToken(t, snapAfterRace.Layout)
+	if tokA != liveTokAfterRace {
+		t.Fatalf("svcA winning post-save token != follow-up GetSnapshot token: win=%q live=%q", tokA, liveTokAfterRace)
 	}
-	if conflictToken.Load().(string) != liveTokAfterRace {
-		t.Fatalf("conflict CurrentToken != live token: conflict=%q live=%q",
-			conflictToken.Load(), liveTokAfterRace)
+	if conflictErrB.CurrentToken != tokA {
+		t.Fatalf("svcB conflict CurrentToken != svcA committed token: conflict=%q win=%q", conflictErrB.CurrentToken, tokA)
+	}
+	var gotZoneWidth float64
+	for _, g := range snapAfterRace.Layout.Groups {
+		if g.ID == "grp_zone" {
+			gotZoneWidth = g.Width
+		}
+	}
+	if gotZoneWidth != 580 {
+		t.Fatalf("expected deterministic winner svcA width=580, got %v", gotZoneWidth)
 	}
 
 	// 2. [P2-2] Forced mid-save task re-entry:
-	//    Client took snapshot BEFORE task:t_reopened reopened (knownNodeIDs = [room:room_1, task:t_live]),
-	//    then task:t_reopened reopens AFTER LoadRawState returns and right BEFORE SaveLayoutConditional writes!
-	//    SaveLayoutConditional MUST non-destructively preserve task:t_reopened (140, 90) AND grp_saved
-	//    exact membership [task:t_reopened] on disk, AND return exact postSaveToken == follow-up GetSnapshot!
+	//    task:t_reopened reopens right before SaveLayoutConditional writes ->
+	//    preserves (140, 90) AND grp_saved exact membership [task:t_reopened] on disk!
 	if _, err := sharedReader.LoadRawState(ctx, scope, now); err != nil {
 		t.Fatalf("pre-reentry LoadRawState: %v", err)
 	}
@@ -259,9 +265,9 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 	if err != nil {
 		t.Fatalf("GetSnapshot after re-entry save: %v", err)
 	}
-	if tokAfterReentry != ComputeLayoutConcurrencyToken(snapAfterReentry.Layout) {
+	if tokAfterReentry != mustLayoutToken(t, snapAfterReentry.Layout) {
 		t.Fatalf("[P2-3] post-save token != follow-up GetSnapshot token: put=%q get=%q",
-			tokAfterReentry, ComputeLayoutConcurrencyToken(snapAfterReentry.Layout))
+			tokAfterReentry, mustLayoutToken(t, snapAfterReentry.Layout))
 	}
 	if savedReentry.Nodes["task:t_live"].X != 950 {
 		t.Fatalf("expected caller edit task:t_live x=950 to commit, got %+v", savedReentry.Nodes["task:t_live"])
@@ -280,32 +286,179 @@ func TestSaveLayoutConditionalSharedStorageCrossInstanceAndTaskReentry(t *testin
 		t.Fatalf("[P2-2] expected grp_saved with exact preserved member [task:t_reopened], got %+v", savedGroup)
 	}
 
-	// 3. Verify known visible nodes omitted by caller ARE intentionally deleted (no ghost resurrection!).
+	// 3. [R20 P2-02] Unseen group frames (empty 0-member AND exclusively known-node frames)
+	//    + partial knownNodeIds/knownGroupIds envelopes + known group deletion!
+	richBase := Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes: map[string]NodeGeometry{
+			"task:t_live":     {X: 950, Y: 80, Width: 300, Height: 144},
+			"task:t_reopened": {X: 140, Y: 90, Width: 300, Height: 144},
+		},
+		Groups: []GroupGeometry{
+			{ID: "grp_zone", Label: "Zone", X: 40, Y: 40, Width: 580, Height: 260, NodeIDs: []string{"room:room_1"}},
+			{ID: "grp_empty_unseen", Label: "Empty Unseen", X: 620, Y: 40, Width: 260, Height: 200, NodeIDs: []string{}},
+			{ID: "grp_known_only_unseen", Label: "Known Only Unseen", X: 620, Y: 280, Width: 260, Height: 200, NodeIDs: []string{"task:t_live"}},
+			{ID: "grp_known_deletable", Label: "Known Deletable", X: 620, Y: 520, Width: 260, Height: 200, NodeIDs: []string{"task:t_live"}},
+		},
+	}
+	_, tokRich, err := svcA.SaveLayoutConditional(ctx, scope, richBase, SaveLayoutConditionalOptions{
+		ExpectedToken: tokAfterReentry,
+	})
+	if err != nil {
+		t.Fatalf("seed richBase layout: %v", err)
+	}
+
+	// (a) Full envelope: omits grp_empty_unseen & grp_known_only_unseen (absent from knownGroupIds)
+	//     AND omits grp_known_deletable (PRESENT in knownGroupIds) ->
+	//     empty unseen & known-only unseen MUST survive (with ["task:t_live"]); known deletable MUST delete!
+	clientDropKnown := Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes: map[string]NodeGeometry{
+			"task:t_live": {X: 960, Y: 80, Width: 300, Height: 144},
+		},
+		Groups: []GroupGeometry{
+			{ID: "grp_zone", Label: "Zone", X: 40, Y: 40, Width: 580, Height: 260, NodeIDs: []string{"room:room_1"}},
+		},
+	}
+	savedUnseenGroups, tokUnseenGroups, err := svcA.SaveLayoutConditional(ctx, scope, clientDropKnown, SaveLayoutConditionalOptions{
+		ExpectedToken:    tokRich,
+		HasKnownNodeIDs:  true,
+		KnownNodeIDs:     []string{"room:room_1", "task:t_live"},
+		HasKnownGroupIDs: true,
+		KnownGroupIDs:    []string{"grp_zone", "grp_known_deletable"},
+	})
+	if err != nil {
+		t.Fatalf("[R20 P2-02] unseen group preservation save failed: %v", err)
+	}
+	groupByID := make(map[string]GroupGeometry, len(savedUnseenGroups.Groups))
+	for _, g := range savedUnseenGroups.Groups {
+		groupByID[g.ID] = g
+	}
+	if _, ok := groupByID["grp_empty_unseen"]; !ok {
+		t.Fatalf("[R20 P2-02] empty unseen group frame grp_empty_unseen was deleted: %+v", savedUnseenGroups.Groups)
+	}
+	knownOnlyG, ok := groupByID["grp_known_only_unseen"]
+	if !ok || len(knownOnlyG.NodeIDs) != 1 || knownOnlyG.NodeIDs[0] != "task:t_live" {
+		t.Fatalf("[R20 P2-02] unseen group with known-only node was lost/stripped: %+v", knownOnlyG)
+	}
+	if _, stillThere := groupByID["grp_known_deletable"]; stillThere {
+		t.Fatalf("[R20 P2-02] known omitted group grp_known_deletable should have been deleted")
+	}
+	if _, ok := savedUnseenGroups.Nodes["task:t_reopened"]; !ok {
+		t.Fatalf("[R20 P2-02] unseen node task:t_reopened geometry should still be preserved")
+	}
+
+	// (b) Partial envelope: ONLY knownGroupIds (HasKnownNodeIDs == false) -> unseen groups MUST STILL survive!
+	partialGroupsOnly := Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes:    savedUnseenGroups.Nodes,
+		Groups: []GroupGeometry{
+			{ID: "grp_zone", Label: "Zone", X: 40, Y: 40, Width: 590, Height: 260, NodeIDs: []string{"room:room_1"}},
+		},
+	}
+	savedPartialGroups, tokPartialGroups, err := svcA.SaveLayoutConditional(ctx, scope, partialGroupsOnly, SaveLayoutConditionalOptions{
+		ExpectedToken:    tokUnseenGroups,
+		HasKnownGroupIDs: true,
+		KnownGroupIDs:    []string{"grp_zone"},
+	})
+	if err != nil {
+		t.Fatalf("[R20 P2-02] partial knownGroupIds-only save failed: %v", err)
+	}
+	partialGroupMap := make(map[string]GroupGeometry, len(savedPartialGroups.Groups))
+	for _, g := range savedPartialGroups.Groups {
+		partialGroupMap[g.ID] = g
+	}
+	if _, ok := partialGroupMap["grp_empty_unseen"]; !ok {
+		t.Fatalf("[R20 P2-02] partial knownGroupIds-only save dropped grp_empty_unseen")
+	}
+	if _, ok := partialGroupMap["grp_known_only_unseen"]; !ok {
+		t.Fatalf("[R20 P2-02] partial knownGroupIds-only save dropped grp_known_only_unseen")
+	}
+
+	// (c) Partial envelope: ONLY knownNodeIds (HasKnownGroupIDs == false) -> unseen node geometry survives!
+	partialNodesOnly := Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes: map[string]NodeGeometry{
+			"task:t_live": {X: 970, Y: 80, Width: 300, Height: 144},
+		},
+		Groups: savedPartialGroups.Groups,
+	}
+	savedPartialNodes, tokPartialNodes, err := svcA.SaveLayoutConditional(ctx, scope, partialNodesOnly, SaveLayoutConditionalOptions{
+		ExpectedToken:   tokPartialGroups,
+		HasKnownNodeIDs: true,
+		KnownNodeIDs:    []string{"room:room_1", "task:t_live"},
+	})
+	if err != nil {
+		t.Fatalf("[R20 P2-02] partial knownNodeIds-only save failed: %v", err)
+	}
+	if g, ok := savedPartialNodes.Nodes["task:t_reopened"]; !ok || g.X != 140 {
+		t.Fatalf("[R20 P2-02] partial knownNodeIds-only save lost task:t_reopened: %+v", g)
+	}
+
+	// (d) Known visible nodes & groups omitted by caller ARE intentionally deleted!
 	clearKnown := Layout{
 		Version:  1,
 		ViewMode: ViewModeTopology,
 		Nodes:    map[string]NodeGeometry{},
 		Groups: []GroupGeometry{
-			{ID: "grp_zone", Label: "Zone", X: 40, Y: 40, Width: 580, Height: 260, NodeIDs: []string{"room:room_1"}},
+			{ID: "grp_zone", Label: "Zone", X: 40, Y: 40, Width: 590, Height: 260, NodeIDs: []string{"room:room_1"}},
 		},
 	}
 	savedCleared, _, err := svcA.SaveLayoutConditional(ctx, scope, clearKnown, SaveLayoutConditionalOptions{
-		ExpectedToken:    tokAfterReentry,
+		ExpectedToken:    tokPartialNodes,
 		HasKnownNodeIDs:  true,
 		KnownNodeIDs:     []string{"room:room_1", "task:t_live", "task:t_reopened"},
 		HasKnownGroupIDs: true,
-		KnownGroupIDs:    []string{"grp_zone", "grp_saved"},
+		KnownGroupIDs:    []string{"grp_zone", "grp_empty_unseen", "grp_known_only_unseen"},
 	})
 	if err != nil {
-		t.Fatalf("SaveLayoutConditional clearing known nodes failed: %v", err)
+		t.Fatalf("SaveLayoutConditional clearing known nodes/groups failed: %v", err)
 	}
-	if _, stillPresent := savedCleared.Nodes["task:t_live"]; stillPresent {
-		t.Fatalf("expected known omitted node task:t_live to be deleted, still present: %+v", savedCleared.Nodes)
-	}
-	if _, stillPresent := savedCleared.Nodes["task:t_reopened"]; stillPresent {
-		t.Fatalf("expected known omitted node task:t_reopened to be deleted, still present: %+v", savedCleared.Nodes)
+	if len(savedCleared.Nodes) != 0 {
+		t.Fatalf("expected all known omitted nodes to be deleted, got %+v", savedCleared.Nodes)
 	}
 	if len(savedCleared.Groups) != 1 || savedCleared.Groups[0].ID != "grp_zone" {
-		t.Fatalf("expected known omitted group grp_saved to be deleted, got %+v", savedCleared.Groups)
+		t.Fatalf("expected all known omitted groups to be deleted, got %+v", savedCleared.Groups)
+	}
+
+	// 4. [R20 P3-02] Empty-root storage GET/PUT parity + ComputeLayoutConcurrencyToken error propagation!
+	if _, err := ComputeLayoutConcurrencyToken(Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes:    map[string]NodeGeometry{"task:nan": {X: math.NaN(), Y: 0, Width: 100, Height: 100}},
+	}); err == nil {
+		t.Fatalf("[R20 P3-02] expected ComputeLayoutConcurrencyToken to return error on NaN coordinate")
+	}
+	memSvc := New(Config{
+		Reader:   sharedReader,
+		DataRoot: "",
+		Now:      func() time.Time { return now },
+	})
+	memSnap0, err := memSvc.GetSnapshot(ctx, scope)
+	if err != nil {
+		t.Fatalf("memSvc.GetSnapshot(0): %v", err)
+	}
+	memTok0 := mustLayoutToken(t, memSnap0.Layout)
+	_, memTok1, err := memSvc.SaveLayoutConditional(ctx, scope, Layout{
+		Version:  1,
+		ViewMode: ViewModeTopology,
+		Nodes:    map[string]NodeGeometry{"task:t_live": {X: 333, Y: 77, Width: 300, Height: 144}},
+	}, SaveLayoutConditionalOptions{ExpectedToken: memTok0})
+	if err != nil {
+		t.Fatalf("[R20 P3-02] empty-root SaveLayoutConditional failed: %v", err)
+	}
+	memSnap1, err := memSvc.GetSnapshot(ctx, scope)
+	if err != nil {
+		t.Fatalf("memSvc.GetSnapshot(1): %v", err)
+	}
+	if got := mustLayoutToken(t, memSnap1.Layout); got != memTok1 {
+		t.Fatalf("[R20 P3-02] empty-root GET/PUT token parity mismatch: put=%q get=%q", memTok1, got)
+	}
+	if memSnap1.Layout.Nodes["task:t_live"].X != 333 {
+		t.Fatalf("[R20 P3-02] empty-root GET did not observe saved layout: %+v", memSnap1.Layout.Nodes)
 	}
 }

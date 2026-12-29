@@ -56,7 +56,15 @@ func (a *App) getOpsCanvasSnapshot(c *gin.Context) {
 		a.writeOpsCanvasError(c, "load ops canvas snapshot", err)
 		return
 	}
-	if etag := formatOpsCanvasETag(opscanvas.ComputeLayoutConcurrencyToken(snap.Layout)); etag != "" {
+	// Emit an application-level persisted-layout CAS validator (SHA-256 over
+	// canonical persisted Layout state only; intentionally excludes volatile
+	// runtime task/status fields, paired with Cache-Control: no-store).
+	layoutToken, tokErr := opscanvas.ComputeLayoutConcurrencyToken(snap.Layout)
+	if tokErr != nil {
+		a.writeOpsCanvasError(c, "compute ops canvas layout concurrency token", tokErr)
+		return
+	}
+	if etag := formatOpsCanvasETag(layoutToken); etag != "" {
 		c.Header("ETag", etag)
 	}
 	c.Header("Cache-Control", "no-store")
@@ -273,7 +281,12 @@ func (a *App) putOpsCanvasLayout(c *gin.Context) {
 		opscanvas.MaxLayoutGroups*4,
 	)
 	if knownNodesInvalid || knownGroupsInvalid {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "ops canvas knownNodeIds/knownGroupIds must be string arrays")
+		a.writeError(
+			c,
+			http.StatusBadRequest,
+			"OPS_CANVAS_INVALID_PRECONDITION",
+			"Invalid ops canvas knownNodeIds/knownGroupIds precondition metadata",
+		)
 		return
 	}
 

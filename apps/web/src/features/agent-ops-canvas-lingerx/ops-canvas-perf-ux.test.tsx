@@ -7852,7 +7852,216 @@ describe("Ops Canvas PR 1 — 60fps Viewport Engine, Trackpad & Spatial Ergonomi
     ).toBe(700);
     expect(store.getLastAcceptedConcurrencyToken()).toBe(tokNewerRemote);
 
-    view.unmount();
+    // 5. [R20 P2-05] Dual-input (expectedConcurrencyToken + sourceSnapshot) MUST
+    //    validate live sourceSnapshot identity, reject mismatch/staleness, and
+    //    include knownNodeIds/knownGroupIds when valid!
+    const liveNewerSnap = qc.getQueryData<OpsCanvasSnapshotResponse>(key)!;
+    let dualMismatchErr: unknown = null;
+    await act(async () => {
+      try {
+        await triggerSave({
+          expectedConcurrencyToken: tokExplicitCaller, // disagrees with tokNewerRemote!
+          layout: {
+            groups: [],
+            nodes: { "task:t1": { height: 144, width: 300, x: 260, y: 80 } },
+            version: 1,
+            viewMode: "topology",
+          },
+          sourceSnapshot: liveNewerSnap,
+        });
+      } catch (err) {
+        dualMismatchErr = err;
+      }
+    });
+    expect(sentBodies.length).toBe(3);
+    expect((dualMismatchErr as { code?: string })?.code).toBe(
+      "OPS_CANVAS_PRECONDITION_UNRESOLVED",
+    );
+
+    // Valid matching dual-input succeeds and extracts knownNodeIds & knownGroupIds!
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        sentBodies.push(body as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ...(body as Record<string, unknown>),
+            updatedAt: "2026-12-29T18:07:00Z",
+          }),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              ETag: `"${hexTok(0x7002)}"`,
+            },
+            status: 200,
+          },
+        );
+      },
+    );
+    await act(async () => {
+      await triggerSave({
+        expectedConcurrencyToken: tokNewerRemote,
+        layout: {
+          groups: [],
+          nodes: { "task:t1": { height: 144, width: 300, x: 270, y: 80 } },
+          version: 1,
+          viewMode: "topology",
+        },
+        sourceSnapshot: liveNewerSnap,
+      });
+    });
+    expect(sentBodies.length).toBe(4);
+    expect(sentBodies[3]!.expectedConcurrencyToken).toBe(tokNewerRemote);
+    expect(sentBodies[3]!.knownNodeIds).toEqual(["task:t1"]);
+    expect(sentBodies[3]!.knownGroupIds).toEqual(["grp_z"]);
+
+    // 6. [R20 P2-05] Store evicted -> external setQueryData(B) replaces A ->
+    //    useSaveOpsCanvasLayout({ layout, sourceSnapshot: A }) MUST reject even
+    //    when A was tokenized or tokenless!
+    const snapA = qc.getQueryData<OpsCanvasSnapshotResponse>(key)!;
     unsub();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(peekOpsCanvasTenantSyncStore(qc, tenantId)).toBeUndefined();
+    // External setQueryData(B) replaces A while no store is attached!
+    qc.setQueryData(key, { ...snapA, revision: "rev-external-b-after-evict" });
+    let staleAfterEvictErr: unknown = null;
+    await act(async () => {
+      try {
+        await triggerSave({
+          layout: {
+            groups: [],
+            nodes: { "task:t1": { height: 144, width: 300, x: 280, y: 80 } },
+            version: 1,
+            viewMode: "topology",
+          },
+          sourceSnapshot: snapA,
+        });
+      } catch (err) {
+        staleAfterEvictErr = err;
+      }
+    });
+    expect(sentBodies.length).toBe(4);
+    expect((staleAfterEvictErr as { code?: string })?.code).toBe(
+      "OPS_CANVAS_PRECONDITION_UNRESOLVED",
+    );
+
+    // 7. [R20 P2-04] useSaveOpsCanvasLayout starting from confirmed tokenless ->
+    //    PUT returns first strong ETag while newer layout retained ->
+    //    MUST record everTokenized so subsequent sourceSnapshot tokenless save rejects!
+    const tlTenant = "t_r20_p204_hook_first_strong";
+    const tlKey = opsCanvasSnapshotQueryKey(tlTenant);
+    const tlStore = getOpsCanvasTenantSyncStore(qc, tlTenant);
+    const tlUnsub = tlStore.subscribe(() => {});
+    const tlT0 = tlStore.beginAuthoritativeSnapshotFetch();
+    const tlNorm0 = tlStore.ingestAuthoritativeSnapshot(snap580, tlT0, {
+      etagState: { kind: "absent" },
+    });
+    tlStore.endAuthoritativeSnapshotFetch(tlT0.fetchEpoch);
+    qc.setQueryData(tlKey, tlNorm0);
+
+    let triggerTlSave!: (
+      vars: Parameters<
+        ReturnType<typeof useSaveOpsCanvasLayout>["mutateAsync"]
+      >[0],
+    ) => Promise<unknown>;
+    function TlHarness() {
+      const mutation = useSaveOpsCanvasLayout(tlTenant);
+      triggerTlSave = mutation.mutateAsync;
+      return null;
+    }
+    const tlView = render(
+      <QueryClientProvider client={qc}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <TlHarness />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+    let resolveTlPut!: () => void;
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/ops-canvas/layout",
+      ({ body }) => {
+        sentBodies.push(body as Record<string, unknown>);
+        return new Promise((resolve) => {
+          resolveTlPut = () =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  ...(body as Record<string, unknown>),
+                  updatedAt: "2026-12-29T18:08:00Z",
+                }),
+                {
+                  headers: {
+                    "Content-Type": "application/json",
+                    ETag: `"${hexTok(0x9001)}"`,
+                  },
+                  status: 200,
+                },
+              ),
+            );
+        });
+      },
+    );
+    let tlPromise!: Promise<unknown>;
+    act(() => {
+      tlPromise = triggerTlSave({
+        layout: {
+          groups: [],
+          nodes: { "task:t1": { height: 144, width: 300, x: 290, y: 80 } },
+          version: 1,
+          viewMode: "topology",
+        },
+        sourceSnapshot: qc.getQueryData<OpsCanvasSnapshotResponse>(tlKey)!,
+      });
+    });
+    await waitFor(() => expect(sentBodies.length).toBe(5));
+    // Newer layout arrives in cache while PUT #5 is in flight (still tokenless!)
+    const tlT1 = tlStore.beginAuthoritativeSnapshotFetch();
+    const tlNewer = tlStore.ingestAuthoritativeSnapshot(
+      {
+        ...snap580,
+        layout: {
+          ...snap580.layout,
+          groups: [{ ...snap580.layout.groups[0]!, width: 760 }],
+        },
+        revision: "rev-tl-newer-760",
+      },
+      tlT1,
+      { etagState: { kind: "absent" } },
+    );
+    tlStore.endAuthoritativeSnapshotFetch(tlT1.fetchEpoch);
+    qc.setQueryData(tlKey, tlNewer);
+
+    // PUT #5 ACKs with first strong ETag while retained newer 760 layout is kept!
+    await act(async () => {
+      resolveTlPut();
+      await tlPromise;
+    });
+    // Now a subsequent sourceSnapshot save against tlNewer MUST reject (tokenless invalidated!)
+    let tlPostStrongErr: unknown = null;
+    await act(async () => {
+      try {
+        await triggerTlSave({
+          layout: {
+            groups: [],
+            nodes: { "task:t1": { height: 144, width: 300, x: 295, y: 80 } },
+            version: 1,
+            viewMode: "topology",
+          },
+          sourceSnapshot: qc.getQueryData<OpsCanvasSnapshotResponse>(tlKey)!,
+        });
+      } catch (err) {
+        tlPostStrongErr = err;
+      }
+    });
+    expect(sentBodies.length).toBe(5); // 0 unconditional PUT!
+    expect((tlPostStrongErr as { code?: string })?.code).toBe(
+      "OPS_CANVAS_PRECONDITION_UNRESOLVED",
+    );
+
+    tlView.unmount();
+    tlUnsub();
+    view.unmount();
   });
 });

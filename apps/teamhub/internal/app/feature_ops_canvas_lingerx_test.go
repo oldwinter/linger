@@ -727,6 +727,10 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 		{name: "null JSON token", bodyPatch: map[string]any{"expectedConcurrencyToken": nil}},
 		{name: "numeric JSON token", bodyPatch: map[string]any{"expectedConcurrencyToken": 123}},
 		{name: "non-hex JSON token", bodyPatch: map[string]any{"expectedConcurrencyToken": "not-a-64-hex-digest"}},
+		{name: "[R20 P3-01] knownNodeIds with null element", bodyPatch: map[string]any{"knownNodeIds": []any{nil}}},
+		{name: "[R20 P3-01] knownGroupIds with null element", bodyPatch: map[string]any{"knownGroupIds": []any{nil}}},
+		{name: "[R20 P3-01] knownNodeIds with numeric element", bodyPatch: map[string]any{"knownNodeIds": []any{123}}},
+		{name: "[R20 P3-01] knownGroupIds with object element", bodyPatch: map[string]any{"knownGroupIds": []any{map[string]any{"id": "g1"}}}},
 	}
 	for _, tc := range bad400Cases {
 		body := make(map[string]any, len(baseValidLayout)+1)
@@ -761,6 +765,22 @@ func TestOpsCanvasLayoutConditionalPutOptimisticConcurrencyAndRace(t *testing.T)
 		t.Fatalf("[P2-1] matching weak If-Match + matching JSON token expected 412 + fresh ETag %q, got status=%d etag=%q resp=%+v",
 			etag1, stWeakDual, weakDualETag, weakDualResp)
 	}
+	// [R20 P3-05] Direct HTTP 413 OPS_CANVAS_PAYLOAD_TOO_LARGE regression on oversized layout payload!
+	oversizedNodes := make(map[string]any, 4096)
+	for i := 0; i < 4096; i++ {
+		key := fmt.Sprintf("task:oversized_node_payload_padding_%06d_%s", i, strings.Repeat("x", 96))
+		oversizedNodes[key] = map[string]any{"x": 10, "y": 20, "width": 300, "height": 144}
+	}
+	st413, _, resp413 := doPutWithHeaders(a, map[string]any{
+		"version":  1,
+		"viewMode": "topology",
+		"nodes":    oversizedNodes,
+	}, nil, false)
+	err413Obj, _ := resp413["error"].(map[string]any)
+	if st413 != http.StatusRequestEntityTooLarge || err413Obj["code"] != "OPS_CANVAS_PAYLOAD_TOO_LARGE" {
+		t.Fatalf("[R20 P3-05] oversized layout PUT expected 413 OPS_CANVAS_PAYLOAD_TOO_LARGE, got status=%d resp=%+v", st413, resp413)
+	}
+
 	// Verify none of the rejected preconditions overwrote x=100!
 	snapAfterBad, err := a.opsCanvas.GetSnapshot(context.Background(), opscanvas.Scope{TenantID: "ten_occ", AccountID: "acc_occ", HumanActorID: "human_occ"})
 	if err != nil || snapAfterBad.Layout.Nodes["task:t_live"].X != 100 {

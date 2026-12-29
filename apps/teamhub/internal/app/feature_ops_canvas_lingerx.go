@@ -144,9 +144,10 @@ func parseOpsCanvasIfMatchHeader(values []string, present bool) (digest string, 
 	return "", false, true
 }
 
-// parseOpsCanvasOptionalStringList parses an optional JSON string array field
-// (used for knownNodeIds / knownGroupIds), distinguishing omission from null,
-// non-array, non-string, or oversized lists.
+// parseOpsCanvasOptionalStringList strictly parses an optional JSON string
+// array field (used for knownNodeIds / knownGroupIds), distinguishing omission
+// from null, non-array, null/non-string array elements (e.g. [null], [123]),
+// empty/whitespace elements, or oversized lists ([R20 P3-01]).
 func parseOpsCanvasOptionalStringList(raw json.RawMessage, present bool, maxItems int) ([]string, bool, bool) {
 	if !present {
 		return nil, false, false
@@ -155,12 +156,28 @@ func parseOpsCanvasOptionalStringList(raw json.RawMessage, present bool, maxItem
 	if trimmed == "" || trimmed == "null" {
 		return nil, false, true
 	}
-	var items []string
-	if err := json.Unmarshal(raw, &items); err != nil {
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(raw, &rawItems); err != nil {
 		return nil, false, true
 	}
-	if maxItems > 0 && len(items) > maxItems {
+	if maxItems > 0 && len(rawItems) > maxItems {
 		return nil, false, true
+	}
+	items := make([]string, 0, len(rawItems))
+	for _, el := range rawItems {
+		elTrimmed := strings.TrimSpace(string(el))
+		if len(elTrimmed) < 2 || elTrimmed[0] != '"' {
+			return nil, false, true
+		}
+		var s string
+		if err := json.Unmarshal(el, &s); err != nil {
+			return nil, false, true
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil, false, true
+		}
+		items = append(items, s)
 	}
 	return items, true, false
 }
