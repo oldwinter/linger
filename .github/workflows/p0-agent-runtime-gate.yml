@@ -8,7 +8,7 @@ name: P0 Agent Runtime Gate
 # PostgreSQL cross-version upgrade-resume E2E). Prebuilds `linger-computer-daemon`,
 # `teamhub`, `migrate`, `account`, and `teamhub-cli` in parallel before Vitest
 # so Go module downloads and compilation never run inside Vitest test hooks.
-# Same-repo `runs-on` guard on the Linux job is defense-in-depth for unmodified
+# Same-repo `runs-on` guard on both jobs is defense-in-depth for unmodified
 # baseline workflows; public repos MUST also enforce
 # `approval_policy = all_external_contributors` and review `.github/workflows/**`
 # before approving external fork PR runs (see docs/agent-verification.md).
@@ -22,10 +22,11 @@ permissions:
 jobs:
   p0-agent-runtime-macos:
     name: P0 agent runtime & Seatbelt (macOS)
-    # Use macos-26-intel (same pool as release.yml) to avoid contended macos-15
-    # arm64 runner acquisition timeouts while still exercising real macOS
-    # /usr/bin/sandbox-exec Seatbelt enforcement.
-    runs-on: macos-26-intel
+    # Default to macos-26-intel while allowing repo-variable override via
+    # vars.CI_MACOS_RUNNER with the same same-repo guard as the Linux job so
+    # external fork PRs never route onto custom or self-hosted runners. Still
+    # exercises real macOS /usr/bin/sandbox-exec Seatbelt enforcement.
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-26-intel' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -37,11 +38,13 @@ jobs:
           pnpm-filters: ". @linger/node-services... @linger/teamhub-cli..."
       - id: gomod
         uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/go/pkg/mod
           key: gomod-macOS-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}
           restore-keys: gomod-macOS-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/Library/Caches/go-build
           key: go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}
@@ -219,12 +222,12 @@ jobs:
       - name: Run P0 Agent Runtime OS Sandbox, Cross-Backend & Upgrade-Resume E2E Gate (macOS)
         run: pnpm test:p0:agent-runtime
       - uses: actions/cache/save@v6
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
+        if: success() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gomod.outputs.cache-hit != 'true'
         with:
           path: ~/go/pkg/mod
           key: ${{ steps.gomod.outputs.cache-primary-key }}
       - uses: actions/cache/save@v6
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ !cancelled() && runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         with:
           path: ~/Library/Caches/go-build
           key: go-p0-agent-runtime-macOS-${{ runner.arch }}-${{ hashFiles('apps/teamhub/go.sum', 'apps/computer/local-daemon/go.sum', 'contracts/generated/go/go.sum') }}-${{ github.sha }}

@@ -133,13 +133,13 @@ runs:
         fi
     - id: node-toolcache
       uses: actions/cache/restore@v6
-      if: inputs.node == 'true' && steps.versions.outputs.node-toolcache-ready != 'true'
+      if: inputs.node == 'true' && runner.environment != 'self-hosted' && steps.versions.outputs.node-toolcache-ready != 'true'
       with:
         path: ${{ runner.tool_cache }}/node/${{ steps.versions.outputs.node }}
         key: toolcache-node-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.node }}
     - id: go-toolcache
       uses: actions/cache/restore@v6
-      if: inputs.go == 'true' && steps.versions.outputs.go-toolcache-ready != 'true'
+      if: inputs.go == 'true' && runner.environment != 'self-hosted' && steps.versions.outputs.go-toolcache-ready != 'true'
       with:
         path: ${{ steps.versions.outputs.go-toolcache-path }}
         key: toolcache-go-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.go }}
