@@ -2066,7 +2066,7 @@ export class DesktopIpcModule implements Module {
         });
       }
       if (patch.theme !== undefined) {
-        applyShellTheme(patch.theme === "black" ? "dark" : patch.theme);
+        applyShellTheme(patch.theme);
       }
       if (patch.language !== undefined) {
         language.choose(patch.language);
